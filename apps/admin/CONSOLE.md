@@ -8,7 +8,7 @@ Admin accepts standalone staff keys by default. Browser sign-in needs both Admin
 | `CONSOLE_OIDC_ISSUER` | Console origin without a trailing slash. |
 | `CONSOLE_OIDC_AUDIENCE` | The registered Commerce resource. |
 | `CONSOLE_OIDC_JWKS_URL` | Optional key set URL on the issuer origin. Defaults to `/.well-known/jwks.json`. |
-| `CONSOLE_OIDC_STORE_BINDINGS_JSON` | Optional static allowlist of Console pairs, for example `[{"orgId":"org_1","storeId":"store_1"}]`. Leave it unset to let the engine decide. A value that is set must be a non-empty JSON array of valid pairs. Otherwise Console sign-in fails closed with 503. |
+| `CONSOLE_OIDC_STORE_BINDINGS_JSON` | Optional for browser sign-in, required for direct bearer routes. A static allowlist of Console pairs, for example `[{"orgId":"org_1","storeId":"store_1"}]`. See [Store bindings](#store-bindings) for its three states. |
 | `CONSOLE_OIDC_CLIENT_ID` | Registered OAuth client ID. |
 | `CONSOLE_OIDC_CLIENT_SECRET` | OAuth client secret for server-side authentication. |
 | `CONSOLE_OIDC_REDIRECT_URI` | Register the exact public Admin URL ending in `/api/auth/console/callback`. |
@@ -24,8 +24,23 @@ On the engine, enable `ARCHWAY_CONSOLE_OIDC_ENABLED` and configure the same issu
 
 Admin always checks the token's signature, issuer, audience, expiry, `actor_kind`, `org_role` and `store_id`. Then it posts the token to the engine's `POST /admin/v1/session/console-exchange`. The engine decides which shop the Console pair opens, and refuses an unbound pair with 403.
 
-The engine reads its bindings from the database first, in `base.cm__console_bindings`. Console provisioning writes them with `POST /admin/v1/platform/shops/:orgId/console-binding` and the platform credential. A new binding works at once, with no restart of Admin or the engine. A pair the database has never bound falls back to the engine's static `ARCHWAY_CONSOLE_OIDC_STORE_BINDINGS_JSON`, with the fields `consoleOrgId`, `consoleStoreId` and `shopOrgId`.
+The engine reads its bindings from the database first, in `base.cm__console_bindings`. Console provisioning writes them with `POST /admin/v1/platform/shops/:orgId/console-binding` and the platform credential. A binding in the database decides alone. A revoked binding is refused.
 
-When `CONSOLE_OIDC_STORE_BINDINGS_JSON` is unset or blank, Admin leaves the binding decision to the engine. When it is set, Admin also refuses any pair outside the list before it contacts the engine. Each new store must then be added to the list and Admin restarted.
+The engine consults its static `ARCHWAY_CONSOLE_OIDC_STORE_BINDINGS_JSON`, with the fields `consoleOrgId`, `consoleStoreId` and `shopOrgId`, only when both of these hold:
+
+- The database has never bound the Console pair.
+- The target shop has no binding history in the database, active or revoked.
+
+So once a shop has any database binding, the static list no longer signs in to it, through any pair.
+
+`CONSOLE_OIDC_STORE_BINDINGS_JSON` on Admin has three states:
+
+| State | Browser sign-in | Direct bearer routes (`consoleRoutePrincipal`) |
+| --- | --- | --- |
+| Unset or blank | Admin checks the token's claims locally. The engine's `POST /admin/v1/session/console-exchange` decides the store binding from `base.cm__console_bindings`. | Answer 503. |
+| A valid, non-empty JSON array of pairs | Admin refuses any pair outside the list before it contacts the engine. The engine then decides as well. | Admin refuses any pair outside the list. |
+| Invalid JSON, not an array, the empty array `[]`, or an invalid pair | The Node server fails at startup with `ConsoleOidcConfigError` (`instrumentation.ts`). The sign-in route handlers answer 503. | Startup fails the same way. The guard throws `ConsoleOidcConfigError` and never returns an identity. |
+
+A new database binding works at once, with no restart of Admin or the engine, only when Admin omits its static allowlist. When the allowlist is set, each new store must also be added to it and Admin restarted.
 
 Choose **Sign in with Console** on the sign-in page or open `/api/auth/console/start`. A link can include a URL-encoded relative Admin path in `returnTo`. Start a new sign-in if the ten-minute transaction expires.

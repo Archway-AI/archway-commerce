@@ -228,6 +228,14 @@ describe("Console OIDC on a route", () => {
     )) as Response;
     expect(res.status).toBe(503);
   });
+
+  it.each([undefined, "", "  \n"])("answers 503 and never an identity when CONSOLE_OIDC_STORE_BINDINGS_JSON is %j", async (raw) => {
+    const open = { ...env, CONSOLE_OIDC_STORE_BINDINGS_JSON: raw } as unknown as NodeJS.ProcessEnv;
+    const res = await consoleRoutePrincipal(new Request("https://admin.test/api/x", { headers: { authorization: `Bearer ${rs256(claims())}` } }), open, keys);
+    expect(res).toBeInstanceOf(Response);
+    expect((res as Response).status).toBe(503);
+    await expect((res as Response).json()).resolves.toEqual({ error: "Direct Console bearer authentication requires CONSOLE_OIDC_STORE_BINDINGS_JSON." });
+  });
 });
 
 describe("Console JWKS key source", () => {

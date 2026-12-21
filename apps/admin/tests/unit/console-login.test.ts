@@ -78,7 +78,7 @@ async function transaction(returnTo?: string) {
   return { value: cookie.value, state, tx };
 }
 
-function mockExchange(verifier: string, token: string, engineStatus = 200) {
+function mockExchange(verifier: string, token: string, engineStatus = 200, exchangePrincipal: unknown = principal) {
   const keyExpiresAt = new Date(Date.now() + 120_000).toISOString();
   const calls: string[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
@@ -97,7 +97,7 @@ function mockExchange(verifier: string, token: string, engineStatus = 200) {
     if (url === issuer + "/.well-known/jwks.json") return Response.json({ keys: [{ kid: "test", ...publicKey.export({ format: "jwk" }) }] });
     if (url === engine + "/admin/v1/session/console-exchange" && init.method === "POST" && auth === "Bearer " + token) {
       calls.push("engine");
-      return Response.json({ key, principal, keyExpiresAt }, { status: engineStatus });
+      return Response.json({ key, principal: exchangePrincipal, keyExpiresAt }, { status: engineStatus });
     }
     throw new Error("Unexpected request");
   });
@@ -167,6 +167,19 @@ it("refuses an ID token locally and never seals a refused exchange", async () =>
     expect(response.cookies.has(SESSION_COOKIE_NAME)).toBe(false);
     expect(calls).toEqual(idToken ? ["token"] : ["token", "engine"]);
   }
+});
+
+it.each([
+  { ...principal, id: 42 }, { ...principal, id: "" }, { ...principal, id: ["person"] },
+  { ...principal, orgId: 7 }, { ...principal, orgId: "" }, { ...principal, orgId: { id: "shop" } },
+])("refuses a malformed 200 exchange principal %j with 503 and no session", async malformed => {
+  const { tx, value, state } = await transaction();
+  const { calls } = mockExchange(tx.verifier, accessToken(), 200, malformed);
+  const response = await finish(value, state);
+  expect(calls).toEqual(["token", "engine"]);
+  expect(response.status).toBe(503);
+  expect(response.cookies.get(CONSOLE_TX_COOKIE)?.maxAge).toBe(0);
+  expect(response.cookies.has(SESSION_COOKIE_NAME)).toBe(false);
 });
 
 it("ignores org_id and store_id hints on a Console launch and returns to /", async () => {

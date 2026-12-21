@@ -72,11 +72,16 @@ export function consoleKeySource(url: string): KeySource {
  * Console Phase 3 OIDC (dark launch). Returns null while CONSOLE_OIDC_ENABLED is not exactly "true", and the caller keeps its cookie session as
  * before. When enabled, the request's Console bearer token alone decides: the verified identity bound to one store, or the 401, 403 or 503 to send.
  * It never falls back to the cookie session, a default store, or org_id / store_id hints in the query string or headers.
+ * Direct bearer routes require an explicit CONSOLE_OIDC_STORE_BINDINGS_JSON allowlist and answer 503 without one. Only browser sign-in leaves the
+ * store binding to the engine's console-exchange.
  */
 export async function consoleRoutePrincipal(req: Request, env: NodeJS.ProcessEnv = process.env, keys?: KeySource): Promise<ConsoleIdentity | NextResponse | null> {
   const settings = consoleOidcSettings(env);
   if (!settings.enabled) return null;
   const { config } = settings;
+  if (config.bindings === null) {
+    return NextResponse.json({ error: "Direct Console bearer authentication requires CONSOLE_OIDC_STORE_BINDINGS_JSON." }, { status: 503 });
+  }
   const result = await authenticateConsoleRequest(req, config, keys ?? consoleKeySource(config.jwksUrl));
   if (result.ok) return result.identity;
   return NextResponse.json({ error: result.error }, {
