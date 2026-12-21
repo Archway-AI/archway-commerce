@@ -78,9 +78,42 @@ test("OAuth rejects a wrong secret even after the same client ID cached a token"
   assert.equal(statuses.at(-1), 401);
 });
 
+test("credential checks bypass a shared OAuth token and omit merchant assertions", async () => {
+  const { options, fake } = fixture();
+  let revoked = false;
+  const transport: typeof fetch = async (input, init) => {
+    if (revoked) return Response.json({ error: "invalid_client" }, { status: 401 });
+    return fake.fetch(input, init);
+  };
+  await value(new PayPalClient({ ...options, fetch: transport }).listDisputes({}, o));
+  const client = new PayPalClient({ ...options, fetch: transport, merchantId: "SELLER" });
+  assert.equal(await value(client.verifyCredentials(o)), undefined);
+  const probe = fake.requests[2];
+  assert.equal(new URL(probe.url).pathname, "/v1/oauth2/token");
+  assert.equal(probe.headers.has("PayPal-Auth-Assertion"), false);
+  revoked = true;
+  assert.equal((await failure(client.verifyCredentials(o))).code, "configuration");
+});
+
+test("credential checks require an access token within the response limit", async () => {
+  const { options } = fixture();
+  const check = (body: object) => new PayPalClient({ ...options, fetch: async () => Response.json(body) }).verifyCredentials(o);
+  const token = { access_token: "test", token_type: "Bearer", expires_in: 3600 };
+  await value(check(token));
+  assert.equal((await failure(check({ ...token, access_token: undefined }))).code, "malformed");
+  for (const token_type of [undefined, 123, "Basic"]) {
+    assert.equal((await failure(check({ ...token, token_type }))).code, "malformed");
+  }
+  for (const expires_in of [undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal((await failure(check({ ...token, expires_in }))).code, "malformed");
+  }
+  assert.equal((await failure(check({ ...token, padding: "x".repeat(4 * 1024 * 1024) }))).code, "malformed");
+});
+
 test("live requires the global gate and never shares the sandbox origin", async () => {
   const { fake, options } = fixture();
   const live = new PayPalClient({ ...options, live: true, env: { ARCHWAY_ALLOW_LIVE_STRIPE: "1" } });
+  assert.equal((await failure(live.verifyCredentials(o))).code, "configuration");
   assert.equal((await failure(live.getOrder("id", o))).code, "configuration");
   assert.throws(() => createPayPalGateway(route, live));
   assert.equal(fake.requests.length, 0);
@@ -317,6 +350,52 @@ test("evidence validates, deduplicates files and reconciles after lost acknowled
   assert.equal((await failure(gateway.submitEvidence({ ...p, key: "other" }, o))).code, "conflict");
   fake.addDispute("D2");
   await value(gateway.submitEvidence({ disputeId: "D2", key: "text", customerCommunication: "Delivered" }, o));
+});
+
+function reportingClient(body: object, status = 200) {
+  const { options, fake } = fixture();
+  return new PayPalClient({ ...options, fetch: async (input, init) =>
+    String(input).endsWith("/token") ? fake.fetch(input, init) : Response.json(body, { status }) });
+}
+
+const emptyWindow = { account_number: "M5V4PKQPW56B8", page: 1, total_items: 0, total_pages: 0, links: [] };
+
+test("empty PayPal transaction windows end both finance feeds", async () => {
+  const client = reportingClient(emptyWindow);
+  assert.deepEqual((await value(client.listTransactions({}, o))).transaction_details, []);
+  const { finance } = createPayPalGateway(route, client, () => epoch);
+  const query = { since: new Date(epoch - 86_400_000).toISOString(), cursor: null };
+  assert.deepEqual(await value(finance.listBalanceTransactions(query, o)), { rows: [], next: null });
+  assert.deepEqual(await value(finance.listPayouts(query, o)), { rows: [], next: null });
+});
+
+test("omitted transaction details require both item and page totals to be zero", async () => {
+  for (const body of [{ ...emptyWindow, total_items: 5 }, { ...emptyWindow, total_pages: 2 }]) {
+    assert.equal((await failure(reportingClient(body).listTransactions({}, o))).code, "malformed");
+  }
+});
+
+test("transaction pages require a nonnegative safe integer item count even with details", async () => {
+  for (const total_items of [undefined, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const client = reportingClient({ ...emptyWindow, total_items, transaction_details: [] });
+    assert.equal((await failure(client.listTransactions({}, o))).code, "malformed");
+  }
+});
+
+test("omitted dispute and balance arrays normalize to empty lists", async () => {
+  const client = reportingClient({});
+  assert.deepEqual(await value(client.listDisputes({}, o)), { items: [] });
+  assert.deepEqual(await value(client.getBalances(o)), { balances: [] });
+  assert.equal((await failure(reportingClient({ name: "NOT_FOUND" }, 404).getBalances(o))).code, "invalid");
+});
+
+test("PayPal rejects non-array collections even on empty pages", async () => {
+  for (const bad of ["bad", {}, 1, null]) {
+    const client = reportingClient({ ...emptyWindow, transaction_details: bad, items: bad, balances: bad });
+    assert.equal((await failure(client.listTransactions({}, o))).code, "malformed");
+    assert.equal((await failure(client.listDisputes({}, o))).code, "malformed");
+    assert.equal((await failure(client.getBalances(o))).code, "malformed");
+  }
 });
 
 test("finance pages retain signed exact money, withdrawal IDs and a fixed window", async () => {

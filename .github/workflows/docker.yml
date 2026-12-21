@@ -20,6 +20,7 @@ on:
       - apps/admin/src/lib/request-body.ts
       - apps/admin/src/app/api/health/**
       - src/auth/console-oidc.ts
+      - src/governance/staff-roles.ts
       - .github/workflows/docker.yml
   push:
     branches: [main, m1/v1]

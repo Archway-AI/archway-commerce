@@ -504,7 +504,11 @@ test("Direct PayPal BYOK probes saved credentials and binds the original seller 
     const result = await shop.call(check, { provider });
     assert.equal(result.status, 200);
     assert.equal((await result.json()).provider, provider);
-    assert.deepEqual(fake.requests.map(req => new URL(req.url).pathname), ["/v1/oauth2/token", "/v1/reporting/balances"]);
+    assert.deepEqual(fake.requests.map(req => new URL(req.url).pathname), ["/v1/oauth2/token"]);
+    assert.equal(fake.requests[0].headers.has("PayPal-Auth-Assertion"), false);
+    await shop.seal("paypal.clientSecret", "wrong");
+    assert.equal((await shop.call(check, { provider })).status, 502);
+    assert.equal(new URL(fake.requests[1].url).pathname, "/v1/oauth2/token");
     assert.equal(fake.requests[1].headers.has("PayPal-Auth-Assertion"), false);
     assert.equal((await readPayments(db, orgId)).provider.name, "Direct PayPal");
     await retirePaymentAccount(db, orgId, account.id);

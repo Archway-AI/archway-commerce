@@ -15,6 +15,8 @@ COPY apps/admin/next.config.ts apps/admin/postcss.config.mjs apps/admin/tsconfig
 COPY apps/admin/src/ ./apps/admin/src/
 # src/lib/console-oidc.ts re-exports the engine's token verifier.
 COPY src/auth/console-oidc.ts ./src/auth/
+# src/lib/staff-roles.ts imports the engine's staff role presets and scopes.
+COPY src/governance/staff-roles.ts ./src/governance/
 RUN pnpm --filter @archway-ai/commerce-admin build && rm -rf apps/admin/.next/cache
 
 FROM workspace AS dependencies

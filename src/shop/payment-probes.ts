@@ -86,7 +86,7 @@ async function probe(provider: Provider, s: ShopSettings, live: boolean, env: No
       const { clientId, clientSecret } = s.paypal;
       if (!clientId || !clientSecret) return false;
       const client = new PayPalClient({ clientId, clientSecret, live, env, fetch: transport });
-      return (await client.getBalances({ timeoutMs: 10_000, retries: 0 })).ok;
+      return (await client.verifyCredentials({ timeoutMs: 10_000, retries: 0 })).ok;
     }
     case "authorizenet": {
       const config = authorizeNetConfig(s, env);
