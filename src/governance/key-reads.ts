@@ -12,13 +12,13 @@ import { credentialOf } from "./auth.ts";
 import { KEY_PREFIX } from "./keys.ts";
 
 export function registerKeyReads(app: Hono, kit: AdminKit): void {
-  // GET /keys?first=&after=  ->  { keys: [{ id, principalId, kind, role, display, onBehalfOf, scopes, status, keyPrefix, expiresAt, revokedAt, createdAt }], pageInfo }
+  // GET /keys?first=&after=  ->  { keys: [{ id, principalId, kind, role, display, onBehalfOf, scopes, permissionMode, status, keyPrefix, expiresAt, revokedAt, createdAt }], pageInfo }
   app.get(`${kit.org}/keys`, kit.read(async (db, orgId, c) => {
     const { actor } = credentialOf(c);
     if (actor.kind !== "person" || actor.role !== "owner") throw new WriteError(403, "only an owner can list the keys");
     const { limit, after } = pageArgs(c);
     const rows = await db.select({
-      id: govKeys.id, principalId: govKeys.principalId, kind: govKeys.kind, role: govKeys.role, display: govKeys.display, onBehalfOf: govKeys.onBehalfOf, scopes: govKeys.scopes,
+      id: govKeys.id, principalId: govKeys.principalId, kind: govKeys.kind, role: govKeys.role, display: govKeys.display, onBehalfOf: govKeys.onBehalfOf, scopes: govKeys.scopes, permissionMode: govKeys.permissionMode,
       expiresAt: govKeys.expiresAt, revokedAt: govKeys.revokedAt, createdAt: govKeys.createdAt,
     }).from(govKeys).where(and(eq(govKeys.orgId, orgId), after ? gt(govKeys.id, after) : undefined)).orderBy(asc(govKeys.id)).limit(limit + 1);
     const { items, pageInfo } = pageOf(rows, limit);

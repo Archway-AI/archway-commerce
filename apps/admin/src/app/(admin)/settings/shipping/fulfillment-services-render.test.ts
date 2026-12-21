@@ -68,7 +68,7 @@ describe("fulfillment services on Shipping and delivery", () => {
     const out = html(await ShippingAndDelivery({ session }));
     expect(out).toContain('href="/settings/archway/shipping-providers"');
     expect(out).toContain("General profile");
-    expect(read.mock.calls.map((c) => c[1]).sort()).toEqual(["/fulfillment-services", "/locations?first=100", "/shipping", "/shop"]);
+    expect(read.mock.calls.map((c) => c[1]).sort()).toEqual(["/fulfillment-services", "/locations?first=100", "/shipping", "/shipping/managed", "/shop"]);
   });
 
   it("still renders the page when services cannot be read", async () => {

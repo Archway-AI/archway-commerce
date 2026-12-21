@@ -1,4 +1,4 @@
-import { readBoundedBody, readProxyJson } from "../../../../lib/request-body.ts";
+import { readBoundedBody, readProxyJson, UPLOAD_LIMIT } from "../../../../lib/request-body.ts";
 import { NextResponse } from "next/server";
 import { engineOrgFetch, engineOrgRequest } from "../../../../lib/engine.ts";
 import { routeSession } from "../../../../lib/principal.ts";
@@ -27,7 +27,7 @@ async function handle(
   // Pass multipart uploads straight through to the engine (used by POST /media/upload).
   const contentType = request.headers.get("content-type") ?? "";
   if (request.method === "POST" && contentType.toLowerCase().includes("multipart/form-data")) {
-    const bytes = await readBoundedBody(request);
+    const bytes = await readBoundedBody(request, path.join("/") === "media/upload" ? UPLOAD_LIMIT : undefined);
     if (bytes instanceof Response) return bytes;
     const form = await new Response(bytes, { headers: { "content-type": contentType } }).formData().catch(() => null);
     if (!form) return NextResponse.json({ error: "Invalid multipart body." }, { status: 400 });

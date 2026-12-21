@@ -44,7 +44,7 @@ import { attachContract } from "../subscriptions/contract-create.ts";
 import { requestedRecurringShipping, trialSignup } from "../subscriptions/checkout.ts";
 import { mailingAddress, mailingAddressFromStripe } from "../orders/address.ts";
 import type { StripeAddressDetails } from "../orders/address.ts";
-import { queueOrderCreated, queueOrderPaid } from "../orders/common.ts";
+import { queueOrderCreated, queueOrderPaid, type PaymentTiming } from "../orders/common.ts";
 import { attachStripeSaleIntent, orderOfPaymentIntent, recordStripeSale, routeMatches, stripeAccountFields, stripePaidMinor } from "../orders/payment-intents.ts";
 import { flagRefundBeyondEdits } from "../orders/refund.ts";
 import { assessOrder, lockChargeAssessment } from "../orders/risk.ts";
@@ -67,7 +67,7 @@ export type EventCtx = { orgId: string; eventId: string; eventCreatedAt?: Date; 
 export function orderMarket(checkout: typeof checkouts.$inferSelect, parts: { subtotal: bigint; discount: bigint; shipping: bigint; tax: bigint }) {
   const shopCurrency = checkout.shopCurrency?.trim() ?? null;
   const converted = shopCurrency !== null && shopCurrency !== checkout.currency.trim();
-  const shop = converted ? shopMoneyOf(parts, parseRate(checkout.exchangeRate), exponentsOf(checkout.currency, shopCurrency)) : null;
+  const shop = converted ? shopMoneyOf({ ...parts, tip: checkout.tipMinor }, parseRate(checkout.exchangeRate), exponentsOf(checkout.currency, shopCurrency)) : null;
   return {
     marketId: checkout.marketId, exchangeRate: checkout.exchangeRate, taxesIncluded: checkout.taxesIncluded,
     shopCurrency: shop ? shopCurrency : null,
@@ -129,7 +129,7 @@ const newOrder = insertShape(orders, [
   "paymentProvider", "providerAccountId", "merchantAccountId", "taxProvider", "taxAccountId", "stripeInvoiceId",
   "providerAmountTotalMinor", "providerSessionId", "providerPaymentId", "providerChargeId", "providerInvoiceId",
   "orgId", "id", "legacyId", "number", "checkoutId", "customerId", "email", "phone", "currency", "subtotalMinor", "discountMinor",
-  "shippingMinor", "shippingTaxMinor", "taxMinor", "totalMinor", "stripeAmountTotalMinor", "financialStatus", "attentionReason", "holdReason",
+  "shippingMinor", "shippingTaxMinor", "taxMinor", "totalMinor", "tipMinor", "stripeAmountTotalMinor", "financialStatus", "attentionReason", "holdReason",
   "shippingAddress", "billingAddress", "shippingMethod", "note", "attributes", "stripeCheckoutSessionId", "checkoutExperiments",
   "stripePaymentIntentId", "stripeChargeId", "agentSource", "agentProfileUrl", "placedAt", "createdAt", "updatedAt",
   "marketId", "exchangeRate", "taxesIncluded", "shopCurrency", "shopSubtotalMinor", "shopDiscountMinor", "shopShippingMinor", "shopTaxMinor", "shopTotalMinor",
@@ -228,6 +228,7 @@ export async function lockCartOf(tx: Tx, orgId: string, checkoutId: string): Pro
  */
 export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, opts: {
   settledBy?: boolean;
+  recovery?: boolean;
   livemode: boolean;
   beforeFinalStock?: () => Promise<void>;
 }): Promise<{ order: OrderRow; created: boolean } | null> {
@@ -401,7 +402,7 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   const placed = included?.lines ?? snapshot;
   const { landedCostProvider, landedCostAccountId, landedCostMode, landedCostQuoteId, dutyMinor, importTaxMinor, customsFeeMinor } = checkout;
   assertNoDoubleTaxation({ landedCostMode, taxMode: checkout.taxMode, taxMinor: tax, dutyMinor, importTaxMinor, customsFeeMinor });
-  const total = sumMinor([subtotal - discount + shipping + tax, dutyMinor, importTaxMinor, customsFeeMinor]);
+  const total = sumMinor([subtotal - discount + shipping + tax, checkout.tipMinor, dutyMinor, importTaxMinor, customsFeeMinor]);
   const stripeTotal = BigInt(session.amount_total ?? 0);
   const expectedGift = checkout.status === "expired" ? 0n : checkout.giftCardMinor;
   const coveredByGift = checkout.captureMethod !== "automatic" && session.amount_total === 0 && total === expectedGift &&
@@ -476,7 +477,7 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
     ...taxColumns(checkout), ...routeColumns(checkout), providerAmountTotalMinor: stripeTotal, providerSessionId: session.id,
     providerPaymentId: payment.paymentIntent, providerChargeId: chargeId, providerInvoiceId: invoiceId,
     orgId, id: orderId, legacyId: orderLegacyId, number: counters.orderNumber, checkoutId, customerId: customer?.id ?? null, email, phone, currency,
-    subtotalMinor: subtotal, discountMinor: discount, shippingMinor: shipping, shippingTaxMinor: shippingTax, taxMinor: tax, totalMinor: total,
+    subtotalMinor: subtotal, discountMinor: discount, shippingMinor: shipping, shippingTaxMinor: shippingTax, taxMinor: tax, tipMinor: checkout.tipMinor, totalMinor: total,
     captureMethod: coveredByGift ? "automatic" : checkout.captureMethod, authorizedMinor: authorized ? stripeTotal : 0n, authorizationExpiresAt,
     stripeAmountTotalMinor: !stripe ? null : stripeTotal, financialStatus: authorized ? "authorized" : "pending", attentionReason: reasons.length ? reasonText(reasons) : null,
     // Written now, not after the payment: paying the order runs the shop's automatic fulfilment, which must see the hold.
@@ -604,9 +605,11 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
       providerSessionId: session.id, providerPaymentId: paymentIntent, providerObjectId: paymentIntent, providerChargeId: chargeId,
       stripeSessionId: stripe ? session.id : null, stripeObjectId: stripe ? paymentIntent : null, createdAt: ctx.now,
     });
-  } else if (status === "paid") await settleLockedPayment(tx, ctx, flagged, payment, stripeTotal, "succeeded", session.currency ?? null, false, commitStock);
+  } else if (status === "paid") await settleLockedPayment(tx, ctx, flagged, payment, stripeTotal, "succeeded", session.currency ?? null, {
+    commitStock, timing: stripe && opts.settledBy && !opts.recovery ? "async" : "placement",
+  });
   else if (status === "unpaid") { if (!opts.settledBy) await settleLockedPayment(tx, ctx, flagged, payment, stripeTotal, "pending", session.currency ?? null); }
-  else if (stripeTotal === 0n && total === expectedGift) await settleLockedPayment(tx, ctx, flagged, payment, 0n, "succeeded", session.currency, false, commitStock);
+  else if (stripeTotal === 0n && total === expectedGift) await settleLockedPayment(tx, ctx, flagged, payment, 0n, "succeeded", session.currency, { commitStock });
 
   const [final] = await finalOrder(tx, orgId, orderId);
   await queueOrderCreated(tx, final, {}, createdEventId);
@@ -848,7 +851,7 @@ function assertAdyenRoute(ctx: EventCtx, row: Pick<OrderRow, "paymentProvider" |
 
 function directProvider(ctx: EventCtx) {
   const id = ctx.route?.paymentProvider;
-  return id === "braintree" || id === "nmi" || id === "authorizenet" ? id : null;
+  return id === "braintree" || id === "nmi" || id === "authorizenet" || id === "paypal" ? id : null;
 }
 
 function assertDirectRoute(ctx: EventCtx, row: Pick<OrderRow, "paymentProvider" | "providerAccountId" | "merchantAccountId">) {
@@ -864,18 +867,24 @@ function assertDirectRoute(ctx: EventCtx, row: Pick<OrderRow, "paymentProvider" 
  * `succeeded` is idempotent: once the order has captured its amount, a second call changes nothing.
  * A zero amount writes no transaction (a 100%-off order moves no money).
  */
-export async function settlePayment(tx: Tx, ctx: EventCtx, orderId: string, payment: string | SettlementIdentity, amount: bigint, outcome: "succeeded" | "pending" | "failed", providerCurrency: string | null = null, delayed = false) {
+export async function settlePayment(tx: Tx, ctx: EventCtx, orderId: string, payment: string | SettlementIdentity, amount: bigint, outcome: "succeeded" | "pending" | "failed", providerCurrency: string | null = null, asyncPayment = false) {
   const [locked] = await lockOrder(tx, ctx.orgId, orderId);
   if (!locked) throw new Error(`Order ${orderId} does not exist`);
   const order = unpackRow(orderFields, locked.fields);
   if (directProvider(ctx)) assertDirectRoute(ctx, order);
   else if (ctx.route?.paymentProvider === "adyen") assertAdyenRoute(ctx, order);
   else await assertStripeRoute(tx, ctx.orgId, order, ctx.route);
-  await settleLockedPayment(tx, ctx, order, payment, amount, outcome, providerCurrency, delayed);
+  const separate = order.draftOrderId || directProvider(ctx) || ctx.route?.paymentProvider === "adyen";
+  await settleLockedPayment(tx, ctx, order, payment, amount, outcome, providerCurrency, {
+    timing: asyncPayment ? "async" : separate ? "separate" : "placement",
+    delayed: asyncPayment && !order.draftOrderId,
+  });
 }
 
 /** settlePayment of an order row this transaction already holds locked, as it stands now. */
-async function settleLockedPayment(tx: Tx, ctx: EventCtx, order: OrderRow, payment: string | SettlementIdentity, amount: bigint, outcome: "succeeded" | "pending" | "failed", providerCurrency: string | null = null, delayed = false, commitStock?: () => Promise<void>) {
+async function settleLockedPayment(tx: Tx, ctx: EventCtx, order: OrderRow, payment: string | SettlementIdentity, amount: bigint, outcome: "succeeded" | "pending" | "failed", providerCurrency: string | null = null, {
+  commitStock, timing = "placement", delayed = false,
+}: { commitStock?: () => Promise<void>; timing?: PaymentTiming; delayed?: boolean } = {}) {
   const { orgId } = ctx;
   const orderId = order.id;
   if (order.captureMethod !== "automatic") return;
@@ -948,7 +957,7 @@ async function settleLockedPayment(tx: Tx, ctx: EventCtx, order: OrderRow, payme
       const [paid] = await tx.update(orders).set({ capturedMinor: gift, financialStatus: "paid", updatedAt: ctx.now }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderId))).returning();
       if (order.financialStatus !== "paid") {
         const risk = await assessOrder(tx, orgId, orderId, paid.updatedAt);
-        await queueOrderPaid(tx, risk.order, false, commitStock);
+        await queueOrderPaid(tx, risk.order, { timing, commitStock });
       }
     } else if (order.holdReason === null && !draftMismatch) {
       // A payment of nothing for an order that has a price is not a payment.
@@ -964,9 +973,9 @@ async function settleLockedPayment(tx: Tx, ctx: EventCtx, order: OrderRow, payme
   if (outcome === "succeeded") {
     const [paid] = await markOrderPaid(tx, orgId, orderId, String(amount + gift), ctx.now);
     // A payment that arrives for an order already cancelled (a link paid after the cancel) is money to give back, not a sale to report.
-    if (order.financialStatus !== "paid" && order.status !== "cancelled") await queueOrderPaid(tx, paid, true, commitStock);
+    if (order.financialStatus !== "paid" && order.status !== "cancelled") await queueOrderPaid(tx, paid, { timing, awaitsStripeRisk: true, commitStock });
   } else if (outcome === "failed") {
-    await cancelOrder(tx, ctx, order);
+    await cancelOrder(tx, ctx, order, { asyncPaymentFailed: timing === "async" });
     if (order.checkoutId) await finishTender(tx, orgId, order.checkoutId);
   }
 }
@@ -975,7 +984,7 @@ async function settleLockedPayment(tx: Tx, ctx: EventCtx, order: OrderRow, payme
  * A payment that failed after the order existed: the order is cancelled, its stock goes back on sale, its discount uses are given
  * back, and its cart is open again so the shopper can pay once more. Runs once: the order's status is the guard.
  */
-export async function cancelOrder(tx: Tx, ctx: EventCtx, order: OrderRow, opts: { voidMoney?: boolean } = {}) {
+export async function cancelOrder(tx: Tx, ctx: EventCtx, order: OrderRow, opts: { voidMoney?: boolean; asyncPaymentFailed?: boolean } = {}) {
   const { orgId } = ctx;
   if (order.status === "cancelled") return;
   // An order made from a draft has no checkout, so no cart to reopen and no discount uses to give back.
@@ -1007,7 +1016,7 @@ export async function cancelOrder(tx: Tx, ctx: EventCtx, order: OrderRow, opts: 
   await cancelOrderFraudEvaluations(tx, cancelled, ctx.now);
   await syncFulfillmentOrders(tx, cancelled, ctx.now); // the order's fulfilment orders close with it, so nothing is printed or fulfilled for a voided order
   await retireVoidedCards(tx, cancelled); // a card its hold voided stays disabled for good (src/giftcards/products.ts)
-  await queueEvent(tx, orgId, "orders/cancelled", orderPayload(cancelled, {restock: true, cancelled_by: "system"}));
+  await queueEvent(tx, orgId, "orders/cancelled", orderPayload(cancelled, { restock: true, cancelled_by: "system", ...(opts.asyncPaymentFailed ? { async_payment_failed: true } : {}) }));
 }
 
 /** The part of a Stripe refund object that is kept. */

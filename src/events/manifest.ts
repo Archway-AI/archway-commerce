@@ -12,7 +12,7 @@ import type { Rule } from "../governance/policy.ts";
 import { moduleActions, moduleReads } from "../modules/registry.ts";
 import type { Schema } from "./schema.ts";
 import { arr, bool, int, obj, str } from "./schema.ts";
-import { SCOPES } from "../governance/keys.ts";
+import { GRANTABLE_SCOPES, PERMISSION_MODES, SCOPES } from "../governance/keys.ts";
 import { ASSIGN_CONTRACT_APP, SUBSCRIPTION_PERSON_ONLY } from "../governance/person-only.ts";
 
 const uuid: Schema = { type: "string", format: "uuid" };
@@ -143,6 +143,8 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.package.create": E("Create a package (box, envelope or soft_package) with its inside size in millimetres and empty weight in grams. The default package is what checkout packs a live-rate parcel in; making one the default takes the mark from the old one.", "POST", "/packages", create("{ name, kind?, lengthMm, widthMm, heightMm, emptyWeightGrams?, isDefault? }")),
   "cm.package.update": E("Change a package; the fields left out keep their values.", "PATCH", "/packages/{id}", obj({ id: uuid, expectedVersion: version, body: body("{ name?, kind?, lengthMm?, widthMm?, heightMm?, emptyWeightGrams?, isDefault? }") }, ["id", "body"])),
   "cm.package.delete": E("Remove a package.", "DELETE", "/packages/{id}", obj({ id: uuid, expectedVersion: version }, ["id"])),
+  "cm.shipping.managed_enable": E("Enable Archway Shipping: open (or reconnect) the shop's managed label account and use it for live rates, labels and tracking. The store's name, email and phone go to the label provider. An owner's to ask.", "POST", "/shipping/managed/enable", obj({ rates: bool(), tracking: bool() })),
+  "cm.shipping.managed_disable": E("Disable Archway Shipping: disconnect the managed label account. Its labels stay and can still be voided. An owner's to ask.", "POST", "/shipping/managed/disable", obj({}, [])),
   "cm.shipping_label.buy": E("Buy a shipping label with the shop's own label provider (shipping.rateProvider): an outbound label of an order or one of its fulfilments, or a prepaid return label of a requested or open return (POST /returns/{returnId}/shipping-label). Bought from a quoted rate (rateId and shipmentId from POST /orders/{idOrNumber}/shipping-labels/rates) or directly from a carrier service (carrierCode and serviceCode). Idempotent on the target: asking again answers with the label it has (reused) and buys nothing; a purchase the provider did not confirm is asked again under the same reference. A purchased outbound label of a fulfilment gives the fulfilment its tracking.", "POST", "/orders/{idOrNumber}/shipping-labels", obj({
     idOrNumber: str("the order (outbound; a return label reads its order from the return)"), direction: { type: "string", enum: ["outbound", "return"] }, fulfillmentId: uuid, returnId: uuid, packageId: uuid, format: { type: "string", enum: ["pdf", "zpl", "png"] },
     rateId: str("the quoted rate's provider id"), shipmentId: str("the quoted rate's provider shipment id"), carrierCode: str(), serviceCode: str(), serviceName: str(),
@@ -191,16 +193,18 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
     [{ method: "POST", path: "/returns/{returnId}/refund" }],
   ),
   "cm.webhook.subscribe": E("Subscribe an address to an event topic (webhookSubscriptionCreate). The signing secret is shown once.", "POST", "/webhooks", create("{ topic, webhookSubscription: { callbackUrl, format, includeFields, metafieldNamespaces } }")),
-  "cm.key.scope_grant": E("Grant a key a scope: customer_pii lets an agent key read customers' personal data; finance lets an agent key or a staff person's key read the Finance pages. Only an owner may ask.", "POST", "/keys/{keyId}/scopes", obj({ keyId: uuid, scope: { type: "string", enum: [...SCOPES] } })),
+  "cm.key.scope_grant": E("Grant a key a scope: customer_pii lets an agent key read customers' personal data; finance lets an agent key or a staff person's key read the Finance pages. Only an owner may ask.", "POST", "/keys/{keyId}/scopes", obj({ keyId: uuid, scope: { type: "string", enum: [...GRANTABLE_SCOPES] } })),
   "cm.session.console_exchange": E("Exchange a verified Console access token for a short-lived person key.", "POST", "/admin/v1/session/console-exchange", obj({ role: { type: "string", enum: ["owner", "staff"] } })),
-  "cm.key.mint": E("Mint a key (a person's owner or staff key, or an agent key for a person). The secret is shown once, to the caller. Only an owner may ask.", "POST", "/keys", obj({ plan: obj({ kind: { type: "string", enum: ["person", "agent"] }, display: str(), role: { type: "string", enum: ["owner", "staff"] }, onBehalfOf: uuid, expiresAt: str("ISO 8601") }, ["kind", "display"]) })),
+  "cm.key.mint": E("Mint a key (a person's owner or staff key, or an agent key for a person). The secret is shown once, to the caller. Only an owner may ask.", "POST", "/keys", obj({ plan: obj({ kind: { type: "string", enum: ["person", "agent"] }, display: str(), role: { type: "string", enum: ["owner", "staff"] }, onBehalfOf: uuid, expiresAt: str("ISO 8601"), permissionMode: { type: "string", enum: [...PERMISSION_MODES] }, scopes: arr({ type: "string", enum: [...SCOPES] }) }, ["kind", "display"]) })),
   "cm.approval.close": E("End a request that Base still holds, here, when this server no longer takes Base's decisions. Needs a reason. Only an owner may ask; Base is told nothing.", "POST", "/approvals/{id}/close", obj({ requestId: uuid, reason: str(), by: obj({ id: str(), display: str() }) })),
   "cm.approval.release_refund_reservation": E("Match settled Stripe refunds to a closed Base refund reservation. Only an owner may ask.", "POST", "/approvals/{requestId}/release-refund-reservation", obj({ requestId: uuid, reason: str(), stripeRefundIds: arr(str()) })),
   "cm.order.clear_line_tax_review": E("Say what tax a line's original sale holds, when the engine could not read it back from Stripe, so edits and returns of the line may go on. Needs a reason. Only a person may ask.", "POST", "/orders/{id}/lines/{lineId}/clear-tax-review", obj({ id: str(), lineId: uuid, taxMinor: int("minor units"), reason: str() })),
+  "cm.key.access_set": E("Set a staff person's key's access: legacy_all reaches what the staff role opens; scoped reaches only the resource scopes it holds (write_x implies read_x). Only an owner may ask.", "POST", "/keys/{keyId}/access", obj({ keyId: uuid, permissionMode: { type: "string", enum: [...PERMISSION_MODES] }, scopes: arr({ type: "string", enum: [...SCOPES] }) }, ["keyId", "permissionMode", "scopes"])),
   "cm.key.revoke": E("Revoke a key and the agent keys that act for it. Only an owner may ask, and not for their own keys.", "POST", "/keys/{keyId}/revoke", obj({ keyId: uuid, requesterPrincipalId: uuid })),
   "cm.staff_preference.set": E("Set one of the caller's own preferences (saved views).", "PUT", "/preferences/{key}", obj({ principalId: uuid, key: str(), value: {}, expectedVersion: version }, ["principalId", "key", "value"])),
   "cm.staff_preference.delete": E("Remove one of the caller's own preferences.", "DELETE", "/preferences/{key}", obj({ principalId: uuid, key: str() })),
   "cm.tags.bulk_update": E("Add or remove tags across up to 100 orders, products or customers (tagsAdd / tagsRemove).", "POST", "/tags/bulk", create("{ resource, ids, addTags?, removeTags? }")),
+  "cm.product.bulk_edit": E("Edit up to 100 products and their variants atomically. The largest price change determines approval.", "POST", "/products/bulk-edit", create("{ rows: [{ productId, expectedProductVersion?, ...fields, variants?: [{ variantId, expectedVersion?, ...fields }] }] }")),
   "cm.product.bulk_status": E("Set status (active, draft or archived) on up to 100 products.", "POST", "/products/bulk-status", create("{ ids, status }")),
   "cm.order.bulk_status": E("Archive (close) or unarchive (open) up to 100 orders.", "POST", "/orders/bulk-status", create("{ ids, action }")),
   "cm.product_options.set": E("Replace a product's options, option values and variant grid in one transaction. Level depends on the largest price change.", "PUT", "/products/{productId}/options", obj({ productId: uuid, expectedVersion: version, body: body("{ options, variants }"), fromMinor: int("the old price of the variant whose price changes most, in minor units"), toMinor: int("that variant's new price in minor units") }, ["productId", "expectedVersion", "body"])),
@@ -208,14 +212,18 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.webhook.send_test": E("Send Shopify's sample payload for the subscription's topic to its address, signed as a delivery is (Send test notification).", "POST", "/webhooks/{webhookId}/test", obj({ id: uuid })),
   "cm.email.send_test": E("Send one test email to the shop's sender address (Settings > General) through the shop's email delivery settings. At most 5 in 10 minutes per shop; changes nothing.", "POST", "/settings-pages/email/test-send", obj({})),
   "cm.media.test_connection": E("Store a 1x1 image with the shop's media storage settings and delete it again, to check the storage works. At most 5 in 10 minutes per shop; changes nothing.", "POST", "/settings-pages/media/test-connection", obj({})),
+  "cm.payments.paypal_connect.start": E("Start PayPal Partner authorization.", "POST", "/payments/paypal-connect/start", obj({ live: bool(), returnOrigin: str() })),
   "cm.payments.stripe_connect.start": E("Start Stripe Standard authorization.", "POST", "/payments/stripe-connect/start", obj({ live: bool(), returnOrigin: str() })),
+  "cm.payments.paypal_connect.complete": E("Verify PayPal Partner authorization and connect the account.", "POST", "/payments/paypal-connect/complete", obj({ live: bool(), returnOrigin: str(), stateSha256: str(), nonceSha256: str(), merchantId: str() })),
   "cm.payments.stripe_connect.complete": E("Verify Stripe Standard authorization and connect the account.", "POST", "/payments/stripe-connect/complete", obj({ live: bool(), returnOrigin: str(), stateSha256: str(), nonceSha256: str(), codeSha256: str() })),
   "cm.finance.dispute_evidence.submit": E("Submit final Stripe dispute evidence.", "POST", "/finance/disputes/{disputeId}/evidence", obj({ disputeId: uuid, digest: str(), fileCount: int() })),
+  "cm.payments.paypal_connect.verify": E("Refresh PayPal account capabilities.", "POST", "/payments/paypal-connect/verify", obj({ live: bool(), accountId: uuid })),
   "cm.payments.stripe_connect.verify": E("Refresh Stripe account capabilities.", "POST", "/payments/stripe-connect/verify", obj({ live: bool(), accountId: uuid })),
+  "cm.payments.paypal_connect.disconnect": E("Disconnect PayPal and suspend new payments.", "POST", "/payments/paypal-connect/disconnect", obj({ live: bool(), accountId: uuid, previousDisconnect: { type: ["string", "null"] } })),
   "cm.payments.stripe_connect.disconnect": E("Suspend payments and revoke Stripe Standard access.", "POST", "/payments/stripe-connect/disconnect", obj({ live: bool(), accountId: uuid, previousDisconnect: { type: ["string", "null"] } })),
   "cm.payments.create_routing_rule": E("Create a payment routing rule with up to two fallback merchant accounts.", "POST", "/payments/routing-rules", create("priority, name, target, optional predicates, onInactiveTarget and ordered fallbacks")),
   "cm.payments.retire_routing_rule": E("Retire an active payment routing rule.", "POST", "/payments/routing-rules/{ruleId}/retire", obj({ ruleId: uuid })),
-  "cm.payments.test_connection": E("Check saved payment, tax, duty or fraud provider credentials. Each shop can run five checks every 10 minutes.", "POST", "/settings-pages/payment-provider/test-connection", { ...obj({ provider: { type: "string", enum: ["stripe", "braintree", "adyen", "nmi", "authorizenet", "avalara", "anrok", "zonos", "signifyd", "nofraud"] } }), additionalProperties: false }),
+  "cm.payments.test_connection": E("Check saved payment, tax, duty or fraud provider credentials. Each shop can run five checks every 10 minutes.", "POST", "/settings-pages/payment-provider/test-connection", { ...obj({ provider: { type: "string", enum: ["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal", "avalara", "anrok", "zonos", "signifyd", "nofraud"] } }), additionalProperties: false }),
   "cm.webhook.retry_delivery": E("Queue one delivery of a subscription again; it is sent with the body of its first try.", "POST", "/webhooks/{webhookId}/deliveries/{eventId}/retry", obj({ id: uuid, eventId: uuid })),
   "cm.webhook.unsubscribe": E("Remove a webhook subscription (webhookSubscriptionDelete).", "DELETE", "/webhooks/{webhookId}", obj({ id: uuid })),
   "cm.app.create": E("Make an app: a custom app (installed straight away, one access token shown once) or an oauth app (installed through /admin/oauth/authorize). The client secret is shown once. Only an owner may ask.", "POST", "/apps", create("{ title, kind: 'custom' | 'oauth', scopes, redirectUrls, appUrl, developerName }")),
@@ -339,6 +347,9 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.return.settle_exchange": E("Charge a positive exchange balance through Stripe (saved payment method or payment link).", "POST", "/returns/{returnId}/settle", obj({ returnId: uuid, amountMinor: int("amount owed in minor units"), mode: { type: "string", enum: ["auto", "saved_payment_method", "payment_link"] } }, ["returnId", "amountMinor"])),
   "cm.return_policy.set": E("Update the shop's return policy (window days, final-sale tags, restocking fee, return shipping, exchanges).", "PUT", "/return-policy", obj({ patch: body("returnWindowDays?, finalSaleTags?, restockingFeePercent?, freeReturnShipping?, returnShippingFeeMinor?, allowExchanges?"), expectedVersion: version }, ["patch"])),
   // Shopify importer (lane I).
+  "cm.customer_segment.create": E("Save a customer segment.", "POST", "/customer-segments", create("name, description?, queryAst")),
+  "cm.customer_segment.update": E("Update a customer segment.", "PATCH", "/customer-segments/{segmentId}", update("name?, description?, queryAst?")),
+  "cm.customer_segment.delete": E("Delete a customer segment.", "DELETE", "/customer-segments/{segmentId}", remove),
   "cm.customer.create": E("Create a customer (CustomerInput).", "POST", "/customers", create("CustomerInput")),
   "cm.customer.update": E("Update a customer.", "PATCH", "/customers/{customerId}", update("CustomerInput fields to change")),
   // Customer depth.
@@ -355,7 +366,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.customer.tax_exemptions_remove": E("Remove per-region tax exemptions from a customer (customerRemoveTaxExemptions).", "DELETE", "/customers/{customerId}/tax-exemptions", obj({ customerId: uuid, body: body("{ taxExemptions: TaxExemption[] }") })),
   "cm.customer.address_set_default": E("Make an address the customer's default (customerUpdateDefaultAddress).", "PUT", "/customers/{customerId}/default-address", obj({ customerId: uuid, addressId: uuid })),
   "cm.order.import": E("Record a historical order from another platform. No payment, stock or mail moves.", "POST", "/orders/import", create("the imported order")),
-  "cm.product_media.set": E("Replace a product's media.", "PUT", "/products/{productId}/media", obj({ id: uuid, body: body("{ media: [...] }") })),
+  "cm.product_media.set": E("Replace a product's media.", "PUT", "/products/{productId}/media", obj({ id: uuid, body: body("{ media: [{ originalSource, alt?, kind?: image|video|external_video|model_3d, previewUrl?, previewWidth?, previewHeight?, mimeType?, sources?, variantIds?, variantSkus? }], replace? }") })),
   "cm.import.record_run": E("Record an import run: what was read, what each record became, what was refused.", "POST", "/imports", create("the run's counts and report")),
   "cm.import.start": E("Queue a Shopify import or preview.", "POST", "/import-jobs", create("source mode, dryRun and sourceDigest")),
   "cm.import.upsert_record": E("Import a Shopify record by its source ID or handle.", "POST", "/imports/records", create("{ kind, ref, sourceId, data }")),
@@ -485,7 +496,7 @@ const READS: { name: string; path: string; summary: string }[] = [
 /** Actions only a person asks for. They stay in the action manifest (the ledger and approvals name them) but are no tool of the operator agent, whose key can never be the one that asks. */
 export const PERSON_ONLY: ReadonlySet<string> = new Set([
   "cm.key.scope_grant", "cm.notification.test_send", "cm.notification.update", "cm.notification.revert", "cm.function.install", "cm.shop.create", "cm.shop.disable", "cm.shop.domain_set", "cm.shop.domain_remove", "cm.session.console_exchange",
-  "cm.shop.console_bind", "cm.shop.console_unbind", "cm.shop.key_rotate", "cm.shop.keys_destroy", "cm.key.mint", "cm.key.revoke", "cm.import.start", "cm.approval.close",
+  "cm.shop.console_bind", "cm.shop.console_unbind", "cm.shop.key_rotate", "cm.shop.keys_destroy", "cm.key.mint", "cm.key.revoke", "cm.key.access_set", "cm.import.start", "cm.approval.close",
   "cm.approval.release_refund_reservation", "cm.giftcard.reissue_code", "cm.order.clear_line_tax_review", "cm.fraud.override_evaluation",
   "cm.landed_cost.waive_gate", "cm.landed_cost.recommit", "cm.orders.capture", "cm.orders.void",
   "cm.app.create", "cm.app.update", "cm.app.install", "cm.app.uninstall", "cm.app.rotate_secret", "cm.app.webhook_subscribe", "cm.app.webhook_unsubscribe", "cm.app.webhook_update",
@@ -493,6 +504,8 @@ export const PERSON_ONLY: ReadonlySet<string> = new Set([
   "cm.platform_app.create", "cm.platform_app.update", "cm.platform_app.rotate_secret", "cm.platform_app.disable", "cm.platform_app.install", "cm.platform_app.uninstall",
   "cm.packing_slip_template.set", "cm.packing_slip_template.reset",
   // Settings checks are a person's, as the Settings pages are: a send reaches a real mailbox.
+  "cm.shipping.managed_enable", "cm.shipping.managed_disable",
+  "cm.payments.paypal_connect.complete", "cm.payments.paypal_connect.disconnect", "cm.payments.paypal_connect.verify", "cm.payments.paypal_connect.start",
   "cm.payments.stripe_connect.complete", "cm.payments.stripe_connect.disconnect", "cm.payments.stripe_connect.verify", "cm.finance.dispute_evidence.submit", "cm.payments.stripe_connect.start", "cm.payments.create_routing_rule", "cm.payments.retire_routing_rule",
   "cm.email.send_test", "cm.media.test_connection", "cm.payments.test_connection",
   // A subscription contract's draft, a new contract, next billing date, unskip and a billing attempt: a person's, refused for an agent before submit.

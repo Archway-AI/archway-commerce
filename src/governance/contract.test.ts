@@ -149,6 +149,18 @@ describe("the governance port: one contract, two deciders", () => {
         assert.deepEqual(await events(t.db, o.id), ["denied", "denied", "denied"]);
       });
 
+      test("a bulk price edit cannot bypass an observe-only price policy", async () => {
+        const o = await h.org();
+        const action = "cm.product.bulk_edit";
+        const params = { maxPriceChangePercent: 2 };
+        await o.configure({ [action]: { level: 2 }, "cm.price.set": { level: 0 } });
+        assert.equal((await o.rt.gov.preview(action, {}, o.staff)).decision, "allow");
+        assert.equal((await o.rt.gov.preview(action, params, o.staff)).decision, "deny");
+        await refused(governed(o.rt, { action, params, actor: o.staff, idempotencyKey: key() }),
+          kind === "base" ? "separate_approvals" : "observe_only", kind === "base" ? 409 : 403);
+        assert.deepEqual(o.calls, []);
+      });
+
       test("a bound credential move respects the settings policy", async () => {
         const o = await h.org();
         const action = "cm.shop.secret_set";

@@ -64,11 +64,17 @@ describe("Finance disputes", () => {
     expect(financeRead).toHaveBeenLastCalledWith(expect.anything(), `disputes/${encodeURIComponent(dispute.id)}`);
   });
 
-  it.each(["adyen", "braintree"] as const)("shows the enabled %s form", async paymentProvider => {
+  it.each(["adyen", "braintree", "paypal"] as const)("shows the enabled %s form", async paymentProvider => {
     const out = await detail({ paymentProvider, canSubmitEvidence: true });
     expect(out).toContain("Review evidence");
-    expect(out).toContain(paymentProvider === "adyen" ? "to Adyen" : "to Braintree");
+    expect(out).toContain(paymentProvider === "adyen" ? "to Adyen" : paymentProvider === "paypal" ? "to PayPal" : "to Braintree");
     expect(out.includes("image/png")).toBe(paymentProvider !== "adyen");
+  });
+
+  it("directs PayPal merchants to the Resolution Center when evidence is unavailable", async () => {
+    const out = await detail({ paymentProvider: "paypal", providerDisputeId: "PP-R-12345", canSubmitEvidence: false });
+    expect(out).toContain("PayPal Resolution Center");
+    expect(out).not.toContain("Review evidence");
   });
 
   it("keeps the Stripe action for older responses", async () => {

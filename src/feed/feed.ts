@@ -16,6 +16,7 @@ import { CHECKOUT_CURRENCIES } from "../money/currencies.ts";
 import { fixedDecimal } from "../format.ts";
 import type { Db } from "../db/client.ts";
 import { shops } from "../db/schema.ts";
+import { PRODUCT_STILL_URL, stillUrl } from "../catalog/media-view.ts";
 
 export type Platform = "google" | "meta" | "acp";
 export type FeedRow = Record<string, string>;
@@ -59,8 +60,7 @@ async function queryRawFeed(db: Db, orgId: string): Promise<Raw[]> {
     select v.legacy_id::text as variant_legacy, p.legacy_id::text as product_legacy, p.handle, p.title as product_title, v.title as variant_title,
       p.description, p.description_html, p.vendor, p.product_type, v.sku, v.barcode, v.price_minor::text as price, v.compare_at_minor::text as compare_at, v.currency::text as currency,
       v.weight_grams as weight,
-      coalesce((select m.url from base.cm__media m where m.org_id = v.org_id and m.id = v.media_id),
-               (select m.url from base.cm__media m where m.org_id = p.org_id and m.product_id = p.id and m.kind = 'image' order by m.position, m.legacy_id limit 1)) as image,
+      coalesce((select ${stillUrl(sql`m`)} from base.cm__media m where m.org_id = v.org_id and m.id = v.media_id), ${PRODUCT_STILL_URL}) as image,
       coalesce((select sum(greatest(l.on_hand - l.committed - l.reserved, 0)) from base.cm__inventory_levels l where l.org_id = v.org_id and l.variant_id = v.id), 0)::text as sellable,
       v.inventory_tracked as tracked, v.inventory_policy as policy,
       (select count(*)::int from base.cm__variants x where x.org_id = p.org_id and x.product_id = p.id) as options,

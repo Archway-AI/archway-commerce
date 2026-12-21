@@ -18,7 +18,9 @@ const unavailable = () => new CheckoutRefused("payments_unavailable", "Payment i
 export async function hostedGateway(db: Db, deps: CheckoutDeps, checkout: Pick<Checkout,
   "orgId" | "paymentProvider" | "providerAccountId" | "merchantAccountId" | "currency">) {
   const { orgId, paymentProvider, providerAccountId: accountId, merchantAccountId } = checkout;
-  const config = deps.hostedCard;
+  const config = paymentProvider === "paypal" && deps.paypal
+    ? { provider: "paypal" as const, live: deps.paypal.live } : deps.hostedCard;
+  if (paymentProvider === "paypal" && deps.paypal?.accountId !== accountId) return;
   if (!accountId || !merchantAccountId || !config || config.provider !== paymentProvider || !deps.registry) return;
   const [account] = await db.select({ currency: paymentMerchantAccounts.currency })
     .from(paymentAccounts).innerJoin(paymentMerchantAccounts, and(
@@ -83,7 +85,7 @@ export async function confirmHostedCard(db: Db, gateway: PaymentGatewayPort, che
   if (!result.ok) {
     const { error } = result;
     if ((error.kind === "retryable" && error.outcome === "unknown") || (error.kind === "provider" && error.unknown)) return "pending";
-    await withTx(db, tx => releaseCheckout(tx, checkout.orgId, checkout.id, { stripeSessionId: sessionId, route: checkout }));
+    await withTx(db, tx => releaseCheckout(tx, checkout.orgId, checkout.id, { stripeSessionId: sessionId, route: checkout, paypalRefused: gateway.route.paymentProvider === "paypal" }));
     return "refused";
   }
   await settleGatewayCheckout(db, gateway.route, result.value, new Date());

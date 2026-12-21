@@ -20,6 +20,7 @@ import { OWNER_ONLY_REASON } from "./policy.ts";
 import { GovernanceError } from "./port.ts";
 import { isOwnerPerson, principalIdOf } from "./port.ts";
 import { isOwnerKeyNow } from "./keys.ts";
+import { requireStaffScopes } from "./staff-scopes.ts";
 import type { Actor, Governance, GovRequest, Outcome, Params } from "./port.ts";
 import { assertCloseMode } from "./close-request.ts";
 import { failureOf, messageWithoutParams, UNKNOWN_OUTCOME } from "./failure.ts";
@@ -197,6 +198,7 @@ async function governedOnce(rt: GovRuntime, input: { action: ActionName; params:
   requireSubscriptionPerson(input.action, input.actor);
   requireContractAppAssigner(input.action, input.actor);
   requireOwnerOnly(input.action, input.actor, true);
+  requireStaffScopes(input.actor, input.action, input.params);
   if (needsOwner(input.action, input.actor)) throw new GovernanceError(403, "owner_only", OWNER_ONCE_MESSAGE);
   if (!rt.executors[input.action]) throw new GovernanceError(503, "no_executor", `${input.action} cannot run on this server`);
   return progress(rt, await rt.gov.submit(input), input.actor);
@@ -225,7 +227,12 @@ function endedWith(request: GovRequest, error: unknown): Governed {
 /** A person decides. An approved request that is Commerce's to run runs now; a failure is on the returned request, not thrown. */
 async function decideAndRunOnce(rt: GovRuntime, orgId: string, requestId: string, approver: Actor, verdict: "approve" | "reject", note?: string): Promise<Governed> {
   // Anyone who may decide may reject; only an owner approves an owner-only action, in either governance mode.
-  if (verdict === "approve" && !isOwnerPerson(approver)) requireOwnerOnly((await rt.gov.get(orgId, requestId)).action, approver, false);
+  if (verdict === "approve" && !isOwnerPerson(approver)) {
+    const asked = await rt.gov.get(orgId, requestId);
+    requireOwnerOnly(asked.action, approver, false);
+    // A scoped staff key approves only what it could have asked for itself.
+    requireStaffScopes(approver, asked.action, asked.params);
+  }
   const decided = await rt.gov.decide(orgId, requestId, approver, verdict, note);
   if (decided.status === "rejected") return { kind: "ended", request: decided };
   if (decided.status !== "approved") return progress(rt, decided, approver);
@@ -272,6 +279,7 @@ async function runApprovedOnce(rt: GovRuntime, orgId: string, requestId: string,
   if (by) requireContractAppAssigner(request.action, by);
   // The agent that asked may run its own approved request; another agent, a staff person or an app may not.
   if (by) requireOwnerOnly(request.action, by, isRequester(request, by));
+  if (by) requireStaffScopes(by, request.action, request.params);
   const onlyRequester = () => { if (by && isRequesterOnly(request) && !isRequester(request, by)) throw new GovernanceError(403, "requester_only", "this action's result is shown once, to the person who asked for it: they run it"); };
   if (!isRunnable(request.status)) {
     // A stored one-time result is replayed to the requester only (REV-06), never to someone else who asks (REV-16 replay).

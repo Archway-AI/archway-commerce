@@ -6,7 +6,8 @@ import type { RoutedShop } from "../shop/resolve.ts";
 import type { Db } from "../db/client.ts";
 import { shops } from "../db/schema.ts";
 import { esc, logoHosts, page, safeLogoUrl, siteHeader, summaryHtml, formatMoney } from "./pages.ts";
-import { assetUrl } from "./asset-names.ts";
+import { storedExponent } from "../money/currencies.ts";
+import { assetUrl, STRIPE_ENTRY } from "./asset-names.ts";
 import type { PaymentProviderId } from "./asset-names.ts";
 import { addressFormat, countryName, deliveryFieldsHtml, formatKeyOf, requiredAttr } from "./address-format.ts";
 import type { Brand, SummaryLine } from "./pages.ts";
@@ -156,6 +157,7 @@ export function checkoutFraudDevice(
 }
 
 export type CheckoutCspOptions = {
+  tipping?: boolean;
   addressAutocomplete?: boolean;
   logoUrl?: string | null;
   /** The provider frozen on the checkout (ADR §7); Stripe when absent. Only that provider's hosts are allowed. */
@@ -193,6 +195,12 @@ function adyenCdn(live: boolean, origin: string | undefined): string {
 function providerDirectives(provider: PaymentProviderId, opts: CheckoutCspOptions) {
   const live = opts.live === true;
   switch (provider) {
+    case "paypal": {
+      if (!opts.cspNonce || !NONCE.test(opts.cspNonce)) throw new CheckoutCspError("PayPal needs a fresh response nonce");
+      const hosts = ["https://www.paypal.com", ...(!live ? ["https://www.sandbox.paypal.com"] : []), "https://www.paypalobjects.com"];
+      const scripts = [...hosts, `'nonce-${opts.cspNonce}'`];
+      return { script: scripts, frame: hosts, child: hosts, connect: hosts, img: hosts, style: scripts, formAction: "'none'" };
+    }
     case "nmi": {
       const host = "https://secure.networkmerchants.com";
       return { script: [host], frame: [host], child: null, connect: [host], img: [], style: [], formAction: "'none'" };
@@ -268,7 +276,7 @@ export function checkoutCsp(images: PageContext["images"], opts: CheckoutCspOpti
     `style-src ${["'self'", ...add.style].join(" ")}`,
     opts.fastlane === true ? "font-src 'self' https://*.paypalobjects.com" : "font-src 'self'",
     "base-uri 'none'",
-    `form-action ${add.formAction}`,
+    `form-action ${opts.tipping ? "'self'" : add.formAction}`,
     "frame-ancestors 'none'",
     "object-src 'none'",
   ].join("; ");
@@ -358,7 +366,7 @@ export const providerConfig = (c: CheckoutClient) => ({ provider: c.provider, li
   ...(c.provider === "adyen" && c.clientKey ? { clientKey: c.clientKey, environment: c.live ? "live" : "test" } : {}) });
 
 const clientAttributes = (c: CheckoutClient | undefined) => c
-  ? ` data-payment-provider="${esc(c.provider)}" data-provider-config="${esc(JSON.stringify(providerConfig(c)))}" data-provider-src="${esc(c.adapterSrc)}"${c.revision ? ` data-revision="${esc(c.revision ?? "")}"` : ""}${c.provider === "braintree" ? ` data-amount="${esc(c.amount ?? "")}"` : ""}${c.provider === "braintree" || (c.provider === "adyen" && c.cspNonce) ? ` data-csp-nonce="${esc(c.cspNonce ?? "")}"` : ""}${c.provider === "adyen" && c.expressWallets ? ` data-express-wallets="${esc(c.expressWallets.join(","))}"` : ""}`
+  ? ` data-payment-provider="${esc(c.provider)}" data-provider-config="${esc(JSON.stringify(providerConfig(c)))}" data-provider-src="${esc(c.adapterSrc)}"${c.revision ? ` data-revision="${esc(c.revision ?? "")}"` : ""}${c.provider === "braintree" ? ` data-amount="${esc(c.amount ?? "")}"` : ""}${c.provider === "braintree" || c.provider === "paypal" || (c.provider === "adyen" && c.cspNonce) ? ` data-csp-nonce="${esc(c.cspNonce ?? "")}"` : ""}${c.provider === "adyen" && c.expressWallets ? ` data-express-wallets="${esc(c.expressWallets.join(","))}"` : ""}`
   : "";
 
 /** Whether the page has the Address Element: the setting is on and the page collects a delivery address. The page's policy follows this. */
@@ -393,7 +401,7 @@ export function checkoutPage({ checkout: c, clientSecret, sessionId, publishable
   const header = layout?.headerLayout === "inline" ? siteHeader(shell) : "";
   const summary = summaryHtml({
     currency: c.currency, lines, subtotalMinor: c.subtotalMinor, discountMinor: c.discountMinor, discountCodes: c.discountCodes,
-    shippingMinor: c.shippingMinor, taxMinor: c.taxMinor ?? 0n, giftCardMinor: c.giftCardMinor, totalMinor: due,
+    tipMinor: c.tipMinor, shippingMinor: c.shippingMinor, taxMinor: c.taxMinor ?? 0n, giftCardMinor: c.giftCardMinor, totalMinor: due,
     // Tax follows the delivery address on a page that asks for one: until the Session has it, the figure is an estimate.
     checkout: { estimatedTax: Boolean(collectAddress), compact },
   });
@@ -426,10 +434,18 @@ ${c.giftCardMinor ? "" : c.mode === "subscription" ? subscriptionMethods(c) : `<
   };
   const duties = c.landedCostMode === "ddp" ? `<p>Duties and import taxes included · ${esc(formatMoney(c.landedCostMinor ?? 0n, c.currency))}</p>`
     : c.landedCostMode === "dap" ? `<p>Duties and taxes will be collected on delivery.${c.landedCostEstimateMinor != null ? ` Estimated at ${esc(formatMoney(c.landedCostEstimateMinor, c.currency))}.` : ""}</p>` : "";
+  const tipping = c.tipping;
+  const digits = tipping?.tippingEnabled ? storedExponent(c.currency) : 0;
+  const tipForm = tipping?.tippingEnabled ? `<form class="step" id="tip-form" method="post">
+<fieldset class="methods"><legend>${esc(tipping.tippingLabel ?? "Add a tip")}</legend>
+<div class="discount-row"><button class="button secondary" formnovalidate name="bps" value="0">No tip</button>
+${tipping.tippingPresets.map(bps => `<button class="button secondary" formnovalidate name="bps" value="${bps}">${bps / 100}%</button>`).join("")}</div>
+${tipping.tippingCustomEnabled ? `<label class="field">Custom tip (${esc(c.currency)}, up to ${tipping.tippingMaxBps / 100}%)<input name="amount" inputmode="decimal" data-digits="${digits}" pattern="[0-9]+${digits ? `([.,][0-9]{1,${digits}})?` : ""}" maxlength="16" required><input type="hidden" name="minor"></label>
+<button class="button secondary" name="bps" value="custom">Apply tip</button>` : ""}</fieldset></form>` : "";
   const appearance = theme?.style ? ` data-stripe-appearance="${esc(JSON.stringify(theme.stripeAppearance))}"` : "";
   const body = `<div class="layout${compact ? " compact" : ""}" id="checkout-root"${c.landedCostMode === "ddp" ? ` data-ddp="1"` : ""}${appearance}${marketing}${fakeStripe ? ` data-stripe-src="${ASSET_PATH}/fake-stripe.js"` : ""}${stripeAccount ? ` data-stripe-account="${esc(stripeAccount)}"` : ""} data-publishable-key="${esc(publishableKey)}" data-client-secret="${esc(clientSecret)}" data-session-id="${esc(sessionId)}"${clientAttributes(client)}${fraudDevice ? ` data-fraud-session="${esc(fraudDevice.sessionId)}"` : ""} data-gift-card="${c.giftCardMinor ? "1" : "0"}"${c.mode === "subscription" ? ` data-subscription="1"` : ""} data-shipping="${collectAddress ? "1" : "0"}" data-phone="${esc(c.shippingPhone)}" data-currency="${esc(c.currency)}" data-analytics="${esc(JSON.stringify(analytics))}"${assumeConsent ? ` data-assume-consent="1"` : ""}${consentMode === "opt_out" ? ` data-consent-mode="opt_out"` : ""}${addressElement ? ` data-address-autocomplete="1"` : ""}${withPixels ? ` data-pixels="${esc(JSON.stringify(withPixels))}"` : ""}>
 ${header}<main id="main" class="form-col">
-<form id="checkout-form" novalidate aria-label="Checkout">
+${tipForm}<form id="checkout-form" novalidate aria-label="Checkout">
 ${blocks?.html.before_express_checkout ?? ""}<section class="step" id="express" data-archway-slot="express-pay" aria-labelledby="express-h" hidden><h2 id="express-h"${compact ? "" : ` class="sr-only"`}>Express checkout</h2><div id="express-element" class="slot"></div><p class="or"><span>${compact ? "OR" : "or pay another way"}</span></p></section>
 ${contactSection(c.buyerEmail, checked, c.formSettings?.emailMarketingLabel, compact)}${delivery}${duties}
 <section class="step" data-archway-slot="payment" aria-labelledby="payment-h"><h2 id="payment-h">Payment</h2><p class="hint">All transactions are secure and encrypted.</p><div id="payment-element" class="slot"></div></section>
@@ -446,14 +462,16 @@ ${blocks?.html.before_pay_button ?? ""}<button type="submit" id="pay" class="but
 <div class="summary-body" id="summary-body">${summary}${blocks?.html.after_order_summary ?? ""}</div>
 </aside>
 </div>`;
-  const preload = client ? `<link rel="modulepreload" href="${esc(client.adapterSrc)}">` : "";
+  const bundled = client?.provider === "stripe";
+  const script = bundled ? `${ASSET_PATH}/${STRIPE_ENTRY.file}` : assetUrl("checkout.js");
+  const preload = client && !bundled ? `<link rel="modulepreload" href="${esc(client.adapterSrc)}">` : "";
   return page("Checkout", body, {
     ...shell,
     bodyClass: "checkout",
-    // One script: the module. It inserts Stripe.js itself, after its 8 s deadline and its load and error listeners exist (R10), from
+    // The tip module restores the cart URL before checkout.js starts. Checkout inserts Stripe.js after its listeners exist, from
     // https://js.stripe.com only (never bundled). The module does not block first paint.
     // With custom pixels, their host (pixels.js) comes first: module scripts run in order, so it listens before checkout.js sends an event.
-    head: `${preload}${withPixels ? `<script type="module" src="${ASSET_PATH}/pixels.js"></script>` : ""}<script type="module" src="${assetUrl("checkout.js")}"></script>${theme?.style ?? ""}${blocks?.style ?? ""}`,
+    head: `${preload}${tipForm ? `<link rel="stylesheet" href="${assetUrl("tip.css")}"><script type="module" src="${assetUrl("tip.js")}"></script>` : ""}${withPixels ? `<script type="module" src="${ASSET_PATH}/pixels.js"></script>` : ""}<script type="module" src="${script}"></script>${theme?.style ?? ""}${blocks?.style ?? ""}`,
   });
 }
 

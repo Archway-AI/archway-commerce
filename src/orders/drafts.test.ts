@@ -236,7 +236,7 @@ describe("draft orders", () => {
     const settled = stripeEvent("checkout.session.async_payment_succeeded", { ...session, payment_intent: intent });
     assert.equal((await deliver(w.app, w.shop.orgId, settled)).status, 200);
     assert.deepEqual(await orderOf(done.order.id), { ...first, stripePaymentIntentId: intent, providerPaymentId: intent });
-    assert.equal((await w.events("orders/paid")).filter((event) => event.number === first.number).length, 1);
+    assert.deepEqual((await w.events("orders/paid")).filter((event) => event.number === first.number).map(event => event.separate_payment), [true]);
   });
 
   test("a draft order is assessed at placement and held when its stored charge is highest risk", async () => {
@@ -273,7 +273,7 @@ describe("draft orders", () => {
     assert.equal((await deliver(w.app, w.shop.orgId, failed)).status, 200);
     assert.equal((await orderOf(done.order.id)).status, "cancelled");
     assert.deepEqual(await w.level(w.shop.B.id), before);
-    assert.ok((await w.events("orders/cancelled")).some((p) => p.order_number === done.order.number));
+    assert.ok((await w.events("orders/cancelled")).some((p) => p.order_number === done.order.number && p.async_payment_failed === true));
     assert.deepEqual(await w.violations(), []);
   });
 

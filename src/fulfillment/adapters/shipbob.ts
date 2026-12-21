@@ -17,7 +17,17 @@ import type { EventInput } from "../events.ts";
 import { FulfillmentPortError } from "../port.ts";
 import type { FulfillmentPort, Shipment, ShipmentRequest, Tracking } from "../port.ts";
 
-export type ShipBobConfig = { token: string; channelId?: string | number; baseUrl?: string; timeoutMs?: number; shippingMethod?: string; fetch?: typeof fetch };
+/** ShipBob's API hosts. A sandbox token only works on the sandbox host, a production token only on the production host. */
+export const SHIPBOB_HOSTS = { production: "https://api.shipbob.com", sandbox: "https://sandbox-api.shipbob.com" } as const;
+export type ShipBobEnvironment = keyof typeof SHIPBOB_HOSTS;
+
+/** The host for a stored shipping.shipbobEnvironment: sandbox only when it says so exactly, production otherwise (unset, or anything else). */
+export const shipBobBaseUrl = (environment: string | undefined): string => environment === "sandbox" ? SHIPBOB_HOSTS.sandbox : SHIPBOB_HOSTS.production;
+
+/** `baseUrl` (a test's local server) wins over `environment`; production when neither is set. */
+export type ShipBobConfig = {
+  token: string; channelId?: string | number; environment?: ShipBobEnvironment; baseUrl?: string; timeoutMs?: number; shippingMethod?: string; fetch?: typeof fetch;
+};
 
 type ShipBobTracking = { carrier?: string | null; tracking_number?: string | null; tracking_url?: string | null; shipping_date?: string | null };
 type ShipBobShipment = { id?: number | string; order_id?: number | string; reference_id?: string; status?: string; status_details?: unknown; tracking?: ShipBobTracking | null; delivery_date?: string | null; actual_fulfillment_date?: string | null };
@@ -104,7 +114,7 @@ export class ShipBobFulfillmentProvider implements FulfillmentPort {
     if (typeof config?.token !== "string" || !config.token.trim()) throw new Error("ShipBob needs an API token");
     this.token = config.token.trim();
     this.channelId = config.channelId === undefined || config.channelId === null || config.channelId === "" ? null : String(config.channelId);
-    this.baseUrl = (config.baseUrl ?? "https://api.shipbob.com").replace(/\/+$/, "");
+    this.baseUrl = (config.baseUrl ?? shipBobBaseUrl(config.environment)).replace(/\/+$/, "");
     this.timeoutMs = config.timeoutMs ?? 10_000;
     this.shippingMethod = config.shippingMethod ?? "Standard";
     this.fetcher = config.fetch ?? fetch;

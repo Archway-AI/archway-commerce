@@ -45,14 +45,19 @@ export function attemptMatchesCheckout(attempt: CheckoutRoute, checkout: Checkou
  *
  * Lock order is the cart row, then the checkout row, the same as `prepare` in start.ts; the opposite order deadlocks with it.
  */
-export async function releaseCheckout(tx: Tx, orgId: string, checkoutId: string, expect?: { stripeSessionId: string | null; route?: CheckoutRoute }, finalAttempt?: Extract<AgentPaymentStatus, "declined" | "canceled" | "abandoned">, terminalPaymentId?: string): Promise<boolean> {
+export async function releaseCheckout(tx: Tx, orgId: string, checkoutId: string, expect?: { stripeSessionId: string | null; route?: CheckoutRoute; paypalRefused?: boolean }, finalAttempt?: Extract<AgentPaymentStatus, "declined" | "canceled" | "abandoned">, terminalPaymentId?: string): Promise<boolean> {
   const [cart] = await tx.select({ id: carts.id }).from(carts).where(and(eq(carts.orgId, orgId),
     eq(carts.id, tx.select({ id: checkouts.cartId }).from(checkouts)
       .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId)))))).for("update");
   if (!cart) return false;
-  const [locked] = await tx.select({ ...checkoutSession, providerPaymentId: checkouts.providerPaymentId }).from(checkouts)
+  const [locked] = await tx.select({ ...checkoutSession, version: checkouts.version, providerPaymentId: checkouts.providerPaymentId }).from(checkouts)
     .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId), eq(checkouts.status, "open"))).for("update");
   if (!locked || (expect && locked.stripeSessionId !== expect.stripeSessionId) || (expect?.route && !sameRoute(locked, expect.route))) return false;
+  // Claiming revision 1 precedes the Orders API write. Keep the hold through an uncertain outcome,
+  // including when the shopper reloads while PayPal is still capturing or authorizing.
+  if (locked.paymentProvider === "paypal" && (locked.version > 1 || locked.providerPaymentId)) {
+    if (locked.providerPaymentId ? terminalPaymentId !== locked.providerPaymentId : !expect?.paypalRefused) return false;
+  }
   // A Commerce session cannot be charged after closure. The sale takes the checkout lock before
   // marking sent, so any sent or uncertain write must keep the hold, including during a reload.
   const hosted = locked.paymentProvider === "nmi" || locked.paymentProvider === "authorizenet";

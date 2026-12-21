@@ -8,27 +8,46 @@ import { withOrg } from "../db/org-scope.ts";
 import { govKeyOrg } from "../db/preorg.ts";
 import { govKeys } from "../db/schema.ts";
 import type { Actor } from "./port.ts";
+import { isResourceScope, isScope } from "./staff-roles.ts";
+import type { PermissionMode, Scope } from "./staff-roles.ts";
 
 export const KEY_PREFIX = "cmk_";
 export const hashKey = (key: string): string => createHash("sha256").update(key, "utf8").digest("hex");
 export const looksLikeKey = (value: string): boolean => /^cmk_[A-Za-z0-9_-]{43}$/.test(value);
 
-/**
- * What a key may be granted. `customer_pii`: read customers' personal data (email, name, phone, address); without it an agent's reads have those
- * fields empty. `finance`: read the Finance pages (balance, payouts, transactions, disputes), Shopify's "View payouts" permission.
- */
-export const SCOPES = ["customer_pii", "finance"] as const;
-export type Scope = (typeof SCOPES)[number];
-export const isScope = (value: unknown): value is Scope => typeof value === "string" && (SCOPES as readonly string[]).includes(value);
+export { GRANTABLE_SCOPES, isGrantableScope, isRolePresetName, isScope, PERMISSION_MODES, RESOURCE_SCOPES, ROLE_PRESETS, SCOPES } from "./staff-roles.ts";
+export type { GrantableScope, PermissionMode, ResourceScope, RolePreset, RolePresetName, Scope } from "./staff-roles.ts";
 
-/** Which keys may hold each scope, and why the others may not. People already see customers' data; an owner already sees the finances. */
-const HOLDERS: Record<Scope, { may: (key: { kind: string; role: string }) => boolean; refusal: string }> = {
+/** Which keys may hold each scope, and why the others may not. People already see customers' data; an owner already sees the finances and every resource. */
+const RESOURCE_HOLDER = {
+  may: (k: { kind: string; role: string }) => k.kind === "person" && k.role === "staff",
+  refusal: "resource scopes go to a staff person's key: an owner reaches every resource and an agent follows the person it acts for",
+};
+const HOLDERS: Record<"customer_pii" | "finance", { may: (key: { kind: string; role: string }) => boolean; refusal: string }> = {
   customer_pii: { may: (k) => k.kind === "agent", refusal: "only an agent key takes customer_pii: people already see what their role allows" },
   finance: { may: (k) => k.kind === "agent" || k.role === "staff", refusal: "finance is granted to an agent key or a staff person's key: an owner already sees the finances" },
 };
 
 /** Why `key` may not be granted `scope`, or null when it may. */
-export const scopeRefusal = (key: { kind: string; role: string }, scope: Scope): string | null => (HOLDERS[scope].may(key) ? null : HOLDERS[scope].refusal);
+export const scopeRefusal = (key: { kind: string; role: string }, scope: Scope): string | null => {
+  const holder = isResourceScope(scope) ? RESOURCE_HOLDER : HOLDERS[scope];
+  return holder.may(key) ? null : holder.refusal;
+};
+
+/** A staff key's access as an owner sets it: a mode and the scopes it holds. Only a staff person's key takes `scoped`. */
+export type StaffAccess = { permissionMode: PermissionMode; scopes: readonly Scope[] };
+
+/** Why `key` may not have `access`, or null when it may. Every scope must be one the key may hold; a scoped key needs at least one resource scope. */
+export function accessRefusal(key: { kind: string; role: string }, access: StaffAccess): string | null {
+  if (access.permissionMode === "scoped" && !(key.kind === "person" && key.role === "staff")) return "only a staff person's key is scoped: an owner reaches everything and an agent follows the person it acts for";
+  if (access.permissionMode === "scoped" && !access.scopes.some(isResourceScope)) return "a scoped staff key needs at least one resource scope";
+  if (access.permissionMode === "legacy_all" && access.scopes.some(isResourceScope)) return "resource scopes limit a scoped key only: choose permissionMode scoped";
+  for (const scope of access.scopes) {
+    const refused = scopeRefusal(key, scope);
+    if (refused) return refused;
+  }
+  return null;
+}
 
 export type NewKey = {
   orgId: string; kind: "person" | "agent"; display: string; role?: "owner" | "staff"; onBehalfOf?: string; expiresAt?: Date;
@@ -38,6 +57,8 @@ export type NewKey = {
   principalId?: string;
   /** "console": minted by the Console exchange, so unbinding its Console store or disabling the shop revokes it (revokeConsoleKeys). */
   authSource?: "console";
+  /** A staff person's access (db/0868). Without it the key is `legacy_all` with no scopes, as every key was before. */
+  access?: StaffAccess;
 };
 
 export class KeyError extends Error {}
@@ -55,6 +76,8 @@ async function createKeyFor(db: Queryable, n: NewKey, now: Date): Promise<{ id: 
   if (n.expiresAt && n.expiresAt <= now) throw new KeyError("the expiry is in the past");
   if (n.kind === "person" && (n.role !== "owner" && n.role !== "staff")) throw new KeyError("a person's role is owner or staff");
   if (n.kind === "person" && n.onBehalfOf) throw new KeyError("a person acts for no one");
+  const refusedAccess = n.access ? accessRefusal({ kind: n.kind, role: n.kind === "agent" ? "agent" : n.role! }, n.access) : null;
+  if (refusedAccess) throw new KeyError(refusedAccess);
   if (n.kind === "agent") {
     if (!n.onBehalfOf) throw new KeyError("an agent acts for a named person: give --on-behalf-of with that person's key id");
     const [person] = await db.select().from(govKeys).where(and(eq(govKeys.orgId, n.orgId), eq(govKeys.id, n.onBehalfOf)));
@@ -78,6 +101,7 @@ async function createKeyFor(db: Queryable, n: NewKey, now: Date): Promise<{ id: 
   await db.insert(govKeys).values({
     orgId: n.orgId, id, principalId: principalId ?? id, kind: n.kind, role: n.kind === "agent" ? "agent" : n.role!, display, onBehalfOf: n.onBehalfOf ?? null, keySha256: hashKey(key), expiresAt: n.expiresAt ?? null,
     authSource: n.authSource ?? null,
+    ...(n.access ? { permissionMode: n.access.permissionMode, scopes: [...new Set(n.access.scopes)] } : {}),
   });
   return { id, key };
 }
@@ -115,10 +139,17 @@ export async function accessForKey(db: Queryable, orgId: string, key: string, no
       const [person] = await db.select().from(govKeys).where(and(eq(govKeys.orgId, orgId), eq(govKeys.id, row.onBehalfOf!)));
       if (!person || !active(person, now)) return null;
     }
-    const actor: Actor = { kind: row.kind, id: row.id, principalId: row.principalId, display: row.display, role: row.role, orgId, ...(row.onBehalfOf ? { onBehalfOf: row.onBehalfOf } : {}) };
-    return { actor, scopes: row.scopes.filter(isScope) };
+    const scopes = row.scopes.filter(isScope);
+    const actor: Actor = {
+      kind: row.kind, id: row.id, principalId: row.principalId, display: row.display, role: row.role, orgId, ...(row.onBehalfOf ? { onBehalfOf: row.onBehalfOf } : {}),
+      ...(isScopedStaff(row) ? { staffScopes: scopes } : {}),
+    };
+    return { actor, scopes };
   });
 }
+
+/** A staff person's key in `scoped` mode: limited to the resource scopes it holds. Any other key (an owner, an agent, a `legacy_all` staff key) is not. */
+const isScopedStaff = (row: { kind: string; role: string; permissionMode: PermissionMode }): boolean => row.kind === "person" && row.role === "staff" && row.permissionMode === "scoped";
 
 export async function actorForKey(db: Db, orgId: string, key: string, now = new Date()): Promise<Actor | null> {
   return (await accessForKey(db, orgId, key, now))?.actor ?? null;

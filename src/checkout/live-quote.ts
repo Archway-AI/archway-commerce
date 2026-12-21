@@ -17,7 +17,9 @@ import type { RateOptions } from "../fulfillment/shop-ports.ts";
 import { ratePortFromSettings } from "../fulfillment/shop-ports.ts";
 import type { EngineResponse, EngineZone } from "../pricing/engine.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
-import type { ShopSettings } from "../shop/settings.ts";
+import { currentShopSettings, type ShopSettings } from "../shop/settings.ts";
+import { logger } from "../ops/log.ts";
+import type { TipSettings } from "./tip.ts";
 import { loadPlans, planIdsOf } from "../subscriptions/plans.ts";
 import { priceSnapshot, type CartSnapshot } from "../cart/cart.ts";
 import { loadCart, loadCartItems } from "../cart/store.ts";
@@ -40,6 +42,23 @@ export function cartFingerprint(
 /** Whether the shop's own shipping (every profile in the cart) ships it to its address: a shipped rate, not only pickup or local delivery. */
 export function ownShippingCovers(shipping: EngineResponse["shipping"]): boolean {
   return shipping.required && shipping.covered && shipping.options.some((o) => shippingKindOf(o) === "shipping");
+}
+
+/** Read both policies once before locking the cart. A failed read keeps local rates and disables tipping. */
+export async function checkoutQuoteInputs(
+  db: Db, orgId: string | null | undefined, options: RateOptions | undefined, token: string, keyHash: string, now: Date,
+): Promise<{ liveQuote: LiveQuote | null; tipping?: TipSettings }> {
+  if (!orgId) return { liveQuote: null };
+  let settings;
+  try {
+    settings = await currentShopSettings(db, orgId, "shipping");
+  } catch (error) {
+    logger.error("shipping.live_rates_settings_unavailable", error, { orgId });
+    return { liveQuote: null };
+  }
+  const liveQuote = await quoteLiveRates(db, orgId, settings, options, token, keyHash, now);
+  const { tippingEnabled, tippingPresets, tippingCustomEnabled, tippingMaxBps, tippingLabel } = settings.checkout;
+  return { liveQuote, tipping: { tippingEnabled, tippingPresets, tippingCustomEnabled, tippingMaxBps, tippingLabel } };
 }
 
 /**

@@ -160,7 +160,7 @@ export function editExecutors(deps: { stripe?: StripePort; pay: EditPayment; pay
 
     "cm.order_edit.send_payment_link": async ({ db, orgId, requestId, resumed, startedAt }, p) => {
       requireLinkShop(deps.paymentsShop, orgId);
-      const link = await createBalanceLink(db, deps.stripe, deps.pay, orgId, requestId, text(p, "id"), new Date(), owedMinor(p), { resumed, since: startedAt });
+      const link = await createBalanceLink(db, deps.stripe, deps.pay, orgId, requestId, text(p, "id"), new Date(), owedMinor(p), { resumed, since: startedAt, sendInvoice: true });
       return ok(201, { orderEdit: editView(link.edit), order: orderBrief(link.order), owedMinor: link.owedMinor.toString(), paymentUrl: link.paymentUrl });
     },
 

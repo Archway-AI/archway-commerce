@@ -17,10 +17,14 @@
 import type { Context, Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
 import { WriteError, refusalBody, uuid } from "../admin/input.ts";
+import { credentialOf } from "../governance/auth.ts";
+import { mayReadPersonalData } from "../governance/pii.ts";
 import { exportReportCsv, REPORT_CATALOG } from "./catalog.ts";
 import { analyticsOverview, parseOverviewParams } from "./overview.ts";
 import {
   averageOrderValue,
+  customerCohorts,
+  taxLiability,
   inventoryOnHand,
   lowStock,
   ordersOverTime,
@@ -36,6 +40,8 @@ import {
   shopMeta,
 } from "./reports.ts";
 
+const privateReports = new Set(["tax-liability"]);
+
 export function registerReportRoutes(app: Hono, kit: AdminKit): void {
   const { db, org, read, id } = kit;
   const q = (c: Context) => (k: string) => c.req.query(k);
@@ -50,6 +56,9 @@ export function registerReportRoutes(app: Hono, kit: AdminKit): void {
     });
 
   const handleCsv = (slug: string) => async (c: Context) => {
+    if (privateReports.has(slug) && !mayReadPersonalData(credentialOf(c))) {
+      return c.json(refusalBody(new WriteError(403, "customer personal data needs the customer_pii scope on this key")), 403);
+    }
     try {
       const orgId = id(c, "orgId");
       const { filename, csv } = await exportReportCsv(db, orgId, slug, q(c));
@@ -64,6 +73,9 @@ export function registerReportRoutes(app: Hono, kit: AdminKit): void {
   const reportRoute = (slug: string, runJson: (orgId: string, c: Context) => Promise<unknown>) => {
     app.get(`${org}/reports/${slug}.csv`, handleCsv(slug));
     app.get(`${org}/reports/${slug}`, async (c) => {
+      if (privateReports.has(slug) && !mayReadPersonalData(credentialOf(c))) {
+        return c.json(refusalBody(new WriteError(403, "customer personal data needs the customer_pii scope on this key")), 403);
+      }
       const fmt = c.req.query("format");
       if (fmt === "csv") return handleCsv(slug)(c);
       if (fmt !== undefined && fmt !== "" && fmt !== "json") {
@@ -102,6 +114,8 @@ export function registerReportRoutes(app: Hono, kit: AdminKit): void {
   reportRoute("orders-over-time", async (orgId, c) => ordersOverTimeSemantic(db, orgId, await rangeFor(orgId, c)));
   reportRoute("average-order-value", async (orgId, c) => averageOrderValue(db, orgId, await rangeFor(orgId, c)));
   reportRoute("returning-customer-rate", async (orgId, c) => returningCustomerRate(db, orgId, await rangeFor(orgId, c)));
+  reportRoute("customer-cohorts", async (orgId, c) => customerCohorts(db, orgId, await rangeFor(orgId, c)));
+  reportRoute("tax-liability", async (orgId, c) => taxLiability(db, orgId, await rangeFor(orgId, c)));
   reportRoute("sessions", async (orgId, c) => sessionsOverTime(db, orgId, await rangeFor(orgId, c)));
   reportRoute("inventory", async (orgId, c) => inventoryOnHand(db, orgId, { locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined }));
   reportRoute("inventory-value", async (orgId, c) => inventoryOnHand(db, orgId, { locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined }));

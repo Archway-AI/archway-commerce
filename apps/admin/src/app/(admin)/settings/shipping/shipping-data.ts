@@ -1,6 +1,7 @@
 // What the shipping pages read, in one place: the zones and rates, the locations (for "n of n locations") and the shop's currency.
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { ShippingListResponse, ShopSettingsView } from "../../../../lib/engine-types.ts";
+import type { ManagedShippingView } from "../../../../lib/settings-types.ts";
 import type { SessionData } from "../../../../lib/session.ts";
 
 export type ShippingLocation = { id: string; name: string; active: boolean; fulfillsOnlineOrders: boolean; address: Partial<Record<"address1" | "address2" | "city" | "provinceCode" | "zip" | "countryCode", string | null>> };
@@ -14,6 +15,12 @@ export async function loadShipping(session: SessionData) {
   ]);
   const currency = shop.ok ? shop.data.currencyCode : session.principal.currency;
   return { shipping, currency, locations: locations.ok ? locations.data.locations : null };
+}
+
+/** The shop's Archway Shipping account, or null when the engine did not answer. */
+export async function loadManagedShipping(session: SessionData): Promise<ManagedShippingView | null> {
+  const res = await engineOrgFetch<ManagedShippingView>(session, "/shipping/managed");
+  return res.ok ? res.data : null;
 }
 
 /** Country names, made on the server so the page and its dialogs agree (the browser's list can differ). `*` is the rest of the world. */

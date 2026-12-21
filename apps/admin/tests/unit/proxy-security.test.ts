@@ -26,7 +26,7 @@ test.each([
   ["admin", POST, 14 * 1024 * 1024],
   ["inventory", inventory, 14 * 1024 * 1024],
   ["catalog", catalog, 14 * 1024 * 1024],
-  ["upload", POST, 14 * 1024 * 1024],
+  ["upload", POST, 26 * 1024 * 1024],
 ] as const)("%s refuses a chunked body one byte over its limit before forwarding", async (name, route, limit) => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({})));
   const body = new ReadableStream({

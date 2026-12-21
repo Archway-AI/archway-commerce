@@ -3,7 +3,7 @@ import type { CallOptions } from "../checkout/stripe.ts";
 import { fixedDecimal } from "../format.ts";
 import { configuration, invalid, malformed, parseAmount } from "./gateway-wire.ts";
 import { CURRENCIES } from "../money/currencies.ts";
-import { isLivePaymentsAllowed, type Amount, type Failure, type PaymentProviderId, type Result } from "./port.ts";
+import { isLivePaymentsAllowed, type Amount, type Failure, type Result } from "./port.ts";
 
 export type Money = { currency_code: string; value: string };
 export type Link = { rel: string; href: string; method?: string };
@@ -103,7 +103,9 @@ const disputes = "/v1/customer/disputes";
 
 type Write = { key: string; body: object | string };
 type Referral = { tracking_id?: string; operations?: object[]; products?: string[]; legal_consents?: object[]; partner_config_override?: object };
-type Integration = {
+export type Integration = {
+  tracking_id?: string;
+  oauth_integrations?: { oauth_third_party?: { partner_client_id: string; scopes: string[] }[] }[];
   merchant_id: string; payments_receivable: boolean; primary_email_confirmed: boolean;
   products?: { name: string; vetting_status?: string }[]; capabilities?: { name: string; status: string }[];
 };
@@ -136,7 +138,7 @@ export class PayPalClient {
   get live() { return this.#options.live === true; }
 
   #allowed() {
-    return !this.live || isLivePaymentsAllowed("paypal" as PaymentProviderId, this.#options.env ?? process.env);
+    return !this.live || isLivePaymentsAllowed("paypal", this.#options.env ?? process.env);
   }
 
   async #send(path: string, init: RequestInit, o: CallOptions, write: boolean): Result<unknown> {
@@ -279,6 +281,12 @@ export class PayPalClient {
     return this.#request<{ links: Link[] }>("/v2/customer/partner-referrals", o, data => Array.isArray(data.links), { body, key }, false);
   }
 
+  sellerByTrackingId(partnerId: string, trackingId: string, o: CallOptions) {
+    const path = "/v1/customer/partners/" + segment(partnerId) + "/merchant-integrations?tracking_id=" + encodeURIComponent(trackingId);
+    return this.#request<{ merchant_id: string; tracking_id: string }>(path, o,
+      data => data.tracking_id === trackingId && validId(data.merchant_id), undefined, false);
+  }
+
   getMerchantIntegrationStatus(partnerId: string, merchantId: string, o: CallOptions) {
     const path = "/v1/customer/partners/" + segment(partnerId) + "/merchant-integrations/" + segment(merchantId);
     return this.#request<Integration>(path, o, data => data.merchant_id === merchantId &&
@@ -297,6 +305,8 @@ export class PayPalClient {
     const host = this.live ? "https://api.paypal.com/" : "https://api.sandbox.paypal.com/";
     const time = fields.transmission_time ?? "";
     if (!webhookId.trim() || Object.values(fields).some(field => !field || /[\\\s,]/.test(field)) ||
+      fields.auth_algo !== "SHA256withRSA" || !/^[A-Za-z0-9_-]+$/.test(fields.transmission_id ?? "") ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(fields.transmission_sig ?? "") ||
       !fields.cert_url?.startsWith(host) ||
       !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(time) ||
       !(Math.abs(this.#now() - Date.parse(time)) <= 300_000) || typeof rawBody !== "string") return invalidWebhook;

@@ -1,6 +1,6 @@
 // SCALE-OUTBOX-CLAIM1: the outbox claims read only the rows they can take, and a burst of background asks runs one drain, not one claim each.
 //
-// 1. The partial indexes of db/0809 spell the same predicate as the claim queries (EMAIL_TOPICS, STOREFRONT_TOPICS, MAX_ATTEMPTS).
+// 1. The partial indexes of db/0809 and 0867 spell the same predicate as the claim queries (EMAIL_TOPICS, STOREFRONT_TOPICS, MAX_ATTEMPTS).
 // 2. Against 20,000 pending rows of topics no claimer takes, each claim, as the code sends it, plans on its own index under both custom and
 //    generic plans, never scans cm__outbox sequentially or through cm__outbox_pending_ix, and reads a small fraction of the buffers the claim
 //    read without the new indexes. fanOut reads cm__outbox_org_topic_created_ix. The three shared (cross-shop) claims, storefront, email and
@@ -27,6 +27,7 @@ import { MAX_INLINE_BATCHES } from "./coalesce.ts";
 import { CLAIM_PREDICATE as STOREFRONT_CLAIM, MAX_ATTEMPTS as STOREFRONT_MAX_ATTEMPTS, STOREFRONT_TOPICS, deliverInBackground, deliverOutbox, settleBackgroundDeliveries } from "./outbox.ts";
 import type { OutboxConfig } from "./outbox.ts";
 
+const EMAIL_MIGRATION = readFileSync(new URL("../../db/0867_outbox_email_claim_indexes_v2.sql", import.meta.url), "utf8");
 const MIGRATION = readFileSync(new URL("../../db/0809_outbox_claim_indexes.sql", import.meta.url), "utf8");
 const NEW_INDEXES = ["cm__outbox_email_org_claim_ix", "cm__outbox_email_claim_ix", "cm__outbox_storefront_claim_ix", "cm__outbox_org_topic_created_ix"];
 const WEBHOOK_ORG_INDEX = "cm__webhook_deliveries_org_tryable_ix";
@@ -35,20 +36,20 @@ const PLAN_ROUNDS = 4;
 const PICK_BUFFERS = 1_000;
 const dialect = new PgDialect();
 const flat = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
-/** The WHERE of `name`'s CREATE INDEX in db/0809. */
+/** The WHERE of `name`'s CREATE INDEX in db/0809 and 0867. */
 const predicateOf = (name: string) => {
-  const m = new RegExp(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON [^\\n]+\\n\\s+WHERE ([^;]+);`).exec(MIGRATION);
-  assert.ok(m, `db/0809 builds ${name} with a WHERE`);
+  const m = new RegExp(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON [^\\n]+\\n\\s+WHERE ([^;]+);`).exec(name.startsWith("cm__outbox_email_") ? EMAIL_MIGRATION : MIGRATION);
+  assert.ok(m, `the migration builds ${name} with a WHERE`);
   return flat(m[1]);
 };
 const topicsOf = (predicate: string) => [...(/topic in \(([^)]*)\)/.exec(predicate)?.[1] ?? "").matchAll(/'([^']+)'/g)].map((x) => x[1]);
 
-describe("1. db/0809's partial predicates are the claims' predicates", () => {
-  test("the email indexes: the 14 EMAIL_TOPICS, attempts < MAX_ATTEMPTS, imported rows left out, spelled as deliverEmails spells its claim", () => {
+describe("1. db/0809 and 0867's partial predicates are the claims' predicates", () => {
+  test("the email indexes: the 23 EMAIL_TOPICS, attempts < MAX_ATTEMPTS, imported rows left out, spelled as deliverEmails spells its claim", () => {
     for (const name of ["cm__outbox_email_org_claim_ix", "cm__outbox_email_claim_ix"]) {
       const p = predicateOf(name);
       assert.deepEqual(topicsOf(p), [...EMAIL_TOPICS]);
-      assert.equal(EMAIL_TOPICS.length, 14);
+      assert.equal(EMAIL_TOPICS.length, 23);
       assert.match(p, new RegExp(`attempts < ${EMAIL_MAX_ATTEMPTS}\\b`));
       assert.equal(p, flat(dialect.sqlToQuery(EMAIL_CLAIM).sql), `${name} and the email claim say the same thing`);
     }
@@ -62,10 +63,10 @@ describe("1. db/0809's partial predicates are the claims' predicates", () => {
     assert.equal(p, flat(dialect.sqlToQuery(STOREFRONT_CLAIM).sql));
   });
 
-  test("the webhook delivery claim's attempts bound is db/0482's tryable index's, and db/0809 keeps the legacy sentinel index", () => {
+  test("the webhook delivery claim's attempts bound is db/0482's tryable index's, and both migrations keep the legacy sentinel index", () => {
     const tryable = readFileSync(new URL("../../db/0482_webhook_parity.sql", import.meta.url), "utf8");
     assert.match(tryable, new RegExp(`cm__webhook_deliveries_tryable_ix[^;]+attempts < ${WEBHOOK_MAX_ATTEMPTS};`));
-    assert.doesNotMatch(MIGRATION.replace(/^--.*$/gm, ""), /cm__outbox_pending_ix/, "db/0001 checks cm__outbox_pending_ix exists");
+    assert.doesNotMatch((MIGRATION + EMAIL_MIGRATION).replace(/^--.*$/gm, ""), /cm__outbox_pending_ix/, "db/0001 checks cm__outbox_pending_ix exists");
   });
 });
 
@@ -109,7 +110,7 @@ describe("2. each claim plans on its own index", () => {
   });
   after(async () => { await t?.drop(); });
 
-  /** Runs `explain` on the statement the code sends, in a transaction that is rolled back, and with or without db/0809's indexes. */
+  /** Runs `explain` on the statement the code sends, in a transaction that is rolled back, and with or without db/0809 and 0867's indexes. */
   async function explain(query: { sql: string; params: unknown[] }, opts: { withoutNewIndexes?: boolean; generic?: boolean; noSeqScan?: boolean; withoutWebhookOrgIndex?: boolean } = {}) {
     const client = await t.pool.connect();
     try {
@@ -151,7 +152,7 @@ describe("2. each claim plans on its own index", () => {
     return buffers(picked);
   };
 
-  /** The plan of `query` with and without db/0809's indexes, generic too: on `index`, no seq scan or pending_ix scan of cm__outbox, and 10x fewer buffers to pick. */
+  /** The plan of `query` with and without db/0809 and 0867's indexes, generic too: on `index`, no seq scan or pending_ix scan of cm__outbox, and 10x fewer buffers to pick. */
   async function assertClaim(label: string, query: { sql: string; params: unknown[] }, index: string) {
     const runs = [await explain(query), await explain(query), await explain(query)];
     const best = Math.min(...runs.map((r) => r["Execution Time"]!));
@@ -165,7 +166,7 @@ describe("2. each claim plans on its own index", () => {
     assert.ok(nodes(generic).some((n) => n["Index Name"] === index), `${label}'s generic plan reads ${index} too: the literal predicate is proved without parameter values`);
     const before = await explain(query, { withoutNewIndexes: true });
     const [was, now] = [pickBuffers(before.Plan), pickBuffers(plan)];
-    assert.ok(was >= 10 * now, `${label}: picking read ${now} buffers against ${was} without db/0809`);
+    assert.ok(was >= 10 * now, `${label}: picking read ${now} buffers against ${was} without db/0809 and 0867`);
     console.log(JSON.stringify({ claim: label, index, ms: Number(best.toFixed(3)), pickBuffers: now, beforeMs: Number(before["Execution Time"]!.toFixed(3)), beforePickBuffers: was,
       beforeIndexes: [...new Set(nodes(before.Plan).filter((n) => n["Relation Name"] === "cm__outbox").map((n) => n["Index Name"] ?? n["Node Type"]))] }));
   }

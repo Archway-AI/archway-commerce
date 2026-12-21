@@ -158,7 +158,7 @@ export async function settleManualOperation(tx: Tx, order: OrderRow, paymentId: 
     attentionReason: withSegment(attention, "Capture failed", null) }).where(keyOf(order)).returning();
   await mark(tx, op, "confirmed", now);
   await prepareLandedCostCommit(tx, paid);
-  await queueOrderPaid(tx, paid);
+  await queueOrderPaid(tx, paid, { timing: "separate", paymentMinor: amount.minor });
   return paid;
 }
 
@@ -170,6 +170,11 @@ async function afterCapture(db: Db, order: OrderRow, deps: CaptureDeps) {
 }
 
 function matches(order: OrderRow, payment: Payment) {
+  if (order.paymentProvider === "paypal" && payment.state === "paid") {
+    return Boolean(payment.chargeId && payment.paymentId === payment.chargeId && payment.sessionId &&
+      payment.sessionId === order.providerSessionId && payment.amount.currency === order.currency &&
+      (!payment.checkoutId || payment.checkoutId === order.checkoutId));
+  }
   return payment.paymentId === order.providerPaymentId && payment.amount.currency === order.currency &&
     (!order.checkoutId || payment.checkoutId === order.checkoutId);
 }

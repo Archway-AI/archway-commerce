@@ -397,6 +397,8 @@ const restrictedLookups = [
   "base.cm_preorg_console_binding(text, text)",
   "base.cm_preorg_domain_owner(text)",
   "base.cm_preorg_stripe_connect_account(text, boolean)",
+  "base.cm_preorg_paypal_merchant(text, boolean)",
+  "base.cm_preorg_shipping_account_org(text, text, text)",
 ];
 const restrictedCalls = LOOKUP_CALLS.filter(call => restrictedLookups.some(signature => call.includes(signature.split("(")[0])));
 
@@ -644,5 +646,120 @@ test("routing rules and fallbacks force tenant isolation even before RLS activat
     }, { orgId });
     assert.deepEqual((await roleDb.db.execute(read)).rows, []);
     assert.deepEqual((await withTx(roleDb.db, tx => tx.execute(read), { orgId: other })).rows, []);
+  }
+});
+
+test("0865 forces PayPal state isolation before activation and preserves it on replay", async (t) => {
+  const admin = await testDatabase("rls_paypal");
+  await runActivation(admin.url, "rollback_tenant_rls.sql");
+  const { role, roleDb } = await makeAppRole(t, admin);
+  await admin.pool.query(`grant usage on schema base to ${role}; grant update on base.cm__gov_keys to ${role}`);
+  const migration = readFileSync(new URL("../../db/0865_paypal_complete_payments.sql", import.meta.url), "utf8");
+  await admin.pool.query(migration);
+  const states = async () => (await inventory(admin.pool)).filter(row => row.name === "cm__paypal_connect_states");
+  const policies = await states();
+  assert.equal(policies.length, 1);
+  assert.deepEqual(policyGaps(policies), []);
+  const { orgId } = await seedShop(admin.db);
+  const { orgId: other } = await seedShop(admin.db);
+  const insert = sql`insert into base.cm__paypal_connect_states
+    (org_id, id, state_sha256, nonce_sha256, actor_key_id, live, return_origin, expires_at)
+    values (${orgId}, gen_random_uuid(), 'state', 'nonce', gen_random_uuid(), false, 'https://shop.test', now() + interval '1 hour')`;
+  const read = sql`select org_id from base.cm__paypal_connect_states`;
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(insert), { orgId: other }),
+    (error: Error) => isPolicyViolation(error.cause));
+  await withTx(roleDb.db, tx => tx.execute(insert), { orgId });
+  await admin.pool.query(migration);
+  assert.deepEqual(await states(), policies);
+  assert.deepEqual((await roleDb.db.execute(read)).rows, []);
+  assert.deepEqual((await withTx(roleDb.db, tx => tx.execute(read), { orgId: other })).rows, []);
+  assert.deepEqual((await withTx(roleDb.db, tx => tx.execute(read), { orgId })).rows, [{ org_id: orgId }]);
+});
+
+test("0869 isolates segments even before activation and on replay", async (t) => {
+  const admin = await testDatabase("rls_segments");
+  await runActivation(admin.url, "rollback_tenant_rls.sql");
+  const { role, roleDb } = await makeAppRole(t, admin);
+  await admin.pool.query(`grant usage on schema base to ${role}; grant update on base.cm__customers to ${role}`);
+  const migration = readFileSync(new URL("../../db/0869_customer_segments.sql", import.meta.url), "utf8");
+  await admin.pool.query(migration);
+  const { orgId } = await seedShop(admin.db);
+  const { orgId: other } = await seedShop(admin.db);
+  const insert = sql`insert into base.cm__customer_segments (org_id, name, query_ast)
+    values (${orgId}, 'VIP', '{"combinator":"all","predicates":[{"field":"tag","op":"has","value":"vip"}]}')`;
+  const read = sql`select org_id from base.cm__customer_segments`;
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(insert), { orgId: other }),
+    (error: Error) => isPolicyViolation(error.cause));
+  await withTx(roleDb.db, tx => tx.execute(insert), { orgId });
+  await admin.pool.query(migration);
+  assert.deepEqual((await roleDb.db.execute(read)).rows, []);
+  assert.deepEqual((await withTx(roleDb.db, tx => tx.execute(read), { orgId: other })).rows, []);
+  await withTx(roleDb.db, async tx => {
+    assert.equal((await tx.execute(sql`delete from base.cm__customer_segments`)).rowCount, 0);
+  }, { orgId: other });
+  assert.deepEqual((await withTx(roleDb.db, tx => tx.execute(read), { orgId })).rows, [{ org_id: orgId }]);
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(sql`update base.cm__customer_segments set org_id = ${other}`), { orgId }),
+    (error: Error) => isPolicyViolation(error.cause));
+});
+
+test("0870 forces managed shipping isolation before activation, preserves it on replay, and keeps the label ledger append-only", async (t) => {
+  const admin = await testDatabase("rls_shipping");
+  await runActivation(admin.url, "rollback_tenant_rls.sql");
+  const { role, roleDb } = await makeAppRole(t, admin);
+  await admin.pool.query(`grant usage on schema base to ${role}; grant update on base.cm__gov_keys to ${role}`);
+  const migration = readFileSync(new URL("../../db/0870_archway_shipping_managed.sql", import.meta.url), "utf8");
+  await admin.pool.query(migration);
+  const shipping = async () => (await inventory(admin.pool)).filter(row => row.name === "cm__shipping_accounts" || row.name === "cm__shipping_label_ledger");
+  const policies = await shipping();
+  assert.equal(policies.length, 2);
+  assert.deepEqual(policyGaps(policies), []);
+  const { orgId } = await seedShop(admin.db);
+  const { orgId: other } = await seedShop(admin.db);
+
+  const account = (org: string, external = "user_a", mode = "test") => sql`insert into base.cm__shipping_accounts (org_id, provider, external_account_id, mode)
+    values (${org}, 'easypost_managed', ${external}, ${mode}) returning id, billing_mode, markup_bps, status`;
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(account(orgId)), { orgId: other }), (error: Error) => isPolicyViolation(error.cause));
+  const { rows: [made] } = await withTx(roleDb.db, tx => tx.execute<{ id: string }>(account(orgId)), { orgId });
+  assert.deepEqual({ ...made, id: null }, { id: null, billing_mode: "merchant_wallet", markup_bps: 0, status: "active" });
+  const pgCode = (code: string) => (error: Error) => (error.cause as { code?: string }).code === code;
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(account(orgId, "user_b")), { orgId }), pgCode("23505"), "one open account per mode");
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(account(other)), { orgId: other }), pgCode("23505"), "an open account belongs to one shop");
+
+  // The ledger row's label and account must be the row's own shop's; the label's own foreign keys are not what is tested here.
+  const label = randomUUID();
+  await admin.pool.query("alter table base.cm__shipping_labels disable trigger all");
+  await admin.pool.query(`insert into base.cm__shipping_labels (org_id, id, order_id, direction, reference, provider) values ($1, $2, gen_random_uuid(), 'outbound', 'out:x:1', 'archway_shipping')`, [orgId, label]);
+  await admin.pool.query("alter table base.cm__shipping_labels enable trigger all");
+  const entry = (org: string, billed = 730) => sql`insert into base.cm__shipping_label_ledger
+    (org_id, shipping_label_id, shipping_account_id, entry_type, currency, carrier_cost_minor, platform_fee_minor, billed_minor, billing_mode)
+    values (${org}, ${label}, ${made.id}, 'purchase', 'USD', 700, 30, ${billed}, 'platform_consolidated')`;
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(entry(orgId)), { orgId: other }), (error: Error) => isPolicyViolation(error.cause));
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(entry(other)), { orgId: other }), pgCode("23503"), "another shop's label");
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(entry(orgId, 731)), { orgId }), pgCode("23514"), "billed is cost plus fee");
+  await withTx(roleDb.db, tx => tx.execute(entry(orgId)), { orgId });
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(entry(orgId)), { orgId }), pgCode("23505"), "one purchase per label");
+  await assert.rejects(admin.pool.query("update base.cm__shipping_label_ledger set billed_minor = 1, carrier_cost_minor = -29"), /immutable_column/);
+  for (const statement of ["delete from base.cm__shipping_label_ledger", "truncate base.cm__shipping_label_ledger"]) {
+    await assert.rejects(admin.pool.query(statement), /append_only/);
+    await assert.rejects(withTx(roleDb.db, tx => tx.execute(sql.raw(statement)), { orgId }), pgCode("42501"));
+  }
+
+  const lookup = async (external = "user_a", mode = "test") =>
+    (await roleDb.pool.query("select base.cm_preorg_shipping_account_org('easypost_managed', $1, $2) as org", [mode, external])).rows[0].org;
+  assert.deepEqual([await lookup(), await lookup("user_a", "live"), await lookup("user_z")], [orgId, null, null]);
+  const disconnect = (org: string) => admin.pool.query("update base.cm__shipping_accounts set status = 'disconnected', disconnected_at = now() where org_id = $1", [org]);
+  await disconnect(orgId);
+  assert.equal(await lookup(), orgId, "late refunds and tracking still find the shop");
+  await admin.db.execute(account(other));
+  assert.equal(await lookup(), other, "the open account wins");
+  await disconnect(other);
+  assert.equal(await lookup(), null, "two shops' past accounts name none");
+
+  await admin.pool.query(migration);
+  assert.deepEqual(await shipping(), policies);
+  for (const table of ["cm__shipping_accounts", "cm__shipping_label_ledger"]) {
+    const read = sql.raw(`select distinct org_id from base.${table}`);
+    assert.deepEqual((await roleDb.db.execute(read)).rows, []);
+    assert.deepEqual((await withTx(roleDb.db, tx => tx.execute(read), { orgId })).rows, [{ org_id: orgId }]);
   }
 });

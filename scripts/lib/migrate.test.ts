@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { after, before, describe, test } from "node:test";
 import pg from "pg";
-import { runMigrationFile } from "../../src/db/migration-sql.ts";
+import { isNoTransaction, runMigrationFile } from "../../src/db/migration-sql.ts";
 import { inventory, policyGaps } from "../../src/db/tenant-rls-catalog-test-support.ts";
 import { loadCommerceMigrations } from "./commerce-migrations.ts";
 import { LEDGER, loadMigrations, migrate, MigrationError, unwrapTransaction } from "./migrate.ts";
@@ -135,6 +135,12 @@ describe("a fresh database", () => {
       assert.equal((await ledger(client)).length, migrations.length);
     } finally { await client.end(); await other.end(); }
   });
+});
+
+test("PayPal, tipping, email claim, staff scope and managed shipping migrations run outside a transaction", () => {
+  for (const name of ["0865_paypal_complete_payments.sql", "0866_checkout_tipping.sql", "0867_outbox_email_claim_indexes_v2.sql", "0868_staff_resource_scopes.sql", "0870_archway_shipping_managed.sql"]) {
+    assert.ok(isNoTransaction(readFileSync(new URL(name, REAL), "utf8")), `${name} needs -- migrate: no-transaction`);
+  }
 });
 
 describe("a file that builds an index concurrently (VRET MED 6)", () => {
@@ -498,7 +504,7 @@ describe("db-migrate-remote.ts", () => {
     } finally { await client.end(); }
   });
 
-  test("migrates with only routing and Stripe Connect state RLS and no seeding, and a second run applies nothing", async () => {
+  test("migrates with only segment, routing, Stripe and PayPal Connect state and managed shipping RLS and no seeding, and a second run applies nothing", async () => {
     const { name, url, client } = await freshDatabase();
     try {
       const guard = ["--expect-db", name, "--expect-host", "127.0.0.1"];
@@ -520,7 +526,12 @@ describe("db-migrate-remote.ts", () => {
         where n.nspname = 'base' and (c.relrowsecurity or c.relforcerowsecurity
           or exists (select from pg_policy p where p.polrelid = c.oid))
         order by c.relname
-      `)).rows, [{ relname: "cm__payment_routing_fallbacks" }, { relname: "cm__payment_routing_rules" }, { relname: "cm__stripe_connect_states" }]);
+      `)).rows, [
+        { relname: "cm__customer_segments" },
+        { relname: "cm__payment_routing_fallbacks" }, { relname: "cm__payment_routing_rules" },
+        { relname: "cm__paypal_connect_states" }, { relname: "cm__shipping_accounts" }, { relname: "cm__shipping_label_ledger" },
+        { relname: "cm__stripe_connect_states" },
+      ]);
       assert.equal(await shopCount(client), 0, "no demo shop without --seed");
       assert.doesNotMatch(first.stdout, /seed/i);
       const second = await cli(url, guard);
@@ -738,13 +749,27 @@ describe("0841 replay after gateway expansion", () => {
     return { ...await shape(client), checks, functions };
   }
 
-  test("a fresh database retains every validated gateway check when all files replay", async () => {
+  test("gateway checks survive replay across the 0865 provider domain expansion", async () => {
     const { client } = await freshDatabase();
     try {
       const migrations = loadMigrations(REAL);
+      const wave2 = migrations.find(m => m.name === "0851_payment_gateways_wave2_domain.sql")!;
+      // Frozen 0851 checks the exact five-provider definition. Replay it before 0865 replaces that check.
+      await migrate(client, migrations.filter(m => m.name < "0865_"));
+      const previous = await catalog(client);
+      await runMigrationFile(client, wave2.sql);
+      assert.deepEqual(await catalog(client), previous);
       await migrate(client, migrations);
       const before = await catalog(client);
-      for (const file of migrations) await runMigrationFile(client, file.sql);
+      for (const file of migrations) {
+        if (file.name === "0854_landed_cost_constraints.sql") {
+          await assert.rejects(runMigrationFile(client, file.sql), /Unexpected definition for .*cm_checkout_total_check/);
+        } else if (file === wave2) {
+          await assert.rejects(runMigrationFile(client, file.sql), /Unexpected definition for .*cm_payment_account_provider_domain/);
+        } else {
+          await runMigrationFile(client, file.sql);
+        }
+      }
       assert.deepEqual(await catalog(client), before);
     } finally { await client.end(); }
   });
@@ -769,11 +794,12 @@ describe("0841 replay after gateway expansion", () => {
     } finally { await client.end(); }
   });
 
-  test("NMI and Authorize.Net rows survive replay and the runner refuses unapproved edits to 0841", async () => {
+  test("NMI, Authorize.Net and PayPal rows survive replay and the runner refuses unapproved edits to 0841", async () => {
     const { client } = await freshDatabase();
     try {
-      await migrate(client, loadMigrations(REAL));
-      for (const provider of ["nmi", "authorizenet"]) {
+      const migrations = loadMigrations(REAL);
+      await migrate(client, migrations);
+      for (const provider of ["nmi", "authorizenet", "paypal"]) {
         const org = randomUUID(), account = randomUUID(), merchant = randomUUID(), order = randomUUID(), customer = randomUUID();
         const route = [org, provider, account, merchant];
         await client.query("insert into base.orgs (id, name) values ($1, $2)", [org, provider]);
@@ -807,10 +833,25 @@ describe("0841 replay after gateway expansion", () => {
         [...route, customer]);
       }
       await replay(client);
+      const wave5 = migrations.filter(m => m.name.startsWith("0865_") || m.name.startsWith("0866_"));
+      assert.deepEqual(wave5.map(m => m.name), ["0865_paypal_complete_payments.sql", "0866_checkout_tipping.sql"]);
+      const before = await catalog(client);
+      const tipChecks = async () => (await client.query(`
+        select oid, conname, convalidated from pg_constraint
+        where connamespace = 'base'::regnamespace and conname in ('cm_checkout_total_check', 'cm_order_total_check')
+        order by conname`)).rows;
+      const originalChecks = await tipChecks();
+      assert.equal(originalChecks.length, 2);
+      assert.ok(originalChecks.every(check => check.convalidated));
+      for (let pass = 0; pass < 2; pass++) {
+        for (const file of wave5) await runMigrationFile(client, file.sql);
+        assert.deepEqual(await tipChecks(), originalChecks);
+        assert.deepEqual(await catalog(client), before);
+      }
       for (const table of ["orders", "payment_transactions", "refund_plans", "customer_payment_methods"]) {
         const column = table === "payment_transactions" ? "provider" : "payment_provider";
         const { rows } = await client.query(`select ${column} as provider from base.cm__${table} order by 1`);
-        assert.deepEqual(rows, [{ provider: "authorizenet" }, { provider: "nmi" }], table);
+        assert.deepEqual(rows, [{ provider: "authorizenet" }, { provider: "nmi" }, { provider: "paypal" }], table);
       }
       const edited = readFileSync(new URL(cutover, REAL), "utf8") + "\n";
       const tampered = loadMigrations(dbDir({ extra: { [cutover]: edited } }));

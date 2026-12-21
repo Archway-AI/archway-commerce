@@ -46,26 +46,28 @@ export default async function CustomDataPage({ searchParams }: { searchParams: P
         ) : (
           <div className="space-y-3">
             <DefinitionFilters query={query} href="/settings/custom-data" />
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-line text-xs text-muted">
-                  <th className="py-2 pr-3 font-medium">Definition name</th>
-                  <th className="py-2 text-right font-medium">Entries</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {definitions.length === 0 && <tr><td colSpan={2} className="py-4 text-muted">No matching definitions</td></tr>}
-                {definitions.map((d) => (
-                  <tr key={d.id}>
-                    <td className="py-2.5 pr-3">
-                      <Link href={`/settings/custom-data/metaobjects/${d.id}`} className="font-medium text-fg underline-offset-4 hover:underline">{d.name}</Link>
-                      {!d.storefrontAccess && <span className="ml-2"><Pill>Not on storefront</Pill></span>}
-                    </td>
-                    <td className="py-2.5 text-right tabular-nums text-muted">{d.entriesCount}</td>
+            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-line text-xs text-muted">
+                    <th className="py-2 pr-3 font-medium">Definition name</th>
+                    <th className="py-2 text-right font-medium">Entries</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {definitions.length === 0 && <tr><td colSpan={2} className="py-4 text-muted">No matching definitions</td></tr>}
+                  {definitions.map((d) => (
+                    <tr key={d.id}>
+                      <td className="py-2.5 pr-3">
+                        <Link href={`/settings/custom-data/metaobjects/${d.id}`} className="font-medium text-fg underline-offset-4 hover:underline">{d.name}</Link>
+                        {!d.storefrontAccess && <span className="ml-2"><Pill>Not on storefront</Pill></span>}
+                      </td>
+                      <td className="py-2.5 text-right tabular-nums text-muted">{d.entriesCount}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </SectionCard>

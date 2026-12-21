@@ -12,7 +12,7 @@ import { unsupportedVersion } from "../http/api-version.ts";
 import { appMutationResolvers, appQueryResolvers, mayReadDestination } from "./apps.ts";
 import { createAdminGraphqlCtx } from "./context.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { ADMIN_GRAPHQL_UNAUTHORIZED, authenticate } from "./routes.ts";
+import { ADMIN_GRAPHQL_UNAUTHORIZED, authenticate, SCOPED_STAFF_REFUSAL } from "./routes.ts";
 import { readBoundedText } from "../http/body.ts";
 import { MAX_ADMIN_BODY_BYTES } from "../http/query-budget.ts";
 import type { AdminGraphqlDeps } from "./routes.ts";
@@ -57,6 +57,7 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
     c.header("Cache-Control", "no-store");
     const credential = await authenticate(db, deps, c);
     if (!credential) return c.json(ADMIN_GRAPHQL_UNAUTHORIZED, 401);
+    if (credential.actor.staffScopes) return c.json({ errors: SCOPED_STAFF_REFUSAL }, 403);
     bindOrg(credential.actor.orgId);
     (c as Context).set("credential", credential);
     const ctx = createAdminGraphqlCtx(db, credential.actor.orgId, credential, deps.runtime, c);

@@ -130,6 +130,7 @@ export function baseGovernance(db: Db, cfg: BaseConfig, opts: { now?: () => Date
   function separately(action: string, params: Params): string | null {
     const others = affectedActions(action, params);
     if (!others.length) return null;
+    if (action === "cm.product.bulk_edit") return "Base approves price changes separately. Edit prices on the product page and omit them from the bulk edit.";
     if (action === "cm.shop.secret_set") return "Base approves these changes separately. Save the destination first, then set its credential.";
     return `Base approves each action on its own, and this ${action} also does ${others.join(" and ")}: make that change with its own action, then commit the draft without it.`;
   }

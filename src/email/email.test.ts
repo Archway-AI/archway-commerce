@@ -497,9 +497,10 @@ describe("order and refund emails", () => {
 
     await deliver(app, shop.orgId, stripeEvent("checkout.session.async_payment_succeeded", session()));
     const results = await Promise.all([deliverEmails(t.db, readyDeps(transport)), deliverEmails(t.db, readyDeps(transport))]);
-    assert.equal(results.reduce((n, r) => n + r.sent, 0), 1);
-    assert.equal(transport.sent.length, 1);
-    assert.equal(transport.sent[0].message.to, "ada@example.com");
+    assert.equal(results.reduce((n, r) => n + r.sent, 0), 2);
+    assert.ok(transport.sent.every(({ message }) => message.to === "ada@example.com"));
+    assert.equal(transport.sent.filter(({ message }) => /confirmed/.test(message.subject)).length, 1);
+    assert.equal(transport.sent.filter(({ message }) => /Payment cleared/.test(message.subject)).length, 1);
     assert.equal((await rowsOf("orders/create"))[0].attempts, 1);
   });
 
@@ -512,7 +513,7 @@ describe("order and refund emails", () => {
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(transport.attempts.length, 0, "unpaid: nothing sent");
     await deliver(inline, shop.orgId, stripeEvent("checkout.session.async_payment_succeeded", session()));
-    await waitFor(() => transport.sent.length === 1);
+    await waitFor(() => transport.sent.length === 2);
   });
 
   test("a held order (its payment did not match) sends no confirmation, counts no attempt, and sends once a person clears the hold", async () => {
@@ -533,7 +534,7 @@ describe("order and refund emails", () => {
     await deliver(app, shop.orgId, stripeEvent("checkout.session.async_payment_failed", session()));
     const result = await deliverEmails(t.db, readyDeps(transport));
     assert.deepEqual([result.claimed, result.sent, result.skipped, result.failed], [2, 1, 1, 0]);
-    assert.match(transport.sent[0].message.subject, /cancelled/);
+    assert.match(transport.sent[0].message.subject, /did not clear/);
     const [row] = await rowsOf("orders/create");
     assert.ok(row.deliveredAt);
     assert.match(row.lastError ?? "", /skipped: order was cancelled/);
@@ -545,7 +546,7 @@ describe("order and refund emails", () => {
     await t.db.update(outbox).set({ createdAt: new Date(Date.now() - 10 * day) }).where(eq(outbox.orgId, shop.orgId)); // waited 10 days
     await deliver(app, shop.orgId, stripeEvent("checkout.session.async_payment_succeeded", session()));
     await t.db.update(orders).set({ updatedAt: new Date() }).where(eq(orders.orgId, shop.orgId)); // paid just now
-    assert.equal((await deliverEmails(t.db, readyDeps(transport))).sent, 1);
+    assert.equal((await deliverEmails(t.db, readyDeps(transport))).sent, 2);
 
     // An order that was paid long ago and never got its email is past the cutoff.
     shop = await seedShop(t.db, { stockA: 5 });

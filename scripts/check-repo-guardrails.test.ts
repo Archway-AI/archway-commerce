@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { scanEnvClassification } from "../src/shop/env-classification.ts";
 import { scanRepoSrc, scanSourceText } from "./check-repo-guardrails.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -8,6 +9,36 @@ const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
 describe("check-repo-guardrails", () => {
   test("passes on the current src/ tree", () => {
     assert.deepEqual(scanRepoSrc(REPO_ROOT), []);
+  });
+
+  test("flags the cache switch before deployment classification", () => {
+    const path = "src/checkout/example.ts";
+    const findings = scanEnvClassification([{ path, text: "// cache\nprocess.env.ARCHWAY_STOREFRONT_CACHE" }], [], {});
+    assert.deepEqual(findings.map(f => [f.file, f.line, f.rule]), [[path, 2, "unclassified-env"]]);
+    assert.match(findings[0]!.message, /ARCHWAY_STOREFRONT_CACHE.*src\/shop\/settings\.ts.*SHOP_ENV.*DEPLOYMENT_ENV/);
+  });
+
+  test("permits ARCHWAY_SHOP_ORG_ID only inside src/shop/resolve.ts", () => {
+    assert.deepEqual(scanEnvClassification([{ path: "src/shop/resolve.ts", text: "process.env.ARCHWAY_SHOP_ORG_ID" }], [], {}), []);
+    const findings = scanEnvClassification([{ path: "src/checkout/example.ts", text: "process.env.ARCHWAY_SHOP_ORG_ID" }], [], {});
+    assert.deepEqual(findings.map(f => [f.file, f.rule]), [["src/checkout/example.ts", "unclassified-env"]]);
+  });
+
+  test("routes direct shop reads through shopSettings", () => {
+    const path = "src/checkout/example.ts";
+    const findings = scanEnvClassification([{ path, text: "process.env.BRAINTREE_THREE_D_SECURE" }], ["BRAINTREE_THREE_D_SECURE"], {});
+    assert.deepEqual(findings.map(f => f.rule), ["shop-env-bypass"]);
+    assert.match(findings[0]!.message, /shopSettings\(orgId\)/);
+  });
+
+  test("counts tooling reads but ignores comments, tests and database aliases", () => {
+    const findings = scanEnvClassification([
+      { path: "scripts/bench/example.ts", text: 'env["SHOP_KEY"]' },
+      { path: "src/example.ts", text: "// process.env.CACHE" },
+      { path: "src/example.test.ts", text: "process.env.CACHE" },
+    ], ["SHOP_KEY"], { CACHE: "shared", DATABASE_REPLICA: "alias" });
+    assert.deepEqual(findings.map(f => f.rule), ["unused-env"]);
+    assert.match(findings[0]!.message, /CACHE/);
   });
 
   test("test files must share support modules instead of registering another suite", () => {

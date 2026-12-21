@@ -26,6 +26,7 @@ const draftLocations: Partial<Record<PaymentProviderId, string>> = {
   stripe: "Stripe Dashboard",
   braintree: "Braintree Control Panel",
   adyen: "Adyen Customer Area",
+  paypal: "PayPal Resolution Center",
 };
 
 export function parseEvidence(body: Record<string, unknown>) {
@@ -169,6 +170,7 @@ export const submitDisputeEvidence = personOnly("submit evidence", async ({ db, 
       const location = draftLocations[paymentProvider] ?? paymentProvider;
       throw new WriteError(409, `Finish submitting your saved draft in ${location}.`);
     }
+    if (refused && paymentProvider === "paypal") throw new WriteError(409, "PayPal declined the evidence. Review the case in the PayPal Resolution Center.");
     if (refused) throw new WriteError(409, "Provider refused the evidence submission");
     throw Object.assign(new WriteError(503, "Provider evidence unconfirmed. Retry the same submission."), { outcomeUnknown: true });
   }

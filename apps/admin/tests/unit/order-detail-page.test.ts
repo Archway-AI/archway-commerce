@@ -131,6 +131,25 @@ describe("order-scoped reads", () => {
   });
 });
 
+describe("conversion summary", () => {
+  afterEach(() => { metafields = []; orderAttributes = []; });
+  const card = (out: string) => out.slice(out.indexOf('data-testid="order-conversion-summary"'), out.indexOf("Order risk"));
+
+  it("keeps the empty message without attribution data", async () => {
+    expect(card(await render())).toContain("any conversion details available for this order");
+  });
+
+  it("shows attribution as text", async () => {
+    metafields = [{ id: "m1", namespace: "archway_convert", key: "attribution_source", value: "<img src=x>" }];
+    orderAttributes = [{ key: "_utm_campaign", value: "spring" }, { key: "referrer", value: "javascript:alert(1)" }];
+    const out = card(await render());
+    expect(out).toContain("&lt;img src=x&gt;");
+    expect(out).toContain("spring");
+    expect(out).not.toMatch(/<img|<a |href=/);
+    expect(out).not.toContain("any conversion details available");
+  });
+});
+
 describe("order page, an order placed at checkout", () => {
   it("shows the customer's address on the shipping and billing cards: street, city, region, postcode, country", async () => {
     const out = await render();

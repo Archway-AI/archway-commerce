@@ -6,12 +6,15 @@ import { parse, type parseExpression } from "@babel/parser";
 import { globSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scanEnvClassification, type EnvFinding } from "../src/shop/env-classification.ts";
+import { sourceFilesAt } from "../src/shop/files.ts";
+import { SHOP_ENV, DEPLOYMENT_ENV } from "../src/shop/settings.ts";
 import { DEFAULT_PATTERNS } from "./lib/test-run.ts";
 
 export type GuardrailFinding = {
   file: string;
   line: number;
-  rule: "raw-request-origin" | "exception-format" | "test-import";
+  rule: EnvFinding["rule"] | "raw-request-origin" | "exception-format" | "test-import";
   message: string;
 };
 
@@ -143,7 +146,8 @@ export function scanSourceText(
 
 export function scanRepoSrc(repoRoot: string, opts: { todayIso?: string; ceiling?: Readonly<Record<string, number>> } = {}): GuardrailFinding[] {
   const srcDir = join(repoRoot, "src");
-  const findings: GuardrailFinding[] = [];
+  const findings: GuardrailFinding[] = scanEnvClassification(sourceFilesAt(repoRoot, "src", "scripts"), SHOP_ENV, DEPLOYMENT_ENV);
+  if (findings.length) return findings;
   for (const full of walkTs(srcDir)) {
     const rel = relative(repoRoot, full);
     findings.push(...scanSourceText(rel, readFileSync(full, "utf8"), opts));

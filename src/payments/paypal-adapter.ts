@@ -8,7 +8,7 @@ import type { Amount, Capability, Cursor, Movement, Page, Payment, PaymentGatewa
 
 export type PayPalRoute = Omit<Route, "paymentProvider"> & { readonly paymentProvider: "paypal" };
 type Gateway = Omit<PaymentGatewayPort, "route" | "finance"> & { readonly route: PayPalRoute; readonly finance: ProviderFinancePort };
-const capabilities: Capability = {
+export const paypalCapabilities: Capability = {
   supportsHostedCheckout: true, supportsEmbeddedElements: true, supportsVaultMit: false, supportsAsyncMethods: false,
   supportsManualCapture: true, supportsFinalPartialCapture: true, supportsDisputeEvidence: true,
   supportsPayoutSync: true, supportsPartialRefunds: true,
@@ -18,7 +18,7 @@ const capabilities: Capability = {
 const ok = <T>(value: T) => ({ ok: true, value } as const);
 const fail = (code: "invalid" | "malformed" | "unsupported" | "conflict", unknown = false) =>
   ({ ok: false, error: { kind: "provider", code, unknown } } as const);
-const valid = (amount: Amount) => typeof amount.minor === "bigint" && amount.minor > 0n && capabilities.supportedCurrencies.includes(amount.currency);
+const valid = (amount: Amount) => typeof amount.minor === "bigint" && amount.minor > 0n && paypalCapabilities.supportedCurrencies.includes(amount.currency);
 const same = (a: Amount, b: Amount) => a.currency === b.currency && a.minor === b.minor;
 
 async function project<T, U>(result: Result<T>, map: (value: T) => U, write = false): Result<U> {
@@ -94,8 +94,8 @@ export function createPayPalGateway(route: PayPalRoute, client: PayPalClient, no
     return response;
   }
   return {
-    route, capabilities, finance: finance(client, now, pageSize),
-    minimum(currency) { return capabilities.supportedCurrencies.includes(currency) ? 1n : null; },
+    route, capabilities: paypalCapabilities, finance: finance(client, now, pageSize),
+    minimum(currency) { return paypalCapabilities.supportedCurrencies.includes(currency) ? 1n : null; },
     async createSession(p, o) {
       if (!valid(p.amount) || !p.checkoutId || !["manual", "auto"].includes(p.capture)) return fail("invalid");
       return project(client.createOrder({
@@ -194,7 +194,7 @@ function movement(t: Info): Movement {
   const gross = fromMoney(t.transaction_amount);
   const fee = t.fee_amount ? fromMoney(t.fee_amount) : null;
   const net = fee?.currency === gross.currency ? { currency: gross.currency, minor: sumMinor([gross.minor, fee.minor]) } : null;
-  return { id: t.transaction_id, created: t.transaction_initiation_date, gross, net, fee, fx: null, presentment: null,
+  return { id: t.transaction_id, state: t.transaction_status, created: t.transaction_initiation_date, gross, net, fee, fx: null, presentment: null,
     payoutId: withdrawal(t) ? t.transaction_id : null,
     paymentId: withdrawal(t) ? null : t.paypal_reference_id ?? t.transaction_id, type: t.transaction_event_code };
 }

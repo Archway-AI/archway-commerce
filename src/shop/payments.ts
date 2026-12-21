@@ -1,6 +1,9 @@
 import { connectConfig, connectEnabled } from "../payments/stripe-connect-config.ts";
 import { StripeGatewayAdapter } from "../payments/stripe-adapter.ts";
-import { stripeBindings } from "./settings.ts";
+import { paypalProviderFactory } from "../payments/gateway-wire.ts";
+import { PayPalClient } from "../payments/paypal-client.ts";
+import { createPayPalGateway } from "../payments/paypal-adapter.ts";
+import { paypalBindings, stripeBindings } from "./settings.ts";
 import { nmiGateway } from "../payments/nmi-adapter.ts";
 import { authorizeNetGateway } from "../payments/authorizenet-adapter.ts";
 import { braintreeGateway } from "../payments/braintree-adapter.ts";
@@ -82,6 +85,8 @@ export function authorizeNetConfig(settings: ShopSettings, env: NodeJS.ProcessEn
 
 export type Payments = Readonly<{
   registry(orgId: string, binding?: { db: Db; route: Route; currency?: string }): ReadonlyMap<string, PaymentGatewayPort>;
+  hasPayPalAccounts?: boolean;
+  paypal?: { accountId: string; clientId: string; live: boolean; merchantId?: string };
   braintreeLive?: boolean;
   nmi?: ReturnType<typeof nmiConfig>;
   authorizenet?: ReturnType<typeof authorizeNetConfig>;
@@ -137,6 +142,9 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
   if (owner && orgId && owner !== orgId) throw new Error("Payment settings belong to a different shop");
   const configured = braintreeCredentials(settings);
   const credentials = configured?.environment === "production" && !isLivePaymentsAllowed("braintree", env) ? undefined : configured;
+  const sellers = paypalBindings(settings);
+  const providerFactory = paypalProviderFactory(settings.paypal, sellers, env, byokOnly);
+  const sdk = providerFactory.sdk;
   const routes = stripeBindings(settings);
   const binding = !byokOnly && routes.find(row => row.selected);
   const connect = binding && binding.authMode === "connect_standard" ? binding : undefined;
@@ -209,6 +217,8 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
   const selected = settings.tax.provider ?? "stripe_tax";
   const tax = taxFor(selected);
   return {
+    hasPayPalAccounts: sellers.length > 0,
+    paypal: sdk,
     braintreeLive: credentials && credentials.environment === "production",
     nmi, authorizenet,
     async scheduledRegistry(db, orgId) {
@@ -229,6 +239,11 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
           if (gateway) bound.set(merchantAccountId, gateway);
         }
       }
+      for (const { accountId, merchantAccountId, live } of sellers) {
+        const route: Route = { accountId, merchantAccountId, live, orgId, paymentProvider: "paypal" };
+        const gateway = this.registry(orgId, { db, route }).get(merchantAccountId);
+        if (gateway) bound.set(merchantAccountId, gateway);
+      }
       return bound;
     },
     registry(requestedOrgId, binding) {
@@ -240,6 +255,11 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
       if (requestedOrgId !== route.orgId) throw new Error("Gateway belongs to a different shop");
       const bound = [...gateways];
       switch (route.paymentProvider) {
+        case "paypal": {
+          const keys = providerFactory.forRoute(route);
+          if (keys) bound.push(createPayPalGateway({ ...route, paymentProvider: "paypal" }, new PayPalClient(keys)));
+          break;
+        }
         case "stripe":
           if (routes.some(r => r.authMode === "connect_standard")) bound.push(new StripeGatewayAdapter(route, forRoute(route), env));
           break;

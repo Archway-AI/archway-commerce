@@ -134,14 +134,14 @@ describe("media upload and governance", () => {
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) {
         if (sent === 0) controller.enqueue(new TextEncoder().encode('{"filename":"a.png","contentType":"image/png","dataBase64":"'));
-        if (sent >= 12) { controller.enqueue(new TextEncoder().encode('"}')); controller.close(); return; }
+        if (sent >= 48) { controller.enqueue(new TextEncoder().encode('"}')); controller.close(); return; }
         sent++;
         controller.enqueue(chunk);
       },
     });
     const res = await upload({}, stream);
     assert.equal(res.status, 413, JSON.stringify(res.json));
-    assert.ok(sent < 12, `stopped reading after ${sent} MiB`);
+    assert.ok(sent < 48, `stopped reading after ${sent} MiB`);
     assert.equal(puts.length, 0);
   });
 

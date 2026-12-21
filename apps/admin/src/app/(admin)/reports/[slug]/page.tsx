@@ -248,6 +248,12 @@ export default async function ReportDetailPage({
       {reportRes.ok && slug === "returning-customer-rate" && (
         <ReturningCustomerView data={reportRes.data as ReturningCustomerRateReportResponse} />
       )}
+      {reportRes.ok && slug === "customer-cohorts" && (
+        <CustomerCohortsView data={reportRes.data as CustomerCohortsReport} fmtMoney={fmtMoney} />
+      )}
+      {reportRes.ok && slug === "tax-liability" && (
+        <TaxLiabilityView data={reportRes.data as TaxLiabilityReport} />
+      )}
       {reportRes.ok && slug === "sessions" && (
         <SessionsView data={reportRes.data as SessionsReportResponse} fmtInt={fmtInt} />
       )}
@@ -836,7 +842,157 @@ function DataTableCard({ empty, children }: { empty: boolean; children: React.Re
   }
   return (
     <section className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
-      <div className="overflow-x-auto">{children}</div>
+      <div className="min-w-0 max-w-full overflow-x-auto">{children}</div>
     </section>
+  );
+}
+
+type CohortTotals = {
+  customers: number;
+  firstOrderRevenueMinor: number;
+  totalRevenueMinor: number;
+  ltvMinor: number;
+};
+
+type CustomerCohortsReport = {
+  totals: CohortTotals;
+  cohorts: Array<CohortTotals & {
+    cohortMonth: string;
+    periods: Array<{
+      monthOffset: number;
+      activeCustomers: number;
+      orders: number;
+      revenueMinor: number;
+      retentionBps: number;
+    }>;
+  }>;
+};
+
+function CustomerCohortsView({ data, fmtMoney }: { data: CustomerCohortsReport; fmtMoney: (v: number) => string }) {
+  const months = Array.from({ length: data.cohorts.reduce((max, c) => Math.max(max, c.periods.length), 0) }, (_, i) => i);
+  const values = (row: CohortTotals) => (
+    <>
+      <td>{row.customers.toLocaleString("en-US")}</td>
+      <td>{fmtMoney(row.firstOrderRevenueMinor)}</td>
+      <td>{fmtMoney(row.totalRevenueMinor)}</td>
+      <td>{fmtMoney(row.ltvMinor)}</td>
+    </>
+  );
+  return (
+    <DataTableCard empty={!data.cohorts.length}>
+      <table className="w-full border-collapse whitespace-nowrap text-right text-sm tabular-nums [&_td]:px-4 [&_td]:py-2.5 [&_th]:px-4 [&_th]:py-2.5">
+        <caption className="px-4 py-3 text-left text-sm whitespace-normal text-muted">
+          Month 0 is the first purchase month. Each cell shows the share and count of customers who ordered that month.
+          A dash marks months beyond the selected range.
+        </caption>
+        <thead className="border-b border-line bg-surface-strong text-xs text-muted">
+          <tr>
+            <th scope="col" className="text-left">Cohort</th>
+            <th scope="col">Customers</th>
+            <th scope="col">First order revenue</th>
+            <th scope="col">Total revenue</th>
+            <th scope="col">LTV</th>
+            {months.map((month) => <th key={month} scope="col">Month {month}</th>)}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-line">
+          {data.cohorts.map((c) => (
+            <tr key={c.cohortMonth} className="hover:bg-hover">
+              <th scope="row" className="sticky left-0 bg-surface text-left font-medium">{c.cohortMonth}</th>
+              {values(c)}
+              {months.map((month) => {
+                const period = c.periods[month];
+                return period ? (
+                  <td key={month} title={`${period.orders} orders · ${fmtMoney(period.revenueMinor)}`}>
+                    {formatPercent(period.retentionBps / 10000, 2)}
+                    <span className="block text-xs text-muted">{period.activeCustomers.toLocaleString("en-US")} active</span>
+                  </td>
+                ) : <td key={month} className="text-muted">—</td>;
+              })}
+            </tr>
+          ))}
+        </tbody>
+        <tfoot className="border-t border-line-strong bg-surface-strong font-semibold">
+          <tr>
+            <th scope="row" className="text-left">Summary</th>
+            {values(data.totals)}
+            <td colSpan={months.length} />
+          </tr>
+        </tfoot>
+      </table>
+    </DataTableCard>
+  );
+}
+
+type TaxTotals = {
+  currency: string;
+  orderCount: number;
+  taxableSalesMinor: number;
+  shippingTaxMinor: number;
+  grossTaxMinor: number;
+  refundedTaxMinor: number;
+  netTaxLiabilityMinor: number;
+  effectiveRateBps: number;
+};
+
+type TaxLiabilityReport = {
+  note: string;
+  totals: TaxTotals[];
+  rows: Array<TaxTotals & {
+    countryCode: string;
+    provinceCode: string;
+    taxProvider: string;
+    taxesIncluded: boolean;
+  }>;
+};
+
+function TaxLiabilityView({ data }: { data: TaxLiabilityReport }) {
+  const values = (row: TaxTotals) => (
+    <>
+      <td className="text-left">{row.currency}</td>
+      <td>{row.orderCount.toLocaleString("en-US")}</td>
+      <td>{formatMoney(row.taxableSalesMinor, row.currency)}</td>
+      <td>{formatMoney(row.shippingTaxMinor, row.currency)}</td>
+      <td>{formatMoney(row.grossTaxMinor, row.currency)}</td>
+      <td>{formatMoney(row.refundedTaxMinor, row.currency)}</td>
+      <td className="font-semibold">{formatMoney(row.netTaxLiabilityMinor, row.currency)}</td>
+      <td>{formatPercent(row.effectiveRateBps / 10000, 2)}</td>
+    </>
+  );
+  return (
+    <DataTableCard empty={!data.rows.length}>
+      <table className="w-full border-collapse whitespace-nowrap text-right text-sm tabular-nums [&_td]:px-4 [&_td]:py-2.5 [&_th]:px-4 [&_th]:py-2.5">
+        <caption className="px-4 py-3 text-left text-sm whitespace-normal text-muted">{data.note}</caption>
+        <thead className="border-b border-line bg-surface-strong text-xs text-muted">
+          <tr>
+            {["Country", "State / province", "Tax provider", "Tax included", "Currency"].map((label) => (
+              <th key={label} scope="col" className="text-left">{label}</th>
+            ))}
+            {["Orders", "Taxable sales", "Shipping tax", "Gross tax", "Refunded tax", "Net liability", "Effective rate"].map((label) => (
+              <th key={label} scope="col">{label}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-line">
+          {data.rows.map((row) => (
+            <tr key={JSON.stringify([row.countryCode, row.provinceCode, row.taxProvider, row.taxesIncluded, row.currency])} className="hover:bg-hover">
+              <th scope="row" className="text-left font-medium">{row.countryCode}</th>
+              <td className="text-left">{row.provinceCode}</td>
+              <td className="text-left">{row.taxProvider}</td>
+              <td className="text-left">{row.taxesIncluded ? "Yes" : "No"}</td>
+              {values(row)}
+            </tr>
+          ))}
+        </tbody>
+        <tfoot className="border-t border-line-strong bg-surface-strong font-semibold">
+          {data.totals.map((row) => (
+            <tr key={row.currency}>
+              <th scope="row" colSpan={4} className="text-left">Summary</th>
+              {values(row)}
+            </tr>
+          ))}
+        </tfoot>
+      </table>
+    </DataTableCard>
   );
 }

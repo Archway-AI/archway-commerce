@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { ASSETS, assetUrl, hashedName, PROVIDER_ADAPTERS, providerAdapterUrl } from "./asset-names.ts";
-import { render } from "./checkout-page-test-support.ts";
+import { checkoutPage } from "./checkout-page.ts";
+import { fixture, render } from "./checkout-page-test-support.ts";
 import { checkoutRoutes } from "./routes.ts";
 import { fakeDeps, FakeStripe } from "./test-support.ts";
 import type { Db } from "../db/client.ts";
@@ -33,8 +34,21 @@ describe("content-hashed checkout assets", () => {
     assert.ok(!html.includes('"/checkout-assets/checkout.js"') && !html.includes('"/checkout-assets/checkout.css"'));
   });
 
+  test("other providers still preload their own hashed adapter and use the generic module", () => {
+    for (const provider of ["adyen", "braintree", "nmi", "authorizenet", "paypal"] as const) {
+      const adapterSrc = providerAdapterUrl(provider)!;
+      const html = checkoutPage({
+        checkout: fixture("payment"), clientSecret: "", sessionId: "", publishableKey: "", storefrontUrl: "https://shop.example",
+        context: { shopName: "Test shop", policies: [], images: new Map(), legacy: new Map() }, countries: ["CA"],
+        client: { provider, live: false, locale: "en", handle: null, grantPath: "/checkouts/cn/test/grant", adapterSrc },
+      });
+      assert.ok(html.includes(`<link rel="modulepreload" href="${adapterSrc}">`), provider);
+      assert.ok(html.includes(`<script type="module" src="${assetUrl("checkout.js")}"></script>`), provider);
+    }
+  });
+
   test("a hashed name is served with an immutable cache, the same bytes as the old name", async () => {
-    for (const name of ["checkout.js", "checkout.css", "express-embed.js", "hosted-card.js", "providers/braintree-3ds.js"] as const) {
+    for (const name of ["checkout.js", "checkout.css", "tip.js", "tip.css", "express-embed.js", "hosted-card.js", "providers/braintree-3ds.js"] as const) {
       const hashed = await app.request(assetUrl(name));
       assert.equal(hashed.status, 200, name);
       assert.equal(hashed.headers.get("cache-control"), IMMUTABLE);
@@ -61,6 +75,7 @@ describe("content-hashed checkout assets", () => {
     const res = await app.request("/checkout-assets/checkout.000000000000.js");
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+    assert.equal(await res.text(), ASSETS["checkout.js"].body, "an unknown bundle hash still gets the generic loader");
     assert.equal((await app.request("/checkout-assets/thanks.000000000000.js")).status, 404, "thanks.js has no hashed name");
     assert.equal((await app.request("/checkout-assets/checkout.zz.css")).status, 404);
   });
@@ -82,17 +97,17 @@ describe("content-hashed checkout assets", () => {
     // checkout.js's name is the hash of its own bytes, then its imports, then the adapters it may load: editing the adapter rolls both names.
     const parts = (stripe: string, adyen = ASSETS["providers/adyen.js"].body) =>
       [ASSETS["checkout.js"].body, ASSETS["analytics.js"].body, ASSETS["order-status.js"].body, ASSETS["fields.js"].body, stripe, ASSETS["providers/braintree.js"].body, adyen,
-        ASSETS["providers/nmi.js"].body, ASSETS["providers/authorizenet.js"].body, ASSETS["hosted-card.js"].body];
+        ASSETS["providers/nmi.js"].body, ASSETS["providers/authorizenet.js"].body, ASSETS["providers/paypal.js"].body, ASSETS["hosted-card.js"].body];
     assert.equal(`/checkout-assets/${hashedName("checkout.js", parts(ASSETS["providers/stripe.js"].body))}`, assetUrl("checkout.js"));
     assert.notEqual(hashedName("checkout.js", parts(ASSETS["providers/stripe.js"].body + "\n")), assetUrl("checkout.js").split("/").pop());
     assert.notEqual(hashedName("checkout.js", parts(ASSETS["providers/stripe.js"].body, ASSETS["providers/adyen.js"].body + "\n")), assetUrl("checkout.js").split("/").pop());
     assert.notEqual(hashedName("providers/stripe.js", [ASSETS["providers/stripe.js"].body + "\n"]), url.split("/").pop());
   });
 
-  test("both hosted adapters import the immutable shared module by its content hash", async () => {
+  test("all hosted adapters import the immutable shared module by its content hash", async () => {
     const shared = assetUrl("hosted-card.js");
     assert.equal(shared, `/checkout-assets/${hashedName("hosted-card.js", [ASSETS["hosted-card.js"].body])}`);
-    for (const provider of ["nmi", "authorizenet"] as const) {
+    for (const provider of ["nmi", "authorizenet", "paypal"] as const) {
       const url = providerAdapterUrl(provider)!;
       const body = await (await app.request(url)).text();
       const dependency = body.match(/import { hostedCard } from "([^"]+)"/)?.[1];
@@ -102,8 +117,8 @@ describe("content-hashed checkout assets", () => {
   });
 
   test("providers/ serves only the adapters the closed registry names, and none for a provider whose adapter has not shipped", async () => {
-    assert.deepEqual(Object.keys(PROVIDER_ADAPTERS), ["stripe", "braintree", "adyen", "nmi", "authorizenet"]);
-    for (const provider of ["nmi", "authorizenet"] as const) {
+    assert.deepEqual(Object.keys(PROVIDER_ADAPTERS), ["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal"]);
+    for (const provider of ["nmi", "authorizenet", "paypal"] as const) {
       const url = providerAdapterUrl(provider)!;
       const response = await app.request(url);
       assert.equal(response.status, 200);

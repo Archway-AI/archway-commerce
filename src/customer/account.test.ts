@@ -463,7 +463,7 @@ describe("customer account", () => {
       const { order } = await place("mail@example.com");
       const { settleBackgroundEmails } = await import("../email/deliver.ts");
       const { deliverEmails } = await import("../email/deliver.ts");
-      await deliverEmails(t.db, c.deps.email, {});
+      for (let i = 0; i < 10 && (await deliverEmails(t.db, c.deps.email, {})).claimed > 0; i++);
       await settleBackgroundEmails();
       const message = c.mailbox.sent.find((m) => m.to === "mail@example.com" && m.subject.includes(String(order.number)));
       assert.ok(message, "a confirmation was mailed");
@@ -604,7 +604,7 @@ describe("customer account", () => {
       const customer = await customerOf("redact4@example.com");
       await admin(`/customers/${customer.id}/privacy/redact`, { by: "mike" });
       const { deliverEmails, settleBackgroundEmails } = await import("../email/deliver.ts");
-      await deliverEmails(t.db, c.deps.email, {});
+      for (let i = 0; i < 10 && (await deliverEmails(t.db, c.deps.email, {})).claimed > 0; i++);
       await settleBackgroundEmails();
       assert.deepEqual(c.mailbox.sent.filter((m) => m.to.includes("redact4") || m.to.includes("redacted-")), []);
     });

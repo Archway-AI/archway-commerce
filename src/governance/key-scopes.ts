@@ -10,12 +10,12 @@ import type { Write } from "../content/executors.ts";
 import type { Tx } from "../db/client.ts";
 import { govKeys, outbox } from "../db/schema.ts";
 import { credentialOf } from "./auth.ts";
-import { isScope, scopeRefusal, SCOPES } from "./keys.ts";
+import { GRANTABLE_SCOPES, isGrantableScope, scopeRefusal } from "./keys.ts";
 import { GovernanceError } from "./port.ts";
-import type { Scope } from "./keys.ts";
+import type { GrantableScope } from "./keys.ts";
 import type { Executors } from "./run.ts";
 
-export async function grantScope(tx: Tx, orgId: string, keyId: string, scope: Scope) {
+export async function grantScope(tx: Tx, orgId: string, keyId: string, scope: GrantableScope) {
   const [key] = await tx.select().from(govKeys).where(and(eq(govKeys.orgId, orgId), eq(govKeys.id, keyId))).for("update");
   if (!key) throw new WriteError(404, "Key not found");
   const refused = scopeRefusal(key, scope);
@@ -29,7 +29,7 @@ export async function grantScope(tx: Tx, orgId: string, keyId: string, scope: Sc
 
 export const keyScopeExecutors = (write: Write): Executors => ({
   "cm.key.scope_grant": write(200, (tx, org, p) => {
-    if (!isScope(p.scope)) throw new WriteError(400, `scope must be one of ${SCOPES.join(", ")}`);
+    if (!isGrantableScope(p.scope)) throw new WriteError(400, `scope must be one of ${GRANTABLE_SCOPES.join(", ")}`);
     return grantScope(tx, org, uuid(p.keyId, "keyId"), p.scope);
   }),
 });
@@ -39,7 +39,7 @@ export function registerKeyScopeRoutes(app: Hono, kit: AdminKit): void {
   app.post(`${kit.org}/keys/:keyId/scopes`, kit.write("cm.key.scope_grant", async (orgId, body, c) => {
     const { actor } = credentialOf(c);
     if (actor.kind !== "person" || actor.role !== "owner") throw new GovernanceError(403, "owner_only", "only an owner can grant a scope to a key");
-    if (!isScope(body.scope)) throw new WriteError(400, `scope must be one of ${SCOPES.join(", ")}`);
+    if (!isGrantableScope(body.scope)) throw new WriteError(400, `scope must be one of ${GRANTABLE_SCOPES.join(", ")}`);
     const keyId = kit.id(c, "keyId");
     const [key] = await kit.db.select({ kind: govKeys.kind, role: govKeys.role }).from(govKeys).where(and(eq(govKeys.orgId, orgId), eq(govKeys.id, keyId)));
     if (!key) throw new WriteError(404, "Key not found");

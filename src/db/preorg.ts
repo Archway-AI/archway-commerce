@@ -62,6 +62,30 @@ export async function stripeConnectAccount(db: Queryable, merchantRef: string, l
   };
 }
 
+export async function preorgPayPalMerchant(db: Queryable, merchantRef: string, live: boolean) {
+  const [row, second] = await rows<{
+    org_id: string;
+    account_id: string;
+    merchant_account_id: string;
+    auth_mode: "byok" | "oauth_partner";
+    retired_at: Date | string | null;
+  }>(db, sql`select org_id, account_id, merchant_account_id, auth_mode, retired_at
+    from base.cm_preorg_paypal_merchant(${merchantRef}, ${live}) limit 2`);
+  if (second) throw new Error("Ambiguous PayPal merchant");
+  if (!row) return undefined;
+  return {
+    orgId: row.org_id,
+    accountId: row.account_id,
+    merchantAccountId: row.merchant_account_id,
+    authMode: row.auth_mode,
+    retiredAt: row.retired_at === null ? null : new Date(row.retired_at),
+  };
+}
+
+/** The shop a managed shipping account belongs to (db/0870), for the platform webhook. A disconnected account still answers when it names one shop. */
+export const shippingAccountOrg = (db: Queryable, provider: string, mode: "test" | "live", externalAccountId: string) =>
+  orgOf(db, sql`select base.cm_preorg_shipping_account_org(${provider}, ${mode}, ${externalAccountId}) as org_id`);
+
 /** The org a staff or agent key's SHA-256 belongs to. */
 export const govKeyOrg = (db: Queryable, keySha256: string) => orgOf(db, sql`select base.cm_preorg_gov_key_org(${keySha256}) as org_id`);
 /** The org of the app with this client id. */

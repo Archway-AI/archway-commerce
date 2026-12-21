@@ -22,6 +22,10 @@ export type Media = {
   /** `legacyId` is this media row's own id; `imageLegacyId` is the Shopify ProductImage id that `Image.id` shows (null when unknown). */
   id: string; legacyId: string; imageLegacyId: string | null; position: number; kind: "image" | "video" | "external_video" | "model_3d";
   url: string; alt: string | null; width: number | null; height: number | null; mimeType: string | null;
+  /** The still picture of a video or model. */
+  previewUrl: string | null; previewWidth: number | null; previewHeight: number | null;
+  /** The files of a video or model beside `url`, as stored (media-view.ts reads them). */
+  sources: unknown;
 };
 export type OptionValue = { id: string; legacyId: string; name: string; position: number; swatchColor: string | null; swatchMediaId: string | null };
 export type Option = { id: string; legacyId: string; name: string; position: number; values: OptionValue[] };

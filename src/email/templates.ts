@@ -43,20 +43,6 @@ export type RefundMail = {
   thanksUrl?: string;
 };
 
-export type OrderEditMail = {
-  shopName: string;
-  number: number;
-  currency: string;
-  /** What the edit put on the order, and what it took off (the quantity taken off). */
-  added: { title: string; quantity: number }[];
-  removed: { title: string; quantity: number }[];
-  /** What the edit did to the order's price (negative when it fell), and the order's total now. */
-  differenceMinor: bigint;
-  totalMinor: bigint;
-  thanksUrl?: string;
-  statusUrl?: string;
-};
-
 export type Rendered = { subject: string; html: string; text: string };
 
 export const esc = escapeHtml;
@@ -210,44 +196,6 @@ ${m.thanksUrl ? `<p style="margin:24px 0 0;"><a href="${esc(m.thanksUrl)}" style
   return { subject, html, text };
 }
 
-/** "Your order was changed": what was added and taken off, what that did to the price, and the new total. Staff notes are internal and never appear. */
-export function renderOrderEditNotice(m: OrderEditMail): Rendered {
-  const plain = (minor: bigint) => formatMoney(minor, m.currency);
-  const money = (minor: bigint) => esc(plain(minor));
-  const subject = oneLine(`Changes to order #${m.number}`);
-  const signed = (minor: bigint) => (minor < 0n ? `-${plain(-minor)}` : `+${plain(minor)}`);
-  const list = (heading: string, items: { title: string; quantity: number }[]) => items.length
-    ? `<h2 style="font-size:18px;margin:16px 0 8px;">${heading}</h2>\n<ul style="margin:0 0 8px;padding-left:20px;">${items.map((i) => `<li>${esc(i.title)}, quantity ${i.quantity}</li>`).join("")}</ul>`
-    : "";
-
-  const html = page(subject, m.shopName, `<h1 style="font-size:24px;margin:0 0 8px;">Your order was changed</h1>
-<p style="margin:0 0 16px;">We made changes to order <strong>#${m.number}</strong>.</p>
-${list("Added", m.added)}
-${list("Taken off", m.removed)}
-<table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin-top:16px;">
-${totalsRow("Change in price", esc(signed(m.differenceMinor)))}
-${totalsRow("Order total now", money(m.totalMinor), true)}
-</table>
-${m.thanksUrl ? `<p style="margin:24px 0 0;"><a href="${esc(m.thanksUrl)}" style="${CSS.link}">View your order</a></p>` : ""}${m.statusUrl ? `\n<p style="margin:8px 0 0;"><a href="${esc(m.statusUrl)}" style="${CSS.link}">Check your order status</a></p>` : ""}`);
-
-  const text = [
-    m.shopName,
-    "",
-    `We made changes to order #${m.number}.`,
-    ...(m.added.length ? ["", "Added", ...m.added.map((i) => `- ${i.title}, quantity ${i.quantity}`)] : []),
-    ...(m.removed.length ? ["", "Taken off", ...m.removed.map((i) => `- ${i.title}, quantity ${i.quantity}`)] : []),
-    "",
-    `Change in price: ${signed(m.differenceMinor)}`,
-    `Order total now: ${plain(m.totalMinor)}`,
-    "",
-    ...(m.thanksUrl ? [`View your order: ${m.thanksUrl}`] : []),
-    ...(m.statusUrl ? [`Check your order status: ${m.statusUrl}`] : []),
-    "",
-  ].join("\n");
-
-  return { subject, html, text };
-}
-
 export type ShippingMail = {
   shopName: string;
   number: number;
@@ -295,17 +243,6 @@ ${orderLink ? `<p style="margin:24px 0 0;"><a href="${esc(orderLink)}" style="${
 
 export const renderShippingConfirmation = (m: ShippingMail): Rendered => shippingBody(m, "shipped", `Order ${displayOrderName(m)} has shipped. Here is what is in this shipment and how to follow it.`);
 export const renderShippingUpdate = (m: ShippingMail): Rendered => shippingBody(m, "update", `The tracking information for your shipment of order ${displayOrderName(m)} changed. This is the current information.`);
-
-export type DisputeMail = { shopName: string; number: number; disputeId: string; kind: string; amount: string; currency: string; reason: string; dueBy: string | null };
-/** To the shop's staff: a payment was disputed. The amount is already taken from the shop's balance, and the evidence is due by the date given. */
-export function renderDisputeNotice(m: DisputeMail): Rendered {
-  const what = m.kind === "inquiry" ? "inquiry" : "chargeback";
-  const due = m.dueBy ? m.dueBy.slice(0, 10) : "not stated";
-  const lines = [`A ${what} was opened on order #${m.number}.`, `Amount: ${m.amount} ${m.currency}`, `Reason: ${m.reason}`, `Evidence due by: ${due}`, `Dispute: ${m.disputeId}`,
-    "Answer it in the Stripe dashboard before the date. An unanswered dispute is lost."];
-  return { subject: `Payment dispute on order #${m.number} (${m.amount} ${m.currency})`, text: lines.join("\n"),
-    html: page("Payment dispute", m.shopName, lines.map((l) => `<p>${esc(l)}</p>`).join("")) };
-}
 
 /** Short event notices have the same escaped HTML and plain-text content. */
 export function renderNotice(shopName: string, heading: string, paragraphs: string[], link?: {label: string; url: string}): Rendered {

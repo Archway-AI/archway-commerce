@@ -16,7 +16,7 @@ import { assertRequoteAllowedOnFrozenCheckout, computeLandedCostOrderTotal, land
 
 type Checkout = typeof checkouts.$inferSelect;
 type QuoteCheckout = Pick<Checkout, "orgId" | "id" | "lines" | "currency" | "shopCurrency" | "shippingOptions" | "giftDeliveryAddress" |
-  "subtotalMinor" | "discountMinor" | "shippingMinor" | "totalMinor" | "landedCostMode">;
+  "subtotalMinor" | "discountMinor" | "shippingMinor" | "tipMinor" | "totalMinor" | "landedCostMode">;
 type Account = typeof landedCostAccounts.$inferSelect;
 type Quote = typeof landedCostQuotes.$inferSelect;
 type Snapshot = { lines: unknown; shipFromCountry: string; fingerprint: string; shippingOptionId: string | null };
@@ -111,8 +111,8 @@ async function quote(tx: Tx, c: QuoteCheckout, account: Account, input: LandedCo
 export const landedMinor = (q: Pick<Quote, "dutyMinor" | "importTaxMinor" | "customsFeeMinor">) => sumMinor([q.dutyMinor, q.importTaxMinor, q.customsFeeMinor]);
 
 function ddpPrice(c: QuoteCheckout, q: Pick<Quote, "dutyMinor" | "importTaxMinor" | "customsFeeMinor" | "expiresAt">) {
-  const totalMinor = computeLandedCostOrderTotal({ ...q, subtotalMinor: c.subtotalMinor, discountMinor: c.discountMinor,
-    shippingMinor: c.shippingMinor ?? 0n, taxMinor: 0n });
+  const totalMinor = sumMinor([c.tipMinor, computeLandedCostOrderTotal({ ...q, subtotalMinor: c.subtotalMinor, discountMinor: c.discountMinor,
+    shippingMinor: c.shippingMinor ?? 0n, taxMinor: 0n })]);
   if (c.landedCostMode === "ddp" && c.totalMinor !== totalMinor) throw unavailable();
   return { landedCostMode: "ddp" as const, dutyMinor: q.dutyMinor, importTaxMinor: q.importTaxMinor, customsFeeMinor: q.customsFeeMinor, landedCostMinor: landedMinor(q), landedCostExpiresAt: q.expiresAt, lines: c.lines as SnapshotLine[], totalMinor };
 }

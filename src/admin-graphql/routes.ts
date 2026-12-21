@@ -40,6 +40,9 @@ export const ADMIN_GRAPHQL_UNAUTHORIZED = {
   errors: "[API] Invalid API key or access token (unrecognized login or wrong password)",
 };
 
+/** Admin GraphQL has no per-resource read gate yet, so a scoped staff key (db/0868) is refused here rather than read past its scopes. */
+export const SCOPED_STAFF_REFUSAL = "This staff key is limited to its granted scopes, and the Admin API is not open to scoped staff keys. Use the admin.";
+
 /** Who is calling an Admin API route: an app by its access token, or a staff or agent key, or the shared admin token. Null when none is valid. */
 export async function authenticate(db: Db, deps: Pick<AdminGraphqlDeps, "shared">, c: Context): Promise<Credential | null> {
   const accessToken = c.req.header("x-shopify-access-token")?.trim();
@@ -65,6 +68,7 @@ export function adminGraphqlRoutes(db: Db, deps: AdminGraphqlDeps): Hono {
 
     const credential = await authenticate(db, deps, c);
     if (!credential) return c.json(ADMIN_GRAPHQL_UNAUTHORIZED, 401);
+    if (credential.actor.staffScopes) return c.json({ errors: [{ message: SCOPED_STAFF_REFUSAL, extensions: { code: "ACCESS_DENIED" } }] }, 403);
 
     const orgId = credential.actor.orgId;
     bindOrg(orgId);

@@ -75,6 +75,7 @@ export type IndexTableProps = {
   views: readonly SavedView[];
   /** Built-in tabs after "All" (Unfulfilled, Unpaid ...); saved views follow them. */
   tabs?: readonly ViewTab[] | undefined;
+  selectionLink?: { label: string; action: string; href: string };
   bulkActions?: readonly BulkAction[] | undefined;
   prevHref?: string | undefined;
   nextHref?: string | undefined;
@@ -648,6 +649,15 @@ export function IndexTable(props: IndexTableProps) {
                   <th colSpan={visible.length} className="px-3 py-1 font-normal">
                     <div role="toolbar" aria-label="Bulk actions" className="flex flex-wrap items-center gap-1.5">
                       <span className="mr-1 text-[13px] font-medium" aria-live="polite">{selected.size} selected on this page</span>
+                      {props.selectionLink && !busy && (
+                        <Link
+                          className={BUTTON_SECONDARY}
+                          data-archway-action={props.selectionLink.action}
+                          href={`${props.selectionLink.href}?ids=${[...selected].map(encodeURIComponent).join(",")}`}
+                        >
+                          {props.selectionLink.label}
+                        </Link>
+                      )}
                       {bulkActions.map((a) => (
                         <Button
                           key={a.action + a.label}

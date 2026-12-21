@@ -195,11 +195,11 @@ export function EditOrder({ orderId, orderNumber, currency, email, cancelled }: 
               </form>
             )}
 
-            <div className="overflow-x-auto">
+            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
               <table className="w-full border-collapse text-left text-sm">
                 <thead>
                   <tr className="border-b border-line text-xs text-muted">
-                    <th className="pb-2 pr-4">Product</th><th className="pb-2 pr-4 text-right">Quantity</th><th className="pb-2 pr-4 text-right">Total</th><th className="pb-2"><span className="sr-only">Actions</span></th>
+                    <th className="min-w-40 pb-2 pr-4">Product</th><th className="pb-2 pr-4 text-right">Quantity</th><th className="pb-2 pr-4 text-right">Total</th><th className="pb-2"><span className="sr-only">Actions</span></th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -224,7 +224,7 @@ export function EditOrder({ orderId, orderNumber, currency, email, cancelled }: 
                           onBlur={(e) => { const q = Number(e.target.value); if (Number.isInteger(q) && q >= 0 && q !== l.quantity) void call(`${sessionPath}/line-items/${l.id}/quantity`, "PUT", { quantity: q, restock: true }); }}
                         />
                       </td>
-                      <td className="py-2.5 pr-4 text-right tabular-nums">
+                      <td className="whitespace-nowrap py-2.5 pr-4 text-right tabular-nums">
                         {l.fromQuantity > 0 && l.totalMinor !== undefined && l.quantity !== l.fromQuantity ? <s className="mr-2 text-xs text-muted">{money(Number(l.unitPriceMinor) * l.fromQuantity)}</s> : null}
                         {money(l.totalMinor)}
                       </td>

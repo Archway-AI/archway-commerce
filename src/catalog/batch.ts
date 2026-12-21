@@ -87,7 +87,8 @@ export function productBatch<Keys extends string | string[]>(name: string, match
       cross join lateral (select ${VARIANT_SELLABLE} as n) s
     ), media as (
       select id, legacy_id::text as "legacyId", image_legacy_id::text as "imageLegacyId", product_id as "productId",
-        position, kind, url, alt, width, height, mime_type as "mimeType"
+        position, kind, url, alt, width, height, mime_type as "mimeType",
+        preview_url as "previewUrl", preview_width as "previewWidth", preview_height as "previewHeight", sources
       from base.cm__media where org_id = $1 and (
         product_id = any(array(select id from selected)) or
         id = any(array(select "swatchMediaId" from option_values union select media_id from variants))

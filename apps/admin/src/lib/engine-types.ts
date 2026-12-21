@@ -3,6 +3,7 @@ export type OrderTotals = {
   discountMinor: string;
   shippingMinor: string;
   taxMinor: string;
+  tipMinor?: string;
   totalMinor: string;
   capturedMinor: string;
   refundedMinor: string;
@@ -574,6 +575,8 @@ export type KeyRecord = {
   display: string;
   onBehalfOf: string | null;
   scopes: string[];
+  /** db/0868: `scoped` limits a staff key to its resource scopes; `legacy_all` (and an engine that predates it) reaches what the role opens. */
+  permissionMode?: "legacy_all" | "scoped";
   status: "active" | "revoked" | "expired";
   keyPrefix: string;
   expiresAt: string | null;
@@ -708,12 +711,17 @@ export type VariantDetail = {
   mediaId?: string | null;
   version?: number;
 };
+export type ProductMediaKind = "image" | "video" | "external_video" | "model_3d";
 export type ProductMediaItem = {
   id?: string | undefined;
   url: string;
   alt?: string | null | undefined;
   position?: number | undefined;
+  /** Left out: an image. */
+  kind?: ProductMediaKind | undefined;
   mimeType?: string | null | undefined;
+  /** The still picture of a video or 3D model. */
+  previewUrl?: string | null | undefined;
 };
 export type ProductOptionDetail = {
   id: string;

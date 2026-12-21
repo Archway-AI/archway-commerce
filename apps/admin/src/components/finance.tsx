@@ -91,7 +91,7 @@ export const TRANSACTION_COLUMNS = [
 /** The plain table the payouts split view shows (the Transactions list uses IndexTable with the same columns). */
 export function TransactionsTable({ transactions, timeZone }: { transactions: readonly FinanceTransaction[]; timeZone: string }) {
   return (
-    <div className="overflow-x-auto">
+    <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
       <table data-testid="transactions-table" className="w-full border-collapse text-left text-[13px]">
         <thead>
           <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">

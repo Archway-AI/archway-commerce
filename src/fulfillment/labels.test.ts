@@ -10,6 +10,7 @@ import { withTx } from "../db/client.ts";
 import { isPolicyViolation, restrictedTestDatabase } from "../db/rls-test-support.ts";
 import { orders, shippingLabels } from "../db/schema.ts";
 import { setLogSink } from "../ops/log.ts";
+import { deliverEmails, settleBackgroundEmails } from "../email/deliver.ts";
 import { orderWorld } from "../orders/test-support.ts";
 import type { Json, OrderWorld } from "../orders/test-support.ts";
 import { expandSettings, useSettingsSource } from "../shop/settings.ts";
@@ -299,7 +300,16 @@ describe("shipping labels through the admin API", () => {
         assert.equal(bought.label.direction, "return");
         assert.equal(bought.label.returnId, ret.id);
         assert.equal(bought.label.reference, `ret:${ret.id}:1`);
+        await w.ok("POST", `/returns/${ret.id}/shipping-label`, body, 201);
+        const events = await w.events("shipping_labels/return_purchased");
+        assert.deepEqual(events.filter((p) => p.id === bought.label.id), [{ id: bought.label.id }]);
         assert.equal(bought.label.status, "purchased");
+        await settleBackgroundEmails();
+        await deliverEmails(w.db, w.email);
+        const notices = w.mailbox.sent.filter(m => m.to === order.email && /Return label/.test(m.subject));
+        assert.equal(notices.length, 1);
+        assert.ok(notices[0].text.includes(bought.label.labelUrl));
+        assert.ok(notices[0].text.includes(bought.label.trackingNumber));
         const sent = account.state.requests.find((r) => r.method === "POST" && (r.path.startsWith("/v1/labels/rates/") || r.path === "/v2/shipments" && r.body.shipment?.is_return))!;
         assert.ok(provider === "shipengine" ? sent.body.is_return_label === true : sent.body.shipment.is_return === true);
         if (provider === "easypost") {

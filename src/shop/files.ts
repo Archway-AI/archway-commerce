@@ -5,17 +5,21 @@ import { join, relative } from "node:path";
 const ROOT = new URL("../../", import.meta.url).pathname;
 
 /** Every .ts file under the given folders (relative to the repository root), skipping node_modules and Rust build output. */
-export function sourceFiles(...folders: string[]): { path: string; text: string }[] {
+export function sourceFiles(...folders: string[]) {
+  return sourceFilesAt(ROOT, ...folders);
+}
+
+export function sourceFilesAt(root: string, ...folders: string[]): { path: string; text: string }[] {
   const out: { path: string; text: string }[] = [];
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.name === "node_modules" || entry.name === "target" || entry.name.startsWith(".")) continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (entry.name.endsWith(".ts")) out.push({ path: relative(ROOT, full), text: readFileSync(full, "utf8") });
+      else if (entry.name.endsWith(".ts")) out.push({ path: relative(root, full), text: readFileSync(full, "utf8") });
     }
   };
-  for (const folder of folders) walk(join(ROOT, folder));
+  for (const folder of folders) walk(join(root, folder));
   return out;
 }
 

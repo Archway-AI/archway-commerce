@@ -172,6 +172,18 @@ describe("the checkout CSP per payment provider", () => {
     }
   });
 
+  test("direct PayPal restricts the SDK and frames to exact hosts and a fresh nonce", () => {
+    assert.throws(() => checkoutCsp(tenant, { provider: "paypal" }), CheckoutCspError);
+    for (const live of [false, true]) {
+      const csp = directives(checkoutCsp(tenant, { provider: "paypal", live, cspNonce: NONCE }));
+      strict(csp);
+      const hosts = ["https://www.paypal.com", ...(live ? [] : ["https://www.sandbox.paypal.com"]), "https://www.paypalobjects.com"];
+      assert.deepEqual(csp.get("script-src"), ["'self'", ...hosts, `'nonce-${NONCE}'`]);
+      assert.deepEqual(csp.get("frame-src"), hosts);
+      assert.deepEqual(csp.get("connect-src"), ["'self'", ...hosts]);
+    }
+  });
+
   test("unknown provider cannot inherit Stripe hosts", () => {
     assert.throws(() => checkoutCsp(images(), JSON.parse('{"provider":"future"}')), CheckoutCspError);
   });

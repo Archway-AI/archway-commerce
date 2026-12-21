@@ -15,6 +15,8 @@ import type { Credential } from "./auth.ts";
 const PERSONAL = new Set([
   "email", "emailAddress", "customerName", "displayName", "phone", "phoneNumber", "firstName", "lastName", "first_name", "last_name", "company",
   "address1", "address2", "city", "zip", "province", "provinceCode", "province_code",
+  // A saved segment can contain a name or email search in a predicate value.
+  "queryAst",
   "buyerEmail", "customerEmail", "contactEmail", "note", "customerNote", "declineNote", "holdResolutionNote", "staffNote",
   "shippingAddress", "billingAddress", "deliveryAddress", "defaultAddress", "addresses",
   // Who did it, as the caller typed it: a staff member's name, or the customer's own on a privacy request (`by` of an action, a return's requestedBy, who placed or ended a hold).
@@ -84,6 +86,8 @@ export const personalFilter = <T>(allowed: boolean, predicate: T): T | undefined
  * `reason` is Stripe's code and a cancellation's `cancelReason` is an enum. Keyed by the name of the property that holds the object or list.
  */
 const PERSONAL_UNDER: Readonly<Record<string, ReadonlySet<string>>> = {
+  // Staff can put customer details in either free-text field of a saved segment.
+  segments: new Set(["name", "description"]), segment: new Set(["name", "description"]),
   refunds: new Set(["reason"]), refund: new Set(["reason"]),
   // What staff wrote when a customer asked for their data or its erasure.
   privacyRequests: new Set(["reason"]), privacyRequest: new Set(["reason"]),

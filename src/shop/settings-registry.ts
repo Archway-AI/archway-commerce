@@ -118,10 +118,10 @@ export const SETTINGS_PAGES = [
     id: "shipping-providers", group: "platform", title: "Shipping providers", hint: "Shipment tracking, live carrier rates and fulfilment provider credentials", href: "/settings/archway/shipping-providers", reads: [SELF("shipping-providers")],
     sections: [
       { title: "Shipment tracking", fields: [
-        { name: "shipping.trackingProvider", label: "Tracking provider", input: opts(["none", "None"], ["shipengine", "ShipEngine"], ["easypost", "EasyPost"]) },
+        { name: "shipping.trackingProvider", label: "Tracking provider", input: opts(["none", "None"], ["archway_shipping", "Archway Shipping"], ["shipengine", "ShipEngine"], ["easypost", "EasyPost"]) },
       ] },
       { title: "Live carrier rates", description: "Checkout asks the provider for rates with its API key below, and uses your own shipping zones and rates when the provider is slow, down or has no rate for the parcel.", fields: [
-        { name: "shipping.rateProvider", label: "Rate provider", input: opts(["none", "None"], ["shipengine", "ShipEngine"], ["easypost", "EasyPost"]) },
+        { name: "shipping.rateProvider", label: "Rate provider", input: opts(["none", "None"], ["archway_shipping", "Archway Shipping"], ["shipengine", "ShipEngine"], ["easypost", "EasyPost"]) },
         { name: "shipping.rateCarrierIds", label: "Carrier account ids", help: "Comma separated, at most 20. ShipEngine needs at least one; EasyPost uses every account on the key when empty.", input: "text" },
         { name: "shipping.liveRateTimeoutMs", label: "Wait for rates (ms)", help: "200 to 3000; 1500 when empty.", input: "text" },
       ] },
@@ -133,10 +133,14 @@ export const SETTINGS_PAGES = [
         { name: "shipping.easypostApiKey", label: "API key", input: "secret" },
         { name: "shipping.easypostWebhookSecret", label: "Webhook signing secret", input: "secret" },
       ] },
+      { title: "Archway Shipping", description: "Pre-negotiated carrier rates on an account Archway opens for the shop. Enable or disable it in Settings > Shipping and delivery.", when: [{ name: "shipping.trackingProvider", is: ["archway_shipping"] }, { name: "shipping.rateProvider", is: ["archway_shipping"] }], fields: [
+        { name: "shipping.archwayManagedApiKey", label: "Managed account key", help: "Sealed when Archway Shipping is enabled. It cannot be entered here.", input: "secret" },
+      ] },
       { title: "ShipBob", description: "Fulfilments with the provider shipbob go to ShipBob with your API token. Point ShipBob's webhooks at /webhooks/shipping/shipbob/<shop id>; each delivery is checked against your webhook signing secret.", fields: [
         { name: "shipping.shipbobToken", label: "API token", input: "secret" },
         { name: "shipping.shipbobChannelId", label: "Channel id", help: "Only when your token reaches more than one channel.", input: "text" },
         { name: "shipping.shipbobShippingMethod", label: "Shipping method", help: "Standard when empty.", input: "text" },
+        { name: "shipping.shipbobEnvironment", label: "Environment", help: "Production when empty.", input: opts(["sandbox", "Sandbox"], ["production", "Production"]) },
         { name: "shipping.shipbobWebhookSecret", label: "Webhook signing secret", input: "secret" },
       ] },
       { title: "ShipStation", description: "Fulfilments with the provider shipstation go to ShipStation with your API key and secret. Point ShipStation's SHIP_NOTIFY webhook at /webhooks/shipping/shipstation/<shop id>?token=<callback token>, or send it through a relay that signs the raw body with the relay secret in x-archway-shipping-signature.", fields: [
@@ -171,7 +175,7 @@ export const SETTINGS_PAGES = [
     sections: [
       // Routing is provider plumbing, so it lives here and never on Settings > Payments or Taxes (parity pages show merchant terms only).
       { title: "Active payment routing", description: "Which provider takes new checkouts. A checkout keeps the provider it started with, and refunds follow the order's own provider.", fields: [
-        { name: "payments.primary", label: "Primary payment provider", help: "Empty: Stripe.", input: opts(["stripe", "Stripe"], ["braintree", "Braintree"], ["adyen", "Adyen"], ["nmi", "NMI"], ["authorizenet", "Authorize.Net"]) },
+        { name: "payments.primary", label: "Primary payment provider", help: "Empty: Stripe.", input: opts(["stripe", "Stripe"], ["braintree", "Braintree"], ["adyen", "Adyen"], ["nmi", "NMI"], ["authorizenet", "Authorize.Net"], ["paypal", "Direct PayPal"]) },
         { name: "payments.walletProvider", label: "Wallet provider", help: "PayPal and Venmo through Braintree beside the primary provider's cards.", input: opts(["none", "None"], ["braintree", "Braintree (PayPal and Venmo)"]) },
         { name: "tax.provider", label: "Tax engine", help: "Chosen apart from the payment provider. Empty: the store's tax setting.", input: opts(["none", "No tax engine"], ["stripe_tax", "Stripe Tax"], ["built_in_rates", "Built-in rates"], ["avalara", "Avalara"], ["taxjar", "TaxJar"], ["anrok", "Anrok"]) },
       ] },
@@ -186,7 +190,7 @@ export const SETTINGS_PAGES = [
       { title: "Payment methods", description: "Stripe shows the wallets and local payment methods your Stripe account turns on, where the currency and the shopper's country allow them.", fields: [
         { name: "stripe.paymentMethodConfiguration", label: "Payment method configuration", help: "Starts with pmc_. A configuration from the Stripe Dashboard chooses which methods checkout offers. Empty: the account's default.", input: "text" },
       ] },
-      { title: "Storefront express checkout", description: "These settings apply to product pages and the cart. They leave the checkout page unchanged.", fields: [
+      { title: "Storefront express checkout", description: "These settings control the storefront express APIs for product pages and the cart, and Adyen express buttons on /checkout.", fields: [
         { name: "checkout.expressButtonsEnabled", label: "Express buttons", help: "On by default.", input: opts(["true", "On"], ["false", "Off"]) },
         { name: "checkout.expressWallets", label: "Allowed wallets", help: "Separate apple_pay, google_pay, link, paypal, venmo and fastlane with commas. Leave empty for all supported wallets.", input: "text" },
       ] },
@@ -257,6 +261,14 @@ export const SETTINGS_PAGES = [
           { name: "nmi.securityKey", label: "Security key", input: "secret" },
           { name: "nmi.tokenizationKey", label: "Tokenization key", input: "text" },
           { name: "nmi.webhookSigningKey", label: "Webhook signing key", input: "secret" },
+        ] },
+      { title: "Direct PayPal", description: "For your own PayPal app, enter the credentials and webhook ID for the same environment.",
+        when: [{ name: "payments.primary", is: ["paypal"] }], fields: [
+          { name: "paypal.environment", label: "Environment", input: opts(["sandbox", "Sandbox"], ["production", "Production"]) },
+          { name: "paypal.merchantId", label: "Seller merchant ID", input: "text" },
+          { name: "paypal.clientId", label: "Client ID", input: "text" },
+          { name: "paypal.clientSecret", label: "Client secret", input: "secret" },
+          { name: "paypal.webhookId", label: "Webhook ID", input: "text" },
         ] },
       { title: "Authorize.Net", description: "Secret keys are encrypted and never shown again.",
         when: [{ name: "payments.primary", is: ["authorizenet"] }], fields: [
@@ -390,6 +402,11 @@ export const SETTING_PAGE: Readonly<Record<SettingName, PageId>> = {
   "nmi.tokenizationKey": "payment-provider",
   "nmi.webhookSigningKey": "payment-provider",
   "nmi.environment": "payment-provider",
+  "paypal.environment": "payment-provider",
+  "paypal.merchantId": "payment-provider",
+  "paypal.clientId": "payment-provider",
+  "paypal.clientSecret": "payment-provider",
+  "paypal.webhookId": "payment-provider",
   "authorizenet.apiLoginId": "payment-provider",
   "authorizenet.transactionKey": "payment-provider",
   "authorizenet.clientKey": "payment-provider",
@@ -419,6 +436,11 @@ export const SETTING_PAGE: Readonly<Record<SettingName, PageId>> = {
   "urls.shopDomain": "domains",
   "urls.checkoutUrl": "hosting",
   "urls.cartUrl": "hosting",
+  "checkout.tippingEnabled": "checkout",
+  "checkout.tippingPresets": "checkout",
+  "checkout.tippingCustomEnabled": "checkout",
+  "checkout.tippingMaxBps": "checkout",
+  "checkout.tippingLabel": "checkout",
   "checkout.expressButtonsEnabled": "payment-provider",
   "checkout.expressWallets": "payment-provider",
   "checkout.ui": "payment-provider",
@@ -445,11 +467,13 @@ export const SETTING_PAGE: Readonly<Record<SettingName, PageId>> = {
   "shipping.shipengineWebhookSecret": "shipping-providers",
   "shipping.easypostApiKey": "shipping-providers",
   "shipping.easypostWebhookSecret": "shipping-providers",
+  "shipping.archwayManagedApiKey": "shipping-providers",
   "shipping.rateProvider": "shipping-providers",
   "shipping.rateCarrierIds": "shipping-providers",
   "shipping.liveRateTimeoutMs": "shipping-providers",
   "shipping.shipbobChannelId": "shipping-providers",
   "shipping.shipbobShippingMethod": "shipping-providers",
+  "shipping.shipbobEnvironment": "shipping-providers",
   "shipping.shipbobToken": "shipping-providers",
   "shipping.shipbobWebhookSecret": "shipping-providers",
   "shipping.shipstationApiKey": "shipping-providers",

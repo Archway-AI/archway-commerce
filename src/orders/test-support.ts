@@ -24,6 +24,7 @@ import { settleWebhookDeliveries } from "../events/webhooks.ts";
 import type { EventsConfig } from "../events/webhooks.ts";
 import { StubCarrierTracking } from "../fulfillment/carrier-stub.ts";
 import { StubFulfillmentProvider } from "../fulfillment/stub.ts";
+import type { ManagedShippingOptions } from "../fulfillment/managed-shipping.ts";
 import type { RateOptions } from "../fulfillment/shop-ports.ts";
 import { adminGraphqlRoutes } from "../admin-graphql/routes.ts";
 import { runtimeFor } from "../governance/runtime.ts";
@@ -38,7 +39,7 @@ import { seedKey } from "../governance/test-support.ts";
 export { ADMIN_TOKEN };
 export type Json = Record<string, any>;
 
-export async function orderWorld(tag: string, opts: { stockA?: number; /** The one shop this deployment serves payments for (docs/multi-shop.md); another shop is refused. Omitted: no restriction. */ paymentsShop?: (shop: { orgId: string }) => string; /** Lets the shop make webhook subscriptions (src/events/webhooks.ts). */ events?: EventsConfig; /** The deployment's list of countries Stripe may ship to when no zone lists any (CHECKOUT_SHIPPING_COUNTRIES). */ shippingCountries?: string[]; /** The shop's label provider's local base URLs (src/fulfillment/shop-ports.ts). */ rateOptions?: RateOptions } = {}) {
+export async function orderWorld(tag: string, opts: { stockA?: number; /** The one shop this deployment serves payments for (docs/multi-shop.md); another shop is refused. Omitted: no restriction. */ paymentsShop?: (shop: { orgId: string }) => string; /** Lets the shop make webhook subscriptions (src/events/webhooks.ts). */ events?: EventsConfig; /** The deployment's list of countries Stripe may ship to when no zone lists any (CHECKOUT_SHIPPING_COUNTRIES). */ shippingCountries?: string[]; /** The shop's label provider's local base URLs (src/fulfillment/shop-ports.ts). */ rateOptions?: RateOptions; managedShipping?: ManagedShippingOptions } = {}) {
   const restoreLog = setLogSink(() => {});
   const t = await testDatabase(tag);
   const shop = await seedShop(t.db, { stockA: opts.stockA ?? 5, stockB: 1000 });
@@ -58,7 +59,7 @@ export async function orderWorld(tag: string, opts: { stockA?: number; /** The o
   app.onError(onServerError);
   app.route("/", checkoutRoutes(t.db, checkout));
   app.route("/", webhookRoutes(t.db, checkout, email));
-  app.route("/", adminRoutes(t.db, { runtime, events: opts.events, rateOptions: opts.rateOptions }, email));
+  app.route("/", adminRoutes(t.db, { runtime, events: opts.events, rateOptions: opts.rateOptions, managedShipping: opts.managedShipping }, email));
   app.route("/", adminGraphqlRoutes(t.db, { runtime })); // Admin GraphQL, so a test can reach an action the way an app does
   app.route("/", customerRoutes(t.db, deps));
   const c = { app, clock, mailbox, deps } as unknown as CustomerTestApp;

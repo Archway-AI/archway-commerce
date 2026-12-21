@@ -44,7 +44,7 @@ const SECRET_IN_TEXT: [RegExp, string | ((match: string) => string)][] = [
   [/(\bmerchantAuthentication["']?\s*:\s*\{\s*["']?name["']?\s*:\s*)"(?:\\.|[^"\\])*"/gi, "$1[redacted]"],
   [/\b(ZONOS_(?:API_TOKEN|ACCOUNT_NUMBER|ENVIRONMENT)|zonos\.(?:accountNumber|environment)|apiToken|accountNumber|credentialToken)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;]+)/gi, "$1$2[redacted]"],
   // Carrier credentials in error text, including serialized settings, query parameters and HTTP headers.
-  [/\b((?:shipengine|easypost|shipbob|shipstation)(?:ApiKey|ApiSecret|WebhookSecret|WebhookToken|Token)|API-Key|X-(?:Hmac|ShipEngine|Archway-Shipping)-Signature|(?:X-)?ShipBob-Signature|Webhook-Signature)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;]+)/gi, "$1$2[redacted]"],
+  [/\b((?:shipengine|easypost|shipbob|shipstation|archwayManaged)(?:ApiKey|ApiSecret|WebhookSecret|WebhookToken|Token)|API-Key|X-(?:Hmac|ShipEngine|Archway-Shipping)-Signature|(?:X-)?ShipBob-Signature|Webhook-Signature)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;]+)/gi, "$1$2[redacted]"],
   [/\b((?:signifyd|nofraud)[._]?(?:api[-_]?key|webhook[-_]?secret)|X-SIGNIFYD-SEC-HMAC-SHA256|X-NoFraud-Signature)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;]+)/gi, "$1$2[redacted]"],
   // NoFraud's status lookup carries the API token as a path segment (src/fraud/nofraud-adapter.ts NOFRAUD_PATHS.status).
   [/(\/status_by_url\/)[^/\s?#"']+/g, "$1[redacted]"],

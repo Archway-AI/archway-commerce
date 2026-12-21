@@ -89,6 +89,7 @@ export type Summary = {
   giftCardMinor?: bigint;
   shippingMinor: bigint;
   taxesIncluded?: boolean;
+  tipMinor?: bigint;
   taxMinor: bigint;
   totalMinor: bigint;
   /**
@@ -134,7 +135,7 @@ ${s.discountMinor > 0n ? `<div class="discount"><dt>Discount${codes}</dt><dd>&mi
 <div><dt>Shipping</dt><dd data-row="shipping">${m(s.shippingMinor)}</dd></div>
 <div><dt${onCheckout ? ` data-label="tax"` : ""}>${s.taxesIncluded ? "Included tax" : onCheckout?.estimatedTax ? "Estimated taxes" : "Taxes"}</dt><dd data-row="tax">${m(s.taxMinor)}</dd></div>
 ${s.giftCardMinor ? `<div><dt>Gift cards</dt><dd>&minus;${m(s.giftCardMinor)}</dd></div>` : ""}
-<div class="grand"><dt>${s.giftCardMinor ? "Amount due" : "Total"}</dt><dd><span class="cur">${esc(s.currency)}</span> <strong id="order-total" data-total>${m(s.totalMinor)}</strong></dd></div>
+${s.tipMinor ? `<div><dt>Tip</dt><dd>${m(s.tipMinor)}</dd></div>` : ""}<div class="grand"><dt>${s.giftCardMinor ? "Amount due" : "Total"}</dt><dd><span class="cur">${esc(s.currency)}</span> <strong id="order-total" data-total>${m(s.totalMinor)}</strong></dd></div>
 </dl>`;
 }
 

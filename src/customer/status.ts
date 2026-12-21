@@ -3,6 +3,8 @@
 // confirmation email links to and the `statusPageUrl` of an order in the Customer Account API.
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { addressLines as addressLinesOf } from "../orders/address.ts";
+import { pageCsp } from "../fulfillment/packing-slip.ts";
+import { invoiceHtml, invoicesOf } from "../orders/invoice.ts";
 import { shopperFlag } from "../orders/attention.ts";
 import { displayOrderName } from "../orders/name.ts";
 import { and, asc, eq } from "drizzle-orm";
@@ -43,8 +45,14 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
 <p role="alert">This link is not valid. Use the link in your order email, or sign in to see your orders.</p><p><a class="button" href="${esc(deps.storefrontUrl)}">Back to the shop</a></p></div></main>`,
   { shopName, homeUrl: deps.storefrontUrl });
 
-  app.get("/orders/status/:orgId/:legacyId{[0-9]{1,18}}", async (c) => {
+  const path = "/orders/status/:orgId/:legacyId{[0-9]{1,18}}";
+  app.on("GET", [path, `${path}/receipt`], async (c) => {
     pageHeaders(c);
+    const receipt = c.req.path.endsWith("/receipt");
+    if (receipt) {
+      c.header("Referrer-Policy", "no-referrer");
+      c.header("Content-Security-Policy", pageCsp());
+    }
     const orgId = c.req.param("orgId").toLowerCase();
     const legacyId = BigInt(c.req.param("legacyId"));
     const client = clientOf(c);
@@ -59,9 +67,15 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
 
     const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.legacyId, legacyId)));
     // The signature covers the order's expiry and link epoch (L1), so it is checked against the order as it stands: a revoked or lapsed link is a plain "not found".
-    if (!order || !orderStatusLinkValid(deps.secret, order, c.req.query("sig") ?? "", c.req.query("exp") ?? "", deps.now())) return await refuse();
+    const sig = c.req.query("sig") ?? "";
+    const exp = c.req.query("exp") ?? "";
+    if (!order || !orderStatusLinkValid(deps.secret, order, sig, exp, deps.now())) return await refuse();
     const [customer] = order.customerId ? await db.select({ redactedAt: customers.redactedAt }).from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, order.customerId))) : [];
-    if (!order || customer?.redactedAt) return await refuse();
+    if (customer?.redactedAt) return await refuse();
+    if (receipt) {
+      const invoices = await invoicesOf(db, orgId, [order.id], false, []);
+      return c.html(invoiceHtml(invoices));
+    }
     const brand = await shopBrand(db, orgId);
     const [lines, shipments, shipmentLines, refundRows, returnRows, discounts] = await Promise.all([
       db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))).orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id)),
@@ -80,7 +94,9 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
     const when = (d: Date) => d.toISOString().slice(0, 10);
     const cancelled = order.status === "cancelled";
     const canRequestReturn = !cancelled && (order.financialStatus === "paid" || order.financialStatus === "partially_refunded");
-    const returnPortalHref = `/orders/status/${orgId}/${order.legacyId}/return?sig=${encodeURIComponent(c.req.query("sig") ?? "")}&exp=${encodeURIComponent(c.req.query("exp") ?? "")}`;
+    const grant = new URLSearchParams({ sig, exp });
+    const returnPortalHref = `/orders/status/${orgId}/${order.legacyId}/return?${grant}`;
+    const receiptHref = `/orders/status/${orgId}/${order.legacyId}/receipt?${grant}`;
     const RETURN_STATUS_LABEL: Record<string, string> = { REQUESTED: "Return requested", OPEN: "Return approved", DECLINED: "Return declined", CLOSED: "Return closed" };
     const box = (id: string, heading: string, inner: string, cls = "box") => `<section class="${cls}" aria-labelledby="${id}"><h2 id="${id}">${heading}</h2>${inner}</section>`;
     const returnsHtml = returnRows.length
@@ -112,7 +128,7 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
         const image = l.variantId ? images.get(l.variantId) : undefined;
         return { title: l.productTitle, variantTitle: l.variantTitle, quantity: l.quantity, lineMinor: multiplyMinor(linePrice(order, l).unitMinor, BigInt(l.quantity)), imageUrl: image?.url, imageAlt: image?.alt ?? l.productTitle, attributes: l.attributes };
       }),
-      ...shopperPrices(order), discountMinor: order.discountMinor, discountCodes: discounts.map((d) => d.code), taxMinor: order.taxMinor, totalMinor: order.totalMinor,
+      ...shopperPrices(order), discountMinor: order.discountMinor, discountCodes: discounts.map((d) => d.code), taxMinor: order.taxMinor, tipMinor: order.tipMinor, totalMinor: order.totalMinor,
     }).replace(' id="order-total" data-total', "");
 
     // Laid out as the thank-you page (src/checkout/thanks-page.ts): the order on the left, its summary on the right, folded on a small screen.
@@ -125,7 +141,7 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
 ${box("status-h", "Order status", `<dl class="details">
 <div><dt>Payment</dt><dd data-testid="payment-status">${esc(cancelled ? "Cancelled" : PAYMENT[order.financialStatus] ?? order.financialStatus)}</dd></div>
 <div><dt>Shipping</dt><dd data-testid="fulfillment-status">${esc(cancelled ? "Cancelled" : SHIPPING[order.fulfillmentStatus] ?? order.fulfillmentStatus)}</dd></div>
-</dl>${hasOtherReason(shopperFlag(order.attentionReason)) ? `<p role="status">We are reviewing this order and will email you if we need anything.</p>` : ""}`)}
+</dl><p><a href="${esc(receiptHref)}">Print receipt</a></p>${hasOtherReason(shopperFlag(order.attentionReason)) ? `<p role="status">We are reviewing this order and will email you if we need anything.</p>` : ""}`)}
 ${box("shipments-h", "Shipments", shipmentsHtml, "box shipments")}
 ${refundRows.length ? box("refunds-h", "Refunds", `<ul class="plain-list" data-testid="refunds">${refundRows.map((r) => `<li>${fm(r.amountMinor)} on ${esc(when(r.createdAt))}</li>`).join("")}</ul>`) : ""}
 ${returnsHtml}

@@ -18,6 +18,34 @@ Both files also run under `pnpm test`. The first checks migration numbers and ex
 
 Use a `pg_dump` client compatible with the test server that supports `--restrict-key`, such as the PostgreSQL 18 client used in CI. For a Docker database, set `PG_CONTAINER` to its name to use the client inside it.
 
+## PayPal and checkout tipping
+
+Use the ledger migrator to apply `0865_paypal_complete_payments.sql` after `0864`, then `0866_checkout_tipping.sql`. Both use `-- migrate: no-transaction` so DDL releases its exclusive locks before validation scans. Each file sets a five-second limit per lock acquisition and resets it at the end. The limit does not cap scan time.
+
+Always use the ledger for upgrades and retries. Manually rerunning `0851` after `0865` adds PayPal fails with `Unexpected definition` because `0851` requires the original five providers. Likewise, `0854` expects the pre-tip equations and rejects the checkout and order totals installed by `0866`. The ledger skips both earlier migrations once applied.
+
+## Email claim indexes (0867)
+
+Apply `0867_outbox_email_claim_indexes_v2.sql` before enabling the expanded email worker. It rebuilds the shop and global indexes concurrently, one at a time. Ordinary checkout payments stay outside both indexes. Retry through the ledger after an interrupted build to replace any invalid index. During each rebuild the corresponding claim can temporarily use a slower plan. If manually replaying `0809`, reapply `0867` immediately afterward to restore the current email predicates.
+
+## Per-resource staff scopes
+
+Apply `0868_staff_resource_scopes.sql` before deploying the code that mints or edits scoped staff keys. It adds `cm__gov_keys.permission_mode` with the default `legacy_all`, so every existing key keeps its reach. It also widens the scopes check to the per-resource staff scopes. The file uses `-- migrate: no-transaction`. Each new check is added `NOT VALID` and validated before the old `cm__gov_keys_scopes_check` is dropped. The previous release writes only `customer_pii` and `finance`, which the wider check still admits. A ledger replay of `0716` restores the narrow check, so run `0868` after it.
+
+## Customer segments
+
+Apply `0869_customer_segments.sql` with the ledger migrator on PostgreSQL 18 before deploying the segments API. It creates the table, index and forced tenant policy in one transaction with a five-second lock timeout. Existing roles with a direct table grant for updating customers receive segment CRUD access. Use `db/activation/grant_app_role.sql` for new serving logins. PostgreSQL supplies UUIDv7 and identity defaults without a separate sequence grant.
+
+Membership is evaluated from current customer and order data. The migration leaves personal preferences untouched and starts each shop with no shared definitions.
+
+## Archway Shipping accounts and label ledger
+
+Apply `0870_archway_shipping_managed.sql` after `0869` and before you deploy the engine that reads it. Every label purchase and void writes to `base.cm__shipping_label_ledger`, so an engine deployed first fails those writes. The file adds two empty tables and one lookup function. It uses `-- migrate: no-transaction`, sets a five-second lock limit and is safe to replay. Its foreign keys take brief locks on `cm__shops` and `cm__shipping_labels`.
+
+Both tables force tenant row-level security from the start. Runtime roles that hold `UPDATE` on `cm__gov_keys` get `SELECT`, `INSERT` and `UPDATE` on the accounts, and `SELECT` and `INSERT` on the ledger. The same roles get EXECUTE on `base.cm_preorg_shipping_account_org(text, text, text)`, which PUBLIC never has. Run `db/activation/grant_app_role.sql` for any login you set up later.
+
+To roll back, revert the Admin and then the engine. Leave the tables in place: the older engine ignores them. Labels bought through Archway Shipping can be voided only by an engine that has this feature. See [Archway Shipping](archway-shipping.md).
+
 ## Subject labels for fulfillment, returns and order edits
 
 Apply `0861` after `0811`. It resolves referenced order IDs once per document before looking up customers. This prevents repeated record lookups as orders accumulate on a new shop. Existing labels need no backfill. The pinned replay revision of `0811` installs `cm_subject_scan` only when its signature is absent, so replay preserves the newer definition. Databases that applied the original `0811` keep their recorded checksum.

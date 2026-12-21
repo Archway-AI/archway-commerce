@@ -25,7 +25,7 @@ const NEEDS_PARAMS: ReadonlyArray<readonly [string, Record<string, unknown>]> = 
 ];
 const UNKNOWN_ACTION = "cm.product.nonexistent";
 
-const MEASURE_KEYS = ["amountMinor", "balanceMinor", "owedMinor", "totalMinor"];
+const MEASURE_KEYS = ["amountMinor", "balanceMinor", "owedMinor", "totalMinor", "maxPriceChangePercent"];
 const MEASURE_PARAMS: Record<string, Record<string, unknown>> = {
   number: { ...Object.fromEntries(MEASURE_KEYS.map((k) => [k, 1250])), fromMinor: 1000, toMinor: 1250 },
   numericString: { ...Object.fromEntries(MEASURE_KEYS.map((k) => [k, "1250"])), fromMinor: "1000", toMinor: "1250" },

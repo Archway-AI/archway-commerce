@@ -124,7 +124,7 @@ describe("SCALE-SHOP-COUNTERS1: orders lock and write no shop row", () => {
     assert.equal(res.status, 200);
     assert.equal(sent.length, 1);
     assert.ok(sent[0].text.includes(PREALLOCATES));
-    const own = all.filter((s) => s.tx === sent[0].tx && !/^(begin|commit|rollback)\b/i.test(s.text) && !/^select set_config\(/i.test(s.text));
+    const own = all.filter((s) => s.tx === sent[0].tx && !/^(begin|commit|rollback)\b/i.test(s.text) && !/^select set_config\([^;]+$/i.test(s.text));
     assert.deepEqual(own.map((s) => s.text), [sent[0].text], "the preallocation shares its transaction with nothing else");
     const session = sessionObject({ checkoutId: direct.checkout.id, orgId: shop.orgId, sessionId: direct.sessionId, amountTotal: Number(direct.checkout.totalMinor), email: "direct@example.com", paymentIntent: `pi_${direct.sessionId}` }) as unknown as SessionLike;
     const made = await withTx(t.db, (tx) => ensureOrder(tx, { orgId: shop.orgId, eventId: "evt_direct", now: new Date() }, session, { livemode: false }), { orgId: shop.orgId });
@@ -330,6 +330,36 @@ describe("SCALE-SHOP-COUNTERS1: orders lock and write no shop row", () => {
     }
     // With the row free again it goes through.
     assert.ok(await preallocateCheckoutOrderCounters(t.db, shop.orgId, c.checkout.id));
+  });
+
+  test("a delayed checkout client releases the counter before consuming the allocation", async () => {
+    const { shop: { orgId } } = await world();
+    const received = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const send = pg.Client.prototype.query;
+    // Hold the database reply at the application boundary. PostgreSQL has already completed the update.
+    pg.Client.prototype.query = function (this: pg.Client, ...args: unknown[]) {
+      const first = args[0] as string | { text?: string };
+      const text = typeof first === "string" ? first : first?.text ?? "";
+      const result = (send as (...a: unknown[]) => unknown).apply(this, args);
+      if (!text.includes(PREALLOCATES)) return result;
+      return Promise.resolve(result).then(async (answer) => {
+        received.resolve();
+        await resume.promise;
+        return answer;
+      });
+    } as typeof pg.Client.prototype.query;
+    const held = withOrg(orgId, () => preallocateCheckoutOrderCounters(t.db, orgId, randomUUIDv7()));
+    try {
+      await waitForBarrier(received.promise, held, "the checkout allocation reply");
+      const next = await t.pool.query("select next_order_number from base.cm__shop_counters where org_id = $1 for update nowait", [orgId]);
+      assert.equal(next.rows[0].next_order_number, 1002);
+    } finally {
+      pg.Client.prototype.query = send;
+      resume.resolve();
+      await held;
+    }
+    assert.equal((await held)?.orderNumber, 1001);
   });
 
   test("a checkout stalled on its receipt leaves shared stock available to other buyers", async () => {

@@ -6,6 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { adminRoutes } from "../admin/routes.ts";
+import { withOrg } from "../db/org-scope.ts";
 import { checkouts, shopDomains } from "../db/schema.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
 import { platformShopRoutes } from "../shop/platform.ts";
@@ -42,7 +43,7 @@ async function openCheckout() {
   const deps = fakeDeps(stripe);
   const app = testApp(t.db, deps);
   const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }]);
-  const page = await app.request(`/checkouts/cn/${cart.token}?key=${cart.key}`);
+  const page = await withOrg(shop.orgId, () => app.request(`/checkouts/cn/${cart.token}?key=${cart.key}`));
   assert.equal(page.status, 200);
   const html = await page.text();
   const sessionId = attr(html, "data-session-id")!;
@@ -63,7 +64,8 @@ describe("the checkout page's payment client", () => {
     assert.ok(!/braintree|paypal|venmo|adyen/.test(csp), csp);
     // Still one script on the page, the module, and no inline script.
     const head = /<head>([\s\S]*?)<\/head>/.exec(html)![1];
-    assert.ok(head.includes(`<link rel="modulepreload" href="${assetUrl("providers/stripe.js")}">`));
+    assert.doesNotMatch(head, /rel="modulepreload"/);
+    assert.ok(!head.includes(assetUrl("providers/stripe.js")));
     assert.equal([...head.matchAll(/<script\b/g)].length, 1);
   });
 
@@ -210,7 +212,7 @@ describe("multi-provider settings", () => {
 
   test("enums are validated on write and a stored value outside them reads as unset", () => {
     const cases: [string, string, string][] = [
-      ["payments", "primary", "paypal"], ["payments", "walletProvider", "stripe"], ["tax", "provider", "vertex"],
+      ["payments", "primary", "unknown"], ["payments", "walletProvider", "stripe"], ["tax", "provider", "vertex"],
       ["braintree", "environment", "live"], ["adyen", "environment", "production"],
     ];
     for (const [group, field, bad] of cases) {
@@ -220,7 +222,7 @@ describe("multi-provider settings", () => {
     assert.deepEqual(settingsPatch({ payments: { primary: "adyen", walletProvider: "braintree" }, tax: { provider: "anrok" } }),
       { "payments.primary": "adyen", "payments.walletProvider": "braintree", "tax.provider": "anrok" });
     const read = expandSettings({ "payments.primary": "paypal", "tax.provider": "avalara", "adyen.livePrefix": "evil.example/" });
-    assert.equal(read.payments.primary, undefined);
+    assert.equal(read.payments.primary, "paypal");
     assert.equal(read.tax.provider, "avalara");
     assert.equal(read.adyen.livePrefix, undefined);
   });
@@ -362,7 +364,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
     assert.deepEqual([status.providers.adyen!.configured, status.providers.adyen!.mode], [true, "live"]);
     assert.deepEqual([status.providers.stripe!.configured, status.providers.stripe!.mode], [false, null]);
     assert.deepEqual(page.secrets, { "stripe.secretKey": false, "stripe.webhookSecret": false, "braintree.privateKey": true, "adyen.apiKey": true, "adyen.hmacKey": true,
-      "nmi.securityKey": false, "nmi.webhookSigningKey": false, "authorizenet.transactionKey": false, "authorizenet.signatureKey": false,
+      "nmi.securityKey": false, "nmi.webhookSigningKey": false, "authorizenet.transactionKey": false, "authorizenet.signatureKey": false, "paypal.clientSecret": false,
       "avalara.licenseKey": false, "anrok.apiKey": false, "zonos.apiToken": false, "signifyd.apiKey": false, "nofraud.apiKey": false, "nofraud.webhookSecret": false });
     const statusText = JSON.stringify(page.status);
     noLeak(statusText);

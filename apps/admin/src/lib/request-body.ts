@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 
 const PROXY_LIMIT = 14 * 1024 * 1024;
+/** An upload: the engine's largest file (a 25 MiB video, src/storage/port.ts) with room for the multipart fields. next.config.ts lets as much through the proxy. */
+export const UPLOAD_LIMIT = 26 * 1024 * 1024;
 export const SIGN_IN_LIMIT = 16 * 1024;
 
 // Count bytes as they arrive, including requests without a Content-Length.

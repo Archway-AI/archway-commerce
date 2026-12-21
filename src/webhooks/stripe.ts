@@ -48,6 +48,7 @@ import { processPaidOrder } from "../orders/processing.ts";
 import { assessOrder, hasStripeRiskResult, lockChargeAssessment } from "../orders/risk.ts";
 import { returnSettlementIdOf, returnSettlementIdOfIntent, settleExchangeIntent, settleExchangeWebhook } from "../returns/exchange.ts";
 import { byokPaymentsFor, connectStripePort, paymentsFor } from "../shop/payments.ts";
+import { registerPayPalWebhooks } from "./paypal.ts";
 import { registerConnectWebhooks } from "./stripe-connect.ts";
 import { readCheckoutSettings } from "../shop/preferences.ts";
 import { resolveStripeWebhookShop, routedShopOf } from "../shop/resolve.ts";
@@ -181,13 +182,13 @@ async function handleEvent(tx: Tx, ctx: EventCtx, event: StripeEvent, hints: Pre
       if (await settleDraftPayment(tx, ctx, event.type, session)) return;
       if (await settleExchangeWebhook(tx, ctx, event.type, session)) return;
       // Events can arrive in any order: the settlement may be the first this server hears of the session.
-      const result = await ensureOrder(tx, ctx, session, { settledBy: true, livemode: event.livemode });
+      const result = await ensureOrder(tx, ctx, session, { settledBy: true, livemode: event.livemode, recovery: hints.recovery });
       if (!result) return;
       // ensureOrder holds the cart lock. A failed payment may have voided the order while recovery was reading Stripe.
       if (hints.recovery && !result.created && (result.order.status === "cancelled" || result.order.financialStatus !== "pending")) return;
       const outcome = event.type === "checkout.session.async_payment_succeeded" ? "succeeded" : "failed";
       const payment = sessionSettlement(session);
-      await settlePayment(tx, ctx, result.order.id, payment, BigInt(session.amount_total ?? 0), outcome, session.currency ?? null, true);
+      await settlePayment(tx, ctx, result.order.id, payment, BigInt(session.amount_total ?? 0), outcome, session.currency ?? null, !(hints.recovery && result.created));
       // A recovery that settles an order the webhook made: its contract takes the subscription's state with the payment (a new order's contract
       // took it when it was made, in attachContract).
       const sub = (session as SubscriptionSession).archway_subscription;
@@ -857,6 +858,7 @@ export function webhookRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, opt
   const env = opts.env ?? process.env;
   const closeBudgetMs = opts.closeBudgetMs ?? CLOSE_BUDGET_MS;
   const app = new Hono();
+  registerPayPalWebhooks(app, db, env);
   const receive = async (c: Context) => {
     const provider = c.req.param("provider");
     if (provider !== undefined && !["stripe", "braintree", "adyen", "nmi", "authorizenet"].includes(provider)) return c.json({ error: "unknown provider" }, 404);

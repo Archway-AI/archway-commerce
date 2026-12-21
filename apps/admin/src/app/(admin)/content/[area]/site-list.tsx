@@ -75,7 +75,7 @@ export async function SiteList({ tab, searchParams }: { tab: SiteTab; searchPara
     }));
     bulk = [{ label: "Delete redirects", action: "cm.redirect.delete", method: "DELETE", path: "/redirects/{id}?expectedVersion={version}", tone: "danger", confirm: "Delete {n} redirect(s)?" }];
   } else if (tab === "files") {
-    const res = await engineOrgFetch<{ files: { id: string; url: string; alt: string | null; mimeType: string | null; sizeBytes: number | null; createdAt: string }[] }>(session, "/files");
+    const res = await engineOrgFetch<{ files: { id: string; kind: string; url: string; alt: string | null; mimeType: string | null; sizeBytes: number | null; createdAt: string }[] }>(session, "/files");
     error = res.ok ? undefined : res.error;
     const items = (res.ok ? res.data.files : []).filter((f) => !q || matchesNeedle(q, f.alt, f.url, f.mimeType));
     const paged = slicePage(items, params, 15);
@@ -96,8 +96,14 @@ export async function SiteList({ tab, searchParams }: { tab: SiteTab; searchPara
         cells: {
           file: (
             <span className="flex items-center gap-2.5">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={previewSrc} alt={f.alt ?? ""} className="size-8 rounded-[var(--radius-sm)] border border-line object-cover" />
+              {f.kind === "image" ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={previewSrc} alt={f.alt ?? ""} className="size-8 rounded-[var(--radius-sm)] border border-line object-cover" />
+              ) : (
+                <span className="flex size-8 items-center justify-center rounded-[var(--radius-sm)] border border-line text-muted">
+                  <FileText className="size-4" aria-hidden />
+                </span>
+              )}
               <span className="font-mono text-xs text-fg">{name}</span>
             </span>
           ),

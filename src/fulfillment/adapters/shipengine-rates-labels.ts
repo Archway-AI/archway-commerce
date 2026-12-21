@@ -26,6 +26,8 @@ export type ShipEngineOptions = {
   rateTimeoutMs?: number;
   /** Deadline of a label request. Default 15s. */
   labelTimeoutMs?: number;
+  /** The transport; global fetch when absent. Tests and the sandbox verifier inject one. */
+  fetch?: typeof fetch;
 };
 
 type Json = Record<string, unknown>;
@@ -53,6 +55,7 @@ export class ShipEngineRatesLabels implements ShippingRatePort, LabelPort {
   readonly #carriers: Record<string, string>;
   readonly #rateTimeoutMs: number;
   readonly #labelTimeoutMs: number;
+  readonly #fetch: typeof fetch | undefined;
 
   constructor(options: ShipEngineOptions) {
     if (!options.apiKey) throw new Error("ShipEngine needs an API key");
@@ -62,6 +65,7 @@ export class ShipEngineRatesLabels implements ShippingRatePort, LabelPort {
     this.#carriers = options.carriers;
     this.#rateTimeoutMs = options.rateTimeoutMs ?? 3_000;
     this.#labelTimeoutMs = options.labelTimeoutMs ?? 15_000;
+    this.#fetch = options.fetch;
   }
 
   // ---- rates ------------------------------------------------------------------------------------------------------------------------------
@@ -305,7 +309,7 @@ export class ShipEngineRatesLabels implements ShippingRatePort, LabelPort {
     if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
     let response: Response;
     try {
-      response = await fetch(`${this.#baseUrl}${path}`, {
+      response = await (this.#fetch ?? fetch)(`${this.#baseUrl}${path}`, {
         method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: "error",
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       });

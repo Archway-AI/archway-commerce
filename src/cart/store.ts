@@ -5,6 +5,7 @@ import type { Queryable, Tx } from "../db/client.ts";
 import { cartLines, carts, discountCodes, discountRedeemCodes } from "../db/schema.ts";
 import { discountToEngine } from "../pricing/load.ts";
 import type { DiscountRow } from "../pricing/load.ts";
+import { hasStill, stillUrl } from "../catalog/media-view.ts";
 import type { PriceDiscount } from "./pricing.ts";
 
 export type CartRow = typeof carts.$inferSelect;
@@ -96,7 +97,9 @@ const itemQuery = (view: "cart" | "checkout") => sql`
         'handle', p.handle, 'vendor', p.vendor, 'productType', p.product_type, 'tags', p.tags) as product,
       ${view === "cart" ? sql`
       case when m.id is not null then jsonb_build_object('id', 'gid://shopify/ProductImage/' || m.image_legacy_id,
-        'imageLegacyId', m.image_legacy_id::text, 'url', m.url, 'altText', m.alt, 'width', m.width, 'height', m.height) end as image,
+        'imageLegacyId', m.image_legacy_id::text, 'url', ${stillUrl(sql`m`)}, 'altText', m.alt,
+        'width', case when m.kind = 'image' then m.width else m.preview_width end,
+        'height', case when m.kind = 'image' then m.height else m.preview_height end) end as image,
       coalesce(options.selected, '[]'::jsonb) as "selectedOptions",` : sql``}
       v.requires_shipping as "requiresShipping", coalesce(v.weight_grams, 0) as "weightGrams", p.is_gift_card as "isGiftCard",
       coalesce((select array_agg(cp.collection_id::text order by cp.collection_id) from base.cm__collection_products cp
@@ -114,8 +117,8 @@ const itemQuery = (view: "cart" | "checkout") => sql`
     -- The variant's own picture; a variant without one shows the product's first picture, as Shopify does.
     left join lateral (
       select m0.* from base.cm__media m0
-      where m0.org_id = v.org_id and m0.kind = 'image' and (m0.id = v.media_id or (v.media_id is null and m0.product_id = v.product_id))
-      order by m0.position, m0.legacy_id limit 1
+      where m0.org_id = v.org_id and ${hasStill(sql`m0`)} and (m0.id = v.media_id or m0.product_id = v.product_id)
+      order by (m0.id = v.media_id) desc nulls last, (m0.kind = 'image') desc, m0.position, m0.legacy_id limit 1
     ) m on true
     left join lateral (
       select jsonb_agg(jsonb_build_object('name', o.name, 'value', ov.name)

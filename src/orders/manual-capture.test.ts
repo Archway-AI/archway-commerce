@@ -514,6 +514,8 @@ test("V-W4-CAP2 a committed quantity reduction permits one final Stripe partial"
   assert.deepEqual([paid.authorizedMinor, paid.capturedMinor, stripe.capturable], [2500n, 1500n, 0]);
   await assert.rejects(partial());
   assert.deepEqual(stripe.captured, [1500]);
+  const [event] = await db.select().from(outbox).where(eq(outbox.topic, "orders/paid"));
+  assert.equal((event.payload as Record<string, unknown>).payment_minor, "1500");
   assert.deepEqual(await checkInvariants(pool), []);
 });
 

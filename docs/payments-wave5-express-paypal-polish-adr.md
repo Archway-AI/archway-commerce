@@ -1,19 +1,15 @@
 # Payments Wave 5 | Direct PayPal, express checkout, dispute evidence, invoices and tipping
 
-**Proposed, pre-DDL.** W5.0 changes documentation only. The tracks below describe future work.
+**Implemented on the Wave 5 branch through W5.4.3.** Production rollout and live provider verification remain separate.
 
 ## 0. Context and landing order
 
 The baseline is `origin/m1/v1` at `07b25376` through `db/0864`. Waves 1-4 landed in PRs #265, #273, #280, #284, #286, #287, #291, #293, #294 and #299. Keep the [Wave 4](payments-wave4-connect-capture-3ds-adr.md) authorization, account routing and evidence rules.
 
-On `/checkout`, Stripe and Braintree already render express buttons in `#express-element`. Adyen hardcodes `expressAvailable(false)`. No storefront express API exists yet for the cart or product detail page (PDP).
-
-Land W5.0 first, then each track in order. Request two migration slots from the registrar. Both numbers remain provisional.
-
-- [ ] **5A** Add direct PayPal as the sixth gateway. One migration (`TBD+0`, requesting `db/0865`). Verify PP1-PP4.
-- [ ] **5B** Use the six-gateway eligibility rules for Cart/PDP express checkout and Adyen wallets. Zero DDL. Verify EXP1-EXP3.
-- [ ] **5C** Extend dispute evidence and print orders from stored totals. Zero DDL. Verify DSP1-DSP2 and INV1.
-- [ ] **5D** Carry tips through both checkout paths, capture and invoices. One migration (`TBD+1`, requesting `db/0866`). Verify TIP1.
+- [x] **5A** Direct PayPal is the sixth gateway. Migration `0865` adds partner onboarding and seller routing.
+- [x] **5B** Cart and PDP express APIs and Adyen checkout wallets use merchant eligibility settings.
+- [x] **5C** Dispute evidence, Admin invoices and printable buyer receipts use stored order facts.
+- [x] **5D** Migration `0866` adds tip columns, includes tips in checkout and order totals, and enforces untaxed order-level tip sales in the ledger. Apply it before enabling tipping.
 
 **Non-goals.** Keep Square, Mollie and regional gateways pull-driven after launch. Omit both Stripe `application_fee_amount` and PayPal `payment_instruction.platform_fees` unless Console explicitly opts in to platform fees.
 
@@ -23,7 +19,7 @@ Keep Braintree for existing merchants. Offer standard PayPal Business accounts a
 
 ### Partner configuration and onboarding
 
-Enable onboarding only with `ARCHWAY_PAYPAL_PARTNER_ENABLED=1`. Require `PAYPAL_PARTNER_BN_CODE` and `PAYPAL_PARTNER_REDIRECT_URI`. Reject incomplete configuration for the selected mode. Never borrow credentials from the other mode.
+Enable onboarding only with `ARCHWAY_PAYPAL_PARTNER_ENABLED=1`. Require `PAYPAL_PARTNER_BN_CODE` and `PAYPAL_PARTNER_REDIRECT_URI`. Reject incomplete configuration for the selected mode. Never borrow credentials from the other mode. The rollout flag gates start and completion only. Existing partner routes continue servicing payments, refunds, webhooks, evidence and disconnects with their mode credentials. Sandbox onboarding leaves the primary and wallet selections unchanged.
 
 | Setting | Test | Live |
 | --- | --- | --- |
@@ -43,7 +39,7 @@ Cache OAuth2 client-credentials tokens server-side by mode and client ID. Refres
 
 ### Persistence and grants
 
-In `TBD+0`, extend `cm_payment_account_provider_domain` with `'paypal'` and allow `'oauth_partner'` for `'paypal'` in `cm__payment_accounts_auth_mode_ck`. Follow Wave 4 `db/0862` for state, lookup and grants.
+In `db/0865`, extend `cm_payment_account_provider_domain` with `'paypal'` and allow `'oauth_partner'` for `'paypal'` in `cm__payment_accounts_auth_mode_ck`. Follow Wave 4 `db/0862` for state, lookup and grants.
 
 * Create `base.cm__paypal_connect_states` with `org_id`, `id`, `state_sha256`, `nonce_sha256`, `actor_key_id`, `live`, `return_origin`, `expires_at`, `consumed_at` and `created_at`. Enable and force tenant RLS and exclude the table from tenant exports.
 * Add the `SECURITY DEFINER` lookup `base.cm_preorg_paypal_merchant(text, boolean)` for seller ID and live mode. Fix `search_path` to `pg_catalog, base, pg_temp`. Call `base.cm_require_all_rows` for both `base.cm__payment_accounts` and `base.cm__payment_merchant_accounts` before reading them. Reject ambiguous matches.
@@ -75,6 +71,8 @@ Embed `express-embed.js` with a mount target and either cart or variant input. L
 
 On `/checkout`, update `src/checkout/assets/providers/adyen.js` to mount eligible Apple Pay, Google Pay and PayPal express buttons in `#express-element`. Reuse checkout confirmation and handle additional actions before reporting success.
 
+**Checkout page and express tax eligibility.** Express config screens the shop tax provider before offering wallets. It allows no provider tax or compatible Stripe Tax outside direct PayPal. Ordinary checkout evaluates the actual cart, including exemptions, gift tender and duties. Adyen on the page requires a fixed price with no provider tax. A wallet listed by config can still be refused at session creation.
+
 ## 3. Track 5C | Dispute evidence and printable orders
 
 Extend governed, owner-only `cm.finance.dispute_evidence.submit`. Check the dispute deadline, provider capability and original account. Bind the idempotency key to the evidence digest. Record each accepted upload before the final call. Resume incomplete work without duplicating uploads. Mark evidence sent only after provider confirmation.
@@ -85,15 +83,17 @@ Extend governed, owner-only `cm.finance.dispute_evidence.submit`. Check the disp
 | Braintree | Call `disputes.addTextEvidence` and `disputes.addDocumentEvidence` as needed, then `disputes.finalize`. |
 | Adyen | Use DisputeService v30 `/supplyDefenseDocument` for each required document, then `/defendDispute`. |
 
-Serve standalone print-ready HTML at `GET /admin/v1/orgs/:orgId/orders/:idOrNumber/invoice` after checking org and order access. Give buyers a receipt link scoped to their signed order-status grant. Reuse the strict CSP from `pageCsp` in `src/fulfillment/packing-slip.ts` and the HTML sanitization and escaping pattern from `src/fulfillment/slip-html.ts`. Render stored lines, discounts, shipping, duties, tax, payments, refunds and balance in order currency. Show authorizations separately from paid amounts. Use browser print or save as PDF. Require no external PDF binary.
+Serve standalone print-ready HTML at `GET /admin/v1/orgs/:orgId/orders/:idOrNumber/invoice` after checking org and order access. The status and thanks pages link to `GET /orders/status/:orgId/:legacyId/receipt` using the same signed grant, expiry, revocation epoch and failure limiter as the status page. Reuse the strict CSP from `pageCsp` in `src/fulfillment/packing-slip.ts` and the HTML sanitization and escaping pattern from `src/fulfillment/slip-html.ts`. Render stored lines, discounts, shipping, duties, tax, payments, refunds and balance in order currency. Show authorizations separately from paid amounts. Use browser print or save as PDF. Require no external PDF binary.
 
 ## 4. Track 5D | Checkout tipping
 
-In `TBD+1`, add `tip_minor bigint NOT NULL DEFAULT 0` to both `cm__checkouts` and `cm__orders`. On each table add `CHECK (tip_minor >= 0) NOT VALID`, then run a separate `VALIDATE CONSTRAINT`.
+In `db/0866`, add `tip_minor bigint NOT NULL DEFAULT 0` to both `cm__checkouts` and `cm__orders`. On each table add `CHECK (tip_minor >= 0) NOT VALID`, then run a separate `VALIDATE CONSTRAINT`.
 
 Default `checkout.tippingEnabled` to false. Store `checkout.tippingPresets` in basis points (for example `[500, 1000, 1500]`). Let the buyer decline. Reject nonzero tips when disabled.
 
 The server validates the selected preset against the merchant's configured values, clamps it to `0..5000` bps and computes the tip on discounted merchandise in minor units. For custom tips, accept only a non-negative integer in minor units up to the server's configured cap. Always recompute the total server-side and refresh the checkout revision when the tip changes. Never trust a client-computed total.
+
+For one-time purchases, send `tip: { bps: 1000 }`, `tip: { minor: "250" }` or zero to either express POST. The checkout form posts to `/checkouts/cn/:token/tip` with the cart key and replaces the old payment session. Presets round half up. Custom tips use the floor of the configured percentage, at most 50%. Rate quotes remain independent of the tip. The ledger placement command records an order-level `sale:tip` entry.
 
 Keep tips outside the taxable base. Add the tip once to the total before gift card allocation. Copy it to the order and record it separately in the money ledger, Admin UI and invoice. Authorize or charge the remaining balance across Stripe, Braintree, Adyen, NMI, Authorize.Net and direct PayPal. Reconcile tip refunds against the original payment.
 

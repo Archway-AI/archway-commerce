@@ -9,6 +9,7 @@ const events = {
   "PAYMENT.CAPTURE.REFUNDED": ["refund", "refunded"],
   "PAYMENT.CAPTURE.REVERSED": ["capture", "reversed"],
   "PAYMENT.AUTHORIZATION.CREATED": ["authorization", "authorized"],
+  "PAYMENT.AUTHORIZATION.EXPIRED": ["authorization", "expired"],
   "PAYMENT.AUTHORIZATION.VOIDED": ["authorization", "voided"],
   "CUSTOMER.DISPUTE.CREATED": ["dispute", "open"],
   "CUSTOMER.DISPUTE.UPDATED": ["dispute", "updated"],
@@ -18,11 +19,14 @@ const events = {
 } as const;
 
 export type PayPalEvent = {
-  id: string; event_type: string; create_time?: string;
+  livemode?: boolean; id: string; event_type: string; create_time?: string;
   resource: {
     id?: string; dispute_id?: string; merchant_id?: string; payer_id?: string;
     custom_id?: string; amount?: Money; dispute_amount?: Money;
-    disputed_transactions?: { seller_transaction_id?: string }[];
+    expiration_time?: string; seller_response_due_date?: string; dispute_outcome?: { outcome_code?: string };
+    payer?: { merchant_id?: string }; payee?: { merchant_id?: string }; seller?: { merchant_id?: string };
+    purchase_units?: { payee?: { merchant_id?: string } }[];
+    disputed_transactions?: { seller_transaction_id?: string; seller?: { merchant_id?: string } }[];
     supplementary_data?: { related_ids?: { order_id?: string; capture_id?: string; authorization_id?: string } };
     links?: { rel: string; href: string }[];
   };

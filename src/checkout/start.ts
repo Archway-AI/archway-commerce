@@ -26,8 +26,8 @@ import type { Db, Tx } from "../db/client.ts";
 import { bundleParts } from "../bundles/stock.ts";
 import { planReservation, rankLocations } from "../fulfillment/allocation.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
-import { currentShopSettings } from "../shop/settings.ts";
-import { cartFingerprint, ownShippingCovers, quoteLiveRates } from "./live-quote.ts";
+import { calculateTip, type TipSettings } from "./tip.ts";
+import { cartFingerprint, ownShippingCovers, checkoutQuoteInputs } from "./live-quote.ts";
 import type { LiveQuote } from "./live-quote.ts";
 import { agentCheckouts, carts, checkouts, customerTokens, customers, inventoryLevels, inventoryReservations } from "../db/schema.ts";
 import type { AgentSource, Attribute, DeliveryAddress, OrderLineComponent, ShippingOffer } from "../db/schema.ts";
@@ -123,6 +123,7 @@ export type Created = {
   captureMethod?: CaptureMethod;
   stripeRoute?: Route;
   hostedCardRoute?: Route;
+  paypalRoute?: Route;
   landedCostMode?: "ddp" | "dap" | null;
   landedCostMinor?: bigint;
   dutyMinor?: bigint;
@@ -140,6 +141,8 @@ export type Created = {
   checkoutId: string;
   currency: string;
   buyerEmail: string | null;
+  tipping?: TipSettings;
+  tipMinor?: bigint;
   subtotalMinor: bigint;
   discountMinor: bigint;
   shippingMinor: bigint;
@@ -180,10 +183,12 @@ export type Created = {
   expiresAt: Date;
 };
 export type PrepareOptions = {
-  express?: { cartVersion: number; provider: Route["paymentProvider"]; captureMethod: CaptureMethod; rateId?: string };
+  tip?: unknown;
+  express?: { tip?: unknown; tipping?: TipSettings; cartVersion: number; provider: Route["paymentProvider"]; captureMethod: CaptureMethod; rateId?: string };
   modes?: Partial<Record<Route["paymentProvider"], boolean>>;
   hostedCard?: { provider: "nmi" | "authorizenet"; live: boolean };
   braintreeLive?: boolean;
+  paypalLive?: boolean;
   braintreeSCA?: boolean;
   /** Start on the shop's Adyen route in this mode (src/checkout/adyen.ts). Undefined: the Stripe checkout, exactly as before. */
   adyenLive?: boolean;
@@ -201,7 +206,7 @@ export type PrepareOptions = {
   agentProfileUrl?: string | null;
 };
 /** What prepare is given beside the caller's options: live rates quoted before its transaction opened, if any (src/checkout/live-quote.ts). */
-type PrepareInputs = PrepareOptions & Pick<CheckoutDeps, "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode"> & { preview?: boolean; liveQuote?: LiveQuote | null; canCapture?: (route: Route, currency: string) => boolean };
+type PrepareInputs = PrepareOptions & Pick<CheckoutDeps, "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode"> & { tipping?: TipSettings; preview?: boolean; liveQuote?: LiveQuote | null; canCapture?: (route: Route, currency: string) => boolean };
 export type Superseded = { route: CheckoutRoute; kind: "superseded"; orgId: string; checkoutId: string; stripeSessionId: string | null; createdAt: Date };
 
 /** What a checkout keeps of its market: enough to make the order's shop-currency amounts, whatever the rate does afterwards. */
@@ -217,26 +222,6 @@ function frozenTerms(marketId: string | null, p: Presentment | null, taxesInclud
 }
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
-
-/**
- * Live rates for this checkout, asked before its transaction opens (src/checkout/live-quote.ts), or null for the shop's own rates. A direct (agent)
- * completion is never quoted live: it pays the option the agent was quoted from the shop's own rates. The shop is the one this deployment's payments
- * serve, else the one bound to the request. Its settings are its own (currentShopSettings): a shop whose settings cannot be read is logged and
- * keeps its own rates, never the deployment's defaults.
- */
-async function liveQuoteFor(db: Db, deps: Pick<CheckoutDeps, "paymentsShop" | "liveRates">, token: string, keyHash: string, opts: PrepareOptions, now: Date): Promise<LiveQuote | null> {
-  if (opts.agentSource || opts.selectedShippingOptionId) return null;
-  const orgId = deps.paymentsShop ?? orgInScope();
-  if (!orgId) return null;
-  let settings;
-  try {
-    settings = await currentShopSettings(db, orgId, "shipping");
-  } catch (error) {
-    logger.error("shipping.live_rates_settings_unavailable", error, { orgId });
-    return null;
-  }
-  return quoteLiveRates(db, orgId, settings, deps.liveRates, token, keyHash, now);
-}
 
 export function canCapturePayment(db: Db, deps: Pick<CheckoutDeps, "registry" | "adyenGateway" | "stripe">, route: Route, currency: string) {
   const { orgId, merchantAccountId, paymentProvider } = route;
@@ -290,8 +275,9 @@ export async function prepareCheckout(
   const pendingRuns: PendingFunctionRun[] = [];
   const keyHash = sha256(key);
   // Asked with no transaction open: no connection or lock waits on a carrier.
-  const liveQuote = await liveQuoteFor(db, deps, token, keyHash, opts, now());
-  const inputs: PrepareInputs = { ...opts, liveQuote, canCapture: (route, currency) => canCapturePayment(db, deps, route, currency), stripeAccount: deps.stripeAccount, stripeLiveAllowed: deps.stripeLiveAllowed, stripeLivemode: deps.stripeLivemode };
+  const orgId = opts.agentSource || opts.selectedShippingOptionId ? undefined : deps.paymentsShop ?? orgInScope();
+  const { liveQuote, tipping } = await checkoutQuoteInputs(db, orgId, deps.liveRates, token, keyHash, now());
+  const inputs: PrepareInputs = { ...opts, liveQuote, tipping, canCapture: (route, currency) => canCapturePayment(db, deps, route, currency), stripeAccount: deps.stripeAccount, stripeLiveAllowed: deps.stripeLiveAllowed, stripeLivemode: deps.stripeLivemode };
   try {
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const step = await withTx(db, (tx) => prepare(tx, token, keyHash, now(), deps.paymentsShop, deps.settlementCurrency, inputs, pendingRuns, deps.shippingCountries, deps.tax)).catch(mapRefusal);
@@ -386,7 +372,7 @@ const checkoutInsert = insertShape(checkouts, [
   "captureMethod",
   "paymentProvider", "providerAccountId", "merchantAccountId", "taxProvider", "taxAccountId", "giftDeliveryAddress", "checkoutHandle",
   "fraudProvider", "fraudAccountId",
-  "orgId", "id", "cartId", "cartVersion", "status", "currency", "subtotalMinor", "discountMinor", "shippingMinor", "taxMinor", "totalMinor",
+  "orgId", "id", "cartId", "cartVersion", "status", "currency", "subtotalMinor", "discountMinor", "shippingMinor", "taxMinor", "totalMinor", "tipMinor",
   "discountCodes", "note", "attributes", "lines", "expiresAt", "shippingOptions", "taxExemptCustomerId", "taxMode", "mode",
   "agentSource", "agentProfileUrl", "createdAt", "marketId", "shopCurrency", "exchangeRate", "rateSource", "rateFetchedAt", "taxesIncluded",
 ]);
@@ -421,7 +407,7 @@ export const checkoutPolicy = prepared<[orgId: string, cartId: string | null, no
     exists (select 1 from base.cm__payment_accounts where org_id = $1) as "hasAccounts",
     coalesce((select json_agg(json_build_object(
       'stripeAccount', case when p.auth_mode = 'connect_standard' then p.merchant_ref end,
-      'retired', p.retired_at is not null, 'accepting', p.accepting, 'active', m.active,
+      'retired', p.retired_at is not null, 'accepting', p.accepting and (p.auth_mode <> 'oauth_partner' or p.charges_enabled is true), 'active', m.active,
       'provider', p.payment_provider, 'accountId', p.id, 'merchantAccountId', m.id, 'live', p.live,
       'currency', m.currency, 'region', m.region, 'isDefault', m.is_default,
       'primary', s.default_payment_account_id, 'primaryProvider', s.default_payment_provider,
@@ -650,6 +636,8 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     };
     shippingMinor = options[0]?.discountedMinor ?? 0n;
   }
+  const tipping = plans.size ? undefined : opts.preview ? opts.express?.tipping : opts.tipping;
+  const tipMinor = calculateTip(tipping, subtractMinor(pricing.subtotalMinor, pricing.discountMinor), opts.express ? opts.express.tip : opts.tip);
   const baseTotal = pricing.subtotalMinor - pricing.discountMinor + shippingMinor;
   const sessionExpiresAt = new Date(now.getTime() + SESSION_MINUTES * 60_000);
   const expiresAt = new Date(sessionExpiresAt.getTime() + HOLD_MARGIN_MINUTES * 60_000);
@@ -669,7 +657,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     captureMethod,
     fraudProvider: policy.fraudRoute?.provider ?? null, fraudAccountId: policy.fraudRoute?.accountId ?? null,
     orgId, id: checkoutId, cartId: cart.id, cartVersion: cart.version, status: "open" as const, currency: cart.currency, checkoutHandle: sessionHandle,
-    subtotalMinor: pricing.subtotalMinor, discountMinor: pricing.discountMinor, shippingMinor, taxMinor: 0n, totalMinor: baseTotal,
+    subtotalMinor: pricing.subtotalMinor, discountMinor: pricing.discountMinor, shippingMinor, taxMinor: 0n, tipMinor: 0n, totalMinor: baseTotal,
     discountCodes: codeRows.map((r) => r.code), note: cart.note, attributes: cart.attributes, lines: snapshot, expiresAt,
     shippingOptions: offer, taxExemptCustomerId: inputs.taxExemptCustomerId, taxMode: "none" as const, mode: plans.size ? "subscription" as const : "payment" as const,
     agentSource, agentProfileUrl, createdAt: now, ...frozenTerms(cart.marketId, inputs.presentment, inputs.taxInclusive),
@@ -690,7 +678,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     const taxMode = inputs.taxExemptCustomerId || taxProvider === "none" ? "none" : taxProvider === "stripe_tax" ? "stripe_tax" : inputs.taxMode;
     // An agent is shown tax added on top (agent.ts) and its direct completion quotes it so (core.ts): neither holds tax inside the prices yet.
     if (inputs.taxInclusive && opts.agentSource && taxProvider !== "none" && !inputs.taxExemptCustomerId) throw new CheckoutRefused("unavailable", "Agent checkouts with tax-inclusive prices are not available with calculated tax yet.");
-    const totalMinor = landed.landedCostMode === "ddp" ? landed.totalMinor : baseTotal;
+    const totalMinor = sumMinor([landed.landedCostMode === "ddp" ? landed.totalMinor : baseTotal, tipMinor]);
     let taxRoute: TaxRoute | undefined;
     if (taxProvider !== "none" && !inputs.taxExemptCustomerId) {
       if (taxProvider !== (tax?.id ?? "stripe_tax") || (taxProvider !== "stripe_tax" && !opts.agentSource && (opts.preview || !inputs.giftCards.length || plans.size))) {
@@ -702,7 +690,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     }
     const { shippingPhone, emailMarketingLabel, emailMarketingPreselectCountries, fullNameRequirement, companyField, addressLine2Field } = policy.settings ? unpackRow(checkoutColumns, policy.settings) : checkoutDefaults;
     const priced: Created = {
-      captureMethod, ...landed, ...(policy.fraudRoute && { fraudProvider: policy.fraudRoute.provider }), kind: "created", taxRoute, orgId, cartId: cart.id, checkoutId, currency: cart.currency, buyerEmail: cart.buyerEmail,
+      captureMethod, ...landed, ...(tipping?.tippingEnabled && { tipping, tipMinor }), ...(policy.fraudRoute && { fraudProvider: policy.fraudRoute.provider }), kind: "created", taxRoute, orgId, cartId: cart.id, checkoutId, currency: cart.currency, buyerEmail: cart.buyerEmail,
       shippingPhone, formSettings: { emailMarketingLabel, emailMarketingPreselectCountries, fullNameRequirement, companyField, addressLine2Field },
       subtotalMinor: pricing.subtotalMinor, discountMinor: pricing.discountMinor, shippingMinor, totalMinor, discountCodes: codeRows.map((r) => r.code),
       shipping, offer, shipTo, giftCards: inputs.giftCards, attributes: cart.attributes,
@@ -725,8 +713,8 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   }
   const landed = candidate ? await prepareLandedCost(tx, orgId, checkoutId, candidate, inputs.shopCountry, cart.deliveryAddress) : { landedCostMode: null };
   const { priced, taxProvider, taxMode, totalMinor, taxRoute, ddp } = await price(tx, landed);
-  const primary = opts.hostedCard?.provider ?? (opts.braintreeLive !== undefined ? "braintree" : opts.adyenLive !== undefined ? "adyen" : "stripe");
-  const live = opts.hostedCard?.live ?? opts.braintreeLive ?? opts.adyenLive ?? (policy.hasAccounts || plans.size ? opts.stripeLivemode ?? paymentsFor(orgId).livemode : false);
+  const primary = opts.hostedCard?.provider ?? (opts.paypalLive !== undefined ? "paypal" : opts.braintreeLive !== undefined ? "braintree" : opts.adyenLive !== undefined ? "adyen" : "stripe");
+  const live = opts.hostedCard?.live ?? opts.paypalLive ?? opts.braintreeLive ?? opts.adyenLive ?? (policy.hasAccounts || plans.size ? opts.stripeLivemode ?? paymentsFor(orgId).livemode : false);
   const fixedPrice = !plans.size && !inputs.giftCards.length && taxProvider === "none" && !opts.agentSource;
   const embeddedMarket = ["US", "CA"].includes(inputs.shopCountry) && ["US", "CA"].includes(inputs.destination.country);
   const hasAddress = !shipping || Boolean(cart.deliveryAddress?.address1 && cart.deliveryAddress.city && cart.deliveryAddress.countryCode);
@@ -736,6 +724,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     delete modes.nmi;
     delete modes.authorizenet;
   }
+  if (!fixedPrice || !hasAddress) delete modes.paypal;
   if (!fixedPrice || !hasAddress || !cart.buyerEmail) delete modes.adyen;
   const smart = totalMinor > 0n && policy.rules.length && !opts.agentSource
     ? checkoutRoute(orgId, policy.routes, policy.rules, modes, live, checkoutId,
@@ -772,15 +761,17 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   let stripeRoute: Route | undefined;
   let braintreeRoute: Created["braintreeRoute"];
   let hostedCardRoute: Route | undefined;
-  if ((provider === "braintree" || provider === "nmi" || provider === "authorizenet") && totalMinor !== 0n) {
+  let paypalRoute: Route | undefined;
+  if ((provider === "paypal" || provider === "braintree" || provider === "nmi" || provider === "authorizenet") && totalMinor !== 0n) {
     const unavailable = new CheckoutRefused("payments_unavailable", "This payment method is unavailable for this checkout.");
     if ((!smart && (opts.hostedCard || policy.primaryProvider) && policy.primaryProvider !== provider) ||
-        !fixedPrice || (!embeddedMarket && !(provider === "braintree" && opts.braintreeSCA))) throw unavailable;
+        !fixedPrice || (!embeddedMarket && provider !== "paypal" && !(provider === "braintree" && opts.braintreeSCA))) throw unavailable;
     if (!hasAddress) {
       throw new CheckoutRefused("unavailable", "Add your delivery address to the cart before paying.");
     }
     const selected = paymentRoute(unavailable);
     if (provider === "braintree") braintreeRoute = selected;
+    else if (provider === "paypal") paypalRoute = selected;
     else hostedCardRoute = selected;
     route = { paymentProvider: provider, providerAccountId: selected.accountId, merchantAccountId: selected.merchantAccountId };
   } else if (provider === "adyen" && totalMinor !== 0n) {
@@ -802,7 +793,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!binding?.connected || (binding.stripeAccount ?? undefined) !== opts.stripeAccount) throw unavailable;
     route = { paymentProvider: "stripe", providerAccountId: stripeRoute.accountId, merchantAccountId: stripeRoute.merchantAccountId };
   }
-  const frozen = { ...route, ...taxRoute, taxMode, giftDeliveryAddress: (ddp || braintreeRoute || adyenRoute || hostedCardRoute) && shipping ? cart.deliveryAddress : undefined };
+  const frozen = { tipMinor, totalMinor, ...route, ...taxRoute, taxMode, giftDeliveryAddress: (ddp || braintreeRoute || adyenRoute || paypalRoute || hostedCardRoute) && shipping ? cart.deliveryAddress : undefined };
   if (candidate) {
     await tx.update(checkouts).set(frozen).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId)));
     if (ddp && offer) offer.options = offer.options.slice(0, 1);
@@ -810,7 +801,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!country || !shipTo.includes(country)) throw new CheckoutRefused("unavailable", "Choose a delivery address in this checkout’s shipping zone.");
     shipTo = [country];
   } else {
-    const selected = stripeRoute ?? braintreeRoute ?? adyenRoute ?? hostedCardRoute;
+    const selected = stripeRoute ?? braintreeRoute ?? adyenRoute ?? paypalRoute ?? hostedCardRoute;
     if (captureMethod !== "automatic" && (!selected || !opts.canCapture?.(selected, cart.currency))) captureMethod = "automatic";
     await insertCheckout(tx, ...checkoutInsert.bind({ ...initial, ...frozen, captureMethod }));
     await reserve();
@@ -818,7 +809,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   if (opts.express && captureMethod !== opts.express.captureMethod && totalMinor > giftBalance)
     throw new CheckoutRefused("payments_unavailable", "The capture method changed.");
   return { ...priced, captureMethod, ...(opts.express && cart.deliveryAddress && { expressAddress: cart.deliveryAddress }), ...(stripeRoute && { stripeRoute }), ...(hostedCardRoute && { hostedCardRoute }),
-    ...(braintreeRoute && { braintreeRoute }), ...(adyenRoute && { adyenRoute }) };
+    ...(paypalRoute && { paypalRoute }), ...(braintreeRoute && { braintreeRoute }), ...(adyenRoute && { adyenRoute }) };
 }
 
 const INT4_MAX = 2_147_483_647;
@@ -939,12 +930,17 @@ export function sessionParams(c: Created, deps: Pick<CheckoutDeps, "checkoutOrig
   const taxBehavior = c.taxesIncluded ? "inclusive" as const : "exclusive" as const;
   const subscription = c.mode === "subscription";
   const manual = c.captureMethod && c.captureMethod !== "automatic" && !subscription && c.totalMinor > (c.giftCardMinor ?? 0n);
+  // An order-wide Stripe coupon would spread the merchandise discount onto the untaxed tip.
+  // Keep discounted lines at their exact net extended price, including indivisible discounts.
+  const netLines = c.tipping && c.discountMinor > 0n;
   const items: Stripe.Checkout.SessionCreateParams.LineItem[] = c.lines.map((l) => ({
-      quantity: l.quantity,
+      quantity: netLines ? 1 : l.quantity,
       metadata: { cart_line_id: l.lineId },
       price_data: {
         currency,
-        unit_amount: Number(l.unitMinor),
+        unit_amount: netLines
+          ? minorAsNumber(subtractMinor(multiplyMinor(BigInt(l.unitMinor), BigInt(l.quantity)), BigInt(l.discountMinor)))
+          : Number(l.unitMinor),
         // Stripe Tax adds its amount on top of exclusive prices, or finds it inside inclusive ones; the order takes that amount from the session.
         ...(stripeTax ? { tax_behavior: taxBehavior } : {}),
         // A line on a selling plan recurs on the plan's schedule; any other line of a subscription session is charged once, on its first invoice.
@@ -952,6 +948,9 @@ export function sessionParams(c: Created, deps: Pick<CheckoutDeps, "checkoutOrig
         product_data: lineProductData(l),
       },
     }));
+  if (c.tipMinor) items.push({ quantity: 1, price_data: { currency, unit_amount: minorAsNumber(c.tipMinor),
+    ...(stripeTax && { tax_behavior: taxBehavior }),
+    product_data: { name: "Tip", ...(stripeTax && { tax_code: "txcd_00000000" }) } } });
   if (c.landedCostMinor) items.push({ quantity: 1, price_data: { currency, unit_amount: minorAsNumber(c.landedCostMinor),
     product_data: { name: "Duties and import taxes" } } });
   // Stripe takes shipping_options in payment mode only. A gift card session, and a subscription, charge the quoted shipping as a line of its own; a
@@ -1062,8 +1061,9 @@ export async function quoteTender(db: Db | null, stripe: CheckoutDeps["stripe"],
       line.taxMinor = lineTax.toString();
     }
     // Stripe's order-level inclusive figure, never the total less the net (docs/payments-wave3-routing-tax-inclusive-adr.md §2.2).
-    if (c.taxesIncluded && (quote.tax_amount_inclusive == null || BigInt(quote.amount_total) !== c.totalMinor)) throw new Error("Stripe Tax did not keep the inclusive total");
-    tax = c.taxesIncluded ? BigInt(quote.tax_amount_inclusive!) : BigInt(quote.amount_total) - c.totalMinor;
+    const taxable = subtractMinor(c.totalMinor, c.tipMinor ?? 0n);
+    if (c.taxesIncluded && (quote.tax_amount_inclusive == null || BigInt(quote.amount_total) !== taxable)) throw new Error("Stripe Tax did not keep the inclusive total");
+    tax = c.taxesIncluded ? BigInt(quote.tax_amount_inclusive!) : subtractMinor(BigInt(quote.amount_total), taxable);
     if (tax < 0n) throw new Error("Tax quote is below the taxable order total");
     if (c.taxesIncluded && shippingTaxMinor === null) shippingTaxMinor = shippingShare();
   }
@@ -1135,8 +1135,8 @@ export async function finishStripe(db: Db, deps: CheckoutDeps & { stripe: NonNul
     const partial = c.mode === "subscription" ? trialCouponRefusal(c.lines, c.discountCodes) : null;
     if (partial) throw new CheckoutRefused("discount_unavailable", partial);
     // A trial session's coupon is what its first invoice can take: the lines off a plan (signupCouponMinor); the order records the same (orders.ts).
-    const couponAmount = sumMinor([c.mode === "subscription" ? signupCouponMinor(c.lines, c.discountMinor) : c.discountMinor, c.giftCardMinor ?? 0n]);
-    const name = [c.discountMinor > 0n && "Discount", c.giftCardMinor && "Gift cards"].filter(Boolean).join(" + ");
+    const couponAmount = sumMinor([c.mode === "subscription" ? signupCouponMinor(c.lines, c.discountMinor) : c.tipping ? 0n : c.discountMinor, c.giftCardMinor ?? 0n]);
+    const name = [!c.tipping && c.discountMinor > 0n && "Discount", c.giftCardMinor && "Gift cards"].filter(Boolean).join(" + ");
     const coupon = couponAmount > 0n
       ? await stripe.createCoupon({ id: couponIdOf(c.checkoutId), amount_off: Number(couponAmount), currency: c.currency.toLowerCase(), duration: "once", max_redemptions: 1,
         // It cannot outlive the session it is for.

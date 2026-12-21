@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import type { Db } from "../db/client.ts";
 import { authenticate, credentialOf } from "../governance/auth.ts";
 import { personalDataGuard } from "../governance/pii.ts";
+import { staffScopeGuard } from "../governance/staff-scopes.ts";
 import { actorFor, governedRoute, idempotencyKeyOf, respond } from "../governance/http.ts";
 import { mapError, respondError, unauthorizedBody } from "../http/errors.ts";
 import { governanceRoutes } from "../governance/routes.ts";
@@ -35,6 +36,8 @@ import type { TaxRegistrationPort } from "../tax/registrations.ts";
 import { registerTaxRegistrationRoutes } from "../tax/routes.ts";
 import { registerPricingRoutes } from "./pricing-routes.ts";
 import { orderPageRoutes } from "../orders/page-routes.ts";
+import { registerManagedShippingRoutes, type ManagedShippingOptions } from "../fulfillment/managed-shipping.ts";
+import { registerPayPalConnectRoutes, type PayPalConnectOptions } from "../payments/paypal-connect.ts";
 import { registerConnectRoutes, type ConnectOptions } from "../payments/stripe-connect.ts";
 import { registerRoutingRoutes } from "../payments/routing-admin.ts";
 import type { AdminKit, Plan } from "./kit.ts";
@@ -50,6 +53,7 @@ import { registerAbandonedCheckoutRoutes } from "./abandoned-checkouts.ts";
 import { registerShopAdminRoutes } from "../shop/admin.ts";
 import { registerSettingsReads } from "../shop/settings-reads.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
+import { registerSegmentRoutes } from "../customer/segments-routes.ts";
 import { registerCustomerAdminRoutes } from "../customer/admin.ts";
 import { registerCustomerDepthRoutes } from "../customer/depth-routes.ts";
 import { registerUcpAdminRoutes } from "../ucp/admin.ts";
@@ -109,7 +113,7 @@ import { registerModuleRoutes } from "../modules/runtime.ts";
  * `finance` reads the shop's Stripe balance, payouts and balance transactions; without it the finance routes say "not configured".
  * `taxRegistrations` manages Stripe Tax registrations and head-office origin settings; without it reads say "not configured" and writes answer 503.
  */
-export type AdminDeps = ImportDeps & import("../finance/dispute-evidence.ts").EvidenceDeps & { connect?: ConnectOptions; token?: string; tokenOrgId?: string; tokenWrites?: boolean; outbox?: OutboxConfig; runtime?: GovRuntime; taxStatus?: TaxStatusPort; taxRegistrations?: TaxRegistrationPort; finance?: FinancePort; paymentsShop?: string; events?: EventsConfig; mediaStorage?: MediaStoragePort;
+export type AdminDeps = ImportDeps & import("../finance/dispute-evidence.ts").EvidenceDeps & { connect?: ConnectOptions; paypalConnect?: PayPalConnectOptions; managedShipping?: ManagedShippingOptions; token?: string; tokenOrgId?: string; tokenWrites?: boolean; outbox?: OutboxConfig; runtime?: GovRuntime; taxStatus?: TaxStatusPort; taxRegistrations?: TaxRegistrationPort; finance?: FinancePort; paymentsShop?: string; events?: EventsConfig; mediaStorage?: MediaStoragePort;
   /** Test seams for the shop's label provider (local base URLs): the label quote and list routes, and the label executors of the fallback runtime. */
   rateOptions?: RateOptions };
 export const adminDepsFromEnv = (env: NodeJS.ProcessEnv, settings = settingsFromEnv(env), payments?: ReturnType<typeof paymentsFromSettings>): AdminDeps => {
@@ -162,6 +166,8 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   }));
   // An agent key without the customer_pii scope gets customers' personal fields empty (governance/pii.ts).
   app.use("/admin/v1/*", personalDataGuard);
+  // A scoped staff key (db/0868) reaches only the admin paths its resource scopes open (governance/staff-scopes.ts).
+  app.use("/admin/v1/*", staffScopeGuard);
 
   // Who the caller is: principal id, name, role and org (for the admin UI sign-in check).
   const keyExpiry = async (orgId: string, keyId: string) =>
@@ -203,11 +209,13 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
       name: actor.display,
       kind: actor.kind,
       role: actor.role,
+      // `scoped`: a staff key limited to the resource scopes in `scopes` (db/0868); `legacy_all`: what its role opens.
+      permissionMode: actor.staffScopes ? "scoped" : "legacy_all",
       ...(actor.onBehalfOf ? { onBehalfOf: actor.onBehalfOf } : {}),
       orgId: org?.id ?? orgId,
       org,
       sharedToken,
-      // What the key was granted (customer_pii, finance): the admin shows the Finance pages to a staff key that holds `finance`.
+      // What the key was granted (customer_pii, finance, and a scoped staff key's resource scopes): the admin shows the Finance pages to a staff key that holds `finance`.
       scopes: [...scopes],
       // When the key stops working (null: never), so a session made from it can end then. The shared token has no expiry.
       expiresAt: sharedToken ? null : (await keyExpiry(orgId, actor.id))?.toISOString() ?? null,
@@ -300,7 +308,7 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
 
 
   // Discovery and the content model (sprint A4): each registrar adds its own routes.
-  const kit: AdminKit = { db, org, connectEnv: deps.connect?.env, get mediaOrigins() { return mediaOriginsOf(storage()); }, readBody, write, writeFor, read, id, version };
+  const kit: AdminKit = { db, org, connectEnv: deps.connect?.env || deps.paypalConnect?.env ? { ...deps.connect?.env, ...deps.paypalConnect?.env } : undefined, get mediaOrigins() { return mediaOriginsOf(storage()); }, readBody, write, writeFor, read, id, version };
   // The Admin's session check and sign-out (x-archway-admin-session, see governance/auth.ts), beside /me, the sign-in check.
   registerAdminSessionRoutes(app, kit);
   registerDiscoveryCatalogRoutes(app, kit);
@@ -317,7 +325,10 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   registerShopAdminRoutes(app, kit);
   registerRoutingRoutes(app, kit);
   registerConnectRoutes(app, kit, deps.connect);
+  registerPayPalConnectRoutes(app, kit, deps.paypalConnect);
+  registerManagedShippingRoutes(app, kit, deps.managedShipping);
   registerSettingsReads(app, kit, limiter);
+  registerSegmentRoutes(app, kit);
   registerCustomerAdminRoutes(app, kit);
   registerCustomerDepthRoutes(app, kit);
   registerUcpAdminRoutes(app, kit);

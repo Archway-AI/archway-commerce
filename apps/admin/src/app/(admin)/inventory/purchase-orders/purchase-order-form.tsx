@@ -207,11 +207,11 @@ export function PurchaseOrderForm({
             {lines.length === 0 ? (
               <p className="px-4 py-8 text-center text-sm text-muted">Search for the products you are ordering.</p>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
                 <table aria-label="Products on this purchase order" className="w-full border-collapse text-left text-sm">
                   <thead>
                     <tr className="border-b border-line bg-surface-strong/50 text-xs font-medium text-muted">
-                      <th className="px-3 py-2">Product</th>
+                      <th className="min-w-40 px-3 py-2">Product</th>
                       <th className="w-28 px-3 py-2 text-right">Quantity</th>
                       <th className="w-32 px-3 py-2 text-right">Cost per unit</th>
                       <th className="w-28 px-3 py-2 text-right">Total</th>
@@ -253,7 +253,7 @@ export function PurchaseOrderForm({
                               className={`${input} w-28 text-right tabular-nums`}
                             />
                           </td>
-                          <td className="px-3 py-1.5 text-right tabular-nums">
+                          <td className="whitespace-nowrap px-3 py-1.5 text-right tabular-nums">
                             <Money amount={minorToInput(line.costMinor, currency)} currency={currency} />
                           </td>
                           <td className="px-3 py-1.5 text-right">

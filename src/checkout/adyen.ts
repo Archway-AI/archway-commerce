@@ -129,7 +129,7 @@ export async function resumeAdyen(db: Db, deps: Pick<CheckoutDeps, "paymentsShop
   const checkout: Created = {
     landedCostMode: row.landedCostMode, landedCostMinor: landedMinor(row),
     kind: "created", adyenRoute: route, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
-    subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
+    tipMinor: row.tipMinor, subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
     discountCodes: row.discountCodes, shipping: Boolean(row.shippingOptions), offer: row.shippingOptions, shipTo: [], taxMode: row.taxMode,
     mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE", giftCardMinor: row.giftCardMinor,
     deliveryAddress: row.giftDeliveryAddress, attributes: row.attributes, lines: row.lines as Created["lines"], expiresAt: row.expiresAt,

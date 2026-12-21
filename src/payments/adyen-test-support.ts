@@ -22,8 +22,8 @@ export async function world(t: TestContext, opts: { merchantCurrency?: string } 
   const { orgId } = shop;
   const fake = await new FakeAdyen().start();
   t.after(() => fake.stop());
-  const account = await registerPaymentAccount(admin.db, orgId, { paymentProvider: "adyen", merchantRef: `company-${randomUUID()}`, live: false, accepting: true });
-  const merchant = await registerMerchantAccount(admin.db, orgId, { providerAccountId: account.id, externalRef: fake.merchantAccount, currency: opts.merchantCurrency ?? "EUR" });
+  const account = await withOrg(orgId, () => registerPaymentAccount(admin.db, orgId, { paymentProvider: "adyen", merchantRef: `company-${randomUUID()}`, live: false, accepting: true }));
+  const merchant = await withOrg(orgId, () => registerMerchantAccount(admin.db, orgId, { providerAccountId: account.id, externalRef: fake.merchantAccount, currency: opts.merchantCurrency ?? "EUR" }));
   await admin.pool.query(TENANT_RLS);
   const route: Route = Object.freeze({ orgId, paymentProvider: "adyen", accountId: account.id, merchantAccountId: merchant.id, live: false });
   const config: AdyenShopConfig = { merchantAccount: fake.merchantAccount, clientKey: "test_CLIENTKEYZQ6abc", apiKey: fake.apiKey, hmacKey: fake.hmacKeyHex, live: false };

@@ -21,26 +21,28 @@ export default async function SalesChannelsPage() {
         <LoadError what="Sales channels" />
       ) : (
         <section aria-label="Sales channels" className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
-          <table className="w-full text-left text-sm">
-            <thead>
-              <tr className="border-b border-line text-xs text-muted">
-                <th scope="col" className="px-4 py-2 font-medium">App</th>
-                <th scope="col" className="w-12 px-2 py-2"><span className="sr-only">Actions</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td className="min-w-0 px-4 py-3">
-                  <p className="font-medium text-fg">Online Store</p>
-                  <p className="break-words text-xs text-muted">{result.data.primary ? `Storefront at ${result.data.primary}` : "Storefront domain: Not set"}</p>
-                  <Link href="/settings/sales-channels/preferences" className="text-xs font-medium text-fg underline underline-offset-4">Preferences</Link>
-                </td>
-                <td className="px-2 py-3 text-right align-top">
-                  <RowMenu label="More actions for Online Store" items={[{ label: "View domains", href: "/settings/domains" }]} />
-                </td>
-              </tr>
-            </tbody>
-          </table>
+          <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-line text-xs text-muted">
+                  <th scope="col" className="px-4 py-2 font-medium">App</th>
+                  <th scope="col" className="w-12 px-2 py-2"><span className="sr-only">Actions</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td className="min-w-0 px-4 py-3">
+                    <p className="font-medium text-fg">Online Store</p>
+                    <p className="break-words text-xs text-muted">{result.data.primary ? `Storefront at ${result.data.primary}` : "Storefront domain: Not set"}</p>
+                    <Link href="/settings/sales-channels/preferences" className="text-xs font-medium text-fg underline underline-offset-4">Preferences</Link>
+                  </td>
+                  <td className="px-2 py-3 text-right align-top">
+                    <RowMenu label="More actions for Online Store" items={[{ label: "View domains", href: "/settings/domains" }]} />
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
     </SettingsFrame>

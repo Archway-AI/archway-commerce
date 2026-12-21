@@ -20,8 +20,10 @@
 // already exists takes nothing. A transaction that rolls back after preallocating leaves a gap; unused legacy ids of a block are gaps too.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { sql } from "drizzle-orm";
+import pg from "pg";
 import type { Db, Tx } from "./client.ts";
-import { withTx } from "./client.ts";
+import { transactionTimeouts, withTx } from "./client.ts";
+import { orgSettingsSql, TenantPool } from "./org-scope.ts";
 import { prepared } from "./prepared.ts";
 import { logger } from "../ops/log.ts";
 
@@ -35,6 +37,7 @@ const ids = (first: number, count: number) => Array.from({ length: count }, (_, 
 // orders and their fulfillments, gift cards, a contract). A larger order tops its block up before its stock (`reserveLegacyIdsBeforeStockInTx`).
 export const PREALLOCATED_LEGACY_IDS = 64;
 
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const forCheckout = prepared<[orgId: string, checkoutId: string, legacyCount: number], Row>("preallocate_checkout_order", sql`
   update base.cm__shop_counters set next_order_number = next_order_number + 1, next_legacy_id = next_legacy_id + $3
   where org_id = $1 and not exists (select from base.cm__orders where org_id = $1 and checkout_id = $2)
@@ -84,6 +87,24 @@ const preallocation = (orgId: string, row: Row | undefined): OrderCounters | nul
  * inside one of the same pool: it needs a connection of its own. Null when the checkout already has its order: a redelivered event takes nothing.
  */
 export async function preallocateCheckoutOrderCounters(db: Db, orgId: string, checkoutId: string): Promise<OrderCounters | null> {
+  // One simple-query message runs both statements in one implicit transaction. PostgreSQL releases the
+  // counter lock before the application handles the reply, even if the checkout worker is busy.
+  const pool = (db as Db & { $client?: unknown }).$client;
+  if (pool instanceof TenantPool && typeof checkoutId === "string" && UUID.test(checkoutId)) {
+    const settings = orgSettingsSql(orgId, transactionTimeouts());
+    // The simple protocol has no bind parameters. Only validated UUIDs and the fixed block size enter
+    // the checkout statement. Invoice ids and noncanonical checkout ids stay on the parameterized path.
+    const update = forCheckout.sql.replaceAll("$1", pg.escapeLiteral(orgId))
+      .replaceAll("$2", pg.escapeLiteral(checkoutId)).replaceAll("$3", String(PREALLOCATED_LEGACY_IDS));
+    const client = await pool.connect();
+    try {
+      const results = await client.query<Row>(settings + "; " + update) as unknown as pg.QueryResult<Row>[];
+      if (results.length !== 2 || results[1].command !== "UPDATE") throw new Error("Unexpected checkout allocation result");
+      return preallocation(orgId, results[1].rows[0]);
+    } finally {
+      client.release();
+    }
+  }
   return preallocation(orgId, (await withTx(db, (tx) => forCheckout(tx, orgId, checkoutId, PREALLOCATED_LEGACY_IDS), { orgId }))[0]);
 }
 

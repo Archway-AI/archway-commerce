@@ -26,7 +26,7 @@ export function DataTable<T>({
 }) {
   if (rows.length === 0 && empty) return <div className="px-4 py-10 text-center">{empty}</div>;
   return (
-    <div className="relative overflow-x-auto [contain:inline-size]">
+    <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
       <table aria-label={label} className="w-full border-collapse text-left text-sm">
         <thead>
           <tr className="border-b border-line bg-surface-strong/50 text-xs font-medium text-muted">

@@ -125,6 +125,11 @@ describe("wallets and local methods end to end", () => {
     stripeEvent("charge.succeeded", { ...chargeObject({ id: `ch_${pi}`, paymentIntent: pi, amountRefunded: 0, orgId: shop.orgId, currency: currency.toLowerCase() }), status: "succeeded", payment_method_details: details });
   const orderOf = async (shop: Shop, c: Started) => (await t.db.select().from(orders).where(and(eq(orders.orgId, shop.orgId), eq(orders.checkoutId, c.checkout.id))))[0];
   const topics = async (shop: Shop) => (await t.db.select({ topic: outbox.topic }).from(outbox).where(eq(outbox.orgId, shop.orgId))).map((r) => r.topic);
+  const paymentEvent = async (shop: Shop, topic: string) => {
+    const rows = await t.db.select().from(outbox).where(and(eq(outbox.orgId, shop.orgId), eq(outbox.topic, topic)));
+    assert.equal(rows.length, 1);
+    return rows[0].payload as Record<string, unknown>;
+  };
   const status = async (sessionId: string) => (await (await app.request(`/orders/status?session_id=${sessionId}`)).json() as { state: string }).state;
   const thanks = async (sessionId: string) => (await app.request(`/orders/thanks?session_id=${sessionId}`)).text();
   const invariantsHold = async () => { const violations = await checkInvariants(t.pool); return formatViolations(violations); };
@@ -158,10 +163,22 @@ describe("wallets and local methods end to end", () => {
       const order = await orderOf(shop, c);
       assert.deepEqual([order.currency, order.financialStatus, order.capturedMinor, order.attentionReason], [paid.currency, "paid", c.checkout.totalMinor, null]);
       const html = await thanks(c.sessionId);
+      const paidEvent = await paymentEvent(shop, "orders/paid");
+      assert.equal(paidEvent.async_payment, undefined);
+      assert.equal(paidEvent.separate_payment, undefined);
       assert.ok(html.includes(`${paid.label} &middot; `), `${paid.label} on the page`);
       assert.match(html, /Your order is confirmed/);
     });
   }
+
+  test("an asynchronous success arriving before completion still identifies the delayed payment", async () => {
+    const shop = await shopIn("EUR");
+    const c = await start(shop);
+    const paymentIntent = `pi_async_first_${++n}`;
+    await deliver(app, shop.orgId, event("checkout.session.async_payment_succeeded", shop, c, { paymentIntent }));
+    await deliver(app, shop.orgId, event("checkout.session.completed", shop, c, { paymentIntent, paymentStatus: "unpaid" }));
+    assert.equal((await paymentEvent(shop, "orders/paid")).async_payment, true);
+  });
 
   // SEPA Direct Debit in euros and Pix in reais: the session completes unpaid and the money comes days (SEPA) or minutes (Pix) later.
   const DELAYED: { currency: string; type: string; label: string; details: object }[] = [
@@ -204,7 +221,7 @@ describe("wallets and local methods end to end", () => {
         const txs = await t.db.select().from(paymentTransactions).where(eq(paymentTransactions.orderId, order.id));
         assert.deepEqual(txs.map((x) => [x.status, x.currency]).sort(), [["pending", delayed.currency], ["succeeded", delayed.currency]]);
         assert.deepEqual(txs.filter((x) => x.status === "succeeded").map((x) => x.amountMinor), [c.checkout.totalMinor]);
-        assert.equal((await topics(shop)).filter((topic) => topic === "orders/paid").length, 1);
+        assert.equal((await paymentEvent(shop, "orders/paid")).async_payment, true);
         const html = await thanks(c.sessionId);
         assert.match(html, /Your order is confirmed/);
         assert.ok(html.includes(`${delayed.label} &middot; `), `${delayed.label} on the page`);
@@ -224,6 +241,7 @@ describe("wallets and local methods end to end", () => {
         assert.deepEqual([level.committed, level.reserved, level.onHand], [0, 0, 100]);
         assert.ok(!(await topics(shop)).includes("orders/paid"));
         const html = await thanks(c.sessionId);
+        assert.equal((await paymentEvent(shop, "orders/cancelled")).async_payment_failed, true);
         assert.match(html, /Payment was not completed/);
         assert.match(html, /you have not been charged/);
       });

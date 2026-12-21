@@ -780,6 +780,25 @@ export const customers = base.table(
   ],
 );
 
+export const customerSegments = base.table(
+  "cm__customer_segments",
+  {
+    id: uuid("id").primaryKey().default(sql`uuidv7()`),
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    legacyId: bigint("legacy_id", { mode: "bigint" }).generatedByDefaultAsIdentity(),
+    name: text("name").notNull(),
+    description: text("description"),
+    queryAst: jsonb("query_ast").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    version: integer("version").notNull().default(1),
+  },
+  (t) => [
+    unique().on(t.orgId, t.legacyId),
+    uniqueIndex("cm__customer_segments_org_name").on(t.orgId, sql`lower(${t.name})`),
+  ],
+);
+
 export type DiscountKind = "percentage" | "fixed_amount" | "buy_x_get_y" | "free_shipping";
 export type DiscountScope = "all" | "products" | "collections";
 
@@ -1211,9 +1230,11 @@ export const checkouts = base.table(
     rateSource: text("rate_source"),
     rateFetchedAt: ts("rate_fetched_at"),
     taxesIncluded: boolean("taxes_included").notNull().default(false),
+    tipMinor: bigint("tip_minor", { mode: "bigint" }).notNull().default(0n),
   },
   // Annotated: checkouts and landed-cost quotes point at each other, which TypeScript cannot infer.
   (t): PgTableExtraConfigValue[] => [
+    check("cm__checkouts_tip_minor_ck", sql`tip_minor >= 0`),
     check("cm_checkouts_complete_w2", sql`(payment_provider <> 'stripe') IS NOT TRUE OR (provider_account_id IS NOT NULL AND merchant_account_id IS NOT NULL)`),
     foreignKey({ name: "cm_checkout_fraud_fk", columns: [t.orgId, t.fraudProvider, t.fraudAccountId], foreignColumns: [fraudAccounts.orgId, fraudAccounts.fraudProvider, fraudAccounts.id] }),
     check("cm_checkout_fraud_pair", sql`num_nonnulls(fraud_provider, fraud_account_id) IN (0, 2)`),
@@ -1371,9 +1392,11 @@ export const orders = base.table(
     taxTransactionId: text("tax_transaction_id"),
     shopifyHistory: jsonb("shopify_history").$type<Record<string, unknown>>(),
     commitDurationMs: real("commit_duration_ms"),
+    tipMinor: bigint("tip_minor", { mode: "bigint" }).notNull().default(0n),
   },
   // Annotated: orders and subscription contracts point at each other, which TypeScript cannot infer.
   (t): PgTableExtraConfigValue[] => [
+    check("cm__orders_tip_minor_ck", sql`tip_minor >= 0`),
     check("cm_required_amount_total_minor_w2", sql`CASE WHEN (payment_provider <> 'stripe') IS TRUE THEN provider_amount_total_minor IS NOT NULL ELSE stripe_amount_total_minor IS NOT NULL END`),
     check("cm_required_checkout_session_id_w2", sql`CASE WHEN (payment_provider <> 'stripe' OR mit_claim_id IS NOT NULL) IS TRUE THEN (provider_session_id IS NOT NULL OR provider_payment_id IS NOT NULL OR mit_claim_id IS NOT NULL) ELSE stripe_checkout_session_id IS NOT NULL END`),
     check("cm_orders_complete_w2", sql`(payment_provider <> 'stripe') IS NOT TRUE OR (provider_account_id IS NOT NULL AND merchant_account_id IS NOT NULL)`),
@@ -2287,8 +2310,10 @@ export const govKeys = base.table(
     /** The person this key stands for: shared by every key of one person, and by an agent and the person it acts for (db/0023). */
     principalId: uuid("principal_id").notNull(),
     keySha256: text("key_sha256").notNull().unique(),
-    /** db/0026_key_scopes.sql: what an agent key may do beyond the default (`customer_pii`). */
+    /** db/0026, db/0716, db/0868: `customer_pii` and `finance`, and the per-resource staff scopes a `scoped` staff key is limited to (src/governance/keys.ts SCOPES). */
     scopes: text("scopes").array().notNull().default(sql`'{}'`),
+    /** db/0868: `legacy_all` (every key before it) reaches what its role opens; `scoped` limits a staff person's key to its resource scopes. */
+    permissionMode: text("permission_mode").$type<"legacy_all" | "scoped">().notNull().default("legacy_all"),
     expiresAt: ts("expires_at"),
     revokedAt: ts("revoked_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
@@ -4339,6 +4364,57 @@ export const shippingLabels = base.table(
   ],
 );
 
+/** db/0870: the managed label account opened for a shop, one open row per mode. It holds no key: those are sealed in cm__shop_secrets. */
+export type ShippingBillingMode = "merchant_wallet" | "platform_consolidated";
+export const shippingAccounts = base.table(
+  "cm__shipping_accounts",
+  {
+    id: uuid("id").primaryKey().default(sql`uuidv7()`),
+    orgId: uuid("org_id").notNull(),
+    provider: text("provider").$type<"easypost_managed">().notNull(),
+    externalAccountId: text("external_account_id").notNull(),
+    mode: text("mode").$type<"test" | "live">().notNull(),
+    billingMode: text("billing_mode").$type<ShippingBillingMode>().notNull().default("merchant_wallet"),
+    markupBps: integer("markup_bps").notNull().default(0),
+    status: text("status").$type<"active" | "suspended" | "disconnected">().notNull().default("active"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    disconnectedAt: ts("disconnected_at"),
+  },
+  (t) => [
+    unique().on(t.orgId, t.id),
+    foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
+    uniqueIndex("cm__shipping_accounts_one_open").on(t.orgId, t.provider, t.mode).where(sql`status <> 'disconnected'`),
+    uniqueIndex("cm__shipping_accounts_external_open").on(t.provider, t.mode, t.externalAccountId).where(sql`status <> 'disconnected'`),
+  ],
+);
+
+/** db/0870: what each label cost and what was billed for it. Append-only: a void is a second row with the purchase's amounts negated. */
+export const shippingLabelLedger = base.table(
+  "cm__shipping_label_ledger",
+  {
+    id: uuid("id").primaryKey().default(sql`uuidv7()`),
+    orgId: uuid("org_id").notNull(),
+    shippingLabelId: uuid("shipping_label_id").notNull(),
+    shippingAccountId: uuid("shipping_account_id"),
+    entryType: text("entry_type").$type<"purchase" | "void_refund" | "carrier_adjustment">().notNull(),
+    currency: text("currency").notNull(),
+    carrierCostMinor: bigint("carrier_cost_minor", { mode: "bigint" }).notNull(),
+    platformFeeMinor: bigint("platform_fee_minor", { mode: "bigint" }).notNull().default(sql`0`),
+    billedMinor: bigint("billed_minor", { mode: "bigint" }).notNull(),
+    billingMode: text("billing_mode").$type<"byok" | ShippingBillingMode>().notNull(),
+    providerReference: text("provider_reference"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
+    foreignKey({ columns: [t.orgId, t.shippingLabelId], foreignColumns: [shippingLabels.orgId, shippingLabels.id] }),
+    foreignKey({ columns: [t.orgId, t.shippingAccountId], foreignColumns: [shippingAccounts.orgId, shippingAccounts.id] }),
+    index("cm__shipping_label_ledger_created_idx").on(t.orgId, t.createdAt.desc()),
+    uniqueIndex("cm__shipping_label_ledger_once").on(t.orgId, t.shippingLabelId, t.entryType).where(sql`entry_type IN ('purchase', 'void_refund')`),
+  ],
+);
+
 /** db/0813: a named checkout link, /buy/<slug>: fixed lines, an optional discount code, and a use count claimed on each GET (max_uses bounds it). */
 export type CheckoutLinkLine = { variantLegacyId: string; quantity: number };
 export const checkoutLinks = base.table(
@@ -4842,7 +4918,7 @@ export const paymentAccounts = base.table(
     id: uuid("id").notNull(),
     paymentProvider: text("payment_provider").$type<PaymentProviderId>().notNull(),
     merchantRef: text("merchant_ref").notNull(),
-    authMode: text("auth_mode").$type<"byok" | "connect_standard">().notNull().default("byok"),
+    authMode: text("auth_mode").$type<"byok" | "connect_standard" | "oauth_partner">().notNull().default("byok"),
     chargesEnabled: boolean("charges_enabled"),
     payoutsEnabled: boolean("payouts_enabled"),
     detailsSubmitted: boolean("details_submitted"),
@@ -4855,7 +4931,8 @@ export const paymentAccounts = base.table(
     updatedAt: ts("updated_at").notNull().defaultNow(),
   },
   (t) => [
-    check("cm_payment_account_provider_domain", sql`payment_provider IN ('stripe', 'braintree', 'adyen', 'nmi', 'authorizenet')`),
+    check("cm_payment_account_provider_domain", sql`payment_provider IN ('stripe', 'braintree', 'adyen', 'nmi', 'authorizenet', 'paypal')`),
+    check("cm__payment_accounts_auth_mode_ck", sql`auth_mode = 'byok' OR (auth_mode = 'connect_standard' AND payment_provider = 'stripe') OR (auth_mode = 'oauth_partner' AND payment_provider = 'paypal')`),
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.paymentProvider, t.id),
     unique().on(t.paymentProvider, t.live, t.merchantRef),
@@ -4866,6 +4943,27 @@ export const paymentAccounts = base.table(
 
 export const stripeConnectStates = base.table(
   "cm__stripe_connect_states",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    stateSha256: text("state_sha256").notNull(),
+    nonceSha256: text("nonce_sha256").notNull(),
+    actorKeyId: uuid("actor_key_id").notNull(),
+    live: boolean("live").notNull(),
+    returnOrigin: text("return_origin").notNull(),
+    expiresAt: ts("expires_at").notNull(),
+    consumedAt: ts("consumed_at"),
+    createdAt: ts("created_at").notNull().default(sql`clock_timestamp()`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.stateSha256),
+    foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
+  ],
+);
+
+export const paypalConnectStates = base.table(
+  "cm__paypal_connect_states",
   {
     orgId: uuid("org_id").notNull(),
     id: uuid("id").notNull(),

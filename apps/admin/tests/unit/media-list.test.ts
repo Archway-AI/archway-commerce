@@ -1,11 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  addExternalVideo,
   addMediaUrl,
   commitProductMedia,
+  featuredIndex,
+  isExternalVideoUrl,
   mediaPayload,
+  mediaThumbUrl,
   moveMedia,
+  posterUrl,
   setMediaAlt,
+  setMediaPoster,
   uploadAndAttachMedia,
+  uploadProblem,
   type MediaApiCaller,
 } from "../../src/lib/media-list.ts";
 import type { AdminApiResult } from "../../src/lib/product-save.ts";
@@ -51,6 +58,70 @@ describe("product media list", () => {
       ],
       replace: true,
     });
+  });
+});
+
+const video: ProductMediaItem = { id: "m-4", url: "https://cdn.example.com/spin.mp4", alt: "Spin", kind: "video", previewUrl: "https://cdn.example.com/p.jpg" };
+const model: ProductMediaItem = { id: "m-5", url: "https://cdn.example.com/chair.glb", alt: "Chair", kind: "model_3d", previewUrl: null };
+
+describe("videos, external videos and 3D models", () => {
+  it("adds a YouTube or Vimeo link with an optional poster, and refuses any other host or a bad poster", () => {
+    const link = "https://youtu.be/dQw4w9WgXcQ";
+    expect(addExternalVideo([a], ` ${link} `, " https://cdn.example.com/p.jpg ", "Lamp")).toEqual({
+      ok: true,
+      items: [a, { url: link, alt: "Lamp", kind: "external_video", previewUrl: "https://cdn.example.com/p.jpg" }],
+    });
+    expect(addExternalVideo([], link, "", "Lamp")).toMatchObject({ ok: true, items: [{ previewUrl: null }] });
+    expect(addExternalVideo([], link, "http://cdn.example.com/p.jpg", "Lamp").ok).toBe(false);
+    for (const url of ["https://vimeo.com/76979871", "https://player.vimeo.com/video/76979871", "https://www.youtube.com/shorts/dQw4w9WgXcQ"]) expect(isExternalVideoUrl(url)).toBe(true);
+    for (const url of ["http://youtu.be/dQw4w9WgXcQ", "javascript:alert(1)", "https://youtube.com.evil.example/embed/dQw4w9WgXcQ", "https://youtube.com@evil.example/embed/dQw4w9WgXcQ", "https://example.com/v"]) {
+      expect(addExternalVideo([], url, "", "Lamp").ok).toBe(false);
+    }
+  });
+
+  it("names an address's kind by its file, and a video link pasted as an image is an external video", () => {
+    expect(addMediaUrl([], "https://cdn.example.com/spin.webm?v=1", "Lamp")).toMatchObject({ ok: true, items: [{ kind: "video" }] });
+    expect(addMediaUrl([], "https://cdn.example.com/chair.USDZ", "Lamp")).toMatchObject({ ok: true, items: [{ kind: "model_3d" }] });
+    expect(addMediaUrl([], "https://vimeo.com/76979871", "Lamp")).toMatchObject({ ok: true, items: [{ kind: "external_video" }] });
+  });
+
+  it("never shows a video or model file as an image, and features the first picture", () => {
+    expect([a, video, model].map(mediaThumbUrl)).toEqual([a.url, video.previewUrl, null]);
+    expect(featuredIndex([model, video, a])).toBe(2);
+    expect(featuredIndex([model, video])).toBe(1);
+    expect(featuredIndex([model])).toBe(-1);
+  });
+
+  it("sends the kind and preview of anything but an image", () => {
+    const send = (item: ProductMediaItem) => mediaPayload([item], "Lamp").media[0];
+    expect(send(video)).toEqual({ originalSource: video.url, alt: "Spin", kind: "video", previewUrl: video.previewUrl });
+    expect(send(setMediaPoster([video], 0, "")[0]!)).toMatchObject({ previewUrl: null });
+    expect(send({ ...video, previewUrl: "http://old.example.com/p.jpg" })).not.toHaveProperty("previewUrl");
+    expect(send({ ...a, kind: "image", previewUrl: null })).toEqual({ originalSource: a.url, alt: "A" });
+  });
+
+  it("takes a poster over https or from this shop's own files", () => {
+    const own = "/media/00000000-0000-4000-8000-0000000000a1/00000000-0000-4000-8000-0000000000b2.png";
+    expect(posterUrl(own)).toBe(own);
+    expect(posterUrl(`http://127.0.0.1:4700${own}`)).toBe(own);
+    for (const bad of ["data:image/png;base64,AA", "javascript:alert(1)", "//evil.example/p.jpg", "/media/../admin", "https://cdn.example.com/spin.mp4"]) expect(posterUrl(bad)).toBeNull();
+  });
+
+  it("stops a file over its kind's limit before it is sent", () => {
+    const mib = 1024 * 1024;
+    expect(uploadProblem({ name: "a.png", size: 5 * mib + 1 })).toMatch(/image can be up to 5 MiB/);
+    expect(uploadProblem({ name: "a.mp4", size: 25 * mib })).toBeNull();
+    expect(uploadProblem({ name: "a.mp4", size: 25 * mib + 1 })).toMatch(/video can be up to 25 MiB/);
+    expect(uploadProblem({ name: "a.glb", size: 20 * mib + 1 })).toMatch(/3D model can be up to 20 MiB/);
+  });
+
+  it("stages an uploaded model with its kind", async () => {
+    const outcome = await uploadAndAttachMedia({
+      files: [new File(["x"], "chair.glb")], savedItems: [], title: "Chair", mode: "create",
+      upload: async () => ({ ok: true, url: model.url, mimeType: "model/gltf-binary" }),
+      api: async () => { throw new Error("nothing is saved before the product is"); },
+    });
+    expect(outcome).toMatchObject({ kind: "ok", items: [{ url: model.url, kind: "model_3d" }], message: "Staged 1 file. Saves when you create this product." });
   });
 });
 

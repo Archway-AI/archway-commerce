@@ -18,6 +18,8 @@ export const LOOKUP_CALLS = [
   "select base.cm_preorg_domain_owner('a.shop.example')",
   "select * from base.cm_preorg_console_binding('org', 'store')",
   "select * from base.cm_preorg_stripe_connect_account('acct_test', false)",
+  "select * from base.cm_preorg_paypal_merchant('seller_test', false)",
+  "select base.cm_preorg_shipping_account_org('easypost_managed', 'test', 'user_test')",
   "select base.cm_reconcile_shop_order()", "select base.cm_gov_outcome_claim(gen_random_uuid(), now(), now(), 1, null)",
   "select base.cm_ops_health(null, now(), 15, 15, 5)",
 ];

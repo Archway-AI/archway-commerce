@@ -90,6 +90,25 @@ test("Online Store preferences round-trip through governed settings and publish 
 });
 
 describe("Payments", () => {
+  test("tipping round-trips through checkout settings and rejects malformed arrays atomically", async () => {
+    const shop = await createShop();
+    const checkout = async () => (await loadShopSettings(fixture.db, shop.orgId)).checkout;
+    const defaults = await checkout();
+    assert.equal(defaults.tippingEnabled, false);
+    const patch = { tippingEnabled: true, tippingPresets: [500, 1250], tippingLabel: "Gratuity", tippingCustomEnabled: false, tippingMaxBps: 3000 };
+    await shop.patch({ checkout: patch });
+    const page = (await shop.get("/settings-pages/checkout")).json.settings;
+    assert.equal(page["checkout.tippingPresets"], "500,1250");
+    assert.equal(page["checkout.tippingEnabled"], "true");
+    for (const tippingPresets of [[-1], [0.2], [100, 100], [5001], ["500"], {}]) {
+      const result = await send(admin, `/admin/v1/orgs/${shop.orgId}/settings`, "PATCH", shop.staffKey, { checkout: { tippingEnabled: false, tippingPresets } });
+      assert.equal(result.status, 400);
+    }
+    assert.deepEqual(await checkout(), { ...defaults, ...patch });
+    await shop.patch({ checkout: Object.fromEntries(Object.keys(patch).map(name => [name, null])) });
+    assert.deepEqual(await checkout(), defaults);
+  });
+
   test("storefront express settings round-trip as text and clear back to defaults", async () => {
     const shop = await createShop();
     const checkout = async () => (await loadShopSettings(fixture.db, shop.orgId)).checkout;

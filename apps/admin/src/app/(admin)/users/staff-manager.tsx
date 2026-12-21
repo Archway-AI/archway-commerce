@@ -17,6 +17,8 @@ import { splitAccessRecords } from "../../../lib/access-directory.ts";
 import type { KeyRecord } from "../../../lib/engine-types.ts";
 import { roleLabel } from "../../../lib/nav.ts";
 import type { Role } from "../../../lib/session.ts";
+import { accessBody, accessSummary, choiceOf, customRefusal, scopeLabel, ROLE_PRESETS, type AccessChoice, type Scope } from "../../../lib/staff-roles.ts";
+import { AccessEditor } from "./access-editor.tsx";
 
 type Tab = "all" | "active" | "revoked";
 const TABS: readonly { id: Tab; label: string }[] = [
@@ -53,6 +55,10 @@ export function StaffManager({
   const [secret, setSecret] = useState<{ display: string; key: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [revoking, setRevoking] = useState<KeyRecord | null>(null);
+  const [access, setAccess] = useState<{ choice: AccessChoice; scopes: Scope[] }>({ choice: "full_staff", scopes: [] });
+  const [editing, setEditing] = useState<KeyRecord | null>(null);
+  const [editAccess, setEditAccess] = useState<{ choice: AccessChoice; scopes: Scope[] }>({ choice: "full_staff", scopes: [] });
+  const [editFeedback, setEditFeedback] = useState<ActionFeedback | null>(null);
 
   const { people, agents, ownerCount, staffCount } = splitAccessRecords(records);
   const shown = people.filter((k) => (tab === "all" ? true : tab === "active" ? k.status === "active" : k.status !== "active"));
@@ -62,6 +68,7 @@ export function StaffManager({
     setSecret(null);
     setDisplay("");
     setRole("staff");
+    setAccess({ choice: "full_staff", scopes: [] });
     setAdding(true);
   }
 
@@ -78,9 +85,14 @@ export function StaffManager({
     setBusy("invite");
     try {
       const name = display.trim();
+      const refused = role === "staff" ? customRefusal(access.choice, access.scopes) : null;
+      if (refused) {
+        setInviteFeedback({ kind: "error", message: refused });
+        return;
+      }
       const res = await callAdminApi<{ id: string; key?: string }>("/keys", {
         method: "POST",
-        body: { kind: "person", role, display: name },
+        body: { kind: "person", role, display: name, ...(role === "staff" ? accessBody(access.choice, access.scopes) : {}) },
       });
       if (res.pending) setInviteFeedback({ kind: "pending", ...res.pending });
       else if (!res.ok || !res.data) setInviteFeedback({ kind: "error", message: res.error ?? "Could not add the staff member." });
@@ -89,6 +101,38 @@ export function StaffManager({
         router.refresh();
         if (res.data.key) setSecret({ display: name, key: res.data.key });
         else closeInvite();
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function openEdit(k: KeyRecord) {
+    setEditFeedback(null);
+    const scopes = k.scopes as Scope[];
+    setEditAccess({ choice: choiceOf(k.permissionMode ?? "legacy_all", scopes), scopes });
+    setEditing(k);
+  }
+
+  async function saveAccess(e: FormEvent) {
+    e.preventDefault();
+    if (!editing) return;
+    const refused = customRefusal(editAccess.choice, editAccess.scopes);
+    if (refused) {
+      setEditFeedback({ kind: "error", message: refused });
+      return;
+    }
+    setEditFeedback(null);
+    setBusy(`access:${editing.id}`);
+    try {
+      const res = await callAdminApi<{ changed: boolean }>(`/keys/${editing.id}/access`, { method: "POST", body: accessBody(editAccess.choice, editAccess.scopes) });
+      if (res.pending) setEditFeedback({ kind: "pending", ...res.pending });
+      else if (!res.ok) setEditFeedback({ kind: "error", message: res.error ?? "Could not change access." });
+      else {
+        const label = editAccess.choice === "custom" ? "Custom scopes" : ROLE_PRESETS[editAccess.choice].label;
+        setFeedback({ kind: "ok", message: `Changed access for "${editing.display}" to ${label}.` });
+        setEditing(null);
+        router.refresh();
       }
     } finally {
       setBusy(null);
@@ -171,6 +215,9 @@ export function StaffManager({
                     ]}
                   />
                 </div>
+                {role === "staff" ? (
+                  <AccessEditor choice={access.choice} scopes={access.scopes} onChange={(choice, scopes) => setAccess({ choice, scopes })} disabled={busy !== null} />
+                ) : null}
                 <label className={LABEL}>
                   Full name
                   <Input aria-label="Full name" className="mt-1 font-normal" value={display} maxLength={200} onChange={(e) => setDisplay(e.target.value)} placeholder="Alex Morgan" />
@@ -186,6 +233,26 @@ export function StaffManager({
               </DialogFooter>
             </form>
           )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={editing !== null} onOpenChange={(open) => { if (!open) setEditing(null); }}>
+        <DialogContent aria-describedby={undefined}>
+          <DialogHeader>
+            <DialogTitle>{editing ? `Change access for "${editing.display}"` : "Change access"}</DialogTitle>
+          </DialogHeader>
+          <form onSubmit={saveAccess} noValidate>
+            <div className="space-y-4 px-4 py-4">
+              <AccessEditor choice={editAccess.choice} scopes={editAccess.scopes} onChange={(choice, scopes) => setEditAccess({ choice, scopes })} disabled={busy !== null} />
+              <GovernedFeedback feedback={editFeedback} />
+            </div>
+            <DialogFooter>
+              <button type="button" onClick={() => setEditing(null)} className={BUTTON_SECONDARY}>Cancel</button>
+              <button type="submit" disabled={busy !== null} data-archway-action="cm.key.access_set" className={BUTTON_PRIMARY}>
+                {editing && busy === `access:${editing.id}` ? "Saving…" : "Save access"}
+              </button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
 
@@ -212,12 +279,14 @@ export function StaffManager({
                 {TABS.map((t) => <TabsTrigger key={t.id} value={t.id}>{t.label}</TabsTrigger>)}
               </TabsList>
             </Tabs>
-            <table className="w-full table-fixed border-collapse text-left text-sm sm:table-auto" data-testid="staff-table">
+            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]" data-testid="staff-table-scroll">
+            <table className="w-full min-w-[36rem] border-collapse text-left text-sm" data-testid="staff-table">
               <thead>
                 <tr className="border-b border-line text-xs text-muted">
                   <th scope="col" className="pb-2 pr-3 font-medium">Member</th>
                   <th scope="col" className="pb-2 pr-3 font-medium">Status</th>
                   <th scope="col" className="pb-2 pr-3 font-medium">Role</th>
+                  <th scope="col" className="pb-2 pr-3 font-medium">Access</th>
                   <th scope="col" className="w-10 pb-2"><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
@@ -225,16 +294,29 @@ export function StaffManager({
                 {shown.map((k) => {
                   const isSelf = k.principalId === currentPrincipalId;
                   const canRevoke = k.status === "active" && !isSelf;
+                  const canEdit = k.status === "active" && k.role === "staff";
+                  const summary = accessSummary(k);
                   return (
                     <tr key={k.id} data-testid="staff-row">
                       <td className="min-w-0 break-words py-2.5 pr-3 font-medium text-fg">
                         {k.display}
                         {isSelf ? <span className="ml-2 text-xs font-normal text-muted">(You)</span> : null}
                       </td>
-                      <td className="py-2.5 pr-3"><StatusBadge label={STATUS_LABEL[k.status]} tone={k.status === "active" ? "success" : "neutral"} /></td>
+                      <td className="whitespace-nowrap py-2.5 pr-3"><StatusBadge label={STATUS_LABEL[k.status]} tone={k.status === "active" ? "success" : "neutral"} /></td>
                       <td className="py-2.5 pr-3 text-muted">{roleLabel(k.role)}</td>
+                      <td className="py-2.5 pr-3" data-testid="staff-access">
+                        <span className="text-fg">{summary.label}</span>
+                        {k.role === "staff" ? <span className="ml-1 text-xs text-muted">({k.permissionMode === "scoped" ? "Scoped" : "All staff areas"})</span> : null}
+                        {summary.scopes.length ? (
+                          <ul className="mt-1 flex flex-wrap gap-1" aria-label={`Scopes for ${k.display}`}>
+                            {summary.scopes.map((scope) => (
+                              <li key={scope} className="rounded-[var(--radius-sm)] bg-hover px-1.5 py-0.5 text-xs text-muted">{scopeLabel(scope)}</li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </td>
                       <td className="py-2.5 text-right">
-                        {canRevoke ? (
+                        {canRevoke || canEdit ? (
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>
                               <button type="button" disabled={busy !== null} aria-label={`More actions for ${k.display}`} className="inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-50">
@@ -242,7 +324,8 @@ export function StaffManager({
                               </button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent>
-                              <DropdownMenuItem destructive data-archway-action="cm.key.revoke" onSelect={() => setRevoking(k)}>Revoke access</DropdownMenuItem>
+                              {canEdit ? <DropdownMenuItem data-archway-action="cm.key.access_set" onSelect={() => openEdit(k)}>Change access</DropdownMenuItem> : null}
+                              {canRevoke ? <DropdownMenuItem destructive data-archway-action="cm.key.revoke" onSelect={() => setRevoking(k)}>Revoke access</DropdownMenuItem> : null}
                             </DropdownMenuContent>
                           </DropdownMenu>
                         ) : null}
@@ -252,6 +335,7 @@ export function StaffManager({
                 })}
               </tbody>
             </table>
+            </div>
             {shown.length === 0 && <p className="py-4 text-center text-sm text-muted">No staff members in this view.</p>}
           </>
         )}

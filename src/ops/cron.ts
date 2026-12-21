@@ -1,4 +1,4 @@
-// Routes for the scheduler (Vercel Cron). Each one needs `Authorization: Bearer $CRON_SECRET`, which Vercel sends itself.
+// Routes for the scheduler. Each one needs `Authorization: Bearer $CRON_SECRET`. Vercel Cron sends it with GET; POST serves other schedulers (scripts/docker-cron.ts).
 import { sweepAuthorizations } from "../orders/authorization-expiry.ts";
 import { syncGatewayBatches } from "../payments/gateway-finance.ts";
 import { sweepLandedCost } from "../landed-cost/worker.ts";
@@ -39,14 +39,14 @@ export function cronRoutes(db: Db, deps: CheckoutDeps, secret: string | undefine
     await next();
   });
 
-  app.get(TRACKING_CRON_PATH, async (c) => {
+  app.on(["GET", "POST"], TRACKING_CRON_PATH, async (c) => {
     const deadline = c.env?.[shopCronDeadline] ?? Date.now() + 50_000;
     return c.json(deps.paymentsShop
       ? await syncShopTracking(db, deps.paymentsShop, deadline, email)
       : await syncScheduledTracking(db, { budgetMs: Math.max(0, deadline - Date.now()) }));
   });
 
-  app.get(REPLAY_CRON_PATH, async (c) => {
+  app.on(["GET", "POST"], REPLAY_CRON_PATH, async (c) => {
     const deadline = c.env?.[shopCronDeadline] ?? Date.now() + 50_000;
     if (!deps.paymentsShop) return c.json(await replayScheduledShops(db, Math.max(0, deadline - Date.now())));
     return c.json(await replayShop(db, deps.paymentsShop, deps, deadline, undefined, env));
@@ -55,7 +55,7 @@ export function cronRoutes(db: Db, deps: CheckoutDeps, secret: string | undefine
   // Releases the holds of checkouts whose Stripe session ended without a webhook, and ends the sessions of checkouts a payment marked for
   // closure (see src/checkout/sweep.ts). `paid` lists sessions that are paid but have no order yet; `unresolved` counts checkouts whose
   // Stripe state could not be established this run (their holds stay); `closed` counts marked checkouts whose session is now over.
-  app.get("/internal/cron/sweep-checkouts", async (c) => {
+  app.on(["GET", "POST"], "/internal/cron/sweep-checkouts", async (c) => {
     // Agent payments first: a charge whose answer was lost gets its order (or its stock back) before the due pass looks at its checkout.
     const agentPayments = await reconcileAgentPayments(db, deps);
     const deadline = c.env?.[shopCronDeadline];
@@ -85,7 +85,7 @@ export function cronRoutes(db: Db, deps: CheckoutDeps, secret: string | undefine
   });
 
   // Recover standalone tax sales and credits on their original providers.
-  app.get("/internal/cron/sweep-tax", async (c) => {
+  app.on(["GET", "POST"], "/internal/cron/sweep-tax", async (c) => {
     const tax = settlementTax(deps.stripe, deps.tax);
     if (!tax && !deps.taxFor) return c.json({ sales: 0, refunds: 0, edits: 0, failed: 0 });
     const edits = deps.stripe ? await sweepEditTax(db, deps.stripe, deps.paymentsShop) : { recorded: 0, failed: 0 };
@@ -106,12 +106,12 @@ export function cronRoutes(db: Db, deps: CheckoutDeps, secret: string | undefine
       throw error;
     }
   };
-  app.get(RECONCILE_CRON_PATH, async (c) => c.json(await runDailyReconcile(
+  app.on(["GET", "POST"], RECONCILE_CRON_PATH, async (c) => c.json(await runDailyReconcile(
     db, { stripeFor, paymentsShop: deps.paymentsShop, tag: deps.tag }, undefined, { deadline: c.env?.[shopCronDeadline] },
   )));
 
   // Tells the storefront that an item with a publish time has gone live, so it revalidates its caches (src/ops/publish-job.ts). `failed` above 0 is an alert.
-  app.get("/internal/cron/publish-scheduled", async (c) => c.json(await announceScheduledPublishing(db, new Date(), deps.paymentsShop, c.env?.[shopCronDeadline])));
+  app.on(["GET", "POST"], "/internal/cron/publish-scheduled", async (c) => c.json(await announceScheduledPublishing(db, new Date(), deps.paymentsShop, c.env?.[shopCronDeadline])));
 
   return app;
 }

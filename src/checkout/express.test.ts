@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { randomUUIDv7 } from "node:crypto";
 import { after, before, test } from "node:test";
+import { adminRoutes } from "../admin/routes.ts";
+import { createKey } from "../governance/keys.ts";
+import { runtimeFor } from "../governance/runtime.ts";
+import { standaloneGovernance } from "../governance/standalone.ts";
+import { captureAuthorizedOrder, voidAuthorizedOrder } from "../orders/capture.ts";
 import { cartGid, writeCart } from "../cart/cart.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
-import { carts, checkouts, inventoryLevels, landedCostOperations, shops, shopSettingsRows, taxOperations } from "../db/schema.ts";
+import { orders, paymentAccounts, carts, checkouts, inventoryLevels, landedCostOperations, shops, shopSettingsRows, taxOperations } from "../db/schema.ts";
 import { codeHash, issueGiftCard } from "../giftcards/store.ts";
 import { withLandedCostPort } from "../landed-cost/provider.ts";
 import { zonosCart } from "../landed-cost/test-support.ts";
@@ -12,6 +17,12 @@ import { createMarket } from "../markets/admin.ts";
 import { registerMerchantAccount, registerPaymentAccount, registerTaxAccount } from "../payments/accounts.ts";
 import { adyenPrimaryShop } from "../payments/adyen-test-support.ts";
 import { braintreeGateway } from "../payments/braintree-adapter.ts";
+import { Hono } from "hono";
+import { registerPayPalWebhooks } from "../webhooks/paypal.ts";
+import { disputes } from "../db/schema.ts";
+import { FakePayPal, fakePayPalSignature } from "../payments/fake-paypal.ts";
+import { createPayPalGateway } from "../payments/paypal-adapter.ts";
+import { PayPalClient } from "../payments/paypal-client.ts";
 import { FakeBraintree } from "../payments/fake-braintree.ts";
 import { createShopApp } from "../server.ts";
 import { paymentGatewayRegistry } from "../shop/payments.ts";
@@ -23,8 +34,15 @@ import { stripeTaxProvider } from "../tax/port.ts";
 import { StubTaxRegistrations } from "../tax/registrations.ts";
 import { notConfigured } from "../tax/status.ts";
 import { setup } from "./manual-capture-test-support.ts";
-import { fakeDeps, FakeStripe, levelOf, newCart, seedShop, testApp, testDatabase, usedCount } from "./test-support.ts";
+import { fakeDeps, FakeStripe, levelOf, newCart, seedShop, testApp as unboundApp, testDatabase, usedCount } from "./test-support.ts";
 import { eq } from "drizzle-orm";
+
+function testApp(...args: Parameters<typeof unboundApp>) {
+  const app = unboundApp(...args);
+  const orgId = args[1].paymentsShop;
+  if (!orgId) throw new Error("Missing express test shop");
+  return { request: (...input: Parameters<typeof app.request>) => withOrg(orgId, () => app.request(...input)) };
+}
 
 let t: Awaited<ReturnType<typeof testDatabase>>;
 before(async () => { t = await testDatabase("express"); });
@@ -175,7 +193,7 @@ test("Stripe Tax receives the partial wallet address and respects tax-inclusive 
 test("a Stripe Tax account prices previews without recording a checkout tax operation", async () => {
   const { shop, stripe, item } = await fixture();
   const { orgId } = shop;
-  const account = await registerTaxAccount(t.db, orgId, { taxProvider: "stripe_tax", accountRef: "acct_test" });
+  const account = await withOrg(orgId, () => registerTaxAccount(t.db, orgId, { taxProvider: "stripe_tax", accountRef: "acct_test" }));
   await t.db.update(shops).set({ taxProvider: "stripe_tax", taxAccountId: account.id }).where(eq(shops.orgId, orgId));
   stripe.taxAmount = 200;
   const tax = stripeTaxProvider(stripe, notConfigured, new StubTaxRegistrations());
@@ -258,13 +276,118 @@ test("manual Adyen capture disables all express wallets", async ctx => {
   });
 });
 
+for (const operation of ["manual", "automatic", "void"] as const) test(`PayPal ${operation} reuses the frozen express order and confirms once`, async () => {
+  const captureMethod = operation === "void" ? "manual" : operation;
+  const { db } = t;
+  const { orgId } = await seedShop(db);
+  const merchantId = operation === "void" ? "MERCHANT12347" : captureMethod === "manual" ? "MERCHANT12345" : "MERCHANT12346";
+  const [account] = await db.insert(paymentAccounts).values({ orgId, id: randomUUIDv7(), paymentProvider: "paypal",
+    merchantRef: merchantId, authMode: "oauth_partner", live: false, accepting: true, chargesEnabled: true }).returning();
+  const child = await withOrg(orgId, () => registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: merchantId, currency: "CAD" }));
+  await db.update(shops).set({ defaultPaymentProvider: "paypal", defaultPaymentAccountId: account.id, captureMethod }).where(eq(shops.orgId, orgId));
+  const route = { paymentProvider: "paypal" as const, orgId, accountId: account.id, merchantAccountId: child.id, live: false };
+  const fake = new FakePayPal();
+  const clientId = "platform";
+  const gateway = createPayPalGateway(route, new PayPalClient({ clientId, merchantId, bnCode: "BN", clientSecret: "test-only", fetch: fake.fetch }));
+  const deps = fakeDeps(new FakeStripe(), { paymentsShop: orgId, paypalPrimary: true, paypal: { accountId: account.id, clientId, live: false },
+    registry: id => paymentGatewayRegistry(id, [gateway]) });
+  const app = testApp(db, deps);
+  const headers = { origin, "content-type": "application/json" };
+  const config = await (await app.request("/checkout/express/config", { headers })).json();
+  assert.deepEqual(config.wallets, ["paypal"]);
+  assert.equal(config.intent, captureMethod === "manual" ? "authorize" : "capture");
+  const input = { variantId: "12", quantity: 2, shippingAddress: { ...address, address1: "1 Main St" }, wallet: "paypal", email: "buyer@example.com" };
+  const post = (path: string, body: object, from = origin) => app.request(path, { method: "POST", headers: { ...headers, origin: from }, body: JSON.stringify(body) });
+  const quote = await (await post("/checkout/express/quote", input)).json();
+  assert.equal(fake.orders.size, 0);
+  const response = await post("/checkout/express/session", input);
+  assert.equal(response.status, 200);
+  const session = await response.json();
+  assert.deepEqual(session.totals, quote);
+  assert.equal(session.provider, "paypal");
+  const { sessionId, revision } = session;
+  const url = new URL(session.checkoutUrl);
+  const page = await app.request(url.href);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /data-payment-provider="paypal"/);
+  assert.equal(fake.orders.size, 1);
+  assert.equal(fake.orders.get(sessionId)?.intent, config.intent.toUpperCase());
+  const proof = { key: url.searchParams.get("key"), sessionId, revision };
+  const grant = await (await post(url.pathname + "/grant", proof, url.origin)).json();
+  assert.equal(grant.clientId, clientId);
+  assert.equal(grant.intent, config.intent);
+  assert.ok(!("clientSecret" in grant));
+  const confirm = (orderID: string) => post(url.pathname + "/confirm", { ...proof, email: input.email, orderID }, url.origin);
+  assert.equal((await confirm("another-order")).status, 400);
+  fake.approve(sessionId);
+  assert.equal((await confirm(sessionId)).status, 200);
+  assert.ok((await confirm(sessionId)).status >= 400);
+  const [checkout] = await db.select().from(checkouts).where(eq(checkouts.id, session.checkoutId));
+  assert.ok(checkout.providerPaymentId);
+  assert.equal(checkout.status, "completed");
+  const [placed] = await db.select().from(orders).where(eq(orders.checkoutId, checkout.id));
+  await db.update(paymentAccounts).set({ accepting: false, lastDisconnectedAt: new Date() }).where(eq(paymentAccounts.id, account.id));
+  if (operation === "void") {
+    const voided = await withOrg(orgId, () => voidAuthorizedOrder(db, orgId, placed.id, { checkout: deps, requestId: randomUUIDv7(), actor: "owner" }));
+    assert.equal(voided.financialStatus, "voided");
+    assert.equal(fake.captures.size, 0);
+    return;
+  }
+  const paid = captureMethod === "manual" ? await withOrg(orgId, () => captureAuthorizedOrder(db, orgId, placed.id,
+    { checkout: deps, requestId: randomUUIDv7(), actor: "owner" })) : placed;
+  assert.equal(paid.financialStatus, "paid");
+  assert.ok(paid.providerChargeId && fake.captures.has(paid.providerChargeId));
+  const hooks = new Hono();
+  registerPayPalWebhooks(hooks, db, {
+    ARCHWAY_PAYPAL_PARTNER_ENABLED: "1", PAYPAL_PARTNER_REDIRECT_URI: "https://admin.example.org/settings/payments",
+    PAYPAL_PARTNER_BN_CODE: "BN", PAYPAL_PARTNER_TEST_CLIENT_ID: "platform",
+    PAYPAL_PARTNER_TEST_CLIENT_SECRET: "test-only", PAYPAL_PARTNER_MERCHANT_ID_TEST: "partner",
+    PAYPAL_PARTNER_WEBHOOK_ID_TEST: "hook",
+  }, fake.fetch);
+  async function deliver(type: string, resource: object) {
+    const id = randomUUIDv7(), time = new Date().toISOString();
+    const body = JSON.stringify({ event_type: type, id, create_time: time, resource: { ...resource, payee: { merchant_id: merchantId } } });
+    const headers = { "paypal-transmission-id": id, "paypal-transmission-time": time,
+      "paypal-transmission-sig": fakePayPalSignature(id, time, "hook", body), "paypal-auth-algo": "SHA256withRSA",
+      "paypal-cert-url": "https://api.sandbox.paypal.com/v1/notifications/certs/CERT" };
+    const send = (payload: string) => hooks.request("/webhooks/paypal/partner", { method: "POST", headers, body: payload });
+    assert.equal((await send(body + " ")).status, 401);
+    const response = await send(body);
+    assert.equal(response.status, 200, type);
+    assert.deepEqual(await (await send(body)).json(), { receipt: "duplicate" });
+  }
+  const capture = fake.captures.get(paid.providerChargeId)!;
+  await deliver("PAYMENT.CAPTURE.COMPLETED", capture);
+  const dispute = { dispute_id: "D-" + operation, dispute_amount: capture.amount,
+    disputed_transactions: [{ seller_transaction_id: paid.providerChargeId }] };
+  await deliver("CUSTOMER.DISPUTE.CREATED", dispute);
+  await deliver("CUSTOMER.DISPUTE.UPDATED", { ...dispute, seller_response_due_date: new Date().toISOString() });
+  await deliver("CUSTOMER.DISPUTE.RESOLVED", { ...dispute, dispute_outcome: { outcome_code: "RESOLVED_SELLER_FAVOUR" } });
+  const cases = await db.select().from(disputes).where(eq(disputes.orderId, placed.id));
+  assert.deepEqual(cases.map(row => row.outcome), ["won"]);
+  const owner = await createKey(db, { orgId, kind: "person", role: "owner", display: "Owner" });
+  const runtime = runtimeFor(db, standaloneGovernance(db), { checkout: deps });
+  const admin = adminRoutes(db, { runtime });
+  const key = randomUUIDv7();
+  for (let i = 0; i < 2; i++) {
+    const refund = await admin.request(`/admin/v1/orgs/${orgId}/orders/${placed.id}/refunds`, {
+      method: "POST", headers: { authorization: "Bearer " + owner.key, "content-type": "application/json", "idempotency-key": key },
+      body: JSON.stringify({ amountMinor: 100, reason: "Goodwill" }),
+    });
+    assert.equal(refund.status, 201, await refund.text());
+  }
+  assert.equal(fake.refunds.size, 1);
+  await deliver("PAYMENT.CAPTURE.REFUNDED", [...fake.refunds.values()][0]);
+  assert.equal((await db.select().from(orders).where(eq(orders.id, placed.id)))[0].refundedMinor, 100n);
+});
+
 test("Braintree returns its client token and limits Venmo to US dollars", async () => {
   const { db } = t;
   const shop = await seedShop(db);
   const { orgId } = shop;
   const credentials = { merchantId: "fake_merchant", merchantAccountId: "fake_cad", privateKey: "fake_private", publicKey: "fake_public", environment: "sandbox" as const };
-  const account = await registerPaymentAccount(db, orgId, { paymentProvider: "braintree", merchantRef: credentials.merchantId, live: false, accepting: true });
-  const child = await registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: credentials.merchantAccountId, currency: "CAD" });
+  const account = await withOrg(orgId, () => registerPaymentAccount(db, orgId, { paymentProvider: "braintree", merchantRef: credentials.merchantId, live: false, accepting: true }));
+  const child = await withOrg(orgId, () => registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: credentials.merchantAccountId, currency: "CAD" }));
   await db.update(shops).set({ defaultPaymentProvider: "braintree", defaultPaymentAccountId: account.id }).where(eq(shops.orgId, orgId));
   const route = { paymentProvider: "braintree" as const, orgId, accountId: account.id, merchantAccountId: child.id, live: false };
   const gateway = braintreeGateway(db, route, credentials, { gateway: new FakeBraintree(credentials.merchantAccountId, "CAD") });
@@ -285,8 +408,26 @@ test("Braintree returns its client token and limits Venmo to US dollars", async 
   assert.equal((await app.request(session.checkoutUrl)).status, 200);
 });
 
+test("tips are outside Stripe Tax on discounted express quotes and sessions", async () => {
+  const { shop, post, item, stripe } = await fixture();
+  await post("quote", { ...item, tip: { minor: 1 } }, 400);
+  await t.db.insert(shopSettingsRows).values({ orgId: shop.orgId, settings: { "checkout.tippingEnabled": "true" } });
+  await t.db.update(shops).set({ taxMode: "stripe_tax" }).where(eq(shops.orgId, shop.orgId));
+  stripe.taxAmount = 200;
+  const input = { ...item, discountCode: "FIVEOFF", totalMinor: 1, taxMinor: 0 };
+  const plain = await post("quote", input);
+  const tipped = { ...input, tip: { bps: 1000 } };
+  const quote = await post("quote", tipped);
+  assert.equal(quote.taxMinor, "200");
+  assert.equal(quote.taxMinor, plain.taxMinor);
+  assert.equal(quote.tipMinor, "150");
+  assert.equal(quote.totalMinor, "2350");
+  assert.deepEqual((await post("session", tipped)).totals, quote);
+});
+
 test("a gift card is quoted without a hold and applied once to the real checkout", async () => {
   const { shop, post } = await fixture();
+  await t.db.insert(shopSettingsRows).values({ orgId: shop.orgId, settings: { "checkout.tippingEnabled": "true" } });
   const code = "EXPRCARD00000001";
   await withTx(t.db, tx => issueGiftCard(tx, shop.orgId, {
     initialMinor: 1000, currency: "CAD", codeSha256: codeHash(code), lastCharacters: code.slice(-4), expiresAt: null, note: null,
@@ -299,9 +440,14 @@ test("a gift card is quoted without a hold and applied once to the real checkout
   const quote = await post("quote", input);
   assert.equal(quote.totalMinor, "1500");
   assert.equal(quote.giftCardMinor, "1000");
-  assert.deepEqual((await post("session", input)).totals, quote);
+  const tipped = { ...input, tip: { minor: "123" } };
+  const priced = await post("quote", tipped);
+  assert.equal(priced.totalMinor, "1623");
+  assert.equal(priced.tipMinor, "123");
+  assert.deepEqual((await post("session", tipped)).totals, priced);
   const [row] = await t.db.select().from(checkouts).where(eq(checkouts.orgId, shop.orgId));
   assert.equal(row.giftCardMinor, 1000n);
+  assert.equal(row.totalMinor, 2623n);
 });
 
 test("Zonos prices a redacted wallet address before freezing the full DDP destination", async () => {
@@ -382,7 +528,7 @@ for (const Fake of [FakeAvalara, FakeAnrok]) {
       ? avalaraTaxProvider({ ...fake.credentials, environment: "sandbox" }, { baseUrl, env: {} })
       : anrokTaxProvider({ ...fake.credentials, environment: "sandbox" }, { baseUrl, env: {} });
     const { orgId, A } = await seedShop(t.db);
-    const account = await registerTaxAccount(t.db, orgId, { taxProvider: tax.id, accountRef: tax.accountRef! });
+    const account = await withOrg(orgId, () => registerTaxAccount(t.db, orgId, { taxProvider: tax.id, accountRef: tax.accountRef! }));
     await t.db.update(shops).set({ taxProvider: tax.id, taxAccountId: account.id }).where(eq(shops.orgId, orgId));
     const app = testApp(t.db, fakeDeps(new FakeStripe(), { tax, paymentsShop: orgId }));
     const headers = { origin, "content-type": "application/json" };

@@ -51,7 +51,7 @@ const CHECKOUT_STATUS: Record<RefusalReason, ApiErrorStatus> = {
   payment_provider: 502,
   payments_unavailable: 503,
   login_required: 403,
-  shipping_option_changed: 409, landed_cost_unavailable: 409,
+  invalid_tip: 400, shipping_option_changed: 409, landed_cost_unavailable: 409,
 };
 
 const FULFILLMENT_STATUS: Record<FulfillmentPortError["code"], ApiErrorStatus> = {

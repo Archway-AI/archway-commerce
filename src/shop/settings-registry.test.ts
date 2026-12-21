@@ -22,6 +22,14 @@ describe("every setting is tagged", () => {
     for (const name of ALL) assert.ok(pageOf(SETTING_PAGE[name]), `${name} names page ${SETTING_PAGE[name]}`);
   });
 
+  test("checkout owns tipping and the express settings describe the Adyen checkout surface", () => {
+    for (const key of ["tippingEnabled", "tippingPresets", "tippingCustomEnabled", "tippingMaxBps", "tippingLabel"]) {
+      assert.ok(settingsOfPage("checkout").some(name => name === "checkout." + key));
+    }
+    const section = PAGES.find(page => page.id === "payment-provider")?.sections?.find(s => s.fields.some(f => f.name === "checkout.expressWallets"));
+    assert.match(section?.description ?? "", /storefront express APIs.*Adyen.*\/checkout/);
+  });
+
   test("a platform page's cards hold exactly its settings, once each, and a secret is always a write-only field", () => {
     for (const page of PAGES) {
       const shown = (page.sections ?? []).flatMap((s) => s.fields);
@@ -167,16 +175,16 @@ describe("what the reads show", () => {
 
   test("payment routing and every gateway field are platform settings, and Settings > Payments shows none of their values", async () => {
     assert.equal(SETTING_PAGE["payments.captureMethod"], "payments");
-    const provider = ALL.filter((n) => n !== "payments.captureMethod" && /^(payments|tax|braintree|adyen|nmi|authorizenet)\./.test(n));
-    assert.equal(provider.length, 27);
+    const provider = ALL.filter((n) => n !== "payments.captureMethod" && /^(payments|tax|braintree|adyen|nmi|authorizenet|paypal)\./.test(n));
+    assert.equal(provider.length, 32);
     assert.ok(provider.includes("braintree.threeDSecure"));
     for (const name of provider) assert.deepEqual([SETTING_PAGE[name], groupOf(name)], ["payment-provider", "platform"], name);
     const payments = await shop.get("/payments");
-    assert.match(payments, /"name":"Authorize\.Net"/);
-    for (const name of ["braintree.merchantId", "braintree.merchantAccountId", "braintree.publicKey", "braintree.fastlaneDomains", "braintree.venmoProfileId", "adyen.merchantAccount", "adyen.clientKey", "adyen.livePrefix"] as const) {
+    assert.match(payments, /"name":"Direct PayPal"/);
+    for (const name of ["paypal.clientId", "paypal.merchantId", "paypal.webhookId", "braintree.merchantId", "braintree.merchantAccountId", "braintree.publicKey", "braintree.fastlaneDomains", "braintree.venmoProfileId", "adyen.merchantAccount", "adyen.clientKey", "adyen.livePrefix"] as const) {
       assert.ok(!payments.includes(mark(name)), `${name} leaks into /payments`);
     }
-    for (const name of ["braintree.privateKey", "adyen.apiKey", "adyen.hmacKey", "nmi.securityKey", "nmi.webhookSigningKey", "authorizenet.transactionKey", "authorizenet.signatureKey"]) assert.ok(!payments.includes(tails.get(name)!), name);
+    for (const name of ["paypal.clientSecret", "braintree.privateKey", "adyen.apiKey", "adyen.hmacKey", "nmi.securityKey", "nmi.webhookSigningKey", "authorizenet.transactionKey", "authorizenet.signatureKey"]) assert.ok(!payments.includes(tails.get(name)!), name);
   });
 
   test("no read shows a secret: every page's reads, the index and the raw settings API", async () => {

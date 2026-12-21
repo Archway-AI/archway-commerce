@@ -67,20 +67,22 @@ async function Taxes({ session }: { session: SessionData }) {
             description={stripe?.configured ? "Regions appear here once you register to collect tax in them with Stripe Tax." : "Set up Stripe Tax to see the regions where you collect tax."} />
         ) : (
           <div className="overflow-hidden rounded-[var(--radius-md)] border border-line">
-            <table className="w-full border-collapse text-left text-sm">
-              <thead><tr className="bg-hover text-xs text-muted"><th scope="col" className="px-3 py-2 font-medium">Region</th><th scope="col" className="px-3 py-2 text-right font-medium">Collecting</th></tr></thead>
-              <tbody className="divide-y divide-line">
-                {regions.map((r) => {
-                  const status = REGISTRATION_STATUS[r.status] ?? { label: r.status, tone: "neutral" as const };
-                  return (
-                    <tr key={r.id}>
-                      <td className="px-3 py-2 text-fg">{[r.state, countries.of(r.country) ?? r.country].filter(Boolean).join(", ")}</td>
-                      <td className="px-3 py-2 text-right"><StatusBadge label={status.label} tone={status.tone} /></td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+              <table className="w-full border-collapse text-left text-sm">
+                <thead><tr className="bg-hover text-xs text-muted"><th scope="col" className="px-3 py-2 font-medium">Region</th><th scope="col" className="px-3 py-2 text-right font-medium">Collecting</th></tr></thead>
+                <tbody className="divide-y divide-line">
+                  {regions.map((r) => {
+                    const status = REGISTRATION_STATUS[r.status] ?? { label: r.status, tone: "neutral" as const };
+                    return (
+                      <tr key={r.id}>
+                        <td className="px-3 py-2 text-fg">{[r.state, countries.of(r.country) ?? r.country].filter(Boolean).join(", ")}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right"><StatusBadge label={status.label} tone={status.tone} /></td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
         {stripe?.configured && stripe.registrationsTruncated ? <p className="text-xs text-muted">Showing the first {regions.length} regions.</p> : null}

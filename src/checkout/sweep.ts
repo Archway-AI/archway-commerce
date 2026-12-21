@@ -210,7 +210,7 @@ export async function sweepExpiredCheckouts(db: Db, opts: SweepOptions = {}): Pr
       // Keep the cursor's full Postgres timestamp precision, including ties within one JavaScript millisecond.
       const pastCursor = after && sql`(${eligibleAt}, ${checkouts.id}, ${checkouts.orgId}) > (${after.eligibleAt}::timestamptz, ${after.id}::uuid, ${after.orgId}::uuid)`;
       const page: Row[] = await readPage(until, (tx) => tx.select({
-        providerSessionId: sql<string | null>`case when ${checkouts.paymentProvider} in ('braintree','adyen','nmi','authorizenet') then ${checkouts.providerSessionId} end`,
+        providerSessionId: sql<string | null>`case when ${checkouts.paymentProvider} in ('braintree','adyen','nmi','authorizenet','paypal') then ${checkouts.providerSessionId} end`,
         orgId: checkouts.orgId, id: checkouts.id, stripeSessionId: checkouts.stripeSessionId, eligibleAt: sql<string>`${eligibleAt}::text`,
       }).from(checkouts).where(and(eq(checkouts.status, "open"), eligible, dueNow, pastCursor, onlyShop))
         .orderBy(eligibleAt, checkouts.id, checkouts.orgId).limit(batch));

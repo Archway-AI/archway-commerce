@@ -4,12 +4,12 @@ import { SummaryList } from "../../../../../components/settings-patterns.tsx";
 import { NoticeBanner, Pill, Row, SectionCard, secondaryButton } from "../../../../../components/settings-screen.tsx";
 import { useSettingsWrite } from "../../../../../components/use-settings-write.ts";
 
-const payments = ["stripe", "braintree", "adyen", "nmi", "authorizenet"] as const;
+const payments = ["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal"] as const;
 const taxes = ["avalara", "anrok"] as const;
 const fraud = ["signifyd", "nofraud"] as const;
 const names = {
   zonos: "Zonos DDP", signifyd: "Signifyd v3", nofraud: "NoFraud",
-  stripe: "Stripe", braintree: "Braintree", adyen: "Adyen", nmi: "NMI", authorizenet: "Authorize.Net",
+  paypal: "Direct PayPal", stripe: "Stripe", braintree: "Braintree", adyen: "Adyen", nmi: "NMI", authorizenet: "Authorize.Net",
   avalara: "Avalara", anrok: "Anrok", stripe_tax: "Stripe Tax", none: "None", built_in_rates: "Built-in rates", taxjar: "TaxJar",
 };
 

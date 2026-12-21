@@ -80,14 +80,19 @@ describe("cron coverage", () => {
     });
     after(async () => { if (before_ === undefined) delete process.env.CRON_SECRET; else process.env.CRON_SECRET = before_; await t.drop(); });
 
-    test("each scheduled route exists and wants the cron secret", async () => {
-      for (const path of expected) {
-        const res = await app.request(path, { method: "GET" });
-        assert.equal(res.status, 401, `${path}: ${QUEUES[path as keyof typeof QUEUES]}`);
-        const wrong = await app.request(path, { method: "GET", headers: { authorization: "Bearer not-the-secret" } });
-        assert.equal(wrong.status, 401, path);
-      }
-    });
+    // Vercel Cron and preview-cron.sh send GET. scripts/docker-cron.ts sends POST.
+    for (const method of ["GET", "POST"]) {
+      test(`each scheduled route answers ${method} and wants the cron secret`, async () => {
+        for (const path of expected) {
+          const res = await app.request(path, { method });
+          assert.equal(res.status, 401, `${path}: ${QUEUES[path as keyof typeof QUEUES]}`);
+          const wrong = await app.request(path, { method, headers: { authorization: "Bearer not-the-secret" } });
+          assert.equal(wrong.status, 401, path);
+          const right = await app.request(path, { method, headers: { authorization: `Bearer ${SECRET}` } });
+          assert.ok(![401, 404, 405].includes(right.status), `${method} ${path} answered ${right.status}`);
+        }
+      });
+    }
 
     test("the dispatcher route runs with the secret, and reports no platform configured", async () => {
       const res = await app.request("/internal/serverevents/dispatch", { method: "POST", headers: { authorization: `Bearer ${SECRET}` } });

@@ -9,6 +9,7 @@
 //   recorded  a developer may declare it and a merchant may grant it; it appears in `accessScopes`; nothing in Archway reads it yet
 //             (the resource has no Admin GraphQL surface in the subset, or Archway has no such feature)
 // Shopify's "approval required" labels are not enforced: the owner's consent on the install screen is the only approval Archway has.
+import type { ActionName } from "../governance/actions.ts";
 import type { Role } from "../governance/port.ts";
 
 export type ScopeKind = "admin" | "storefront" | "customer";
@@ -223,7 +224,7 @@ const TOPIC_NEEDS: Record<string, readonly string[] | null> = {
   orders: ["read_orders"], refunds: ["read_orders"], fulfillments: ["read_orders", "read_assigned_fulfillment_orders", "read_merchant_managed_fulfillment_orders", "read_third_party_fulfillment_orders"],
   checkouts: ["read_orders"],
   draft_orders: ["read_draft_orders"], gift_cards: ["read_gift_cards"], returns: ["read_returns"], discounts: ["read_discounts"],
-  marketing: ["read_customers"], customers: ["read_customers"], customer_addresses: ["read_customers"],
+  customer_segments: ["read_customers"], marketing: ["read_customers"], customers: ["read_customers"], customer_addresses: ["read_customers"],
   inventory_levels: ["read_inventory"], inventory_transfers: ["read_inventory_transfers"],
   shipping_zones: ["read_shipping"], shipping_rates: ["read_shipping"],
   // MQ6's topics (lanes MKT, IMP, CMS, ORD). An exchange rate belongs to the markets that use it; an import's progress is open to an app that may read
@@ -254,8 +255,11 @@ const CONTENT = ["write_content", "write_online_store_pages"];
 export const FULFILLMENT_ORDER_WRITE_SCOPES = [
   "write_assigned_fulfillment_orders", "write_merchant_managed_fulfillment_orders", "write_third_party_fulfillment_orders",
 ] as const;
-const AREA_NEEDS: Readonly<Record<string, readonly string[] | null>> = {
-  product: PRODUCTS, variant: PRODUCTS, product_media: PRODUCTS, product_options: PRODUCTS, collection: PRODUCTS, bundle: PRODUCTS, price: PRODUCTS,
+type ActionArea = ActionName extends `cm.${infer Area}.${string}` ? Area : never;
+export type AreaNeeds = Readonly<Record<Exclude<ActionArea, "tags" | "app">, readonly string[] | null>>;
+const AREA_NEEDS: AreaNeeds = {
+  product: PRODUCTS, // Includes bulk edits of products and their variants.
+  variant: PRODUCTS, product_media: PRODUCTS, product_options: PRODUCTS, collection: PRODUCTS, bundle: PRODUCTS, price: PRODUCTS,
   scheduled_price: PRODUCTS, selling_plan_group: ["write_purchase_options"],
   inventory: ["write_inventory"], location: ["write_locations"],
   order: ["write_orders"], payment: ["write_orders"], checkout: ["write_orders"], draft_order: ["write_draft_orders"], order_edit: ["write_order_edits"],
@@ -263,11 +267,13 @@ const AREA_NEEDS: Readonly<Record<string, readonly string[] | null>> = {
   return: ["write_returns"],
   // An app changes only the contracts and drafts it owns (src/subscriptions/ownership.ts): checked before submission and again as each action runs.
   subscription: ["write_own_subscription_contracts"],
-  customer: ["write_customers"], customers: ["write_customers"],
+  customer_segment: ["write_customers"], customer: ["write_customers"], customers: ["write_customers"],
   discount: ["write_discounts"], giftcard: null, gift_card: ["write_gift_cards"], shipping_zone: ["write_shipping"], shipping_rate: ["write_shipping"],
   shipping_profile: ["write_shipping"], package: ["write_shipping"],
   // A shipping label spends postage on the merchant's own label provider account: a person's or the shop's agent's, never an app's.
   shipping_label: null,
+  // Archway Shipping's managed account: an owner's, never an app's.
+  shipping: null,
   market: ["write_markets"], exchange_rate: ["write_markets"],
   article: CONTENT, blog: CONTENT, page: CONTENT, content: CONTENT, landing_page: ["write_online_store_pages"],
   menu: ["write_online_store_navigation"], redirect: ["write_online_store_navigation"],
@@ -367,7 +373,7 @@ export function actionNeeds(action: string, params: Record<string, unknown> = {}
     return typeof body.resource === "string" ? (TAGS_NEEDS[body.resource] ?? null) : null;
   }
   const area = action.split(".")[1] ?? "";
-  return area in AREA_NEEDS ? AREA_NEEDS[area]! : null;
+  return Object.hasOwn(AREA_NEEDS, area) ? AREA_NEEDS[area as keyof AreaNeeds] : null;
 }
 /** Every area the table names, for the test that each governed action has a deliberate answer. */
 export const ACTION_AREAS: ReadonlySet<string> = new Set([...Object.keys(AREA_NEEDS), "tags", "app"]);

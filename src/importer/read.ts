@@ -7,6 +7,7 @@ import {
   inventoryLevels, locations, media, metafields, productOptions, productOptionValues, products, shops, variantOptionValues, variants,
 } from "../db/schema.ts";
 import { fractionDigits } from "../format.ts";
+import { stillOf } from "../catalog/media-view.ts";
 import type { CsvRow } from "./csv.ts";
 
 export const decimalOf = (minor: bigint | string | null, currency: string): string => {
@@ -44,7 +45,7 @@ async function loadProducts(db: Queryable, orgId: string, where: SQL | undefined
   const optionsByVariant = Map.groupBy(opts, (o) => o.variantId);
   const mediaByProduct = Map.groupBy(ms, (m) => m.productId);
   const metafieldsByProduct = Map.groupBy(mf, (m) => m.ownerId);
-  const urlByMedia = new Map(ms.map((m) => [m.id, m.url]));
+  const stillByMedia = new Map(ms.map((m) => [m.id, stillOf(m)?.url ?? null]));
   const stockByVariant = new Map(stock.map((s) => [s.variantId, s.onHand]));
   const defaultStockByVariant = new Map(stockAtDefault.map((s) => [s.variantId, s.onHand]));
   return rows.map((p) => ({
@@ -53,7 +54,7 @@ async function loadProducts(db: Queryable, orgId: string, where: SQL | undefined
       row: v,
       options: (optionsByVariant.get(v.id) ?? []).filter((o) => o.optionProductId === v.productId).map((o) => ({ name: o.name, value: o.value })),
       stock: stockByVariant.get(v.id), onHandAtDefault: defaultStockByVariant.get(v.id) ?? 0,
-      image: v.mediaId ? urlByMedia.get(v.mediaId) ?? null : null,
+      image: v.mediaId ? stillByMedia.get(v.mediaId) ?? null : null,
     })),
     media: mediaByProduct.get(p.id) ?? [], metafields: metafieldsByProduct.get(p.id) ?? [],
   }));
@@ -72,7 +73,7 @@ export async function readProductView(db: Queryable, orgId: string, handle: stri
       barcode: v.row.barcode, taxable: v.row.taxable, requiresShipping: v.row.requiresShipping, weightGrams: v.row.weightGrams, inventoryPolicy: v.row.inventoryPolicy,
       inventoryTracked: v.row.inventoryTracked, onHand: v.stock ?? 0, onHandAtDefault: v.onHandAtDefault, image: v.image,
     })),
-    media: x.media.map((m) => ({ url: m.url, alt: m.alt, position: m.position })),
+    media: x.media.map((m) => ({ url: m.url, alt: m.alt, position: m.position, kind: m.kind, mimeType: m.mimeType, previewUrl: m.previewUrl })),
     metafields: x.metafields.map((m) => ({ namespace: m.namespace, key: m.key, type: m.type, value: m.value })),
   };
 }
@@ -101,9 +102,11 @@ async function* productRows(db: Db, orgId: string, where: SQL | undefined, field
     if (!page.length) return;
     for (const x of page) {
       const p = x.product;
-      const n = Math.max(1, x.variants.length, x.media.length);
+      // The CSV has columns for images only.
+      const images = x.media.filter((m) => m.kind === "image");
+      const n = Math.max(1, x.variants.length, images.length);
       for (let i = 0; i < n; i++) {
-        const v = x.variants[i], m = x.media[i], first = i === 0;
+        const v = x.variants[i], m = images[i], first = i === 0;
         const o = (k: number) => v?.options[k];
         yield [
           p.handle, first ? p.title : "", first ? p.descriptionHtml : "", first ? p.vendor : "", first && p.categoryId ? `gid://shopify/TaxonomyCategory/${p.categoryId}` : "", first ? p.productType : "", first ? p.tags.join(", ") : "", first ? p.status === "active" : "",

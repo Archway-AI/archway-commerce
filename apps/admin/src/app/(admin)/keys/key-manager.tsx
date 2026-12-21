@@ -189,46 +189,48 @@ export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecor
                 {TABS.map((t) => <TabsTrigger key={t.id} value={t.id}>{t.label}</TabsTrigger>)}
               </TabsList>
             </Tabs>
-            <table className="w-full table-fixed border-collapse text-left text-sm sm:table-auto" data-testid="keys-table">
-              <thead>
-                <tr className="border-b border-line text-xs text-muted">
-                  <th scope="col" className="pb-2 pr-3 font-medium">User</th>
-                  <th scope="col" className="pb-2 pr-3 font-medium">Status</th>
-                  <th scope="col" className="pb-2 pr-3 font-medium">Role</th>
-                  <th scope="col" className="w-10 pb-2"><span className="sr-only">Actions</span></th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {shown.map((k) => {
-                  const actsFor = k.kind === "agent" ? nameOf(k.onBehalfOf) : undefined;
-                  const canRevoke = k.status === "active" && k.principalId !== currentPrincipalId;
-                  return (
-                    <tr key={k.id} data-testid="key-row">
-                      <td className="min-w-0 break-words py-2.5 pr-3 font-medium text-fg">
-                        {k.display}
-                        {actsFor ? <span className="block text-xs font-normal text-muted">Acts for {actsFor}</span> : null}
-                      </td>
-                      <td className="py-2.5 pr-3"><StatusBadge label={STATUS_LABEL[k.status]} tone={k.status === "active" ? "success" : "neutral"} /></td>
-                      <td className="py-2.5 pr-3 text-muted">{roleLabel(k.role)}</td>
-                      <td className="py-2.5 text-right">
-                        {canRevoke ? (
-                          <DropdownMenu>
-                            <DropdownMenuTrigger asChild>
-                              <button type="button" disabled={busy !== null} aria-label={`More actions for ${k.display}`} className="inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-50">
-                                <MoreHorizontal className="size-4" aria-hidden />
-                              </button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent>
-                              <DropdownMenuItem destructive data-archway-action="cm.key.revoke" onSelect={() => setRevoking(k)}>Revoke</DropdownMenuItem>
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        ) : null}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+              <table className="w-full table-fixed border-collapse text-left text-sm sm:table-auto" data-testid="keys-table">
+                <thead>
+                  <tr className="border-b border-line text-xs text-muted">
+                    <th scope="col" className="pb-2 pr-3 font-medium">User</th>
+                    <th scope="col" className="pb-2 pr-3 font-medium">Status</th>
+                    <th scope="col" className="pb-2 pr-3 font-medium">Role</th>
+                    <th scope="col" className="w-10 pb-2"><span className="sr-only">Actions</span></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {shown.map((k) => {
+                    const actsFor = k.kind === "agent" ? nameOf(k.onBehalfOf) : undefined;
+                    const canRevoke = k.status === "active" && k.principalId !== currentPrincipalId;
+                    return (
+                      <tr key={k.id} data-testid="key-row">
+                        <td className="min-w-0 break-words py-2.5 pr-3 font-medium text-fg">
+                          {k.display}
+                          {actsFor ? <span className="block text-xs font-normal text-muted">Acts for {actsFor}</span> : null}
+                        </td>
+                        <td className="whitespace-nowrap py-2.5 pr-3"><StatusBadge label={STATUS_LABEL[k.status]} tone={k.status === "active" ? "success" : "neutral"} /></td>
+                        <td className="py-2.5 pr-3 text-muted">{roleLabel(k.role)}</td>
+                        <td className="py-2.5 text-right">
+                          {canRevoke ? (
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
+                                <button type="button" disabled={busy !== null} aria-label={`More actions for ${k.display}`} className="inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-50">
+                                  <MoreHorizontal className="size-4" aria-hidden />
+                                </button>
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent>
+                                <DropdownMenuItem destructive data-archway-action="cm.key.revoke" onSelect={() => setRevoking(k)}>Revoke</DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          ) : null}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
             {shown.length === 0 && <p className="py-4 text-center text-sm text-muted">{tab === "agents" ? "No agent keys yet." : "No users to show."}</p>}
           </>
         )}

@@ -79,7 +79,7 @@ export function withReadOnlyOrgTx<T>(db: Db, orgId: string, run: () => T | Promi
   return readOnlyScope((db as Db & { $client?: unknown }).$client, orgId, transactionTimeouts(), run);
 }
 
-function transactionTimeouts() {
+export function transactionTimeouts() {
   return {
     statement_timeout: envMs("DATABASE_STATEMENT_TIMEOUT_MS", 15_000),
     lock_timeout: lockTimeoutMs(),

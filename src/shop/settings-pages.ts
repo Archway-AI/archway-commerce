@@ -80,6 +80,7 @@ const STATUS: Partial<Record<string, (db: Db, orgId: string, s: ShopSettings, en
         stripe: urlOf(base, "/webhooks/stripe/" + orgId),
         braintree: urlOf(base, "/webhooks/payments/braintree/" + orgId),
         nmi: urlOf(base, "/webhooks/payments/nmi/" + orgId),
+        paypal: urlOf(base, "/webhooks/paypal/" + orgId),
         authorizenet: urlOf(base, "/webhooks/payments/authorizenet/" + orgId),
         adyen: urlOf(base, "/webhooks/payments/adyen/" + orgId),
       },

@@ -9,7 +9,7 @@ import { CopyButton } from "../../../../../components/shown-once.tsx";
 import { Field, SaveNotice, SelectInput, TextInput, saveSettings, useSettingsForm } from "../../../../../components/settings-kit.tsx";
 import { SectionCard, primaryButton, secondaryButton } from "../../../../../components/settings-screen.tsx";
 import {
-  SECRETS, SHIPPING_METHOD_MAX, TRACKING_LABELS, TRACKING_PROVIDERS, formFrom, insecureOrigin, providerSettingsPatch, validateProviderForm, webhookEndpoint,
+  SECRETS, SHIPPING_METHOD_MAX, TRACKING_LABELS, formFrom, insecureOrigin, providerSettingsPatch, trackingOptions, validateProviderForm, webhookEndpoint,
   type ProviderForm, type ProvidersView, type WebhookProvider,
 } from "./providers-model.ts";
 import { SecretField } from "./providers-secret-field.tsx";
@@ -58,8 +58,6 @@ function Provider({ title, description, children }: { title: string; description
   );
 }
 
-const TRACKING_OPTIONS = TRACKING_PROVIDERS.map((value) => ({ value, label: TRACKING_LABELS[value] }));
-
 export function ProvidersCard({ view, canWrite }: { view: ProvidersView; canWrite: boolean }) {
   const form = useSettingsForm<ProviderForm>(formFrom(view), async (current, changed) => {
     const fields = validateProviderForm(current);
@@ -85,9 +83,12 @@ export function ProvidersCard({ view, canWrite }: { view: ProvidersView; canWrit
       <Provider title="Carrier tracking" description="Shipment tracking updates from ShipEngine or EasyPost, polled with your API key and pushed to the webhook URL.">
         <Field id="provider-tracking" label="Tracking provider" error={form.fieldErrors["shipping.trackingProvider"]}>
           {canWrite
-            ? <SelectInput id="provider-tracking" value={tracking} options={TRACKING_OPTIONS} onChange={(v) => form.set("shipping.trackingProvider", v)} />
+            ? <SelectInput id="provider-tracking" value={tracking} options={trackingOptions(view.trackingProvider)} onChange={(v) => form.set("shipping.trackingProvider", v)} />
             : <p id="provider-tracking" className="text-sm text-fg">{TRACKING_LABELS[view.trackingProvider]}</p>}
         </Field>
+        {tracking === "archway_shipping" && (
+          <p className="text-xs text-muted">Archway Shipping reports tracking for you, with no credentials to add. Manage it in <Link href="/settings/shipping" className="underline underline-offset-4">Shipping and delivery</Link>.</p>
+        )}
         {tracking === "shipengine" && (
           <>
             <Secrets view={view} provider="shipengine" canWrite={canWrite} />

@@ -132,6 +132,8 @@ export const DEFAULT_RULES: Rules = {
   "cm.package.update": { level: 2 },
   "cm.package.delete": { level: 2 },
   // A label spends the merchant's postage: a person approves a staff or agent purchase, as a gift card issue or a return approval. A void gives it back.
+  "cm.shipping.managed_enable": { level: 1 },
+  "cm.shipping.managed_disable": { level: 1 },
   "cm.shipping_label.buy": { level: 1 },
   "cm.shipping_label.void": { level: 2 },
   "cm.shipping_rate.create": { level: 1 },
@@ -228,11 +230,15 @@ export const DEFAULT_RULES: Rules = {
   "cm.email.send_test": { level: 2 },
   "cm.finance.dispute_evidence.submit": { level: 1 },
   "cm.media.test_connection": { level: 2 },
+  "cm.payments.paypal_connect.complete": { level: 1 },
   "cm.payments.stripe_connect.complete": { level: 1 },
+  "cm.payments.paypal_connect.disconnect": { level: 1 },
   "cm.payments.stripe_connect.disconnect": { level: 1 },
+  "cm.payments.paypal_connect.start": { level: 1 },
   "cm.payments.stripe_connect.start": { level: 1 },
   "cm.payments.create_routing_rule": { level: 1 },
   "cm.payments.retire_routing_rule": { level: 1 },
+  "cm.payments.paypal_connect.verify": { level: 1 },
   "cm.payments.stripe_connect.verify": { level: 1 },
   "cm.payments.test_connection": { level: 2 },
   "cm.webhook.retry_delivery": { level: 2 },
@@ -256,6 +262,9 @@ export const DEFAULT_RULES: Rules = {
   "cm.subscription.atomic_create": { level: 2 },
   "cm.subscription.assign_app": { level: 2 },
   // Importer: customers and media are catalog-grade writes; historical orders put money records into the books, so a person approves them.
+  "cm.customer_segment.create": { level: 2 },
+  "cm.customer_segment.update": { level: 2 },
+  "cm.customer_segment.delete": { level: 2 },
   "cm.customer.create": { level: 2 },
   "cm.customer.update": { level: 2 },
   // Customer depth: an address is contact data kept for the customer, a catalog-grade write (level 2).
@@ -325,10 +334,13 @@ export const DEFAULT_RULES: Rules = {
   "cm.session.console_exchange": { level: 2 },
   "cm.key.mint": { level: 1 },
   "cm.key.revoke": { level: 1 },
+  // Setting what a staff key reaches is level 1 and only an owner may ask (key-admin.ts).
+  "cm.key.access_set": { level: 1 },
   "cm.staff_preference.set": { level: 2 },
   "cm.staff_preference.delete": { level: 2 },
   // Bulk tags/status, product options/variants sync, and store timezone/name settings.
   "cm.tags.bulk_update": { level: 2 },
+  "cm.product.bulk_edit": { level: 2, over: { above: 10, level: 1 } },
   "cm.product.bulk_status": { level: 2 },
   "cm.order.bulk_status": { level: 2 },
   // It can reprice the variants it keeps, so it takes cm.price.set's limit, measured on its largest price change.
@@ -441,6 +453,7 @@ export const delegatorMayApprove = (rule: Rule): boolean => !rule.twoPeople;
  * parameters say is what runs (subscriptions/drafts.ts sameCommit).
  */
 export function affectedActions(action: string, params: Params): ActionName[] {
+  if (action === "cm.product.bulk_edit" && measureOf(action, params) !== null) return ["cm.price.set"];
   if (action === "cm.shop.secret_set") return params.destinationSettings === undefined ? [] : ["cm.shop.settings_update"];
   if (action !== "cm.subscription.draft_commit") return [];
   const status: ActionName[] = params.contractStatus === "cancelled" ? ["cm.subscription.cancel"] : params.contractStatus === "paused" ? ["cm.subscription.pause"]
@@ -450,6 +463,17 @@ export function affectedActions(action: string, params: Params): ActionName[] {
 
 /** The rule for a request: its action's, made as strict as that of every other action it does (affectedActions). One approval covers them all. */
 export function ruleFor(rules: Rules, action: ActionName, params: Params): Rule {
+  // Apply both thresholds independently, including a shop's stricter price rule.
+  if (action === "cm.product.bulk_edit") {
+    const change = measureOf(action, params);
+    if (change !== null) {
+      const batch = rules[action], price = rules["cm.price.set"];
+      return {
+        level: Math.min(levelOf(batch, change), levelOf(price, change)) as Level,
+        twoPeople: Boolean(batch.twoPeople || price.twoPeople),
+      };
+    }
+  }
   const others = affectedActions(action, params).map((name) => rules[name]);
   if (!others.length) return rules[action];
   const all = [rules[action], ...others];

@@ -38,6 +38,7 @@ describe("scopes", () => {
     for (const p of [set("PAGE"), set("ORDER", "SHOP"), set("constructor"), set(), {}]) assert.equal(actionNeedsAll("cm.metafield.set", p), null, JSON.stringify(p));
     assert.deepEqual(actionNeeds("cm.metafield.set", set("ORDER")), ["write_orders"]);
     assert.equal(actionNeeds("cm.metafield.set", set("ORDER", "PRODUCT")), null, "a mix has no single scope that answers it");
+    assert.deepEqual(actionNeedsAll("cm.product.bulk_edit"), [["write_products"]]);
     assert.deepEqual(actionNeedsAll("cm.product.create"), [["write_products"]]);
   });
 

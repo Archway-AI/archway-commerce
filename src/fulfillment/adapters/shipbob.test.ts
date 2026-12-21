@@ -8,7 +8,10 @@ import { mailingAddress } from "../../orders/address.ts";
 import { fulfillmentContract } from "../contract.ts";
 import { FulfillmentPortError } from "../port.ts";
 import type { FulfillmentPort, ShipmentRequest } from "../port.ts";
-import { parseShipBobWebhook, ShipBobFulfillmentProvider, shipBobShipment, verifyShipBobWebhook } from "./shipbob.ts";
+import { settingsFromEnv } from "../../shop/settings.ts";
+import type { ShopSettings } from "../../shop/settings.ts";
+import { fulfillmentPortsFromSettings } from "../shop-ports.ts";
+import { parseShipBobWebhook, SHIPBOB_HOSTS, ShipBobFulfillmentProvider, shipBobBaseUrl, shipBobShipment, verifyShipBobWebhook } from "./shipbob.ts";
 
 const TOKEN = "sb_test_token_SECRET_9f8e7d";
 
@@ -334,5 +337,48 @@ describe("ShipBob webhooks", () => {
     assert.throws(() => parseShipBobWebhook("nope"), code("rejected"));
     assert.throws(() => parseShipBobWebhook({ topic: "order.shipped" }), code("rejected"));
     assert.throws(() => parseShipBobWebhook({ topic: "order.shipment.delivered" }), code("rejected"));
+  });
+});
+
+describe("ShipBob environment", () => {
+  const hostOf = async (port: FulfillmentPort, seen: string[]) => {
+    await port.getShipment("7");
+    return seen.pop();
+  };
+  const recorder = () => {
+    const seen: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input) => {
+      seen.push(String(input));
+      return Response.json({ id: 7, status: "Processing", shipments: [] });
+    };
+    return { seen, fetch };
+  };
+
+  test("production is the default host; sandbox targets sandbox-api.shipbob.com; a caller's baseUrl wins over both", async () => {
+    assert.equal(shipBobBaseUrl(undefined), "https://api.shipbob.com");
+    assert.equal(shipBobBaseUrl("production"), "https://api.shipbob.com");
+    assert.equal(shipBobBaseUrl("sandbox"), "https://sandbox-api.shipbob.com");
+    for (const other of ["Sandbox", "test", ""]) assert.equal(shipBobBaseUrl(other), SHIPBOB_HOSTS.production);
+    const r = recorder();
+    assert.equal(await hostOf(new ShipBobFulfillmentProvider({ token: TOKEN, fetch: r.fetch }), r.seen), "https://api.shipbob.com/1.0/order/7");
+    assert.equal(await hostOf(new ShipBobFulfillmentProvider({ token: TOKEN, environment: "production", fetch: r.fetch }), r.seen), "https://api.shipbob.com/1.0/order/7");
+    assert.equal(await hostOf(new ShipBobFulfillmentProvider({ token: TOKEN, environment: "sandbox", fetch: r.fetch }), r.seen), "https://sandbox-api.shipbob.com/1.0/order/7");
+    assert.equal(await hostOf(new ShipBobFulfillmentProvider({ token: TOKEN, environment: "sandbox", baseUrl: "http://127.0.0.1:9/", fetch: r.fetch }), r.seen), "http://127.0.0.1:9/1.0/order/7");
+  });
+
+  test("a shop's shipping.shipbobEnvironment picks the host; existing shops without it stay on production", async () => {
+    const r = recorder();
+    const settings = (shipping: ShopSettings["shipping"]): ShopSettings => ({ ...settingsFromEnv({}), shipping });
+    const cases: [ShopSettings["shipping"], string][] = [
+      [{ shipbobToken: "t" }, "https://api.shipbob.com/1.0/order/7"],
+      [{ shipbobToken: "t", shipbobEnvironment: "production" }, "https://api.shipbob.com/1.0/order/7"],
+      [{ shipbobToken: "t", shipbobEnvironment: "sandbox" }, "https://sandbox-api.shipbob.com/1.0/order/7"],
+    ];
+    for (const [shipping, url] of cases) {
+      const port = fulfillmentPortsFromSettings(settings(shipping), { fetch: r.fetch }).shipbob!;
+      assert.equal(await hostOf(port, r.seen), url);
+    }
+    const local = fulfillmentPortsFromSettings(settings({ shipbobToken: "t", shipbobEnvironment: "sandbox" }), { fetch: r.fetch, baseUrls: { shipbob: "http://127.0.0.1:9" } }).shipbob!;
+    assert.equal(await hostOf(local, r.seen), "http://127.0.0.1:9/1.0/order/7");
   });
 });

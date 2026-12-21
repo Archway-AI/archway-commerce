@@ -6,6 +6,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { uuid, WriteError } from "../admin/input.ts";
 import type { Db } from "../db/client.ts";
 import { inventoryLevels, locations } from "../db/schema.ts";
+import { PRODUCT_STILL_URL, stillUrl } from "../catalog/media-view.ts";
 import { levelView } from "./ops.ts";
 
 type View = ReturnType<typeof levelView>;
@@ -43,11 +44,10 @@ export async function readItems(db: Db, orgId: string, query: Record<string, str
   const levelsIn = (extra = sql``) => sql`select 1 from base.cm__inventory_levels i join base.cm__locations l on l.org_id = i.org_id and l.id = i.location_id
     where i.org_id = v.org_id and i.variant_id = v.id and ${scope} ${extra}`;
   const { rows } = await db.execute<{ id: string; productId: string; productTitle: string; variantTitle: string; sku: string | null; tracked: boolean; imageUrl: string | null }>(sql`
-    select v.id, p.id as "productId", p.title as "productTitle", v.title as "variantTitle", v.sku, v.inventory_tracked as tracked, coalesce(vm.url, pm.url) as "imageUrl"
+    select v.id, p.id as "productId", p.title as "productTitle", v.title as "variantTitle", v.sku, v.inventory_tracked as tracked, coalesce(${stillUrl(sql`vm`)}, ${PRODUCT_STILL_URL}) as "imageUrl"
     from base.cm__variants v
     join base.cm__products p on p.org_id = v.org_id and p.id = v.product_id
     left join base.cm__media vm on vm.org_id = v.org_id and vm.id = v.media_id
-    left join lateral (select m.url from base.cm__media m where m.org_id = p.org_id and m.product_id = p.id and m.kind = 'image' order by m.position, m.id limit 1) pm on true
     where v.org_id = ${orgId}
       and not exists (select 1 from base.cm__bundle_components b where b.org_id = v.org_id and b.bundle_variant_id = v.id)
       ${after ? sql`and v.id > ${after}` : sql``}

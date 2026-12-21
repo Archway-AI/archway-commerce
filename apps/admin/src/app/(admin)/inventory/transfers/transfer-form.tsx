@@ -166,11 +166,11 @@ export function TransferForm({
             {lines.length === 0 ? (
               <p className="px-4 py-8 text-center text-sm text-muted">Search for the products you want to move.</p>
             ) : (
-              <div className="relative overflow-x-auto [contain:inline-size]">
+              <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
                 <table aria-label="Products to transfer" className="w-full border-collapse text-left text-sm">
                   <thead>
                     <tr className="border-b border-line bg-surface-strong/50 text-xs font-medium text-muted">
-                      <th className="px-3 py-2">Product</th>
+                      <th className="min-w-40 px-3 py-2">Product</th>
                       <th className="px-3 py-2 text-right">Available at origin</th>
                       <th className="w-32 px-3 py-2 text-right">Quantity</th>
                       <th className="w-10 px-3 py-2">

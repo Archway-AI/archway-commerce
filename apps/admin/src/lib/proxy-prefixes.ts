@@ -26,6 +26,7 @@ export const ALLOWED_PREFIXES: ReadonlySet<string> = new Set([
   "selling-plan-groups",
   "subscription-contracts",
   "customers",
+  "customer-segments",
   "customer-account",
   "metrics",
   "taxonomy",

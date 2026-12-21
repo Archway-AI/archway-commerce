@@ -114,7 +114,7 @@ describe("media through a deployed engine", () => {
     assert.equal(secret.status, 200, JSON.stringify(secret.json));
     const read = await admin("GET", "/settings");
     assert.equal(read.json.secrets["media.s3SecretAccessKey"], true);
-    assert.deepEqual(read.json.archwayGroups, ["media", "payments", "tax", "braintree", "adyen", "nmi", "authorizenet", "avalara", "anrok", "signifyd", "nofraud", "fraud", "shipping", "zonos", "landedCost"]);
+    assert.deepEqual(read.json.archwayGroups, ["media", "payments", "tax", "braintree", "adyen", "nmi", "authorizenet", "paypal", "avalara", "anrok", "signifyd", "nofraud", "fraud", "shipping", "zonos", "landedCost"]);
     assert.ok(!JSON.stringify(read.json).includes(S3_SECRET), "the settings read shows only that the secret is set");
   });
 

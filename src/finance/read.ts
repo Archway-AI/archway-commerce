@@ -6,7 +6,7 @@ import { UserError } from "../admin/input.ts";
 import type { Query } from "../admin/list-filters.ts";
 import type { Queryable } from "../db/client.ts";
 import type { CsvRow } from "../importer/csv.ts";
-import { balanceTransactions, disputes, fraudEvaluations, fraudOperations, fulfillments, orders, payouts as legacyPayouts } from "../db/schema.ts";
+import { providerBalanceTransactions as movements, providerFinanceState as feeds, balanceTransactions, disputes, fraudEvaluations, fraudOperations, fulfillments, orders, payouts as legacyPayouts } from "../db/schema.ts";
 import { decimal, decodeCursor, encodeCursor, gid, iso, money, parseGid } from "../format.ts";
 import { displayOrderName } from "../orders/name.ts";
 import {
@@ -365,4 +365,21 @@ export async function disputeCounts(q: Queryable, orgId: string, p: { from: Date
     total: sql<number>`count(*) filter (where ${disputes.openedAt} >= ${p.from} and ${disputes.openedAt} < ${p.to})::int`,
   }).from(disputes).where(eq(disputes.orgId, orgId));
   return { open: row.open, total: row.total };
+}
+
+
+export async function paypalTransactions(q: Queryable, orgId: string, period: Period, page: Page) {
+  const rows = await q.select().from(movements).where(and(eq(movements.orgId, orgId), eq(movements.paymentProvider, "paypal"),
+    ...inPeriod(movements.providerCreatedAt, period),
+    pastCursor("base.cm__provider_balance_transactions", movements.providerCreatedAt, movements.legacyId, orgId, page.after),
+  )).orderBy(desc(movements.providerCreatedAt), desc(movements.legacyId)).limit(page.limit + 1);
+  const balances = await q.select({ accountId: feeds.providerAccountId, merchantAccountId: feeds.merchantAccountId,
+    available: feeds.available, syncedAt: feeds.syncedAt, lastError: feeds.lastError }).from(feeds)
+    .where(and(eq(feeds.orgId, orgId), eq(feeds.paymentProvider, "paypal"), eq(feeds.feed, "balance_transactions")));
+  return { balances, transactions: rows.slice(0, page.limit).map(r => ({
+    id: r.providerBalanceTxnId, paymentProvider: r.paymentProvider, accountId: r.providerAccountId, merchantAccountId: r.merchantAccountId,
+    live: r.livemode, orderId: r.orderId, payoutId: r.providerPayoutId, paymentId: r.providerPaymentId, refundId: r.providerRefundId,
+    type: r.providerType, status: r.status, createdAt: iso(r.providerCreatedAt), gross: money(r.grossMinor, r.currency),
+    fee: money(r.feeMinor, r.currency), net: money(r.netMinor, r.currency),
+  })), nextCursor: nextCursorOf(rows, page, r => ["createdAt", r.providerCreatedAt, r.legacyId]) };
 }

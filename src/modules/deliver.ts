@@ -76,7 +76,7 @@ async function deliverModuleEventsOnce(rt: GovRuntime, orgId: string, deadline: 
 
 export function moduleCronRoutes(runtime: GovRuntime, secret: string | undefined, org?: string | (() => string | undefined)) {
   const app = new Hono<{ Bindings: ShopCronBindings }>();
-  app.get("/internal/cron/deliver-modules", async c => {
+  app.on(["GET", "POST"], "/internal/cron/deliver-modules", async c => {
     const onlyOrgId = typeof org === "function" ? org() : org;
     if (!secret) return c.json({ error: "CRON_SECRET is not set" }, 503);
     if (!hasBearer(c.req.header("authorization"), secret)) return c.json({ error: "unauthorized" }, 401);

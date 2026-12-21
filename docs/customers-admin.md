@@ -86,8 +86,33 @@ Checkout was not changed. Redeeming needs:
 5. A customer redaction decision: whether credit rows survive a redaction (today they do, because they hold no personal data) and what happens to the balance.
 6. An order payment record for the credit tender, and a line on the order timeline.
 
+## Customer segments
+
+Each organization shares its saved definitions. Under `/admin/v1/orgs/{orgId}/customer-segments`, use GET to list segments and POST to create one. GET, PATCH and DELETE on `/{segmentId}` address one definition. PATCH and DELETE require the last observed `expectedVersion`. A stale write returns 409. Successful changes emit `customer_segments/create`, `customer_segments/update` or `customer_segments/delete` with the segment ID and version.
+
+A create request can look like this.
+
+```json
+{
+  "name": "Repeat subscribers",
+  "queryAst": {
+    "combinator": "all",
+    "predicates": [
+      { "field": "email_marketing_state", "op": "eq", "value": "subscribed" },
+      { "field": "orders_count", "op": "gte", "value": 2 }
+    ]
+  }
+}
+```
+
+Groups use `all` or `any`, with up to four group levels and 20 predicates in total. POST the `queryAst` field alone to `/preview` or GET `/{segmentId}/members` to evaluate a saved definition. Both return `customers` and `total`. Use `first` (1–100, default 25) and `offset` (default 0) to page through matches.
+
+Order counts and spend exclude cancelled orders. Spend sums order totals in shop currency. Missing conversions make spend unknown, so neither threshold matches. Use integer strings for minor amounts beyond the safe JSON integer range. Email consent records distinguish subscribed, explicitly unsubscribed and no decision. The accepted email state `pending` has no matching records in the current consent model.
+
+Erased customers are excluded. Agent keys without `customer_pii` receive hidden definitions and blank personal fields. Name, email and country predicates cannot match for these keys.
+
 ## Not built
 
-Customer metafields, company contacts, payment method writes, customer segments (lane seg owns them), a decline link for invitations, and a way to delete a staff comment.
+Customer metafields, company contacts, payment method writes, a decline link for invitations, and a way to delete a staff comment.
 
 A subscriber's saved cards are read only. Stripe's `payment_method.attached`, `.updated` and `.detached` events keep them, for the Stripe customer of a subscription contract. The Admin GraphQL API shows them as `Customer.paymentMethods`. Each change sends `customer_payment_methods/create`, `/update` or `/revoke`.

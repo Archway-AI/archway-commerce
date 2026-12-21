@@ -12,6 +12,7 @@ import { userError, WriteError } from "../admin/input.ts";
 import { gid, parseGid } from "../format.ts";
 import { array, bool, handle as readHandle, nullableStr, object, oneOf, optStr, str } from "./input.ts";
 import { validateSectionFields } from "./sections/validation.ts";
+import { fileKindOf } from "../storage/port.ts";
 import { queueContentEvent, slugify } from "./common.ts";
 import { isReferenceType, normalizeValue, parseType, referencedGids, REFERENCE_TARGETS } from "./values.ts";
 import { checkValidationInput, regexBudget, validationProblem } from "./validations.ts";
@@ -277,9 +278,10 @@ export function fileInput(body: Record<string, unknown>) {
   const url = str(body.url, "url", { max: 2048 });
   try { if (!/^https?:$/.test(new URL(url).protocol)) throw new Error(); } catch { throw new WriteError(400, "url must be an http(s) URL"); }
   const num = (v: unknown, f: string) => (v === undefined || v === null ? null : typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : (() => { throw new WriteError(400, `${f} must be a whole number`); })());
+  const mimeType = nullableStr(body.mimeType, "mimeType", { max: 255 }) ?? null;
   return {
-    kind: oneOf(body.kind ?? "image", "kind", ["image", "generic_file", "video"] as const), url, alt: nullableStr(body.alt, "alt", { max: 1000, empty: true }) ?? null,
-    mimeType: nullableStr(body.mimeType, "mimeType", { max: 255 }) ?? null, width: num(body.width, "width"), height: num(body.height, "height"), sizeBytes: num(body.sizeBytes, "sizeBytes"),
+    kind: oneOf(body.kind ?? fileKindOf(mimeType) ?? "image", "kind", ["image", "generic_file", "video"] as const), url, alt: nullableStr(body.alt, "alt", { max: 1000, empty: true }) ?? null,
+    mimeType, width: num(body.width, "width"), height: num(body.height, "height"), sizeBytes: num(body.sizeBytes, "sizeBytes"),
   };
 }
 

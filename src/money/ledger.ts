@@ -27,6 +27,7 @@ export interface Order { id: string; header: Header; entries: Entry[]; flags: Fl
 export interface Command {
   type: string; key: string;
   lines?: { line: string; qty: bigint; amount?: bigint; tax?: bigint; incl?: bigint }[];
+  tipMinor?: bigint;
   shipping?: { amount: bigint; tax?: bigint; incl?: bigint };
   shippingRefund?: { amount: bigint; tax?: bigint };
   tender?: string | null; ref?: string | null; amount?: bigint; tax?: bigint; incl?: bigint; taxOwner?: string | null; taxTxn?: string | null; txnId?: string; stripeRefundable?: boolean;
@@ -426,7 +427,7 @@ const ITEM: Record<string, string[]> = {
   lines: ["line", "qty"], legs: ["tender", "ref", "amount"], changes: ["line", "amount"], back: ["line", "qty"], add: ["line", "qty", "amount"],
   fees: ["line", "amount"], facts: ["owner", "txn", "amount", "tax", "id"], targets: ["target", "amount"], shipping: ["amount"], shippingRefund: ["amount"],
 };
-const BIG_FIELDS = new Set(["amount", "tax", "incl", "G", "qty"]);
+const BIG_FIELDS = new Set(["tipMinor", "amount", "tax", "incl", "G", "qty"]);
 const NUM_FIELDS = new Set(["gen", "scope", "changed"]);
 const BOOL_FIELDS = new Set(["stripeRefundable", "failedLeg"]);
 function shapeError(cmd: Command): string | null {
@@ -476,6 +477,7 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
     switch (cmd.type) {
       case "place": {
         const own: Draft[] = cmd.lines!.map((l) => ({ kind: "sale", target: "line", line_id: l.line, quantity: l.qty, amount_minor: l.amount, tax_minor: l.tax ?? 0n, included_tax_minor: l.incl ?? 0n, source_kind: "order", source_id: header.orderId, replay_key: `sale:${l.line}` }));
+        if (cmd.tipMinor) own.push({ kind: "sale", target: "order", amount_minor: cmd.tipMinor, source_kind: "order", source_id: header.orderId, replay_key: "sale:tip" });
         if (cmd.shipping != null) own.push({ kind: "sale", target: "shipping", amount_minor: cmd.shipping.amount, ...shippingTax(cmd.shipping.tax, cmd.shipping.incl), source_kind: "order", source_id: header.orderId, replay_key: "sale:shipping" });
         r = compose(header, prior, "placement", cmd.key, own); break;
       }

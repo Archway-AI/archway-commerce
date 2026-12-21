@@ -10,7 +10,7 @@ export function Acceptance({ rows, nextOffset, offset }: AcceptancePage & { offs
   return (
     <SectionCard id="acceptance" title="Acceptance telemetry" description="Daily authorization rates and effective fees by merchant account. A dash means the rate is unavailable.">
       {rows.length ? (
-        <div className="overflow-x-auto">
+        <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
           <table className="w-full text-left text-xs tabular-nums">
             <thead>
               <tr>

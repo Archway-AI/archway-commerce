@@ -36,16 +36,16 @@ Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, a
    (
      umask 077
      set -C
-     printf 'POSTGRES_PASSWORD=%s\nARCHWAY_ADMIN_TOKEN=%s\nARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001\n' \
-       "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+     printf 'POSTGRES_PASSWORD=%s\nARCHWAY_ADMIN_TOKEN=%s\nCRON_SECRET=%s\nADMIN_SESSION_SECRET=%s\nARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001\n' \
+       "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
    )
    ```
 
-2. Start PostgreSQL, build the engine image, apply migrations, and seed the demo shop.
+2. Start PostgreSQL, build the engine and admin images, apply migrations, seed the demo shop, and start all four services.
 
    ```sh
    docker compose up -d --wait db
-   docker compose build app
+   docker compose build
    docker compose run --rm app node scripts/db-migrate-remote.ts --expect-db commerce --expect-host db
    docker compose run --rm app node scripts/seed-mockshop.ts
    docker compose up -d --wait
@@ -62,11 +62,15 @@ Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, a
      curl -fsS -H @- "$api_url/admin/v1/orgs/$ARCHWAY_ADMIN_TOKEN_ORG/products?limit=1"
    ```
 
+4. Open the merchant admin app at `http://127.0.0.1:3713/sign-in`. Enter `ARCHWAY_ADMIN_TOKEN` from `.env` in **Staff key**. Choose **Using a shared admin token? Specify Org ID** and enter `ARCHWAY_ADMIN_TOKEN_ORG`. This token is read-only.
+
+The `cron` service runs the engine's scheduled jobs. See [scheduled jobs](docs/self-hosting.md#scheduled-jobs).
+
 Stop the stack with `docker compose down`. The PostgreSQL volume keeps the demo data.
 
 ## Documentation
 
-- [Self-host the engine](docs/self-hosting.md)
+- [Self-host with Docker Compose](docs/self-hosting.md)
 - [Connect a Hydrogen storefront](docs/hydrogen.md)
 - [Admin GraphQL API](docs/admin-graphql.md)
 - [Webhooks](docs/webhooks.md)

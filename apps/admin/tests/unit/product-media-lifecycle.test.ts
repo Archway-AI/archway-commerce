@@ -57,6 +57,30 @@ describe("product media save lifecycle labels and featured badge", () => {
     expect(out).toContain("Featured");
   });
 
+  it("plays a video, links an external one, downloads a model, and never puts their files in an img", () => {
+    const media = [
+      { id: "m1", url: "https://cdn.example.com/chair.glb", alt: "Model", kind: "model_3d" as const, previewUrl: null },
+      { id: "m2", url: "https://cdn.example.com/spin.mp4", alt: "Spin", kind: "video" as const, previewUrl: "https://cdn.example.com/poster.jpg" },
+      { id: "m3", url: "https://www.youtube.com/embed/dQw4w9WgXcQ", alt: "Review", kind: "external_video" as const, previewUrl: null },
+      { id: "m4", url: "https://cdn.example.com/front.png", alt: "Front", kind: "image" as const },
+    ];
+    const out = renderToStaticMarkup(
+      createElement(TooltipProvider, null, createElement(ProductEditor, {
+        mode: "edit", currency: "USD", categories: [], initialVariants: [{ ...variant, mediaId: "m1" }],
+        initial: { id: "p1", title: "Chair", handle: "chair", status: "active", version: 1, media },
+      })),
+    );
+    const video = /<video[^>]*>/.exec(out)?.[0] ?? "";
+    for (const attr of ['controls=""', 'preload="metadata"', 'poster="https://cdn.example.com/poster.jpg"', 'src="https://cdn.example.com/spin.mp4"']) expect(video).toContain(attr);
+    expect(out).toMatch(/<a href="https:\/\/www\.youtube\.com\/embed\/dQw4w9WgXcQ" target="_blank" rel="noopener noreferrer"/);
+    expect(out).toMatch(/<a href="https:\/\/cdn\.example\.com\/chair\.glb" download=""/);
+    expect(out).not.toContain("<iframe");
+    for (const img of out.match(/<img[^>]*>/g) ?? []) expect(img).not.toMatch(/\.(?:mp4|glb)|youtube/);
+    expect(out.match(/featured-media-badge/g)).toHaveLength(1);
+    expect(out.indexOf("featured-media-badge")).toBeGreaterThan(out.indexOf("front.png"));
+    expect(out).toContain('aria-label="Assign video Spin to Default Title"');
+  });
+
   it("labels create-mode media as saving when the product is created", () => {
     const out = renderToStaticMarkup(
       createElement(

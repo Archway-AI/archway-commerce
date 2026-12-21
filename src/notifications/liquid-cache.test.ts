@@ -132,7 +132,11 @@ test("LRU keeps 256 entries total, refreshes hits and bypasses oversized sources
   spy.mock.resetCalls();
   for (let i = 0; i < 2; i++) assert.equal(large().html, body);
   assert.equal(spy.mock.callCount(), 2);
-  assert.throws(() => render({ subject: "lru", body }, {}), fails("LIMIT_EXCEEDED"));
+  // Above the cache's 64 KiB and within the default 512 KiB: rendered, parsed each time, never cached.
+  spy.mock.resetCalls();
+  for (let i = 0; i < 2; i++) assert.equal(render({ subject: "lru", body }, {}).html, body);
+  assert.equal(spy.mock.callCount(), 2);
+  assert.throws(() => render({ subject: "lru", body: "x".repeat(512 * 1024 + 1) }, {}), fails("LIMIT_EXCEEDED"));
 });
 
 test("dense bodies render without displacing the oldest hot body", (t) => {

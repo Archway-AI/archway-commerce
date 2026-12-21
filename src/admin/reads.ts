@@ -12,7 +12,7 @@ import { credentialOf } from "../governance/auth.ts";
 import { mayReadPersonalData } from "../governance/pii.ts";
 import { readProductView } from "../importer/read.ts";
 import { readCustomerByEmail } from "../importer/writes.ts";
-import { WriteError } from "./input.ts";
+import { uuid, WriteError } from "./input.ts";
 import { smsConsentView } from "../customer/sms-consent.ts";
 import { accountState } from "../customer/events.ts";
 import type { AdminKit } from "./kit.ts";
@@ -21,6 +21,7 @@ import { previewCollectionRules } from "./collection-preview.ts";
 import { customerTotals } from "./customer-totals.ts";
 import { containsSearch, customerFilters, inventoryFilters, productFilters } from "./list-filters.ts";
 import { totalOnHandSum } from "../inventory/ledger.ts";
+import { featuredStill, hasStill, storedSources, stillUrl } from "../catalog/media-view.ts";
 
 /** What is left to sell: the stock on hand in the pool (not the total, which counts unavailable buckets too) less what orders have committed and checkouts hold. */
 const availableOf = (s: { pool: number; committed: number; reserved: number } | undefined): number | null => (s ? s.pool - s.committed - s.reserved : null);
@@ -158,21 +159,26 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
       return { product: await readProductView(db, orgId, handle.toLowerCase()) };
     }
     const { limit, after: cursor } = pageArgs(c);
-    const image = db.select({ url: media.url }).from(media)
-      .where(and(eq(media.orgId, products.orgId), eq(media.productId, products.id)))
-      .orderBy(asc(media.position), asc(media.id)).limit(1).as("image");
+    const ids = c.req.query("ids")?.split(",");
+    if (ids && ids.length > 100) throw new WriteError(400, "Select at most 100 products");
+    const selection = ids?.map(id => uuid(id, "ids"));
+    const image = db.select({ url: sql<string | null>`${stillUrl(sql`${media}`)}`.as("url") }).from(media)
+      .where(and(eq(media.orgId, products.orgId), eq(media.productId, products.id), hasStill(sql`${media}`)))
+      .orderBy(sql`(${media.kind} = 'image') desc`, asc(media.position), asc(media.id)).limit(1).as("image");
     const rows = await db.select({
       id: products.id, handle: products.handle, title: products.title, vendor: products.vendor, productType: products.productType,
       status: products.status, tags: products.tags, categoryId: products.categoryId, version: products.version,
       updatedAt: products.updatedAt, imageUrl: image.url,
     }).from(products).leftJoinLateral(image, sql`true`)
-      .where(and(eq(products.orgId, orgId), cursor ? gt(products.id, cursor) : undefined, productFilters((key) => c.req.query(key))))
+      .where(and(eq(products.orgId, orgId), selection ? inArray(products.id, selection) : undefined, cursor ? gt(products.id, cursor) : undefined, productFilters((key) => c.req.query(key))))
       .orderBy(asc(products.id)).limit(limit + 1);
     const { items, pageInfo } = pageOf(rows, limit);
     if (!items.length) return { products: [], pageInfo };
     const vs = await db.select({
       id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku,
       priceMinor: variants.priceMinor, currency: variants.currency, version: variants.version,
+      compareAtMinor: variants.compareAtMinor, taxable: variants.taxable, inventoryPolicy: variants.inventoryPolicy,
+      weightGrams: variants.weightGrams, hsCode: variants.hsCode,
       hasLevels: sql<boolean>`count(${inventoryLevels.variantId}) > 0`, ...stockTotals,
     }).from(variants)
       .leftJoin(inventoryLevels, and(eq(inventoryLevels.orgId, variants.orgId), eq(inventoryLevels.variantId, variants.id)))
@@ -185,6 +191,10 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
         ...p,
         variants: (byProduct.get(p.id) ?? []).map(v => ({
           id: v.id, title: v.title, sku: v.sku, currency: v.currency, version: v.version,
+          ...(selection ? {
+            compareAtMinor: v.compareAtMinor === null ? null : String(v.compareAtMinor),
+            taxable: v.taxable, inventoryPolicy: v.inventoryPolicy, weightGrams: v.weightGrams, hsCode: v.hsCode,
+          } : {}),
           ...stockFields(v.hasLevels ? v : undefined), priceMinor: String(v.priceMinor),
         })),
       })),
@@ -263,8 +273,9 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
     const { search: _s, legacyId: _l, ...product } = p;
     return {
       ...product,
-      imageUrl: mediaRows[0]?.url ?? null,
-      media: mediaRows.map((m) => ({ id: m.id, url: m.url, alt: m.alt, position: m.position, mimeType: m.mimeType })),
+      imageUrl: featuredStill(mediaRows)?.url ?? null,
+      media: mediaRows.map((m) => ({ id: m.id, url: m.url, alt: m.alt, position: m.position, kind: m.kind, mimeType: m.mimeType,
+        previewUrl: m.previewUrl, previewWidth: m.previewWidth, previewHeight: m.previewHeight, sources: storedSources(m.sources) })),
       collections: colRows,
       options,
       variants: vs.map(({ legacyId: _v, priceMinor, compareAtMinor, costMinor, ...v }) => {

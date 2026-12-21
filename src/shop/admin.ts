@@ -6,7 +6,7 @@ import type { AdminKit } from "../admin/kit.ts";
 import { smtpHostname } from "../email/transport.ts";
 import { isPublicHost } from "../events/egress.ts";
 import type { Db, Tx } from "../db/client.ts";
-import { govRequests, shops, shopSecrets, shopSecretProposals, shopSettingsRows, taxAccounts } from "../db/schema.ts";
+import { govRequests, shippingAccounts, shops, shopSecrets, shopSecretProposals, shopSettingsRows, taxAccounts } from "../db/schema.ts";
 import type { Params } from "../governance/port.ts";
 import { PENDING_TTL_MS } from "../governance/ledger.ts";
 import { idempotencyKeyOf } from "../governance/http.ts";
@@ -17,13 +17,13 @@ import { registerTaxAccount } from "../payments/accounts.ts";
 import { anrokAccountRef } from "../tax/anrok-adapter.ts";
 import { avalaraAccountRef } from "../tax/avalara-adapter.ts";
 import { openSecret, proposalReferences, sealSecret, sealSecretWithDek } from "./secrets.ts";
-import { activeShopDek, ensureActiveShopDek, lockShopDeks, shopDeksFor } from "./shop-keys.ts";
-import { CAPTURE_METHODS, ARCHWAY_SETTING_GROUPS, ignoredInRow, ignoredReason, ignoredSecrets, isAdyenLivePrefix, isStripePublishableKey, parseExpressWallets, PAYMENT_SETTING_VALUES, publicSettingsFields, SECRET_FIELDS, SETTING_FIELDS, storedSettings } from "./settings.ts";
+import { activeShopDek, ensureActiveShopDek, lockShopDeks, MANAGED_KEY_FIELD, shopDeksFor } from "./shop-keys.ts";
+import { CAPTURE_METHODS, ARCHWAY_SETTING_GROUPS, ignoredInRow, ignoredReason, ignoredSecrets, isAdyenLivePrefix, isStripePublishableKey, parseExpressWallets, parseTippingPresets, checkoutBoolean, PAYMENT_SETTING_VALUES, publicSettingsFields, SECRET_FIELDS, SETTING_FIELDS, storedSettings } from "./settings.ts";
 
 const MEDIA_URLS = new Set(["media.s3Endpoint", "media.s3PublicUrl", "media.cloudflareZoneUrl", "media.imgproxyUrl", "onlineStore.socialSharingImageUrl"]);
 
 /** Provider identifiers a merchant copies from the provider's dashboard: letters, digits, underscores and hyphens, nothing a URL could carry. */
-const PROVIDER_IDS = new Set(["braintree.merchantId", "braintree.merchantAccountId", "braintree.publicKey", "adyen.merchantAccount", "authorizenet.apiLoginId", "zonos.accountNumber"]);
+const PROVIDER_IDS = new Set(["paypal.merchantId", "paypal.webhookId", "braintree.merchantId", "braintree.merchantAccountId", "braintree.publicKey", "adyen.merchantAccount", "authorizenet.apiLoginId", "zonos.accountNumber"]);
 const isProviderId = (value: string) => /^[A-Za-z0-9_-]{1,80}$/.test(value);
 
 /** S3's bucket naming rules: 3 to 63 characters of lowercase letters, digits, dots and hyphens, first and last a letter or digit, no two dots in a row, not an IP address. */
@@ -54,6 +54,7 @@ function validateValue(field: string, input: unknown): string {
   if (field === "webhooks.includeOrderStatusUrl" && ignoredReason(field, value)) throw new UserError(400, "Expected true or false", { field });
   if (field === "privacy.defaultConsentMode" && ignoredReason(field, value)) throw new UserError(400, "Expected opt_in or opt_out", { field });
   if (Object.hasOwn(PAYMENT_SETTING_VALUES, field) && !PAYMENT_SETTING_VALUES[field].includes(value)) throw new UserError(400, `Expected ${PAYMENT_SETTING_VALUES[field].join(", ")}`, { field });
+  if (field === "paypal.clientId" && !/^[A-Za-z0-9_-]{1,256}$/.test(value)) throw new UserError(400, "Enter a valid PayPal client ID", { field });
   if (PROVIDER_IDS.has(field) && !isProviderId(value)) throw new UserError(400, "Expected the identifier from the provider's dashboard: letters, digits, underscores and hyphens", { field });
   // The live prefix is one hostname label: the engine puts it between adapter constants, so it can never name another host (no SSRF).
   if (field === "adyen.livePrefix" && !isAdyenLivePrefix(value)) throw new UserError(400, "Expected Adyen's live endpoint prefix: one lowercase label of letters, digits and hyphens", { field });
@@ -64,11 +65,11 @@ function validateValue(field: string, input: unknown): string {
     throw new UserError(400, "Enter a valid fraud API key.", { field });
   }
   if (field === "adyen.hmacKey" && !/^(?:[0-9a-fA-F]{2}){16,64}$/.test(value)) throw new UserError(400, "Expected Adyen's HMAC key in hex", { field });
-  if ((field === "braintree.privateKey" || field === "adyen.apiKey" || field === "zonos.apiToken") && /\s/.test(value)) throw new UserError(400, "Expected the key without spaces or line breaks", { field });
-  if (field === "shipping.trackingProvider" && ignoredReason(field, value)) throw new UserError(400, "Expected none, shipengine or easypost", { field });
+  if ((field === "paypal.clientSecret" || field === "braintree.privateKey" || field === "adyen.apiKey" || field === "zonos.apiToken") && /\s/.test(value)) throw new UserError(400, "Expected the key without spaces or line breaks", { field });
+  if (field === "shipping.trackingProvider" && ignoredReason(field, value)) throw new UserError(400, "Expected none, shipengine, easypost or archway_shipping", { field });
   if (field === "shipping.shipbobChannelId" && ignoredReason(field, value)) throw new UserError(400, "Expected ShipBob's channel id: up to 64 letters, digits, hyphens or underscores", { field });
   if (field === "shipping.shipbobShippingMethod" && ignoredReason(field, value)) throw new UserError(400, "Expected a ShipBob shipping method of up to 100 characters", { field });
-  if (field === "shipping.rateProvider" && ignoredReason(field, value)) throw new UserError(400, "Expected none, shipengine or easypost", { field });
+  if (field === "shipping.rateProvider" && ignoredReason(field, value)) throw new UserError(400, "Expected none, shipengine, easypost or archway_shipping", { field });
   if (field === "shipping.rateCarrierIds" && ignoredReason(field, value)) throw new UserError(400, "Expected up to 20 carrier account ids, comma separated: letters, digits, underscores and hyphens", { field });
   if (field === "shipping.liveRateTimeoutMs" && ignoredReason(field, value)) throw new UserError(400, "Expected a whole number of milliseconds (200 to 3000 is used)", { field });
   if (field === "media.storage" && !["local", "vercel_blob", "s3", "cloudinary"].includes(value)) throw new UserError(400, "Expected local, vercel_blob, s3 or cloudinary", { field });
@@ -104,7 +105,17 @@ export function settingsPatch(body: Record<string, unknown>): Record<string, str
         const wallets = parseExpressWallets(value);
         if (!wallets) throw new UserError(400, "Expected a list of supported express wallets", { field: name });
         patch[name] = wallets.join(",") || null;
-      } else if (name === "checkout.expressButtonsEnabled" && typeof value === "boolean") patch[name] = String(value);
+      } else if (name === "checkout.tippingPresets" && value !== null) {
+        const presets = Array.isArray(value) && parseTippingPresets(value);
+        if (!presets) throw new UserError(400, "Expected one to four distinct percentages from 0.01% to 50% (1 to 5000 whole basis points)", { field: name });
+        patch[name] = presets.join(",");
+      } else if (name === "checkout.tippingMaxBps" && value !== null) {
+        if (ignoredReason(name, value)) throw new UserError(400, "Expected a percentage from 0.01% to 50% (1 to 5000 whole basis points)", { field: name });
+        patch[name] = String(value);
+      } else if (name === "checkout.tippingLabel" && value !== null) {
+        if (typeof value !== "string" || ignoredReason(name, value)) throw new UserError(400, "Expected a single line of up to 80 characters", { field: name });
+        patch[name] = value.trim();
+      } else if (checkoutBoolean(name) && typeof value === "boolean") patch[name] = String(value);
       else patch[name] = value === null && !REQUIRED.has(name) ? null : validateValue(name, value);
     }
   }
@@ -173,7 +184,7 @@ function checkDestination(name: string, supplied: unknown, settings: Record<stri
 }
 
 /** Serialize destination changes, secret proposals and approval against the same shop, including a shop with no settings row yet. */
-async function lockSettings(tx: Tx, orgId: string) {
+export async function lockSettings(tx: Tx, orgId: string) {
   await tx.select({ orgId: shops.orgId }).from(shops).where(eq(shops.orgId, orgId)).for("no key update");
   const [row] = await tx.select({ settings: shopSettingsRows.settings }).from(shopSettingsRows).where(eq(shopSettingsRows.orgId, orgId));
   return storedSettings(row?.settings);
@@ -184,7 +195,7 @@ async function lockSettings(tx: Tx, orgId: string) {
  * lock is then held to commit (the order cm.shop.keys_destroy takes them in). A secret is never sealed, under a new DEK or the deployment key, or
  * stored for a shop that is disabled, so none outlives cm.shop.keys_destroy.
  */
-async function lockSecretWrite(tx: Tx, orgId: string) {
+export async function lockSecretWrite(tx: Tx, orgId: string) {
   const [shop] = await tx.select({ disabledAt: shops.disabledAt }).from(shops).where(eq(shops.orgId, orgId)).for("share");
   if (!shop) throw new UserError(404, "Shop not found");
   if (shop.disabledAt) throw new UserError(409, "Shop is disabled", { code: "SHOP_DISABLED" });
@@ -204,6 +215,7 @@ export function registerShopAdminRoutes(app: Hono, kit: AdminKit) {
   app.post(path + "/secrets", kit.write("cm.shop.secret_set", async (orgId, body, c) => {
     if (typeof body.name !== "string" || !SECRET_FIELDS.has(body.name)) throw new UserError(400, "Unknown secret name", { field: "name" });
     const name = body.name;
+    refuseManagedKey(name);
     const moving = body.destinationSettings !== undefined;
     const confirmed = moving ? proposedDestination(name, body.destinationSettings) : body.destination;
     const value = validateValue(name, body.value);
@@ -271,12 +283,27 @@ async function bindTaxAccount(tx: Tx, orgId: string, settings: Record<string, st
   }
 }
 
+/** The managed shipping key belongs to the account the platform opened: only enabling Archway Shipping seals it. */
+function refuseManagedKey(name: string) {
+  if (name === MANAGED_KEY_FIELD) throw new UserError(400, "This key is set when you enable Archway Shipping", { field: "name" });
+}
+
+/** A shop moves to managed shipping only with an active managed account (src/fulfillment/managed-shipping.ts opens it first, in the same transaction). */
+async function requireManagedAccount(tx: Tx, orgId: string, current: Record<string, unknown>, next: Record<string, unknown>) {
+  const field = ["shipping.rateProvider", "shipping.trackingProvider"].find(name => next[name] === "archway_shipping" && current[name] !== "archway_shipping");
+  if (!field) return;
+  const [account] = await tx.select({ id: shippingAccounts.id }).from(shippingAccounts)
+    .where(and(eq(shippingAccounts.orgId, orgId), eq(shippingAccounts.status, "active"))).limit(1);
+  if (!account) throw new UserError(409, "Enable Archway Shipping in Settings > Shipping and delivery first", { field, code: "ARCHWAY_SHIPPING_NOT_ENABLED" });
+}
+
 export async function applySettings(tx: Tx, orgId: string, body: Record<string, unknown>) {
   const settings = settingsPatch(body);
   const current = await lockSettings(tx, orgId);
   // The whole stored row is written back, entries that are not text included: a PATCH changes what it names and nothing else.
   const next = { ...current } as Record<string, string>;
   for (const [name, value] of Object.entries(settings)) if (value === null) delete next[name]; else next[name] = value;
+  await requireManagedAccount(tx, orgId, current, next);
   for (const name of Object.keys(DESTINATION_FIELDS)) {
     if (isDeepStrictEqual(secretDestination(name, textOnly(current)), secretDestination(name, textOnly(next)))) continue;
     await tx.delete(shopSecrets).where(and(eq(shopSecrets.orgId, orgId), eq(shopSecrets.name, name)));
@@ -320,6 +347,7 @@ export async function applySettings(tx: Tx, orgId: string, body: Record<string, 
 export async function applySecret(tx: Tx, orgId: string, params: Params) {
   const { name, ref, destination: confirmed, destinationSettings, previousDestination } = params;
   if (typeof name !== "string" || !SECRET_FIELDS.has(name)) throw new UserError(400, "Unknown secret name", { field: "name" });
+  refuseManagedKey(name);
   if (typeof ref !== "string") throw new UserError(400, "Missing credential reference");
   const current = await lockSettings(tx, orgId);
   await lockSecretWrite(tx, orgId);

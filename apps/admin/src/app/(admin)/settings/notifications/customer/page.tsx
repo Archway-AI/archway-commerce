@@ -16,7 +16,14 @@ export default async function CustomerNotificationsPage() {
       {CUSTOMER_NOTIFICATION_GROUPS.map((g) => (
         <SectionCard key={g.title} title={g.title}>
           <SummaryList label={g.title}>
-            {g.rows.map((r) => <SummaryRow key={r.name} label={r.name} value={r.when} />)}
+            {g.rows.map((r) => (
+              <SummaryRow
+                key={r.handle}
+                label={r.name}
+                value={r.topic ? r.when : `${r.when}. Not sent automatically yet`}
+                href={`/settings/notifications/${r.handle}`}
+              />
+            ))}
           </SummaryList>
         </SectionCard>
       ))}

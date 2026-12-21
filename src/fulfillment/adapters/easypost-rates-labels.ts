@@ -28,6 +28,8 @@ import type { CustomsItem, Parcel, RateQuote, RateRequest, ShippingRatePort } fr
 
 export type EasyPostOptions = {
   apiKey: string;
+  /** The name quotes and labels carry: Archway Shipping's managed accounts are EasyPost accounts under a name of their own. Default easypost. */
+  provider?: "easypost" | "archway_shipping";
   baseUrl?: string;
   /** Carrier account ids to quote from; every account on the EasyPost key when absent. */
   carrierAccounts?: string[];
@@ -35,6 +37,8 @@ export type EasyPostOptions = {
   rateTimeoutMs?: number;
   /** Deadline of a label request. Default 15s. */
   labelTimeoutMs?: number;
+  /** The transport; global fetch when absent. Tests and the sandbox verifier inject one. */
+  fetch?: typeof fetch;
 };
 
 type Json = Record<string, unknown>;
@@ -56,7 +60,7 @@ const GRAMS_PER_OUNCE = 28.349523125;
 const up = (n: number) => Math.ceil(n * 10_000) / 10_000;
 
 export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
-  readonly provider = "easypost";
+  readonly provider: "easypost" | "archway_shipping";
   readonly #apiKey: string;
   readonly #auth: string;
   readonly #baseUrl: string;
@@ -64,9 +68,11 @@ export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
   readonly #carrierAccounts: string[] | undefined;
   readonly #rateTimeoutMs: number;
   readonly #labelTimeoutMs: number;
+  readonly #fetch: typeof fetch | undefined;
 
   constructor(options: EasyPostOptions) {
     if (!options.apiKey) throw new Error("EasyPost needs an API key");
+    this.provider = options.provider ?? "easypost";
     this.#apiKey = options.apiKey;
     this.#auth = Buffer.from(`${options.apiKey}:`).toString("base64");
     this.#baseUrl = (options.baseUrl ?? "https://api.easypost.com").replace(/\/+$/, "");
@@ -74,6 +80,7 @@ export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
     this.#carrierAccounts = options.carrierAccounts;
     this.#rateTimeoutMs = options.rateTimeoutMs ?? 3_000;
     this.#labelTimeoutMs = options.labelTimeoutMs ?? 15_000;
+    this.#fetch = options.fetch;
   }
 
   // ---- rates ------------------------------------------------------------------------------------------------------------------------------
@@ -297,7 +304,7 @@ export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
     if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
     let response: Response;
     try {
-      response = await fetch(`${this.#baseUrl}${path}`, {
+      response = await (this.#fetch ?? fetch)(`${this.#baseUrl}${path}`, {
         method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: "error",
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       });

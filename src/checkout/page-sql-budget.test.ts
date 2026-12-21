@@ -34,6 +34,7 @@ const BUDGETS = {
   //                         owner  restricted   before (c9b7e2d0): owner / restricted
   checkoutPageFirst:        [17,    19],      //  28 / 42, 3 statements sent on a busy client
   checkoutPageReload:       [35,    37],      //  46 / 60, 3 statements sent on a busy client
+  checkoutPageTipping:      [17,    19],
   checkoutPageSubscription: [17,    19],      //  28 / 42, 3 statements sent on a busy client
   thanksPending:            [4,     12],      //   8 / 24
   statusPending:            [2,     6],       //   2 / 6
@@ -272,6 +273,11 @@ describe("CHECKOUT-PAGE-SQL3: statement budget, pg client concurrency and parity
     same("thanksOrder", got);
     const status = await counted("statusReady", () => get(`/orders/status?session_id=${encodeURIComponent(sessionId)}`));
     same("statusReady", await answer(status, []));
+  });
+
+  test("enabled tipping uses the first-visit statement budget", async () => {
+    shopSettings = { ...shopSettings, checkout: { ...shopSettings.checkout, tippingEnabled: true } };
+    await pageScenario("checkoutPageTipping", await cart([{ merchandiseId: w.shop.A.gid, quantity: 1 }]));
   });
 
   test("no statement was sent on a busy pg client, and pg printed no concurrency warning", () => {

@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { randomBytes } from "node:crypto";
+import { signInCustomer } from "../customer/store.ts";
+import type { EmailMessage } from "./transport.ts";
 import { ADMIN_TOKEN, orderWorld, type OrderWorld } from "../orders/test-support.ts";
 import { settleBackgroundEmails, deliverEmails } from "./deliver.ts";
 
@@ -38,6 +40,7 @@ describe("merchant notifications", () => {
     await w.ok("POST", `/returns/${ret.id}/approve`, {});
     await w.ok("POST", `/returns/${ret.id}/receive`, { expectedVersion: 2, returnLineItems: [{returnLineItemId: ret.returnLineItems[0].id, quantity: 1}] });
     await flush();
+    assert.equal(messages(returned.email, /Return approved/).length, 1);
     assert.equal(messages(returned.email, /Return received/).length, 1);
   });
 
@@ -57,6 +60,110 @@ describe("merchant notifications", () => {
     }
     await flush();
     assert.equal(messages(order.email, /ready for pickup/).length, 1);
+  });
+
+  test("only the first verified sign-in sends a welcome and the issued credit uses the customer's balance", async () => {
+    const to = "account@example.test";
+    const signIn = () => w.db.transaction(tx => signInCustomer(tx, w.shop.orgId, to, new Date()));
+    const { customer } = await signIn();
+    await signIn();
+    await w.ok("POST", `/customers/${customer.id}/store-credit/credit`, { creditAmount: { amount: "17.50" } });
+    await flush();
+    assert.equal(messages(to, /Welcome to/).length, 1);
+    assert.match(messages(to, /new store credit/)[0].text, /17\.50/);
+  });
+
+  test("a failed staff address retries independently and a disabled low stock template stays silent", async () => {
+    const staff = ["team@example.test", " TEAM@example.test ", "desk@example.test"];
+    await w.t.pool.query("update base.cm__shops set staff_notification_addresses=$2 where org_id=$1", [w.shop.orgId, staff]);
+    const attempts: string[] = [];
+    const transport = { name: "recording", async send(message: EmailMessage, key: string) {
+      attempts.push(key);
+      if (message.to === staff[0] && attempts.length === 1) throw new Error("temporary failure");
+      await w.mailbox.send(message);
+    } };
+    const threshold = (value: number | null) => w.t.pool.query(
+      "update base.cm__inventory_levels set low_stock_threshold=$2 where org_id=$1 and variant_id=$3", [w.shop.orgId, value, w.shop.A.id]);
+    await threshold(10);
+    const deps = { ...w.email, transport, onlyOrgId: w.shop.orgId };
+    assert.equal((await deliverEmails(w.db, deps)).failed, 1);
+    assert.equal((await deliverEmails(w.db, deps, { now: new Date(Date.now() + 61_000) })).sent, 1);
+    assert.equal(attempts.length, 3);
+    assert.equal(attempts[0], attempts[2]);
+    assert.notEqual(attempts[0], attempts[1]);
+    await w.ok("PATCH", "/notifications/staff_low_stock", { enabled: false });
+    await threshold(null);
+    await threshold(10);
+    await flush();
+    for (const to of [staff[0], staff[2]]) assert.equal(messages(to, /Low stock alert/).length, 1);
+    await threshold(null);
+    await w.t.pool.query("update base.cm__shops set staff_notification_addresses='{}' where org_id=$1", [w.shop.orgId]);
+  });
+
+  test("a return request notifies staff and customer, then an exchange approval or decline notifies the customer", async () => {
+    const to = "returns@example.test";
+    await w.t.pool.query("update base.cm__shops set staff_notification_addresses=$2 where org_id=$1", [w.shop.orgId, [to]]);
+    for (const exchange of [true, false]) {
+      const order = await w.place([{ variant: w.shop.B, quantity: 1 }]);
+      const { rows: [line] } = await w.t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [w.shop.orgId, order.id]);
+      const { return: ret } = await w.ok("POST", `/orders/${order.number}/returns`, {
+        returnLineItems: [{ lineItemId: line.id, quantity: 1, returnReason: "OTHER" }],
+      }, 201);
+      if (exchange) {
+        // New exchanges are fenced. Exercise delivery with the approval payload from an existing exchange.
+        await w.t.pool.query(`insert into base.cm__outbox (org_id, id, topic, payload)
+          select org_id, gen_random_uuid(), 'returns/approve',
+            payload || '{"status":"OPEN","exchange_line_items":[{"title":"Replacement","quantity":1}]}'::jsonb
+          from base.cm__outbox where org_id=$1 and topic='returns/request' and payload->>'order_id'=$2`,
+        [w.shop.orgId, String(order.legacyId)]);
+      } else await w.ok("POST", `/returns/${ret.id}/decline`, { declineReason: "OTHER", expectedVersion: ret.version });
+      await flush();
+      assert.equal(messages(order.email, /Return request received/).length, 1);
+      assert.equal(messages(order.email, exchange ? /Exchange confirmation/ : /Return request declined/).length, 1);
+      if (exchange) assert.match(messages(order.email, /Exchange confirmation/)[0].text, /Replacement/);
+      assert.equal(messages(order.email, /Return approved/).length, 0);
+    }
+    assert.equal(messages(to, /New return request/).length, 2);
+    await w.t.pool.query("update base.cm__shops set staff_notification_addresses='{}' where org_id=$1", [w.shop.orgId]);
+  });
+
+  test("a manual draft payment triggers a receipt and the draft goes to staff", async () => {
+    const to = "drafts@example.test";
+    const email = "manual@example.test";
+    await w.t.pool.query("update base.cm__shops set staff_notification_addresses=$2 where org_id=$1", [w.shop.orgId, [to]]);
+    const { draftOrder } = await w.ok("POST", "/draft-orders", {
+      email, lines: [{ title: "Special order", quantity: 1, priceMinor: 1950 }],
+    }, 201);
+    const { order } = await w.ok("POST", `/draft-orders/${draftOrder.id}/complete`, { expectedVersion: draftOrder.version, paymentPending: true }, 201);
+    await w.ok("POST", `/orders/${order.number}/mark-as-paid`, { id: order.id });
+    await flush();
+    assert.equal(messages(to, /New draft order/).length, 1);
+    assert.match(messages(email, /Payment received/)[0].text, /19\.50/);
+    await w.t.pool.query("update base.cm__shops set staff_notification_addresses='{}' where org_id=$1", [w.shop.orgId]);
+  });
+
+  test("a balance invoice uses only the current link and amount", async () => {
+    const order = await w.place([{ variant: w.shop.B, quantity: 1 }]);
+    const { calculatedOrder } = await w.ok("POST", `/orders/${order.number}/edit-sessions`, {}, 201);
+    const path = `/edit-sessions/${calculatedOrder.id}`;
+    await w.ok("POST", path + "/variants", { variantId: w.shop.A.id, quantity: 1 }, 201);
+    const { orderEdit } = await w.ok("POST", path + "/commit", { collectBalance: "later" }, 201);
+    await flush();
+    const { paymentUrl } = await w.ok("POST", `/order-edits/${orderEdit.id}/payment-link`, {}, 201);
+    await flush();
+    const invoices = messages(order.email, /Balance due/);
+    assert.equal(invoices.length, 1);
+    assert.match(invoices[0].text, /20\.00/);
+    assert.match(invoices[0].text, /35\.00/);
+    assert.ok(invoices[0].text.includes(paymentUrl));
+    const { rows: [notice] } = await w.t.pool.query(`select payload from base.cm__outbox
+      where org_id=$1 and topic='orders/edited' and payload->'order_edit'->>'id'=$2
+      and payload->'order_edit'->>'payment_link'='true'`, [w.shop.orgId, orderEdit.id]);
+    assert.ok(notice.payload.order_edit.expires_at > Date.now() / 1000);
+    await w.t.pool.query(`insert into base.cm__outbox (org_id,id,topic,payload)
+      values ($1,gen_random_uuid(),'orders/edited',$2)`, [w.shop.orgId, notice.payload]);
+    await deliverEmails(w.db, w.email, { now: new Date(notice.payload.order_edit.expires_at * 1000) });
+    assert.equal(messages(order.email, /Balance due/).length, 1);
   });
 
   test("the gift card code reaches its recipient once after retry and stays out of durable event and approval data", async () => {

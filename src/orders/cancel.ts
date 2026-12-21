@@ -56,7 +56,7 @@ async function refusal(db: Tx | Db, orgId: string, order: OrderRow) {
 }
 
 /** Ends the order and settles its stock. Used by the admin action and, with restock, when a draft order's payment fails. */
-export async function cancelOrderNow(tx: Tx, orgId: string, ref: string, input: CancelInput, actor: string, now: Date): Promise<OrderRow> {
+export async function cancelOrderNow(tx: Tx, orgId: string, ref: string, input: CancelInput, actor: string, now: Date, opts: { asyncPaymentFailed?: boolean } = {}): Promise<OrderRow> {
   const order = await lockOrder(tx, orgId, ref);
   if (order.financialStatus === "authorized") throw new WriteError(409, "Void authorization before cancellation");
   const states = await refusal(tx, orgId, order);
@@ -71,7 +71,7 @@ export async function cancelOrderNow(tx: Tx, orgId: string, ref: string, input: 
   await cancelOrderFraudEvaluations(tx, cancelled, now);
   const after = await refreshFulfillmentState(tx, cancelled, now);
   await retireVoidedCards(tx, after); // a card its hold voided stays disabled for good (src/giftcards/products.ts)
-  await queueEvent(tx, orgId, "orders/cancelled", orderPayload(after, { cancelled_by: actor, restock: input.restock }));
+  await queueEvent(tx, orgId, "orders/cancelled", orderPayload(after, { cancelled_by: actor, restock: input.restock, ...(opts.asyncPaymentFailed ? { async_payment_failed: true } : {}) }));
   // Shopify sends orders/updated beside orders/cancelled, so a subscriber of orders/updated alone hears of the cancel.
   await queueEvent(tx, orgId, "orders/updated", orderPayload(after));
   return after;

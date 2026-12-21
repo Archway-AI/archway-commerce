@@ -51,13 +51,13 @@ export async function settleDraftPayment(tx: Tx, ctx: EventCtx, type: string, se
     ...route, providerSessionId: session.id, providerAmountTotalMinor: order.providerAmountTotalMinor ?? order.stripeAmountTotalMinor,
   }).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
   if (type === "checkout.session.async_payment_failed") {
-    if (order.status !== "cancelled" && order.capturedMinor === 0n) await cancelOrderNow(tx, orgId, order.id, { reason: "declined", note: "The payment failed.", restock: true, by: null, cancelSubscription: false }, "stripe", ctx.now);
+    if (order.status !== "cancelled" && order.capturedMinor === 0n) await cancelOrderNow(tx, orgId, order.id, { reason: "declined", note: "The payment failed.", restock: true, by: null, cancelSubscription: false }, "stripe", ctx.now, { asyncPaymentFailed: true });
     return true;
   }
   if (!paid) return true;
   const payment = sessionSettlement(session);
   const amount = BigInt(session.amount_total ?? 0);
-  await settlePayment(tx, ctx, order.id, payment, amount, "succeeded", session.currency ?? null);
+  await settlePayment(tx, ctx, order.id, payment, amount, "succeeded", session.currency ?? null, type === "checkout.session.async_payment_succeeded");
   await assessOrder(tx, orgId, order.id, ctx.now);
   return true;
 }

@@ -5,6 +5,7 @@ import { SummaryList, SummaryRow } from "../../../../components/settings-pattern
 import { Pill, SectionCard, SettingsFrame, secondaryButton } from "../../../../components/settings-screen.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { PaymentsView } from "../../../../lib/settings-types.ts";
+import { PayPalConnect } from "./paypal-connect.tsx";
 import { StripeConnect } from "./stripe-connect.tsx";
 import { CaptureSettings } from "./capture-settings.tsx";
 import { Acceptance } from "./acceptance.tsx";
@@ -48,6 +49,7 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
         </SummaryList>
       </SectionCard>
 
+      {gate.session.principal.role === "owner" && <PayPalConnect summary={res.data.paypalConnect} orgId={gate.session.principal.orgId} />}
       {res.data.connect && <StripeConnect summary={res.data.connect} orgId={gate.session.principal.orgId} />}
 
       <SectionCard title="Manual payment methods" description="Accept payments outside your online store, like bank deposits or cash on delivery">

@@ -25,6 +25,9 @@ export type CheckoutDeps = {
   hostedCardPrimary?: "nmi" | "authorizenet";
   hostedCard?: { provider: "nmi"; live: boolean; tokenizationKey: string }
     | { provider: "authorizenet"; live: boolean; apiLoginId: string; clientKey: string };
+  paypalPrimary?: boolean;
+  paypal?: import("../shop/payments.ts").Payments["paypal"];
+  paypalWallets?: readonly import("../shop/settings.ts").ExpressWallet[];
   braintreePrimary?: boolean;
   braintreeLive?: boolean;
   braintreeThreeDSecure?: "off" | "required" | "sca_only";
@@ -126,13 +129,16 @@ export function checkoutDepsFor(env: NodeJS.ProcessEnv, settings: ReturnType<typ
     fakeStripeOrigin: payments.stripeAccount ? undefined : fakeStripeOrigin(env),
     stripe: payments.stripe,
     registry: payments.registry,
-    scheduledRegistry: payments.braintreeLive === undefined && !payments.nmi && !payments.authorizenet ? undefined : payments.scheduledRegistry?.bind(payments),
+    scheduledRegistry: payments.braintreeLive === undefined && !payments.nmi && !payments.authorizenet && !payments.hasPayPalAccounts ? undefined : payments.scheduledRegistry?.bind(payments),
     hostedCardPrimary: settings.payments.primary === "nmi" || settings.payments.primary === "authorizenet" ? settings.payments.primary : undefined,
     hostedCard: settings.payments.primary === "nmi" && payments.nmi
       ? { provider: "nmi", live: payments.nmi.live, tokenizationKey: payments.nmi.tokenizationKey }
       : settings.payments.primary === "authorizenet" && payments.authorizenet
         ? { provider: "authorizenet", live: payments.authorizenet.live, apiLoginId: payments.authorizenet.apiLoginId, clientKey: payments.authorizenet.clientKey }
         : undefined,
+    paypalPrimary: settings.payments.primary === "paypal",
+    paypal: payments.paypal,
+    paypalWallets: checkout.expressButtonsEnabled === false ? ["paypal"] : checkout.expressWallets,
     braintreePrimary: settings.payments.primary === "braintree",
     braintreeLive: payments.braintreeLive,
     braintreeThreeDSecure: settings.braintree.threeDSecure ?? "off",

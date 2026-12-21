@@ -24,6 +24,7 @@ export type ThanksOrder = {
   shippingMinor: bigint;
   taxesIncluded?: boolean;
   taxMinor: bigint;
+  tipMinor?: bigint;
   totalMinor: bigint;
   financialStatus: string;
   /** `cancelled` once the order was ended (a failed payment, or a held order marked refunded). */
@@ -59,6 +60,7 @@ export type ThanksContext = {
   emailOnItsWay?: boolean;
   /** Where "Contact us" goes: a `mailto:` of the shop's address, or the shop's contact page. Null when the shop has set neither. */
   contact?: string | null;
+  receiptUrl?: string;
   /** ARCHWAY_DEV_ASSUME_CONSENT off a live deployment (src/ops/deployment.ts): the tracker assumes consent while no consent signal exists. */
   assumeConsent?: boolean;
   /** The shop's checkout theme as one style element (src/checkout/theme.ts themeRender); empty for the default look. */
@@ -182,7 +184,7 @@ export function thanksPage(order: ThanksOrder, ctx: ThanksContext): string {
   const summary = summaryHtml({
     currency: order.currency,
     lines: order.lines.map((l) => ({ title: l.title, variantTitle: l.variantTitle, quantity: l.quantity, lineMinor: l.unitPriceMinor * BigInt(l.quantity), imageUrl: l.imageUrl, imageAlt: l.imageAlt ?? l.title, attributes: l.attributes })),
-    subtotalMinor: order.subtotalMinor, discountMinor: order.discountMinor, discountCodes: order.discountCodes, shippingMinor: order.shippingMinor, taxesIncluded: order.taxesIncluded, taxMinor: order.taxMinor, totalMinor: order.totalMinor,
+    subtotalMinor: order.subtotalMinor, discountMinor: order.discountMinor, discountCodes: order.discountCodes, shippingMinor: order.shippingMinor, taxesIncluded: order.taxesIncluded, taxMinor: order.taxMinor, tipMinor: order.tipMinor, totalMinor: order.totalMinor,
   }).replace(' id="order-total" data-total', ' id="order-total"');
   // Only a confirmed order is mailed a confirmation, and only when this server really sends mail to that address.
   const mail = stage === "confirmed"
@@ -197,7 +199,7 @@ export function thanksPage(order: ThanksOrder, ctx: ThanksContext): string {
 <main id="main" class="form-col"><div class="thanks-col">
 <header class="thanks-head"><span class="tick">${TICK}</span><div><p class="eyebrow">Confirmation ${esc(displayOrderName(order))}</p><h1>${name ? `Thank you, ${esc(name)}!` : "Thank you!"}</h1></div></header>
 <section class="box" aria-labelledby="status-h"><h2 id="status-h">${STAGE_TITLE[stage]}</h2><p class="lead">${thanksLead(order)}</p>${mail}</section>
-<section class="box" aria-labelledby="details-h"><h2 id="details-h">Order details</h2>${detailsHtml(order)}</section>${ctx.blocks?.html.thank_you_after_details ?? ""}
+<section class="box" aria-labelledby="details-h"><h2 id="details-h">Order details</h2>${detailsHtml(order)}${ctx.receiptUrl ? `<p><a href="${esc(ctx.receiptUrl)}">Print receipt</a></p>` : ""}</section>${ctx.blocks?.html.thank_you_after_details ?? ""}
 <div class="thanks-foot"><p class="help">${help}</p><a class="button primary" href="${esc(ctx.storefrontUrl)}">Continue shopping</a></div>
 </div></main>
 <aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">

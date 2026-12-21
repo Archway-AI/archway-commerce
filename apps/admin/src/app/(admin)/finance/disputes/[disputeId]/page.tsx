@@ -39,7 +39,7 @@ export default async function DisputePage({ params }: { params: Promise<{ disput
   const needsResponse = awaitsEvidence(d.status) && !d.evidenceSentOn;
   const canSubmit = needsResponse && d.canSubmitEvidence && session.principal.kind !== "agent";
   const provider = disputeProviderLabel(d.paymentProvider);
-  const evidenceLocation = provider === "Stripe" ? provider : `your ${provider} dashboard`;
+  const evidenceLocation = provider === "PayPal" ? "the PayPal Resolution Center" : provider === "Stripe" ? provider : `your ${provider} dashboard`;
   const guarantee = d.fraudGuarantee;
   const dashboardUrl = safeExternalUrl(d.providerDashboardUrl ?? d.stripeDashboardUrl);
   const dashboardLink = dashboardUrl ? (

@@ -16,6 +16,7 @@ import { latestAssessment, assessmentView } from "./risk.ts";
 import { fenceView } from "./fence.ts";
 import { editsOf, fulfillmentOrdersOf, fulfillmentsOf } from "./views.ts";
 import { listReturns } from "../returns/store.ts";
+import { hasStill, stillUrl } from "../catalog/media-view.ts";
 
 export const FINANCIAL_STATUSES = ["pending", "authorized", "paid", "partially_refunded", "refunded", "voided"] as const;
 export type FinancialStatus = (typeof FINANCIAL_STATUSES)[number];
@@ -49,6 +50,7 @@ export type OrderRow = typeof orders.$inferSelect;
 
 /** The money of an order. All amounts are minor units (cents) as strings, in the order's currency. */
 const totals = (o: OrderRow) => ({
+  ...(o.tipMinor > 0n && { tipMinor: str(o.tipMinor) }),
   subtotalMinor: str(o.subtotalMinor), discountMinor: str(o.discountMinor), shippingMinor: str(o.shippingMinor), taxMinor: str(o.taxMinor),
   // Shopify's total: an imported order's holds what its returns kept as fees (0 on a native order; orders/imported-refunds.ts).
   totalMinor: str(shopifyTotalMinor(o)), capturedMinor: str(o.capturedMinor), refundedMinor: str(o.refundedMinor),
@@ -344,13 +346,13 @@ export function orderFilter(ref: string) {
 }
 
 function orderLineImages(db: Queryable, orgId: string, orderId: string) {
-  return db.selectDistinctOn([orderLines.id], { lineId: orderLines.id, url: media.url })
+  return db.selectDistinctOn([orderLines.id], { lineId: orderLines.id, url: sql<string>`${stillUrl(sql`${media}`)}` })
     .from(orderLines)
     .leftJoin(variants, and(eq(variants.orgId, orderLines.orgId), eq(variants.id, orderLines.variantId)))
     .innerJoin(products, and(eq(products.orgId, orderLines.orgId), eq(products.id, sql`coalesce(${orderLines.productId}, ${variants.productId})`)))
-    .innerJoin(media, and(eq(media.orgId, products.orgId), eq(media.productId, products.id), eq(media.kind, "image")))
+    .innerJoin(media, and(eq(media.orgId, products.orgId), eq(media.productId, products.id), hasStill(sql`${media}`)))
     .where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, orderId)))
-    .orderBy(orderLines.id, sql`(${variants.productId} = ${products.id} and ${variants.mediaId} = ${media.id}) desc nulls last`, media.position, media.legacyId);
+    .orderBy(orderLines.id, sql`(${variants.productId} = ${products.id} and ${variants.mediaId} = ${media.id}) desc nulls last`, sql`(${media.kind} = 'image') desc`, media.position, media.legacyId);
 }
 
 export async function getOrder(db: Queryable, orgId: string, ref: string, { includeLineImages = false }: { includeLineImages?: boolean } = {}) {

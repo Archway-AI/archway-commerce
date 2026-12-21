@@ -2,7 +2,7 @@
 
 Question: what would a Shopify merchant miss on day one running a store on Archway, in the back of house? Storefront API parity is tracked separately under `conformance/COVERAGE.md`.
 
-**Baseline and refresh:** Originally audited 6 Dec 2026 at `08c40b0`, refreshed 21 Dec 2026 at schema `db/0864`. Every `done` and `partial` status below cites live source files in `src/**` and `apps/admin/**`.
+Originally audited 6 Dec 2026 at `08c40b0`. This review covers schema `db/0870`, Payments Wave 5, Notifications parity, Wave A (Z1–Z5) and Wave B (D1–D4). Implementation status and live activation are tracked separately.
 
 **Status:** done = available through the API and merchant admin where applicable. partial = core capability shipped with documented remaining gaps. missing = not built yet. out = intentionally out of scope (B2B companies, POS, Shopify Flow).
 **Size:** S under a day with no new table, M a few days or a migration, L a sprint or more.
@@ -21,7 +21,11 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Orders | Free-text order search (name, customer name, SKU) | done | `src/orders/queries.ts`, `src/orders/search.test.ts` | | |
 | Orders | Saved views / sort / pagination by other keys | done | `src/admin/orders-sort.test.ts`, `apps/admin/src/app/api/views/route.ts` | | |
 | Orders | Packing slip (data and printable page) | done | `src/fulfillment/packing-slip.ts`, `src/fulfillment/slip-html.ts`, `apps/admin/src/app/(admin)/orders/packing-slips/page.tsx` | | |
-| Orders | Invoice / receipt PDF or printable page | missing | Draft orders have payment links and emails. Standalone print HTML remains open. | M | Wave 5C |
+| Orders | 5C · Invoice / receipt PDF or printable page | done | `src/orders/invoice.ts`, `src/orders/admin.ts` (HTML, PDF and JSON order invoices, PR #303), `src/orders/invoice.test.ts` | | |
+| Payments | 5A · Direct PayPal Complete Payments and seller onboarding | done | `db/0865_paypal_complete_payments.sql`, `src/payments/paypal-connect.ts`, `src/checkout/paypal.ts`, `apps/admin/src/app/(admin)/settings/payments/paypal-connect.tsx` | | |
+| Payments | 5B · Cart and product page express checkout and Adyen wallets | done | `src/checkout/express.ts`, `src/checkout/assets/express-embed.js`, `src/checkout/assets/providers/adyen.js` | | |
+| Payments | 5C · Braintree and Adyen dispute evidence | done | `src/finance/dispute-evidence.ts`, `src/payments/evidence.ts`, `apps/admin/src/app/(admin)/finance/disputes/[disputeId]/evidence-form.tsx` | | |
+| Orders | Z4 · Conversion attribution summary and mobile table scrolling | done | `apps/admin/src/lib/conversion-summary.ts`, `apps/admin/tests/unit/conversion-summary.test.ts`, `apps/admin/tests/unit/table-overflow.test.ts` | | |
 | Orders | Timeline with staff comments and event history | done | `src/orders/comments.ts`, `src/orders/timeline.ts` | | |
 | Orders | Risk analysis / fraud flag | done | `src/orders/risk.ts`, `src/fraud/signifyd-adapter.ts`, `src/fraud/nofraud-adapter.ts`, `apps/admin/src/app/(admin)/orders/[id]/risk-card.tsx` | | |
 | Orders | Manual payment capture (authorize then capture) | done | `src/orders/capture.ts`, `src/orders/authorization-expiry.ts`, `db/0863_manual_payment_capture.sql`, `apps/admin/src/app/(admin)/orders/[id]/authorization-panel.tsx` | | |
@@ -36,9 +40,9 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Orders | Fulfilment orders and multi-location moves | done | `src/fulfillment/orders.ts`, `src/fulfillment/move.ts`, `src/fulfillment/holds.ts`, `src/fulfillment/services.ts` | | |
 | Orders | Local pickup / local delivery | done | `src/fulfillment/local-delivery.ts`, `apps/admin/src/app/(admin)/settings/local-delivery/page.tsx`, `apps/admin/src/app/(admin)/settings/shipping/pickup/page.tsx` | | |
 | Orders | Order export (CSV) | done | `src/importer/export-routes.ts` (`GET /orders/export.csv`) | | |
-| Products | Bulk edit / CSV import and export | partial: 6-resource CSV export and Shopify CSV/API import done; no spreadsheet-style in-admin bulk editor | `src/importer/**`, `src/admin/bulk.ts` | M | admin |
+| Products | Z2 · Spreadsheet bulk editor, CSV import and export | done | `src/admin/bulk-edit.ts`, `apps/admin/src/app/(admin)/products/bulk/bulk-editor.tsx`, `src/importer/routes.ts`, `src/importer/export-routes.ts` | | |
 | Products | Variants (up to 2048, 3 options) | done | `src/admin/variants.ts`, `src/admin/options.ts` | | |
-| Products | Media (images, order, alt text) | partial: images, ordering, alt text, and variant media done; video and 3D media missing | `src/admin/media.ts`, `src/admin/variant-media.test.ts` | M | media |
+| Products | Z3 · Images, video, external video, 3D models, ordering and alt text | done | `src/admin/media.ts`, `src/admin/product-media-kinds.test.ts`, `src/catalog/media-view.ts`, `apps/admin/src/app/(admin)/products/product-media.tsx` | | |
 | Products | SEO title and description | done | `src/admin/input.ts` | | |
 | Products | Status draft / active / archived | done | `src/admin/input.ts` | | |
 | Products | Scheduled publish date | done | `src/admin/catalog.ts`, `src/ops/publish-job.ts` | | |
@@ -57,7 +61,7 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Customers | Tags | done | `src/customer/profile-input.ts`, `src/customer/admin-profile.test.ts` | | |
 | Customers | Notes | done | `src/customer/profile-input.ts`, `src/customer/admin-profile.test.ts` | | |
 | Customers | Tax exempt and exemption certificates | done | `src/tax/order-tax.ts`, `src/customer/admin-tax.test.ts`, `apps/admin/src/app/(admin)/customers/[id]/consent-tax-card.tsx` | | |
-| Customers | Segments | missing | No saved dynamic segment query builder | L | later |
+| Customers | D3 · Shared dynamic segments, rule builder, preview and membership | done | `db/0869_customer_segments.sql`, `src/customer/segments.ts`, `src/customer/segments-routes.ts`, `apps/admin/src/app/(admin)/segments/segments-workspace.tsx` | | |
 | Customers | Merge two customers | done | `src/customer/admin-merge.test.ts`, `apps/admin/src/app/(admin)/customers/merge/page.tsx` | | |
 | Customers | B2B companies | out | Out of scope | | |
 | Discounts | Code and automatic, percentage, fixed, buy X get Y, free shipping | done | `db/0007_pricing.sql`, `src/pricing/**`, `src/functions/**` | | |
@@ -65,23 +69,32 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Shipping | Zones, flat, weight, price rates | done | `db/0007_pricing.sql`, `apps/admin/src/app/(admin)/settings/shipping/` | | |
 | Shipping | Shipping profiles (per product rates) | done | `src/fulfillment/profiles.ts`, `src/fulfillment/multi-profile.ts` | | |
 | Shipping | Carrier-calculated rates | done | `src/fulfillment/live-rates.ts`, `src/fulfillment/adapters/shipengine-rates-labels.ts`, `src/fulfillment/adapters/easypost-rates-labels.ts` | | |
-| Shipping | Shipping labels and 3PL fulfillment | done | `src/fulfillment/labels.ts`, `src/fulfillment/adapters/shipbob.ts`, `src/fulfillment/adapters/shipstation.ts` | | |
+| Shipping | Shipping labels and 3PL fulfillment | done | `src/fulfillment/labels.ts`, `src/fulfillment/managed-shipping.ts`, `src/fulfillment/adapters/shipbob.ts`, `src/fulfillment/adapters/shipstation.ts` | | |
+| Shipping | Z5 · ShipBob sandbox selection, connection probes and deep vendor verification | done | `src/fulfillment/adapters/shipbob.ts`, `src/shop/payment-probes.ts`, `scripts/verify-vendor-sandboxes.ts` | | |
+| Shipping | D4 · EasyPost ReferralCustomer accounts, merchant wallet by default, optional consolidated metering and fee ledger | done | `db/0870_archway_shipping_managed.sql`, `src/fulfillment/easypost-referral.ts`, `src/fulfillment/label-ledger.ts`, `apps/admin/src/app/(admin)/settings/shipping/managed-shipping-card.tsx`, `docs/archway-shipping.md` | | |
 | Taxes | Automatic tax providers (Stripe Tax, Avalara, Anrok) | done | `src/tax/status.ts`, `src/tax/avalara-adapter.ts`, `src/tax/anrok-adapter.ts` | | |
-| Taxes | Manual tax rates per region and tax-inclusive prices | done | `src/tax/routes.ts`, `src/tax/quote.ts`, `db/0858` (TAX-02 proven) | | |
+| Taxes | Manual tax rates per region and tax-inclusive prices | done | `src/tax/routes.ts`, `src/tax/quote.ts`, `db/0858_tax_inclusive_pricing.sql` (TAX-02 proven) | | |
+| Taxes | Z4 · Canadian provincial registration guard | done | `apps/admin/src/app/(admin)/settings/taxes/regions-data.ts`, `apps/admin/tests/unit/taxes.test.ts` | | |
 | Notifications | Order confirmation, refund, shipping confirmation and update, login code, abandoned checkout | done | `src/email/deliver.ts`, `src/notifications/catalogue.ts`, `src/abandoned/compose.ts` | | |
 | Notifications | Order cancelled, return received, gift card issued, draft order invoice, local pickup ready | done | `src/notifications/catalogue.ts` (auto-sent topics wired in `src/email/deliver.ts`) | | |
-| Notifications | Staff alerts: new order, return request, low stock | partial: `staff_new_order` auto-sent; `staff_new_return_request` and `staff_low_stock` editable/testable templates (`topic: null`, not auto-sent yet) | `src/notifications/catalogue.ts`, `apps/admin/src/app/(admin)/settings/notifications/staff/page.tsx` | S | notifications |
+| Notifications | Order edited, customer account invite, checkout payment error, payment dispute (staff) through the editable template engine | done | `src/notifications/deliver-hook.ts`, `src/email/deliver.ts` (`orders/edited`, `customer_invites/create`, `checkouts/payment_failed`, `disputes/create`) | | |
+| Notifications | Local pickup picked up; local delivery out for delivery, delivered and missed | done | `src/email/deliver.ts` `composeShipping` (pickup and local delivery orders' `fulfillments/update` status changes), `src/notifications/parity-delivery.test.ts` | | |
+| Notifications | D1 · Automatic welcome, return request confirmation, approval, decline, exchange, balance invoice, payment receipt, pending payment success and failure, store credit and return label | done | `src/notifications/catalogue.ts`, `src/email/deliver.ts`, `src/email/merchant-notifications.test.ts` | | |
+| Notifications | Editable templates for future events, including password reset and payment reminders | partial, preview and test send only | `src/notifications/catalogue.ts`, `src/notifications/samples.ts`, `src/notifications/routes.ts` | | |
+| Notifications | New order and three D1 staff alerts for return requests, low stock and new drafts. Concurrent claim indexes cover the expanded worker. | done | `src/email/topics.ts`, `src/email/merchant-notifications.test.ts`, `db/0867_outbox_email_claim_indexes_v2.sql`, `src/webhooks/outbox-claim-perf.test.ts` | | |
 | Notifications | Edit Liquid templates, brand theming, per-event on/off | done | `src/notifications/liquid.ts`, `src/notifications/copy.ts`, `apps/admin/src/app/(admin)/settings/notifications/` | | |
+| Notifications | Migrating large customised templates; common filters and aliases | done: 512 KiB source and output budget (time, step and memory limits unchanged), `money_without_trailing_zeros`, `shop_name`, `order_name`, `has_high_risks?` | `src/notifications/liquid.ts`, `src/notifications/deliver-hook.ts`, `src/notifications/liquid.test.ts` | | |
 | Checkout | Customer accounts (optional, required, off) | done | `src/shop/preferences.ts`, `src/customer/oauth.ts` | | |
 | Checkout | Shipping address phone, order processing (auto-fulfil, auto-archive) | done | `src/shop/preferences.ts`, `src/orders/processing.ts` | | |
-| Checkout | Tipping, order status page, terms notice | partial: order status page done; tipping missing; checkout policy links beside pay button queued | `src/checkout/thanks-page.ts`, `docs/launch/live-money-checklist.md` §15 | M | Wave 5D |
+| Checkout | 5D · Optional tipping, order status page and policy notice | done | `db/0866_checkout_tipping.sql`, `src/checkout/checkout-page.ts`, `src/checkout/thanks-page.ts` | | |
 | Checkout | Abandoned checkout recovery | done | `src/abandoned/**`, `apps/admin/src/app/(admin)/abandoned-checkouts/` | | |
-| Staff | Staff accounts, owner / staff roles, keys, approvals | partial: owner/staff roles plus `customer_pii` and `finance` key scopes done; granular per-resource staff permission sets missing | `src/governance/keys.ts`, `apps/admin/src/app/(admin)/users/` | L | governance |
+| Staff | D2 · Owner and staff keys, approvals, permission mode, resource scopes, role presets and access editor | done | `db/0868_staff_resource_scopes.sql`, `src/governance/staff-roles.ts`, `src/governance/staff-scopes.ts`, `apps/admin/src/app/(admin)/users/staff-manager.tsx`, `apps/admin/src/app/(admin)/users/access-editor.tsx` | | |
 | Staff | Activity log of staff actions | done | `src/governance/ledger.ts`, `apps/admin/src/app/(admin)/approvals/` | | |
 | Reports | Sales, by product, by variant, orders, AOV, returning customers, inventory, low stock | done | `src/reports/routes.ts` | | |
-| Reports | Sales by channel, discount, sessions, finance payouts and disputes, cohorts | partial: sales by channel, sales by discount, sessions, overview, and Finance payouts/transactions/disputes with CSV export done; customer cohort and tax-liability filing reports missing | `src/reports/routes.ts`, `src/finance/routes.ts` | M | reports |
+| Reports | Sales by channel and discount, sessions, payouts and disputes | done | `src/reports/routes.ts`, `src/finance/routes.ts` | | |
+| Reports | Z1 · Customer cohorts and tax liability with CSV export. Agent tax reads require `customer_pii`. | done | `src/reports/reports.ts`, `src/reports/routes.ts`, `src/reports/cohorts-tax.test.ts`, `apps/admin/src/app/(admin)/reports/[slug]/page.tsx` | | |
 | Settings | Store name, currency, country | partial: store name editable (`PATCH /shop`); base currency and country locked after setup by design | `src/shop/details.ts` | | |
-| Settings | Store email, address, phone, timezone, units, order-id format | done | `src/shop/details.ts`, `db/0490` | | |
+| Settings | Store email, address, phone, timezone, units, order-id format | done | `src/shop/details.ts`, `db/0490_settings_set1.sql` | | |
 | Settings | Policies (refund, shipping, privacy, terms) | done | `src/content/blog.ts`, `apps/admin/src/app/(admin)/settings/policies/` | | |
 | Settings | Domains | done | `src/shop/domain.ts`, `src/shop/domains-admin.ts`, `apps/admin/src/app/(admin)/settings/domains/page.tsx` | | |
 | Settings | Metafield and metaobject definitions | done | `src/governance/actions.ts`, `src/content/**` | | |
@@ -91,12 +104,11 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Markets | Multi-currency Markets, rounding rules, fixed-price overrides | done | `src/markets/**`, `apps/admin/src/app/(admin)/markets/` | | |
 | Out | B2B, POS, Shopify Flow | out | Intentionally out of scope | | |
 
-**Count (75 rows, counted by the first word of the status; refreshed 21 Dec 2026):** done 64, partial 7, missing 2, out 2.
+**88 rows** · 84 done, 2 partial, 0 missing, 2 out of scope.
 
 ## Remaining concrete gaps (21 Dec 2026)
 
-1. **[Payments Wave 5](../payments-wave5-express-paypal-polish-adr.md)** covers Direct PayPal PPCP (5A), Express Checkout Cart/PDP API and Adyen express buttons (5B), Braintree/Adyen dispute evidence and printable invoice/receipt (5C), and checkout tipping (5D).
-2. **Live vendor sandbox verification:** Stripe (+ Stripe Tax) and Braintree are live-sandbox verified; the remaining 12 adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Signifyd, NoFraud, Zonos, ShipEngine, EasyPost, ShipBob, ShipStation) are verified against unit/contract/fake servers pending sandbox credentials.
-3. **[Wave 4 activation](../payments-wave4-connect-capture-3ds-adr.md)** still requires human sign-off on the `V-W4-*` live sandbox checks for Connect, wallet domains, capture, Braintree 3DS2 and disputes.
-4. **Granular staff permission sets:** Owner/staff roles plus `customer_pii` and `finance` key scopes exist, along with full Shopify-style OAuth app scopes, but per-resource staff roles (for example orders-only packer) are not yet modeled.
-5. **Missing and partial features.** The two missing features are dynamic customer segments and printable invoices or receipts (Wave 5C). Partially implemented features still need a spreadsheet-style bulk product editor in Admin, video and 3D product media, customer cohort and tax-liability reports, and automatic delivery for the 10 `topic: null` notification templates (`order_edited`, `customer_account_invite`, `customer_account_welcome`, `customer_password_reset`, `return_request_confirmation`, `return_approved`, `return_declined`, `exchange_created`, `staff_new_return_request`, `staff_low_stock`).
+1. **Live vendor checks.** Stripe, Stripe Tax and Braintree have prior sandbox evidence. Run `scripts/verify-vendor-sandboxes.ts` with approved sandbox credentials for the remaining BYOK adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Signifyd, NoFraud, Zonos, ShipEngine, EasyPost, ShipBob and ShipStation). For [Archway Shipping](../archway-shipping.md), confirm the referral account response and signed webhook routing. Merchants must fund wallets directly through EasyPost until a funding screen or API is available.
+2. **Payment activation.** Obtain staging sign-off for [Wave 4 V-W4-*](../payments-wave4-connect-capture-3ds-adr.md) and verify the applicable live seller, wallet and dispute flows in the [Wave 5 checklist](../payments-wave5-express-paypal-polish-adr.md) before rollout.
+3. **Future notification triggers.** The entries with `topic: null` in `src/notifications/catalogue.ts` cover password reset, order links, payment reminders, gift card receipts, email change and marketing confirmations, customer contact, saved payment method add/update/restore requests and fulfillment requests. Pickup and local delivery already use `fulfillments/update` in `src/email/deliver.ts`, covered by `src/notifications/parity-delivery.test.ts`.
+4. **Store setup.** Base currency and country remain locked after setup by design. Merchants can edit the store name in `src/shop/details.ts`.

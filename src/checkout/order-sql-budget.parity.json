@@ -119,7 +119,8 @@
     "taxesIncluded": false,
     "taxCalculationId": null,
     "taxTransactionId": null,
-    "shopifyHistory": null
+    "shopifyHistory": null,
+    "tipMinor": "0n"
    }
   },
   "order": {
@@ -239,7 +240,8 @@
    "taxesIncluded": false,
    "taxCalculationId": null,
    "taxTransactionId": null,
-   "shopifyHistory": null
+   "shopifyHistory": null,
+   "tipMinor": "0n"
   },
   "lines": [
    {
@@ -707,7 +709,8 @@
     "taxesIncluded": false,
     "taxCalculationId": null,
     "taxTransactionId": null,
-    "shopifyHistory": null
+    "shopifyHistory": null,
+    "tipMinor": "0n"
    }
   },
   "order": {
@@ -827,7 +830,8 @@
    "taxesIncluded": false,
    "taxCalculationId": null,
    "taxTransactionId": null,
-   "shopifyHistory": null
+   "shopifyHistory": null,
+   "tipMinor": "0n"
   },
   "lines": [
    {
@@ -1435,7 +1439,8 @@
     "taxesIncluded": false,
     "taxCalculationId": null,
     "taxTransactionId": null,
-    "shopifyHistory": null
+    "shopifyHistory": null,
+    "tipMinor": "0n"
    }
   },
   "order": {
@@ -1555,7 +1560,8 @@
    "taxesIncluded": false,
    "taxCalculationId": null,
    "taxTransactionId": null,
-   "shopifyHistory": null
+   "shopifyHistory": null,
+   "tipMinor": "0n"
   },
   "lines": [
    {
@@ -2198,7 +2204,8 @@
     "taxesIncluded": false,
     "taxCalculationId": null,
     "taxTransactionId": null,
-    "shopifyHistory": null
+    "shopifyHistory": null,
+    "tipMinor": "0n"
    }
   },
   "order": {
@@ -2318,7 +2325,8 @@
    "taxesIncluded": false,
    "taxCalculationId": null,
    "taxTransactionId": null,
-   "shopifyHistory": null
+   "shopifyHistory": null,
+   "tipMinor": "0n"
   },
   "lines": [
    {
@@ -2634,7 +2642,8 @@
     "taxesIncluded": false,
     "taxCalculationId": null,
     "taxTransactionId": null,
-    "shopifyHistory": null
+    "shopifyHistory": null,
+    "tipMinor": "0n"
    }
   },
   "order": {
@@ -2754,7 +2763,8 @@
    "taxesIncluded": false,
    "taxCalculationId": null,
    "taxTransactionId": null,
-   "shopifyHistory": null
+   "shopifyHistory": null,
+   "tipMinor": "0n"
   },
   "lines": [
    {

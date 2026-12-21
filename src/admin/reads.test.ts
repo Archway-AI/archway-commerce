@@ -347,7 +347,7 @@ describe("admin list reads", () => {
         assert.equal(text.includes(hashKey(k.key)), false, "its hash");
         assert.equal(text.includes(k.key.slice(4, 20)), false, "any stretch of it");
       }
-      for (const row of res.json.keys as Json[]) assert.deepEqual(Object.keys(row).sort(), ["createdAt", "display", "expiresAt", "id", "keyPrefix", "kind", "onBehalfOf", "principalId", "revokedAt", "role", "scopes", "status"]);
+      for (const row of res.json.keys as Json[]) assert.deepEqual(Object.keys(row).sort(), ["createdAt", "display", "expiresAt", "id", "keyPrefix", "kind", "onBehalfOf", "permissionMode", "principalId", "revokedAt", "role", "scopes", "status"]);
     });
 
     test("only an owner may list: staff and agents get 403; the shop's keys never show under another shop", async () => {

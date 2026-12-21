@@ -197,7 +197,6 @@
    "bigint: BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor)": 1,
    "bigint: BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
    "to-number: Number(c.shippingMinor)": 1,
-   "bigint: BigInt(quote.amount_total) - c.totalMinor": 1,
    "bigint: c.totalMinor += tax": 1,
    "bigint: remaining -= amount": 1,
    "bigint: wanted - share": 1,
@@ -268,8 +267,7 @@
   "src/email/templates.ts": {
    "number-amount: Number(minor) / 10 ** digits": 1,
    "scale: 10 ** digits": 1,
-   "bigint: l.unitMinor * BigInt(l.quantity)": 1,
-   "negate: -minor": 1
+   "bigint: l.unitMinor * BigInt(l.quantity)": 1
   },
   "src/events/shopify/accounts.ts": {
    "to-number: Number(legacy)": 2,

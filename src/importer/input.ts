@@ -5,13 +5,15 @@
 //   orders     OrderCreateOrderInput (email, currency, processedAt, financialStatus, lineItems: [OrderCreateLineItemInput], shippingLines, transactions,
 //              shippingAddress, billingAddress, note, tags, customer, sourceIdentifier, discountCode), plus `fulfillments` and `refunds` as the
 //              Order object's own fields in a bulk export. Money is an integer of minor units (`priceMinor`) as in the rest of /admin/v1.
-//   media      CreateMediaInput (originalSource, alt, mediaContentType)
+//   media      CreateMediaInput (originalSource, alt), with `kind` for mediaContentType and the preview and sources of a video or 3D model
 // A bad request is a WriteError (400) naming the field; Shopify's userErrors shape is {field, message, code} in the 4xx body (see routes.ts).
 import { object, readers, UserError, uuid, WriteError } from "../admin/input.ts";
 import { canonicalLocale, checkProfile, normalizePhone } from "../customer/profile-input.ts";
 import { smsConsentInput } from "../customer/sms-consent.ts";
 import { parseExemptions } from "../customer/tax-exemptions.ts";
 import { tagList } from "../orders/common.ts";
+import { parseExternalVideo } from "../catalog/external-video.ts";
+import { ALLOWED_MEDIA_TYPES, isSafeStoredPath, mediaKindOf, mimeForExtension } from "../storage/port.ts";
 import type { Fields, FieldsOptions } from "../admin/input.ts";
 
 const { fields, optional, nullable, list, oneOf, text, nonempty, int32, minor, bool } = readers;
@@ -26,7 +28,7 @@ const when = (value: unknown, field: string) => {
   if (Number.isNaN(d.getTime())) throw new WriteError(400, `${field} must be an ISO 8601 date and time`);
   return d;
 };
-/** CreateMediaInput.originalSource: where the image can be fetched from, an http(s) URL. */
+/** CreateMediaInput.originalSource: where the file can be fetched from, an http(s) URL. */
 const imageSource = (value: unknown, field: string) => {
   const v = nonempty(value, field).trim();
   try {
@@ -157,9 +159,71 @@ export function orderImportInput(input: Fields) {
 }
 export type OrderImport = ReturnType<typeof orderImportInput>;
 
+const MEDIA_KINDS = ["image", "video", "external_video", "model_3d"] as const;
+type MediaKind = (typeof MEDIA_KINDS)[number];
+const MAX_MEDIA_SOURCES = 10;
+const typeOfUrl = (url: string) => mimeForExtension(URL.parse(url, "https://media.invalid")!.pathname);
+
+const pixels = (value: unknown, field: string) => {
+  const v = int32(value, field);
+  if (v === 0) throw new UserError(400, `${field} must be at least 1`, { field });
+  return v;
+};
+/** A picture's address: https, or this server's own `/media/<org>/<file>` path. Never the address of a video or model file. */
+const pictureUrl = (value: unknown, field: string) => {
+  const v = nonempty(value, field).trim();
+  const [, orgId, filename] = /^\/media\/([^/]+)\/([^/]+)$/.exec(v) ?? [];
+  const url = URL.parse(v);
+  const allowed = orgId ? isSafeStoredPath(orgId, filename) : url?.protocol === "https:" && !url.username && !url.password;
+  if (!allowed || v.length > 2048) throw new UserError(400, `${field} must be an https URL or a /media/ path`, { field });
+  if ((mediaKindOf(typeOfUrl(v)) ?? "image") !== "image") throw new UserError(400, `${field} must be an image, not a video or 3D model`, { field });
+  return v;
+};
+const mediaMime = (value: unknown, field: string) => {
+  const v = nonempty(value, field).trim().toLowerCase();
+  if (!mediaKindOf(v)) throw new UserError(400, `${field} must be one of ${Object.keys(ALLOWED_MEDIA_TYPES).join(", ")}`, { field });
+  return v;
+};
+const mediaFormat = (value: unknown, field: string) => {
+  const v = nonempty(value, field).trim().toLowerCase();
+  if (!/^[a-z0-9]{1,16}$/.test(v)) throw new UserError(400, `${field} must be a short file format, for example mp4`, { field });
+  return v;
+};
+const mediaSource = (value: unknown, field: string) => fields(object(value, field), {
+  url: imageSource, mimeType: mediaMime, format: optional(mediaFormat), width: optional(nullable(pixels)), height: optional(nullable(pixels)),
+}, { prefix: field });
+
+/**
+ * One item of a product's media. `kind` left out means an image for a new item and no change for one the product has, so a caller that knows only
+ * images still works. With a kind, the file's type and address must fit it, and an external video's address becomes the one built from its id.
+ */
+function mediaItem(value: unknown, field: string) {
+  const m = fields(object(value, field), {
+    originalSource: imageSource, alt: optional(nullable(text)), kind: optional(oneOf(...MEDIA_KINDS)),
+    previewUrl: optional(nullable(pictureUrl)), previewWidth: optional(nullable(pixels)), previewHeight: optional(nullable(pixels)),
+    mimeType: optional(nullable(mediaMime)), sources: optional(list(mediaSource)),
+    variantSkus: optional(list(nonempty)), variantIds: optional(list(uuid)),
+  }, { prefix: field });
+  const refuse = (name: string, message: string): never => { throw new UserError(400, `${field}.${name} ${message}`, { field: `${field}.${name}` }); };
+  const kind: MediaKind = m.kind ?? "image";
+  if (kind === "external_video") {
+    if (m.mimeType || m.sources?.length) refuse(m.mimeType ? "mimeType" : "sources", "is not used for an external video");
+    const video = parseExternalVideo(m.originalSource) ?? refuse("originalSource", "must be an https YouTube or Vimeo video URL");
+    return { ...m, originalSource: video.embedUrl };
+  }
+  if (m.mimeType && mediaKindOf(m.mimeType) !== kind) refuse("mimeType", `does not fit the kind ${kind}`);
+  if (m.sources?.length && kind === "image") refuse("sources", "is only for a video or a 3D model");
+  if ((m.sources?.length ?? 0) > MAX_MEDIA_SOURCES) refuse("sources", `must have at most ${MAX_MEDIA_SOURCES} entries`);
+  m.sources?.forEach((s, i) => { if (mediaKindOf(s.mimeType) !== kind) refuse(`sources[${i}].mimeType`, `does not fit the kind ${kind}`); });
+  if (!m.kind) return m;
+  const urlType = typeOfUrl(m.originalSource);
+  if (urlType && mediaKindOf(urlType) !== kind) refuse("originalSource", `is a ${urlType} file, which does not fit the kind ${kind}`);
+  return { ...m, mimeType: m.mimeType === undefined ? urlType ?? undefined : m.mimeType };
+}
+
 export const mediaInput = (input: Fields) => {
   const read = fields(input, {
-    media: list((v, f) => fields(object(v, f), { originalSource: imageSource, alt: optional(nullable(text)), variantSkus: optional(list(nonempty)), variantIds: optional(list(uuid)) }, { prefix: f })),
+    media: list(mediaItem),
     replace: optional(bool),
   });
   return { ...read, replace: read.replace ?? false };

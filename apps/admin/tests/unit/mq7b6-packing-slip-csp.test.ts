@@ -43,7 +43,7 @@ test("the page the admin serves carries that policy and no referrer", async () =
 });
 
 test("print invoice fetches one authenticated order as script-free, private HTML", async () => {
-  const fetch = vi.fn(async (_url: unknown, _init?: RequestInit) => new Response("<h1>INV-#1001</h1>"));
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("<h1>INV-#1001</h1>"));
   vi.stubGlobal("fetch", fetch);
   const res = await GET(new Request("https://admin.example.test/api/packing-slips?document=invoice&orders=1001"));
   expect(String(fetch.mock.calls[0]?.[0])).toMatch(/\/orgs\/fixture-org\/orders\/1001\/invoice$/);

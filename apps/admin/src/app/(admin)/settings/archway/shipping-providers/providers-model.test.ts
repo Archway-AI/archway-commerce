@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { saveSettings } from "../../../../../components/settings-kit.tsx";
 import {
-  CHANNEL_ID, SECRET_NAMES, formFrom, insecureOrigin, providerSettingsPatch, providersViewFrom, publicOrigin, secretStatus, secretSubmission, validateProviderForm, webhookEndpoint,
+  CHANNEL_ID, SECRET_NAMES, formFrom, insecureOrigin, providerSettingsPatch, providersViewFrom, publicOrigin, secretStatus, secretSubmission, trackingOptions, validateProviderForm, webhookEndpoint,
   type ProviderForm,
 } from "./providers-model.ts";
 import { draftAfterSubmit } from "./providers-secret-field.tsx";
@@ -31,6 +31,13 @@ describe("providers view", () => {
     expect(providersViewFrom({ settings: { "shipping.trackingProvider": "fedex" }, secrets: {} }, ORG, null).trackingProvider).toBe("none");
     expect(providersViewFrom({ settings: { "shipping.trackingProvider": null }, secrets: {} }, ORG, null).trackingProvider).toBe("none");
     expect(providersViewFrom({ settings: {}, secrets: {} }, ORG, null).trackingProvider).toBe("none");
+  });
+
+  it("shows Archway Shipping while the shop uses it, and never offers it here otherwise", () => {
+    const view = providersViewFrom({ settings: { "shipping.trackingProvider": "archway_shipping" }, secrets: {} }, ORG, null);
+    expect(view.trackingProvider).toBe("archway_shipping");
+    expect(trackingOptions(view.trackingProvider).map((o) => o.value)).toEqual(["none", "shipengine", "easypost", "archway_shipping"]);
+    expect(trackingOptions("easypost").map((o) => o.value)).toEqual(["none", "shipengine", "easypost"]);
   });
 
   it("knows all ten sealed shipping secrets", () => {

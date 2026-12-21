@@ -1,6 +1,10 @@
-// Minting and revoking keys over HTTP, for owners only (the people who already list keys with GET /keys and grant scopes in key-scopes.ts).
-//   POST /keys             cm.key.mint    {kind: person|agent, display, role?: owner|staff, onBehalfOf?, expiresAt?}  -> 201 {id, kind, role, display, ..., key}
-//   POST /keys/:id/revoke  cm.key.revoke                                                                              -> 200 {id, revoked: n}
+// Minting, revoking and scoping keys over HTTP, for owners only (the people who already list keys with GET /keys and grant scopes in key-scopes.ts).
+//   POST /keys             cm.key.mint       {kind: person|agent, display, role?: owner|staff, onBehalfOf?, expiresAt?, preset? | permissionMode?, scopes?}
+//                                                                                    -> 201 {id, kind, role, display, ..., key}
+//   POST /keys/:id/revoke  cm.key.revoke                                             -> 200 {id, revoked: n}
+//   POST /keys/:id/access  cm.key.access_set  {preset} | {permissionMode, scopes?}  -> 200 {keyId, permissionMode, scopes, changed}
+// A staff person's access (db/0868) is a mode and its scopes: `legacy_all` reaches what the role opens, `scoped` only the resource scopes it holds.
+// `preset` names one of keys.ts ROLE_PRESETS instead of spelling them out.
 // The secret is the answer's `once`: the caller who ran the action gets `key` in the response and nothing else ever holds it. The database keeps
 // its sha256, the stored request and its receipts keep the key's id and display name. A replay of a stored mint answers without `key`.
 // A key cannot revoke itself or any other key of its own person: an owner must not lock their own door; another owner's key does that.
@@ -13,7 +17,8 @@ import type { Write } from "../content/executors.ts";
 import type { Tx } from "../db/client.ts";
 import { govKeys, outbox } from "../db/schema.ts";
 import { credentialOf } from "./auth.ts";
-import { createKey, KeyError } from "./keys.ts";
+import { accessRefusal, createKey, isRolePresetName, isScope, KeyError, PERMISSION_MODES, ROLE_PRESETS } from "./keys.ts";
+import type { PermissionMode, Scope, StaffAccess } from "./keys.ts";
 import { GovernanceError, principalIdOf } from "./port.ts";
 import type { Params } from "./port.ts";
 import type { Executors } from "./run.ts";
@@ -24,11 +29,30 @@ const requireOwner = (c: Parameters<typeof credentialOf>[0], what: string) => {
   return actor;
 };
 
-export type MintPlan = { kind: "person" | "agent"; display: string; role?: "owner" | "staff"; onBehalfOf?: string; expiresAt?: string };
+export type MintPlan = { kind: "person" | "agent"; display: string; role?: "owner" | "staff"; onBehalfOf?: string; expiresAt?: string; permissionMode?: PermissionMode; scopes?: Scope[] };
+
+/** Reads a staff key's access from `preset`, or from `permissionMode` and `scopes`; undefined when none is given. Every mistake is a 400 that names the field. */
+export function accessInput(body: { preset?: unknown; permissionMode?: unknown; scopes?: unknown }): StaffAccess | undefined {
+  const { preset, permissionMode, scopes } = body;
+  if (preset !== undefined) {
+    if (permissionMode !== undefined || scopes !== undefined) throw new WriteError(400, "preset sets permissionMode and scopes: give one or the other");
+    if (!isRolePresetName(preset)) throw new WriteError(400, `preset must be one of ${Object.keys(ROLE_PRESETS).join(", ")}`);
+    return { permissionMode: ROLE_PRESETS[preset].permissionMode, scopes: [...ROLE_PRESETS[preset].scopes] };
+  }
+  if (permissionMode === undefined) {
+    if (scopes !== undefined) throw new WriteError(400, "scopes come with a permissionMode");
+    return undefined;
+  }
+  if (!(PERMISSION_MODES as readonly unknown[]).includes(permissionMode)) throw new WriteError(400, `permissionMode must be ${PERMISSION_MODES.join(" or ")}`);
+  if (scopes !== undefined && !Array.isArray(scopes)) throw new WriteError(400, "scopes must be a list");
+  const bad = (scopes ?? []).find((scope) => !isScope(scope));
+  if (bad !== undefined) throw new WriteError(400, `scopes has an unknown scope: ${String(bad)}`);
+  return { permissionMode: permissionMode as PermissionMode, scopes: [...new Set((scopes ?? []) as Scope[])] };
+}
 
 /** Reads a mint request; every mistake is a 400 that names the field. */
 export function mintInput(body: Record<string, unknown>): MintPlan {
-  const { kind, display, role, onBehalfOf, expiresAt, ...rest } = body;
+  const { kind, display, role, onBehalfOf, expiresAt, preset, permissionMode, scopes, ...rest } = body;
   const extra = Object.keys(rest)[0];
   if (extra) throw new WriteError(400, `${extra} is not a field of a key`);
   if (kind !== "person" && kind !== "agent") throw new WriteError(400, "kind must be person or agent");
@@ -47,13 +71,26 @@ export function mintInput(body: Record<string, unknown>): MintPlan {
     if (new Date(expiresAt) <= new Date()) throw new WriteError(400, "expiresAt is in the past");
     plan.expiresAt = new Date(expiresAt).toISOString();
   }
+  const access = accessInput({ preset, permissionMode, scopes });
+  if (access) {
+    const refused = accessRefusal({ kind, role: kind === "agent" ? "agent" : plan.role! }, access);
+    if (refused) throw new WriteError(400, refused);
+    plan.permissionMode = access.permissionMode;
+    plan.scopes = [...access.scopes];
+  }
   return plan;
 }
 
+const planAccess = (plan: MintPlan): StaffAccess | undefined => (plan.permissionMode ? { permissionMode: plan.permissionMode, scopes: plan.scopes ?? [] } : undefined);
+
 async function mint(tx: Tx, orgId: string, plan: MintPlan) {
   try {
-    const made = await createKey(tx, { orgId, kind: plan.kind, display: plan.display, role: plan.role, onBehalfOf: plan.onBehalfOf, expiresAt: plan.expiresAt ? new Date(plan.expiresAt) : undefined });
-    await tx.insert(outbox).values({ orgId, id: randomUUIDv7(), topic: "keys/mint", payload: { key_id: made.id, kind: plan.kind, role: plan.kind === "agent" ? "agent" : plan.role, display: plan.display, on_behalf_of: plan.onBehalfOf ?? null, expires_at: plan.expiresAt ?? null } });
+    const access = planAccess(plan);
+    const made = await createKey(tx, { orgId, kind: plan.kind, display: plan.display, role: plan.role, onBehalfOf: plan.onBehalfOf, expiresAt: plan.expiresAt ? new Date(plan.expiresAt) : undefined, access });
+    await tx.insert(outbox).values({ orgId, id: randomUUIDv7(), topic: "keys/mint", payload: {
+      key_id: made.id, kind: plan.kind, role: plan.kind === "agent" ? "agent" : plan.role, display: plan.display, on_behalf_of: plan.onBehalfOf ?? null, expires_at: plan.expiresAt ?? null,
+      permission_mode: access?.permissionMode ?? "legacy_all", scopes: [...(access?.scopes ?? [])],
+    } });
     return made;
   } catch (error) {
     if (error instanceof KeyError) throw new WriteError(400, error.message);
@@ -75,6 +112,22 @@ export async function revoke(tx: Tx, orgId: string, keyId: string, requesterPrin
   return { id: keyId, revoked: done.length, status: "revoked" as const };
 }
 
+/** Sets a staff person's key's access. The same access again changes nothing and queues nothing. */
+export async function setAccess(tx: Tx, orgId: string, keyId: string, access: StaffAccess) {
+  const [key] = await tx.select().from(govKeys).where(and(eq(govKeys.orgId, orgId), eq(govKeys.id, keyId))).for("update");
+  if (!key) throw new WriteError(404, "Key not found");
+  if (key.kind !== "person" || key.role !== "staff") throw new WriteError(400, "only a staff person's key has access to set: an owner reaches everything and an agent key takes scopes with cm.key.scope_grant");
+  if (key.revokedAt) throw new WriteError(409, "this key is revoked");
+  const refused = accessRefusal(key, access);
+  if (refused) throw new WriteError(400, refused);
+  const scopes = [...access.scopes];
+  const same = key.permissionMode === access.permissionMode && key.scopes.length === scopes.length && scopes.every((scope) => key.scopes.includes(scope));
+  if (same) return { keyId, permissionMode: key.permissionMode, scopes: key.scopes, changed: false };
+  await tx.update(govKeys).set({ permissionMode: access.permissionMode, scopes }).where(and(eq(govKeys.orgId, orgId), eq(govKeys.id, keyId)));
+  await tx.insert(outbox).values({ orgId, id: randomUUIDv7(), topic: "keys/access_set", payload: { key_id: keyId, permission_mode: access.permissionMode, scopes, display: key.display } });
+  return { keyId, permissionMode: access.permissionMode, scopes, changed: true };
+}
+
 export const keyAdminExecutors = (write: Write): Executors => {
   return {
     "cm.key.mint": write(201, async (tx, org, p: Params) => {
@@ -83,6 +136,11 @@ export const keyAdminExecutors = (write: Write): Executors => {
       return { id: made.id, ...plan, key: made.key };
     }, ({ key, ...body }) => ({ body, once: { key } })),
     "cm.key.revoke": write(200, (tx, org, p: Params) => revoke(tx, org, uuid(p.keyId, "keyId"), p.requesterPrincipalId as string)),
+    "cm.key.access_set": write(200, (tx, org, p: Params) => {
+      const access = accessInput(p as { permissionMode?: unknown; scopes?: unknown });
+      if (!access) throw new WriteError(400, "permissionMode is required");
+      return setAccess(tx, org, uuid(p.keyId, "keyId"), access);
+    }),
   };
 };
 
@@ -95,6 +153,22 @@ export function registerKeyAdminRoutes(app: Hono, kit: AdminKit): void {
       if (!person || person.kind !== "person") throw new WriteError(400, "onBehalfOf must be the id of a person key of this shop");
     }
     return { plan };
+  }));
+  // Only an owner sets a staff key's access, so no staff member widens their own reach or anyone else's.
+  app.post(`${kit.org}/keys/:keyId/access`, kit.write("cm.key.access_set", async (orgId, body, c) => {
+    requireOwner(c, "set a staff key's access");
+    const { preset, permissionMode, scopes, ...rest } = body;
+    const extra = Object.keys(rest)[0];
+    if (extra) throw new WriteError(400, `${extra} is not a field of a key's access`);
+    const access = accessInput({ preset, permissionMode, scopes });
+    if (!access) throw new WriteError(400, "give a preset, or a permissionMode and scopes");
+    const keyId = kit.id(c, "keyId");
+    const [key] = await kit.db.select({ kind: govKeys.kind, role: govKeys.role }).from(govKeys).where(and(eq(govKeys.orgId, orgId), eq(govKeys.id, keyId)));
+    if (!key) throw new WriteError(404, "Key not found");
+    if (key.kind !== "person" || key.role !== "staff") throw new WriteError(400, "only a staff person's key has access to set: an owner reaches everything and an agent key takes scopes with cm.key.scope_grant");
+    const refused = accessRefusal(key, access);
+    if (refused) throw new WriteError(400, refused);
+    return { keyId, permissionMode: access.permissionMode, scopes: [...access.scopes] };
   }));
   app.post(`${kit.org}/keys/:keyId/revoke`, kit.write("cm.key.revoke", async (orgId, _body, c) => {
     const actor = requireOwner(c, "revoke a key");

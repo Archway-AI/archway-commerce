@@ -3,6 +3,7 @@
 // currency it reads and of the one it writes (Exponents), from the currency table (src/money/currencies.ts).
 //
 // `rate` always means: units of the presentment currency that one major unit of the shop currency buys.
+import { sumMinor } from "../money/money.ts";
 import { storedExponent } from "../money/currencies.ts";
 
 export type Rounding = "none" | "ends_99" | "ends_95" | "whole_unit";
@@ -75,13 +76,13 @@ export function marketUnitPrice(shopMinor: bigint, rate: bigint, adjustmentBp: n
  * The shop-currency amounts of an order paid in the presentment currency. Each part is converted on its own, and the total is their sum, so
  * the shop-money order adds up the way the presentment order does (a total converted on its own can differ from the sum of converted parts by a unit).
  */
-export function shopMoneyOf(parts: { subtotal: bigint; discount: bigint; shipping: bigint; tax: bigint }, rate: bigint, ex: Exponents) {
+export function shopMoneyOf(parts: { tip?: bigint; subtotal: bigint; discount: bigint; shipping: bigint; tax: bigint }, rate: bigint, ex: Exponents) {
   const subtotal = toShopMinor(parts.subtotal, rate, ex);
   // A discount never takes more than the items cost, in either currency.
   const discount = (() => { const d = toShopMinor(parts.discount, rate, ex); return d > subtotal ? subtotal : d; })();
   const shipping = toShopMinor(parts.shipping, rate, ex);
   const tax = toShopMinor(parts.tax, rate, ex);
-  return { subtotal, discount, shipping, tax, total: subtotal - discount + shipping + tax };
+  return { subtotal, discount, shipping, tax, total: sumMinor([subtotal - discount + shipping + tax, toShopMinor(parts.tip ?? 0n, rate, ex)]) };
 }
 
 /** The shop share of a presentment amount, using the frozen exchange rate when the order total is zero. */

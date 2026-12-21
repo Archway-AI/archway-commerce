@@ -1,5 +1,6 @@
 // Governed bulk admin operations:
 //   POST /tags/bulk             cm.tags.bulk_update     Shopify tagsAdd / tagsRemove across orders, products, or customers
+//   POST /products/bulk-edit    cm.product.bulk_edit    Edit products and their variants atomically
 //   POST /products/bulk-status  cm.product.bulk_status  Set status (active, draft, archived) on up to 100 products
 //   POST /orders/bulk-status    cm.order.bulk_status    Archive (close) or unarchive (open) up to 100 orders
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -13,6 +14,7 @@ import type { Executors } from "../governance/run.ts";
 import { setOrderOpen } from "../orders/archive.ts";
 import { addTags as addTagsAfter, orderPayload, queueEvent as queueOrderEvent, refuseImported, tagList } from "../orders/common.ts";
 import { syncProducts } from "../catalog/smart-collections.ts";
+import { planBulkEdit, runBulkEdit } from "./bulk-edit.ts";
 import { productSearch } from "./catalog.ts";
 import { queueProduct } from "./events.ts";
 import { object, readers, userError, uuid } from "./input.ts";
@@ -170,6 +172,7 @@ export async function runBulkOrderStatus(
 export function bulkExecutors(write: Write): Executors {
   return {
     "cm.tags.bulk_update": write(200, (tx, orgId, p: Params) => runBulkTags(tx, orgId, bulkTagsInput(p.body))),
+    "cm.product.bulk_edit": write(200, runBulkEdit),
     "cm.product.bulk_status": write(200, (tx, orgId, p: Params) => runBulkProductStatus(tx, orgId, bulkProductStatusInput(p.body))),
     "cm.order.bulk_status": write(200, (tx, orgId, p: Params) => runBulkOrderStatus(tx, orgId, bulkOrderStatusInput(p.body))),
   };
@@ -181,6 +184,7 @@ export function registerBulkRoutes(app: Hono, kit: AdminKit): void {
     bulkTagsInput(body);
     return { body };
   }));
+  app.post(`${org}/products/bulk-edit`, write("cm.product.bulk_edit", (orgId, body) => planBulkEdit(kit.db, orgId, body)));
   app.post(`${org}/products/bulk-status`, write("cm.product.bulk_status", async (_o, body) => {
     bulkProductStatusInput(body);
     return { body };

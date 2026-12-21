@@ -2,9 +2,13 @@
 // checks it makes before a save (the engine's own rules, src/shop/settings.ts ignoredReason), the bodies it sends, and the inbound webhook addresses
 // it shows. No React, fetch or next/* here, so a test can run all of it. A secret's value only ever passes through `secretSubmission`, never a view.
 
-export const TRACKING_PROVIDERS = ["none", "shipengine", "easypost"] as const;
+export const TRACKING_PROVIDERS = ["none", "shipengine", "easypost", "archway_shipping"] as const;
 export type TrackingProvider = (typeof TRACKING_PROVIDERS)[number];
-export const TRACKING_LABELS: Record<TrackingProvider, string> = { none: "None", shipengine: "ShipEngine", easypost: "EasyPost" };
+export const TRACKING_LABELS: Record<TrackingProvider, string> = { none: "None", shipengine: "ShipEngine", easypost: "EasyPost", archway_shipping: "Archway Shipping" };
+
+/** The choices of the tracking menu. Archway Shipping is turned on in Settings > Shipping and delivery, so it is listed only while the shop uses it. */
+export const trackingOptions = (current: TrackingProvider) =>
+  TRACKING_PROVIDERS.filter((value) => value !== "archway_shipping" || current === value).map((value) => ({ value, label: TRACKING_LABELS[value] }));
 
 export type WebhookProvider = "shipengine" | "easypost" | "shipbob" | "shipstation";
 

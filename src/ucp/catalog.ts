@@ -10,6 +10,7 @@ import { inventoryLevels, locations, variants as variantsTable } from "../db/sch
 import { fractionDigits, gid, inboundGid, parseGid } from "../format.ts";
 import { CAP, errorResult, EXT_FACETS, notFound, ucp } from "./envelope.ts";
 import type { Message } from "./envelope.ts";
+import { stillOf } from "../catalog/media-view.ts";
 
 export type CatalogDeps = { db: Db; orgId: string; storefrontUrl: string };
 type Json = Record<string, any>;
@@ -77,7 +78,8 @@ function productView(p: Product, shopUrl: string, bands: Map<string, Band>, vari
     options: p.options.map((o) => ({ name: o.name, values: o.values.map((val) => ({ label: val.name })) })),
     variants: variantsShown.map(({ v, inputs }) => {
       const view = variantView(p, v, bands, inputs);
-      const media = v.mediaId ? mediaById.get(v.mediaId) : undefined;
+      const own = v.mediaId ? mediaById.get(v.mediaId) : undefined;
+      const media = own && stillOf(own);
       return media ? { ...view, media: [{ type: "image", url: media.url, ...(media.alt ? { alt_text: media.alt } : {}) }] } : view;
     }),
   };

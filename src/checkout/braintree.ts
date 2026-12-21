@@ -103,27 +103,33 @@ function paymentPage(token: string, checkout: Created, live: boolean, saved: typ
 // A Venmo app switch can open the return URL in a new tab. Reuse the same frozen checkout
 // only with its original cart credentials and handle. Never apply a wallet result to a new cart.
 export async function resumeBraintree(db: Db, deps: CheckoutDeps, token: string, key: string, handle: string, origin?: string) {
+  const { row, checkout } = await walletCheckout(db, deps, token, key, handle, "braintree");
+  const gateway = await checkoutGateway(db, deps, row);
+  if (!gateway) throw unavailable();
+  return paymentPage(token, checkout, gateway.route.live, row, await cardPolicy(db, deps, row, gateway, origin), !!(await fastlaneDomainsFor(db, row.orgId, deps)));
+}
+
+export async function walletCheckout(db: Db, deps: CheckoutDeps, token: string, key: string, handle: string, provider: "paypal" | "braintree") {
   const [found] = await db.select({ saved: checkouts, buyerEmail: carts.buyerEmail, shopCountry: shops.country })
     .from(checkouts).innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
     .innerJoin(shops, eq(shops.orgId, checkouts.orgId))
     .where(and(eq(carts.token, token), eq(carts.keySha256, createHash("sha256").update(key).digest("hex")),
       eq(carts.status, "checking_out"), sql`${carts.version} = ${checkouts.cartVersion} + 1`,
       deps.paymentsShop ? eq(carts.orgId, deps.paymentsShop) : undefined,
-      eq(checkouts.checkoutHandle, handle), eq(checkouts.paymentProvider, "braintree"),
+      eq(checkouts.checkoutHandle, handle), eq(checkouts.paymentProvider, provider),
       eq(checkouts.version, 1), eq(checkouts.status, "open"), gt(checkouts.expiresAt, new Date()),
       isNull(checkouts.closeRequestedAt), isNull(checkouts.providerPaymentId)));
   const row = found?.saved;
   if (!row?.providerSessionId || !row.totalMinor || row.mode !== "payment" || row.taxMode !== "none" || (row.captureMethod === "automatic" && row.giftCardMinor !== 0n)) throw unavailable();
-  const gateway = await checkoutGateway(db, deps, row);
-  if (!gateway) throw unavailable();
-  return paymentPage(token, {
+  const checkout: Created = {
     landedCostMode: row.landedCostMode, landedCostMinor: landedMinor(row),
     kind: "created", giftCardMinor: row.giftCardMinor, captureMethod: row.captureMethod, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
-    subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
+    tipMinor: row.tipMinor, subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
     discountCodes: row.discountCodes, shipping: Boolean(row.shippingOptions), offer: row.shippingOptions, shipTo: [],
     taxMode: row.taxMode, mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE",
     deliveryAddress: row.giftDeliveryAddress, attributes: row.attributes, lines: row.lines as Created["lines"], expiresAt: row.expiresAt,
-  }, gateway.route.live, row, await cardPolicy(db, deps, row, gateway, origin), !!(await fastlaneDomainsFor(db, row.orgId, deps)));
+  };
+  return { row, checkout };
 }
 
 /** Save contact and claim exactly one revision before sending the nonce. A stale page cannot replace a sale in flight. */

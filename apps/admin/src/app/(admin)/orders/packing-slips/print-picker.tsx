@@ -34,7 +34,7 @@ export function PrintPicker({ orders }: { orders: Row[] }) {
         </a>
       }
     >
-      <div className="overflow-x-auto">
+      <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
         <table className="w-full border-collapse text-left text-sm">
           <thead>
             <tr className="border-b border-line text-xs text-muted">
@@ -61,9 +61,9 @@ export function PrintPicker({ orders }: { orders: Row[] }) {
                   <input type="checkbox" aria-label={`Select order #${o.number}`} checked={picked.has(o.number)} onChange={() => toggle(o.number)} />
                 </td>
                 <td className="py-2 pr-4 font-medium text-fg">#{o.number}</td>
-                <td className="py-2 pr-4 text-muted">{formatDateShort(o.created)}</td>
+                <td className="whitespace-nowrap py-2 pr-4 text-muted">{formatDateShort(o.created)}</td>
                 <td className="py-2 pr-4 text-muted">{o.email}</td>
-                <td className="py-2 pr-4">
+                <td className="whitespace-nowrap py-2 pr-4">
                   <StatusBadge label={o.paymentStatus} tone="neutral" />
                 </td>
                 <td className="py-2 text-right tabular-nums">{o.lineCount}</td>

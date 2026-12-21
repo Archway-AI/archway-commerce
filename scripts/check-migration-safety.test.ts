@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { describe, test } from "node:test";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkMigrationSql, scanMigrationsDir } from "./check-migration-safety.ts";
@@ -12,6 +13,69 @@ describe("check-migration-safety", () => {
   test("passes on all migrations above the historical watermark in db/", () => {
     const findings = scanMigrationsDir(join(REPO_ROOT, "db"));
     assert.deepEqual(findings, []);
+  });
+
+  test("single file audits catch the missing PUBLIC revoke in 0844 and accept 0849 and 0862", () => {
+    function audit(file: string) {
+      const sql = readFileSync(join(REPO_ROOT, "db", file), "utf8");
+      return checkMigrationSql(file, sql).filter(f => f.rule === "security-definer-public-revoke");
+    }
+    const findings = audit("0844_shop_myshopify_domain.sql");
+    assert.equal(findings.length, 1);
+    assert.match(findings[0]!.message, /base\.cm_preorg_domain_owner/);
+    assert.match(findings[0]!.message, /db\/0849_console_store_bindings\.sql/);
+    assert.match(findings[0]!.message, /db\/activation\/grant_app_role\.sql/);
+    assert.deepEqual(audit("0849_console_store_bindings.sql"), []);
+    assert.deepEqual(audit("0862_stripe_connect_standard.sql"), []);
+  });
+
+  test("only a matching PUBLIC revoke or a current exception covers a definer in a DO block", () => {
+    const sql = `SET lock_timeout = '5s';
+      DO $do$ BEGIN
+        CREATE FUNCTION base.lookup(text) RETURNS text SECURITY DEFINER LANGUAGE sql AS $fn$
+          SELECT 'REVOKE ALL ON FUNCTION base.lookup(text) FROM PUBLIC';
+        $fn$;
+        -- REVOKE EXECUTE ON FUNCTION base.lookup(text) FROM PUBLIC;
+        REVOKE ALL ON FUNCTION base.lookup_more(text) FROM PUBLIC;
+        REVOKE EXECUTE ON FUNCTION base.lookup(text) FROM another_role;
+      END $do$;`;
+    const audit = (source: string) => checkMigrationSql("db/0857_lookup.sql", source, "2026-12-16").map(f => f.rule);
+    assert.deepEqual(audit(sql), ["security-definer-public-revoke"]);
+    assert.deepEqual(audit(sql.replace("another_role", "PUBLIC")), []);
+    assert.deepEqual(audit(sql + " DO $$ BEGIN REVOKE EXECUTE ON FUNCTION base.lookup(text) FROM PUBLIC; END $$;"), []);
+    const allowed = sql.replace("CREATE", "-- guardrail-allow(migration-safety): local fixture expires=2027-01-01 approved=reviewer\nCREATE");
+    assert.deepEqual(audit(allowed), []);
+    assert.deepEqual(audit(allowed.replace("2027", "2025")), ["exception-format", "security-definer-public-revoke"]);
+  });
+
+  test("the default scan starts revoke checks after 0856 and a full audit includes older files", t => {
+    const dir = mkdtempDisposableSync(join(tmpdir(), "migration-safety-"));
+    t.after(() => dir.remove());
+    for (const number of ["0856", "0857"]) {
+      writeFileSync(join(dir.path, number + "_lookup.sql"), `SET lock_timeout = '5s';
+        CREATE FUNCTION base.lookup_${number}() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;`);
+    }
+    assert.deepEqual(scanMigrationsDir(dir.path).map(f => f.file), ["db/0857_lookup.sql"]);
+    assert.deepEqual(scanMigrationsDir(dir.path, { after: -1 }).map(f => f.file), ["db/0856_lookup.sql", "db/0857_lookup.sql"]);
+  });
+
+  test("both activation lists must include each preorg lookup even after a PUBLIC revoke", t => {
+    const dir = mkdtempDisposableSync(join(tmpdir(), "migration-safety-"));
+    t.after(() => dir.remove());
+    const activation = join(dir.path, "activation");
+    mkdirSync(activation);
+    const lookup = "base.cm_preorg_new_lookup(text)";
+    writeFileSync(join(dir.path, "0857_new_lookup.sql"), `SET lock_timeout = '5s';
+      CREATE FUNCTION ${lookup} RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT $1 $$;
+      REVOKE ALL ON FUNCTION ${lookup} FROM PUBLIC;`);
+    const lists = ["grant_app_role.sql", "revoke_public_lookups.sql"];
+    for (const missing of lists) {
+      for (const path of lists) writeFileSync(join(activation, path), path === missing ? `-- ${lookup}` : lookup);
+      const findings = scanMigrationsDir(dir.path);
+      assert.deepEqual(findings.map(f => f.rule), ["preorg-activation-parity"]);
+      assert.match(findings[0]!.message, /base\.cm_preorg_new_lookup/);
+      assert.ok(findings[0]!.message.includes(missing));
+    }
   });
 
   test("fails on a real past mistake: index built without CONCURRENTLY or lock_timeout", () => {
@@ -348,11 +412,13 @@ describe("expand-contract", () => {
     assert.match(result.stderr, /1 violation\(s\)/);
   });
 
-  test("the payment (0835-0843), shop domain, platform app and delivery index (0844-0848) migrations pass an explicit expand-contract audit", () => {
+  test("the explicit audit of 0835 through 0848 finds only the missing PUBLIC revoke", () => {
     const files = readdirSync(join(REPO_ROOT, "db")).filter(name => /^08(3[5-9]|4[0-8])_.*\.sql$/.test(name)).sort();
     assert.equal(files.length, 14, files.join(", "));
     const result = spawnSync(process.execPath, ["scripts/check-migration-safety.ts", "--expand-contract", ...files.map(name => join("db", name))],
       { cwd: REPO_ROOT, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /0844_shop_myshopify_domain\.sql:\d+ \[security-definer-public-revoke\]/);
+    assert.match(result.stderr, /1 violation\(s\)/);
   });
 });

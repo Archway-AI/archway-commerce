@@ -16,7 +16,7 @@ export const EVIDENCE_ACTION = "cm.finance.dispute_evidence.submit";
 export const isAuthorizationWrite = (action: string) => action === "cm.orders.capture" || action === "cm.orders.void";
 
 export const isRoutingWrite = (action: string) =>
-  action.startsWith("cm.payments.stripe_connect.") || action === "cm.payments.create_routing_rule" || action === "cm.payments.retire_routing_rule";
+  action.startsWith("cm.payments.paypal_connect.") || action.startsWith("cm.payments.stripe_connect.") || action === "cm.payments.create_routing_rule" || action === "cm.payments.retire_routing_rule";
 
 /** Around an executor: the requester must be a person. */
 export const personOnly = (what: string, run: Executor): Executor => async (ctx, params) => {

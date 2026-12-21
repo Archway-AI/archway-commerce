@@ -6,6 +6,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { paymentAccounts as accounts, shops } from "../db/schema.ts";
 import { connectDomainStatus } from "../payments/connect-domains.ts";
+import { paypalConnectEnabled, paypalPartnerConfig } from "../payments/paypal-connect-config.ts";
 import { connectEnabled } from "../payments/stripe-connect-config.ts";
 import { isolatedOrigin } from "../checkout/braintree-3ds.ts";
 import { checkoutOrigin } from "../checkout/origin.ts";
@@ -15,7 +16,7 @@ import type { AdminKit } from "../admin/kit.ts";
 import { isLivePaymentsAllowed } from "../payments/port.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
 import { isLiveStripeKey } from "./payments.ts";
-import { CAPTURE_METHODS, isAuthorizeNetSignatureKey, loadShopSettings } from "./settings.ts";
+import { CAPTURE_METHODS, isAuthorizeNetSignatureKey, loadShopSettings, paypalBindings } from "./settings.ts";
 import type { ShopSettings } from "./settings.ts";
 
 const set = (value: string | undefined) => Boolean(value?.trim());
@@ -37,7 +38,7 @@ export function providerReadiness(s: ShopSettings, env: NodeJS.ProcessEnv): Reco
     if (configured && live && !livePaymentsAllowed) problems.push("Live payments are off for this deployment.");
     return { configured, live, livePaymentsAllowed, usable: configured && problems.length === 0, problems };
   };
-  const credentials = (id: "nmi" | "authorizenet" | "zonos" | "signifyd" | "nofraud", keys: (string | undefined)[]) => {
+  const credentials = (id: "paypal" | "nmi" | "authorizenet" | "zonos" | "signifyd" | "nofraud", keys: (string | undefined)[]) => {
     const { environment } = s[id];
     const problems: string[] = [];
     const mode = environment === "production" || environment === "sandbox";
@@ -64,6 +65,7 @@ export function providerReadiness(s: ShopSettings, env: NodeJS.ProcessEnv): Reco
     signifyd: credentials("signifyd", [s.signifyd.apiKey]),
     nofraud: credentials("nofraud", [s.nofraud.apiKey]),
     nmi: credentials("nmi", [s.nmi.securityKey, s.nmi.tokenizationKey, s.nmi.webhookSigningKey]),
+    paypal: credentials("paypal", [s.paypal.clientId, s.paypal.clientSecret, s.paypal.merchantId, s.paypal.webhookId]),
     authorizenet: credentials("authorizenet", [s.authorizenet.apiLoginId, s.authorizenet.clientKey, s.authorizenet.transactionKey, s.authorizenet.signatureKey]),
     stripe: of("stripe", set(s.stripe.secretKey), isLiveStripeKey(s.stripe.secretKey?.trim()), []),
     braintree: of("braintree", [b.merchantId, b.merchantAccountId, b.publicKey, b.privateKey, b.environment].every(set), b.environment === "production", braintreeProblems),
@@ -71,7 +73,7 @@ export function providerReadiness(s: ShopSettings, env: NodeJS.ProcessEnv): Reco
   };
 }
 
-export const PAYMENT_NAMES: Record<PaymentProviderId, string> = { stripe: "Stripe", braintree: "Braintree", adyen: "Adyen", nmi: "NMI", authorizenet: "Authorize.Net" };
+export const PAYMENT_NAMES: Record<PaymentProviderId, string> = { stripe: "Stripe", braintree: "Braintree", adyen: "Adyen", nmi: "NMI", authorizenet: "Authorize.Net", paypal: "Direct PayPal" };
 type TaxReadiness = {
   provider: string;
   configured: boolean;
@@ -145,10 +147,42 @@ async function connectSummary(db: Db, orgId: string, env: NodeJS.ProcessEnv, byo
   };
 }
 
+async function paypalSummary(db: Db, orgId: string, env: NodeJS.ProcessEnv, byok: ProviderReadiness) {
+  const [row] = await db.select({ account: accounts, primary: shops.defaultPaymentAccountId }).from(accounts)
+    .innerJoin(shops, eq(shops.orgId, accounts.orgId))
+    .where(and(eq(accounts.orgId, orgId), eq(accounts.paymentProvider, "paypal")))
+    .orderBy(desc(sql`${accounts.retiredAt} is null`), desc(sql`${accounts.id} is not distinct from ${shops.defaultPaymentAccountId}`),
+      desc(sql`${accounts.id} is not distinct from ${shops.walletPaymentAccountId}`), desc(accounts.live), desc(accounts.updatedAt)).limit(1);
+  const account = row?.account;
+  const partner = account?.authMode === "oauth_partner";
+  const enabled = (mode: boolean) => partner && !account.retiredAt && mode === account.live
+    ? !!paypalPartnerConfig(mode, env) : paypalConnectEnabled(mode, env);
+  const testEnabled = enabled(false);
+  const liveEnabled = enabled(true);
+  const live = account?.live ?? (byok.configured ? byok.live : !testEnabled);
+  const disconnected = partner && !!account.retiredAt;
+  const usable = partner ? !disconnected && account.accepting && account.chargesEnabled === true && (live ? liveEnabled : testEnabled) : byok.usable;
+  const banner = !partner ? null : disconnected ? "PayPal is disconnected. Reconnect to accept new payments."
+    : !usable ? "PayPal payments are suspended. Check your seller permissions and email confirmation." : null;
+  return {
+    primary: !!account && account.id === row.primary, testEnabled, liveEnabled, live, usable, disconnected, banner,
+    authMode: account?.authMode ?? (byok.configured ? "byok" as const : null),
+    chargesEnabled: account?.chargesEnabled ?? false, detailsSubmitted: account?.detailsSubmitted ?? false,
+    capabilitiesSyncedAt: account?.capabilitiesSyncedAt?.toISOString() ?? null,
+    lastDisconnectedAt: account?.lastDisconnectedAt?.toISOString() ?? null,
+  };
+}
+
 export async function readPayments(db: Parameters<Parameters<AdminKit["read"]>[0]>[0], orgId: string, env: NodeJS.ProcessEnv = process.env) {
   const settings = await loadShopSettings(db, orgId);
   const ready = providerReadiness(settings, env);
-  const primary = primaryProvider(settings);
+  const paypalConnect = env.ARCHWAY_PAYPAL_PARTNER_ENABLED === "1" || paypalBindings(settings).some(row => row.authMode === "oauth_partner")
+    ? await paypalSummary(db, orgId, env, ready.paypal) : undefined;
+  const primary = paypalConnect?.primary ? "paypal" : primaryProvider(settings);
+  if (paypalConnect?.authMode === "oauth_partner") {
+    ready.paypal = { ...ready.paypal, configured: !paypalConnect.disconnected, live: paypalConnect.live,
+      usable: paypalConnect.usable, problems: paypalConnect.banner ? [paypalConnect.banner] : [] };
+  }
   const connect = env.ARCHWAY_STRIPE_CONNECT_ENABLED === "1" ? await connectSummary(db, orgId, env, ready.stripe.configured) : undefined;
   const method = settings.payments.captureMethod;
   const capture = {
@@ -169,7 +203,7 @@ export async function readPayments(db: Parameters<Parameters<AdminKit["read"]>[0
     // A Braintree wallet beside Stripe's cards adds its two methods; without one the answer is the one this route has always given.
     const wallet = settings.payments.walletProvider === "braintree" ? walletMethods(ready.braintree.usable) : [];
     return {
-      ...(connect && { connect }),
+      ...(connect && { connect }), ...(paypalConnect && { paypalConnect }),
       provider: {
         name: "Stripe",
         connected,
@@ -206,13 +240,15 @@ export async function readPayments(db: Parameters<Parameters<AdminKit["read"]>[0
   const valid = primary === "braintree" && isolatedOrigin({
     challengeOrigin: env.ARCHWAY_3DS_CHALLENGE_ORIGIN, checkoutOrigin: origin, tag: environmentTag(env, origin),
   }, r.live);
-  const methods = primary === "braintree"
+  const methods = primary === "paypal"
+    ? [{ id: "paypal", name: "PayPal, Venmo and Pay in 4", enabled: r.usable, detail: "PayPal shows eligible options for each buyer and order." }]
+    : primary === "braintree"
     ? [{ id: "braintree", name: "Cards through Braintree", enabled: r.usable,
       detail: `3D Secure 2 policy is ${settings.braintree.threeDSecure ?? "off"}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Cards requiring 3D Secure 2 stay unavailable until V-W4-3DS1 verifies live sandbox linkage.` }, ...walletMethods(r.usable)]
     : primary !== "adyen" ? [{ id: primary, name: "Cards through " + PAYMENT_NAMES[primary], enabled: r.usable, detail: "Cards requiring 3D Secure are unavailable." }]
     : [{ id: "adyen", name: "Cards and local methods through Adyen", enabled: r.usable, detail: "Adyen shows the methods your Adyen account turns on for each market." }];
   return {
-    ...(connect && { connect }),
+    ...(connect && { connect }), ...(paypalConnect && { paypalConnect }),
     provider: {
       id: primary,
       name: PAYMENT_NAMES[primary],

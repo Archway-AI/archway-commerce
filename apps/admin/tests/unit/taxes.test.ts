@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { breadcrumbsForPath, commandsForRole } from "../../src/lib/nav.ts";
 import {
   CA_PROVINCES,
+  CA_REGISTRATION_HELP,
   TAX_COUNTRIES,
   US_STATES,
   collectingBadge,
@@ -9,7 +10,9 @@ import {
   formatRegionName,
   formatRegistrationType,
   getCountryConfig,
+  getRegistrationSubdivisions,
   getSubdivisionsForCountry,
+  registrationStateFor,
 } from "../../src/app/(admin)/settings/taxes/regions-data.ts";
 
 describe("tax regions domain helpers", () => {
@@ -70,6 +73,25 @@ describe("tax regions domain helpers", () => {
     expect(getSubdivisionsForCountry("US")).toHaveLength(51);
     expect(getSubdivisionsForCountry("CA")).toHaveLength(13);
     expect(getSubdivisionsForCountry("GB")).toEqual([]);
+  });
+
+  it("offers only the provinces with their own sales tax for a Canadian provincial registration", () => {
+    expect(getRegistrationSubdivisions("CA", "province_standard").map((p) => p.code)).toEqual(["BC", "MB", "SK", "QC"]);
+    expect(getRegistrationSubdivisions(" ca ", "province_standard")).toHaveLength(4);
+    expect(getRegistrationSubdivisions("CA", "standard")).toHaveLength(13);
+    expect(getRegistrationSubdivisions("US", "state_sales_tax")).toHaveLength(51);
+  });
+
+  it("replaces a province the registration type does not offer", () => {
+    for (const code of ["ON", "NS", "NB", "NL", "PE", "AB", "NT", "NU", "YT"]) expect(registrationStateFor("CA", "province_standard", code)).toBe("BC");
+    expect(registrationStateFor("CA", "province_standard", "QC")).toBe("QC");
+    expect(registrationStateFor("DE", "standard")).toBe("");
+  });
+
+  it("explains which Canadian registration covers which tax", () => {
+    for (const name of ["Ontario", "Nova Scotia", "New Brunswick", "Newfoundland and Labrador", "Prince Edward Island", "British Columbia", "Manitoba", "Saskatchewan", "Quebec"]) {
+      expect(CA_REGISTRATION_HELP).toContain(name);
+    }
   });
 
   it("wires Taxes and duties into breadcrumbs and role commands", () => {

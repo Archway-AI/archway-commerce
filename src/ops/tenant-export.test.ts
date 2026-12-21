@@ -15,7 +15,7 @@ import { seedShop } from "../checkout/test-support.ts";
 import { restrictedTestDatabase } from "../db/rls-test-support.ts";
 import * as schema from "../db/schema.ts";
 import {
-  agentCheckouts, apps, appInstallations, appTokens, carts, checkouts, customerAccountClients, customers, customerTokens, draftOrders, giftCards,
+  agentCheckouts, apps, appInstallations, appTokens, carts, checkouts, customerAccountClients, customerSegments, customers, customerTokens, draftOrders, giftCards,
   govRequests, loginCodes, orders, outbox, paymentTransactions, products, shopDomains, shops, shopSecretProposals, shopSecrets, shopSettingsRows,
   urlRedirects, webhookSubscriptions,
 } from "../db/schema.ts";
@@ -92,7 +92,7 @@ describe("export classification (schema drift guard)", () => {
     assert.deepEqual(REDACTED_COLUMNS.cm__gov_requests, ["execution_result", "outcome", "params"]);
     assert.deepEqual(REDACTED_COLUMNS.cm__gov_receipts, ["detail"]);
     for (const name of ["cm__shop_secrets", "cm__shop_secret_proposals", "cm__app_tokens", "cm__app_auth_codes", "cm__gov_keys", "cm__customer_tokens",
-      "cm__login_codes", "cm__auth_codes", "cm__admin_session_revocations", "cm__content_previews", "cm__delegated_payment_tokens", "cm__outbox", "cm__provider_events"]) {
+      "cm__paypal_connect_states", "cm__stripe_connect_states", "cm__login_codes", "cm__auth_codes", "cm__admin_session_revocations", "cm__content_previews", "cm__delegated_payment_tokens", "cm__outbox", "cm__provider_events"]) {
       assert.ok(EXCLUDED_TABLES[name], `${name} is excluded`);
     }
     // Any column of the schema called like a raw secret is on an excluded table or redacted.
@@ -406,6 +406,9 @@ async function seedTenant(db: Parameters<typeof seedShop>[0], tag: string): Prom
 
   const customerId = randomUUID();
   await db.insert(customers).values({ orgId, id: customerId, legacyId: 7001n, email, firstName: `${tag}first` });
+  await db.insert(customerSegments).values({
+    orgId, name: "Tagged", queryAst: { combinator: "all", predicates: [{ field: "tag", op: "has", value: tag }] },
+  });
   const staff = await createKey(db, { orgId, kind: "person", role: "owner", display: `${tag} owner` });
 
   const appId = randomUUID(), installationId = randomUUID();
@@ -579,6 +582,9 @@ describe("two-shop export against Postgres", () => {
     assert.equal(count("cm__shops"), 1);
     assert.equal(count("cm__domains"), 2);
     assert.equal(count("cm__customers"), 1);
+    assert.equal(count("cm__customer_segments"), 1);
+    const segment = JSON.parse(readFileSync(join(dir, "cm__customer_segments.ndjson"), "utf8"));
+    assert.deepEqual(segment.query_ast, { combinator: "all", predicates: [{ field: "tag", op: "has", value: "alpha" }] });
     assert.equal(count("cm__products"), 1);
     assert.equal(count("cm__variants"), 2);
     assert.equal(count("cm__apps"), 1);

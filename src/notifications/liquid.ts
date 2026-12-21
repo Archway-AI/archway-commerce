@@ -6,7 +6,7 @@ import type { FS, Template } from "liquidjs";
 type FilterThis = { context: { getSync: (path: string[]) => unknown } };
 import { esc, formatMoney, oneLine } from "../email/templates.ts";
 import type { Rendered } from "../email/templates.ts";
-import { fractionDigits } from "../format.ts";
+import { fractionDigits, majorUnits } from "../format.ts";
 
 export class TemplateRenderError extends Error {
   readonly code: "SANDBOX_VIOLATION" | "LIMIT_EXCEEDED" | "SYNTAX_ERROR" | "RENDER_ERROR";
@@ -26,10 +26,14 @@ export type RenderLimits = {
   memoryLimit: number;
 };
 
+/**
+ * A merchant moving a heavily customised template from another platform may paste up to 512 KiB of source, and its mail may render up to 512 KiB.
+ * Time (renderLimitMs), steps (templateLimit) and filter memory (memoryLimit) stay as tight as before, so a bigger template is not a costlier loop.
+ */
 export const DEFAULT_RENDER_LIMITS: RenderLimits = {
-  maxSourceBytes: 64 * 1024,
+  maxSourceBytes: 512 * 1024,
   maxSubjectBytes: 1024,
-  maxOutputBytes: 256 * 1024,
+  maxOutputBytes: 512 * 1024,
   renderLimitMs: 250,
   templateLimit: 10_000,
   memoryLimit: 2_000_000,
@@ -88,8 +92,21 @@ function formatMoneyWithoutCurrency(minor: bigint, currency: string): string {
   return (Number(minor) / 10 ** digits).toFixed(digits);
 }
 
+/** The amount with its symbol, and with no fraction at all when the fraction is zero: 2500 USD is $25, 2550 USD is $25.50, 2500 JPY is ¥2,500. */
+export function formatMoneyWithoutTrailingZeros(minor: bigint, currency: string): string {
+  const amount = majorUnits(minor, currency);
+  const fraction = Number.isInteger(amount) ? 0 : fractionDigits(currency);
+  try {
+    return new Intl.NumberFormat("en-US", { style: "currency", currency, currencyDisplay: "narrowSymbol", minimumFractionDigits: fraction, maximumFractionDigits: fraction }).format(amount);
+  } catch {
+    return amount.toFixed(fraction);
+  }
+}
+
 const FORBIDDEN_TAGS = ["include", "render", "layout"] as const;
 
+// The parse cache keeps sources up to 64 KiB (every default and almost every edited template). A larger source, up to maxSourceBytes, is parsed
+// for each render on an engine of its own size and never cached, so a few pasted 500 KiB templates cannot push the shop's everyday ASTs out of memory.
 const MAX_CACHED_SOURCE_BYTES = 64 * 1024;
 const MAX_CACHED_TEMPLATES = 256;
 const MAX_TOTAL_SOURCE_BYTES = 2 * 1024 * 1024;
@@ -183,6 +200,13 @@ function createSandboxedEngine(escapeHtml: boolean, strictVariables: boolean, pa
     return formatMoney(minor, currency);
   });
 
+  engine.registerFilter("money_without_trailing_zeros", function (this: FilterThis, value: unknown, explicitCurrency?: unknown) {
+    const currency = typeof explicitCurrency === "string" && /^[A-Za-z]{3}$/.test(explicitCurrency) ? explicitCurrency.toUpperCase() : currencyFromFilter(this);
+    const minor = toMinor(value, currency);
+    if (minor === null) return "";
+    return formatMoneyWithoutTrailingZeros(minor, currency);
+  });
+
   engine.registerFilter("money_without_currency", function (this: FilterThis, value: unknown, explicitCurrency?: unknown) {
     const currency = typeof explicitCurrency === "string" && /^[A-Za-z]{3}$/.test(explicitCurrency) ? explicitCurrency.toUpperCase() : currencyFromFilter(this);
     const minor = toMinor(value, currency);
@@ -194,6 +218,8 @@ function createSandboxedEngine(escapeHtml: boolean, strictVariables: boolean, pa
 }
 
 const engines = new Map<string, ReturnType<typeof createSandboxedEngine>>();
+/** Engines for sources above the cache's size, one per mode at the default source limit; a caller's own larger limit gets a fresh engine. */
+const largeEngines = new Map<string, ReturnType<typeof createSandboxedEngine>>();
 type CacheEntry = { parsed: Template[]; sourceBytes: number; nodes: number };
 const parsedTemplates = new Map<string, CacheEntry>();
 let cachedSourceBytes = 0;
@@ -343,10 +369,12 @@ export function renderLiquidTemplate(
     // LiquidJS checks UTF-16 length at parse time. The UTF-8 checks above cover
     // tighter limits even on hits. Larger sources need a private parse limit.
     const sharedEngine = sourceBytes <= MAX_CACHED_SOURCE_BYTES;
-    let sandbox = sharedEngine ? engines.get(mode) : undefined;
+    const sharedLarge = !sharedEngine && limits.maxSourceBytes === DEFAULT_RENDER_LIMITS.maxSourceBytes;
+    let sandbox = sharedEngine ? engines.get(mode) : sharedLarge ? largeEngines.get(mode) : undefined;
     if (!sandbox) {
       sandbox = createSandboxedEngine(escapeHtml, strict, sharedEngine ? MAX_CACHED_SOURCE_BYTES : limits.maxSourceBytes);
       if (sharedEngine) engines.set(mode, sandbox);
+      else if (sharedLarge) largeEngines.set(mode, sandbox);
     }
     const { engine, frames } = sandbox;
     frames.push({ steps: 0, emittedBytes: 0, templateLimit: limits.templateLimit, maxOutputBytes });

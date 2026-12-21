@@ -71,6 +71,7 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
     },
   }));
   const { prevHref, nextHref } = pageHrefs("/products", params, loaded.nextCursor);
+  const bulkEdit = { label: "Bulk edit", action: "cm.product.bulk_edit", href: "/products/bulk" };
   const setStatus = (label: string, status: string, tone?: "danger") => ({
     label,
     action: "cm.product.bulk_status",
@@ -87,6 +88,7 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
       title="Products"
       icon={Tag}
       secondary={[
+        { ...bulkEdit, label: "Bulk edit page", href: `${bulkEdit.href}?ids=${items.map(p => p.id).join(",")}`, disabled: !items.length },
         { label: "Import", action: "cm.import.start", href: "/settings/migrate-from-shopify?focus=products" },
         { label: "Export", action: "products.export", href: exportHref("products", params) },
       ]}
@@ -130,6 +132,7 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
         ]}
         params={params}
         views={views}
+        selectionLink={bulkEdit}
         bulkActions={[
           setStatus("Set as active", "active"),
           setStatus("Set as draft", "draft"),

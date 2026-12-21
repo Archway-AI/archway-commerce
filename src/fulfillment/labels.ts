@@ -21,9 +21,11 @@ import { logger } from "../ops/log.ts";
 import { mailingAddress } from "../orders/address.ts";
 import type { MailingAddress } from "../orders/address.ts";
 import type { CaptureDeps } from "../orders/capture.ts";
-import { lockOrder } from "../orders/common.ts";
+import { lockOrder, queueEvent } from "../orders/common.ts";
 import { loadReturn } from "../returns/store.ts";
 import type { ShopSettings } from "../shop/settings.ts";
+import { MANAGED, managedAccount, managedKeyOfLabel, recordPurchase, recordVoid } from "./label-ledger.ts";
+import type { ShippingAccount } from "./label-ledger.ts";
 import { httpTestOrigin, LABEL_FORMATS, LabelPortError, redact, safeProviderUrl } from "./label-port.ts";
 import type { LabelFormat, LabelPort, LabelRequest, PurchasedLabel } from "./label-port.ts";
 import { buildCheckoutParcels } from "./live-rates.ts";
@@ -31,7 +33,7 @@ import type { PackageSize, PackLine } from "./live-rates.ts";
 import { ShippingRatePortError, validateParcel } from "./rate-port.ts";
 import type { Parcel, RateQuote } from "./rate-port.ts";
 import { captureBeforeShipping, isActive, requireShippingPayment, updateFulfillment } from "./service.ts";
-import { labelPortFromSettings, ratePortFromSettings } from "./shop-ports.ts";
+import { hostOf, labelKeyOf, labelPortFromSettings, ratePortFromSettings, voidPortFromSettings } from "./shop-ports.ts";
 import type { RateOptions } from "./shop-ports.ts";
 
 export type LabelRow = typeof shippingLabels.$inferSelect;
@@ -188,11 +190,10 @@ export function labelProviderOf(settings: ShopSettings, opts: RateOptions = {}):
 
 // ---- what a shipment is -----------------------------------------------------------------------
 
-const keyOf = (settings: ShopSettings, provider: string) =>
-  (provider === "shipengine" ? settings.shipping.shipengineApiKey : provider === "easypost" ? settings.shipping.easypostApiKey : undefined)?.trim() ?? "";
+const keyOf = (settings: ShopSettings, provider: string) => labelKeyOf(settings.shipping, provider) ?? "";
 /** A provider URL a person may open: https, or http on the injected loopback origin of a local mock provider. */
 const safeUrl = (raw: string | null, provider: string, opts: RateOptions) => {
-  const base = opts.baseUrls?.[provider as "shipengine" | "easypost"];
+  const base = opts.baseUrls?.[hostOf(provider)];
   return safeProviderUrl(raw, base ? httpTestOrigin(base) : undefined);
 };
 
@@ -342,7 +343,16 @@ async function lockTarget(tx: Tx, orgId: string, t: { orderId: string; returnId?
   return null;
 }
 
-type Claimed = { kind: "done" | "recover" | "buy"; row: LabelRow };
+/** `account`: the managed account the label is bought through, for the ledger; null with the shop's own provider key. */
+type Claimed = { kind: "done" | "recover" | "buy"; row: LabelRow; account: ShippingAccount | null };
+
+/** New postage on Archway Shipping needs an active account, and a live account needs a deployment that allows live payments. */
+function requireManagedPostage(account: ShippingAccount | null) {
+  if (account?.status !== "active") throw new UserError(409, "Archway Shipping is not active for this shop", { code: "ARCHWAY_SHIPPING_NOT_ENABLED" });
+  if (account.mode === "live" && process.env.ARCHWAY_ALLOW_LIVE_PAYMENTS !== "1") {
+    throw new UserError(409, "live postage is not allowed on this deployment", { code: "LIVE_POSTAGE_NOT_ALLOWED" });
+  }
+}
 
 /** The target's live label (pending, purchased or purchased_unreadable), if any; locked when read by the claim. */
 async function liveLabel(db: Queryable, orgId: string, t: LabelTarget, lock: boolean) {
@@ -366,19 +376,21 @@ async function claim(tx: Tx, orgId: string, input: BuyInput, provider: string): 
     throw new UserError(409, "This shipping label is no longer active. Reload the page.", { code: "LABEL_NOT_ACTIVE" });
   }
   await targetOf(tx, orgId, input.orderId, input, false, !!live);
+  const account = provider === MANAGED ? await managedAccount(tx, orgId) : null;
   if (live) {
     const { row, inFlight } = live;
     if (row.provider !== provider) {
       throw new UserError(409, `the target's label is with ${row.provider}, not the shop's provider now (${provider}): void or settle it there first`, { code: "LABEL_PROVIDER_CHANGED" });
     }
-    if (row.status === "purchased") return { kind: "done", row };
-    if (row.status === "purchased_unreadable") return { kind: row.providerLabelId ? "recover" : "done", row };
+    if (row.status === "purchased") return { kind: "done", row, account };
+    if (row.status === "purchased_unreadable") return { kind: row.providerLabelId ? "recover" : "done", row, account };
     const busy = () => new UserError(409, "a purchase of this label is waiting on the provider; try again in a few minutes", { code: "LABEL_PURCHASE_IN_PROGRESS" });
     if (inFlight) throw busy();
     const claimed = await move(tx, row, "pending", { lastError: null });
     if (!claimed) throw busy();
-    return { kind: "buy", row: claimed };
+    return { kind: "buy", row: claimed, account };
   }
+  if (provider === MANAGED) requireManagedPostage(account);
   if (order) await requireShippingPayment(tx, order, new Date());
   await refuseOverlap(tx, orgId, input);
   const direct = !input.rateId;
@@ -388,7 +400,7 @@ async function claim(tx: Tx, orgId: string, input: BuyInput, provider: string): 
     providerRateId: direct ? null : input.rateId!, providerShipmentId: direct ? null : input.shipmentId ?? null,
     carrierCode: input.carrierCode ?? null, serviceCode: input.serviceCode ?? null, serviceName: input.serviceName ?? null,
   }).returning();
-  return { kind: "buy", row };
+  return { kind: "buy", row, account };
 }
 
 /** What the provider answered a purchase or a read-back with, as the move it makes. */
@@ -459,14 +471,18 @@ async function clearTracking(tx: Tx, orgId: string, label: LabelRow, now: Date):
 }
 
 /** Moves the claimed row to the provider's answer under the target's lock. A row another caller moved meanwhile is answered as it is now. */
-async function finalize(db: Db, orgId: string, claimed: LabelRow, outcome: Outcome, opts: RateOptions): Promise<LabelRow> {
+async function finalize(db: Db, orgId: string, { row: claimed, account }: Pick<Claimed, "row" | "account">, outcome: Outcome, opts: RateOptions): Promise<LabelRow> {
   return withTx(db, async (tx) => {
     await lockTarget(tx, orgId, claimed);
     const [current] = await tx.select().from(shippingLabels).where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.id, claimed.id))).for("update");
     if (current.version !== claimed.version || (outcome.to === "pending" && current.status !== "pending")) return current;
     const moved = await move(tx, current, outcome.to, patchOf(outcome, current, current.provider, opts));
     if (!moved) return current;
-    if (moved.status === "purchased") await syncTracking(tx, orgId, moved, new Date());
+    if (moved.status === "purchased") {
+      await recordPurchase(tx, moved, account);
+      if (moved.direction === "return") await queueEvent(tx, orgId, "shipping_labels/return_purchased", { id: moved.id });
+      else await syncTracking(tx, orgId, moved, new Date());
+    }
     return moved;
   }, { orgId });
 }
@@ -493,7 +509,7 @@ export async function buyShippingLabel(db: Db, orgId: string, input: BuyInput, s
   }
   const claimed = await withTx(db, (tx) => claim(tx, orgId, input, port.provider), { orgId });
   if (claimed.kind === "done") return { label: labelView(claimed.row), reused: true };
-  if (claimed.kind === "recover") return { label: labelView(await recover(db, orgId, port, claimed.row, secret, opts)), reused: true };
+  if (claimed.kind === "recover") return { label: labelView(await recover(db, orgId, port, claimed, secret, opts)), reused: true };
 
   const row = claimed.row;
   let outcome: Outcome;
@@ -505,13 +521,13 @@ export async function buyShippingLabel(db: Db, orgId: string, input: BuyInput, s
       // The shipment could no longer be described, so nothing was asked of the provider this time. A fresh row (version 1) was never sent and is
       // failed; a re-claimed one may have been paid for by an earlier call, so it keeps its reference (pending) rather than letting the next purchase
       // move to a new reference and pay twice.
-      await finalize(db, orgId, row, row.version === 1 ? { to: "failed", error: e.message } : { to: "pending", error: e.message }, opts);
+      await finalize(db, orgId, claimed, row.version === 1 ? { to: "failed", error: e.message } : { to: "pending", error: e.message }, opts);
       throw e;
     }
     outcome = outcomeOfError(e, secret);
   }
   if (outcome.to !== "purchased") logger.warn("shipping.label_purchase", { orgId, provider: port.provider, reference: row.reference, outcome: outcome.to });
-  const done = await finalize(db, orgId, row, outcome, opts);
+  const done = await finalize(db, orgId, claimed, outcome, opts);
   if (outcome.to === "failed" && done.status === "failed") {
     throw new UserError(422, `the label provider refused the label and charged nothing: ${outcome.error}`, { code: "LABEL_REJECTED" });
   }
@@ -532,7 +548,8 @@ async function labelRequestOf(db: Db, orgId: string, row: LabelRow, input: BuyIn
 }
 
 /** Reads back a label the provider sold but whose answer could not be read. A provider that has no such label, or cannot answer now, leaves it as it is. */
-async function recover(db: Db, orgId: string, port: LabelPort, row: LabelRow, secret: string, opts: RateOptions): Promise<LabelRow> {
+async function recover(db: Db, orgId: string, port: LabelPort, claimed: Claimed, secret: string, opts: RateOptions): Promise<LabelRow> {
+  const { row } = claimed;
   let label: PurchasedLabel | null;
   try {
     label = await port.getLabel(row.providerLabelId!);
@@ -542,12 +559,15 @@ async function recover(db: Db, orgId: string, port: LabelPort, row: LabelRow, se
   if (!label) return row;
   const outcome = outcomeOfLabel(label, row.status);
   if (outcome.to === "failed") return row;
-  return finalize(db, orgId, row, outcome, opts);
+  return finalize(db, orgId, claimed, outcome, opts);
 }
 
 // ---- void -------------------------------------------------------------------------------------
 
-/** Asks the provider for the postage back. A voided label is answered as it is, with no provider call. */
+/**
+ * Asks the provider that sold the label for the postage back, whichever provider the shop uses now: a managed label through the account it was bought
+ * with, another through the shop's key for that provider. A voided label is answered as it is, with no provider call.
+ */
 export async function voidShippingLabel(db: Db, orgId: string, labelId: string, settings: ShopSettings, opts: RateOptions = {}): Promise<{ label: ShippingLabelView }> {
   const [row] = await withTx(db, (tx) => tx.select().from(shippingLabels).where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.id, labelId))), { orgId });
   if (!row) throw new UserError(404, "shipping label not found", { code: "NOT_FOUND" });
@@ -555,10 +575,14 @@ export async function voidShippingLabel(db: Db, orgId: string, labelId: string, 
   if (row.status === "pending" || row.status === "failed" || !row.providerLabelId) {
     throw new UserError(409, `a ${row.status} label${row.providerLabelId ? "" : " with no provider label id"} cannot be voided`, { code: "LABEL_NOT_VOIDABLE" });
   }
-  const port = labelPortFromSettings(settings, opts);
-  if (!port) throw notConfigured();
-  if (port.provider !== row.provider) throw new UserError(409, `the label was bought with ${row.provider}; the shop's provider is now ${port.provider}`, { code: "LABEL_PROVIDER_CHANGED" });
-  const secret = keyOf(settings, port.provider);
+  const accountKey = row.provider === MANAGED ? await managedKeyOfLabel(db, orgId, row.id) : null;
+  const port = voidPortFromSettings(settings, row.provider, opts, accountKey);
+  if (!port) {
+    const now = labelProviderOf(settings, opts);
+    if (!now) throw notConfigured();
+    throw new UserError(409, `the label was bought with ${row.provider}, and the shop no longer has its key; the shop's provider is now ${now}`, { code: "LABEL_PROVIDER_CHANGED" });
+  }
+  const secret = accountKey ?? keyOf(settings, row.provider);
   try {
     await port.voidLabel(row.providerLabelId);
   } catch (e) {
@@ -570,14 +594,29 @@ export async function voidShippingLabel(db: Db, orgId: string, labelId: string, 
     // The void may have reached the provider; voiding again is not an error there, so the request may be run again.
     throw Object.assign(new UserError(502, `the label provider did not confirm the void: ${message}`, { code: "LABEL_PROVIDER_ERROR" }), { outcomeUnknown: true });
   }
-  const done = await withTx(db, async (tx) => {
+  return { label: labelView(await settleVoid(db, orgId, row)) };
+}
+
+/** Moves a label the provider gave the postage back for to voided, once, with its ledger entry. */
+function settleVoid(db: Db, orgId: string, row: LabelRow, refundReference?: string | null): Promise<LabelRow> {
+  return withTx(db, async (tx) => {
     await lockTarget(tx, orgId, row);
-    const [current] = await tx.select().from(shippingLabels).where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.id, labelId))).for("update");
+    const [current] = await tx.select().from(shippingLabels).where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.id, row.id))).for("update");
     if (current.status === "voided") return current;
     const voided = await move(tx, current, "voided", { voidedAt: sql`now()` });
     if (!voided) return current;
+    await recordVoid(tx, voided, refundReference ?? voided.providerLabelId);
     await clearTracking(tx, orgId, voided, new Date());
     return voided;
   }, { orgId });
-  return { label: labelView(done) };
+}
+
+/**
+ * The managed provider reports a refund it completed (src/webhooks/shipping.ts). The label is voided when it still stands; one already voided, and a
+ * refund that names no label of the shop's, change nothing. Answers whether a label was voided.
+ */
+export async function recordManagedRefund(db: Db, orgId: string, refund: { id: string | null; providerLabelId: string }): Promise<boolean> {
+  const [row] = await withTx(db, (tx) => tx.select().from(shippingLabels).where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.provider, MANAGED),
+    eq(shippingLabels.providerLabelId, refund.providerLabelId), inArray(shippingLabels.status, ["purchased", "purchased_unreadable"]))), { orgId });
+  return row ? (await settleVoid(db, orgId, row, refund.id)).status === "voided" : false;
 }

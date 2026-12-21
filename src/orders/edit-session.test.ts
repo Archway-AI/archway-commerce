@@ -304,6 +304,10 @@ describe("staged order edits", () => {
     assert.notEqual(first.paymentUrl, second.paymentUrl);
     const [row] = await w.t.db.select().from(orderEdits).where(and(eq(orderEdits.orgId, w.shop.orgId), eq(orderEdits.id, done.orderEdit.id)));
     assert.equal(row.paymentUrl, second.paymentUrl);
+    const invoices = (await w.events("orders/edited")).filter(e => e.order_edit.id === row.id && e.order_edit.payment_link);
+    assert.deepEqual(invoices.map(e => e.order_edit.balance_minor), ["2000", "2000"]);
+    assert.notEqual(invoices[0].order_edit.session_digest, invoices[1].order_edit.session_digest);
+    assert.ok(!JSON.stringify(invoices).includes(second.paymentUrl));
     // Nothing owed, no link.
     const settled = await w.place([{ variant: w.shop.B, quantity: 1 }]);
     const s2 = await begin(settled);

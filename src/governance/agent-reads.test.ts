@@ -111,6 +111,13 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   // db/0831: a package's kind is one of three words; a variant's customs facts are digits and dots (an HS code) and two upper case letters (a country).
   "packages.kind": FIXED_LIST,
   // db/0833: a shipping label's direction, status and file format are each one of a few words.
+  "shipping_accounts.billing_mode": FIXED_LIST,
+  "shipping_accounts.mode": FIXED_LIST,
+  "shipping_accounts.provider": FIXED_LIST,
+  "shipping_accounts.status": FIXED_LIST,
+  "shipping_label_ledger.billing_mode": FIXED_LIST,
+  "shipping_label_ledger.currency": "a three-letter ISO currency code",
+  "shipping_label_ledger.entry_type": FIXED_LIST,
   "shipping_labels.direction": FIXED_LIST,
   "shipping_labels.status": FIXED_LIST,
   "shipping_labels.format": FIXED_LIST,
@@ -324,6 +331,8 @@ const SEED_VALUES: Readonly<Record<string, Readonly<Record<string, string>>>> = 
   product_recommendations: { recommended_product_id: "gen_random_uuid()" },
   payment_attempts: { stripe_payment_intent_id: "'pi_seed'", status: "'failed'", currency: "'CAD'" },
   redacted_emails: { email_sha256: "repeat('a', 64)" },
+  shipping_accounts: { provider: "'easypost_managed'" },
+  shipping_label_ledger: { currency: "'CAD'" },
   shipping_rates: { kind: "'flat'", zone_id: "gen_random_uuid()" },
   shipping_zones: { countries: "'{CA}'" },
   subscription_contracts: { status: "'cancelled'", stripe_subscription_id: "'sub_seed'" },
@@ -394,6 +403,9 @@ const UNREAD_TABLES: Readonly<Record<string, string>> = {
   product_recommendations: NOT_ON_V1,
   payment_accounts: NOT_ON_V1,
   stripe_connect_states: NOT_ON_V1,
+  paypal_connect_states: NOT_ON_V1,
+  shipping_accounts: "GET /shipping/managed gives the managed account's mode and status, never its id at the provider",
+  shipping_label_ledger: NOT_ON_V1,
   payment_consents: NOT_ON_V1,
   payment_merchant_accounts: NOT_ON_V1,
   payment_snapshots: NOT_ON_V1,
@@ -446,7 +458,7 @@ const NO_BODY: Readonly<Record<string, string>> = {
 };
 // The crawl must keep reaching the routes that leaked before; fewer answering routes means the setup broke, not that the data is safe.
 const ROUTES_FLOOR = 90;
-const MUST_CRAWL = ["/finance/transactions", "/functions/:functionId/runs", "/notifications/:handle", "/orders/:idOrNumber", "/customers/:customerId", "/approvals", "/approvals/:id", "/orders/:idOrNumber/timeline", "/orders/:idOrNumber/comments", "/returns/:returnId"];
+const MUST_CRAWL = ["/orders/:idOrNumber/invoice", "/finance/transactions", "/functions/:functionId/runs", "/notifications/:handle", "/orders/:idOrNumber", "/customers/:customerId", "/approvals", "/approvals/:id", "/orders/:idOrNumber/timeline", "/orders/:idOrNumber/comments", "/returns/:returnId"];
 
 let t: Awaited<ReturnType<typeof testDatabase>>;
 let app: Json; let orgId = ""; let owner = ""; let agent = "";
@@ -633,7 +645,7 @@ before(async () => {
 after(async () => { await t?.drop(); });
 
 test("finance read scope does not permit final evidence or Connect verification", async () => {
-  for (const path of ["/finance/disputes/dp_seed/evidence", "/payments/stripe-connect/verify"]) {
+  for (const path of ["/finance/disputes/dp_seed/evidence", "/payments/stripe-connect/verify", "/payments/paypal-connect/verify"]) {
     assert.equal((await call(agent, "POST", path, {})).status, 403);
   }
 });
@@ -775,7 +787,7 @@ test("an agent without customer_pii reads only the columns agent-readable.ts lis
         && keys.every((key) => k.def.includes(`jsonb_typeof((order_actions -> '${key}'::text)) = 'boolean'::text`)));
     }
     const col = name.slice(name.indexOf(".") + 1);
-    return checks.some((k) => k.name === name && (k.def.includes(`${col} = ANY (ARRAY[`) || k.def.includes(`(${col} = '`) || k.def.includes(`${col} ~ '^[0-9a-f]{64}$'`) || k.def.includes(`length(${col}) = 4`) || k.def.includes(`${col} <@ ARRAY[`) || k.def.includes(`${col} ~ '^[A-Z]{2}$'`) || k.def.includes(`${col} ~ '^[A-Za-z0-9_.:-]+$'`) || k.def.includes(`${col} ~ '^(sale|`) || k.def.includes(`${col} ~ '^[0-9]{4,12}(\\.[0-9]{1,4})*$'`)));
+    return checks.some((k) => k.name === name && (k.def.includes(`${col} = ANY (ARRAY[`) || k.def.includes(`(${col} = '`) || k.def.includes(`${col} ~ '^[0-9a-f]{64}$'`) || k.def.includes(`length(${col}) = 4`) || k.def.includes(`${col} <@ ARRAY[`) || k.def.includes(`${col} ~ '^[A-Z]{2}$'`) || k.def.includes(`${col} ~ '^[A-Z]{3}$'`) || k.def.includes(`${col} ~ '^[A-Za-z0-9_.:-]+$'`) || k.def.includes(`${col} ~ '^(sale|`) || k.def.includes(`${col} ~ '^[0-9]{4,12}(\\.[0-9]{1,4})*$'`)));
   };
   const refusedNames = refused.map((r) => r.slice(0, r.indexOf(":")));
   assert.deepEqual(refusedNames.filter((r) => !(r in CHECK_PINNED)), [], "a column refused its canary and CHECK_PINNED does not list it, so the crawl cannot see it: plant a value its CHECK accepts, or list it with the reason");

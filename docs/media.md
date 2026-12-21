@@ -1,10 +1,30 @@
 # Media storage and image transforms
 
-Archway Commerce stores uploaded images (admin **Content > Files**, product media uploads) in one of four storages. It can also resize them on the fly for `Image.url(transform:)` in the Storefront API, the Admin GraphQL API and the Customer Account API.
+Archway Commerce stores uploaded files (admin **Content > Files**, product media uploads) in one of four storages. It can also resize images on the fly for `Image.url(transform:)` in the Storefront API, the Admin GraphQL API and the Customer Account API.
 
 The default recipe needs no image SaaS: any S3-compatible store (or local disk on a developer machine) plus a signed imgproxy sidecar. See [Self-hosted: SeaweedFS and imgproxy](#self-hosted-seaweedfs-and-imgproxy).
 
 These are Archway Commerce settings, not Shopify parity. Shopify hosts every shop's files on its own CDN, so it has nothing to configure here. The settings API lists the `media` group under `archwayGroups` so an admin screen can tag it.
+
+## What a product can show
+
+| Kind (`kind`) | Upload types | Largest file |
+| --- | --- | --- |
+| `image` | PNG, JPEG, WebP, GIF, AVIF | 5 MiB |
+| `video` | MP4, WebM | 25 MiB |
+| `model_3d` | GLB, USDZ | 20 MiB |
+| `external_video` | A YouTube or Vimeo address, no upload | |
+
+An upload must be what it says: the type, the leading bytes and, for a video or model, the file name's extension must agree. A host or proxy in front of the engine or the admin may have a smaller request limit. Raise it to at least 26 MB for videos (35 MB when uploads are sent as base64 JSON).
+
+`PUT /admin/v1/orgs/:orgId/products/:productId/media` takes a list of `{ originalSource, alt, kind, previewUrl, previewWidth, previewHeight, mimeType, sources }`. Only `originalSource` is required.
+
+- `kind` left out means `image` for a new item, and no change for an item the product already has.
+- `external_video` takes https addresses on `youtube.com`, `www.youtube.com`, `youtu.be`, `vimeo.com` and `player.vimeo.com`. The engine stores the embed address it builds from the video's id, never the address as sent.
+- `previewUrl` is the still picture of a video or model: an https URL, or a stored file's `/media/<org>/<file>` path.
+- `sources` lists up to 10 files of a video or model as `{ url, mimeType, format, width, height }`. Without it, the item's own file is the one source.
+
+Thumbnails (`featuredImage`, the cart, checkout, feeds, inventory and order lines) show the first image. A product without one shows its first `previewUrl`. A video or model file is never given as an image.
 
 ## What you choose
 

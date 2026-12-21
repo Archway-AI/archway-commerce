@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, test, type TestContext } from "node:test";
 import { eq } from "drizzle-orm";
+import { withOrg } from "../db/org-scope.ts";
 import { checkouts, checkoutSettings, customerConsents, customers, orders, paymentTransactions, shops } from "../db/schema.ts";
 import { FakeStripe, deliver, fakeDeps, newCart, seedShop, sessionObject, stripeEvent, testApp, testDatabase } from "./test-support.ts";
 import type { Shop } from "./test-support.ts";
@@ -22,7 +23,7 @@ import { FakeAuthorizeNet } from "../payments/fake-authorizenet.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
 import { settingsFromEnv } from "../shop/settings.ts";
 import { paymentsFromSettings } from "../shop/payments.ts";
-import { providerAdapterUrl } from "./asset-names.ts";
+import { hashedName, providerAdapterUrl } from "./asset-names.ts";
 import { checkoutDepsFor } from "./config.ts";
 import { parseTheme, themeRender } from "./theme.ts";
 
@@ -37,7 +38,8 @@ describe("checkout page markup", () => {
   test("R10: the page carries one script, checkout.js, a module; Stripe.js is not a tag of the page, so no download can start before checkout.js's deadline and listeners exist", async () => {
     const app = testApp(t.db, fakeDeps(new FakeStripe()));
     const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }]);
-    const res = await app.request(`/checkout/${cart.token}?key=${cart.key}`);
+    const res = await withOrg(shop.orgId, () => app.request(`/checkout/${cart.token}?key=${cart.key}`));
+    assert.equal(res.status, 200);
     const html = await res.text();
     const head = /<head>([\s\S]*?)<\/head>/.exec(html)![1];
     const scripts = [...head.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)];
@@ -45,9 +47,16 @@ describe("checkout page markup", () => {
     assert.match(scripts[0][1], /type="module"/);
     assert.match(scripts[0][1], /src="[^"]*\/checkout\.[0-9a-f]{12}\.js"/, "checkout.js by its content-hashed name (asset-names.ts)");
     assert.equal(scripts[0][2], "", "no inline script");
-    const modules = ["analytics.js", "order-status.js", "fields.js"];
-    assert.equal(res.headers.get("link"), modules.map((file) => `</checkout-assets/${file}>; rel=modulepreload`).join(", "),
-      "the browser can fetch checkout.js imports together, with no hint for the payment SDK");
+    assert.equal(res.headers.get("link"), null, "the bundled page needs no module or SDK hints");
+    assert.doesNotMatch(head, /rel="modulepreload"/);
+    const url = /src="([^"]+)"/.exec(scripts[0][1])![1];
+    const entry = await app.request(url);
+    assert.equal(entry.status, 200);
+    assert.equal(entry.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    assert.equal(entry.headers.get("x-content-type-options"), "nosniff");
+    const source = await entry.text();
+    assert.equal(url, "/checkout-assets/" + hashedName("checkout.js", [source]));
+    assert.equal(source, readFileSync(new URL("checkout-stripe.js", ASSETS), "utf8"));
     assert.ok(!/stripe\.js|js\.stripe\.com/.test(html.replace(/<meta[^>]*>/g, "")), "the page names no Stripe.js URL; checkout.js does");
     // The policy stays strict: scripts from this server and Stripe's documented hosts only, nothing inline.
     const csp = res.headers.get("content-security-policy") ?? "";
@@ -88,7 +97,7 @@ describe("checkout.js", () => {
     on() {},
   });
   /** Just enough of a browser for checkout.js to reach its Stripe step. Returns what it did. */
-  async function runScript(opts: { stripeAtStart: boolean; stripe?: (key: string) => unknown; consent?: boolean; email?: string; fields?: Record<string, string>; root?: Record<string, string>; countries?: string[] }) {
+  async function runScript(opts: { bundled?: boolean; stripeAtStart: boolean; stripe?: (key: string) => unknown; consent?: boolean; email?: string; fields?: Record<string, string>; root?: Record<string, string>; countries?: string[] }) {
     const log = { replaced: [] as unknown[][], errors: [] as string[], stripeKeys: [] as string[], steps: [] as string[], inserted: [] as any[], removed: [] as any[], events: [] as any[] };
     // Each script element checkout.js creates for Stripe.js: it records the listeners it gets, and `steps` records the order of events.
     const scripts: any[] = [];
@@ -174,7 +183,7 @@ describe("checkout.js", () => {
     const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); }; // not setTimeout: a test may have replaced it
     // checkout.js loads its provider adapter (providers/stripe.js) lazily, from its closed registry, so the adapter's own timers start a few ticks
     // after the module itself has run: the recording lasts until the first flush is over.
-    try { await import(`${new URL("checkout.js", ASSETS).href}?run=${Math.random()}`); await flush(); } finally { globalThis.setTimeout = realSetTimeout; }
+    try { await import(`${new URL(opts.bundled ? "checkout-stripe.js" : "checkout.js", ASSETS).href}?run=${Math.random()}`); await flush(); } finally { globalThis.setTimeout = realSetTimeout; }
     /** The script finishes downloading; Stripe.js defines `Stripe` unless `defines` is false. */
     const finish = (script: any, defines = true) => { if (defines) win.Stripe = stripe; for (const fn of script.listeners.load ?? []) fn(); };
     const fail = (script: any) => { for (const fn of script.listeners.error ?? []) fn(); };
@@ -350,6 +359,34 @@ describe("checkout.js", () => {
     // The one place Stripe.js comes from: Stripe's own host, as a script with a src (nothing inline, nothing bundled or self-hosted).
     assert.equal(stripeScript.src, "https://js.stripe.com/endive/stripe.js");
     assert.equal(stripeScript.text + stripeScript.textContent, "");
+  });
+
+  test("the Stripe bundle arms the SDK deadline and listeners before download, then recovers once", async () => {
+    const page = await runScript({ bundled: true, stripeAtStart: false, root: { paymentProvider: "stripe" } });
+    const { log, scripts } = page;
+    const append = log.steps.indexOf("append");
+    for (const step of [`timer:${TIMEOUT}`, "listen:load", "listen:error"]) {
+      assert.ok(log.steps.indexOf(step) >= 0 && log.steps.indexOf(step) < append, step);
+    }
+    assert.equal(scripts[0].src, "https://js.stripe.com/endive/stripe.js");
+    page.fail(scripts[0]);
+    await page.flush();
+    assert.equal(page.pay.disabled, true);
+    assert.equal(scripts.length, 2);
+    page.finish(scripts[1]);
+    await page.flush();
+    paymentReady();
+    await page.flush();
+    assert.deepEqual(log.stripeKeys, ["pk_test_x"]);
+    assert.equal(page.retry.hidden, true);
+    assert.equal(page.shown(), "");
+  });
+
+  test("the Stripe bundle refuses a page for another provider", async () => {
+    const page = await runScript({ bundled: true, stripeAtStart: false, root: { paymentProvider: "adyen" } });
+    assert.deepEqual(page.log.inserted, []);
+    assert.match(page.shown(), LOAD_MESSAGE);
+    assert.equal(page.pay.disabled, true);
   });
 
   test("while Stripe.js loads, a small note says so, Pay now stays disabled and no error is shown", async () => {
@@ -1602,3 +1639,74 @@ async function verifyChallengeFlow(t: TestContext, expected: "iframe" | "popup")
     "client", "lookup", "removed", "confirm"]);
   assert.equal(peer.closed, fallback);
 }
+
+test("PayPal Smart Buttons load the partner SDK, filter eligibility and submit only the frozen order", async t => {
+  const { createAdapter } = await import(new URL("providers/paypal.js", ASSETS).href);
+  const grantPath = "/checkouts/cn/cart/grant", sessionId = "ORDER123", revision = sessionId + ".1";
+  const cspNonce = "n".repeat(32), provider = "paypal", handle = "a".repeat(64);
+  let submits = 0;
+  const pay = { form: { requestSubmit() { submits++; } } };
+  const payment = { replaceChildren() {}, appendChild() {} };
+  const root = {
+    dataset: { revision, sessionId, cspNonce, providerConfig: JSON.stringify({ provider, grantPath, handle, live: false }) },
+    querySelector: (selector: string) => selector === "#pay" ? pay : payment,
+  };
+  type Button = { fundingSource: string; createOrder(): string; onApprove(data: { orderID: string }): void };
+  const rendered: Button[] = [];
+  const paypal = { Buttons(options: Button) {
+    let checked = false;
+    return {
+      isEligible() { checked = true; return options.fundingSource !== "venmo"; },
+      render() {
+        assert.ok(checked);
+        assert.notEqual(options.fundingSource, "venmo");
+        rendered.push(options);
+      },
+      close() {},
+    };
+  } };
+  const doc = {
+    createElement() { return { setAttribute(k: string, value: string) { assert.equal(k, "data-csp-nonce"); assert.equal(value, cspNonce); } }; },
+    head: { appendChild(script: { src: string; nonce: string; onload(): void }) {
+      const url = new URL(script.src);
+      assert.equal(url.origin + url.pathname, "https://www.paypal.com/sdk/js");
+      assert.equal(url.searchParams.get("merchant-id"), "SELLER");
+      assert.equal(url.searchParams.get("client-id"), "platform");
+      assert.equal(url.searchParams.get("intent"), "authorize");
+      assert.equal(url.searchParams.get("enable-funding"), "paylater,venmo");
+      assert.equal(script.nonce, cspNonce);
+      script.onload();
+    } },
+  };
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  t.after(() => {
+    for (const key of ["window", "document", "location"]) {
+      if (previous[key]) Object.defineProperty(globalThis, key, previous[key]);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  });
+  Object.assign(globalThis, { document: doc, window: { paypal }, location: { search: "?key=cartkey" } });
+  const posts: object[] = [];
+  const request = async (path: string, init: RequestInit) => {
+    posts.push({ path, ...JSON.parse(String(init.body)) });
+    return Response.json(path === grantPath ? { provider, revision, live: false, currency: "USD", clientId: "platform",
+      merchantId: "SELLER", funding: ["paypal", "paylater", "venmo"], intent: "authorize" } : { state: "pending" });
+  };
+  const adapter = createAdapter({ root, request, loadError: "failed" });
+  await adapter.ready();
+  await adapter.mount();
+  await adapter.updateEmail("buyer@example.com");
+  assert.deepEqual(rendered.map(button => button.fundingSource), ["paypal", "paylater"]);
+  const button = rendered[0];
+  assert.equal(button.createOrder(), sessionId);
+  assert.throws(() => button.onApprove({ orderID: "WRONG" }));
+  assert.equal(submits, 0);
+  button.onApprove({ orderID: sessionId });
+  assert.equal(submits, 1);
+  assert.equal(await adapter.confirm(), "pending");
+  assert.deepEqual(posts, [
+    { path: grantPath, key: "cartkey", sessionId, revision },
+    { path: "/checkouts/cn/cart/confirm", key: "cartkey", sessionId, revision, orderID: sessionId, email: "buyer@example.com" },
+  ]);
+  adapter.destroy();
+});

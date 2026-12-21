@@ -1,4 +1,4 @@
-export function createExpressClient({ origin, cartToken, key, item, discountCode, marketHandle, onQuote, onError }) {
+export function createExpressClient({ origin, cartToken, key, item, discountCode, tip, marketHandle, onQuote, onError }) {
   const url = new URL(origin);
   const local = url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if ((!local && url.protocol !== "https:") || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
@@ -18,7 +18,7 @@ export function createExpressClient({ origin, cartToken, key, item, discountCode
         redirect: "error",
         referrerPolicy: "no-referrer",
         headers: params ? { Accept: "application/json", "Content-Type": "application/json" } : { Accept: "application/json" },
-        body: params ? JSON.stringify({ discountCode, marketHandle, ...params, ...source }) : undefined,
+        body: params ? JSON.stringify({ discountCode, tip, marketHandle, ...params, ...source }) : undefined,
       });
       const data = await response.json().catch(() => null);
       if (!response.ok || !data || typeof data !== "object" || data.error) {

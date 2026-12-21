@@ -22,6 +22,7 @@ import type { EventCtx, SessionLike } from "../checkout/orders.ts";
 import { assertStripeRoute } from "../payments/events.ts";
 import { findSessionByRequest, idempotencyMismatch, LATE_RETRY_MESSAGE, refusedByStripe, REQUEST_METADATA, sessionExpiry, STRIPE_CLIENT_CALL } from "../checkout/stripe.ts";
 import type { StripePort } from "../checkout/stripe.ts";
+import { sha256 } from "../customer/crypto.ts";
 import { withTx } from "../db/client.ts";
 import type { Db, Queryable, Tx } from "../db/client.ts";
 import { editTaxTransfers, orderEditTaxPayments, orderEdits, orderLines, orders, paymentTransactions, refundLines, refunds, returnLines } from "../db/schema.ts";
@@ -378,6 +379,7 @@ export type LinkTry = {
   since?: Date;
   /** A try that cannot be repeated (a commit that has already committed) looks for the session at once when Stripe could not confirm it, instead of leaving it to a retry. */
   adoptAfterUnknown?: boolean;
+  sendInvoice?: boolean;
 };
 
 /** Stripe could not confirm the link: it may exist. The request stays open and the same Idempotency-Key finishes it. */
@@ -487,6 +489,15 @@ export async function createBalanceLink(db: Db, stripe: StripePort | undefined, 
         throw new UserError(409, `order #${locked.number} owes ${now > 0n ? now : 0n} (minor units) now, not the ${owed} the link was made for: the balance changed while the link was made, so the link was not kept`, { field: ["id"], code: "TERMS_CHANGED" });
       }
       const [edit] = await tx.update(orderEdits).set({ paymentSessionId: session.id, paymentUrl: session.url }).where(editKey).returning();
+      if (attempt.sendInvoice && session.url && current.id !== session.id) {
+        await queueEvent(tx, orgId, "orders/edited", {
+          order: orderPayload(locked),
+          order_edit: {
+            id: edit.id, order_id: Number(locked.legacyId), payment_link: true,
+            balance_minor: owed.toString(), expires_at: params.expires_at, session_digest: sha256(session.id),
+          },
+        });
+      }
       return edit;
     });
   } catch (error) {

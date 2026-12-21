@@ -92,12 +92,12 @@ export function LocalDeliveryLocation({ view, currency }: { view: LocalDeliveryV
           {view.zones.length === 0 ? (
             <p className="text-sm text-muted">No zones yet. Add one below.</p>
           ) : (
-            <div className="overflow-x-auto">
+            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
               <table className="w-full border-collapse text-left text-sm">
                 <thead>
                   <tr className="border-b border-line text-xs text-muted">
                     <th className="pb-2 pr-4">Zone</th>
-                    <th className="pb-2 pr-4">Covers</th>
+                    <th className="min-w-40 pb-2 pr-4">Covers</th>
                     <th className="pb-2 pr-4 text-right">Price</th>
                     <th className="pb-2 pr-4 text-right">Minimum order</th>
                     <th className="pb-2" />
@@ -128,8 +128,8 @@ function ZoneRow({ zone: z, currency, busy, onDelete, onToggle }: { zone: LocalD
         <span className="font-medium text-fg">{z.name}</span> {!z.active && <StatusBadge label="Paused" tone="neutral" />}
       </td>
       <td className="py-2.5 pr-4 text-xs text-muted">{covers}</td>
-      <td className="py-2.5 pr-4 text-right tabular-nums">{Number(z.priceMinor) === 0 ? "Free" : formatMoney(z.priceMinor, currency)}</td>
-      <td className="py-2.5 pr-4 text-right tabular-nums">{z.minOrderMinor ? formatMoney(z.minOrderMinor, currency) : "None"}</td>
+      <td className="whitespace-nowrap py-2.5 pr-4 text-right tabular-nums">{Number(z.priceMinor) === 0 ? "Free" : formatMoney(z.priceMinor, currency)}</td>
+      <td className="whitespace-nowrap py-2.5 pr-4 text-right tabular-nums">{z.minOrderMinor ? formatMoney(z.minOrderMinor, currency) : "None"}</td>
       <td className="py-2.5 text-right">
         <span className="inline-flex gap-2">
           <button type="button" className={secondaryButton} disabled={busy !== null} onClick={onToggle}>

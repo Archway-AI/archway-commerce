@@ -1,0 +1,6 @@
+#tip-form .methods { min-width: 0; }
+#tip-form legend { font-weight: 600; padding: 0; }
+#tip-form .discount-row { flex-wrap: wrap; margin: .75rem 0; }
+#tip-form .button { flex: 1 0 auto; padding: .5rem .75rem; }
+#tip-form .field { font-size: .9rem; gap: .5rem; }
+#tip-form .field input { font-size: 1rem; }

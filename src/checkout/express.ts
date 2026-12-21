@@ -23,6 +23,7 @@ import { createSession } from "./core.ts";
 import { canCapturePayment, checkoutPolicy, checkoutTaxProvider, CheckoutRefused, previewCart, previewCheckout, quoteTender, type Created } from "./start.ts";
 
 const capabilities: Record<PaymentProviderId, readonly ExpressWallet[]> = {
+  paypal: ["paypal", "venmo"],
   stripe: ["apple_pay", "google_pay", "link"],
   braintree: ["apple_pay", "google_pay", "paypal", "venmo", "fastlane"],
   adyen: adyenWallets,
@@ -53,18 +54,19 @@ async function configuration(db: Db, deps: CheckoutDeps, orgId: string, settings
   const supportedCountries = deps.shippingCountries?.length ? deps.shippingCountries :
     [...new Set([policy.country, ...markets.filter(m => m.enabled).flatMap(m => m.countries)])];
   const adyen = deps.adyen?.(orgId);
-  const primary = deps.hostedCardPrimary ?? (deps.adyenPrimary ? "adyen" : deps.braintreePrimary ? "braintree" : "stripe");
-  const live = primary === "adyen" ? adyen?.live : primary === "braintree" ? deps.braintreeLive :
+  const primary = deps.hostedCardPrimary ?? (deps.paypalPrimary ? "paypal" : deps.adyenPrimary ? "adyen" : deps.braintreePrimary ? "braintree" : "stripe");
+  const live = primary === "paypal" ? deps.paypal?.live : primary === "adyen" ? adyen?.live : primary === "braintree" ? deps.braintreeLive :
     primary === "stripe" ? deps.stripeLivemode ?? false : deps.hostedCard?.live;
   let provider: PaymentProviderId | null = primary;
   let captureMethod: NonNullable<Created["captureMethod"]> = "automatic";
   if (live === undefined || (policy.primaryProvider && policy.primaryProvider !== primary) ||
       (primary === "stripe" && (!deps.stripe || !deps.stripePublishableKey?.startsWith(live ? "pk_live_" : "pk_test_") || (live && !(deps.stripeLiveAllowed?.() ?? isLivePaymentsAllowed("stripe", process.env))))) ||
-      (primary === "braintree" && !deps.registry)) provider = null;
+      ((primary === "paypal" || primary === "braintree") && !deps.registry)) provider = null;
   else if (policy.hasAccounts) {
     const candidates = policy.routes.filter(r => r.provider === primary && r.live === live && r.active && r.accepting && !r.retired);
     try {
       const route = selectRoute(candidates, orgId, primary, currency);
+      if (primary === "paypal" && route.accountId !== deps.paypal?.accountId) provider = null;
       const connected = candidates.filter(r => r.connected);
       if (primary === "stripe" && (connected.length !== 1 || connected[0].merchantAccountId !== route.merchantAccountId ||
           (connected[0].stripeAccount ?? undefined) !== deps.stripeAccount)) provider = null;
@@ -72,7 +74,7 @@ async function configuration(db: Db, deps: CheckoutDeps, orgId: string, settings
     } catch { provider = null; }
   } else if (primary !== "stripe" || deps.stripeAccount) provider = null;
   const taxProvider = checkoutTaxProvider(policy.taxProvider, policy.taxMode, deps.tax);
-  const taxSupported = taxProvider === "none" || (taxProvider === "stripe_tax" && (!deps.tax || deps.tax.id === "stripe_tax"));
+  const taxSupported = taxProvider === "none" || (primary !== "paypal" && taxProvider === "stripe_tax" && (!deps.tax || deps.tax.id === "stripe_tax"));
   const enabled = taxSupported && settings.checkout.expressButtonsEnabled !== false &&
     (provider !== "adyen" || adyenExpressEnabled(captureMethod));
   const allowed = settings.checkout.expressWallets;
@@ -80,11 +82,16 @@ async function configuration(db: Db, deps: CheckoutDeps, orgId: string, settings
     !!(await fastlaneDomainsFor(db, orgId, deps))?.length;
   const wallets = provider && enabled ? capabilities[provider].filter(wallet =>
     (!allowed?.length || allowed.includes(wallet)) &&
-    (captureMethod === "automatic" || wallet === "apple_pay" || wallet === "google_pay") &&
+    (captureMethod === "automatic" || provider === "paypal" || wallet === "apple_pay" || wallet === "google_pay") &&
     (wallet !== "fastlane" || fastlaneEnabled) &&
     (wallet !== "venmo" || (currency === "USD" && policy.country === "US"))) : [];
   return {
+    ...(settings.checkout.tippingEnabled && { tipping: {
+      presets: settings.checkout.tippingPresets, customEnabled: settings.checkout.tippingCustomEnabled,
+      maxBps: settings.checkout.tippingMaxBps, label: settings.checkout.tippingLabel,
+    } }),
     enabled: wallets.length > 0, provider, captureMethod, wallets, currency, countryCode, supportedCountries,
+    ...(provider === "paypal" && { clientId: deps.paypal?.clientId, merchantId: deps.paypal?.merchantId, intent: captureMethod === "automatic" ? "capture" : "authorize" }),
     ...(provider === "stripe" && { publishableKey: deps.stripePublishableKey, stripeAccount: deps.stripeAccount }),
     ...(provider === "braintree" && { fastlaneEnabled, venmoProfileId: settings.braintree.venmoProfileId }),
     ...(provider === "adyen" && adyen && { clientKey: adyen.clientKey, environment: adyen.live ? "live" : "test" }),
@@ -135,6 +142,7 @@ async function cartFor(db: Db, orgId: string, body: Record<string, unknown>, cou
 function totals(checkout: Created) {
   const shippingOptions = checkout.offer?.options.map(({ id, title, amountMinor }) => ({ id, title, amountMinor })) ?? [];
   return {
+    ...(checkout.tipping && { tipMinor: String(checkout.tipMinor ?? 0n) }),
     currency: checkout.currency, subtotalMinor: String(checkout.subtotalMinor), discountMinor: String(checkout.discountMinor),
     shippingMinor: String(checkout.shippingMinor), taxMinor: String(checkout.taxMinor ?? 0n),
     dutyMinor: String(checkout.dutyMinor ?? 0n), importTaxMinor: String(checkout.importTaxMinor ?? 0n),
@@ -198,7 +206,7 @@ export function expressCheckout(db: Db, deps: CheckoutDeps, limits: Record<"quot
         return error(c, 409, "WALLET_UNAVAILABLE", "Express checkout is unavailable.");
       const rateId = field(body.shippingRateId);
       const read = (tx: Tx) => cartFor(tx, orgId, body, config.countryCode);
-      const selection = { provider, rateId, captureMethod: config.captureMethod };
+      const selection = { tip: body.tip, tipping: settings.checkout, provider, rateId, captureMethod: config.captureMethod };
       if (action === "quote") {
         const live = ratePortFromSettings(settings, deps.liveRates)
           ? await quoteSnapshotRates(db, orgId, settings, deps.liveRates, await previewCart(db, orgId, read)) : null;
@@ -235,14 +243,15 @@ export function expressCheckout(db: Db, deps: CheckoutDeps, limits: Record<"quot
       if (!row?.handle || (outcome.kind === "payment" && row.providerSessionId !== outcome.sessionId)) throw new InvalidCart();
       const checkoutUrl = outcome.kind === "redirect" ? outcome.url : provider === "adyen" ? adyenReturnUrl(deps.checkoutOrigin, token, row.handle) :
         deps.checkoutOrigin + "/checkouts/cn/" + encodeURIComponent(token) + "?key=" + encodeURIComponent(key) +
-          (provider === "braintree" ? "&wallet_return=" + row.handle : "");
+          (provider === "braintree" || provider === "paypal" ? "&wallet_return=" + row.handle : "");
       return c.json({
-        checkoutId: checkout.checkoutId, checkoutHandle: row.handle, revision: provider === "braintree" ? revisionOf(row) : String(row.version),
+        checkoutId: checkout.checkoutId, checkoutHandle: row.handle, revision: provider === "braintree" || provider === "paypal" ? revisionOf(row) : String(row.version),
         provider, sessionId: row.providerSessionId, checkoutUrl, totals: amounts, ...(fraudDevice && { fraudDevice }),
         ...(outcome.kind === "payment" && { clientSecret: outcome.clientSecret || undefined, clientToken: outcome.clientToken, sessionData: outcome.sessionData }),
       });
     } catch (e) {
       if (e instanceof CheckoutRefused) {
+        if (e.reason === "invalid_tip") return error(c, 400, "INVALID_TIP", e.message);
         if (e.reason === "out_of_stock") return error(c, 409, "OUT_OF_STOCK", "Insufficient inventory.");
         if (e.reason === "shipping_option_changed" || e.reason === "landed_cost_unavailable")
           return error(c, 422, "UNSHIPPABLE_ADDRESS", "Choose another destination or shipping rate.");

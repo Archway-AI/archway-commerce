@@ -83,8 +83,8 @@ describe("append-only tables refuse DELETE and TRUNCATE", () => {
       from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace
       where n.nspname = 'base' and not tg.tgisinternal and tg.tgname like '%\\_append\\_only' order by c.relname`);
     // The governance receipts (0006), the order edits (0010) and the gift card ledger (0011) carry the same guard; src/governance/contract.test.ts,
-    // src/orders/edit.test.ts and src/giftcards/giftcards.test.ts prove it with rows; so does the order risk history (0287, src/orders/risk.test.ts); the store credit entries (0614) carry it too, proved in src/customer/admin-credit.test.ts; and the fraud evaluations (0855), proved in src/fraud/p7b.test.ts.
-    assert.deepEqual(rows.map((r) => r.t), [...TABLES, "cm__gov_receipts", "cm__order_edits", "cm__gift_card_ledger", "cm__order_risk_assessments", "cm__store_credit_entries", "cm__fraud_evaluations", "cm__landed_cost_operations"].sort());
+    // src/orders/edit.test.ts and src/giftcards/giftcards.test.ts prove it with rows; so does the order risk history (0287, src/orders/risk.test.ts); the store credit entries (0614) carry it too, proved in src/customer/admin-credit.test.ts; and the shipping label ledger (0870, src/db/tenant-rls.test.ts); and the fraud evaluations (0855), proved in src/fraud/p7b.test.ts.
+    assert.deepEqual(rows.map((r) => r.t), [...TABLES, "cm__gov_receipts", "cm__order_edits", "cm__gift_card_ledger", "cm__order_risk_assessments", "cm__store_credit_entries", "cm__fraud_evaluations", "cm__landed_cost_operations", "cm__shipping_label_ledger"].sort());
     for (const r of rows) {
       if (r.t === "cm__landed_cost_operations") {
         assert.match(r.def, /BEFORE DELETE OR UPDATE ON base\.cm__landed_cost_operations FOR EACH ROW EXECUTE FUNCTION base\.cm__landed_cost_waive_append_only/);

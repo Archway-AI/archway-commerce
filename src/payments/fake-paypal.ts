@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { fromMinor, negateMinor, subtractMinor, sumMinor, toMinor } from "../money/money.ts";
 
 type Amount = { currency_code: string; value: string };
@@ -23,7 +23,7 @@ type Transaction = {
 };
 type Evidence = { evidence_type: string; notes?: string; source?: string; evidence_info?: unknown; documents?: { name: string }[] };
 type Dispute = { dispute_id: string; status: string; evidences: Evidence[] };
-type MerchantStatus = { payments_receivable: boolean; primary_email_confirmed: boolean };
+type MerchantStatus = Omit<import("./paypal-client.ts").Integration, "merchant_id">;
 type Body = {
   intent?: Order["intent"]; purchase_units?: Unit[]; amount?: Amount; final_capture?: boolean; invoice_id?: string;
   transmission_id?: string; transmission_time?: string; transmission_sig?: string; auth_algo?: string;
@@ -54,6 +54,10 @@ async function multipart(req: Request) {
     files.push(file.name);
   }
   return { body, digest: digest.digest("hex"), files };
+}
+
+export function fakePayPalSignature(id: string, time: string, webhookId: string, raw: string) {
+  return createHmac("sha256", "FakePayPal fixture").update(JSON.stringify([id, time, webhookId, raw])).digest("base64");
 }
 
 export class FakePayPal {
@@ -157,6 +161,15 @@ export class FakePayPal {
     const raw = isForm ? "" : await req.text();
     if (raw && !content.startsWith("application/json")) return error("INVALID_CONTENT_TYPE", 415);
     const data = isForm ? await multipart(req) : { body: JSON.parse(raw || "{}") as Body, digest: raw, files: [] };
+    if (path === "/v1/notifications/verify-webhook-signature") {
+      const marker = ',"webhook_event":';
+      const start = raw.indexOf(marker);
+      const body = data.body;
+      if (start < 0 || !body.transmission_id || !body.transmission_time || !body.transmission_sig || !body.auth_algo ||
+        !body.cert_url || !body.webhook_id || !body.webhook_event) return error("MISSING_REQUIRED_PARAMETER", 400);
+      const signature = fakePayPalSignature(body.transmission_id, body.transmission_time, body.webhook_id, raw.slice(start + marker.length, -1));
+      return json({ verification_status: body.transmission_sig === signature ? "SUCCESS" : "FAILURE" });
+    }
     const scope = JSON.stringify([owner, key]);
     const digest = JSON.stringify([path, data.digest]);
     const prior = this.#replay.get(scope);
@@ -169,6 +182,12 @@ export class FakePayPal {
   #read(url: URL, owner: string) {
     const { pathname: path, searchParams: q } = url;
     const id = decodeURIComponent(path.split("/").at(-1)!);
+    if (/^\/v1\/customer\/partners\/[^/]+\/merchant-integrations$/.test(path)) {
+      const tracking_id = q.get("tracking_id");
+      if (!tracking_id || ![...this.referrals.values()].some(referral => referral.tracking_id === tracking_id)) return missing();
+      const sellers = [...this.merchants].filter(([, merchant]) => merchant.tracking_id === tracking_id);
+      return sellers.length === 1 ? json({ tracking_id, merchant_id: sellers[0][0] }) : missing();
+    }
     if (/^\/v1\/customer\/partners\/[^/]+\/merchant-integrations\/[^/]+$/.test(path)) {
       const merchant = this.merchants.get(id) ?? { payments_receivable: true, primary_email_confirmed: true };
       return json({ merchant_id: id, ...merchant,
@@ -224,11 +243,6 @@ export class FakePayPal {
         { rel: "self", href: "https://api-m.sandbox.paypal.com/v2/customer/partner-referrals/" + id, method: "GET" },
         { rel: "action_url", href: "https://www.sandbox.paypal.com/bizsignup/partner/entry?token=" + id, method: "GET" },
       ] }, 201);
-    }
-    if (path === "/v1/notifications/verify-webhook-signature") {
-      if (!body.transmission_id || !body.transmission_time || !body.transmission_sig || !body.auth_algo ||
-        !body.cert_url || !body.webhook_id || !body.webhook_event) return error("MISSING_REQUIRED_PARAMETER", 400);
-      return json({ verification_status: body.transmission_sig === "valid" ? "SUCCESS" : "FAILURE" });
     }
     const id = decodeURIComponent(path.split("/").at(-2)!);
     if (/^\/v1\/customer\/disputes\/[^/]+\/provide-evidence$/.test(path)) {

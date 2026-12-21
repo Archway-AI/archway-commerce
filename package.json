@@ -8,6 +8,7 @@
   },
   "scripts": {
     "archway": "node packages/cli/src/cli.ts",
+    "build:checkout": "node scripts/build-checkout.ts",
     "db:reset": "sh scripts/db-reset.sh",
     "seed": "node scripts/seed-mockshop.ts",
     "dev": "node --watch src/server.ts",
@@ -24,7 +25,7 @@
     "test:pbt": "node --test src/money/property.test.ts",
     "pressure": "node scripts/pressure.ts",
     "invariants": "node scripts/check-invariants.ts",
-    "check:guardrails": "node scripts/check-money-arithmetic.ts && node scripts/oss-hygiene.ts && node scripts/check-migration-safety.ts && node scripts/check-repo-guardrails.ts",
+    "check:guardrails": "node scripts/check-repo-guardrails.ts && node scripts/check-money-arithmetic.ts && node scripts/oss-hygiene.ts && node scripts/check-migration-safety.ts && node scripts/build-checkout.ts --check",
     "check:cleanroom": "node scripts/check-cleanroom-export.ts",
     "verify:sandboxes": "node scripts/verify-vendor-sandboxes.ts",
     "verify": "node scripts/verify/cli.ts"
@@ -53,6 +54,7 @@
     "@types/nodemailer": "8.0.2",
     "@types/pg": "8.23.1",
     "cloudinary": "^2.11.0",
+    "rolldown": "1.4.0",
     "typescript": "^7.0.2"
   },
   "license": "Apache-2.0"

@@ -44,31 +44,33 @@ export default async function CustomerEventsPage() {
           <p className="text-sm text-muted">No pixels are connected to this store.</p>
         ) : (
           <div className="-mx-4 -mb-4 overflow-hidden border-t border-line">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-line text-xs text-muted">
-                  <th scope="col" className="px-4 py-2 font-medium">Pixels</th>
-                  <th scope="col" className="px-4 py-2 font-medium">Status</th>
-                  <th scope="col" className="hidden px-4 py-2 font-medium sm:table-cell">Data</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {pixels.map((p) => (
-                  <tr key={p.id}>
-                    <td className="min-w-0 px-4 py-3">
-                      <p className="font-medium text-fg">{p.name}</p>
-                      <p className="text-xs text-muted sm:hidden">{dataLabel(p)}</p>
-                      <p className="break-words text-xs text-muted">{p.privacy.note}</p>
-                      <p className="text-xs text-muted">
-                        {p.events7d ?? 0} {p.events7d === 1 ? "event" : "events"} in the last 7 days. {p.lastEventAt ? `Last event ${formatRelativeDate(p.lastEventAt, new Date(), zone)}.` : "No events yet."}
-                      </p>
-                    </td>
-                    <td className="px-4 py-3 align-top"><Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Not connected"}</Pill></td>
-                    <td className="hidden px-4 py-3 align-top text-sm text-fg sm:table-cell">{dataLabel(p)}</td>
+            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-line text-xs text-muted">
+                    <th scope="col" className="px-4 py-2 font-medium">Pixels</th>
+                    <th scope="col" className="px-4 py-2 font-medium">Status</th>
+                    <th scope="col" className="hidden px-4 py-2 font-medium sm:table-cell">Data</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {pixels.map((p) => (
+                    <tr key={p.id}>
+                      <td className="min-w-0 px-4 py-3">
+                        <p className="font-medium text-fg">{p.name}</p>
+                        <p className="text-xs text-muted sm:hidden">{dataLabel(p)}</p>
+                        <p className="break-words text-xs text-muted">{p.privacy.note}</p>
+                        <p className="text-xs text-muted">
+                          {p.events7d ?? 0} {p.events7d === 1 ? "event" : "events"} in the last 7 days. {p.lastEventAt ? `Last event ${formatRelativeDate(p.lastEventAt, new Date(), zone)}.` : "No events yet."}
+                        </p>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 align-top"><Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Not connected"}</Pill></td>
+                      <td className="hidden px-4 py-3 align-top text-sm text-fg sm:table-cell">{dataLabel(p)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </SectionCard>
@@ -85,28 +87,30 @@ export default async function CustomerEventsPage() {
             <p className="text-sm text-muted">No custom pixels.{owner ? "" : " Only an owner can add one."}</p>
           ) : (
             <div className="-mx-4 -mb-4 overflow-hidden border-t border-line">
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="border-b border-line text-xs text-muted">
-                    <th scope="col" className="px-4 py-2 font-medium">Pixel</th>
-                    <th scope="col" className="px-4 py-2 font-medium">Status</th>
-                    <th scope="col" className="hidden px-4 py-2 font-medium sm:table-cell">Data</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {custom.data.pixels.map((p) => (
-                    <tr key={p.id}>
-                      <td className="min-w-0 px-4 py-3">
-                        {owner ? <Link href={`/settings/customer-events/pixels/${p.id}`} className="font-medium text-fg underline-offset-4 hover:underline">{p.name}</Link> : <p className="font-medium text-fg">{p.name}</p>}
-                        <p className="text-xs text-muted">{p.kind === "gtm" ? `Google Tag Manager ${p.gtm?.containerId ?? ""}` : "Custom code"}{p.allowedDomains.length ? ` · reaches ${p.allowedDomains.join(", ")}` : " · reaches no other domain"}</p>
-                        <p className="text-xs text-muted sm:hidden">{customDataLabel(p)}</p>
-                      </td>
-                      <td className="px-4 py-3 align-top"><Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Not connected"}</Pill></td>
-                      <td className="hidden px-4 py-3 align-top text-sm text-fg sm:table-cell">{customDataLabel(p)}</td>
+              <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+                <table className="w-full text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-line text-xs text-muted">
+                      <th scope="col" className="px-4 py-2 font-medium">Pixel</th>
+                      <th scope="col" className="px-4 py-2 font-medium">Status</th>
+                      <th scope="col" className="hidden px-4 py-2 font-medium sm:table-cell">Data</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {custom.data.pixels.map((p) => (
+                      <tr key={p.id}>
+                        <td className="min-w-0 px-4 py-3">
+                          {owner ? <Link href={`/settings/customer-events/pixels/${p.id}`} className="font-medium text-fg underline-offset-4 hover:underline">{p.name}</Link> : <p className="font-medium text-fg">{p.name}</p>}
+                          <p className="text-xs text-muted">{p.kind === "gtm" ? `Google Tag Manager ${p.gtm?.containerId ?? ""}` : "Custom code"}{p.allowedDomains.length ? ` · reaches ${p.allowedDomains.join(", ")}` : " · reaches no other domain"}</p>
+                          <p className="text-xs text-muted sm:hidden">{customDataLabel(p)}</p>
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3 align-top"><Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Not connected"}</Pill></td>
+                        <td className="hidden px-4 py-3 align-top text-sm text-fg sm:table-cell">{customDataLabel(p)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </SectionCard>

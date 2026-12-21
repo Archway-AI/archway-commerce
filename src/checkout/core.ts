@@ -9,6 +9,7 @@
 //                                             way, or the order with its lines, discounts and what the analytics report may say about it
 //
 // Behavior is the one checkout/routes.ts had before the split; the existing checkout tests run unchanged through it.
+import { startPayPal, resumePayPal } from "./paypal.ts";
 import { startHostedCard } from "./hosted-card.ts";
 import { startBraintree, resumeBraintree } from "./braintree.ts";
 import { settlementTax } from "../tax/operations.ts";
@@ -56,7 +57,7 @@ import type { Created, PrepareOptions, RefusalReason, SnapshotLine, StartResult 
 /** The HTTP status each refusal has on a web front end. Another front end may map the reasons its own way. */
 export const REFUSAL_STATUS: Record<RefusalReason, 400 | 403 | 404 | 409 | 502 | 503> = {
   not_found: 404, empty_cart: 400, cart_completed: 409, unavailable: 409, out_of_stock: 409,
-  discount_unavailable: 409, in_progress: 409, payment_provider: 502, payments_unavailable: 503, login_required: 403, shipping_option_changed: 409, landed_cost_unavailable: 409,
+  discount_unavailable: 409, in_progress: 409, payment_provider: 502, payments_unavailable: 503, login_required: 403, invalid_tip: 400, shipping_option_changed: 409, landed_cost_unavailable: 409,
 };
 
 export type SessionOutcome =
@@ -79,7 +80,7 @@ export type SessionOutcome =
  * `adyenHandle`: the page's URL is Adyen's return address (src/checkout/adyen.ts adyenReturnUrl), which carries the checkout's handle and never
  * the cart's key: the same open Adyen checkout is shown again, proved by the token and that handle.
  */
-export async function createSession(db: Db, deps: CheckoutDeps, input: { express?: PrepareOptions["express"]; token: string; key: string | undefined; shippingRate?: string; adyenHandle?: string; walletReturn?: string; requestOrigin?: string; browserCompleted?: (cart: { orgId: string; cartId: string }) => boolean }): Promise<SessionOutcome> {
+export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: unknown; express?: PrepareOptions["express"]; token: string; key: string | undefined; shippingRate?: string; adyenHandle?: string; walletReturn?: string; requestOrigin?: string; browserCompleted?: (cart: { orgId: string; cartId: string }) => boolean }): Promise<SessionOutcome> {
   const { stripe } = deps;
   const adyen = deps.adyen?.(deps.paymentsShop ?? "");
   const hostedCard = deps.hostedCard;
@@ -87,18 +88,20 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { express
   try {
     if (adyen && input.adyenHandle) return await resumeAdyen(db, deps, adyen, input.token, input.adyenHandle);
     if (!input.key) return { kind: "refused", reason: "invalid_link", message: "This checkout link is not valid." };
+    if (input.walletReturn && deps.paypalPrimary) return await resumePayPal(db, deps, input.token, input.key, input.walletReturn);
     if (input.walletReturn) return await resumeBraintree(db, deps, input.token, input.key, input.walletReturn, input.requestOrigin);
-    if (deps.adyenPrimary ? !adyen : deps.hostedCardPrimary ? hostedCard?.provider !== deps.hostedCardPrimary || !deps.registry
+    if (deps.paypalPrimary ? !deps.paypal || !deps.registry : deps.adyenPrimary ? !adyen : deps.hostedCardPrimary ? hostedCard?.provider !== deps.hostedCardPrimary || !deps.registry
       : deps.braintreePrimary ? deps.braintreeLive === undefined : !stripeReady) return { kind: "not_configured" };
     const prepared = await prepareCheckout(db, deps, input.token, input.key, {
-      express: input.express,
+      tip: input.tip, express: input.express,
       braintreeSCA: (deps.braintreeThreeDSecure ?? "off") !== "off",
       modes: {
+        paypal: deps.registry ? deps.paypal?.live : undefined,
         stripe: stripeReady ? deps.stripeLivemode ?? false : undefined,
         braintree: deps.registry ? deps.braintreeLive : undefined, adyen: adyen?.live,
         ...(hostedCard && deps.registry && { [hostedCard.provider]: hostedCard.live }),
       },
-      ...(deps.adyenPrimary ? { adyenLive: adyen?.live } : deps.hostedCardPrimary ? { hostedCard }
+      ...(deps.paypalPrimary ? { paypalLive: deps.paypal?.live } : deps.adyenPrimary ? { adyenLive: adyen?.live } : deps.hostedCardPrimary ? { hostedCard }
         : deps.braintreePrimary ? { braintreeLive: deps.braintreeLive } : { subscriptionShippingRateId: input.shippingRate || null }),
     });
     if (prepared.kind === "created") {
@@ -107,10 +110,11 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { express
         const paid = await placeFreeOrder(db, checkout);
         return input.express ? { ...paid, checkout } : paid;
       }
+      if (checkout.paypalRoute) return await startPayPal(db, deps, checkout, input.token);
       if (checkout.adyenRoute && adyen) return await startAdyen(db, deps, adyen, checkout, input.token);
       if (checkout.braintreeRoute) return await startBraintree(db, deps, checkout, input.token, input.requestOrigin);
       if (checkout.hostedCardRoute) return await startHostedCard(db, deps, checkout, input.token);
-    } else if (deps.adyenPrimary || deps.hostedCardPrimary) {
+    } else if (deps.paypalPrimary || deps.adyenPrimary || deps.hostedCardPrimary) {
       throw new CheckoutRefused("cart_completed", PAID_CART_MESSAGE);
     } else if (deps.braintreePrimary) {
       return { kind: "refused", reason: "cart_completed", message: PAID_CART_MESSAGE };
@@ -208,7 +212,7 @@ export async function resolveSession(db: Db, deps: CheckoutDeps, key: string | {
   if (handle !== null ? !isCheckoutHandle(handle) : !sessionId.startsWith("cs_") && !isFreeSession(sessionId)) return { kind: "unknown_session" };
   // cm__checkouts.stripe_session_id and checkout_handle are each unique across orgs, and unguessable, so either finds the order.
   const candidates = await db.select({ orgId: checkouts.orgId, id: checkouts.id, paymentProvider: checkouts.paymentProvider, cartId: checkouts.cartId, status: checkouts.status, lines: checkouts.lines, agentSource: checkouts.agentSource, expiresAt: checkouts.expiresAt }).from(checkouts)
-    .where(and(handle !== null ? and(eq(checkouts.checkoutHandle, handle), inArray(checkouts.paymentProvider, ["braintree", "adyen", "nmi", "authorizenet"])) : eq(checkouts.stripeSessionId, sessionId),
+    .where(and(handle !== null ? and(eq(checkouts.checkoutHandle, handle), inArray(checkouts.paymentProvider, ["braintree", "adyen", "nmi", "authorizenet", "paypal"])) : eq(checkouts.stripeSessionId, sessionId),
       deps.paymentsShop ? eq(checkouts.orgId, deps.paymentsShop) : undefined)).limit(2);
   const checkout = candidates.length === 1 ? candidates[0] : undefined;
   // An agent's order is reached by its signed status link; the checkout's own id, which `free_` carries, is not a key the buyer or the agent was given.
@@ -594,7 +598,7 @@ export async function completeDirectSession(db: Db, deps: CheckoutDeps, input: D
 export function rowCheckout(row: typeof checkouts.$inferSelect): Created {
   return {
     kind: "created", orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: null,
-    subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor ?? 0n,
+    tipMinor: row.tipMinor, subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor ?? 0n,
     discountCodes: row.discountCodes, shipping: row.shippingOptions !== null, offer: row.shippingOptions, shipTo: [], taxMode: row.taxMode, taxesIncluded: row.taxesIncluded, mode: row.mode === "subscription" ? "subscription" : "payment",
     shopCountry: "", taxMinor: row.taxMinor ?? 0n, agentSource: row.agentSource, agentProfileUrl: row.agentProfileUrl, lines: row.lines as SnapshotLine[], expiresAt: row.expiresAt,
     // Only the checkout page and its Stripe session read this; a stored agent checkout is paid through a payment intent and takes the phone the agent sent.

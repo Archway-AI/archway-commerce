@@ -127,25 +127,27 @@ export default async function FinancePage({ searchParams }: { searchParams: Prom
         {s.recentPayouts.length === 0 ? (
           <p className="text-sm text-muted">Payouts will show here once Stripe sends the first one.</p>
         ) : (
-          <div className="-mx-4 overflow-x-auto sm:-mx-5">
-            <table data-testid="recent-payouts" className="w-full border-collapse text-left text-[13px]">
-              <thead>
-                <tr className="border-b border-line text-xs font-medium text-muted">
-                  <th className="px-4 py-1.5 font-medium sm:px-5">Payout date</th>
-                  <th className="px-3 py-1.5 font-medium">Status</th>
-                  <th className="px-4 py-1.5 text-right font-medium sm:px-5">Amount</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {s.recentPayouts.map((p) => (
-                  <tr key={p.id} className="h-9 hover:bg-hover">
-                    <td className="px-4 py-1 sm:px-5"><Link href={`/finance/payouts/${gidTail(p.id)}`} className="font-medium text-fg hover:underline">{formatDateShort(p.arrivalDate, timeZone)}</Link></td>
-                    <td className="px-3 py-1"><StatusBadge label={payoutStatus(p.status).label} tone={payoutStatus(p.status).tone} /></td>
-                    <td className="px-4 py-1 text-right tabular-nums sm:px-5">{formatMoneyV2(p.net)}</td>
+          <div className="-mx-4 sm:-mx-5">
+            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+              <table data-testid="recent-payouts" className="w-full border-collapse text-left text-[13px]">
+                <thead>
+                  <tr className="border-b border-line text-xs font-medium text-muted">
+                    <th className="px-4 py-1.5 font-medium sm:px-5">Payout date</th>
+                    <th className="px-3 py-1.5 font-medium">Status</th>
+                    <th className="px-4 py-1.5 text-right font-medium sm:px-5">Amount</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {s.recentPayouts.map((p) => (
+                    <tr key={p.id} className="h-9 hover:bg-hover">
+                      <td className="whitespace-nowrap px-4 py-1 sm:px-5"><Link href={`/finance/payouts/${gidTail(p.id)}`} className="font-medium text-fg hover:underline">{formatDateShort(p.arrivalDate, timeZone)}</Link></td>
+                      <td className="whitespace-nowrap px-3 py-1"><StatusBadge label={payoutStatus(p.status).label} tone={payoutStatus(p.status).tone} /></td>
+                      <td className="whitespace-nowrap px-4 py-1 text-right tabular-nums sm:px-5">{formatMoneyV2(p.net)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </Card>

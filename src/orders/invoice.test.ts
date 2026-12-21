@@ -2,6 +2,14 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { createKey } from "../governance/keys.ts";
 import { ADMIN_TOKEN, orderWorld, type OrderWorld } from "./test-support.ts";
+import { and, eq } from "drizzle-orm";
+import { orders } from "../db/schema.ts";
+import { orderStatusLink } from "../customer/crypto.ts";
+import { SECRET } from "../customer/test-support.ts";
+import { createSession } from "../checkout/core.ts";
+import { deliver, newCart, sessionObject, stripeEvent } from "../checkout/test-support.ts";
+import { withOrg } from "../db/org-scope.ts";
+import { loadShopSettings, withShopSettings } from "../shop/settings.ts";
 import { MAX_INVOICES } from "./invoice.ts";
 
 describe("admin invoices", () => {
@@ -36,6 +44,34 @@ describe("admin invoices", () => {
     assert.doesNotMatch(body, /<script|cs_test_|pi_test_|ch_test_/);
     await w.t.pool.query("update base.cm__shops set brand_logo_url = 'https://other.example/logo.png' where org_id = $1", [w.shop.orgId]);
     assert.doesNotMatch(await (await get(id)).text(), /<img|other\.example/);
+  });
+
+  test("a positive tip prints once in HTML and PDF and zero tips leave no row", async () => {
+    assert.doesNotMatch(await (await get(id)).text(), /<td>Tip<\/td>/);
+    const { orgId } = w.shop;
+    const settings = await loadShopSettings(w.db, orgId);
+    const enabled = { ...settings, checkout: { ...settings.checkout, tippingEnabled: true } };
+    const cart = await newCart(w.shop, [{ variant: w.shop.B, quantity: 2 }]);
+    const result = await withOrg(orgId, () => withShopSettings(orgId, enabled, () =>
+      createSession(w.db, w.checkout, { token: cart.token, key: cart.key, tip: { bps: 1000 } })));
+    assert.equal(result.kind, "payment");
+    assert.equal(result.checkout.totalMinor, 2700n);
+    const event = stripeEvent("checkout.session.completed", sessionObject({
+      checkoutId: result.checkout.checkoutId, orgId, sessionId: result.sessionId, amountTotal: 2700, paymentIntent: "pi_test_invoice_tip",
+    }));
+    assert.equal((await deliver(w.app, orgId, event)).status, 200);
+    const [order] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, result.checkout.checkoutId)));
+    const { invoice } = await w.ok("GET", `/orders/${order.id}/invoice?format=json`, undefined);
+    assert.equal(invoice.tipMinor, "200");
+    const receipt = orderStatusLink("", SECRET, order, w.c.deps.now()).replace("?", "/receipt?");
+    for (const response of [await get(order.id), await w.app.request(receipt)]) {
+      assert.equal(response.status, 200);
+      assert.equal((await response.text()).match(/<td>Tip<\/td><td>2\.00<\/td>/g)?.length, 1);
+    }
+    const pdf = await (await get(order.id, "?format=pdf")).text();
+    for (const line of ["Tip    2.00", "Total    27.00", "Net paid    27.00"]) {
+      assert.equal(pdf.split(`<${Buffer.from(line).toString("hex")}> Tj`).length, 2, line);
+    }
   });
 
   test("the receipt uses exact minor units and includes no processor identifiers", async () => {

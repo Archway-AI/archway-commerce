@@ -55,6 +55,8 @@ Send the platform bearer credential to `GET /admin/v1/platform/usage?from=2026-0
 
 The `archway.commerce.usage.v1` report includes disabled shops and shops with no activity. It counts orders by placement time and outbox events and webhook deliveries by creation time. Each currency total in `orders.gmvMinorByCurrency` is an exact decimal string in minor units. The delivered count covers events in that window that have a delivery timestamp. Shop status and active app installations reflect the snapshot at read time.
 
+A shop has a `shippingLabels` field only when the window holds label ledger entries billed as `platform_consolidated` ([Archway Shipping](archway-shipping.md)). It gives `purchasedCount`, `voidedCount`, and `carrierCostMinor`, `platformFeeMinor` and `billedMinor` by currency. Entries count when they were recorded, and a void subtracts what its purchase added. A void in a later window than its purchase can make a total negative.
+
 To detect an unchanged report, compare `digest`. It contains `sha256:` and the lowercase hexadecimal SHA-256 of the compact UTF-8 JSON object containing `window` and `shops`. Sort object keys recursively and keep shops in ascending organization ID order. The digest excludes `generatedAt`.
 
 ## Platform apps

@@ -212,7 +212,7 @@ export async function computeFilters(db: Queryable, orgId: string, currency: str
           from chosen c
           join base.cm__product_options o on o.org_id = ${orgId} and o.id = c.option_id
           join base.cm__product_option_values ov on ov.org_id = ${orgId} and ov.id = c.option_value_id
-          left join base.cm__media sm on sm.org_id = ov.org_id and sm.id = ov.swatch_media_id
+          left join base.cm__media sm on sm.org_id = ov.org_id and sm.id = ov.swatch_media_id and sm.kind = 'image'
           where lower(o.name) = lower(${parsed.name})
           group by lower(ov.name) order by min(ov.position), lower(min(ov.name))`);
         const id = `filter.v.option.${lower(parsed.name)}`;

@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { fraudAccounts, shops } from "../db/schema.ts";
 import { adminRoutes } from "../admin/routes.ts";
 import { testDatabase } from "../checkout/test-support.ts";
+import { FakePayPal } from "../payments/fake-paypal.ts";
 import { FakeNoFraud } from "../fraud/fake-nofraud.ts";
 import { FakeSignifyd } from "../fraud/fake-signifyd.ts";
 import { FakeZonos } from "../landed-cost/fake-zonos.ts";
@@ -150,7 +151,7 @@ test("health follows the primary account even with a different Stripe configurat
 test("webhooks use the shop URL and id, and tax readiness covers active and inactive engines", async () => {
   const shop = await newShop();
   const empty = await shop.status();
-  assert.deepEqual(empty.webhooks, { stripe: null, braintree: null, adyen: null, nmi: null, authorizenet: null, signifyd: null, nofraud: null });
+  assert.deepEqual(empty.webhooks, { paypal: null, stripe: null, braintree: null, adyen: null, nmi: null, authorizenet: null, signifyd: null, nofraud: null });
   assert.equal(empty.tax.provider, "none");
   assert.equal((await shop.call("/settings", { urls: { publicUrl: "https://user:" + tail + "@shop.example" } })).status, 400);
   for (const suffix of ["?token=" + tail, "?", "#"]) {
@@ -165,6 +166,7 @@ test("webhooks use the shop URL and id, and tax readiness covers active and inac
   const status = await shop.status();
   assert.deepEqual(status.routing, { primary: "adyen", wallet: "braintree" });
   assert.deepEqual(status.webhooks, {
+    paypal: "https://shop.example/webhooks/paypal/" + shop.orgId,
     stripe: "https://shop.example/webhooks/stripe/" + shop.orgId,
     signifyd: "https://shop.example/webhooks/fraud/signifyd/" + shop.orgId,
     nofraud: "https://shop.example/webhooks/fraud/nofraud/" + shop.orgId,
@@ -476,4 +478,41 @@ test("Braintree 3DS policy defaults off and the card detail follows the shop and
     assert.match(await detail(env), /ARCHWAY_3DS_CHALLENGE_ORIGIN is valid.*V-W4-3DS1/);
   }
   assert.equal((await shop.call("/settings", { braintree: { threeDSecure: "optional" } })).status, 400);
+});
+
+test("Direct PayPal BYOK probes saved credentials and binds the original seller in sandbox only", async () => {
+  const shop = await newShop();
+  const { db } = fixture;
+  const { orgId } = shop;
+  const provider = "paypal";
+  const merchantRef = "SELLER";
+  const fake = new FakePayPal();
+  const original = respond;
+  try {
+    respond = fake.fetch;
+    assert.equal((await shop.call(check, { provider })).status, 400);
+    await shop.patch({ payments: { primary: provider }, paypal: {
+      environment: "sandbox", clientId: "platform", merchantId: merchantRef, webhookId: "webhook",
+    } });
+    await shop.seal("paypal.clientSecret", "test-only");
+    const account = await registerPaymentAccount(db, orgId, { paymentProvider: provider, merchantRef, live: false, accepting: true });
+    const merchant = await registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: merchantRef, isDefault: true });
+    const route = { orgId, paymentProvider: provider, accountId: account.id, merchantAccountId: merchant.id, live: false } as const;
+    const payments = paymentsFromSettings(await loadShopSettings(db, orgId), {});
+    assert.deepEqual(payments.registry(orgId, { db, route }).get(merchant.id)?.route, route);
+    assert.equal(payments.registry(orgId, { db, route: { ...route, live: true } }).size, 0);
+    const result = await shop.call(check, { provider });
+    assert.equal(result.status, 200);
+    assert.equal((await result.json()).provider, provider);
+    assert.deepEqual(fake.requests.map(req => new URL(req.url).pathname), ["/v1/oauth2/token", "/v1/reporting/balances"]);
+    assert.equal(fake.requests[1].headers.has("PayPal-Auth-Assertion"), false);
+    assert.equal((await readPayments(db, orgId)).provider.name, "Direct PayPal");
+    await retirePaymentAccount(db, orgId, account.id);
+    const retired = paymentsFromSettings(await loadShopSettings(db, orgId), {});
+    assert.equal(retired.paypal, undefined);
+    assert.deepEqual((await retired.scheduledRegistry!(db, orgId)).get(merchant.id)?.route, route);
+    await shop.patch({ paypal: { environment: "production" } });
+    assert.equal((await shop.call(check, { provider })).status, 403);
+    assert.equal(fake.requests.length, 2);
+  } finally { respond = original; }
 });

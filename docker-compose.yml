@@ -1,20 +1,7 @@
 services:
-  app:
-    build: .
-    depends_on:
-      db:
-        condition: service_healthy
-    environment:
-      PORT: "4318"
-      DATABASE_URL: "postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/commerce"
-      ARCHWAY_PUBLIC_URL: "http://127.0.0.1:${COMMERCE_PORT:-4318}"
-      ARCHWAY_ADMIN_TOKEN: "${ARCHWAY_ADMIN_TOKEN:-}"
-      ARCHWAY_ADMIN_TOKEN_ORG: "${ARCHWAY_ADMIN_TOKEN_ORG:-}"
-    ports:
-      - "127.0.0.1:${COMMERCE_PORT:-4318}:4318"
-
   db:
     image: postgres:18
+    restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
       POSTGRES_DB: commerce
@@ -26,6 +13,64 @@ services:
       retries: 12
     volumes:
       - postgres-data:/var/lib/postgresql
+
+  app:
+    build: .
+    image: archway-commerce:local
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: "4318"
+      DATABASE_URL: "postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/commerce"
+      ARCHWAY_PUBLIC_URL: "${ARCHWAY_PUBLIC_URL:-http://127.0.0.1:${COMMERCE_PORT:-4318}}"
+      ARCHWAY_ADMIN_TOKEN: "${ARCHWAY_ADMIN_TOKEN:-}"
+      ARCHWAY_ADMIN_TOKEN_ORG: "${ARCHWAY_ADMIN_TOKEN_ORG:-}"
+      ARCHWAY_SECRETS_KEY: "${ARCHWAY_SECRETS_KEY:-}"
+      CRON_SECRET: "${CRON_SECRET:-}"
+      EMAIL_PROVIDER: "${EMAIL_PROVIDER:-log}"
+      EMAIL_FROM: "${EMAIL_FROM:-}"
+    ports:
+      - "127.0.0.1:${COMMERCE_PORT:-4318}:4318"
+
+  admin:
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+    image: archway-commerce-admin:local
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      HOSTNAME: "0.0.0.0"
+      PORT: "3713"
+      COMMERCE_ENGINE_URL: "http://app:4318"
+      ADMIN_SESSION_SECRET: "${ADMIN_SESSION_SECRET:-}"
+      # Plain HTTP cookies. The admin app refuses to start with them unless ADMIN_BASE_URL is a loopback address.
+      # Set ADMIN_COOKIE_INSECURE=0 in .env once an HTTPS proxy serves the admin app.
+      ADMIN_COOKIE_INSECURE: "${ADMIN_COOKIE_INSECURE:-1}"
+      ADMIN_BASE_URL: "http://127.0.0.1:${ADMIN_PORT:-3713}"
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-3713}:3713"
+
+  # Calls the job routes in vercel.json on schedule. It exits with a message when CRON_SECRET is empty, and the other services keep running.
+  cron:
+    image: archway-commerce:local # built by app
+    pull_policy: never
+    command: ["node", "scripts/docker-cron.ts"]
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      COMMERCE_API_URL: "http://app:4318"
+      CRON_SECRET: "${CRON_SECRET:-}"
+      CRON_TIMEOUT_MS: "${CRON_TIMEOUT_MS:-55000}"
+    # The image's health check asks for the engine's HTTP port, which the scheduler does not open.
+    healthcheck:
+      disable: true
 
 volumes:
   postgres-data:

@@ -1,6 +1,10 @@
 import type { CallOptions } from "../checkout/stripe.ts";
 import { fromMinor, money, toMinor } from "../money/money.ts";
-import type { Amount, Failure, Result } from "./port.ts";
+import type { ShopSettings, paypalBindings } from "../shop/settings.ts";
+import type { PayPalOptions } from "./paypal-client.ts";
+import { paypalPartnerConfig } from "./paypal-connect-config.ts";
+import { isLivePaymentsAllowed } from "./port.ts";
+import type { Amount, Failure, Result, Route } from "./port.ts";
 
 function failure(error: Failure) {
   return { ok: false as const, error };
@@ -81,4 +85,39 @@ export async function post(url: string, body: string, contentType: string, optio
     // A reset can arrive after the processor committed. Never replay the POST.
     return failure({ kind: "retryable", code: "timeout", outcome: "unknown" });
   }
+}
+
+export function paypalByokOptions(settings: ShopSettings["paypal"], live: boolean) {
+  const { clientId, clientSecret, merchantId, environment, webhookId } = settings;
+  if (!clientId || !clientSecret || !merchantId || !webhookId ||
+      environment !== (live ? "production" : "sandbox")) return;
+  return { clientId, clientSecret, live, webhookId, seller: merchantId };
+}
+
+// New starts use the selected seller. Servicing an existing payment always uses its persisted route.
+export function paypalProviderFactory(settings: ShopSettings["paypal"], sellers: ReturnType<typeof paypalBindings>,
+  env: NodeJS.ProcessEnv, byokOnly: boolean) {
+  function credentials(row: typeof sellers[number]): PayPalOptions | undefined {
+    const { live, merchantRef } = row;
+    if (live && !isLivePaymentsAllowed("paypal", env)) return;
+    if (row.authMode === "oauth_partner") {
+      const config = !byokOnly && paypalPartnerConfig(live, env);
+      if (!config) return;
+      const { clientId, clientSecret, bnCode } = config;
+      return { live, clientId, clientSecret, bnCode, merchantId: merchantRef, env };
+    }
+    if (row.authMode !== "byok") return;
+    const keys = paypalByokOptions(settings, live);
+    if (keys?.seller === merchantRef) return { live, clientId: keys.clientId, clientSecret: keys.clientSecret, env };
+  }
+  const seller = sellers.find(row => row.selected);
+  const selected = seller && credentials(seller);
+  return {
+    sdk: selected && seller ? { clientId: selected.clientId, merchantId: selected.merchantId, live: seller.live, accountId: seller.accountId } : undefined,
+    forRoute(route: Route) {
+      if (route.paymentProvider !== "paypal") return;
+      const match = sellers.find(r => r.accountId === route.accountId && r.merchantAccountId === route.merchantAccountId && r.live === route.live);
+      return match && credentials(match);
+    },
+  };
 }

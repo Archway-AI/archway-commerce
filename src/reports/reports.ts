@@ -27,7 +27,7 @@ import type { SQL } from "drizzle-orm";
 import { sessionEventSql } from "../collect/bot-sql.ts";
 import { WriteError } from "../admin/input.ts";
 import type { Db } from "../db/client.ts";
-import { minorAsNumber, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import { minorAsNumber, positiveMinor, shareMinor, subtractMinor, sumMinor, sumMinorSql } from "../money/money.ts";
 import { RETAINED_RETURN_FEES, STATED_REFUNDS } from "../orders/imported-refunds.ts";
 import { allocatedMinor, succeededRefunds } from "./refund-rounding.ts";
 
@@ -1068,5 +1068,130 @@ export async function lowStock(db: Db, orgId: string) {
       threshold: n(x.threshold),
       incoming: n(x.incoming),
     })),
+  };
+}
+
+const qualifyingSale = sql`${SALE} and o.shopify_history ->> 'test' is distinct from 'true'`;
+
+const basisPoints = (part: bigint, whole: bigint) =>
+  whole > 0n ? minorAsNumber(shareMinor(part, 10000n, whole)) : 0;
+
+function cohortTotals(customers: number, first: bigint, total: bigint) {
+  return {
+    customers,
+    firstOrderRevenueMinor: minorAsNumber(first),
+    totalRevenueMinor: minorAsNumber(total),
+    ltvMinor: customers ? minorAsNumber(shareMinor(total, 1n, BigInt(customers))) : 0,
+  };
+}
+
+export async function customerCohorts(db: Db, orgId: string, r: Range) {
+  const { currency } = await shopMeta(db, orgId);
+  const rows = await rowsOf(db, sql`
+    with ranked as (
+      select o.id, o.placed_at, coalesce(o.customer_id::text, lower(o.email)) as customer,
+        first_value(o.placed_at) over history as acquired, row_number() over history as purchase
+      from base.cm__orders o where o.org_id = ${orgId} and ${qualifyingSale}
+        and (o.customer_id is not null or nullif(o.email, '') is not null)
+        and ${r.to ? within({ ...r, from: null }, sql`o.placed_at`) : sql`o.placed_at <= now()`}
+      window history as (partition by coalesce(o.customer_id::text, lower(o.email)) order by o.placed_at, o.id)
+    ), monthly as (
+      select date_trunc('month', h.acquired at time zone ${r.timezone}) as cohort,
+        date_trunc('month', h.placed_at at time zone ${r.timezone}) as activity,
+        count(distinct h.customer)::int as active, count(*)::int as orders,
+        sum(s.revenue) filter (where h.purchase = 1) as first_revenue,
+        sum(s.gift) filter (where h.purchase = 1) as first_gift, sum(s.revenue) as revenue, sum(s.gift) as gift
+      from ranked h join base.cm__orders o on o.org_id = ${orgId} and o.id = h.id
+      cross join lateral (select coalesce(o.shop_total_minor, o.total_minor) as revenue, ${giftCardSoldOf} as gift) s
+      where ${within(r, sql`h.acquired`)}
+      group by 1, 2
+    ), cohorts as (
+      select cohort, max(active) filter (where activity = cohort) as customers,
+        sum(first_revenue) as first_revenue, sum(first_gift) as first_gift,
+        sum(revenue) as total_revenue, sum(gift) as total_gift
+      from monthly group by cohort
+    )
+    select to_char(c.cohort, 'YYYY-MM') as month, c.customers, c.first_revenue, c.first_gift, c.total_revenue, c.total_gift,
+      i as period, m.active, m.orders, m.revenue, m.gift
+    from cohorts c cross join generate_series(0, 12) i
+    left join monthly m on m.cohort = c.cohort and m.activity = c.cohort + make_interval(months => i)
+    where c.cohort + make_interval(months => i) <= coalesce(${r.to}::timestamp, now() at time zone ${r.timezone})
+    order by c.cohort, i`);
+  type Period = { monthOffset: number; activeCustomers: number; orders: number; revenueMinor: number; retentionBps: number };
+  const cohorts: (ReturnType<typeof cohortTotals> & { cohortMonth: string; periods: Period[] })[] = [];
+  const first: bigint[] = [], total: bigint[] = [];
+  let customers = 0;
+  for (const row of rows) {
+    const cohortMonth = String(row.month);
+    let cohort = cohorts.at(-1);
+    if (!cohort || cohort.cohortMonth !== cohortMonth) {
+      const initial = subtractMinor(BigInt(String(row.first_revenue)), BigInt(String(row.first_gift)));
+      const cumulative = subtractMinor(BigInt(String(row.total_revenue)), BigInt(String(row.total_gift)));
+      cohort = { cohortMonth, ...cohortTotals(n(row.customers), initial, cumulative), periods: [] };
+      cohorts.push(cohort);
+      customers += cohort.customers;
+      first.push(initial);
+      total.push(cumulative);
+    }
+    cohort.periods.push({
+      monthOffset: n(row.period), activeCustomers: n(row.active), orders: n(row.orders),
+      revenueMinor: minorAsNumber(subtractMinor(BigInt(String(row.revenue ?? 0)), BigInt(String(row.gift ?? 0)))),
+      retentionBps: basisPoints(BigInt(n(row.active)), BigInt(cohort.customers)),
+    });
+  }
+  return {
+    report: "customer_cohorts", ...r, interval: "month", currency, money: "minor_units",
+    cohorts, totals: cohortTotals(customers, sumMinor(first), sumMinor(total)),
+  };
+}
+
+function liabilityTotals(row: Row) {
+  const taxable = subtractMinor(BigInt(String(row.sales)), BigInt(String(row.discounts)));
+  const gross = BigInt(String(row.gross));
+  const refunded = subtractMinor(BigInt(String(row.refunded)), BigInt(String(row.edit_tax)));
+  const net = subtractMinor(gross, refunded);
+  return {
+    currency: String(row.currency), orderCount: n(row.orders),
+    taxableSalesMinor: minorAsNumber(taxable), shippingTaxMinor: minorAsNumber(String(row.shipping_tax)),
+    grossTaxMinor: minorAsNumber(gross), refundedTaxMinor: minorAsNumber(refunded),
+    netTaxLiabilityMinor: minorAsNumber(net), effectiveRateBps: basisPoints(net, taxable),
+  };
+}
+
+export async function taxLiability(db: Db, orgId: string, r: Range) {
+  const amounts = await rowsOf(db, sql`
+    with events as (
+      select o.id as order_id, 1 as orders, ${sumMinorSql([sql`o.subtotal_minor::numeric`, sql`o.shipping_minor`])} as sales,
+        o.discount_minor as discounts,
+        coalesce(o.shipping_tax_minor, 0) as shipping_tax, o.tax_minor as gross, 0::bigint as refunded, 0::bigint as edit_tax
+      from base.cm__orders o where o.org_id = ${orgId} and ${within(r, sql`o.placed_at`)}
+      union all
+      select f.order_id, 0, 0, 0, 0, 0, f.tax_minor, 0 from base.cm__refunds f
+      where f.org_id = ${orgId} and f.status = 'succeeded' and f.tax_minor <> 0 and ${within(r, sql`f.created_at`)}
+      union all
+      select e.order_id, 0, 0, 0, 0, 0, 0, e.tax_difference_minor from base.cm__order_edits e
+      where e.org_id = ${orgId} and e.tax_difference_minor <> 0 and ${within(r, sql`e.created_at`)}
+    ), jurisdictions as (
+      select ev.*, o.currency, o.taxes_included, coalesce(o.tax_provider, 'UNSPECIFIED') as provider,
+        coalesce(upper(nullif(trim(a.address ->> 'countryCode'), '')), 'UNSPECIFIED') as country,
+        coalesce(upper(nullif(trim(a.address ->> 'provinceCode'), '')), 'UNSPECIFIED') as province
+      from events ev join base.cm__orders o on o.org_id = ${orgId} and o.id = ev.order_id
+      cross join lateral (select case when nullif(trim(o.shipping_address ->> 'countryCode'), '') is null
+        then o.billing_address else o.shipping_address end as address) a
+      where ${qualifyingSale}
+    )
+    select currency, country, province, provider, taxes_included, grouping(country) as summary,
+      sum(orders) as orders, sum(sales) as sales, sum(discounts) as discounts, sum(shipping_tax) as shipping_tax,
+      sum(gross) as gross, sum(refunded) as refunded, sum(edit_tax) as edit_tax
+    from jurisdictions group by grouping sets ((currency, country, province, provider, taxes_included), (currency))
+    order by currency, country, province, provider, taxes_included`);
+  return {
+    report: "tax_liability", ...r, money: "minor_units",
+    note: "Grouped by ship-to country and state/province, using billing when ship-to is unavailable. Refunded tax includes signed order edit adjustments.",
+    rows: amounts.filter((x) => !x.summary).map((x) => ({
+      countryCode: String(x.country), provinceCode: String(x.province), taxProvider: String(x.provider),
+      taxesIncluded: Boolean(x.taxes_included), ...liabilityTotals(x),
+    })),
+    totals: amounts.filter((x) => x.summary).map(liabilityTotals),
   };
 }

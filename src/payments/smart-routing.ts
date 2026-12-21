@@ -1,3 +1,4 @@
+import { paypalCapabilities } from "./paypal-adapter.ts";
 import type { PaymentProviderId, Route } from "./port.ts";
 
 export type RoutingRule = {
@@ -105,7 +106,12 @@ function matches(match: RoutingRule["match"], context: RoutingContext) {
     (match.subscription == null || match.subscription === context.isSubscription);
 }
 
+const paypalMethods = new Set(["card", "paypal", "venmo", "paylater", "pay_in_4"]);
+
 function supports(account: RoutingAccountState, context: RoutingContext) {
+  if (account.provider === "paypal" && (context.isSubscription ||
+    !paypalCapabilities.supportedCurrencies.includes(context.currency.toUpperCase()) ||
+    (context.paymentMethod != null && !paypalMethods.has(context.paymentMethod)))) return false;
   return (!account.supportedCurrencies || account.supportedCurrencies.some(c => c.toUpperCase() === context.currency.toUpperCase())) &&
     (!account.supportedMethods || context.paymentMethod == null || account.supportedMethods.includes(context.paymentMethod));
 }

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { NOTIFICATION_CATALOGUE, NOTIFICATION_HANDLES } from "./catalogue.ts";
-import { renderLiquidTemplate, TemplateRenderError } from "./liquid.ts";
+import { DEFAULT_RENDER_LIMITS, renderLiquidTemplate, TemplateRenderError } from "./liquid.ts";
 import { sampleContextFor } from "./samples.ts";
 
 describe("notification Liquid templates and sandbox", () => {
@@ -110,5 +110,54 @@ describe("notification Liquid templates and sandbox", () => {
       ),
       (err: unknown) => err instanceof TemplateRenderError && err.code === "LIMIT_EXCEEDED",
     );
+  });
+
+  test("a migrated template up to 512 KiB renders; a bigger one is still refused, and loops and blow-ups are still stopped", () => {
+    assert.equal(DEFAULT_RENDER_LIMITS.maxSourceBytes, 512 * 1024);
+    assert.equal(DEFAULT_RENDER_LIMITS.maxOutputBytes, 512 * 1024);
+    const limitExceeded = (err: unknown) => err instanceof TemplateRenderError && err.code === "LIMIT_EXCEEDED";
+
+    // A 250 KiB template, shaped like a heavily customised one: mostly static markup with a few variables and a loop.
+    const row = '<tr><td style="padding:4px 0;border-bottom:1px solid #eeeeee;">Care guide paragraph for a migrated template.</td></tr>\n';
+    const head = "<h1>{{ shop.name }}</h1><p>Order {{ name }}</p>{% for line in line_items %}<p>{{ line.title }} x {{ line.quantity }}</p>{% endfor %}<table>";
+    const body = head + row.repeat(Math.ceil((250 * 1024 - head.length) / row.length)) + "</table><p>{{ total_price | money_with_currency }}</p>";
+    assert.ok(Buffer.byteLength(body) >= 250 * 1024 && Buffer.byteLength(body) < 512 * 1024);
+    const ctx = sampleContextFor("order_confirmation", { name: "Big Template Co", currency: "USD" });
+    for (let i = 0; i < 2; i++) {
+      const big = renderLiquidTemplate({ subject: "Order {{ name }}", body }, ctx);
+      assert.ok(big.html.startsWith("<h1>Big Template Co</h1><p>Order #1001</p><p>Canvas Chore Jacket x 1</p>"));
+      assert.ok(big.html.endsWith("<p>$205.23 USD</p>"));
+      assert.ok(Buffer.byteLength(big.html) >= 250 * 1024);
+    }
+
+    // One byte over 512 KiB is refused before parsing, for the body and for the text part.
+    const over = "x".repeat(512 * 1024 + 1);
+    assert.throws(() => renderLiquidTemplate({ subject: "s", body: over }, {}), limitExceeded);
+    assert.throws(() => renderLiquidTemplate({ subject: "s", body: "ok", text: over }, {}), limitExceeded);
+    assert.equal(renderLiquidTemplate({ subject: "s", body: "x".repeat(512 * 1024) }, {}).html.length, 512 * 1024);
+
+    // The step limit still stops a huge loop at the default limits, even from a large source.
+    assert.throws(() => renderLiquidTemplate({ subject: "s", body: "{% for i in (1..1000000) %}{% for j in (1..1000) %}x{% endfor %}{% endfor %}" }, {}), limitExceeded);
+    assert.throws(() => renderLiquidTemplate({ subject: "s", body: row.repeat(1500) + "{% for i in (1..1000000) %}{{ i }}{% endfor %}" }, {}), limitExceeded);
+    // Doubling a string stops at the memory limit or the output limit, never past 512 KiB of mail.
+    assert.throws(() => renderLiquidTemplate({ subject: "s", body: '{% assign s = "0123456789abcdef" %}{% for i in (1..30) %}{% assign s = s | append: s %}{% endfor %}{{ s }}' }, {}), limitExceeded);
+    // Output a little over 512 KiB from a small template is refused by the output limit.
+    assert.throws(() => renderLiquidTemplate({ subject: "s", body: "{% for i in (1..520) %}{{ chunk }}{% endfor %}" }, { chunk: "A".repeat(1024) }), limitExceeded);
+  });
+
+  test("money_without_trailing_zeros drops a zero fraction and keeps the currency's own digits", () => {
+    const money = (value: unknown, currency: string) =>
+      renderLiquidTemplate({ subject: "s", body: "{{ v | money_without_trailing_zeros }}" }, { v: value, currency }).html;
+    assert.equal(money(2500, "USD"), "$25");
+    assert.equal(money(2550, "USD"), "$25.50");
+    assert.equal(money(2505, "USD"), "$25.05");
+    assert.equal(money(250000, "USD"), "$2,500");
+    assert.equal(money(2500, "JPY"), "¥2,500");
+    assert.equal(money(2500, "EUR"), "€25");
+    assert.equal(money(2000, "CAD"), "$20");
+    assert.equal(money(-2500, "USD"), "-$25");
+    assert.equal(money("not money", "USD"), "");
+    // An explicit currency argument wins over the context's.
+    assert.equal(renderLiquidTemplate({ subject: "s", body: "{{ 2500 | money_without_trailing_zeros: 'jpy' }}" }, { currency: "USD" }).html, "¥2,500");
   });
 });

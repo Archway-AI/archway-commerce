@@ -31,7 +31,7 @@ import { validDeviceData } from "../payments/braintree-sdk.ts";
 import { fastlaneDomainsFor, type CheckoutDeps } from "./config.ts";
 import { logoHosts, notCompletedPage, paidCartPage, refusalPage, unknownSessionPage } from "./pages.ts";
 import type { Brand } from "./pages.ts";
-import { ASSET_PATH, ASSETS, CHECKOUT_MODULE_LINKS, HASHED, isCurrentHash, PIXEL_RUNTIME, providerAdapterUrl } from "./asset-names.ts";
+import { ASSET_PATH, ASSETS, CHECKOUT_MODULE_LINKS, HASHED, isCurrentHash, PIXEL_RUNTIME, providerAdapterUrl, STRIPE_ENTRY } from "./asset-names.ts";
 import type { AssetName, HashedAsset, PaymentProviderId } from "./asset-names.ts";
 import { adyenCheckoutPurchase } from "../payments/adyen-adapter.ts";
 import { adyenGatewayFor, adyenReturnUrl, adyenRouteOf, confirmAdyen, isCheckoutHandle, type AdyenReturn } from "./adyen.ts";
@@ -39,6 +39,7 @@ import { fakeStripeRoutes } from "./fake-stripe-routes.ts";
 import { thanksLink } from "./origin.ts";
 import { awaitCommitDurationMs } from "./order-timing.ts";
 import { orderPaymentMethod } from "./payment-method.ts";
+import { orderStatusLink, STATUS_LINK_TTL_MS } from "../customer/crypto.ts";
 import { pendingPage, thanksPage } from "./thanks-page.ts";
 import { StatusReconciler } from "./status-reconcile.ts";
 import type { ReconcileOptions } from "./status-reconcile.ts";
@@ -106,16 +107,16 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   // Current content hashes from asset-names.ts are cached for good. The plain names keep the short
   // cache they had. A hash this release did not make (a page from another release, mid-deploy) gets today's bytes with the short cache, so nothing
   // stale is cached for good. providers/ holds only the adapters the closed registry names; any other name there is a 404.
-  app.get(`${ASSET_PATH}/:file{(?:providers/stripe|providers/braintree|providers/braintree-3ds|providers/adyen|providers/nmi|providers/authorizenet|hosted-card|express-embed|checkout|analytics|fields|thanks|pending|order-status|pixels)(?:\\.[0-9a-f]+)?\\.(?:js|css)}`, (c) => {
+  app.get(`${ASSET_PATH}/:file{(?:providers/stripe|providers/braintree|providers/braintree-3ds|providers/adyen|providers/paypal|providers/nmi|providers/authorizenet|hosted-card|express-embed|tip|checkout|analytics|fields|thanks|pending|order-status|pixels)(?:\\.[0-9a-f]+)?\\.(?:js|css)}`, (c) => {
     const file = c.req.param("file");
     const hashed = /^(.+)\.[0-9a-f]{12}\.(js|css)$/.exec(file);
     const plain = hashed ? `${hashed[1]}.${hashed[2]}` : file;
     if (hashed && !HASHED.includes(plain as HashedAsset)) return c.notFound();
-    const asset = (ASSETS as Record<string, (typeof ASSETS)[AssetName]>)[plain];
+    const asset = file === STRIPE_ENTRY.file ? STRIPE_ENTRY : (ASSETS as Record<string, (typeof ASSETS)[AssetName]>)[plain];
     if (!asset) return c.notFound();
     if (plain === "express-embed.js") c.header("Access-Control-Allow-Origin", "*");
     c.header("Content-Type", asset.type);
-    c.header("Cache-Control", hashed && isCurrentHash(plain as HashedAsset, file) ? "public, max-age=31536000, immutable" : "public, max-age=300");
+    c.header("Cache-Control", asset === STRIPE_ENTRY || (hashed && isCurrentHash(plain as HashedAsset, file)) ? "public, max-age=31536000, immutable" : "public, max-age=300");
     c.header("X-Content-Type-Options", "nosniff");
     return c.body(asset.body);
   });
@@ -150,6 +151,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   // /checkouts/cn/<token> is Shopify's path, the one a shop's domain proxies here; /checkout/<token> is the address links carried before it.
   app.get("/checkouts/cn/:token", checkoutPageHandler);
   app.get("/checkout/:token", checkoutPageHandler);
+  app.post("/checkouts/cn/:token/tip", checkoutPageHandler);
   // The "Email me with news and offers" box, and the optional phone field (consent.ts). The Stripe session id in the body is the page's own secret;
   // it must belong to this cart.
   app.post("/checkouts/cn/:token", async (c) => {
@@ -202,6 +204,31 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     const owned = await read();
     if (!owned) return c.json({ error: "Not found" }, 404);
     if (start && owned.provider !== "braintree") return c.notFound();
+    if (owned.provider === "paypal") {
+      const { checkout } = owned;
+      const revision = revisionOf(checkout);
+      if (checkout.version !== 1 || checkout.stripeSessionId || checkout.providerPaymentId || checkout.expiresAt <= new Date() ||
+          checkout.closeRequestedAt || body.revision !== revision) return c.json({ error: "Checkout no longer active" }, 409);
+      const gateway = await hostedGateway(db, deps, checkout).catch(() => undefined);
+      if (!gateway || !deps.paypal) return c.json({ error: "Payment unavailable" }, 503);
+      if (!confirm) {
+        if (Object.keys(body).some(k => !["key", "sessionId", "revision"].includes(k))) return c.json({ error: "Invalid grant request" }, 400);
+        const { clientId, live, merchantId } = deps.paypal;
+        const wallets = deps.paypalWallets;
+        const funding = [
+          ...(!wallets?.length || wallets.includes("paypal") ? ["paypal", "paylater"] : []),
+          ...(checkout.currency === "USD" && (!wallets?.length || wallets.includes("venmo")) ? ["venmo"] : []),
+        ];
+        return c.json({ provider: "paypal", revision, live, clientId, merchantId, currency: checkout.currency, funding,
+          intent: checkout.captureMethod === "automatic" ? "capture" : "authorize" });
+      }
+      if (Object.keys(body).some(k => !["key", "sessionId", "revision", "email", "orderID"].includes(k)) ||
+          body.orderID !== sessionId || typeof body.email !== "string" || body.email.length > 254 || !isEmail(body.email))
+        return c.json({ error: "Invalid payment submission" }, 400);
+      const state = await confirmHostedCard(db, gateway, checkout, body.email.trim(), sessionId)
+        .catch(error => error?.reason === "landed_cost_unavailable" ? "refused" : "pending");
+      return state === "pending" ? c.json({ state }) : c.json({ error: "Payment could not be confirmed" }, 409);
+    }
     if (owned.provider === "nmi" || owned.provider === "authorizenet") {
       const { checkout, provider } = owned;
       const config = deps.hostedCard;
@@ -413,7 +440,26 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       c.header("Content-Security-Policy", plainCsp(brand));
       return c.html(refusalPage("This checkout link is not valid.", deps.storefrontUrl, brand, deps.cartUrl), 400);
     }
+    let tip: unknown;
+    if (c.req.method === "POST") {
+      // Browsers may send a null Origin on a no-referrer form navigation.
+      const sameOriginForm = c.req.header("Origin") === "null" && c.req.header("Sec-Fetch-Site") === "same-origin"
+        && c.req.header("Sec-Fetch-Mode") === "navigate";
+      if (!sameOriginForm && !isAllowedBrowserOrigin(c.req.raw, [deps.checkoutOrigin])) return c.json({ error: "Forbidden" }, 403);
+      const raw = await readBoundedText(c.req.raw, 1024);
+      if (raw === null) return c.json({ error: "Request too large" }, 413);
+      const type = c.req.header("content-type")?.split(";")[0];
+      if (type === "application/x-www-form-urlencoded") {
+        const form = new URLSearchParams(raw);
+        const choice = form.get("bps");
+        tip = choice === "custom" ? { minor: form.get("minor") } : { bps: choice && /^\d{1,4}$/.test(choice) ? Number(choice) : null };
+      } else if (type === "application/json") {
+        try { tip = JSON.parse(raw)?.tip; } catch { return c.json({ error: "Invalid JSON" }, 400); }
+      } else return c.json({ error: "Unsupported media type" }, 415);
+      if (tip === undefined || !c.req.query("key") || c.req.query("wallet_return")) return c.json({ error: "Invalid request" }, 400);
+    }
     const outcome = await createSession(db, deps, {
+      tip,
       token: c.req.param("token") ?? "", key: c.req.query("key"), shippingRate: c.req.query("shipping_rate"), walletReturn: c.req.query("wallet_return"),
       requestOrigin: requestPublicOrigin(c.req.raw),
       adyenHandle: c.req.query("h") || undefined,
@@ -453,11 +499,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const paypalVenmo = client.methods?.some(m => m === "paypal" || m === "venmo");
         const fastlane = client.methods?.includes("fastlane");
         const csp = withThemeCsp(checkoutCsp(context.images, { provider: client.provider, live: client.live,
-          fraudDevice, fastlane, paypalVenmo, challengeOrigin: client.threeDSecure?.challengeOrigin, cspNonce: client.cspNonce, expressWallets: client.expressWallets,
+          tipping: outcome.checkout.tipping?.tippingEnabled, fraudDevice, fastlane, paypalVenmo, challengeOrigin: client.threeDSecure?.challengeOrigin, cspNonce: client.cspNonce, expressWallets: client.expressWallets,
           addressAutocomplete: hasAddressElement(outcome.checkout, addressAutocomplete), logoUrl: context.logoUrl }), theme, blocks,
           origin => checkoutImageAllowed(origin, client.provider, client.provider === "braintree" && (fastlane || paypalVenmo)));
         c.header("Content-Security-Policy", pixels ? withPixelFrames(csp) : csp);
-        c.header("Link", CHECKOUT_MODULE_LINKS, { append: true });
+        if (client.provider !== "stripe") c.header("Link", CHECKOUT_MODULE_LINKS, { append: true });
         return c.html(checkoutPage({ checkout: outcome.checkout, clientSecret: outcome.clientSecret, sessionId: outcome.sessionId, stripeAccount: client.provider === "stripe" ? deps.stripeAccount : undefined, publishableKey: client.provider === "stripe" ? deps.stripePublishableKey! : "", fakeStripe: client.provider === "stripe" && !!deps.fakeStripeOrigin, storefrontUrl: deps.storefrontUrl, cartUrl: deps.cartUrl, context, assumeConsent: deps.assumeConsent, consentMode: deps.consentMode, countries: allowedCountries(outcome.checkout), acceptsMarketing: marketingChoice(outcome.checkout.attributes), addressAutocomplete, theme, blocks, pixels, client, fraudDevice }));
       }
       case "paid":
@@ -528,6 +574,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         // A held order shows none: its cards are void until a person releases the hold (src/giftcards/products.ts).
         const purchasedGiftCards = order.holdReason !== null ? [] : read.boughtCards
           .map(({ code, amountMinor, issuedAt }) => ({ code: Date.now() - issuedAt.getTime() <= GIFT_CODE_SHOWN_MS ? code : `•••• ${code.slice(-4)}`, amountMinor }));
+        // Reloading an old checkout must not renew a lapsed or revoked status grant.
+        const placed = Math.min(Date.now(), order.placedAt.getTime());
+        const receiptUrl = deps.statusLinkSecret && order.statusLinkEpoch === 0 && Date.now() < placed + STATUS_LINK_TTL_MS
+          ? orderStatusLink(deps.publicUrl, deps.statusLinkSecret, order, new Date(placed)).replace("?", "/receipt?")
+          : undefined;
         return c.html(thanksPage({
           ...order,
           ...shopperPrices(order),
@@ -540,7 +591,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
             const image = l.variantId ? images.get(l.variantId) : undefined;
             return { title: l.productTitle, variantTitle: l.variantTitle, quantity: l.quantity, unitPriceMinor: linePrice(order, l).unitMinor, discountMinor: l.discountMinor, imageUrl: image?.url, imageAlt: image?.alt, attributes: l.attributes };
           }),
-        }, { storefrontUrl: deps.storefrontUrl, shopName: state.shopName, logoUrl: state.logoUrl, analytics, emailOnItsWay: !!order.email && wouldSendTo(email, order.email), contact: contactLink(read), assumeConsent: deps.assumeConsent, consentMode: deps.consentMode, themeStyle: theme.style, blocks, pixels }));
+        }, { storefrontUrl: deps.storefrontUrl, shopName: state.shopName, logoUrl: state.logoUrl, analytics, receiptUrl, emailOnItsWay: !!order.email && wouldSendTo(email, order.email), contact: contactLink(read), assumeConsent: deps.assumeConsent, consentMode: deps.consentMode, themeStyle: theme.style, blocks, pixels }));
       }
     }
   });

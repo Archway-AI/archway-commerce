@@ -174,32 +174,34 @@ export function LanguagesScreen({ markets, truncated }: { markets: readonly Mark
         />
       ) : (
         <section aria-label="Languages" className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
-          <table className="w-full text-left text-sm">
-            <thead>
-              <tr className="border-b border-line text-xs text-muted">
-                <th scope="col" className="px-4 py-2 font-medium">Language</th>
-                <th scope="col" className="px-4 py-2 font-medium">Status</th>
-                <th scope="col" className="hidden px-4 py-2 font-medium sm:table-cell">Markets</th>
-                <th scope="col" className="w-12 px-2 py-2"><span className="sr-only">Actions</span></th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {rows.map((row) => (
-                <tr key={row.code}>
-                  <td className="min-w-0 px-4 py-3">
-                    <span className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-fg">{row.name}</span>
-                      {row.isDefault && <StatusBadge label="Default" tone="info" />}
-                    </span>
-                    <span className="block text-xs text-muted sm:hidden">{marketCount(row.markets.length)}</span>
-                  </td>
-                  <td className="px-4 py-3 align-top"><StatusBadge label={row.published ? "Published" : "Unpublished"} tone={row.published ? "success" : "neutral"} /></td>
-                  <td className="hidden px-4 py-3 align-top text-fg sm:table-cell">{marketCount(row.markets.length)}</td>
-                  <td className="px-2 py-3 text-right align-top"><RowMenu label={`More actions for ${row.name}`} items={menu(row)} /></td>
+          <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-line text-xs text-muted">
+                  <th scope="col" className="px-4 py-2 font-medium">Language</th>
+                  <th scope="col" className="px-4 py-2 font-medium">Status</th>
+                  <th scope="col" className="hidden px-4 py-2 font-medium sm:table-cell">Markets</th>
+                  <th scope="col" className="w-12 px-2 py-2"><span className="sr-only">Actions</span></th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {rows.map((row) => (
+                  <tr key={row.code}>
+                    <td className="min-w-0 px-4 py-3">
+                      <span className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-fg">{row.name}</span>
+                        {row.isDefault && <StatusBadge label="Default" tone="info" />}
+                      </span>
+                      <span className="block text-xs text-muted sm:hidden">{marketCount(row.markets.length)}</span>
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 align-top"><StatusBadge label={row.published ? "Published" : "Unpublished"} tone={row.published ? "success" : "neutral"} /></td>
+                    <td className="hidden px-4 py-3 align-top text-fg sm:table-cell">{marketCount(row.markets.length)}</td>
+                    <td className="px-2 py-3 text-right align-top"><RowMenu label={`More actions for ${row.name}`} items={menu(row)} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
       {truncated && <p className="text-xs text-muted">This list shows the languages of the first {markets.length} markets.</p>}

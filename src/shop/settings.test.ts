@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { isTest, sourceFiles, withoutComments } from "./files.ts";
+import { scanEnvClassification } from "./env-classification.ts";
+import { sourceFiles } from "./files.ts";
 import { ARCHWAY_SETTING_GROUPS, DEPLOYMENT_ENV, PAYMENT_SETTING_VALUES, SECRET_FIELDS, SETTING_FIELDS, SHOP_ENV, expandSettings, ignoredReason, liveRateTimeoutMs, publicSettingsFields, rateCarrierIds, settingsFromEnv, shopSettings, useSettingsSource } from "./settings.ts";
 import { settingsPatch } from "./admin.ts";
 
@@ -9,19 +10,20 @@ const B = "00000000-0000-4000-8000-0000000000b2";
 
 test("shipping credentials are sealed only and tracking uses a supported provider", () => {
   assert.deepEqual(settingsFromEnv({}).shipping, {});
-  for (const trackingProvider of ["none", "shipengine", "easypost"]) {
+  for (const trackingProvider of ["none", "shipengine", "easypost", "archway_shipping"]) {
     const shipping = { trackingProvider };
     assert.deepEqual(expandSettings(settingsPatch({ shipping })).shipping, shipping);
   }
-  assert.throws(() => settingsPatch({ shipping: { trackingProvider: "other" } }), /Expected none, shipengine or easypost/);
+  assert.throws(() => settingsPatch({ shipping: { trackingProvider: "other" } }), /Expected none, shipengine, easypost or archway_shipping/);
   assert.equal(ignoredReason("shipping.trackingProvider", "other"), "invalid");
   assert.deepEqual(expandSettings({ "shipping.trackingProvider": "other" }).shipping, {});
   const credentials = [
     "shipengineApiKey", "shipengineWebhookSecret", "easypostApiKey", "easypostWebhookSecret",
     "shipbobToken", "shipbobWebhookSecret", "shipstationApiKey", "shipstationApiSecret", "shipstationWebhookToken", "shipstationWebhookSecret",
+    "archwayManagedApiKey",
   ];
   assert.deepEqual([...SETTING_FIELDS].filter(name => name.startsWith("shipping.")), [
-    "shipping.trackingProvider", "shipping.shipbobChannelId", "shipping.shipbobShippingMethod", "shipping.rateProvider", "shipping.rateCarrierIds", "shipping.liveRateTimeoutMs",
+    "shipping.trackingProvider", "shipping.shipbobChannelId", "shipping.shipbobShippingMethod", "shipping.shipbobEnvironment", "shipping.rateProvider", "shipping.rateCarrierIds", "shipping.liveRateTimeoutMs",
   ]);
   assert.deepEqual([...SECRET_FIELDS].filter(name => name.startsWith("shipping.")).sort(), credentials.map(field => "shipping." + field).sort());
   for (const field of credentials) {
@@ -43,12 +45,29 @@ test("ShipBob's channel and shipping method are plain settings, checked before t
   assert.deepEqual(expandSettings({ "shipping.shipbobChannelId": "x y", "shipping.shipbobShippingMethod": "x".repeat(101) }).shipping, {});
 });
 
+test("ShipBob's environment is a plain sandbox or production setting, unset for existing shops, validated like other provider environments", () => {
+  assert.equal(settingsFromEnv({}).shipping.shipbobEnvironment, undefined);
+  assert.equal(expandSettings({}).shipping.shipbobEnvironment, undefined);
+  assert.deepEqual(PAYMENT_SETTING_VALUES["shipping.shipbobEnvironment"], PAYMENT_SETTING_VALUES["nmi.environment"]);
+  for (const shipbobEnvironment of ["sandbox", "production"]) {
+    assert.deepEqual(expandSettings(settingsPatch({ shipping: { shipbobEnvironment } })).shipping, { shipbobEnvironment });
+    assert.equal(ignoredReason("shipping.shipbobEnvironment", shipbobEnvironment), null);
+  }
+  for (const shipbobEnvironment of ["live", "test", "Sandbox", " sandbox", ""]) {
+    assert.throws(() => settingsPatch({ shipping: { shipbobEnvironment } }), shipbobEnvironment ? /Expected sandbox, production/ : /nonempty/, shipbobEnvironment);
+    assert.equal(ignoredReason("shipping.shipbobEnvironment", shipbobEnvironment), "invalid");
+    assert.deepEqual(expandSettings({ "shipping.shipbobEnvironment": shipbobEnvironment }).shipping, {});
+  }
+  assert.ok(!SECRET_FIELDS.has("shipping.shipbobEnvironment"));
+  assert.equal(publicSettingsFields({ settings: { "shipping.shipbobEnvironment": "sandbox" }, currency: "USD", taxMode: "none" })["shipping.shipbobEnvironment"], "sandbox");
+});
+
 test("live carrier rate settings are plain, checked before they are stored and when they are read, and reuse the sealed provider keys", () => {
   const shipping = { rateProvider: "shipengine", rateCarrierIds: "se-123,se_456", liveRateTimeoutMs: "900" };
   assert.deepEqual(expandSettings(settingsPatch({ shipping })).shipping, shipping);
   assert.deepEqual(rateCarrierIds("se-123,,se_456 "), ["se-123", "se_456"]);
   for (const rateProvider of ["fedex", "SHIPENGINE"]) {
-    assert.throws(() => settingsPatch({ shipping: { rateProvider } }), /none, shipengine or easypost/);
+    assert.throws(() => settingsPatch({ shipping: { rateProvider } }), /none, shipengine, easypost or archway_shipping/);
     assert.equal(ignoredReason("shipping.rateProvider", rateProvider), "invalid");
   }
   const tooMany = Array.from({ length: 21 }, (_, i) => `ca_${i}`).join(",");
@@ -91,12 +110,26 @@ test("every shop variable lands in exactly one settings field, and no other vari
   env.FRAUD_PRE_AUTH_FAIL_MODE = "closed";
   env.FRAUD_DECLINE_ACTION = "hold_only";
   const settings = settingsFromEnv({ ...env, DATABASE_URL: "postgres://x", CRON_SECRET: "cron" });
-  const { landedCost, checkout: { expressButtonsEnabled, ...checkout }, ...other } = settings;
+  const { landedCost, checkout: { expressButtonsEnabled, tippingEnabled, tippingCustomEnabled, tippingPresets, tippingMaxBps, ...checkout }, ...other } = settings;
   assert.equal(expressButtonsEnabled, true);
+  assert.deepEqual([tippingEnabled, tippingCustomEnabled, tippingPresets, tippingMaxBps], [false, true, [500, 1000, 1500], 5000]);
   const fromEnvironment = { ...other, checkout };
   assert.deepEqual(landedCost, settingsFromEnv({}).landedCost);
   const found = Object.values(fromEnvironment).flatMap(group => Object.values(group)).filter(value => value !== undefined);
   assert.deepEqual(found.sort(), Object.values({ ...env, BRAINTREE_FASTLANE_ENABLED: true, BRAINTREE_FASTLANE_DOMAINS: ["example.com"] }).sort());
+});
+
+test("tipping settings accept only bounded distinct integer basis points", () => {
+  const checkout = { tippingEnabled: true, tippingPresets: [1, 250, 1000, 5000], tippingCustomEnabled: false, tippingMaxBps: 2500, tippingLabel: "Thanks!" };
+  const saved = expandSettings(settingsPatch({ checkout })).checkout;
+  assert.deepEqual(saved, { ...expandSettings({}).checkout, ...checkout });
+  assert.ok(Object.isFrozen(saved.tippingPresets));
+  for (const tippingPresets of [[], [1, 2, 3, 4, 5], [1, 1], [-1], [0], [5001], [1.5], ["500"], [true], {}, "500,1000"]) {
+    assert.throws(() => settingsPatch({ checkout: { tippingPresets } }), /Expected/);
+  }
+  for (const invalid of [{ tippingEnabled: 1 }, { tippingCustomEnabled: "yes" }, { tippingLabel: "x".repeat(81) }, { tippingMaxBps: 0 }, { tippingMaxBps: 5001 }]) {
+    assert.throws(() => settingsPatch({ checkout: invalid }), /Expected/);
+  }
 });
 
 test("storefront express buttons default on and accept a validated wallet list", () => {
@@ -221,36 +254,18 @@ test("a source can answer per org, and putting the old one back restores empty d
 });
 
 describe("no code outside src/shop reads an environment variable that varies by shop", () => {
-  // Tools for one-off jobs and local dev servers, not the engine. They read their own variables, and say which in their first lines.
-  const TOOLING = ["scripts/shopify-events/", "scripts/bench/", "scripts/import-shopify/", "scripts/dev-customer-server.ts", "scripts/dev-thanks-server.ts",
-    "scripts/pilot-store/", "scripts/verify-hydrogen/",
-    "scripts/test-dates.ts", "scripts/lib/test-clock.ts"];
-  const files = sourceFiles("src", "scripts").filter((f) => !isTest(f.path)).map((f) => ({ path: f.path, code: withoutComments(f.text) }));
-  const reads = (code: string) => [...code.matchAll(/(?:\bprocess\.env|\benv)(?:\.([A-Z][A-Z0-9_]+)|\[\s*["']([A-Z][A-Z0-9_]+)["']\s*\])/g)].map((m) => m[1] ?? m[2]);
-
-  test("a shop variable is read only by src/shop/settings.ts", () => {
-    const offenders = files.flatMap((f) => reads(f.code).filter((n) => SHOP_ENV.includes(n) && f.path !== "src/shop/settings.ts" && !TOOLING.some((t) => f.path.startsWith(t))).map((n) => `${f.path}: ${n}`));
-    assert.deepEqual(offenders, [], "read it through shopSettings(orgId) (src/shop/settings.ts)");
-  });
-
-  test("every other variable is classified as the same for every shop, with a reason", () => {
-    const unclassified = files.flatMap((f) => reads(f.code).filter((n) => !SHOP_ENV.includes(n) && !(n in DEPLOYMENT_ENV) && n !== "ARCHWAY_SHOP_ORG_ID" && !TOOLING.some((t) => f.path.startsWith(t))).map((n) => `${f.path}: ${n}`));
-    assert.deepEqual(unclassified, [], "decide whether it varies by shop: add it to SHOP_ENV and settingsFromEnv, or to DEPLOYMENT_ENV with the reason");
-  });
-
-  test("every classified variable is really read somewhere", () => {
-    const all = new Set(files.flatMap((f) => reads(f.code)));
-    const unused = [...SHOP_ENV, ...Object.keys(DEPLOYMENT_ENV)].filter((n) => !all.has(n) && (!n.startsWith("DATABASE_") || n === "DATABASE_URL"));
-    assert.deepEqual(unused, []);
-  });
+  const findings = scanEnvClassification(sourceFiles("src", "scripts"), SHOP_ENV, DEPLOYMENT_ENV);
+  for (const rule of ["shop-env-bypass", "unclassified-env", "unused-env"] as const) {
+    test(rule, () => assert.deepEqual(findings.filter(f => f.rule === rule), []));
+  }
 });
 
 test("the new card gateways seal server keys and accept only hex-decoded Authorize.Net signature keys", () => {
-  for (const provider of ["nmi", "authorizenet"]) {
+  for (const provider of ["nmi", "authorizenet", "paypal"]) {
     const patch = settingsPatch({ payments: { primary: provider }, [provider]: { environment: "sandbox" } });
     assert.equal(expandSettings(patch).payments.primary, provider);
   }
-  for (const name of ["nmi.securityKey", "nmi.webhookSigningKey", "authorizenet.transactionKey", "authorizenet.signatureKey"]) {
+  for (const name of ["paypal.clientSecret", "nmi.securityKey", "nmi.webhookSigningKey", "authorizenet.transactionKey", "authorizenet.signatureKey"]) {
     const [group, field] = name.split(".");
     assert.ok(SECRET_FIELDS.has(name));
     assert.ok(!SETTING_FIELDS.has(name));

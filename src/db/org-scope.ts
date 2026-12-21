@@ -126,6 +126,11 @@ function timeoutBindings(settings: Readonly<Record<string, number>>) {
   }).join("");
 }
 
+/** Bind the same tenant and local timeouts as withTx in a simple query's implicit transaction. */
+export function orgSettingsSql(orgId: string, settings: Readonly<Record<string, number>>): string {
+  return bind(valid(orgId)) + timeoutBindings(settings);
+}
+
 // Scope the settings to the one BEGIN sent by withTx. Plain db.transaction calls
 // (including those in its callback) keep the usual ambient-org binding.
 const setup = new AsyncLocalStorage<{ orgId: string; timeouts: string; applied: boolean }>();

@@ -8,7 +8,7 @@ import { Hono } from "hono";
 import { WriteError } from "../admin/input.ts";
 import { adminRoutes } from "../admin/routes.ts";
 import { govRequests, notificationOpsNotices, outbox, shops } from "../db/schema.ts";
-import { deliverEmails, EMAIL_TOPICS, settleBackgroundEmails } from "../email/deliver.ts";
+import { deliverEmails, DISPATCHED_TOPICS, settleBackgroundEmails } from "../email/deliver.ts";
 import { logTransport } from "../email/transport.ts";
 import type { EmailMessage } from "../email/transport.ts";
 import { createKey } from "../governance/keys.ts";
@@ -401,13 +401,20 @@ describe("notification templates admin API and live delivery", () => {
 
   test("a notification listed with a topic is one the deliverer sends; the rest are preview and test only", async () => {
     const listed = await w.ok("GET", "/notifications", undefined);
-    const topics: readonly string[] = EMAIL_TOPICS;
+    // DISPATCHED_TOPICS: the indexed email claim's topics plus the decline notice's own claim (checkouts/payment_failed).
+    const topics: readonly string[] = DISPATCHED_TOPICS;
     for (const n of listed.notifications as { handle: string; topic: string | null }[]) {
       if (n.topic !== null) assert.ok(topics.includes(n.topic), `${n.handle} promises automatic mail on ${n.topic}, which nothing sends`);
     }
     const byHandle = new Map((listed.notifications as { handle: string; topic: string | null }[]).map((n) => [n.handle, n.topic]));
-    assert.equal(byHandle.get("order_edited"), null);
-    assert.equal(byHandle.get("return_request_confirmation"), null);
+    assert.equal(byHandle.get("order_edited"), "orders/edited");
+    assert.equal(byHandle.get("customer_account_invite"), "customer_invites/create");
+    assert.equal(byHandle.get("staff_order_dispute_update"), "disputes/create");
+    assert.equal(byHandle.get("payment_error"), "checkouts/payment_failed");
+    assert.equal(byHandle.get("local_pickup_picked_up"), "fulfillments/update");
+    assert.equal(byHandle.get("local_delivery_missed"), "fulfillments/update");
+    assert.equal(byHandle.get("return_request_confirmation"), "returns/request");
+    assert.equal(byHandle.get("store_credit_issued"), "store_credit/credit");
     assert.equal(byHandle.get("order_confirmation"), "orders/create");
   });
 

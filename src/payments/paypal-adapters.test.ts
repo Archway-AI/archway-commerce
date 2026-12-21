@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { FakePayPal } from "./fake-paypal.ts";
+import { FakePayPal, fakePayPalSignature } from "./fake-paypal.ts";
 import { clearTokenCache, fromMoney, PayPalClient, toMoney } from "./paypal-client.ts";
 import { createPayPalGateway } from "./paypal-adapter.ts";
 import { normalizePayPalEvent, verifyPayPalWebhook } from "./paypal-webhooks.ts";
@@ -181,7 +181,7 @@ test("lost write is unknown and same-key retry converges", async () => {
 function webhookHeaders() {
   return new Headers({
     "paypal-transmission-id": "tx", "paypal-transmission-time": new Date(epoch).toISOString(),
-    "paypal-transmission-sig": "valid", "paypal-auth-algo": "SHA256withRSA",
+    "paypal-transmission-sig": fakePayPalSignature("tx", new Date(epoch).toISOString(), "hook", rawBody), "paypal-auth-algo": "SHA256withRSA",
     "paypal-cert-url": "https://api.sandbox.paypal.com/v1/notifications/certs/CERT",
   });
 }
@@ -210,6 +210,11 @@ test("webhook header, certificate and freshness checks precede OAuth", async () 
     missing.delete(key);
     await reject(missing);
   }
+  for (const [key, value] of [["paypal-auth-algo", "unknown"], ["paypal-transmission-sig", "???"]]) {
+    const malformed = new Headers(headers);
+    malformed.set(key, value);
+    await reject(malformed);
+  }
   for (const url of ["http://api.sandbox.paypal.com/", "https://api.paypal.com/cert", "https://api.sandbox.paypal.com.evil.test/",
     "https://api.sandbox.paypal.com@evil.test/", "https://api.sandbox.paypal.com:8443/", "https://127.0.0.1/",
     ...["a b", "a,b", "a\\b"].map(path => "https://api.sandbox.paypal.com/" + path)]) {
@@ -225,6 +230,7 @@ test("webhook header, certificate and freshness checks precede OAuth", async () 
   assert.equal(fake.requests.length, 0);
   for (const ms of [-300000, 300000]) {
     headers.set("paypal-transmission-time", new Date(epoch + ms).toISOString());
+    headers.set("paypal-transmission-sig", fakePayPalSignature("tx", headers.get("paypal-transmission-time")!, "hook", rawBody));
     assert.equal(await verify(headers), true);
   }
   headers.set("paypal-transmission-sig", "invalid");
@@ -255,7 +261,7 @@ test("webhook event identity, state and related capture", () => {
     "CHECKOUT.ORDER.APPROVED": "approved", "PAYMENT.CAPTURE.COMPLETED": "paid",
     "PAYMENT.CAPTURE.DENIED": "declined", "PAYMENT.CAPTURE.REFUNDED": "refunded",
     "PAYMENT.CAPTURE.REVERSED": "reversed", "PAYMENT.AUTHORIZATION.CREATED": "authorized",
-    "PAYMENT.AUTHORIZATION.VOIDED": "voided", "CUSTOMER.DISPUTE.CREATED": "open",
+    "PAYMENT.AUTHORIZATION.EXPIRED": "expired", "PAYMENT.AUTHORIZATION.VOIDED": "voided", "CUSTOMER.DISPUTE.CREATED": "open",
     "CUSTOMER.DISPUTE.UPDATED": "updated", "CUSTOMER.DISPUTE.RESOLVED": "resolved",
     "MERCHANT.ONBOARDING.COMPLETED": "onboarded", "MERCHANT.PARTNER-CONSENT.REVOKED": "revoked",
   };

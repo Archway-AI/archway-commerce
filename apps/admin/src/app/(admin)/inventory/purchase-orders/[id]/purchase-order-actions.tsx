@@ -167,11 +167,11 @@ function ReceiveDialog({
   return (
     <FormDialog open={open} title="Receive items" onClose={onClose} onSubmit={submit} submitLabel="Receive items" busy={busy} wide banner={<NoticeBanner notice={local} />}>
       <p className="text-sm text-muted">Enter how many units arrived at {destinationName}. Units you leave out stay on order.</p>
-      <div className="overflow-x-auto">
+      <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
         <table aria-label="Units to receive" className="w-full border-collapse text-left text-sm">
           <thead>
             <tr className="border-b border-line text-xs font-medium text-muted">
-              <th className="py-2 pr-3">Product</th>
+              <th className="min-w-40 py-2 pr-3">Product</th>
               <th className="px-2 py-2 text-right">On order</th>
               <th className="px-2 py-2 text-right">Accept</th>
               <th className="py-2 pl-2 text-right">Reject</th>

@@ -82,6 +82,7 @@ export function fraudGuaranteeStatusLabel(status: string): string {
 }
 
 export function disputeProviderLabel(provider = "stripe"): string {
+  if (provider === "paypal") return "PayPal";
   if (provider === "nmi") return "NMI";
   if (provider === "authorizenet") return "Authorize.Net";
   if (provider === "nofraud") return "NoFraud";

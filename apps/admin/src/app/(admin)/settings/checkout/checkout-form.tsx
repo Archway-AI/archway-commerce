@@ -1,11 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { CheckboxRow, Field, SaveNotice, SelectInput, TextInput, saveVersioned, useHeldVersions, useSettingsForm, type SaveOutcome } from "../../../../components/settings-kit.tsx";
+import { CheckboxRow, Field, SaveNotice, SelectInput, TextInput, saveSettings, saveVersioned, useHeldVersions, useSettingsForm, type SaveOutcome } from "../../../../components/settings-kit.tsx";
 import { SectionCard } from "../../../../components/settings-screen.tsx";
 import { SaveBar } from "../../../../components/save-bar.tsx";
 import { Button } from "../../../../components/ui/button.tsx";
-import type { CheckoutSettingsResponse, CustomerAccountSettingsResponse } from "../../../../lib/settings-types.ts";
+import type { CheckoutSettingsResponse, CustomerAccountSettingsResponse, SettingsPageView } from "../../../../lib/settings-types.ts";
 
 // General displays order processing options (autoFulfill, autoArchive), but checkout settings store them.
 // The sign-in checkbox saves to customerAccounts under Customer accounts. Keep the full value
@@ -15,6 +15,10 @@ type Accounts = CustomerAccountSettingsResponse["customerAccounts"];
 type Values = Omit<CheckoutSettingsResponse, "autoFulfill" | "autoArchive" | "version" | "emailMarketingPreselectCountries"> & {
   emailMarketingPreselectCountries?: string;
   customerAccounts: Accounts | null;
+  tippingPresets?: string;
+  tippingCustomEnabled?: boolean;
+  tippingMaxBps?: string;
+  tippingLabel?: string;
 };
 const fieldOptions = [
   { value: "DONT_INCLUDE", label: "Don't include" },
@@ -23,8 +27,27 @@ const fieldOptions = [
 ];
 type Versions = { checkout: number; accounts: number | null };
 
+function basisPoints(input: string) {
+  const match = /^(\d{1,2})(?:\.(\d{1,2}))?$/.exec(input.trim());
+  return match ? Number(match[1] + (match[2] ?? "").padEnd(2, "0")) : 0;
+}
+
+const percentage = (bps: string) => bps.padStart(3, "0").replace(/(\d{2})$/, ".$1").replace(/\.?0+$/, "");
+const checkoutKey = (key: keyof Values) => key !== "customerAccounts" && !key.startsWith("tipping");
+
+export function tippingPatch(current: Values, changed: (keyof Values)[]) {
+  const checkout: Record<string, unknown> = {};
+  for (const key of changed) {
+    if (key === "tippingPresets") checkout[key] = current.tippingPresets?.split(",").map(basisPoints);
+    else if (key === "tippingMaxBps") checkout[key] = basisPoints(current.tippingMaxBps ?? "");
+    else if (key === "tippingLabel") checkout[key] = current.tippingLabel?.trim() || null;
+    else if (key === "tippingEnabled" || key === "tippingCustomEnabled") checkout[key] = current[key];
+  }
+  return { checkout };
+}
+
 export function checkoutPatch(current: Values, changed: (keyof Values)[], expectedVersion: number) {
-  const patch: Record<string, unknown> = Object.fromEntries(changed.filter((key) => key !== "customerAccounts").map((key) => [key, current[key]]));
+  const patch: Record<string, unknown> = Object.fromEntries(changed.filter(checkoutKey).map((key) => [key, current[key]]));
   if (typeof patch.emailMarketingPreselectCountries === "string") {
     const codes = patch.emailMarketingPreselectCountries.toUpperCase().split(/[,\s]+/).filter(Boolean);
     patch.emailMarketingPreselectCountries = [...new Set(codes)].sort();
@@ -41,8 +64,12 @@ async function saveCheckout(current: Values, changed: (keyof Values)[], versions
     return result.kind === "saved" || result.kind === "approval";
   };
   let ok = true;
-  const checkoutKeys = changed.filter((key) => key !== "customerAccounts");
-  if (checkoutKeys.length) {
+  const checkoutKeys = changed.filter(checkoutKey);
+  const tippingKeys = changed.filter(key => key.startsWith("tipping"));
+  if (tippingKeys.length) {
+    ok = await step(tippingKeys, () => saveSettings("/settings", "PATCH", tippingPatch(current, tippingKeys)));
+  }
+  if (ok && checkoutKeys.length) {
     ok = await step(checkoutKeys, () => saveVersioned("/checkout-settings", "PATCH", checkoutPatch(current, checkoutKeys, versions.checkout), "checkout", onVersion));
   }
   if (ok && changed.includes("customerAccounts") && current.customerAccounts && versions.accounts !== null) {
@@ -54,9 +81,18 @@ async function saveCheckout(current: Values, changed: (keyof Values)[], versions
   return results.find((r) => r.kind === "approval") ?? { kind: "saved" };
 }
 
-export function CheckoutForm({ settings, accounts }: { settings: CheckoutSettingsResponse; accounts: CustomerAccountSettingsResponse | null }) {
+export function CheckoutForm({ settings, accounts, tipping }: { settings: CheckoutSettingsResponse; tipping: SettingsPageView["settings"] | null; accounts: CustomerAccountSettingsResponse | null }) {
   const { version, emailMarketingPreselectCountries, ...preferences } = settings;
+  // The legacy preference was informational. Only shop settings authorize collecting tips.
+  delete preferences.tippingEnabled;
   const opened: Values = {
+    ...(tipping && {
+      tippingEnabled: tipping["checkout.tippingEnabled"] === "true",
+      tippingPresets: (tipping["checkout.tippingPresets"] ?? "500,1000,1500").split(",").map(percentage).join(", "),
+      tippingCustomEnabled: tipping["checkout.tippingCustomEnabled"] !== "false",
+      tippingMaxBps: percentage(tipping["checkout.tippingMaxBps"] ?? "5000"),
+      tippingLabel: tipping["checkout.tippingLabel"] ?? "",
+    }),
     ...preferences, customerAccounts: accounts?.customerAccounts ?? null,
     ...(emailMarketingPreselectCountries ? { emailMarketingPreselectCountries: emailMarketingPreselectCountries.join(", ") } : {}),
   };
@@ -153,9 +189,29 @@ export function CheckoutForm({ settings, accounts }: { settings: CheckoutSetting
           ))}
         </SectionCard>
       )}
-      {v.tippingEnabled !== undefined && v.addToCartLimitEnabled !== undefined && (
-        <SectionCard title="Cart and payment" description="Save preferences for supported checkout features. Turning on tipping here does not collect a tip.">
+      {v.tippingEnabled === undefined ? (
+        <div role="alert" className="banner banner-err">We could not load tipping settings.</div>
+      ) : (
+        <SectionCard title="Tipping" description="Tips are optional. Percentages apply to merchandise after discounts, before shipping and taxes.">
           <CheckboxRow id="checkout-tip" label="Allow customers to add a tip" checked={v.tippingEnabled} onChange={(checked) => form.set("tippingEnabled", checked)} />
+          {v.tippingEnabled && <>
+            <Field id="tip-presets" label="Suggested tips (%)" help="Enter up to four different percentages from 0.01 to 50, separated by commas." error={form.fieldErrors["checkout.tippingPresets"]}>
+              <TextInput id="tip-presets" value={v.tippingPresets ?? ""} onChange={value => form.set("tippingPresets", value)} error={form.fieldErrors["checkout.tippingPresets"]} />
+            </Field>
+            <Field id="tip-label" label="Heading (optional)" error={form.fieldErrors["checkout.tippingLabel"]}>
+              <TextInput id="tip-label" value={v.tippingLabel ?? ""} onChange={value => form.set("tippingLabel", value)} error={form.fieldErrors["checkout.tippingLabel"]} />
+            </Field>
+            <CheckboxRow id="tip-custom" label="Allow a custom tip" checked={!!v.tippingCustomEnabled} onChange={checked => form.set("tippingCustomEnabled", checked)} />
+            {v.tippingCustomEnabled && (
+              <Field id="tip-cap" label="Maximum custom tip (%)" help="Enter a percentage from 0.01 to 50." error={form.fieldErrors["checkout.tippingMaxBps"]}>
+                <TextInput id="tip-cap" value={v.tippingMaxBps ?? ""} onChange={value => form.set("tippingMaxBps", value)} error={form.fieldErrors["checkout.tippingMaxBps"]} />
+              </Field>
+            )}
+          </>}
+        </SectionCard>
+      )}
+      {v.addToCartLimitEnabled !== undefined && (
+        <SectionCard title="Cart">
           <CheckboxRow id="checkout-limit" label="Limit the quantity customers can add to their cart" checked={v.addToCartLimitEnabled}
             onChange={(checked) => form.set("addToCartLimitEnabled", checked)} />
         </SectionCard>

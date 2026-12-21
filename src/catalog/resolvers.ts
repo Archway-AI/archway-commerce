@@ -17,6 +17,7 @@ import { loadPresentment, ratedCurrencies, readFixedPrices, readMarkets, compare
 import type { FixedPrice, Market, Presentment } from "../markets/store.ts";
 import { countListReads, inLookupSlot } from "../http/query-budget.ts";
 import { tickBatch } from "./loaders.ts";
+import { externalVideoOf, featuredStill, playableSources, stillOf } from "./media-view.ts";
 
 // ---- per-request wiring ---------------------------------------------------------------------
 
@@ -139,9 +140,9 @@ function mediaNode(m: Media) {
   const base = { __typename: MEDIA_TYPE[m.kind], id: gid(MEDIA_TYPE[m.kind], m.legacyId), alt: m.alt, mediaContentType: MEDIA_CONTENT[m.kind], presentation: null };
   switch (m.kind) {
     case "image": { const img = image(m); return { ...base, image: img, previewImage: img }; }
-    case "video": return { ...base, previewImage: null, sources: [{ url: m.url, mimeType: m.mimeType ?? "video/mp4", format: (m.mimeType ?? "video/mp4").split("/")[1], width: m.width ?? 0, height: m.height ?? 0 }] };
-    case "external_video": return { ...base, previewImage: null, embedUrl: m.url, embeddedUrl: m.url, originUrl: m.url, host: "YOUTUBE" };
-    default: return { ...base, previewImage: null, sources: [{ url: m.url, mimeType: m.mimeType ?? "model/gltf-binary", format: "glb", filesize: 0 }] };
+    case "video": return { ...base, previewImage: image(stillOf(m)), sources: playableSources(m).map((s) => ({ ...s, width: s.width ?? 0, height: s.height ?? 0 })) };
+    case "external_video": { const v = externalVideoOf(m.url); return { ...base, previewImage: image(stillOf(m)), ...v, embeddedUrl: v.embedUrl }; }
+    default: return { ...base, previewImage: image(stillOf(m)), sources: playableSources(m).map(({ url, mimeType, format }) => ({ url, mimeType, format, filesize: 0 })) };
   }
 }
 
@@ -170,7 +171,6 @@ const listingOf = async (ctx: Ctx, p: Product): Promise<Product> =>
 
 const productNode = (p: Product) => ({ __typename: "Product", ...p });
 const mediaOf = (p: Product, id: string | null) => (id ? (p.media.find((m) => m.id === id) ?? p.extraMedia.find((m) => m.id === id) ?? null) : null);
-const featuredMedia = (p: Product) => p.media.find((m) => m.kind === "image") ?? null;
 
 // ---- variant selection ----------------------------------------------------------------------
 
@@ -268,7 +268,7 @@ const ProductResolvers = {
   availableForSale: (p: Product) => p.variants.some((v) => v.available),
   // Shopify lists a product's tags alphabetically, whatever order they were entered in.
   tags: (p: Product) => [...p.tags].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" })),
-  featuredImage: (p: Product) => image(featuredMedia(p)),
+  featuredImage: (p: Product) => image(featuredStill(p.media)),
   images: (p: Product, a: PageArgs) => listConnection("ProductImage", p.media.filter((m) => m.kind === "image"), a, image),
   media: (p: Product, a: PageArgs) => listConnection("Media", p.media, a, mediaNode),
   options: (p: Product, a: any) => {
@@ -335,7 +335,7 @@ const VariantResolvers = {
   compareAtPriceV2: async (v: VariantNode, _a: unknown, ctx: Ctx) => { const s = await shownPrices(ctx, v); return s.compareAt == null ? null : money(s.compareAt, s.currency); },
   selectedOptions: (v: VariantNode) => v.product.options.map((o, i) => ({ name: o.name, value: o.values[v.valueIndexes[i]]?.name ?? "" })),
   // A variant with no picture of its own shows the product's, as Shopify does.
-  image: (v: VariantNode) => image(mediaOf(v.product, v.mediaId) ?? featuredMedia(v.product)),
+  image: (v: VariantNode) => { const own = mediaOf(v.product, v.mediaId); return image((own && stillOf(own)) ?? featuredStill(v.product.media)); },
   // Fixed bundles (src/bundles): a bundle variant is made of component variants; a component knows the bundles it is part of.
   requiresComponents: (v: VariantNode) => v.components.length > 0,
   groupedBy: async (v: VariantNode, a: PageArgs, ctx: Ctx) => {
@@ -370,7 +370,7 @@ const OptionValueResolvers = {
   swatch: (v: OptionValueNode) => {
     const media = mediaOf(v.product, v.swatchMediaId);
     if (!v.swatchColor && !media) return null;
-    return { color: v.swatchColor, image: media ? mediaNode(media) : null };
+    return { color: v.swatchColor, image: media?.kind === "image" ? mediaNode(media) : null };
   },
   // First variant with this value that can be bought; when none can, the first variant that has it. For a combined listing's child, across the listing.
   firstSelectableVariant: async (v: OptionValueNode, _a: unknown, ctx: Ctx) => {

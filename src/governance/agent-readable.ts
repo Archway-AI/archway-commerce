@@ -294,7 +294,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   // Its file (label_url, which prints the customer's name and address), the provider's error (last_error) and the service name the caller gave (service_name,
   // free text) are hidden (pii.ts PERSONAL_UNDER labels and label).
   "shipping_labels.reference": "the label's idempotency reference, made by the engine from the target's id and a count (out:<id>:<n> or ret:<id>:<n>), not words",
-  "shipping_labels.provider": "the label provider's name (shipengine or easypost), from the shop's settings",
+  "shipping_labels.provider": "the label provider's name (shipengine, easypost or archway_shipping), from the shop's settings",
   "shipping_labels.provider_label_id": "the label provider's id for the label: it opens nothing without the shop's key",
   "shipping_labels.carrier_code": "the carrier's code from the provider's rate (usps, ups, ...)",
   "shipping_labels.service_code": "the carrier service's code from the provider's rate",

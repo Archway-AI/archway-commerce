@@ -11,7 +11,13 @@ import type { EventsConfig } from "../events/webhooks.ts";
 import { runGoverned } from "../admin-graphql/mutations.ts";
 import type { AdminGraphqlCtx } from "../admin-graphql/context.ts";
 import { ACTIONS } from "../governance/actions.ts";
-import { ACTION_AREAS, actionNeeds, isScopeHandle, topicNeeds } from "./scopes.ts";
+import { ACTION_AREAS, actionNeeds, isScopeHandle, topicNeeds, type AreaNeeds } from "./scopes.ts";
+
+type CompleteAreas<T extends AreaNeeds> = T;
+// @ts-expect-error A payment action needs an explicit scope decision.
+type MissingPayments = CompleteAreas<Omit<AreaNeeds, "payments">>;
+// @ts-expect-error Orders and finance each need a scope decision.
+type MissingOrdersAndFinance = CompleteAreas<Omit<AreaNeeds, "orders" | "finance">>;
 
 /** MQ6's topics an app may subscribe to, and the scope that opens each. */
 const MQ6_APP_TOPICS: Record<string, string> = {
@@ -65,7 +71,7 @@ describe("App scopes and webhook subscriptions cover all topics and actions", ()
     for (const a of ["cm.product_options.set", "cm.product.bulk_status"]) assert.deepEqual(needs(a), ["write_products"], a);
     assert.deepEqual([needs("cm.tags.bulk_update", { body: { resource: "product" } }), needs("cm.tags.bulk_update", { body: { resource: "customer" } })], [["write_products"], ["write_customers"]]);
     for (const a of ["cm.import.start", "cm.import.upsert_record", "cm.gift_card.import", "cm.key.mint", "cm.key.revoke", "cm.staff_preference.set", "cm.shop.set_risk_policy", "cm.webhook.subscribe", "cm.app.install", "cm.platform_app.install", "cm.checkout.settings_update", "cm.customer_account.settings_update", "cm.approval.close"]) assert.equal(needs(a), null, a);
-    for (const a of ["cm.orders.capture", "cm.orders.void", "cm.finance.dispute_evidence.submit", "cm.payments.stripe_connect.start", "cm.payments.stripe_connect.complete", "cm.payments.stripe_connect.disconnect", "cm.payments.stripe_connect.verify"]) assert.equal(needs(a), null, a);
+    for (const a of ["cm.orders.capture", "cm.orders.void", "cm.finance.dispute_evidence.submit", "cm.shipping.managed_enable", "cm.shipping.managed_disable", "cm.payments.stripe_connect.start", "cm.payments.paypal_connect.start", "cm.payments.paypal_connect.complete", "cm.payments.paypal_connect.verify", "cm.payments.paypal_connect.disconnect", "cm.payments.stripe_connect.complete", "cm.payments.stripe_connect.disconnect", "cm.payments.stripe_connect.verify"]) assert.equal(needs(a), null, a);
     // Areas with no Shopify scope yet: a person's for now (src/apps/scopes.ts); a Shopify-scope answer for each is a follow-up.
     for (const a of ["cm.return_policy.set", "cm.notification.update", "cm.notification.test_send", "cm.function.install", "cm.function.enable", "cm.loyalty.earn", "cm.loyalty.redeem"]) assert.equal(needs(a), null, a);
     assert.equal(needs("cm.approval.release_refund_reservation"), null);

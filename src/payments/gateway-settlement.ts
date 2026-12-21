@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, eq, isNull, or, inArray } from "drizzle-orm";
 import { ensureOrder, settlePayment } from "../checkout/orders.ts";
 import { releaseCheckout } from "../checkout/release.ts";
@@ -18,7 +19,10 @@ export async function reconcileManualCheckout(tx: Tx, route: Route, payment: Pay
     eq(orders.providerAccountId, route.accountId), eq(orders.merchantAccountId, route.merchantAccountId),
     eq(orders.providerPaymentId, paymentId))).for("update");
   if (!order || order.captureMethod === "automatic") return false;
-  if (order.financialStatus === "authorized" && (state === "paid" || state === "voided" || state === "expired")) {
+  if (route.paymentProvider === "paypal" && order.providerSessionId !== payment.sessionId)
+    throw new Error("PayPal authorization session mismatch");
+  if (order.financialStatus === "authorized" && (state === "paid" || state === "voided" || state === "expired" ||
+    (route.paymentProvider === "paypal" && state === "declined"))) {
     const { settleManualOperation } = await import("../orders/capture.ts");
     await settleManualOperation(tx, order, paymentId, state === "expired" ? "voided" : state, amount, now, payment.chargeId);
   }
@@ -29,19 +33,31 @@ export function settleGatewayCheckout(db: Db, route: Route, payment: Payment, no
   return withTx(db, tx => applyGatewayCheckout(tx, route, payment, now), { orgId: route.orgId });
 }
 
-async function applyGatewayCheckout(tx: Tx, route: Route, payment: Payment, now: Date) {
+export async function applyGatewayCheckout(tx: Tx, route: Route, payment: Payment, now: Date) {
   const { orgId, paymentProvider } = route;
   const { sessionId, checkoutId, paymentId, amount, state } = payment;
-  if (paymentProvider !== "nmi" && paymentProvider !== "authorizenet") throw new Error("Gateway route mismatch");
-  if (state === "processing") return;
+  if (paymentProvider !== "nmi" && paymentProvider !== "authorizenet" && paymentProvider !== "paypal") throw new Error("Gateway route mismatch");
+  if (state === "processing" && paymentProvider !== "paypal") return;
   if (!sessionId || !paymentId) throw new Error("Missing payment reference");
   if (await reconcileManualCheckout(tx, route, payment, now)) return;
+  if (paymentProvider === "paypal") {
+    const [bound] = await tx.update(checkouts).set({ providerPaymentId: paymentId })
+      .where(and(onRoute(route, checkouts), eq(checkouts.id, checkoutId), eq(checkouts.providerSessionId, sessionId),
+        eq(checkouts.currency, amount.currency), or(isNull(checkouts.providerPaymentId), eq(checkouts.providerPaymentId, paymentId))))
+      .returning({ capture: checkouts.captureMethod });
+    if (!bound || (state === "paid" && bound.capture !== "automatic") || (state === "authorized" && bound.capture === "automatic"))
+      throw new Error("PayPal order binding mismatch");
+    await tx.insert(ops).values({ orgId, paymentProvider, providerAccountId: route.accountId, merchantAccountId: route.merchantAccountId,
+      operationKey: `paypal_confirm_${checkoutId}`, operation: "confirm", remoteId: paymentId,
+      requestDigest: createHash("sha256").update(sessionId).digest("hex"), state: "confirmed" }).onConflictDoNothing();
+  }
   const [checkout] = await tx.select({ email: carts.buyerEmail, status: checkouts.status,
     capture: checkouts.captureMethod, total: checkouts.totalMinor, gift: checkouts.giftCardMinor }).from(checkouts)
     .innerJoin(carts, and(eq(carts.orgId, orgId), eq(carts.id, checkouts.cartId)))
     .where(and(onRoute(route, checkouts), eq(checkouts.id, checkoutId), eq(checkouts.providerSessionId, sessionId),
       eq(checkouts.providerPaymentId, paymentId), eq(checkouts.currency, amount.currency)));
   if (checkout?.total == null || (checkout.capture === "automatic" && checkout.gift !== 0n) || subtractMinor(checkout.total, checkout.gift) !== amount.minor) throw new Error("Gateway checkout identity mismatch");
+  if (state === "processing") return;
   if (state === "declined" || state === "voided" || state === "expired") {
     const released = checkout.status === "open" && await releaseCheckout(tx, orgId, checkoutId, undefined, undefined, paymentId);
     if (!released) {

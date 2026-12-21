@@ -3,11 +3,12 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { customers, orders, shops } from "../db/schema.ts";
-import { addressLines } from "../email/templates.ts";
+import { addressLines, oneLine } from "../email/templates.ts";
 import type { MailingAddress } from "../orders/address.ts";
 import type { OrderMail, RefundMail, Rendered, ShippingMail } from "../email/templates.ts";
 import type { AbandonedMail } from "../abandoned/template.ts";
 import { displayOrderName } from "../orders/name.ts";
+import { maxMinor, minorAsNumber, multiplyMinor, negateMinor } from "../money/money.ts";
 import { visibleLineAttributes } from "../line-attributes.ts";
 import type { LineAttribute } from "../line-attributes.ts";
 import type { NotificationHandle } from "./catalogue.ts";
@@ -98,7 +99,12 @@ async function deliver(
   at: Delivery,
 ): Promise<DeliveredRender> {
   const shop = { ...(context.shop as Record<string, unknown>), url: at.shopUrl ?? "" };
-  const res = await renderForShop(db, orgId, handle, { ...context, shop, ...(at.customer ? { customer: at.customer } : {}) }, { outboxId: at.outboxId, urls: { publicUrl: at.publicUrl, storefrontUrl: at.shopUrl } });
+  // Documented top-level aliases (catalogue.ts SHOP_VARS, ORDER_CORE_VARS): every mail gets shop_name, and a mail about an order gets order_name.
+  const order = context.order as Record<string, unknown> | undefined;
+  const orderName = typeof context.name === "string" ? context.name : typeof order?.name === "string" ? order.name : undefined;
+  const shopName = (context.shop as Record<string, unknown> | undefined)?.name;
+  const aliases = { shop_name: typeof shopName === "string" ? shopName : "", ...(orderName !== undefined ? { order_name: orderName } : {}) };
+  const res = await renderForShop(db, orgId, handle, { ...aliases, ...context, shop, ...(at.customer ? { customer: at.customer } : {}) }, { outboxId: at.outboxId, urls: { publicUrl: at.publicUrl, storefrontUrl: at.shopUrl } });
   if (res.disabled) return { disabled: true };
   return { disabled: false, ...res.rendered };
 }
@@ -319,13 +325,15 @@ export async function renderReturnReceivedNotification(
 export async function renderStaffNewOrderNotification(
   db: Db,
   orgId: string,
-  m: { shopName: string; number: number; displayName?: string | null; customerEmail: string | null; totalMinor: bigint; currency: string },
+  m: { shopName: string; number: number; displayName?: string | null; customerEmail: string | null; totalMinor: bigint; currency: string; riskLevel?: string | null },
   at: Delivery = {},
 ): Promise<DeliveredRender> {
   const name = displayOrderName(m);
   const shop = await shopContext(db, orgId, m.shopName, m.currency);
   const email = m.customerEmail ?? "none";
-  const order = { name, order_number: m.number, email, total_price: Number(m.totalMinor), currency: m.currency };
+  // An order not yet assessed has no risk level, so it has no high risk.
+  const highRisk = m.riskLevel === "HIGH";
+  const order = { name, order_number: m.number, email, total_price: Number(m.totalMinor), currency: m.currency, "has_high_risks?": highRisk };
   return deliver(db, orgId, "staff_new_order", {
     shop,
     order,
@@ -334,6 +342,7 @@ export async function renderStaffNewOrderNotification(
     order_number: m.number,
     email,
     total_price: order.total_price,
+    "has_high_risks?": highRisk,
   }, at);
 }
 
@@ -365,5 +374,249 @@ export async function renderAbandonedCheckoutNotification(
     checkout,
     line_items,
     subtotal_price: checkout.subtotal_price,
+  }, at);
+}
+
+/** One item an order edit added or took off, as the `orders/edited` row carries it. */
+export type EditedItem = { title: string; quantity: number };
+
+export async function renderOrderEditedNotification(
+  db: Db,
+  orgId: string,
+  m: {
+    shopName: string; number: number; displayName?: string | null; currency: string;
+    lines: { title: string; variantTitle: string; quantity: number; unitMinor: bigint }[];
+    added: EditedItem[]; removed: EditedItem[]; differenceMinor: bigint; totalMinor: bigint; statusUrl?: string;
+  },
+  at: Delivery = {},
+): Promise<DeliveredRender> {
+  const name = displayOrderName(m);
+  const shop = await shopContext(db, orgId, m.shopName, m.currency);
+  const line_items = m.lines.map((l) => ({
+    title: l.title,
+    variant_title: l.variantTitle,
+    quantity: l.quantity,
+    price: minorAsNumber(l.unitMinor),
+    original_line_price: minorAsNumber(multiplyMinor(l.unitMinor, BigInt(l.quantity))),
+    variant: { title: l.variantTitle },
+  }));
+  const order_edit = {
+    additions: m.added,
+    removals: m.removed,
+    price_difference: minorAsNumber(m.differenceMinor),
+    price_difference_abs: minorAsNumber(maxMinor(m.differenceMinor, negateMinor(m.differenceMinor))),
+  };
+  const orderStatusUrl = httpLink(m.statusUrl);
+  const order = { name, order_number: m.number, currency: m.currency, total_price: minorAsNumber(m.totalMinor), order_status_url: orderStatusUrl, line_items };
+  return deliver(db, orgId, "order_edited", {
+    shop,
+    order,
+    currency: m.currency,
+    name,
+    order_number: m.number,
+    total_price: order.total_price,
+    order_status_url: orderStatusUrl,
+    line_items,
+    order_edit,
+  }, at);
+}
+
+export async function renderCustomerAccountInviteNotification(
+  db: Db,
+  orgId: string,
+  m: { shopName: string; customMessage: string | null; subject: string | null; accountUrl?: string },
+  at: Delivery = {},
+): Promise<DeliveredRender> {
+  const shop = await shopContext(db, orgId, m.shopName);
+  const activation = httpLink(m.accountUrl);
+  const customer = { ...(at.customer ?? customerVars("", "", "")), account_activation_url: activation, account_url: activation };
+  const res = await deliver(db, orgId, "customer_account_invite", {
+    shop,
+    invite: { custom_message: m.customMessage ?? "", subject: m.subject ?? "" },
+  }, { ...at, customer });
+  // A subject typed for this one invitation (src/customer/invite.ts) is what the person sending it chose: it wins over the template's.
+  const subject = m.subject ? oneLine(m.subject) : "";
+  return res.disabled || !subject ? res : { ...res, subject };
+}
+
+export async function renderStaffOrderDisputeNotification(
+  db: Db,
+  orgId: string,
+  m: { shopName: string; number: number; displayName?: string | null; disputeId: string; kind: string; amount: string; currency: string; reason: string; dueBy: string | null },
+  at: Delivery = {},
+): Promise<DeliveredRender> {
+  const name = displayOrderName(m);
+  const shop = await shopContext(db, orgId, m.shopName);
+  const dispute = {
+    id: m.disputeId,
+    kind: m.kind === "inquiry" ? "inquiry" : "chargeback",
+    amount: m.amount,
+    currency: m.currency,
+    reason: m.reason,
+    evidence_due_by: m.dueBy ? m.dueBy.slice(0, 10) : "",
+  };
+  return deliver(db, orgId, "staff_order_dispute_update", {
+    shop,
+    order: { name, order_number: m.number },
+    name,
+    order_number: m.number,
+    dispute,
+  }, at);
+}
+
+export async function renderPaymentErrorNotification(
+  db: Db,
+  orgId: string,
+  m: { shopName: string; email: string; checkoutUrl?: string },
+  at: Delivery = {},
+): Promise<DeliveredRender> {
+  const shop = await shopContext(db, orgId, m.shopName);
+  const url = httpLink(m.checkoutUrl);
+  return deliver(db, orgId, "payment_error", {
+    shop,
+    checkout: { email: m.email, url },
+  }, { ...at, customer: at.customer ?? customerVars("", "", m.email) });
+}
+
+/** The local pickup and local delivery notices sent from `fulfillments/update` (src/email/deliver.ts composeShipping). */
+export type LocalFulfillmentHandle = "local_pickup_picked_up" | "local_delivery_out_for_delivery" | "local_delivery_delivered" | "local_delivery_missed";
+
+export async function renderLocalFulfillmentNotification(
+  db: Db,
+  orgId: string,
+  handle: LocalFulfillmentHandle,
+  m: ShippingMail & { locationName?: string | null; locationInstructions?: string | null },
+  at: Delivery = {},
+): Promise<DeliveredRender> {
+  const name = displayOrderName(m);
+  const shop = await shopContext(db, orgId, m.shopName);
+  const orderStatusUrl = httpLink(m.statusUrl ?? m.thanksUrl);
+  const line_items = m.items.map((i) => ({ title: i.title, variant_title: i.variantTitle, quantity: i.quantity, variant: { title: i.variantTitle }, properties: properties(i.attributes) }));
+  const fulfillment = { line_items, fulfillment_line_items: line_items.map((line_item) => ({ quantity: line_item.quantity, line_item })) };
+  const location = { name: m.locationName ?? "", instructions: m.locationInstructions ?? "" };
+  return deliver(db, orgId, handle, {
+    shop,
+    order: { name, order_number: m.number, order_status_url: orderStatusUrl, line_items },
+    name,
+    order_number: m.number,
+    order_status_url: orderStatusUrl,
+    fulfillment,
+    fulfillments: [fulfillment],
+    line_items,
+    location,
+  }, at);
+}
+
+type AccountMail = { shopName?: string; accountUrl?: string } & (
+  | { handle: "customer_account_welcome" }
+  | { handle: "store_credit_issued"; credit: { currency: string; amountMinor: bigint; balanceMinor: bigint; expiresAt?: string | null } }
+);
+
+export async function renderAccountNotification(db: Db, orgId: string, m: AccountMail, at: Delivery = {}): Promise<DeliveredRender> {
+  const credit = m.handle === "store_credit_issued" ? m.credit : undefined;
+  const shop = await shopContext(db, orgId, m.shopName ?? "", credit?.currency);
+  const customer = { ...(at.customer ?? customerVars("", "", "")), account_url: httpLink(m.accountUrl) };
+  return deliver(db, orgId, m.handle, {
+    shop,
+    currency: shop.currency,
+    issued_store_credit: credit && {
+      amount: minorAsNumber(credit.amountMinor),
+      balance: minorAsNumber(credit.balanceMinor),
+      expires_at: credit.expiresAt ?? "",
+    },
+  }, { ...at, customer });
+}
+
+type ReturnEventMail = {
+  handle: "return_request_confirmation" | "staff_new_return_request" | "return_approved" | "return_declined" | "exchange_created" | "return_label_created";
+  shopName?: string; number: number; displayName?: string | null; returnName: string;
+  lines: { title: string; quantity: number; reason?: string | null }[];
+  addItems?: { title: string; quantity: number }[];
+  declineReason?: string | null; declineNote?: string | null;
+  labelUrl?: string | null; trackingNumber?: string | null; trackingCompany?: string | null;
+};
+
+export async function renderReturnEventNotification(db: Db, orgId: string, m: ReturnEventMail, at: Delivery = {}): Promise<DeliveredRender> {
+  const shop = await shopContext(db, orgId, m.shopName ?? "");
+  const name = displayOrderName(m);
+  const return_line_items = m.lines.map(({ title, quantity, reason }) => ({ title, quantity, reason: reason ?? "" }));
+  const items = { name: m.returnName, return_line_items };
+  return deliver(db, orgId, m.handle, {
+    shop,
+    name,
+    order: { name, order_number: m.number },
+    return: { ...items, decline_reason: m.declineReason ?? "", decline_note: m.declineNote ?? "" },
+    exchange: { ...items, add_items: m.addItems?.map(({ title, quantity }) => ({ title, quantity })) ?? [] },
+    return_label: { url: httpLink(m.labelUrl), tracking_number: m.trackingNumber ?? "", tracking_company: m.trackingCompany ?? "" },
+  }, at);
+}
+
+type OrderPaymentMail = {
+  shopName?: string; number: number; displayName?: string | null; currency: string; totalMinor: bigint; statusUrl?: string;
+} & (
+  | { handle: "order_invoice"; outstandingMinor: bigint; invoiceUrl: string }
+  | { handle: "order_payment_receipt"; amountMinor: bigint; outstandingMinor?: bigint; gateway?: string; createdAt?: string }
+  | { handle: "pending_payment_success" | "pending_payment_error" }
+);
+
+export async function renderOrderPaymentNotification(db: Db, orgId: string, m: OrderPaymentMail, at: Delivery = {}): Promise<DeliveredRender> {
+  const shop = await shopContext(db, orgId, m.shopName ?? "", m.currency);
+  const order = {
+    name: displayOrderName(m), order_number: m.number, currency: m.currency,
+    total_price: minorAsNumber(m.totalMinor), order_status_url: httpLink(m.statusUrl),
+  };
+  const context = { shop, order, ...order };
+  if (m.handle === "order_invoice") {
+    return deliver(db, orgId, m.handle, {
+      ...context,
+      outstanding_amount: minorAsNumber(m.outstandingMinor),
+      invoice: { url: httpLink(m.invoiceUrl), due_date: "" },
+    }, at);
+  }
+  if (m.handle === "order_payment_receipt") {
+    return deliver(db, orgId, m.handle, {
+      ...context,
+      outstanding_amount: minorAsNumber(m.outstandingMinor ?? 0n),
+      transaction: { amount: minorAsNumber(m.amountMinor), gateway_display_name: m.gateway ?? "", created_at: m.createdAt ?? "" },
+    }, at);
+  }
+  return deliver(db, orgId, m.handle, context, at);
+}
+
+export async function renderStaffLowStockNotification(
+  db: Db,
+  orgId: string,
+  m: {
+    shopName?: string; productTitle: string; variantTitle: string | null; sku: string | null;
+    available: number; threshold: number; locationName: string;
+  },
+  at: Delivery = {},
+): Promise<DeliveredRender> {
+  const shop = await shopContext(db, orgId, m.shopName ?? "");
+  return deliver(db, orgId, "staff_low_stock", {
+    shop,
+    inventory_level: {
+      product_title: m.productTitle, variant_title: m.variantTitle ?? "", sku: m.sku ?? "",
+      available: m.available, threshold: m.threshold, location_name: m.locationName,
+    },
+  }, at);
+}
+
+export async function renderStaffNewDraftOrderNotification(
+  db: Db,
+  orgId: string,
+  m: {
+    shopName?: string; name: string; totalMinor: bigint; currency: string;
+    lines: { title: string; variantTitle?: string | null; quantity: number }[];
+  },
+  at: Delivery = {},
+): Promise<DeliveredRender> {
+  const shop = await shopContext(db, orgId, m.shopName ?? "", m.currency);
+  const line_items = m.lines.map((line) => ({ title: line.title, variant_title: line.variantTitle ?? "", quantity: line.quantity }));
+  return deliver(db, orgId, "staff_new_draft_order", {
+    shop,
+    name: m.name,
+    currency: m.currency,
+    draft_order: { name: m.name, total_price: minorAsNumber(m.totalMinor), line_items },
   }, at);
 }

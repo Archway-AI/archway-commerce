@@ -11,6 +11,10 @@ import { createKey } from "../governance/keys.ts";
 import { insertOrder } from "../money/ledger-test-support.ts";
 import { setLogSink } from "../ops/log.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
+import { FakePayPal } from "../payments/fake-paypal.ts";
+import { PayPalClient } from "../payments/paypal-client.ts";
+import { createPayPalGateway } from "../payments/paypal-adapter.ts";
+import { syncGatewayBatches } from "../payments/gateway-finance.ts";
 import { FakeAdyen } from "../payments/fake-adyen.ts";
 import { adyenGateway } from "../payments/adyen-adapter.ts";
 import { FakeBraintree } from "../payments/fake-braintree.ts";
@@ -408,3 +412,48 @@ for (const paymentProvider of ["braintree", "adyen"] as const) {
     assert.equal((await db.select().from(outbox).where(eq(outbox.topic, "disputes/update"))).length, 1);
   });
 }
+
+test("PayPal evidence and Transaction Search retain the original seller after disconnect", async t => {
+  const { db, orgId, owner, root, dispute } = await setup(t);
+  const account = await registerPaymentAccount(db, orgId, { paymentProvider: "paypal", merchantRef: "SELLER", live: false });
+  const merchant = await registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: "SELLER" });
+  const fake = new FakePayPal(Date.now);
+  const client = new PayPalClient({ clientId: "platform", clientSecret: "test-only", fetch: fake.fetch });
+  const gateway = createPayPalGateway({ orgId, paymentProvider: "paypal", accountId: account.id, merchantAccountId: merchant.id, live: false }, client);
+  await db.update(paymentAccounts).set({ accepting: false, lastDisconnectedAt: new Date() }).where(eq(paymentAccounts.id, account.id));
+  const app = adminRoutes(db, { evidenceCheckout: { registry: () => new Map([[merchant.id, gateway]]) } });
+  const providerDisputeId = "PP-R-12345";
+  fake.addDispute(providerDisputeId);
+  await db.insert(disputes).values({
+    orgId, orderId: dispute.orderId, id: randomUUIDv7(), providerDisputeId, paymentProvider: "paypal",
+    providerAccountId: account.id, merchantAccountId: merchant.id, status: "open", openedAt: new Date(),
+    amountMinor: 500n, currency: "EUR", kind: "chargeback", reason: "fraudulent",
+  });
+  const path = root + "/finance/disputes/" + providerDisputeId;
+  const headers = { authorization: "Bearer " + owner.key, "content-type": "application/json", "idempotency-key": randomUUIDv7() };
+  assert.equal((await (await app.request(path, { headers })).json()).dispute.canSubmitEvidence, true);
+  fake.disputes.get(providerDisputeId)!.status = "UNDER_REVIEW";
+  const refused = await app.request(path + "/evidence", { method: "POST", headers: { ...headers, "idempotency-key": randomUUIDv7() }, body: JSON.stringify(body) });
+  assert.equal(refused.status, 409);
+  assert.match(await refused.text(), /PayPal Resolution Center/);
+  fake.addDispute(providerDisputeId);
+  for (let i = 0; i < 2; i++) {
+    const response = await app.request(path + "/evidence", { method: "POST", headers, body: JSON.stringify(body) });
+    assert.equal(response.status, 200, await response.text());
+  }
+  assert.equal((await (await app.request(path, { headers })).json()).dispute.evidenceSubmissionCount, 1);
+  fake.transactions.push({ transaction_id: "CAP", transaction_status: "S", transaction_event_code: "T0006",
+    transaction_amount: { currency_code: "EUR", value: "5.00" }, fee_amount: { currency_code: "EUR", value: "-0.25" },
+    transaction_initiation_date: new Date().toISOString(), transaction_updated_date: new Date().toISOString() });
+  fake.addPayout("PO", { currency_code: "EUR", value: "-1.00" });
+  await syncGatewayBatches(db, gateway);
+  const read = await app.request(root + "/finance/transactions?provider=paypal", { headers });
+  assert.equal(read.status, 200);
+  const { transactions, balances } = await read.json();
+  assert.equal(transactions.length, 2);
+  const capture = transactions.find((row: { id: string }) => row.id === "CAP");
+  assert.equal(capture.gross.amount, "5.0");
+  assert.equal(capture.fee.amount, "-0.25");
+  assert.equal(capture.net.amount, "4.75");
+  assert.equal(balances[0].available[0].amountMinor, "375");
+});

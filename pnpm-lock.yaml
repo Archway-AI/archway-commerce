@@ -256,6 +256,9 @@ importers:
       cloudinary:
         specifier: ^2.11.0
         version: 2.11.0
+      rolldown:
+        specifier: 1.4.0
+        version: 1.4.0
       typescript:
         specifier: ^7.0.2
         version: 7.0.2

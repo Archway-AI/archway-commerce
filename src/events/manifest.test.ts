@@ -93,6 +93,7 @@ const NON_ACTION_ADMIN_WRITES: ReadonlySet<string> = new Set([
   "POST /admin/v1/orgs/:_/import-jobs/store-profile",
   // Reads that take a body: an import record or metafield dry run, a notification preview, a suggested refund, a redirect CSV preview and a collection rules preview change nothing.
   "POST /admin/v1/orgs/:_/collections/preview-rules",
+  "POST /admin/v1/orgs/:_/customer-segments/preview",
   "POST /admin/v1/orgs/:_/imports/records/preview",
   "POST /admin/v1/orgs/:_/imports/resolve-metafields",
   "POST /admin/v1/orgs/:_/notifications/:_/preview",

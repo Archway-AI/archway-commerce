@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { eq } from "drizzle-orm";
 import { seedShop, testDatabase } from "../checkout/test-support.ts";
 import { restrictedTestDatabase } from "../db/rls-test-support.ts";
-import { appInstallations, apps, orders, outbox, platformApps, shops, webhookDeliveries, webhookSubscriptions } from "../db/schema.ts";
+import { appInstallations, apps, orders, outbox, platformApps, shippingAccounts, shippingLabelLedger, shippingLabels, shops, webhookDeliveries, webhookSubscriptions } from "../db/schema.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { createKey } from "../governance/keys.ts";
 import { platformShopRoutes } from "./platform.ts";
@@ -106,4 +106,42 @@ test("usage counts each shop once, preserves exact currency sums, and excludes p
   assert.equal((await read(routes)).digest, digest);
   assert.equal((await read(platformShopRoutes(db, key), "?from=2026-01-01T01:00:00%2B01:00&to=2026-02-01")).digest, digest);
   assert.notEqual((await read(routes, "?from=2026-01-01&to=2026-01-31")).digest, digest);
+});
+
+test("usage reports the labels the platform paid for, by currency, and leaves out a merchant's wallet and a shop's own provider", async t => {
+  const { admin, app } = await restrictedTestDatabase(t, "usage_labels");
+  const db = admin.db;
+  const { orgId } = await seedShop(db);
+  const own = await seedShop(db);
+  const accountId = randomUUID();
+  await db.insert(shippingAccounts).values({ orgId, id: accountId, provider: "easypost_managed", externalAccountId: "user_private", mode: "test", billingMode: "platform_consolidated", markupBps: 500 });
+  let n = 0n;
+  const label = async (org: string, provider: string) => {
+    const id = randomUUID(), orderId = randomUUID();
+    await db.insert(orders).values({ orgId: org, id: orderId, legacyId: ++n, number: Number(n), currency: "USD", subtotalMinor: 0n, totalMinor: 0n, stripeAmountTotalMinor: 0n, capturedMinor: 0n,
+      financialStatus: "paid", stripeCheckoutSessionId: randomUUID(), placedAt: new Date("2025-01-01") });
+    await db.insert(shippingLabels).values({ orgId: org, id, orderId, direction: "outbound", reference: `out:${orderId}:1`, provider });
+    return id;
+  };
+  type Entry = typeof shippingLabelLedger.$inferInsert;
+  const entry = (shippingLabelId: string, cost: bigint, fee: bigint, over: Partial<Entry> = {}): Entry => ({
+    orgId, shippingLabelId, shippingAccountId: accountId, entryType: "purchase", currency: "USD", carrierCostMinor: cost, platformFeeMinor: fee, billedMinor: cost + fee,
+    billingMode: "platform_consolidated", createdAt: new Date(from), ...over,
+  });
+  const [a, b, c, late, wallet] = [await label(orgId, "archway_shipping"), await label(orgId, "archway_shipping"), await label(orgId, "archway_shipping"), await label(orgId, "archway_shipping"), await label(orgId, "archway_shipping")];
+  await db.insert(shippingLabelLedger).values([
+    entry(a, 9007199254740993n, 31n), entry(b, 610n, 31n), entry(b, -610n, -31n, { entryType: "void_refund" }), entry(c, 700n, 35n, { currency: "CAD" }),
+    entry(late, 900n, 45n, { createdAt: new Date(to) }), entry(wallet, 800n, 0n, { billingMode: "merchant_wallet" }),
+    entry(await label(own.orgId, "easypost"), 500n, 0n, { orgId: own.orgId, shippingAccountId: null, billingMode: "byok" }),
+  ]);
+  const res = await platformShopRoutes(app.db, key).request(path + query, { headers: { authorization: `Bearer ${key}` } });
+  const raw = await res.text();
+  assert.equal(res.status, 200, raw);
+  const byOrg = Object.fromEntries((JSON.parse(raw).shops as { orgId: string; shippingLabels?: unknown }[]).map(shop => [shop.orgId, shop]));
+  assert.deepEqual(byOrg[orgId].shippingLabels, {
+    purchasedCount: 3, voidedCount: 1, carrierCostMinor: { USD: "9007199254740993", CAD: "700" },
+    platformFeeMinor: { USD: "31", CAD: "35" }, billedMinor: { USD: "9007199254741024", CAD: "735" },
+  });
+  assert.equal("shippingLabels" in byOrg[own.orgId], false, "a shop with none keeps the shape it had");
+  assert.doesNotMatch(raw, /user_private/);
 });

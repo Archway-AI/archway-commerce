@@ -93,7 +93,7 @@ export function manualPaymentExecutors(write: Write, deps: PaymentPort): Executo
       ...(quote ? { taxCalculationId: quote.calculationId, manualTaxSaleMinor: amount } : {}),
       updatedAt: now, version: sql`${orders.version} + 1`,
     }).where(where).returning();
-    await queueEvent(tx, orgId, "orders/paid", orderPayload(paid, { number: paid.number, totalMinor: amount.toString(), transaction_id: id, payment_gateway_names: ["manual"] }));
+    await queueEvent(tx, orgId, "orders/paid", orderPayload(paid, { number: paid.number, totalMinor: amount.toString(), transaction_id: id, separate_payment: true, payment_minor: amount.toString(), payment_gateway_names: ["manual"] }));
     return paymentReceipt(paid, { id, amountMinor: amount });
   });
   return {

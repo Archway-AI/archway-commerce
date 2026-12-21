@@ -15,13 +15,16 @@ import type {
   TaxRegistrationRecord,
 } from "../../../../lib/engine-types.ts";
 import {
+  CA_REGISTRATION_HELP,
   TAX_COUNTRIES,
   collectingBadge,
   formatEffectiveDate,
   formatRegionName,
   formatRegistrationType,
   getCountryConfig,
+  getRegistrationSubdivisions,
   getSubdivisionsForCountry,
+  registrationStateFor,
 } from "./regions-data.ts";
 import { NativeSelect } from "../../../../components/ui/native-select.tsx";
 
@@ -275,8 +278,8 @@ export function TaxesAndDutiesClient({
     [selectedAddCountryConfig, addType],
   );
   const addSubdivisions = useMemo(
-    () => getSubdivisionsForCountry(selectedAddCountryConfig.code),
-    [selectedAddCountryConfig.code],
+    () => getRegistrationSubdivisions(selectedAddCountryConfig.code, addType),
+    [selectedAddCountryConfig.code, addType],
   );
   const addNeedsState =
     selectedAddCountryConfig.stateMode === "required" ||
@@ -311,18 +314,13 @@ export function TaxesAndDutiesClient({
     const cfg = getCountryConfig(nextCountry);
     const firstType = cfg?.types[0]?.value ?? "standard";
     setAddType(firstType);
-    const subs = getSubdivisionsForCountry(nextCountry);
-    setAddState(subs[0]?.code ?? "");
+    setAddState(registrationStateFor(nextCountry, firstType));
   }
 
   function handleAddTypeChange(nextType: string) {
     setAddType(nextType);
     setAddError(null);
-    const opt = selectedAddCountryConfig.types.find((t) => t.value === nextType);
-    if (opt?.requiresState && !addState) {
-      const subs = getSubdivisionsForCountry(selectedAddCountryConfig.code);
-      setAddState(subs[0]?.code ?? "");
-    }
+    setAddState(registrationStateFor(selectedAddCountryConfig.code, nextType, addState));
   }
 
   async function handleToggleTaxMode() {
@@ -662,7 +660,7 @@ export function TaxesAndDutiesClient({
             />
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
             <table className="w-full border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
@@ -934,6 +932,7 @@ export function TaxesAndDutiesClient({
               </label>
               <NativeSelect
                 id="add-reg-type"
+                aria-describedby={selectedAddCountryConfig.code === "CA" ? "add-reg-type-help" : undefined}
                 value={addType}
                 onChange={(e) => handleAddTypeChange(e.target.value)}
                 className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
@@ -944,6 +943,9 @@ export function TaxesAndDutiesClient({
                   </option>
                 ))}
               </NativeSelect>
+              {selectedAddCountryConfig.code === "CA" && (
+                <p id="add-reg-type-help" className="mt-1 text-xs text-muted">{CA_REGISTRATION_HELP}</p>
+              )}
             </div>
 
             {addNeedsState && (

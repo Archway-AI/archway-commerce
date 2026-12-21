@@ -1,0 +1,63 @@
+name: docker-publish
+
+# Publishes the engine and admin images to GHCR. A v* tag gives each image its version and sha-<short> tags, plus latest unless the version is a
+# prerelease. A manual run on a branch gives only the sha tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # Forks and mirrors have no right to these packages.
+    if: ${{ github.repository == 'Archway-AI/archway-commerce' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - image: ghcr.io/archway-ai/archway-commerce
+            dockerfile: Dockerfile
+          - image: ghcr.io/archway-ai/archway-commerce-admin
+            dockerfile: apps/admin/Dockerfile
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ matrix.image }}
+          # auto adds latest for a semver tag that is not a prerelease, and for nothing else here.
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha,format=short,prefix=sha-
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

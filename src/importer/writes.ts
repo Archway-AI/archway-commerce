@@ -12,6 +12,7 @@ import {
 } from "../db/schema.ts";
 import { allocateLegacyIds, lockProduct, requireVersion } from "../admin/catalog.ts";
 import { queueProduct } from "../admin/events.ts";
+import { storedSources } from "../catalog/media-view.ts";
 import { queueOrderCreated } from "../orders/common.ts";
 import { queueRefundCreated } from "../orders/refund-webhook.ts";
 import { WriteError } from "../admin/input.ts";
@@ -160,6 +161,22 @@ export async function readCustomerByEmail(tx: Pick<Tx, "select">, orgId: string,
 
 // ---- product media -----------------------------------------------------------------------------
 
+type MediaRow = typeof media.$inferSelect;
+type MediaItem = ReturnType<typeof mediaInput>["media"][number];
+
+/** The columns one item sets on `row`, only those that differ. A field left out keeps its value; a new preview address drops the old one's size. */
+function mediaChanges(row: MediaRow, m: MediaItem, position: number): Partial<MediaRow> {
+  const newPreview = m.previewUrl !== undefined && m.previewUrl !== row.previewUrl;
+  const want: Partial<MediaRow> = {
+    alt: blank(m.alt), position, kind: m.kind, mimeType: m.mimeType, previewUrl: m.previewUrl,
+    previewWidth: m.previewWidth === undefined && newPreview ? null : m.previewWidth,
+    previewHeight: m.previewHeight === undefined && newPreview ? null : m.previewHeight,
+    sources: m.sources && storedSources(m.sources),
+  };
+  const now = { ...row, sources: storedSources(row.sources) };
+  return Object.fromEntries(Object.entries(want).filter(([name, value]) => value !== undefined && JSON.stringify(value) !== JSON.stringify(now[name as Exclude<keyof MediaRow, "legacyId" | "imageLegacyId">])));
+}
+
 export async function setProductMedia(tx: Tx, orgId: string, productId: string, input: ReturnType<typeof mediaInput>) {
   const product = await lockProduct(tx, orgId, productId);
   const existing = await tx.select().from(media).where(and(eq(media.orgId, orgId), eq(media.productId, productId))).orderBy(asc(media.position));
@@ -177,11 +194,15 @@ export async function setProductMedia(tx: Tx, orgId: string, productId: string, 
     let row = byUrl.get(m.originalSource);
     if (!row) {
       const [legacyId] = await allocateLegacyIds(tx, orgId);
-      [row] = await tx.insert(media).values({ orgId, id: randomUUIDv7(), legacyId, productId, position: index, kind: "image", url: m.originalSource, alt: blank(m.alt) }).returning();
+      [row] = await tx.insert(media).values({ orgId, id: randomUUIDv7(), legacyId, productId, position: index, kind: m.kind ?? "image", url: m.originalSource, alt: blank(m.alt),
+        mimeType: m.mimeType, previewUrl: m.previewUrl, previewWidth: m.previewWidth, previewHeight: m.previewHeight, sources: storedSources(m.sources) }).returning();
       added++;
-    } else if (!same(row.alt, blank(m.alt)) || row.position !== index) {
-      await tx.update(media).set({ alt: blank(m.alt), position: index }).where(and(eq(media.orgId, orgId), eq(media.id, row.id)));
-      updated++;
+    } else {
+      const set = mediaChanges(row, m, index);
+      if (Object.keys(set).length) {
+        await tx.update(media).set(set).where(and(eq(media.orgId, orgId), eq(media.id, row.id)));
+        updated++;
+      }
     }
     const matching = or(m.variantIds?.length ? inArray(variants.id, m.variantIds) : undefined,
       m.variantSkus?.length ? inArray(variants.sku, m.variantSkus) : undefined);

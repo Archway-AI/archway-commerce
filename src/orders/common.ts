@@ -15,6 +15,7 @@ import { orderRefMatch } from "./holds.ts";
 import { processPaidOrder } from "./processing.ts";
 
 export type OrderRow = typeof orders.$inferSelect;
+export type PaymentTiming = "placement" | "separate" | "async";
 
 const insertEvent = prepared<[orgId: string, id: string, topic: string, payload: string], never>("queue_order_event", sql`
   insert into ${outbox} (org_id, id, topic, payload) values ($1, $2, $3, $4::jsonb)`);
@@ -107,12 +108,20 @@ export async function queueOrderCreated(tx: Tx, order: OrderRow, extra: Record<s
  * link, a renewal's invoice, a draft order with nothing to pay). `order` is the row as the update left it. `number` and `totalMinor` are the names
  * `orders/create` uses, kept so a consumer of either topic reads the same fields; the server-side events dispatcher reads them.
  */
-export async function queueOrderPaid(tx: Tx, order: OrderRow, awaitsStripeRisk = false, commitStock?: () => Promise<void>): Promise<void> {
-  await queueEvent(tx, order.orgId, "orders/paid", orderPayload(order, { number: order.number, totalMinor: shopifyTotalMinor(order).toString(), paid_at: order.updatedAt.toISOString() }));
+export async function queueOrderPaid(tx: Tx, order: OrderRow, opts: {
+  timing?: PaymentTiming;
+  paymentMinor?: bigint;
+  awaitsStripeRisk?: boolean;
+  commitStock?: () => Promise<void>;
+} = {}): Promise<void> {
+  await queueEvent(tx, order.orgId, "orders/paid", orderPayload(order, {
+    number: order.number, totalMinor: shopifyTotalMinor(order).toString(), paid_at: order.updatedAt.toISOString(),
+    ...(opts.timing === "async" ? { async_payment: true } : opts.timing === "separate" ? { separate_payment: true, payment_minor: (opts.paymentMinor ?? order.capturedMinor).toString() } : {}),
+  }));
   // A paid order that holds gift card products owes the buyer their cards (src/giftcards/products.ts); the same transaction makes them.
   await issueCardsForOrder(tx, order);
   // Settings > Checkout, "order processing": fulfil and archive with no one's action when the shop asks for it.
-  await processPaidOrder(tx, order, awaitsStripeRisk, commitStock);
+  await processPaidOrder(tx, order, opts.awaitsStripeRisk ?? false, opts.commitStock);
 }
 
 // ---- readers: each throws WriteError(400) with the field's name ---------------------------------------

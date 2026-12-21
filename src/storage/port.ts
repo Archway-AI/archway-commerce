@@ -45,58 +45,114 @@ export function parseOrigins(list: string | undefined): string[] {
   return [...new Set(out)];
 }
 
-export const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
+const MIB = 1024 * 1024;
+export const MAX_IMAGE_BYTES = 5 * MIB;
+export const MAX_VIDEO_BYTES = 25 * MIB;
+export const MAX_MODEL_BYTES = 20 * MIB;
+/** The image cap, under the name it had before video and 3D models had their own. */
+export const MAX_MEDIA_BYTES = MAX_IMAGE_BYTES;
+/** The largest file of any kind. */
+export const MAX_UPLOAD_BYTES = MAX_VIDEO_BYTES;
 
-export const ALLOWED_MEDIA_TYPES: Readonly<Record<string, string>> = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/webp": "webp",
-  "image/gif": "gif",
-  "image/avif": "avif",
+/** What a stored file is on a product (`cm__media.kind`). */
+export type StoredMediaKind = "image" | "video" | "model_3d";
+type MediaType = { ext: string; aliases?: readonly string[]; kind: StoredMediaKind; matches: (b: Uint8Array) => boolean };
+
+const ascii = (b: Uint8Array, from: number, to: number) => String.fromCharCode(...b.subarray(from, to));
+const startsWith = (b: Uint8Array, ...signature: number[]) => signature.every((byte, i) => b[i] === byte);
+const u32 = (b: Uint8Array, at: number) => new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(at, true);
+const u16 = (b: Uint8Array, at: number) => new DataView(b.buffer, b.byteOffset, b.byteLength).getUint16(at, true);
+const isAvifBrand = (brand: string) => brand === "avif" || brand === "avis";
+/** The major brand of an ISO base media file (MP4, AVIF, HEIC), or null for any other file. */
+const isoBrand = (b: Uint8Array) => (b.byteLength >= 12 && ascii(b, 4, 8) === "ftyp" ? ascii(b, 8, 12) : null);
+
+function isAvif(b: Uint8Array): boolean {
+  const brand = isoBrand(b);
+  if (brand === null) return false;
+  if (isAvifBrand(brand)) return true;
+  const end = Math.min(b.byteLength, new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(0), 256);
+  for (let at = 16; at + 4 <= end; at += 4) if (isAvifBrand(ascii(b, at, at + 4))) return true;
+  return false;
+}
+
+/** USDZ is an uncompressed zip whose first entry is a USD layer. Any other zip is refused. */
+function isUsdz(b: Uint8Array): boolean {
+  if (b.byteLength < 30 || !startsWith(b, 0x50, 0x4b, 0x03, 0x04) || u16(b, 8) !== 0) return false;
+  return /\.usd[ac]?$/i.test(ascii(b, 30, 30 + Math.min(u16(b, 26), 1024)));
+}
+
+const MEDIA_TYPES: Readonly<Record<string, MediaType>> = {
+  "image/png": { ext: "png", kind: "image", matches: (b) => startsWith(b, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) },
+  "image/jpeg": { ext: "jpg", aliases: ["jpeg"], kind: "image", matches: (b) => startsWith(b, 0xff, 0xd8, 0xff) },
+  "image/webp": { ext: "webp", kind: "image", matches: (b) => ascii(b, 0, 4) === "RIFF" && ascii(b, 8, 12) === "WEBP" },
+  "image/gif": { ext: "gif", kind: "image", matches: (b) => /^GIF8[79]a$/.test(ascii(b, 0, 6)) },
+  "image/avif": { ext: "avif", kind: "image", matches: isAvif },
+  "video/mp4": { ext: "mp4", aliases: ["m4v"], kind: "video", matches: (b) => { const brand = isoBrand(b); return brand !== null && !/^(?:avi[fs]|hei[cfsx]|hev[cx]|mi[fs]1|msf1|qt  )$/.test(brand); } },
+  "video/webm": { ext: "webm", kind: "video", matches: (b) => startsWith(b, 0x1a, 0x45, 0xdf, 0xa3) && ascii(b, 0, 128).includes("webm") },
+  "model/gltf-binary": { ext: "glb", kind: "model_3d", matches: (b) => b.byteLength >= 12 && ascii(b, 0, 4) === "glTF" && u32(b, 4) === 2 && u32(b, 8) === b.byteLength },
+  "model/vnd.usdz+zip": { ext: "usdz", kind: "model_3d", matches: isUsdz },
 };
 
-const EXT_TO_MIME: Readonly<Record<string, string>> = {
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  webp: "image/webp",
-  gif: "image/gif",
-  avif: "image/avif",
+export const ALLOWED_MEDIA_TYPES: Readonly<Record<string, string>> = Object.fromEntries(Object.entries(MEDIA_TYPES).map(([mime, t]) => [mime, t.ext]));
+const EXT_TO_MIME = new Map(Object.entries(MEDIA_TYPES).flatMap(([mime, t]) => [t.ext, ...(t.aliases ?? [])].map((ext) => [ext, mime] as const)));
+
+const LIMITS: Readonly<Record<StoredMediaKind, { bytes: number; label: string }>> = {
+  image: { bytes: MAX_IMAGE_BYTES, label: "Image" },
+  video: { bytes: MAX_VIDEO_BYTES, label: "Video" },
+  model_3d: { bytes: MAX_MODEL_BYTES, label: "3D model" },
 };
 
 export function mimeForExtension(filename: string): string | null {
-  const ext = filename.split(".").pop()?.toLowerCase() ?? "";
-  return EXT_TO_MIME[ext] ?? null;
+  return EXT_TO_MIME.get(filename.split(".").pop()?.toLowerCase() ?? "") ?? null;
+}
+
+/** The kind of media a stored type is, or null for a type this storage does not take. */
+export const mediaKindOf = (mime: string | null | undefined): StoredMediaKind | null =>
+  (mime && Object.hasOwn(MEDIA_TYPES, mime) ? MEDIA_TYPES[mime].kind : null);
+
+/** `cm__files.kind` for a type: a 3D model is a generic file there. Null for a type this storage does not take. */
+export function fileKindOf(mime: string | null | undefined): "image" | "video" | "generic_file" | null {
+  const kind = mediaKindOf(mime);
+  return kind === "model_3d" ? "generic_file" : kind;
+}
+
+const invalid = (field: string, message: string, code = "INVALID") => new WriteError(400, message, [{ field: [field], message, code }]);
+
+/** The type of an upload. Browsers know no type for .glb and .usdz files, so a file sent without one is named by its extension. */
+export function uploadContentType(filename: string, declared: string): string {
+  const type = declared.split(";")[0].trim().toLowerCase();
+  const contentType = type === "" || type === "application/octet-stream" ? mimeForExtension(filename) ?? type : type;
+  if (!mediaKindOf(contentType)) throw invalid("contentType", `Unsupported media type "${contentType}". Allowed: ${Object.keys(MEDIA_TYPES).join(", ")}`);
+  return contentType;
+}
+
+/** Refuses a file over the cap of its kind. */
+export function checkMediaSize(contentType: string, size: number): void {
+  const limit = LIMITS[mediaKindOf(contentType) ?? "image"];
+  if (size > limit.bytes) throw invalid("file", `${limit.label} exceeds maximum size of ${limit.bytes / MIB} MiB (${limit.bytes} bytes)`, "TOO_BIG");
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SAFE_STORED_NAME_RE = /^[0-9a-f-]{36}\.(png|jpg|webp|gif|avif)$/;
+const SAFE_STORED_NAME_RE = /^[0-9a-f-]{36}\.(png|jpg|webp|gif|avif|mp4|webm|glb|usdz)$/;
 
 export function isSafeStoredPath(orgId: string, filename: string): boolean {
   return UUID_RE.test(orgId) && SAFE_STORED_NAME_RE.test(filename);
 }
 
-/** Validates content type, byte length, and generates a safe storage key `<orgId>/<uuidv7>.<ext>`. */
+/** Validates content type, extension, byte length and leading bytes, and generates a safe storage key `<orgId>/<uuidv7>.<ext>`. */
 export function prepareMediaUpload(input: PutMediaInput): { orgId: string; storedName: string; key: string; contentType: string } {
   const orgId = input.orgId.toLowerCase();
   if (!UUID_RE.test(orgId)) {
     throw new WriteError(400, "orgId must be a UUID");
   }
-  const contentType = input.contentType.split(";")[0].trim().toLowerCase();
-  const ext = ALLOWED_MEDIA_TYPES[contentType];
-  if (!ext) {
-    throw new WriteError(400, `Unsupported media type "${contentType}". Allowed: ${Object.keys(ALLOWED_MEDIA_TYPES).join(", ")}`, [
-      { field: ["contentType"], message: `Unsupported media type "${contentType}"`, code: "INVALID" },
-    ]);
+  const contentType = uploadContentType(input.filename, input.contentType);
+  const type = MEDIA_TYPES[contentType];
+  if (type.kind !== "image" && mimeForExtension(input.filename) !== contentType) {
+    throw invalid("filename", `A ${contentType} file must be named .${[type.ext, ...(type.aliases ?? [])].join(" or .")}`);
   }
-  if (input.bytes.byteLength === 0) {
-    throw new WriteError(400, "File must not be empty", [{ field: ["file"], message: "File must not be empty", code: "INVALID" }]);
-  }
-  if (input.bytes.byteLength > MAX_MEDIA_BYTES) {
-    throw new WriteError(400, `File exceeds maximum size of ${MAX_MEDIA_BYTES} bytes`, [
-      { field: ["file"], message: `File exceeds maximum size of ${MAX_MEDIA_BYTES} bytes`, code: "TOO_BIG" },
-    ]);
-  }
-  const storedName = `${randomUUIDv7()}.${ext}`;
+  if (input.bytes.byteLength === 0) throw invalid("file", "File must not be empty");
+  checkMediaSize(contentType, input.bytes.byteLength);
+  if (!type.matches(input.bytes)) throw invalid("file", `The file's contents are not ${contentType}`);
+  const storedName = `${randomUUIDv7()}.${type.ext}`;
   return { orgId, storedName, key: `${orgId}/${storedName}`, contentType };
 }

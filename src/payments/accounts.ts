@@ -9,8 +9,8 @@ import { paymentAccounts as accounts, paymentMerchantAccounts as merchants, shop
 import type { TaxProviderId } from "../tax/port.ts";
 import { isLivePaymentsAllowed, type MerchantAccount, type PaymentAccount, type PaymentProviderId, type Route } from "./port.ts";
 
-async function requireSaleIndexes(db: Queryable, provider: PaymentProviderId) {
-  if (provider !== "nmi" && provider !== "authorizenet") return;
+export async function requireSaleIndexes(db: Queryable, provider: PaymentProviderId) {
+  if (provider !== "nmi" && provider !== "authorizenet" && provider !== "paypal") return;
   const result = await db.execute(sql`
     select count(*) = 2 as ready
     from (values ('payment'), ('session')) as expected(identity)
@@ -46,7 +46,7 @@ export async function registerMerchantAccount(
   const { providerAccountId, externalRef, currency, region, isDefault } = input;
   const [parent] = await db.select().from(accounts).where(and(eq(accounts.orgId, orgId), eq(accounts.id, providerAccountId)));
   if (!parent || parent.retiredAt) throw new Error("Payment account unavailable");
-  if (!externalRef || externalRef !== externalRef.trim() || (parent.paymentProvider === "stripe" && externalRef !== parent.merchantRef)) {
+  if (!externalRef || externalRef !== externalRef.trim() || ((parent.paymentProvider === "stripe" || parent.paymentProvider === "paypal") && externalRef !== parent.merchantRef)) {
     throw new Error("Invalid merchant account reference");
   }
   const [row] = await db.insert(merchants).values({
@@ -172,7 +172,7 @@ async function switchAccount(
   }
   const [child] = await tx.select({ id: merchants.id }).from(merchants).where(and(
     eq(merchants.orgId, orgId), eq(merchants.providerAccountId, live.id), eq(merchants.active, true),
-    live.paymentProvider === "stripe" ? eq(merchants.externalRef, live.merchantRef) : undefined,
+    live.paymentProvider === "stripe" || live.paymentProvider === "paypal" ? eq(merchants.externalRef, live.merchantRef) : undefined,
   )).limit(1).for("update");
   if (!child) throw new Error("No active merchant account");
   await requireSaleIndexes(tx, live.paymentProvider);

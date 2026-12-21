@@ -1,7 +1,7 @@
 // db/0749_rls_lookups.sql deployed by the hosted runner where the runtime login is not the migration login (docs/self-hosting.md: DATABASE_URL
 // and DATABASE_URL_UNPOOLED). Four logins on one fresh database: the owner (the migration login, BYPASSRLS), a separate runtime login that
 // bypasses row-level security and has only table grants (today's app on such a deployment), the restricted app login of the activation (NOBYPASSRLS),
-// and a login with no grant. After 0840 and 0844 the runtime login can run all fifteen functions; after the documented
+// and a login with no grant. The runtime login can run the system and credential lookups. After the documented
 // activation (policies, app and runtime grants, then the PUBLIC revoke) it still does. The restricted login bound to a shop gets only that
 // shop, and the login with no grant gets nothing. Databases are named after DATABASE_URL's.
 import assert from "node:assert/strict";
@@ -59,9 +59,13 @@ async function bound<T>(who: string, orgId: string, run: (c: pg.PoolClient) => P
   }
 }
 const code = (p: Promise<unknown>) => p.then(() => "ok", (e: pg.DatabaseError) => e.code ?? e.message);
+const paypalLookup = "select * from base.cm_preorg_paypal_merchant('seller', false)";
+const shippingLookup = "select base.cm_preorg_shipping_account_org('easypost_managed', 'test', 'user_x')";
+const ledgerTotal = "select base.cm_ledger_total_minor(100, 0, 0, 0, 0, 0, 0, 10)";
 
 /** What a login that sees every row gets: the nine for both shops, the shop order of both shops, and the claim and health counts run. */
 async function answersAsBefore(who: string) {
+  assert.deepEqual((await login(who).query(paypalLookup)).rows, []);
   assert.deepEqual(await lookups({ pool: login(who) }, a), all(a.orgId), `${who}: A's credentials name A`);
   assert.deepEqual(await lookups({ pool: login(who) }, b), all(b.orgId), `${who}: B's credentials name B`);
   const order = (await login(who).query(...SYSTEM.reconcile_shop_order(null))).rows.map((r) => r.org_id).sort();
@@ -116,6 +120,8 @@ before(async () => {
   try {
     const report = await migrate(owner, migrations);
     assert.deepEqual(report.applied, deployed.map((m) => m.name));
+    // Keep the default PUBLIC grant from masking a missing explicit grant.
+    await owner.query("revoke execute on function base.cm_ledger_total_minor from public");
   } finally {
     await owner.end();
   }
@@ -138,7 +144,48 @@ after(async () => {
   await admin.end();
 });
 
-test("after the core migrations, the owner and a separate runtime login that bypasses row-level security run all fifteen functions", async () => {
+test("0865 and 0866 give existing app and runtime logins access to PayPal, tip columns and the ledger total function", async () => {
+  for (const who of [role.runtime, role.app, role.stranger]) {
+    const allowed = who !== role.stranger;
+    assert.equal(await code(login(who).query(paypalLookup)), allowed ? "ok" : "42501", who);
+    assert.equal(await code(login(who).query(ledgerTotal)), allowed ? "ok" : "42501", who);
+    const { rows } = await login(who).query(`
+      select privilege, has_table_privilege('base.cm__paypal_connect_states', privilege) as granted
+      from unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) as p(privilege)`);
+    for (const { privilege, granted } of rows) {
+      assert.equal(granted, allowed && privilege !== "TRUNCATE", `${who}: ${privilege}`);
+    }
+    for (const table of ["checkouts", "orders"]) {
+      assert.equal(await code(login(who).query(`select tip_minor from base.cm__${table} limit 0`)), allowed ? "ok" : "42501", who);
+    }
+  }
+});
+
+test("0869 grants only segment CRUD to existing serving logins", async () => {
+  for (const who of [role.runtime, role.app, role.stranger]) {
+    const { rows } = await login(who).query(`
+      select privilege, has_table_privilege('base.cm__customer_segments', privilege) as granted
+      from unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) as p(privilege)`);
+    for (const { privilege, granted } of rows) {
+      assert.equal(granted, who !== role.stranger && ["SELECT", "INSERT", "UPDATE", "DELETE"].includes(privilege), `${who}: ${privilege}`);
+    }
+  }
+});
+
+test("0870 gives existing app and runtime logins the managed shipping tables and lookup, with no delete and a ledger they cannot change", async () => {
+  const privileges = { cm__shipping_accounts: ["SELECT", "INSERT", "UPDATE"], cm__shipping_label_ledger: ["SELECT", "INSERT"] };
+  for (const who of [role.runtime, role.app, role.stranger]) {
+    const allowed = who !== role.stranger;
+    assert.equal(await code(login(who).query(shippingLookup)), allowed ? "ok" : "42501", who);
+    for (const [table, expected] of Object.entries(privileges)) {
+      const { rows } = await login(who).query(`select privilege from unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) as p(privilege)
+        where has_table_privilege('base.${table}', privilege)`);
+      assert.deepEqual(rows.map((r) => r.privilege), allowed ? expected : [], `${who}: ${table}`);
+    }
+  }
+});
+
+test("after the core migrations, the owner and a separate runtime login that bypasses row-level security run the lookups", async () => {
   await answersAsBefore(role.owner);
   await answersAsBefore(role.runtime);
 });
@@ -147,7 +194,25 @@ test("granting the app login first keeps the serving login working at every step
   const owner = at(role.owner);
   await runActivation(owner, "tenant_rls.sql");
   await answersAsBefore(role.runtime);
+  await login(role.owner).query(`revoke execute on function base.cm_preorg_paypal_merchant(text, boolean) from ${role.app}`);
+  await login(role.owner).query(`revoke execute on function base.cm_ledger_total_minor from ${role.app}`);
+  await login(role.owner).query(`revoke execute on function base.cm_preorg_shipping_account_org(text, text, text) from ${role.app}`);
+  await login(role.owner).query(`grant update, delete on base.cm__shipping_label_ledger to ${role.app}`);
+  assert.equal(await code(login(role.app).query(shippingLookup)), "42501");
+  assert.equal(await code(login(role.app).query(paypalLookup)), "42501");
+  assert.equal(await code(login(role.app).query(ledgerTotal)), "42501");
+  await login(role.owner).query(`revoke all on base.cm__customer_segments from ${role.app}`);
   await runActivation(owner, "grant_app_role.sql", role.app);
+  await bound(role.app, a.orgId, async client => {
+    await client.query(`insert into base.cm__customer_segments (org_id, name, query_ast)
+      values ($1, 'VIP', '{"combinator":"all","predicates":[{"field":"tag","op":"has","value":"vip"}]}')`, [a.orgId]);
+    assert.equal((await client.query("update base.cm__customer_segments set name = 'Tagged' returning id")).rowCount, 1);
+    assert.equal((await client.query("delete from base.cm__customer_segments")).rowCount, 1);
+  });
+  assert.equal(await code(login(role.app).query(shippingLookup)), "ok");
+  assert.equal(await code(login(role.app).query("update base.cm__shipping_label_ledger set currency = currency")), "42501", "activation takes the ledger's UPDATE back");
+  assert.equal(await code(login(role.app).query(ledgerTotal)), "ok");
+  assert.deepEqual((await login(role.app).query(paypalLookup)).rows, []);
   await answersAsBefore(role.runtime);
   await runActivation(owner, "grant_app_role.sql", role.runtime);
   await answersAsBefore(role.runtime);

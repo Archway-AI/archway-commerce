@@ -77,7 +77,7 @@ export function lineNetAt(line: { quantity: number; unitPriceMinor: bigint; disc
 export const currentTotal = (order: Pick<OrderRow, "totalMinor" | "exchangePaidMinor">, edits: { priceDifferenceMinor: bigint }[]): bigint =>
   edits.reduce((n, e) => n + e.priceDifferenceMinor, order.totalMinor + order.exchangePaidMinor);
 
-type SubtotalParts = Pick<OrderRow, "subtotalMinor" | "discountMinor" | "shippingMinor" | "taxMinor">;
+type SubtotalParts = { tipMinor?: bigint } & Pick<OrderRow, "subtotalMinor" | "discountMinor" | "shippingMinor" | "taxMinor">;
 
 export function orderSubtotals(
   order: SubtotalParts & Pick<OrderRow, "shopSubtotalMinor" | "shopDiscountMinor">,
@@ -88,7 +88,7 @@ export function orderSubtotals(
   const shopMinor = shown.subtotalMinor === order.subtotalMinor && shown.discountMinor === order.discountMinor
     && order.shopSubtotalMinor !== null && order.shopDiscountMinor !== null
     ? subtractMinor(order.shopSubtotalMinor, order.shopDiscountMinor) : null;
-  const currentMinor = subtractMinor(editedTotalMinor, shown.shippingMinor, shown.taxMinor);
+  const currentMinor = subtractMinor(editedTotalMinor, shown.shippingMinor, shown.taxMinor, order.tipMinor ?? 0n);
   return {
     placed: { minor: placedMinor, shopMinor },
     current: { minor: currentMinor, shopMinor: currentMinor === placedMinor ? shopMinor : null },

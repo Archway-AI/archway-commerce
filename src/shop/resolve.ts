@@ -281,7 +281,8 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
   const path = url.pathname;
   const q = url.searchParams;
   const express = /^\/checkout\/express\/(config|quote|session)$/.test(path);
-  if (req.method === "POST" && /^\/webhooks\/stripe\/connect(?:\/(test|live))?$/.test(path)) return { kind: "shopless" };
+  if (req.method === "POST" && /^\/webhooks\/(?:stripe\/connect|paypal\/partner)(?:\/(test|live))?$/.test(path)) return { kind: "shopless" };
+  if (req.method === "POST" && /^\/webhooks\/shipping\/platform\/[^/]+$/.test(path)) return { kind: "shopless" };
   if (/^\/checkouts\/cn\/[^/]+\/3ds$/.test(path) || path === "/health" || path.startsWith("/internal/") || path.startsWith("/checkout-assets/")
     || path.startsWith("/admin/v1/platform/") || /^\/admin\/sign-(in|out)$/.test(path)
     || (req.method === "OPTIONS" && !express) || (path === "/api/ucp/mcp" && ["GET", "HEAD"].includes(req.method))
@@ -382,7 +383,7 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
     answer = { via: "stripeWebhook", name };
   } else if (/^\/webhooks\/shipping\/[^/]+\/[^/]+$/.test(path)) {
     orgId = await resolveShippingWebhookShop(db, path.split("/")[4]);
-  } else if (/^\/webhooks\/stripe(?:\/[^/]+)?$/.test(path)) {
+  } else if (/^\/webhooks\/(?:stripe(?:\/[^/]+)?|paypal\/[^/]+)$/.test(path)) {
     const name = path.split("/")[3];
     orgId = await resolveStripeWebhookShop(db, name);
     answer = { via: "stripeWebhook", name };
@@ -396,7 +397,7 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
       const candidates = await cartOrgs(db, path.split("/")[3], sha256(key), domain?.orgId);
       orgId = candidates.length === 1 ? candidates[0] : undefined;
     }
-  } else if (/^\/(?:checkout\/|checkouts\/cn\/)[^/]+$/.test(path) || (path === "/checkout" && q.has("token") && q.has("key"))) {
+  } else if ((req.method === "POST" && /^\/checkouts\/cn\/[^/]+\/tip$/.test(path)) || /^\/(?:checkout\/|checkouts\/cn\/)[^/]+$/.test(path) || (path === "/checkout" && q.has("token") && q.has("key"))) {
     used("capability");
     checkoutPage = true;
     const key = q.get("key");
@@ -404,7 +405,7 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
     // Both proofs at once: the page refuses the link (400) and reads nothing, so nothing names a shop.
     if (q.has("key") && q.has("h") && path.startsWith("/checkouts/cn/")) return { kind: "shopless" };
     if (key) {
-      const token = path === "/checkout" ? q.get("token")! : path.slice(path.lastIndexOf("/") + 1);
+      const token = path === "/checkout" ? q.get("token")! : req.method === "POST" ? path.split("/")[3] : path.slice(path.lastIndexOf("/") + 1);
       const candidates = await cartOrgs(db, token, sha256(key), domain?.orgId);
       orgId = candidates.length === 1 ? candidates[0] : undefined;
     } else if (handle !== null && path.startsWith("/checkouts/cn/")) {

@@ -14,6 +14,7 @@ import { requestShop } from "../shop/resolve.ts";
 import { runActivation } from "./app-role-grant.ts";
 import { withTx } from "./client.ts";
 import { withOrg } from "./org-scope.ts";
+import { preorgPayPalMerchant } from "./preorg.ts";
 import { all, credentialedShop, LOOKUP_CALLS, LOOKUPS, lookups, none } from "./preorg-test-support.ts";
 import { restrictedTestDatabase } from "./rls-test-support.ts";
 import { checkouts, customers } from "./schema.ts";
@@ -47,6 +48,41 @@ test("hosts, storefront tokens, checkout links and thank-you pages name their sh
     expiresAt: new Date(Date.now() + 3600_000), stripeSessionId: "cs_test_preorg" });
   assert.deepEqual(await select("engine.test", "/orders/thanks?session_id=cs_test_preorg"), { kind: "shop", orgId: a.orgId });
   assert.deepEqual(await select("engine.test", "/orders/thanks?session_id=cs_test_other"), { kind: "refused", status: 404 });
+});
+
+test("PayPal resolves one matching merchant in the requested mode under the restricted role", async (t) => {
+  const { admin, app } = await restrictedTestDatabase(t, "preorg_paypal");
+  const { orgId } = await seedShop(admin.db);
+  const merchantRef = "SELLER123";
+  const lookup = (live = false) => preorgPayPalMerchant(app.db, merchantRef, live);
+  async function account(org: string) {
+    const id = randomUUIDv7();
+    await admin.pool.query(`insert into base.cm__payment_accounts
+      (org_id, id, payment_provider, merchant_ref, live, auth_mode)
+      values ($1, $2, 'paypal', $3, false, 'oauth_partner')`, [org, id, merchantRef]);
+    return id;
+  }
+  async function merchant(org: string, accountId: string, externalRef: string) {
+    const id = randomUUIDv7();
+    await admin.pool.query(`insert into base.cm__payment_merchant_accounts
+      (org_id, id, payment_provider, provider_account_id, external_ref)
+      values ($1, $2, 'paypal', $3, $4)`, [org, id, accountId, externalRef]);
+    return id;
+  }
+
+  const accountId = await account(orgId);
+  await merchant(orgId, accountId, "OTHER");
+  assert.equal(await lookup(), undefined);
+  const merchantAccountId = await merchant(orgId, accountId, merchantRef);
+  assert.equal(await lookup(true), undefined);
+  assert.equal(await preorgPayPalMerchant(app.db, "OTHER", false), undefined);
+  assert.deepEqual(await lookup(), { orgId, accountId, merchantAccountId, authMode: "oauth_partner", retiredAt: null });
+
+  // Simulate a lost uniqueness guarantee in this disposable database.
+  const other = await seedShop(admin.db);
+  await admin.pool.query("alter table base.cm__payment_accounts drop constraint cm__payment_accounts_payment_provider_live_merchant_ref_key");
+  await merchant(other.orgId, await account(other.orgId), merchantRef);
+  await assert.rejects(lookup(), /Ambiguous PayPal merchant/);
 });
 
 test("staff keys, app client ids and app tokens name their shop under the restricted role", async (t) => {

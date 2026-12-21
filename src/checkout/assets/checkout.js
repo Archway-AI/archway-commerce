@@ -1,5 +1,5 @@
 // The checkout page's script: the provider-agnostic shell around one payment provider's adapter. It keeps the pay button and the totals in step
-// with the session, and confirms the payment through the adapter. No framework, no build step, no inline script.
+// with the session, and confirms the payment through the adapter. No framework or inline script.
 // The page owns Contact and Delivery unless the provider's optional address form (Stripe's Address Element) takes over shipping.
 // A watchdog reports when the payment form has not mounted in 10 s.
 import { createTracker, liveFigures, shippingKey } from "./analytics.js";
@@ -138,19 +138,30 @@ const LOAD_ERROR = "The secure payment form could not be loaded. Check your conn
 // looked up. The server may name this release's content-hashed copy of the same module (data-provider-src, from src/checkout/asset-names.ts):
 // it is used only when it is exactly that provider's own hashed path on this server, so neither a setting nor the page can point it anywhere else.
 const ADAPTERS = {
+  paypal: { hashed: /^\/checkout-assets\/providers\/paypal\.[0-9a-f]{12}\.js$/, load: (src) => import(src) },
   braintree: { hashed: /^\/checkout-assets\/providers\/braintree\.[0-9a-f]{12}\.js$/, load: (src) => import(src) },
   nmi: { hashed: /^\/checkout-assets\/providers\/nmi\.[0-9a-f]{12}\.js$/, load: (src) => import(src) },
   authorizenet: { hashed: /^\/checkout-assets\/providers\/authorizenet\.[0-9a-f]{12}\.js$/, load: (src) => import(src) },
   stripe: { hashed: /^\/checkout-assets\/providers\/stripe\.[0-9a-f]{12}\.js$/, load: (src) => (src ? import(src) : import("./providers/stripe.js")) },
   adyen: { hashed: /^\/checkout-assets\/providers\/adyen\.[0-9a-f]{12}\.js$/, load: (src) => (src ? import(src) : import("./providers/adyen.js")) },
 };
-async function loadAdapter() {
+async function adapterModule() {
+  // Only the Stripe build sets this compile-time flag. Bundle our adapter, leaving
+  // the external SDK under its normal deadline, listeners and retry policy.
+  if (import.meta.stripeOnly) {
+    if (providerId !== "stripe") throw new Error(LOAD_ERROR);
+    return import("./providers/stripe.js");
+  }
   const entry = Object.hasOwn(ADAPTERS, providerId) ? ADAPTERS[providerId] : null;
   if (!entry) throw new Error(LOAD_ERROR);
   const src = root.dataset.providerSrc;
   if (providerId !== "stripe" && providerId !== "adyen" && !entry.hashed.test(src)) throw new Error(LOAD_ERROR);
   // A module that cannot be fetched is the same to the shopper as an SDK that cannot: the plain load message, never the loader's own words.
-  const module = await entry.load(typeof src === "string" && entry.hashed.test(src) ? src : null).catch(() => { throw new Error(LOAD_ERROR); });
+  return entry.load(typeof src === "string" && entry.hashed.test(src) ? src : null);
+}
+
+async function loadAdapter() {
+  const module = await adapterModule().catch(() => { throw new Error(LOAD_ERROR); });
   return module.createAdapter({
     root, publishableKey, clientSecret, loadError: LOAD_ERROR,
     addressAutocomplete: needsShipping && root.dataset.addressAutocomplete === "1",

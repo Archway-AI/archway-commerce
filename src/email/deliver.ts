@@ -31,12 +31,16 @@ import { withReadOnlyOrgTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { boundTo, orgInScope } from "../db/org-scope.ts";
 import { dbNow } from "../db/clock.ts";
-import { carts, checkouts, redactedEmails, customerInvites, customers, draftOrders, fulfillmentLines, fulfillments, giftCards, locations, orderDiscounts, orderGiftCards, orderLines, orders, outbox, shops } from "../db/schema.ts";
+import { orderEdits, products, variants, returns, shippingLabels, carts, checkouts, redactedEmails, customerInvites, customers, draftOrders, fulfillmentLines, fulfillments, giftCards, locations, orderDiscounts, orderGiftCards, orderLines, orders, outbox, shops } from "../db/schema.ts";
 import { hasBearer } from "../http/bearer.ts";
 import { logger } from "../ops/log.ts";
 import { isUuid } from "../admin-graphql/gids.ts";
 import { emailHash } from "../customer/privacy.ts";
-import { orderStatusLink } from "../customer/crypto.ts";
+import { currentTotal } from "../orders/edit.ts";
+import { balanceAtTotal } from "../orders/edit-balance.ts";
+import { toMinor } from "../money/money.ts";
+import { returnName, type returnPayload } from "../returns/store.ts";
+import { orderStatusLink, sha256 } from "../customer/crypto.ts";
 import { composeAbandoned } from "../abandoned/compose.ts";
 import { backoffMs } from "../webhooks/outbox.ts";
 import { drainCoalesced } from "../webhooks/coalesce.ts";
@@ -45,37 +49,50 @@ import { EmailNotConfigured, isPlainAddress, recipientAllowed, requireReady, sho
 import type { EmailDeps } from "./config.ts";
 import { openGiftCode } from "../giftcards/mail.ts";
 import { maskAddress } from "./transport.ts";
-import { renderDisputeNotice, renderNotice, renderOrderEditNotice } from "./templates.ts";
+import { renderNotice } from "./templates.ts";
 import type { Rendered } from "./templates.ts";
 import {
+  renderAccountNotification,
+  renderOrderPaymentNotification,
+  renderReturnEventNotification,
+  renderStaffLowStockNotification,
+  renderStaffNewDraftOrderNotification,
+  renderCustomerAccountInviteNotification,
   renderDraftInvoiceNotification,
   renderGiftCardNotification,
+  renderLocalFulfillmentNotification,
   renderOrderCancelledNotification,
   renderOrderConfirmationNotification,
+  renderOrderEditedNotification,
+  renderPaymentErrorNotification,
   renderPickupReadyNotification,
   renderRefundNotification,
   renderReturnReceivedNotification,
   renderShippingNotification,
   renderStaffNewOrderNotification,
+  renderStaffOrderDisputeNotification,
 } from "../notifications/deliver-hook.ts";
 import { customerVars, orderCustomer } from "../notifications/deliver-hook.ts";
-import type { DeliveredRender, Delivery } from "../notifications/deliver-hook.ts";
+import type { DeliveredRender, Delivery, LocalFulfillmentHandle } from "../notifications/deliver-hook.ts";
+import { deliveryMethodOf } from "../fulfillment/orders.ts";
+import { deliveryInstructions } from "../fulfillment/local-delivery.ts";
 
 import { DISPATCHED_TOPICS, EMAIL_TOPICS } from "./topics.ts";
 export { DISPATCHED_TOPICS, EMAIL_TOPICS } from "./topics.ts";
 type Topic = (typeof DISPATCHED_TOPICS)[number];
 
 const LEASE_MS = 60_000;
-/** A row that failed this many times is left for a person (see last_error). About half a day of backoff. db/0809's claim indexes spell it too. */
+/** A row that failed this many times is left for a person (see last_error). About half a day of backoff. db/0867's claim indexes spell it too. */
 export const MAX_ATTEMPTS = 12;
 /** Most rows one claim takes. */
 const BATCH = 25;
 /**
- * What makes a row claimable at all, as literal SQL: the predicate of db/0809's cm__outbox_email_claim_ix and cm__outbox_email_org_claim_ix.
+ * What makes a row claimable at all, as literal SQL: the predicate of db/0867's cm__outbox_email_claim_ix and cm__outbox_email_org_claim_ix.
  * A bound parameter here (attempts < $1) would keep a generic plan from proving it, and the claim would fall back to scanning every pending row.
  */
 export const CLAIM_PREDICATE = sql.raw(`delivered_at is null and attempts < ${MAX_ATTEMPTS} and topic in (${EMAIL_TOPICS.map((t) => `'${t}'`).join(", ")})`
-  + ` and coalesce(payload ->> 'imported', '') <> 'true'`);
+  + ` and coalesce(payload ->> 'imported', '') <> 'true'`
+  + ` and (topic <> 'orders/paid' or payload ->> 'separate_payment' = 'true' or payload ->> 'async_payment' = 'true')`);
 /**
  * Older rows are not sent: a first deploy must not mail a backlog of old orders, nor a month-old confirmation arrive after an
  * outage. A confirmation that waited for payment counts from the order's last update (the moment it was paid), not from creation.
@@ -105,12 +122,18 @@ const big = (value: unknown): bigint => {
 /**
  * A shipping mail: `fulfillments/create` is the confirmation, `fulfillments/update` the news that tracking changed. Both are sent only when the
  * person who wrote the fulfilment asked the customer to be told, and only for a fulfilment that is still shipping.
+ *
+ * Pickup and local delivery orders (the order's delivery method, src/fulfillment/orders.ts deliveryMethodOf) get their own notices from the same
+ * status changes: a pickup order that becomes `delivered` was picked up; a local delivery that becomes `out_for_delivery` or `delivered` gets the
+ * local delivery wording, and one that becomes `attempted_delivery` or `failure` was missed.
  */
 async function composeShipping(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: string } & Rendered> {
   const id = text(row.payload.fulfillmentId);
   const [f] = await db.select().from(fulfillments).where(and(eq(fulfillments.orgId, row.org_id), eq(fulfillments.id, id)));
   if (!f) throw new Error("fulfillment for this outbox row does not exist");
   if (!row.payload.notify_customer) throw new Skip("the customer was not to be told");
+  const [order] = await db.select().from(orders).where(and(eq(orders.orgId, row.org_id), eq(orders.id, f.orderId)));
+  const method = deliveryMethodOf(order);
   const ready = row.payload.pickupReady === true;
   // A shipment that is out for delivery, or delivered (src/fulfillment/events.ts): one mail, when the status changed to it. A person's own status change says so
   // by `statusChanged` and the shipment status; a carrier's event by `shipmentEmail`. Either way the mail is the notification template of that status.
@@ -120,21 +143,29 @@ async function composeShipping(db: Db, deps: EmailDeps, row: Claimed): Promise<{
     && (row.payload.shipment_status === "out_for_delivery" || row.payload.shipment_status === "delivered")
     ? (row.payload.shipment_status as "out_for_delivery" | "delivered")
     : null);
-  if (row.topic === "fulfillments/update" && !ready && !row.payload.trackingChanged && !deliveryStatus) throw new Skip("the tracking did not change");
+  // A missed local delivery: the status a carrier's event moved to (`shipmentStatusChanged`) or a person set (`statusChanged`), for a local delivery only.
+  const changedTo = row.topic !== "fulfillments/update" ? null
+    : typeof row.payload.shipmentStatusChanged === "string" ? row.payload.shipmentStatusChanged
+    : row.payload.statusChanged === true ? row.payload.shipment_status : null;
+  const missed = method === "LOCAL" && !deliveryStatus && (changedTo === "attempted_delivery" || changedTo === "failure") ? changedTo : null;
+  if (missed && f.shipmentStatus !== missed) throw new Skip(`the delivery is no longer ${missed.replaceAll("_", " ")}`);
+  if (row.topic === "fulfillments/update" && !ready && !row.payload.trackingChanged && !deliveryStatus && !missed) throw new Skip("the tracking did not change");
   if (f.status === "cancelled" || f.status === "failure") throw new Skip(`the fulfillment is ${f.status}`);
   // Tracking taken off (a voided label's, which clears number and URL: src/fulfillment/labels.ts) is no news to mail; the replacement's will be.
   // A tracking update that gives only a URL is news, and is mailed.
-  if (row.topic === "fulfillments/update" && !ready && !deliveryStatus && !f.trackingNumber && !f.trackingUrl) throw new Skip("the fulfillment has no tracking to tell");
-  const [order] = await db.select().from(orders).where(and(eq(orders.orgId, row.org_id), eq(orders.id, f.orderId)));
+  if (row.topic === "fulfillments/update" && !ready && !deliveryStatus && !missed && !f.trackingNumber && !f.trackingUrl) throw new Skip("the fulfillment has no tracking to tell");
   const [shop] = await db.select({ name: shops.name }).from(shops).where(eq(shops.orgId, row.org_id));
   const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl, customer: await orderCustomer(db, row.org_id, order) };
+  const locationName = async () => {
+    const [location] = f.locationId ? await db.select({ name: locations.name }).from(locations)
+      .where(and(eq(locations.orgId, row.org_id), eq(locations.id, f.locationId))) : [];
+    return location?.name;
+  };
   if (ready) {
     if (f.shipmentStatus !== "ready_for_pickup") throw new Skip("the fulfillment is no longer ready for pickup");
     if (!order.email) throw new Skip("the order has no email address");
-    const [location] = f.locationId ? await db.select({ name: locations.name }).from(locations)
-      .where(and(eq(locations.orgId, row.org_id), eq(locations.id, f.locationId))) : [];
     return finish(order.email, await renderPickupReadyNotification(db, row.org_id, {
-      shopName: shop?.name ?? "", number: order.number, displayName: order.displayName, locationName: location?.name, statusUrl: orderLinks(deps, order).statusUrl,
+      shopName: shop?.name ?? "", number: order.number, displayName: order.displayName, locationName: await locationName(), statusUrl: orderLinks(deps, order).statusUrl,
     }, at));
   }
   const items = await db.select({ title: orderLines.productTitle, variantTitle: orderLines.variantTitle, quantity: fulfillmentLines.quantity, attributes: orderLines.attributes }).from(fulfillmentLines)
@@ -145,6 +176,16 @@ async function composeShipping(db: Db, deps: EmailDeps, row: Claimed): Promise<{
     ...orderLinks(deps, order),
   };
   if (!order.email) throw new Skip("the order has no email address");
+  const local: LocalFulfillmentHandle | null = missed ? "local_delivery_missed"
+    : method === "PICK_UP" && deliveryStatus === "delivered" ? "local_pickup_picked_up"
+    : method === "LOCAL" && deliveryStatus === "delivered" ? "local_delivery_delivered"
+    : method === "LOCAL" && deliveryStatus === "out_for_delivery" ? "local_delivery_out_for_delivery"
+    : null;
+  if (local) {
+    return finish(order.email, await renderLocalFulfillmentNotification(db, row.org_id, local, {
+      ...mail, locationName: await locationName(), locationInstructions: method === "LOCAL" && f.locationId ? await deliveryInstructions(db, row.org_id, f.locationId) : null,
+    }, at));
+  }
   const handle = row.topic === "fulfillments/create" ? "shipping_confirmation" : (deliveryStatus ?? "shipping_update");
   return finish(order.email, await renderShippingNotification(db, row.org_id, handle, mail, at));
 }
@@ -163,7 +204,10 @@ async function loadOrder(db: Db, orgId: string, legacyId: bigint) {
   return { order: row.order, shopName: row.shopName ?? "" };
 }
 
-/** The order-edit notice: what the edit added and took off (from the row), the price change, and the order's total as the edit left it. One row, one mail (the row's delivered_at). */
+/**
+ * The order-edit notice: what the edit added and took off (from the row), the price change, the order's lines and its total as the edit left it,
+ * through the shop's `order_edited` template. One row, one mail (the row's delivered_at).
+ */
 async function composeEdited(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: string } & Rendered> {
   const edit = (row.payload.order_edit ?? {}) as { notify_customer?: unknown; order_id?: unknown; price_difference_minor?: unknown; total_minor?: unknown; line_items?: { additions?: unknown; removals?: unknown } };
   if (edit.notify_customer !== true) throw new Skip("the customer was not to be told");
@@ -171,15 +215,112 @@ async function composeEdited(db: Db, deps: EmailDeps, row: Claimed): Promise<{ t
   if (order.status === "cancelled") throw new Skip("order was cancelled");
   if (!order.email) throw new Skip("the order has no email address");
   const pieces = (value: unknown, sign: 1 | -1) => (Array.isArray(value) ? value : []).map((l: { title?: unknown; delta?: unknown }) => ({ title: text(l.title), quantity: sign * Number(l.delta) }));
-  return {
-    to: order.email,
-    ...renderOrderEditNotice({
-      shopName, number: order.number, currency: order.currency, added: pieces(edit.line_items?.additions, 1), removed: pieces(edit.line_items?.removals, -1),
-      differenceMinor: big(edit.price_difference_minor), totalMinor: big(edit.total_minor),
-      thanksUrl: order.stripeCheckoutSessionId ? `${deps.publicUrl}/orders/thanks?session_id=${encodeURIComponent(order.stripeCheckoutSessionId)}` : undefined,
-      statusUrl: deps.statusLinkSecret ? orderStatusLink(deps.publicUrl, deps.statusLinkSecret, order) : undefined,
-    }),
+  const lines = await db.select().from(orderLines).where(and(eq(orderLines.orgId, row.org_id), eq(orderLines.orderId, order.id)))
+    .orderBy(orderLines.productTitle, orderLines.variantTitle, orderLines.id);
+  const { statusUrl } = orderLinks(deps, order);
+  return finish(order.email, await renderOrderEditedNotification(db, row.org_id, {
+    shopName, number: order.number, displayName: order.displayName, currency: order.currency,
+    lines: lines.filter((l) => l.quantity > 0).map((l) => ({ title: l.productTitle, variantTitle: l.variantTitle, quantity: l.quantity, unitMinor: linePrice(order, l).unitMinor })),
+    added: pieces(edit.line_items?.additions, 1), removed: pieces(edit.line_items?.removals, -1),
+    differenceMinor: big(edit.price_difference_minor), totalMinor: big(edit.total_minor),
+    statusUrl: statusUrl ?? (order.stripeCheckoutSessionId ? `${deps.publicUrl}/orders/thanks?session_id=${encodeURIComponent(order.stripeCheckoutSessionId)}` : undefined),
+  }, { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl, customer: await orderCustomer(db, row.org_id, order) }));
+}
+
+type Message = { to: string; staff?: boolean } & Rendered;
+
+async function composeStaff(db: Db, orgId: string, rendered: DeliveredRender): Promise<Message[]> {
+  if (rendered.disabled) return [];
+  const [shop] = await db.select({ addresses: shops.staffNotificationAddresses }).from(shops).where(eq(shops.orgId, orgId));
+  const addresses = new Set(shop?.addresses.map(address => address.trim().toLowerCase()));
+  return [...addresses].map(to => ({ ...finish(to, rendered), staff: true }));
+}
+
+async function composeReturn(db: Db, row: Claimed, at: Delivery): Promise<Message[]> {
+  const orgId = row.org_id;
+  const event = row.payload as ReturnType<typeof returnPayload>;
+  const { order, shopName } = await loadOrder(db, orgId, big(event.order_id));
+  const titles = await db.select({ id: orderLines.id, title: orderLines.productTitle }).from(orderLines)
+    .where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
+  const byId = new Map(titles.map(item => [item.id, item.title]));
+  const addItems = event.exchange_line_items ?? [];
+  const facts = {
+    shopName, number: order.number, displayName: order.displayName, returnName: event.name,
+    lines: (event.return_line_items ?? []).map(item => ({
+      title: byId.get(item.line_item_id) ?? "", quantity: item.quantity, reason: item.return_reason,
+    })),
+    addItems, declineReason: event.decline?.reason, declineNote: event.decline?.note,
   };
+  const context = { ...at, customer: await orderCustomer(db, orgId, order) };
+  const messages = row.topic === "returns/request"
+    ? await composeStaff(db, orgId, await renderReturnEventNotification(db, orgId, { ...facts, handle: "staff_new_return_request" }, context))
+    : [];
+  if (order.email) {
+    const handle = row.topic === "returns/request" ? "return_request_confirmation"
+      : row.topic === "returns/decline" ? "return_declined" : addItems.length ? "exchange_created" : "return_approved";
+    const rendered = await renderReturnEventNotification(db, orgId, { ...facts, handle }, context);
+    if (!rendered.disabled) messages.unshift(finish(order.email, rendered));
+  }
+  return messages;
+}
+
+async function composeMessages(db: Db, deps: EmailDeps, row: Claimed): Promise<Message[]> {
+  const { org_id: orgId, payload } = row;
+  const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
+  switch (row.topic) {
+    case "returns/request":
+    case "returns/approve":
+    case "returns/decline":
+      return composeReturn(db, row, at);
+    case "shipping_labels/return_purchased": {
+      const [record] = await db.select({ label: shippingLabels, order: orders, number: returns.number }).from(shippingLabels)
+        .innerJoin(orders, and(eq(orders.orgId, shippingLabels.orgId), eq(orders.id, shippingLabels.orderId)))
+        .innerJoin(returns, and(eq(returns.orgId, shippingLabels.orgId), eq(returns.id, shippingLabels.returnId), eq(returns.orderId, orders.id)))
+        .where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.id, text(payload.id)),
+          eq(shippingLabels.direction, "return"), eq(shippingLabels.status, "purchased")));
+      if (!record?.order.email || !record.label.labelUrl) throw new Skip("return label or recipient unavailable");
+      const { label, order } = record;
+      return [finish(record.order.email, await renderReturnEventNotification(db, orgId, {
+        handle: "return_label_created", number: order.number, displayName: order.displayName,
+        returnName: returnName(order, record), lines: [], labelUrl: label.labelUrl,
+        trackingNumber: label.trackingNumber, trackingCompany: label.trackingCompany,
+      }, { ...at, customer: await orderCustomer(db, orgId, order) }))];
+    }
+    case "customers/enable":
+    case "store_credit/credit": {
+      const welcome = row.topic === "customers/enable";
+      const [customer] = await db.select().from(customers)
+        .where(and(eq(customers.orgId, orgId), eq(customers.legacyId, big(welcome ? payload.id : payload.customer_id))));
+      if (!customer?.email || customer.redactedAt) throw new Skip("customer unavailable");
+      const accountUrl = deps.storefrontUrl ? `${deps.storefrontUrl}/account` : undefined;
+      const currency = text(payload.currency);
+      return [finish(customer.email, await renderAccountNotification(db, orgId, welcome
+        ? { handle: "customer_account_welcome", accountUrl }
+        : { handle: "store_credit_issued", accountUrl, credit: {
+          currency, amountMinor: toMinor(text(payload.amount), currency), balanceMinor: toMinor(text(payload.balance), currency),
+          expiresAt: text(payload.expires_at),
+        } }, { ...at, customer: customerVars(customer.firstName, customer.lastName, customer.email) }))];
+    }
+    case "draft_orders/create": {
+      const [draft] = await db.select().from(draftOrders).where(and(eq(draftOrders.orgId, orgId), eq(draftOrders.legacyId, big(payload.id))));
+      if (!draft) throw new Skip("draft unavailable");
+      return composeStaff(db, orgId, await renderStaffNewDraftOrderNotification(db, orgId, {
+        name: `#D${draft.number}`, currency: draft.currency, totalMinor: draft.totalMinor, lines: draft.lines,
+      }, { ...at, customer: customerVars("", "", draft.email) }));
+    }
+    case "inventory_levels/low_stock": {
+      const [item] = await db.select({ productTitle: products.title, variantTitle: variants.title, sku: variants.sku, locationName: locations.name })
+        .from(variants).innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId)))
+        .innerJoin(locations, and(eq(locations.orgId, variants.orgId), eq(locations.id, text(payload.location_id))))
+        .where(and(eq(variants.orgId, orgId), eq(variants.id, text(payload.inventory_item_id))));
+      if (!item) throw new Skip("inventory item unavailable");
+      return composeStaff(db, orgId, await renderStaffLowStockNotification(db, orgId, {
+        ...item, available: Number(payload.available), threshold: Number(payload.threshold),
+      }, at));
+    }
+    default:
+      return [await compose(db, deps, row)];
+  }
 }
 
 /** The message for one claimed row, from the order as it is stored. */
@@ -207,10 +348,7 @@ async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: str
     const [erased] = await db.select({ hash: redactedEmails.emailSha256 }).from(redactedEmails)
       .where(and(eq(redactedEmails.orgId, row.org_id), eq(redactedEmails.emailSha256, emailHash(record.email))));
     if (erased) throw new Skip("the buyer's email was erased");
-    return { to: record.email, ...renderNotice(record.shop, "We couldn’t complete your payment", [
-      "We’re sorry, your payment didn’t go through. You can return to checkout to try again or choose another payment method.",
-      "If you’ve already completed your purchase, please ignore this message.",
-    ]) };
+    return finish(record.email, await renderPaymentErrorNotification(db, row.org_id, { shopName: record.shop, email: record.email }, at));
   }
   // An abandoned-checkout reminder is about a cart, not an order (src/abandoned/): it checks again, now, that the shopper has not paid.
   if (row.topic === "checkouts/abandoned") {
@@ -223,8 +361,10 @@ async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: str
     const to = shopContactAddress(deps);
     if (!to) throw new Skip("the shop has no address to be told at (EMAIL_FROM is unset or a no-reply address)");
     const { order, shopName } = await loadOrder(db, row.org_id, big(String(row.payload.order_id)));
-    return { to, ...renderDisputeNotice({ shopName, number: order.number, disputeId: text(row.payload.id), kind: text(row.payload.type), amount: text(row.payload.amount), currency: text(row.payload.currency),
-      reason: text(row.payload.reason), dueBy: text(row.payload.evidence_due_by) || null }) };
+    return finish(to, await renderStaffOrderDisputeNotification(db, row.org_id, {
+      shopName, number: order.number, displayName: order.displayName, disputeId: text(row.payload.id), kind: text(row.payload.type), amount: text(row.payload.amount),
+      currency: text(row.payload.currency), reason: text(row.payload.reason), dueBy: text(row.payload.evidence_due_by) || null,
+    }, at));
   }
   if (row.topic === "customer_invites/create") {
     const [record] = await db.select({ invite: customerInvites, customer: customers, shopName: shops.name }).from(customerInvites)
@@ -233,9 +373,10 @@ async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: str
       .where(and(eq(customerInvites.orgId, row.org_id), eq(customerInvites.id, text(row.payload.invite_id))));
     if (!record || record.customer.redactedAt) throw new Skip("the customer or the invitation is gone");
     if (record.customer.emailVerifiedAt) throw new Skip("the customer's account is already enabled");
-    const shop = record.shopName || "the shop";
-    const paragraphs = [...(record.invite.customMessage ? [record.invite.customMessage] : []), `You are invited to create an account at ${shop}. Sign in with this email address and we will send you a one-time code.`];
-    return { to: record.customer.email, ...renderNotice(record.shopName, record.invite.subject ?? `Create your account at ${shop}`, paragraphs, deps.storefrontUrl ? { label: "Create your account", url: `${deps.storefrontUrl}/account` } : undefined) };
+    return finish(record.customer.email, await renderCustomerAccountInviteNotification(db, row.org_id, {
+      shopName: record.shopName, customMessage: record.invite.customMessage, subject: record.invite.subject,
+      accountUrl: deps.storefrontUrl ? `${deps.storefrontUrl}/account` : undefined,
+    }, { ...at, customer: customerVars(record.customer.firstName, record.customer.lastName, record.customer.email) }));
   }
   if (row.topic === "gift_cards/create") {
     if (!row.email_recipient || !row.email_envelope) throw new Skip("no gift card recipient");
@@ -263,7 +404,26 @@ async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: str
     }, { ...at, customer: await orderCustomer(db, row.org_id, record.order) }));
   }
   // A committed staged edit tells the shopper what changed, when the person who committed it asked for that. A one-step edit carries no such flag.
-  if (row.topic === "orders/edited") return composeEdited(db, deps, row);
+  if (row.topic === "orders/edited") {
+    const edit = row.payload.order_edit as Record<string, unknown> | undefined;
+    if (edit?.payment_link !== true) return composeEdited(db, deps, row);
+    const { order, shopName } = await loadOrder(db, row.org_id, big(edit.order_id));
+    const edits = await db.select({
+      id: orderEdits.id, priceDifferenceMinor: orderEdits.priceDifferenceMinor, paidAt: orderEdits.paidAt,
+      paymentUrl: orderEdits.paymentUrl, paymentSessionId: orderEdits.paymentSessionId,
+    }).from(orderEdits).where(and(eq(orderEdits.orgId, row.org_id), eq(orderEdits.orderId, order.id)));
+    const link = edits.find(item => item.id === edit.id);
+    const totalMinor = currentTotal(order, edits);
+    const outstandingMinor = big(edit.balance_minor);
+    if (!order.email || order.status === "cancelled" || !link?.paymentUrl || !link.paymentSessionId ||
+        link.paidAt || sha256(link.paymentSessionId) !== edit.session_digest ||
+        await balanceAtTotal(db, order, totalMinor) !== outstandingMinor) throw new Skip("invoice unavailable");
+    return finish(order.email, await renderOrderPaymentNotification(db, row.org_id, {
+      handle: "order_invoice", shopName, number: order.number, displayName: order.displayName, currency: order.currency,
+      totalMinor, outstandingMinor, invoiceUrl: link.paymentUrl,
+      statusUrl: orderLinks(deps, order).statusUrl,
+    }, { ...at, customer: await orderCustomer(db, row.org_id, order) }));
+  }
   if (row.topic === "staff_notifications/webhook_removed") {
     // The shop's people hear that Archway stopped sending a webhook, as Shopify's developer contact does (src/events/webhooks.ts removeSubscription).
     const [shop] = await db.select({ staff: shops.staffNotificationAddresses, contact: shops.contactEmail, name: shops.name }).from(shops).where(eq(shops.orgId, row.org_id));
@@ -283,10 +443,20 @@ async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: str
     const [shop] = await db.select({staff: shops.staffNotificationAddresses}).from(shops).where(eq(shops.orgId, row.org_id));
     if (!row.email_recipient || !shop?.staff.some(a => a.trim().toLowerCase() === row.email_recipient)) throw new Skip("staff recipient removed");
     return finish(row.email_recipient, await renderStaffNewOrderNotification(db, row.org_id, {
-      shopName, number: order.number, displayName: order.displayName, customerEmail: order.email, totalMinor: order.totalMinor, currency: order.currency,
+      shopName, number: order.number, displayName: order.displayName, customerEmail: order.email, totalMinor: order.totalMinor, currency: order.currency, riskLevel: order.riskLevel,
     }, forOrder));
   }
   if (!order.email) throw new Skip("the order has no email address");
+  if (row.topic === "orders/paid" || (row.topic === "orders/cancelled" && row.payload.async_payment_failed === true)) {
+    if (row.topic === "orders/paid" && (order.status === "cancelled" || order.holdReason)) throw new Skip("order cancelled or held");
+    const facts = { shopName, number: order.number, displayName: order.displayName, currency: order.currency, totalMinor: order.totalMinor, statusUrl };
+    const gateways = row.payload.payment_gateway_names;
+    return finish(order.email, await renderOrderPaymentNotification(db, row.org_id,
+      row.topic === "orders/cancelled" ? { ...facts, handle: "pending_payment_error" }
+      : row.payload.async_payment === true ? { ...facts, handle: "pending_payment_success" }
+      : { ...facts, handle: "order_payment_receipt", amountMinor: big(row.payload.payment_minor ?? row.payload.totalMinor),
+          gateway: Array.isArray(gateways) ? text(gateways[0]) : order.paymentProvider ?? "", createdAt: text(row.payload.paid_at) || text(row.payload.updated_at) }, forOrder));
+  }
   if (row.topic === "orders/cancelled")
     return finish(order.email, await renderOrderCancelledNotification(db, row.org_id, {
       shopName, number: order.number, displayName: order.displayName, totalMinor: order.totalMinor, currency: order.currency, cancelReason: order.cancelReason,
@@ -336,14 +506,46 @@ export function inRowReadScope<T>(db: Db, orgId: string, run: () => Promise<T>):
  * scope of the row's shop (withReadOnlyOrgTx): its reads (the order, the shop, the customer, the lines, the template, the brand) share read-only
  * transactions instead of each sending its own begin, bind and commit; the scope ends before the transport sends, so no transaction waits on SMTP.
  */
-async function sendRow(db: Db, deps: ReturnType<typeof requireReady>, row: Claimed): Promise<string> {
-  let message: Awaited<ReturnType<typeof compose>>;
+async function sendRow(db: Db, deps: ReturnType<typeof requireReady>, row: Claimed, now: Date): Promise<string> {
+  const edit = row.payload.order_edit as Record<string, unknown> | undefined;
+  if (row.topic === "orders/edited" && edit?.payment_link === true && Number(edit.expires_at) <= now.getTime() / 1000)
+    return "skipped: payment link expired";
+  let messages: Message[];
   try {
-    message = await inRowReadScope(db, row.org_id, () => compose(db, deps, row));
+    messages = await inRowReadScope(db, row.org_id, () => composeMessages(db, deps, row));
   } catch (error) {
     if (error instanceof Skip) return `skipped: ${error.message}`;
     throw error;
   }
+  const fanout = ["returns/request", "draft_orders/create", "inventory_levels/low_stock"].includes(row.topic);
+  // Keep successful deliveries private across partial retries, including transports without provider deduplication.
+  const sent = new Set<string>(fanout && row.email_envelope ? JSON.parse(row.email_envelope) : []);
+  let outcome = sent.size ? "sent" : "skipped: no recipients or notification disabled";
+  const failures: unknown[] = [];
+  for (const message of messages) {
+    const key = message.staff ? row.id + "." + emailHash(message.to) : row.id;
+    if (sent.has(key)) continue;
+    try {
+      const result = await sendMessage(deps, row, message, key);
+      if (outcome !== "sent") outcome = result;
+      if (result === "sent") sent.add(key);
+    } catch (error) {
+      failures.push(error);
+    }
+    if (fanout) {
+      const [held] = await db.update(outbox).set({
+        emailEnvelope: JSON.stringify([...sent]),
+        nextAttemptAt: sql`greatest(${outbox.nextAttemptAt}, clock_timestamp() + ${LEASE_MS} * interval '1 millisecond')`,
+      }).where(and(eq(outbox.orgId, row.org_id), eq(outbox.id, row.id), eq(outbox.attempts, row.attempts)))
+        .returning({ id: outbox.id });
+      if (!held) throw new Error("email claim expired");
+    }
+  }
+  if (failures.length) throw failures[0];
+  return outcome;
+}
+
+async function sendMessage(deps: ReturnType<typeof requireReady>, row: Claimed, message: Message, key: string): Promise<string> {
   // Keep the delivery envelope available for a retry if mail settings changed after issue.
   if (row.topic === "gift_cards/create" && (deps.transport.name === "log" || !isPlainAddress(message.to) || !recipientAllowed(deps.allowedRecipients, message.to)))
     throw new Error("Gift card delivery is unavailable");
@@ -352,7 +554,7 @@ async function sendRow(db: Db, deps: ReturnType<typeof requireReady>, row: Claim
     logger.info("email.skipped", { reason: "recipient not on EMAIL_ALLOWED_RECIPIENTS", key: row.id, to: maskAddress(message.to) });
     return "skipped: recipient is not on EMAIL_ALLOWED_RECIPIENTS";
   }
-  await deps.transport.send({ from: deps.from, to: message.to, subject: message.subject, html: message.html, text: message.text }, row.id);
+  await deps.transport.send({ from: deps.from, to: message.to, subject: message.subject, html: message.html, text: message.text }, key);
   return "sent";
 }
 
@@ -371,7 +573,7 @@ async function deliverEmailsOnce(db: Db, rawDeps: EmailDeps, opts: EmailDeliverO
   // with the JSON expression can scan every order instead of using the (org_id, legacy_id) key.
   const orderId = sql`(select case when ${outbox}.payload ->> 'id' ~ '^[0-9]{1,18}$' then (${outbox}.payload ->> 'id')::bigint end)`;
   const dueAt = dbNow(opts.now);
-  // CLAIM_PREDICATE is spelled as the partial indexes of db/0809 spell theirs, with literals, so the planner proves it under any plan.
+  // CLAIM_PREDICATE is spelled as the partial indexes of db/0867 spell theirs, with literals, so the planner proves it under any plan.
   const eligible = sql`${CLAIM_PREDICATE} and next_attempt_at <= ${dueAt}
     and (topic <> 'gift_cards/create' or email_envelope is not null)
     and (topic <> 'draft_orders/update' or (payload->>'invoice_url' is not null and payload->>'status' = 'completed'))
@@ -399,9 +601,9 @@ async function deliverEmailsOnce(db: Db, rawDeps: EmailDeps, opts: EmailDeliverO
 
   const result: EmailDeliverResult = { claimed: claimed.rows.length, sent: 0, skipped: 0, failed: 0 };
   await Promise.all(claimed.rows.map(async (row) => {
-    const key = and(eq(outbox.orgId, row.org_id), eq(outbox.id, row.id));
+    const key = and(eq(outbox.orgId, row.org_id), eq(outbox.id, row.id), eq(outbox.attempts, row.attempts));
     try {
-      const outcome = await sendRow(db, deps, row);
+      const outcome = await sendRow(db, deps, row, now);
       const sent = outcome === "sent";
       await db.update(outbox).set({ deliveredAt: now, emailEnvelope: null, emailRecipient: null, lastError: sent ? null : outcome }).where(key);
       if (sent) result.sent++; else result.skipped++;

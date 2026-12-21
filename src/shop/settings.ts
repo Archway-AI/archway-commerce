@@ -14,11 +14,11 @@ import type { ShopRouteDeps } from "../server.ts";
 import { parseFastlaneDomains } from "./fastlane-domains.ts";
 import { isVenmoProfileId } from "./venmo-profile.ts";
 import { openSecret, UnreadableSecret } from "./secrets.ts";
-import { shopDeksFor, webhookKeyField } from "./shop-keys.ts";
+import { MANAGED_KEY_FIELD, shopDeksFor, webhookKeyField } from "./shop-keys.ts";
 
-const TRACKING_PROVIDERS = ["none", "shipengine", "easypost"] as const;
+const TRACKING_PROVIDERS = ["none", "shipengine", "easypost", "archway_shipping"] as const;
 /** Who quotes live carrier rates at checkout (src/fulfillment/live-rates.ts); "none" (the default) keeps the shop's own zones and rates. */
-export const RATE_PROVIDERS = ["none", "shipengine", "easypost"] as const;
+export const RATE_PROVIDERS = ["none", "shipengine", "easypost", "archway_shipping"] as const;
 /** The most carrier account ids shipping.rateCarrierIds may name. */
 export const MAX_RATE_CARRIERS = 20;
 /** shipping.liveRateTimeoutMs: how long checkout waits for live rates before it uses the shop's own, clamped to this range; 1500 when unset. */
@@ -28,6 +28,8 @@ const SHIPPING_SECRETS = [
   "shipbobToken", "shipbobWebhookSecret",
   // ShipStation's native callback `?token=` and a signing relay's HMAC key are separate secrets: leaking one does not forge the other.
   "shipstationApiKey", "shipstationApiSecret", "shipstationWebhookToken", "shipstationWebhookSecret",
+  // Archway Shipping's managed account (src/fulfillment/managed-shipping.ts). Only enabling it seals this key.
+  "archwayManagedApiKey",
 ] as const;
 
 export type ShopSettings = Readonly<{
@@ -39,7 +41,9 @@ export type ShopSettings = Readonly<{
     shipbobChannelId?: string;
     /** The ShipBob shipping method new orders ask for; "Standard" when unset. */
     shipbobShippingMethod?: string;
-    /** Who quotes live carrier rates at checkout, with the provider's sealed API key (shipengineApiKey or easypostApiKey); "none" when unset. */
+    /** sandbox | production: which ShipBob API the token belongs to (sandbox-api.shipbob.com or api.shipbob.com); production when unset. */
+    shipbobEnvironment?: string;
+    /** Who quotes live carrier rates at checkout, with the provider's sealed API key (shipengineApiKey, easypostApiKey or archwayManagedApiKey); "none" when unset. */
     rateProvider?: (typeof RATE_PROVIDERS)[number];
     /** The provider's carrier account ids to ask for rates, comma separated (at most 20); the provider's own accounts when unset (EasyPost). */
     rateCarrierIds?: string;
@@ -135,6 +139,7 @@ export type ShopSettings = Readonly<{
     webhookSigningKey?: string;
     environment?: string;
   }>;
+  paypal: Readonly<{ clientId?: string; clientSecret?: string; merchantId?: string; webhookId?: string; environment?: string }>;
   authorizenet: Readonly<{
     apiLoginId?: string;
     transactionKey?: string;
@@ -183,6 +188,11 @@ export type ShopSettings = Readonly<{
     cartUrl?: string;
   }>;
   checkout: Readonly<{
+    tippingEnabled: boolean;
+    tippingPresets: readonly number[];
+    tippingCustomEnabled: boolean;
+    tippingMaxBps: number;
+    tippingLabel?: string;
     expressButtonsEnabled?: boolean;
     expressWallets?: readonly ExpressWallet[];
     /** "hosted" redirects to Stripe's page; anything else is Archway's own checkout page. */
@@ -269,7 +279,19 @@ export const MEDIA_FIELDS = [
 ] as const satisfies readonly (keyof ShopSettings["media"])[];
 
 /** Setting groups that are Archway Commerce's own, with no Shopify equivalent. The settings API lists them so an admin can tag them. */
-export const ARCHWAY_SETTING_GROUPS: readonly (keyof ShopSettings)[] = ["media", "payments", "tax", "braintree", "adyen", "nmi", "authorizenet", "avalara", "anrok", "signifyd", "nofraud", "fraud", "shipping", "zonos", "landedCost"];
+export const ARCHWAY_SETTING_GROUPS: readonly (keyof ShopSettings)[] = ["media", "payments", "tax", "braintree", "adyen", "nmi", "authorizenet", "paypal", "avalara", "anrok", "signifyd", "nofraud", "fraud", "shipping", "zonos", "landedCost"];
+
+const defaultTipPresets = Object.freeze([500, 1000, 1500]);
+const validBps = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 5000;
+
+export function parseTippingPresets(input: unknown): readonly number[] | null {
+  const values = typeof input === "string" && /^\d{1,4}(?:,\d{1,4}){0,3}$/.test(input) ? input.split(",").map(Number) : input;
+  if (!Array.isArray(values) || values.length < 1 || values.length > 4 || new Set(values).size !== values.length) return null;
+  return values.every(validBps) ? Object.freeze([...values]) : null;
+}
+
+export const checkoutBoolean = (name: string) =>
+  name === "checkout.expressButtonsEnabled" || name === "checkout.tippingEnabled" || name === "checkout.tippingCustomEnabled";
 
 const EXPRESS_WALLETS = ["apple_pay", "google_pay", "link", "paypal", "venmo", "fastlane"] as const;
 export type ExpressWallet = typeof EXPRESS_WALLETS[number];
@@ -290,7 +312,7 @@ export function parseExpressWallets(input: unknown): readonly ExpressWallet[] | 
 }
 
 export const CAPTURE_METHODS = ["automatic", "manual", "manual_on_fulfill"] as const;
-const PAYMENT_PROVIDERS: readonly PaymentProviderId[] = ["stripe", "braintree", "adyen", "nmi", "authorizenet"];
+const PAYMENT_PROVIDERS: readonly PaymentProviderId[] = ["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal"];
 
 const FRAUD_SETTING_VALUES = {
   "signifyd.environment": ["sandbox", "production"],
@@ -309,6 +331,8 @@ const knownFraudValue = <Name extends keyof typeof FRAUD_SETTING_VALUES>(name: N
 export const PAYMENT_SETTING_VALUES: Readonly<Record<string, readonly string[]>> = {
   "payments.captureMethod": CAPTURE_METHODS,
   "checkout.expressButtonsEnabled": ["true", "false"],
+  "checkout.tippingEnabled": ["true", "false"],
+  "checkout.tippingCustomEnabled": ["true", "false"],
   "payments.primary": PAYMENT_PROVIDERS,
   "payments.walletProvider": ["none", "braintree"],
   "tax.provider": ["none", "stripe_tax", "avalara", "taxjar", "anrok", "built_in_rates"],
@@ -316,6 +340,7 @@ export const PAYMENT_SETTING_VALUES: Readonly<Record<string, readonly string[]>>
   "braintree.environment": ["sandbox", "production"],
   "braintree.fastlaneEnabled": ["false", "true", "0", "1"],
   "nmi.environment": ["sandbox", "production"],
+  "paypal.environment": ["sandbox", "production"],
   "authorizenet.environment": ["sandbox", "production"],
   "adyen.environment": ["test", "live"],
   "avalara.environment": ["sandbox", "production"],
@@ -326,6 +351,7 @@ export const PAYMENT_SETTING_VALUES: Readonly<Record<string, readonly string[]>>
   "landedCost.refundPolicy": ["refund_on_return", "refund_after_drawback", "non_refundable"],
   "landedCost.allowProviderClassification": ["true", "false"],
   "anrok.environment": ["sandbox", "production"],
+  "shipping.shipbobEnvironment": ["sandbox", "production"],
   ...FRAUD_SETTING_VALUES,
 };
 export const isFraudPreAuthTimeoutMs = (value: string) => /^[1-9][0-9]{2,3}$/.test(value) && Number(value) >= 300 && Number(value) <= 3000;
@@ -375,7 +401,9 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv): ShopSettings {
       smtpHost: env.SMTP_HOST, smtpPort: env.SMTP_PORT, smtpSecurity: env.SMTP_SECURITY, smtpUser: env.SMTP_USER, smtpPassword: env.SMTP_PASSWORD,
     },
     urls: { publicUrl: env.ARCHWAY_PUBLIC_URL, storefrontUrl: env.ARCHWAY_STOREFRONT_URL, storefrontOrigin: env.STOREFRONT_ORIGIN, shopDomain: env.ARCHWAY_SHOP_DOMAIN, checkoutUrl: env.ARCHWAY_CHECKOUT_URL, cartUrl: env.ARCHWAY_CART_URL },
-    checkout: { expressButtonsEnabled: true, expressWallets: undefined, ui: env.CHECKOUT_UI, shippingCountries: env.CHECKOUT_SHIPPING_COUNTRIES, applePayDomainAssociation: env.APPLE_PAY_DOMAIN_ASSOCIATION, addressAutocomplete: env.CHECKOUT_ADDRESS_AUTOCOMPLETE },
+    checkout: {
+      tippingEnabled: false, tippingPresets: defaultTipPresets, tippingCustomEnabled: true, tippingMaxBps: 5000, tippingLabel: undefined,
+      expressButtonsEnabled: true, expressWallets: undefined, ui: env.CHECKOUT_UI, shippingCountries: env.CHECKOUT_SHIPPING_COUNTRIES, applePayDomainAssociation: env.APPLE_PAY_DOMAIN_ASSOCIATION, addressAutocomplete: env.CHECKOUT_ADDRESS_AUTOCOMPLETE },
     customer: { secret: env.ARCHWAY_CUSTOMER_SECRET },
     webhooks: {
       storefrontUrl: env.ARCHWAY_STOREFRONT_WEBHOOK_URL, storefrontSecret: env.SHOPIFY_WEBHOOK_SECRET,
@@ -427,6 +455,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv): ShopSettings {
       webhookSigningKey: env.NMI_WEBHOOK_SIGNING_KEY,
       environment: providerEnvironment("nmi", env.NMI_ENVIRONMENT),
     },
+    paypal: { clientId: undefined, clientSecret: undefined, merchantId: undefined, webhookId: undefined, environment: undefined },
     authorizenet: {
       apiLoginId: env.AUTHORIZENET_API_LOGIN_ID,
       transactionKey: env.AUTHORIZENET_TRANSACTION_KEY,
@@ -519,8 +548,11 @@ const URL_SETTINGS: ReadonlySet<string> = new Set(["urls.publicUrl", "urls.store
  */
 export function ignoredReason(name: string, value: unknown): "invalid" | "unknown" | null {
   if (!SETTING_FIELDS.has(name) && !SECRET_FIELDS.has(name)) return "unknown";
+  if (name === "checkout.tippingPresets") return parseTippingPresets(value) ? null : "invalid";
+  if (name === "checkout.tippingMaxBps") return validBps(typeof value === "string" && /^\d{1,4}$/.test(value) ? Number(value) : value) ? null : "invalid";
+  if (name === "checkout.tippingLabel") return typeof value === "string" && value.trim() && value.length <= 80 && !/[\r\n\0]/.test(value) ? null : "invalid";
   if (name === "checkout.expressWallets") return parseExpressWallets(value) ? null : "invalid";
-  if (name === "checkout.expressButtonsEnabled" && typeof value === "boolean") return null;
+  if (checkoutBoolean(name) && typeof value === "boolean") return null;
   if (typeof value !== "string") return "invalid";
   if (name === "landedCost.commitDeadlineHours" && !/^[1-9][0-9]{0,5}$/.test(value)) return "invalid";
   if (name === "landedCost.ddpCountries" && !/^[A-Z]{2}(?:, *[A-Z]{2})*$/.test(value)) return "invalid";
@@ -589,13 +621,14 @@ export function ignoredInRow(settings: unknown): Ignored {
   return ignored;
 }
 
-const archivedWebhookKey = (name: string) => Object.values(webhookKeyField).some(field => name.startsWith(field + ":"));
+/** A key kept for one provider account beside the one in use: read by name where it is needed, never as a setting. */
+const archivedKey = (name: string) => [...Object.values(webhookKeyField), MANAGED_KEY_FIELD].some(field => name.startsWith(field + ":"));
 
 /** The names of the shop's sealed secrets that are not in use: the name is no secret, or the value cannot be opened. */
 export function ignoredSecrets(orgId: string, rows: readonly { name: string; keyId: string; ciphertext: string }[], deks?: ReadonlyMap<string, Buffer>): Ignored {
   const ignored: Ignored = {};
   for (const row of rows) {
-    if (archivedWebhookKey(row.name)) continue;
+    if (archivedKey(row.name)) continue;
     if (!SECRET_FIELDS.has(row.name)) { ignored[row.name] = "unknown"; continue; }
     try {
       const reason = ignoredReason(row.name, openSecret(orgId, row, deks));
@@ -614,7 +647,11 @@ export function publicSettingsFields(row: { settings: unknown; currency: string;
   const fields: Record<string, string> = {};
   for (const [name, value] of Object.entries(storedSettings(row.settings))) {
     if (SETTING_FIELDS.has(name) && typeof value === "string") fields[name] = value;
-    else if (name === "checkout.expressButtonsEnabled" && typeof value === "boolean") fields[name] = String(value);
+    else if (checkoutBoolean(name) && typeof value === "boolean") fields[name] = String(value);
+    else if (name === "checkout.tippingPresets" && Array.isArray(value)) {
+      const presets = parseTippingPresets(value);
+      if (presets) fields[name] = presets.join(",");
+    } else if (name === "checkout.tippingMaxBps" && validBps(value)) fields[name] = String(value);
     else if (name === "checkout.expressWallets" && Array.isArray(value)) {
       const wallets = parseExpressWallets(value);
       if (wallets) fields[name] = wallets.join(",");
@@ -647,11 +684,14 @@ export function readShopSettings(db: Queryable, orgId: string): Promise<ShopSett
 
 // Read on every request that is not GraphQL, so it is a named statement: no query builder and, with ARCHWAY_PG_PREPARED=1, no planning per request.
 const stripeAccounts = sql`(select json_agg(json_build_object('accountId', p.id, 'merchantAccountId', m.id, 'merchantRef', p.merchant_ref,
-        'live', p.live, 'authMode', p.auth_mode, 'selected', s.stripe_account_id = p.merchant_ref and m.active)
+        'live', p.live, 'authMode', p.auth_mode, 'provider', p.payment_provider,
+        'primary', s.default_payment_provider = 'paypal' and s.default_payment_account_id = p.id,
+        'selected', m.active and case when p.payment_provider = 'stripe' then s.stripe_account_id = p.merchant_ref
+          else p.retired_at is null and p.accepting and (p.auth_mode = 'byok' or p.charges_enabled) end)
         order by (s.default_payment_account_id = p.id) desc nulls last, (p.retired_at is null) desc, p.live desc, p.id)
       from base.cm__payment_accounts p join base.cm__payment_merchant_accounts m
         on m.org_id = p.org_id and m.provider_account_id = p.id and m.external_ref = p.merchant_ref
-      where p.org_id = s.org_id and p.payment_provider = 'stripe') as "stripeBindings",`;
+      where p.org_id = s.org_id and p.payment_provider in ('stripe', 'paypal')) as "stripeBindings",`;
 const settingsQuery = (includeAccounts: boolean) => sql`
   select ss.settings, s.currency, s.capture_method as "captureMethod", s.tax_mode as "taxMode",
     ${includeAccounts ? stripeAccounts : sql``}
@@ -668,13 +708,16 @@ type StripeBinding = Readonly<{
   accountId: string; merchantAccountId: string; merchantRef: string; live: boolean;
   authMode: "byok" | "connect_standard"; selected: boolean;
 }>;
+type PayPalBinding = Omit<StripeBinding, "authMode"> & { provider: "paypal"; primary: boolean; authMode: "byok" | "oauth_partner" };
+const paypalAccounts = new WeakMap<ShopSettings, readonly PayPalBinding[]>();
+export const paypalBindings = (settings: ShopSettings) => paypalAccounts.get(settings) ?? [];
 const bindings = new WeakMap<ShopSettings, readonly StripeBinding[]>();
 export const stripeBindings = (settings: ShopSettings) => bindings.get(settings) ?? [];
 
 /** One row of loadShopSettings' read: the shop's stored settings and columns, beside one of its secrets (null when it has none). */
 export type ShopSettingsRow = {
   captureMethod?: string;
-  stripeBindings?: StripeBinding[] | null;
+  stripeBindings?: ((StripeBinding & { provider?: "stripe" }) | PayPalBinding)[] | null;
   settings: Record<string, string> | null; currency: string; taxMode: "none" | "stripe_tax"; secret: { name: string; keyId: string; ciphertext: string } | null;
 };
 
@@ -700,7 +743,7 @@ export function shopSettingsFrom(db: Queryable, orgId: string, rows: ShopSetting
   const values: Record<string, unknown> = publicSettingsFields(inputs);
   if (stored?.["checkout.expressWallets"] != null) values["checkout.expressWallets"] = stored["checkout.expressWallets"];
   for (const secret of secrets) {
-    if (archivedWebhookKey(secret.name)) continue;
+    if (archivedKey(secret.name)) continue;
     // A secret that cannot be opened (bad ciphertext, a key id the keyring no longer has) reads as unset, like a value that is not text: it must not
     // take down every route of the shop, including the ones that replace it. A key that is missing from the deployment is another fault: it throws.
     try { values[secret.name] = openSecret(orgId, secret, deks); } catch (error) {
@@ -708,8 +751,13 @@ export function shopSettingsFrom(db: Queryable, orgId: string, rows: ShopSetting
       logger.warn("shop.secret_unreadable", { orgId, name: secret.name });
     }
   }
+  if (inputs.stripeBindings?.some(row => row.provider === "paypal" && row.primary)) values["payments.primary"] = "paypal";
   const settings = expandSettings(values);
-  if (inputs.stripeBindings) bindings.set(settings, Object.freeze(inputs.stripeBindings.map(row => Object.freeze(row))));
+  if (inputs.stripeBindings) {
+    const rows = inputs.stripeBindings.map(row => Object.freeze(row));
+    bindings.set(settings, Object.freeze(rows.filter(row => row.provider !== "paypal")));
+    paypalAccounts.set(settings, Object.freeze(rows.filter(row => row.provider === "paypal")));
+  }
   Object.defineProperty(settings, owner, { value: orgId });
   for (const group of Object.values(settings)) Object.freeze(group);
   Object.freeze(settings);
@@ -725,7 +773,7 @@ export const SECRET_FIELDS: ReadonlySet<string> = new Set([
   "webhooks.storefrontSecret", "webhooks.storefrontProtectionBypass", "webhooks.signingKey",
   "serverEvents.ga4ApiSecret", "serverEvents.metaCapiToken", "serverEvents.tiktokEventsToken", "serverEvents.segmentWriteKey",
   "media.blobToken", "media.s3SecretAccessKey", "media.cloudinaryApiSecret", "media.imgproxyKey", "media.imgproxySalt",
-  "nmi.securityKey", "nmi.webhookSigningKey", "authorizenet.transactionKey", "authorizenet.signatureKey",
+  "paypal.clientSecret", "nmi.securityKey", "nmi.webhookSigningKey", "authorizenet.transactionKey", "authorizenet.signatureKey",
   "braintree.privateKey", "adyen.apiKey", "adyen.hmacKey", "avalara.licenseKey", "anrok.apiKey", "zonos.apiToken",
   "signifyd.apiKey", "nofraud.apiKey", "nofraud.webhookSecret",
 ]);
@@ -733,7 +781,7 @@ export const SECRET_FIELDS: ReadonlySet<string> = new Set([
 export const SETTING_FIELDS: ReadonlySet<string> = new Set([
   ...Object.entries(settingsFromEnv({})).flatMap(([group, fields]) => Object.keys(fields).map(key => group + "." + key)),
   "onlineStore.homePageTitle", "onlineStore.metaDescription", "onlineStore.socialSharingImageUrl",
-  "shipping.trackingProvider", "shipping.shipbobChannelId", "shipping.shipbobShippingMethod",
+  "shipping.trackingProvider", "shipping.shipbobChannelId", "shipping.shipbobShippingMethod", "shipping.shipbobEnvironment",
   "shipping.rateProvider", "shipping.rateCarrierIds", "shipping.liveRateTimeoutMs",
   "email.senderName", "email.senderAddress", "commerce.currency", "commerce.taxMode", ...MEDIA_FIELDS.map(field => "media." + field),
 ].filter(name => !SECRET_FIELDS.has(name)));
@@ -750,7 +798,9 @@ export function expandSettings(values: Record<string, unknown>): ShopSettings {
     const [group, field] = name.split(".");
     const fields = settings[group as keyof ShopSettings] as Record<string, unknown>;
     if (name === "braintree.fastlaneEnabled") fields[field] = fastlaneEnabled(value as string);
-    else if (name === "checkout.expressButtonsEnabled") fields[field] = value === true || value === "true";
+    else if (checkoutBoolean(name)) fields[field] = value === true || value === "true";
+    else if (name === "checkout.tippingPresets") fields[field] = parseTippingPresets(value);
+    else if (name === "checkout.tippingMaxBps") fields[field] = Number(value);
     else if (name === "checkout.expressWallets") fields[field] = parseExpressWallets(value);
     else if (name === "landedCost.allowProviderClassification") fields[field] = value === "true";
     else if (name === "landedCost.commitDeadlineHours") fields[field] = Number(value);
@@ -860,6 +910,8 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   ARCHWAY_DB_CONNECTIONS_MAX: "the most database connections all worker processes may hold together (src/ops/workers.ts)",
   ARCHWAY_SHUTDOWN_TIMEOUT_MS: "how long a worker process may take to finish its requests on SIGTERM (src/ops/workers.ts)",
   CRON_SECRET: "authenticates the scheduler that calls every shop's jobs; no shop owns it",
+  COMMERCE_API_URL: "self-hosted scheduler only (scripts/docker-cron.ts): the engine whose job routes it calls for every shop; no shop reads it",
+  CRON_TIMEOUT_MS: "self-hosted scheduler only (scripts/docker-cron.ts): how long it waits for one job route; no shop reads it",
   ARCHWAY_ADMIN_TOKEN: "one shared secret for scripts and CI, bound to the one shop ARCHWAY_ADMIN_TOKEN_ORG names; it stands for no person. Shop staff use per-org keys",
   ARCHWAY_ADMIN_TOKEN_ORG: "which one shop the deployment's shared admin token works in",
   ARCHWAY_ADMIN_TOKEN_WRITES: "whether the deployment's shared admin token may write (as staff) in its one shop",
@@ -877,6 +929,9 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   UPSTASH_REDIS_REST_TOKEN: "the credential of that shared store",
   ARCHWAY_LOADTEST_FAKE_STRIPE: "isolates the entire load-test deployment from Stripe",
   ARCHWAY_FAKE_STRIPE_URL: "the simulator origin shared by the load-test deployment",
+  ARCHWAY_PAYPAL_PARTNER_ENABLED: "deployment rollout of PayPal Partner Referrals",
+  PAYPAL_PARTNER_REDIRECT_URI: "registered redirect URL for the platform's PayPal partner app",
+  PAYPAL_PARTNER_BN_CODE: "PayPal attribution for the platform's partner app",
   ARCHWAY_STRIPE_CONNECT_ENABLED: "deployment rollout of Stripe Connect Standard",
   ARCHWAY_ADMIN_ORIGIN: "trusted origin of the deployed Admin",
   STRIPE_CONNECT_REDIRECT_URI: "registered OAuth callback for the platform",
@@ -890,6 +945,12 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   STRIPE_PLATFORM_LIVE_SECRET_KEY: "live platform API key for Connect",
   STRIPE_PLATFORM_TEST_PUBLISHABLE_KEY: "test platform Stripe.js key for Connect",
   STRIPE_PLATFORM_LIVE_PUBLISHABLE_KEY: "live platform Stripe.js key for Connect",
+  ARCHWAY_SHIPPING_ENABLED: "deployment rollout of Archway Shipping's managed label accounts, enabled only by 1; off stops new accounts, not shops already using one",
+  ARCHWAY_SHIPPING_PROVIDER: "who the platform's managed label accounts are with (easypost, the default)",
+  ARCHWAY_SHIPPING_PLATFORM_KEY: "the platform's own label provider key, which opens a shop's managed account; a shop's labels use the key sealed for that shop",
+  ARCHWAY_SHIPPING_WEBHOOK_SECRET: "platform signing key for the managed shipping webhook",
+  ARCHWAY_SHIPPING_CARRIER_IDS: "the platform's negotiated carrier accounts, comma separated, for a shop on managed shipping that names none of its own",
+  ARCHWAY_SHIPPING_MARKUP_BPS: "the platform's label markup in basis points, copied to a managed account when it is opened; charged only where the platform pays for the postage",
   ARCHWAY_ALLOW_LIVE_PAYMENTS: "deployment-wide live payment permission, enabled only by 1",
   ARCHWAY_ALLOW_LIVE_STRIPE: "legacy Stripe-only permission when ARCHWAY_ALLOW_LIVE_PAYMENTS is unset",
   ARCHWAY_ACP_TEST_VAULT: "a deployment-level test switch: it turns on the stand-in card vault for ACP delegated payment in a test-mode deployment; off by default and never on with a live Stripe key, whichever shop",

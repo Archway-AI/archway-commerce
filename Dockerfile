@@ -10,12 +10,13 @@ FROM node:26-bookworm-slim
 WORKDIR /app
 COPY --from=dependencies /app/package.json ./
 COPY --from=dependencies /app/node_modules ./node_modules
+COPY vercel.json ./
 COPY src/ ./src/
 COPY db/ ./db/
 COPY examples/loyalty/ ./examples/loyalty/
 COPY packages/pixel/src/ ./packages/pixel/src/
 COPY packages/sdk/ ./packages/sdk/
-COPY scripts/check-invariants.sql scripts/db-migrate-remote.ts scripts/seed-mockshop.ts ./scripts/
+COPY scripts/check-invariants.sql scripts/db-migrate-remote.ts scripts/docker-cron.ts scripts/seed-mockshop.ts ./scripts/
 COPY scripts/lib/cloudinary-map.ts scripts/lib/commerce-migrations.ts scripts/lib/database-url.ts scripts/lib/migrate.ts scripts/lib/migration-replay-revisions.ts scripts/lib/mockshop.ts scripts/lib/obsolete-lane-revisions.ts ./scripts/lib/
 COPY conformance/lib/oracle.ts ./conformance/lib/
 COPY conformance/fixtures/ ./conformance/fixtures/

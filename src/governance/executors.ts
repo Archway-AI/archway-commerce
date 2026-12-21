@@ -26,6 +26,8 @@ import { deliverWebhooksInBackground, eventsConfigFromEnv } from "../events/webh
 import type { EventsConfig } from "../events/webhooks.ts";
 import { shopExecutors } from "../shop/executors.ts";
 import { submitDisputeEvidence } from "../finance/dispute-evidence.ts";
+import { managedShippingExecutors } from "../fulfillment/managed-shipping.ts";
+import { paypalConnectExecutors } from "../payments/paypal-connect.ts";
 import { connectExecutors } from "../payments/stripe-connect.ts";
 import { routingExecutors } from "../payments/routing-admin.ts";
 import { platformTestExecutors, type SettingsProbes } from "../shop/platform-tests.ts";
@@ -34,6 +36,7 @@ import { checkoutBlockExecutors } from "../shop/checkout-blocks.ts";
 import { checkoutLinkExecutors } from "../checkout/links.ts";
 import { checkoutThemeExecutors } from "../shop/checkout-theme.ts";
 import { customPixelExecutors } from "../pixels/store.ts";
+import { segmentExecutors } from "../customer/segments-routes.ts";
 import { customerExecutors } from "../customer/executors.ts";
 import type { CarrierPorts } from "../fulfillment/carrier-port.ts";
 import type { RateOptions } from "../fulfillment/shop-ports.ts";
@@ -163,6 +166,8 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     ...routingExecutors,
     "cm.finance.dispute_evidence.submit": submitDisputeEvidence,
     ...connectExecutors,
+    ...paypalConnectExecutors,
+    ...managedShippingExecutors,
     ...platformTestExecutors(deps.probes),
     // Settings > Checkout and Settings > Customer accounts.
     ...settingsExecutors(write),
@@ -171,6 +176,7 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     ...checkoutLinkExecutors(write),
     // Settings > Customer events: custom pixels and the GTM pixel, owner-only.
     ...customPixelExecutors(write),
+    ...segmentExecutors(write),
     ...customerExecutors(write, deps.email),
     // Agent platforms: approving and revoking the apps that may sign UCP requests.
     ...ucpExecutors(write),
@@ -228,7 +234,7 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     ...refundReservationReleaseExecutors(write),
     ...lineTaxReviewExecutors(write),
     ...preferenceExecutors(write),
-    // Admin polish: bulk tags/status, product option-and-variant sync. cm.shop.update is shopDetailsExecutors'.
+    // Admin polish: bulk product edits, tags/status, product option-and-variant sync. cm.shop.update is shopDetailsExecutors'.
     ...bulkExecutors(write),
     ...productOptionsExecutors(write),
     // Notification templates: update and revert.
@@ -290,14 +296,13 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
       return { status: 200, body: { run: await runReconcile(db, { orgId, stripe, tag, startedBy: "owner" }), userErrors: [] } };
     };
   }
-  // A refund needs Stripe. Without it the action has no executor, so asking for one is refused before anything is stored.
-  if (deps.stripe) {
+  if (deps.stripe || deps.checkout?.registry) {
     const stripe = deps.stripe;
     executors["cm.payment.refund"] = async ({ db, orgId, requestId, requester }, p) => {
       let result: Awaited<ReturnType<typeof refundOrder>>;
       try {
         requirePaymentsShop(deps.paymentsShop, orgId, () => new WriteError(409, paymentsShopMessage, [{ field: [], message: paymentsShopMessage, code: PAYMENTS_SHOP_CODE }]));
-        result = await refundOrder(db, stripe, orgId, requestId, parseStoredRefundParams(p), await actorReadsPersonalData(db, requester), p.surface === "graphql", settlementTax(stripe, deps.checkout?.tax));
+        result = await refundOrder(db, stripe, orgId, requestId, parseStoredRefundParams(p), await actorReadsPersonalData(db, requester), p.surface === "graphql", settlementTax(stripe, deps.checkout?.tax), deps.checkout?.registry);
       } catch (error) {
         throw await refundExecutionError(db, orgId, requestId, error);
       }

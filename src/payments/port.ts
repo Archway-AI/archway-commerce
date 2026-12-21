@@ -4,7 +4,7 @@ import type { paymentAccounts, paymentMerchantAccounts } from "../db/schema.ts";
 export type PaymentAccount = typeof paymentAccounts.$inferSelect;
 export type MerchantAccount = typeof paymentMerchantAccounts.$inferSelect;
 
-export type PaymentProviderId = "stripe" | "braintree" | "adyen" | "nmi" | "authorizenet";
+export type PaymentProviderId = "stripe" | "braintree" | "adyen" | "nmi" | "authorizenet" | "paypal";
 export type Route = Readonly<{
   orgId: string;
   paymentProvider: PaymentProviderId;
@@ -75,6 +75,7 @@ export type Page<T> = { rows: T[]; next: string | null };
 export type Cursor = { since: string; cursor: string | null };
 export type Payout = { id: string; created: string; amount: Amount; state: string; kind: "payout" | "batch" };
 export type Movement = {
+  state?: string;
   id: string; payoutId: string | null; paymentId: string | null; type: string; created: string;
   // Settlement summaries can report gross alone. Missing fees and net are unavailable.
   presentment: Amount | null; gross: Amount; fee: Amount | null; net: Amount | null; fx: string | null;

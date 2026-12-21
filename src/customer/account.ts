@@ -26,6 +26,7 @@ import { listReturns } from "../returns/store.ts";
 import type { ReturnReason } from "../db/schema.ts";
 import { products, returnLines, returns as returnsTable } from "../db/schema.ts";
 import { ne } from "drizzle-orm";
+import { hasStill, stillUrl } from "../catalog/media-view.ts";
 
 export type AccountCtx = {
   db: Db;
@@ -208,6 +209,13 @@ export async function orderConnection(ctx: AccountCtx, args: PageArgs & { sortKe
   return page;
 }
 
+/** The still picture of a media row, as an image. */
+const STILL_COLUMNS = {
+  url: sql<string>`${stillUrl(sql`${media}`)}`, alt: media.alt,
+  width: sql<number | null>`case when ${media.kind} = 'image' then ${media.width} else ${media.previewWidth} end`,
+  height: sql<number | null>`case when ${media.kind} = 'image' then ${media.height} else ${media.previewHeight} end`,
+};
+
 async function linesOf(ctx: AccountCtx, order: OrderRow) {
   return once(ctx, `lines:${order.id}`, async () => {
     const { orgId } = ctx.principal;
@@ -215,11 +223,11 @@ async function linesOf(ctx: AccountCtx, order: OrderRow) {
     const rows = (await ctx.db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))).orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id))).filter((l) => l.editedQuantity !== 0);
     const variantIds = rows.flatMap((l) => (l.variantId ? [l.variantId] : []));
     const productIds = rows.flatMap((l) => (l.productId ? [l.productId] : []));
-    const own = variantIds.length ? await ctx.db.select({ variantId: variants.id, url: media.url, alt: media.alt, width: media.width, height: media.height })
+    const own = variantIds.length ? await ctx.db.select({ variantId: variants.id, ...STILL_COLUMNS })
       .from(variants).innerJoin(media, and(eq(media.orgId, variants.orgId), eq(media.id, variants.mediaId)))
-      .where(and(eq(variants.orgId, orgId), inArray(variants.id, variantIds), eq(media.kind, "image"))) : [];
-    const first = productIds.length ? await ctx.db.select({ productId: media.productId, url: media.url, alt: media.alt, width: media.width, height: media.height })
-      .from(media).where(and(eq(media.orgId, orgId), inArray(media.productId, productIds), eq(media.kind, "image"))).orderBy(asc(media.position)) : [];
+      .where(and(eq(variants.orgId, orgId), inArray(variants.id, variantIds), hasStill(sql`${media}`))) : [];
+    const first = productIds.length ? await ctx.db.select({ productId: media.productId, ...STILL_COLUMNS })
+      .from(media).where(and(eq(media.orgId, orgId), inArray(media.productId, productIds), hasStill(sql`${media}`))).orderBy(sql`(${media.kind} = 'image') desc`, asc(media.position)) : [];
     const ownBy = new Map(own.map((m) => [m.variantId, m]));
     const firstBy = new Map<string, (typeof first)[number]>();
     for (const m of first) if (m.productId && !firstBy.has(m.productId)) firstBy.set(m.productId, m);

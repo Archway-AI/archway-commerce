@@ -73,3 +73,17 @@ export function parseEasyPostWebhook(payload: unknown) {
   const tracker = object(event.result);
   return webhook(normalizeNumber(string(tracker.tracking_code)), carrierKey(tracker.carrier), scans(tracker));
 }
+
+/**
+ * What a verified event says about a managed account: whose it is, its mode, and the refund it completed, if it is one. EasyPost buys a label as a
+ * shipment, so a refund's shipment_id is the label's id. Null for an event that names no account or mode.
+ */
+export function parseEasyPostAccountEvent(payload: unknown) {
+  const event = object(payload);
+  const accountId = string(event.user_id);
+  const mode = event.mode === "production" ? "live" as const : event.mode === "test" ? "test" as const : null;
+  if (!accountId || !mode) return null;
+  const refund = object(event.result);
+  const providerLabelId = event.description === "refund.successful" ? string(refund.shipment_id) : "";
+  return { accountId, mode, refund: providerLabelId ? { id: string(refund.id) || null, providerLabelId } : null };
+}

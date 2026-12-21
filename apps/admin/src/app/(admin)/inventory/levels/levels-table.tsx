@@ -90,7 +90,7 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
         </div>
       )}
       {!editable && <p className="border-b border-line px-4 py-2 text-xs text-muted">Showing totals for all locations. Choose a location to change quantities.</p>}
-      <div className="relative overflow-x-auto [contain:inline-size]">
+      <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
         <table aria-label="Inventory" className="w-full border-collapse text-left text-sm">
           <thead>
             <tr className="border-b border-line bg-surface-strong/50 text-xs font-medium text-muted">

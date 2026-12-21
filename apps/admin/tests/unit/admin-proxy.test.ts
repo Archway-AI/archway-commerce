@@ -136,3 +136,19 @@ test("CSV downloads time out after 30 seconds only while waiting for headers", a
     vi.useRealTimers();
   }
 });
+
+test.each([202, 409])("bulk edits forward the selected rows and preserve HTTP %i", async (status) => {
+  const rows = [{ productId: "p1", expectedProductVersion: 3, title: "Updated" }];
+  const result = status === 202 ? { status: "pending_approval" } : { error: "Version conflict" };
+  const upstream = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => Response.json(result, { status }));
+  vi.stubGlobal("fetch", upstream);
+  const response = await POST(new Request("https://admin.example.test/api/admin/products/bulk-edit", {
+    method: "POST", headers: { origin: "https://admin.example.test" }, body: JSON.stringify({ rows }),
+  }), { params: Promise.resolve({ path: ["products", "bulk-edit"] }) });
+  expect(response.status).toBe(status);
+  expect(await response.json()).toMatchObject(result);
+  const [url, init] = upstream.mock.calls[0]!;
+  expect(new URL(url).pathname).toBe("/admin/v1/orgs/fixture-org/products/bulk-edit");
+  expect(init.method).toBe("POST");
+  expect(JSON.parse(String(init.body))).toEqual({ rows });
+});

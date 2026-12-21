@@ -334,3 +334,13 @@ test("only explicitly gated non-charging soft declines may move to another same-
     "authentication", "expired", "funds", "other", "",
   ]) assert.equal(canCascadeMitAttempt({ ...attempt, declineCode, retryAfter: "soon" }), false);
 });
+
+test("Direct PayPal supports card and wallet sales but skips unsupported currencies and recurring payments", () => {
+  const accounts = [{ ...primary, provider: "paypal" as const }, second];
+  for (const paymentMethod of ["card", "paypal", "venmo", "paylater", "pay_in_4"]) {
+    assert.equal(choose({ accounts, context: { ...context, paymentMethod } }).provider, "paypal");
+  }
+  for (const patch of [{ currency: "KRW" }, { paymentMethod: "sepa" }, { isSubscription: true }]) {
+    assert.equal(choose({ accounts, context: { ...context, ...patch } }).provider, "adyen");
+  }
+});

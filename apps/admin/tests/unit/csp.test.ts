@@ -27,6 +27,15 @@ test("each response enforces a fresh 128-bit nonce and forwards the same policy 
   expect(csp?.split("; ").find(d => d.startsWith("script-src "))).toBe(`script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`);
 });
 
+test("product videos play from this origin and https storage, and nothing else is loosened for them", () => {
+  const directives = request("/products/p1").get("content-security-policy")!.split("; ");
+  expect(directives).toContain("media-src 'self' https:");
+  expect(directives).toContain("default-src 'self'");
+  expect(directives).toContain("frame-ancestors 'none'");
+  expect(directives).toContain("object-src 'none'");
+  expect(directives.some((d) => d.startsWith("frame-src"))).toBe(false);
+});
+
 test("only settings rewrites unknown sections to the 404 page, retaining its nonce policy", () => {
   const headers = request("/settings?section=unknown");
   expect(headers.get("x-middleware-rewrite")).toBe(origin + "/_not-found");

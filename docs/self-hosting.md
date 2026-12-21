@@ -1,19 +1,40 @@
 # Self-host Archway Commerce
 
-Use Docker Engine with BuildKit and Docker Compose v2 to run the Commerce API and PostgreSQL on one host. The stack runs the engine and database. See [Run the admin app](../CONTRIBUTING.md#run-the-admin-app) for the separate merchant UI.
+Use Docker Engine with BuildKit and Docker Compose v2 to run Archway Commerce on one host. The stack has four services.
+
+| Service | Purpose | Address on the host |
+| --- | --- | --- |
+| `db` | PostgreSQL 18 with a persistent volume | None |
+| `app` | Commerce engine | `http://127.0.0.1:4318` |
+| `admin` | Merchant admin app | `http://127.0.0.1:3713` |
+| `cron` | Scheduler for the engine's jobs. It uses the engine image. | None |
 
 ## Run the demo
 
-Follow the [quickstart](../README.md#five-minute-quickstart) in a fresh checkout. It sets up `.env`, migrates and seeds the database, and checks the engine over HTTP.
+Follow the [quickstart](../README.md#quickstart) in a fresh checkout. It sets up `.env`, migrates and seeds the database, starts all four services, and signs in to the admin app.
 
 | Compose setting | Purpose |
 | --- | --- |
 | `POSTGRES_PASSWORD` | Database password. The quickstart uses hex so the value can go in the database URL without escaping. |
 | `ARCHWAY_ADMIN_TOKEN` | Shared bearer token for Admin REST reads. Keep it private. |
 | `ARCHWAY_ADMIN_TOKEN_ORG` | Shop UUID that scopes the shared token. The quickstart uses the seeded demo shop UUID. |
-| `COMMERCE_PORT` | Host port published on loopback. It defaults to `4318`. Set it in `.env` if that port is busy. |
+| `CRON_SECRET` | Bearer secret that the scheduler sends to the engine. Use printable characters without spaces or commas. |
+| `ADMIN_SESSION_SECRET` | Secret that encrypts admin sign-in cookies. Sign-in fails without it. Changing it signs everyone out. |
+| `COMMERCE_PORT` | Host port for the engine, published on loopback. It defaults to `4318`. Set it in `.env` if that port is busy. |
+| `ADMIN_PORT` | Host port for the admin app, published on loopback. It defaults to `3713`. |
 
-The [Dockerfile](../Dockerfile) uses `node:26-bookworm-slim` and installs the pnpm version pinned in `packageManager` in `package.json`. [Compose](../docker-compose.yml) uses `postgres:18`. The image tags track updates within those versions. Pin image digests in your deployment if you need repeatable builds.
+The [engine](../Dockerfile) and [admin](../apps/admin/Dockerfile) images use `node:26-bookworm-slim` and install the pnpm version pinned in `packageManager` in `package.json`. [Compose](../docker-compose.yml) uses `postgres:18`. The image tags track updates within those versions. Pin image digests in your deployment if you need repeatable builds.
+
+### Add the new services to an existing `.env`
+
+An `.env` from the earlier two-service quickstart still runs the database and engine. The scheduler exits and restarts until `CRON_SECRET` is set, and the admin app refuses sign-ins until `ADMIN_SESSION_SECRET` is set. Add both once, then build the images, apply new migrations, and start the stack.
+
+```sh
+printf 'CRON_SECRET=%s\nADMIN_SESSION_SECRET=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" >> .env
+docker compose build
+docker compose run --rm app node scripts/db-migrate-remote.ts --expect-db commerce --expect-host db
+docker compose up -d --wait
+```
 
 ## Migrate and seed
 
@@ -34,16 +55,37 @@ curl -fsS "$api_url/api/2026-10/graphql.json" \
   --data '{"query":"{ shop { name } products(first: 1) { nodes { title } } }"}'
 ```
 
+## Scheduled jobs
+
+The `cron` service runs [`scripts/docker-cron.ts`](../scripts/docker-cron.ts). It reads the job routes and their schedules from [`vercel.json`](../vercel.json) and calls each route when it is due, in UTC. It skips a route whose previous call is still running. `CRON_TIMEOUT_MS` sets how long it waits for one call. The default is `55000`, and values are held between `1000` and `240000`.
+
+Each call logs one JSON line with `route`, `status`, `durationMs` and `ok`. `status` is `null` when the engine did not answer in time.
+
+```sh
+docker compose logs --tail 20 cron
+```
+
+On the demo shop, two routes report `503` every minute until you configure them through a Compose override. `/internal/webhooks/deliver` needs `ARCHWAY_WEBHOOK_KEY`. `/internal/outbox/deliver` needs `ARCHWAY_STOREFRONT_WEBHOOK_URL` and `SHOPIFY_WEBHOOK_SECRET`. The other jobs still run.
+
+To run every job now, use the command below. It exits with status 1 if any call fails, including those two.
+
+```sh
+docker compose exec cron node scripts/docker-cron.ts --once
+```
+
+Run one scheduler for each deployment.
+
 ## Deployment settings
 
-PostgreSQL is reachable only on the Compose network. The engine listens on the host's loopback interface. To serve traffic beyond the host, put a TLS reverse proxy in front of the engine. Use a Compose override to pass deployment settings to the `app` service. The project's `.env` supplies Compose interpolation values. The base Compose file passes only the variables declared on each service.
+PostgreSQL is reachable only on the Compose network. The engine and admin app listen on the host's loopback interface. To serve traffic beyond the host, put a TLS reverse proxy in front of them and block public requests to the engine's `/internal/*` routes. Set `ADMIN_COOKIE_INSECURE=0` in `.env` when the proxy serves the admin app over HTTPS, so that its cookies are sent only over HTTPS. Pass the original `Host` header to the admin app and set `X-Forwarded-Proto`, which its same-origin checks read. Use a Compose override to pass deployment settings to the `app` service. The project's `.env` supplies Compose interpolation values. The base Compose file passes only the variables declared on each service.
 
 | Engine setting | Purpose |
 | --- | --- |
 | `ARCHWAY_ENV` | Deployment name, such as `local`, `preview`, or `production`. The engine uses it to choose deployment behavior and tag Stripe objects. A local Compose run defaults to `local`. |
 | `ARCHWAY_SECRETS_KEY` | Deployment key for encrypting per-shop secrets. Use a base64-encoded 32-byte key or a keyring for rotation. Share it across engine instances and jobs. |
-| `CRON_SECRET` | Shared bearer secret for scheduled job endpoints. Configure a scheduler to send it in the `Authorization` header. The Compose stack has no scheduler. |
-| `ARCHWAY_PUBLIC_URL` | Public origin for the engine. Use an address that shoppers can reach. |
+| `CRON_SECRET` | Shared bearer secret for scheduled job endpoints. The Compose scheduler sends it in the `Authorization` header. |
+| `EMAIL_PROVIDER`, `EMAIL_FROM` | Email transport and sender. The default provider, `log`, sends nothing. `resend` and `smtp` also need the credentials listed in [`.env.example`](../.env.example), passed through a Compose override. |
+| `ARCHWAY_PUBLIC_URL` | Public origin for the engine. Use an address that shoppers can reach. It defaults to the loopback address. |
 | `ARCHWAY_STOREFRONT_URL`, `STOREFRONT_ORIGIN` | Public storefront URL and allowed storefront origin. Set them for the storefront that calls the engine. |
 | `DATABASE_URL` | Connection for the engine's runtime database role. |
 | `DATABASE_URL_UNPOOLED` | Direct connection for the migration role. Pass it to the one-off migration command when the runtime uses a separate role or a pooler. |
@@ -59,6 +101,10 @@ For tenant row-level security, follow the [runbook](RUNBOOK.md#tenant-row-level-
 To disable tenant row-level security and restore EXECUTE on fourteen lookups (all but `cm_preorg_console_binding` and `cm_preorg_domain_owner`) to PUBLIC, run `db/activation/rollback_tenant_rls.sql`.
 
 Live deployments require `ARCHWAY_SECRETS_KEY` and `CRON_SECRET` at startup. Keep both in your deployment secret store. See [shop provisioning and secret rotation](multi-shop.md) for the other settings.
+
+## Published images
+
+Each `v*` release tag publishes `linux/amd64` images to `ghcr.io/archway-ai/archway-commerce` and `ghcr.io/archway-ai/archway-commerce-admin`. Images carry the version without its `v`, such as `1.2.3`, and `sha-<commit>`. `latest` follows releases and skips prereleases. The Compose file builds from your checkout and does not pull these images.
 
 ## Stop the stack
 

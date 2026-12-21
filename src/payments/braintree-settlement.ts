@@ -58,6 +58,11 @@ export async function settleDirectRefund(tx: Tx, event: NormalizedPaymentEvent &
   if (id !== event.providerRefundId || paymentId !== event.providerPaymentId ||
       (status !== "succeeded" && status !== "failed") || order.currency !== amount.currency ||
       (prior && (prior.orderId !== order.id || prior.amountMinor !== amount.minor))) throw new Error("Gateway refund mismatch");
+  if (!prior && route.paymentProvider === "paypal") {
+    const [reserved] = await tx.select({ id: refunds.id }).from(refunds).where(and(ownedPayment(refunds, route, paymentId),
+      eq(refunds.status, "pending"), sql`${refunds.providerRefundId} is null`));
+    if (reserved) throw new Error("PayPal refund awaiting request binding");
+  }
   // A bank can return a previously successful credit. A delayed success must never revive that credit.
   if (prior?.status === "failed" || prior?.status === status) return;
   const refundedMinor = status === "succeeded" ? sumMinor([order.refundedMinor, amount.minor])

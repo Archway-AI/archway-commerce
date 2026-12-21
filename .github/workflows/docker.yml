@@ -1,0 +1,99 @@
+name: docker
+
+# Builds both images and boots the Compose stack the way docs/self-hosting.md does. It publishes nothing and needs no secret.
+on:
+  pull_request:
+    paths: &docker-inputs
+      - Dockerfile
+      - apps/admin/Dockerfile
+      - docker-compose.yml
+      - .dockerignore
+      - scripts/docker-cron.ts
+      - vercel.json
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - apps/admin/package.json
+      - apps/admin/next.config.ts
+      - apps/admin/src/lib/csp.ts
+      - apps/admin/src/lib/dev-origins.ts
+      - apps/admin/src/lib/request-body.ts
+      - apps/admin/src/app/api/health/**
+      - src/auth/console-oidc.ts
+      - .github/workflows/docker.yml
+  push:
+    branches: [main, m1/v1]
+    paths: *docker-inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Generate credentials for this run
+        run: |
+          for name in POSTGRES_PASSWORD ARCHWAY_ADMIN_TOKEN CRON_SECRET ADMIN_SESSION_SECRET; do
+            value=$(openssl rand -hex 32)
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+          echo "ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001" >> "$GITHUB_ENV"
+
+      - name: Validate the Compose file
+        run: docker compose config --quiet
+
+      - name: Build the engine and admin images
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: docker compose build app admin
+
+      - name: Migrate the database
+        run: |
+          docker compose up -d --wait --wait-timeout 120 db
+          docker compose run --rm --no-deps app node scripts/db-migrate-remote.ts --expect-db commerce --expect-host db
+
+      - name: Start the stack
+        run: docker compose up -d --wait --wait-timeout 180
+
+      - name: Check the engine and the admin app
+        run: |
+          test "$(curl -fsS http://127.0.0.1:4318/health)" = '{"ok":true}'
+          test "$(curl -fsS http://127.0.0.1:3713/api/health)" = '{"ok":true}'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3713/sign-in)" = 200
+
+      - name: Check the scheduler
+        run: |
+          docker compose exec -T cron node scripts/docker-cron.ts --once
+
+          # The container's own log only holds calls the minute timer made.
+          for _ in $(seq 45); do
+            if docker compose logs --no-log-prefix cron | grep -q '"ok":true'; then ticked=1; break; fi
+            sleep 2
+          done
+          test "${ticked:-0}" = 1
+
+          state=$(docker inspect --format '{{.State.Status}} {{.RestartCount}}' "$(docker compose ps -aq cron)")
+          echo "cron: $state"
+          test "$state" = "running 0"
+
+      - name: Container logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v --remove-orphans

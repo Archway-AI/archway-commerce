@@ -113,3 +113,13 @@ describe("parseOverrides for over rules", () => {
     }
   });
 });
+
+test("bulk edits honor both the batch rule and the shop's price approval threshold", () => {
+  const rules = rulesWith({ "cm.price.set": { level: 2, over: { above: 3, level: 1 }, twoPeople: true } });
+  const action = "cm.product.bulk_edit";
+  assert.equal(evaluate(rules, action, {}, agent).decision, "allow");
+  assert.equal(evaluate(rules, action, { maxPriceChangePercent: 3 }, agent).decision, "allow");
+  assert.equal(evaluate(rules, action, { maxPriceChangePercent: 4 }, { ...agent, kind: "person", role: "owner" }).decision, "needs_approval");
+  assert.equal(evaluate(DEFAULT_RULES, action, { maxPriceChangePercent: "infinity" }, agent).decision, "needs_approval");
+  assert.equal(evaluate(rulesWith({ [action]: { level: 0 } }), action, { maxPriceChangePercent: 20 }, agent).decision, "deny");
+});

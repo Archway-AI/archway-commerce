@@ -1,13 +1,67 @@
 "use client";
 
-// Upload images or add them by URL, then edit alt text, reorder or remove them.
-import { useRef, useState, type ChangeEvent } from "react";
-import { ArrowLeft, ArrowRight, Plus, Upload, X } from "lucide-react";
+// Upload images, videos and 3D models or add them by URL, then edit alt text and posters, reorder or remove them.
+import { useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
+import { ArrowLeft, ArrowRight, Box, Download, ExternalLink, Film, Plus, Upload, X } from "lucide-react";
 import { Badge } from "../../../components/ui/badge.tsx";
 import { Button } from "../../../components/ui/button.tsx";
 import { Input } from "../../../components/ui/input.tsx";
 import type { ProductMediaItem } from "../../../lib/engine-types.ts";
-import { addMediaUrl, mediaPreviewUrl, moveMedia, setMediaAlt } from "../../../lib/media-list.ts";
+import {
+  addExternalVideo, addMediaUrl, featuredIndex, isExternalVideoUrl, MEDIA_ACCEPT, mediaKind, mediaKindName, mediaPreviewUrl, mediaThumbUrl, moveMedia, POSTER_ERROR,
+  posterUrl, setMediaAlt, setMediaPoster,
+} from "../../../lib/media-list.ts";
+
+/** A small still of any media: its picture, or an icon for a video or 3D model without one. */
+export function MediaThumb({ item, alt }: { item: ProductMediaItem; alt: string }) {
+  const src = mediaThumbUrl(item);
+  // eslint-disable-next-line @next/next/no-img-element
+  if (src) return <img src={src} alt={alt} className="size-full object-cover" />;
+  const Icon = mediaKind(item) === "model_3d" ? Box : Film;
+  return (
+    <span role="img" aria-label={alt} className="flex size-full items-center justify-center text-muted">
+      <Icon className="size-1/3 min-h-3.5 min-w-3.5" aria-hidden />
+    </span>
+  );
+}
+
+/** What a tile shows. A video from this shop plays here; an external one is a link, never a frame, and a 3D model is a download. */
+function MediaBody({ item, title }: { item: ProductMediaItem; title: string }) {
+  const kind = mediaKind(item);
+  const alt = item.alt || title || `Product ${mediaKindName(item)}`;
+  if (kind === "video") {
+    return (
+      <video
+        controls
+        preload="metadata"
+        poster={mediaThumbUrl(item) ?? undefined}
+        src={mediaPreviewUrl(item.url)}
+        aria-label={alt}
+        className="aspect-square size-full bg-hover object-contain"
+      />
+    );
+  }
+  const linkClass = "flex items-center justify-center gap-1 border-t border-line px-1 py-1 text-xs text-fg hover:underline";
+  return (
+    <>
+      <div className="aspect-square w-full">
+        <MediaThumb item={item} alt={alt} />
+      </div>
+      {kind === "external_video" && isExternalVideoUrl(item.url) && (
+        <a href={item.url} target="_blank" rel="noopener noreferrer" className={linkClass}>
+          <ExternalLink className="size-3" aria-hidden /> Open video
+        </a>
+      )}
+      {kind === "model_3d" && (
+        <a href={mediaPreviewUrl(item.url)} download rel="noopener noreferrer" className={linkClass}>
+          <Download className="size-3" aria-hidden /> Download
+        </a>
+      )}
+    </>
+  );
+}
+
+const KIND_BADGE = { video: "Video", external_video: "External video", model_3d: "3D model" } as const;
 
 export function ProductMedia({
   items,
@@ -32,22 +86,40 @@ export function ProductMedia({
 }) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [url, setUrl] = useState("");
-  const [adding, setAdding] = useState(false);
+  const [poster, setPoster] = useState("");
+  const [adding, setAdding] = useState<"url" | "video" | null>(null);
+  const featured = featuredIndex(items);
 
   const commit = (next: ProductMediaItem[]) => {
     onChange(next);
     onCommit(next);
   };
   function addUrl() {
-    const result = addMediaUrl(items, url, title);
+    const result = adding === "video" ? addExternalVideo(items, url, poster, title) : addMediaUrl(items, url, title);
     if (!result.ok) {
       onError(result.error);
       return;
     }
     setUrl("");
-    setAdding(false);
+    setPoster("");
+    setAdding(null);
     commit(result.items);
   }
+  function openForm(form: "url" | "video") {
+    setUrl("");
+    setPoster("");
+    setAdding((open) => (open === form ? null : form));
+  }
+  function commitPoster(item: ProductMediaItem) {
+    if (item.previewUrl?.trim() && !posterUrl(item.previewUrl)) onError(POSTER_ERROR);
+    else onCommit(items);
+  }
+  const onEnter = (e: KeyboardEvent) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addUrl();
+    }
+  };
 
   return (
     <div className="space-y-2" aria-label="Media" data-testid="product-media">
@@ -60,23 +132,24 @@ export function ProductMedia({
         </span>
       </div>
       <div className="flex flex-wrap items-start gap-2.5">
-        {items.map((m, idx) => (
-          <div key={`${m.url}-${idx}`} className="w-28 space-y-1" data-testid="media-tile">
+        {items.map((m, idx) => {
+          const kind = mediaKind(m);
+          const name = `${mediaKindName(m)} ${idx + 1}`;
+          return (
+          <div key={`${m.url}-${idx}`} className={`${kind === "video" ? "w-56" : "w-28"} space-y-1`} data-testid="media-tile" data-media-kind={kind}>
             <div className="group relative overflow-hidden rounded-[var(--radius-md)] border border-line bg-surface">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={mediaPreviewUrl(m.url)} alt={m.alt || title || "Product image"} className="aspect-square size-full object-cover" />
-              {idx === 0 && (
-                <Badge
-                  variant="neutral"
-                  data-testid="featured-media-badge"
-                  className="absolute bottom-1 left-1 bg-bg/90 text-[10px] font-medium"
-                >
-                  Featured
-                </Badge>
-              )}
+              <MediaBody item={m} title={title} />
+              <div className="pointer-events-none absolute left-1 top-1 flex flex-col items-start gap-1">
+                {kind !== "image" && (
+                  <Badge variant="neutral" className="bg-bg/90 text-[10px] font-medium">{KIND_BADGE[kind]}</Badge>
+                )}
+                {idx === featured && (
+                  <Badge variant="neutral" data-testid="featured-media-badge" className="bg-bg/90 text-[10px] font-medium">Featured</Badge>
+                )}
+              </div>
               <button
                 type="button"
-                aria-label={`Remove image ${idx + 1}`}
+                aria-label={`Remove ${name}`}
                 onClick={() => commit(items.filter((_, i) => i !== idx))}
                 className="absolute right-1 top-1 flex size-5 cursor-pointer items-center justify-center rounded-full bg-fg/80 text-bg"
               >
@@ -84,17 +157,27 @@ export function ProductMedia({
               </button>
             </div>
             <Input
-              aria-label={`Alt text for image ${idx + 1}`}
+              aria-label={`Alt text for ${name}`}
               placeholder="Alt text"
               value={m.alt ?? ""}
               onChange={(e) => onChange(setMediaAlt(items, idx, e.target.value))}
               onBlur={() => onCommit(items)}
               className="h-7 text-xs"
             />
+            {kind !== "image" && (
+              <Input
+                aria-label={`Poster URL for ${name}`}
+                placeholder="Poster URL"
+                value={m.previewUrl ?? ""}
+                onChange={(e) => onChange(setMediaPoster(items, idx, e.target.value))}
+                onBlur={() => commitPoster(m)}
+                className="h-7 text-xs"
+              />
+            )}
             <div className="flex justify-between">
               <button
                 type="button"
-                aria-label={`Move image ${idx + 1} earlier`}
+                aria-label={`Move ${name} earlier`}
                 disabled={idx === 0}
                 onClick={() => commit(moveMedia(items, idx, -1))}
                 className="cursor-pointer rounded p-0.5 text-muted hover:text-fg disabled:opacity-30"
@@ -103,7 +186,7 @@ export function ProductMedia({
               </button>
               <button
                 type="button"
-                aria-label={`Move image ${idx + 1} later`}
+                aria-label={`Move ${name} later`}
                 disabled={idx === items.length - 1}
                 onClick={() => commit(moveMedia(items, idx, 1))}
                 className="cursor-pointer rounded p-0.5 text-muted hover:text-fg disabled:opacity-30"
@@ -112,8 +195,9 @@ export function ProductMedia({
               </button>
             </div>
           </div>
-        ))}
-        <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" multiple aria-label="Upload product media" onChange={onFiles} className="sr-only" />
+          );
+        })}
+        <input ref={fileRef} type="file" accept={MEDIA_ACCEPT} multiple aria-label="Upload product media" onChange={onFiles} className="sr-only" />
         <div className="flex gap-2">
           <button
             type="button"
@@ -128,35 +212,48 @@ export function ProductMedia({
           </button>
           <button
             type="button"
-            onClick={() => setAdding((a) => !a)}
-            aria-expanded={adding}
+            onClick={() => openForm("url")}
+            aria-expanded={adding === "url"}
             className="flex size-24 cursor-pointer flex-col items-center justify-center gap-1 rounded-[var(--radius-sm)] border border-dashed border-line-strong bg-surface text-xs text-muted hover:border-fg hover:bg-hover hover:text-fg"
           >
             <Plus className="size-5" aria-hidden />
             <span>Add from URL</span>
           </button>
+          <button
+            type="button"
+            onClick={() => openForm("video")}
+            aria-expanded={adding === "video"}
+            className="flex size-24 cursor-pointer flex-col items-center justify-center gap-1 rounded-[var(--radius-sm)] border border-dashed border-line-strong bg-surface text-xs text-muted hover:border-fg hover:bg-hover hover:text-fg"
+          >
+            <Film className="size-5" aria-hidden />
+            <span>Add video link</span>
+          </button>
         </div>
       </div>
       {adding && (
-        <div className="flex max-w-xl gap-1.5">
+        <div className="flex max-w-xl flex-wrap gap-1.5 sm:flex-nowrap">
           <Input
-            aria-label="Image URL"
-            placeholder="https://example.com/image.jpg"
+            aria-label={adding === "video" ? "Video link" : "Image URL"}
+            placeholder={adding === "video" ? "https://www.youtube.com/watch?v=... or https://vimeo.com/..." : "https://example.com/image.jpg"}
             value={url}
             onChange={(e) => setUrl(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                addUrl();
-              }
-            }}
+            onKeyDown={onEnter}
           />
+          {adding === "video" && (
+            <Input
+              aria-label="Poster URL (optional)"
+              placeholder="Poster URL (optional)"
+              value={poster}
+              onChange={(e) => setPoster(e.target.value)}
+              onKeyDown={onEnter}
+            />
+          )}
           <Button type="button" variant="secondary" size="sm" onClick={addUrl}>
             Add
           </Button>
         </div>
       )}
-      <p className="text-xs text-muted">Accepts images (PNG, JPEG, WebP, GIF, AVIF).</p>
+      <p className="text-xs text-muted">Accepts images (PNG, JPEG, WebP, GIF, AVIF) up to 5 MiB, videos (MP4, WebM) up to 25 MiB, 3D models (GLB, USDZ) up to 20 MiB, and YouTube or Vimeo links.</p>
     </div>
   );
 }

@@ -54,9 +54,11 @@ test.describe("ADMINPARITY4 Item 10: Customers > Segments", () => {
 
     // Define matching segment (subscribed + tag) and preview live
     await builder.getByLabel("Segment name").fill(segName);
+    await builder.getByRole("button", { name: "Add condition" }).click();
+    await builder.getByLabel("Filter field").last().selectOption("email_marketing_state");
     await builder.getByLabel("Email marketing status").selectOption("subscribed");
     await builder.getByLabel("Customer tag").fill(tag);
-    await expect(builder.getByTestId("segment-query-preview")).toContainText(`customer_tags CONTAINS '${tag}'`);
+    await expect(builder.getByTestId("segment-query-preview")).toContainText(`Customer tag has ${tag}`);
     await builder.getByTestId("preview-segment-btn").click();
     await expect(builder.getByTestId("segment-preview-results")).toContainText(c1Email);
     await expect(builder.getByTestId("segment-preview-results")).not.toContainText(c2Email);
@@ -70,7 +72,7 @@ test.describe("ADMINPARITY4 Item 10: Customers > Segments", () => {
     await page.goto("/segments");
     const savedTable = page.getByTestId("saved-segments-table");
     await expect(savedTable).toContainText(segName);
-    await expect(savedTable).toContainText(`Tag: ${tag}`);
+    await expect(savedTable).toContainText(`Customer tag has ${tag}`);
     await shots(page, "item10-segments-list");
 
     await savedTable.getByRole("button", { name: segName, exact: true }).click();

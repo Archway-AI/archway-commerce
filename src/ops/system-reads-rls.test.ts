@@ -162,6 +162,8 @@ test("each function refuses, rather than answering zeros or nothing, when its ow
     "base.cm_preorg_domain('a.test')", "base.cm_preorg_storefront_token('x', 'a.test')", "base.cm_preorg_storefront_token_catalog('x', 'a.test')", "base.cm_preorg_gov_key_org('x')",
     "base.cm_preorg_app_client_org('x')", "base.cm_preorg_app_token_org('x')", "base.cm_preorg_customer_client_org('x')",
     "base.cm_preorg_stripe_connect_account('acct_test', false)",
+    "base.cm_preorg_paypal_merchant('seller_test', false)",
+    "base.cm_preorg_shipping_account_org('easypost_managed', 'test', 'user_test')",
     "base.cm_preorg_customer_token_org('x')", "base.cm_preorg_cart_orgs('x', 'x', null)", "base.cm_preorg_checkout_session_orgs('x', null)",
     "base.cm_preorg_checkout_handle_orgs('x')", "base.cm_preorg_domain_owner('a.test')", "base.cm_preorg_console_binding('org', 'store')", "base.cm_reconcile_shop_order()", "base.cm_ops_health(null, null, 10, 10, 12)", `base.cm_ops_health('${randomUUID()}', null, 10, 10, 12)`,
     "base.cm_gov_outcome_claim(gen_random_uuid(), now(), now(), 1, null)", `base.cm_gov_outcome_claim(gen_random_uuid(), now(), now(), 1, '${randomUUID()}')`,

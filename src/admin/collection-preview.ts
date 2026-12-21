@@ -7,6 +7,7 @@ import type { Queryable } from "../db/client.ts";
 import { shops } from "../db/schema.ts";
 import type { CollectionRuleSet } from "../db/schema.ts";
 import { toMinor } from "../format.ts";
+import { PRODUCT_STILL_URL } from "../catalog/media-view.ts";
 import { WriteError } from "./input.ts";
 
 type Rule = CollectionRuleSet["rules"][number];
@@ -133,7 +134,7 @@ export async function previewCollectionRules(
         p.title,
         p.handle,
         p.status,
-        (select m.url from base.cm__media m where m.org_id = p.org_id and m.product_id = p.id and m.kind = 'image' order by m.position, m.id limit 1) as "imageUrl",
+        ${PRODUCT_STILL_URL} as "imageUrl",
         (select min(v.price_minor)::text from base.cm__variants v where v.org_id = p.org_id and v.product_id = p.id) as "minPriceMinor",
         (select max(v.price_minor)::text from base.cm__variants v where v.org_id = p.org_id and v.product_id = p.id) as "maxPriceMinor"
       from base.cm__products p

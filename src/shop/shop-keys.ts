@@ -133,6 +133,12 @@ export async function destroyShopDeks(tx: Tx, orgId: string): Promise<{ destroye
   return { destroyedCount: destroyed.length };
 }
 
+/**
+ * The managed shipping account's key in use (src/fulfillment/managed-shipping.ts). Each account's keys are also sealed as `<field>:<account>:<mode>`,
+ * so a label bought in one mode is voided there after the shop changes mode or disconnects.
+ */
+export const MANAGED_KEY_FIELD = "shipping.archwayManagedApiKey";
+
 export const webhookKeyField = { nmi: "nmi.webhookSigningKey", authorizenet: "authorizenet.signatureKey" } as const;
 
 export async function retainWebhookKey(tx: Tx, orgId: string, provider: keyof typeof webhookKeyField, accountId: string, live: boolean) {

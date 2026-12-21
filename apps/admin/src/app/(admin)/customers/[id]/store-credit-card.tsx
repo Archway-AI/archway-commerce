@@ -183,7 +183,7 @@ function AccountSection({
         {entries.length === 0 ? (
           <p className="text-xs text-muted">No store credit has been added or taken yet.</p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-line text-xs text-muted">
@@ -201,9 +201,9 @@ function AccountSection({
               <tbody className="divide-y divide-line">
                 {shownEntries.map((e) => (
                   <tr key={e.id}>
-                    <td className="py-2 pr-3 text-xs text-muted">{formatDayLabel(e.createdAt, now, timeZone)}</td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-xs text-muted">{formatDayLabel(e.createdAt, now, timeZone)}</td>
                     <td className="py-2 pr-3 text-fg">{e.kind === "credit" ? "Credit added" : "Credit taken"}</td>
-                    <td className="py-2 text-right tabular-nums text-fg">
+                    <td className="whitespace-nowrap py-2 text-right tabular-nums text-fg">
                       {e.kind === "credit" ? "+" : "−"}
                       {absoluteMoney(e.amount.amount, code)}
                     </td>

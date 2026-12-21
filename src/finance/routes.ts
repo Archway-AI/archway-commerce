@@ -15,7 +15,7 @@ import { FinanceError } from "./port.ts";
 import type { Amount, FinancePort } from "./port.ts";
 import {
   PAYOUT_CSV_HEADERS, TRANSACTION_CSV_HEADERS, disputeCounts, disputeFilter, disputeRefOf, findPayout, getDispute, listDisputes, listPayouts, listTransactions,
-  pageOf, payoutDetail, payoutFilters, payoutHighlights, payoutRefOf, payoutsCsv, periodOf, periodTotals, transactionCsvRow, transactionFilters,
+  pageOf, paypalTransactions, payoutDetail, payoutFilters, payoutHighlights, payoutRefOf, payoutsCsv, periodOf, periodTotals, transactionCsvRow, transactionFilters,
 } from "./read.ts";
 import { cachedBalance, ensureFresh, linkOrders, syncPayoutTransactions, transactionsDue } from "./sync.ts";
 import type { Freshness } from "./sync.ts";
@@ -104,6 +104,7 @@ export function registerFinanceRoutes(app: Hono, kit: AdminKit, deps: EvidenceDe
   }));
 
   app.get(`${base}/transactions`, read(async (db, orgId, c) => {
+    if (c.req.query("provider") === "paypal") return paypalTransactions(db, orgId, periodOf(query(c)), pageOf(query(c)));
     const filters = transactionFilters(query(c));
     const page = pageOf(query(c));
     const fresh = await ensureFresh(db, orgId, deps.finance);

@@ -196,36 +196,38 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
         <div className="space-y-6 lg:col-span-2">
           {cards.map((card) => (
             <Card key={card.status} title={CARD_TITLE[card.status]}>
-              <table className="w-full border-collapse text-left text-sm">
-                <thead>
-                  <tr className="border-b border-line text-xs text-muted">
-                    <th className="pb-2 pr-4">Product</th><th className="pb-2 pr-4 text-right">Price</th><th className="pb-2 pr-4 text-right">Quantity</th><th className="pb-2 text-right">Total</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {card.lines.map((l) => {
-                    const q = quantities[l.id] ?? 0;
-                    return (
-                      <tr key={l.id}>
-                        <td className="py-2.5 pr-4">
-                          <p className="font-medium text-fg">{l.productTitle}</p>
-                          {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-xs text-muted">{l.variantTitle}</p>}
-                          {l.sku && <p className="font-mono text-xs text-muted">{l.sku}</p>}
-                        </td>
-                        <td className="py-2.5 pr-4 text-right tabular-nums">{money(l.unitPriceMinor)}</td>
-                        <td className="py-2.5 pr-4 text-right whitespace-nowrap">
-                          <input
-                            type="number" min={0} max={l.max} value={q} aria-label={`Quantity of ${l.productTitle} to refund`} className={`${field} w-16 text-right`}
-                            onChange={(e) => { const n = Math.trunc(Number(e.target.value)); setQuantities({ ...quantities, [l.id]: Number.isFinite(n) ? Math.min(l.max, Math.max(0, n)) : 0 }); }}
-                          />
-                          <span className="ml-1 text-xs text-muted">/ {l.max}</span>
-                        </td>
-                        <td className="py-2.5 text-right tabular-nums">{money(Number(l.unitPriceMinor) * q)}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+                <table className="w-full border-collapse text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-line text-xs text-muted">
+                      <th className="min-w-40 pb-2 pr-4">Product</th><th className="pb-2 pr-4 text-right">Price</th><th className="pb-2 pr-4 text-right">Quantity</th><th className="pb-2 text-right">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {card.lines.map((l) => {
+                      const q = quantities[l.id] ?? 0;
+                      return (
+                        <tr key={l.id}>
+                          <td className="py-2.5 pr-4">
+                            <p className="font-medium text-fg">{l.productTitle}</p>
+                            {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-xs text-muted">{l.variantTitle}</p>}
+                            {l.sku && <p className="font-mono text-xs text-muted">{l.sku}</p>}
+                          </td>
+                          <td className="whitespace-nowrap py-2.5 pr-4 text-right tabular-nums">{money(l.unitPriceMinor)}</td>
+                          <td className="py-2.5 pr-4 text-right whitespace-nowrap">
+                            <input
+                              type="number" min={0} max={l.max} value={q} aria-label={`Quantity of ${l.productTitle} to refund`} className={`${field} w-16 text-right`}
+                              onChange={(e) => { const n = Math.trunc(Number(e.target.value)); setQuantities({ ...quantities, [l.id]: Number.isFinite(n) ? Math.min(l.max, Math.max(0, n)) : 0 }); }}
+                            />
+                            <span className="ml-1 text-xs text-muted">/ {l.max}</span>
+                          </td>
+                          <td className="whitespace-nowrap py-2.5 text-right tabular-nums">{money(Number(l.unitPriceMinor) * q)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
               <label className="mt-3 flex items-center gap-2 text-sm text-fg">
                 <input
                   type="checkbox" checked={restock[card.status] && !restockLock(card.status, cancelled)} disabled={restockLock(card.status, cancelled) !== null}

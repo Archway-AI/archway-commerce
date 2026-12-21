@@ -18,7 +18,7 @@ import { invalidatePaymentRoutes } from "./events.ts";
 import type { PaymentProviderId } from "./port.ts";
 
 const targetKeys = ["paymentProvider", "providerAccountId", "merchantAccountId"];
-const providers: PaymentProviderId[] = ["stripe", "braintree", "adyen", "nmi", "authorizenet"];
+const providers: PaymentProviderId[] = ["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal"];
 
 function choice<T extends string>(value: unknown, field: string, values: readonly T[]): T {
   const found = values.find(v => v === value);

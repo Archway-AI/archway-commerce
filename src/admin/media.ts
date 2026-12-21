@@ -1,5 +1,5 @@
 // Media upload and file listing routes for the admin API.
-// Uploads validate and store binary image payloads through MediaStoragePort (local-disk or Vercel Blob), then record the file via governed `cm.file.create`.
+// Uploads validate and store image, video and 3D model payloads through MediaStoragePort (local-disk or Vercel Blob), then record the file via governed `cm.file.create`.
 import { desc, eq } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { files } from "../db/schema.ts";
@@ -17,10 +17,10 @@ import { gid } from "../format.ts";
 import { object, uuid, WriteError } from "./input.ts";
 import type { AdminKit } from "./kit.ts";
 import type { MediaStoragePort } from "../storage/port.ts";
-import { MAX_MEDIA_BYTES } from "../storage/port.ts";
+import { checkMediaSize, fileKindOf, MAX_UPLOAD_BYTES, uploadContentType } from "../storage/port.ts";
 
-/** The largest upload body: a file of MAX_MEDIA_BYTES as base64 in JSON (or as multipart), with room for the other fields. */
-const MAX_UPLOAD_BODY_BYTES = Math.ceil(MAX_MEDIA_BYTES / 3) * 4 + 64 * 1024;
+/** The largest upload body: a file of MAX_UPLOAD_BYTES as base64 in JSON (or as multipart), with room for the other fields. */
+const MAX_UPLOAD_BODY_BYTES = Math.ceil(MAX_UPLOAD_BYTES / 3) * 4 + 64 * 1024;
 
 const NEEDS_PERSON = "This upload needs a person's approval, and an upload cannot wait for one: ask a person to upload it, or add the image by URL.";
 
@@ -78,11 +78,9 @@ export function registerMediaRoutes(app: Hono, kit: AdminKit, storageFor: () => 
         if (!(file instanceof File)) {
           throw new WriteError(400, "file field is required", [{ field: ["file"], message: "file field is required", code: "INVALID" }]);
         }
-        if (file.size > MAX_MEDIA_BYTES) {
-          throw new WriteError(400, `File exceeds maximum size of ${MAX_MEDIA_BYTES} bytes`, [{ field: ["file"], message: "File is too large", code: "TOO_BIG" }]);
-        }
         filename = file.name || filename;
-        contentType = file.type || "";
+        contentType = uploadContentType(filename, file.type);
+        checkMediaSize(contentType, file.size);
         bytes = new Uint8Array(await file.arrayBuffer());
         const altRaw = form.get("alt");
         if (typeof altRaw === "string" && altRaw.trim()) alt = altRaw.trim().slice(0, 1000);
@@ -98,15 +96,16 @@ export function registerMediaRoutes(app: Hono, kit: AdminKit, storageFor: () => 
           throw new WriteError(400, "dataBase64 is required", [{ field: ["dataBase64"], message: "dataBase64 is required", code: "INVALID" }]);
         }
         if (typeof parsed.filename === "string" && parsed.filename.trim()) filename = parsed.filename.trim();
-        contentType = typeof parsed.contentType === "string" ? parsed.contentType : "";
+        contentType = uploadContentType(filename, typeof parsed.contentType === "string" ? parsed.contentType : "");
         if (typeof parsed.alt === "string" && parsed.alt.trim()) alt = parsed.alt.trim().slice(0, 1000);
         const buf = Buffer.from(parsed.dataBase64, "base64");
         bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
       }
 
+      const kind = fileKindOf(contentType) ?? "image";
       // Governance first: a file in storage is served at once, so nothing is stored for an upload that would wait for a person or be refused.
       // A refusal is written to the ledger as submit writes it; a decider that could not be asked refused nothing, so it is a 503 and leaves no receipt.
-      const previewParams = { body: { kind: "image", alt } };
+      const previewParams = { body: { kind, alt } };
       const decision = await rt.gov.preview("cm.file.create", previewParams, actor);
       if (decision.decision === "deny") {
         if (decision.code === "decider_unavailable") throw new GovernanceError(503, decision.code, decision.reason);
@@ -129,7 +128,7 @@ export function registerMediaRoutes(app: Hono, kit: AdminKit, storageFor: () => 
       }
       const url = absoluteUrl(stored.url, c);
       const fileBody = {
-        kind: "image",
+        kind,
         url,
         alt,
         mimeType: stored.contentType,
@@ -168,20 +167,37 @@ export function registerMediaRoutes(app: Hono, kit: AdminKit, storageFor: () => 
   });
 }
 
-/** Public read route for local-disk and in-memory adapters: serves uploaded images at GET /media/:orgId/:filename. */
+/** The bytes a single `Range: bytes=` header asks for, "unsatisfiable", or null when the whole file is the answer. */
+function byteRange(header: string | undefined, size: number): { start: number; end: number } | "unsatisfiable" | null {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header?.trim() ?? "");
+  if (!m || (!m[1] && !m[2])) return null;
+  const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+  const end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+  if (m[1] && m[2] && Number(m[2]) < start) return null;
+  return start >= size ? "unsatisfiable" : { start, end };
+}
+
+/** Public read route for local-disk and in-memory adapters: serves uploaded files at GET /media/:orgId/:filename. Safari plays a video only from a server that answers ranges. */
 export function registerMediaServeRoute(app: Hono, storageFor: () => MediaStoragePort, scoped = false): void {
   if (!scoped && !storageFor().read) return;
   app.get("/media/:orgId/:filename", async (c) => {
     const found = await storageFor().read?.(c.req.param("orgId"), c.req.param("filename"));
     if (!found) return c.json({ error: "not found" }, 404);
-    return new Response(Buffer.from(found.bytes), {
-      status: 200,
-      headers: {
-        "content-type": found.contentType,
-        "cache-control": "public, max-age=31536000, immutable",
-        "x-content-type-options": "nosniff",
-        "content-security-policy": "default-src 'none'",
-      },
-    });
+    const size = found.bytes.byteLength;
+    const range = byteRange(c.req.header("range"), size);
+    const headers = {
+      "content-type": found.contentType,
+      "cache-control": "public, max-age=31536000, immutable",
+      "accept-ranges": "bytes",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'",
+    };
+    if (range === "unsatisfiable") return new Response(null, { status: 416, headers: { ...headers, "content-range": `bytes */${size}` } });
+    if (range) {
+      return new Response(Buffer.from(found.bytes.subarray(range.start, range.end + 1)), {
+        status: 206, headers: { ...headers, "content-range": `bytes ${range.start}-${range.end}/${size}` },
+      });
+    }
+    return new Response(Buffer.from(found.bytes), { status: 200, headers });
   });
 }

@@ -94,6 +94,17 @@ export const CA_PROVINCES: readonly RegionOption[] = [
   { code: "YT", name: "Yukon" },
 ];
 
+/** Provinces that run their own sales tax. Stripe rejects `province_standard` for every other province and territory. */
+export const CA_PROVINCIAL_TAX_PROVINCES: readonly RegionOption[] = [
+  { code: "BC", name: "British Columbia (PST)" },
+  { code: "MB", name: "Manitoba (RST)" },
+  { code: "SK", name: "Saskatchewan (PST)" },
+  { code: "QC", name: "Quebec (QST)" },
+];
+
+export const CA_REGISTRATION_HELP =
+  "Standard and Simplified GST/HST cover federal GST and HST, including Ontario, Nova Scotia, New Brunswick, Newfoundland and Labrador, and Prince Edward Island. Provincial sales tax is only for British Columbia, Manitoba, Saskatchewan, and Quebec.";
+
 export const TAX_COUNTRIES: readonly TaxCountryConfig[] = [
   {
     code: "US",
@@ -194,6 +205,18 @@ export function getSubdivisionsForCountry(countryCode: string): readonly RegionO
   if (code === "US") return US_STATES;
   if (code === "CA") return CA_PROVINCES;
   return [];
+}
+
+/** The states or provinces a registration of this type can name. */
+export function getRegistrationSubdivisions(countryCode: string, type: string): readonly RegionOption[] {
+  if (countryCode.trim().toUpperCase() === "CA" && type === "province_standard") return CA_PROVINCIAL_TAX_PROVINCES;
+  return getSubdivisionsForCountry(countryCode);
+}
+
+/** The chosen state when the registration type offers it, else the first one offered. */
+export function registrationStateFor(countryCode: string, type: string, current = ""): string {
+  const options = getRegistrationSubdivisions(countryCode, type);
+  return options.some((s) => s.code === current) ? current : options[0]?.code ?? "";
 }
 
 export function formatCountryName(country: string): string {

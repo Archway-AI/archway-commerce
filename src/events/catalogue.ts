@@ -163,9 +163,9 @@ const shopFunction = obj({
 const e = (description: string, emittedBy: string[], payload: Schema, status: TopicDef["status"] = "emitted"): TopicDef => ({ description, emittedBy, status, payload });
 
 const coreCatalogue = {
-  "products/create": e("A product was created, became active, or went on sale at its scheduled publish time.", ["cm.product.create", "cm.product.duplicate", "cm.product.update", "cm.product.bulk_status"], resource("product")),
-  "products/update": e("A product, its variants, stock, metafields or collection membership changed.", ["cm.product.update", "cm.product.bulk_status", "cm.tags.bulk_update", "cm.product_options.set", "cm.variant.create", "cm.variant.update", "cm.price.set", "cm.inventory.set", "cm.collection.update", "cm.metafield.set", "cm.metafield.delete"], resource("product")),
-  "products/delete": e("A product was deleted, or left the active catalogue.", ["cm.product.delete", "cm.product.update", "cm.product.bulk_status"], resource("product")),
+  "products/create": e("A product was created, became active, or went on sale at its scheduled publish time.", ["cm.product.create", "cm.product.duplicate", "cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit"], resource("product")),
+  "products/update": e("A product, its variants, stock, metafields or collection membership changed.", ["cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit", "cm.tags.bulk_update", "cm.product_options.set", "cm.variant.create", "cm.variant.update", "cm.price.set", "cm.inventory.set", "cm.collection.update", "cm.metafield.set", "cm.metafield.delete"], resource("product")),
+  "products/delete": e("A product was deleted, or left the active catalogue.", ["cm.product.delete", "cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit"], resource("product")),
   "collections/create": e("A collection was created.", ["cm.collection.create"], resource("collection")),
   "collections/update": e("A collection, its rules or its membership changed, or it went live at its scheduled publish time.", ["cm.collection.update", "cm.collection.set_rules", "cm.collection.reorder_products", "cm.collection.resync", "cm.metafield.set", "cm.metafield.delete"], resource("collection")),
   "collections/delete": e("A collection was deleted.", ["cm.collection.delete"], resource("collection")),
@@ -181,10 +181,11 @@ const coreCatalogue = {
   "articles/delete": e("An article was deleted, alone or with its blog.", ["cm.article.delete", "cm.blog.delete"], editorial("article")),
   "staff_preferences/set": e("A staff member saved a preference (a saved view).", ["cm.staff_preference.set"], obj({ principal_id: str(), key: str(), version: int() })),
   "staff_preferences/delete": e("A staff member removed a preference.", ["cm.staff_preference.delete"], obj({ principal_id: str(), key: str() })),
-  "keys/mint": e("A key was minted. The secret is never in the event.", ["cm.key.mint"], obj({ key_id: str(), kind: str(), role: str(), display: personal(str("the staff member's or the agent's name, as the owner typed it")), on_behalf_of: nullableStr(), expires_at: nullableStr() })),
+  "keys/mint": e("A key was minted. The secret is never in the event.", ["cm.key.mint"], obj({ key_id: str(), kind: str(), role: str(), display: personal(str("the staff member's or the agent's name, as the owner typed it")), on_behalf_of: nullableStr(), expires_at: nullableStr(), permission_mode: str("legacy_all or scoped"), scopes: arr(str()) }, ["key_id", "kind", "role", "display", "on_behalf_of", "expires_at"])),
   "approvals/close": e("An owner ended a request that Base held, here, with a reason. Base was told nothing.", ["cm.approval.close"], obj({ request_id: str(), action: str(), previous_status: str(), reason: personal(str("what the owner wrote")), outbox_closed: bool() })),
   "approvals/refund_reservation_release": e("An owner matched settled Stripe refunds to a closed Base refund reservation.", ["cm.approval.release_refund_reservation"], obj({ request_id: str(), order_id: str(), refund_ids: arr(str()), released_minor: str(), reason: personal(str("what the owner wrote")) })),
   "orders/line_tax_review_cleared": e("A person said what tax a line's original sale holds, with a reason; edits and returns of the line may go on.", ["cm.order.clear_line_tax_review"], obj({ order_id: str(), line_id: str(), tax_minor: str(), recorded_tax_minor: str(), corrected_from_minor: str("the figure set by hand before, when this clear corrects it"), reason: personal(str("what the person wrote")), cleared_by: personal(str("who cleared it")) }, ["order_id", "line_id", "tax_minor", "recorded_tax_minor", "reason", "cleared_by"])),
+  "keys/access_set": e("A staff key's access changed: its permission mode and the resource scopes a scoped key is limited to.", ["cm.key.access_set"], obj({ key_id: str(), permission_mode: str("legacy_all or scoped"), scopes: arr(str()), display: personal(str("the key's name, as the owner typed it")) })),
   "keys/revoke": e("A key, and the agent keys acting for it, were revoked.", ["cm.key.revoke"], obj({ key_id: str(), display: personal(str("the key's name, as the owner typed it")), revoked: int() })),
   "menus/create": e("A navigation menu was created.", ["cm.menu.create"], resource("menu")),
   "menus/update": e("A navigation menu changed.", ["cm.menu.update"], resource("menu")),
@@ -224,6 +225,9 @@ const coreCatalogue = {
   }),
   "orders/paid": e("An order became paid: its payment cleared at checkout, a delayed payment succeeded, a draft order's payment link was paid, a manual payment settled the order, a renewal's invoice was paid, or an order with nothing to pay was made. Queued once per order, in Shopify's order shape (`number` and `totalMinor` are `orders/create`'s names for the same facts).", ["cm.draft_order.complete", "cm.order.mark_as_paid", "cm.orders.capture", "cm.fulfillment.create"], order({
     email: nullableStr(), number: { type: ["integer", "string"] }, totalMinor: str("minor units, as a string"), paid_at: str(), transaction_id: str(), payment_gateway_names: arr(str()),
+    payment_minor: str("Amount received in this payment, in minor units"),
+    separate_payment: bool("Payment settled separately from order placement"),
+    async_payment: bool("An asynchronous checkout payment succeeded"),
   })),
   "refunds/create": e("A refund was created without errors, independent from the movement of money (Shopify's REFUNDS_CREATE): once per refund, whatever its payments' status. A refund that paid back several tenders is one event whose transactions hold every part. The row names the order (id) and the refund (refundId); the webhook body is Shopify's REST Refund, with numeric ids, rendered when it is sent. A row written before refundId names one Stripe refund (stripeRefundId) or gift card credit (giftCardRefundId). An imported refund (imported: true) is not mailed.", ["cm.payment.refund", "cm.order.import"], obj({
     id: str("the order's numeric id"), number: { type: ["integer", "string"] }, currency: str(), amountMinor: str("this refund, in minor units"),
@@ -291,6 +295,9 @@ const coreCatalogue = {
   "shop/secret_set": e("The named secret was set.", ["cm.shop.secret_set"], obj({ name: str(), set: bool() })),
   "shop/update": e("A shop setting, store detail, tax registration or origin, policy, checkout or customer account setting, checkout theme or blocks, custom pixel, or risk-hold rule changed.", ["cm.shop.settings_update", "cm.shop.details_update", "cm.shop.update", "cm.checkout.settings_update", "cm.customer_account.settings_update", "cm.checkout.theme_set", "cm.checkout.blocks_set", "cm.pixel.create", "cm.pixel.update", "cm.pixel.connect", "cm.pixel.disconnect", "cm.pixel.delete", "cm.tax.set_mode", "cm.tax.add_registration", "cm.tax.expire_registration", "cm.tax.set_origin", "cm.policy.set", "cm.shop.set_risk_policy"], obj({ name: str(), email: nullableStr(), contactEmail: nullableStr(), ianaTimezone: nullableStr(), address: { type: ["object", "null"] }, unitSystem: str(), weightUnit: str(), currencyFormats: { type: "object" }, orderNumberFormatPrefix: str(), orderNumberFormatSuffix: str(), checkout: { type: "object", description: "the checkout settings after a change to them" }, customerAccounts: { type: "object", description: "the customer account settings after a change to them" }, checkoutTheme: { type: "object", description: "the checkout theme after a change to it" }, customPixel: obj({ id: str(), name: str(), kind: str(), status: str() }), changed: arr(str()), updated: arr(str()), taxMode: str(), previousTaxMode: str(), policy: str(), title: str(), previousVersion: { type: ["integer", "null"] }, deleted: bool(), version: { type: ["integer", "null"] }, holdHighRiskOrders: bool(), previousHoldHighRiskOrders: bool() }, [])),
   "marketing/sms_opt_in": e("A shopper opted in to the selected SMS list after payment.", [], obj({ customer_id: personal(str()), list_key: str(), consented_at: str() })),
+  "customer_segments/create": e("A customer segment was created.", ["cm.customer_segment.create"], obj({ id: str(), version: int() })),
+  "customer_segments/update": e("A customer segment was updated.", ["cm.customer_segment.update"], obj({ id: str(), version: int() })),
+  "customer_segments/delete": e("A customer segment was deleted.", ["cm.customer_segment.delete"], obj({ id: str(), version: int() })),
   "customers/create": e("A customer account was created, by the customer or by an import.", ["cm.customer.create"], customer()),
   "customers/update": e("A customer's profile changed.", ["cm.customer.update", "cm.customer.merge", "cm.customer.tax_exemptions_add", "cm.customer.tax_exemptions_remove", "cm.tags.bulk_update"], customer()),
   "customers/enable": e("A customer's account was enabled (their orders were linked to it).", [], customer({ linked_orders: int() }), "emitted"),
@@ -336,14 +343,17 @@ const coreCatalogue = {
     overpaid_minor: str("sent with payment_collected_minor when more was paid than the edit asked"),
     attention_reason: nullableStr("sent when the order's review flag changed (a tax review cleared, a tax split flagged): its segments joined by \"; \", null when none is left"),
   })),
-  "orders/edited": e("An order's lines were edited (a one-step edit, or the commit of a staged one: it then carries notify_customer, balance_minor and total_minor).", ["cm.order.edit", "cm.order_edit.commit"], obj({ order: order(), order_edit: obj({
+  "orders/edited": e("An order was edited or the shop requested payment for an edit.", ["cm.order.edit", "cm.order_edit.commit", "cm.order_edit.send_payment_link"], obj({ order: order(), order_edit: obj({
     id: str(), order_id: int(), admin_graphql_api_id: str("gid://shopify/OrderEdit/…"), created_at: str(),
     staff_note: personal(nullableStr("what staff wrote on the edit")), edited_by: personal(str("who made the edit")),
     notify_customer: bool("sent by a commit"),
+    payment_link: bool("The shop requested payment for the edit"),
+    expires_at: int("Payment link expiry in Unix seconds"),
+    session_digest: str("Identifies the requested payment session without exposing its link"),
     line_items: obj({ additions: arr(editLine), removals: arr(editLine) }),
     price_difference_minor: str("what the edit changed the order's price by, in minor units"),
     tax_difference_minor: str("what the edit changed the order's tax by, in minor units"),
-    balance_minor: str("sent by a commit: what the customer owes after it, in minor units"),
+    balance_minor: str("What the customer owes after the edit, in minor units"),
     total_minor: str("sent by a commit: the order's total after it, in minor units"),
   }, ["id"]) })),
   "orders/risk_assessment_changed": e("An order's fraud risk assessment has a new level or new facts (Shopify's OrderRiskAssessment). `held` says this assessment put the order on hold.", ["cm.order.assess_risk"], obj({
@@ -352,7 +362,7 @@ const coreCatalogue = {
   }, ["admin_graphql_api_order_id", "risk_level", "facts"])),
   "orders/cancelled": e("An order was cancelled. An imported one (imported: true) carries only its id and number.", ["cm.order.cancel", "cm.orders.void", "cm.order.import"], {
     ...order({ restock: bool(), cancelled_by: str() }),
-    properties: { ...order().properties, id: { type: ["integer", "string"] }, number: int(), restock: bool(), cancelled_by: str(), imported },
+    properties: { ...order().properties, id: { type: ["integer", "string"] }, number: int(), restock: bool(), cancelled_by: str(), async_payment_failed: bool("An asynchronous checkout payment failed"), imported },
     required: ["id"],
   }),
   "orders/fulfilled": e("Every line of an order is fulfilled.", ["cm.fulfillment.create", "cm.fulfillment.cancel"], order()),
@@ -366,6 +376,9 @@ const coreCatalogue = {
   // (src/giftcards/products.ts voidCardsForHold). Releasing the hold enables them again when the order has no refund (gift_cards/update).
   "gift_cards/update": e("A gift card was updated or its code reissued.", ["cm.gift_card.update", "cm.gift_card.import", "cm.giftcard.reissue_code", "cm.order.release_hold"], giftCard),
   "gift_cards/disable": e("A gift card was disabled: by staff, by an import, or by a refund of the unused card it was bought as (src/giftcards/refunded-products.ts). An Archway topic: it is absent from Shopify's published WebhookSubscriptionTopic list (VFREF L2).", ["cm.gift_card.disable", "cm.gift_card.import", "cm.payment.refund"], giftCard),
+  "shipping_labels/return_purchased": e("A prepaid return label is ready.", ["cm.shipping_label.buy"], obj({
+    id: str("The shipping label's UUID"),
+  })),
   "returns/request": e("A return was requested.", ["cm.return.request", "cm.return.create"], returnShape),
   "returns/approve": e("A return was approved.", ["cm.return.approve", "cm.return.create"], returnShape),
   "returns/decline": e("A return was declined.", ["cm.return.decline"], returnShape),

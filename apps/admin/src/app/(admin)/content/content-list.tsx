@@ -96,7 +96,7 @@ export function ContentList({ area, records, now }: { area: ContentArea; records
       {view !== "All" && <button className="mx-3 my-2 text-xs" onClick={() => setView("All")}>{view} ×</button>}
       {paged.total === 0 ? <div className="p-9 text-center"><h2 className="font-semibold">{query || view !== "All" ? "No matching results" : `No ${title.toLowerCase()} yet`}</h2>
         {!records.length && <Link className="cms-button mt-3" href={base + "/new"}>Add {singular}</Link>}</div> :
-      <div className="overflow-x-auto"><table className="cms-table"><thead><tr>
+      <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]"><table className="cms-table"><thead><tr>
         <th><input type="checkbox" aria-label="Select all on this page" checked={paged.items.every(item => selected.includes(item.id))} disabled={busy}
           onChange={e => setSelected(e.target.checked ? [...new Set([...selected, ...paged.items.map(item => item.id)])] : selected.filter(id => !paged.items.some(item => item.id === id)))} /></th>
         <th><button onClick={() => setSort("Title")}>Title</button></th><th>Visibility</th>
@@ -106,8 +106,8 @@ export function ContentList({ area, records, now }: { area: ContentArea; records
         return <tr key={row.id}><td><input type="checkbox" aria-label={`Select ${row.title}`} checked={selected.includes(row.id)} disabled={busy}
           onChange={e => setSelected(e.target.checked ? [...selected, row.id] : selected.filter(id => id !== row.id))} /></td>
           <td><Link className="font-medium hover:underline" href={`${base}/${row.id}`}>{row.title}</Link></td>
-          <td><span className={`cms-status cms-status-${status.toLowerCase()}`}>{status}</span></td>
-          {area === "blog-posts" && <td>{row.blog?.title}</td>}{showDate && <td>{relativeUpdate(row.updatedAt, now)}</td>}
+          <td className="whitespace-nowrap"><span className={`cms-status cms-status-${status.toLowerCase()}`}>{status}</span></td>
+          {area === "blog-posts" && <td>{row.blog?.title}</td>}{showDate && <td className="whitespace-nowrap">{relativeUpdate(row.updatedAt, now)}</td>}
         </tr>;
       })}</tbody></table></div>}
       {paged.total > 0 && <nav aria-label="Pagination" className="flex items-center justify-center gap-2 border-t border-line p-2">

@@ -43,7 +43,7 @@ export async function setMarketingChoice(db: Db, token: string, sessionId: strin
   return withTx(db, async (tx) => {
     const [found] = await tx.select({ orgId: checkouts.orgId, id: checkouts.id, cartId: checkouts.cartId })
       .from(checkouts).innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
-      .where(and(or(eq(checkouts.stripeSessionId, sessionId), and(inArray(checkouts.paymentProvider, ["braintree", "nmi", "authorizenet"]), eq(checkouts.providerSessionId, sessionId))), eq(carts.token, token), eq(checkouts.status, "open"), hostOrgId ? eq(carts.orgId, hostOrgId) : undefined));
+      .where(and(or(eq(checkouts.stripeSessionId, sessionId), and(inArray(checkouts.paymentProvider, ["braintree", "nmi", "authorizenet", "paypal"]), eq(checkouts.providerSessionId, sessionId))), eq(carts.token, token), eq(checkouts.status, "open"), hostOrgId ? eq(carts.orgId, hostOrgId) : undefined));
     if (!found) return false;
     // Match writeCart's offer path: lock cart first, then recheck the open checkout under its own lock.
     const [cart] = await tx.select({ attributes: carts.attributes }).from(carts).where(and(eq(carts.orgId, found.orgId), eq(carts.id, found.cartId))).for("update");
@@ -80,7 +80,7 @@ export async function setPagePhone(db: Db, token: string, sessionId: string, pho
   return withTx(db, async (tx) => {
     const [found] = await tx.select({ orgId: checkouts.orgId, id: checkouts.id })
       .from(checkouts).innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
-      .where(and(or(eq(checkouts.stripeSessionId, sessionId), and(inArray(checkouts.paymentProvider, ["braintree", "nmi", "authorizenet"]), eq(checkouts.providerSessionId, sessionId))), eq(carts.token, token), eq(checkouts.status, "open"), hostOrgId ? eq(carts.orgId, hostOrgId) : undefined));
+      .where(and(or(eq(checkouts.stripeSessionId, sessionId), and(inArray(checkouts.paymentProvider, ["braintree", "nmi", "authorizenet", "paypal"]), eq(checkouts.providerSessionId, sessionId))), eq(carts.token, token), eq(checkouts.status, "open"), hostOrgId ? eq(carts.orgId, hostOrgId) : undefined));
     if (!found) return "not_found";
     if ((await readCheckoutSettings(tx, found.orgId)).shippingPhone !== "OPTIONAL") return "refused";
     const [row] = await tx.select({ orgId: checkouts.orgId, id: checkouts.id, attributes: checkouts.attributes }).from(checkouts)

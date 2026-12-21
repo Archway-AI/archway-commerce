@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { EVENT_CATALOGUE } from "../events/catalogue.ts";
+import { settleBackgroundEmails } from "../email/deliver.ts";
 import { SHOPIFY_ENUM } from "../events/shopify/topics.ts";
 import { deliverWebhooks } from "../events/webhooks.ts";
 import type { EventsConfig } from "../events/webhooks.ts";
@@ -54,6 +55,7 @@ describe("erasure leaves every other customer's rows as they were", () => {
 
   /** Every row about the bystanders, as JSON text by table and key: the rows that say a bystander's address, name or id, and the rows recorded for no one else. */
   async function snapshot(ids: string[], markers: string[]): Promise<Map<string, string>> {
+    await settleBackgroundEmails();
     const org = w.shop.orgId;
     const like = markers.map((m) => `%${m}%`);
     const out = new Map<string, string>();
@@ -184,6 +186,7 @@ describe("ownership by who held the address when the row was written", () => {
   const erase = (w: OrderWorld, customerId: string) => withTx(w.t.db, (tx) => redactCustomer(tx, w.shop.orgId, customerId, { by: "mike", reason: "erasure test" }, true, new Date()));
   const addr = (street: string, first: string) => ({ address1: street, city: "Toronto", countryCode: "CA", zip: "M5V 1A1", firstName: first });
   const rowsAbout = async (w: OrderWorld, ids: string[], markers: string[]) => {
+    await settleBackgroundEmails();
     const out = new Map<string, string>();
     const org = w.shop.orgId;
     const like = markers.map((m) => `%${m}%`);

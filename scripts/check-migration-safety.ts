@@ -6,9 +6,11 @@
 // 4. Keep existing tables compatible with the previous release during a rolling deployment.
 //    Audit older files with --expand-contract <file> or --expand-contract-all.
 //
+// 5. Revoke PUBLIC access to SECURITY DEFINER functions and list preorg lookups in both activation scripts.
+//
 // Inline exception (on the offending statement line):
 //   -- guardrail-allow(migration-safety): <reason> expires=YYYY-MM-DD approved=<name>
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -16,12 +18,14 @@ import { isNoTransaction } from "../src/db/migration-sql.ts";
 
 export const MIGRATION_SAFETY_AFTER = 793;
 export const EXPAND_CONTRACT_AFTER = 811;
+export const SECURITY_DEFINER_REVOKE_AFTER = 856;
 export const MAX_LOCK_TIMEOUT_MS = 10_000;
 
 export type MigrationFinding = {
   file: string;
   line: number;
   rule: "lock-timeout" | "concurrent-index" | "not-valid-constraint" | "exception-format"
+    | "security-definer-public-revoke" | "preorg-activation-parity"
     | "expand-contract-destructive-ddl" | "expand-contract-column-type"
     | "expand-contract-not-null" | "expand-contract-single-version";
   message: string;
@@ -50,8 +54,8 @@ function normalizeTable(raw: string): string {
 // PL/pgSQL control flow can precede the first DDL without a semicolon.
 function statementStart(text: string): number {
   const first = text.search(/\S/);
-  if (/^\s*(?:ALTER|CREATE|DROP|TRUNCATE|SET|DO)\b/i.test(text)) return first;
-  const control = /\b(?:BEGIN|THEN|ELSE|LOOP)\s+(?=(?:ALTER|CREATE|DROP|TRUNCATE|SET|DO)\b)/i.exec(text);
+  if (/^\s*(?:ALTER|CREATE|DROP|TRUNCATE|SET|DO|REVOKE)\b/i.test(text)) return first;
+  const control = /\b(?:BEGIN|THEN|ELSE|LOOP)\s+(?=(?:ALTER|CREATE|DROP|TRUNCATE|SET|DO|REVOKE)\b)/i.exec(text);
   return control ? control.index + control[0].length : first;
 }
 
@@ -275,11 +279,19 @@ function checkExpandContract(
   }
 }
 
+const CREATE_FUNCTION = /^CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+("[^"]+"|[\w$]+)\s*\.\s*("[^"]+"|[\w$]+)\s*\(/i;
+const REVOKE_PUBLIC = /^REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+("[^"]+"|[\w$]+)\s*\.\s*("[^"]+"|[\w$]+)\s*(?:\([\s\S]*?\)\s*)?FROM\s+PUBLIC\b/i;
+
+function functionName(match: RegExpExecArray): string {
+  return match.slice(1).map(id => id.startsWith('"') ? id.slice(1, -1) : id.toLowerCase()).join(".");
+}
+
 export function checkMigrationSql(
   file: string,
   sql: string,
   todayIso = new Date().toISOString().slice(0, 10),
   forceExpandContract = false,
+  checkPublicRevoke = true,
 ): MigrationFinding[] {
   const findings: MigrationFinding[] = [];
   const { cleaned, comments, executedValidations } = separateComments(sql.replace(/\r\n/g, "\n"));
@@ -335,6 +347,25 @@ export function checkMigrationSql(
 
   function allowed(stmt: Statement) {
     return checkInlineAllow(comments, stmt.startLine, stmt.endLine, todayIso, file, findings, !sqlLines[stmt.startLine - 2]?.trim());
+  }
+
+  if (checkPublicRevoke) {
+    const revoked = new Set<string>();
+    for (const stmt of statements) {
+      const match = REVOKE_PUBLIC.exec(stmt.text);
+      if (match) revoked.add(functionName(match));
+    }
+    for (const stmt of statements) {
+      const match = CREATE_FUNCTION.exec(stmt.text);
+      if (!match || !/\bSECURITY\s+DEFINER\b/i.test(stmt.text)) continue;
+      const name = functionName(match);
+      if (!revoked.has(name) && !allowed(stmt)) {
+        findings.push({
+          file, line: stmt.startLine, rule: "security-definer-public-revoke",
+          message: `Revoke EXECUTE on function ${name} from PUBLIC in this migration. Follow db/0849_console_store_bindings.sql and grant access in db/activation/grant_app_role.sql.`,
+        });
+      }
+    }
   }
 
   // 2. Concurrent index check & 3. NOT VALID constraint check
@@ -394,18 +425,51 @@ export function checkMigrationSql(
   return findings;
 }
 
+function activationLists(dbDir: string) {
+  const paths = ["activation/grant_app_role.sql", "activation/revoke_public_lookups.sql"];
+  if (!paths.every(path => existsSync(join(dbDir, path)))) return [];
+  return paths.map(path => {
+    // The revoke script lists regprocedure names inside string literals.
+    const sql = readFileSync(join(dbDir, path), "utf8").replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, " ");
+    const names = new Set(Array.from(sql.matchAll(/\b(base\.cm_preorg_\w+)\s*\(/gi), match => match[1]!.toLowerCase()));
+    return { path, names };
+  });
+}
+
 export function scanMigrationsDir(
   dbDir: string,
   opts: { after?: number; todayIso?: string; expandContract?: boolean } = {},
 ): MigrationFinding[] {
   const after = opts.after ?? MIGRATION_SAFETY_AFTER;
   const findings: MigrationFinding[] = [];
+  const lists = activationLists(dbDir);
+  const seen = new Set<string>();
   for (const name of readdirSync(dbDir).sort()) {
     const match = NUMBERED.exec(name);
     if (!match) continue;
-    if (Number(match[1]) <= after) continue;
-    const fullPath = join(dbDir, name);
-    findings.push(...checkMigrationSql(join("db", name), readFileSync(fullPath, "utf8"), opts.todayIso, opts.expandContract));
+    const number = Number(match[1]);
+    if (number <= after && !lists.length) continue;
+    const file = join("db", name);
+    const sql = readFileSync(join(dbDir, name), "utf8");
+    if (number > after) {
+      findings.push(...checkMigrationSql(file, sql, opts.todayIso, opts.expandContract, after < 0 || number > SECURITY_DEFINER_REVOKE_AFTER));
+    }
+    if (!lists.length || !/cm_preorg_/i.test(sql)) continue;
+    for (const stmt of splitStatements(separateComments(sql).cleaned + ";")) {
+      const create = CREATE_FUNCTION.exec(stmt.text);
+      if (!create) continue;
+      const lookup = functionName(create);
+      if (!lookup.startsWith("base.cm_preorg_") || seen.has(lookup)) continue;
+      seen.add(lookup);
+      for (const { path, names } of lists) {
+        if (!names.has(lookup)) {
+          findings.push({
+            file, line: stmt.startLine, rule: "preorg-activation-parity",
+            message: `Add ${lookup} to db/${path}.`,
+          });
+        }
+      }
+    }
   }
   return findings;
 }

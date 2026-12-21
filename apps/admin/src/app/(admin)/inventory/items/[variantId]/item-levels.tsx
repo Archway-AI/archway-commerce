@@ -26,7 +26,7 @@ export function ItemLevels({ item, levels }: { item: { inventoryItemId: string; 
           <NoticeBanner notice={flash} />
         </div>
       )}
-      <div className="relative overflow-x-auto [contain:inline-size]">
+      <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
         <table aria-label="Quantities by location" className="w-full border-collapse text-left text-sm">
           <thead>
             <tr className="border-b border-line bg-surface-strong/50 text-xs font-medium text-muted">

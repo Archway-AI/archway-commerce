@@ -10,6 +10,7 @@ import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, OrderListResponse, SubscriptionContractView } from "../../../../lib/engine-types.ts";
 import { awaitsEvidence, canViewFinance, disputeHref, disputeStatus, disputeTypeLabel, evidenceDueText, formatMoneyV2 } from "../../../../lib/finance.ts";
 import { financeRead } from "../../../../lib/finance-reads.ts";
+import { extractConversionSummary } from "../../../../lib/conversion-summary.ts";
 import { clockTime, dayHeading, longDateTime } from "../../../../lib/relative.ts";
 import { addressLines, formatMoney, linkedSubscriptionsForOrder, neighbours } from "../../../../lib/format.ts";
 import type { MetafieldRow as OrderMetafieldView } from "../../../../lib/inv/catalog.ts";
@@ -143,6 +144,7 @@ export default async function OrderDetailPage({
   // The order's attributes (Shopify's note_attributes): the storefront's own, shown to staff only.
   const additionalDetails = splitProperties(order.attributes);
   const hasAdditionalDetails = additionalDetails.visible.length + additionalDetails.internal.length > 0;
+  const conversion = extractConversionSummary(metafields, order.attributes);
   const toShip = remainingLines(lines);
   // An order the engine calls fulfilled has nothing left to ship even when it holds no shipment rows (an imported order).
   const unfulfilled = order.fulfillmentStatus !== "fulfilled" && toShip.length > 0;
@@ -408,6 +410,9 @@ export default async function OrderDetailPage({
                   )}
                   <div className={row}><dt>Shipping</dt><dd className="mr-auto pl-8 text-muted">{shippingMethod ?? ""}</dd><dd>{money(order.totals.shippingMinor)}</dd></div>
                   <div className={row}><dt>Taxes</dt><dd>{money(order.totals.taxMinor)}</dd></div>
+                  {order.totals.tipMinor && BigInt(order.totals.tipMinor) > 0n && (
+                    <div className={row}><dt>Tip</dt><dd>{money(order.totals.tipMinor)}</dd></div>
+                  )}
                   <div className={`${row} font-semibold`}><dt>Total</dt><dd>{money(order.totals.totalMinor)}</dd></div>
                 </dl>
                 <dl className="space-y-1.5 border-t border-line px-3 py-2.5">
@@ -529,9 +534,20 @@ export default async function OrderDetailPage({
                 </div>
               )}
             </div>
-            <div className={sideCard}>
+            <div className={sideCard} data-testid="order-conversion-summary">
               <h2 className={sideTitle}>Conversion summary</h2>
-              <p className="text-xs text-muted">There aren&apos;t any conversion details available for this order</p>
+              {conversion.length > 0 ? (
+                <dl className="space-y-2 text-[13px]">
+                  {conversion.map((item) => (
+                    <div key={item.id} className="min-w-0 wrap-anywhere">
+                      <dt className="text-xs text-muted">{item.label}</dt>
+                      <dd dir="auto" className="text-fg">{item.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : (
+                <p className="text-xs text-muted">There aren&apos;t any conversion details available for this order</p>
+              )}
             </div>
             {!imported && (
               <div className={sideCard}>

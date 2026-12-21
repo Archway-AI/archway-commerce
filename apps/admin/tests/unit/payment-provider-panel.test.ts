@@ -17,8 +17,9 @@ const status: PaymentProviderStatus = {
   livePaymentsAllowed: false,
   landedCostProvider: "zonos",
   fraudProvider: "signifyd",
-  providers: { zonos: ready, signifyd: ready, nofraud: blocked, stripe: missing, braintree: ready, adyen: blocked, nmi: ready, authorizenet: ready },
+  providers: { paypal: ready, zonos: ready, signifyd: ready, nofraud: blocked, stripe: missing, braintree: ready, adyen: blocked, nmi: ready, authorizenet: ready },
   webhooks: {
+    paypal: "https://store.example/webhooks/paypal/org",
     signifyd: "https://store.example/webhooks/fraud/signifyd/org",
     nofraud: "https://store.example/webhooks/fraud/nofraud/org",
     stripe: "https://store.example/webhooks/stripe/org",
@@ -45,11 +46,11 @@ it("shows routing, selectable webhook addresses and tests only usable saved conf
   expect(out).toContain("Not set up");
   for (const url of Object.values(status.webhooks)) expect(out).toContain(url);
   const buttons = out.match(/<button[^>]*>/g) ?? [];
-  expect(buttons).toHaveLength(10);
+  expect(buttons).toHaveLength(11);
   for (const name of ["Stripe", "Adyen", "Anrok", "NoFraud"]) {
     expect(buttons.find(b => b.includes(`Test connection for ${name}`))).toContain("disabled=");
   }
-  for (const name of ["Braintree", "Avalara", "NMI", "Authorize.Net", "Zonos DDP", "Signifyd v3"]) {
+  for (const name of ["Direct PayPal", "Braintree", "Avalara", "NMI", "Authorize.Net", "Zonos DDP", "Signifyd v3"]) {
     const button = buttons.find(b => b.includes(`Test connection for ${name}`));
     expect(button).toBeDefined();
     expect(button).not.toContain("disabled=");
@@ -58,7 +59,7 @@ it("shows routing, selectable webhook addresses and tests only usable saved conf
 
 it("omits missing webhook URLs and identifies Stripe Tax", () => {
   const out = html(createElement(PaymentProviderPanel, {
-    status: { ...status, tax: { ...missing, provider: "stripe_tax" }, webhooks: { signifyd: null, nofraud: null, stripe: null, adyen: null, nmi: null, authorizenet: null, braintree: null } },
+    status: { ...status, tax: { ...missing, provider: "stripe_tax" }, webhooks: { paypal: null, signifyd: null, nofraud: null, stripe: null, adyen: null, nmi: null, authorizenet: null, braintree: null } },
   }));
   expect(out).toContain("Stripe Tax");
   expect(out).not.toContain("Webhook URL");

@@ -125,8 +125,8 @@ function ImportRedirects() {
               <input type="checkbox" checked={issuesOnly} onChange={e => { setIssuesOnly(e.target.checked); setPage(0); }} />
               Show only rows with issues
             </label>
-            <div className="max-h-[45vh] overflow-auto rounded-md border border-line">
-              <table className="w-full table-fixed text-left text-xs">
+            <div className="relative max-h-[45vh] min-w-0 max-w-full overflow-auto rounded-md border border-line [contain:inline-size]">
+              <table className="w-full min-w-md table-fixed text-left text-xs">
                 <thead className="sticky top-0 bg-surface text-muted">
                   <tr><th className="w-12 p-2">Row</th><th className="p-2">Redirect from</th><th className="p-2">Redirect to</th><th className="p-2">Status</th></tr>
                 </thead>

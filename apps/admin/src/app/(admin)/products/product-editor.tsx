@@ -17,9 +17,9 @@ import { Combobox, MultiCombobox } from "../../../components/ui/combobox.tsx";
 import { ConfirmDialog } from "../../../components/ui/dialog.tsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu.tsx";
 import { Input, Label, Textarea } from "../../../components/ui/input.tsx";
-import { ProductMedia } from "./product-media.tsx";
+import { MediaThumb, ProductMedia } from "./product-media.tsx";
 import { ProductActivityDialog } from "./[id]/product-activity-dialog.tsx";
-import { commitProductMedia, mediaPayload, mediaPreviewUrl, uploadAndAttachMedia } from "../../../lib/media-list.ts";
+import { commitProductMedia, mediaKindName, mediaPayload, uploadAndAttachMedia, uploadProblem } from "../../../lib/media-list.ts";
 import { RichTextEditor } from "../../../components/ui/rich-text-editor.tsx";
 import { SimpleSelect } from "../../../components/ui/select.tsx";
 import { Switch } from "../../../components/ui/switch.tsx";
@@ -223,20 +223,19 @@ function VariantBlocks({
               <div className="flex flex-wrap items-center gap-2">
                 {assignableMedia.map((m, idx) => {
                   const selected = row.mediaId === m.id;
-                  const label = m.alt?.trim() || `image ${idx + 1}`;
+                  const label = m.alt?.trim() || `${mediaKindName(m)} ${idx + 1}`;
                   return (
                     <button
                       key={m.id}
                       type="button"
-                      aria-label={`Assign image ${label} to ${row.title}`}
+                      aria-label={`Assign ${mediaKindName(m)} ${label} to ${row.title}`}
                       aria-pressed={selected}
                       onClick={() => onChange({ mediaId: selected ? null : m.id })}
                       className={`relative size-14 cursor-pointer overflow-hidden rounded-[var(--radius-sm)] border bg-surface transition ${
                         selected ? "border-fg ring-2 ring-focus/40" : "border-line hover:border-line-strong"
                       }`}
                     >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={mediaPreviewUrl(m.url)} alt={label} className="size-full object-cover" />
+                      <MediaThumb item={m} alt={label} />
                     </button>
                   );
                 })}
@@ -559,6 +558,8 @@ export function ProductEditor({
         productId: initial?.id,
         api: callAdminApi,
         upload: async (file) => {
+          const problem = uploadProblem(file);
+          if (problem) return { ok: false, error: problem };
           const form = new FormData();
           form.set("file", file);
           form.set("alt", f.title || file.name);
@@ -1251,12 +1252,7 @@ export function ProductEditor({
                                                   className="flex size-7 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-[var(--radius-sm)] border border-line bg-surface text-muted hover:border-line-strong"
                                                 >
                                                   {assigned ? (
-                                                    /* eslint-disable-next-line @next/next/no-img-element */
-                                                    <img
-                                                      src={mediaPreviewUrl(assigned.url)}
-                                                      alt={assigned.alt || r.title}
-                                                      className="size-full object-cover"
-                                                    />
+                                                    <MediaThumb item={assigned} alt={assigned.alt || r.title} />
                                                   ) : (
                                                     <ImageIcon className="size-3.5" aria-hidden />
                                                   )}

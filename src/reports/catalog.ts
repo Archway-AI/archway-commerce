@@ -5,6 +5,8 @@ import { fractionDigits } from "../format.ts";
 import { toCsv } from "../importer/csv.ts";
 import {
   averageOrderValue,
+  customerCohorts,
+  taxLiability,
   inventoryOnHand,
   lowStock,
   ordersOverTime,
@@ -36,6 +38,9 @@ export type ReportDefinition = {
   csvEndpoint: string;
   columns: readonly string[];
 };
+
+const cohortColumns = ["cohort_month", "currency", "customers", "first_order_revenue", "total_revenue", "ltv", "month_offset", "active_customers", "orders", "revenue", "retention_bps"];
+const liabilityColumns = ["country_code", "province_code", "tax_provider", "currency", "taxes_included", "order_count", "taxable_sales", "shipping_tax", "gross_tax", "refunded_tax", "net_tax_liability", "effective_rate_bps"];
 
 export const REPORT_CATALOG: readonly ReportDefinition[] = [
   {
@@ -154,6 +159,32 @@ export const REPORT_CATALOG: readonly ReportDefinition[] = [
     endpoint: "/reports/returning-customer-rate",
     csvEndpoint: "/reports/returning-customer-rate.csv",
     columns: ["date", "customers", "returning_customers", "returning_customer_rate"],
+  },
+  {
+    slug: "customer-cohorts",
+    name: "Customer cohort retention",
+    category: "Customers",
+    description: "Monthly retention and gross order revenue by first purchase month, excluding gift cards.",
+    featured: false,
+    supportsDateRange: true,
+    supportsInterval: false,
+    supportsLocationFilter: false,
+    endpoint: "/reports/customer-cohorts",
+    csvEndpoint: "/reports/customer-cohorts.csv",
+    columns: cohortColumns,
+  },
+  {
+    slug: "tax-liability",
+    name: "Tax liability",
+    category: "Sales",
+    description: "Gross tax, refunds and net liability by ship-to country and state or province.",
+    featured: false,
+    supportsDateRange: true,
+    supportsInterval: false,
+    supportsLocationFilter: false,
+    endpoint: "/reports/tax-liability",
+    csvEndpoint: "/reports/tax-liability.csv",
+    columns: liabilityColumns,
   },
   {
     slug: "sessions",
@@ -296,6 +327,25 @@ export async function exportReportCsv(
         data.rows.map((r) => [r.date, r.customers, r.returning_customers, r.returning_customer_rate ?? ""]),
       );
       return { filename: "returning-customer-rate.csv", csv };
+    }
+    case "customer-cohorts": {
+      const { cohorts, currency } = await customerCohorts(db, orgId, range());
+      const csv = toCsv(cohortColumns, cohorts.flatMap((c) => c.periods.map((p) => [
+        c.cohortMonth, currency, c.customers, money(c.firstOrderRevenueMinor, currency),
+        money(c.totalRevenueMinor, currency), money(c.ltvMinor, currency), p.monthOffset,
+        p.activeCustomers, p.orders, money(p.revenueMinor, currency), p.retentionBps,
+      ])));
+      return { filename: "customer-cohorts.csv", csv };
+    }
+    case "tax-liability": {
+      const { rows } = await taxLiability(db, orgId, range());
+      const csv = toCsv(liabilityColumns, rows.map((r) => [
+        r.countryCode, r.provinceCode, r.taxProvider, r.currency, r.taxesIncluded, r.orderCount,
+        money(r.taxableSalesMinor, r.currency), money(r.shippingTaxMinor, r.currency),
+        money(r.grossTaxMinor, r.currency), money(r.refundedTaxMinor, r.currency),
+        money(r.netTaxLiabilityMinor, r.currency), r.effectiveRateBps,
+      ]));
+      return { filename: "tax-liability.csv", csv };
     }
     case "sessions": {
       const data = await sessionsOverTime(db, orgId, range());

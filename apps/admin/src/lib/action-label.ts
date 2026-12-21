@@ -14,6 +14,7 @@ const KNOWN: Record<string, string> = {
   "cm.key.mint": "Create a key",
   "cm.key.revoke": "Revoke a key",
   "cm.key.scope_grant": "Grant key access",
+  "cm.key.access_set": "Change staff access",
   "cm.staff_preference.set": "Save a preference",
   "cm.staff_preference.delete": "Delete a preference",
   "cm.brand.set": "Update store details",

@@ -1,3 +1,4 @@
+import { withOrg } from "../db/org-scope.ts";
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
 import { eq } from "drizzle-orm";
@@ -54,8 +55,8 @@ export async function setup(t: TestContext) {
   const shop = await seedShop(db);
   const { orgId } = shop;
   const stripe = new ManualStripe();
-  const parent = await registerPaymentAccount(db, orgId, { paymentProvider: "stripe", merchantRef: "acct_Manual", live: false, accepting: true });
-  const child = await registerMerchantAccount(db, orgId, { providerAccountId: parent.id, externalRef: parent.merchantRef, isDefault: true });
+  const parent = await withOrg(orgId, () => registerPaymentAccount(db, orgId, { paymentProvider: "stripe", merchantRef: "acct_Manual", live: false, accepting: true }));
+  const child = await withOrg(orgId, () => registerMerchantAccount(db, orgId, { providerAccountId: parent.id, externalRef: parent.merchantRef, isDefault: true }));
   await db.update(shops).set({ captureMethod: "manual", defaultPaymentProvider: "stripe", defaultPaymentAccountId: parent.id }).where(eq(shops.orgId, orgId));
   const deps = fakeDeps(stripe, { paymentMethodConfiguration: "pmc_Test" });
   const app = testApp(db, deps);

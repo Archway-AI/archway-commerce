@@ -55,6 +55,7 @@ describe("manual order payments", () => {
     assert.equal(event.length, 1);
     assert.equal(typeof event[0].id, "number");
     assert.equal(event[0].totalMinor, "1950");
+    assert.equal(event[0].separate_payment, true);
   });
 
   test("an approval cannot settle a changed amount; a new request collects the edited balance", async () => {

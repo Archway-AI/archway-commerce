@@ -33,6 +33,7 @@ import type { OrderMoney } from "./gids.ts";
 import type { MailingAddress } from "../orders/address.ts";
 import { emptyConnection, paginate, checkInputSize } from "./paging.ts";
 import type { PageArgs } from "./paging.ts";
+import { externalVideoOf, playableSources, stillOf } from "../catalog/media-view.ts";
 import { evalSearch, matchBool, matchDate, matchId, matchTag, matchText, parseSearchQuery } from "./search.ts";
 
 type ShopRow = typeof shops.$inferSelect;
@@ -233,11 +234,15 @@ function imageObject(m: { imageLegacyId?: bigint | null; legacyId?: bigint | nul
   };
 }
 
+/** The picture that stands for a media row, or null. A preview is not a ProductImage, so it has no ids. */
+function stillObject(m: MediaRow, createdAt: Date) {
+  const still = stillOf(m);
+  return still && imageObject(still, createdAt);
+}
+
 export function mediaNode(m: MediaRow, createdAt: Date) {
   const typename = MEDIA_TYPENAME[m.kind];
-  const img = m.kind === "image" ? imageObject(m, createdAt) : m.previewUrl
-    ? { id: null, url: m.previewUrl, originalSrc: m.previewUrl, src: m.previewUrl, altText: m.alt, width: m.previewWidth, height: m.previewHeight, createdAt: iso(createdAt) }
-    : null;
+  const img = stillObject(m, createdAt);
   const base = {
     __typename: typename,
     id: adminGid(typename, m.legacyId),
@@ -254,11 +259,11 @@ export function mediaNode(m: MediaRow, createdAt: Date) {
     case "image":
       return { ...base, image: img, mimeType: m.mimeType ?? "image/jpeg" };
     case "video":
-      return { ...base, sources: [{ url: m.url, mimeType: m.mimeType ?? "video/mp4", format: (m.mimeType ?? "video/mp4").split("/")[1] ?? "mp4", width: m.width ?? 0, height: m.height ?? 0, fileSize: 0 }] };
+      return { ...base, sources: playableSources(m).map((s) => ({ ...s, width: s.width ?? 0, height: s.height ?? 0, fileSize: 0 })) };
     case "external_video":
-      return { ...base, embedUrl: m.url, originUrl: m.url, host: "YOUTUBE" };
+      return { ...base, ...externalVideoOf(m.url) };
     case "model_3d":
-      return { ...base, sources: [{ url: m.url, mimeType: m.mimeType ?? "model/gltf-binary", format: "glb", filesize: 0 }] };
+      return { ...base, sources: playableSources(m).map(({ url, mimeType, format }) => ({ url, mimeType, format, filesize: 0 })) };
   }
 }
 
@@ -459,7 +464,7 @@ export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: Produc
     inventoryItem: () => inventoryItemNode(ctx, v),
     image: async () => {
       const m = await getMediaRow();
-      return m ? imageObject(m, product.createdAt) : null;
+      return m ? stillObject(m, product.createdAt) : null;
     },
     media: async (args: PageArgs) => {
       const m = await getMediaRow();

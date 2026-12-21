@@ -167,6 +167,8 @@ const coreActions = {
   "cm.package.delete": { movesMoney: false },
   // Shipping labels (db/0833). Postage is charged to the merchant's own label provider account (ShipEngine or EasyPost, BYOK), never through
   // Commerce's payment rails: not a money action. Both are idempotent on the label's reference, so a request may run again.
+  "cm.shipping.managed_enable": { movesMoney: false, ownerOnly: true },
+  "cm.shipping.managed_disable": { movesMoney: false, ownerOnly: true, resumable: true },
   "cm.shipping_label.buy": { movesMoney: false, resumable: true, safe: ["rateId", "shipmentId", "carrierCode", "serviceCode"] },
   "cm.shipping_label.void": { movesMoney: false, resumable: true },
   "cm.shipping_rate.create": { movesMoney: false },
@@ -275,11 +277,15 @@ const coreActions = {
   "cm.email.send_test": { movesMoney: false },
   "cm.finance.dispute_evidence.submit": { movesMoney: false, resumable: true },
   "cm.media.test_connection": { movesMoney: false },
+  "cm.payments.paypal_connect.complete": { movesMoney: false, ownerOnly: true, oneTime: true },
   "cm.payments.stripe_connect.complete": { movesMoney: false, oneTime: true },
+  "cm.payments.paypal_connect.disconnect": { movesMoney: false, ownerOnly: true, resumable: true },
   "cm.payments.stripe_connect.disconnect": { movesMoney: false, resumable: true },
+  "cm.payments.paypal_connect.start": { movesMoney: false, ownerOnly: true, oneTime: true },
   "cm.payments.stripe_connect.start": { movesMoney: false, oneTime: true },
   "cm.payments.create_routing_rule": { movesMoney: false },
   "cm.payments.retire_routing_rule": { movesMoney: false },
+  "cm.payments.paypal_connect.verify": { movesMoney: false, ownerOnly: true, resumable: true },
   "cm.payments.stripe_connect.verify": { movesMoney: false, resumable: true },
   "cm.payments.test_connection": { movesMoney: false },
   "cm.webhook.retry_delivery": { movesMoney: false },
@@ -310,6 +316,9 @@ const coreActions = {
   // Which app owns a contract (db/0807): an owner's choice, which lets that app change the contract and no other. Nothing is billed.
   "cm.subscription.assign_app": { movesMoney: false },
   // Shopify importer (lane I). Importing an order records history: no payment is taken or refunded, no stock moves, no mail is sent.
+  "cm.customer_segment.create": { movesMoney: false },
+  "cm.customer_segment.update": { movesMoney: false },
+  "cm.customer_segment.delete": { movesMoney: false },
   "cm.customer.create": { movesMoney: false },
   "cm.customer.update": { movesMoney: false },
   // Customer depth: the address book. Staff keep a customer's addresses; no money moves.
@@ -373,10 +382,16 @@ const coreActions = {
   "cm.session.console_exchange": { movesMoney: false, showsOnce: "owner" },
   "cm.key.mint": { movesMoney: false, showsOnce: "owner" },
   "cm.key.revoke": { movesMoney: false },
+  // A staff key's permission mode and resource scopes (db/0868): no money moves, an owner asks.
+  "cm.key.access_set": { movesMoney: false },
   "cm.staff_preference.set": { movesMoney: false },
   "cm.staff_preference.delete": { movesMoney: false },
   // Admin polish: bulk tags/status, product option-and-variant sync, shop settings (timezone).
   "cm.tags.bulk_update": { movesMoney: false },
+  "cm.product.bulk_edit": {
+    movesMoney: false, measureUnit: "percent", measured: PRICE_CHANGE_UNIT,
+    measure: (params: Params) => params.maxPriceChangePercent === "infinity" ? Infinity : num(params.maxPriceChangePercent),
+  },
   "cm.product.bulk_status": { movesMoney: false },
   "cm.order.bulk_status": { movesMoney: false },
   "cm.product_options.set": { movesMoney: false, measure: priceChangePercent, measureUnit: "percent", measured: PRICE_CHANGE_UNIT },

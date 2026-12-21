@@ -58,7 +58,7 @@ export async function invoicesOf(db: Db, orgId: string, refs: string[], pii: boo
           };
         }),
         subtotalMinor: String(prices.subtotalMinor), discountMinor: String(prices.discountMinor), shippingMinor: String(prices.shippingMinor),
-        taxMinor: String(order.taxMinor), taxesIncluded: shownTaxesIncluded(order), taxProvider: pii ? order.taxProvider : null,
+        tipMinor: String(order.tipMinor), taxMinor: String(order.taxMinor), taxesIncluded: shownTaxesIncluded(order), taxProvider: pii ? order.taxProvider : null,
         landedCost: order.landedCostMode === "ddp" ? {
           dutyMinor: String(order.dutyMinor), importTaxMinor: String(order.importTaxMinor), customsFeeMinor: String(order.customsFeeMinor),
         } : null,
@@ -83,6 +83,7 @@ function display(i: Invoice) {
     [tax, money(i.taxMinor)],
     ...(i.landedCost ? [["Duties", money(i.landedCost.dutyMinor)], ["Import tax", money(i.landedCost.importTaxMinor)],
       ["Customs fee", money(i.landedCost.customsFeeMinor)]] : []),
+    ...(BigInt(i.tipMinor) > 0n ? [["Tip", money(i.tipMinor)]] : []),
     ...(i.adjustmentsMinor !== "0" ? [["Edits and exchanges", money(i.adjustmentsMinor)]] : []),
     ["Total", money(i.totalMinor)], ["Authorized", money(i.authorizedMinor)], ["Captured", money(i.capturedMinor)],
     ["Refunded", money(i.refundedMinor)], ["Net paid", money(i.netPaidMinor)],
@@ -135,7 +136,7 @@ export function invoiceHtml(invoices: Invoice[]): string {
     return html`<article>
       <header><div>${i.shop.logoUrl && html`<img src="${i.shop.logoUrl}" alt="">`}${block(d.seller)}</div>
       <div><h1>Invoice / Receipt</h1><strong>${i.invoiceNumber}</strong>${block(d.info)}</div></header>
-      <section><div><h2>Bill to</h2>${block(d.bill)}</div><div><h2>Ship to</h2>${block(d.ship)}</div></section>
+      ${d.bill.length || d.ship.length ? html`<section><div><h2>Bill to</h2>${block(d.bill)}</div><div><h2>Ship to</h2>${block(d.ship)}</div></section>` : ""}
       <table><thead><tr>${d.columns.map((c) => html`<th>${c}</th>`)}</tr></thead>
       <tbody>${d.items.map((row) => html`<tr>${row.map((cell) => html`<td>${cell}</td>`)}</tr>`)}</tbody></table>
       <table class="amounts">${d.totals.map(([label, value]) => html`<tr class="${label === "Total" || label === "Net paid" ? "strong" : ""}"><td>${label}</td><td>${value}</td></tr>`)}</table>

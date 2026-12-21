@@ -358,7 +358,7 @@ export function MergeClient({ initialOneId }: { initialOneId?: string | undefine
             description="Where the two customers differ, pick the value for the merged customer."
             className={refreshing ? "opacity-70" : ""}
           >
-            <div className="relative overflow-x-auto">
+            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
               <table className="w-full min-w-[34rem] text-left text-sm">
                 <thead>
                   <tr className="border-b border-line text-xs text-muted">

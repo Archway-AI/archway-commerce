@@ -11,6 +11,7 @@ import { multiplyMinor, numberAsMinor, subtractMinor, sumMinor } from "../money/
 import type { MailingAddress } from "../orders/address.ts";
 import type { DeliveryAddress } from "../db/schema.ts";
 import { visibleLineAttributes } from "../line-attributes.ts";
+import { hasStill, stillUrl } from "../catalog/media-view.ts";
 import type { Created } from "./start.ts";
 
 /** Shopify's MoneyV2: the amount in major units, and its currency. */
@@ -73,16 +74,16 @@ export const CATALOG_CTES = sql`
   items as (
     select v.id, v.legacy_id::text as variant, p.id as "productId", p.legacy_id::text as product,
       p.handle, p.product_type as "productType", p.vendor,
-      case when m.id is not null then json_build_object('url', m.url, 'alt', m.alt) end as image
+      case when m.id is not null then json_build_object('url', ${stillUrl(sql`m`)}, 'alt', m.alt) end as image
     from base.cm__variants v
     join base.cm__products p on p.org_id = v.org_id and p.id = v.product_id
-    left join base.cm__media m on m.org_id = v.org_id and m.id = v.media_id and m.kind = 'image'
+    left join base.cm__media m on m.org_id = v.org_id and m.id = v.media_id and ${hasStill(sql`m`)}
     where v.org_id = $1 and v.id = any($2::uuid[])
   ), images as (
-    select distinct on (product_id) product_id as "productId", url, alt from base.cm__media
-    where org_id = $1 and kind = 'image'
-      and product_id = any($3::uuid[] || array(select "productId" from items where image is null))
-    order by product_id, position, legacy_id
+    select distinct on (m.product_id) m.product_id as "productId", ${stillUrl(sql`m`)} as url, m.alt from base.cm__media m
+    where m.org_id = $1 and ${hasStill(sql`m`)}
+      and m.product_id = any($3::uuid[] || array(select "productId" from items where image is null))
+    order by m.product_id, (m.kind = 'image') desc, m.position, m.legacy_id
   )`;
 const lineCatalog = prepared<[orgId: string, variants: string[], products: string[]], Catalog>("checkout_catalog", sql`
   with ${CATALOG_CTES}

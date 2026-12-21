@@ -36,6 +36,7 @@ export type UrlPolicy = { prefixes: readonly string[] };
 const URL_VARIABLES = new Set([
   "order_status_url", "confirmation_url", "fulfillment.tracking_url", "checkout.abandoned_checkout_url", "checkout.url", "draft_order.invoice_url",
   "customer.account_url", "customer.account_activation_url", "customer.reset_password_url", "shop.url",
+  "invoice.url", "payment_method.url", "return_label.url", "email_change.confirmation_url", "marketing_confirmation.url",
 ]);
 const URL_ROOTS = new Set([...URL_VARIABLES].map((v) => v.split(".")[0]));
 

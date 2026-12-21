@@ -24,7 +24,7 @@ export function SaveBar({
   action: string;
   /** Optional clarification of which sections this Save/Discard bar applies to. */
   note?: string | undefined;
-  gutter?: "page" | "settings";
+  gutter?: "page" | "settings" | "inset";
 }) {
   useEffect(() => {
     if (!dirty) return;
@@ -51,7 +51,7 @@ export function SaveBar({
   }, [dirty]);
 
   if (!dirty) return null;
-  const spacing = gutter === "settings" ? "-mx-3 px-3 md:-mx-5 md:px-5" : "-mx-4 px-4 sm:-mx-6 sm:px-6";
+  const spacing = gutter === "inset" ? "rounded-[var(--radius-sm)] px-3" : gutter === "settings" ? "-mx-3 px-3 md:-mx-5 md:px-5" : "-mx-4 px-4 sm:-mx-6 sm:px-6";
   return (
     <div role="region" aria-label="Unsaved changes" data-testid="save-bar"
       className={`sticky top-0 z-30 mb-4 flex flex-wrap items-center justify-between gap-3 bg-primary py-2 text-on-primary ${spacing}`}>

@@ -39,13 +39,13 @@ test("the client keeps the cart capability out of URLs and sends the selected ad
 
 test("a PDP quote and session share the variant, quantity, discount and market", async t => {
   const item = { variantId: "v1", quantity: 2 };
-  const order = { ...item, discountCode: "SAVE", marketHandle: "us" };
+  const order = { ...item, discountCode: "SAVE", tip: { bps: 1000 }, marketHandle: "us" };
   const calls: Request[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     calls.push(new Request(url, init));
     return Response.json({});
   });
-  const client = createExpressClient({ origin, item, discountCode: "SAVE", marketHandle: "us" });
+  const client = createExpressClient({ origin, item, discountCode: "SAVE", tip: { bps: 1000 }, marketHandle: "us" });
   await client.loadConfig();
   await client.quote(shippingAddress);
   await client.startSession();

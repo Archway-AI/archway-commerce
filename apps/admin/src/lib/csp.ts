@@ -7,6 +7,8 @@ export function buildEnforcedCsp({ nonce, dev }: { nonce: string; dev: boolean }
     "frame-ancestors 'none'",
     "form-action 'self'",
     "img-src 'self' data: https:",
+    // Uploaded product videos, from this origin or the shop's https media storage.
+    "media-src 'self' https:",
     "style-src 'self' 'unsafe-inline'",
     // Next reads the first directive starting with script-src to find the nonce.
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${dev ? " 'unsafe-eval'" : ""}`,

@@ -7,13 +7,18 @@
 //
 // The lifecycle is Base's (base-v1-plan.md, "3a. Commerce asks"): preview, submit, decide, execute, report. Cart, checkout and webhooks stay off this port.
 import type { ActionName } from "./actions.ts";
+import type { Scope } from "./keys.ts";
 
 export type Level = 0 | 1 | 2 | 3;
 export type Role = "owner" | "staff" | "agent";
 
 /** Who is asking. An agent acts for one named person (`onBehalfOf`). `id` is the key row's id and `principalId` the person it stands for (many keys, one person); the shared admin token is the owner `admin-token`. */
 /** `requireApproval`: the caller asked (X-Archway-Approval: required) for a person to approve even what policy lets it do. It only ever adds a step. */
-export type Actor = { kind: "person" | "agent"; id: string; display: string; role: Role; orgId: string; onBehalfOf?: string; requireApproval?: true; principalId?: string; app?: AppActor };
+/** `staffScopes`: set only for a staff person's key in `scoped` mode (db/0868): it reaches only these resources (staff-scopes.ts). Absent: what its role opens. */
+export type Actor = {
+  kind: "person" | "agent"; id: string; display: string; role: Role; orgId: string; onBehalfOf?: string; requireApproval?: true; principalId?: string; app?: AppActor;
+  staffScopes?: readonly Scope[];
+};
 
 /**
  * An app calling with its access token is an agent: `id` is the installation, `onBehalfOf` the person it acts for (the person who signed in for an

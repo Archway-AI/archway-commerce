@@ -186,7 +186,7 @@ export default async function MarketingPage({
           {channels.length === 0 ? (
             <p className="mt-4 text-sm text-muted">No channel sales recorded in this date range.</p>
           ) : (
-            <div className="mt-3 overflow-x-auto">
+            <div className="relative mt-3 min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
               <table className="w-full border-collapse text-left text-xs">
                 <thead>
                   <tr className="border-b border-line text-muted">
@@ -200,7 +200,7 @@ export default async function MarketingPage({
                     <tr key={row.channel}>
                       <td className="py-2 pr-3 font-medium text-fg">{row.channel}</td>
                       <td className="py-2 px-2 text-right tabular-nums text-muted">{row.orders}</td>
-                      <td className="py-2 pl-2 text-right tabular-nums text-fg">{formatMoney(row.net_sales, currency)}</td>
+                      <td className="whitespace-nowrap py-2 pl-2 text-right tabular-nums text-fg">{formatMoney(row.net_sales, currency)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -240,7 +240,7 @@ export default async function MarketingPage({
               </Link>
             </div>
           ) : (
-            <div className="mt-3 overflow-x-auto">
+            <div className="relative mt-3 min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
               <table className="w-full border-collapse text-left text-xs">
                 <thead>
                   <tr className="border-b border-line text-muted">
@@ -272,7 +272,7 @@ export default async function MarketingPage({
                         />
                       </td>
                       <td className="py-2 px-2 text-right tabular-nums text-muted">{row.orders}</td>
-                      <td className="py-2 pl-2 text-right tabular-nums text-fg">
+                      <td className="whitespace-nowrap py-2 pl-2 text-right tabular-nums text-fg">
                         {formatMoney(row.netSalesMinor, currency)}
                       </td>
                     </tr>

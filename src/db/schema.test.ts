@@ -180,7 +180,30 @@ describe("Drizzle models match the migrated catalog", () => {
     const functions = await readFunctionDefinitions(fresh);
     for (const file of files) {
       // The same way the runner applies the file: a `-- migrate: no-transaction` file (0510, 0701, 0702, 0715) a statement at a time, outside a transaction.
+      // 0851 checks the exact five-provider definition. Rebuild that historical domain
+      // on the fully migrated fixture, then restore the 0865 definition before comparing the dump.
+      if (file === "0851_payment_gateways_wave2_domain.sql") {
+        await fresh.query("alter table base.cm__payment_accounts drop constraint cm_payment_account_provider_domain");
+      }
+      // 0854 verifies the exact pre-tip equations. Rebuild them before replaying the tipping migration.
+      if (file === "0854_landed_cost_constraints.sql") {
+        await fresh.query("alter table base.cm__checkouts drop constraint cm_checkout_total_check");
+        await fresh.query("alter table base.cm__orders drop constraint cm_order_total_check");
+      }
       await assert.doesNotReject(runMigrationFile(fresh, readFileSync(new URL(file, MIGRATIONS), "utf8")), file);
+      if (file === "0854_landed_cost_constraints.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0866_checkout_tipping.sql", MIGRATIONS), "utf8"));
+      }
+      if (file === "0851_payment_gateways_wave2_domain.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0865_paypal_complete_payments.sql", MIGRATIONS), "utf8"));
+      }
+      if (file === "0809_outbox_claim_indexes.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0867_outbox_email_claim_indexes_v2.sql", MIGRATIONS), "utf8"));
+      }
+      // 0716 puts back the two-scope check that 0868 replaces with the per-resource staff scopes.
+      if (file === "0716_finance.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0868_staff_resource_scopes.sql", MIGRATIONS), "utf8"));
+      }
       if (file === "0723_order_money_ledger.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0863_manual_payment_capture.sql", MIGRATIONS), "utf8"));
       }
@@ -230,7 +253,40 @@ describe("Drizzle models match the migrated catalog", () => {
     }
   });
 
-  test("a sixth provider needs only the account domain widened to use every payment route", async () => {
+  test("Wave 5 validates the provider, authentication and tip checks", async () => {
+    const names = ["cm_payment_account_provider_domain", "cm__payment_accounts_auth_mode_ck",
+      "cm__checkouts_tip_minor_ck", "cm__orders_tip_minor_ck"];
+    const { rows } = await fresh.query(`select conname from pg_constraint where connamespace = 'base'::regnamespace
+      and contype = 'c' and convalidated and conname = any($1::text[])`, [names]);
+    assert.deepEqual(rows.map(row => row.conname).sort(), names.sort());
+  });
+
+  test("0869 generates segment identities and rejects invalid or duplicate names per shop", async () => {
+    const org = randomUUID();
+    await fresh.query("begin");
+    try {
+      await fresh.query("insert into base.orgs (id, name) values ($1, 'Test')", [org]);
+      await fresh.query(`insert into base.cm__shops (org_id, name, currency, country, storefront_token_sha256)
+        values ($1, 'Test', 'CAD', 'CA', 'abc')`, [org]);
+      const insert = (name: string) => fresh.query(`insert into base.cm__customer_segments (org_id, name, query_ast)
+        values ($1, $2, '{"combinator":"all","predicates":[{"field":"tag","op":"has","value":"vip"}]}')
+        returning uuid_extract_version(id) as kind, legacy_id, version, created_at = updated_at as same_time`, [org, name]);
+      const { rows: [row] } = await insert("VIP");
+      assert.equal(row.kind, 7);
+      assert.ok(BigInt(row.legacy_id) > 0n);
+      assert.equal(row.version, 1);
+      assert.equal(row.same_time, true);
+      for (const name of ["vip", "  ", "x".repeat(121)]) {
+        await fresh.query("savepoint invalid");
+        await assert.rejects(insert(name), { code: name === "vip" ? "23505" : "23514" });
+        await fresh.query("rollback to savepoint invalid; release savepoint invalid");
+      }
+    } finally {
+      await fresh.query("rollback");
+    }
+  });
+
+  test("PayPal can use every payment route with a complete account identity", async () => {
     const org = randomUUID();
     const account = randomUUID();
     const merchant = randomUUID();
@@ -241,12 +297,10 @@ describe("Drizzle models match the migrated catalog", () => {
     const contract = randomUUID();
     const cycle = randomUUID();
     const returnId = randomUUID();
-    const addAccount = () => fresh.query(`insert into base.cm__payment_accounts (org_id, id, payment_provider, merchant_ref, live)
-      values ($1, $2, 'sixth', 'test', false)`, [org, account]);
     const routed = async (table: string, columns: string, values: string, ...ids: string[]) => {
       const provider = table === "payment_transactions" || table === "provider_events" ? "provider" : "payment_provider";
       const insert = `insert into base.cm__${table} (org_id, ${provider}, provider_account_id, merchant_account_id, ${columns})
-        values ($1, 'sixth', $2, $3, ${values})`;
+        values ($1, 'paypal', $2, $3, ${values})`;
       if (table !== "provider_events") {
         await fresh.query("savepoint unrouted");
         const violation = table === "payment_transactions"
@@ -263,16 +317,20 @@ describe("Drizzle models match the migrated catalog", () => {
       await fresh.query("insert into base.orgs (id, name) values ($1, 'Test')", [org]);
       await fresh.query(`insert into base.cm__shops (org_id, name, currency, country, storefront_token_sha256)
         values ($1, 'Test', 'CAD', 'CA', 'abc')`, [org]);
-      await fresh.query("savepoint narrow");
-      await assert.rejects(addAccount(), { code: "23514", constraint: "cm_payment_account_provider_domain" });
-      await fresh.query("rollback to savepoint narrow");
-      await fresh.query(`alter table base.cm__payment_accounts drop constraint cm_payment_account_provider_domain,
-        add constraint cm_payment_account_provider_domain check (payment_provider in ('stripe', 'braintree', 'adyen', 'nmi', 'authorizenet', 'sixth'))`);
-      await addAccount();
+      const accountRow = (provider: string, mode: string, id = randomUUID()) => fresh.query(`insert into base.cm__payment_accounts
+        (org_id, id, payment_provider, merchant_ref, live, auth_mode) values ($1, $2, $3, 'test', false, $4)`, [org, id, provider, mode]);
+      for (const [provider, mode] of [["unknown", "byok"], ["paypal", "connect_standard"], ["stripe", "oauth_partner"],
+        ["adyen", "oauth_partner"], ["paypal", "unknown"]]) {
+        await fresh.query("savepoint invalid_account");
+        await assert.rejects(accountRow(provider, mode), { code: "23514", constraint: provider === "unknown"
+          ? "cm_payment_account_provider_domain" : "cm__payment_accounts_auth_mode_ck" });
+        await fresh.query("rollback to savepoint invalid_account; release savepoint invalid_account");
+      }
+      await accountRow("paypal", "oauth_partner", account);
       await fresh.query(`insert into base.cm__payment_merchant_accounts (org_id, payment_provider, provider_account_id, id, external_ref)
-        values ($1, 'sixth', $2, $3, 'test')`, [org, account, merchant]);
-      await fresh.query(`update base.cm__shops set default_payment_provider = 'sixth', default_payment_account_id = $2,
-        wallet_payment_provider = 'sixth', wallet_payment_account_id = $2 where org_id = $1`, [org, account]);
+        values ($1, 'paypal', $2, $3, 'test')`, [org, account, merchant]);
+      await fresh.query(`update base.cm__shops set default_payment_provider = 'paypal', default_payment_account_id = $2,
+        wallet_payment_provider = 'paypal', wallet_payment_account_id = $2 where org_id = $1`, [org, account]);
       await fresh.query(`insert into base.cm__carts (org_id, id, token, key_sha256, currency)
         values ($1, $2, 'cart', 'abc', 'CAD')`, [org, cart]);
       await routed("checkouts", "id, cart_id, cart_version, currency, subtotal_minor, lines, expires_at",
@@ -280,6 +338,14 @@ describe("Drizzle models match the migrated catalog", () => {
       await routed("draft_orders", "id, legacy_id, number, currency", "gen_random_uuid(), 1, 1, 'CAD'");
       await routed("orders", `id, legacy_id, number, currency, subtotal_minor, total_minor, financial_status, placed_at,
         provider_payment_id, provider_amount_total_minor`, "$4, 1, 1, 'CAD', 100, 100, 'paid', now(), 'sale', 100", order);
+      for (const [table, id] of [["cm__checkouts", checkout], ["cm__orders", order]]) {
+        const tip = (amount: number) => fresh.query(`update base.${table} set tip_minor = $2, total_minor = 100 + $2::bigint where id = $1 returning tip_minor`, [id, amount]);
+        assert.deepEqual((await fresh.query(`select tip_minor from base.${table} where id = $1`, [id])).rows, [{ tip_minor: "0" }]);
+        await fresh.query("savepoint negative_tip");
+        await assert.rejects(tip(-1), { code: "23514", constraint: `${table}_tip_minor_ck` });
+        await fresh.query("rollback to savepoint negative_tip; release savepoint negative_tip");
+        assert.deepEqual((await tip(100)).rows, [{ tip_minor: "100" }]);
+      }
       await routed("payment_transactions", `id, order_id, kind, status, amount_minor, currency, provider_event_id,
         provider_object_id, provider_payment_id`, "gen_random_uuid(), $4, 'sale', 'succeeded', 100, 'CAD', 'evt', 'sale', 'sale'", order);
       await routed("payment_attempts", "id, checkout_id, event_id, provider_payment_id, status, amount_minor, currency, attempted_at",

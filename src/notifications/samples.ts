@@ -187,6 +187,39 @@ export function sampleContextFor(handle: NotificationHandle, shopInfo: SampleSho
     instructions: "Bring your order confirmation email and photo ID.",
   };
 
+  // Order edit, balance, payment and account samples for the templates added with notifications parity.
+  const orderEdit = {
+    additions: [{ title: "Wool Beanie / Charcoal", quantity: 1 }],
+    removals: [{ title: "Linen Tote Bag", quantity: 1 }],
+    price_difference: -500,
+    price_difference_abs: 500,
+  };
+
+  const invoice = { url: `${shopUrl}/orders/pay/sample-1001`, due_date: "2026-12-20", overdue: false };
+
+  const transaction = { amount: 20523, gateway_display_name: "Visa ending in 4242", created_at: "2026-12-06T14:25:00Z" };
+
+  const paymentMethod = { brand: "Visa", last_digits: "4242", expiry: "08/2027", url: `${shopUrl}/account/payment-methods/sample-token` };
+
+  const issuedStoreCredit = { amount: 2500, balance: 4000, expires_at: "2027-06-30" };
+
+  const giftCardPurchase = {
+    initial_value: 5000,
+    last_characters: "ABCD",
+    send_on: "2026-12-24",
+    recipient: { name: "Jordan Lee", email: "jordan.lee@example.com" },
+  };
+
+  const returnLabel = { url: `${shopUrl}/returns/labels/sample-1001-r1`, tracking_company: "Canada Post", tracking_number: "7023 4567 8901 2345" };
+
+  const dispute = { id: "dp_sample_1001", kind: "chargeback", amount: "205.23", currency, reason: "fraudulent", evidence_due_by: "2026-12-27" };
+
+  const fulfillmentRequest = {
+    service_name: "Northside Fulfillment",
+    message: "Please use the gift wrap for this order.",
+    line_items: lineItems.map((l) => ({ title: l.title, variant_title: l.variant_title, sku: l.sku, quantity: l.quantity })),
+  };
+
   const inventoryLevel = {
     product_title: "Canvas Chore Jacket",
     variant_title: "Medium / Olive",
@@ -200,7 +233,7 @@ export function sampleContextFor(handle: NotificationHandle, shopInfo: SampleSho
     shop,
     order,
     currency,
-    name: handle === "draft_order_invoice" ? draftOrder.name : order.name,
+    name: handle === "draft_order_invoice" || handle === "staff_new_draft_order" ? draftOrder.name : order.name,
     order_number: order.order_number,
     email: order.email,
     financial_status: order.financial_status,
@@ -226,13 +259,34 @@ export function sampleContextFor(handle: NotificationHandle, shopInfo: SampleSho
     fulfillments: [fulfillment],
     refund,
     refunds: [refund],
-    gift_card: giftCard,
+    gift_card: handle === "gift_card_receipt" ? giftCardPurchase : giftCard,
     checkout,
     draft_order: draftOrder,
     return: returnObj,
     exchange,
     location,
     inventory_level: inventoryLevel,
+    // Top-level aliases every delivered mail gets (deliver-hook.ts): shop_name beside shop.name, order_name beside name.
+    shop_name: shopName,
+    order_name: handle === "draft_order_invoice" || handle === "staff_new_draft_order" ? draftOrder.name : order.name,
+    "has_high_risks?": false,
+    order_edit: orderEdit,
+    outstanding_amount: handle === "order_payment_receipt" ? 0 : 5000,
+    invoice,
+    transaction,
+    payment_method: paymentMethod,
+    issued_store_credit: issuedStoreCredit,
+    return_label: returnLabel,
+    dispute,
+    fulfillment_request: fulfillmentRequest,
+    invite: { custom_message: "" },
+    email_change: { new_email: "alex.r@example.com", confirmation_url: `${shopUrl}/account/email/confirm/sample-token` },
+    marketing_confirmation: { url: `${shopUrl}/account/subscribe/confirm/sample-token` },
+    message: {
+      subject: "",
+      body: "Your custom engraving is finished and looks great. We will ship it with the rest of your order tomorrow.",
+      sender_name: "Sam",
+    },
     // The default look; a preview or test email of a themed shop replaces it with the shop's own (service.ts).
     brand: emailBrand(DEFAULT_THEME),
     // The default wording (no structured copy); a preview or test email replaces it with the shop's own and the draft's (service.ts).

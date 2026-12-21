@@ -108,18 +108,18 @@ with tender as (
   group by x.org_id, x.return_id
 )
 select 'checkout_total_adds_up' as invariant, 'checkout ' || c.id as ref,
-  format('total %s <> subtotal %s - discount %s + shipping %s + tax %s + duty %s + import tax %s + customs fee %s', c.total_minor, c.subtotal_minor, c.discount_minor,
-    coalesce(c.shipping_minor, 0), coalesce(c.tax_minor, 0), c.duty_minor, c.import_tax_minor, c.customs_fee_minor) as detail
+  format('total %s <> subtotal %s - discount %s + shipping %s + tax %s + duty %s + import tax %s + customs fee %s + tip %s', c.total_minor, c.subtotal_minor, c.discount_minor,
+    coalesce(c.shipping_minor, 0), coalesce(c.tax_minor, 0), c.duty_minor, c.import_tax_minor, c.customs_fee_minor, c.tip_minor) as detail
 from base.cm__checkouts c
 where c.total_minor is not null and c.total_minor <> c.subtotal_minor - c.discount_minor + coalesce(c.shipping_minor, 0) + coalesce(c.tax_minor, 0)
-  + c.duty_minor + c.import_tax_minor + c.customs_fee_minor
+  + c.duty_minor + c.import_tax_minor + c.customs_fee_minor + c.tip_minor
 
 union all
 select 'order_total_adds_up' as invariant, '#' || o.number as ref,
-  format('total %s <> subtotal %s - discount %s + shipping %s + tax %s + duty %s + import tax %s + customs fee %s', o.total_minor, o.subtotal_minor, o.discount_minor,
-    o.shipping_minor, o.tax_minor, o.duty_minor, o.import_tax_minor, o.customs_fee_minor) as detail
+  format('total %s <> subtotal %s - discount %s + shipping %s + tax %s + duty %s + import tax %s + customs fee %s + tip %s', o.total_minor, o.subtotal_minor, o.discount_minor,
+    o.shipping_minor, o.tax_minor, o.duty_minor, o.import_tax_minor, o.customs_fee_minor, o.tip_minor) as detail
 from base.cm__orders o
-where o.total_minor <> o.subtotal_minor - o.discount_minor + o.shipping_minor + o.tax_minor + o.duty_minor + o.import_tax_minor + o.customs_fee_minor
+where o.total_minor <> o.subtotal_minor - o.discount_minor + o.shipping_minor + o.tax_minor + o.duty_minor + o.import_tax_minor + o.customs_fee_minor + o.tip_minor
 
 union all
 select 'order_taxes_included_from_checkout', '#' || o.number,

@@ -127,7 +127,37 @@ export type CustomerAccountClientsResponse = {
 };
 
 // Read-only settings responses (src/shop/payments-admin.ts, domains-admin.ts, src/collect/pixels-admin.ts).
+export type PayPalConnectSummary = {
+  authMode: "byok" | "oauth_partner" | null;
+  testEnabled: boolean;
+  liveEnabled: boolean;
+  live: boolean;
+  usable: boolean;
+  disconnected: boolean;
+  banner: string | null;
+  chargesEnabled: boolean;
+  detailsSubmitted: boolean;
+  capabilitiesSyncedAt: string | null;
+  lastDisconnectedAt: string | null;
+};
+
+/** GET /shipping/managed (src/fulfillment/managed-shipping.ts). `mode` is the one a new account would open in; the account keeps its own. */
+export type ManagedShippingView = {
+  available: boolean;
+  mode: "test" | "live";
+  account: {
+    mode: "test" | "live";
+    billingMode: "merchant_wallet" | "platform_consolidated";
+    status: "active" | "suspended" | "disconnected";
+    createdAt: string;
+    disconnectedAt: string | null;
+  } | null;
+  rates: boolean;
+  tracking: boolean;
+};
+
 export type PaymentsView = {
+  paypalConnect?: PayPalConnectSummary;
   connect?: import("./engine-types.ts").StripeConnectSummary;
   provider: { name: string; connected: boolean; mode: "test" | "live" | null; livePaymentsAllowed: boolean; usable: boolean };
   methods: { id: string; name: string; enabled: boolean; detail: string }[];

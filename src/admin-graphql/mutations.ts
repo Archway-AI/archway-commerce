@@ -226,6 +226,11 @@ function mapProductBody(input: Record<string, unknown>): { body: Record<string, 
   return { body };
 }
 
+/** CreateMediaInput as cm.product_media.set takes it. An image is the default kind, so it is sent without one. */
+const mediaBody = (m: { originalSource: string; alt?: string | null; mediaContentType: string }) => ({
+  originalSource: m.originalSource, ...(m.alt != null ? { alt: m.alt } : {}), ...(m.mediaContentType === "IMAGE" ? {} : { kind: m.mediaContentType.toLowerCase() }),
+});
+
 function mergeTags(current: readonly string[], incoming: readonly string[], mode: "add" | "remove"): string[] {
   const cleaned = incoming.map((t) => t.trim()).filter(Boolean);
   if (mode === "remove") {
@@ -272,7 +277,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     if (args.media?.length) {
       const mRes = await runGoverned(ctx, "cm.product_media.set", {
         id: created.id,
-        body: { media: args.media.map((m) => ({ originalSource: m.originalSource, ...(m.alt != null ? { alt: m.alt } : {}) })) },
+        body: { media: args.media.map(mediaBody) },
       }, { field: ["media"], keySuffix: "media" });
       if (!mRes.ok) errors.push(...mRes.userErrors);
     }
@@ -331,7 +336,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     if (args.media?.length) {
       const mRes = await runGoverned(ctx, "cm.product_media.set", {
         id: current.id,
-        body: { media: args.media.map((m) => ({ originalSource: m.originalSource, ...(m.alt != null ? { alt: m.alt } : {}) })) },
+        body: { media: args.media.map(mediaBody) },
       }, { field: ["media"], keySuffix: "media" });
       if (!mRes.ok) errors.push(...mRes.userErrors);
     }

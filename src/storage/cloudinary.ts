@@ -2,7 +2,7 @@
 // injectable fetch, so contract tests run offline against a fake.
 import { createHash } from "node:crypto";
 import { WriteError } from "../admin/input.ts";
-import { isSafeStoredPath, prepareMediaUpload } from "./port.ts";
+import { isSafeStoredPath, mediaKindOf, mimeForExtension, prepareMediaUpload } from "./port.ts";
 import type { MediaStoragePort, PutMediaInput, StoredMedia } from "./port.ts";
 
 export type CloudinaryStorageOptions = {
@@ -34,15 +34,17 @@ export function cloudinaryStorage(opts: CloudinaryStorageOptions): MediaStorageP
   const folder = opts.folder?.trim().replace(/^\/+|\/+$/g, "");
   const doFetch = opts.fetchImpl ?? fetch;
   const now = opts.now ?? (() => new Date());
-  const publicIdFor = (key: string) => `${folder ? `${folder}/` : ""}${key.replace(/\.[^./]+$/, "")}`;
+  // A model is stored as a raw file: its bytes stay as uploaded, and a raw asset's public id keeps the extension.
+  const resourceType = (key: string) => ({ image: "image", video: "video", model_3d: "raw" } as const)[mediaKindOf(mimeForExtension(key)) ?? "image"];
+  const publicIdFor = (key: string) => `${folder ? `${folder}/` : ""}${resourceType(key) === "raw" ? key : key.replace(/\.[^./]+$/, "")}`;
 
-  async function call(action: "upload" | "destroy", params: Record<string, string>, file?: Blob): Promise<Response> {
-    const signed = { ...params, api_key: apiKey, timestamp: String(Math.floor(now().getTime() / 1000)) };
+  async function call(action: "upload" | "destroy", key: string, file?: Blob): Promise<Response> {
+    const signed = { public_id: publicIdFor(key), api_key: apiKey, timestamp: String(Math.floor(now().getTime() / 1000)) };
     const form = new FormData();
     if (file) form.append("file", file);
     for (const [name, value] of Object.entries({ ...signed, signature: signCloudinaryParams(signed, apiSecret) })) form.append(name, value);
     try {
-      return await doFetch(`${API_BASE}/${encodeURIComponent(cloudName)}/image/${action}`, { method: "POST", body: form });
+      return await doFetch(`${API_BASE}/${encodeURIComponent(cloudName)}/${resourceType(key)}/${action}`, { method: "POST", body: form });
     } catch {
       throw new WriteError(502, `Cloudinary ${action} request failed`);
     }
@@ -57,7 +59,7 @@ export function cloudinaryStorage(opts: CloudinaryStorageOptions): MediaStorageP
     kind: "cloudinary",
     async put(input: PutMediaInput): Promise<StoredMedia> {
       const { key, contentType } = prepareMediaUpload(input);
-      const res = await call("upload", { public_id: publicIdFor(key) }, new Blob([Buffer.from(input.bytes)], { type: contentType }));
+      const res = await call("upload", key, new Blob([Buffer.from(input.bytes)], { type: contentType }));
       if (!res.ok) throw failure("upload", res);
       const data = (await res.json().catch(() => null)) as { secure_url?: unknown } | null;
       if (typeof data?.secure_url !== "string" || !data.secure_url.startsWith("https://")) {
@@ -68,7 +70,7 @@ export function cloudinaryStorage(opts: CloudinaryStorageOptions): MediaStorageP
     async delete(key: string): Promise<void> {
       const [orgId, filename, ...rest] = key.split("/");
       if (rest.length > 0 || !isSafeStoredPath(orgId, filename ?? "")) throw new WriteError(400, "Invalid media key");
-      const res = await call("destroy", { public_id: publicIdFor(key) });
+      const res = await call("destroy", key);
       if (!res.ok) throw failure("delete", res);
     },
   };

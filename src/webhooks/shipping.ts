@@ -7,6 +7,8 @@
 //                         (shipping.shipstationWebhookToken) or, from a signing relay, an HMAC of the raw body in x-archway-shipping-signature
 //                         (shipping.shipstationWebhookSecret). Its body only names a resource_url, fetched from ShipStation's own origin with the
 //                         shop's API key; the shipments it lists are matched by orderKey (the fulfilment's id), ShipStation's order id or tracking number.
+// POST /webhooks/shipping/platform/:provider: the same for Archway Shipping's managed accounts, verified with the platform's secret. The account the
+// event names finds the shop.
 //
 // Every read and write is bound to the addressed shop (withOrg, withTx { orgId }). A delivery that names nothing of the shop's, or that was recorded
 // before, answers 200 so the provider does not retry it for ever; a delivery that does not verify answers 401.
@@ -16,16 +18,18 @@ import type { Context } from "hono";
 import { UserError, WriteError } from "../admin/input.ts";
 import { withTx, type Db, type Tx } from "../db/client.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
+import { shippingAccountOrg } from "../db/preorg.ts";
 import type { EmailDeps } from "../email/config.ts";
 import { deliverEmailsInBackground } from "../email/deliver.ts";
 import { deliverWebhooksInBackground, type EventsConfig } from "../events/webhooks.ts";
-import { parseEasyPostWebhook, verifyEasyPostWebhook } from "../fulfillment/adapters/easypost-tracking.ts";
+import { parseEasyPostAccountEvent, parseEasyPostWebhook, verifyEasyPostWebhook } from "../fulfillment/adapters/easypost-tracking.ts";
 import { parseShipBobWebhook, verifyShipBobWebhook } from "../fulfillment/adapters/shipbob.ts";
 import { parseShipEngineWebhook, verifyShipEngineWebhook } from "../fulfillment/adapters/shipengine-tracking.ts";
 import { fetchShipStationShipNotify, parseShipStationWebhook, verifyShipStationWebhook, verifyShipStationWebhookToken } from "../fulfillment/adapters/shipstation.ts";
 import { carrierByCompany, detectCarrier, normalizeNumber } from "../fulfillment/carriers.ts";
 import { MAX_EVENT_SKEW_MS, recordShipmentEvent } from "../fulfillment/events.ts";
 import type { EventInput } from "../fulfillment/events.ts";
+import { recordManagedRefund } from "../fulfillment/labels.ts";
 import { FulfillmentPortError } from "../fulfillment/port.ts";
 import type { Tracking } from "../fulfillment/port.ts";
 import { lockFulfillment, providerTracking, updateFulfillment } from "../fulfillment/service.ts";
@@ -45,7 +49,7 @@ type Provider = (typeof SHIPPING_WEBHOOK_PROVIDERS)[number];
 const isProvider = (value: string): value is Provider => (SHIPPING_WEBHOOK_PROVIDERS as readonly string[]).includes(value);
 
 /** Test seams only: a local server standing in for ShipStation's API. A shop's settings never name an origin. */
-export type ShippingWebhookOptions = { shipstationOrigin?: string; fetch?: typeof fetch };
+export type ShippingWebhookOptions = { shipstationOrigin?: string; fetch?: typeof fetch; env?: NodeJS.ProcessEnv };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ignored = { ok: true, ignored: true, recorded: 0 };
@@ -194,6 +198,72 @@ export function shippingWebhookRoutes(db: Db, email?: EmailDeps, outbox?: () => 
     });
   }
 
+  /** A verified carrier tracking push for one shop, in its scope: matched to one active fulfilment by tracking number and carrier, then recorded. */
+  async function recordTracking(c: Context, orgId: string, provider: string, input: NonNullable<ReturnType<typeof parseEasyPostWebhook>>) {
+    const number = input.trackingNumber;
+    const { rows: candidates } = await db.execute<{ id: string; tracking_company: string | null }>(sql`select id, tracking_company from base.cm__fulfillments where org_id = ${orgId}
+      and status in ('pending','open','success') and upper(regexp_replace(tracking_number, '[[:space:]-]+', '', 'g')) = ${number}`);
+    const detected = detectCarrier(number)?.carrier;
+    const rows = candidates.filter(f => {
+      const carrier = carrierByCompany(f.tracking_company) ?? detected;
+      return !carrier || carrier.key === input.carrierKey;
+    });
+    if (!rows.length) return c.json(ignored);
+    if (rows.length > 1) {
+      logger.warn("webhook.shipping.ambiguous", { orgId, provider });
+      return c.json({ ok: true, ambiguous: true, recorded: 0 });
+    }
+    const now = new Date();
+    const recorded = await withTx(db, async (tx) => {
+      let count = 0;
+      for (const event of input.events) {
+        if (event.happenedAt.getTime() > now.getTime() + MAX_EVENT_SKEW_MS) continue;
+        // Polling and pushes share the carrier's deduplication namespace.
+        const result = await recordShipmentEvent(tx, orgId, rows[0].id, event, input.carrierKey, event.externalId, now, number);
+        if (result.event) count++;
+      }
+      return count;
+    }, { orgId }).catch(error => {
+      if (error instanceof UserError && error.status === 409) return null;
+      throw error;
+    });
+    if (recorded === null) return c.json(ignored);
+    if (recorded) sendQueued(orgId);
+    return c.json({ ok: true, recorded });
+  }
+
+  /**
+   * POST /webhooks/shipping/platform/:provider: Archway Shipping's managed accounts (src/fulfillment/managed-shipping.ts). One endpoint serves every
+   * shop, so the platform's own secret verifies the delivery first, and only then does the account the event names (user_id and mode) name the shop.
+   * An event that names no managed account is acknowledged and changes nothing.
+   */
+  app.post("/webhooks/shipping/platform/:provider", async (c) => {
+    if (c.req.param("provider") !== "easypost") return c.json({ error: "not found" }, 404);
+    const env = options()?.env ?? process.env;
+    const secret = env.ARCHWAY_SHIPPING_WEBHOOK_SECRET?.trim();
+    if (!secret) return c.json({ error: "managed shipping endpoint unavailable" }, 503);
+    const raw = await readBoundedBytes(c.req.raw, MAX_WEBHOOK_BODY_BYTES);
+    if (!raw) return c.json({ error: "the request body is too large" }, 413);
+    if (!verifyEasyPostWebhook(raw, c.req.raw.headers, secret)) return c.json({ error: "unauthorized" }, 401);
+    let payload: unknown;
+    try { payload = JSON.parse(raw.toString("utf8")); }
+    catch { return c.json({ error: "invalid JSON" }, 400); }
+    const event = parseEasyPostAccountEvent(payload);
+    if (!event) return c.json(ignored);
+    const orgId = await shippingAccountOrg(db, "easypost_managed", event.mode, event.accountId);
+    if (!orgId) return c.json(ignored);
+    setOrgId(orgId);
+    return withOrg(orgId, async () => {
+      if (event.refund) {
+        const voided = await recordManagedRefund(db, orgId, event.refund);
+        if (voided) sendQueued(orgId);
+        return c.json({ ok: true, voided });
+      }
+      const input = parseEasyPostWebhook(payload);
+      return input?.events.length ? recordTracking(c, orgId, "archway_shipping", input) : c.json(ignored);
+    });
+  });
+
   app.post("/webhooks/shipping/:provider/:orgId", async (c) => {
     const { provider, orgId: name } = c.req.param();
     if (!isProvider(provider)) return c.json({ error: "not found" }, 404);
@@ -216,38 +286,7 @@ export function shippingWebhookRoutes(db: Db, email?: EmailDeps, outbox?: () => 
     const input = adapter.parse(payload);
     if (!input?.events.length) return c.json(ignored);
 
-    return withOrg(orgId, async () => {
-      const number = input.trackingNumber;
-      const { rows: candidates } = await db.execute<{ id: string; tracking_company: string | null }>(sql`select id, tracking_company from base.cm__fulfillments where org_id = ${orgId}
-        and status in ('pending','open','success') and upper(regexp_replace(tracking_number, '[[:space:]-]+', '', 'g')) = ${number}`);
-      const detected = detectCarrier(number)?.carrier;
-      const rows = candidates.filter(f => {
-        const carrier = carrierByCompany(f.tracking_company) ?? detected;
-        return !carrier || carrier.key === input.carrierKey;
-      });
-      if (!rows.length) return c.json(ignored);
-      if (rows.length > 1) {
-        logger.warn("webhook.shipping.ambiguous", { orgId, provider });
-        return c.json({ ok: true, ambiguous: true, recorded: 0 });
-      }
-      const now = new Date();
-      const recorded = await withTx(db, async (tx) => {
-        let count = 0;
-        for (const event of input.events) {
-          if (event.happenedAt.getTime() > now.getTime() + MAX_EVENT_SKEW_MS) continue;
-          // Polling and pushes share the carrier's deduplication namespace.
-          const result = await recordShipmentEvent(tx, orgId, rows[0].id, event, input.carrierKey, event.externalId, now, number);
-          if (result.event) count++;
-        }
-        return count;
-      }, { orgId }).catch(error => {
-        if (error instanceof UserError && error.status === 409) return null;
-        throw error;
-      });
-      if (recorded === null) return c.json(ignored);
-      if (recorded) sendQueued(orgId);
-      return c.json({ ok: true, recorded });
-    });
+    return withOrg(orgId, () => recordTracking(c, orgId, provider, input));
   });
   return app;
 }

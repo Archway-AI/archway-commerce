@@ -1,21 +1,49 @@
 // Test saved credentials only. A provider body, header, or transport exception must never reach the action result or ledger.
 import { UserError, WriteError } from "../admin/input.ts";
 import { fraudPortFor } from "../fraud/config.ts";
+import { shipBobBaseUrl } from "../fulfillment/adapters/shipbob.ts";
 import { zonosLandedCost } from "../landed-cost/zonos-adapter.ts";
 import { readBoundedUtf8 } from "../http/bounded-utf8.ts";
 import { ADYEN_TEST_ENDPOINT } from "../payments/adyen-adapter.ts";
 import { nmiClient } from "../payments/nmi-client.ts";
+import { PayPalClient } from "../payments/paypal-client.ts";
 import { authorizeNetClient } from "../payments/authorizenet-client.ts";
 import { adyenConfig, authorizeNetConfig, nmiConfig } from "./payments.ts";
 import { PAYMENT_NAMES, providerReadiness, taxReadiness } from "./payments-admin.ts";
 import type { ShopSettings } from "./settings.ts";
 
-const names = { ...PAYMENT_NAMES, zonos: "Zonos DDP", signifyd: "Signifyd v3", nofraud: "NoFraud", avalara: "Avalara", anrok: "Anrok" };
+const SHIPPING_NAMES = { shipengine: "ShipEngine", easypost: "EasyPost", shipbob: "ShipBob", shipstation: "ShipStation" } as const;
+const names = { ...PAYMENT_NAMES, zonos: "Zonos DDP", signifyd: "Signifyd v3", nofraud: "NoFraud", avalara: "Avalara", anrok: "Anrok", ...SHIPPING_NAMES };
 type Provider = keyof typeof names;
+type ShippingProvider = keyof typeof SHIPPING_NAMES;
+const isShipping = (provider: Provider): provider is ShippingProvider => Object.hasOwn(SHIPPING_NAMES, provider);
+
+type ShippingReadiness = { configured: boolean; live: boolean; liveAllowed: boolean; usable: boolean; problems: string[] };
+
+/**
+ * A shipping provider's readiness from the shop's sealed credentials. Test mode is what the credential itself says: a ShipEngine `TEST_` key, an
+ * EasyPost `EZTK` key, ShipBob's sandbox environment. ShipStation V1 has no sandbox, so its key and secret are always a live account. A live credential
+ * is only probed where the deployment allows live payments, the same switch the payment probes honour.
+ */
+function shippingReadiness(provider: ShippingProvider, { shipping }: ShopSettings, env: NodeJS.ProcessEnv): ShippingReadiness {
+  const credentials = {
+    shipengine: [shipping.shipengineApiKey], easypost: [shipping.easypostApiKey], shipbob: [shipping.shipbobToken],
+    shipstation: [shipping.shipstationApiKey, shipping.shipstationApiSecret],
+  }[provider].map(value => value?.trim() ?? "");
+  const configured = credentials.every(Boolean);
+  const live = provider === "shipengine" ? !credentials[0].startsWith("TEST_")
+    : provider === "easypost" ? !credentials[0].startsWith("EZTK")
+    : provider === "shipbob" ? shipping.shipbobEnvironment !== "sandbox"
+    : true;
+  const liveAllowed = env.ARCHWAY_ALLOW_LIVE_PAYMENTS === "1";
+  // Sent in a header: a line break would split it.
+  const problems = credentials.some(value => /[\r\n]/.test(value)) ? ["Enter credentials without line breaks."] : [];
+  return { configured, live, liveAllowed, usable: configured && problems.length === 0, problems };
+}
 
 export function probeProvider(body: Record<string, unknown>): Provider {
   if (Object.keys(body).length !== 1 || typeof body.provider !== "string" || !Object.hasOwn(names, body.provider)) {
-    throw new UserError(400, "Choose a supported payment, tax, duty or fraud provider.", { field: "provider" });
+    throw new UserError(400, "Choose a supported payment, tax, duty, fraud or shipping provider.", { field: "provider" });
   }
   return body.provider as Provider;
 }
@@ -54,6 +82,12 @@ async function probe(provider: Provider, s: ShopSettings, live: boolean, env: No
       const client = nmiClient({ environment: config.environment, securityKey: config.securityKey, env, fetch: transport });
       return (await client.settlements(now.slice(0, 8) + "000000", now, { timeoutMs: 10_000, retries: 0 })).ok;
     }
+    case "paypal": {
+      const { clientId, clientSecret } = s.paypal;
+      if (!clientId || !clientSecret) return false;
+      const client = new PayPalClient({ clientId, clientSecret, live, env, fetch: transport });
+      return (await client.getBalances({ timeoutMs: 10_000, retries: 0 })).ok;
+    }
     case "authorizenet": {
       const config = authorizeNetConfig(s, env);
       if (!config) return false;
@@ -90,16 +124,26 @@ async function probe(provider: Provider, s: ShopSettings, live: boolean, env: No
       const host = live ? "api.anrok.com" : "api.sandbox.anrok.com";
       return request("https://" + host + "/v1/seller/jurisdictions", { Authorization: "Bearer " + s.anrok.apiKey });
     }
+    // Shipping reads only: list carriers, one shipment, channels or stores. Nothing is rated, bought or created.
+    case "shipengine":
+      return request("https://api.shipengine.com/v1/carriers", { "API-Key": s.shipping.shipengineApiKey!.trim() });
+    case "easypost":
+      return request("https://api.easypost.com/v2/shipments?page_size=1", { Authorization: basic(s.shipping.easypostApiKey!.trim(), "") });
+    case "shipbob":
+      return request(shipBobBaseUrl(s.shipping.shipbobEnvironment) + "/2026-07/channel", { Authorization: "Bearer " + s.shipping.shipbobToken!.trim() });
+    case "shipstation":
+      return request("https://ssapi.shipstation.com/stores", { Authorization: basic(s.shipping.shipstationApiKey!.trim(), s.shipping.shipstationApiSecret!.trim()) });
   }
 }
 
 export async function checkPaymentConnection(provider: Provider, s: ShopSettings, env: NodeJS.ProcessEnv, transport: typeof fetch = fetch) {
   const name = names[provider];
-  const ready = provider === "avalara" || provider === "anrok" ? taxReadiness(s, env, provider) : providerReadiness(s, env)[provider];
+  const ready = isShipping(provider) ? shippingReadiness(provider, s, env)
+    : provider === "avalara" || provider === "anrok" ? taxReadiness(s, env, provider) : providerReadiness(s, env)[provider];
   if (!ready.configured) throw new UserError(400, `Save your ${name} credentials first.`);
   const live = "live" in ready ? ready.live : ready.mode === "live";
   const allowed = "livePaymentsAllowed" in ready ? ready.livePaymentsAllowed : ready.liveAllowed;
-  if (live && !allowed) throw new UserError(403, "Live payments are off for this deployment.");
+  if (live && !allowed) throw new UserError(403, isShipping(provider) ? `Live ${name} credentials are off for this deployment.` : "Live payments are off for this deployment.");
   if (!ready.usable) throw new UserError(400, `Check your ${name} settings. ${ready.problems.join(" ")}`);
   const started = performance.now();
   const connected = await probe(provider, s, live, env, transport).catch(() => false);
