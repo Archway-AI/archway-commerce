@@ -1,0 +1,19 @@
+{
+  "name": "ACP discovery document at /.well-known/acp.json",
+  "source": "https://github.com/agentic-commerce-protocol/agentic-commerce-protocol/blob/main/spec/2026-04-17/json-schema/schema.agentic_checkout.json",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/.well-known/acp.json",
+      "noAuth": true,
+      "expectStatus": 200,
+      "expect": {
+        "protocol": { "name": "acp", "version": "2026-04-17", "supported_versions": ["2026-01-16", "2026-01-30", "2026-04-17"] },
+        "api_base_url": "<url>",
+        "transports": ["rest"],
+        "capabilities": { "services": ["checkout", "delegate_payment"], "supported_currencies": "<array>" },
+        "feeds": { "json": "<url>", "jsonl": "<url>", "csv": "<url>" }
+      }
+    }
+  ]
+}

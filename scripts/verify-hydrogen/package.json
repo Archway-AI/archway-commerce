@@ -1,0 +1,12 @@
+{
+  "name": "@archway-ai/commerce-verify-hydrogen",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "verify": "node run.ts"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.0"
+  }
+}

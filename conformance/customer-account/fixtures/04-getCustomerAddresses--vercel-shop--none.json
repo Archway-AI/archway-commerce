@@ -1,0 +1,18 @@
+{
+  "source": "vercel/shop lib/shopify/operations/customer/server.ts GET_CUSTOMER_ADDRESSES_QUERY",
+  "note": "a customer with no saved address",
+  "kind": "graphql",
+  "query": "query getCustomerAddresses {\n    customer {\n      addresses(first: 30) {\n        nodes {\n          ...AddressFields\n        }\n      }\n      defaultAddress {\n        id\n      }\n    }\n  }\nfragment AddressFields on CustomerAddress {\n  address1\n  address2\n  city\n  company\n  countryCode\n  firstName\n  formatted\n  id\n  lastName\n  phoneNumber\n  zip\n  zoneCode\n}",
+  "variables": {},
+  "response": {
+    "data": {
+      "customer": {
+        "addresses": {
+          "nodes": []
+        },
+        "defaultAddress": null
+      }
+    }
+  },
+  "capture": {}
+}

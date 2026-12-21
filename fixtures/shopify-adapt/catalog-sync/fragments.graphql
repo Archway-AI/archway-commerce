@@ -1,0 +1,7 @@
+fragment ProductCard on Product {
+  id
+  label: title
+  featuredMedia {
+    id
+  }
+}

@@ -1,0 +1,111 @@
+{
+  "op": "CartCreate",
+  "path": "/api/2026-10/graphql.json",
+  "query": "mutation CartCreate($input:CartInput!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cartCreate(input:$input){cart{id updatedAt lines(first:250){nodes{id quantity merchandise{...on ProductVariant{id}}}}discountCodes{applicable code}cost{subtotalAmount{amount currencyCode} totalAmount{amount currencyCode}}appliedGiftCards{id lastCharacters amountUsed{amount currencyCode} amountUsedV2{amount currencyCode} balance{amount currencyCode} balanceV2{amount currencyCode} presentmentAmountUsed{amount currencyCode}}deliveryGroups(first:5){nodes{selectedDeliveryOption{handle title}deliveryOptions{handle title deliveryMethodType estimatedCost{amount currencyCode}}}}}userErrors{code field message}warnings{code message target}}}",
+  "variables": {
+    "input": {
+      "lines": [
+        {
+          "merchandiseId": "gid://shopify/ProductVariant/43696932126742",
+          "quantity": 3
+        }
+      ],
+      "buyerIdentity": {
+        "deliveryAddressPreferences": [
+          {
+            "deliveryAddress": {
+              "address1": "150 Elgin St",
+              "city": "Ottawa",
+              "province": "ON",
+              "country": "CA",
+              "zip": "K2P 1L4"
+            }
+          }
+        ]
+      },
+      "giftCardCodes": [
+        "DEMO-GIFT-CARD-2026"
+      ]
+    },
+    "country": "US",
+    "language": "EN"
+  },
+  "response": {
+    "data": {
+      "cartCreate": {
+        "cart": {
+          "id": "gid://shopify/Cart/c1-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d?key=1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
+          "updatedAt": "2026-12-05T20:43:00Z",
+          "lines": {
+            "nodes": [
+              {
+                "id": "gid://shopify/CartLine/9100001",
+                "quantity": 3,
+                "merchandise": {
+                  "id": "gid://shopify/ProductVariant/43696932126742"
+                }
+              }
+            ]
+          },
+          "discountCodes": [],
+          "cost": {
+            "subtotalAmount": {
+              "amount": "120.0",
+              "currencyCode": "CAD"
+            },
+            "totalAmount": {
+              "amount": "20.0",
+              "currencyCode": "CAD"
+            }
+          },
+          "appliedGiftCards": [
+            {
+              "id": "gid://shopify/AppliedGiftCard/4200000000001",
+              "lastCharacters": "2026",
+              "amountUsed": {
+                "amount": "100.0",
+                "currencyCode": "CAD"
+              },
+              "amountUsedV2": {
+                "amount": "100.0",
+                "currencyCode": "CAD"
+              },
+              "balance": {
+                "amount": "0.0",
+                "currencyCode": "CAD"
+              },
+              "balanceV2": {
+                "amount": "0.0",
+                "currencyCode": "CAD"
+              },
+              "presentmentAmountUsed": {
+                "amount": "100.0",
+                "currencyCode": "CAD"
+              }
+            }
+          ],
+          "deliveryGroups": {
+            "nodes": [
+              {
+                "selectedDeliveryOption": null,
+                "deliveryOptions": [
+                  {
+                    "handle": "standard",
+                    "title": "Standard shipping",
+                    "deliveryMethodType": "SHIPPING",
+                    "estimatedCost": {
+                      "amount": "5.0",
+                      "currencyCode": "CAD"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "userErrors": [],
+        "warnings": []
+      }
+    }
+  }
+}

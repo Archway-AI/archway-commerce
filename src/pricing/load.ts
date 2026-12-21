@@ -1,0 +1,297 @@
+// What the engine needs that lives in the database: the shop's tax and shipping settings, its automatic discounts, and who the shopper is.
+// One place reads the tables; src/cart/pricing.ts and the checkout take the answer.
+import { localDeliveryRates } from "../fulfillment/local-delivery.ts";
+import { and, eq, gt, isNull, sql } from "drizzle-orm";
+import { prepared } from "../db/prepared.ts";
+import type { Queryable } from "../db/client.ts";
+import { allColumns, packRow, unpackRow } from "../db/packed-rows.ts";
+import { customerTokens, customers, discountCodes, orderDiscounts, orders, shippingRates, shippingZones, shopFunctions, shops, subscriptionContracts, subscriptionDiscounts } from "../db/schema.ts";
+import type { Unpacked } from "../db/packed-rows.ts";
+import type { EnabledDiscountFunction } from "../functions/apply.ts";
+import { cardsByApplicationKeys, spendable } from "../giftcards/store.ts";
+import type { EngineDiscount, EngineRate, EngineRequest } from "./engine.ts";
+import { loadPresentment, readMarket } from "../markets/store.ts";
+import type { Market, Presentment, RateMemo } from "../markets/store.ts";
+
+export type DiscountRow = typeof discountCodes.$inferSelect;
+const seconds = (date: Date | null) => (date ? Math.floor(date.getTime() / 1000) : null);
+
+/** A stored discount as the engine reads it. */
+export function discountToEngine(row: DiscountRow): EngineDiscount {
+  return {
+    id: row.id,
+    title: row.title ?? row.code ?? "",
+    method: row.method,
+    code: row.code,
+    kind: row.kind,
+    class: row.class,
+    combinesWith: { product: row.combinesWithProduct, order: row.combinesWithOrder, shipping: row.combinesWithShipping },
+    // percent_off is numeric(5,2): "12.50" is 1250 basis points.
+    basisPoints: row.percentOff === null ? 0 : Math.round(Number(row.percentOff) * 100),
+    amountMinor: row.amountOffMinor,
+    currency: row.currency,
+    appliesTo: row.appliesTo,
+    productIds: row.productIds,
+    collectionIds: row.collectionIds,
+    customerIds: row.customerIds,
+    minimumSubtotalMinor: row.minSubtotalMinor,
+    minimumQuantity: row.minQuantity,
+    oncePerCustomer: row.oncePerCustomer,
+    usageLimit: row.usageLimit,
+    usedCount: row.usedCount,
+    active: row.active,
+    startsAt: seconds(row.startsAt),
+    endsAt: seconds(row.endsAt),
+    buyQuantity: row.buyQuantity ?? 0,
+    getQuantity: row.getQuantity ?? 0,
+    getAppliesTo: row.getAppliesTo,
+    getProductIds: row.getProductIds,
+    getCollectionIds: row.getCollectionIds,
+    maxShippingMinor: row.maxShippingMinor,
+    countries: row.countries,
+  };
+}
+
+export type VerifiedCustomer = {
+  id: string;
+  legacyId: bigint;
+  email: string;
+  firstName: string | null;
+  lastName: string | null;
+  phone: string | null;
+  acceptsMarketing: boolean;
+  tags: string[];
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+export type PricingInputs = {
+  automatic: EngineDiscount[];
+  functions: EnabledDiscountFunction[];
+  customer: NonNullable<EngineRequest["customer"]>;
+  verifiedCustomer?: VerifiedCustomer | null;
+  shipping: NonNullable<EngineRequest["shipping"]>;
+  destination: { country: string; region?: string | null };
+  taxMode: "none" | "stripe_tax";
+  taxExemptCustomerId: string | null;
+  shopCountry: string;
+  /** The shop's currency. The shop's prices (variants, discounts, shipping rates) are in it; the cart's `currency` is the market's. */
+  shopCurrency: string;
+  /** What the cart's market sells at (db/0283_markets.sql), or null when the cart sells in the shop's own market: nothing is converted then. */
+  presentment: Presentment | null;
+  /** Prices already include tax: the market's tax_inclusive, or the shop's prices_include_tax when the cart has no market (db/0858). */
+  taxInclusive: boolean;
+  shopTimeZone: string;
+  /** The gift cards on the cart that can pay now (switched on, not expired, with money, in the cart's currency), in the order entered. */
+  giftCards: { id: string; applicationKey: string; legacyId: bigint; lastCharacters: string; balanceMinor: bigint }[];
+  revokedGiftCardKeys: Set<string>;
+};
+
+const DISCOUNT_FUNCTION_FIELDS = {
+  id: shopFunctions.id,
+  handle: shopFunctions.handle,
+  title: shopFunctions.title,
+  target: shopFunctions.target,
+  exportName: shopFunctions.exportName,
+  inputQuery: shopFunctions.inputQuery,
+  wasmBytes: shopFunctions.wasmBytes,
+  discountClasses: shopFunctions.discountClasses,
+  combinesWithProduct: shopFunctions.combinesWithProduct,
+  combinesWithOrder: shopFunctions.combinesWithOrder,
+  combinesWithShipping: shopFunctions.combinesWithShipping,
+  configuration: shopFunctions.configuration,
+};
+
+function toEnabledDiscountFunctions(rows: readonly Unpacked<typeof DISCOUNT_FUNCTION_FIELDS>[]): EnabledDiscountFunction[] {
+  return rows.map((row) => ({
+    id: row.id,
+    handle: row.handle,
+    title: row.title,
+    target: row.target,
+    exportName: row.exportName,
+    inputQuery: row.inputQuery,
+    wasmBytes: row.wasmBytes,
+    discountClasses: row.discountClasses,
+    combinesWith: {
+      product: row.combinesWithProduct,
+      order: row.combinesWithOrder,
+      shipping: row.combinesWithShipping,
+    },
+    configuration: row.configuration ?? null,
+  }));
+}
+
+const SHOP_FIELDS = { country: shops.country, currency: shops.currency, flat: shops.flatShippingMinor, taxMode: shops.taxMode, pricesIncludeTax: shops.pricesIncludeTax, timeZone: shops.ianaTimezone };
+const ZONE_FIELDS = allColumns(shippingZones);
+const RATE_FIELDS = allColumns(shippingRates);
+const DISCOUNT_FIELDS = allColumns(discountCodes);
+
+/**
+ * The shop's own pricing settings in one statement, so one snapshot: its row, its active shipping zones and rates, its automatic discounts that have
+ * not ended, and its enabled discount functions (in creation order). Each list keeps the rows and order its own select returned (packed-rows.ts).
+ */
+type ShopPricing = Record<"shop" | "zones" | "rates" | "automatic" | "functions", (string | null)[][]> & { known: string | null; profiled: [productId: string, profileId: string][]; general: string | null };
+// db/0831: `profiled` is the cart's products that are in a custom shipping profile, and `general` the row naming the general profile, if any. Both
+// ride in the same statement, so a shop with no profiles (or a cart in none) costs no statement more than before.
+const readPricing = prepared<[orgId: string, now: Date, email: string | null, variantIds: string[]], ShopPricing>(
+  "shop_pricing", sql`select
+    coalesce((select json_agg(${packRow(SHOP_FIELDS)}) from base.cm__shops where org_id = $1), '[]') as shop,
+    coalesce((select json_agg(${packRow(ZONE_FIELDS)}) from base.cm__shipping_zones where org_id = $1 and active), '[]') as zones,
+    coalesce((select json_agg(${packRow(RATE_FIELDS)}) from base.cm__shipping_rates where org_id = $1 and active), '[]') as rates,
+    coalesce((select json_agg(${packRow(DISCOUNT_FIELDS)}) from base.cm__discount_codes
+      where org_id = $1 and method = 'automatic' and active and (ends_at is null or ends_at > $2)), '[]') as automatic,
+    coalesce((select json_agg(${packRow(DISCOUNT_FUNCTION_FIELDS)} order by created_at, id) from base.cm__functions
+      where org_id = $1 and enabled and target = 'cart.lines.discounts.generate.run'), '[]') as functions,
+    (select id from base.cm__customers where org_id = $1 and email = $3 limit 1) as known,
+    coalesce((select json_agg(json_build_array(spp.product_id, spp.profile_id) order by spp.product_id) from base.cm__shipping_profile_products spp
+      join base.cm__shipping_profiles sp on sp.org_id = spp.org_id and sp.id = spp.profile_id and not sp.is_default
+      where spp.org_id = $1 and spp.product_id in (select v.product_id from base.cm__variants v where v.org_id = $1 and v.id = any($4::uuid[]))), '[]') as profiled,
+    (select id from base.cm__shipping_profiles where org_id = $1 and is_default) as general`);
+
+const usedDiscounts = prepared<[orgId: string, customerId: string], { id: string }>("pricing_customer_discounts", sql`
+  select distinct d.discount_code_id as id from ${orderDiscounts} d
+    inner join ${orders} o on o.org_id = d.org_id and o.id = d.order_id
+    where o.org_id = $1 and d.org_id = $1 and o.customer_id = $2 and o.status <> 'cancelled' and d.discount_code_id is not null
+  union
+  select distinct d.discount_code_id as id from ${subscriptionDiscounts} d
+    inner join ${subscriptionContracts} c on c.org_id = d.org_id and c.id = d.contract_id
+    where d.org_id = $1 and c.customer_id = $2 and d.committed_at is not null`);
+
+async function loadShopPricing(db: Queryable, orgId: string, now: Date, email: string | null, variantIds: readonly string[]) {
+  const [row] = await readPricing(db, orgId, now, email || null, [...variantIds]);
+  return {
+    known: row.known,
+    profiled: row.profiled,
+    general: row.general,
+    shop: row.shop.map((r) => unpackRow(SHOP_FIELDS, r))[0],
+    zones: row.zones.map((r) => unpackRow(ZONE_FIELDS, r)),
+    rates: row.rates.map((r) => unpackRow(RATE_FIELDS, r)),
+    automatic: row.automatic.map((r) => unpackRow(DISCOUNT_FIELDS, r)),
+    functions: toEnabledDiscountFunctions(row.functions.map((r) => unpackRow(DISCOUNT_FUNCTION_FIELDS, r))),
+  };
+}
+
+/**
+ * What a caller already read in this transaction, so it is not read again: the shop's markets and the rates read so far (src/markets/store.ts).
+ * `discountRows` is filled with the stored row of every automatic discount read here, by id, for a caller that records what it applied.
+ */
+export type PricingReads = { markets?: Market[]; rates?: RateMemo; discountRows?: Map<string, DiscountRow> };
+
+/** Loads the engine's inputs for a cart. Pass a transaction to read at the same snapshot as the cart. */
+export async function loadPricingInputs(db: Queryable, orgId: string, cart: { buyerEmail: string | null; verifiedCustomerId?: string | null; verifiedSessionId?: string | null; buyerCountry: string | null; deliveryAddress: { countryCode: string; provinceCode?: string | null; zip?: string | null } | null; currency?: string; giftCardKeys?: string[]; marketId?: string | null }, now = new Date(), variantIds: readonly string[] = [], sessionNow = now, reads: PricingReads = {}): Promise<PricingInputs> {
+  const { shop, zones, rates, automatic, functions, known, profiled, general } = await loadShopPricing(db, orgId, now, cart.buyerEmail, variantIds);
+  if (!shop) throw new Error(`Shop ${orgId} does not exist`);
+  for (const row of automatic) reads.discountRows?.set(row.id, row);
+
+  const engineRate = (r: typeof shippingRates.$inferSelect): EngineRate => ({
+    id: r.id, name: r.name, kind: r.kind, amountMinor: r.amountMinor, position: r.position,
+    minWeightGrams: r.minWeightGrams, maxWeightGrams: r.maxWeightGrams, minSubtotalMinor: r.minSubtotalMinor, maxSubtotalMinor: r.maxSubtotalMinor, freeOverMinor: r.freeOverMinor,
+  });
+
+  // `customer.id` is what customer-only discounts match, so it is set only for a customer the cart is verifiably bound to (a signed-in
+  // account), never from the contact email a guest typed. The email still finds the customer's used discounts: that can only take a
+  // once-per-customer discount away, never grant one.
+  let customer: PricingInputs["customer"] = {};
+  let verifiedId: string | undefined;
+  let verifiedCustomer: VerifiedCustomer | null = null;
+  let taxExemptCustomerId: string | null = null;
+  if (cart.verifiedCustomerId) {
+    const [row] = await db.select({
+      id: customers.id,
+      legacyId: customers.legacyId,
+      email: customers.email,
+      firstName: customers.firstName,
+      lastName: customers.lastName,
+      phone: customers.phone,
+      acceptsMarketing: customers.acceptsMarketing,
+      tags: customers.tags,
+      taxExempt: customers.taxExempt,
+      createdAt: customers.createdAt,
+      updatedAt: customers.updatedAt,
+    }).from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, cart.verifiedCustomerId), isNull(customers.redactedAt)));
+    if (row) {
+      let sessionValid = true;
+      if (cart.verifiedSessionId) {
+        // Refresh rotates the access token within a session. Logout revokes every token in it.
+        const [activeToken] = await db.select({ id: customerTokens.id }).from(customerTokens).where(and(
+          eq(customerTokens.orgId, orgId),
+          eq(customerTokens.sessionId, cart.verifiedSessionId),
+          eq(customerTokens.customerId, row.id),
+          isNull(customerTokens.revokedAt),
+          gt(customerTokens.refreshExpiresAt, sessionNow),
+        )).limit(1);
+        sessionValid = Boolean(activeToken);
+      }
+      if (sessionValid) {
+        verifiedId = row.id;
+        verifiedCustomer = {
+          id: row.id,
+          legacyId: row.legacyId,
+          email: row.email,
+          firstName: row.firstName,
+          lastName: row.lastName,
+          phone: row.phone,
+          acceptsMarketing: row.acceptsMarketing,
+          tags: row.tags,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+        };
+        if (row.taxExempt && cart.verifiedSessionId && shop.taxMode === "stripe_tax") {
+          taxExemptCustomerId = row.id;
+        }
+      }
+    }
+  }
+  const usedBy = verifiedId ?? known;
+  if (usedBy) {
+    // The discounts this customer used: on an order that was not cancelled, or committed on one of her subscription contracts. What "once per
+    // customer" counts, in one statement, so a checkout costs no more statements than before contracts took codes.
+    const used = await usedDiscounts(db, orgId, usedBy);
+    customer = { ...(verifiedId ? { id: verifiedId } : {}), usedDiscountIds: used.map((u) => u.id) };
+  }
+
+  // A card that was switched off, has expired, is spent or is in another currency stays on the cart's list but pays nothing and is not shown.
+  const appliedKeys = cart.giftCardKeys ?? [];
+  const cardRows = await cardsByApplicationKeys(db, orgId, appliedKeys);
+  const cardByKey = new Map(cardRows.map(card => [card.applicationKey, card]));
+  const payingCards = appliedKeys.flatMap(applicationKey => {
+    const card = cardByKey.get(applicationKey);
+    return card && spendable(card, now) && (!cart.currency || card.currency === cart.currency)
+      ? [{ id: card.id, applicationKey, legacyId: card.legacyId, lastCharacters: card.lastCharacters, balanceMinor: card.balanceMinor }] : [];
+  });
+
+  // A market that was disabled since the cart was made sells nothing (the cart paths move such a cart; this keeps a caller that did not from pricing in it).
+  const found = cart.marketId ? await readMarket(db, orgId, cart.marketId, reads.markets) : null;
+  const market = found?.enabled ? found : null;
+
+  return {
+    giftCards: payingCards,
+    revokedGiftCardKeys: new Set(appliedKeys.filter(key => !cardByKey.has(key))),
+    automatic: automatic.map(discountToEngine),
+    functions,
+    customer,
+    verifiedCustomer,
+    shipping: {
+      zones: zones.map((z) => ({
+        id: z.id, name: z.name, position: z.position, countries: z.countries, regions: z.regions,
+        rates: rates.filter((r) => r.zoneId === z.id).map(engineRate),
+        // A zone of a custom profile (db/0831; src/fulfillment/multi-profile.ts). A zone pointing at the general profile's row is the general profile's.
+        ...(z.profileId && z.profileId !== general ? { profileId: z.profileId } : {}),
+      })),
+      ...(profiled.length ? { productProfiles: Object.fromEntries(profiled) } : {}),
+      // Local delivery zones that cover the address are offered beside pickup (src/fulfillment/local-delivery.ts).
+      pickup: [...rates.filter((r) => r.zoneId === null).map(engineRate), ...await localDeliveryRates(db, orgId, cart.deliveryAddress)],
+      fallbackFlatMinor: shop.flat,
+    },
+    destination: cart.deliveryAddress
+      ? { country: cart.deliveryAddress.countryCode.toUpperCase(), region: cart.deliveryAddress.provinceCode ?? null }
+      : { country: (cart.buyerCountry ?? shop.country).toUpperCase() },
+    taxMode: taxExemptCustomerId ? "none" : shop.taxMode,
+    taxExemptCustomerId,
+    shopCountry: shop.country,
+    shopCurrency: shop.currency.trim(),
+    presentment: await loadPresentment(db, orgId, market, shop.currency.trim(), variantIds, undefined, reads.rates),
+    taxInclusive: market ? market.taxInclusive : shop.pricesIncludeTax,
+    shopTimeZone: shop.timeZone ?? "UTC",
+  };
+}

@@ -1,0 +1,73 @@
+{
+  "op": "CartGiftCardCodesAdd",
+  "path": "/api/2026-10/graphql.json",
+  "query": "mutation CartGiftCardCodesAdd($cartId:ID!$giftCardCodes:[String!]!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cartGiftCardCodesAdd(cartId:$cartId giftCardCodes:$giftCardCodes){cart{id updatedAt lines(first:250){nodes{id quantity merchandise{...on ProductVariant{id}}}}discountCodes{applicable code}cost{subtotalAmount{amount currencyCode} totalAmount{amount currencyCode}}appliedGiftCards{id lastCharacters amountUsed{amount currencyCode} amountUsedV2{amount currencyCode} balance{amount currencyCode} balanceV2{amount currencyCode} presentmentAmountUsed{amount currencyCode}}}userErrors{code field message}warnings{code message target}}}",
+  "variables": {
+    "cartId": "gid://shopify/Cart/c1-6f1d0c2a9b7e4d3f8a5c1e2b3d4f5a6b?key=7c0b9a8d6e5f4a3b2c1d0e9f8a7b6c5d",
+    "giftCardCodes": [
+      "demo gift card 2026"
+    ],
+    "country": "US",
+    "language": "EN"
+  },
+  "response": {
+    "data": {
+      "cartGiftCardCodesAdd": {
+        "cart": {
+          "id": "gid://shopify/Cart/c1-6f1d0c2a9b7e4d3f8a5c1e2b3d4f5a6b?key=7c0b9a8d6e5f4a3b2c1d0e9f8a7b6c5d",
+          "updatedAt": "2026-12-05T20:42:30Z",
+          "lines": {
+            "nodes": [
+              {
+                "id": "gid://shopify/CartLine/9100001",
+                "quantity": 3,
+                "merchandise": {
+                  "id": "gid://shopify/ProductVariant/43696932126742"
+                }
+              }
+            ]
+          },
+          "discountCodes": [],
+          "cost": {
+            "subtotalAmount": {
+              "amount": "120.0",
+              "currencyCode": "CAD"
+            },
+            "totalAmount": {
+              "amount": "20.0",
+              "currencyCode": "CAD"
+            }
+          },
+          "appliedGiftCards": [
+            {
+              "id": "gid://shopify/AppliedGiftCard/4200000000001",
+              "lastCharacters": "2026",
+              "amountUsed": {
+                "amount": "100.0",
+                "currencyCode": "CAD"
+              },
+              "amountUsedV2": {
+                "amount": "100.0",
+                "currencyCode": "CAD"
+              },
+              "balance": {
+                "amount": "0.0",
+                "currencyCode": "CAD"
+              },
+              "balanceV2": {
+                "amount": "0.0",
+                "currencyCode": "CAD"
+              },
+              "presentmentAmountUsed": {
+                "amount": "100.0",
+                "currencyCode": "CAD"
+              }
+            }
+          ]
+        },
+        "userErrors": [],
+        "warnings": []
+      }
+    }
+  }
+}

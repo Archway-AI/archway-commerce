@@ -1,0 +1,97 @@
+// What the payload contract tests share: a probe that subscribes to topics of a mock shop, runs real writes and returns what Archway would have sent, and
+// the comparison of a body with the topic's synthetic sample (samples.ts), which holds the keys and types of Shopify's wire contract.
+//
+// The comparison is on shape, never on values: the same keys at every level, and the same JSON type wherever both sides hold a value. A field the
+// sample leaves null can be anything on our side; a field of ours that is null is accepted wherever the sample has a value (the shop has no data for it).
+// An array is compared through its first element. A difference we keep on purpose is listed in `allow` with the reason; nothing else passes.
+import assert from "node:assert/strict";
+import type { MockShop } from "../../content/test-support.ts";
+import { deliverWebhooks } from "../webhooks.ts";
+import type { EventsConfig } from "../webhooks.ts";
+import { SAMPLES } from "./samples.ts";
+
+type Json = unknown;
+export { SAMPLES };
+
+export type Delivered = { topic: string; body: any; raw: string; headers: Record<string, string>; url: string };
+
+/** Subscribes to topics of a mock shop and collects what a delivery run would send. The shop must be made with `mockShop(tag, { events: config })`. */
+export function webhookProbe(shop: MockShop, config: EventsConfig) {
+  const calls: { url: string; headers: Record<string, string>; body: string }[] = [];
+  const fetcher = (async (url: string, init: RequestInit) => {
+    calls.push({ url, headers: init.headers as Record<string, string>, body: String(init.body) });
+    return new Response("", { status: 200 });
+  }) as unknown as typeof fetch;
+  const subscribed = new Set<string>();
+  return {
+    /** One shop-wide subscription per topic, at a made-up https address. */
+    async subscribe(...topics: string[]) {
+      for (const topic of topics) {
+        if (subscribed.has(topic)) continue;
+        const res = await shop.admin("POST", "/webhooks", { topic, webhookSubscription: { callbackUrl: `https://probe.example.com/${topic.replace(/[^a-z_]/g, "-")}`, format: "JSON" } });
+        assert.equal(res.status, 201, `subscribing to ${topic}: ${JSON.stringify(res.json)}`);
+        subscribed.add(topic);
+      }
+    },
+    /** Everything the writes since the last call queued, as it would be sent. */
+    async collect(): Promise<Delivered[]> {
+      await deliverWebhooks(shop.db, config, { fetch: fetcher, now: new Date(Date.now() + 1000), limit: 500 });
+      return calls.splice(0).map((c) => ({ topic: c.headers["x-shopify-topic"], body: JSON.parse(c.body), raw: c.body, headers: c.headers, url: c.url }));
+    },
+    /** The one delivery of a topic since the last call (the test names what it expects). */
+    async one(topic: string): Promise<Delivered> {
+      const got = (await this.collect()).filter((d) => d.topic === topic);
+      assert.equal(got.length, 1, `expected one ${topic} delivery, got ${got.length}`);
+      return got[0];
+    },
+  };
+}
+
+const kind = (v: Json): "null" | "array" | "object" | "string" | "number" | "boolean" => (v === null ? "null" : Array.isArray(v) ? "array" : (typeof v as "object" | "string" | "number" | "boolean"));
+
+export type Allow = {
+  /** Paths (`line_items[].tax_lines`, `customer`) whose keys may differ from the sample, with the reason. Their children are not compared. */
+  skip?: Record<string, string>;
+  /** Paths where an empty array of ours is fine although the sample has an element, with the reason. */
+  emptyOk?: Record<string, string>;
+  /** Paths whose type may differ from the sample's, with the reason. */
+  typeOk?: Record<string, string>;
+  /** Keys we send that the sample does not have (the sample can be shorter than what Shopify sends), by path, with the reason. */
+  extra?: Record<string, string>;
+};
+
+/** What differs between a body and the topic's sample, as one line each. Empty when the body has the sample's shape. */
+export function shapeDifferences(topic: string, body: Json, allow: Allow = {}, sample: Json = SAMPLES[topic]): string[] {
+  if (sample === undefined) return [`no sample for ${topic}`];
+  const out: string[] = [];
+  const walk = (ours: Json, theirs: Json, path: string) => {
+    if (path in (allow.skip ?? {})) return;
+    const a = kind(ours);
+    const b = kind(theirs);
+    if (a === "null" || b === "null") return;
+    if (a !== b) { if (!(path in (allow.typeOk ?? {}))) out.push(`${path || "(body)"}: ${a} where Shopify has ${b}`); return; }
+    if (a === "array") {
+      const mine = ours as Json[];
+      const first = (theirs as Json[])[0];
+      if (first === undefined) return;
+      if (!mine.length) { if (!(`${path}[]` in (allow.emptyOk ?? {})) && !(path in (allow.emptyOk ?? {}))) out.push(`${path}: empty where the sample has an element`); return; }
+      for (const item of mine) walk(item, first, `${path}[]`);
+      return;
+    }
+    if (a === "object") {
+      const mine = ours as Record<string, Json>;
+      const sold = theirs as Record<string, Json>;
+      for (const k of Object.keys(sold)) if (!(k in mine)) out.push(`${path ? path + "." : ""}${k}: missing (Shopify sends it)`);
+      for (const k of Object.keys(mine)) if (!(k in sold) && !(`${path ? path + "." : ""}${k}` in (allow.extra ?? {}))) out.push(`${path ? path + "." : ""}${k}: extra (Shopify does not send it)`);
+      for (const k of Object.keys(sold)) if (k in mine) walk(mine[k], sold[k], `${path ? path + "." : ""}${k}`);
+    }
+  };
+  walk(body, sample, "");
+  return out;
+}
+
+/** Fails with the list of differences. */
+export function assertMatchesSample(topic: string, body: Json, allow: Allow = {}): void {
+  const diffs = shapeDifferences(topic, body, allow);
+  assert.deepEqual(diffs, [], `${topic} differs from the sample payload:\n${diffs.join("\n")}`);
+}

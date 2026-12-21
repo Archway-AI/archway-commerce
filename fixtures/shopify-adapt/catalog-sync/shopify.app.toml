@@ -1,0 +1,16 @@
+name = "Catalog Sync"
+handle = "catalog-sync"
+
+[access_scopes]
+scopes = "read_products, write_products"
+optional_scopes = ["read_themes"]
+
+[webhooks]
+api_version = "2026-10"
+
+[[webhooks.subscriptions]]
+topics = [
+  "products/update", # Refresh the local catalogue.
+  "themes/publish",
+]
+uri = "/hooks/catalog"

@@ -1,0 +1,1528 @@
+| operation | statements | in flight as Node saw it (ms) | of which BEGIN, COMMIT, set_config, savepoints (ms) | explained / not | in flight in the app, explained statements (ms) | same statements replayed from a bare client (ms) | Postgres planning (ms) | Postgres execution (ms) | slowest statement in Postgres (ms) |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| sf_search | 12 | 6276.8 | 0.0 | 12 / 0 | 6276.8 | 5159.2 | 19.5 | 5284.5 | 3340.75 |
+| sf_cart_create | 23 | 31.4 | 2.1 | 19 / 1 | 27.7 | 22.7 | 10.4 | 3.9 | 0.82 |
+| sf_cart_lines_add | 23 | 30.3 | 2.1 | 20 / 0 | 28.1 | 21.8 | 7.4 | 3.3 | 0.86 |
+| sf_cart_lines_update | 23 | 35.9 | 3.0 | 20 / 0 | 32.9 | 19.5 | 7.1 | 2.5 | 0.89 |
+| sf_cart_get | 21 | 30.5 | 2.4 | 18 / 0 | 28.1 | 20.1 | 7.2 | 2.6 | 0.92 |
+| sf_checkout_start | 41 | 43.9 | 3.8 | 33 / 2 | 37.4 | 25.7 | 9.0 | 4.5 | 0.96 |
+| sf_webhook | 95 | 205.9 | 4.8 | 79 / 11 | 166.8 | 60.3 | 20.6 | 12.7 | 2.27 |
+| ucp_search_catalog | 15 | 1875.5 | 0.0 | 15 / 0 | 1875.5 | 1693.0 | 11.2 | 1603.1 | 1572.46 |
+| ucp_create_cart | 20 | 19.4 | 1.5 | 16 / 1 | 17.1 | 20.3 | 6.0 | 2.8 | 0.98 |
+| ucp_update_cart | 49 | 44.0 | 3.6 | 40 / 0 | 40.3 | 46.3 | 17.2 | 5.6 | 0.86 |
+| ucp_get_cart | 17 | 15.7 | 1.0 | 14 / 0 | 14.7 | 20.5 | 5.5 | 2.1 | 0.83 |
+| ucp_create_checkout | 39 | 45.4 | 2.8 | 32 / 1 | 34.6 | 34.6 | 12.2 | 4.3 | 1.04 |
+| ucp_complete_checkout | 148 | 193.4 | 4.5 | 123 / 14 | 161.4 | 103.0 | 28.1 | 13.0 | 0.92 |
+
+=== sf_search: 12 statements, 6276.8 ms in flight, 12 explained (19.5 ms planning, 5284.5 ms execution), 0 not explained
+slowest statements as Node saw them:
+  3997.48 ms  select * from ((with f as materialized (select p.id, p.legacy_id, null::text as r, p.legacy_id as k0 from base.cm__products p where p.org_id = $1 and "p"."status" = 'active' and ("p"."published_at" is null or "p"."publis
+  2241.21 ms  select count(*) filter (where ( exists (select 1 from base.cm__variants v where v.org_id = p.org_id and v.product_id = p.id and (v.inventory_policy = 'continue' or not v.inventory_tracked or base.cm__variant_sellable(v.o
+     9.63 ms  select x.listing_id, v.id, v.legacy_id, v.product_id as owner_id, v.title, v.sku, v.barcode, v.position, v.price_minor, v.compare_at_minor, v.currency, v.media_id, v.taxable, v.requires_shipping, v.weight_grams, (v.inven
+     6.16 ms  select "variant_id", "option_id", "option_value_id" from "base"."cm__variant_option_values" where ("base"."cm__variant_option_values"."org_id" = $1 and "base"."cm__variant_option_values"."option_id" in (select "id" from
+     5.13 ms  select "key", "label", "position", "enabled" from "base"."cm__filter_settings" where "base"."cm__filter_settings"."org_id" = $1 order by "base"."cm__filter_settings"."position" asc, "base"."cm__filter_settings"."key" asc
+slowest statement inside Postgres (3340.75 ms execution, 6.40 ms planning): select * from ((with f as materialized (select p.id, p.legacy_id, null::text as r, p.legacy_id as k0 from base.cm__products p where p.org_id = $1 and "p"."status" = 'active' and ("p"."published_at" is null or "p"."published_at" <= now()) and (p.search @@ to_tsquery('simple', $2) or (p.title || ' ' |
+  | Append (actual time=3308.233..3310.201 rows=25.00 loops=1)
+  |   Buffers: shared hit=190062
+  |   CTE f
+  |     ->  Index Scan using cm__products_pkey on cm__products p (actual time=1499.684..3271.183 rows=5708.00 loops=1)
+  |           Index Cond: (org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid)
+  |           Filter: ((status = 'active'::text) AND ((published_at IS NULL) OR (published_at <= now())) AND ((search @@ '''wool'':*'::tsquery) OR (((((((((title || ' '::text) || description) || ' '::text) || vendor) || ' '::text) || product_type) || ' '::text) || array_to_string(tags, ' '::text)) ~~* '%wool%'::text)) AND ((ANY ((org_id = (hashed SubPlan 2).col1) AND (id = (hashed SubPlan 2).col2))) OR (ANY ((org_id = (hashed SubPlan 4).col1) AND (id = (hashed SubPlan 4).col2) AND (org_id = (hashed SubPlan 4).col3)))))
+  |           Rows Removed by Filter: 6797
+  |           Index Searches: 1
+  |           Buffers: shared hit=190059
+  |           SubPlan 2
+  |             ->  Seq Scan on cm__variants v (actual time=3.574..1467.142 rows=37777.00 loops=1)
+  |                   Filter: ((inventory_policy = 'continue'::text) OR (NOT inventory_tracked) OR (base.cm__variant_sellable(org_id, id, NULL::uuid) > 0))
+  |                   Rows Removed by Filter: 12223
+  |                   Buffers: shared hit=93881
+  |           SubPlan 4
+  |             ->  Hash Join (actual time=24.076..1734.187 rows=37777.00 loops=1)
+  |                   Hash Cond: ((v_1.org_id = lc.org_id) AND (v_1.product_id = lc.id))
+  |                   Buffers: shared hit=94815
+  |                   ->  Seq Scan on cm__variants v_1 (actual time=0.577..1684.609 rows=37777.00 loops=1)
+  |                         Filter: ((inventory_policy = 'continue'::text) OR (NOT inventory_tracked) OR (base.cm__variant_sellable(org_id, id, NULL::uuid) > 0))
+  |                         Rows Removed by Filter: 12223
+  |                         Buffers: shared hit=93342
+  |                   ->  Hash (actual time=23.297..23.299 rows=25000.00 loops=1)
+  |                         Buckets: 32768  Batches: 1  Memory Usage: 1829kB
+  |                         Buffers: shared hit=1473
+  |                         ->  Seq Scan on cm__products lc (actual time=0.034..13.949 rows=25000.00 loops=1)
+  |                               Buffers: shared hit=1473
+  |   InitPlan 6
+  |     ->  Aggregate (actual time=3275.038..3275.039 rows=1.00 loops=1)
+  |           Buffers: shared hit=190059
+  |           ->  CTE Scan on f f_1 (actual time=1499.692..3274.466 rows=5708.00 loops=1)
+  |                 Storage: Memory  Maximum Storage: 377kB
+  |                 Buffers: shared hit=190059
+  |   ->  Result (actual time=3308.232..3308.232 rows=1.00 loops=1)
+  |         Buffers: shared hit=190059
+  |   ->  Subquery Scan on "*SELECT* 2" (actual time=1.904..1.951 rows=24.00 loops=1)
+  |         Buffers: shared hit=3
+  |         ->  WindowAgg (actual time=1.899..1.941 rows=24.00 loops=1)
+  |               Window: w1 AS (ORDER BY x.k0 ROWS UNBOUNDED PRECEDING)
+  |               Storage: Memory  Maximum Storage: 17kB
+  |               Buffers: shared hit=3
+  |               ->  Subquery Scan on x (actual time=1.862..1.874 rows=24.00 loops=1)
+  |                     Buffers: shared hit=3
+  |                     ->  Limit (actual time=1.813..1.820 rows=24.00 loops=1)
+  |                           Buffers: shared hit=3
+  |                           ->  Sort (actual time=1.803..1.807 rows=24.00 loops=1)
+  |                                 Sort Key: f.k0
+  |                                 Sort Method: top-N heapsort  Memory: 27kB
+  |                                 Buffers: shared hit=3
+  |                                 ->  CTE Scan on f (actual time=0.001..0.798 rows=5708.00 loops=1)
+  |                                       Storage: Memory  Maximum Storage: 377kB
+  | Planning:
+  |   Buffers: shared hit=880
+  | Planning Time: 6.397 ms
+  | Execution Time: 3340.746 ms
+
+=== sf_cart_create: 23 statements, 31.4 ms in flight, 19 explained (10.4 ms planning, 3.9 ms execution), 1 not explained
+slowest statements as Node saw them:
+     6.87 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     3.37 ms  select x.listing_id, v.id, v.legacy_id, v.product_id as owner_id, v.title, v.sku, v.barcode, v.position, v.price_minor, v.compare_at_minor, v.currency, v.media_id, v.taxable, v.requires_shipping, v.weight_grams, (v.inven
+     1.78 ms  select "variant_id", "option_id", "option_value_id" from "base"."cm__variant_option_values" where ("base"."cm__variant_option_values"."org_id" = $1 and "base"."cm__variant_option_values"."option_id" in (select "id" from
+     1.64 ms  update "base"."cm__carts" set "currency" = $1, "buyer_email" = $2, "buyer_phone" = $3, "buyer_country" = $4, "verified_customer_id" = $5, "verified_session_id" = $6, "note" = $7, "attributes" = $8, "discount_codes" = $9,
+     1.62 ms  insert into "base"."cm__carts" ("org_id", "id", "token", "key_sha256", "currency", "buyer_email", "email_holder_id", "email_written_at", "buyer_phone", "buyer_country", "verified_customer_id", "verified_session_id", "not
+slowest statement inside Postgres (0.82 ms execution, 3.93 ms planning): select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryTracked", v.inventory_policy as "inventoryPolicy", case when p.published_at > now
+  | Nested Loop Left Join (actual time=0.399..0.530 rows=2.00 loops=1)
+  |   Buffers: shared hit=74
+  |   ->  Nested Loop Left Join (actual time=0.163..0.199 rows=2.00 loops=1)
+  |         Buffers: shared hit=21
+  |         ->  Nested Loop Left Join (actual time=0.150..0.179 rows=2.00 loops=1)
+  |               Buffers: shared hit=21
+  |               ->  Nested Loop (actual time=0.131..0.155 rows=2.00 loops=1)
+  |                     Buffers: shared hit=21
+  |                     ->  Nested Loop (actual time=0.112..0.127 rows=2.00 loops=1)
+  |                           Buffers: shared hit=15
+  |                           ->  Unique (actual time=0.093..0.098 rows=2.00 loops=1)
+  |                                 Buffers: shared hit=7
+  |                                 ->  Sort (actual time=0.091..0.093 rows=3.00 loops=1)
+  |                                       Sort Key: v2.id
+  |                                       Sort Method: quicksort  Memory: 25kB
+  |                                       Buffers: shared hit=7
+  |                                       ->  Append (actual time=0.041..0.082 rows=3.00 loops=1)
+  |                                             Buffers: shared hit=7
+  |                                             ->  Index Scan using cm__variants_org_id_legacy_id_key on cm__variants v2 (actual time=0.040..0.041 rows=1.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (legacy_id = ANY ('{900000001772}'::bigint[])))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=4
+  |                                             ->  Index Scan using cm__cart_lines_cart_ix on cm__cart_lines l (actual time=0.038..0.039 rows=2.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (cart_id = '01a2763b-40bf-7e91-b4cc-1294cf1e6599'::uuid))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=3
+  |                           ->  Index Scan using cm__variants_pkey on cm__variants v (actual time=0.011..0.011 rows=1.00 loops=2)
+  |                                 Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v2.id))
+  |                                 Index Searches: 2
+  |                                 Buffers: shared hit=8
+  |                     ->  Index Scan using cm__products_pkey on cm__products p (actual time=0.012..0.012 rows=1.00 loops=2)
+  |                           Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v.product_id))
+  |                           Index Searches: 2
+  |                           Buffers: shared hit=6
+  |               ->  Limit (actual time=0.010..0.010 rows=0.00 loops=2)
+  |                     ->  Sort (actual time=0.009..0.009 rows=0.00 loops=2)
+  |                           Sort Key: m0."position", m0.legacy_id
+  |                           Sort Method: quicksort  Memory: 25kB
+  |                           ->  Seq Scan on cm__media m0 (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                                 Filter: ((org_id = v.org_id) AND (kind = 'image'::text) AND ((id = v.media_id) OR ((v.media_id IS NULL) AND (product_id = v.product_id))))
+  |         ->  Aggregate (actual time=0.007..0.008 rows=1.00 loops=2)
+  |               ->  Sort (actual time=0.005..0.006 rows=0.00 loops=2)
+  |                     Sort Key: o."position", o.id
+  |                     Sort Method: quicksort  Memory: 25kB
+  |                     ->  Nested Loop (actual time=0.002..0.003 rows=0.00 loops=2)
+  |                           Join Filter: (choices.option_value_id = ov.id)
+  |                           ->  Nested Loop (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                                 Join Filter: (choices.option_id = o.id)
+  |                                 ->  Seq Scan on cm__variant_option_values choices (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                                       Filter: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                                 ->  Seq Scan on cm__product_options o (never executed)
+  |                                       Filter: ((org_id = v.org_id) AND (product_id = p.id))
+  |                           ->  Seq Scan on cm__product_option_values ov (never executed)
+  |                                 Filter: (org_id = v.org_id)
+  |   ->  Aggregate (actual time=0.038..0.039 rows=1.00 loops=2)
+  |         Buffers: shared hit=10
+  |         InitPlan 7
+  |           ->  Aggregate (actual time=0.019..0.019 rows=1.00 loops=2)
+  |                 Buffers: shared hit=4
+  |                 ->  Nested Loop (actual time=0.017..0.018 rows=0.00 loops=2)
+  |                       Join Filter: (rl.id = r.location_id)
+  |                       Buffers: shared hit=4
+  |                       ->  Nested Loop (actual time=0.017..0.017 rows=0.00 loops=2)
+  |                             Join Filter: (co.id = r.checkout_id)
+  |                             Buffers: shared hit=4
+  |                             ->  Index Scan using cm__inventory_reservations_active_ix on cm__inventory_reservations r (actual time=0.016..0.016 rows=0.00 loops=2)
+  |                                   Index Cond: (org_id = v.org_id)
+  |                                   Filter: (variant_id = v.id)
+  |                                   Index Searches: 2
+  |                                   Buffers: shared hit=4
+  |                             ->  Index Scan using cm__checkouts_one_open_per_cart on cm__checkouts co (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (cart_id = '01a2763b-40bf-7e91-b4cc-1294cf1e6599'::uuid))
+  |                                   Index Searches: 0
+  |                       ->  Seq Scan on cm__locations rl (never executed)
+  |                             Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |         ->  Nested Loop (actual time=0.012..0.013 rows=0.50 loops=2)
+  |               Join Filter: (i.location_id = loc.id)
+  |               Buffers: shared hit=6
+  |               ->  Index Scan using cm__inventory_levels_pkey on cm__inventory_levels i (actual time=0.007..0.007 rows=0.50 loops=2)
+  |                     Index Cond: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                     Index Searches: 2
+  |                     Buffers: shared hit=5
+  |               ->  Seq Scan on cm__locations loc (actual time=0.007..0.007 rows=1.00 loops=1)
+  |                     Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |                     Buffers: shared hit=1
+  |   SubPlan 1
+  |     ->  Seq Scan on cm__bundle_components bc (actual time=0.002..0.002 rows=0.00 loops=2)
+  |           Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |   SubPlan 3
+  |     ->  Aggregate (actual time=0.006..0.006 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                 Sort Key: bc_1."position", cv.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Nested Loop (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                       ->  Nested Loop (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                             ->  Seq Scan on cm__bundle_components bc_1 (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                                   Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |                             ->  Index Scan using cm__variants_pkey on cm__variants cv (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (id = bc_1.component_variant_id))
+  |                                   Index Searches: 0
+  |                       ->  Index Scan using cm__products_pkey on cm__products cp (never executed)
+  |                             Index Cond: ((org_id = v.org_id) AND (id = cv.product_id))
+  |                             Index Searches: 0
+  |   SubPlan 4
+  |     ->  Aggregate (actual time=0.032..0.032 rows=1.00 loops=2)
+  |           Buffers: shared hit=13
+  |           ->  Sort (actual time=0.027..0.027 rows=3.50 loops=2)
+  |                 Sort Key: cp_1.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=13
+  |                 ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_1 (actual time=0.017..0.021 rows=3.50 loops=2)
+  |                       Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                       Index Searches: 2
+  |                       Buffers: shared hit=13
+  |   SubPlan 5
+  |     ->  Aggregate (actual time=0.039..0.040 rows=1.00 loops=2)
+  |           Buffers: shared hit=27
+  |           ->  Sort (actual time=0.034..0.035 rows=3.50 loops=2)
+  |                 Sort Key: cp_2.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=27
+  |                 ->  Nested Loop (actual time=0.015..0.030 rows=3.50 loops=2)
+  |                       Join Filter: (cp_2.collection_id = c.id)
+  |                       Rows Removed by Join Filter: 28
+  |                       Buffers: shared hit=27
+  |                       ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_2 (actual time=0.003..0.005 rows=3.50 loops=2)
+  |                             Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                             Index Searches: 2
+  |                             Buffers: shared hit=13
+  |                       ->  Seq Scan on cm__collections c (actual time=0.004..0.005 rows=9.00 loops=7)
+  |                             Filter: (org_id = v.org_id)
+  |                             Buffers: shared hit=14
+  |   SubPlan 6
+  |     ->  Aggregate (actual time=0.019..0.019 rows=1.00 loops=2)
+  |           Buffers: shared hit=3
+  |           ->  Sort (actual time=0.018..0.018 rows=0.00 loops=2)
+  |                 Sort Key: sp.starts_at, sp.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=3
+  |                 ->  Seq Scan on cm__scheduled_prices sp (actual time=0.004..0.004 rows=0.00 loops=2)
+  |                       Filter: ((org_id = v.org_id) AND (variant_id = v.id) AND ((ends_at IS NULL) OR (ends_at > (now() - '00:01:00'::interval))))
+  | Planning:
+  |   Buffers: shared hit=258
+  | Planning Time: 3.927 ms
+  | Execution Time: 0.817 ms
+
+=== sf_cart_lines_add: 23 statements, 30.3 ms in flight, 20 explained (7.4 ms planning, 3.3 ms execution), 0 not explained
+slowest statements as Node saw them:
+     5.94 ms  select x.listing_id, v.id, v.legacy_id, v.product_id as owner_id, v.title, v.sku, v.barcode, v.position, v.price_minor, v.compare_at_minor, v.currency, v.media_id, v.taxable, v.requires_shipping, v.weight_grams, (v.inven
+     5.67 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     1.39 ms  select "org_id", "id", "legacy_id", "handle", "shopify_id", "title", "description", "description_html", "vendor", "product_type", "tags", "status", "is_gift_card", "is_final_sale", "category_id", "combined_listing_parent
+     1.24 ms  insert into "base"."cm__cart_lines" ("org_id", "id", "cart_id", "variant_id", "quantity", "attributes", "position", "selling_plan_id") values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict ("org_id","id") do update set "va
+     1.11 ms  commit
+slowest statement inside Postgres (0.86 ms execution, 3.81 ms planning): select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryTracked", v.inventory_policy as "inventoryPolicy", case when p.published_at > now
+  | Nested Loop Left Join (actual time=0.338..0.489 rows=2.00 loops=1)
+  |   Buffers: shared hit=69
+  |   ->  Nested Loop Left Join (actual time=0.160..0.203 rows=2.00 loops=1)
+  |         Buffers: shared hit=21
+  |         ->  Nested Loop Left Join (actual time=0.146..0.180 rows=2.00 loops=1)
+  |               Buffers: shared hit=21
+  |               ->  Nested Loop (actual time=0.127..0.154 rows=2.00 loops=1)
+  |                     Buffers: shared hit=21
+  |                     ->  Nested Loop (actual time=0.108..0.125 rows=2.00 loops=1)
+  |                           Buffers: shared hit=15
+  |                           ->  Unique (actual time=0.090..0.095 rows=2.00 loops=1)
+  |                                 Buffers: shared hit=7
+  |                                 ->  Sort (actual time=0.087..0.090 rows=3.00 loops=1)
+  |                                       Sort Key: v2.id
+  |                                       Sort Method: quicksort  Memory: 25kB
+  |                                       Buffers: shared hit=7
+  |                                       ->  Append (actual time=0.057..0.078 rows=3.00 loops=1)
+  |                                             Buffers: shared hit=7
+  |                                             ->  Index Scan using cm__variants_org_id_legacy_id_key on cm__variants v2 (actual time=0.056..0.057 rows=1.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (legacy_id = ANY ('{900000001536}'::bigint[])))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=4
+  |                                             ->  Index Scan using cm__cart_lines_cart_ix on cm__cart_lines l (actual time=0.016..0.017 rows=2.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (cart_id = '01a2763b-40bf-7e91-b4cc-1294cf1e6599'::uuid))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=3
+  |                           ->  Index Scan using cm__variants_pkey on cm__variants v (actual time=0.011..0.011 rows=1.00 loops=2)
+  |                                 Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v2.id))
+  |                                 Index Searches: 2
+  |                                 Buffers: shared hit=8
+  |                     ->  Index Scan using cm__products_pkey on cm__products p (actual time=0.012..0.012 rows=1.00 loops=2)
+  |                           Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v.product_id))
+  |                           Index Searches: 2
+  |                           Buffers: shared hit=6
+  |               ->  Limit (actual time=0.010..0.010 rows=0.00 loops=2)
+  |                     ->  Sort (actual time=0.009..0.009 rows=0.00 loops=2)
+  |                           Sort Key: m0."position", m0.legacy_id
+  |                           Sort Method: quicksort  Memory: 25kB
+  |                           ->  Seq Scan on cm__media m0 (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                                 Filter: ((org_id = v.org_id) AND (kind = 'image'::text) AND ((id = v.media_id) OR ((v.media_id IS NULL) AND (product_id = v.product_id))))
+  |         ->  Aggregate (actual time=0.008..0.009 rows=1.00 loops=2)
+  |               ->  Sort (actual time=0.006..0.007 rows=0.00 loops=2)
+  |                     Sort Key: o."position", o.id
+  |                     Sort Method: quicksort  Memory: 25kB
+  |                     ->  Nested Loop (actual time=0.003..0.003 rows=0.00 loops=2)
+  |                           Join Filter: (choices.option_value_id = ov.id)
+  |                           ->  Nested Loop (actual time=0.002..0.003 rows=0.00 loops=2)
+  |                                 Join Filter: (choices.option_id = o.id)
+  |                                 ->  Seq Scan on cm__variant_option_values choices (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                                       Filter: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                                 ->  Seq Scan on cm__product_options o (never executed)
+  |                                       Filter: ((org_id = v.org_id) AND (product_id = p.id))
+  |                           ->  Seq Scan on cm__product_option_values ov (never executed)
+  |                                 Filter: (org_id = v.org_id)
+  |   ->  Aggregate (actual time=0.033..0.034 rows=1.00 loops=2)
+  |         Buffers: shared hit=8
+  |         InitPlan 7
+  |           ->  Aggregate (actual time=0.007..0.008 rows=1.00 loops=2)
+  |                 Buffers: shared hit=2
+  |                 ->  Nested Loop (actual time=0.006..0.007 rows=0.00 loops=2)
+  |                       Join Filter: (rl.id = r.location_id)
+  |                       Buffers: shared hit=2
+  |                       ->  Nested Loop (actual time=0.005..0.006 rows=0.00 loops=2)
+  |                             Join Filter: (co.id = r.checkout_id)
+  |                             Buffers: shared hit=2
+  |                             ->  Index Scan using cm__inventory_reservations_active_ix on cm__inventory_reservations r (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                                   Index Cond: (org_id = v.org_id)
+  |                                   Filter: (variant_id = v.id)
+  |                                   Index Searches: 2
+  |                                   Buffers: shared hit=2
+  |                             ->  Index Scan using cm__checkouts_one_open_per_cart on cm__checkouts co (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (cart_id = '01a2763b-40bf-7e91-b4cc-1294cf1e6599'::uuid))
+  |                                   Index Searches: 0
+  |                       ->  Seq Scan on cm__locations rl (never executed)
+  |                             Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |         ->  Nested Loop (actual time=0.017..0.017 rows=0.50 loops=2)
+  |               Join Filter: (i.location_id = loc.id)
+  |               Buffers: shared hit=6
+  |               ->  Index Scan using cm__inventory_levels_pkey on cm__inventory_levels i (actual time=0.010..0.011 rows=0.50 loops=2)
+  |                     Index Cond: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                     Index Searches: 2
+  |                     Buffers: shared hit=5
+  |               ->  Seq Scan on cm__locations loc (actual time=0.009..0.009 rows=1.00 loops=1)
+  |                     Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |                     Buffers: shared hit=1
+  |   SubPlan 1
+  |     ->  Seq Scan on cm__bundle_components bc (actual time=0.002..0.002 rows=0.00 loops=2)
+  |           Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |   SubPlan 3
+  |     ->  Aggregate (actual time=0.006..0.007 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                 Sort Key: bc_1."position", cv.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Nested Loop (actual time=0.002..0.003 rows=0.00 loops=2)
+  |                       ->  Nested Loop (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                             ->  Seq Scan on cm__bundle_components bc_1 (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                                   Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |                             ->  Index Scan using cm__variants_pkey on cm__variants cv (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (id = bc_1.component_variant_id))
+  |                                   Index Searches: 0
+  |                       ->  Index Scan using cm__products_pkey on cm__products cp (never executed)
+  |                             Index Cond: ((org_id = v.org_id) AND (id = cv.product_id))
+  |                             Index Searches: 0
+  |   SubPlan 4
+  |     ->  Aggregate (actual time=0.026..0.027 rows=1.00 loops=2)
+  |           Buffers: shared hit=13
+  |           ->  Sort (actual time=0.020..0.020 rows=3.50 loops=2)
+  |                 Sort Key: cp_1.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=13
+  |                 ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_1 (actual time=0.011..0.016 rows=3.50 loops=2)
+  |                       Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                       Index Searches: 2
+  |                       Buffers: shared hit=13
+  |   SubPlan 5
+  |     ->  Aggregate (actual time=0.039..0.039 rows=1.00 loops=2)
+  |           Buffers: shared hit=27
+  |           ->  Sort (actual time=0.034..0.035 rows=3.50 loops=2)
+  |                 Sort Key: cp_2.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=27
+  |                 ->  Nested Loop (actual time=0.013..0.030 rows=3.50 loops=2)
+  |                       Join Filter: (cp_2.collection_id = c.id)
+  |                       Rows Removed by Join Filter: 28
+  |                       Buffers: shared hit=27
+  |                       ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_2 (actual time=0.003..0.006 rows=3.50 loops=2)
+  |                             Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                             Index Searches: 2
+  |                             Buffers: shared hit=13
+  |                       ->  Seq Scan on cm__collections c (actual time=0.003..0.005 rows=9.00 loops=7)
+  |                             Filter: (org_id = v.org_id)
+  |                             Buffers: shared hit=14
+  |   SubPlan 6
+  |     ->  Aggregate (actual time=0.007..0.007 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.006..0.006 rows=0.00 loops=2)
+  |                 Sort Key: sp.starts_at, sp.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Seq Scan on cm__scheduled_prices sp (actual time=0.001..0.002 rows=0.00 loops=2)
+  |                       Filter: ((org_id = v.org_id) AND (variant_id = v.id) AND ((ends_at IS NULL) OR (ends_at > (now() - '00:01:00'::interval))))
+  | Planning:
+  |   Buffers: shared hit=30
+  | Planning Time: 3.809 ms
+  | Execution Time: 0.864 ms
+
+=== sf_cart_lines_update: 23 statements, 35.9 ms in flight, 20 explained (7.1 ms planning, 2.5 ms execution), 0 not explained
+slowest statements as Node saw them:
+     8.70 ms  select "org_id", "id", "legacy_id", "handle", "shopify_id", "title", "description", "description_html", "vendor", "product_type", "tags", "status", "is_gift_card", "is_final_sale", "category_id", "combined_listing_parent
+     6.37 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     2.95 ms  select x.listing_id, v.id, v.legacy_id, v.product_id as owner_id, v.title, v.sku, v.barcode, v.position, v.price_minor, v.compare_at_minor, v.currency, v.media_id, v.taxable, v.requires_shipping, v.weight_grams, (v.inven
+     2.11 ms  update "base"."cm__carts" set "currency" = $1, "buyer_email" = $2, "buyer_phone" = $3, "buyer_country" = $4, "verified_customer_id" = $5, "verified_session_id" = $6, "note" = $7, "attributes" = $8, "discount_codes" = $9,
+     1.99 ms  commit
+slowest statement inside Postgres (0.89 ms execution, 4.07 ms planning): select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryTracked", v.inventory_policy as "inventoryPolicy", case when p.published_at > now
+  | Nested Loop Left Join (actual time=0.343..0.515 rows=2.00 loops=1)
+  |   Buffers: shared hit=67
+  |   ->  Nested Loop Left Join (actual time=0.135..0.187 rows=2.00 loops=1)
+  |         Buffers: shared hit=19
+  |         ->  Nested Loop Left Join (actual time=0.118..0.158 rows=2.00 loops=1)
+  |               Buffers: shared hit=19
+  |               ->  Nested Loop (actual time=0.094..0.125 rows=2.00 loops=1)
+  |                     Buffers: shared hit=19
+  |                     ->  Nested Loop (actual time=0.074..0.093 rows=2.00 loops=1)
+  |                           Buffers: shared hit=13
+  |                           ->  Unique (actual time=0.053..0.058 rows=2.00 loops=1)
+  |                                 Buffers: shared hit=5
+  |                                 ->  Sort (actual time=0.051..0.053 rows=2.00 loops=1)
+  |                                       Sort Key: v2.id
+  |                                       Sort Method: quicksort  Memory: 25kB
+  |                                       Buffers: shared hit=5
+  |                                       ->  Append (actual time=0.037..0.040 rows=2.00 loops=1)
+  |                                             Buffers: shared hit=5
+  |                                             ->  Index Scan using cm__variants_shopify_id on cm__variants v2 (actual time=0.014..0.014 rows=0.00 loops=1)
+  |                                                   Index Cond: (org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid)
+  |                                                   Filter: (legacy_id = ANY ('{}'::bigint[]))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=2
+  |                                             ->  Index Scan using cm__cart_lines_cart_ix on cm__cart_lines l (actual time=0.022..0.023 rows=2.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (cart_id = '01a2763b-40bf-7e91-b4cc-1294cf1e6599'::uuid))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=3
+  |                           ->  Index Scan using cm__variants_pkey on cm__variants v (actual time=0.013..0.013 rows=1.00 loops=2)
+  |                                 Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v2.id))
+  |                                 Index Searches: 2
+  |                                 Buffers: shared hit=8
+  |                     ->  Index Scan using cm__products_pkey on cm__products p (actual time=0.013..0.013 rows=1.00 loops=2)
+  |                           Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v.product_id))
+  |                           Index Searches: 2
+  |                           Buffers: shared hit=6
+  |               ->  Limit (actual time=0.013..0.013 rows=0.00 loops=2)
+  |                     ->  Sort (actual time=0.011..0.012 rows=0.00 loops=2)
+  |                           Sort Key: m0."position", m0.legacy_id
+  |                           Sort Method: quicksort  Memory: 25kB
+  |                           ->  Seq Scan on cm__media m0 (actual time=0.007..0.007 rows=0.00 loops=2)
+  |                                 Filter: ((org_id = v.org_id) AND (kind = 'image'::text) AND ((id = v.media_id) OR ((v.media_id IS NULL) AND (product_id = v.product_id))))
+  |         ->  Aggregate (actual time=0.011..0.011 rows=1.00 loops=2)
+  |               ->  Sort (actual time=0.007..0.008 rows=0.00 loops=2)
+  |                     Sort Key: o."position", o.id
+  |                     Sort Method: quicksort  Memory: 25kB
+  |                     ->  Nested Loop (actual time=0.003..0.004 rows=0.00 loops=2)
+  |                           Join Filter: (choices.option_value_id = ov.id)
+  |                           ->  Nested Loop (actual time=0.003..0.003 rows=0.00 loops=2)
+  |                                 Join Filter: (choices.option_id = o.id)
+  |                                 ->  Seq Scan on cm__variant_option_values choices (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                                       Filter: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                                 ->  Seq Scan on cm__product_options o (never executed)
+  |                                       Filter: ((org_id = v.org_id) AND (product_id = p.id))
+  |                           ->  Seq Scan on cm__product_option_values ov (never executed)
+  |                                 Filter: (org_id = v.org_id)
+  |   ->  Aggregate (actual time=0.039..0.040 rows=1.00 loops=2)
+  |         Buffers: shared hit=8
+  |         InitPlan 7
+  |           ->  Aggregate (actual time=0.012..0.012 rows=1.00 loops=2)
+  |                 Buffers: shared hit=2
+  |                 ->  Nested Loop (actual time=0.010..0.011 rows=0.00 loops=2)
+  |                       Join Filter: (rl.id = r.location_id)
+  |                       Buffers: shared hit=2
+  |                       ->  Nested Loop (actual time=0.009..0.010 rows=0.00 loops=2)
+  |                             Join Filter: (co.id = r.checkout_id)
+  |                             Buffers: shared hit=2
+  |                             ->  Index Scan using cm__inventory_reservations_active_ix on cm__inventory_reservations r (actual time=0.008..0.008 rows=0.00 loops=2)
+  |                                   Index Cond: (org_id = v.org_id)
+  |                                   Filter: (variant_id = v.id)
+  |                                   Index Searches: 2
+  |                                   Buffers: shared hit=2
+  |                             ->  Index Scan using cm__checkouts_one_open_per_cart on cm__checkouts co (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (cart_id = '01a2763b-40bf-7e91-b4cc-1294cf1e6599'::uuid))
+  |                                   Index Searches: 0
+  |                       ->  Seq Scan on cm__locations rl (never executed)
+  |                             Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |         ->  Nested Loop (actual time=0.017..0.018 rows=0.50 loops=2)
+  |               Join Filter: (i.location_id = loc.id)
+  |               Buffers: shared hit=6
+  |               ->  Index Scan using cm__inventory_levels_pkey on cm__inventory_levels i (actual time=0.011..0.011 rows=0.50 loops=2)
+  |                     Index Cond: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                     Index Searches: 2
+  |                     Buffers: shared hit=5
+  |               ->  Seq Scan on cm__locations loc (actual time=0.009..0.009 rows=1.00 loops=1)
+  |                     Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |                     Buffers: shared hit=1
+  |   SubPlan 1
+  |     ->  Seq Scan on cm__bundle_components bc (actual time=0.002..0.003 rows=0.00 loops=2)
+  |           Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |   SubPlan 3
+  |     ->  Aggregate (actual time=0.008..0.009 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.007..0.007 rows=0.00 loops=2)
+  |                 Sort Key: bc_1."position", cv.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Nested Loop (actual time=0.002..0.003 rows=0.00 loops=2)
+  |                       ->  Nested Loop (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                             ->  Seq Scan on cm__bundle_components bc_1 (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                                   Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |                             ->  Index Scan using cm__variants_pkey on cm__variants cv (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (id = bc_1.component_variant_id))
+  |                                   Index Searches: 0
+  |                       ->  Index Scan using cm__products_pkey on cm__products cp (never executed)
+  |                             Index Cond: ((org_id = v.org_id) AND (id = cv.product_id))
+  |                             Index Searches: 0
+  |   SubPlan 4
+  |     ->  Aggregate (actual time=0.028..0.029 rows=1.00 loops=2)
+  |           Buffers: shared hit=13
+  |           ->  Sort (actual time=0.022..0.022 rows=3.50 loops=2)
+  |                 Sort Key: cp_1.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=13
+  |                 ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_1 (actual time=0.013..0.018 rows=3.50 loops=2)
+  |                       Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                       Index Searches: 2
+  |                       Buffers: shared hit=13
+  |   SubPlan 5
+  |     ->  Aggregate (actual time=0.043..0.043 rows=1.00 loops=2)
+  |           Buffers: shared hit=27
+  |           ->  Sort (actual time=0.037..0.038 rows=3.50 loops=2)
+  |                 Sort Key: cp_2.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=27
+  |                 ->  Nested Loop (actual time=0.015..0.032 rows=3.50 loops=2)
+  |                       Join Filter: (cp_2.collection_id = c.id)
+  |                       Rows Removed by Join Filter: 28
+  |                       Buffers: shared hit=27
+  |                       ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_2 (actual time=0.004..0.006 rows=3.50 loops=2)
+  |                             Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                             Index Searches: 2
+  |                             Buffers: shared hit=13
+  |                       ->  Seq Scan on cm__collections c (actual time=0.004..0.005 rows=9.00 loops=7)
+  |                             Filter: (org_id = v.org_id)
+  |                             Buffers: shared hit=14
+  |   SubPlan 6
+  |     ->  Aggregate (actual time=0.007..0.007 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.006..0.006 rows=0.00 loops=2)
+  |                 Sort Key: sp.starts_at, sp.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Seq Scan on cm__scheduled_prices sp (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                       Filter: ((org_id = v.org_id) AND (variant_id = v.id) AND ((ends_at IS NULL) OR (ends_at > (now() - '00:01:00'::interval))))
+  | Planning:
+  |   Buffers: shared hit=33
+  | Planning Time: 4.068 ms
+  | Execution Time: 0.893 ms
+
+=== sf_cart_get: 21 statements, 30.5 ms in flight, 18 explained (7.2 ms planning, 2.6 ms execution), 0 not explained
+slowest statements as Node saw them:
+     7.13 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     3.31 ms  select x.listing_id, v.id, v.legacy_id, v.product_id as owner_id, v.title, v.sku, v.barcode, v.position, v.price_minor, v.compare_at_minor, v.currency, v.media_id, v.taxable, v.requires_shipping, v.weight_grams, (v.inven
+     2.13 ms  select "org_id", "id", "token", "key_sha256", "currency", "buyer_email", "email_holder_id", "email_written_at", "buyer_phone", "buyer_country", "verified_customer_id", "verified_session_id", "note", "attributes", "discou
+     1.38 ms  select set_config('app.org_id', $1, true), set_config('statement_timeout', $2, true), set_config('lock_timeout', $3, true), set_config('idle_in_transaction_session_timeout', $4, true)
+     1.34 ms  select "org_id", "id", "legacy_id", "product_id", "name", "position" from "base"."cm__product_options" where ("base"."cm__product_options"."org_id" = $1 and "base"."cm__product_options"."product_id" in ($2, $3)) order by
+slowest statement inside Postgres (0.92 ms execution, 1.43 ms planning): select x.listing_id, v.id, v.legacy_id, v.product_id as owner_id, v.title, v.sku, v.barcode, v.position, v.price_minor, v.compare_at_minor, v.currency, v.media_id, v.taxable, v.requires_shipping, v.weight_grams, (v.inventory_policy = 'continue' or not v.inventory_tracked or base.cm__variant_sellable
+  | Sort (actual time=0.786..0.792 rows=4.00 loops=1)
+  |   Sort Key: v2.product_id, v."position", owner.legacy_id, v.legacy_id
+  |   Sort Method: quicksort  Memory: 25kB
+  |   Buffers: shared hit=50
+  |   ->  Nested Loop (actual time=0.405..0.772 rows=4.00 loops=1)
+  |         Buffers: shared hit=50
+  |         ->  Nested Loop (actual time=0.088..0.121 rows=4.00 loops=1)
+  |               Buffers: shared hit=26
+  |               ->  Unique (actual time=0.072..0.080 rows=4.00 loops=1)
+  |                     Buffers: shared hit=10
+  |                     ->  Sort (actual time=0.071..0.074 rows=4.00 loops=1)
+  |                           Sort Key: v2.id, v2.product_id
+  |                           Sort Method: quicksort  Memory: 25kB
+  |                           Buffers: shared hit=10
+  |                           ->  Append (actual time=0.038..0.064 rows=4.00 loops=1)
+  |                                 Buffers: shared hit=10
+  |                                 ->  Index Scan using cm__variants_product_ix on cm__variants v2 (actual time=0.037..0.048 rows=4.00 loops=1)
+  |                                       Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (product_id = ANY ('{ca7a0000-0001-4000-8000-000000000300,ca7a0000-0001-4000-8000-000000000376}'::uuid[])))
+  |                                       Index Searches: 2
+  |                                       Buffers: shared hit=8
+  |                                 ->  Nested Loop (actual time=0.012..0.013 rows=0.00 loops=1)
+  |                                       Buffers: shared hit=2
+  |                                       ->  Index Scan using cm__products_parent_ix on cm__products child (actual time=0.012..0.012 rows=0.00 loops=1)
+  |                                             Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (combined_listing_parent_id = ANY ('{ca7a0000-0001-4000-8000-000000000300,ca7a0000-0001-4000-8000-000000000376}'::uuid[])))
+  |                                             Index Searches: 1
+  |                                             Buffers: shared hit=2
+  |                                       ->  Index Scan using cm__variants_product_ix on cm__variants v2_1 (never executed)
+  |                                             Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (product_id = child.id))
+  |                                             Index Searches: 0
+  |               ->  Index Scan using cm__variants_pkey on cm__variants v (actual time=0.008..0.008 rows=1.00 loops=4)
+  |                     Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v2.id))
+  |                     Index Searches: 4
+  |                     Buffers: shared hit=16
+  |         ->  Index Scan using cm__products_pkey on cm__products owner (actual time=0.007..0.007 rows=1.00 loops=4)
+  |               Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v.product_id))
+  |               Index Searches: 4
+  |               Buffers: shared hit=12
+  |         SubPlan 1
+  |           ->  Aggregate (actual time=0.026..0.026 rows=1.00 loops=4)
+  |                 ->  Sort (actual time=0.024..0.024 rows=0.00 loops=4)
+  |                       Sort Key: bc."position", bc.component_variant_id
+  |                       Sort Method: quicksort  Memory: 25kB
+  |                       ->  Seq Scan on cm__bundle_components bc (actual time=0.001..0.001 rows=0.00 loops=4)
+  |                             Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |         SubPlan 2
+  |           ->  Aggregate (actual time=0.004..0.004 rows=1.00 loops=4)
+  |                 ->  Sort (actual time=0.003..0.003 rows=0.00 loops=4)
+  |                       Sort Key: bc_1.bundle_variant_id
+  |                       Sort Method: quicksort  Memory: 25kB
+  |                       ->  Seq Scan on cm__bundle_components bc_1 (actual time=0.000..0.001 rows=0.00 loops=4)
+  |                             Filter: ((org_id = v.org_id) AND (component_variant_id = v.id))
+  | Planning:
+  |   Buffers: shared hit=9
+  | Planning Time: 1.429 ms
+  | Execution Time: 0.923 ms
+
+=== sf_checkout_start: 41 statements, 43.9 ms in flight, 33 explained (9.0 ms planning, 4.5 ms execution), 2 not explained
+slowest statements as Node saw them:
+     5.18 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     2.32 ms  select "id" from "base"."cm__customers" where ("base"."cm__customers"."org_id" = $1 and "base"."cm__customers"."email" = $2)
+     1.77 ms  select "base"."cm__bundle_components"."bundle_variant_id", "base"."cm__bundle_components"."component_variant_id", "base"."cm__bundle_components"."quantity", "base"."cm__variants"."inventory_tracked", "base"."cm__variants
+     1.61 ms  insert into "base"."cm__checkouts" ("org_id", "id", "cart_id", "cart_version", "stripe_session_id", "gift_card_minor", "tax_calculation_id", "tax_transaction_id", "gift_delivery_address", "status", "currency", "subtotal_
+     1.29 ms  select "org_id", "id", "zone_id", "name", "kind", "amount_minor", "min_weight_grams", "max_weight_grams", "min_subtotal_minor", "max_subtotal_minor", "free_over_minor", "position", "active", "version" from "base"."cm__sh
+slowest statement inside Postgres (0.96 ms execution, 0.10 ms planning): update "base"."cm__inventory_levels" set "reserved" = "base"."cm__inventory_levels"."reserved" + $1, "version" = "base"."cm__inventory_levels"."version" + 1 where ("base"."cm__inventory_levels"."org_id" = $2 and "base"."cm__inventory_levels"."variant_id" = $3 and "base"."cm__inventory_levels"."locat
+  | Update on cm__inventory_levels (actual time=0.660..0.660 rows=0.00 loops=1)
+  |   Buffers: shared hit=39
+  |   ->  Index Scan using cm__inventory_levels_pkey on cm__inventory_levels (actual time=0.044..0.046 rows=1.00 loops=1)
+  |         Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (variant_id = 'ca7a0000-0002-4000-8000-000000000600'::uuid) AND (location_id = 'ca7a0000-0009-4000-8000-000000000001'::uuid))
+  |         Index Searches: 1
+  |         Buffers: shared hit=3
+  | Planning:
+  |   Buffers: shared hit=3
+  | Planning Time: 0.102 ms
+  | Trigger cm__inventory_levels_low_stock: time=0.248 calls=1
+  | Trigger cm__stock_at_active_location: time=0.332 calls=1
+  | Execution Time: 0.965 ms
+
+=== sf_webhook: 95 statements, 205.9 ms in flight, 79 explained (20.6 ms planning, 12.7 ms execution), 11 not explained
+slowest statements as Node saw them:
+    10.70 ms  update "base"."cm__outbox" set attempts = attempts + 1, next_attempt_at = $1 where (org_id, id) in ( select org_id, id from "base"."cm__outbox" where org_id = $2 and delivered_at is null and next_attempt_at <= clock_time
+     6.29 ms  insert into "base"."cm__outbox" ("org_id", "id", "topic", "payload", "email_recipient", "email_envelope", "created_at", "delivered_at", "attempts", "next_attempt_at", "last_error", "audience_installation_id", "subject_cu
+     5.66 ms  select "base"."cm__refund_lines"."order_line_id", sum("base"."cm__refund_lines"."quantity")::int from "base"."cm__refund_lines" inner join "base"."cm__refunds" on ("base"."cm__refunds"."org_id" = "base"."cm__refund_lines
+     5.56 ms  insert into "base"."cm__outbox" ("org_id", "id", "topic", "payload", "email_recipient", "email_envelope", "created_at", "delivered_at", "attempts", "next_attempt_at", "last_error", "audience_installation_id", "subject_cu
+     5.34 ms  select "base"."cm__refund_lines"."order_line_id", sum("base"."cm__refund_lines"."quantity")::int from "base"."cm__refund_lines" inner join "base"."cm__refunds" on ("base"."cm__refunds"."org_id" = "base"."cm__refund_lines
+slowest statement inside Postgres (2.27 ms execution, 1.50 ms planning): update "base"."cm__outbox" set attempts = attempts + 1, next_attempt_at = $1 where (org_id, id) in ( select org_id, id from "base"."cm__outbox" where org_id = $2 and delivered_at is null and next_attempt_at <= clock_timestamp() and attempts < $3 and topic in ($4, $5, $6, $7, $8, $9, $10, $11, $12, $
+  | Update on cm__outbox (actual time=2.088..2.099 rows=1.00 loops=1)
+  |   Buffers: shared hit=114
+  |   ->  Nested Loop (actual time=1.150..1.160 rows=1.00 loops=1)
+  |         Buffers: shared hit=86
+  |         ->  HashAggregate (actual time=1.134..1.142 rows=1.00 loops=1)
+  |               Group Key: "ANY_subquery".org_id, "ANY_subquery".id
+  |               Batches: 1  Memory Usage: 32kB
+  |               Buffers: shared hit=83
+  |               ->  Subquery Scan on "ANY_subquery" (actual time=1.123..1.130 rows=1.00 loops=1)
+  |                     Buffers: shared hit=83
+  |                     ->  Limit (actual time=1.115..1.121 rows=1.00 loops=1)
+  |                           Buffers: shared hit=83
+  |                           ->  LockRows (actual time=1.113..1.119 rows=1.00 loops=1)
+  |                                 Buffers: shared hit=83
+  |                                 ->  Sort (actual time=1.100..1.104 rows=1.00 loops=1)
+  |                                       Sort Key: cm__outbox_1.next_attempt_at, cm__outbox_1.created_at, cm__outbox_1.id
+  |                                       Sort Method: quicksort  Memory: 25kB
+  |                                       Buffers: shared hit=82
+  |                                       ->  Bitmap Heap Scan on cm__outbox cm__outbox_1 (actual time=1.087..1.092 rows=1.00 loops=1)
+  |                                             Recheck Cond: ((delivered_at IS NULL) AND (org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid))
+  |                                             Filter: ((attempts < 12) AND ((topic <> 'gift_cards/create'::text) OR (email_envelope IS NOT NULL)) AND (next_attempt_at <= clock_timestamp()) AND (topic = ANY ('{orders/create,orders/edited,refunds/create,fulfillments/create,fulfillments/update,checkouts/abandoned,disputes/create,orders/cancelled,returns/receive,gift_cards/create,draft_orders/update,staff_notifications/new_order,customer_invites/create,staff_notifications/webhook_removed}'::text[])) AND (COALESCE((payload ->> 'imported'::text), ''::text) <> 'true'::text) AND ((topic <> 'draft_orders/update'::text) OR (((payload ->> 'invoice_url'::text) IS NOT NULL) AND ((payload ->> 'status'::text) = 'completed'::text))) AND ((topic <> 'orders/create'::text) OR (NOT EXISTS(SubPlan 1))) AND ((created_at > '2026-12-07 20:25:24.838+00'::timestamp with time zone) OR ((topic = 'orders/create'::text) AND EXISTS(SubPlan 3))))
+  |                                             Rows Removed by Filter: 114
+  |                                             Heap Blocks: exact=54
+  |                                             Buffers: shared hit=82
+  |                                             ->  BitmapAnd (actual time=0.747..0.749 rows=0.00 loops=1)
+  |                                                   Buffers: shared hit=23
+  |                                                   ->  Bitmap Index Scan on cm__outbox_pending_ix (actual time=0.647..0.647 rows=7235.00 loops=1)
+  |                                                         Index Searches: 1
+  |                                                         Buffers: shared hit=20
+  |                                                   ->  Bitmap Index Scan on cm__outbox_pkey (actual time=0.036..0.036 rows=197.00 loops=1)
+  |                                                         Index Cond: (org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid)
+  |                                                         Index Searches: 1
+  |                                                         Buffers: shared hit=3
+  |                                             SubPlan 1
+  |                                               ->  Index Scan using cm__orders_org_id_legacy_id_key on cm__orders o (actual time=0.031..0.031 rows=0.00 loops=1)
+  |                                                     Index Cond: ((org_id = cm__outbox_1.org_id) AND (legacy_id = CASE WHEN ((cm__outbox_1.payload ->> 'id'::text) ~ '^[0-9]{1,18}$'::text) THEN ((cm__outbox_1.payload ->> 'id'::text))::bigint ELSE NULL::bigint END))
+  |                                                     Filter: ((status <> 'cancelled'::text) AND ((financial_status = 'pending'::text) OR (hold_reason IS NOT NULL)))
+  |                                                     Rows Removed by Filter: 1
+  |                                                     Index Searches: 1
+  |                                                     Buffers: shared hit=5
+  |                                             SubPlan 3
+  |                                               ->  Index Scan using cm__orders_org_id_legacy_id_key on cm__orders o_1 (never executed)
+  |                                                     Index Cond: ((org_id = cm__outbox_1.org_id) AND (legacy_id = CASE WHEN ((cm__outbox_1.payload ->> 'id'::text) ~ '^[0-9]{1,18}$'::text) THEN ((cm__outbox_1.payload ->> 'id'::text))::bigint ELSE NULL::bigint END))
+  |                                                     Filter: (updated_at > '2026-12-07 20:25:24.838+00'::timestamp with time zone)
+  |                                                     Index Searches: 0
+  |         ->  Index Scan using cm__outbox_pkey on cm__outbox (actual time=0.011..0.011 rows=1.00 loops=1)
+  |               Index Cond: ((org_id = "ANY_subquery".org_id) AND (id = "ANY_subquery".id))
+  |               Index Searches: 1
+  |               Buffers: shared hit=3
+  | Planning:
+  |   Buffers: shared hit=89
+  | Planning Time: 1.497 ms
+  | Execution Time: 2.265 ms
+
+=== ucp_search_catalog: 15 statements, 1875.5 ms in flight, 15 explained (11.2 ms planning, 1603.1 ms execution), 0 not explained
+slowest statements as Node saw them:
+  1807.87 ms  select count(*) filter (where ( exists (select 1 from base.cm__variants v where v.org_id = p.org_id and v.product_id = p.id and (v.inventory_policy = 'continue' or not v.inventory_tracked or base.cm__variant_sellable(v.o
+    33.28 ms  select * from ((with f as materialized (select p.id, p.legacy_id, null::text as r, p.legacy_id as k0 from base.cm__products p where p.org_id = $1 and "p"."status" = 'active' and ("p"."published_at" is null or "p"."publis
+     8.31 ms  select x.listing_id, v.id, v.legacy_id, v.product_id as owner_id, v.title, v.sku, v.barcode, v.position, v.price_minor, v.compare_at_minor, v.currency, v.media_id, v.taxable, v.requires_shipping, v.weight_grams, (v.inven
+     8.01 ms  select * from base.cm_preorg_storefront_token($1, $2)
+     2.69 ms  select "base"."cm__shop_settings"."settings", "base"."cm__shops"."currency", "base"."cm__shops"."tax_mode", "base"."cm__shop_secrets"."name", "base"."cm__shop_secrets"."key_id", "base"."cm__shop_secrets"."ciphertext" fro
+slowest statement inside Postgres (1572.46 ms execution, 7.14 ms planning): select count(*) filter (where ( exists (select 1 from base.cm__variants v where v.org_id = p.org_id and v.product_id = p.id and (v.inventory_policy = 'continue' or not v.inventory_tracked or base.cm__variant_sellable(v.org_id, v.id) > 0)) or exists (select 1 from base.cm__variants v join base.cm__pr
+  | Aggregate (actual time=1565.074..1565.080 rows=1.00 loops=1)
+  |   Buffers: shared hit=127271
+  |   ->  Bitmap Heap Scan on cm__products p (actual time=684.961..713.271 rows=5939.00 loops=1)
+  |         Recheck Cond: (org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid)
+  |         Filter: ((status = 'active'::text) AND ((published_at IS NULL) OR (published_at <= now())) AND ((search @@ '''canvas'':*'::tsquery) OR (((((((((title || ' '::text) || description) || ' '::text) || vendor) || ' '::text) || product_type) || ' '::text) || array_to_string(tags, ' '::text)) ~~* '%canvas%'::text)))
+  |         Rows Removed by Filter: 6566
+  |         Heap Blocks: exact=742
+  |         Buffers: shared hit=819
+  |         ->  Bitmap Index Scan on cm__products_pkey (actual time=1.022..1.023 rows=12505.00 loops=1)
+  |               Index Cond: (org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid)
+  |               Index Searches: 1
+  |               Buffers: shared hit=77
+  |   SubPlan 1
+  |     ->  Index Scan using cm__variants_product_ix on cm__variants v (actual time=0.055..0.055 rows=0.94 loops=5939)
+  |           Index Cond: ((org_id = p.org_id) AND (product_id = p.id))
+  |           Filter: ((inventory_policy = 'continue'::text) OR (NOT inventory_tracked) OR (base.cm__variant_sellable(org_id, id, NULL::uuid) > 0))
+  |           Rows Removed by Filter: 0
+  |           Index Searches: 5939
+  |           Buffers: shared hit=38346
+  |   SubPlan 3
+  |     ->  Nested Loop (actual time=0.006..0.006 rows=0.02 loops=355)
+  |           Buffers: shared hit=776
+  |           ->  Index Scan using cm__products_parent_ix on cm__products lc (actual time=0.003..0.003 rows=0.02 loops=355)
+  |                 Index Cond: ((org_id = p.org_id) AND (combined_listing_parent_id = p.id))
+  |                 Index Searches: 355
+  |                 Buffers: shared hit=718
+  |           ->  Index Scan using cm__variants_product_ix on cm__variants v_1 (actual time=0.080..0.080 rows=0.75 loops=8)
+  |                 Index Cond: ((org_id = p.org_id) AND (product_id = lc.id))
+  |                 Filter: ((inventory_policy = 'continue'::text) OR (NOT inventory_tracked) OR (base.cm__variant_sellable(org_id, id, NULL::uuid) > 0))
+  |                 Rows Removed by Filter: 1
+  |                 Index Searches: 8
+  |                 Buffers: shared hit=58
+  |   SubPlan 5
+  |     ->  Index Scan using cm__variants_product_ix on cm__variants v_2 (actual time=0.072..0.072 rows=0.46 loops=5939)
+  |           Index Cond: ((org_id = p.org_id) AND (product_id = p.id))
+  |           Filter: (inventory_tracked AND (inventory_policy <> 'continue'::text) AND (base.cm__variant_sellable(org_id, id, NULL::uuid) <= 0))
+  |           Rows Removed by Filter: 1
+  |           Index Searches: 5939
+  |           Buffers: shared hit=43894
+  |   SubPlan 7
+  |     ->  Nested Loop (actual time=0.005..0.005 rows=0.01 loops=3233)
+  |           Buffers: shared hit=7037
+  |           ->  Index Scan using cm__products_parent_ix on cm__products lc_1 (actual time=0.002..0.002 rows=0.02 loops=3233)
+  |                 Index Cond: ((org_id = p.org_id) AND (combined_listing_parent_id = p.id))
+  |                 Index Searches: 3233
+  |                 Buffers: shared hit=6534
+  |           ->  Index Scan using cm__variants_product_ix on cm__variants v_3 (actual time=0.083..0.083 rows=0.43 loops=68)
+  |                 Index Cond: ((org_id = p.org_id) AND (product_id = lc_1.id))
+  |                 Filter: (inventory_tracked AND (inventory_policy <> 'continue'::text) AND (base.cm__variant_sellable(org_id, id, NULL::uuid) <= 0))
+  |                 Rows Removed by Filter: 1
+  |                 Index Searches: 68
+  |                 Buffers: shared hit=503
+  |   SubPlan 10
+  |     ->  Aggregate (actual time=0.010..0.010 rows=1.00 loops=5939)
+  |           Buffers: shared hit=36399
+  |           InitPlan 9
+  |             ->  Append (actual time=0.000..0.003 rows=1.02 loops=5939)
+  |                   Buffers: shared hit=12009
+  |                   ->  Result (actual time=0.000..0.000 rows=1.00 loops=5939)
+  |                   ->  Index Scan using cm__products_parent_ix on cm__products c (actual time=0.002..0.002 rows=0.02 loops=5939)
+  |                         Index Cond: ((org_id = p.org_id) AND (combined_listing_parent_id = p.id))
+  |                         Index Searches: 5939
+  |                         Buffers: shared hit=12009
+  |           ->  Index Scan using cm__variants_product_ix on cm__variants v_4 (actual time=0.004..0.004 rows=2.04 loops=5939)
+  |                 Index Cond: ((org_id = p.org_id) AND (product_id = ANY ((InitPlan 9).col1)))
+  |                 Index Searches: 6069
+  |                 Buffers: shared hit=24390
+  | Planning:
+  |   Buffers: shared hit=18
+  | Planning Time: 7.144 ms
+  | Execution Time: 1572.459 ms
+
+=== ucp_create_cart: 20 statements, 19.4 ms in flight, 16 explained (6.0 ms planning, 2.8 ms execution), 1 not explained
+slowest statements as Node saw them:
+     5.83 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     1.26 ms  select "base"."cm__variants"."id", "base"."cm__variants"."inventory_tracked", "base"."cm__variants"."inventory_policy", coalesce(sum(case when "base"."cm__locations"."active" and "base"."cm__locations"."fulfills_online_o
+     1.14 ms  update "base"."cm__carts" set "currency" = $1, "buyer_email" = $2, "buyer_phone" = $3, "buyer_country" = $4, "verified_customer_id" = $5, "verified_session_id" = $6, "note" = $7, "attributes" = $8, "discount_codes" = $9,
+     1.03 ms  select "org_id", "id", "legacy_id", "handle", "name", "is_primary", "enabled", "currency", "languages", "default_language", "price_adjustment_bp", "rounding", "tax_inclusive", "created_at", "updated_at", "version", coale
+     0.92 ms  select "base"."cm__variants"."id", "base"."cm__variants"."legacy_id", "base"."cm__products"."status", "base"."cm__products"."published_at" from "base"."cm__variants" inner join "base"."cm__products" on ("base"."cm__produ
+slowest statement inside Postgres (0.98 ms execution, 3.67 ms planning): select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryTracked", v.inventory_policy as "inventoryPolicy", case when p.published_at > now
+  | Nested Loop Left Join (actual time=0.364..0.492 rows=2.00 loops=1)
+  |   Buffers: shared hit=77
+  |   ->  Nested Loop Left Join (actual time=0.152..0.181 rows=2.00 loops=1)
+  |         Buffers: shared hit=21
+  |         ->  Nested Loop Left Join (actual time=0.137..0.159 rows=2.00 loops=1)
+  |               Buffers: shared hit=21
+  |               ->  Nested Loop (actual time=0.114..0.131 rows=2.00 loops=1)
+  |                     Buffers: shared hit=21
+  |                     ->  Nested Loop (actual time=0.097..0.108 rows=2.00 loops=1)
+  |                           Buffers: shared hit=15
+  |                           ->  Unique (actual time=0.078..0.081 rows=2.00 loops=1)
+  |                                 Buffers: shared hit=7
+  |                                 ->  Sort (actual time=0.075..0.077 rows=3.00 loops=1)
+  |                                       Sort Key: v2.id
+  |                                       Sort Method: quicksort  Memory: 25kB
+  |                                       Buffers: shared hit=7
+  |                                       ->  Append (actual time=0.040..0.061 rows=3.00 loops=1)
+  |                                             Buffers: shared hit=7
+  |                                             ->  Index Scan using cm__variants_org_id_legacy_id_key on cm__variants v2 (actual time=0.039..0.041 rows=1.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (legacy_id = ANY ('{900000000392}'::bigint[])))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=4
+  |                                             ->  Index Scan using cm__cart_lines_cart_ix on cm__cart_lines l (actual time=0.017..0.018 rows=2.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (cart_id = '01a2763b-49ef-70c5-8bba-3cff1488dac8'::uuid))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=3
+  |                           ->  Index Scan using cm__variants_pkey on cm__variants v (actual time=0.010..0.010 rows=1.00 loops=2)
+  |                                 Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v2.id))
+  |                                 Index Searches: 2
+  |                                 Buffers: shared hit=8
+  |                     ->  Index Scan using cm__products_pkey on cm__products p (actual time=0.010..0.010 rows=1.00 loops=2)
+  |                           Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v.product_id))
+  |                           Index Searches: 2
+  |                           Buffers: shared hit=6
+  |               ->  Limit (actual time=0.011..0.011 rows=0.00 loops=2)
+  |                     ->  Sort (actual time=0.010..0.010 rows=0.00 loops=2)
+  |                           Sort Key: m0."position", m0.legacy_id
+  |                           Sort Method: quicksort  Memory: 25kB
+  |                           ->  Seq Scan on cm__media m0 (actual time=0.006..0.006 rows=0.00 loops=2)
+  |                                 Filter: ((org_id = v.org_id) AND (kind = 'image'::text) AND ((id = v.media_id) OR ((v.media_id IS NULL) AND (product_id = v.product_id))))
+  |         ->  Aggregate (actual time=0.008..0.009 rows=1.00 loops=2)
+  |               ->  Sort (actual time=0.006..0.007 rows=0.00 loops=2)
+  |                     Sort Key: o."position", o.id
+  |                     Sort Method: quicksort  Memory: 25kB
+  |                     ->  Nested Loop (actual time=0.002..0.003 rows=0.00 loops=2)
+  |                           Join Filter: (choices.option_value_id = ov.id)
+  |                           ->  Nested Loop (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                                 Join Filter: (choices.option_id = o.id)
+  |                                 ->  Seq Scan on cm__variant_option_values choices (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                                       Filter: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                                 ->  Seq Scan on cm__product_options o (never executed)
+  |                                       Filter: ((org_id = v.org_id) AND (product_id = p.id))
+  |                           ->  Seq Scan on cm__product_option_values ov (never executed)
+  |                                 Filter: (org_id = v.org_id)
+  |   ->  Aggregate (actual time=0.029..0.030 rows=1.00 loops=2)
+  |         Buffers: shared hit=8
+  |         InitPlan 7
+  |           ->  Aggregate (actual time=0.006..0.007 rows=1.00 loops=2)
+  |                 Buffers: shared hit=2
+  |                 ->  Nested Loop (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                       Join Filter: (rl.id = r.location_id)
+  |                       Buffers: shared hit=2
+  |                       ->  Nested Loop (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                             Join Filter: (co.id = r.checkout_id)
+  |                             Buffers: shared hit=2
+  |                             ->  Index Scan using cm__inventory_reservations_active_ix on cm__inventory_reservations r (actual time=0.004..0.004 rows=0.00 loops=2)
+  |                                   Index Cond: (org_id = v.org_id)
+  |                                   Filter: (variant_id = v.id)
+  |                                   Index Searches: 2
+  |                                   Buffers: shared hit=2
+  |                             ->  Index Scan using cm__checkouts_one_open_per_cart on cm__checkouts co (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (cart_id = '01a2763b-49ef-70c5-8bba-3cff1488dac8'::uuid))
+  |                                   Index Searches: 0
+  |                       ->  Seq Scan on cm__locations rl (never executed)
+  |                             Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |         ->  Nested Loop (actual time=0.014..0.014 rows=0.50 loops=2)
+  |               Join Filter: (i.location_id = loc.id)
+  |               Buffers: shared hit=6
+  |               ->  Index Scan using cm__inventory_levels_pkey on cm__inventory_levels i (actual time=0.008..0.008 rows=0.50 loops=2)
+  |                     Index Cond: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                     Index Searches: 2
+  |                     Buffers: shared hit=5
+  |               ->  Seq Scan on cm__locations loc (actual time=0.010..0.010 rows=1.00 loops=1)
+  |                     Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |                     Buffers: shared hit=1
+  |   SubPlan 1
+  |     ->  Seq Scan on cm__bundle_components bc (actual time=0.002..0.002 rows=0.00 loops=2)
+  |           Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |   SubPlan 3
+  |     ->  Aggregate (actual time=0.006..0.006 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                 Sort Key: bc_1."position", cv.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Nested Loop (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                       ->  Nested Loop (actual time=0.001..0.002 rows=0.00 loops=2)
+  |                             ->  Seq Scan on cm__bundle_components bc_1 (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                                   Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |                             ->  Index Scan using cm__variants_pkey on cm__variants cv (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (id = bc_1.component_variant_id))
+  |                                   Index Searches: 0
+  |                       ->  Index Scan using cm__products_pkey on cm__products cp (never executed)
+  |                             Index Cond: ((org_id = v.org_id) AND (id = cv.product_id))
+  |                             Index Searches: 0
+  |   SubPlan 4
+  |     ->  Aggregate (actual time=0.035..0.035 rows=1.00 loops=2)
+  |           Buffers: shared hit=15
+  |           ->  Sort (actual time=0.029..0.029 rows=4.50 loops=2)
+  |                 Sort Key: cp_1.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=15
+  |                 ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_1 (actual time=0.010..0.023 rows=4.50 loops=2)
+  |                       Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                       Index Searches: 2
+  |                       Buffers: shared hit=15
+  |   SubPlan 5
+  |     ->  Aggregate (actual time=0.049..0.049 rows=1.00 loops=2)
+  |           Buffers: shared hit=33
+  |           ->  Sort (actual time=0.044..0.045 rows=4.50 loops=2)
+  |                 Sort Key: cp_2.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=33
+  |                 ->  Nested Loop (actual time=0.013..0.039 rows=4.50 loops=2)
+  |                       Join Filter: (cp_2.collection_id = c.id)
+  |                       Rows Removed by Join Filter: 40
+  |                       Buffers: shared hit=33
+  |                       ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_2 (actual time=0.004..0.007 rows=4.50 loops=2)
+  |                             Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                             Index Searches: 2
+  |                             Buffers: shared hit=15
+  |                       ->  Seq Scan on cm__collections c (actual time=0.003..0.005 rows=9.78 loops=9)
+  |                             Filter: (org_id = v.org_id)
+  |                             Buffers: shared hit=18
+  |   SubPlan 6
+  |     ->  Aggregate (actual time=0.006..0.006 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                 Sort Key: sp.starts_at, sp.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Seq Scan on cm__scheduled_prices sp (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                       Filter: ((org_id = v.org_id) AND (variant_id = v.id) AND ((ends_at IS NULL) OR (ends_at > (now() - '00:01:00'::interval))))
+  | Planning:
+  |   Buffers: shared hit=30
+  | Planning Time: 3.671 ms
+  | Execution Time: 0.978 ms
+
+=== ucp_update_cart: 49 statements, 44.0 ms in flight, 40 explained (17.2 ms planning, 5.6 ms execution), 0 not explained
+slowest statements as Node saw them:
+     5.33 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     5.28 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     4.96 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     1.24 ms  select "base"."cm__variants"."id", "base"."cm__variants"."inventory_tracked", "base"."cm__variants"."inventory_policy", coalesce(sum(case when "base"."cm__locations"."active" and "base"."cm__locations"."fulfills_online_o
+     1.20 ms  select "org_id", "id", "legacy_id", "handle", "name", "is_primary", "enabled", "currency", "languages", "default_language", "price_adjustment_bp", "rounding", "tax_inclusive", "created_at", "updated_at", "version", coale
+slowest statement inside Postgres (0.86 ms execution, 3.83 ms planning): select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryTracked", v.inventory_policy as "inventoryPolicy", case when p.published_at > now
+  | Nested Loop Left Join (actual time=0.342..0.464 rows=2.00 loops=1)
+  |   Buffers: shared hit=77
+  |   ->  Nested Loop Left Join (actual time=0.136..0.164 rows=2.00 loops=1)
+  |         Buffers: shared hit=21
+  |         ->  Nested Loop Left Join (actual time=0.124..0.146 rows=2.00 loops=1)
+  |               Buffers: shared hit=21
+  |               ->  Nested Loop (actual time=0.104..0.120 rows=2.00 loops=1)
+  |                     Buffers: shared hit=21
+  |                     ->  Nested Loop (actual time=0.088..0.098 rows=2.00 loops=1)
+  |                           Buffers: shared hit=15
+  |                           ->  Unique (actual time=0.071..0.074 rows=2.00 loops=1)
+  |                                 Buffers: shared hit=7
+  |                                 ->  Sort (actual time=0.069..0.070 rows=3.00 loops=1)
+  |                                       Sort Key: v2.id
+  |                                       Sort Method: quicksort  Memory: 25kB
+  |                                       Buffers: shared hit=7
+  |                                       ->  Append (actual time=0.037..0.056 rows=3.00 loops=1)
+  |                                             Buffers: shared hit=7
+  |                                             ->  Index Scan using cm__variants_org_id_legacy_id_key on cm__variants v2 (actual time=0.037..0.038 rows=1.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (legacy_id = ANY ('{900000000407}'::bigint[])))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=4
+  |                                             ->  Index Scan using cm__cart_lines_cart_ix on cm__cart_lines l (actual time=0.015..0.016 rows=2.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (cart_id = '01a2763b-49ef-70c5-8bba-3cff1488dac8'::uuid))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=3
+  |                           ->  Index Scan using cm__variants_pkey on cm__variants v (actual time=0.009..0.009 rows=1.00 loops=2)
+  |                                 Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v2.id))
+  |                                 Index Searches: 2
+  |                                 Buffers: shared hit=8
+  |                     ->  Index Scan using cm__products_pkey on cm__products p (actual time=0.009..0.009 rows=1.00 loops=2)
+  |                           Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v.product_id))
+  |                           Index Searches: 2
+  |                           Buffers: shared hit=6
+  |               ->  Limit (actual time=0.011..0.011 rows=0.00 loops=2)
+  |                     ->  Sort (actual time=0.009..0.009 rows=0.00 loops=2)
+  |                           Sort Key: m0."position", m0.legacy_id
+  |                           Sort Method: quicksort  Memory: 25kB
+  |                           ->  Seq Scan on cm__media m0 (actual time=0.006..0.006 rows=0.00 loops=2)
+  |                                 Filter: ((org_id = v.org_id) AND (kind = 'image'::text) AND ((id = v.media_id) OR ((v.media_id IS NULL) AND (product_id = v.product_id))))
+  |         ->  Aggregate (actual time=0.007..0.007 rows=1.00 loops=2)
+  |               ->  Sort (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                     Sort Key: o."position", o.id
+  |                     Sort Method: quicksort  Memory: 25kB
+  |                     ->  Nested Loop (actual time=0.002..0.003 rows=0.00 loops=2)
+  |                           Join Filter: (choices.option_value_id = ov.id)
+  |                           ->  Nested Loop (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                                 Join Filter: (choices.option_id = o.id)
+  |                                 ->  Seq Scan on cm__variant_option_values choices (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                                       Filter: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                                 ->  Seq Scan on cm__product_options o (never executed)
+  |                                       Filter: ((org_id = v.org_id) AND (product_id = p.id))
+  |                           ->  Seq Scan on cm__product_option_values ov (never executed)
+  |                                 Filter: (org_id = v.org_id)
+  |   ->  Aggregate (actual time=0.028..0.029 rows=1.00 loops=2)
+  |         Buffers: shared hit=8
+  |         InitPlan 7
+  |           ->  Aggregate (actual time=0.006..0.006 rows=1.00 loops=2)
+  |                 Buffers: shared hit=2
+  |                 ->  Nested Loop (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                       Join Filter: (rl.id = r.location_id)
+  |                       Buffers: shared hit=2
+  |                       ->  Nested Loop (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                             Join Filter: (co.id = r.checkout_id)
+  |                             Buffers: shared hit=2
+  |                             ->  Index Scan using cm__inventory_reservations_active_ix on cm__inventory_reservations r (actual time=0.004..0.004 rows=0.00 loops=2)
+  |                                   Index Cond: (org_id = v.org_id)
+  |                                   Filter: (variant_id = v.id)
+  |                                   Index Searches: 2
+  |                                   Buffers: shared hit=2
+  |                             ->  Index Scan using cm__checkouts_one_open_per_cart on cm__checkouts co (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (cart_id = '01a2763b-49ef-70c5-8bba-3cff1488dac8'::uuid))
+  |                                   Index Searches: 0
+  |                       ->  Seq Scan on cm__locations rl (never executed)
+  |                             Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |         ->  Nested Loop (actual time=0.014..0.015 rows=0.50 loops=2)
+  |               Join Filter: (i.location_id = loc.id)
+  |               Buffers: shared hit=6
+  |               ->  Index Scan using cm__inventory_levels_pkey on cm__inventory_levels i (actual time=0.008..0.008 rows=0.50 loops=2)
+  |                     Index Cond: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                     Index Searches: 2
+  |                     Buffers: shared hit=5
+  |               ->  Seq Scan on cm__locations loc (actual time=0.010..0.010 rows=1.00 loops=1)
+  |                     Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |                     Buffers: shared hit=1
+  |   SubPlan 1
+  |     ->  Seq Scan on cm__bundle_components bc (actual time=0.001..0.002 rows=0.00 loops=2)
+  |           Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |   SubPlan 3
+  |     ->  Aggregate (actual time=0.006..0.006 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                 Sort Key: bc_1."position", cv.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Nested Loop (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                       ->  Nested Loop (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                             ->  Seq Scan on cm__bundle_components bc_1 (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                                   Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |                             ->  Index Scan using cm__variants_pkey on cm__variants cv (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (id = bc_1.component_variant_id))
+  |                                   Index Searches: 0
+  |                       ->  Index Scan using cm__products_pkey on cm__products cp (never executed)
+  |                             Index Cond: ((org_id = v.org_id) AND (id = cv.product_id))
+  |                             Index Searches: 0
+  |   SubPlan 4
+  |     ->  Aggregate (actual time=0.027..0.027 rows=1.00 loops=2)
+  |           Buffers: shared hit=15
+  |           ->  Sort (actual time=0.020..0.020 rows=4.50 loops=2)
+  |                 Sort Key: cp_1.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=15
+  |                 ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_1 (actual time=0.009..0.016 rows=4.50 loops=2)
+  |                       Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                       Index Searches: 2
+  |                       Buffers: shared hit=15
+  |   SubPlan 5
+  |     ->  Aggregate (actual time=0.051..0.052 rows=1.00 loops=2)
+  |           Buffers: shared hit=33
+  |           ->  Sort (actual time=0.047..0.048 rows=4.50 loops=2)
+  |                 Sort Key: cp_2.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=33
+  |                 ->  Nested Loop (actual time=0.014..0.042 rows=4.50 loops=2)
+  |                       Join Filter: (cp_2.collection_id = c.id)
+  |                       Rows Removed by Join Filter: 40
+  |                       Buffers: shared hit=33
+  |                       ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_2 (actual time=0.005..0.008 rows=4.50 loops=2)
+  |                             Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                             Index Searches: 2
+  |                             Buffers: shared hit=15
+  |                       ->  Seq Scan on cm__collections c (actual time=0.003..0.005 rows=9.78 loops=9)
+  |                             Filter: (org_id = v.org_id)
+  |                             Buffers: shared hit=18
+  |   SubPlan 6
+  |     ->  Aggregate (actual time=0.005..0.006 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.004..0.005 rows=0.00 loops=2)
+  |                 Sort Key: sp.starts_at, sp.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Seq Scan on cm__scheduled_prices sp (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                       Filter: ((org_id = v.org_id) AND (variant_id = v.id) AND ((ends_at IS NULL) OR (ends_at > (now() - '00:01:00'::interval))))
+  | Planning:
+  |   Buffers: shared hit=30
+  | Planning Time: 3.835 ms
+  | Execution Time: 0.858 ms
+
+=== ucp_get_cart: 17 statements, 15.7 ms in flight, 14 explained (5.5 ms planning, 2.1 ms execution), 0 not explained
+slowest statements as Node saw them:
+     5.45 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     1.00 ms  select "country", "currency", "flat_shipping_minor", "tax_mode", "iana_timezone" from "base"."cm__shops" where "base"."cm__shops"."org_id" = $1
+     0.88 ms  select "base"."cm__shop_settings"."settings", "base"."cm__shops"."currency", "base"."cm__shops"."tax_mode", "base"."cm__shop_secrets"."name", "base"."cm__shop_secrets"."key_id", "base"."cm__shop_secrets"."ciphertext" fro
+     0.87 ms  select "org_id", "id", "token", "key_sha256", "currency", "buyer_email", "email_holder_id", "email_written_at", "buyer_phone", "buyer_country", "verified_customer_id", "verified_session_id", "note", "attributes", "discou
+     0.76 ms  select "org_id", "id", "code", "title", "method", "kind", "class", "combines_with_product", "combines_with_order", "combines_with_shipping", "percent_off", "amount_off_minor", "currency", "min_subtotal_minor", "min_quant
+slowest statement inside Postgres (0.83 ms execution, 3.82 ms planning): select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryTracked", v.inventory_policy as "inventoryPolicy", case when p.published_at > now
+  | Nested Loop Left Join (actual time=0.340..0.463 rows=2.00 loops=1)
+  |   Buffers: shared hit=75
+  |   ->  Nested Loop Left Join (actual time=0.123..0.155 rows=2.00 loops=1)
+  |         Buffers: shared hit=19
+  |         ->  Nested Loop Left Join (actual time=0.110..0.136 rows=2.00 loops=1)
+  |               Buffers: shared hit=19
+  |               ->  Nested Loop (actual time=0.089..0.108 rows=2.00 loops=1)
+  |                     Buffers: shared hit=19
+  |                     ->  Nested Loop (actual time=0.073..0.085 rows=2.00 loops=1)
+  |                           Buffers: shared hit=13
+  |                           ->  Unique (actual time=0.053..0.057 rows=2.00 loops=1)
+  |                                 Buffers: shared hit=5
+  |                                 ->  Sort (actual time=0.051..0.053 rows=2.00 loops=1)
+  |                                       Sort Key: v2.id
+  |                                       Sort Method: quicksort  Memory: 25kB
+  |                                       Buffers: shared hit=5
+  |                                       ->  Append (actual time=0.036..0.039 rows=2.00 loops=1)
+  |                                             Buffers: shared hit=5
+  |                                             ->  Index Scan using cm__variants_shopify_id on cm__variants v2 (actual time=0.014..0.015 rows=0.00 loops=1)
+  |                                                   Index Cond: (org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid)
+  |                                                   Filter: (legacy_id = ANY ('{}'::bigint[]))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=2
+  |                                             ->  Index Scan using cm__cart_lines_cart_ix on cm__cart_lines l (actual time=0.021..0.022 rows=2.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (cart_id = '01a2763b-49ef-70c5-8bba-3cff1488dac8'::uuid))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=3
+  |                           ->  Index Scan using cm__variants_pkey on cm__variants v (actual time=0.011..0.011 rows=1.00 loops=2)
+  |                                 Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v2.id))
+  |                                 Index Searches: 2
+  |                                 Buffers: shared hit=8
+  |                     ->  Index Scan using cm__products_pkey on cm__products p (actual time=0.010..0.010 rows=1.00 loops=2)
+  |                           Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v.product_id))
+  |                           Index Searches: 2
+  |                           Buffers: shared hit=6
+  |               ->  Limit (actual time=0.011..0.012 rows=0.00 loops=2)
+  |                     ->  Sort (actual time=0.010..0.011 rows=0.00 loops=2)
+  |                           Sort Key: m0."position", m0.legacy_id
+  |                           Sort Method: quicksort  Memory: 25kB
+  |                           ->  Seq Scan on cm__media m0 (actual time=0.007..0.007 rows=0.00 loops=2)
+  |                                 Filter: ((org_id = v.org_id) AND (kind = 'image'::text) AND ((id = v.media_id) OR ((v.media_id IS NULL) AND (product_id = v.product_id))))
+  |         ->  Aggregate (actual time=0.007..0.008 rows=1.00 loops=2)
+  |               ->  Sort (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                     Sort Key: o."position", o.id
+  |                     Sort Method: quicksort  Memory: 25kB
+  |                     ->  Nested Loop (actual time=0.003..0.003 rows=0.00 loops=2)
+  |                           Join Filter: (choices.option_value_id = ov.id)
+  |                           ->  Nested Loop (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                                 Join Filter: (choices.option_id = o.id)
+  |                                 ->  Seq Scan on cm__variant_option_values choices (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                                       Filter: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                                 ->  Seq Scan on cm__product_options o (never executed)
+  |                                       Filter: ((org_id = v.org_id) AND (product_id = p.id))
+  |                           ->  Seq Scan on cm__product_option_values ov (never executed)
+  |                                 Filter: (org_id = v.org_id)
+  |   ->  Aggregate (actual time=0.028..0.029 rows=1.00 loops=2)
+  |         Buffers: shared hit=8
+  |         InitPlan 7
+  |           ->  Aggregate (actual time=0.006..0.007 rows=1.00 loops=2)
+  |                 Buffers: shared hit=2
+  |                 ->  Nested Loop (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                       Join Filter: (rl.id = r.location_id)
+  |                       Buffers: shared hit=2
+  |                       ->  Nested Loop (actual time=0.004..0.005 rows=0.00 loops=2)
+  |                             Join Filter: (co.id = r.checkout_id)
+  |                             Buffers: shared hit=2
+  |                             ->  Index Scan using cm__inventory_reservations_active_ix on cm__inventory_reservations r (actual time=0.004..0.004 rows=0.00 loops=2)
+  |                                   Index Cond: (org_id = v.org_id)
+  |                                   Filter: (variant_id = v.id)
+  |                                   Index Searches: 2
+  |                                   Buffers: shared hit=2
+  |                             ->  Index Scan using cm__checkouts_one_open_per_cart on cm__checkouts co (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (cart_id = '01a2763b-49ef-70c5-8bba-3cff1488dac8'::uuid))
+  |                                   Index Searches: 0
+  |                       ->  Seq Scan on cm__locations rl (never executed)
+  |                             Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |         ->  Nested Loop (actual time=0.014..0.015 rows=0.50 loops=2)
+  |               Join Filter: (i.location_id = loc.id)
+  |               Buffers: shared hit=6
+  |               ->  Index Scan using cm__inventory_levels_pkey on cm__inventory_levels i (actual time=0.008..0.008 rows=0.50 loops=2)
+  |                     Index Cond: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                     Index Searches: 2
+  |                     Buffers: shared hit=5
+  |               ->  Seq Scan on cm__locations loc (actual time=0.010..0.010 rows=1.00 loops=1)
+  |                     Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |                     Buffers: shared hit=1
+  |   SubPlan 1
+  |     ->  Seq Scan on cm__bundle_components bc (actual time=0.002..0.002 rows=0.00 loops=2)
+  |           Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |   SubPlan 3
+  |     ->  Aggregate (actual time=0.007..0.008 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.006..0.006 rows=0.00 loops=2)
+  |                 Sort Key: bc_1."position", cv.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Nested Loop (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                       ->  Nested Loop (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                             ->  Seq Scan on cm__bundle_components bc_1 (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                                   Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |                             ->  Index Scan using cm__variants_pkey on cm__variants cv (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (id = bc_1.component_variant_id))
+  |                                   Index Searches: 0
+  |                       ->  Index Scan using cm__products_pkey on cm__products cp (never executed)
+  |                             Index Cond: ((org_id = v.org_id) AND (id = cv.product_id))
+  |                             Index Searches: 0
+  |   SubPlan 4
+  |     ->  Aggregate (actual time=0.028..0.028 rows=1.00 loops=2)
+  |           Buffers: shared hit=15
+  |           ->  Sort (actual time=0.021..0.022 rows=4.50 loops=2)
+  |                 Sort Key: cp_1.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=15
+  |                 ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_1 (actual time=0.010..0.017 rows=4.50 loops=2)
+  |                       Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                       Index Searches: 2
+  |                       Buffers: shared hit=15
+  |   SubPlan 5
+  |     ->  Aggregate (actual time=0.053..0.053 rows=1.00 loops=2)
+  |           Buffers: shared hit=33
+  |           ->  Sort (actual time=0.047..0.048 rows=4.50 loops=2)
+  |                 Sort Key: cp_2.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=33
+  |                 ->  Nested Loop (actual time=0.016..0.043 rows=4.50 loops=2)
+  |                       Join Filter: (cp_2.collection_id = c.id)
+  |                       Rows Removed by Join Filter: 40
+  |                       Buffers: shared hit=33
+  |                       ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_2 (actual time=0.005..0.008 rows=4.50 loops=2)
+  |                             Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                             Index Searches: 2
+  |                             Buffers: shared hit=15
+  |                       ->  Seq Scan on cm__collections c (actual time=0.003..0.005 rows=9.78 loops=9)
+  |                             Filter: (org_id = v.org_id)
+  |                             Buffers: shared hit=18
+  |   SubPlan 6
+  |     ->  Aggregate (actual time=0.006..0.006 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                 Sort Key: sp.starts_at, sp.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Seq Scan on cm__scheduled_prices sp (actual time=0.001..0.002 rows=0.00 loops=2)
+  |                       Filter: ((org_id = v.org_id) AND (variant_id = v.id) AND ((ends_at IS NULL) OR (ends_at > (now() - '00:01:00'::interval))))
+  | Planning:
+  |   Buffers: shared hit=30
+  | Planning Time: 3.816 ms
+  | Execution Time: 0.834 ms
+
+=== ucp_create_checkout: 39 statements, 45.4 ms in flight, 32 explained (12.2 ms planning, 4.3 ms execution), 1 not explained
+slowest statements as Node saw them:
+     8.02 ms  insert into "base"."cm__agent_checkouts" ("org_id", "id", "cart_id", "protocol", "key_sha256", "agent_profile_url", "status", "buyer_first_name", "buyer_last_name", "buyer_phone", "selected_shipping_option_id", "fulfillm
+     5.30 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     5.00 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     2.97 ms  select "kind", "handle", "title" from "base"."cm__shop_policies" where "base"."cm__shop_policies"."org_id" = $1
+     1.72 ms  update "base"."cm__agent_checkouts" set "quoted_total_minor" = $1, "quoted_currency" = $2, "quoted_cart_fingerprint" = $3 where ("base"."cm__agent_checkouts"."org_id" = $4 and "base"."cm__agent_checkouts"."id" = $5) retu
+slowest statement inside Postgres (1.04 ms execution, 4.05 ms planning): select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryTracked", v.inventory_policy as "inventoryPolicy", case when p.published_at > now
+  | Nested Loop Left Join (actual time=0.359..0.593 rows=2.00 loops=1)
+  |   Buffers: shared hit=75
+  |   ->  Nested Loop Left Join (actual time=0.130..0.200 rows=2.00 loops=1)
+  |         Buffers: shared hit=19
+  |         ->  Nested Loop Left Join (actual time=0.116..0.169 rows=2.00 loops=1)
+  |               Buffers: shared hit=19
+  |               ->  Nested Loop (actual time=0.093..0.131 rows=2.00 loops=1)
+  |                     Buffers: shared hit=19
+  |                     ->  Nested Loop (actual time=0.078..0.102 rows=2.00 loops=1)
+  |                           Buffers: shared hit=13
+  |                           ->  Unique (actual time=0.056..0.061 rows=2.00 loops=1)
+  |                                 Buffers: shared hit=5
+  |                                 ->  Sort (actual time=0.054..0.057 rows=2.00 loops=1)
+  |                                       Sort Key: v2.id
+  |                                       Sort Method: quicksort  Memory: 25kB
+  |                                       Buffers: shared hit=5
+  |                                       ->  Append (actual time=0.038..0.041 rows=2.00 loops=1)
+  |                                             Buffers: shared hit=5
+  |                                             ->  Index Scan using cm__variants_shopify_id on cm__variants v2 (actual time=0.015..0.015 rows=0.00 loops=1)
+  |                                                   Index Cond: (org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid)
+  |                                                   Filter: (legacy_id = ANY ('{}'::bigint[]))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=2
+  |                                             ->  Index Scan using cm__cart_lines_cart_ix on cm__cart_lines l (actual time=0.022..0.024 rows=2.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (cart_id = '01a2763b-49ef-70c5-8bba-3cff1488dac8'::uuid))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=3
+  |                           ->  Index Scan using cm__variants_pkey on cm__variants v (actual time=0.015..0.015 rows=1.00 loops=2)
+  |                                 Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v2.id))
+  |                                 Index Searches: 2
+  |                                 Buffers: shared hit=8
+  |                     ->  Index Scan using cm__products_pkey on cm__products p (actual time=0.011..0.011 rows=1.00 loops=2)
+  |                           Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v.product_id))
+  |                           Index Searches: 2
+  |                           Buffers: shared hit=6
+  |               ->  Limit (actual time=0.014..0.015 rows=0.00 loops=2)
+  |                     ->  Sort (actual time=0.012..0.012 rows=0.00 loops=2)
+  |                           Sort Key: m0."position", m0.legacy_id
+  |                           Sort Method: quicksort  Memory: 25kB
+  |                           ->  Seq Scan on cm__media m0 (actual time=0.006..0.006 rows=0.00 loops=2)
+  |                                 Filter: ((org_id = v.org_id) AND (kind = 'image'::text) AND ((id = v.media_id) OR ((v.media_id IS NULL) AND (product_id = v.product_id))))
+  |         ->  Aggregate (actual time=0.011..0.012 rows=1.00 loops=2)
+  |               ->  Sort (actual time=0.007..0.008 rows=0.00 loops=2)
+  |                     Sort Key: o."position", o.id
+  |                     Sort Method: quicksort  Memory: 25kB
+  |                     ->  Nested Loop (actual time=0.004..0.005 rows=0.00 loops=2)
+  |                           Join Filter: (choices.option_value_id = ov.id)
+  |                           ->  Nested Loop (actual time=0.003..0.003 rows=0.00 loops=2)
+  |                                 Join Filter: (choices.option_id = o.id)
+  |                                 ->  Seq Scan on cm__variant_option_values choices (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                                       Filter: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                                 ->  Seq Scan on cm__product_options o (never executed)
+  |                                       Filter: ((org_id = v.org_id) AND (product_id = p.id))
+  |                           ->  Seq Scan on cm__product_option_values ov (never executed)
+  |                                 Filter: (org_id = v.org_id)
+  |   ->  Aggregate (actual time=0.040..0.041 rows=1.00 loops=2)
+  |         Buffers: shared hit=8
+  |         InitPlan 7
+  |           ->  Aggregate (actual time=0.010..0.011 rows=1.00 loops=2)
+  |                 Buffers: shared hit=2
+  |                 ->  Nested Loop (actual time=0.008..0.009 rows=0.00 loops=2)
+  |                       Join Filter: (rl.id = r.location_id)
+  |                       Buffers: shared hit=2
+  |                       ->  Nested Loop (actual time=0.007..0.007 rows=0.00 loops=2)
+  |                             Join Filter: (co.id = r.checkout_id)
+  |                             Buffers: shared hit=2
+  |                             ->  Index Scan using cm__inventory_reservations_active_ix on cm__inventory_reservations r (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                                   Index Cond: (org_id = v.org_id)
+  |                                   Filter: (variant_id = v.id)
+  |                                   Index Searches: 2
+  |                                   Buffers: shared hit=2
+  |                             ->  Index Scan using cm__checkouts_one_open_per_cart on cm__checkouts co (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (cart_id = '01a2763b-49ef-70c5-8bba-3cff1488dac8'::uuid))
+  |                                   Index Searches: 0
+  |                       ->  Seq Scan on cm__locations rl (never executed)
+  |                             Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |         ->  Nested Loop (actual time=0.019..0.019 rows=0.50 loops=2)
+  |               Join Filter: (i.location_id = loc.id)
+  |               Buffers: shared hit=6
+  |               ->  Index Scan using cm__inventory_levels_pkey on cm__inventory_levels i (actual time=0.011..0.011 rows=0.50 loops=2)
+  |                     Index Cond: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                     Index Searches: 2
+  |                     Buffers: shared hit=5
+  |               ->  Seq Scan on cm__locations loc (actual time=0.011..0.012 rows=1.00 loops=1)
+  |                     Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |                     Buffers: shared hit=1
+  |   SubPlan 1
+  |     ->  Seq Scan on cm__bundle_components bc (actual time=0.002..0.002 rows=0.00 loops=2)
+  |           Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |   SubPlan 3
+  |     ->  Aggregate (actual time=0.009..0.010 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.007..0.008 rows=0.00 loops=2)
+  |                 Sort Key: bc_1."position", cv.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Nested Loop (actual time=0.002..0.003 rows=0.00 loops=2)
+  |                       ->  Nested Loop (actual time=0.001..0.002 rows=0.00 loops=2)
+  |                             ->  Seq Scan on cm__bundle_components bc_1 (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                                   Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |                             ->  Index Scan using cm__variants_pkey on cm__variants cv (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (id = bc_1.component_variant_id))
+  |                                   Index Searches: 0
+  |                       ->  Index Scan using cm__products_pkey on cm__products cp (never executed)
+  |                             Index Cond: ((org_id = v.org_id) AND (id = cv.product_id))
+  |                             Index Searches: 0
+  |   SubPlan 4
+  |     ->  Aggregate (actual time=0.033..0.034 rows=1.00 loops=2)
+  |           Buffers: shared hit=15
+  |           ->  Sort (actual time=0.025..0.026 rows=4.50 loops=2)
+  |                 Sort Key: cp_1.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=15
+  |                 ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_1 (actual time=0.012..0.020 rows=4.50 loops=2)
+  |                       Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                       Index Searches: 2
+  |                       Buffers: shared hit=15
+  |   SubPlan 5
+  |     ->  Aggregate (actual time=0.054..0.055 rows=1.00 loops=2)
+  |           Buffers: shared hit=33
+  |           ->  Sort (actual time=0.047..0.048 rows=4.50 loops=2)
+  |                 Sort Key: cp_2.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=33
+  |                 ->  Nested Loop (actual time=0.018..0.042 rows=4.50 loops=2)
+  |                       Join Filter: (cp_2.collection_id = c.id)
+  |                       Rows Removed by Join Filter: 40
+  |                       Buffers: shared hit=33
+  |                       ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_2 (actual time=0.005..0.008 rows=4.50 loops=2)
+  |                             Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                             Index Searches: 2
+  |                             Buffers: shared hit=15
+  |                       ->  Seq Scan on cm__collections c (actual time=0.003..0.005 rows=9.78 loops=9)
+  |                             Filter: (org_id = v.org_id)
+  |                             Buffers: shared hit=18
+  |   SubPlan 6
+  |     ->  Aggregate (actual time=0.009..0.009 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.008..0.008 rows=0.00 loops=2)
+  |                 Sort Key: sp.starts_at, sp.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Seq Scan on cm__scheduled_prices sp (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                       Filter: ((org_id = v.org_id) AND (variant_id = v.id) AND ((ends_at IS NULL) OR (ends_at > (now() - '00:01:00'::interval))))
+  | Planning:
+  |   Buffers: shared hit=30
+  | Planning Time: 4.052 ms
+  | Execution Time: 1.042 ms
+
+=== ucp_complete_checkout: 148 statements, 193.4 ms in flight, 123 explained (28.1 ms planning, 13.0 ms execution), 14 not explained
+slowest statements as Node saw them:
+     7.93 ms  select "token" from "base"."cm__carts" where ("base"."cm__carts"."org_id" = $1 and "base"."cm__carts"."id" = $2)
+     5.11 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+     4.93 ms  insert into "base"."cm__outbox" ("org_id", "id", "topic", "payload", "email_recipient", "email_envelope", "created_at", "delivered_at", "attempts", "next_attempt_at", "last_error", "audience_installation_id", "subject_cu
+     4.65 ms  select "base"."cm__refund_lines"."order_line_id", sum("base"."cm__refund_lines"."quantity")::int from "base"."cm__refund_lines" inner join "base"."cm__refunds" on ("base"."cm__refunds"."org_id" = "base"."cm__refund_lines
+     4.33 ms  select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryT
+slowest statement inside Postgres (0.92 ms execution, 3.69 ms planning): select v.id, v.legacy_id::text as "legacyId", v.product_id as "productId", v.title, v.sku, v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor", v.currency, v.inventory_tracked as "inventoryTracked", v.inventory_policy as "inventoryPolicy", case when p.published_at > now
+  | Nested Loop Left Join (actual time=0.388..0.526 rows=2.00 loops=1)
+  |   Buffers: shared hit=75
+  |   ->  Nested Loop Left Join (actual time=0.138..0.173 rows=2.00 loops=1)
+  |         Buffers: shared hit=19
+  |         ->  Nested Loop Left Join (actual time=0.124..0.151 rows=2.00 loops=1)
+  |               Buffers: shared hit=19
+  |               ->  Nested Loop (actual time=0.100..0.120 rows=2.00 loops=1)
+  |                     Buffers: shared hit=19
+  |                     ->  Nested Loop (actual time=0.082..0.095 rows=2.00 loops=1)
+  |                           Buffers: shared hit=13
+  |                           ->  Unique (actual time=0.060..0.064 rows=2.00 loops=1)
+  |                                 Buffers: shared hit=5
+  |                                 ->  Sort (actual time=0.057..0.059 rows=2.00 loops=1)
+  |                                       Sort Key: v2.id
+  |                                       Sort Method: quicksort  Memory: 25kB
+  |                                       Buffers: shared hit=5
+  |                                       ->  Append (actual time=0.041..0.044 rows=2.00 loops=1)
+  |                                             Buffers: shared hit=5
+  |                                             ->  Index Scan using cm__variants_shopify_id on cm__variants v2 (actual time=0.016..0.017 rows=0.00 loops=1)
+  |                                                   Index Cond: (org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid)
+  |                                                   Filter: (legacy_id = ANY ('{}'::bigint[]))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=2
+  |                                             ->  Index Scan using cm__cart_lines_cart_ix on cm__cart_lines l (actual time=0.023..0.025 rows=2.00 loops=1)
+  |                                                   Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (cart_id = '01a2763b-49ef-70c5-8bba-3cff1488dac8'::uuid))
+  |                                                   Index Searches: 1
+  |                                                   Buffers: shared hit=3
+  |                           ->  Index Scan using cm__variants_pkey on cm__variants v (actual time=0.011..0.011 rows=1.00 loops=2)
+  |                                 Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v2.id))
+  |                                 Index Searches: 2
+  |                                 Buffers: shared hit=8
+  |                     ->  Index Scan using cm__products_pkey on cm__products p (actual time=0.010..0.010 rows=1.00 loops=2)
+  |                           Index Cond: ((org_id = '00000000-0000-4000-8000-0000ca7a0000'::uuid) AND (id = v.product_id))
+  |                           Index Searches: 2
+  |                           Buffers: shared hit=6
+  |               ->  Limit (actual time=0.012..0.012 rows=0.00 loops=2)
+  |                     ->  Sort (actual time=0.011..0.011 rows=0.00 loops=2)
+  |                           Sort Key: m0."position", m0.legacy_id
+  |                           Sort Method: quicksort  Memory: 25kB
+  |                           ->  Seq Scan on cm__media m0 (actual time=0.007..0.007 rows=0.00 loops=2)
+  |                                 Filter: ((org_id = v.org_id) AND (kind = 'image'::text) AND ((id = v.media_id) OR ((v.media_id IS NULL) AND (product_id = v.product_id))))
+  |         ->  Aggregate (actual time=0.008..0.009 rows=1.00 loops=2)
+  |               ->  Sort (actual time=0.006..0.006 rows=0.00 loops=2)
+  |                     Sort Key: o."position", o.id
+  |                     Sort Method: quicksort  Memory: 25kB
+  |                     ->  Nested Loop (actual time=0.003..0.003 rows=0.00 loops=2)
+  |                           Join Filter: (choices.option_value_id = ov.id)
+  |                           ->  Nested Loop (actual time=0.002..0.003 rows=0.00 loops=2)
+  |                                 Join Filter: (choices.option_id = o.id)
+  |                                 ->  Seq Scan on cm__variant_option_values choices (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                                       Filter: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                                 ->  Seq Scan on cm__product_options o (never executed)
+  |                                       Filter: ((org_id = v.org_id) AND (product_id = p.id))
+  |                           ->  Seq Scan on cm__product_option_values ov (never executed)
+  |                                 Filter: (org_id = v.org_id)
+  |   ->  Aggregate (actual time=0.039..0.040 rows=1.00 loops=2)
+  |         Buffers: shared hit=8
+  |         InitPlan 7
+  |           ->  Aggregate (actual time=0.010..0.010 rows=1.00 loops=2)
+  |                 Buffers: shared hit=2
+  |                 ->  Nested Loop (actual time=0.009..0.009 rows=0.00 loops=2)
+  |                       Join Filter: (rl.id = r.location_id)
+  |                       Buffers: shared hit=2
+  |                       ->  Nested Loop (actual time=0.008..0.008 rows=0.00 loops=2)
+  |                             Join Filter: (co.id = r.checkout_id)
+  |                             Buffers: shared hit=2
+  |                             ->  Index Scan using cm__inventory_reservations_active_ix on cm__inventory_reservations r (actual time=0.005..0.005 rows=0.00 loops=2)
+  |                                   Index Cond: (org_id = v.org_id)
+  |                                   Filter: (variant_id = v.id)
+  |                                   Index Searches: 2
+  |                                   Buffers: shared hit=2
+  |                             ->  Index Scan using cm__checkouts_one_open_per_cart on cm__checkouts co (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (cart_id = '01a2763b-49ef-70c5-8bba-3cff1488dac8'::uuid))
+  |                                   Index Searches: 0
+  |                       ->  Seq Scan on cm__locations rl (never executed)
+  |                             Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |         ->  Nested Loop (actual time=0.015..0.016 rows=0.50 loops=2)
+  |               Join Filter: (i.location_id = loc.id)
+  |               Buffers: shared hit=6
+  |               ->  Index Scan using cm__inventory_levels_pkey on cm__inventory_levels i (actual time=0.008..0.009 rows=0.50 loops=2)
+  |                     Index Cond: ((org_id = v.org_id) AND (variant_id = v.id))
+  |                     Index Searches: 2
+  |                     Buffers: shared hit=5
+  |               ->  Seq Scan on cm__locations loc (actual time=0.010..0.010 rows=1.00 loops=1)
+  |                     Filter: (active AND fulfills_online_orders AND (org_id = v.org_id))
+  |                     Buffers: shared hit=1
+  |   SubPlan 1
+  |     ->  Seq Scan on cm__bundle_components bc (actual time=0.002..0.002 rows=0.00 loops=2)
+  |           Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |   SubPlan 3
+  |     ->  Aggregate (actual time=0.007..0.008 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.006..0.006 rows=0.00 loops=2)
+  |                 Sort Key: bc_1."position", cv.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Nested Loop (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                       ->  Nested Loop (actual time=0.001..0.002 rows=0.00 loops=2)
+  |                             ->  Seq Scan on cm__bundle_components bc_1 (actual time=0.001..0.001 rows=0.00 loops=2)
+  |                                   Filter: ((org_id = v.org_id) AND (bundle_variant_id = v.id))
+  |                             ->  Index Scan using cm__variants_pkey on cm__variants cv (never executed)
+  |                                   Index Cond: ((org_id = v.org_id) AND (id = bc_1.component_variant_id))
+  |                                   Index Searches: 0
+  |                       ->  Index Scan using cm__products_pkey on cm__products cp (never executed)
+  |                             Index Cond: ((org_id = v.org_id) AND (id = cv.product_id))
+  |                             Index Searches: 0
+  |   SubPlan 4
+  |     ->  Aggregate (actual time=0.029..0.029 rows=1.00 loops=2)
+  |           Buffers: shared hit=15
+  |           ->  Sort (actual time=0.022..0.022 rows=4.50 loops=2)
+  |                 Sort Key: cp_1.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=15
+  |                 ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_1 (actual time=0.010..0.018 rows=4.50 loops=2)
+  |                       Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                       Index Searches: 2
+  |                       Buffers: shared hit=15
+  |   SubPlan 5
+  |     ->  Aggregate (actual time=0.059..0.060 rows=1.00 loops=2)
+  |           Buffers: shared hit=33
+  |           ->  Sort (actual time=0.054..0.055 rows=4.50 loops=2)
+  |                 Sort Key: cp_2.collection_id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 Buffers: shared hit=33
+  |                 ->  Nested Loop (actual time=0.017..0.049 rows=4.50 loops=2)
+  |                       Join Filter: (cp_2.collection_id = c.id)
+  |                       Rows Removed by Join Filter: 40
+  |                       Buffers: shared hit=33
+  |                       ->  Index Scan using cm__collection_products_product_ix on cm__collection_products cp_2 (actual time=0.006..0.009 rows=4.50 loops=2)
+  |                             Index Cond: ((org_id = v.org_id) AND (product_id = v.product_id))
+  |                             Index Searches: 2
+  |                             Buffers: shared hit=15
+  |                       ->  Seq Scan on cm__collections c (actual time=0.004..0.006 rows=9.78 loops=9)
+  |                             Filter: (org_id = v.org_id)
+  |                             Buffers: shared hit=18
+  |   SubPlan 6
+  |     ->  Aggregate (actual time=0.006..0.007 rows=1.00 loops=2)
+  |           ->  Sort (actual time=0.005..0.006 rows=0.00 loops=2)
+  |                 Sort Key: sp.starts_at, sp.id
+  |                 Sort Method: quicksort  Memory: 25kB
+  |                 ->  Seq Scan on cm__scheduled_prices sp (actual time=0.002..0.002 rows=0.00 loops=2)
+  |                       Filter: ((org_id = v.org_id) AND (variant_id = v.id) AND ((ends_at IS NULL) OR (ends_at > (now() - '00:01:00'::interval))))
+  | Planning:
+  |   Buffers: shared hit=30
+  | Planning Time: 3.694 ms
+  | Execution Time: 0.917 ms

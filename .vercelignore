@@ -1,0 +1,4 @@
+conformance
+scripts
+**/*.test.ts
+.env*

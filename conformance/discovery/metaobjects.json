@@ -1,0 +1,76 @@
+{
+  "op": "getSwatches",
+  "source": "Hand-written from Shopify's Storefront API documentation (shopify.dev/docs/api/storefront), checked against setup.sql. A draft entry is not on the storefront; every defined field is listed, an unset one with a null value.",
+  "query": "query getSwatches($type: String!) { metaobjects(type: $type, first: 10) { nodes { id handle type updatedAt name: field(key: \"name\") { key type value } color: field(key: \"color\") { key type value } fields { key type value } } pageInfo { hasNextPage hasPreviousPage } } }",
+  "variables": {
+    "type": "swatch"
+  },
+  "response": {
+    "data": {
+      "metaobjects": {
+        "nodes": [
+          {
+            "id": "gid://shopify/Metaobject/9100000000041",
+            "handle": "red",
+            "type": "swatch",
+            "updatedAt": "2026-01-02T03:04:05Z",
+            "name": {
+              "key": "name",
+              "type": "single_line_text_field",
+              "value": "Red"
+            },
+            "color": {
+              "key": "color",
+              "type": "color",
+              "value": "#FF0000"
+            },
+            "fields": [
+              {
+                "key": "name",
+                "type": "single_line_text_field",
+                "value": "Red"
+              },
+              {
+                "key": "color",
+                "type": "color",
+                "value": "#FF0000"
+              }
+            ]
+          },
+          {
+            "id": "gid://shopify/Metaobject/9100000000042",
+            "handle": "blue",
+            "type": "swatch",
+            "updatedAt": "2026-01-03T03:04:05Z",
+            "name": {
+              "key": "name",
+              "type": "single_line_text_field",
+              "value": "Blue"
+            },
+            "color": {
+              "key": "color",
+              "type": "color",
+              "value": null
+            },
+            "fields": [
+              {
+                "key": "name",
+                "type": "single_line_text_field",
+                "value": "Blue"
+              },
+              {
+                "key": "color",
+                "type": "color",
+                "value": null
+              }
+            ]
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false,
+          "hasPreviousPage": false
+        }
+      }
+    }
+  }
+}

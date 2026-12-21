@@ -1,0 +1,19 @@
+{
+  "source": "hand-written from the Customer Account API schema (Mutation.customerEmailMarketingSubscribe)",
+  "note": null,
+  "kind": "graphql",
+  "query": "mutation subscribe {\n  customerEmailMarketingSubscribe {\n    emailAddress {\n      emailAddress\n      marketingState\n    }\n    userErrors {\n      code\n      field\n      message\n    }\n  }\n}",
+  "variables": {},
+  "response": {
+    "data": {
+      "customerEmailMarketingSubscribe": {
+        "emailAddress": {
+          "emailAddress": "shopper@example.com",
+          "marketingState": "SUBSCRIBED"
+        },
+        "userErrors": []
+      }
+    }
+  },
+  "capture": {}
+}

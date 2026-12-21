@@ -1,0 +1,32 @@
+{
+  "source": "Shopify/hydrogen branch 2026-04 templates/skeleton/app/graphql/customer-account/CustomerAddressMutations.ts UPDATE_ADDRESS_MUTATION",
+  "note": null,
+  "kind": "graphql",
+  "query": "mutation customerAddressUpdate(\n   $address: CustomerAddressInput!\n   $addressId: ID!\n   $defaultAddress: Boolean\n   $language: LanguageCode\n) @inContext(language: $language) {\n   customerAddressUpdate(\n     address: $address\n     addressId: $addressId\n     defaultAddress: $defaultAddress\n   ) {\n     customerAddress {\n       id\n     }\n     userErrors {\n       code\n       field\n       message\n     }\n   }\n }",
+  "variables": {
+    "address": {
+      "address1": "2 Work Ave",
+      "city": "Kingston",
+      "zoneCode": "ON",
+      "countryCode": "CA",
+      "zip": "K1A 0B1",
+      "firstName": "Ada",
+      "lastName": "Lovelace",
+      "phoneNumber": "+16135550100"
+    },
+    "addressId": "@work",
+    "defaultAddress": false,
+    "language": "EN"
+  },
+  "response": {
+    "data": {
+      "customerAddressUpdate": {
+        "customerAddress": {
+          "id": "gid://shopify/CustomerAddress/1?model_name=CustomerAddress"
+        },
+        "userErrors": []
+      }
+    }
+  },
+  "capture": {}
+}

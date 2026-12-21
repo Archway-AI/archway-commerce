@@ -1,0 +1,485 @@
+[
+  {
+    "id": "zip, province code and phone only",
+    "input": {
+      "zip": "M5V 1A1",
+      "provinceCode": "ON",
+      "phone": "+14165550100"
+    },
+    "shipping": {
+      "zip": "M5V 1A1",
+      "phone": "+14165550100",
+      "provinceCode": "ON"
+    },
+    "billing": {
+      "zip": "M5V 1A1",
+      "phone": "+14165550100",
+      "provinceCode": "ON"
+    }
+  },
+  {
+    "id": "country name, province name and zip, no code",
+    "input": {
+      "country": "Canada",
+      "province": "Ontario",
+      "zip": "M5V 1A1"
+    },
+    "shipping": {
+      "zip": "M5V 1A1",
+      "country": "Canada",
+      "province": "Ontario"
+    },
+    "billing": {
+      "zip": "M5V 1A1",
+      "country": "Canada",
+      "province": "Ontario"
+    }
+  },
+  {
+    "id": "numbers where text belongs",
+    "input": {
+      "address1": "1 Main St",
+      "city": "Toronto",
+      "countryCode": "CA",
+      "zip": 12345,
+      "phone": 4165550100
+    },
+    "shipping": {
+      "zip": 12345,
+      "city": "Toronto",
+      "phone": 4165550100,
+      "address1": "1 Main St",
+      "countryCode": "CA"
+    },
+    "billing": {
+      "zip": 12345,
+      "city": "Toronto",
+      "phone": 4165550100,
+      "address1": "1 Main St",
+      "countryCode": "CA"
+    }
+  },
+  {
+    "id": "foreign key names: postcode, region, address3",
+    "input": {
+      "address1": "1 Main St",
+      "address2": "Apt 2",
+      "address3": "Floor 3",
+      "city": "Toronto",
+      "postcode": "M5V 1A1",
+      "region": "Ontario",
+      "countryCode": "CA"
+    },
+    "shipping": {
+      "city": "Toronto",
+      "region": "Ontario",
+      "address1": "1 Main St",
+      "address2": "Apt 2",
+      "address3": "Floor 3",
+      "postcode": "M5V 1A1",
+      "countryCode": "CA"
+    },
+    "billing": {
+      "city": "Toronto",
+      "region": "Ontario",
+      "address1": "1 Main St",
+      "address2": "Apt 2",
+      "address3": "Floor 3",
+      "postcode": "M5V 1A1",
+      "countryCode": "CA"
+    }
+  },
+  {
+    "id": "full, Shopify input names",
+    "input": {
+      "firstName": "Grace",
+      "lastName": "Hopper",
+      "company": "Navy",
+      "address1": "9 Pier Rd",
+      "address2": "Unit 2",
+      "city": "Halifax",
+      "provinceCode": "NS",
+      "zip": "B3H 1A1",
+      "countryCode": "ca",
+      "phone": "+19025550100"
+    },
+    "shipping": {
+      "zip": "B3H 1A1",
+      "city": "Halifax",
+      "phone": "+19025550100",
+      "company": "Navy",
+      "address1": "9 Pier Rd",
+      "address2": "Unit 2",
+      "lastName": "Hopper",
+      "firstName": "Grace",
+      "countryCode": "ca",
+      "provinceCode": "NS"
+    },
+    "billing": {
+      "zip": "B3H 1A1",
+      "city": "Halifax",
+      "phone": "+19025550100",
+      "company": "Navy",
+      "address1": "9 Pier Rd",
+      "address2": "Unit 2",
+      "lastName": "Hopper",
+      "firstName": "Grace",
+      "countryCode": "ca",
+      "provinceCode": "NS"
+    }
+  },
+  {
+    "id": "full, REST snake_case names",
+    "input": {
+      "first_name": "Grace",
+      "last_name": "Hopper",
+      "address1": "9 Pier Rd",
+      "city": "Halifax",
+      "province_code": "NS",
+      "country_code": "CA",
+      "zip": "B3H 1A1",
+      "phone": " +19025550100 "
+    },
+    "shipping": {
+      "zip": "B3H 1A1",
+      "city": "Halifax",
+      "phone": " +19025550100 ",
+      "address1": "9 Pier Rd",
+      "last_name": "Hopper",
+      "first_name": "Grace",
+      "country_code": "CA",
+      "province_code": "NS"
+    },
+    "billing": {
+      "zip": "B3H 1A1",
+      "city": "Halifax",
+      "phone": " +19025550100 ",
+      "address1": "9 Pier Rd",
+      "last_name": "Hopper",
+      "first_name": "Grace",
+      "country_code": "CA",
+      "province_code": "NS"
+    }
+  },
+  {
+    "id": "name with odd spacing",
+    "input": {
+      "name": "  Linus   Torvalds ",
+      "address1": "1 Penguin Way",
+      "address2": "",
+      "countryCode": "FI"
+    },
+    "shipping": {
+      "name": "  Linus   Torvalds ",
+      "address1": "1 Penguin Way",
+      "address2": "",
+      "countryCode": "FI"
+    },
+    "billing": {
+      "name": "  Linus   Torvalds ",
+      "address1": "1 Penguin Way",
+      "address2": "",
+      "countryCode": "FI"
+    }
+  },
+  {
+    "id": "street, city and country code",
+    "input": {
+      "address1": "4 Quay",
+      "city": "Cork",
+      "countryCode": "IE"
+    },
+    "shipping": {
+      "city": "Cork",
+      "address1": "4 Quay",
+      "countryCode": "IE"
+    },
+    "billing": {
+      "city": "Cork",
+      "address1": "4 Quay",
+      "countryCode": "IE"
+    }
+  },
+  {
+    "id": "company and province name",
+    "input": {
+      "company": "Acme",
+      "address1": "5 Dock St",
+      "city": "Cork",
+      "countryCode": "IE",
+      "province": "Munster"
+    },
+    "shipping": {
+      "city": "Cork",
+      "company": "Acme",
+      "address1": "5 Dock St",
+      "province": "Munster",
+      "countryCode": "IE"
+    },
+    "billing": {
+      "city": "Cork",
+      "company": "Acme",
+      "address1": "5 Dock St",
+      "province": "Munster",
+      "countryCode": "IE"
+    }
+  },
+  {
+    "id": "lower-case province code",
+    "input": {
+      "address1": "2 Elm St",
+      "city": "Halifax",
+      "provinceCode": "ns",
+      "countryCode": "CA"
+    },
+    "shipping": {
+      "city": "Halifax",
+      "address1": "2 Elm St",
+      "countryCode": "CA",
+      "provinceCode": "ns"
+    },
+    "billing": {
+      "city": "Halifax",
+      "address1": "2 Elm St",
+      "countryCode": "CA",
+      "provinceCode": "ns"
+    }
+  },
+  {
+    "id": "explicit nulls",
+    "input": {
+      "address1": "3 Oak Ave",
+      "address2": null,
+      "city": null,
+      "company": null,
+      "countryCode": "US",
+      "provinceCode": "CA",
+      "zip": "90028"
+    },
+    "shipping": {
+      "zip": "90028",
+      "city": null,
+      "company": null,
+      "address1": "3 Oak Ave",
+      "address2": null,
+      "countryCode": "US",
+      "provinceCode": "CA"
+    },
+    "billing": {
+      "zip": "90028",
+      "city": null,
+      "company": null,
+      "address1": "3 Oak Ave",
+      "address2": null,
+      "countryCode": "US",
+      "provinceCode": "CA"
+    }
+  },
+  {
+    "id": "first and last name only",
+    "input": {
+      "firstName": "Ada",
+      "lastName": "Lovelace"
+    },
+    "shipping": {
+      "lastName": "Lovelace",
+      "firstName": "Ada"
+    },
+    "billing": {
+      "lastName": "Lovelace",
+      "firstName": "Ada"
+    }
+  },
+  {
+    "id": "name only",
+    "input": {
+      "name": "Only A Name"
+    },
+    "shipping": {
+      "name": "Only A Name"
+    },
+    "billing": {
+      "name": "Only A Name"
+    }
+  },
+  {
+    "id": "country name and code that differ in spelling",
+    "input": {
+      "address1": "6 Main St",
+      "city": "Austin",
+      "countryCode": "US",
+      "country": "United States of America",
+      "provinceCode": "TX",
+      "zip": "78701"
+    },
+    "shipping": {
+      "zip": "78701",
+      "city": "Austin",
+      "country": "United States of America",
+      "address1": "6 Main St",
+      "countryCode": "US",
+      "provinceCode": "TX"
+    },
+    "billing": {
+      "zip": "78701",
+      "city": "Austin",
+      "country": "United States of America",
+      "address1": "6 Main St",
+      "countryCode": "US",
+      "provinceCode": "TX"
+    }
+  },
+  {
+    "id": "GraphQL names: countryCodeV2 and zoneCode",
+    "input": {
+      "address1": "7 Rue Cler",
+      "city": "Paris",
+      "countryCodeV2": "FR",
+      "zoneCode": "75",
+      "zip": "75007"
+    },
+    "shipping": {
+      "zip": "75007",
+      "city": "Paris",
+      "address1": "7 Rue Cler",
+      "zoneCode": "75",
+      "countryCodeV2": "FR"
+    },
+    "billing": {
+      "zip": "75007",
+      "city": "Paris",
+      "address1": "7 Rue Cler",
+      "zoneCode": "75",
+      "countryCodeV2": "FR"
+    }
+  },
+  {
+    "id": "non-ASCII text",
+    "input": {
+      "name": "José Ñandú",
+      "address1": "Rua São João 5",
+      "city": "São Paulo",
+      "countryCode": "BR",
+      "provinceCode": "SP",
+      "zip": "01001-000"
+    },
+    "shipping": {
+      "zip": "01001-000",
+      "city": "São Paulo",
+      "name": "José Ñandú",
+      "address1": "Rua São João 5",
+      "countryCode": "BR",
+      "provinceCode": "SP"
+    },
+    "billing": {
+      "zip": "01001-000",
+      "city": "São Paulo",
+      "name": "José Ñandú",
+      "address1": "Rua São João 5",
+      "countryCode": "BR",
+      "provinceCode": "SP"
+    }
+  },
+  {
+    "id": "Stripe nested, state code",
+    "input": {
+      "name": "Ada Lovelace",
+      "address": {
+        "line1": "1 Main St",
+        "line2": "Apt 2",
+        "city": "Toronto",
+        "state": "ON",
+        "postal_code": "M5V 1A1",
+        "country": "CA"
+      }
+    },
+    "shipping": {
+      "name": "Ada Lovelace",
+      "address": {
+        "city": "Toronto",
+        "line1": "1 Main St",
+        "line2": "Apt 2",
+        "state": "ON",
+        "country": "CA",
+        "postal_code": "M5V 1A1"
+      }
+    },
+    "billing": {
+      "name": "Ada Lovelace",
+      "address": {
+        "city": "Toronto",
+        "line1": "1 Main St",
+        "line2": "Apt 2",
+        "state": "ON",
+        "country": "CA",
+        "postal_code": "M5V 1A1"
+      }
+    }
+  },
+  {
+    "id": "Stripe nested, state name",
+    "input": {
+      "name": "Max Mustermann",
+      "address": {
+        "line1": "Hauptstr. 5",
+        "city": "Munich",
+        "state": "Bavaria",
+        "postal_code": "80331",
+        "country": "DE"
+      }
+    },
+    "shipping": {
+      "name": "Max Mustermann",
+      "address": {
+        "city": "Munich",
+        "line1": "Hauptstr. 5",
+        "state": "Bavaria",
+        "country": "DE",
+        "postal_code": "80331"
+      }
+    },
+    "billing": {
+      "name": "Max Mustermann",
+      "address": {
+        "city": "Munich",
+        "line1": "Hauptstr. 5",
+        "state": "Bavaria",
+        "country": "DE",
+        "postal_code": "80331"
+      }
+    }
+  },
+  {
+    "id": "Stripe nested, spaced name, lower-case country, phone",
+    "input": {
+      "name": "  Ada \t Augusta   King Lovelace ",
+      "phone": "+442071234567",
+      "address": {
+        "line1": "2 High St",
+        "city": "London",
+        "country": "gb",
+        "postal_code": "EC1A 1BB"
+      }
+    },
+    "shipping": {
+      "name": "  Ada \t Augusta   King Lovelace ",
+      "phone": "+442071234567",
+      "address": {
+        "city": "London",
+        "line1": "2 High St",
+        "country": "gb",
+        "postal_code": "EC1A 1BB"
+      }
+    },
+    "billing": {
+      "name": "  Ada \t Augusta   King Lovelace ",
+      "phone": "+442071234567",
+      "address": {
+        "city": "London",
+        "line1": "2 High St",
+        "country": "gb",
+        "postal_code": "EC1A 1BB"
+      }
+    }
+  }
+]

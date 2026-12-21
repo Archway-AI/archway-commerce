@@ -1,0 +1,109 @@
+{
+  "name": "after-single",
+  "shops": 1,
+  "concurrency": 16,
+  "durationSeconds": 6,
+  "at": "2026-12-06T18:31:00.892Z",
+  "scenarios": {
+    "home": {
+      "requests": 568,
+      "errors": 0,
+      "rps": 92.65,
+      "p50": 162.99,
+      "p95": 237.37,
+      "p99": 336.63,
+      "statements": 10,
+      "statementsMax": 10
+    },
+    "collection_filtered": {
+      "requests": 463,
+      "errors": 0,
+      "rps": 75.81,
+      "p50": 210.2,
+      "p95": 294.08,
+      "p99": 337.04,
+      "statements": 10.5,
+      "statementsMax": 11
+    },
+    "product_page": {
+      "requests": 961,
+      "errors": 0,
+      "rps": 158.42,
+      "p50": 99.74,
+      "p95": 122.38,
+      "p99": 132.98,
+      "statements": 8,
+      "statementsMax": 8
+    },
+    "search": {
+      "requests": 216,
+      "errors": 0,
+      "rps": 34.13,
+      "p50": 456.9,
+      "p95": 563.83,
+      "p99": 651.45,
+      "statements": 10,
+      "statementsMax": 10
+    },
+    "predictive_search": {
+      "requests": 304,
+      "errors": 0,
+      "rps": 48,
+      "p50": 321.52,
+      "p95": 460.29,
+      "p99": 520.37,
+      "statements": 9,
+      "statementsMax": 9
+    },
+    "cart_create": {
+      "requests": 612,
+      "errors": 0,
+      "rps": 100.58,
+      "p50": 155.58,
+      "p95": 197.77,
+      "p99": 223.2,
+      "statements": 19,
+      "statementsMax": 19
+    },
+    "cart_add": {
+      "requests": 480,
+      "errors": 0,
+      "rps": 77.55,
+      "p50": 197.24,
+      "p95": 271.72,
+      "p99": 295.16,
+      "statements": 19,
+      "statementsMax": 19
+    },
+    "cart_update": {
+      "requests": 459,
+      "errors": 0,
+      "rps": 75.04,
+      "p50": 209.84,
+      "p95": 261.03,
+      "p99": 290.3,
+      "statements": 19,
+      "statementsMax": 19
+    },
+    "checkout_start": {
+      "requests": 388,
+      "errors": 0,
+      "rps": 63.26,
+      "p50": 148.41,
+      "p95": 190.04,
+      "p99": 207.15,
+      "statements": 29,
+      "statementsMax": 29
+    },
+    "mix": {
+      "requests": 539,
+      "errors": 0,
+      "rps": 87.28,
+      "p50": 174.99,
+      "p95": 303.51,
+      "p99": 348.08,
+      "statements": 10,
+      "statementsMax": 19
+    }
+  }
+}

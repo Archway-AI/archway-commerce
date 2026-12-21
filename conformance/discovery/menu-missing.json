@@ -1,0 +1,13 @@
+{
+  "op": "getMenu",
+  "source": "Hand-written from Shopify's Storefront API documentation (shopify.dev/docs/api/storefront), checked against setup.sql. A handle with no menu is null, not an error.",
+  "query": "query getMenu($handle: String!) { menu(handle: $handle) { id handle } }",
+  "variables": {
+    "handle": "no-such-menu"
+  },
+  "response": {
+    "data": {
+      "menu": null
+    }
+  }
+}

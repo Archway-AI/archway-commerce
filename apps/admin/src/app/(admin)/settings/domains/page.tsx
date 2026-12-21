@@ -1,0 +1,93 @@
+import type { Metadata } from "next";
+import { Globe } from "lucide-react";
+import { LoadError, settingsSession } from "../../../../components/settings-gate.tsx";
+import { EmptyNote, Pill, SectionCard, SettingsFrame } from "../../../../components/settings-screen.tsx";
+import { engineOrgFetch } from "../../../../lib/engine.ts";
+import type { DomainsView } from "../../../../lib/settings-types.ts";
+
+export const metadata: Metadata = { title: "Domains" };
+export const dynamic = "force-dynamic";
+
+export default async function DomainsPage() {
+  const gate = await settingsSession("Domains");
+  if (gate.denied) return gate.denied;
+  const res = await engineOrgFetch<DomainsView>(gate.session, "/domains");
+  if (!res.ok) return <SettingsFrame title="Domains"><LoadError what="Domains" /></SettingsFrame>;
+  const { domains, shopDomain, verification } = res.data;
+  const pending = domains.filter((d) => d.records.length > 0);
+
+  return (
+    <SettingsFrame title="Domains">
+      {domains.length === 0 && !shopDomain ? (
+        <EmptyNote title="No domains yet">Your platform operator connects a domain to this store. Once one is connected it shows here.</EmptyNote>
+      ) : (
+        <section aria-label="Domains" className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
+          <table className="w-full table-fixed text-left text-sm">
+            <thead>
+              <tr className="border-b border-line text-xs text-muted">
+                <th scope="col" className="px-4 py-2 font-medium">Domain</th>
+                <th scope="col" className="w-32 px-4 py-2 text-right font-medium sm:w-40">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {domains.map((d) => (
+                <tr key={d.host}>
+                  <td className="px-4 py-3">
+                    <span className="flex items-start gap-2">
+                      <Globe className="mt-0.5 size-4 shrink-0 text-muted" aria-hidden />
+                      <span className="min-w-0">
+                        <span className="block break-words font-medium text-fg">{d.host}</span>
+                        {d.primary && <span className="mt-1 inline-block"><Pill tone="info">Primary</Pill></span>}
+                      </span>
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-right align-top"><Pill tone={d.verified ? "success" : "warning"}>{d.verified ? "Connected" : "Needs DNS setup"}</Pill></td>
+                </tr>
+              ))}
+              {shopDomain && (
+                <tr>
+                  <td className="py-3 pl-10 pr-4">
+                    <span className="block break-words text-fg">{shopDomain}</span>
+                    <span className="block text-xs text-muted">Store address</span>
+                  </td>
+                  <td className="px-4 py-3" />
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {pending.length > 0 && (
+        <SectionCard title="DNS records to add" description="Add these at the company that hosts your DNS, then wait for the records to spread.">
+          <div className="space-y-5">
+            {pending.map((d) => (
+              <div key={d.host}>
+                <p className="mb-1.5 break-words text-sm font-medium text-fg">{d.host}</p>
+                <table className="w-full table-fixed text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-line text-xs text-muted">
+                      <th scope="col" className="w-16 py-1.5 pr-3 font-medium">Type</th>
+                      <th scope="col" className="py-1.5 pr-3 font-medium">Host name</th>
+                      <th scope="col" className="py-1.5 font-medium">Points to</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {d.records.map((r) => (
+                      <tr key={`${r.type}-${r.name}`}>
+                        <td className="py-2 pr-3 align-top font-mono text-xs">{r.type}</td>
+                        <td className="break-all py-2 pr-3 align-top font-mono text-xs">{r.name}</td>
+                        <td className="break-all py-2 align-top font-mono text-xs">{r.value ?? <span className="font-sans text-muted">Ask your platform operator</span>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ))}
+          </div>
+          <p className="mt-4 text-xs text-muted">{verification}</p>
+        </SectionCard>
+      )}
+    </SettingsFrame>
+  );
+}

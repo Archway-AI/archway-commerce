@@ -1,0 +1,829 @@
+// Catalog and content resolvers for the Storefront schema. Parents are the port's domain objects;
+// fields that are not listed here fall through to graphql's default resolver (property of the same name, else null).
+import { randomBytes } from "node:crypto";
+import type { Ctx, ResolverMap } from "../context.ts";
+import { decodeCursor, encodeCursor, gid, htmlToText, iso, money, parseGid, truncate } from "../format.ts";
+import { computeFilters, readFilterSettings } from "./facets.ts";
+import type { FilterSetting } from "./facets.ts";
+import { createLoaders } from "./loaders.ts";
+import type { CatalogLoaders } from "./loaders.ts";
+import { productSellingPlanGroups, variantSellingPlanAllocations } from "../subscriptions/storefront.ts";
+import { storefrontOrigin } from "../content/common.ts";
+import { sanitizeHtml } from "../admin/sanitize.ts";
+import { SITEMAP_PAGE_SIZE, createCatalogPort } from "./port.ts";
+import type { Article, Blog, CatalogPort, Collection, Media, Option, Page, Policy, Product, ProductFilter, ProductListQuery, ProductRef, ProductWindow, ProductWindowRequest, SitemapType, Variant } from "./port.ts";
+
+import { loadPresentment, ratedCurrencies, readFixedPrices, readMarkets, compareAtPrice, unitPrice } from "../markets/store.ts";
+import type { FixedPrice, Market, Presentment } from "../markets/store.ts";
+import { countListReads, inLookupSlot } from "../http/query-budget.ts";
+import { tickBatch } from "./loaders.ts";
+
+// ---- per-request wiring ---------------------------------------------------------------------
+
+const ports = new WeakMap<Ctx, CatalogPort>();
+export function catalog(ctx: Ctx): CatalogPort {
+  let port = ports.get(ctx);
+  if (!port) ports.set(ctx, (port = createCatalogPort(ctx.db, ctx.orgId, (n) => countListReads(ctx, n), ctx.country)));
+  return port;
+}
+
+// Batches and memoizes what resolvers ask for many times in one request (owner products, a collection's products, the policies).
+const loaderSets = new WeakMap<Ctx, CatalogLoaders>();
+const loaders = (ctx: Ctx): CatalogLoaders => {
+  let set = loaderSets.get(ctx);
+  if (!set) loaderSets.set(ctx, (set = createLoaders(catalog(ctx))));
+  return set;
+};
+
+const ORIGIN = (ctx: Ctx) => storefrontOrigin(ctx.orgId);
+
+// ---- markets: what the shopper's country pays ------------------------------------------------------------
+
+type MarketView = { market: Market | null; presentment: Presentment | null; fixed: (variantId: string) => Promise<FixedPrice | undefined> };
+const marketViews = new WeakMap<Ctx, Promise<MarketView>>();
+/**
+ * The market of `@inContext(country)`, read once per request. `presentment` is null when the country buys in the shop's own market (or its market
+ * has no rate yet): prices then pass through untouched. Fixed prices are read in one batch per turn of the event loop, for the variants asked about.
+ */
+function marketView(ctx: Ctx): Promise<MarketView> {
+  let view = marketViews.get(ctx);
+  if (!view) {
+    view = (async () => {
+      // No country in the request means the shop's own market: nothing to convert, and nothing to look up.
+      if (!ctx.country) return { market: null, presentment: null, fixed: async () => undefined };
+      const market = await catalog(ctx).market();
+      // The primary market (or none) sells at the shop's own prices: nothing to convert, so the shop is not read for it.
+      const presentment = market && !market.isPrimary ? await loadPresentment(ctx.db, ctx.orgId, market, (await catalog(ctx).shop()).currency) : null;
+      const batch = tickBatch<FixedPrice | null>(async (ids) => {
+        const found = presentment ? await readFixedPrices(ctx.db, ctx.orgId, presentment.marketId, ids) : new Map<string, FixedPrice>();
+        return new Map(ids.map((id) => [id, found.get(id) ?? null]));
+      });
+      return { market, presentment, fixed: async (id) => (presentment ? (await batch(id)) ?? undefined : undefined) };
+    })();
+    marketViews.set(ctx, view);
+  }
+  return view;
+}
+
+/** A variant's price and compare-at price as the shopper's market shows them, with the currency they are in. */
+async function shownPrices(ctx: Ctx, v: { id: string; priceMinor: string; compareAtMinor: string | null; currency: string }) {
+  const { presentment, fixed } = await marketView(ctx);
+  if (!presentment) return { presentment, currency: v.currency, price: BigInt(v.priceMinor), compareAt: v.compareAtMinor == null ? null : BigInt(v.compareAtMinor) };
+  const own = await fixed(v.id);
+  const p: Presentment = own ? { ...presentment, fixed: new Map([[v.id, own]]) } : presentment;
+  return { presentment, currency: presentment.currency, price: unitPrice(p, v.id, BigInt(v.priceMinor)), compareAt: compareAtPrice(p, v.id, v.compareAtMinor == null ? null : BigInt(v.compareAtMinor)) };
+}
+
+// ---- pagination -----------------------------------------------------------------------------
+
+export type PageArgs = { first?: number | null; last?: number | null; after?: string | null; before?: string | null; reverse?: boolean | null };
+export type Entry<T> = { kind: string; legacyId: string; value: T };
+const emptyConnection = () => ({
+  edges: [], nodes: [], pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null },
+  totalCount: 0, filters: [], productFilters: [],
+});
+
+/**
+ * The places [from, to) a page of a list of `total` items shows, given the places of the items its cursors name (null when a cursor is
+ * absent or names nothing in the list, which then counts as absent). With neither `first` nor `last`, a page is the first 250.
+ */
+export function pageRange(total: number, afterPos: number | null, beforePos: number | null, args: PageArgs) {
+  const start = afterPos == null ? 0 : afterPos + 1;
+  const end = beforePos ?? total;
+  let from = start, to = Math.max(start, end);
+  let hasNextPage = end < total;
+  let hasPreviousPage = start > 0;
+  const first = args.first ?? (args.last == null ? 250 : null);
+  if (first != null && to - from > first) { to = from + Math.max(0, first); hasNextPage = true; }
+  if (args.last != null && to - from > args.last) { from = to - Math.max(0, args.last); hasPreviousPage = true; }
+  return { from, to, hasNextPage, hasPreviousPage };
+}
+
+const pageInfo = (cursors: string[], r: { hasNextPage: boolean; hasPreviousPage: boolean }) =>
+  ({ hasNextPage: r.hasNextPage, hasPreviousPage: r.hasPreviousPage, startCursor: cursors[0] ?? null, endCursor: cursors[cursors.length - 1] ?? null });
+
+// Slice an ordered list by first/last/after/before. A cursor names an item, so it survives inserts.
+export function slice<T>(all: Entry<T>[], args: PageArgs) {
+  const list = args.reverse ? [...all].reverse() : all;
+  const find = (cursor: string | null | undefined) => {
+    const c = decodeCursor(cursor);
+    const i = c ? list.findIndex((x) => x.kind === c.c && Number(x.legacyId) === c.i) : -1;
+    return i < 0 ? null : i;
+  };
+  const r = pageRange(list.length, find(args.after), find(args.before), args);
+  const items = list.slice(r.from, r.to);
+  const cursors = items.map((x, i) => encodeCursor(x.kind, r.from + i + 1, x.legacyId));
+  return { items, cursors, pageInfo: pageInfo(cursors, r) };
+}
+
+export function toConnection<T>(nodes: T[], cursors: string[], pageInfo: object, extra: object = {}) {
+  return { edges: nodes.map((node, i) => ({ cursor: cursors[i], node })), nodes, pageInfo, filters: [], productFilters: [], ...extra };
+}
+
+// In-memory list -> connection.
+export function listConnection<T extends { legacyId: string }, N = T>(kind: string, all: T[], args: PageArgs, map: (x: T) => N = (x) => x as unknown as N, extra: object = {}) {
+  const s = slice(all.map((value) => ({ kind, legacyId: value.legacyId, value })), args);
+  return toConnection(s.items.map((i) => map(i.value)), s.cursors, s.pageInfo, { totalCount: all.length, ...extra });
+}
+
+// ---- value mappers --------------------------------------------------------------------------
+
+type ImageSource = { imageLegacyId?: string | null; url: string; alt: string | null; width: number | null; height: number | null };
+const image = (m: ImageSource | null | undefined) =>
+  m ? { id: m.imageLegacyId ? gid("ProductImage", m.imageLegacyId) : null, url: m.url, altText: m.alt, width: m.width, height: m.height } : null;
+
+const MEDIA_TYPE = { image: "MediaImage", video: "Video", external_video: "ExternalVideo", model_3d: "Model3d" } as const;
+const MEDIA_CONTENT = { image: "IMAGE", video: "VIDEO", external_video: "EXTERNAL_VIDEO", model_3d: "MODEL_3D" } as const;
+
+function mediaNode(m: Media) {
+  const base = { __typename: MEDIA_TYPE[m.kind], id: gid(MEDIA_TYPE[m.kind], m.legacyId), alt: m.alt, mediaContentType: MEDIA_CONTENT[m.kind], presentation: null };
+  switch (m.kind) {
+    case "image": { const img = image(m); return { ...base, image: img, previewImage: img }; }
+    case "video": return { ...base, previewImage: null, sources: [{ url: m.url, mimeType: m.mimeType ?? "video/mp4", format: (m.mimeType ?? "video/mp4").split("/")[1], width: m.width ?? 0, height: m.height ?? 0 }] };
+    case "external_video": return { ...base, previewImage: null, embedUrl: m.url, embeddedUrl: m.url, originUrl: m.url, host: "YOUTUBE" };
+    default: return { ...base, previewImage: null, sources: [{ url: m.url, mimeType: m.mimeType ?? "model/gltf-binary", format: "glb", filesize: 0 }] };
+  }
+}
+
+export type VariantNode = Variant & { __typename: "ProductVariant"; product: Product };
+const variantNodes = new WeakMap<Variant, VariantNode>();
+function variantNode(product: Product, v: Variant): VariantNode {
+  let node = variantNodes.get(v);
+  if (!node) variantNodes.set(v, (node = { ...v, __typename: "ProductVariant", product }));
+  return node;
+}
+
+// For other lanes: Storefront-shaped ProductVariant objects (what Cart lines return as `merchandise`) by variant uuid,
+// in input order, null where a variant does not exist. They resolve through the ProductVariant resolvers below.
+export async function loadVariantNodes(ctx: Ctx, variantIds: string[]): Promise<(VariantNode | null)[]> {
+  const owners = await catalog(ctx).productsByVariantIds(variantIds);
+  return variantIds.map((id) => {
+    const p = owners.get(id);
+    const v = p?.variants.find((x) => x.id === id);
+    return p && v ? variantNode(p, v) : null;
+  });
+}
+
+// A combined listing's child answers the questions that span the listing (existence, availability, siblings) from the parent's variants.
+const listingOf = async (ctx: Ctx, p: Product): Promise<Product> =>
+  p.combinedListingParentId ? ((await loaders(ctx).products([p.combinedListingParentId]))[0] ?? p) : p;
+
+const productNode = (p: Product) => ({ __typename: "Product", ...p });
+const mediaOf = (p: Product, id: string | null) => (id ? (p.media.find((m) => m.id === id) ?? p.extraMedia.find((m) => m.id === id) ?? null) : null);
+const featuredMedia = (p: Product) => p.media.find((m) => m.kind === "image") ?? null;
+
+// ---- variant selection ----------------------------------------------------------------------
+
+type SelectedOptionInput = { name: string; value: string };
+type MatchArgs = { selectedOptions?: SelectedOptionInput[] | null; ignoreUnknownOptions?: boolean | null; caseInsensitiveMatch?: boolean | null };
+
+function matchVariants(p: Product, args: MatchArgs): Variant[] {
+  const norm = (s: string) => (args.caseInsensitiveMatch ? s.toLowerCase() : s);
+  const wanted: [number, number][] = [];
+  for (const sel of args.selectedOptions ?? []) {
+    const oi = p.options.findIndex((o) => norm(o.name) === norm(sel.name));
+    if (oi < 0) { if (args.ignoreUnknownOptions === false) return []; continue; }
+    const vi = p.options[oi].values.findIndex((v) => norm(v.name) === norm(sel.value));
+    if (vi < 0) return [];
+    wanted.push([oi, vi]);
+  }
+  // Shopify picks a variant only when the selection names every option; a partial selection picks none.
+  if (new Set(wanted.map(([oi]) => oi)).size < p.options.length) return [];
+  return p.variants.filter((v) => wanted.every(([oi, vi]) => v.valueIndexes[oi] === vi));
+}
+
+function selectedOrFirstAvailable(p: Product, args: MatchArgs): Variant | null {
+  if (args.selectedOptions?.length) {
+    const hit = matchVariants(p, args)[0];
+    if (hit) return hit;
+  }
+  // Default pick walks variants in option-value order (first option's values first), not in variant position order.
+  const ordered = [...p.variants].sort((a, b) => {
+    for (let i = 0; i < a.valueIndexes.length; i++) if (a.valueIndexes[i] !== b.valueIndexes[i]) return a.valueIndexes[i] - b.valueIndexes[i];
+    return a.position - b.position;
+  });
+  return ordered.find((v) => v.available) ?? ordered[0] ?? null;
+}
+
+// "v1_" then segments. A segment is colon-joined option value indexes; the last level lists inclusive ranges, a space between those that are not adjacent.
+// Each segment ends in a comma, except with one option, where the last level is the top level and Shopify writes no comma.
+function encodeVariants(p: Product, include: (v: Variant) => boolean): string {
+  const groups = new Map<string, { prefix: number[]; last: Set<number> }>();
+  for (const v of p.variants) {
+    if (!include(v) || v.valueIndexes.some((i) => i < 0)) continue;
+    const prefix = v.valueIndexes.slice(0, -1);
+    const key = prefix.join(":");
+    const g = groups.get(key) ?? { prefix, last: new Set<number>() };
+    g.last.add(v.valueIndexes[v.valueIndexes.length - 1]);
+    groups.set(key, g);
+  }
+  const ordered = [...groups.values()].sort((a, b) => {
+    for (let i = 0; i < a.prefix.length; i++) if (a.prefix[i] !== b.prefix[i]) return a.prefix[i] - b.prefix[i];
+    return 0;
+  });
+  let out = "v1_";
+  for (const g of ordered) {
+    const lasts = [...g.last].sort((a, b) => a - b);
+    const ranges: string[] = [];
+    for (let i = 0; i < lasts.length; ) {
+      let j = i;
+      while (j + 1 < lasts.length && lasts[j + 1] === lasts[j] + 1) j++;
+      ranges.push(i === j ? `${lasts[i]}` : `${lasts[i]}-${lasts[j]}`);
+      i = j + 1;
+    }
+    out += `${[...g.prefix, ranges.join(" ")].join(":")}${g.prefix.length ? "," : ""}`;
+  }
+  return out;
+}
+
+// ---- products -------------------------------------------------------------------------------
+
+async function priceRange(ctx: Ctx, p: Product, field: "priceMinor" | "compareAtMinor") {
+  const shown = await Promise.all(p.variants.map((v) => shownPrices(ctx, v)));
+  const currency = shown[0]?.currency ?? (await marketView(ctx)).presentment?.currency ?? (await catalog(ctx).shop()).currency;
+  const values = shown.map((x) => (field === "priceMinor" ? x.price : x.compareAt)).filter((x): x is bigint => x != null);
+  if (!values.length) return { minVariantPrice: money(0, currency), maxVariantPrice: money(0, currency) };
+  const min = values.reduce((a, b) => (b < a ? b : a));
+  const max = values.reduce((a, b) => (b > a ? b : a));
+  return { minVariantPrice: money(min, currency), maxVariantPrice: money(max, currency) };
+}
+
+function sortVariants(p: Product, sortKey: string | null | undefined): Variant[] {
+  const sorted = [...p.variants];
+  if (sortKey === "SKU") sorted.sort((x, y) =>
+    (x.sku ?? "").localeCompare(y.sku ?? "") || Number(x.legacyId) - Number(y.legacyId));
+  else if (sortKey === "TITLE") sorted.sort((x, y) => x.title.localeCompare(y.title));
+  else if (sortKey === "ID") sorted.sort((x, y) => Number(x.legacyId) - Number(y.legacyId));
+  return sorted;
+}
+
+const emptyList = () => emptyConnection();
+
+const ProductResolvers = {
+  id: (p: Product) => gid("Product", p.legacyId),
+  description: (p: Product, a: any) => truncate(p.description, a.truncateAt),
+  createdAt: (p: Product) => iso(p.createdAt),
+  updatedAt: (p: Product) => iso(p.updatedAt),
+  publishedAt: (p: Product) => iso(p.publishedAt ?? p.createdAt),
+  availableForSale: (p: Product) => p.variants.some((v) => v.available),
+  // Shopify lists a product's tags alphabetically, whatever order they were entered in.
+  tags: (p: Product) => [...p.tags].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" })),
+  featuredImage: (p: Product) => image(featuredMedia(p)),
+  images: (p: Product, a: PageArgs) => listConnection("ProductImage", p.media.filter((m) => m.kind === "image"), a, image),
+  media: (p: Product, a: PageArgs) => listConnection("Media", p.media, a, mediaNode),
+  options: (p: Product, a: any) => {
+    const options = p.options.map((o, optionIndex) => ({ ...o, product: p, optionIndex }));
+    return a.first != null ? options.slice(0, a.first) : options;
+  },
+  priceRange: (p: Product, _a: unknown, ctx: Ctx) => priceRange(ctx, p, "priceMinor"),
+  compareAtPriceRange: (p: Product, _a: unknown, ctx: Ctx) => priceRange(ctx, p, "compareAtMinor"),
+  encodedVariantExistence: async (p: Product, _a: unknown, ctx: Ctx) => encodeVariants(await listingOf(ctx, p), () => true),
+  encodedVariantAvailability: async (p: Product, _a: unknown, ctx: Ctx) => encodeVariants(await listingOf(ctx, p), (v) => v.available),
+  variantsCount: (p: Product) => ({ count: p.variants.length, precision: "EXACT" }),
+  // The sellable stock of the variants that track it; null when none does. Like quantityAvailable, Shopify gives it to a token with the inventory scope,
+  // and the shop's one Storefront token is that token here.
+  totalInventory: (p: Product) => {
+    const tracked = p.variants.filter((v) => v.sellable != null);
+    return tracked.length ? tracked.reduce((sum, v) => sum + v.sellable!, 0) : null;
+  },
+  selectedOrFirstAvailableVariant: (p: Product, a: MatchArgs) => {
+    const v = selectedOrFirstAvailable(p, a);
+    return v && variantNode(p, v);
+  },
+  // The variants one option away from the selected one, by variant id.
+  adjacentVariants: async (p: Product, a: MatchArgs, ctx: Ctx) => {
+    const picked = selectedOrFirstAvailable(p, a);
+    const listing = await listingOf(ctx, p);
+    const base = picked && listing.variants.find((v) => v.legacyId === picked.legacyId);
+    if (!base) return [];
+    return listing.variants
+      .filter((v) => v !== base && v.valueIndexes.filter((x, i) => x !== base.valueIndexes[i]).length === 1)
+      .sort((x, y) => Number(x.legacyId) - Number(y.legacyId))
+      .map((v) => variantNode(listing, v));
+  },
+  variantBySelectedOptions: (p: Product, a: MatchArgs) => {
+    const hit = matchVariants(p, { ...a, ignoreUnknownOptions: a.ignoreUnknownOptions ?? false })[0];
+    return hit && (a.selectedOptions?.length ?? 0) >= p.options.length ? variantNode(p, hit) : null;
+  },
+  variants: (p: Product, a: PageArgs & { sortKey?: string | null }) =>
+    listConnection("ProductVariant", sortVariants(p, a.sortKey), a, (v) => variantNode(p, v)),
+  seo: (p: Product) => ({ title: p.seoTitle, description: p.seoDescription }),
+  category: (p: Product) => p.category && {
+    id: gid("TaxonomyCategory", p.category.id), name: p.category.name,
+    ancestors: p.category.ancestors.map((a) => ({ id: gid("TaxonomyCategory", a.id), name: a.name })),
+  },
+  collections: async (p: Product, a: PageArgs, ctx: Ctx) => listConnection("Collection", await catalog(ctx).productCollections(p.id), a),
+  requiresSellingPlan: () => false,
+  sellingPlanGroups: async (p: Product, a: PageArgs, ctx: Ctx) => {
+    const { presentment } = await marketView(ctx);
+    const currency = presentment?.currency ?? p.variants[0]?.currency ?? (await catalog(ctx).shop()).currency;
+    return productSellingPlanGroups(ctx, p, a, currency, presentment);
+  },
+};
+
+const VariantResolvers = {
+  id: (v: VariantNode) => gid("ProductVariant", v.legacyId),
+  // A combined listing shows another product's variants; `product` is the product that owns the variant.
+  product: async (v: VariantNode, _a: unknown, ctx: Ctx) =>
+    v.ownerId === v.product.id ? v.product : ((await loaders(ctx).products([v.ownerId]))[0] ?? v.product),
+  availableForSale: (v: VariantNode) => v.available,
+  // Shopify: sold out and still for sale (it can be oversold); a variant that is simply sold out is not "currently not in stock".
+  currentlyNotInStock: (v: VariantNode) => v.backorder,
+  price: async (v: VariantNode, _a: unknown, ctx: Ctx) => { const s = await shownPrices(ctx, v); return money(s.price, s.currency); },
+  priceV2: async (v: VariantNode, _a: unknown, ctx: Ctx) => { const s = await shownPrices(ctx, v); return money(s.price, s.currency); },
+  compareAtPrice: async (v: VariantNode, _a: unknown, ctx: Ctx) => { const s = await shownPrices(ctx, v); return s.compareAt == null ? null : money(s.compareAt, s.currency); },
+  compareAtPriceV2: async (v: VariantNode, _a: unknown, ctx: Ctx) => { const s = await shownPrices(ctx, v); return s.compareAt == null ? null : money(s.compareAt, s.currency); },
+  selectedOptions: (v: VariantNode) => v.product.options.map((o, i) => ({ name: o.name, value: o.values[v.valueIndexes[i]]?.name ?? "" })),
+  // A variant with no picture of its own shows the product's, as Shopify does.
+  image: (v: VariantNode) => image(mediaOf(v.product, v.mediaId) ?? featuredMedia(v.product)),
+  // Fixed bundles (src/bundles): a bundle variant is made of component variants; a component knows the bundles it is part of.
+  requiresComponents: (v: VariantNode) => v.components.length > 0,
+  groupedBy: async (v: VariantNode, a: PageArgs, ctx: Ctx) => {
+    const nodes = (await loadVariantNodes(ctx, v.groupedBy)).filter((n): n is VariantNode => n !== null);
+    return listConnection("ProductVariant", nodes, a);
+  },
+  components: async (v: VariantNode, a: PageArgs, ctx: Ctx) => {
+    const nodes = await loadVariantNodes(ctx, v.components.map((c) => c.variantId));
+    const items = v.components.flatMap((c, i) => (nodes[i] ? [{ legacyId: nodes[i]!.legacyId, productVariant: nodes[i]!, quantity: c.quantity }] : []));
+    return listConnection("ProductVariantComponent", items, a);
+  },
+  sellingPlanAllocations: async (v: VariantNode, a: PageArgs, ctx: Ctx) => variantSellingPlanAllocations(ctx, v, a, await shownPrices(ctx, v)),
+  storeAvailability: emptyList,
+  quantityPriceBreaks: emptyList,
+  quantityRule: () => ({ minimum: 1, maximum: null, increment: 1 }),
+  // A weight that was set is in grams. One that was not is 0 in the shop's own unit (pounds in the US, kilograms elsewhere), as Shopify's default.
+  weight: (v: VariantNode) => v.weightGrams ?? 0,
+  weightUnit: async (v: VariantNode, _a: unknown, ctx: Ctx) =>
+    v.weightGrams != null ? "GRAMS" : (await catalog(ctx).shop()).country === "US" ? "POUNDS" : "KILOGRAMS",
+  quantityAvailable: (v: VariantNode) => v.sellable,
+};
+
+type OptionNode = Option & { product: Product; optionIndex: number };
+const OptionResolvers = {
+  id: (o: OptionNode) => gid("ProductOption", o.legacyId),
+  values: (o: OptionNode) => o.values.map((v) => v.name),
+  optionValues: (o: OptionNode) => o.values.map((v, valueIndex) => ({ ...v, product: o.product, optionIndex: o.optionIndex, valueIndex })),
+};
+type OptionValueNode = Option["values"][number] & { product: Product; optionIndex: number; valueIndex: number };
+const OptionValueResolvers = {
+  id: (v: OptionValueNode) => gid("ProductOptionValue", v.legacyId),
+  swatch: (v: OptionValueNode) => {
+    const media = mediaOf(v.product, v.swatchMediaId);
+    if (!v.swatchColor && !media) return null;
+    return { color: v.swatchColor, image: media ? mediaNode(media) : null };
+  },
+  // First variant with this value that can be bought; when none can, the first variant that has it. For a combined listing's child, across the listing.
+  firstSelectableVariant: async (v: OptionValueNode, _a: unknown, ctx: Ctx) => {
+    const listing = await listingOf(ctx, v.product);
+    const optionIndex = listing.options.findIndex((o) => o.name === v.product.options[v.optionIndex].name);
+    const valueIndex = listing.options[optionIndex]?.values.findIndex((x) => x.name === v.name) ?? -1;
+    const having = listing.variants.filter((x) => x.valueIndexes[optionIndex] === valueIndex);
+    const hit = having.find((x) => x.available) ?? having[0];
+    return hit ? variantNode(listing, hit) : null;
+  },
+};
+
+// ---- collections, content, shop -------------------------------------------------------------
+
+const seo = (title: string | null, description: string | null) => ({ title, description });
+
+const CollectionResolvers = {
+  id: (c: Collection) => gid("Collection", c.legacyId),
+  description: (c: Collection, a: any) => truncate(c.description, a.truncateAt),
+  image: (c: Collection) => (c.image ? { id: null, ...c.image, altText: c.image.alt } : null),
+  seo: (c: Collection) => seo(c.seoTitle, c.seoDescription),
+  createdAt: (c: Collection) => iso(c.createdAt),
+  updatedAt: (c: Collection) => iso(c.updatedAt),
+  products: (c: Collection, a: any, ctx: Ctx) =>
+    productConnection(ctx, a, { collection: { id: c.id, sortOrder: c.sortOrder }, filters: a.filters, sortKey: a.sortKey ?? "COLLECTION_DEFAULT", reverse: a.reverse }),
+};
+
+/**
+ * Stored rich text as the Storefront API serves it: sanitized once per row object and field, then remembered. Rows written since
+ * SANITIZE4 are already sanitized (a fixed point); a row written before that is made safe here until the backfill rewrites it.
+ * The loaders build row objects per request, so each row costs one sanitize per request however many aliases ask for the field
+ * (aliases of a scalar cost nothing in the query budget, so a sanitize per alias let one request block the event loop).
+ */
+const servedMemo = new WeakMap<object, Map<string, string>>();
+function servedHtml(row: object, field: string, html: string): string {
+  let fields = servedMemo.get(row);
+  if (!fields) servedMemo.set(row, (fields = new Map()));
+  let served = fields.get(field);
+  if (served === undefined) fields.set(field, (served = sanitizeHtml(html, "page")));
+  return served;
+}
+
+const PageResolvers = {
+  id: (p: Page) => gid("Page", p.legacyId),
+  body: (p: Page) => servedHtml(p, "body", p.bodyHtml),
+  // Shopify's summary joins paragraphs with nothing between them ("...store.It has...").
+  // Shopify joins paragraphs without a space ("store.It has"), so the summary is made from the body here, not read from the stored one.
+  bodySummary: (p: Page) => truncate(htmlToText(p.bodyHtml.replace(/<[^>]*>/g, "")), 150),
+  onlineStoreUrl: (p: Page, _a: unknown, ctx: Ctx) => `${ORIGIN(ctx)}/pages/${p.handle}`,
+  seo: (p: Page) => seo(p.seoTitle, p.seoDescription),
+  createdAt: (p: Page) => iso(p.createdAt),
+  updatedAt: (p: Page) => iso(p.updatedAt),
+};
+
+const articleAuthor = (name: string) => {
+  const [firstName = "", ...rest] = name.split(" ");
+  return { name, firstName, lastName: rest.join(" "), email: "", bio: null };
+};
+
+const ARTICLE_SORT: Record<string, (a: Article, b: Article) => number> = {
+  PUBLISHED_AT: (a, b) => a.publishedAt.getTime() - b.publishedAt.getTime(),
+  UPDATED_AT: (a, b) => a.updatedAt.getTime() - b.updatedAt.getTime(),
+  CREATED_AT: (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
+  TITLE: (a, b) => a.title.localeCompare(b.title),
+  AUTHOR: (a, b) => a.authorName.localeCompare(b.authorName),
+  BLOG_TITLE: (a, b) => a.blog.title.localeCompare(b.blog.title),
+  ID: (a, b) => Number(a.legacyId) - Number(b.legacyId),
+};
+function articleConnection(list: Article[], a: PageArgs & { sortKey?: string | null }) {
+  const compare = ARTICLE_SORT[a.sortKey ?? "ID"];
+  const sorted = compare ? [...list].sort(compare) : list;
+  return listConnection("Article", sorted, a);
+}
+
+const articleText = new WeakMap<Article, string>();
+const ArticleResolvers = {
+  id: (a: Article) => gid("Article", a.legacyId),
+  author: (a: Article) => articleAuthor(a.authorName),
+  authorV2: (a: Article) => a.authorName ? articleAuthor(a.authorName) : null,
+  onlineStoreUrl: (a: Article, _args: unknown, ctx: Ctx) => `${ORIGIN(ctx)}/blogs/${a.blog.handle}/${a.handle}`,
+  content: (a: Article, args: { truncateAt?: number | null }) => {
+    let text = articleText.get(a);
+    if (text === undefined) articleText.set(a, (text = htmlToText(a.contentHtml)));
+    return truncate(text, args.truncateAt);
+  },
+  contentHtml: (a: Article) => servedHtml(a, "contentHtml", a.contentHtml),
+  excerpt: (a: Article, args: any) => (a.excerpt ? truncate(htmlToText(a.excerpt), args.truncateAt) : null),
+  excerptHtml: (a: Article) => (a.excerpt ? servedHtml(a, "excerptHtml", /<[a-z][^>]*>/i.test(a.excerpt) ? a.excerpt : `<p>${a.excerpt}</p>`) : null),
+  publishedAt: (a: Article) => iso(a.publishedAt),
+  seo: (a: Article) => seo(a.seoTitle, a.seoDescription),
+  // Shopify lists tags alphabetically.
+  tags: (a: Article) => [...a.tags].sort((x, y) => x.localeCompare(y, "en", { sensitivity: "base" })),
+  comments: emptyList,
+};
+
+const BlogResolvers = {
+  id: (b: Blog) => gid("Blog", b.legacyId),
+  onlineStoreUrl: (b: Blog, _args: unknown, ctx: Ctx) => `${ORIGIN(ctx)}/blogs/${b.handle}`,
+  createdAt: (b: Blog) => iso(b.createdAt),
+  seo: (b: Blog) => seo(b.seoTitle, b.seoDescription),
+  articles: async (b: Blog, a: any, ctx: Ctx) => articleConnection(await catalog(ctx).articles({ blogId: b.id, query: a.query, relevance: a.sortKey === "RELEVANCE" }), a),
+  articleByHandle: async (b: Blog, a: any, ctx: Ctx) => (await catalog(ctx).articles({ blogId: b.id, handle: a.handle }))[0] ?? null,
+  authors: async (b: Blog, _a: unknown, ctx: Ctx) => [...new Set((await catalog(ctx).articles({ blogId: b.id })).map((x) => x.authorName).filter(Boolean))].map(articleAuthor),
+};
+
+const POLICY_FIELDS: Record<string, string> = {
+  privacyPolicy: "privacy", refundPolicy: "refund", shippingPolicy: "shipping", termsOfService: "terms_of_service",
+  termsOfSale: "terms_of_sale", contactInformation: "contact", legalNotice: "legal_notice", subscriptionPolicy: "subscription",
+};
+// No default subscription policy is served (deliberately absent pending our own text);
+// subscription rows keep id null so m1/v1-seeded shops read identically to m1/v1.
+export const policyNode = (p: Policy, ctx: Ctx) => ({
+  __typename: "ShopPolicy", id: p.kind === "subscription" ? null : gid("ShopPolicy", p.legacyId), title: p.title, handle: p.handle,
+  body: servedHtml(p, "body", p.bodyHtml), url: `${ORIGIN(ctx)}/policies/${p.handle}`,
+});
+const policyField = (field: string) => async (_s: unknown, _a: unknown, ctx: Ctx) => {
+  const hit = (await loaders(ctx).policies()).find((p) => p.kind === POLICY_FIELDS[field]);
+  return hit ? policyNode(hit, ctx) : null;
+};
+
+const displayName = (type: "region" | "language" | "currency", code: string, locale = "en") =>
+  new Intl.DisplayNames([locale], { type }).of(code) ?? code;
+
+async function paymentSettings(ctx: Ctx) {
+  const shop = await catalog(ctx).shop();
+  // The currencies a shopper can be charged in: the shop's, and each enabled market's once its rate is stored.
+  const foreign = (await readMarkets(ctx.db, ctx.orgId)).filter((m) => m.enabled && m.currency !== shop.currency).map((m) => m.currency);
+  const rated = foreign.length ? await ratedCurrencies(ctx.db, ctx.orgId, shop.currency) : new Set<string>();
+  return {
+    currencyCode: shop.currency, countryCode: shop.country, enabledPresentmentCurrencies: [shop.currency, ...[...new Set(foreign)].filter((c) => rated.has(c)).sort()],
+    acceptedCardBrands: [], supportedDigitalWallets: [], cardVaultUrl: `${ORIGIN(ctx)}/card-vault`, shopifyPaymentsAccountId: null,
+  };
+}
+
+const ShopResolvers = {
+  id: () => gid("Shop", "1"),
+  name: async (_s: unknown, _a: unknown, ctx: Ctx) => (await catalog(ctx).shop()).name,
+  description: async (_s: unknown, _a: unknown, ctx: Ctx) => (await catalog(ctx).shop()).description,
+  moneyFormat: async (_s: unknown, _a: unknown, ctx: Ctx) => (await catalog(ctx).shop()).moneyFormat,
+  primaryDomain: (_s: unknown, _a: unknown, ctx: Ctx) => { const u = new URL(ORIGIN(ctx)); return { host: u.host, url: ORIGIN(ctx), sslEnabled: u.protocol === "https:" }; },
+  paymentSettings: (_s: unknown, _a: unknown, ctx: Ctx) => paymentSettings(ctx),
+  shipsToCountries: async (_s: unknown, _a: unknown, ctx: Ctx) => [...new Set([(await catalog(ctx).shop()).country, ...(await readMarkets(ctx.db, ctx.orgId)).filter((m) => m.enabled).flatMap((m) => m.countries)])],
+  socialLoginProviders: () => [],
+  ...Object.fromEntries(Object.keys(POLICY_FIELDS).map((f) => [f, policyField(f)])),
+};
+
+/**
+ * Shopify's `localization`: the countries the shop sells to, each with the currency and languages of its market, and the shopper's own country.
+ * A shop with no markets sells to its own country in its own currency. A country in no market is sold to as the primary market, so it is
+ * available (and shown in the shop currency) only when the request names it.
+ */
+async function localization(ctx: Ctx) {
+  const shop = await catalog(ctx).shop();
+  const countryCode = (ctx.country ?? shop.country).toUpperCase();
+  const all = (await readMarkets(ctx.db, ctx.orgId)).filter((m) => m.enabled);
+  const primary = all.find((m) => m.isPrimary) ?? null;
+  const view = await marketView(ctx);
+  const code = (l: string) => l.toUpperCase();
+  const language = (c: string) => ({ isoCode: code(c), name: displayName("language", c.toLowerCase()), endonymName: displayName("language", c.toLowerCase(), c.toLowerCase()) });
+  const symbolOf = (currency: string) => new Intl.NumberFormat("en", { style: "currency", currency, currencyDisplay: "narrowSymbol" }).formatToParts(0).find((p) => p.type === "currency")?.value ?? currency;
+  const shopMarket = (market: Market | null, forCountry: string) => (market ? { id: gid("Market", market.legacyId), handle: market.handle } : { id: gid("Market", "1"), handle: forCountry.toLowerCase() });
+  // `currency` is what that market's shoppers are charged in: the market's own when its rate is stored, else the shop's.
+  const country = (c: string, market: Market | null, currency: string) => ({
+    isoCode: c, name: displayName("region", c), unitSystem: c === "US" ? "IMPERIAL_SYSTEM" : "METRIC_SYSTEM",
+    currency: { isoCode: currency, name: displayName("currency", currency), symbol: symbolOf(currency) },
+    availableLanguages: (market?.languages ?? ["EN"]).map(language), defaultLanguage: language(market?.defaultLanguage ?? "EN"),
+    market: shopMarket(market, c),
+  });
+  const chosen = view.market && (view.market.countries.includes(countryCode) || view.market.isPrimary) ? view.market : null;
+  const chosenCurrency = view.presentment?.currency ?? shop.currency;
+  const lang = (ctx.language ?? chosen?.defaultLanguage ?? "EN").toUpperCase();
+  // A market sells in its own currency once a rate is stored for it; until then its shoppers are charged in the shop currency, and the list says so.
+  const rated = all.some((m) => !m.isPrimary && m.currency !== shop.currency) ? await ratedCurrencies(ctx.db, ctx.orgId, shop.currency) : new Set<string>();
+  const sells = (m: Market) => (m.isPrimary || m.currency === shop.currency || rated.has(m.currency) ? m.currency : shop.currency);
+  const available = [
+    ...all.flatMap((m) => m.countries.map((c) => country(c, m, sells(m)))),
+    ...(all.some((m) => m.countries.includes(shop.country)) ? [] : [country(shop.country, primary, shop.currency)]),
+  ];
+  const sorted = available.sort((a, b) => a.name.localeCompare(b.name));
+  return {
+    country: country(countryCode, chosen, chosenCurrency), language: language(lang), availableCountries: sorted,
+    availableLanguages: [...new Map(all.flatMap((m) => m.languages).concat(["EN"]).map((l) => [code(l), language(l)])).values()],
+    market: shopMarket(chosen, countryCode),
+  };
+}
+
+// ---- lists: products, search, sitemap -------------------------------------------------------
+
+// Shopify search syntax subset: `vendor:x`, `product_type:x`, `tag:x`, `title:x`, bare words.
+function parseProductQuery(query: string | null | undefined): Pick<ProductListQuery, "search" | "filters"> {
+  const filters: ProductFilter[] = [];
+  const words: string[] = [];
+  for (const m of (query ?? "").matchAll(/(?:(\w+):)?("[^"]*"|\S+)/g)) {
+    const value = m[2].replace(/^"|"$/g, "");
+    if (m[1] === "vendor") filters.push({ productVendor: value });
+    else if (m[1] === "product_type") filters.push({ productType: value });
+    else if (m[1] === "tag") filters.push({ tag: value });
+    else words.push(value);
+  }
+  return { search: words.join(" ") || null, filters };
+}
+
+// The filter lists run only when a query selects them; the settings are read once per request.
+const settingsMemo = new WeakMap<Ctx, Promise<FilterSetting[]>>();
+const facets = (ctx: Ctx, q: ProductListQuery, nothingFound = false) => async () => {
+  let settings = settingsMemo.get(ctx);
+  if (!settings) settingsMemo.set(ctx, (settings = readFilterSettings(ctx.db, ctx.orgId)));
+  const enabled = await settings;
+  if (!enabled.length) return [];
+  countListReads(ctx, 1);
+  return computeFilters(ctx.db, ctx.orgId, (await catalog(ctx).shop()).currency, q, enabled, nothingFound);
+};
+
+/** The legacy id a cursor names when it names a product (a cursor of another kind names nothing in a product list). */
+const productCursor = (cursor: string | null | undefined) => { const c = decodeCursor(cursor); return c?.c === "Product" ? c.i : null; };
+
+/** The products at places [from, to) of a window. The window holds them all: anything else is a bug in the port's paging. */
+function placed(w: ProductWindow, from: number, to: number): ProductRef[] {
+  return Array.from({ length: Math.max(0, to - from) }, (_, i) => {
+    const ref = w.at.get(from + i);
+    if (!ref) throw new Error(`product list window has no product at place ${from + i}`);
+    return ref;
+  });
+}
+
+/** The window of a product list that a page needs: `first` products from its start, else `last` from its end. */
+const windowFor = (args: PageArgs, after: number | null, before: number | null, lastCount = args.last): ProductWindowRequest => {
+  const first = args.first ?? (args.last == null ? 250 : null);
+  return first != null ? { after, before, take: "start", count: first } : { after, before, take: "end", count: lastCount ?? 0 };
+};
+
+async function productConnection(ctx: Ctx, args: PageArgs, q: ProductListQuery, extra: object = {}) {
+  const w = await loaders(ctx).productWindow(q, windowFor(args, productCursor(args.after), productCursor(args.before)));
+  const total = w.total!;
+  const r = pageRange(total, w.afterPos, w.beforePos, args);
+  const refs = placed(w, r.from, r.to);
+  const cursors = refs.map((x, i) => encodeCursor("Product", r.from + i + 1, x.legacyId));
+  const products = await loaders(ctx).products(refs.map((x) => x.id));
+  const nodes = products.filter((p): p is Product => p != null);
+  return toConnection(nodes, cursors, pageInfo(cursors, r), { totalCount: total, filters: facets(ctx, q, total === 0), ...extra });
+}
+
+// The search list is the products (in the asked order), then the articles, then the pages. Products are paged in SQL; the others are few.
+// A lone wildcard explicitly requests the catalogue, including its facets.
+const emptySearch = (query: string) => query.trim() !== "*" && !/[\p{L}\p{N}]/u.test(query);
+
+async function search(ctx: Ctx, a: any) {
+  if (emptySearch(a.query)) return emptyConnection();
+  const port = catalog(ctx);
+  const types: string[] = a.types?.length ? a.types : ["PRODUCT", "ARTICLE", "PAGE"];
+  const found = types.includes("ARTICLE") || types.includes("PAGE")
+    ? await port.searchContent(a.query, { page: types.includes("PAGE"), article: types.includes("ARTICLE") })
+    : { articles: [], pages: [] };
+  const content: Entry<unknown>[] = [
+    ...found.articles.map((x) => ({ kind: "Article", legacyId: x.legacyId, value: x as unknown })),
+    ...found.pages.map((x) => ({ kind: "Page", legacyId: x.legacyId, value: x as unknown })),
+  ];
+  // A cursor's place among the articles and pages, or null.
+  const inContent = (cursor: string | null | undefined) => {
+    const c = decodeCursor(cursor);
+    const i = c ? content.findIndex((x) => x.kind === c.c && Number(x.legacyId) === c.i) : -1;
+    return i < 0 ? null : i;
+  };
+  const afterContent = inContent(a.after), beforeContent = inContent(a.before);
+  // Reading from the end, the products needed are the `last` less the articles and pages at the end of the window (none when `before`
+  // names a product; one that is not in the list leaves the window open to the end, where the last `last` products still hold the ones needed).
+  const lastProducts = productCursor(a.before) != null ? a.last : Math.max(0, (a.last ?? 0) - (beforeContent ?? content.length));
+  const q: ProductListQuery = { search: a.query, filters: a.productFilters, sortKey: a.sortKey ?? "RELEVANCE", reverse: a.reverse };
+  const w: ProductWindow = types.includes("PRODUCT")
+    ? await port.listWindow(q, afterContent != null
+      ? { before: productCursor(a.before), take: "start", count: 0 }
+      : windowFor(a, productCursor(a.after), productCursor(a.before), lastProducts))
+    : { total: 0, afterPos: null, beforePos: null, at: new Map() };
+  const products = w.total!;
+  const total = products + content.length;
+  const afterPos = afterContent != null ? products + afterContent : w.afterPos;
+  const beforePos = beforeContent != null ? products + beforeContent : w.beforePos;
+  const r = pageRange(total, afterPos, beforePos, a);
+  const items: Entry<unknown>[] = Array.from({ length: r.to - r.from }, (_, i) => {
+    const pos = r.from + i;
+    if (pos >= products) return content[pos - products];
+    const ref = placed(w, pos, pos + 1)[0];
+    return { kind: "Product", legacyId: ref.legacyId, value: ref };
+  });
+  const cursors = items.map((x, i) => encodeCursor(x.kind, r.from + i + 1, x.legacyId));
+  const wanted = items.filter((i) => i.kind === "Product").map((i) => (i.value as ProductRef).id);
+  const loaded = new Map((await port.products({ ids: wanted })).filter((p): p is Product => p != null).map((p) => [p.id, p]));
+  const searchId = randomBytes(5).toString("hex").slice(0, 9);
+  const firstPosition = items.length ? r.from + 1 : 0;
+  const nodes = items.map((item, offset) => item.kind === "Product"
+    ? productNode(loaded.get((item.value as ProductRef).id)!)
+    : { __typename: item.kind, ...(item.value as object), trackingParameters: `_pos=${firstPosition + offset}&_sid=${searchId}&_ss=r` });
+  const productQuery: ProductListQuery = { search: a.query, filters: a.productFilters };
+  return toConnection(nodes, cursors, pageInfo(cursors, r), { totalCount: total, productFilters: types.includes("PRODUCT") ? facets(ctx, productQuery, total === 0) : [] });
+}
+
+const SitemapResolvers = {
+  pagesCount: async (s: { type: SitemapType }, _a: unknown, ctx: Ctx) => ({ count: Math.ceil((await catalog(ctx).sitemapItems(s.type)).length / SITEMAP_PAGE_SIZE), precision: "EXACT" }),
+  resources: async (s: { type: SitemapType }, a: { page: number }, ctx: Ctx) => {
+    const all = await catalog(ctx).sitemapItems(s.type);
+    const from = (Math.max(1, a.page) - 1) * SITEMAP_PAGE_SIZE;
+    return {
+      items: all.slice(from, from + SITEMAP_PAGE_SIZE).map((x) => ({ __typename: "SitemapResource", handle: x.handle, updatedAt: iso(x.updatedAt) })),
+      hasNextPage: from + SITEMAP_PAGE_SIZE < all.length,
+    };
+  },
+};
+
+// ---- root -----------------------------------------------------------------------------------
+
+const firstOf = async <T>(list: Promise<T[]>) => (await list)[0] ?? null;
+
+async function lookupNode(ctx: Ctx, id: string): Promise<unknown> {
+  const g = parseGid(id);
+  if (!g) return null;
+  const port = catalog(ctx);
+  switch (g.type) {
+    case "Product": { const [p] = await port.products({ legacyIds: [g.id] }); return p ? productNode(p) : null; }
+    case "ProductVariant": {
+      const p = await port.productByVariantLegacyId(g.id);
+      const v = p?.variants.find((x) => x.legacyId === g.id);
+      return p && v ? variantNode(p, v) : null;
+    }
+    case "Collection": return withType("Collection", await firstOf(port.collections({ legacyId: g.id })));
+    case "OnlineStorePage": case "Page": return withType("Page", await firstOf(port.pages({ legacyId: g.id })));
+    case "Blog": return withType("Blog", await firstOf(port.blogs({ legacyId: g.id })));
+    case "Article": return withType("Article", await firstOf(port.articles({ legacyId: g.id })));
+    case "ShopPolicy": { const p = (await loaders(ctx).policies()).find((x) => x.legacyId === g.id); return p ? policyNode(p, ctx) : null; }
+    default: return null;
+  }
+}
+const withType = (type: string, value: object | null) => (value ? { __typename: type, ...value } : null);
+
+const QueryRoot = {
+  shop: () => ({}),
+  paymentSettings: (_r: unknown, _a: unknown, ctx: Ctx) => paymentSettings(ctx),
+  localization: (_r: unknown, _a: unknown, ctx: Ctx) => localization(ctx),
+
+  product: async (_r: unknown, a: any, ctx: Ctx) => {
+    if (a.id) { const g = parseGid(a.id); if (g?.type !== "Product") return null; return (await catalog(ctx).products({ legacyIds: [g.id] }))[0] ?? null; }
+    return a.handle ? loaders(ctx).productByHandle(a.handle) : null;
+  },
+  productByHandle: (_r: unknown, a: any, ctx: Ctx) => loaders(ctx).productByHandle(a.handle),
+  products: (_r: unknown, a: any, ctx: Ctx) => productConnection(ctx, a, { ...parseProductQuery(a.query), sortKey: a.sortKey ?? "ID", reverse: a.reverse }),
+  productRecommendations: async (_r: unknown, a: any, ctx: Ctx) => {
+    const port = catalog(ctx);
+    let id: string | undefined;
+    if (a.productId) { const g = parseGid(a.productId); id = (await port.products({ legacyIds: g ? [g.id] : [] }))[0]?.id; }
+    else if (a.productHandle) id = (await port.products({ handles: [a.productHandle] }))[0]?.id;
+    if (!id) return null;
+    const refs = await port.recommendations(id, a.intent === "COMPLEMENTARY" ? "complementary" : "related");
+    return (await port.products({ ids: refs.map((r) => r.id) })).filter(Boolean);
+  },
+  productTags: async (_r: unknown, a: any, ctx: Ctx) => {
+    const all = (await catalog(ctx).distinctProductValues("tags")).map((v) => ({ legacyId: v, value: v }));
+    return listConnection("Tag", all, { first: a.first }, (x) => x.value);
+  },
+  productTypes: async (_r: unknown, a: any, ctx: Ctx) => {
+    const all = (await catalog(ctx).distinctProductValues("product_type")).map((v) => ({ legacyId: v, value: v }));
+    return listConnection("Type", all, { first: a.first }, (x) => x.value);
+  },
+
+  collection: async (_r: unknown, a: any, ctx: Ctx) => {
+    if (a.id) { const g = parseGid(a.id); return g?.type === "Collection" ? firstOf(catalog(ctx).collections({ legacyId: g.id })) : null; }
+    return a.handle ? firstOf(catalog(ctx).collections({ handle: a.handle })) : null;
+  },
+  collectionByHandle: (_r: unknown, a: any, ctx: Ctx) => firstOf(catalog(ctx).collections({ handle: a.handle })),
+  collections: async (_r: unknown, a: any, ctx: Ctx) => {
+    let list = await catalog(ctx).collections();
+    if (a.sortKey === "TITLE") list = [...list].sort((x, y) => x.title.localeCompare(y.title));
+    if (a.sortKey === "UPDATED_AT") list = [...list].sort((x, y) => x.updatedAt.getTime() - y.updatedAt.getTime());
+    if (a.sortKey === "CREATED_AT") list = [...list].sort((x, y) => x.createdAt.getTime() - y.createdAt.getTime());
+    return listConnection("Collection", list, a);
+  },
+
+  page: async (_r: unknown, a: any, ctx: Ctx) => {
+    if (a.id) { const g = parseGid(a.id); return g && (g.type === "Page" || g.type === "OnlineStorePage") ? firstOf(catalog(ctx).pages({ legacyId: g.id })) : null; }
+    return a.handle ? firstOf(catalog(ctx).pages({ handle: a.handle })) : null;
+  },
+  pageByHandle: (_r: unknown, a: any, ctx: Ctx) => firstOf(catalog(ctx).pages({ handle: a.handle })),
+  pages: async (_r: unknown, a: any, ctx: Ctx) => {
+    const by: Record<string, (x: Page, y: Page) => number> = {
+      TITLE: (x, y) => x.title.localeCompare(y.title), UPDATED_AT: (x, y) => x.updatedAt.getTime() - y.updatedAt.getTime(), CREATED_AT: (x, y) => x.createdAt.getTime() - y.createdAt.getTime(),
+    };
+    const list = await catalog(ctx).pages({ query: a.query, relevance: a.sortKey === "RELEVANCE" });
+    return listConnection("Page", by[a.sortKey] ? [...list].sort(by[a.sortKey]) : list, a);
+  },
+  blog: async (_r: unknown, a: any, ctx: Ctx) => {
+    if (a.id) { const g = parseGid(a.id); return g?.type === "Blog" ? firstOf(catalog(ctx).blogs({ legacyId: g.id })) : null; }
+    return a.handle ? firstOf(catalog(ctx).blogs({ handle: a.handle })) : null;
+  },
+  blogByHandle: (_r: unknown, a: any, ctx: Ctx) => firstOf(catalog(ctx).blogs({ handle: a.handle })),
+  blogs: async (_r: unknown, a: any, ctx: Ctx) => {
+    const list = await catalog(ctx).blogs({ query: a.query, relevance: a.sortKey === "RELEVANCE" });
+    if (a.sortKey === "TITLE") list.sort((left, right) => left.title.localeCompare(right.title));
+    if (a.sortKey === "HANDLE") list.sort((left, right) => left.handle.localeCompare(right.handle));
+    return listConnection("Blog", list, a);
+  },
+  article: async (_r: unknown, a: any, ctx: Ctx) => { const g = parseGid(a.id); return g?.type === "Article" ? firstOf(catalog(ctx).articles({ legacyId: g.id })) : null; },
+  articles: async (_r: unknown, a: any, ctx: Ctx) => articleConnection(await catalog(ctx).articles({ query: a.query, relevance: a.sortKey === "RELEVANCE" }), a),
+
+  node: (_r: unknown, a: any, ctx: Ctx) => lookupNode(ctx, a.id),
+  nodes: (_r: unknown, a: any, ctx: Ctx) => Promise.all((a.ids as string[]).map((id) => inLookupSlot("inner", ctx, () => lookupNode(ctx, id)))),
+  search: (_r: unknown, a: any, ctx: Ctx) => search(ctx, a),
+  // The search box's suggestions: the first `limit` products a search finds, sold-out ones hidden, last or kept as `unavailableProducts` says
+  // (HIDE by default), then the collections and pages whose title or handle, and articles whose title, starts a word with the term. Each hit carries Shopify's
+  // `trackingParameters` (`_pos` is its place among its own kind). There are no query suggestions.
+  predictiveSearch: async (_r: unknown, a: any, ctx: Ctx) => {
+    if (emptySearch(a.query)) return { articles: [], collections: [], pages: [], products: [], queries: [] };
+    const port = catalog(ctx);
+    const limit = a.limit ?? 10;
+    // Only the first `limit` products can be shown, so SQL stops there.
+    const find = async (count: number, available?: boolean) => {
+      if (count <= 0) return [];
+      const w = await port.listWindow({ search: a.query, sortKey: "RELEVANCE", filters: available == null ? [] : [{ available }] }, { take: "start", count, total: false });
+      return [...w.at.entries()].sort(([x], [y]) => x - y).map(([, ref]) => ref);
+    };
+    const mode = a.unavailableProducts ?? "HIDE";
+    const wants = (type: string) => !a.types?.length || a.types.includes(type);
+    const inStock = !wants("PRODUCT") || mode === "SHOW" ? [] : await find(limit, true);
+    const refs = !wants("PRODUCT") ? [] : mode === "SHOW" ? await find(limit) : mode === "LAST" ? [...inStock, ...(await find(limit - inStock.length, false))] : inStock;
+    const tokens = String(a.query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+    const matches = (...texts: string[]) => {
+      const words = texts.join(" ").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+      return tokens.length > 0 && tokens.every((t) => words.some((w) => w.startsWith(t)));
+    };
+    const [collections, pages, articles] = await Promise.all([
+      wants("COLLECTION") ? port.collections().then((l) => l.filter((c) => matches(c.title, c.handle))) : [],
+      wants("PAGE") ? port.pages().then((l) => l.filter((x) => matches(x.title, x.handle))) : [],
+      wants("ARTICLE") ? port.articles().then((l) => l.filter((x) => matches(x.title))) : [],
+    ]);
+    // limitScope EACH (the default) allows `limit` of every kind; ALL allows `limit` in all, products first.
+    let room = a.limitScope === "ALL" ? limit : Infinity;
+    const take = <T,>(list: T[]) => { const n = Math.min(list.length, a.limitScope === "ALL" ? room : limit); room -= n; return list.slice(0, n); };
+    const kept = { products: take(refs), collections: take(collections), pages: take(pages), articles: take(articles) };
+    const products = (await port.products({ ids: kept.products.map((r) => r.id) })).filter((x): x is Product => x != null);
+    const psid = randomBytes(5).toString("hex").slice(0, 9);
+    const track = <T extends object>(list: T[]) => list.map((item, i) => ({ ...item, trackingParameters: `_pos=${i + 1}&_psid=${psid}&_psq=${encodeURIComponent(a.query ?? "")}&_ss=e` }));
+    return { articles: track(kept.articles), collections: track(kept.collections), pages: track(kept.pages), products: track(products), queries: [] };
+  },
+  sitemap: (_r: unknown, a: { type: SitemapType }) => ({ type: a.type }),
+};
+
+export const catalogResolvers: ResolverMap = {
+  QueryRoot,
+  Shop: ShopResolvers,
+  Product: ProductResolvers,
+  ProductVariant: VariantResolvers,
+  ProductOption: OptionResolvers,
+  ProductOptionValue: OptionValueResolvers,
+  Collection: CollectionResolvers,
+  Page: PageResolvers,
+  Article: ArticleResolvers,
+  Blog: BlogResolvers,
+  Sitemap: SitemapResolvers,
+};

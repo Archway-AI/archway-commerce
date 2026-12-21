@@ -1,0 +1,42 @@
+{
+  "name": "complete_checkout without payment instrument escalates with continue_url handoff",
+  "source": "https://ucp.dev/2026-08-25/specification/shopping/checkout/#escalation",
+  "steps": [
+    {
+      "tool": "create_checkout",
+      "arguments": {
+        "checkout": {
+          "line_items": [{ "item": { "id": "{{variant}}" }, "quantity": 1 }],
+          "buyer": { "email": "handoff@example.com" },
+          "fulfillment": {
+            "methods": [{
+              "type": "shipping",
+              "destinations": [{
+                "id": "dest_1",
+                "street_address": "1 Main St",
+                "address_locality": "Toronto",
+                "address_region": "ON",
+                "postal_code": "M5V 1A1",
+                "address_country": "CA"
+              }],
+              "selected_destination_id": "dest_1"
+            }]
+          }
+        }
+      },
+      "save": { "checkout": "id" },
+      "expect": { "id": "<string>", "status": "ready_for_complete" }
+    },
+    {
+      "tool": "complete_checkout",
+      "idempotencyKey": "33333333-3333-4333-8333-333333333331",
+      "arguments": { "id": "{{checkout}}", "checkout": { "payment": {} } },
+      "expect": {
+        "id": "{{checkout}}",
+        "status": "requires_escalation",
+        "continue_url": "<url>",
+        "messages": [{ "type": "error", "code": "payment_required", "severity": "requires_buyer_review" }]
+      }
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+<h1>{{ 'cart.title' | t }}</h1>
+{% if cart.item_count > 0 %}
+  {% form 'cart', cart %}
+    {% for item in cart.items %}
+      <p>
+        <a href="{{ item.url }}">{{ item.product.title }}</a>
+        {% render 'price', price: item.final_line_price %}
+        <input type="number" name="updates[]" value="{{ item.quantity }}">
+      </p>
+    {% endfor %}
+    <p>{{ cart.total_price | money_with_currency }}</p>
+    <button type="submit" name="checkout">{{ 'cart.checkout' | t }}</button>
+  {% endform %}
+{% else %}
+  <p>{{ 'cart.empty' | t }}</p>
+{% endif %}

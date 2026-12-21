@@ -1,0 +1,95 @@
+// productDuplicate: a copy of a product under a new title. The copy gets the product's own fields, its options and option values, its variants (SKUs, prices and
+// settings kept, no stock: a variant with no inventory level has none anywhere), the metafields of the product and of each variant, and its media when
+// `includeImages` is true. It does not get the original's collection membership, combined-listing parent or bundle parts, and no gift card record (those belong to orders).
+// Everything runs in the caller's transaction; the shop row's legacy-id allocation serialises it with other catalog writes, so the handle it picks stays free.
+import { randomUUIDv7 } from "node:crypto";
+import { and, eq, inArray, like, or, sql } from "drizzle-orm";
+import type { Tx } from "../db/client.ts";
+import { media, metafields, productOptions, productOptionValues, products, variantOptionValues, variants } from "../db/schema.ts";
+import { syncProducts } from "../catalog/smart-collections.ts";
+import { allocateLegacyIds, lockProduct, productSearch } from "./catalog.ts";
+import { queueProduct } from "./events.ts";
+import { userError } from "./input.ts";
+
+const STATUS = { ACTIVE: "active", ARCHIVED: "archived", DRAFT: "draft" } as const;
+
+export function duplicateInput(body: Record<string, unknown>) {
+  const { newTitle, includeImages, newStatus } = body;
+  if (typeof newTitle !== "string" || !newTitle.trim() || newTitle.length > 255 || newTitle.includes("\0")) throw userError(400, ["newTitle"], "Give a title of 1 to 255 characters.", "INVALID");
+  if (includeImages !== undefined && typeof includeImages !== "boolean") throw userError(400, ["includeImages"], "Expected true or false.", "INVALID");
+  if (newStatus !== undefined && !(typeof newStatus === "string" && Object.hasOwn(STATUS, newStatus))) throw userError(400, ["newStatus"], "Give ACTIVE, ARCHIVED or DRAFT.", "INVALID");
+  return { newTitle: newTitle.trim(), includeImages: includeImages === true, status: STATUS[(newStatus as keyof typeof STATUS | undefined) ?? "DRAFT"] };
+}
+
+/** A handle from a title: lowercase letters and digits joined by hyphens, with accents dropped. */
+const slug = (title: string) => title.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "product";
+
+export async function duplicateProduct(tx: Tx, orgId: string, id: string, input: ReturnType<typeof duplicateInput>) {
+  const source = await lockProduct(tx, orgId, id);
+  const options = await tx.select().from(productOptions).where(and(eq(productOptions.orgId, orgId), eq(productOptions.productId, id))).orderBy(productOptions.position);
+  const ownVariants = await tx.select().from(variants).where(and(eq(variants.orgId, orgId), eq(variants.productId, id))).orderBy(variants.position);
+  const pictures = input.includeImages ? await tx.select().from(media).where(and(eq(media.orgId, orgId), eq(media.productId, id))).orderBy(media.position, media.id) : [];
+  const optionIds = options.map((o) => o.id), variantIds = ownVariants.map((v) => v.id);
+  const values = optionIds.length ? await tx.select().from(productOptionValues).where(and(eq(productOptionValues.orgId, orgId), inArray(productOptionValues.optionId, optionIds))).orderBy(productOptionValues.position) : [];
+  const links = variantIds.length && optionIds.length
+    ? await tx.select().from(variantOptionValues).where(and(eq(variantOptionValues.orgId, orgId), inArray(variantOptionValues.variantId, variantIds), inArray(variantOptionValues.optionId, optionIds))) : [];
+  const fields = await tx.select().from(metafields).where(and(eq(metafields.orgId, orgId), or(
+    and(eq(metafields.ownerType, "PRODUCT"), eq(metafields.ownerId, id)),
+    variantIds.length ? and(eq(metafields.ownerType, "PRODUCTVARIANT"), inArray(metafields.ownerId, variantIds)) : undefined,
+  ))).orderBy(metafields.legacyId);
+
+  const legacy = await allocateLegacyIds(tx, orgId, 1 + options.length + values.length + ownVariants.length + pictures.length + fields.length);
+  const nextLegacy = () => legacy.shift()!;
+  const base = slug(input.newTitle);
+  const taken = new Set((await tx.select({ handle: products.handle }).from(products).where(and(eq(products.orgId, orgId), or(eq(products.handle, base), like(products.handle, `${base}-%`))))).map((p) => p.handle));
+  let handle = base;
+  for (let n = 1; taken.has(handle); n++) handle = `${base}-${n}`;
+
+  const [copy] = await tx.insert(products).values({
+    orgId, id: randomUUIDv7(), legacyId: nextLegacy(), handle, title: input.newTitle, description: source.description, descriptionHtml: source.descriptionHtml, vendor: source.vendor,
+    productType: source.productType, tags: source.tags, status: input.status, isGiftCard: source.isGiftCard, categoryId: source.categoryId, seoTitle: source.seoTitle, seoDescription: source.seoDescription,
+    publishedAt: input.status === "active" ? sql`now()` : null,
+    search: productSearch({ title: input.newTitle, description: source.description, vendor: source.vendor, productType: source.productType, tags: source.tags }),
+  }).returning();
+
+  const mediaIds = new Map(pictures.map((m) => [m.id, randomUUIDv7()]));
+  if (pictures.length) {
+    await tx.insert(media).values(pictures.map((m) => ({
+      orgId, id: mediaIds.get(m.id)!, legacyId: nextLegacy(), productId: copy.id, position: m.position, kind: m.kind, url: m.url, alt: m.alt, width: m.width, height: m.height, mimeType: m.mimeType,
+      previewUrl: m.previewUrl, previewWidth: m.previewWidth, previewHeight: m.previewHeight, sources: m.sources,
+    })));
+  }
+  const optionMap = new Map(options.map((o) => [o.id, randomUUIDv7()]));
+  if (options.length) await tx.insert(productOptions).values(options.map((o) => ({ orgId, id: optionMap.get(o.id)!, legacyId: nextLegacy(), productId: copy.id, name: o.name, position: o.position })));
+  const valueMap = new Map(values.map((v) => [v.id, randomUUIDv7()]));
+  if (values.length) {
+    await tx.insert(productOptionValues).values(values.map((v) => ({
+      orgId, id: valueMap.get(v.id)!, legacyId: nextLegacy(), optionId: optionMap.get(v.optionId)!, name: v.name, position: v.position, swatchColor: v.swatchColor,
+      swatchMediaId: v.swatchMediaId ? mediaIds.get(v.swatchMediaId) ?? null : null,
+    })));
+  }
+  const variantMap = new Map(ownVariants.map((v) => [v.id, randomUUIDv7()]));
+  if (ownVariants.length) {
+    await tx.insert(variants).values(ownVariants.map((v) => ({
+      orgId, id: variantMap.get(v.id)!, legacyId: nextLegacy(), productId: copy.id, title: v.title, sku: v.sku, barcode: v.barcode, position: v.position, priceMinor: v.priceMinor,
+      compareAtMinor: v.compareAtMinor, currency: v.currency, mediaId: v.mediaId ? mediaIds.get(v.mediaId) ?? null : null, taxable: v.taxable, requiresShipping: v.requiresShipping,
+      weightGrams: v.weightGrams, inventoryPolicy: v.inventoryPolicy, inventoryTracked: v.inventoryTracked,
+      lengthMm: v.lengthMm, widthMm: v.widthMm, heightMm: v.heightMm, hsCode: v.hsCode, countryOfOrigin: v.countryOfOrigin,
+    })));
+  }
+  if (links.length) {
+    await tx.insert(variantOptionValues).values(links.map((l) => ({
+      orgId, variantId: variantMap.get(l.variantId)!, optionId: optionMap.get(l.optionId)!, optionValueId: valueMap.get(l.optionValueId)!,
+    })));
+  }
+  if (fields.length) {
+    await tx.insert(metafields).values(fields.map((m) => ({
+      orgId, id: randomUUIDv7(), legacyId: nextLegacy(), ownerType: m.ownerType, ownerId: m.ownerType === "PRODUCT" ? copy.id : variantMap.get(m.ownerId)!,
+      namespace: m.namespace, key: m.key, type: m.type, value: m.value,
+    })));
+  }
+
+  await queueProduct(tx, "products/create", copy);
+  await syncProducts(tx, orgId, [copy.id]);
+  return { newProduct: { id: copy.id, legacyId: Number(copy.legacyId), version: copy.version, handle: copy.handle, title: copy.title, status: copy.status }, userErrors: [] };
+}

@@ -1,0 +1,56 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type { TestContext } from "node:test";
+import { and, eq } from "drizzle-orm";
+import { FakeStripe, fakeDeps, newCart, seedShop, testApp } from "../checkout/test-support.ts";
+import { withOrg } from "../db/org-scope.ts";
+import { restrictedTestDatabase } from "../db/rls-test-support.ts";
+import * as cm from "../db/schema.ts";
+import { opsHealth } from "../ops/health.ts";
+import { drainProviderEvents } from "../ops/provider-replay-worker.ts";
+import { paymentGatewayRegistry, type AdyenShopConfig } from "../shop/payments.ts";
+import { registerMerchantAccount, registerPaymentAccount } from "./accounts.ts";
+import { adyenGateway } from "./adyen-adapter.ts";
+import { FakeAdyen } from "./fake-adyen.ts";
+import type { Route } from "./port.ts";
+
+const TENANT_RLS = readFileSync(new URL("../../db/activation/tenant_rls.sql", import.meta.url), "utf8");
+
+export async function world(t: TestContext, opts: { merchantCurrency?: string } = {}) {
+  const { admin, app: { db } } = await restrictedTestDatabase(t, "p3b", { max: 8 });
+  const shop = await seedShop(admin.db);
+  const { orgId } = shop;
+  const fake = await new FakeAdyen().start();
+  t.after(() => fake.stop());
+  const account = await registerPaymentAccount(admin.db, orgId, { paymentProvider: "adyen", merchantRef: `company-${randomUUID()}`, live: false, accepting: true });
+  const merchant = await registerMerchantAccount(admin.db, orgId, { providerAccountId: account.id, externalRef: fake.merchantAccount, currency: opts.merchantCurrency ?? "EUR" });
+  await admin.pool.query(TENANT_RLS);
+  const route: Route = Object.freeze({ orgId, paymentProvider: "adyen", accountId: account.id, merchantAccountId: merchant.id, live: false });
+  const config: AdyenShopConfig = { merchantAccount: fake.merchantAccount, clientKey: "test_CLIENTKEYZQ6abc", apiKey: fake.apiKey, hmacKey: fake.hmacKeyHex, live: false };
+  const gateway = adyenGateway(db, route, { apiKey: fake.apiKey, merchantAccount: fake.merchantAccount, environment: "test" }, { testEndpoint: fake.endpoint, singlePartialCapture: true });
+  const deps = fakeDeps(new FakeStripe(), { adyen: () => config, registry: (o) => paymentGatewayRegistry(o, [gateway]) });
+  const app = testApp(db, deps);
+  const deliver = (body: string, headers: Record<string, string> = {}) => app.request(`/webhooks/payments/adyen/${orgId}`, {
+    method: "POST", headers: { "content-type": "application/json", ...headers }, body,
+  });
+  const events = () => admin.db.select().from(cm.providerEvents).where(and(eq(cm.providerEvents.orgId, orgId), eq(cm.providerEvents.provider, "adyen")));
+  const operations = () => admin.db.select().from(cm.providerOperations).where(eq(cm.providerOperations.orgId, orgId));
+  return { admin, db, shop, orgId, fake, route, config, gateway, deps, app, deliver, events, operations };
+}
+export async function adyenPrimaryShop(t: TestContext) {
+  const w = await world(t, { merchantCurrency: "CAD" });
+  await w.admin.db.update(cm.shops).set({ defaultPaymentProvider: "adyen", defaultPaymentAccountId: w.route.accountId }).where(eq(cm.shops.orgId, w.orgId));
+  const deps = fakeDeps(new FakeStripe(), { adyen: () => w.config, adyenPrimary: true, registry: (o) => paymentGatewayRegistry(o, [w.gateway]) });
+  const app = testApp(w.db, deps);
+  const delivery = { address1: "1 Main St", city: "Toronto", province: "ON", country: "CA", zip: "M5V 1A1" };
+  const cart = await newCart(w.shop, [{ variant: w.shop.B, quantity: 2 }], [], "buyer@example.com", delivery);
+  const page = (query = "") => withOrg(w.orgId, () => app.request(`/checkouts/cn/${cart.token}?key=${encodeURIComponent(cart.key)}${query}`));
+  const returnPage = (query: string) => withOrg(w.orgId, () => app.request(`/checkouts/cn/${cart.token}?${query}`));
+  const checkoutRow = async () => {
+    const [row] = await w.admin.db.select().from(cm.checkouts).where(and(eq(cm.checkouts.orgId, w.orgId), eq(cm.checkouts.cartId, cart.id)));
+    return row;
+  };
+  const drain = () => drainProviderEvents(w.db, deps, w.orgId);
+  const backlog = async () => (await withOrg(w.orgId, () => opsHealth(w.db, { orgId: w.orgId }))).stripeEvents;
+  return { ...w, deps, app, cart, page, returnPage, checkoutRow, drain, backlog };
+}

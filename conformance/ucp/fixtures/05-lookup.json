@@ -1,0 +1,9 @@
+{ "name": "lookup_catalog: product ids, variant ids, and ids that match nothing", "source": "https://shopify.dev/docs/agents/catalog/storefront-catalog (lookup_catalog: inputs with match featured/exact); https://ucp.dev/2026-08-25/specification/shopping/catalog/lookup/ (partial success: info not_found, content is the identifier)",
+  "steps": [
+    { "tool": "lookup_catalog", "arguments": { "catalog": { "ids": ["{{product}}", "{{variant}}", "gid://shopify/Product/999999999"] } },
+      "expect": { "ucp": { "capabilities": { "dev.ucp.shopping.catalog.lookup": [{ "version": "2026-08-25" }] } },
+        "products": [ { "id": "{{product}}", "variants": [ { "id": "{{variant}}", "inputs": "<array>" } ] } ],
+        "messages": [ { "type": "info", "code": "not_found", "content": "gid://shopify/Product/999999999" } ] } },
+    { "tool": "lookup_catalog", "arguments": { "catalog": { "ids": ["gid://shopify/Product/999999999"] } }, "expect": { "products": [], "messages": [{ "type": "info", "code": "not_found" }] } },
+    { "tool": "lookup_catalog", "arguments": { "catalog": { "ids": ["a","b","c","d","e","f","g","h","i","j","k"] } }, "expectRpcError": { "code": -32602 } }
+  ] }

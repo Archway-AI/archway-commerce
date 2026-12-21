@@ -1,0 +1,10 @@
+{ "name": "update_cart replaces the whole cart", "source": "https://shopify.dev/docs/agents/carts-and-checkout/cart-mcp (update_cart uses PUT semantics: omitted lines are removed); https://ucp.dev/2026-08-25/specification/shopping/cart/mcp/ (the platform MUST send the entire cart; the cart must not contain id)",
+  "steps": [
+    { "tool": "create_cart", "arguments": { "cart": { "line_items": [ { "item": { "id": "{{variant}}" }, "quantity": 1 }, { "item": { "id": "{{variant2}}" }, "quantity": 1 } ] } }, "save": { "cart": "id" }, "expect": { "line_items": ["<object>", "<object>"] } },
+    { "tool": "update_cart", "arguments": { "id": "{{cart}}", "cart": { "line_items": [ { "item": { "id": "{{variant}}" }, "quantity": 3 } ] } },
+      "expect": { "id": "{{cart}}", "line_items": [ { "item": { "id": "{{variant}}" }, "quantity": 3 } ] }, "lengths": { "line_items": 1 } },
+    { "tool": "get_cart", "arguments": { "id": "{{cart}}" }, "expect": { "id": "{{cart}}", "line_items": [ { "quantity": 3 } ], "continue_url": "<url>" }, "lengths": { "line_items": 1 } },
+    { "tool": "update_cart", "arguments": { "id": "{{cart}}", "cart": { "line_items": [ { "item": { "id": "{{variant}}" }, "quantity": 3 } ], "discounts": { "codes": ["NOPE"] } } },
+      "expect": { "messages": [ { "type": "warning" } ] } },
+    { "tool": "update_cart", "arguments": { "id": "gid://shopify/Cart/nope?key=nope", "cart": { "line_items": [] } }, "expect": { "ucp": { "status": "error" }, "messages": [ { "type": "error", "code": "not_found", "severity": "unrecoverable" } ] } }
+  ] }

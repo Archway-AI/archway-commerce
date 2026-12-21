@@ -1,0 +1,30 @@
+{
+  "source": "vercel/shop lib/shopify/operations/customer/server.ts CUSTOMER_ADDRESS_CREATE_MUTATION",
+  "note": "a refused address returns userErrors and no address, never an error in `errors`",
+  "kind": "graphql",
+  "query": "mutation customerAddressCreate($address: CustomerAddressInput!, $defaultAddress: Boolean) {\n  customerAddressCreate(address: $address, defaultAddress: $defaultAddress) {\n    customerAddress {\n      id\n    }\n    userErrors {\n      code\n      field\n      message\n    }\n  }\n}",
+  "variables": {
+    "address": {
+      "city": "Toronto"
+    },
+    "defaultAddress": false
+  },
+  "response": {
+    "data": {
+      "customerAddressCreate": {
+        "customerAddress": null,
+        "userErrors": [
+          {
+            "code": "ADDRESS1_MISSING",
+            "field": [
+              "address",
+              "address1"
+            ],
+            "message": "Address1 can't be blank"
+          }
+        ]
+      }
+    }
+  },
+  "capture": {}
+}

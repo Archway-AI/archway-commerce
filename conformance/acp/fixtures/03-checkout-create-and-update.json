@@ -1,0 +1,65 @@
+{
+  "name": "ACP checkout session create, get, and update to ready_for_payment",
+  "source": "https://github.com/agentic-commerce-protocol/agentic-commerce-protocol/blob/main/spec/2026-04-17/openapi/openapi.agentic_checkout.yaml",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/acp/checkout_sessions",
+      "headers": { "Request-Id": "req-acp-create-1" },
+      "body": {
+        "line_items": [{ "id": "{{variant}}", "quantity": 1 }],
+        "currency": "cad",
+        "capabilities": {}
+      },
+      "expectStatus": 201,
+      "expectHeaders": { "request-id": "req-acp-create-1" },
+      "save": { "session": "id" },
+      "expect": {
+        "id": "<string>",
+        "protocol": { "version": "2026-04-17" },
+        "status": "not_ready_for_payment",
+        "currency": "<string>",
+        "line_items": [{ "id": "<string>", "quantity": 1, "totals": "<array>" }],
+        "totals": "<array>",
+        "fulfillment_options": "<array>",
+        "messages": "<array>",
+        "links": [{ "type": "<string>", "url": "<url>" }],
+        "capabilities": { "payment": { "handlers": [{ "id": "card_tokenized", "name": "dev.acp.tokenized.card", "psp": "stripe" }] } },
+        "continue_url": "<url>"
+      },
+      "absentEverywhere": ["available_quantity", "inventory_quantity", "on_hand"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/acp/checkout_sessions/{{session}}",
+      "expectStatus": 200,
+      "expect": { "id": "{{session}}", "status": "not_ready_for_payment" }
+    },
+    {
+      "method": "POST",
+      "path": "/api/acp/checkout_sessions/{{session}}",
+      "body": {
+        "buyer": { "email": "acp-buyer@example.com", "first_name": "Ada", "last_name": "Lovelace" },
+        "fulfillment_details": {
+          "name": "Ada Lovelace",
+          "address": {
+            "name": "Ada Lovelace",
+            "line_one": "1 Main St",
+            "city": "Toronto",
+            "state": "ON",
+            "country": "CA",
+            "postal_code": "M5V 1A1"
+          }
+        }
+      },
+      "expectStatus": 200,
+      "expect": {
+        "id": "{{session}}",
+        "status": "ready_for_payment",
+        "buyer": { "email": "acp-buyer@example.com" },
+        "fulfillment_details": { "address": { "city": "Toronto", "country": "CA" } },
+        "selected_fulfillment_options": [{ "type": "shipping", "option_id": "<string>", "item_ids": "<array>" }]
+      }
+    }
+  ]
+}

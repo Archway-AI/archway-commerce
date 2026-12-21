@@ -1,0 +1,10 @@
+[licenses]
+# axum's matchit requires both MIT and BSD-3-Clause.
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "BSD-3-Clause"]
+
+[bans]
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

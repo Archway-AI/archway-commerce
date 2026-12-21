@@ -1,0 +1,7 @@
+{ "name": "search_catalog: filters combine with AND; an empty result is not an error", "source": "https://ucp.dev/2026-08-25/specification/shopping/catalog/search/ (filters.categories, filters.price in minor units)",
+  "steps": [
+    { "tool": "search_catalog", "arguments": { "catalog": { "query": "{{QUERY}}", "filters": { "price": { "max": 1 } } } }, "expect": { "products": [], "pagination": { "has_next_page": false } }, "absentMessages": true },
+    { "tool": "search_catalog", "arguments": { "catalog": { "query": "{{QUERY}}", "filters": { "price": { "min": 1, "max": 100000000 } } } }, "expect": { "products": ["<object>"] } },
+    { "tool": "search_catalog", "arguments": { "catalog": { "query": "{{QUERY}}", "filters": { "nonsense": true } } }, "expectRpcError": { "code": -32602 } },
+    { "tool": "search_catalog", "arguments": { "catalog": {} }, "expectRpcError": { "code": -32602 } }
+  ] }

@@ -1,0 +1,29 @@
+{
+  "source": "Shopify/hydrogen branch 2026-04 templates/skeleton/app/graphql/customer-account/CustomerUpdateMutation.ts",
+  "note": null,
+  "kind": "graphql",
+  "query": "mutation customerUpdate(\n  $customer: CustomerUpdateInput!\n  $language: LanguageCode\n) @inContext(language: $language) {\n  customerUpdate(input: $customer) {\n    customer {\n      firstName\n      lastName\n      emailAddress {\n        emailAddress\n      }\n      phoneNumber {\n        phoneNumber\n      }\n    }\n    userErrors {\n      code\n      field\n      message\n    }\n  }\n}",
+  "variables": {
+    "customer": {
+      "firstName": "Ada",
+      "lastName": "Lovelace"
+    },
+    "language": "EN"
+  },
+  "response": {
+    "data": {
+      "customerUpdate": {
+        "customer": {
+          "firstName": "Ada",
+          "lastName": "Lovelace",
+          "emailAddress": {
+            "emailAddress": "shopper@example.com"
+          },
+          "phoneNumber": null
+        },
+        "userErrors": []
+      }
+    }
+  },
+  "capture": {}
+}

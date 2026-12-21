@@ -1,0 +1,8 @@
+{ "name": "the profile, the sign-in metadata and the protected-resource documents agree", "source": "https://ucp.dev/2026-08-25/specification/identity-linking/ (discovery: RFC 9728, RFC 8414); https://shopify.dev/docs/apps/build/customer-accounts-mcp (/.well-known/customer-account-api)",
+  "steps": [
+    { "http": { "method": "GET", "path": "/.well-known/ucp" }, "expectStatus": 200, "expect": { "ucp": { "version": "2026-08-25", "capabilities": "<object>" } } },
+    { "http": { "method": "GET", "path": "/.well-known/oauth-protected-resource" }, "expectStatus": 200, "expect": { "resource": "<url>", "authorization_servers": ["<url>"], "scopes_supported": ["dev.ucp.shopping.order:read"] } },
+    { "http": { "method": "GET", "path": "/.well-known/customer-account-api" }, "expectStatus": 200, "expect": { "issuer": "<url>", "mcp_api": "<url>", "graphql_api": "<url>" } },
+    { "http": { "method": "GET", "path": "/.well-known/openid-configuration" }, "expectStatus": 200,
+      "expect": { "issuer": "<url>", "authorization_endpoint": "<url>", "token_endpoint": "<url>", "revocation_endpoint": "<url>", "authorization_response_iss_parameter_supported": true, "code_challenge_methods_supported": ["S256"], "scopes_supported": "<array>" } }
+  ] }

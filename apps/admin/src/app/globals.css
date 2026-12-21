@@ -1,0 +1,220 @@
+/* Tokens come from @archwayai/ui/styles.css (with data-ds-surface="app" on <html>).
+   Dark mode is keyed on <html data-ds-mode="dark">, set before first paint by @archwayai/ui/persistence. */
+@import "tailwindcss";
+@import "@archwayai/ui/styles.css";
+@import "@archwayai/ui/shell.css";
+@import "@archwayai/ui/tailwind.css";
+@source "../../node_modules/@archwayai/ui/dist";
+
+@theme inline {
+  --color-bg: var(--ds-background);
+  --color-surface: var(--ds-surface);
+  --color-surface-subtle: var(--ds-subtle);
+  --color-surface-strong: var(--ds-surface-strong);
+  --color-hover: var(--ds-hover);
+  --color-line: var(--ds-line);
+  --color-line-strong: var(--ds-line-strong);
+  --color-fg: var(--ds-foreground);
+  --color-muted: var(--ds-muted);
+  --color-dim: var(--ds-dim);
+  --color-primary: var(--ds-primary);
+  --color-on-primary: var(--ds-on-primary);
+  --color-primary-hover: var(--ds-primary-hover);
+  --color-success: var(--ds-success);
+  --color-warning: var(--ds-warning);
+  --color-danger: var(--ds-danger);
+  --color-info: var(--ds-info);
+  --color-focus: var(--ds-focus);
+  --radius-sm: var(--ds-radius-sm);
+  --radius-md: var(--ds-radius-md);
+  --radius-lg: var(--ds-radius-lg);
+  --font-sans: var(--ds-font-sans);
+  --font-mono: var(--ds-font-mono);
+}
+
+:root {
+  color-scheme: var(--ds-color-scheme);
+  --ds-sidebar-w: 16rem;
+  --ds-primary: var(--ds-brand);
+  --ds-on-primary: var(--ds-on-brand);
+  --ds-primary-hover: var(--ds-brand-hover);
+  --ds-focus: var(--ds-foreground);
+}
+
+@media (max-width: 767px) {
+  .archway-shell__header nav[aria-label="Breadcrumb"] {
+    display: none;
+  }
+}
+
+.archway-shell__crumb-ancestor > span:first-child {
+  max-width: min(30vw, 24rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* NativeSelect's chevron. A data URI cannot read a CSS colour, so each mode names its own: the muted text colour of @archwayai/ui. */
+:root {
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2357534e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  --select-chevron-inverted: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23d4d4d8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+[data-ds-mode="dark"] {
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23d4d4d8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  --select-chevron-inverted: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2357534e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+@layer base {
+  :where(th, td) {
+    font-variant-numeric: tabular-nums;
+  }
+  html {
+    font-size: 100%;
+  }
+  body {
+    background: var(--ds-background);
+    color: var(--ds-foreground);
+    font: 0.875rem/1.5 var(--ds-font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ds-foreground);
+    outline-offset: 2px;
+  }
+  /* One height for every text-like field, the same as <Button>, SelectTrigger and NativeSelect. Zero specificity, so any h-* class still wins. */
+  :where(input:not([type]), input:is([type="text"], [type="search"], [type="email"], [type="url"], [type="tel"], [type="password"], [type="number"], [type="date"], [type="time"], [type="datetime-local"])) {
+    height: 2rem;
+  }
+  /* The calendar glyph follows color-scheme (light or dark); only its affordance is ours. */
+  input[type="date"]::-webkit-calendar-picker-indicator {
+    cursor: pointer;
+  }
+}
+
+@layer components {
+  .banner {
+    border-radius: var(--ds-radius-md);
+    padding: 12px 14px;
+    font-size: 0.875rem;
+    border-left: 3px solid currentColor;
+  }
+  .banner-info {
+    background: color-mix(in oklab, var(--ds-info) 10%, var(--ds-background));
+    color: var(--ds-info);
+  }
+  .banner-warn {
+    background: color-mix(in oklab, var(--ds-warning) 10%, var(--ds-background));
+    color: var(--ds-warning);
+  }
+  .banner-err {
+    background: color-mix(in oklab, var(--ds-danger) 9%, var(--ds-background));
+    color: var(--ds-danger);
+  }
+  .banner-ok {
+    background: color-mix(in oklab, var(--ds-success) 10%, var(--ds-background));
+    color: var(--ds-success);
+  }
+  .tiptap-editor p {
+    margin: 0 0 0.5rem;
+  }
+  .tiptap-editor p:last-child {
+    margin-bottom: 0;
+  }
+  .tiptap-editor h2 {
+    font-size: 1rem;
+    font-weight: 600;
+    margin: 0.75rem 0 0.35rem;
+  }
+  .tiptap-editor h3 {
+    font-size: 0.9rem;
+    font-weight: 600;
+    margin: 0.6rem 0 0.3rem;
+  }
+  .tiptap-editor h4 {
+    font-size: 0.85rem;
+    font-weight: 600;
+    margin: 0.5rem 0 0.25rem;
+  }
+  .tiptap-editor ul {
+    list-style: disc;
+    padding-left: 1.25rem;
+    margin: 0.35rem 0;
+  }
+  .tiptap-editor ol {
+    list-style: decimal;
+    padding-left: 1.25rem;
+    margin: 0.35rem 0;
+  }
+  .tiptap-editor a {
+    color: var(--ds-info);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .tiptap-editor blockquote {
+    border-left: 2px solid var(--ds-line-strong);
+    padding-left: 0.75rem;
+    color: var(--ds-muted);
+    margin: 0.4rem 0;
+  }
+}
+
+@layer components {
+  .cms-header, .cms-save, .cms-tools, .cms-format { @apply flex items-center gap-2; }
+  .cms-header { @apply mb-5 flex-wrap justify-between; }
+  .cms-header h1 { @apply flex items-center gap-2 text-2xl font-semibold tracking-tight; }
+  .cms-card, .cms-dialog { @apply rounded-lg border border-line bg-surface text-fg shadow-sm; }
+  .cms-panel, .cms-dialog { @apply space-y-4 p-4; }
+  .cms h2 { @apply font-semibold; }
+  .cms-button, .cms-primary, .cms-tools button, .cms-tools select { @apply inline-flex min-h-8 items-center justify-center whitespace-nowrap rounded-sm border border-line-strong bg-surface px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover; }
+  .cms-primary { @apply border-fg bg-fg text-bg hover:bg-fg/90; }
+  .cms-save { @apply sticky top-2 z-10 mb-4 justify-between rounded-lg border border-line-strong bg-surface-strong p-2 px-3 shadow-sm; }
+  .cms-tools { @apply p-2; }
+  .cms-field { @apply flex flex-col gap-1 font-medium; }
+  .cms-input, .cms-field input, .cms-field select, .cms-field textarea, .cms-search { @apply w-full rounded-sm border border-line-strong bg-bg px-2.5 py-1.5 text-sm font-normal text-fg; }
+  .cms-field textarea, textarea.cms-input { @apply resize-y; }
+  .cms-search { @apply flex h-8 min-w-0 flex-1 items-center gap-2 py-0 text-muted; }
+  .cms-search input { @apply h-full w-full min-w-0 bg-transparent text-fg; }
+  .cms-format { @apply mt-1 rounded-t-sm border border-b-0 border-line-strong bg-surface-strong p-1.5; }
+  .cms-format + textarea { @apply rounded-t-none; }
+  .cms-format button, .cms li button { @apply rounded-sm p-1.5 hover:bg-hover; }
+  .cms button:disabled, .cms select:disabled { @apply cursor-not-allowed opacity-40; }
+  .cms-table { @apply w-full border-collapse text-left text-sm; }
+  .cms-table th, .cms-table td { @apply border-t border-line px-3 py-2; }
+  .cms-table th { @apply bg-surface-strong text-xs font-medium text-muted; }
+  .cms-table th:first-child, .cms-table td:first-child { @apply w-8 pr-0; }
+  .cms-table tbody tr { @apply hover:bg-hover; }
+  .cms-status { @apply inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium; }
+  .cms-status::before { content: ""; @apply size-1.5 rounded-full bg-current; }
+  .cms-status-published { @apply bg-success/15 text-success; }
+  .cms-status-draft { @apply bg-info/15 text-info; }
+  .cms-status-scheduled { @apply bg-warning/15 text-warning; }
+  .cms-menu { @apply absolute right-0 z-10 mt-1 w-max rounded-md border border-line bg-surface p-2 shadow-md; }
+  .cms-dialog { @apply fixed inset-0 m-auto w-full max-w-sm; }
+  .cms-dialog::backdrop { background: rgb(0 0 0 / 0.35); }
+}
+
+/* Settings has its own rail, independent of the saved desktop sidebar preference. */
+@media (min-width: 768px) {
+  .archway-shell[data-settings] {
+    --ds-sidebar-w: var(--ds-shell-rail-w);
+  }
+
+  .archway-shell[data-settings] .archway-shell__panel .archway-shell__label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .archway-shell[data-settings] .archway-shell__rail-hidden {
+    display: none;
+  }
+
+  .archway-shell[data-settings] .archway-shell__row {
+    justify-content: center;
+    padding-inline: 0;
+    min-height: 44px;
+  }
+}

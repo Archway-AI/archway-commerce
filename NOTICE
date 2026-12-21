@@ -1,0 +1,11 @@
+Archway Commerce
+Copyright 2026 Archway AI, LLC
+https://archwayai.com
+
+This product includes software developed by Archway AI, LLC.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Under Section 6 of the Apache License, Version 2.0, the license grants no right to use the names, logos, or trademarks of Archway AI, LLC except to describe the origin of the work.
+
+src/storefront.schema.graphql and src/customer/customer-account.schema.graphql are derived from @shopify/hydrogen 2026.10.2 (with upstream documentation prose stripped), Copyright 2023-present, Shopify Inc., licensed under the MIT License (see THIRD_PARTY_NOTICES.md).

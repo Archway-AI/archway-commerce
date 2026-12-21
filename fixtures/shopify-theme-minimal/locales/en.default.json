@@ -1,0 +1,5 @@
+{
+  "general": { "cart": "Cart" },
+  "cart": { "title": "Your cart", "checkout": "Check out", "empty": "Your cart is empty" },
+  "products": { "add_to_cart": "Add to cart" }
+}

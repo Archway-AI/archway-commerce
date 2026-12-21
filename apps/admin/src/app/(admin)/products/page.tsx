@@ -1,0 +1,164 @@
+import type { Metadata } from "next";
+import { Tag } from "lucide-react";
+import { Page } from "../../../components/page.tsx";
+import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
+import { ProductStatusBadge } from "../../../components/badges.tsx";
+import { MetricsStrip } from "../../../components/metrics-strip.tsx";
+import { mediaPreviewUrl } from "../../../lib/media-list.ts";
+import { exportHref } from "../../../lib/export.ts";
+import { pageHrefs } from "../../../lib/index-query.ts";
+import { RowLink, flat } from "../../../lib/list-page.tsx";
+import { requireServerSession } from "../../../lib/principal.ts";
+import { loadProducts } from "../../../lib/reads.ts";
+import { stockTotal } from "../../../lib/variant-grid.ts";
+import { savedViewsFor } from "../../../lib/views.ts";
+
+export const metadata: Metadata = { title: "Products" };
+export const dynamic = "force-dynamic";
+
+const RANGES = [{ key: "30d", label: "30 days" }, { key: "90d", label: "90 days" }];
+
+/** "59 in stock for 6 variants", "0 in stock" in the critical colour, or "Inventory not tracked". In stock is what can be sold: on hand minus what is committed and reserved. */
+function inventoryCell(variants: { onHand?: number | null; available?: number | null }[] | undefined) {
+  if (!variants || variants.length === 0) return "";
+  const { tracked, total } = stockTotal(variants);
+  if (tracked === 0) return <span className="text-muted">Inventory not tracked</span>;
+  const tail = variants.length > 1 ? ` for ${variants.length} variants` : "";
+  return (
+    <span className="whitespace-nowrap">
+      <span className={total <= 0 ? "text-danger" : ""}>{total} in stock</span>
+      {tail}
+    </span>
+  );
+}
+
+export default async function ProductsPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+  const session = await requireServerSession();
+  const params = flat(await searchParams);
+  const [loaded, views] = await Promise.all([loadProducts(session, params), savedViewsFor(session, "products")]);
+
+  // The engine applies every filter (status, search, vendor, type and tag) across all pages, the same way its CSV export does.
+  const items = loaded.items;
+
+  const rows: IndexRow[] = items.map((p) => ({
+    id: p.id,
+    label: p.title,
+    version: p.version,
+    sort: { title: p.title.toLowerCase(), status: p.status, type: p.productType ?? "", vendor: p.vendor ?? "" },
+    cells: {
+      title: (
+        <span className="flex items-center gap-2.5">
+          {p.imageUrl ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={mediaPreviewUrl(p.imageUrl)}
+              alt=""
+              className="size-7 rounded-[var(--radius-sm)] border border-line object-cover"
+            />
+          ) : (
+            <span className="block size-7 shrink-0 rounded-[var(--radius-sm)] border border-line bg-surface-strong" aria-hidden />
+          )}
+          <RowLink href={`/products/${p.id}`} strong={false}>{p.title}</RowLink>
+        </span>
+      ),
+      status: <ProductStatusBadge status={p.status} />,
+      inventory: inventoryCell(p.variants),
+      category: "",
+      channels: p.status === "active" ? "1" : "0",
+      catalogs: "0",
+      type: p.productType ?? "",
+      vendor: p.vendor ?? "",
+    },
+  }));
+  const { prevHref, nextHref } = pageHrefs("/products", params, loaded.nextCursor);
+  const setStatus = (label: string, status: string, tone?: "danger") => ({
+    label,
+    action: "cm.product.bulk_status",
+    kind: "batch" as const,
+    method: "POST" as const,
+    path: "/products/bulk-status",
+    body: { status },
+    ...(tone ? { tone } : {}),
+    ...(status === "archived" ? { confirm: "Archive {n} product(s)?" } : {}),
+  });
+
+  return (
+    <Page
+      title="Products"
+      icon={Tag}
+      secondary={[
+        { label: "Import", action: "cm.import.start", href: "/settings/migrate-from-shopify?focus=products" },
+        { label: "Export", action: "products.export", href: exportHref("products", params) },
+      ]}
+      primary={{ label: "Add product", action: "cm.product.create", href: "/products/new" }}
+    >
+      <MetricsStrip
+        range={params.range ?? "30d"}
+        ranges={RANGES}
+        basePath="/products"
+        params={params}
+        metrics={[
+          { label: "Average sell-through rate", value: "No data", empty: true },
+          { label: "Products by days of inventory remaining", value: "No data", empty: true },
+          { label: "ABC product analysis", value: "No data", empty: true },
+        ]}
+      />
+      <IndexTable
+        resource="products"
+        staffId={session.principal.id}
+        columns={[
+          { key: "title", label: "Product", sortable: true },
+          { key: "status", label: "Status", sortable: true },
+          { key: "inventory", label: "Inventory" },
+          { key: "category", label: "Category" },
+          { key: "channels", label: "Channels", align: "right", defaultHidden: true },
+          { key: "catalogs", label: "Catalogs", align: "right", defaultHidden: true },
+          { key: "type", label: "Product type", sortable: true },
+          { key: "vendor", label: "Vendor", sortable: true },
+        ]}
+        rows={rows}
+        tabs={[
+          { key: "active", label: "Active", query: "status=active" },
+          { key: "draft", label: "Draft", query: "status=draft" },
+          { key: "archived", label: "Archived", query: "status=archived" },
+        ]}
+        filters={[
+          { key: "status", label: "Status", type: "select", options: [{ value: "active", label: "Active" }, { value: "draft", label: "Draft" }, { value: "archived", label: "Archived" }] },
+          { key: "vendor", label: "Vendor", type: "text" },
+          { key: "type", label: "Product type", type: "text" },
+          { key: "tag", label: "Tagged with", type: "text" },
+        ]}
+        params={params}
+        views={views}
+        bulkActions={[
+          setStatus("Set as active", "active"),
+          setStatus("Set as draft", "draft"),
+          setStatus("Archive products", "archived"),
+          {
+            label: "Add tags",
+            action: "cm.tags.bulk_update",
+            kind: "tags",
+            tagMode: "add",
+            tagResource: "product",
+            method: "POST",
+            path: "/tags/bulk",
+          },
+          {
+            label: "Remove tags",
+            action: "cm.tags.bulk_update",
+            kind: "tags",
+            tagMode: "remove",
+            tagResource: "product",
+            method: "POST",
+            path: "/tags/bulk",
+          },
+        ]}
+        prevHref={prevHref}
+        nextHref={nextHref}
+        empty={{ icon: "products", text: "Add your first product to start selling.", actionLabel: "Add product", actionHref: "/products/new", actionName: "cm.product.create" }}
+        searchPlaceholder="Search and filter"
+        error={loaded.error}
+      />
+    </Page>
+  );
+}

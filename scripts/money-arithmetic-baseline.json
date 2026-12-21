@@ -1,0 +1,910 @@
+{
+ "dbAfter": "0730_refund_event_lookup.sql",
+ "findings": {
+  "db/0854_landed_cost_constraints.sql": {
+   "sql: subtotal_minor - discount_minor": 2,
+   "sql: discount_minor + coalesce(shipping_minor, 0)": 1,
+   "sql: coalesce(shipping_minor, 0) + coalesce(tax_minor, 0)": 1,
+   "sql: coalesce(tax_minor, 0) + duty_minor": 1,
+   "sql: duty_minor + import_tax_minor": 2,
+   "sql: import_tax_minor + customs_fee_minor": 2,
+   "sql: discount_minor + shipping_minor": 1,
+   "sql: shipping_minor + tax_minor": 1,
+   "sql: tax_minor + duty_minor": 1
+  },
+  "src/abandoned/template.ts": {
+   "bigint: l.unitMinor * BigInt(l.quantity)": 2
+  },
+  "src/acp/checkout.ts": {
+   "bigint: subtotalMinor - itemsDiscountMinor": 1,
+   "to-number: Number(subtotalMinor)": 1,
+   "to-number: Number(itemsDiscountMinor)": 1,
+   "to-number: Number(afterItemDiscount)": 1,
+   "to-number: Number(orderDiscountMinor)": 1,
+   "to-number: Number(shippingMinor)": 1,
+   "to-number: Number(taxMinor)": 1,
+   "to-number: Number(totalMinor)": 1,
+   "bigint: priced.subtotalMinor - priced.totalMinor": 1,
+   "to-number: Number(priced.unitMinor)": 2,
+   "to-number: Number(priced.subtotalMinor)": 1,
+   "to-number: Number(discount)": 1,
+   "to-number: Number(priced.totalMinor)": 2,
+   "to-number: Number(o.amountMinor)": 1,
+   "to-number: Number(a.amountMinor + a.shippingAmountMinor)": 1,
+   "bigint: a.amountMinor + a.shippingAmountMinor": 1,
+   "bigint: l.unitPriceMinor * BigInt(l.quantity)": 1,
+   "bigint: gross - l.discountMinor": 1,
+   "to-number: Number(l.unitPriceMinor)": 3,
+   "to-number: Number(gross)": 1,
+   "to-number: Number(l.discountMinor)": 1,
+   "to-number: Number(total)": 2,
+   "bigint: sum + l.discountMinor": 1,
+   "bigint: order.discountMinor - itemsDiscount": 1,
+   "to-number: Number(order.refundedMinor)": 1,
+   "to-number: Number(r.amountMinor)": 1,
+   "to-number: Number(amountMinor)": 1
+  },
+  "src/acp/delegated-payment.ts": {
+   "to-number: Number(input.amountMinor)": 1
+  },
+  "src/admin-graphql/gids.ts": {
+   "bigint: BigInt(whole) * (10n ** BigInt(digits)) + (padded ? BigInt(padded) : 0n)": 1,
+   "bigint: BigInt(whole) * (10n ** BigInt(digits))": 1,
+   "bigint: 10n ** BigInt(digits)": 1,
+   "bigint: minor += 1n": 1,
+   "negate: -minor": 1
+  },
+  "src/admin-graphql/mutations.ts": {
+   "to-number: Number(minor)": 2,
+   "to-number: Number(row.priceMinor)": 1,
+   "bigint: amountMinor += minor": 1,
+   "to-number: Number(amountMinor)": 2
+  },
+  "src/admin-graphql/queries.ts": {
+   "bigint: unit * BigInt(ordered)": 1,
+   "bigint: discountedTotal / BigInt(ordered)": 1,
+   "bigint: unit * BigInt(l.quantity)": 1,
+   "bigint: o.capturedMinor - o.refundedMinor": 1,
+   "bigint: spent += net": 1
+  },
+  "src/admin-graphql/search.ts": {
+   "to-number: Number(actual)": 1
+  },
+  "src/admin/customer-totals.ts": {
+   "sql: captured_minor - refunded_minor": 1,
+   "sql: captured_minor::numeric * shop_total": 1,
+   "sql: shop_total / total_minor": 2,
+   "sql: round(captured_minor::numeric * shop_total / total_minor) - round(refunded_minor::numeric * shop_total / total_minor)": 1,
+   "sql: refunded_minor::numeric * shop_total": 1
+  },
+  "src/admin/pricing-routes.ts": {
+   "to-number: Number(row.price)": 1,
+   "to-number: Number(required(patch.priceMinor, \"priceMinor\"))": 1,
+   "to-number: Number(patch.priceMinor ?? row.priceMinor)": 1,
+   "to-number: Number(row.priceMinor)": 1
+  },
+  "src/admin/routes.ts": {
+   "to-number: Number(row.priceMinor)": 1,
+   "to-number: Number(patch.priceMinor)": 1
+  },
+  "src/apps/store.ts": {
+   "to-number: Number(BigInt(`0x${createHash(\"sha256\").update(`app-user:${keyId}`).digest(\"hex\").slice(0, 12)}`))": 1
+  },
+  "src/bundles/bundles.ts": {
+   "bigint: sum + p.priceMinor * BigInt(p.quantity)": 1,
+   "bigint: p.priceMinor * BigInt(p.quantity)": 1,
+   "to-number: Number(v.priceMinor)": 1
+  },
+  "src/cart/pricing.ts": {
+   "bigint: lineLevelMinor -= amount": 1,
+   "bigint: response.subtotalMinor - response.discountMinor": 1,
+   "bigint: sum + l.lineLevelTotalMinor": 1
+  },
+  "src/cart/resolvers.ts": {
+   "bigint: a + b": 1,
+   "bigint: total - given": 1,
+   "bigint: total / BigInt(weights.length)": 1,
+   "bigint: (total * w) / sum": 1,
+   "bigint: total * w": 1,
+   "bigint: given += part": 1,
+   "bigint: afterDiscounts - giftCardPays": 1,
+   "bigint: BigInt(c.variant.priceMinor) * BigInt(c.quantity)": 2,
+   "bigint: subtotals[k] / BigInt(quantity)": 1,
+   "bigint: remainingForCards -= amount": 1,
+   "bigint: balanceAfterMinor + appliedMinor - amount": 1,
+   "bigint: balanceAfterMinor + appliedMinor": 1
+  },
+  "src/checkout/agent-payments.ts": {
+   "to-number: Number(attempt.amountMinor)": 1
+  },
+  "src/checkout/agent.ts": {
+   "bigint: sum + (l.subtotalMinor - l.totalMinor)": 1,
+   "bigint: l.subtotalMinor - l.totalMinor": 1,
+   "bigint: discountMinor - itemsDiscountMinor": 1,
+   "bigint: subtotalMinor - discountMinor + shippingMinor + taxMinor": 1,
+   "bigint: subtotalMinor - discountMinor + shippingMinor": 1,
+   "bigint: subtotalMinor - discountMinor": 1
+  },
+  "src/checkout/checkout-page.ts": {
+   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
+   "bigint: c.totalMinor - (c.giftCardMinor ?? 0n)": 1
+  },
+  "src/checkout/core.ts": {
+   "to-number: Number(o.amountMinor)": 1,
+   "to-number: Number(c.shippingMinor)": 3,
+   "to-number: Number(c.taxMinor ?? 0n)": 1,
+   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor)": 1,
+   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
+   "bigint: c.totalMinor += taxMinor": 1,
+   "to-number: Number(attempt.amountMinor)": 3
+  },
+  "src/checkout/minimum.ts": {
+   "scale: 10 ** fractionDigits(code)": 2,
+   "bigint: total - wanted": 1,
+   "bigint: total - min": 1
+  },
+  "src/checkout/orders.ts": {
+   "bigint: tax - snapshot.reduce((sum, line) => sum + BigInt(line.taxMinor!), 0n)": 1,
+   "bigint: sum + BigInt(line.taxMinor!)": 1,
+   "bigint: subtotal - discount + shipping + tax": 1,
+   "bigint: subtotal - discount + shipping": 1,
+   "bigint: subtotal - discount": 1,
+   "bigint: stripeTotal + expectedGift": 1,
+   "bigint: row.amount += BigInt(a.amountMinor)": 1,
+   "bigint: amount + gift": 2,
+   "bigint: order.refundedMinor + rows.filter((r) => r.status === \"pending\").reduce((sum, r) => sum + r.amountMinor, 0n)": 1,
+   "bigint: sum + r.amountMinor": 1,
+   "bigint: known += sign * amount": 1,
+   "bigint: sign * amount": 2,
+   "bigint: settled += sign * amount": 1,
+   "bigint: credit += row.status === \"succeeded\" ? row.amountMinor : 0n": 1,
+   "bigint: credit -= absorbed": 1,
+   "bigint: sum + amount": 1,
+   "bigint: known - giftRefunded + failed": 1,
+   "bigint: known - giftRefunded": 2,
+   "bigint: known + failed": 1,
+   "bigint: order.capturedMinor - settled": 1
+  },
+  "src/checkout/pressure.ts": {
+   "to-number: Number(o.total)": 2,
+   "to-number: Number(e2.total)": 1,
+   "bigint: c.subtotalMinor / 10n": 1
+  },
+  "src/checkout/reconcile-run.ts": {
+   "bigint: sum + t.amountMinor": 3,
+   "bigint: o.refundedMinor - gifts.filter((t) => t.orderId === o.id && t.kind === \"refund\").reduce((sum, t) => sum + t.amountMinor, 0n)": 1,
+   "bigint: BigInt(editPaid.find((e) => e.orderId === o.id)?.paid ?? 0) + o.exchangePaidMinor": 1
+  },
+  "src/checkout/reconcile.ts": {
+   "bigint: BigInt(session.amountTotal) + (order.giftApplied ?? 0n)": 1,
+   "bigint: expectedCaptured + (order.giftCaptured ?? 0n) + edits": 1,
+   "bigint: expectedCaptured + (order.giftCaptured ?? 0n)": 1,
+   "bigint: order.capturedMinor - (order.giftCaptured ?? 0n) - (order.editPaidMinor ?? 0n)": 2,
+   "bigint: order.capturedMinor - (order.giftCaptured ?? 0n)": 2,
+   "bigint: sum + r.amountMinor": 3,
+   "bigint: order.refundedMinor - succeededOf(all.filter((r) => !own(r)))": 1,
+   "bigint: sum + BigInt(r.amount)": 1,
+   "bigint: refundedMinor + pending": 1
+  },
+  "src/checkout/start.ts": {
+   "bigint: cost.subtotalMinor - cost.totalMinor": 1,
+   "bigint: pricing.subtotalMinor - pricing.discountMinor + shippingMinor": 1,
+   "bigint: pricing.subtotalMinor - pricing.discountMinor": 1,
+   "to-number: Number(l.unitMinor)": 1,
+   "to-number: Number(amount)": 1,
+   "to-number: Number(option.amountMinor)": 1,
+   "to-number: Number(BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor))": 1,
+   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor)": 1,
+   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
+   "to-number: Number(c.shippingMinor)": 1,
+   "bigint: BigInt(quote.amount_total) - c.totalMinor": 1,
+   "bigint: c.totalMinor += tax": 1,
+   "bigint: remaining -= amount": 1,
+   "bigint: wanted - share": 1,
+   "bigint: a.amount - giveBack": 1,
+   "bigint: giveBack -= a.amount - keep": 1,
+   "bigint: a.amount - keep": 1,
+   "to-number: Number(couponAmount)": 1
+  },
+  "src/checkout/tax-quote.ts": {
+   "to-number: Number(l.amountMinor)": 1,
+   "to-number: Number(input.shippingMinor)": 1,
+   "bigint: input.lines.reduce((sum, l) => sum + l.amountMinor, 0n) + input.shippingMinor": 1,
+   "bigint: sum + l.amountMinor": 1,
+   "bigint: BigInt(quote.amount_total) - net": 1
+  },
+  "src/checkout/thanks-page.ts": {
+   "bigint: captured - refunded": 1,
+   "bigint: order.capturedMinor - gifts.reduce((sum, g) => sum + g.amountMinor, 0n)": 1,
+   "bigint: sum + g.amountMinor": 1,
+   "bigint: l.unitPriceMinor * BigInt(l.quantity)": 1
+  },
+  "src/collect/metrics.ts": {
+   "sql: e.paid_minor::numeric * (${shopTotal})": 1,
+   "sql: (${shopTotal}) / nullif(o.total_minor, 0)": 2,
+   "sql: o.manual_paid_edit_minor::numeric * (${shopTotal})": 1
+  },
+  "src/connectors/stubs.ts": {
+   "to-number: Math.round(l.unitPriceMinor)": 1,
+   "to-number: Math.round(e.valueMinor)": 1
+  },
+  "src/content/resolvers.ts": {
+   "to-number: Number(a.row.legacyId - b.row.legacyId)": 1,
+   "bigint: a.row.legacyId - b.row.legacyId": 1
+  },
+  "src/content/routes.ts": {
+   "to-number: Number(v)": 1
+  },
+  "src/customer/account.ts": {
+   "bigint: sum + d.amountMinor": 1,
+   "bigint: (line.discountMinor * d.amountMinor) / total": 1,
+   "bigint: line.discountMinor * d.amountMinor": 1,
+   "bigint: left -= share": 1,
+   "bigint: (entry.line.discountMinor * BigInt(quantity)) / BigInt(entry.line.quantity)": 1,
+   "bigint: entry.line.discountMinor * BigInt(quantity)": 1,
+   "bigint: line.unitPriceMinor * BigInt(line.quantity)": 1,
+   "bigint: before - line.discountMinor": 1,
+   "bigint: order.totalMinor + BigInt(diff)": 1
+  },
+  "src/customer/crypto.ts": {
+   "bigint: (BigInt(`0x${seed.toString(\"hex\")}`) % (P256_ORDER - 1n)) + 1n": 1,
+   "bigint: BigInt(`0x${seed.toString(\"hex\")}`) % (P256_ORDER - 1n)": 1,
+   "bigint: P256_ORDER - 1n": 1
+  },
+  "src/customer/returns-portal.ts": {
+   "negate: -net": 1
+  },
+  "src/customer/store-credit.ts": {
+   "bigint: lot.remainingMinor += e.amountMinor": 1,
+   "bigint: balanceMinor += lot.remainingMinor": 1,
+   "bigint: need -= take": 1,
+   "bigint: before.balanceMinor + amount": 1,
+   "negate: -a.amountMinor": 1,
+   "bigint: sum + r.amountMinor": 1
+  },
+  "src/db/schema.ts": {
+   "sql: ${t.exchangeFundedMinor} + coalesce(${t.allocatedPaidMinor}, 0)": 1
+  },
+  "src/email/templates.ts": {
+   "number-amount: Number(minor) / 10 ** digits": 1,
+   "scale: 10 ** digits": 1,
+   "bigint: l.unitMinor * BigInt(l.quantity)": 1,
+   "negate: -minor": 1
+  },
+  "src/events/shopify/accounts.ts": {
+   "to-number: Number(legacy)": 2,
+   "to-number: Number(p.adjustmentValue)": 1
+  },
+  "src/events/shopify/catalog.ts": {
+   "to-number: Number(m.imageLegacyId ?? m.legacyId)": 1,
+   "to-number: Number(item)": 1
+  },
+  "src/events/shopify/orders.ts": {
+   "negate: -n": 1,
+   "bigint: 10n ** BigInt(digits)": 1,
+   "bigint: abs % scale": 1,
+   "bigint: abs / scale": 1,
+   "bigint: current - o.capturedMinor": 1,
+   "to-number: Number(legacyOf(payload.id))": 1
+  },
+  "src/finance/read.ts": {
+   "bigint: s.chargesFee + s.refundsFee + s.adjustmentsFee": 1,
+   "bigint: s.chargesFee + s.refundsFee": 1
+  },
+  "src/format.ts": {
+   "number-amount: Number(minor) / 10 ** fractionDigits(currency)": 1,
+   "scale: 10 ** fractionDigits(currency)": 2,
+   "negate: -n": 2
+  },
+  "src/functions/input.ts": {
+   "negate: -minor": 1
+  },
+  "src/functions/merge.ts": {
+   "bigint: (numerator + denominator / 2n) / denominator": 1,
+   "bigint: numerator + denominator / 2n": 1,
+   "bigint: denominator / 2n": 1,
+   "bigint: 100n * 10n ** BigInt(fracPart.length)": 1,
+   "bigint: 10n ** BigInt(fracPart.length)": 1,
+   "bigint: base * numerator": 1,
+   "bigint: numerator * 10_000n": 1,
+   "bigint: BigInt(basisPoints) * denominator": 1,
+   "bigint: sum + w": 1,
+   "bigint: running += w": 1,
+   "bigint: (amount * running) / whole": 1,
+   "bigint: amount * running": 1,
+   "bigint: upto - allocated": 1,
+   "bigint: base += baselineLines[t.lineIdx].subtotalMinor": 1,
+   "bigint: remainingSum += remaining[t.lineIdx]": 2,
+   "bigint: base * BigInt(candidate.value.basisPoints)": 1,
+   "bigint: BigInt(t.qty) * baselineLines[t.lineIdx].unitMinor": 2,
+   "bigint: saving += share": 2,
+   "bigint: perUnit * BigInt(t.qty)": 1,
+   "bigint: sum + c": 1,
+   "bigint: BigInt(targets[i].qty) * baselineLines[targets[i].lineIdx].unitMinor": 1,
+   "bigint: condSubtotal += orderBase[i]": 1,
+   "bigint: eligibleBase += orderBase[idx]": 1,
+   "bigint: eligibleRemaining += orderRemaining[idx]": 1,
+   "bigint: remaining[d.lineIdx] -= d.amount": 1,
+   "bigint: productSaving += res.saving": 2,
+   "bigint: productSaving += best.saving": 1,
+   "bigint: orderSaving += res.saving": 1,
+   "bigint: orderSaving += best.saving": 1,
+   "bigint: productSaving + orderSaving": 1,
+   "bigint: base += totals[idx]": 1,
+   "bigint: totalAmount += res.amountMinor": 1,
+   "bigint: (allocations.get(key) ?? 0n) + alloc.amountMinor": 1,
+   "bigint: lineLevelMinor -= amount": 1,
+   "bigint: response.subtotalMinor - response.discountMinor": 1,
+   "bigint: sum + l.lineLevelTotalMinor": 1,
+   "bigint: r.engine.discountMinor + r.engine.shippingDiscountMinor": 1
+  },
+  "src/functions/output.ts": {
+   "bigint: base + 1n": 1
+  },
+  "src/functions/store.ts": {
+   "to-number: Number(row.fuelUsed)": 1,
+   "to-number: Number(row.fuelLimit)": 1
+  },
+  "src/giftcards/products.ts": {
+   "to-number: Number(line.unitPriceMinor)": 1
+  },
+  "src/giftcards/store.ts": {
+   "to-number: Number(BigInt(match[1]) * 10n ** BigInt(digits) + BigInt(fraction.slice(0, digits).padEnd(digits, \"0\") || \"0\"))": 1,
+   "bigint: BigInt(match[1]) * 10n ** BigInt(digits) + BigInt(fraction.slice(0, digits).padEnd(digits, \"0\") || \"0\")": 1,
+   "bigint: BigInt(match[1]) * 10n ** BigInt(digits)": 1,
+   "bigint: 10n ** BigInt(digits)": 1,
+   "negate: -again.amountMinor": 1,
+   "bigint: card.balanceMinor - amountMinor": 1,
+   "negate: -amountMinor": 1
+  },
+  "src/giftcards/tender.ts": {
+   "bigint: card.balanceMinor + delta": 1,
+   "negate: -amount": 1,
+   "negate: -hold.amountMinor": 1,
+   "bigint: captured += amount": 1
+  },
+  "src/governance/actions.ts": {
+   "to-number: Number(p.amountMinor)": 1
+  },
+  "src/importer/bulk.ts": {
+   "number-amount: sum + tax.amountMinor": 1
+  },
+  "src/importer/export-orders.ts": {
+   "to-number: Number(order.totals.taxMinor)": 1,
+   "to-number: Number(r.amountMinor)": 1,
+   "to-number: Number(t.amountMinor)": 1,
+   "to-number: Number(order.amountOwedMinor)": 1,
+   "to-number: Number(order.totals.totalMinor)": 1
+  },
+  "src/importer/history-csv.ts": {
+   "number-amount: n + Number(historyRecord(r).amountMinor)": 1,
+   "number-amount: sum + tax.amountMinor": 1
+  },
+  "src/importer/read.ts": {
+   "negate: -amount": 1,
+   "to-number: Number(v.row.priceMinor)": 1,
+   "to-number: Number(v.row.compareAtMinor)": 1
+  },
+  "src/importer/records-commerce.ts": {
+   "to-number: Number(value)": 1,
+   "to-number: Number(before)": 1
+  },
+  "src/importer/run.ts": {
+   "to-number: Number(found.amountOffMinor)": 1,
+   "to-number: Number(body.amountOffMinor)": 1,
+   "to-number: Number(found.minSubtotalMinor)": 1
+  },
+  "src/importer/shopify-csv.ts": {
+   "to-number: Number(row.maxShippingMinor)": 1
+  },
+  "src/importer/writes.ts": {
+   "bigint: sum + r.amountMinor": 1,
+   "bigint: o.totalMinor - o.outstandingMinor": 1,
+   "bigint: sum + t.amountMinor": 1,
+   "to-number: Number(value)": 1
+  },
+  "src/inventory/ledger.ts": {
+   "to-number: Number(legacy.get(l.variantId))": 1
+  },
+  "src/inventory/purchase-orders.ts": {
+   "bigint: sum + BigInt(l.quantity) * l.unitCostMinor": 1,
+   "bigint: BigInt(l.quantity) * l.unitCostMinor": 1,
+   "bigint: units + BigInt(accepted)": 1,
+   "bigint: (units * oldCost + BigInt(accepted) * lineCost + total / 2n) / total": 1,
+   "bigint: units * oldCost + BigInt(accepted) * lineCost + total / 2n": 1,
+   "bigint: units * oldCost + BigInt(accepted) * lineCost": 1,
+   "bigint: units * oldCost": 1,
+   "bigint: BigInt(accepted) * lineCost": 1,
+   "bigint: total / 2n": 1
+  },
+  "src/markets/admin.ts": {
+   "to-number: Number(BigInt(m[1]) * 10n ** BigInt(digits) + BigInt(fraction.slice(0, digits).padEnd(digits, \"0\") || \"0\"))": 1,
+   "bigint: BigInt(m[1]) * 10n ** BigInt(digits) + BigInt(fraction.slice(0, digits).padEnd(digits, \"0\") || \"0\")": 1,
+   "bigint: BigInt(m[1]) * 10n ** BigInt(digits)": 1,
+   "bigint: 10n ** BigInt(digits)": 1
+  },
+  "src/markets/convert.ts": {
+   "bigint: 10n ** BigInt(n)": 1,
+   "bigint: BigInt(match[1]) * SCALE + BigInt((match[2] ?? \"\").padEnd(10, \"0\"))": 1,
+   "bigint: BigInt(match[1]) * SCALE": 1,
+   "bigint: scaled / SCALE": 1,
+   "bigint: scaled % SCALE": 1,
+   "bigint: d / 2n": 1,
+   "bigint: (n + half) / d": 1,
+   "bigint: n + half": 1,
+   "negate: -((-n + half) / d)": 1,
+   "bigint: (-n + half) / d": 1,
+   "bigint: -n + half": 1,
+   "negate: -n": 1,
+   "bigint: amount * rate * (BASIS + BigInt(adjustmentBp)) * pow10(ex.to)": 1,
+   "bigint: amount * rate * (BASIS + BigInt(adjustmentBp))": 1,
+   "bigint: amount * rate": 1,
+   "bigint: BASIS + BigInt(adjustmentBp)": 1,
+   "bigint: SCALE * BASIS * pow10(ex.from)": 1,
+   "bigint: SCALE * BASIS": 1,
+   "bigint: amount * SCALE * pow10(ex.to)": 1,
+   "bigint: amount * SCALE": 1,
+   "bigint: rate * pow10(ex.from)": 1,
+   "bigint: (unit * (rounding === \"ends_99\" ? 99n : 95n)) / 100n": 1,
+   "bigint: unit * (rounding === \"ends_99\" ? 99n : 95n)": 1,
+   "bigint: divRound(minor - first, unit) * unit + first": 1,
+   "bigint: divRound(minor - first, unit) * unit": 1,
+   "bigint: minor - first": 1,
+   "bigint: subtotal - discount + shipping + tax": 1,
+   "bigint: subtotal - discount + shipping": 1,
+   "bigint: subtotal - discount": 1,
+   "bigint: amount * shopTotal": 1,
+   "bigint: sum += a": 1,
+   "bigint: upTo - taken": 1
+  },
+  "src/markets/store.ts": {
+   "bigint: (fixed.priceMinor * shopSaleMinor + shopPriceMinor / 2n) / shopPriceMinor": 1,
+   "bigint: fixed.priceMinor * shopSaleMinor + shopPriceMinor / 2n": 1,
+   "bigint: fixed.priceMinor * shopSaleMinor": 1,
+   "bigint: shopPriceMinor / 2n": 1
+  },
+  "src/notifications/deliver-hook.ts": {
+   "bigint: l.unitMinor * BigInt(l.quantity)": 2,
+   "to-number: Number(l.unitMinor)": 2,
+   "to-number: Number(originalMinor)": 1,
+   "to-number: Number(discountMinor)": 1,
+   "to-number: Number(originalMinor - discountMinor)": 1,
+   "bigint: originalMinor - discountMinor": 1,
+   "to-number: Number(d.amountMinor)": 1,
+   "to-number: Number(g.amountMinor)": 1,
+   "to-number: Number(m.subtotalMinor)": 3,
+   "to-number: Number(m.discountMinor)": 1,
+   "to-number: Number(m.shippingMinor)": 1,
+   "to-number: Number(m.taxMinor)": 1,
+   "to-number: Number(m.totalMinor)": 6,
+   "to-number: Number(m.refundMinor)": 1,
+   "to-number: Number(m.refundedTotalMinor)": 1,
+   "to-number: Number(m.orderTotalMinor)": 2,
+   "to-number: Number(m.initialMinor)": 1,
+   "to-number: Number(m.balanceMinor)": 1,
+   "to-number: Number(l.unitMinor * BigInt(l.quantity))": 1
+  },
+  "src/notifications/liquid.ts": {
+   "scale: 10 ** fractionDigits(currency)": 1,
+   "number-amount: Number(minor) / 10 ** digits": 2,
+   "scale: 10 ** digits": 2
+  },
+  "src/ops/recover.ts": {
+   "bigint: sum - e.amount": 1
+  },
+  "src/orders/admin.ts": {
+   "to-number: Number(balance < 0n ? -balance : balance)": 1,
+   "negate: -balance": 1,
+   "to-number: Number(owed > 0n ? owed : 0n)": 1,
+   "to-number: Number(d.totalMinor)": 1
+  },
+  "src/orders/base-refund-reservation.ts": {
+   "sql: ${orders.capturedMinor} - ${orders.refundedMinor}": 1,
+   "sql: ${orders.refundedMinor} - (${pending})": 1
+  },
+  "src/orders/drafts.ts": {
+   "scale: 10 ** fractionDigits(currency)": 1,
+   "bigint: n + g": 1,
+   "bigint: (g * discount) / total": 1,
+   "bigint: g * discount": 1,
+   "bigint: discount - shares.reduce((n, s) => n + s, 0n)": 1,
+   "bigint: n + s": 1,
+   "to-number: Number(grosses[b] - grosses[a])": 1,
+   "bigint: grosses[b] - grosses[a]": 1,
+   "bigint: shares[i] += 1n": 1,
+   "bigint: left -= 1n": 1,
+   "to-number: Number(d.discountMinor)": 1
+  },
+  "src/orders/edit-balance.ts": {
+   "to-number: Number(owed)": 1,
+   "sql: ${orderEdits.paidMinor} + ${amount}": 1,
+   "sql: ${orders.capturedMinor} + ${amount}": 1
+  },
+  "src/orders/edit-executors.ts": {
+   "bigint: balance - heldByExchange": 1,
+   "bigint: offerable - amount": 1,
+   "bigint: l.fromTotalMinor - l.totalMinor": 1,
+   "bigint: (takenFrom.get(source) ?? 0n) + r.value": 1,
+   "bigint: (left.get(source) ?? 0n) + value": 1,
+   "bigint: held += value - has": 1,
+   "bigint: value - has": 1
+  },
+  "src/orders/edit-session.ts": {
+   "bigint: n + a.amountMinor": 1,
+   "bigint: unit * BigInt(l.quantity)": 1,
+   "bigint: state.line.discountMinor * BigInt(l.quantity) / BigInt(state.line.quantity)": 1,
+   "bigint: state.line.discountMinor * BigInt(l.quantity)": 1,
+   "bigint: gross - placedDiscount": 1,
+   "bigint: room - editDiscount": 1,
+   "bigint: after += total": 1,
+   "bigint: before += fromTotal": 1,
+   "bigint: subtotal += gross": 1,
+   "bigint: discount += placedDiscount + editDiscount": 1,
+   "bigint: placedDiscount + editDiscount": 2,
+   "bigint: previousTotalMinor + differenceMinor": 1,
+   "bigint: order.capturedMinor - order.refundedMinor": 1,
+   "negate: -balanceMinor": 1,
+   "bigint: l.fromTotalMinor - l.totalMinor": 1
+  },
+  "src/orders/edit-tax-transfers.ts": {
+   "sql: ${orderEdits.exchangeFundedMinor} + ${amount}": 1
+  },
+  "src/orders/edit-tax.ts": {
+   "sql: ${orderEdits.taxRecordedMinor} + ${sale.amount}": 1,
+   "sql: ${orderEdits.exchangeFundedMinor} + coalesce(${orderEdits.allocatedPaidMinor}, 0)": 1
+  },
+  "src/orders/edit.ts": {
+   "bigint: line.unitPriceMinor * BigInt(quantity) - (line.discountMinor * BigInt(quantity)) / BigInt(line.quantity)": 1,
+   "bigint: line.unitPriceMinor * BigInt(quantity)": 1,
+   "bigint: (line.discountMinor * BigInt(quantity)) / BigInt(line.quantity)": 1,
+   "bigint: line.discountMinor * BigInt(quantity)": 1,
+   "bigint: (line.editDiscountMinor * BigInt(quantity)) / BigInt(now)": 1,
+   "bigint: line.editDiscountMinor * BigInt(quantity)": 1,
+   "bigint: netOf(line, quantity) - edit": 1,
+   "bigint: n + e.priceDifferenceMinor": 1,
+   "bigint: order.totalMinor + order.exchangePaidMinor": 1,
+   "bigint: unitPriceMinor * BigInt(op.quantity)": 1,
+   "bigint: (state.line.editDiscountMinor * BigInt(to)) / BigInt(state.ordered)": 1,
+   "bigint: state.line.editDiscountMinor * BigInt(to)": 1
+  },
+  "src/orders/manual-payment-executors.ts": {
+   "bigint: amount - order.totalMinor": 1
+  },
+  "src/orders/pages.ts": {
+   "bigint: BigInt(l.unitPriceMinor) * BigInt(l.quantity) - BigInt(l.discountMinor)": 1,
+   "bigint: BigInt(l.unitPriceMinor) * BigInt(l.quantity)": 1
+  },
+  "src/orders/paid-units-loader.ts": {
+   "sql: ${refunds.amountMinor} - ${refunds.shippingMinor}": 1,
+   "sql: ${refunds.shippingMinor} - ${refunds.taxMinor}": 1
+  },
+  "src/orders/payment-intents.ts": {
+   "bigint: rest -= take": 1,
+   "bigint: sum + l.roomMinor": 1
+  },
+  "src/orders/refund-calc.ts": {
+   "bigint: 10n ** BigInt(digits)": 1,
+   "bigint: BigInt(match[1]) * scale + BigInt(frac.padEnd(digits, \"0\") || \"0\")": 1,
+   "bigint: BigInt(match[1]) * scale": 1,
+   "to-number: Number(raw.shippingAmountMinor)": 2,
+   "bigint: (total * n * 2n + denom) / (2n * denom)": 1,
+   "bigint: total * n * 2n + denom": 1,
+   "bigint: total * n * 2n": 1,
+   "bigint: total * n": 1,
+   "bigint: 2n * denom": 1,
+   "bigint: args.capturedMinor - args.refundedMinor - args.pendingRefundsMinor": 1,
+   "bigint: args.capturedMinor - args.refundedMinor": 1,
+   "bigint: args.shippingMinor - args.alreadyRefundedShippingMinor": 1,
+   "bigint: sum + transactionMinor(tx, args.currency, i)": 1,
+   "bigint: prevQty + BigInt(l.quantity)": 1,
+   "bigint: l.unitPriceMinor * placedQty - l.discountMinor": 1,
+   "bigint: l.unitPriceMinor * placedQty": 1,
+   "bigint: share(lineNet, nextQty, placedQty) - share(lineNet, prevQty, placedQty)": 1,
+   "bigint: args.taxMinor - args.alreadyRefundedTaxMinor": 1,
+   "bigint: BigInt(l.alreadyRefundedQty) + BigInt(l.quantity)": 1,
+   "bigint: share(l.taxMinor, nextQty, placedQty) - share(l.taxMinor, prevQty, placedQty)": 1,
+   "bigint: args.taxMinor - (args.shippingTaxMinor ?? 0n)": 1,
+   "bigint: args.subtotalMinor - args.discountMinor": 1,
+   "bigint: runningBase + line.subtotalMinor": 1,
+   "bigint: share(merchandiseTax, next, netItems) - share(merchandiseTax, prev, netItems)": 1,
+   "bigint: args.taxMinor - args.sumOrderLinesTaxMinor": 1,
+   "bigint: share(shippingTaxTotal, prev + shippingMinor, args.shippingMinor) - share(shippingTaxTotal, prev, args.shippingMinor)": 1,
+   "bigint: prev + shippingMinor": 1,
+   "bigint: shippingTaxMinor + calculatedLines.reduce((s, l) => s + l.taxMinor, 0n)": 1,
+   "bigint: s + l.taxMinor": 1,
+   "bigint: sumTax - remainingOrderTax": 1,
+   "bigint: shippingTaxMinor -= trimShip": 1,
+   "bigint: excess -= trimShip": 1,
+   "bigint: calculatedLines[i].taxMinor -= trim": 1,
+   "bigint: excess -= trim": 1,
+   "bigint: s + l.subtotalMinor": 1,
+   "bigint: subtotalMinor + shippingMinor + totalTaxMinor": 1,
+   "bigint: subtotalMinor + shippingMinor": 1,
+   "bigint: remaining -= take": 1,
+   "bigint: remaining -= toStripe": 1,
+   "bigint: s + u.availableMinor": 1,
+   "bigint: s + a": 1,
+   "bigint: totalAmount - remShip": 1,
+   "bigint: remShip -= s": 1,
+   "bigint: cap -= s": 1,
+   "bigint: remTax -= t": 1
+  },
+  "src/orders/refund-reservation-release.ts": {
+   "bigint: total + match.amount": 1,
+   "bigint: BigInt(amountMinor) - BigInt(booked.amount) - released": 1,
+   "bigint: BigInt(amountMinor) - BigInt(booked.amount)": 1
+  },
+  "src/orders/refund-webhook.ts": {
+   "bigint: s + r.amountMinor": 1
+  },
+  "src/orders/refund.ts": {
+   "bigint: prior.paid + row.amount + row.tax": 1,
+   "bigint: prior.paid + row.amount": 1,
+   "bigint: alreadyRefundedLineSubtotalsMinor += row.subtotal > 0n ? row.subtotal : row.amount": 1,
+   "bigint: claims.reduce((sum, claim) => sum + claim.reservedMinor, 0n) + await baseRefundHeldMinor(db, order, opts.requestId)": 1,
+   "bigint: sum + claim.reservedMinor": 1,
+   "bigint: (state.line.discountMinor * BigInt(Math.max(1, state.ordered))) / BigInt(state.line.quantity) + state.line.editDiscountMinor": 1,
+   "bigint: (state.line.discountMinor * BigInt(Math.max(1, state.ordered))) / BigInt(state.line.quantity)": 1,
+   "bigint: state.line.discountMinor * BigInt(Math.max(1, state.ordered))": 1,
+   "bigint: sum + s.line.taxMinor": 1,
+   "bigint: BigInt(refundAgg.pendingAmount) + reserved": 1,
+   "bigint: sum + (r.lines.get(line.lineItemId) ?? 0n)": 1,
+   "bigint: paidLineOf(item, paid, { unitsRefunded: 0, unitsClaimed: exchangedByLine.get(item.id) ?? 0, cashRefundedMinor: priorByLine.get(item.id)?.paid ?? 0n }).refundableValueMinor - claimed": 1,
+   "bigint: line.subtotalMinor + line.taxMinor": 1,
+   "bigint: sum + r.amountMinor": 2,
+   "bigint: sale.amountMinor - paidBack": 2,
+   "bigint: suggestedAmountMinor - math.calculatedTotalMinor": 1,
+   "to-number: Number(finalAmountBig)": 1,
+   "bigint: remaining -= amount": 1,
+   "bigint: remaining - toStripe": 1,
+   "bigint: sum + u.available": 1,
+   "bigint: s + r.shippingMinor": 1,
+   "bigint: s + r.taxMinor": 1,
+   "bigint: amountMinorBig - effectiveShippingMinor - effectiveTaxMinor": 1,
+   "bigint: amountMinorBig - effectiveShippingMinor": 1,
+   "bigint: math.totalTaxMinor - math.shippingTaxMinor": 1,
+   "bigint: effectiveTaxMinor - effectiveShippingTaxMinor": 1,
+   "bigint: share(merchandise, subtotal + line.subtotalMinor, math.subtotalMinor) - share(merchandise, subtotal, math.subtotalMinor)": 1,
+   "bigint: subtotal + line.subtotalMinor": 1,
+   "bigint: share(paidLineTax, tax + line.taxMinor, lineTax) - share(paidLineTax, tax, lineTax)": 1,
+   "bigint: tax + line.taxMinor": 1,
+   "bigint: subtotal += line.subtotalMinor": 1,
+   "bigint: tax += line.taxMinor": 1,
+   "bigint: refunded += step.amount": 1,
+   "to-number: Number(replacementAmount)": 1,
+   "bigint: refunded += replacementAmount": 1,
+   "bigint: refunded - order.refundedMinor": 1,
+   "to-number: Number(intent.amountMinor)": 1,
+   "to-number: Number(leg.amountMinor)": 1
+  },
+  "src/orders/return-refund-balance.ts": {
+   "bigint: l.left - l.fee": 1,
+   "bigint: sum + l.net": 1,
+   "bigint: amount - total": 1,
+   "bigint: l.left - l.net": 1,
+   "bigint: extra -= more": 1,
+   "bigint: l.net + more": 2,
+   "bigint: (amount * l.net) / total": 1,
+   "bigint: amount * l.net": 2,
+   "bigint: (amount * l.net) % total": 1,
+   "bigint: amount - shares.reduce((sum, s) => sum + s.credit, 0n)": 1,
+   "bigint: sum + s.credit": 1,
+   "bigint: s.credit += 1n": 1,
+   "bigint: odd -= 1n": 1,
+   "bigint: cumulative += BigInt(amount)": 1,
+   "bigint: (cumulative < total ? cumulative : total) * credited / total": 1,
+   "bigint: (cumulative < total ? cumulative : total) * credited": 1,
+   "bigint: allocated - previous": 1,
+   "sql: p.committed_minor + coalesce((select sum(f.amount_minor) from ${refunds} f where f.org_id = p.org_id and f.order_id = p.order_id and f.status <> 'failed' and (f.id = p.request_id or f.id::text in (sel": 1,
+   "bigint: BigInt(l.amountMinor ?? l.subtotalMinor) + BigInt(l.taxMinor)": 1,
+   "bigint: p.gift + p.stripe": 1,
+   "bigint: r.amount + r.tax": 1
+  },
+  "src/orders/state.ts": {
+   "sql: ${orders_.taxMinor} - coalesce(${orders_.shippingTaxMinor}, 0)": 1
+  },
+  "src/pricing/legacy-reference.ts": {
+   "bigint: unitMinor * BigInt(quantity)": 1,
+   "bigint: sum + line.subtotalMinor": 1,
+   "bigint: (subtotalMinor * BigInt(value.basisPoints) + 5_000n) / 10_000n": 1,
+   "bigint: subtotalMinor * BigInt(value.basisPoints) + 5_000n": 1,
+   "bigint: subtotalMinor * BigInt(value.basisPoints)": 1,
+   "bigint: cumulativeMinor += line.totalMinor": 1,
+   "bigint: amountMinor * cumulativeMinor / totalMinor": 1,
+   "bigint: amountMinor * cumulativeMinor": 1,
+   "bigint: cumulativeAllocation - allocatedMinor": 1,
+   "bigint: line.totalMinor -= allocation": 1,
+   "bigint: totalMinor -= amountMinor": 1,
+   "bigint: subtotalMinor - totalMinor": 1
+  },
+  "src/reports/catalog.ts": {
+   "to-number: Math.trunc(minor)": 1
+  },
+  "src/reports/reports.ts": {
+   "sql: l.discount_minor::numeric * sized.qty": 1,
+   "sql: l.unit_price_minor * sized.qty": 3,
+   "sql: e.price_difference_minor::numeric * o.shop_total_minor": 1,
+   "sql: o.shop_total_minor / nullif(o.total_minor, 0)": 1,
+   "sql: o.shop_subtotal_minor + ${editedLines}": 4,
+   "sql: amount_minor - shipping_minor": 2,
+   "sql: shipping_minor - tax_minor": 2,
+   "sql: coalesce(o.shop_total_minor, o.total_minor) + o.manual_paid_edit_minor": 1,
+   "sql: o.manual_paid_edit_minor + ${editedLines}": 1,
+   "sql: l.unit_price_minor * l.sale_qty": 1,
+   "sql: f.amount_minor - f.shipping_minor": 2,
+   "sql: f.shipping_minor - f.tax_minor": 2,
+   "sql: (select coalesce(sum(shipping_minor), 0) from s) - (select coalesce(sum(shipping_minor), 0) from rf)": 1,
+   "sql: (select coalesce(sum(tax_minor), 0) from s) - (select coalesce(sum(tax_minor), 0) from rf)": 1,
+   "sql: t.on_hand::bigint * v.price_minor": 1
+  },
+  "src/returns/admin.ts": {
+   "bigint: open - waiting": 1,
+   "to-number: Number(amount)": 3
+  },
+  "src/returns/exchange-budget.ts": {
+   "bigint: (to.get(key) ?? 0n) + amount": 1,
+   "bigint: n += v": 1,
+   "bigint: lineValue(line, next) - lineValue(line, previous)": 1,
+   "bigint: lineValue(asPlaced, line.quantity) - lineValue(asPlaced, line.editedQuantity)": 1,
+   "bigint: (cashOn.get(r.id)?.get(source) ?? 0n) + (fees.get(source) ?? 0n)": 1,
+   "bigint: n + p.value - computeRestockingFee(p.value, p.feePercent)": 1,
+   "bigint: n + p.value": 1,
+   "bigint: (paidOf.get(r.id) ?? 0n) + placed - (own.some((p) => p.value > 0n) ? r.shippingFee : 0n)": 1,
+   "bigint: (paidOf.get(r.id) ?? 0n) + placed": 1,
+   "bigint: (cash.get(r.id) ?? 0n) + sum(taken.get(r.id)?.values() ?? []) - ownMoney": 1,
+   "bigint: (cash.get(r.id) ?? 0n) + sum(taken.get(r.id)?.values() ?? [])": 1,
+   "bigint: s.value + p.value": 1,
+   "bigint: s.fee + computeRestockingFee(p.value, p.feePercent)": 1,
+   "bigint: beyond + s.fee": 2,
+   "bigint: sum(taken.get(source)?.values() ?? []) - (taken.get(source)?.get(by) ?? 0n)": 1,
+   "bigint: held - others": 1,
+   "bigint: room - value": 1,
+   "bigint: worth += value": 1,
+   "bigint: credit += value > fee ? value - fee : 0n": 1,
+   "bigint: value - fee": 1,
+   "bigint: credit -= r.shippingFee": 1,
+   "bigint: (paidOf.get(r.id) ?? 0n) + (credit > out ? credit - out : 0n)": 1,
+   "bigint: credit - out": 1,
+   "bigint: held - sum(taken.get(source)?.values() ?? [])": 1
+  },
+  "src/returns/exchange.ts": {
+   "bigint: sum + s.amountMinor": 1,
+   "bigint: d.ret.netDifferenceMinor - covered": 1,
+   "sql: ${orders.capturedMinor} + ${row.amountMinor}": 2,
+   "sql: ${orders.exchangePaidMinor} + ${row.amountMinor}": 1,
+   "to-number: Number(row.amountMinor)": 1
+  },
+  "src/returns/policy.ts": {
+   "bigint: (amountMinor * bps * 2n + 10_000n) / 20_000n": 1,
+   "bigint: amountMinor * bps * 2n + 10_000n": 1,
+   "bigint: amountMinor * bps * 2n": 1,
+   "bigint: amountMinor * bps": 1,
+   "to-number: Number(body.returnShippingFeeMinor)": 1,
+   "to-number: Number(patch.returnShippingFeeMinor)": 1
+  },
+  "src/returns/store.ts": {
+   "bigint: BigInt(parts[1]) * BigInt(10 ** digits) + (digits === 0 ? 0n : BigInt(fraction.padEnd(digits, \"0\")))": 1,
+   "bigint: BigInt(parts[1]) * BigInt(10 ** digits)": 1,
+   "scale: 10 ** digits": 1,
+   "bigint: sum + s.amountMinor": 2,
+   "bigint: ret.netDifferenceMinor - chargedMinor": 1,
+   "bigint: e.unitPriceMinor * BigInt(e.quantity) - e.discountMinor": 1,
+   "bigint: e.unitPriceMinor * BigInt(e.quantity)": 1,
+   "bigint: returnValueMinor += val": 1,
+   "bigint: totalRestockingFeeMinor += fee": 1,
+   "bigint: v.priceMinor * BigInt(ex.quantity)": 1,
+   "bigint: exchangeTotalMinor += gross - discountMinor": 1,
+   "bigint: gross - discountMinor": 1,
+   "bigint: totalRestockingFeeMinor + returnShippingFeeMinor": 1,
+   "bigint: returnValueMinor - totalRestockingFeeMinor - returnShippingFeeMinor": 1,
+   "bigint: returnValueMinor - totalRestockingFeeMinor": 1,
+   "bigint: exchangeTotalMinor - netReturnCreditMinor": 1,
+   "bigint: (paidByLine.get(r.lineId) ?? 0n) + r.amount": 1,
+   "bigint: (paidByLine.get(line) ?? 0n) + amount": 1,
+   "bigint: (spentThis.get(source) ?? 0n) + amount": 1,
+   "bigint: held - (spentThis.get(source) ?? 0n)": 1,
+   "bigint: sum + (r.returnId === l.returnId ? r.lines.get(line.id) ?? 0n : 0n)": 1,
+   "bigint: value - attributed": 1,
+   "bigint: refund.amount -= applied": 1,
+   "bigint: unpaid -= applied": 1,
+   "bigint: budget.forReceived -= worth": 1,
+   "bigint: received += worth": 1,
+   "bigint: heldByExchange += value - worth": 1,
+   "bigint: value - worth": 1,
+   "bigint: restockingFee += fee": 1,
+   "bigint: (fees.get(line.id) ?? 0n) + fee": 1,
+   "bigint: budget.forRemaining -= left > 0n ? left : 0n": 1,
+   "bigint: sum + c.reservedMinor": 1,
+   "bigint: await refundableOrderBalance(db, d.order) - reserved": 1,
+   "bigint: sum + amount": 1,
+   "bigint: restockingFee + shippingFee + d.ret.exchangeTotalMinor": 1,
+   "bigint: restockingFee + shippingFee": 1,
+   "bigint: received - deductions": 1,
+   "bigint: sum + r.amountMinor": 1,
+   "bigint: netReceived - asked": 1,
+   "bigint: lineTotal - deductions": 1
+  },
+  "src/serverevents/port.ts": {
+   "to-number: Math.round(minor)": 1
+  },
+  "src/shop/domain.ts": {
+   "to-number: Number(BigInt(`0x${createHash(\"sha256\").update(`shop:${orgId}`).digest(\"hex\").slice(0, 12)}`))": 1
+  },
+  "src/subscriptions/customer-api.ts": {
+   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
+   "to-number: Number(a.legacyId - b.legacyId)": 2,
+   "bigint: a.legacyId - b.legacyId": 2
+  },
+  "src/subscriptions/plans.ts": {
+   "bigint: unitMinor - (unitMinor * plan.adjustmentValue + 50n) / 100n": 1,
+   "bigint: (unitMinor * plan.adjustmentValue + 50n) / 100n": 1,
+   "bigint: unitMinor * plan.adjustmentValue + 50n": 1,
+   "bigint: unitMinor * plan.adjustmentValue": 1,
+   "bigint: unitMinor - plan.adjustmentValue": 1,
+   "to-number: Number(p.adjustmentValue)": 1
+  },
+  "src/subscriptions/storefront.ts": {
+   "to-number: Number(plan.adjustmentValue)": 1
+  },
+  "src/subscriptions/webhooks.ts": {
+   "bigint: sum + BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
+   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
+   "bigint: subtotal + shipping + tax": 1,
+   "bigint: subtotal + shipping": 1
+  },
+  "src/ucp/cart.ts": {
+   "bigint: priced.subtotalMinor - priced.totalMinor": 1,
+   "to-number: Number(priced.unitMinor)": 1,
+   "to-number: Number(priced.subtotalMinor)": 1,
+   "to-number: Number(discount)": 1,
+   "to-number: Number(priced.totalMinor)": 1,
+   "bigint: sum + (l.subtotalMinor - l.totalMinor)": 1,
+   "bigint: l.subtotalMinor - l.totalMinor": 1,
+   "to-number: Number(pricing.subtotalMinor)": 1,
+   "to-number: Number(itemsDiscount)": 1,
+   "to-number: Number(pricing.totalMinor)": 1
+  },
+  "src/ucp/catalog.ts": {
+   "to-number: Number(minor)": 1,
+   "scale: 10 ** fractionDigits(currency)": 1
+  },
+  "src/ucp/checkout.ts": {
+   "to-number: Number(subtotalMinor)": 1,
+   "to-number: Number(itemsDiscountMinor)": 1,
+   "to-number: Number(orderDiscountMinor)": 1,
+   "to-number: Number(shipping.amountMinor)": 1,
+   "to-number: Number(taxMinor)": 1,
+   "to-number: Number(totalMinor)": 1,
+   "bigint: priced.subtotalMinor - priced.totalMinor": 1,
+   "to-number: Number(priced.unitMinor)": 1,
+   "to-number: Number(priced.subtotalMinor)": 1,
+   "to-number: Number(discount)": 1,
+   "to-number: Number(priced.totalMinor)": 1,
+   "to-number: Number(o.amountMinor)": 1,
+   "to-number: Number(a.amountMinor + a.shippingAmountMinor)": 1,
+   "bigint: a.amountMinor + a.shippingAmountMinor": 1,
+   "bigint: l.unitPriceMinor * BigInt(l.quantity)": 2,
+   "bigint: gross - l.discountMinor": 2,
+   "to-number: Number(l.unitPriceMinor)": 2,
+   "to-number: Number(gross)": 2,
+   "to-number: Number(l.discountMinor)": 2,
+   "to-number: Number(total)": 2,
+   "bigint: sum + l.discountMinor": 2,
+   "bigint: order.discountMinor - itemsDiscount": 2,
+   "to-number: Number(d.amountMinor)": 1,
+   "to-number: Number(r.amountMinor)": 1
+  },
+  "src/ucp/order.ts": {
+   "to-number: Number(minor)": 1,
+   "bigint: (n * BigInt(now)) / BigInt(l.quantity)": 1,
+   "bigint: n * BigInt(now)": 1,
+   "bigint: l.unitPriceMinor * BigInt(now)": 1,
+   "negate: -discount": 1,
+   "bigint: before - discount + keep(l.taxMinor)": 1,
+   "bigint: before - discount": 1,
+   "negate: -(r.amountMinor)": 1,
+   "negate: -order.discountMinor": 1,
+   "bigint: order.totalMinor + BigInt(diff)": 1
+  }
+ }
+}

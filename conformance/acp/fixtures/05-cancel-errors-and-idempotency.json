@@ -1,0 +1,63 @@
+{
+  "name": "ACP cancel, 405 on terminal session, idempotency conflict 422, and header validation",
+  "source": "https://github.com/agentic-commerce-protocol/agentic-commerce-protocol/blob/main/spec/2026-04-17/openapi/openapi.agentic_checkout.yaml",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/acp/checkout_sessions",
+      "noApiVersion": true,
+      "body": { "line_items": [{ "id": "{{variant}}", "quantity": 1 }] },
+      "expectStatus": 400,
+      "expect": { "type": "invalid_request", "code": "missing_api_version", "supported_versions": ["2026-01-16", "2026-01-30", "2026-04-17"] }
+    },
+    {
+      "method": "POST",
+      "path": "/api/acp/checkout_sessions",
+      "noIdempotencyKey": true,
+      "body": { "line_items": [{ "id": "{{variant}}", "quantity": 1 }] },
+      "expectStatus": 400,
+      "expect": { "type": "invalid_request", "code": "idempotency_key_required" }
+    },
+    {
+      "method": "POST",
+      "path": "/api/acp/checkout_sessions",
+      "idempotencyKey": "acp-cancel-create-{{runId}}",
+      "body": { "line_items": [{ "id": "{{variant}}", "quantity": 1 }] },
+      "expectStatus": 201,
+      "save": { "session": "id" },
+      "expect": { "id": "<string>", "status": "not_ready_for_payment" }
+    },
+    {
+      "method": "POST",
+      "path": "/api/acp/checkout_sessions",
+      "idempotencyKey": "acp-cancel-create-{{runId}}",
+      "body": { "line_items": [{ "id": "{{variant}}", "quantity": 2 }] },
+      "expectStatus": 422,
+      "expect": { "type": "invalid_request", "code": "idempotency_conflict" }
+    },
+    {
+      "method": "POST",
+      "path": "/api/acp/checkout_sessions/{{session}}/cancel",
+      "idempotencyKey": "acp-cancel-op-{{session}}",
+      "body": { "intent_trace": { "reason_code": "buyer_changed_mind" } },
+      "expectStatus": 200,
+      "expect": { "id": "{{session}}", "status": "canceled" }
+    },
+    {
+      "method": "POST",
+      "path": "/api/acp/checkout_sessions/{{session}}/cancel",
+      "idempotencyKey": "acp-cancel-op-{{session}}",
+      "body": { "intent_trace": { "reason_code": "buyer_changed_mind" } },
+      "expectStatus": 200,
+      "expectHeaders": { "idempotent-replayed": "true" },
+      "expect": { "id": "{{session}}", "status": "canceled" }
+    },
+    {
+      "method": "POST",
+      "path": "/api/acp/checkout_sessions/{{session}}/cancel",
+      "body": {},
+      "expectStatus": 405,
+      "expect": { "type": "invalid_request", "code": "session_not_cancelable" }
+    }
+  ]
+}

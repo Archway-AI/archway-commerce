@@ -1,0 +1,7 @@
+{
+  "financial_status": "paid",
+  "total_price": "25.00",
+  "line_items": [
+    { "quantity": 2, "title": "Tee", "price": "10.00" }
+  ]
+}

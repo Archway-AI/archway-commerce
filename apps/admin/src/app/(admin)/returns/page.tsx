@@ -1,0 +1,73 @@
+import type { Metadata } from "next";
+import { RotateCcw } from "lucide-react";
+import { PlainBadge } from "../../../components/badges.tsx";
+import { relativeDate } from "../../../lib/relative.ts";
+import { Page } from "../../../components/page.tsx";
+import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
+import type { ReturnSummary } from "../../../lib/engine-types.ts";
+import { pageHrefs } from "../../../lib/index-query.ts";
+import { RowLink, flat } from "../../../lib/list-page.tsx";
+import { formatNetBalance, returnStatusWord } from "../../../lib/returns.ts";
+import { requireServerSession } from "../../../lib/principal.ts";
+import { getShopTimezone } from "../../../lib/shop-timezone.ts";
+import { loadList, pagingQuery } from "../../../lib/reads.ts";
+import { savedViewsFor } from "../../../lib/views.ts";
+
+export const metadata: Metadata = { title: "Returns" };
+export const dynamic = "force-dynamic";
+
+const STATUSES = ["requested", "open", "declined", "closed"] as const;
+
+export default async function ReturnsPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+  const session = await requireServerSession();
+  const timeZone = await getShopTimezone(session);
+  const params = flat(await searchParams);
+  const [loaded, views] = await Promise.all([
+    loadList<"returns", ReturnSummary>(session, "/returns", "returns", pagingQuery(params, { status: params.status ?? "" })),
+    savedViewsFor(session, "returns"),
+  ]);
+  const rows: IndexRow[] = loaded.items.map((r) => ({
+    id: r.id,
+    label: r.name ?? "return",
+    cells: {
+      return: <RowLink href={`/returns/${r.id}`}>{r.name ?? "Return"}</RowLink>,
+      order: r.order ? <RowLink href={`/orders/${r.order.number}`} strong={false}>#{r.order.number}</RowLink> : "",
+      type: <PlainBadge label={r.isExchange ? "Exchange" : "Return"} tone={r.isExchange ? "info" : "neutral"} />,
+      status: <PlainBadge label={returnStatusWord(r.status)} tone={r.status === "DECLINED" ? "critical" : r.status === "REQUESTED" ? "warning" : "neutral"} />,
+      requested: relativeDate(r.requestedAt, new Date(), timeZone),
+      items: r.totalQuantity ?? "",
+      balance: formatNetBalance(r),
+    },
+  }));
+  const { prevHref, nextHref } = pageHrefs("/returns", params, loaded.nextCursor);
+
+  return (
+    <Page title="Returns" icon={RotateCcw} secondary={[{ label: "Return rules", action: "cm.return_policy.set", href: "/settings/return-policy" }]}>
+      <IndexTable
+        resource="returns"
+        staffId={session.principal.id}
+        columns={[
+          { key: "return", label: "Return" },
+          { key: "order", label: "Order" },
+          { key: "type", label: "Type" },
+          { key: "status", label: "Status" },
+          { key: "requested", label: "Requested" },
+          { key: "items", label: "Items" },
+          { key: "balance", label: "Balance", align: "right" },
+        ]}
+        rows={rows}
+        filters={[{ key: "status", label: "Status", type: "select", options: STATUSES.map((s) => ({ value: s, label: s[0]!.toUpperCase() + s.slice(1) })) }]}
+        params={params}
+        views={views}
+        bulkActions={[
+          { label: "Approve returns", action: "cm.return.approve", method: "POST", path: "/returns/{id}/approve" },
+          { label: "Decline returns", action: "cm.return.decline", method: "POST", path: "/returns/{id}/decline", body: { declineReason: "OTHER" }, tone: "danger", confirm: "Decline {n} return(s)?" },
+        ]}
+        prevHref={prevHref}
+        nextHref={nextHref}
+        empty={{ icon: "returns", text: "Return requests from customers will show here. Start a return from an order." }}
+        error={loaded.error}
+      />
+    </Page>
+  );
+}

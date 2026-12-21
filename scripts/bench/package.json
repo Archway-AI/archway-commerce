@@ -1,0 +1,11 @@
+{
+  "name": "@archway-ai/commerce-bench",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Benchmark and page-quality tools for the commerce API (L15). Not part of the product build.",
+  "dependencies": {
+    "chrome-launcher": "1.2.3",
+    "lighthouse": "13.7.0"
+  }
+}

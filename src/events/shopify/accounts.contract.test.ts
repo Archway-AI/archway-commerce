@@ -1,0 +1,429 @@
+// What a Shopify app receives for the accounts family: customers, the shop, apps and the compliance topics. Each test makes the real write against a
+// mock shop, collects what a delivery run sends and compares the body with the topic's synthetic sample (assertMatchesSample), then
+// checks real values: the ids are the numbers the database holds, the names and addresses are the ones that were written.
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { mockShop } from "../../content/test-support.ts";
+import type { MockShop } from "../../content/test-support.ts";
+import { FakeStripe } from "../../checkout/test-support.ts";
+import { customerApp, newClient, signIn } from "../../customer/test-support.ts";
+import { shopDomainOf, shopIdOf } from "../../shop/domain.ts";
+import { eq } from "drizzle-orm";
+import { deliver as deliverStripe } from "../../checkout/test-support.ts";
+import { sellingPlans } from "../../db/schema.ts";
+import { GROUP_BODY, planCart, startCheckout, subscriptionEvent, subscriptionSessionEvent, world } from "../../subscriptions/test-support.ts";
+import type { World } from "../../subscriptions/test-support.ts";
+import { renderPayload } from "./render.ts";
+import { settleWebhookDeliveries } from "../webhooks.ts";
+import type { EventsConfig } from "../webhooks.ts";
+import { assertMatchesSample, SAMPLES, webhookProbe } from "./contract-support.ts";
+import type { Delivered } from "./contract-support.ts";
+
+type Json = any;
+const config: EventsConfig = { key: "test-webhook-key-not-a-secret", allowInsecure: false, shopDomain: "mock.example", inline: false };
+
+const CUSTOMER_EXTRA = { extra: { tags: "Shopify's customer payload carries tags; the sample leaves it out", email_marketing_consent: "same: the email consent decision", sms_marketing_consent: "same: Archway has no SMS channel, so null" } };
+
+describe("accounts webhooks carry Shopify's REST resources", () => {
+  let s: MockShop;
+  let probe: ReturnType<typeof webhookProbe>;
+  const byTopic = (all: Delivered[], topic: string) => {
+    const got = all.filter((d) => d.topic === topic);
+    assert.equal(got.length, 1, `expected one ${topic}, got ${got.length} of [${all.map((d) => d.topic).join(", ")}]`);
+    return got[0].body;
+  };
+  const customerRow = (email: string) => s.one<{ id: string; legacy_id: string; version: number }>("select id, legacy_id, version from base.cm__customers where org_id = $1 and email = $2", [s.orgId, email]);
+
+  before(async () => {
+    s = await mockShop("acct", { events: config });
+    probe = webhookProbe(s, config);
+    await probe.subscribe("customers/create", "customers/update", "customers/enable", "customers_email_marketing_consent/update", "shop/update", "customers/data_request", "customers/redact");
+  });
+  after(async () => { await settleWebhookDeliveries(); await s.dropAll(); });
+
+  const ADA = {
+    email: "ada@example.com", firstName: "Ada", lastName: "Lovelace", phone: "+16135550100", tags: ["vip", "early"], note: "Prefers email", taxExempt: true,
+    addresses: [
+      { address1: "1 Main St", city: "Ottawa", provinceCode: "ON", countryCode: "CA", zip: "K2P 2L8", firstName: "Ada", lastName: "Lovelace", phone: "+16135550101" },
+      { address1: "22 Second Ave", address2: "Suite 4", city: "Toronto", provinceCode: "ON", countryCode: "CA", zip: "M5V 1A1", company: "Analytical Engines" },
+    ],
+    emailMarketingConsent: { marketingState: "SUBSCRIBED" },
+  };
+
+  test("customers/create: the customer with both addresses, the default one, and the email consent topic", async () => {
+    await s.ok("POST", "/customers", ADA, 201);
+    const all = await probe.collect();
+    const body = byTopic(all, "customers/create");
+    assertMatchesSample("customers/create", body, CUSTOMER_EXTRA);
+    const row = await customerRow("ada@example.com");
+    assert.equal(body.id, Number(row.legacy_id));
+    assert.equal(Number.isSafeInteger(body.id), true);
+    assert.equal(body.admin_graphql_api_id, `gid://shopify/Customer/${row.legacy_id}`);
+    assert.deepEqual([body.email, body.first_name, body.last_name, body.phone, body.note, body.tax_exempt], ["ada@example.com", "Ada", "Lovelace", "+16135550100", "Prefers email", true]);
+    assert.equal(body.state, "disabled", "no sign-in yet");
+    assert.equal(body.verified_email, false);
+    assert.equal(body.currency, (await s.one<{ currency: string }>("select currency from base.cm__shops where org_id = $1", [s.orgId])).currency.trim());
+    assert.equal(body.addresses.length, 2);
+    const sampleKeys = Object.keys((SAMPLES["customers/create"] as Json).default_address).sort();
+    for (const a of body.addresses) {
+      assert.deepEqual(Object.keys(a).sort(), sampleKeys, "each address has the keys of Shopify's default_address");
+      assert.equal(a.customer_id, body.id);
+      assert.equal(typeof a.id, "number");
+      assert.equal(a.country_code, "CA");
+      assert.equal(a.country_name, "Canada");
+      assert.equal(a.province_code, "ON");
+    }
+    assert.deepEqual(body.addresses.map((a: Json) => [a.address1, a.city, a.zip, a.default]), [["1 Main St", "Ottawa", "K2P 2L8", true], ["22 Second Ave", "Toronto", "M5V 1A1", false]]);
+    assert.equal(body.addresses[1].address2, "Suite 4");
+    assert.equal(body.addresses[1].company, "Analytical Engines");
+    assert.equal(body.addresses[0].name, "Ada Lovelace");
+    assert.deepEqual(body.default_address, body.addresses[0]);
+    const ids = (await s.t_pool_rows("select legacy_id from base.cm__customer_addresses where org_id = $1 order by created_at, legacy_id", [s.orgId])).map((r) => Number(r.legacy_id));
+    assert.deepEqual(body.addresses.map((a: Json) => a.id), ids);
+
+    // The consent decision rides under Shopify's customers_email_marketing_consent/update.
+    const consent = byTopic(all, "customers_email_marketing_consent/update");
+    assertMatchesSample("customers_email_marketing_consent/update", consent);
+    assert.equal(consent.customer_id, body.id);
+    assert.equal(consent.email_address, "ada@example.com");
+    assert.equal(consent.email_marketing_consent.state, "subscribed");
+    const at = await s.one<{ at: Date }>("select marketing_consent_at at from base.cm__customers where org_id = $1 and email = $2", [s.orgId, "ada@example.com"]);
+    assert.equal(consent.email_marketing_consent.consent_updated_at, at.at.toISOString());
+  });
+
+  test("customers/update: the changed profile with its addresses", async () => {
+    const row = await customerRow("ada@example.com");
+    await s.ok("PATCH", `/customers/${row.id}`, { expectedVersion: row.version, firstName: "Augusta", lastName: "King", note: null, tags: ["vip"], phone: null });
+    const body = byTopic(await probe.collect(), "customers/update");
+    assertMatchesSample("customers/update", body, CUSTOMER_EXTRA);
+    assert.equal(body.id, Number(row.legacy_id));
+    assert.deepEqual([body.first_name, body.last_name, body.note, body.phone], ["Augusta", "King", null, null]);
+    assert.equal(body.addresses.length, 2);
+    assert.equal(body.default_address.address1, "1 Main St");
+  });
+
+  test("customers/enable: a guest with an order signs in; the account is enabled and verified", async () => {
+    await s.ok("POST", "/orders/import", {
+      sourceIdentifier: "acct-order-1", email: "grace@example.com", currency: (await s.one<{ currency: string }>("select currency from base.cm__shops where org_id = $1", [s.orgId])).currency.trim(),
+      processedAt: "2026-11-01T10:00:00Z", financialStatus: "PAID", lineItems: [{ title: "Tee", quantity: 1, priceMinor: 2400 }], totalMinor: 2400,
+    }, 201);
+    await probe.collect(); // the import's own customers/create
+    const stripe = new FakeStripe();
+    const c = customerApp(s.db, stripe);
+    const client = await newClient(s.db, s.orgId);
+    await signIn(c, client, "grace@example.com");
+    const body = byTopic(await probe.collect(), "customers/enable");
+    assertMatchesSample("customers/enable", body, CUSTOMER_EXTRA);
+    const row = await customerRow("grace@example.com");
+    assert.equal(body.id, Number(row.legacy_id));
+    assert.equal(body.email, "grace@example.com");
+    assert.equal(body.state, "enabled");
+    assert.equal(body.verified_email, true);
+    assert.deepEqual(body.addresses, []);
+    assert.equal(body.default_address, null);
+  });
+
+  test("shop/update: the whole shop resource, with the shop's own id, domain and address", async () => {
+    await s.ok("PATCH", "/shop/details", {
+      contactEmail: "owner@mock.example", moneyFormat: "${{amount}}", address: { address1: "190 MacLaren Street", city: "Ottawa", provinceCode: "ON", countryCode: "CA", zip: "K2P 0L6", phone: "+16135550199" },
+    });
+    const body = byTopic(await probe.collect(), "shop/update");
+    assertMatchesSample("shop/update", body);
+    const shop = await s.one<{ name: string; currency: string; handle: string }>("select name, currency, handle from base.cm__shops where org_id = $1", [s.orgId]);
+    assert.equal(body.id, shopIdOf(s.orgId));
+    assert.equal(Number.isSafeInteger(body.id), true);
+    assert.equal(body.name, shop.name);
+    assert.equal(body.currency, shop.currency.trim());
+    assert.equal(body.myshopify_domain, await shopDomainOf(s.db, s.orgId));
+    assert.equal(body.customer_email, "owner@mock.example");
+    assert.deepEqual([body.address1, body.city, body.province_code, body.country_code, body.country_name, body.zip, body.phone], ["190 MacLaren Street", "Ottawa", "ON", "CA", "Canada", "K2P 0L6", "+16135550199"]);
+    assert.equal(body.money_with_currency_format, `\${{amount}} ${shop.currency.trim()}`);
+    assert.deepEqual(body.enabled_presentment_currencies, [shop.currency.trim()]);
+    assert.equal(body.has_discounts, (await s.one<{ n: number }>("select count(*)::int n from base.cm__discount_codes where org_id = $1", [s.orgId])).n > 0);
+    assert.equal(typeof body.created_at, "string");
+  });
+
+  test("shopIdOf is stable and 48 bits", () => {
+    assert.equal(shopIdOf(s.orgId), shopIdOf(s.orgId));
+    assert.notEqual(shopIdOf(s.orgId), shopIdOf("00000000-0000-4000-8000-000000000000"));
+    assert.ok(shopIdOf(s.orgId) > 0 && shopIdOf(s.orgId) < 2 ** 48);
+  });
+
+  test("customers/data_request: Shopify's body with the customer, their order ids and a numeric request id", async () => {
+    const row = await customerRow("grace@example.com");
+    const order = await s.one<{ legacy_id: string }>("select legacy_id from base.cm__orders where org_id = $1 and email = $2", [s.orgId, "grace@example.com"]);
+    await s.ok("POST", `/customers/${row.id}/privacy/data-request`, { by: "dpo@mock.example", reason: "customer asked" });
+    const body = byTopic(await probe.collect(), "customers/data_request");
+    assertMatchesSample("customers/data_request", body);
+    assert.equal(body.shop_id, shopIdOf(s.orgId));
+    assert.equal(body.shop_domain, await shopDomainOf(s.db, s.orgId));
+    assert.deepEqual(body.customer, { id: Number(row.legacy_id), admin_graphql_api_id: `gid://shopify/Customer/${row.legacy_id}`, email: "grace@example.com", phone: null });
+    assert.deepEqual(body.orders_requested, [Number(order.legacy_id)]);
+    assert.equal(Number.isSafeInteger(body.data_request.id), true);
+    const request = await s.one<{ id: string }>("select id from base.cm__privacy_requests where org_id = $1 and kind = 'data_request' order by requested_at desc limit 1", [s.orgId]);
+    assert.ok(request, "the request is on record");
+  });
+
+  test("customers/redact: Shopify's body; the erased person's email and phone are not sent", async () => {
+    const row = await customerRow("grace@example.com");
+    const order = await s.one<{ legacy_id: string }>("select legacy_id from base.cm__orders where org_id = $1 and customer_id = $2", [s.orgId, row.id]);
+    await s.ok("POST", `/customers/${row.id}/privacy/redact`, { by: "dpo@mock.example", reason: "customer asked", force: true });
+    const body = byTopic(await probe.collect(), "customers/redact");
+    assertMatchesSample("customers/redact", body);
+    assert.equal(body.shop_id, shopIdOf(s.orgId));
+    assert.equal(body.customer.id, Number(row.legacy_id));
+    assert.equal(body.customer.admin_graphql_api_id, `gid://shopify/Customer/${row.legacy_id}`);
+    assert.deepEqual([body.customer.email, body.customer.phone], [null, null], "the row was erased before the body was made");
+    assert.deepEqual(body.orders_to_redact, [Number(order.legacy_id)]);
+    assert.equal("redact_request" in body, false);
+  });
+});
+
+describe("accounts webhooks of an app", () => {
+  let s: MockShop;
+  let probe: ReturnType<typeof webhookProbe>;
+  before(async () => { s = await mockShop("acctapp", { events: config }); probe = webhookProbe(s, config); });
+  after(async () => { await settleWebhookDeliveries(); await s.dropAll(); });
+
+  /** What an app's own subscription is: a row for its installation (the executor behind the GraphQL mutation writes the same). */
+  const appSubscribe = (installationId: string, topic: string) => s.t_pool_rows_raw(
+    "insert into base.cm__webhook_subscriptions (org_id, id, legacy_id, topic, callback_url, installation_id) values ($1, gen_random_uuid(), (select coalesce(max(legacy_id), 0) + 1 from base.cm__webhook_subscriptions where org_id = $1), $2, $3, $4)",
+    [s.orgId, topic, `https://app.example.com/${topic.replace("/", "-")}`, installationId]);
+
+  test("app/scopes_update and app/uninstalled reach only the app, as the installation and as the shop", async () => {
+    const made = await s.ok("POST", "/apps", { title: "Grower", kind: "custom", scopes: ["read_products"] }, 201);
+    const installed = await s.ok("POST", `/apps/${made.app.id}/install`, {});
+    const installationId = installed.app.installation.id as string;
+    await appSubscribe(installationId, "app/scopes_update");
+    await appSubscribe(installationId, "app/uninstalled");
+
+    await s.ok("POST", `/apps/${made.app.id}/install`, { scopes: ["read_products", "write_products"] });
+    const scopes = (await probe.collect()).filter((d) => d.topic === "app/scopes_update");
+    assert.equal(scopes.length, 1);
+    assertMatchesSample("app/scopes_update", scopes[0].body);
+    const installation = await s.one<{ legacy_id: string }>("select legacy_id from base.cm__app_installations where org_id = $1 and id = $2", [s.orgId, installationId]);
+    assert.equal(scopes[0].body.id, Number(installation.legacy_id));
+    assert.equal(scopes[0].body.admin_graphql_api_id, `gid://shopify/AppInstallation/${installation.legacy_id}`);
+    assert.equal(scopes[0].body.shop_id, `gid://shopify/Shop/${shopIdOf(s.orgId)}`);
+    assert.deepEqual(scopes[0].body.previous, ["read_products"]);
+    assert.deepEqual(scopes[0].body.current, ["read_products", "write_products"]);
+
+    await s.ok("POST", `/apps/${made.app.id}/uninstall`, {});
+    const gone = (await probe.collect()).filter((d) => d.topic === "app/uninstalled");
+    assert.equal(gone.length, 1);
+    assertMatchesSample("app/uninstalled", gone[0].body);
+    const shop = await s.one<{ name: string }>("select name from base.cm__shops where org_id = $1", [s.orgId]);
+    const domain = await shopDomainOf(s.db, s.orgId);
+    assert.equal(gone[0].body.id, shopIdOf(s.orgId));
+    assert.equal(gone[0].body.name, shop.name);
+    assert.equal(gone[0].body.myshopify_domain, domain);
+    assert.equal(gone[0].headers["x-shopify-shop-domain"], domain);
+  });
+});
+
+describe("shop/redact", () => {
+  let s: MockShop;
+  before(async () => { s = await mockShop("acctredact", { events: config }); });
+  after(async () => { await s.dropAll(); });
+
+  // Nothing queues shop/redact yet (the lead adds the emitter), so the renderer is called with the payload the emitter will queue: the shop's.
+  test("the body is Shopify's: the shop's id and domain", async () => {
+    const domain = await shopDomainOf(s.db, s.orgId);
+    const body = await renderPayload({ db: s.db, orgId: s.orgId, topic: "shop/redact", shopDomain: domain, metafieldNamespaces: [], at: new Date() }, { id: 0, name: "Mock" }) as Json;
+    assertMatchesSample("shop/redact", JSON.parse(JSON.stringify(body)));
+    assert.deepEqual(body, { shop_id: shopIdOf(s.orgId), shop_domain: domain });
+  });
+});
+
+describe("discounts, returns and selling plan groups", () => {
+  let s: MockShop;
+  let probe: ReturnType<typeof webhookProbe>;
+  let currency: string;
+  before(async () => {
+    s = await mockShop("acctmisc", { events: config });
+    probe = webhookProbe(s, config);
+    currency = (await s.one<{ currency: string }>("select currency from base.cm__shops where org_id = $1", [s.orgId])).currency.trim();
+    await probe.subscribe("discounts/create", "discounts/update", "discounts/delete", "returns/request", "returns/approve", "returns/decline", "returns/close",
+      "selling_plan_groups/create", "selling_plan_groups/update", "selling_plan_groups/delete");
+  });
+  after(async () => { await settleWebhookDeliveries(); await s.dropAll(); });
+  const one = async (topic: string) => {
+    const got = (await probe.collect()).filter((d) => d.topic === topic);
+    assert.equal(got.length, 1, `one ${topic}`);
+    return got[0].body;
+  };
+
+  test("discounts/create, update and delete: Shopify's discount node, then its deletion", async () => {
+    await s.ok("POST", "/discounts", { kind: "percentage", code: "SPRING10", title: "Spring", percentOff: 10 }, 201);
+    const row = await s.one<{ id: string; version: number }>("select id, version from base.cm__discount_codes where org_id = $1 and code = 'SPRING10'", [s.orgId]);
+    const created = await one("discounts/create");
+    assertMatchesSample("discounts/create", created);
+    assert.match(created.admin_graphql_api_id, /^gid:\/\/shopify\/DiscountCodeNode\/\d+$/);
+    assert.equal(created.title, "Spring");
+    assert.equal(created.status, "ACTIVE");
+
+    await s.ok("PATCH", `/discounts/${row.id}`, { expectedVersion: row.version, title: "Spring sale", percentOff: 15 });
+    const updated = await one("discounts/update");
+    assertMatchesSample("discounts/update", updated);
+    assert.equal(updated.title, "Spring sale");
+    assert.equal(updated.admin_graphql_api_id, created.admin_graphql_api_id, "the same discount has the same id");
+    assert.equal(Number(updated.admin_graphql_api_id.split("/").pop()) < 2 ** 53, true);
+
+    await s.ok("PATCH", `/discounts/${row.id}`, { expectedVersion: row.version + 1, active: false });
+    assert.equal((await one("discounts/update")).status, "EXPIRED", "an inactive discount is not active");
+
+    await s.ok("DELETE", `/discounts/${row.id}`, { expectedVersion: row.version + 2 });
+    const deleted = await one("discounts/delete");
+    assertMatchesSample("discounts/delete", deleted);
+    assert.equal(deleted.admin_graphql_api_id, created.admin_graphql_api_id);
+    assert.equal(Number.isNaN(Date.parse(deleted.deleted_at)), false);
+  });
+
+  test("an automatic discount is a DiscountAutomaticNode", async () => {
+    await s.ok("POST", "/discounts", { kind: "free_shipping", method: "automatic", title: "Free shipping over 50" }, 201);
+    const body = await one("discounts/create");
+    assertMatchesSample("discounts/create", body);
+    assert.match(body.admin_graphql_api_id, /^gid:\/\/shopify\/DiscountAutomaticNode\/\d+$/);
+    assert.equal(body.title, "Free shipping over 50");
+  });
+
+  test("returns/request, approve, close and decline: Shopify's return, with its lines", async () => {
+    await s.ok("POST", "/orders/import", {
+      sourceIdentifier: "acct-return-order", email: "ret@example.com", currency,
+      // Recent: RET2's return policy refuses a return after its window (30 days by default).
+      processedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(), financialStatus: "PAID",
+      lineItems: [{ title: "Tee", quantity: 2, priceMinor: 2400 }, { title: "Mug", quantity: 1, priceMinor: 1500 }], totalMinor: 6300,
+    }, 201);
+    await probe.collect();
+    const order = await s.one<{ id: string; legacy_id: string; number: number }>("select id, legacy_id, number from base.cm__orders where org_id = $1 and email = 'ret@example.com'", [s.orgId]);
+    // Imported Shopify orders are read-only (no returns, refunds or edits). The import is only a quick way to get an order with two lines
+    // here, so the fixture makes it Archway's own order, which a customer may return.
+    await s.t_pool_rows("update base.cm__orders set source = null, source_id = null where org_id = $1 and id = $2", [s.orgId, order.id]);
+    const lines = await s.t_pool_rows("select id, product_title from base.cm__order_lines where org_id = $1 and order_id = $2 order by product_title desc", [s.orgId, order.id]);
+    const [tee, mug] = lines;
+
+    await s.ok("POST", `/orders/${order.number}/returns`, { returnLineItems: [{ lineItemId: tee.id, quantity: 2, returnReason: "size_too_large", customerNote: "too big" }] }, 201);
+    const requested = await one("returns/request");
+    const ret = await s.one<{ id: string; legacy_id: string; number: number }>("select id, legacy_id, number from base.cm__returns where org_id = $1 order by created_at limit 1", [s.orgId]);
+    assertMatchesSample("returns/request", requested);
+    assert.equal(requested.id, Number(ret.legacy_id));
+    assert.equal(requested.admin_graphql_api_id, `gid://shopify/Return/${ret.legacy_id}`);
+    assert.equal(requested.status, "requested");
+    assert.deepEqual(requested.order, { id: Number(order.legacy_id), admin_graphql_api_id: `gid://shopify/Order/${order.legacy_id}` });
+    assert.equal(requested.total_return_line_items, 2);
+    assert.equal(requested.return_line_items.length, 1);
+    assert.deepEqual([requested.return_line_items[0].quantity, requested.return_line_items[0].return_reason, requested.return_line_items[0].customer_note], [2, "size_too_large", "too big"]);
+    assert.equal(typeof requested.requested_at, "string");
+
+    await s.ok("POST", `/returns/${ret.id}/approve`, {});
+    const approved = await one("returns/approve");
+    assertMatchesSample("returns/approve", approved, { emptyOk: {
+      "return_shipping_fees[]": "Archway has no return shipping fees: a return is free for the customer, so the list is empty.",
+      "exchange_line_items[]": "Archway has no exchanges: a return is a return, so the list is empty.",
+    } });
+    assert.equal(approved.status, "open");
+    assert.deepEqual([approved.return_shipping_fees, approved.exchange_line_items, approved.total_exchange_line_items], [[], [], 0]);
+
+    await s.ok("POST", `/returns/${ret.id}/close`, {});
+    const closed = await one("returns/close");
+    assertMatchesSample("returns/close", closed);
+    assert.deepEqual(closed, { id: Number(ret.legacy_id), admin_graphql_api_id: `gid://shopify/Return/${ret.legacy_id}`, order_id: Number(order.legacy_id), status: "closed" });
+
+    await s.ok("POST", `/orders/${order.number}/returns`, { returnLineItems: [{ lineItemId: mug.id, quantity: 1, returnReason: "unwanted" }] }, 201);
+    await probe.collect();
+    const second = await s.one<{ id: string; legacy_id: string }>("select id, legacy_id from base.cm__returns where org_id = $1 order by created_at desc limit 1", [s.orgId]);
+    await s.ok("POST", `/returns/${second.id}/decline`, { declineReason: "RETURN_PERIOD_ENDED", declineNote: "Past 30 days" });
+    const declined = await one("returns/decline");
+    assertMatchesSample("returns/decline", declined);
+    assert.equal(declined.id, Number(second.legacy_id));
+    assert.equal(declined.status, "declined");
+    assert.deepEqual(declined.decline, { reason: "return_period_ended", note: "Past 30 days" });
+  });
+
+  test("selling_plan_groups/create, update and delete: Shopify's group with its plans, products and policies", async () => {
+    const product = await s.one<{ id: string; legacy_id: string; title: string }>("select id, legacy_id, title from base.cm__products where org_id = $1 order by legacy_id limit 1", [s.orgId]);
+    await s.ok("POST", "/selling-plan-groups", {
+      name: "Subscribe and save", options: ["Delivery every"], productIds: [product.id],
+      plans: [
+        { name: "Every week", options: ["1 week"], billing: { interval: "WEEK", intervalCount: 1 }, adjustment: { type: "percentage", value: 10 } },
+        { name: "Every month", options: ["1 month"], billing: { interval: "MONTH", intervalCount: 1 }, adjustment: { type: "fixed_amount", value: 500 } },
+      ],
+    }, 201);
+    const row = await s.one<{ id: string; legacy_id: string; version: number }>("select id, legacy_id, version from base.cm__selling_plan_groups where org_id = $1", [s.orgId]);
+    const created = await one("selling_plan_groups/create");
+    assertMatchesSample("selling_plan_groups/create", created);
+    assert.equal(created.id, Number(row.legacy_id));
+    assert.equal(created.admin_graphql_api_id, `gid://shopify/SellingPlanGroup/${row.legacy_id}`);
+    assert.deepEqual([created.name, created.options], ["Subscribe and save", ["Delivery every"]]);
+    assert.deepEqual(created.selling_plans.map((p: Json) => [p.name, p.options, p.billing_policy.interval, p.billing_policy.interval_count, p.delivery_policy.interval]), [
+      ["Every week", ["1 week"], "week", 1, "week"], ["Every month", ["1 month"], "month", 1, "month"],
+    ]);
+    assert.deepEqual(created.selling_plans.map((p: Json) => p.pricing_policies.map((x: Json) => [x.adjustment_type, x.adjustment_value])), [[["percentage", 10]], [["fixed_amount", "5.0"]]]);
+    assert.deepEqual(created.products.map((p: Json) => [p.id, p.title]), [[Number(product.legacy_id), product.title]]);
+
+    await s.ok("PATCH", `/selling-plan-groups/${row.id}`, { expectedVersion: row.version, name: "Subscribe and save more" });
+    const updated = await one("selling_plan_groups/update");
+    assertMatchesSample("selling_plan_groups/update", updated);
+    assert.equal(updated.name, "Subscribe and save more");
+    assert.equal(updated.selling_plans.length, 2);
+
+    await s.ok("DELETE", `/selling-plan-groups/${row.id}`, { expectedVersion: row.version + 1 });
+    const deleted = await one("selling_plan_groups/delete");
+    assertMatchesSample("selling_plan_groups/delete", deleted);
+    assert.deepEqual(deleted, { admin_graphql_api_id: `gid://shopify/SellingPlanGroup/${row.legacy_id}`, id: Number(row.legacy_id) });
+  });
+});
+
+describe("subscription contracts", () => {
+  let w: World;
+  let probe: ReturnType<typeof webhookProbe>;
+  before(async () => {
+    w = await world("acctsub");
+    // The shop-wide subscriptions an operator would make; written as rows because this app is made without the events route's key.
+    for (const topic of ["subscription_contracts/create", "subscription_contracts/update", "subscription_contracts/cancel"]) {
+      await w.t.pool.query(
+        "insert into base.cm__webhook_subscriptions (org_id, id, legacy_id, topic, callback_url) values ($1, gen_random_uuid(), (select coalesce(max(legacy_id), 0) + 1 from base.cm__webhook_subscriptions where org_id = $1), $2, $3)",
+        [w.shop.orgId, topic, `https://probe.example.com/${topic.replace("/", "-")}`]);
+    }
+    probe = webhookProbe({ db: w.t.db } as never, config);
+  });
+  after(async () => { await w.t.drop(); });
+
+  test("create, update and cancel: Shopify's contract, with the customer and the origin order as numbers and gids", async () => {
+    assert.equal((await w.admin("/selling-plan-groups", GROUP_BODY(w.product.id))).status, 201);
+    const [plan] = await w.t.db.select().from(sellingPlans).where(eq(sellingPlans.name, "Every week"));
+    const cart = await planCart(w.shop, [{ variant: w.shop.B, quantity: 1, plan: `gid://shopify/SellingPlan/${plan.legacyId}` }], "sub-contract@example.com");
+    const started = await startCheckout(w, cart);
+    assert.equal((await deliverStripe(w.app, w.shop.orgId, subscriptionSessionEvent(w, started, { email: "sub-contract@example.com" }))).status, 200);
+
+    const row = await w.t.pool.query("select c.legacy_id, c.version, cu.legacy_id customer, o.legacy_id origin from base.cm__subscription_contracts c join base.cm__customers cu on cu.org_id = c.org_id and cu.id = c.customer_id join base.cm__orders o on o.org_id = c.org_id and o.id = c.origin_order_id where c.org_id = $1", [w.shop.orgId]);
+    const contract = row.rows[0];
+    const made = (await probe.collect()).filter((d) => d.topic === "subscription_contracts/create");
+    assert.equal(made.length, 1);
+    const body = made[0].body;
+    assertMatchesSample("subscription_contracts/create", body);
+    assert.equal(body.id, Number(contract.legacy_id));
+    assert.equal(body.admin_graphql_api_id, `gid://shopify/SubscriptionContract/${contract.legacy_id}`);
+    assert.equal(body.customer_id, Number(contract.customer));
+    assert.equal(body.admin_graphql_api_customer_id, `gid://shopify/Customer/${contract.customer}`);
+    assert.equal(body.origin_order_id, Number(contract.origin));
+    assert.equal(body.admin_graphql_api_origin_order_id, `gid://shopify/Order/${contract.origin}`);
+    assert.equal(body.status, "active");
+    assert.deepEqual(body.billing_policy, { interval: "week", interval_count: 1, min_cycles: null, max_cycles: null });
+    assert.deepEqual(body.delivery_policy, { interval: "week", interval_count: 1 });
+    assert.equal(typeof body.revision_id, "string");
+
+    // Stripe says the subscription ended: the contract is cancelled, and both the update and the cancel topics go out.
+    assert.equal((await deliverStripe(w.app, w.shop.orgId, subscriptionEvent(w, "deleted", started.checkout.id, { status: "canceled" }))).status, 200);
+    const after = await probe.collect();
+    const cancelled = after.filter((d) => d.topic === "subscription_contracts/cancel");
+    const updated = after.filter((d) => d.topic === "subscription_contracts/update");
+    assert.equal(cancelled.length, 1);
+    assert.ok(updated.length >= 1);
+    assertMatchesSample("subscription_contracts/cancel", cancelled[0].body);
+    assertMatchesSample("subscription_contracts/update", updated[0].body);
+    assert.equal(cancelled[0].body.status, "cancelled");
+    assert.equal(cancelled[0].body.id, body.id);
+    assert.notEqual(cancelled[0].body.revision_id, body.revision_id, "the contract changed");
+  });
+});

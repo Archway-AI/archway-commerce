@@ -1,0 +1,5 @@
+Customer ID,First Name,Last Name,Email,Accepts Email Marketing,Default Address Company,Default Address Address1,Default Address Address2,Default Address City,Default Address Province Code,Default Address Country Code,Default Address Zip,Default Address Phone,Phone,Accepts SMS Marketing,Total Spent,Total Orders,Note,Tax Exempt,Tags
+9001,Ada,Lovelace,Ada@Example.com,yes,Analytical Engines,12 St James Sq,,London,,GB,SW1Y 4JH,,+442071234567,no,120.00,2,,no,vip
+9002,Grace,Hopper,grace@example.com,no,,1 Navy Way,,Arlington,VA,US,22202,,,no,0.00,0,,no,
+9003,Alan,Turing,alan@example.com,unsubscribed,,,,,,,,,,no,0.00,0,,no,
+9004,Katherine,Johnson,katherine@example.com,yes,,,,,,,,,,yes,0.00,0,prefers email,no,

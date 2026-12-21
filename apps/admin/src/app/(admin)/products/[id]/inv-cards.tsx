@@ -1,0 +1,183 @@
+"use client";
+
+import { SimpleSelect } from "../../../../components/ui/select.tsx";
+import { useRouter } from "next/navigation";
+import { useState } from "react";
+import { useRecordVersion } from "../../../../components/record-version.tsx";
+import { ContextualSaveBar } from "../../../../components/inv-ui/contextual-save-bar.tsx";
+import { NoticeBanner, noticeFrom, type Notice } from "../../../../components/inv-ui/notices.tsx";
+import { invWrite, type InvWriteResult } from "../../../../lib/inv/client.ts";
+import type { MetafieldDefinition, MetafieldRow, ProductView } from "../../../../lib/inv/catalog.ts";
+import {
+  hasMetafieldChanges,
+  metafieldChanges,
+  metafieldDrafts,
+  metafieldNameProblem,
+  variantDraft,
+  variantPatch,
+  type MetafieldDraft,
+  type VariantDraft,
+} from "../../../../lib/inv/product-cards.ts";
+import { DuplicateAction } from "./duplicate-action.tsx";
+import { InventorySettingsCard } from "./inventory-settings-card.tsx";
+import { MetafieldsCard } from "./metafields-card.tsx";
+import { TaxShippingCard } from "./tax-shipping-card.tsx";
+
+type Props = {
+  product: ProductView;
+  productMetafields: MetafieldRow[];
+  productDefs: MetafieldDefinition[];
+  variantMetafields: Record<string, MetafieldRow[]>;
+  variantDefs: MetafieldDefinition[];
+};
+
+type Drafts = {
+  giftCard: boolean;
+  variants: Record<string, VariantDraft>;
+  product: MetafieldDraft[];
+  variantMf: Record<string, MetafieldDraft[]>;
+};
+
+function draftsFrom(p: Props): Drafts {
+  return {
+    giftCard: p.product.isGiftCard,
+    variants: Object.fromEntries(p.product.variants.map((v) => [v.id, variantDraft(v)])),
+    product: metafieldDrafts(p.productMetafields, p.productDefs),
+    variantMf: Object.fromEntries(p.product.variants.map((v) => [v.id, metafieldDrafts(p.variantMetafields[v.id] ?? [], p.variantDefs)])),
+  };
+}
+
+export function InvCards(props: Props) {
+  const [base, setBase] = useState(props);
+  const { product, productMetafields, variantMetafields } = base;
+  const router = useRouter();
+  const [version, setVersion] = useRecordVersion(product.version);
+  const [drafts, setDrafts] = useState<Drafts>(() => draftsFrom(props));
+  const [variantId, setVariantId] = useState(product.variants[0]?.id ?? "");
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [reloadAfter, setReloadAfter] = useState<ProductView | null>(null);
+
+  const patch = (key: keyof Drafts, value: Drafts[keyof Drafts]) => setDrafts((d) => ({ ...d, [key]: value }));
+  const changeVariant = (id: string, change: Partial<VariantDraft>) =>
+    setDrafts((d) => ({ ...d, variants: { ...d.variants, [id]: { ...(d.variants[id] as VariantDraft), ...change } } }));
+
+  const variantPatches = product.variants.map((v) => ({ v, patch: variantPatch(v, drafts.variants[v.id] ?? variantDraft(v)) }));
+  const productChanges = metafieldChanges(productMetafields, drafts.product);
+  const variantChanges = product.variants.map((v) => ({ v, changes: metafieldChanges(variantMetafields[v.id] ?? [], drafts.variantMf[v.id] ?? []) }));
+  const dirty =
+    drafts.giftCard !== product.isGiftCard ||
+    variantPatches.some((x) => Object.keys(x.patch).length > 0) ||
+    hasMetafieldChanges(productChanges) ||
+    variantChanges.some((x) => hasMetafieldChanges(x.changes));
+
+  if (product !== props.product && (product.id !== props.product.id || !dirty || (reloadAfter && reloadAfter !== props.product))) {
+    setBase(props);
+    setDrafts(draftsFrom(props));
+    setReloadAfter(null);
+    if (notice?.kind === "conflict") setNotice(null);
+  }
+
+  function discard() {
+    setBase(props);
+    setReloadAfter(null);
+    setDrafts(draftsFrom(props));
+    setNotice(null);
+  }
+
+  async function save() {
+    const named = [...drafts.product, ...Object.values(drafts.variantMf).flat()].find((d) => d.isNew && metafieldNameProblem(d));
+    if (named) {
+      setNotice({ kind: "error", message: metafieldNameProblem(named) ?? "Check the metafield names." });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    const savedProduct = { ...product, variants: [...product.variants] };
+    let wrote = false;
+    let failed: InvWriteResult<unknown> | null = null;
+    async function step<T>(path: string, method: string, body: unknown) {
+      if (failed) return;
+      const res = await invWrite<T>(path, { method, body });
+      if (res.kind !== "ok") {
+        failed = res;
+        return;
+      }
+      wrote = true;
+      return res.data;
+    }
+    try {
+      if (drafts.giftCard !== product.isGiftCard) {
+        const result = await invWrite<{ version: number }>(`/products/${product.id}`, {
+          method: "PATCH",
+          body: { expectedVersion: version, isGiftCard: drafts.giftCard },
+        });
+        if (result.kind === "conflict") {
+          setNotice({ ...result, onReload: () => window.location.reload() });
+          return;
+        }
+        if (result.kind === "ok") {
+          savedProduct.isGiftCard = drafts.giftCard;
+          savedProduct.version = result.data.version;
+          setVersion(result.data.version);
+          wrote = true;
+        } else failed = result;
+      }
+      for (const [index, { v, patch: p }] of variantPatches.entries()) {
+        if (Object.keys(p).length === 0) continue;
+        const saved = await step<{ version: number }>(`/variants/${v.id}`, "PATCH", { expectedVersion: v.version, ...p });
+        if (saved) savedProduct.variants[index] = { ...v, ...p, version: saved.version };
+      }
+      const owners = [
+        { ownerType: "PRODUCT", ownerId: product.id, changes: productChanges },
+        ...variantChanges.map((x) => ({ ownerType: "PRODUCTVARIANT", ownerId: x.v.id, changes: x.changes })),
+      ];
+      for (const { ownerType, ownerId, changes } of owners) {
+        for (let i = 0; i < changes.set.length; i += 25) {
+          await step("/metafields", "PUT", { metafields: changes.set.slice(i, i + 25).map((m) => ({ ownerType, ownerId, ...m })) });
+        }
+        for (let i = 0; i < changes.remove.length; i += 25) {
+          await step("/metafields", "DELETE", { metafields: changes.remove.slice(i, i + 25).map((m) => ({ ownerType, ownerId, ...m })) });
+        }
+      }
+    } finally {
+      setBusy(false);
+    }
+    const problem = failed ? noticeFrom(failed) : null;
+    if (problem) setNotice(problem);
+    else setNotice({ kind: "ok", message: "Changes saved" });
+    if (!problem || problem.kind === "conflict") setReloadAfter(props.product);
+    else if (wrote) setBase({ ...base, product: savedProduct });
+    if (wrote) router.refresh();
+  }
+
+  const multi = product.variants.length > 1;
+  const selected = variantId && drafts.variantMf[variantId] ? variantId : (product.variants[0]?.id ?? "");
+
+  return (
+    <div className="mt-6 space-y-4" aria-label="More product settings">
+      {dirty && <ContextualSaveBar message="Unsaved changes" note="Applies to inventory settings, tax, shipping, gift card status and metafields." onDiscard={discard} onSave={() => void save()} busy={busy} />}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-base font-semibold text-fg">Inventory, tax and shipping</h2>
+        <DuplicateAction productId={product.id} title={product.title} />
+      </div>
+      <NoticeBanner notice={notice} />
+      <InventorySettingsCard variants={product.variants} drafts={drafts.variants} onChange={changeVariant} />
+      <TaxShippingCard variants={product.variants} drafts={drafts.variants} isGiftCard={drafts.giftCard} onGiftCard={(on) => patch("giftCard", on)} onChange={changeVariant} />
+      <MetafieldsCard title="Product metafields" empty="This product has no metafields yet." drafts={drafts.product} onChange={(next) => patch("product", next)} />
+      {product.variants.length > 0 && (
+        <MetafieldsCard
+          title="Variant metafields"
+          empty="This variant has no metafields yet."
+          drafts={drafts.variantMf[selected] ?? []}
+          onChange={(next) => setDrafts((d) => ({ ...d, variantMf: { ...d.variantMf, [selected]: next } }))}
+          headerExtra={
+            multi ? (
+              <SimpleSelect ariaLabel="Variant" value={selected} onValueChange={setVariantId} options={product.variants.map((v) => ({ value: v.id, label: v.title }))} className="!w-auto min-w-[10rem]" />
+            ) : null
+          }
+        />
+      )}
+    </div>
+  );
+}

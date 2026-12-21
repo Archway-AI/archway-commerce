@@ -1,0 +1,26 @@
+{
+  "name": "@archway-ai/mcp",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Archway Commerce's MCP server for agents: its tools are generated from the engine's operator manifest at start-up",
+  "engines": { "node": ">=26" },
+  "bin": { "archway-commerce-mcp": "./src/cli.ts" },
+  "scripts": {
+    "start": "node src/cli.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "node scripts/lint.ts",
+    "test": "node --test \"src/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ajv": "^8",
+    "zod": "^4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/pg": "8.23.1",
+    "typescript": "^7.0.2"
+  }
+}

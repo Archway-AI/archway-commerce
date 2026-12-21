@@ -1,0 +1,116 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { dangerButton, inputClass, NoticeBanner, Pill, primaryButton, secondaryButton, SectionCard } from "../../../../components/settings-screen.tsx";
+import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
+import type { SettingsRetry } from "../../../../lib/settings-write.ts";
+import { checkoutConditions, conditions, routingRequest, type RoutingSettings } from "./routing.ts";
+
+function RuleFields({ targets }: Pick<RoutingSettings, "targets">) {
+  return (
+    <div className="grid gap-3 text-xs sm:grid-cols-2">
+      <label>Rule name<input className={inputClass} name="name" required maxLength={255} pattern=".*\S.*" /></label>
+      <label>Priority (1–1000)<input className={inputClass} name="priority" required type="number" min={1} max={1000} /></label>
+      {["primary", "first", "second"].map((key, i) => (
+        <label key={key}>
+          {["Primary merchant account", "First fallback", "Second fallback"][i]}
+          <select className={inputClass} name={key} required={i === 0} defaultValue="">
+            <option value="">{i === 0 ? "Choose account" : "None"}</option>
+            {targets.map((t) => (
+              <option key={t.merchantAccountId} value={t.merchantAccountId}>{t.live ? "Live" : "Test"} · {t.paymentProvider} · {t.name} · {t.merchantAccountId}</option>
+            ))}
+          </select>
+        </label>
+      ))}
+      <label>If the primary is inactive
+        <select className={inputClass} name="onInactiveTarget">
+          <option value="skip_to_next">Try the next rule</option>
+          <option value="refuse">Refuse checkout</option>
+        </select>
+      </label>
+      <p className="text-muted sm:col-span-2">Rules created here apply to new checkout sessions. Leave a condition blank to match any value.</p>
+      {checkoutConditions.map((key) => (
+        <label key={key}>{conditions[key]}
+          {key.endsWith("Minor") ? (
+            <input className={inputClass} name={key} inputMode="numeric" pattern="[0-9]+" maxLength={19} />
+          ) : key === "productTag" ? (
+            <input className={inputClass} name={key} maxLength={64} />
+          ) : (
+            <input className={inputClass} name={key} placeholder={key === "currency" ? "USD" : "US"} pattern={key === "currency" ? "[A-Za-z]{3}" : "[A-Za-z]{2}"} />
+          )}
+        </label>
+      ))}
+    </div>
+  );
+}
+
+export function RoutingRules({ rules, targets }: RoutingSettings) {
+  const retry = useRef<SettingsRetry["current"]>(null);
+  const { run, busy, notice, setNotice } = useSettingsWrite(retry);
+  const [creating, setCreating] = useState(false);
+  const [retiring, setRetiring] = useState<string | null>(null);
+  const full = rules.filter((r) => !r.retiredAt).length >= 50;
+  return (
+    <SectionCard
+      title="Smart payment routing rules"
+      description="Checkout uses the first matching rule, starting at the lowest priority number. Fallbacks apply only before a session starts. Subscription renewals stay on their original account."
+      actions={!creating && targets.length > 0 && !full && (
+        <button className={secondaryButton} disabled={busy} onClick={() => { setCreating(true); setRetiring(null); setNotice(null); }}>Create rule</button>
+      )}
+    >
+      {!targets.length && <p className="text-sm">Activate a merchant account to create a rule.</p>}
+      {full && <p className="text-sm">Retire a rule to add another. The limit is 50 active rules.</p>}
+      {creating && (
+        <form className="space-y-3" onSubmit={async (event) => {
+          event.preventDefault();
+          const request = routingRequest(new FormData(event.currentTarget), targets);
+          if ("error" in request) return setNotice({ kind: "error", message: request.error });
+          const result = await run("/payments/routing-rules", { body: request.body }, "Rule created.");
+          if (result.kind === "ok" || result.kind === "pending") setCreating(false);
+        }}>
+          <fieldset disabled={busy}><RuleFields targets={targets} /></fieldset>
+          <div className="flex justify-end gap-2">
+            <button type="button" disabled={busy} className={secondaryButton} onClick={() => { setCreating(false); setNotice(null); }}>Cancel</button>
+            <button disabled={busy} className={primaryButton}>Save rule</button>
+          </div>
+        </form>
+      )}
+      <NoticeBanner notice={notice} />
+      {!rules.length && <p className="text-sm text-muted">No rules yet. Checkout uses the default payment route.</p>}
+      <ul className="divide-y divide-line">
+        {rules.map((rule) => {
+          const filters = (Object.keys(conditions) as (keyof typeof conditions)[])
+            .filter((key) => rule[key] != null).map((key) => `${conditions[key]} ${rule[key]}`);
+          return (
+            <li key={rule.id} className="flex flex-wrap items-start justify-between gap-2 py-3 text-xs">
+              <div className="min-w-0 space-y-1 break-words">
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong className="text-sm">{rule.priority} · {rule.name}</strong>
+                  {rule.retiredAt ? <Pill>Retired</Pill> : <Pill tone="success">Active</Pill>}
+                </div>
+                <p>{filters.join(" · ") || "All payments"} · {rule.onInactiveTarget === "refuse" ? "Refuse if inactive" : "Skip if inactive"}</p>
+                {[rule, ...rule.fallbacks].map((route, index) => (
+                  <p className="text-muted" key={route.merchantAccountId}>
+                    {index ? `Fallback ${index}` : "Primary"} · {route.paymentProvider} · {route.merchantAccountId}
+                  </p>
+                ))}
+              </div>
+              {!creating && !rule.retiredAt && (retiring === rule.id ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  Retirement is permanent.
+                  <button className={secondaryButton} disabled={busy} onClick={() => setRetiring(null)}>Cancel</button>
+                  <button className={dangerButton} disabled={busy} onClick={async () => {
+                    const result = await run(`/payments/routing-rules/${rule.id}/retire`, { body: {} }, "Rule retired.");
+                    if (result.kind === "ok" || result.kind === "pending") setRetiring(null);
+                  }}>Confirm retirement</button>
+                </div>
+              ) : (
+                <button className={secondaryButton} disabled={busy} onClick={() => { setRetiring(rule.id); setNotice(null); }}>Retire</button>
+              ))}
+            </li>
+          );
+        })}
+      </ul>
+    </SectionCard>
+  );
+}

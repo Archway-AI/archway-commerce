@@ -1,0 +1,22 @@
+{
+  "topic": "orders/risk_assessment_changed",
+  "source": "https://shopify.dev/docs/api/webhooks/latest#orders-risk_assessment_changed. Verify the field list against the live page.",
+  "shopify": {
+    "orderGidField": "admin_graphql_api_order_id",
+    "riskLevelField": "risk_level",
+    "riskLevels": ["low", "medium", "high"]
+  },
+  "archwayAdditions": ["order_id", "previous_risk_level", "provider_title", "facts", "held", "created_at", "order_risk_level"],
+  "departures": "The additions are extra keys beside Shopify's; none renames or retypes a Shopify field. One body is sent per appended assessment row: `risk_level` and `previous_risk_level` are that source's (Archway, Signifyd or NoFraud, named by `provider_title`), and `order_risk_level` is the order's derived level after it, the highest of each source's latest assessment (docs/payments-wave2-expansion-adr.md §3.3). The admin API (GET /orders/:id/risk) keeps Shopify's GraphQL enum, uppercase LOW, MEDIUM, HIGH; only this webhook body is lowercase.",
+  "sample": {
+    "admin_graphql_api_order_id": "gid://shopify/Order/1000000000000001",
+    "risk_level": "high",
+    "order_id": 1000000000000001,
+    "previous_risk_level": "low",
+    "provider_title": "Archway",
+    "facts": [{ "sentiment": "NEGATIVE", "description": "Stripe Radar rated this payment highest risk (score 97 of 99)" }],
+    "held": true,
+    "created_at": "2026-12-06T12:00:00.000Z",
+    "order_risk_level": "high"
+  }
+}

@@ -1,0 +1,99 @@
+{
+  "name": "before-single",
+  "shops": 1,
+  "concurrency": 16,
+  "durationSeconds": 6,
+  "at": "2026-12-06T18:33:52.447Z",
+  "scenarios": {
+    "cart_create": {
+      "requests": 38,
+      "errors": 0,
+      "rps": 5.08,
+      "p50": 2954.31,
+      "p95": 5175.67,
+      "p99": 5193.21,
+      "statements": 19,
+      "statementsMax": 19
+    },
+    "cart_add": {
+      "requests": 16,
+      "errors": 0,
+      "rps": 1.58,
+      "p50": 4531.12,
+      "p95": 6047.46,
+      "p99": 6047.46,
+      "statements": 19,
+      "statementsMax": 19
+    },
+    "cart_update": {
+      "requests": 23,
+      "errors": 0,
+      "rps": 2.6,
+      "p50": 5403.54,
+      "p95": 6323.31,
+      "p99": 8555.54,
+      "statements": 19,
+      "statementsMax": 19
+    },
+    "checkout_start": {
+      "requests": 29,
+      "errors": 0,
+      "rps": 2.78,
+      "p50": 2275.26,
+      "p95": 3661.34,
+      "p99": 3957.72,
+      "statements": 29,
+      "statementsMax": 29
+    },
+    "search": {
+      "requests": 16,
+      "errors": 6,
+      "rps": 0.68,
+      "p50": 21814.26,
+      "p95": 23546.88,
+      "p99": 23546.88,
+      "statements": 10,
+      "statementsMax": 10
+    },
+    "predictive_search": {
+      "requests": 16,
+      "errors": 6,
+      "rps": 0.69,
+      "p50": 21512.81,
+      "p95": 23255.7,
+      "p99": 23255.7,
+      "statements": 9,
+      "statementsMax": 9
+    },
+    "home": {
+      "requests": 123,
+      "errors": 0,
+      "rps": 18.9,
+      "p50": 796.51,
+      "p95": 1242.24,
+      "p99": 1303.23,
+      "statements": 10,
+      "statementsMax": 10
+    },
+    "collection_filtered": {
+      "requests": 18,
+      "errors": 0,
+      "rps": 1.99,
+      "p50": 6488.64,
+      "p95": 8983.3,
+      "p99": 8983.3,
+      "statements": 9.5,
+      "statementsMax": 11
+    },
+    "product_page": {
+      "requests": 1176,
+      "errors": 0,
+      "rps": 194.38,
+      "p50": 80.04,
+      "p95": 103.09,
+      "p99": 113.4,
+      "statements": 8,
+      "statementsMax": 8
+    }
+  }
+}

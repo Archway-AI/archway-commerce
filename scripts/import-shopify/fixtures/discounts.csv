@@ -1,0 +1,3 @@
+Code,Title,Value Type,Value,Minimum Subtotal,Usage Limit,Once Per Customer,Starts At,Ends At,Status
+IMPORT10,Welcome 10%,percentage,10,,100,true,2026-01-01T00:00:00Z,,active
+IMPORT5OFF,Five off,fixed_amount,5.00,25.00,,false,2026-01-01T00:00:00Z,2027-01-01T00:00:00Z,active

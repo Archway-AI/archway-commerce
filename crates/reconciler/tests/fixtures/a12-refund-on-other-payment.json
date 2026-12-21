@@ -1,0 +1,95 @@
+{
+  "format": "archway-reconciler-snapshot",
+  "version": 1,
+  "ledger": null,
+  "provider": {
+    "name": "stripe",
+    "merchants": [
+      "11111111-1111-4111-8111-111111111111"
+    ],
+    "payments": [
+      {
+        "id": "pi_own",
+        "merchant": "11111111-1111-4111-8111-111111111111",
+        "currency": "CAD",
+        "captured_minor": 5000,
+        "status": "succeeded",
+        "source": "provider_export"
+      },
+      {
+        "id": "pi_edit",
+        "merchant": "11111111-1111-4111-8111-111111111111",
+        "currency": "CAD",
+        "captured_minor": 1500,
+        "status": "succeeded",
+        "source": "provider_export"
+      }
+    ],
+    "refunds": [
+      {
+        "id": "re_1",
+        "merchant": "11111111-1111-4111-8111-111111111111",
+        "payment_id": "pi_own",
+        "currency": "CAD",
+        "amount_minor": 1000,
+        "status": "succeeded",
+        "source": "provider_export"
+      }
+    ]
+  },
+  "commerce": {
+    "merchants": [
+      "11111111-1111-4111-8111-111111111111"
+    ],
+    "orders": [
+      {
+        "id": "o1",
+        "merchant": "11111111-1111-4111-8111-111111111111",
+        "number": 1001,
+        "currency": "CAD",
+        "total_minor": 6500,
+        "captured_minor": 6500,
+        "refunded_minor": 1000,
+        "payment_id": "pi_own"
+      }
+    ],
+    "payment_transactions": [
+      {
+        "id": "t1",
+        "merchant": "11111111-1111-4111-8111-111111111111",
+        "order_id": "o1",
+        "kind": "sale",
+        "status": "succeeded",
+        "provider": "stripe",
+        "amount_minor": 5000,
+        "currency": "CAD",
+        "provider_object_id": "pi_own",
+        "payment_id": "pi_own"
+      },
+      {
+        "id": "t2",
+        "merchant": "11111111-1111-4111-8111-111111111111",
+        "order_id": "o1",
+        "kind": "sale",
+        "status": "succeeded",
+        "provider": "stripe",
+        "amount_minor": 1500,
+        "currency": "CAD",
+        "provider_object_id": "pi_edit",
+        "payment_id": "pi_edit"
+      }
+    ],
+    "refunds": [
+      {
+        "id": "r1",
+        "merchant": "11111111-1111-4111-8111-111111111111",
+        "order_id": "o1",
+        "amount_minor": 1000,
+        "status": "succeeded",
+        "provider_refund_id": "re_1",
+        "payment_id": "pi_edit",
+        "tender": "stripe"
+      }
+    ]
+  }
+}

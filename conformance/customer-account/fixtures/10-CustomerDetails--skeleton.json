@@ -1,0 +1,59 @@
+{
+  "source": "Shopify/hydrogen branch 2026-04 templates/skeleton/app/graphql/customer-account/CustomerDetailsQuery.ts",
+  "note": null,
+  "kind": "graphql",
+  "query": "query CustomerDetails($language: LanguageCode) @inContext(language: $language) {\n    customer {\n      ...Customer\n    }\n  }\nfragment Customer on Customer {\n  id\n  firstName\n  lastName\n  defaultAddress {\n    ...Address\n  }\n  addresses(first: 6) {\n    nodes {\n      ...Address\n    }\n  }\n}\nfragment Address on CustomerAddress {\n  id\n  formatted\n  firstName\n  lastName\n  company\n  address1\n  address2\n  territoryCode\n  zoneCode\n  city\n  zip\n  phoneNumber\n}",
+  "variables": {
+    "language": "EN"
+  },
+  "response": {
+    "data": {
+      "customer": {
+        "id": "gid://shopify/Customer/1",
+        "firstName": "Ada",
+        "lastName": "Lovelace",
+        "defaultAddress": {
+          "id": "gid://shopify/CustomerAddress/1?model_name=CustomerAddress",
+          "formatted": [
+            "1 Main St",
+            "Toronto, ON M5V 1A1",
+            "Canada"
+          ],
+          "firstName": "Ada",
+          "lastName": "Lovelace",
+          "company": null,
+          "address1": "1 Main St",
+          "address2": null,
+          "territoryCode": "CA",
+          "zoneCode": "ON",
+          "city": "Toronto",
+          "zip": "M5V 1A1",
+          "phoneNumber": "+14165550100"
+        },
+        "addresses": {
+          "nodes": [
+            {
+              "id": "gid://shopify/CustomerAddress/1?model_name=CustomerAddress",
+              "formatted": [
+                "1 Main St",
+                "Toronto, ON M5V 1A1",
+                "Canada"
+              ],
+              "firstName": "Ada",
+              "lastName": "Lovelace",
+              "company": null,
+              "address1": "1 Main St",
+              "address2": null,
+              "territoryCode": "CA",
+              "zoneCode": "ON",
+              "city": "Toronto",
+              "zip": "M5V 1A1",
+              "phoneNumber": "+14165550100"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "capture": {}
+}

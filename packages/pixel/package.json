@@ -1,0 +1,10 @@
+{
+  "name": "@archway-ai/pixel",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Archway's storefront analytics pixel: Shopify's customer-events API (analytics.subscribe) and event payload shapes, consent-aware, an event_id on every event",
+  "main": "./src/index.ts",
+  "exports": { ".": "./src/index.ts", "./ids": "./src/ids.ts", "./types": "./src/types.ts" }
+}

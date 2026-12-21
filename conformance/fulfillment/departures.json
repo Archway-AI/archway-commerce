@@ -1,0 +1,17 @@
+{
+  "document": "docs/fulfillment-depth.md",
+  "departures": [
+    { "id": "move-merges", "file": "src/fulfillment/orders.test.ts", "test": "lines moved to a location where the order already has a fulfilment order join it, not make another" },
+    { "id": "move-force", "file": "src/fulfillment/orders.test.ts", "test": "a move is refused when the new location lacks the stock; forced, it raises that location's on-hand and says so in the ledger" },
+    { "id": "hold-whole", "file": "src/fulfillment/orders.test.ts", "test": "a hold that names only some of what is left is refused: a hold covers the whole fulfilment order" },
+    { "id": "release-named", "file": "src/fulfillment/mq7b4-fulfillment.test.ts", "test": "P2-5: with two holds, a release that names none releases nothing; naming one by id releases only that one" },
+    { "id": "gate-hold-managed", "file": "src/fraud/p7b.test.ts", "test": "public holds reject fraud: and landed_cost: handles and public release cannot lift the fraud gate" },
+    { "id": "incomplete-derived", "file": "src/fulfillment/orders.test.ts", "test": "each status follows from the inputs, in order of precedence" },
+    { "id": "reschedule-open", "file": "src/fulfillment/orders.test.ts", "test": "a scheduled fulfilment order waits for its time" },
+    { "id": "local-needs-zip", "file": "src/fulfillment/local-delivery.test.ts", "test": "a zone that covers the address, and a cart that reaches the minimum, is offered beside the shop's rates; others are not" },
+    { "id": "carrier-inbound-key", "file": "src/fulfillment/events.test.ts", "test": "a carrier's push is recorded once, whatever the retries; it finds the fulfilment by tracking number" },
+    { "id": "slip-escaped", "file": "src/fulfillment/packing-slip.test.ts", "test": "output is escaped: markup in data does not become markup" },
+    { "id": "slip-person-only", "file": "src/fulfillment/packing-slip-hardening.test.ts", "test": "an agent key cannot save or reset the template, with or without a scope: nothing is stored, nothing waits for approval" },
+    { "id": "slip-contained", "file": "src/fulfillment/packing-slip-hardening.test.ts", "test": "a person's template with outside addresses prints no outside address, and the page may load nothing from outside" }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "id": "evt_1QfCanceledIntent0003",
+  "object": "event",
+  "api_version": "2025-09-30.clover",
+  "created": 1800000300,
+  "livemode": false,
+  "pending_webhooks": 1,
+  "request": { "id": "req_9c1fXqCanceled003", "idempotency_key": null },
+  "type": "payment_intent.payment_failed",
+  "data": {
+    "object": {
+      "id": "pi_3QfCanceledIntent0003",
+      "object": "payment_intent",
+      "amount": 1500,
+      "amount_capturable": 0,
+      "amount_received": 0,
+      "cancellation_reason": "failed_invoice",
+      "canceled_at": 1800000299,
+      "capture_method": "automatic",
+      "confirmation_method": "automatic",
+      "created": 1800000090,
+      "currency": "cad",
+      "customer": null,
+      "last_payment_error": {
+        "charge": "ch_3QfCanceledIntent0003",
+        "code": "card_declined",
+        "decline_code": "stolen_card",
+        "doc_url": "https://stripe.com/docs/error-codes/card-declined",
+        "message": "Your card was declined.",
+        "type": "card_error"
+      },
+      "livemode": false,
+      "metadata": { "org_id": "__ORG__", "checkout_id": "__CHECKOUT__" },
+      "payment_method": null,
+      "payment_method_types": ["card"],
+      "status": "canceled"
+    }
+  }
+}

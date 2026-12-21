@@ -1,0 +1,35 @@
+# cargo-deny policy for every crate under crates/ (pricing builds src/pricing/engine.wasm, function-host builds src/functions/host.wasm;
+# reconciler builds no .wasm, so its lockfile is already past every advisory and yanked crate ignored below).
+# The estate template: Apache-2.0 / MIT, plus only the other permissive licences of the template that the dependency tree really needs.
+# CI (.github/workflows/ci.yml, rust-wasm) runs `cargo deny --manifest-path crates/<crate>/Cargo.toml --config crates/deny.toml --locked check` per crate.
+
+[advisories]
+yanked = "deny"
+# Each entry below has a fix one lockfile bump away (serde 1.0.230, serde_json 1.0.157), and every such bump, even of serde or serde_json alone,
+# changes the bytes of the committed src/pricing/engine.wasm and src/functions/host.wasm (checked 2026-12-14). The bump and the new
+# .wasm files are one change for a person to approve, not a lockfile tidy-up. Until then each entry says why it cannot be reached in these crates.
+# Remove an entry when the lockfiles move past it: cargo deny then warns advisory-not-detected for it. Each run warns ignored advisory can be fixed by updating.
+ignore = [
+  { id = "RUSTSEC-2026-0649", reason = "RawValue from Map: needs serde_json's raw_value feature, which neither crate enables (cargo tree -e features); the code is compiled out" },
+  { id = "RUSTSEC-2026-0650", reason = "stack overflow through the $serde_json::private::RawValue token: also behind raw_value, compiled out; both crates parse typed structs only, never Value" },
+  { id = "RUSTSEC-2026-0659", reason = "bool map keys: no HashMap<bool, _> or BTreeMap<bool, _> is deserialized in either crate" },
+  { crate = "serde@1.0.229", reason = "yanked; the committed .wasm files are built from it and 1.0.230 changes their bytes (see above)" },
+  { crate = "serde_core@1.0.229", reason = "yanked; pinned =1.0.229 by serde 1.0.229 (see above)" },
+  { crate = "serde_derive@1.0.229", reason = "yanked; follows serde 1.0.229 (see above)" },
+]
+
+[licenses]
+# Unicode-3.0: unicode-ident ("(MIT OR Apache-2.0) AND Unicode-3.0", its Unicode data tables), which proc-macro2 and syn need to build serde_derive in
+# both crates. It runs at build time only; nothing of it is in either .wasm file. It is a permissive licence on the estate template.
+allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

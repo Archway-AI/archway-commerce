@@ -1,0 +1,19 @@
+{
+  "source": "Shopify/hydrogen branch 2026-04 templates/skeleton/app/graphql/customer-account/CustomerAddressMutations.ts DELETE_ADDRESS_MUTATION",
+  "note": null,
+  "kind": "graphql",
+  "query": "mutation customerAddressDelete(\n  $addressId: ID!\n  $language: LanguageCode\n) @inContext(language: $language) {\n  customerAddressDelete(addressId: $addressId) {\n    deletedAddressId\n    userErrors {\n      code\n      field\n      message\n    }\n  }\n}",
+  "variables": {
+    "addressId": "@work",
+    "language": "EN"
+  },
+  "response": {
+    "data": {
+      "customerAddressDelete": {
+        "deletedAddressId": "gid://shopify/CustomerAddress/1?model_name=CustomerAddress",
+        "userErrors": []
+      }
+    }
+  },
+  "capture": {}
+}

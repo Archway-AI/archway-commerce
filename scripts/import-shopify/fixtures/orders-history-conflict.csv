@@ -1,0 +1,3 @@
+Id,Name,Currency,Created at,Financial Status,Lineitem name,Lineitem quantity,Lineitem price,Total,Archway History
+42,#1042,USD,2025-07-01T10:00:00Z,paid,Tin,1,2.00,2.00,"{""sourceIdentifier"":""42"",""totalMinor"":100,""lineItems"":[{""title"":""Tin"",""quantity"":1,""priceMinor"":100}]}"
+43,#1043,USD,2025-07-01T10:00:00Z,paid,Cup,2,1.25,2.50,

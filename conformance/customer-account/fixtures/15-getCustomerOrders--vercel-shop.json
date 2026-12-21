@@ -1,0 +1,40 @@
+{
+  "source": "vercel/shop lib/shopify/operations/customer/server.ts GET_CUSTOMER_ORDERS_QUERY",
+  "note": null,
+  "kind": "graphql",
+  "query": "query getCustomerOrders($after: String, $before: String, $first: Int, $last: Int) {\n    customer {\n      orders(after: $after, before: $before, first: $first, last: $last, reverse: true, sortKey: PROCESSED_AT) {\n        nodes {\n          ...OrderSummaryFields\n        }\n        pageInfo {\n          endCursor\n          hasNextPage\n          hasPreviousPage\n          startCursor\n        }\n      }\n    }\n  }\nfragment OrderSummaryFields on Order {\n  financialStatus\n  fulfillmentStatus\n  id\n  name\n  number\n  processedAt\n  totalPrice {\n    amount\n    currencyCode\n  }\n}",
+  "variables": {
+    "first": 10
+  },
+  "response": {
+    "data": {
+      "customer": {
+        "orders": {
+          "nodes": [
+            {
+              "financialStatus": "PARTIALLY_REFUNDED",
+              "fulfillmentStatus": "FULFILLED",
+              "id": "gid://shopify/Order/1000000000000002?key=0123456789abcdef0123456789abcdef",
+              "name": "#1001",
+              "number": 1001,
+              "processedAt": "2026-12-06T14:54:44Z",
+              "totalPrice": {
+                "amount": "15.0",
+                "currencyCode": "CAD"
+              }
+            }
+          ],
+          "pageInfo": {
+            "endCursor": "eyJsYXN0X2lkIjoxfQ==",
+            "hasNextPage": false,
+            "hasPreviousPage": false,
+            "startCursor": "eyJsYXN0X2lkIjoxfQ=="
+          }
+        }
+      }
+    }
+  },
+  "capture": {
+    "order": "data.customer.orders.nodes.0.id"
+  }
+}

@@ -1,0 +1,70 @@
+// What each return, exchange and return-policy action does when governance lets it run (src/governance/executors.ts hands this file the one-transaction write wrapper).
+// Each executor validates its stored plain-JSON parameters with the same parsers the planners in admin.ts used.
+// Return actions do not move money, except exchange settlement (`cm.return.settle_exchange`), which runs only when Stripe is configured and enforces the payments-shop guard.
+// A refund is its own request, `cm.payment.refund`, which names the return in its parameters.
+import { WriteError } from "../admin/input.ts";
+import type { StripePort } from "../checkout/stripe.ts";
+import type { EmailDeps } from "../email/config.ts";
+import { deliverEmailsInBackground } from "../email/deliver.ts";
+import type { Write } from "../content/executors.ts";
+import type { Db, Tx } from "../db/client.ts";
+import type { Params } from "../governance/port.ts";
+import type { Executor, Executors } from "../governance/run.ts";
+import { PAYMENTS_SHOP_CODE, paymentsShopMessage, requirePaymentsShop } from "../ops/payments-shop.ts";
+import type { CompletePayment } from "../orders/drafts.ts";
+import { parseSettleMode, settleExchangeCharge } from "./exchange.ts";
+import { parseReturnPolicyInput, saveReturnPolicy } from "./policy.ts";
+import {
+  approveReturn, checkedRequestPlan, closeReturn, createOpenReturn, declineReturn,
+  parseDeclineBody, parseItems, receiveReturn, requestReturn, restockReturn,
+} from "./store.ts";
+
+const text = (p: Params, name: string) => p[name] as string;
+const version = (p: Params) => p.expectedVersion as number;
+
+export type ReturnExecutorDeps = {
+  stripe?: StripePort;
+  checkout?: CompletePayment;
+  paymentsShop?: string;
+  afterWrite?: (db: Db) => void;
+};
+
+const defaultPay: CompletePayment = { publicUrl: "http://127.0.0.1:4318", storefrontUrl: "http://127.0.0.1:3000", tag: { env: "local", host: "127.0.0.1:4318" } };
+
+export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, email?: EmailDeps): Executors {
+  /** A write that records who asked: the governance request's requester. */
+  const asRequester = (status: 200 | 201, run: (tx: Tx, orgId: string, p: Params, requestId: string, by: string) => Promise<unknown>): Executor =>
+    (ctx, p) => write(status, (tx, orgId, params, requestId) => run(tx, orgId, params, requestId, ctx.requester.display))(ctx, p);
+
+  const executors: Executors = {
+    "cm.return.request": asRequester(201, (tx, org, p, _requestId, by) => requestReturn(tx, org, checkedRequestPlan(p.plan), by)),
+    "cm.return.create": asRequester(201, (tx, org, p, _requestId, by) => createOpenReturn(tx, org, checkedRequestPlan(p.plan), by)),
+    "cm.return.approve": write(200, (tx, org, p) => approveReturn(tx, org, text(p, "id"))),
+    "cm.return.decline": write(200, (tx, org, p) => declineReturn(tx, org, text(p, "id"), parseDeclineBody({ declineReason: p.declineReason, declineNote: p.declineNote }))),
+    "cm.return.receive": async (ctx, p) => {
+      const result = await write(200, (tx, org) => receiveReturn(tx, org, text(p, "id"), version(p), parseItems(p.returnLineItems)))(ctx, p);
+      if (email) void deliverEmailsInBackground(ctx.db, email);
+      return result;
+    },
+    "cm.return.restock": write(200, (tx, org, p, requestId) => restockReturn(tx, org, text(p, "id"), version(p), parseItems(p.returnLineItems), (p.locationId ?? null) as string | null, requestId)),
+    "cm.return.close": write(200, (tx, org, p) => closeReturn(tx, org, text(p, "id"))),
+    "cm.return_policy.set": write(200, (tx, org, p) => saveReturnPolicy(tx, org, parseReturnPolicyInput(p.patch), p.expectedVersion === undefined ? undefined : version(p))),
+  };
+
+  if (deps.stripe) {
+    const stripe = deps.stripe;
+    const pay = deps.checkout ?? defaultPay;
+    executors["cm.return.settle_exchange"] = async ({ db, orgId, requestId }, p) => {
+      requirePaymentsShop(deps.paymentsShop, orgId, () => new WriteError(409, paymentsShopMessage, [{ field: [], message: paymentsShopMessage, code: PAYMENTS_SHOP_CODE }]));
+      const result = await settleExchangeCharge(db, stripe, pay, orgId, requestId, {
+        returnId: text(p, "returnId"),
+        amountMinor: p.amountMinor as number,
+        mode: parseSettleMode(p.mode),
+      });
+      deps.afterWrite?.(db);
+      return result;
+    };
+  }
+
+  return executors;
+}

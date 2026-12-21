@@ -1,0 +1,47 @@
+{
+  "name": "@archway-ai/commerce-admin",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Archway Commerce Admin — Next.js module rendered inside Apache-2.0 @archwayai/ui",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --port 3713",
+    "build": "next build",
+    "start": "next start --port 3713",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src tests next.config.ts playwright.config.ts",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@archwayai/ui": "0.9.1",
+    "@base-ui/react": "1.9.0",
+    "@tailwindcss/postcss": "4.3.3",
+    "@tiptap/extension-link": "^3.35.1",
+    "@tiptap/extension-underline": "^3.35.1",
+    "@tiptap/pm": "^3.35.1",
+    "@tiptap/react": "^3.35.1",
+    "@tiptap/starter-kit": "^3.35.1",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
+    "lucide-react": "^0.511.0",
+    "next": "16.5.0",
+    "postcss": "8.5.30",
+    "radix-ui": "1.8.1",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "tailwind-merge": "3.7.0",
+    "tailwindcss": "4.3.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.0",
+    "@types/node": "24.19.2",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "eslint": "^9.39.0",
+    "eslint-config-next": "16.5.0",
+    "typescript": "5.9.3",
+    "vitest": "5.0.5"
+  }
+}

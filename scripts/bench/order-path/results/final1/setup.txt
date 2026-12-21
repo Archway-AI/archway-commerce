@@ -1,0 +1,2 @@
+commerce_t_bench1_final1: 150 migration files in 15 s
+seeded {"shops":50,"products":25000,"variants":50000,"non_latin_titles":1275} in 25 s

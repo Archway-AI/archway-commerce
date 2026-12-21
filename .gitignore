@@ -1,0 +1,11 @@
+node_modules
+.env*
+!.env.example
+.vercel
+.pnpm-store/
+.state/
+.data/
+engine.log
+.cache/
+src/money-mutant/
+/shots/

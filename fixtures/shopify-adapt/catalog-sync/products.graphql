@@ -1,0 +1,7 @@
+query CatalogItems($first: Int!) {
+  products(first: $first) {
+    nodes {
+      ...ProductCard
+    }
+  }
+}

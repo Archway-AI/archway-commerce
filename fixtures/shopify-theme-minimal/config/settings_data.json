@@ -1,0 +1,23 @@
+/*
+ * ------------------------------------------------------------
+ * IMPORTANT: The contents of this file are auto-generated.
+ * ------------------------------------------------------------
+ */
+{
+  "current": "Default",
+  "presets": {
+    "Default": {
+      "color_schemes": {
+        "scheme-1": { "settings": { "background": "#FFFFFF", "text": "#121212", "button": "#2F5D50", "button_label": "#FFFFFF" } },
+        "scheme-2": { "settings": { "background": "#F3F3F3", "text": "#121212", "button": "#121212", "button_label": "#F3F3F3" } }
+      },
+      "colors_accent_1": "#334FB4",
+      "type_header_font": "playfair_display_n7",
+      "type_header_scale": 110,
+      "type_body_font": "assistant_n4",
+      "page_width": 1200,
+      "spacing_sections": 36,
+      "buttons_radius": 6
+    }
+  }
+}

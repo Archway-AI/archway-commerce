@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "headers": [
+    { "source": "/(.*)", "headers": [{ "key": "X-Robots-Tag", "value": "noindex" }] }
+  ],
+  "crons": [
+    { "path": "/internal/cron/sync-tracking", "schedule": "*/15 * * * *" },
+    { "path": "/internal/cron/replay-stripe-events", "schedule": "* * * * *" },
+    { "path": "/internal/cron/sweep-checkouts", "schedule": "*/5 * * * *" },
+    { "path": "/internal/cron/sweep-tax", "schedule": "*/15 * * * *" },
+    { "path": "/internal/cron/reconcile-stripe", "schedule": "17 * * * *" },
+    { "path": "/internal/cron/publish-scheduled", "schedule": "* * * * *" },
+    { "path": "/internal/cron/deliver-modules", "schedule": "* * * * *" },
+    { "path": "/internal/outbox/deliver", "schedule": "* * * * *" },
+    { "path": "/internal/email/deliver", "schedule": "* * * * *" },
+    { "path": "/internal/abandoned/queue", "schedule": "*/15 * * * *" },
+    { "path": "/internal/webhooks/deliver", "schedule": "* * * * *" },
+    { "path": "/internal/serverevents/dispatch", "schedule": "* * * * *" },
+    { "path": "/internal/markets/refresh-rates", "schedule": "*/15 * * * *" },
+    { "path": "/internal/governance/deliver-outcomes", "schedule": "* * * * *" }
+  ]
+}

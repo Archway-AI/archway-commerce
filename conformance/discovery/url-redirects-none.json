@@ -1,0 +1,20 @@
+{
+  "op": "urlRedirects",
+  "source": "Hand-written from Shopify's Storefront API documentation (shopify.dev/docs/api/storefront), checked against setup.sql. No match is an empty connection (the field is non-null).",
+  "query": "query urlRedirects($query: String) { urlRedirects(first: 5, query: $query) { edges { node { id } } nodes { id } pageInfo { hasNextPage hasPreviousPage } } }",
+  "variables": {
+    "query": "path:/never-redirected"
+  },
+  "response": {
+    "data": {
+      "urlRedirects": {
+        "edges": [],
+        "nodes": [],
+        "pageInfo": {
+          "hasNextPage": false,
+          "hasPreviousPage": false
+        }
+      }
+    }
+  }
+}

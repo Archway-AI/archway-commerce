@@ -1,0 +1,26 @@
+{
+  "source": "vercel/shop lib/shopify/operations/customer/server.ts CUSTOMER_ADDRESS_DELETE_MUTATION",
+  "note": "Shopify does not let a customer delete the default address",
+  "kind": "graphql",
+  "query": "mutation customerAddressDelete($addressId: ID!) {\n  customerAddressDelete(addressId: $addressId) {\n    deletedAddressId\n    userErrors {\n      code\n      field\n      message\n    }\n  }\n}",
+  "variables": {
+    "addressId": "@home"
+  },
+  "response": {
+    "data": {
+      "customerAddressDelete": {
+        "deletedAddressId": null,
+        "userErrors": [
+          {
+            "code": "DELETING_CUSTOMER_DEFAULT_ADDRESS_NOT_ALLOWED",
+            "field": [
+              "addressId"
+            ],
+            "message": "Default address can't be deleted"
+          }
+        ]
+      }
+    }
+  },
+  "capture": {}
+}

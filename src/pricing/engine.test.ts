@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { PricingError, priceRequest } from "./engine.ts";
+import type { EngineRequest } from "./engine.ts";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const hasCargo = spawnSync("cargo", ["--version"], { cwd: join(root, "crates/pricing") }).status === 0;
+
+test("the committed engine.wasm is what the crate builds to", { skip: hasCargo || process.env.CI ? false : "cargo is not installed here; CI runs this check", timeout: 600_000 }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "pricing-wasm-"));
+  try {
+    execFileSync("sh", [join(root, "scripts/build-pricing-wasm.sh"), join(dir, "engine.wasm")], {
+      cwd: root, env: { ...process.env, PRICING_TARGET_DIR: join(dir, "target") }, stdio: ["ignore", "inherit", "inherit"],
+    });
+    const fresh = readFileSync(join(dir, "engine.wasm"));
+    const committed = readFileSync(new URL("./engine.wasm", import.meta.url));
+    assert.ok(fresh.equals(committed), "src/pricing/engine.wasm is stale: run `sh scripts/build-pricing-wasm.sh` and commit the result");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("money crosses as bigint, and a request the engine refuses is a PricingError (a RangeError)", () => {
+  const out = priceRequest({ currency: "USD", now: 1_700_000_000, lines: [{ id: "a", quantity: 3, unitMinor: 9_007_199_254_740_993n }] });
+  assert.equal(out.subtotalMinor, 27_021_597_764_222_979n, "more than a double can hold");
+  assert.equal(out.totalMinor, 27_021_597_764_222_979n);
+  assert.throws(() => priceRequest({ currency: "usd", now: 0, lines: [] }), (e: unknown) => e instanceof PricingError && e instanceof RangeError && e.code === "INVALID_REQUEST");
+  assert.throws(() => priceRequest({ currency: "USD", now: 0, lines: [{ id: "a", quantity: 2_147_483_647, unitMinor: 9_000_000_000_000_000_000n }] }), (e: unknown) => e instanceof PricingError && e.code === "OVERFLOW");
+});
+
+test("many calls in a row leave the module healthy", () => {
+  for (let i = 0; i < 3000; i++) {
+    const out = priceRequest({ currency: "USD", now: 1_700_000_000, lines: [{ id: "a", quantity: 1 + (i % 5), unitMinor: 199n }], shipping: { fallbackFlatMinor: 500n } });
+    assert.equal(out.totalMinor, BigInt((1 + (i % 5)) * 199 + 500));
+  }
+});
+
+test("gift cards pay the total after shipping, in the order entered, and cross as bigint without moving the total", () => {
+  const request = { currency: "USD", now: 1_700_000_000, lines: [{ id: "a", quantity: 2, unitMinor: 1_000n }], shipping: { fallbackFlatMinor: 500n } };
+  const plain = priceRequest(request);
+  assert.deepEqual([plain.totalMinor, plain.giftCardMinor, plain.payableMinor, plain.giftCards], [2_500n, 0n, 2_500n, []]);
+
+  const paid = priceRequest({ ...request, giftCards: [{ id: "g1", balanceMinor: 1_200n }, { id: "g2", balanceMinor: 9_007_199_254_740_993n }] });
+  assert.equal(paid.totalMinor, 2_500n);
+  assert.equal(paid.giftCardMinor, 2_500n);
+  assert.equal(paid.payableMinor, 0n);
+  assert.deepEqual(paid.giftCards, [
+    { id: "g1", appliedMinor: 1_200n, balanceAfterMinor: 0n },
+    { id: "g2", appliedMinor: 1_300n, balanceAfterMinor: 9_007_199_254_739_693n },
+  ]);
+  assert.throws(() => priceRequest({ ...request, giftCards: [{ id: "g", balanceMinor: -1n }] }), (e: unknown) => e instanceof PricingError && e.code === "NEGATIVE_AMOUNT");
+  assert.throws(() => priceRequest({ ...request, giftCards: [{ id: "g", balanceMinor: 1n }, { id: "g", balanceMinor: 1n }] }), (e: unknown) => e instanceof PricingError && e.code === "DUPLICATE_GIFT_CARD");
+});
+
+test("a tax-inclusive market charges the gross, reports the tax inside it with the net amounts, and refuses tax above the gross", () => {
+  const request: EngineRequest = {
+    currency: "EUR", now: 1_700_000_000, lines: [{ id: "a", quantity: 3, unitMinor: 999n }], shipping: { fallbackFlatMinor: 595n },
+    discounts: [{ id: "d", method: "automatic", kind: "percentage", class: "order", basisPoints: 1000 }],
+  };
+  const exclusive = priceRequest({ ...request, tax: { mode: "stripe", stripe: { amountMinor: 525n, shippingAmountMinor: 95n } } });
+  const inclusive = priceRequest({ ...request, tax: { mode: "stripe", inclusive: true, stripe: { amountMinor: 525n, shippingAmountMinor: 95n } } });
+  assert.deepEqual([exclusive.discountMinor, exclusive.totalMinor, exclusive.subtotalNetMinor, exclusive.tax.inclusive], [300n, 3_817n, undefined, undefined]);
+  assert.deepEqual([inclusive.discountMinor, inclusive.totalMinor, inclusive.taxMinor, inclusive.tax.inclusive], [300n, 3_292n, 525n, true]);
+  assert.deepEqual([inclusive.subtotalNetMinor, inclusive.shippingNetMinor], [2_567n, 500n]);
+  assert.equal(inclusive.subtotalNetMinor! - inclusive.discountMinor + inclusive.shippingNetMinor! + inclusive.taxMinor, inclusive.totalMinor);
+  assert.throws(() => priceRequest({ ...request, tax: { mode: "stripe", inclusive: true, stripe: { amountMinor: 700n, shippingAmountMinor: 600n } } }),
+    (e: unknown) => e instanceof PricingError && e.code === "TAX_EXCEEDS_GROSS");
+});

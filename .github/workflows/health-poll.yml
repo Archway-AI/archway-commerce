@@ -1,0 +1,38 @@
+name: Preview health poll
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  poll:
+    # Skip repositories and forks with no preview API configured.
+    if: ${{ vars.PREVIEW_API_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Check preview health
+        env:
+          PREVIEW_API_URL: ${{ vars.PREVIEW_API_URL }}
+          CRON_SECRET: ${{ secrets.PREVIEW_CRON_SECRET }}
+          VERCEL_AUTOMATION_BYPASS_SECRET_API: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET_API }}
+          PREVIEW_HEALTH_ATTENTION_BASELINE: ${{ vars.PREVIEW_HEALTH_ATTENTION_BASELINE }}
+          PREVIEW_HEALTH_DECLINE_THRESHOLD: ${{ vars.PREVIEW_HEALTH_DECLINE_THRESHOLD }}
+        run: |
+          export HEALTH_URL="${PREVIEW_API_URL%/}/internal/ops/health"
+          args=(--baseline "${PREVIEW_HEALTH_ATTENTION_BASELINE:-0}")
+          if [[ -n "$PREVIEW_HEALTH_DECLINE_THRESHOLD" ]]; then
+            args+=(--decline-threshold "$PREVIEW_HEALTH_DECLINE_THRESHOLD")
+          fi
+          node scripts/health-poll.ts "${args[@]}"

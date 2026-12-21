@@ -1,0 +1,48 @@
+{%- assign product_form_id = 'product-form-' | append: section.id -%}
+<section class="product">
+  {{ product.featured_media | image_url: width: 1200 | image_tag }}
+  {%- for block in section.blocks -%}
+    {%- case block.type -%}
+      {%- when '@app' -%}
+        {% render block %}
+      {%- when 'title' -%}
+        <h1 {{ block.shopify_attributes }}>{{ product.title | escape }}</h1>
+      {%- when 'price' -%}
+        {% render 'price', price: product.selected_or_first_available_variant.price %}
+      {%- when 'buy_buttons' -%}
+        {% form 'product', product, id: product_form_id %}
+          <input type="hidden" name="id" value="{{ product.selected_or_first_available_variant.id }}">
+          <button type="submit">{{ 'products.add_to_cart' | t }}</button>
+          {%- if block.settings.show_dynamic_checkout -%}
+            {{ form | payment_button }}
+          {%- endif -%}
+        {% endform %}
+    {%- endcase -%}
+  {%- endfor -%}
+  {%- if product.metafields.custom.care_guide != blank -%}
+    <div class="care">{{ product.metafields.custom.care_guide | metafield_tag }}</div>
+  {%- endif -%}
+  <div class="description">{{ product.description }}</div>
+</section>
+
+{% schema %}
+{
+  "name": "Product information",
+  "tag": "section",
+  "settings": [
+    { "type": "checkbox", "id": "enable_sticky_info", "label": "Sticky product information", "default": true },
+    { "type": "liquid", "id": "custom_liquid", "label": "Custom Liquid" }
+  ],
+  "blocks": [
+    { "type": "@app" },
+    { "type": "title", "name": "Title", "limit": 1 },
+    { "type": "price", "name": "Price", "limit": 1 },
+    {
+      "type": "buy_buttons",
+      "name": "Buy buttons",
+      "limit": 1,
+      "settings": [{ "type": "checkbox", "id": "show_dynamic_checkout", "label": "Show dynamic checkout buttons", "default": true }]
+    }
+  ]
+}
+{% endschema %}

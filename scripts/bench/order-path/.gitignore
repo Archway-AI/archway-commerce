@@ -1,0 +1,3 @@
+# bench.sh output that is too large or too raw to keep: CPU profiles and the traced statements (explain-shop*.txt summarise them).
+results/*/prof/
+results/*/trace/

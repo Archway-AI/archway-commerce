@@ -1,0 +1,9 @@
+{
+  "sections": {
+    "banner": {
+      "type": "image-banner",
+      "settings": { "heading": "Shop the collection", "image_height": 320 }
+    }
+  },
+  "order": ["banner"]
+}

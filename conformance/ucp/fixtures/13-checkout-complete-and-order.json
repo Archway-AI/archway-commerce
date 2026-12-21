@@ -1,0 +1,97 @@
+{
+  "name": "complete_checkout with Stripe test payment instrument and read full order via get_order",
+  "source": "https://ucp.dev/2026-08-25/specification/shopping/checkout/mcp/; https://ucp.dev/2026-08-25/schemas/shopping/order.json",
+  "steps": [
+    {
+      "tool": "create_checkout",
+      "arguments": {
+        "checkout": {
+          "line_items": [{ "item": { "id": "{{variant}}" }, "quantity": 1 }],
+          "buyer": { "email": "ucp-complete@example.com", "first_name": "Grace", "last_name": "Hopper" },
+          "fulfillment": {
+            "methods": [{
+              "type": "shipping",
+              "destinations": [{
+                "id": "dest_1",
+                "street_address": "100 King St W",
+                "address_locality": "Toronto",
+                "address_region": "ON",
+                "postal_code": "M5X 1A9",
+                "address_country": "CA"
+              }],
+              "selected_destination_id": "dest_1"
+            }]
+          }
+        }
+      },
+      "save": { "checkout": "id" },
+      "expect": { "id": "<string>", "status": "ready_for_complete" }
+    },
+    {
+      "tool": "complete_checkout",
+      "idempotencyKey": "22222222-2222-4222-8222-222222222221",
+      "arguments": {
+        "id": "{{checkout}}",
+        "checkout": {
+          "payment": {
+            "instruments": [{
+              "id": "instr_1",
+              "handler_id": "stripe_payments",
+              "type": "card",
+              "selected": true,
+              "display": { "brand": "visa", "last_digits": "4242" },
+              "credential": { "type": "token", "token": "pm_card_visa" }
+            }]
+          }
+        }
+      },
+      "save": { "orderId": "order.id", "statusLink": "order.permalink_url" },
+      "expect": {
+        "id": "{{checkout}}",
+        "status": "completed",
+        "order": { "id": "<string>", "label": "<string>", "permalink_url": "<url>" },
+        "payment": { "instruments": [{ "id": "instr_1", "handler_id": "stripe_payments", "type": "card" }] }
+      },
+      "absentEverywhere": ["credential", "continue_url"]
+    },
+    {
+      "tool": "complete_checkout",
+      "idempotencyKey": "22222222-2222-4222-8222-222222222221",
+      "arguments": {
+        "id": "{{checkout}}",
+        "checkout": {
+          "payment": {
+            "instruments": [{
+              "id": "instr_1",
+              "handler_id": "stripe_payments",
+              "type": "card",
+              "selected": true,
+              "display": { "brand": "visa", "last_digits": "4242" },
+              "credential": { "type": "token", "token": "pm_card_visa" }
+            }]
+          }
+        }
+      },
+      "expect": { "id": "{{checkout}}", "status": "completed", "order": { "id": "{{orderId}}" } }
+    },
+    {
+      "tool": "get_order",
+      "arguments": { "id": "{{orderId}}" },
+      "expectRpcError": { "code": -32000 }
+    },
+    {
+      "tool": "get_order",
+      "arguments": { "id": "{{orderId}}", "status_link": "{{statusLink}}" },
+      "expect": {
+        "ucp": { "version": "2026-08-25", "status": "success", "capabilities": { "dev.ucp.shopping.order": [{ "version": "2026-08-25" }] } },
+        "id": "{{orderId}}",
+        "checkout_id": "{{checkout}}",
+        "permalink_url": "<url>",
+        "line_items": [{ "id": "<string>", "quantity": { "total": 1, "fulfilled": 0 }, "status": "processing" }],
+        "fulfillment": { "expectations": "<array>", "events": "<array>" },
+        "currency": "<string>",
+        "totals": "<array>"
+      }
+    }
+  ]
+}

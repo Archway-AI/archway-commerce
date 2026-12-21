@@ -1,0 +1,19 @@
+{
+  "source": "vercel/shop lib/shopify/operations/customer/server.ts GET_CUSTOMER_PROFILE_QUERY",
+  "note": null,
+  "kind": "graphql",
+  "query": "query getCustomerProfile {\n  customer {\n    ...CustomerProfileFields\n  }\n}\n  fragment CustomerProfileFields on Customer {\n    emailAddress {\n      emailAddress\n    }\n    firstName\n    lastName\n  }",
+  "variables": {},
+  "response": {
+    "data": {
+      "customer": {
+        "emailAddress": {
+          "emailAddress": "shopper@example.com"
+        },
+        "firstName": "Ada",
+        "lastName": "Lovelace"
+      }
+    }
+  },
+  "capture": {}
+}

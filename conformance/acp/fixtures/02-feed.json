@@ -1,0 +1,49 @@
+{
+  "name": "ACP product feed in JSON, JSONL (schema.feed.json), and CSV without stock numbers",
+  "source": "https://github.com/agentic-commerce-protocol/agentic-commerce-protocol/blob/main/spec/2026-04-17/json-schema/schema.feed.json",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/feeds/acp/products.json",
+      "noAuth": true,
+      "headers": { "X-Shopify-Storefront-Access-Token": "{{storefrontToken}}" },
+      "expectStatus": 200,
+      "expect": {
+        "metadata": { "id": "<string>", "target_country": "<string>", "updated_at": "<string>" },
+        "products": [{
+          "id": "<string>",
+          "title": "<string>",
+          "description": { "plain": "<string>" },
+          "url": "<url>",
+          "variants": [{
+            "id": "<string>",
+            "title": "<string>",
+            "price": { "amount": "<int>", "currency": "<string>" },
+            "availability": { "available": "<bool>", "status": "<string>" },
+            "condition": ["new"],
+            "seller": { "name": "<string>" }
+          }]
+        }]
+      },
+      "absentEverywhere": ["inventory_quantity", "on_hand", "onHand", "quantity_available"]
+    },
+    {
+      "method": "GET",
+      "path": "/feeds/acp/products.jsonl",
+      "noAuth": true,
+      "headers": { "X-Shopify-Storefront-Access-Token": "{{storefrontToken}}" },
+      "expectStatus": 200,
+      "expectJsonl": { "id": "<string>", "title": "<string>", "variants": [{ "id": "<string>", "price": { "amount": "<int>", "currency": "<string>" }, "availability": { "available": "<bool>", "status": "<string>" } }] },
+      "absentEverywhere": ["inventory_quantity", "on_hand", "onHand", "quantity_available"]
+    },
+    {
+      "method": "GET",
+      "path": "/feeds/acp/products.csv",
+      "noAuth": true,
+      "headers": { "X-Shopify-Storefront-Access-Token": "{{storefrontToken}}" },
+      "expectStatus": 200,
+      "expectCsvColumns": ["item_id", "title", "description", "url", "availability", "price", "seller_name", "enable_search", "enable_checkout"],
+      "absentCsvColumns": ["inventory_quantity", "inventory", "on_hand"]
+    }
+  ]
+}

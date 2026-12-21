@@ -1,0 +1,8 @@
+{ "name": "a request that carries a signature must verify: a bad one is refused, never served as anonymous", "source": "https://ucp.dev/2026-08-25/specification/signatures/ (RFC 9421 message signatures); https://datatracker.ietf.org/doc/html/rfc9421",
+  "steps": [
+    { "tool": "search_catalog", "arguments": { "catalog": { "query": "{{QUERY}}" } }, "headers": { "signature-input": "sig1=(\"@method\" \"@authority\" \"@path\");created=1700000000;keyid=\"nobody\";alg=\"ecdsa-p256-sha256\"", "signature": "sig1=:AAAA:" },
+      "expectStatus": [400, 401, 403], "expectRpcError": { "code": -32000 } },
+    { "tool": "search_catalog", "arguments": { "catalog": { "query": "{{QUERY}}" } }, "headers": { "signature": "sig1=:AAAA:" },
+      "expectStatus": [400, 401, 403], "expectRpcError": { "code": -32000 } },
+    { "tool": "search_catalog", "arguments": { "catalog": { "query": "{{QUERY}}" } }, "expectStatus": 200, "expect": { "products": "<array>" } }
+  ] }

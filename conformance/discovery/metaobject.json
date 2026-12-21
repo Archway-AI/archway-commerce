@@ -1,0 +1,25 @@
+{
+  "op": "getSwatch",
+  "source": "Hand-written from Shopify's Storefront API documentation (shopify.dev/docs/api/storefront), checked against setup.sql. By handle and type; an unknown handle, a draft and an unknown type are null (an empty list for metaobjects).",
+  "query": "query getSwatch($type: String!, $handle: String!) { metaobject(handle: { type: $type, handle: $handle }) { id handle displayName: field(key: \"name\") { value } } missing: metaobject(handle: { type: $type, handle: \"nope\" }) { id } draft: metaobject(handle: { type: $type, handle: \"hidden\" }) { id } none: metaobjects(type: \"no_such_type\", first: 5) { nodes { id } } }",
+  "variables": {
+    "type": "swatch",
+    "handle": "red"
+  },
+  "response": {
+    "data": {
+      "metaobject": {
+        "id": "gid://shopify/Metaobject/9100000000041",
+        "handle": "red",
+        "displayName": {
+          "value": "Red"
+        }
+      },
+      "missing": null,
+      "draft": null,
+      "none": {
+        "nodes": []
+      }
+    }
+  }
+}

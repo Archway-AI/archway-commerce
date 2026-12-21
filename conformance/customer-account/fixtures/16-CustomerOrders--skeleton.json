@@ -1,0 +1,46 @@
+{
+  "source": "Shopify/hydrogen branch 2026-04 templates/skeleton/app/graphql/customer-account/CustomerOrdersQuery.ts",
+  "note": null,
+  "kind": "graphql",
+  "query": "fragment OrderItem on Order {\n  totalPrice {\n    amount\n    currencyCode\n  }\n  financialStatus\n  fulfillmentStatus\n  fulfillments(first: 1) {\n    nodes {\n      status\n    }\n  }\n  id\n  number\n  confirmationNumber\n  processedAt\n}\nfragment CustomerOrders on Customer {\n  orders(\n    sortKey: PROCESSED_AT,\n    reverse: true,\n    first: $first,\n    last: $last,\n    before: $startCursor,\n    after: $endCursor,\n    query: $query\n  ) {\n    nodes {\n      ...OrderItem\n    }\n    pageInfo {\n      hasPreviousPage\n      hasNextPage\n      endCursor\n      startCursor\n    }\n  }\n}\nquery CustomerOrders(\n  $endCursor: String\n  $first: Int\n  $last: Int\n  $startCursor: String\n  $query: String\n  $language: LanguageCode\n) @inContext(language: $language) {\n  customer {\n    ...CustomerOrders\n  }\n}",
+  "variables": {
+    "first": 20,
+    "language": "EN"
+  },
+  "response": {
+    "data": {
+      "customer": {
+        "orders": {
+          "nodes": [
+            {
+              "totalPrice": {
+                "amount": "15.0",
+                "currencyCode": "CAD"
+              },
+              "financialStatus": "PARTIALLY_REFUNDED",
+              "fulfillmentStatus": "FULFILLED",
+              "fulfillments": {
+                "nodes": [
+                  {
+                    "status": "SUCCESS"
+                  }
+                ]
+              },
+              "id": "gid://shopify/Order/1000000000000002?key=0123456789abcdef0123456789abcdef",
+              "number": 1001,
+              "confirmationNumber": "K4N8Q2ZP7",
+              "processedAt": "2026-12-06T14:54:44Z"
+            }
+          ],
+          "pageInfo": {
+            "hasPreviousPage": false,
+            "hasNextPage": false,
+            "endCursor": "eyJsYXN0X2lkIjoxfQ==",
+            "startCursor": "eyJsYXN0X2lkIjoxfQ=="
+          }
+        }
+      }
+    }
+  },
+  "capture": {}
+}

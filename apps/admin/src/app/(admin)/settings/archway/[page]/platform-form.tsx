@@ -1,0 +1,144 @@
+"use client";
+
+// An Archway Commerce settings page's cards, from the engine's registry (src/shop/settings-registry.ts). Plain settings save together through
+// the shared save bar. For secrets, show whether a value exists and allow replacement without reading the value back.
+import { useState, type FormEvent } from "react";
+import { SaveBar } from "../../../../../components/save-bar.tsx";
+import { Field, SaveNotice, SelectInput, TextInput, saveSettings, useSettingsForm, type SaveOutcome } from "../../../../../components/settings-kit.tsx";
+import { NoticeBanner, Pill, SectionCard, primaryButton, secondaryButton } from "../../../../../components/settings-screen.tsx";
+import { saveSeparateCredential, type SeparateCredentialSave } from "../../../../../components/save-bound-credential.ts";
+import { useSettingsWrite } from "../../../../../components/use-settings-write.ts";
+import { settingsPatchBody, visibleSections } from "../../../../../lib/platform-settings.ts";
+import type { SettingsPageView, SettingsSection } from "../../../../../lib/settings-types.ts";
+
+type Field = SettingsSection["fields"][number];
+const idOf = (name: string) => `setting-${name.replace(".", "-")}`;
+
+/** A stored value the engine ignores, beside its field. It reads as unset until the merchant saves a good one. */
+function NotInUse({ reason }: { reason: string | undefined }) {
+  if (!reason) return null;
+  return <p role="status" className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted"><Pill tone="warning">{`Not in use: ${reason}`}</Pill>The engine ignores the stored value. Save a valid one to use it.</p>;
+}
+
+export function PlatformForm({ view }: { view: SettingsPageView }) {
+  const opened = Object.fromEntries(Object.entries(view.settings).map(([name, value]) => [
+    name, name === "email.provider" ? (value || "log").trim().toLowerCase() : value ?? "",
+  ]));
+  const [replacement, setReplacement] = useState<{ key: string; name: string; value: string; destination: unknown } | null>(null);
+  const [separate, setSeparate] = useState<SeparateCredentialSave | null>(null);
+  const [credentialApproval, setCredentialApproval] = useState<SaveOutcome | null>(null);
+  const form = useSettingsForm<Record<string, string>>(opened, async (current, changed) => {
+    if (!replacement?.value.trim()) return saveSettings("/settings", "PATCH", settingsPatchBody(current, changed));
+    const { name, destination, value } = replacement;
+    const fields = view.destinationFields[name]!;
+    const moving = changed.some(key => fields.includes(key));
+    const body = { name, value: value.trim(), destination, ...(moving ? { destinationSettings: settingsPatchBody(current, fields) } : {}) };
+    const credential = separate ? null : await saveSettings("/settings/secrets", "POST", body, replacement.key);
+    if (!credential || (credential.kind === "error" && credential.code === "separate_approvals")) {
+      const request = separate ?? { key: replacement.key, settings: settingsPatchBody(current, [...new Set([...changed, ...fields])]),
+        expected: Object.fromEntries(fields.map(field => [field, current[field]?.trim() || null])) };
+      setSeparate(request);
+      const { outcome, submitted } = await saveSeparateCredential(view.id, name, value.trim(), request);
+      if (submitted) { setReplacement(null); setSeparate(null); }
+      else if (outcome.kind === "approval") setSeparate({ ...request, approvalId: outcome.requestId });
+      return outcome;
+    }
+    if (credential.kind !== "saved" && credential.kind !== "approval") return credential;
+    setReplacement(null);
+    const remaining = changed.filter(key => !fields.includes(key));
+    if (!remaining.length) return credential;
+    // Unrelated fields retain their own governed settings action. A retry submits only the part still outstanding.
+    setCredentialApproval(credential.kind === "approval" ? credential : null);
+    const result = await saveSettings("/settings", "PATCH", settingsPatchBody(current, remaining));
+    if (result.kind === "error") return { ...result, applied: changed.filter(key => fields.includes(key)) };
+    return result;
+  });
+  const sections = visibleSections(view.sections, form.values);
+
+  return (
+    <div className="space-y-3">
+      <SaveBar dirty={form.dirty || !!replacement?.value.trim()} saving={form.busy} onSave={form.submit} onDiscard={() => { form.discard(); setReplacement(null); setSeparate(null); }} action="cm.shop.settings_update" />
+      <SaveNotice outcome={credentialApproval} onReload={form.reload} />
+      <SaveNotice outcome={form.outcome} onReload={form.reload} />
+      {separate && <p role="status" className="text-sm text-muted">The replacement is held on this page. After the destination is saved and approved, choose Save to finish.</p>}
+      {sections.map((section) => (
+        <SectionCard key={section.title} title={section.title} description={section.description}>
+          <fieldset disabled={form.busy || !!separate} className="grid gap-4 sm:grid-cols-2">
+            {section.fields.map((field) => field.input === "secret"
+              ? <SecretField key={field.name} field={field} isSet={view.secrets[field.name] ?? false} notInUse={view.ignored?.[field.name]} draft={view.destinationFields[field.name] ? {
+                value: replacement?.name === field.name ? replacement.value : null,
+                set: value => setReplacement(previous => value === null ? null : { key: crypto.randomUUID(), name: field.name, value,
+                  destination: previous?.name === field.name ? previous.destination : view.destinations[field.name] }),
+              } : undefined} />
+              : <SettingField key={field.name} field={field} value={form.values[field.name] ?? ""} error={form.fieldErrors[field.name]} notInUse={view.ignored?.[field.name]} onChange={(v) => {
+                  form.set(field.name, v);
+                  setReplacement(draft => draft ? { ...draft, key: crypto.randomUUID() } : null);
+                }} />)}
+          </fieldset>
+        </SectionCard>
+      ))}
+    </div>
+  );
+}
+
+function SettingField({ field, value, error, notInUse, onChange }: { field: Field; value: string; error: string | undefined; notInUse: string | undefined; onChange: (v: string) => void }) {
+  const id = idOf(field.name);
+  if (typeof field.input === "string") {
+    const maskKey = field.name === "stripe.publishableKey" && !value.startsWith("pk_");
+    return (
+      <Field id={id} label={field.label} help={field.help} error={error}>
+        <TextInput id={id} type={maskKey ? "password" : field.input === "url" ? "url" : "text"} value={value} onChange={onChange} error={error} />
+        <NotInUse reason={notInUse} />
+      </Field>
+    );
+  }
+  let options = field.input;
+  if (field.name !== "email.provider") options = [{ value: "", label: "Not set" }, ...options];
+  else if (!options.some(option => option.value === value)) options = [{ value, label: "Unsupported email service" }, ...options];
+  return (
+    <Field id={id} label={field.label} help={field.help} error={error}>
+      <SelectInput id={id} value={value} onChange={onChange} options={options} />
+      <NotInUse reason={notInUse} />
+    </Field>
+  );
+}
+
+function SecretField({ field, isSet, notInUse, draft }: { field: Field; isSet: boolean; notInUse: string | undefined; draft: { value: string | null; set: (value: string | null) => void } | undefined }) {
+  const write = useSettingsWrite();
+  const [localValue, setLocalValue] = useState<string | null>(null);
+  const value = draft ? draft.value : localValue;
+  const setValue = draft?.set ?? setLocalValue;
+  const id = idOf(field.name);
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (!value?.trim()) return;
+    const result = await write.run("/settings/secrets", { body: { name: field.name, value: value.trim() } }, "Saved. It is stored encrypted and is not shown again.");
+    if (result.kind === "ok" || result.kind === "pending") setValue(null);
+  }
+
+  const editor = value !== null && <>
+    <label htmlFor={id} className="sr-only">{field.label}</label>
+    <TextInput id={id} type="password" value={value} onChange={setValue} />
+    <div className="flex gap-2">
+      {!draft && <button type="submit" disabled={write.busy || !value.trim()} className={primaryButton}>{write.busy ? "Saving…" : "Save"}</button>}
+      <button type="button" onClick={() => setValue(null)} className={secondaryButton}>Cancel</button>
+    </div>
+  </>;
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-fg">{field.label}</span>
+        <Pill tone={isSet ? "success" : "neutral"}>{isSet ? "Set" : "Not set"}</Pill>
+      </div>
+      <NotInUse reason={notInUse} />
+      <NoticeBanner notice={write.notice} />
+      {value === null ? (
+        <button type="button" onClick={() => setValue("")} className={secondaryButton} aria-label={`${isSet ? "Replace" : "Add"} ${field.label.toLowerCase()}`}>
+          {isSet ? "Replace" : "Add"}
+        </button>
+      ) : draft ? <div className="space-y-2">{editor}</div> : <form onSubmit={save} className="space-y-2" noValidate>{editor}</form>}
+      {field.help && <p className="text-xs text-muted">{field.help}</p>}
+    </div>
+  );
+}

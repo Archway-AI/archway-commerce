@@ -1,0 +1,43 @@
+// GET /feeds/:platform/products.csv|json|jsonl — what Merchant Center, Commerce Manager, and ACP agents fetch. The shop is named by its storefront access token, in the
+// X-Shopify-Storefront-Access-Token header or the `token` query parameter (a scheduled fetch cannot always set headers). The feed holds only what the
+// Storefront API already shows anyone (the same visibility rule, and availability as in stock / limited / out of stock, never a quantity), which is why the storefront token, not an admin credential, opens it.
+import { clientRetryAfter, throttled } from "../http/client-limit.ts";
+import { makeLimiter } from "../orders/rate-limit.ts";
+import { Hono } from "hono";
+import { resolveByStorefrontToken } from "../shop/resolve.ts";
+import type { Db } from "../db/client.ts";
+import { bindOrg, orgScope } from "../db/org-scope.ts";
+import { acpFeedProducts, feedRows, toAcpJsonl, toCsv, toJson } from "./feed.ts";
+import type { Platform } from "./feed.ts";
+
+export function feedRoutes(db: Db, url: string | (() => string), limiter = makeLimiter): Hono {
+  const app = new Hono();
+  const perClient = limiter({ name: "product-feed", max: 30, windowMs: 60_000 });
+  app.use("*", orgScope());
+  app.get("/feeds/:platform/:file", async (c) => {
+    const platform = c.req.param("platform");
+    const ext = /^products\.(csv|json|jsonl)$/.exec(c.req.param("file"))?.[1];
+    if (!ext) return c.json({ error: "not found" }, 404);
+    if (platform !== "google" && platform !== "meta" && platform !== "acp") return c.json({ error: "the platform is google, meta or acp" }, 404);
+    if (ext === "jsonl" && platform !== "acp") return c.json({ error: "jsonl is only served for the acp feed" }, 404);
+    const token = c.req.header("X-Shopify-Storefront-Access-Token") ?? c.req.header("Shopify-Storefront-Private-Token") ?? c.req.query("token");
+    const orgId = await resolveByStorefrontToken(db, token);
+    if (!orgId) return c.json({ error: "unknown storefront access token" }, 401);
+    bindOrg(orgId);
+    const wait = await clientRetryAfter(c, perClient, orgId);
+    if (wait) return throttled(c, wait);
+    const storefrontUrl = typeof url === "function" ? url() : url;
+    c.header("Cache-Control", "private, max-age=300");
+    c.header("Referrer-Policy", "no-referrer");
+    c.header("X-Content-Type-Options", "nosniff");
+    if (platform === "acp" && (ext === "jsonl" || ext === "json")) {
+      const feed = await acpFeedProducts(db, orgId, storefrontUrl);
+      if (ext === "jsonl") return c.body(toAcpJsonl(feed.products), 200, { "content-type": "application/x-ndjson; charset=utf-8" });
+      return c.body(JSON.stringify(feed), 200, { "content-type": "application/json; charset=utf-8" });
+    }
+    const rows = await feedRows(db, orgId, { storefrontUrl, platform: platform as Platform });
+    if (ext === "json") return c.body(toJson(rows), 200, { "content-type": "application/json; charset=utf-8" });
+    return c.body(toCsv(rows, platform as Platform), 200, { "content-type": "text/csv; charset=utf-8" });
+  });
+  return app;
+}

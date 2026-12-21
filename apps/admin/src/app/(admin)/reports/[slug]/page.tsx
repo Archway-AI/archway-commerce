@@ -1,0 +1,842 @@
+import type { Metadata } from "next";
+import Link from "next/link";
+import { notFound } from "next/navigation";
+import { Download } from "lucide-react";
+import { BUTTON_PRIMARY, Page } from "../../../../components/page.tsx";
+import { TimeSeriesChart } from "../../../../components/analytics-charts.tsx";
+import { Card, EmptyState, StatCard, StatusBadge } from "../../../../components/ui.tsx";
+import {
+  buildReportQueryString,
+  DATE_PRESETS,
+  formatCalendarDate,
+  formatPercent,
+  resolveDateRange,
+  resolveIntervalOption,
+} from "../../../../lib/analytics-helpers.ts";
+import { engineOrgFetch } from "../../../../lib/engine.ts";
+import type {
+  AverageOrderValueReportResponse,
+  InventoryValueReportResponse,
+  LocationsListResponse,
+  LowStockReportResponse,
+  OrdersOverTimeReportResponse,
+  ReportCatalogResponse,
+  ReturningCustomerRateReportResponse,
+  SalesByChannelReportResponse,
+  SalesByDiscountReportResponse,
+  SalesByProductReportResponse,
+  SalesOverTimeReportResponse,
+  SessionsReportResponse,
+} from "../../../../lib/engine-types.ts";
+import { formatMoney } from "../../../../lib/format.ts";
+import { requireServerSession } from "../../../../lib/principal.ts";
+import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+
+export const dynamic = "force-dynamic";
+
+type ReportSearchParams = {
+  preset?: string;
+  from?: string;
+  to?: string;
+  interval?: string;
+  locationId?: string;
+};
+
+export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {
+  const { slug } = await params;
+  const label = slug
+    .split("-")
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+  return { title: `${label} · Reports` };
+}
+
+export default async function ReportDetailPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ slug: string }>;
+  searchParams: Promise<ReportSearchParams>;
+}) {
+  const session = await requireServerSession();
+  const { slug } = await params;
+  const sp = await searchParams;
+
+  const catalogRes = await engineOrgFetch<ReportCatalogResponse>(session, "/reports");
+  const def = catalogRes.ok ? catalogRes.data.reports.find((r) => r.slug === slug) : null;
+  if (catalogRes.ok && !def) {
+    notFound();
+  }
+
+  const { preset, from, to } = resolveDateRange(sp);
+  const interval = resolveIntervalOption(sp.interval, from, to);
+  const locationId = (sp.locationId ?? "").trim();
+
+  const qs = buildReportQueryString({
+    from: def?.supportsDateRange ? from : undefined,
+    to: def?.supportsDateRange ? to : undefined,
+    interval: def?.supportsInterval ? interval : undefined,
+    locationId: def?.supportsLocationFilter && locationId ? locationId : undefined,
+  });
+
+  const endpoint = def ? `${def.endpoint}${qs}` : `/reports/${slug}${qs}`;
+  const csvHref = `/api/admin${def ? def.csvEndpoint : `/reports/${slug}.csv`}${qs}`;
+
+  const [reportRes, locationsRes] = await Promise.all([
+    engineOrgFetch<unknown>(session, endpoint),
+    def?.supportsLocationFilter
+      ? engineOrgFetch<LocationsListResponse>(session, "/locations")
+      : Promise.resolve(null),
+  ]);
+
+  const currency =
+    (reportRes.ok && typeof (reportRes.data as { currency?: string | null }).currency === "string"
+      ? (reportRes.data as { currency: string }).currency
+      : null) ?? session.principal.currency;
+  const fmtMoney = (v: number | null | undefined) => formatMoney(v, currency);
+  const fmtMoneyAxis = (v: number) => formatMoney(Math.round(v), currency);
+  const fmtInt = (v: number) => Math.round(v).toLocaleString("en-US");
+  const locations = locationsRes && locationsRes.ok ? locationsRes.data.locations : [];
+
+  return (
+    <Page
+      title={def?.name ?? slug}
+      breadcrumb={[{ label: "Reports", href: "/reports" }]}
+      subtitle={def ? def.category : undefined}
+      primary={
+        <a href={csvHref} download className={BUTTON_PRIMARY}>
+          <Download className="size-4" aria-hidden="true" />
+          Export CSV
+        </a>
+      }
+    >
+    <div className="space-y-5">
+      {/* Filter bar (date range / interval / location) */}
+      {(def?.supportsDateRange || def?.supportsLocationFilter) && (
+        <section className="rounded-[var(--radius-lg)] border border-line bg-surface p-3.5">
+          <form method="get" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            {def.supportsDateRange && (
+              <>
+                <div>
+                  <label htmlFor="rpt-preset" className="mb-1 block text-xs font-medium text-muted">
+                    Date range
+                  </label>
+                  <NativeSelect
+                    id="rpt-preset"
+                    name="preset"
+                    defaultValue={preset}
+                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
+                  >
+                    {DATE_PRESETS.map((p) => (
+                      <option key={p.key} value={p.key}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </NativeSelect>
+                </div>
+                <div>
+                  <label htmlFor="rpt-from" className="mb-1 block text-xs font-medium text-muted">
+                    From
+                  </label>
+                  <input
+                    id="rpt-from"
+                    name="from"
+                    type="date"
+                    defaultValue={from}
+                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="rpt-to" className="mb-1 block text-xs font-medium text-muted">
+                    To
+                  </label>
+                  <input
+                    id="rpt-to"
+                    name="to"
+                    type="date"
+                    defaultValue={to}
+                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
+                  />
+                </div>
+              </>
+            )}
+
+            {def.supportsInterval && (
+              <div>
+                <label htmlFor="rpt-interval" className="mb-1 block text-xs font-medium text-muted">
+                  Group by
+                </label>
+                <NativeSelect
+                  id="rpt-interval"
+                  name="interval"
+                  defaultValue={interval}
+                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
+                >
+                  <option value="day">Day</option>
+                  <option value="week">Week</option>
+                  <option value="month">Month</option>
+                </NativeSelect>
+              </div>
+            )}
+
+            {def.supportsLocationFilter && (
+              <div className="sm:col-span-2">
+                <label htmlFor="rpt-location" className="mb-1 block text-xs font-medium text-muted">
+                  Location
+                </label>
+                <NativeSelect
+                  id="rpt-location"
+                  name="locationId"
+                  defaultValue={locationId}
+                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
+                >
+                  <option value="">All locations</option>
+                  {locations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </div>
+            )}
+
+            <div className="flex items-end gap-2">
+              <button
+                type="submit"
+                className="flex-1 rounded-[var(--radius-sm)] bg-primary px-3 min-h-8 py-1 text-sm font-medium text-on-primary hover:bg-primary-hover"
+              >
+                Apply
+              </button>
+              <Link
+                href={`/reports/${slug}`}
+                className="inline-flex min-h-8 items-center justify-center rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 py-1 text-sm font-medium text-fg hover:bg-hover"
+              >
+                Reset
+              </Link>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {!reportRes.ok && (
+        <div role="alert" className="banner banner-err">
+          Could not load report: {reportRes.error}
+        </div>
+      )}
+
+      {reportRes.ok && slug === "sales-over-time" && (
+        <SalesOverTimeView data={reportRes.data as SalesOverTimeReportResponse} fmtMoney={fmtMoney} fmtMoneyAxis={fmtMoneyAxis} />
+      )}
+      {reportRes.ok && (slug === "sales-by-product" || slug === "sales-by-variant") && (
+        <SalesByProductView data={reportRes.data as SalesByProductReportResponse} isVariant={slug === "sales-by-variant"} fmtMoney={fmtMoney} />
+      )}
+      {reportRes.ok && slug === "sales-by-discount" && (
+        <SalesByDiscountView data={reportRes.data as SalesByDiscountReportResponse} fmtMoney={fmtMoney} />
+      )}
+      {reportRes.ok && slug === "sales-by-channel" && (
+        <SalesByChannelView data={reportRes.data as SalesByChannelReportResponse} fmtMoney={fmtMoney} />
+      )}
+      {reportRes.ok && slug === "orders-over-time" && (
+        <OrdersOverTimeView data={reportRes.data as OrdersOverTimeReportResponse} fmtInt={fmtInt} />
+      )}
+      {reportRes.ok && slug === "inventory-value" && (
+        <InventoryValueView data={reportRes.data as InventoryValueReportResponse} fmtMoney={fmtMoney} />
+      )}
+      {reportRes.ok && slug === "average-order-value" && (
+        <AverageOrderValueView data={reportRes.data as AverageOrderValueReportResponse} fmtMoney={fmtMoney} fmtMoneyAxis={fmtMoneyAxis} />
+      )}
+      {reportRes.ok && slug === "returning-customer-rate" && (
+        <ReturningCustomerView data={reportRes.data as ReturningCustomerRateReportResponse} />
+      )}
+      {reportRes.ok && slug === "sessions" && (
+        <SessionsView data={reportRes.data as SessionsReportResponse} fmtInt={fmtInt} />
+      )}
+      {reportRes.ok && slug === "low-stock" && (
+        <LowStockView data={reportRes.data as LowStockReportResponse} />
+      )}
+    </div>
+    </Page>
+  );
+}
+
+function SalesOverTimeView({
+  data,
+  fmtMoney,
+  fmtMoneyAxis,
+}: {
+  data: SalesOverTimeReportResponse;
+  fmtMoney: (v: number | null | undefined) => string;
+  fmtMoneyAxis: (v: number) => string;
+}) {
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard label="Total sales" value={fmtMoney(data.totals.total_sales)} />
+        <StatCard label="Net sales" value={fmtMoney(data.totals.net_sales)} />
+        <StatCard label="Orders" value={data.totals.orders.toLocaleString("en-US")} />
+        <StatCard label="Units sold" value={data.totals.units_sold.toLocaleString("en-US")} />
+      </div>
+
+      <Card title="Total sales over time">
+        <TimeSeriesChart
+          title="Total sales over time"
+          current={data.rows.map((r) => ({ label: r.date, value: r.total_sales }))}
+          formatValue={fmtMoneyAxis}
+          height={180}
+        />
+      </Card>
+
+      <DataTableCard empty={data.rows.length === 0}>
+        <table className="w-full border-collapse text-left text-sm tabular-nums">
+          <thead>
+            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+              <th className="px-4 py-2.5">Date</th>
+              <th className="px-4 py-2.5 text-right">Orders</th>
+              <th className="px-4 py-2.5 text-right">Units sold</th>
+              <th className="px-4 py-2.5 text-right">Gross sales</th>
+              <th className="px-4 py-2.5 text-right">Discounts</th>
+              <th className="px-4 py-2.5 text-right">Returns</th>
+              <th className="px-4 py-2.5 text-right">Net sales</th>
+              <th className="px-4 py-2.5 text-right">Shipping</th>
+              <th className="px-4 py-2.5 text-right">Taxes</th>
+              <th className="px-4 py-2.5 text-right">Total sales</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.rows.map((r) => (
+              <tr key={r.date} className="hover:bg-hover">
+                <td className="whitespace-nowrap px-4 py-2.5 font-medium text-fg">{formatCalendarDate(r.date)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.units_sold}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.gross_sales)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.discounts > 0 ? -r.discounts : 0)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.returns > 0 ? -r.returns : 0)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.net_sales)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.shipping)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.taxes)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{fmtMoney(r.total_sales)}</td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr className="border-t border-line-strong bg-surface-strong font-semibold text-fg">
+              <td className="px-4 py-2.5">Summary</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.orders}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.units_sold}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.gross_sales)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.discounts > 0 ? -data.totals.discounts : 0)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.returns > 0 ? -data.totals.returns : 0)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.net_sales)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.shipping)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.taxes)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.total_sales)}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </DataTableCard>
+    </div>
+  );
+}
+
+function SalesByProductView({
+  data,
+  isVariant,
+  fmtMoney,
+}: {
+  data: SalesByProductReportResponse;
+  isVariant: boolean;
+  fmtMoney: (v: number | null | undefined) => string;
+}) {
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard label="Units sold" value={data.totals.units_sold.toLocaleString("en-US")} />
+        <StatCard label="Gross sales" value={fmtMoney(data.totals.gross_sales)} />
+        <StatCard label="Discounts" value={fmtMoney(data.totals.discounts > 0 ? -data.totals.discounts : 0)} />
+        <StatCard label="Net sales" value={fmtMoney(data.totals.net_sales)} />
+      </div>
+
+      {data.reconciliation.unattributed_returns !== 0 && (
+        <div role="status" className="banner banner-info">
+          {fmtMoney(data.reconciliation.unattributed_returns)} in order-level refunds were issued without specific line items and are not attributed to individual products.
+        </div>
+      )}
+
+      {data.reconciliation.return_fees_in_returns !== undefined && (
+        <div role="status" className="banner banner-info">
+          {fmtMoney(data.reconciliation.return_fees_in_returns)} in return fees were kept from returned items. They are in the sales report&apos;s returns, not in a product&apos;s.
+        </div>
+      )}
+
+      <DataTableCard empty={data.rows.length === 0}>
+        <table className="w-full border-collapse text-left text-sm tabular-nums">
+          <thead>
+            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+              <th className="px-4 py-2.5">Product</th>
+              {isVariant && <th className="px-4 py-2.5">Variant</th>}
+              {isVariant && <th className="px-4 py-2.5">SKU</th>}
+              <th className="px-4 py-2.5 text-right">Orders</th>
+              <th className="px-4 py-2.5 text-right">Units sold</th>
+              <th className="px-4 py-2.5 text-right">Gross sales</th>
+              <th className="px-4 py-2.5 text-right">Discounts</th>
+              <th className="px-4 py-2.5 text-right">Returns</th>
+              <th className="px-4 py-2.5 text-right">Net sales</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.rows.map((r, idx) => (
+              <tr key={r.product_id ?? r.variant_id ?? idx} className="hover:bg-hover">
+                <td className="px-4 py-2.5 font-medium text-fg">{r.product_title}</td>
+                {isVariant && <td className="px-4 py-2.5 text-muted">{r.variant_title ?? "—"}</td>}
+                {isVariant && <td className="px-4 py-2.5 font-mono text-xs text-muted">{r.sku ?? "—"}</td>}
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.units_sold}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.gross_sales)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.discounts > 0 ? -r.discounts : 0)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.returns > 0 ? -r.returns : 0)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{fmtMoney(r.net_sales)}</td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr className="border-t border-line-strong bg-surface-strong font-semibold text-fg">
+              <td className="px-4 py-2.5" colSpan={isVariant ? 3 : 1}>Summary</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">—</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.units_sold}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.gross_sales)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.discounts > 0 ? -data.totals.discounts : 0)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.returns > 0 ? -data.totals.returns : 0)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.net_sales)}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </DataTableCard>
+    </div>
+  );
+}
+
+function SalesByDiscountView({
+  data,
+  fmtMoney,
+}: {
+  data: SalesByDiscountReportResponse;
+  fmtMoney: (v: number | null | undefined) => string;
+}) {
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard label="Discounted orders" value={data.totals.orders.toLocaleString("en-US")} />
+        <StatCard label="Total discounts" value={fmtMoney(data.totals.discounts > 0 ? -data.totals.discounts : 0)} />
+        <StatCard label="Net sales" value={fmtMoney(data.totals.net_sales)} />
+        <StatCard label="Total sales" value={fmtMoney(data.totals.total_sales)} />
+      </div>
+
+      <DataTableCard empty={data.rows.length === 0}>
+        <table className="w-full border-collapse text-left text-sm tabular-nums">
+          <thead>
+            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+              <th className="px-4 py-2.5">Discount</th>
+              <th className="px-4 py-2.5">Method</th>
+              <th className="px-4 py-2.5">Type</th>
+              <th className="px-4 py-2.5 text-right">Orders</th>
+              <th className="px-4 py-2.5 text-right">Gross sales</th>
+              <th className="px-4 py-2.5 text-right">Discounts</th>
+              <th className="px-4 py-2.5 text-right">Net sales</th>
+              <th className="px-4 py-2.5 text-right">Total sales</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.rows.map((r) => (
+              <tr key={`${r.discount_id ?? r.code}`} className="hover:bg-hover">
+                <td className="px-4 py-2.5">
+                  <p className="font-medium text-fg">{r.title}</p>
+                  <p className="font-mono text-xs text-muted">{r.code}</p>
+                </td>
+                <td className="px-4 py-2.5">
+                  <StatusBadge label={r.method} tone="neutral" />
+                </td>
+                <td className="px-4 py-2.5 text-xs capitalize text-muted">{r.kind.replace(/_/g, " ")}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.gross_sales)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.discounts > 0 ? -r.discounts : 0)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.net_sales)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{fmtMoney(r.total_sales)}</td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr className="border-t border-line-strong bg-surface-strong font-semibold text-fg">
+              <td className="px-4 py-2.5" colSpan={3}>Summary</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.orders}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.gross_sales)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.discounts > 0 ? -data.totals.discounts : 0)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.net_sales)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.total_sales)}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </DataTableCard>
+    </div>
+  );
+}
+
+function SalesByChannelView({
+  data,
+  fmtMoney,
+}: {
+  data: SalesByChannelReportResponse;
+  fmtMoney: (v: number | null | undefined) => string;
+}) {
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard label="Channels" value={String(data.rows.length)} />
+        <StatCard label="Orders" value={data.totals.orders.toLocaleString("en-US")} />
+        <StatCard label="Net sales" value={fmtMoney(data.totals.net_sales)} />
+        <StatCard label="Total sales" value={fmtMoney(data.totals.total_sales)} />
+      </div>
+
+      <DataTableCard empty={data.rows.length === 0}>
+        <table className="w-full border-collapse text-left text-sm tabular-nums">
+          <thead>
+            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+              <th className="px-4 py-2.5">Sales channel</th>
+              <th className="px-4 py-2.5">Type</th>
+              <th className="px-4 py-2.5 text-right">Orders</th>
+              <th className="px-4 py-2.5 text-right">Units sold</th>
+              <th className="px-4 py-2.5 text-right">Gross sales</th>
+              <th className="px-4 py-2.5 text-right">Discounts</th>
+              <th className="px-4 py-2.5 text-right">Returns</th>
+              <th className="px-4 py-2.5 text-right">Total sales</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.rows.map((r) => (
+              <tr key={`${r.channel_type}:${r.channel}`} className="hover:bg-hover">
+                <td className="px-4 py-2.5 font-medium text-fg">{r.channel}</td>
+                <td className="px-4 py-2.5">
+                  <StatusBadge label={r.channel_type} tone={r.channel_type === "agent" ? "info" : "neutral"} />
+                </td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.units_sold}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.gross_sales)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.discounts > 0 ? -r.discounts : 0)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.returns > 0 ? -r.returns : 0)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{fmtMoney(r.total_sales)}</td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr className="border-t border-line-strong bg-surface-strong font-semibold text-fg">
+              <td className="px-4 py-2.5" colSpan={2}>Summary</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.orders}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.units_sold}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.gross_sales)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.discounts > 0 ? -data.totals.discounts : 0)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.returns > 0 ? -data.totals.returns : 0)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.total_sales)}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </DataTableCard>
+    </div>
+  );
+}
+
+function OrdersOverTimeView({
+  data,
+  fmtInt,
+}: {
+  data: OrdersOverTimeReportResponse;
+  fmtInt: (v: number) => string;
+}) {
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard label="Total orders" value={data.totals.orders.toLocaleString("en-US")} />
+        <StatCard label="Active orders" value={data.totals.active_orders.toLocaleString("en-US")} />
+        <StatCard label="Cancelled" value={data.totals.cancelled_orders.toLocaleString("en-US")} />
+        <StatCard label="Units sold" value={data.totals.units_sold.toLocaleString("en-US")} />
+      </div>
+
+      <Card title="Orders over time">
+        <TimeSeriesChart
+          title="Orders over time"
+          current={data.rows.map((r) => ({ label: r.date, value: r.orders }))}
+          formatValue={fmtInt}
+          height={180}
+        />
+      </Card>
+
+      <DataTableCard empty={data.rows.length === 0}>
+        <table className="w-full border-collapse text-left text-sm tabular-nums">
+          <thead>
+            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+              <th className="px-4 py-2.5">Date</th>
+              <th className="px-4 py-2.5 text-right">Orders</th>
+              <th className="px-4 py-2.5 text-right">Active</th>
+              <th className="px-4 py-2.5 text-right">Paid</th>
+              <th className="px-4 py-2.5 text-right">Cancelled</th>
+              <th className="px-4 py-2.5 text-right">Units sold</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.rows.map((r) => (
+              <tr key={r.date} className="hover:bg-hover">
+                <td className="whitespace-nowrap px-4 py-2.5 font-medium text-fg">{formatCalendarDate(r.date)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{r.orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.active_orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.paid_orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{r.cancelled_orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.units_sold}</td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr className="border-t border-line-strong bg-surface-strong font-semibold text-fg">
+              <td className="px-4 py-2.5">Summary</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.orders}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.active_orders}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.paid_orders}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.cancelled_orders}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.units_sold}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </DataTableCard>
+    </div>
+  );
+}
+
+function InventoryValueView({
+  data,
+  fmtMoney,
+}: {
+  data: InventoryValueReportResponse;
+  fmtMoney: (v: number | null | undefined) => string;
+}) {
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard label="Inventory value" value={fmtMoney(data.totals.inventory_value)} hint="Valued at variant price" />
+        <StatCard label="On hand" value={data.totals.on_hand.toLocaleString("en-US")} />
+        <StatCard label="Available" value={data.totals.available.toLocaleString("en-US")} />
+        <StatCard label="Incoming" value={data.totals.incoming.toLocaleString("en-US")} />
+      </div>
+
+      <DataTableCard empty={data.rows.length === 0}>
+        <table className="w-full border-collapse text-left text-sm tabular-nums">
+          <thead>
+            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+              <th className="px-4 py-2.5">Product</th>
+              <th className="px-4 py-2.5">Variant</th>
+              <th className="px-4 py-2.5">SKU</th>
+              <th className="px-4 py-2.5">Location</th>
+              <th className="px-4 py-2.5 text-right">Price</th>
+              <th className="px-4 py-2.5 text-right">On hand</th>
+              <th className="px-4 py-2.5 text-right">Available</th>
+              <th className="px-4 py-2.5 text-right">Incoming</th>
+              <th className="px-4 py-2.5 text-right">Inventory value</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.rows.map((r) => (
+              <tr key={`${r.variant_id}:${r.location_id}`} className="hover:bg-hover">
+                <td className="px-4 py-2.5 font-medium text-fg">{r.product_title}</td>
+                <td className="px-4 py-2.5 text-muted">{r.variant_title}</td>
+                <td className="px-4 py-2.5 font-mono text-xs text-muted">{r.sku ?? "—"}</td>
+                <td className="px-4 py-2.5 text-muted">{r.location}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.price)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.on_hand}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.available}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{r.incoming}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{fmtMoney(r.inventory_value)}</td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr className="border-t border-line-strong bg-surface-strong font-semibold text-fg">
+              <td className="px-4 py-2.5" colSpan={5}>Summary</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.on_hand}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.available}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.incoming}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.inventory_value)}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </DataTableCard>
+    </div>
+  );
+}
+
+function AverageOrderValueView({
+  data,
+  fmtMoney,
+  fmtMoneyAxis,
+}: {
+  data: AverageOrderValueReportResponse;
+  fmtMoney: (v: number | null | undefined) => string;
+  fmtMoneyAxis: (v: number) => string;
+}) {
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-3 sm:grid-cols-3">
+        <StatCard label="Average order value" value={data.totals.average_order_value !== null ? fmtMoney(data.totals.average_order_value) : "—"} />
+        <StatCard label="Orders" value={data.totals.orders.toLocaleString("en-US")} />
+        <StatCard label="Total sales" value={fmtMoney(data.totals.total_sales)} />
+      </div>
+      <Card title="Average order value over time">
+        <TimeSeriesChart
+          title="Average order value over time"
+          current={data.rows.filter((r) => r.average_order_value !== null).map((r) => ({ label: r.date, value: r.average_order_value! }))}
+          formatValue={fmtMoneyAxis}
+          height={180}
+        />
+      </Card>
+      <DataTableCard empty={data.rows.length === 0}>
+        <table className="w-full border-collapse text-left text-sm tabular-nums">
+          <thead>
+            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+              <th className="px-4 py-2.5">Date</th>
+              <th className="px-4 py-2.5 text-right">Orders</th>
+              <th className="px-4 py-2.5 text-right">Total sales</th>
+              <th className="px-4 py-2.5 text-right">Average order value</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.rows.map((r) => (
+              <tr key={r.date} className="hover:bg-hover">
+                <td className="px-4 py-2.5 font-medium text-fg">{formatCalendarDate(r.date)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.total_sales)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">
+                  {r.average_order_value !== null ? fmtMoney(r.average_order_value) : "—"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </DataTableCard>
+    </div>
+  );
+}
+
+function ReturningCustomerView({ data }: { data: ReturningCustomerRateReportResponse }) {
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-3 sm:grid-cols-3">
+        <StatCard label="Returning customer rate" value={formatPercent(data.totals.returning_customer_rate)} />
+        <StatCard label="Returning customers" value={data.totals.returning_customers.toLocaleString("en-US")} />
+        <StatCard label="Total ordering customers" value={data.totals.customers.toLocaleString("en-US")} />
+      </div>
+      <DataTableCard empty={data.rows.length === 0}>
+        <table className="w-full border-collapse text-left text-sm tabular-nums">
+          <thead>
+            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+              <th className="px-4 py-2.5">Date</th>
+              <th className="px-4 py-2.5 text-right">Customers</th>
+              <th className="px-4 py-2.5 text-right">Returning</th>
+              <th className="px-4 py-2.5 text-right">Returning rate</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.rows.map((r) => (
+              <tr key={r.date} className="hover:bg-hover">
+                <td className="px-4 py-2.5 font-medium text-fg">{formatCalendarDate(r.date)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.customers}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{r.returning_customers}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{formatPercent(r.returning_customer_rate)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </DataTableCard>
+    </div>
+  );
+}
+
+function SessionsView({ data, fmtInt }: { data: SessionsReportResponse; fmtInt: (v: number) => string }) {
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-3 sm:grid-cols-2">
+        <StatCard label="Total sessions" value={data.totals.sessions.toLocaleString("en-US")} />
+        <StatCard label="Reporting buckets" value={String(data.rows.length)} />
+      </div>
+      <Card title="Sessions over time">
+        <TimeSeriesChart
+          title="Sessions over time"
+          current={data.rows.map((r) => ({ label: r.date, value: r.sessions }))}
+          formatValue={fmtInt}
+          height={180}
+        />
+      </Card>
+      <DataTableCard empty={data.rows.length === 0}>
+        <table className="w-full border-collapse text-left text-sm tabular-nums">
+          <thead>
+            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+              <th className="px-4 py-2.5">Date</th>
+              <th className="px-4 py-2.5 text-right">Sessions</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.rows.map((r) => (
+              <tr key={r.date} className="hover:bg-hover">
+                <td className="px-4 py-2.5 font-medium text-fg">{formatCalendarDate(r.date)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{r.sessions}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </DataTableCard>
+    </div>
+  );
+}
+
+function LowStockView({ data }: { data: LowStockReportResponse }) {
+  return (
+    <DataTableCard empty={data.rows.length === 0}>
+      <table className="w-full border-collapse text-left text-sm tabular-nums">
+        <thead>
+          <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+            <th className="px-4 py-2.5">Product</th>
+            <th className="px-4 py-2.5">Variant</th>
+            <th className="px-4 py-2.5">SKU</th>
+            <th className="px-4 py-2.5">Location</th>
+            <th className="px-4 py-2.5 text-right">Available</th>
+            <th className="px-4 py-2.5 text-right">Threshold</th>
+            <th className="px-4 py-2.5 text-right">Incoming</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-line">
+          {data.rows.map((r) => (
+            <tr key={`${r.variant_id}:${r.location_id}`} className="hover:bg-hover">
+              <td className="px-4 py-2.5 font-medium text-fg">{r.product_title}</td>
+              <td className="px-4 py-2.5 text-muted">{r.variant_title}</td>
+              <td className="px-4 py-2.5 font-mono text-xs text-muted">{r.sku ?? "—"}</td>
+              <td className="px-4 py-2.5 text-muted">{r.location}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-danger">{r.available}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums text-muted">{r.threshold}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums text-muted">{r.incoming}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </DataTableCard>
+  );
+}
+
+function DataTableCard({ empty, children }: { empty: boolean; children: React.ReactNode }) {
+  if (empty) {
+    return (
+      <EmptyState
+        title="No rows for this selection"
+        description="Try widening the date range or adjusting filters."
+      />
+    );
+  }
+  return (
+    <section className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
+      <div className="overflow-x-auto">{children}</div>
+    </section>
+  );
+}

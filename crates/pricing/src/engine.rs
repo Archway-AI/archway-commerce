@@ -1,0 +1,687 @@
+//! The pricing rules. One pure function, `price`, turns a `Request` into a `Response`.
+//!
+//! Order of work, and why:
+//!  1. Line prices: a scheduled sale price replaces the list price while its window is open (it never raises a price).
+//!  2. Every candidate discount is judged on its own against the undiscounted lines. A rejected one keeps its reason.
+//!  3. Selection: the eligible candidates, best saving first, join the set when they can combine with every member
+//!     (both discounts must allow the other's class). A failed stage minimum removes that candidate and reopens selection.
+//!  4. Application: buy X get Y, then other product discounts, order, and shipping. Minimums use each stage's opening
+//!     balance. Each discount takes at most what the earlier ones left, so
+//!     the discounts together can never pass the subtotal and no line goes negative.
+//!  5. Shipping: the zone for the destination, the rates that fit, free-over thresholds, then free-shipping discounts.
+//!  6. Tax: zero, or the amount Stripe Tax reported. On a tax-inclusive market the prices, the discounts taken off them and shipping already
+//!     hold the tax: the total is what the shopper sees, the tax is the part of it that is tax, and the subtotal and shipping without that tax
+//!     are reported beside it (the stored net and tax of docs/payments-wave3-routing-tax-inclusive-adr.md section 2.1).
+//!  7. Gift cards: a payment, not a discount. They pay the total (items, shipping and tax) in the order entered, each up to its own
+//!     balance, and the total itself does not change. What is left to pay is never below zero, and never below the price of the
+//!     gift card lines: a gift card does not pay for a gift card (Shopify's rule). No discount applies to a gift card line either
+//!     (`matches`), so a card is always bought at its face value, in money.
+//!
+//! All sums use i128. Every input is held to the i64 range and the subtotal is checked once, so no product below can overflow
+//! (the biggest is two i64 values multiplied, which is under 2^127).
+
+use crate::model::*;
+use std::collections::BTreeSet;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug)]
+pub struct Failure {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn fail<T>(code: &'static str, message: &str) -> Result<T, Failure> {
+    Err(Failure { code, message: message.to_string() })
+}
+
+type R<T> = Result<T, Failure>;
+
+const MAX: i128 = i64::MAX as i128;
+
+const NOT_FOUND: &str = "DISCOUNT_NOT_FOUND";
+const INACTIVE: &str = "DISCOUNT_CURRENTLY_INACTIVE";
+const USAGE_LIMIT: &str = "DISCOUNT_USAGE_LIMIT_REACHED";
+const NOT_IN_RANGE: &str = "DISCOUNT_PURCHASE_NOT_IN_RANGE";
+const QUANTITY_NOT_IN_RANGE: &str = "DISCOUNT_QUANTITY_NOT_IN_RANGE";
+const NOT_HONOURED: &str = "DISCOUNT_CODE_NOT_HONOURED";
+const NO_ENTITLED_LINES: &str = "DISCOUNT_NO_ENTITLED_LINE_ITEMS";
+const NO_ENTITLED_SHIPPING: &str = "DISCOUNT_NO_ENTITLED_SHIPPING_LINES";
+const CUSTOMER_MISSING: &str = "DISCOUNT_ELIGIBLE_CUSTOMER_MISSING";
+const CUSTOMER_NOT_ELIGIBLE: &str = "DISCOUNT_CUSTOMER_NOT_ELIGIBLE";
+const CUSTOMER_USAGE_LIMIT: &str = "DISCOUNT_CUSTOMER_USAGE_LIMIT_REACHED";
+
+struct L<'a> {
+    src: &'a Line,
+    unit: i128,
+    sale: bool,
+    qty: i128,
+    subtotal: i128,
+    total: i128,
+    // A partial product discount disqualifies a buy unit, but only a free unit leaves the ordinary quantity count.
+    product_discounted: i128,
+    free: i128,
+    allocs: Vec<(usize, i128)>,
+}
+
+enum State {
+    Rejected(&'static str),
+    Eligible { potential: i128 },
+    Applied { amount: i128 },
+}
+
+struct Cand<'a> {
+    def: Option<&'a Discount>,
+    requested: Option<String>,
+    state: State,
+    shipping_amount: i128,
+}
+
+fn half_up(numerator: i128, denominator: i128) -> i128 {
+    (numerator + denominator / 2) / denominator
+}
+
+fn matches(scope: Scope, products: &[String], collections: &[String], line: &Line) -> bool {
+    if line.gift_card {
+        return false;
+    }
+    match scope {
+        Scope::All => true,
+        Scope::Products => products.iter().any(|p| *p == line.product_id),
+        Scope::Collections => line.collection_ids.iter().any(|c| collections.contains(c)),
+    }
+}
+
+fn buy_set(def: &Discount, lines: &[L]) -> Vec<usize> {
+    (0..lines.len()).filter(|&i| matches(def.applies_to, &def.product_ids, &def.collection_ids, lines[i].src)).collect()
+}
+
+fn get_set(def: &Discount, lines: &[L]) -> Vec<usize> {
+    if def.get_applies_to == Scope::All {
+        return buy_set(def, lines);
+    }
+    (0..lines.len()).filter(|&i| matches(def.get_applies_to, &def.get_product_ids, &def.get_collection_ids, lines[i].src)).collect()
+}
+
+fn minimum_failure(def: &Discount, lines: &[L], eligible: &[usize], base: &[i128]) -> Option<&'static str> {
+    let bxgy = def.kind == Kind::BuyXGetY;
+    if !bxgy && def.minimum_subtotal_minor.is_none() && def.minimum_quantity == 0 {
+        return None;
+    }
+    let (mut value, mut units) = (0, 0);
+    for &i in eligible {
+        let line = &lines[i];
+        if bxgy {
+            let full_price = line.qty - line.product_discounted;
+            value += full_price * line.unit;
+            units += full_price;
+        } else {
+            value += base[i];
+            if base[i] > 0 || line.subtotal == 0 {
+                units += line.qty - line.free;
+            }
+        }
+    }
+    if value < def.minimum_subtotal_minor.map_or(0, |m| m.0 as i128) {
+        return Some(NOT_IN_RANGE);
+    }
+    if units < def.minimum_quantity as i128 || (bxgy && units < def.buy_quantity as i128) {
+        return Some(QUANTITY_NOT_IN_RANGE);
+    }
+    None
+}
+
+/// Buy X get Y: the free units come off the cheapest eligible "get" units first. Returns the amount taken off each line.
+fn buy_x_get_y(def: &Discount, lines: &[L]) -> Vec<(usize, i128, i128)> {
+    let (x, y) = (def.buy_quantity as i128, def.get_quantity as i128);
+    if x < 1 || y < 1 {
+        return vec![];
+    }
+    let buy = buy_set(def, lines);
+    let get = get_set(def, lines);
+    let bought: i128 = buy.iter().map(|&i| lines[i].qty - lines[i].product_discounted).sum();
+    let available: i128 = get.iter().map(|&i| lines[i].qty).sum();
+    let free_units = if buy == get { bought / (x + y) * y } else { (bought / x * y).min(available) };
+    let mut order = get.clone();
+    order.sort_by_key(|&i| (lines[i].unit, i));
+    let mut remaining = free_units;
+    let mut taken = vec![];
+    for i in order {
+        if remaining == 0 {
+            break;
+        }
+        let units = remaining.min(lines[i].qty);
+        let per_unit = half_up(lines[i].unit * def.basis_points as i128, 10_000);
+        let amount = (units * per_unit).min(lines[i].total);
+        remaining -= units;
+        if amount > 0 {
+            taken.push((i, amount, units));
+        }
+    }
+    taken
+}
+
+/// Shares `amount` across `lines` in proportion to what each still costs. Cumulative rounding keeps the shares exact.
+fn allocate(lines: &mut [L], eligible: &[usize], amount: i128, cand: usize) {
+    let whole: i128 = eligible.iter().map(|&i| lines[i].total).sum();
+    let (mut running, mut allocated) = (0i128, 0i128);
+    for &i in eligible {
+        running += lines[i].total;
+        let upto = amount * running / whole;
+        let share = upto - allocated;
+        if share > 0 {
+            lines[i].allocs.push((cand, share));
+            lines[i].total -= share;
+        }
+        allocated = upto;
+    }
+}
+
+fn region_key(country: &str, region: &str) -> String {
+    let (country, region) = (country.to_uppercase(), region.to_uppercase());
+    if region.contains('-') { region } else { format!("{country}-{region}") }
+}
+
+struct Option_ {
+    rate: Rate,
+    amount: i128,
+    free: bool,
+}
+
+fn shipping_options(config: &ShippingConfig, destination: Option<&Destination>, weight: i128, basis: i128) -> Vec<Option_> {
+    let fits = |rate: &Rate| {
+        rate.min_weight_grams.is_none_or(|m| weight >= m as i128)
+            && rate.max_weight_grams.is_none_or(|m| weight <= m as i128)
+            && rate.min_subtotal_minor.is_none_or(|m| basis >= m.0 as i128)
+            && rate.max_subtotal_minor.is_none_or(|m| basis <= m.0 as i128)
+    };
+    let priced = |rate: &Rate| {
+        let free = rate.free_over_minor.is_some_and(|t| basis >= t.0 as i128);
+        Option_ { rate: rate.clone(), amount: if free { 0 } else { rate.amount_minor.0 as i128 }, free }
+    };
+    let mut out: Vec<Option_> = vec![];
+    if config.zones.is_empty() {
+        let rate = Rate {
+            id: "standard".into(),
+            name: "Standard shipping".into(),
+            kind: RateKind::Flat,
+            amount_minor: config.fallback_flat_minor,
+            position: 0,
+            min_weight_grams: None,
+            max_weight_grams: None,
+            min_subtotal_minor: None,
+            max_subtotal_minor: None,
+            free_over_minor: None,
+        };
+        out.push(priced(&rate));
+    } else if let Some(dest) = destination {
+        let country = dest.country.to_uppercase();
+        let region = dest.region.as_deref().filter(|r| !r.is_empty()).map(|r| region_key(&country, r));
+        // The most specific zone wins: a listed region, then a listed country, then the rest of the world.
+        let mut best: Option<(u8, &Zone)> = None;
+        for zone in &config.zones {
+            let by_country = zone.countries.iter().any(|c| c.eq_ignore_ascii_case(&country));
+            let rest = zone.countries.iter().any(|c| c == "*");
+            let score = if zone.regions.is_empty() {
+                if by_country { 2 } else if rest { 1 } else { continue }
+            } else if by_country && region.as_ref().is_some_and(|r| zone.regions.iter().any(|z| region_key(&country, z) == *r)) {
+                3
+            } else {
+                continue;
+            };
+            let better = match best {
+                None => true,
+                Some((s, z)) => score > s || (score == s && (zone.position, &zone.id) < (z.position, &z.id)),
+            };
+            if better {
+                best = Some((score, zone));
+            }
+        }
+        if let Some((_, zone)) = best {
+            let mut rates: Vec<&Rate> = zone.rates.iter().filter(|r| r.kind != RateKind::Pickup && fits(r)).collect();
+            rates.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
+            out.extend(rates.into_iter().map(priced));
+        }
+    }
+    let mut pickup: Vec<&Rate> = config.pickup.iter().filter(|r| fits(r)).collect();
+    pickup.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
+    out.extend(pickup.into_iter().map(priced));
+    out
+}
+
+fn to_minor(value: i128, what: &str) -> R<Minor> {
+    i64::try_from(value).map(Minor).or_else(|_| fail("OVERFLOW", &format!("{what} is too large")))
+}
+
+fn in_window(now: i64, starts: Option<i64>, ends: Option<i64>) -> bool {
+    starts.is_none_or(|s| now >= s) && ends.is_none_or(|e| now < e)
+}
+
+/// Return the first failed minimum so its rivals can compete before later stages are priced.
+fn apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) -> Result<(), (usize, &'static str)> {
+    let mut stage = None;
+    let mut base = Vec::new();
+    for &i in chosen {
+        let def = cands[i].def.expect("chosen");
+        let next = (def.class, def.kind == Kind::BuyXGetY);
+        if stage != Some(next) {
+            stage = Some(next);
+            base.clear();
+            base.extend(lines.iter().map(|l| l.total));
+        }
+        let eligible = buy_set(def, lines);
+        if let Some(reason) = minimum_failure(def, lines, &eligible, &base) {
+            return Err((i, reason));
+        }
+        if def.kind == Kind::FreeShipping {
+            cands[i].state = State::Applied { amount: 0 };
+            continue;
+        }
+        let remaining: i128 = eligible.iter().map(|&k| lines[k].total).sum();
+        let amount = match def.kind {
+            Kind::BuyXGetY => {
+                let taken = buy_x_get_y(def, lines);
+                let amount: i128 = taken.iter().map(|t| t.1).sum();
+                for (k, share, units) in taken {
+                    let line = &mut lines[k];
+                    line.product_discounted = (line.product_discounted + units).min(line.qty);
+                    if def.basis_points == 10_000 {
+                        line.free = (line.free + units).min(line.qty);
+                    }
+                    line.allocs.push((i, share));
+                    line.total -= share;
+                }
+                amount
+            }
+            Kind::Percentage | Kind::FixedAmount => {
+                let wanted = if def.kind == Kind::Percentage {
+                    let subtotal: i128 = eligible.iter().map(|&k| base[k]).sum();
+                    half_up(subtotal * def.basis_points as i128, 10_000)
+                } else {
+                    def.amount_minor.map_or(0, |m| m.0 as i128)
+                };
+                let amount = wanted.min(remaining);
+                if remaining > 0 && amount > 0 {
+                    allocate(lines, &eligible, amount, i);
+                }
+                amount
+            }
+            Kind::FreeShipping => 0,
+        };
+        // A discount that comes to nothing is not applied: applying it would count a use of its code for no discount.
+        cands[i].state = if amount == 0 { State::Rejected(NO_ENTITLED_LINES) } else { State::Applied { amount } };
+    }
+
+    Ok(())
+}
+
+pub fn price(req: &Request) -> R<Response> {
+    if req.currency.len() != 3 || !req.currency.bytes().all(|b| b.is_ascii_uppercase()) {
+        return fail("INVALID_REQUEST", "currency must be three uppercase letters");
+    }
+
+    // 1. Lines.
+    let mut lines: Vec<L> = vec![];
+    let mut subtotal: i128 = 0;
+    for src in &req.lines {
+        if src.unit_minor.0 < 0 || src.quantity < 0 || src.weight_grams < 0 {
+            return fail("NEGATIVE_AMOUNT", "Negative cart line price or quantity");
+        }
+        let list = src.unit_minor.0 as i128;
+        let sale = src
+            .scheduled
+            .iter()
+            .filter(|s| in_window(req.now, Some(s.starts_at), s.ends_at))
+            .min_by_key(|s| (-(s.starts_at as i128), s.price_minor.0))
+            .map(|s| s.price_minor.0 as i128)
+            .filter(|&p| p >= 0 && p < list);
+        let unit = sale.unwrap_or(list);
+        let qty = src.quantity as i128;
+        let line_subtotal = unit * qty;
+        if line_subtotal > MAX {
+            return fail("OVERFLOW", "A cart line is too large");
+        }
+        subtotal += line_subtotal;
+        if subtotal > MAX {
+            return fail("OVERFLOW", "The cart subtotal is too large");
+        }
+        lines.push(L { src, unit, sale: sale.is_some(), qty, subtotal: line_subtotal, total: line_subtotal, product_discounted: 0, free: 0, allocs: vec![] });
+    }
+
+    // 2. Candidates, each judged alone.
+    let mut cands: Vec<Cand> = vec![];
+    let mut seen = BTreeSet::new();
+    for code in &req.codes {
+        let key = code.to_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let def = req.discounts.iter().find(|d| d.method == Method::Code && d.code.as_ref().is_some_and(|c| c.to_lowercase() == key));
+        cands.push(match def {
+            Some(def) => Cand { def: Some(def), requested: Some(code.clone()), state: State::Rejected(""), shipping_amount: 0 },
+            None => Cand { def: None, requested: Some(code.clone()), state: State::Rejected(NOT_FOUND), shipping_amount: 0 },
+        });
+    }
+    for def in req.discounts.iter().filter(|d| d.method == Method::Automatic) {
+        cands.push(Cand { def: Some(def), requested: None, state: State::Rejected(""), shipping_amount: 0 });
+    }
+
+    let weight: i128 = lines.iter().filter(|l| l.src.requires_shipping).map(|l| l.qty * l.src.weight_grams as i128).sum();
+    let any_ships = lines.iter().any(|l| l.src.requires_shipping);
+    let cheapest_before = req
+        .shipping
+        .as_ref()
+        .filter(|_| any_ships)
+        .map(|cfg| shipping_options(cfg, req.destination.as_ref(), weight, subtotal))
+        .and_then(|opts| opts.iter().map(|o| o.amount).min())
+        .unwrap_or(0);
+
+    for cand in &mut cands {
+        let Some(def) = cand.def else { continue };
+        cand.state = judge(def, req, &lines, subtotal, cheapest_before)?;
+    }
+
+    // 3. Rank once. Conflicts are provisional until all selected discounts pass their stage minimums.
+    let mut ranked: Vec<usize> = (0..cands.len()).filter(|&i| matches!(cands[i].state, State::Eligible { .. })).collect();
+    ranked.sort_by_key(|&i| {
+        let State::Eligible { potential } = cands[i].state else { unreachable!() };
+        (std::cmp::Reverse(potential), &cands[i].def.expect("eligible").id)
+    });
+    // Whole-order codes retain their legacy entry-order caps and rounding unless another rule
+    // can observe which lines the rounding left money on.
+    let stable_order = ranked.iter().any(|&i| {
+        let d = cands[i].def.expect("eligible");
+        (d.class == Class::Order && d.applies_to != Scope::All)
+            || (d.class == Class::Shipping && (d.minimum_quantity > 0 || d.minimum_subtotal_minor.is_some()))
+    });
+    let mut chosen: Vec<usize> = vec![];
+    loop {
+        chosen.clear();
+        for &i in &ranked {
+            let d = cands[i].def.expect("eligible");
+            if chosen.iter().all(|&j| {
+                let e = cands[j].def.expect("chosen");
+                e.combines_with.with(d.class) && d.combines_with.with(e.class)
+            }) {
+                chosen.push(i);
+            } else {
+                cands[i].state = State::Rejected(NOT_HONOURED);
+            }
+        }
+
+        // 4. Use stable product ordering so overlapping scopes always leave the same order base.
+        chosen.sort_by_key(|&i| {
+            let d = cands[i].def.expect("chosen");
+            let key = if d.class == Class::Order && !stable_order { "" } else { d.id.as_str() };
+            (d.class, d.kind != Kind::BuyXGetY, key, i)
+        });
+        let Err((failed, reason)) = apply_discounts(&mut lines, &mut cands, &chosen) else { break };
+        cands[failed].state = State::Rejected(reason);
+        ranked.retain(|&i| i != failed);
+        for line in &mut lines {
+            line.total = line.subtotal;
+            line.product_discounted = 0;
+            line.free = 0;
+            line.allocs.clear();
+        }
+    }
+
+    let item_total: i128 = lines.iter().map(|l| l.total).sum();
+    let discount: i128 = subtotal - item_total;
+
+    // 5. Shipping.
+    let applied_free: Vec<usize> = chosen
+        .iter()
+        .copied()
+        .filter(|&i| matches!(cands[i].state, State::Applied { .. }) && cands[i].def.is_some_and(|d| d.kind == Kind::FreeShipping))
+        .collect();
+    let mut shipping = ShippingResult { required: any_ships, covered: true, selected_id: None, options: vec![] };
+    let mut shipping_minor: i128 = 0;
+    let mut shipping_discount: i128 = 0;
+    if let (Some(cfg), true) = (req.shipping.as_ref(), any_ships) {
+        let priced = shipping_options(cfg, req.destination.as_ref(), weight, item_total);
+        shipping.covered = !priced.is_empty();
+        // The default option is the cheapest one that ships; local pickup is the default only when nothing else is offered, so a free pickup
+        // rate does not make every order free of shipping until the shopper changes it.
+        let mut best: Option<(bool, i128, i64, String)> = None;
+        for opt in &priced {
+            let free_by = applied_free.iter().copied().find(|&i| {
+                cands[i].def.and_then(|d| d.max_shipping_minor).is_none_or(|m| opt.amount <= m.0 as i128)
+            });
+            let discounted = if free_by.is_some() { 0 } else { opt.amount };
+            let key = (opt.rate.kind == RateKind::Pickup, discounted, opt.rate.position, opt.rate.id.clone());
+            if best.as_ref().is_none_or(|b| key < *b) {
+                best = Some(key);
+            }
+            shipping.options.push(ShippingOption {
+                id: opt.rate.id.clone(),
+                title: opt.rate.name.clone(),
+                kind: opt.rate.kind,
+                amount_minor: to_minor(opt.amount, "A shipping rate")?,
+                discounted_minor: to_minor(discounted, "A shipping rate")?,
+                free: opt.free,
+            });
+        }
+        if let Some((_, discounted, _, id)) = best {
+            let chosen_opt = priced.iter().find(|o| o.rate.id == id).expect("the best option is one of the options");
+            shipping_minor = discounted;
+            shipping_discount = chosen_opt.amount - discounted;
+            shipping.selected_id = Some(id);
+            if shipping_discount > 0
+                && let Some(i) = applied_free.iter().copied().find(|&i| {
+                    cands[i].def.and_then(|d| d.max_shipping_minor).is_none_or(|m| chosen_opt.amount <= m.0 as i128)
+                })
+            {
+                cands[i].shipping_amount = shipping_discount;
+            }
+        }
+    }
+
+    // 6. Tax.
+    let inclusive = req.tax.inclusive;
+    let (tax_minor, shipping_tax, tax) = match req.tax.mode {
+        TaxMode::None => (0i128, 0i128, TaxResult { mode: TaxMode::None, pending: false, inclusive, lines: vec![] }),
+        TaxMode::Stripe => match &req.tax.stripe {
+            None => (0, 0, TaxResult { mode: TaxMode::Stripe, pending: true, inclusive, lines: vec![] }),
+            Some(s) => {
+                if s.amount_minor.0 < 0 || s.shipping_amount_minor.0 < 0 || s.lines.iter().any(|l| l.amount_minor.0 < 0) {
+                    return fail("NEGATIVE_AMOUNT", "Negative tax amount");
+                }
+                if !s.lines.is_empty() && s.lines.iter().map(|l| l.amount_minor.0 as i128).sum::<i128>() != s.amount_minor.0 as i128 {
+                    return fail("TAX_MISMATCH", "The tax lines do not add up to the tax amount");
+                }
+                if s.shipping_amount_minor.0 > s.amount_minor.0 {
+                    return fail("TAX_MISMATCH", "The tax on shipping is more than the tax amount");
+                }
+                let tax = TaxResult { mode: TaxMode::Stripe, pending: false, inclusive, lines: s.lines.clone() };
+                (s.amount_minor.0 as i128, s.shipping_amount_minor.0 as i128, tax)
+            }
+        },
+    };
+    let gift_card_lines: i128 = lines.iter().filter(|l| l.src.gift_card).map(|l| l.total).sum();
+    if inclusive && (shipping_tax > shipping_minor || tax_minor - shipping_tax > item_total - gift_card_lines) {
+        return fail("TAX_EXCEEDS_GROSS", "The tax included in the prices is more than the taxable prices");
+    }
+
+    let total = if inclusive { item_total + shipping_minor } else { item_total + shipping_minor + tax_minor };
+
+    // 7. Gift cards, up to the total less the gift card lines.
+    let mut to_pay = total;
+    let mut cards_may_pay = (total - gift_card_lines).max(0);
+    let mut cards = vec![];
+    let mut seen_cards = BTreeSet::new();
+    for card in &req.gift_cards {
+        if card.balance_minor.0 < 0 {
+            return fail("NEGATIVE_AMOUNT", "A gift card balance cannot be negative");
+        }
+        if !seen_cards.insert(card.id.as_str()) {
+            return fail("DUPLICATE_GIFT_CARD", "A gift card is on the cart twice");
+        }
+        let balance = card.balance_minor.0 as i128;
+        let applied = cards_may_pay.min(balance);
+        cards_may_pay -= applied;
+        to_pay -= applied;
+        cards.push(GiftCardResult { id: card.id.clone(), applied_minor: to_minor(applied, "A gift card payment")?, balance_after_minor: to_minor(balance - applied, "A gift card balance")? });
+    }
+    let discounts = cands.iter().map(|c| present(c)).collect::<Vec<_>>();
+    let discount_ids: Vec<String> = cands.iter().map(|c| c.def.map(|d| d.id.clone()).unwrap_or_default()).collect();
+    let mut out_lines = vec![];
+    for l in &lines {
+        out_lines.push(LineResult {
+            id: l.src.id.clone(),
+            quantity: l.src.quantity,
+            unit_minor: to_minor(l.unit, "A unit price")?,
+            list_minor: l.src.unit_minor,
+            compare_at_minor: if l.sale { Some(l.src.unit_minor) } else { l.src.compare_at_minor },
+            sale_applied: l.sale,
+            subtotal_minor: to_minor(l.subtotal, "A line subtotal")?,
+            total_minor: to_minor(l.total, "A line total")?,
+            allocations: l
+                .allocs
+                .iter()
+                .map(|&(i, a)| Ok(Allocation { discount_id: discount_ids[i].clone(), amount_minor: to_minor(a, "A discount")? }))
+                .collect::<R<Vec<_>>>()?,
+        });
+    }
+
+    Ok(Response {
+        engine_version: VERSION,
+        currency: req.currency.clone(),
+        subtotal_minor: to_minor(subtotal, "The subtotal")?,
+        discount_minor: to_minor(discount, "The discount")?,
+        shipping_minor: to_minor(shipping_minor, "Shipping")?,
+        shipping_discount_minor: to_minor(shipping_discount, "The shipping discount")?,
+        subtotal_net_minor: inclusive.then(|| to_minor(subtotal - (tax_minor - shipping_tax), "The subtotal without tax")).transpose()?,
+        shipping_net_minor: inclusive.then(|| to_minor(shipping_minor - shipping_tax, "Shipping without tax")).transpose()?,
+        tax_minor: to_minor(tax_minor, "Tax")?,
+        total_minor: to_minor(total, "The total")?,
+        gift_card_minor: to_minor(total - to_pay, "The gift card payment")?,
+        payable_minor: to_minor(to_pay, "The amount to pay")?,
+        gift_cards: cards,
+        lines: out_lines,
+        discounts,
+        shipping,
+        tax,
+    })
+}
+
+fn present(c: &Cand) -> DiscountResult {
+    let (applicable, reason, amount) = match c.state {
+        State::Applied { amount } => (true, None, amount),
+        State::Rejected(reason) => (false, Some(reason), 0),
+        State::Eligible { .. } => (false, Some(NO_ENTITLED_LINES), 0),
+    };
+    let amount_minor = Minor(amount.min(MAX) as i64);
+    let shipping_amount_minor = Minor(c.shipping_amount.min(MAX) as i64);
+    match c.def {
+        None => DiscountResult {
+            id: None,
+            code: c.requested.clone(),
+            title: c.requested.clone().unwrap_or_default(),
+            method: None,
+            kind: None,
+            class: None,
+            applicable,
+            reason,
+            amount_minor,
+            shipping_amount_minor,
+            basis_points: None,
+            value_amount_minor: None,
+        },
+        Some(d) => DiscountResult {
+            id: Some(d.id.clone()),
+            code: c.requested.clone(),
+            title: if d.title.is_empty() { d.code.clone().unwrap_or_default() } else { d.title.clone() },
+            method: Some(d.method),
+            kind: Some(d.kind),
+            class: Some(d.class),
+            applicable,
+            reason,
+            amount_minor,
+            shipping_amount_minor,
+            basis_points: matches!(d.kind, Kind::Percentage | Kind::BuyXGetY).then_some(d.basis_points),
+            value_amount_minor: (d.kind == Kind::FixedAmount).then_some(d.amount_minor.unwrap_or_default()),
+        },
+    }
+}
+
+/// A discount that lists countries applies only to a destination among them, so never where the destination country is unknown.
+fn covers_destination(def: &Discount, destination: Option<&Destination>) -> bool {
+    let Some(countries) = def.countries.as_ref().filter(|c| !c.is_empty()) else { return true };
+    let country = destination.map(|d| d.country.to_uppercase()).unwrap_or_default();
+    !country.is_empty() && countries.iter().any(|c| c.to_uppercase() == country)
+}
+
+/// Whether one discount could apply to these lines on its own, and what it would save.
+fn judge(def: &Discount, req: &Request, lines: &[L], subtotal: i128, cheapest_shipping: i128) -> R<State> {
+    let reject = |reason| Ok(State::Rejected(reason));
+    if !def.active || !in_window(req.now, def.starts_at, def.ends_at) || !covers_destination(def, req.destination.as_ref()) {
+        return reject(INACTIVE);
+    }
+    if def.usage_limit.is_some_and(|limit| def.used_count >= limit) {
+        return reject(USAGE_LIMIT);
+    }
+    if matches!(def.kind, Kind::Percentage | Kind::BuyXGetY) && !(1..=10_000).contains(&def.basis_points) {
+        return fail("INVALID_PERCENTAGE", "A percentage discount must be greater than 0% and at most 100%");
+    }
+    if def.amount_minor.is_some_and(|m| m.0 < 0) {
+        return fail("NEGATIVE_AMOUNT", "Negative discount amount");
+    }
+
+    if !def.customer_ids.is_empty() {
+        match &req.customer.id {
+            None => return reject(CUSTOMER_MISSING),
+            Some(id) if !def.customer_ids.contains(id) => return reject(CUSTOMER_NOT_ELIGIBLE),
+            Some(_) => {}
+        }
+    }
+    if def.once_per_customer && req.customer.used_discount_ids.contains(&def.id) {
+        return reject(CUSTOMER_USAGE_LIMIT);
+    }
+
+    let min_subtotal = def.minimum_subtotal_minor.map_or(0, |m| m.0 as i128);
+    if def.kind == Kind::FreeShipping {
+        if !lines.iter().any(|l| l.src.requires_shipping) {
+            return reject(NO_ENTITLED_SHIPPING);
+        }
+        if subtotal < min_subtotal {
+            return reject(NOT_IN_RANGE);
+        }
+        if lines.iter().map(|l| l.qty).sum::<i128>() < def.minimum_quantity as i128 {
+            return reject(QUANTITY_NOT_IN_RANGE);
+        }
+        let potential = def.max_shipping_minor.map_or(cheapest_shipping, |m| cheapest_shipping.min(m.0 as i128));
+        return Ok(State::Eligible { potential });
+    }
+
+    let eligible = buy_set(def, lines);
+    let eligible_subtotal: i128 = eligible.iter().map(|&i| lines[i].subtotal).sum();
+    let eligible_quantity: i128 = eligible.iter().map(|&i| lines[i].qty).sum();
+    if eligible_subtotal < min_subtotal {
+        return reject(NOT_IN_RANGE);
+    }
+    if eligible_quantity < def.minimum_quantity as i128 {
+        return reject(QUANTITY_NOT_IN_RANGE);
+    }
+    if def.kind == Kind::FixedAmount && def.currency.as_deref().is_some_and(|c| c != req.currency) {
+        return reject(NOT_HONOURED);
+    }
+    if eligible.is_empty() || eligible_subtotal == 0 {
+        return reject(NO_ENTITLED_LINES);
+    }
+    let potential = match def.kind {
+        Kind::Percentage => half_up(eligible_subtotal * def.basis_points as i128, 10_000).min(eligible_subtotal),
+        Kind::FixedAmount => def.amount_minor.map_or(0, |m| m.0 as i128).min(eligible_subtotal),
+        Kind::BuyXGetY => {
+            if def.buy_quantity >= 1 && eligible_quantity < def.buy_quantity as i128 {
+                return reject(QUANTITY_NOT_IN_RANGE);
+            }
+            buy_x_get_y(def, lines).iter().map(|t| t.1).sum()
+        }
+        Kind::FreeShipping => 0,
+    };
+    if potential == 0 {
+        return reject(NO_ENTITLED_LINES);
+    }
+    Ok(State::Eligible { potential })
+}

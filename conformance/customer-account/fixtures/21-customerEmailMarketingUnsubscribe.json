@@ -1,0 +1,19 @@
+{
+  "source": "hand-written from the Customer Account API schema (Mutation.customerEmailMarketingUnsubscribe)",
+  "note": null,
+  "kind": "graphql",
+  "query": "mutation unsubscribe {\n  customerEmailMarketingUnsubscribe {\n    emailAddress {\n      emailAddress\n      marketingState\n    }\n    userErrors {\n      code\n      field\n      message\n    }\n  }\n}",
+  "variables": {},
+  "response": {
+    "data": {
+      "customerEmailMarketingUnsubscribe": {
+        "emailAddress": {
+          "emailAddress": "shopper@example.com",
+          "marketingState": "UNSUBSCRIBED"
+        },
+        "userErrors": []
+      }
+    }
+  },
+  "capture": {}
+}

@@ -1,0 +1,51 @@
+{
+  "op": "getProductMetafields",
+  "source": "Hand-written from Shopify's Storefront API documentation (shopify.dev/docs/api/storefront), checked against setup.sql. metafield returns null when unset or when the definition hides it from the storefront; metafields(identifiers) answers one entry per identifier, in order, null for a miss; a reference type resolves its target.",
+  "query": "query getProductMetafields($handle: String!) { product(handle: $handle) { material: metafield(namespace: \"custom\", key: \"material\") { id namespace key type value description list createdAt updatedAt reference { __typename } } unset: metafield(namespace: \"custom\", key: \"unset\") { id } secret: metafield(namespace: \"custom\", key: \"secret\") { id } many: metafields(identifiers: [{ namespace: \"custom\", key: \"unset\" }, { namespace: \"custom\", key: \"material\" }]) { key value } related: metafield(namespace: \"custom\", key: \"related\") { type list value references(first: 5) { nodes { __typename ... on Product { handle } } pageInfo { hasNextPage } } } } }",
+  "variables": {
+    "handle": "slides"
+  },
+  "response": {
+    "data": {
+      "product": {
+        "material": {
+          "id": "gid://shopify/Metafield/9100000000061",
+          "namespace": "custom",
+          "key": "material",
+          "type": "single_line_text_field",
+          "value": "Organic cotton",
+          "description": "What it is made of",
+          "list": false,
+          "createdAt": "2026-01-05T03:04:05Z",
+          "updatedAt": "2026-01-06T03:04:05Z",
+          "reference": null
+        },
+        "unset": null,
+        "secret": null,
+        "many": [
+          null,
+          {
+            "key": "material",
+            "value": "Organic cotton"
+          }
+        ],
+        "related": {
+          "type": "list.product_reference",
+          "list": true,
+          "value": "[\"gid://shopify/Product/7982856273942\"]",
+          "references": {
+            "nodes": [
+              {
+                "__typename": "Product",
+                "handle": "sweatpants"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,4 @@
+# Tracked *.tgz allow-list.
+# Format: <repo-relative-path> # <task-id>: <reason>
+# Delete each line when its cleanup task removes the tarball.
+# Empty: no tarball is tracked.

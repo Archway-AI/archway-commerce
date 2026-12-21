@@ -1,0 +1,8 @@
+{ "name": "get_product: option availability and existence, selection, not found", "source": "https://shopify.dev/docs/agents/catalog/storefront-catalog (get_product: options[].values[].available / exists, selected); error shape: ucp.status error + messages not_found unrecoverable",
+  "steps": [
+    { "tool": "get_product", "arguments": { "catalog": { "id": "{{product}}" } },
+      "expect": { "product": { "id": "{{product}}", "handle": "<string>", "options": [ { "name": "<string>", "values": [ { "label": "<string>", "available": "<bool>", "exists": "<bool>" } ] } ], "variants": ["<object>"] } } },
+    { "tool": "get_product", "arguments": { "catalog": { "id": "gid://shopify/Product/999999999" } },
+      "expect": { "ucp": { "status": "error" }, "messages": [ { "type": "error", "code": "not_found", "severity": "unrecoverable" } ] } },
+    { "tool": "get_product", "arguments": { "catalog": { "selected": [] } }, "expectRpcError": { "code": -32602 } }
+  ] }

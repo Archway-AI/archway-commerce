@@ -1,0 +1,32 @@
+// What each inventory action does when governance lets it run. Each reads its plain-JSON parameters and validates them again with the parsers the
+// planners in routes.ts used, so a stored request cannot carry what the route would have refused. A stock change records who made it (the
+// governance requester's display) in the ledger, the way src/orders/timeline.ts records a comment's author.
+import { object } from "../admin/input.ts";
+import type { Params } from "../governance/port.ts";
+import type { Executors } from "../governance/run.ts";
+import type { Write } from "../content/executors.ts";
+import { adjustInput, moveInput, receiveIncomingInput, setQuantitiesInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
+import { adjustQuantities, receiveIncoming, setThreshold } from "./ops.ts";
+import { moveQuantities } from "./unavailable.ts";
+import { cancelTransfer, createTransfer, deleteTransfer, receiveTransfer, shipTransfer, updateTransfer } from "./transfers.ts";
+
+const body = (p: Params) => object(p.body ?? {}, "body");
+const text = (p: Params, name: string) => p[name] as string;
+const version = (p: Params) => p.expectedVersion as number;
+const maybeVersion = (p: Params) => (typeof p.expectedVersion === "number" ? p.expectedVersion : undefined);
+
+export function inventoryExecutors(write: Write): Executors {
+  return {
+    "cm.inventory.adjust": (ctx, params) => write(200, (tx, org, p) => adjustQuantities(tx, org,
+      p.setQuantities === undefined ? adjustInput(body(p)) : setQuantitiesInput(object(p.setQuantities, "setQuantities")), ctx.requester.display))(ctx, params),
+    "cm.inventory.move": (ctx, params) => write(200, (tx, org, p) => moveQuantities(tx, org, moveInput(body(p)), ctx.requester.display))(ctx, params),
+    "cm.inventory.receive_incoming": (ctx, params) => write(200, (tx, org, p) => receiveIncoming(tx, org, receiveIncomingInput(body(p)), ctx.requester.display))(ctx, params),
+    "cm.inventory.set_threshold": write(200, (tx, org, p) => setThreshold(tx, org, text(p, "id"), thresholdInput(body(p)))),
+    "cm.inventory.transfer_create": write(201, (tx, org, p) => createTransfer(tx, org, transferCreateInput(body(p)))),
+    "cm.inventory.transfer_update": write(200, (tx, org, p) => updateTransfer(tx, org, text(p, "id"), version(p), transferUpdateInput(body(p)))),
+    "cm.inventory.transfer_ship": (ctx, params) => write(200, (tx, org, p) => shipTransfer(tx, org, text(p, "id"), maybeVersion(p), ctx.requester.display))(ctx, params),
+    "cm.inventory.transfer_receive": (ctx, params) => write(200, (tx, org, p) => receiveTransfer(tx, org, text(p, "id"), maybeVersion(p), transferReceiveInput(body(p)), ctx.requester.display))(ctx, params),
+    "cm.inventory.transfer_cancel": (ctx, params) => write(200, (tx, org, p) => cancelTransfer(tx, org, text(p, "id"), maybeVersion(p), ctx.requester.display))(ctx, params),
+    "cm.inventory.transfer_delete": write(200, (tx, org, p) => deleteTransfer(tx, org, text(p, "id"), version(p))),
+  };
+}

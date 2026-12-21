@@ -1,0 +1,40 @@
+{
+  "name": "cancel_checkout, terminal immutability, idempotency key requirement, and not_found",
+  "source": "https://ucp.dev/2026-08-25/specification/shopping/checkout/mcp/",
+  "steps": [
+    {
+      "tool": "create_checkout",
+      "arguments": { "checkout": { "line_items": [{ "item": { "id": "{{variant}}" }, "quantity": 1 }] } },
+      "save": { "checkout": "id" },
+      "expect": { "id": "<string>", "status": "incomplete" }
+    },
+    {
+      "tool": "cancel_checkout",
+      "noIdempotencyKey": true,
+      "arguments": { "id": "{{checkout}}" },
+      "expectRpcError": { "code": -32602 }
+    },
+    {
+      "tool": "cancel_checkout",
+      "idempotencyKey": "44444444-4444-4444-8444-444444444441",
+      "arguments": { "id": "{{checkout}}" },
+      "expect": { "id": "{{checkout}}", "status": "canceled" },
+      "absentEverywhere": ["continue_url"]
+    },
+    {
+      "tool": "get_checkout",
+      "arguments": { "id": "{{checkout}}" },
+      "expect": { "id": "{{checkout}}", "status": "canceled" }
+    },
+    {
+      "tool": "update_checkout",
+      "arguments": { "id": "{{checkout}}", "checkout": { "line_items": [{ "item": { "id": "{{variant}}" }, "quantity": 1 }] } },
+      "expect": { "ucp": { "status": "error" }, "messages": [{ "type": "error", "code": "checkout_canceled", "severity": "unrecoverable" }] }
+    },
+    {
+      "tool": "get_checkout",
+      "arguments": { "id": "chk_00000000000000000000000000000000_00000000000000000000000000000000" },
+      "expect": { "ucp": { "status": "error" }, "messages": [{ "type": "error", "code": "not_found", "severity": "unrecoverable" }] }
+    }
+  ]
+}

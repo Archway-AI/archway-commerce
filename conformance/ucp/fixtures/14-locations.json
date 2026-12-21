@@ -1,0 +1,13 @@
+{ "name": "Locations: private by default; the relations and filters the shop cannot evaluate are refused, never ignored", "source": "https://ucp.dev/2026-08-25/specification/common/location/search/; https://ucp.dev/2026-08-25/specification/common/location/lookup/; https://ucp.dev/2026-08-25/services/common/mcp.openrpc.json",
+  "steps": [
+    { "tool": "search_locations", "arguments": { "location": {} },
+      "expect": { "ucp": { "version": "2026-08-25", "capabilities": { "dev.ucp.common.location.search": [ { "version": "2026-08-25" } ] } }, "locations": "<array>", "pagination": { "has_next_page": false } } },
+    { "tool": "search_locations", "arguments": { "location": { "query": "pickup near me", "distance": { "center": { "latitude": 43.65, "longitude": -79.38 }, "max": 5000 }, "filters": { "hours": { "open_at": "2026-12-07T15:00:00Z" }, "amenities": ["dev.ucp.amenity.shopping.in_store_pickup"] }, "pagination": { "limit": 5 } } },
+      "expect": { "locations": "<array>" } },
+    { "tool": "search_locations", "arguments": { "location": { "serves": { "address": { "address_country": "CA" } } } }, "expectRpcError": { "code": -32602 } },
+    { "tool": "search_locations", "arguments": { "location": { "filters": { "vegan": true } } }, "expectRpcError": { "code": -32602 } },
+    { "tool": "search_locations", "arguments": { "location": { "distance": { "max": 100 } } }, "expectRpcError": { "code": -32602 } },
+    { "tool": "lookup_locations", "arguments": { "location": { "ids": ["gid://shopify/Location/00000000-0000-4000-8000-000000000000", "not-a-location"] } },
+      "expect": { "locations": [], "messages": [ { "type": "info", "code": "not_found", "path": "$.location.ids[0]" }, { "type": "info", "code": "not_found", "path": "$.location.ids[1]" } ] } },
+    { "tool": "lookup_locations", "arguments": { "location": { "ids": [] } }, "expectRpcError": { "code": -32602 } }
+  ] }

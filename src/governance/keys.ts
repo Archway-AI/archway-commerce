@@ -1,0 +1,160 @@
+// The keys that identify who calls the admin API. A key is `cmk_` and 43 random characters. Only its sha256 is stored, org-scoped, with an
+// optional expiry and a revoke time. A person (owner or staff) acts for themselves. An agent acts for one named person, who must be an active
+// person of the same org. The shared ARCHWAY_ADMIN_TOKEN is not a key: see auth.ts.
+import { createHash, randomBytes, randomUUIDv7 } from "node:crypto";
+import { and, asc, eq, isNull } from "drizzle-orm";
+import type { Db, Queryable } from "../db/client.ts";
+import { withOrg } from "../db/org-scope.ts";
+import { govKeyOrg } from "../db/preorg.ts";
+import { govKeys } from "../db/schema.ts";
+import type { Actor } from "./port.ts";
+
+export const KEY_PREFIX = "cmk_";
+export const hashKey = (key: string): string => createHash("sha256").update(key, "utf8").digest("hex");
+export const looksLikeKey = (value: string): boolean => /^cmk_[A-Za-z0-9_-]{43}$/.test(value);
+
+/**
+ * What a key may be granted. `customer_pii`: read customers' personal data (email, name, phone, address); without it an agent's reads have those
+ * fields empty. `finance`: read the Finance pages (balance, payouts, transactions, disputes), Shopify's "View payouts" permission.
+ */
+export const SCOPES = ["customer_pii", "finance"] as const;
+export type Scope = (typeof SCOPES)[number];
+export const isScope = (value: unknown): value is Scope => typeof value === "string" && (SCOPES as readonly string[]).includes(value);
+
+/** Which keys may hold each scope, and why the others may not. People already see customers' data; an owner already sees the finances. */
+const HOLDERS: Record<Scope, { may: (key: { kind: string; role: string }) => boolean; refusal: string }> = {
+  customer_pii: { may: (k) => k.kind === "agent", refusal: "only an agent key takes customer_pii: people already see what their role allows" },
+  finance: { may: (k) => k.kind === "agent" || k.role === "staff", refusal: "finance is granted to an agent key or a staff person's key: an owner already sees the finances" },
+};
+
+/** Why `key` may not be granted `scope`, or null when it may. */
+export const scopeRefusal = (key: { kind: string; role: string }, scope: Scope): string | null => (HOLDERS[scope].may(key) ? null : HOLDERS[scope].refusal);
+
+export type NewKey = {
+  orgId: string; kind: "person" | "agent"; display: string; role?: "owner" | "staff"; onBehalfOf?: string; expiresAt?: Date;
+  /** A person's other key (a rotation or a second device). */
+  principalOf?: string;
+  /** Stable ID for a verified external person across sessions. */
+  principalId?: string;
+  /** "console": minted by the Console exchange, so unbinding its Console store or disabling the shop revokes it (revokeConsoleKeys). */
+  authSource?: "console";
+};
+
+export class KeyError extends Error {}
+
+const active = (row: { revokedAt: Date | null; expiresAt: Date | null }, now: Date) => row.revokedAt === null && (row.expiresAt === null || row.expiresAt > now);
+
+/** Makes a key and returns it. This is the only time the key itself exists: the database keeps its hash. */
+export function createKey(db: Queryable, n: NewKey, now = new Date()): Promise<{ id: string; key: string }> {
+  return withOrg(n.orgId, () => createKeyFor(db, n, now));
+}
+
+async function createKeyFor(db: Queryable, n: NewKey, now: Date): Promise<{ id: string; key: string }> {
+  const display = n.display.trim();
+  if (!display || display.length > 200) throw new KeyError("--display is required and at most 200 characters");
+  if (n.expiresAt && n.expiresAt <= now) throw new KeyError("the expiry is in the past");
+  if (n.kind === "person" && (n.role !== "owner" && n.role !== "staff")) throw new KeyError("a person's role is owner or staff");
+  if (n.kind === "person" && n.onBehalfOf) throw new KeyError("a person acts for no one");
+  if (n.kind === "agent") {
+    if (!n.onBehalfOf) throw new KeyError("an agent acts for a named person: give --on-behalf-of with that person's key id");
+    const [person] = await db.select().from(govKeys).where(and(eq(govKeys.orgId, n.orgId), eq(govKeys.id, n.onBehalfOf)));
+    if (!person || person.kind !== "person" || !active(person, now)) throw new KeyError("--on-behalf-of must be the id of an active person key of this org");
+  }
+  // A person's key is its own principal unless it is another key of a person who already has one; an agent takes the principal of the person it acts for.
+  if (n.principalId && (n.kind !== "person" || n.principalOf)) throw new KeyError("An external principal must be a person without principalOf");
+  let principalId = n.principalId;
+  if (n.principalOf) {
+    if (n.kind !== "person") throw new KeyError("only a person's key can be another key of a person");
+    const [same] = await db.select().from(govKeys).where(and(eq(govKeys.orgId, n.orgId), eq(govKeys.id, n.principalOf)));
+    if (!same || same.kind !== "person") throw new KeyError("--principal-of must be the id of a person key of this org");
+    principalId = same.principalId;
+  }
+  if (n.kind === "agent") {
+    const [person] = await db.select().from(govKeys).where(and(eq(govKeys.orgId, n.orgId), eq(govKeys.id, n.onBehalfOf!)));
+    principalId = person!.principalId;
+  }
+  const key = KEY_PREFIX + randomBytes(32).toString("base64url");
+  const id = randomUUIDv7();
+  await db.insert(govKeys).values({
+    orgId: n.orgId, id, principalId: principalId ?? id, kind: n.kind, role: n.kind === "agent" ? "agent" : n.role!, display, onBehalfOf: n.onBehalfOf ?? null, keySha256: hashKey(key), expiresAt: n.expiresAt ?? null,
+    authSource: n.authSource ?? null,
+  });
+  return { id, key };
+}
+
+/** Revokes every live key of the shop that the Console exchange minted (db/0849), and no other. Returns how many. Run bound to the shop. */
+export async function revokeConsoleKeys(db: Queryable, orgId: string, now = new Date()): Promise<number> {
+  const revoked = await db.update(govKeys).set({ revokedAt: now })
+    .where(and(eq(govKeys.orgId, orgId), eq(govKeys.authSource, "console"), isNull(govKeys.revokedAt))).returning({ id: govKeys.id });
+  return revoked.length;
+}
+
+export async function listKeys(db: Db, orgId: string) {
+  const rows = await withOrg(orgId, () => db.select().from(govKeys).where(eq(govKeys.orgId, orgId)).orderBy(asc(govKeys.createdAt), asc(govKeys.id)));
+  return rows.map(({ keySha256: _hash, ...row }) => row);
+}
+
+/** Revokes a key and, with it, every agent key that acts for it. Returns how many keys were revoked. */
+export function revokeKey(db: Db, orgId: string, id: string, now = new Date()): Promise<number> {
+  return withOrg(orgId, () => revokeKeyFor(db, orgId, id, now));
+}
+
+async function revokeKeyFor(db: Db, orgId: string, id: string, now: Date): Promise<number> {
+  const revoked = await db.update(govKeys).set({ revokedAt: now }).where(and(eq(govKeys.orgId, orgId), eq(govKeys.id, id))).returning({ id: govKeys.id });
+  const agents = revoked.length ? await db.update(govKeys).set({ revokedAt: now }).where(and(eq(govKeys.orgId, orgId), eq(govKeys.onBehalfOf, id))).returning({ id: govKeys.id }) : [];
+  return revoked.length + agents.length;
+}
+
+/** The actor a key stands for in this org, and the scopes its key holds; null when the key is unknown, revoked, expired, another org's, or acts for a person who no longer can. */
+export async function accessForKey(db: Queryable, orgId: string, key: string, now = new Date()): Promise<{ actor: Actor; scopes: Scope[] } | null> {
+  if (!looksLikeKey(key)) return null;
+  return withOrg(orgId, async () => {
+    const [row] = await db.select().from(govKeys).where(and(eq(govKeys.orgId, orgId), eq(govKeys.keySha256, hashKey(key))));
+    if (!row || !active(row, now)) return null;
+    if (row.kind === "agent") {
+      const [person] = await db.select().from(govKeys).where(and(eq(govKeys.orgId, orgId), eq(govKeys.id, row.onBehalfOf!)));
+      if (!person || !active(person, now)) return null;
+    }
+    const actor: Actor = { kind: row.kind, id: row.id, principalId: row.principalId, display: row.display, role: row.role, orgId, ...(row.onBehalfOf ? { onBehalfOf: row.onBehalfOf } : {}) };
+    return { actor, scopes: row.scopes.filter(isScope) };
+  });
+}
+
+export async function actorForKey(db: Db, orgId: string, key: string, now = new Date()): Promise<Actor | null> {
+  return (await accessForKey(db, orgId, key, now))?.actor ?? null;
+}
+
+export type PersonKey = { orgId: string; id: string; principalId: string; keySha256: string; display: string; role: "owner" | "staff" };
+
+const asPerson = (row: typeof govKeys.$inferSelect | undefined, now: Date): PersonKey | null =>
+  row && row.kind === "person" && (row.role === "owner" || row.role === "staff") && active(row, now)
+    ? { orgId: row.orgId, id: row.id, keySha256: row.keySha256, display: row.display, role: row.role, principalId: row.principalId } : null;
+
+/** The active owner or staff key a browser typed in to sign in to the orders pages: its org is the key's own. Agent keys never sign in. */
+export async function personForSignIn(db: Db, key: string, now = new Date()): Promise<PersonKey | null> {
+  if (!looksLikeKey(key)) return null;
+  const orgId = await govKeyOrg(db, hashKey(key));
+  if (!orgId) return null;
+  const [row] = await withOrg(orgId, () => db.select().from(govKeys).where(and(eq(govKeys.orgId, orgId), eq(govKeys.keySha256, hashKey(key)))));
+  return asPerson(row, now);
+}
+
+/** The same key again, by id, for a session cookie: a revoked, expired or rotated-away key ends the session at once. */
+export async function personById(db: Db, orgId: string, id: string, now = new Date()): Promise<PersonKey | null> {
+  const [row] = await withOrg(orgId, () => db.select().from(govKeys).where(and(eq(govKeys.orgId, orgId), eq(govKeys.id, id))));
+  return asPerson(row, now);
+}
+
+const KEY_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Whether `id` is the key of a person who is an owner of this org now (not revoked, not expired). Anything else is not: a staff key, an agent key, Base's "base". */
+export async function isOwnerKeyNow(db: Db, orgId: string, id: string | null, now = new Date()): Promise<boolean> {
+  return id !== null && KEY_ID.test(id) && (await personById(db, orgId, id, now))?.role === "owner";
+}
+
+/** What a key stands for in whichever org owns it (GET /admin/v1/me), with its scopes: accessForKey in the key's own org. */
+export async function accessForAnyOrgKey(db: Queryable, key: string, now = new Date()): Promise<{ actor: Actor; scopes: Scope[] } | null> {
+  if (!looksLikeKey(key)) return null;
+  const orgId = await govKeyOrg(db, hashKey(key));
+  return orgId ? accessForKey(db, orgId, key, now) : null;
+}

@@ -1,0 +1,5 @@
+# Existing files allowed to contain hardcoded workbench or macOS home paths.
+# Format: <repo-relative-path> # <task-id or permanent>: <reason>
+# Delete each temporary line as its scrub task replaces the path with a placeholder or env var.
+scripts/verify/oracle/keyshape.test.ts # permanent: synthetic fixture path testing path-leak detection
+scripts/verify/oracle/paths.ts # permanent: generic example comment explaining case-insensitive path checks

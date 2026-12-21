@@ -1,0 +1,132 @@
+# Apps and access scopes
+
+A developer can point a Shopify app at an Archway shop and install it as on Shopify. This page says what works, what does not, and where Archway differs from Shopify, with the reason for each difference. Code is in `src/apps/`. The tests are `src/apps/*.test.ts` and the app checks of `conformance/admin-graphql/run.ts`.
+
+## What an app is
+
+- A **custom app** is made by the shop owner in Settings > Apps and sales channels > Develop apps. The owner picks the scopes and installs it. The install shows the Admin API access token once.
+- An **OAuth app** (the kind Shopify calls public or custom distribution) carries a client id, a client secret and a redirect URL allow-list. A merchant installs it through `GET /admin/oauth/authorize`.
+- Each app has a 32 hex character client id. The client secret (`cmss_` plus 32 hex) is derived from the shop's webhook signing key and a version number, not stored. The owner can read it again; rotating it bumps the version and the old secret stops working at once.
+- Tokens are stored only as SHA-256. Offline tokens are `cmat_`, online tokens `cmua_`, each plus 32 hex (next to the engine's `cmk_` keys). Archway does not reuse Shopify's `shpat_`, `shpua_` and `shpss_`: GitHub secret scanning has them registered as Shopify secrets, so a leaked Archway token would be reported to Shopify and look like a Shopify credential. An app must treat a token as an opaque string, which Shopify requires too; `@shopify/shopify-api` does not read the prefix. An online token lasts 24 hours.
+- Apps need the shop setting `webhooks.signingKey`. Without it the app endpoints answer `409 NOT_CONFIGURED`.
+- Every write is a governed action at level L2 with `movesMoney` false: `cm.app.create`, `update`, `install`, `uninstall`, `rotate_secret`, and for an app's own webhook subscriptions `cm.app.webhook_subscribe` and `webhook_unsubscribe`. Each writes an outbox event (`app/create`, `app/update`, `app/install`, `app/scopes_update`, `app/rotate_secret`, `app/uninstalled`). Only an owner may run them.
+
+## OAuth
+
+| Step | Route | Notes |
+| --- | --- | --- |
+| Begin | `GET /admin/oauth/authorize?client_id&scope&redirect_uri&state` and `grant_options[]=per-user` | The shop is found from the client id. `redirect_uri` must be on the app's allow-list. An unknown scope is `invalid_scope`. |
+| Consent | same URL | Shown only to a signed-in owner of the app's shop. Anyone else signs in first and returns here. If the app already holds every scope asked for, the screen is skipped, except for a per-user grant to a person who has not approved the app for their own use. |
+| Redirect | `redirect_uri?code&hmac&shop&host&state&timestamp` | `hmac` is HMAC-SHA256 hex over the sorted params with the client secret, as Shopify's. Codes are single use and short lived. Cancel sends `error=access_denied`. |
+| Token | `POST /admin/oauth/access_token` | `client_id`, `client_secret`, `code`. Answers `{access_token, scope}`; an online token also gives `expires_in`, `associated_user_scope` and `associated_user`. |
+| Exchange | same route, grant `urn:ietf:params:oauth:grant-type:token-exchange` | The subject token is an HS256 session token signed with the client secret (`aud`, `dest`, `iss`, `exp`, `nbf` checked). `requested_token_type` is offline or online. An online token is given only for a person who already approved the app for their own use at install, while one of the online tokens that approval left is not revoked (see departure 11). |
+| Client credentials | `POST /admin/oauth/access_token` | Send `client_id`, `client_secret` and `grant_type=client_credentials` for an installed app. The response includes `access_token`, `scope` and `expires_in` (86,399 seconds). Request a new token before it expires. |
+| Refresh | same route | Send `client_id`, `client_secret`, `grant_type=refresh_token` and the current `refresh_token`. Store the new pair atomically. |
+| Read | `GET /admin/oauth/access_scopes.json`, `currentAppInstallation { accessScopes }` | |
+| Revoke | `DELETE /admin/api_permissions/current.json`, `appUninstall` | |
+
+For an offline code or session token exchange, add `expiring=1` or `expiring=true` for an access token valid for 3,600 seconds and a single-use refresh token valid for 7,776,000 seconds. The response gives both lifetimes in seconds as `expires_in` and `refresh_token_expires_in`. Refresh works after access expires. It revokes the old pair. Serialize refresh requests because concurrent or replayed uses of the same credential fail with `invalid_grant`. If the refresh credential expires or a response is lost, exchange a new code or session token.
+
+Each installation keeps separate offline grants for client credentials, refreshable pairs and legacy access without expiry. New issues replace the previous grant of that kind. Uninstall revokes all three. Scope changes still need the owner to approve them.
+
+## Enforcement
+
+Every Admin GraphQL field that returns data of an object type (including the fields of a mutation's payload), every mutation, and `node` and `nodes` by id type is checked against the installation's scopes (`src/apps/guard.ts`). A write scope implies its read scope. A missing scope returns HTTP 200 with Shopify's error:
+
+```json
+{ "errors": [{ "message": "Access denied for orders field. Required access: `read_orders` access scope.",
+  "path": ["orders"], "extensions": { "code": "ACCESS_DENIED", "documentation": "https://shopify.dev/api/usage/access-scopes", "requiredAccess": "`read_orders` access scope." } }] }
+```
+
+Other fields of the same query still answer; a non-null root field makes `data` null, as on Shopify. For an online token the rights are the granted scopes cut down to what the signed-in person may do: owner-only write scopes drop for staff. Orders older than 60 days need `read_all_orders`; this holds for the `orders` field, `Customer.orders`, `node` reads of an order, a fulfillment or a refund, a subscription contract's `originOrder` and `orders`, a billing attempt's `order`, and `fulfillmentCreate`. Customer personal data needs `read_customers`.
+
+Governed actions an app triggers record the app installation as the actor and, for an online token, the person on whose behalf it acted. `GET /admin/v1/*` (the Archway admin API) does not accept app tokens.
+
+## Supported scopes
+
+The registry has all 183 handles of shopify.dev (6 Dec 2026). Each is one of three kinds of support:
+
+- **api** (23): read and write of `products`, `orders`, `customers`, `inventory`, `locations`, the three `*_fulfillment_orders` families, `own_subscription_contracts` and `purchase_options` (selling plan groups), and `read_all_orders`. Fields and mutations check them.
+- **webhooks** (22): `content`, `discounts`, `draft_orders`, `gift_cards`, `inventory_transfers`, `markets` (`markets/*` and `exchange_rates/update`), `metaobject_definitions`, `metaobjects`, `online_store_navigation`, `online_store_pages`, `returns` and `shipping`. They open the webhook topics of the resource. No GraphQL field checks them yet.
+- **recorded** (138, including the two removed `price_rules` scopes, which are refused for new requests): a developer can declare them and a merchant can grant them, and they show in `accessScopes`. Nothing in Archway reads them, because the resource has no Admin GraphQL surface in this subset or Archway has no such feature. Storefront (`unauthenticated_*`) and Customer Account (`customer_*`) scopes are in this group; Archway's Storefront and Customer Account APIs use their own credentials.
+
+`GET /admin/v1/orgs/:orgId/scopes` lists every handle with its support. The admin shows the same list.
+
+## Uninstall
+
+Uninstall runs `cm.app.uninstall`. It revokes every token, deletes the app's webhook subscriptions, and emits `app/uninstalled` to the app's own `app/uninstalled` subscription. Two subscriptions are kept: `app/uninstalled`, until its delivery is settled, and `shop/redact`, until the app has been told (48 hours later). Each is then deleted. Deliveries to an app are signed with that app's client secret, and the library `webhooks.validate` accepts them.
+
+Shopify sends `shop/redact` 48 hours after an uninstall (and `customers/redact` and `customers/data_request` on request). Archway sends all three to the address the app names in its configuration (`complianceUrls`); installing the app again within the 48 hours takes the queued `shop/redact` back. See [webhooks.md](webhooks.md).
+
+## Departures from Shopify
+
+Each has a test; the first four are also in `conformance/admin-graphql/run.ts`.
+
+1. **App tokens work on the Admin GraphQL endpoint, the webhook routes of the REST Admin API (`/admin/api/2026-10/webhooks.json`, `webhooks/count.json`, `webhooks/{id}.json`), `access_scopes.json` and `api_permissions/current.json`.** The rest of Shopify's REST Admin routes are not provided (`/admin/v1/*` is Archway's own API). Reason: Archway has no REST Admin surface to enforce scopes on; the webhook routes are the same subscriptions as the GraphQL ones.
+2. **`read_marketplace_orders` does not open orders.** Only `read_orders` does. Archway has no marketplace orders.
+3. **`read_customers` gates personal data** (name, email, phone, addresses of a customer and of an order). Shopify gates this by the Protected customer data review, which Archway does not have. The compliance webhooks are the exception: `customers/data_request` carries the customer's email and phone to the address the app named, whatever scopes the app holds, because the shop made the request for that app.
+4. **`Location` opens with `read_locations` or `read_inventory`**, because inventory levels name their location.
+5. **Legacy offline tokens remain available.** Omit `expiring` to continue using a non-expiring grant.
+6. **Level L1 actions from an app go to approval**, as for any agent: deletes and other L1 actions answer `PENDING_APPROVAL` and wait for a person.
+7. **"Approval required" scopes need no approval.** The owner's consent is the only approval.
+8. **The compliance webhooks are configured on the app, as on Shopify, but timed differently.** `customers/data_request` and `customers/redact` are sent when the request is recorded or the redaction runs, not up to 5 days later. `shop/redact` is sent 48 hours after the uninstall, as on Shopify.
+9. **The shop domain** an app uses is the shop setting `urls.shopDomain`, else the host of the public URL, else `<handle>.myshopify.com`. The official library accepts only `*.myshopify.com` hosts unless told otherwise, so set `urls.shopDomain` to such a name for it.
+10. **Redirect URL rules**: `https` only. `http` is allowed for `localhost`, `127.0.0.1` and `[::1]`, and for any host when the server runs with insecure webhooks allowed (development).
+
+## Using the official library
+
+`src/apps/oauth.test.ts` installs an app with `@shopify/shopify-api` over real HTTP. What had to be configured:
+
+- the shop setting `urls.shopDomain` as a `*.myshopify.com` name and the secret `webhooks.signingKey`;
+- `hostScheme: "http"` and the library's fetch rewritten to the local server (`setAbstractFetchFunc`), because the library always calls `https://<shop>/admin/...`;
+- `apiVersion: ApiVersion.October26` (`2026-10`, the only version Archway answers).
+
+## Departures added after review
+
+11. **Token exchange gives an online token only to a person who approved the app.** Shopify signs the session token itself; Archway has no embedded admin to do that, so the app signs its own. Without this rule an app could name any owner and act as them. Today only an owner can approve an install, so only owners can get online tokens this way.
+12. **Webhook topics that carry customer data need `read_customers` as well as the resource scope**: `orders/*`, `checkouts/*`, `fulfillments/*`, `draft_orders/*`, `refunds/*`, `returns/*`. Shopify instead strips protected fields from the payload. Archway sends payloads whole, so the subscribe step is the gate. The shipped check is at subscribe time (`cm.app.webhook_subscribe`) and again when the owner narrows the grant: subscriptions the new grant no longer allows are deleted.
+13. **`read_marketplace_returns` does not open `returns/*` topics**, as for departure 2.
+
+## Known limits
+
+- A retired `app/uninstalled` subscription stays until its delivery settles. If the app is re-installed while that retry window is open, subscribing `app/uninstalled` again at the same address answers a duplicate error. The app can subscribe once the delivery has settled or after it changes the address.
+- For `/admin/oauth/*` the shop is chosen from the client id alone. A consent page opened on another shop's host still shows the right app, and the install is refused unless the signed-in owner belongs to the app's shop.
+
+## Governed actions an app may run
+
+Every write an app makes runs through governance, and `runGoverned` (src/admin-graphql/mutations.ts) first checks `actionNeeds` (src/apps/scopes.ts):
+the Shopify scope that covers the action's area, any one of a list. An area or action the table marks `null` is refused to apps whatever they hold:
+the shop's settings and money setup, keys, imports, agent platforms, saved views, metafields (whose scope depends on the owner resource) and the shop's
+own webhooks. MQ6's actions map to `write_markets` (markets and exchange rates), `write_order_edits` (staged edits and one-step edits), `write_orders`
+(risk, bulk archive), `write_content` or `write_online_store_pages` (articles, blogs, pages, previews) and `write_products` (options, bulk status).
+An app changes only the subscription contracts it owns (next section).
+
+### Subscription contracts an app owns (db/0807)
+
+Selling plan groups, subscription contracts and subscription drafts each have an `app_id`. A null `app_id` means the shop owns the row. Deleting an app sets `app_id` back to null on everything it owned.
+
+- **Who owns a contract.** Checkout gives a contract to an app when every selling plan in it belongs to a group that app owns. Otherwise the shop owns it: when any plan is the shop's, when a plan no longer exists, or when the plans belong to more than one app. `subscriptionContractCreate` and `subscriptionContractAtomicCreate` called by an app create a contract that app owns. Called by a person, they create one the shop owns. The shop owner can give an existing contract to an app, or back to the shop, with `POST /admin/v1/orgs/:orgId/subscription-contracts/:id/app` and the body `{ "appId": "<app id>" | null }`. That route runs `cm.subscription.assign_app`, which only an owner may run. Every app, staff person and agent key is refused. A selling plan group's owner is set with `appId` on the REST group routes, again only by an owner. A staff person or an agent key that names a different owner there is refused at once with `403` and the code `owner_only`, before governance stores a request. A group an app makes is that app's. An app cannot give its group away, or change or delete the shop's group or another app's group.
+- **What an app may change.** An app needs `write_own_subscription_contracts` for every `cm.subscription.*` action. It also must own the contract. For a draft, it must own both the draft and the draft's contract. Otherwise the request is refused with `INVALID` and the message "The app does not own this subscription contract". This applies to contracts the shop owns, contracts another app owns, and drafts a person or another app opened. The Admin GraphQL API checks ownership before the request reaches governance, so a refused app creates no governance request and sends nothing to Base. Each action checks ownership again under the contract's lock. That second check covers an approved request replayed later, and a contract the owner reassigned while the app's draft was open. Reassigning a contract also creates a new contract version, so any draft opened before the reassignment is stale. An app may run only approved requests it made itself.
+- **What stays refused.** An agent key that is not an app is still refused every subscription action reserved for a person, at every policy level and in both governance modes. Cancelling an order together with its subscription (`cancelSubscription`) is still refused to apps. An app cancels a contract it owns through a draft whose status is `CANCELLED`.
+- **Reads.** `read_own_subscription_contracts` still reads every contract in the shop. Limiting reads to the app's own contracts is a separate follow-up.
+- **Ids that name nothing.** A contract or draft id that names no row is treated like another app's row: refused with `INVALID` before anything is submitted.
+
+### Selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)
+
+A subscription app makes and manages its selling plan groups with Shopify's operations. Each mutation runs one governed action (`cm.selling_plan_group.create`, `.update` or `.delete`), so the shop's policy applies. By default these actions are level 1: an app's request waits for a person to approve it, and the group is still the app's once it runs.
+
+| Operation | Scope (any one) | Governed action |
+|---|---|---|
+| `sellingPlanGroup(id)`, `sellingPlanGroups(first, after, last, before, reverse, sortKey, query)` | `read_products`, `read_purchase_options` | none (read) |
+| `sellingPlanGroupCreate(input, resources)` | `write_purchase_options` | `cm.selling_plan_group.create` |
+| `sellingPlanGroupUpdate(id, input)` | `write_purchase_options` | `cm.selling_plan_group.update` |
+| `sellingPlanGroupDelete(id)` | `write_purchase_options` | `cm.selling_plan_group.delete` |
+| `sellingPlanGroupAddProducts`, `sellingPlanGroupRemoveProducts`, `sellingPlanGroupAddProductVariants`, `sellingPlanGroupRemoveProductVariants` | `write_purchase_options` | `cm.selling_plan_group.update` (the whole product or variant list after the change, at the version read) |
+
+- **Ownership.** A group an app creates belongs to that app, and every contract a checkout of its plans makes belongs to the app too. The app can then change those contracts with `write_own_subscription_contracts`. An app updates, adds products to, removes products from and deletes only its own groups. A shop's group or another app's group is refused with `INVALID` and the message "The app does not own this selling plan group", before governance stores a request. The action checks again under the group's lock. A person's token changes any group.
+- **`appId` is a label.** Shopify's `SellingPlanGroupInput.appId` and `SellingPlanGroup.appId` are the app's own label for the group (Archway's `app_name`, and `app_id` in the webhook payload). They never set or show which app owns the group.
+- **Ids.** Group, plan, product and variant ids are read as `gid://shopify/...` or `gid://archway/...`, by legacy id or uuid. Answers always use `gid://shopify/...`.
+- **What a group holds.** A group has a name, option names, plans, and the products and variants it is offered on. The `merchantCode` field is answered with the name; a `merchantCode` input is refused with `INVALID`, since Archway does not store one. A plan bills and delivers on one recurring interval, which must be the same for both. It has at most one fixed pricing policy: `PERCENTAGE` (a whole percentage), `FIXED_AMOUNT` or `PRICE`, in the shop's currency. Archway refuses, rather than drops, what it cannot store. That includes a group `description`, `position` or `merchantCode`, a plan `position` (plans keep the order they are given in), fixed billing or delivery, anchors, minimum and maximum cycles, a delivery cutoff, recurring pricing policies, plan metafields and inventory policies, and a category other than `SUBSCRIPTION`. `sellingPlansToUpdate` and `sellingPlansToDelete` name plans by id. Plans the input does not name are kept. An input the action would refuse (a name or label over 255 characters, more than 3 options or 31 plans, option values that do not match the group's options, two plans with the same name or option values, an interval count over 365, a percentage outside 0 to 100) is refused at once with its `userErrors`, and no approval request is stored.
+- **Not in the subset.** `SellingPlanGroup.description`, `position`, `summary` and `translations`; `SellingPlan` metafields, inventory policy and translations.
+
+`cm.tags.bulk_update` needs the scope of the resource it tags. src/apps/mq7a-scopes-topics.test.ts pins the table against every governed action.

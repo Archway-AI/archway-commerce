@@ -1,0 +1,1605 @@
+// Query resolvers and domain-to-Shopify node mappers for the Admin GraphQL API.
+// Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
+import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
+import { shopIdOf } from "../shop/domain.ts";
+import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { ordersCutoff } from "../apps/guard.ts";
+import {
+  checkouts, collectionProducts, collections, customerAddresses, customers, fulfillmentHolds, fulfillmentLines, fulfillmentOrders, fulfillments,
+  inventoryLevels, locations, media, orderDiscounts, orderEdits, orderLines, orders, paymentTransactions,
+  productOptions, productOptionValues, products, refundLines, refunds, shops, variantOptionValues, variants,
+} from "../db/schema.ts";
+import { foLineStates, readSnapshot } from "../fulfillment/orders.ts";
+import { decimal, iso, money, truncate } from "../format.ts";
+import { multiplyMinor, negateMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import { placedLineNet, placedLineNetUnit, shopFulfillmentMoney, shopOrderLines, shopPaymentMoney } from "../money/shopify.ts";
+import type { ShopLineMoney, ShopRefundAllocation } from "../money/shopify.ts";
+import { currentOrderMoney, displayCurrentTotal, importedSubtotal, importedSubtotals, orderSubtotals } from "../orders/edit.ts";
+import { linePrice, ownLineDiscounts, pricesHoldTax, shopperPrices, shownTaxesIncluded, refundExcess, shopifyCharges, shopifyFulfillment, shopifyTotalMinor, shopifyTransactionAmount, spreadLineDiscount } from "../orders/imported-refunds.ts";
+import { orderLineGroupId } from "../orders/line-item-group.ts";
+import { displayOrderName } from "../orders/name.ts";
+import { marketRefundLedger, refundGroups, refundParts, refundPlansOf, refundTransactions, returnRefundsOf } from "../orders/shopify-refunds.ts";
+import type { RefundGroup } from "../orders/shopify-refunds.ts";
+import { defaultLocationId, lineStates, orderedQuantity } from "../orders/state.ts";
+import { shopSettings } from "../shop/settings.ts";
+import { catalogMetafield } from "./catalog-metafield-query.ts";
+import { customerPage, orderPage, productPage } from "./connections.ts";
+import type { SearchPageArgs } from "./connections.ts";
+import type { AdminGraphqlCtx } from "./context.ts";
+import { once } from "./context.ts";
+import { adminGid, derivedLegacyId, inventoryLevelGid, isMarketOrder, narrowDerivedId, moneyBag, orderMoney, parseAdminGid, parseInventoryLevelGid, parseTypedGid } from "./gids.ts";
+import { orderStatusLink } from "../customer/crypto.ts";
+import type { OrderMoney } from "./gids.ts";
+import type { MailingAddress } from "../orders/address.ts";
+import { emptyConnection, paginate, checkInputSize } from "./paging.ts";
+import type { PageArgs } from "./paging.ts";
+import { evalSearch, matchBool, matchDate, matchId, matchTag, matchText, parseSearchQuery } from "./search.ts";
+
+type ShopRow = typeof shops.$inferSelect;
+type ProductRow = typeof products.$inferSelect;
+type VariantRow = typeof variants.$inferSelect;
+type MediaRow = typeof media.$inferSelect;
+type CollectionRow = typeof collections.$inferSelect;
+type OrderRow = typeof orders.$inferSelect;
+type OrderLineRow = typeof orderLines.$inferSelect;
+type TransactionRow = typeof paymentTransactions.$inferSelect;
+type FulfillmentRow = typeof fulfillments.$inferSelect;
+type FulfillmentOrderRow = typeof fulfillmentOrders.$inferSelect;
+type RefundRow = typeof refunds.$inferSelect;
+type CustomerRow = typeof customers.$inferSelect;
+type AddressRow = typeof customerAddresses.$inferSelect;
+type LocationRow = typeof locations.$inferSelect;
+type InventoryLevelRow = typeof inventoryLevels.$inferSelect;
+
+type Json = Record<string, unknown>;
+
+// ---- shared loaders -------------------------------------------------------------------------
+
+export function loadShopRow(ctx: AdminGraphqlCtx): Promise<ShopRow | undefined> {
+  return once(ctx, "shop", async () => {
+    const [row] = await ctx.db.select().from(shops).where(eq(shops.orgId, ctx.orgId));
+    return row;
+  });
+}
+
+async function shopCurrency(ctx: AdminGraphqlCtx): Promise<string> {
+  return (await loadShopRow(ctx))?.currency.trim() ?? "USD";
+}
+
+function loadAllLocations(ctx: AdminGraphqlCtx): Promise<LocationRow[]> {
+  return once(ctx, "locations", () =>
+    ctx.db.select().from(locations).where(eq(locations.orgId, ctx.orgId)).orderBy(desc(locations.isDefault), asc(locations.id)),
+  );
+}
+
+async function loadLocationMap(ctx: AdminGraphqlCtx): Promise<Map<string, LocationRow>> {
+  return new Map((await loadAllLocations(ctx)).map((l) => [l.id, l]));
+}
+
+// ---- address formatting ---------------------------------------------------------------------
+
+function formatAddressLines(addr: {
+  firstName?: string | null; lastName?: string | null; company?: string | null;
+  address1?: string | null; address2?: string | null; city?: string | null;
+  province?: string | null; provinceCode?: string | null; zip?: string | null; country?: string | null; countryCode?: string | null;
+}, opts?: { withName?: boolean | null; withCompany?: boolean | null }): string[] {
+  const lines: string[] = [];
+  const name = [addr.firstName, addr.lastName].filter(Boolean).join(" ").trim();
+  if (opts?.withName && name) lines.push(name);
+  if (opts?.withCompany !== false && addr.company) lines.push(addr.company);
+  if (addr.address1) lines.push(addr.address1);
+  if (addr.address2) lines.push(addr.address2);
+  const cityLine = [addr.city, addr.provinceCode ?? addr.province, addr.zip].filter(Boolean).join(" ").trim();
+  if (cityLine) lines.push(cityLine);
+  const country = addr.country ?? addr.countryCode;
+  if (country) lines.push(country);
+  return lines;
+}
+
+/** An order's address as Admin GraphQL's MailingAddress. */
+export function mailingAddressNode(a: MailingAddress | null, idSuffix: string) {
+  if (!a) return null;
+  return {
+    __typename: "MailingAddress",
+    id: adminGid("MailingAddress", idSuffix),
+    firstName: a.firstName,
+    lastName: a.lastName,
+    name: a.name,
+    company: a.company,
+    address1: a.address1,
+    address2: a.address2,
+    city: a.city,
+    province: a.province,
+    provinceCode: a.provinceCode,
+    country: a.country ?? a.countryCode,
+    countryCodeV2: a.countryCode,
+    zip: a.zip,
+    phone: a.phone,
+    formatted: (args?: { withName?: boolean | null; withCompany?: boolean | null }) => formatAddressLines(a, args),
+  };
+}
+
+function addressRowNode(a: AddressRow) {
+  const name = [a.firstName, a.lastName].filter(Boolean).join(" ") || null;
+  return {
+    __typename: "MailingAddress",
+    id: adminGid("MailingAddress", a.legacyId),
+    firstName: a.firstName,
+    lastName: a.lastName,
+    name,
+    company: a.company,
+    address1: a.address1,
+    address2: a.address2,
+    city: a.city,
+    province: a.zoneCode,
+    provinceCode: a.zoneCode,
+    country: a.countryCode.trim(),
+    countryCodeV2: a.countryCode.trim(),
+    zip: a.zip,
+    phone: a.phone,
+    formatted: (args?: { withName?: boolean | null; withCompany?: boolean | null }) =>
+      formatAddressLines({
+        firstName: a.firstName, lastName: a.lastName, company: a.company, address1: a.address1, address2: a.address2,
+        city: a.city, provinceCode: a.zoneCode, zip: a.zip, countryCode: a.countryCode.trim(),
+      }, args),
+  };
+}
+
+function isoCountryCode(raw: string | null | undefined, fallback = "US"): string {
+  const trimmed = raw?.trim().toUpperCase();
+  return trimmed && /^[A-Z]{2}$/.test(trimmed) ? trimmed : fallback;
+}
+
+// ---- Shop -----------------------------------------------------------------------------------
+
+export async function shopNode(ctx: AdminGraphqlCtx) {
+  const shop = await loadShopRow(ctx);
+  const settings = shopSettings(ctx.orgId);
+  const publicUrl = settings.urls.publicUrl ?? "https://shop.archway.local";
+  const storefrontUrl = settings.urls.storefrontOrigin ?? settings.urls.storefrontUrl ?? publicUrl;
+  const host = (() => { try { return new URL(storefrontUrl).host; } catch { return `${shop?.handle ?? "shop"}.myshopify.com`; } })();
+  // The permanent domain (db/0844) when the shop has one; a shop made before it keeps the host of its public URL.
+  const myshopifyDomain = shop?.myshopifyDomain ?? (() => { try { return new URL(publicUrl).host; } catch { return `${shop?.handle ?? "shop"}.myshopify.com`; } })();
+  const currency = shop?.currency.trim() ?? "USD";
+  const fmt = shop?.moneyFormat ?? "${{amount}}";
+  const addr = (shop?.address ?? {}) as Record<string, string | undefined>;
+  const countryCode = isoCountryCode(addr.countryCode ?? addr.country, isoCountryCode(shop?.country, "US"));
+  const createdAt = iso(shop?.createdAt ?? new Date(0));
+
+  return {
+    __typename: "Shop",
+    // The shop's own stable id, the one its webhooks carry (shop/domain.ts shopIdOf).
+    id: adminGid("Shop", shopIdOf(ctx.orgId)),
+    name: shop?.name ?? "",
+    email: shop?.email ?? shop?.contactEmail ?? "",
+    contactEmail: shop?.contactEmail ?? shop?.email ?? "",
+    myshopifyDomain,
+    url: storefrontUrl,
+    primaryDomain: {
+      __typename: "Domain",
+      id: adminGid("Domain", 1),
+      host,
+      url: storefrontUrl,
+      sslEnabled: storefrontUrl.startsWith("https:"),
+      createdAt,
+    },
+    currencyCode: currency,
+    currencyFormats: {
+      moneyFormat: fmt,
+      moneyWithCurrencyFormat: `${fmt} ${currency}`,
+      moneyInEmailsFormat: fmt,
+      moneyWithCurrencyInEmailsFormat: `${fmt} ${currency}`,
+    },
+    ianaTimezone: shop?.ianaTimezone ?? "UTC",
+    billingAddress: {
+      address1: addr.address1 ?? null,
+      address2: addr.address2 ?? null,
+      city: addr.city ?? null,
+      company: addr.company ?? shop?.name ?? null,
+      country: addr.country ?? countryCode,
+      countryCodeV2: countryCode,
+      phone: addr.phone ?? null,
+      province: addr.province ?? null,
+      provinceCode: addr.provinceCode ?? null,
+      zip: addr.zip ?? null,
+      formatted: (args?: { withCompany?: boolean | null }) => formatAddressLines({
+        company: addr.company ?? shop?.name ?? null, address1: addr.address1 ?? null, address2: addr.address2 ?? null,
+        city: addr.city ?? null, province: addr.province ?? null, provinceCode: addr.provinceCode ?? null,
+        zip: addr.zip ?? null, country: addr.country ?? countryCode, countryCode,
+      }, { withCompany: args?.withCompany }),
+    },
+    description: shop?.brandShortDescription ?? null,
+    createdAt,
+    updatedAt: createdAt,
+  };
+}
+
+// ---- Media ----------------------------------------------------------------------------------
+
+const MEDIA_TYPENAME = { image: "MediaImage", video: "Video", external_video: "ExternalVideo", model_3d: "Model3d" } as const;
+const MEDIA_CONTENT_TYPE = { image: "IMAGE", video: "VIDEO", external_video: "EXTERNAL_VIDEO", model_3d: "MODEL_3D" } as const;
+
+function imageObject(m: { imageLegacyId?: bigint | null; legacyId?: bigint | null; url: string; alt: string | null; width: number | null; height: number | null }, createdAt?: Date) {
+  const idNum = m.imageLegacyId ?? m.legacyId;
+  return {
+    id: idNum != null ? adminGid("ProductImage", idNum) : null,
+    url: m.url,
+    originalSrc: m.url,
+    src: m.url,
+    altText: m.alt,
+    width: m.width,
+    height: m.height,
+    createdAt: createdAt ? iso(createdAt) : null,
+  };
+}
+
+export function mediaNode(m: MediaRow, createdAt: Date) {
+  const typename = MEDIA_TYPENAME[m.kind];
+  const img = m.kind === "image" ? imageObject(m, createdAt) : m.previewUrl
+    ? { id: null, url: m.previewUrl, originalSrc: m.previewUrl, src: m.previewUrl, altText: m.alt, width: m.previewWidth, height: m.previewHeight, createdAt: iso(createdAt) }
+    : null;
+  const base = {
+    __typename: typename,
+    id: adminGid(typename, m.legacyId),
+    alt: m.alt,
+    mediaContentType: MEDIA_CONTENT_TYPE[m.kind],
+    status: "READY",
+    preview: { image: img, status: "READY" },
+    createdAt: iso(createdAt),
+    updatedAt: iso(createdAt),
+    mediaErrors: [],
+    mediaWarnings: [],
+  };
+  switch (m.kind) {
+    case "image":
+      return { ...base, image: img, mimeType: m.mimeType ?? "image/jpeg" };
+    case "video":
+      return { ...base, sources: [{ url: m.url, mimeType: m.mimeType ?? "video/mp4", format: (m.mimeType ?? "video/mp4").split("/")[1] ?? "mp4", width: m.width ?? 0, height: m.height ?? 0, fileSize: 0 }] };
+    case "external_video":
+      return { ...base, embedUrl: m.url, originUrl: m.url, host: "YOUTUBE" };
+    case "model_3d":
+      return { ...base, sources: [{ url: m.url, mimeType: m.mimeType ?? "model/gltf-binary", format: "glb", filesize: 0 }] };
+  }
+}
+
+// ---- Locations & Inventory ------------------------------------------------------------------
+
+export function locationNode(ctx: AdminGraphqlCtx, loc: LocationRow) {
+  const addr = loc.address ?? {};
+  const countryCode = (addr.countryCode ?? addr.country ?? null)?.toUpperCase() ?? null;
+  return {
+    __typename: "Location",
+    id: adminGid("Location", loc.id),
+    legacyResourceId: derivedLegacyId(loc.id),
+    name: loc.name,
+    isActive: loc.active,
+    fulfillsOnlineOrders: loc.fulfillsOnlineOrders,
+    address: {
+      address1: addr.address1 ?? null,
+      address2: addr.address2 ?? null,
+      city: addr.city ?? null,
+      country: addr.country ?? countryCode,
+      countryCode,
+      phone: addr.phone ?? null,
+      province: addr.province ?? null,
+      provinceCode: addr.provinceCode ?? null,
+      zip: addr.zip ?? null,
+      formatted: formatAddressLines({
+        address1: addr.address1 ?? null, address2: addr.address2 ?? null, city: addr.city ?? null,
+        province: addr.province ?? null, provinceCode: addr.provinceCode ?? null, zip: addr.zip ?? null,
+        country: addr.country ?? countryCode, countryCode,
+      }),
+    },
+    inventoryLevels: async (args: PageArgs & { includeInactive?: boolean | null; query?: string | null }) => {
+      const rows = await ctx.db.select({ level: inventoryLevels, variant: variants })
+        .from(inventoryLevels)
+        .innerJoin(variants, and(eq(variants.orgId, inventoryLevels.orgId), eq(variants.id, inventoryLevels.variantId)))
+        .where(and(eq(inventoryLevels.orgId, ctx.orgId), eq(inventoryLevels.locationId, loc.id)))
+        .orderBy(asc(variants.legacyId));
+      return paginate("InventoryLevel", rows, (r) => `${r.level.locationId}:${r.variant.legacyId}`, args, (r) =>
+        inventoryLevelNode(ctx, r.level, r.variant, loc),
+      );
+    },
+  };
+}
+
+const KNOWN_ZERO_STATES = new Set(["damaged", "quality_control", "safety_stock"]);
+
+export function inventoryLevelNode(ctx: AdminGraphqlCtx, level: InventoryLevelRow, variant: VariantRow, loc: LocationRow) {
+  const available = level.onHand - level.committed - level.reserved;
+  const nowIso = iso(new Date());
+  return {
+    __typename: "InventoryLevel",
+    id: inventoryLevelGid(level.locationId, variant.legacyId),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    canDeactivate: level.committed === 0 && level.reserved === 0,
+    location: () => locationNode(ctx, loc),
+    item: () => inventoryItemNode(ctx, variant),
+    quantities: ({ names }: { names: string[] }) =>
+      names.map((name) => {
+        const k = name.toLowerCase();
+        const quantity = k === "available" ? available
+          : k === "on_hand" ? level.onHand
+          : k === "committed" ? level.committed
+          : k === "reserved" ? level.reserved
+          : k === "incoming" ? level.incoming
+          : KNOWN_ZERO_STATES.has(k) ? 0
+          : 0;
+        return {
+          __typename: "InventoryQuantity",
+          id: adminGid("InventoryQuantity", derivedLegacyId(`${level.locationId}:${variant.id}:${k}`)),
+          name: k,
+          quantity,
+          updatedAt: null,
+        };
+      }),
+  };
+}
+
+export function inventoryItemNode(ctx: AdminGraphqlCtx, v: VariantRow) {
+  const loadProduct = () => loadProductById(ctx, v.productId);
+  const loadLevels = async (includeInactive?: boolean | null) => {
+    const rows = await ctx.db.select({ level: inventoryLevels, loc: locations })
+      .from(inventoryLevels)
+      .innerJoin(locations, and(eq(locations.orgId, inventoryLevels.orgId), eq(locations.id, inventoryLevels.locationId)))
+      .where(and(
+        eq(inventoryLevels.orgId, ctx.orgId),
+        eq(inventoryLevels.variantId, v.id),
+        includeInactive ? undefined : eq(locations.active, true),
+      ))
+      .orderBy(desc(locations.isDefault), asc(locations.id));
+    return rows;
+  };
+  return {
+    __typename: "InventoryItem",
+    id: adminGid("InventoryItem", v.legacyId),
+    legacyResourceId: String(v.legacyId),
+    sku: v.sku,
+    tracked: v.inventoryTracked,
+    requiresShipping: v.requiresShipping,
+    createdAt: async () => iso((await loadProduct())?.createdAt ?? new Date(0)),
+    updatedAt: async () => iso((await loadProduct())?.updatedAt ?? new Date(0)),
+    measurement: {
+      __typename: "InventoryItemMeasurement",
+      id: adminGid("InventoryItemMeasurement", v.legacyId),
+      weight: v.weightGrams != null ? { value: v.weightGrams, unit: "GRAMS" } : null,
+    },
+    variant: async () => {
+      const product = await loadProduct();
+      return product ? variantNode(ctx, v, product) : null;
+    },
+    inventoryLevels: async (args: PageArgs & { includeInactive?: boolean | null; query?: string | null }) => {
+      const rows = await loadLevels(args.includeInactive);
+      return paginate("InventoryLevel", rows, (r) => `${r.level.locationId}:${v.legacyId}`, args, (r) =>
+        inventoryLevelNode(ctx, r.level, v, r.loc),
+      );
+    },
+    inventoryLevel: async ({ locationId, includeInactive }: { locationId: string; includeInactive?: boolean | null }) => {
+      const loc = await findLocationByGid(ctx, locationId);
+      if (!loc || (!includeInactive && !loc.active)) return null;
+      const [level] = await ctx.db.select().from(inventoryLevels)
+        .where(and(eq(inventoryLevels.orgId, ctx.orgId), eq(inventoryLevels.variantId, v.id), eq(inventoryLevels.locationId, loc.id)));
+      return level ? inventoryLevelNode(ctx, level, v, loc) : null;
+    },
+  };
+}
+
+// ---- Products & Variants & Collections ------------------------------------------------------
+
+export async function loadProductById(ctx: AdminGraphqlCtx, id: string): Promise<ProductRow | null> {
+  return once(ctx, `product:${id}`, async () => {
+    const [row] = await ctx.db.select().from(products).where(and(eq(products.orgId, ctx.orgId), eq(products.id, id)));
+    return row ?? null;
+  });
+}
+
+async function loadVariantInventoryTotals(ctx: AdminGraphqlCtx, variantIds: string[]): Promise<Map<string, number>> {
+  if (!variantIds.length) return new Map();
+  const rows = await ctx.db.select({
+    variantId: inventoryLevels.variantId,
+    available: sql<number>`coalesce(sum(${inventoryLevels.onHand} - ${inventoryLevels.committed} - ${inventoryLevels.reserved}), 0)::int`,
+  })
+    .from(inventoryLevels)
+    .where(and(eq(inventoryLevels.orgId, ctx.orgId), inArray(inventoryLevels.variantId, variantIds)))
+    .groupBy(inventoryLevels.variantId);
+  return new Map(rows.map((r) => [r.variantId, r.available]));
+}
+
+export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: ProductRow, preloadedQty?: number) {
+  const getQty = async () => {
+    if (preloadedQty !== undefined) return preloadedQty;
+    const totals = await loadVariantInventoryTotals(ctx, [v.id]);
+    return totals.get(v.id) ?? 0;
+  };
+  const getMediaRow = async () => {
+    if (!v.mediaId) return null;
+    const [m] = await ctx.db.select().from(media).where(and(eq(media.orgId, ctx.orgId), eq(media.id, v.mediaId)));
+    return m ?? null;
+  };
+  return {
+    __typename: "ProductVariant",
+    metafield: catalogMetafield("PRODUCTVARIANT", v.id),
+    id: adminGid("ProductVariant", v.legacyId),
+    legacyResourceId: String(v.legacyId),
+    title: v.title,
+    displayName: v.title === "Default Title" ? product.title : `${product.title} - ${v.title}`,
+    sku: v.sku,
+    barcode: v.barcode,
+    price: decimal(v.priceMinor, v.currency.trim()),
+    compareAtPrice: v.compareAtMinor != null ? decimal(v.compareAtMinor, v.currency.trim()) : null,
+    position: v.position,
+    taxable: v.taxable,
+    inventoryPolicy: v.inventoryPolicy.toUpperCase(),
+    inventoryQuantity: getQty,
+    availableForSale: async () => v.inventoryPolicy === "continue" || !v.inventoryTracked || (await getQty()) > 0,
+    selectedOptions: async () => {
+      const rows = await ctx.db.select({
+        name: productOptions.name,
+        value: productOptionValues.name,
+        optionValueLegacyId: productOptionValues.legacyId,
+        pos: productOptions.position,
+      })
+        .from(variantOptionValues)
+        .innerJoin(productOptions, and(eq(productOptions.orgId, variantOptionValues.orgId), eq(productOptions.id, variantOptionValues.optionId)))
+        .innerJoin(productOptionValues, and(eq(productOptionValues.orgId, variantOptionValues.orgId), eq(productOptionValues.id, variantOptionValues.optionValueId)))
+        .where(and(eq(variantOptionValues.orgId, ctx.orgId), eq(variantOptionValues.variantId, v.id)))
+        .orderBy(asc(productOptions.position));
+      return rows.map((r) => ({
+        name: r.name,
+        value: r.value,
+        optionValue: {
+          __typename: "ProductOptionValue",
+          id: adminGid("ProductOptionValue", r.optionValueLegacyId),
+          name: r.value,
+          hasVariants: true,
+        },
+      }));
+    },
+    inventoryItem: () => inventoryItemNode(ctx, v),
+    image: async () => {
+      const m = await getMediaRow();
+      return m ? imageObject(m, product.createdAt) : null;
+    },
+    media: async (args: PageArgs) => {
+      const m = await getMediaRow();
+      return paginate("Media", m ? [m] : [], (row) => String(row.legacyId), args, (row) => mediaNode(row, product.createdAt));
+    },
+    product: () => productNode(ctx, product),
+    createdAt: iso(product.createdAt),
+    updatedAt: iso(product.updatedAt),
+  };
+}
+
+export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
+  const loadVariants = () => once(ctx, `product-variants:${p.id}`, () =>
+    ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), eq(variants.productId, p.id))).orderBy(asc(variants.position)),
+  );
+  const loadMedia = () => once(ctx, `product-media:${p.id}`, () =>
+    ctx.db.select().from(media).where(and(eq(media.orgId, ctx.orgId), eq(media.productId, p.id))).orderBy(asc(media.position)),
+  );
+
+  return {
+    __typename: "Product",
+    metafield: catalogMetafield("PRODUCT", p.id),
+    id: adminGid("Product", p.legacyId),
+    legacyResourceId: String(p.legacyId),
+    handle: p.handle,
+    title: p.title,
+    description: ({ truncateAt }: { truncateAt?: number | null }) => truncate(p.description, truncateAt),
+    descriptionHtml: p.descriptionHtml,
+    vendor: p.vendor,
+    productType: p.productType,
+    tags: p.tags,
+    status: p.status.toUpperCase(),
+    isGiftCard: p.isGiftCard,
+    createdAt: iso(p.createdAt),
+    updatedAt: iso(p.updatedAt),
+    publishedAt: p.publishedAt ? iso(p.publishedAt) : null,
+    seo: { title: p.seoTitle ?? null, description: p.seoDescription ?? null },
+    options: async ({ first }: { first?: number | null }) => {
+      const opts = await ctx.db.select().from(productOptions)
+        .where(and(eq(productOptions.orgId, ctx.orgId), eq(productOptions.productId, p.id)))
+        .orderBy(asc(productOptions.position));
+      const sliced = first != null ? opts.slice(0, Math.max(0, first)) : opts;
+      if (!sliced.length) return [];
+      const vals = await ctx.db.select().from(productOptionValues)
+        .where(and(eq(productOptionValues.orgId, ctx.orgId), inArray(productOptionValues.optionId, sliced.map((o) => o.id))))
+        .orderBy(asc(productOptionValues.position));
+      return sliced.map((o) => {
+        const ovs = vals.filter((v) => v.optionId === o.id);
+        return {
+          __typename: "ProductOption",
+          id: adminGid("ProductOption", o.legacyId),
+          name: o.name,
+          position: o.position,
+          values: ovs.map((v) => v.name),
+          optionValues: ovs.map((v) => ({
+            __typename: "ProductOptionValue",
+            id: adminGid("ProductOptionValue", v.legacyId),
+            name: v.name,
+            hasVariants: true,
+          })),
+        };
+      });
+    },
+    variants: async (args: PageArgs & { sortKey?: string | null }) => {
+      const vs = [...await loadVariants()];
+      const totals = await loadVariantInventoryTotals(ctx, vs.map((v) => v.id));
+      if (args.sortKey === "TITLE" || args.sortKey === "FULL_TITLE" || args.sortKey === "NAME") vs.sort((a, b) => a.title.localeCompare(b.title));
+      else if (args.sortKey === "SKU") vs.sort((a, b) => (a.sku ?? "").localeCompare(b.sku ?? ""));
+      else if (args.sortKey === "ID") vs.sort((a, b) => (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0));
+      else if (args.sortKey === "INVENTORY_QUANTITY" || args.sortKey === "INVENTORY_LEVELS_AVAILABLE") {
+        vs.sort((a, b) => (totals.get(a.id) ?? 0) - (totals.get(b.id) ?? 0));
+      }
+      return paginate("ProductVariant", vs, (v) => String(v.legacyId), args, (v) => variantNode(ctx, v, p, totals.get(v.id) ?? 0));
+    },
+    variantsCount: async () => ({ count: (await loadVariants()).length, precision: "EXACT" }),
+    media: async (args: PageArgs & { sortKey?: string | null; query?: string | null }) => {
+      let rows = [...await loadMedia()];
+      const expr = parseSearchQuery(args.query);
+      if (expr) {
+        rows = rows.filter((m) => evalSearch(
+          expr,
+          m,
+          (item, field, _op, value, prefix) => {
+            if (field === "media_type") return matchText(MEDIA_CONTENT_TYPE[item.kind], value, prefix, true);
+            if (field === "status") return matchText("ready", value, prefix, true);
+            if (field === "id") return matchId(item.legacyId, item.id, value, MEDIA_TYPENAME[item.kind]);
+            return false;
+          },
+          (item, value, prefix) => matchText(item.alt, value, prefix) || matchText(item.url, value, prefix),
+        ));
+      }
+      if (args.sortKey === "ID") rows.sort((a, b) => (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0));
+      return paginate("Media", rows, (m) => String(m.legacyId), args, (m) => mediaNode(m, p.createdAt));
+    },
+    featuredMedia: async () => {
+      const rows = await loadMedia();
+      return rows[0] ? mediaNode(rows[0], p.createdAt) : null;
+    },
+    collections: async (args: PageArgs & { sortKey?: string | null; query?: string | null }) => {
+      const rows = await ctx.db.select({ collection: collections })
+        .from(collectionProducts)
+        .innerJoin(collections, and(eq(collections.orgId, collectionProducts.orgId), eq(collections.id, collectionProducts.collectionId)))
+        .where(and(eq(collectionProducts.orgId, ctx.orgId), eq(collectionProducts.productId, p.id)))
+        .orderBy(asc(collections.legacyId));
+      const filtered = filterAndSortCollections(rows.map((r) => r.collection), args.query, args.sortKey);
+      return paginate("Collection", filtered, (c) => String(c.legacyId), args, (c) => collectionNode(ctx, c));
+    },
+    totalInventory: async () => {
+      const vs = await loadVariants();
+      const totals = await loadVariantInventoryTotals(ctx, vs.map((v) => v.id));
+      let sum = 0;
+      for (const q of totals.values()) sum += q;
+      return sum;
+    },
+    hasOnlyDefaultVariant: async () => {
+      const vs = await loadVariants();
+      return vs.length === 1 && vs[0].title === "Default Title";
+    },
+    tracksInventory: async () => (await loadVariants()).some((v) => v.inventoryTracked),
+    priceRangeV2: async () => {
+      const vs = await loadVariants();
+      const currency = vs[0]?.currency.trim() ?? await shopCurrency(ctx);
+      if (!vs.length) return { minVariantPrice: money(0n, currency), maxVariantPrice: money(0n, currency) };
+      let min = vs[0].priceMinor;
+      let max = vs[0].priceMinor;
+      for (const v of vs) {
+        if (v.priceMinor < min) min = v.priceMinor;
+        if (v.priceMinor > max) max = v.priceMinor;
+      }
+      return { minVariantPrice: money(min, currency), maxVariantPrice: money(max, currency) };
+    },
+  };
+}
+
+const COLLECTION_SORT_ORDER: Record<CollectionRow["sortOrder"], string> = {
+  manual: "MANUAL",
+  best_selling: "BEST_SELLING",
+  title: "ALPHA_ASC",
+  price: "PRICE_ASC",
+  created: "CREATED_DESC",
+};
+
+export function collectionNode(ctx: AdminGraphqlCtx, c: CollectionRow) {
+  const loadMembers = () => once(ctx, `collection-products:${c.id}`, async () => {
+    const rows = await ctx.db.select({ product: products, position: collectionProducts.position })
+      .from(collectionProducts)
+      .innerJoin(products, and(eq(products.orgId, collectionProducts.orgId), eq(products.id, collectionProducts.productId)))
+      .where(and(eq(collectionProducts.orgId, ctx.orgId), eq(collectionProducts.collectionId, c.id)))
+      .orderBy(asc(collectionProducts.position), asc(products.legacyId));
+    return rows.map((r) => r.product);
+  });
+
+  return {
+    __typename: "Collection",
+    metafield: catalogMetafield("COLLECTION", c.id),
+    id: adminGid("Collection", c.legacyId),
+    legacyResourceId: String(c.legacyId),
+    handle: c.handle,
+    title: c.title,
+    description: ({ truncateAt }: { truncateAt?: number | null }) => truncate(c.description, truncateAt),
+    descriptionHtml: c.descriptionHtml,
+    sortOrder: COLLECTION_SORT_ORDER[c.sortOrder] ?? "MANUAL",
+    updatedAt: iso(c.updatedAt),
+    image: c.imageUrl
+      ? {
+        id: c.imageLegacyId != null ? adminGid("CollectionImage", c.imageLegacyId) : null,
+        url: c.imageUrl,
+        originalSrc: c.imageUrl,
+        src: c.imageUrl,
+        altText: c.imageAlt,
+        width: c.imageWidth,
+        height: c.imageHeight,
+        createdAt: iso(c.createdAt),
+      }
+      : null,
+    seo: { title: c.seoTitle ?? null, description: c.seoDescription ?? null },
+    ruleSet: c.ruleSet
+      ? {
+        appliedDisjunctively: c.ruleSet.appliedDisjunctively,
+        rules: c.ruleSet.rules.map((r) => ({
+          column: r.column.toUpperCase(),
+          relation: r.relation.toUpperCase(),
+          condition: r.condition,
+        })),
+      }
+      : null,
+    products: async (args: PageArgs & { sortKey?: string | null }) => {
+      const list = [...await loadMembers()];
+      if (args.sortKey === "TITLE") list.sort((a, b) => a.title.localeCompare(b.title));
+      else if (args.sortKey === "CREATED") list.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+      else if (args.sortKey === "ID") list.sort((a, b) => (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0));
+      return paginate("Product", list, (p) => String(p.legacyId), args, (p) => productNode(ctx, p));
+    },
+    productsCount: async () => ({ count: (await loadMembers()).length, precision: "EXACT" }),
+  };
+}
+
+function filterAndSortCollections(rows: CollectionRow[], query?: string | null, sortKey?: string | null): CollectionRow[] {
+  const expr = parseSearchQuery(query);
+  const filtered = expr
+    ? rows.filter((c) => evalSearch(
+      expr,
+      c,
+      (item, field, op, value, prefix) => {
+        if (field === "title") return matchText(item.title, value, prefix);
+        if (field === "handle") return matchText(item.handle, value, prefix, true);
+        if (field === "id") return matchId(item.legacyId, item.id, value, "Collection");
+        if (field === "collection_type") return matchText(item.ruleSet ? "smart" : "custom", value, prefix, true);
+        if (field === "updated_at") return matchDate(item.updatedAt, op, value);
+        return false;
+      },
+      (item, value, prefix) => matchText(item.title, value, prefix) || matchText(item.handle, value, prefix),
+    ))
+    : [...rows];
+  if (sortKey === "TITLE") filtered.sort((a, b) => a.title.localeCompare(b.title));
+  else if (sortKey === "UPDATED_AT") filtered.sort((a, b) => a.updatedAt.getTime() - b.updatedAt.getTime());
+  else filtered.sort((a, b) => (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0));
+  return filtered;
+}
+
+// ---- Orders, Transactions, Fulfillments, Refunds --------------------------------------------
+
+const TX_KIND: Record<TransactionRow["kind"], string> = {
+  authorization: "AUTHORIZATION",
+  capture: "CAPTURE",
+  sale: "SALE",
+  void: "VOID",
+  refund: "REFUND",
+  dispute: "SALE",
+  manual: "SALE",
+};
+
+const TX_STATUS: Record<TransactionRow["status"], string> = {
+  pending: "PENDING",
+  succeeded: "SUCCESS",
+  failed: "FAILURE",
+};
+
+const FULFILLMENT_DISPLAY_FROM_SHIPMENT: Record<string, string> = {
+  label_printed: "LABEL_PRINTED",
+  label_purchased: "LABEL_PURCHASED",
+  attempted_delivery: "ATTEMPTED_DELIVERY",
+  ready_for_pickup: "READY_FOR_PICKUP",
+  confirmed: "CONFIRMED",
+  in_transit: "IN_TRANSIT",
+  out_for_delivery: "OUT_FOR_DELIVERY",
+  delivered: "DELIVERED",
+  failure: "FAILURE",
+};
+
+const CANCEL_REASONS = new Set(["CUSTOMER", "DECLINED", "FRAUD", "INVENTORY", "STAFF", "OTHER"]);
+
+function lineItemNode(ctx: AdminGraphqlCtx, order: OrderRow, l: OrderLineRow, ordered: number, fulfilled: number, m: OrderMoney, shopPrice?: ShopLineMoney) {
+  const { unitMinor: unit, discountMinor: listedDiscount } = linePrice(order, l);
+  const originalTotal = unit * BigInt(ordered);
+  // Its price after its discount is Shopify's only when the line holds its own discount; else it is m1/v1's, the stored line less the stored
+  // discount: a discount spread over the lines is no line's own, and the tax inside the price would not make that figure right.
+  const own = order.source === null || unit === l.unitPriceMinor || ownLineDiscounts(order);
+  const discountMinor = own ? listedDiscount : spreadLineDiscount(order, l);
+  const discountedTotal = positiveMinor(subtractMinor(own ? originalTotal : multiplyMinor(l.unitPriceMinor, BigInt(ordered)), discountMinor));
+  const discountedUnit = ordered > 0 ? discountedTotal / BigInt(ordered) : unit;
+  const priced = order.source !== null || unit === l.unitPriceMinor ? l : { ...l, unitPriceMinor: unit };
+  const shownNet = shopPrice ? placedLineNet(priced) : discountedTotal;
+  const name = l.variantTitle && l.variantTitle !== "Default Title" ? `${l.productTitle} - ${l.variantTitle}` : l.productTitle;
+  const groupId = orderLineGroupId(l);
+  const variantId = l.variantId;
+  const loadVariant = () => variantId === null ? Promise.resolve(undefined) : once(ctx, `order-line-variant:${variantId}`, async () => {
+    const [variant] = await ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), eq(variants.id, variantId)));
+    return variant;
+  });
+  return {
+    __typename: "LineItem",
+    id: adminGid("LineItem", l.id),
+    name,
+    title: l.productTitle,
+    variantTitle: l.variantTitle,
+    sku: l.sku,
+    quantity: l.quantity,
+    currentQuantity: ordered,
+    unfulfilledQuantity: Math.max(0, ordered - fulfilled),
+    requiresShipping: l.requiresShipping,
+    taxable: true,
+    product: async () => (l.productId ? loadProductById(ctx, l.productId).then((p) => (p ? productNode(ctx, p) : null)) : null),
+    variant: async () => {
+      const v = await loadVariant();
+      if (!v) return null;
+      const p = await loadProductById(ctx, v.productId);
+      return p ? variantNode(ctx, v, p) : null;
+    },
+    lineItemGroup: groupId === null ? null : {
+      __typename: "LineItemGroup",
+      id: groupId,
+      title: l.productTitle,
+      quantity: l.quantity,
+      productId: async () => {
+        const p = l.productId ? await loadProductById(ctx, l.productId) : null;
+        return p ? adminGid("Product", p.legacyId) : null;
+      },
+      variantId: async () => {
+        const v = await loadVariant();
+        return v ? adminGid("ProductVariant", v.legacyId) : null;
+      },
+      variantSku: l.sku,
+      customAttributes: l.attributes ?? [],
+    },
+    originalUnitPriceSet: m(unit, shopPrice?.unit),
+    originalTotalSet: m(shopPrice ? multiplyMinor(unit, BigInt(l.quantity)) : originalTotal, shopPrice?.total),
+    discountedUnitPriceSet: m(shopPrice ? placedLineNetUnit(priced) : discountedUnit, shopPrice?.netUnit),
+    discountedTotalSet: m(shownNet, shopPrice?.net),
+    totalDiscountSet: m(discountMinor, shopPrice?.discount),
+    customAttributes: l.attributes ?? [],
+  };
+}
+
+function transactionNode(ctx: AdminGraphqlCtx, t: TransactionRow, order: OrderRow, shopMinor?: bigint) {
+  return {
+    __typename: "OrderTransaction",
+    id: adminGid("OrderTransaction", t.id),
+    kind: TX_KIND[t.kind] ?? "SALE",
+    status: TX_STATUS[t.status] ?? "SUCCESS",
+    gateway: t.provider,
+    formattedGateway: t.provider,
+    amountSet: orderMoney(order)(shopifyTransactionAmount(order, t), shopMinor),
+    createdAt: iso(t.createdAt),
+    processedAt: iso(t.createdAt),
+    order: () => orderNode(ctx, order),
+    parentTransaction: null,
+    test: false,
+  };
+}
+
+function fulfillmentNode(
+  ctx: AdminGraphqlCtx,
+  f: FulfillmentRow,
+  order: OrderRow,
+  indexOnOrder: number,
+  fLines: { orderLineId: string; quantity: number }[],
+  lineMap: Map<string, { line: OrderLineRow; ordered: number; fulfilled: number }>,
+  shopPrices: Map<string, ShopLineMoney>,
+  fulfillmentMoney: ReturnType<typeof shopFulfillmentMoney>,
+) {
+  const m = orderMoney(order);
+  const displayStatus = f.shipmentStatus
+    ? FULFILLMENT_DISPLAY_FROM_SHIPMENT[f.shipmentStatus] ?? "FULFILLED"
+    : f.status === "cancelled" ? "CANCELED" : f.status === "failure" ? "FAILURE" : f.status === "success" ? "FULFILLED" : "SUBMITTED";
+  const tracking = f.trackingCompany || f.trackingNumber || f.trackingUrl
+    ? [{ company: f.trackingCompany, number: f.trackingNumber, url: f.trackingUrl }]
+    : [];
+  const totalQuantity = fLines.reduce((sum, l) => sum + l.quantity, 0);
+  return {
+    __typename: "Fulfillment",
+    id: adminGid("Fulfillment", f.legacyId ?? f.id),
+    legacyResourceId: f.legacyId != null ? String(f.legacyId) : derivedLegacyId(f.id),
+    name: `${displayOrderName(order)}.${indexOnOrder + 1}`,
+    status: f.status.toUpperCase(),
+    displayStatus,
+    createdAt: iso(f.createdAt),
+    updatedAt: iso(f.updatedAt),
+    trackingInfo: ({ first }: { first?: number | null }) => (first != null ? tracking.slice(0, Math.max(0, first)) : tracking),
+    totalQuantity,
+    order: () => orderNode(ctx, order),
+    location: async () => {
+      const loc = (await loadLocationMap(ctx)).get(f.locationId);
+      return loc ? locationNode(ctx, loc) : null;
+    },
+    fulfillmentLineItems: (args: PageArgs) => paginate("FulfillmentLineItem", fLines, (l) => `${f.id}:${l.orderLineId}`, args, (l) => {
+      const entry = lineMap.get(l.orderLineId);
+      const unit = entry ? linePrice(order, entry.line).unitMinor : 0n;
+      const total = unit * BigInt(l.quantity);
+      const share = fulfillmentMoney.get(`${f.id}:${l.orderLineId}`);
+      const originalTotalSet = m(total, share?.total);
+      return {
+        __typename: "FulfillmentLineItem",
+        id: adminGid("FulfillmentLineItem", derivedLegacyId(`${f.id}:${l.orderLineId}`)),
+        quantity: l.quantity,
+        createdAt: iso(f.createdAt),
+        originalTotalSet,
+        discountedTotalSet: originalTotalSet,
+        lineItem: entry ? lineItemNode(ctx, order, entry.line, entry.ordered, entry.fulfilled, m, shopPrices.get(entry.line.id)) : null,
+      };
+    }),
+  };
+}
+
+export function refundNode(
+  ctx: AdminGraphqlCtx,
+  r: RefundRow,
+  order: OrderRow,
+  rLines: (typeof refundLines.$inferSelect)[],
+  lineMap: Map<string, { line: OrderLineRow; ordered: number; fulfilled: number }>,
+  txRows: TransactionRow[],
+  market?: {
+    group: RefundGroup; parts: ReturnType<typeof refundParts>; allocation: ShopRefundAllocation | undefined;
+    shopPrices: Map<string, ShopLineMoney>; transactions: ReadonlyMap<string, bigint>;
+  },
+) {
+  const m = orderMoney(order);
+  const states = [...lineMap.values()];
+  const shopPrices = market?.shopPrices;
+  const parts = market?.parts ?? refundParts(order, { key: r.id, anchor: r, rows: [r] }, rLines, states, []);
+  const allocation = market?.allocation;
+  const nodeLine = (orderLineId: string) => {
+    const entry = lineMap.get(orderLineId);
+    return entry ? lineItemNode(ctx, order, entry.line, entry.ordered, entry.fulfilled, m, shopPrices?.get(orderLineId)) : null;
+  };
+  return {
+    __typename: "Refund",
+    id: adminGid("Refund", r.id),
+    legacyResourceId: derivedLegacyId(r.id),
+    note: r.reason,
+    createdAt: iso(r.createdAt),
+    updatedAt: iso(r.createdAt),
+    totalRefundedSet: m(parts.amount, allocation?.total),
+    order: () => orderNode(ctx, order),
+    refundLineItems: (args: PageArgs) => market
+      ? paginate("RefundLineItem", parts.lines, (line) => line.key, args, (line) => {
+        const shop = allocation?.lines.get(line.key);
+        return {
+          __typename: "RefundLineItem", id: adminGid("RefundLineItem", derivedLegacyId(line.key)), quantity: line.quantity,
+          restockType: line.restockType.toUpperCase(), subtotalSet: m(line.subtotal, shop?.subtotal), totalTaxSet: m(line.tax, shop?.tax),
+          lineItem: nodeLine(line.orderLineId),
+        };
+      })
+      : paginate("RefundLineItem", rLines, (rl) => `${r.id}:${rl.orderLineId}`, args, (rl) => {
+        // A native refund's line shows the subtotal and tax it booked, as the refunds/create webhook does (refundParts).
+        const booked = order.source === null ? parts.lines.find((line) => line.key === `${rl.refundId}:${rl.orderLineId}`) : undefined;
+        return {
+          __typename: "RefundLineItem", id: adminGid("RefundLineItem", derivedLegacyId(`${r.id}:${rl.orderLineId}`)), quantity: rl.quantity,
+          restockType: rl.restock ? "RETURN" : "NO_RESTOCK", subtotalSet: m(booked?.subtotal ?? rl.amountMinor), totalTaxSet: m(booked?.tax ?? 0n),
+          lineItem: nodeLine(rl.orderLineId),
+        };
+      }),
+    refundShippingLines: (args: PageArgs) => paginate("RefundShippingLine", parts.shipping.subtotal > 0n ? [parts.shipping] : [], () => r.id, args, (part) => ({
+      __typename: "RefundShippingLine", id: adminGid("RefundShippingLine", r.id), createdAt: iso(r.createdAt),
+      subtotalAmountSet: m(part.subtotal, allocation?.shipping.subtotal), taxAmountSet: m(part.tax, allocation?.shipping.tax),
+      shippingLine: { id: adminGid("ShippingLine", derivedLegacyId(`shipping:${order.id}`)), title: (order.shippingMethod as { title?: string } | null)?.title ?? "Shipping" },
+    })),
+    orderAdjustments: (args: PageArgs) => paginate("OrderAdjustment", parts.adjustment.subtotal !== 0n || parts.adjustment.tax !== 0n
+      || (allocation && (allocation.adjustment.subtotal !== 0n || allocation.adjustment.tax !== 0n)) ? [parts.adjustment] : [], () => r.id, args, (part) => ({
+      __typename: "OrderAdjustment", id: adminGid("OrderAdjustment", r.id), createdAt: iso(r.createdAt), reason: "REFUND_DISCREPANCY",
+      amountSet: m(negateMinor(part.subtotal), allocation ? negateMinor(allocation.adjustment.subtotal) : undefined),
+      taxAmountSet: m(negateMinor(part.tax), allocation ? negateMinor(allocation.adjustment.tax) : undefined),
+    })),
+    transactions: (args: PageArgs) => {
+      const matched = market ? refundTransactions(market.group, txRows) : txRows.filter((t) =>
+        t.kind === "refund" && (
+          (r.giftTransactionId && t.id === r.giftTransactionId)
+          || (r.stripeRefundId && t.stripeObjectId === r.stripeRefundId)
+          || t.providerEventId === r.id
+        ),
+      );
+      return paginate("OrderTransaction", matched, (t) => t.id, args, (t) => transactionNode(ctx, t, order, market?.transactions.get(t.id)));
+    },
+  };
+}
+
+async function loadMarketRefunds(ctx: AdminGraphqlCtx, order: OrderRow) {
+  return once(ctx, `market-refunds:${order.id}`, async () => {
+    const where = { org: eq(refunds.orgId, ctx.orgId), order: eq(refunds.orderId, order.id) };
+    const [rows, lines, txRows, states, plans] = await Promise.all([
+      ctx.db.select().from(refunds).where(and(where.org, where.order)).orderBy(asc(refunds.createdAt), asc(refunds.id)),
+      ctx.db.select().from(refundLines).where(and(eq(refundLines.orgId, ctx.orgId), eq(refundLines.orderId, order.id))).orderBy(asc(refundLines.orderLineId)),
+      ctx.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, order.id)))
+        .orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id)),
+      loadOrderStates(ctx, order),
+      refundPlansOf(ctx, order.id),
+    ]);
+    const groups = refundGroups(rows, lines, plans, txRows);
+    const returns = await returnRefundsOf(ctx, order.id, rows, plans);
+    const lineMap = new Map(states.map((s) => [s.line.id, s]));
+    const shopPrices = await loadShopLineMoney(ctx, order);
+    const ledger = marketRefundLedger(order, groups, lines, states, returns, txRows)!;
+    return { groups, shop: ledger.shop, node: (group: RefundGroup) => refundNode(ctx, group.anchor, order, [], lineMap, txRows, {
+      group, parts: ledger.parts.get(group.key)!, allocation: ledger.shop.refunds.get(group.key),
+      shopPrices, transactions: ledger.shop.transactions,
+    }) };
+  });
+}
+
+export async function marketRefundNode(ctx: AdminGraphqlCtx, order: OrderRow, id: string) {
+  const { groups, node } = await loadMarketRefunds(ctx, order);
+  const group = groups.find((g) => g.key === id || g.rows.some((row) => row.id === id));
+  return group ? node(group) : null;
+}
+
+const loadOrderStates = (ctx: AdminGraphqlCtx, order: OrderRow) =>
+  once(ctx, `order-states:${order.id}`, () => lineStates(ctx.db, ctx.orgId, order.id));
+
+/**
+ * One kind of row of every order whose resolvers ask for it in the same turn, read in one statement: a page of orders reads its rows once, not
+ * once an order (IMPSUBREV1G: 4 statements an order for a subtotal). The batch is read once the page's resolvers have all asked.
+ */
+const pageBatches = new WeakMap<AdminGraphqlCtx, Map<string, { ids: Set<string>; rows: Promise<Map<string, unknown[]>> }>>();
+function rowsOfPage<T extends { orderId: string }>(ctx: AdminGraphqlCtx, kind: string, orderId: string, read: (orderIds: string[]) => Promise<T[]>): Promise<T[]> {
+  return once(ctx, `${kind}:${orderId}`, () => {
+    const batches = pageBatches.get(ctx) ?? pageBatches.set(ctx, new Map()).get(ctx)!;
+    let batch = batches.get(kind);
+    if (!batch) {
+      const ids = new Set<string>();
+      const rows = new Promise((resolve) => setImmediate(resolve)).then(async () => {
+        batches.delete(kind);
+        const byOrder = new Map<string, unknown[]>();
+        for (const row of await read([...ids])) (byOrder.get(row.orderId) ?? byOrder.set(row.orderId, []).get(row.orderId)!).push(row);
+        return byOrder;
+      });
+      batches.set(kind, batch = { ids, rows });
+    }
+    batch.ids.add(orderId);
+    return batch.rows.then((byOrder) => (byOrder.get(orderId) ?? []) as T[]);
+  });
+}
+
+/** An imported order's lines, and its refunds and refund lines, as its subtotals read them (orders/edit.ts importedSubtotals), read for the page. */
+const loadImportedLines = (ctx: AdminGraphqlCtx, order: OrderRow) => rowsOfPage(ctx, "page-order-lines", order.id, (ids) =>
+  ctx.db.select({ orderId: orderLines.orderId, id: orderLines.id, quantity: orderLines.quantity, unitPriceMinor: orderLines.unitPriceMinor,
+    discountMinor: orderLines.discountMinor, taxMinor: orderLines.taxMinor, editedQuantity: orderLines.editedQuantity })
+    .from(orderLines).where(and(eq(orderLines.orgId, ctx.orgId), inArray(orderLines.orderId, ids))));
+const loadImportedRefunds = (ctx: AdminGraphqlCtx, order: OrderRow) => Promise.all([
+  rowsOfPage(ctx, "page-refunds", order.id, (ids) =>
+    ctx.db.select({ orderId: refunds.orderId, id: refunds.id, status: refunds.status, shippingMinor: refunds.shippingMinor, taxMinor: refunds.taxMinor })
+      .from(refunds).where(and(eq(refunds.orgId, ctx.orgId), inArray(refunds.orderId, ids)))),
+  rowsOfPage(ctx, "page-refund-lines", order.id, (ids) =>
+    ctx.db.select({ orderId: refundLines.orderId, refundId: refundLines.refundId, amountMinor: refundLines.amountMinor, subtotalMinor: refundLines.subtotalMinor,
+      taxMinor: refundLines.taxMinor }).from(refundLines).where(and(eq(refundLines.orgId, ctx.orgId), inArray(refundLines.orderId, ids)))),
+]);
+
+const loadShopLineMoney = (ctx: AdminGraphqlCtx, order: OrderRow) =>
+  once(ctx, `order-shop-lines:${order.id}`, async () => shopOrderLines(order, (await loadOrderStates(ctx, order)).map((s) => s.line)));
+
+function loadOrderFulfillments(ctx: AdminGraphqlCtx, order: OrderRow) {
+  return once(ctx, `order-fulfillments:${order.id}`, async () => {
+    const [rows, lines, states, prices] = await Promise.all([
+      ctx.db.select().from(fulfillments)
+        .where(and(eq(fulfillments.orgId, ctx.orgId), eq(fulfillments.orderId, order.id)))
+        .orderBy(asc(fulfillments.createdAt), asc(fulfillments.id)),
+      ctx.db.select().from(fulfillmentLines)
+        .where(and(eq(fulfillmentLines.orgId, ctx.orgId), eq(fulfillmentLines.orderId, order.id)))
+        .orderBy(asc(fulfillmentLines.orderLineId)),
+      loadOrderStates(ctx, order),
+      loadShopLineMoney(ctx, order),
+    ]);
+    const lineMap = new Map(states.map((s) => [s.line.id, s]));
+    const amounts = shopFulfillmentMoney(prices, states.map((s) => s.line), rows, lines);
+    return { rows, node: (f: FulfillmentRow, idx: number) =>
+      fulfillmentNode(ctx, f, order, idx, lines.filter((l) => l.fulfillmentId === f.id), lineMap, prices, amounts) };
+  });
+}
+
+export async function loadFulfillmentNode(ctx: AdminGraphqlCtx, order: OrderRow, id: string) {
+  const { rows, node } = await loadOrderFulfillments(ctx, order);
+  const index = rows.findIndex((row) => row.id === id);
+  return index >= 0 ? node(rows[index], index) : null;
+}
+
+export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
+  const m = orderMoney(o);
+  const charges = shopifyCharges(o);
+  const status = ctx.orderStatus;
+  const cartToken = async () => {
+    const checkoutId = shopperCheckoutId(o);
+    if (!checkoutId) return null;
+    const [checkout] = await rowsOfPage(ctx, "page-order-checkouts", checkoutId, (ids) =>
+      ctx.db.select({ orderId: checkouts.id, cartId: checkouts.cartId }).from(checkouts)
+        .where(and(eq(checkouts.orgId, ctx.orgId), inArray(checkouts.id, ids))));
+    return checkout ? publicCartToken(ctx.orgId, checkout.cartId) : null;
+  };
+  const loadStates = () => loadOrderStates(ctx, o);
+  const loadLineMap = async () => new Map((await loadStates()).map((s) => [s.line.id, s]));
+  // `async`, so the memo holds the answer: a query builder kept as it is runs again every time it is awaited.
+  const loadTx = () => once(ctx, `order-tx:${o.id}`, async () =>
+    ctx.db.select().from(paymentTransactions)
+      .where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, o.id)))
+      .orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id)),
+  );
+  const loadRefunds = () => once(ctx, `order-refunds:${o.id}`, async () => {
+    const rows = await ctx.db.select().from(refunds)
+      .where(and(eq(refunds.orgId, ctx.orgId), eq(refunds.orderId, o.id)))
+      .orderBy(asc(refunds.createdAt), asc(refunds.id));
+    const lines = rows.length
+      ? await ctx.db.select().from(refundLines)
+        .where(and(eq(refundLines.orgId, ctx.orgId), eq(refundLines.orderId, o.id), inArray(refundLines.refundId, rows.map((r) => r.id))))
+      : [];
+    return { rows, lines };
+  });
+  const loadEdits = () => once(ctx, `order-edits:${o.id}`, async () =>
+    ctx.db.select({ priceDifferenceMinor: orderEdits.priceDifferenceMinor, taxDifferenceMinor: orderEdits.taxDifferenceMinor }).from(orderEdits)
+      .where(and(eq(orderEdits.orgId, ctx.orgId), eq(orderEdits.orderId, o.id))),
+  );
+  const loadDiscounts = () => once(ctx, `order-discounts:${o.id}`, async () =>
+    ctx.db.select({ code: orderDiscounts.code }).from(orderDiscounts)
+      .where(and(eq(orderDiscounts.orgId, ctx.orgId), eq(orderDiscounts.orderId, o.id)))
+      .orderBy(asc(orderDiscounts.code)),
+  );
+
+  const shipped = shopifyFulfillment(o);
+  const fulfillmentStatus = shipped === "partial" ? "PARTIALLY_FULFILLED" : shipped.toUpperCase();
+  const { placed } = orderSubtotals(o, o.totalMinor, { ...o, ...shopperPrices(o) });
+  // An imported order's subtotal is Shopify's (importedSubtotal), or m1/v1's, the stored lines, when that is not known.
+  const importedPlaced = (lines: Parameters<typeof importedSubtotal>[1]) => importedSubtotal(o, lines) ?? { minor: o.subtotalMinor, shopMinor: o.shopSubtotalMinor };
+  const subtotal = o.source === null ? placed : !pricesHoldTax(o) ? importedPlaced([]) : null;
+  const cancelReason = o.cancelReason && CANCEL_REASONS.has(o.cancelReason.toUpperCase()) ? o.cancelReason.toUpperCase() : o.cancelReason ? "OTHER" : null;
+
+  return {
+    __typename: "Order",
+    id: adminGid("Order", o.legacyId),
+    legacyResourceId: String(o.legacyId),
+    name: displayOrderName(o),
+    cartToken,
+    checkoutToken: cartToken,
+    metafield: catalogMetafield("ORDER", o.id),
+    statusPageUrl: () => status?.secret ? orderStatusLink(status.publicUrl, status.secret, o, status.now()) : null,
+    email: o.email,
+    phone: o.phone,
+    note: o.note,
+    tags: o.tags,
+    // Shopify: currencyCode is the shop's currency, presentmentCurrencyCode the one the customer paid in (they differ for a market's order).
+    currencyCode: (o.shopCurrency ?? o.currency).trim(),
+    presentmentCurrencyCode: o.currency.trim(),
+    // db/0287: the latest risk assessment's level; Shopify answers LOW for an order with no assessment.
+    riskLevel: o.riskLevel ?? "LOW",
+    displayFinancialStatus: o.financialStatus.toUpperCase(),
+    displayFulfillmentStatus: fulfillmentStatus,
+    cancelledAt: o.cancelledAt ? iso(o.cancelledAt) : null,
+    cancelReason,
+    closed: o.status === "closed",
+    closedAt: o.status === "closed" ? iso(o.updatedAt) : null,
+    createdAt: iso(o.createdAt),
+    processedAt: iso(o.placedAt),
+    updatedAt: iso(o.updatedAt),
+    customAttributes: o.attributes ?? [],
+    shippingAddress: mailingAddressNode(o.shippingAddress, derivedLegacyId(`ship:${o.id}`)),
+    billingAddress: mailingAddressNode(o.billingAddress, derivedLegacyId(`bill:${o.id}`)),
+    // Shopify: the line items after discounts, before returns, tax and shipping; the order webhook's subtotal_price (orderSubtotals). An imported
+    // order's is Shopify's (importedSubtotal), as its webhook shows it, else m1/v1's; its lines are read only when its prices hold their tax.
+    subtotalPriceSet: subtotal ? m(subtotal.minor, subtotal.shopMinor) : async () => {
+      const shown = importedPlaced(await loadImportedLines(ctx, o));
+      return m(shown.minor, shown.shopMinor);
+    },
+    totalDiscountsSet: m(charges.discountMinor, o.shopDiscountMinor),
+    taxesIncluded: shownTaxesIncluded(o),
+    totalShippingPriceSet: m(charges.shippingMinor, charges.shippingMinor === o.shippingMinor ? o.shopShippingMinor : null),
+    totalTaxSet: m(o.taxMinor, o.shopTaxMinor),
+    // An imported order's total holds what its returns kept as fees, as Shopify's does (0 on a native order; orders/imported-refunds.ts).
+    totalPriceSet: m(shopifyTotalMinor(o), o.shopTotalMinor),
+    totalRefundedSet: async () => {
+      if (o.refundedMinor === 0n || !isMarketOrder(o)) return m(sumMinor([o.refundedMinor, refundExcess(o)]));
+      const shop = (await loadMarketRefunds(ctx, o)).shop;
+      return m(o.refundedMinor, shop.presentmentTotal === o.refundedMinor ? shop.total : undefined);
+    },
+    currentTotalPriceSet: async () => {
+      const { rows, lines } = await loadRefunds();
+      const current = displayCurrentTotal(o, await loadEdits(), rows, lines);
+      return m(current, current === o.totalMinor ? o.shopTotalMinor : null);
+    },
+    currentSubtotalPriceSet: async () => {
+      // A native order's current money is one computation (orders/edit.ts currentOrderMoney), the order webhook's too; an imported order's is
+      // Shopify's (importedSubtotals), its webhook's current_subtotal_price. An imported order is history: no edit changes it (orders/common.ts).
+      // When its subtotal is not known it is m1/v1's, computed as m1/v1 did: the stored lines at their ordered quantities, no refund taken off.
+      if (o.source === null) {
+        const [{ rows, lines }, states, edits] = await Promise.all([loadRefunds(), loadStates(), loadEdits()]);
+        const { subtotal } = currentOrderMoney(o, edits, rows, lines, new Map(states.map((s) => [s.line.id, s.line.unitPriceMinor])));
+        return m(subtotal.minor, subtotal.shopMinor);
+      }
+      const [lines, [rows, refunded]] = await Promise.all([loadImportedLines(ctx, o), loadImportedRefunds(ctx, o)]);
+      const shown = importedSubtotals(o, lines, rows, refunded);
+      if (shown) return m(shown.current.minor, shown.current.shopMinor);
+      return m(sumMinor(lines.map((l) => multiplyMinor(l.unitPriceMinor, BigInt(orderedQuantity(l))))));
+    },
+    discountCodes: async () => (await loadDiscounts()).map((d) => d.code),
+    fullyPaid: o.financialStatus === "paid" || o.financialStatus === "partially_refunded" || o.financialStatus === "refunded",
+    unpaid: o.financialStatus === "pending" || o.financialStatus === "authorized",
+    customer: async () => {
+      if (!o.customerId) return null;
+      const [c] = await ctx.db.select().from(customers).where(and(eq(customers.orgId, ctx.orgId), eq(customers.id, o.customerId)));
+      return c ? customerNode(ctx, c) : null;
+    },
+    lineItems: async (args: PageArgs) => {
+      const states = await loadStates();
+      const shopPrices = await loadShopLineMoney(ctx, o);
+      return paginate("LineItem", states, (s) => s.line.id, args, (s) => lineItemNode(ctx, o, s.line, s.ordered, s.fulfilled, m, shopPrices.get(s.line.id)));
+    },
+    transactions: async ({ first }: { first?: number | null }) => {
+      const rows = await loadTx();
+      const sliced = first != null ? rows.slice(0, Math.max(0, first)) : rows;
+      const shop = isMarketOrder(o) && sliced.some((t) => t.kind === "refund") ? (await loadMarketRefunds(ctx, o)).shop : null;
+      const payments = shopPaymentMoney(o, rows);
+      return sliced.map((t) => transactionNode(ctx, t, o, shop?.transactions.get(t.id) ?? payments.get(t.id)));
+    },
+    fulfillments: async ({ first }: { first?: number | null }) => {
+      const { rows, node } = await loadOrderFulfillments(ctx, o);
+      const sliced = first != null ? rows.slice(0, Math.max(0, first)) : rows;
+      return sliced.map(node);
+    },
+    fulfillmentOrders: async (args: PageArgs) => {
+      const fos = await ctx.db.select().from(fulfillmentOrders)
+        .where(and(eq(fulfillmentOrders.orgId, ctx.orgId), eq(fulfillmentOrders.orderId, o.id)))
+        .orderBy(asc(fulfillmentOrders.createdAt), asc(fulfillmentOrders.id));
+      const items: FulfillmentOrderProjection[] = fos.map((fo) => ({
+        ...fo, storedId: fo.id, id: adminGid("FulfillmentOrder", fo.legacyId),
+      }));
+      if (!items.length && o.status !== "cancelled") {
+        items.push({
+          id: adminGid("FulfillmentOrder", o.legacyId), status: o.fulfillmentStatus === "fulfilled" ? "closed" : "open",
+          locationId: await defaultLocationId(ctx.db, ctx.orgId).catch(() => null), createdAt: o.createdAt, updatedAt: o.updatedAt,
+        });
+      }
+      return paginate("FulfillmentOrder", items, (fo) => fo.id, args, (fo) => fulfillmentOrderNode(ctx, o, fo));
+    },
+    refunds: async ({ first }: { first?: number | null }) => {
+      if (isMarketOrder(o)) {
+        const { groups, node } = await loadMarketRefunds(ctx, o);
+        return (first == null ? groups : groups.slice(0, Math.max(0, first))).map(node);
+      }
+      const [{ rows, lines }, lineMap, txRows] = await Promise.all([loadRefunds(), loadLineMap(), loadTx()]);
+      const sliced = first != null ? rows.slice(0, Math.max(0, first)) : rows;
+      return sliced.map((r) => refundNode(ctx, r, o, lines.filter((l) => l.refundId === r.id), lineMap, txRows));
+    },
+  };
+}
+
+type FulfillmentOrderProjection = {
+  id: string;
+  storedId?: string;
+  status: string;
+  /** db/0830. A synthetic fulfilment order of an untouched order has submitted nothing. */
+  requestStatus?: string;
+  locationId: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+type FulfillmentHoldProjection = Pick<typeof fulfillmentHolds.$inferSelect, "legacyId" | "handle" | "reason" | "reasonNotes">;
+
+export function fulfillmentHoldNode(hold: FulfillmentHoldProjection) {
+  const parts = hold.reason.replaceAll("_", " ");
+  return {
+    id: adminGid("FulfillmentHold", hold.legacyId),
+    handle: hold.handle,
+    reason: hold.reason.toUpperCase(),
+    reasonNotes: hold.reasonNotes,
+    displayReason: parts[0]!.toUpperCase() + parts.slice(1),
+  };
+}
+
+export function fulfillmentOrderNode(ctx: AdminGraphqlCtx, order: OrderRow, fo: FulfillmentOrderProjection) {
+  return {
+    __typename: "FulfillmentOrder",
+    id: fo.id,
+    status: fo.status.toUpperCase(),
+    requestStatus: (fo.requestStatus ?? "unsubmitted").toUpperCase(),
+    createdAt: iso(fo.createdAt),
+    updatedAt: iso(fo.updatedAt),
+    order: () => orderNode(ctx, order),
+    assignedLocation: async () => {
+      const loc = fo.locationId ? (await loadLocationMap(ctx)).get(fo.locationId) : undefined;
+      const addr = loc?.address ?? {};
+      return {
+        location: loc ? locationNode(ctx, loc) : null,
+        name: loc?.name ?? "Default",
+        address1: addr.address1 ?? null,
+        address2: addr.address2 ?? null,
+        city: addr.city ?? null,
+        countryCode: isoCountryCode(addr.countryCode, "US"),
+        phone: addr.phone ?? null,
+        province: addr.province ?? null,
+        zip: addr.zip ?? null,
+      };
+    },
+    fulfillmentHolds: async () => {
+      if (!fo.storedId) return [];
+      const active = await ctx.db.select().from(fulfillmentHolds).where(and(
+        eq(fulfillmentHolds.orgId, ctx.orgId),
+        eq(fulfillmentHolds.fulfillmentOrderId, fo.storedId),
+        isNull(fulfillmentHolds.releasedAt),
+      )).orderBy(asc(fulfillmentHolds.legacyId));
+      return active.map(fulfillmentHoldNode);
+    },
+    lineItems: async (args: PageArgs) => {
+      const states = await loadOrderStates(ctx, order);
+      const shopPrices = await loadShopLineMoney(ctx, order);
+      const assignments = fo.storedId
+        ? new Map(foLineStates(await once(ctx, `order-assignments:${order.id}`, () => readSnapshot(ctx.db, order)), fo.storedId)
+          .map((state) => [state.line.id, state]))
+        : null;
+      const active = states.filter((state) => assignments ? assignments.has(state.line.id) : state.ordered > 0);
+      return paginate("FulfillmentOrderLineItem", active, (state) => state.line.id, args, (state) => {
+        const { line, ordered, fulfilled, remaining } = state;
+        const assignment = assignments?.get(line.id);
+        return {
+          __typename: "FulfillmentOrderLineItem",
+          id: adminGid("FulfillmentOrderLineItem", line.id),
+          totalQuantity: assignment?.assigned ?? ordered,
+          remainingQuantity: assignment?.remaining ?? remaining,
+          sku: line.sku,
+          productTitle: line.productTitle,
+          variantTitle: line.variantTitle,
+          lineItem: lineItemNode(ctx, order, line, ordered, fulfilled, orderMoney(order), shopPrices.get(line.id)),
+          variant: async () => {
+            if (!line.variantId) return null;
+            const [v] = await ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), eq(variants.id, line.variantId)));
+            if (!v) return null;
+            const p = await loadProductById(ctx, v.productId);
+            return p ? variantNode(ctx, v, p) : null;
+          },
+        };
+      });
+    },
+  };
+}
+
+// ---- Customers ------------------------------------------------------------------------------
+
+export function customerNode(ctx: AdminGraphqlCtx, c: CustomerRow) {
+  const hasPersonalData = c.redactedAt === null;
+  const loadAddresses = () => once(ctx, `customer-addresses:${c.id}`, () =>
+    hasPersonalData
+      ? ctx.db.select().from(customerAddresses)
+        .where(and(eq(customerAddresses.orgId, ctx.orgId), eq(customerAddresses.customerId, c.id)))
+        .orderBy(desc(customerAddresses.isDefault), asc(customerAddresses.legacyId))
+      : Promise.resolve([] as AddressRow[]),
+  );
+  const since = ordersCutoff(ctx.credential);
+  const loadOrders = () => once(ctx, `customer-orders:${c.id}`, () =>
+    ctx.db.select().from(orders)
+      .where(and(eq(orders.orgId, ctx.orgId), eq(orders.customerId, c.id), since ? gte(orders.createdAt, since) : undefined))
+      .orderBy(desc(orders.createdAt), desc(orders.number)),
+  );
+  const marketingState = c.redactedAt ? "REDACTED" : c.acceptsMarketing ? "SUBSCRIBED" : "NOT_SUBSCRIBED";
+
+  return {
+    __typename: "Customer",
+    id: adminGid("Customer", c.legacyId),
+    legacyResourceId: String(c.legacyId),
+    firstName: hasPersonalData ? c.firstName : null,
+    lastName: hasPersonalData ? c.lastName : null,
+    displayName: hasPersonalData ? ([c.firstName, c.lastName].filter(Boolean).join(" ") || c.email) : "",
+    email: hasPersonalData ? c.email : null,
+    phone: hasPersonalData ? c.phone : null,
+    defaultEmailAddress: hasPersonalData
+      ? {
+        emailAddress: c.email,
+        marketingState: c.acceptsMarketing ? "SUBSCRIBED" : "NOT_SUBSCRIBED",
+        marketingUpdatedAt: c.marketingConsentAt ? iso(c.marketingConsentAt) : null,
+        validFormat: true,
+      }
+      : null,
+    defaultPhoneNumber: hasPersonalData && c.phone ? { phoneNumber: c.phone } : null,
+    emailMarketingConsent: {
+      marketingState,
+      consentUpdatedAt: c.marketingConsentAt ? iso(c.marketingConsentAt) : null,
+    },
+    note: c.note,
+    tags: c.tags,
+    taxExempt: c.taxExempt,
+    verifiedEmail: c.emailVerifiedAt !== null,
+    state: c.redactedAt ? "DISABLED" : "ENABLED",
+    createdAt: iso(c.createdAt),
+    updatedAt: iso(c.updatedAt),
+    defaultAddress: async () => {
+      const addrs = await loadAddresses();
+      const def = addrs.find((a) => a.isDefault) ?? addrs[0];
+      return def ? addressRowNode(def) : null;
+    },
+    addresses: async ({ first }: { first?: number | null }) => {
+      const addrs = await loadAddresses();
+      const sliced = first != null ? addrs.slice(0, Math.max(0, first)) : addrs;
+      return sliced.map(addressRowNode);
+    },
+    addressesV2: async (args: PageArgs) => {
+      if (!hasPersonalData) return emptyConnection();
+      const addrs = await loadAddresses();
+      return paginate("MailingAddress", addrs, (a) => String(a.legacyId), args, addressRowNode);
+    },
+    orders: (args: SearchPageArgs) => orderPage(ctx, args, (order) => orderNode(ctx, order), c.id),
+    numberOfOrders: async () => String((await loadOrders()).length),
+    amountSpent: async () => {
+      const list = await loadOrders();
+      const currency = list[0]?.currency.trim() ?? await shopCurrency(ctx);
+      let spent = 0n;
+      for (const o of list) {
+        if (o.financialStatus === "paid" || o.financialStatus === "partially_refunded" || o.financialStatus === "refunded") {
+          const net = o.capturedMinor - o.refundedMinor;
+          if (net > 0n) spent += net;
+        }
+      }
+      return money(spent, currency);
+    },
+  };
+}
+
+// ---- lookup helpers (used by both queries and mutations) ------------------------------------
+
+export async function findProductByGid(ctx: AdminGraphqlCtx, rawId: string): Promise<ProductRow | null> {
+  const parsed = parseTypedGid(rawId, "Product");
+  if (!parsed) return null;
+  const cond = parsed.kind === "legacy" ? eq(products.legacyId, parsed.legacyId) : eq(products.id, parsed.id);
+  const [row] = await ctx.db.select().from(products).where(and(eq(products.orgId, ctx.orgId), cond));
+  return row ?? null;
+}
+
+export async function findVariantByGid(ctx: AdminGraphqlCtx, rawId: string): Promise<VariantRow | null> {
+  const parsed = parseTypedGid(rawId, "ProductVariant");
+  if (!parsed) return null;
+  const cond = parsed.kind === "legacy" ? eq(variants.legacyId, parsed.legacyId) : eq(variants.id, parsed.id);
+  const [row] = await ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), cond));
+  return row ?? null;
+}
+
+export async function findInventoryItemByGid(ctx: AdminGraphqlCtx, rawId: string): Promise<VariantRow | null> {
+  const parsed = parseTypedGid(rawId, "InventoryItem");
+  if (!parsed) return null;
+  const cond = parsed.kind === "legacy" ? eq(variants.legacyId, parsed.legacyId) : eq(variants.id, parsed.id);
+  const [row] = await ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), cond));
+  return row ?? null;
+}
+
+export async function findCollectionByGid(ctx: AdminGraphqlCtx, rawId: string): Promise<CollectionRow | null> {
+  const parsed = parseTypedGid(rawId, "Collection");
+  if (!parsed) return null;
+  const cond = parsed.kind === "legacy" ? eq(collections.legacyId, parsed.legacyId) : eq(collections.id, parsed.id);
+  const [row] = await ctx.db.select().from(collections).where(and(eq(collections.orgId, ctx.orgId), cond));
+  return row ?? null;
+}
+
+export async function findOrderByGid(ctx: AdminGraphqlCtx, rawId: string): Promise<OrderRow | null> {
+  const parsed = parseTypedGid(rawId, "Order");
+  if (!parsed) return null;
+  const cond = parsed.kind === "legacy" ? eq(orders.legacyId, parsed.legacyId) : eq(orders.id, parsed.id);
+  const [row] = await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), cond));
+  const since = ordersCutoff(ctx.credential);
+  return row && (!since || row.createdAt >= since) ? row : null;
+}
+
+export async function findCustomerByGid(ctx: AdminGraphqlCtx, rawId: string): Promise<CustomerRow | null> {
+  const parsed = parseTypedGid(rawId, "Customer");
+  if (!parsed) return null;
+  const cond = parsed.kind === "legacy" ? eq(customers.legacyId, parsed.legacyId) : eq(customers.id, parsed.id);
+  const [row] = await ctx.db.select().from(customers).where(and(eq(customers.orgId, ctx.orgId), cond));
+  return row ?? null;
+}
+
+export async function findLocationByGid(ctx: AdminGraphqlCtx, rawId: string): Promise<LocationRow | null> {
+  const parsed = parseTypedGid(rawId, "Location");
+  if (!parsed) return null;
+  const all = await loadAllLocations(ctx);
+  if (parsed.kind === "uuid") return all.find((l) => l.id === parsed.id) ?? null;
+  const target = narrowDerivedId(parsed.legacyId);
+  return all.find((l) => derivedLegacyId(l.id) === target) ?? null;
+}
+
+// ---- Node resolution ------------------------------------------------------------------------
+
+export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string): Promise<Json | null> {
+  const parsed = parseAdminGid(rawId);
+  if (!parsed) return null;
+  switch (parsed.type) {
+    // Shop/1 was this node's id before it took the shop's own (shopIdOf); a client that kept it still reaches the shop its key belongs to.
+    case "Shop": return parsed.id === String(shopIdOf(ctx.orgId)) || parsed.id === "1" ? await shopNode(ctx) : null;
+    case "Product": { const p = await findProductByGid(ctx, rawId); return p ? productNode(ctx, p) : null; }
+    case "ProductVariant": {
+      const v = await findVariantByGid(ctx, rawId);
+      if (!v) return null;
+      const p = await loadProductById(ctx, v.productId);
+      return p ? variantNode(ctx, v, p) : null;
+    }
+    case "Collection": { const c = await findCollectionByGid(ctx, rawId); return c ? collectionNode(ctx, c) : null; }
+    case "Order": { const o = await findOrderByGid(ctx, rawId); return o ? orderNode(ctx, o) : null; }
+    case "Customer": { const c = await findCustomerByGid(ctx, rawId); return c ? customerNode(ctx, c) : null; }
+    case "InventoryItem": { const v = await findInventoryItemByGid(ctx, rawId); return v ? inventoryItemNode(ctx, v) : null; }
+    case "InventoryLevel": { return resolveInventoryLevelById(ctx, rawId); }
+    case "Location": { const l = await findLocationByGid(ctx, rawId); return l ? locationNode(ctx, l) : null; }
+    case "Fulfillment": {
+      const typed = parseTypedGid(rawId, "Fulfillment");
+      if (!typed) return null;
+      const cond = typed.kind === "legacy" ? eq(fulfillments.legacyId, typed.legacyId) : eq(fulfillments.id, typed.id);
+      const [f] = await ctx.db.select().from(fulfillments).where(and(eq(fulfillments.orgId, ctx.orgId), cond));
+      if (!f) return null;
+      const [o] = await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), eq(orders.id, f.orderId)));
+      if (!o || (ordersCutoff(ctx.credential) && o.createdAt < ordersCutoff(ctx.credential)!)) return null;
+      return loadFulfillmentNode(ctx, o, f.id);
+    }
+    case "Refund":
+    case "RefundShippingLine":
+    case "OrderAdjustment": {
+      const typed = parseTypedGid(rawId, parsed.type);
+      if (!typed || typed.kind !== "uuid") return null;
+      const [r] = await ctx.db.select().from(refunds).where(and(eq(refunds.orgId, ctx.orgId), eq(refunds.id, typed.id)));
+      if (!r) return null;
+      const [o] = await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), eq(orders.id, r.orderId)));
+      if (!o || (ordersCutoff(ctx.credential) && o.createdAt < ordersCutoff(ctx.credential)!)) return null;
+      let refund;
+      if (isMarketOrder(o)) {
+        refund = await marketRefundNode(ctx, o, r.id);
+      } else {
+        const [rLines, states, txRows] = await Promise.all([
+          ctx.db.select().from(refundLines).where(and(eq(refundLines.orgId, ctx.orgId), eq(refundLines.refundId, r.id))),
+          loadOrderStates(ctx, o),
+          ctx.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, o.id))),
+        ]);
+        refund = refundNode(ctx, r, o, rLines, new Map(states.map((s) => [s.line.id, s])), txRows);
+      }
+      if (parsed.type === "Refund") return refund;
+      if (!refund || refund.id !== adminGid("Refund", r.id)) return null;
+      const connection = parsed.type === "RefundShippingLine" ? refund.refundShippingLines : refund.orderAdjustments;
+      return connection({ first: 1 }).nodes[0] ?? null;
+    }
+    case "MediaImage":
+    case "Video":
+    case "ExternalVideo":
+    case "Model3d": {
+      const typed = parseTypedGid(rawId, parsed.type);
+      if (!typed) return null;
+      const cond = typed.kind === "legacy" ? eq(media.legacyId, typed.legacyId) : eq(media.id, typed.id);
+      const [m] = await ctx.db.select().from(media).where(and(eq(media.orgId, ctx.orgId), cond));
+      if (!m) return null;
+      const p = m.productId ? await loadProductById(ctx, m.productId) : null;
+      return mediaNode(m, p?.createdAt ?? new Date(0));
+    }
+    default: return null;
+  }
+}
+
+async function resolveInventoryLevelById(ctx: AdminGraphqlCtx, rawId: string) {
+  const parsed = parseInventoryLevelGid(rawId);
+  if (!parsed) return null;
+  const [v] = await ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), eq(variants.legacyId, parsed.itemLegacyId)));
+  if (!v) return null;
+  const loc = (await loadLocationMap(ctx)).get(parsed.locationId);
+  if (!loc) return null;
+  const [level] = await ctx.db.select().from(inventoryLevels)
+    .where(and(eq(inventoryLevels.orgId, ctx.orgId), eq(inventoryLevels.variantId, v.id), eq(inventoryLevels.locationId, loc.id)));
+  return level ? inventoryLevelNode(ctx, level, v, loc) : null;
+}
+
+// ---- QueryRoot resolvers --------------------------------------------------------------------
+
+export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
+  shop: (_p, _a, ctx) => shopNode(ctx),
+
+  product: async (_p, { id }: { id: string }, ctx) => {
+    const p = await findProductByGid(ctx, id);
+    return p ? productNode(ctx, p) : null;
+  },
+
+  productByHandle: async (_p, { handle }: { handle: string }, ctx) => {
+    const [p] = await ctx.db.select().from(products)
+      .where(and(eq(products.orgId, ctx.orgId), eq(products.handle, handle.trim().toLowerCase())));
+    return p ? productNode(ctx, p) : null;
+  },
+
+  products: (_p, args: SearchPageArgs, ctx) => productPage(ctx, args, (product) => productNode(ctx, product)),
+
+  collection: async (_p, { id }: { id: string }, ctx) => {
+    const c = await findCollectionByGid(ctx, id);
+    return c ? collectionNode(ctx, c) : null;
+  },
+
+  collections: async (_p, args: PageArgs & { query?: string | null; sortKey?: string | null }, ctx) => {
+    const rows = await ctx.db.select().from(collections).where(eq(collections.orgId, ctx.orgId)).orderBy(asc(collections.legacyId));
+    const filtered = filterAndSortCollections(rows, args.query, args.sortKey);
+    return paginate("Collection", filtered, (c) => String(c.legacyId), args, (c) => collectionNode(ctx, c));
+  },
+
+  order: async (_p, { id }: { id: string }, ctx) => {
+    const o = await findOrderByGid(ctx, id);
+    return o ? orderNode(ctx, o) : null;
+  },
+
+  orders: (_p, args: SearchPageArgs, ctx) => orderPage(ctx, args, (order) => orderNode(ctx, order)),
+
+  customer: async (_p, { id }: { id: string }, ctx) => {
+    const c = await findCustomerByGid(ctx, id);
+    return c ? customerNode(ctx, c) : null;
+  },
+
+  customers: (_p, args: SearchPageArgs, ctx) => customerPage(ctx, args, (customer) => customerNode(ctx, customer)),
+
+  inventoryItem: async (_p, { id }: { id: string }, ctx) => {
+    const v = await findInventoryItemByGid(ctx, id);
+    return v ? inventoryItemNode(ctx, v) : null;
+  },
+
+  inventoryItems: async (_p, args: PageArgs & { query?: string | null }, ctx) => {
+    const rows = await ctx.db.select().from(variants).where(eq(variants.orgId, ctx.orgId)).orderBy(asc(variants.legacyId));
+    const expr = parseSearchQuery(args.query);
+    const filtered = expr
+      ? rows.filter((v) => evalSearch(
+        expr,
+        v,
+        (item, field, _op, value, prefix) => {
+          if (field === "sku") return matchText(item.sku, value, prefix, !prefix);
+          if (field === "tracked") return matchBool(item.inventoryTracked, value);
+          if (field === "requires_shipping") return matchBool(item.requiresShipping, value);
+          if (field === "id") return matchId(item.legacyId, item.id, value, "InventoryItem");
+          return false;
+        },
+        (item, value, prefix) => matchText(item.sku, value, prefix) || matchText(item.title, value, prefix),
+      ))
+      : rows;
+    return paginate("InventoryItem", filtered, (v) => String(v.legacyId), args, (v) => inventoryItemNode(ctx, v));
+  },
+
+  inventoryLevel: (_p, { id }: { id: string }, ctx) => resolveInventoryLevelById(ctx, id),
+
+  location: async (_p, { id }: { id?: string | null }, ctx) => {
+    if (!id) {
+      const all = await loadAllLocations(ctx);
+      const first = all.find((l) => l.active) ?? all[0];
+      return first ? locationNode(ctx, first) : null;
+    }
+    const l = await findLocationByGid(ctx, id);
+    return l ? locationNode(ctx, l) : null;
+  },
+
+  locations: async (_p, args: PageArgs & { includeInactive?: boolean | null; query?: string | null; sortKey?: string | null }, ctx) => {
+    const all = await loadAllLocations(ctx);
+    let rows = args.includeInactive ? [...all] : all.filter((l) => l.active);
+    const expr = parseSearchQuery(args.query);
+    if (expr) {
+      rows = rows.filter((l) => evalSearch(
+        expr,
+        l,
+        (item, field, _op, value, prefix) => {
+          if (field === "name") return matchText(item.name, value, prefix);
+          if (field === "active") return matchBool(item.active, value);
+          if (field === "city") return matchText(item.address?.city ?? null, value, prefix);
+          if (field === "country") return matchText(item.address?.countryCode ?? item.address?.country ?? null, value, prefix, true);
+          if (field === "id") return matchId(derivedLegacyId(item.id), item.id, value, "Location");
+          return false;
+        },
+        (item, value, prefix) => matchText(item.name, value, prefix),
+      ));
+    }
+    if (args.sortKey === "NAME") rows.sort((a, b) => a.name.localeCompare(b.name));
+    return paginate("Location", rows, (l) => l.id, args, (l) => locationNode(ctx, l));
+  },
+
+  node: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id),
+  nodes: async (_p, { ids }: { ids: string[] }, ctx) => {
+    checkInputSize("ids", ids.length);
+    return Promise.all(ids.map((id) => resolveNodeById(ctx, id)));
+  },
+};

@@ -1,0 +1,112 @@
+"use client";
+
+import Link from "next/link";
+import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
+import { ProductThumb } from "../../../../components/inv-ui/product-thumb.tsx";
+import { StatusBadge } from "../../../../components/inv-ui/status-badge.tsx";
+import { btn } from "../../../../components/inv-ui/styles.ts";
+import type { CollectionProduct } from "../../../../lib/inv/catalog.ts";
+import { plural } from "../../../../lib/inv/format.ts";
+import { PRODUCT_STATUS_TONE, productStatusLabel } from "./product-picker.tsx";
+
+/**
+ * The products in the collection, in their saved order. A manual collection lets the merchant add, remove and (when it is sorted manually) move
+ * products; a smart collection lists what its saved conditions chose and changes only when the conditions are saved.
+ */
+export function CollectionProductsCard({
+  products,
+  total,
+  smart,
+  canReorder,
+  busy,
+  onAdd,
+  onRemove,
+  onMove,
+  hint,
+}: {
+  products: CollectionProduct[];
+  total: number;
+  smart: boolean;
+  canReorder: boolean;
+  busy: boolean;
+  onAdd: () => void;
+  onRemove: (p: CollectionProduct) => void;
+  onMove: (p: CollectionProduct, newPosition: number) => void;
+  hint?: string | undefined;
+}) {
+  return (
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+        <h3 className="text-sm font-semibold text-fg">{smart ? "Products in this collection" : "Products"}</h3>
+        {!smart && (
+          <button type="button" onClick={onAdd} disabled={busy} className={btn.secondary}>
+            <Plus className="size-3.5" aria-hidden />
+            Add products
+          </button>
+        )}
+      </div>
+      {!smart && (
+        <p data-testid="collection-membership-scope" className="px-4 pb-2 text-xs text-muted">
+          Adding, removing, or reordering products saves immediately. Title, details, sort order, and collection type save when you click Save.
+        </p>
+      )}
+      {hint ? <p className="px-4 pb-2 text-xs text-muted">{hint}</p> : null}
+      {products.length === 0 ? (
+        <div className="border-t border-line px-4 py-8 text-center">
+          <p className="text-sm font-medium text-fg">{smart ? "No products match these conditions yet" : "There are no products in this collection"}</p>
+          <p className="mt-1 text-sm text-muted">{smart ? "Change the conditions and save to see matching products." : "Add products so customers can find them here."}</p>
+        </div>
+      ) : (
+        <ul aria-label="Products in this collection" className="divide-y divide-line border-t border-line">
+          {products.map((p, i) => (
+            <li key={p.id} className="flex items-center gap-3 px-4 py-2">
+              <span className="w-5 shrink-0 text-xs tabular-nums text-muted">{i + 1}</span>
+              <ProductThumb url={p.imageUrl} />
+              <Link href={`/products/${p.id}`} className="min-w-0 flex-1 truncate text-sm font-medium text-fg hover:underline">
+                {p.title}
+              </Link>
+              <StatusBadge label={productStatusLabel(p.status)} tone={PRODUCT_STATUS_TONE[p.status as keyof typeof PRODUCT_STATUS_TONE] ?? "neutral"} />
+              {canReorder && (
+                <span className="flex shrink-0">
+                  <button
+                    type="button"
+                    aria-label={`Move ${p.title} up`}
+                    disabled={busy || i === 0}
+                    onClick={() => onMove(p, i - 1)}
+                    className="inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-30"
+                  >
+                    <ArrowUp className="size-4" aria-hidden />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Move ${p.title} down`}
+                    disabled={busy || i === products.length - 1}
+                    onClick={() => onMove(p, i + 1)}
+                    className="inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-30"
+                  >
+                    <ArrowDown className="size-4" aria-hidden />
+                  </button>
+                </span>
+              )}
+              {!smart && (
+                <button
+                  type="button"
+                  aria-label={`Remove ${p.title} from collection`}
+                  disabled={busy}
+                  onClick={() => onRemove(p)}
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-30"
+                >
+                  <X className="size-4" aria-hidden />
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="border-t border-line px-4 py-2 text-xs text-muted">
+        {plural(total, "product")}
+        {total > products.length ? `, showing the first ${products.length}` : ""}
+      </p>
+    </div>
+  );
+}

@@ -1,0 +1,4 @@
+# Manifests (package.json and Cargo.toml) temporarily allowed to omit a license field.
+# Format: <repo-relative-path> # <task-id>: <reason>
+# Delete each line once the manifest declares a valid SPDX license.
+# Empty: every tracked package.json and Cargo.toml declares a license field.

@@ -1,0 +1,2 @@
+commerce_t_speedsql1_after1: 150 migration files in 15 s
+seeded {"shops":50,"products":25000,"variants":50000,"non_latin_titles":1275} in 26 s

@@ -1,0 +1,9 @@
+{ "name": "get_order refuses a caller with no identity, and says how to get one", "source": "https://ucp.dev/2026-08-25/specification/shopping/order/ (Order MCP get_order); https://shopify.dev/docs/agents/orders/order-mcp; RFC 6750 section 3, RFC 9728",
+  "steps": [
+    { "tool": "get_order", "arguments": { "id": "gid://shopify/Order/1001" }, "expectStatus": 401,
+      "expectRpcError": { "code": -32000, "data": { "code": "unauthorized" } },
+      "expectHeader": { "www-authenticate": "^Bearer resource_metadata=\"https?://[^\"]+/\\.well-known/oauth-protected-resource\", scope=\"dev\\.ucp\\.shopping\\.order:read\"" } },
+    { "tool": "get_order", "arguments": { "id": "gid://shopify/Order/9999999999" }, "expectStatus": 401, "expectRpcError": { "code": -32000, "data": { "code": "unauthorized" } } },
+    { "tool": "get_order", "arguments": { "id": "gid://shopify/Order/1001" }, "headers": { "authorization": "Bearer shcat_not_a_token" }, "expectStatus": 401,
+      "expectRpcError": { "code": -32000, "data": { "code": "invalid_token" } }, "expectHeader": { "www-authenticate": "error=\"invalid_token\"" } }
+  ] }

@@ -1,0 +1,205 @@
+import { and, eq, inArray, isNull, lte, or } from "drizzle-orm";
+import type { Db } from "../db/client.ts";
+import { orgInScope, withOrg } from "../db/org-scope.ts";
+import { orders, providerOperations as ops, subscriptionCycleCharges as claims } from "../db/schema.ts";
+import { logger } from "../ops/log.ts";
+import { editFlag, withSegment } from "../orders/attention.ts";
+import { mitAttemptKey, settlePaidMitClaim } from "../subscriptions/mit-scheduler.ts";
+import type { PaymentGatewayPort } from "./port.ts";
+import type { CommerceBraintree } from "./braintree-adapter.ts";
+import { operationStore, scoped } from "./braintree-operations.ts";
+
+const options = { timeoutMs: 10_000, retries: 1 } as const;
+const interval = 5 * 60_000;
+const escalation = 15 * 60_000;
+
+export function isBraintreeGateway(g: PaymentGatewayPort): g is CommerceBraintree {
+  return g.route.paymentProvider === "braintree" && "inspect" in g && typeof g.inspect === "function";
+}
+
+function checkScope(gateway: CommerceBraintree, orgId: string) {
+  if (gateway.route.orgId !== orgId || gateway.route.paymentProvider !== "braintree" || (orgInScope() && orgInScope() !== orgId))
+    throw new Error("Invalid Braintree poll scope");
+}
+
+export function reconcileUnknownBraintreeMitClaim(db: Db, gateway: CommerceBraintree, orgId: string, claimId: string, now: Date) {
+  checkScope(gateway, orgId);
+  const { route } = gateway;
+  return withOrg(orgId, async () => {
+    const [claim] = await db
+      .select()
+      .from(claims)
+      .where(
+        and(
+          eq(claims.orgId, orgId),
+          eq(claims.id, claimId),
+          eq(claims.billingEngine, "archway_mit"),
+          eq(claims.paymentProvider, "braintree"),
+          eq(claims.providerAccountId, route.accountId),
+          eq(claims.merchantAccountId, route.merchantAccountId),
+        ),
+      );
+    if (!claim || !claim.paySentAt || !["unknown", "sent"].includes(claim.claimState!)) throw new Error("Invalid Braintree claim");
+    const key = mitAttemptKey(claim);
+    const op = await operationStore(db, route).read(key);
+    let conflict =
+      !!op &&
+      (op.attemptFence !== claim.claimFence ||
+        op.facts.cycleId !== claim.id ||
+        op.facts.checkoutId !== claim.snapshotId ||
+        op.operation !== "chargeMit");
+    if (op && !conflict) {
+      const result = await gateway.findOperation(key, options);
+      if (result.ok && result.value && "state" in result.value && result.value.state === "paid") {
+        await settlePaidMitClaim(db, orgId, claimId, op.attemptFence, route, result.value, now);
+        return { settled: true, escalate: false };
+      }
+      if (!result.ok && result.error.code === "conflict") conflict = true;
+    }
+    const escalate = conflict || now.getTime() - claim.paySentAt.getTime() >= escalation;
+    const code = conflict ? "conflict" : "unresolved";
+    if (escalate) logger.warn("braintree.mit_attention", { provider: "braintree", operation: "chargeMit", correlationId: claimId, code });
+    await db
+      .update(ops)
+      .set({ lastErrorCode: escalate ? code : null, nextDueAt: new Date(now.getTime() + interval), updatedAt: now })
+      .where(and(scoped(route), eq(ops.operationKey, key), eq(ops.attemptFence, claim.claimFence)));
+    return { settled: false, escalate };
+  });
+}
+
+// Card and wallet settlement does not reliably emit a transaction webhook. Continue polling
+// submitted transactions even after booking. A later reversal needs review, never another sale.
+export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, orgId: string, now: Date, deadline = Infinity) {
+  checkScope(gateway, orgId);
+  const { route } = gateway;
+  return withOrg(orgId, async () => {
+    // A scheduler can crash between committing its sent fence and entering the adapter.
+    // No durable provider attempt means no safe search match and no authority to resend.
+    const orphaned = await db
+      .select()
+      .from(claims)
+      .where(
+        and(
+          eq(claims.orgId, orgId),
+          eq(claims.paymentProvider, "braintree"),
+          eq(claims.providerAccountId, route.accountId),
+          eq(claims.merchantAccountId, route.merchantAccountId),
+          eq(claims.claimState, "unknown"),
+          lte(claims.paySentAt, new Date(now.getTime() - escalation)),
+        ),
+      );
+    if (orphaned.length) {
+      const known = await db
+        .select({ key: ops.operationKey })
+        .from(ops)
+        .where(and(scoped(route), eq(ops.operation, "chargeMit"), inArray(ops.operationKey, orphaned.map(mitAttemptKey))));
+      const keys = new Set(known.map((row) => row.key));
+      for (const claim of orphaned)
+        if (!keys.has(mitAttemptKey(claim)))
+          logger.warn("braintree.mit_attention", { provider: "braintree", operation: "chargeMit", correlationId: claim.id, code: "unresolved" });
+    }
+    const due = await db
+      .select()
+      .from(ops)
+      .where(
+        and(
+          scoped(route),
+          inArray(ops.operation, ["confirm", "chargeMit"]),
+          or(
+            and(eq(ops.state, "confirmed"), lte(ops.nextDueAt, now)),
+            and(inArray(ops.state, ["sent", "unknown"]), or(isNull(ops.nextDueAt), lte(ops.nextDueAt, now))),
+          ),
+        ),
+      )
+      .orderBy(ops.nextDueAt, ops.createdAt)
+      .limit(100);
+    let processed = 0;
+    for (const row of due) {
+      if (Date.now() + 2 * options.timeoutMs > deadline) break;
+      processed++;
+      const where = and(scoped(route), eq(ops.operationKey, row.operationKey));
+      const nextDueAt = new Date(now.getTime() + interval);
+      await db.update(ops).set({ nextDueAt }).where(where);
+      try {
+        const op = await operationStore(db, route).read(row.operationKey);
+        if (!op) continue;
+        let id = op.remoteId;
+        if (!id && op.facts.cycleId) {
+          await reconcileUnknownBraintreeMitClaim(db, gateway, orgId, op.facts.cycleId, now);
+          continue;
+        }
+        if (!id) {
+          const found = await gateway.findOperation(op.operationKey, options);
+          if (!found.ok || !found.value?.paymentId) continue;
+          id = found.value.paymentId;
+        }
+        const response = await gateway.inspect(id, options);
+        if (!response.ok) {
+          if (op.facts.cycleId && (response.error.code === "conflict" || now.getTime() - row.createdAt.getTime() >= escalation))
+            logger.warn("braintree.mit_attention", {
+              provider: "braintree",
+              operation: "chargeMit",
+              correlationId: op.facts.cycleId,
+              code: response.error.code,
+            });
+          continue;
+        }
+        const { payment, status } = response.value;
+        const failed = ["declined", "voided", "expired"].includes(payment.state);
+        if (failed) {
+          await db.transaction(async (tx) => {
+            const [order] = await tx
+              .select()
+              .from(orders)
+              .where(
+                and(
+                  eq(orders.orgId, orgId),
+                  eq(orders.paymentProvider, "braintree"),
+                  eq(orders.providerAccountId, route.accountId),
+                  eq(orders.merchantAccountId, route.merchantAccountId),
+                  eq(orders.providerPaymentId, id),
+                ),
+              )
+              .for("update");
+            if (order && order.capturedMinor > 0n) {
+              const prefix = "Braintree settlement requires review";
+              await editFlag(tx, order, (current) => withSegment(current, prefix, prefix + " (" + status + ")"), now);
+            }
+          });
+        }
+        if (op.facts.cycleId) {
+          if (payment.state === "paid") await settlePaidMitClaim(db, orgId, op.facts.cycleId, op.attemptFence, route, payment, now);
+          else if (payment.state === "processing" && now.getTime() - row.createdAt.getTime() >= escalation)
+            logger.warn("braintree.mit_attention", {
+              provider: "braintree",
+              operation: "chargeMit",
+              correlationId: op.facts.cycleId,
+              code: "unresolved",
+            });
+          else if (failed)
+            logger.warn("braintree.mit_attention", {
+              provider: "braintree",
+              operation: "chargeMit",
+              correlationId: op.facts.cycleId,
+              code: "declined",
+            });
+        } else if (payment.state === "paid" || payment.state === "authorized" || failed) {
+          const { settleBraintreeCheckout } = await import("../checkout/braintree.ts");
+          await settleBraintreeCheckout(db, route, payment, now);
+        }
+        await db
+          .update(ops)
+          .set({ updatedAt: now, nextDueAt: failed || status === "settled" ? null : nextDueAt, lastErrorCode: failed ? "declined" : null })
+          .where(where);
+      } catch {
+        logger.warn("braintree.poll_failed", {
+          provider: "braintree",
+          operation: row.operation,
+          correlationId: row.requestDigest.slice(0, 32),
+          code: "unavailable",
+        });
+      }
+    }
+    return processed;
+  });
+}

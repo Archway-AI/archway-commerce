@@ -1,0 +1,8 @@
+{ "name": "create_cart: lines in, a cart with minor-unit totals and a continue_url out", "source": "https://shopify.dev/docs/agents/carts-and-checkout/cart-mcp (create_cart); https://ucp.dev/2026-08-25/specification/shopping/cart/ (Cart Schema Definition: ucp, id, currency, line_items, totals, messages, continue_url)",
+  "steps": [ { "tool": "create_cart", "arguments": { "cart": { "line_items": [ { "item": { "id": "{{variant}}" }, "quantity": 2 } ] } }, "save": { "cart": "id" },
+    "expect": { "ucp": { "version": "2026-08-25", "capabilities": { "dev.ucp.shopping.cart": [{ "version": "2026-08-25" }] } }, "id": "<string>", "currency": "<string>",
+      "line_items": [ { "id": "<string>", "item": { "id": "{{variant}}", "title": "<string>", "price": { "amount": "<int>", "currency": "<string>" } }, "quantity": 2, "totals": "<array>" } ],
+      "totals": [ { "type": "subtotal", "amount": "<int>" } ], "messages": "<array>", "continue_url": "<url>" } },
+    { "tool": "create_cart", "arguments": { "cart": { "id": "x", "line_items": [] } }, "expectRpcError": { "code": -32602 } },
+    { "tool": "create_cart", "arguments": { "cart": { "line_items": [ { "item": { "id": "{{variant}}" }, "quantity": 0 } ] } }, "expectRpcError": { "code": -32602 } }
+  ] }

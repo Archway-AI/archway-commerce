@@ -1,0 +1,115 @@
+{
+  "op": "getFilters",
+  "source": "Out of stock counts each product with at least one sold-out variant, even if other variants remain available (see conformance/events fixtures 003 and 019). Hand-written from Shopify's Storefront API documentation (shopify.dev/docs/api/storefront), checked against setup.sql. Counts derived with plain SQL over the seeded 'men' collection (10 products, all in stock, vendor Mock.shop, highest variant price 1000.00): per-tag product counts accessories 5, bottoms 2, men 10, shoes 5, tops 3, unisex 2. The ids, labels, types and input strings follow a recorded Shopify response: availability value 1 (In stock) before 0, price id filter.v.price with a float ceiling, product_type/tag ids lowercased. With the tag 'shoes' active the other filters count only its 5 products (highest price 1000.0 stays: gray-leather-sneakers) while the tag list keeps counting every tag, because a filter's own group is left out of its counts.",
+  "query": "query getFilters($handle: String!, $filters: [ProductFilter!]) { collection(handle: $handle) { products(first: 1, filters: $filters) { filters { id label type presentation values { id label count input } } } } }",
+  "variables": {
+    "handle": "men",
+    "filters": [
+      {
+        "tag": "shoes"
+      }
+    ]
+  },
+  "response": {
+    "data": {
+      "collection": {
+        "products": {
+          "filters": [
+            {
+              "id": "filter.v.availability",
+              "label": "Availability",
+              "type": "LIST",
+              "presentation": "TEXT",
+              "values": [
+                {
+                  "id": "filter.v.availability.1",
+                  "label": "In stock",
+                  "count": 5,
+                  "input": "{\"available\":true}"
+                },
+                {
+                  "id": "filter.v.availability.0",
+                  "label": "Out of stock",
+                  "count": 1,
+                  "input": "{\"available\":false}"
+                }
+              ]
+            },
+            {
+              "id": "filter.v.price",
+              "label": "Price",
+              "type": "PRICE_RANGE",
+              "presentation": null,
+              "values": [
+                {
+                  "id": "filter.v.price",
+                  "label": "Price",
+                  "count": 0,
+                  "input": "{\"price\":{\"min\":0,\"max\":1000.0}}"
+                }
+              ]
+            },
+            {
+              "id": "filter.p.vendor",
+              "label": "Vendor",
+              "type": "LIST",
+              "presentation": "TEXT",
+              "values": [
+                {
+                  "id": "filter.p.vendor.mock.shop",
+                  "label": "Mock.shop",
+                  "count": 5,
+                  "input": "{\"productVendor\":\"Mock.shop\"}"
+                }
+              ]
+            },
+            {
+              "id": "filter.p.tag",
+              "label": "Tag",
+              "type": "LIST",
+              "presentation": "TEXT",
+              "values": [
+                {
+                  "id": "filter.p.tag.accessories",
+                  "label": "accessories",
+                  "count": 5,
+                  "input": "{\"tag\":\"accessories\"}"
+                },
+                {
+                  "id": "filter.p.tag.bottoms",
+                  "label": "bottoms",
+                  "count": 2,
+                  "input": "{\"tag\":\"bottoms\"}"
+                },
+                {
+                  "id": "filter.p.tag.men",
+                  "label": "men",
+                  "count": 10,
+                  "input": "{\"tag\":\"men\"}"
+                },
+                {
+                  "id": "filter.p.tag.shoes",
+                  "label": "shoes",
+                  "count": 5,
+                  "input": "{\"tag\":\"shoes\"}"
+                },
+                {
+                  "id": "filter.p.tag.tops",
+                  "label": "tops",
+                  "count": 3,
+                  "input": "{\"tag\":\"tops\"}"
+                },
+                {
+                  "id": "filter.p.tag.unisex",
+                  "label": "unisex",
+                  "count": 2,
+                  "input": "{\"tag\":\"unisex\"}"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,91 @@
+import { and, eq, isNull, or, inArray } from "drizzle-orm";
+import { ensureOrder, settlePayment } from "../checkout/orders.ts";
+import { releaseCheckout } from "../checkout/release.ts";
+import { withTx, type Db, type Tx } from "../db/client.ts";
+import { carts, checkouts, orders, providerOperations as ops } from "../db/schema.ts";
+import { editFlag, withSegment } from "../orders/attention.ts";
+import { minorAsNumber, subtractMinor } from "../money/money.ts";
+import { settlePaidMitClaim } from "../subscriptions/mit-scheduler.ts";
+import { settleDirectRefund } from "./braintree-settlement.ts";
+import { cardOperations, onRoute } from "./card-operations.ts";
+import type { Payment, Refund, Route } from "./port.ts";
+
+export async function reconcileManualCheckout(tx: Tx, route: Route, payment: Payment, now: Date) {
+  const { paymentId, checkoutId, state, amount } = payment;
+  if (!paymentId) throw new Error("Missing payment reference");
+  const [order] = await tx.select().from(orders).where(and(
+    eq(orders.orgId, route.orgId), eq(orders.checkoutId, checkoutId), eq(orders.paymentProvider, route.paymentProvider),
+    eq(orders.providerAccountId, route.accountId), eq(orders.merchantAccountId, route.merchantAccountId),
+    eq(orders.providerPaymentId, paymentId))).for("update");
+  if (!order || order.captureMethod === "automatic") return false;
+  if (order.financialStatus === "authorized" && (state === "paid" || state === "voided" || state === "expired")) {
+    const { settleManualOperation } = await import("../orders/capture.ts");
+    await settleManualOperation(tx, order, paymentId, state === "expired" ? "voided" : state, amount, now, payment.chargeId);
+  }
+  return true;
+}
+
+export function settleGatewayCheckout(db: Db, route: Route, payment: Payment, now: Date) {
+  return withTx(db, tx => applyGatewayCheckout(tx, route, payment, now), { orgId: route.orgId });
+}
+
+async function applyGatewayCheckout(tx: Tx, route: Route, payment: Payment, now: Date) {
+  const { orgId, paymentProvider } = route;
+  const { sessionId, checkoutId, paymentId, amount, state } = payment;
+  if (paymentProvider !== "nmi" && paymentProvider !== "authorizenet") throw new Error("Gateway route mismatch");
+  if (state === "processing") return;
+  if (!sessionId || !paymentId) throw new Error("Missing payment reference");
+  if (await reconcileManualCheckout(tx, route, payment, now)) return;
+  const [checkout] = await tx.select({ email: carts.buyerEmail, status: checkouts.status,
+    capture: checkouts.captureMethod, total: checkouts.totalMinor, gift: checkouts.giftCardMinor }).from(checkouts)
+    .innerJoin(carts, and(eq(carts.orgId, orgId), eq(carts.id, checkouts.cartId)))
+    .where(and(onRoute(route, checkouts), eq(checkouts.id, checkoutId), eq(checkouts.providerSessionId, sessionId),
+      eq(checkouts.providerPaymentId, paymentId), eq(checkouts.currency, amount.currency)));
+  if (checkout?.total == null || (checkout.capture === "automatic" && checkout.gift !== 0n) || subtractMinor(checkout.total, checkout.gift) !== amount.minor) throw new Error("Gateway checkout identity mismatch");
+  if (state === "declined" || state === "voided" || state === "expired") {
+    const released = checkout.status === "open" && await releaseCheckout(tx, orgId, checkoutId, undefined, undefined, paymentId);
+    if (!released) {
+      const [order] = await tx.select({ orgId: orders.orgId, id: orders.id }).from(orders).where(and(
+        eq(orders.orgId, orgId), eq(orders.checkoutId, checkoutId), eq(orders.paymentProvider, paymentProvider),
+        eq(orders.providerAccountId, route.accountId), eq(orders.merchantAccountId, route.merchantAccountId),
+        eq(orders.providerPaymentId, paymentId))).for("update");
+      const prefix = paymentProvider + " settlement requires review";
+      if (order) await editFlag(tx, order, current => withSegment(current, prefix, prefix + " (" + state + ")"), now);
+    }
+    return;
+  }
+  if (state === "authorized" && checkout.capture === "automatic") return;
+  if (state !== "paid" && state !== "authorized") throw new Error("Unexpected payment state");
+  const [confirmed] = await tx.select({ key: ops.operationKey }).from(ops).where(and(onRoute(route),
+    eq(ops.operation, "confirm"), eq(ops.remoteId, paymentId), eq(ops.state, "confirmed"),
+    or(isNull(ops.lastErrorCode), inArray(ops.lastErrorCode, ["search_0", "search_1", "search_2"]))));
+  if (!confirmed) throw new Error("Payment has no confirmed operation");
+  const ctx = { orgId, route, eventId: `${paymentProvider}:${paymentId}:${state}`, now };
+  const placed = await ensureOrder(tx, ctx, {
+    id: sessionId, client_reference_id: checkoutId, metadata: { org_id: orgId }, payment_intent: paymentId,
+    payment_status: state === "authorized" ? "unpaid" : "paid", authorizationExpiresAt: payment.authorizationExpiresAt,
+    customer_email: checkout.email, customer_details: null, charge_id: payment.chargeId,
+    amount_total: minorAsNumber(amount.minor), currency: amount.currency,
+  }, { livemode: route.live, settledBy: true });
+  if (!placed) throw new Error("Missing checkout");
+  if (!placed.created && state === "paid") await settlePayment(tx, ctx, placed.order.id, { sessionId, paymentIntent: paymentId },
+    amount.minor, "succeeded", amount.currency);
+}
+
+export async function applyGatewayResult(tx: Tx, route: Route, key: string, result: Payment | Refund, now: Date) {
+  const record = await cardOperations(tx, route, () => now).read(eq(ops.operationKey, key));
+  if (!record) throw new Error("Unknown gateway operation");
+  const { op, facts } = record;
+  if ("status" in result) {
+    if (op.operation !== "refund" || result.id !== op.remoteId || result.paymentId !== facts.parentId)
+      throw new Error("Refund identity mismatch");
+    if (result.status === "pending") return;
+    await settleDirectRefund(tx, { kind: "refund", eventId: key, occurredAt: now.toISOString(), route, version: 1,
+      providerRefundId: result.id, providerPaymentId: result.paymentId, refund: result }, now);
+  } else if (op.operation === "chargeMit") {
+    if (result.state === "paid" && facts.cycleId)
+      await settlePaidMitClaim(tx, route.orgId, facts.cycleId, op.attemptFence, route, result, now);
+  } else {
+    await applyGatewayCheckout(tx, route, result, now);
+  }
+}

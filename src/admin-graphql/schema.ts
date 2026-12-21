@@ -1,0 +1,115 @@
+// Builds the executable Admin GraphQL schema once per process from the generated Shopify 2026-10 subset.
+import { readFileSync } from "node:fs";
+import { MAX_LIST_VALUES, countListValues } from "../http/query-budget.ts";
+import { buildSchema, GraphQLString, isListType, isNonNullType, isObjectType, isScalarType } from "graphql";
+import type { GraphQLOutputType, GraphQLSchema } from "graphql";
+
+const ADMIN_SCHEMA_SDL_URL = new URL("./schema.graphql", import.meta.url);
+
+/** Builds a fresh unattached Admin GraphQL schema from the committed SDL contract. */
+export function loadAdminGraphqlSchema(): GraphQLSchema {
+  return buildSchema(readFileSync(ADMIN_SCHEMA_SDL_URL, "utf8"));
+}
+import type { AdminGraphqlCtx } from "./context.ts";
+import { installScopeGuard } from "../apps/guard.ts";
+import { SHOP_OWN_TYPES, shouldRedactField } from "../governance/pii.ts";
+import { appMutationResolvers, appQueryResolvers } from "./apps.ts";
+import { customerCollectionMutationResolvers } from "./customer-collection.ts";
+import { discountMetafieldMutationResolvers, discountQueryResolvers } from "./discount-metafields.ts";
+import { fulfillmentHoldMutationResolvers } from "./fulfillment-holds.ts";
+import { fulfillmentServiceMutationResolvers } from "./fulfillment-services.ts";
+import { mutationResolvers } from "./mutations.ts";
+import { emptyConnection } from "./paging.ts";
+import { queryResolvers } from "./queries.ts";
+import { redeemCodeMutationResolvers, redeemCodeQueryResolvers } from "./redeem-codes.ts";
+import { sellingPlanGroupMutationResolvers, sellingPlanGroupQueryResolvers } from "./selling-plan-groups.ts";
+import { subscriptionBillingMutationResolvers, subscriptionBillingQueryResolvers } from "./subscription-billing.ts";
+import { subscriptionDraftMutationResolvers, subscriptionDraftQueryResolvers } from "./subscription-drafts.ts";
+import { customerSubscriptionResolvers, subscriptionQueryResolvers } from "./subscriptions.ts";
+import { imageUrlResolvers, shopImageTransform } from "../storage/image-resolvers.ts";
+
+/** Default field resolver supporting function-valued fields (lazy async loaders on domain nodes). */
+export const adminFieldResolver = (source: any, args: any, ctx: AdminGraphqlCtx, info: any) => {
+  const value = source?.[info.fieldName];
+  if (typeof value === "function") return value(args, ctx, info);
+  return value;
+};
+
+const personalProjections: Readonly<Record<string, readonly string[]>> = {
+  Order: ["statusPageUrl", "metafield"],
+  Customer: ["displayName", "defaultEmailAddress", "defaultPhoneNumber", "addressesV2"],
+  MailingAddress: ["formatted", "name"],
+  // The name on a saved card is the cardholder's.
+  CustomerCreditCard: ["name"],
+  // Words a caller typed about one order's buyer, and Stripe's words about why their renewal payment failed.
+  FulfillmentHold: ["handle", "reasonNotes"],
+  SubscriptionBillingAttempt: ["errorMessage"],
+  // Where a subscription's events go and what they are filtered on: an address can carry a token, a filter can name a customer. Hidden by type and field, wherever a query reaches them.
+  WebhookSubscription: ["uri", "callbackUrl", "filter"],
+  WebhookHttpEndpoint: ["callbackUrl"],
+  // A fulfilment service's callback URL, held to the same rule: it can carry a token in its query.
+  FulfillmentService: ["callbackUrl"],
+};
+/** An app reads its own subscriptions whole (it made them, and each is visible only to it); every other reader needs the right to read personal data. */
+const OWN_TO_APP: ReadonlySet<string> = new Set(["WebhookSubscription", "WebhookHttpEndpoint"]);
+
+function redactedValue(type: GraphQLOutputType): unknown {
+  if (!isNonNullType(type)) return null;
+  if (isListType(type.ofType)) return [];
+  if (isObjectType(type.ofType)) return type.ofType.name === "MailingAddressConnection" ? emptyConnection() : {};
+  // A required scalar that is text in all but name (Shopify's URL) is empty text; any other required scalar has no empty value.
+  return type.ofType === GraphQLString || (isScalarType(type.ofType) && type.ofType.name === "URL") ? "" : null;
+}
+
+function installPersonalDataGuard(schema: GraphQLSchema): void {
+  for (const type of Object.values(schema.getTypeMap())) {
+    if (!isObjectType(type) || type.name.startsWith("__") || SHOP_OWN_TYPES.has(type.name)) continue;
+    for (const field of Object.values(type.getFields())) {
+      if (!shouldRedactField(field.name) && !personalProjections[type.name]?.includes(field.name)) continue;
+      const resolve = field.resolve ?? adminFieldResolver;
+      const redacted = redactedValue(field.type);
+      const ownToApp = OWN_TO_APP.has(type.name);
+      field.resolve = (source, args, ctx: AdminGraphqlCtx, info) => ctx.canReadPii || (ownToApp && ctx.credential.app !== undefined) ? resolve(source, args, ctx, info) : redacted;
+    }
+  }
+}
+
+let schemaPromise: Promise<GraphQLSchema> | undefined;
+
+export const adminMutationResolvers = {
+  ...mutationResolvers, ...appMutationResolvers, ...customerCollectionMutationResolvers,
+  ...discountMetafieldMutationResolvers, ...fulfillmentHoldMutationResolvers, ...fulfillmentServiceMutationResolvers, ...subscriptionDraftMutationResolvers,
+  ...subscriptionBillingMutationResolvers, ...redeemCodeMutationResolvers, ...sellingPlanGroupMutationResolvers,
+};
+
+/** The executable Admin GraphQL schema, built once per process. */
+export function adminGraphqlSchema(): Promise<GraphQLSchema> {
+  return schemaPromise ??= Promise.resolve().then(() => {
+    const schema = loadAdminGraphqlSchema();
+    const attach = (typeName: string, map: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown>) => {
+      const type = schema.getType(typeName);
+      if (!isObjectType(type)) throw new Error(`Admin GraphQL schema is missing object type ${typeName}`);
+      const known = type.getFields();
+      for (const [fieldName, resolve] of Object.entries(map)) {
+        if (!known[fieldName]) throw new Error(`Admin GraphQL schema is missing ${typeName}.${fieldName}`);
+        known[fieldName].resolve = resolve as never;
+      }
+    };
+    attach("QueryRoot", { ...queryResolvers, ...appQueryResolvers, ...discountQueryResolvers, ...subscriptionQueryResolvers, ...subscriptionDraftQueryResolvers,
+      ...subscriptionBillingQueryResolvers, ...redeemCodeQueryResolvers, ...sellingPlanGroupQueryResolvers });
+    // Each root mutation starts with an empty per-request memo, so none answers from what an earlier one in the same request read before it wrote.
+    type Resolve = (parent: unknown, args: any, ctx: AdminGraphqlCtx, ...rest: unknown[]) => unknown;
+    attach("Mutation", Object.fromEntries(Object.entries(adminMutationResolvers).map(([name, resolve]) =>
+      [name, (...args: Parameters<Resolve>) => { args[2].memo.clear(); return (resolve as Resolve)(...args); }])));
+    attach("Customer", customerSubscriptionResolvers);
+    // Image.url(transform:) through the shop's image transform, as in the Storefront API. Admin's Image has no transformedSrc.
+    const { url, src, originalSrc } = imageUrlResolvers<AdminGraphqlCtx>((ctx) => shopImageTransform(ctx.db, ctx.orgId));
+    attach("Image", { url, src, originalSrc });
+    installPersonalDataGuard(schema);
+    // Last, so it wraps every resolver: an app's token is checked against the scopes it was granted (src/apps/guard.ts).
+    installScopeGuard(schema, adminFieldResolver);
+    // Outside the guards, so it counts what a caller is actually given.
+    countListValues(schema, MAX_LIST_VALUES.admin, adminFieldResolver);
+    return schema;
+  });
+}

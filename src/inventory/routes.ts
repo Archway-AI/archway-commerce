@@ -1,0 +1,61 @@
+// Admin routes for inventory operations, under /admin/v1/orgs/:orgId. Each write is one governed action (cm.inventory.*): the planner checks the
+// request and names the action, the executor in executors.ts runs it in one transaction. 4xx bodies carry Shopify's `userErrors` beside `error`.
+import type { Hono } from "hono";
+import type { AdminKit } from "../admin/kit.ts";
+import { uuid, WriteError } from "../admin/input.ts";
+import { adjustInput, moveInput, receiveIncomingInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
+import { readItems } from "./items.ts";
+import { readAdjustments, readLevels } from "./ops.ts";
+import { readTransfers } from "./transfers.ts";
+
+export function registerInventoryRoutes(app: Hono, kit: AdminKit): void {
+  const { org, write, read, id, version } = kit;
+  const optionalVersion = (body: Record<string, unknown>, c: Parameters<typeof version>[0]) =>
+    body.expectedVersion === undefined && c.req.query("expectedVersion") === undefined ? {} : { expectedVersion: version(c, body) };
+
+  app.get(`${org}/inventory/levels`, read(async (db, orgId, c) => readLevels(db, orgId, {
+    variantId: c.req.query("inventoryItemId") ? uuid(c.req.query("inventoryItemId"), "inventoryItemId") : undefined,
+    locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined,
+  })));
+  app.get(`${org}/inventory/adjustments`, read(async (db, orgId, c) => readAdjustments(db, orgId, {
+    variantId: c.req.query("inventoryItemId") ? uuid(c.req.query("inventoryItemId"), "inventoryItemId") : undefined,
+    locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined,
+    before: c.req.query("before") ? uuid(c.req.query("before"), "before") : undefined,
+    after: c.req.query("after") ? uuid(c.req.query("after"), "after") : undefined,
+    limit: Number(c.req.query("limit") ?? 100) || 100,
+  })));
+  // Inventory items for the admin's inventory screens: one row per item with its levels at each location (or at one), the unavailable states and totals.
+  app.get(`${org}/inventory/items`, read(async (db, orgId, c) => readItems(db, orgId, c.req.query())));
+
+  // inventoryAdjustQuantities
+  app.post(`${org}/inventory/adjustments`, write("cm.inventory.adjust", async (_o, body) => { adjustInput(body); return { body }; }));
+  // inventoryMoveQuantities: stock moves between available and the unavailable states, or between two unavailable states.
+  app.post(`${org}/inventory/moves`, write("cm.inventory.move", async (_o, body) => { moveInput(body); return { body }; }));
+  // Stock that was on its way has arrived.
+  app.post(`${org}/inventory/incoming/receive`, write("cm.inventory.receive_incoming", async (_o, body) => { receiveIncomingInput(body); return { body }; }));
+  // The low-stock threshold of one variant, at one location or at every location it is stocked at.
+  app.put(`${org}/variants/:variantId/low-stock-threshold`, write("cm.inventory.set_threshold", async (_o, body, c) => {
+    thresholdInput(body);
+    return { id: id(c, "variantId"), body };
+  }));
+
+  // Transfers
+  app.get(`${org}/inventory/transfers`, read(async (db, orgId, c) => ({ inventoryTransfers: await readTransfers(db, orgId, { status: c.req.query("status"), limit: Number(c.req.query("limit") ?? 50) || 50 }) })));
+  app.get(`${org}/inventory/transfers/:transferId`, read(async (db, orgId, c) => {
+    const [t] = await readTransfers(db, orgId, { id: id(c, "transferId"), limit: 1 });
+    if (!t) throw new WriteError(404, "Transfer not found");
+    return { inventoryTransfer: t };
+  }));
+  app.post(`${org}/inventory/transfers`, write("cm.inventory.transfer_create", async (_o, body) => { transferCreateInput(body); return { body }; }));
+  app.patch(`${org}/inventory/transfers/:transferId`, write("cm.inventory.transfer_update", async (_o, body, c) => {
+    transferUpdateInput(body);
+    return { id: id(c, "transferId"), expectedVersion: version(c, body), body };
+  }));
+  app.post(`${org}/inventory/transfers/:transferId/ship`, write("cm.inventory.transfer_ship", async (_o, body, c) => ({ id: id(c, "transferId"), ...optionalVersion(body, c) })));
+  app.post(`${org}/inventory/transfers/:transferId/receive`, write("cm.inventory.transfer_receive", async (_o, body, c) => {
+    transferReceiveInput(body);
+    return { id: id(c, "transferId"), ...optionalVersion(body, c), body };
+  }));
+  app.post(`${org}/inventory/transfers/:transferId/cancel`, write("cm.inventory.transfer_cancel", async (_o, body, c) => ({ id: id(c, "transferId"), ...optionalVersion(body, c) })));
+  app.delete(`${org}/inventory/transfers/:transferId`, write("cm.inventory.transfer_delete", async (_o, body, c) => ({ id: id(c, "transferId"), expectedVersion: version(c, body) })));
+}

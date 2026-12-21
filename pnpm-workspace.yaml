@@ -1,0 +1,20 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+  - "scripts/verify-hydrogen"
+
+ignoredOptionalDependencies:
+  - "@mongodb-js/zstd"
+  - "node-liblzma"
+
+minimumReleaseAgeExclude:
+  - "@archwayai/ui@0.2.0 || 0.5.0 || 0.9.1"
+
+# Exact pin kept from the old apps/admin lockfile: the editor packages must stay on one version. A bump of @tiptap/* in apps/admin/package.json is
+# overridden until these lines change too.
+overrides:
+  "@tiptap/extension-link": "3.35.1"
+  "@tiptap/extension-underline": "3.35.1"
+  "@tiptap/pm": "3.35.1"
+  "@tiptap/react": "3.35.1"
+  "@tiptap/starter-kit": "3.35.1"

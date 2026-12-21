@@ -1,0 +1,16 @@
+{
+  "sections": {
+    "main": {
+      "type": "main-product",
+      "blocks": {
+        "title": { "type": "title", "settings": {} },
+        "price": { "type": "price", "settings": {} },
+        "buy": { "type": "buy_buttons", "settings": { "show_dynamic_checkout": true } },
+        "reviews": { "type": "shopify://apps/product-reviews/blocks/star_rating/0f3c2a71", "settings": {} }
+      },
+      "block_order": ["title", "price", "buy", "reviews"],
+      "settings": { "enable_sticky_info": true }
+    }
+  },
+  "order": ["main"]
+}

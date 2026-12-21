@@ -1,0 +1,15 @@
+{
+  "source": "vercel/shop lib/shopify/operations/customer/server.ts GET_CUSTOMER_ORDER_QUERY",
+  "note": "an order that is not this customer's reads as null, never as someone else's",
+  "kind": "graphql",
+  "query": "query getCustomerOrder($id: ID!) {\n  order(id: $id) {\n    id\n    name\n  }\n}",
+  "variables": {
+    "id": "gid://shopify/Order/1?key=00000000000000000000000000000000"
+  },
+  "response": {
+    "data": {
+      "order": null
+    }
+  },
+  "capture": {}
+}

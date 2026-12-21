@@ -1,0 +1,191 @@
+{
+  "op": "getPlans",
+  "source": "Hand-written from Shopify's Storefront API documentation (shopify.dev/docs/api/storefront: SellingPlanGroup, SellingPlan, SellingPlanAllocation, SellingPlanAllocationPriceAdjustment), checked against setup.sql. The beanie's variants cost 100.00 CAD: the weekly plan takes 10 percent off (90.0), the monthly plan 5.00 off (95.0). Plan ids are the legacy ids the rows were given. checkoutCharge is 100 percent: the whole price is charged at checkout, nothing is left to balance.",
+  "query": "query getPlans($handle: String!) { product(handle: $handle) { requiresSellingPlan sellingPlanGroups(first: 5) { nodes { name appName options { name values } sellingPlans(first: 5) { nodes { id name description recurringDeliveries options { name value } billingPolicy { __typename ... on SellingPlanRecurringBillingPolicy { interval intervalCount } } deliveryPolicy { __typename ... on SellingPlanRecurringDeliveryPolicy { interval intervalCount } } priceAdjustments { orderCount adjustmentValue { __typename ... on SellingPlanPercentagePriceAdjustment { adjustmentPercentage } ... on SellingPlanFixedAmountPriceAdjustment { adjustmentAmount { amount currencyCode } } } } checkoutCharge { type value { __typename ... on SellingPlanCheckoutChargePercentageValue { percentage } } } } } } } variants(first: 1) { nodes { price { amount currencyCode } sellingPlanAllocations(first: 5) { nodes { sellingPlan { id name } priceAdjustments { compareAtPrice { amount currencyCode } perDeliveryPrice { amount currencyCode } price { amount currencyCode } unitPrice { amount currencyCode } } checkoutChargeAmount { amount currencyCode } remainingBalanceChargeAmount { amount currencyCode } } } } } } }",
+  "variables": {
+    "handle": "beanie"
+  },
+  "response": {
+    "data": {
+      "product": {
+        "requiresSellingPlan": false,
+        "sellingPlanGroups": {
+          "nodes": [
+            {
+              "name": "Subscribe and save",
+              "appName": null,
+              "options": [
+                {
+                  "name": "Delivery every",
+                  "values": [
+                    "1 week",
+                    "1 month"
+                  ]
+                }
+              ],
+              "sellingPlans": {
+                "nodes": [
+                  {
+                    "id": "gid://shopify/SellingPlan/9200000000011",
+                    "name": "Every week",
+                    "description": null,
+                    "recurringDeliveries": true,
+                    "options": [
+                      {
+                        "name": "Delivery every",
+                        "value": "1 week"
+                      }
+                    ],
+                    "billingPolicy": {
+                      "__typename": "SellingPlanRecurringBillingPolicy",
+                      "interval": "WEEK",
+                      "intervalCount": 1
+                    },
+                    "deliveryPolicy": {
+                      "__typename": "SellingPlanRecurringDeliveryPolicy",
+                      "interval": "WEEK",
+                      "intervalCount": 1
+                    },
+                    "priceAdjustments": [
+                      {
+                        "orderCount": null,
+                        "adjustmentValue": {
+                          "__typename": "SellingPlanPercentagePriceAdjustment",
+                          "adjustmentPercentage": 10
+                        }
+                      }
+                    ],
+                    "checkoutCharge": {
+                      "type": "PERCENTAGE",
+                      "value": {
+                        "__typename": "SellingPlanCheckoutChargePercentageValue",
+                        "percentage": 100
+                      }
+                    }
+                  },
+                  {
+                    "id": "gid://shopify/SellingPlan/9200000000012",
+                    "name": "Every month",
+                    "description": null,
+                    "recurringDeliveries": true,
+                    "options": [
+                      {
+                        "name": "Delivery every",
+                        "value": "1 month"
+                      }
+                    ],
+                    "billingPolicy": {
+                      "__typename": "SellingPlanRecurringBillingPolicy",
+                      "interval": "MONTH",
+                      "intervalCount": 1
+                    },
+                    "deliveryPolicy": {
+                      "__typename": "SellingPlanRecurringDeliveryPolicy",
+                      "interval": "MONTH",
+                      "intervalCount": 1
+                    },
+                    "priceAdjustments": [
+                      {
+                        "orderCount": null,
+                        "adjustmentValue": {
+                          "__typename": "SellingPlanFixedAmountPriceAdjustment",
+                          "adjustmentAmount": {
+                            "amount": "5.0",
+                            "currencyCode": "CAD"
+                          }
+                        }
+                      }
+                    ],
+                    "checkoutCharge": {
+                      "type": "PERCENTAGE",
+                      "value": {
+                        "__typename": "SellingPlanCheckoutChargePercentageValue",
+                        "percentage": 100
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "variants": {
+          "nodes": [
+            {
+              "price": {
+                "amount": "100.0",
+                "currencyCode": "CAD"
+              },
+              "sellingPlanAllocations": {
+                "nodes": [
+                  {
+                    "sellingPlan": {
+                      "id": "gid://shopify/SellingPlan/9200000000011",
+                      "name": "Every week"
+                    },
+                    "priceAdjustments": [
+                      {
+                        "compareAtPrice": {
+                          "amount": "100.0",
+                          "currencyCode": "CAD"
+                        },
+                        "perDeliveryPrice": {
+                          "amount": "90.0",
+                          "currencyCode": "CAD"
+                        },
+                        "price": {
+                          "amount": "90.0",
+                          "currencyCode": "CAD"
+                        },
+                        "unitPrice": null
+                      }
+                    ],
+                    "checkoutChargeAmount": {
+                      "amount": "90.0",
+                      "currencyCode": "CAD"
+                    },
+                    "remainingBalanceChargeAmount": {
+                      "amount": "0.0",
+                      "currencyCode": "CAD"
+                    }
+                  },
+                  {
+                    "sellingPlan": {
+                      "id": "gid://shopify/SellingPlan/9200000000012",
+                      "name": "Every month"
+                    },
+                    "priceAdjustments": [
+                      {
+                        "compareAtPrice": {
+                          "amount": "100.0",
+                          "currencyCode": "CAD"
+                        },
+                        "perDeliveryPrice": {
+                          "amount": "95.0",
+                          "currencyCode": "CAD"
+                        },
+                        "price": {
+                          "amount": "95.0",
+                          "currencyCode": "CAD"
+                        },
+                        "unitPrice": null
+                      }
+                    ],
+                    "checkoutChargeAmount": {
+                      "amount": "95.0",
+                      "currencyCode": "CAD"
+                    },
+                    "remainingBalanceChargeAmount": {
+                      "amount": "0.0",
+                      "currencyCode": "CAD"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

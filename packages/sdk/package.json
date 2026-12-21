@@ -1,0 +1,11 @@
+{
+  "name": "@archway/commerce-sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+  "files": ["dist"],
+  "scripts": { "prepack": "pnpm --dir ../.. exec tsc -p packages/sdk/tsconfig.json" },
+  "engines": { "node": ">=26" },
+  "peerDependencies": { "drizzle-orm": "^0.45.4" },
+  "license": "Apache-2.0"
+}

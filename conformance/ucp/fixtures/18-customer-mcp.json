@@ -1,0 +1,8 @@
+{ "name": "the Customer Accounts MCP server answers nobody without a token, and says how to get one", "source": "https://shopify.dev/docs/apps/build/customer-accounts-mcp (Authentication: a 401 starts the OAuth flow; the token is the Authorization header as it is)",
+  "steps": [
+    { "http": { "method": "POST", "path": "/customer/api/mcp", "body": { "jsonrpc": "2.0", "id": 1, "method": "tools/list" } }, "expectStatus": 401,
+      "expect": { "error": { "code": -32001 } }, "expectHeader": { "www-authenticate": "^Bearer resource_metadata=\"https?://[^\"]+/\\.well-known/oauth-protected-resource/customer/api/mcp\", scope=\"customer-account-mcp-api:full\"$" } },
+    { "http": { "method": "POST", "path": "/customer/api/mcp", "body": { "jsonrpc": "2.0", "id": 2, "method": "tools/list" }, "headers": { "authorization": "shcat_not_a_token" } }, "expectStatus": 401,
+      "expectHeader": { "www-authenticate": "error=\"invalid_token\"" } },
+    { "http": { "method": "GET", "path": "/customer/api/mcp" }, "expectStatus": [404, 405] }
+  ] }

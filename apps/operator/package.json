@@ -1,0 +1,24 @@
+{
+  "name": "@archway-ai/operator",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": "26.x"
+  },
+  "scripts": {
+    "dev": "eve dev --no-ui",
+    "build": "eve build",
+    "typecheck": "tsc --noEmit",
+    "eval": "node evals/run.ts"
+  },
+  "dependencies": {
+    "ai": "7.1.1",
+    "eve": "1.9.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "just-bash": "3.6.2",
+    "typescript": "7.0.2"
+  }
+}

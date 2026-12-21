@@ -1,0 +1,33 @@
+{
+  "op": "urlRedirects",
+  "source": "Hand-written from Shopify's Storefront API documentation (shopify.dev/docs/api/storefront), checked against setup.sql. The storefront looks a path up on a 404 with query path:<path>; the match is the whole path.",
+  "query": "query urlRedirects($query: String) { urlRedirects(first: 5, query: $query) { edges { cursor node { id path target } } nodes { id } pageInfo { hasNextPage hasPreviousPage } } }",
+  "variables": {
+    "query": "path:/old-hoodie"
+  },
+  "response": {
+    "data": {
+      "urlRedirects": {
+        "edges": [
+          {
+            "cursor": "__CURSOR__",
+            "node": {
+              "id": "gid://shopify/UrlRedirect/9100000000021",
+              "path": "/old-hoodie",
+              "target": "/products/hoodie"
+            }
+          }
+        ],
+        "nodes": [
+          {
+            "id": "gid://shopify/UrlRedirect/9100000000021"
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false,
+          "hasPreviousPage": false
+        }
+      }
+    }
+  }
+}

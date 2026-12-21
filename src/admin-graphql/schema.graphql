@@ -1,0 +1,5113 @@
+schema {
+  query: QueryRoot
+  mutation: Mutation
+}
+
+scalar ARN
+
+type AccessScope {
+  description: String!
+  handle: String!
+}
+
+type App implements Node {
+  apiKey: String!
+  developerName: String
+  embedded: Boolean!
+  handle: String
+  id: ID!
+  installation: AppInstallation
+  requestedAccessScopes: [AccessScope!]!
+  title: String!
+}
+
+type AppInstallation implements Node {
+  accessScopes: [AccessScope!]!
+  app: App!
+  createdAt: DateTime!
+  id: ID!
+  launchUrl: URL!
+  uninstallUrl: URL
+}
+
+type AppUninstallAppUninstallError {
+  code: AppUninstallAppUninstallErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum AppUninstallAppUninstallErrorCode {
+  APP_NOT_FOUND
+  APP_NOT_INSTALLED
+  USER_PERMISSIONS_INSUFFICIENT
+  APP_UNINSTALL_ERROR
+}
+
+type AppUninstallPayload {
+  app: App
+  userErrors: [AppUninstallAppUninstallError!]!
+}
+
+type Attribute {
+  key: String!
+  value: String
+}
+
+input AttributeInput {
+  key: String!
+  value: String!
+}
+
+input BarcodeInput {
+  value: String!
+  type: BarcodeType
+}
+
+enum BarcodeType {
+  UPC
+  EAN
+  ISBN
+  GTIN
+  ASIN
+  NS_PID
+}
+
+type BillingAttemptUserError {
+  code: BillingAttemptUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum BillingAttemptUserErrorCode {
+  INVALID
+  BLANK
+  CONTRACT_NOT_FOUND
+  ORIGIN_TIME_BEFORE_CONTRACT_CREATION
+  UPCOMING_CYCLE_LIMIT_EXCEEDED
+  CYCLE_INDEX_OUT_OF_RANGE
+  CYCLE_START_DATE_OUT_OF_RANGE
+  ORIGIN_TIME_OUT_OF_RANGE
+  BILLING_CYCLE_CHARGE_BEFORE_EXPECTED_DATE
+  BILLING_CYCLE_SKIPPED
+  CONTRACT_UNDER_REVIEW
+  CONTRACT_TERMINATED
+  CONTRACT_PAUSED
+  THROTTLED
+  PROCESSING_FAILED
+}
+
+type Collection implements Node {
+  description(truncateAt: Int): String!
+  descriptionHtml: HTML!
+  handle: String!
+  id: ID!
+  image: Image
+  legacyResourceId: UnsignedInt64!
+  metafield(namespace: String, key: String!): Metafield
+  products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductCollectionSortKeys = COLLECTION_DEFAULT): ProductConnection!
+  productsCount: Count
+  ruleSet: CollectionRuleSet @deprecated
+  seo: SEO!
+  sortOrder: CollectionSortOrder!
+  title: String!
+  updatedAt: DateTime!
+}
+
+enum CollectionConditionMatchType {
+  ANY
+  ALL
+}
+
+type CollectionConnection {
+  edges: [CollectionEdge!]!
+  nodes: [Collection!]!
+  pageInfo: PageInfo!
+}
+
+input CollectionCreateConditionsSourceInput {
+  title: String!
+  description: String
+  inclusion: CollectionCreateSourceInclusionInput
+  exclusion: CollectionCreateSourceExclusionInput
+  targetType: CollectionSourceTargetType = PRODUCTS
+}
+
+input CollectionCreateInput {
+  descriptionHtml: String
+  handle: String
+  image: ImageInput
+  templateSuffix: String
+  sortOrder: CollectionSortOrder
+  title: String!
+  metafields: [MetafieldInput!]
+  seo: SEOInput
+  sources: [CollectionCreateSourceTargetInput!]
+}
+
+type CollectionCreatePayload {
+  collection: Collection
+  userErrors: [UserError!]!
+}
+
+input CollectionCreateSourceExclusionInput {
+  matchType: CollectionConditionMatchType
+  conditions: [CollectionSourceExclusionConditionInput!] = []
+  selections: [CollectionExclusionProductSelectionInput!] = []
+}
+
+input CollectionCreateSourceInclusionInput {
+  matchType: CollectionConditionMatchType
+  conditions: [CollectionSourceInclusionConditionInput!] = []
+  selections: [CollectionInclusionProductSelectionInput!] = []
+}
+
+input CollectionCreateSourceTargetInput {
+  source: CollectionCreateConditionsSourceInput
+  subCollections: CollectionCreateSubCollectionsSourceInput
+  shareableSource: CollectionShareableSourceInput
+}
+
+input CollectionCreateSubCollectionsSourceInput {
+  title: String!
+  description: String
+  collectionIds: [ID!]!
+}
+
+type CollectionEdge {
+  cursor: String!
+  node: Collection!
+}
+
+input CollectionExclusionProductSelectionInput {
+  productId: ID!
+}
+
+input CollectionInclusionProductSelectionInput {
+  productId: ID!
+  variantIds: [ID!]
+}
+
+type CollectionRule {
+  column: CollectionRuleColumn!
+  condition: String!
+  relation: CollectionRuleRelation!
+}
+
+enum CollectionRuleColumn {
+  TAG
+  TITLE
+  TYPE
+  PRODUCT_TAXONOMY_NODE_ID
+  PRODUCT_CATEGORY_ID
+  PRODUCT_CATEGORY_ID_WITH_DESCENDANTS
+  VENDOR
+  VARIANT_PRICE
+  IS_PRICE_REDUCED
+  VARIANT_COMPARE_AT_PRICE
+  VARIANT_WEIGHT
+  VARIANT_INVENTORY
+  VARIANT_TITLE
+  PRODUCT_METAFIELD_DEFINITION
+  VARIANT_METAFIELD_DEFINITION
+}
+
+enum CollectionRuleRelation {
+  CONTAINS
+  ENDS_WITH
+  EQUALS
+  GREATER_THAN
+  IS_NOT_SET
+  IS_SET
+  LESS_THAN
+  NOT_CONTAINS
+  NOT_EQUALS
+  STARTS_WITH
+}
+
+type CollectionRuleSet {
+  appliedDisjunctively: Boolean!
+  rules: [CollectionRule!]!
+}
+
+input CollectionShareableSourceInput {
+  sourceId: ID!
+}
+
+enum CollectionSortKeys {
+  CREATED_AT
+  ID
+  RELEVANCE
+  TITLE
+  UPDATED_AT
+}
+
+enum CollectionSortOrder {
+  ALPHA_ASC
+  ALPHA_DESC
+  BEST_SELLING
+  MOST_RELEVANT
+  CREATED
+  CREATED_DESC
+  MANUAL
+  PRICE_ASC
+  PRICE_DESC
+}
+
+input CollectionSourceExclusionConditionCollectionInput {
+  values: [ID!]!
+}
+
+input CollectionSourceExclusionConditionInput {
+  productTag: CollectionSourceExclusionConditionProductTagInput
+  productType: CollectionSourceExclusionConditionProductTypeInput
+  productVendor: CollectionSourceExclusionConditionProductVendorInput
+  productCategory: CollectionSourceExclusionConditionProductCategoryInput
+  collection: CollectionSourceExclusionConditionCollectionInput
+}
+
+input CollectionSourceExclusionConditionProductCategoryInput {
+  relation: CollectionSourceExclusionConditionProductCategoryRelation!
+  values: [CollectionSourceExclusionConditionProductCategoryValueInput!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceExclusionConditionProductCategoryRelation {
+  EQUALS
+}
+
+input CollectionSourceExclusionConditionProductCategoryValueInput {
+  categoryId: ID!
+  includeDescendants: Boolean = false
+}
+
+input CollectionSourceExclusionConditionProductTagInput {
+  relation: CollectionSourceExclusionConditionProductTagRelation!
+  values: [String!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceExclusionConditionProductTagRelation {
+  TAGGED_WITH
+}
+
+input CollectionSourceExclusionConditionProductTypeInput {
+  relation: CollectionSourceExclusionConditionProductTypeRelation!
+  values: [String!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceExclusionConditionProductTypeRelation {
+  EQUALS
+  CONTAINS
+}
+
+input CollectionSourceExclusionConditionProductVendorInput {
+  relation: CollectionSourceExclusionConditionProductVendorRelation!
+  values: [String!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceExclusionConditionProductVendorRelation {
+  EQUALS
+  CONTAINS
+}
+
+input CollectionSourceExclusionConditionUpdateCollectionInput {
+  values: [ID!]!
+}
+
+input CollectionSourceExclusionConditionUpdateInput {
+  productTag: CollectionSourceExclusionConditionUpdateProductTagInput
+  productType: CollectionSourceExclusionConditionUpdateProductTypeInput
+  productVendor: CollectionSourceExclusionConditionUpdateProductVendorInput
+  productCategory: CollectionSourceExclusionConditionUpdateProductCategoryInput
+  collection: CollectionSourceExclusionConditionUpdateCollectionInput
+}
+
+input CollectionSourceExclusionConditionUpdateProductCategoryInput {
+  relation: CollectionSourceExclusionConditionProductCategoryRelation
+  values: [CollectionSourceExclusionConditionProductCategoryValueInput!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceExclusionConditionUpdateProductTagInput {
+  relation: CollectionSourceExclusionConditionProductTagRelation
+  values: [String!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceExclusionConditionUpdateProductTypeInput {
+  relation: CollectionSourceExclusionConditionProductTypeRelation
+  values: [String!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceExclusionConditionUpdateProductVendorInput {
+  relation: CollectionSourceExclusionConditionProductVendorRelation
+  values: [String!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionInput {
+  productTag: CollectionSourceInclusionConditionProductTagInput
+  productTitle: CollectionSourceInclusionConditionProductTitleInput
+  productCategory: CollectionSourceInclusionConditionProductCategoryInput
+  productType: CollectionSourceInclusionConditionProductTypeInput
+  productVendor: CollectionSourceInclusionConditionProductVendorInput
+  productStatus: CollectionSourceInclusionConditionProductStatusInput
+  variantTitle: CollectionSourceInclusionConditionVariantTitleInput
+  variantPrice: CollectionSourceInclusionConditionVariantPriceInput
+  variantCompareAtPrice: CollectionSourceInclusionConditionVariantCompareAtPriceInput
+  variantInventory: CollectionSourceInclusionConditionVariantInventoryInput
+  variantWeight: CollectionSourceInclusionConditionVariantWeightInput
+  metafieldBoolean: CollectionSourceInclusionConditionMetafieldBooleanInput
+  metafieldInt: CollectionSourceInclusionConditionMetafieldIntInput
+  metafieldDecimal: CollectionSourceInclusionConditionMetafieldDecimalInput
+  metafieldString: CollectionSourceInclusionConditionMetafieldStringInput
+  metafieldStringList: CollectionSourceInclusionConditionMetafieldStringListInput
+  metafieldMetaobject: CollectionSourceInclusionConditionMetafieldMetaobjectInput
+  metafieldMetaobjectList: CollectionSourceInclusionConditionMetafieldMetaobjectListInput
+}
+
+input CollectionSourceInclusionConditionMetafieldBooleanInput {
+  definitionId: ID!
+  relation: CollectionSourceInclusionConditionMetafieldBooleanRelation!
+  value: Boolean!
+}
+
+enum CollectionSourceInclusionConditionMetafieldBooleanRelation {
+  EQUALS
+}
+
+input CollectionSourceInclusionConditionMetafieldDecimalInput {
+  definitionId: ID!
+  relation: CollectionSourceInclusionConditionMetafieldDecimalRelation!
+  value: Decimal!
+}
+
+enum CollectionSourceInclusionConditionMetafieldDecimalRelation {
+  EQUALS
+  GREATER_THAN
+  LESS_THAN
+}
+
+input CollectionSourceInclusionConditionMetafieldIntInput {
+  definitionId: ID!
+  relation: CollectionSourceInclusionConditionMetafieldIntRelation!
+  value: String!
+}
+
+enum CollectionSourceInclusionConditionMetafieldIntRelation {
+  EQUALS
+  GREATER_THAN
+  LESS_THAN
+}
+
+input CollectionSourceInclusionConditionMetafieldMetaobjectInput {
+  definitionId: ID!
+  relation: CollectionSourceInclusionConditionMetafieldMetaobjectRelation!
+  value: ID!
+}
+
+input CollectionSourceInclusionConditionMetafieldMetaobjectListInput {
+  definitionId: ID!
+  relation: CollectionSourceInclusionConditionMetafieldMetaobjectListRelation!
+  values: [ID!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceInclusionConditionMetafieldMetaobjectListRelation {
+  INCLUDES
+}
+
+enum CollectionSourceInclusionConditionMetafieldMetaobjectRelation {
+  EQUALS
+}
+
+input CollectionSourceInclusionConditionMetafieldStringInput {
+  definitionId: ID!
+  relation: CollectionSourceInclusionConditionMetafieldStringRelation!
+  values: [String!]!
+  matchType: CollectionConditionMatchType!
+}
+
+input CollectionSourceInclusionConditionMetafieldStringListInput {
+  definitionId: ID!
+  relation: CollectionSourceInclusionConditionMetafieldStringListRelation!
+  values: [String!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceInclusionConditionMetafieldStringListRelation {
+  INCLUDES
+}
+
+enum CollectionSourceInclusionConditionMetafieldStringRelation {
+  EQUALS
+}
+
+input CollectionSourceInclusionConditionProductCategoryInput {
+  relation: CollectionSourceInclusionConditionProductCategoryRelation!
+  values: [CollectionSourceInclusionConditionProductCategoryValueInput!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceInclusionConditionProductCategoryRelation {
+  EQUALS
+  NOT_EQUALS
+}
+
+input CollectionSourceInclusionConditionProductCategoryValueInput {
+  categoryId: ID!
+  includeDescendants: Boolean!
+}
+
+input CollectionSourceInclusionConditionProductStatusInput {
+  relation: CollectionSourceInclusionConditionProductStatusRelation!
+  values: [ProductStatus!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceInclusionConditionProductStatusRelation {
+  EQUALS
+  NOT_EQUALS
+}
+
+input CollectionSourceInclusionConditionProductTagInput {
+  relation: CollectionSourceInclusionConditionProductTagRelation!
+  values: [String!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceInclusionConditionProductTagRelation {
+  TAGGED_WITH
+  NOT_TAGGED_WITH
+}
+
+input CollectionSourceInclusionConditionProductTitleInput {
+  relation: CollectionSourceInclusionConditionProductTitleRelation!
+  values: [String!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceInclusionConditionProductTitleRelation {
+  EQUALS
+  NOT_EQUALS
+  CONTAINS
+  DOES_NOT_CONTAIN
+  STARTS_WITH
+  ENDS_WITH
+}
+
+input CollectionSourceInclusionConditionProductTypeInput {
+  relation: CollectionSourceInclusionConditionProductTypeRelation!
+  values: [String!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceInclusionConditionProductTypeRelation {
+  EQUALS
+  NOT_EQUALS
+  STARTS_WITH
+  ENDS_WITH
+  CONTAINS
+  DOES_NOT_CONTAIN
+}
+
+input CollectionSourceInclusionConditionProductVendorInput {
+  relation: CollectionSourceInclusionConditionProductVendorRelation!
+  values: [String!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceInclusionConditionProductVendorRelation {
+  EQUALS
+  NOT_EQUALS
+  STARTS_WITH
+  ENDS_WITH
+  CONTAINS
+  DOES_NOT_CONTAIN
+}
+
+input CollectionSourceInclusionConditionUpdateInput {
+  productTag: CollectionSourceInclusionConditionUpdateProductTagInput
+  productTitle: CollectionSourceInclusionConditionUpdateProductTitleInput
+  productCategory: CollectionSourceInclusionConditionUpdateProductCategoryInput
+  productType: CollectionSourceInclusionConditionUpdateProductTypeInput
+  productVendor: CollectionSourceInclusionConditionUpdateProductVendorInput
+  productStatus: CollectionSourceInclusionConditionUpdateProductStatusInput
+  variantTitle: CollectionSourceInclusionConditionUpdateVariantTitleInput
+  variantPrice: CollectionSourceInclusionConditionUpdateVariantPriceInput
+  variantCompareAtPrice: CollectionSourceInclusionConditionUpdateVariantCompareAtPriceInput
+  variantInventory: CollectionSourceInclusionConditionUpdateVariantInventoryInput
+  variantWeight: CollectionSourceInclusionConditionUpdateVariantWeightInput
+  metafieldBoolean: CollectionSourceInclusionConditionUpdateMetafieldBooleanInput
+  metafieldInt: CollectionSourceInclusionConditionUpdateMetafieldIntInput
+  metafieldDecimal: CollectionSourceInclusionConditionUpdateMetafieldDecimalInput
+  metafieldString: CollectionSourceInclusionConditionUpdateMetafieldStringInput
+  metafieldStringList: CollectionSourceInclusionConditionUpdateMetafieldStringListInput
+  metafieldMetaobject: CollectionSourceInclusionConditionUpdateMetafieldMetaobjectInput
+  metafieldMetaobjectList: CollectionSourceInclusionConditionUpdateMetafieldMetaobjectListInput
+}
+
+input CollectionSourceInclusionConditionUpdateMetafieldBooleanInput {
+  definitionId: ID
+  relation: CollectionSourceInclusionConditionMetafieldBooleanRelation
+  value: Boolean
+}
+
+input CollectionSourceInclusionConditionUpdateMetafieldDecimalInput {
+  definitionId: ID
+  relation: CollectionSourceInclusionConditionMetafieldDecimalRelation
+  value: Decimal
+}
+
+input CollectionSourceInclusionConditionUpdateMetafieldIntInput {
+  definitionId: ID
+  relation: CollectionSourceInclusionConditionMetafieldIntRelation
+  value: String
+}
+
+input CollectionSourceInclusionConditionUpdateMetafieldMetaobjectInput {
+  definitionId: ID
+  relation: CollectionSourceInclusionConditionMetafieldMetaobjectRelation
+  value: ID
+}
+
+input CollectionSourceInclusionConditionUpdateMetafieldMetaobjectListInput {
+  definitionId: ID
+  relation: CollectionSourceInclusionConditionMetafieldMetaobjectListRelation
+  values: [ID!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionUpdateMetafieldStringInput {
+  definitionId: ID
+  relation: CollectionSourceInclusionConditionMetafieldStringRelation
+  values: [String!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionUpdateMetafieldStringListInput {
+  definitionId: ID
+  relation: CollectionSourceInclusionConditionMetafieldStringListRelation
+  values: [String!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionUpdateProductCategoryInput {
+  relation: CollectionSourceInclusionConditionProductCategoryRelation
+  values: [CollectionSourceInclusionConditionProductCategoryValueInput!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionUpdateProductStatusInput {
+  relation: CollectionSourceInclusionConditionProductStatusRelation
+  values: [ProductStatus!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionUpdateProductTagInput {
+  relation: CollectionSourceInclusionConditionProductTagRelation
+  values: [String!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionUpdateProductTitleInput {
+  relation: CollectionSourceInclusionConditionProductTitleRelation
+  values: [String!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionUpdateProductTypeInput {
+  relation: CollectionSourceInclusionConditionProductTypeRelation
+  values: [String!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionUpdateProductVendorInput {
+  relation: CollectionSourceInclusionConditionProductVendorRelation
+  values: [String!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionUpdateVariantCompareAtPriceInput {
+  relation: CollectionSourceInclusionConditionVariantCompareAtPriceRelation
+  value: MoneyInput
+}
+
+input CollectionSourceInclusionConditionUpdateVariantInventoryInput {
+  relation: CollectionSourceInclusionConditionVariantInventoryRelation
+  value: Int
+}
+
+input CollectionSourceInclusionConditionUpdateVariantPriceInput {
+  relation: CollectionSourceInclusionConditionVariantPriceRelation
+  value: MoneyInput
+}
+
+input CollectionSourceInclusionConditionUpdateVariantTitleInput {
+  relation: CollectionSourceInclusionConditionVariantTitleRelation
+  values: [String!]
+  matchType: CollectionConditionMatchType
+}
+
+input CollectionSourceInclusionConditionUpdateVariantWeightInput {
+  relation: CollectionSourceInclusionConditionVariantWeightRelation
+  value: WeightInput
+}
+
+input CollectionSourceInclusionConditionVariantCompareAtPriceInput {
+  relation: CollectionSourceInclusionConditionVariantCompareAtPriceRelation!
+  value: MoneyInput
+}
+
+enum CollectionSourceInclusionConditionVariantCompareAtPriceRelation {
+  EQUALS
+  NOT_EQUALS
+  GREATER_THAN
+  LESS_THAN
+  IS_SET
+  IS_NOT_SET
+}
+
+input CollectionSourceInclusionConditionVariantInventoryInput {
+  relation: CollectionSourceInclusionConditionVariantInventoryRelation!
+  value: Int!
+}
+
+enum CollectionSourceInclusionConditionVariantInventoryRelation {
+  EQUALS
+  GREATER_THAN
+  LESS_THAN
+}
+
+input CollectionSourceInclusionConditionVariantPriceInput {
+  relation: CollectionSourceInclusionConditionVariantPriceRelation!
+  value: MoneyInput!
+}
+
+enum CollectionSourceInclusionConditionVariantPriceRelation {
+  EQUALS
+  NOT_EQUALS
+  GREATER_THAN
+  LESS_THAN
+}
+
+input CollectionSourceInclusionConditionVariantTitleInput {
+  relation: CollectionSourceInclusionConditionVariantTitleRelation!
+  values: [String!]!
+  matchType: CollectionConditionMatchType!
+}
+
+enum CollectionSourceInclusionConditionVariantTitleRelation {
+  EQUALS
+  NOT_EQUALS
+  STARTS_WITH
+  ENDS_WITH
+  CONTAINS
+  DOES_NOT_CONTAIN
+}
+
+input CollectionSourceInclusionConditionVariantWeightInput {
+  relation: CollectionSourceInclusionConditionVariantWeightRelation!
+  value: WeightInput!
+}
+
+enum CollectionSourceInclusionConditionVariantWeightRelation {
+  EQUALS
+  NOT_EQUALS
+  GREATER_THAN
+  LESS_THAN
+}
+
+enum CollectionSourceTargetType {
+  PRODUCTS
+  VARIANTS
+}
+
+input CollectionUpdateConditionsSourceInput {
+  id: ID!
+  title: String
+  description: String
+  inclusion: CollectionUpdateSourceInclusionInput
+  exclusion: CollectionUpdateSourceExclusionInput
+}
+
+input CollectionUpdateInput {
+  descriptionHtml: String
+  handle: String
+  id: ID
+  image: ImageInput
+  templateSuffix: String
+  sortOrder: CollectionSortOrder
+  title: String
+  metafields: [MetafieldInput!]
+  seo: SEOInput
+  redirectNewHandle: Boolean = false
+  sourcesToDelete: [ID!]
+  sourcesToCreate: [CollectionCreateSourceTargetInput!]
+  sourcesToUpdate: [CollectionUpdateSourceTargetInput!]
+}
+
+type CollectionUpdatePayload {
+  collection: Collection
+  job: Job
+  userErrors: [UserError!]!
+}
+
+input CollectionUpdateSourceExclusionConditionInput {
+  id: ID!
+  condition: CollectionSourceExclusionConditionUpdateInput!
+}
+
+input CollectionUpdateSourceExclusionInput {
+  matchType: CollectionConditionMatchType
+  conditionsToCreate: [CollectionSourceExclusionConditionInput!]
+  conditionsToDelete: [ID!]
+  conditionsToUpdate: [CollectionUpdateSourceExclusionConditionInput!]
+  selectionsToAdd: [CollectionExclusionProductSelectionInput!]
+  selectionsToRemove: [CollectionExclusionProductSelectionInput!]
+}
+
+input CollectionUpdateSourceInclusionConditionInput {
+  id: ID!
+  condition: CollectionSourceInclusionConditionUpdateInput!
+}
+
+input CollectionUpdateSourceInclusionInput {
+  matchType: CollectionConditionMatchType
+  conditionsToCreate: [CollectionSourceInclusionConditionInput!]
+  conditionsToDelete: [ID!]
+  conditionsToUpdate: [CollectionUpdateSourceInclusionConditionInput!]
+  selectionsToAdd: [CollectionInclusionProductSelectionInput!]
+  selectionsToRemove: [CollectionInclusionProductSelectionInput!]
+}
+
+input CollectionUpdateSourceTargetInput {
+  condition: CollectionUpdateConditionsSourceInput
+  subCollections: CollectionUpdateSubCollectionsSourceInput
+}
+
+input CollectionUpdateSubCollectionsSourceInput {
+  id: ID!
+  collectionIds: [ID!]
+  title: String
+  description: String
+}
+
+enum CombinedListingsRole {
+  PARENT
+  CHILD
+}
+
+type Count {
+  count: Int!
+  precision: CountPrecision!
+}
+
+enum CountPrecision {
+  EXACT
+  AT_LEAST
+}
+
+enum CountryCode {
+  AF
+  AX
+  AL
+  DZ
+  AD
+  AO
+  AI
+  AG
+  AR
+  AM
+  AW
+  AC
+  AU
+  AT
+  AZ
+  BS
+  BH
+  BD
+  BB
+  BY
+  BE
+  BZ
+  BJ
+  BM
+  BT
+  BO
+  BA
+  BW
+  BV
+  BR
+  IO
+  BN
+  BG
+  BF
+  BI
+  KH
+  CA
+  CV
+  BQ
+  KY
+  CF
+  TD
+  CL
+  CN
+  CX
+  CC
+  CO
+  KM
+  CG
+  CD
+  CK
+  CR
+  HR
+  CU
+  CW
+  CY
+  CZ
+  CI
+  DK
+  DJ
+  DM
+  DO
+  EC
+  EG
+  SV
+  GQ
+  ER
+  EE
+  SZ
+  ET
+  FK
+  FO
+  FJ
+  FI
+  FR
+  GF
+  PF
+  TF
+  GA
+  GM
+  GE
+  DE
+  GH
+  GI
+  GR
+  GL
+  GD
+  GP
+  GT
+  GG
+  GN
+  GW
+  GY
+  HT
+  HM
+  VA
+  HN
+  HK
+  HU
+  IS
+  IN
+  ID
+  IR
+  IQ
+  IE
+  IM
+  IL
+  IT
+  JM
+  JP
+  JE
+  JO
+  KZ
+  KE
+  KI
+  KP
+  XK
+  KW
+  KG
+  LA
+  LV
+  LB
+  LS
+  LR
+  LY
+  LI
+  LT
+  LU
+  MO
+  MG
+  MW
+  MY
+  MV
+  ML
+  MT
+  MQ
+  MR
+  MU
+  YT
+  MX
+  MD
+  MC
+  MN
+  ME
+  MS
+  MA
+  MZ
+  MM
+  NA
+  NR
+  NP
+  NL
+  AN
+  NC
+  NZ
+  NI
+  NE
+  NG
+  NU
+  NF
+  MK
+  NO
+  OM
+  PK
+  PS
+  PA
+  PG
+  PY
+  PE
+  PH
+  PN
+  PL
+  PT
+  QA
+  CM
+  RE
+  RO
+  RU
+  RW
+  BL
+  SH
+  KN
+  LC
+  MF
+  PM
+  WS
+  SM
+  ST
+  SA
+  SN
+  RS
+  SC
+  SL
+  SG
+  SX
+  SK
+  SI
+  SB
+  SO
+  ZA
+  GS
+  KR
+  SS
+  ES
+  LK
+  VC
+  SD
+  SR
+  SJ
+  SE
+  CH
+  SY
+  TW
+  TJ
+  TZ
+  TH
+  TL
+  TG
+  TK
+  TO
+  TT
+  TA
+  TN
+  TR
+  TM
+  TC
+  TV
+  UG
+  UA
+  AE
+  GB
+  US
+  UM
+  UY
+  UZ
+  VU
+  VE
+  VN
+  VG
+  WF
+  EH
+  YE
+  ZM
+  ZW
+  ZZ
+}
+
+input CountryHarmonizedSystemCodeInput {
+  harmonizedSystemCode: String!
+  countryCode: CountryCode
+}
+
+input CreateMediaInput {
+  originalSource: String!
+  alt: String
+  mediaContentType: MediaContentType!
+}
+
+enum CropRegion {
+  CENTER
+  TOP
+  BOTTOM
+  LEFT
+  RIGHT
+}
+
+enum CurrencyCode {
+  USD
+  EUR
+  GBP
+  CAD
+  AFN
+  ALL
+  DZD
+  AOA
+  ARS
+  AMD
+  AWG
+  AUD
+  BBD
+  AZN
+  BDT
+  BSD
+  BHD
+  BIF
+  BYN
+  BZD
+  BMD
+  BTN
+  BAM
+  BRL
+  BOB
+  BWP
+  BND
+  BGN
+  MMK
+  KHR
+  CVE
+  XCG
+  KYD
+  XAF
+  CLP
+  CNY
+  COP
+  KMF
+  CDF
+  CRC
+  HRK
+  CZK
+  DKK
+  DJF
+  DOP
+  XCD
+  EGP
+  ERN
+  ETB
+  FKP
+  XPF
+  FJD
+  GIP
+  GMD
+  GHS
+  GTQ
+  GYD
+  GEL
+  GNF
+  HTG
+  HNL
+  HKD
+  HUF
+  ISK
+  INR
+  IDR
+  ILS
+  IRR
+  IQD
+  JMD
+  JPY
+  JEP
+  JOD
+  KZT
+  KES
+  KID
+  KWD
+  KGS
+  LAK
+  LVL
+  LBP
+  LSL
+  LRD
+  LYD
+  LTL
+  MGA
+  MKD
+  MOP
+  MWK
+  MVR
+  MRU
+  MXN
+  MYR
+  MUR
+  MDL
+  MAD
+  MNT
+  MZN
+  NAD
+  NPR
+  ANG @deprecated
+  NZD
+  NIO
+  NGN
+  NOK
+  OMR
+  PAB
+  PKR
+  PGK
+  PYG
+  PEN
+  PHP
+  PLN
+  QAR
+  RON
+  RUB
+  RWF
+  WST
+  SHP
+  SAR
+  RSD
+  SCR
+  SLL
+  SGD
+  SDG
+  SOS
+  SYP
+  ZAR
+  KRW
+  SSP
+  SBD
+  LKR
+  SRD
+  SZL
+  SEK
+  CHF
+  TWD
+  THB
+  TJS
+  TZS
+  TOP
+  TTD
+  TND
+  TRY
+  TMT
+  UGX
+  UAH
+  AED
+  UYU
+  UZS
+  VUV
+  VES
+  VND
+  XOF
+  YER
+  ZMW
+  USDC
+  BYR @deprecated
+  STD @deprecated
+  STN
+  VED
+  VEF @deprecated
+  XXX
+}
+
+type CurrencyFormats {
+  moneyFormat: FormattedString!
+  moneyInEmailsFormat: String!
+  moneyWithCurrencyFormat: FormattedString!
+  moneyWithCurrencyInEmailsFormat: String!
+}
+
+type Customer implements Node {
+  addresses(first: Int): [MailingAddress!]! @deprecated
+  addressesV2(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MailingAddressConnection!
+  amountSpent: MoneyV2!
+  createdAt: DateTime!
+  defaultAddress: MailingAddress
+  defaultEmailAddress: CustomerEmailAddress
+  defaultPhoneNumber: CustomerPhoneNumber
+  displayName: String!
+  email: String @deprecated
+  emailMarketingConsent: CustomerEmailMarketingConsentState @deprecated
+  firstName: String
+  id: ID!
+  lastName: String
+  legacyResourceId: UnsignedInt64!
+  note: String
+  numberOfOrders: UnsignedInt64!
+  orders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: OrderSortKeys = ID, query: String): OrderConnection!
+  paymentMethods(showRevoked: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): CustomerPaymentMethodConnection!
+  phone: String @deprecated
+  state: CustomerState!
+  subscriptionContracts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionContractConnection!
+  tags: [String!]!
+  taxExempt: Boolean!
+  updatedAt: DateTime!
+  verifiedEmail: Boolean!
+}
+
+type CustomerConnection {
+  edges: [CustomerEdge!]!
+  nodes: [Customer!]!
+  pageInfo: PageInfo!
+}
+
+type CustomerCreatePayload {
+  customer: Customer
+  userErrors: [UserError!]!
+}
+
+type CustomerCreditCard {
+  brand: String!
+  expiresSoon: Boolean!
+  expiryMonth: Int!
+  expiryYear: Int!
+  firstDigits: String
+  isRevocable: Boolean!
+  lastDigits: String!
+  maskedNumber: String!
+  name: String!
+  source: String
+  virtualLastDigits: String
+}
+
+type CustomerEdge {
+  cursor: String!
+  node: Customer!
+}
+
+type CustomerEmailAddress {
+  emailAddress: String!
+  marketingState: CustomerEmailAddressMarketingState!
+  marketingUpdatedAt: DateTime
+  validFormat: Boolean!
+}
+
+enum CustomerEmailAddressMarketingState {
+  INVALID
+  NOT_SUBSCRIBED
+  PENDING
+  SUBSCRIBED
+  UNSUBSCRIBED
+}
+
+input CustomerEmailMarketingConsentInput {
+  marketingOptInLevel: CustomerMarketingOptInLevel
+  marketingState: CustomerEmailMarketingState!
+  consentUpdatedAt: DateTime
+  sourceLocationId: ID
+}
+
+type CustomerEmailMarketingConsentState {
+  consentUpdatedAt: DateTime
+  marketingState: CustomerEmailMarketingState!
+}
+
+enum CustomerEmailMarketingState {
+  NOT_SUBSCRIBED
+  PENDING
+  SUBSCRIBED
+  UNSUBSCRIBED
+  REDACTED
+  INVALID
+}
+
+input CustomerInput {
+  email: String
+  firstName: String
+  id: ID
+  lastName: String
+  locale: String
+  metafields: [MetafieldInput!]
+  note: String
+  phone: String
+  tags: [String!]
+  emailMarketingConsent: CustomerEmailMarketingConsentInput
+  smsMarketingConsent: CustomerSmsMarketingConsentInput
+  whatsAppMarketingConsent: CustomerMarketingConsentInput
+  taxExempt: Boolean
+  taxExemptions: [TaxExemption!]
+  multipassIdentifier: String
+}
+
+input CustomerMarketingConsentInput {
+  state: CustomerMarketingConsentState!
+  optInLevel: CustomerMarketingOptInLevel
+  updatedAt: DateTime
+  sourceLocationId: ID
+}
+
+enum CustomerMarketingConsentState {
+  NEVER_SUBSCRIBED
+  PENDING
+  SUBSCRIBED
+  UNSUBSCRIBED
+  REDACTED
+}
+
+enum CustomerMarketingOptInLevel {
+  SINGLE_OPT_IN
+  CONFIRMED_OPT_IN
+  UNKNOWN
+}
+
+union CustomerPaymentInstrument = CustomerCreditCard
+
+type CustomerPaymentMethod implements Node {
+  createdAt: DateTime!
+  customer: Customer
+  id: ID!
+  instrument: CustomerPaymentInstrument
+  revokedAt: DateTime
+  revokedReason: CustomerPaymentMethodRevocationReason
+  subscriptionContracts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionContractConnection!
+}
+
+type CustomerPaymentMethodConnection {
+  edges: [CustomerPaymentMethodEdge!]!
+  nodes: [CustomerPaymentMethod!]!
+  pageInfo: PageInfo!
+}
+
+type CustomerPaymentMethodEdge {
+  cursor: String!
+  node: CustomerPaymentMethod!
+}
+
+enum CustomerPaymentMethodRevocationReason {
+  AUTHORIZE_NET_GATEWAY_NOT_ENABLED
+  AUTHORIZE_NET_RETURNED_NO_PAYMENT_METHOD
+  FAILED_TO_UPDATE_CREDIT_CARD
+  STRIPE_API_AUTHENTICATION_ERROR
+  STRIPE_API_INVALID_REQUEST_ERROR
+  STRIPE_GATEWAY_NOT_ENABLED
+  STRIPE_RETURNED_NO_PAYMENT_METHOD
+  STRIPE_PAYMENT_METHOD_NOT_CARD
+  BRAINTREE_API_AUTHENTICATION_ERROR
+  BRAINTREE_GATEWAY_NOT_ENABLED
+  BRAINTREE_RETURNED_NO_PAYMENT_METHOD
+  BRAINTREE_PAYMENT_METHOD_NOT_CARD
+  PAYMENT_METHOD_VERIFICATION_FAILED
+  THREE_D_SECURE_FLOW_IN_VERIFICATION_NOT_IMPLEMENTED
+  MANUALLY_REVOKED
+  FAILED_TO_RETRIEVE_BILLING_ADDRESS
+  MERGED
+  CUSTOMER_REDACTED
+  TOO_MANY_CONSECUTIVE_FAILURES
+  CVV_ATTEMPTS_LIMIT_EXCEEDED
+}
+
+type CustomerPhoneNumber {
+  phoneNumber: String!
+}
+
+input CustomerSmsMarketingConsentInput {
+  marketingOptInLevel: CustomerMarketingOptInLevel
+  marketingState: CustomerSmsMarketingState!
+  consentUpdatedAt: DateTime
+  sourceLocationId: ID
+}
+
+enum CustomerSmsMarketingState {
+  NOT_SUBSCRIBED
+  PENDING
+  SUBSCRIBED
+  UNSUBSCRIBED
+  REDACTED
+}
+
+enum CustomerSortKeys {
+  CREATED_AT
+  ID
+  LOCATION
+  NAME
+  RELEVANCE
+  UPDATED_AT
+}
+
+enum CustomerState {
+  DECLINED
+  DISABLED
+  ENABLED
+  INVITED
+}
+
+type CustomerUpdatePayload {
+  customer: Customer
+  userErrors: [UserError!]!
+}
+
+scalar DateTime
+
+scalar Decimal
+
+type DiscountAmount {
+  amount: MoneyV2!
+  appliesOnEachItem: Boolean!
+}
+
+input DiscountAmountInput {
+  amount: Decimal
+  appliesOnEachItem: Boolean
+}
+
+enum DiscountBuyerSelection {
+  ALL
+}
+
+union DiscountCode = DiscountCodeBasic
+
+type DiscountCodeBasic {
+  appliesOncePerCustomer: Boolean!
+  asyncUsageCount: Int!
+  codes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountCodeSortKeys = ID, query: String, savedSearchId: ID): DiscountRedeemCodeConnection!
+  codesCount: Count
+  combinesWith: DiscountCombinesWith!
+  customerGets: DiscountCustomerGets!
+  endsAt: DateTime
+  recurringCycleLimit: Int
+  startsAt: DateTime!
+  status: DiscountStatus!
+  title: String!
+  usageLimit: Int
+}
+
+type DiscountCodeBasicCreatePayload {
+  codeDiscountNode: DiscountCodeNode
+  userErrors: [DiscountUserError!]!
+}
+
+input DiscountCodeBasicInput {
+  combinesWith: DiscountCombinesWithInput
+  title: String
+  startsAt: DateTime
+  endsAt: DateTime
+  appliesOncePerCustomer: Boolean
+  code: String
+  usageLimit: Int
+  context: DiscountContextInput
+  tags: [String!]
+  minimumRequirement: DiscountMinimumRequirementInput
+  customerGets: DiscountCustomerGetsInput
+  recurringCycleLimit: Int
+}
+
+type DiscountCodeNode implements Node {
+  codeDiscount: DiscountCode!
+  id: ID!
+}
+
+type DiscountCodeRedeemCodeBulkDeletePayload {
+  job: Job
+  userErrors: [DiscountUserError!]!
+}
+
+enum DiscountCodeSortKeys {
+  CODE
+  CREATED_AT
+  ID
+  RELEVANCE
+}
+
+input DiscountCollectionsInput {
+  add: [ID!]
+  remove: [ID!]
+}
+
+type DiscountCombinesWith {
+  orderDiscounts: Boolean!
+  productDiscounts: Boolean!
+  shippingDiscounts: Boolean!
+}
+
+input DiscountCombinesWithInput {
+  productDiscounts: Boolean = false
+  orderDiscounts: Boolean = false
+  shippingDiscounts: Boolean = false
+  productDiscountsWithTagsOnSameCartLine: ProductDiscountsWithTagsOnSameCartLineInput
+}
+
+input DiscountContextInput {
+  all: DiscountBuyerSelection
+  customers: DiscountCustomersInput
+  customerSegments: DiscountCustomerSegmentsInput
+  markets: DiscountMarketsInput
+}
+
+type DiscountCustomerGets {
+  value: DiscountCustomerGetsValue!
+}
+
+input DiscountCustomerGetsInput {
+  value: DiscountCustomerGetsValueInput
+  items: DiscountItemsInput
+  appliesOnOneTimePurchase: Boolean
+  appliesOnSubscription: Boolean
+}
+
+union DiscountCustomerGetsValue = DiscountAmount | DiscountPercentage
+
+input DiscountCustomerGetsValueInput {
+  discountOnQuantity: DiscountOnQuantityInput
+  percentage: Float
+  discountAmount: DiscountAmountInput
+}
+
+input DiscountCustomerSegmentsInput {
+  add: [ID!]
+  remove: [ID!]
+}
+
+input DiscountCustomersInput {
+  add: [ID!]
+  remove: [ID!]
+}
+
+input DiscountEffectInput {
+  percentage: Float
+  amount: Decimal
+}
+
+enum DiscountErrorCode {
+  BLANK
+  PRESENT
+  EQUAL_TO
+  GREATER_THAN
+  GREATER_THAN_OR_EQUAL_TO
+  INVALID
+  LESS_THAN_OR_EQUAL_TO
+  LESS_THAN
+  TAKEN
+  TOO_LONG
+  TOO_SHORT
+  INTERNAL_ERROR
+  TOO_MANY_ARGUMENTS
+  MISSING_ARGUMENT
+  ACTIVE_PERIOD_OVERLAP
+  END_DATE_BEFORE_START_DATE
+  EXCEEDED_MAX
+  MINIMUM_SUBTOTAL_AND_QUANTITY_RANGE_BOTH_PRESENT
+  VALUE_OUTSIDE_RANGE
+  CONFLICT
+  IMPLICIT_DUPLICATE
+  DUPLICATE
+  INCLUSION
+  INVALID_COMBINES_WITH_FOR_DISCOUNT_CLASS
+  INVALID_DISCOUNT_CLASS_FOR_PRICE_RULE
+  DISCOUNT_NOT_COMPATIBLE_WITH_CONDITION_TYPES
+  MAX_APP_DISCOUNTS
+  APPLIES_ON_NOTHING
+  RECURRING_CYCLE_LIMIT_NOT_A_VALID_INTEGER
+  MULTIPLE_RECURRING_CYCLE_LIMIT_FOR_NON_SUBSCRIPTION_ITEMS
+  MISSING_FUNCTION_IDENTIFIER
+  MULTIPLE_FUNCTION_IDENTIFIERS
+  INVALID_TAG_LENGTH
+  TOO_MANY_TAGS
+  TOO_MANY_PRODUCT_DISCOUNTS_WITH_TAGS_ON_SAME_CART_LINE
+  INVALID_PRODUCT_DISCOUNTS_WITH_TAGS_ON_SAME_CART_LINE_FOR_DISCOUNT_CLASS
+  INVALID_PRODUCT_DISCOUNTS_WITH_TAGS_ON_SAME_CART_LINE_WITHOUT_PRODUCT_DISCOUNTS
+  INVALID_PRODUCT_DISCOUNTS_FALSE_WITH_EXISTING_TAGS_ON_SAME_CART_LINE
+  PRODUCT_DISCOUNTS_WITH_TAGS_ON_SAME_CART_LINE_NOT_ENTITLED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input DiscountItemsInput {
+  products: DiscountProductsInput
+  collections: DiscountCollectionsInput
+  all: Boolean
+}
+
+input DiscountMarketsInput {
+  add: [ID!]
+  remove: [ID!]
+}
+
+input DiscountMinimumQuantityInput {
+  greaterThanOrEqualToQuantity: UnsignedInt64
+}
+
+input DiscountMinimumRequirementInput {
+  quantity: DiscountMinimumQuantityInput
+  subtotal: DiscountMinimumSubtotalInput
+}
+
+input DiscountMinimumSubtotalInput {
+  greaterThanOrEqualToSubtotal: Decimal
+}
+
+input DiscountOnQuantityInput {
+  quantity: UnsignedInt64
+  effect: DiscountEffectInput
+}
+
+type DiscountPercentage {
+  percentage: Float!
+}
+
+input DiscountProductsInput {
+  productsToAdd: [ID!]
+  productsToRemove: [ID!]
+  productVariantsToAdd: [ID!]
+  productVariantsToRemove: [ID!]
+}
+
+type DiscountRedeemCode {
+  asyncUsageCount: Int!
+  code: String!
+  id: ID!
+}
+
+type DiscountRedeemCodeBulkAddPayload {
+  bulkCreation: DiscountRedeemCodeBulkCreation
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountRedeemCodeBulkCreation implements Node {
+  codes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): DiscountRedeemCodeBulkCreationCodeConnection!
+  codesCount: Int!
+  createdAt: DateTime!
+  discountCode: DiscountCodeNode
+  done: Boolean!
+  failedCount: Int!
+  id: ID!
+  importedCount: Int!
+}
+
+type DiscountRedeemCodeBulkCreationCode {
+  code: String!
+  discountRedeemCode: DiscountRedeemCode
+  errors: [DiscountUserError!]!
+}
+
+type DiscountRedeemCodeBulkCreationCodeConnection {
+  edges: [DiscountRedeemCodeBulkCreationCodeEdge!]!
+  nodes: [DiscountRedeemCodeBulkCreationCode!]!
+  pageInfo: PageInfo!
+}
+
+type DiscountRedeemCodeBulkCreationCodeEdge {
+  cursor: String!
+  node: DiscountRedeemCodeBulkCreationCode!
+}
+
+type DiscountRedeemCodeConnection {
+  edges: [DiscountRedeemCodeEdge!]!
+  nodes: [DiscountRedeemCode!]!
+  pageInfo: PageInfo!
+}
+
+type DiscountRedeemCodeEdge {
+  cursor: String!
+  node: DiscountRedeemCode!
+}
+
+input DiscountRedeemCodeInput {
+  code: String!
+}
+
+enum DiscountStatus {
+  ACTIVE
+  EXPIRED
+  SCHEDULED
+}
+
+enum DiscountTargetType {
+  LINE_ITEM
+  SHIPPING_LINE
+}
+
+enum DiscountType {
+  MANUAL
+  CODE_DISCOUNT
+  AUTOMATIC_DISCOUNT
+}
+
+type DiscountUserError {
+  code: DiscountErrorCode
+  extraInfo: String
+  field: [String!]
+  message: String!
+}
+
+type Domain implements Node {
+  createdAt: DateTime!
+  host: String!
+  id: ID!
+  sslEnabled: Boolean!
+  url: URL!
+}
+
+type ExternalVideo implements Media & Node {
+  alt: String
+  createdAt: DateTime!
+  embedUrl: URL!
+  host: MediaHost!
+  id: ID!
+  mediaContentType: MediaContentType!
+  mediaErrors: [MediaError!]!
+  mediaWarnings: [MediaWarning!]!
+  originUrl: URL!
+  preview: MediaPreviewImage
+  status: MediaStatus!
+  updatedAt: DateTime!
+}
+
+scalar FormattedString
+
+type Fulfillment implements Node {
+  createdAt: DateTime!
+  displayStatus: FulfillmentDisplayStatus
+  fulfillmentLineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): FulfillmentLineItemConnection!
+  id: ID!
+  legacyResourceId: UnsignedInt64!
+  location: Location
+  name: String!
+  order: Order!
+  status: FulfillmentStatus!
+  totalQuantity: Int!
+  trackingInfo(first: Int): [FulfillmentTrackingInfo!]!
+  updatedAt: DateTime!
+}
+
+type FulfillmentCreatePayload {
+  fulfillment: Fulfillment
+  userErrors: [UserError!]!
+}
+
+enum FulfillmentDisplayStatus {
+  ATTEMPTED_DELIVERY
+  CANCELED
+  CONFIRMED
+  DELAYED
+  DELIVERED
+  FAILURE
+  FULFILLED
+  CARRIER_PICKED_UP
+  IN_TRANSIT
+  LABEL_PRINTED
+  LABEL_PURCHASED
+  LABEL_VOIDED
+  MARKED_AS_FULFILLED
+  NOT_DELIVERED
+  OUT_FOR_DELIVERY
+  READY_FOR_PICKUP
+  PICKED_UP
+  SUBMITTED
+}
+
+type FulfillmentHold implements Node {
+  displayReason: String!
+  handle: String
+  id: ID!
+  reason: FulfillmentHoldReason!
+  reasonNotes: String
+}
+
+enum FulfillmentHoldReason {
+  AWAITING_PAYMENT
+  HIGH_RISK_OF_FRAUD
+  INCORRECT_ADDRESS
+  INVENTORY_OUT_OF_STOCK
+  UNKNOWN_DELIVERY_DATE
+  ONLINE_STORE_POST_PURCHASE_CROSS_SELL
+  AWAITING_RETURN_ITEMS
+  OTHER
+}
+
+input FulfillmentInput {
+  trackingInfo: FulfillmentTrackingInput
+  notifyCustomer: Boolean = false
+  lineItemsByFulfillmentOrder: [FulfillmentOrderLineItemsInput!]!
+  originAddress: FulfillmentOriginAddressInput
+}
+
+type FulfillmentLineItem implements Node {
+  createdAt: DateTime!
+  discountedTotalSet: MoneyBag!
+  id: ID!
+  lineItem: LineItem!
+  originalTotalSet: MoneyBag!
+  quantity: Int
+}
+
+type FulfillmentLineItemConnection {
+  edges: [FulfillmentLineItemEdge!]!
+  nodes: [FulfillmentLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type FulfillmentLineItemEdge {
+  cursor: String!
+  node: FulfillmentLineItem!
+}
+
+type FulfillmentOrder implements Node {
+  assignedLocation: FulfillmentOrderAssignedLocation!
+  createdAt: DateTime!
+  fulfillmentHolds: [FulfillmentHold!]!
+  id: ID!
+  lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): FulfillmentOrderLineItemConnection!
+  order: Order!
+  requestStatus: FulfillmentOrderRequestStatus!
+  status: FulfillmentOrderStatus!
+  updatedAt: DateTime!
+}
+
+type FulfillmentOrderAcceptFulfillmentRequestPayload {
+  fulfillmentOrder: FulfillmentOrder
+  userErrors: [UserError!]!
+}
+
+type FulfillmentOrderAssignedLocation {
+  address1: String
+  address2: String
+  city: String
+  countryCode: CountryCode!
+  location: Location
+  name: String!
+  phone: String
+  province: String
+  zip: String
+}
+
+type FulfillmentOrderConnection {
+  edges: [FulfillmentOrderEdge!]!
+  nodes: [FulfillmentOrder!]!
+  pageInfo: PageInfo!
+}
+
+type FulfillmentOrderEdge {
+  cursor: String!
+  node: FulfillmentOrder!
+}
+
+input FulfillmentOrderHoldInput {
+  reason: FulfillmentHoldReason!
+  reasonNotes: String
+  notifyMerchant: Boolean = false
+  externalId: String
+  handle: String = ""
+  fulfillmentOrderLineItems: [FulfillmentOrderLineItemInput!] = []
+}
+
+type FulfillmentOrderHoldPayload {
+  fulfillmentHold: FulfillmentHold
+  fulfillmentOrder: FulfillmentOrder
+  remainingFulfillmentOrder: FulfillmentOrder
+  userErrors: [FulfillmentOrderHoldUserError!]!
+}
+
+type FulfillmentOrderHoldUserError {
+  code: FulfillmentOrderHoldUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum FulfillmentOrderHoldUserErrorCode {
+  FULFILLMENT_ORDER_NOT_FOUND
+  TAKEN
+  GREATER_THAN_ZERO
+  FULFILLMENT_ORDER_HOLD_LIMIT_REACHED
+  DUPLICATE_FULFILLMENT_HOLD_HANDLE
+  INVALID_LINE_ITEM_QUANTITY
+  FULFILLMENT_ORDER_NOT_SPLITTABLE
+  DUPLICATED_FULFILLMENT_ORDER_LINE_ITEMS
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type FulfillmentOrderLineItem implements Node {
+  id: ID!
+  lineItem: LineItem!
+  productTitle: String!
+  remainingQuantity: Int!
+  sku: String
+  totalQuantity: Int!
+  variant: ProductVariant
+  variantTitle: String
+}
+
+type FulfillmentOrderLineItemConnection {
+  edges: [FulfillmentOrderLineItemEdge!]!
+  nodes: [FulfillmentOrderLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type FulfillmentOrderLineItemEdge {
+  cursor: String!
+  node: FulfillmentOrderLineItem!
+}
+
+input FulfillmentOrderLineItemInput {
+  id: ID!
+  quantity: Int!
+}
+
+input FulfillmentOrderLineItemsInput {
+  fulfillmentOrderId: ID!
+  fulfillmentOrderLineItems: [FulfillmentOrderLineItemInput!]
+}
+
+type FulfillmentOrderRejectFulfillmentRequestPayload {
+  fulfillmentOrder: FulfillmentOrder
+  userErrors: [UserError!]!
+}
+
+enum FulfillmentOrderRejectionReason {
+  INCORRECT_ADDRESS
+  INVENTORY_OUT_OF_STOCK
+  INELIGIBLE_PRODUCT
+  UNDELIVERABLE_DESTINATION
+  INTERNATIONAL_SHIPPING_UNAVAILABLE
+  INCORRECT_PRODUCT_INFO
+  MISSING_CUSTOMS_INFO
+  INVALID_SKU
+  PAYMENT_DECLINED
+  PACKAGE_PREFERENCE_NOT_SET
+  INVALID_CONTACT_INFORMATION
+  ORDER_TOO_LARGE
+  MERCHANT_BLOCKED_OR_SUSPENDED
+  OTHER
+}
+
+type FulfillmentOrderReleaseHoldPayload {
+  fulfillmentOrder: FulfillmentOrder
+  userErrors: [FulfillmentOrderReleaseHoldUserError!]!
+}
+
+type FulfillmentOrderReleaseHoldUserError {
+  code: FulfillmentOrderReleaseHoldUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum FulfillmentOrderReleaseHoldUserErrorCode {
+  FULFILLMENT_ORDER_NOT_FOUND
+  INVALID_ACCESS
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+enum FulfillmentOrderRequestStatus {
+  UNSUBMITTED
+  SUBMITTED
+  ACCEPTED
+  REJECTED
+  CANCELLATION_REQUESTED
+  CANCELLATION_ACCEPTED
+  CANCELLATION_REJECTED
+  CLOSED
+}
+
+enum FulfillmentOrderStatus {
+  OPEN
+  IN_PROGRESS
+  CANCELLED
+  INCOMPLETE
+  CLOSED
+  SCHEDULED
+  ON_HOLD
+}
+
+type FulfillmentOrderSubmitFulfillmentRequestPayload {
+  originalFulfillmentOrder: FulfillmentOrder
+  submittedFulfillmentOrder: FulfillmentOrder
+  unsubmittedFulfillmentOrder: FulfillmentOrder
+  userErrors: [UserError!]!
+}
+
+input FulfillmentOriginAddressInput {
+  address1: String
+  address2: String
+  city: String
+  zip: String
+  provinceCode: String
+  countryCode: String!
+}
+
+type FulfillmentService {
+  callbackUrl: URL
+  createdAt: DateTime!
+  fulfillmentOrdersOptIn: Boolean! @deprecated
+  handle: String!
+  id: ID!
+  inventoryManagement: Boolean!
+  location: Location
+  requiresShippingMethod: Boolean!
+  serviceName: String!
+  trackingSupport: Boolean!
+  type: FulfillmentServiceType!
+}
+
+type FulfillmentServiceCreatePayload {
+  fulfillmentService: FulfillmentService
+  userErrors: [UserError!]!
+}
+
+enum FulfillmentServiceType {
+  GIFT_CARD
+  MANUAL
+  THIRD_PARTY
+}
+
+enum FulfillmentStatus {
+  PENDING @deprecated
+  OPEN @deprecated
+  SUCCESS
+  CANCELLED
+  ERROR
+  FAILURE
+}
+
+type FulfillmentTrackingInfo {
+  company: String
+  number: String
+  url: URL
+}
+
+input FulfillmentTrackingInput {
+  number: String
+  url: URL
+  company: String
+  numbers: [String!]
+  urls: [URL!]
+}
+
+scalar HTML
+
+input HasMetafieldsMetafieldIdentifierInput {
+  namespace: String
+  key: String!
+}
+
+type Image {
+  altText: String
+  createdAt: DateTime
+  height: Int
+  id: ID
+  originalSrc: URL! @deprecated
+  src: URL! @deprecated
+  url(transform: ImageTransformInput): URL!
+  width: Int
+}
+
+enum ImageContentType {
+  PNG
+  JPG
+  WEBP
+}
+
+input ImageInput {
+  id: ID
+  altText: String
+  src: String
+}
+
+input ImageTransformInput {
+  crop: CropRegion
+  maxWidth: Int
+  maxHeight: Int
+  scale: Int = 1
+  preferredContentType: ImageContentType
+}
+
+input IncomingRequestLineItemInput {
+  fulfillmentOrderLineItemId: ID!
+  message: String
+}
+
+type InventoryAdjustmentGroup implements Node {
+  changes(inventoryItemIds: [ID!], locationIds: [ID!], quantityNames: [String!]): [InventoryChange!]!
+  createdAt: DateTime!
+  id: ID!
+  reason: String!
+  referenceDocumentUri: String
+}
+
+input InventoryAdjustmentInput {
+  locationId: ID!
+  adjustment: Int
+  changeFromQuantity: Int
+}
+
+type InventoryChange {
+  delta: Int!
+  item: InventoryItem
+  ledgerDocumentUri: String
+  location: Location
+  name: String!
+  quantityAfterChange: Int
+}
+
+type InventoryItem implements Node {
+  createdAt: DateTime!
+  id: ID!
+  inventoryLevel(locationId: ID!, includeInactive: Boolean = false): InventoryLevel
+  inventoryLevels(includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryLevelConnection!
+  legacyResourceId: UnsignedInt64!
+  measurement: InventoryItemMeasurement!
+  requiresShipping: Boolean!
+  sku: String
+  tracked: Boolean!
+  updatedAt: DateTime!
+  variant: ProductVariant! @deprecated
+}
+
+type InventoryItemConnection {
+  edges: [InventoryItemEdge!]!
+  nodes: [InventoryItem!]!
+  pageInfo: PageInfo!
+}
+
+type InventoryItemEdge {
+  cursor: String!
+  node: InventoryItem!
+}
+
+input InventoryItemInput {
+  sku: String
+  cost: Decimal
+  tracked: Boolean
+  countryCodeOfOrigin: CountryCode
+  harmonizedSystemCode: String
+  countryHarmonizedSystemCodes: [CountryHarmonizedSystemCodeInput!]
+  provinceCodeOfOrigin: String
+  measurement: InventoryItemMeasurementInput
+  requiresShipping: Boolean
+}
+
+type InventoryItemMeasurement implements Node {
+  id: ID!
+  weight: Weight
+}
+
+input InventoryItemMeasurementInput {
+  weight: WeightInput
+  shippingPackageId: ID
+}
+
+type InventoryLevel implements Node {
+  canDeactivate: Boolean!
+  createdAt: DateTime!
+  id: ID!
+  item: InventoryItem!
+  location: Location!
+  quantities(names: [String!]!): [InventoryQuantity!]!
+  updatedAt: DateTime!
+}
+
+type InventoryLevelConnection {
+  edges: [InventoryLevelEdge!]!
+  nodes: [InventoryLevel!]!
+  pageInfo: PageInfo!
+}
+
+type InventoryLevelEdge {
+  cursor: String!
+  node: InventoryLevel!
+}
+
+input InventoryLevelInput {
+  availableQuantity: Int!
+  locationId: ID!
+}
+
+type InventoryQuantity implements Node {
+  id: ID!
+  name: String!
+  quantity: Int!
+  updatedAt: DateTime
+}
+
+input InventoryQuantityInput {
+  inventoryItemId: ID!
+  locationId: ID!
+  quantity: Int!
+  changeFromQuantity: Int
+}
+
+input InventorySetQuantitiesInput {
+  reason: String!
+  name: String!
+  referenceDocumentUri: String
+  quantities: [InventoryQuantityInput!]!
+}
+
+type InventorySetQuantitiesPayload {
+  inventoryAdjustmentGroup: InventoryAdjustmentGroup
+  userErrors: [InventorySetQuantitiesUserError!]!
+}
+
+type InventorySetQuantitiesUserError {
+  code: InventorySetQuantitiesUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventorySetQuantitiesUserErrorCode {
+  INVALID_INVENTORY_ITEM
+  INVALID_LOCATION
+  INVALID_QUANTITY_NEGATIVE
+  INVALID_REASON
+  INVALID_REFERENCE_DOCUMENT
+  INVALID_QUANTITY_TOO_HIGH
+  INVALID_QUANTITY_TOO_LOW
+  COMPARE_QUANTITY_REQUIRED
+  COMPARE_QUANTITY_STALE
+  CHANGE_FROM_QUANTITY_STALE
+  INVALID_NAME
+  NO_DUPLICATE_INVENTORY_ITEM_ID_GROUP_ID_PAIR
+  NON_MUTABLE_INVENTORY_ITEM
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type Job {
+  done: Boolean!
+  id: ID!
+}
+
+type LineItem implements Node {
+  currentQuantity: Int!
+  customAttributes: [Attribute!]!
+  discountedTotalSet(withCodeDiscounts: Boolean = false): MoneyBag!
+  discountedUnitPriceSet: MoneyBag!
+  id: ID!
+  lineItemGroup: LineItemGroup
+  name: String!
+  originalTotalSet: MoneyBag!
+  originalUnitPriceSet: MoneyBag!
+  product: Product
+  quantity: Int!
+  requiresShipping: Boolean!
+  sku: String
+  taxable: Boolean!
+  title: String!
+  totalDiscountSet: MoneyBag!
+  unfulfilledQuantity: Int!
+  variant: ProductVariant
+  variantTitle: String
+}
+
+type LineItemConnection {
+  edges: [LineItemEdge!]!
+  nodes: [LineItem!]!
+  pageInfo: PageInfo!
+}
+
+type LineItemEdge {
+  cursor: String!
+  node: LineItem!
+}
+
+type LineItemGroup implements Node {
+  customAttributes: [Attribute!]!
+  id: ID!
+  productId: ID
+  quantity: Int!
+  title: String!
+  variantId: ID
+  variantSku: String
+}
+
+input LinkedMetafieldCreateInput {
+  namespace: String!
+  key: String!
+  values: [String!]
+}
+
+input LocalizedFieldInput {
+  key: LocalizedFieldKey!
+  value: String!
+}
+
+enum LocalizedFieldKey {
+  TAX_CREDENTIAL_BR
+  SHIPPING_CREDENTIAL_BR
+  TAX_CREDENTIAL_CL
+  SHIPPING_CREDENTIAL_CL
+  SHIPPING_CREDENTIAL_CN
+  TAX_CREDENTIAL_CO
+  TAX_CREDENTIAL_TYPE_CO
+  SHIPPING_CREDENTIAL_CO
+  SHIPPING_CREDENTIAL_TYPE_CO
+  TAX_CREDENTIAL_CR
+  SHIPPING_CREDENTIAL_CR
+  TAX_CREDENTIAL_EC
+  SHIPPING_CREDENTIAL_EC
+  TAX_CREDENTIAL_GT
+  SHIPPING_CREDENTIAL_GT
+  TAX_CREDENTIAL_ID
+  SHIPPING_CREDENTIAL_ID
+  TAX_CREDENTIAL_IT
+  TAX_EMAIL_IT
+  TAX_CREDENTIAL_MY
+  SHIPPING_CREDENTIAL_MY
+  SHIPPING_CREDENTIAL_MX
+  TAX_CREDENTIAL_MX
+  TAX_CREDENTIAL_TYPE_MX
+  TAX_CREDENTIAL_USE_MX
+  TAX_CREDENTIAL_PY
+  SHIPPING_CREDENTIAL_PY
+  TAX_CREDENTIAL_PE
+  SHIPPING_CREDENTIAL_PE
+  TAX_CREDENTIAL_PT
+  SHIPPING_CREDENTIAL_PT
+  SHIPPING_CREDENTIAL_KR
+  TAX_CREDENTIAL_ES
+  SHIPPING_CREDENTIAL_ES
+  SHIPPING_CREDENTIAL_TW
+  TAX_CREDENTIAL_TR
+  SHIPPING_CREDENTIAL_TR
+}
+
+type Location implements Node {
+  address: LocationAddress!
+  fulfillsOnlineOrders: Boolean!
+  id: ID!
+  inventoryLevels(includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryLevelConnection!
+  isActive: Boolean!
+  legacyResourceId: UnsignedInt64!
+  name: String!
+}
+
+type LocationAddress {
+  address1: String
+  address2: String
+  city: String
+  country: String
+  countryCode: String
+  formatted: [String!]!
+  phone: String
+  province: String
+  provinceCode: String
+  zip: String
+}
+
+type LocationConnection {
+  edges: [LocationEdge!]!
+  nodes: [Location!]!
+  pageInfo: PageInfo!
+}
+
+type LocationEdge {
+  cursor: String!
+  node: Location!
+}
+
+enum LocationSortKeys {
+  CREATED_AT
+  ID
+  NAME
+  RELEVANCE
+}
+
+type MailingAddress implements Node {
+  address1: String
+  address2: String
+  city: String
+  company: String
+  country: String
+  countryCodeV2: CountryCode
+  firstName: String
+  formatted(withName: Boolean = false, withCompany: Boolean = true): [String!]!
+  id: ID!
+  lastName: String
+  name: String
+  phone: String
+  province: String
+  provinceCode: String
+  zip: String
+}
+
+type MailingAddressConnection {
+  edges: [MailingAddressEdge!]!
+  nodes: [MailingAddress!]!
+  pageInfo: PageInfo!
+}
+
+type MailingAddressEdge {
+  cursor: String!
+  node: MailingAddress!
+}
+
+input MailingAddressInput {
+  address1: String
+  address2: String
+  city: String
+  company: String
+  countryCode: CountryCode
+  firstName: String
+  lastName: String
+  phone: String
+  provinceCode: String
+  zip: String
+}
+
+interface Media {
+  alt: String
+  createdAt: DateTime!
+  id: ID!
+  mediaContentType: MediaContentType!
+  mediaErrors: [MediaError!]!
+  mediaWarnings: [MediaWarning!]!
+  preview: MediaPreviewImage
+  status: MediaStatus!
+}
+
+type MediaConnection {
+  edges: [MediaEdge!]!
+  nodes: [Media!]!
+  pageInfo: PageInfo!
+}
+
+enum MediaContentType {
+  VIDEO
+  EXTERNAL_VIDEO
+  MODEL_3D
+  IMAGE
+}
+
+type MediaEdge {
+  cursor: String!
+  node: Media!
+}
+
+type MediaError {
+  code: MediaErrorCode!
+  details: String
+  message: String!
+}
+
+enum MediaErrorCode {
+  UNKNOWN
+  INVALID_SIGNED_URL
+  IMAGE_DOWNLOAD_FAILURE
+  IMAGE_PROCESSING_FAILURE
+  MEDIA_TIMEOUT_ERROR
+  EXTERNAL_VIDEO_NOT_FOUND
+  EXTERNAL_VIDEO_UNLISTED
+  EXTERNAL_VIDEO_INVALID_ASPECT_RATIO
+  EXTERNAL_VIDEO_EMBED_DISABLED
+  EXTERNAL_VIDEO_EMBED_NOT_FOUND_OR_TRANSCODING
+  GENERIC_FILE_DOWNLOAD_FAILURE
+  GENERIC_FILE_INVALID_SIZE
+  VIDEO_METADATA_READ_ERROR
+  VIDEO_INVALID_FILETYPE_ERROR
+  VIDEO_MIN_WIDTH_ERROR
+  VIDEO_MAX_WIDTH_ERROR
+  VIDEO_MIN_HEIGHT_ERROR
+  VIDEO_MAX_HEIGHT_ERROR
+  VIDEO_MIN_DURATION_ERROR
+  VIDEO_MAX_DURATION_ERROR
+  VIDEO_VALIDATION_ERROR
+  MODEL3D_VALIDATION_ERROR
+  MODEL3D_THUMBNAIL_GENERATION_ERROR
+  MODEL3D_THUMBNAIL_REGENERATION_ERROR
+  MODEL3D_GLB_TO_USDZ_CONVERSION_ERROR
+  MODEL3D_GLB_OUTPUT_CREATION_ERROR
+  MODEL3D_PROCESSING_FAILURE
+  UNSUPPORTED_IMAGE_FILE_TYPE
+  INVALID_IMAGE_FILE_SIZE
+  INVALID_IMAGE_ASPECT_RATIO
+  INVALID_IMAGE_RESOLUTION
+  FILE_STORAGE_LIMIT_EXCEEDED
+  DUPLICATE_FILENAME_ERROR
+}
+
+enum MediaHost {
+  YOUTUBE
+  VIMEO
+}
+
+type MediaImage implements Media & Node {
+  alt: String
+  createdAt: DateTime!
+  id: ID!
+  image: Image
+  mediaContentType: MediaContentType!
+  mediaErrors: [MediaError!]!
+  mediaWarnings: [MediaWarning!]!
+  mimeType: String
+  preview: MediaPreviewImage
+  status: MediaStatus!
+  updatedAt: DateTime!
+}
+
+type MediaPreviewImage {
+  image: Image
+  status: MediaPreviewImageStatus!
+}
+
+enum MediaPreviewImageStatus {
+  UPLOADED
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum MediaStatus {
+  UPLOADED
+  PROCESSING
+  READY
+  FAILED
+}
+
+type MediaWarning {
+  code: MediaWarningCode!
+  message: String
+}
+
+enum MediaWarningCode {
+  MODEL_SMALL_PHYSICAL_SIZE
+  MODEL_LARGE_PHYSICAL_SIZE
+  MODEL_PREVIEW_IMAGE_FAIL
+}
+
+type Metafield implements Node {
+  id: ID!
+  key: String!
+  legacyResourceId: UnsignedInt64!
+  namespace: String!
+  ownerType: MetafieldOwnerType!
+  type: String!
+  value: String!
+}
+
+input MetafieldInput {
+  id: ID
+  namespace: String
+  key: String
+  value: String
+  type: String
+}
+
+enum MetafieldOwnerType {
+  API_PERMISSION
+  COMPANY
+  COMPANY_LOCATION
+  PAYMENT_CUSTOMIZATION
+  VALIDATION
+  CUSTOMER
+  DELIVERY_CUSTOMIZATION
+  DRAFTORDER
+  GIFT_CARD_TRANSACTION
+  TRANSFER
+  MARKET
+  CARTTRANSFORM
+  COLLECTION
+  MEDIA_IMAGE @deprecated
+  PRODUCT
+  PRODUCTVARIANT
+  SELLING_PLAN
+  ARTICLE
+  BLOG
+  PAGE
+  FULFILLMENT_CONSTRAINT_RULE
+  ORDER_ROUTING_LOCATION_RULE
+  DISCOUNT
+  ORDER
+  LOCATION
+  SHOP
+}
+
+input MetafieldsSetInput {
+  ownerId: ID!
+  namespace: String
+  key: String!
+  value: String!
+  compareDigest: String
+  type: String
+}
+
+type MetafieldsSetPayload {
+  metafields: [Metafield!]
+  userErrors: [MetafieldsSetUserError!]!
+}
+
+type MetafieldsSetUserError {
+  code: MetafieldsSetUserErrorCode
+  elementIndex: Int
+  field: [String!]
+  message: String!
+}
+
+enum MetafieldsSetUserErrorCode {
+  CAPABILITY_VIOLATION
+  STALE_OBJECT
+  INVALID_COMPARE_DIGEST
+  INVALID_TYPE
+  INVALID_VALUE
+  APP_NOT_AUTHORIZED
+  INCLUSION
+  TAKEN
+  PRESENT
+  BLANK
+  TOO_LONG
+  TOO_SHORT
+  LESS_THAN_OR_EQUAL_TO
+  INVALID
+  INTERNAL_ERROR
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type Model3d implements Media & Node {
+  alt: String
+  createdAt: DateTime!
+  id: ID!
+  mediaContentType: MediaContentType!
+  mediaErrors: [MediaError!]!
+  mediaWarnings: [MediaWarning!]!
+  preview: MediaPreviewImage
+  sources: [Model3dSource!]!
+  status: MediaStatus!
+  updatedAt: DateTime!
+}
+
+type Model3dSource {
+  filesize: Int!
+  format: String!
+  mimeType: String!
+  url: String!
+}
+
+scalar Money
+
+type MoneyBag {
+  presentmentMoney: MoneyV2!
+  shopMoney: MoneyV2!
+}
+
+input MoneyInput {
+  amount: Decimal!
+  currencyCode: CurrencyCode!
+}
+
+type MoneyV2 {
+  amount: Decimal!
+  currencyCode: CurrencyCode!
+}
+
+type Mutation {
+  appUninstall: AppUninstallPayload
+  collectionCreate(collection: CollectionCreateInput): CollectionCreatePayload
+  collectionUpdate(collection: CollectionUpdateInput): CollectionUpdatePayload
+  customerCreate(input: CustomerInput!): CustomerCreatePayload
+  customerUpdate(input: CustomerInput!): CustomerUpdatePayload
+  discountCodeBasicCreate(basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicCreatePayload
+  discountCodeRedeemCodeBulkDelete(discountId: ID!, search: String, savedSearchId: ID, ids: [ID!]): DiscountCodeRedeemCodeBulkDeletePayload
+  discountRedeemCodeBulkAdd(discountId: ID!, codes: [DiscountRedeemCodeInput!]!): DiscountRedeemCodeBulkAddPayload
+  fulfillmentCreate(fulfillment: FulfillmentInput!, message: String): FulfillmentCreatePayload
+  fulfillmentOrderAcceptFulfillmentRequest(id: ID!, message: String, estimatedShippedAt: DateTime): FulfillmentOrderAcceptFulfillmentRequestPayload
+  fulfillmentOrderHold(id: ID!, fulfillmentHold: FulfillmentOrderHoldInput!): FulfillmentOrderHoldPayload
+  fulfillmentOrderRejectFulfillmentRequest(id: ID!, reason: FulfillmentOrderRejectionReason, message: String, lineItems: [IncomingRequestLineItemInput!]): FulfillmentOrderRejectFulfillmentRequestPayload
+  fulfillmentOrderReleaseHold(id: ID!, holdIds: [ID!], externalId: String): FulfillmentOrderReleaseHoldPayload
+  fulfillmentOrderSubmitFulfillmentRequest(id: ID!, message: String, notifyCustomer: Boolean, fulfillmentOrderLineItems: [FulfillmentOrderLineItemInput!]): FulfillmentOrderSubmitFulfillmentRequestPayload
+  fulfillmentServiceCreate(name: String!, callbackUrl: URL, trackingSupport: Boolean = false, inventoryManagement: Boolean = false, requiresShippingMethod: Boolean = true): FulfillmentServiceCreatePayload
+  inventorySetQuantities(input: InventorySetQuantitiesInput!): InventorySetQuantitiesPayload
+  metafieldsSet(metafields: [MetafieldsSetInput!]!): MetafieldsSetPayload
+  orderUpdate(input: OrderInput!): OrderUpdatePayload
+  productCreate(product: ProductCreateInput, media: [CreateMediaInput!]): ProductCreatePayload
+  productUpdate(product: ProductUpdateInput, media: [CreateMediaInput!], identifier: ProductUpdateIdentifiers): ProductUpdatePayload
+  productVariantsBulkUpdate(variants: [ProductVariantsBulkInput!]!, productId: ID!, media: [CreateMediaInput!], allowPartialUpdates: Boolean = false): ProductVariantsBulkUpdatePayload
+  refundCreate(input: RefundInput!): RefundCreatePayload
+  sellingPlanGroupAddProductVariants(id: ID!, productVariantIds: [ID!]!): SellingPlanGroupAddProductVariantsPayload
+  sellingPlanGroupAddProducts(id: ID!, productIds: [ID!]!): SellingPlanGroupAddProductsPayload
+  sellingPlanGroupCreate(input: SellingPlanGroupInput!, resources: SellingPlanGroupResourceInput): SellingPlanGroupCreatePayload
+  sellingPlanGroupDelete(id: ID!): SellingPlanGroupDeletePayload
+  sellingPlanGroupRemoveProductVariants(id: ID!, productVariantIds: [ID!]!): SellingPlanGroupRemoveProductVariantsPayload
+  sellingPlanGroupRemoveProducts(id: ID!, productIds: [ID!]!): SellingPlanGroupRemoveProductsPayload
+  sellingPlanGroupUpdate(id: ID!, input: SellingPlanGroupInput!): SellingPlanGroupUpdatePayload
+  subscriptionBillingAttemptCreate(subscriptionContractId: ID!, subscriptionBillingAttemptInput: SubscriptionBillingAttemptInput!): SubscriptionBillingAttemptCreatePayload
+  subscriptionBillingCycleSkip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleSkipPayload
+  subscriptionBillingCycleUnskip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleUnskipPayload
+  subscriptionContractAtomicCreate(input: SubscriptionContractAtomicCreateInput!): SubscriptionContractAtomicCreatePayload
+  subscriptionContractCreate(input: SubscriptionContractCreateInput!): SubscriptionContractCreatePayload @deprecated
+  subscriptionContractSetNextBillingDate(contractId: ID!, date: DateTime!): SubscriptionContractSetNextBillingDatePayload
+  subscriptionContractUpdate(actor: SubscriptionActor, contractId: ID!): SubscriptionContractUpdatePayload @deprecated
+  subscriptionDraftCommit(draftId: ID!): SubscriptionDraftCommitPayload @deprecated
+  subscriptionDraftDiscountCodeApply(draftId: ID!, redeemCode: String!): SubscriptionDraftDiscountCodeApplyPayload @deprecated
+  subscriptionDraftDiscountRemove(draftId: ID!, discountId: ID!): SubscriptionDraftDiscountRemovePayload @deprecated
+  subscriptionDraftLineAdd(draftId: ID!, input: SubscriptionLineInput!): SubscriptionDraftLineAddPayload @deprecated
+  subscriptionDraftLineRemove(draftId: ID!, lineId: ID!): SubscriptionDraftLineRemovePayload @deprecated
+  subscriptionDraftLineUpdate(draftId: ID!, lineId: ID!, input: SubscriptionLineUpdateInput!): SubscriptionDraftLineUpdatePayload @deprecated
+  subscriptionDraftUpdate(draftId: ID!, input: SubscriptionDraftInput!): SubscriptionDraftUpdatePayload @deprecated
+  tagsAdd(id: ID!, tags: [String!]!): TagsAddPayload
+  tagsRemove(id: ID!, tags: [String!]!): TagsRemovePayload
+  webhookSubscriptionCreate(topic: WebhookSubscriptionTopic!, webhookSubscription: WebhookSubscriptionInput!): WebhookSubscriptionCreatePayload
+  webhookSubscriptionDelete(id: ID!): WebhookSubscriptionDeletePayload
+  webhookSubscriptionUpdate(id: ID!, webhookSubscription: WebhookSubscriptionInput!): WebhookSubscriptionUpdatePayload
+}
+
+interface Node {
+  id: ID!
+}
+
+input OptionCreateInput {
+  name: String
+  position: Int
+  values: [OptionValueCreateInput!]
+  linkedMetafield: LinkedMetafieldCreateInput
+}
+
+input OptionValueCreateInput {
+  name: String
+  linkedMetafieldValue: String
+}
+
+type Order implements Node {
+  billingAddress: MailingAddress
+  cancelReason: OrderCancelReason
+  cancelledAt: DateTime
+  cartToken: String
+  checkoutToken: String
+  closed: Boolean!
+  closedAt: DateTime
+  createdAt: DateTime!
+  currencyCode: CurrencyCode!
+  currentSubtotalPriceSet: MoneyBag!
+  currentTotalPriceSet: MoneyBag!
+  customAttributes: [Attribute!]!
+  customer: Customer
+  discountCodes: [String!]!
+  displayFinancialStatus: OrderDisplayFinancialStatus
+  displayFulfillmentStatus: OrderDisplayFulfillmentStatus!
+  email: String
+  fulfillmentOrders(displayable: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): FulfillmentOrderConnection!
+  fulfillments(first: Int, query: String): [Fulfillment!]!
+  fullyPaid: Boolean!
+  id: ID!
+  legacyResourceId: UnsignedInt64!
+  lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): LineItemConnection!
+  metafield(namespace: String, key: String!): Metafield
+  name: String!
+  note: String
+  phone: String
+  presentmentCurrencyCode: CurrencyCode!
+  processedAt: DateTime!
+  refunds(first: Int): [Refund!]!
+  riskLevel: OrderRiskLevel! @deprecated
+  shippingAddress: MailingAddress
+  statusPageUrl: URL
+  subtotalPriceSet: MoneyBag
+  tags: [String!]!
+  taxesIncluded: Boolean!
+  totalDiscountsSet: MoneyBag
+  totalPriceSet: MoneyBag!
+  totalRefundedSet: MoneyBag!
+  totalShippingPriceSet: MoneyBag!
+  totalTaxSet: MoneyBag
+  transactions(first: Int, capturable: Boolean, manuallyResolvable: Boolean): [OrderTransaction!]!
+  unpaid: Boolean!
+  updatedAt: DateTime!
+}
+
+type OrderAdjustment implements Node {
+  amountSet: MoneyBag!
+  createdAt: DateTime!
+  id: ID!
+  reason: OrderAdjustmentDiscrepancyReason
+  taxAmountSet: MoneyBag!
+}
+
+type OrderAdjustmentConnection {
+  edges: [OrderAdjustmentEdge!]!
+  nodes: [OrderAdjustment!]!
+  pageInfo: PageInfo!
+}
+
+enum OrderAdjustmentDiscrepancyReason {
+  RESTOCK
+  DAMAGE
+  CUSTOMER
+  REFUND_DISCREPANCY
+  FULL_RETURN_BALANCING_ADJUSTMENT
+  PENDING_REFUND_DISCREPANCY
+}
+
+type OrderAdjustmentEdge {
+  cursor: String!
+  node: OrderAdjustment!
+}
+
+enum OrderAdjustmentInputDiscrepancyReason {
+  RESTOCK
+  DAMAGE
+  CUSTOMER
+  OTHER
+}
+
+enum OrderCancelReason {
+  CUSTOMER
+  DECLINED
+  FRAUD
+  INVENTORY
+  STAFF
+  OTHER
+}
+
+type OrderConnection {
+  edges: [OrderEdge!]!
+  nodes: [Order!]!
+  pageInfo: PageInfo!
+}
+
+enum OrderDisplayFinancialStatus {
+  PENDING
+  AUTHORIZED
+  PARTIALLY_PAID
+  PARTIALLY_REFUNDED
+  VOIDED
+  PAID
+  REFUNDED
+  EXPIRED
+}
+
+enum OrderDisplayFulfillmentStatus {
+  UNFULFILLED
+  PARTIALLY_FULFILLED
+  FULFILLED
+  RESTOCKED
+  PENDING_FULFILLMENT
+  OPEN
+  IN_PROGRESS
+  ON_HOLD
+  SCHEDULED
+  REQUEST_DECLINED
+  FULFILLMENT_NOT_REQUIRED
+}
+
+type OrderEdge {
+  cursor: String!
+  node: Order!
+}
+
+input OrderInput {
+  id: ID!
+  email: String
+  phone: String
+  note: String
+  tags: [String!]
+  shippingAddress: MailingAddressInput
+  customAttributes: [AttributeInput!]
+  metafields: [MetafieldInput!]
+  localizedFields: [LocalizedFieldInput!]
+  poNumber: String
+}
+
+enum OrderRiskLevel {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum OrderSortKeys {
+  CREATED_AT
+  CURRENT_TOTAL_PRICE
+  CUSTOMER_NAME
+  DESTINATION
+  FINANCIAL_STATUS
+  FULFILLMENT_STATUS
+  ID
+  ORDER_NUMBER
+  PO_NUMBER
+  PROCESSED_AT
+  RELEVANCE
+  TOTAL_ITEMS_QUANTITY
+  TOTAL_PRICE
+  UPDATED_AT
+}
+
+type OrderTransaction implements Node {
+  amountSet: MoneyBag!
+  createdAt: DateTime!
+  formattedGateway: String
+  gateway: String
+  id: ID!
+  kind: OrderTransactionKind!
+  order: Order
+  parentTransaction: OrderTransaction
+  processedAt: DateTime
+  status: OrderTransactionStatus!
+  test: Boolean!
+}
+
+type OrderTransactionConnection {
+  edges: [OrderTransactionEdge!]!
+  nodes: [OrderTransaction!]!
+  pageInfo: PageInfo!
+}
+
+type OrderTransactionEdge {
+  cursor: String!
+  node: OrderTransaction!
+}
+
+input OrderTransactionInput {
+  amount: Money!
+  gateway: String!
+  kind: OrderTransactionKind!
+  orderId: ID!
+  parentId: ID
+}
+
+enum OrderTransactionKind {
+  SALE
+  CAPTURE
+  AUTHORIZATION
+  VOID
+  REFUND
+  CHANGE
+  EMV_AUTHORIZATION
+  SUGGESTED_REFUND
+}
+
+enum OrderTransactionStatus {
+  SUCCESS
+  FAILURE
+  PENDING
+  ERROR
+  AWAITING_RESPONSE
+  UNKNOWN
+}
+
+type OrderUpdatePayload {
+  order: Order
+  userErrors: [UserError!]!
+}
+
+type PageInfo {
+  endCursor: String
+  hasNextPage: Boolean!
+  hasPreviousPage: Boolean!
+  startCursor: String
+}
+
+type Product implements Node {
+  collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String): CollectionConnection!
+  createdAt: DateTime!
+  description(truncateAt: Int): String!
+  descriptionHtml: HTML!
+  featuredMedia: Media
+  handle: String!
+  hasOnlyDefaultVariant: Boolean!
+  id: ID!
+  isGiftCard: Boolean!
+  legacyResourceId: UnsignedInt64!
+  media(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductMediaSortKeys = POSITION, query: String): MediaConnection!
+  metafield(namespace: String, key: String!): Metafield
+  options(first: Int): [ProductOption!]!
+  priceRangeV2: ProductPriceRangeV2!
+  productType: String!
+  publishedAt: DateTime
+  seo: SEO!
+  status: ProductStatus!
+  tags: [String!]!
+  title: String!
+  totalInventory: Int!
+  tracksInventory: Boolean!
+  updatedAt: DateTime!
+  variants(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductVariantSortKeys = POSITION): ProductVariantConnection!
+  variantsCount: Count
+  vendor: String!
+}
+
+input ProductClaimOwnershipInput {
+  bundles: Boolean
+}
+
+enum ProductCollectionSortKeys {
+  BEST_SELLING
+  COLLECTION_DEFAULT
+  CREATED
+  ID
+  MANUAL
+  PRICE
+  RELEVANCE
+  TITLE
+}
+
+type ProductConnection {
+  edges: [ProductEdge!]!
+  nodes: [Product!]!
+  pageInfo: PageInfo!
+}
+
+input ProductCreateInput {
+  descriptionHtml: String
+  handle: String
+  seo: SEOInput
+  productType: String
+  tags: [String!]
+  templateSuffix: String
+  giftCardTemplateSuffix: String
+  title: String
+  vendor: String
+  category: ID
+  giftCard: Boolean
+  collectionsToJoin: [ID!]
+  combinedListingRole: CombinedListingsRole
+  metafields: [MetafieldInput!]
+  productOptions: [OptionCreateInput!]
+  status: ProductStatus
+  requiresSellingPlan: Boolean
+  claimOwnership: ProductClaimOwnershipInput
+}
+
+type ProductCreatePayload {
+  product: Product
+  shop: Shop!
+  userErrors: [UserError!]!
+}
+
+input ProductDiscountsWithTagsOnSameCartLineInput {
+  add: [String!]
+  remove: [String!]
+}
+
+type ProductEdge {
+  cursor: String!
+  node: Product!
+}
+
+enum ProductMediaSortKeys {
+  CREATED_AT
+  ID
+  POSITION
+}
+
+type ProductOption implements Node {
+  id: ID!
+  name: String!
+  optionValues: [ProductOptionValue!]!
+  position: Int!
+  values: [String!]!
+}
+
+type ProductOptionValue implements Node {
+  hasVariants: Boolean!
+  id: ID!
+  name: String!
+}
+
+type ProductPriceRangeV2 {
+  maxVariantPrice: MoneyV2!
+  minVariantPrice: MoneyV2!
+}
+
+enum ProductSortKeys {
+  CREATED_AT
+  ID
+  INVENTORY_TOTAL
+  PRODUCT_TYPE
+  PUBLISHED_AT
+  RELEVANCE
+  TITLE
+  UPDATED_AT
+  VENDOR
+}
+
+enum ProductStatus {
+  ACTIVE
+  ARCHIVED
+  DRAFT
+  UNLISTED
+}
+
+input ProductUpdateIdentifiers {
+  id: ID
+  handle: String
+  customId: UniqueMetafieldValueInput
+}
+
+input ProductUpdateInput {
+  descriptionHtml: String
+  handle: String
+  seo: SEOInput
+  productType: String
+  tags: [String!]
+  templateSuffix: String
+  giftCardTemplateSuffix: String
+  title: String
+  vendor: String
+  category: ID
+  redirectNewHandle: Boolean
+  id: ID
+  collectionsToJoin: [ID!]
+  collectionsToLeave: [ID!]
+  deleteConflictingConstrainedMetafields: Boolean = false
+  metafields: [MetafieldInput!]
+  status: ProductStatus
+  requiresSellingPlan: Boolean
+}
+
+type ProductUpdatePayload {
+  product: Product
+  userErrors: [UserError!]!
+}
+
+type ProductVariant implements Node {
+  availableForSale: Boolean!
+  barcode: String @deprecated
+  compareAtPrice: Money
+  createdAt: DateTime!
+  displayName: String!
+  id: ID!
+  image: Image @deprecated
+  inventoryItem: InventoryItem!
+  inventoryPolicy: ProductVariantInventoryPolicy!
+  inventoryQuantity: Int
+  legacyResourceId: UnsignedInt64!
+  media(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MediaConnection!
+  metafield(namespace: String, key: String!): Metafield
+  position: Int!
+  price: Money!
+  product: Product!
+  selectedOptions: [SelectedOption!]!
+  sku: String
+  taxable: Boolean!
+  title: String!
+  updatedAt: DateTime!
+}
+
+type ProductVariantConnection {
+  edges: [ProductVariantEdge!]!
+  nodes: [ProductVariant!]!
+  pageInfo: PageInfo!
+}
+
+type ProductVariantEdge {
+  cursor: String!
+  node: ProductVariant!
+}
+
+enum ProductVariantInventoryPolicy {
+  DENY
+  CONTINUE
+}
+
+enum ProductVariantSortKeys {
+  CREATED_AT
+  FULL_TITLE
+  ID
+  INVENTORY_LEVELS_AVAILABLE
+  INVENTORY_MANAGEMENT
+  INVENTORY_POLICY
+  INVENTORY_QUANTITY
+  NAME
+  POPULAR
+  POSITION
+  RELEVANCE
+  SKU
+  TITLE
+}
+
+input ProductVariantsBulkInput {
+  barcodes: [BarcodeInput!]
+  compareAtPrice: Money
+  id: ID
+  mediaSrc: [String!]
+  inventoryPolicy: ProductVariantInventoryPolicy
+  inventoryQuantities: [InventoryLevelInput!]
+  quantityAdjustments: [InventoryAdjustmentInput!]
+  inventoryItem: InventoryItemInput
+  mediaId: ID
+  metafields: [MetafieldInput!]
+  optionValues: [VariantOptionValueInput!]
+  price: Money
+  taxable: Boolean
+  taxCode: String
+  unitPriceMeasurement: UnitPriceMeasurementInput
+  showUnitPrice: Boolean
+  requiresComponents: Boolean
+  published: Boolean
+}
+
+type ProductVariantsBulkUpdatePayload {
+  product: Product
+  productVariants: [ProductVariant!]
+  userErrors: [ProductVariantsBulkUpdateUserError!]!
+}
+
+type ProductVariantsBulkUpdateUserError {
+  code: ProductVariantsBulkUpdateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ProductVariantsBulkUpdateUserErrorCode {
+  INVALID_INPUT
+  CANNOT_SPECIFY_BOTH
+  MUST_SPECIFY_ONE_OF_PAIR
+  OPTION_VALUE_NAME_TOO_LONG
+  PRODUCT_DOES_NOT_EXIST
+  PRODUCT_VARIANT_ID_MISSING
+  PRODUCT_VARIANT_DOES_NOT_EXIST
+  OPTION_DOES_NOT_EXIST
+  OPTION_VALUE_DOES_NOT_EXIST
+  MUST_BE_FOR_THIS_PRODUCT
+  NOT_DEFINED_FOR_SHOP
+  PRODUCT_SUSPENDED
+  NO_INVENTORY_QUANTITIES_ON_VARIANTS_UPDATE
+  VARIANT_ALREADY_EXISTS
+  GREATER_THAN_OR_EQUAL_TO
+  NEED_TO_ADD_OPTION_VALUES
+  OPTION_VALUES_FOR_NUMBER_OF_UNKNOWN_OPTIONS
+  SUBSCRIPTION_VIOLATION
+  NO_INVENTORY_QUANTITES_DURING_UPDATE
+  NEGATIVE_PRICE_VALUE
+  LOCAL_CURRENCY_GIFT_CARD_PRICE_MUST_BE_ZERO
+  BLANK
+  TOO_SHORT
+  TOO_LONG
+  INVALID_VALUE
+  CANNOT_SET_NAME_FOR_LINKED_OPTION_VALUE
+  UNSUPPORTED_COMBINED_LISTING_PARENT_OPERATION
+  INVENTORY_QUANTITIES_LIMIT_EXCEEDED
+  INCOMPATIBLE_BARCODE_FIELDS
+  BLANK_BARCODE_VALUE
+  TOO_MANY_BARCODES
+  BARCODE_VALUE_TOO_LONG
+  DUPLICATE_BARCODE_VALUE
+  INVALID_BARCODE_TYPE
+  INVALID_BARCODE_SEPARATORS
+  INVALID_BARCODE_LENGTH
+  INVALID_BARCODE_PREFIX
+  INVALID_BARCODE_CHARACTERS
+  BARCODE_CHECKSUM_VALIDATION_FAILED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type QueryRoot {
+  codeDiscountNode(id: ID!): DiscountCodeNode @deprecated
+  collection(id: ID!): Collection
+  collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String, savedSearchId: ID): CollectionConnection!
+  currentAppInstallation: AppInstallation!
+  customer(id: ID!): Customer
+  customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
+  discountRedeemCodeBulkCreation(id: ID!): DiscountRedeemCodeBulkCreation
+  inventoryItem(id: ID!): InventoryItem
+  inventoryItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryItemConnection!
+  inventoryLevel(id: ID!): InventoryLevel
+  location(id: ID): Location
+  locations(includeLegacy: Boolean = false, includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: LocationSortKeys = NAME, query: String): LocationConnection!
+  node(id: ID!): Node
+  nodes(ids: [ID!]!): [Node]!
+  order(id: ID!): Order
+  orders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: OrderSortKeys = PROCESSED_AT, query: String, savedSearchId: ID): OrderConnection!
+  product(id: ID!): Product
+  productByHandle(handle: String!): Product @deprecated
+  products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductSortKeys = ID, query: String, savedSearchId: ID): ProductConnection!
+  sellingPlanGroup(id: ID!): SellingPlanGroup
+  sellingPlanGroups(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SellingPlanGroupSortKeys = ID, query: String): SellingPlanGroupConnection!
+  shop: Shop!
+  subscriptionBillingAttempt(id: ID!): SubscriptionBillingAttempt
+  subscriptionBillingAttempts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SubscriptionBillingAttemptsSortKeys = CREATED_AT, query: String): SubscriptionBillingAttemptConnection!
+  subscriptionBillingCycle(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycle
+  subscriptionBillingCycles(contractId: ID!, billingCyclesDateRangeSelector: SubscriptionBillingCyclesDateRangeSelector, billingCyclesIndexRangeSelector: SubscriptionBillingCyclesIndexRangeSelector, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SubscriptionBillingCyclesSortKeys = CYCLE_INDEX): SubscriptionBillingCycleConnection!
+  subscriptionContract(id: ID!): SubscriptionContract
+  subscriptionContracts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SubscriptionContractsSortKeys = CREATED_AT, query: String): SubscriptionContractConnection!
+  subscriptionDraft(id: ID!): SubscriptionDraft @deprecated
+  webhookSubscription(id: ID!): WebhookSubscription
+  webhookSubscriptions(uri: String, format: WebhookSubscriptionFormat, topics: [WebhookSubscriptionTopic!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: WebhookSubscriptionSortKeys = CREATED_AT, query: String): WebhookSubscriptionConnection!
+}
+
+type Refund implements Node {
+  createdAt: DateTime
+  id: ID!
+  legacyResourceId: UnsignedInt64!
+  note: String
+  order: Order!
+  orderAdjustments(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): OrderAdjustmentConnection!
+  refundLineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): RefundLineItemConnection!
+  refundShippingLines(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): RefundShippingLineConnection!
+  totalRefundedSet: MoneyBag!
+  transactions(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): OrderTransactionConnection!
+  updatedAt: DateTime!
+}
+
+type RefundCreatePayload {
+  order: Order
+  refund: Refund
+  userErrors: [UserError!]!
+}
+
+input RefundDutyInput {
+  dutyId: ID!
+  refundType: RefundDutyRefundType
+}
+
+enum RefundDutyRefundType {
+  PROPORTIONAL
+  FULL
+}
+
+input RefundInput {
+  currency: CurrencyCode
+  orderId: ID!
+  note: String
+  notify: Boolean
+  shipping: ShippingRefundInput
+  processedAt: DateTime
+  refundLineItems: [RefundLineItemInput!]
+  refundDuties: [RefundDutyInput!]
+  transactions: [OrderTransactionInput!]
+  refundMethods: [RefundMethodInput!] = []
+  discrepancyReason: OrderAdjustmentInputDiscrepancyReason
+  allowOverRefunding: Boolean = false
+}
+
+type RefundLineItem {
+  id: ID
+  lineItem: LineItem!
+  quantity: Int!
+  restockType: RefundLineItemRestockType!
+  subtotalSet: MoneyBag!
+  totalTaxSet: MoneyBag!
+}
+
+type RefundLineItemConnection {
+  edges: [RefundLineItemEdge!]!
+  nodes: [RefundLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type RefundLineItemEdge {
+  cursor: String!
+  node: RefundLineItem!
+}
+
+input RefundLineItemInput {
+  lineItemId: ID!
+  quantity: Int!
+  restockType: RefundLineItemRestockType
+  locationId: ID
+}
+
+enum RefundLineItemRestockType {
+  RETURN
+  CANCEL
+  LEGACY_RESTOCK
+  NO_RESTOCK
+}
+
+input RefundMethodInput {
+  storeCreditRefund: StoreCreditRefundInput
+}
+
+type RefundShippingLine implements Node {
+  createdAt: DateTime!
+  id: ID!
+  shippingLine: ShippingLine!
+  subtotalAmountSet: MoneyBag!
+  taxAmountSet: MoneyBag!
+}
+
+type RefundShippingLineConnection {
+  edges: [RefundShippingLineEdge!]!
+  nodes: [RefundShippingLine!]!
+  pageInfo: PageInfo!
+}
+
+type RefundShippingLineEdge {
+  cursor: String!
+  node: RefundShippingLine!
+}
+
+type SEO {
+  description: String
+  title: String
+}
+
+input SEOInput {
+  title: String
+  description: String
+}
+
+type SelectedOption {
+  name: String!
+  optionValue: ProductOptionValue!
+  value: String!
+}
+
+type SellingPlan implements Node {
+  billingPolicy: SellingPlanBillingPolicy!
+  category: SellingPlanCategory
+  createdAt: DateTime!
+  deliveryPolicy: SellingPlanDeliveryPolicy!
+  description: String
+  id: ID!
+  name: String!
+  options: [String!]!
+  position: Int
+  pricingPolicies: [SellingPlanPricingPolicy!]!
+}
+
+type SellingPlanAnchor {
+  cutoffDay: Int
+  day: Int!
+  month: Int
+  type: SellingPlanAnchorType!
+}
+
+input SellingPlanAnchorInput {
+  type: SellingPlanAnchorType
+  day: Int
+  month: Int
+  cutoffDay: Int
+}
+
+enum SellingPlanAnchorType {
+  WEEKDAY
+  MONTHDAY
+  YEARDAY
+}
+
+union SellingPlanBillingPolicy = SellingPlanRecurringBillingPolicy
+
+input SellingPlanBillingPolicyInput {
+  fixed: SellingPlanFixedBillingPolicyInput
+  recurring: SellingPlanRecurringBillingPolicyInput
+}
+
+enum SellingPlanCategory {
+  OTHER
+  PRE_ORDER
+  SUBSCRIPTION
+  TRY_BEFORE_YOU_BUY
+}
+
+input SellingPlanCheckoutChargeInput {
+  type: SellingPlanCheckoutChargeType
+  value: SellingPlanCheckoutChargeValueInput
+}
+
+enum SellingPlanCheckoutChargeType {
+  PERCENTAGE
+  PRICE
+}
+
+input SellingPlanCheckoutChargeValueInput {
+  percentage: Float
+  fixedValue: Decimal
+}
+
+type SellingPlanConnection {
+  edges: [SellingPlanEdge!]!
+  nodes: [SellingPlan!]!
+  pageInfo: PageInfo!
+}
+
+union SellingPlanDeliveryPolicy = SellingPlanRecurringDeliveryPolicy
+
+input SellingPlanDeliveryPolicyInput {
+  fixed: SellingPlanFixedDeliveryPolicyInput
+  recurring: SellingPlanRecurringDeliveryPolicyInput
+}
+
+type SellingPlanEdge {
+  cursor: String!
+  node: SellingPlan!
+}
+
+input SellingPlanFixedBillingPolicyInput {
+  remainingBalanceChargeTrigger: SellingPlanRemainingBalanceChargeTrigger
+  remainingBalanceChargeExactTime: DateTime
+  remainingBalanceChargeTimeAfterCheckout: String
+  checkoutCharge: SellingPlanCheckoutChargeInput
+}
+
+input SellingPlanFixedDeliveryPolicyInput {
+  anchors: [SellingPlanAnchorInput!]
+  fulfillmentTrigger: SellingPlanFulfillmentTrigger
+  fulfillmentExactTime: DateTime
+  cutoff: Int
+  intent: SellingPlanFixedDeliveryPolicyIntent
+  preAnchorBehavior: SellingPlanFixedDeliveryPolicyPreAnchorBehavior
+}
+
+enum SellingPlanFixedDeliveryPolicyIntent {
+  FULFILLMENT_BEGIN
+}
+
+enum SellingPlanFixedDeliveryPolicyPreAnchorBehavior {
+  ASAP
+  NEXT
+}
+
+type SellingPlanFixedPricingPolicy {
+  adjustmentType: SellingPlanPricingPolicyAdjustmentType!
+  adjustmentValue: SellingPlanPricingPolicyAdjustmentValue!
+  createdAt: DateTime!
+}
+
+input SellingPlanFixedPricingPolicyInput {
+  id: ID
+  adjustmentType: SellingPlanPricingPolicyAdjustmentType
+  adjustmentValue: SellingPlanPricingPolicyValueInput
+}
+
+enum SellingPlanFulfillmentTrigger {
+  ANCHOR
+  ASAP
+  EXACT_TIME
+  UNKNOWN
+}
+
+type SellingPlanGroup implements Node {
+  appId: String
+  appliesToProduct(productId: ID!): Boolean!
+  appliesToProductVariant(productVariantId: ID!): Boolean!
+  appliesToProductVariants(productId: ID!): Boolean!
+  createdAt: DateTime!
+  id: ID!
+  merchantCode: String!
+  name: String!
+  options: [String!]!
+  productVariants(productId: ID, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ProductVariantConnection!
+  productVariantsCount(productId: ID): Count
+  products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ProductConnection!
+  productsCount: Count
+  sellingPlans(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SellingPlanConnection!
+}
+
+type SellingPlanGroupAddProductVariantsPayload {
+  sellingPlanGroup: SellingPlanGroup
+  userErrors: [SellingPlanGroupUserError!]!
+}
+
+type SellingPlanGroupAddProductsPayload {
+  sellingPlanGroup: SellingPlanGroup
+  userErrors: [SellingPlanGroupUserError!]!
+}
+
+type SellingPlanGroupConnection {
+  edges: [SellingPlanGroupEdge!]!
+  nodes: [SellingPlanGroup!]!
+  pageInfo: PageInfo!
+}
+
+type SellingPlanGroupCreatePayload {
+  sellingPlanGroup: SellingPlanGroup
+  userErrors: [SellingPlanGroupUserError!]!
+}
+
+type SellingPlanGroupDeletePayload {
+  deletedSellingPlanGroupId: ID
+  userErrors: [SellingPlanGroupUserError!]!
+}
+
+type SellingPlanGroupEdge {
+  cursor: String!
+  node: SellingPlanGroup!
+}
+
+input SellingPlanGroupInput {
+  name: String
+  appId: String
+  merchantCode: String
+  description: String
+  sellingPlansToCreate: [SellingPlanInput!]
+  sellingPlansToUpdate: [SellingPlanInput!]
+  sellingPlansToDelete: [ID!]
+  options: [String!]
+  position: Int
+}
+
+type SellingPlanGroupRemoveProductVariantsPayload {
+  removedProductVariantIds: [ID!]
+  userErrors: [SellingPlanGroupUserError!]!
+}
+
+type SellingPlanGroupRemoveProductsPayload {
+  removedProductIds: [ID!]
+  userErrors: [SellingPlanGroupUserError!]!
+}
+
+input SellingPlanGroupResourceInput {
+  productVariantIds: [ID!]
+  productIds: [ID!]
+}
+
+enum SellingPlanGroupSortKeys {
+  CREATED_AT
+  ID
+  NAME
+  UPDATED_AT
+}
+
+type SellingPlanGroupUpdatePayload {
+  deletedSellingPlanIds: [ID!]
+  sellingPlanGroup: SellingPlanGroup
+  userErrors: [SellingPlanGroupUserError!]!
+}
+
+type SellingPlanGroupUserError {
+  code: SellingPlanGroupUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum SellingPlanGroupUserErrorCode {
+  BLANK
+  EQUAL_TO
+  GREATER_THAN
+  GREATER_THAN_OR_EQUAL_TO
+  INCLUSION
+  INVALID
+  LESS_THAN
+  LESS_THAN_OR_EQUAL_TO
+  NOT_A_NUMBER
+  NOT_FOUND
+  PRESENT
+  TAKEN
+  TOO_BIG
+  TOO_LONG
+  TOO_SHORT
+  WRONG_LENGTH
+  SELLING_PLAN_COUNT_UPPER_BOUND
+  SELLING_PLAN_COUNT_LOWER_BOUND
+  SELLING_PLAN_MAX_CYCLES_MUST_BE_GREATER_THAN_MIN_CYCLES
+  SELLING_PLAN_BILLING_AND_DELIVERY_POLICY_ANCHORS_MUST_BE_EQUAL
+  SELLING_PLAN_BILLING_CYCLE_MUST_BE_A_MULTIPLE_OF_DELIVERY_CYCLE
+  SELLING_PLAN_PRICING_POLICIES_MUST_CONTAIN_A_FIXED_PRICING_POLICY
+  SELLING_PLAN_MISSING_OPTION2_LABEL_ON_PARENT_GROUP
+  SELLING_PLAN_MISSING_OPTION3_LABEL_ON_PARENT_GROUP
+  SELLING_PLAN_OPTION2_REQUIRED_AS_DEFINED_ON_PARENT_GROUP
+  SELLING_PLAN_OPTION3_REQUIRED_AS_DEFINED_ON_PARENT_GROUP
+  SELLING_PLAN_PRICING_POLICIES_LIMIT
+  RESOURCE_LIST_CONTAINS_INVALID_IDS
+  RESOURCE_LIST_IS_EMPTY
+  PRODUCT_VARIANT_DOES_NOT_EXIST
+  PRODUCT_DOES_NOT_EXIST
+  GROUP_DOES_NOT_EXIST
+  GROUP_COULD_NOT_BE_DELETED
+  ERROR_ADDING_RESOURCE_TO_GROUP
+  SELLING_PLAN_DELIVERY_POLICY_MISSING
+  SELLING_PLAN_BILLING_POLICY_MISSING
+  PLAN_DOES_NOT_EXIST
+  PLAN_ID_MUST_BE_SPECIFIED_TO_UPDATE
+  ONLY_NEED_ONE_BILLING_POLICY_TYPE
+  ONLY_NEED_ONE_DELIVERY_POLICY_TYPE
+  ONLY_NEED_ONE_PRICING_POLICY_TYPE
+  BILLING_AND_DELIVERY_POLICY_TYPES_MUST_BE_THE_SAME
+  ONLY_NEED_ONE_PRICING_POLICY_VALUE
+  PRICING_POLICY_ADJUSTMENT_VALUE_AND_TYPE_MUST_MATCH
+  SELLING_PLAN_DUPLICATE_NAME
+  SELLING_PLAN_DUPLICATE_OPTIONS
+  SELLING_PLAN_FIXED_PRICING_POLICIES_LIMIT
+  REMAINING_BALANCE_CHARGE_EXACT_TIME_REQUIRED
+  CHECKOUT_CHARGE_VALUE_AND_TYPE_MUST_MATCH
+  ONLY_NEED_ONE_CHECKOUT_CHARGE_VALUE
+  REMAINING_BALANCE_CHARGE_EXACT_TIME_NOT_ALLOWED
+  REMAINING_BALANCE_CHARGE_TIME_AFTER_CHECKOUT_MUST_BE_GREATER_THAN_ZERO
+  REMAINING_BALANCE_CHARGE_TRIGGER_ON_FULL_CHECKOUT
+  REMAINING_BALANCE_CHARGE_TRIGGER_NO_REMAINING_BALANCE_ON_PARTIAL_PERCENTAGE_CHECKOUT_CHARGE
+  REMAINING_BALANCE_CHARGE_TRIGGER_NO_REMAINING_BALANCE_ON_PRICE_CHECKOUT_CHARGE
+  FULFILLMENT_EXACT_TIME_REQUIRED
+  FULFILLMENT_EXACT_TIME_NOT_ALLOWED
+  SELLING_PLAN_ANCHORS_NOT_ALLOWED
+  SELLING_PLAN_ANCHORS_REQUIRED
+  MUST_HAVE_EXACTLY_ONE_ANCHOR
+  ONLY_ONE_OF_FIXED_OR_RECURRING_BILLING
+  ONLY_ONE_OF_FIXED_OR_RECURRING_DELIVERY
+  BILLING_POLICY_INTERVAL_TOO_LARGE
+  DELIVERY_POLICY_INTERVAL_TOO_LARGE
+  INVALID_INPUT
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input SellingPlanInput {
+  id: ID
+  name: String
+  description: String
+  billingPolicy: SellingPlanBillingPolicyInput
+  deliveryPolicy: SellingPlanDeliveryPolicyInput
+  inventoryPolicy: SellingPlanInventoryPolicyInput
+  metafields: [MetafieldInput!]
+  pricingPolicies: [SellingPlanPricingPolicyInput!]
+  options: [String!]
+  position: Int
+  category: SellingPlanCategory
+}
+
+enum SellingPlanInterval {
+  DAY
+  WEEK
+  MONTH
+  YEAR
+}
+
+input SellingPlanInventoryPolicyInput {
+  reserve: SellingPlanReserve
+}
+
+union SellingPlanPricingPolicy = SellingPlanFixedPricingPolicy
+
+enum SellingPlanPricingPolicyAdjustmentType {
+  PERCENTAGE
+  FIXED_AMOUNT
+  PRICE
+}
+
+union SellingPlanPricingPolicyAdjustmentValue = MoneyV2 | SellingPlanPricingPolicyPercentageValue
+
+input SellingPlanPricingPolicyInput {
+  recurring: SellingPlanRecurringPricingPolicyInput
+  fixed: SellingPlanFixedPricingPolicyInput
+}
+
+type SellingPlanPricingPolicyPercentageValue {
+  percentage: Float!
+}
+
+input SellingPlanPricingPolicyValueInput {
+  percentage: Float
+  fixedValue: Decimal
+}
+
+type SellingPlanRecurringBillingPolicy {
+  anchors: [SellingPlanAnchor!]!
+  createdAt: DateTime!
+  interval: SellingPlanInterval!
+  intervalCount: Int!
+  maxCycles: Int
+  minCycles: Int
+}
+
+input SellingPlanRecurringBillingPolicyInput {
+  interval: SellingPlanInterval
+  intervalCount: Int
+  anchors: [SellingPlanAnchorInput!]
+  minCycles: Int
+  maxCycles: Int
+}
+
+type SellingPlanRecurringDeliveryPolicy {
+  anchors: [SellingPlanAnchor!]!
+  createdAt: DateTime!
+  cutoff: Int
+  intent: SellingPlanRecurringDeliveryPolicyIntent!
+  interval: SellingPlanInterval!
+  intervalCount: Int!
+  preAnchorBehavior: SellingPlanRecurringDeliveryPolicyPreAnchorBehavior!
+}
+
+input SellingPlanRecurringDeliveryPolicyInput {
+  interval: SellingPlanInterval
+  intervalCount: Int
+  anchors: [SellingPlanAnchorInput!]
+  cutoff: Int
+  intent: SellingPlanRecurringDeliveryPolicyIntent
+  preAnchorBehavior: SellingPlanRecurringDeliveryPolicyPreAnchorBehavior
+}
+
+enum SellingPlanRecurringDeliveryPolicyIntent {
+  FULFILLMENT_BEGIN
+}
+
+enum SellingPlanRecurringDeliveryPolicyPreAnchorBehavior {
+  ASAP
+  NEXT
+}
+
+input SellingPlanRecurringPricingPolicyInput {
+  id: ID
+  adjustmentType: SellingPlanPricingPolicyAdjustmentType
+  adjustmentValue: SellingPlanPricingPolicyValueInput
+  afterCycle: Int!
+}
+
+enum SellingPlanRemainingBalanceChargeTrigger {
+  NO_REMAINING_BALANCE
+  EXACT_TIME
+  TIME_AFTER_CHECKOUT
+  ON_FULFILLMENT
+}
+
+enum SellingPlanReserve {
+  ON_FULFILLMENT
+  ON_SALE
+}
+
+type ShippingLine {
+  id: ID
+  title: String!
+}
+
+input ShippingRefundInput {
+  amount: Money
+  fullRefund: Boolean
+}
+
+type Shop implements Node {
+  billingAddress: ShopAddress! @deprecated
+  contactEmail: String!
+  createdAt: DateTime!
+  currencyCode: CurrencyCode!
+  currencyFormats: CurrencyFormats!
+  description: String
+  email: String!
+  ianaTimezone: String!
+  id: ID!
+  myshopifyDomain: String!
+  name: String!
+  primaryDomain: Domain!
+  updatedAt: DateTime!
+  url: URL!
+}
+
+type ShopAddress {
+  address1: String
+  address2: String
+  city: String
+  company: String
+  country: String
+  countryCodeV2: CountryCode
+  formatted(withCompany: Boolean = true): [String!]!
+  phone: String
+  province: String
+  provinceCode: String
+  zip: String
+}
+
+input StoreCreditRefundInput {
+  amount: MoneyInput!
+  expiresAt: DateTime
+}
+
+enum SubscriptionActor {
+  CUSTOMER
+  MERCHANT
+  PARTNER
+}
+
+type SubscriptionAppliedCodeDiscount {
+  createdAt: DateTime!
+  id: ID!
+  redeemCode: String!
+  rejectionReason: SubscriptionDiscountRejectionReason
+}
+
+input SubscriptionAtomicLineInput {
+  line: SubscriptionLineInput!
+  discounts: [SubscriptionAtomicManualDiscountInput!]
+}
+
+input SubscriptionAtomicManualDiscountInput {
+  title: String
+  value: SubscriptionManualDiscountValueInput
+  recurringCycleLimit: Int
+}
+
+type SubscriptionBillingAttempt implements Node {
+  completedAt: DateTime
+  createdAt: DateTime!
+  errorCode: SubscriptionBillingAttemptErrorCode @deprecated
+  errorMessage: String @deprecated
+  id: ID!
+  idempotencyKey: String!
+  nextActionUrl: URL @deprecated
+  order: Order @deprecated
+  originTime: DateTime
+  paymentGroupId: String
+  paymentSessionId: String
+  ready: Boolean! @deprecated
+  respectInventoryPolicy: Boolean!
+  subscriptionContract: SubscriptionContract!
+}
+
+type SubscriptionBillingAttemptConnection {
+  edges: [SubscriptionBillingAttemptEdge!]!
+  nodes: [SubscriptionBillingAttempt!]!
+  pageInfo: PageInfo!
+}
+
+type SubscriptionBillingAttemptCreatePayload {
+  subscriptionBillingAttempt: SubscriptionBillingAttempt
+  userErrors: [BillingAttemptUserError!]!
+}
+
+type SubscriptionBillingAttemptEdge {
+  cursor: String!
+  node: SubscriptionBillingAttempt!
+}
+
+enum SubscriptionBillingAttemptErrorCode {
+  PAYMENT_METHOD_NOT_FOUND
+  PAYMENT_PROVIDER_IS_NOT_ENABLED
+  INVALID_PAYMENT_METHOD
+  UNEXPECTED_ERROR
+  EXPIRED_PAYMENT_METHOD
+  PAYMENT_METHOD_DECLINED
+  AUTHENTICATION_ERROR
+  TEST_MODE
+  BUYER_CANCELED_PAYMENT_METHOD
+  CUSTOMER_NOT_FOUND
+  CUSTOMER_INVALID
+  INVALID_SHIPPING_ADDRESS
+  INVALID_CUSTOMER_BILLING_AGREEMENT
+  INVOICE_ALREADY_PAID
+  PAYMENT_METHOD_INCOMPATIBLE_WITH_GATEWAY_CONFIG
+  AMOUNT_TOO_SMALL
+  AMOUNT_TOO_LARGE
+  MERCHANT_ACCOUNT_ERROR
+  INVENTORY_ALLOCATIONS_NOT_FOUND
+  INSUFFICIENT_INVENTORY
+  TRANSIENT_ERROR
+  INSUFFICIENT_FUNDS
+  PURCHASE_TYPE_NOT_SUPPORTED
+  PAYPAL_ERROR_GENERAL
+  CARD_NUMBER_INCORRECT
+  FRAUD_SUSPECTED
+  NON_TEST_ORDER_LIMIT_REACHED
+  FREE_GIFT_CARD_NOT_ALLOWED
+  PAYMENT_METHOD_NOT_SPECIFIED
+  INVALID_BILLING_ADDRESS
+  AUTHENTICATION_FAILED
+  AUTHENTICATION_REQUIRED
+  CALL_ISSUER
+  CARD_DECLINED
+  CONFIRMATION_REJECTED
+  DO_NOT_HONOR
+  MERCHANT_RULE
+  OFF_SESSION_REJECTED
+  RETRY_DECLINED
+  TRANSACTION_LIMIT_EXCEEDED
+  INCORRECT_ZIP
+  INVALID_AMOUNT
+  INVALID_CURRENCY
+  INVALID_CVC
+  INVALID_NUMBER
+  PAYMENT_METHOD_UNSUPPORTED
+  INCORRECT_ADDRESS
+  INCORRECT_CVC
+  INCORRECT_NUMBER
+  INCORRECT_PIN
+  EXPIRED_CARD
+  INVALID_EXPIRY_DATE
+  EXPIRED_BUYER_ACTION
+  PROCESSING_ERROR
+  PAYMENT_PROVIDER_ERROR
+  GENERIC_ERROR
+  CANCELLED_PAYMENT
+  INVALID_PURCHASE_TYPE
+  INVALID_REQUEST
+}
+
+input SubscriptionBillingAttemptInput {
+  actor: SubscriptionActor
+  idempotencyKey: String!
+  originTime: DateTime
+  billingCycleSelector: SubscriptionBillingCycleSelector
+  paymentProcessingPolicy: SubscriptionBillingAttemptPaymentProcessingPolicy = FAIL_UNLESS_VALID_PAYMENT_METHOD
+  inventoryPolicy: SubscriptionBillingAttemptInventoryPolicy = PRODUCT_VARIANT_INVENTORY_POLICY
+}
+
+enum SubscriptionBillingAttemptInventoryPolicy {
+  PRODUCT_VARIANT_INVENTORY_POLICY
+  ALLOW_OVERSELLING
+}
+
+enum SubscriptionBillingAttemptPaymentProcessingPolicy {
+  FAIL_UNLESS_VALID_PAYMENT_METHOD
+  SKIP_PAYMENT_AND_CREATE_UNPAID_ORDER
+}
+
+enum SubscriptionBillingAttemptsSortKeys {
+  CREATED_AT
+  ID
+}
+
+type SubscriptionBillingCycle {
+  billingAttemptExpectedDate: DateTime!
+  cycleEndAt: DateTime!
+  cycleIndex: Int!
+  cycleStartAt: DateTime!
+  edited: Boolean!
+  skipped: Boolean!
+  sourceContract: SubscriptionContract!
+  status: SubscriptionBillingCycleBillingCycleStatus!
+}
+
+enum SubscriptionBillingCycleBillingCycleStatus {
+  BILLED
+  UNBILLED
+}
+
+type SubscriptionBillingCycleConnection {
+  edges: [SubscriptionBillingCycleEdge!]!
+  nodes: [SubscriptionBillingCycle!]!
+  pageInfo: PageInfo!
+}
+
+type SubscriptionBillingCycleEdge {
+  cursor: String!
+  node: SubscriptionBillingCycle!
+}
+
+input SubscriptionBillingCycleInput {
+  contractId: ID!
+  selector: SubscriptionBillingCycleSelector!
+}
+
+input SubscriptionBillingCycleSelector {
+  index: Int
+  date: DateTime
+}
+
+type SubscriptionBillingCycleSkipPayload {
+  billingCycle: SubscriptionBillingCycle
+  userErrors: [SubscriptionBillingCycleSkipUserError!]!
+}
+
+type SubscriptionBillingCycleSkipUserError {
+  code: SubscriptionBillingCycleSkipUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum SubscriptionBillingCycleSkipUserErrorCode {
+  INVALID
+}
+
+type SubscriptionBillingCycleUnskipPayload {
+  billingCycle: SubscriptionBillingCycle
+  userErrors: [SubscriptionBillingCycleUnskipUserError!]!
+}
+
+type SubscriptionBillingCycleUnskipUserError {
+  code: SubscriptionBillingCycleUnskipUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum SubscriptionBillingCycleUnskipUserErrorCode {
+  INVALID
+}
+
+input SubscriptionBillingCyclesDateRangeSelector {
+  startDate: DateTime!
+  endDate: DateTime!
+}
+
+input SubscriptionBillingCyclesIndexRangeSelector {
+  startIndex: Int!
+  endIndex: Int!
+}
+
+enum SubscriptionBillingCyclesSortKeys {
+  CYCLE_INDEX
+  ID
+}
+
+type SubscriptionBillingPolicy {
+  anchors: [SellingPlanAnchor!]!
+  interval: SellingPlanInterval!
+  intervalCount: Int!
+  maxCycles: Int
+  minCycles: Int
+}
+
+input SubscriptionBillingPolicyInput {
+  interval: SellingPlanInterval!
+  intervalCount: Int!
+  minCycles: Int
+  maxCycles: Int
+  anchors: [SellingPlanAnchorInput!] = []
+}
+
+type SubscriptionContract implements Node {
+  billingAttempts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionBillingAttemptConnection!
+  billingPolicy: SubscriptionBillingPolicy!
+  createdAt: DateTime!
+  currencyCode: CurrencyCode!
+  customAttributes: [Attribute!]!
+  customer: Customer
+  customerPaymentMethod(showRevoked: Boolean = false): CustomerPaymentMethod
+  deliveryMethod: SubscriptionDeliveryMethod
+  deliveryPolicy: SubscriptionDeliveryPolicy!
+  deliveryPrice: MoneyV2!
+  discounts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionManualDiscountConnection!
+  id: ID!
+  lastBillingAttemptErrorType: SubscriptionContractLastBillingErrorType
+  lastPaymentStatus: SubscriptionContractLastPaymentStatus
+  lineCount: Int! @deprecated
+  lines(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionLineConnection!
+  linesCount: Count
+  nextBillingDate: DateTime
+  note: String
+  orders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): OrderConnection!
+  originOrder: Order
+  revisionId: UnsignedInt64!
+  status: SubscriptionContractSubscriptionStatus!
+  updatedAt: DateTime!
+}
+
+input SubscriptionContractAtomicCreateInput {
+  actor: SubscriptionActor
+  customerId: ID!
+  nextBillingDate: DateTime!
+  currencyCode: CurrencyCode!
+  contract: SubscriptionDraftInput!
+  lines: [SubscriptionAtomicLineInput!]!
+  discountCodes: [String!] = []
+}
+
+type SubscriptionContractAtomicCreatePayload {
+  contract: SubscriptionContract
+  userErrors: [SubscriptionDraftUserError!]!
+}
+
+type SubscriptionContractConnection {
+  edges: [SubscriptionContractEdge!]!
+  nodes: [SubscriptionContract!]!
+  pageInfo: PageInfo!
+}
+
+input SubscriptionContractCreateInput {
+  actor: SubscriptionActor
+  customerId: ID!
+  nextBillingDate: DateTime!
+  currencyCode: CurrencyCode!
+  contract: SubscriptionDraftInput!
+}
+
+type SubscriptionContractCreatePayload {
+  draft: SubscriptionDraft
+  userErrors: [SubscriptionDraftUserError!]!
+}
+
+type SubscriptionContractEdge {
+  cursor: String!
+  node: SubscriptionContract!
+}
+
+enum SubscriptionContractErrorCode {
+  INVALID
+}
+
+enum SubscriptionContractLastBillingErrorType {
+  PAYMENT_ERROR
+  CUSTOMER_ERROR
+  INVENTORY_ERROR
+  OTHER
+}
+
+enum SubscriptionContractLastPaymentStatus {
+  SUCCEEDED
+  FAILED
+}
+
+type SubscriptionContractSetNextBillingDatePayload {
+  contract: SubscriptionContract
+  userErrors: [SubscriptionContractUserError!]!
+}
+
+enum SubscriptionContractSubscriptionStatus {
+  ACTIVE
+  PAUSED
+  CANCELLED
+  EXPIRED
+  FAILED
+}
+
+type SubscriptionContractUpdatePayload {
+  draft: SubscriptionDraft
+  userErrors: [SubscriptionDraftUserError!]!
+}
+
+type SubscriptionContractUserError {
+  code: SubscriptionContractErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum SubscriptionContractsSortKeys {
+  CREATED_AT
+  ID
+  STATUS
+  UPDATED_AT
+}
+
+union SubscriptionDeliveryMethod = SubscriptionDeliveryMethodShipping
+
+input SubscriptionDeliveryMethodInput {
+  shipping: SubscriptionDeliveryMethodShippingInput
+  localDelivery: SubscriptionDeliveryMethodLocalDeliveryInput
+  pickup: SubscriptionDeliveryMethodPickupInput
+}
+
+input SubscriptionDeliveryMethodLocalDeliveryInput {
+  address: MailingAddressInput
+  localDeliveryOption: SubscriptionDeliveryMethodLocalDeliveryOptionInput
+}
+
+input SubscriptionDeliveryMethodLocalDeliveryOptionInput {
+  title: String
+  presentmentTitle: String
+  description: String
+  code: String
+  phone: String!
+  instructions: String
+}
+
+input SubscriptionDeliveryMethodPickupInput {
+  pickupOption: SubscriptionDeliveryMethodPickupOptionInput
+}
+
+input SubscriptionDeliveryMethodPickupOptionInput {
+  title: String
+  presentmentTitle: String
+  description: String
+  code: String
+  locationId: ID!
+}
+
+type SubscriptionDeliveryMethodShipping {
+  address: MailingAddress!
+  shippingOption: SubscriptionDeliveryMethodShippingOption!
+}
+
+input SubscriptionDeliveryMethodShippingInput {
+  address: MailingAddressInput
+  shippingOption: SubscriptionDeliveryMethodShippingOptionInput
+}
+
+type SubscriptionDeliveryMethodShippingOption {
+  code: String
+  description: String
+  presentmentTitle: String
+  title: String
+}
+
+input SubscriptionDeliveryMethodShippingOptionInput {
+  title: String
+  presentmentTitle: String
+  description: String
+  code: String
+  carrierServiceId: ID
+}
+
+type SubscriptionDeliveryPolicy {
+  anchors: [SellingPlanAnchor!]!
+  interval: SellingPlanInterval!
+  intervalCount: Int!
+}
+
+input SubscriptionDeliveryPolicyInput {
+  interval: SellingPlanInterval!
+  intervalCount: Int!
+  anchors: [SellingPlanAnchorInput!] = []
+}
+
+union SubscriptionDiscount = SubscriptionAppliedCodeDiscount | SubscriptionManualDiscount
+
+type SubscriptionDiscountAllocation {
+  amount: MoneyV2!
+  discount: SubscriptionDiscount!
+}
+
+type SubscriptionDiscountConnection {
+  edges: [SubscriptionDiscountEdge!]!
+  nodes: [SubscriptionDiscount!]!
+  pageInfo: PageInfo!
+}
+
+type SubscriptionDiscountEdge {
+  cursor: String!
+  node: SubscriptionDiscount!
+}
+
+type SubscriptionDiscountEntitledLines {
+  all: Boolean!
+  lines(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionLineConnection!
+}
+
+type SubscriptionDiscountFixedAmountValue {
+  amount: MoneyV2!
+  appliesOnEachItem: Boolean!
+}
+
+type SubscriptionDiscountPercentageValue {
+  percentage: Int!
+}
+
+enum SubscriptionDiscountRejectionReason {
+  NOT_FOUND
+  NO_ENTITLED_LINE_ITEMS
+  QUANTITY_NOT_IN_RANGE
+  PURCHASE_NOT_IN_RANGE
+  CUSTOMER_NOT_ELIGIBLE
+  USAGE_LIMIT_REACHED
+  CUSTOMER_USAGE_LIMIT_REACHED
+  CURRENTLY_INACTIVE
+  NO_ENTITLED_SHIPPING_LINES
+  INCOMPATIBLE_PURCHASE_TYPE
+  INTERNAL_ERROR
+}
+
+union SubscriptionDiscountValue = SubscriptionDiscountFixedAmountValue | SubscriptionDiscountPercentageValue
+
+type SubscriptionDraft implements Node {
+  billingPolicy: SubscriptionBillingPolicy!
+  currencyCode: CurrencyCode!
+  customAttributes: [Attribute!]!
+  customer: Customer!
+  deliveryMethod: SubscriptionDeliveryMethod
+  deliveryPolicy: SubscriptionDeliveryPolicy!
+  deliveryPrice: MoneyV2
+  discounts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionDiscountConnection!
+  id: ID!
+  lines(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionLineConnection!
+  linesAdded(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionLineConnection!
+  linesRemoved(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionLineConnection!
+  nextBillingDate: DateTime
+  note: String
+  originalContract: SubscriptionContract
+  status: SubscriptionContractSubscriptionStatus
+}
+
+type SubscriptionDraftCommitPayload {
+  contract: SubscriptionContract
+  userErrors: [SubscriptionDraftUserError!]!
+}
+
+type SubscriptionDraftDiscountCodeApplyPayload {
+  appliedDiscount: SubscriptionAppliedCodeDiscount
+  draft: SubscriptionDraft
+  userErrors: [SubscriptionDraftUserError!]!
+}
+
+type SubscriptionDraftDiscountRemovePayload {
+  discountRemoved: SubscriptionDiscount
+  draft: SubscriptionDraft
+  userErrors: [SubscriptionDraftUserError!]!
+}
+
+enum SubscriptionDraftErrorCode {
+  ALREADY_REMOVED
+  PRESENCE
+  COMMITTED
+  NOT_IN_RANGE
+  NOT_AN_INTEGER
+  SELLING_PLAN_MAX_CYCLES_MUST_BE_GREATER_THAN_MIN_CYCLES
+  DELIVERY_MUST_BE_MULTIPLE_OF_BILLING
+  INVALID_BILLING_DATE
+  INVALID_NOTE_LENGTH
+  INVALID_LINES
+  NO_ENTITLED_LINES
+  CUSTOMER_DOES_NOT_EXIST
+  CUSTOMER_MISMATCH
+  DELIVERY_METHOD_REQUIRED
+  MISSING_LOCAL_DELIVERY_OPTIONS
+  CYCLE_DISCOUNTS_UNIQUE_AFTER_CYCLE
+  INVALID_ADJUSTMENT_TYPE
+  INVALID_ADJUSTMENT_VALUE
+  STALE_CONTRACT
+  TOO_MANY_LINES
+  TOO_MANY_DISCOUNTS
+  CURRENCY_NOT_ENABLED
+  HAS_FUTURE_EDITS
+  BILLING_CYCLE_PRESENT
+  BILLING_CYCLE_ABSENT
+  BILLING_CYCLE_CONTRACT_DRAFT_DELIVERY_POLICY_INVALID
+  BILLING_CYCLE_CONTRACT_DRAFT_BILLING_POLICY_INVALID
+  CONCATENATION_BILLING_CYCLE_CONTRACT_DRAFT_REQUIRED
+  CONCATENATION_UNCOMMITTED_CONTRACT_DRAFT
+  DUPLICATE_CONCATENATED_CONTRACTS
+  UPCOMING_CYCLE_LIMIT_EXCEEDED
+  CYCLE_INDEX_OUT_OF_RANGE
+  CYCLE_START_DATE_OUT_OF_RANGE
+  CYCLE_SELECTOR_VALIDATE_ONE_OF
+  EXCEEDED_MAX_CONCATENATED_CONTRACTS
+  CUSTOMER_REDACTED
+  MISSING_CUSTOMER_PAYMENT_METHOD
+  INVALID
+  BLANK
+  GREATER_THAN
+  GREATER_THAN_OR_EQUAL_TO
+  LESS_THAN
+  LESS_THAN_OR_EQUAL_TO
+  TOO_LONG
+  TOO_SHORT
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input SubscriptionDraftInput {
+  status: SubscriptionContractSubscriptionStatus
+  paymentMethodId: ID
+  nextBillingDate: DateTime
+  billingPolicy: SubscriptionBillingPolicyInput
+  deliveryPolicy: SubscriptionDeliveryPolicyInput
+  deliveryPrice: Decimal
+  deliveryMethod: SubscriptionDeliveryMethodInput
+  note: String
+  customAttributes: [AttributeInput!]
+}
+
+type SubscriptionDraftLineAddPayload {
+  draft: SubscriptionDraft
+  lineAdded: SubscriptionLine
+  userErrors: [SubscriptionDraftUserError!]!
+}
+
+type SubscriptionDraftLineRemovePayload {
+  discountsUpdated: [SubscriptionManualDiscount!]
+  draft: SubscriptionDraft
+  lineRemoved: SubscriptionLine
+  userErrors: [SubscriptionDraftUserError!]!
+}
+
+type SubscriptionDraftLineUpdatePayload {
+  draft: SubscriptionDraft
+  lineUpdated: SubscriptionLine
+  userErrors: [SubscriptionDraftUserError!]!
+}
+
+type SubscriptionDraftUpdatePayload {
+  draft: SubscriptionDraft
+  userErrors: [SubscriptionDraftUserError!]!
+}
+
+type SubscriptionDraftUserError {
+  code: SubscriptionDraftErrorCode
+  field: [String!]
+  message: String!
+}
+
+type SubscriptionLine {
+  currentPrice: MoneyV2!
+  customAttributes: [Attribute!]!
+  discountAllocations: [SubscriptionDiscountAllocation!]!
+  id: ID!
+  lineDiscountedPrice: MoneyV2!
+  productId: ID
+  quantity: Int!
+  requiresShipping: Boolean!
+  sellingPlanId: ID
+  sellingPlanName: String
+  sku: String
+  taxable: Boolean!
+  title: String!
+  variantId: ID
+  variantImage: Image
+  variantTitle: String
+}
+
+type SubscriptionLineConnection {
+  edges: [SubscriptionLineEdge!]!
+  nodes: [SubscriptionLine!]!
+  pageInfo: PageInfo!
+}
+
+type SubscriptionLineEdge {
+  cursor: String!
+  node: SubscriptionLine!
+}
+
+input SubscriptionLineInput {
+  productVariantId: ID!
+  quantity: Int!
+  currentPrice: Decimal!
+  customAttributes: [AttributeInput!]
+  sellingPlanId: ID
+  sellingPlanName: String
+  pricingPolicy: SubscriptionPricingPolicyInput
+}
+
+input SubscriptionLineUpdateInput {
+  productVariantId: ID
+  quantity: Int
+  sellingPlanId: ID
+  sellingPlanName: String
+  currentPrice: Decimal
+  customAttributes: [AttributeInput!]
+  pricingPolicy: SubscriptionPricingPolicyInput
+}
+
+type SubscriptionManualDiscount {
+  createdAt: DateTime!
+  entitledLines: SubscriptionDiscountEntitledLines!
+  id: ID!
+  recurringCycleLimit: Int
+  rejectionReason: SubscriptionDiscountRejectionReason
+  targetType: DiscountTargetType!
+  title: String
+  type: DiscountType!
+  usageCount: Int!
+  value: SubscriptionDiscountValue!
+}
+
+type SubscriptionManualDiscountConnection {
+  edges: [SubscriptionManualDiscountEdge!]!
+  nodes: [SubscriptionManualDiscount!]!
+  pageInfo: PageInfo!
+}
+
+type SubscriptionManualDiscountEdge {
+  cursor: String!
+  node: SubscriptionManualDiscount!
+}
+
+input SubscriptionManualDiscountFixedAmountInput {
+  amount: Float
+  appliesOnEachItem: Boolean
+}
+
+input SubscriptionManualDiscountValueInput {
+  percentage: Int
+  fixedAmount: SubscriptionManualDiscountFixedAmountInput
+}
+
+input SubscriptionPricingPolicyCycleDiscountsInput {
+  afterCycle: Int!
+  adjustmentType: SellingPlanPricingPolicyAdjustmentType!
+  adjustmentValue: SellingPlanPricingPolicyValueInput!
+  computedPrice: Decimal!
+}
+
+input SubscriptionPricingPolicyInput {
+  basePrice: Decimal!
+  cycleDiscounts: [SubscriptionPricingPolicyCycleDiscountsInput!]!
+}
+
+type TagsAddPayload {
+  node: Node
+  userErrors: [UserError!]!
+}
+
+type TagsRemovePayload {
+  node: Node
+  userErrors: [UserError!]!
+}
+
+enum TaxExemption {
+  CA_STATUS_CARD_EXEMPTION
+  CA_BC_RESELLER_EXEMPTION
+  CA_MB_RESELLER_EXEMPTION
+  CA_SK_RESELLER_EXEMPTION
+  CA_SK_VPT_RESELLER_EXEMPTION
+  CA_NL_VPT_RESELLER_EXEMPTION
+  CA_DIPLOMAT_EXEMPTION
+  CA_BC_COMMERCIAL_FISHERY_EXEMPTION
+  CA_MB_COMMERCIAL_FISHERY_EXEMPTION
+  CA_NS_COMMERCIAL_FISHERY_EXEMPTION
+  CA_PE_COMMERCIAL_FISHERY_EXEMPTION
+  CA_SK_COMMERCIAL_FISHERY_EXEMPTION
+  CA_BC_PRODUCTION_AND_MACHINERY_EXEMPTION
+  CA_SK_PRODUCTION_AND_MACHINERY_EXEMPTION
+  CA_BC_SUB_CONTRACTOR_EXEMPTION
+  CA_SK_SUB_CONTRACTOR_EXEMPTION
+  CA_BC_CONTRACTOR_EXEMPTION
+  CA_SK_CONTRACTOR_EXEMPTION
+  CA_ON_PURCHASE_EXEMPTION
+  CA_MB_FARMER_EXEMPTION
+  CA_NS_FARMER_EXEMPTION
+  CA_SK_FARMER_EXEMPTION
+  EU_REVERSE_CHARGE_EXEMPTION_RULE
+  US_AL_RESELLER_EXEMPTION
+  US_AK_RESELLER_EXEMPTION
+  US_AZ_RESELLER_EXEMPTION
+  US_AR_RESELLER_EXEMPTION
+  US_CA_RESELLER_EXEMPTION
+  US_CO_RESELLER_EXEMPTION
+  US_CT_RESELLER_EXEMPTION
+  US_DE_RESELLER_EXEMPTION
+  US_FL_RESELLER_EXEMPTION
+  US_GA_RESELLER_EXEMPTION
+  US_HI_RESELLER_EXEMPTION
+  US_ID_RESELLER_EXEMPTION
+  US_IL_RESELLER_EXEMPTION
+  US_IN_RESELLER_EXEMPTION
+  US_IA_RESELLER_EXEMPTION
+  US_KS_RESELLER_EXEMPTION
+  US_KY_RESELLER_EXEMPTION
+  US_LA_RESELLER_EXEMPTION
+  US_ME_RESELLER_EXEMPTION
+  US_MD_RESELLER_EXEMPTION
+  US_MA_RESELLER_EXEMPTION
+  US_MI_RESELLER_EXEMPTION
+  US_MN_RESELLER_EXEMPTION
+  US_MS_RESELLER_EXEMPTION
+  US_MO_RESELLER_EXEMPTION
+  US_MT_RESELLER_EXEMPTION
+  US_NE_RESELLER_EXEMPTION
+  US_NV_RESELLER_EXEMPTION
+  US_NH_RESELLER_EXEMPTION
+  US_NJ_RESELLER_EXEMPTION
+  US_NM_RESELLER_EXEMPTION
+  US_NY_RESELLER_EXEMPTION
+  US_NC_RESELLER_EXEMPTION
+  US_ND_RESELLER_EXEMPTION
+  US_OH_RESELLER_EXEMPTION
+  US_OK_RESELLER_EXEMPTION
+  US_OR_RESELLER_EXEMPTION
+  US_PA_RESELLER_EXEMPTION
+  US_RI_RESELLER_EXEMPTION
+  US_SC_RESELLER_EXEMPTION
+  US_SD_RESELLER_EXEMPTION
+  US_TN_RESELLER_EXEMPTION
+  US_TX_RESELLER_EXEMPTION
+  US_UT_RESELLER_EXEMPTION
+  US_VT_RESELLER_EXEMPTION
+  US_VA_RESELLER_EXEMPTION
+  US_WA_RESELLER_EXEMPTION
+  US_WV_RESELLER_EXEMPTION
+  US_WI_RESELLER_EXEMPTION
+  US_WY_RESELLER_EXEMPTION
+  US_DC_RESELLER_EXEMPTION
+}
+
+scalar URL
+
+input UniqueMetafieldValueInput {
+  namespace: String
+  key: String!
+  value: String!
+}
+
+input UnitPriceMeasurementInput {
+  quantityValue: Float
+  quantityUnit: UnitPriceMeasurementMeasuredUnit
+  referenceValue: Int
+  referenceUnit: UnitPriceMeasurementMeasuredUnit
+}
+
+enum UnitPriceMeasurementMeasuredUnit {
+  ML
+  CL
+  L
+  M3
+  FLOZ
+  PT
+  QT
+  GAL
+  MG
+  G
+  KG
+  OZ
+  LB
+  MM
+  CM
+  M
+  IN
+  FT
+  YD
+  M2
+  FT2
+  ITEM
+  UNKNOWN
+}
+
+scalar UnsignedInt64
+
+type UserError {
+  field: [String!]
+  message: String!
+  code: String
+}
+
+input VariantOptionValueInput {
+  id: ID
+  name: String
+  linkedMetafieldValue: String
+  optionId: ID
+  optionName: String
+}
+
+type Video implements Media & Node {
+  alt: String
+  createdAt: DateTime!
+  id: ID!
+  mediaContentType: MediaContentType!
+  mediaErrors: [MediaError!]!
+  mediaWarnings: [MediaWarning!]!
+  preview: MediaPreviewImage
+  sources: [VideoSource!]!
+  status: MediaStatus!
+  updatedAt: DateTime!
+}
+
+type VideoSource {
+  fileSize: Int
+  format: String!
+  height: Int!
+  mimeType: String!
+  url: String!
+  width: Int!
+}
+
+type WebhookEventBridgeEndpoint {
+  arn: ARN!
+}
+
+type WebhookHttpEndpoint {
+  callbackUrl: URL!
+}
+
+type WebhookPubSubEndpoint {
+  pubSubProject: String!
+  pubSubTopic: String!
+}
+
+type WebhookSubscription implements Node {
+  callbackUrl: URL! @deprecated
+  createdAt: DateTime!
+  endpoint: WebhookSubscriptionEndpoint! @deprecated
+  filter: String
+  format: WebhookSubscriptionFormat!
+  id: ID!
+  includeFields: [String!]!
+  legacyResourceId: UnsignedInt64!
+  metafieldNamespaces: [String!]!
+  name: String
+  topic: WebhookSubscriptionTopic!
+  updatedAt: DateTime!
+  uri: String!
+}
+
+type WebhookSubscriptionConnection {
+  edges: [WebhookSubscriptionEdge!]!
+  nodes: [WebhookSubscription!]!
+  pageInfo: PageInfo!
+}
+
+type WebhookSubscriptionCreatePayload {
+  userErrors: [UserError!]!
+  webhookSubscription: WebhookSubscription
+}
+
+type WebhookSubscriptionDeletePayload {
+  deletedWebhookSubscriptionId: ID
+  userErrors: [UserError!]!
+}
+
+type WebhookSubscriptionEdge {
+  cursor: String!
+  node: WebhookSubscription!
+}
+
+union WebhookSubscriptionEndpoint = WebhookEventBridgeEndpoint | WebhookHttpEndpoint | WebhookPubSubEndpoint
+
+enum WebhookSubscriptionFormat {
+  JSON
+  XML
+}
+
+input WebhookSubscriptionInput {
+  format: WebhookSubscriptionFormat
+  includeFields: [String!]
+  filter: String
+  metafieldNamespaces: [String!]
+  metafields: [HasMetafieldsMetafieldIdentifierInput!]
+  name: String
+  uri: String
+}
+
+enum WebhookSubscriptionSortKeys {
+  CREATED_AT
+  ID
+}
+
+enum WebhookSubscriptionTopic {
+  TAX_SUMMARIES_CREATE
+  APP_UNINSTALLED
+  APP_SCOPES_UPDATE
+  CARTS_CREATE
+  CARTS_UPDATE
+  CHANNELS_DELETE
+  CHECKOUTS_CREATE
+  CHECKOUTS_DELETE
+  CHECKOUTS_UPDATE
+  CUSTOMER_PAYMENT_METHODS_CREATE
+  CUSTOMER_PAYMENT_METHODS_UPDATE
+  CUSTOMER_PAYMENT_METHODS_REVOKE
+  COLLECTION_LISTINGS_ADD
+  COLLECTION_LISTINGS_REMOVE
+  COLLECTION_LISTINGS_UPDATE
+  COLLECTION_PUBLICATIONS_CREATE
+  COLLECTION_PUBLICATIONS_DELETE
+  COLLECTION_PUBLICATIONS_UPDATE
+  COLLECTIONS_CREATE
+  COLLECTIONS_DELETE
+  COLLECTIONS_UPDATE
+  CUSTOMER_GROUPS_CREATE
+  CUSTOMER_GROUPS_DELETE
+  CUSTOMER_GROUPS_UPDATE
+  CUSTOMERS_CREATE
+  CUSTOMERS_DELETE
+  CUSTOMERS_DISABLE
+  CUSTOMERS_ENABLE
+  CUSTOMERS_UPDATE
+  CUSTOMERS_PURCHASING_SUMMARY
+  CUSTOMERS_MARKETING_CONSENT_UPDATE
+  CUSTOMERS_WHATS_APP_MARKETING_CONSENT_UPDATE
+  CUSTOMER_TAGS_ADDED
+  CUSTOMER_TAGS_REMOVED
+  CUSTOMERS_EMAIL_MARKETING_CONSENT_UPDATE
+  DISPUTES_CREATE
+  DISPUTES_UPDATE
+  DRAFT_ORDERS_CREATE
+  DRAFT_ORDERS_DELETE
+  DRAFT_ORDERS_UPDATE
+  FULFILLMENT_EVENTS_CREATE
+  FULFILLMENT_EVENTS_DELETE
+  FULFILLMENTS_CREATE
+  FULFILLMENTS_UPDATE
+  ORDER_TRANSACTIONS_CREATE
+  ORDERS_CANCELLED
+  ORDERS_CREATE
+  ORDERS_DELETE
+  ORDERS_EDITED
+  ORDERS_FULFILLED
+  ORDERS_PAID
+  ORDERS_PARTIALLY_FULFILLED
+  ORDERS_UPDATED
+  ORDERS_LINK_REQUESTED
+  FULFILLMENT_ORDERS_MOVED
+  FULFILLMENT_ORDERS_HOLD_RELEASED
+  FULFILLMENT_ORDERS_SCHEDULED_FULFILLMENT_ORDER_READY
+  FULFILLMENT_HOLDS_RELEASED
+  FULFILLMENT_ORDERS_ORDER_ROUTING_COMPLETE
+  FULFILLMENT_ORDERS_CANCELLED
+  FULFILLMENT_ORDERS_FULFILLMENT_SERVICE_FAILED_TO_COMPLETE
+  FULFILLMENT_ORDERS_FULFILLMENT_REQUEST_REJECTED
+  FULFILLMENT_ORDERS_CANCELLATION_REQUEST_SUBMITTED
+  FULFILLMENT_ORDERS_CANCELLATION_REQUEST_ACCEPTED
+  FULFILLMENT_ORDERS_CANCELLATION_REQUEST_REJECTED
+  FULFILLMENT_ORDERS_FULFILLMENT_REQUEST_SUBMITTED
+  FULFILLMENT_ORDERS_FULFILLMENT_REQUEST_ACCEPTED
+  FULFILLMENT_HOLDS_ADDED
+  FULFILLMENT_ORDERS_LINE_ITEMS_PREPARED_FOR_LOCAL_DELIVERY
+  FULFILLMENT_ORDERS_PLACED_ON_HOLD
+  FULFILLMENT_ORDERS_MERGED
+  FULFILLMENT_ORDERS_SPLIT
+  FULFILLMENT_ORDERS_PROGRESS_REPORTED
+  FULFILLMENT_ORDERS_MANUALLY_REPORTED_PROGRESS_STOPPED
+  PRODUCT_LISTINGS_ADD
+  PRODUCT_LISTINGS_REMOVE
+  PRODUCT_LISTINGS_UPDATE
+  SCHEDULED_PRODUCT_LISTINGS_ADD
+  SCHEDULED_PRODUCT_LISTINGS_UPDATE
+  SCHEDULED_PRODUCT_LISTINGS_REMOVE
+  PRODUCT_PUBLICATIONS_CREATE
+  PRODUCT_PUBLICATIONS_DELETE
+  PRODUCT_PUBLICATIONS_UPDATE
+  PRODUCTS_CREATE
+  PRODUCTS_DELETE
+  PRODUCTS_UPDATE
+  REFUNDS_CREATE
+  SEGMENTS_CREATE
+  SEGMENTS_DELETE
+  SEGMENTS_UPDATE
+  SHIPPING_ADDRESSES_CREATE
+  SHIPPING_ADDRESSES_UPDATE
+  SHOP_UPDATE
+  TAX_PARTNERS_UPDATE
+  TAX_SERVICES_CREATE
+  TAX_SERVICES_UPDATE
+  THEMES_CREATE
+  THEMES_DELETE
+  THEMES_PUBLISH
+  THEMES_UPDATE
+  VARIANTS_IN_STOCK
+  VARIANTS_OUT_OF_STOCK
+  INVENTORY_LEVELS_CONNECT
+  INVENTORY_LEVELS_UPDATE
+  INVENTORY_LEVELS_DISCONNECT
+  INVENTORY_ITEMS_CREATE
+  INVENTORY_ITEMS_UPDATE
+  INVENTORY_ITEMS_DELETE
+  LOCATIONS_ACTIVATE
+  LOCATIONS_DEACTIVATE
+  LOCATIONS_CREATE
+  LOCATIONS_UPDATE
+  LOCATIONS_DELETE
+  TENDER_TRANSACTIONS_CREATE
+  APP_PURCHASES_ONE_TIME_UPDATE
+  APP_SUBSCRIPTIONS_APPROACHING_CAPPED_AMOUNT
+  APP_SUBSCRIPTIONS_UPDATE
+  LOCALES_CREATE
+  LOCALES_UPDATE
+  LOCALES_DESTROY
+  MACHINE_TRANSLATION_BATCH_COMPLETED
+  DOMAINS_CREATE
+  DOMAINS_UPDATE
+  DOMAINS_DESTROY
+  SUBSCRIPTION_CONTRACTS_CREATE
+  SUBSCRIPTION_CONTRACTS_UPDATE
+  SUBSCRIPTION_BILLING_CYCLE_EDITS_CREATE
+  SUBSCRIPTION_BILLING_CYCLE_EDITS_UPDATE
+  SUBSCRIPTION_BILLING_CYCLE_EDITS_DELETE
+  PROFILES_CREATE
+  PROFILES_UPDATE
+  PROFILES_DELETE
+  SUBSCRIPTION_BILLING_ATTEMPTS_SUCCESS
+  SUBSCRIPTION_BILLING_ATTEMPTS_FAILURE
+  SUBSCRIPTION_BILLING_ATTEMPTS_CHALLENGED
+  RETURNS_CANCEL
+  RETURNS_CLOSE
+  RETURNS_REOPEN
+  RETURNS_REQUEST
+  RETURNS_APPROVE
+  RETURNS_UPDATE
+  RETURNS_PROCESS
+  RETURNS_DECLINE
+  REVERSE_DELIVERIES_ATTACH_DELIVERABLE
+  REVERSE_FULFILLMENT_ORDERS_DISPOSE
+  PAYMENT_TERMS_CREATE
+  PAYMENT_TERMS_DELETE
+  PAYMENT_TERMS_UPDATE
+  PAYMENT_SCHEDULES_DUE
+  SELLING_PLAN_GROUPS_CREATE
+  SELLING_PLAN_GROUPS_UPDATE
+  SELLING_PLAN_GROUPS_DELETE
+  BULK_OPERATIONS_FINISH
+  PRODUCT_FEEDS_CREATE
+  PRODUCT_FEEDS_UPDATE
+  PRODUCT_FEEDS_INCREMENTAL_SYNC
+  PRODUCT_FEEDS_FULL_SYNC
+  PRODUCT_FEEDS_FULL_SYNC_FINISH
+  MARKETS_CREATE
+  MARKETS_UPDATE
+  MARKETS_DELETE
+  ORDERS_RISK_ASSESSMENT_CHANGED
+  ORDERS_SHOPIFY_PROTECT_ELIGIBILITY_CHANGED
+  FINANCE_KYC_INFORMATION_UPDATE
+  FULFILLMENT_ORDERS_RESCHEDULED
+  PUBLICATIONS_DELETE
+  AUDIT_EVENTS_ADMIN_API_ACTIVITY
+  FULFILLMENT_ORDERS_LINE_ITEMS_PREPARED_FOR_PICKUP
+  COMPANIES_CREATE
+  COMPANIES_UPDATE
+  COMPANIES_DELETE
+  COMPANY_LOCATIONS_CREATE
+  COMPANY_LOCATIONS_UPDATE
+  COMPANY_LOCATIONS_DELETE
+  COMPANY_CONTACTS_CREATE
+  COMPANY_CONTACTS_UPDATE
+  COMPANY_CONTACTS_DELETE
+  CUSTOMERS_MERGE
+  INVENTORY_TRANSFERS_ADD_ITEMS
+  INVENTORY_TRANSFERS_UPDATE_ITEM_QUANTITIES
+  INVENTORY_TRANSFERS_REMOVE_ITEMS
+  INVENTORY_TRANSFERS_READY_TO_SHIP
+  INVENTORY_TRANSFERS_CANCEL
+  INVENTORY_TRANSFERS_COMPLETE
+  INVENTORY_TRANSFERS_UPDATED
+  INVENTORY_SHIPMENTS_DELETE
+  INVENTORY_SHIPMENTS_CREATE
+  INVENTORY_SHIPMENTS_MARK_IN_TRANSIT
+  INVENTORY_SHIPMENTS_UPDATE_TRACKING
+  INVENTORY_SHIPMENTS_ADD_ITEMS
+  INVENTORY_SHIPMENTS_UPDATE_ITEM_QUANTITIES
+  INVENTORY_SHIPMENTS_REMOVE_ITEMS
+  INVENTORY_SHIPMENTS_RECEIVE_ITEMS
+  CUSTOMER_ACCOUNT_SETTINGS_UPDATE
+  CUSTOMER_JOINED_SEGMENT
+  CUSTOMER_LEFT_SEGMENT
+  COMPANY_CONTACT_ROLES_ASSIGN
+  COMPANY_CONTACT_ROLES_REVOKE
+  SUBSCRIPTION_CONTRACTS_ACTIVATE
+  SUBSCRIPTION_CONTRACTS_PAUSE
+  SUBSCRIPTION_CONTRACTS_CANCEL
+  SUBSCRIPTION_CONTRACTS_FAIL
+  SUBSCRIPTION_CONTRACTS_EXPIRE
+  SUBSCRIPTION_CONTRACT_CALCULATIONS_SUCCEED
+  SUBSCRIPTION_CONTRACT_CALCULATIONS_FAIL
+  SUBSCRIPTION_BILLING_CYCLES_SKIP
+  SUBSCRIPTION_BILLING_CYCLES_UNSKIP
+  METAOBJECTS_CREATE
+  METAOBJECTS_UPDATE
+  METAOBJECTS_DELETE
+  FINANCE_APP_STAFF_MEMBER_GRANT
+  FINANCE_APP_STAFF_MEMBER_REVOKE
+  FINANCE_APP_STAFF_MEMBER_DELETE
+  FINANCE_APP_STAFF_MEMBER_UPDATE
+  ROLLOUTS_CREATE
+  ROLLOUTS_DELETE
+  ROLLOUTS_RESOURCE_CHANGE_ADDED
+  ROLLOUTS_RESOURCE_CHANGE_REMOVED
+  ROLLOUTS_RESOURCE_CHANGE_UPDATED
+  ROLLOUTS_UPDATE
+  DISCOUNTS_CREATE
+  DISCOUNTS_UPDATE
+  DISCOUNTS_DELETE
+  DISCOUNTS_REDEEMCODE_ADDED
+  DISCOUNTS_REDEEMCODE_REMOVED
+  METAFIELD_DEFINITIONS_CREATE
+  METAFIELD_DEFINITIONS_UPDATE
+  METAFIELD_DEFINITIONS_DELETE
+  DELIVERY_PROMISE_SETTINGS_UPDATE
+  MARKETS_BACKUP_REGION_UPDATE
+  CHECKOUT_AND_ACCOUNTS_CONFIGURATIONS_UPDATE
+  REQUESTED_ORDER_EDIT_CREATED
+  REQUESTED_ORDER_EDIT_RESOLVED
+  REQUESTED_ORDER_EDIT_DECLINED
+}
+
+type WebhookSubscriptionUpdatePayload {
+  userErrors: [UserError!]!
+  webhookSubscription: WebhookSubscription
+}
+
+type Weight {
+  unit: WeightUnit!
+  value: Float!
+}
+
+input WeightInput {
+  value: Float!
+  unit: WeightUnit!
+}
+
+enum WeightUnit {
+  KILOGRAMS
+  GRAMS
+  POUNDS
+  OUNCES
+}

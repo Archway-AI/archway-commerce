@@ -1,0 +1,6 @@
+{ "name": "no answer gives a stock number, and a quantity above the stock is refused without one", "source": "https://shopify.dev/docs/agents/catalog/storefront-catalog (availability is boolean); the leak reported with the retired /api/mcp: clamped quantities reveal stock",
+  "steps": [
+    { "tool": "create_cart", "arguments": { "cart": { "line_items": [ { "item": { "id": "{{variant}}" }, "quantity": 999999 } ] } },
+      "expect": { "ucp": { "status": "error" }, "messages": [ { "type": "error", "severity": "recoverable", "path": "$.line_items[0].quantity" } ] }, "noDigitsInMessages": true },
+    { "tool": "get_product", "arguments": { "catalog": { "id": "{{product}}" } }, "absentEverywhere": ["quantity_available", "inventory_quantity", "quantityAvailable", "onHand", "on_hand", "stock", "inventory"] }
+  ] }

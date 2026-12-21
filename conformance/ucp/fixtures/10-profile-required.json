@@ -1,0 +1,6 @@
+{ "name": "every tool call names the agent's profile", "source": "https://shopify.dev/docs/agents/profiles (meta.ucp-agent.profile on every request); https://ucp.dev/2026-08-25/specification/overview/ (MCP binding: negotiation errors are -32001)",
+  "steps": [
+    { "tool": "get_cart", "arguments": { "id": "x" }, "noProfile": true, "expectRpcError": { "code": -32001 } },
+    { "tool": "get_cart", "arguments": { "id": "x" }, "profile": "http://insecure.example/p", "expectRpcError": { "code": -32001 } },
+    { "tool": "no_such_tool", "arguments": {}, "expectRpcError": { "code": -32602 } }
+  ] }

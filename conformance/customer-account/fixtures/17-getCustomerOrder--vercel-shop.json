@@ -1,0 +1,71 @@
+{
+  "source": "vercel/shop lib/shopify/operations/customer/server.ts GET_CUSTOMER_ORDER_QUERY",
+  "note": null,
+  "kind": "graphql",
+  "query": "query getCustomerOrder($id: ID!) {\n    order(id: $id) {\n      ...OrderFields\n    }\n  }\nfragment OrderFields on Order {\n  ...OrderSummaryFields\n  lineItems(first: 50) {\n    nodes {\n      image {\n        altText\n        height\n        url\n        width\n      }\n      quantity\n      title\n      totalPrice {\n        amount\n        currencyCode\n      }\n      variantTitle\n    }\n  }\n  shippingAddress {\n    ...AddressFields\n  }\n  statusPageUrl\n  subtotal {\n    amount\n    currencyCode\n  }\n  totalShipping {\n    amount\n    currencyCode\n  }\n  totalTax {\n    amount\n    currencyCode\n  }\n}\nfragment OrderSummaryFields on Order {\n  financialStatus\n  fulfillmentStatus\n  id\n  name\n  number\n  processedAt\n  totalPrice {\n    amount\n    currencyCode\n  }\n}\nfragment AddressFields on CustomerAddress {\n  address1\n  address2\n  city\n  company\n  countryCode\n  firstName\n  formatted\n  id\n  lastName\n  phoneNumber\n  zip\n  zoneCode\n}",
+  "variables": {
+    "id": "@order"
+  },
+  "response": {
+    "data": {
+      "order": {
+        "financialStatus": "PARTIALLY_REFUNDED",
+        "fulfillmentStatus": "FULFILLED",
+        "id": "gid://shopify/Order/1000000000000002?key=0123456789abcdef0123456789abcdef",
+        "name": "#1001",
+        "number": 1001,
+        "processedAt": "2026-12-06T14:54:44Z",
+        "totalPrice": {
+          "amount": "15.0",
+          "currencyCode": "CAD"
+        },
+        "lineItems": {
+          "nodes": [
+            {
+              "image": null,
+              "quantity": 1,
+              "title": "Hoodie",
+              "totalPrice": {
+                "amount": "10.0",
+                "currencyCode": "CAD"
+              },
+              "variantTitle": "Large"
+            }
+          ]
+        },
+        "shippingAddress": {
+          "id": "gid://shopify/CustomerAddress/1?model_name=CustomerAddress",
+          "formatted": [
+            "1 Main St",
+            "Toronto, ON M5V 1A1",
+            "Canada"
+          ],
+          "firstName": "Ada",
+          "lastName": "Lovelace",
+          "company": null,
+          "address1": "1 Main St",
+          "address2": null,
+          "zoneCode": "ON",
+          "city": "Toronto",
+          "zip": "M5V 1A1",
+          "phoneNumber": "+14165550100",
+          "countryCode": "CA"
+        },
+        "statusPageUrl": "https://shop.example/orders/status/0000/1000000000000002?sig=abc",
+        "subtotal": {
+          "amount": "10.0",
+          "currencyCode": "CAD"
+        },
+        "totalShipping": {
+          "amount": "5.0",
+          "currencyCode": "CAD"
+        },
+        "totalTax": {
+          "amount": "0.0",
+          "currencyCode": "CAD"
+        }
+      }
+    }
+  },
+  "capture": {}
+}

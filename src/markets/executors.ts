@@ -1,0 +1,43 @@
+// What each market action does when governance lets it run (src/governance/executors.ts hands this file the one-transaction write wrapper).
+// Each executor reads its plain-JSON parameters and checks them again with the parsers the routes use, so a stored request cannot carry what the
+// route would have refused.
+import type { Write } from "../content/executors.ts";
+import type { Params } from "../governance/port.ts";
+import type { Executors } from "../governance/run.ts";
+import { WriteError, object } from "../admin/input.ts";
+import { createMarket, deleteMarket, parseExchangeRate, parseMarketInput, parsePrices, parseVariantIds, removeMarketPrices, setExchangeRate, setMarketPrices, updateMarket } from "./admin.ts";
+import { refreshRates } from "./rates.ts";
+import type { RatesPort } from "./rates.ts";
+import { currencyOf } from "./admin.ts";
+
+const body = (p: Params) => object(p.body ?? {}, "body");
+const text = (p: Params, name: string) => p[name] as string;
+const version = (p: Params) => p.expectedVersion as number;
+
+export function marketExecutors(write: Write, rates?: RatesPort): Executors {
+  const executors: Executors = {
+    "cm.market.create": write(201, (tx, org, p) => createMarket(tx, org, parseMarketInput(body(p), true))),
+    "cm.market.update": write(200, (tx, org, p) => updateMarket(tx, org, text(p, "id"), version(p), parseMarketInput(body(p), false))),
+    "cm.market.delete": write(200, (tx, org, p) => deleteMarket(tx, org, text(p, "id"), version(p))),
+    "cm.market.set_prices": write(200, async (tx, org, p) => {
+      const input = body(p);
+      const currency = currencyOf(p.currency, "currency");
+      return setMarketPrices(tx, org, text(p, "id"), parsePrices(input.prices, currency), currency);
+    }),
+    "cm.market.remove_prices": write(200, (tx, org, p) => removeMarketPrices(tx, org, text(p, "id"), parseVariantIds(body(p).variantIds))),
+    "cm.exchange_rate.set": write(200, (tx, org, p) => {
+      const input = body(p);
+      const { rate, source } = parseExchangeRate({ rate: input.rate, source: input.source }, "exchangeRate");
+      return setExchangeRate(tx, org, currencyOf(input.quoteCurrency, "quoteCurrency"), rate, source);
+    }),
+  };
+  // The refresh needs a rates source. Without one the action has no executor, so asking for it is refused before anything is stored.
+  if (rates) {
+    executors["cm.exchange_rate.refresh"] = async ({ db, orgId }) => {
+      const outcome = await refreshRates(db, rates, orgId, { force: true });
+      if (outcome.skipped === "source failed") throw new WriteError(502, `The rates source did not answer: ${outcome.error}`);
+      return { status: 200, body: { refresh: outcome, userErrors: [] } };
+    };
+  }
+  return executors;
+}

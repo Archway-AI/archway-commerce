@@ -1,0 +1,1411 @@
+[
+  {
+    "file": "Cart--d960fa6109.json",
+    "op": "Cart",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query Cart($id:ID!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cart(id:$id){...HydrogenCartFragment ...CartFragment}}\nfragment HydrogenCartFragment on Cart{id updatedAt checkoutUrl totalQuantity note attributes{key value}cost{subtotalAmount{amount currencyCode}totalAmount{amount currencyCode}checkoutChargeAmount{amount currencyCode}}lines(first:250){nodes{id quantity attributes{key value}cost{totalAmount{amount currencyCode}subtotalAmount{amount currencyCode}amountPerQuantity{amount currencyCode}compareAtAmountPerQuantity{amount currencyCode}}merchandise{...on ProductVariant{id title sku image{id url altText width height}product{id title handle vendor productType}selectedOptions{name value}}}sellingPlanAllocation{sellingPlan{id}}...on CartLine{parentRelationship{parent{id}}}}}discountCodes{applicable code}}\n\n  fragment CartFragment on Cart {\n    updatedAt\n    # 250 is the Storefront API's page-size maximum.\n    lines(first: 250) {\n      nodes {\n        sellingPlanAllocation {\n          sellingPlan {\n            name\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "id": "gid://shopify/Cart/synthetic-cart-1?key=synthetic-key-1",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "Cart--f51045deb3.json",
+    "op": "Cart",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query Cart($id:ID!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cart(id:$id){id updatedAt lines(first:250){nodes{id quantity merchandise{...on ProductVariant{id}}}}discountCodes{applicable code}appliedGiftCards{id lastCharacters amountUsed{amount currencyCode}balance{amount currencyCode}presentmentAmountUsed{amount currencyCode}}delivery{addresses{id selected oneTimeUse address{...on CartDeliveryAddress{address1 address2 city company countryCode firstName lastName phone provinceCode zip}}}}deliveryGroups(first:10){nodes{id groupType deliveryAddress{address1 city countryCode provinceCode zip}deliveryOptions{handle code title description deliveryMethodType estimatedCost{amount currencyCode}}selectedDeliveryOption{handle title}cartLines(first:250){nodes{id quantity}}}}}}",
+    "variables": {
+      "id": "gid://shopify/Cart/synthetic-cart-1?key=synthetic-key-1",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "CartBuyerIdentityUpdate--28d711b6e6.json",
+    "op": "CartBuyerIdentityUpdate",
+    "path": "/api/2026-10/graphql.json",
+    "query": "mutation CartBuyerIdentityUpdate($cartId:ID!$buyerIdentity:CartBuyerIdentityInput!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cartBuyerIdentityUpdate(cartId:$cartId buyerIdentity:$buyerIdentity){cart{id updatedAt lines(first:250){nodes{id quantity merchandise{...on ProductVariant{id}}}}discountCodes{applicable code}appliedGiftCards{id lastCharacters amountUsed{amount currencyCode}balance{amount currencyCode}presentmentAmountUsed{amount currencyCode}}delivery{addresses{id selected oneTimeUse address{...on CartDeliveryAddress{address1 address2 city company countryCode firstName lastName phone provinceCode zip}}}}deliveryGroups(first:10){nodes{id groupType deliveryAddress{address1 city countryCode provinceCode zip}deliveryOptions{handle code title description deliveryMethodType estimatedCost{amount currencyCode}}selectedDeliveryOption{handle title}cartLines(first:250){nodes{id quantity}}}} buyerIdentity{deliveryAddressPreferences{...on MailingAddress{address1 city countryCode provinceCode zip}}}}userErrors{code field message}}}",
+    "variables": {
+      "cartId": "gid://shopify/Cart/synthetic-cart-1?key=synthetic-key-1",
+      "buyerIdentity": {
+        "deliveryAddressPreferences": [
+          {
+            "deliveryAddress": {
+              "address1": "150 Elgin St",
+              "city": "Ottawa",
+              "province": "ON",
+              "country": "CA",
+              "zip": "K2P 1L4"
+            }
+          }
+        ]
+      },
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "CartCreate--45b4bd867b.json",
+    "op": "CartCreate",
+    "path": "/api/2026-10/graphql.json",
+    "query": "mutation CartCreate($input:CartInput!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cartCreate(input:$input){cart{...HydrogenCartFragment ...CartFragment}userErrors{code field message}warnings{code message target}}}\nfragment HydrogenCartFragment on Cart{id updatedAt checkoutUrl totalQuantity note attributes{key value}cost{subtotalAmount{amount currencyCode}totalAmount{amount currencyCode}checkoutChargeAmount{amount currencyCode}}lines(first:250){nodes{id quantity attributes{key value}cost{totalAmount{amount currencyCode}subtotalAmount{amount currencyCode}amountPerQuantity{amount currencyCode}compareAtAmountPerQuantity{amount currencyCode}}merchandise{...on ProductVariant{id title sku image{id url altText width height}product{id title handle vendor productType}selectedOptions{name value}}}sellingPlanAllocation{sellingPlan{id}}...on CartLine{parentRelationship{parent{id}}}}}discountCodes{applicable code}}\n\n  fragment CartFragment on Cart {\n    updatedAt\n    # 250 is the Storefront API's page-size maximum.\n    lines(first: 250) {\n      nodes {\n        sellingPlanAllocation {\n          sellingPlan {\n            name\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "input": {
+        "lines": [
+          {
+            "merchandiseId": "gid://shopify/ProductVariant/43696932126742",
+            "quantity": 1
+          }
+        ]
+      },
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "CartDiscountCodesUpdate--e951d84e6c.json",
+    "op": "CartDiscountCodesUpdate",
+    "path": "/api/2026-10/graphql.json",
+    "query": "mutation CartDiscountCodesUpdate($cartId:ID!$discountCodes:[String!]!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cartDiscountCodesUpdate(cartId:$cartId discountCodes:$discountCodes){cart{...HydrogenCartFragment ...CartFragment}userErrors{code field message}warnings{code message target}}}\nfragment HydrogenCartFragment on Cart{id updatedAt checkoutUrl totalQuantity note attributes{key value}cost{subtotalAmount{amount currencyCode}totalAmount{amount currencyCode}checkoutChargeAmount{amount currencyCode}}lines(first:250){nodes{id quantity attributes{key value}cost{totalAmount{amount currencyCode}subtotalAmount{amount currencyCode}amountPerQuantity{amount currencyCode}compareAtAmountPerQuantity{amount currencyCode}}merchandise{...on ProductVariant{id title sku image{id url altText width height}product{id title handle vendor productType}selectedOptions{name value}}}sellingPlanAllocation{sellingPlan{id}}...on CartLine{parentRelationship{parent{id}}}}}discountCodes{applicable code}}\n\n  fragment CartFragment on Cart {\n    updatedAt\n    # 250 is the Storefront API's page-size maximum.\n    lines(first: 250) {\n      nodes {\n        sellingPlanAllocation {\n          sellingPlan {\n            name\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "cartId": "gid://shopify/Cart/synthetic-cart-1?key=synthetic-key-1",
+      "discountCodes": [
+        "WELCOME10"
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "CartLinesAdd--72bb96fa37.json",
+    "op": "CartLinesAdd",
+    "path": "/api/2026-10/graphql.json",
+    "query": "mutation CartLinesAdd($cartId:ID!$lines:[CartLineInput!]!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cartLinesAdd(cartId:$cartId lines:$lines){cart{...HydrogenCartFragment ...CartFragment}userErrors{code field message}warnings{code message target}}}\nfragment HydrogenCartFragment on Cart{id updatedAt checkoutUrl totalQuantity note attributes{key value}cost{subtotalAmount{amount currencyCode}totalAmount{amount currencyCode}checkoutChargeAmount{amount currencyCode}}lines(first:250){nodes{id quantity attributes{key value}cost{totalAmount{amount currencyCode}subtotalAmount{amount currencyCode}amountPerQuantity{amount currencyCode}compareAtAmountPerQuantity{amount currencyCode}}merchandise{...on ProductVariant{id title sku image{id url altText width height}product{id title handle vendor productType}selectedOptions{name value}}}sellingPlanAllocation{sellingPlan{id}}...on CartLine{parentRelationship{parent{id}}}}}discountCodes{applicable code}}\n\n  fragment CartFragment on Cart {\n    updatedAt\n    # 250 is the Storefront API's page-size maximum.\n    lines(first: 250) {\n      nodes {\n        sellingPlanAllocation {\n          sellingPlan {\n            name\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "cartId": "gid://shopify/Cart/synthetic-cart-1?key=synthetic-key-1",
+      "lines": [
+        {
+          "merchandiseId": "gid://shopify/ProductVariant/43695847538710",
+          "quantity": 1
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "CartLinesAdd--bae4c80c53.json",
+    "op": "CartLinesAdd",
+    "path": "/api/2026-10/graphql.json",
+    "query": "mutation CartLinesAdd($cartId:ID!$lines:[CartLineInput!]!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cartLinesAdd(cartId:$cartId lines:$lines){cart{...HydrogenCartFragment ...CartFragment}userErrors{code field message}warnings{code message target}}}\nfragment HydrogenCartFragment on Cart{id updatedAt checkoutUrl totalQuantity note attributes{key value}cost{subtotalAmount{amount currencyCode}totalAmount{amount currencyCode}checkoutChargeAmount{amount currencyCode}}lines(first:250){nodes{id quantity attributes{key value}cost{totalAmount{amount currencyCode}subtotalAmount{amount currencyCode}amountPerQuantity{amount currencyCode}compareAtAmountPerQuantity{amount currencyCode}}merchandise{...on ProductVariant{id title sku image{id url altText width height}product{id title handle vendor productType}selectedOptions{name value}}}sellingPlanAllocation{sellingPlan{id}}...on CartLine{parentRelationship{parent{id}}}}}discountCodes{applicable code}}\n\n  fragment CartFragment on Cart {\n    updatedAt\n    # 250 is the Storefront API's page-size maximum.\n    lines(first: 250) {\n      nodes {\n        sellingPlanAllocation {\n          sellingPlan {\n            name\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "cartId": "gid://shopify/Cart/synthetic-cart-1?key=synthetic-key-1",
+      "lines": [
+        {
+          "merchandiseId": "gid://shopify/ProductVariant/43695837904918",
+          "quantity": 1
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "CartLinesRemove--888383da7c.json",
+    "op": "CartLinesRemove",
+    "path": "/api/2026-10/graphql.json",
+    "query": "mutation CartLinesRemove($cartId:ID!$lineIds:[ID!]!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cartLinesRemove(cartId:$cartId lineIds:$lineIds){cart{...HydrogenCartFragment ...CartFragment}userErrors{code field message}warnings{code message target}}}\nfragment HydrogenCartFragment on Cart{id updatedAt checkoutUrl totalQuantity note attributes{key value}cost{subtotalAmount{amount currencyCode}totalAmount{amount currencyCode}checkoutChargeAmount{amount currencyCode}}lines(first:250){nodes{id quantity attributes{key value}cost{totalAmount{amount currencyCode}subtotalAmount{amount currencyCode}amountPerQuantity{amount currencyCode}compareAtAmountPerQuantity{amount currencyCode}}merchandise{...on ProductVariant{id title sku image{id url altText width height}product{id title handle vendor productType}selectedOptions{name value}}}sellingPlanAllocation{sellingPlan{id}}...on CartLine{parentRelationship{parent{id}}}}}discountCodes{applicable code}}\n\n  fragment CartFragment on Cart {\n    updatedAt\n    # 250 is the Storefront API's page-size maximum.\n    lines(first: 250) {\n      nodes {\n        sellingPlanAllocation {\n          sellingPlan {\n            name\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "cartId": "gid://shopify/Cart/synthetic-cart-1?key=synthetic-key-1",
+      "lineIds": [
+        "gid://shopify/CartLine/900001"
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "CartLinesUpdate--e1f6655162.json",
+    "op": "CartLinesUpdate",
+    "path": "/api/2026-10/graphql.json",
+    "query": "mutation CartLinesUpdate($cartId:ID!$lines:[CartLineUpdateInput!]!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){cartLinesUpdate(cartId:$cartId lines:$lines){cart{...HydrogenCartFragment ...CartFragment}userErrors{code field message}warnings{code message target}}}\nfragment HydrogenCartFragment on Cart{id updatedAt checkoutUrl totalQuantity note attributes{key value}cost{subtotalAmount{amount currencyCode}totalAmount{amount currencyCode}checkoutChargeAmount{amount currencyCode}}lines(first:250){nodes{id quantity attributes{key value}cost{totalAmount{amount currencyCode}subtotalAmount{amount currencyCode}amountPerQuantity{amount currencyCode}compareAtAmountPerQuantity{amount currencyCode}}merchandise{...on ProductVariant{id title sku image{id url altText width height}product{id title handle vendor productType}selectedOptions{name value}}}sellingPlanAllocation{sellingPlan{id}}...on CartLine{parentRelationship{parent{id}}}}}discountCodes{applicable code}}\n\n  fragment CartFragment on Cart {\n    updatedAt\n    # 250 is the Storefront API's page-size maximum.\n    lines(first: 250) {\n      nodes {\n        sellingPlanAllocation {\n          sellingPlan {\n            name\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "cartId": "gid://shopify/Cart/synthetic-cart-1?key=synthetic-key-1",
+      "lines": [
+        {
+          "id": "gid://shopify/CartLine/900002",
+          "quantity": 2
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "PredictiveSearch--233af8b9fc.json",
+    "op": "PredictiveSearch",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query PredictiveSearch($country:CountryCode$language:LanguageCode$limit:Int$limitScope:PredictiveSearchLimitScope$term:String!$types:[PredictiveSearchType!]$searchableFields:[SearchableField!]$unavailableProducts:SearchUnavailableProductsType)@inContext(country:$country language:$language){predictiveSearch(limit:$limit limitScope:$limitScope query:$term types:$types searchableFields:$searchableFields unavailableProducts:$unavailableProducts){articles{...HydrogenPredictiveSearchArticleFragment ...PredictiveSearchArticleFragment}collections{...HydrogenPredictiveSearchCollectionFragment ...PredictiveSearchCollectionFragment}pages{...HydrogenPredictiveSearchPageFragment ...PredictiveSearchPageFragment}products{...HydrogenPredictiveSearchProductFragment ...PredictiveSearchProductFragment}queries{...HydrogenPredictiveSearchQueryFragment ...PredictiveSearchQueryFragment}}}\nfragment HydrogenPredictiveSearchProductFragment on Product{__typename id title handle trackingParameters selectedOrFirstAvailableVariant(selectedOptions:[]ignoreUnknownOptions:true caseInsensitiveMatch:true){id image{url altText width height}price{amount currencyCode}}}\nfragment HydrogenPredictiveSearchCollectionFragment on Collection{__typename id title handle image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchPageFragment on Page{__typename id title handle trackingParameters}\nfragment HydrogenPredictiveSearchArticleFragment on Article{__typename id title handle blog{handle}image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchQueryFragment on SearchQuerySuggestion{__typename text styledText trackingParameters}\n\n  fragment PredictiveSearchProductFragment on Product {\n    featuredImage {\n      altText\n      height\n      url\n      width\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n  }\n\nfragment PredictiveSearchCollectionFragment on Collection{id}\nfragment PredictiveSearchPageFragment on Page{id}\nfragment PredictiveSearchArticleFragment on Article{id}\n\n  fragment PredictiveSearchQueryFragment on SearchQuerySuggestion {\n    styledText\n    text\n  }\n",
+    "variables": {
+      "limit": 3,
+      "limitScope": "EACH",
+      "term": "hood",
+      "types": [
+        "PRODUCT",
+        "QUERY"
+      ],
+      "unavailableProducts": "HIDE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "PredictiveSearch--3147a5abc0.json",
+    "op": "PredictiveSearch",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query PredictiveSearch($country:CountryCode$language:LanguageCode$limit:Int$limitScope:PredictiveSearchLimitScope$term:String!$types:[PredictiveSearchType!]$searchableFields:[SearchableField!]$unavailableProducts:SearchUnavailableProductsType)@inContext(country:$country language:$language){predictiveSearch(limit:$limit limitScope:$limitScope query:$term types:$types searchableFields:$searchableFields unavailableProducts:$unavailableProducts){articles{...HydrogenPredictiveSearchArticleFragment ...PredictiveSearchArticleFragment}collections{...HydrogenPredictiveSearchCollectionFragment ...PredictiveSearchCollectionFragment}pages{...HydrogenPredictiveSearchPageFragment ...PredictiveSearchPageFragment}products{...HydrogenPredictiveSearchProductFragment ...PredictiveSearchProductFragment}queries{...HydrogenPredictiveSearchQueryFragment ...PredictiveSearchQueryFragment}}}\nfragment HydrogenPredictiveSearchProductFragment on Product{__typename id title handle trackingParameters selectedOrFirstAvailableVariant(selectedOptions:[]ignoreUnknownOptions:true caseInsensitiveMatch:true){id image{url altText width height}price{amount currencyCode}}}\nfragment HydrogenPredictiveSearchCollectionFragment on Collection{__typename id title handle image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchPageFragment on Page{__typename id title handle trackingParameters}\nfragment HydrogenPredictiveSearchArticleFragment on Article{__typename id title handle blog{handle}image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchQueryFragment on SearchQuerySuggestion{__typename text styledText trackingParameters}\n\n  fragment PredictiveSearchProductFragment on Product {\n    featuredImage {\n      altText\n      height\n      url\n      width\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n  }\n\nfragment PredictiveSearchCollectionFragment on Collection{id}\nfragment PredictiveSearchPageFragment on Page{id}\nfragment PredictiveSearchArticleFragment on Article{id}\n\n  fragment PredictiveSearchQueryFragment on SearchQuerySuggestion {\n    styledText\n    text\n  }\n",
+    "variables": {
+      "limit": 3,
+      "limitScope": "EACH",
+      "term": "T-Shirt",
+      "types": [
+        "PRODUCT",
+        "QUERY"
+      ],
+      "unavailableProducts": "HIDE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "PredictiveSearch--38e5a7d392.json",
+    "op": "PredictiveSearch",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query PredictiveSearch($country:CountryCode$language:LanguageCode$limit:Int$limitScope:PredictiveSearchLimitScope$term:String!$types:[PredictiveSearchType!]$searchableFields:[SearchableField!]$unavailableProducts:SearchUnavailableProductsType)@inContext(country:$country language:$language){predictiveSearch(limit:$limit limitScope:$limitScope query:$term types:$types searchableFields:$searchableFields unavailableProducts:$unavailableProducts){articles{...HydrogenPredictiveSearchArticleFragment ...PredictiveSearchArticleFragment}collections{...HydrogenPredictiveSearchCollectionFragment ...PredictiveSearchCollectionFragment}pages{...HydrogenPredictiveSearchPageFragment ...PredictiveSearchPageFragment}products{...HydrogenPredictiveSearchProductFragment ...PredictiveSearchProductFragment}queries{...HydrogenPredictiveSearchQueryFragment ...PredictiveSearchQueryFragment}}}\nfragment HydrogenPredictiveSearchProductFragment on Product{__typename id title handle trackingParameters selectedOrFirstAvailableVariant(selectedOptions:[]ignoreUnknownOptions:true caseInsensitiveMatch:true){id image{url altText width height}price{amount currencyCode}}}\nfragment HydrogenPredictiveSearchCollectionFragment on Collection{__typename id title handle image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchPageFragment on Page{__typename id title handle trackingParameters}\nfragment HydrogenPredictiveSearchArticleFragment on Article{__typename id title handle blog{handle}image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchQueryFragment on SearchQuerySuggestion{__typename text styledText trackingParameters}\n\n  fragment PredictiveSearchProductFragment on Product {\n    featuredImage {\n      altText\n      height\n      url\n      width\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n  }\n\nfragment PredictiveSearchCollectionFragment on Collection{id}\nfragment PredictiveSearchPageFragment on Page{id}\nfragment PredictiveSearchArticleFragment on Article{id}\n\n  fragment PredictiveSearchQueryFragment on SearchQuerySuggestion {\n    styledText\n    text\n  }\n",
+    "variables": {
+      "limit": 3,
+      "limitScope": "EACH",
+      "term": "zzzzqq",
+      "types": [
+        "PRODUCT",
+        "QUERY"
+      ],
+      "unavailableProducts": "HIDE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "PredictiveSearch--7ba9e94907.json",
+    "op": "PredictiveSearch",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query PredictiveSearch($country:CountryCode$language:LanguageCode$limit:Int$limitScope:PredictiveSearchLimitScope$term:String!$types:[PredictiveSearchType!]$searchableFields:[SearchableField!]$unavailableProducts:SearchUnavailableProductsType)@inContext(country:$country language:$language){predictiveSearch(limit:$limit limitScope:$limitScope query:$term types:$types searchableFields:$searchableFields unavailableProducts:$unavailableProducts){articles{...HydrogenPredictiveSearchArticleFragment ...PredictiveSearchArticleFragment}collections{...HydrogenPredictiveSearchCollectionFragment ...PredictiveSearchCollectionFragment}pages{...HydrogenPredictiveSearchPageFragment ...PredictiveSearchPageFragment}products{...HydrogenPredictiveSearchProductFragment ...PredictiveSearchProductFragment}queries{...HydrogenPredictiveSearchQueryFragment ...PredictiveSearchQueryFragment}}}\nfragment HydrogenPredictiveSearchProductFragment on Product{__typename id title handle trackingParameters selectedOrFirstAvailableVariant(selectedOptions:[]ignoreUnknownOptions:true caseInsensitiveMatch:true){id image{url altText width height}price{amount currencyCode}}}\nfragment HydrogenPredictiveSearchCollectionFragment on Collection{__typename id title handle image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchPageFragment on Page{__typename id title handle trackingParameters}\nfragment HydrogenPredictiveSearchArticleFragment on Article{__typename id title handle blog{handle}image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchQueryFragment on SearchQuerySuggestion{__typename text styledText trackingParameters}\n\n  fragment PredictiveSearchProductFragment on Product {\n    featuredImage {\n      altText\n      height\n      url\n      width\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n  }\n\nfragment PredictiveSearchCollectionFragment on Collection{id}\nfragment PredictiveSearchPageFragment on Page{id}\nfragment PredictiveSearchArticleFragment on Article{id}\n\n  fragment PredictiveSearchQueryFragment on SearchQuerySuggestion {\n    styledText\n    text\n  }\n",
+    "variables": {
+      "limit": 3,
+      "limitScope": "EACH",
+      "term": "sun",
+      "types": [
+        "PRODUCT",
+        "QUERY"
+      ],
+      "unavailableProducts": "HIDE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "PredictiveSearch--9107a6b387.json",
+    "op": "PredictiveSearch",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query PredictiveSearch($country:CountryCode$language:LanguageCode$limit:Int$limitScope:PredictiveSearchLimitScope$term:String!$types:[PredictiveSearchType!]$searchableFields:[SearchableField!]$unavailableProducts:SearchUnavailableProductsType)@inContext(country:$country language:$language){predictiveSearch(limit:$limit limitScope:$limitScope query:$term types:$types searchableFields:$searchableFields unavailableProducts:$unavailableProducts){articles{...HydrogenPredictiveSearchArticleFragment ...PredictiveSearchArticleFragment}collections{...HydrogenPredictiveSearchCollectionFragment ...PredictiveSearchCollectionFragment}pages{...HydrogenPredictiveSearchPageFragment ...PredictiveSearchPageFragment}products{...HydrogenPredictiveSearchProductFragment ...PredictiveSearchProductFragment}queries{...HydrogenPredictiveSearchQueryFragment ...PredictiveSearchQueryFragment}}}\nfragment HydrogenPredictiveSearchProductFragment on Product{__typename id title handle trackingParameters selectedOrFirstAvailableVariant(selectedOptions:[]ignoreUnknownOptions:true caseInsensitiveMatch:true){id image{url altText width height}price{amount currencyCode}}}\nfragment HydrogenPredictiveSearchCollectionFragment on Collection{__typename id title handle image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchPageFragment on Page{__typename id title handle trackingParameters}\nfragment HydrogenPredictiveSearchArticleFragment on Article{__typename id title handle blog{handle}image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchQueryFragment on SearchQuerySuggestion{__typename text styledText trackingParameters}\n\n  fragment PredictiveSearchProductFragment on Product {\n    featuredImage {\n      altText\n      height\n      url\n      width\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n  }\n\nfragment PredictiveSearchCollectionFragment on Collection{id}\nfragment PredictiveSearchPageFragment on Page{id}\nfragment PredictiveSearchArticleFragment on Article{id}\n\n  fragment PredictiveSearchQueryFragment on SearchQuerySuggestion {\n    styledText\n    text\n  }\n",
+    "variables": {
+      "limit": 3,
+      "limitScope": "EACH",
+      "term": "shirt",
+      "types": [
+        "PRODUCT",
+        "QUERY"
+      ],
+      "unavailableProducts": "HIDE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "PredictiveSearch--b71a445afb.json",
+    "op": "PredictiveSearch",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query PredictiveSearch($country:CountryCode$language:LanguageCode$limit:Int$limitScope:PredictiveSearchLimitScope$term:String!$types:[PredictiveSearchType!]$searchableFields:[SearchableField!]$unavailableProducts:SearchUnavailableProductsType)@inContext(country:$country language:$language){predictiveSearch(limit:$limit limitScope:$limitScope query:$term types:$types searchableFields:$searchableFields unavailableProducts:$unavailableProducts){articles{...HydrogenPredictiveSearchArticleFragment ...PredictiveSearchArticleFragment}collections{...HydrogenPredictiveSearchCollectionFragment ...PredictiveSearchCollectionFragment}pages{...HydrogenPredictiveSearchPageFragment ...PredictiveSearchPageFragment}products{...HydrogenPredictiveSearchProductFragment ...PredictiveSearchProductFragment}queries{...HydrogenPredictiveSearchQueryFragment ...PredictiveSearchQueryFragment}}}\nfragment HydrogenPredictiveSearchProductFragment on Product{__typename id title handle trackingParameters selectedOrFirstAvailableVariant(selectedOptions:[]ignoreUnknownOptions:true caseInsensitiveMatch:true){id image{url altText width height}price{amount currencyCode}}}\nfragment HydrogenPredictiveSearchCollectionFragment on Collection{__typename id title handle image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchPageFragment on Page{__typename id title handle trackingParameters}\nfragment HydrogenPredictiveSearchArticleFragment on Article{__typename id title handle blog{handle}image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchQueryFragment on SearchQuerySuggestion{__typename text styledText trackingParameters}\n\n  fragment PredictiveSearchProductFragment on Product {\n    featuredImage {\n      altText\n      height\n      url\n      width\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n  }\n\nfragment PredictiveSearchCollectionFragment on Collection{id}\nfragment PredictiveSearchPageFragment on Page{id}\nfragment PredictiveSearchArticleFragment on Article{id}\n\n  fragment PredictiveSearchQueryFragment on SearchQuerySuggestion {\n    styledText\n    text\n  }\n",
+    "variables": {
+      "limit": 3,
+      "limitScope": "EACH",
+      "term": "sneak",
+      "types": [
+        "PRODUCT",
+        "QUERY"
+      ],
+      "unavailableProducts": "HIDE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "PredictiveSearch--da83e6b728.json",
+    "op": "PredictiveSearch",
+    "path": "/api/2026-07/graphql.json",
+    "query": "query PredictiveSearch($country:CountryCode$language:LanguageCode$limit:Int$limitScope:PredictiveSearchLimitScope$term:String!$types:[PredictiveSearchType!]$searchableFields:[SearchableField!]$unavailableProducts:SearchUnavailableProductsType)@inContext(country:$country language:$language){predictiveSearch(limit:$limit limitScope:$limitScope query:$term types:$types searchableFields:$searchableFields unavailableProducts:$unavailableProducts){articles{...HydrogenPredictiveSearchArticleFragment ...PredictiveSearchArticleFragment}collections{...HydrogenPredictiveSearchCollectionFragment ...PredictiveSearchCollectionFragment}pages{...HydrogenPredictiveSearchPageFragment ...PredictiveSearchPageFragment}products{...HydrogenPredictiveSearchProductFragment ...PredictiveSearchProductFragment}queries{...HydrogenPredictiveSearchQueryFragment ...PredictiveSearchQueryFragment}}}\nfragment HydrogenPredictiveSearchProductFragment on Product{__typename id title handle trackingParameters selectedOrFirstAvailableVariant(selectedOptions:[]ignoreUnknownOptions:true caseInsensitiveMatch:true){id image{url altText width height}price{amount currencyCode}}}\nfragment HydrogenPredictiveSearchCollectionFragment on Collection{__typename id title handle image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchPageFragment on Page{__typename id title handle trackingParameters}\nfragment HydrogenPredictiveSearchArticleFragment on Article{__typename id title handle blog{handle}image{url altText width height}trackingParameters}\nfragment HydrogenPredictiveSearchQueryFragment on SearchQuerySuggestion{__typename text styledText trackingParameters}\n\n  fragment PredictiveSearchProductFragment on Product {\n    featuredImage {\n      altText\n      height\n      url\n      width\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n  }\n\nfragment PredictiveSearchCollectionFragment on Collection{id}\nfragment PredictiveSearchPageFragment on Page{id}\nfragment PredictiveSearchArticleFragment on Article{id}\n\n  fragment PredictiveSearchQueryFragment on SearchQuerySuggestion {\n    styledText\n    text\n  }\n",
+    "variables": {
+      "limit": 3,
+      "limitScope": "EACH",
+      "term": "shirt",
+      "types": [
+        "PRODUCT",
+        "QUERY"
+      ],
+      "unavailableProducts": "HIDE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "VariantSelectedOptions--55f816d16f.json",
+    "op": "VariantSelectedOptions",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query VariantSelectedOptions($id:ID!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){node(id:$id){...on ProductVariant{selectedOptions{name value}product{handle}}}}",
+    "variables": {
+      "id": "gid://shopify/Product/7982902771734",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "VariantSelectedOptions--5f41578b9d.json",
+    "op": "VariantSelectedOptions",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query VariantSelectedOptions($id:ID!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){node(id:$id){...on ProductVariant{selectedOptions{name value}product{handle}}}}",
+    "variables": {
+      "id": "gid://shopify/ProductVariant/43695847145494",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "VariantSelectedOptions--a69d812fea.json",
+    "op": "VariantSelectedOptions",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query VariantSelectedOptions($id:ID!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){node(id:$id){...on ProductVariant{selectedOptions{name value}product{handle}}}}",
+    "variables": {
+      "id": "gid://shopify/ProductVariant/43696932126742",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "VariantSelectedOptions--d4e89d493c.json",
+    "op": "VariantSelectedOptions",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query VariantSelectedOptions($id:ID!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){node(id:$id){...on ProductVariant{selectedOptions{name value}product{handle}}}}",
+    "variables": {
+      "id": "gid://shopify/ProductVariant/1",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "VariantSelectedOptions--f4f97f6f5b.json",
+    "op": "VariantSelectedOptions",
+    "path": "/api/2026-10/graphql.json",
+    "query": "query VariantSelectedOptions($id:ID!$country:CountryCode$language:LanguageCode)@inContext(country:$country language:$language){node(id:$id){...on ProductVariant{selectedOptions{name value}product{handle}}}}",
+    "variables": {
+      "id": "gid://shopify/ProductVariant/43695846621206",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "collectionProducts--0b35aa74b3.json",
+    "op": "collectionProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query collectionProducts($handle: String!, $first: Int!, $after: String, $sortKey: ProductCollectionSortKeys, $reverse: Boolean, $filters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      products(first: $first, after: $after, sortKey: $sortKey, reverse: $reverse, filters: $filters) {\n        filters {\n          ...FilterFields\n        }\n        edges {\n          cursor\n          node {\n            ...FilterableProductCardFields\n          }\n        }\n        pageInfo {\n          hasNextPage\n          hasPreviousPage\n          startCursor\n          endCursor\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "men",
+      "first": 3,
+      "reverse": false,
+      "sortKey": "COLLECTION_DEFAULT",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "collectionProducts--12759cfe01.json",
+    "op": "collectionProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query collectionProducts($handle: String!, $first: Int!, $after: String, $sortKey: ProductCollectionSortKeys, $reverse: Boolean, $filters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      products(first: $first, after: $after, sortKey: $sortKey, reverse: $reverse, filters: $filters) {\n        filters {\n          ...FilterFields\n        }\n        edges {\n          cursor\n          node {\n            ...FilterableProductCardFields\n          }\n        }\n        pageInfo {\n          hasNextPage\n          hasPreviousPage\n          startCursor\n          endCursor\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "men",
+      "first": 40,
+      "filters": [
+        {
+          "available": true
+        }
+      ],
+      "reverse": false,
+      "sortKey": "COLLECTION_DEFAULT",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "collectionProducts--133ee0c878.json",
+    "op": "collectionProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query collectionProducts($handle: String!, $first: Int!, $after: String, $sortKey: ProductCollectionSortKeys, $reverse: Boolean, $filters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      products(first: $first, after: $after, sortKey: $sortKey, reverse: $reverse, filters: $filters) {\n        filters {\n          ...FilterFields\n        }\n        edges {\n          cursor\n          node {\n            ...FilterableProductCardFields\n          }\n        }\n        pageInfo {\n          hasNextPage\n          hasPreviousPage\n          startCursor\n          endCursor\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "men",
+      "first": 40,
+      "reverse": false,
+      "sortKey": "TITLE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "collectionProducts--410847d3c4.json",
+    "op": "collectionProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query collectionProducts($handle: String!, $first: Int!, $after: String, $sortKey: ProductCollectionSortKeys, $reverse: Boolean, $filters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      products(first: $first, after: $after, sortKey: $sortKey, reverse: $reverse, filters: $filters) {\n        filters {\n          ...FilterFields\n        }\n        edges {\n          cursor\n          node {\n            ...FilterableProductCardFields\n          }\n        }\n        pageInfo {\n          hasNextPage\n          hasPreviousPage\n          startCursor\n          endCursor\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "men",
+      "first": 40,
+      "reverse": false,
+      "sortKey": "PRICE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "collectionProducts--650b2c7ead.json",
+    "op": "collectionProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query collectionProducts($handle: String!, $first: Int!, $after: String, $sortKey: ProductCollectionSortKeys, $reverse: Boolean, $filters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      products(first: $first, after: $after, sortKey: $sortKey, reverse: $reverse, filters: $filters) {\n        filters {\n          ...FilterFields\n        }\n        edges {\n          cursor\n          node {\n            ...FilterableProductCardFields\n          }\n        }\n        pageInfo {\n          hasNextPage\n          hasPreviousPage\n          startCursor\n          endCursor\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "no-such-collection",
+      "first": 40,
+      "reverse": false,
+      "sortKey": "COLLECTION_DEFAULT",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "collectionProducts--728cde2ad9.json",
+    "op": "collectionProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query collectionProducts($handle: String!, $first: Int!, $after: String, $sortKey: ProductCollectionSortKeys, $reverse: Boolean, $filters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      products(first: $first, after: $after, sortKey: $sortKey, reverse: $reverse, filters: $filters) {\n        filters {\n          ...FilterFields\n        }\n        edges {\n          cursor\n          node {\n            ...FilterableProductCardFields\n          }\n        }\n        pageInfo {\n          hasNextPage\n          hasPreviousPage\n          startCursor\n          endCursor\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "men",
+      "first": 40,
+      "filters": [
+        {
+          "variantOption": {
+            "name": "Size",
+            "value": "Small"
+          }
+        }
+      ],
+      "reverse": false,
+      "sortKey": "COLLECTION_DEFAULT",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "collectionProducts--987eb10c54.json",
+    "op": "collectionProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query collectionProducts($handle: String!, $first: Int!, $after: String, $sortKey: ProductCollectionSortKeys, $reverse: Boolean, $filters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      products(first: $first, after: $after, sortKey: $sortKey, reverse: $reverse, filters: $filters) {\n        filters {\n          ...FilterFields\n        }\n        edges {\n          cursor\n          node {\n            ...FilterableProductCardFields\n          }\n        }\n        pageInfo {\n          hasNextPage\n          hasPreviousPage\n          startCursor\n          endCursor\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "women",
+      "first": 40,
+      "reverse": false,
+      "sortKey": "CREATED",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "collectionProducts--a0f4ed24c7.json",
+    "op": "collectionProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query collectionProducts($handle: String!, $first: Int!, $after: String, $sortKey: ProductCollectionSortKeys, $reverse: Boolean, $filters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      products(first: $first, after: $after, sortKey: $sortKey, reverse: $reverse, filters: $filters) {\n        filters {\n          ...FilterFields\n        }\n        edges {\n          cursor\n          node {\n            ...FilterableProductCardFields\n          }\n        }\n        pageInfo {\n          hasNextPage\n          hasPreviousPage\n          startCursor\n          endCursor\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "men",
+      "first": 40,
+      "reverse": true,
+      "sortKey": "PRICE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "collectionProducts--e182963b09.json",
+    "op": "collectionProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query collectionProducts($handle: String!, $first: Int!, $after: String, $sortKey: ProductCollectionSortKeys, $reverse: Boolean, $filters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      products(first: $first, after: $after, sortKey: $sortKey, reverse: $reverse, filters: $filters) {\n        filters {\n          ...FilterFields\n        }\n        edges {\n          cursor\n          node {\n            ...FilterableProductCardFields\n          }\n        }\n        pageInfo {\n          hasNextPage\n          hasPreviousPage\n          startCursor\n          endCursor\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "men",
+      "first": 3,
+      "after": "eyJjIjoicG9zaXRpb24iLCJ2IjozLCJpIjo4MjU5fQ",
+      "reverse": false,
+      "sortKey": "COLLECTION_DEFAULT",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "collectionProducts--f17e53dadb.json",
+    "op": "collectionProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query collectionProducts($handle: String!, $first: Int!, $after: String, $sortKey: ProductCollectionSortKeys, $reverse: Boolean, $filters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      products(first: $first, after: $after, sortKey: $sortKey, reverse: $reverse, filters: $filters) {\n        filters {\n          ...FilterFields\n        }\n        edges {\n          cursor\n          node {\n            ...FilterableProductCardFields\n          }\n        }\n        pageInfo {\n          hasNextPage\n          hasPreviousPage\n          startCursor\n          endCursor\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 40,
+      "handle": "men",
+      "reverse": false,
+      "sortKey": "COLLECTION_DEFAULT",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getArticleSitemapPage--171812bf28.json",
+    "op": "getArticleSitemapPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getArticleSitemapPage($first: Int!, $after: String) {\n    articles(first: $first, after: $after, sortKey: UPDATED_AT) {\n      nodes {\n        blog {\n          handle\n        }\n        handle\n        publishedAt\n      }\n      pageInfo {\n        endCursor\n        hasNextPage\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 250,
+      "after": null
+    }
+  },
+  {
+    "file": "getArticleSitemapPage--1efcf4d703.json",
+    "op": "getArticleSitemapPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getArticleSitemapPage($first: Int!, $after: String) {\n    articles(first: $first, after: $after, sortKey: UPDATED_AT) {\n      nodes {\n        blog {\n          handle\n        }\n        handle\n        publishedAt\n      }\n      pageInfo {\n        endCursor\n        hasNextPage\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 2,
+      "after": "eyJjIjoiY2F0YWxvZ191cGRhdGVkX2F0IiwidiI6IjIwMjQtMDMtMDhUMDc6NDQ6MzUuMDAwMDAwWiIsImkiOjN9"
+    }
+  },
+  {
+    "file": "getArticleSitemapPage--9e8ac8d835.json",
+    "op": "getArticleSitemapPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getArticleSitemapPage($first: Int!, $after: String) {\n    articles(first: $first, after: $after, sortKey: UPDATED_AT) {\n      nodes {\n        blog {\n          handle\n        }\n        handle\n        publishedAt\n      }\n      pageInfo {\n        endCursor\n        hasNextPage\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 2,
+      "after": null
+    }
+  },
+  {
+    "file": "getBlog--8301aaa8eb.json",
+    "op": "getBlog",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getBlog($handle: String!, $first: Int!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    blog(handle: $handle) {\n      ...BlogFields\n      articles(first: $first, sortKey: PUBLISHED_AT, reverse: true) {\n        nodes {\n          ...ArticleSummaryFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ArticleSummaryFields on Article {\n    authorV2 {\n      name\n    }\n    content(truncateAt: 240)\n    excerpt\n    handle\n    image {\n      altText\n      height\n      url\n      width\n    }\n    publishedAt\n    title\n  }\n\n#graphql\n  fragment BlogFields on Blog {\n    handle\n    seo {\n      description\n      title\n    }\n    title\n  }\n",
+    "variables": {
+      "handle": "no-such-blog",
+      "first": 50,
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getBlog--8f97137890.json",
+    "op": "getBlog",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getBlog($handle: String!, $first: Int!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    blog(handle: $handle) {\n      ...BlogFields\n      articles(first: $first, sortKey: PUBLISHED_AT, reverse: true) {\n        nodes {\n          ...ArticleSummaryFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ArticleSummaryFields on Article {\n    authorV2 {\n      name\n    }\n    content(truncateAt: 240)\n    excerpt\n    handle\n    image {\n      altText\n      height\n      url\n      width\n    }\n    publishedAt\n    title\n  }\n\n#graphql\n  fragment BlogFields on Blog {\n    handle\n    seo {\n      description\n      title\n    }\n    title\n  }\n",
+    "variables": {
+      "handle": "news",
+      "first": 2,
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getBlog--aefcaa02e2.json",
+    "op": "getBlog",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getBlog($handle: String!, $first: Int!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    blog(handle: $handle) {\n      ...BlogFields\n      articles(first: $first, sortKey: PUBLISHED_AT, reverse: true) {\n        nodes {\n          ...ArticleSummaryFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ArticleSummaryFields on Article {\n    authorV2 {\n      name\n    }\n    content(truncateAt: 240)\n    excerpt\n    handle\n    image {\n      altText\n      height\n      url\n      width\n    }\n    publishedAt\n    title\n  }\n\n#graphql\n  fragment BlogFields on Blog {\n    handle\n    seo {\n      description\n      title\n    }\n    title\n  }\n",
+    "variables": {
+      "first": 50,
+      "handle": "news",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getBlogArticle--0b88dffda7.json",
+    "op": "getBlogArticle",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getBlogArticle($blogHandle: String!, $articleHandle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    blog(handle: $blogHandle) {\n      ...BlogFields\n      articleByHandle(handle: $articleHandle) {\n        ...ArticleSummaryFields\n        contentHtml\n        seo {\n          description\n          title\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ArticleSummaryFields on Article {\n    authorV2 {\n      name\n    }\n    content(truncateAt: 240)\n    excerpt\n    handle\n    image {\n      altText\n      height\n      url\n      width\n    }\n    publishedAt\n    title\n  }\n\n#graphql\n  fragment BlogFields on Blog {\n    handle\n    seo {\n      description\n      title\n    }\n    title\n  }\n",
+    "variables": {
+      "blogHandle": "news",
+      "articleHandle": "making-liquid",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getBlogArticle--261acf7065.json",
+    "op": "getBlogArticle",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getBlogArticle($blogHandle: String!, $articleHandle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    blog(handle: $blogHandle) {\n      ...BlogFields\n      articleByHandle(handle: $articleHandle) {\n        ...ArticleSummaryFields\n        contentHtml\n        seo {\n          description\n          title\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ArticleSummaryFields on Article {\n    authorV2 {\n      name\n    }\n    content(truncateAt: 240)\n    excerpt\n    handle\n    image {\n      altText\n      height\n      url\n      width\n    }\n    publishedAt\n    title\n  }\n\n#graphql\n  fragment BlogFields on Blog {\n    handle\n    seo {\n      description\n      title\n    }\n    title\n  }\n",
+    "variables": {
+      "blogHandle": "news",
+      "articleHandle": "new-line-of-tennis-products",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getBlogArticle--271d4ed17c.json",
+    "op": "getBlogArticle",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getBlogArticle($blogHandle: String!, $articleHandle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    blog(handle: $blogHandle) {\n      ...BlogFields\n      articleByHandle(handle: $articleHandle) {\n        ...ArticleSummaryFields\n        contentHtml\n        seo {\n          description\n          title\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ArticleSummaryFields on Article {\n    authorV2 {\n      name\n    }\n    content(truncateAt: 240)\n    excerpt\n    handle\n    image {\n      altText\n      height\n      url\n      width\n    }\n    publishedAt\n    title\n  }\n\n#graphql\n  fragment BlogFields on Blog {\n    handle\n    seo {\n      description\n      title\n    }\n    title\n  }\n",
+    "variables": {
+      "blogHandle": "no-such-blog",
+      "articleHandle": "making-liquid",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getBlogArticle--d0ac523bd6.json",
+    "op": "getBlogArticle",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getBlogArticle($blogHandle: String!, $articleHandle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    blog(handle: $blogHandle) {\n      ...BlogFields\n      articleByHandle(handle: $articleHandle) {\n        ...ArticleSummaryFields\n        contentHtml\n        seo {\n          description\n          title\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ArticleSummaryFields on Article {\n    authorV2 {\n      name\n    }\n    content(truncateAt: 240)\n    excerpt\n    handle\n    image {\n      altText\n      height\n      url\n      width\n    }\n    publishedAt\n    title\n  }\n\n#graphql\n  fragment BlogFields on Blog {\n    handle\n    seo {\n      description\n      title\n    }\n    title\n  }\n",
+    "variables": {
+      "blogHandle": "news",
+      "articleHandle": "no-such-article",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getBlogArticle--dec9c6cdbb.json",
+    "op": "getBlogArticle",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getBlogArticle($blogHandle: String!, $articleHandle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    blog(handle: $blogHandle) {\n      ...BlogFields\n      articleByHandle(handle: $articleHandle) {\n        ...ArticleSummaryFields\n        contentHtml\n        seo {\n          description\n          title\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ArticleSummaryFields on Article {\n    authorV2 {\n      name\n    }\n    content(truncateAt: 240)\n    excerpt\n    handle\n    image {\n      altText\n      height\n      url\n      width\n    }\n    publishedAt\n    title\n  }\n\n#graphql\n  fragment BlogFields on Blog {\n    handle\n    seo {\n      description\n      title\n    }\n    title\n  }\n",
+    "variables": {
+      "blogHandle": "news",
+      "articleHandle": "liquidpeak-450",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getCollection--16f8734ded.json",
+    "op": "getCollection",
+    "path": "/api/2026-07/graphql.json",
+    "query": "#graphql\n  query getCollection($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      ...CollectionFields\n    }\n  }\n\n#graphql\n  fragment CollectionFields on Collection {\n    id\n    handle\n    title\n    description\n    image {\n      url\n        altText\n        width\n        height\n    }\n    updatedAt\n    seo {\n      title\n      description\n    }\n  }\n",
+    "variables": {
+      "handle": "men",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getCollection--7bf091c183.json",
+    "op": "getCollection",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getCollection($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      ...CollectionFields\n    }\n  }\n\n#graphql\n  fragment CollectionFields on Collection {\n    id\n    handle\n    title\n    description\n    image {\n      url\n        altText\n        width\n        height\n    }\n    updatedAt\n    seo {\n      title\n      description\n    }\n  }\n",
+    "variables": {
+      "handle": "women",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getCollection--870b7dac50.json",
+    "op": "getCollection",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getCollection($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      ...CollectionFields\n    }\n  }\n\n#graphql\n  fragment CollectionFields on Collection {\n    id\n    handle\n    title\n    description\n    image {\n      url\n        altText\n        width\n        height\n    }\n    updatedAt\n    seo {\n      title\n      description\n    }\n  }\n",
+    "variables": {
+      "handle": "no-such-collection",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getCollection--b1517d3fcb.json",
+    "op": "getCollection",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getCollection($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collection(handle: $handle) {\n      ...CollectionFields\n    }\n  }\n\n#graphql\n  fragment CollectionFields on Collection {\n    id\n    handle\n    title\n    description\n    image {\n      url\n        altText\n        width\n        height\n    }\n    updatedAt\n    seo {\n      title\n      description\n    }\n  }\n",
+    "variables": {
+      "handle": "men",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getCollections--395793b1cc.json",
+    "op": "getCollections",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getCollections($first: Int!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collections(first: $first) {\n      edges {\n        node {\n          ...CollectionFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment CollectionFields on Collection {\n    id\n    handle\n    title\n    description\n    image {\n      url\n        altText\n        width\n        height\n    }\n    updatedAt\n    seo {\n      title\n      description\n    }\n  }\n",
+    "variables": {
+      "first": 1,
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getCollectionsWithFeaturedImage--b97a57220a.json",
+    "op": "getCollectionsWithFeaturedImage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getCollectionsWithFeaturedImage($first: Int!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    collections(first: $first) {\n      edges {\n        node {\n          ...CollectionFields\n          products(first: 1) {\n            edges {\n              node {\n                id\n                featuredImage {\n                  url\n                  altText\n                  width\n                  height\n                }\n              }\n            }\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment CollectionFields on Collection {\n    id\n    handle\n    title\n    description\n    image {\n      url\n        altText\n        width\n        height\n    }\n    updatedAt\n    seo {\n      title\n      description\n    }\n  }\n",
+    "variables": {
+      "first": 250,
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getPage--1bdfe7a6e4.json",
+    "op": "getPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getPage($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    page(handle: $handle) {\n      body\n      bodySummary\n      handle\n      seo {\n        description\n        title\n      }\n      title\n    }\n  }\n",
+    "variables": {
+      "handle": "liquid",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getPage--3942d9e201.json",
+    "op": "getPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getPage($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    page(handle: $handle) {\n      body\n      bodySummary\n      handle\n      seo {\n        description\n        title\n      }\n      title\n    }\n  }\n",
+    "variables": {
+      "handle": "contact",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getPage--b609b4a11e.json",
+    "op": "getPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getPage($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    page(handle: $handle) {\n      body\n      bodySummary\n      handle\n      seo {\n        description\n        title\n      }\n      title\n    }\n  }\n",
+    "variables": {
+      "handle": "about",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductByHandleWithBundles--6a33916252.json",
+    "op": "getProductByHandleWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductByHandleWithBundles($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      ...ProductWithVariantsFields\n      # Sparse variants resolve client-side, so they need the bundle gate too.\n      adjacentVariants {\n        ...BundleRelationshipFields\n      }\n      options {\n        optionValues {\n          firstSelectableVariant {\n            ...BundleRelationshipFields\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductWithVariantsFields on Product {\n    ...ProductFields\n    selectedOrFirstAvailableVariant {\n      ...BundleRelationshipFields\n    }\n    # 250 is the Storefront API's page-size maximum; variantsComplete reports a longer list.\n    variants(first: 250) {\n      pageInfo {\n        hasNextPage\n      }\n      edges {\n        node {\n          ...ProductVariantFields\n          ...BundleRelationshipFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductFields on Product {\n    id\n    title\n    handle\n    description\n    descriptionHtml\n    vendor\n    updatedAt\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    media(first: 10) {\n      edges {\n        node {\n          __typename\n          ... on MediaImage {\n            image {\n              url\n        altText\n        width\n        height\n            }\n          }\n          ... on Video {\n            previewImage {\n              url\n        altText\n        width\n        height\n            }\n            sources {\n              url\n              mimeType\n              width\n              height\n            }\n          }\n        }\n      }\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    encodedVariantExistence\n    encodedVariantAvailability\n    variantsCount {\n      count\n    }\n    selectedOrFirstAvailableVariant {\n      ...ProductVariantFields\n      sku\n    }\n    options {\n      id\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          ...ProductVariantFields\n        }\n      }\n    }\n    adjacentVariants {\n      ...ProductVariantFields\n    }\n    seo {\n      title\n      description\n    }\n    category {\n      ...TaxonomyCategoryFields\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment TaxonomyCategoryFields on TaxonomyCategory {\n    id\n    name\n    ancestors {\n      id\n      name\n    }\n  }\n",
+    "variables": {
+      "handle": "canvas-sneakers",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductByHandleWithBundles--9b39a19b8e.json",
+    "op": "getProductByHandleWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductByHandleWithBundles($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      ...ProductWithVariantsFields\n      # Sparse variants resolve client-side, so they need the bundle gate too.\n      adjacentVariants {\n        ...BundleRelationshipFields\n      }\n      options {\n        optionValues {\n          firstSelectableVariant {\n            ...BundleRelationshipFields\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductWithVariantsFields on Product {\n    ...ProductFields\n    selectedOrFirstAvailableVariant {\n      ...BundleRelationshipFields\n    }\n    # 250 is the Storefront API's page-size maximum; variantsComplete reports a longer list.\n    variants(first: 250) {\n      pageInfo {\n        hasNextPage\n      }\n      edges {\n        node {\n          ...ProductVariantFields\n          ...BundleRelationshipFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductFields on Product {\n    id\n    title\n    handle\n    description\n    descriptionHtml\n    vendor\n    updatedAt\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    media(first: 10) {\n      edges {\n        node {\n          __typename\n          ... on MediaImage {\n            image {\n              url\n        altText\n        width\n        height\n            }\n          }\n          ... on Video {\n            previewImage {\n              url\n        altText\n        width\n        height\n            }\n            sources {\n              url\n              mimeType\n              width\n              height\n            }\n          }\n        }\n      }\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    encodedVariantExistence\n    encodedVariantAvailability\n    variantsCount {\n      count\n    }\n    selectedOrFirstAvailableVariant {\n      ...ProductVariantFields\n      sku\n    }\n    options {\n      id\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          ...ProductVariantFields\n        }\n      }\n    }\n    adjacentVariants {\n      ...ProductVariantFields\n    }\n    seo {\n      title\n      description\n    }\n    category {\n      ...TaxonomyCategoryFields\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment TaxonomyCategoryFields on TaxonomyCategory {\n    id\n    name\n    ancestors {\n      id\n      name\n    }\n  }\n",
+    "variables": {
+      "handle": "black-sunnies",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductByHandleWithBundles--a4e6abca89.json",
+    "op": "getProductByHandleWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductByHandleWithBundles($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      ...ProductWithVariantsFields\n      # Sparse variants resolve client-side, so they need the bundle gate too.\n      adjacentVariants {\n        ...BundleRelationshipFields\n      }\n      options {\n        optionValues {\n          firstSelectableVariant {\n            ...BundleRelationshipFields\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductWithVariantsFields on Product {\n    ...ProductFields\n    selectedOrFirstAvailableVariant {\n      ...BundleRelationshipFields\n    }\n    # 250 is the Storefront API's page-size maximum; variantsComplete reports a longer list.\n    variants(first: 250) {\n      pageInfo {\n        hasNextPage\n      }\n      edges {\n        node {\n          ...ProductVariantFields\n          ...BundleRelationshipFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductFields on Product {\n    id\n    title\n    handle\n    description\n    descriptionHtml\n    vendor\n    updatedAt\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    media(first: 10) {\n      edges {\n        node {\n          __typename\n          ... on MediaImage {\n            image {\n              url\n        altText\n        width\n        height\n            }\n          }\n          ... on Video {\n            previewImage {\n              url\n        altText\n        width\n        height\n            }\n            sources {\n              url\n              mimeType\n              width\n              height\n            }\n          }\n        }\n      }\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    encodedVariantExistence\n    encodedVariantAvailability\n    variantsCount {\n      count\n    }\n    selectedOrFirstAvailableVariant {\n      ...ProductVariantFields\n      sku\n    }\n    options {\n      id\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          ...ProductVariantFields\n        }\n      }\n    }\n    adjacentVariants {\n      ...ProductVariantFields\n    }\n    seo {\n      title\n      description\n    }\n    category {\n      ...TaxonomyCategoryFields\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment TaxonomyCategoryFields on TaxonomyCategory {\n    id\n    name\n    ancestors {\n      id\n      name\n    }\n  }\n",
+    "variables": {
+      "handle": "sweatpants",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductByHandleWithBundles--c69a3d6065.json",
+    "op": "getProductByHandleWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductByHandleWithBundles($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      ...ProductWithVariantsFields\n      # Sparse variants resolve client-side, so they need the bundle gate too.\n      adjacentVariants {\n        ...BundleRelationshipFields\n      }\n      options {\n        optionValues {\n          firstSelectableVariant {\n            ...BundleRelationshipFields\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductWithVariantsFields on Product {\n    ...ProductFields\n    selectedOrFirstAvailableVariant {\n      ...BundleRelationshipFields\n    }\n    # 250 is the Storefront API's page-size maximum; variantsComplete reports a longer list.\n    variants(first: 250) {\n      pageInfo {\n        hasNextPage\n      }\n      edges {\n        node {\n          ...ProductVariantFields\n          ...BundleRelationshipFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductFields on Product {\n    id\n    title\n    handle\n    description\n    descriptionHtml\n    vendor\n    updatedAt\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    media(first: 10) {\n      edges {\n        node {\n          __typename\n          ... on MediaImage {\n            image {\n              url\n        altText\n        width\n        height\n            }\n          }\n          ... on Video {\n            previewImage {\n              url\n        altText\n        width\n        height\n            }\n            sources {\n              url\n              mimeType\n              width\n              height\n            }\n          }\n        }\n      }\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    encodedVariantExistence\n    encodedVariantAvailability\n    variantsCount {\n      count\n    }\n    selectedOrFirstAvailableVariant {\n      ...ProductVariantFields\n      sku\n    }\n    options {\n      id\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          ...ProductVariantFields\n        }\n      }\n    }\n    adjacentVariants {\n      ...ProductVariantFields\n    }\n    seo {\n      title\n      description\n    }\n    category {\n      ...TaxonomyCategoryFields\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment TaxonomyCategoryFields on TaxonomyCategory {\n    id\n    name\n    ancestors {\n      id\n      name\n    }\n  }\n",
+    "variables": {
+      "handle": "men-t-shirt",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductByHandleWithBundles--cdf4db0cdc.json",
+    "op": "getProductByHandleWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductByHandleWithBundles($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      ...ProductWithVariantsFields\n      # Sparse variants resolve client-side, so they need the bundle gate too.\n      adjacentVariants {\n        ...BundleRelationshipFields\n      }\n      options {\n        optionValues {\n          firstSelectableVariant {\n            ...BundleRelationshipFields\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductWithVariantsFields on Product {\n    ...ProductFields\n    selectedOrFirstAvailableVariant {\n      ...BundleRelationshipFields\n    }\n    # 250 is the Storefront API's page-size maximum; variantsComplete reports a longer list.\n    variants(first: 250) {\n      pageInfo {\n        hasNextPage\n      }\n      edges {\n        node {\n          ...ProductVariantFields\n          ...BundleRelationshipFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductFields on Product {\n    id\n    title\n    handle\n    description\n    descriptionHtml\n    vendor\n    updatedAt\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    media(first: 10) {\n      edges {\n        node {\n          __typename\n          ... on MediaImage {\n            image {\n              url\n        altText\n        width\n        height\n            }\n          }\n          ... on Video {\n            previewImage {\n              url\n        altText\n        width\n        height\n            }\n            sources {\n              url\n              mimeType\n              width\n              height\n            }\n          }\n        }\n      }\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    encodedVariantExistence\n    encodedVariantAvailability\n    variantsCount {\n      count\n    }\n    selectedOrFirstAvailableVariant {\n      ...ProductVariantFields\n      sku\n    }\n    options {\n      id\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          ...ProductVariantFields\n        }\n      }\n    }\n    adjacentVariants {\n      ...ProductVariantFields\n    }\n    seo {\n      title\n      description\n    }\n    category {\n      ...TaxonomyCategoryFields\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment TaxonomyCategoryFields on TaxonomyCategory {\n    id\n    name\n    ancestors {\n      id\n      name\n    }\n  }\n",
+    "variables": {
+      "handle": "hoodie-old",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductByHandleWithBundles--ce0aaa4ff7.json",
+    "op": "getProductByHandleWithBundles",
+    "path": "/api/2026-07/graphql.json",
+    "query": "#graphql\n  query getProductByHandleWithBundles($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      ...ProductWithVariantsFields\n      # Sparse variants resolve client-side, so they need the bundle gate too.\n      adjacentVariants {\n        ...BundleRelationshipFields\n      }\n      options {\n        optionValues {\n          firstSelectableVariant {\n            ...BundleRelationshipFields\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductWithVariantsFields on Product {\n    ...ProductFields\n    selectedOrFirstAvailableVariant {\n      ...BundleRelationshipFields\n    }\n    # 250 is the Storefront API's page-size maximum; variantsComplete reports a longer list.\n    variants(first: 250) {\n      pageInfo {\n        hasNextPage\n      }\n      edges {\n        node {\n          ...ProductVariantFields\n          ...BundleRelationshipFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductFields on Product {\n    id\n    title\n    handle\n    description\n    descriptionHtml\n    vendor\n    updatedAt\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    media(first: 10) {\n      edges {\n        node {\n          __typename\n          ... on MediaImage {\n            image {\n              url\n        altText\n        width\n        height\n            }\n          }\n          ... on Video {\n            previewImage {\n              url\n        altText\n        width\n        height\n            }\n            sources {\n              url\n              mimeType\n              width\n              height\n            }\n          }\n        }\n      }\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    encodedVariantExistence\n    encodedVariantAvailability\n    variantsCount {\n      count\n    }\n    selectedOrFirstAvailableVariant {\n      ...ProductVariantFields\n      sku\n    }\n    options {\n      id\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          ...ProductVariantFields\n        }\n      }\n    }\n    adjacentVariants {\n      ...ProductVariantFields\n    }\n    seo {\n      title\n      description\n    }\n    category {\n      ...TaxonomyCategoryFields\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment TaxonomyCategoryFields on TaxonomyCategory {\n    id\n    name\n    ancestors {\n      id\n      name\n    }\n  }\n",
+    "variables": {
+      "handle": "hoodie",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductByHandleWithBundles--d25d463ecf.json",
+    "op": "getProductByHandleWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductByHandleWithBundles($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      ...ProductWithVariantsFields\n      # Sparse variants resolve client-side, so they need the bundle gate too.\n      adjacentVariants {\n        ...BundleRelationshipFields\n      }\n      options {\n        optionValues {\n          firstSelectableVariant {\n            ...BundleRelationshipFields\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductWithVariantsFields on Product {\n    ...ProductFields\n    selectedOrFirstAvailableVariant {\n      ...BundleRelationshipFields\n    }\n    # 250 is the Storefront API's page-size maximum; variantsComplete reports a longer list.\n    variants(first: 250) {\n      pageInfo {\n        hasNextPage\n      }\n      edges {\n        node {\n          ...ProductVariantFields\n          ...BundleRelationshipFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductFields on Product {\n    id\n    title\n    handle\n    description\n    descriptionHtml\n    vendor\n    updatedAt\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    media(first: 10) {\n      edges {\n        node {\n          __typename\n          ... on MediaImage {\n            image {\n              url\n        altText\n        width\n        height\n            }\n          }\n          ... on Video {\n            previewImage {\n              url\n        altText\n        width\n        height\n            }\n            sources {\n              url\n              mimeType\n              width\n              height\n            }\n          }\n        }\n      }\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    encodedVariantExistence\n    encodedVariantAvailability\n    variantsCount {\n      count\n    }\n    selectedOrFirstAvailableVariant {\n      ...ProductVariantFields\n      sku\n    }\n    options {\n      id\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          ...ProductVariantFields\n        }\n      }\n    }\n    adjacentVariants {\n      ...ProductVariantFields\n    }\n    seo {\n      title\n      description\n    }\n    category {\n      ...TaxonomyCategoryFields\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment TaxonomyCategoryFields on TaxonomyCategory {\n    id\n    name\n    ancestors {\n      id\n      name\n    }\n  }\n",
+    "variables": {
+      "handle": "no-such-product",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductByHandleWithBundles--d75ebbd658.json",
+    "op": "getProductByHandleWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductByHandleWithBundles($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      ...ProductWithVariantsFields\n      # Sparse variants resolve client-side, so they need the bundle gate too.\n      adjacentVariants {\n        ...BundleRelationshipFields\n      }\n      options {\n        optionValues {\n          firstSelectableVariant {\n            ...BundleRelationshipFields\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductWithVariantsFields on Product {\n    ...ProductFields\n    selectedOrFirstAvailableVariant {\n      ...BundleRelationshipFields\n    }\n    # 250 is the Storefront API's page-size maximum; variantsComplete reports a longer list.\n    variants(first: 250) {\n      pageInfo {\n        hasNextPage\n      }\n      edges {\n        node {\n          ...ProductVariantFields\n          ...BundleRelationshipFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductFields on Product {\n    id\n    title\n    handle\n    description\n    descriptionHtml\n    vendor\n    updatedAt\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    media(first: 10) {\n      edges {\n        node {\n          __typename\n          ... on MediaImage {\n            image {\n              url\n        altText\n        width\n        height\n            }\n          }\n          ... on Video {\n            previewImage {\n              url\n        altText\n        width\n        height\n            }\n            sources {\n              url\n              mimeType\n              width\n              height\n            }\n          }\n        }\n      }\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    encodedVariantExistence\n    encodedVariantAvailability\n    variantsCount {\n      count\n    }\n    selectedOrFirstAvailableVariant {\n      ...ProductVariantFields\n      sku\n    }\n    options {\n      id\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          ...ProductVariantFields\n        }\n      }\n    }\n    adjacentVariants {\n      ...ProductVariantFields\n    }\n    seo {\n      title\n      description\n    }\n    category {\n      ...TaxonomyCategoryFields\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment TaxonomyCategoryFields on TaxonomyCategory {\n    id\n    name\n    ancestors {\n      id\n      name\n    }\n  }\n",
+    "variables": {
+      "handle": "hoodie",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductByHandleWithBundles--f9b3bf4032.json",
+    "op": "getProductByHandleWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductByHandleWithBundles($handle: String!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      ...ProductWithVariantsFields\n      # Sparse variants resolve client-side, so they need the bundle gate too.\n      adjacentVariants {\n        ...BundleRelationshipFields\n      }\n      options {\n        optionValues {\n          firstSelectableVariant {\n            ...BundleRelationshipFields\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductWithVariantsFields on Product {\n    ...ProductFields\n    selectedOrFirstAvailableVariant {\n      ...BundleRelationshipFields\n    }\n    # 250 is the Storefront API's page-size maximum; variantsComplete reports a longer list.\n    variants(first: 250) {\n      pageInfo {\n        hasNextPage\n      }\n      edges {\n        node {\n          ...ProductVariantFields\n          ...BundleRelationshipFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductFields on Product {\n    id\n    title\n    handle\n    description\n    descriptionHtml\n    vendor\n    updatedAt\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    media(first: 10) {\n      edges {\n        node {\n          __typename\n          ... on MediaImage {\n            image {\n              url\n        altText\n        width\n        height\n            }\n          }\n          ... on Video {\n            previewImage {\n              url\n        altText\n        width\n        height\n            }\n            sources {\n              url\n              mimeType\n              width\n              height\n            }\n          }\n        }\n      }\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    encodedVariantExistence\n    encodedVariantAvailability\n    variantsCount {\n      count\n    }\n    selectedOrFirstAvailableVariant {\n      ...ProductVariantFields\n      sku\n    }\n    options {\n      id\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          ...ProductVariantFields\n        }\n      }\n    }\n    adjacentVariants {\n      ...ProductVariantFields\n    }\n    seo {\n      title\n      description\n    }\n    category {\n      ...TaxonomyCategoryFields\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment TaxonomyCategoryFields on TaxonomyCategory {\n    id\n    name\n    ancestors {\n      id\n      name\n    }\n  }\n",
+    "variables": {
+      "handle": "soft-cotton-hoodie-in-clay",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--19f4f660c1.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "hoodie",
+      "selectedOptions": [],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--2078dd0b69.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "sweatpants",
+      "selectedOptions": [
+        {
+          "name": "size",
+          "value": "large"
+        },
+        {
+          "name": "color",
+          "value": "red"
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--289fe4f572.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "men-t-shirt",
+      "selectedOptions": [
+        {
+          "name": "Size",
+          "value": "Small"
+        },
+        {
+          "name": "Color",
+          "value": "Green"
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--513108c1a0.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "canvas-sneakers",
+      "selectedOptions": [
+        {
+          "name": "Size",
+          "value": "9"
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--5cbc2f5055.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "soft-cotton-hoodie-in-clay",
+      "selectedOptions": [
+        {
+          "name": "Size",
+          "value": "Medium"
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--724c4f7624.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "sweatpants",
+      "selectedOptions": [
+        {
+          "name": "Size",
+          "value": "Small"
+        },
+        {
+          "name": "Color",
+          "value": "Olive"
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--789c4ff195.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "black-sunnies",
+      "selectedOptions": [
+        {
+          "name": "Title",
+          "value": "Default Title"
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--a8f5b6c3ee.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "hoodie",
+      "selectedOptions": [
+        {
+          "name": "Size",
+          "value": "Large"
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--bc7a8b5905.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "hoodie",
+      "selectedOptions": [
+        {
+          "name": "Color",
+          "value": "Plaid"
+        },
+        {
+          "name": "Size",
+          "value": "Medium"
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--c8e0b371f6.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "no-such-product",
+      "selectedOptions": [
+        {
+          "name": "Size",
+          "value": "Medium"
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getProductVariantWithBundles--d467b57841.json",
+    "op": "getProductVariantWithBundles",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getProductVariantWithBundles($handle: String!, $selectedOptions: [SelectedOptionInput!]!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    product(handle: $handle) {\n      selectedOrFirstAvailableVariant(selectedOptions: $selectedOptions, ignoreUnknownOptions: true, caseInsensitiveMatch: true) {\n        ...PurchasableProductVariantFields\n      }\n    }\n  }\n\n#graphql\n  fragment PurchasableProductVariantFields on ProductVariant {\n    ...BundleRelationshipFields\n    ...ProductVariantFields\n  }\n\n#graphql\n  fragment BundleRelationshipFields on ProductVariant {\n    requiresComponents\n    groupedBy(first: 10) {\n      nodes {\n        ...BundleComponentVariantFields\n      }\n    }\n    # 30 is Shopify's per-bundle component maximum, so this can never truncate\n    components(first: 30) {\n      nodes {\n        quantity\n        productVariant {\n          ...BundleComponentVariantFields\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment BundleComponentVariantFields on ProductVariant {\n    id\n    title\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      id\n      title\n      handle\n      featuredImage {\n        url\n        altText\n        width\n        height\n      }\n    }\n  }\n\n#graphql\n  fragment ProductVariantFields on ProductVariant {\n    id\n    title\n    availableForSale\n    price {\n      amount\n        currencyCode\n    }\n    compareAtPrice {\n      amount\n        currencyCode\n    }\n    selectedOptions {\n      name\n      value\n    }\n    image {\n      url\n        altText\n        width\n        height\n    }\n    product {\n      handle\n      requiresSellingPlan\n      title\n    }\n    sellingPlanAllocations(first: 100) {\n      nodes {\n        priceAdjustments {\n          compareAtPrice {\n            amount\n            currencyCode\n          }\n          price {\n            amount\n            currencyCode\n          }\n        }\n        sellingPlan {\n          description\n          id\n          name\n          recurringDeliveries\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "hoodie",
+      "selectedOptions": [
+        {
+          "name": "Color",
+          "value": "Ocean"
+        },
+        {
+          "name": "Size",
+          "value": "Medium"
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getShopPolicies--0e8b433e8a.json",
+    "op": "getShopPolicies",
+    "path": "/api/2026-07/graphql.json",
+    "query": "#graphql\n  query getShopPolicies($country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    shop {\n      contactInformation {\n        ...ShopPolicyFields\n      }\n      legalNotice {\n        ...ShopPolicyFields\n      }\n      privacyPolicy {\n        ...ShopPolicyFields\n      }\n      refundPolicy {\n        ...ShopPolicyFields\n      }\n      shippingPolicy {\n        ...ShopPolicyFields\n      }\n      termsOfSale {\n        ...ShopPolicyFields\n      }\n      termsOfService {\n        ...ShopPolicyFields\n      }\n    }\n  }\n\n#graphql\n  fragment ShopPolicyFields on ShopPolicy {\n    body\n    handle\n    title\n  }\n",
+    "variables": {
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getShopPolicies--a9b669f354.json",
+    "op": "getShopPolicies",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getShopPolicies($country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    shop {\n      contactInformation {\n        ...ShopPolicyFields\n      }\n      legalNotice {\n        ...ShopPolicyFields\n      }\n      privacyPolicy {\n        ...ShopPolicyFields\n      }\n      refundPolicy {\n        ...ShopPolicyFields\n      }\n      shippingPolicy {\n        ...ShopPolicyFields\n      }\n      termsOfSale {\n        ...ShopPolicyFields\n      }\n      termsOfService {\n        ...ShopPolicyFields\n      }\n    }\n  }\n\n#graphql\n  fragment ShopPolicyFields on ShopPolicy {\n    body\n    handle\n    title\n  }\n",
+    "variables": {
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "getSitemapPage--1b58d94bf2.json",
+    "op": "getSitemapPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getSitemapPage($type: SitemapType!, $page: Int!) {\n    sitemap(type: $type) {\n      resources(page: $page) {\n        items {\n          handle\n          updatedAt\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "type": "PRODUCT",
+      "page": 1
+    }
+  },
+  {
+    "file": "getSitemapPage--2e9a39597f.json",
+    "op": "getSitemapPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getSitemapPage($type: SitemapType!, $page: Int!) {\n    sitemap(type: $type) {\n      resources(page: $page) {\n        items {\n          handle\n          updatedAt\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "page": 1,
+      "type": "PAGE"
+    }
+  },
+  {
+    "file": "getSitemapPage--53d2fa8449.json",
+    "op": "getSitemapPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getSitemapPage($type: SitemapType!, $page: Int!) {\n    sitemap(type: $type) {\n      resources(page: $page) {\n        items {\n          handle\n          updatedAt\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "page": 1,
+      "type": "BLOG"
+    }
+  },
+  {
+    "file": "getSitemapPage--9873d3a47a.json",
+    "op": "getSitemapPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getSitemapPage($type: SitemapType!, $page: Int!) {\n    sitemap(type: $type) {\n      resources(page: $page) {\n        items {\n          handle\n          updatedAt\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "type": "COLLECTION",
+      "page": 1
+    }
+  },
+  {
+    "file": "getSitemapPage--b5f20c7ee3.json",
+    "op": "getSitemapPage",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getSitemapPage($type: SitemapType!, $page: Int!) {\n    sitemap(type: $type) {\n      resources(page: $page) {\n        items {\n          handle\n          updatedAt\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "type": "PRODUCT",
+      "page": 2
+    }
+  },
+  {
+    "file": "getSitemapPagesCount--42db280f1d.json",
+    "op": "getSitemapPagesCount",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getSitemapPagesCount($type: SitemapType!) {\n    sitemap(type: $type) {\n      pagesCount {\n        count\n      }\n    }\n  }\n",
+    "variables": {
+      "type": "PAGE"
+    }
+  },
+  {
+    "file": "getSitemapPagesCount--93c1e38c99.json",
+    "op": "getSitemapPagesCount",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getSitemapPagesCount($type: SitemapType!) {\n    sitemap(type: $type) {\n      pagesCount {\n        count\n      }\n    }\n  }\n",
+    "variables": {
+      "type": "BLOG"
+    }
+  },
+  {
+    "file": "getSitemapPagesCount--99db46dc45.json",
+    "op": "getSitemapPagesCount",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getSitemapPagesCount($type: SitemapType!) {\n    sitemap(type: $type) {\n      pagesCount {\n        count\n      }\n    }\n  }\n",
+    "variables": {
+      "type": "COLLECTION"
+    }
+  },
+  {
+    "file": "getSitemapPagesCount--c5fb88a124.json",
+    "op": "getSitemapPagesCount",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getSitemapPagesCount($type: SitemapType!) {\n    sitemap(type: $type) {\n      pagesCount {\n        count\n      }\n    }\n  }\n",
+    "variables": {
+      "type": "PRODUCT"
+    }
+  },
+  {
+    "file": "getSitemapPagesCount--dd5cc4c32a.json",
+    "op": "getSitemapPagesCount",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query getSitemapPagesCount($type: SitemapType!) {\n    sitemap(type: $type) {\n      pagesCount {\n        count\n      }\n    }\n  }\n",
+    "variables": {
+      "type": "ARTICLE"
+    }
+  },
+  {
+    "file": "productRecommendations--1949395a81.json",
+    "op": "productRecommendations",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query productRecommendations($handle: String!, $intent: ProductRecommendationIntent!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    productRecommendations(productHandle: $handle, intent: $intent) {\n      ...ProductCardFields\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "men-t-shirt",
+      "intent": "RELATED",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "productRecommendations--485c84ec69.json",
+    "op": "productRecommendations",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query productRecommendations($handle: String!, $intent: ProductRecommendationIntent!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    productRecommendations(productHandle: $handle, intent: $intent) {\n      ...ProductCardFields\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "no-such-product",
+      "intent": "RELATED",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "productRecommendations--4e15018107.json",
+    "op": "productRecommendations",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query productRecommendations($handle: String!, $intent: ProductRecommendationIntent!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    productRecommendations(productHandle: $handle, intent: $intent) {\n      ...ProductCardFields\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "sweatpants",
+      "intent": "COMPLEMENTARY",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "productRecommendations--8fd85012f0.json",
+    "op": "productRecommendations",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query productRecommendations($handle: String!, $intent: ProductRecommendationIntent!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    productRecommendations(productHandle: $handle, intent: $intent) {\n      ...ProductCardFields\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "hoodie",
+      "intent": "RELATED",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "productRecommendations--988bb53745.json",
+    "op": "productRecommendations",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query productRecommendations($handle: String!, $intent: ProductRecommendationIntent!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    productRecommendations(productHandle: $handle, intent: $intent) {\n      ...ProductCardFields\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "hoodie",
+      "intent": "COMPLEMENTARY",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "productRecommendations--d9cd2b7e98.json",
+    "op": "productRecommendations",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query productRecommendations($handle: String!, $intent: ProductRecommendationIntent!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    productRecommendations(productHandle: $handle, intent: $intent) {\n      ...ProductCardFields\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "sweatpants",
+      "intent": "RELATED",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "productRecommendations--fc45d0e73d.json",
+    "op": "productRecommendations",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query productRecommendations($handle: String!, $intent: ProductRecommendationIntent!, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    productRecommendations(productHandle: $handle, intent: $intent) {\n      ...ProductCardFields\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "handle": "men-t-shirt",
+      "intent": "COMPLEMENTARY",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchFacets--4a5f069e07.json",
+    "op": "searchFacets",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchFacets($query: String!, $productFilters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      productFilters: $productFilters\n      types: PRODUCT\n      first: 1\n    ) {\n      totalCount\n      nodes {\n        __typename\n        ... on Product {\n          priceRange {\n            minVariantPrice {\n              currencyCode\n            }\n          }\n        }\n      }\n      productFilters {\n        ...FilterFields\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "query": "hoodie",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchFacets--7d594376cb.json",
+    "op": "searchFacets",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchFacets($query: String!, $productFilters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      productFilters: $productFilters\n      types: PRODUCT\n      first: 1\n    ) {\n      totalCount\n      nodes {\n        __typename\n        ... on Product {\n          priceRange {\n            minVariantPrice {\n              currencyCode\n            }\n          }\n        }\n      }\n      productFilters {\n        ...FilterFields\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "query": "shirt",
+      "productFilters": [
+        {
+          "available": true
+        }
+      ],
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchFacets--a07e6f4e1c.json",
+    "op": "searchFacets",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchFacets($query: String!, $productFilters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      productFilters: $productFilters\n      types: PRODUCT\n      first: 1\n    ) {\n      totalCount\n      nodes {\n        __typename\n        ... on Product {\n          priceRange {\n            minVariantPrice {\n              currencyCode\n            }\n          }\n        }\n      }\n      productFilters {\n        ...FilterFields\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "query": "zzzzqq",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchFacets--ae575d55de.json",
+    "op": "searchFacets",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchFacets($query: String!, $productFilters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      productFilters: $productFilters\n      types: PRODUCT\n      first: 1\n    ) {\n      totalCount\n      nodes {\n        __typename\n        ... on Product {\n          priceRange {\n            minVariantPrice {\n              currencyCode\n            }\n          }\n        }\n      }\n      productFilters {\n        ...FilterFields\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "query": "shirt",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchFacets--d2550ff298.json",
+    "op": "searchFacets",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchFacets($query: String!, $productFilters: [ProductFilter!], $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      productFilters: $productFilters\n      types: PRODUCT\n      first: 1\n    ) {\n      totalCount\n      nodes {\n        __typename\n        ... on Product {\n          priceRange {\n            minVariantPrice {\n              currencyCode\n            }\n          }\n        }\n      }\n      productFilters {\n        ...FilterFields\n      }\n    }\n  }\n\n#graphql\n  fragment FilterFields on Filter {\n    id\n    label\n    type\n    presentation\n    values {\n      id\n      label\n      count\n      input\n      swatch {\n        color\n        image {\n          previewImage {\n            url\n          }\n        }\n      }\n    }\n  }\n",
+    "variables": {
+      "query": "*",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchProducts--13f562f0e8.json",
+    "op": "searchProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchProducts($query: String!, $first: Int!, $after: String, $productFilters: [ProductFilter!], $sortKey: SearchSortKeys, $reverse: Boolean, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      first: $first\n      after: $after\n      productFilters: $productFilters\n      sortKey: $sortKey\n      reverse: $reverse\n      types: PRODUCT\n    ) {\n      edges {\n        cursor\n        node {\n          __typename\n          ... on Product {\n            ...FilterableProductCardFields\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        hasPreviousPage\n        startCursor\n        endCursor\n      }\n      productFilters {\n        values {\n          label\n          input\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 40,
+      "query": "hoodie",
+      "productFilters": [
+        {
+          "available": true
+        }
+      ],
+      "reverse": false,
+      "sortKey": "RELEVANCE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchProducts--17f952c3df.json",
+    "op": "searchProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchProducts($query: String!, $first: Int!, $after: String, $productFilters: [ProductFilter!], $sortKey: SearchSortKeys, $reverse: Boolean, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      first: $first\n      after: $after\n      productFilters: $productFilters\n      sortKey: $sortKey\n      reverse: $reverse\n      types: PRODUCT\n    ) {\n      edges {\n        cursor\n        node {\n          __typename\n          ... on Product {\n            ...FilterableProductCardFields\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        hasPreviousPage\n        startCursor\n        endCursor\n      }\n      productFilters {\n        values {\n          label\n          input\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 8,
+      "query": "*",
+      "reverse": false,
+      "sortKey": "RELEVANCE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchProducts--3fe4039539.json",
+    "op": "searchProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchProducts($query: String!, $first: Int!, $after: String, $productFilters: [ProductFilter!], $sortKey: SearchSortKeys, $reverse: Boolean, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      first: $first\n      after: $after\n      productFilters: $productFilters\n      sortKey: $sortKey\n      reverse: $reverse\n      types: PRODUCT\n    ) {\n      edges {\n        cursor\n        node {\n          __typename\n          ... on Product {\n            ...FilterableProductCardFields\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        hasPreviousPage\n        startCursor\n        endCursor\n      }\n      productFilters {\n        values {\n          label\n          input\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 40,
+      "query": "*",
+      "reverse": false,
+      "sortKey": "RELEVANCE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchProducts--4250d7cd39.json",
+    "op": "searchProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchProducts($query: String!, $first: Int!, $after: String, $productFilters: [ProductFilter!], $sortKey: SearchSortKeys, $reverse: Boolean, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      first: $first\n      after: $after\n      productFilters: $productFilters\n      sortKey: $sortKey\n      reverse: $reverse\n      types: PRODUCT\n    ) {\n      edges {\n        cursor\n        node {\n          __typename\n          ... on Product {\n            ...FilterableProductCardFields\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        hasPreviousPage\n        startCursor\n        endCursor\n      }\n      productFilters {\n        values {\n          label\n          input\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 40,
+      "query": "shirt",
+      "reverse": true,
+      "sortKey": "PRICE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchProducts--7c6bf5e367.json",
+    "op": "searchProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchProducts($query: String!, $first: Int!, $after: String, $productFilters: [ProductFilter!], $sortKey: SearchSortKeys, $reverse: Boolean, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      first: $first\n      after: $after\n      productFilters: $productFilters\n      sortKey: $sortKey\n      reverse: $reverse\n      types: PRODUCT\n    ) {\n      edges {\n        cursor\n        node {\n          __typename\n          ... on Product {\n            ...FilterableProductCardFields\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        hasPreviousPage\n        startCursor\n        endCursor\n      }\n      productFilters {\n        values {\n          label\n          input\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 3,
+      "after": "eyJjIjoiaWQiLCJ2IjoxNSwiaSI6MTV9",
+      "query": "shirt",
+      "reverse": false,
+      "sortKey": "RELEVANCE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchProducts--87e010841d.json",
+    "op": "searchProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchProducts($query: String!, $first: Int!, $after: String, $productFilters: [ProductFilter!], $sortKey: SearchSortKeys, $reverse: Boolean, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      first: $first\n      after: $after\n      productFilters: $productFilters\n      sortKey: $sortKey\n      reverse: $reverse\n      types: PRODUCT\n    ) {\n      edges {\n        cursor\n        node {\n          __typename\n          ... on Product {\n            ...FilterableProductCardFields\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        hasPreviousPage\n        startCursor\n        endCursor\n      }\n      productFilters {\n        values {\n          label\n          input\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 40,
+      "query": "shirt",
+      "reverse": false,
+      "sortKey": "RELEVANCE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchProducts--98adb8554f.json",
+    "op": "searchProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchProducts($query: String!, $first: Int!, $after: String, $productFilters: [ProductFilter!], $sortKey: SearchSortKeys, $reverse: Boolean, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      first: $first\n      after: $after\n      productFilters: $productFilters\n      sortKey: $sortKey\n      reverse: $reverse\n      types: PRODUCT\n    ) {\n      edges {\n        cursor\n        node {\n          __typename\n          ... on Product {\n            ...FilterableProductCardFields\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        hasPreviousPage\n        startCursor\n        endCursor\n      }\n      productFilters {\n        values {\n          label\n          input\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 40,
+      "query": "zzzzqq",
+      "reverse": false,
+      "sortKey": "RELEVANCE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchProducts--a05484676a.json",
+    "op": "searchProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchProducts($query: String!, $first: Int!, $after: String, $productFilters: [ProductFilter!], $sortKey: SearchSortKeys, $reverse: Boolean, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      first: $first\n      after: $after\n      productFilters: $productFilters\n      sortKey: $sortKey\n      reverse: $reverse\n      types: PRODUCT\n    ) {\n      edges {\n        cursor\n        node {\n          __typename\n          ... on Product {\n            ...FilterableProductCardFields\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        hasPreviousPage\n        startCursor\n        endCursor\n      }\n      productFilters {\n        values {\n          label\n          input\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 1,
+      "query": "*",
+      "reverse": false,
+      "sortKey": "RELEVANCE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchProducts--c3f89d5b58.json",
+    "op": "searchProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchProducts($query: String!, $first: Int!, $after: String, $productFilters: [ProductFilter!], $sortKey: SearchSortKeys, $reverse: Boolean, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      first: $first\n      after: $after\n      productFilters: $productFilters\n      sortKey: $sortKey\n      reverse: $reverse\n      types: PRODUCT\n    ) {\n      edges {\n        cursor\n        node {\n          __typename\n          ... on Product {\n            ...FilterableProductCardFields\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        hasPreviousPage\n        startCursor\n        endCursor\n      }\n      productFilters {\n        values {\n          label\n          input\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 40,
+      "query": "shirt",
+      "reverse": false,
+      "sortKey": "PRICE",
+      "country": "US",
+      "language": "EN"
+    }
+  },
+  {
+    "file": "searchProducts--caba648421.json",
+    "op": "searchProducts",
+    "path": "/api/2026-10/graphql.json",
+    "query": "#graphql\n  query searchProducts($query: String!, $first: Int!, $after: String, $productFilters: [ProductFilter!], $sortKey: SearchSortKeys, $reverse: Boolean, $country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {\n    search(\n      query: $query\n      first: $first\n      after: $after\n      productFilters: $productFilters\n      sortKey: $sortKey\n      reverse: $reverse\n      types: PRODUCT\n    ) {\n      edges {\n        cursor\n        node {\n          __typename\n          ... on Product {\n            ...FilterableProductCardFields\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        hasPreviousPage\n        startCursor\n        endCursor\n      }\n      productFilters {\n        values {\n          label\n          input\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment FilterableProductCardFields on Product {\n    ...ProductCardFields\n    options {\n      name\n      optionValues {\n        name\n        swatch {\n          color\n          image {\n            previewImage {\n              url\n            }\n          }\n        }\n        firstSelectableVariant {\n          image {\n            url\n        altText\n        width\n        height\n          }\n          selectedOptions {\n            name\n            value\n          }\n        }\n      }\n    }\n  }\n\n#graphql\n  fragment ProductCardFields on Product {\n    id\n    title\n    handle\n    vendor\n    availableForSale\n    isGiftCard\n    featuredImage {\n      url\n        altText\n        width\n        height\n    }\n    priceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n      maxVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    compareAtPriceRange {\n      minVariantPrice {\n        amount\n        currencyCode\n      }\n    }\n    selectedOrFirstAvailableVariant {\n      selectedOptions {\n        name\n        value\n      }\n    }\n  }\n",
+    "variables": {
+      "first": 3,
+      "query": "shirt",
+      "reverse": false,
+      "sortKey": "RELEVANCE",
+      "country": "US",
+      "language": "EN"
+    }
+  }
+]

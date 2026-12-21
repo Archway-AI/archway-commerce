@@ -1,0 +1,15 @@
+name = 'Order Insights'
+
+[access_scopes]
+scopes = 'read_orders, read_all_orders'
+
+[webhooks]
+api_version = "2026-10"
+
+[[webhooks.subscriptions]]
+topics = ['orders/paid']
+uri = '/hooks/paid'
+
+[[webhooks.subscriptions]]
+compliance_topics = ['customers/data_request', 'shop/redact']
+uri = '/hooks/privacy'

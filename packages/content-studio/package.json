@@ -1,0 +1,7 @@
+{
+  "name": "@archway-ai/content-studio-publisher",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./index.ts"
+}

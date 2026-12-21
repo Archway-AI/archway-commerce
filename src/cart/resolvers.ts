@@ -1,0 +1,447 @@
+import { derivedLegacyId } from "../admin-graphql/gids.ts";
+import { LOCAL_RATE_PREFIX } from "../fulfillment/local-delivery.ts";
+import { GraphQLError, isObjectType } from "graphql";
+import { createCatalogPort } from "../catalog/port.ts";
+import type { Ctx, ResolverMap } from "../context.ts";
+import { gid, iso, money as formatMoney } from "../format.ts";
+import { sumMinor } from "../money/money.ts";
+import { checkoutChargeOf } from "../subscriptions/checkout.ts";
+import { allocationNode } from "../subscriptions/storefront.ts";
+import { cartGid, lineGid, readCart, writeCart, writeCartMetafields } from "./cart.ts";
+import { cartMetafieldName, validateCartMetafields, type CartMetafieldInput } from "./metafields.ts";
+import type { CartChange, CartSnapshot, CreateInput } from "./cart.ts";
+import type { Attribute, DeliveryAddress } from "../db/schema.ts";
+import { shopSettings } from "../shop/settings.ts";
+import { checkoutLink } from "../checkout/origin.ts";
+import { checkoutOriginOrThrow } from "../ops/deployment.ts";
+import { amountIn, compareAtPrice, unitPrice } from "../markets/store.ts";
+
+function money(minor: bigint | string, currencyCode: string) {
+  return { __typename: "MoneyV2", ...formatMoney(minor, currencyCode) };
+}
+
+/** Splits `total` in proportion to `weights` (whole minor units; the last one takes the remainder). Equal parts when every weight is zero. */
+function shares(total: bigint, weights: bigint[]): bigint[] {
+  if (!weights.length) return [];
+  const sum = weights.reduce((a, b) => a + b, 0n);
+  const out: bigint[] = [];
+  let given = 0n;
+  for (const [i, w] of weights.entries()) {
+    const part = i === weights.length - 1 ? total - given : sum === 0n ? total / BigInt(weights.length) : (total * w) / sum;
+    out.push(part);
+    given += part;
+  }
+  return out;
+}
+
+function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
+  const { cart, credentials, pricing, entries } = snapshot;
+  const { currency } = cart;
+  // The variants' own prices are the shop's. In a market the merchandise shows the market's price for the same variant.
+  const market = snapshot.inputs.presentment;
+  const shown = (variantId: string, minor: string) => (market ? unitPrice(market, variantId, BigInt(minor)) : BigInt(minor));
+  const shownCompareAt = (variantId: string, minor: string | null) => (market ? compareAtPrice(market, variantId, minor === null ? null : BigInt(minor)) : minor === null ? null : BigInt(minor));
+  let remainingForCards = pricing.totalMinor;
+  // Shopify's cart: the subtotal is the lines after the discounts on the lines, the total takes off the order-level discount and the gift cards,
+  // and the charge is the lines before any discount.
+  const subtotalAmount = money(pricing.lineLevelSubtotalMinor, currency);
+  const afterDiscounts = pricing.totalMinor;
+  const giftCardPays = pricing.giftCardMinor < afterDiscounts ? pricing.giftCardMinor : afterDiscounts;
+  const cost = {
+    subtotalAmount,
+    totalAmount: money(afterDiscounts - giftCardPays, currency),
+    // A line on a plan with a trial charges nothing at checkout (checkoutChargeOf); every other line its price before discounts.
+    checkoutChargeAmount: money(sumMinor(pricing.lines.map((l, i) => checkoutChargeOf(entries[i]?.plan?.plan, l.subtotalMinor))), currency),
+    subtotalAmountEstimated: true,
+    totalAmountEstimated: true,
+    totalDutyAmountEstimated: true,
+    totalTaxAmountEstimated: true,
+  };
+
+  // One application per discount that took something off: a code or an automatic discount, on items or on shipping.
+  const applied = pricing.applications.filter(a => a.applicable && (a.amountMinor > 0n || a.shippingAmountMinor > 0n));
+  const applicationFor = (a: (typeof applied)[number]) => ({
+    __typename: a.method === "automatic" ? "CartAutomaticDiscountApplication" : "CartCodeDiscountApplication",
+    key: a.key,
+    code: a.code,
+    title: a.title,
+    totalAllocatedAmount: money(a.amountMinor > 0n ? a.amountMinor : a.shippingAmountMinor, currency),
+    // An order discount is spread across the whole cart; a product or shipping discount is given to each entitled item.
+    allocationMethod: a.class === "order" ? "ACROSS" : "EACH",
+    targetSelection: a.class === "order" ? "ALL" : "ENTITLED",
+    targetType: a.kind === "free_shipping" ? "SHIPPING_LINE" : "LINE_ITEM",
+    value: a.value?.kind === "fixed_amount"
+      ? money(a.value.amountMinor, currency)
+      : { __typename: "PricingPercentageValue", percentage: a.value && "basisPoints" in a.value ? a.value.basisPoints / 100 : 100 },
+  });
+  const applications = applied.map(applicationFor);
+  const applicationsByKey = new Map(applications.map(application => [application.key, application]));
+  const classes = new Map(pricing.applications.map(a => [a.key, a.class]));
+  const allocate = (key: string, discountedAmount: ReturnType<typeof money>) => {
+    const application = applicationsByKey.get(key);
+    return {
+      __typename: application?.__typename === "CartAutomaticDiscountApplication" ? "CartAutomaticDiscountAllocation" : "CartCodeDiscountAllocation",
+      code: application?.code,
+      title: application?.title,
+      discountedAmount,
+      targetType: application?.targetType ?? "LINE_ITEM",
+      discountApplication: application,
+      sourceDiscountApplication: application,
+      lineLevel: classes.get(key) !== "order",
+    };
+  };
+  let catalogProducts: ReturnType<ReturnType<typeof createCatalogPort>["products"]> | undefined;
+  const loadCatalogProducts = () => catalogProducts ??= createCatalogPort(ctx.db, ctx.orgId)
+    .products({ ids: [...new Set(entries.flatMap(({ variant }) => [variant.productId, ...variant.components.map((c) => c.variant.productId)]))] });
+
+  const nodes = entries.map(({ line, variant, plan }, index) => {
+    const priced = pricing.lines[index];
+    // A scheduled sale price: the line sells at the sale price and shows the price it replaced as the "compare at" price.
+    const amountPerQuantity = money(priced.unitMinor, currency);
+    const compareAtAmountPerQuantity = priced.compareAtMinor === null ? null : money(priced.compareAtMinor, currency);
+    const cost = {
+      amountPerQuantity,
+      compareAtAmountPerQuantity,
+      subtotalAmount: money(priced.subtotalMinor, currency),
+      totalAmount: money(priced.lineLevelTotalMinor, currency),
+    };
+    const discountAllocations = [...priced.allocations].map(([key, amount]) => allocate(key, money(amount, currency)));
+    const available = variant.status === "active" &&
+      (!variant.inventoryTracked || variant.inventoryPolicy === "continue" || BigInt(variant.available) > 0n);
+    const merchandise = {
+      __typename: "ProductVariant",
+      id: gid("ProductVariant", variant.legacyId),
+      title: variant.title,
+      sku: variant.sku,
+      image: variant.image,
+      product: variant.product,
+      selectedOptions: variant.selectedOptions,
+      price: money(shown(variant.id, variant.priceMinor), currency),
+      compareAtPrice: shownCompareAt(variant.id, variant.compareAtMinor) === null ? null : money(shownCompareAt(variant.id, variant.compareAtMinor)!, currency),
+      availableForSale: available,
+    };
+    const node = {
+      __typename: variant.components.length ? "ComponentizableCartLine" : "CartLine",
+      id: lineGid(cart.token, line.id),
+      quantity: line.quantity,
+      attributes: line.attributes,
+      cost,
+      estimatedCost: { ...cost, amount: amountPerQuantity, compareAtAmount: compareAtAmountPerQuantity },
+      discountAllocations,
+      // A cart in checkout is still editable (writeCart allows it); only a paid cart is not, and that one is not served at all.
+      instructions: { canRemove: cart.status !== "completed", canUpdateQuantity: cart.status !== "completed" },
+      merchandise,
+      requiresShipping: variant.requiresShipping,
+      async catalogMerchandise() {
+        const products = await loadCatalogProducts();
+        const product = products.find(product => product?.id === variant.productId);
+        const liveVariant = product?.variants.find(item => item.id === variant.id);
+        if (liveVariant && product) return { ...liveVariant, __typename: "ProductVariant", product };
+
+        // Unpublished products can still have saved cart lines that the buyer needs to see and remove.
+        const image = variant.image && { ...variant.image, alt: variant.image.altText, kind: "image" };
+        return {
+          ...merchandise,
+          legacyId: variant.legacyId,
+          available: false,
+          currency: variant.currency,
+          priceMinor: variant.priceMinor,
+          compareAtMinor: variant.compareAtMinor,
+          mediaId: image?.id ?? null,
+          valueIndexes: variant.selectedOptions.map(() => 0),
+          product: {
+            ...variant.product,
+            id: variant.productId,
+            options: variant.selectedOptions.map(({ name, value }) => ({ name, values: [{ name: value }] })),
+            media: image ? [image] : [],
+            extraMedia: [],
+            variants: [],
+          },
+        };
+      },
+      // The plan the line is bought on: its price per unit before the plan is what the allocation says it replaces.
+      // Its price per delivery is the line's own unit price, which takes a scheduled sale: the price checkout charges and the contract keeps.
+      sellingPlanAllocation: plan ? allocationNode(plan.plan, plan.group, {
+        price: shown(variant.id, variant.priceMinor), currency, presentment: market,
+      }, priced.unitMinor) : null,
+      parentRelationship: null,
+      lineComponents: [] as unknown[],
+    };
+    // A bundle line is the parent; its components are CartLines that point back at it, with the parent's price shared out among them by list price.
+    // They are read-only: they have no id the cart accepts, so only the parent can be changed or removed.
+    const subtotals = shares(priced.subtotalMinor, variant.components.map((c) => BigInt(c.variant.priceMinor) * BigInt(c.quantity)));
+    const totals = shares(priced.lineLevelTotalMinor, variant.components.map((c) => BigInt(c.variant.priceMinor) * BigInt(c.quantity)));
+    node.lineComponents = variant.components.map((component, k) => {
+      const quantity = component.quantity * line.quantity;
+      const perUnit = money(subtotals[k] / BigInt(quantity), currency);
+      const componentCost = { amountPerQuantity: perUnit, compareAtAmountPerQuantity: null, subtotalAmount: money(subtotals[k], currency), totalAmount: money(totals[k], currency) };
+      const componentMerchandise = {
+        __typename: "ProductVariant", id: gid("ProductVariant", component.variant.legacyId), title: component.variant.title, sku: component.variant.sku, image: null,
+        product: component.variant.product, selectedOptions: [], price: money(market ? amountIn(market, BigInt(component.variant.priceMinor)) : BigInt(component.variant.priceMinor), currency), compareAtPrice: null, availableForSale: available,
+      };
+      return {
+        __typename: "CartLine", id: lineGid(cart.token, `${line.id}-component-${k}`), quantity, attributes: [] as Attribute[], cost: componentCost,
+        estimatedCost: { ...componentCost, amount: perUnit, compareAtAmount: null }, discountAllocations: [],
+        instructions: { canRemove: false, canUpdateQuantity: false }, merchandise: componentMerchandise, requiresShipping: variant.requiresShipping,
+        async catalogMerchandise() {
+          const products = await loadCatalogProducts();
+          const product = products.find((p) => p?.id === component.variant.productId);
+          const liveVariant = product?.variants.find((item) => item.id === component.variant.id);
+          return liveVariant && product ? { ...liveVariant, __typename: "ProductVariant", product } : componentMerchandise;
+        },
+        sellingPlanAllocation: null, parentRelationship: { parent: node }, lineComponents: [],
+      };
+    });
+    return node;
+  });
+
+  // Delivery: a cart that was given an address has one group, with the rates that fit it. Without an address Shopify has no groups.
+  const shipping = pricing.engine.shipping;
+  const address = cart.deliveryAddress;
+  const shippable = nodes.filter(node => node.requiresShipping);
+  const freeShipping = applied.filter(a => a.shippingAmountMinor > 0n).map(a => allocate(a.key, money(a.shippingAmountMinor, currency)));
+  const options = shipping.options.map(option => ({
+    __typename: "CartDeliveryOption",
+    handle: option.id, code: option.id, title: option.title, description: null,
+    deliveryMethodType: option.kind === "pickup" ? "PICK_UP" : option.id.startsWith(LOCAL_RATE_PREFIX) ? "LOCAL" : "SHIPPING",
+    estimatedCost: money(option.discountedMinor, currency),
+  }));
+  const deliveryGroups = address && shippable.length ? [{
+    __typename: "CartDeliveryGroup",
+    id: `gid://shopify/CartDeliveryGroup/${credentials.token}`,
+    groupType: "ONE_TIME_PURCHASE",
+    deliveryAddress: { __typename: "MailingAddress", id: `gid://shopify/MailingAddress/${credentials.token}`, ...mailingAddress(address) },
+    deliveryOptions: options,
+    // Shopify leaves this null until the buyer chooses (cartSelectedDeliveryOptionsUpdate); Archway has the shopper choose inside Stripe's checkout.
+    selectedDeliveryOption: null,
+    cartLines: shippable,
+    discountAllocations: freeShipping,
+  }] : [];
+  const deliveryAddresses = address ? [{
+    __typename: "CartSelectableAddress", id: `gid://shopify/CartSelectableAddress/${credentials.token}`, selected: true, oneTimeUse: false,
+    address: { __typename: "CartDeliveryAddress", ...cartDeliveryAddress(address) },
+  }] : [];
+
+  const urls = shopSettings(ctx.orgId).urls;
+  const verifiedCustomer = snapshot.inputs.verifiedCustomer;
+  const customer = verifiedCustomer ? {
+    __typename: "Customer",
+    id: gid("Customer", verifiedCustomer.legacyId),
+    email: verifiedCustomer.email,
+    firstName: verifiedCustomer.firstName,
+    lastName: verifiedCustomer.lastName,
+    phone: verifiedCustomer.phone,
+    acceptsMarketing: verifiedCustomer.acceptsMarketing,
+    displayName: [verifiedCustomer.firstName, verifiedCustomer.lastName].filter(Boolean).join(" ") || verifiedCustomer.email,
+    createdAt: iso(verifiedCustomer.createdAt),
+    updatedAt: iso(verifiedCustomer.updatedAt),
+    tags: [],
+    numberOfOrders: "0",
+    addresses: { edges: [], nodes: [], pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null } },
+    orders: { edges: [], nodes: [], pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null } },
+    metafields: [],
+  } : null;
+  return {
+    id: cartGid(credentials),
+    createdAt: iso(cart.createdAt),
+    updatedAt: iso(cart.updatedAt),
+    // Read when the field is asked for: a deployed shop with no public URL answers an error here, not a link to localhost, and a cart that does not select the link still works.
+    checkoutUrl: () => checkoutLink(checkoutOriginOrThrow(urls), credentials.token, credentials.key),
+    totalQuantity: nodes.reduce((sum, line) => sum + line.quantity, 0),
+    note: cart.note ?? "",
+    attributes: cart.attributes,
+    cartMetafields: cart.cartMetafields,
+    buyerIdentity: {
+      email: cart.buyerEmail, phone: cart.buyerPhone, countryCode: cart.buyerCountry,
+      customer,
+      deliveryAddressPreferences: address ? [{ __typename: "MailingAddress", id: `gid://shopify/MailingAddress/${credentials.token}`, ...mailingAddress(address) }] : [],
+    },
+    cost,
+    estimatedCost: cost,
+    discountApplications: applications,
+    discountAllocations: applications.filter(a => a.targetType === "LINE_ITEM").map(({ key, totalAllocatedAmount }) => allocate(key, totalAllocatedAmount)),
+    discountCodes: pricing.discountCodes.map(({ code, applicable }) => ({ code, applicable })),
+    // The gift cards that can pay now, each with what it pays of this cart and what is left on it after. Shopify makes the field non-null: no card is an empty list.
+    appliedGiftCards: pricing.giftCards.map(({ id, appliedMinor, balanceAfterMinor }) => {
+      const card = snapshot.inputs.giftCards.find(c => c.id === id)!;
+      const amount = appliedMinor < remainingForCards ? appliedMinor : remainingForCards;
+      remainingForCards -= amount;
+      const used = money(amount, currency);
+      const balance = money(balanceAfterMinor + appliedMinor - amount, currency);
+      return {
+        __typename: "AppliedGiftCard", id: gid("AppliedGiftCard", card.legacyId), lastCharacters: card.lastCharacters,
+        amountUsed: used, amountUsedV2: used, presentmentAmountUsed: used, balance, balanceV2: balance,
+      };
+    }),
+    delivery: { addresses: deliveryAddresses },
+    deliveryGroups,
+    nodes,
+  };
+}
+
+type Cart = ReturnType<typeof presentCart>;
+type PageArgs = { first?: number | null; last?: number | null; after?: string | null; before?: string | null; reverse?: boolean | null };
+
+const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
+const countryName = (code: string) => { try { return regionNames.of(code) ?? code; } catch { return code; } };
+
+/** A stored delivery address as Shopify's MailingAddress. Only fields the buyer gave are filled; the rest are null. */
+const mailingAddress = (address: DeliveryAddress) => ({
+  address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null, company: address.company ?? null,
+  firstName: address.firstName ?? null, lastName: address.lastName ?? null, phone: address.phone ?? null, zip: address.zip ?? null,
+  country: countryName(address.countryCode), countryCode: address.countryCode, countryCodeV2: address.countryCode,
+  province: address.provinceCode ?? null, provinceCode: address.provinceCode ?? null,
+  name: [address.firstName, address.lastName].filter(Boolean).join(" ") || null, formatted: [], formattedArea: null, latitude: null, longitude: null,
+});
+
+const cartDeliveryAddress = (address: DeliveryAddress) => ({
+  address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null, company: address.company ?? null,
+  countryCode: address.countryCode, firstName: address.firstName ?? null, lastName: address.lastName ?? null, phone: address.phone ?? null,
+  provinceCode: address.provinceCode ?? null, zip: address.zip ?? null,
+  name: [address.firstName, address.lastName].filter(Boolean).join(" ") || null, formatted: [], formattedArea: null, latitude: null, longitude: null,
+});
+
+function connection<T extends { id: string }>(items: T[], args: PageArgs, what: string) {
+  const { after, before, first, last, reverse } = args;
+  const nodes = reverse ? [...items].reverse() : items;
+  const edges = nodes.map(node => ({ node, cursor: Buffer.from(node.id).toString("base64url") }));
+  const start = after == null ? 0 : edges.findIndex(edge => edge.cursor === after) + 1;
+  const end = before == null ? edges.length : edges.findIndex(edge => edge.cursor === before);
+  if ((after != null && start === 0) || end < 0) throw new GraphQLError(`Invalid ${what.toLowerCase()} cursor.`, { extensions: { code: "BAD_REQUEST" } });
+  const window = edges.slice(start, end);
+  const head = window.slice(0, first ?? (last == null ? 250 : window.length));
+  const page = last == null ? head : head.slice(Math.max(0, head.length - last));
+  return {
+    edges: page,
+    nodes: page.map(edge => edge.node),
+    pageInfo: {
+      hasPreviousPage: start > 0 || head.length > page.length,
+      hasNextPage: end < edges.length || window.length > head.length,
+      startCursor: page[0]?.cursor ?? null,
+      endCursor: page.at(-1)?.cursor ?? null,
+    },
+  };
+}
+
+type CartFieldKey = { namespace?: string | null; key: string };
+
+function cartMetafieldId(cartId: string, { namespace, key }: CartFieldKey) {
+  return gid("Metafield", derivedLegacyId(`${cartId}:${namespace}.${key}`));
+}
+
+function cartMetafield(cart: Cart, { namespace, key }: CartFieldKey) {
+  const field = cart.cartMetafields.find((f) => f.namespace === (namespace ?? "custom") && f.key === key);
+  if (!field) return null;
+  return {
+    ...field, __typename: "Metafield", id: cartMetafieldId(cart.id, field),
+    list: field.type.startsWith("list."), createdAt: cart.createdAt, updatedAt: cart.updatedAt, parentResource: { ...cart, __typename: "Cart" },
+  };
+}
+
+type SetInput = CartMetafieldInput & { ownerId: string };
+
+async function setCartMetafields(ctx: Ctx, inputs: SetInput[]) {
+  const fail = (code: string | null, message: string, elementIndex?: number, field?: string) => ({
+    metafields: null,
+    userErrors: [{ code, message, elementIndex, field: field == null ? ["metafields"] : ["metafields", String(elementIndex), field] }],
+  });
+  if (!inputs.length) return fail("BLANK", "Provide at least one cart metafield.");
+  const owner = inputs[0].ownerId;
+  const mixed = inputs.findIndex(input => input.ownerId !== owner);
+  if (mixed !== -1) return fail("INVALID_OWNER", "All metafields must belong to the same cart.", mixed, "ownerId");
+  const fields = validateCartMetafields(inputs);
+  if (!Array.isArray(fields)) return fail(fields.code, "Invalid cart metafield input.", fields.elementIndex, fields.field);
+  const result = await writeCartMetafields(ctx, owner, { kind: "set", fields });
+  if (result === "BUSY") return fail(null, "The cart is busy. Please try again.");
+  if (result === "INVALID_OWNER") return fail("INVALID_OWNER", "The cart is unavailable.", 0, "ownerId");
+  if (result === "LIMIT") {
+    return fail("LESS_THAN_OR_EQUAL_TO", "The cart metafield count or size limit was exceeded.");
+  }
+  const cart = presentCart(result, ctx);
+  return { metafields: fields.map(field => cartMetafield(cart, field)), userErrors: [] };
+}
+
+async function deleteCartMetafield(ctx: Ctx, input: { ownerId: string; key: string }) {
+  const missing = { deletedId: null, userErrors: [{ code: "METAFIELD_DOES_NOT_EXIST", message: "Cart metafield not found.", field: ["input", "key"] }] };
+  const name = cartMetafieldName(input.key);
+  if (!name) return missing;
+  const result = await writeCartMetafields(ctx, input.ownerId, { kind: "delete", name });
+  if (result === "BUSY") return { deletedId: null, userErrors: [{ code: null, message: "The cart is busy. Please try again.", field: ["input"] }] };
+  if (result === "INVALID_OWNER") return { deletedId: null, userErrors: [{ code: "INVALID_OWNER", message: "The cart is unavailable.", field: ["input", "ownerId"] }] };
+  if (result === "MISSING") return missing;
+  return { deletedId: cartMetafieldId(result.deletedFrom, name), userErrors: [] };
+}
+
+const cartLines = (cart: Cart, args: PageArgs) => connection(cart.nodes, args, "Cart line");
+const deliveryGroups = (cart: Cart, args: PageArgs) => connection(cart.deliveryGroups, args, "Cart delivery group");
+
+const attribute = (parent: { attributes: Attribute[] }, { key }: { key: string }) =>
+  parent.attributes.find(attribute => attribute.key === key) ?? null;
+
+async function mutate(change: CartChange, ctx: Parameters<typeof writeCart>[0], id?: string) {
+  const payload = await writeCart(ctx, change, id);
+  return { ...payload, cart: payload.cart && presentCart(payload.cart, ctx) };
+}
+
+type Args<K extends CartChange["kind"]> = Omit<Extract<CartChange, { kind: K }>, "kind"> & { cartId: string };
+
+export const cartResolvers = {
+  QueryRoot: {
+    async cart(_parent, { id }: { id: string }, ctx) {
+      const cart = await readCart(ctx, id);
+      return cart && presentCart(cart, ctx);
+    },
+  },
+  Mutation: {
+    cartMetafieldsSet: (_parent, { metafields }: { metafields: SetInput[] }, ctx) => setCartMetafields(ctx, metafields),
+    cartMetafieldDelete: (_parent, { input }: { input: { ownerId: string; key: string } }, ctx) => deleteCartMetafield(ctx, input),
+    cartCreate: (_parent, { input }: { input?: CreateInput | null }, ctx) =>
+      mutate({ kind: "create", input: input ?? {} }, ctx),
+    cartLinesAdd: (_parent, { cartId, lines }: Args<"add">, ctx) =>
+      mutate({ kind: "add", lines }, ctx, cartId),
+    cartLinesUpdate: (_parent, { cartId, lines }: Args<"update">, ctx) =>
+      mutate({ kind: "update", lines }, ctx, cartId),
+    cartLinesRemove: (_parent, { cartId, lineIds, viewKeys }: Omit<Args<"remove">, "lineIds"> & { lineIds?: string[] | null }, ctx) =>
+      mutate({ kind: "remove", lineIds: lineIds ?? [], viewKeys }, ctx, cartId),
+    cartDiscountCodesUpdate: (_parent, { cartId, discountCodes }: Args<"discount">, ctx) =>
+      mutate({ kind: "discount", discountCodes }, ctx, cartId),
+    cartBuyerIdentityUpdate: (_parent, { cartId, buyerIdentity }: Args<"buyer">, ctx) =>
+      mutate({ kind: "buyer", buyerIdentity }, ctx, cartId),
+    cartGiftCardCodesAdd: (_parent, { cartId, giftCardCodes }: { cartId: string; giftCardCodes: string[] }, ctx) =>
+      mutate({ kind: "giftCards", change: { kind: "add", codes: giftCardCodes } }, ctx, cartId),
+    cartGiftCardCodesUpdate: (_parent, { cartId, giftCardCodes }: { cartId: string; giftCardCodes: string[] }, ctx) =>
+      mutate({ kind: "giftCards", change: { kind: "set", codes: giftCardCodes } }, ctx, cartId),
+    cartGiftCardCodesRemove: (_parent, { cartId, appliedGiftCardIds }: { cartId: string; appliedGiftCardIds: string[] }, ctx) =>
+      mutate({ kind: "giftCards", change: { kind: "remove", appliedGiftCardIds } }, ctx, cartId),
+    cartNoteUpdate: (_parent, { cartId, note }: Args<"note">, ctx) =>
+      mutate({ kind: "note", note }, ctx, cartId),
+    cartAttributesUpdate: (_parent, { cartId, attributes }: Args<"attributes">, ctx) =>
+      mutate({ kind: "attributes", attributes }, ctx, cartId),
+  },
+  Cart: {
+    lines: cartLines, deliveryGroups, attribute, metafield: cartMetafield,
+    metafields: (cart: Cart, { identifiers }: { identifiers: CartFieldKey[] }) => identifiers.map((key) => cartMetafield(cart, key)),
+  },
+  CartDeliveryGroup: { cartLines: (group: { cartLines: Cart["nodes"] }, args: PageArgs) => connection(group.cartLines, args, "Cart line") },
+  // A bundle's line (Shopify's ComponentizableCartLine) answers the same fields a CartLine does, and `lineComponents`.
+  ComponentizableCartLine: {
+    attribute,
+    merchandise(line: Cart["nodes"][number], _args, _ctx, info) {
+      const type = info.schema.getType("ProductVariant");
+      return isObjectType(type) && type.getFields().id.resolve ? line.catalogMerchandise() : line.merchandise;
+    },
+    // Shopify: true (the default) lists the line's own discounts; false adds the order-level discount spread across the line.
+    discountAllocations: (line: Cart["nodes"][number], { lineLevelOnly }: { lineLevelOnly?: boolean | null }) =>
+      lineLevelOnly === false ? line.discountAllocations : line.discountAllocations.filter(a => a.lineLevel),
+  },
+  CartLine: {
+    attribute,
+    merchandise(line: Cart["nodes"][number], _args, _ctx, info) {
+      const type = info.schema.getType("ProductVariant");
+      return isObjectType(type) && type.getFields().id.resolve ? line.catalogMerchandise() : line.merchandise;
+    },
+    // Shopify: true (the default) lists the line's own discounts; false adds the order-level discount spread across the line.
+    discountAllocations: (line: Cart["nodes"][number], { lineLevelOnly }: { lineLevelOnly?: boolean | null }) =>
+      lineLevelOnly === false ? line.discountAllocations : line.discountAllocations.filter(a => a.lineLevel),
+  },
+} satisfies ResolverMap;

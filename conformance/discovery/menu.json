@@ -1,0 +1,56 @@
+{
+  "op": "getMenu",
+  "source": "Hand-written from Shopify's Storefront API documentation (shopify.dev/docs/api/storefront), checked against setup.sql. Menu items carry absolute URLs; a COLLECTION item links to its collection and resourceId is the collection gid.",
+  "query": "query getMenu($handle: String!) { menu(handle: $handle) { id handle title items { id title type url resourceId tags items { id title type url resourceId tags items { id } } } } }",
+  "variables": {
+    "handle": "main-menu"
+  },
+  "response": {
+    "data": {
+      "menu": {
+        "id": "gid://shopify/Menu/9100000000001",
+        "handle": "main-menu",
+        "title": "Main menu",
+        "items": [
+          {
+            "id": "gid://shopify/MenuItem/9100000000011",
+            "title": "Home",
+            "type": "FRONTPAGE",
+            "url": "{{ORIGIN}}/",
+            "resourceId": null,
+            "tags": [],
+            "items": []
+          },
+          {
+            "id": "gid://shopify/MenuItem/9100000000012",
+            "title": "Shop",
+            "type": "CATALOG",
+            "url": "{{ORIGIN}}/collections/all",
+            "resourceId": null,
+            "tags": [],
+            "items": [
+              {
+                "id": "gid://shopify/MenuItem/9100000000013",
+                "title": "Men",
+                "type": "COLLECTION",
+                "url": "{{ORIGIN}}/collections/men",
+                "resourceId": "gid://shopify/Collection/429493780502",
+                "tags": [],
+                "items": []
+              }
+            ]
+          },
+          {
+            "id": "gid://shopify/MenuItem/9100000000014",
+            "title": "Contact",
+            "type": "HTTP",
+            "url": "https://example.com/contact",
+            "resourceId": null,
+            "tags": [],
+            "items": []
+          }
+        ]
+      }
+    }
+  }
+}

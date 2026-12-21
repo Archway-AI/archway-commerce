@@ -1,0 +1,8 @@
+{ "name": "search_catalog: cursor pagination", "source": "https://shopify.dev/docs/agents/catalog/storefront-catalog (pagination: cursor, limit); https://ucp.dev/2026-08-25/specification/shopping/catalog/search/",
+  "steps": [
+    { "tool": "search_catalog", "arguments": { "catalog": { "query": "{{QUERY}}", "pagination": { "limit": 1 } } }, "save": { "cursor": "pagination.cursor", "firstId": "products.0.id" },
+      "expect": { "products": ["<object>"], "pagination": { "has_next_page": true, "cursor": "<string>", "total_count": "<int>" } } },
+    { "tool": "search_catalog", "arguments": { "catalog": { "query": "{{QUERY}}", "pagination": { "limit": 1, "cursor": "{{cursor}}" } } }, "differs": { "products.0.id": "{{firstId}}" },
+      "expect": { "products": ["<object>"] } },
+    { "tool": "search_catalog", "arguments": { "catalog": { "query": "{{QUERY}}", "pagination": { "cursor": "not-a-cursor" } } }, "expectRpcError": { "code": -32602 } }
+  ] }

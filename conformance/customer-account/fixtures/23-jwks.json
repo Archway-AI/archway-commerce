@@ -1,0 +1,21 @@
+{
+  "source": "RFC 7517 JSON Web Key Set at jwks_uri",
+  "note": null,
+  "kind": "http:/authentication/{shop}/.well-known/jwks.json",
+  "query": null,
+  "variables": {},
+  "response": {
+    "keys": [
+      {
+        "kty": "EC",
+        "use": "sig",
+        "alg": "ES256",
+        "kid": "k1",
+        "crv": "P-256",
+        "x": "AAAA",
+        "y": "BBBB"
+      }
+    ]
+  },
+  "capture": {}
+}

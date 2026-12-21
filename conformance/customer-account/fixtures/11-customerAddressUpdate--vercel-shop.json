@@ -1,0 +1,24 @@
+{
+  "source": "vercel/shop lib/shopify/operations/customer/server.ts CUSTOMER_ADDRESS_UPDATE_MUTATION",
+  "note": null,
+  "kind": "graphql",
+  "query": "mutation customerAddressUpdate($address: CustomerAddressInput, $addressId: ID!, $defaultAddress: Boolean) {\n  customerAddressUpdate(address: $address, addressId: $addressId, defaultAddress: $defaultAddress) {\n    customerAddress {\n      id\n    }\n    userErrors {\n      code\n      field\n      message\n    }\n  }\n}",
+  "variables": {
+    "address": {
+      "city": "Hamilton"
+    },
+    "addressId": "@work",
+    "defaultAddress": false
+  },
+  "response": {
+    "data": {
+      "customerAddressUpdate": {
+        "customerAddress": {
+          "id": "gid://shopify/CustomerAddress/1?model_name=CustomerAddress"
+        },
+        "userErrors": []
+      }
+    }
+  },
+  "capture": {}
+}

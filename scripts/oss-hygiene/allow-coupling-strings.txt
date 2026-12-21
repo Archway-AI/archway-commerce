@@ -1,0 +1,10 @@
+# Existing files temporarily allowed to reference legacy Base Layer or private shell identifiers.
+# Format: <repo-relative-path> # <task-id>: <reason>
+# Delete each line as its decoupling or scrub task removes the reference.
+docs/RUNBOOK.md # S3-07/S3-08: documents optional base governance mode env vars
+docs/base-layer-port.md # Option B (12 Dec): documents optional Base Layer governance port env vars
+docs/launch/live-money-checklist.md # S3-04/S3-07: internal launch checklist names base governance env vars
+src/governance/base-outcome.test.ts # S3-07: tests base governance outcome delivery
+src/governance/http.test.ts # S3-07: tests base governance env validation
+src/governance/runtime.ts # S3-07: reads base governance URL when base mode is enabled
+src/shop/settings.ts # S3-07: classifies base governance deployment env var

@@ -1,0 +1,85 @@
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { createKey } from "../governance/keys.ts";
+import { ADMIN_TOKEN, orderWorld, type OrderWorld } from "./test-support.ts";
+import { MAX_INVOICES } from "./invoice.ts";
+
+describe("admin invoices", () => {
+  let w: OrderWorld;
+  let id: string;
+  let number: number;
+  let second: number;
+  before(async () => {
+    w = await orderWorld("invoice");
+    ({ id, number } = await w.place([{ variant: w.shop.B, quantity: 2 }], { email: "receipt@example.com" }));
+    second = (await w.place([{ variant: w.shop.A, quantity: 1 }])).number;
+    await w.t.pool.query(`update base.cm__shops set brand_logo_url = '/media/' || org_id || '/0197a000-0000-7000-8000-0000000000aa.png',
+      name = '<script>bad()</script>A&B', contact_email = 'help@example.com', address = '{"company":"Shop & Co","address1":"1 Dock Rd"}' where org_id = $1`, [w.shop.orgId]);
+  });
+  after(async () => { await w.done(); });
+  const get = (ref: string | number, query = "", key = ADMIN_TOKEN) => w.app.request(
+    `/admin/v1/orgs/${w.shop.orgId}/orders/${ref}/invoice${query}`, { headers: { authorization: `Bearer ${key}` } });
+
+  test("print HTML escapes text and limits images to the shop", async () => {
+    const res = await get(number);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type")!, /text\/html/);
+    assert.match(res.headers.get("content-security-policy")!, /default-src 'none'/);
+    assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const body = await res.text();
+    for (const value of [`INV-#${number}`, "Shop &amp; Co", "help@example.com", "1 Dock Rd", "receipt@example.com",
+      "Ada Lovelace", "A&amp;B", "&lt;script&gt;", "@media print", `/media/${w.shop.orgId}/`, "Captured", "Net paid", "stripe"]) {
+      assert.ok(body.includes(value), value);
+    }
+    assert.doesNotMatch(body, /<script|cs_test_|pi_test_|ch_test_/);
+    await w.t.pool.query("update base.cm__shops set brand_logo_url = 'https://other.example/logo.png' where org_id = $1", [w.shop.orgId]);
+    assert.doesNotMatch(await (await get(id)).text(), /<img|other\.example/);
+  });
+
+  test("the receipt uses exact minor units and includes no processor identifiers", async () => {
+    await w.ok("POST", `/orders/${number}/refunds`, { amountMinor: 100, reason: "adjustment" }, 201);
+    const { invoice } = await w.ok("GET", `/orders/${id}/invoice?format=json`, undefined);
+    const [line] = invoice.lines;
+    assert.equal(line.totalMinor, String(BigInt(line.unitPriceMinor) * 2n - BigInt(line.discountMinor)));
+    assert.equal(invoice.refundedMinor, "100");
+    assert.equal(invoice.netPaidMinor, String(BigInt(invoice.capturedMinor) - 100n));
+    assert.ok(invoice.transactions.length >= 2);
+    assert.deepEqual(Object.keys(invoice.transactions[0]).sort(), ["amountMinor", "createdAt", "kind", "provider", "status"]);
+  });
+
+  test("tax-inclusive prices retain the original gross amount without double counting tax", async () => {
+    await w.t.pool.query("update base.cm__shops set prices_include_tax = true, tax_mode = 'stripe_tax' where org_id = $1", [w.shop.orgId]);
+    const order = await w.place([{ variant: w.shop.B, quantity: 1 }], { tax: 136, shippingTax: 45 });
+    const { invoice } = await w.ok("GET", `/orders/${order.id}/invoice?format=json`, undefined);
+    assert.deepEqual([invoice.lines[0].totalMinor, invoice.subtotalMinor, invoice.shippingMinor, invoice.taxMinor, invoice.totalMinor],
+      ["1000", "1000", "500", "136", "1500"]);
+    assert.match(await (await get(order.id)).text(), /Included in prices/);
+  });
+
+  test("a batch starts each invoice on a fresh PDF page and fails closed on missing or excess orders", async () => {
+    const res = await get(number, `?format=pdf&orders=${second}`);
+    assert.equal(res.headers.get("content-type"), "application/pdf");
+    const pdf = await res.text();
+    assert.match(pdf, /^%PDF-/);
+    assert.match(pdf, /\/Count 2\b/);
+    for (const n of [number, second]) assert.ok(pdf.includes(Buffer.from(`INV-#${n}`).toString("hex")));
+    assert.equal((await get(number, "?orders=999999")).status, 404);
+    assert.equal((await get(number, "?orders=" + Array(MAX_INVOICES).fill(number).join(","))).status, 400);
+  });
+
+  test("agent JSON omits personal fields and neither print format bypasses customer_pii", async () => {
+    const orgId = w.shop.orgId;
+    const staff = await createKey(w.t.db, { orgId, kind: "person", display: "Staff", role: "staff" });
+    const agent = await createKey(w.t.db, { orgId, kind: "agent", display: "Agent", onBehalfOf: staff.id });
+    const res = await get(id, "?format=json", agent.key);
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.doesNotMatch(text, /receipt@example|Ada Lovelace|1 Main St|help@example/);
+    assert.match(text, /netPaidMinor/);
+    assert.equal((await get(id, "", agent.key)).status, 403);
+    assert.equal((await get(id, "?format=pdf", agent.key)).status, 403);
+    assert.equal((await get(id, "", "bad")).status, 401);
+  });
+});

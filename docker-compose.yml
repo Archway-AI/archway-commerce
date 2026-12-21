@@ -1,0 +1,31 @@
+services:
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: "4318"
+      DATABASE_URL: "postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/commerce"
+      ARCHWAY_PUBLIC_URL: "http://127.0.0.1:${COMMERCE_PORT:-4318}"
+      ARCHWAY_ADMIN_TOKEN: "${ARCHWAY_ADMIN_TOKEN:-}"
+      ARCHWAY_ADMIN_TOKEN_ORG: "${ARCHWAY_ADMIN_TOKEN_ORG:-}"
+    ports:
+      - "127.0.0.1:${COMMERCE_PORT:-4318}:4318"
+
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: commerce
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "commerce"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - postgres-data:/var/lib/postgresql
+
+volumes:
+  postgres-data:

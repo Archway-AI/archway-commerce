@@ -1,0 +1,74 @@
+{
+  "topic": "refunds/create",
+  "source": "https://shopify.dev/docs/api/admin-graphql/latest/enums/WebhookSubscriptionTopic (REFUNDS_CREATE) and the REST Refund resource, https://shopify.dev/docs/api/admin-rest/latest/resources/refund.",
+  "shopify": {
+    "refund": [
+      "id",
+      "order_id",
+      "created_at",
+      "note",
+      "user_id",
+      "processed_at",
+      "restock",
+      "duties",
+      "return",
+      "admin_graphql_api_id",
+      "refund_line_items",
+      "transactions",
+      "order_adjustments"
+    ],
+    "refundLineItem": [
+      "id",
+      "quantity",
+      "line_item_id",
+      "location_id",
+      "restock_type",
+      "subtotal",
+      "total_tax",
+      "subtotal_set",
+      "total_tax_set"
+    ],
+    "transaction": [
+      "id",
+      "order_id",
+      "kind",
+      "gateway",
+      "status",
+      "message",
+      "created_at",
+      "test",
+      "authorization",
+      "parent_id",
+      "processed_at",
+      "amount",
+      "currency",
+      "admin_graphql_api_id"
+    ],
+    "restockTypes": [
+      "no_restock",
+      "cancel",
+      "return"
+    ],
+    "transactionStatuses": [
+      "pending",
+      "failure",
+      "success",
+      "error"
+    ]
+  },
+  "archwayAdditions": [],
+  "departures": "The webhook body is Shopify's REST Refund (src/events/shopify/orders.ts, checked against src/events/shopify/samples.ts): every id is a number. A refund, its lines and its transactions are keyed by UUIDs in Archway, so each sends derivedLegacyId, the number Admin GraphQL gives as its legacyResourceId; admin_graphql_api_id is the gid Admin GraphQL gives the same record. order_id is the order's numeric id. A refund that paid back several tenders (Stripe legs, gift cards) is one refund whose transactions hold every part, each once, in its latest status. Refunded shipping is a shipping_refund order adjustment (with the shipping's tax), and an amount the lines and shipping do not explain is a refund_discrepancy. gateway is Archway's tender name (stripe, gift_card).",
+  "row": {
+    "note": "The outbox row: it names the order and the refund; the e-mail and the server-side events read its amounts. Not sent to a webhook subscriber.",
+    "sample": {
+      "id": "1000000000000001",
+      "number": 1001,
+      "currency": "CAD",
+      "amountMinor": "1000",
+      "refundedMinor": "1000",
+      "refundId": "01a25140-0000-7000-8000-000000000001",
+      "stripeRefundId": "re_123"
+    }
+  },
+  "timing": "Queued once per refund, when it is created without errors: a refund with no Stripe share in the transaction that makes it; one with a Stripe share once Stripe has accepted every leg (pending or succeeded), or has refused one after another tender paid back. A Stripe dashboard refund when its webhook first lists it, unless it is already failed. Its later success or failure is not a new refund. db/0715 keeps one row per refund id. The shopper's refund email follows this event, so it goes out at creation, as Shopify's does."
+}

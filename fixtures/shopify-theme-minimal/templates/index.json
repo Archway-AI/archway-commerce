@@ -1,0 +1,20 @@
+/*
+ * ------------------------------------------------------------
+ * IMPORTANT: The contents of this file are auto-generated.
+ * ------------------------------------------------------------
+ */
+{
+  "sections": {
+    "hero": {
+      "type": "image-banner",
+      "settings": {
+        "heading": "Spring collection",
+        "subheading": "Made in small batches",
+        "button_label": "Shop now",
+        "button_link": "shopify://collections/all",
+        "image_height": 520
+      }
+    }
+  },
+  "order": ["hero"]
+}

@@ -1,0 +1,70 @@
+busy 43684 ms, idle 4672 ms (90% busy)
+
+self time by area:
+ 38.3%    16753 ms  drizzle-orm
+ 14.0%     6124 ms  (native)
+ 11.9%     5181 ms  node internals
+  8.3%     3639 ms  pg
+  4.2%     1820 ms  (garbage collector)
+  2.0%      882 ms  pg-protocol
+  1.8%      804 ms  liquidjs
+  1.8%      799 ms  (program)
+  1.8%      776 ms  src/db
+  1.5%      634 ms  wasm://wasm/0088d16a
+  1.3%      571 ms  src/pricing
+  1.3%      548 ms  src/checkout
+  1.2%      542 ms  graphql
+  0.9%      401 ms  src/cart
+  0.9%      393 ms  scripts/bench
+  0.9%      375 ms  src/email
+  0.8%      359 ms  hono
+  0.7%      308 ms  src/ucp
+  0.6%      257 ms  src/orders
+  0.6%      250 ms  src/ops
+  0.6%      242 ms  src/catalog
+  0.6%      241 ms  src/http
+  0.5%      240 ms  pg-pool
+  0.5%      239 ms  @hono/node-server
+  0.5%      197 ms  wasm://wasm/0012bd02
+
+top functions by self time:
+ 16.6%     7266 ms  is drizzle-orm/entity.js:3
+  7.6%     3309 ms  writev :0
+  4.2%     1820 ms  (garbage collector) :0
+  3.1%     1361 ms  (anonymous) drizzle-orm/sql/sql.js:83
+  3.1%     1359 ms  addFields pg/lib/result.js:82
+  2.8%     1244 ms  runMicrotasks :0
+  2.6%     1121 ms  buildQueryFromSourceParams drizzle-orm/sql/sql.js:70
+  2.0%      880 ms  cloneQueryConfig pg/lib/utils.js:171
+  1.8%      799 ms  (program) :0
+  1.3%      550 ms  buildSelection drizzle-orm/pg-core/dialect.js:142
+  1.1%      488 ms  PgSelectQueryBuilderBase drizzle-orm/pg-core/query-builders/select.js:86
+  0.9%      400 ms  escapeName drizzle-orm/pg-core/dialect.js:73
+  0.9%      398 ms  compileSourceTextModule node:internal/modules/esm/utils:339
+  0.9%      373 ms  query src/db/org-scope.ts:91
+  0.8%      363 ms  mergeQueries drizzle-orm/sql/sql.js:14
+  0.7%      318 ms  PgDatabase drizzle-orm/pg-core/db.js:17
+  0.7%      311 ms  formatMoney src/email/templates.ts:66
+  0.7%      306 ms  utf8Slice :0
+  0.7%      297 ms  (anonymous) drizzle-orm/utils.js:10
+  0.7%      285 ms  get node:internal/modules/package_json_reader:85
+  0.6%      265 ms  sql drizzle-orm/sql/sql.js:283
+  0.6%      257 ms  (anonymous) drizzle-orm/pg-core/dialect.js:144
+  0.6%      255 ms  (anonymous) :0
+  0.6%      253 ms  StringChunk drizzle-orm/sql/sql.js:31
+  0.6%      252 ms  orderSelectedFields drizzle-orm/utils.js:54
+  0.5%      226 ms  toString node:buffer:981
+  0.5%      219 ms  query pg/lib/client.js:668
+  0.5%      213 ms  getSQL drizzle-orm/pg-core/query-builders/select.js:727
+  0.5%      203 ms  emit node:events:489
+  0.5%      203 ms  writeBuffer :0
+  0.5%      198 ms  normalize liquidjs/dist/liquid.node.js:2021
+  0.4%      195 ms  buildSelectQuery drizzle-orm/pg-core/dialect.js:240
+  0.4%      184 ms  eq drizzle-orm/sql/expressions/conditions.js:20
+  0.4%      159 ms  _parseRowAsArray pg/lib/result.js:50
+  0.3%      142 ms  priceRequest src/pricing/engine.ts:203
+  0.3%      139 ms  done scripts/bench/order-path/server.ts:43
+  0.3%      130 ms  (anonymous) pg-protocol/dist/index.js:12
+  0.3%      125 ms  Hash node:internal/crypto/hash:105
+  0.3%      125 ms  parseRow pg/lib/result.js:63
+  0.3%      122 ms  prepareTyping drizzle-orm/pg-core/dialect.js:411

@@ -1,0 +1,59 @@
+{
+  "name": "@archway-ai/commerce",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.23.0",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "archway": "node packages/cli/src/cli.ts",
+    "db:reset": "sh scripts/db-reset.sh",
+    "seed": "node scripts/seed-mockshop.ts",
+    "dev": "node --watch src/server.ts",
+    "conformance": "node conformance/run.ts",
+    "conformance:discovery": "node conformance/discovery.ts",
+    "conformance:subscriptions": "node conformance/subscriptions.ts",
+    "conformance:customer-account": "node conformance/customer-account/run.ts",
+    "conformance:events": "node conformance/events/run.ts",
+    "conformance:ucp": "node conformance/ucp/run.ts",
+    "conformance:acp": "node conformance/acp/run.ts",
+    "conformance:admin-graphql": "node conformance/admin-graphql/run.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node scripts/test.ts",
+    "test:pbt": "node --test src/money/property.test.ts",
+    "pressure": "node scripts/pressure.ts",
+    "invariants": "node scripts/check-invariants.ts",
+    "check:guardrails": "node scripts/check-money-arithmetic.ts && node scripts/oss-hygiene.ts && node scripts/check-migration-safety.ts && node scripts/check-repo-guardrails.ts",
+    "check:cleanroom": "node scripts/check-cleanroom-export.ts",
+    "verify:sandboxes": "node scripts/verify-vendor-sandboxes.ts",
+    "verify": "node scripts/verify/cli.ts"
+  },
+  "dependencies": {
+    "@babel/parser": "^7.29.17",
+    "@csstools/css-tokenizer": "4.0.3",
+    "@hono/node-server": "^2.1.11",
+    "@vercel/functions": "^3.12.1",
+    "braintree": "3.41.1",
+    "drizzle-orm": "0.45.4",
+    "graphql": "17.0.2",
+    "hono": "^4.13.23",
+    "liquidjs": "10.31.0",
+    "nodemailer": "10.6.3",
+    "parse5": "8.1.1",
+    "pg": "8.23.1",
+    "smol-toml": "^1.9.1",
+    "stripe": "23.2.0"
+  },
+  "devDependencies": {
+    "@shopify/admin-api-client": "^2.0.1",
+    "@shopify/shopify-api": "^15.1.4",
+    "@types/braintree": "3.4.6",
+    "@types/node": "^26.6.11",
+    "@types/nodemailer": "8.0.2",
+    "@types/pg": "8.23.1",
+    "cloudinary": "^2.11.0",
+    "typescript": "^7.0.2"
+  },
+  "license": "Apache-2.0"
+}

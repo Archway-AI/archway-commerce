@@ -1,0 +1,227 @@
+// What an access token may touch in the Admin GraphQL API. A staff or agent key has no Shopify scopes and is not checked here (governance decides
+// for it). An app's token carries the scopes it was granted (cut to the signed-in person's rights for an online token), and every field it asks for
+// is checked against this table before the field runs:
+//
+//   - a field that returns an object type needs that type's scopes (TYPE_NEEDS): `order { customer { email } }` needs read_customers as well as read_orders;
+//   - a mutation needs the scopes of MUTATION_NEEDS; the fields of its payload are checked like any other field (an app that may only write fulfillments
+//     may not read the order a fulfillment belongs to);
+//   - node(id) and nodes(ids) need the scopes of the id's type; tagsAdd and tagsRemove those of the tagged resource's type; metafieldsSet those of every
+//     owner type in its batch (METAFIELD_WRITERS: an order's and a product's together need write_orders and write_products).
+//
+// A denied field answers Shopify's ACCESS_DENIED error at its own path and null in its place, and the rest of the query runs (the response is HTTP 200).
+// The error's wording and its extensions are the ones Shopify sends (shopify.dev, "Manage access scopes", troubleshooting ACCESS_DENIED).
+// A scope list is "any of": the field opens when the token holds one of them. A write scope grants its read scope (scopes.ts `expand`).
+import { GraphQLError, getNamedType, isObjectType } from "graphql";
+import type { GraphQLSchema } from "graphql";
+import { parseAdminGid } from "../admin-graphql/gids.ts";
+import { FULFILLMENT_ORDER_WRITE_SCOPES, satisfies } from "./scopes.ts";
+
+export const ACCESS_SCOPES_DOC = "https://shopify.dev/api/usage/access-scopes";
+
+const PRODUCTS = ["read_products"] as const;
+const CUSTOMERS = ["read_customers"] as const;
+const DISCOUNTS = ["read_discounts"] as const;
+const ORDERS = ["read_orders"] as const;
+const FULFILLMENT_ORDERS = ["read_assigned_fulfillment_orders", "read_merchant_managed_fulfillment_orders", "read_third_party_fulfillment_orders"] as const;
+/** A fulfillment is read with read_orders, and is what fulfillmentCreate returns to an app that holds only a fulfillment order scope. */
+const FULFILLMENTS = [...ORDERS, ...FULFILLMENT_ORDERS] as const;
+const INVENTORY = ["read_inventory"] as const;
+const INVENTORY_ITEM = ["read_inventory", "read_products"] as const;
+const LOCATIONS = ["read_locations", "read_inventory"] as const;
+const SUBSCRIPTIONS = ["read_own_subscription_contracts"] as const;
+const PAYMENT_METHODS = ["read_customer_payment_methods"] as const;
+/** Shopify's selling plan group reads: read_products, or read_purchase_options for an app that reads only purchase options. */
+const PURCHASE_OPTIONS = ["read_products", "read_purchase_options"] as const;
+const OPEN: readonly string[] = [];
+
+/** The scopes an object type needs, or [] for a type any token may read. Every object type of the schema is listed (guard.test.ts checks). */
+export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
+  // products
+  Product: PRODUCTS, ProductVariant: PRODUCTS, ProductOption: PRODUCTS, ProductOptionValue: PRODUCTS, ProductPriceRangeV2: PRODUCTS,
+  Collection: PRODUCTS, CollectionRuleSet: PRODUCTS, CollectionRule: PRODUCTS,
+  Metafield: PRODUCTS,
+  MediaImage: PRODUCTS, Video: PRODUCTS, ExternalVideo: PRODUCTS, Model3d: PRODUCTS, Model3dSource: PRODUCTS, VideoSource: PRODUCTS,
+  MediaPreviewImage: PRODUCTS, MediaError: PRODUCTS, MediaWarning: PRODUCTS,
+  // customers
+  Customer: CUSTOMERS, CustomerEmailAddress: CUSTOMERS, CustomerPhoneNumber: CUSTOMERS, CustomerEmailMarketingConsentState: CUSTOMERS,
+  // orders
+  Order: ORDERS, LineItem: ORDERS, LineItemGroup: ORDERS, OrderTransaction: ORDERS, Refund: ORDERS, RefundLineItem: ORDERS, RefundShippingLine: ORDERS, ShippingLine: ORDERS, OrderAdjustment: ORDERS,
+  Fulfillment: FULFILLMENTS, FulfillmentLineItem: FULFILLMENTS, FulfillmentTrackingInfo: FULFILLMENTS,
+  FulfillmentOrder: FULFILLMENT_ORDERS, FulfillmentOrderLineItem: FULFILLMENT_ORDERS, FulfillmentOrderAssignedLocation: FULFILLMENT_ORDERS,
+  FulfillmentHold: FULFILLMENT_ORDERS,
+  // A fulfilment service (db/0830): Shopify's read_fulfillments.
+  FulfillmentService: ["read_fulfillments"],
+  DiscountCodeNode: DISCOUNTS, DiscountCodeBasic: DISCOUNTS, DiscountRedeemCode: DISCOUNTS, DiscountCombinesWith: DISCOUNTS,
+  DiscountCustomerGets: DISCOUNTS, DiscountPercentage: DISCOUNTS, DiscountAmount: DISCOUNTS,
+  DiscountRedeemCodeBulkCreation: DISCOUNTS, DiscountRedeemCodeBulkCreationCode: DISCOUNTS, DiscountUserError: OPEN,
+  // inventory and locations
+  InventoryItem: INVENTORY_ITEM, InventoryItemMeasurement: INVENTORY_ITEM, InventoryLevel: INVENTORY_ITEM, InventoryQuantity: INVENTORY,
+  InventoryAdjustmentGroup: INVENTORY, InventoryChange: INVENTORY,
+  Location: LOCATIONS, LocationAddress: LOCATIONS,
+  // subscription contracts (CORE-SUB-1)
+  SubscriptionContract: SUBSCRIPTIONS, SubscriptionLine: SUBSCRIPTIONS, SubscriptionBillingAttempt: SUBSCRIPTIONS, SubscriptionDraft: SUBSCRIPTIONS, SubscriptionBillingCycle: SUBSCRIPTIONS,
+  SubscriptionBillingPolicy: SUBSCRIPTIONS, SubscriptionDeliveryPolicy: SUBSCRIPTIONS, SellingPlanAnchor: SUBSCRIPTIONS,
+  SubscriptionDeliveryMethodShipping: SUBSCRIPTIONS, SubscriptionDeliveryMethodShippingOption: SUBSCRIPTIONS,
+  SubscriptionManualDiscount: SUBSCRIPTIONS, SubscriptionAppliedCodeDiscount: SUBSCRIPTIONS, SubscriptionDiscountAllocation: SUBSCRIPTIONS,
+  SubscriptionDiscountEntitledLines: SUBSCRIPTIONS, SubscriptionDiscountFixedAmountValue: SUBSCRIPTIONS, SubscriptionDiscountPercentageValue: SUBSCRIPTIONS,
+  // selling plan groups (SUB-APP-OWNERSHIP2). A group's products and variants are read with read_products, as anywhere else.
+  SellingPlanGroup: PURCHASE_OPTIONS, SellingPlan: PURCHASE_OPTIONS, SellingPlanRecurringBillingPolicy: PURCHASE_OPTIONS,
+  SellingPlanRecurringDeliveryPolicy: PURCHASE_OPTIONS, SellingPlanFixedPricingPolicy: PURCHASE_OPTIONS, SellingPlanPricingPolicyPercentageValue: PURCHASE_OPTIONS,
+  SellingPlanGroupUserError: OPEN,
+  // customer payment methods (CORE-SUB-1)
+  CustomerPaymentMethod: PAYMENT_METHODS, CustomerCreditCard: PAYMENT_METHODS,
+  // anything a token may read
+  Shop: OPEN, Domain: OPEN, ShopAddress: OPEN, CurrencyFormats: OPEN, MailingAddress: OPEN, Image: OPEN, SEO: OPEN, Attribute: OPEN, SelectedOption: OPEN, Weight: OPEN,
+  MoneyV2: OPEN, MoneyBag: OPEN, Count: OPEN, PageInfo: OPEN,
+  App: OPEN, AppInstallation: OPEN, AccessScope: OPEN,
+  WebhookSubscription: OPEN, WebhookHttpEndpoint: OPEN, WebhookEventBridgeEndpoint: OPEN, WebhookPubSubEndpoint: OPEN,
+  QueryRoot: OPEN, Mutation: OPEN, Job: OPEN,
+};
+
+/** What each mutation needs. The three fulfillment scopes are alternatives, as Shopify's are. */
+export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
+  productCreate: ["write_products"], productUpdate: ["write_products"], productVariantsBulkUpdate: ["write_products"],
+  inventorySetQuantities: ["write_inventory"],
+  orderUpdate: ["write_orders"], refundCreate: ["write_orders"],
+  customerCreate: ["write_customers"], customerUpdate: ["write_customers"],
+  collectionCreate: ["write_products"], collectionUpdate: ["write_products"],
+  discountCodeBasicCreate: ["write_discounts"],
+  discountRedeemCodeBulkAdd: ["write_discounts"], discountCodeRedeemCodeBulkDelete: ["write_discounts"],
+  fulfillmentCreate: FULFILLMENT_ORDER_WRITE_SCOPES,
+  fulfillmentOrderHold: FULFILLMENT_ORDER_WRITE_SCOPES,
+  fulfillmentOrderReleaseHold: FULFILLMENT_ORDER_WRITE_SCOPES,
+  // A 3PL registers its own service; the merchant submits a fulfilment order to it; the service's app accepts or rejects it.
+  fulfillmentServiceCreate: ["write_fulfillments"],
+  fulfillmentOrderSubmitFulfillmentRequest: FULFILLMENT_ORDER_WRITE_SCOPES,
+  fulfillmentOrderAcceptFulfillmentRequest: ["write_assigned_fulfillment_orders"],
+  fulfillmentOrderRejectFulfillmentRequest: ["write_assigned_fulfillment_orders"],
+  // tagsAdd and tagsRemove need the scope of the tagged resource: see TAGGABLE. metafieldsSet the scopes of its owners: see METAFIELD_WRITERS.
+  tagsAdd: OPEN, tagsRemove: OPEN, metafieldsSet: OPEN,
+  // An app uses its own installation and subscriptions: no scope. (Which topics it may subscribe to is checked by the subscribe action.)
+  webhookSubscriptionCreate: OPEN, webhookSubscriptionUpdate: OPEN, webhookSubscriptionDelete: OPEN, appUninstall: OPEN,
+  // A contract's draft (CORE-SUB-1 phase 2). Governance still refuses every subscription action to an app (scopes.ts AREA_NEEDS).
+  subscriptionContractUpdate: ["write_own_subscription_contracts"], subscriptionDraftUpdate: ["write_own_subscription_contracts"],
+  subscriptionDraftLineAdd: ["write_own_subscription_contracts"], subscriptionDraftLineUpdate: ["write_own_subscription_contracts"],
+  subscriptionDraftLineRemove: ["write_own_subscription_contracts"], subscriptionDraftDiscountCodeApply: ["write_own_subscription_contracts"],
+  subscriptionDraftDiscountRemove: ["write_own_subscription_contracts"], subscriptionDraftCommit: ["write_own_subscription_contracts"],
+  // Billing (CORE-SUB-1 phase 3).
+  subscriptionContractSetNextBillingDate: ["write_own_subscription_contracts"], subscriptionBillingCycleSkip: ["write_own_subscription_contracts"],
+  subscriptionBillingCycleUnskip: ["write_own_subscription_contracts"], subscriptionBillingAttemptCreate: ["write_own_subscription_contracts"],
+  subscriptionContractCreate: ["write_own_subscription_contracts"],
+  subscriptionContractAtomicCreate: ["write_own_subscription_contracts"],
+  // Selling plan groups (SUB-APP-OWNERSHIP2): an app changes only the groups it owns (src/subscriptions/ownership.ts), checked before submission and again as each action runs.
+  sellingPlanGroupCreate: ["write_purchase_options"], sellingPlanGroupUpdate: ["write_purchase_options"], sellingPlanGroupDelete: ["write_purchase_options"],
+  sellingPlanGroupAddProducts: ["write_purchase_options"], sellingPlanGroupRemoveProducts: ["write_purchase_options"],
+  sellingPlanGroupAddProductVariants: ["write_purchase_options"], sellingPlanGroupRemoveProductVariants: ["write_purchase_options"],
+};
+
+/** The scopes tagsAdd and tagsRemove need, by the type of the id they are given. */
+export const TAGGABLE: Readonly<Record<string, readonly string[]>> = {
+  Product: ["write_products"], Order: ["write_orders"], Customer: ["write_customers"],
+};
+
+/** The scopes metafieldsSet needs for each owner type it writes (Shopify's per-resource rule). Every type in a batch must be met. */
+export const METAFIELD_WRITERS: Readonly<Record<string, readonly string[]>> = {
+  Product: ["write_products"], ProductVariant: ["write_products"], Collection: ["write_products"], Order: ["write_orders"],
+};
+
+/**
+ * The first scope group a metafieldsSet batch lacks, or undefined when the token may write all of it. An owner id of no listed type is left to the mutation, which
+ * answers it with a userError before anything is written (and runGoverned refuses an app any owner src/apps/scopes.ts does not list).
+ */
+function missingMetafieldScope(scopes: ReadonlySet<string>, inputs: unknown): readonly string[] | undefined {
+  if (!Array.isArray(inputs)) return undefined;
+  for (const input of inputs) {
+    const type = typeof input?.ownerId === "string" ? parseAdminGid(input.ownerId)?.type : undefined;
+    const need = type && Object.hasOwn(METAFIELD_WRITERS, type) ? METAFIELD_WRITERS[type] : undefined;
+    if (need && !satisfies(scopes, need)) return need;
+  }
+  return undefined;
+}
+
+/** The scopes a node(id) read needs, by the type of the id. */
+const needOfGid = (id: unknown): readonly string[] => {
+  const parsed = typeof id === "string" ? parseAdminGid(id) : null;
+  if (!parsed) return OPEN;
+  return parsed.type in TYPE_NEEDS ? TYPE_NEEDS[parsed.type] : OPEN;
+};
+
+const list = (need: readonly string[]) => need.map((h) => `\`${h}\` access scope`);
+const join = (items: string[]) => items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} or ${items[items.length - 1]}`;
+
+/** Shopify's ACCESS_DENIED error for a field. */
+export function accessDenied(fieldName: string, need: readonly string[]): GraphQLError {
+  const required = `${join(list(need))}.`;
+  return new GraphQLError(`Access denied for ${fieldName} field. Required access: ${required}`, { extensions: { code: "ACCESS_DENIED", documentation: ACCESS_SCOPES_DOC, requiredAccess: required } });
+}
+
+type Resolver = (source: unknown, args: any, ctx: any, info: any) => unknown;
+type GrantCtx = { credential?: { app?: { scopes: ReadonlySet<string> } } };
+
+/** Sets a checking resolver on every field of `schema` that needs scopes. `defaultResolver` runs a field that has none of its own. */
+export function installScopeGuard(schema: GraphQLSchema, defaultResolver: Resolver): void {
+  for (const type of Object.values(schema.getTypeMap())) {
+    if (!isObjectType(type) || type.name.startsWith("__")) continue;
+    const parentNeed = TYPE_NEEDS[type.name] ?? OPEN;
+    for (const field of Object.values(type.getFields())) {
+      const inner: Resolver = (field.resolve as Resolver | undefined) ?? defaultResolver;
+      let need: readonly string[] = OPEN;
+      if (type.name === "Mutation") need = MUTATION_NEEDS[field.name] ?? ["__unlisted_mutation__"];
+      else {
+        // A payload's fields are checked like any other field: the mutation was allowed, what it returns is read with the reader's scopes.
+        let returned = getNamedType(field.type);
+        // A connection needs what its nodes need.
+        if (isObjectType(returned) && /Connection$/.test(returned.name)) returned = getNamedType(returned.getFields().nodes?.type ?? returned);
+        // An order's metafield follows order access. The personal-data guard also requires customer access.
+        // metafieldsSet's payload holds only what the caller just wrote, each owner of which METAFIELD_WRITERS already checked.
+        need = type.name === "Order" && field.name === "metafield" ? ORDERS
+          : type.name === "MetafieldsSetPayload" && field.name === "metafields" ? OPEN
+          : TYPE_NEEDS[returned.name] ?? OPEN;
+        if (need.length && sameScopes(need, parentNeed)) need = OPEN;
+      }
+      const byId = type.name === "QueryRoot" && (field.name === "node" || field.name === "nodes");
+      const tagged = type.name === "Mutation" && (field.name === "tagsAdd" || field.name === "tagsRemove");
+      const metafieldWrite = type.name === "Mutation" && field.name === "metafieldsSet";
+      if (!need.length && !byId && !tagged && !metafieldWrite) continue;
+      field.resolve = (source, args, ctx: GrantCtx, info) => {
+        const scopes = ctx?.credential?.app?.scopes;
+        if (!scopes) return inner(source, args, ctx, info);
+        if (need.length && !satisfies(scopes, need)) throw accessDenied(field.name, need);
+        if (tagged) {
+          const type = typeof args.id === "string" ? parseAdminGid(args.id)?.type : undefined;
+          const writes = type ? TAGGABLE[type] : undefined;
+          if (!writes || !satisfies(scopes, writes)) throw accessDenied(field.name, writes ?? Object.values(TAGGABLE).flat());
+        }
+        if (metafieldWrite) {
+          const missing = missingMetafieldScope(scopes, args.metafields);
+          if (missing) throw accessDenied(field.name, missing);
+        }
+        if (byId) {
+          if (field.name === "node") {
+            const needed = needOfGid(args.id);
+            if (needed.length && !satisfies(scopes, needed)) throw accessDenied(field.name, needed);
+          } else {
+            // An id the token may not read answers an error in its place; the others are read.
+            const ids = (args.ids ?? []) as string[];
+            const allowed = ids.filter((id) => satisfies(scopes, needOfGid(id)));
+            const read = Promise.resolve(inner(source, { ...args, ids: allowed }, ctx, info)) as Promise<unknown[]>;
+            return read.then((values) => {
+              let next = 0;
+              return ids.map((id) => (satisfies(scopes, needOfGid(id)) ? values[next++] : accessDenied(field.name, needOfGid(id))));
+            });
+          }
+        }
+        return inner(source, args, ctx, info);
+      };
+    }
+  }
+}
+
+const sameScopes = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((h) => b.includes(h));
+
+/** Orders older than this are hidden from an app that lacks read_all_orders (Shopify: an app sees the last 60 days of orders without it). Null: no limit. */
+export const ORDER_WINDOW_DAYS = 60;
+export function ordersCutoff(credential: { app?: { scopes: ReadonlySet<string> } }, now = Date.now()): Date | null {
+  const app = credential.app;
+  return !app || app.scopes.has("read_all_orders") ? null : new Date(now - ORDER_WINDOW_DAYS * 86_400_000);
+}

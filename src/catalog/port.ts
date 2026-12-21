@@ -1,0 +1,856 @@
+// Catalog data port: the only module that touches the database for storefront reads.
+// It returns plain domain objects (camelCase, money in minor units as strings, ids as uuid + legacyId).
+// Resolvers never see rows, so the port can later move behind another host without touching them.
+import { and, asc, eq, getTableColumns, ilike, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import type { AnyColumn, SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
+import type { Queryable } from "../db/client.ts";
+import { marketOfCountry, unpackMarkets, type Market } from "../markets/store.ts";
+import { storefrontTokenShops } from "../db/preorg.ts";
+import * as cm from "../db/schema.ts";
+import { articleBlogJoin, editorialQuery, publicArticle, publicBlog, publicPage } from "./editorial-query.ts";
+import { productBatch, VARIANT_AVAILABLE, type ProductBatch } from "./batch.ts";
+import { categoryIdOf } from "./taxonomy.ts";
+import { gid, toMinor } from "../format.ts";
+export { categoryIdOf } from "./taxonomy.ts";
+
+// ---- domain types -------------------------------------------------------------------------
+
+export type Shop = { moneyFormat: string; orgId: string; name: string; description: string | null; currency: string; country: string };
+
+export type Media = {
+  /** `legacyId` is this media row's own id; `imageLegacyId` is the Shopify ProductImage id that `Image.id` shows (null when unknown). */
+  id: string; legacyId: string; imageLegacyId: string | null; position: number; kind: "image" | "video" | "external_video" | "model_3d";
+  url: string; alt: string | null; width: number | null; height: number | null; mimeType: string | null;
+};
+export type OptionValue = { id: string; legacyId: string; name: string; position: number; swatchColor: string | null; swatchMediaId: string | null };
+export type Option = { id: string; legacyId: string; name: string; position: number; values: OptionValue[] };
+export type Variant = {
+  id: string; legacyId: string;
+  /** Product that owns the row. Differs from the listing product for a combined listing. */
+  ownerId: string;
+  title: string; sku: string | null; barcode: string | null; position: number;
+  priceMinor: string; compareAtMinor: string | null; currency: string; mediaId: string | null;
+  taxable: boolean; requiresShipping: boolean; weightGrams: number | null;
+  available: boolean;
+  /** Sellable stock; null when the variant does not track inventory. Never negative. */
+  sellable: number | null;
+  /** Sold out now but still sold: tracked, allowed to oversell, nothing sellable. */
+  backorder: boolean;
+  /** For a bundle variant: the variants it is made of. Empty for any other. */
+  components: { variantId: string; quantity: number }[];
+  /** For a variant that is a component: the bundle variants it is part of. */
+  groupedBy: string[];
+  /** Index of this variant's value inside each option's `values`, in option order. */
+  valueIndexes: number[];
+};
+/** A taxonomy category with its ancestors, nearest parent first. */
+export type Category = { id: string; name: string; ancestors: { id: string; name: string }[] };
+export type Product = {
+  id: string; legacyId: string; handle: string; title: string; description: string; descriptionHtml: string;
+  vendor: string; productType: string; tags: string[]; isGiftCard: boolean; category: Category | null;
+  seoTitle: string | null; seoDescription: string | null;
+  publishedAt: Date | null; createdAt: Date; updatedAt: Date;
+  /** The product whose combined listing this product is a child of; the child's own `variants` are only its own. */
+  combinedListingParentId: string | null;
+  media: Media[]; options: Option[]; variants: Variant[];
+  /** Media a variant or swatch points at that is not in `media` (no product link). */
+  extraMedia: Media[];
+};
+export type Collection = {
+  id: string; legacyId: string; handle: string; title: string; description: string; descriptionHtml: string;
+  image: { url: string; alt: string | null; width: number | null; height: number | null } | null;
+  seoTitle: string | null; seoDescription: string | null; sortOrder: string; createdAt: Date; updatedAt: Date;
+};
+export type Page = {
+  id: string; legacyId: string; handle: string; title: string; bodyHtml: string; bodySummary: string;
+  seoTitle: string | null; seoDescription: string | null; createdAt: Date; updatedAt: Date;
+};
+export type Blog = { id: string; legacyId: string; handle: string; title: string; seoTitle: string | null; seoDescription: string | null; createdAt: Date; updatedAt: Date };
+export type Article = {
+  id: string; legacyId: string; blog: Blog; handle: string; title: string; authorName: string;
+  contentHtml: string; excerpt: string; image: { id: string | null; url: string; altText: string | null; width: number | null; height: number | null } | null;
+  seoTitle: string | null; seoDescription: string | null; tags: string[]; publishedAt: Date; createdAt: Date; updatedAt: Date;
+};
+export type Policy = { kind: string; legacyId: string; title: string; handle: string; bodyHtml: string };
+
+export type ProductFilter = {
+  available?: boolean | null; price?: { min?: number | null; max?: number | null } | null;
+  productType?: string | null; productVendor?: string | null; tag?: string | null;
+  variantOption?: { name: string; value: string } | null;
+  category?: { id: string } | null;
+  productMetafield?: MetafieldFilter | null; variantMetafield?: MetafieldFilter | null; taxonomyMetafield?: MetafieldFilter | null;
+};
+export type MetafieldFilter = { namespace: string; key: string; value: string };
+export type ProductListQuery = {
+  collection?: { id: string; sortOrder: string };
+  search?: string | null;
+  filters?: ProductFilter[] | null;
+  sortKey?: string | null;
+  reverse?: boolean | null;
+};
+export type ProductRef = { id: string; legacyId: string };
+export type SitemapType = "PRODUCT" | "COLLECTION" | "PAGE" | "BLOG" | "ARTICLE" | "METAOBJECT";
+export type SitemapItem = { handle: string; updatedAt: Date };
+
+export const SITEMAP_PAGE_SIZE = 250;
+
+// Storefront token -> org. Runs before any request has an org (src/db/preorg.ts), so it lives outside the per-org port.
+export async function findOrgByStorefrontToken(db: Queryable, tokenSha256: string, hostname?: string, catalog = false) {
+  const rows = await storefrontTokenShops(db, tokenSha256, hostname, catalog);
+  return rows.length === 1 ? rows[0] : undefined;
+}
+
+export type CatalogPort = ReturnType<typeof createCatalogPort>;
+
+// ---- helpers ------------------------------------------------------------------------------
+
+// `p` names cm__products in every query below, so the SQL fragments can refer to it by that name.
+export const p = alias(cm.products, "p");
+
+// The storefront shows a product that is active and published (no publish time, or one that has passed).
+// A collection or page is shown from its publish time on (no time means now). `liveFrom` is that rule for any table with a `published_at` column.
+export const liveFrom = (publishedAt: AnyColumn) => sql`(${publishedAt} is null or ${publishedAt} <= now())`;
+
+export const visible = (t: { status: AnyColumn; publishedAt: AnyColumn }, direct = false) =>
+  sql`${direct ? sql`${t.status} in ('active', 'unlisted')` : sql`${t.status} = 'active'`} and (${t.publishedAt} is null or ${t.publishedAt} <= now())`;
+
+export { VARIANT_AVAILABLE };
+
+const byIds = productBatch<string[]>("products_by_id", sql`${visible(p, true)} and p.id = any($2::uuid[])`);
+const byHandles = productBatch<string[]>("products_by_handle", sql`${visible(p, true)} and p.handle = any($2::text[])`);
+const byLegacyIds = productBatch<string[]>("products_by_legacy_id", sql`${visible(p, true)} and p.legacy_id = any($2::bigint[])`);
+const byFamily = productBatch<string>("listing_family", sql`${visible(p)} and
+  (p.handle = $2 or p.combined_listing_parent_id = (select id from base.cm__products where org_id = $1 and handle = $2))`);
+
+/**
+ * The variants a listing shows: the product's own and, for a combined listing, its children's (the seeded "hoodie" lists the
+ * five soft-cotton-hoodie-in-* products' variants). Written as `= any (array(...))` so the planner
+ * can use cm__variants_product_ix (org_id, product_id) once per product. The `or ... in (subquery)` form it replaces defeated that index and
+ * ran a sequential scan of the shop's variants for every product (load/README.md, "Fixes").
+ */
+export const LISTED_VARIANT =
+  sql`v.product_id = any (array(select p.id union all select c.id from base.cm__products c where c.org_id = p.org_id and c.combined_listing_parent_id = p.id))`;
+
+/**
+ * True when some variant a listing shows (alias `v`, see LISTED_VARIANT) satisfies `cond`. `joins` adds tables after `base.cm__variants v`.
+ * It is two `exists`, one for the product's own variants and one for its combined-listing children's, each on a plain `v.product_id = p.id`
+ * equality: the planner can then probe cm__variants_product_ix per product. An `exists` over LISTED_VARIANT instead became a join on the
+ * whole shop's matching variants, compared with every product (800k filter checks for one collection page; load/README.md, "Fixes").
+ *
+ * The planner may still run either `exists` as one hashed pass instead of a probe per product, and `v.org_id = p.org_id` does not bound that
+ * pass: without the shop's id as a constant it reads every shop's variants. Keep `orgId` in every subquery over a shop table here.
+ * `combined_listing_parent_id is not null` is implied by the equality beside it; written out, such a pass can start from the children
+ * (cm__products_parent_ix) instead of checking the stock of every variant in the shop.
+ */
+export const listedVariantExists = (orgId: string, cond: SQL, joins: SQL = sql``): SQL => sql`(
+  exists (select 1 from base.cm__variants v ${joins} where v.org_id = ${orgId} and v.org_id = p.org_id and v.product_id = p.id and ${cond})
+  or exists (select 1 from base.cm__variants v join base.cm__products lc on lc.org_id = v.org_id and lc.id = v.product_id ${joins}
+    where lc.org_id = ${orgId} and lc.org_id = p.org_id and lc.combined_listing_parent_id = p.id and lc.combined_listing_parent_id is not null and v.org_id = ${orgId} and v.org_id = p.org_id and ${cond}))`;
+
+// A search word matches as a word prefix in the full-text column, or anywhere inside the product's text
+// ("shirt" finds "sweatshirt", as the recorded storefront does).
+export const wordMatch = (token: string) => {
+  const like = `%${token}%`;
+  return sql`p.search @@ to_tsquery('simple', ${`${token}:*`})
+    or (p.title || ' ' || p.description || ' ' || p.vendor || ' ' || p.product_type || ' ' || array_to_string(p.tags, ' ')) ilike ${like}`;
+};
+
+// A legacy id arrives as text from the GraphQL layer. Compare it as the database's own bigint, not a JS number.
+const legacyIs = (column: AnyColumn, id: string) => sql`${column} = ${id}`;
+
+/** The most words of a search text that are searched for. Our own figure: Shopify documents none. */
+const MAX_SEARCH_WORDS = 100;
+
+// Query text -> lowercase word tokens. "*" and empty mean "no text filter". A hyphenated word stays one token ("t-shirt" is not "t" and "shirt").
+// Each word is a condition every product is tried against: 5,000 of them held a connection for 20 s and overran Postgres's stack. A repeated
+// word adds nothing to the match, and words after the first 100 distinct ones are not searched for.
+export function searchTokens(text: string | null | undefined): string[] {
+  return [...new Set((text ?? "").toLowerCase().match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*/gu))].slice(0, MAX_SEARCH_WORDS);
+}
+
+const cmp = (a: string | number, b: string | number) => (a < b ? -1 : a > b ? 1 : 0);
+
+// ---- list order -----------------------------------------------------------------------------
+// The list order is the storefront's: a sort key, ties by legacy id, the whole list turned round for `reverse`. Postgres sorts and pages it.
+// A key is a tuple of SQL values compared in order. Numbers and timestamps are exact in SQL: a timestamp counts in whole milliseconds, as a
+// JS Date does, so two products created in the same millisecond tie and fall to the legacy id. Text keys (title, vendor, type) are ordered
+// as JS orders `toLowerCase()` strings, by UTF-16 code unit, whatever the database's encoding and collation. SQL orders them by
+// `base.cm__list_text_key` (db/0748): the lower-cased ASCII start of the text (at most 512 bytes), then one byte above ASCII when more
+// follows. That key never disagrees with the JS order. For text that is all ASCII and at most 512 characters the key ends with the legacy id,
+// so it is the whole order; other texts that share a key (a group) can be in any order in SQL, so the port puts each group in order by the JS rule.
+
+const createdMs = sql`floor(extract(epoch from p.created_at) * 1000)`;
+const updatedMs = sql`floor(extract(epoch from p.updated_at) * 1000)`;
+
+// `key` names the sort key the order came from: two lists with the same `key` (and both in a collection, or neither) order alike.
+type ListOrder = { key: string } & (
+  | { kind: "numeric"; keys: SQL[] } // the last key is the legacy id, so the tuple is unique
+  | { kind: "price" } // the lowest listed price, then the legacy id: read from the variants of the list's products (windowQuery)
+  | { kind: "text"; column: "title" | "vendor" | "product_type" });
+
+/** The order a list query asks for: the storefront's sort key, with the collection's default and Shopify's fallbacks applied. */
+export function listOrder(q: ProductListQuery): ListOrder {
+  let key = q.sortKey ?? "RELEVANCE";
+  if (key === "COLLECTION_DEFAULT" || key === "MANUAL" || (key === "RELEVANCE" && !q.search && q.collection)) {
+    const order = key === "MANUAL" ? "manual" : (q.collection?.sortOrder ?? "manual");
+    key = ({ manual: "POSITION", best_selling: "CREATED_DESC", title: "TITLE", price: "PRICE", created: "CREATED_DESC" } as Record<string, string>)[order] ?? "POSITION";
+  }
+  // No sales data yet. Shopify then lists the newest product first (captured: conformance/events fixtures 003, 014, 015).
+  if (key === "BEST_SELLING") key = "CREATED_DESC";
+  // The recorded relevance order for text queries is oldest product first; there is no text ranking yet.
+  if (key === "RELEVANCE") key = q.search ? "ID" : "POSITION";
+  const id = sql`p.legacy_id`;
+  switch (key) {
+    // Outside a collection no product has a position, so all tie and the creation time decides.
+    case "POSITION": return { key, kind: "numeric", keys: [...(q.collection ? [sql`cp.position`] : []), createdMs, id] };
+    case "TITLE": return { key, kind: "text", column: "title" };
+    case "VENDOR": return { key, kind: "text", column: "vendor" };
+    case "PRODUCT_TYPE": return { key, kind: "text", column: "product_type" };
+    // The lowest price among the variants a listing shows (its own and its combined-listing children's); a product with none sorts as 0.
+    case "PRICE": return { key, kind: "price" };
+    case "CREATED": case "CREATED_AT": return { key: "CREATED_AT", kind: "numeric", keys: [createdMs, id] };
+    case "CREATED_DESC": return { key, kind: "numeric", keys: [sql`-${createdMs}`, id] };
+    case "UPDATED_AT": return { key, kind: "numeric", keys: [updatedMs, id] };
+    default: return { key: "ID", kind: "numeric", keys: [id] };
+  }
+}
+
+/** The SQL keys of an order, `k0`, `k1`, ...: a price is 0 here and is joined from the statement's prices (listWindows). */
+const orderKeys = (order: ListOrder): SQL[] => order.kind === "numeric" ? order.keys
+  : order.kind === "price" ? [sql`0::bigint`, sql`p.legacy_id`]
+  : [sql`base.cm__list_text_key(${sql.raw(`p.${order.column}`)}, p.legacy_id)`];
+
+/**
+ * Which products of a list to read. A cursor names a product by its legacy id (`decodeCursor(...).i`); one that is not in the list is
+ * ignored, as the storefront has always done. `take` reads `count` products from the start of the window (just after `after`, or the
+ * list's start) or from its end (just before `before`, or the list's end); `skip` skips that many first (no cursors, numeric orders).
+ * `total: false` leaves the list uncounted, so a filter is checked only until the products asked for are found.
+ */
+export type ProductWindowRequest = { after?: number | null; before?: number | null; take: "start" | "end"; count: number; skip?: number; total?: boolean };
+/** A list's products at their 0-based places in the whole list, with the list's length and the places of the cursors' products. */
+export type ProductWindow = { total: number | null; afterPos: number | null; beforePos: number | null; at: Map<number, ProductRef> };
+
+type WindowRow = { part: "n" | "a" | "b" | "p"; id: string | null; legacy_id: string | null; r: string | null; ord: string | null; total: string | null; a_lt: string | null; b_lt: string | null };
+
+/** A cursor's legacy id as the list can match it: list ids are below 2^53 (cm__shop_counters.next_legacy_id), so any other number names no product. */
+const cursorId = (n: number | null | undefined) => (n != null && Number.isSafeInteger(n) ? n : null);
+
+/**
+ * How a list statement prices its products (listWindows): up to FEW_TO_PRICE one by one by index; more, up to SOME_TO_PRICE, by an index
+ * read per product in a lateral join; more still, in one pass over the shop's variants. At 25,000 products the pass cost 30 to 35 ms before
+ * it priced anything and the lateral reads 4.4 µs a product, so they crossed near 5,000; the lateral reads beat the one-by-one probes from
+ * about 1,000 products, so a smaller shop pays no more than it did when every product was probed.
+ */
+const FEW_TO_PRICE = 200;
+const SOME_TO_PRICE = 4000;
+/**
+ * How many statements the plain windows of one read (`settleWindows`) are dealt into. More run at once and each reads fewer products: for
+ * 20 collections of 5 to 500 products, 5 statements took at most 1.07 times as long as a statement per window, 4 up to 1.16 times. The
+ * storefront's collections query may send 14 statements (query-count.test.ts), 4 more than with one statement for its windows.
+ */
+const SHARED_STATEMENTS = 5;
+/** Up to this many memberships, a shared statement reads its collections' products one by one by key, past it in one pass over the shop. */
+const FEW_MEMBERS = 2000;
+
+
+/**
+ * Puts the rows of one window query at their places in the list. The SQL returns the counts, each cursor's group (the rows whose key
+ * equals the cursor's) and a page that ends on a whole group; within a group the JS rule decides.
+ */
+function placeWindow(kind: ListOrder["kind"], reverse: boolean, req: ProductWindowRequest, rows: WindowRow[]): ProductWindow {
+  const sign = reverse ? -1 : 1;
+  // Each text is lower-cased once, not at every comparison: a group can hold a whole list.
+  const lower = new Map<WindowRow, string>();
+  const low = (r: WindowRow) => { let l = lower.get(r); if (l === undefined) lower.set(r, (l = r.r!.toLowerCase())); return l; };
+  const inGroup = kind === "text"
+    ? (a: WindowRow, b: WindowRow) => sign * (cmp(low(a), low(b)) || cmp(Number(a.legacy_id), Number(b.legacy_id)))
+    : () => 0;
+  const parts = Map.groupBy(rows, (r) => r.part);
+  const part = (name: WindowRow["part"]) => parts.get(name) ?? [];
+  const counts = part("n")[0];
+  const total = counts ? Number(counts.total) : null;
+  const place = (group: WindowRow[], before: number, legacyId: number | null) => {
+    const i = group.sort(inGroup).findIndex((r) => Number(r.legacy_id) === legacyId);
+    return i < 0 ? null : before + i;
+  };
+  const after = cursorId(req.after), beforeId = cursorId(req.before);
+  const groupA = part("a"), groupB = part("b");
+  const afterPos = place(groupA, Number(counts?.a_lt ?? 0), after);
+  const beforePos = place(groupB, Number(counts?.b_lt ?? 0), beforeId);
+  const at = new Map<number, ProductRef>();
+  const put = (pos: number, r: WindowRow) => at.set(pos, { id: r.id!, legacyId: r.legacy_id! });
+  if (afterPos != null) groupA.forEach((r, i) => put(Number(counts!.a_lt) + i, r));
+  if (beforePos != null) groupB.forEach((r, i) => put(Number(counts!.b_lt) + i, r));
+  const page = part("p").sort((a, b) => Number(a.ord) - Number(b.ord) || inGroup(a, b));
+  // The page is the run of whole groups just after the `after` group (or from the start), or just before the `before` group (or the end).
+  const first = req.take === "start"
+    ? (afterPos != null ? Number(counts!.a_lt) + groupA.length : (req.skip ?? 0))
+    : (beforePos != null ? Number(counts!.b_lt) : total!) - page.length;
+  page.forEach((r, i) => put(first + i, r));
+  return { total, afterPos, beforePos, at };
+}
+
+/** The row value `left` comes before (`<`) or after (`>`) `right`, a one-row subquery, in a list read forward or (`reverse`) backward. */
+const compare = (left: SQL, rel: "<" | ">", right: SQL, reverse: boolean) => sql`${left} ${sql.raw(reverse === (rel === "<") ? ">" : "<")} ${right}`;
+
+/** A metafield value matches a filter value, without regard to case: a list type matches when any item is equal, any other type when the whole value is. */
+const metafieldMatches = (m: string, value: string) =>
+  sql`case when ${sql.raw(m)}.type like 'list.%'
+    then exists (select 1 from jsonb_array_elements_text(${sql.raw(m)}.value::jsonb) e where lower(e) = lower(${value}))
+    else lower(${sql.raw(m)}.value) = lower(${value}) end`;
+
+/** A price filter's bound in minor units, held to what a bigint column can: no price is past that, so the clamped bound selects the same products. */
+export function priceBound(major: number, currency: string): bigint {
+  const minor = toMinor(major, currency);
+  return minor >= 2 ** 63 ? 9223372036854775807n : minor <= -(2 ** 63) ? -9223372036854775808n : BigInt(minor);
+}
+
+/** The price filter's bounds in minor units (null: open on that side), or null for none. Only the first price range applied counts. */
+export function priceRange(filters: ProductFilter[] | null | undefined, currency: string): { min: bigint | null; max: bigint | null } | null {
+  const range = filters?.find((f) => f.price)?.price;
+  // Prices are given in the shop's currency in major units.
+  return range ? { min: range.min == null ? null : priceBound(range.min, currency), max: range.max == null ? null : priceBound(range.max, currency) } : null;
+}
+
+/**
+ * The SQL of each product filter, grouped the way Shopify combines them: values of one kind (one option name, one metafield) are alternatives,
+ * different kinds all have to hold, and only the first price range counts. The keys name the facet a group belongs to, so a facet can
+ * leave its own group out of its counts.
+ */
+export function filterGroups(orgId: string, filters: ProductFilter[] | null | undefined, currency: string): Map<string, SQL[]> {
+  const groups = new Map<string, SQL[]>();
+  const add = (kind: string, frag: SQL) => groups.set(kind, [...(groups.get(kind) ?? []), frag]);
+  for (const f of filters ?? []) {
+    if (f.available != null) {
+      // Shopify: out of stock means a variant that cannot be bought, so a product with one sold-out size is listed too.
+      add("available", listedVariantExists(orgId, f.available ? VARIANT_AVAILABLE : sql`not ${VARIANT_AVAILABLE}`));
+    }
+    if (f.price && !groups.has("price")) {
+      const { min, max } = priceRange(filters, currency)!;
+      add("price", listedVariantExists(orgId, sql`true ${min == null ? sql`` : sql`and v.price_minor >= ${min}`} ${max == null ? sql`` : sql`and v.price_minor <= ${max}`}`));
+    }
+    if (f.productType != null) add("productType", sql`lower(p.product_type) = lower(${f.productType})`);
+    if (f.productVendor != null) add("productVendor", sql`lower(p.vendor) = lower(${f.productVendor})`);
+    if (f.tag != null) add("tag", sql`exists (select 1 from unnest(p.tags) t where lower(t) = lower(${f.tag}))`);
+    if (f.variantOption) {
+      add(`variantOption:${f.variantOption.name.toLowerCase()}`, listedVariantExists(orgId,
+        sql`lower(o.name) = lower(${f.variantOption.name}) and lower(ov.name) = lower(${f.variantOption.value})`,
+        sql`join base.cm__variant_option_values vov on vov.org_id = v.org_id and vov.variant_id = v.id
+          join base.cm__product_options o on o.org_id = vov.org_id and o.id = vov.option_id
+          join base.cm__product_option_values ov on ov.org_id = vov.org_id and ov.id = vov.option_value_id`));
+    }
+    if (f.category) {
+      // The category and everything below it.
+      add("category", sql`p.category_id in (
+        with recursive d as (
+          select c.id from base.cm__taxonomy_categories c where c.org_id = ${orgId} and c.id = ${categoryIdOf(f.category.id)}
+          union all select c.id from base.cm__taxonomy_categories c join d on c.parent_id = d.id where c.org_id = ${orgId}
+        ) select id from d)`);
+    }
+    for (const mf of [f.productMetafield, f.taxonomyMetafield]) {
+      if (mf) add(`productMetafield:${mf.namespace}.${mf.key}`, sql`exists (select 1 from base.cm__metafields m where m.org_id = ${orgId} and m.org_id = p.org_id and m.owner_type = 'PRODUCT' and m.owner_id = p.id
+        and m.namespace = ${mf.namespace} and m.key = ${mf.key} and ${metafieldMatches("m", mf.value)})`);
+    }
+    if (f.variantMetafield) {
+      const mf = f.variantMetafield;
+      add(`variantMetafield:${mf.namespace}.${mf.key}`, listedVariantExists(orgId,
+        sql`m.namespace = ${mf.namespace} and m.key = ${mf.key} and ${metafieldMatches("m", mf.value)}`,
+        sql`join base.cm__metafields m on m.org_id = v.org_id and m.owner_type = 'PRODUCTVARIANT' and m.owner_id = v.id`));
+    }
+  }
+  return groups;
+}
+
+// ---- the port -----------------------------------------------------------------------------
+
+/** `ownReads` is told how many product lists are about to be read by a statement of their own, and may throw to refuse them. */
+export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: number) => void, country?: string | null) {
+  let shopCache: Promise<Shop> | undefined;
+  // Only this request, and only when prices must be resolved for a country.
+  let markets: Market[] | undefined;
+  const market = () => marketOfCountry(db, orgId, country, markets);
+
+  async function shop(): Promise<Shop> {
+    shopCache ??= db.select({
+      name: cm.shops.name, moneyFormat: cm.shops.moneyFormat, currency: cm.shops.currency, country: cm.shops.country,
+      description: sql<unknown>`${cm.shopSettingsRows.settings}->'onlineStore.metaDescription'`,
+    }).from(cm.shops).leftJoin(cm.shopSettingsRows, eq(cm.shopSettingsRows.orgId, cm.shops.orgId))
+      .where(eq(cm.shops.orgId, orgId))
+      .then(([r]) => ({ ...r, orgId, description: typeof r.description === "string" ? r.description : null, currency: r.currency.trim(), country: r.country.trim() }));
+    return shopCache;
+  }
+
+  function hydrate(batch: ProductBatch): Product[] {
+    if (batch.markets) markets ??= unpackMarkets(batch.markets);
+    const { products: productRows, categories: categoryRows, media: mediaRows, options: optionRows,
+      values: valueRows, choices: vovRows, variants: variantRows } = batch;
+    const categories = new Map<string, Category>();
+    for (const r of categoryRows) {
+      if (r.depth === 0) categories.set(r.leaf, { id: r.id, name: r.name, ancestors: [] });
+      else categories.get(r.leaf)!.ancestors.push({ id: r.id, name: r.name });
+    }
+    const valuesByOption = new Map<string, OptionValue[]>();
+    for (const r of valueRows) {
+      const list = valuesByOption.get(r.optionId) ?? [];
+      list.push({ id: r.id, legacyId: String(r.legacyId), name: r.name, position: r.position, swatchColor: r.swatchColor, swatchMediaId: r.swatchMediaId });
+      valuesByOption.set(r.optionId, list);
+    }
+    const optionsByProduct = new Map<string, Option[]>();
+    for (const r of optionRows) {
+      const list = optionsByProduct.get(r.productId) ?? [];
+      list.push({ id: r.id, legacyId: String(r.legacyId), name: r.name, position: r.position, values: valuesByOption.get(r.id) ?? [] });
+      optionsByProduct.set(r.productId, list);
+    }
+    const valueByVariantOption = new Map<string, string>(); // `${variantId}|${optionId}` -> option value id
+    for (const r of vovRows) valueByVariantOption.set(`${r.variantId}|${r.optionId}`, r.optionValueId);
+    const mediaByProduct = new Map<string, Media[]>();
+    const extraMedia = mediaRows.map(({ productId, ...media }) => {
+      if (productId) {
+        const list = mediaByProduct.get(productId) ?? [];
+        list.push(media);
+        mediaByProduct.set(productId, list);
+      }
+      return media;
+    });
+    const variantsByProduct = new Map<string, Variant[]>();
+    for (const r of variantRows) {
+      const options = optionsByProduct.get(r.listing_id) ?? [];
+      const valueIndexes = options.map((o) => o.values.findIndex((v) => v.id === valueByVariantOption.get(`${r.id}|${o.id}`)));
+      const list = variantsByProduct.get(r.listing_id) ?? [];
+      list.push({
+        id: r.id, legacyId: String(r.legacy_id), ownerId: r.owner_id, title: r.title, sku: r.sku, barcode: r.barcode, position: r.position,
+        priceMinor: String(r.price_minor), compareAtMinor: r.compare_at_minor == null ? null : String(r.compare_at_minor),
+        currency: String(r.currency).trim(), mediaId: r.media_id, taxable: r.taxable, requiresShipping: r.requires_shipping,
+        weightGrams: r.weight_grams, available: r.available,
+        sellable: r.sellable == null ? null : Number(r.sellable), backorder: r.sellable != null && Number(r.sellable) === 0 && r.inventory_policy === "continue",
+        components: r.components, groupedBy: r.grouped_by, valueIndexes,
+      });
+      variantsByProduct.set(r.listing_id, list);
+    }
+    return productRows.map((r) => ({
+      id: r.id, legacyId: String(r.legacyId), handle: r.handle, title: r.title, description: r.description, descriptionHtml: r.descriptionHtml,
+      vendor: r.vendor, productType: r.productType, tags: r.tags, isGiftCard: r.isGiftCard,
+      category: r.categoryId == null ? null : (categories.get(r.categoryId) ?? null),
+      seoTitle: r.seoTitle, seoDescription: r.seoDescription, publishedAt: r.publishedAt ? new Date(r.publishedAt) : null, createdAt: new Date(r.createdAt), updatedAt: new Date(r.updatedAt),
+      combinedListingParentId: r.combinedListingParentId,
+      media: mediaByProduct.get(r.id) ?? [], extraMedia, options: optionsByProduct.get(r.id) ?? [], variants: variantsByProduct.get(r.id) ?? [],
+    }));
+  }
+
+  async function products(by: { handles?: string[]; legacyIds?: string[]; ids?: string[] }): Promise<(Product | null)[]> {
+    const wanted = by.handles ?? by.legacyIds ?? by.ids ?? [];
+    if (!wanted.length) return [];
+    const read = by.handles ? byHandles : by.legacyIds ? byLegacyIds : byIds;
+    const hydrated = hydrate((await read(db, orgId, wanted, !!country && !markets))[0]);
+    const byKey = new Map(hydrated.map((x) => [by.handles ? x.handle : by.legacyIds ? x.legacyId : x.id, x]));
+    return wanted.map((w) => byKey.get(w) ?? null);
+  }
+
+  async function listingFamily(handle: string): Promise<Product[]> {
+    return hydrate((await byFamily(db, orgId, handle, !!country && !markets))[0]);
+  }
+
+  // Variant uuid -> the product that owns it (not a combined listing that merely shows it).
+  async function productsByVariantIds(variantIds: string[]): Promise<Map<string, Product>> {
+    if (!variantIds.length) return new Map();
+    const rows = await db.select({ id: cm.variants.id, productId: cm.variants.productId }).from(cm.variants)
+      .where(and(eq(cm.variants.orgId, orgId), inArray(cm.variants.id, variantIds)));
+    const owners = await products({ ids: [...new Set(rows.map((r) => r.productId))] });
+    const byId = new Map(owners.filter((o): o is Product => o != null).map((o) => [o.id, o]));
+    return new Map(rows.flatMap((r) => (byId.has(r.productId) ? [[r.id, byId.get(r.productId)!] as const] : [])));
+  }
+
+  async function productByVariantLegacyId(legacyId: string): Promise<Product | null> {
+    const [row] = await db.select({ productId: cm.variants.productId }).from(cm.variants)
+      .where(and(eq(cm.variants.orgId, orgId), legacyIs(cm.variants.legacyId, legacyId)));
+    return row ? ((await products({ ids: [row.productId] }))[0] ?? null) : null;
+  }
+
+  /**
+   * One window of the ordered, filtered product list of a collection, a search, or the whole catalog: the products a page shows, at their
+   * places in the whole list. One statement: Postgres filters, counts, finds the cursors' products and reads only the page (keyset).
+   */
+  async function listWindow(q: ProductListQuery, req: ProductWindowRequest): Promise<ProductWindow> {
+    return (await listWindows([{ q, req }]))[0];
+  }
+
+  /** Several list windows (`settleWindows`); the first that fails, in the order asked, fails them all. */
+  async function listWindows(asks: { q: ProductListQuery; req: ProductWindowRequest }[]): Promise<ProductWindow[]> {
+    return (await settleWindows(asks)).map((r) => { if (r.status === "rejected") throw r.reason; return r.value; });
+  }
+
+  /**
+   * Several list windows (a collections list asks one per collection), each settled on its own. Windows that only name a collection (no
+   * cursor, filter or search) are dealt round into SHARED_STATEMENTS statements (`sharedWindows`), so a collections list costs the same
+   * statements however long it is: each statement reads its windows' products once, where each window of its own would scan the shop again
+   * for its count and for its page, and the statements run at once on the pool's connections. One statement for them all read every product
+   * and price on one connection, which took 20 collections of 5 to 500 products half as long again as a statement per window. Every
+   * other window is a statement of its own, run at once with the rest: one statement would read them one after another, which took a
+   * collections list with a filter three times as long. A window that fails fails only the windows of its statement.
+   */
+  async function settleWindows(asks: { q: ProductListQuery; req: ProductWindowRequest }[]): Promise<PromiseSettledResult<ProductWindow>[]> {
+    if (!asks.length) return [];
+    // Only a price filter needs the shop's currency: a list without one does not wait for the shop row before its statement.
+    const currency = asks.some(({ q }) => q.filters?.some((f) => f.price)) ? (await shop()).currency : "";
+    const sets = new Map<string, number[]>();
+    const alone: number[] = [];
+    // A plain window that repeats an earlier one (its collection, order and page, perhaps in other words) takes that window's answer, so a
+    // shared read holds each collection once.
+    const firstAsk = new Map<string, number>();
+    const repeats = new Map<number, number>();
+    asks.forEach(({ q, req }, n) => {
+      const plain = asks.length > 1 && q.collection && !searchTokens(q.search).length && !filterGroups(orgId, q.filters, currency).size
+        && cursorId(req.after) == null && cursorId(req.before) == null && req.total !== false && !req.skip;
+      if (!plain) return alone.push(n);
+      const sig = JSON.stringify([listOrder(q).key, !!q.reverse, req.take, Math.max(0, Math.floor(req.count))]);
+      const same = JSON.stringify([sig, q.collection!.id]);
+      const first = firstAsk.get(same);
+      if (first != null) return void repeats.set(n, first);
+      firstAsk.set(same, n);
+      sets.set(sig, [...(sets.get(sig) ?? []), n]);
+    });
+    const shared = [...sets.values()];
+    if (shared.length === 1 && shared[0].length === 1) alone.push(...shared.splice(0)[0]);
+    ownReads?.(alone.length);
+    // Statement s takes every SHARED_STATEMENTS-th plain window, kept in sets of one order and page.
+    const statements: number[][][] = Array.from({ length: Math.min(SHARED_STATEMENTS, shared.flat().length) }, () => []);
+    let dealt = 0;
+    shared.forEach((ns, set) => { for (const n of ns) (statements[dealt++ % statements.length][set] ??= []).push(n); });
+    type Rows = (WindowRow & { n: number })[];
+    const read = async (parts: Part[]): Promise<Map<number, Rows>> => Map.groupBy((await db.execute<WindowRow & { n: number }>(withPrices(parts))).rows, (r) => r.n);
+    const reads = [
+      ...alone.map((n) => ({ ns: [n], rows: read([windowQuery(n, asks[n].q, asks[n].req, currency)]) })),
+      ...statements.map((sets) => sets.filter(Boolean)).map((sets) => ({
+        ns: sets.flat(),
+        rows: read(sets.map((ns, g) => sharedWindows(g, ns.map((n) => ({ n, collectionId: asks[n].q.collection!.id })), asks[ns[0]].q, asks[ns[0]].req))),
+      })),
+    ];
+    const settled = await Promise.allSettled(reads.map((r) => r.rows));
+    const byWindow = new Map<number, PromiseSettledResult<Map<number, Rows>>>();
+    reads.forEach(({ ns }, i) => { for (const n of ns) byWindow.set(n, settled[i]); });
+    return asks.map(({ q, req }, n): PromiseSettledResult<ProductWindow> => {
+      const own = repeats.get(n) ?? n;
+      const got = byWindow.get(own)!;
+      return got.status === "rejected" ? got : { status: "fulfilled", value: placeWindow(listOrder(q).kind, !!q.reverse, req, got.value.get(own) ?? []) };
+    });
+  }
+
+  /**
+   * The statement of some parts. The products of the lists sorted by price, then the lowest price of each product any of them holds (its own
+   * variants and its combined-listing children's; none is 0), are read once for the statement: the lists of a collections list share most
+   * products. How is chosen by how many products there are (FEW_TO_PRICE), once they are known (`how`, checked before any branch runs). The planner chose between those itself, and a small list it misjudged (a collection it guessed at thousands of
+   * products) hashed every variant of the shop. The LIMITs, which never cut (each branch runs for that many products at most), keep the
+   * planner from costing an index read per product of a large list: that estimate took a one-window statement past jit_above_cost, and
+   * compiling it cost a second.
+   */
+  function withPrices(parts: Part[]): SQL {
+    const priced = parts.flatMap((part) => part.priced ?? []);
+    // One list from windowQuery holds each product once; the products of several lists, or of a shared read, are made distinct.
+    const one = priced.length === 1 && priced[0].startsWith("s");
+    const prices = sql`u as materialized (${one ? sql.raw(`select id from ${priced[0]}`) : sql`select distinct id from (${sql.join(priced.map((name) => sql.raw(`select id from ${name}`)), sql` union all `)}) l`}),
+      how as materialized (select case when u.n <= ${FEW_TO_PRICE} then 'few' when u.n <= ${SOME_TO_PRICE} then 'some' else 'many' end as how
+          from (select count(*) as n from u) u),
+      prices as materialized (
+        select p.id, coalesce((select min(v.price_minor) from base.cm__variants v where v.org_id = p.org_id and ${LISTED_VARIANT}), 0) as price
+          from (select u.id, ${orgId}::uuid as org_id from u limit ${FEW_TO_PRICE}) p where (select how from how) = 'few'
+        union all
+        select l.id, coalesce(min(m.price), 0) from (select s.id, s.id as listed from (select id from u limit ${SOME_TO_PRICE}) s union all
+            select s.id, c.id from (select id from u limit ${SOME_TO_PRICE}) s join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = s.id) l
+          left join lateral (select min(v.price_minor) as price from base.cm__variants v where v.org_id = ${orgId} and v.product_id = l.listed) m on true
+          where (select how from how) = 'some' group by l.id
+        union all
+        select l.id, coalesce(min(v.price_minor), 0) from (select u.id, u.id as listed from u union all
+            select u.id, c.id from u join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = u.id) l
+          left join base.cm__variants v on v.org_id = ${orgId} and v.product_id = l.listed
+          where (select how from how) = 'many' group by l.id)`;
+    const ctes = [...parts.flatMap((part) => part.ctes ?? []), ...(priced.length ? [prices] : [])];
+    return sql`${ctes.length ? sql`with ${sql.join(ctes, sql`, `)} ` : sql``}select * from (${sql.join(parts.map((part) => part.body), sql` union all `)}) windows`;
+  }
+
+  /** A part of the list statement: rows of the windows it answers, the CTEs it reads, and the CTEs whose products the statement prices. */
+  type Part = { body: SQL; ctes?: SQL[]; priced?: string[] };
+
+  /**
+   * The windows of several collections in one order, each the first or last `count` products of its collection, with no cursor, and each
+   * collection once (`array_position` names a row's window by its collection). Their
+   * products are read once (`m<g>`), and window functions over each collection's rows give its count and its page as `windowQuery`
+   * gives them: the same rows, `ord` the place of each key in list order.
+   */
+  function sharedWindows(g: number, members: { n: number; collectionId: string }[], q: ProductListQuery, req: ProductWindowRequest): Part {
+    const order = listOrder(q);
+    const reverse = !!q.reverse;
+    const count = Math.max(0, Math.floor(req.count));
+    // From the end, the page is read in the opposite direction; the rows still come back in list order (`ord`).
+    const desc = req.take === "end" ? !reverse : reverse;
+    const keys = orderKeys(order);
+    const names = keys.map((_, i) => `k${i}`);
+    const by = (dir: boolean) => sql.raw(names.map((k) => `x.${k} ${dir ? "desc" : "asc"}`).join(", "));
+    const m = `m${g}`;
+    const ns = sql`${`{${members.map((x) => x.n).join(",")}}`}::int[]`;
+    const ids = sql`${`{${members.map((x) => x.collectionId).join(",")}}`}::uuid[]`;
+    // `= any` and not a join to the list of collections: the planner then estimates each collection's size, and reads the shop's products in
+    // one pass for a large set (a join from unnest() was guessed at a tenth of the rows and probed the products once per membership).
+    // A text key is worked out once per product (a product is in many of the collections), in a subquery the planner keeps apart (OFFSET 0).
+    const products = order.kind === "text"
+      ? sql`(select p.id, p.org_id, p.legacy_id, ${sql.raw(`p.${order.column}`)} as r, ${keys[0]} as k0 from base.cm__products p
+          where p.org_id = ${orgId} and ${visible(p)}
+            and p.id in (select cp.product_id from base.cm__collection_products cp where cp.org_id = ${orgId} and cp.collection_id = any (${ids})) offset 0) p`
+      : sql`base.cm__products p`;
+    const columns = order.kind === "text" ? sql`p.r, p.k0` : sql`null::text as r, ${sql.join(keys.map((k, i) => sql`${k} as ${sql.raw(names[i])}`), sql`, `)}`;
+    const direct = order.kind === "text" ? sql`${sql.raw(`p.${order.column}`)} as r, ${keys[0]} as k0` : columns;
+    const z = `z${g}`;
+    const member = sql`(${ns})[array_position(${ids}, cp.collection_id)] as n, p.id, p.legacy_id`;
+    // How many memberships the collections hold (`z<g>`, counted from the index) picks how their products are read: up to FEW_MEMBERS one
+    // by one by key, more in one pass over the shop's products. A pass cost about as much as 2,000 to 2,500 lookups; the planner, which
+    // chose the pass for 20 collections of 5 products, cannot know the count before the statement runs.
+    const list = sql`${sql.raw(z)} as materialized (select count(*) as n from base.cm__collection_products cp where cp.org_id = ${orgId} and cp.collection_id = any (${ids})),
+      ${sql.raw(m)} as materialized (select ${member}, ${direct}
+        from base.cm__collection_products cp cross join lateral (select p.* from base.cm__products p where p.org_id = cp.org_id and p.id = cp.product_id offset 0) p
+        where cp.org_id = ${orgId} and cp.collection_id = any (${ids}) and ${visible(p)} and (select n from ${sql.raw(z)}) <= ${FEW_MEMBERS}
+      union all
+      select ${member}, ${columns}
+        from base.cm__collection_products cp join ${products} on p.org_id = cp.org_id and p.id = cp.product_id
+        where cp.org_id = ${orgId} and cp.collection_id = any (${ids}) ${order.kind === "text" ? sql`` : sql`and ${visible(p)}`} and (select n from ${sql.raw(z)}) > ${FEW_MEMBERS})`;
+    const rows = order.kind === "price"
+      ? sql.raw(`select m.n, m.id, m.legacy_id, m.r, pr.price as k0, m.k1 from ${m} m join prices pr on pr.id = m.id`)
+      : sql.raw(`select * from ${m}`);
+    // A text page ends on a whole group: every row whose key is not past the count-th row's key (all rows when there are fewer).
+    const inPage = count === 0 ? sql`false` : order.kind === "text" ? sql.raw(`x.k0 ${desc ? ">=" : "<="} x.bound`) : sql`x.rn <= ${count}`;
+    const body = sql`(with x as (select x.*, row_number() over (partition by x.n order by ${by(desc)}) as rn from (${rows}) x),
+        b as (select x.*, ${sql.raw(desc ? "min" : "max")}(x.k0) filter (where x.rn <= ${count}) over (partition by x.n) as bound from x)
+      select c.n, 'n'::text as part, null::uuid as id, null::text as legacy_id, null::text as r, null::bigint as ord, coalesce(t.total, 0)::bigint as total,
+        null::bigint as a_lt, null::bigint as b_lt
+      from unnest(${ns}) as c(n) left join (select n, count(*) as total from ${sql.raw(m)} group by n) t on t.n = c.n
+      union all
+      select x.n, 'p'::text, x.id, x.legacy_id::text, x.r, dense_rank() over (partition by x.n order by ${by(reverse)}), null::bigint, null::bigint, null::bigint
+      from b x where ${inPage})`;
+    return { body, ctes: [list], priced: order.kind === "price" ? [m] : undefined };
+  }
+
+  /** One window's part of the statement: its rows, and for a list sorted by price the list's products, which the statement prices (`s<n>`). */
+  function windowQuery(n: number, q: ProductListQuery, req: ProductWindowRequest, currency: string): Part {
+    const tokens = searchTokens(q.search);
+    const groups = [...filterGroups(orgId, q.filters, currency).values()].map((frags) => sql`and (${sql.join(frags, sql` or `)})`);
+    const order = listOrder(q);
+    const reverse = !!q.reverse;
+    const after = cursorId(req.after), beforeId = cursorId(req.before);
+    const count = Math.max(0, Math.floor(req.count));
+    // A list holds fewer than 2^53 products, so a larger skip (a UCP cursor can name any offset) reads the same empty page and fits a bigint.
+    const skip = Math.min(req.skip ?? 0, Number.MAX_SAFE_INTEGER);
+    const lazy = req.total === false;
+    if ((lazy || req.skip) && (order.kind !== "numeric" || after != null || beforeId != null || req.take !== "start")) {
+      throw new Error("listWindow: an uncounted or skipping window reads from the start of a numeric order, with no cursors");
+    }
+    const keys = orderKeys(order);
+    const names = keys.map((_, i) => `k${i}`);
+    const row = (alias: string) => sql.raw(`(${names.map((k) => `${alias}.${k}`).join(", ")})`);
+    const of = (from: string) => sql.raw(`(select ${names.join(", ")} from ${from})`);
+    const by = (alias: string, desc: boolean) => sql.raw(names.map((k) => `${alias ? `${alias}.` : ""}${k} ${desc ? "desc" : "asc"}`).join(", "));
+    // `filtered` keeps the columns the filters read, for a query that applies them to the scan's rows (predictive search).
+    const scan = (where: SQL, filtered = false) => sql`select p.id, p.legacy_id, ${order.kind === "text" ? sql.raw(`p.${order.column}`) : sql`null::text`} as r,
+          ${sql.join(keys.map((k, i) => sql`${k} as ${sql.raw(names[i])}`), sql`, `)}${filtered ? sql`, p.org_id, p.product_type, p.vendor, p.tags, p.category_id` : sql``}
+        from base.cm__products p
+        ${q.collection ? sql`join base.cm__collection_products cp on cp.org_id = p.org_id and cp.product_id = p.id and cp.collection_id = ${q.collection.id}` : sql``}
+        where p.org_id = ${orgId} and ${visible(p)} ${sql.join(tokens.map((t) => sql`and (${wordMatch(t)})`), sql` `)} ${where}`;
+    const out = (part: string, ord: SQL, from: SQL) => sql`select ${n}::int as n, ${part}::text as part, x.id, x.legacy_id::text as legacy_id, x.r, ${ord} as ord,
+      null::bigint as total, null::bigint as a_lt, null::bigint as b_lt from ${from}`;
+
+    if (lazy) {
+      // Predictive search: no count, so the filters (stock above all) are checked in list order, only until `count` products pass. In a
+      // plain WHERE the planner turned the stock check into one pass over every variant of the shop; a LATERAL fenced by OFFSET 0 keeps it per product.
+      const listed = sql`select p.* from (${scan(sql``, true)} order by ${by("", reverse)} offset 0) p
+        cross join lateral (select 1 where true ${sql.join(groups, sql` `)} offset 0) passes
+        order by ${by("p", reverse)} limit ${count} offset ${skip}`;
+      return { body: sql`(${out("p", sql`row_number() over (order by ${by("x", reverse)})`, sql`(${listed}) x`)})` };
+    }
+
+    // From the end, the page is read in the opposite direction; the rows still come back in list order (`ord`).
+    const desc = req.take === "end" ? !reverse : reverse;
+    const page = count === 0 ? sql`select * from w where false`
+      : order.kind !== "text"
+        ? sql`select * from w order by ${by("w", desc)} limit ${count} offset ${skip}`
+        // A text page ends on a whole group: every row whose key is not past the key of the count-th row. With fewer rows than that, the
+        // bound is a key past every key (keys start with a byte up to 0x80), so the range can come from an index.
+        : sql`select * from w where w.k0 ${sql.raw(desc ? ">=" : "<=")} coalesce((select k0 from w order by ${by("w", desc)} limit 1 offset ${count - 1}),
+            ${sql.raw(desc ? "'\\x'" : "'\\xff'")}::bytea)`;
+    const window = [
+      ...(after != null ? [sql`${compare(row("f"), ">", of("ca"), reverse)}`] : []),
+      ...(beforeId != null ? [sql`${compare(row("f"), "<", of("cb"), reverse)}`] : []),
+    ];
+    // Filters and search words are worth checking once: the rows that pass are kept for the count and the page. So is a collection in a
+    // numeric order: its page sorts every product of the collection anyway, and the count would read them all again.
+    const heavy = groups.length > 0 || tokens.length > 0 || (!!q.collection && order.kind !== "text");
+    const priced = order.kind === "price" ? scan(sql.join(groups, sql` `)) : undefined;
+    const list = priced
+      ? sql`f as materialized (select s.id, s.legacy_id, s.r, pr.price as k0, s.k1
+          from ${sql.raw(`s${n}`)} s join prices pr on pr.id = s.id)`
+      : sql`f as ${sql.raw(heavy ? "materialized" : "not materialized")} (${scan(sql.join(groups, sql` `))})`;
+    const body = sql`(with ${list},
+      ca as (select * from f where f.legacy_id = ${after}),
+      cb as (select * from f where f.legacy_id = ${beforeId}),
+      w as not materialized (select * from f where true ${sql.join(window.map((c) => sql`and coalesce(${c}, true)`), sql` `)})
+      select ${n}::int as n, 'n'::text as part, null::uuid as id, null::text as legacy_id, null::text as r, null::bigint as ord, (select count(*) from f) as total,
+        ${after != null ? sql`(select count(*) from f where ${compare(row("f"), "<", of("ca"), reverse)})` : sql`null::bigint`} as a_lt,
+        ${beforeId != null ? sql`(select count(*) from f where ${compare(row("f"), "<", of("cb"), reverse)})` : sql`null::bigint`} as b_lt
+      ${after != null ? sql`union all ${out("a", sql`null::bigint`, sql`f x where ${row("x")} = ${of("ca")}`)}` : sql``}
+      ${beforeId != null ? sql`union all ${out("b", sql`null::bigint`, sql`f x where ${row("x")} = ${of("cb")}`)}` : sql``}
+      union all ${out("p", sql`dense_rank() over (order by ${by("x", reverse)})`, sql`(${page}) x`)})`;
+    return { body, ctes: priced ? [sql`${sql.raw(`s${n}`)} as materialized (${priced})`] : [], priced: priced ? [`s${n}`] : undefined };
+  }
+
+  // Stored recommendations for a product and intent, in their stored order. Hidden products are left out.
+  async function recommendations(productId: string, intent: "related" | "complementary"): Promise<ProductRef[]> {
+    const rec = cm.productRecommendations;
+    const rows = await db.select({ id: p.id, legacyId: p.legacyId }).from(rec)
+      .innerJoin(p, and(eq(p.orgId, rec.orgId), eq(p.id, rec.recommendedProductId)))
+      .where(and(eq(rec.orgId, orgId), eq(rec.productId, productId), eq(rec.intent, intent), visible(p)))
+      .orderBy(asc(rec.position));
+    if (rows.length || intent !== "related") return rows.map((r) => ({ id: r.id, legacyId: String(r.legacyId) }));
+    // Nothing stored: Shopify still answers RELATED. The products that share the most collections with this one come first, newest first among equals.
+    const related = await db.execute<{ id: string; legacy_id: string }>(sql`
+      select p.id, p.legacy_id from base.cm__collection_products cp
+        join base.cm__collection_products cp2 on cp2.org_id = cp.org_id and cp2.collection_id = cp.collection_id and cp2.product_id <> cp.product_id
+        join base.cm__products p on p.org_id = cp2.org_id and p.id = cp2.product_id
+      where cp.org_id = ${orgId} and cp.product_id = ${productId} and ${visible(p)}
+      group by p.id, p.legacy_id order by count(*) desc, p.legacy_id desc limit 10`);
+    return related.rows.map((r) => ({ id: r.id, legacyId: String(r.legacy_id) }));
+  }
+
+  async function productCollections(productId: string): Promise<Collection[]> {
+    const c = cm.collections, cp = cm.collectionProducts;
+    const rows = await db.select(getTableColumns(c)).from(c)
+      .innerJoin(cp, and(eq(cp.orgId, c.orgId), eq(cp.collectionId, c.id)))
+      .where(and(eq(c.orgId, orgId), eq(cp.productId, productId), liveFrom(c.publishedAt)))
+      .orderBy(asc(c.legacyId));
+    return rows.map(toCollection);
+  }
+
+  const toCollection = (r: typeof cm.collections.$inferSelect): Collection => ({
+    id: r.id, legacyId: String(r.legacyId), handle: r.handle, title: r.title, description: r.description, descriptionHtml: r.descriptionHtml,
+    image: r.imageUrl ? { url: r.imageUrl, alt: r.imageAlt, width: r.imageWidth, height: r.imageHeight } : null,
+    seoTitle: r.seoTitle, seoDescription: r.seoDescription, sortOrder: r.sortOrder, createdAt: r.createdAt, updatedAt: r.updatedAt,
+  });
+
+  async function collections(by: { handle?: string; legacyId?: string } = {}): Promise<Collection[]> {
+    const c = cm.collections;
+    const rows = await db.select().from(c)
+      .where(and(eq(c.orgId, orgId), liveFrom(c.publishedAt), by.handle != null ? eq(c.handle, by.handle) : undefined, by.legacyId != null ? legacyIs(c.legacyId, by.legacyId) : undefined))
+      .orderBy(asc(c.legacyId));
+    return rows.map(toCollection);
+  }
+
+  // ---- content ----
+
+  const toPage = (r: typeof cm.pages.$inferSelect): Page => ({
+    id: r.id, legacyId: String(r.legacyId), handle: r.handle, title: r.title, bodyHtml: r.bodyHtml, bodySummary: r.bodySummary,
+    seoTitle: r.seoTitle, seoDescription: r.seoDescription, createdAt: r.createdAt, updatedAt: r.updatedAt,
+  });
+  async function pages(by: { query?: string | null; relevance?: boolean; handle?: string; legacyId?: string } = {}): Promise<Page[]> {
+    const t = cm.pages;
+    const search = editorialQuery("page", by.query, by.relevance);
+    const rows = await db.select().from(t)
+      .where(and(eq(t.orgId, orgId), publicPage, search.where, by.handle != null ? eq(t.handle, by.handle) : undefined, by.legacyId != null ? legacyIs(t.legacyId, by.legacyId) : undefined))
+      .orderBy(...search.orderBy);
+    return rows.map(toPage);
+  }
+
+  const toBlog = (r: typeof cm.blogs.$inferSelect): Blog => ({
+    id: r.id, legacyId: String(r.legacyId), handle: r.handle, title: r.title, seoTitle: r.seoTitle, seoDescription: r.seoDescription, createdAt: r.createdAt, updatedAt: r.updatedAt,
+  });
+  async function blogs(by: { query?: string | null; relevance?: boolean; handle?: string; legacyId?: string } = {}): Promise<Blog[]> {
+    const t = cm.blogs;
+    const search = editorialQuery("blog", by.query, by.relevance);
+    const rows = await db.select().from(t)
+      .where(and(eq(t.orgId, orgId), publicBlog, search.where, by.handle != null ? eq(t.handle, by.handle) : undefined, by.legacyId != null ? legacyIs(t.legacyId, by.legacyId) : undefined))
+      .orderBy(...search.orderBy);
+    return rows.map(toBlog);
+  }
+
+  type ArticleRow = { article: typeof cm.articles.$inferSelect; blog: typeof cm.blogs.$inferSelect };
+  const toArticle = ({ article: r, blog }: ArticleRow): Article => ({
+    id: r.id, legacyId: String(r.legacyId), blog: toBlog(blog), handle: r.handle, title: r.title, authorName: r.authorName,
+    contentHtml: r.contentHtml, excerpt: r.excerpt, tags: r.tags, seoTitle: r.seoTitle, seoDescription: r.seoDescription,
+    image: r.imageUrl ? { id: r.imageLegacyId ? gid("Image", r.imageLegacyId) : null, url: r.imageUrl, altText: r.imageAlt, width: r.imageWidth, height: r.imageHeight } : null,
+    publishedAt: r.publishedAt!, createdAt: r.createdAt, updatedAt: r.updatedAt,
+  });
+  const publishedArticles = (extra: (SQL | undefined)[], orderBy = [asc(cm.articles.legacyId)]) => {
+    const a = cm.articles, b = cm.blogs;
+    return db.select({ article: a, blog: b }).from(a)
+      .innerJoin(b, articleBlogJoin)
+      .where(and(eq(a.orgId, orgId), publicArticle, ...extra))
+      .orderBy(...orderBy);
+  };
+  async function articles(by: { query?: string | null; relevance?: boolean; blogId?: string; legacyId?: string; blogHandle?: string; handle?: string } = {}): Promise<Article[]> {
+    const a = cm.articles;
+    const search = editorialQuery("article", by.query, by.relevance);
+    const rows = await publishedArticles([
+      search.where,
+      by.blogId != null ? eq(a.blogId, by.blogId) : undefined,
+      by.legacyId != null ? legacyIs(a.legacyId, by.legacyId) : undefined,
+      by.blogHandle != null ? eq(cm.blogs.handle, by.blogHandle) : undefined,
+      by.handle != null ? eq(a.handle, by.handle) : undefined,
+    ], search.orderBy);
+    return rows.map(toArticle);
+  }
+
+  async function policies(): Promise<Policy[]> {
+    const t = cm.shopPolicies;
+    const rows = await db.select().from(t).where(eq(t.orgId, orgId)).orderBy(asc(t.legacyId));
+    return rows.map((r) => ({ kind: r.kind, legacyId: String(r.legacyId), title: r.title, handle: r.handle, bodyHtml: r.bodyHtml }));
+  }
+
+  // Page/article/blog/collection/product text search used by `search(types: ...)` beyond products.
+  async function searchContent(text: string | null | undefined, types: { page: boolean; article: boolean }) {
+    const needle = (text ?? "").trim();
+    const like = needle === "" || needle === "*" ? "%" : `%${needle.replace(/[\\%_]/g, "\\$&")}%`;
+    const pageList = types.page
+      ? await db.select().from(cm.pages)
+        .where(and(eq(cm.pages.orgId, orgId), publicPage, or(ilike(cm.pages.title, like), ilike(cm.pages.bodyHtml, like))))
+        .orderBy(asc(cm.pages.legacyId))
+      : [];
+    const articleList = types.article
+      ? await publishedArticles([or(ilike(cm.articles.title, like), ilike(cm.articles.contentHtml, like))])
+      : [];
+    return { pages: pageList.map(toPage), articles: articleList.map(toArticle) };
+  }
+
+  async function sitemapIndex() {
+    const { products, collections, pages, blogs, articles, shops, shopSettingsRows } = cm;
+    const [row] = await db.select({
+      origin: sql<unknown>`${shopSettingsRows.settings}->'urls.storefrontOrigin'`,
+      PRODUCT: db.$count(products, and(eq(products.orgId, orgId), visible(products))),
+      COLLECTION: db.$count(collections, and(eq(collections.orgId, orgId), liveFrom(collections.publishedAt))),
+      PAGE: db.$count(pages, and(eq(pages.orgId, orgId), publicPage)),
+      BLOG: db.$count(blogs, and(eq(blogs.orgId, orgId), publicBlog)),
+      ARTICLE: db.$count(sql`${articles} join ${blogs} on ${articleBlogJoin}`, and(eq(articles.orgId, orgId), publicArticle)),
+    }).from(shops)
+      .leftJoin(shopSettingsRows, eq(shopSettingsRows.orgId, shops.orgId))
+      .where(and(eq(shops.orgId, orgId), isNull(shops.disabledAt)));
+    return row;
+  }
+
+  async function sitemapItems(type: SitemapType): Promise<SitemapItem[]> {
+    switch (type) {
+      case "PRODUCT": {
+        const rows = await db.select({ handle: p.handle, updatedAt: p.updatedAt }).from(p)
+          .where(and(eq(p.orgId, orgId), visible(p))).orderBy(sql`lower(${p.title})`, asc(p.legacyId)); // Shopify lists the product sitemap by title
+        return rows;
+      }
+      case "COLLECTION": return (await collections()).map((c) => ({ handle: c.handle, updatedAt: c.updatedAt }));
+      case "PAGE": return (await pages()).map((x) => ({ handle: x.handle, updatedAt: x.updatedAt }));
+      case "BLOG": return (await blogs()).map((b) => ({ handle: b.handle, updatedAt: b.updatedAt }));
+      case "ARTICLE": return (await articles()).map((a) => ({ handle: `${a.blog.handle}/${a.handle}`, updatedAt: a.updatedAt }));
+      default: return [];
+    }
+  }
+
+  async function distinctProductValues(column: "product_type" | "tags"): Promise<string[]> {
+    const { rows } = column === "tags"
+      ? await db.execute<{ v: string }>(sql`select distinct t as v from base.cm__products p, unnest(p.tags) t where p.org_id = ${orgId} and ${visible(p)} order by 1`)
+      : await db.execute<{ v: string }>(sql`select distinct p.product_type as v from base.cm__products p where p.org_id = ${orgId} and ${visible(p)} and p.product_type <> '' order by 1`);
+    return rows.map((r) => r.v);
+  }
+
+  return { shop, market, products, listingFamily, productsByVariantIds, productByVariantLegacyId, listWindow, listWindows, settleWindows, recommendations, productCollections, collections, pages, blogs, articles, policies, searchContent, sitemapIndex, sitemapItems, distinctProductValues };
+}

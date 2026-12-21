@@ -1,0 +1,604 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parse as parseGraphql, visit } from "graphql";
+import { parse as parseToml } from "smol-toml";
+
+export type HygieneRule = "tgz" | "missing-license" | "coupling-string" | "local-path" | "schema-description" | "oracle-leak" | "internal-tag";
+
+export type RepoFile = {
+  path: string;
+  text?: string;
+};
+
+export type AllowLists = {
+  tgz: Map<string, string>;
+  missingLicense: Map<string, string>;
+  couplingStrings: Map<string, string>;
+  localPaths: Map<string, string>;
+};
+
+export type HygieneViolation = {
+  rule: HygieneRule;
+  path: string;
+  detail: string;
+};
+
+export type CheckOptions = {
+  skipSelf?: boolean;
+  /** SHA-256 hex digests of lowercase identifiers that must not appear. Defaults to BLOCKED_PRIVATE_TOKEN_HASHES. */
+  blockedTokenHashes?: ReadonlySet<string>;
+};
+
+const DEFAULT_ALLOW_DIR = fileURLToPath(new URL("./oss-hygiene/", import.meta.url));
+const SELF_FILES = new Set(["scripts/oss-hygiene.ts", "scripts/oss-hygiene.test.ts"]);
+const FORBIDDEN_SCHEMA_JSON_PATHS = new Map<string, string>([
+  ["src/admin-graphql/admin.schema.json", "Shopify Admin introspection JSON belongs in private archway-commerce-oracle; keep only src/admin-graphql/schema.graphql here"],
+  ["src/storefront.schema.json", "Storefront introspection JSON belongs in private archway-commerce-oracle; keep only zero-prose src/storefront.schema.graphql here"],
+  ["src/customer/customer-account.schema.json", "Customer Account introspection JSON belongs in private archway-commerce-oracle; keep only zero-prose src/customer/customer-account.schema.graphql here"],
+]);
+export const ZERO_PROSE_SDL_PATHS: ReadonlySet<string> = new Set([
+  "src/admin-graphql/schema.graphql",
+  "src/storefront.schema.graphql",
+  "src/customer/customer-account.schema.graphql",
+]);
+const ARCHIVED_ORACLE_PATHS = new Set([
+  "src/events/shopify/samples.json",
+  "scripts/shopify-webhooks/extract-samples.mjs",
+  "scripts/data/cloudinary-images.json",
+  "scripts/upload-images-cloudinary.ts",
+  "scripts/shopify-events/capture.ts",
+  "scripts/shopify-events/seed.ts",
+  "scripts/shopify-events/export-images.ts",
+  "scripts/shopify-events/schema-additions.ts",
+  "scripts/shopify-events/schema-diff.ts",
+  "scripts/shopify-events/lib/shopify.ts",
+]);
+// The same capture tools under another extension.
+const ARCHIVED_ORACLE_PATTERNS = [
+  /^scripts\/shopify-webhooks\/extract-samples\./,
+  /^scripts\/shopify-events\/(?:capture|seed|export-images|schema-additions|schema-diff|lib\/shopify)\./,
+];
+// Lowercase: matched without regard to case in every tracked file except applied migrations.
+const PUBLIC_ORACLE_MARKERS = ["cdn.shopify.com", "mock-shop-production-media", "jsmith.myshopify.com"] as const;
+// SHA-256 digests of private identifiers, sorted by digest. Never write down here, in a test or in a commit message what one stands for.
+export const BLOCKED_PRIVATE_TOKEN_HASHES: ReadonlySet<string> = new Set([
+  "01e245471452021ae60f5dc618a315cd0a01a722a0df2a430c71291789130566",
+  "13f5ed71e95a9be2026be2b00a9c8bd05a730eac40368c4c95ee1435be60a40b",
+  "2eb86407927d945e4bfed7170fdf00c028c96a7779096334106463318f07c238",
+  "5538289a8a138340b668738aa7a20096ffbbe3e8aa09e561a5c2bda72cd0860c",
+  "600196eac7076b11c15e4d30852f399021b270dea0956afca9692e3be219e3e3",
+  "93adad4b026985dd0a4f7aaf18bfa7d243543ee8a23ed31ad3735fdbbd28a9f9",
+  "a1a844a297f1c5311a35df54676fc7371ca259d3d9494b21392d70a9b03f9969",
+  "ae77a83e34322fb7eb6e9ace06c5a4208626621bb1f4b6e66fc30bc8c82a0077",
+  "b198e3093d910dddf5fae2fbad9cf1d4d418735656709072f859c34bed3f638e",
+  "b97077ddb3f2f99c0aca70f2600227ebf7a1be11f7035e3befddb6c121b5dda4",
+  "fa856ce6e08ca717e6dcddcc7f26ae2c4af723850eed63a67769ef8303ae4c42",
+]);
+// Files that must name one of the public markers above to detect or reject it. Each entry allows only the marker it lists.
+const ORACLE_IDENTIFIER_EXCEPTIONS: ReadonlyMap<string, (typeof PUBLIC_ORACLE_MARKERS)[number]> = new Map([
+  ["scripts/conformance-provenance.ts", "mock-shop-production-media"],
+  ["scripts/lib/images.test.ts", "cdn.shopify.com"],
+  ["src/admin/sanitize-page.test.ts", "cdn.shopify.com"],
+  ["src/importer/shopify-profile.test.ts", "cdn.shopify.com"],
+  ["src/importer/shopify-profile.ts", "cdn.shopify.com"],
+]);
+const RECORDED_RESPONSE_MARKER = '"requestedQueryCost"';
+const COUPLING_STRINGS = ["@archway-ai/shell", "BASE_API_URL"] as const;
+const LOCAL_PATH_PREFIXES = ["/srv/archway/", "/Users/"] as const;
+const APPLIED_MIGRATION = /^db\/|(^|\/)migrations\/[^/]+\.sql$/;
+const INTERNAL_TAGS: ReadonlyArray<readonly [string, RegExp]> = [
+  ["CODEXREV", /CODEXREV/],
+  ["SECFIX", /SECFIX/],
+  ["DELTASEC", /DELTASEC/],
+  ["OPSPARITY", /OPSPARITY/],
+  ["BRANDTHEME", /BRANDTHEME/],
+  ["gate #<n>", /\b[Gg]ate #\d/],
+  ["local-lanes/", /local-lanes\//],
+  ["SHOPIFY-REFERENCE", /\bSHOPIFY-REFERENCE\b/],
+  ["REFERENCE.md section", /REFERENCE\.md section\b/],
+  ["lane <TAG>", /\b[Ll]ane [A-Z][A-Z0-9]+\b/],
+  ["SETD", /\bSETD(?:\d|\b)/],
+  ["SETX", /\bSETX\b/],
+  ["PRE5", /\bPRE5\b/],
+  ["AUX2", /\bAUX2\b/],
+  ["community.shopify.com", /community\.shopify\.com/],
+  ["ADMIN-FIDELITY.md", /ADMIN-FIDELITY\.md/],
+  ["MQ7<letter>", /\bMQ7[A-Z]/],
+  ["LESSONS 13", /\bLESSONS 13\b/],
+  ["PIXELFIX", /PIXELFIX/],
+  ["PIXELS<n>", /\bPIXELS\d/],
+  ["ERASEFIX", /ERASEFIX/],
+  ["LIQUIDFIX", /LIQUIDFIX/],
+  ["LIQUIDEMAIL", /LIQUIDEMAIL/],
+  ["GATE<n>", /\bGATE\d/],
+  ["Opus gate", /\b[Oo]pus gates?\b/],
+  ["Fable", /\bFable\b/],
+  ["decision <n>", /(?<![\w/])[Dd]ecision \d/],
+];
+const BINARY_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".ico",
+  ".wasm",
+  ".tgz",
+  ".gz",
+  ".zip",
+  ".pdf",
+  ".woff",
+  ".woff2",
+  ".ttf",
+  ".otf",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/** True for the capture tools and recorded samples that were moved to the private oracle checkout. */
+export function isArchivedOraclePath(filePath: string): boolean {
+  return ARCHIVED_ORACLE_PATHS.has(filePath) || ARCHIVED_ORACLE_PATTERNS.some((pattern) => pattern.test(filePath));
+}
+
+function isBinaryPath(filePath: string): boolean {
+  const dot = filePath.lastIndexOf(".");
+  if (dot < 0) return false;
+  return BINARY_EXTENSIONS.has(filePath.slice(dot).toLowerCase());
+}
+
+function hasNullByte(buf: Buffer): boolean {
+  const limit = Math.min(buf.length, 8192);
+  for (let i = 0; i < limit; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+export function emptyAllowLists(): AllowLists {
+  return {
+    tgz: new Map(),
+    missingLicense: new Map(),
+    couplingStrings: new Map(),
+    localPaths: new Map(),
+  };
+}
+
+export function parseAllowList(content: string, sourceName: string): Map<string, string> {
+  const entries = new Map<string, string>();
+  const lines = content.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index++) {
+    const raw = lines[index].trim();
+    if (!raw || raw.startsWith("#")) continue;
+    const hash = raw.indexOf("#");
+    if (hash < 0) {
+      throw new Error(`${sourceName}:${index + 1}: entry must include "# <reason>"`);
+    }
+    const filePath = raw.slice(0, hash).trim();
+    const reason = raw.slice(hash + 1).trim();
+    if (!filePath) {
+      throw new Error(`${sourceName}:${index + 1}: missing file path before "#"`);
+    }
+    if (!reason) {
+      throw new Error(`${sourceName}:${index + 1}: missing reason after "#" for ${filePath}`);
+    }
+    if (entries.has(filePath)) {
+      throw new Error(`${sourceName}:${index + 1}: duplicate allow-list entry for ${filePath}`);
+    }
+    entries.set(filePath, reason);
+  }
+  return entries;
+}
+
+export function loadAllowLists(dir = DEFAULT_ALLOW_DIR): AllowLists {
+  const load = (name: string): Map<string, string> => {
+    const fullPath = join(dir, name);
+    return parseAllowList(readFileSync(fullPath, "utf8"), name);
+  };
+  return {
+    tgz: load("allow-tgz.txt"),
+    missingLicense: load("allow-missing-license.txt"),
+    couplingStrings: load("allow-coupling-strings.txt"),
+    localPaths: load("allow-local-paths.txt"),
+  };
+}
+
+export function readTrackedFiles(rootDir: string): RepoFile[] {
+  const raw = execFileSync("git", ["ls-files", "-z"], {
+    cwd: rootDir,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  const paths = raw.split("\0").filter((entry) => entry.length > 0);
+  const files: RepoFile[] = [];
+  for (const relPath of paths) {
+    if (isBinaryPath(relPath)) {
+      files.push({ path: relPath });
+      continue;
+    }
+    const absPath = join(rootDir, relPath);
+    if (!existsSync(absPath)) {
+      files.push({ path: relPath });
+      continue;
+    }
+    const buf = readFileSync(absPath);
+    if (hasNullByte(buf)) {
+      files.push({ path: relPath });
+      continue;
+    }
+    files.push({ path: relPath, text: buf.toString("utf8") });
+  }
+  return files;
+}
+
+function checkManifestLicense(filePath: string, text: string): string | null {
+  const name = basename(filePath);
+  if (name === "package.json") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (error) {
+      return `invalid JSON: ${(error as Error).message}`;
+    }
+    if (!isRecord(parsed) || !hasNonEmptyString(parsed.license)) {
+      return 'package.json is missing a non-empty "license" field';
+    }
+    return null;
+  }
+  if (name === "Cargo.toml") {
+    let parsed: unknown;
+    try {
+      parsed = parseToml(text);
+    } catch (error) {
+      return `invalid TOML: ${(error as Error).message}`;
+    }
+    if (!isRecord(parsed)) {
+      return "Cargo.toml did not parse to a table";
+    }
+    const pkg = parsed.package;
+    if (isRecord(pkg)) {
+      const lic = pkg.license;
+      if (hasNonEmptyString(lic) || (isRecord(lic) && lic.workspace === true)) {
+        return null;
+      }
+      return "Cargo.toml [package] is missing a non-empty license field";
+    }
+    const workspace = parsed.workspace;
+    if (isRecord(workspace) && isRecord(workspace.package) && hasNonEmptyString(workspace.package.license)) {
+      return null;
+    }
+    return "Cargo.toml is missing a license field";
+  }
+  return null;
+}
+
+function internalTags(text: string): string[] {
+  const lines = text.split("\n");
+  return INTERNAL_TAGS.flatMap(([name, pattern]) => {
+    const line = lines.findIndex((l) => pattern.test(l));
+    return line < 0 ? [] : [`${name} (line ${line + 1})`];
+  });
+}
+
+const tokenHashes = new Map<string, string>();
+
+/** The lowercase SHA-256 hex digest of the lowercased token, remembered for the life of the process. */
+export function hashIdentifierToken(token: string): string {
+  const key = token.toLowerCase();
+  let digest = tokenHashes.get(key);
+  if (digest === undefined) {
+    digest = createHash("sha256").update(key, "utf8").digest("hex");
+    tokenHashes.set(key, digest);
+  }
+  return digest;
+}
+
+const COMPOUND_SPAN = /[a-z0-9]+(?:[._-][a-z0-9]+)*/gi;
+// A percent escape or a string escape would otherwise join the word after it: "%2Fname" and "\\nname" both hide "name".
+const ESCAPE_BEFORE_WORD = /%[0-9a-f]{2}|\\(?:u[0-9a-f]{4}|x[0-9a-f]{2}|[bfnrtv])/gi;
+const MAX_TOKEN_PARTS = 4;
+
+function addSpanTokens(span: string, tokens: Set<string>): void {
+  const lower = span.toLowerCase();
+  tokens.add(lower);
+
+  const labels = lower.split(".");
+  for (let i = 0; i < labels.length; i++) {
+    tokens.add(labels[i]);
+    if (i + 1 < labels.length) tokens.add(`${labels[i]}.${labels[i + 1]}`);
+  }
+
+  // Every run of one to four parts, with the separators it was written with: "ops-example-host-01" yields "example-host".
+  const parts = lower.split(/([._-])/);
+  for (let start = 0; start < parts.length; start += 2) {
+    let run = parts[start];
+    tokens.add(run);
+    for (let n = 1; n < MAX_TOKEN_PARTS && start + 2 * n < parts.length; n++) {
+      run += parts[start + 2 * n - 1] + parts[start + 2 * n];
+      tokens.add(run);
+    }
+  }
+
+  // The same for camel case words: "exampleBrandEmail" yields "examplebrand".
+  if (!/[a-z0-9][A-Z]/.test(span)) return;
+  for (const part of span.split(/[._-]/)) {
+    const words = part.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/);
+    for (let start = 0; start < words.length; start++) {
+      for (let n = 1; n <= MAX_TOKEN_PARTS && start + n <= words.length; n++) {
+        tokens.add(words.slice(start, start + n).join("").toLowerCase());
+      }
+    }
+  }
+}
+
+function identifierSpans(text: string): Set<string> {
+  const spans = new Set(text.match(COMPOUND_SPAN));
+  const unescaped = text.replace(ESCAPE_BEFORE_WORD, " ");
+  if (unescaped !== text) for (const span of unescaped.match(COMPOUND_SPAN) ?? []) spans.add(span);
+  return spans;
+}
+
+/**
+ * The lowercase candidate identifiers in `text`: each compound span, its dot labels and pairs of them, and each run of up to four of its parts.
+ * A name run together with other lowercase letters or digits ("mynamehere") is not split out of them.
+ */
+export function extractIdentifierTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  for (const span of identifierSpans(text)) addSpanTokens(span, tokens);
+  return tokens;
+}
+
+/** Digest prefixes of the blocked tokens in `text`. `clean` carries the spans already found harmless from file to file. */
+function blockedTokenDigests(text: string, blocked: ReadonlySet<string>, clean: Set<string>): string[] {
+  const hits = new Set<string>();
+  for (const span of identifierSpans(text)) {
+    if (clean.has(span)) continue;
+    const tokens = new Set<string>();
+    addSpanTokens(span, tokens);
+    const found = [...tokens].map(hashIdentifierToken).filter((digest) => blocked.has(digest));
+    if (found.length === 0) clean.add(span);
+    for (const digest of found) hits.add(digest.slice(0, 12));
+  }
+  return [...hits];
+}
+
+export function findSchemaDescriptions(node: unknown, path = "$"): string[] {
+  const hits: string[] = [];
+  const walk = (value: unknown, currentPath: string): void => {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        walk(value[i], `${currentPath}[${i}]`);
+      }
+      return;
+    }
+    if (!isRecord(value)) return;
+    for (const [key, entry] of Object.entries(value)) {
+      const nextPath = `${currentPath}.${key}`;
+      if (key === "description") {
+        if (entry !== null && entry !== undefined && entry !== "") {
+          hits.push(nextPath);
+        }
+      } else {
+        walk(entry, nextPath);
+      }
+    }
+  };
+  walk(node, path);
+  return hits;
+}
+
+export function findSdlProse(sdl: string): string[] {
+  let doc;
+  try {
+    doc = parseGraphql(sdl);
+  } catch (error) {
+    return [`invalid GraphQL SDL: ${(error as Error).message}`];
+  }
+  const hits: string[] = [];
+  visit(doc, {
+    enter(node) {
+      if ("description" in node && node.description && node.description.value.trim().length > 0) {
+        const name = "name" in node && node.name && "value" in node.name ? node.name.value : node.kind;
+        hits.push(`${node.kind}:${name}`);
+      }
+      if (node.kind === "Directive" && node.name.value === "deprecated" && (node.arguments?.length ?? 0) > 0) {
+        hits.push("@deprecated(reason:)");
+      }
+    },
+  });
+  return hits;
+}
+
+export function checkOssHygiene(
+  files: readonly RepoFile[],
+  allowlists: AllowLists,
+  options: CheckOptions = {},
+): HygieneViolation[] {
+  const skipSelf = options.skipSelf === true;
+  const blockedTokenHashes = options.blockedTokenHashes ?? BLOCKED_PRIVATE_TOKEN_HASHES;
+  const cleanSpans = new Set<string>();
+  const violations: HygieneViolation[] = [];
+  const migrationTexts = files.filter((f) => APPLIED_MIGRATION.test(f.path) && f.text !== undefined).map((f) => f.text as string);
+
+  for (const file of files) {
+    if (file.path.toLowerCase().endsWith(".tgz") && !allowlists.tgz.has(file.path)) {
+      violations.push({
+        rule: "tgz",
+        path: file.path,
+        detail: "tracked tarball (*.tgz) is not allowed",
+      });
+    }
+
+    if (isArchivedOraclePath(file.path)) {
+      violations.push({
+        rule: "oracle-leak",
+        path: file.path,
+        detail: "archived assets and capture scripts belong in the private oracle checkout",
+      });
+    }
+
+    if (file.text === undefined) continue;
+
+    const name = basename(file.path);
+    if ((name === "package.json" || name === "Cargo.toml") && !allowlists.missingLicense.has(file.path)) {
+      const manifestProblem = checkManifestLicense(file.path, file.text);
+      if (manifestProblem) {
+        violations.push({
+          rule: "missing-license",
+          path: file.path,
+          detail: manifestProblem,
+        });
+      }
+    }
+
+    const forbiddenSchemaReason = FORBIDDEN_SCHEMA_JSON_PATHS.get(file.path);
+    if (forbiddenSchemaReason) {
+      violations.push({
+        rule: "oracle-leak",
+        path: file.path,
+        detail: forbiddenSchemaReason,
+      });
+    }
+
+    if (ZERO_PROSE_SDL_PATHS.has(file.path)) {
+      const sdlProblems = findSdlProse(file.text);
+      if (sdlProblems.length > 0) {
+        const preview = sdlProblems.slice(0, 5).join(", ");
+        const more = sdlProblems.length > 5 ? ` (+${sdlProblems.length - 5} more)` : "";
+        violations.push({
+          rule: "schema-description",
+          path: file.path,
+          detail: `contains ${sdlProblems.length} description or deprecation reason string(s): ${preview}${more}`,
+        });
+      }
+    }
+
+    if (file.path.startsWith("conformance/") && file.path.endsWith(".json")) {
+      if (file.text.includes(RECORDED_RESPONSE_MARKER)) {
+        violations.push({
+          rule: "oracle-leak",
+          path: file.path,
+          detail: `contains recorded Shopify oracle marker ${RECORDED_RESPONSE_MARKER}; store recorded oracle captures in archway-commerce-oracle`,
+        });
+      }
+    }
+
+    // Runs before the skipSelf exit: this script and its test must not name a private identifier either.
+    if (!APPLIED_MIGRATION.test(file.path)) {
+      const digests = blockedTokenDigests(file.text, blockedTokenHashes, cleanSpans);
+      if (digests.length > 0) {
+        const lines = file.text.split("\n");
+        const line = lines.findIndex((l) => blockedTokenDigests(l, blockedTokenHashes, cleanSpans).length > 0);
+        // The detail names the line and the digest, not the identifier, because CI logs can be public.
+        violations.push({
+          rule: "oracle-leak",
+          path: file.path,
+          detail: `contains blocked private identifier(s), first on line ${line + 1}: sha256 ${digests.join(", ")}`,
+        });
+      }
+    }
+
+    if (skipSelf && SELF_FILES.has(file.path)) continue;
+
+    if (!allowlists.couplingStrings.has(file.path)) {
+      const hits = COUPLING_STRINGS.filter((token) => file.text?.includes(token));
+      if (hits.length > 0) {
+        violations.push({
+          rule: "coupling-string",
+          path: file.path,
+          detail: `contains forbidden coupling string(s): ${hits.join(", ")}`,
+        });
+      }
+    }
+
+    if (!allowlists.localPaths.has(file.path)) {
+      const hits = LOCAL_PATH_PREFIXES.filter((prefix) => file.text?.includes(prefix));
+      if (hits.length > 0) {
+        violations.push({
+          rule: "local-path",
+          path: file.path,
+          detail: `contains hardcoded local path prefix(es): ${hits.join(", ")}`,
+        });
+      }
+    }
+
+    if (!APPLIED_MIGRATION.test(file.path)) {
+      const text = file.text;
+      const lowerText = text.toLowerCase();
+      const exception = ORACLE_IDENTIFIER_EXCEPTIONS.get(file.path);
+      const markers = PUBLIC_ORACLE_MARKERS.filter((marker) => marker !== exception && lowerText.includes(marker));
+      if (markers.length > 0) {
+        violations.push({
+          rule: "oracle-leak",
+          path: file.path,
+          detail: `contains Shopify oracle marker(s): ${markers.join(", ")}`,
+        });
+      }
+
+      const tags = internalTags(text);
+      // A file whose whole text an applied migration carries (scripts/sql/tax-chain-visibility.sql in db/0724) must stay byte-identical to it.
+      if (tags.length > 0 && !migrationTexts.some((m) => m.includes(text))) {
+        violations.push({
+          rule: "internal-tag",
+          path: file.path,
+          detail: `names internal review or lane tags: ${tags.join(", ")}; say what the code does instead`,
+        });
+      }
+    }
+  }
+
+  return violations;
+}
+
+export function findStaleAllowEntries(
+  files: readonly RepoFile[],
+  allowlists: AllowLists,
+  options: CheckOptions = {},
+): Array<{ rule: HygieneRule; path: string }> {
+  const rawViolations = checkOssHygiene(files, emptyAllowLists(), options);
+  const actualByRule: Record<HygieneRule, Set<string>> = {
+    tgz: new Set(),
+    "missing-license": new Set(),
+    "coupling-string": new Set(),
+    "local-path": new Set(),
+    "schema-description": new Set(),
+    "oracle-leak": new Set(),
+    "internal-tag": new Set(),
+  };
+  for (const v of rawViolations) {
+    actualByRule[v.rule].add(v.path);
+  }
+
+  const pairs: Array<[HygieneRule, Map<string, string>]> = [
+    ["tgz", allowlists.tgz],
+    ["missing-license", allowlists.missingLicense],
+    ["coupling-string", allowlists.couplingStrings],
+    ["local-path", allowlists.localPaths],
+  ];
+
+  const stale: Array<{ rule: HygieneRule; path: string }> = [];
+  for (const [rule, map] of pairs) {
+    for (const filePath of map.keys()) {
+      if (!actualByRule[rule].has(filePath)) {
+        stale.push({ rule, path: filePath });
+      }
+    }
+  }
+  return stale;
+}
+
+if (import.meta.main) {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const violations = checkOssHygiene(readTrackedFiles(root), loadAllowLists(), { skipSelf: true });
+  for (const v of violations) console.error(`[${v.rule}] ${v.path}: ${v.detail}`);
+  console.log(`oss-hygiene: ${violations.length} violation(s)`);
+  process.exit(violations.length > 0 ? 1 : 0);
+}

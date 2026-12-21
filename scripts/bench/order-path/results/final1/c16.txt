@@ -1,0 +1,57 @@
+warmup: 1131 requests in 35.9 s, 174 shoppers, errors 0, server ELU 0.899, server CPU 1.048 cores, postgres active 1.54 idle-in-tx 5.37, load 4/3.2/3.2
+  sf_search              n    87  p50  262.4  p95  749.8  p99 6937.5  err 0  stmts 12  engine 16.6  db 206.9  pool 161.5
+  ucp_search_catalog     n    87  p50  339.1  p95    650  p99 3249.4  err 0  stmts 14  engine 18.3  db 138.6  pool 236.5
+  sf_cart_create         n    87  p50  209.2  p95  495.9  p99  898.7  err 0  stmts 25  engine 16  db 155  pool 73.1
+  ucp_create_cart        n    87  p50  256.4  p95  485.4  p99 1164.2  err 0  stmts 19  engine 22.7  db 125.8  pool 136.2
+  sf_cart_lines_add      n    87  p50  195.6  p95  475.2  p99  571.3  err 0  stmts 23  engine 16.3  db 129.3  pool 70.9
+  sf_cart_lines_update   n    87  p50  189.7  p95  438.3  p99  613.1  err 0  stmts 23  engine 15.5  db 129.3  pool 65.4
+  ucp_update_cart        n    87  p50  453.4  p95 1119.8  p99   1770  err 0  stmts 48  engine 30.2  db 308.3  pool 178.2
+  sf_cart_get            n    87  p50    173  p95  447.3  p99  582.1  err 0  stmts 21  engine 14.2  db 115.8  pool 64.7
+  ucp_get_cart           n    87  p50  178.3  p95  431.3  p99  887.2  err 0  stmts 16  engine 19.4  db 102.2  pool 84.6
+  sf_checkout_start      n    87  p50  400.3  p95  886.3  p99 1121.6  err 0  stmts 39  engine 32.3  db 211.8  pool 198.8
+  ucp_create_checkout    n    87  p50  425.1  p95 1054.1  p99 1723.2  err 0  stmts 40  engine 28.3  db 270.2  pool 182.3
+  sf_webhook             n    87  p50  681.4  p95 1189.3  p99   1534  err 0  stmts 95  engine 43.5  db 510.9  pool 179.6
+  ucp_complete_checkout  n    87  p50 1189.6  p95 2957.1  p99   3796  err 0  stmts 145  engine 65.5  db 926  pool 411.5
+run1: 2320 requests in 61.5 s, 357 shoppers, errors 0, server ELU 0.998, server CPU 1.102 cores, postgres active 1.8699999999999999 idle-in-tx 5.82, load 4.6/3.4/3.3
+  sf_search              n   178  p50  250.4  p95    413  p99 5999.9  err 0  stmts 12  engine 12.5  db 208  pool 127.3
+  ucp_search_catalog     n   179  p50  334.1  p95  589.4  p99 1267.4  err 0  stmts 15  engine 17.7  db 123.1  pool 224.6
+  sf_cart_create         n   178  p50  214.6  p95  323.4  p99  594.8  err 0  stmts 25  engine 14.4  db 127.6  pool 73.3
+  ucp_create_cart        n   179  p50  256.8  p95  393.8  p99  613.2  err 0  stmts 19  engine 19.8  db 123.9  pool 119.2
+  sf_cart_lines_add      n   178  p50  216.1  p95  322.8  p99  362.7  err 0  stmts 24  engine 15  db 118.9  pool 80.4
+  sf_cart_lines_update   n   178  p50  210.6  p95  323.6  p99  418.8  err 0  stmts 23  engine 15.2  db 118.7  pool 77.4
+  ucp_update_cart        n   179  p50  479.1  p95  637.4  p99  704.5  err 0  stmts 48  engine 28.1  db 281.8  pool 162.6
+  sf_cart_get            n   178  p50  193.4  p95  297.9  p99  472.5  err 0  stmts 22  engine 13.8  db 103.2  pool 75.8
+  ucp_get_cart           n   179  p50  196.6  p95  289.2  p99  396.8  err 0  stmts 15  engine 17.1  db 88.1  pool 90.1
+  sf_checkout_start      n   178  p50  427.7  p95  623.2  p99   1011  err 0  stmts 39  engine 30.5  db 201.6  pool 208
+  ucp_create_checkout    n   179  p50  450.2  p95  611.6  p99  849.7  err 0  stmts 41  engine 26  db 238.3  pool 187.7
+  sf_webhook             n   178  p50  718.6  p95 1146.6  p99 1594.3  err 0  stmts 97  engine 43  db 521.3  pool 175.6
+  ucp_complete_checkout  n   179  p50 1206.3  p95 1662.4  p99 2357.3  err 0  stmts 147  engine 59.5  db 799.1  pool 371.3
+run2: 2346 requests in 65.4 s, 361 shoppers, errors 0, server ELU 0.9440000000000001, server CPU 1.044 cores, postgres active 2.08 idle-in-tx 5.29, load 5.2/3.7/3.4
+  ucp_search_catalog     n   181  p50  327.3  p95  663.1  p99 1395.9  err 0  stmts 14  engine 17.3  db 140.9  pool 217.7
+  sf_search              n   180  p50  237.8  p95  432.4  p99 5944.1  err 0  stmts 12  engine 12.2  db 296  pool 120.2
+  ucp_create_cart        n   181  p50  247.4  p95  406.5  p99  643.9  err 0  stmts 19  engine 18.7  db 111.4  pool 123.5
+  sf_cart_create         n   180  p50  202.3  p95  342.8  p99  565.8  err 0  stmts 25  engine 13.4  db 125.6  pool 71.8
+  sf_cart_lines_add      n   180  p50  202.4  p95  313.1  p99  372.2  err 0  stmts 23  engine 14.7  db 110.1  pool 74.6
+  sf_cart_lines_update   n   180  p50  197.9  p95  291.5  p99  440.8  err 0  stmts 23  engine 14.2  db 110.7  pool 71.1
+  ucp_update_cart        n   181  p50  440.9  p95  728.5  p99    967  err 0  stmts 48  engine 29.3  db 266.3  pool 165.3
+  sf_cart_get            n   180  p50  182.6  p95  299.3  p99  391.7  err 0  stmts 22  engine 12.8  db 100.7  pool 68.9
+  ucp_get_cart           n   181  p50  189.1  p95  286.9  p99  454.6  err 0  stmts 15  engine 16.7  db 85.7  pool 89.3
+  sf_checkout_start      n   180  p50  423.4  p95  659.3  p99  892.6  err 0  stmts 38  engine 29  db 193.8  pool 210.4
+  ucp_create_checkout    n   181  p50  427.8  p95  666.3  p99  850.2  err 0  stmts 41  engine 25.5  db 228.7  pool 185.8
+  sf_webhook             n   180  p50  685.1  p95 1087.9  p99 1344.6  err 0  stmts 97  engine 42.1  db 486.7  pool 169.8
+  ucp_complete_checkout  n   181  p50 1200.6  p95 1929.4  p99 2237.6  err 0  stmts 149  engine 59.9  db 800.8  pool 380.3
+run3: 2490 requests in 61.5 s, 383 shoppers, errors 0, server ELU 0.997, server CPU 1.095 cores, postgres active 1.86 idle-in-tx 5.84, load 6.8/4.5/3.7
+  sf_search              n   192  p50  228.8  p95  378.7  p99 5759.1  err 0  stmts 12  engine 11.6  db 187.1  pool 118.3
+  ucp_search_catalog     n   191  p50  318.8  p95  494.9  p99 1194.9  err 0  stmts 14  engine 16.4  db 109  pool 207.4
+  sf_cart_create         n   192  p50  210.3  p95  326.3  p99  620.5  err 0  stmts 25  engine 12.9  db 130.6  pool 71.5
+  ucp_create_cart        n   191  p50    233  p95    359  p99  482.3  err 0  stmts 19  engine 18.6  db 102.4  pool 115.6
+  sf_cart_lines_add      n   192  p50  192.1  p95    286  p99  336.2  err 0  stmts 24  engine 13.9  db 110.2  pool 65.3
+  sf_cart_lines_update   n   192  p50  189.4  p95  293.2  p99  455.8  err 0  stmts 23  engine 13.8  db 106.9  pool 66.2
+  ucp_update_cart        n   191  p50  422.7  p95    610  p99  757.3  err 0  stmts 48  engine 27  db 252.6  pool 149.8
+  sf_cart_get            n   192  p50  176.5  p95  272.4  p99  341.7  err 0  stmts 22  engine 12.7  db 99.7  pool 66.4
+  ucp_get_cart           n   191  p50  180.6  p95  267.5  p99  379.5  err 0  stmts 15  engine 16.4  db 80.2  pool 83.9
+  sf_checkout_start      n   192  p50  406.1  p95  618.5  p99  878.4  err 0  stmts 38  engine 28.9  db 186.3  pool 196.2
+  ucp_create_checkout    n   191  p50  418.8  p95  643.1  p99  760.7  err 0  stmts 41  engine 24.9  db 230.3  pool 171.9
+  sf_webhook             n   192  p50  668.2  p95 1031.6  p99 1182.8  err 0  stmts 96  engine 40.1  db 484.6  pool 154.7
+  ucp_complete_checkout  n   191  p50 1158.4  p95 1554.3  p99 1954.2  err 0  stmts 145  engine 55.6  db 761.9  pool 361.8
+wrote scripts/bench/order-path/results/final1/c16/results.json

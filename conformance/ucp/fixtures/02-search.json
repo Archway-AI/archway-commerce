@@ -1,0 +1,8 @@
+{ "name": "search_catalog: a free-text query", "source": "https://shopify.dev/docs/agents/catalog/storefront-catalog (search_catalog request and response)",
+  "steps": [ { "tool": "search_catalog", "arguments": { "catalog": { "query": "{{QUERY}}", "context": { "address_country": "CA", "intent": "a gift" } } },
+    "expect": { "ucp": { "version": "2026-08-25", "capabilities": { "dev.ucp.shopping.catalog.search": [{ "version": "2026-08-25" }] } },
+      "products": [ { "id": "<string>", "handle": "<string>", "title": "<string>", "description": { "plain": "<string>" }, "url": "<url>",
+        "price_range": { "min": { "amount": "<int>", "currency": "<string>" }, "max": { "amount": "<int>", "currency": "<string>" } },
+        "media": "<array>", "options": "<array>",
+        "variants": [ { "id": "<string>", "title": "<string>", "price": { "amount": "<int>", "currency": "<string>" }, "availability": { "available": "<bool>" }, "options": "<array>" } ] } ],
+      "pagination": { "has_next_page": "<bool>" } } } ] }

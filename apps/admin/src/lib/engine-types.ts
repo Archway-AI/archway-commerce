@@ -1,0 +1,1575 @@
+export type OrderTotals = {
+  subtotalMinor: string;
+  discountMinor: string;
+  shippingMinor: string;
+  taxMinor: string;
+  totalMinor: string;
+  capturedMinor: string;
+  refundedMinor: string;
+};
+
+export type OrderHold = {
+  reason: string | null;
+  resolution: string | null;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+  note: string | null;
+};
+
+export type OrderSummary = {
+  id: string;
+  number: number;
+  created: string;
+  email: string;
+  currency: string;
+  totals: OrderTotals;
+  financialStatus: string;
+  fulfillmentStatus: string;
+  status: string;
+  attentionReason: string | null;
+  hold: OrderHold | null;
+  riskLevel?: "LOW" | "MEDIUM" | "HIGH" | null;
+  lineCount: number;
+  /** Not on every engine build; the Orders list shows a dash when absent. */
+  channel?: string | null;
+  tags?: string[];
+  shippingMethodTitle?: string | null;
+  /** The list adds the quantity total and the customer's name (null when the customer has none). */
+  itemCount?: number;
+  customerName?: string | null;
+};
+
+export type OrderListResponse = {
+  orders: OrderSummary[];
+  pageInfo: { hasNextPage: boolean; nextCursor: string | null };
+};
+
+export type OrderPeriodSummaryResponse = {
+  ordersCount: number;
+  itemsOrdered: number;
+  fulfilledCount: number;
+  returnsCount: number;
+  daily: { day: string; orders: number; items: number; fulfilled: number }[];
+};
+
+/** An order's address, in Shopify's MailingAddress shape (the engine's src/orders/address.ts). Null where the source did not give a value. */
+export type MailingAddress = {
+  name: string | null; firstName: string | null; lastName: string | null; company: string | null;
+  address1: string | null; address2: string | null; city: string | null;
+  province: string | null; provinceCode: string | null; zip: string | null;
+  country: string | null; countryCode: string | null; phone: string | null;
+};
+
+export type CaptureMethod = "automatic" | "manual" | "manual_on_fulfill";
+
+export type OrderDetailResponse = {
+  order: OrderSummary & {
+    captureMethod?: CaptureMethod;
+    authorizedMinor?: string;
+    authorizationExpiresAt?: string | null;
+    legacyId: string;
+    placedAt: string;
+    updatedAt: string;
+    phone: string | null;
+    stripeAmountTotalMinor: string;
+    shippingAddress: MailingAddress | null;
+    billingAddress: MailingAddress | null;
+    shippingMethod: string | { title?: string; name?: string; [key: string]: unknown } | null;
+    note: string | null;
+    attributes: { key: string; value: string }[];
+    currentTotalMinor?: string;
+    /** The order's tax now: as charged plus what each edit did to it. Absent on an older engine. */
+    currentTaxMinor?: string;
+    amountOwedMinor?: string;
+    /** What an edit that lowered the total left for the shop to refund (src/orders/edit-balance.ts). */
+    amountRefundableByEditMinor?: string;
+    /** Placed with no Stripe payment: the money is taken another way and recorded with Mark as paid. */
+    manualPayment?: boolean;
+    stripe: { checkoutSessionId: string | null; paymentIntentId: string | null; chargeId: string | null };
+    version: number;
+    source?: "shopify" | null;
+  };
+  lines: {
+    id: string;
+    productId: string | null;
+    variantId: string | null;
+    productTitle: string;
+    variantTitle: string;
+    imageUrl?: string | null;
+    sku: string | null;
+    quantity: number;
+    /** Units shipped and units refunded so far (the engine's order detail). */
+    fulfilledQuantity?: number;
+    refundedQuantity?: number;
+    unitPriceMinor: string;
+    discountMinor: string;
+    editDiscountMinor?: string;
+    taxMinor: string;
+    requiresShipping: boolean;
+    addedByReturn?: string | null;
+    attributes: { key: string; value: string }[];
+  }[];
+  discounts: {
+    id: string;
+    code: string | null;
+    kind: string;
+    percentOff: string | null;
+    amountMinor: string;
+  }[];
+  paymentTransactions: {
+    id: string;
+    kind: string;
+    status: string;
+    amountMinor: string;
+    currency: string;
+    providerCurrency: string | null;
+    stripeObjectId: string | null;
+    providerEventId: string | null;
+    created: string;
+  }[];
+  refunds: {
+    id: string;
+    amountMinor: string;
+    shippingMinor: string;
+    taxMinor: string;
+    reason: string | null;
+    stripeRefundId: string | null;
+    status: string;
+    created: string;
+  }[];
+  edits?: OrderEditView[];
+  /** The engine's fence (src/orders/fence.ts): the plain refusal for item refunds and returns, and for edits, or null when they are open. */
+  fence?: { unitRefunds: string | null; edits: string | null };
+  risk?: OrderRisk | null;
+  /** The shipments made for the order, with their lines, tracking and location. */
+  fulfillments?: import("./order-fulfillments.ts").FulfillmentLike[];
+  /** Where the order ships from: one per location it has shipped from, or the default location's before anything ships. */
+  fulfillmentOrders?: { id: string | null; locationId: string | null; status: string }[];
+  customer: {
+    id: string;
+    legacyId: string;
+    email: string;
+    firstName: string | null;
+    lastName: string | null;
+    phone: string | null;
+    acceptsMarketing: boolean;
+    created: string;
+  } | null;
+  returns?: ReturnView[];
+  timeline?: { at: string; kind: string; title: string; detail: string }[];
+};
+
+export type ApprovalItem = {
+  id: string;
+  action: string;
+  status: "pending" | "approved" | "rejected" | "executed" | "failed" | "expired" | "outcome_unknown" | "closed";
+  level: number;
+  reason: string;
+  movesMoney: boolean;
+  executor: string;
+  approval: string | null;
+  requester: {
+    id: string;
+    kind: "person" | "agent";
+    display: string;
+    onBehalfOf?: string;
+  };
+  approverId: string | null;
+  decisionNote: string | null;
+  decidedAt: string | null;
+  params: Record<string, unknown>;
+  outcome: { ok: true } | { ok: false; error: string } | { unknown: true; reason: string } | null;
+  createdAt: string;
+  expiresAt: string;
+};
+
+export type ApprovalsListResponse = {
+  approvals: ApprovalItem[];
+};
+
+export type ApprovalDetailResponse = {
+  approval: ApprovalItem;
+};
+
+export type DiscountView = {
+  id: string;
+  version: number;
+  method: "code" | "automatic";
+  code: string | null;
+  title: string | null;
+  kind: "percentage" | "fixed_amount" | "free_shipping" | "buy_x_get_y";
+  class: "product" | "order" | "shipping";
+  combinesWith: { product: boolean; order: boolean; shipping: boolean };
+  percentOff: string | null;
+  amountOffMinor: string | null;
+  currency: string | null;
+  minSubtotalMinor: string;
+  minQuantity: number;
+  appliesTo: string;
+  productIds: string[];
+  collectionIds: string[];
+  customerIds: string[];
+  oncePerCustomer: boolean;
+  buyQuantity?: number | null;
+  getQuantity?: number | null;
+  getAppliesTo?: string;
+  getProductIds?: string[];
+  getCollectionIds?: string[];
+  maxShippingMinor?: string | null;
+  /** Free shipping only: the countries it covers; empty is every country. */
+  countries?: string[];
+  startsAt: string | null;
+  endsAt: string | null;
+  usageLimit: number | null;
+  usedCount: number;
+  active: boolean;
+};
+
+export type ContentListItem = {
+  id: string;
+  kind: string;
+  handle: string;
+  title: string;
+  status: "published" | "draft";
+  version: number;
+  updatedAt?: string;
+};
+
+export type MenuRecord = {
+  id: string;
+  handle: string;
+  title: string;
+  version: number;
+  itemCount: number;
+};
+
+export type RedirectRecord = {
+  id: string;
+  path: string;
+  target: string;
+  version: number;
+};
+
+export type SubscriptionContractView = {
+  id: string;
+  legacyId: number;
+  gid: string;
+  status: string;
+  customerId: string;
+  currency: string;
+  stripeSubscriptionId: string;
+  originOrderId: string | null;
+  nextBillingAt: string | null;
+  version: number;
+  billing: { interval: string; intervalCount: number };
+  delivery: { interval: string; intervalCount: number };
+  lines: { variantId: string; productTitle: string; quantity: number; unitMinor: string; sellingPlanId: string | null }[];
+  skippedDates: string[];
+  lastPaymentStatus: string | null;
+  lastBillingError: string | null;
+  cyclesBilled: number;
+  createdAt: string;
+  cancelledAt: string | null;
+  pausedAt: string | null;
+};
+
+export type SellingPlanGroupView = {
+  id: string;
+  legacyId?: number;
+  gid?: string;
+  version: number;
+  name: string;
+  appName: string | null;
+  options: string[];
+  productIds?: string[];
+  variantIds?: string[];
+  plans: {
+    id: string;
+    name: string;
+    description: string | null;
+    options: string[];
+    billing: { interval: string; intervalCount: number };
+    delivery: { interval: string; intervalCount: number };
+    adjustment: { type: string; value: number };
+    version: number;
+  }[];
+};
+
+export type MetricValue = {
+  metric: string;
+  value: number | null;
+  numerator: number | null;
+  denominator: number | null;
+  lowSample: boolean;
+  state: "ok" | "zero-denominator" | "low-sample" | "count";
+};
+
+export type MetricsResponse = {
+  from: string;
+  to: string;
+  available: string[];
+  metrics: MetricValue[];
+};
+
+export type ShippingRateView = {
+  id: string;
+  version: number;
+  zoneId: string | null;
+  name: string;
+  kind: "flat" | "weight" | "price" | "pickup";
+  amountMinor: string;
+  minWeightGrams: number | null;
+  maxWeightGrams: number | null;
+  minSubtotalMinor: string | null;
+  maxSubtotalMinor: string | null;
+  freeOverMinor: string | null;
+  position: number;
+  active: boolean;
+};
+
+export type ShippingZoneView = {
+  id: string;
+  version: number;
+  name: string;
+  position: number;
+  countries: string[];
+  regions: string[];
+  active: boolean;
+  rates: ShippingRateView[];
+};
+
+export type ShippingListResponse = {
+  fallbackFlatMinor: string;
+  zones: ShippingZoneView[];
+  pickup: ShippingRateView[];
+};
+
+export type TaxModeResponse = {
+  activeTaxProvider?: "avalara" | "anrok";
+  taxMode: "none" | "stripe_tax";
+};
+
+export type OriginAddress = {
+  line1: string | null;
+  line2: string | null;
+  city: string | null;
+  state: string | null;
+  postalCode: string | null;
+  country: string;
+};
+
+export type TaxRegistrationRecord = {
+  id: string;
+  country: string;
+  state: string | null;
+  type: string | null;
+  status: string;
+  activeFrom: number;
+  expiresAt: number | null;
+  livemode: boolean;
+};
+
+export type TaxRegistrationsListResponse = {
+  configured: boolean;
+  registrations: TaxRegistrationRecord[];
+  hasMore: boolean;
+};
+
+export type TaxOriginResponse =
+  | { configured: false; origin: null }
+  | {
+      configured: true;
+      status: string;
+      missingFields: string[];
+      origin: OriginAddress | null;
+      defaultTaxBehavior: string | null;
+      defaultTaxCode: string | null;
+      provider: string | null;
+      livemode: boolean;
+    };
+
+export type TaxStripeStatusResponse =
+  | { configured: false }
+  | {
+      configured: true;
+      livemode: boolean;
+      settings: {
+        status: string;
+        missingFields: string[];
+        headOffice: { country: string | null; state: string | null } | null;
+        defaultTaxBehavior: string | null;
+        defaultTaxCode: string | null;
+        provider: string | null;
+      };
+      registrations: {
+        id: string;
+        country: string;
+        state: string | null;
+        type: string | null;
+        status: string;
+        activeFrom: number;
+        expiresAt: number | null;
+      }[];
+      registrationsTruncated: boolean;
+    };
+
+export type FilterSettingsResponse = {
+  filters: { key: string; label: string; position: number; enabled: boolean }[];
+  /** A hash of the list as shown. Sent back as `expectedDigest` so a write over a list that changed since is refused with a 409. Absent on an engine that does not send it. */
+  digest?: string;
+};
+
+export type ReturnLineItemView = {
+  id: string;
+  quantity: number;
+  returnReason: string;
+  customerNote: string | null;
+  restockingFee: { percentage: number; amountMinor: string } | null;
+  processedQuantity: number;
+  unprocessedQuantity: number;
+  restockedQuantity: number;
+  lineItem: {
+    id: string;
+    title: string;
+    variantTitle: string;
+    sku: string | null;
+    quantity: number;
+    unitPriceMinor?: string;
+  } | null;
+};
+
+export type ReturnExchangeLineView = {
+  id: string;
+  variantId: string;
+  productId: string;
+  title: string;
+  variantTitle: string;
+  sku: string | null;
+  quantity: number;
+  unitPriceMinor: string;
+  discountMinor: string;
+  discountDescription: string | null;
+  lineTotalMinor: string;
+  currency: string;
+  locationId: string | null;
+  stockReservedAt: string | null;
+  orderLineId: string | null;
+  fulfillmentOrderId: string | null;
+  fulfillmentOrderStatus: string | null;
+};
+
+export type ReturnSettlementView = {
+  id: string;
+  direction: "charge" | "refund";
+  method: "saved_payment_method" | "payment_link" | "refund";
+  status: "pending" | "succeeded" | "failed";
+  amountMinor: string;
+  currency: string;
+  stripePaymentIntentId: string | null;
+  stripeCheckoutSessionId: string | null;
+  paymentUrl: string | null;
+  govRequestId: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ReturnView = {
+  id: string;
+  legacyResourceId: string;
+  name: string;
+  status: "REQUESTED" | "OPEN" | "DECLINED" | "CLOSED";
+  source: "admin" | "customer_portal";
+  order: { id: string; legacyResourceId: string; name: string; number: number; email?: string; currency?: string };
+  returnLineItems: ReturnLineItemView[];
+  exchangeLineItems: ReturnExchangeLineView[];
+  isExchange: boolean;
+  fees: { returnShippingFeeMinor: string; restockingFeeMinor: string; currency: string };
+  financialSummary: {
+    returnValueMinor: string;
+    restockingFeeMinor: string;
+    returnShippingFeeMinor: string;
+    exchangeTotalMinor: string;
+    netDifferenceMinor: string;
+    chargedMinor: string;
+    pendingChargeMinor: string;
+    balanceDueMinor: string;
+    currency: string;
+  };
+  settlements: ReturnSettlementView[];
+  totalQuantity: number;
+  note: string | null;
+  requestedBy: string;
+  decline: { reason: string; note: string | null } | null;
+  requestedAt: string;
+  requestApprovedAt: string | null;
+  declinedAt: string | null;
+  closedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+  refund?: {
+    receivedValueMinor: string;
+    restockingFeeMinor: string;
+    returnShippingFeeMinor: string;
+    exchangeTotalMinor: string;
+    netReceivedValueMinor: string;
+    requestedMinor: string;
+    refundableMinor: string;
+    currency: string;
+    requests: { requestId: string; status: string; amountMinor: string; createdAt: string }[];
+  };
+};
+
+/** One row of GET /returns: the engine's presented return. */
+export type ReturnSummary = ReturnView;
+
+export type ReturnListResponse = {
+  returns: ReturnView[];
+  pageInfo: { hasNextPage: boolean; endCursor?: string | null; nextCursor?: string | null };
+};
+
+export type ReturnPolicyView = {
+  returnWindowDays: number;
+  finalSaleTags: string[];
+  restockingFeePercent: number;
+  freeReturnShipping: boolean;
+  returnShippingFeeMinor: string;
+  effectiveReturnShippingFeeMinor: string;
+  allowExchanges: boolean;
+  updatedAt: string | null;
+  version: number;
+};
+
+export type ReturnPolicyResponse = {
+  returnPolicy: ReturnPolicyView;
+};
+
+// Admin reads added by the engine's adm-api work (m1/v1). The list keys, pageInfo and first/after paging come from
+// the coordinator's addendum. Field names inside each record are modelled, not read from a live engine, so every
+// field the screens use beyond id is optional and the screens render a dash when it is absent.
+export type PageInfo = { hasNextPage: boolean; nextCursor: string | null };
+
+export type ProductSummary = {
+  id: string;
+  title: string;
+  handle: string;
+  status: "active" | "draft" | "archived" | string;
+  vendor?: string | null;
+  productType?: string | null;
+  tags?: string[];
+  imageUrl?: string | null;
+  /** GET /products lists each product with its variants (price in minor units, as text). */
+  variants?: { id: string; title?: string; sku?: string | null; priceMinor?: string | number; currency?: string; version?: number; onHand?: number | null; committed?: number | null; reserved?: number | null; available?: number | null }[];
+  version: number;
+};
+export type ProductListResponse = { products: ProductSummary[]; pageInfo: PageInfo };
+
+/** GET /keys (owners only): the directory of keys. A key's secret is never in it. */
+export type KeyRecord = {
+  id: string;
+  principalId: string;
+  kind: "person" | "agent";
+  role: "owner" | "staff" | "agent";
+  display: string;
+  onBehalfOf: string | null;
+  scopes: string[];
+  status: "active" | "revoked" | "expired";
+  keyPrefix: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+};
+export type KeyListResponse = { keys: KeyRecord[]; pageInfo: PageInfo };
+
+export type InventoryRecord = {
+  variantId: string;
+  productId?: string;
+  productTitle?: string;
+  variantTitle?: string;
+  sku?: string | null;
+  tracked?: boolean;
+  onHand?: number;
+  committed?: number;
+  reserved?: number;
+  version?: number;
+  available: number;
+  location?: string | null;
+};
+export type InventoryListResponse = { inventory: InventoryRecord[]; pageInfo: PageInfo };
+
+export type CustomerSummary = {
+  id: string;
+  email: string;
+  firstName?: string | null;
+  lastName?: string | null;
+  note?: string | null;
+  acceptsMarketing?: boolean;
+  ordersCount?: number;
+  totalSpentMinor?: string;
+  currency?: string;
+  city?: string | null;
+  province?: string | null;
+  country?: string | null;
+  tags?: string[];
+  created?: string;
+  version?: number;
+};
+export type CustomerListResponse = { customers: CustomerSummary[]; pageInfo: PageInfo };
+
+export type GiftCardSummary = {
+  id: string;
+  lastCharacters?: string;
+  /** Shopify's Money shape: a decimal amount and its currency. */
+  balance?: { amount: string; currencyCode: string };
+  initialValue?: { amount: string; currencyCode: string };
+  enabled?: boolean;
+  expired?: boolean;
+  expiresOn?: string | null;
+  customerEmail?: string | null;
+  createdAt?: string;
+};
+export type GiftCardListResponse = { giftCards: GiftCardSummary[]; pageInfo: PageInfo };
+
+/** GET /payments-check: the open findings in plain words (src/reconcile/routes.ts). */
+export type PaymentsCheckFinding = {
+  id: string;
+  /** The kind of difference, e.g. "refund_not_in_commerce". */
+  kind: string;
+  orderId: string | null;
+  orderNumber: number | null;
+  /** The Stripe object the difference is about (a session, charge, refund, dispute or tax transaction id). */
+  stripeId: string | null;
+  currency: string | null;
+  commerceAmount: string | null;
+  stripeAmount: string | null;
+  /** The sentence the merchant reads. */
+  message: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+};
+export type PaymentsCheckResponse = {
+  findings: PaymentsCheckFinding[];
+  pageInfo: PageInfo;
+  openCount: number;
+  /** `finishedAt`: when the latest finished check ended (null: none has). `latestStatus`: the state of the latest check of any kind. */
+  lastCheck: { finishedAt: string | null; latestStatus: "running" | "complete" | "failed" | null; latestStartedAt: string | null };
+};
+
+
+/** GET /articles rows (Shopify's Article fields; the body is left out of a list). */
+export type ArticleSummary = {
+  id: string;
+  title: string;
+  handle: string;
+  blog?: { id: string; handle: string; title: string };
+  author?: { name: string };
+  summary?: string;
+  isPublished?: boolean;
+  publishedAt?: string | null;
+  version?: number;
+};
+/** GET /articles/:id: a row with its body. */
+export type ArticleDetail = ArticleSummary & { body: string; seo?: { title: string | null; description: string | null } };
+export type ArticleListResponse = { articles: ArticleSummary[]; pageInfo: PageInfo };
+
+export type VariantLocationLevel = {
+  locationId: string;
+  locationName: string;
+  isDefault: boolean;
+  onHand: number;
+  available: number;
+  committed: number;
+  reserved: number;
+  unavailable: number;
+};
+
+/** GET /products/:id (unwrapped). Modelled like the list shapes above: only id and title are relied on. */
+export type VariantDetail = {
+  id: string;
+  title?: string;
+  selectedOptions?: { name: string; value: string }[];
+  sku?: string | null;
+  priceMinor?: string | number;
+  compareAtMinor?: string | number | null;
+  costMinor?: string | number | null;
+  onHand?: number | null;
+  /** Of the stock on hand, what orders have committed and what checkouts hold. `available` is on hand less both; all are null when stock is not tracked. */
+  committed?: number | null;
+  reserved?: number | null;
+  available?: number | null;
+  inventoryLevels?: VariantLocationLevel[];
+  barcode?: string | null;
+  inventoryTracked?: boolean;
+  location?: string | null;
+  /** Shopify's ProductVariantInventoryPolicy, lower-case: `continue` sells when out of stock. */
+  inventoryPolicy?: "deny" | "continue";
+  weightGrams?: number | null;
+  mediaId?: string | null;
+  version?: number;
+};
+export type ProductMediaItem = {
+  id?: string | undefined;
+  url: string;
+  alt?: string | null | undefined;
+  position?: number | undefined;
+  mimeType?: string | null | undefined;
+};
+export type ProductOptionDetail = {
+  id: string;
+  name: string;
+  position: number;
+  values: { id: string; name: string; position: number }[];
+};
+export type ProductDetail = ProductSummary & {
+  description?: string | null;
+  descriptionHtml?: string | null;
+  categoryId?: string | null;
+  seoTitle?: string | null;
+  seoDescription?: string | null;
+  media?: ProductMediaItem[];
+  options?: ProductOptionDetail[];
+  collections?: { id: string; title: string }[];
+  variants?: VariantDetail[];
+};
+
+/** GET /shop: Shopify's Shop fields (src/shop/details.ts). ianaTimezone is null until the merchant sets it. */
+export type ShopSettingsView = {
+  name: string;
+  email: string | null;
+  ianaTimezone: string | null;
+  currencyCode: string;
+  countryCode: string;
+  brand: { slogan: string | null; shortDescription: string | null };
+  version: number;
+};
+
+/** GET /customers/:id (unwrapped); modelled, so every field past id is optional. */
+export type CustomerDetail = CustomerSummary & {
+  phone?: string | null;
+  note?: string | null;
+  addresses?: { id?: string; name?: string; address1?: string; address2?: string; city?: string; province?: string; zip?: string; country?: string; default?: boolean }[];
+};
+
+/** GET /draft-orders rows (the engine's draftView). Money is minor units as text. */
+export type DraftOrderRow = {
+  id: string;
+  name: string;
+  number: number;
+  status: string;
+  email: string | null;
+  currency: string;
+  lines: { title: string; variantTitle: string; quantity: number }[];
+  totals: { subtotalMinor: string; discountMinor: string; shippingMinor: string; taxMinor: string; totalMinor: string };
+  /** Whether the draft is tax exempt (its own flag or its customer's). Absent on an older engine. */
+  taxExempt?: boolean;
+  /** Where the draft's tax stands; only the single-draft read (GET /draft-orders/:id) has it. */
+  tax?: { status: "none" | "manual" | "exempt" | "calculated" | "pending"; pendingReason?: "no_address" | "calculation_unavailable" };
+  shippingTitle?: string | null;
+  shippingAddress?: Record<string, unknown> | null;
+  orderId: string | null;
+  created: string;
+  version: number;
+};
+export type DraftOrderResponse = { draftOrder: DraftOrderRow };
+export type DraftOrderListResponse = { draftOrders: DraftOrderRow[] };
+
+/** GET /draft-orders/:id: the draft with what the list leaves out. Lines carry the engine's DraftLine: prices are minor units as text. */
+export type DraftOrderDetail = Omit<DraftOrderRow, "lines"> & {
+  legacyId: string;
+  customerId: string | null;
+  lines: { variantId?: string | null; title: string; variantTitle: string; sku?: string | null; quantity: number; unitPriceMinor: string; requiresShipping?: boolean }[];
+  shippingTitle: string | null;
+  shippingAddress: MailingAddress | null;
+  billingAddress: MailingAddress | null;
+  note: string | null;
+  tags: string[];
+  completedAt: string | null;
+  paymentUrl: string | null;
+  updatedAt: string;
+};
+
+/** An order risk assessment (Shopify's OrderRiskAssessment). `signal` is the name of the check behind a fact. */
+export type OrderRisk = {
+  id: string;
+  riskLevel: "LOW" | "MEDIUM" | "HIGH";
+  provider: string;
+  createdAt: string;
+  facts: { description: string; sentiment: "NEGATIVE" | "NEUTRAL" | "POSITIVE"; signal: string }[];
+};
+
+/** One order edit as the order detail lists it. `balanceMinor`: positive was owed, negative could be refunded; null for an edit made before staged edits. */
+export type OrderEditView = {
+  id: string;
+  by: string;
+  note: string | null;
+  created: string;
+  priceDifferenceMinor: string;
+  balanceMinor: string | null;
+  notifyCustomer: boolean;
+  paymentUrl: string | null;
+  paidMinor: string;
+  paidAt: string | null;
+  paidBy: string | null;
+  changes: { op: string; title: string; fromQuantity: number; toQuantity: number }[];
+};
+
+/** The calculated order of an edit in progress: staged lines and the totals the pricing engine worked out. Money is minor units as strings. */
+export type CalculatedOrder = {
+  id: string;
+  orderId: string;
+  orderNumber: number;
+  status: "open" | "committed" | "discarded";
+  currency: string;
+  by: string;
+  lines: {
+    id: string;
+    orderLineId: string | null;
+    kind: "existing" | "variant" | "custom";
+    title: string;
+    variantTitle: string;
+    sku: string | null;
+    quantity: number;
+    fromQuantity: number;
+    unitPriceMinor: string;
+    discountMinor: string;
+    totalMinor: string;
+    discount: { id: string; description: string; kind: "percent" | "fixed"; percentValue?: number; amountMinor?: string } | null;
+  }[];
+  totals: {
+    subtotalMinor: string;
+    discountMinor: string;
+    shippingMinor: string;
+    taxMinor: string;
+    totalMinor: string;
+    previousTotalMinor: string;
+    differenceMinor: string;
+    paidMinor: string;
+    balanceMinor: string;
+    /** The order's tax before this edit, and what the staged lines change in it (already inside differenceMinor). */
+    previousTaxMinor?: string;
+    taxDifferenceMinor?: string;
+  };
+  /** Whether the tax of the staged lines is known: `pending` until Stripe Tax has answered for them (the commit waits). Absent on an older engine. */
+  tax?: { status: "none" | "calculated" | "pending"; error: string | null };
+  balance: { kind: "owed" | "refundable" | "settled"; amountMinor: string };
+};
+
+export type NotificationVariableDoc = {
+  name: string;
+  description: string;
+};
+
+export type NotificationOpsNotice = {
+  id: string;
+  errorMessage: string;
+  outboxId: string | null;
+  createdAt: string;
+};
+
+export type NotificationVersion = {
+  id: string;
+  version: number;
+  action: "update" | "revert";
+  enabled: boolean;
+  subject: string | null;
+  body: string | null;
+  copy?: NotificationCopy;
+  changedBy: string | null;
+  createdAt: string;
+};
+
+/** Structured email copy: plain text the default email shows in place of its own wording; null keeps the default. */
+export type NotificationCopyField = "heading" | "introText" | "ctaLabel" | "footerText";
+export type NotificationCopy = Record<NotificationCopyField, string | null>;
+
+export type NotificationView = {
+  handle: string;
+  title: string;
+  description: string;
+  category: "customer" | "staff";
+  group: string;
+  topic: string | null;
+  canDisable: boolean;
+  enabled: boolean;
+  customized: boolean;
+  subject: string;
+  /** The body that is sent: the default while custom bodies are off. */
+  body: string;
+  /** Whether the shop may change the body; false while custom bodies are off. */
+  bodyEditable: boolean;
+  /** A body saved before custom bodies were turned off: kept, not sent. */
+  customBodyKept: boolean;
+  defaultSubject: string;
+  defaultBody: string;
+  /** Optional: an older engine does not send them, and the editor then shows no copy fields. */
+  copy?: NotificationCopy;
+  copyFields?: NotificationCopyField[];
+  defaultCopy?: Partial<Record<NotificationCopyField, string>>;
+  /** Pieces whose default shows values plain text cannot hold (such as an amount): they keep the default wording. */
+  lockedCopyFields?: NotificationCopyField[];
+  variables: NotificationVariableDoc[];
+  version: number;
+  updatedAt: string | null;
+  updatedBy: string | null;
+  recentOpsNotice: NotificationOpsNotice | null;
+};
+
+export type NotificationsListResponse = {
+  notifications: NotificationView[];
+  staffTestAddress: string | null;
+};
+
+export type NotificationDetailResponse = {
+  notification: NotificationView;
+  versions: NotificationVersion[];
+  opsNotices: NotificationOpsNotice[];
+  staffTestAddress: string | null;
+};
+
+export type NotificationPreviewResponse =
+  | { ok: true; subject: string; html: string; text: string }
+  | { ok: false; error: string; code: string; fallback: { subject: string; html: string; text: string } };
+
+export type NotificationTestEmailResponse = {
+  sent: boolean;
+  to: string;
+  subject: string;
+};
+// Finance (docs/finance.md): Shopify's ShopifyPayments shapes, read from the shop's own Stripe account.
+
+/** Shopify's MoneyV2: a decimal string in the currency's major unit. */
+export type MoneyV2 = { amount: string; currencyCode: string };
+
+export type PayoutStatus = "SCHEDULED" | "IN_TRANSIT" | "PAID" | "FAILED" | "CANCELED";
+
+export type PayoutSummary = {
+  chargesGross: MoneyV2;
+  chargesFee: MoneyV2;
+  refundsGross: MoneyV2;
+  refundsFee: MoneyV2;
+  adjustmentsGross: MoneyV2;
+  adjustmentsFee: MoneyV2;
+};
+
+export type FinancePayout = {
+  id: string;
+  stripePayoutId: string;
+  issuedAt: string;
+  arrivalDate: string;
+  status: PayoutStatus;
+  transactionType: "DEPOSIT" | "WITHDRAWAL";
+  net: MoneyV2;
+  summary: PayoutSummary;
+};
+
+export type BalanceTransactionType =
+  | "CHARGE"
+  | "REFUND"
+  | "DISPUTE_WITHDRAWAL"
+  | "DISPUTE_REVERSAL"
+  | "ADJUSTMENT"
+  | "STRIPE_FEE"
+  | "TRANSFER"
+  | "TRANSFER_FAILURE"
+  | "TRANSFER_CANCEL"
+  | "REFUND_FAILURE";
+
+export type OrderRef = { id: string; orderId: string; name: string };
+
+export type FinanceTransaction = {
+  id: string;
+  stripeBalanceTransactionId: string;
+  type: BalanceTransactionType;
+  transactionDate: string;
+  availableOn: string;
+  status: "available" | "pending";
+  test: boolean;
+  amount: MoneyV2;
+  fee: MoneyV2;
+  net: MoneyV2;
+  sourceId: string | null;
+  sourceType: string | null;
+  associatedOrder: OrderRef | null;
+  /** `arrivalDate` is the payout's own (the engine adds it beside id and status). */
+  associatedPayout: { id: string; status: PayoutStatus; arrivalDate?: string | null } | null;
+};
+
+export type DisputeStatus = "NEEDS_RESPONSE" | "UNDER_REVIEW" | "CHARGE_REFUNDED" | "ACCEPTED" | "WON" | "LOST";
+
+export type FinanceDispute = {
+  id: string;
+  stripeDisputeId: string | null;
+  paymentProvider?: string;
+  providerDisputeId?: string | null;
+  providerDashboardUrl?: string | null;
+  canSubmitEvidence?: boolean;
+  evidenceSubmissionCount?: number;
+  suggestedFulfillment?: {
+    shippingCarrier: string | null;
+    shippingTrackingNumber: string | null;
+    suggestedShippingDate: string;
+  } | null;
+  fraudGuarantee?: {
+    provider: "signifyd" | "nofraud";
+    guaranteeStatus: "pending" | "approved" | "declined" | "submitted" | "won" | "lost";
+    claimId: string | null;
+  } | null;
+  amount: MoneyV2;
+  type: "CHARGEBACK" | "INQUIRY";
+  status: DisputeStatus;
+  reasonDetails: { reason: string; networkReasonCode: string | null };
+  evidenceDueBy: string | null;
+  evidenceSentOn: string | null;
+  finalizedOn: string | null;
+  initiatedAt: string;
+  order: OrderRef | null;
+  stripeDashboardUrl: string | null;
+};
+
+/** Every finance read can answer from the cache when Stripe fails: `stale` says so, and `lastError` says why. */
+export type FinanceSummaryTotals = {
+  currencyCode: string;
+  charges: MoneyV2;
+  refunds: MoneyV2;
+  fees: MoneyV2;
+  disputes: MoneyV2;
+  net: MoneyV2;
+};
+
+export type FinanceSummaryResponse = {
+  configured: boolean;
+  stale: boolean;
+  syncedAt: string | null;
+  lastError: string | null;
+  balance: MoneyV2[];
+  pendingBalance: MoneyV2[];
+  nextPayout: FinancePayout | null;
+  recentPayouts: FinancePayout[];
+  totals: FinanceSummaryTotals[];
+  disputes: { open: number; total: number };
+};
+
+export type FinancePayoutListResponse = { payouts: FinancePayout[]; nextCursor: string | null; stale: boolean; syncedAt: string | null; configured?: boolean };
+export type FinancePayoutDetailResponse = { payout: FinancePayout; transactions: FinanceTransaction[] };
+export type FinanceTransactionListResponse = { transactions: FinanceTransaction[]; nextCursor: string | null; stale: boolean; syncedAt: string | null; configured?: boolean };
+export type FinanceDisputeListResponse = { disputes: FinanceDispute[]; nextCursor: string | null; configured?: boolean };
+export type FinanceDisputeDetailResponse = { dispute: FinanceDispute };
+export type MetricDelta = {
+  current: number | null;
+  previous: number | null;
+  diff: number | null;
+  pct_change: number | null;
+};
+
+export type OverviewMetrics = {
+  gross_sales: number;
+  discounts: number;
+  returns: number;
+  net_sales: number;
+  shipping: number;
+  taxes: number;
+  /** Only when the range or its comparison holds a retained return fee. */
+  return_fees?: number;
+  total_sales: number;
+  orders: number;
+  average_order_value: number | null;
+  returning_customer_rate: number | null;
+  units_sold: number;
+  sessions: number;
+};
+
+export type ChannelType = "storefront" | "agent" | "draft" | "subscription" | "import" | "custom";
+
+export type SalesByChannelRow = {
+  channel: string;
+  channel_type: ChannelType;
+  orders: number;
+  units_sold: number;
+  gross_sales: number;
+  discounts: number;
+  returns: number;
+  net_sales: number;
+  shipping: number;
+  taxes: number;
+  total_sales: number;
+  share: number;
+};
+
+export type ProductSalesRow = {
+  product_id?: string | null;
+  variant_id?: string | null;
+  product_title: string;
+  variant_title?: string | null;
+  sku?: string | null;
+  orders: number;
+  quantity_ordered: number;
+  quantity_returned: number;
+  net_quantity: number;
+  units_sold: number;
+  gross_sales: number;
+  discounts: number;
+  returns: number;
+  net_sales: number;
+};
+
+export type AnalyticsOverviewResponse = {
+  report: "overview";
+  money: "minor_units";
+  currency: string | null;
+  timezone: string;
+  interval: "day" | "week" | "month" | "total";
+  period: { from: string | null; to: string | null };
+  comparison_period: { mode: string; from: string; to: string } | null;
+  metrics: OverviewMetrics;
+  comparison_metrics: OverviewMetrics | null;
+  deltas: { [K in keyof OverviewMetrics]: MetricDelta };
+  cards: {
+    total_sales_over_time: {
+      total_sales: number;
+      comparison_total_sales: number | null;
+      delta: MetricDelta;
+      series: { date: string; total_sales: number; net_sales: number; gross_sales: number }[];
+      comparison_series: { date: string; total_sales: number; net_sales: number; gross_sales: number }[];
+    };
+    sales_breakdown: {
+      rows: {
+        metric: "gross_sales" | "discounts" | "returns" | "net_sales" | "shipping" | "taxes" | "return_fees" | "total_sales";
+        label: string;
+        amount: number;
+        comparison: number | null;
+        delta: MetricDelta;
+      }[];
+    };
+    orders_over_time: {
+      orders: number;
+      units_sold: number;
+      comparison_orders: number | null;
+      comparison_units_sold: number | null;
+      delta: MetricDelta;
+      units_delta: MetricDelta;
+      series: { date: string; orders: number; units_sold: number }[];
+      comparison_series: { date: string; orders: number; units_sold: number }[];
+    };
+    average_order_value: {
+      average_order_value: number | null;
+      comparison_average_order_value: number | null;
+      delta: MetricDelta;
+      series: { date: string; orders: number; total_sales: number; average_order_value: number | null }[];
+      comparison_series: { date: string; orders: number; total_sales: number; average_order_value: number | null }[];
+    };
+    top_products: {
+      sort_by: "units_sold";
+      rows: ProductSalesRow[];
+    };
+    sales_by_channel: {
+      rows: SalesByChannelRow[];
+    };
+    returning_customer_rate: {
+      returning_customer_rate: number | null;
+      comparison_returning_customer_rate: number | null;
+      delta: MetricDelta;
+      customers: number;
+      returning_customers: number;
+      first_time_customers: number;
+      series: { date: string; customers: number; returning_customers: number; first_time_customers: number; returning_customer_rate: number | null }[];
+      comparison_series: { date: string; customers: number; returning_customers: number; first_time_customers: number; returning_customer_rate: number | null }[];
+    };
+    sessions: {
+      sessions: number;
+      comparison_sessions: number | null;
+      delta: MetricDelta;
+      series: { date: string; sessions: number }[];
+      comparison_series: { date: string; sessions: number }[];
+    };
+  };
+  reconciliation: {
+    order_ledger_charged: number;
+    order_ledger_refunded: number;
+    order_ledger_total: number;
+    total_sales: number;
+    reconciles: boolean;
+  };
+};
+
+export type ReportDefinitionView = {
+  slug: string;
+  name: string;
+  category: "Sales" | "Orders" | "Inventory" | "Customers" | "Behavior";
+  description: string;
+  featured: boolean;
+  supportsDateRange: boolean;
+  supportsInterval: boolean;
+  supportsLocationFilter: boolean;
+  endpoint: string;
+  csvEndpoint: string;
+  columns: string[];
+};
+
+export type ReportCatalogResponse = {
+  currency: string | null;
+  timezone: string;
+  reports: ReportDefinitionView[];
+};
+
+export type SalesOverTimeReportResponse = {
+  report: "sales_over_time";
+  money: "minor_units";
+  currency: string | null;
+  from: string | null;
+  to: string | null;
+  interval: string;
+  timezone: string;
+  columns: string[];
+  rows: {
+    date: string;
+    orders: number;
+    units_sold: number;
+    gross_sales: number;
+    discounts: number;
+    returns: number;
+    net_sales: number;
+    shipping: number;
+    taxes: number;
+    total_sales: number;
+  }[];
+  totals: {
+    orders: number;
+    units_sold: number;
+    gross_sales: number;
+    discounts: number;
+    returns: number;
+    net_sales: number;
+    shipping: number;
+    taxes: number;
+    total_sales: number;
+  };
+};
+
+export type SalesByProductReportResponse = {
+  report: "sales_by_product" | "sales_by_variant";
+  money: "minor_units";
+  currency: string | null;
+  from: string | null;
+  to: string | null;
+  rows: ProductSalesRow[];
+  totals: {
+    quantity_ordered: number;
+    quantity_returned: number;
+    units_sold: number;
+    gross_sales: number;
+    discounts: number;
+    returns: number;
+    net_sales: number;
+  };
+  reconciliation: {
+    gross_sales: number;
+    discounts: number;
+    returns: number;
+    /** Only when the range holds a retained return fee: its part of the returns, which no product row holds. */
+    return_fees_in_returns?: number;
+    unattributed_returns: number;
+  };
+};
+
+export type SalesByDiscountReportResponse = {
+  report: "sales_by_discount";
+  money: "minor_units";
+  currency: string | null;
+  from: string | null;
+  to: string | null;
+  rows: {
+    discount_id: string | null;
+    code: string;
+    title: string;
+    kind: string;
+    method: string;
+    orders: number;
+    units_sold: number;
+    gross_sales: number;
+    discounts: number;
+    returns: number;
+    net_sales: number;
+    shipping: number;
+    taxes: number;
+    total_sales: number;
+  }[];
+  totals: {
+    orders: number;
+    units_sold: number;
+    gross_sales: number;
+    discounts: number;
+    returns: number;
+    net_sales: number;
+    shipping: number;
+    taxes: number;
+    total_sales: number;
+  };
+};
+
+export type SalesByChannelReportResponse = {
+  report: "sales_by_channel";
+  money: "minor_units";
+  currency: string | null;
+  rows: SalesByChannelRow[];
+  totals: {
+    orders: number;
+    units_sold: number;
+    gross_sales: number;
+    discounts: number;
+    returns: number;
+    net_sales: number;
+    shipping: number;
+    taxes: number;
+    total_sales: number;
+  };
+};
+
+export type OrdersOverTimeReportResponse = {
+  report: "orders_over_time";
+  from: string | null;
+  to: string | null;
+  rows: {
+    date: string;
+    orders: number;
+    active_orders: number;
+    cancelled_orders: number;
+    paid_orders: number;
+    units_ordered: number;
+    units_sold: number;
+  }[];
+  totals: {
+    orders: number;
+    active_orders: number;
+    cancelled_orders: number;
+    paid_orders: number;
+    units_ordered: number;
+    units_sold: number;
+  };
+};
+
+export type AverageOrderValueReportResponse = {
+  report: "average_order_value";
+  money: "minor_units";
+  currency: string | null;
+  rows: { date: string; orders: number; total_sales: number; average_order_value: number | null }[];
+  totals: { orders: number; total_sales: number; average_order_value: number | null };
+};
+
+export type ReturningCustomerRateReportResponse = {
+  report: "returning_customer_rate";
+  rows: { date: string; customers: number; returning_customers: number; returning_customer_rate: number | null }[];
+  totals: { customers: number; returning_customers: number; returning_customer_rate: number | null };
+};
+
+export type SessionsReportResponse = {
+  report: "sessions";
+  rows: { date: string; sessions: number }[];
+  totals: { sessions: number };
+};
+
+export type InventoryValueReportResponse = {
+  report: "inventory";
+  money: "minor_units";
+  currency: string | null;
+  value_basis: string;
+  rows: {
+    variant_id: string;
+    product_title: string;
+    variant_title: string;
+    sku: string | null;
+    location_id: string;
+    location: string;
+    price: number;
+    on_hand: number;
+    committed: number;
+    reserved: number;
+    available: number;
+    incoming: number;
+    inventory_value: number;
+  }[];
+  totals: {
+    on_hand: number;
+    committed: number;
+    reserved: number;
+    available: number;
+    incoming: number;
+    inventory_value: number;
+  };
+};
+
+export type LowStockReportResponse = {
+  report: "low_stock";
+  rows: {
+    variant_id: string;
+    product_id: string;
+    product_title: string;
+    variant_title: string;
+    sku: string | null;
+    location_id: string;
+    location: string;
+    available: number;
+    threshold: number;
+    incoming: number;
+  }[];
+};
+
+export type LocationsListResponse = {
+  locations: { id: string; name: string; active: boolean; isDefault?: boolean }[];
+};
+
+// ---- Apps (src/apps/routes.ts, src/apps/store.ts appView) --------------------------------------------------------
+
+export type AppKind = "custom" | "oauth";
+
+export type AppTokenView = {
+  id: string;
+  kind: string;
+  label: string;
+  createdAt: string;
+  expiresAt: string | null;
+  user: string | null;
+};
+
+export type AppInstallationView = {
+  id: string;
+  installationId: string;
+  grantedScopes: string[];
+  installedBy: string | null;
+  installedAt: string;
+  tokens: AppTokenView[];
+};
+
+export type AppView = {
+  id: string;
+  appId: string;
+  kind: AppKind;
+  title: string;
+  handle: string;
+  clientId: string;
+  appUrl: string | null;
+  developerName: string | null;
+  redirectUrls: string[];
+  requestedScopes: string[];
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  installation: AppInstallationView | null;
+};
+
+export type AppsListResponse = { apps: AppView[] };
+export type AppResponse = { app: AppView };
+export type AppSecretResponse = { clientId: string; clientSecret: string };
+
+/** What an access scope is supported as: `api` is checked by a field of the Admin GraphQL API, `webhooks` only opens webhook topics, `recorded` is stored and not read. */
+export type ScopeSupport = "api" | "webhooks" | "recorded";
+export type ScopeFamily = "admin" | "storefront" | "customer";
+
+export type ScopeView = {
+  handle: string;
+  kind: ScopeFamily;
+  support: ScopeSupport;
+  implies: string[];
+  note: string;
+  removed?: string;
+};
+
+export type ScopesResponse = { scopes: ScopeView[] };
+
+/** The body a write answers with when it runs: the app, plus what is shown once. */
+export type AppWriteResponse = {
+  app: AppView;
+  clientSecret?: string;
+  accessToken?: string;
+  created?: boolean;
+};
+
+export type AbandonedCheckoutRecoveryStatus = "not_recovered" | "recovered";
+export type AbandonedCheckoutEmailStatus = "not_sent" | "scheduled" | "sent" | "failed";
+export type AbandonedCheckoutRecoveredVia = "payment_recovery" | "reminder" | "subsequent_order";
+
+export type AbandonedCheckoutOrderRef = {
+  id: string;
+  number: number;
+  financialStatus: string;
+  status: string;
+  createdAt: string;
+};
+
+export type AbandonedCheckoutSummary = {
+  id: string;
+  cartId: string;
+  checkoutNumber: string;
+  createdAt: string;
+  lastActivityAt: string;
+  expiresAt: string;
+  checkoutStatus: "open" | "expired" | "completed";
+  recoveryStatus: AbandonedCheckoutRecoveryStatus;
+  emailStatus: AbandonedCheckoutEmailStatus;
+  emailQueuedAt: string | null;
+  emailDeliveredAt: string | null;
+  emailLastError: string | null;
+  buyerEmail: string | null;
+  customerId: string | null;
+  customerName: string | null;
+  customerRedacted: boolean;
+  currency: string;
+  subtotalMinor: string;
+  totalMinor: string;
+  itemCount: number;
+  hasStripeSession: boolean;
+  recoveredOrder: AbandonedCheckoutOrderRef | null;
+  recoveredVia: AbandonedCheckoutRecoveredVia | null;
+};
+
+export type AbandonedCheckoutLineView = {
+  productId: string | null;
+  variantId: string;
+  productTitle: string;
+  variantTitle: string | null;
+  sku: string | null;
+  quantity: number;
+  unitMinor: string;
+  discountMinor: string;
+};
+
+export type AbandonedCheckoutDetail = AbandonedCheckoutSummary & {
+  buyerPhone: string | null;
+  buyerCountry: string | null;
+  note: string | null;
+  discountCodes: string[];
+  discountMinor: string;
+  shippingMinor: string | null;
+  taxMinor: string | null;
+  stripeSessionId: string | null;
+  deliveryAddress: Record<string, unknown> | null;
+  lines: AbandonedCheckoutLineView[];
+  canRecoverPayment: boolean;
+  recoveryAttempts: number;
+};
+
+export type AbandonedCheckoutListResponse = {
+  abandonedCheckouts: AbandonedCheckoutSummary[];
+  counts: { all: number; notRecovered: number; recovered: number };
+  pageInfo: { hasNextPage: boolean; nextCursor: string | null };
+};
+
+export type AbandonedCheckoutDetailResponse = {
+  abandonedCheckout: AbandonedCheckoutDetail;
+};
+
+export type StripeConnectSummary = {
+  enabled: boolean;
+  authMode: "byok" | "connect_standard" | null;
+  testEnabled: boolean;
+  liveEnabled: boolean;
+  live: boolean;
+  chargesEnabled: boolean;
+  payoutsEnabled: boolean;
+  detailsSubmitted: boolean;
+  capabilitiesSyncedAt: string | null;
+  lastDisconnectedAt: string | null;
+  banner: string | null;
+  disconnected: boolean;
+  domains: { host: string; applePay: string; googlePay: string }[];
+};

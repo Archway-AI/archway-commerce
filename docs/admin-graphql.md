@@ -1,0 +1,127 @@
+# Shopify Admin GraphQL API subset (`2026-10`)
+
+Archway serves a subset of Shopify's Admin GraphQL API at `POST /admin/api/2026-10/graphql.json`. Only API version `2026-10` is supported; any other version returns HTTP `404` with `extensions.code: "UNSUPPORTED_API_VERSION"`.
+
+## Schema generation
+
+The zero-description SDL contract at `src/admin-graphql/schema.graphql` is generated from Shopify's `2026-10` Admin GraphQL type graph by `scripts/generate-admin-graphql-schema.ts` with all descriptions and deprecation reasons stripped. Do not edit the SDL by hand. The full upstream introspection snapshot lives in the private companion repository `archway-commerce-oracle` (`admin-graphql/admin.schema.json`).
+
+To regenerate or verify determinism against an introspection snapshot:
+
+```sh
+node scripts/generate-admin-graphql-schema.ts --input /path/to/archway-commerce-oracle/admin-graphql/admin.schema.json
+node scripts/generate-admin-graphql-schema.ts --input /path/to/archway-commerce-oracle/admin-graphql/admin.schema.json --check
+```
+
+Unsupported root fields and unsupported fields on supported types are pruned out of `schema.graphql`. Querying any unsupported field fails GraphQL validation with Shopify's `undefinedField` error shape (`message`, `locations`, `path`, `extensions: { code: "undefinedField", typeName, fieldName }`).
+
+## Authentication, permissions, and PII
+
+Send an existing Archway staff key, owner key, agent key, or shop-bound `ARCHWAY_ADMIN_TOKEN` in the `X-Shopify-Access-Token` header.
+
+- Missing, unknown, revoked, or expired keys return HTTP `401` with `{"errors":"[API] Invalid API key or access token (unrecognized login or wrong password)"}`.
+- Shop isolation is enforced by `src/shop/resolve.ts` (`resolveByStaffKey`). A key only accesses the shop that owns it.
+- An agent key without the `customer_pii` scope receives `x-archway-pii: redacted`. Customer and order personal fields (`email`, `phone`, `firstName`, `lastName`, `defaultEmailAddress`, `defaultPhoneNumber`, `shippingAddress`, `billingAddress`, `defaultAddress`, `addresses`, `addressesV2`, an order's and a line's `customAttributes`, a `FulfillmentHold`'s `handle` and `reasonNotes`, and a `SubscriptionBillingAttempt`'s `errorMessage`) are returned empty or `null`, and personal search filters (`email`, `first_name`, `last_name`, `phone`) match nothing.
+- A shared `ARCHWAY_ADMIN_TOKEN` reads queries in its bound shop and is refused on mutations unless `ARCHWAY_ADMIN_TOKEN_WRITES=1`.
+
+## Supported queries
+
+Every list query supports Relay cursor pagination (`first`, `after`, `last`, `before`, `reverse`, default `50`, max `250`), Shopify GIDs, and Shopify `query:` search syntax (bare terms, `"quoted strings"`, prefix `val*`, `field:value`, `>`, `>=`, `<`, `<=`, `-` / `NOT`, `AND`, `OR`, and parentheses).
+
+Query `order(id: $id) { statusPageUrl }` with the order's Shopify GID to get a fresh status link on demand. The field follows the order's read scope and personal data permissions. It returns `null` when the shop has no usable `customer.secret` or the caller lacks access to personal data. The field takes no arguments and works independently of webhook opt-in.
+
+The URL is a bearer credential for one order. Its holder can view the order and request a return if eligible. Links expire after 90 days. Staff can revoke an order's existing links with `POST /admin/v1/orgs/{orgId}/orders/{id}/status-links/revoke`. Rotating the shop's customer signing key (`customer.secret`) invalidates all existing order status links for that shop.
+
+| Root query | Key nested fields | Supported `query:` filters |
+| --- | --- | --- |
+| `shop` | `primaryDomain`, `currencyFormats`, `billingAddress` | none |
+| `products`, `product`, `productByHandle` | `variants`, `media`, `featuredMedia`, `collections`, `options`, `seo`, `priceRangeV2`, `totalInventory`, `metafield` on products and variants | `title`, `handle`, `status`, `vendor`, `product_type`, `tag`, `sku`, `barcode`, `id`, `gift_card`, `inventory_total`, `created_at`, `updated_at`, `published_at` |
+| `collections`, `collection` | `products`, `productsCount`, `image`, `seo`, `ruleSet`, `metafield` | `title`, `handle`, `id`, `collection_type`, `updated_at` |
+| `orders`, `order` | `lineItems`, `transactions`, `fulfillments`, `fulfillmentOrders`, `refunds`, `customer`, addresses, money sets | `name`, `status`, `financial_status`, `fulfillment_status`, `tag`, `email`, `sku`, `customer_id`, `id`, `created_at`, `processed_at`, `updated_at` |
+| `customers`, `customer` | `defaultEmailAddress`, `defaultPhoneNumber`, `defaultAddress`, `addresses`, `addressesV2`, `orders`, `numberOfOrders`, `amountSpent` | `email`, `first_name`, `last_name`, `phone`, `tag`, `tags`, `tax_exempt`, `accepts_marketing`, `email_marketing_state`, `id`, `created_at`, `updated_at` |
+| `inventoryItems`, `inventoryItem`, `inventoryLevel` | `inventoryLevels`, `inventoryLevel`, `quantities`, `location`, `variant`, `measurement` | `sku`, `tracked`, `requires_shipping`, `id` |
+| `locations`, `location` | `address`, `inventoryLevels` | `name`, `active`, `id`, `city`, `country` |
+| `codeDiscountNode` | `codeDiscount` with basic code details and value | none |
+| `node`, `nodes` | Polymorphic lookup across all supported node GID types | none |
+
+## Supported mutations and governance
+
+Every mutation delegates to an existing governed action in `src/governance/actions.ts`. There is no second write path. All mutations support `Idempotency-Key` and `X-Archway-Approval: required`.
+
+| GraphQL mutation | Governed action | Default level | Money moving |
+| --- | --- | --- | --- |
+| `productCreate` | `cm.product.create` (plus `cm.product_media.set` and `cm.collection.update` when `media` or `collectionsToJoin` are given) | 2 | No |
+| `productUpdate` | `cm.product.update` (plus `cm.product_media.set` and `cm.collection.update` when given) | 2 | No |
+| `productVariantsBulkUpdate` | `cm.price.set` (when price changes) or `cm.variant.update` | 2 (level 1 when price changes by more than 10%) | No |
+| `inventorySetQuantities` | `cm.inventory.adjust` | 2 | No |
+| `tagsAdd`, `tagsRemove` | `cm.order.update`, `cm.product.update`, or `cm.customer.update` | 2 | No |
+| `orderUpdate` | `cm.order.update` | 2 | No |
+| `refundCreate` | `cm.payment.refund` | 2 (level 1 at 50.00 or more) | Yes |
+| `fulfillmentCreate` | `cm.fulfillment.create` | 2 | No |
+| `customerCreate` | `cm.customer.create` | 2 | No |
+| `customerUpdate` | `cm.customer.update` | 2 | No |
+| `collectionCreate` | `cm.collection.create` | 2 | No |
+| `collectionUpdate` | `cm.collection.update` | 2 | No |
+| `discountCodeBasicCreate` | `cm.discount.create` | 1 | No |
+| `metafieldsSet` | `cm.metafield.set` | 2 | No |
+| `fulfillmentOrderHold` | `cm.fulfillment_order.hold` | 2 | No |
+| `fulfillmentOrderReleaseHold` | `cm.fulfillment_order.release_hold` | 2 | No |
+
+### Tier-1 mutation inputs
+
+A supported input type can include fields that Archway refuses. The payload's `userErrors` identifies each refusal by input path.
+
+Replaying a governed write with its original key does not repeat the write or its events. Customer, collection, and fulfillment-order objects in the payload use the current shop-scoped node data.
+
+| Mutation | App scope | Supported inputs and restrictions |
+| --- | --- | --- |
+| `customerCreate`, `customerUpdate` | `write_customers` | Email, first and last name, phone, locale, note, tags, `taxExempt`, and `taxExemptions`. Create requires email and update requires `id`. Create rejects `id`. Both reject `metafields`, `emailMarketingConsent`, `smsMarketingConsent`, `whatsAppMarketingConsent`, and `multipassIdentifier`. An Archway agent key needs `customer_pii` to create a customer or supply an email on update. |
+| `collectionCreate`, `collectionUpdate` | `write_products` | Title, handle, HTML description, SEO, and image with an HTTPS `src` and optional `altText`. The sort orders are `MANUAL`, `BEST_SELLING`, `ALPHA_ASC`, `PRICE_ASC`, and `CREATED_DESC`. Create requires title and derives a missing handle from it. Update requires `id`. These mutations reject `image.id`, `templateSuffix`, `metafields`, and collection source fields. Update also rejects automatic redirects and returns `job: null`. |
+| `discountCodeBasicCreate` | `write_discounts` | Code, title, dates, usage limit, once per customer, simple combination flags, and minimum quantity or subtotal. Supports a percentage from 0.0001 to 1 with up to four decimal places, or a fixed amount in the shop currency. The discount can apply to all items, selected products, or selected collections. Omit `context` or use `context.all: ALL`. Unsupported inputs include discount tags, recurring cycles, purchase-type flags, quantity-based benefits, fixed amounts per item, product variants, removal selectors, and combination tags. |
+| `metafieldsSet` | `write_products` for products, variants, and collections; `write_orders` for orders; a batch needs the scope of every owner type in it | Sets one to 25 metafields across products, variants, collections, and orders in one transaction. A batch missing any owner's scope is refused with `ACCESS_DENIED` before anything is written. Supply an explicit namespace, key, value, and a type when a definition does not supply it; a definition's validations apply to every owner type. Compare-and-set via `compareDigest` is unsupported, including explicit null. Read through `metafield(namespace:, key:)` on the owning resource (an order's value also needs `read_customers`). An order's value is never stored in governance history: the request keeps the owner, namespace, key, type, value length, and a keyed digest, so an order metafield write that waits for approval fails when approved and must be sent again. Order metafield writes send no webhook. Erasing a customer redacts the metafields of their orders. |
+| `fulfillmentOrderHold` | Any of `write_assigned_fulfillment_orders`, `write_merchant_managed_fulfillment_orders`, or `write_third_party_fulfillment_orders` | Takes a stored fulfillment order ID, reason, optional notes, handle, and external ID. Omit line items or supply all remaining lines and quantities. Partial holds and `notifyMerchant: true` are refused. The payload returns `remainingFulfillmentOrder: null`. |
+| `fulfillmentOrderReleaseHold` | Same fulfillment-order scopes as hold | Takes a stored fulfillment order ID and optional `holdIds` or `externalId`. When several holds are active, supply a selector. Holds do not record an owning app. Read active holds through `order.fulfillmentOrders`. |
+
+### Governance approval and denial `userErrors`
+
+When governance pauses or denies a mutation, the HTTP status stays `200` and the mutation payload returns `userErrors` in Shopify's shape (`{ field, message, code }`):
+
+- `PENDING_APPROVAL`: The action requires human approval (for example, a refund of 50.00 or more, a price change above 10% by staff or an agent, or a call with `X-Archway-Approval: required`). The `message` includes the governance request ID, the `x-governance-request` header carries the same ID, and `extensions.governance` returns `[{ action, requestId, status, code, level, reason, approvals }]`. Approving the request at `POST /admin/v1/orgs/:orgId/approvals/:requestId/approve` executes the original write.
+- `GOVERNANCE_DENIED`: The action was denied by policy (level 0 `observe_only`), refused because the caller used a read-only shared admin token, or has no configured executor (for example `refundCreate` when Stripe is not configured).
+- `refundCreate` returns `OUTCOME_UNKNOWN` when Stripe could have issued the refund. Commerce keeps the reservation open. To recover the result, send the same request with its original `Idempotency-Key`.
+
+## Rate limiting and `extensions.cost`
+
+Every executed Admin GraphQL response includes Shopify's `extensions.cost` object:
+
+```json
+{
+  "extensions": {
+    "cost": {
+      "requestedQueryCost": 12,
+      "actualQueryCost": 4,
+      "throttleStatus": {
+        "maximumAvailable": 2000,
+        "currentlyAvailable": 1996,
+        "restoreRate": 100
+      }
+    }
+  }
+}
+```
+
+- Cost rules: scalar or enum `0`, object or interface `1`, connection `2 + pageSize * childCost` (default `50`, max `250`), mutation root field `10 + childCost`, minimum `1`.
+- Before execution, `requestedQueryCost` is checked against the single-query limit (`1000`, returns `MAX_COST_EXCEEDED`) and the caller's leaky bucket (`2000` max, `100` points/sec restore, returns `THROTTLED`).
+- After execution, `actualQueryCost` is computed from the returned data and unused points (`requestedQueryCost - actualQueryCost`) are refunded to the bucket.
+
+## Intentional departures from Shopify's full Admin GraphQL API
+
+1. **Governance error codes in schema**: `UserError` adds an optional `code: String` field. The variant bulk update, inventory set, discount, metafield, and fulfillment hold error enums add `PENDING_APPROVAL` and `GOVERNANCE_DENIED`. The fulfillment hold enums also add `INVALID`. Existing Shopify queries selecting `userErrors { field message }` work unchanged.
+2. **`productCreate` default variant**: `productCreate` runs `cm.product.create` only and does not create an implicit default variant unless variants are created separately.
+3. **UUID-backed GIDs**: Entities with Postgres `legacy_id` columns (`Product`, `ProductVariant`, `Collection`, `Order`, `Customer`, `InventoryItem`, `Fulfillment`, `FulfillmentOrder`, `MediaImage`) use numeric Shopify GIDs. Entities stored with UUID keys only (`Location`, `LineItem`, `OrderTransaction`, `Refund`, `FulfillmentOrderLineItem`) use `gid://shopify/<Type>/<uuid>` and emit a deterministic `legacyResourceId` where `UnsignedInt64!` is required.
+4. **Untouched orders and `FulfillmentOrder`**: Before the first fulfillment is created on an order, `order.fulfillmentOrders` exposes an open `FulfillmentOrder` with `gid://shopify/FulfillmentOrder/<orderLegacyId>`. Passing it to `fulfillmentCreate` resolves to that order and creates the persisted fulfillment order inside `cm.fulfillment.create`.
+5. **`orderUpdate` fields**: Supports `note` and `tags`, matching `cm.order.update`. Other `OrderInput` fields are not persisted yet.
+6. **`productVariantsBulkUpdate` per-variant governance**: Input validation runs across all variants first, then each variant executes through its own governed action (`cm.price.set` or `cm.variant.update`). If one variant pauses for approval (`PENDING_APPROVAL`), earlier variants in the same list stay committed and the paused variant is reported in `userErrors` and `extensions.governance`.
+7. **In-memory leaky bucket**: The cost throttle bucket is tracked per `(orgId, actorId)` in process memory, matching `src/orders/rate-limit.ts`'s local fallback behavior.
+8. **Access tokens and scopes**: the endpoint accepts an app's access token as well as an Archway key. A token's scopes decide each field with Shopify's `ACCESS_DENIED` error. The departures and the scope list are in [apps.md](apps.md).
+9. **`refundCreate` that would make a replacement gift card**: a refund that cannot go back to a gift card that paid for the order (the card is disabled or expired) puts the rest on a new card, whose code is shown once in the answer of `POST /admin/v1/orgs/{orgId}/orders/{id}/refunds`. Shopify's `RefundCreatePayload` (`order`, `refund`, `userErrors`) has no field for a code, and adding one would depart from the schema, so `refundCreate` refuses such a refund for every caller, before any money moves, with a `userErrors` entry (`CONFLICT` for a person, `ACCESS_DENIED` for an agent key without `customer_pii`) that names the admin route. The executor checks it again from the request's `surface` parameter. A refund Stripe or the cards can take on their own is made on GraphQL as before.

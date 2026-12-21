@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="{{ request.locale.iso_code }}">
+  <head>
+    <meta charset="utf-8">
+    <title>{{ page_title }} &ndash; {{ shop.name }}</title>
+    {{ content_for_header }}
+    {{ 'base.css' | asset_url | stylesheet_tag }}
+  </head>
+  <body>
+    <header>
+      <a href="{{ routes.root_url }}">{{ shop.name }}</a>
+      <a href="{{ routes.cart_url }}">{{ 'general.cart' | t }} ({{ cart.item_count }})</a>
+    </header>
+    <main id="MainContent">
+      {{ content_for_layout }}
+    </main>
+    <script src="{{ 'cart.js' | asset_url }}" defer></script>
+  </body>
+</html>

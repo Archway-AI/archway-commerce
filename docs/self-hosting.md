@@ -1,0 +1,77 @@
+# Self-host Archway Commerce
+
+Use Docker Engine with BuildKit and Docker Compose v2 to run the Commerce API and PostgreSQL on one host. The stack runs the engine and database. See [Run the admin app](../CONTRIBUTING.md#run-the-admin-app) for the separate merchant UI.
+
+## Run the demo
+
+Follow the [quickstart](../README.md#five-minute-quickstart) in a fresh checkout. It sets up `.env`, migrates and seeds the database, and checks the engine over HTTP.
+
+| Compose setting | Purpose |
+| --- | --- |
+| `POSTGRES_PASSWORD` | Database password. The quickstart uses hex so the value can go in the database URL without escaping. |
+| `ARCHWAY_ADMIN_TOKEN` | Shared bearer token for Admin REST reads. Keep it private. |
+| `ARCHWAY_ADMIN_TOKEN_ORG` | Shop UUID that scopes the shared token. The quickstart uses the seeded demo shop UUID. |
+| `COMMERCE_PORT` | Host port published on loopback. It defaults to `4318`. Set it in `.env` if that port is busy. |
+
+The [Dockerfile](../Dockerfile) uses `node:26-bookworm-slim` and installs the pnpm version pinned in `packageManager` in `package.json`. [Compose](../docker-compose.yml) uses `postgres:18`. The image tags track updates within those versions. Pin image digests in your deployment if you need repeatable builds.
+
+## Migrate and seed
+
+Run the quickstart's migration command with the new image before starting an upgraded engine. The runner records each core and module migration. The migration role needs permission to apply the SQL and needs `BYPASSRLS` or superuser privileges for migrations that touch rows protected by forced row-level security. The quickstart uses the PostgreSQL image's `postgres` superuser for the demo. See the [migration runner details](migrations.md#apply-migrations).
+
+Run the seed only on a demo database. Rerunning it can overwrite demo catalog edits. For an offline seed, pass `MOCKSHOP_SNAPSHOT` as an environment variable to the seed container and mount a saved snapshot file at that path. The [test guide](testing.md#template-databases) describes the same snapshot setting.
+
+## Query the Storefront API
+
+From the repository root, send a query with the public demo Storefront token.
+
+```sh
+. ./.env
+api_url="http://127.0.0.1:${COMMERCE_PORT:-4318}"
+curl -fsS "$api_url/api/2026-10/graphql.json" \
+  -H 'Content-Type: application/json' \
+  -H 'X-Shopify-Storefront-Access-Token: prototype-not-a-secret' \
+  --data '{"query":"{ shop { name } products(first: 1) { nodes { title } } }"}'
+```
+
+## Deployment settings
+
+PostgreSQL is reachable only on the Compose network. The engine listens on the host's loopback interface. To serve traffic beyond the host, put a TLS reverse proxy in front of the engine. Use a Compose override to pass deployment settings to the `app` service. The project's `.env` supplies Compose interpolation values. The base Compose file passes only the variables declared on each service.
+
+| Engine setting | Purpose |
+| --- | --- |
+| `ARCHWAY_ENV` | Deployment name, such as `local`, `preview`, or `production`. The engine uses it to choose deployment behavior and tag Stripe objects. A local Compose run defaults to `local`. |
+| `ARCHWAY_SECRETS_KEY` | Deployment key for encrypting per-shop secrets. Use a base64-encoded 32-byte key or a keyring for rotation. Share it across engine instances and jobs. |
+| `CRON_SECRET` | Shared bearer secret for scheduled job endpoints. Configure a scheduler to send it in the `Authorization` header. The Compose stack has no scheduler. |
+| `ARCHWAY_PUBLIC_URL` | Public origin for the engine. Use an address that shoppers can reach. |
+| `ARCHWAY_STOREFRONT_URL`, `STOREFRONT_ORIGIN` | Public storefront URL and allowed storefront origin. Set them for the storefront that calls the engine. |
+| `DATABASE_URL` | Connection for the engine's runtime database role. |
+| `DATABASE_URL_UNPOOLED` | Direct connection for the migration role. Pass it to the one-off migration command when the runtime uses a separate role or a pooler. |
+
+When the runtime role differs from the migration role, the migration role owns the schema. Grant the runtime role `USAGE` on schema `base`, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on its tables, and `USAGE` and `SELECT` on its sequences. A runtime login set up after migrations has no EXECUTE on `base.cm_preorg_console_binding` or `base.cm_preorg_domain_owner`, so calls to those two get SQLSTATE 42501. Run `db/activation/grant_app_role.sql` for it, or grant it `UPDATE` on `base.cm__gov_keys` before you run migrations. The other fourteen lookups stay open to it until `db/activation/revoke_public_lookups.sql` runs.
+
+For tenant row-level security, follow the [runbook](RUNBOOK.md#tenant-row-level-security-not-yet-active) as the migration role before the switch to `NOBYPASSRLS`.
+
+1. Run `db/activation/tenant_rls.sql` after the core and loyalty migrations.
+2. Run `db/activation/grant_app_role.sql` for every login the app and its jobs use, old and new, in any order. PUBLIC keeps EXECUTE on the other fourteen lookups during this step. `cm_preorg_console_binding` and `cm_preorg_domain_owner` already need a direct grant.
+3. After every grant succeeds, run `db/activation/revoke_public_lookups.sql` once, last. A login without a direct or inherited grant now gets SQLSTATE 42501 on credential lookups.
+
+To disable tenant row-level security and restore EXECUTE on fourteen lookups (all but `cm_preorg_console_binding` and `cm_preorg_domain_owner`) to PUBLIC, run `db/activation/rollback_tenant_rls.sql`.
+
+Live deployments require `ARCHWAY_SECRETS_KEY` and `CRON_SECRET` at startup. Keep both in your deployment secret store. See [shop provisioning and secret rotation](multi-shop.md) for the other settings.
+
+## Stop the stack
+
+```sh
+docker compose down
+```
+
+The `postgres-data` volume retains the database across stops and container replacements. For a demo you intend to delete, `docker compose down --volumes` also deletes that database.
+
+## Storefront catalog cache
+
+After applying migrations through 0806, set `ARCHWAY_STOREFRONT_CACHE=1` and restart the server to cache repeated public catalog queries. By default, each query tracks changes to its catalog, inventory, content and shop pricing dependencies. Set `ARCHWAY_STOREFRONT_CACHE_DOMAINS=0` and restart to restore shop-wide invalidation. Remove `ARCHWAY_STOREFRONT_CACHE` and restart to bypass the cache. Each worker holds up to 512 serialized answers for 30 seconds with a 16 MiB string budget. Allow room for map entries and request processing too. POST responses stay private.
+
+Every hit still makes one PostgreSQL call. It authenticates the token, checks the host and reads the shop revision, catalog version and next publication in one snapshot. A commit or scheduled publication invalidates old keys across workers. Use the primary for all reads and writes. Restart the workers after restoring a database or loading data with triggers disabled.
+
+The cache accepts an explicit subset of product, collection, page, menu and shop fields. Private tokens, cookies, buyer context, search, cart, customer data, aliases, unknown fields and incomplete results bypass it. Shops with unlisted products or hidden combined listing children bypass it as well. Every catalog write still updates the version even when the switch is off. Writers need SELECT, INSERT, UPDATE and DELETE on `base.cm__catalog_versions`. The migration copies those grants for roles with direct UPDATE grants on products. Include the version table when granting narrower inventory or content writer roles.

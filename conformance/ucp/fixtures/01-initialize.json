@@ -1,0 +1,7 @@
+{ "name": "initialize and list tools", "source": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json; shopify.dev/docs/agents/catalog/storefront-catalog (tools/list)",
+  "steps": [
+    { "rpc": { "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } },
+      "expect": { "result": { "protocolVersion": "2025-06-18", "capabilities": { "tools": "<object>" }, "serverInfo": { "name": "<string>" } } } },
+    { "rpc": { "method": "tools/list", "params": { "arguments": { "meta": { "ucp-agent": { "profile": "https://agent.example/profile.json" } } } } },
+      "expect": { "result": { "tools": "<array>" } }, "toolNames": ["ask_business", "cancel_cart", "cancel_checkout", "complete_checkout", "create_cart", "create_checkout", "get_cart", "get_checkout", "get_order", "get_product", "lookup_catalog", "lookup_locations", "search_catalog", "search_locations", "update_cart", "update_checkout"] }
+  ] }

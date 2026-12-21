@@ -1,0 +1,113 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic Stripe keys in guard and redaction tests"
+targetRules = ["stripe-access-token"]
+paths = [
+  '''^scripts/verify/cli\.test\.ts$''',
+  '''^scripts/verify/round2-p2\.test\.ts$''',
+  '''^scripts/verify/round2-p3\.test\.ts$''',
+  '''^scripts/verify/safety\.test\.ts$''',
+  '''^scripts/verify/verdict\.test\.ts$''',
+  '''^src/checkout/environment\.test\.ts$''',
+]
+condition = "AND"
+regexTarget = "match"
+regexes = [
+  '''^(sk|rk)_live_FAKE0000000000000000(["`]|\\n)$''',
+  '''^sk_test_51Abcdefghijklmnop"$''',
+  '''^sk_live_SECRETVALUE"$''',
+]
+
+[[allowlists]]
+description = "Synthetic test literals matched by generic-api-key"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^apps/admin/tests/unit/held-request\.test\.ts$''',
+  '''^scripts/lib/migrate\.test\.ts$''',
+  '''^src/checkout/agent-capability\.test\.ts$''',
+  '''^src/checkout/p2b3\.test\.ts$''',
+  '''^src/checkout/pixels-host\.test\.ts$''',
+  '''^src/checkout/pixels-sandbox\.test\.ts$''',
+  '''^src/fulfillment/adapters/shipstation\.test\.ts$''',
+  '''^src/fulfillment/packing-slip-hardening\.test\.ts$''',
+  '''^src/ops/hardening\.test\.ts$''',
+  '''^src/ops/hygiene\.test\.ts$''',
+  '''^src/payments/p3b-adyen\.test\.ts$''',
+  '''^src/serverevents/serverevents\.test\.ts$''',
+  '''^src/shop/settings-reads\.test\.ts$''',
+]
+condition = "AND"
+regexTarget = "match"
+regexes = [
+  '''^key: "ui-refund-o1-abc"$''',
+  '''^0026_key_scopes\.sql", "0027_gov_key_principal\.sql"$''',
+  '''^SECRET = "pi_3Qx_secret_TOPSECRET"$''',
+  '''^clientSecret: "pi_123_secret_456"$''',
+  '''^secret_note: "sk-live-hunter2"$''',
+  '''^clientKey: "pk_test_123456789"$''',
+  '''^(clientKey|adyen\.clientKey"): "test_ABCDEF1234567890"$''',
+  '''^AD_API = "AQEadyenapizq8"$''',
+  '''^SECRET = "ss_secret_PRIVATE_3c4d"$''',
+  '''^ssapi\.shipstation\.com:8443/shipments"$''',
+  '''^BLOB_READ_WRITE_TOKEN: "vercel_blob_rw_AbC123_secretsecret"$''',
+  '''^cs_test_a1B2c3D4e5_secret_fidnd2h3J4k5", "cs_live_a1B2c3D4e5_secret_fidnd2h3J4k5"$''',
+  '''^pi_3Abc_secret_Xyz9", "seti_1Abc_secret_Xyz9"$''',
+  '''^cart\.key, "pi_123_secret_ABCDEF"$''',
+  '''^client_secret=pi_123_secret_ABCDEF`$''',
+  '''^publishableKey: "pk_test_abcdefgh1234"$''',
+  '''^OFFICIAL_KEY = "44782DEF547AAA06C910C43932B1EB0C71FC68D9D0C057550C48EC2ACF6BA056"$''',
+  '''^secret = "cron-secret-for-the-route-test-0123456789"$''',
+]
+
+[[allowlists]]
+description = "Synthetic Shopify cart and order IDs"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^conformance/customer-account/fixtures/15-getCustomerOrders--vercel-shop\.json$''',
+  '''^conformance/customer-account/fixtures/16-CustomerOrders--skeleton\.json$''',
+  '''^conformance/customer-account/fixtures/17-getCustomerOrder--vercel-shop\.json$''',
+  '''^conformance/customer-account/fixtures/18-Order--skeleton\.json$''',
+  '''^conformance/fixtures/Cart--2ae19a5263\.json$''',
+  '''^conformance/fixtures/CartCreate--3dc36b2026\.json$''',
+  '''^conformance/fixtures/CartCreate--8b42c9b010\.json$''',
+  '''^conformance/fixtures/CartGiftCardCodesAdd--ef27580117\.json$''',
+  '''^conformance/fixtures/CartGiftCardCodesRemove--cb66ed5cba\.json$''',
+  '''^conformance/fixtures/CartGiftCardCodesUpdate--0ba493d352\.json$''',
+  '''^conformance/fixtures/CartGiftCardCodesUpdate--2fc4725078\.json$''',
+]
+condition = "AND"
+regexTarget = "line"
+regexes = ['''^\s*"(id|cartId)": "gid://shopify/(Cart|Order)/[^"?]+\?key=[0-9a-f]{32}",?\s*$''']
+
+[[allowlists]]
+description = "Synthetic Shopify cart and order IDs in conformance fixture builders"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^conformance/cart/build-gift-card-fixtures\.py$''',
+  '''^conformance/customer-account/build-fixtures\.py$''',
+]
+condition = "AND"
+regexTarget = "line"
+regexes = ['''gid://shopify/(Cart|Order)/[^"?]+\?key=[0-9a-f]{32}''']
+
+[[allowlists]]
+description = "GA4 adapter property wiring from shop settings (no literal secret)"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^src/serverevents/adapters\.ts$''',
+]
+condition = "AND"
+regexTarget = "line"
+regexes = ['''apiSecret: s\.ga4ApiSecret''']
+
+[[allowlists]]
+description = "Example cron header in the verification guide"
+targetRules = ["curl-auth-header"]
+paths = [
+  '''^\.agents/skills/verify-commerce/features/webhooks-and-invariants\.md$''',
+]
+condition = "AND"
+regexTarget = "match"
+regexes = ['''Bearer verify-cron-secret"$''']

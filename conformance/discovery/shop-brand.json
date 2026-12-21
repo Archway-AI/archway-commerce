@@ -1,0 +1,27 @@
+{
+  "op": "getBrand",
+  "source": "Hand-written from Shopify's Storefront API documentation (shopify.dev/docs/api/storefront), checked against setup.sql. brand is always an object; colours are empty lists and unset images are null.",
+  "query": "query getBrand { shop { brand { slogan shortDescription logo { image { url } } squareLogo { id } coverImage { id } colors { primary { background foreground } secondary { background foreground } } } } }",
+  "variables": {},
+  "response": {
+    "data": {
+      "shop": {
+        "brand": {
+          "slogan": "Made to last",
+          "shortDescription": "Clothes for every day",
+          "logo": {
+            "image": {
+              "url": "https://cdn.example.com/logo.png"
+            }
+          },
+          "squareLogo": null,
+          "coverImage": null,
+          "colors": {
+            "primary": [],
+            "secondary": []
+          }
+        }
+      }
+    }
+  }
+}

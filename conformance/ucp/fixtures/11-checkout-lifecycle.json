@@ -1,0 +1,68 @@
+{
+  "name": "checkout lifecycle from cart_id: create, get, update buyer and fulfillment to ready_for_complete",
+  "source": "https://ucp.dev/2026-08-25/specification/shopping/checkout/mcp/",
+  "steps": [
+    {
+      "tool": "create_cart",
+      "arguments": { "cart": { "line_items": [{ "item": { "id": "{{variant}}" }, "quantity": 1 }] } },
+      "save": { "cart": "id" },
+      "expect": { "id": "<string>", "continue_url": "<url>" }
+    },
+    {
+      "tool": "create_checkout",
+      "arguments": { "checkout": { "cart_id": "{{cart}}", "line_items": [] } },
+      "save": { "checkout": "id", "line0": "line_items.0.id" },
+      "expect": {
+        "ucp": { "version": "2026-08-25", "status": "success", "capabilities": { "dev.ucp.shopping.checkout": [{ "version": "2026-08-25" }] }, "payment_handlers": "<object>" },
+        "id": "<string>",
+        "status": "incomplete",
+        "currency": "<string>",
+        "line_items": [{ "id": "<string>", "item": { "id": "{{variant}}", "title": "<string>", "price": "<int>" }, "quantity": 1, "totals": "<array>" }],
+        "totals": "<array>",
+        "links": [{ "type": "<string>", "url": "<url>" }],
+        "continue_url": "<url>"
+      },
+      "absentEverywhere": ["onHand", "on_hand", "quantity_available", "inventory_quantity"]
+    },
+    {
+      "tool": "get_checkout",
+      "arguments": { "id": "{{checkout}}" },
+      "expect": { "id": "{{checkout}}", "status": "incomplete", "continue_url": "<url>" }
+    },
+    {
+      "tool": "update_checkout",
+      "arguments": {
+        "id": "{{checkout}}",
+        "checkout": {
+          "line_items": [{ "id": "{{line0}}", "item": { "id": "{{variant}}" }, "quantity": 2 }],
+          "buyer": { "email": "buyer@example.com", "first_name": "Ada", "last_name": "Lovelace" },
+          "fulfillment": {
+            "methods": [{
+              "type": "shipping",
+              "destinations": [{
+                "id": "dest_1",
+                "type": "shipping_address",
+                "first_name": "Ada",
+                "last_name": "Lovelace",
+                "street_address": "1 Main St",
+                "address_locality": "Toronto",
+                "address_region": "ON",
+                "postal_code": "M5V 1A1",
+                "address_country": "CA"
+              }],
+              "selected_destination_id": "dest_1"
+            }]
+          }
+        }
+      },
+      "expect": {
+        "id": "{{checkout}}",
+        "status": "ready_for_complete",
+        "buyer": { "email": "buyer@example.com", "first_name": "Ada", "last_name": "Lovelace" },
+        "line_items": [{ "id": "{{line0}}", "quantity": 2 }],
+        "fulfillment": { "methods": [{ "type": "shipping", "selected_destination_id": "dest_1", "groups": [{ "selected_option_id": "<string>", "options": "<array>" }] }] },
+        "continue_url": "<url>"
+      }
+    }
+  ]
+}

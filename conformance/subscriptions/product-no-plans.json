@@ -1,0 +1,26 @@
+{
+  "op": "getNoPlans",
+  "source": "Hand-written: a product that is in no selling plan group has an empty connection for both fields, as Shopify answers.",
+  "query": "query($handle: String!) { product(handle: $handle) { sellingPlanGroups(first: 5) { nodes { name } } variants(first: 1) { nodes { sellingPlanAllocations(first: 5) { nodes { sellingPlan { name } } } } } } }",
+  "variables": {
+    "handle": "hoodie"
+  },
+  "response": {
+    "data": {
+      "product": {
+        "sellingPlanGroups": {
+          "nodes": []
+        },
+        "variants": {
+          "nodes": [
+            {
+              "sellingPlanAllocations": {
+                "nodes": []
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

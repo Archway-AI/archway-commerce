@@ -1,0 +1,7 @@
+{ "name": "cancel_cart", "source": "https://shopify.dev/docs/agents/carts-and-checkout/cart-mcp (cancel_cart requires meta idempotency-key; answer carries info cart_canceled); UCP cart: not found afterwards",
+  "steps": [
+    { "tool": "create_cart", "arguments": { "cart": { "line_items": [ { "item": { "id": "{{variant}}" }, "quantity": 1 } ] } }, "save": { "cart": "id" }, "expect": { "id": "<string>" } },
+    { "tool": "cancel_cart", "arguments": { "id": "{{cart}}" }, "noIdempotencyKey": true, "expectRpcError": { "code": -32602 } },
+    { "tool": "cancel_cart", "arguments": { "id": "{{cart}}" }, "expect": { "messages": [ { "type": "info", "code": "cart_canceled", "content": "Cart canceled" } ] } },
+    { "tool": "get_cart", "arguments": { "id": "{{cart}}" }, "expect": { "ucp": { "status": "error" }, "messages": [ { "type": "error", "code": "not_found" } ] } }
+  ] }

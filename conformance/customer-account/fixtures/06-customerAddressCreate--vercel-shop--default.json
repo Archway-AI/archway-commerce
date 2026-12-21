@@ -1,0 +1,32 @@
+{
+  "source": "vercel/shop lib/shopify/operations/customer/server.ts CUSTOMER_ADDRESS_CREATE_MUTATION",
+  "note": null,
+  "kind": "graphql",
+  "query": "mutation customerAddressCreate($address: CustomerAddressInput!, $defaultAddress: Boolean) {\n  customerAddressCreate(address: $address, defaultAddress: $defaultAddress) {\n    customerAddress {\n      id\n    }\n    userErrors {\n      code\n      field\n      message\n    }\n  }\n}",
+  "variables": {
+    "address": {
+      "address1": "1 Main St",
+      "city": "Toronto",
+      "zoneCode": "ON",
+      "countryCode": "CA",
+      "zip": "M5V 1A1",
+      "firstName": "Ada",
+      "lastName": "Lovelace",
+      "phoneNumber": "+14165550100"
+    },
+    "defaultAddress": true
+  },
+  "response": {
+    "data": {
+      "customerAddressCreate": {
+        "customerAddress": {
+          "id": "gid://shopify/CustomerAddress/1?model_name=CustomerAddress"
+        },
+        "userErrors": []
+      }
+    }
+  },
+  "capture": {
+    "home": "data.customerAddressCreate.customerAddress.id"
+  }
+}

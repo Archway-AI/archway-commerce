@@ -1,0 +1,27 @@
+{
+  "$schema": "store-profile/v1",
+  "version": 1,
+  "profileId": "example-synthetic-supply",
+  "description": "A made-up shop that shows every section of store-profile.json version 1. Apply with: node scripts/store-profile.ts apply docs/store-profile.example.json",
+  "shop": { "name": "Synthetic Supply Co", "contactEmail": "hello@synthetic-supply.example", "ianaTimezone": "America/Toronto", "unitSystem": "METRIC_SYSTEM", "weightUnit": "GRAMS" },
+  "brand": { "slogan": "Made in small batches", "shortDescription": "Everyday goods, made slowly." },
+  "checkoutTheme": {
+    "accentColor": "#7C3AED",
+    "backgroundColor": "#FFFDF8",
+    "headerBackgroundColor": "#111827",
+    "headerTextColor": "#FFFFFF",
+    "borderRadiusPx": 6,
+    "fontFamily": "serif",
+    "emailFooterNote": "Questions? Reply to this email and we will help."
+  },
+  "policies": [{ "type": "REFUND_POLICY", "body": "Return any unused item within 30 days for a full refund." }],
+  "notifications": {
+    "order_confirmation": { "subject": "Thanks for order {{ name }}", "heading": "Thank you!", "introText": "Hi {{ customer.first_name }}, order {{ name }} from {{ shop.name }} is confirmed." },
+    "shipping_confirmation": { "ctaLabel": "Follow your parcel" }
+  },
+  "shippingRates": {
+    "zones": [{ "name": "Domestic", "countries": ["CA"], "rates": [{ "name": "Standard", "kind": "flat", "amountMinor": "700" }, { "name": "Free over 100", "kind": "flat", "amountMinor": "700", "freeOverMinor": "10000" }] }]
+  },
+  "exchangeRates": [{ "quoteCurrency": "USD", "rate": "0.73" }],
+  "markets": [{ "handle": "us", "name": "United States", "regions": ["US"], "baseCurrency": "USD" }]
+}

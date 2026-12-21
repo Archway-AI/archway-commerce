@@ -1,0 +1,711 @@
+import { createHash, randomBytes, randomUUIDv7 } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { isPhone } from "../checkout/consent.ts";
+import type { Ctx } from "../context.ts";
+import { verifiedCustomerSession } from "../customer/store.ts";
+import { type Tx, withTx } from "../db/client.ts";
+import { carts, checkouts } from "../db/schema.ts";
+import type { Attribute, CartMetafield, DeliveryAddress } from "../db/schema.ts";
+import { applyDiscountFunctions, recordFunctionRuns } from "../functions/apply.ts";
+import { inboundGid } from "../format.ts";
+import { applyGiftCards, giftCardRemovedMessage } from "../giftcards/cart.ts";
+import type { GiftCardChange } from "../giftcards/cart.ts";
+import { loadPricingInputs } from "../pricing/load.ts";
+import type { PricingInputs } from "../pricing/load.ts";
+import { adjustedUnit, loadPlans, noPlans, planContext, planIdsOf } from "../subscriptions/plans.ts";
+import type { PlanContext, PlanInfo } from "../subscriptions/plans.ts";
+import { presentDiscount, presentInputs, presentLine, presentPlan } from "../markets/apply.ts";
+import { applyCartMarket, rateMemo, shopMarkets, unpackMarkets } from "../markets/store.ts";
+import type { RateMemo } from "../markets/store.ts";
+import { mergeCartMetafields, parseCartMetafields, type CartMetafieldInput } from "./metafields.ts";
+import { priceCart } from "./pricing.ts";
+import type { DiscountRejectionReason, PriceContext, PriceLine } from "./pricing.ts";
+import { lockFailure, lockHolders } from "../customer/holders.ts";
+import { loadCart, loadDiscounts, loadCartItems, saveCart } from "./store.ts";
+import type { CartRow, Line, PricingVariant, Variant } from "./store.ts";
+
+type Buyer = {
+  email?: string | null;
+  countryCode?: string | null;
+  phone?: string | null;
+  customerAccessToken?: string | null;
+  companyLocationId?: string | null;
+  deliveryAddressPreferences?: object[] | null;
+  preferences?: object | null;
+};
+
+type LineInput = {
+  merchandiseId?: string | null;
+  quantity?: number | null;
+  attributes?: Attribute[] | null;
+  sellingPlanId?: string | null;
+};
+type AddLine = LineInput & { merchandiseId: string; parent?: object | null };
+type UpdateLine = LineInput & { id?: string | null; viewKey?: string | null };
+
+export type CreateInput = {
+  lines?: AddLine[] | null;
+  buyerIdentity?: Buyer | null;
+  note?: string | null;
+  attributes?: Attribute[] | null;
+  discountCodes?: string[] | null;
+  giftCardCodes?: string[] | null;
+  delivery?: object | null;
+  metafields?: CartMetafieldInput[] | null;
+  sourceName?: string | null;
+};
+
+export type CartChange =
+  | { kind: "create"; input: CreateInput }
+  | { kind: "add"; lines: AddLine[] }
+  | { kind: "update"; lines: UpdateLine[] }
+  | { kind: "remove"; lineIds: string[]; viewKeys?: string[] | null }
+  | { kind: "discount"; discountCodes: string[] }
+  | { kind: "editDiscount"; code: string; remove: boolean }
+  | { kind: "buyer"; buyerIdentity: Buyer }
+  | { kind: "note"; note: string }
+  | { kind: "attributes"; attributes: Attribute[] }
+  | { kind: "giftCards"; change: GiftCardChange };
+
+type CartCredentials = { token: string; key: string };
+type UserError = { code: string; message: string; field: string[] };
+type Warning = { code: string; message: string; target: string };
+type BuyerTokenIntent = { kind: "keep" } | { kind: "clear" } | { kind: "bind"; token: string };
+
+function parseBuyerToken(token: string | null | undefined): BuyerTokenIntent {
+  if (token === undefined) return { kind: "keep" };
+  if (token === null || token === "") return { kind: "clear" };
+  return { kind: "bind", token };
+}
+
+const MAX_QUANTITY = 2_147_483_647;
+const MAX_INPUT = 250;
+
+export const parseCartId = (gid: string): CartCredentials | null => {
+  const match = /^gid:\/\/shopify\/Cart\/([\w-]+)\?key=([\w-]+)$/.exec(inboundGid(gid));
+  return match ? { token: match[1], key: match[2] } : null;
+};
+const hashKey = (key: string) => createHash("sha256").update(key).digest("hex");
+export const cartGid = ({ token, key }: CartCredentials) => `gid://shopify/Cart/${token}?key=${key}`;
+export const lineGid = (token: string, id: string) => `gid://shopify/CartLine/${id}?cart=${token}`;
+
+export function lineUuid(gid: string | null | undefined, token: string) {
+  const match = /^gid:\/\/shopify\/CartLine\/([\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12})\?cart=([\w-]+)$/.exec(inboundGid(gid ?? ""));
+  return match?.[2] === token ? match[1].toLowerCase() : undefined;
+}
+
+export function variantLegacyId(gid: string | null | undefined) {
+  const match = /^gid:\/\/shopify\/ProductVariant\/([1-9]\d{0,18})$/.exec(inboundGid(gid ?? ""));
+  return match && BigInt(match[1]) <= 9_223_372_036_854_775_807n ? match[1] : null;
+}
+
+function userError(field: string[], message: string, code = "INVALID"): UserError {
+  return { field, message, code };
+}
+
+function normalizeAttributes(attributes: readonly Attribute[]) {
+  return [...new Map(attributes.map(attribute => [attribute.key, attribute])).values()];
+}
+
+function sameAttributes(a: readonly Attribute[], b: readonly Attribute[]) {
+  const values = new Map(b.map(({ key, value }) => [key, value]));
+  return a.length === values.size && a.every(({ key, value }) => values.get(key) === value);
+}
+
+function normalizeDiscounts(codes: readonly string[]) {
+  const unique = new Map<string, string>();
+  for (const typed of codes) {
+    const code = typed.trim();
+    if (!code) continue;
+    const key = code.toLowerCase();
+    if (!unique.has(key)) unique.set(key, code);
+  }
+  return [...unique.values()];
+}
+
+let countryCodes: Map<string, string> | undefined;
+/** "Canada" or "CA" to "CA". Shopify's MailingAddressInput takes the country by name; the code is accepted too. */
+function toCountryCode(value: string): string | null {
+  const trimmed = value.trim();
+  if (/^[A-Za-z]{2}$/.test(trimmed)) return trimmed.toUpperCase();
+  if (!countryCodes) {
+    const names = new Intl.DisplayNames(["en"], { type: "region" });
+    countryCodes = new Map();
+    for (let a = 65; a <= 90; a++) {
+      for (let b = 65; b <= 90; b++) {
+        const code = String.fromCharCode(a, b);
+        const name = names.of(code);
+        if (name && name !== code) countryCodes.set(name.toLowerCase(), code);
+      }
+    }
+  }
+  return countryCodes.get(trimmed.toLowerCase()) ?? null;
+}
+
+/** A delivery address from either place the Storefront API takes one: buyerIdentity.deliveryAddressPreferences or cart.delivery.addresses (both MailingAddressInput). */
+function readAddress(input: unknown, field: string[]): DeliveryAddress | UserError {
+  const raw = (input ?? {}) as Record<string, unknown>;
+  const countryCode = typeof raw.country === "string" ? toCountryCode(raw.country) : null;
+  if (!countryCode) return userError(field, "The delivery address needs a country.", "ADDRESS_FIELD_IS_REQUIRED");
+  const text = (value: unknown) => (typeof value === "string" && value ? value.slice(0, 255) : null);
+  const province = text(raw.province);
+  // The checkout page's phone rule (consent.ts isPhone), as at every other door.
+  const phone = typeof raw.phone === "string" ? raw.phone.trim() : "";
+  if (phone && !isPhone(phone)) return userError([...field, "phone"], "The phone number is not a phone number (at least 7 digits).");
+  return {
+    countryCode,
+    // A region code ("ON"); a province given by name cannot be matched to a shipping region, so only the country prices it.
+    provinceCode: province && province.length <= 3 ? province.toUpperCase() : province,
+    address1: text(raw.address1), address2: text(raw.address2), city: text(raw.city), zip: text(raw.zip),
+    firstName: text(raw.firstName), lastName: text(raw.lastName), company: text(raw.company), phone: phone || null,
+  };
+}
+
+function setAddresses(cart: CartRow, entries: unknown[], pick: (entry: unknown) => unknown, field: string[]): UserError | undefined {
+  if (entries.length > 1) return userError(field, "Only one delivery address is supported.", "TOO_MANY_DELIVERY_ADDRESSES");
+  if (!entries.length) {
+    cart.deliveryAddress = null;
+    return;
+  }
+  const address = readAddress(pick(entries[0]), [...field, "0"]);
+  if ("message" in address) return address;
+  cart.deliveryAddress = address;
+}
+
+function applyBuyer(cart: CartRow, input: Buyer, field: string[]): UserError | undefined {
+  for (const name of ["companyLocationId", "preferences"] as const) {
+    const value = input[name];
+    if (value != null && (!Array.isArray(value) || value.length)) {
+      return userError([...field, name], "This buyer identity field is unavailable for guest carts.");
+    }
+  }
+  if (input.deliveryAddressPreferences != null) {
+    if (!Array.isArray(input.deliveryAddressPreferences)) return userError([...field, "deliveryAddressPreferences"], "Invalid delivery address preferences.");
+    const error = setAddresses(cart, input.deliveryAddressPreferences, (entry) => (entry as { deliveryAddress?: unknown }).deliveryAddress, [...field, "deliveryAddressPreferences"]);
+    if (error) return error;
+  }
+  // Emails are stored lowercase: the table refuses anything else.
+  if (input.email !== undefined) {
+    const nextEmail = input.email?.trim().toLowerCase() || null;
+    if (nextEmail !== cart.buyerEmail) {
+      cart.buyerEmail = nextEmail;
+      cart.verifiedCustomerId = null;
+      cart.verifiedSessionId = null;
+    }
+  }
+  if (input.phone !== undefined) {
+    const phone = input.phone?.trim() || null;
+    if (phone && !isPhone(phone)) return userError([...field, "phone"], "The phone number is not a phone number (at least 7 digits).");
+    cart.buyerPhone = phone;
+  }
+  if (input.countryCode !== undefined) cart.buyerCountry = input.countryCode;
+}
+
+function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[], change: CartChange, plans: PlanContext, shopCurrency: string): UserError | undefined {
+  switch (change.kind) {
+    case "create": {
+      const { input } = change;
+      if (input.sourceName != null) return userError(["input", "sourceName"], "This cart field is unavailable for guest carts.");
+      const fields = parseCartMetafields(input.metafields ?? []);
+      if (!fields) return userError(["input", "metafields"], "Use up to 25 distinct, valid cart metafields within the size limits.", "INVALID_METAFIELDS");
+      cart.cartMetafields = fields;
+      for (const name of ["attributes", "discountCodes", "giftCardCodes"] as const) {
+        if ((input[name]?.length ?? 0) > MAX_INPUT) {
+          return userError(["input", name], "Too many values.", "MAXIMUM_EXCEEDED");
+        }
+      }
+      const buyerError = input.buyerIdentity && applyBuyer(cart, input.buyerIdentity, ["input", "buyerIdentity"]);
+      if (buyerError) return buyerError;
+      const addresses = (input.delivery as { addresses?: unknown[] } | null | undefined)?.addresses;
+      if (addresses) {
+        const error = setAddresses(cart, addresses, (entry) => ((entry as { address?: { deliveryAddress?: unknown } }).address ?? {}).deliveryAddress, ["input", "delivery", "addresses"]);
+        if (error) return error;
+      }
+      cart.note = input.note ?? null;
+      cart.attributes = normalizeAttributes(input.attributes ?? []);
+      cart.discountCodes = normalizeDiscounts(input.discountCodes ?? []);
+      return changeLines(cart, lines, variants, { kind: "add", lines: input.lines ?? [] }, ["input", "lines"], plans, shopCurrency);
+    }
+    case "add":
+    case "update":
+      return changeLines(cart, lines, variants, change, ["lines"], plans, shopCurrency);
+    case "remove": {
+      if (change.viewKeys?.length) return userError(["viewKeys"], "Cart line view keys are unavailable.");
+      if (change.lineIds.length > MAX_INPUT) return userError(["lineIds"], "Too many line IDs.", "MAXIMUM_EXCEEDED");
+      for (const [index, gid] of change.lineIds.entries()) {
+        const id = lineUuid(gid, cart.token);
+        if (!id) return userError(["lineIds", String(index)], "Invalid cart line ID.", "INVALID_MERCHANDISE_LINE");
+        lines.delete(id);
+      }
+      break;
+    }
+    case "discount":
+    case "editDiscount": {
+      const codes = change.kind === "discount" ? change.discountCodes
+        : change.remove ? cart.discountCodes.filter(code => code.toLowerCase() !== change.code.toLowerCase())
+        : normalizeDiscounts([...cart.discountCodes, change.code]);
+      if (codes.length > MAX_INPUT) return userError(["discountCodes"], "Too many codes.", "MAXIMUM_EXCEEDED");
+      cart.discountCodes = change.kind === "discount" ? normalizeDiscounts(codes) : codes;
+      break;
+    }
+    case "buyer":
+      return applyBuyer(cart, change.buyerIdentity, ["buyerIdentity"]);
+    case "note":
+      cart.note = change.note;
+      break;
+    case "giftCards":
+      // Decided in writeCart, which can read the cards.
+      break;
+    case "attributes":
+      if (change.attributes.length > MAX_INPUT) return userError(["attributes"], "Too many attributes.", "MAXIMUM_EXCEEDED");
+      cart.attributes = normalizeAttributes(change.attributes);
+      break;
+  }
+}
+
+function changeLines(
+  cart: CartRow,
+  lines: Map<string, Line>,
+  variants: Variant[],
+  change: Extract<CartChange, { kind: "add" | "update" }>,
+  field: string[],
+  plans: PlanContext,
+  shopCurrency: string,
+): UserError | undefined {
+  if (change.lines.length > MAX_INPUT) return userError(field, "Too many cart lines.", "MAXIMUM_EXCEEDED");
+
+  const variantsByLegacyId = new Map(variants.map(variant => [variant.legacyId, variant]));
+  let position = Math.max(0, ...[...lines.values()].map(line => line.position));
+  for (const [index, input] of change.lines.entries()) {
+    const path = [...field, String(index)];
+    if ("parent" in input && input.parent != null) {
+      return userError([...path, "parent"], "Nested cart lines are unavailable.", "PARENT_LINE_INVALID_REFERENCE");
+    }
+    if ((input.attributes?.length ?? 0) > MAX_INPUT) {
+      return userError([...path, "attributes"], "Too many attributes.", "MAXIMUM_EXCEEDED");
+    }
+
+    let current: Line | undefined;
+    if (change.kind === "update") {
+      const update = change.lines[index];
+      if (update.viewKey != null) return userError([...path, "viewKey"], "Cart line view keys are unavailable.");
+      const id = lineUuid(update.id, cart.token);
+      current = id ? lines.get(id) : undefined;
+      if (!current) return userError([...path, "id"], "Invalid cart line ID.", "INVALID_MERCHANDISE_LINE");
+      if (input.quantity === 0) {
+        lines.delete(current.id);
+        continue;
+      }
+    }
+
+    const quantity = input.quantity ?? current?.quantity ?? 1;
+    if (quantity <= 0) return userError([...path, "quantity"], "Quantity must be positive.", "MINIMUM_NOT_MET");
+
+    let variantId = current?.variantId;
+    if (input.merchandiseId != null) {
+      const legacyId = variantLegacyId(input.merchandiseId);
+      const variant = legacyId ? variantsByLegacyId.get(legacyId) : undefined;
+      // Shopify answers INVALID for a variant it cannot find or does not sell (the storefront cannot tell those apart).
+      if (!variant || variant.status !== "active") {
+        return userError([...path, "merchandiseId"], `The merchandise with id ${input.merchandiseId} does not exist.`);
+      }
+      if (variant.currency !== shopCurrency) {
+        return userError([...path, "merchandiseId"], "This merchandise is unavailable for this cart.", "MERCHANDISE_NOT_APPLICABLE");
+      }
+      variantId = variant.id;
+    }
+    if (!variantId) return userError([...path, "merchandiseId"], "A merchandise ID is required.");
+
+    // A plan named in the input replaces the line's own (null takes it off); a line that names none keeps what it had. Either way the plan
+    // must be offered on the line's variant now, which is also what happens when an update moves the line to another variant.
+    let sellingPlanId = current?.sellingPlanId ?? null;
+    if (input.sellingPlanId !== undefined) {
+      const named = input.sellingPlanId === null ? null : plans.byGid.get(inboundGid(input.sellingPlanId));
+      if (named === undefined) return userError([...path, "sellingPlanId"], "The selling plan could not be found.", "SELLING_PLAN_NOT_APPLICABLE");
+      sellingPlanId = named?.plan.id ?? null;
+    }
+    if (sellingPlanId) {
+      const info = plans.byId.get(sellingPlanId);
+      if (!info || !plans.offered.has(`${info.group.id}:${variantId}`)) {
+        return userError([...path, "sellingPlanId"], "Cannot apply selling plan to variant", "SELLING_PLAN_NOT_APPLICABLE");
+      }
+    }
+
+    const attributes = input.attributes == null ? current?.attributes ?? [] : normalizeAttributes(input.attributes);
+    if (change.kind === "add") {
+      const matchingLine = [...lines.values()].find(line => line.variantId === variantId && sameAttributes(line.attributes, attributes) && (line.sellingPlanId ?? null) === sellingPlanId);
+      if (matchingLine) {
+        lines.set(matchingLine.id, { ...matchingLine, quantity: matchingLine.quantity + quantity });
+        continue;
+      }
+    }
+
+    const id = current?.id ?? randomUUIDv7();
+    lines.set(id, { id, variantId, quantity, attributes, position: current?.position ?? ++position, sellingPlanId });
+  }
+}
+
+/**
+ * Holds each tracked, deny-when-sold-out line to the stock. Shopify keeps a line the shop cannot sell at quantity 0 in the answer to the
+ * change that added it, so those lines are returned in `soldOut` (the table of lines holds only quantities above 0, so they are not saved).
+ */
+function enforceStock(token: string, lines: Map<string, Line>, variants: ReadonlyMap<string, Variant>) {
+  const remaining = new Map<string, number>();
+  const warnings: Warning[] = [];
+  const soldOut: Line[] = [];
+
+  for (const [id, line] of lines) {
+    const variant = variants.get(line.variantId);
+    if (!variant || !variant.inventoryTracked || variant.inventoryPolicy !== "deny") continue;
+
+    const available = Number(variant.available);
+    const allowed = remaining.get(variant.id) ?? available;
+    const quantity = Math.min(allowed, line.quantity);
+    remaining.set(variant.id, allowed - quantity);
+    if (quantity === line.quantity) continue;
+
+    if (quantity > 0) lines.set(id, { ...line, quantity });
+    else { lines.delete(id); soldOut.push({ ...line, quantity: 0 }); }
+
+    warnings.push(quantity === 0 ? {
+      code: "MERCHANDISE_OUT_OF_STOCK",
+      message: `The product '${variant.product.title}${variant.title === "Default Title" ? "" : ` - ${variant.title}`}' is already sold out.`,
+      target: lineGid(token, id),
+    } : {
+      code: "MERCHANDISE_NOT_ENOUGH_STOCK",
+      message: `Only ${quantity} items were added to your cart due to availability.`,
+      target: lineGid(token, id),
+    });
+  }
+  return { warnings, soldOut };
+}
+
+export function priceSnapshot<V extends PricingVariant>(
+  cart: CartRow, lines: Line[], variants: ReadonlyMap<string, V>, discounts: Awaited<ReturnType<typeof loadDiscounts>>,
+  inputs: PricingInputs, now = new Date(), plans: ReadonlyMap<string, PlanInfo> = new Map(),
+) {
+  const entries = [...lines].reverse().map(line => {
+    const variant = variants.get(line.variantId);
+    if (!variant) throw new Error("Missing variant for saved cart line");
+    return { line, variant, plan: line.sellingPlanId ? plans.get(line.sellingPlanId) ?? null : null };
+  });
+  const p = inputs.presentment;
+  const market = presentInputs(inputs, p);
+  const priceLines: PriceLine[] = entries.map(({ line, variant, plan }) => {
+    // The variant's prices are the shop's; in a market they are the market's (a fixed price, or converted at the market's rate and rounding).
+    const own = p
+      ? presentLine(p, variant.id, { priceMinor: BigInt(variant.priceMinor), compareAtMinor: variant.compareAtMinor === null ? null : BigInt(variant.compareAtMinor), scheduled: variant.scheduled.map(s => ({ ...s, priceMinor: BigInt(s.priceMinor) })) })
+      : { unitMinor: BigInt(variant.priceMinor), compareAtMinor: variant.compareAtMinor === null ? null : BigInt(variant.compareAtMinor), scheduled: variant.scheduled.map(s => ({ ...s, priceMinor: BigInt(s.priceMinor) })) };
+    const planned = plan ? presentPlan(plan.plan, p) : undefined;
+    // A line on a selling plan sells at the plan's price (also while a scheduled sale price is in force); the price it replaces shows as "compare at".
+    const full = own.unitMinor;
+    const unitMinor = planned ? adjustedUnit(planned, full) : full;
+    const compareAt = own.compareAtMinor;
+    return {
+      id: line.id, quantity: line.quantity, unitMinor,
+      compareAtMinor: planned && unitMinor < full ? (compareAt !== null && compareAt > full ? compareAt : full) : compareAt,
+      productId: variant.productId, collectionIds: variant.collectionIds, requiresShipping: variant.requiresShipping, weightGrams: variant.weightGrams, giftCard: variant.isGiftCard,
+      scheduled: own.scheduled.map(s => ({ priceMinor: planned ? adjustedUnit(planned, s.priceMinor) : s.priceMinor, startsAt: s.startsAt, endsAt: s.endsAt })),
+    };
+  });
+  const priceContext: PriceContext = {
+    now, automatic: market.automatic, customer: market.customer, destination: market.destination, shipping: market.shipping,
+    // Tax-inclusive prices keep the shown gross as the total; a pending Stripe Tax answer's net is not final, and placement stores the real split.
+    tax: { mode: market.taxMode === "stripe_tax" ? "stripe" : "none", ...(inputs.taxInclusive ? { inclusive: true } : {}) },
+    giftCards: market.giftCards.map(({ id, balanceMinor }) => ({ id, balanceMinor })),
+  };
+  const presentedDiscounts = p ? discounts.map(d => ("definition" in d ? { ...d, definition: presentDiscount(d.definition, p) } : d)) : discounts;
+  const pricing = priceCart(priceLines, presentedDiscounts, cart.currency, priceContext);
+  return { cart, entries, pricing, inputs, priceLines, priceContext, discounts: presentedDiscounts };
+}
+
+export type CartSnapshot = ReturnType<typeof priceSnapshot<Variant>> & { credentials: CartCredentials };
+
+/**
+ * The shop's own tax mode, as the pricing inputs read it: `taxMode` is the cart's effective one, "none" for a tax-exempt buyer, and a buyer is
+ * exempted (taxExemptCustomerId) only in a shop on Stripe Tax (src/pricing/load.ts).
+ */
+export const shopTaxMode = (inputs: Pick<PricingInputs, "taxMode" | "taxExemptCustomerId">): "none" | "stripe_tax" =>
+  inputs.taxExemptCustomerId ? "stripe_tax" : inputs.taxMode;
+
+export function applySnapshotDiscountFunctions(orgId: string, snapshot: ReturnType<typeof priceSnapshot>) {
+  return applyDiscountFunctions({
+    orgId,
+    cart: snapshot.cart,
+    entries: snapshot.entries,
+    priceLines: snapshot.priceLines,
+    basePricing: snapshot.pricing,
+    discounts: snapshot.discounts,
+    priceContext: snapshot.priceContext,
+    presentmentCurrencyRate: snapshot.inputs.presentment?.rateText ?? "1.0",
+    verifiedCustomer: snapshot.inputs.verifiedCustomer,
+    functions: snapshot.inputs.functions,
+    shopTimeZone: snapshot.inputs.shopTimeZone,
+  });
+}
+
+async function cartSnapshot(tx: Tx, ctx: Ctx, cart: CartRow, credentials: CartCredentials, now: Date, sessionNow: Date): Promise<CartSnapshot> {
+  // Priced in the market that serves the country now, not the one the cart was made in (it may have been disabled since). Saved by the next write.
+  // The shop's markets and rates are read once: the market is chosen on them and the same ones price the cart.
+  const [shop] = await shopMarkets(tx, ctx.orgId);
+  const markets = shop ? unpackMarkets(shop.markets) : undefined;
+  const rates: RateMemo = shop ? rateMemo(shop.currency, shop.rates) : new Map();
+  await applyCartMarket(tx, ctx.orgId, cart, shop?.currency, markets, rates);
+  const { lines, variants } = await loadCartItems(tx, ctx.orgId, cart.id, []);
+  const discounts = await loadDiscounts(tx, ctx.orgId, cart.discountCodes);
+  const inputs = await loadPricingInputs(tx, ctx.orgId, cart, now, variants.map(v => v.id), sessionNow, { markets, rates });
+  const plans = await loadPlans(tx, ctx.orgId, planIdsOf(lines));
+  return { credentials, ...priceSnapshot(cart, lines, new Map(variants.map(v => [v.id, v])), discounts, inputs, now, plans) };
+}
+
+type SetFields = { kind: "set"; fields: CartMetafield[] };
+type DeleteField = { kind: "delete"; name: Pick<CartMetafield, "namespace" | "key"> };
+type WriteFailure = "INVALID_OWNER" | "BUSY";
+
+// Metafield mutations must not trigger Shopify Functions or rewrite the cart's lines.
+export function writeCartMetafields(ctx: Ctx, gid: string, change: SetFields): Promise<CartSnapshot | WriteFailure | "LIMIT">;
+export function writeCartMetafields(ctx: Ctx, gid: string, change: DeleteField): Promise<{ deletedFrom: string } | WriteFailure | "MISSING">;
+export async function writeCartMetafields(ctx: Ctx, gid: string, change: SetFields | DeleteField) {
+  const credentials = parseCartId(gid);
+  if (!credentials) return "INVALID_OWNER" as const;
+  const { orgId } = ctx;
+  return withTx(ctx.db, async tx => {
+    const cart = await loadCart(tx, orgId, credentials.token, hashKey(credentials.key), true);
+    if (!cart || cart.status === "completed") return "INVALID_OWNER" as const;
+
+    let cartMetafields: CartMetafield[];
+    if (change.kind === "set") {
+      const merged = mergeCartMetafields(cart.cartMetafields, change.fields);
+      if (!merged) return "LIMIT" as const;
+      cartMetafields = merged;
+    } else {
+      const { namespace, key } = change.name;
+      cartMetafields = cart.cartMetafields.filter(f => f.namespace !== namespace || f.key !== key);
+      if (cartMetafields.length === cart.cartMetafields.length) return "MISSING" as const;
+    }
+    const [saved] = await tx.update(carts).set({
+      cartMetafields, version: sql`${carts.version} + 1`, updatedAt: sql`clock_timestamp()`,
+    }).where(and(eq(carts.orgId, orgId), eq(carts.id, cart.id))).returning();
+    if (change.kind === "delete") return { deletedFrom: cartGid(credentials) };
+    const now = new Date();
+    return cartSnapshot(tx, ctx, saved, credentials, now, ctx.customerNow?.() ?? now);
+  }, { orgId }).catch((error: unknown) => {
+    if (!lockFailure(error)) throw error;
+    return "BUSY" as const;
+  });
+}
+
+export async function readCart(ctx: Ctx, gid: string): Promise<CartSnapshot | null> {
+  const credentials = parseCartId(gid);
+  if (!credentials) return null;
+  const now = new Date();
+  const sessionNow = ctx.customerNow?.() ?? now;
+  const snapshot = await withTx(ctx.db, async tx => {
+    const cart = await loadCart(tx, ctx.orgId, credentials.token, hashKey(credentials.key), false);
+    // A paid cart is gone as far as the storefront is concerned, as with Shopify: its cookie then points at nothing and a new cart starts.
+    if (!cart || cart.status === "completed") return null;
+    return cartSnapshot(tx, ctx, cart, credentials, now, sessionNow);
+  }, { isolationLevel: "repeatable read", accessMode: "read only", orgId: ctx.orgId });
+  if (!snapshot || snapshot.inputs.functions.length === 0) return snapshot;
+  const { pricing, runs } = await applySnapshotDiscountFunctions(ctx.orgId, snapshot);
+  await recordFunctionRuns(ctx.db, runs);
+  return { ...snapshot, pricing };
+}
+
+const discountWarningMessages: Record<DiscountRejectionReason, string> = {
+  DISCOUNT_NOT_FOUND: "Enter a valid discount code",
+  DISCOUNT_CURRENTLY_INACTIVE: "This discount code is currently inactive.",
+  DISCOUNT_USAGE_LIMIT_REACHED: "This discount code has reached its usage limit.",
+  DISCOUNT_PURCHASE_NOT_IN_RANGE: "The cart does not meet the minimum subtotal for this discount code.",
+  DISCOUNT_QUANTITY_NOT_IN_RANGE: "The cart does not meet the minimum quantity for this discount code.",
+  DISCOUNT_CODE_NOT_HONOURED: "This discount code cannot be used with the cart's other discounts or currency.",
+  DISCOUNT_NO_ENTITLED_LINE_ITEMS: "There are no eligible items for this discount code.",
+  DISCOUNT_NO_ENTITLED_SHIPPING_LINES: "There is nothing to ship in this cart.",
+  DISCOUNT_ELIGIBLE_CUSTOMER_MISSING: "This discount code is for specific customers: sign in first.",
+  DISCOUNT_CUSTOMER_NOT_ELIGIBLE: "This discount code is not available for this customer.",
+  DISCOUNT_CUSTOMER_USAGE_LIMIT_REACHED: "This customer has already used this discount code.",
+};
+
+export type CartWritten = { cart: CartSnapshot | null; userErrors: UserError[]; warnings: Warning[]; discountRejection?: DiscountRejectionReason };
+
+type OfferGuard = { checkoutId: string; cartVersion: number; unitMinor: string; currency: string };
+
+export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offer?: OfferGuard): Promise<CartWritten> {
+  const fail = (error: UserError) => ({ cart: null, userErrors: [error], warnings: [] });
+  const missingCart = () => fail(userError(["cartId"], "The specified cart does not exist."));
+  // Shopify: adding to a cart that does not exist makes a new cart with the lines, and says so in userErrors. A storefront holding a stale
+  // cart id then switches to the cart in the answer.
+  const replaceMissing = async (): Promise<CartWritten> => {
+    if (offer) return missingCart();
+    const made = await writeCart(ctx, { kind: "create", input: { lines: change.kind === "add" ? change.lines : [] } });
+    return { ...made, userErrors: [userError(["cartId"], "The specified cart does not exist."), ...made.userErrors] };
+  };
+  const credentials = change.kind === "create"
+    ? { token: "c1-" + randomBytes(16).toString("hex"), key: randomBytes(16).toString("hex") }
+    : parseCartId(gid ?? "");
+  if (!credentials) return change.kind === "add" ? replaceMissing() : missingCart();
+
+  const written = await withTx(ctx.db, async tx => {
+    const { orgId } = ctx;
+    const now = new Date();
+    const sessionNow = ctx.customerNow?.() ?? now;
+    const hash = hashKey(credentials.key);
+    let cart: CartRow | undefined;
+    // What this write puts on the cart about a person: an address given as the buyer's, or the customer a sign-in token binds (whose address it then takes).
+    const buyer = change.kind === "create" ? change.input.buyerIdentity : change.kind === "buyer" ? change.buyerIdentity : null;
+    const tokenChange = change.kind === "buyer"
+      ? { intent: parseBuyerToken(change.buyerIdentity.customerAccessToken), field: ["buyerIdentity", "customerAccessToken"] }
+      : change.kind === "create"
+        ? { intent: parseBuyerToken(change.input.buyerIdentity?.customerAccessToken), field: ["input", "buyerIdentity", "customerAccessToken"] }
+        : undefined;
+    // The customers the cart will be stamped with are taken before the cart's row, in id order (src/customer/holders.ts): an erasure of that person holds their row until it commits, so a cart
+    // written meanwhile either commits before it reads (and is erased) or waits and is written after it, when nobody holds the address any more.
+    const bound = tokenChange?.intent.kind === "bind" ? (await verifiedCustomerSession(tx, orgId, tokenChange.intent.token, sessionNow))?.customerId : undefined;
+    await lockHolders(tx, orgId, { ids: [bound], emails: [buyer?.email] });
+    if (change.kind !== "create") cart = await loadCart(tx, orgId, credentials.token, hash, true);
+    // The currency the shop's prices are in (the cart's own `currency` is the market's, and may differ) and the shop's markets, read once the cart is
+    // locked: a market changed while this write waited for the cart is the one it prices in. The rates are read once too: the cart's market is chosen
+    // on them and the same ones price it.
+    const [shop] = await shopMarkets(tx, orgId);
+    if (!shop) return fail(userError(change.kind === "create" ? ["input"] : ["cartId"], "The shop could not be found."));
+    const shopCurrency = shop.currency;
+    const markets = unpackMarkets(shop.markets);
+    const rates = rateMemo(shopCurrency, shop.rates);
+    if (change.kind === "create") {
+      cart = {
+        orgId, id: randomUUIDv7(), token: credentials.token, keySha256: hash, currency: shopCurrency, marketId: null, version: 0,
+        status: "open", createdAt: now, updatedAt: now, buyerEmail: null, buyerPhone: null, buyerCountry: ctx.country,
+        verifiedCustomerId: null, verifiedSessionId: null, emailHolderId: null, emailWrittenAt: null,
+        note: null, attributes: [], cartMetafields: [], discountCodes: [], giftCardKeys: [], deliveryAddress: null,
+      };
+    } else {
+      if (!cart) return "missing" as const;
+      // A cart in checkout stays editable (the shopper may come back from the payment page); only a paid cart is closed.
+      if (offer) {
+        // Only the first add from this rendered cart can win. In particular, a stale page
+        // must not silently create a fresh cart after payment.
+        if (cart.version !== offer.cartVersion || cart.status !== "checking_out") return missingCart();
+        const [live] = await tx.select({ id: checkouts.id }).from(checkouts)
+          .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, offer.checkoutId),
+            eq(checkouts.cartId, cart.id), eq(checkouts.status, "open"))).for("update");
+        if (!live) return missingCart();
+      }
+      if (cart.status === "completed") {
+        // The storefront keeps the id of a paid cart in its cookie and sends the shopper's next add to it. Answer with a fresh cart that
+        // holds those lines: the storefront sees another cart id in the answer and switches its cookie to it.
+        if (change.kind === "add") return "paid" as const;
+        return fail(userError(["cartId"], "The cart is no longer open."));
+      }
+    }
+
+    const inputLines = change.kind === "create" ? change.input.lines ?? []
+      : change.kind === "add" || change.kind === "update" ? change.lines : [];
+    if (inputLines.length > MAX_INPUT) {
+      return fail(userError(change.kind === "create" ? ["input", "lines"] : ["lines"], "Too many cart lines.", "MAXIMUM_EXCEEDED"));
+    }
+    const requested = inputLines.flatMap(({ merchandiseId }) => variantLegacyId(merchandiseId) ?? []);
+    const { lines: before, variants } = await loadCartItems(tx, orgId, cart.id, requested);
+    const lines = new Map(before.map(line => [line.id, line]));
+    const requestedPlans = inputLines.flatMap(({ sellingPlanId }) => sellingPlanId == null ? [] : inboundGid(sellingPlanId));
+    const plans = requestedPlans.length || before.some(line => line.sellingPlanId)
+      ? await planContext(tx, orgId, planIdsOf(before), requestedPlans, variants.map(v => v.id)) : noPlans();
+    const previousCodeCount = cart.discountCodes.length;
+    const error = applyChange(cart, lines, variants, change, plans, shopCurrency);
+    if (error) return fail(error);
+    if (tokenChange?.intent.kind === "clear") {
+      cart.verifiedCustomerId = null;
+      cart.verifiedSessionId = null;
+    } else if (tokenChange?.intent.kind === "bind") {
+      const principal = await verifiedCustomerSession(tx, orgId, tokenChange.intent.token, sessionNow);
+      const givenEmail = buyer?.email?.trim().toLowerCase() || null;
+      if (!principal || (givenEmail != null && givenEmail !== principal.email)) {
+        return fail(userError(tokenChange.field, "Invalid customer access token.", "INVALID"));
+      }
+      cart.verifiedCustomerId = principal.customerId;
+      cart.verifiedSessionId = principal.sessionId;
+      cart.buyerEmail = principal.email;
+    }
+    // Every write puts the cart in the market that serves its country now: a new cart, a changed country, or a market that was disabled since.
+    await applyCartMarket(tx, orgId, cart, shopCurrency, markets, rates);
+    const giftChange: { change: GiftCardChange; field: string[] } | undefined = change.kind === "giftCards" ? { change: change.change, field: ["giftCardCodes"] }
+      : change.kind === "create" && change.input.giftCardCodes?.length ? { change: { kind: "set", codes: change.input.giftCardCodes }, field: ["input", "giftCardCodes"] } : undefined;
+    if (giftChange) {
+      const decided = await applyGiftCards(tx, orgId, cart, giftChange.change, giftChange.field, { client: ctx.clientIp, relay: ctx.relayIp }, change.kind === "create");
+      if ("message" in decided) return fail(decided);
+      cart.giftCardKeys = decided.keys;
+    }
+
+    const variantsById = new Map(variants.map(v => [v.id, v]));
+    const { warnings, soldOut } = enforceStock(cart.token, lines, variantsById);
+    const after = [...lines.values()];
+    if (after.reduce((sum, line) => sum + line.quantity, 0) > MAX_QUANTITY) {
+      return fail(userError(["lines"], "The cart quantity is too large.", "CART_TOO_LARGE"));
+    }
+
+    const discounts = await loadDiscounts(tx, orgId, cart.discountCodes);
+    const inputs = await loadPricingInputs(tx, orgId, cart, now, [...variantsById.keys()], sessionNow, { markets, rates });
+    if (inputs.revokedGiftCardKeys.size) {
+      cart.giftCardKeys = cart.giftCardKeys.filter(key => !inputs.revokedGiftCardKeys.has(key));
+      warnings.push({ code: "PAYMENTS_GIFT_CARDS_UNAVAILABLE", message: giftCardRemovedMessage, target: cartGid(credentials) });
+    }
+    // The answer shows the sold-out lines at quantity 0; what is saved and priced for the next read does not hold them.
+    const shown = [...after, ...soldOut];
+    // Every plan the lines carry now was read for this change (planContext: the lines' own and the ones it names); one it did not read is read here.
+    const shownPlans = planIdsOf(shown);
+    const shownPlanInfo = shownPlans.every(id => plans.byId.has(id)) ? new Map(shownPlans.map(id => [id, plans.byId.get(id)!])) : await loadPlans(tx, orgId, shownPlans);
+    const snapshot = priceSnapshot(cart, shown, variantsById, discounts, inputs, now, shownPlanInfo);
+
+    if (offer) {
+      const variant = variants.find(v => v.legacyId === requested[0]);
+      const line = after.find(l => l.variantId === variant?.id);
+      const pricedLine = snapshot.pricing.lines.find(l => l.id === line?.id);
+      if (!variant || !line || line.quantity !== 1 || before.some(l => l.variantId === variant.id)
+        || cart.currency !== offer.currency || pricedLine?.unitMinor.toString() !== offer.unitMinor || warnings.length) {
+        return fail(userError(["lines"], "Offer changed. Refresh to see the current price and availability."));
+      }
+    }
+    const unchanged = change.kind === "editDiscount" && cart.discountCodes.length === previousCodeCount;
+    const addedCode = change.kind === "editDiscount" && !change.remove && !unchanged ? change.code : null;
+    const priced = addedCode ? await applySnapshotDiscountFunctions(orgId, snapshot) : null;
+    if (priced && addedCode) {
+      const applied = priced.pricing.discountCodes.find(d => d.code.toLowerCase() === addedCode.toLowerCase());
+      if (!applied?.applicable) {
+        const reason: DiscountRejectionReason = applied?.reason ?? "DISCOUNT_NOT_FOUND";
+        return { kind: "refused" as const, reason, runs: priced.runs };
+      }
+    }
+
+    if (change.kind === "create") {
+      await tx.insert(carts).values({ orgId, id: cart.id, token: cart.token, keySha256: hash, currency: cart.currency, marketId: cart.marketId, cartMetafields: cart.cartMetafields, version: 0 });
+    }
+    const saved = unchanged ? cart : await saveCart(tx, orgId, cart, before, lines, tokenChange?.intent.kind === "bind");
+    return { kind: "saved" as const, cart: { ...snapshot, cart: saved, credentials }, warnings, priced };
+  }, { orgId: ctx.orgId }).catch((error: unknown) => {
+    // A row this write needs is held by another request (an erasure of the buyer, say) and the wait ran out, or the two deadlocked, or the address changed hands while the write took its rows: nothing was
+    // saved. Shopify's answer for a cart that cannot be written now is a user error the storefront shows and the shopper retries, never an error of the whole request.
+    if (!lockFailure(error)) throw error;
+    return fail(userError(change.kind === "create" ? ["input"] : ["cartId"], "The cart could not be updated right now. Please try again in a moment.", "SERVICE_UNAVAILABLE"));
+  });
+  if (written === "paid") return writeCart(ctx, { kind: "create", input: { lines: change.kind === "add" ? change.lines : [] } });
+  if (written === "missing") return change.kind === "add" ? replaceMissing() : missingCart();
+  if (!("kind" in written)) return written;
+  if (written.kind === "refused") {
+    await recordFunctionRuns(ctx.db, written.runs);
+    return { cart: null, discountRejection: written.reason, userErrors: [], warnings: [] };
+  }
+
+  let snapshot = written.cart;
+  if (written.priced || snapshot.inputs.functions.length > 0) {
+    const { pricing, runs } = written.priced ?? await applySnapshotDiscountFunctions(ctx.orgId, snapshot);
+    await recordFunctionRuns(ctx.db, runs);
+    snapshot = { ...snapshot, pricing };
+  }
+
+  const warnings = [...written.warnings];
+  for (const discount of snapshot.pricing.discountCodes) {
+    if (!discount.applicable) {
+      warnings.push({ code: discount.reason, message: discountWarningMessages[discount.reason], target: cartGid(credentials) });
+    }
+  }
+  return { cart: snapshot, userErrors: [], warnings };
+}

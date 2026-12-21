@@ -1,0 +1,522 @@
+name: ci
+
+# The pull request gate for the backend. It never talks to Stripe, Vercel or any hosted service: Stripe is an in-process fake in the
+# tests, and the API under test runs on the runner against a Postgres 18 service container.
+#
+# Admin, backend checks, Rust and test shards read ARCHWAYAI_CI_POOL, a JSON list of runner labels (the commerce pool is
+# ["self-hosted","Linux","X64","archway-commerce"]: one scale-to-zero DigitalOcean droplet per job, made by the autoscaler on the Studio).
+# With the variable unset those jobs run on GitHub's ubuntu-latest.
+# The pool image has Docker and a C linker. It does not require preinstalled Postgres clients or rustup.
+on:
+  pull_request:
+  push:
+    branches: [m1/v1, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # On a first, non-forced push to m1/v1, look for a successful pull_request run of the same commit.
+  # The gate's same-tree step proves the PR merge tree matches the head tree that lands.
+  # A scoped PR never qualifies. Require every job, including all eight shards.
+  dedupe:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/m1/v1' && !github.event.forced && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      skip: ${{ steps.find.outputs.skip }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -o pipefail
+          run=""
+          candidates=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&event=pull_request&status=success&per_page=100" \
+            | jq -r --arg sha "$SHA" --arg repo "$GH_REPO" '[.workflow_runs[] | select(.head_sha == $sha and .event == "pull_request" and .conclusion == "success" and .head_repository.full_name == $repo)] | sort_by(.created_at) | reverse | .[].id') || candidates=""
+          for id in $candidates; do
+            if gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" | jq -e '
+              .jobs as $jobs
+              | ["scope", "admin", "backend-checks", "rust-wasm", "pressure", "gate",
+                 (range(1; 9) | "test-shard-" + tostring)]
+              | all(.[]; . as $name
+                  | [$jobs[] | select(.name == $name)]
+                  | length == 1 and .[0].conclusion == "success"
+                    and ($name != "gate" or any(.[0].steps[]; .name == "same-tree" and .conclusion == "success")))
+            ' >/dev/null; then
+              run=$id
+              break
+            fi
+          done
+          if [ -n "$run" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping verification for $SHA. All checks passed on the same tree in $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Running all checks for $SHA because there is no complete same-tree proof." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # Only a reviewed set of PR paths can skip jobs. Pushes and unreadable
+  # diffs require all checks. The gate independently validates the outputs.
+  scope:
+    needs: dedupe
+    if: ${{ !cancelled() && needs.dedupe.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_backend: ${{ steps.classify.outputs.run_backend }}
+      run_pressure: ${{ steps.classify.outputs.run_pressure }}
+      run_admin: ${{ steps.classify.outputs.run_admin }}
+      run_rust: ${{ steps.classify.outputs.run_rust }}
+      history: ${{ steps.history.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full depth lets run-gitleaks.sh scan every commit in a multi-commit pull request,
+          # including secrets added and later deleted in the same PR.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Classify changed paths
+        id: classify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node .github/scripts/ci-scope.ts
+
+      - name: Locate shards that read historical revisions
+        id: history
+        run: |
+          jobs=$(node scripts/test.ts --history-shards 8)
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
+      # This job runs for every PR, fork PRs included. A finding fails scope, and the gate then fails.
+      - name: Secret scan (gitleaks)
+        run: bash .github/scripts/run-gitleaks.sh
+
+  # The admin app (apps/admin) shares the root workspace lockfile, installed with --filter. pnpm 12 still installs the root dependencies too; the filter only skips the other workspace projects.
+  admin:
+    needs: [dedupe, scope]
+    if: ${{ !cancelled() && needs.dedupe.outputs.skip != 'true' && needs.scope.result == 'success' && needs.scope.outputs.run_admin != 'false' }}
+    runs-on: &backend-runner ${{ fromJSON(github.event.pull_request.head.repo.fork && '"ubuntu-latest"' || vars.ARCHWAYAI_CI_POOL || '"ubuntu-latest"') }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          cache: pnpm
+          node-version-file: .nvmrc
+
+      - run: pnpm install --frozen-lockfile --filter @archway-ai/commerce-admin...
+
+      # An admin-only PR skips backend-checks, which runs this as part of check:guardrails.
+      - name: OSS hygiene
+        run: node scripts/oss-hygiene.ts
+
+      - name: Typecheck, lint, unit tests and production build
+        shell: bash
+        run: |
+          # Next writes next-env.d.ts and .next while tsc reads them. Give tsc a clean tree.
+          checks="$RUNNER_TEMP/admin-checks"
+          mkdir "$checks"
+          git archive HEAD | tar -xf - -C "$checks"
+          ln -s "$PWD/node_modules" "$checks/node_modules"
+          ln -s "$PWD/apps/admin/node_modules" "$checks/apps/admin/node_modules"
+          pnpm --filter @archway-ai/commerce-admin run typecheck --project "$checks/apps/admin" & types=$!
+          pnpm --filter @archway-ai/commerce-admin run lint & lint=$!
+          pnpm --filter @archway-ai/commerce-admin test --maxWorkers=2 & tests=$!
+          pnpm --filter @archway-ai/commerce-admin run build & build=$!
+          status=0
+          for pid in "$types" "$lint" "$tests" "$build"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
+
+  backend-checks:
+    needs: [dedupe, scope]
+    if: &run-backend ${{ !cancelled() && needs.dedupe.outputs.skip != 'true' && needs.scope.result == 'success' && needs.scope.outputs.run_backend != 'false' }}
+    runs-on: *backend-runner
+    timeout-minutes: 40
+    services: &backend-services
+      postgres:
+        image: mirror.gcr.io/library/postgres:18
+        env:
+          POSTGRES_PASSWORD: dev
+          # This service and all its databases disappear at the end of the job.
+          POSTGRES_INITDB_ARGS: >-
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+            -c checkpoint_timeout=30min -c max_connections=300
+        options: >-
+          --tmpfs /var/lib/postgresql:rw,noexec,nosuid,size=6g
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        # Run psql in the service with the host paths for -f, --file and includes.
+        volumes:
+          - ${{ github.workspace }}:${{ github.workspace }}:ro
+        ports:
+          - 5432:5432
+    env: &backend-env
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGPASSWORD: dev
+      # The tests and `pressure` make databases of their own next to this one and drop them.
+      DATABASE_URL: postgres://postgres:dev@127.0.0.1:5432/commerce_ci
+      API_PORT: "4318"
+      CART_PORT: "4319"
+      EVENTS_PORT: "4321"
+      PRESSURE_PORT: "4320"
+    steps:
+      - &checkout-parents
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2 # check-migration-order only reads the PR base (first parent)
+
+      - &postgres-client
+        name: Check the disposable Postgres service and install clients
+        shell: bash
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$PG_CONTAINER" pg_isready -U postgres
+          docker exec "$PG_CONTAINER" sh -ec 'test "$(stat -f -c %T "$PGDATA")" = tmpfs'
+          settings=$(docker exec "$PG_CONTAINER" psql -XAt -U postgres -c "
+            select current_setting('data_directory'), current_setting('fsync'),
+                   current_setting('synchronous_commit'), current_setting('full_page_writes'),
+                   current_setting('checkpoint_timeout'), current_setting('max_connections')")
+          echo "$settings"
+          test "$settings" = '/var/lib/postgresql/18/docker|off|off|off|30min|300'
+
+          command -v psql >/dev/null && command -v createdb >/dev/null && exit 0
+          echo "PG_CONTAINER=$PG_CONTAINER" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/pgbin"
+          cat > "$RUNNER_TEMP/pgbin/psql" <<'EOF'
+          #!/bin/sh
+          exec docker exec -i -w "$PWD" -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD "$PG_CONTAINER" "${0##*/}" "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/pgbin/psql"
+          ln -s psql "$RUNNER_TEMP/pgbin/createdb"
+          echo "$RUNNER_TEMP/pgbin" >> "$GITHUB_PATH"
+          sql=$(mktemp "$GITHUB_WORKSPACE/.ci-query-XXXXXX")
+          echo 'select 2;' > "$sql"
+          answer=$(echo 'select 4;' | "$RUNNER_TEMP/pgbin/psql" -XAt postgres://postgres@127.0.0.1/postgres \
+            -v ON_ERROR_STOP=1 -c 'select 1' -f "$sql" --file "${sql##*/}" -f -)
+          test "$answer" = $'1\n2\n2\n4'
+
+      - &setup-pnpm
+        uses: pnpm/action-setup@v6
+
+      - &setup-node-with-cache
+        uses: actions/setup-node@v7
+        with:
+          cache: pnpm
+          node-version-file: .nvmrc
+
+      - name: Check migration numbers against the PR base
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          revision=$(git rev-list --parents -n 1 HEAD)
+          read -r checkout first second extra <<< "$revision"
+          if [[ "$checkout" == "$HEAD_SHA" ]]; then
+            base=$BASE_SHA
+          elif [[ -n "$second" && "$second" == "$HEAD_SHA" && -z "$extra" ]]; then
+            base=$first
+          else
+            echo "Expected the PR head or a two-parent merge of that head." >&2
+            exit 1
+          fi
+          node scripts/check-migration-order.ts "$base"
+
+      - run: pnpm install --frozen-lockfile --filter @archway-ai/commerce --filter @archway-ai/mcp
+
+      - name: Backend checks and isolated conformance suites
+        run: bash .github/scripts/backend-checks.sh
+
+      - name: API log
+        if: failure()
+        run: tail -n 100 "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/cart.log" 2>/dev/null || true
+
+  # Runs the Rust checks once so the test shards do not install rustup: `cargo test` in crates/pricing,
+  # crates/function-host and crates/reconciler, then the tests that rebuild each Wasm crate and compare it with the committed file, and the
+  # reconciler's end-to-end test (scripts/reconciler-snapshot.test.ts), which needs Postgres and cargo together. Local `pnpm test` stays unchanged.
+  rust-wasm:
+    needs: [dedupe, scope]
+    if: ${{ !cancelled() && needs.dedupe.outputs.skip != 'true' && needs.scope.result == 'success' && needs.scope.outputs.run_rust != 'false' }}
+    runs-on: *backend-runner
+    timeout-minutes: 30
+    services: *backend-services
+    env: *backend-env
+    steps:
+      - uses: actions/checkout@v7
+      - *postgres-client
+      - *setup-pnpm
+      - *setup-node-with-cache
+
+      # Each crate builds on the toolchain its own rust-toolchain.toml names (rustup installs nothing by itself since 1.28). `rustup toolchain
+      # install` with no argument installs that toolchain and its targets; older rustup installs it on `rustup show active-toolchain`.
+      # The committed Wasm files are the same on any machine, so a mismatch means a file is stale.
+      - name: Rust toolchains for every crate under crates/
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSfL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          for crate in crates/pricing crates/function-host crates/reconciler; do
+            (cd "$crate" && (rustup toolchain install || rustup show active-toolchain) && rustc --version)
+          done
+
+      - name: Cache Cargo dependencies and crate targets
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            crates/*/target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/*/rust-toolchain.toml') }}-${{ hashFiles('crates/*/Cargo.lock', 'crates/*/Cargo.toml', 'crates/**/*.rs') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/*/rust-toolchain.toml') }}-
+
+      - name: Cargo tests for every crate
+        shell: bash
+        run: |
+          pids=()
+          for crate in crates/pricing crates/function-host crates/reconciler; do
+            (cd "$crate" && cargo test --locked) &
+            pids+=("$!")
+          done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
+
+      - name: Verify committed engine.wasm matches crates/pricing
+        run: node --test src/pricing/engine.test.ts
+
+      # Cache versions include the path strings. Runner temp directories vary between jobs.
+      - name: Prepare Rust archive directory
+        run: bash .github/scripts/install-cargo-tools.sh prepare
+
+      # The installer contains both tool versions and SHA-256 pins. Cache only the two archives.
+      - name: Cache cargo-deny and cargo-audit archives
+        id: archives
+        uses: actions/cache@v6
+        with:
+          key: cargo-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-cargo-tools.sh') }}
+          path: |
+            ci-cargo-archives/deny.tar.gz
+            ci-cargo-archives/audit.tar.gz
+
+      - name: Install cargo-deny and cargo-audit
+        env:
+          ARCHIVE_CACHE_HIT: ${{ steps.archives.outputs.cache-hit }}
+        run: bash .github/scripts/install-cargo-tools.sh
+
+      - name: Verified Rust archive cache hit
+        if: steps.archives.outputs.cache-hit == 'true'
+        run: echo "Verified both cached archives against their SHA-256 pins." >> "$GITHUB_STEP_SUMMARY"
+
+      # These two steps invoke Cargo outside the crates. A minimal rustup install has no default.
+      - name: cargo deny and cargo audit
+        env: &root-toolchain
+          RUSTUP_TOOLCHAIN: "1.95.0"
+        run: |
+          for crate in crates/pricing crates/function-host crates/reconciler; do
+            cargo deny --manifest-path "$crate/Cargo.toml" --config crates/deny.toml --locked check
+            # The same advisories crates/deny.toml ignores, each with its reason there. Yanked crates only warn in cargo audit.
+            cargo audit --file "$crate/Cargo.lock" --ignore RUSTSEC-2026-0649 --ignore RUSTSEC-2026-0650 --ignore RUSTSEC-2026-0659
+          done
+
+      - name: Verify committed host.wasm matches crates/function-host
+        run: node --test src/functions/host-wasm.test.ts
+
+      # Orders and a refund made through the real app with FakeStripe, exported read-only, reconciled by the crate's binary.
+      - run: pnpm install --frozen-lockfile --filter @archway-ai/commerce
+
+      - name: Reconciler end to end
+        env: *root-toolchain
+        run: node --test scripts/reconciler-snapshot.test.ts
+
+  pressure:
+    needs: [dedupe, scope]
+    if: ${{ !cancelled() && needs.dedupe.outputs.skip != 'true' && needs.scope.result == 'success' && needs.scope.outputs.run_pressure != 'false' }}
+    runs-on: *backend-runner
+    timeout-minutes: 40
+    services: *backend-services
+    env: *backend-env
+    steps:
+      - uses: actions/checkout@v7
+      - *postgres-client
+      - *setup-pnpm
+      - *setup-node-with-cache
+      - run: pnpm install --frozen-lockfile --filter @archway-ai/commerce
+
+      - name: Pressure
+        run: pnpm pressure --runs 1
+
+  test-shard-1: &test-shard
+    needs: [dedupe, scope]
+    if: *run-backend
+    runs-on: *backend-runner
+    timeout-minutes: 40
+    services: *backend-services
+    env: *backend-env
+    outputs:
+      shard: ${{ steps.tests.outputs.shard }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ contains(fromJSON(needs.scope.outputs.history), github.job) && '0' || '1' }}
+      - *postgres-client
+      - *setup-pnpm
+      - *setup-node-with-cache
+      - run: pnpm install --frozen-lockfile --filter @archway-ai/commerce
+
+      # Reserve a new directory before any restore. Node validates source on
+      # reuse. Never share executable tool installs or the pnpm dependency tree.
+      - name: Prepare portable Node compile cache
+        id: compile
+        run: |
+          tracked=$(git ls-files -- ci-node-compile)
+          test -z "$tracked"
+          mkdir -m 700 ci-node-compile
+          test -s pnpm-lock.yaml
+          version=$(node --version)
+          echo "node=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache compiled Node modules for this shard
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache@v6
+        with:
+          key: node-compile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.compile.outputs.node }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}
+          path: ci-node-compile
+
+      - &check-compile-cache
+        name: Validate Node cache contents
+        run: |
+          test -d ci-node-compile && test ! -L ci-node-compile || exit 1
+          unsafe=$(find ci-node-compile ! -type d \( ! -type f -o -perm -100 -o -perm -010 -o -perm -001 \) -print -quit)
+          test -z "$unsafe"
+
+      - name: Unit and integration tests
+        id: tests
+        env:
+          TEST_CONCURRENCY: "8"
+          NODE_COMPILE_CACHE: ${{ github.workspace }}/ci-node-compile
+          NODE_COMPILE_CACHE_PORTABLE: "1"
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          TEST_TIMING_OUT: ${{ runner.temp }}/${{ github.job }}.json
+        run: |
+          shard="${GITHUB_JOB#test-shard-}/8"
+          pnpm test --shard "$shard" \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=./scripts/lib/test-timing-reporter.mjs --test-reporter-destination=stdout \
+            '--test-skip-pattern=^(the committed (engine|host)\.wasm is what the crate builds to|reconciler end to end: .+)$'
+          echo "shard=$shard" >> "$GITHUB_OUTPUT"
+      - *check-compile-cache
+      - name: Save per-file test durations
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: timings-${{ github.job }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ github.job }}.json
+          retention-days: 7
+          if-no-files-found: error
+
+  test-shard-2: *test-shard
+  test-shard-3: *test-shard
+  test-shard-4: *test-shard
+  test-shard-5: *test-shard
+  test-shard-6: *test-shard
+  test-shard-7: *test-shard
+  test-shard-8: *test-shard
+
+  gate:
+    needs: [dedupe, scope, admin, backend-checks, rust-wasm, pressure, test-shard-1, test-shard-2, test-shard-3, test-shard-4, test-shard-5, test-shard-6, test-shard-7, test-shard-8]
+    if: ${{ always() && needs.dedupe.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BACKEND_NEEDS: ${{ toJSON(needs) }}
+    steps:
+      - name: Require all backend checks to pass
+        run: |
+          jq -e --arg event "$GITHUB_EVENT_NAME" '
+            . as $jobs | .scope.outputs as $flags
+            | def check($name; $flag):
+                $jobs[$name].result == (if $flag == "true" then "success" else "skipped" end);
+            .scope.result == "success"
+            and ([$flags.run_backend, $flags.run_pressure, $flags.run_rust, $flags.run_admin]
+                 | all(.[]; . == "true" or ($event == "pull_request" and . == "false")))
+            and $flags.run_pressure == $flags.run_backend
+            and ($flags.run_backend == "true" or ($flags.run_admin == "true" and $flags.run_rust == "false"))
+            and check("admin"; $flags.run_admin)
+            and check("backend-checks"; $flags.run_backend)
+            and check("pressure"; $flags.run_pressure)
+            and check("rust-wasm"; $flags.run_rust)
+            and all(range(1;9); check("test-shard-" + tostring; $flags.run_backend))
+          ' <<< "$BACKEND_NEEDS" >/dev/null || {
+            echo "Invalid scope or unexpected job result" >&2
+            exit 1
+          }
+
+      - *checkout-parents
+
+      - uses: actions/setup-node@v7
+        if: needs.scope.outputs.run_backend != 'false'
+        with:
+          node-version-file: .nvmrc
+
+      - name: Verify shard coverage
+        if: needs.scope.outputs.run_backend != 'false'
+        run: |
+          shards=$(jq -er 'del(.dedupe, .scope, .admin, ."backend-checks", ."rust-wasm", .pressure) | .[].outputs.shard' <<< "$BACKEND_NEEDS")
+          mapfile -t specs <<< "$shards"
+          node scripts/test.ts --check-shards "${specs[@]}"
+
+      # A pull_request run checks out the merge of the head into its base. The push run after a fast-forward landing tests the head tree, so the
+      # dedupe job may skip the gate only when these two trees are equal. This step never fails the job. It sets `same` to true only when both
+      # trees resolve and match. The head commit is fetched by sha, and by refs/pull/N/head as a fallback (a fork head is not a branch of this repository).
+      - name: Compare the merge tree with the head tree
+        id: tree
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null \
+            || git fetch --depth=1 --no-tags origin "$HEAD_SHA" 2>/dev/null \
+            || git fetch --depth=1 --no-tags origin "+refs/pull/$PR_NUMBER/head:refs/remotes/pull/$PR_NUMBER/head" 2>/dev/null \
+            || true
+          merge_tree=$(git rev-parse 'HEAD^{tree}' 2>/dev/null) || merge_tree=""
+          head_tree=$(git rev-parse "$HEAD_SHA^{tree}" 2>/dev/null) || head_tree=""
+          echo "merge tree: ${merge_tree:-unknown}, head tree: ${head_tree:-unknown}"
+          if [ -n "$merge_tree" ] && [ "$merge_tree" = "$head_tree" ]; then
+            echo "same=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The proof that dedupe reads from the jobs API. It runs, and so succeeds, only for a full run when the trees match. Otherwise it is skipped.
+      # Do not rename this step or give it continue-on-error: dedupe looks for a step named `same-tree` with conclusion success.
+      - name: same-tree
+        if: github.event_name == 'pull_request' && steps.tree.outputs.same == 'true' && needs.scope.outputs.run_backend == 'true' && needs.scope.outputs.run_rust == 'true' && needs.scope.outputs.run_admin == 'true'
+        run: echo "The merge tree equals the head tree."
