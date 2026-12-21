@@ -60,7 +60,8 @@ export async function GET(request: NextRequest) {
     const exp = Math.min(Date.parse(keyExpiresAt), verified.expiresAt * 1000, now + 3_600_000);
     const expectedRole = commerceRole(verified.identity);
     if (typeof key !== "string" || !key || !Number.isFinite(exp) || exp <= now ||
-        !principal?.id || !principal.orgId || principal.kind !== "person" || principal.role !== expectedRole) {
+        !(typeof principal?.id === "string" && principal.id.length > 0 && typeof principal?.orgId === "string" && principal.orgId.length > 0) ||
+        principal.kind !== "person" || principal.role !== expectedRole) {
       return reply(503, "Could not confirm the store session.");
     }
     const value = sealSession({ key, principal: { ...principal, via: "console" } }, now, undefined, exp);
