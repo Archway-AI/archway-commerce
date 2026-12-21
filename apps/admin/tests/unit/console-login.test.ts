@@ -5,6 +5,7 @@ import { GET as callback } from "../../src/app/api/auth/console/callback/route.t
 import { GET as start } from "../../src/app/api/auth/console/start/route.ts";
 import { POST as staffLogin } from "../../src/app/api/auth/sign-in/route.ts";
 import { consoleLoginSettings, consoleSwitcherUrl } from "../../src/lib/console-login.ts";
+import { ConsoleOidcConfigError } from "../../src/lib/console-oidc.ts";
 import { CONSOLE_TX_COOKIE, SESSION_COOKIE_NAME, unsealConsoleTransaction, unsealSession } from "../../src/lib/session.ts";
 import { storeSwitcherAction } from "../../src/lib/shell-state.ts";
 
@@ -166,6 +167,57 @@ it("refuses an ID token locally and never seals a refused exchange", async () =>
     expect(response.cookies.has(SESSION_COOKIE_NAME)).toBe(false);
     expect(calls).toEqual(idToken ? ["token"] : ["token", "engine"]);
   }
+});
+
+it("ignores org_id and store_id hints on a Console launch and returns to /", async () => {
+  const response = await start(new Request(admin + path + "/start?org_id=org_1&store_id=store_1"));
+  expect(response.status).toBe(302);
+  const url = new URL(response.headers.get("location")!);
+  expect(url.origin + url.pathname).toBe(issuer + "/api/auth/oauth2/authorize");
+  expect(url.searchParams.has("org_id") || url.searchParams.has("store_id")).toBe(false);
+  expect(unsealConsoleTransaction(response.cookies.get(CONSOLE_TX_COOKIE)!.value)!.returnTo).toBe("/");
+});
+
+it.each([undefined, "", " "])("leaves the store binding to the engine when the Admin allowlist is %j", async raw => {
+  vi.stubEnv("CONSOLE_OIDC_STORE_BINDINGS_JSON", raw);
+  expect(consoleLoginSettings()?.config.bindings).toBeNull();
+  for (const engineStatus of [200, 403]) {
+    const { tx, value, state } = await transaction();
+    const { calls } = mockExchange(tx.verifier, accessToken({ org_id: "org_new", store_id: "store_new" }), engineStatus);
+    const response = await finish(value, state);
+    expect(calls).toEqual(["token", "engine"]);
+    expect(response.status).toBe(engineStatus === 200 ? 303 : 403);
+    expect(response.cookies.has(SESSION_COOKIE_NAME)).toBe(engineStatus === 200);
+  }
+  for (const claims of [{ store_id: undefined }, { org_role: "member" }, { actor_kind: "agent" }, { aud: "other" }, { exp: Math.floor(Date.now() / 1000) - 600 }]) {
+    const { tx, value, state } = await transaction();
+    const { calls } = mockExchange(tx.verifier, accessToken(claims));
+    const response = await finish(value, state);
+    expect([401, 403]).toContain(response.status);
+    expect(response.cookies.has(SESSION_COOKIE_NAME)).toBe(false);
+    expect(calls).toEqual(["token"]);
+  }
+});
+
+it("refuses a pair outside a configured Admin allowlist before contacting the engine", async () => {
+  const { tx, value, state } = await transaction();
+  const { calls } = mockExchange(tx.verifier, accessToken({ store_id: "store_new" }));
+  const response = await finish(value, state);
+  expect(response.status).toBe(403);
+  expect(response.cookies.has(SESSION_COOKIE_NAME)).toBe(false);
+  expect(calls).toEqual(["token"]);
+});
+
+it.each(["[]", "not json", '[{"orgId":"org"}]'])("fails closed when the Admin allowlist is set to %j", async raw => {
+  const { tx, value, state } = await transaction();
+  vi.stubEnv("CONSOLE_OIDC_STORE_BINDINGS_JSON", raw);
+  expect(() => consoleLoginSettings()).toThrow(ConsoleOidcConfigError);
+  expect((await begin()).status).toBe(503);
+  const { calls } = mockExchange(tx.verifier, accessToken());
+  const response = await finish(value, state);
+  expect(response.status).toBe(503);
+  expect(response.cookies.has(SESSION_COOKIE_NAME)).toBe(false);
+  expect(calls).toEqual([]);
 });
 
 it("starts only with a trusted callback URL and complete client credentials", async () => {

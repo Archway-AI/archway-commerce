@@ -70,11 +70,17 @@ describe("Console OIDC settings fail closed when on", () => {
     ["an issuer with credentials", { CONSOLE_OIDC_ISSUER: "https://u:p@console.archwayai.test" }],
     ["no audience", { CONSOLE_OIDC_AUDIENCE: "" }],
     ["a JWKS URL on another origin", { CONSOLE_OIDC_JWKS_URL: "https://evil.test/.well-known/jwks.json" }],
-    ["no store bindings", { CONSOLE_OIDC_STORE_BINDINGS_JSON: undefined }],
     ["an empty store binding list", { CONSOLE_OIDC_STORE_BINDINGS_JSON: "[]" }],
+    ["store bindings that are not JSON", { CONSOLE_OIDC_STORE_BINDINGS_JSON: "org_1:store_1" }],
+    ["store bindings that are not an array", { CONSOLE_OIDC_STORE_BINDINGS_JSON: '{"orgId":"org_1","storeId":"store_1"}' }],
     ["a binding without a store", { CONSOLE_OIDC_STORE_BINDINGS_JSON: '[{"orgId":"org_1"}]' }],
+    ["a binding with an invalid store id", { CONSOLE_OIDC_STORE_BINDINGS_JSON: '[{"orgId":"org_1","storeId":"store 1"}]' }],
   ])("refuses %s", (_name, over) => {
     expect(() => consoleOidcSettings({ ...env, ...over } as unknown as NodeJS.ProcessEnv)).toThrow(ConsoleOidcConfigError);
+  });
+
+  it.each([undefined, "", "  \n"])("leaves the store binding to the engine when CONSOLE_OIDC_STORE_BINDINGS_JSON is %j", (raw) => {
+    expect(consoleOidcSettings({ ...env, CONSOLE_OIDC_STORE_BINDINGS_JSON: raw } as unknown as NodeJS.ProcessEnv)).toEqual({ enabled: true, config: { ...config, bindings: null } });
   });
 
   it("allows an http loopback issuer outside production only", () => {
@@ -175,6 +181,18 @@ describe("Console access token verification", () => {
   it("refuses a store this deployment does not bind, or a bound store under another org", async () => {
     await expect(check(rs256(claims({ store_id: "store_2" })))).resolves.toMatchObject({ ok: false, status: 403, error: "This Console store is not bound to this Commerce deployment." });
     await expect(check(rs256(claims({ org_id: "org_2" })))).resolves.toMatchObject({ ok: false, status: 403 });
+  });
+
+  it("checks every claim but no binding when bindings are null, so the engine decides the store", async () => {
+    const open = (token: string) => verifyConsoleAccessToken(token, { ...config, bindings: null }, keys, NOW);
+    await expect(open(rs256(claims({ org_id: "org_2", store_id: "store_2" })))).resolves.toMatchObject({ ok: true, identity: { orgId: "org_2", storeId: "store_2" } });
+    await expect(open(rs256(without("store_id")))).resolves.toMatchObject({ ok: false, status: 403, reason: "store_required" });
+    await expect(open(rs256(claims({ actor_kind: "agent" })))).resolves.toMatchObject({ ok: false, status: 403 });
+    await expect(open(rs256(claims({ org_role: "member" })))).resolves.toMatchObject({ ok: false, status: 403 });
+    await expect(open(rs256(claims({ iss: "https://evil.test" })))).resolves.toMatchObject({ ok: false, status: 401 });
+    await expect(open(rs256(claims({ aud: "other" })))).resolves.toMatchObject({ ok: false, status: 401 });
+    await expect(open(rs256(claims({ exp: nowS - 600 })))).resolves.toMatchObject({ ok: false, status: 401 });
+    await expect(open(rs256(claims(), {}, other.privateKey))).resolves.toMatchObject({ ok: false, status: 401 });
   });
 });
 
