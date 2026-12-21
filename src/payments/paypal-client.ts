@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { CallOptions } from "../checkout/stripe.ts";
+import { InvalidResponseBody, readBoundedUtf8 } from "../http/bounded-utf8.ts";
 import { fixedDecimal } from "../format.ts";
 import { configuration, invalid, malformed, parseAmount } from "./gateway-wire.ts";
 import { CURRENCIES } from "../money/currencies.ts";
@@ -51,6 +52,10 @@ export function fromMoney({ currency_code: currency, value }: Money): Amount {
   try { return parseAmount(value, currency); }
   catch { throw new RangeError("Invalid PayPal money"); }
 }
+
+const tokenPath = "/v1/oauth2/token";
+const validOptions = (o: CallOptions) => (o.retries === 0 || o.retries === 1) &&
+  Number.isSafeInteger(o.timeoutMs) && o.timeoutMs > 0 && o.timeoutMs <= 2147483647;
 
 type Token = { expires: number; authorize: (headers: Headers) => void };
 type Scope = { token?: Token; pending?: Result<Token> };
@@ -112,6 +117,12 @@ export type Integration = {
 type Balances = { balances: { currency: string; available_balance: Money; total_balance: Money }[] };
 type Transactions = { transaction_details: Transaction[]; page: number; total_pages: number; total_items: number };
 
+function normalizeArray<K extends string>(data: Record<K, unknown[]>, key: K, optional = true) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  if (optional && data[key] === undefined) data[key] = [];
+  return Array.isArray(data[key]);
+}
+
 function payment(p: PaymentResource) {
   return validId(p.id) && !!p.status && !!fromMoney(p.amount);
 }
@@ -147,20 +158,22 @@ export class PayPalClient {
       const response = await this.#transport(this.#origin + path, {
         ...init, signal: AbortSignal.timeout(o.timeoutMs), redirect: "error",
       });
-      const text = await response.text();
+      const text = path === tokenPath ? await readBoundedUtf8(response) : await response.text();
       if (!response.ok) return classify(response.status, text, write);
       if (response.status === 204) return { ok: true, value: null };
       try { return { ok: true, value: JSON.parse(text) }; }
       catch { return malformed(write); }
-    } catch {
+    } catch (error) {
+      if (error instanceof InvalidResponseBody) return malformed();
       return failure({ kind: "retryable", code: "timeout", outcome: write ? "unknown" : "unsent" });
     }
   }
 
-  async #exchange(o: CallOptions): Result<Token> {
+  async #requestToken(o: CallOptions) {
     const { clientId, clientSecret } = this.#options;
-    const started = this.#now();
-    const result = await this.#send("/v1/oauth2/token", {
+    if (!clientId?.trim() || !clientSecret?.trim()) return configuration();
+    if (!validOptions(o)) return invalid();
+    const result = await this.#send(tokenPath, {
       method: "POST",
       headers: {
         Authorization: "Basic " + Buffer.from(clientId + ":" + clientSecret).toString("base64"),
@@ -170,10 +183,23 @@ export class PayPalClient {
     }, o, false);
     if (!result.ok) return result;
     const token = result.value as { access_token: string; expires_in: number; token_type: string };
-    if (typeof token?.access_token !== "string" || !/^[!-~]+$/.test(token.access_token) ||
-        typeof token.token_type !== "string" || token.token_type.toLowerCase() !== "bearer" || !Number.isSafeInteger(token.expires_in) || token.expires_in <= 0) {
+    if (typeof token?.access_token !== "string" || !/^[!-~]+$/.test(token.access_token)) return malformed();
+    if (typeof token.token_type !== "string" || token.token_type.toLowerCase() !== "bearer" || !Number.isSafeInteger(token.expires_in) || token.expires_in <= 0) {
       return malformed();
     }
+    return { ok: true as const, value: token };
+  }
+
+  async verifyCredentials(o: CallOptions): Result<void> {
+    const result = await this.#requestToken(o);
+    return result.ok ? { ok: true, value: undefined } : result;
+  }
+
+  async #exchange(o: CallOptions): Result<Token> {
+    const started = this.#now();
+    const result = await this.#requestToken(o);
+    if (!result.ok) return result;
+    const token = result.value;
     const expires = started + (token.expires_in - 60) * 1000;
     const access = token.access_token;
     return { ok: true, value: { expires, authorize: headers => headers.set("Authorization", "Bearer " + access) } };
@@ -204,8 +230,8 @@ export class PayPalClient {
     const { clientId, clientSecret, merchantId, bnCode } = this.#options;
     if (!this.#allowed() || !clientId?.trim() || !clientSecret?.trim() ||
         (merchantId !== undefined && !validId(merchantId)) || (bnCode !== undefined && !/^[!-~]+$/.test(bnCode))) return configuration();
-    if ((o.retries !== 0 && o.retries !== 1) || path.includes("//") || path.endsWith("/") || !Number.isSafeInteger(o.timeoutMs) || o.timeoutMs <= 0 ||
-        o.timeoutMs > 2147483647 || (write && (typeof write.key !== "string" || !/^[!-~]{1,108}$/.test(write.key)))) return invalid();
+    if (!validOptions(o) || path.includes("//") || path.endsWith("/") ||
+        (write && (typeof write.key !== "string" || !/^[!-~]{1,108}$/.test(write.key)))) return invalid();
     const headers = new Headers({ Accept: "application/json" });
     const init: RequestInit = { method: write ? "POST" : "GET", headers };
     if (merchant && merchantId) {
@@ -323,7 +349,7 @@ export class PayPalClient {
 
   listDisputes(query: Record<string, string>, o: CallOptions) {
     return this.#request<{ items: Dispute[]; links?: Link[] }>(disputes + "?" + new URLSearchParams(query), o,
-      data => data.items.every(item => validId(item.dispute_id) && !!item.status));
+      data => normalizeArray(data, "items") && data.items.every(item => validId(item.dispute_id) && !!item.status));
   }
 
   getDispute(id: string, o: CallOptions) {
@@ -340,6 +366,8 @@ export class PayPalClient {
     return this.#request<Transactions>("/v1/reporting/transactions?" + new URLSearchParams(query), o,
       data => Number.isSafeInteger(data.page) && data.page === Number(query.page ?? 1) &&
         Number.isSafeInteger(data.total_pages) && data.total_pages >= 0 &&
+        Number.isSafeInteger(data.total_items) && data.total_items >= 0 &&
+        normalizeArray(data, "transaction_details", data.total_items === 0 && data.total_pages === 0) &&
         data.transaction_details.every(({ transaction_info: info }) => validId(info.transaction_id) &&
           typeof info.transaction_event_code === "string" && typeof info.transaction_status === "string" &&
           Number.isFinite(Date.parse(info.transaction_initiation_date)) && fromMoney(info.transaction_amount) &&
@@ -348,6 +376,6 @@ export class PayPalClient {
 
   getBalances(o: CallOptions) {
     return this.#request<Balances>("/v1/reporting/balances", o,
-      data => data.balances.every(b => fromMoney(b.available_balance) && fromMoney(b.total_balance)));
+      data => normalizeArray(data, "balances") && data.balances.every(b => fromMoney(b.available_balance) && fromMoney(b.total_balance)));
   }
 }
