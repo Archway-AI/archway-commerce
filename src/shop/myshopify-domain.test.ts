@@ -9,10 +9,14 @@ import { eq } from "drizzle-orm";
 import type { Hono } from "hono";
 import { seedShop, testDatabase } from "../checkout/test-support.ts";
 import { splitStatements } from "../db/migration-sql.ts";
-import { shops, shopSettingsRows } from "../db/schema.ts";
+import { shopDomains, shops, shopSettingsRows } from "../db/schema.ts";
+import { decideAndRun, governed, runApproved } from "../governance/run.ts";
+import { runtimeFor } from "../governance/runtime.ts";
+import { standaloneGovernance } from "../governance/standalone.ts";
 import { createShopApp } from "../server.ts";
 import { shopDomainOf } from "./domain.ts";
 import { canonicalShopDomainSuffix, dnsHostname, shopInput } from "./executors.ts";
+import { PLATFORM_ORG } from "./platform-org.ts";
 import { platformShopRoutes } from "./platform.ts";
 
 type Json = any;
@@ -267,5 +271,178 @@ describe("a shop's permanent domain (GR-21)", () => {
     // Shop B's null can still be filled once, by hand, with a name no one holds.
     await t.pool.query("update base.cm__shops set myshopify_domain = $2 where org_id = $1", [shopB, `taken-${run}-b.myshopify.com`]);
     assert.equal(await stored(shopB), `taken-${run}-b.myshopify.com`);
+  });
+
+  // The hosted canonical suffix names the shop's permanent domain and, through cm.shop.create, seeds its URL settings so the Storefront API and
+  // Settings > Domains work on the moment the shop is created, with no backfill of base.cm__shop_settings.
+  const HOSTED = "commerce.example.com";
+
+  test("hosted suffix seeds urls.publicUrl, urls.storefrontUrl and urls.storefrontOrigin to https://<handle>.<suffix>", async () => {
+    const hosted = platformShopRoutes(t.db, PLATFORM_KEY, undefined, { env: { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED } });
+    const h = handle("seeded");
+    const made = await platform("POST", "/shops", { name: "Seeded", handle: h }, hosted);
+    assert.equal(made.status, 201, JSON.stringify(made.json));
+    const origin = `https://${h}.${HOSTED}`;
+    const [row] = await t.db.select({ s: shopSettingsRows.settings }).from(shopSettingsRows).where(eq(shopSettingsRows.orgId, made.json.orgId));
+    assert.deepEqual(row.s, { "urls.publicUrl": origin, "urls.storefrontUrl": origin, "urls.storefrontOrigin": origin });
+  });
+
+  test("Storefront GraphQL reads the seeded origin even on a live deployment with STOREFRONT_ORIGIN unset", async () => {
+    const hosted = platformShopRoutes(t.db, PLATFORM_KEY, undefined, { env: { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED } });
+    const h = handle("gql");
+    const made = await platform("POST", "/shops", { name: "Gql", handle: h }, hosted);
+    assert.equal(made.status, 201, JSON.stringify(made.json));
+    const token = made.json.storefrontToken;
+    const savedVercel = process.env.VERCEL_ENV;
+    const savedNode = process.env.NODE_ENV;
+    const savedOrigin = process.env.STOREFRONT_ORIGIN;
+    process.env.VERCEL_ENV = "production";
+    process.env.NODE_ENV = "production";
+    delete process.env.STOREFRONT_ORIGIN;
+    try {
+      const res = await app.request(`/api/2026-10/graphql.json`, {
+        method: "POST", headers: { "content-type": "application/json", "X-Shopify-Storefront-Access-Token": token },
+        body: JSON.stringify({ query: "{ shop { name primaryDomain { host url sslEnabled } } }" }),
+      });
+      assert.equal(res.status, 200, await res.clone().text());
+      const body = (await res.json()) as Json;
+      assert.equal(body.errors, undefined, JSON.stringify(body));
+      assert.deepEqual(body.data.shop, { name: "Gql", primaryDomain: { host: `${h}.${HOSTED}`, url: `https://${h}.${HOSTED}`, sslEnabled: true } });
+    } finally {
+      if (savedVercel === undefined) delete process.env.VERCEL_ENV; else process.env.VERCEL_ENV = savedVercel;
+      if (savedNode === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = savedNode;
+      if (savedOrigin !== undefined) process.env.STOREFRONT_ORIGIN = savedOrigin;
+    }
+  });
+
+  test("Settings > Domains names the hosted domain as the primary, verified and connected the moment the shop exists, with no self-CNAME; host-routed endpoints answer at once, and a later cm.shop.domain_set stays idempotent", async () => {
+    const hosted = platformShopRoutes(t.db, PLATFORM_KEY, undefined, { env: { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED } });
+    const h = handle("dom");
+    const made = await platform("POST", "/shops", { name: "Dom", handle: h }, hosted);
+    assert.equal(made.status, 201, JSON.stringify(made.json));
+    const { orgId, staffKey } = made.json;
+    const host = `${h}.${HOSTED}`;
+    // Before any cm.shop.domain_set: the hosted permanent domain is already primary, verified and connected, so the page shows no self-CNAME.
+    const seeded = await staff(orgId, staffKey, "GET", "/domains");
+    assert.equal(seeded.status, 200, JSON.stringify(seeded.json));
+    assert.equal(seeded.json.primary, host);
+    assert.equal(seeded.json.apiHost, host);
+    const primary = seeded.json.domains.find((d: Json) => d.host === host);
+    assert.deepEqual(primary, { host, primary: true, status: "connected", verified: true, records: [] });
+    // Host-routed endpoints answer on the hosted domain the moment the shop is created, with no separate cm.shop.domain_set round trip.
+    const site = await app.request(`https://${host}/sitemap.xml`);
+    assert.equal(site.status, 200, await site.clone().text());
+    // A subsequent cm.shop.domain_set { host, verified: true } stays idempotent (200): the row is already verified.
+    const bound = await platform("POST", `/shops/${orgId}/domains`, { host, verified: true }, hosted);
+    assert.equal(bound.status, 200, JSON.stringify(bound.json));
+    const stillConnected = await staff(orgId, staffKey, "GET", "/domains");
+    assert.equal(stillConnected.json.domains.find((d: Json) => d.host === host).status, "connected");
+  });
+
+  test("an explicit external myshopifyDomain outside the suffix starts with an empty settings row", async () => {
+    const hosted = platformShopRoutes(t.db, PLATFORM_KEY, undefined, { env: { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED } });
+    const external = `external-${randomBytes(3).toString("hex")}.other.com`;
+    const made = await platform("POST", "/shops", { name: "External", handle: handle("ext"), myshopifyDomain: external }, hosted);
+    assert.equal(made.status, 201, JSON.stringify(made.json));
+    const [row] = await t.db.select({ s: shopSettingsRows.settings }).from(shopSettingsRows).where(eq(shopSettingsRows.orgId, made.json.orgId));
+    assert.deepEqual(row.s, {});
+  });
+
+  test("without a suffix (the default myshopify.com), the settings row is empty: self-hosted callers are unchanged", async () => {
+    const h = handle("def");
+    const made = await platform("POST", "/shops", { name: "Default", handle: h });
+    assert.equal(made.status, 201, JSON.stringify(made.json));
+    const [row] = await t.db.select({ s: shopSettingsRows.settings }).from(shopSettingsRows).where(eq(shopSettingsRows.orgId, made.json.orgId));
+    assert.deepEqual(row.s, {});
+  });
+
+  test("a shop owner can override the seeded urls through PATCH /settings", async () => {
+    const hosted = platformShopRoutes(t.db, PLATFORM_KEY, undefined, { env: { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED } });
+    const h = handle("patch");
+    const made = await platform("POST", "/shops", { name: "Patch", handle: h }, hosted);
+    assert.equal(made.status, 201, JSON.stringify(made.json));
+    const { orgId, staffKey } = made.json;
+    const next = { publicUrl: "https://api.custom.example", storefrontUrl: "https://www.custom.example", storefrontOrigin: "https://www.custom.example" };
+    const patch = await staff(orgId, staffKey, "PATCH", "/settings", { urls: next });
+    assert.equal(patch.status, 200, JSON.stringify(patch.json));
+    const [row] = await t.db.select({ s: shopSettingsRows.settings }).from(shopSettingsRows).where(eq(shopSettingsRows.orgId, orgId));
+    assert.equal(row.s["urls.publicUrl"], next.publicUrl);
+    assert.equal(row.s["urls.storefrontUrl"], next.storefrontUrl);
+    assert.equal(row.s["urls.storefrontOrigin"], next.storefrontOrigin);
+  });
+
+  // The same reserved-suffix guard cm.shop.domain_set enforces (ARCHWAY_RESERVED_DOMAIN_SUFFIXES, localhost, local, internal, invalid, test in prod)
+  // is enforced here too: a hosted permanent domain that domain_set would refuse is never auto-bound as verified, and no URL settings are seeded.
+  // The shop is still created; it just keeps the empty settings row and no shopDomains row.
+  test("a hosted permanent domain that domain_set would refuse (reserved) is never auto-bound and seeds no urls", async () => {
+    const hosted = platformShopRoutes(t.db, PLATFORM_KEY, undefined, {
+      env: { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED, ARCHWAY_RESERVED_DOMAIN_SUFFIXES: HOSTED },
+    });
+    const h = handle("reserved");
+    const made = await platform("POST", "/shops", { name: "Reserved", handle: h }, hosted);
+    assert.equal(made.status, 201, JSON.stringify(made.json));
+    assert.equal(made.json.myshopifyDomain, `${h}.${HOSTED}`);
+    const [row] = await t.db.select({ s: shopSettingsRows.settings }).from(shopSettingsRows).where(eq(shopSettingsRows.orgId, made.json.orgId));
+    assert.deepEqual(row.s, {}, "a host domain_set would refuse is never auto-bound; urls stay empty");
+    const domRows = await t.db.select({ host: shopDomains.host }).from(shopDomains).where(eq(shopDomains.orgId, made.json.orgId));
+    assert.deepEqual(domRows, [], "no verified shopDomains row is inserted");
+  });
+
+  // The executor's `cm.shop.create` `params` are strictly { name, handle, currency, country, myshopifyDomain } — the seed decision is read from env,
+  // never from params — so an idempotency-key replay matches the stored paramsSha256 and returns the first response, with no 409. The replay also
+  // holds if ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX changes between the first POST and the retry.
+  test("an idempotency-key replay returns the first response (no 409), under the original suffix and if the suffix is retired after", async () => {
+    const h = handle("replay");
+    const hostedDomain = `${h}.${HOSTED}`;
+    const key = randomUUID();
+    const body = JSON.stringify({ name: "Replay", handle: h, myshopifyDomain: hostedDomain });
+    const first = await (platformShopRoutes(t.db, PLATFORM_KEY, undefined, { env: { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED } }))
+      .request("/admin/v1/platform/shops", { method: "POST", headers: { authorization: `Bearer ${PLATFORM_KEY}`, "content-type": "application/json", "idempotency-key": key }, body });
+    assert.equal(first.status, 201, await first.clone().text());
+    const firstBody = (await first.json()) as Json;
+    const sameSuffix = await (platformShopRoutes(t.db, PLATFORM_KEY, undefined, { env: { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED } }))
+      .request("/admin/v1/platform/shops", { method: "POST", headers: { authorization: `Bearer ${PLATFORM_KEY}`, "content-type": "application/json", "idempotency-key": key }, body });
+    assert.equal(sameSuffix.status, 201, await sameSuffix.clone().text());
+    assert.equal(((await sameSuffix.json()) as Json).orgId, firstBody.orgId, "a replay under the same suffix returns the first orgId");
+    const retiredSuffix = await (platformShopRoutes(t.db, PLATFORM_KEY, undefined, { env: {} }))
+      .request("/admin/v1/platform/shops", { method: "POST", headers: { authorization: `Bearer ${PLATFORM_KEY}`, "content-type": "application/json", "idempotency-key": key }, body });
+    assert.equal(retiredSuffix.status, 201, await retiredSuffix.clone().text());
+    assert.equal(((await retiredSuffix.json()) as Json).orgId, firstBody.orgId, "a replay after the suffix was retired still returns the first orgId");
+    const reqId = first.headers.get("x-governance-request");
+    assert.ok(reqId, "governance request id recorded");
+    const { rows: [ledgerRow] } = await t.pool.query<{ params: Record<string, unknown> }>("select params from base.cm__gov_requests where id = $1", [reqId]);
+    assert.deepEqual(ledgerRow?.params, { name: "Replay", handle: h, currency: "USD", country: "US", myshopifyDomain: hostedDomain }, "ledger params match the pre-deploy 5-field shape");
+  });
+
+  // A request held for approval runs under the executor's current env. If the canonical suffix is still active when `runApproved` fires, the URLs
+  // are seeded and the verified shopDomains row is inserted; if it was retired before the run, the shop is still created but with an empty settings
+  // row and no shopDomains row (fail closed: never seed or bind a zone the deployment no longer owns).
+  test("a held cm.shop.create seeds when run under the matching suffix, and stays unseeded if the suffix was retired before runApproved", async () => {
+    const requester = { orgId: PLATFORM_ORG, kind: "person", id: "platform-admin", display: "Platform admin", role: "owner", requireApproval: true } as const;
+    const approver = { orgId: PLATFORM_ORG, kind: "person", id: `approver-${randomBytes(3).toString("hex")}`, display: "Approver", role: "staff" } as const;
+    const owner = { orgId: PLATFORM_ORG, kind: "person", id: `owner-${randomBytes(3).toString("hex")}`, display: "Owner", role: "owner" } as const;
+    for (const retire of [false, true]) {
+      const h = handle(retire ? "held-retired" : "held-active");
+      const params = shopInput({ name: "Held", handle: h }, { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED });
+      const planned = runtimeFor(t.db, standaloneGovernance(t.db), { domainEnv: { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED } });
+      const asked = await governed(planned, { action: "cm.shop.create", params, actor: requester, idempotencyKey: randomUUID() });
+      assert.equal(asked.kind, "pending", JSON.stringify(asked));
+      const decided = await decideAndRun(planned, PLATFORM_ORG, asked.request.id, approver, "approve");
+      assert.equal(decided.kind, "waiting", JSON.stringify(decided));
+      const runner = runtimeFor(t.db, standaloneGovernance(t.db), { domainEnv: retire ? {} : { ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: HOSTED } });
+      const ran = await runApproved(runner, PLATFORM_ORG, asked.request.id, owner);
+      assert.equal(ran.kind, "executed", JSON.stringify(ran));
+      const { orgId: newId } = (ran as { result: { body: Json } }).result.body;
+      const [settings] = await t.db.select({ s: shopSettingsRows.settings }).from(shopSettingsRows).where(eq(shopSettingsRows.orgId, newId));
+      const domRows = await t.db.select({ host: shopDomains.host, verified: shopDomains.verified }).from(shopDomains).where(eq(shopDomains.orgId, newId));
+      if (retire) {
+        assert.deepEqual(settings.s, {}, "a suffix retired before runApproved never seeds URL defaults");
+        assert.deepEqual(domRows, [], "a retired suffix never binds a verified shopDomains row");
+      } else {
+        const origin = `https://${h}.${HOSTED}`;
+        assert.deepEqual(settings.s, { "urls.publicUrl": origin, "urls.storefrontUrl": origin, "urls.storefrontOrigin": origin });
+        assert.deepEqual(domRows, [{ host: `${h}.${HOSTED}`, verified: true }]);
+      }
+    }
   });
 });

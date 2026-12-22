@@ -16,6 +16,7 @@ import { applySecret, applySettings } from "./admin.ts";
 import { shopCurrency } from "./currency.ts";
 import { destroyShopDeks, rotateShopDek } from "./shop-keys.ts";
 import { detailFields, detailsDigest, detailsInput, detailsVersion, recipientsDigest, requireRecipientDigest, withRecipientsDigest } from "./details.ts";
+import { ignoredReason } from "./settings.ts";
 
 import { PLATFORM_ORG } from "./platform-org.ts";
 
@@ -107,6 +108,24 @@ async function queue(tx: Tx, orgId: string, topic: string, payload: unknown) {
   await tx.insert(outbox).values({ orgId, id: randomUUIDv7(), topic, payload });
 }
 
+/**
+ * The origin cm.shop.create seeds for a new shop whose permanent domain is under the deployment's canonical suffix, else null: a shop whose domain
+ * is outside the suffix (the default myshopify.com, or an external one the caller named) keeps the empty settings row. The reserved-suffix check is
+ * the same one cm.shop.domain_set enforces, so a host domain_set would refuse (localhost, local, internal, invalid, test in prod, and any suffix the
+ * operator added through ARCHWAY_RESERVED_DOMAIN_SUFFIXES) is never auto-bound here either. A malformed canonical suffix or reserved-suffix env is a
+ * WriteError(409) and propagates; a UserError from a reserved host means do not seed, do not bind.
+ */
+function hostedDefaultOrigin(domain: string, env: Record<string, string | undefined>): string | null {
+  if (!env.ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX?.trim()) return null;
+  const suffix = canonicalShopDomainSuffix(env);
+  if (!domain.endsWith("." + suffix)) return null;
+  try { domainInput({ host: domain, verified: true }, env); }
+  catch (err) { if (err instanceof UserError) return null; throw err; }
+  const origin = "https://" + domain;
+  if (ignoredReason("urls.storefrontOrigin", origin) !== null) return null;
+  return origin;
+}
+
 export function shopExecutors(write: Write, env: Record<string, string | undefined> = process.env): Executors {
   return {
     "cm.shop.details_update": write(200, async (tx, orgId, params) => {
@@ -149,7 +168,19 @@ export function shopExecutors(write: Write, env: Record<string, string | undefin
     "cm.shop.create": async (ctx, p) => {
       requirePlatform(ctx);
       const { db } = ctx;
-      const input = shopInput(p);
+      const input = shopInput(p, env);
+      // When the deployment has its own canonical zone and this shop's permanent domain is a subdomain under it, the shop's URLs can be minted from
+      // that domain: so the Storefront API, Settings > Domains and checkout links work the moment the shop is created, with no hand-run backfill of
+      // base.cm__shop_settings. A shop whose permanent domain is not under the zone (an external one the caller named, or the default
+      // myshopify.com) keeps the empty row, so self-hosted deployments and existing callers are unchanged. The decision is read from the executor's
+      // current env, never from the request body: a caller that put seedHostedOrigin in the POST body cannot force seeding; a request held through
+      // the ledger and a retried idempotency-key replay do not carry the field in `params`, so `paramsSha256` stays unchanged. If the suffix was
+      // retired while a request was pending, not seeding and not binding a retired zone fails closed: the shop is still created, but with an empty
+      // settings row and no verified shopDomains row.
+      const origin = hostedDefaultOrigin(input.myshopifyDomain, env);
+      const defaultSettings: Record<string, string> = origin !== null
+        ? { "urls.publicUrl": origin, "urls.storefrontUrl": origin, "urls.storefrontOrigin": origin }
+        : {};
       // The new shop's rows are tenant rows of the new org: the transaction is bound to it, not to the platform actor's org.
       const newId = randomUUIDv7();
       return withTx(db, async tx => {
@@ -167,7 +198,10 @@ export function shopExecutors(write: Write, env: Record<string, string | undefin
           if (handleTaken) throw new UserError(409, "Shop handle already exists", { field: "handle", code: "TAKEN" });
           throw new UserError(409, "Shop domain already exists", { field: "myshopifyDomain", code: "TAKEN" });
         }
-        await tx.insert(shopSettingsRows).values({ orgId: newId });
+        await tx.insert(shopSettingsRows).values({ orgId: newId, settings: defaultSettings });
+        // The hosted permanent domain is this shop's own by construction: binding it verified here removes the self-CNAME placeholder from Settings >
+        // Domains and lets host-routed endpoints answer at once, with no later cm.shop.domain_set round trip.
+        if (origin !== null) await tx.insert(shopDomains).values({ orgId: newId, host: input.myshopifyDomain, verified: true });
         const staff = await createKey(tx, { orgId: newId, kind: "person", role: "owner", display: "Shop owner" });
         await queue(tx, newId, "shop/create", { orgId: newId, handle: input.handle });
         return { status: 201, body: { orgId: newId, ...input }, once: { staffKey: staff.key, storefrontToken, privateStorefrontToken } };
