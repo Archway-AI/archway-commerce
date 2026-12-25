@@ -4,9 +4,9 @@ name: preview-cron
 # This workflow calls them instead. GitHub may delay or skip a scheduled run when it is busy, and it runs scheduled workflows only
 # from the default branch. A failed run is the alert: it means a call was not 2xx, the sweep found a paid checkout with no order,
 # or the sweep could not settle a checkout, or a delivery route (outbox, email, webhooks, server events) reported a failed row. The log shows only routes, statuses and counts.
+# Scheduled runs are disabled on the public repository (no preview deployment configured;
+# avoids 48 dormant triggers/day while preserving manual workflow_dispatch).
 on:
-  schedule:
-    - cron: "*/30 * * * *"  # every 30 minutes: each run bills at least one Actions minute on a private repo
   workflow_dispatch:
 
 permissions:
