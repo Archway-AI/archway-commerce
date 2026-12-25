@@ -1,11 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { Mail, ShoppingBag } from "lucide-react";
+import { Mail } from "lucide-react";
 import { PlainBadge } from "../../../../components/badges.tsx";
 import { DetailLayout } from "../../../../components/detail.tsx";
 import { Page } from "../../../../components/page.tsx";
 import {
+  buildRecoveryCartUrl,
   checkoutStatusMeta,
   emailStatusMeta,
   recoveryStatusMeta,
@@ -16,7 +17,9 @@ import { formatMoney } from "../../../../lib/format.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { longDateTime } from "../../../../lib/relative.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
+import { CopyCheckoutUrlButton } from "./copy-checkout-url.tsx";
 import { AbandonedRecoveryActions } from "./recovery-actions.tsx";
+import { AbandonedOpsCard } from "./staff-note-card.tsx";
 
 export const metadata: Metadata = { title: "Abandoned checkout" };
 export const dynamic = "force-dynamic";
@@ -46,9 +49,10 @@ export default async function AbandonedCheckoutDetailPage({
   const session = await requireServerSession();
   const { id } = await params;
 
-  const [res, timeZone] = await Promise.all([
+  const [res, timeZone, domainsRes] = await Promise.all([
     engineOrgFetch<AbandonedCheckoutDetailResponse>(session, `/abandoned-checkouts/${encodeURIComponent(id)}`),
     getShopTimezone(session),
+    engineOrgFetch<{ primary: string | null }>(session, "/domains?view=summary"),
   ]);
 
   if (!res.ok && res.status === 404) notFound();
@@ -56,7 +60,6 @@ export default async function AbandonedCheckoutDetailPage({
     return (
       <Page
         title="Abandoned checkout"
-        icon={ShoppingBag}
         breadcrumb={[{ label: "Abandoned checkouts", href: "/abandoned-checkouts" }]}
       >
         <div role="alert" className="banner banner-err">
@@ -72,18 +75,25 @@ export default async function AbandonedCheckoutDetailPage({
   const sessionBadge = checkoutStatusMeta(checkout.checkoutStatus);
   const addressLines = formatAddressLines(checkout.deliveryAddress);
   const money = (minor: string) => formatMoney(minor, checkout.currency);
+  const cartRecoveryUrl = buildRecoveryCartUrl(domainsRes.ok ? domainsRes.data.primary : null, checkout.checkoutNumber);
 
   return (
     <Page
       title={`Checkout ${checkout.checkoutNumber}`}
-      titleInContent
-      icon={ShoppingBag}
       breadcrumb={[{ label: "Abandoned checkouts", href: "/abandoned-checkouts" }]}
+      secondary={[
+        ...(cartRecoveryUrl ? [<CopyCheckoutUrlButton key="copy-url" url={cartRecoveryUrl} />] : []),
+        ...(session.principal.role !== "agent"
+          ? [{ label: "Create checkout link", action: "checkout_links.create", href: "/checkout-links/new" }]
+          : []),
+      ]}
       badges={
         <>
           <PlainBadge label={recovery.label} tone={recovery.tone} />
           <PlainBadge label={`Email: ${email.label}`} tone={email.tone} />
           <PlainBadge label={`Session: ${sessionBadge.label}`} tone={sessionBadge.tone} />
+          {checkout.blocked && <PlainBadge label="Blocked" tone="critical" />}
+          {checkout.archived && <PlainBadge label="Archived" tone="neutral" />}
         </>
       }
       subtitle={`Last activity ${longDateTime(checkout.lastActivityAt, timeZone)}${recovery.detail ? ` · ${recovery.detail}` : ""}`}
@@ -91,6 +101,12 @@ export default async function AbandonedCheckoutDetailPage({
       <DetailLayout
         main={
           <div className="space-y-4">
+            {checkout.blocked && (
+              <div role="status" className="banner banner-warn">
+                <strong>Blocked:</strong>{" "}
+                {checkout.blockedReason ?? "Recovery email delivery failed or this checkout was flagged as blocked."}
+              </div>
+            )}
             <section className={card} aria-labelledby="abandoned-items-heading">
               <div className="flex items-center justify-between gap-2">
                 <h2 id="abandoned-items-heading" className={cardTitle}>
@@ -231,6 +247,14 @@ export default async function AbandonedCheckoutDetailPage({
         }
         aside={
           <div className="space-y-4">
+            <AbandonedOpsCard
+              checkoutId={checkout.id}
+              initialNote={checkout.staffNote ?? null}
+              initialArchived={Boolean(checkout.archived)}
+              principalRole={session.principal.role}
+              principalKind={session.principal.kind}
+            />
+
             <section className={card} aria-labelledby="abandoned-customer-heading">
               <h2 id="abandoned-customer-heading" className={cardTitle}>
                 Customer
@@ -299,6 +323,14 @@ export default async function AbandonedCheckoutDetailPage({
                   <div>
                     <dt className="text-muted">Payment session</dt>
                     <dd className="break-all font-mono text-[11px] text-fg">{checkout.stripeSessionId}</dd>
+                  </div>
+                )}
+                {cartRecoveryUrl && (
+                  <div>
+                    <dt className="text-muted">Storefront cart URL</dt>
+                    <dd className="mt-0.5">
+                      <CopyCheckoutUrlButton url={cartRecoveryUrl} compact />
+                    </dd>
                   </div>
                 )}
               </dl>

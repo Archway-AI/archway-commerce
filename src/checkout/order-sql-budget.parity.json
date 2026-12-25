@@ -120,7 +120,8 @@
     "taxCalculationId": null,
     "taxTransactionId": null,
     "shopifyHistory": null,
-    "tipMinor": "0n"
+    "tipMinor": "0n",
+    "storeCreditMinor": "0n"
    }
   },
   "order": {
@@ -241,7 +242,8 @@
    "taxCalculationId": null,
    "taxTransactionId": null,
    "shopifyHistory": null,
-   "tipMinor": "0n"
+   "tipMinor": "0n",
+   "storeCreditMinor": "0n"
   },
   "lines": [
    {
@@ -254,6 +256,7 @@
     "variantTitle": "Small",
     "sku": null,
     "shopifyLinePosition": null,
+    "shipmentGroupKey": null,
     "sellingPlanId": null,
     "quantity": 2,
     "unitPriceMinor": "2000n",
@@ -365,7 +368,7 @@
    {
     "code": "SAVE10",
     "used": 1,
-    "version": 2
+    "version": 1
    }
   ],
   "checkout": {
@@ -386,14 +389,16 @@
     "orderId": "<id>",
     "locationId": "<id>",
     "returnId": null,
-    "requestStatus": "unsubmitted",
-    "requestMessage": null,
     "status": "open",
     "createdAt": "<ts>",
     "updatedAt": "<ts>",
     "version": 1,
     "fulfillAt": null,
     "deliveryMethod": "SHIPPING",
+    "requestStatus": "unsubmitted",
+    "requestMessage": null,
+    "shippingLineId": "<id>",
+    "shipmentGroupKey": null,
     "lines": [
      {
       "orgId": "<id>",
@@ -581,9 +586,9 @@
      "created_at": "<ts>",
      "risk_level": "medium",
      "provider_title": "Archway",
+     "order_risk_level": "medium",
      "previous_risk_level": null,
-     "admin_graphql_api_order_id": "gid://shopify/Order/1000000000000007",
-     "order_risk_level": "medium"
+     "admin_graphql_api_order_id": "gid://shopify/Order/1000000000000007"
     },
     "email": null
    }
@@ -710,7 +715,8 @@
     "taxCalculationId": null,
     "taxTransactionId": null,
     "shopifyHistory": null,
-    "tipMinor": "0n"
+    "tipMinor": "0n",
+    "storeCreditMinor": "0n"
    }
   },
   "order": {
@@ -831,7 +837,8 @@
    "taxCalculationId": null,
    "taxTransactionId": null,
    "shopifyHistory": null,
-   "tipMinor": "0n"
+   "tipMinor": "0n",
+   "storeCreditMinor": "0n"
   },
   "lines": [
    {
@@ -844,6 +851,7 @@
     "variantTitle": "Large",
     "sku": null,
     "shopifyLinePosition": null,
+    "shipmentGroupKey": null,
     "sellingPlanId": null,
     "quantity": 2,
     "unitPriceMinor": "1000n",
@@ -873,6 +881,7 @@
     "variantTitle": "Medium",
     "sku": null,
     "shopifyLinePosition": null,
+    "shipmentGroupKey": null,
     "sellingPlanId": null,
     "quantity": 3,
     "unitPriceMinor": "1500n",
@@ -902,6 +911,7 @@
     "variantTitle": "Small",
     "sku": null,
     "shopifyLinePosition": null,
+    "shipmentGroupKey": null,
     "sellingPlanId": null,
     "quantity": 1,
     "unitPriceMinor": "2000n",
@@ -1037,7 +1047,7 @@
    {
     "code": "SAVE10",
     "used": 2,
-    "version": 3
+    "version": 1
    }
   ],
   "checkout": {
@@ -1058,14 +1068,16 @@
     "orderId": "<id>",
     "locationId": "<id>",
     "returnId": null,
-    "requestStatus": "unsubmitted",
-    "requestMessage": null,
     "status": "open",
     "createdAt": "<ts>",
     "updatedAt": "<ts>",
     "version": 1,
     "fulfillAt": null,
     "deliveryMethod": "SHIPPING",
+    "requestStatus": "unsubmitted",
+    "requestMessage": null,
+    "shippingLineId": "<id>",
+    "shipmentGroupKey": null,
     "lines": [
      {
       "orgId": "<id>",
@@ -1311,9 +1323,9 @@
      "created_at": "<ts>",
      "risk_level": "medium",
      "provider_title": "Archway",
+     "order_risk_level": "medium",
      "previous_risk_level": null,
-     "admin_graphql_api_order_id": "gid://shopify/Order/1000000000000009",
-     "order_risk_level": "medium"
+     "admin_graphql_api_order_id": "gid://shopify/Order/1000000000000009"
     },
     "email": null
    }
@@ -1440,7 +1452,8 @@
     "taxCalculationId": null,
     "taxTransactionId": null,
     "shopifyHistory": null,
-    "tipMinor": "0n"
+    "tipMinor": "0n",
+    "storeCreditMinor": "0n"
    }
   },
   "order": {
@@ -1561,7 +1574,8 @@
    "taxCalculationId": null,
    "taxTransactionId": null,
    "shopifyHistory": null,
-   "tipMinor": "0n"
+   "tipMinor": "0n",
+   "storeCreditMinor": "0n"
   },
   "lines": [
    {
@@ -1574,6 +1588,7 @@
     "variantTitle": "Large",
     "sku": null,
     "shopifyLinePosition": null,
+    "shipmentGroupKey": null,
     "sellingPlanId": "1000000000000005n",
     "quantity": 1,
     "unitPriceMinor": "820n",
@@ -1603,6 +1618,7 @@
     "variantTitle": "Small",
     "sku": null,
     "shopifyLinePosition": null,
+    "shipmentGroupKey": null,
     "sellingPlanId": "1000000000000005n",
     "quantity": 2,
     "unitPriceMinor": "2019n",
@@ -1715,7 +1731,7 @@
    {
     "code": "SAVE10",
     "used": 2,
-    "version": 3
+    "version": 1
    }
   ],
   "checkout": {
@@ -1736,14 +1752,16 @@
     "orderId": "<id>",
     "locationId": "<id>",
     "returnId": null,
-    "requestStatus": "unsubmitted",
-    "requestMessage": null,
     "status": "open",
     "createdAt": "<ts>",
     "updatedAt": "<ts>",
     "version": 1,
     "fulfillAt": null,
     "deliveryMethod": "SHIPPING",
+    "requestStatus": "unsubmitted",
+    "requestMessage": null,
+    "shippingLineId": "<id>",
+    "shipmentGroupKey": null,
     "lines": [
      {
       "orgId": "<id>",
@@ -2076,9 +2094,9 @@
      "created_at": "<ts>",
      "risk_level": "low",
      "provider_title": "Archway",
+     "order_risk_level": "low",
      "previous_risk_level": null,
-     "admin_graphql_api_order_id": "gid://shopify/Order/1000000000000012",
-     "order_risk_level": "low"
+     "admin_graphql_api_order_id": "gid://shopify/Order/1000000000000012"
     },
     "email": null
    }
@@ -2205,7 +2223,8 @@
     "taxCalculationId": null,
     "taxTransactionId": null,
     "shopifyHistory": null,
-    "tipMinor": "0n"
+    "tipMinor": "0n",
+    "storeCreditMinor": "0n"
    }
   },
   "order": {
@@ -2326,7 +2345,8 @@
    "taxCalculationId": null,
    "taxTransactionId": null,
    "shopifyHistory": null,
-   "tipMinor": "0n"
+   "tipMinor": "0n",
+   "storeCreditMinor": "0n"
   },
   "lines": [
    {
@@ -2339,6 +2359,7 @@
     "variantTitle": "Small",
     "sku": null,
     "shopifyLinePosition": null,
+    "shipmentGroupKey": null,
     "sellingPlanId": null,
     "quantity": 2,
     "unitPriceMinor": "2000n",
@@ -2450,7 +2471,7 @@
    {
     "code": "SAVE10",
     "used": 2,
-    "version": 3
+    "version": 1
    }
   ],
   "checkout": {
@@ -2471,14 +2492,16 @@
     "orderId": "<id>",
     "locationId": "<id>",
     "returnId": null,
-    "requestStatus": "unsubmitted",
-    "requestMessage": null,
     "status": "open",
     "createdAt": "<ts>",
     "updatedAt": "<ts>",
     "version": 1,
     "fulfillAt": null,
     "deliveryMethod": "SHIPPING",
+    "requestStatus": "unsubmitted",
+    "requestMessage": null,
+    "shippingLineId": "<id>",
+    "shipmentGroupKey": null,
     "lines": [
      {
       "orgId": "<id>",
@@ -2643,7 +2666,8 @@
     "taxCalculationId": null,
     "taxTransactionId": null,
     "shopifyHistory": null,
-    "tipMinor": "0n"
+    "tipMinor": "0n",
+    "storeCreditMinor": "0n"
    }
   },
   "order": {
@@ -2764,7 +2788,8 @@
    "taxCalculationId": null,
    "taxTransactionId": null,
    "shopifyHistory": null,
-   "tipMinor": "0n"
+   "tipMinor": "0n",
+   "storeCreditMinor": "0n"
   },
   "lines": [
    {
@@ -2777,6 +2802,7 @@
     "variantTitle": "Large",
     "sku": null,
     "shopifyLinePosition": null,
+    "shipmentGroupKey": null,
     "sellingPlanId": null,
     "quantity": 1,
     "unitPriceMinor": "1000n",
@@ -2806,6 +2832,7 @@
     "variantTitle": "Medium",
     "sku": null,
     "shopifyLinePosition": null,
+    "shipmentGroupKey": null,
     "sellingPlanId": null,
     "quantity": 1,
     "unitPriceMinor": "1500n",
@@ -2835,6 +2862,7 @@
     "variantTitle": "Small",
     "sku": null,
     "shopifyLinePosition": null,
+    "shipmentGroupKey": null,
     "sellingPlanId": null,
     "quantity": 2,
     "unitPriceMinor": "2000n",
@@ -2963,7 +2991,7 @@
    {
     "code": "SAVE10",
     "used": 2,
-    "version": 3
+    "version": 1
    }
   ],
   "checkout": {
@@ -2984,14 +3012,16 @@
     "orderId": "<id>",
     "locationId": "<id>",
     "returnId": null,
-    "requestStatus": "unsubmitted",
-    "requestMessage": null,
     "status": "open",
     "createdAt": "<ts>",
     "updatedAt": "<ts>",
     "version": 1,
     "fulfillAt": null,
     "deliveryMethod": "SHIPPING",
+    "requestStatus": "unsubmitted",
+    "requestMessage": null,
+    "shippingLineId": "<id>",
+    "shipmentGroupKey": null,
     "lines": [
      {
       "orgId": "<id>",
@@ -3251,9 +3281,9 @@
      "created_at": "<ts>",
      "risk_level": "medium",
      "provider_title": "Archway",
+     "order_risk_level": "medium",
      "previous_risk_level": null,
-     "admin_graphql_api_order_id": "gid://shopify/Order/1000000000000016",
-     "order_risk_level": "medium"
+     "admin_graphql_api_order_id": "gid://shopify/Order/1000000000000016"
     },
     "email": null
    }

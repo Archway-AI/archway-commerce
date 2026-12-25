@@ -1,0 +1,464 @@
+// End-to-end PG18 + Hono HTTP tests for `archway.app.v1` GitHub-repo app inspect,
+// SHA-pinned install (zero-host Wasm+Blocks+Pixels+Metafields and OAuth+Webhooks),
+// capability-diff re-consent upgrades, and cascade uninstall preserving merchant resources.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { after, before, describe, test } from "node:test";
+import { ADMIN_TOKEN, mockShop } from "../content/test-support.ts";
+import type { MockShop } from "../content/test-support.ts";
+import { createKey } from "../governance/keys.ts";
+import { settleWebhookDeliveries } from "../events/webhooks.ts";
+import type { EventsConfig } from "../events/webhooks.ts";
+import { resolveAppToken } from "./store.ts";
+
+const KEY = "test-webhook-key-not-a-secret";
+const SAMPLE_WASM = readFileSync(
+  new URL("../../tests/fixtures/discount-function/discount_function.wasm", import.meta.url),
+);
+const SAMPLE_WASM_SHA = createHash("sha256").update(SAMPLE_WASM).digest("hex");
+const SAMPLE_QUERY = readFileSync(
+  new URL("../../tests/fixtures/discount-function/src/cart_lines_discounts_generate_run.graphql", import.meta.url),
+  "utf8",
+);
+const PIXEL_V1 = "analytics.subscribe('checkout_completed', (e) => { void e.id; });\n";
+const PIXEL_V1_SHA = createHash("sha256").update(PIXEL_V1).digest("hex");
+const PIXEL_V2 = "analytics.subscribe('checkout_completed', (e) => { void e.id; void e.timestamp; });\n";
+const PIXEL_V2_SHA = createHash("sha256").update(PIXEL_V2).digest("hex");
+
+const BLOCK_V1 = JSON.stringify({
+  id: "vip-callout",
+  slot: "after_order_summary",
+  order: 5,
+  enabled: true,
+  type: "callout_banner",
+  tone: "info",
+  title: "VIP Tier Savings",
+  body: "Member discount applied automatically.",
+});
+const BLOCK_V2 = JSON.stringify({
+  id: "vip-callout",
+  slot: "after_order_summary",
+  order: 5,
+  enabled: true,
+  type: "callout_banner",
+  tone: "success",
+  title: "VIP Tier Savings v2",
+  body: "Updated automatic member benefit.",
+});
+
+const SHA_V1 = "1".repeat(40);
+const SHA_V2 = "2".repeat(40);
+const SHA_OAUTH = "3".repeat(40);
+const SHA_CONSOLE_ONLY = "4".repeat(40);
+
+function makeManifestV1() {
+  return {
+    schema: "archway.app.v1",
+    slug: "northwind-vip",
+    name: "Northwind VIP",
+    version: "1.0.0",
+    description: "Zero-host Wasm discount, checkout callout, pixel, and customer metafield.",
+    developer: { name: "Northwind Labs", url: "https://northwind.example.com" },
+    extends: {
+      commerce: {
+        required: true,
+        functions: [
+          {
+            handle: "northwind-vip-discount",
+            title: "Northwind VIP Discount",
+            target: "cart.lines.discounts.generate.run",
+            discountClasses: ["PRODUCT", "ORDER"],
+            wasm: "dist/vip.wasm",
+            sha256: SAMPLE_WASM_SHA,
+            inputQuery: "functions/input.graphql",
+            defaultConfiguration: { percentOff: 10 },
+          },
+        ],
+        checkoutBlocks: ["blocks/vip.json"],
+        pixels: [
+          {
+            handle: "northwind-vip-pixel",
+            title: "Northwind VIP Pixel",
+            source: "pixels/vip.js",
+            sha256: PIXEL_V1_SHA,
+          },
+        ],
+        metafields: [
+          {
+            ownerType: "CUSTOMER",
+            key: "vip_level",
+            type: "single_line_text_field",
+            name: "VIP Level",
+          },
+        ],
+      },
+    },
+  };
+}
+
+function makeManifestV2() {
+  const base = makeManifestV1();
+  return {
+    ...base,
+    version: "2.0.0",
+    extends: {
+      commerce: {
+        ...base.extends.commerce,
+        oauth: {
+          appUrl: "https://vip.northwind.example.com",
+          redirectUrls: ["https://vip.northwind.example.com/auth/cb"],
+          scopes: ["read_orders", "read_customers"],
+        },
+        webhooks: [{ topic: "orders/paid", path: "/webhooks/orders-paid" }],
+        pixels: [
+          {
+            handle: "northwind-vip-pixel",
+            title: "Northwind VIP Pixel",
+            source: "pixels/vip.js",
+            sha256: PIXEL_V2_SHA,
+          },
+        ],
+      },
+    },
+  };
+}
+
+function makeOAuthManifest() {
+  return {
+    schema: "archway.app.v1",
+    slug: "northwind-sync",
+    name: "Northwind Order Sync",
+    version: "1.1.0",
+    description: "OAuth order webhook sync app.",
+    developer: { name: "Northwind Labs" },
+    extends: {
+      commerce: {
+        required: true,
+        oauth: {
+          appUrl: "https://sync.northwind.example.com",
+          redirectUrls: ["https://sync.northwind.example.com/auth/cb"],
+          complianceUrls: {
+            customersDataRequest: "https://sync.northwind.example.com/compliance/data",
+            customersRedact: "https://sync.northwind.example.com/compliance/redact",
+            shopRedact: "https://sync.northwind.example.com/compliance/shop",
+          },
+          scopes: ["read_orders", "read_customers"],
+        },
+        webhooks: [{ topic: "orders/create", path: "/webhooks/orders-create" }],
+      },
+    },
+  };
+}
+
+function makeConsoleOnlyManifest() {
+  return {
+    schema: "archway.app.v1",
+    slug: "console-bi-only",
+    name: "Console BI Only",
+    version: "1.0.0",
+    description: "Console-only BI app with no Commerce extension.",
+    developer: { name: "Northwind Labs" },
+    console: {
+      group: "data",
+      storeScope: "optional",
+      studioUrl: "https://bi.northwind.example.com",
+      redirectUris: ["https://bi.northwind.example.com/cb"],
+      allowedRoles: ["owner", "admin"],
+    },
+    extends: {},
+  };
+}
+
+function createFakeGithubFetch(): typeof fetch {
+  const manifestV1 = JSON.stringify(makeManifestV1());
+  const manifestV2 = JSON.stringify(makeManifestV2());
+  const manifestOAuth = JSON.stringify(makeOAuthManifest());
+  const manifestConsole = JSON.stringify(makeConsoleOnlyManifest());
+
+  const routes: Record<string, string | Uint8Array> = {
+    "https://api.github.com/repos/northwind/vip-app/commits/v1.0.0": JSON.stringify({ sha: SHA_V1 }),
+    "https://api.github.com/repos/northwind/vip-app/commits/v2.0.0": JSON.stringify({ sha: SHA_V2 }),
+    [`https://raw.githubusercontent.com/northwind/vip-app/${SHA_V1}/archway-app.json`]: manifestV1,
+    [`https://raw.githubusercontent.com/northwind/vip-app/${SHA_V1}/dist/vip.wasm`]: SAMPLE_WASM,
+    [`https://raw.githubusercontent.com/northwind/vip-app/${SHA_V1}/functions/input.graphql`]: SAMPLE_QUERY,
+    [`https://raw.githubusercontent.com/northwind/vip-app/${SHA_V1}/blocks/vip.json`]: BLOCK_V1,
+    [`https://raw.githubusercontent.com/northwind/vip-app/${SHA_V1}/pixels/vip.js`]: PIXEL_V1,
+
+    [`https://raw.githubusercontent.com/northwind/vip-app/${SHA_V2}/archway-app.json`]: manifestV2,
+    [`https://raw.githubusercontent.com/northwind/vip-app/${SHA_V2}/dist/vip.wasm`]: SAMPLE_WASM,
+    [`https://raw.githubusercontent.com/northwind/vip-app/${SHA_V2}/functions/input.graphql`]: SAMPLE_QUERY,
+    [`https://raw.githubusercontent.com/northwind/vip-app/${SHA_V2}/blocks/vip.json`]: BLOCK_V2,
+    [`https://raw.githubusercontent.com/northwind/vip-app/${SHA_V2}/pixels/vip.js`]: PIXEL_V2,
+
+    "https://api.github.com/repos/northwind/order-sync/commits/HEAD": JSON.stringify({ sha: SHA_OAUTH }),
+    [`https://raw.githubusercontent.com/northwind/order-sync/${SHA_OAUTH}/archway-app.json`]: manifestOAuth,
+
+    "https://api.github.com/repos/northwind/console-bi/commits/HEAD": JSON.stringify({ sha: SHA_CONSOLE_ONLY }),
+    [`https://raw.githubusercontent.com/northwind/console-bi/${SHA_CONSOLE_ONLY}/archway-app.json`]: manifestConsole,
+  };
+
+  return (async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const body = routes[url];
+    if (body === undefined) return new Response("Not Found", { status: 404 });
+    return new Response(typeof body === "string" ? body : new Uint8Array(body), { status: 200 });
+  }) as typeof fetch;
+}
+
+describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
+  let s: MockShop;
+  const config: EventsConfig = {
+    key: KEY,
+    allowInsecure: false,
+    shopDomain: "mock.example",
+    inline: false,
+    fetch: createFakeGithubFetch(),
+  };
+
+  before(async () => {
+    s = await mockShop("source_apps", { events: config });
+  });
+  after(async () => {
+    await settleWebhookDeliveries();
+    await s.dropAll();
+  });
+
+  test("only an owner may inspect, install, or upgrade a GitHub source app", async () => {
+    const staff = await createKey(s.db, { orgId: s.orgId, kind: "person", role: "staff", display: "Staff" });
+    assert.equal((await s.admin("POST", "/apps/inspect-source", { source: "northwind/vip-app@v1.0.0" }, staff.key)).status, 403);
+    assert.equal((await s.admin("POST", "/apps/install-source", { source: "northwind/vip-app@v1.0.0" }, staff.key)).status, 403);
+  });
+
+  test("rejects Console-only repos cleanly when installing directly in Commerce", async () => {
+    const inspect = await s.ok("POST", "/apps/inspect-source", { source: "northwind/console-bi" });
+    assert.equal(inspect.plan.installable, false);
+    assert.ok(inspect.plan.blockers.length > 0);
+
+    const install = await s.admin("POST", "/apps/install-source", { source: "northwind/console-bi", expectedSha: SHA_CONSOLE_ONLY });
+    assert.equal(install.status, 422);
+  });
+
+  test("inspect -> install zero-host Wasm+Blocks+Pixels+Metafields -> upgrade with re-consent -> cascade uninstall preserves merchant blocks", async () => {
+    // Seed a merchant-owned checkout block first to verify install/upgrade/uninstall never touch it.
+    await s.ok("PUT", "/checkout-blocks", {
+      expectedVersion: 0,
+      blocks: [
+        {
+          id: "merchant-trust",
+          slot: "before_pay_button",
+          order: 1,
+          enabled: true,
+          type: "callout_banner",
+          tone: "neutral",
+          title: "Merchant Guarantee",
+          body: "30-day returns.",
+        },
+      ],
+    });
+
+    // 1. Inspect v1
+    const inspected = await s.ok("POST", "/apps/inspect-source", { source: "northwind/vip-app@v1.0.0" });
+    assert.equal(inspected.pinnedSha, SHA_V1);
+    assert.equal(inspected.plan.installable, true);
+    assert.equal(inspected.artifactSummary.functions, 1);
+    assert.equal(inspected.artifactSummary.checkoutBlocks, 1);
+    assert.equal(inspected.artifactSummary.pixels, 1);
+    assert.equal(inspected.artifactSummary.metafields, 1);
+
+    // 2. Reject stale expectedSha on install
+    const badSha = await s.admin("POST", "/apps/install-source", {
+      source: "northwind/vip-app@v1.0.0",
+      expectedSha: SHA_V2,
+    });
+    assert.equal(badSha.status, 409);
+
+    // 3. Install v1 pinned to SHA_V1
+    const installed = await s.ok(
+      "POST",
+      "/apps/install-source",
+      {
+        source: "northwind/vip-app@v1.0.0",
+        expectedSha: SHA_V1,
+        expectedManifestSha256: inspected.manifestSha256,
+      },
+      201,
+    );
+    assert.equal(installed.app.handle, "northwind-vip");
+    assert.equal(installed.app.source.kind, "github");
+    assert.equal(installed.app.source.repo, "northwind/vip-app");
+    assert.equal(installed.app.source.pinnedSha, SHA_V1);
+    assert.equal(installed.app.source.version, "1.0.0");
+    assert.deepEqual(installed.app.ownedResources, {
+      functions: 1,
+      pixels: 1,
+      checkoutBlocks: 1,
+      metafieldDefinitions: 1,
+    });
+
+    // Verify all 4 owned resources were created safely (function disabled, pixel disconnected, merchant block intact).
+    const fns = await s.ok("GET", "/functions");
+    assert.equal(fns.functions.length, 1);
+    assert.equal(fns.functions[0].handle, "northwind-vip-discount");
+    assert.equal(fns.functions[0].enabled, false);
+
+    const blocks = await s.ok("GET", "/checkout-blocks");
+    assert.equal(blocks.blocks.length, 2);
+    assert.ok(blocks.blocks.some((b: { id: string }) => b.id === "merchant-trust"));
+    assert.ok(blocks.blocks.some((b: { id: string; appId?: string }) => b.id === "vip-callout" && b.appId === installed.app.id));
+
+    const pixels = await s.ok("GET", "/custom-pixels");
+    assert.equal(pixels.pixels.length, 1);
+    assert.equal(pixels.pixels[0].status, "disconnected");
+
+    const mfRows = await s.t_pool_rows(
+      "select namespace, key, app_id from base.cm__metafield_definitions where app_id = $1",
+      [installed.app.id],
+    );
+    assert.equal(mfRows.length, 1);
+    assert.match(mfRows[0].namespace, /^app--\d+--northwind-vip$/);
+    assert.equal(mfRows[0].key, "vip_level");
+
+    // 4. Inspect v2 upgrade against existing app -> flags re-consent (added OAuth scopes + PII + outbound host + pixel hash change)
+    const upgradeInspect = await s.ok("POST", "/apps/inspect-source", {
+      source: "northwind/vip-app@v2.0.0",
+      appId: installed.app.id,
+    });
+    assert.equal(upgradeInspect.upgradeDiff.requiresReconsent, true);
+    assert.deepEqual(upgradeInspect.upgradeDiff.addedScopes, ["read_customers", "read_orders"]);
+    assert.deepEqual(upgradeInspect.upgradeDiff.addedOrChangedPixels, ["northwind-vip-pixel"]);
+    assert.match(upgradeInspect.diffHash, /^[0-9a-f]{64}$/);
+
+    // 5. Upgrade without acknowledging capability diff must be refused (409 RECONSENT_REQUIRED)
+    const blockedUpgrade = await s.admin("POST", `/apps/${installed.app.id}/upgrade-source`, {
+      source: "northwind/vip-app@v2.0.0",
+      expectedSha: SHA_V2,
+    });
+    assert.equal(blockedUpgrade.status, 409);
+
+    // 6. Upgrade WITH matching acknowledgeDiffHash succeeds and updates SHA, scopes, webhooks, pixel, and checkout block
+    const upgradeBody = {
+      source: "northwind/vip-app@v2.0.0",
+      expectedSha: SHA_V2,
+      expectedManifestSha256: upgradeInspect.manifestSha256,
+      acknowledgeDiffHash: upgradeInspect.diffHash,
+    };
+    const upgradeKey = "idem-source-upgrade-v2";
+    const upgradeRes = await s.app.request(`/admin/v1/orgs/${s.orgId}/apps/${installed.app.id}/upgrade-source`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ADMIN_TOKEN}`,
+        "content-type": "application/json",
+        "idempotency-key": upgradeKey,
+      },
+      body: JSON.stringify(upgradeBody),
+    });
+    assert.equal(upgradeRes.status, 200);
+    const upgraded = await upgradeRes.json();
+    assert.equal(upgraded.app.source.pinnedSha, SHA_V2);
+    assert.equal(upgraded.app.source.version, "2.0.0");
+    assert.deepEqual(upgraded.app.installation.grantedScopes, ["read_orders", "read_customers"]);
+
+    // 6b. Replaying cm.app.upgrade_source with the same Idempotency-Key returns the first 200 body without re-exposing one-time secrets
+    const upgradeReplayRes = await s.app.request(`/admin/v1/orgs/${s.orgId}/apps/${installed.app.id}/upgrade-source`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ADMIN_TOKEN}`,
+        "content-type": "application/json",
+        "idempotency-key": upgradeKey,
+      },
+      body: JSON.stringify(upgradeBody),
+    });
+    assert.equal(upgradeReplayRes.status, 200);
+    const upgradeReplay = await upgradeReplayRes.json();
+    assert.equal(upgradeReplay.app.id, upgraded.app.id);
+    assert.equal(upgradeReplay.app.source.pinnedSha, SHA_V2);
+    assert.equal(upgradeReplay.accessToken, undefined);
+
+    const blocksAfterUpgrade = await s.ok("GET", "/checkout-blocks");
+    assert.equal(blocksAfterUpgrade.blocks.length, 2);
+    const updatedVipBlock = blocksAfterUpgrade.blocks.find((b: { id: string }) => b.id === "vip-callout");
+    assert.equal(updatedVipBlock.title, "VIP Tier Savings v2");
+
+    const webhooks = await s.t_pool_rows(
+      "select topic, callback_url from base.cm__webhook_subscriptions where installation_id = $1",
+      [upgraded.app.installation.id],
+    );
+    assert.deepEqual(webhooks, [{ topic: "orders/paid", callback_url: "https://vip.northwind.example.com/webhooks/orders-paid" }]);
+
+    // 7. Cascade uninstall deletes all app-owned functions, pixels, checkout blocks, metafield defs, and leaves merchant block intact!
+    const uninstalled = await s.ok("POST", `/apps/${installed.app.id}/uninstall`, {});
+    assert.equal(uninstalled.app.installation, null);
+    assert.equal(uninstalled.removedFunctions, 1);
+    assert.equal(uninstalled.removedPixels, 1);
+    assert.equal(uninstalled.removedCheckoutBlocks, 1);
+    assert.equal(uninstalled.removedMetafieldDefinitions, 1);
+
+    assert.equal((await s.ok("GET", "/functions")).functions.length, 0);
+    assert.equal((await s.ok("GET", "/custom-pixels")).pixels.length, 0);
+    const blocksAfterUninstall = await s.ok("GET", "/checkout-blocks");
+    assert.equal(blocksAfterUninstall.blocks.length, 1);
+    assert.equal(blocksAfterUninstall.blocks[0].id, "merchant-trust");
+  });
+
+  test("OAuth GitHub app returns one-time clientSecret & accessToken without leaking them to governance ledger or outbox, and replays idempotently", async () => {
+    const inspected = await s.ok("POST", "/apps/inspect-source", { source: "northwind/order-sync" });
+    const installBody = {
+      source: "northwind/order-sync",
+      expectedSha: SHA_OAUTH,
+      expectedManifestSha256: inspected.manifestSha256,
+    };
+    const installKey = "idem-source-install-oauth";
+    const firstRes = await s.app.request(`/admin/v1/orgs/${s.orgId}/apps/install-source`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ADMIN_TOKEN}`,
+        "content-type": "application/json",
+        "idempotency-key": installKey,
+      },
+      body: JSON.stringify(installBody),
+    });
+    assert.equal(firstRes.status, 201);
+    const installed = await firstRes.json();
+
+    assert.equal(installed.app.kind, "oauth");
+    assert.match(installed.clientSecret, /^cmss_[0-9a-f]{32}$/);
+    assert.match(installed.accessToken, /^cmat_[0-9a-f]{32}$/);
+    assert.ok(await resolveAppToken(s.db, installed.accessToken));
+
+    // Replaying cm.app.install_source with the same Idempotency-Key returns 201 without re-exposing secrets or minting a second token
+    const replayRes = await s.app.request(`/admin/v1/orgs/${s.orgId}/apps/install-source`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ADMIN_TOKEN}`,
+        "content-type": "application/json",
+        "idempotency-key": installKey,
+      },
+      body: JSON.stringify(installBody),
+    });
+    assert.equal(replayRes.status, 201);
+    const replayed = await replayRes.json();
+    assert.equal(replayed.app.id, installed.app.id);
+    assert.equal(replayed.clientSecret, undefined);
+    assert.equal(replayed.accessToken, undefined);
+
+    const tokenRows = await s.t_pool_rows(
+      "select id from base.cm__app_tokens where installation_id = $1",
+      [installed.app.installation.id],
+    );
+    assert.equal(tokenRows.length, 1);
+
+    // Verify neither secret hits cm__gov_requests or cm__outbox
+    const { rows } = await s.t_pool_rows_raw("select params, outcome from base.cm__gov_requests where action like 'cm.app.%'");
+    const ledgerText = JSON.stringify(rows);
+    assert.ok(!ledgerText.includes(installed.clientSecret) && !ledgerText.includes(installed.accessToken));
+    assert.ok(!ledgerText.includes("cmss_") && !ledgerText.includes("cmat_"));
+
+    // Duplicate slug install with a fresh key is refused (409)
+    const dup = await s.admin("POST", "/apps/install-source", {
+      source: "northwind/order-sync",
+      expectedSha: SHA_OAUTH,
+    });
+    assert.equal(dup.status, 409);
+  });
+});

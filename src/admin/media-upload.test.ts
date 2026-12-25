@@ -6,6 +6,7 @@ import { seedShop, testDatabase } from "../checkout/test-support.ts";
 import type { Shop } from "../checkout/test-support.ts";
 import { seedKey, testKey } from "../governance/test-support.ts";
 import type { MediaStoragePort } from "../storage/port.ts";
+import { WriteError } from "./input.ts";
 import { adminRoutes } from "./routes.ts";
 
 const TOKEN = testKey("media-upload-token");
@@ -16,10 +17,10 @@ describe("product media", () => {
   let t: Awaited<ReturnType<typeof testDatabase>>;
   let shop: Shop;
   let app: Hono;
-  const mount = (mediaStorage?: MediaStoragePort) => {
+  const mount = (mediaStorage?: MediaStoragePort, mediaPublicUrl?: string) => {
     const hono = new Hono();
     hono.onError((err, c) => { console.error(err); return c.json({ error: "Internal error" }, 500); });
-    hono.route("/", adminRoutes(t.db, { mediaStorage }));
+    hono.route("/", adminRoutes(t.db, { mediaStorage, mediaPublicUrl }));
     return hono;
   };
   const call = async (method: string, path: string, body?: unknown) => {
@@ -58,5 +59,30 @@ describe("product media", () => {
     assert.deepEqual(await read(), [[url(1), "Front, lit"]]);
     const bad = await put([{ originalSource: "not a url" }]);
     assert.equal(bad.status, 400);
+  });
+
+  test("relative /media/ URLs resolve against configured publicUrl even when uploaded via an internal host, and serve errors surface as 502", async () => {
+    const proxyPort: MediaStoragePort = {
+      kind: "s3",
+      async put({ orgId, contentType, bytes }) {
+        const key = `${orgId}/0194b1a0-0000-7000-8000-000000000001.png`;
+        return { key, url: `/media/${key}`, sizeBytes: bytes.byteLength, contentType };
+      },
+      async read() {
+        throw new WriteError(502, "S3 storage download failed (503)");
+      },
+    };
+    app = mount(proxyPort, "https://api.shop.example");
+    const res = await app.request(`http://app:4318/admin/v1/orgs/${shop.orgId}/media/upload`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ filename: "a.png", contentType: "image/png", dataBase64: PNG }),
+    });
+    const json = (await res.json()) as Json;
+    assert.equal(res.status, 201, JSON.stringify(json));
+    assert.equal(json.url, `https://api.shop.example/media/${shop.orgId}/0194b1a0-0000-7000-8000-000000000001.png`);
+
+    const serveRes = await app.request(`/media/${shop.orgId}/0194b1a0-0000-7000-8000-000000000001.png`);
+    assert.equal(serveRes.status, 502);
   });
 });

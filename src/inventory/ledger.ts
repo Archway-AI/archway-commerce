@@ -8,9 +8,13 @@ import type { Tx } from "../db/client.ts";
 import { bundleComponents, inventoryAdjustments, inventoryLevels, locations, outbox, variants } from "../db/schema.ts";
 import type { InventoryReason } from "../db/schema.ts";
 import { gid } from "../format.ts";
+import { notifyBackInStock } from "./waitlist-notify.ts";
+import type { RestockChange } from "./waitlist-notify.ts";
 
 export type Place = { variantId: string; locationId: string };
 type Level = typeof inventoryLevels.$inferSelect;
+/** Tracks net sellable `onHand` deltas per locked `levels` map so `queueLevelEvents` detects exact <=0 -> >0 restock transitions. */
+const sellableDeltas = new WeakMap<Map<string, Level>, Map<string, number>>();
 
 /**
  * Shopify's unavailable states, one column of the level each (docs/inventory-states.md): the API name, the level's property, the key the API's
@@ -120,12 +124,18 @@ export async function move(tx: Tx, orgId: string, levels: Map<string, Level>, m:
     ...(bucket ? { [BUCKETS[bucket.name].prop]: sql`${inventoryLevels[BUCKETS[bucket.name].prop]} + ${bucket.delta}` } : {}),
   }).where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, m.variantId), eq(inventoryLevels.locationId, m.locationId))).returning();
   levels.set(key, row);
+  if (onHand !== 0) {
+    let deltas = sellableDeltas.get(levels);
+    if (!deltas) sellableDeltas.set(levels, deltas = new Map());
+    deltas.set(key, (deltas.get(key) ?? 0) + onHand);
+  }
   return row;
 }
 
 /** `inventory_levels/update`, Shopify's topic, for each level an operation changed (one per level, the final state). */
 export async function queueLevelEvents(tx: Tx, orgId: string, levels: Map<string, Level>, touched: Iterable<string>) {
-  const rows = [...new Set(touched)].map((key) => levels.get(key)!).filter(Boolean);
+  const keys = [...new Set(touched)];
+  const rows = keys.map((key) => levels.get(key)!).filter(Boolean);
   if (!rows.length) return;
   const legacy = new Map((await tx.select({ id: variants.id, legacyId: variants.legacyId }).from(variants)
     .where(and(eq(variants.orgId, orgId), inArray(variants.id, rows.map((r) => r.variantId))))).map((v) => [v.id, v.legacyId]));
@@ -137,4 +147,18 @@ export async function queueLevelEvents(tx: Tx, orgId: string, levels: Map<string
       unavailable: { damaged: l.damaged, quality_control: l.qualityControl, safety_stock: l.safetyStock, other: l.otherUnavailable, total: unavailableTotal(l) }, updated_at: new Date().toISOString(),
     },
   })));
+  // Stock that came back emits `variants/in_stock` (<=0 -> >0) and wakes the waitlist: in this transaction, after levels are locked and final.
+  const deltas = sellableDeltas.get(levels);
+  const restockChanges: RestockChange[] = [];
+  if (deltas) {
+    for (const key of keys) {
+      const delta = deltas.get(key);
+      const level = levels.get(key);
+      if (delta && level) {
+        restockChanges.push({ variantId: level.variantId, locationId: level.locationId, delta });
+        deltas.delete(key);
+      }
+    }
+  }
+  if (restockChanges.length) await notifyBackInStock(tx, orgId, restockChanges);
 }

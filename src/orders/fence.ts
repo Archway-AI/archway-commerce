@@ -85,6 +85,7 @@ export const MONEY_ACTION_FENCE: Record<string, { fenced: string } | { exempt: s
   "cm.order_edit.commit": { fenced: "src/orders/edit-session.ts" },
   "cm.return.settle_exchange": { fenced: "src/returns/exchange.ts" },
   "cm.order.mark_as_paid": { exempt: "collects the balance of an unpaid order; pays nothing out and edits nothing" },
+  "cm.order.collect_balance": { exempt: "collects a pre-order's scheduled balance; pays nothing out and edits nothing (its second sale fences item refunds)" },
   "cm.order_edit.send_payment_link": { exempt: "collects what a committed edit owes; the edit was fenced when it was committed" },
   "cm.order_edit.mark_paid": { exempt: "records what a committed edit owes as paid; the edit was fenced when it was committed" },
   "cm.draft_order.complete": { exempt: "creates a new order from a draft; it has no edit, refund or return yet" },
@@ -93,4 +94,5 @@ export const MONEY_ACTION_FENCE: Record<string, { fenced: string } | { exempt: s
   "cm.gift_card.import": { exempt: "creates stored value from a file; moves nothing out of an order" },
   "cm.customer.store_credit_credit": { exempt: "adds to a customer's store-credit balance (from m1/v1); it names no order, line or return, so it cannot refund by unit, return, edit or exchange" },
   "cm.customer.store_credit_debit": { exempt: "takes from a customer's store-credit balance (from m1/v1); it names no order, line or return, so it cannot refund by unit, return, edit or exchange" },
+  "cm.shipping_label.record_adjustment": { exempt: "records a carrier postage or reweigh adjustment on a shipping label ledger without touching customer order payments, items, edits or returns" },
 };

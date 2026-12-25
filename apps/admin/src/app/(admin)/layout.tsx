@@ -1,12 +1,14 @@
 import type { ReactNode } from "react";
 import { AdminShell } from "../../components/admin-shell.tsx";
 import { HeldScope } from "../../components/held-scope.tsx";
+import { SessionTabs } from "../../components/session-tabs.tsx";
 import { consoleSwitcherUrl } from "../../lib/console-login.ts";
 import { engineOrgFetch } from "../../lib/engine.ts";
-import type { ApprovalsListResponse, OrderListResponse } from "../../lib/engine-types.ts";
-import { commandsForRole, navForRole, roleLabel } from "../../lib/nav.ts";
+import type { ApprovalsListResponse, OrderPeriodSummaryResponse } from "../../lib/engine-types.ts";
+import { commandsForRole, navForRole } from "../../lib/nav.ts";
 import { storeSwitcherAction } from "../../lib/shell-state.ts";
 import { requireServerSession } from "../../lib/principal.ts";
+import { tabSession } from "../../lib/session-tabs.ts";
 
 export const dynamic = "force-dynamic";
 
@@ -15,30 +17,26 @@ export default async function AdminGroupLayout({ children }: { children: ReactNo
   const { principal } = session;
 
   const [ordersRes, approvalsRes] = await Promise.all([
-    engineOrgFetch<OrderListResponse>(session, "/orders?status=open&fulfillment_status=unfulfilled&limit=50"),
-    engineOrgFetch<ApprovalsListResponse>(session, "/approvals?status=pending"),
+    engineOrgFetch<Pick<OrderPeriodSummaryResponse, "openUnfulfilledCount">>(session, "/orders/summary?fields=open_unfulfilled"),
+    engineOrgFetch<{ count?: number; approvals?: ApprovalsListResponse["approvals"] }>(session, "/approvals/count?status=pending"),
   ]);
 
-  const openOrdersCount = ordersRes.ok ? ordersRes.data.orders.length : undefined;
-  const pendingApprovalsCount = approvalsRes.ok ? approvalsRes.data.approvals.length : 0;
+  const rawOpenOrdersCount = ordersRes.ok ? ordersRes.data.openUnfulfilledCount : undefined;
+  const openOrdersCount = typeof rawOpenOrdersCount === "number" && rawOpenOrdersCount > 0 ? rawOpenOrdersCount : undefined;
+  const pendingApprovalsCount = approvalsRes.ok
+    ? (typeof approvalsRes.data.count === "number" ? approvalsRes.data.count : (approvalsRes.data.approvals?.length ?? 0))
+    : 0;
+  // Every Console sign-in mints a fresh key id, so `<orgId>:<id>` identifies the store, person, and sign-in.
+  const scope = `${principal.orgId}:${principal.id}`;
 
   return (
     <AdminShell
       hasSettings={principal.role !== "agent"}
-      principal={{
-        name: principal.name,
-        email: `${roleLabel(principal.role)} · ${principal.orgName}`,
-      }}
-      orgs={[
-        {
-          id: principal.orgId,
-          name: principal.orgName,
-          roleLabel: roleLabel(principal.role),
-          href: "/",
-          active: true,
-        },
-      ]}
-      orgSwitcher={{ add: storeSwitcherAction(principal.role, principal.via, consoleSwitcherUrl()) }}
+      consoleSession={principal.via === "console" ? scope : null}
+      consoleStoreId={principal.via === "console" ? principal.consoleStoreId : undefined}
+      accountName={principal.name}
+      storeName={principal.orgName}
+      storeAction={storeSwitcherAction(principal.role, principal.via, consoleSwitcherUrl())}
       nav={navForRole(principal.role, principal.scopes)}
       commands={commandsForRole(principal.role)}
       signOutAction="/api/auth/sign-out"
@@ -46,7 +44,8 @@ export default async function AdminGroupLayout({ children }: { children: ReactNo
       pendingApprovalsCount={pendingApprovalsCount}
     >
       {/* Before any screen reads a hold: the holds of an unknown outcome belong to this person in this shop (lib/held-request.ts). */}
-      <HeldScope scope={`${principal.orgId}:${principal.id}`} />
+      <HeldScope scope={scope} />
+      <SessionTabs session={tabSession(principal)} />
       {children}
     </AdminShell>
   );

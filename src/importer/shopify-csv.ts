@@ -3,6 +3,7 @@ import { inboundGid } from "../format.ts";
 import { parseCsvRecords } from "./csv.ts";
 import type { AddressDraft, CustomerDraft, Drafts, DiscountDraft, MetafieldDraft, ProductDraft, VariantDraft } from "./model.ts";
 import { addExtra, parseMinor } from "./model.ts";
+import { addUniqueWarning, normalizeImportedPhone } from "./phone.ts";
 
 const yes = (v: string | undefined) => /^(true|yes|y|1)$/i.test((v ?? "").trim());
 export const splitTags = (v: string | undefined) => (v ?? "").split(",").map((t) => t.trim()).filter(Boolean);
@@ -52,6 +53,8 @@ export function readProductsCsv(text: string, currency: string, into: Drafts): v
         p.category = { id, name };
       }
       if (col("Gift card") !== undefined) p.isGiftCard = yes(col("Gift card"));
+      // Our export writes Tax Code; Shopify's own export names it Variant Tax Code. Either column sets the code, the populated one first.
+      if (col("Tax Code", "Variant Tax Code") !== undefined) p.taxCode = orNull(col("Tax Code")) ?? orNull(col("Variant Tax Code"));
       const meta: MetafieldDraft[] = [];
       for (const { h, m } of metaColumns) { const v = r[h]; if (v !== undefined && v !== "") meta.push({ namespace: m![1], key: m![2], type: "single_line_text_field", value: v }); }
       p.metafields = meta;
@@ -122,15 +125,28 @@ export function readCustomersCsv(text: string, into: Drafts): void {
     const warnings: string[] = [];
     const address: Record<string, string | null> = {};
     for (const [k, label] of ADDRESS_FIELDS) address[k] = orNull(col(`Default Address ${label}`));
+    const defaultCountry = address.countryCode?.toUpperCase() ?? null;
     const addresses: AddressDraft[] = [];
-    if (address.address1 && address.countryCode) addresses.push({ ...(address as unknown as AddressDraft), firstName: orNull(col("First Name")), lastName: orNull(col("Last Name")) });
-    else if (Object.values(address).some(Boolean)) warnings.push("default address skipped: it needs Address1 and Country Code");
+    if (address.address1 && address.countryCode) {
+      const addrPhone = normalizeImportedPhone(address.phone, defaultCountry);
+      if (addrPhone.dropped) addUniqueWarning(warnings, "omitted invalid address phone number");
+      addresses.push({
+        ...(address as unknown as AddressDraft),
+        countryCode: address.countryCode.toUpperCase(),
+        phone: addrPhone.phone,
+        firstName: orNull(col("First Name")),
+        lastName: orNull(col("Last Name")),
+      });
+    } else if (Object.values(address).some(Boolean)) warnings.push("default address skipped: it needs Address1 and Country Code");
+    const explicitPhone = orNull(col("Phone"));
+    const customerPhone = normalizeImportedPhone(explicitPhone ?? address.phone, defaultCountry);
+    if ((explicitPhone || !addresses.length) && customerPhone.dropped) addUniqueWarning(warnings, "omitted invalid customer phone number");
     const marketing = (col("Accepts Email Marketing") ?? "").trim().toLowerCase();
     const consent = marketing === "yes" || marketing === "true" ? { marketingState: "SUBSCRIBED" as const, consentUpdatedAt: null }
       : marketing === "unsubscribed" ? { marketingState: "UNSUBSCRIBED" as const, consentUpdatedAt: null } : null;
     const smsConsent = yes(col("Accepts SMS Marketing")) ? { marketingState: "SUBSCRIBED", consentUpdatedAt: null } : undefined;
     into.customers.push({
-      ref: `customers.csv line ${i + 2}`, sourceId: orNull(col("Customer ID")), email, firstName: orNull(col("First Name")), lastName: orNull(col("Last Name")), phone: orNull(col("Phone")) ?? address.phone ?? null,
+      ref: `customers.csv line ${i + 2}`, sourceId: orNull(col("Customer ID")), email, firstName: orNull(col("First Name")), lastName: orNull(col("Last Name")), phone: customerPhone.phone,
       addresses, consent, smsConsent, warnings,
       tags: col("Tags") === undefined ? undefined : splitTags(col("Tags")),
       note: col("Note") === undefined ? undefined : orNull(col("Note")),

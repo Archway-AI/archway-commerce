@@ -53,6 +53,7 @@ describe("scopes", () => {
     assert.deepEqual(topicNeeds("shop/update"), []);
     assert.equal(topicNeeds("shop/redact"), null);
     assert.ok(topicNeeds("products/update")!.includes("read_products"));
+    assert.ok(topicNeeds("variants/in_stock")!.includes("read_products"));
     assert.ok(topicNeeds("orders/paid")!.includes("read_orders"));
     assert.equal(topicNeeds("nothing/happens"), null);
   });

@@ -75,8 +75,3 @@ export function EditDialog({
     </Dialog>
   );
 }
-
-/** Display a read-only placeholder for a section the engine does not support yet. */
-export function NotAvailableRow({ label, reason }: { label: string; reason: string }) {
-  return <SummaryRow label={label} value={reason} aside={<span className="text-xs">Not available yet</span>} />;
-}

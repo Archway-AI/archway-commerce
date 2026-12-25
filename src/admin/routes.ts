@@ -27,6 +27,7 @@ import { and, eq } from "drizzle-orm";
 import type { EmailDeps } from "../email/config.ts";
 import { orderApiRoutes } from "../orders/api.ts";
 import { assertStripeKeyAllowed } from "../checkout/config.ts";
+import { checkoutOrigin } from "../checkout/origin.ts";
 import { paymentsFromSettings } from "../shop/payments.ts";
 import { settingsFromEnv } from "../shop/settings.ts";
 import type { TaxStatusPort } from "../tax/status.ts";
@@ -50,10 +51,13 @@ import { registerCollectionAdminRoutes } from "../catalog/collection-admin.ts";
 import { registerDuplicateRoutes } from "./duplicate-routes.ts";
 import { registerProductActivityRoutes } from "./product-activity.ts";
 import { registerAbandonedCheckoutRoutes } from "./abandoned-checkouts.ts";
+import { registerEmailSuppressionRoutes } from "../email/suppressions.ts";
+import { registerEmailTriggerRoutes } from "../email/triggers.ts";
 import { registerShopAdminRoutes } from "../shop/admin.ts";
 import { registerSettingsReads } from "../shop/settings-reads.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
 import { registerSegmentRoutes } from "../customer/segments-routes.ts";
+import { registerCustomReportRoutes } from "../reports/custom-routes.ts";
 import { registerCustomerAdminRoutes } from "../customer/admin.ts";
 import { registerCustomerDepthRoutes } from "../customer/depth-routes.ts";
 import { registerUcpAdminRoutes } from "../ucp/admin.ts";
@@ -64,6 +68,7 @@ import type { RateOptions } from "../fulfillment/shop-ports.ts";
 import { registerRefundReservationReleaseRoute } from "../orders/refund-reservation-release.ts";
 import { registerLineTaxReviewRoute } from "../orders/line-tax-review.ts";
 import { registerGiftCardRoutes } from "../giftcards/admin.ts";
+import { registerChannelRoutes } from "../channels/routes.ts";
 import { registerMarketRoutes } from "../markets/routes.ts";
 import { registerReconcileRoutes } from "../reconcile/routes.ts";
 import { registerReturnRoutes } from "../returns/admin.ts";
@@ -81,6 +86,7 @@ import { registerLocationRoutes } from "../locations/routes.ts";
 import { registerManualPaymentRoutes } from "../orders/manual-payment.ts";
 import { registerTimelineRoutes } from "../orders/timeline.ts";
 import { registerShopRoutes } from "../shop/routes.ts";
+import { registerTranslationRoutes } from "../translations/routes.ts";
 import { registerAdminReads } from "./reads.ts";
 import { registerKeyReads } from "../governance/key-reads.ts";
 import { registerKeyScopeRoutes } from "../governance/key-scopes.ts";
@@ -91,12 +97,20 @@ import { registerAdminSessionRoutes } from "./admin-sessions.ts";
 import { registerBulkRoutes } from "./bulk.ts";
 import { registerProductOptionsRoutes } from "./options.ts";
 import { registerMediaRoutes, registerMediaServeRoute } from "./media.ts";
+import { registerDigitalRoutes } from "../digital/routes.ts";
+import { registerBulkOperationAdminRoutes } from "../bulk-operations/routes.ts";
+import { registerBillingRoutes } from "../shop/billing-admin.ts";
+import { registerBackupRoutes } from "../ops/backups-routes.ts";
+import type { BackupDeps } from "../ops/backups.ts";
+import type { DigitalDeps } from "../digital/routes.ts";
 import { mediaOriginsOf, mediaStorageFor } from "../storage/config.ts";
 import type { MediaStoragePort } from "../storage/port.ts";
 import { registerCommentRoutes } from "../orders/comments.ts";
 import { registerNotificationRoutes } from "../notifications/routes.ts";
 import { registerCheckoutBlockRoutes } from "../shop/checkout-blocks.ts";
 import { registerCheckoutLinkRoutes } from "../checkout/links.ts";
+import { registerSearchMerchandisingRoutes } from "../catalog/search-merchandising.ts";
+import { registerCheckoutSessionRoutes, type CheckoutSessionCheckoutConfig } from "../checkout/admin-sessions.ts";
 import { registerFulfillmentServiceRoutes } from "../fulfillment/services.ts";
 import { registerShippingProfileRoutes } from "../fulfillment/profiles.ts";
 import { registerPackageRoutes } from "../fulfillment/packages.ts";
@@ -113,7 +127,14 @@ import { registerModuleRoutes } from "../modules/runtime.ts";
  * `finance` reads the shop's Stripe balance, payouts and balance transactions; without it the finance routes say "not configured".
  * `taxRegistrations` manages Stripe Tax registrations and head-office origin settings; without it reads say "not configured" and writes answer 503.
  */
-export type AdminDeps = ImportDeps & import("../finance/dispute-evidence.ts").EvidenceDeps & { connect?: ConnectOptions; paypalConnect?: PayPalConnectOptions; managedShipping?: ManagedShippingOptions; token?: string; tokenOrgId?: string; tokenWrites?: boolean; outbox?: OutboxConfig; runtime?: GovRuntime; taxStatus?: TaxStatusPort; taxRegistrations?: TaxRegistrationPort; finance?: FinancePort; paymentsShop?: string; events?: EventsConfig; mediaStorage?: MediaStoragePort;
+export type AdminDeps = ImportDeps & import("../finance/dispute-evidence.ts").EvidenceDeps & { connect?: ConnectOptions; paypalConnect?: PayPalConnectOptions; managedShipping?: ManagedShippingOptions; domains?: import("../shop/domains-admin.ts").DomainsOptions; token?: string; tokenOrgId?: string; tokenWrites?: boolean; outbox?: OutboxConfig; runtime?: GovRuntime; taxStatus?: TaxStatusPort; taxRegistrations?: TaxRegistrationPort; finance?: FinancePort; paymentsShop?: string; events?: EventsConfig; mediaStorage?: MediaStoragePort;
+  /** Explicitly configured public base URL (`urls.publicUrl` / `ARCHWAY_PUBLIC_URL`) used to absolutize relative `/media/` upload URLs. Unset when not configured. */
+  mediaPublicUrl?: string;
+  /** The signing secret and public address of buyer download links (ARCHWAY_CUSTOMER_SECRET, ARCHWAY_PUBLIC_URL). */
+  digital?: DigitalDeps;
+  /** Where store backups are signed and kept (db/0897): the signing secret and public address of their download links. Storage is the shop's media storage. */
+  backups?: { secret?: string; publicUrl: string; now?: () => Date };
+  checkout?: CheckoutSessionCheckoutConfig;
   /** Test seams for the shop's label provider (local base URLs): the label quote and list routes, and the label executors of the fallback runtime. */
   rateOptions?: RateOptions };
 export const adminDepsFromEnv = (env: NodeJS.ProcessEnv, settings = settingsFromEnv(env), payments?: ReturnType<typeof paymentsFromSettings>): AdminDeps => {
@@ -132,8 +153,16 @@ export const adminDepsFromEnv = (env: NodeJS.ProcessEnv, settings = settingsFrom
     taxStatus: resolved.taxStatus,
     taxRegistrations: resolved.taxRegistrations,
     finance: resolved.finance,
+    checkout: {
+      checkoutOrigin: checkoutOrigin({ checkoutUrl: settings.urls.checkoutUrl, storefrontUrl: settings.urls.storefrontUrl, publicUrl: settings.urls.publicUrl }),
+      storefrontUrl: settings.urls.storefrontUrl,
+      publicUrl: settings.urls.publicUrl,
+      cartUrl: settings.urls.cartUrl,
+      stripeLivemode: resolved.livemode,
+    },
     evidenceCheckout: { registry: resolved.registry, adyenGateway: resolved.adyenGateway, stripe: resolved.stripe, stripeAccount: resolved.stripeAccount, stripeLivemode: resolved.livemode },
     mediaStorage: mediaStorageFor(settings.media, env),
+    mediaPublicUrl: settings.urls.publicUrl?.trim() || undefined,
   };
 };
 
@@ -153,7 +182,8 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   const app = new Hono();
   const localStorage = mediaStorageFor({}, {});
   const storage = () => deps.mediaStorage ?? localStorage;
-  const rt = deps.runtime ?? runtimeFor(db, standaloneGovernance(db), { outbox: deps.outbox, email, events: deps.events, taxRegistrations: deps.taxRegistrations, rateOptions: deps.rateOptions });
+  const checkoutConfig = deps.checkout ?? deps.evidenceCheckout;
+  const rt = deps.runtime ?? runtimeFor(db, standaloneGovernance(db), { outbox: deps.outbox, email, events: deps.events, taxRegistrations: deps.taxRegistrations, rateOptions: deps.rateOptions, checkout: checkoutConfig as import("../checkout/config.ts").CheckoutDeps | undefined });
 
   // Serve locally-stored media bytes publicly (outside /admin/v1/* auth, with strict nosniff + CSP headers).
   registerMediaServeRoute(app, storage, scoped);
@@ -321,14 +351,17 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   registerDuplicateRoutes(app, kit);
   registerProductActivityRoutes(app, kit);
   registerAbandonedCheckoutRoutes(app, kit);
+  registerEmailSuppressionRoutes(app, kit);
+  registerEmailTriggerRoutes(app, kit);
   // Customer accounts (sprint A3): privacy requests, marketing consent and the OAuth clients of storefronts.
   registerShopAdminRoutes(app, kit);
   registerRoutingRoutes(app, kit);
   registerConnectRoutes(app, kit, deps.connect);
   registerPayPalConnectRoutes(app, kit, deps.paypalConnect);
   registerManagedShippingRoutes(app, kit, deps.managedShipping);
-  registerSettingsReads(app, kit, limiter);
+  registerSettingsReads(app, kit, limiter, deps.domains);
   registerSegmentRoutes(app, kit);
+  registerCustomReportRoutes(app, kit);
   registerCustomerAdminRoutes(app, kit);
   registerCustomerDepthRoutes(app, kit);
   registerUcpAdminRoutes(app, kit);
@@ -346,11 +379,13 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   registerGiftCardRoutes(app, kit, email);
   // Markets: countries, currencies, fixed prices and exchange rates.
   registerMarketRoutes(app, kit);
+  // Sales channels and catalog publications.
+  registerChannelRoutes(app, kit);
   registerReconcileRoutes(app, kit);
   // Returns (lane R): request, approve, decline, receive, restock, close, and a refund through cm.payment.refund.
   registerReturnRoutes(app, kit);
   // Shopify importer (lane I): customers, historical orders, product media, import runs, CSV export.
-  registerImportRoutes(app, kit, deps);
+  registerImportRoutes(app, kit, deps, rt);
   // Bundles, inventory operations and reports (sprint A9).
   registerBundleRoutes(app, kit);
   registerInventoryRoutes(app, kit);
@@ -366,6 +401,7 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   registerTimelineRoutes(app, kit);
   registerManualPaymentRoutes(app, kit);
   registerShopRoutes(app, kit);
+  registerTranslationRoutes(app, kit);
   registerAdminReads(app, kit);
   registerKeyScopeRoutes(app, kit);
   registerModuleRoutes(app, kit);
@@ -378,11 +414,17 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   registerCommentRoutes(app, kit);
   registerBulkRoutes(app, kit);
   registerProductOptionsRoutes(app, kit);
-  registerMediaRoutes(app, kit, storage, rt);
+  registerMediaRoutes(app, kit, storage, rt, () => deps.mediaPublicUrl);
+  registerDigitalRoutes(app, kit, storage, () => deps.digital ?? { publicUrl: "" }, rt);
+  registerBulkOperationAdminRoutes(app, kit, rt, () => deps.digital ?? { publicUrl: "" });
+  registerBillingRoutes(app, kit);
+  registerBackupRoutes(app, kit, () => ({ ...(deps.backups ?? deps.digital ?? { publicUrl: "" }), storage: storage() }) satisfies BackupDeps, rt);
   registerNotificationRoutes(app, kit, email);
   registerCheckoutThemeRoutes(app, kit, email);
   registerCheckoutBlockRoutes(app, kit, email);
   registerCheckoutLinkRoutes(app, kit);
+  registerSearchMerchandisingRoutes(app, kit);
+  registerCheckoutSessionRoutes(app, kit, checkoutConfig);
   registerFulfillmentServiceRoutes(app, kit, deps.events ?? eventsConfigFromEnv({}));
   registerShippingProfileRoutes(app, kit);
   registerPackageRoutes(app, kit);

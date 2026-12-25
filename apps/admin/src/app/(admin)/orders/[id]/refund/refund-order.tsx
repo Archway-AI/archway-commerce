@@ -3,9 +3,7 @@
 // Group refund lines by fulfillment status. Staff can refund shipping and add a private reason.
 // POST /orders/:id/refunds/suggest supplies the amounts per payment for the confirmation dialog.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowLeft } from "lucide-react";
 import { GovernedFeedback, callAdminApi } from "../../../../../components/governed-notice.tsx";
 import { ReplacementCardDialog, type ReplacementCard } from "../../../../../components/replacement-card-dialog.tsx";
 import { Card } from "../../../../../components/ui.tsx";
@@ -26,6 +24,7 @@ import {
   type RefundQuoteState,
 } from "../../../../../lib/refund-form.ts";
 import { NativeSelect } from "../../../../../components/ui/native-select.tsx";
+import { FramePage } from "../../../../../components/frame-page.tsx";
 
 type Suggested = {
   suggestedRefund: {
@@ -185,11 +184,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
 
   return (
     <div>
-      <div className="mb-4 flex items-center gap-2">
-        <Link href={`/orders/${orderId}`} aria-label={`Back to order #${orderNumber}`} className="rounded-[var(--radius-sm)] p-1 hover:bg-hover"><ArrowLeft className="size-4" /></Link>
-        <nav aria-label="Breadcrumb" className="text-sm text-muted"><Link href="/orders" className="hover:underline">Orders</Link> / <Link href={`/orders/${orderId}`} className="hover:underline">#{orderNumber}</Link></nav>
-      </div>
-      <h1 className="mb-4 text-lg font-semibold text-fg">Refund</h1>
+      <FramePage title="Refund" back={{ label: `Order #${orderNumber}`, href: `/orders/${orderId}` }} />
       <GovernedFeedback feedback={feedback} onStartOver={startOver} />
       {itemsFenced && <p role="status" data-testid="items-fenced" className="mt-2 rounded-[var(--radius-md)] border border-line bg-surface p-3 text-sm text-fg">{itemsFenced}</p>}
       <div className="mt-4 grid gap-6 lg:grid-cols-3">

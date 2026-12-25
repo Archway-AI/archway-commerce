@@ -12,6 +12,7 @@ import * as cm from "../db/schema.ts";
 import { gid } from "../format.ts";
 import { codeHash, parseExpiresOn, parseNote, queueGiftCardEvent } from "../giftcards/store.ts";
 import { lockLevels, move, queueLevelEvents, requireStocked } from "../inventory/ledger.ts";
+import { termsOf } from "../subscriptions/deferred.ts";
 import { createGroup, groupInput, present, readGroups, updateGroup } from "../subscriptions/plans.ts";
 import { findRecord, mappedId, saveRecord, type Handler } from "./records.ts";
 import { listOfText, resolveProducts } from "./records-content.ts";
@@ -202,7 +203,10 @@ export const importSellingPlanGroup: Handler = async (c, body) => {
         adjustment: { type: p.adjustmentType, value } };
     });
     const patch = groupInput({ name: body.name, appName: body.appName, options: body.options, plans, productIds, variantIds }, true);
-    const oldPlans = old?.plans.map(({ id, name, description, options, position, trialDays, billing, adjustment }, i) => ({ id, name, description, options, position: i, trialDays, billing, adjustment }));
+    const oldPlans = old?.plans.map(({ id, name, description, options, trialDays, billing, adjustment }, i) => {
+      const terms = termsOf(current!.plans[i]!);
+      return { id, name, description, options, position: i, trialDays, billing: terms ? null : billing, terms, adjustment };
+    });
     const changed = !old || missing || old.name !== patch.name || old.appName !== patch.appName || !isDeepStrictEqual(old.options, patch.options) ||
       !isDeepStrictEqual(oldPlans, patch.plans) || !isDeepStrictEqual([...old.productIds].sort(), [...productIds].sort()) ||
       !isDeepStrictEqual([...old.variantIds].sort(), variantIds);

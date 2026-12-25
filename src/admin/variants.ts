@@ -11,6 +11,7 @@ import { allocateLegacyIds, lockProduct, requireVersion, summary } from "./catal
 import { queueProduct } from "./events.ts";
 import { refuseBundleStock } from "../inventory/ops.ts";
 import { sellableFor, unavailableTotal } from "../inventory/ledger.ts";
+import { notifyBackInStock } from "../inventory/waitlist-notify.ts";
 import { required, UserError, WriteError } from "./input.ts";
 import type { stockInput, variantInput } from "./input.ts";
 
@@ -200,5 +201,6 @@ export async function applyStock(tx: Tx, orgId: string, variant: typeof variants
   await tx.insert(inventoryAdjustments).values({ ...place, id: randomUUIDv7(), onHandDelta: delta, reason: input.reason });
   await tx.update(inventoryLevels).set({ onHand: pool, version: sql`${inventoryLevels.version} + 1` })
     .where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, variantId), eq(inventoryLevels.locationId, location.id)));
+  if (delta > 0) await notifyBackInStock(tx, orgId, [{ variantId, locationId: location.id, delta }]);
   return true;
 }

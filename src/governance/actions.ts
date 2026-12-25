@@ -60,6 +60,9 @@ const coreActions = {
   "cm.location.set_default": { movesMoney: false },
   "cm.shop.details_update": { movesMoney: false },
   "cm.order.mark_as_paid": { movesMoney: true, resumable: true, measure: (p) => num(Number(p.amountMinor)), measured: "the outstanding balance in minor units" },
+  // A pre-order's remaining balance (db/0895): charged off session to the saved card, or a payment link. Each attempt's Stripe key names the
+  // schedule and the attempt, so a resumed run asks Stripe the same question and charges once.
+  "cm.order.collect_balance": { movesMoney: true, resumable: true },
   "cm.shop.domain_remove": { movesMoney: false },
   // Console store bindings (db/0849) and per-shop data encryption keys (db/0850): the platform credential's.
   "cm.shop.console_bind": { movesMoney: false },
@@ -89,6 +92,10 @@ const coreActions = {
   "cm.inventory.transfer_receive": { movesMoney: false },
   "cm.inventory.transfer_cancel": { movesMoney: false },
   "cm.inventory.transfer_delete": { movesMoney: false },
+  "cm.inventory_shipment.create": { movesMoney: false },
+  "cm.inventory_shipment.ship": { movesMoney: false },
+  "cm.inventory_shipment.receive": { movesMoney: false },
+  "cm.waitlist.remove": { movesMoney: false },
   "cm.purchase_order.create": { movesMoney: false },
   "cm.purchase_order.update": { movesMoney: false },
   "cm.purchase_order.order": { movesMoney: false },
@@ -129,6 +136,19 @@ const coreActions = {
   "cm.metaobject_definition.delete": { movesMoney: false },
   "cm.metaobject.delete": { movesMoney: false },
   "cm.file.delete": { movesMoney: false },
+  // Digital downloads (db/0890): files on a variant, and the grants of a paid order.
+  "cm.digital_asset.attach": { movesMoney: false },
+  "cm.digital_asset.delete": { movesMoney: false },
+  "cm.digital_grant.revoke": { movesMoney: false },
+  "cm.digital_grant.reissue": { movesMoney: false },
+  // Bulk operations (db/0894): a bulk query or mutation, its cancel, and the staged upload a bulk mutation reads.
+  "cm.bulk_operation.run_query": { movesMoney: false },
+  "cm.bulk_operation.run_mutation": { movesMoney: false },
+  "cm.bulk_operation.cancel": { movesMoney: false },
+  "cm.staged_upload.create": { movesMoney: false },
+  // Store backups (db/0897): a snapshot of the whole shop's exported data and its schedule are the owner's.
+  "cm.backup.create": { movesMoney: false, ownerOnly: true },
+  "cm.backup.schedule_set": { movesMoney: false, ownerOnly: true },
   "cm.collection.resync": { movesMoney: false },
   // Customer accounts (A3): privacy requests, marketing consent and the OAuth clients of storefronts.
   "cm.customers.data_request": { movesMoney: false, oneTime: true },
@@ -142,6 +162,11 @@ const coreActions = {
   "cm.market.delete": { movesMoney: false },
   "cm.market.set_prices": { movesMoney: false },
   "cm.market.remove_prices": { movesMoney: false },
+  "cm.market.set_catalog": { movesMoney: false },
+  // Sales channels: where the catalog is published. None moves money.
+  "cm.channel.create": { movesMoney: false },
+  "cm.channel.update": { movesMoney: false },
+  "cm.channel.publish": { movesMoney: false },
   "cm.exchange_rate.set": { movesMoney: false },
   "cm.exchange_rate.refresh": { movesMoney: false },
   // Agent platforms (UCP): the apps a shop approves to sign requests, and revoking one.
@@ -169,8 +194,16 @@ const coreActions = {
   // Commerce's payment rails: not a money action. Both are idempotent on the label's reference, so a request may run again.
   "cm.shipping.managed_enable": { movesMoney: false, ownerOnly: true },
   "cm.shipping.managed_disable": { movesMoney: false, ownerOnly: true, resumable: true },
+  // Funds the merchant's own EasyPost wallet from a card or bank account already tokenized at Stripe. The references are never kept: the ledger redacts them (no `safe` entry).
+  "cm.shipping.managed_wallet_add": { movesMoney: false, ownerOnly: true },
+  // Self-serve custom domains (db/0885). Verify only reads DNS and stamps the row, so it may run again; so may remove, which finds the row gone.
+  "cm.domain.add": { movesMoney: false, ownerOnly: true },
+  "cm.domain.verify": { movesMoney: false, ownerOnly: true, resumable: true },
+  "cm.domain.remove": { movesMoney: false, ownerOnly: true, resumable: true },
   "cm.shipping_label.buy": { movesMoney: false, resumable: true, safe: ["rateId", "shipmentId", "carrierCode", "serviceCode"] },
   "cm.shipping_label.void": { movesMoney: false, resumable: true },
+  // A carrier charge or credit on a bought label (db/0896): one ledger entry per request or carrier reference, so a second run records nothing more.
+  "cm.shipping_label.record_adjustment": { movesMoney: true, resumable: true },
   "cm.shipping_rate.create": { movesMoney: false },
   "cm.shipping_rate.update": { movesMoney: false },
   "cm.shipping_rate.delete": { movesMoney: false },
@@ -181,6 +214,9 @@ const coreActions = {
   "cm.tax.add_registration": { movesMoney: false },
   "cm.tax.expire_registration": { movesMoney: false },
   "cm.tax.set_origin": { movesMoney: false },
+  "cm.tax.create_override": { movesMoney: false },
+  "cm.tax.update_override": { movesMoney: false },
+  "cm.tax.delete_override": { movesMoney: false },
   // Orders and fulfilment (lane O). An order edit records a price difference and moves no money; completing a draft order makes an order that
   // takes money (its payment link), so it is a money action, measured by the draft's total. A payment link and a draft's completion are resumable: both look
   // for the session an earlier try made (its metadata names the request) before they ask Stripe for another, so a claim that went stale can be taken over.
@@ -207,6 +243,10 @@ const coreActions = {
   "cm.fulfillment_order.submit_request": { movesMoney: false },
   "cm.fulfillment_order.accept_request": { movesMoney: false },
   "cm.fulfillment_order.reject_request": { movesMoney: false },
+  "cm.fulfillment_order.submit_cancellation_request": { movesMoney: false },
+  "cm.fulfillment_order.accept_cancellation_request": { movesMoney: false },
+  "cm.fulfillment_order.reject_cancellation_request": { movesMoney: false },
+  "cm.fulfillment_order.close": { movesMoney: false },
   "cm.order.update": { movesMoney: false },
   "cm.order.edit": { movesMoney: false },
   "cm.orders.capture": { movesMoney: true, resumable: true },
@@ -224,6 +264,9 @@ const coreActions = {
   "cm.order_edit.set_quantity": { movesMoney: false },
   "cm.order_edit.add_discount": { movesMoney: false },
   "cm.order_edit.remove_discount": { movesMoney: false },
+  "cm.order_edit.add_shipping_line": { movesMoney: false },
+  "cm.order_edit.update_shipping_line": { movesMoney: false },
+  "cm.order_edit.remove_shipping_line": { movesMoney: false },
   "cm.order_edit.discard": { movesMoney: false },
   "cm.order_edit.recalculate_tax": { movesMoney: false },
   "cm.order_edit.commit": { movesMoney: true, measure: (p) => num(p.balanceMinor), measured: "the size of the balance the commit leaves, in minor units" },
@@ -289,6 +332,7 @@ const coreActions = {
   "cm.payments.stripe_connect.verify": { movesMoney: false, resumable: true },
   "cm.payments.test_connection": { movesMoney: false },
   "cm.webhook.retry_delivery": { movesMoney: false },
+  "cm.webhook.replay_deliveries": { movesMoney: false },
   "cm.payment.refund": { movesMoney: true, measure: (p) => num(p.amountMinor), measureUnit: "minor", measured: "the refund's amount in currency minor units", resumable: true, showsOnce: true, safe: ["idOrNumber"] },
   // Subscriptions (lane S): selling plan groups, and what a customer or staff does to a subscription contract. None of them moves money by itself:
   // cancel, pause and skip stop future charges, resume lets them go on, and every charge is Stripe's own renewal.
@@ -319,6 +363,9 @@ const coreActions = {
   "cm.customer_segment.create": { movesMoney: false },
   "cm.customer_segment.update": { movesMoney: false },
   "cm.customer_segment.delete": { movesMoney: false },
+  "cm.report.create": { movesMoney: false },
+  "cm.report.update": { movesMoney: false },
+  "cm.report.delete": { movesMoney: false },
   "cm.customer.create": { movesMoney: false },
   "cm.customer.update": { movesMoney: false },
   // Customer depth: the address book. Staff keep a customer's addresses; no money moves.
@@ -363,12 +410,32 @@ const coreActions = {
   // A person says what tax a line's original sale holds, when the engine could not read it back (TAXCALC5). It sets what later credits reverse.
   "cm.order.clear_line_tax_review": { movesMoney: false },
   "cm.checkout.settings_update": { movesMoney: false },
+  "cm.privacy.settings_update": { movesMoney: false },
+  // Translations of storefront content (db/0887): Shopify's translationsRegister and translationsRemove for one resource and locale.
+  "cm.translation.upsert": { movesMoney: false },
+  "cm.translation.delete": { movesMoney: false },
+  "cm.abandoned_checkout.bulk_archive": { movesMoney: false },
+  "cm.abandoned_checkout.update_note": { movesMoney: false },
+  // Notifications asked for one at a time (src/email/triggers.ts), and the owner's clearing of a suppressed address (src/email/suppressions.ts).
+  "cm.order.send_status_link": { movesMoney: false },
+  "cm.order.send_payment_reminder": { movesMoney: false },
+  "cm.customer.contact": { movesMoney: false },
+  "cm.customer.request_payment_method_update": { movesMoney: false },
+  "cm.email.suppression_remove": { movesMoney: false },
   "cm.customer_account.settings_update": { movesMoney: false },
   "cm.checkout.blocks_set": { movesMoney: false },
   // Named checkout links (/buy/<slug>): fixed lines and an optional discount code. A link makes a cart; checkout takes the money.
   "cm.checkout_link.create": { movesMoney: false },
   "cm.checkout_link.update": { movesMoney: false },
   "cm.checkout_link.delete": { movesMoney: false },
+  // Storefront search merchandising: synonym groups and the products pinned to the top of a query's results.
+  "cm.search.synonym_create": { movesMoney: false },
+  "cm.search.synonym_update": { movesMoney: false },
+  "cm.search.synonym_delete": { movesMoney: false },
+  "cm.search.boost_upsert": { movesMoney: false },
+  "cm.search.boost_delete": { movesMoney: false },
+  // Server-to-server checkout session creation: creates a priced cart and hosted checkout URL; checkout takes the money.
+  "cm.checkout.create_session": { movesMoney: false },
   "cm.checkout.theme_set": { movesMoney: false },
   // Custom pixels and the GTM pixel: code that runs on the checkout, in a sandbox. Only an owner adds, changes, connects or removes one.
   "cm.pixel.create": { movesMoney: false, ownerOnly: true },
@@ -406,6 +473,8 @@ const coreActions = {
   // Apps: making an app, changing it, installing it (granting scopes), uninstalling it, rotating its client secret, and the webhook
   // subscriptions an installed app makes with its own token. No money moves.
   "cm.app.create": { movesMoney: false, showsOnce: "owner" },
+  "cm.app.install_source": { movesMoney: false, showsOnce: "owner" },
+  "cm.app.upgrade_source": { movesMoney: false, showsOnce: "owner" },
   "cm.app.update": { movesMoney: false },
   "cm.app.install": { movesMoney: false, showsOnce: "owner" },
   "cm.app.uninstall": { movesMoney: false },

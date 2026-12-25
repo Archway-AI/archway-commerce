@@ -7,7 +7,9 @@
 // Shopify's `appId` input and field are the app's own label for the group (Archway's app_name, the webhook's app_id), not the owner.
 //
 // What Archway's groups hold: a name, a label, option names, plans and the products and variants they are offered on. A plan bills and delivers on
-// one recurring interval and has at most one fixed pricing policy. Inputs Archway cannot store are refused with INVALID, never dropped.
+// one recurring interval, or (a PRE_ORDER or TRY_BEFORE_YOU_BUY plan, db/0895) has fixed billing and delivery policies: a checkout charge, when the
+// remaining balance is charged and when the line is fulfilled. A plan has at most one fixed pricing policy. Inputs Archway cannot store are refused
+// with INVALID, never dropped.
 import { and, eq, inArray } from "drizzle-orm";
 import { products, variants } from "../db/schema.ts";
 import { canonicalJson } from "../governance/canonical.ts";
@@ -15,6 +17,8 @@ import type { Params } from "../governance/port.ts";
 import { iso, money } from "../format.ts";
 import { minorAsNumber } from "../money/money.ts";
 import { WriteError } from "../admin/input.ts";
+import { MAX_PERCENT_BP, percentOf, termsOf, termsView } from "../subscriptions/deferred.ts";
+import type { DeferredTerms } from "../subscriptions/deferred.ts";
 import { groupInput, readGroups } from "../subscriptions/plans.ts";
 import type { Group, PlanRow } from "../subscriptions/plans.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
@@ -74,6 +78,14 @@ function planNode(ctx: AdminGraphqlCtx, g: Group, p: PlanRow) {
       : { __typename: "MoneyV2", ...money(p.adjustmentValue, await shopCurrency(ctx)) };
     return [{ __typename: "SellingPlanFixedPricingPolicy", adjustmentType: p.adjustmentType.toUpperCase(), adjustmentValue, createdAt }];
   };
+  const terms = termsOf(p);
+  if (terms) {
+    return {
+      __typename: "SellingPlan",
+      id: adminGid("SellingPlan", p.legacyId), name: p.name, description: p.description, options: p.optionValues, position: p.position,
+      category: terms.category, createdAt, ...fixedPolicies(ctx, terms, createdAt), pricingPolicies: pricing,
+    };
+  }
   return {
     __typename: "SellingPlan",
     id: adminGid("SellingPlan", p.legacyId), name: p.name, description: p.description, options: p.optionValues, position: p.position,
@@ -84,6 +96,32 @@ function planNode(ctx: AdminGraphqlCtx, g: Group, p: PlanRow) {
       cutoff: null, intent: "FULFILLMENT_BEGIN", preAnchorBehavior: "ASAP",
     },
     pricingPolicies: pricing,
+  };
+}
+
+/** Shopify's remainingBalanceChargeTimeAfterCheckout is an ISO 8601 duration; Archway's plans count whole days. */
+const daysDuration = (days: number) => `P${days}D`;
+const durationDays = (value: unknown): number | null => {
+  const m = typeof value === "string" ? /^P(\d{1,3})D$/.exec(value) : null;
+  return m ? Number(m[1]) : null;
+};
+const gqlTime = (value: string | null) => (value ? iso(new Date(value)) : null);
+
+/** A pre-order or try-before-you-buy plan's SellingPlanFixedBillingPolicy and SellingPlanFixedDeliveryPolicy. */
+function fixedPolicies(ctx: AdminGraphqlCtx, t: DeferredTerms, createdAt: string) {
+  const value = async () => t.checkoutCharge.type === "PERCENTAGE"
+    ? { __typename: "SellingPlanCheckoutChargePercentageValue", percentage: percentOf(t.checkoutCharge.value) }
+    : { __typename: "MoneyV2", ...money(BigInt(t.checkoutCharge.value), await shopCurrency(ctx)) };
+  return {
+    billingPolicy: {
+      __typename: "SellingPlanFixedBillingPolicy", createdAt, checkoutCharge: { type: t.checkoutCharge.type, value },
+      remainingBalanceChargeTrigger: t.remainingBalanceChargeTrigger, remainingBalanceChargeExactTime: gqlTime(t.remainingBalanceChargeExactTime),
+      remainingBalanceChargeTimeAfterCheckout: t.remainingBalanceChargeAfterDays === null ? null : daysDuration(t.remainingBalanceChargeAfterDays),
+    },
+    deliveryPolicy: {
+      __typename: "SellingPlanFixedDeliveryPolicy", fulfillmentTrigger: t.fulfillmentTrigger, fulfillmentExactTime: gqlTime(t.fulfillmentExactTime),
+      anchors: [], cutoff: null, intent: "FULFILLMENT_BEGIN", preAnchorBehavior: "ASAP",
+    },
   };
 }
 
@@ -168,30 +206,113 @@ export const sellingPlanGroupQueryResolvers: Record<string, (parent: unknown, ar
 
 type Raw = Record<string, any>;
 /** A plan as cm.selling_plan_group.* reads it (plans.ts planInput). */
-type PlanBody = { id?: string; name: unknown; description?: unknown; options: unknown; billing: { interval: unknown; intervalCount: unknown }; adjustment: { type: string; value: number }; trialDays?: number };
+type PlanBody = {
+  id?: string; name: unknown; description?: unknown; options: unknown; category?: string; billing: Raw; delivery?: Raw;
+  adjustment: { type: string; value: number }; trialDays?: number;
+};
 
-const planBodyOf = (p: PlanRow): PlanBody => ({
-  id: p.id, name: p.name, description: p.description, options: p.optionValues, trialDays: p.trialDays,
-  billing: { interval: p.billingInterval, intervalCount: p.billingIntervalCount },
-  adjustment: { type: p.adjustmentType, value: minorAsNumber(p.adjustmentValue) },
-});
+const planBodyOf = (p: PlanRow): PlanBody => {
+  const terms = termsOf(p);
+  return {
+    id: p.id, name: p.name, description: p.description, options: p.optionValues, trialDays: p.trialDays,
+    ...(terms ? { category: terms.category, ...termsView(terms) } : { billing: { interval: p.billingInterval, intervalCount: p.billingIntervalCount } }),
+    adjustment: { type: p.adjustmentType, value: minorAsNumber(p.adjustmentValue) },
+  };
+};
+
+const DEFERRED = new Set(["PRE_ORDER", "TRY_BEFORE_YOU_BUY"]);
+
+/**
+ * Reads a PRE_ORDER or TRY_BEFORE_YOU_BUY plan's fixed policies over `plan` (on an update, the plan's terms as they are). What fits together is
+ * checked once, by the action (deferred.ts termsInput).
+ */
+function fixedInputOf(raw: Raw, at: string[], plan: PlanBody, currency: string, errors: GenericUserError[]) {
+  const billing = raw.billingPolicy;
+  const delivery = raw.deliveryPolicy;
+  if (billing?.recurring != null || delivery?.recurring != null) {
+    errors.push(error([...at, billing?.recurring != null ? "billingPolicy" : "deliveryPolicy"], "A pre-order or try-before-you-buy plan has fixed policies, not recurring ones", "INVALID_INPUT"));
+  }
+  if (!plan.delivery && !billing?.fixed) errors.push(error([...at, "billingPolicy"], "A selling plan needs a billing policy", "SELLING_PLAN_BILLING_POLICY_MISSING"));
+  if (!plan.delivery && !delivery?.fixed) errors.push(error([...at, "deliveryPolicy"], "A selling plan needs a delivery policy", "SELLING_PLAN_DELIVERY_POLICY_MISSING"));
+  if (raw.billingPolicy?.fixed) {
+    const f: Raw = raw.billingPolicy.fixed;
+    const next: Raw = { ...(plan.delivery ? plan.billing : {}) };
+    if (f.remainingBalanceChargeTrigger !== undefined) {
+      if (f.remainingBalanceChargeTrigger === "ON_FULFILLMENT") errors.push(error([...at, "billingPolicy", "fixed", "remainingBalanceChargeTrigger"], "Archway charges the remaining balance at an exact time or some days after checkout"));
+      next.remainingBalanceChargeTrigger = f.remainingBalanceChargeTrigger;
+      next.remainingBalanceChargeExactTime = null;
+      next.remainingBalanceChargeAfterDays = null;
+    }
+    if (f.remainingBalanceChargeExactTime != null) next.remainingBalanceChargeExactTime = f.remainingBalanceChargeExactTime;
+    if (f.remainingBalanceChargeTimeAfterCheckout != null) {
+      const days = durationDays(f.remainingBalanceChargeTimeAfterCheckout);
+      if (days === null) errors.push(error([...at, "billingPolicy", "fixed", "remainingBalanceChargeTimeAfterCheckout"], "Give a whole number of days, as an ISO 8601 duration (P14D)"));
+      next.remainingBalanceChargeAfterDays = days;
+    }
+    if (f.checkoutCharge != null) {
+      const c: Raw = f.checkoutCharge;
+      const value: Raw = c.value ?? {};
+      const field = [...at, "billingPolicy", "fixed", "checkoutCharge", "value"];
+      if (value.percentage != null && value.fixedValue != null) errors.push(error(field, "Give a percentage or a fixed value, not both"));
+      else if (c.type === "PERCENTAGE") {
+        const bp = typeof value.percentage === "number" ? value.percentage * 100 : NaN;
+        if (!Number.isInteger(bp) || bp < 0 || bp > MAX_PERCENT_BP) errors.push(error(field, "A checkout charge percentage is from 0 to 100, in hundredths"));
+        else next.checkoutCharge = { type: "PERCENTAGE", value: bp };
+      } else if (c.type === "PRICE") {
+        const minor = parseMoneyToMinor(value.fixedValue, currency);
+        if (minor === null || minor < 0n || minor > 2_000_000_000n) errors.push(error(field, `A fixed value is an amount in ${currency}`));
+        else next.checkoutCharge = { type: "PRICE", value: minorAsNumber(minor) };
+      } else errors.push(error([...at, "billingPolicy", "fixed", "checkoutCharge", "type"], "A checkout charge needs a type"));
+    }
+    plan.billing = next;
+  }
+  if (raw.deliveryPolicy?.fixed) {
+    const f: Raw = raw.deliveryPolicy.fixed;
+    const where = [...at, "deliveryPolicy", "fixed"];
+    if (f.anchors?.length) errors.push(error([...where, "anchors"], "Archway selling plans have no anchors", "SELLING_PLAN_ANCHORS_NOT_ALLOWED"));
+    if (f.cutoff != null) errors.push(error([...where, "cutoff"], "Archway selling plans have no delivery cutoff"));
+    if (f.preAnchorBehavior != null && f.preAnchorBehavior !== "ASAP") errors.push(error([...where, "preAnchorBehavior"], "Archway selling plans have no anchors"));
+    if (f.fulfillmentTrigger === "ANCHOR") errors.push(error([...where, "fulfillmentTrigger"], "Archway selling plans have no anchors", "SELLING_PLAN_ANCHORS_NOT_ALLOWED"));
+    const next: Raw = { ...(plan.delivery ?? {}) };
+    if (f.fulfillmentTrigger !== undefined) {
+      next.fulfillmentTrigger = f.fulfillmentTrigger;
+      next.fulfillmentExactTime = null;
+    }
+    if (f.fulfillmentExactTime != null) next.fulfillmentExactTime = f.fulfillmentExactTime;
+    plan.delivery = next;
+  }
+}
 
 /** Reads Shopify's SellingPlanInput over `base` (an existing plan, for an update). Refusals go to `errors`. */
 function planInputOf(raw: Raw, at: string[], base: PlanBody | undefined, currency: string, errors: GenericUserError[]): PlanBody | null {
   const before = errors.length;
   for (const key of ["metafields", "inventoryPolicy"] as const) if (raw[key] != null) errors.push(error([...at, key], `Archway selling plans have no ${key}`));
   if (raw.position != null) errors.push(error([...at, "position"], "Archway orders a group's plans as they are given and stores no position"));
-  if (raw.category != null && raw.category !== "SUBSCRIPTION") errors.push(error([...at, "category"], "Archway selling plans are subscriptions"));
+  const category: string = raw.category ?? base?.category ?? "SUBSCRIPTION";
+  if (category === "OTHER") errors.push(error([...at, "category"], "Archway selling plans are subscriptions, pre-orders or try-before-you-buy"));
+  else if (base && category !== (base.category ?? "SUBSCRIPTION")) errors.push(error([...at, "category"], "A selling plan's category cannot change: make a new plan"));
+  const deferred = DEFERRED.has(category);
   const plan: PlanBody = base ? { ...base, billing: { ...base.billing }, adjustment: { ...base.adjustment } }
-    : { name: raw.name, options: [], billing: { interval: undefined, intervalCount: undefined }, adjustment: { type: "none", value: 0 } };
+    : { name: raw.name, options: [], billing: deferred ? {} : { interval: undefined, intervalCount: undefined }, adjustment: { type: "none", value: 0 } };
+  if (deferred) {
+    plan.category = category;
+    if (base) plan.delivery = { ...base.delivery };
+  }
   if (raw.name !== undefined) plan.name = raw.name;
   if (raw.description !== undefined) plan.description = raw.description;
   if (raw.options !== undefined) plan.options = raw.options ?? [];
   if (!base && (typeof plan.name !== "string" || !plan.name.trim())) errors.push(error([...at, "name"], "Name can't be blank", "BLANK"));
 
+  if (deferred) fixedInputOf(raw, at, plan, currency, errors);
+  else readRecurring(raw, at, plan, base, errors);
+  readPricing(raw, at, plan, currency, errors);
+  return errors.length === before ? plan : null;
+}
+
+function readRecurring(raw: Raw, at: string[], plan: PlanBody, base: PlanBody | undefined, errors: GenericUserError[]) {
   const billing = raw.billingPolicy;
   const delivery = raw.deliveryPolicy;
-  if (billing?.fixed != null || delivery?.fixed != null) errors.push(error([...at, billing?.fixed != null ? "billingPolicy" : "deliveryPolicy"], "Archway selling plans bill and deliver on a recurring interval", "INVALID_INPUT"));
+  if (billing?.fixed != null || delivery?.fixed != null) errors.push(error([...at, billing?.fixed != null ? "billingPolicy" : "deliveryPolicy"], "A subscription bills and delivers on a recurring interval: fixed policies are for a PRE_ORDER or TRY_BEFORE_YOU_BUY plan", "INVALID_INPUT"));
   if (billing?.recurring) {
     const r = billing.recurring;
     if (r.anchors?.length) errors.push(error([...at, "billingPolicy", "recurring", "anchors"], "Archway selling plans have no anchors", "SELLING_PLAN_ANCHORS_NOT_ALLOWED"));
@@ -210,7 +331,9 @@ function planInputOf(raw: Raw, at: string[], base: PlanBody | undefined, currenc
       errors.push(error([...at, "deliveryPolicy"], "Archway delivers once for each billing: the delivery policy must match the billing policy", "BILLING_AND_DELIVERY_POLICY_TYPES_MUST_BE_THE_SAME"));
     }
   } else if (!base) errors.push(error([...at, "deliveryPolicy"], "A selling plan needs a recurring delivery policy", "SELLING_PLAN_DELIVERY_POLICY_MISSING"));
+}
 
+function readPricing(raw: Raw, at: string[], plan: PlanBody, currency: string, errors: GenericUserError[]) {
   if (raw.pricingPolicies !== undefined) {
     const policies: Raw[] = raw.pricingPolicies ?? [];
     if (policies.length > 1) errors.push(error([...at, "pricingPolicies"], "Archway selling plans have at most one pricing policy", "SELLING_PLAN_FIXED_PRICING_POLICIES_LIMIT"));
@@ -232,7 +355,6 @@ function planInputOf(raw: Raw, at: string[], base: PlanBody | undefined, currenc
       } else errors.push(error([...at, "pricingPolicies", "0", "fixed", "adjustmentType"], "A pricing policy needs an adjustment type", "PRICING_POLICY_ADJUSTMENT_VALUE_AND_TYPE_MUST_MATCH"));
     }
   }
-  return errors.length === before ? plan : null;
 }
 
 /** Resource ids (Product or ProductVariant gids, `gid://archway/...` too) as uuids. Unknown ids are refused at their index. */

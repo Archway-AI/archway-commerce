@@ -6,6 +6,7 @@ import type { Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
 import { WriteError, object } from "../admin/input.ts";
 import { createMarket, deleteMarket, parseExchangeRate, parseMarketInput, parsePrices, parseVariantIds, removeMarketPrices, setExchangeRate, setMarketPrices, updateMarket } from "./admin.ts";
+import { parseMarketCatalogInput, setMarketCatalog } from "./catalog.ts";
 import { refreshRates } from "./rates.ts";
 import type { RatesPort } from "./rates.ts";
 import { currencyOf } from "./admin.ts";
@@ -25,6 +26,7 @@ export function marketExecutors(write: Write, rates?: RatesPort): Executors {
       return setMarketPrices(tx, org, text(p, "id"), parsePrices(input.prices, currency), currency);
     }),
     "cm.market.remove_prices": write(200, (tx, org, p) => removeMarketPrices(tx, org, text(p, "id"), parseVariantIds(body(p).variantIds))),
+    "cm.market.set_catalog": write(200, (tx, org, p) => setMarketCatalog(tx, org, text(p, "id"), parseMarketCatalogInput(body(p)))),
     "cm.exchange_rate.set": write(200, (tx, org, p) => {
       const input = body(p);
       const { rate, source } = parseExchangeRate({ rate: input.rate, source: input.source }, "exchangeRate");

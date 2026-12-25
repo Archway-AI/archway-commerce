@@ -288,6 +288,7 @@ The new key is printed once. Send it as `Authorization: Bearer cmk_...`.
 | --- | --- | --- |
 | `cm.product.create`, `.update`; `cm.variant.create`, `.update`; `cm.inventory.set`; `cm.collection.create`, `.update`; `cm.page.create`, `.update`; `cm.checkout.recover` | L2 | no |
 | `cm.menu.create`, `.update`; `cm.redirect.create`, `.update`, `.delete`; `cm.metafield_definition.create`, `.update`; `cm.metafield.set`, `.delete`; `cm.metaobject_definition.create`, `.update`; `cm.metaobject.create`, `.update`, `.upsert`; `cm.file.create`; `cm.brand.set`; `cm.collection.set_rules`; `cm.filter.configure` (the filter settings and their defaults) | L2 | no |
+| `cm.digital_asset.attach`, `.delete`; `cm.digital_grant.revoke`, `.reissue` (docs/digital-downloads.md) | L2 | no |
 | `cm.discount.create`, `.update`, `.delete`; `cm.shipping_zone.create`, `.update`, `.delete`; `cm.shipping_rate.create`, `.update`, `.delete`; `cm.tax.set_mode` | L1 | no |
 | `cm.scheduled_price.create`, `.update`, `.delete` | L2 up to a 10 percent cut from the variant's price to the sale price, L1 above it | no |
 | `cm.price.set` (a variant update that changes the price) | L2 up to a 10 percent change, L1 above it (a rise from zero is always above) | no |
@@ -793,6 +794,7 @@ To run the same checks by hand, use section 4.
 | Stripe Tax catch-up (gift card sales, refund reversals) | `/internal/cron/sweep-tax` | every 15 minutes | every 30 minutes |
 | Stripe reconcile (see section 5) | `/internal/cron/reconcile-stripe` | hourly, at :17 | every 30 minutes; compares each shop at most once in 20 hours (a check still running is carried on by each call) |
 | Scheduled publishing (storefront revalidation when an item goes live) | `/internal/cron/publish-scheduled` | every minute | every 30 minutes |
+| Scheduled store backups (one snapshot per due daily or weekly schedule; expired snapshots pruned) | `/internal/cron/store-backups` | hourly, at :43 | every 30 minutes; the schedule row is the claim, so extra calls make nothing |
 | Outbox delivery (storefront revalidation webhooks) | `/internal/outbox/deliver` | every minute | every 30 minutes |
 | Email delivery and its retries | `/internal/email/deliver` | every minute | every 30 minutes |
 | Webhook delivery to apps (retries, removal) | `/internal/webhooks/deliver` | every minute | every 30 minutes; a 503 (no `ARCHWAY_WEBHOOK_KEY`) is a warning |

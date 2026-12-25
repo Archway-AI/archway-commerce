@@ -66,6 +66,31 @@ function runContract(name: string, make: () => Promise<{ port: MediaStoragePort;
   });
 }
 
+for (const [name, make] of [
+  ["memory", async () => ({ port: memoryStorage() })],
+  ["local-disk", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "archway-private-test-"));
+    return { port: localDiskStorage({ dir, publicBaseUrl: "http://127.0.0.1:4755" }), cleanup: () => rm(dir, { recursive: true, force: true }) };
+  }],
+] as const) {
+  test(`private files (${name}) are kept under digital by default and under bulk when asked, and only a well-formed private key reads back`, async () => {
+    const { port, cleanup } = await (make as () => Promise<{ port: MediaStoragePort; cleanup?: () => Promise<void> }>)();
+    try {
+      const bytes = new TextEncoder().encode('{"id":"gid://shopify/Product/1"}\n');
+      const digital = await port.putPrivate!({ orgId: ORG_ID, bytes, contentType: "application/pdf" });
+      const bulk = await port.putPrivate!({ orgId: ORG_ID, bytes, contentType: "application/jsonl", namespace: "bulk" });
+      assert.match(digital.key, new RegExp(`^${ORG_ID}/digital/[0-9a-f-]{36}$`));
+      assert.match(bulk.key, new RegExp(`^${ORG_ID}/bulk/[0-9a-f-]{36}$`));
+      assert.deepEqual(await port.readPrivate!(bulk.key), bytes);
+      assert.deepEqual(await port.readPrivate!(digital.key), bytes);
+      assert.equal(await port.readPrivate!(bulk.key.replace("/bulk/", "/other/")), null);
+      assert.equal(await port.readPrivate!(`../${bulk.key}`), null);
+    } finally {
+      await cleanup?.();
+    }
+  });
+}
+
 runContract("memory", async () => ({ port: memoryStorage({ publicBaseUrl: "http://127.0.0.1:4755" }) }));
 
 runContract("local-disk", async () => {
@@ -150,6 +175,11 @@ function fakeS3(opts: { secret?: string; failWith?: number } = {}) {
     if (recomputed.signature !== signature || recomputed.signedHeaders !== signedHeaders) return new Response("SignatureDoesNotMatch", { status: 403 });
     if (method === "PUT") objects.set(url, body);
     if (method === "DELETE") objects.delete(url);
+    if (method === "GET") {
+      const found = objects.get(url);
+      if (!found) return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
+      return new Response(Buffer.from(found), { status: 200, headers: { "content-type": "text/html" } });
+    }
     return new Response(null, { status: method === "PUT" ? 200 : 204 });
   };
   return { fetchImpl, requests, objects };
@@ -326,6 +356,68 @@ describe("S3 adapter request shapes", () => {
     for (const req of fake.requests) {
       assertNoSecret(`${req.method} ${req.url} ${JSON.stringify(req.headers)} ${Buffer.from(req.body).toString("latin1")}`, S3_SECRET);
     }
+  });
+
+  test("privateBucket routes private objects separately from public media while defaulting to bucket when unset", async () => {
+    const fake = fakeS3();
+    const port = s3Storage({
+      ...s3Config,
+      endpoint: "https://s3.example.com",
+      bucket: "public-media",
+      privateBucket: "private-vault",
+      forcePathStyle: true,
+      publicBaseUrl: "https://cdn.example.com/media/",
+      fetchImpl: fake.fetchImpl,
+    });
+    assert.deepEqual(port.origins, ["https://cdn.example.com"]);
+    const stored = await putPng(port);
+    assert.equal(fake.requests[0].url, `https://s3.example.com/public-media/${stored.key}`);
+    const secretBytes = new TextEncoder().encode("backup-archive");
+    const priv = await port.putPrivate!({ orgId: ORG_ID, bytes: secretBytes, contentType: "application/gzip", namespace: "backup" });
+    assert.equal(fake.requests[1].url, `https://s3.example.com/private-vault/${priv.key}`);
+    assert.deepEqual(await port.readPrivate!(priv.key), secretBytes);
+    assert.equal(fake.requests[2].url, `https://s3.example.com/private-vault/${priv.key}`);
+    await port.deletePrivate!(priv.key);
+    assert.equal(fake.requests[3].url, `https://s3.example.com/private-vault/${priv.key}`);
+    assert.equal(await port.readPrivate!(priv.key), null);
+  });
+
+  test("proxyPublicReads stores in a private bucket, returns /media/<key>, serves validated public files, and blocks private keys", async () => {
+    const fake = fakeS3();
+    const port = s3Storage({
+      ...s3Config,
+      endpoint: "https://s3.example.com",
+      forcePathStyle: true,
+      proxyPublicReads: true,
+      fetchImpl: fake.fetchImpl,
+    });
+    const stored = await putPng(port);
+    assert.equal(stored.url, `/media/${stored.key}`);
+    assert.equal(typeof port.read, "function");
+    const filename = stored.key.split("/")[1]!;
+    const readBack = await port.read!(ORG_ID, filename);
+    assert.ok(readBack);
+    assert.deepEqual(readBack.bytes, PNG_BYTES);
+    assert.equal(readBack.contentType, "image/png", "content-type comes from validated extension, never upstream response headers");
+
+    // Private objects and traversal paths are rejected locally before any S3 request.
+    const priv = await port.putPrivate!({ orgId: ORG_ID, bytes: new Uint8Array([1, 2, 3]), contentType: "application/octet-stream", namespace: "digital" });
+    const countBeforeBad = fake.requests.length;
+    assert.equal(await port.read!(ORG_ID, "../etc/passwd"), null);
+    assert.equal(await port.read!(ORG_ID, priv.key.slice(ORG_ID.length + 1)), null);
+    assert.equal(await port.read!("not-a-uuid", filename), null);
+    assert.equal(fake.requests.length, countBeforeBad, "invalid paths never touch S3");
+
+    await port.delete!(stored.key);
+    assert.equal(await port.read!(ORG_ID, filename), null, "404 maps to null");
+
+    const failing = s3Storage({ ...s3Config, endpoint: "https://s3.example.com", forcePathStyle: true, proxyPublicReads: true, fetchImpl: fakeS3({ failWith: 503 }).fetchImpl });
+    await assert.rejects(() => failing.read!(ORG_ID, filename), (e: unknown) => e instanceof WriteError && e.status === 502 && e.message.includes("(503)"));
+  });
+
+  test("publicBaseUrl omits CSP-unsafe hostnames from origins", () => {
+    const unsafe = s3Storage({ ...s3Config, publicBaseUrl: "https://a.example;sandbox/media", fetchImpl: fakeS3().fetchImpl });
+    assert.equal(unsafe.origins, undefined);
   });
 });
 

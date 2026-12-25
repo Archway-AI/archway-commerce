@@ -11,7 +11,7 @@ import { displayOrderName } from "../orders/name.ts";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { WriteError } from "../admin/input.ts";
-import type { Db, Tx } from "../db/client.ts";
+import type { Db, Queryable, Tx } from "../db/client.ts";
 import { fulfillmentLines, fulfillments, inventoryAdjustments, orderLines } from "../db/schema.ts";
 import type { ShipmentStatus } from "../db/schema.ts";
 import { gid } from "../format.ts";
@@ -176,8 +176,8 @@ export function shippingRefusal(order: OrderRow, now: Date = new Date()): string
  * The exchanges on this order whose balance is not paid yet: the return owes the shop (net difference above zero) and its charges that succeeded fall
  * short of it. Their exchange items do not ship until it is paid (the guard is here, where every way to ship ends).
  */
-export async function unpaidExchangeReturnIds(tx: Tx, orgId: string, orderId: string): Promise<Set<string>> {
-  const { rows } = await tx.execute<{ id: string }>(sql`
+export async function unpaidExchangeReturnIds(db: Queryable, orgId: string, orderId: string): Promise<Set<string>> {
+  const { rows } = await db.execute<{ id: string }>(sql`
     select r.id from base.cm__returns r where r.org_id = ${orgId} and r.order_id = ${orderId} and r.net_difference_minor > 0
       and r.net_difference_minor > coalesce((select sum(s.amount_minor) from base.cm__return_settlements s
         where s.org_id = r.org_id and s.return_id = r.id and s.direction = 'charge' and s.status = 'succeeded'), 0)`);
@@ -229,6 +229,7 @@ function chooseFulfillmentOrder(s: Snapshot, input: CreateInput, unpaid: Readonl
   if (fo.status === "cancelled" || fo.status === "closed") throw new WriteError(409, `the fulfilment order is ${fo.status}`);
   // Submitted to a fulfilment service and not yet answered: the service fulfils it once it accepts, or the merchant once it rejects (src/fulfillment/services.ts).
   if (fo.requestStatus === "submitted") throw new WriteError(409, "the fulfilment order is submitted to its fulfilment service: it can be fulfilled once the service accepts or rejects the request");
+  if (fo.requestStatus === "cancellation_requested") throw new WriteError(409, "a cancellation of the fulfilment order is requested of its fulfilment service: it can be fulfilled once the service accepts or rejects the cancellation");
   return { fo, states: states.get(fo.id) ?? [] };
 }
 

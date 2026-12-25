@@ -422,3 +422,86 @@ test("bulk imports legacy product metafields and writes none on a rerun", async 
   assert.deepEqual(second.counts.product, { unchanged: 1 });
   assert.equal(metafieldWrites, 0);
 });
+
+test("bulk JSONL and CSV customer imports normalize US/CA phones, drop unparseable phones, and keep strict direct validation", async (t) => {
+  const s = await mockShop("imp_phone_norm");
+  t.after(() => s.dropAll());
+  const { currency } = await s.one<{ currency: string }>("select currency from base.cm__shops limit 1");
+  const realApi = appApi(s.app, s.orgId, ADMIN_TOKEN);
+
+  const jsonl = [
+    {
+      id: "gid://shopify/Customer/91001",
+      firstName: "Avery",
+      lastName: "Northwind",
+      defaultEmailAddress: { emailAddress: "bulk.phone@northwind.example" },
+      defaultPhoneNumber: { phoneNumber: "(555) 555-0199" },
+      defaultAddress: { address1: "100 Harbor Way", city: "Portland", provinceCode: "OR", countryCodeV2: "US", zip: "97201", phone: "(555) 555-0199" },
+      addressesV2: {
+        nodes: [
+          { id: "gid://shopify/MailingAddress/910011", address1: "200 Maple Rd", city: "Toronto", provinceCode: "ON", countryCodeV2: "CA", zip: "M5V 1A1", phone: "1-555-555-0144" },
+          { id: "gid://shopify/MailingAddress/910012", address1: "50 Summit Way", city: "Denver", provinceCode: "CO", countryCodeV2: "US", zip: "80202", phone: "(555) 555-0199 ext 8" },
+        ],
+      },
+    },
+    {
+      id: "gid://shopify/Customer/91002",
+      firstName: "Taylor",
+      lastName: "Alpine",
+      defaultEmailAddress: { emailAddress: "bulk.invalid@alpine.example" },
+      defaultPhoneNumber: { phoneNumber: "N/A" },
+      defaultAddress: { address1: "14 Baker Ln", city: "London", countryCodeV2: "GB", zip: "NW1 6XE", phone: "020 7946 0958" },
+    },
+  ].map((row) => JSON.stringify(row)).join("\n");
+
+  const csv = [
+    "Email,First Name,Last Name,Phone,Default Address Address1,Default Address City,Default Address Province Code,Default Address Country Code,Default Address Zip,Default Address Phone",
+    'csv.phone@northwind.example,Jordan,Northwind,"(555) 555-0155",300 Pine St,Seattle,WA,US,98101,"555-555-0156"',
+    'csv.invalid@alpine.example,Robin,Alpine,"ext 99",400 Oak St,Austin,TX,US,78701,"invalid"',
+  ].join("\n");
+
+  const runBulk = () => runImport(
+    readInputs({ bulk: ["customers.jsonl"], customers: ["customers.csv"] }, currency, (p) => (p === "customers.jsonl" ? jsonl : csv)).drafts,
+    { api: realApi, dryRun: false, by: "test", format: "mixed", record: false },
+  );
+
+  const first = await runBulk();
+  assert.deepEqual(first.errors, []);
+  assert.deepEqual(first.counts.customer, { create: 4 });
+
+  const bulk1 = (await s.ok("GET", "/customers?email=bulk.phone@northwind.example")).customer;
+  assert.equal(bulk1.phone, "+15555550199");
+  assert.deepEqual(
+    bulk1.addresses.map((a: any) => ({ address1: a.address1, phone: a.phone })),
+    [
+      { address1: "100 Harbor Way", phone: "+15555550199" },
+      { address1: "200 Maple Rd", phone: "+15555550144" },
+      { address1: "50 Summit Way", phone: null },
+    ],
+  );
+
+  const bulk2 = (await s.ok("GET", "/customers?email=bulk.invalid@alpine.example")).customer;
+  assert.equal(bulk2.phone, null);
+  assert.equal(bulk2.addresses[0].phone, null);
+
+  const csv1 = (await s.ok("GET", "/customers?email=csv.phone@northwind.example")).customer;
+  assert.equal(csv1.phone, "+15555550155");
+  assert.equal(csv1.addresses[0].phone, "+15555550156");
+
+  const csv2 = (await s.ok("GET", "/customers?email=csv.invalid@alpine.example")).customer;
+  assert.equal(csv2.phone, null);
+  assert.equal(csv2.addresses[0].phone, null);
+
+  // Idempotent rerun produces zero writes and zero errors.
+  const second = await runBulk();
+  assert.deepEqual(second.errors, []);
+  assert.deepEqual(second.counts.customer, { unchanged: 4 });
+
+  // Direct Admin writes must remain strictly validated.
+  const directBad = await s.admin("POST", "/customers", {
+    email: "strict.admin@northwind.example",
+    addresses: [{ address1: "100 Harbor Way", city: "Portland", provinceCode: "OR", countryCode: "US", zip: "97201", phone: "(555) 555-0199" }],
+  });
+  assert.equal(directBad.status, 400);
+  assert.match(String(directBad.json.error), /addresses: Phone is invalid/);
+});

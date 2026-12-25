@@ -32,12 +32,14 @@ import { withReadOnlyOrgTx, withTx } from "../db/client.ts";
 import { preallocateCheckoutOrderCounters, preallocateRenewalOrderCounters, withPreallocatedOrder, type OrderCounters } from "../db/shop-counters.ts";
 import { applyPayoutEvent } from "../finance/sync.ts";
 import type { Db, Tx } from "../db/client.ts";
-import { checkouts, orderEdits, orderLines, orders, products, providerEvents, returnSettlements, shops } from "../db/schema.ts";
+import { checkouts, orderEdits, orderLines, orderPaymentSchedules, orders, products, providerEvents, returnSettlements, shops } from "../db/schema.ts";
 import type { EmailDeps } from "../email/config.ts";
 import { deliverEmailsInBackground } from "../email/deliver.ts";
+import { deliverWebhooksInBackground, type EventsConfig } from "../events/webhooks.ts";
 import { readBoundedBytes } from "../http/body.ts";
 import { log, logger, setOrgId } from "../ops/log.ts";
 import { PAYMENTS_SHOP_CODE, paymentsShopMessage, servesShop } from "../ops/payments-shop.ts";
+import { scheduleIdOf, settleBalanceIntent, settleBalanceWebhook } from "../orders/deferred-balance.ts";
 import { draftOrderIdOf, settleDraftPayment } from "../orders/draft-payment.ts";
 import { editIdOf, settleEditPayment } from "../orders/edit-balance.ts";
 import { fromStripeAmount, money } from "../money/money.ts";
@@ -147,7 +149,7 @@ async function preallocateOrder(db: Db, orgId: string, event: StripeEvent): Prom
   if (canCreateCheckoutOrder(event)) {
     const session = event.data.object as unknown as SessionLike;
     const checkoutId = checkoutIdOf(orgId, session);
-    if (!checkoutId || editIdOf(orgId, session) || draftOrderIdOf(orgId, session) || returnSettlementIdOf(orgId, session)) return null;
+    if (!checkoutId || editIdOf(orgId, session) || draftOrderIdOf(orgId, session) || returnSettlementIdOf(orgId, session) || scheduleIdOf(orgId, session)) return null;
     return preallocateCheckoutOrderCounters(db, orgId, checkoutId);
   }
   if (event.type === "invoice.paid") {
@@ -170,6 +172,7 @@ async function handleEvent(tx: Tx, ctx: EventCtx, event: StripeEvent, hints: Pre
       if (await settleEditPayment(tx, ctx, event.type, event.data.object as unknown as SessionLike)) return; // an order edit's payment link
       if (await settleDraftPayment(tx, ctx, event.type, event.data.object as unknown as SessionLike)) return; // a draft order's payment link, not a cart's checkout
       if (await settleExchangeWebhook(tx, ctx, event.type, event.data.object as unknown as SessionLike)) return; // an exchange return's payment link
+      if (await settleBalanceWebhook(tx, ctx, event.type, event.data.object as unknown as SessionLike)) return; // a pre-order balance's payment link
       const result = await ensureOrder(tx, ctx, event.data.object as unknown as SessionLike, {
         livemode: event.livemode, beforeFinalStock: hints.markProcessed,
       });
@@ -181,6 +184,7 @@ async function handleEvent(tx: Tx, ctx: EventCtx, event: StripeEvent, hints: Pre
       if (await settleEditPayment(tx, ctx, event.type, session)) return;
       if (await settleDraftPayment(tx, ctx, event.type, session)) return;
       if (await settleExchangeWebhook(tx, ctx, event.type, session)) return;
+      if (await settleBalanceWebhook(tx, ctx, event.type, session)) return;
       // Events can arrive in any order: the settlement may be the first this server hears of the session.
       const result = await ensureOrder(tx, ctx, session, { settledBy: true, livemode: event.livemode, recovery: hints.recovery });
       if (!result) return;
@@ -188,13 +192,13 @@ async function handleEvent(tx: Tx, ctx: EventCtx, event: StripeEvent, hints: Pre
       if (hints.recovery && !result.created && (result.order.status === "cancelled" || result.order.financialStatus !== "pending")) return;
       const outcome = event.type === "checkout.session.async_payment_succeeded" ? "succeeded" : "failed";
       const payment = sessionSettlement(session);
-      await settlePayment(tx, ctx, result.order.id, payment, BigInt(session.amount_total ?? 0), outcome, session.currency ?? null, !(hints.recovery && result.created));
+      const riskAssessed = await settlePayment(tx, ctx, result.order.id, payment, BigInt(session.amount_total ?? 0), outcome, session.currency ?? null, !(hints.recovery && result.created));
       // A recovery that settles an order the webhook made: its contract takes the subscription's state with the payment (a new order's contract
       // took it when it was made, in attachContract).
       const sub = (session as SubscriptionSession).archway_subscription;
       if (sub && !result.created && result.order.checkoutId) await syncCheckoutContract(tx, orgId, result.order.checkoutId, sub, ctx.now, (session as SubscriptionSession).archway_payment_method);
       if (outcome === "succeeded") await requestSiblingClosureIfPaid(tx, ctx, result.order.id);
-      if (result.created || outcome === "succeeded") await assessOrder(tx, orgId, result.order.id, new Date());
+      if ((result.created || outcome === "succeeded") && !riskAssessed) await assessOrder(tx, orgId, result.order.id, new Date());
       if (outcome === "succeeded" && payment.paymentIntent) await applyEarlyRefunds(tx, orgId, payment.paymentIntent, event.livemode);
       return result.created ? result.order.id : undefined;
     }
@@ -216,10 +220,12 @@ async function handleEvent(tx: Tx, ctx: EventCtx, event: StripeEvent, hints: Pre
         } else throw new Error("Stripe authorization outcome mismatch");
         return;
       }
+      if (await settleBalanceIntent(tx, ctx, event.type, event.data.object as unknown as PaymentIntentLike)) return; // a pre-order balance's charge
       await settleExchangeIntent(tx, ctx, event.type, event.data.object as unknown as PaymentIntentLike);
       return;
     }
     case "payment_intent.payment_failed":
+      if (await settleBalanceIntent(tx, ctx, event.type, event.data.object as unknown as PaymentIntentLike)) return; // a pre-order balance's charge
       if (await settleExchangeIntent(tx, ctx, event.type, event.data.object as unknown as PaymentIntentLike)) return; // an exchange charge
       // A declined card does not end the checkout (the shopper retries on the same session), so this records the attempt and releases nothing
       // unless Stripe has cancelled the payment intent (src/checkout/payment-attempts.ts).
@@ -227,6 +233,7 @@ async function handleEvent(tx: Tx, ctx: EventCtx, event: StripeEvent, hints: Pre
       return;
     case "checkout.session.expired": {
       if (await settleExchangeWebhook(tx, ctx, event.type, event.data.object as unknown as SessionLike)) return; // an exchange return's payment link
+      if (await settleBalanceWebhook(tx, ctx, event.type, event.data.object as unknown as SessionLike)) return; // a pre-order balance's payment link
       const checkoutId = checkoutIdOf(orgId, event.data.object as unknown as SessionLike);
       // Cart row first, as everywhere, so this cannot deadlock with the order the same session's `completed` makes.
       if (checkoutId && (await lockCartOf(tx, orgId, checkoutId))) await releaseCheckout(tx, orgId, checkoutId, {
@@ -595,6 +602,13 @@ async function eventOwner(db: Db, orgId: string, event: StripeEvent) {
       const [settlement] = await db.select(settlementRoute).from(returnSettlements).where(and(eq(returnSettlements.orgId, orgId), eq(returnSettlements.id, settlementId)));
       return settlement;
     }
+    const scheduleId = scheduleIdOf(orgId, object as unknown as SessionLike);
+    if (scheduleId) {
+      const [schedule] = await db.select(orderRoute).from(orderPaymentSchedules)
+        .innerJoin(orders, and(eq(orders.orgId, orderPaymentSchedules.orgId), eq(orders.id, orderPaymentSchedules.orderId)))
+        .where(and(eq(orderPaymentSchedules.orgId, orgId), eq(orderPaymentSchedules.id, scheduleId)));
+      return schedule;
+    }
     const checkoutId = checkoutIdOf(orgId, object as unknown as SessionLike);
     if (!checkoutId) return null;
     const [row] = await db.select(checkoutRoute).from(checkouts).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId)));
@@ -606,6 +620,14 @@ async function eventOwner(db: Db, orgId: string, event: StripeEvent) {
   if (exchangeSettlementId) {
     const [settlement] = await db.select(settlementRoute).from(returnSettlements).where(and(eq(returnSettlements.orgId, orgId), eq(returnSettlements.id, exchangeSettlementId)));
     return settlement;
+  }
+  // A pre-order balance's off-session charge names its schedule: the order's route, before the sale books the payment intent on it.
+  const balanceScheduleId = event.type.startsWith("payment_intent.") ? scheduleIdOf(orgId, object) : null;
+  if (balanceScheduleId) {
+    const [schedule] = await db.select(orderRoute).from(orderPaymentSchedules)
+      .innerJoin(orders, and(eq(orders.orgId, orderPaymentSchedules.orgId), eq(orders.id, orderPaymentSchedules.orderId)))
+      .where(and(eq(orderPaymentSchedules.orgId, orgId), eq(orderPaymentSchedules.id, balanceScheduleId)));
+    if (schedule) return schedule;
   }
   const named = metadata?.org_id === orgId ? metadata.checkout_id : undefined;
   if (named) {
@@ -853,6 +875,7 @@ export { CLOSE_BUDGET_MS };
  */
 export function webhookRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, opts: {
   closeBudgetMs?: number; livemode?: boolean; env?: NodeJS.ProcessEnv;
+  events?: EventsConfig;
   withShop?: (orgId: string, run: () => Promise<Response>) => Promise<Response>;
 } = {}): Hono {
   const env = opts.env ?? process.env;
@@ -966,6 +989,7 @@ export function webhookRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, opt
       // and this process may be the first that can send what that commit queued. Delivery claims only what is due, so it costs nothing when there is none.
       // Declines wait for the scheduled worker so a successful retry can suppress the notice.
       if (email && event.type !== "payment_intent.payment_failed") void deliverEmailsInBackground(db, email);
+      if (opts.events && receipt !== "ignored") deliverWebhooksInBackground(db, opts.events, orgId);
       // A payment that was marked for closure siblings is now committed: end their Stripe sessions at once (best effort, and bounded: a slow
       // Stripe must not use up this invocation. The mark stays, and the sweeper is the backstop). A redelivery repeats it; it is idempotent.
       if (event.type === "checkout.session.expired") await dropCoupon(deps.stripe, checkoutIdOf(orgId, event.data.object as unknown as SessionLike), closeBudgetMs);

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { WriteError } from "../admin/input.ts";
 import { setLogSink } from "../ops/log.ts";
-import { imageDeliveryFor, imageTransformFor, mediaStorageFor } from "./config.ts";
+import { imageDeliveryFor, imageTransformFor, mediaOriginsOf, mediaStorageFor, mediaStorageStatus } from "./config.ts";
 import { CANONICAL_WIDTHS } from "./transform.ts";
 
 const ORG_ID = "00000000-0000-4000-8000-0000000000a1";
@@ -71,6 +71,49 @@ describe("media storage", () => {
   test("an unknown storage from the environment refuses uploads rather than guessing", async () => {
     const error = await refusal(mediaStorageFor({}, { ARCHWAY_MEDIA_STORAGE: "ftp" }));
     assert.equal(error.status, 503);
+  });
+
+  test("mediaStorageStatus reports the same readiness problem as upload enforcement", () => {
+    const missingBlob = mediaStorageStatus({ storage: "vercel_blob" }, DEPLOYED);
+    assert.equal(missingBlob.kind, "vercel_blob");
+    assert.match(missingBlob.problem ?? "", /media\.blobToken is not set/);
+
+    const missingS3 = mediaStorageStatus({ storage: "s3", s3Region: "auto" }, { ARCHWAY_MEDIA_S3_BUCKET: "deployment-bucket" });
+    assert.equal(missingS3.kind, "s3");
+    assert.match(missingS3.problem ?? "", /media\.s3Bucket, media\.s3AccessKeyId, media\.s3SecretAccessKey are not set/);
+
+    const badS3 = mediaStorageStatus({ ...S3, s3Region: "us east" }, DEPLOYED);
+    assert.match(badS3.problem ?? "", /media\.s3Region, media\.s3Bucket and media\.s3Endpoint/);
+
+    const localDeployed = mediaStorageStatus({}, DEPLOYED);
+    assert.equal(localDeployed.kind, "local");
+    assert.match(localDeployed.problem ?? "", /local disk/);
+
+    assert.deepEqual(mediaStorageStatus({ storage: "vercel_blob", blobToken: "vercel_blob_rw_shop" }, DEPLOYED), { kind: "vercel_blob", problem: null });
+    assert.deepEqual(mediaStorageStatus(S3, DEPLOYED), { kind: "s3", problem: null });
+    assert.deepEqual(mediaStorageStatus({}, {}), { kind: "local", problem: null });
+  });
+
+  test("deployment S3 supports ARCHWAY_MEDIA_S3_PROXY and exposes s3PublicUrl origin without leaking deployment flags to shop S3", () => {
+    const baseS3Env = {
+      ARCHWAY_MEDIA_STORAGE: "s3",
+      ARCHWAY_MEDIA_S3_REGION: "nyc3",
+      ARCHWAY_MEDIA_S3_BUCKET: "media-bucket",
+      ARCHWAY_MEDIA_S3_ENDPOINT: "https://nyc3.digitaloceanspaces.com",
+      ARCHWAY_MEDIA_S3_FORCE_PATH_STYLE: "true",
+      ARCHWAY_MEDIA_S3_ACCESS_KEY_ID: "id",
+      ARCHWAY_MEDIA_S3_SECRET_ACCESS_KEY: "secret",
+    };
+    const proxied = mediaStorageFor({}, { ...baseS3Env, ARCHWAY_MEDIA_S3_PROXY: "true", ARCHWAY_MEDIA_S3_PRIVATE_BUCKET: "vault-bucket" });
+    assert.equal(proxied.kind, "s3");
+    assert.equal(typeof proxied.read, "function");
+
+    const direct = mediaStorageFor({}, { ...baseS3Env, ARCHWAY_MEDIA_S3_PUBLIC_URL: "https://media.shop.example/assets" });
+    assert.equal(direct.read, undefined);
+    assert.deepEqual(mediaOriginsOf(direct), ["https://media.shop.example"]);
+
+    const shopOwned = mediaStorageFor(S3, { ...baseS3Env, ARCHWAY_MEDIA_S3_PROXY: "true" });
+    assert.equal(shopOwned.read, undefined, "shop S3 never borrows deployment proxy mode");
   });
 });
 

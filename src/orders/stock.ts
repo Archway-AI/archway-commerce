@@ -10,6 +10,7 @@ import { fulfillmentOrderMoves, fulfillments, inventoryAdjustments, inventoryLev
 import type { OrderLineComponent } from "../db/schema.ts";
 import { pgError } from "../checkout/db-errors.ts";
 import { locationRank } from "../fulfillment/allocation.ts";
+import { notifyBackInStock } from "../inventory/waitlist-notify.ts";
 
 type Reason = (typeof inventoryAdjustments.$inferInsert)["reason"];
 const CHECK_VIOLATION = "23514";
@@ -138,6 +139,8 @@ export async function move(tx: Tx, orgId: string, m: Move): Promise<void> {
       if (!updated.length) throw new WriteError(409, `there is no stock record for variant ${m.variantId} at that location`);
       await sp.insert(inventoryAdjustments).values({ orgId, id: randomUUIDv7(), variantId: m.variantId, locationId: m.locationId, onHandDelta: onHand, committedDelta: committed, reason: m.reason, refType: m.refType, refId: m.refId });
     });
+    // Only a movement that raises the sellable quantity (less committed, or more on hand) can end a stock-out; fulfilment lowers both and changes nothing.
+    if (onHand - committed > 0) await notifyBackInStock(tx, orgId, [{ variantId: m.variantId, locationId: m.locationId, delta: onHand - committed }]);
   } catch (error) {
     if (pgError(error)?.code === CHECK_VIOLATION) throw new WriteError(409, `not enough stock for variant ${m.variantId}`);
     throw error;

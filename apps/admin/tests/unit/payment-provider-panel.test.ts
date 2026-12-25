@@ -5,9 +5,17 @@ import { PaymentProviderPanel, type PaymentProviderStatus } from "../../src/app/
 import TaxesAndDutiesPage from "../../src/app/(admin)/settings/taxes/page.tsx";
 
 const read = vi.hoisted(() => vi.fn());
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
+const sessionRole = vi.hoisted(() => ({ current: "staff" as "staff" | "agent" }));
+const frameCalls = vi.hoisted(() => [] as Array<{ title: string; back?: { label: string; href?: string } }>);
+vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ refresh: vi.fn() }) }));
 vi.mock("../../src/lib/engine.ts", () => ({ engineOrgFetch: read }));
-vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: async () => ({ principal: { role: "staff" } }) }));
+vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: async () => ({ principal: { role: sessionRole.current } }) }));
+vi.mock("../../src/components/frame-page.tsx", () => ({
+  FramePage(props: { title: string; back?: { label: string; href?: string } }) {
+    frameCalls.push(props);
+    return null;
+  },
+}));
 
 const ready = { configured: true, usable: true, mode: "test" as const, problems: [] };
 const missing = { configured: false, usable: false, mode: null, problems: [] };
@@ -79,11 +87,47 @@ it("keeps Stripe Tax registrations and origin on the existing tax page", async (
   read.mockReset()
     .mockResolvedValueOnce({ ok: true, data: { taxMode: "stripe_tax" } })
     .mockResolvedValueOnce({ ok: true, data: { configured: true, registrations: [] } })
-    .mockResolvedValueOnce({ ok: true, data: { configured: true, origin: null, status: "active" } });
+    .mockResolvedValueOnce({ ok: true, data: { configured: true, origin: null, status: "active" } })
+    .mockResolvedValueOnce({ ok: true, data: { windowDays: 365, summary: { exceeded: 0, approaching: 0, activeSalesStates: 0, monitored: 0 }, states: [] } })
+    .mockResolvedValueOnce({ ok: true, data: { overrides: [] } })
+    .mockResolvedValueOnce({ ok: true, data: { collections: [] } });
   const out = html(await TaxesAndDutiesPage());
-  expect(read.mock.calls.map(call => call[1])).toEqual(["/tax", "/tax/registrations?status=all", "/tax/origin"]);
+  expect(read.mock.calls.map(call => call[1])).toEqual([
+    "/tax",
+    "/tax/registrations?status=all",
+    "/tax/origin",
+    "/tax/nexus",
+    "/tax/overrides",
+    "/collections?first=100",
+  ]);
   expect(out).toContain("Powered by Stripe Tax");
   expect(out).toContain("Add registration");
   expect(out).toContain("Business origin");
   expect(out).toContain("Configure Zonos DDP");
+});
+
+it("gives Taxes and duties no Settings back link in the title bar, like the other settings pages", async () => {
+  frameCalls.length = 0;
+  try {
+    sessionRole.current = "agent";
+    html(await TaxesAndDutiesPage());
+    expect(frameCalls.at(-1)).toEqual({ title: "Taxes and duties", back: undefined });
+
+    sessionRole.current = "staff";
+    read.mockReset().mockResolvedValueOnce({ ok: true, data: { taxMode: "none", activeTaxProvider: "avalara" } });
+    html(await TaxesAndDutiesPage());
+    expect(frameCalls.at(-1)).toEqual({ title: "Taxes and duties", back: undefined });
+
+    read.mockReset()
+      .mockResolvedValueOnce({ ok: true, data: { taxMode: "stripe_tax" } })
+      .mockResolvedValueOnce({ ok: true, data: { configured: true, registrations: [] } })
+      .mockResolvedValueOnce({ ok: true, data: { configured: true, origin: null, status: "active" } })
+      .mockResolvedValueOnce({ ok: true, data: { windowDays: 365, summary: { exceeded: 0, approaching: 0, activeSalesStates: 0, monitored: 0 }, states: [] } })
+      .mockResolvedValueOnce({ ok: true, data: { overrides: [] } })
+      .mockResolvedValueOnce({ ok: true, data: { collections: [] } });
+    html(await TaxesAndDutiesPage());
+    expect(frameCalls.at(-1)).toEqual({ title: "Taxes and duties", back: undefined });
+  } finally {
+    sessionRole.current = "staff";
+  }
 });

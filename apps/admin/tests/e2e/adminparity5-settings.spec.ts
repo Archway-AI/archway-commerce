@@ -133,7 +133,7 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByAltText("Default logo preview")).toBeVisible();
     });
 
-    test("33 owner menu separates store plan, partner payouts and organization billing", async ({ page }) => {
+    test("33 owner menu lists store plan, billing, payouts and partner billing, and old organization links open General", async ({ page }) => {
       await signIn(page, loadFixture().keys.owner);
       for (const [name, section] of [["Plan", "Plan details"], ["Payouts", "Next payout"], ["Billing", "Current billing cycle"], ["Partner billing", "Partner expenses"]] as const) {
         await page.goto("/settings");
@@ -141,17 +141,16 @@ for (const width of [1440, 1280, 640]) {
         await menu.getByRole("link", { name, exact: true }).press("Enter");
         await expect(page.getByRole("heading", { name, level: 1 })).toBeVisible();
         await page.reload();
-        await expect(page.getByRole("region", { name: section })).toContainText("Not available yet");
+        await expect(page.getByRole("region", { name: section })).not.toContainText("Not available yet");
       }
       await page.goto("/settings/organization");
-      await expect(page.getByRole("region", { name: "Organization details" })).toContainText("Organization name");
-      await page.getByRole("region", { name: "Stores", exact: true }).getByRole("link").click();
       await expect(page).toHaveURL(/\/settings\/general$/);
+      await expect(page.getByRole("heading", { name: "General", level: 1 })).toBeVisible();
     });
 
     test("33 staff see the owner restriction and a working way back", async ({ page }) => {
       await signIn(page, loadFixture().keys.staff);
-      for (const path of ["organization", "plan", "payouts", "billing", "partner-billing"]) {
+      for (const path of ["plan", "payouts", "billing", "partner-billing"]) {
         await page.goto(`/settings/${path}`);
         await expect(page.getByTestId("owner-access-denied")).toContainText("Owner access required");
       }

@@ -1,6 +1,7 @@
 // Query resolvers and domain-to-Shopify node mappers for the Admin GraphQL API.
 // Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
+import { resolveBulkOperationNode } from "./bulk-operations.ts";
 import { shopIdOf } from "../shop/domain.ts";
 import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { ordersCutoff } from "../apps/guard.ts";
@@ -10,6 +11,7 @@ import {
   productOptions, productOptionValues, products, refundLines, refunds, shops, variantOptionValues, variants,
 } from "../db/schema.ts";
 import { foLineStates, readSnapshot } from "../fulfillment/orders.ts";
+import { findFulfillmentOrderNode } from "./fulfillment-services.ts";
 import { decimal, iso, money, truncate } from "../format.ts";
 import { multiplyMinor, negateMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { placedLineNet, placedLineNetUnit, shopFulfillmentMoney, shopOrderLines, shopPaymentMoney } from "../money/shopify.ts";
@@ -21,6 +23,7 @@ import { displayOrderName } from "../orders/name.ts";
 import { marketRefundLedger, refundGroups, refundParts, refundPlansOf, refundTransactions, returnRefundsOf } from "../orders/shopify-refunds.ts";
 import type { RefundGroup } from "../orders/shopify-refunds.ts";
 import { defaultLocationId, lineStates, orderedQuantity } from "../orders/state.ts";
+import type { LineState } from "../orders/state.ts";
 import { shopSettings } from "../shop/settings.ts";
 import { catalogMetafield } from "./catalog-metafield-query.ts";
 import { customerPage, orderPage, productPage } from "./connections.ts";
@@ -717,7 +720,8 @@ const FULFILLMENT_DISPLAY_FROM_SHIPMENT: Record<string, string> = {
 
 const CANCEL_REASONS = new Set(["CUSTOMER", "DECLINED", "FRAUD", "INVENTORY", "STAFF", "OTHER"]);
 
-function lineItemNode(ctx: AdminGraphqlCtx, order: OrderRow, l: OrderLineRow, ordered: number, fulfilled: number, m: OrderMoney, shopPrice?: ShopLineMoney) {
+function lineItemNode(ctx: AdminGraphqlCtx, order: OrderRow, state: LineState, m: OrderMoney, shopPrice?: ShopLineMoney) {
+  const { line: l, ordered } = state;
   const { unitMinor: unit, discountMinor: listedDiscount } = linePrice(order, l);
   const originalTotal = unit * BigInt(ordered);
   // Its price after its discount is Shopify's only when the line holds its own discount; else it is m1/v1's, the stored line less the stored
@@ -743,8 +747,10 @@ function lineItemNode(ctx: AdminGraphqlCtx, order: OrderRow, l: OrderLineRow, or
     variantTitle: l.variantTitle,
     sku: l.sku,
     quantity: l.quantity,
-    currentQuantity: ordered,
-    unfulfilledQuantity: Math.max(0, ordered - fulfilled),
+    currentQuantity: state.currentQuantity,
+    unfulfilledQuantity: order.status === "cancelled" ? 0 : state.remaining,
+    nonFulfillableQuantity: order.status === "cancelled" ? Math.max(0, state.ordered - state.fulfilled) : state.nonFulfillableQuantity,
+    refundableQuantity: state.refundableQuantity,
     requiresShipping: l.requiresShipping,
     taxable: true,
     product: async () => (l.productId ? loadProductById(ctx, l.productId).then((p) => (p ? productNode(ctx, p) : null)) : null),
@@ -802,7 +808,7 @@ function fulfillmentNode(
   order: OrderRow,
   indexOnOrder: number,
   fLines: { orderLineId: string; quantity: number }[],
-  lineMap: Map<string, { line: OrderLineRow; ordered: number; fulfilled: number }>,
+  lineMap: Map<string, LineState>,
   shopPrices: Map<string, ShopLineMoney>,
   fulfillmentMoney: ReturnType<typeof shopFulfillmentMoney>,
 ) {
@@ -843,7 +849,7 @@ function fulfillmentNode(
         createdAt: iso(f.createdAt),
         originalTotalSet,
         discountedTotalSet: originalTotalSet,
-        lineItem: entry ? lineItemNode(ctx, order, entry.line, entry.ordered, entry.fulfilled, m, shopPrices.get(entry.line.id)) : null,
+        lineItem: entry ? lineItemNode(ctx, order, entry, m, shopPrices.get(entry.line.id)) : null,
       };
     }),
   };
@@ -854,7 +860,7 @@ export function refundNode(
   r: RefundRow,
   order: OrderRow,
   rLines: (typeof refundLines.$inferSelect)[],
-  lineMap: Map<string, { line: OrderLineRow; ordered: number; fulfilled: number }>,
+  lineMap: Map<string, LineState>,
   txRows: TransactionRow[],
   market?: {
     group: RefundGroup; parts: ReturnType<typeof refundParts>; allocation: ShopRefundAllocation | undefined;
@@ -868,7 +874,7 @@ export function refundNode(
   const allocation = market?.allocation;
   const nodeLine = (orderLineId: string) => {
     const entry = lineMap.get(orderLineId);
-    return entry ? lineItemNode(ctx, order, entry.line, entry.ordered, entry.fulfilled, m, shopPrices?.get(orderLineId)) : null;
+    return entry ? lineItemNode(ctx, order, entry, m, shopPrices?.get(orderLineId)) : null;
   };
   return {
     __typename: "Refund",
@@ -1144,7 +1150,7 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
     lineItems: async (args: PageArgs) => {
       const states = await loadStates();
       const shopPrices = await loadShopLineMoney(ctx, o);
-      return paginate("LineItem", states, (s) => s.line.id, args, (s) => lineItemNode(ctx, o, s.line, s.ordered, s.fulfilled, m, shopPrices.get(s.line.id)));
+      return paginate("LineItem", states, (s) => s.line.id, args, (s) => lineItemNode(ctx, o, s, m, shopPrices.get(s.line.id)));
     },
     transactions: async ({ first }: { first?: number | null }) => {
       const rows = await loadTx();
@@ -1261,7 +1267,7 @@ export function fulfillmentOrderNode(ctx: AdminGraphqlCtx, order: OrderRow, fo: 
           sku: line.sku,
           productTitle: line.productTitle,
           variantTitle: line.variantTitle,
-          lineItem: lineItemNode(ctx, order, line, ordered, fulfilled, orderMoney(order), shopPrices.get(line.id)),
+          lineItem: lineItemNode(ctx, order, state, orderMoney(order), shopPrices.get(line.id)),
           variant: async () => {
             if (!line.variantId) return null;
             const [v] = await ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), eq(variants.id, line.variantId)));
@@ -1436,6 +1442,8 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string): Prom
     case "InventoryItem": { const v = await findInventoryItemByGid(ctx, rawId); return v ? inventoryItemNode(ctx, v) : null; }
     case "InventoryLevel": { return resolveInventoryLevelById(ctx, rawId); }
     case "Location": { const l = await findLocationByGid(ctx, rawId); return l ? locationNode(ctx, l) : null; }
+    // Shopify's FulfillmentService is not a Node (read it with QueryRoot.fulfillmentService), so node(id) answers a fulfilment order only.
+    case "FulfillmentOrder": return findFulfillmentOrderNode(ctx, rawId);
     case "Fulfillment": {
       const typed = parseTypedGid(rawId, "Fulfillment");
       if (!typed) return null;
@@ -1483,6 +1491,7 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string): Prom
       const p = m.productId ? await loadProductById(ctx, m.productId) : null;
       return mediaNode(m, p?.createdAt ?? new Date(0));
     }
+    case "BulkOperation": return resolveBulkOperationNode(ctx, rawId);
     default: return null;
   }
 }

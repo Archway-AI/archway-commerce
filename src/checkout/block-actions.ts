@@ -5,13 +5,24 @@ import { priceSnapshot } from "../cart/cart.ts";
 import { loadCartItems } from "../cart/store.ts";
 import { withTx, type Db } from "../db/client.ts";
 import { carts, type Attribute } from "../db/schema.ts";
+import { orderEditUnitPrice } from "../markets/store.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
 import type { Selected } from "./blocks.ts";
 import { formatMoney } from "./pages.ts";
+import { oneClickContext } from "./post-purchase.ts";
+import type { StripePort } from "./stripe.ts";
 
 type Offer = {
   type: "offer"; merchandiseId: string; attributes?: Attribute[]; unitMinor: string; currency: string;
   cartVersion: number; country: string | null;
+};
+/**
+ * A one-click offer on a paid order (post-purchase.ts): the order, the variant, the quantity and the unit price it was shown at. `fallback` is
+ * the same offer as a new checkout, for a card that wants its buyer.
+ */
+type Amend = {
+  type: "amend"; mode: "one_click_order_amend"; orderId: string; variantId: string; quantity: number; unitMinor: string; currency: string;
+  attributes?: Attribute[]; fallback: Omit<Offer, "type" | "attributes">;
 };
 type Sms = { type: "sms"; listKey: string; defaultCountry: string };
 type Survey = {
@@ -23,11 +34,11 @@ type SurveyClarify = {
   type: "survey_clarify"; orderId: string; surveyKey: string; parentOptionKey: string;
   optionKeys?: string[]; allowFreeText: boolean;
 };
-type Action = (Offer | Sms | Survey | SurveyClarify) & {
+type Action = (Offer | Amend | Sms | Survey | SurveyClarify) & {
   orgId: string; checkoutId: string; blockId: string; version: number; thanks: boolean; expiresAt: number;
 };
 export type SurveyAction = Extract<Action, Survey | SurveyClarify>;
-export type BlockAction = { proof: string; label?: string; price?: string; image?: string };
+export type BlockAction = { proof: string; label?: string; price?: string; image?: string; oneClick?: boolean };
 
 // Nothing supplied by a shopper chooses a price, line attribute or mailing list. Bind the
 // displayed action to this checkout and configuration revision, including dynamic offers.
@@ -60,13 +71,14 @@ export function readAction(proof: unknown, key?: string): Action | undefined {
 }
 
 export async function blockActions(db: Db, blocks: Selected[], page: {
-  orgId: string; checkoutId: string | null; orderId?: string; smsEligible?: boolean;
+  orgId: string; checkoutId: string | null; orderId?: string; smsEligible?: boolean; stripe?: StripePort;
 }, cartId: string | undefined, version: number, key?: string) {
   const actions = new Map<string, BlockAction[]>();
   const { orgId, checkoutId } = page;
   if (!checkoutId || !key || !cartId) return actions;
   const base = { orgId, checkoutId, version, thanks: Boolean(page.orderId), expiresAt: Date.now() + 30 * 60_000 };
-  const proof = (blockId: string, action: Offer | Sms | Survey) => actionProof({ ...base, blockId, ...action }, key);
+  const proof = (blockId: string, action: Offer | Amend | Sms | Survey, expiresAt = base.expiresAt) =>
+    actionProof({ ...base, blockId, ...action, expiresAt: Math.min(base.expiresAt, expiresAt) }, key);
   const ids = new Set<string>();
   for (const b of blocks) {
     if (b.type === "survey_card" && b.surveyContext && b.suppliedBy && page.orderId) {
@@ -81,6 +93,10 @@ export async function blockActions(db: Db, blocks: Selected[], page: {
     if (b.type === "upsell_offer") for (const gid of b.variantIds) ids.add(gid.split("/").pop()!);
   }
   if (!ids.size) return actions;
+  // An order that cannot be amended in one click (no saved card, shipped, too late) shows the same offers as a new checkout.
+  const oneClick = page.orderId && blocks.some(b => b.type === "upsell_offer" && b.mode === "one_click_order_amend")
+    ? await oneClickContext(db, page.stripe, { orgId, checkoutId, orderId: page.orderId }) : undefined;
+  const amend = oneClick && "order" in oneClick ? oneClick : undefined;
   await withTx(db, async tx => {
     const [cart] = await tx.select().from(carts).where(and(eq(carts.orgId, orgId), eq(carts.id, cartId)));
     if (!cart) return;
@@ -94,7 +110,7 @@ export async function blockActions(db: Db, blocks: Selected[], page: {
     const now = new Date();
     const inputs = await loadPricingInputs(tx, orgId, cart, now, [...byId.keys()]);
     const lines = variants.map((v, position) => ({
-      id: v.id, variantId: v.id, quantity: 1, attributes: [], position, sellingPlanId: null,
+      id: v.id, variantId: v.id, quantity: 1, attributes: [], position, sellingPlanId: null, discountable: v.discountable,
     }));
     // Use the same market and scheduled prices as checkout. Discounts are recomputed on add.
     const { pricing } = priceSnapshot(cart, lines, byId, [], inputs, now);
@@ -105,9 +121,22 @@ export async function blockActions(db: Db, blocks: Selected[], page: {
         const v = variants.find(item => merchandiseId === "gid://shopify/ProductVariant/" + item.legacyId);
         const unit = pricing.lines.find(l => l.id === v?.id)?.unitMinor;
         if (!v || unit === undefined) continue;
+        const offer = { merchandiseId, unitMinor: unit.toString(), currency: cart.currency, cartVersion: cart.version, country: cart.buyerCountry };
+        // Priced as an order edit prices an added line (the order's market and frozen rate), which is what the accept charges.
+        const amendUnit = amend && block.mode === "one_click_order_amend" && !v.isGiftCard
+          ? await orderEditUnitPrice(tx, amend.order, { id: v.id, priceMinor: BigInt(v.priceMinor), currency: v.currency }) : null;
+        if (amend && amendUnit !== null) {
+          if (amend.taken.has(block.id + ":" + v.id)) continue;
+          items.push({
+            proof: proof(block.id, { type: "amend", mode: "one_click_order_amend", orderId: amend.order.id, variantId: v.id, quantity: 1,
+              unitMinor: amendUnit.toString(), currency: amend.order.currency, attributes: block.customAttributes, fallback: offer }, amend.expiresAt),
+            label: v.title === "Default Title" ? v.product.title : v.product.title + " · " + v.title,
+            price: formatMoney(amendUnit, amend.order.currency), image: v.image?.url, oneClick: true,
+          });
+          continue;
+        }
         items.push({
-          proof: proof(block.id, { type: "offer", merchandiseId, attributes: block.customAttributes, unitMinor: unit.toString(),
-            currency: cart.currency, cartVersion: cart.version, country: cart.buyerCountry }),
+          proof: proof(block.id, { type: "offer", attributes: block.customAttributes, ...offer }),
           label: v.title === "Default Title" ? v.product.title : v.product.title + " · " + v.title,
           price: formatMoney(unit, cart.currency), image: v.image?.url,
         });

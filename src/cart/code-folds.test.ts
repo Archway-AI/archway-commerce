@@ -7,8 +7,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
-import { sessionObject, stripeEvent } from "../checkout/test-support.ts";
-import { carts, checkouts, discountCodes, orderDiscounts, orders } from "../db/schema.ts";
+import { sessionObject, stripeEvent, usedCount as discountUsedCount } from "../checkout/test-support.ts";
+import { carts, checkouts, orderDiscounts, orders } from "../db/schema.ts";
 import { setLogSink } from "../ops/log.ts";
 import { deliver, world } from "../subscriptions/test-support.ts";
 import type { World } from "../subscriptions/test-support.ts";
@@ -65,8 +65,7 @@ describe("every case fold that is not a round trip: a single code does what m1/v
     const cart = json.data.cartCreate.cart;
     return { url: cart.checkoutUrl as string, total: cart.cost.totalAmount.amount as string, codes: cart.discountCodes as { code: string; applicable: boolean }[] };
   };
-  const usedCount = async (code: string) =>
-    (await w.t.db.select({ n: discountCodes.usedCount }).from(discountCodes).where(and(eq(discountCodes.orgId, w.shop.orgId), eq(discountCodes.code, code))))[0].n;
+  const usedCount = (code: string) => discountUsedCount(w.t.db, w.shop.orgId, code);
   /** Checks the cart out and pays it: what the checkout carried and what the order recorded. */
   const buy = async (url: string, email: string) => {
     const res = await w.app.request(url);

@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { BrandMark, PRODUCT_LOCKUP } from "../../components/brand-mark.tsx";
-import { consoleLoginSettings } from "../../lib/console-login.ts";
+import { consoleAutoStartPath, consoleLoginSettings, consoleSignInError, type ConsoleSignInQuery } from "../../lib/console-login.ts";
 import { SessionCheckUnavailable, getPrincipal } from "../../lib/principal.ts";
 import { SignInForm } from "./sign-in-form.tsx";
 
@@ -12,17 +12,50 @@ export const metadata: Metadata = {
 export const dynamic = "force-dynamic";
 
 const SIGNOUT_INCOMPLETE = "You are signed out in this browser, but the server could not record the sign-out. Copies of this session stay valid until they expire.";
+const SIGNED_OUT_NOTICE = "You have been signed out. Sign in again when you are ready.";
+const GENERIC_ERROR_NOTICE = "Sign-in could not be completed. Try signing in again.";
 
-export default async function SignInPage({ searchParams }: { searchParams: Promise<{ session?: string; signout?: string }> }) {
+export default async function SignInPage({
+  searchParams,
+}: {
+  searchParams: Promise<ConsoleSignInQuery>;
+}) {
   const query = await searchParams;
   // When the engine cannot say whether the cookie was signed out, show the form with the reason instead of sending the visitor round again.
-  let notice = query.session === "unconfirmed" ? new SessionCheckUnavailable().message : query.signout === "incomplete" ? SIGNOUT_INCOMPLETE : null;
+  let notice: { tone: "info" | "warn"; message: string } | null =
+    query.session === "unconfirmed"
+      ? { tone: "warn", message: new SessionCheckUnavailable().message }
+      : query.signout === "incomplete"
+        ? { tone: "warn", message: SIGNOUT_INCOMPLETE }
+        : query.signed_out === "1"
+          ? { tone: "info", message: SIGNED_OUT_NOTICE }
+          : null;
+  let authenticated = false;
   try {
-    if (await getPrincipal()) redirect("/");
+    // After a failed sign-in for a named store, going on would open the store the person came from.
+    if (!query.console && (await getPrincipal())) {
+      authenticated = true;
+      redirect("/");
+    }
   } catch (error) {
     if (!(error instanceof SessionCheckUnavailable)) throw error;
-    notice = error.message;
+    notice = { tone: "warn", message: error.message };
   }
+
+  let consoleLogin: ReturnType<typeof consoleLoginSettings> = null;
+  try {
+    consoleLogin = consoleLoginSettings();
+  } catch {
+    // Startup validation reports invalid Console OIDC settings; keep standalone staff-key sign-in usable.
+  }
+
+  if (!authenticated && !notice) {
+    const autoStart = consoleAutoStartPath(query, consoleLogin);
+    if (autoStart) redirect(autoStart);
+  }
+
+  const consoleNotice = consoleLogin ? consoleSignInError(query.console, consoleLogin.config.issuer) : null;
+  const hasGenericError = Boolean(query.error) && !consoleNotice;
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-bg px-4 py-12">
@@ -33,21 +66,93 @@ export default async function SignInPage({ searchParams }: { searchParams: Promi
         </div>
 
         <h1 className="text-2xl font-semibold tracking-tight text-fg">Sign in to Commerce Admin</h1>
-        {consoleLoginSettings() && (
-          <a href="/api/auth/console/start" className="my-4 inline-block text-sm font-medium text-fg underline">Sign in with Console</a>
-        )}
-        <p className="mt-1.5 text-sm text-muted">
-          Enter an org-scoped staff, owner, or agent key. Keys never leave the server.
-        </p>
 
         {notice && (
-          <div role="status" className="banner banner-warn mt-6">
-            {notice}
+          <div role="status" className={`banner ${notice.tone === "info" ? "banner-info" : "banner-warn"} mt-5`}>
+            {notice.message}
           </div>
         )}
 
-        <div className="mt-6">
-          <SignInForm />
+        {hasGenericError && (
+          <div data-testid="sign-in-error-banner" role="alert" className="banner banner-err mt-5">
+            {GENERIC_ERROR_NOTICE}
+          </div>
+        )}
+
+        {consoleNotice?.code === "store_required" && consoleNotice.action ? (
+          <section
+            data-testid="console-store-required"
+            role="status"
+            className="mt-5 rounded-[var(--radius-md)] border border-line bg-surface-subtle p-4"
+          >
+            <h2 className="text-sm font-semibold text-fg">{consoleNotice.title}</h2>
+            <p className="mt-1 text-sm text-muted">{consoleNotice.body}</p>
+            <div className="mt-4 flex flex-col gap-2">
+              <a
+                href={consoleNotice.action.href}
+                className="inline-flex min-h-9 w-full items-center justify-center rounded-[var(--radius-sm)] bg-primary px-4 py-1.5 text-sm font-medium text-on-primary transition-colors hover:bg-primary-hover"
+              >
+                {consoleNotice.action.label}
+              </a>
+              <a
+                href="/api/auth/console/start"
+                className="inline-flex min-h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line-strong bg-surface px-4 py-1 text-sm font-medium text-fg transition-colors hover:bg-hover"
+              >
+                Try Console sign-in again
+              </a>
+            </div>
+          </section>
+        ) : (
+          <>
+            {consoleNotice && (
+              <div
+                data-testid="console-signin-banner"
+                role="alert"
+                className={`banner ${consoleNotice.tone === "err" ? "banner-err" : "banner-warn"} mt-5 space-y-1`}
+              >
+                <p className="font-medium">{consoleNotice.title}</p>
+                <p>{consoleNotice.body}</p>
+                {consoleNotice.action && (
+                  <p className="pt-1">
+                    <a
+                      href={consoleNotice.action.href}
+                      className="font-medium underline underline-offset-4"
+                    >
+                      {consoleNotice.action.label}
+                    </a>
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* After a refusal this button would open whichever store Console has current, not the one asked for. */}
+            {consoleLogin && consoleNotice?.code !== "store_refused" && (
+              <div className="mt-5">
+                <a
+                  href="/api/auth/console/start"
+                  className="inline-flex min-h-9 w-full items-center justify-center rounded-[var(--radius-sm)] bg-primary px-4 py-1.5 text-sm font-medium text-on-primary transition-colors hover:bg-primary-hover"
+                >
+                  Sign in with Console
+                </a>
+              </div>
+            )}
+          </>
+        )}
+
+        {consoleLogin ? (
+          <div className="my-6 flex items-center gap-3 text-xs text-muted" aria-hidden="true">
+            <span className="h-px flex-1 bg-line" />
+            <span>Or sign in with a staff key</span>
+            <span className="h-px flex-1 bg-line" />
+          </div>
+        ) : (
+          <p className="mt-1.5 text-sm text-muted">
+            Enter an org-scoped staff, owner, or agent key. Keys never leave the server.
+          </p>
+        )}
+
+        <div className={consoleLogin ? "" : "mt-6"}>
+          <SignInForm secondary={Boolean(consoleLogin)} />
         </div>
       </div>
     </main>

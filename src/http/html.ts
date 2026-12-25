@@ -9,6 +9,8 @@ export class Html {
 
 const ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 export const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (c) => ESCAPES[c]);
+/** Escapes only `&`, `<`, `>` (for Slack mrkdwn where quotes remain literal). */
+export const escapeAngleEntities = (value: string): string => value.replace(/[&<>]/g, (c) => ESCAPES[c]);
 
 /** Marks text that is already safe markup. Use it for constants and for output of `html`, never for stored text. */
 export const raw = (value: string): Html => new Html(value);

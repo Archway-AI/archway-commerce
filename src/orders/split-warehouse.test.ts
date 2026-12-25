@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
-import { deliver, sessionObject, stripeEvent } from "../checkout/test-support.ts";
+import { deliver, newCart, sessionObject, stripeEvent } from "../checkout/test-support.ts";
 import { takeFromOrder } from "./stock.ts";
 import { orderWorld } from "./test-support.ts";
 import type { OrderWorld } from "./test-support.ts";
@@ -207,5 +207,122 @@ describe("an order committed at two locations (REV-02)", () => {
         assert.deepEqual(await w.violations(), []);
       } finally { await auto("NONE"); }
     });
+  });
+});
+
+// Split shipping (db/0893): a cart in two shipping profiles is two shipments. The order keeps a shipping line per shipment that adds up to its
+// shipping, and each shipment has a fulfilment order of its own bound to its line, even when both leave from the same location.
+describe("an order in two shipments", () => {
+  let w: OrderWorld;
+  let vase: { id: string; gid: string; title: string };
+  before(async () => {
+    w = await orderWorld("split_ship");
+    const org = w.shop.orgId;
+    const q = (text: string, args: unknown[]) => w.t.pool.query(text, args);
+    const productId = (await q("insert into base.cm__products (org_id, id, legacy_id, handle, title) values ($1, gen_random_uuid(), 300, 'vase', 'Vase') returning id", [org])).rows[0].id;
+    const variantId = (await q("insert into base.cm__variants (org_id, id, legacy_id, product_id, title, position, price_minor, currency) values ($1, gen_random_uuid(), 31, $2, 'Default Title', 1, 1500, 'CAD') returning id", [org, productId])).rows[0].id;
+    await q("insert into base.cm__inventory_levels (org_id, variant_id, location_id, on_hand) values ($1, $2, $3, 5)", [org, variantId, w.shop.locationId]);
+    await q("insert into base.cm__inventory_adjustments (org_id, id, variant_id, location_id, on_hand_delta, reason) values ($1, gen_random_uuid(), $2, $3, 5, 'seed')", [org, variantId, w.shop.locationId]);
+    vase = { id: variantId, gid: "gid://shopify/ProductVariant/31", title: "Default Title" };
+    const fragile = (await q("insert into base.cm__shipping_profiles (org_id, id, name) values ($1, gen_random_uuid(), 'Fragile') returning id", [org])).rows[0].id;
+    await q("insert into base.cm__shipping_profile_products (org_id, profile_id, product_id) values ($1, $2, $3)", [org, fragile, productId]);
+    for (const [name, profileId, rate, amount] of [["Canada", null, "Standard", 600], ["Canada fragile", fragile, "Courier", 900]] as const) {
+      const zone = (await q("insert into base.cm__shipping_zones (org_id, id, name, countries, profile_id) values ($1, gen_random_uuid(), $2, '{CA}', $3) returning id", [org, name, profileId])).rows[0].id;
+      await q("insert into base.cm__shipping_rates (org_id, id, zone_id, name, kind, amount_minor) values ($1, gen_random_uuid(), $2, $3, 'flat', $4)", [org, zone, rate, amount]);
+    }
+  });
+  after(async () => { await w.done(); });
+
+  test("each shipment is a shipping line and a fulfilment order of its own; the lines add up to the order's shipping", async () => {
+    const order = await w.place([{ variant: w.shop.A, quantity: 1 }, { variant: vase, quantity: 1 }]);
+    assert.equal(order.shippingMinor, 1500n);
+    const lines = (await w.t.pool.query("select id, group_key, title, price_minor from base.cm__order_shipping_lines where org_id = $1 and order_id = $2 order by price_minor", [w.shop.orgId, order.id])).rows;
+    assert.deepEqual(lines.map((l) => [l.title, l.price_minor]), [["Standard", "600"], ["Courier", "900"]]);
+    const fos = (await w.t.pool.query(`select f.location_id, f.shipping_line_id, f.shipment_group_key, f.delivery_method, array_agg(ol.product_title) as items
+      from base.cm__fulfillment_orders f join base.cm__fulfillment_order_lines l on l.org_id = f.org_id and l.fulfillment_order_id = f.id
+      join base.cm__order_lines ol on ol.org_id = l.org_id and ol.id = l.order_line_id
+      where f.org_id = $1 and f.order_id = $2 group by f.org_id, f.id order by f.shipment_group_key = 'general' desc`, [w.shop.orgId, order.id])).rows;
+    const byKey = new Map(lines.map((l) => [l.group_key, l.id]));
+    assert.deepEqual(fos.map((f) => [f.location_id, f.items, f.delivery_method, f.shipping_line_id === byKey.get(f.shipment_group_key)]), [
+      [w.shop.locationId, ["Tee"], "SHIPPING", true],
+      [w.shop.locationId, ["Vase"], "SHIPPING", true],
+    ]);
+    const detail = await w.ok("GET", `/orders/${order.number}`, undefined);
+    assert.deepEqual(detail.shippingLines.map((l: { title: string; priceMinor: string }) => [l.title, l.priceMinor]), [["Standard", "600"], ["Courier", "900"]]);
+    const [created] = await w.rendered("orders/create");
+    assert.deepEqual(created.body.shipping_lines.map((l: { title: string; price: string }) => [l.title, l.price]), [["Standard", "6.00"], ["Courier", "9.00"]]);
+    assert.deepEqual(await w.violations(), []);
+  });
+
+  test("an order in one shipment has one shipping line, and its fulfilment order is bound to it", async () => {
+    const order = await w.place([{ variant: w.shop.A, quantity: 1 }]);
+    const lines = (await w.t.pool.query("select id, group_key, price_minor from base.cm__order_shipping_lines where org_id = $1 and order_id = $2", [w.shop.orgId, order.id])).rows;
+    assert.deepEqual(lines.map((l) => [l.group_key, l.price_minor]), [["shipping", "600"]]);
+    const fos = (await w.t.pool.query("select shipping_line_id, shipment_group_key from base.cm__fulfillment_orders where org_id = $1 and order_id = $2", [w.shop.orgId, order.id])).rows;
+    assert.deepEqual(fos, [{ shipping_line_id: lines[0].id, shipment_group_key: null }]);
+    assert.deepEqual(await w.violations(), []);
+  });
+
+  test("Stripe's completed event again keeps the split order's shipping lines and its fulfilment orders' bindings as they were", async () => {
+    const order = await w.place([{ variant: w.shop.A, quantity: 1 }, { variant: vase, quantity: 1 }]);
+    const state = async () => ({
+      lines: (await w.t.pool.query("select id, group_key, price_minor from base.cm__order_shipping_lines where org_id = $1 and order_id = $2 order by group_key", [w.shop.orgId, order.id])).rows,
+      fos: (await w.t.pool.query("select id, shipping_line_id, shipment_group_key from base.cm__fulfillment_orders where org_id = $1 and order_id = $2 order by id", [w.shop.orgId, order.id])).rows,
+      orderLines: (await w.t.pool.query("select id, shipment_group_key from base.cm__order_lines where org_id = $1 and order_id = $2 order by id", [w.shop.orgId, order.id])).rows,
+    });
+    const first = await state();
+    assert.equal(first.lines.length, 2);
+    assert.ok(first.fos.every((f) => f.shipping_line_id), "every fulfilment order ships a shipment");
+    const again = stripeEvent("checkout.session.completed", sessionObject({
+      checkoutId: order.checkoutId!, orgId: w.shop.orgId, sessionId: order.stripeCheckoutSessionId!, amountTotal: Number(order.totalMinor), paymentStatus: "paid",
+      email: order.email ?? "buyer@example.com", paymentIntent: order.stripePaymentIntentId ?? "pi_replay",
+    }));
+    assert.equal((await deliver(w.app, w.shop.orgId, again)).status, 200);
+    assert.deepEqual(await state(), first);
+    assert.deepEqual(await w.violations(), []);
+  });
+
+  test("the invariants catch shipping lines that do not add up and a fulfilment order bound to another order's shipment", async () => {
+    const a = await w.place([{ variant: w.shop.A, quantity: 1 }, { variant: vase, quantity: 1 }]);
+    const b = await w.place([{ variant: w.shop.A, quantity: 1 }]);
+    const names = async () => (await w.violations()).map((v: { invariant: string }) => v.invariant).filter((n: string) => n === "order_shipping_lines_add_up" || n === "fulfillment_order_ships_own_shipment").sort();
+    assert.deepEqual(await names(), []);
+    const q = (text: string, args: unknown[]) => w.t.pool.query(text, args);
+    // The test's owner role can change what the app role may only insert.
+    await q("update base.cm__order_shipping_lines set price_minor = price_minor + 1 where org_id = $1 and order_id = $2 and group_key = 'general'", [w.shop.orgId, a.id]);
+    const [bLine] = (await q("select id from base.cm__order_shipping_lines where org_id = $1 and order_id = $2", [w.shop.orgId, b.id])).rows;
+    const [aFo] = (await q("select id, shipping_line_id from base.cm__fulfillment_orders where org_id = $1 and order_id = $2 and shipment_group_key = 'general'", [w.shop.orgId, a.id])).rows;
+    await q("update base.cm__fulfillment_orders set shipping_line_id = $3 where org_id = $1 and id = $2", [w.shop.orgId, aFo.id, bLine.id]);
+    try {
+      assert.deepEqual(await names(), ["fulfillment_order_ships_own_shipment", "order_shipping_lines_add_up"]);
+    } finally {
+      await q("update base.cm__fulfillment_orders set shipping_line_id = $3 where org_id = $1 and id = $2", [w.shop.orgId, aFo.id, aFo.shipping_line_id]);
+      await q("update base.cm__order_shipping_lines set price_minor = price_minor - 1 where org_id = $1 and order_id = $2 and group_key = 'general'", [w.shop.orgId, a.id]);
+    }
+    assert.deepEqual(await names(), []);
+  });
+
+  test("a free ($0 total) split order still writes one shipping line and one fulfilment order per shipment", async () => {
+    await w.t.pool.query("insert into base.cm__discount_codes (org_id, id, code, kind, class, percent_off, combines_with_product, combines_with_order, combines_with_shipping) values ($1, gen_random_uuid(), 'SHIPZERO', 'free_shipping', 'shipping', null, true, true, true) on conflict do nothing", [w.shop.orgId]);
+    await w.t.pool.query("update base.cm__discount_codes set combines_with_product = true, combines_with_order = true, combines_with_shipping = true where org_id = $1 and code = 'FREE'", [w.shop.orgId]);
+    const cart = await newCart(w.shop, [{ variant: w.shop.B, quantity: 1 }, { variant: vase, quantity: 1 }], ["FREE", "SHIPZERO"], "free-split@example.com", {
+      firstName: "Ada", lastName: "Lovelace", address1: "1 Main St", city: "Toronto", country: "CA", province: "ON", zip: "M5V 1A1",
+    });
+    const res = await w.app.request(`/checkout/${cart.token}?key=${cart.key}`);
+    assert.equal(res.status, 303, await res.clone().text());
+    const where = res.headers.get("location")!;
+    assert.match(where, /\/orders\/thanks\?session_id=free_/);
+    const sessionId = new URL(where, "http://shop.test").searchParams.get("session_id")!;
+    const [order] = (await w.t.pool.query("select id, total_minor, shipping_minor, shipping_method from base.cm__orders where org_id = $1 and stripe_checkout_session_id = $2", [w.shop.orgId, sessionId])).rows;
+    assert.ok(order);
+    assert.deepEqual([order.total_minor, order.shipping_minor], ["0", "0"]);
+    assert.equal(order.shipping_method?.title, "Standard + Courier");
+    const lines = (await w.t.pool.query("select id, group_key, title, price_minor from base.cm__order_shipping_lines where org_id = $1 and order_id = $2 order by group_key = 'general' desc", [w.shop.orgId, order.id])).rows;
+    assert.deepEqual(lines.map((l) => [l.title, l.price_minor]), [["Standard", "0"], ["Courier", "0"]]);
+    const fos = (await w.t.pool.query("select shipping_line_id, shipment_group_key from base.cm__fulfillment_orders where org_id = $1 and order_id = $2 order by shipment_group_key = 'general' desc", [w.shop.orgId, order.id])).rows;
+    const byKey = new Map(lines.map((l) => [l.group_key, l.id]));
+    assert.equal(fos.length, 2, "one fulfilment order per shipment even when total is $0");
+    assert.ok(fos.every((f) => f.shipping_line_id && f.shipping_line_id === byKey.get(f.shipment_group_key)));
+    assert.deepEqual(await w.violations(), []);
   });
 });

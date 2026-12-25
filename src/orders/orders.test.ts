@@ -17,6 +17,8 @@ import { COOKIE, sessionValid, sessionValue } from "./session.ts";
 import { createKey, personForSignIn } from "../governance/keys.ts";
 import type { PersonKey } from "../governance/keys.ts";
 import { mailingAddress } from "./address.ts";
+import { orderWorld } from "./test-support.ts";
+import type { OrderWorld } from "./test-support.ts";
 
 const TOKEN = "orders-admin-token-for-tests";
 /** A person's key for each shop (H3: the shared admin token is bound to one shop and never signs in to the page). */
@@ -167,17 +169,46 @@ describe("orders API and page", () => {
       assert.equal(full.json.ordersCount, 5);
       assert.equal(full.json.itemsOrdered, 5);
       assert.equal(full.json.fulfilledCount, 0);
+      assert.equal(full.json.openUnfulfilledCount, 5);
       assert.equal(full.json.returnsCount, 0);
       assert.ok(Array.isArray(full.json.daily) && full.json.daily.length === 5);
+
+      const allTime = await api("/orders/summary");
+      assert.equal(allTime.status, 200);
+      assert.equal(allTime.json.openUnfulfilledCount, 5);
+
+      // Closing or fulfilling an order removes it from openUnfulfilledCount immediately.
+      await t.db.update(orders).set({ status: "closed" }).where(eq(orders.number, 1001));
+      await t.db.update(orders).set({ fulfillmentStatus: "fulfilled" }).where(eq(orders.number, 1002));
+      const narrowed = await api("/orders/summary");
+      assert.equal(narrowed.status, 200);
+      assert.equal(narrowed.json.fulfilledCount, 1);
+      assert.equal(narrowed.json.openUnfulfilledCount, 3);
+      await t.db.update(orders).set({ status: "open" }).where(eq(orders.number, 1001));
+      await t.db.update(orders).set({ fulfillmentStatus: "unfulfilled" }).where(eq(orders.number, 1002));
 
       const window = await api("/orders/summary?created_at_min=2026-12-02&created_at_max=2026-12-04");
       assert.equal(window.status, 200);
       assert.equal(window.json.ordersCount, 3);
       assert.equal(window.json.itemsOrdered, 3);
+      assert.equal(window.json.openUnfulfilledCount, 3);
 
       const isolated = await api("/orders/summary?created_at_min=2026-12-01&created_at_max=2026-12-05", OTHER_KEY, other.orgId);
       assert.equal(isolated.status, 200);
       assert.equal(isolated.json.ordersCount, 0);
+      assert.equal(isolated.json.openUnfulfilledCount, 0);
+
+      // Lightweight sidebar badge mode (`?fields=open_unfulfilled`) returns only the open unfulfilled count.
+      const badge = await api("/orders/summary?fields=open_unfulfilled");
+      assert.equal(badge.status, 200);
+      assert.deepEqual(badge.json, { openUnfulfilledCount: 5 });
+      const badgeWindow = await api("/orders/summary?fields=open_unfulfilled&created_at_min=2026-12-02&created_at_max=2026-12-04");
+      assert.equal(badgeWindow.status, 200);
+      assert.deepEqual(badgeWindow.json, { openUnfulfilledCount: 3 });
+      const badgeIsolated = await api("/orders/summary?fields=open_unfulfilled", OTHER_KEY, other.orgId);
+      assert.equal(badgeIsolated.status, 200);
+      assert.deepEqual(badgeIsolated.json, { openUnfulfilledCount: 0 });
+      assert.equal((await api("/orders/summary?fields=unknown")).status, 400);
     });
 
     test("the detail has the order, lines, discounts, payments, refunds, customer, shipping address and Stripe ids, by number, id or legacy id", async () => {
@@ -415,4 +446,117 @@ describe("orders API and page", () => {
     });
   });
 
+});
+
+describe("orders API imported filter", () => {
+  let shared: Awaited<ReturnType<typeof testDatabase>>;
+  let onlyOwn: OrderWorld;
+  let onlyImported: OrderWorld;
+  let mixed: OrderWorld;
+
+  async function importShopifyOrder(w: OrderWorld, o: { sourceId: string; email: string; processedAt: string; quantity: number }) {
+    return w.ok("POST", "/orders/import", {
+      email: o.email,
+      sourceIdentifier: o.sourceId,
+      currency: "CAD",
+      processedAt: o.processedAt,
+      financialStatus: "PAID",
+      totalMinor: 1000 * o.quantity,
+      lineItems: [{ title: "Imported Tee", quantity: o.quantity, priceMinor: 1000 }],
+    }, 201) as Promise<{ id: string; number: number }>;
+  }
+
+  before(async () => {
+    shared = await testDatabase("ordimp");
+    onlyOwn = await orderWorld("ordimp_own", { shared });
+    onlyImported = await orderWorld("ordimp_imp", { shared });
+    mixed = await orderWorld("ordimp_mix", { shared });
+  });
+
+  after(async () => {
+    await Promise.all([onlyOwn.done(), onlyImported.done(), mixed.done()]);
+    await shared.drop();
+  });
+
+  test("only own orders: unfiltered and imported=false return them, imported=true is empty", async () => {
+    const first = await onlyOwn.place([{ variant: onlyOwn.shop.B, quantity: 1 }], { email: "own1@example.com" });
+    const second = await onlyOwn.place([{ variant: onlyOwn.shop.B, quantity: 2 }], { email: "own2@example.com" });
+
+    const all = await onlyOwn.ok("GET", "/orders", undefined);
+    const own = await onlyOwn.ok("GET", "/orders?imported=false", undefined);
+    const imp = await onlyOwn.ok("GET", "/orders?imported=true", undefined);
+
+    assert.deepEqual((all.orders as Json[]).map((o) => o.number), [second.number, first.number]);
+    assert.deepEqual((own.orders as Json[]).map((o) => o.number), [second.number, first.number]);
+    assert.deepEqual((own.orders as Json[]).map((o) => [o.lineCount, o.itemCount]), [[1, 2], [1, 1]]);
+    assert.deepEqual(own.pageInfo, { hasNextPage: false, nextCursor: null });
+    assert.deepEqual(imp.orders, []);
+    assert.deepEqual(imp.pageInfo, { hasNextPage: false, nextCursor: null });
+  });
+
+  test("only imported orders: unfiltered and imported=true return them, imported=false is empty", async () => {
+    const first = await importShopifyOrder(onlyImported, { sourceId: "imp-only-1", email: "imp1@example.com", processedAt: "2026-01-10T12:00:00Z", quantity: 2 });
+    const second = await importShopifyOrder(onlyImported, { sourceId: "imp-only-2", email: "imp2@example.com", processedAt: "2026-01-11T12:00:00Z", quantity: 3 });
+
+    const all = await onlyImported.ok("GET", "/orders", undefined);
+    const own = await onlyImported.ok("GET", "/orders?imported=false", undefined);
+    const imp = await onlyImported.ok("GET", "/orders?imported=true", undefined);
+
+    assert.deepEqual((all.orders as Json[]).map((o) => o.number), [second.number, first.number]);
+    assert.deepEqual(own.orders, []);
+    assert.deepEqual(own.pageInfo, { hasNextPage: false, nextCursor: null });
+    assert.deepEqual((imp.orders as Json[]).map((o) => o.number), [second.number, first.number]);
+    assert.deepEqual((imp.orders as Json[]).map((o) => [o.lineCount, o.itemCount]), [[1, 3], [1, 2]]);
+    assert.deepEqual(imp.pageInfo, { hasNextPage: false, nextCursor: null });
+  });
+
+  test("both kinds: filters cleanly, refuses unknown values with 400, and pages to the second page without mixing", async () => {
+    const imp1 = await importShopifyOrder(mixed, { sourceId: "mix-imp-1", email: "mix-i1@example.com", processedAt: "2026-02-01T12:00:00Z", quantity: 1 });
+    const own1 = await mixed.place([{ variant: mixed.shop.B, quantity: 1 }], { email: "mix-o1@example.com" });
+    const imp2 = await importShopifyOrder(mixed, { sourceId: "mix-imp-2", email: "mix-i2@example.com", processedAt: "2026-02-02T12:00:00Z", quantity: 2 });
+    const own2 = await mixed.place([{ variant: mixed.shop.B, quantity: 2 }], { email: "mix-o2@example.com" });
+    const imp3 = await importShopifyOrder(mixed, { sourceId: "mix-imp-3", email: "mix-i3@example.com", processedAt: "2026-02-03T12:00:00Z", quantity: 3 });
+    const own3 = await mixed.place([{ variant: mixed.shop.B, quantity: 3 }], { email: "mix-o3@example.com" });
+
+    const ownNumbers = new Set([own1.number, own2.number, own3.number]);
+    const impNumbers = new Set([imp1.number, imp2.number, imp3.number]);
+
+    // Without the filter every order appears unchanged.
+    const all = await mixed.ok("GET", "/orders", undefined);
+    assert.equal((all.orders as Json[]).length, 6);
+
+    // Unknown filter values are refused with 400, the same way the other filters refuse them.
+    for (const bad of ["bogus", "yes", "no", "1", "0", "shopify", "TRUE"]) {
+      const res = await mixed.admin("GET", `/orders?imported=${bad}`);
+      assert.equal(res.status, 400, bad);
+      assert.match(String(res.json.error), /imported must be one of true, false/);
+      assert.ok(Array.isArray(res.json.userErrors) && res.json.userErrors.length >= 1, bad);
+    }
+
+    // Second page with imported=false returns only own orders with exact counts and no duplicates.
+    const ownPage1 = await mixed.ok("GET", "/orders?imported=false&limit=2", undefined);
+    assert.equal((ownPage1.orders as Json[]).length, 2);
+    assert.equal(ownPage1.pageInfo.hasNextPage, true);
+    assert.ok(typeof ownPage1.pageInfo.nextCursor === "string");
+    const ownPage2 = await mixed.ok("GET", `/orders?imported=false&limit=2&cursor=${ownPage1.pageInfo.nextCursor}`, undefined);
+    assert.equal((ownPage2.orders as Json[]).length, 1);
+    assert.deepEqual(ownPage2.pageInfo, { hasNextPage: false, nextCursor: null });
+    const pagedOwn = [...(ownPage1.orders as Json[]), ...(ownPage2.orders as Json[])];
+    assert.deepEqual(new Set(pagedOwn.map((o) => o.number)), ownNumbers);
+    assert.equal(pagedOwn.some((o) => impNumbers.has(o.number)), false);
+    assert.deepEqual(pagedOwn.map((o) => o.itemCount).sort((a, b) => a - b), [1, 2, 3]);
+
+    // Second page with imported=true returns only imported orders with exact counts and no duplicates.
+    const impPage1 = await mixed.ok("GET", "/orders?imported=true&limit=2", undefined);
+    assert.equal((impPage1.orders as Json[]).length, 2);
+    assert.equal(impPage1.pageInfo.hasNextPage, true);
+    assert.ok(typeof impPage1.pageInfo.nextCursor === "string");
+    const impPage2 = await mixed.ok("GET", `/orders?imported=true&limit=2&cursor=${impPage1.pageInfo.nextCursor}`, undefined);
+    assert.equal((impPage2.orders as Json[]).length, 1);
+    assert.deepEqual(impPage2.pageInfo, { hasNextPage: false, nextCursor: null });
+    const pagedImp = [...(impPage1.orders as Json[]), ...(impPage2.orders as Json[])];
+    assert.deepEqual(new Set(pagedImp.map((o) => o.number)), impNumbers);
+    assert.equal(pagedImp.some((o) => ownNumbers.has(o.number)), false);
+    assert.deepEqual(pagedImp.map((o) => o.itemCount).sort((a, b) => a - b), [1, 2, 3]);
+  });
 });

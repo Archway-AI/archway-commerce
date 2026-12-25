@@ -8,7 +8,7 @@ These points are not confirmed against a live EasyPost account. The tests use lo
 
 - **Account response.** The engine expects `id` and an `api_keys` list whose entries have `mode` and `key`. EasyPost's documentation does not show this response in full.
 - **Webhooks.** The engine expects events of a shop's account to arrive at the platform's webhook with `user_id` and `mode`, signed the way EasyPost signs its other webhooks. If they do not, managed shops get no pushed tracking or refund updates.
-- **Wallet funding.** There is no screen or API route for adding a payment method to a shop's wallet. `addReferralPaymentMethod` in `src/fulfillment/easypost-referral.ts` calls EasyPost's beta endpoint, and nothing calls it yet. Fund live wallets with EasyPost directly.
+- **Wallet funding.** An owner attaches a card or bank account already tokenized with Stripe from Settings > Shipping and delivery > Funding wallet, or with `POST /admin/v1/orgs/:orgId/shipping/managed/wallet` (`cm.shipping.managed_wallet_add`, owner's personal key, `Idempotency-Key`) and `{ stripeCustomerId: "cus_...", paymentMethodReference: "pm_..." | "card_..." | "ba_...", priority: "primary" | "secondary" }`. A card number is refused before anything is stored or sent. The engine calls EasyPost's beta endpoint (`addReferralPaymentMethod`) with the shop's own sealed key for the account's mode, outside any database transaction, and then records only `wallet_funded_at` and `wallet_method_priority` on the account (db/0885); `GET shipping/managed` shows both. The Stripe references are in no log, answer or row of the account. The request ledger keeps them so a held or replayed request can run again, and every reader of the ledger gets them redacted.
 
 Open one test account with your platform key and check the first two before you offer live mode.
 
@@ -26,6 +26,10 @@ Open one test account with your platform key and check the first two before you 
 The engine also needs `ARCHWAY_SECRETS_KEY` to seal the account's keys. Accounts open in live mode only when `ARCHWAY_ALLOW_LIVE_PAYMENTS=1`, and in test mode otherwise.
 
 In EasyPost, send webhooks to `https://<engine>/webhooks/shipping/platform/easypost` with the same secret. The engine verifies the signature first, then finds the shop from the account the event names. Events for unknown accounts are acknowledged and ignored.
+
+## Carrier adjustments
+
+A carrier can reweigh or re-rate a parcel after the label is bought. The platform webhook above, and a shop's own EasyPost webhook (`/webhooks/shipping/easypost/:orgId`), record such an event as one `carrier_adjustment` ledger entry on the label: the postage owed (positive) or credited (negative), the carrier's reason, and the declared and actual weights in grams. A `platform_consolidated` account adds its markup with the amount's sign. An adjustment is recorded once per label and carrier reference, so a repeated delivery changes nothing. A person records one that arrived on an invoice with `POST /admin/v1/orgs/:orgId/shipping-labels/:id/adjustments` (`cm.shipping_label.record_adjustment`, level 1, `{ amount: "-0.40", reason?, providerReference?, declaredWeightGrams?, actualWeightGrams? }`). `GET .../shipping/ledger` lists the entries, `GET .../orders/:id/shipping-labels` shows each label's `adjustments`, and the platform usage report counts them (`adjustmentCount`). Each new adjustment queues `shipping_labels/carrier_adjustment`.
 
 ## Enable and disable
 

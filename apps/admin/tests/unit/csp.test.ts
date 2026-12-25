@@ -1,4 +1,4 @@
-import { sidebarPrePaintScript, themePrePaintScript } from "@archwayai/ui/persistence";
+import { themePrePaintScript } from "@archwayai/ui/persistence";
 // Pin to Next's internal nonce extractor so upgrades catch changes in how the renderer reads our CSP.
 import { getScriptNonceFromHeader } from "next/dist/server/app-render/get-script-nonce-from-header.js";
 import { unstable_doesMiddlewareMatch } from "next/experimental/testing/server";
@@ -53,11 +53,9 @@ test("proxy covers admin pages and APIs except packing slips and static resource
   expect(rules.flatMap(r => r.headers.filter(h => /^Content-Security-Policy/i.test(h.key)).map(() => r.source))).toEqual(["/api/packing-slips"]);
 });
 
-test("the root layout passes the forwarded nonce to both pre-paint scripts", async () => {
+test("the root layout passes the forwarded nonce to the pre-paint script", async () => {
   const markup = renderToStaticMarkup(await RootLayout({ children: null }));
-  for (const script of [sidebarPrePaintScript, themePrePaintScript]) {
-    expect(markup).toContain(`<script nonce="layoutNonce">${script}</script>`);
-  }
+  expect(markup).toContain(`<script nonce="layoutNonce">${themePrePaintScript}</script>`);
 });
 
 test("only development permits eval and neither mode permits inline event handlers", () => {

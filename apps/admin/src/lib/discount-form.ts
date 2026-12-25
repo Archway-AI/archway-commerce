@@ -136,3 +136,29 @@ export function discountStateFrom(d: DiscountView, currency: string): DiscountFo
     excludeRates: d.maxShippingMinor != null, maxShipping: d.maxShippingMinor != null ? minorToInput(d.maxShippingMinor, currency) : "",
   };
 }
+
+export function duplicateDiscountState(d: DiscountView, currency: string): DiscountFormState {
+  const copy = discountStateFrom(d, currency);
+  const title = copy.title.trim() ? `${copy.title.trim()} (copy)` : "";
+  return {
+    ...copy,
+    code: "",
+    title,
+    startsAt: nowLocal(),
+  };
+}
+
+export function discountShareUrl(
+  storefrontDomain: string | null | undefined,
+  code: string | null | undefined,
+  redirectPath = "",
+): string | null {
+  const host = (storefrontDomain ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  const cleanCode = (code ?? "").trim();
+  if (!host || !cleanCode) return null;
+  const base = `https://${host}/discount/${encodeURIComponent(cleanCode)}`;
+  const redirect = redirectPath.trim();
+  if (!redirect) return base;
+  const safePath = redirect.startsWith("/") ? redirect : `/${redirect}`;
+  return `${base}?redirect=${encodeURIComponent(safePath)}`;
+}

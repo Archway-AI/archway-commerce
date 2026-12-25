@@ -5,6 +5,7 @@
 // Mistakes name their field in `userErrors` (the codes are Archway's own: Shopify has no purchase order mutation to take them from).
 import { object, readers, userError, uuid, WriteError } from "../admin/input.ts";
 import { fractionDigits } from "../format.ts";
+import { receiptCounts, receiptLine } from "./input.ts";
 
 const { fields, optional, nullable, list, oneOf, text, nonempty, int32 } = readers;
 type Input = Record<string, unknown>;
@@ -98,7 +99,7 @@ export function purchaseOrderUpdateInput(input: Input) {
 
 export const purchaseOrderReceiveInput = (input: Input) => {
   const parsed = fields(input, {
-    lineItems: optional(list((value, field) => fields(object(value, field), { purchaseOrderLineItemId: uuid, quantity: positive, reason: optional(oneOf("ACCEPTED", "REJECTED")) }))),
+    lineItems: optional(list((value, field) => receiptLine(fields(object(value, field), { purchaseOrderLineItemId: uuid, ...receiptCounts, reason: optional(oneOf("ACCEPTED", "REJECTED")) }), field))),
   }, { allow: ["expectedVersion"] });
   // A line may appear twice, once accepted and once rejected, so a receipt that splits a line is one call.
   const keys = parsed.lineItems?.map((l) => `${l.purchaseOrderLineItemId}|${l.reason ?? "ACCEPTED"}`) ?? [];

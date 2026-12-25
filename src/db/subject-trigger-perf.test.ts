@@ -82,8 +82,8 @@ describe("SCALE-SUBJECT-TRIGGER1: db/0811 labels rows exactly as db/0623 did", (
     await w.done();
   });
 
-  test("only db/0623, db/0811 and db/0861 define the subject functions", () => {
-    const others = readdirSync(DB).filter((f) => /^\d{4}_.*\.sql$/.test(f) && !f.startsWith("0623_") && !f.startsWith("0811_") && !f.startsWith("0861_"))
+  test("only db/0623, db/0811, db/0861 and db/0877 define the subject functions", () => {
+    const others = readdirSync(DB).filter((f) => /^\d{4}_.*\.sql$/.test(f) && !f.startsWith("0623_") && !f.startsWith("0811_") && !f.startsWith("0861_") && !f.startsWith("0877_"))
       .filter((f) => DEFINES.test(readFileSync(new URL(f, DB), "utf8")));
     assert.deepEqual(others, []);
   });
@@ -366,5 +366,31 @@ test("one fulfillment reference does not re-scan the four record tables for ever
     assert.ok(reads > 0 && reads <= 4, `one record key started ${reads} scans across four tables`);
   } finally {
     try { await client.query("rollback"); } finally { client.release(); }
+  }
+});
+
+test("cm_queue_staff_order_mail skips empty recipient lists and normalizes configured addresses", async () => {
+  const w = await orderWorld("staffmailfast");
+  const c = new pg.Client({ connectionString: w.t.url });
+  await c.connect();
+  try {
+    const org = w.shop.orgId;
+    await c.query("update base.cm__shops set staff_notification_addresses = '{}' where org_id = $1", [org]);
+    await c.query("insert into base.cm__outbox (org_id, id, topic, payload, delivered_at) values ($1, gen_random_uuid(), 'orders/create', $2::jsonb, now())", [org, JSON.stringify({ id: "900001" })]);
+    const emptyCount = (await c.query<{ n: number }>("select count(*)::int n from base.cm__outbox where org_id = $1 and topic = 'staff_notifications/new_order' and payload ->> 'id' = '900001'", [org])).rows[0].n;
+    assert.equal(emptyCount, 0);
+    await c.query("update base.cm__shops set staff_notification_addresses = array['  Owner@Shop.Example ', 'owner@shop.example', '', '  ', 'Ops@Shop.Example'] where org_id = $1", [org]);
+    await c.query("insert into base.cm__outbox (org_id, id, topic, payload, delivered_at) values ($1, gen_random_uuid(), 'orders/create', $2::jsonb, now())", [org, JSON.stringify({ id: "900002" })]);
+    const queued = (await c.query<{ email_recipient: string; order_id: string }>(
+      "select email_recipient, payload ->> 'id' as order_id from base.cm__outbox where org_id = $1 and topic = 'staff_notifications/new_order' and payload ->> 'id' = '900002' order by email_recipient",
+      [org],
+    )).rows;
+    assert.deepEqual(queued, [
+      { email_recipient: "ops@shop.example", order_id: "900002" },
+      { email_recipient: "owner@shop.example", order_id: "900002" },
+    ]);
+  } finally {
+    await c.end();
+    await w.done();
   }
 });

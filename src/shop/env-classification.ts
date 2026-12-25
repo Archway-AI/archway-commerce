@@ -9,7 +9,7 @@ export type EnvFinding = {
 
 const SETTINGS = "src/shop/settings.ts";
 // Tools for one-off jobs and local dev servers, not the engine. They read their own variables, and say which in their first lines.
-const TOOLING = ["scripts/shopify-events/", "scripts/bench/", "scripts/import-shopify/", "scripts/dev-customer-server.ts", "scripts/dev-thanks-server.ts",
+const TOOLING = ["scripts/shopify-events/", "scripts/bench/", "scripts/import-shopify/", "scripts/shopify-mirror.ts", "scripts/import-canonical-ndjson.ts", "scripts/dev-customer-server.ts", "scripts/dev-thanks-server.ts",
   "scripts/pilot-store/", "scripts/verify-hydrogen/",
   "scripts/test-dates.ts", "scripts/lib/test-clock.ts"];
 const reads = (code: string) => [...code.matchAll(/(?:\bprocess\.env|\benv)(?:\.([A-Z][A-Z0-9_]+)|\[\s*["']([A-Z][A-Z0-9_]+)["']\s*\])/g)];

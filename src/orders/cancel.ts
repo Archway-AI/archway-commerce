@@ -17,8 +17,10 @@ import { orders, refundLines, refunds, subscriptionContracts as subscriptionCont
 import { prepareLandedCostCancel } from "../landed-cost/operations.ts";
 import { retireVoidedCards } from "../giftcards/products.ts";
 import { cancelContractRow, cancelStripeSubscription, readContracts, summarize } from "../subscriptions/contracts.ts";
-import { bool, cancelReservation, findOrder, lockOrder, obj, optStr, orderPayload, queueEvent } from "./common.ts";
+import { bool, cancelReservation, findOrder, lockOrder, obj, optStr, orderPayload, queueEvent, queueOrderCancelled } from "./common.ts";
 import type { OrderRow } from "./common.ts";
+import { revokeDigitalGrants } from "../digital/store.ts";
+import { closeOpenSchedules } from "./deferred-balance.ts";
 import { lineStates, refreshFulfillmentState, releaseRemaining } from "./state.ts";
 
 export const CANCEL_REASONS = ["customer", "inventory", "fraud", "declined", "other"] as const;
@@ -62,16 +64,20 @@ export async function cancelOrderNow(tx: Tx, orgId: string, ref: string, input: 
   const states = await refusal(tx, orgId, order);
   // Everything the order still holds is let go, wherever it is held now (a move of a fulfilment order may have taken it from where it was placed: stock.ts openCommitments reads the moves).
   await releaseRemaining(tx, orgId, order.id, states, !input.restock);
+  // A pre-order's balance still owed is owed no more (src/orders/deferred-balance.ts): what was captured stays paid until it is refunded.
+  const closedBalance = (await closeOpenSchedules(tx, orgId, order.id, now)).length > 0;
   const noteEntry = input.note && input.by ? `${input.note} (by: ${input.by})` : input.note ? input.note : input.by ? `cancelled (by: ${input.by})` : null;
   const [cancelled] = await tx.update(orders).set({
     status: "cancelled", cancelledAt: now, cancelReason: input.reason, cancelRestock: input.restock, updatedAt: now, version: sql`${orders.version} + 1`,
+    ...(closedBalance && order.financialStatus === "partially_paid" ? { financialStatus: "paid" as const } : {}),
     note: noteEntry ? [order.note, noteEntry].filter(Boolean).join("\n") : order.note,
   }).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id))).returning();
   if (cancelled.landedCostMode === "ddp" && cancelled.financialStatus !== "voided") await prepareLandedCostCancel(tx, cancelled);
+  await revokeDigitalGrants(tx, orgId, order.id); // the buyer's download links end with the order
   await cancelOrderFraudEvaluations(tx, cancelled, now);
   const after = await refreshFulfillmentState(tx, cancelled, now);
   await retireVoidedCards(tx, after); // a card its hold voided stays disabled for good (src/giftcards/products.ts)
-  await queueEvent(tx, orgId, "orders/cancelled", orderPayload(after, { cancelled_by: actor, restock: input.restock, ...(opts.asyncPaymentFailed ? { async_payment_failed: true } : {}) }));
+  await queueOrderCancelled(tx, after, { cancelled_by: actor, restock: input.restock, ...(opts.asyncPaymentFailed ? { async_payment_failed: true } : {}) });
   // Shopify sends orders/updated beside orders/cancelled, so a subscriber of orders/updated alone hears of the cancel.
   await queueEvent(tx, orgId, "orders/updated", orderPayload(after));
   return after;

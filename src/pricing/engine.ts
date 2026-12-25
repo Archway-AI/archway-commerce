@@ -25,6 +25,8 @@ export type EngineLine = {
   scheduled?: { priceMinor: bigint; startsAt: number; endsAt: number | null }[];
   /** The line sells a gift card: no discount applies to it and no gift card pays for it (the crate's rule). */
   giftCard?: boolean;
+  /** When false, built-in order-level and line-level discounts exclude this line (defaults to true). */
+  discountable?: boolean;
 };
 
 export type EngineDiscount = {

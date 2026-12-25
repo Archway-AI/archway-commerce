@@ -98,6 +98,9 @@ pub struct Line {
     /// The line sells a gift card. As on Shopify, no discount applies to it and no gift card pays for it: it is sold at its face value, in money.
     #[serde(default)]
     pub gift_card: bool,
+    /// When false, built-in order-level and line-level discounts exclude this line (defaults to true when omitted).
+    #[serde(default = "yes")]
+    pub discountable: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

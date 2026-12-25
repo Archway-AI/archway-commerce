@@ -149,9 +149,14 @@ async function runOperation(db: Db, op: Operation, portFor: NonNullable<FraudWor
     return;
   }
   const caseId = e.providerCaseId ?? e.checkoutId ?? "";
+  let claimAmount: { minor: bigint; currency: string } | undefined;
+  if (op.operation === "claim" && e.orderId) {
+    const [order] = await db.select({ totalMinor: orders.totalMinor, currency: orders.currency }).from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, e.orderId)));
+    if (order && order.totalMinor > 0n) claimAmount = { minor: order.totalMinor, currency: order.currency };
+  }
   const result = op.operation === "cancellation" ? await port.recordCancellation({ key: op.operationKey, caseId }, { timeoutMs: 10_000, retries: 0 })
     : op.operation === "claim" && port.submitClaim
-      ? await port.submitClaim({ key: op.operationKey, caseId, disputeId: op.operationKey.slice("claim:".length), reason: "chargeback" }, { timeoutMs: 10_000, retries: 0 })
+      ? await port.submitClaim({ key: op.operationKey, caseId, disputeId: op.operationKey.slice("claim:".length), reason: "chargeback", ...(claimAmount ? { amount: claimAmount } : {}) }, { timeoutMs: 10_000, retries: 0 })
       : null;
   if (result === null) {
     await withTx(db, (tx) => tx.update(fraudOperations).set({ state: "refused", leaseUntil: null, nextDueAt: null, lastErrorCode: "unsupported", updatedAt: now() }).where(where), { orgId });

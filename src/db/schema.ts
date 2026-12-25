@@ -43,7 +43,7 @@ export const base = pgSchema("base");
 
 /** A smart collection's rules, as stored (src/catalog/smart-collections.ts validates and compiles them). */
 export type CollectionRuleSet = { appliedDisjunctively: boolean; rules: { column: string; relation: string; condition: string }[] };
-export type MetafieldOwnerType = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP" | "LOCATION" | "ORDER";
+export type MetafieldOwnerType = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP" | "LOCATION" | "ORDER" | "CUSTOMER";
 export type CartMetafield = { namespace: string; key: string; type: string; value: string };
 export type MenuItemType = "ARTICLE" | "BLOG" | "CATALOG" | "COLLECTION" | "COLLECTIONS" | "CUSTOMER_ACCOUNT_PAGE" | "FRONTPAGE" | "HTTP" | "METAOBJECT" | "PAGE" | "PRODUCT" | "SEARCH" | "SHOP_POLICY";
 export type FieldDefinition = { key: string; name: string; type: string; description?: string | null; required?: boolean; validations?: unknown[] };
@@ -61,7 +61,32 @@ export type ShippingOffer = {
   /** The regions ("US-CA") the offer is for, when the zone that priced it lists regions. */
   regions: string[];
   options: { id: string; title: string; kind: "flat" | "weight" | "price" | "pickup"; amountMinor: string; listMinor: string }[];
-  discounts: { discountCodeId: string; code: string; title: string; amountMinor: string }[];
+  /**
+   * The shipments the shopper picks a rate for on Archway's own page (src/checkout/checkout-page.ts): one per delivery group when the cart ships
+   * in two or more, or the one group when it has more rates than Stripe's form shows (SHIP-14). `options` then holds the one rate picked there
+   * (for a split cart, the shipments' combined rate, with any pickup or local delivery offered beside it).
+   */
+  shipments?: Shipment[];
+  /** The rate picked per shipment (group key -> rate id), what `options[0]` was priced from. */
+  selectedShipmentRates?: DeliverySelection;
+  /**
+   * The shipping discounts on the selected option. A delivery discount function's (db/0886) has no discount code: `discountCodeId` is null
+   * and `functionId`, `kind` and `percentOff` say what the order records.
+   */
+  discounts: {
+    discountCodeId: string | null; code: string; title: string; amountMinor: string;
+    functionId?: string; kind?: "percentage" | "fixed_amount"; percentOff?: string | null;
+  }[];
+};
+
+/** The rate picked per delivery group: group key -> rate id (src/fulfillment/multi-profile.ts). */
+export type DeliverySelection = Record<string, string>;
+
+/** One shipment of a checkout: its lines (cart line ids), its rates before shipping discounts, and the one picked. */
+export type Shipment = {
+  groupKey: string; title: string; locationId?: string | null; profileId?: string | null; lineIds: string[];
+  options: { id: string; title: string; kind: "flat" | "weight" | "price" | "pickup"; amountMinor: string }[];
+  selectedRateId: string;
 };
 
 /** The address a cart's buyer asked to have it delivered to (Shopify's CartDeliveryAddressInput). Only the country decides the rates. */
@@ -215,6 +240,18 @@ export const catalogVersions = base.table(
   (t) => [primaryKey({ columns: [t.pending, t.orgId] })],
 );
 
+/** 32 per-shop inventory version shards for inventory-only commits (db/0879). */
+export const catalogVersionShards = base.table(
+  "cm__catalog_version_shards",
+  {
+    orgId: uuid("org_id").notNull(),
+    shard: smallint("shard").notNull(),
+    inventoryV: bigint("inventory_v", { mode: "bigint" }).notNull().default(0n),
+    inventoryWriter: xid8("inventory_writer").notNull().default("0"),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.shard] })],
+);
+
 export const taxonomyCategories = base.table(
   "cm__taxonomy_categories",
   {
@@ -246,6 +283,10 @@ export const products = base.table(
     status: text("status").$type<"active" | "draft" | "archived" | "unlisted">().notNull().default("active"),
     isGiftCard: boolean("is_gift_card").notNull().default(false),
     isFinalSale: boolean("is_final_sale").notNull().default(false),
+    /** db/0875: when false, built-in order-level and line-level discounts exclude this product. */
+    discountable: boolean("discountable").notNull().default(true),
+    /** db/0883: the tax provider's product tax code (Stripe `txcd_*`, Avalara, Anrok). Null means the provider's default. */
+    taxCode: text("tax_code"),
     categoryId: text("category_id"),
     combinedListingParentId: uuid("combined_listing_parent_id"),
     seoTitle: text("seo_title"),
@@ -684,6 +725,53 @@ export const inventoryTransferLines = base.table(
   ],
 );
 
+export type InventoryShipmentStatus = "DRAFT" | "IN_TRANSIT" | "PARTIALLY_RECEIVED" | "RECEIVED" | "CANCELED";
+/** db/0896: one shipment of an inventory transfer (Shopify's InventoryShipment), with its own tracking. */
+export const inventoryShipments = base.table(
+  "cm__inventory_shipments",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    transferId: uuid("transfer_id").notNull(),
+    status: text("status").$type<InventoryShipmentStatus>().notNull().default("DRAFT"),
+    trackingNumber: text("tracking_number"),
+    trackingCompany: text("tracking_company"),
+    trackingUrl: text("tracking_url"),
+    estimatedArrivalAt: ts("estimated_arrival_at"),
+    shippedAt: ts("shipped_at"),
+    receivedAt: ts("received_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ columns: [t.orgId, t.transferId], foreignColumns: [inventoryTransfers.orgId, inventoryTransfers.id] }).onDelete("cascade"),
+    index("cm__inventory_shipments_transfer_ix").on(t.orgId, t.transferId, t.createdAt),
+  ],
+);
+
+/** db/0896: what one variant of a shipment carries and how much of it was received as accepted, rejected, damaged or held for quality control. */
+export const inventoryShipmentLines = base.table(
+  "cm__inventory_shipment_lines",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    shipmentId: uuid("shipment_id").notNull(),
+    variantId: uuid("variant_id").notNull(),
+    quantity: integer("quantity").notNull(),
+    acceptedQuantity: integer("accepted_quantity").notNull().default(0),
+    rejectedQuantity: integer("rejected_quantity").notNull().default(0),
+    damagedQuantity: integer("damaged_quantity").notNull().default(0),
+    qualityControlQuantity: integer("quality_control_quantity").notNull().default(0),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ columns: [t.orgId, t.shipmentId], foreignColumns: [inventoryShipments.orgId, inventoryShipments.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.variantId], foreignColumns: [variants.orgId, variants.id] }).onDelete("restrict"),
+    unique().on(t.orgId, t.shipmentId, t.variantId),
+  ],
+);
+
 export type PurchaseOrderStatus = "draft" | "ordered" | "partially_received" | "received" | "closed";
 /** db/0604: an order to one supplier for one destination location. The supplier is three columns of the order. Money is in `currency`, in minor units. */
 export const purchaseOrders = base.table(
@@ -847,6 +935,73 @@ export const discountCodes = base.table(
     foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.code),
+  ],
+);
+
+/** Sharded usage counter buckets for uncapped first-code discounts (db/0878). Total uses = cm__discount_codes.used_count + sum(used_count). */
+export const discountCodeUseShards = base.table(
+  "cm__discount_code_use_shards",
+  {
+    orgId: uuid("org_id").notNull(),
+    discountId: uuid("discount_id").notNull(),
+    shard: smallint("shard").notNull(),
+    usedCount: integer("used_count").notNull().default(0),
+  },
+  (t) => [
+    foreignKey({ columns: [t.orgId, t.discountId], foreignColumns: [discountCodes.orgId, discountCodes.id] }),
+    primaryKey({ columns: [t.orgId, t.discountId, t.shard] }),
+  ],
+);
+
+/** A private file attached to a variant for digital delivery (db/0890). The bytes live in the media storage under `storageKey`, never at a public URL. */
+export const digitalAssets = base.table(
+  "cm__digital_assets",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    variantId: uuid("variant_id").notNull(),
+    filename: text("filename").notNull(),
+    contentType: text("content_type").notNull(),
+    byteSize: bigint("byte_size", { mode: "number" }).notNull(),
+    storageKey: text("storage_key").notNull(),
+    sha256: text("sha256").notNull(),
+    maxDownloads: integer("max_downloads"),
+    linkTtlDays: integer("link_ttl_days").default(30),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
+    foreignKey({ columns: [t.orgId, t.variantId], foreignColumns: [variants.orgId, variants.id] }).onDelete("cascade"),
+    index("cm__digital_assets_variant").on(t.orgId, t.variantId, t.createdAt),
+  ],
+);
+
+/** What a paid order line owes the buyer for one digital asset (db/0890). Only the sha256 of the download token is stored. */
+export const digitalDownloadGrants = base.table(
+  "cm__digital_download_grants",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    orderId: uuid("order_id").notNull(),
+    orderLineId: uuid("order_line_id").notNull(),
+    assetId: uuid("asset_id").notNull(),
+    tokenSha256: text("token_sha256").notNull(),
+    downloadCount: integer("download_count").notNull().default(0),
+    maxDownloads: integer("max_downloads"),
+    expiresAt: ts("expires_at"),
+    revokedAt: ts("revoked_at"),
+    lastDownloadedAt: ts("last_downloaded_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.tokenSha256),
+    unique().on(t.orgId, t.orderLineId, t.assetId),
+    foreignKey({ columns: [t.orgId, t.orderId], foreignColumns: [orders.orgId, orders.id] }),
+    foreignKey({ columns: [t.orgId, t.orderLineId], foreignColumns: [orderLines.orgId, orderLines.id] }),
+    foreignKey({ columns: [t.orgId, t.assetId], foreignColumns: [digitalAssets.orgId, digitalAssets.id] }).onDelete("cascade"),
+    index("cm__digital_download_grants_order").on(t.orgId, t.orderId),
   ],
 );
 
@@ -1120,9 +1275,12 @@ export const carts = base.table(
     note: text("note"),
     attributes: jsonb("attributes").$type<Attribute[]>().notNull().default(sql`'[]'`),
     cartMetafields: jsonb("cart_metafields").$type<CartMetafield[]>().notNull().default(sql`'[]'`),
+    /** db/0893: the rate picked per delivery group (cartSelectedDeliveryOptionsUpdate). Null: each group's cheapest. */
+    selectedDeliveryOptions: jsonb("selected_delivery_options").$type<DeliverySelection | null>(),
     discountCodes: text("discount_codes").array().notNull().default(sql`'{}'`),
     /** Ordered gift card application keys. Migration 0627 preserves the original column name. */
     giftCardKeys: uuid("gift_card_ids").array().notNull().default(sql`'{}'`),
+    useStoreCredit: boolean("use_store_credit").notNull().default(false),
     deliveryAddress: jsonb("delivery_address").$type<DeliveryAddress | null>(),
     status: text("status").$type<"open" | "checking_out" | "completed">().notNull().default("open"),
     createdAt: ts("created_at").notNull().defaultNow(),
@@ -1130,6 +1288,10 @@ export const carts = base.table(
     version: integer("version").notNull().default(1),
     /** db/0283_markets.sql: the market the cart prices in; `currency` is that market's currency. Null: the shop's own. */
     marketId: uuid("market_id"),
+    /** db/0875: optional redirect URLs and session expiry for server-to-server checkout sessions. */
+    successUrl: text("success_url"),
+    cancelUrl: text("cancel_url"),
+    expiresAt: ts("expires_at"),
   },
   (t) => [
     foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
@@ -1152,6 +1314,8 @@ export const cartLines = base.table(
     position: integer("position").notNull(),
     /** The selling plan the line is bought on (db/0012_subscriptions.sql); null for a one-time purchase. */
     sellingPlanId: uuid("selling_plan_id"),
+    /** db/0875: per-line discountability flag (strictly monotonic with products.discountable). */
+    discountable: boolean("discountable").notNull().default(true),
   },
   (t) => [
     foreignKey({ columns: [t.orgId, t.cartId], foreignColumns: [carts.orgId, carts.id] }).onDelete("cascade"),
@@ -1231,10 +1395,14 @@ export const checkouts = base.table(
     rateFetchedAt: ts("rate_fetched_at"),
     taxesIncluded: boolean("taxes_included").notNull().default(false),
     tipMinor: bigint("tip_minor", { mode: "bigint" }).notNull().default(0n),
+    storeCreditMinor: bigint("store_credit_minor", { mode: "bigint" }).notNull().default(0n),
+    storeCreditCustomerId: uuid("store_credit_customer_id"),
   },
   // Annotated: checkouts and landed-cost quotes point at each other, which TypeScript cannot infer.
   (t): PgTableExtraConfigValue[] => [
     check("cm__checkouts_tip_minor_ck", sql`tip_minor >= 0`),
+    check("cm__checkouts_store_credit_minor_ck", sql`store_credit_minor >= 0`),
+    foreignKey({ name: "cm__checkouts_store_credit_customer_fk", columns: [t.orgId, t.storeCreditCustomerId], foreignColumns: [customers.orgId, customers.id] }),
     check("cm_checkouts_complete_w2", sql`(payment_provider <> 'stripe') IS NOT TRUE OR (provider_account_id IS NOT NULL AND merchant_account_id IS NOT NULL)`),
     foreignKey({ name: "cm_checkout_fraud_fk", columns: [t.orgId, t.fraudProvider, t.fraudAccountId], foreignColumns: [fraudAccounts.orgId, fraudAccounts.fraudProvider, fraudAccounts.id] }),
     check("cm_checkout_fraud_pair", sql`num_nonnulls(fraud_provider, fraud_account_id) IN (0, 2)`),
@@ -1336,7 +1504,7 @@ export const orders = base.table(
     authorizationExpiresAt: ts("authorization_expires_at"),
     capturedMinor: bigint("captured_minor", { mode: "bigint" }).notNull().default(0n),
     refundedMinor: bigint("refunded_minor", { mode: "bigint" }).notNull().default(0n),
-    financialStatus: text("financial_status").$type<"pending" | "authorized" | "paid" | "partially_refunded" | "refunded" | "voided">().notNull(),
+    financialStatus: text("financial_status").$type<FinancialStatus>().notNull(),
     fulfillmentStatus: text("fulfillment_status").$type<"unfulfilled" | "partial" | "fulfilled">().notNull().default("unfulfilled"),
     status: text("status").$type<"open" | "closed" | "cancelled">().notNull().default("open"),
     attentionReason: text("attention_reason"),
@@ -1393,10 +1561,12 @@ export const orders = base.table(
     shopifyHistory: jsonb("shopify_history").$type<Record<string, unknown>>(),
     commitDurationMs: real("commit_duration_ms"),
     tipMinor: bigint("tip_minor", { mode: "bigint" }).notNull().default(0n),
+    storeCreditMinor: bigint("store_credit_minor", { mode: "bigint" }).notNull().default(0n),
   },
   // Annotated: orders and subscription contracts point at each other, which TypeScript cannot infer.
   (t): PgTableExtraConfigValue[] => [
     check("cm__orders_tip_minor_ck", sql`tip_minor >= 0`),
+    check("cm__orders_store_credit_minor_ck", sql`store_credit_minor >= 0`),
     check("cm_required_amount_total_minor_w2", sql`CASE WHEN (payment_provider <> 'stripe') IS TRUE THEN provider_amount_total_minor IS NOT NULL ELSE stripe_amount_total_minor IS NOT NULL END`),
     check("cm_required_checkout_session_id_w2", sql`CASE WHEN (payment_provider <> 'stripe' OR mit_claim_id IS NOT NULL) IS TRUE THEN (provider_session_id IS NOT NULL OR provider_payment_id IS NOT NULL OR mit_claim_id IS NOT NULL) ELSE stripe_checkout_session_id IS NOT NULL END`),
     check("cm_orders_complete_w2", sql`(payment_provider <> 'stripe') IS NOT TRUE OR (provider_account_id IS NOT NULL AND merchant_account_id IS NOT NULL)`),
@@ -1468,6 +1638,8 @@ export const orderLines = base.table(
     variantTitle: text("variant_title").notNull(),
     sku: text("sku"),
     shopifyLinePosition: integer("shopify_line_position"),
+    /** db/0893: the shipment (cm__order_shipping_lines.group_key) this line ships in; null when the order is one shipment. */
+    shipmentGroupKey: text("shipment_group_key"),
     sellingPlanId: bigint("selling_plan_id", { mode: "bigint" }),
     quantity: integer("quantity").notNull(),
     unitPriceMinor: bigint("unit_price_minor", { mode: "bigint" }).notNull(),
@@ -1537,7 +1709,7 @@ export const paymentTransactions = base.table(
     currency: char("currency", { length: 3 }).notNull(),
     /** The currency Stripe reported for this payment, kept beside the order's own. Null on rows written before it was recorded. */
     providerCurrency: char("provider_currency", { length: 3 }),
-    provider: text("provider").$type<PaymentProviderId | "gift_card" | "manual">().notNull().default("stripe"),
+    provider: text("provider").$type<PaymentProviderId | "gift_card" | "manual" | "store_credit">().notNull().default("stripe"),
     giftCardId: uuid("gift_card_id"),
     stripeObjectId: text("stripe_object_id"),
     providerPaymentId: text("provider_payment_id"),
@@ -1549,9 +1721,9 @@ export const paymentTransactions = base.table(
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [
-    check("cm_required_object_id_w2", sql`CASE WHEN (provider NOT IN ('stripe', 'gift_card', 'manual')) IS TRUE THEN provider_object_id IS NOT NULL ELSE stripe_object_id IS NOT NULL END`),
-    check("cm_payment_txn_provider_domain_w2", sql`(provider NOT IN ('gift_card', 'manual') AND gift_card_id IS NULL AND kind <> 'manual') OR (provider = 'gift_card' AND gift_card_id IS NOT NULL AND kind <> 'manual') OR (provider = 'manual' AND gift_card_id IS NULL AND kind = 'manual' AND status = 'succeeded')`),
-    check("cm_payment_transactions_complete_w2", sql`(provider NOT IN ('stripe', 'gift_card', 'manual')) IS NOT TRUE OR (provider_account_id IS NOT NULL AND merchant_account_id IS NOT NULL)`),
+    check("cm_required_object_id_w2", sql`CASE WHEN (provider NOT IN ('stripe', 'gift_card', 'manual', 'store_credit')) IS TRUE THEN provider_object_id IS NOT NULL ELSE stripe_object_id IS NOT NULL END`),
+    check("cm_payment_txn_provider_domain_w2", sql`(provider NOT IN ('gift_card', 'manual', 'store_credit') AND gift_card_id IS NULL AND kind <> 'manual') OR (provider = 'gift_card' AND gift_card_id IS NOT NULL AND kind <> 'manual') OR (provider = 'store_credit' AND gift_card_id IS NULL AND kind IN ('sale', 'refund')) OR (provider = 'manual' AND gift_card_id IS NULL AND kind = 'manual' AND status = 'succeeded')`),
+    check("cm_payment_transactions_complete_w2", sql`(provider NOT IN ('stripe', 'gift_card', 'manual', 'store_credit')) IS NOT TRUE OR (provider_account_id IS NOT NULL AND merchant_account_id IS NOT NULL)`),
     foreignKey({ columns: [t.orgId, t.orderId, t.currency], foreignColumns: [orders.orgId, orders.id, orders.currency] }),
     foreignKey({ columns: [t.orgId, t.giftCardId], foreignColumns: [giftCards.orgId, giftCards.id] }),
     primaryKey({ columns: [t.orgId, t.id] }),
@@ -1821,15 +1993,19 @@ export const fulfillmentOrders = base.table(
     // db/0830_fulfillment_services.sql: the fulfilment request to a fulfilment service (src/fulfillment/services.ts).
     requestStatus: text("request_status").$type<FulfillmentOrderRequestStatus>().notNull().default("unsubmitted"),
     requestMessage: text("request_message"),
+    /** db/0893: the shipment this fulfilment order ships (null for an order that is one shipment with no shipping line row). */
+    shippingLineId: uuid("shipping_line_id"),
+    shipmentGroupKey: text("shipment_group_key"),
   },
   (t): PgTableExtraConfigValue[] => [
     foreignKey({ columns: [t.orgId, t.orderId], foreignColumns: [orders.orgId, orders.id] }),
+    foreignKey({ name: "cm__fulfillment_orders_shipping_line_fk", columns: [t.orgId, t.shippingLineId], foreignColumns: [orderShippingLines.orgId, orderShippingLines.id] }),
     foreignKey({ columns: [t.orgId, t.locationId], foreignColumns: [locations.orgId, locations.id] }),
     foreignKey({ columns: [t.orgId, t.orderId, t.returnId], foreignColumns: [returns.orgId, returns.orderId, returns.id] }),
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.legacyId),
     unique().on(t.orgId, t.orderId, t.id),
-    uniqueIndex("cm__fulfillment_orders_order_loc_ux").on(t.orgId, t.orderId, t.locationId).where(sql`return_id IS NULL`),
+    uniqueIndex("cm__fulfillment_orders_order_loc_ux").on(t.orgId, t.orderId, t.locationId, sql`(coalesce(shipment_group_key, ''))`).where(sql`return_id IS NULL`),
     uniqueIndex("cm__fulfillment_orders_return_loc_ux").on(t.orgId, t.orderId, t.locationId, t.returnId).where(sql`return_id IS NOT NULL`),
   ],
 );
@@ -1994,6 +2170,7 @@ export const packingSlipTemplates = base.table(
 export type DraftLine = {
   variantId: string | null; productId: string | null; title: string; variantTitle: string; sku: string | null;
   quantity: number; unitPriceMinor: string; discountMinor: string; taxMinor?: string; requiresShipping: boolean;
+  attributes?: Attribute[];
 };
 
 export const draftOrders = base.table(
@@ -2064,6 +2241,14 @@ export type OrderEditChange = {
   absorbed?: { refundId: string; units: number; unitMinor: string }[];
 };
 
+export type OrderEditShippingChange = {
+  op: "add_shipping" | "update_shipping" | "remove_shipping";
+  shippingLineId: string;
+  title: string;
+  fromPriceMinor: string | null;
+  toPriceMinor: string | null;
+};
+
 export const orderEdits = base.table(
   "cm__order_edits",
   {
@@ -2074,6 +2259,8 @@ export const orderEdits = base.table(
     note: text("note"),
     changes: jsonb("changes").$type<OrderEditChange[]>().notNull(),
     priceDifferenceMinor: bigint("price_difference_minor", { mode: "bigint" }).notNull(),
+    shippingDifferenceMinor: bigint("shipping_difference_minor", { mode: "bigint" }).notNull().default(0n),
+    shippingChanges: jsonb("shipping_changes").$type<OrderEditShippingChange[]>().notNull().default(sql`'[]'`),
     createdAt: ts("created_at").notNull().defaultNow(),
     /** db/0517: the order this row was written in, as on cm__refunds.write_seq. */
     writeSeq: bigint("write_seq", { mode: "bigint" }),
@@ -2155,7 +2342,15 @@ export type StagedLine = {
 /** A discount staged on one line (orderEditAddLineItemDiscount): a percentage in basis points, or a fixed amount for the whole line. */
 export type StagedDiscount = { id: string; lineId: string; description: string; kind: "percent" | "fixed"; basisPoints?: number; amountMinor?: string };
 
-export type SessionTaxQuote = { forVersion: number; forOrderVersion: number; taxMinor: string; calculationId: string | null; collectionCalculationId?: string | null; lineTaxes?: Record<string, string>; credits?: Record<string, EditTaxCredit>; error?: string };
+export type StagedShippingLine = {
+  id: string;
+  title: string;
+  priceMinor: string;
+  originalPriceMinor: string | null;
+  stagedStatus: "existing" | "added" | "updated" | "removed";
+};
+
+export type SessionTaxQuote = { forVersion: number; forOrderVersion: number; taxMinor: string; calculationId: string | null; collectionCalculationId?: string | null; lineTaxes?: Record<string, string>; credits?: Record<string, EditTaxCredit>; shippingTaxMinor?: string; error?: string };
 
 export const orderEditSessions = base.table(
   "cm__order_edit_sessions",
@@ -2168,6 +2363,7 @@ export const orderEditSessions = base.table(
     baseVersion: integer("base_version").notNull(),
     lines: jsonb("lines").$type<StagedLine[]>().notNull().default(sql`'[]'`),
     discounts: jsonb("discounts").$type<StagedDiscount[]>().notNull().default(sql`'[]'`),
+    shippingLines: jsonb("shipping_lines").$type<StagedShippingLine[]>().notNull().default(sql`'[]'`),
     committedEditId: uuid("committed_edit_id"),
     /** db/0724: the tax quote of the staged lines, current only for the session and order versions it names. */
     taxQuote: jsonb("tax_quote").$type<SessionTaxQuote>(),
@@ -2282,6 +2478,10 @@ export const outbox = base.table(
     subjectEmails: text("subject_emails").array(),
     /** db/0623: the one customer the event is about by its own references (else null). An erasure wipes a row it owns; from any other row it takes only its own values. */
     subjectOwnerId: uuid("subject_owner_id"),
+    /** db/0875: commit-time immutable snapshot for native `archway_v1` webhook deliveries. */
+    snapshot: jsonb("snapshot").$type<Record<string, unknown> | null>(),
+    /** db/0879: set once local server-side purchase recording has examined this orders/paid row. */
+    serverPurchaseRecordedAt: ts("server_purchase_recorded_at"),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
@@ -2566,12 +2766,16 @@ export const metafieldDefinitions = base.table(
     createdAt: ts("created_at").notNull().defaultNow(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
     version: integer("version").notNull().default(1),
+    /** db/0900: the app that installed this metafield definition (null: merchant-owned). */
+    appId: uuid("app_id"),
   },
   (t) => [
     foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.legacyId),
     unique().on(t.orgId, t.ownerType, t.namespace, t.key),
+    foreignKey({ name: "cm__metafield_definitions_app_fk", columns: [t.orgId, t.appId], foreignColumns: [apps.orgId, apps.id] }).onDelete("set null"),
+    index("cm__metafield_definitions_org_app_idx").on(t.orgId, t.appId).where(sql`app_id is not null`),
   ],
 );
 
@@ -2751,6 +2955,35 @@ export const storeCreditEntries = base.table(
     foreignKey({ name: "cm__store_credit_entries_credit_pair_fkey", columns: [t.orgId, t.creditId, t.customerId, t.currency, t.creditKind], foreignColumns: [t.orgId, t.id, t.customerId, t.currency, t.kind] }).onUpdate("cascade"),
     uniqueIndex("cm__store_credit_credit_request_ux").on(t.orgId, t.requestId).where(sql`kind = 'credit'`),
     uniqueIndex("cm__store_credit_debit_request_ux").on(t.orgId, t.requestId, t.creditId).where(sql`kind = 'debit'`),
+  ],
+);
+
+export type StoreCreditAllocation = { creditId: string; amountMinor: string };
+
+// db/0873_order_edit_shipping_and_store_credit_checkout.sql
+export const storeCreditHolds = base.table(
+  "cm__store_credit_holds",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    checkoutId: uuid("checkout_id").notNull(),
+    customerId: uuid("customer_id").notNull(),
+    currency: char("currency", { length: 3 }).notNull(),
+    amountMinor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+    status: text("status").$type<"pending" | "committed" | "released">().notNull().default("pending"),
+    orderId: uuid("order_id"),
+    allocations: jsonb("allocations").$type<StoreCreditAllocation[]>().notNull().default(sql`'[]'`),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    closedAt: ts("closed_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
+    foreignKey({ columns: [t.orgId, t.checkoutId], foreignColumns: [checkouts.orgId, checkouts.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.customerId], foreignColumns: [customers.orgId, customers.id] }),
+    foreignKey({ columns: [t.orgId, t.orderId], foreignColumns: [orders.orgId, orders.id] }),
+    uniqueIndex("cm__store_credit_holds_checkout_ux").on(t.orgId, t.checkoutId),
+    index("cm__store_credit_holds_customer_pending_ix").on(t.orgId, t.customerId, t.currency).where(sql`status = 'pending'`),
   ],
 );
 
@@ -2967,7 +3200,15 @@ export const serverEventDeliveries = base.table(
 // ---- subscriptions (db/0012_subscriptions.sql) -------------------------------------------------
 
 export type IntervalUnit = "DAY" | "WEEK" | "MONTH" | "YEAR";
+/** An order's financial_status. partially_paid (db/0895): a deposit was captured and payment schedules hold the rest. */
+export type FinancialStatus = "pending" | "authorized" | "partially_paid" | "paid" | "partially_refunded" | "refunded" | "voided";
 export type AdjustmentType = "none" | "percentage" | "fixed_amount" | "price";
+/** Shopify's SellingPlanCategory (db/0895). A subscription recurs; a pre-order or a trial charges part at checkout and the rest later. */
+export type PlanCategory = "SUBSCRIPTION" | "PRE_ORDER" | "TRY_BEFORE_YOU_BUY";
+/** What checkout charges on a deferred plan: PERCENTAGE in basis points of the line, PRICE in minor units per unit. */
+export type CheckoutChargeType = "PERCENTAGE" | "PRICE";
+export type BalanceTrigger = "NO_REMAINING_BALANCE" | "EXACT_TIME" | "TIME_AFTER_CHECKOUT";
+export type FulfillmentTrigger = "ASAP" | "EXACT_TIME" | "UNKNOWN";
 /** One recurring item of a contract, as it was when the shopper subscribed. Money is in minor units, as text. */
 export type ContractLine = {
   variantId: string; productId: string; productTitle: string; variantTitle: string; sku: string | null; quantity: number; unitMinor: string;
@@ -3026,14 +3267,24 @@ export const sellingPlans = base.table(
     name: text("name").notNull(),
     description: text("description"),
     optionValues: text("option_values").array().notNull().default(sql`'{}'`),
-    billingInterval: text("billing_interval").$type<IntervalUnit>().notNull(),
-    billingIntervalCount: integer("billing_interval_count").notNull(),
-    deliveryInterval: text("delivery_interval").$type<IntervalUnit>().notNull(),
-    deliveryIntervalCount: integer("delivery_interval_count").notNull(),
+    /** Null on a pre-order or a trial (db/0895); a subscription always has all four. */
+    billingInterval: text("billing_interval").$type<IntervalUnit>(),
+    billingIntervalCount: integer("billing_interval_count"),
+    deliveryInterval: text("delivery_interval").$type<IntervalUnit>(),
+    deliveryIntervalCount: integer("delivery_interval_count"),
     adjustmentType: text("adjustment_type").$type<AdjustmentType>().notNull().default("none"),
     adjustmentValue: bigint("adjustment_value", { mode: "bigint" }).notNull().default(0n),
     trialDays: integer("trial_days").notNull().default(0),
     version: integer("version").notNull().default(1),
+    category: text("category").$type<PlanCategory>().notNull().default("SUBSCRIPTION"),
+    checkoutChargeType: text("checkout_charge_type").$type<CheckoutChargeType>().notNull().default("PERCENTAGE"),
+    /** Null on a subscription. */
+    checkoutChargeValue: bigint("checkout_charge_value", { mode: "bigint" }),
+    remainingBalanceChargeTrigger: text("remaining_balance_charge_trigger").$type<BalanceTrigger>(),
+    remainingBalanceChargeExactTime: ts("remaining_balance_charge_exact_time"),
+    remainingBalanceChargeAfterDays: integer("remaining_balance_charge_after_days"),
+    fulfillmentTrigger: text("fulfillment_trigger").$type<FulfillmentTrigger>(),
+    fulfillmentExactTime: ts("fulfillment_exact_time"),
   },
   (t) => [
     foreignKey({ columns: [t.orgId, t.groupId], foreignColumns: [sellingPlanGroups.orgId, sellingPlanGroups.id] }).onDelete("cascade"),
@@ -3927,6 +4178,24 @@ export const redactedEmails = base.table(
   ],
 );
 
+/** db/0884: addresses that hard-bounced or complained, kept as a per-shop HMAC so the row outlives an erasure and holds no address. */
+export const emailSuppressions = base.table(
+  "cm__email_suppressions",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    emailHash: text("email_hash").notNull(),
+    reason: text("reason").notNull(),
+    provider: text("provider").notNull(),
+    providerEventId: text("provider_event_id"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.emailHash] }),
+    check("cm__email_suppressions_reason_check", sql`reason IN ('hard_bounce', 'complaint', 'manual')`),
+  ],
+);
+
 // ---- Doors for apps and agents (db/0017_doors.sql) ----------------------------------------------
 
 /** An app's subscription to one outbox topic. The signing secret is derived from a server key and the row's id, so none is stored. */
@@ -3954,10 +4223,17 @@ export const webhookSubscriptions = base.table(
     name: text("name"),
     /** db/0518: the key that made it may read customers' personal data. False: deliveries are sent with the personal fields emptied (governance/pii.ts redactWebhookPayload). */
     personalData: boolean("personal_data").notNull().default(true),
+    /** db/0874: when true, prolonged delivery failure disables the subscription instead of deleting it so delivery history stays replayable. */
+    preserveOnFailure: boolean("preserve_on_failure").notNull().default(false),
+    /** db/0874: when the subscription was disabled after prolonged failure; null while active. */
+    disabledAt: ts("disabled_at"),
+    /** db/0875: wire format for webhook deliveries (`shopify` default or native `archway_v1`). */
+    payloadFormat: text("payload_format").$type<"shopify" | "archway_v1">().notNull().default("shopify"),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.legacyId),
+    check("cm__webhook_subscriptions_payload_format_ck", sql`payload_format IN ('shopify', 'archway_v1')`),
     // db/0482: an address is taken per owner: the shop's own subscriptions, and each app installation's.
     uniqueIndex("cm__webhook_subscriptions_shop_address_ux").on(t.orgId, t.topic, t.callbackUrl).where(sql`installation_id IS NULL`),
     uniqueIndex("cm__webhook_subscriptions_app_address_ux").on(t.orgId, t.installationId, t.topic, t.callbackUrl).where(sql`installation_id IS NOT NULL`),
@@ -3992,11 +4268,15 @@ export const webhookDeliveries = base.table(
     /** db/0834: the category of the first finished try (written once; events/webhooks.ts `responseCategory`), and when a 2xx was seen after the HTTP call returned. */
     firstResponseCategory: text("first_response_category").$type<ResponseCategory>(),
     ackedAt: ts("acked_at"),
+    /** db/0874: when the delivery exhausted MAX_ATTEMPTS (or its preserved subscription was disabled), making it queryable as a dead letter for bulk replay. */
+    deadLetteredAt: ts("dead_lettered_at"),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.subscriptionId, t.outboxId] }),
     index("cm__webhook_deliveries_org_tryable_ix").on(t.orgId, t.nextAttemptAt, t.createdAt, t.subscriptionId, t.outboxId)
       .where(sql`delivered_at IS NULL AND suppressed_at IS NULL AND attempts < 9`),
+    index("cm__webhook_deliveries_dead_letter_ix").on(t.orgId, t.subscriptionId, t.deadLetteredAt)
+      .where(sql`dead_lettered_at IS NOT NULL`),
     foreignKey({ columns: [t.orgId, t.subscriptionId], foreignColumns: [webhookSubscriptions.orgId, webhookSubscriptions.id] }).onDelete("cascade"),
   ],
 );
@@ -4133,6 +4413,10 @@ export const shopDomains = base.table("cm__domains", {
   host: text("host").notNull(),
   orgId: uuid("org_id").notNull().references(() => shops.orgId),
   verified: boolean("verified").notNull().default(false),
+  /** db/0885: the TXT value (`archway-verify=<32 hex>`) an owner-connected domain must publish at `_archway-verify.<host>`. Null on a platform-bound row. */
+  verificationToken: text("verification_token"),
+  verifiedAt: ts("verified_at"),
+  dnsCheckedAt: ts("dns_checked_at"),
 }, t => [primaryKey({ columns: [t.host] })]);
 
 export const shopSettingsRows = base.table("cm__shop_settings", {
@@ -4273,12 +4557,16 @@ export const customPixels = base.table(
     version: integer("version").notNull().default(1),
     createdAt: ts("created_at").notNull().defaultNow(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
+    /** db/0900: the app that installed this custom pixel (null: merchant-owned). */
+    appId: uuid("app_id"),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
     // The real index is on (org_id, lower(name)); a model cannot spell the expression, so only the plain column is given (what the drift test compares).
     uniqueIndex("cm__custom_pixels_name_ux").on(t.orgId),
     uniqueIndex("cm__custom_pixels_gtm_ux").on(t.orgId).where(sql`kind = 'gtm'`),
+    foreignKey({ name: "cm__custom_pixels_app_fk", columns: [t.orgId, t.appId], foreignColumns: [apps.orgId, apps.id] }).onDelete("set null"),
+    index("cm__custom_pixels_org_app_idx").on(t.orgId, t.appId).where(sql`app_id is not null`),
   ],
 );
 
@@ -4380,10 +4668,14 @@ export const shippingAccounts = base.table(
     createdAt: ts("created_at").notNull().defaultNow(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
     disconnectedAt: ts("disconnected_at"),
+    /** db/0885: when a tokenized wallet method was last attached, and its priority. The Stripe references are never stored. */
+    walletFundedAt: ts("wallet_funded_at"),
+    walletMethodPriority: text("wallet_method_priority").$type<"primary" | "secondary">(),
   },
   (t) => [
     unique().on(t.orgId, t.id),
     foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
+    check("cm__shipping_accounts_wallet_method_priority_check", sql`wallet_method_priority IN ('primary', 'secondary')`),
     uniqueIndex("cm__shipping_accounts_one_open").on(t.orgId, t.provider, t.mode).where(sql`status <> 'disconnected'`),
     uniqueIndex("cm__shipping_accounts_external_open").on(t.provider, t.mode, t.externalAccountId).where(sql`status <> 'disconnected'`),
   ],
@@ -4404,6 +4696,10 @@ export const shippingLabelLedger = base.table(
     billedMinor: bigint("billed_minor", { mode: "bigint" }).notNull(),
     billingMode: text("billing_mode").$type<"byok" | ShippingBillingMode>().notNull(),
     providerReference: text("provider_reference"),
+    /** db/0896, on a carrier_adjustment: why the carrier adjusted the postage, and the weights it reweighed from and to. */
+    adjustmentReason: text("adjustment_reason"),
+    declaredWeightGrams: integer("declared_weight_grams"),
+    actualWeightGrams: integer("actual_weight_grams"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [
@@ -4412,6 +4708,8 @@ export const shippingLabelLedger = base.table(
     foreignKey({ columns: [t.orgId, t.shippingAccountId], foreignColumns: [shippingAccounts.orgId, shippingAccounts.id] }),
     index("cm__shipping_label_ledger_created_idx").on(t.orgId, t.createdAt.desc()),
     uniqueIndex("cm__shipping_label_ledger_once").on(t.orgId, t.shippingLabelId, t.entryType).where(sql`entry_type IN ('purchase', 'void_refund')`),
+    uniqueIndex("cm__shipping_label_ledger_adjustment_ux").on(t.orgId, t.shippingLabelId, t.providerReference)
+      .where(sql`entry_type = 'carrier_adjustment' AND provider_reference IS NOT NULL`),
   ],
 );
 
@@ -4444,6 +4742,36 @@ export const checkoutLinks = base.table(
   ],
 );
 
+/** db/0891: a synonym group: a search for any one of its terms also finds the products that match the others. */
+export const searchSynonyms = base.table(
+  "cm__search_synonyms",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    name: text("name").notNull(),
+    terms: text("terms").array().notNull(),
+    enabled: boolean("enabled").notNull().default(true),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.id] })],
+);
+
+/** db/0891: the products pinned, in order, to the top of the relevance-sorted results of one normalized query. */
+export const searchBoosts = base.table(
+  "cm__search_boosts",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    queryNormalized: text("query_normalized").notNull(),
+    productIds: uuid("product_ids").array().notNull(),
+    enabled: boolean("enabled").notNull().default(true),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.id] }), unique().on(t.orgId, t.queryNormalized)],
+);
+
 export const contentPreviews = base.table("cm__content_previews", {
   orgId: uuid("org_id").notNull(),
   tokenSha256: text("token_sha256").notNull(),
@@ -4459,11 +4787,15 @@ export const contentPreviews = base.table("cm__content_previews", {
   foreignKey({ columns: [t.orgId, t.pageId], foreignColumns: [pages.orgId, pages.id] }).onDelete("cascade"),
   foreignKey({ columns: [t.orgId, t.articleId], foreignColumns: [articles.orgId, articles.id] }).onDelete("cascade"),
 ]);
-// ---- Shopify-compatible Wasm functions and run logs (db/0706_functions.sql) --------------------
+// ---- Shopify-compatible Wasm functions and run logs (db/0706_functions.sql, db/0886_functions_expanded_targets.sql) ----------
 
-export type FunctionApiType = "discounts";
-export type FunctionTarget = "cart.lines.discounts.generate.run";
-export type FunctionDiscountClass = "PRODUCT" | "ORDER";
+export type FunctionApiType = "discounts" | "delivery_customization" | "payment_customization";
+export type FunctionTarget =
+  | "cart.lines.discounts.generate.run"
+  | "cart.delivery-options.discounts.generate.run"
+  | "purchase.delivery-customization.run"
+  | "purchase.payment-customization.run";
+export type FunctionDiscountClass = "PRODUCT" | "ORDER" | "SHIPPING";
 
 export const shopFunctions = base.table(
   "cm__functions",
@@ -4489,11 +4821,18 @@ export const shopFunctions = base.table(
     createdAt: ts("created_at").notNull().defaultNow(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
     version: integer("version").notNull().default(1),
+    /** Shopify's schedule: an enabled function runs only when `starts_at <= now < ends_at`; null is open-ended. */
+    startsAt: ts("starts_at"),
+    endsAt: ts("ends_at"),
+    /** db/0900: the app that installed this Wasm function (null: merchant-owned). */
+    appId: uuid("app_id"),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.handle),
     foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
+    foreignKey({ name: "cm__functions_app_fk", columns: [t.orgId, t.appId], foreignColumns: [apps.orgId, apps.id] }).onDelete("set null"),
+    index("cm__functions_org_app_idx").on(t.orgId, t.appId).where(sql`app_id is not null`),
   ],
 );
 
@@ -4698,6 +5037,16 @@ export const apps = base.table(
     complianceUrls: jsonb("compliance_urls").$type<Record<string, string>>().notNull().default(sql`'{}'::jsonb`),
     /** db/0846 (GR-19): the platform app this shop's row installs; null for an app the shop made itself. */
     platformAppId: uuid("platform_app_id").references(() => platformApps.id),
+    /** db/0900: GitHub/URL source tracking for `archway.app.v1` installed apps. */
+    sourceKind: text("source_kind").$type<"github" | "url">(),
+    sourceSpec: text("source_spec"),
+    sourceRepo: text("source_repo"),
+    sourceRef: text("source_ref"),
+    sourcePinnedSha: text("source_pinned_sha"),
+    sourceManifestSha256: text("source_manifest_sha256"),
+    sourceVersion: text("source_version"),
+    sourceManifest: jsonb("source_manifest").$type<Record<string, unknown>>(),
+    sourceSyncedAt: ts("source_synced_at"),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
@@ -4705,6 +5054,7 @@ export const apps = base.table(
     unique().on(t.orgId, t.handle),
     foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
     uniqueIndex("cm__apps_org_platform_app_ux").on(t.orgId, t.platformAppId).where(sql`platform_app_id is not null`),
+    index("cm__apps_org_source_kind_idx").on(t.orgId, t.sourceKind).where(sql`source_kind is not null`),
   ],
 );
 
@@ -5475,4 +5825,400 @@ export const providerFinanceState = base.table(
     primaryKey({ columns: [t.orgId, t.paymentProvider, t.providerAccountId, t.merchantAccountId, t.feed] }),
     foreignKey({ columns: [t.orgId, t.paymentProvider, t.providerAccountId, t.merchantAccountId], foreignColumns: [paymentMerchantAccounts.orgId, paymentMerchantAccounts.paymentProvider, paymentMerchantAccounts.providerAccountId, paymentMerchantAccounts.id] }),
   ],
+);
+
+export const privacySettings = base.table(
+  "cm__privacy_settings",
+  {
+    orgId: uuid("org_id").primaryKey().references(() => shops.orgId),
+    bannerEnabled: boolean("banner_enabled").notNull().default(false),
+    bannerRegions: text("banner_regions").array().notNull().default(sql`ARRAY['EEA', 'UK']::text[]`),
+    bannerPosition: text("banner_position").notNull().default("bottom_bar"),
+    bannerTheme: text("banner_theme").notNull().default("light"),
+    bannerBgHex: text("banner_bg_hex").notNull().default("#ffffff"),
+    bannerTextHex: text("banner_text_hex").notNull().default("#111827"),
+    bannerButtonHex: text("banner_button_hex").notNull().default("#111827"),
+    bannerHeading: text("banner_heading").notNull().default("We value your privacy"),
+    bannerBody: text("banner_body").notNull().default("We use cookies to improve your browsing experience and analyze traffic."),
+    bannerAcceptLabel: text("banner_accept_label").notNull().default("Accept all"),
+    bannerDeclineLabel: text("banner_decline_label").notNull().default("Decline"),
+    bannerPreferencesLabel: text("banner_preferences_label").notNull().default("Preferences"),
+    optOutEnabled: boolean("opt_out_enabled").notNull().default(false),
+    optOutRegions: text("opt_out_regions").array().notNull().default(sql`ARRAY['US_CA', 'US_CO', 'US_CT', 'US_VA', 'US_UT']::text[]`),
+    optOutHeading: text("opt_out_heading").notNull().default("Your privacy choices"),
+    optOutBody: text("opt_out_body").notNull().default("Manage whether your personal information may be shared for targeted advertising."),
+    optOutPageSlug: text("opt_out_page_slug").notNull().default("do-not-sell"),
+    checkoutEmailMarketingEnabled: boolean("checkout_email_marketing_enabled").notNull().default(true),
+    version: integer("version").notNull().default(1),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+);
+
+export const abandonedCheckoutOps = base.table(
+  "cm__abandoned_checkout_ops",
+  {
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    checkoutId: uuid("checkout_id").notNull(),
+    archivedAt: ts("archived_at"),
+    staffNote: text("staff_note"),
+    blockedReason: text("blocked_reason"),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.checkoutId] }),
+    foreignKey({ columns: [t.orgId, t.checkoutId], foreignColumns: [checkouts.orgId, checkouts.id] }).onDelete("cascade"),
+    index("cm__abandoned_checkout_ops_archived_ix").on(t.orgId, t.archivedAt).where(sql`archived_at IS NOT NULL`),
+  ],
+);
+
+/** db/0889: a saved custom report: a declarative spec (src/reports/custom.ts) that compiles to bound-parameter SQL, never stored SQL. */
+export type CustomReportSpec = Record<string, unknown>;
+export const customReports = base.table(
+  "cm__custom_reports",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    name: text("name").notNull(),
+    description: text("description"),
+    dataset: text("dataset").$type<"sales" | "orders" | "products" | "customers" | "inventory">().notNull(),
+    spec: jsonb("spec").$type<CustomReportSpec>().notNull(),
+    createdBy: text("created_by"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    index("cm__custom_reports_org_name_ix").on(t.orgId, sql`lower(${t.name})`, t.id),
+  ],
+);
+
+export const marketCatalogExclusions = base.table(
+  "cm__market_catalog_exclusions",
+  {
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    marketId: uuid("market_id").notNull(),
+    productId: uuid("product_id").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.marketId, t.productId] }),
+    foreignKey({ columns: [t.orgId, t.marketId], foreignColumns: [markets.orgId, markets.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.productId], foreignColumns: [products.orgId, products.id] }).onDelete("cascade"),
+  ],
+);
+
+export type ChannelKind = "online_store" | "google" | "meta" | "tiktok" | "pinterest" | "acp" | "headless" | "custom";
+
+export const channels = base.table(
+  "cm__channels",
+  {
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    id: uuid("id").notNull(),
+    handle: text("handle").notNull(),
+    name: text("name").notNull(),
+    kind: text("kind").$type<ChannelKind>().notNull(),
+    enabled: boolean("enabled").notNull().default(true),
+    autoPublish: boolean("auto_publish").notNull().default(true),
+    settings: jsonb("settings").$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique("cm__channels_org_id_handle_key").on(t.orgId, t.handle),
+  ],
+);
+
+export const channelPublications = base.table(
+  "cm__channel_publications",
+  {
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    channelId: uuid("channel_id").notNull(),
+    resourceType: text("resource_type").$type<"product" | "collection">().notNull(),
+    resourceId: uuid("resource_id").notNull(),
+    published: boolean("published").notNull().default(true),
+    publishedAt: ts("published_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.channelId, t.resourceType, t.resourceId] }),
+    foreignKey({ columns: [t.orgId, t.channelId], foreignColumns: [channels.orgId, channels.id] }).onDelete("cascade"),
+    index("cm__channel_publications_resource_ix").on(t.orgId, t.resourceType, t.resourceId),
+    index("cm__channel_publications_channel_ix").on(t.orgId, t.channelId, t.resourceType, t.published),
+  ],
+);
+
+export const taxOverrides = base.table(
+  "cm__tax_overrides",
+  {
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    id: uuid("id").notNull(),
+    kind: text("kind").$type<"collection" | "shipping">().notNull(),
+    countryCode: text("country_code").notNull(),
+    regionCode: text("region_code"),
+    collectionId: uuid("collection_id"),
+    rateBp: integer("rate_bp").notNull(),
+    label: text("label").notNull().default(""),
+    active: boolean("active").notNull().default(true),
+    version: integer("version").notNull().default(1),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ columns: [t.orgId, t.collectionId], foreignColumns: [collections.orgId, collections.id] }).onDelete("cascade"),
+    index("cm__tax_overrides_country_ix").on(t.orgId, t.countryCode, t.kind),
+  ],
+);
+// db/0882_post_purchase_upsells.sql
+export type PostPurchaseOfferStatus = "pending" | "charged" | "requires_action" | "failed" | "expired";
+export const postPurchaseOffers = base.table(
+  "cm__post_purchase_offers",
+  {
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    id: uuid("id").notNull(),
+    orderId: uuid("order_id").notNull(),
+    checkoutId: uuid("checkout_id").notNull(),
+    blockId: text("block_id").notNull(),
+    variantId: uuid("variant_id").notNull(),
+    quantity: integer("quantity").notNull(),
+    unitMinor: bigint("unit_minor", { mode: "bigint" }).notNull(),
+    taxMinor: bigint("tax_minor", { mode: "bigint" }).notNull(),
+    totalMinor: bigint("total_minor", { mode: "bigint" }).notNull(),
+    currency: char("currency", { length: 3 }).notNull(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    status: text("status").$type<PostPurchaseOfferStatus>().notNull().default("pending"),
+    provider: text("provider").notNull(),
+    providerPaymentId: text("provider_payment_id"),
+    orderLineId: uuid("order_line_id"),
+    editId: uuid("edit_id"),
+    errorCode: text("error_code"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    completedAt: ts("completed_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ columns: [t.orgId, t.orderId], foreignColumns: [orders.orgId, orders.id] }),
+    unique("cm__post_purchase_offers_idempotency_ux").on(t.orgId, t.orderId, t.idempotencyKey),
+    index("cm__post_purchase_offers_pending_ix").on(t.createdAt).where(sql`status = 'pending'`),
+    index("cm__post_purchase_offers_refund_due_ix").on(t.completedAt).where(sql`error_code = 'refund_due'`),
+  ],
+);
+
+export const TRANSLATABLE_RESOURCE_TYPES = ["product", "product_variant", "collection", "page", "article", "shop_policy", "metaobject", "menu_item"] as const;
+export type TranslatableResourceType = (typeof TRANSLATABLE_RESOURCE_TYPES)[number];
+
+export const translations = base.table(
+  "cm__translations",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    resourceType: text("resource_type").$type<TranslatableResourceType>().notNull(),
+    resourceId: uuid("resource_id").notNull(),
+    locale: text("locale").notNull(),
+    marketId: uuid("market_id"),
+    key: text("key").notNull(),
+    value: text("value").notNull(),
+    sourceDigest: text("source_digest").notNull(),
+    outdated: boolean("outdated").notNull().default(false),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ columns: [t.orgId, t.marketId], foreignColumns: [markets.orgId, markets.id] }).onDelete("cascade"),
+    uniqueIndex("cm__translations_key_ux").on(t.orgId, t.resourceType, t.resourceId, t.locale, sql`coalesce(market_id, '00000000-0000-0000-0000-000000000000'::uuid)`, t.key),
+    index("cm__translations_locale_ix").on(t.orgId, t.locale, t.resourceType, t.resourceId),
+  ],
+);
+
+/** db/0892: a shopper waiting for an out-of-stock variant. `emailNormalized` is the lower-cased address; one `waiting` row per shopper and variant. */
+export const backInStockSubscriptions = base.table(
+  "cm__back_in_stock_subscriptions",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    variantId: uuid("variant_id").notNull(),
+    email: text("email").notNull(),
+    emailNormalized: text("email_normalized").notNull(),
+    locale: text("locale"),
+    status: text("status").$type<"waiting" | "notified" | "unsubscribed">().notNull().default("waiting"),
+    notifiedAt: ts("notified_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ columns: [t.orgId, t.variantId], foreignColumns: [variants.orgId, variants.id] }).onDelete("cascade"),
+    uniqueIndex("cm__back_in_stock_waiting_ux").on(t.orgId, t.variantId, t.emailNormalized).where(sql`status = 'waiting'`),
+    index("cm__back_in_stock_variant_status_ix").on(t.orgId, t.variantId, t.status, t.createdAt),
+    index("cm__back_in_stock_email_ix").on(t.orgId, t.emailNormalized),
+  ],
+);
+/** db/0893: one shipment of a placed order. orders.shipping_minor is the sum of price_minor, and shipping_tax_minor of tax_minor. */
+export const orderShippingLines = base.table(
+  "cm__order_shipping_lines",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    orderId: uuid("order_id").notNull(),
+    groupKey: text("group_key").notNull(),
+    title: text("title").notNull(),
+    rateId: text("rate_id"),
+    kind: text("kind").$type<"shipping" | "local_delivery" | "pickup">().notNull().default("shipping"),
+    priceMinor: bigint("price_minor", { mode: "bigint" }).notNull(),
+    taxMinor: bigint("tax_minor", { mode: "bigint" }).notNull().default(0n),
+    currency: char("currency", { length: 3 }).notNull(),
+    locationId: uuid("location_id"),
+    profileId: uuid("profile_id"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ columns: [t.orgId, t.orderId], foreignColumns: [orders.orgId, orders.id] }),
+    uniqueIndex("cm__order_shipping_lines_order_ux").on(t.orgId, t.orderId, t.groupKey),
+  ],
+);
+
+/** db/0894: the JSONL of variables a bulk mutation reads, uploaded once to a signed link. `appId` is the app that made it (null for a staff or agent key). */
+export const stagedUploads = base.table(
+  "cm__staged_uploads",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    appId: uuid("app_id"),
+    resource: text("resource").$type<"BULK_MUTATION_VARIABLES">().notNull(),
+    filename: text("filename").notNull(),
+    mimeType: text("mime_type").notNull(),
+    storageKey: text("storage_key"),
+    contentFallback: text("content_fallback"),
+    uploadTokenSha256: text("upload_token_sha256").notNull(),
+    byteSize: bigint("byte_size", { mode: "number" }),
+    uploadedAt: ts("uploaded_at"),
+    expiresAt: ts("expires_at").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.id] })],
+);
+
+export type BulkOperationStatus = "created" | "running" | "canceling" | "canceled" | "completed" | "failed" | "expired";
+export type BulkOperationErrorCode = "ACCESS_DENIED" | "INTERNAL_SERVER_ERROR" | "TIMEOUT";
+
+/**
+ * db/0894: a bulk query or mutation (Shopify's BulkOperation). The worker runs it as `actor` with `actorScopes` and `canReadPii` as they were at submission.
+ * At most one created, running or canceling operation per shop, app and type.
+ */
+export const bulkOperations = base.table(
+  "cm__bulk_operations",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    legacyId: bigint("legacy_id", { mode: "bigint" }).generatedByDefaultAsIdentity(),
+    appId: uuid("app_id"),
+    type: text("type").$type<"query" | "mutation">().notNull(),
+    status: text("status").$type<BulkOperationStatus>().notNull().default("created"),
+    errorCode: text("error_code").$type<BulkOperationErrorCode>(),
+    query: text("query").notNull(),
+    groupObjects: boolean("group_objects").notNull().default(false),
+    stagedUploadId: uuid("staged_upload_id"),
+    /** The governance Actor that submitted it (src/governance/port.ts). */
+    actor: jsonb("actor").$type<Record<string, unknown>>().notNull(),
+    actorScopes: text("actor_scopes").array().notNull().default(sql`'{}'`),
+    canReadPii: boolean("can_read_pii").notNull().default(false),
+    objectCount: bigint("object_count", { mode: "number" }).notNull().default(0),
+    rootObjectCount: bigint("root_object_count", { mode: "number" }).notNull().default(0),
+    fileSize: bigint("file_size", { mode: "number" }),
+    storageKey: text("storage_key"),
+    partialStorageKey: text("partial_storage_key"),
+    resultFallback: text("result_fallback"),
+    partialFallback: text("partial_fallback"),
+    downloadTokenSha256: text("download_token_sha256"),
+    urlExpiresAt: ts("url_expires_at"),
+    leaseUntil: ts("lease_until"),
+    /** A fresh value at every claim: only the worker holding it heartbeats or ends the operation. */
+    leaseToken: uuid("lease_token"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    startedAt: ts("started_at"),
+    completedAt: ts("completed_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.legacyId),
+    uniqueIndex("cm__bulk_operations_active_ux").on(t.orgId, sql`coalesce(app_id, '00000000-0000-0000-0000-000000000000'::uuid)`, t.type)
+      .where(sql`status IN ('created', 'running', 'canceling')`),
+    index("cm__bulk_operations_claim_ix").on(t.status, t.leaseUntil, t.createdAt).where(sql`status IN ('created', 'running', 'canceling')`),
+    index("cm__bulk_operations_created_ix").on(t.orgId, t.createdAt),
+  ],
+);
+
+/** db/0895: what an order bought on a pre-order or trial plan still owes, and how it is collected (src/orders/deferred-balance.ts). */
+export const orderPaymentSchedules = base.table(
+  "cm__order_payment_schedules",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    orderId: uuid("order_id").notNull(),
+    paymentTermsType: text("payment_terms_type").$type<"FIXED" | "FULFILLMENT" | "RECEIPT">().notNull().default("FIXED"),
+    amountMinor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+    currency: char("currency", { length: 3 }).notNull(),
+    dueAt: ts("due_at"),
+    status: text("status").$type<"pending" | "overdue" | "paid" | "cancelled">().notNull().default("pending"),
+    stripeCustomerId: text("stripe_customer_id"),
+    stripePaymentMethodId: text("stripe_payment_method_id"),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    nextAttemptAt: ts("next_attempt_at"),
+    lastError: text("last_error"),
+    paymentSessionId: text("payment_session_id"),
+    paymentUrl: text("payment_url"),
+    paymentIntentId: text("payment_intent_id"),
+    paidAt: ts("paid_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ columns: [t.orgId, t.orderId], foreignColumns: [orders.orgId, orders.id] }),
+    index("cm__order_payment_schedules_order_ix").on(t.orgId, t.orderId, t.createdAt),
+    index("cm__order_payment_schedules_due_ix").on(t.orgId, t.nextAttemptAt, t.id).where(sql`status IN ('pending', 'overdue') AND next_attempt_at IS NOT NULL`),
+  ],
+);
+
+/** db/0897: one on-demand or scheduled tenant export kept in private storage (or as text in the row when the storage cannot keep a private file). */
+export const backupSnapshots = base.table(
+  "cm__backup_snapshots",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: uuid("id").notNull(),
+    trigger: text("trigger").$type<"manual" | "scheduled">().notNull(),
+    status: text("status").$type<"pending" | "completed" | "failed">().notNull(),
+    format: text("format").notNull().default("archway.commerce.tenant_export.v1"),
+    tableCount: integer("table_count").notNull().default(0),
+    rowCount: bigint("row_count", { mode: "bigint" }).notNull().default(0n),
+    byteSize: bigint("byte_size", { mode: "bigint" }).notNull().default(0n),
+    manifestSha256: text("manifest_sha256"),
+    storageKey: text("storage_key"),
+    contentFallback: text("content_fallback"),
+    downloadTokenSha256: text("download_token_sha256"),
+    errorCode: text("error_code"),
+    createdBy: text("created_by"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    completedAt: ts("completed_at"),
+    expiresAt: ts("expires_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    index("cm__backup_snapshots_created_ix").on(t.orgId, t.createdAt.desc(), t.id),
+  ],
+);
+
+/** db/0897: a shop's backup schedule. At most one row per shop. */
+export const backupSchedules = base.table(
+  "cm__backup_schedules",
+  {
+    orgId: uuid("org_id").primaryKey().references(() => orgs.id),
+    enabled: boolean("enabled").notNull().default(false),
+    cadence: text("cadence").$type<"daily" | "weekly">().notNull().default("weekly"),
+    retentionDays: integer("retention_days").notNull().default(30),
+    lastRunAt: ts("last_run_at"),
+    nextRunAt: ts("next_run_at"),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
 );

@@ -58,6 +58,7 @@ export const replayRevisions: ReadonlyMap<string, readonly [original: string, ..
   ["0623_subject_customer_ids.sql", ["1bc84b676c9c2e5a0a03c5c198e465556833160f0e1f8f34ab382dcd329c1d8f", "a550c98554366e778cbd34d8f0300a3eb93384709520660eccc9fd40ce2b3ce7"]],
   ["0624_stripe_sale_identity.sql", ["a5d2c31d2692f3ff61c5626847f0e215fe60a8c676e05d8ad7dd6efcade1a4b5", "39a2cfc3f5342de740a634005353c90b26b442c3a54fb2af1572be38f6827a77"]],
   ["0801_catalog_versions.sql", ["c2e03b4b70bdec47e3a5d91cf17cba22fbdda8ed98a0f0fd6adfa06296e6465d", "4484781d97d87655705138e4b6a84e408e73d121953ae950fc014834cd5cfa6c"]],
-  ["0811_subject_trigger_fastpath.sql", ["588b67bab48d4ebbf231c1dbfbf4331150f2e48832bb9d79b05a2e37569d4faa", "ec11bcef2650f64cf66057041b90c27542b60a6fa8d452a414d6341275912330"]],
+  ["0811_subject_trigger_fastpath.sql", ["588b67bab48d4ebbf231c1dbfbf4331150f2e48832bb9d79b05a2e37569d4faa", "ec11bcef2650f64cf66057041b90c27542b60a6fa8d452a414d6341275912330", "ffde137d25506c4b9f8a84a62c940599a4676377b7964d97c74c4a0d6be9442a"]],
   ["0841_payment_immutability_and_constraints_cutover.sql", ["395a7779f1c3121bed820a7f21826799dc03da29bda0f3396910cf698f800b19", "cf7f568630bd17f32d16bddd5a062fa35dc7dc7a3a22de13af70d20a28d77378"]],
+  ["0861_subject_record_probes.sql", ["a63642a210c5102403acbe4922eb907c3487b8e9e4b68209bedb718a381cfbba", "c6bd27c4246d049c36df1ac96f924a95413e7e9a378ba02f913cb858aef36579"]],
 ]);

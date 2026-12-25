@@ -29,9 +29,12 @@ jobs:
           VERCEL_AUTOMATION_BYPASS_SECRET_API: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET_API }}
           PREVIEW_HEALTH_ATTENTION_BASELINE: ${{ vars.PREVIEW_HEALTH_ATTENTION_BASELINE }}
           PREVIEW_HEALTH_DECLINE_THRESHOLD: ${{ vars.PREVIEW_HEALTH_DECLINE_THRESHOLD }}
+          ARCHWAY_OPS_ALERT_WEBHOOK_URL: ${{ secrets.ARCHWAY_OPS_ALERT_WEBHOOK_URL }}
+          ARCHWAY_OPS_SLACK_BOT_TOKEN: ${{ secrets.ARCHWAY_OPS_SLACK_BOT_TOKEN }}
+          ARCHWAY_OPS_SLACK_CHANNEL: ${{ vars.ARCHWAY_OPS_SLACK_CHANNEL }}
         run: |
           export HEALTH_URL="${PREVIEW_API_URL%/}/internal/ops/health"
-          args=(--baseline "${PREVIEW_HEALTH_ATTENTION_BASELINE:-0}")
+          args=(--baseline "${PREVIEW_HEALTH_ATTENTION_BASELINE:-0}" --alert-label commerce-preview)
           if [[ -n "$PREVIEW_HEALTH_DECLINE_THRESHOLD" ]]; then
             args+=(--decline-threshold "$PREVIEW_HEALTH_DECLINE_THRESHOLD")
           fi

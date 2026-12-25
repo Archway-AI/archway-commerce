@@ -1,4 +1,5 @@
 // Shopper-facing routes: the cart's checkout URL and the Stripe success page.
+import { buyerLinks } from "../digital/store.ts";
 import { expressCheckout } from "./express.ts";
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { clientRetryAfter, throttled } from "../http/client-limit.ts";
@@ -15,7 +16,7 @@ import { verifyPrePaymentLandedCost } from "../landed-cost/service.ts";
 import { withReadOnlyOrgTx, withTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { domainShop } from "../db/preorg.ts";
-import type { EventsConfig } from "../events/webhooks.ts";
+import { deliverWebhooksInBackground, type EventsConfig } from "../events/webhooks.ts";
 import type { EmailDeps } from "../email/config.ts";
 import { readBoundedText } from "../http/body.ts";
 import { isAllowedBrowserOrigin, requestPublicOrigin } from "../http/request-origin.ts";
@@ -46,6 +47,7 @@ import type { ReconcileOptions } from "./status-reconcile.ts";
 import { closingState, createSession, REFUSAL_STATUS, resolveSession } from "./core.ts";
 import { allowedCountries } from "./start.ts";
 import { changeCheckoutDiscount } from "./discount.ts";
+import { changeCheckoutStoreCredit } from "./store-credit.ts";
 import { submitBlock } from "./block-submit.ts";
 import { appendServerTiming, shopServerTimingEnabled } from "../ops/server-timing.ts";
 import { pageBlocks, pendingSurveyStyle } from "./block-page.ts";
@@ -97,7 +99,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     quote: limiter({ name: "checkout-express-quote", max: 60, windowMs: 60_000 }),
     session: limiter({ name: "checkout-express-session", max: 20, windowMs: 60_000 }),
     discounts,
-  });
+  }, { events: opts.events, email });
   app.use("/checkout/express/*", express.guard);
   app.get("/checkout/express/config", c => express.handle(c, "config"));
   app.post("/checkout/express/quote", c => express.handle(c, "quote"));
@@ -417,6 +419,24 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       case "changed": return c.json({ discountCodes: outcome.codes });
     }
   });
+  app.post("/checkouts/cn/:token/store-credit", async (c) => {
+    c.header("Cache-Control", "no-store");
+    if ((c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return c.json({ error: "Send JSON" }, 415);
+    const text = await readBoundedText(c.req.raw, PAGE_FORM_BODY_BYTES);
+    if (text === null) return c.json({ error: "Request body too large" }, 413);
+    const body = parseJson(text) as { key?: unknown; sessionId?: unknown; apply?: unknown } | null;
+    if (!body || typeof body.key !== "string" || !body.key || typeof body.sessionId !== "string" || !body.sessionId || typeof body.apply !== "boolean") {
+      return c.json({ error: "Send { key, sessionId, apply }" }, 400);
+    }
+    const outcome = await changeCheckoutStoreCredit(db, deps, { token: c.req.param("token") ?? "", key: body.key, sessionId: body.sessionId, apply: body.apply, hostOrgId: await hostShop(c) },
+      orgId => clientRetryAfter(c, discounts, orgId));
+    switch (outcome.kind) {
+      case "throttled": return throttled(c, outcome.seconds);
+      case "not_found": return c.json({ error: "Not found" }, 404);
+      case "refused": return c.json({ error: outcome.message }, 422);
+      case "changed": return c.json({ useStoreCredit: outcome.useStoreCredit });
+    }
+  });
   /** The shop whose verified domain the request came to, if its host is one; the page itself is refused on another shop's domain (src/shop/resolve.ts). */
   async function hostShop(c: Context): Promise<string | undefined> {
     return (await domainShop(db, new URL(c.req.url).hostname.replace(/\.$/, "")))?.orgId;
@@ -460,7 +480,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     }
     const outcome = await createSession(db, deps, {
       tip,
-      token: c.req.param("token") ?? "", key: c.req.query("key"), shippingRate: c.req.query("shipping_rate"), walletReturn: c.req.query("wallet_return"),
+      token: c.req.param("token") ?? "", key: c.req.query("key"), shippingRate: c.req.query("shipping_rate"), shippingRates: c.req.query("shipping_rates"), walletReturn: c.req.query("wallet_return"),
       requestOrigin: requestPublicOrigin(c.req.raw),
       adyenHandle: c.req.query("h") || undefined,
       browserCompleted: (cart) => checkoutDone(c, deps.statusLinkSecret, cart),
@@ -504,13 +524,14 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
           origin => checkoutImageAllowed(origin, client.provider, client.provider === "braintree" && (fastlane || paypalVenmo)));
         c.header("Content-Security-Policy", pixels ? withPixelFrames(csp) : csp);
         if (client.provider !== "stripe") c.header("Link", CHECKOUT_MODULE_LINKS, { append: true });
-        return c.html(checkoutPage({ checkout: outcome.checkout, clientSecret: outcome.clientSecret, sessionId: outcome.sessionId, stripeAccount: client.provider === "stripe" ? deps.stripeAccount : undefined, publishableKey: client.provider === "stripe" ? deps.stripePublishableKey! : "", fakeStripe: client.provider === "stripe" && !!deps.fakeStripeOrigin, storefrontUrl: deps.storefrontUrl, cartUrl: deps.cartUrl, context, assumeConsent: deps.assumeConsent, consentMode: deps.consentMode, countries: allowedCountries(outcome.checkout), acceptsMarketing: marketingChoice(outcome.checkout.attributes), addressAutocomplete, theme, blocks, pixels, client, fraudDevice }));
+        return c.html(checkoutPage({ checkout: outcome.checkout, clientSecret: outcome.clientSecret, sessionId: outcome.sessionId, stripeAccount: client.provider === "stripe" ? deps.stripeAccount : undefined, publishableKey: client.provider === "stripe" ? deps.stripePublishableKey! : "", fakeStripe: client.provider === "stripe" && !!deps.fakeStripeOrigin, storefrontUrl: deps.storefrontUrl, cartUrl: outcome.checkout.cancelUrl ?? deps.cartUrl, context, assumeConsent: deps.assumeConsent, consentMode: deps.consentMode, countries: allowedCountries(outcome.checkout), acceptsMarketing: marketingChoice(outcome.checkout.attributes), emailMarketingEnabled: read.privacy?.checkoutEmailMarketingEnabled ?? true, addressAutocomplete, theme, blocks, pixels, client, fraudDevice }));
       }
       case "paid":
-        // A free order has no Stripe webhook to send its confirmation: send it now.
+        // A free order has no Stripe webhook to send its confirmation or webhooks: send both now.
         if (outcome.commitMs !== undefined) appendServerTiming(c, "order-commit", outcome.commitMs);
         if (outcome.free && email) void deliverEmailsInBackground(db, email);
-        return c.redirect(thanksLink(deps.checkoutOrigin, encodeURIComponent(outcome.sessionId)), 303);
+        if (outcome.free && opts.events) deliverWebhooksInBackground(db, opts.events, outcome.orgId ?? outcome.checkout?.orgId ?? routedShopOf(c.env)?.orgId);
+        return c.redirect(outcome.successUrl ?? outcome.checkout?.successUrl ?? thanksLink(deps.checkoutOrigin, encodeURIComponent(outcome.sessionId)), 303);
     }
   }
 
@@ -560,7 +581,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const blocksStart = shopServerTimingEnabled(order.orgId) ? performance.now() : undefined;
         const blocks = await pageBlocks(db, {
           orgId: order.orgId, checkoutId: order.checkoutId, orderId: order.id, orderLegacyId: order.legacyId, cartId: state.cartId,
-          smsEligible: order.financialStatus === "paid" && !!order.customerId, slots: ["thank_you_after_details"],
+          smsEligible: order.financialStatus === "paid" && !!order.customerId, stripe: deps.stripe, slots: ["thank_you_after_details"],
         }, deps, deps.statusLinkSecret, opts.events, read);
         if (blocksStart !== undefined) appendServerTiming(c, "checkout-blocks", performance.now() - blocksStart);
         if (analytics && blocks.assignments && Object.keys(blocks.assignments).length) analytics.checkout_experiments = blocks.assignments;
@@ -583,6 +604,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
           ...order,
           ...shopperPrices(order),
           purchasedGiftCards,
+          downloads: await buyerLinks(db, order, deps.statusLinkSecret, deps.publicUrl),
           refundPending: state.refundPending,
           paymentMethod,
           giftCards,

@@ -75,7 +75,13 @@ function fetchListPage(cursor: string | null) {
   return callAdminApi<ListPage>(`/customers?limit=${LIST_PAGE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
 }
 
-export function MergeClient({ initialOneId }: { initialOneId?: string | undefined }) {
+export function MergeClient({
+  initialOneId,
+  initialTwoId,
+}: {
+  initialOneId?: string | undefined;
+  initialTwoId?: string | undefined;
+}) {
   const [customers, setCustomers] = useState<ListedCustomer[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
   const [aId, setAId] = useState("");
@@ -113,19 +119,22 @@ export function MergeClient({ initialOneId }: { initialOneId?: string | undefine
         cursor = res.data.pageInfo?.hasNextPage ? (res.data.pageInfo.nextCursor ?? null) : null;
         if (!cursor) break;
       }
-      if (initialOneId && !all.some((c) => c.id === initialOneId)) {
-        const one = await callAdminApi<CustomerDetail>(`/customers/${encodeURIComponent(initialOneId)}`);
-        if (cancelled) return;
-        if (one.ok && one.data && !one.data.redacted) all.push(one.data);
+      for (const seedId of [initialOneId, initialTwoId]) {
+        if (seedId && !all.some((c) => c.id === seedId)) {
+          const one = await callAdminApi<CustomerDetail>(`/customers/${encodeURIComponent(seedId)}`);
+          if (cancelled) return;
+          if (one.ok && one.data && !one.data.redacted) all.push(one.data);
+        }
       }
       all.sort((x, y) => customerLabel(x).localeCompare(customerLabel(y)));
       setCustomers(all);
       if (initialOneId && all.some((c) => c.id === initialOneId)) setAId(initialOneId);
+      if (initialTwoId && initialTwoId !== initialOneId && all.some((c) => c.id === initialTwoId)) setBId(initialTwoId);
     })();
     return () => {
       cancelled = true;
     };
-  }, [initialOneId]);
+  }, [initialOneId, initialTwoId]);
 
   const pairKey = aId && bId && aId !== bId ? `${aId}|${bId}` : null;
 

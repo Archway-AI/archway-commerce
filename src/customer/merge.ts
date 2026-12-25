@@ -223,7 +223,7 @@ export async function mergeIn(tx: Tx, orgId: string, input: ReturnType<typeof me
   moved.comments = (await tx.update(customerComments).set({ customerId: keptId }).where(and(scope(customerComments), eq(customerComments.customerId, removedId))).returning({ id: customerComments.id })).length;
   moved.consents = (await tx.update(customerConsents).set({ customerId: keptId }).where(and(scope(customerConsents), eq(customerConsents.customerId, removedId))).returning({ id: customerConsents.id })).length;
   // The removed customer's sign-ins end with it, and a cart it had verified becomes a guest cart: nothing proves the kept customer made it.
-  await tx.update(carts).set({ verifiedCustomerId: null, verifiedSessionId: null }).where(and(scope(carts), eq(carts.verifiedCustomerId, removedId)));
+  await tx.update(carts).set({ verifiedCustomerId: null, verifiedSessionId: null, useStoreCredit: false }).where(and(scope(carts), eq(carts.verifiedCustomerId, removedId)));
   await tx.delete(authCodes).where(and(scope(authCodes), eq(authCodes.customerId, removedId)));
   await tx.delete(customerTokens).where(and(scope(customerTokens), eq(customerTokens.customerId, removedId)));
   // An invitation email still waiting to go out for the removed customer is cancelled with them.

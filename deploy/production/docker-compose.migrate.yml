@@ -1,0 +1,20 @@
+# One-shot pre-deploy migration stack for Archway Commerce.
+# Kept separate from `docker-compose.production.yml` so runtime hosts and secret stores never hold
+# schema-owner (`BYPASSRLS`) credentials.
+
+name: archway-commerce-migrate
+
+services:
+  migrator:
+    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 1.00
+    environment:
+      NODE_ENV: production
+      DATABASE_URL_UNPOOLED: ${DATABASE_URL_UNPOOLED:?required direct schema-owner DATABASE_URL_UNPOOLED}
+    entrypoint: ["node", "scripts/db-migrate-remote.ts"]

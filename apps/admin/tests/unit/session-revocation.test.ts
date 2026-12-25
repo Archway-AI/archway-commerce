@@ -4,8 +4,15 @@ import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { POST as signOut } from "../../src/app/api/auth/sign-out/route.ts";
-import { SessionCheckUnavailable, getServerSession, routeSession } from "../../src/lib/principal.ts";
+import { SessionCheckUnavailable, getServerSession, requireServerSession, routeSession } from "../../src/lib/principal.ts";
 import { SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, sealSession, type Principal } from "../../src/lib/session.ts";
+
+const redirectMock = vi.hoisted(() =>
+  vi.fn((url: string): never => {
+    throw new Error(`NEXT_REDIRECT:${url}`);
+  }),
+);
+vi.mock("next/navigation", () => ({ redirect: redirectMock }));
 
 const jar = new Map<string, string>();
 vi.mock("next/headers", () => ({
@@ -85,7 +92,7 @@ test("a cookie used again after sign-out is refused, while another cookie of the
 
   const res = await signOutRequest(copied);
   expect(res.status).toBe(303);
-  expect(res.headers.get("location")).toBe("/sign-in");
+  expect(res.headers.get("location")).toBe("/sign-in?signed_out=1");
   expect(clearsCookie(res)).toBe(true);
   expect(engine.revoked.size).toBe(1);
 
@@ -163,4 +170,23 @@ test("sign-out with the engine down still clears the cookie and says the sign-ou
   expect(res.status).toBe(303);
   expect(res.headers.get("location")).toBe("/sign-in?signout=incomplete");
   expect(clearsCookie(res)).toBe(true);
+});
+
+test("requireServerSession auto-starts Console OIDC when enabled, else redirects to /sign-in", async () => {
+  redirectMock.mockClear();
+  vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+  await expect(requireServerSession()).rejects.toThrow("NEXT_REDIRECT:/sign-in");
+
+  redirectMock.mockClear();
+  vi.stubEnv("CONSOLE_OIDC_ENABLED", "true");
+  vi.stubEnv("CONSOLE_OIDC_ISSUER", "https://console.example.test");
+  vi.stubEnv("CONSOLE_OIDC_AUDIENCE", "commerce");
+  vi.stubEnv("CONSOLE_OIDC_CLIENT_ID", "client-1");
+  vi.stubEnv("CONSOLE_OIDC_REDIRECT_URI", `${ADMIN}/api/auth/console/callback`);
+  await expect(requireServerSession()).rejects.toThrow("NEXT_REDIRECT:/api/auth/console/start");
+
+  // Misconfigured Console OIDC falls back cleanly to /sign-in instead of throwing.
+  redirectMock.mockClear();
+  vi.stubEnv("CONSOLE_OIDC_ISSUER", "not-a-url");
+  await expect(requireServerSession()).rejects.toThrow("NEXT_REDIRECT:/sign-in");
 });

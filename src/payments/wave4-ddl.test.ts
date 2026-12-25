@@ -239,8 +239,17 @@ test("clean expansion grants only the serving login a narrow lookup and tenant-s
       has_function_privilege('public', 'base.cm_preorg_stripe_connect_account(text,boolean)', 'EXECUTE') as public_lookup
     from pg_class where oid = 'base.cm__stripe_connect_states'::regclass`, [role]);
   assert.deepEqual(posture.rows, [{ relrowsecurity: true, relforcerowsecurity: true, truncate_allowed: false, public_lookup: false }]);
-  const { orgId } = await seedShop(db);
-  const other = await seedShop(db);
+  // This database is intentionally migrated only through 0864 (before later catalog columns such as db/0875),
+  // so seed only the org and shop rows required by cm__payment_accounts / cm__stripe_connect_states foreign keys.
+  const seedOrgShop = async () => {
+    const id = randomUUID();
+    await pool.query("insert into base.orgs (id, name) values ($1, 'Test org')", [id]);
+    await pool.query("insert into base.cm__shops (org_id, name, currency, country, storefront_token_sha256) values ($1, 'Test shop', 'CAD', 'CA', $2)",
+      [id, randomUUID().replaceAll("-", "")]);
+    return { orgId: id };
+  };
+  const { orgId } = await seedOrgShop();
+  const other = await seedOrgShop();
   const accountId = randomUUID(), merchantAccountId = randomUUID();
   const ref = "acct_connect";
   await pool.query(`insert into base.cm__payment_accounts (org_id,id,payment_provider,merchant_ref,live,auth_mode)

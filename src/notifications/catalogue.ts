@@ -82,6 +82,8 @@ export const NOTIFICATION_HANDLES = [
   "gift_card_receipt",
   // Customer — Store credit
   "store_credit_issued",
+  // Customer — Back in stock
+  "back_in_stock",
   // Customer — Customer accounts
   "customer_account_invite",
   "customer_account_welcome",
@@ -888,7 +890,7 @@ Your gift cards
     group: "Orders",
     canDisable: false,
     defaultEnabled: true,
-    topic: null,
+    topic: "orders/link_sent",
     variables: [
       ...SHOP_VARS,
       { name: "name", description: "Order name (for example #1001)" },
@@ -997,7 +999,7 @@ Your gift cards
     group: "Payments",
     canDisable: true,
     defaultEnabled: true,
-    topic: null,
+    topic: "orders/payment_reminder",
     variables: [
       ...SHOP_VARS,
       { name: "name", description: "Order name (for example #1001)" },
@@ -1132,7 +1134,7 @@ ${ITEMS_TABLE("Delivered items")}
     group: "Gift cards",
     canDisable: true,
     defaultEnabled: true,
-    topic: null,
+    topic: "gift_cards/receipt",
     variables: [
       ...SHOP_VARS,
       { name: "name", description: "Order name (for example #1001)" },
@@ -1186,6 +1188,31 @@ ${ITEMS_TABLE("Delivered items")}
     ),
   },
 
+  back_in_stock: {
+    handle: "back_in_stock",
+    title: "Back in stock",
+    description: "Sent to a shopper on a product's waitlist when the product they asked about is available again.",
+    category: "customer",
+    group: "Customer",
+    canDisable: true,
+    defaultEnabled: true,
+    topic: "back_in_stock/notify",
+    variables: [
+      ...SHOP_VARS,
+      { name: "product.title", description: "Product title" },
+      { name: "variant.title", description: "Variant title (empty for a product with one variant)" },
+      { name: "product.url", description: "Link to the product on the storefront" },
+    ],
+    defaultSubject: "{{ product.title }} is back in stock at {{ shop.name }}",
+    defaultBody: emailShell(
+      "Back in stock",
+      `<h1 style="font-size:24px;margin:0 0 8px;">Back in stock</h1>
+<p style="margin:0 0 16px;"><strong>{{ product.title }}</strong>{% if variant.title != blank %} ({{ variant.title }}){% endif %} is available again. You asked us to tell you, so here it is.</p>
+{% if product.url != blank %}<p style="margin:24px 0 0;"><a href="{{ product.url }}" style="${LINK}">Shop now</a></p>{% endif %}
+<p style="margin:24px 0 0;font-size:14px;color:#4a4a4a;">Popular items can sell out again quickly. We will not email you about this item again unless you ask to be told next time.</p>`,
+    ),
+  },
+
   customer_email_change_confirmation: {
     handle: "customer_email_change_confirmation",
     title: "Customer email change confirmation",
@@ -1194,7 +1221,7 @@ ${ITEMS_TABLE("Delivered items")}
     group: "Customer",
     canDisable: false,
     defaultEnabled: true,
-    topic: null,
+    topic: "customers/email_changed",
     variables: [
       ...SHOP_VARS,
       { name: "customer.first_name", description: "Customer first name" },
@@ -1220,7 +1247,7 @@ ${ITEMS_TABLE("Delivered items")}
     group: "Customer",
     canDisable: true,
     defaultEnabled: true,
-    topic: null,
+    topic: "customers/marketing_confirmed",
     variables: [
       ...SHOP_VARS,
       { name: "customer.first_name", description: "Customer first name" },
@@ -1245,7 +1272,7 @@ ${ITEMS_TABLE("Delivered items")}
     group: "Customer",
     canDisable: false,
     defaultEnabled: true,
-    topic: null,
+    topic: "customers/contacted",
     variables: [
       ...SHOP_VARS,
       { name: "customer.first_name", description: "Customer first name" },
@@ -1291,7 +1318,7 @@ ${ITEMS_TABLE("Delivered items")}
     group: "Saved payment methods",
     canDisable: false,
     defaultEnabled: true,
-    topic: null,
+    topic: "customer_payment_methods/update_requested",
     variables: PAYMENT_METHOD_VARS,
     defaultSubject: "Please update your payment method for {{ shop.name }}",
     defaultBody: emailShell(

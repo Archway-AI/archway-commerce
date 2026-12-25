@@ -79,8 +79,12 @@ describe("approvals echo only what an agent may read", () => {
       planted.push({ id, action, canaries, params });
     }
     const everyCanary = planted.flatMap((p) => p.canaries);
-    // A secret's reference is withheld from everyone (viewOf shows its name and destination only), so it is not one a person is expected to read.
-    const shown = everyCanary.filter((c) => !c.startsWith("CANARY<cm.shop.secret_set|params.ref|"));
+    // A secret's reference and managed-wallet Stripe references are withheld from everyone (visibleParams), so they are not ones a person is expected to read.
+    const isWithheld = (c: string) =>
+      c.startsWith("CANARY<cm.shop.secret_set|params.ref|")
+      || c.startsWith("CANARY<cm.shipping.managed_wallet_add|params.stripeCustomerId|")
+      || c.startsWith("CANARY<cm.shipping.managed_wallet_add|params.paymentMethodReference|");
+    const shown = everyCanary.filter((c) => !isWithheld(c));
     assert.ok(everyCanary.length > ACTIONS_COUNT_FLOOR, `${everyCanary.length} canaries`);
     const seenBy = async (key: string) => {
       const list = await listed(key);
@@ -152,7 +156,11 @@ describe("approvals echo only what an agent may read", () => {
   test("an agent that holds customer_pii reads every canary", async () => {
     const list = await listed(agent);
     const one = await Promise.all(planted.map((p) => as(agent, "GET", `/approvals/${p.id}`)));
-    const lost = planted.flatMap((p) => p.canaries).filter((c) => !c.startsWith("CANARY<cm.shop.secret_set|params.ref|")).filter((c) => !list.includes(c) || !one.some((r) => r.text.includes(c)));
+    const isWithheld = (c: string) =>
+      c.startsWith("CANARY<cm.shop.secret_set|params.ref|")
+      || c.startsWith("CANARY<cm.shipping.managed_wallet_add|params.stripeCustomerId|")
+      || c.startsWith("CANARY<cm.shipping.managed_wallet_add|params.paymentMethodReference|");
+    const lost = planted.flatMap((p) => p.canaries).filter((c) => !isWithheld(c)).filter((c) => !list.includes(c) || !one.some((r) => r.text.includes(c)));
     assert.deepEqual(lost.slice(0, 10), [], "with the scope the agent reads every canary");
     assert.ok(list.includes("CANARY<decisionNote>"));
     assert.ok(list.includes("CANARY<cm.return.decline|params.declineNote|"), "the decline note");

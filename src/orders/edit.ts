@@ -77,7 +77,8 @@ export function lineNetAt(line: { quantity: number; unitPriceMinor: bigint; disc
 export const currentTotal = (order: Pick<OrderRow, "totalMinor" | "exchangePaidMinor">, edits: { priceDifferenceMinor: bigint }[]): bigint =>
   edits.reduce((n, e) => n + e.priceDifferenceMinor, order.totalMinor + order.exchangePaidMinor);
 
-type SubtotalParts = { tipMinor?: bigint } & Pick<OrderRow, "subtotalMinor" | "discountMinor" | "shippingMinor" | "taxMinor">;
+type SubtotalParts = { tipMinor?: bigint; dutyMinor?: bigint; importTaxMinor?: bigint; customsFeeMinor?: bigint }
+  & Pick<OrderRow, "subtotalMinor" | "discountMinor" | "shippingMinor" | "taxMinor">;
 
 export function orderSubtotals(
   order: SubtotalParts & Pick<OrderRow, "shopSubtotalMinor" | "shopDiscountMinor">,
@@ -88,7 +89,15 @@ export function orderSubtotals(
   const shopMinor = shown.subtotalMinor === order.subtotalMinor && shown.discountMinor === order.discountMinor
     && order.shopSubtotalMinor !== null && order.shopDiscountMinor !== null
     ? subtractMinor(order.shopSubtotalMinor, order.shopDiscountMinor) : null;
-  const currentMinor = subtractMinor(editedTotalMinor, shown.shippingMinor, shown.taxMinor, order.tipMinor ?? 0n);
+  const currentMinor = subtractMinor(
+    editedTotalMinor,
+    shown.shippingMinor,
+    shown.taxMinor,
+    order.tipMinor ?? 0n,
+    order.dutyMinor ?? 0n,
+    order.importTaxMinor ?? 0n,
+    order.customsFeeMinor ?? 0n,
+  );
   return {
     placed: { minor: placedMinor, shopMinor },
     current: { minor: currentMinor, shopMinor: currentMinor === placedMinor ? shopMinor : null },
@@ -107,13 +116,16 @@ export function orderSubtotals(
 export function rawDisplayCurrentTotal(
   order: Pick<OrderRow, "totalMinor" | "exchangePaidMinor" | "source" | "shopifyHistory">,
   edits: { priceDifferenceMinor: bigint }[],
-  refunds: { id: string; status: string; shippingMinor: bigint; taxMinor: bigint }[],
+  refunds: { id: string; status: string; shippingMinor: bigint; taxMinor: bigint; dutyMinor?: bigint; importTaxMinor?: bigint; customsFeeMinor?: bigint }[],
   refundLines: { refundId: string; amountMinor: bigint; subtotalMinor: bigint; taxMinor: bigint }[],
 ): bigint {
   const { live, lines, beyond, tax } = refundsTaken(order, refunds, refundLines);
   const taken = sumMinor([
     ...lines.map((l) => (l.subtotalMinor > 0n ? l.subtotalMinor : l.amountMinor)),
     ...live.map((r) => r.shippingMinor),
+    ...live.map((r) => r.dutyMinor ?? 0n),
+    ...live.map((r) => r.importTaxMinor ?? 0n),
+    ...live.map((r) => r.customsFeeMinor ?? 0n),
     ...beyond.map((b) => b.shipping),
     tax,
   ]);
@@ -136,31 +148,39 @@ export function displayCurrentTotal(...args: Parameters<typeof rawDisplayCurrent
 export function currentOrderMoney(
   order: SubtotalParts & Pick<OrderRow, "taxesIncluded" | "shippingTaxMinor" | "totalMinor" | "exchangePaidMinor" | "source" | "shopifyHistory" | "shopSubtotalMinor" | "shopDiscountMinor"
     | "currency" | "shopCurrency" | "exchangeRate" | "shopShippingMinor" | "shopTaxMinor" | "shopTotalMinor">,
-  edits: { priceDifferenceMinor: bigint; taxDifferenceMinor: bigint }[],
-  refunds: { id: string; status: string; shippingMinor: bigint; taxMinor: bigint }[],
+  edits: { priceDifferenceMinor: bigint; taxDifferenceMinor: bigint; shippingDifferenceMinor?: bigint }[],
+  refunds: { id: string; status: string; shippingMinor: bigint; taxMinor: bigint; dutyMinor?: bigint; importTaxMinor?: bigint; customsFeeMinor?: bigint }[],
   refundLines: { refundId: string; orderLineId: string; quantity: number; amountMinor: bigint; subtotalMinor: bigint; taxMinor: bigint }[],
   unitPrices: ReadonlyMap<string, bigint>,
 ) {
   const { live, lines, tax } = refundsTaken(order, refunds, refundLines);
   const editTax = sumMinor(edits.map((e) => e.taxDifferenceMinor));
+  const editShipping = sumMinor(edits.map((e) => e.shippingDifferenceMinor ?? 0n));
   const taken = lines.map((l) => ({ line: l, subtotal: l.subtotalMinor > 0n ? l.subtotalMinor : l.amountMinor }));
-  const { current } = orderSubtotals(order, subtractMinor(currentTotal(order, edits), editTax, ...taken.map((t) => t.subtotal)));
+  const { current } = orderSubtotals(order, subtractMinor(currentTotal(order, edits), editTax, editShipping, ...taken.map((t) => t.subtotal)));
   const unitsDiscount = ({ line, subtotal }: (typeof taken)[number]) =>
     positiveMinor(subtractMinor(multiplyMinor(unitPrices.get(line.orderLineId) ?? 0n, BigInt(line.quantity)), subtotal));
   const returnedShippingTax = positiveMinor(subtractMinor(tax, ...lines.map((l) => l.taxMinor)));
   const shippingTax = order.taxesIncluded ? positiveMinor(subtractMinor(order.shippingTaxMinor ?? 0n, returnedShippingTax)) : 0n;
-  const shippingMinor = positiveMinor(subtractMinor(sumMinor([order.shippingMinor, shippingTax]), ...live.map((r) => r.shippingMinor)));
-  const taxMinor = positiveMinor(subtractMinor(sumMinor([order.taxMinor, editTax]), tax));
+  const shippingMinor = positiveMinor(subtractMinor(sumMinor([order.shippingMinor, editShipping, shippingTax]), ...live.map((r) => r.shippingMinor)));
+  const refundedImportTax = sumMinor(live.map((r) => r.importTaxMinor ?? 0n));
+  const effectiveOrderTax = sumMinor([order.taxMinor, order.importTaxMinor ?? 0n]);
+  const taxMinor = positiveMinor(subtractMinor(sumMinor([effectiveOrderTax, editTax]), sumMinor([tax, refundedImportTax])));
+  const currentDutyMinor = positiveMinor(subtractMinor(order.dutyMinor ?? 0n, ...live.map((r) => r.dutyMinor ?? 0n)));
+  const currentCustomsFeeMinor = positiveMinor(subtractMinor(order.customsFeeMinor ?? 0n, ...live.map((r) => r.customsFeeMinor ?? 0n)));
+  const other = sumMinor([order.tipMinor ?? 0n, currentDutyMinor, currentCustomsFeeMinor]);
   const subtotal = order.taxesIncluded
     ? { minor: positiveMinor(subtractMinor(sumMinor([current.minor, taxMinor]), shippingTax)), shopMinor: null }
     : current.minor < 0n ? { minor: 0n, shopMinor: null } : current;
   const shop = shopCurrentParts(order, { subtotal: subtotal.minor, subtotalShop: subtotal.shopMinor, shipping: shippingMinor, tax: taxMinor,
-    total: displayCurrentTotal(order, edits, refunds, refundLines) });
+    total: displayCurrentTotal(order, edits, refunds, refundLines), other });
   return {
     subtotal: { minor: subtotal.minor, shopMinor: shop?.subtotal ?? subtotal.shopMinor },
     discountMinor: positiveMinor(subtractMinor(order.discountMinor, ...taken.map(unitsDiscount))),
     shippingMinor,
     taxMinor,
+    dutyMinor: currentDutyMinor,
+    customsFeeMinor: currentCustomsFeeMinor,
     shop,
   };
 }
@@ -220,7 +240,7 @@ function refundsTaken<R extends { id: string; status: string; taxMinor: bigint }
   return { live, lines, beyond, tax };
 }
 
-async function prepareEdit(tx: Tx, orgId: string, ref: string, input: EditInput) {
+export async function prepareEdit(tx: Tx, orgId: string, ref: string, input: EditInput) {
   const order = await lockOrder(tx, orgId, ref);
   if (order.status === "cancelled") throw new WriteError(409, `order #${order.number} is cancelled`);
   // The fence (orders/fence.ts): no edit once an item refund or a return is open on the order.
@@ -255,7 +275,7 @@ async function prepareEdit(tx: Tx, orgId: string, ref: string, input: EditInput)
       });
       const net = unitPriceMinor * BigInt(op.quantity);
       difference = sumMinor([difference, net]);
-      lines.push({ id, quantity: op.quantity, fromQuantity: 0, totalMinor: net, fromTotalMinor: 0n, fromTaxMinor: 0n, taxReference: null, sourceEditId: null });
+      lines.push({ id, quantity: op.quantity, fromQuantity: 0, totalMinor: net, fromTotalMinor: 0n, fromTaxMinor: 0n, taxReference: null, sourceEditId: null, productId: variant.productId });
       stock.push({ variantId: variant.id, quantity: op.quantity, components });
       changes.push({ op: "add", lineId: id, variantId: variant.id, title: `${variant.productTitle}${variant.title && variant.title !== "Default Title" ? ` / ${variant.title}` : ""}`, fromQuantity: 0, toQuantity: op.quantity, unitPriceMinor: unitPriceMinor.toString() });
       continue;
@@ -270,7 +290,7 @@ async function prepareEdit(tx: Tx, orgId: string, ref: string, input: EditInput)
     const net = lineNetAt(state.line, to);
     const before = lineNetAt(state.line, state.ordered);
     difference = sumMinor([difference, subtractMinor(net, before)]);
-    lines.push({ id: state.line.id, quantity: to, fromQuantity: state.ordered, totalMinor: net, fromTotalMinor: before, fromTaxMinor: state.line.editedTaxMinor ?? state.line.taxMinor, taxReference: state.line.taxReference, sourceEditId: state.line.addedByEditId, taxRecoveryState: state.line.taxRecoveryState });
+    lines.push({ id: state.line.id, quantity: to, fromQuantity: state.ordered, totalMinor: net, fromTotalMinor: before, fromTaxMinor: state.line.editedTaxMinor ?? state.line.taxMinor, taxReference: state.line.taxReference, sourceEditId: state.line.addedByEditId, taxRecoveryState: state.line.taxRecoveryState, productId: state.line.productId });
     if (to < state.ordered) cuts.push({ lineId: state.line.id, units: state.ordered - to, variantId: state.line.variantId, components: state.line.components, restock: true, cutUnits: state.ordered - to, cutMinor: subtractMinor(before, net) });
     stock.push({ variantId: state.line.variantId, quantity: to - state.ordered, components: state.line.components });
     edited.push({ id: state.line.id, line: state.line, quantity: to, editDiscountMinor: to === 0 || state.ordered === 0 ? 0n : (state.line.editDiscountMinor * BigInt(to)) / BigInt(state.ordered) });
@@ -303,7 +323,7 @@ export async function editOrder(db: Db, stripe: StripePort | undefined, orgId: s
   });
 }
 
-async function applyEdit(tx: Tx, orgId: string, input: EditInput, now: Date, plan: Awaited<ReturnType<typeof prepareEdit>>, quote: Awaited<ReturnType<typeof quoteEditChanges>>) {
+export async function applyEdit(tx: Tx, orgId: string, input: EditInput, now: Date, plan: Awaited<ReturnType<typeof prepareEdit>>, quote: Awaited<ReturnType<typeof quoteEditChanges>>) {
   const { order, changes, stock, additions: quotedAdditions, edited, cuts } = plan;
   // The edit's id is its place in the order's money timeline (edit-balance.ts): minted here, under the lock it commits under, not when it was prepared.
   // The database clock, taken as the lock is held (the caller took it just before), as a Base ask is stamped (governance/base.ts): see edit-session.ts commitSession.

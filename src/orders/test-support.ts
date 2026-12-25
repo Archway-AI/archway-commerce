@@ -34,16 +34,17 @@ import { onServerError, requestLogging } from "../ops/http.ts";
 import { setLogSink } from "../ops/log.ts";
 import { settleBackgroundDeliveries } from "../webhooks/outbox.ts";
 import { webhookRoutes } from "../webhooks/stripe.ts";
-import { seedKey } from "../governance/test-support.ts";
+import { seedKey, testKey } from "../governance/test-support.ts";
 
 export { ADMIN_TOKEN };
 export type Json = Record<string, any>;
 
-export async function orderWorld(tag: string, opts: { stockA?: number; /** The one shop this deployment serves payments for (docs/multi-shop.md); another shop is refused. Omitted: no restriction. */ paymentsShop?: (shop: { orgId: string }) => string; /** Lets the shop make webhook subscriptions (src/events/webhooks.ts). */ events?: EventsConfig; /** The deployment's list of countries Stripe may ship to when no zone lists any (CHECKOUT_SHIPPING_COUNTRIES). */ shippingCountries?: string[]; /** The shop's label provider's local base URLs (src/fulfillment/shop-ports.ts). */ rateOptions?: RateOptions; managedShipping?: ManagedShippingOptions } = {}) {
+export async function orderWorld(tag: string, opts: { shared?: Awaited<ReturnType<typeof testDatabase>>; stockA?: number; /** The one shop this deployment serves payments for (docs/multi-shop.md); another shop is refused. Omitted: no restriction. */ paymentsShop?: (shop: { orgId: string }) => string; /** Lets the shop make webhook subscriptions (src/events/webhooks.ts). */ events?: EventsConfig; /** The deployment's list of countries Stripe may ship to when no zone lists any (CHECKOUT_SHIPPING_COUNTRIES). */ shippingCountries?: string[]; /** The shop's label provider's local base URLs (src/fulfillment/shop-ports.ts). */ rateOptions?: RateOptions; managedShipping?: ManagedShippingOptions; /** The DNS lookups and environment of self-serve domains (src/shop/domains-admin.ts). */ domains?: import("../shop/domains-admin.ts").DomainsOptions } = {}) {
   const restoreLog = setLogSink(() => {});
-  const t = await testDatabase(tag);
+  const t = opts.shared ?? await testDatabase(tag);
   const shop = await seedShop(t.db, { stockA: opts.stockA ?? 5, stockB: 1000 });
-  await seedKey(t.db, shop.orgId, ADMIN_TOKEN);
+  const defaultToken = opts.shared ? testKey(`order-world-${shop.orgId}`) : ADMIN_TOKEN;
+  await seedKey(t.db, shop.orgId, defaultToken);
   const stripe = new FakeStripe();
   const stub = new StubFulfillmentProvider();
   /** The carrier adapter for UPS numbers: scripted by the tests (src/fulfillment/events.test.ts). */
@@ -59,7 +60,7 @@ export async function orderWorld(tag: string, opts: { stockA?: number; /** The o
   app.onError(onServerError);
   app.route("/", checkoutRoutes(t.db, checkout));
   app.route("/", webhookRoutes(t.db, checkout, email));
-  app.route("/", adminRoutes(t.db, { runtime, events: opts.events, rateOptions: opts.rateOptions, managedShipping: opts.managedShipping }, email));
+  app.route("/", adminRoutes(t.db, { runtime, checkout, events: opts.events, rateOptions: opts.rateOptions, managedShipping: opts.managedShipping, domains: opts.domains }, email));
   app.route("/", adminGraphqlRoutes(t.db, { runtime })); // Admin GraphQL, so a test can reach an action the way an app does
   app.route("/", customerRoutes(t.db, deps));
   const c = { app, clock, mailbox, deps } as unknown as CustomerTestApp;
@@ -81,7 +82,7 @@ export async function orderWorld(tag: string, opts: { stockA?: number; /** The o
   }
 
   /** An admin API call as the owner (the shared token). */
-  async function admin(method: string, path: string, body?: unknown, token: string | null = ADMIN_TOKEN): Promise<{ status: number; json: Json }> {
+  async function admin(method: string, path: string, body?: unknown, token: string | null = defaultToken): Promise<{ status: number; json: Json }> {
     const res = await app.request(`/admin/v1/orgs/${shop.orgId}${path}`, {
       method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -105,7 +106,7 @@ export async function orderWorld(tag: string, opts: { stockA?: number; /** The o
       await settleBackgroundDeliveries();
       await settleBackgroundEmails();
       await settleWebhookDeliveries();
-      await t.drop();
+      if (!opts.shared) await t.drop();
     } finally {
       restoreLog();
     }

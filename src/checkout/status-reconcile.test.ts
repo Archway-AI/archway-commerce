@@ -10,13 +10,13 @@ import { TenantPool, withOrg } from "../db/org-scope.ts";
 import type { EmailDeps } from "../email/config.ts";
 import { deliverEmails, settleBackgroundEmails } from "../email/deliver.ts";
 import { createSubscription, settleWebhookDeliveries, subscriptionInput } from "../events/webhooks.ts";
-import { checkouts, discountCodes, inventoryLevels, orders, outbox, paymentTransactions } from "../db/schema.ts";
+import { checkouts, inventoryLevels, orders, outbox, paymentTransactions } from "../db/schema.ts";
 import { setLogSink } from "../ops/log.ts";
 import { createShopApp } from "../server.ts";
 import { webhookRoutes } from "../webhooks/stripe.ts";
 import { pollOrderStatus } from "./assets/order-status.js";
 import { checkoutRoutes } from "./routes.ts";
-import { FakeStripe, beginCheckout, deliver, fakeDeps, seedShop, sessionObject, stripeEvent, testApp, testDatabase, waitForBarrier } from "./test-support.ts";
+import { FakeStripe, beginCheckout, deliver, fakeDeps, seedShop, sessionObject, stripeEvent, testApp, testDatabase, usedCount, waitForBarrier } from "./test-support.ts";
 import type { Shop } from "./test-support.ts";
 import { GRACE_MS, MAX_READS, WINDOW_MS } from "./status-reconcile.ts";
 
@@ -90,7 +90,7 @@ describe("/orders/status: the fallback for a late webhook", () => {
     return { status: res.status, body: await res.json() as { state: string; orderNumber?: number } };
   };
   const ordersOf = (c: Started) => t.db.select().from(orders).where(and(eq(orders.orgId, shop.orgId), eq(orders.checkoutId, c.checkout.id)));
-  const save10Uses = async () => (await t.db.select({ used: discountCodes.usedCount }).from(discountCodes).where(and(eq(discountCodes.orgId, shop.orgId), eq(discountCodes.code, "SAVE10"))))[0].used;
+  const save10Uses = () => usedCount(t.db, shop.orgId, "SAVE10");
   /** Everything a second order would add twice: orders, card sales, committed stock, discount uses and outbox topics. */
   const footprint = async (c: Started) => {
     const made = await ordersOf(c);

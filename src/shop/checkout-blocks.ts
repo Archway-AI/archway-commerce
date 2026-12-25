@@ -48,11 +48,11 @@ async function input(db: Queryable, orgId: string, body: Record<string, unknown>
   return parsed;
 }
 
-async function save(tx: Tx, orgId: string, blocks: CheckoutBlock[], expectedVersion: number) {
+export async function saveCheckoutBlocks(tx: Tx, orgId: string, blocks: CheckoutBlock[], expectedVersion?: number) {
   const [shop] = await tx.select({ orgId: shops.orgId }).from(shops).where(eq(shops.orgId, orgId)).for("no key update");
   if (!shop) throw new WriteError(404, "Shop not found");
   const current = await readCheckoutBlocks(tx, orgId);
-  requireVersion(expectedVersion, current.version);
+  if (expectedVersion !== undefined) requireVersion(expectedVersion, current.version);
   if (isDeepStrictEqual(blocks, current.blocks)) return { ...current, unchanged: true };
   const version = current.version + 1;
   await tx.insert(checkoutBlocks).values({ orgId, blocks, version })
@@ -64,7 +64,7 @@ async function save(tx: Tx, orgId: string, blocks: CheckoutBlock[], expectedVers
 export const checkoutBlockExecutors = (write: Write, urls?: ShopUrls): Executors => ({
   "cm.checkout.blocks_set": write(200, async (tx, orgId, params) => {
     const { blocks, expectedVersion } = await input(tx, orgId, object(params.body, "body"), urls);
-    return save(tx, orgId, blocks, expectedVersion);
+    return saveCheckoutBlocks(tx, orgId, blocks, expectedVersion);
   }),
 });
 

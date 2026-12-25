@@ -1,6 +1,6 @@
 // Pure helpers for the Apps screens: how access scopes are grouped and picked, what an app's access state is, and the plain words and dates the
 // screens show. No React and no fetch here, so a test can run all of it.
-import type { AppKind, AppView, ScopeFamily, ScopeSupport, ScopeView } from "./engine-types.ts";
+import type { AppKind, AppOwnedResourcesView, AppSourceView, AppView, ScopeFamily, ScopeSupport, ScopeView } from "./engine-types.ts";
 
 // ---- scopes ---------------------------------------------------------------------------------------------------------------
 
@@ -236,4 +236,26 @@ export function formatRelativeDate(iso: string | null | undefined, now: Date = n
   if (day === dayKey(new Date(now.getTime() - 86_400_000), timeZone)) return "Yesterday";
   const sameYear = day.slice(0, 4) === today.slice(0, 4);
   return new Intl.DateTimeFormat("en-US", { timeZone, month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) }).format(date);
+}
+
+/** Compact source identifier for table badges, e.g. "northwind/vip-app @ 1111111" or "v1.0.0". */
+export function formatAppSourceBadge(source: AppSourceView | null | undefined): string | null {
+  if (!source) return null;
+  const shortSha = source.pinnedSha ? source.pinnedSha.slice(0, 7) : null;
+  if (source.repo) {
+    return shortSha ? `${source.repo} @ ${shortSha}` : source.repo;
+  }
+  if (source.version) return `v${source.version}`;
+  return source.kind === "url" ? "Manifest URL" : "GitHub";
+}
+
+/** Plain-language summary of Commerce extensions installed by an app, e.g. "1 function · 1 checkout block". */
+export function formatOwnedResources(owned: AppOwnedResourcesView | null | undefined): string | null {
+  if (!owned) return null;
+  const parts: string[] = [];
+  if (owned.functions > 0) parts.push(`${owned.functions} ${owned.functions === 1 ? "function" : "functions"}`);
+  if (owned.checkoutBlocks > 0) parts.push(`${owned.checkoutBlocks} ${owned.checkoutBlocks === 1 ? "checkout block" : "checkout blocks"}`);
+  if (owned.pixels > 0) parts.push(`${owned.pixels} ${owned.pixels === 1 ? "pixel" : "pixels"}`);
+  if (owned.metafieldDefinitions > 0) parts.push(`${owned.metafieldDefinitions} ${owned.metafieldDefinitions === 1 ? "metafield" : "metafields"}`);
+  return parts.length > 0 ? parts.join(" · ") : null;
 }

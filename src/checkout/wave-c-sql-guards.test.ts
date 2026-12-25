@@ -352,7 +352,7 @@ describe("WAVE-C-GUARDS: hot order-path SQL budgets and zero Seq Scans on realis
       await ucpOrder(login);
       const names = [
         "pricing_customer_discounts", "checkout_settings_by_shop", "start_checkout", "place_checkout_order", "place_checkout_lines",
-        "flag_checkout_order", "settled_checkout_order", "mark_checkout_siblings", "pending_order_refunds", "record_stripe_sale",
+        "settled_checkout_order", "mark_checkout_siblings", "pending_order_refunds", "record_stripe_sale",
         "queue_order_event", "order_created_lines", "update_order_risk", "resumable_checkout", "agent_latest_cart_order",
         "agent_checkout_by_key", "create_agent_checkout", "agent_details_order_lines", "agent_details_order_discounts",
         "agent_details_fulfillments", "agent_details_refunds", "cart_by_key", "cart_by_key_lock", "cart_save", "mark_order_paid", "lock_order_for_risk",

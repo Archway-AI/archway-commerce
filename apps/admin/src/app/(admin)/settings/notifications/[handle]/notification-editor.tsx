@@ -283,7 +283,6 @@ export function NotificationEditor({
       <Page
         title={saved.title}
         breadcrumb={[{ href: "/settings/notifications/templates", label: "Email templates" }]}
-        titleInContent
         subtitle={saved.description}
         badges={<>
           {saved.customized && <StatusBadge label="Customized" tone="info" />}
@@ -371,6 +370,19 @@ export function NotificationEditor({
       {feedback?.kind === "error" && (
         <div role="alert" className="banner banner-err">
           <p className="text-sm font-medium">{feedback.message}</p>
+        </div>
+      )}
+
+      {/* Warn when a customized template will not pick up future store default updates. */}
+      {saved.customized && (
+        <div role="status" data-testid="customized-drift-warning" className="banner banner-info flex items-start gap-2.5">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-muted" aria-hidden="true" />
+          <div className="text-xs">
+            <p className="font-medium text-fg">Customized template</p>
+            <p className="mt-0.5 text-muted">
+              This template has custom edits and will not automatically receive future default updates. Use Revert to default above to restore the store default.
+            </p>
+          </div>
         </div>
       )}
 

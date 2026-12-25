@@ -9,6 +9,7 @@
 // the contact data on their carts and checkouts, with the note and line attributes typed there; the line attributes of their fulfilled and cancelled orders (db/0754; an order still to be made keeps them, because they are what gets made); and the personal parts of the stored provider payloads (kept: ids, amounts and status, which lookups and the books
 // need). Consent history stays: it holds no
 // personal data and is the proof of what the person agreed to.
+import { eraseWaitlistEmails } from "../inventory/waitlist-notify.ts";
 import { recordFraudErasure } from "../fraud/service.ts";
 import { createHash, randomUUIDv7 } from "node:crypto";
 
@@ -21,6 +22,7 @@ import { pgError } from "../checkout/db-errors.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { lockTimeoutMs } from "../db/client.ts";
 import { creditRows } from "./store-credit.ts";
+import { releaseCustomerStoreCreditHolds } from "./store-credit-tender.ts";
 import { userError, WriteError } from "../admin/input.ts";
 import { lockWaitFailed } from "./holders.ts";
 import { keptAttributes, keptHistory } from "./kept-order-facts.ts";
@@ -153,7 +155,7 @@ const runsOf = (ids: Iterable<string>, size: number) => {
  * the shape of the payload stays. A key that ends in `_email`, `_phone`, `_note` or `_notes` is personal too, so a field added later is covered. */
 const PERSONAL_VALUES = new Set([
   "email", "contact_email", "phone", "phone_number", "note", "notes", "first_name", "last_name", "full_name", "company", "address1", "address2", "city", "zip", "province", "province_code",
-  "country", "country_code", "latitude", "longitude", "message", "custom_message", "reason_notes", "customer_note", "decline_note", "browser_ip", "customer_locale",
+  "country", "country_code", "latitude", "longitude", "message", "custom_message", "reason_notes", "customer_note", "decline_note", "hold_reason", "browser_ip", "customer_locale",
   "discount_description",
 ]);
 /** Keys whose whole value is a person's: an address, a list of them, the buyer's own record, text a buyer typed on a line. */
@@ -638,12 +640,20 @@ async function eraseCustomer(tx: Tx, orgId: string, customerId: string, actor: A
   // records: it can be given to another customer, and a request made while it was another's stays theirs too (the rules above).
   const orderKeys = [...orderIds, ...orderRefs];
   const recordIds = [...orderIds, ...[foRows, fulfillmentRows, returnRows, editRows, sessionRows].flatMap((rows) => rows.map((r) => String(r.id)))];
+  const cartsTheirs = cartsOfThem(orgId, customerId, addresses, subjects, theirOrders.map((o) => o.id), true);
+  // Read matching cart ids without taking cart locks yet (preserving customer -> gov_requests -> carts lock order),
+  // so guest `cm.checkout.create_session` requests whose carts later became this customer's are erased too.
+  const sessionCartIds = await cartsOf(tx, orgId, cartsTheirs, false);
   // One pass over the shop's requests (no index holds these keys).
   const targetRequestIds = (await tx.execute<{ id: string }>(sql`select id from base.cm__gov_requests where org_id = ${orgId} and (
     (action in ('cm.subscription.create', 'cm.subscription.atomic_create') and params #>> '{body,contract,customerId}' = any(${textArray(customerIds)}))
     or params ->> 'idOrNumber' = any(${textArray(orderKeys)}) or params ->> 'id' = any(${textArray(recordIds)}) or params ->> 'returnId' = any(${textArray(recordIds)})
     or (action like 'cm.order.%' and params ->> 'id' = any(${textArray(orderRefs)}))
-    or params ->> 'contractId' = any(${textArray(contractIds)}) or params ->> 'draftId' = any(${textArray(subscriptionDraftIds)}))`)).rows.map((r) => r.id);
+    or params ->> 'contractId' = any(${textArray(contractIds)}) or params ->> 'draftId' = any(${textArray(subscriptionDraftIds)})
+    ${sessionCartIds.length ? sql`or (action = 'cm.checkout.create_session' and (
+      outcome #>> '{detail,body,checkoutSession,id}' = any(${textArray(sessionCartIds)})
+      or execution_result #>> '{body,checkoutSession,id}' = any(${textArray(sessionCartIds)})
+    ))` : sql``})`)).rows.map((r) => r.id);
   // In runs of ids (ERASURE_CHUNK): each row is matched by the same condition as in one statement, and db/0623's trigger reads no other request, so the rows written are the same.
   const matched = new Set(requestIds), targeted = new Set(targetRequestIds);
   const scrubbedIds: string[] = [];
@@ -725,11 +735,35 @@ async function eraseCustomer(tx: Tx, orgId: string, customerId: string, actor: A
       await tx.execute(sql`select set_config('cm.privacy_erasure', '', true)`);
     }
   }
+  if (customerIds.length) {
+    // Customer metafields can hold personal notes or preferences typed by staff or apps.
+    await tx.update(metafields).set({ value: "[redacted]", updatedAt: now, version: sql`${metafields.version} + 1` })
+      .where(and(eq(metafields.orgId, orgId), eq(metafields.ownerType, "CUSTOMER"), anyOf(metafields.ownerId, customerIds), ne(metafields.value, "[redacted]")));
+    for (const cid of customerIds) await releaseCustomerStoreCreditHolds(tx, orgId, cid, now);
+  }
   // Free text staff wrote about the person's orders, and the carrier's scans, which can name the doorstep.
   if (orderIds.length) {
     await tx.update(fulfillmentEvents).set({ message: null, address1: null, city: null, province: null, country: null, zip: null, latitude: null, longitude: null })
       .where(and(eq(fulfillmentEvents.orgId, orgId), anyOf(fulfillmentEvents.orderId, orderIds)));
-    await tx.update(fulfillmentHolds).set({ reasonNotes: null }).where(and(eq(fulfillmentHolds.orgId, orgId), anyOf(fulfillmentHolds.orderId, orderIds)));
+    await tx.update(fulfillmentHolds).set({
+      reasonNotes: null,
+      externalId: null,
+      handle: sql`case when ${fulfillmentHolds.handle} = '' or ${fulfillmentHolds.handle} like 'fraud:%' or ${fulfillmentHolds.handle} like 'landed_cost:%' then ${fulfillmentHolds.handle} else concat('redacted-', ${fulfillmentHolds.id}::text) end`,
+    }).where(and(eq(fulfillmentHolds.orgId, orgId), anyOf(fulfillmentHolds.orderId, orderIds)));
+    if (addresses.length) {
+      const flagged = await tx.select({ id: orders.id, holdReason: orders.holdReason, attentionReason: orders.attentionReason })
+        .from(orders).where(and(eq(orders.orgId, orgId), anyOf(orders.id, orderIds)));
+      const token = addressToken(addresses.map((a) => a.toLowerCase()), "giu");
+      const scrubEmailText = (text: string | null): string | null => (text ? text.replace(token, "[redacted]") : text);
+      for (const row of flagged) {
+        const nextHold = scrubEmailText(row.holdReason);
+        const nextAttention = scrubEmailText(row.attentionReason);
+        if (nextHold !== row.holdReason || nextAttention !== row.attentionReason) {
+          await tx.update(orders).set({ holdReason: nextHold, attentionReason: nextAttention })
+            .where(and(eq(orders.orgId, orgId), eq(orders.id, row.id)));
+        }
+      }
+    }
     await tx.update(fulfillmentOrders).set({ requestMessage: null })
       .where(and(eq(fulfillmentOrders.orgId, orgId), anyOf(fulfillmentOrders.orderId, orderIds), isNotNull(fulfillmentOrders.requestMessage)));
     await tx.update(shippingLabels).set({ labelUrl: null, lastError: null, serviceName: null })
@@ -771,10 +805,14 @@ async function eraseCustomer(tx: Tx, orgId: string, customerId: string, actor: A
   // Another customer's draft that carries an address of theirs, written while they held it: the address goes, the draft (the other customer's) stays.
   await tx.execute(sql`update base.cm__draft_orders set email = null where org_id = ${orgId} and email_holder_id = any(${subjects}) and customer_id is not null and not (customer_id = any(${subjects}))`);
   if (draftIds.length) {
-    // A draft keeps its lines, amounts and status; what names the person goes: its address, its note, and the titles of custom lines (typed by hand, so they can say anything).
+    // A draft keeps its lines, amounts and status; what names the person goes: its address, its note, custom line titles, and per-line attributes on all lines.
     await tx.update(draftOrders).set({
       email: null, shippingAddress: null, billingAddress: null, note: null,
-      lines: sql`(select coalesce(jsonb_agg(case when e ->> 'variantId' is null then jsonb_set(e, '{title}', '"[redacted]"') else e end order by o), '[]'::jsonb) from jsonb_array_elements(lines) with ordinality as t(e, o))`,
+      lines: sql`(select coalesce(jsonb_agg(
+        case when e ? 'attributes'
+          then jsonb_set(case when e ->> 'variantId' is null then jsonb_set(e, '{title}', '"[redacted]"') else e end, '{attributes}', '[]'::jsonb)
+          else case when e ->> 'variantId' is null then jsonb_set(e, '{title}', '"[redacted]"') else e end
+        end order by o), '[]'::jsonb) from jsonb_array_elements(lines) with ordinality as t(e, o))`,
     }).where(and(eq(draftOrders.orgId, orgId), anyOf(draftOrders.id, draftIds), draftsOfThem));
   }
 
@@ -814,12 +852,12 @@ async function eraseCustomer(tx: Tx, orgId: string, customerId: string, actor: A
     await tx.execute(sql`select set_config('cm.privacy_erasure', '', true)`);
   }
   // The cart and checkout copies of their contact data, and the personal parts of the provider payloads that name them (matched by address and by their orders' Stripe ids).
-  const cartsTheirs = cartsOfThem(orgId, customerId, addresses, subjects, theirOrders.map((o) => o.id), true);
   const heldCarts = await cartsOf(tx, orgId, cartsTheirs, true);
   if (heldCarts.length) {
     await tx.update(carts).set({
       buyerEmail: null, buyerPhone: null, deliveryAddress: null, note: null, attributes: [], cartMetafields: [],
-      verifiedCustomerId: null, verifiedSessionId: null, updatedAt: now, version: sql`${carts.version} + 1`,
+      successUrl: null, cancelUrl: null,
+      verifiedCustomerId: null, verifiedSessionId: null, useStoreCredit: false, updatedAt: now, version: sql`${carts.version} + 1`,
     }).where(and(eq(carts.orgId, orgId), anyOf(carts.id, heldCarts), cartsTheirs));
     // Words typed on a line (an engraving), on the cart and on each checkout's copy of its lines. Quantities and amounts stay.
     await tx.update(cartLines).set({ attributes: [] }).where(and(eq(cartLines.orgId, orgId), anyOf(cartLines.cartId, heldCarts)));
@@ -944,7 +982,7 @@ async function eraseCustomer(tx: Tx, orgId: string, customerId: string, actor: A
     and payload ->> 'id' = any(${textArray(ownerlessDrafts.map((d) => d.legacyId.toString()))})`) : new Set<string>();
   const outboxIds = [...new Set([...(await idsOf(sql`select id from base.cm__outbox where org_id = ${orgId} and subject_customer_ids && ${subjects}`)), ...viaAddress, ...viaRecipient, ...viaDraft])];
   const candidates = outboxIds.length
-    ? await tx.select({ id: outbox.id, topic: outbox.topic, payload: outbox.payload, labels: outbox.subjectCustomerIds, owner: outbox.subjectOwnerId, createdAt: outbox.createdAt })
+    ? await tx.select({ id: outbox.id, topic: outbox.topic, payload: outbox.payload, snapshot: outbox.snapshot, labels: outbox.subjectCustomerIds, owner: outbox.subjectOwnerId, createdAt: outbox.createdAt })
       .from(outbox).where(and(eq(outbox.orgId, orgId), anyOf(outbox.id, outboxIds))).for("update")
     : [];
   const wholeSubjects = new Set(customerIds);
@@ -967,9 +1005,13 @@ async function eraseCustomer(tx: Tx, orgId: string, customerId: string, actor: A
   const shared = named.filter((r) => !owned.includes(r));
   for (const row of owned) {
     const payload = STUBBED_TOPICS.test(row.topic) ? { id: (row.payload as Record<string, unknown>).id ?? null, redacted: true } : scrubPayload(row.payload);
-    await tx.update(outbox).set({ payload: payload as never }).where(and(eq(outbox.orgId, orgId), eq(outbox.id, row.id)));
+    const snapshot = row.snapshot === null ? null : (STUBBED_TOPICS.test(row.topic) ? { redacted: true } : scrubPayload(row.snapshot));
+    await tx.update(outbox).set({ payload: payload as never, snapshot: snapshot as never }).where(and(eq(outbox.orgId, orgId), eq(outbox.id, row.id)));
   }
-  for (const row of shared) await tx.update(outbox).set({ payload: scrubShared(row.payload, ownersAt(row.createdAt)) as never }).where(and(eq(outbox.orgId, orgId), eq(outbox.id, row.id)));
+  for (const row of shared) {
+    const snapshot = row.snapshot === null ? null : scrubShared(row.snapshot, ownersAt(row.createdAt));
+    await tx.update(outbox).set({ payload: scrubShared(row.payload, ownersAt(row.createdAt)) as never, snapshot: snapshot as never }).where(and(eq(outbox.orgId, orgId), eq(outbox.id, row.id)));
+  }
   if (owned.length) {
     const ownedIds = uuidArray(owned.map((r) => r.id));
     // A webhook delivery keeps the body it first sent, so that a retry sends the same bytes. A body about this person is dropped: a retry renders the event again, from the payload above.
@@ -1003,6 +1045,9 @@ async function eraseCustomer(tx: Tx, orgId: string, customerId: string, actor: A
   await tx.execute(sql`select set_config('cm.privacy_erasure', '', true)`);
   await tx.update(serverEventDeliveries).set({ eventId: sql`'redacted:' || ${serverEventDeliveries.outboxId}::text`, lastError: null })
     .where(and(eq(serverEventDeliveries.orgId, orgId), tracking.linkedDeliveries));
+
+  // A back-in-stock subscription is an address and a product: it goes under every address they hold (db/0892), a sweep included.
+  await eraseWaitlistEmails(tx, orgId, [normEmail(customer.email), ...addresses, ...(await mergedEmailsOf(tx, orgId, customerId))]);
 
   const fraudErasure = await recordFraudErasure(tx, orgId, customerId, orderIds, now);
   const operatorActions = fraudErasure.length ? { operatorActions: fraudErasure.map((f) => ({ kind: "fraud_provider_erasure" as const, ...f })) } : {};

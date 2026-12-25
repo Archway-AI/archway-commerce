@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { settingsSession } from "../../../components/settings-gate.tsx";
+import { consoleUrl } from "../../../lib/console-login.ts";
 import { engineOrgFetch } from "../../../lib/engine.ts";
 import type { KeyListResponse } from "../../../lib/engine-types.ts";
 import { StaffManager } from "./staff-manager.tsx";
@@ -22,6 +23,7 @@ export default async function UsersPage() {
       currentUserName={principal.name}
       currentUserRole={principal.role}
       storeName={principal.orgName}
+      consoleUrl={principal.via === "console" ? consoleUrl() : undefined}
     />
   );
 }

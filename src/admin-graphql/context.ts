@@ -1,5 +1,6 @@
 // Per-request execution context for the Admin GraphQL API.
 import type { Context as HonoContext } from "hono";
+import type { BulkSigning } from "../bulk-operations/store.ts";
 import type { CustomerDeps } from "../customer/config.ts";
 import type { Db } from "../db/client.ts";
 import type { Credential } from "../governance/auth.ts";
@@ -22,6 +23,8 @@ export type AdminGraphqlCtx = {
   credential: Credential;
   canReadPii: boolean;
   orderStatus?: Pick<CustomerDeps, "secret" | "publicUrl" | "now">;
+  /** Signs bulk operation result links and staged upload links (the digital download deps). */
+  bulkSigning?: BulkSigning;
   runtime: GovRuntime;
   hono: HonoContext;
   /** Memoized per-request lookups so nested resolvers avoid repeated SQL round-trips. */
@@ -30,13 +33,16 @@ export type AdminGraphqlCtx = {
   governanceEvents: GovernanceExtensionEntry[];
 };
 
-export function createAdminGraphqlCtx(db: Db, orgId: string, credential: Credential, runtime: GovRuntime, hono: HonoContext, orderStatus?: AdminGraphqlCtx["orderStatus"]): AdminGraphqlCtx {
+export function createAdminGraphqlCtx(
+  db: Db, orgId: string, credential: Credential, runtime: GovRuntime, hono: HonoContext, orderStatus?: AdminGraphqlCtx["orderStatus"], bulkSigning?: BulkSigning,
+): AdminGraphqlCtx {
   return {
     db,
     orgId,
     credential,
     canReadPii: mayReadPersonalData(credential),
     orderStatus,
+    bulkSigning,
     runtime,
     hono,
     memo: new Map(),

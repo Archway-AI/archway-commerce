@@ -52,6 +52,9 @@ export const CUSTOMER_NOTIFICATION_GROUPS: readonly { title: string; rows: reado
     { name: "Gift card receipt", when: "Sent to the buyer of a gift card for someone else", handle: "gift_card_receipt", topic: null },
     { name: "Store credit issued", when: "Sent to the customer when store credit is added to their account", handle: "store_credit_issued", topic: "store_credit/credit" },
   ] },
+  { title: "Back in stock", rows: [
+    { name: "Back in stock", when: "Sent to a shopper on a product's waitlist when the product is available again", handle: "back_in_stock", topic: "back_in_stock/notify" },
+  ] },
   { title: "Customer accounts", rows: [
     { name: "Customer account invite", when: "Sent to the customer when you invite them to create an account", handle: "customer_account_invite", topic: "customer_invites/create" },
     { name: "Customer account welcome", when: "Sent to the customer when their account is activated", handle: "customer_account_welcome", topic: "customers/enable" },

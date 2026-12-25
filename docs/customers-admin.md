@@ -75,16 +75,16 @@ The rows stay when a customer is erased. A row holds a kind, an amount, a curren
 
 Not built, for a later lane: an agent key has no running limit on store credit it may add (each amount over 49.99 waits for a person, but many small ones do not). A cap per key and day would close it.
 
-### Follow-up: redeeming store credit at checkout (not built)
+### Redeeming store credit at checkout
 
-Checkout was not changed. Redeeming needs:
+Checkout supports redeeming spendable store credit (`db/0873`, `src/customer/store-credit-tender.ts`, `src/checkout/store-credit.ts`):
 
-1. A tender step in `src/checkout/` like the gift card tender (`src/giftcards/tender.ts`): hold the amount when the checkout starts, commit it when the paid order is created, release it when the checkout expires or fails. In a ledger this is a pending debit row, a commit row and a release (credit-back) row tied to the checkout id, not a balance update.
-2. Only for a customer with a verified sign-in session on the cart. A guest email must never reach a customer's credit.
-3. A rule for expiry between hold and commit (a hold keeps the credit it took), and a refund rule: whether a refund of an order paid with credit goes back to the ledger as a new credit and whether it expires again.
-4. Stripe must be asked for only the part of the total that credit does not cover; a total fully covered by credit needs an order path that makes no Stripe payment.
-5. A customer redaction decision: whether credit rows survive a redaction (today they do, because they hold no personal data) and what happens to the balance.
-6. An order payment record for the credit tender, and a line on the order timeline.
+1. **Hold, commit, release lifecycle:** When checkout starts with `use_store_credit` enabled, `holdStoreCreditTender` locks the customer row, reserves non-expired lots in `cm__store_credit_holds` (with frozen lot allocations), and prevents concurrent checkouts or admin debits from double-spending held credit. When the order settles, `finishStoreCreditTender` writes debit entries into `cm__store_credit_entries` (`request_id = checkout:<checkoutId>`) and records a succeeded `store_credit` row in `cm__payment_transactions`. Expiry, failure, or supersession releases the hold.
+2. **Verified signed-in customer session only:** Store credit is only offered and redeemed when the cart carries an active, non-revoked, non-expired `verified_session_id` for a non-redacted `verified_customer_id`. Guest emails never access store credit.
+3. **Expiry and refunds:** Frozen lot allocations preserve credit that was valid when checkout started even if a lot expires before settlement. Refunding an order paid with store credit credits the customer's store credit ledger back (`expires_at = null`) unless the customer has been erased.
+4. **Stripe reduction and zero-balance path:** Partial store credit reduces the Stripe Checkout amount via the tender coupon (respecting Stripe's minimum charge). When store credit (alone or with gift cards) covers 100% of the order total, checkout places the order directly through `placeFreeOrder` without creating a Stripe session.
+5. **Customer redaction:** Existing `cm__store_credit_entries` ledger rows remain for accounting (no personal data); pending holds in `cm__store_credit_holds` are released when the customer is erased.
+6. **Order payment record and timeline:** Committed store credit writes a `store_credit` transaction in `cm__payment_transactions`, populates `orders.store_credit_minor`, and appears on the order detail payment summary, timeline, and thank-you page.
 
 ## Customer segments
 
@@ -110,6 +110,39 @@ Groups use `all` or `any`, with up to four group levels and 20 predicates in tot
 Order counts and spend exclude cancelled orders. Spend sums order totals in shop currency. Missing conversions make spend unknown, so neither threshold matches. Use integer strings for minor amounts beyond the safe JSON integer range. Email consent records distinguish subscribed, explicitly unsubscribed and no decision. The accepted email state `pending` has no matching records in the current consent model.
 
 Erased customers are excluded. Agent keys without `customer_pii` receive hidden definitions and blank personal fields. Name, email and country predicates cannot match for these keys.
+
+## The hosted account portal (`/account`)
+
+Shoppers get server-rendered account pages, so a headless storefront does not have to build them. The code is in
+`src/customer/account-portal.ts` and `account-portal-pages.ts`. The routes are mounted by `customerRoutes`.
+
+| Page | Routes |
+|---|---|
+| Sign in with an emailed six-digit code | `GET /account/login`, `POST /account/login/email`, `POST /account/login/code`, `POST /account/logout` |
+| Overview and order history | `GET /account` (`?after=` shows older orders) |
+| Order detail, receipt, return link, buy again | `GET /account/orders/:number`, `POST /account/orders/:number/reorder` |
+| Address book | `GET/POST /account/addresses`, `POST /account/addresses/:id/update\|delete\|default` |
+| Profile (name, phone, email marketing) | `GET/POST /account/profile` |
+| Store credit ledger | `GET /account/store-credit` |
+| Subscriptions | `GET /account/subscriptions`, `POST /account/subscriptions/:id/pause\|resume\|skip` |
+
+- **Settings.** The portal needs `ARCHWAY_CUSTOMER_SECRET`. Without it, every page answers 503. Sign-in emails use the shop's email settings.
+  The "Back to the shop" links use the storefront URL.
+- **Shop.** The shop is the verified host's shop, else `?orgId=`, else the shop named in the session cookie. Each is only a hint. The portal
+  binds the shop with `bindOrg` before it reads anything, so tenant RLS applies. If the shop's `customerAccounts` setting is `DISABLED`,
+  every page answers 404.
+- **Session.** A session is a row in `cm__customer_tokens` with client `archway-account-portal`. The browser holds a sealed cookie
+  `archway_account` that names the row. The cookie is HttpOnly, SameSite=Lax, path `/account`, and Secure on https. It lasts 12 hours.
+  Every request checks the row. A sign-out, a revoked session, an erased customer or a cookie from another shop ends the session at once.
+- **Limits and forms.** Sign-in uses the sign-in server's code store and its limits: 20 sends and 20 wrong codes per caller in 10 minutes,
+  plus the per-address code limits. A POST from another site answers 403 before anything is read.
+- **Page safety.** Pages have no script. Every value is HTML-escaped. Responses send the checkout's strict CSP, `Cache-Control: no-store`
+  and `Referrer-Policy: no-referrer`.
+- **Writes.** Address and profile changes use the same code as the Customer Account API, so they send the same outbox events. A marketing
+  change goes through `recordEmailConsent`. Subscription changes are the Customer Account API's governed mutations. Another customer's
+  order, address or subscription answers 404.
+- **Buy again.** It makes a new cart with the order's variants that still exist on active products, then redirects to the checkout. A sold-out
+  or removed item is left out and named. If nothing is left, the order page answers 409 and no cart is made.
 
 ## Not built
 

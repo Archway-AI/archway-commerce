@@ -20,6 +20,7 @@ import { clientOf } from "../customer/http.ts";
 import type { Db } from "../db/client.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
+import { agentAllowance } from "../checkout/agent-allowance.ts";
 import { resolveByStorefrontToken } from "../shop/resolve.ts";
 import { probeGuard } from "../ucp/cart.ts";
 import type { ProbeLimits } from "../ucp/cart.ts";
@@ -91,6 +92,8 @@ export function acpRoutes(db: Db, checkout: CheckoutDeps, limits: AcpLimits = AC
     const orgId = await resolveByStorefrontToken(db, bearerTokenOf(c));
     if (!orgId) return reply(c, acpError(401, "invalid_request", "unauthorized", "Valid Bearer storefront token is required."));
     bindOrg(orgId);
+    // Settings > Agentic commerce > Agent checkout: off, an agent gets a 403 on every checkout route (the discovery document stays public).
+    if (!(await agentAllowance(db, orgId)).acpEnabled) return c.json({ error: "agent_checkout_disabled" }, 403);
     const client = clientOf(c);
     const wait = Math.max(client ? await perClient.retryAfterSeconds(client) : 0, await perShop.retryAfterSeconds(orgId));
     if (wait) return reply(c, acpError(429, "invalid_request", "rate_limited", "Too many requests."), { "Retry-After": String(wait) });

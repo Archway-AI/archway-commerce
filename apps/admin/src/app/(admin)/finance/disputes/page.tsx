@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { ShieldAlert } from "lucide-react";
 import { FinanceError, NoFinanceAccess, orderLink } from "../../../../components/finance.tsx";
 import { IndexTable, type IndexRow } from "../../../../components/index-table.tsx";
 import { Page } from "../../../../components/page.tsx";
@@ -28,8 +27,8 @@ export default async function DisputesPage({ searchParams }: { searchParams: Pro
     getShopTimezone(session),
   ]);
 
-  if (read.kind === "forbidden") return <Page title={TITLE} icon={ShieldAlert}><NoFinanceAccess /></Page>;
-  if (read.kind !== "ok") return <Page title={TITLE} icon={ShieldAlert}><FinanceError what="chargebacks and inquiries" /></Page>;
+  if (read.kind === "forbidden") return <Page title={TITLE}><NoFinanceAccess /></Page>;
+  if (read.kind !== "ok") return <Page title={TITLE}><FinanceError what="chargebacks and inquiries" /></Page>;
 
   const now = new Date();
   const rows: IndexRow[] = read.data.disputes.map((d) => {
@@ -57,7 +56,7 @@ export default async function DisputesPage({ searchParams }: { searchParams: Pro
   const { prevHref, nextHref } = pageHrefs("/finance/disputes", params, read.data.nextCursor);
 
   return (
-    <Page title={TITLE} icon={ShieldAlert}>
+    <Page title={TITLE}>
       <IndexTable
         resource="disputes"
         staffId={session.principal.id}

@@ -1,14 +1,13 @@
 import type { Metadata } from "next";
-import { Inbox } from "lucide-react";
 import { Page } from "../../../components/page.tsx";
+import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { FulfillmentBadge, PaymentBadge, PlainBadge } from "../../../components/badges.tsx";
 import { MetricsStrip } from "../../../components/metrics-strip.tsx";
 import { engineOrgFetch } from "../../../lib/engine.ts";
 import type { OrderListResponse, OrderPeriodSummaryResponse } from "../../../lib/engine-types.ts";
-import { exportHref } from "../../../lib/export.ts";
-import { formatMoney } from "../../../lib/format.ts";
-import { HOME_RANGES, resolveRange } from "../../../lib/home-range.ts";
+import { formatInt, formatMoney } from "../../../lib/format.ts";
+import { HOME_RANGES, buildTrailingDailySpark, dayInZone, resolveRange } from "../../../lib/home-range.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
 import { RowLink, flat } from "../../../lib/list-page.tsx";
 import { requireServerSession } from "../../../lib/principal.ts";
@@ -19,7 +18,7 @@ import { savedViewsFor } from "../../../lib/views.ts";
 export const metadata: Metadata = { title: "Orders" };
 export const dynamic = "force-dynamic";
 
-const FINANCIAL = ["pending", "authorized", "paid", "partially_refunded", "refunded", "voided"] as const;
+const FINANCIAL = ["pending", "authorized", "partially_paid", "paid", "partially_refunded", "refunded", "voided"] as const;
 const FULFILLMENT = ["unfulfilled", "partial", "fulfilled"] as const;
 const STATUS = [["open", "Open"], ["closed", "Archived"], ["cancelled", "Canceled"]] as const;
 const label = (s: string) => s.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
@@ -29,65 +28,86 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
   const session = await requireServerSession();
   const params = flat(await searchParams);
   const now = new Date();
-  const range = resolveRange(params.range ?? "30d", now);
-
   const query = new URLSearchParams({ limit: "20" });
   for (const k of ["financial_status", "fulfillment_status", "status", "tag", "q", "created_at_min", "created_at_max", "cursor", "sort"] as const) {
     if (params[k]) query.set(k, params[k]);
   }
-  const summaryQuery = new URLSearchParams({ created_at_min: range.from.toISOString() });
 
-  const [res, summaryRes, views, timeZone] = await Promise.all([
+  // Resolve shop timezone in parallel with the orders list and views so Orders summary uses the same
+  // inclusive calendar-day window as Analytics (/reports/overview).
+  const tzPromise = getShopTimezone(session);
+  const summaryPromise = tzPromise.then((timeZone) => {
+    const range = resolveRange(params.range ?? "30d", now, timeZone);
+    const summaryQuery = new URLSearchParams({ created_at_min: range.from.toISOString() });
+    return engineOrgFetch<OrderPeriodSummaryResponse>(session, `/orders/summary?${summaryQuery.toString()}`)
+      .then((summaryRes) => ({ timeZone, range, summaryRes }));
+  });
+
+  const [res, { timeZone, range, summaryRes }, views] = await Promise.all([
     engineOrgFetch<OrderListResponse>(session, `/orders?${query.toString()}`),
-    engineOrgFetch<OrderPeriodSummaryResponse>(session, `/orders/summary?${summaryQuery.toString()}`),
+    summaryPromise,
     savedViewsFor(session, "orders"),
-    getShopTimezone(session),
   ]);
 
   const orders = res.ok ? res.data.orders : [];
 
   const rows: IndexRow[] = orders.map((o) => ({
     id: o.id,
+    linkValue: String(o.number),
     label: `order #${o.number}`,
     sort: { order: o.number, date: o.created, customer: o.customerName ?? o.email, total: Number(o.totals.totalMinor) },
     cells: {
       order: (
-        <span className="whitespace-nowrap">
+        <span className="inline-flex items-center gap-2 whitespace-nowrap">
           <RowLink href={`/orders/${o.number}`}>#{o.number}</RowLink>
-          {o.hold && !o.hold.resolution && <span className="ml-2"><PlainBadge label="Held" tone="warning" /></span>}
+          {o.hold && !o.hold.resolution && <PlainBadge label="Held" tone="warning" />}
         </span>
       ),
       date: <span className="whitespace-nowrap">{relativeDate(o.created, now, timeZone)}</span>,
-      customer: <span className="block max-w-[220px] truncate" title={o.customerName ?? (o.email || "No customer")}>{o.customerName ?? (o.email || "No customer")}</span>,
+      customer: (
+        <span className="block max-w-[200px] truncate whitespace-nowrap" title={o.customerName ?? (o.email || "No customer")}>
+          {o.customerName ?? (o.email || "No customer")}
+        </span>
+      ),
       fulfillBy: "",
-      channel: o.channel ?? "",
-      total: formatMoney(o.totals.totalMinor, o.currency),
+      channel: o.channel ? (
+        <span className="block max-w-[160px] truncate whitespace-nowrap" title={o.channel}>
+          {o.channel}
+        </span>
+      ) : "",
+      total: <span className="whitespace-nowrap tabular-nums">{formatMoney(o.totals.totalMinor, o.currency)}</span>,
       payment: <PaymentBadge status={o.financialStatus} />,
       fulfillment: <FulfillmentBadge status={o.fulfillmentStatus} />,
-      items: <span className="whitespace-nowrap">{o.itemCount ?? o.lineCount} {(o.itemCount ?? o.lineCount) === 1 ? "item" : "items"}</span>,
+      items: (
+        <span className="whitespace-nowrap tabular-nums">
+          {formatInt(o.itemCount ?? o.lineCount)} {(o.itemCount ?? o.lineCount) === 1 ? "item" : "items"}
+        </span>
+      ),
       deliveryStatus: "",
-      delivery: o.shippingMethodTitle ?? "",
-      tags: o.tags && o.tags.length > 0 ? o.tags.join(", ") : "",
+      delivery: o.shippingMethodTitle ? (
+        <span className="block max-w-[180px] truncate whitespace-nowrap" title={o.shippingMethodTitle}>
+          {o.shippingMethodTitle}
+        </span>
+      ) : "",
+      tags: o.tags && o.tags.length > 0 ? (
+        <span className="block max-w-[180px] truncate whitespace-nowrap" title={o.tags.join(", ")}>
+          {o.tags.join(", ")}
+        </span>
+      ) : "",
     },
   }));
 
   // Server-aggregated metrics over the full selected period (no 100-row cap).
   const summary = summaryRes.ok ? summaryRes.data : null;
   const days = Math.max(1, Math.min(14, range.key === "today" ? 1 : HOME_RANGES[range.key].days));
-  const perDay = (pick: (d: OrderPeriodSummaryResponse["daily"][number]) => number) => {
-    const buckets = new Array<number>(Math.min(days, 14)).fill(0);
-    for (const d of summary?.daily ?? []) {
-      const ago = Math.max(0, Math.floor((now.getTime() - new Date(`${d.day}T12:00:00Z`).getTime()) / 86_400_000));
-      const i = buckets.length - 1 - Math.min(ago, buckets.length - 1);
-      buckets[i] = (buckets[i] ?? 0) + pick(d);
-    }
-    return buckets;
-  };
+  const todayYmd = dayInZone(timeZone, now);
+  const perDay = (pick: (d: OrderPeriodSummaryResponse["daily"][number]) => number) =>
+    buildTrailingDailySpark(summary?.daily ?? [], days, todayYmd, pick);
   const metrics = [
-    { label: "Orders", value: summary ? String(summary.ordersCount) : "No data", empty: !summary, spark: perDay((d) => d.orders) },
-    { label: "Items ordered", value: summary ? String(summary.itemsOrdered) : "No data", empty: !summary, spark: perDay((d) => d.items) },
-    { label: "Returns", value: summary ? String(summary.returnsCount) : "No data", empty: !summary },
-    { label: "Orders fulfilled", value: summary ? String(summary.fulfilledCount) : "No data", empty: !summary, spark: perDay((d) => d.fulfilled) },
+    { label: "Orders", value: summary ? formatInt(summary.ordersCount) : "No data", empty: !summary, spark: perDay((d) => d.orders) },
+    { label: "Items ordered", value: summary ? formatInt(summary.itemsOrdered) : "No data", empty: !summary, spark: perDay((d) => d.items) },
+    { label: "Returns", value: summary ? formatInt(summary.returnsCount) : "No data", empty: !summary },
+    { label: "Orders fulfilled", value: summary ? formatInt(summary.fulfilledCount) : "No data", empty: !summary, spark: perDay((d) => d.fulfilled) },
     { label: "Orders delivered", value: "No data", empty: true },
     { label: "Order to fulfillment time", value: "No data", empty: true },
   ];
@@ -97,8 +117,15 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
   return (
     <Page
       title="Orders"
-      icon={Inbox}
-      secondary={[{ label: "Export", action: "orders.export", href: exportHref("orders", params) }]}
+      secondary={[
+        <ExportDialogButton
+          key="export"
+          resource="orders"
+          entityPlural="orders"
+          params={params}
+          action="orders.export"
+        />,
+      ]}
       primary={{ label: "Create order", action: "cm.draft_order.create", href: "/drafts/new" }}
     >
       <MetricsStrip range={range.key} ranges={RANGES} basePath="/orders" params={params} metrics={metrics} />
@@ -138,6 +165,24 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
         ]}
         params={params}
         views={views}
+        availableTags={[...new Set(orders.flatMap((o) => o.tags ?? []))]}
+        selectAllConfig={{
+          listPath: "/orders",
+          responseKey: "orders",
+          linkField: "number",
+          query: {
+            financial_status: params.financial_status ?? "",
+            fulfillment_status: params.fulfillment_status ?? "",
+            status: params.status ?? "",
+            tag: params.tag ?? "",
+            q: params.q ?? "",
+            created_at_min: params.created_at_min ?? "",
+            created_at_max: params.created_at_max ?? "",
+          },
+        }}
+        selectionLinks={[
+          { label: "Print packing slips", action: "orders.packing_slips", href: "/orders/packing-slips", param: "orders", useLinkValue: true },
+        ]}
         bulkActions={[
           {
             label: "Mark as fulfilled",
@@ -147,20 +192,20 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
             body: {},
           },
           {
+            label: "Capture payments",
+            action: "cm.orders.capture",
+            method: "POST",
+            path: "/orders/{id}/capture",
+            body: {},
+            confirm: "Capture authorized payment for {n} order(s)?",
+          },
+          {
             label: "Archive orders",
             action: "cm.order.bulk_status",
             kind: "batch",
             method: "POST",
             path: "/orders/bulk-status",
             body: { action: "close" },
-          },
-          {
-            label: "Unarchive orders",
-            action: "cm.order.bulk_status",
-            kind: "batch",
-            method: "POST",
-            path: "/orders/bulk-status",
-            body: { action: "open" },
           },
           {
             label: "Add tags",
@@ -172,6 +217,24 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
             path: "/tags/bulk",
           },
           {
+            label: "Release hold",
+            action: "cm.order.release_hold",
+            method: "POST",
+            path: "/orders/{id}/hold",
+            body: { resolution: "released", by: session.principal.name, note: "Released from Orders bulk action" },
+            confirm: "Release hold on {n} order(s)?",
+            overflow: true,
+          },
+          {
+            label: "Unarchive orders",
+            action: "cm.order.bulk_status",
+            kind: "batch",
+            method: "POST",
+            path: "/orders/bulk-status",
+            body: { action: "open" },
+            overflow: true,
+          },
+          {
             label: "Remove tags",
             action: "cm.tags.bulk_update",
             kind: "tags",
@@ -179,6 +242,7 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
             tagResource: "order",
             method: "POST",
             path: "/tags/bulk",
+            overflow: true,
           },
           {
             label: "Cancel orders",
@@ -188,6 +252,7 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
             body: { reason: "other", restock: true, by: session.principal.name, cancelSubscription: false },
             tone: "danger",
             confirm: "Cancel {n} order(s) and restock their items?",
+            overflow: true,
           },
         ]}
         prevHref={prevHref}

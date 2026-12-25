@@ -23,13 +23,13 @@ function uniqueId(value: unknown, field: string, seen: Set<string>) {
   return id;
 }
 
-function checkLength(value: string | null | undefined, field: string) {
-  if (value && value.length > 255) throw new UserError(400, `${field} must be at most 255 characters`, { field });
+function checkLength(value: string | null | undefined, field: string, max = 255) {
+  if (value && value.length > max) throw new UserError(400, `${field} must be at most ${max} characters`, { field });
 }
 
 function variantEdit(raw: unknown, prefix: string, seen: Set<string>) {
   const { variantId, expectedVersion, weight, weightUnit, compareAtPriceMinor, ...fields } = object(raw, prefix);
-  assertKnownKeys(fields, ["sku", "priceMinor", "taxable", "inventoryPolicy", "hsCode"], prefix);
+  assertKnownKeys(fields, ["sku", "barcode", "priceMinor", "costMinor", "taxable", "inventoryTracked", "requiresShipping", "inventoryPolicy", "hsCode"], prefix);
   const id = uniqueId(variantId, `${prefix}.variantId`, seen);
   const unit = weightUnit === undefined ? "g" : readers.oneOf("g", "kg", "lb", "oz")(weightUnit, `${prefix}.weightUnit`);
   if ((weight === undefined && weightUnit !== undefined) ||
@@ -39,6 +39,7 @@ function variantEdit(raw: unknown, prefix: string, seen: Set<string>) {
   const weightGrams = weight == null ? weight : weightToGrams(weight, units[unit]);
   const patch = variantInput({ ...fields, compareAtMinor: compareAtPriceMinor, weightGrams }, { prefix });
   checkLength(patch.sku, `${prefix}.sku`);
+  checkLength(patch.barcode, `${prefix}.barcode`);
   if (Object.values(patch).every((v) => v === undefined)) throw new UserError(400, "Provide a variant edit", { field: prefix });
   return { id, expected: readers.optional(readers.int32)(expectedVersion, `${prefix}.expectedVersion`), patch };
 }
@@ -56,11 +57,21 @@ export function bulkEditInput(raw: unknown) {
     const { productId, expectedProductVersion, variants = [], ...fields } = object(row, prefix);
     const id = uniqueId(productId, `${prefix}.productId`, productIds);
     const expected = readers.optional(readers.int32)(expectedProductVersion, `${prefix}.expectedProductVersion`);
-    assertKnownKeys(fields, ["title", "status", "vendor", "productType", "tags"], prefix);
-    if (fields.status !== undefined) readers.oneOf("active", "draft", "archived")(fields.status, `${prefix}.status`);
-    const patch = productInput(fields, { prefix });
+    assertKnownKeys(fields, ["title", "status", "vendor", "productType", "tags", "categoryId", "seoTitle", "seoDescription", "discountable", "taxCode"], prefix);
+    if (fields.status !== undefined) readers.oneOf("active", "draft", "archived", "unlisted")(fields.status, `${prefix}.status`);
+    const { seoTitle, seoDescription, ...restFields } = fields;
+    const seo = seoTitle !== undefined || seoDescription !== undefined
+      ? {
+          ...(seoTitle !== undefined ? { title: seoTitle } : {}),
+          ...(seoDescription !== undefined ? { description: seoDescription } : {}),
+        }
+      : undefined;
+    const patch = productInput({ ...restFields, ...(seo ? { seo } : {}) }, { prefix });
     checkLength(patch.vendor, `${prefix}.vendor`);
     checkLength(patch.productType, `${prefix}.productType`);
+    checkLength(patch.categoryId, `${prefix}.categoryId`);
+    checkLength(patch.seoTitle, `${prefix}.seoTitle`);
+    checkLength(patch.seoDescription, `${prefix}.seoDescription`, 500);
     if (patch.tags) patch.tags = tagList(patch.tags, `${prefix}.tags`);
     if (!Array.isArray(variants) || variantIds.size + variants.length > MAX_VARIANTS) {
       throw new UserError(400, `Supply an array with at most ${MAX_VARIANTS} variants across all rows`, { field: `${prefix}.variants` });
@@ -126,8 +137,8 @@ export async function runBulkEdit(tx: Tx, orgId: string, params: Params) {
     const edited = [];
     for (const { id, patch } of row.edits) {
       const version = current.variantVersions[id] + 1;
-      const { sku, priceMinor, compareAtMinor, taxable, inventoryPolicy, weightGrams, hsCode } = patch;
-      await tx.update(variants).set({ sku, priceMinor, compareAtMinor, taxable, inventoryPolicy, weightGrams, hsCode, version })
+      const { sku, barcode, priceMinor, compareAtMinor, costMinor, taxable, inventoryTracked, requiresShipping, inventoryPolicy, weightGrams, hsCode } = patch;
+      await tx.update(variants).set({ sku, barcode, priceMinor, compareAtMinor, costMinor, taxable, inventoryTracked, requiresShipping, inventoryPolicy, weightGrams, hsCode, version })
         .where(and(eq(variants.orgId, orgId), eq(variants.productId, row.id), eq(variants.id, id)));
       if (inventoryPolicy !== undefined) await setLevelPolicy(tx, orgId, id, inventoryPolicy);
       edited.push({ variantId: id, version });

@@ -1,0 +1,742 @@
+// Transactional inspect, SHA-pinned install, and capability-diff upgrade for `archway.app.v1`
+// GitHub-repo & HTTPS source apps in Archway Commerce.
+import { randomUUIDv7 } from "node:crypto";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { allocateLegacyIds } from "../admin/catalog.ts";
+import { UserError, WriteError } from "../admin/input.ts";
+import type { CheckoutBlock } from "../checkout/blocks.ts";
+import type { Db, Tx } from "../db/client.ts";
+import { withOrg } from "../db/org-scope.ts";
+import {
+  apps,
+  customPixels,
+  metafieldDefinitions,
+  outbox,
+  shopFunctions,
+  shops,
+  webhookSubscriptions,
+} from "../db/schema.ts";
+import { createSubscription, deleteSubscription, type EventsConfig } from "../events/webhooks.ts";
+import { gid } from "../format.ts";
+import { functionEvent, setFunctionEnabled } from "../functions/store.ts";
+import { PIXEL_LIMIT } from "../pixels/custom.ts";
+import { readCheckoutBlocks, saveCheckoutBlocks } from "../shop/checkout-blocks.ts";
+import { cancelShopRedact, syncCompliance, type ComplianceUrls } from "./compliance.ts";
+import {
+  diffUpgrade,
+  planCommerceInstall,
+  upgradeDiffHash,
+  type ArchwayAppManifest,
+  type UpgradeDiff,
+} from "./manifest.ts";
+import { expand, satisfies, topicAlso, topicNeeds } from "./scopes.ts";
+import { newClientId } from "./secrets.ts";
+import { resolveAppSource, SourceFetchError, type ResolveAppSourceOptions, type ResolvedAppSource } from "./source-resolver.ts";
+import { appGid, appView, findApp, installApp, liveInstallation, lockApp, MAX_APPS, type AppRow, type Installer } from "./store.ts";
+
+const queue = (tx: Tx, orgId: string, topic: string, payload: unknown) =>
+  tx.insert(outbox).values({ orgId, id: randomUUIDv7(), topic, payload });
+
+function complianceUrlsFromManifest(manifest: ArchwayAppManifest): ComplianceUrls {
+  const c = manifest.extends.commerce?.oauth?.complianceUrls;
+  const out: ComplianceUrls = {};
+  if (c?.customersDataRequest) out["customers/data_request"] = c.customersDataRequest;
+  if (c?.customersRedact) out["customers/redact"] = c.customersRedact;
+  if (c?.shopRedact) out["shop/redact"] = c.shopRedact;
+  return out;
+}
+
+/** Canonical `$app:` metafield namespace for a source app: `app--<legacyId>--<slug>` (<= 64 chars, pure `[A-Za-z0-9_-]`). */
+export function appMetafieldNamespace(legacyId: bigint, slug: string): string {
+  const prefix = `app--${legacyId.toString()}--`;
+  const suffix = slug.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, Math.max(1, 64 - prefix.length));
+  return `${prefix}${suffix}`;
+}
+
+function tagBlockWithAppId(block: CheckoutBlock, appId: string): CheckoutBlock {
+  if ("source" in block) return { ...block, appId };
+  return { ...block, appId };
+}
+
+async function reconcileAppWebhooks(
+  tx: Tx,
+  orgId: string,
+  installationId: string,
+  grantedScopes: string[],
+  manifest: ArchwayAppManifest,
+  config: EventsConfig,
+): Promise<void> {
+  const commerce = manifest.extends.commerce;
+  const desired = new Map<string, string>();
+  const appUrl = commerce?.oauth?.appUrl;
+  if (appUrl && commerce?.webhooks?.length) {
+    const origin = new URL(appUrl).origin;
+    for (const wh of commerce.webhooks) {
+      desired.set(wh.topic, new URL(wh.path, origin).href);
+    }
+  }
+
+  const existing = await tx
+    .select({
+      id: webhookSubscriptions.id,
+      legacyId: webhookSubscriptions.legacyId,
+      topic: webhookSubscriptions.topic,
+      callbackUrl: webhookSubscriptions.callbackUrl,
+    })
+    .from(webhookSubscriptions)
+    .where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.installationId, installationId)));
+
+  const complianceTopics = new Set(["customers/data_request", "customers/redact", "shop/redact"]);
+  const existingNonCompliance = existing.filter((s) => !complianceTopics.has(s.topic));
+  const effective = expand(grantedScopes);
+
+  // Delete webhooks removed or whose callback URL changed.
+  const keptTopics = new Set<string>();
+  for (const sub of existingNonCompliance) {
+    const wantedUrl = desired.get(sub.topic);
+    if (wantedUrl && wantedUrl === sub.callbackUrl) {
+      keptTopics.add(sub.topic);
+    } else {
+      await deleteSubscription(tx, orgId, sub.id);
+    }
+  }
+
+  // Create missing declared webhooks.
+  for (const [topic, callbackUrl] of desired) {
+    if (keptTopics.has(topic)) continue;
+    const need = topicNeeds(topic);
+    const also = topicAlso(topic).filter((h) => !effective.has(h));
+    if (need === null || !satisfies(effective, need) || also.length > 0) {
+      throw new UserError(
+        422,
+        `Manifest webhook "${topic}" requires scope ${[...(need ?? []), ...also].join(", ")} in extends.commerce.oauth.scopes`,
+        { field: "webhooks", code: "SCOPE_REQUIRED" },
+      );
+    }
+    await createSubscription(
+      tx,
+      orgId,
+      config,
+      {
+        topic,
+        callbackUrl,
+        includeFields: [],
+        metafieldNamespaces: [],
+        filter: null,
+        name: null,
+        preserveOnFailure: false,
+        payloadFormat: "shopify",
+      },
+      effective.has("read_customers"),
+      installationId,
+    );
+  }
+}
+
+async function reconcileAppFunctions(
+  tx: Tx,
+  orgId: string,
+  appId: string,
+  resolved: ResolvedAppSource,
+  opts: { enableFunctions?: boolean },
+): Promise<void> {
+  const desired = resolved.artifacts.functions;
+  const desiredHandles = new Set(desired.map((f) => f.handle));
+
+  const existingOwned = await tx
+    .select({
+      id: shopFunctions.id,
+      handle: shopFunctions.handle,
+      enabled: shopFunctions.enabled,
+      version: shopFunctions.version,
+      title: shopFunctions.title,
+      apiType: shopFunctions.apiType,
+      apiVersion: shopFunctions.apiVersion,
+      target: shopFunctions.target,
+      wasmSha256: shopFunctions.wasmSha256,
+      wasmSizeBytes: shopFunctions.wasmSizeBytes,
+      discountClasses: shopFunctions.discountClasses,
+    })
+    .from(shopFunctions)
+    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId)));
+
+  const ownedByHandle = new Map(existingOwned.map((r) => [r.handle, r]));
+  const now = new Date();
+
+  // Remove app-owned functions dropped from the manifest.
+  for (const old of existingOwned) {
+    if (!desiredHandles.has(old.handle)) {
+      await tx.delete(shopFunctions).where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.id, old.id)));
+      await queue(tx, orgId, "functions/update", {
+        ...old,
+        enabled: false,
+        startsAt: null,
+        endsAt: null,
+        updatedAt: now.toISOString(),
+      });
+    }
+  }
+
+  for (const fn of desired) {
+    const owned = ownedByHandle.get(fn.handle);
+    if (owned) {
+      const [updated] = await tx
+        .update(shopFunctions)
+        .set({
+          title: fn.title,
+          apiType: fn.apiType,
+          apiVersion: fn.apiVersion,
+          target: fn.target,
+          exportName: fn.exportName,
+          inputQuery: fn.inputQuery,
+          wasmBytes: fn.wasmBytes,
+          wasmSha256: fn.wasmSha256,
+          wasmSizeBytes: fn.wasmSizeBytes,
+          discountClasses: fn.discountClasses,
+          combinesWithProduct: fn.combinesWith.productDiscounts,
+          combinesWithOrder: fn.combinesWith.orderDiscounts,
+          combinesWithShipping: fn.combinesWith.shippingDiscounts,
+          configuration: fn.configuration,
+          updatedAt: now,
+          version: owned.version + 1,
+        })
+        .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.id, owned.id)))
+        .returning({
+          orgId: shopFunctions.orgId,
+          id: shopFunctions.id,
+          handle: shopFunctions.handle,
+          title: shopFunctions.title,
+          apiType: shopFunctions.apiType,
+          apiVersion: shopFunctions.apiVersion,
+          target: shopFunctions.target,
+          exportName: shopFunctions.exportName,
+          inputQuery: shopFunctions.inputQuery,
+          wasmSha256: shopFunctions.wasmSha256,
+          wasmSizeBytes: shopFunctions.wasmSizeBytes,
+          discountClasses: shopFunctions.discountClasses,
+          combinesWithProduct: shopFunctions.combinesWithProduct,
+          combinesWithOrder: shopFunctions.combinesWithOrder,
+          combinesWithShipping: shopFunctions.combinesWithShipping,
+          configuration: shopFunctions.configuration,
+          enabled: shopFunctions.enabled,
+          startsAt: shopFunctions.startsAt,
+          endsAt: shopFunctions.endsAt,
+          createdAt: shopFunctions.createdAt,
+          updatedAt: shopFunctions.updatedAt,
+          version: shopFunctions.version,
+          appId: shopFunctions.appId,
+        });
+      await queue(tx, orgId, "functions/update", functionEvent(updated));
+      if (opts.enableFunctions && !updated.enabled) {
+        await setFunctionEnabled(tx, orgId, updated.id, updated.version, true);
+      }
+      continue;
+    }
+
+    // Refuse colliding with another app's or merchant's function handle.
+    const [collision] = await tx
+      .select({ id: shopFunctions.id })
+      .from(shopFunctions)
+      .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.handle, fn.handle)));
+    if (collision) {
+      throw new WriteError(409, `Function handle "${fn.handle}" is already used by another function in this shop`, [
+        { field: ["functions"], message: `Function handle "${fn.handle}" is already taken`, code: "TAKEN" },
+      ]);
+    }
+
+    const [inserted] = await tx
+      .insert(shopFunctions)
+      .values({
+        orgId,
+        id: randomUUIDv7(),
+        appId,
+        handle: fn.handle,
+        title: fn.title,
+        apiType: fn.apiType,
+        apiVersion: fn.apiVersion,
+        target: fn.target,
+        exportName: fn.exportName,
+        inputQuery: fn.inputQuery,
+        wasmBytes: fn.wasmBytes,
+        wasmSha256: fn.wasmSha256,
+        wasmSizeBytes: fn.wasmSizeBytes,
+        discountClasses: fn.discountClasses,
+        combinesWithProduct: fn.combinesWith.productDiscounts,
+        combinesWithOrder: fn.combinesWith.orderDiscounts,
+        combinesWithShipping: fn.combinesWith.shippingDiscounts,
+        configuration: fn.configuration,
+        startsAt: fn.startsAt ?? null,
+        endsAt: fn.endsAt ?? null,
+        enabled: false,
+        version: 1,
+      })
+      .returning({
+        orgId: shopFunctions.orgId,
+        id: shopFunctions.id,
+        handle: shopFunctions.handle,
+        title: shopFunctions.title,
+        apiType: shopFunctions.apiType,
+        apiVersion: shopFunctions.apiVersion,
+        target: shopFunctions.target,
+        exportName: shopFunctions.exportName,
+        inputQuery: shopFunctions.inputQuery,
+        wasmSha256: shopFunctions.wasmSha256,
+        wasmSizeBytes: shopFunctions.wasmSizeBytes,
+        discountClasses: shopFunctions.discountClasses,
+        combinesWithProduct: shopFunctions.combinesWithProduct,
+        combinesWithOrder: shopFunctions.combinesWithOrder,
+        combinesWithShipping: shopFunctions.combinesWithShipping,
+        configuration: shopFunctions.configuration,
+        enabled: shopFunctions.enabled,
+        startsAt: shopFunctions.startsAt,
+        endsAt: shopFunctions.endsAt,
+        createdAt: shopFunctions.createdAt,
+        updatedAt: shopFunctions.updatedAt,
+        version: shopFunctions.version,
+        appId: shopFunctions.appId,
+      });
+    await queue(tx, orgId, "functions/update", functionEvent(inserted));
+    if (opts.enableFunctions) {
+      await setFunctionEnabled(tx, orgId, inserted.id, inserted.version, true);
+    }
+  }
+}
+
+async function reconcileAppCheckoutBlocks(
+  tx: Tx,
+  orgId: string,
+  appId: string,
+  resolved: ResolvedAppSource,
+): Promise<void> {
+  const current = await readCheckoutBlocks(tx, orgId);
+  const otherBlocks = current.blocks.filter((b) => !("appId" in b && b.appId === appId));
+  const otherIds = new Set(otherBlocks.map((b) => b.id));
+  const nextAppBlocks = resolved.artifacts.checkoutBlocks.map((b) => {
+    if (otherIds.has(b.id)) {
+      throw new WriteError(409, `Checkout block ID "${b.id}" is already used by another block in this shop`, [
+        { field: ["checkoutBlocks"], message: `Checkout block ID "${b.id}" is already taken`, code: "TAKEN" },
+      ]);
+    }
+    return tagBlockWithAppId(b, appId);
+  });
+  const combined = [...otherBlocks, ...nextAppBlocks];
+  if (combined.length > 10) {
+    throw new WriteError(409, "Installing these checkout blocks exceeds the shop limit of 10 checkout blocks", [
+      { field: ["checkoutBlocks"], message: "A shop may have at most 10 checkout blocks", code: "LIMIT" },
+    ]);
+  }
+  if (combined.length !== current.blocks.length || nextAppBlocks.length > 0 || otherBlocks.length !== current.blocks.length) {
+    await saveCheckoutBlocks(tx, orgId, combined);
+  }
+}
+
+async function reconcileAppPixels(
+  tx: Tx,
+  orgId: string,
+  appId: string,
+  resolved: ResolvedAppSource,
+  opts: { connectPixels?: boolean },
+): Promise<void> {
+  const desired = resolved.artifacts.pixels;
+  const allShopPixels = await tx.select().from(customPixels).where(eq(customPixels.orgId, orgId));
+  const owned = allShopPixels.filter((p) => p.appId === appId);
+  const others = allShopPixels.filter((p) => p.appId !== appId);
+
+  if (others.length + desired.length > PIXEL_LIMIT) {
+    throw new WriteError(409, `Installing these pixels exceeds the shop limit of ${PIXEL_LIMIT} custom pixels`, [
+      { field: ["pixels"], message: `A shop may have at most ${PIXEL_LIMIT} pixels`, code: "LIMIT" },
+    ]);
+  }
+
+  const otherNames = new Set(others.map((p) => p.name.toLowerCase()));
+  const ownedByLowerName = new Map(owned.map((p) => [p.name.toLowerCase(), p]));
+  const desiredLowerNames = new Set(desired.map((p) => p.spec.name.toLowerCase()));
+  let changed = false;
+
+  for (const old of owned) {
+    if (!desiredLowerNames.has(old.name.toLowerCase())) {
+      await tx.delete(customPixels).where(and(eq(customPixels.orgId, orgId), eq(customPixels.id, old.id)));
+      changed = true;
+    }
+  }
+
+  const now = new Date();
+  for (const px of desired) {
+    const key = px.spec.name.toLowerCase();
+    if (otherNames.has(key)) {
+      throw new WriteError(409, `Custom pixel name "${px.spec.name}" is already used in this shop`, [
+        { field: ["pixels"], message: `Custom pixel "${px.spec.name}" already exists`, code: "TAKEN" },
+      ]);
+    }
+    const existing = ownedByLowerName.get(key);
+    if (existing) {
+      await tx
+        .update(customPixels)
+        .set({
+          name: px.spec.name,
+          code: px.spec.code,
+          privacy: px.spec.privacy,
+          allowedDomains: px.spec.allowedDomains,
+          cookieNames: px.spec.cookieNames,
+          ...(opts.connectPixels ? { status: "connected" } : {}),
+          version: existing.version + 1,
+          updatedAt: now,
+        })
+        .where(and(eq(customPixels.orgId, orgId), eq(customPixels.id, existing.id)));
+      changed = true;
+    } else {
+      await tx.insert(customPixels).values({
+        orgId,
+        id: randomUUIDv7(),
+        appId,
+        name: px.spec.name,
+        kind: "custom",
+        status: opts.connectPixels ? "connected" : "disconnected",
+        code: px.spec.code,
+        gtm: null,
+        privacy: px.spec.privacy,
+        allowedDomains: px.spec.allowedDomains,
+        cookieNames: px.spec.cookieNames,
+        version: 1,
+      });
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    await queue(tx, orgId, "shop/update", { changed: ["customPixels"] });
+  }
+}
+
+async function reconcileAppMetafields(
+  tx: Tx,
+  orgId: string,
+  appRow: Pick<AppRow, "id" | "legacyId" | "handle">,
+  resolved: ResolvedAppSource,
+): Promise<void> {
+  const namespace = appMetafieldNamespace(appRow.legacyId, appRow.handle);
+  const desired = resolved.artifacts.metafields;
+  const existingOwned = await tx
+    .select()
+    .from(metafieldDefinitions)
+    .where(and(eq(metafieldDefinitions.orgId, orgId), eq(metafieldDefinitions.appId, appRow.id)));
+
+  const pairKey = (ownerType: string, key: string) => `${ownerType}:${key}`;
+  const desiredKeys = new Set(desired.map((m) => pairKey(m.ownerType, m.key)));
+  const ownedByPair = new Map(existingOwned.map((r) => [pairKey(r.ownerType, r.key), r]));
+
+  for (const old of existingOwned) {
+    if (!desiredKeys.has(pairKey(old.ownerType, old.key))) {
+      await tx
+        .delete(metafieldDefinitions)
+        .where(and(eq(metafieldDefinitions.orgId, orgId), eq(metafieldDefinitions.id, old.id)));
+    }
+  }
+
+  const now = new Date();
+  for (const mf of desired) {
+    const existing = ownedByPair.get(pairKey(mf.ownerType, mf.key));
+    if (existing) {
+      await tx
+        .update(metafieldDefinitions)
+        .set({
+          name: mf.name,
+          description: mf.description ?? null,
+          type: mf.type,
+          storefrontAccess: mf.storefrontAccess ?? false,
+          version: existing.version + 1,
+          updatedAt: now,
+        })
+        .where(and(eq(metafieldDefinitions.orgId, orgId), eq(metafieldDefinitions.id, existing.id)));
+    } else {
+      const [legacyId] = await allocateLegacyIds(tx, orgId);
+      await tx.insert(metafieldDefinitions).values({
+        orgId,
+        id: randomUUIDv7(),
+        legacyId,
+        appId: appRow.id,
+        ownerType: mf.ownerType,
+        namespace,
+        key: mf.key,
+        name: mf.name,
+        description: mf.description ?? null,
+        type: mf.type,
+        validations: [],
+        storefrontAccess: mf.storefrontAccess ?? false,
+        version: 1,
+      });
+    }
+  }
+}
+
+export async function inspectAppSource(
+  db: Db,
+  orgId: string,
+  sourceInput: string,
+  opts: ResolveAppSourceOptions & { appId?: string } = {},
+) {
+  const resolved = await resolveAppSource(sourceInput, opts);
+  const plan = planCommerceInstall(resolved.manifest, resolved.pinnedSha);
+
+  let existing: AppRow | undefined;
+  if (opts.appId) {
+    existing = await findApp(db, orgId, opts.appId);
+    if (!existing) throw new UserError(404, "App not found", { field: "appId", code: "NOT_FOUND" });
+  } else {
+    const [byHandle] = await withOrg(orgId, () =>
+      db.select().from(apps).where(and(eq(apps.orgId, orgId), eq(apps.handle, resolved.manifest.slug))),
+    );
+    existing = byHandle;
+  }
+
+  let upgradeDiff: UpgradeDiff | null = null;
+  let diffHash: string | null = null;
+  if (existing && existing.sourceManifest) {
+    upgradeDiff = diffUpgrade(
+      { manifest: existing.sourceManifest as unknown as ArchwayAppManifest, pinnedSha: existing.sourcePinnedSha },
+      { manifest: resolved.manifest, pinnedSha: resolved.pinnedSha },
+    );
+    diffHash = upgradeDiffHash(upgradeDiff);
+  }
+
+  return {
+    source: {
+      kind: resolved.sourceKind,
+      spec: resolved.sourceSpec,
+      repo: resolved.sourceRepo,
+      ref: resolved.sourceRef,
+    },
+    pinnedSha: resolved.pinnedSha,
+    manifestSha256: resolved.manifestSha256,
+    manifest: resolved.manifest,
+    warnings: resolved.warnings,
+    plan,
+    existingApp: existing ? await appView(db, existing) : null,
+    upgradeDiff,
+    diffHash,
+    artifactSummary: {
+      functions: resolved.artifacts.functions.length,
+      checkoutBlocks: resolved.artifacts.checkoutBlocks.length,
+      pixels: resolved.artifacts.pixels.length,
+      metafields: resolved.artifacts.metafields.length,
+      webhooks: resolved.manifest.extends.commerce?.webhooks?.length ?? 0,
+      scopes: resolved.manifest.extends.commerce?.oauth?.scopes.length ?? 0,
+    },
+  };
+}
+
+export function assertSourcePin(
+  resolved: ResolvedAppSource,
+  expectedSha?: string,
+  expectedManifestSha256?: string,
+): void {
+  if (expectedSha !== undefined && resolved.pinnedSha?.toLowerCase() !== expectedSha.toLowerCase()) {
+    throw new WriteError(409, "Repository commit changed since inspection. Inspect again before installing.", [
+      { field: ["expectedSha"], message: `Expected SHA ${expectedSha}, resolved ${resolved.pinnedSha ?? "none"}`, code: "SOURCE_CHANGED" },
+    ]);
+  }
+  if (expectedManifestSha256 !== undefined && resolved.manifestSha256 !== expectedManifestSha256.toLowerCase()) {
+    throw new WriteError(409, "Manifest bytes changed since inspection. Inspect again before installing.", [
+      { field: ["expectedManifestSha256"], message: "Manifest SHA-256 mismatch", code: "SOURCE_CHANGED" },
+    ]);
+  }
+}
+
+export async function installAppFromSource(
+  tx: Tx,
+  orgId: string,
+  resolved: ResolvedAppSource,
+  installer: Installer,
+  createdBy: string,
+  config: EventsConfig,
+  opts: { enableFunctions?: boolean; connectPixels?: boolean } = {},
+) {
+  const commerce = resolved.manifest.extends.commerce;
+  if (!commerce) {
+    throw new WriteError(422, `App "${resolved.manifest.slug}" does not declare a Commerce extension`, [
+      { field: ["source"], message: "Manifest has no extends.commerce section", code: "MANIFEST_NO_COMMERCE_EXTENSION" },
+    ]);
+  }
+
+  const [shop] = await tx.select({ id: shops.orgId }).from(shops).where(eq(shops.orgId, orgId)).for("update");
+  if (!shop) throw new UserError(404, "Shop not found", { code: "NOT_FOUND" });
+
+  const existing = await tx.select({ handle: apps.handle }).from(apps).where(eq(apps.orgId, orgId));
+  if (existing.length >= MAX_APPS) {
+    throw new UserError(409, `A shop may have at most ${MAX_APPS} apps`, { code: "LIMIT" });
+  }
+  if (existing.some((e) => e.handle === resolved.manifest.slug)) {
+    throw new WriteError(409, `An app with slug "${resolved.manifest.slug}" already exists in this shop`, [
+      { field: ["source"], message: `App "${resolved.manifest.slug}" is already installed or registered`, code: "SLUG_TAKEN" },
+    ]);
+  }
+
+  const oauth = commerce.oauth;
+  const kind: "custom" | "oauth" = oauth ? "oauth" : "custom";
+  const complianceUrls = complianceUrlsFromManifest(resolved.manifest);
+  const [legacyId] = await allocateLegacyIds(tx, orgId);
+  const now = new Date();
+
+  const [appRow] = await tx
+    .insert(apps)
+    .values({
+      orgId,
+      id: randomUUIDv7(),
+      legacyId,
+      kind,
+      title: resolved.manifest.name,
+      handle: resolved.manifest.slug,
+      clientId: newClientId(),
+      requestedScopes: oauth?.scopes ?? [],
+      redirectUrls: oauth?.redirectUrls ?? [],
+      appUrl: oauth?.appUrl ?? resolved.manifest.homepage ?? null,
+      developerName: resolved.manifest.developer.name,
+      complianceUrls,
+      createdBy,
+      sourceKind: resolved.sourceKind,
+      sourceSpec: resolved.sourceSpec,
+      sourceRepo: resolved.sourceRepo,
+      sourceRef: resolved.sourceRef,
+      sourcePinnedSha: resolved.pinnedSha,
+      sourceManifestSha256: resolved.manifestSha256,
+      sourceVersion: resolved.manifest.version,
+      sourceManifest: resolved.manifest as unknown as Record<string, unknown>,
+      sourceSyncedAt: now,
+    })
+    .returning();
+
+  await queue(tx, orgId, "app/create", {
+    id: appGid(appRow),
+    title: appRow.title,
+    handle: appRow.handle,
+    kind: appRow.kind,
+    client_id: appRow.clientId,
+  });
+
+  const installed = await installApp(tx, orgId, appRow.id, oauth?.scopes ?? [], installer, {
+    merge: false,
+    token: true,
+  });
+  await cancelShopRedact(tx, orgId, appRow.id);
+  await syncCompliance(tx, orgId, installed.installation.id, complianceUrls);
+
+  await reconcileAppWebhooks(tx, orgId, installed.installation.id, installed.installation.grantedScopes, resolved.manifest, config);
+  await reconcileAppFunctions(tx, orgId, appRow.id, resolved, { enableFunctions: opts.enableFunctions });
+  await reconcileAppCheckoutBlocks(tx, orgId, appRow.id, resolved);
+  await reconcileAppPixels(tx, orgId, appRow.id, resolved, { connectPixels: opts.connectPixels });
+  await reconcileAppMetafields(tx, orgId, appRow, resolved);
+
+  return {
+    app: appRow,
+    installation: installed.installation,
+    accessToken: installed.token?.token,
+  };
+}
+
+export async function upgradeAppFromSource(
+  tx: Tx,
+  orgId: string,
+  appRef: string,
+  resolved: ResolvedAppSource,
+  installer: Installer,
+  config: EventsConfig,
+  opts: { acknowledgeDiffHash?: string; enableFunctions?: boolean; connectPixels?: boolean } = {},
+) {
+  const commerce = resolved.manifest.extends.commerce;
+  if (!commerce) {
+    throw new WriteError(422, `App "${resolved.manifest.slug}" does not declare a Commerce extension`, [
+      { field: ["source"], message: "Manifest has no extends.commerce section", code: "MANIFEST_NO_COMMERCE_EXTENSION" },
+    ]);
+  }
+
+  const current = await lockApp(tx, orgId, appRef);
+  if (!current.sourceKind || !current.sourceManifest) {
+    throw new UserError(409, "Only apps installed from a GitHub repository or manifest URL can be upgraded from source", {
+      code: "NOT_SOURCE_APP",
+    });
+  }
+  if (resolved.manifest.slug !== current.handle) {
+    throw new WriteError(422, `Manifest slug "${resolved.manifest.slug}" does not match installed app "${current.handle}"`, [
+      { field: ["source"], message: "Manifest slug mismatch", code: "SLUG_MISMATCH" },
+    ]);
+  }
+
+  const diff = diffUpgrade(
+    { manifest: current.sourceManifest as unknown as ArchwayAppManifest, pinnedSha: current.sourcePinnedSha },
+    { manifest: resolved.manifest, pinnedSha: resolved.pinnedSha },
+  );
+  const expectedDiffHash = upgradeDiffHash(diff);
+  if (diff.requiresReconsent && opts.acknowledgeDiffHash !== expectedDiffHash) {
+    throw new WriteError(
+      409,
+      "This upgrade adds or changes permissions, outbound hosts, or code hashes and requires explicit re-consent.",
+      [{ field: ["acknowledgeDiffHash"], message: `Expected acknowledgeDiffHash=${expectedDiffHash}`, code: "RECONSENT_REQUIRED" }],
+    );
+  }
+
+  const oauth = commerce.oauth;
+  const kind: "custom" | "oauth" = oauth ? "oauth" : current.kind;
+  const complianceUrls = complianceUrlsFromManifest(resolved.manifest);
+  const now = new Date();
+
+  const [updated] = await tx
+    .update(apps)
+    .set({
+      kind,
+      title: resolved.manifest.name,
+      requestedScopes: oauth?.scopes ?? [],
+      redirectUrls: oauth?.redirectUrls ?? [],
+      appUrl: oauth?.appUrl ?? resolved.manifest.homepage ?? null,
+      developerName: resolved.manifest.developer.name,
+      complianceUrls,
+      sourceKind: resolved.sourceKind,
+      sourceSpec: resolved.sourceSpec,
+      sourceRepo: resolved.sourceRepo,
+      sourceRef: resolved.sourceRef,
+      sourcePinnedSha: resolved.pinnedSha,
+      sourceManifestSha256: resolved.manifestSha256,
+      sourceVersion: resolved.manifest.version,
+      sourceManifest: resolved.manifest as unknown as Record<string, unknown>,
+      sourceSyncedAt: now,
+      version: sql`${apps.version} + 1`,
+      updatedAt: now,
+    })
+    .where(and(eq(apps.orgId, orgId), eq(apps.id, current.id)))
+    .returning();
+
+  await queue(tx, orgId, "app/update", {
+    id: appGid(updated),
+    title: updated.title,
+    handle: updated.handle,
+    kind: updated.kind,
+    client_id: updated.clientId,
+  });
+
+  const live = await liveInstallation(tx, orgId, updated.id);
+  const installed = await installApp(tx, orgId, updated.id, oauth?.scopes ?? [], installer, {
+    merge: false,
+    token: !live,
+  });
+  await syncCompliance(tx, orgId, installed.installation.id, complianceUrls);
+
+  await reconcileAppWebhooks(tx, orgId, installed.installation.id, installed.installation.grantedScopes, resolved.manifest, config);
+  await reconcileAppFunctions(tx, orgId, updated.id, resolved, { enableFunctions: opts.enableFunctions });
+  await reconcileAppCheckoutBlocks(tx, orgId, updated.id, resolved);
+  await reconcileAppPixels(tx, orgId, updated.id, resolved, { connectPixels: opts.connectPixels });
+  await reconcileAppMetafields(tx, orgId, updated, resolved);
+
+  return {
+    app: updated,
+    installation: installed.installation,
+    upgradeDiff: diff,
+    diffHash: expectedDiffHash,
+    accessToken: installed.token?.token,
+  };
+}
+
+export function sourceFetchErrorToUserError(error: unknown): never {
+  if (error instanceof SourceFetchError) {
+    throw new UserError(error.status === 502 ? 422 : error.status, error.message, { field: "source", code: error.code });
+  }
+  throw error;
+}

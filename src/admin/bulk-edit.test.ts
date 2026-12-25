@@ -17,7 +17,7 @@ test("bulk edit rejects duplicate IDs, unknown fields, empty edits and invalid u
     [{ productId, variants: [variant] }, { productId: randomUUID(), variants: [variant] }],
     ...[{ priceMinor: -1 }, { priceMinor: "100" }, { compareAtPriceMinor: 0.5 }, { priceMinor: Number.MAX_SAFE_INTEGER + 1 },
       { weight: -1 }, { weight: 1, weightUnit: "tons" }, { weightUnit: "oz" }, { sku: "x".repeat(256) },
-      { inventoryPolicy: "allow" }, { taxable: "true" }, { costMinor: 1 }, { expectedVersion: null },
+      { inventoryPolicy: "allow" }, { taxable: "true" }, { unknownField: 1 }, { expectedVersion: null },
     ].map((edit) => [{ productId, variants: [{ ...variant, ...edit }] }]),
   ]) assert.throws(() => bulkEditInput({ rows }), { status: 400 });
   assert.throws(() => bulkEditInput({ rows: [row], maxPriceChangePercent: 0 }), { status: 400 });
@@ -45,20 +45,42 @@ describe("governed bulk product edits", () => {
   test("one save returns versions, refreshes selected products and emits one update per product", async () => {
     const { productId, variantId } = await product("bulk-success");
     const result = await w.admin("POST", path, { rows: [{
-      productId, title: "Edited", vendor: "Acme", productType: "Shirts", tags: ["Sale"], expectedProductVersion: 1,
-      variants: [{ variantId, expectedVersion: 1, sku: "S", priceMinor: 950, compareAtPriceMinor: 1100, weight: 0.5, weightUnit: "kg",
-        taxable: false, hsCode: "6109.10", inventoryPolicy: "continue" }],
+      productId, title: "Edited", vendor: "Acme", productType: "Shirts", tags: ["Sale"],
+      seoTitle: "Edited SEO", seoDescription: "Edited description", expectedProductVersion: 1,
+      variants: [{ variantId, expectedVersion: 1, sku: "S", barcode: "012345678905", priceMinor: 950, compareAtPriceMinor: 1100, costMinor: 420,
+        weight: 0.5, weightUnit: "kg", taxable: false, inventoryTracked: false, requiresShipping: false, hsCode: "6109.10", inventoryPolicy: "continue" }],
     }] }, agent);
     assert.equal(result.status, 200, JSON.stringify(result.json));
     assert.deepEqual(result.json.rows, [{ productId, version: 2, variants: [{ variantId, version: 2 }] }]);
     const { products } = await w.ok("GET", `/products?ids=${productId}`, undefined);
     assert.equal(products.length, 1);
     const [p] = products, [v] = p.variants;
-    assert.deepEqual([p.id, p.title, p.vendor, p.productType, p.tags], [productId, "Edited", "Acme", "Shirts", ["Sale"]]);
-    assert.deepEqual([v.id, v.sku, v.priceMinor, v.compareAtMinor, v.weightGrams, v.taxable, v.hsCode, v.inventoryPolicy],
-      [variantId, "S", "950", "1100", 500, false, "6109.10", "continue"]);
+    assert.deepEqual([p.id, p.title, p.vendor, p.productType, p.tags, p.seoTitle, p.seoDescription],
+      [productId, "Edited", "Acme", "Shirts", ["Sale"], "Edited SEO", "Edited description"]);
+    assert.deepEqual([v.id, v.sku, v.barcode, v.priceMinor, v.compareAtMinor, v.costMinor, v.weightGrams, v.taxable, v.inventoryTracked, v.requiresShipping, v.hsCode, v.inventoryPolicy],
+      [variantId, "S", "012345678905", "950", "1100", "420", 500, false, false, false, "6109.10", "continue"]);
     const events = await w.t.pool.query("select topic from base.cm__outbox where topic = 'products/update' and payload->>'handle' = $1", ["bulk-success"]);
     assert.equal(events.rowCount, 1);
+  });
+
+  test("bulk status and bulk edit support unlisted status and draft order bulk tags", async () => {
+    const { productId } = await product("bulk-unlisted");
+    const statusRes = await w.ok("POST", "/products/bulk-status", { ids: [productId], status: "unlisted" });
+    assert.equal(statusRes.status, "unlisted");
+    assert.equal((await read(productId)).status, "unlisted");
+    const editRes = await w.ok("POST", path, { rows: [{ productId, status: "draft", expectedProductVersion: 2 }] });
+    assert.equal(editRes.updated, 1);
+    assert.equal((await read(productId)).status, "draft");
+    const draft = await w.ok("POST", "/draft-orders", { email: "buyer@example.com", lines: [{ title: "Custom", quantity: 1, priceMinor: 500 }] }, 201);
+    const draftId = draft.draftOrder.id;
+    const tagAdded = await w.ok("POST", "/tags/bulk", { resource: "draft_order", ids: [draftId], addTags: ["rush", "wholesale"] });
+    assert.equal(tagAdded.updated, 1);
+    const afterAdd = await w.ok("GET", `/draft-orders/${draftId}`, undefined);
+    assert.deepEqual(afterAdd.draftOrder.tags, ["rush", "wholesale"]);
+    const tagRemoved = await w.ok("POST", "/tags/bulk", { resource: "draft_order", ids: [draftId], removeTags: ["rush"] });
+    assert.equal(tagRemoved.updated, 1);
+    const afterRemove = await w.ok("GET", `/draft-orders/${draftId}`, undefined);
+    assert.deepEqual(afterRemove.draftOrder.tags, ["wholesale"]);
   });
 
   test("the largest change uses the merchant's stricter price rule and waits without modifying any row", async () => {

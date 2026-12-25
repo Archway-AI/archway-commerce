@@ -25,6 +25,35 @@ export const RESOURCE_ROWS: readonly ResourceRow[] = [
   { label: "Apps and webhooks", read: "read_apps", write: "write_apps" },
 ];
 
+export type PermissionGroup = {
+  id: string;
+  label: string;
+  rows: readonly ResourceRow[];
+};
+
+export const PERMISSION_GROUPS: readonly PermissionGroup[] = [
+  { id: "orders", label: "Orders and fulfillment", rows: RESOURCE_ROWS.slice(0, 2) },
+  { id: "catalog", label: "Catalog and inventory", rows: RESOURCE_ROWS.slice(2, 4) },
+  { id: "customers", label: "Customers and promotions", rows: RESOURCE_ROWS.slice(4, 6) },
+  { id: "content", label: "Content and analytics", rows: RESOURCE_ROWS.slice(6, 8) },
+  { id: "admin", label: "Administration", rows: RESOURCE_ROWS.slice(8, 10) },
+];
+
+export function groupScopes(group: PermissionGroup): Scope[] {
+  return group.rows.flatMap((r) => (r.write ? [r.read, r.write] : [r.read]));
+}
+
+export function groupSelectionCount(
+  group: PermissionGroup,
+  scopes: readonly Scope[],
+  fullStaff: boolean,
+): { selected: number; total: number } {
+  const all = groupScopes(group);
+  if (fullStaff) return { selected: all.length, total: all.length };
+  const selected = all.filter((s) => scopes.includes(s)).length;
+  return { selected, total: all.length };
+}
+
 /** Scopes outside the resource grid. `customer_pii` is an agent key's: staff already see customer details wherever their scopes reach. */
 export const SENSITIVE_ROWS: readonly { scope: Scope; label: string; hint: string; staff: boolean }[] = [
   { scope: "finance", label: "Finance", hint: "Balance, payouts, transactions and disputes.", staff: true },

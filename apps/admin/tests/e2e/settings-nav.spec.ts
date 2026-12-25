@@ -1,18 +1,16 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { loadFixture, SHOTS_DIR, signIn } from "./helpers.ts";
+import { loadFixture, menuColumn, openSettings, SHOTS_DIR, signIn } from "./helpers.ts";
 
 const pages = [
-  ["Organization", "Organization"],
+  ["General", "General"],
   ["Users and permissions", "Users and permissions"],
+  ["Plan", "Plan"],
+  ["Billing", "Billing"],
+  ["Payments", "Payments"],
   ["Payouts", "Payouts"],
   ["Partner billing", "Partner billing"],
-  ["Billing", "Billing"],
-  ["Approvals", "Approvals"],
-  ["General", "General"],
-  ["Plan", "Plan"],
-  ["Payments", "Payments"],
   ["Checkout", "Checkout"],
   ["Customer accounts", "Customer accounts"],
   ["Shipping and delivery", "Shipping and delivery"],
@@ -30,6 +28,7 @@ const pages = [
   ["Return rules", "Return rules"],
   ["Policies", "Policies"],
   ["Media", "Media"],
+  ["Shipping providers", "Shipping providers"],
   ["Email delivery", "Email delivery"],
   ["Payment provider credentials", "Payment provider credentials"],
   ["Hosting and URLs", "Hosting and URLs"],
@@ -37,11 +36,11 @@ const pages = [
   ["Agentic commerce", "Agentic commerce"],
   ["API and MCP access", "API and MCP access"],
   ["Data", "Data"],
+  ["Approvals", "Approvals"],
   ["Storefront filters", "Storefront filters"],
 ] as const;
 
 const pageContent: Partial<Record<string, string>> = {
-  Organization: "Organization details",
   Payouts: "Next payout",
   "Partner billing": "Partner expenses",
   Plan: "Plan details",
@@ -52,19 +51,8 @@ const pageContent: Partial<Record<string, string>> = {
   "Customer privacy": "Privacy policy",
 };
 
-/** The organization name the engine's /me answers for the owner key (the orgs table), which is not the store name. */
-async function orgNameOf(page: Page) {
-  const engine = process.env.COMMERCE_ENGINE_URL ?? "http://127.0.0.1:4751";
-  const res = await page.request.get(`${engine}/admin/v1/me`, { headers: { authorization: `Bearer ${loadFixture().keys.owner}` } });
-  expect(res.ok()).toBe(true);
-  const org = ((await res.json()) as { org: { name: string; shopName: string } }).org;
-  expect(org.shopName).toBe("Archway Goods");
-  expect(org.name).not.toBe("ArchwayAI");
-  expect(org.name).not.toBe(org.shopName);
-  return org.name;
-}
-
 const menu = (page: Page) => page.getByRole("navigation", { name: "Settings", exact: true });
+const back = (page: Page, name: string) => page.getByRole("link", { name: `Back to ${name}`, exact: true });
 const link = (page: Page, name: string) => menu(page).getByRole("link", { name, exact: true });
 
 async function settingsScreenshot(page: Page, filename: string) {
@@ -76,6 +64,8 @@ test.use({ trace: "off" });
 
 for (const width of [1440, 390]) {
   test.describe(`Settings navigation at ${width}px`, () => {
+    // The way back is the first link of the left column. On a phone it is in the title bar, outside the list.
+    const first = width === 390 ? [] : ["Back to admin"];
     test.use({ viewport: { width, height: width === 390 ? 844 : 900 } });
     test.beforeEach(async ({ page }) => {
       await signIn(page, loadFixture().keys.owner);
@@ -86,36 +76,27 @@ for (const width of [1440, 390]) {
       await page.goto("/settings");
       const nav = menu(page);
       await expect(nav).toBeVisible();
-      // The Organization section is headed by the signed-in org's own name and shows no store count the admin has not loaded.
-      const orgName = await orgNameOf(page);
-      const organization = nav.getByRole("region", { name: orgName, exact: true }).filter({ has: page.getByRole("link", { name: "Users and permissions", exact: true }) });
-      await expect(organization.getByRole("heading", { level: 2, name: orgName, exact: true })).toBeVisible();
+      // One list under the store's name holds General, Users and permissions, Plan, Billing, Payments, Payouts and Partner billing, with no Organization group.
+      await expect(nav.getByRole("link", { name: "Organization", exact: true })).toHaveCount(0);
       await expect(nav.getByText("ArchwayAI", { exact: true })).toHaveCount(0);
       await expect(nav.getByText(/\bstores?\b/i)).toHaveCount(0);
       await expect(nav.getByText("Archway Commerce", { exact: true })).toBeVisible();
       const store = nav.getByRole("region", { name: "Archway Goods", exact: true }).filter({ has: page.getByRole("link", { name: "General", exact: true }) });
       await expect(store.getByRole("heading", { level: 2, name: "Archway Goods", exact: true })).toBeVisible();
+      await expect(store.getByRole("link", { name: "Users and permissions", exact: true })).toBeVisible();
       await expect(nav.getByText(/^(shop\.archwaygoods\.example|archway-goods\.myshopify\.com)$/)).toBeVisible();
-      await expect(nav.getByText("Olive Owner", { exact: true })).toBeVisible();
-      await expect(nav.getByRole("link")).toHaveText(["Settings", ...pages.map(([label]) => label)]);
+      await expect(nav.getByRole("link")).toHaveText([...first, ...pages.map(([label]) => label)]);
       if (width === 390) {
-        await expect(page.getByRole("navigation", { name: "Primary" })).toBeHidden();
-        await expect(page.getByRole("heading", { name: "General", level: 1 })).toBeHidden();
+        await expect(page.getByRole("heading", { name: "General", level: 1 })).toHaveCount(0);
       } else {
         await expect(page.getByRole("heading", { name: "General", level: 1 })).toBeVisible();
         await expect(link(page, "General")).toHaveAttribute("aria-current", "page");
-        const primary = page.getByRole("navigation", { name: "Primary" });
-        const orders = primary.getByRole("link", { name: "Orders", exact: true });
-        await orders.hover();
-        await expect(page.getByRole("tooltip", { name: "Orders" })).toBeVisible();
-        await page.keyboard.press("Escape");
-        await expect(page.getByRole("tooltip", { name: "Orders" })).toBeHidden();
-        const box = await primary.boundingBox();
-        expect(box!.width).toBeLessThan(100);
-        await expect(primary.getByRole("link", { name: "Users and permissions" })).toHaveCount(0);
+        // The list takes the menu's place in the left column.
+        await expect(menuColumn(page)).toHaveCount(0);
       }
       await settingsScreenshot(page, `settings-navigation-${width}.png`);
 
+      let lastBackHref = "";
       for (const [label, title] of pages) {
         const row = link(page, label);
         const box = await row.boundingBox();
@@ -132,7 +113,16 @@ for (const width of [1440, 390]) {
         if (width === 390) {
           await expect(nav).toBeHidden();
           if (label === "General") await settingsScreenshot(page, "settings-detail-390.png");
-          await page.getByRole("link", { name: "Settings", exact: true }).click();
+          if (label === "Return rules") {
+            // Return rules also opens from Returns, and its way back leads there.
+            await expect(back(page, "Settings")).toHaveCount(0);
+            await page.goto("/settings?selected=return-policy");
+          } else {
+            // The way back names the open page a moment after its heading shows.
+            await expect(back(page, "Settings")).not.toHaveAttribute("href", lastBackHref);
+            lastBackHref = (await back(page, "Settings").getAttribute("href")) ?? "";
+            await back(page, "Settings").click();
+          }
           await expect(nav).toBeVisible();
         }
         await expect(nav.locator('a[aria-current="page"]')).toHaveText(label);
@@ -141,14 +131,19 @@ for (const width of [1440, 390]) {
 
     test("filters by keyboard and returns to the preceding admin page", async ({ page }) => {
       await page.goto("/orders?status=open#order-list");
-      if (width === 390) await page.getByRole("button", { name: /open (menu|navigation|sidebar)/i }).click();
-      await page.getByRole("navigation", { name: "Primary" }).getByRole("link", { name: "Settings", exact: true }).click();
-      await link(page, "Back to admin").focus();
-      await page.keyboard.press("Tab");
+      await openSettings(page);
+      if (width === 1440) {
+        // The list reaches the column a moment after the title bar.
+        await expect(menu(page).getByRole("searchbox", { name: "Search settings" })).toBeVisible();
+        await back(page, "admin").focus();
+        await page.keyboard.press("Tab");
+      } else await menu(page).getByRole("searchbox", { name: "Search settings" }).focus();
       const search = menu(page).getByRole("searchbox", { name: "Search settings" });
       await expect(search).toBeFocused();
       await search.fill("PaYm");
-      await expect(menu(page).getByRole("link")).toHaveText(["Settings", "Payments", "Payment provider credentials"]);
+      await expect(menu(page).getByRole("link")).toHaveText([...first, "Payments", "Payment provider credentials"]);
+      await page.keyboard.press("Tab");
+      await expect(menu(page).getByRole("button", { name: "Clear settings search" })).toBeFocused();
       await page.keyboard.press("Tab");
       await expect(link(page, "Payments")).toBeFocused();
       await link(page, "Payments").click();
@@ -159,14 +154,14 @@ for (const width of [1440, 390]) {
       }
       await page.getByRole("link", { name: "Manage payment provider credentials" }).click();
       await expect(page.getByRole("heading", { name: "Payment provider credentials", level: 1 })).toBeVisible();
-      if (width === 390) await page.getByRole("link", { name: "Settings", exact: true }).click();
+      if (width === 390) await back(page, "Settings").click();
       await expect(link(page, "Payment provider credentials")).toHaveAttribute("aria-current", "page");
       await link(page, "Approvals").click();
       await expect(page.getByRole("heading", { name: "Approvals", level: 1 })).toBeVisible();
       await page.reload();
-      if (width === 390) await page.getByRole("link", { name: "Settings", exact: true }).click();
-      await expect(link(page, "Back to admin")).toHaveAttribute("href", "/orders?status=open#order-list");
-      await link(page, "Back to admin").click();
+      if (width === 390) await back(page, "Settings").click();
+      await expect(back(page, "admin")).toHaveAttribute("href", "/orders?status=open#order-list");
+      await back(page, "admin").click();
       await expect(page).toHaveURL(/\/orders\?status=open#order-list$/);
     });
 
@@ -185,12 +180,12 @@ for (const width of [1440, 390]) {
       await page.goto("/settings");
       const search = menu(page).getByRole("searchbox", { name: "Search settings" });
       await search.fill("pay");
-      await expect(menu(page).getByRole("link")).toHaveText(["Settings", "Payouts", "Payments", "Payment provider credentials"]);
+      await expect(menu(page).getByRole("link")).toHaveText([...first, "Payments", "Payouts", "Payment provider credentials"]);
       // Chromium clears a type=search box on Escape by itself and Firefox does not, so the keydown is sent as a plain event too: the page must clear the box.
       await search.dispatchEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true });
       await expect(search).toHaveValue("");
       await expect(search).toBeFocused();
-      await expect(menu(page).getByRole("link")).toHaveText(["Settings", ...pages.map(([label]) => label)]);
+      await expect(menu(page).getByRole("link")).toHaveText([...first, ...pages.map(([label]) => label)]);
       await search.fill("pay");
       await page.keyboard.press("Escape");
       await expect(search).toHaveValue("");
@@ -203,7 +198,7 @@ for (const width of [1440, 390]) {
         await link(page, "Payments").focus();
         await page.keyboard.press("Enter");
         await expect(page.getByRole("heading", { name: "Payments", level: 1 })).toBeFocused();
-        await page.getByRole("link", { name: "Settings", exact: true }).focus();
+        await back(page, "Settings").focus();
         await page.keyboard.press("Enter");
         await expect(menu(page)).toBeVisible();
         await expect(page.getByRole("heading", { name: "Settings", level: 1 })).toBeFocused();
@@ -218,11 +213,13 @@ for (const width of [1440, 390]) {
       await page.goto("/settings/notifications/webhooks");
       await expect(page.getByRole("heading", { name: "Webhooks", level: 1 })).toBeVisible();
       if (width === 390) {
-        await page.getByRole("link", { name: "Settings", exact: true }).click();
+        await page.getByRole("banner").getByRole("link", { name: "Notifications", exact: true }).click();
+        await back(page, "Settings").click();
         await expect(menu(page)).toBeVisible();
+      } else {
+        await expect(menu(page).locator('a[aria-current="page"]')).toHaveText("Notifications");
       }
-      await expect(menu(page).locator('a[aria-current="page"]')).toHaveText("Notifications");
-      await link(page, "Back to admin").click();
+      await back(page, "admin").click();
       await expect(page).toHaveURL(/\/$/);
     });
   });
@@ -231,14 +228,15 @@ for (const width of [1440, 390]) {
 test("staff see Approvals and store settings while access management requires an owner", async ({ page }) => {
   await signIn(page, loadFixture().keys.staff);
   await page.goto("/settings");
-  await expect(menu(page).getByRole("heading", { name: await orgNameOf(page), exact: true })).toBeVisible();
+  await expect(menu(page).getByRole("heading", { name: "Archway Goods", exact: true })).toBeVisible();
   await expect(link(page, "Approvals")).toBeVisible();
   await expect(link(page, "General")).toBeVisible();
+  await expect(link(page, "Organization")).toHaveCount(0);
   await expect(link(page, "Users and permissions")).toHaveCount(0);
   for (const name of ["Locations", "Languages", "Sales channels", "Customer privacy"]) {
     await expect(link(page, name)).toBeVisible();
   }
-  for (const name of ["Organization", "Payouts", "Partner billing", "Plan", "Billing"]) {
+  for (const name of ["Payouts", "Partner billing", "Plan", "Billing"]) {
     await expect(link(page, name)).toHaveCount(0);
     await page.goto(`/settings/${name.toLowerCase().replaceAll(" ", "-")}`);
     await expect(page.getByRole("alert").filter({ hasText: "Owner access required" })).toBeVisible();
@@ -353,7 +351,9 @@ test("an unknown Settings section answers 404, a known one 200", async ({ page }
   await signIn(page, loadFixture().keys.owner);
   const unknown = await page.goto("/settings?section=bogus");
   expect(unknown?.status()).toBe(404);
-  await expect(page.getByText(/could not be found|not found/i).first()).toBeVisible();
+  await expect(page.getByText("This page could not be found.")).toBeVisible();
+  // The proxy answers with Next's own page, outside the menu.
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(["404"]);
   const known = await page.goto("/settings?section=shipping");
   expect(known?.status()).toBe(200);
   await expect(page.getByRole("heading", { name: "Shipping and delivery", level: 1 })).toBeVisible();

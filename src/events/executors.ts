@@ -3,7 +3,7 @@ import { object } from "../admin/input.ts";
 import { actorReadsPersonalData } from "../governance/actor-pii.ts";
 import type { Write } from "../content/executors.ts";
 import type { Executor, Executors } from "../governance/run.ts";
-import { createSubscription, deleteSubscription, findVisibleSubscription, refuseDestinationChange, retryDelivery, sendTestNotification, subscriptionInput, subscriptionPatch, SubscriptionInvalid, updateSubscription } from "./webhooks.ts";
+import { createSubscription, deleteSubscription, findVisibleSubscription, refuseDestinationChange, replayDeliveries, replayDeliveriesInput, retryDelivery, sendTestNotification, subscriptionInput, subscriptionPatch, SubscriptionInvalid, updateSubscription } from "./webhooks.ts";
 import type { EventsConfig } from "./webhooks.ts";
 
 export function eventExecutors(write: Write, config: EventsConfig): Executors {
@@ -34,6 +34,11 @@ export function eventExecutors(write: Write, config: EventsConfig): Executors {
       const row = await findVisibleSubscription(tx, org, String(p.id));
       if (!row) throw new SubscriptionInvalid(404, [{ field: ["id"], message: "Webhook subscription does not exist", code: "NOT_FOUND" }]);
       return retryDelivery(tx, org, row.id, String(p.eventId));
+    }),
+    "cm.webhook.replay_deliveries": write(200, async (tx, org, p) => {
+      const row = await findVisibleSubscription(tx, org, String(p.id));
+      if (!row) throw new SubscriptionInvalid(404, [{ field: ["id"], message: "Webhook subscription does not exist", code: "NOT_FOUND" }]);
+      return replayDeliveries(tx, org, row.id, replayDeliveriesInput(object(p.body ?? {}, "body")));
     }),
     "cm.webhook.unsubscribe": write(200, async (tx, org, p) => {
       const row = await findVisibleSubscription(tx, org, String(p.id));

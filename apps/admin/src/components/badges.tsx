@@ -47,6 +47,7 @@ export function FulfillmentBadge({ status }: { status: string }) {
 const PRODUCT: Record<string, { label: string; tone: Tone }> = {
   active: { label: "Active", tone: "success" },
   draft: { label: "Draft", tone: "info" },
+  unlisted: { label: "Unlisted", tone: "warning" },
   archived: { label: "Archived", tone: "neutral" },
 };
 export function ProductStatusBadge({ status }: { status: string }) {

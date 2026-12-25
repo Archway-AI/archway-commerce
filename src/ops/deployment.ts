@@ -74,11 +74,11 @@ export function assertStorefrontConfigured(env: NodeJS.ProcessEnv): void {
  * upload would vanish or fail with a 500. On any other deployment this reports the problem at error level and returns the reason, and
  * src/storage/config.ts makes uploads answer 503 with it until the shop or the deployment chooses lasting storage.
  */
-export function checkMediaStorage(env: NodeJS.ProcessEnv, kind: string): string | undefined {
+export function checkMediaStorage(env: NodeJS.ProcessEnv, kind: string, opts: { log?: boolean } = {}): string | undefined {
   if (kind !== "local" || isLocalDeployment(env)) return undefined;
   const reason = "Uploads are off: this engine is deployed and its media storage is local disk, which a deployed host does not keep. "
     + "Choose S3-compatible storage, Cloudinary or Vercel Blob in the shop's media settings or the deployment's ARCHWAY_MEDIA_STORAGE (docs/media.md).";
-  logger.error("config.media_storage_local", new Error("local disk media storage on a deployed engine"), { reason });
+  if (opts.log !== false) logger.error("config.media_storage_local", new Error("local disk media storage on a deployed engine"), { reason });
   return reason;
 }
 

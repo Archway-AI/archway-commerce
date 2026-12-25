@@ -15,6 +15,42 @@ const ORDER_ONLY_KEYS = new Set(["shopify_order_name", "shopify_tags", "taxes_in
 /** Whether a key is one only the importer writes on an order: the Admin API refuses it on a contract (src/admin-graphql/subscription-drafts.ts). */
 export const isOrderOnlyKey = (key: string) => ORDER_ONLY_KEYS.has(key);
 
+/** Exact leading-underscore single-use checkout/session/order/fulfillment binding or token keys stripped by default. */
+const EPHEMERAL_EXACT_KEYS = /^_(?:checkout|fulfillment|order|session)_(?:binding|token)$/;
+
+/**
+ * Whether a checkout line attribute key is single-use / checkout-ephemeral and must NOT be carried
+ * onto recurring subscription contract lines or renewal orders:
+ *   - leading-underscore keys starting with `_ephemeral_` or `_once_`;
+ *   - leading-underscore keys ending in `_nonce`;
+ *   - leading-underscore single-use binding/token keys (`_checkout_binding`, `_checkout_token`,
+ *     `_fulfillment_binding`, `_fulfillment_token`, `_order_binding`, `_order_token`,
+ *     `_session_binding`, `_session_token`);
+ *   - any extra merchant-configured key from `subscriptions.nonRecurringLineAttributeKeys`.
+ * Matching trims outer whitespace and compares case-insensitively so casing or padding variations cannot bypass it.
+ */
+export function isEphemeralLineAttributeKey(key: string, extraExcludedKeys?: readonly string[]): boolean {
+  const normalized = key.trim().toLowerCase();
+  if (!normalized) return false;
+  if (extraExcludedKeys?.some((k) => k.trim().toLowerCase() === normalized)) return true;
+  if (!normalized.startsWith("_")) return false;
+  return (
+    normalized.startsWith("_ephemeral_")
+    || normalized.startsWith("_once_")
+    || normalized.endsWith("_nonce")
+    || EPHEMERAL_EXACT_KEYS.test(normalized)
+  );
+}
+
+/** Filters checkout line attributes down to durable attributes safe to carry onto recurring contract lines and renewals. */
+export const recurringLineAttributesOf = (
+  attributes: readonly Attribute[] | null | undefined,
+  extraExcludedKeys?: readonly string[],
+): Attribute[] =>
+  (attributes ?? [])
+    .filter((a) => !isEphemeralLineAttributeKey(a.key, extraExcludedKeys))
+    .map((a) => ({ key: a.key, value: a.value }));
+
 /** An order's attributes as a contract takes them on, and a contract's as it shows and renews them: without the order-only keys. */
 export const contractAttributesOf = (attributes: readonly Attribute[]): Attribute[] =>
   attributes.filter((a) => !ORDER_ONLY_KEYS.has(a.key)).map((a) => ({ key: a.key, value: a.value }));

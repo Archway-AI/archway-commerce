@@ -31,9 +31,12 @@ describe("deriveStatus", () => {
     assert.deepEqual(supportedActions("in_progress", "accepted"), ["create_fulfillment", "hold"]);
     assert.deepEqual(supportedActions("scheduled", "submitted"), ["hold"]);
     assert.deepEqual(supportedActions("on_hold", "submitted"), ["release_hold", "hold"]);
-    for (const status of ["rejected", "cancellation_requested", "cancellation_accepted", "cancellation_rejected", "closed"] as const) {
+    for (const status of ["rejected", "cancellation_accepted", "closed"] as const) {
       assert.deepEqual(supportedActions("open", status), ["create_fulfillment", "hold", "move"], status);
     }
+    // A cancellation asked of the service pins the fulfilment order as a submitted request does; one the service refused keeps it at the service as accepted does.
+    assert.deepEqual(supportedActions("open", "cancellation_requested"), ["hold"]);
+    assert.deepEqual(supportedActions("open", "cancellation_rejected"), ["create_fulfillment", "hold"]);
   });
 });
 

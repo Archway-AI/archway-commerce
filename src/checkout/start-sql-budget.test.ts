@@ -4,13 +4,13 @@
 // the round trips were cut (474ccc04). SQL_PROFILE=1 prints each counted statement and its time.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import pg from "pg";
 import { writeCart } from "../cart/cart.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { loadShopSettings, withShopSettings } from "../shop/settings.ts";
 import type { ShopSettings } from "../shop/settings.ts";
-import { carts, checkouts, discountCodes, exchangeRates, inventoryLevels, inventoryReservations, products, sellingPlans } from "../db/schema.ts";
+import { carts, checkouts, exchangeRates, inventoryLevels, inventoryReservations, products, sellingPlans } from "../db/schema.ts";
 import { marketWorld, type MarketWorld } from "../markets/test-support.ts";
 import { GROUP_BODY, registerBillingRoute } from "../subscriptions/test-support.ts";
 import { setTestOnHand } from "./test-support.ts";
@@ -23,9 +23,9 @@ const BUDGET = {
   cartLinesUpdate: 8,
   cartDiscountCodesUpdate: 8,
   cartCreateMarket: 12,
-  startOneTime: 16,
-  startOneTimeMarket: 17,
-  startSubscriptionMarket: 17,
+  startOneTime: 14, // 16 before SCALE-DISCOUNT-USES1 (db/0878: cart update + code count + stock hold fused into one round trip)
+  startOneTimeMarket: 15, // 17 before SCALE-DISCOUNT-USES1
+  startSubscriptionMarket: 16, // 17 before SCALE-DISCOUNT-USES1 (cart update + stock hold fused into one round trip)
 };
 const PROFILE = process.env.SQL_PROFILE === "1";
 
@@ -129,7 +129,10 @@ describe("CHECKOUT-START-SQL1: statement budget and parity of the cart writes an
     const holds = await w.db.select({ variantId: inventoryReservations.variantId, quantity: inventoryReservations.quantity, status: inventoryReservations.status })
       .from(inventoryReservations).where(and(eq(inventoryReservations.orgId, orgId), eq(inventoryReservations.checkoutId, c.id)));
     const levels = await w.db.select({ variantId: inventoryLevels.variantId, reserved: inventoryLevels.reserved }).from(inventoryLevels).where(eq(inventoryLevels.orgId, orgId));
-    const uses = await w.db.select({ code: discountCodes.code, used: discountCodes.usedCount }).from(discountCodes).where(eq(discountCodes.orgId, orgId));
+    const { rows: uses } = await w.db.execute<{ code: string | null; used: number }>(sql`
+      select d.code,
+        (d.used_count + coalesce((select sum(s.used_count)::int from base.cm__discount_code_use_shards s where s.org_id = d.org_id and s.discount_id = d.id), 0))::int as used
+      from base.cm__discount_codes d where d.org_id = ${orgId}`);
     const [cart] = await w.db.select({ status: carts.status, version: carts.version, currency: carts.currency }).from(carts).where(and(eq(carts.orgId, orgId), eq(carts.id, cartId)));
     // The rate the checkout froze is the newest stored for its currency, to the microsecond drizzle keeps (a Date's millisecond).
     const [newest] = await w.db.select({ rate: exchangeRates.rate, fetchedAt: exchangeRates.fetchedAt }).from(exchangeRates)

@@ -9,7 +9,7 @@ import MarketsPage from "../../src/app/(admin)/markets/page.tsx";
 import BrandPage from "../../src/app/(admin)/settings/general/branding/page.tsx";
 
 const { read, session } = vi.hoisted(() => ({ read: vi.fn(), session: vi.fn() }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }), notFound: () => { throw new Error("notFound"); } }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }), notFound: () => { throw new Error("notFound"); } }));
 vi.mock("../../src/lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: session }));
 
@@ -49,7 +49,7 @@ describe("group b pages", () => {
   it("Shipping and delivery: the profile row and the pickup row, with no inline zone form", async () => {
     engine();
     const out = await render(await SettingsPage({ searchParams: Promise.resolve({ section: "shipping" }) }));
-    for (const text of ["Shipping and delivery", "Store default", "General profile", "All products · 1 of 1 location · 1 zone", "Additional delivery methods", "Pickup in store"]) expect(out).toContain(text);
+    for (const text of ["Store default", "General profile", "All products · 1 of 1 location · 1 zone", "Additional delivery methods", "Pickup in store"]) expect(out).toContain(text);
     expect(out).toContain('href="/settings/shipping/profiles/general"');
     expect(out).not.toContain("Add shipping zone");
     expect(out).not.toContain("cm.tax.set_mode");
@@ -96,7 +96,7 @@ describe("group b pages", () => {
   it("Storefront filters: labels and sources, never the raw key", async () => {
     engine();
     const out = await render(await SettingsPage({ searchParams: Promise.resolve({ section: "filters" }) }));
-    for (const text of ["Storefront filters", "Whether products are in stock", "Product option: Color", "Enabled", "More actions"]) expect(out).toContain(text);
+    for (const text of ["Whether products are in stock", "Product option: Color", "Enabled", "More actions"]) expect(out).toContain(text);
     expect(out).not.toContain(">availability<");
     expect(out).not.toContain("Position");
   });

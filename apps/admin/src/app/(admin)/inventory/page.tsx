@@ -1,17 +1,17 @@
 import type { Metadata } from "next";
-import { Boxes } from "lucide-react";
+import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { InventoryTabs } from "../../../components/inv-ui/inventory-tabs.tsx";
 import { Page } from "../../../components/page.tsx";
 import { Card } from "../../../components/ui.tsx";
 import { engineOrgFetch } from "../../../lib/engine.ts";
 import type { InventoryListResponse } from "../../../lib/engine-types.ts";
+import { formatInt } from "../../../lib/format.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
 import { flat } from "../../../lib/list-page.tsx";
 import { requireServerSession } from "../../../lib/principal.ts";
 import { pagingQuery } from "../../../lib/reads.ts";
 import { savedViewsFor } from "../../../lib/views.ts";
-import { exportHref } from "../../../lib/export.ts";
 import { StockAdjustForm } from "./stock-adjust-form.tsx";
 
 export const metadata: Metadata = { title: "Inventory" };
@@ -42,17 +42,28 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
         </span>
       ),
       sku: v.sku ?? "No SKU",
-      unavailable: v.tracked === false ? "" : String(v.reserved ?? 0),
-      committed: v.tracked === false ? "" : String(v.committed ?? 0),
-      available: v.tracked === false ? <span className="text-muted">Not tracked</span> : <span className={v.available <= 0 ? "text-danger" : ""}>{v.available}</span>,
-      onHand: v.tracked === false ? "" : String(v.onHand ?? 0),
+      unavailable: v.tracked === false ? "" : formatInt(v.reserved ?? 0),
+      committed: v.tracked === false ? "" : formatInt(v.committed ?? 0),
+      available: v.tracked === false ? <span className="text-muted">Not tracked</span> : <span className={v.available <= 0 ? "text-danger" : ""}>{formatInt(v.available)}</span>,
+      onHand: v.tracked === false ? "" : formatInt(v.onHand ?? 0),
     },
   }));
   const { prevHref, nextHref } = pageHrefs("/inventory", params, res.ok ? res.data.pageInfo?.nextCursor ?? null : null);
   const current = items.find((i) => i.variantId === selectedVariantId) ?? items[0];
 
   return (
-    <Page title="Inventory" icon={Boxes} secondary={[{ label: "Export", action: "inventory.export", href: exportHref("inventory", params) }]}>
+    <Page
+      title="Inventory"
+      secondary={[
+        <ExportDialogButton
+          key="export"
+          resource="inventory"
+          entityPlural="inventory items"
+          params={params}
+          action="inventory.export"
+        />,
+      ]}
+    >
       <InventoryTabs />
       <IndexTable
         resource="inventory"

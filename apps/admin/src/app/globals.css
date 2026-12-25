@@ -34,24 +34,10 @@
 
 :root {
   color-scheme: var(--ds-color-scheme);
-  --ds-sidebar-w: 16rem;
   --ds-primary: var(--ds-brand);
   --ds-on-primary: var(--ds-on-brand);
   --ds-primary-hover: var(--ds-brand-hover);
   --ds-focus: var(--ds-foreground);
-}
-
-@media (max-width: 767px) {
-  .archway-shell__header nav[aria-label="Breadcrumb"] {
-    display: none;
-  }
-}
-
-.archway-shell__crumb-ancestor > span:first-child {
-  max-width: min(30vw, 24rem);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* NativeSelect's chevron. A data URI cannot read a CSS colour, so each mode names its own: the muted text colour of @archwayai/ui. */
@@ -62,6 +48,37 @@
 [data-ds-mode="dark"] {
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23d4d4d8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   --select-chevron-inverted: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2357534e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+/* Programmatic focus on non-interactive page headings (settings route changes) keeps screen-reader focus without a visual focus ring. */
+h1[tabindex="-1"]:focus,
+h1[tabindex="-1"]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+/* Compact pill treatment for sidebar navigation counts (Orders, Approvals) matching Archway New v3 soft-tinted pills. */
+.aui-frame__item .aui-frame-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.375rem;
+  padding: 0.0625rem 0.4375rem;
+  border-radius: 9999px;
+  background: var(--ds-subtle);
+  border: 1px solid var(--ds-line);
+  font-size: 0.6875rem;
+  line-height: 1.125rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--ds-muted);
+  white-space: nowrap;
+}
+.aui-frame__item[aria-current="page"] .aui-frame-count {
+  background: color-mix(in oklab, var(--ds-accent) 12%, var(--ds-card));
+  border-color: color-mix(in oklab, var(--ds-accent) 28%, transparent);
+  color: var(--ds-accent);
+  font-weight: 600;
 }
 
 @layer base {
@@ -160,8 +177,7 @@
 
 @layer components {
   .cms-header, .cms-save, .cms-tools, .cms-format { @apply flex items-center gap-2; }
-  .cms-header { @apply mb-5 flex-wrap justify-between; }
-  .cms-header h1 { @apply flex items-center gap-2 text-2xl font-semibold tracking-tight; }
+  .cms-header { @apply mb-5 flex-wrap justify-end; }
   .cms-card, .cms-dialog { @apply rounded-lg border border-line bg-surface text-fg shadow-sm; }
   .cms-panel, .cms-dialog { @apply space-y-4 p-4; }
   .cms h2 { @apply font-semibold; }
@@ -193,28 +209,3 @@
   .cms-dialog::backdrop { background: rgb(0 0 0 / 0.35); }
 }
 
-/* Settings has its own rail, independent of the saved desktop sidebar preference. */
-@media (min-width: 768px) {
-  .archway-shell[data-settings] {
-    --ds-sidebar-w: var(--ds-shell-rail-w);
-  }
-
-  .archway-shell[data-settings] .archway-shell__panel .archway-shell__label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-
-  .archway-shell[data-settings] .archway-shell__rail-hidden {
-    display: none;
-  }
-
-  .archway-shell[data-settings] .archway-shell__row {
-    justify-content: center;
-    padding-inline: 0;
-    min-height: 44px;
-  }
-}

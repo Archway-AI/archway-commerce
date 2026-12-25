@@ -6,7 +6,7 @@ import type { SQL } from "drizzle-orm";
 import { allColumns, packRow, unpackRow } from "../db/packed-rows.ts";
 import { prepared } from "../db/prepared.ts";
 import type { Queryable } from "../db/client.ts";
-import { exchangeRates, marketCountries, marketPrices, markets, shops } from "../db/schema.ts";
+import { exchangeRates, marketCatalogExclusions, marketCountries, marketPrices, markets, shops } from "../db/schema.ts";
 import { convertMinor, exponentsOf, formatRate, marketUnitPrice, parseRate } from "./convert.ts";
 import type { Rounding } from "./convert.ts";
 
@@ -183,6 +183,15 @@ export async function readFixedPrices(q: Queryable, orgId: string, marketId: str
   const rows = await q.select().from(marketPrices)
     .where(and(eq(marketPrices.orgId, orgId), eq(marketPrices.marketId, marketId), inArray(marketPrices.variantId, [...variantIds])));
   return new Map(rows.map((r) => [r.variantId, { priceMinor: r.priceMinor, compareAtMinor: r.compareAtMinor }]));
+}
+
+/** Product IDs explicitly excluded from a market's catalog. */
+export async function readExcludedProductIds(q: Queryable, orgId: string, marketId: string): Promise<Set<string>> {
+  const rows = await q
+    .select({ productId: marketCatalogExclusions.productId })
+    .from(marketCatalogExclusions)
+    .where(and(eq(marketCatalogExclusions.orgId, orgId), eq(marketCatalogExclusions.marketId, marketId)));
+  return new Set(rows.map((r) => r.productId));
 }
 
 /**

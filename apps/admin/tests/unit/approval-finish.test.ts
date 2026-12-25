@@ -5,7 +5,7 @@ import { interpretApprovalExecution } from "../../src/lib/approval-execution.ts"
 import type { ApprovalItem } from "../../src/lib/engine-types.ts";
 import { canExecuteApproval } from "../../src/lib/format.ts";
 
-vi.mock("next/navigation", () => ({
+vi.mock("next/navigation", () => ({ usePathname: () => "/",
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
 }));
 vi.mock("../../src/lib/principal.ts", () => ({

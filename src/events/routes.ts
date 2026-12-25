@@ -24,7 +24,7 @@ import { hasBearer } from "../http/bearer.ts";
 import type { Db } from "../db/client.ts";
 import { shopCronDeadline } from "../ops/shop-schedule.ts";
 import type { ShopCronBindings } from "../ops/shop-schedule.ts";
-import { DRAIN_BUDGET_MS, drainWebhooks, findVisibleSubscription, listSubscriptions, refuseDestinationChange, signingSecret, subscriptionInput, subscriptionPatch, SubscriptionInvalid, subscriptionView } from "./webhooks.ts";
+import { DEFAULT_REPLAY_LIMIT, DRAIN_BUDGET_MS, drainWebhooks, findVisibleSubscription, listDeadLetters, listSubscriptions, MAX_REPLAY_LIMIT, refuseDestinationChange, replayDeliveriesInput, signingSecret, subscriptionInput, subscriptionPatch, SubscriptionInvalid, subscriptionView } from "./webhooks.ts";
 import type { EventsConfig } from "./webhooks.ts";
 
 export function registerEventRoutes(app: Hono, kit: AdminKit, config: EventsConfig, limiter: LimiterFactory): void {
@@ -65,16 +65,35 @@ export function registerEventRoutes(app: Hono, kit: AdminKit, config: EventsConf
   app.get(`${org}/webhooks/:webhookId/deliveries`, read(async (db, orgId, c) => {
     const row = await subscription(orgId, c);
     const reveal = mayReadPersonalData(credentialOf(c));
-    const { rows } = await db.execute<{ outbox_id: string; topic: string; attempts: number; delivered_at: Date | null; next_attempt_at: Date; last_error: string | null; created_at: Date; response_code: number | null; last_attempt_at: Date | null; suppressed_at: Date | null }>(sql`
-      select d.outbox_id, o.topic, d.attempts, d.delivered_at, d.next_attempt_at, d.last_error, d.created_at, d.response_code, d.last_attempt_at, d.suppressed_at
+    const { rows } = await db.execute<{ outbox_id: string; topic: string; attempts: number; delivered_at: Date | null; next_attempt_at: Date; last_error: string | null; created_at: Date; response_code: number | null; last_attempt_at: Date | null; suppressed_at: Date | null; dead_lettered_at: Date | null }>(sql`
+      select d.outbox_id, o.topic, d.attempts, d.delivered_at, d.next_attempt_at, d.last_error, d.created_at, d.response_code, d.last_attempt_at, d.suppressed_at, d.dead_lettered_at
       from base.cm__webhook_deliveries d join base.cm__outbox o on o.org_id = d.org_id and o.id = d.outbox_id
       where d.org_id = ${orgId} and d.subscription_id = ${row.id} order by d.created_at desc, d.outbox_id limit 100`);
     const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null);
     return { deliveries: rows.map((r) => ({
       eventId: r.outbox_id, topic: r.topic, attempts: r.suppressed_at && !reveal ? 0 : r.attempts,
       status: r.suppressed_at ? (reveal ? "filtered" : "pending") : r.delivered_at ? "delivered" : r.last_error ? (r.attempts >= MAX_ATTEMPTS ? "failed" : "retrying") : "pending",
-      responseCode: r.response_code, deliveredAt: iso(r.delivered_at), lastAttemptAt: iso(r.last_attempt_at), nextAttemptAt: iso(r.next_attempt_at), createdAt: iso(r.created_at), lastError: reveal ? r.last_error : null,
+      responseCode: r.response_code, deliveredAt: iso(r.delivered_at), lastAttemptAt: iso(r.last_attempt_at), nextAttemptAt: iso(r.next_attempt_at), createdAt: iso(r.created_at), deadLetteredAt: iso(r.dead_lettered_at), lastError: reveal ? r.last_error : null,
     })) };
+  }));
+  app.get(`${org}/webhooks/:webhookId/dead-letters`, read(async (db, orgId, c) => {
+    const row = await subscription(orgId, c);
+    const rawSince = c.req.query("since");
+    let since: Date | null = null;
+    if (rawSince !== undefined && rawSince !== "") {
+      if (Number.isNaN(Date.parse(rawSince))) throw new SubscriptionInvalid(400, [{ field: ["since"], message: "since must be an ISO 8601 date-time string", code: "INVALID" }]);
+      since = new Date(rawSince);
+    }
+    const rawLimit = c.req.query("limit");
+    let limit = DEFAULT_REPLAY_LIMIT;
+    if (rawLimit !== undefined && rawLimit !== "") {
+      const parsed = Number(rawLimit);
+      if (!/^\d+$/.test(rawLimit) || parsed < 1 || parsed > MAX_REPLAY_LIMIT) {
+        throw new SubscriptionInvalid(400, [{ field: ["limit"], message: `limit must be a whole number from 1 to ${MAX_REPLAY_LIMIT}`, code: "INVALID" }]);
+      }
+      limit = parsed;
+    }
+    return listDeadLetters(db, orgId, row, { since, limit, reveal: mayReadPersonalData(credentialOf(c)) });
   }));
 
   app.post(`${org}/webhooks`, write("cm.webhook.subscribe", async (_o, body) => {
@@ -103,7 +122,21 @@ export function registerEventRoutes(app: Hono, kit: AdminKit, config: EventsConf
     }
     return { id };
   }));
-  app.post(`${org}/webhooks/:webhookId/deliveries/:eventId/retry`, write("cm.webhook.retry_delivery", async (orgId, _body, c) => ({ id: (await subscription(orgId, c)).id, eventId: kit.id(c, "eventId") })));
+  app.post(`${org}/webhooks/:webhookId/deliveries/replay`, write("cm.webhook.replay_deliveries", async (orgId, body, c) => {
+    const row = await subscription(orgId, c);
+    const parsed = replayDeliveriesInput(body);
+    if (row.disabledAt !== null && !parsed.reenable) {
+      throw new SubscriptionInvalid(409, [{ field: ["reenable"], message: "Webhook subscription is disabled; pass reenable: true to re-enable and replay its deliveries", code: "DISABLED" }]);
+    }
+    return { id: row.id, body };
+  }));
+  app.post(`${org}/webhooks/:webhookId/deliveries/:eventId/retry`, write("cm.webhook.retry_delivery", async (orgId, _body, c) => {
+    const row = await subscription(orgId, c);
+    if (row.disabledAt !== null) {
+      throw new SubscriptionInvalid(409, [{ field: ["id"], message: "Webhook subscription is disabled; re-enable it via replay before retrying deliveries", code: "DISABLED" }]);
+    }
+    return { id: row.id, eventId: kit.id(c, "eventId") };
+  }));
   app.delete(`${org}/webhooks/:webhookId`, write("cm.webhook.unsubscribe", async (orgId, _body, c) => {
     const row = await findVisibleSubscription(kit.db, orgId, c.req.param("webhookId")!);
     if (!row) throw new SubscriptionInvalid(404, [{ field: ["id"], message: "Webhook subscription does not exist", code: "NOT_FOUND" }]);

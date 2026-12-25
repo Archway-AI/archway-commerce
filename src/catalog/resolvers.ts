@@ -17,7 +17,11 @@ import { loadPresentment, ratedCurrencies, readFixedPrices, readMarkets, compare
 import type { FixedPrice, Market, Presentment } from "../markets/store.ts";
 import { countListReads, inLookupSlot } from "../http/query-budget.ts";
 import { tickBatch } from "./loaders.ts";
+import { applyRules, loadSearchRules } from "./search-merchandising.ts";
+import type { SearchRules } from "./search-merchandising.ts";
 import { externalVideoOf, featuredStill, playableSources, stillOf } from "./media-view.ts";
+import * as tr from "../translations/storefront.ts";
+import { policyResourceId } from "../translations/store.ts";
 
 // ---- per-request wiring ---------------------------------------------------------------------
 
@@ -26,6 +30,15 @@ export function catalog(ctx: Ctx): CatalogPort {
   let port = ports.get(ctx);
   if (!port) ports.set(ctx, (port = createCatalogPort(ctx.db, ctx.orgId, (n) => countListReads(ctx, n), ctx.country)));
   return port;
+}
+
+// The shop's search synonym groups and boost rules (db/0891): one statement per request, and only for a search. A shop with none searches as it always did.
+const searchRules = new WeakMap<Ctx, Promise<SearchRules>>();
+async function merchandise(ctx: Ctx, query: string | null | undefined, sortKey: string | null | undefined, reverse: boolean | null | undefined) {
+  let rules = searchRules.get(ctx);
+  if (!rules) searchRules.set(ctx, (rules = loadSearchRules(ctx.db, ctx.orgId)));
+  // Only the default relevance order, not turned round, lists the pinned products first: an explicit sort is the shopper's.
+  return applyRules(await rules, query, (sortKey ?? "RELEVANCE") === "RELEVANCE" && !reverse);
 }
 
 // Batches and memoizes what resolvers ask for many times in one request (owner products, a collection's products, the policies).
@@ -37,6 +50,13 @@ const loaders = (ctx: Ctx): CatalogLoaders => {
 };
 
 const ORIGIN = (ctx: Ctx) => storefrontOrigin(ctx.orgId);
+
+type Translatable = Parameters<typeof tr.text>[1];
+/** A rich text field in the request's language: the translation, sanitized once per row, locale and field; else `source()`. */
+const translatedHtml = (ctx: Ctx, row: object, type: Translatable, id: string, key: string, field: string, source: () => string) =>
+  tr.derive(ctx, type, id, key, (value) => (value === undefined ? source() : servedHtml(row, `${field}:${ctx.language}`, value)));
+const seoOf = (ctx: Ctx, type: Translatable, r: { id: string; seoTitle: string | null; seoDescription: string | null }) =>
+  ({ title: tr.text(ctx, type, r.id, "meta_title", r.seoTitle), description: tr.text(ctx, type, r.id, "meta_description", r.seoDescription) });
 
 // ---- markets: what the shopper's country pays ------------------------------------------------------------
 
@@ -261,7 +281,9 @@ const emptyList = () => emptyConnection();
 
 const ProductResolvers = {
   id: (p: Product) => gid("Product", p.legacyId),
-  description: (p: Product, a: any) => truncate(p.description, a.truncateAt),
+  title: (p: Product, _a: unknown, ctx: Ctx) => tr.text(ctx, "product", p.id, "title", p.title),
+  description: (p: Product, a: any, ctx: Ctx) => tr.derive(ctx, "product", p.id, "body_html", (v) => truncate(v === undefined ? p.description : htmlToText(v), a.truncateAt)),
+  descriptionHtml: (p: Product, _a: unknown, ctx: Ctx) => translatedHtml(ctx, p, "product", p.id, "body_html", "descriptionHtml", () => p.descriptionHtml),
   createdAt: (p: Product) => iso(p.createdAt),
   updatedAt: (p: Product) => iso(p.updatedAt),
   publishedAt: (p: Product) => iso(p.publishedAt ?? p.createdAt),
@@ -307,7 +329,7 @@ const ProductResolvers = {
   },
   variants: (p: Product, a: PageArgs & { sortKey?: string | null }) =>
     listConnection("ProductVariant", sortVariants(p, a.sortKey), a, (v) => variantNode(p, v)),
-  seo: (p: Product) => ({ title: p.seoTitle, description: p.seoDescription }),
+  seo: (p: Product, _a: unknown, ctx: Ctx) => seoOf(ctx, "product", p),
   category: (p: Product) => p.category && {
     id: gid("TaxonomyCategory", p.category.id), name: p.category.name,
     ancestors: p.category.ancestors.map((a) => ({ id: gid("TaxonomyCategory", a.id), name: a.name })),
@@ -323,6 +345,7 @@ const ProductResolvers = {
 
 const VariantResolvers = {
   id: (v: VariantNode) => gid("ProductVariant", v.legacyId),
+  title: (v: VariantNode, _a: unknown, ctx: Ctx) => tr.text(ctx, "product_variant", v.id, "title", v.title),
   // A combined listing shows another product's variants; `product` is the product that owns the variant.
   product: async (v: VariantNode, _a: unknown, ctx: Ctx) =>
     v.ownerId === v.product.id ? v.product : ((await loaders(ctx).products([v.ownerId]))[0] ?? v.product),
@@ -389,9 +412,11 @@ const seo = (title: string | null, description: string | null) => ({ title, desc
 
 const CollectionResolvers = {
   id: (c: Collection) => gid("Collection", c.legacyId),
-  description: (c: Collection, a: any) => truncate(c.description, a.truncateAt),
+  title: (c: Collection, _a: unknown, ctx: Ctx) => tr.text(ctx, "collection", c.id, "title", c.title),
+  description: (c: Collection, a: any, ctx: Ctx) => tr.derive(ctx, "collection", c.id, "body_html", (v) => truncate(v === undefined ? c.description : htmlToText(v), a.truncateAt)),
+  descriptionHtml: (c: Collection, _a: unknown, ctx: Ctx) => translatedHtml(ctx, c, "collection", c.id, "body_html", "descriptionHtml", () => c.descriptionHtml),
   image: (c: Collection) => (c.image ? { id: null, ...c.image, altText: c.image.alt } : null),
-  seo: (c: Collection) => seo(c.seoTitle, c.seoDescription),
+  seo: (c: Collection, _a: unknown, ctx: Ctx) => seoOf(ctx, "collection", c),
   createdAt: (c: Collection) => iso(c.createdAt),
   updatedAt: (c: Collection) => iso(c.updatedAt),
   products: (c: Collection, a: any, ctx: Ctx) =>
@@ -415,12 +440,13 @@ function servedHtml(row: object, field: string, html: string): string {
 
 const PageResolvers = {
   id: (p: Page) => gid("Page", p.legacyId),
-  body: (p: Page) => servedHtml(p, "body", p.bodyHtml),
+  title: (p: Page, _a: unknown, ctx: Ctx) => tr.text(ctx, "page", p.id, "title", p.title),
+  body: (p: Page, _a: unknown, ctx: Ctx) => translatedHtml(ctx, p, "page", p.id, "body_html", "body", () => servedHtml(p, "body", p.bodyHtml)),
   // Shopify's summary joins paragraphs with nothing between them ("...store.It has...").
   // Shopify joins paragraphs without a space ("store.It has"), so the summary is made from the body here, not read from the stored one.
-  bodySummary: (p: Page) => truncate(htmlToText(p.bodyHtml.replace(/<[^>]*>/g, "")), 150),
+  bodySummary: (p: Page, _a: unknown, ctx: Ctx) => tr.derive(ctx, "page", p.id, "body_html", (v) => truncate(htmlToText((v ?? p.bodyHtml).replace(/<[^>]*>/g, "")), 150)),
   onlineStoreUrl: (p: Page, _a: unknown, ctx: Ctx) => `${ORIGIN(ctx)}/pages/${p.handle}`,
-  seo: (p: Page) => seo(p.seoTitle, p.seoDescription),
+  seo: (p: Page, _a: unknown, ctx: Ctx) => seoOf(ctx, "page", p),
   createdAt: (p: Page) => iso(p.createdAt),
   updatedAt: (p: Page) => iso(p.updatedAt),
 };
@@ -448,19 +474,28 @@ function articleConnection(list: Article[], a: PageArgs & { sortKey?: string | n
 const articleText = new WeakMap<Article, string>();
 const ArticleResolvers = {
   id: (a: Article) => gid("Article", a.legacyId),
+  title: (a: Article, _args: unknown, ctx: Ctx) => tr.text(ctx, "article", a.id, "title", a.title),
   author: (a: Article) => articleAuthor(a.authorName),
   authorV2: (a: Article) => a.authorName ? articleAuthor(a.authorName) : null,
   onlineStoreUrl: (a: Article, _args: unknown, ctx: Ctx) => `${ORIGIN(ctx)}/blogs/${a.blog.handle}/${a.handle}`,
-  content: (a: Article, args: { truncateAt?: number | null }) => {
+  content: (a: Article, args: { truncateAt?: number | null }, ctx: Ctx) => tr.derive(ctx, "article", a.id, "body_html", (translated) => {
+    if (translated !== undefined) return truncate(htmlToText(translated), args.truncateAt);
     let text = articleText.get(a);
     if (text === undefined) articleText.set(a, (text = htmlToText(a.contentHtml)));
     return truncate(text, args.truncateAt);
-  },
-  contentHtml: (a: Article) => servedHtml(a, "contentHtml", a.contentHtml),
-  excerpt: (a: Article, args: any) => (a.excerpt ? truncate(htmlToText(a.excerpt), args.truncateAt) : null),
-  excerptHtml: (a: Article) => (a.excerpt ? servedHtml(a, "excerptHtml", /<[a-z][^>]*>/i.test(a.excerpt) ? a.excerpt : `<p>${a.excerpt}</p>`) : null),
+  }),
+  contentHtml: (a: Article, _args: unknown, ctx: Ctx) => translatedHtml(ctx, a, "article", a.id, "body_html", "contentHtml", () => servedHtml(a, "contentHtml", a.contentHtml)),
+  excerpt: (a: Article, args: any, ctx: Ctx) => tr.derive(ctx, "article", a.id, "summary_html", (translated) => {
+    const excerpt = translated ?? a.excerpt;
+    return excerpt ? truncate(htmlToText(excerpt), args.truncateAt) : null;
+  }),
+  excerptHtml: (a: Article, _args: unknown, ctx: Ctx) => tr.derive(ctx, "article", a.id, "summary_html", (translated) => {
+    const excerpt = translated ?? a.excerpt;
+    const field = translated === undefined ? "excerptHtml" : `excerptHtml:${ctx.language}`;
+    return excerpt ? servedHtml(a, field, /<[a-z][^>]*>/i.test(excerpt) ? excerpt : `<p>${excerpt}</p>`) : null;
+  }),
   publishedAt: (a: Article) => iso(a.publishedAt),
-  seo: (a: Article) => seo(a.seoTitle, a.seoDescription),
+  seo: (a: Article, _args: unknown, ctx: Ctx) => seoOf(ctx, "article", a),
   // Shopify lists tags alphabetically.
   tags: (a: Article) => [...a.tags].sort((x, y) => x.localeCompare(y, "en", { sensitivity: "base" })),
   comments: emptyList,
@@ -482,10 +517,14 @@ const POLICY_FIELDS: Record<string, string> = {
 };
 // No default subscription policy is served (deliberately absent pending our own text);
 // subscription rows keep id null so m1/v1-seeded shops read identically to m1/v1.
-export const policyNode = (p: Policy, ctx: Ctx) => ({
-  __typename: "ShopPolicy", id: p.kind === "subscription" ? null : gid("ShopPolicy", p.legacyId), title: p.title, handle: p.handle,
-  body: servedHtml(p, "body", p.bodyHtml), url: `${ORIGIN(ctx)}/policies/${p.handle}`,
-});
+export const policyNode = (p: Policy, ctx: Ctx) => {
+  const id = policyResourceId(p.kind);
+  return {
+    __typename: "ShopPolicy", id: p.kind === "subscription" ? null : gid("ShopPolicy", p.legacyId), title: tr.text(ctx, "shop_policy", id, "title", p.title), handle: p.handle,
+    body: translatedHtml(ctx, p, "shop_policy", id, "body", "body", () => servedHtml(p, "body", p.bodyHtml)),
+    url: `${ORIGIN(ctx)}/policies/${p.handle}`,
+  };
+};
 const policyField = (field: string) => async (_s: unknown, _a: unknown, ctx: Ctx) => {
   const hit = (await loaders(ctx).policies()).find((p) => p.kind === POLICY_FIELDS[field]);
   return hit ? policyNode(hit, ctx) : null;
@@ -638,7 +677,8 @@ async function search(ctx: Ctx, a: any) {
   // Reading from the end, the products needed are the `last` less the articles and pages at the end of the window (none when `before`
   // names a product; one that is not in the list leaves the window open to the end, where the last `last` products still hold the ones needed).
   const lastProducts = productCursor(a.before) != null ? a.last : Math.max(0, (a.last ?? 0) - (beforeContent ?? content.length));
-  const q: ProductListQuery = { search: a.query, filters: a.productFilters, sortKey: a.sortKey ?? "RELEVANCE", reverse: a.reverse };
+  const merchandising = types.includes("PRODUCT") && !emptySearch(a.query) ? await merchandise(ctx, a.query, a.sortKey, a.reverse) : {};
+  const q: ProductListQuery = { search: a.query, filters: a.productFilters, sortKey: a.sortKey ?? "RELEVANCE", reverse: a.reverse, ...merchandising };
   const w: ProductWindow = types.includes("PRODUCT")
     ? await port.listWindow(q, afterContent != null
       ? { before: productCursor(a.before), take: "start", count: 0 }
@@ -663,7 +703,7 @@ async function search(ctx: Ctx, a: any) {
   const nodes = items.map((item, offset) => item.kind === "Product"
     ? productNode(loaded.get((item.value as ProductRef).id)!)
     : { __typename: item.kind, ...(item.value as object), trackingParameters: `_pos=${firstPosition + offset}&_sid=${searchId}&_ss=r` });
-  const productQuery: ProductListQuery = { search: a.query, filters: a.productFilters };
+  const productQuery: ProductListQuery = { search: a.query, filters: a.productFilters, ...merchandising };
   return toConnection(nodes, cursors, pageInfo(cursors, r), { totalCount: total, productFilters: types.includes("PRODUCT") ? facets(ctx, productQuery, total === 0) : [] });
 }
 
@@ -782,10 +822,11 @@ const QueryRoot = {
     if (emptySearch(a.query)) return { articles: [], collections: [], pages: [], products: [], queries: [] };
     const port = catalog(ctx);
     const limit = a.limit ?? 10;
+    const merchandising = !a.types?.length || a.types.includes("PRODUCT") ? await merchandise(ctx, a.query, "RELEVANCE", false) : {};
     // Only the first `limit` products can be shown, so SQL stops there.
     const find = async (count: number, available?: boolean) => {
       if (count <= 0) return [];
-      const w = await port.listWindow({ search: a.query, sortKey: "RELEVANCE", filters: available == null ? [] : [{ available }] }, { take: "start", count, total: false });
+      const w = await port.listWindow({ search: a.query, sortKey: "RELEVANCE", ...merchandising, filters: available == null ? [] : [{ available }] }, { take: "start", count, total: false });
       return [...w.at.entries()].sort(([x], [y]) => x - y).map(([, ref]) => ref);
     };
     const mode = a.unavailableProducts ?? "HIDE";

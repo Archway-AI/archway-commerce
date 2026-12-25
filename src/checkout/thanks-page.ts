@@ -7,6 +7,7 @@ import { displayOrderName } from "../orders/name.ts";
 import { describePaymentMethod } from "./payment-method.ts";
 import type { PaymentMethod } from "./payment-method.ts";
 import { ASSET_PATH, esc, formatMoney, page, summaryHtml } from "./pages.ts";
+import { subtractMinor, sumMinor } from "../money/money.ts";
 import type { Brand } from "./pages.ts";
 import type { AnalyticsCheckout } from "./analytics-data.ts";
 import type { LineAttribute } from "../line-attributes.ts";
@@ -44,9 +45,13 @@ export type ThanksOrder = {
   paymentMethod?: PaymentMethod | null;
   /** The gift cards that paid part or all of `capturedMinor`, each with what it paid. The rest went through Stripe. */
   giftCards?: { lastCharacters: string; amountMinor: bigint }[];
+  /** Store credit redeemed toward this order. */
+  storeCreditMinor?: bigint;
   /** Gift cards this order bought (gift card products): the code is shown to the buyer here once the order is paid. */
   purchasedGiftCards?: { code: string; amountMinor: bigint }[];
   discountCodes?: string[];
+  /** Signed download links of the order's digital files (src/digital/store.ts buyerLinks); empty or absent when it owes none. */
+  downloads?: { filename: string; byteSize: number; url: string; remaining: number | null; expiresAt: string | null }[];
   lines: { title: string; variantTitle: string; quantity: number; unitPriceMinor: bigint; discountMinor: bigint; imageUrl?: string | null; imageAlt?: string | null; attributes?: LineAttribute[] }[];
 };
 
@@ -161,8 +166,10 @@ function detailsHtml(order: ThanksOrder): string {
   }
   // The payment: each tender, what it was made with when we know, and what it took. Nothing is said of money that was not taken.
   const gifts = order.giftCards ?? [];
-  const charged = order.capturedMinor - gifts.reduce((sum, g) => sum + g.amountMinor, 0n);
+  const storeCredit = order.storeCreditMinor ?? 0n;
+  const charged = subtractMinor(order.capturedMinor, sumMinor([...gifts.map((g) => g.amountMinor), storeCredit]));
   const tenders = gifts.map((g) => `Gift card ending in ${esc(g.lastCharacters)} &middot; ${m(g.amountMinor)}`);
+  if (storeCredit > 0n) tenders.push(`Store credit &middot; ${m(storeCredit)}`);
   if (charged > 0n || order.paymentMethod) {
     const how = order.paymentMethod ? esc(describePaymentMethod(order.paymentMethod)) : "";
     tenders.push([how, charged > 0n ? m(charged) : ""].filter(Boolean).join(" &middot; "));
@@ -175,6 +182,14 @@ function detailsHtml(order: ThanksOrder): string {
   return `<dl class="details">${rows.join("")}</dl>`;
 }
 
+/** The buyer's downloads: one link per file, with what is left of its cap and when it lapses. Shared by the thank-you and order status pages. */
+export function downloadsHtml(downloads: ThanksOrder["downloads"], id = "downloads-h"): string {
+  if (!downloads?.length) return "";
+  const size = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
+  const items = downloads.map((d) => `<li data-testid="download"><a href="${esc(d.url)}" rel="nofollow noopener" download>${esc(d.filename)}</a> <span class="muted">(${size(d.byteSize)}${d.remaining === null ? "" : `, ${d.remaining} download${d.remaining === 1 ? "" : "s"} left`}${d.expiresAt ? `, available until ${esc(d.expiresAt.slice(0, 10))}` : ""})</span></li>`);
+  return `<section class="box" aria-labelledby="${id}"><h2 id="${id}">Your downloads</h2><ul class="plain-list" data-testid="downloads">${items.join("")}</ul></section>`;
+}
+
 const TICK = '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M5.5 12.5l4.2 4.2L18.5 7.8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 export function thanksPage(order: ThanksOrder, ctx: ThanksContext): string {
@@ -184,7 +199,7 @@ export function thanksPage(order: ThanksOrder, ctx: ThanksContext): string {
   const summary = summaryHtml({
     currency: order.currency,
     lines: order.lines.map((l) => ({ title: l.title, variantTitle: l.variantTitle, quantity: l.quantity, lineMinor: l.unitPriceMinor * BigInt(l.quantity), imageUrl: l.imageUrl, imageAlt: l.imageAlt ?? l.title, attributes: l.attributes })),
-    subtotalMinor: order.subtotalMinor, discountMinor: order.discountMinor, discountCodes: order.discountCodes, shippingMinor: order.shippingMinor, taxesIncluded: order.taxesIncluded, taxMinor: order.taxMinor, tipMinor: order.tipMinor, totalMinor: order.totalMinor,
+    subtotalMinor: order.subtotalMinor, discountMinor: order.discountMinor, discountCodes: order.discountCodes, shippingMinor: order.shippingMinor, taxesIncluded: order.taxesIncluded, taxMinor: order.taxMinor, storeCreditMinor: order.storeCreditMinor, tipMinor: order.tipMinor, totalMinor: order.totalMinor,
   }).replace(' id="order-total" data-total', ' id="order-total"');
   // Only a confirmed order is mailed a confirmation, and only when this server really sends mail to that address.
   const mail = stage === "confirmed"
@@ -199,7 +214,7 @@ export function thanksPage(order: ThanksOrder, ctx: ThanksContext): string {
 <main id="main" class="form-col"><div class="thanks-col">
 <header class="thanks-head"><span class="tick">${TICK}</span><div><p class="eyebrow">Confirmation ${esc(displayOrderName(order))}</p><h1>${name ? `Thank you, ${esc(name)}!` : "Thank you!"}</h1></div></header>
 <section class="box" aria-labelledby="status-h"><h2 id="status-h">${STAGE_TITLE[stage]}</h2><p class="lead">${thanksLead(order)}</p>${mail}</section>
-<section class="box" aria-labelledby="details-h"><h2 id="details-h">Order details</h2>${detailsHtml(order)}${ctx.receiptUrl ? `<p><a href="${esc(ctx.receiptUrl)}">Print receipt</a></p>` : ""}</section>${ctx.blocks?.html.thank_you_after_details ?? ""}
+<section class="box" aria-labelledby="details-h"><h2 id="details-h">Order details</h2>${detailsHtml(order)}${ctx.receiptUrl ? `<p><a href="${esc(ctx.receiptUrl)}">Print receipt</a></p>` : ""}</section>${downloadsHtml(order.downloads)}${ctx.blocks?.html.thank_you_after_details ?? ""}
 <div class="thanks-foot"><p class="help">${help}</p><a class="button primary" href="${esc(ctx.storefrontUrl)}">Continue shopping</a></div>
 </div></main>
 <aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">

@@ -44,7 +44,7 @@ export default async function ReturnOrderPage({ params }: { params: Promise<{ id
   const variants: ExchangeVariant[] = [];
 
   return (
-    <Page title="Return items" breadcrumb={[back]} titleInContent subtitle={`Order #${order.number} for ${order.email}`}>
+    <Page title="Return items" breadcrumb={[back]} subtitle={`Order #${order.number} for ${order.email}`}>
       <ReturnOrder
         orderId={order.id}
         orderNumber={order.number}

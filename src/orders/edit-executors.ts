@@ -17,8 +17,8 @@ import { createBalanceLink, markEditPaid } from "./edit-balance.ts";
 import { settleEditTaxQuietly } from "./edit-tax.ts";
 import type { EditPayment } from "./edit-balance.ts";
 import {
-  addCustomInput, addCustomItem, approvedTerms, addDiscountInput, addLineDiscount, addVariant, addVariantInput, balanceOf, beginInput, beginSession, commitInput, commitSession, discardSession, getSession, removeDiscount,
-  quoteSession, sessionView, setQuantity, setQuantityInput,
+  addCustomInput, addCustomItem, addShippingLine, addShippingLineInput, approvedTerms, addDiscountInput, addLineDiscount, addVariant, addVariantInput, balanceOf, beginInput, beginSession, commitInput, commitSession, discardSession, getSession, removeDiscount, removeShippingLine,
+  quoteSession, sessionView, setQuantity, setQuantityInput, updateShippingLine, updateShippingLineInput,
 } from "./edit-session.ts";
 import { refundLegs, totalRoom } from "./payment-intents.ts";
 import { returnRefundClaims } from "./return-refund-balance.ts";
@@ -114,6 +114,18 @@ export function editExecutors(deps: { stripe?: StripePort; pay: EditPayment; pay
     },
     "cm.order_edit.remove_discount": async ({ db, orgId }, p) => {
       const done = await withTx(db, (tx) => removeDiscount(tx, orgId, text(p, "id"), text(p, "discountId"), new Date()));
+      return ok(200, await requoted(db, orgId, done.session.id));
+    },
+    "cm.order_edit.add_shipping_line": async ({ db, orgId }, p) => {
+      const done = await withTx(db, (tx) => addShippingLine(tx, orgId, text(p, "id"), addShippingLineInput(p.body), new Date()));
+      return ok(201, { ...(await requoted(db, orgId, done.session.id)), addedShippingLineId: done.shippingLineId });
+    },
+    "cm.order_edit.update_shipping_line": async ({ db, orgId }, p) => {
+      const done = await withTx(db, (tx) => updateShippingLine(tx, orgId, text(p, "id"), text(p, "shippingLineId"), updateShippingLineInput(p.body), new Date()));
+      return ok(200, await requoted(db, orgId, done.session.id));
+    },
+    "cm.order_edit.remove_shipping_line": async ({ db, orgId }, p) => {
+      const done = await withTx(db, (tx) => removeShippingLine(tx, orgId, text(p, "id"), text(p, "shippingLineId"), new Date()));
       return ok(200, await requoted(db, orgId, done.session.id));
     },
     /** Asks Stripe Tax for the order's tax again, for the edit as it stands now: the way out of a tax that is pending. Changes nothing else. */

@@ -447,6 +447,24 @@ export function validateDiscountFunctionOutput(
   stdout: string,
   allowedClasses: readonly FunctionDiscountClass[],
 ): ValidateOutputResult {
+  return validateOutput(stdout, (root) => {
+    const allowed = new Set<FunctionDiscountClass>(allowedClasses);
+    const operations = root.operations.map((op, i) => parseOperation(op, `output.operations[${i}]`, allowed));
+    const seen = new Set<string>();
+    operations.forEach((op, i) => {
+      if (seen.has(op.kind)) fail(`output.operations[${i}] repeats "${op.kind}"; each operation kind may appear once`);
+      seen.add(op.kind);
+    });
+    return { operations };
+  });
+}
+
+type Validated<T> =
+  | { ok: true; result: T; raw: Record<string, unknown> }
+  | { ok: false; errorCode: "INVALID_OUTPUT"; message: string };
+
+/** Parses stdout as `{ operations: [...] }` and hands the root to `parse`; any failure is INVALID_OUTPUT. */
+function validateOutput<T>(stdout: string, parse: (root: { operations: unknown[] }) => T): Validated<T> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -457,30 +475,164 @@ export function validateDiscountFunctionOutput(
       message: `Output is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
-
   try {
     const root = expectObject(parsed, "output");
     assertAllowedKeys(root, ROOT_KEYS, "output");
-    if (!Array.isArray(root.operations)) {
-      fail("output.operations must be an array");
-    }
-    const allowed = new Set<FunctionDiscountClass>(allowedClasses);
-    const operations = root.operations.map((op, i) => parseOperation(op, `output.operations[${i}]`, allowed));
-    const seen = new Set<string>();
-    operations.forEach((op, i) => {
-      if (seen.has(op.kind)) fail(`output.operations[${i}] repeats "${op.kind}"; each operation kind may appear once`);
-      seen.add(op.kind);
-    });
-    return {
-      ok: true,
-      result: { operations },
-      raw: root,
-    };
+    if (!Array.isArray(root.operations)) fail("output.operations must be an array");
+    return { ok: true, result: parse(root as { operations: unknown[] }), raw: root };
   } catch (error) {
-    return {
-      ok: false,
-      errorCode: "INVALID_OUTPUT",
-      message: error instanceof Error ? error.message : String(error),
-    };
+    return { ok: false, errorCode: "INVALID_OUTPUT", message: error instanceof Error ? error.message : String(error) };
   }
+}
+
+// ---- cart.delivery-options.discounts.generate.run (CartDeliveryOptionsDiscountsGenerateRunResult) ----
+
+export type DeliveryDiscountTarget = { deliveryOption: { handle: string } } | { deliveryGroup: { id: string } };
+
+export type DeliveryDiscountCandidate = {
+  message: string | null;
+  targets: DeliveryDiscountTarget[];
+  value: OrderDiscountValue;
+  associatedDiscountCode: { code: string } | null;
+};
+
+export type DeliveryDiscountSelectionStrategy = "ALL" | "FIRST" | "MAXIMUM";
+
+export type ValidatedDeliveryDiscountResult = {
+  operations: { selectionStrategy: DeliveryDiscountSelectionStrategy; candidates: DeliveryDiscountCandidate[] }[];
+};
+
+const DELIVERY_OPERATION_KEYS = new Set(["deliveryDiscountsAdd"]);
+const DELIVERY_STRATEGIES = new Set<string>(["ALL", "FIRST", "MAXIMUM"]);
+const DELIVERY_TARGET_KEYS = new Set(["deliveryOption", "deliveryGroup"]);
+
+function nonEmptyString(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) fail(`${path} must be a non-empty string`);
+  return value;
+}
+
+function parseDeliveryTarget(raw: unknown, path: string): DeliveryDiscountTarget {
+  const obj = expectObject(raw, path);
+  assertAllowedKeys(obj, DELIVERY_TARGET_KEYS, path);
+  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined && obj[k] !== null);
+  if (keys.length !== 1) fail(`${path} must specify exactly one of "deliveryOption" or "deliveryGroup"`);
+  if (keys[0] === "deliveryOption") {
+    const option = expectObject(obj.deliveryOption, `${path}.deliveryOption`);
+    assertAllowedKeys(option, new Set(["handle"]), `${path}.deliveryOption`);
+    return { deliveryOption: { handle: nonEmptyString(option.handle, `${path}.deliveryOption.handle`) } };
+  }
+  const group = expectObject(obj.deliveryGroup, `${path}.deliveryGroup`);
+  assertAllowedKeys(group, new Set(["id"]), `${path}.deliveryGroup`);
+  return { deliveryGroup: { id: nonEmptyString(group.id, `${path}.deliveryGroup.id`) } };
+}
+
+function parseDeliveryCandidate(raw: unknown, path: string): DeliveryDiscountCandidate {
+  const obj = expectObject(raw, path);
+  assertAllowedKeys(obj, PRODUCT_CANDIDATE_KEYS, path);
+  if (!Array.isArray(obj.targets) || obj.targets.length === 0) fail(`${path}.targets must be a non-empty array`);
+  return {
+    message: parseOptionalMessage(obj.message, `${path}.message`),
+    targets: obj.targets.map((t, i) => parseDeliveryTarget(t, `${path}.targets[${i}]`)),
+    value: parseOrderValue(obj.value, `${path}.value`),
+    associatedDiscountCode: parseOptionalAssociatedCode(obj.associatedDiscountCode, `${path}.associatedDiscountCode`),
+  };
+}
+
+/** Strictly validates stdout of a `cart.delivery-options.discounts.generate.run` function: `deliveryDiscountsAdd` operations only. */
+export function validateDeliveryDiscountOutput(stdout: string): Validated<ValidatedDeliveryDiscountResult> {
+  return validateOutput(stdout, (root) => {
+    if (root.operations.length > 1) fail("output.operations may hold one deliveryDiscountsAdd operation");
+    return {
+      operations: root.operations.map((raw, i) => {
+        const path = `output.operations[${i}]`;
+        const obj = expectObject(raw, path);
+        assertAllowedKeys(obj, DELIVERY_OPERATION_KEYS, path);
+        const opPath = `${path}.deliveryDiscountsAdd`;
+        const op = expectObject(obj.deliveryDiscountsAdd, opPath);
+        assertAllowedKeys(op, ADD_OP_KEYS, opPath);
+        if (typeof op.selectionStrategy !== "string" || !DELIVERY_STRATEGIES.has(op.selectionStrategy)) {
+          fail(`${opPath}.selectionStrategy must be one of ALL, FIRST, or MAXIMUM`);
+        }
+        if (!Array.isArray(op.candidates)) fail(`${opPath}.candidates must be an array`);
+        return {
+          selectionStrategy: op.selectionStrategy as DeliveryDiscountSelectionStrategy,
+          candidates: op.candidates.map((c, j) => parseDeliveryCandidate(c, `${opPath}.candidates[${j}]`)),
+        };
+      }),
+    };
+  });
+}
+
+// ---- purchase.delivery-customization.run and purchase.payment-customization.run ----
+
+/** One customization operation on the item named by `ref` (a delivery option handle, or a payment method id). */
+export type CustomizationOperation =
+  | { kind: "hide"; ref: string }
+  | { kind: "rename"; ref: string; title: string }
+  | { kind: "move"; ref: string; index: number };
+
+type CustomizationShape = { ref: string; title: string; placements?: true };
+
+const MAX_TITLE_LENGTH = 255;
+
+function parseCustomizationOutput(stdout: string, shape: CustomizationShape): Validated<CustomizationOperation[]> {
+  const hideKeys = new Set([shape.ref, ...(shape.placements ? ["placements"] : [])]);
+  return validateOutput(stdout, (root) =>
+    root.operations.map((raw, i): CustomizationOperation => {
+      const path = `output.operations[${i}]`;
+      const obj = expectObject(raw, path);
+      assertAllowedKeys(obj, new Set(["hide", "rename", "move"]), path);
+      const keys = Object.keys(obj).filter((k) => obj[k] !== undefined && obj[k] !== null);
+      if (keys.length !== 1) fail(`${path} must specify exactly one of "hide", "rename" or "move"`);
+      const kind = keys[0] as CustomizationOperation["kind"];
+      const opPath = `${path}.${kind}`;
+      const op = expectObject(obj[kind], opPath);
+      assertAllowedKeys(op, kind === "hide" ? hideKeys : new Set([shape.ref, kind === "rename" ? shape.title : "index"]), opPath);
+      const ref = nonEmptyString(op[shape.ref], `${opPath}.${shape.ref}`);
+      if (kind === "hide") {
+        if (op.placements !== undefined && op.placements !== null) parseNonEmptyStringArray(op.placements, `${opPath}.placements`);
+        return { kind, ref };
+      }
+      if (kind === "rename") {
+        const title = nonEmptyString(op[shape.title], `${opPath}.${shape.title}`);
+        if (title.length > MAX_TITLE_LENGTH) fail(`${opPath}.${shape.title} exceeds maximum length of ${MAX_TITLE_LENGTH} characters`);
+        return { kind, ref, title };
+      }
+      const index = op.index;
+      if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) fail(`${opPath}.index must be a non-negative integer`);
+      return { kind, ref, index };
+    }));
+}
+
+/** `{ operations: [{ hide: { deliveryOptionHandle } } | { rename: { deliveryOptionHandle, title } } | { move: { deliveryOptionHandle, index } }] }` */
+export const validateDeliveryCustomizationOutput = (stdout: string) =>
+  parseCustomizationOutput(stdout, { ref: "deliveryOptionHandle", title: "title" });
+
+/** `{ operations: [{ hide: { paymentMethodId, placements? } } | { rename: { paymentMethodId, name } } | { move: { paymentMethodId, index } }] }` */
+export const validatePaymentCustomizationOutput = (stdout: string) =>
+  parseCustomizationOutput(stdout, { ref: "paymentMethodId", title: "name", placements: true });
+
+/**
+ * Applies customization operations to `items` in Shopify's order: every hide, then every rename, then every move in the order given.
+ * An operation naming an item that is not offered is ignored. Never adds an item, so a function cannot invent a rate or a method.
+ */
+export function applyCustomizations<T>(
+  items: readonly T[],
+  ops: readonly CustomizationOperation[],
+  refOf: (item: T) => string,
+  rename: (item: T, title: string) => T,
+): T[] {
+  const hidden = new Set(ops.flatMap((op) => (op.kind === "hide" ? [op.ref] : [])));
+  let out = items.filter((item) => !hidden.has(refOf(item)));
+  for (const op of ops) {
+    if (op.kind === "rename") out = out.map((item) => (refOf(item) === op.ref ? rename(item, op.title) : item));
+  }
+  for (const op of ops) {
+    if (op.kind !== "move") continue;
+    const from = out.findIndex((item) => refOf(item) === op.ref);
+    if (from < 0) continue;
+    const [item] = out.splice(from, 1);
+    out.splice(Math.min(op.index, out.length), 0, item);
+  }
+  return out;
 }

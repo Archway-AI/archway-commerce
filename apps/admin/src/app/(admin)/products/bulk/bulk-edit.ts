@@ -1,19 +1,164 @@
 import type { ProductSummary, VariantDetail } from "../../../../lib/engine-types.ts";
 import { fractionDigitsForCurrency } from "../../../../lib/format.ts";
 
-type BulkVariant = VariantDetail & { version: number; currency: string; taxable: boolean; hsCode: string | null };
+type BulkVariant = VariantDetail & {
+  version: number;
+  currency: string;
+  taxable: boolean;
+  hsCode: string | null;
+  barcode?: string | null;
+  costMinor?: string | number | null;
+  inventoryTracked?: boolean;
+  requiresShipping?: boolean;
+};
 export type BulkProduct = Omit<ProductSummary, "variants"> & { variants: BulkVariant[] };
 
-const productFields = { title: "Product title", status: "Status", vendor: "Vendor", productType: "Product type", tags: "Tags" };
+const productFields = {
+  title: "Product title",
+  status: "Status",
+  categoryId: "Category",
+  vendor: "Vendor",
+  productType: "Product type",
+  tags: "Tags",
+  seoTitle: "SEO title",
+  seoDescription: "SEO description",
+};
 export const fields = {
-  ...productFields, sku: "Variant SKU", priceMinor: "Price", compareAtPriceMinor: "Compare-at price",
-  taxable: "Taxable", inventoryPolicy: "Inventory policy", weight: "Weight (g)", hsCode: "HS code",
+  ...productFields,
+  sku: "Variant SKU",
+  barcode: "Barcode",
+  priceMinor: "Price",
+  compareAtPriceMinor: "Compare-at price",
+  costMinor: "Cost per item",
+  taxable: "Taxable",
+  inventoryTracked: "Track quantity",
+  inventoryPolicy: "Inventory policy",
+  requiresShipping: "Requires shipping",
+  weight: "Weight (g)",
+  hsCode: "HS code",
 };
 export type Field = keyof typeof fields;
 export const columns = Object.keys(fields) as Field[];
+export const DEFAULT_HIDDEN_COLUMNS: readonly Field[] = [
+  "productType",
+  "tags",
+  "seoTitle",
+  "seoDescription",
+  "sku",
+  "barcode",
+  "compareAtPriceMinor",
+  "costMinor",
+  "taxable",
+  "inventoryTracked",
+  "inventoryPolicy",
+  "requiresShipping",
+  "weight",
+  "hsCode",
+];
+export const COLUMN_GROUPS: readonly { group: string; fields: readonly Field[] }[] = [
+  { group: "General", fields: ["title", "status", "categoryId", "vendor", "productType", "tags"] },
+  { group: "Pricing", fields: ["priceMinor", "compareAtPriceMinor", "costMinor", "taxable"] },
+  { group: "Inventory", fields: ["sku", "barcode", "inventoryTracked", "inventoryPolicy"] },
+  { group: "Shipping", fields: ["requiresShipping", "weight", "hsCode"] },
+  { group: "SEO", fields: ["seoTitle", "seoDescription"] },
+];
+export type BulkCategoryOption = { id: string; name: string };
+
+/** Merges store taxonomy categories with any category labels carried on the loaded products. */
+export function categoryOptionsForBulk(
+  products: readonly BulkProduct[],
+  categories: readonly BulkCategoryOption[] = [],
+): BulkCategoryOption[] {
+  const hasLabels = categories.length > 0 || products.some((p) => Boolean(p.categoryName));
+  if (!hasLabels) return [];
+  const byId = new Map<string, string>();
+  for (const cat of categories) {
+    if (cat.id) byId.set(cat.id, cat.name || cat.id);
+  }
+  for (const product of products) {
+    if (product.categoryId && !byId.has(product.categoryId)) {
+      byId.set(product.categoryId, product.categoryName || product.categoryId);
+    }
+  }
+  return [...byId.entries()]
+    .map(([id, name]) => ({ id, name }))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+}
 type Cells = Partial<Record<Field, string>>;
 export type GridRow = { product: BulkProduct; variant: BulkVariant | undefined; values: Cells };
 export type Edits = Record<number, Cells>;
+export type CellSelection = { field: Field; anchorRow: number; focusRow: number };
+
+export function toggleCollapsedProduct(collapsed: ReadonlySet<string>, productId: string): Set<string> {
+  const next = new Set(collapsed);
+  if (next.has(productId)) next.delete(productId);
+  else next.add(productId);
+  return next;
+}
+
+export function visibleGridRows(
+  rows: readonly GridRow[],
+  collapsedProducts: ReadonlySet<string>,
+): Array<{ row: GridRow; index: number; isFirstVariant: boolean; variantCount: number; collapsed: boolean }> {
+  const result: Array<{ row: GridRow; index: number; isFirstVariant: boolean; variantCount: number; collapsed: boolean }> = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    const isFirstVariant = index === 0 || rows[index - 1]!.product.id !== row.product.id;
+    const collapsed = collapsedProducts.has(row.product.id);
+    if (!isFirstVariant && collapsed) continue;
+    result.push({ row, index, isFirstVariant, variantCount: row.product.variants.length, collapsed });
+  }
+  return result;
+}
+
+export function selectionBounds(sel: CellSelection | null): { field: Field; start: number; end: number } | null {
+  if (!sel) return null;
+  return { field: sel.field, start: Math.min(sel.anchorRow, sel.focusRow), end: Math.max(sel.anchorRow, sel.focusRow) };
+}
+
+export function applyFillRange(rows: readonly GridRow[], edits: Edits, field: Field, fromRow: number, toRow: number, value: string): Edits {
+  const start = Math.max(0, Math.min(fromRow, toRow));
+  const end = Math.min(rows.length - 1, Math.max(fromRow, toRow));
+  let next: Edits | null = null;
+  for (let i = start; i <= end; i += 1) {
+    if (rows[i]?.values[field] === undefined) continue;
+    const current = edits[i]?.[field] ?? rows[i]!.values[field];
+    if (current === value) continue;
+    next ??= { ...edits };
+    next[i] = { ...next[i], [field]: value };
+  }
+  return next ?? edits;
+}
+
+export function applyPasteGrid(
+  rows: readonly GridRow[],
+  edits: Edits,
+  visibleColumns: readonly Field[],
+  startRow: number,
+  startField: Field,
+  clipboardText: string,
+): { edits: Edits; applied: number } {
+  if (!/[\t\r\n]/.test(clipboardText)) return { edits, applied: 0 };
+  const startCol = visibleColumns.indexOf(startField);
+  if (startCol < 0) return { edits, applied: 0 };
+  const lines = clipboardText.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+  let next: Edits | null = null;
+  let applied = 0;
+  for (let rOff = 0; rOff < lines.length; rOff += 1) {
+    const rowIdx = startRow + rOff;
+    const row = rows[rowIdx];
+    if (!row) break;
+    const cells = lines[rOff]!.split("\t");
+    for (let cOff = 0; cOff < cells.length; cOff += 1) {
+      const field = visibleColumns[startCol + cOff];
+      if (!field || row.values[field] === undefined) continue;
+      next ??= { ...edits };
+      next[rowIdx] = { ...next[rowIdx], [field]: cells[cOff]! };
+      applied += 1;
+    }
+  }
+  return { edits: next ?? edits, applied };
+}
 
 // Split and join digits directly so a major-unit decimal never passes through floating-point arithmetic.
 function displayAmount(value: string | number | null | undefined, currency: string) {
@@ -38,14 +183,19 @@ export function gridRows(products: BulkProduct[]): GridRow[] {
     return variants.map((variant, index) => {
       const values: Cells = index === 0 ? {
         title: product.title, status: product.status, vendor: product.vendor ?? "",
-        productType: product.productType ?? "", tags: product.tags?.join(", ") ?? "",
+        productType: product.productType ?? "", categoryId: product.categoryId ?? "",
+        tags: product.tags?.join(", ") ?? "", seoTitle: product.seoTitle ?? "", seoDescription: product.seoDescription ?? "",
       } : {};
       if (variant) {
         values.sku = variant.sku ?? "";
+        values.barcode = variant.barcode ?? "";
         values.priceMinor = displayAmount(variant.priceMinor, variant.currency);
         values.compareAtPriceMinor = displayAmount(variant.compareAtMinor, variant.currency);
+        values.costMinor = displayAmount(variant.costMinor, variant.currency);
         values.taxable = variant.taxable ? "Yes" : "No";
+        values.inventoryTracked = variant.inventoryTracked === false ? "No" : "Yes";
         values.inventoryPolicy = variant.inventoryPolicy ?? "deny";
+        values.requiresShipping = variant.requiresShipping === false ? "No" : "Yes";
         values.weight = String(variant.weightGrams ?? "");
         values.hsCode = variant.hsCode ?? "";
       }
@@ -62,8 +212,9 @@ export function cellError(field: Field, value: string, currency: string) {
   const text = value.trim();
   switch (field) {
     case "compareAtPriceMinor":
+    case "costMinor":
     case "priceMinor":
-      if (field === "compareAtPriceMinor" && !text) return;
+      if ((field === "compareAtPriceMinor" || field === "costMinor") && !text) return;
       if (minorUnits(text, currency) === null) return `Enter a nonnegative ${currency} amount with up to ${fractionDigitsForCurrency(currency)} decimal places.`;
       return;
     case "weight":
@@ -77,6 +228,9 @@ export function cellError(field: Field, value: string, currency: string) {
       if (tags.length > 250 || tags.some((tag) => tag.length > 255 || /\p{Cc}/u.test(tag))) return "Use up to 250 comma-separated tags of 255 characters each without control characters.";
       return;
     }
+    case "seoDescription":
+      if (text.length > 500) return "Use 500 characters or fewer.";
+      return;
     default:
       if (field === "title" && !text) return "Enter a title.";
       if (text.length > 255) return "Use 255 characters or fewer.";
@@ -110,16 +264,21 @@ export function prepareBatch(rows: GridRow[], edits: Edits) {
         continue;
       }
       if (field in productFields) {
-        patch[field] = field === "tags" ? splitTags(value) : value;
+        if (field === "tags") patch[field] = splitTags(value);
+        else if (field === "categoryId" || field === "seoTitle" || field === "seoDescription") patch[field] = value || null;
+        else patch[field] = value;
       } else if (variant) {
         detail ??= { variantId: variant.id, expectedVersion: variant.version };
         switch (field) {
           case "priceMinor":
           case "compareAtPriceMinor":
-            detail[field] = minorUnits(value, variant.currency);
+          case "costMinor":
+            detail[field] = value ? minorUnits(value, variant.currency) : null;
             break;
           case "taxable":
-            detail.taxable = value === "Yes";
+          case "inventoryTracked":
+          case "requiresShipping":
+            detail[field] = value === "Yes";
             break;
           case "weight":
             detail.weight = value ? Number(value) : null;

@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { ArrowLeft, ChevronDown, ChevronUp, type LucideIcon } from "lucide-react";
+import { ChevronDown, ChevronUp } from "lucide-react";
+import { FramePage } from "./frame-page.tsx";
 import { PageMoreMenu } from "./page-more-menu.tsx";
 
 export type Crumb = { label: string; href?: string | undefined };
@@ -12,6 +13,7 @@ export type PageAction = {
   href: string;
   disabled?: boolean | undefined;
   tone?: "danger" | undefined;
+  variant?: "quiet" | "outline" | "secondary" | undefined;
 };
 
 export const BUTTON_PRIMARY =
@@ -20,20 +22,16 @@ export const BUTTON_SECONDARY =
   "inline-flex items-center min-h-8 gap-1.5 rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 py-1 text-[13px] font-medium text-fg hover:bg-hover disabled:opacity-50";
 
 export type PageProps = {
-  /** List pages: the page name beside its icon. Detail pages: the item's name, after "Parent /" in the header. */
+  /** The page's name, or the item's name on a detail page. The title bar shows it (frame-page.tsx). */
   title: string;
-  /** Detail pages: the parent list, shown as a back arrow and its name. Giving it makes this a detail page. */
+  /** Detail pages: the parent list, which the title bar links back to. Giving it makes this a detail page. */
   breadcrumb?: readonly Crumb[] | undefined;
-  /** List pages: the icon before the name (lucide). */
-  icon?: LucideIcon | undefined;
-  /** A picker beside the name, like "All locations". */
+  /** A picker at the top of the page, like "All locations". */
   context?: ReactNode | undefined;
-  /** Detail pages whose big title sits in the content (orders: "#1001" with badges). The header then shows only the back arrow and the parent. */
-  titleInContent?: boolean | undefined;
-  /** Status badges beside the title. */
+  /** Status badges at the top of the page. */
   badges?: ReactNode | undefined;
   subtitle?: string | undefined;
-  /** The one dark button. */
+  /** The one filled button. */
   primary?: PageAction | ReactNode | undefined;
   /** Light buttons beside it. */
   secondary?: readonly (PageAction | ReactNode)[] | undefined;
@@ -42,6 +40,8 @@ export type PageProps = {
   /** Previous and next record on detail pages. A missing href renders the arrow disabled. */
   prevHref?: string | undefined;
   nextHref?: string | undefined;
+  /** Stretch edge-to-edge even when breadcrumb is present (used by spreadsheet bulk editors). */
+  fullWidth?: boolean | undefined;
   children?: ReactNode | undefined;
 };
 
@@ -67,7 +67,7 @@ function ActionLink({ a, className }: { a: PageAction; className: string }) {
     );
   }
   return (
-    <Link href={a.href} data-archway-action={a.action} className={className}>
+    <Link href={a.href} prefetch={false} data-archway-action={a.action} className={className}>
       {a.label}
     </Link>
   );
@@ -76,6 +76,16 @@ function ActionLink({ a, className }: { a: PageAction; className: string }) {
 /** The header button looks like plain text until hover. */
 export const BUTTON_QUIET =
   "inline-flex items-center min-h-8 gap-1.5 rounded-[var(--radius-sm)] px-2.5 py-1 text-[13px] font-medium text-fg hover:bg-hover disabled:opacity-50";
+
+/** Subtle ghost/outline header button: hairline border, transparent fill, crisp hover. */
+export const BUTTON_OUTLINE =
+  "inline-flex items-center min-h-8 gap-1.5 whitespace-nowrap rounded-[var(--radius-sm)] border border-line bg-transparent px-3 py-1 text-[13px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover disabled:opacity-50";
+
+function secondaryActionClass(variant: PageAction["variant"]): string {
+  if (variant === "outline") return BUTTON_OUTLINE;
+  if (variant === "secondary") return BUTTON_SECONDARY;
+  return BUTTON_QUIET;
+}
 
 function RecordArrow({ href, dir }: { href: string | undefined; dir: "prev" | "next" }) {
   const label = dir === "prev" ? "Previous record" : "Next record";
@@ -89,83 +99,47 @@ function RecordArrow({ href, dir }: { href: string | undefined; dir: "prev" | "n
     );
   }
   return (
-    <Link href={href} aria-label={label} className={`${cls} rounded-[var(--radius-sm)] hover:bg-hover`}>
+    <Link href={href} prefetch={false} aria-label={label} className={`${cls} rounded-[var(--radius-sm)] hover:bg-hover`}>
       <Icon className="size-4" aria-hidden />
     </Link>
   );
 }
 
 /**
- * List pages group the icon and name on the left and actions on the right.
- * Detail pages: a back arrow and the parent's name (then "/ item name"); Refund-style buttons, "More actions" and record arrows at the right.
- * There is no breadcrumb bar above it.
+ * Every page inside the shared menu. The title bar has the title and the way back; this draws what belongs to the page itself:
+ * a picker or badges and the description on the left, and the buttons, "More actions" and record arrows on the right.
  */
-export function Page({
-  title,
-  breadcrumb,
-  icon: Icon,
-  context,
-  titleInContent,
-  badges,
-  subtitle,
-  primary,
-  secondary,
-  more,
-  prevHref,
-  nextHref,
-  children,
-}: PageProps) {
+export function Page({ title, breadcrumb, context, badges, subtitle, primary, secondary, more, prevHref, nextHref, fullWidth, children }: PageProps) {
   const hasRecordNav = prevHref !== undefined || nextHref !== undefined;
   const parent = breadcrumb?.at(-1);
-  const detail = parent !== undefined;
+  const hasActions = Boolean(secondary?.length || more?.length || primary !== undefined || hasRecordNav);
+  const hasLead = Boolean(context || badges || subtitle);
   return (
-    <div className={detail ? "mx-auto w-full min-w-0 max-w-[1000px]" : "min-w-0"}>
-      <header className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          {detail ? (
-            <nav aria-label="Back" className="flex min-w-0 items-center gap-2 text-[13px] font-semibold text-fg">
-              <Link href={parent.href ?? "/"} aria-label={`Back to ${parent.label}`} className="inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] hover:bg-hover">
-                <ArrowLeft className="size-4" aria-hidden />
-              </Link>
-              <Link href={parent.href ?? "/"} className="hover:underline">{parent.label}</Link>
-              {titleInContent ? null : (
-                <>
-                  <span className="text-dim" aria-hidden>/</span>
-                  <h1 className="truncate text-[13px] font-semibold">{title}</h1>
-                  {badges}
-                </>
+    <div className={parent && !fullWidth ? "mx-auto w-full min-w-0 max-w-[1000px]" : "w-full min-w-0"}>
+      <FramePage title={title} back={parent} />
+      {(hasLead || hasActions) && (
+        <header className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+          {hasLead && (
+            <div className="min-w-0 flex-1 basis-60 space-y-1">
+              {(context || badges) && <div className="flex flex-wrap items-center gap-1.5">{context}{badges}</div>}
+              {subtitle && <p className="text-xs text-muted">{subtitle}</p>}
+            </div>
+          )}
+          {hasActions && (
+            <div data-testid="page-actions" className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+              {secondary?.map((a, i) => (isAction(a) ? <ActionLink key={a.label} a={a} className={secondaryActionClass(a.variant)} /> : <span key={i}>{a}</span>))}
+              {more && more.length > 0 && <PageMoreMenu items={more} />}
+              {primary !== undefined && (isAction(primary) ? <ActionLink a={primary} className={BUTTON_PRIMARY} /> : primary)}
+              {hasRecordNav && (
+                <span className="ml-1 flex items-center">
+                  <RecordArrow href={prevHref} dir="prev" />
+                  <RecordArrow href={nextHref} dir="next" />
+                </span>
               )}
-            </nav>
-          ) : (
-            <>
-              {Icon && <Icon className="size-4 shrink-0 text-fg" aria-hidden />}
-              <h1 className="text-[15px] font-semibold tracking-tight text-fg">{title}</h1>
-              {context}
-            </>
+            </div>
           )}
-        </div>
-        <div data-testid="page-actions" className="flex flex-wrap items-center justify-end gap-1.5">
-          {secondary?.map((a, i) => (isAction(a) ? <ActionLink key={a.label} a={a} className={BUTTON_QUIET} /> : <span key={i}>{a}</span>))}
-          {more && more.length > 0 && <PageMoreMenu items={more} />}
-          {primary !== undefined && (isAction(primary) ? <ActionLink a={primary} className={BUTTON_PRIMARY} /> : primary)}
-          {hasRecordNav && (
-            <span className="ml-1 flex items-center">
-              <RecordArrow href={prevHref} dir="prev" />
-              <RecordArrow href={nextHref} dir="next" />
-            </span>
-          )}
-        </div>
-      </header>
-      {detail && titleInContent && (
-        <div className="mb-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold tracking-tight text-fg">{title}</h1>
-            {badges}
-          </div>
-          {subtitle && <p className="mt-1 text-xs text-muted">{subtitle}</p>}
-        </div>
+        </header>
       )}
-      {!detail && subtitle && <p className="-mt-1 mb-3 text-xs text-muted">{subtitle}</p>}
       {children}
     </div>
   );

@@ -18,6 +18,7 @@ import {
   LABEL_STATUS,
   labelDownload,
   providerName,
+  adjustmentSummary,
   type LabelFormat,
   type LabelOp,
   type LabelOutcome,
@@ -149,6 +150,22 @@ function LabelRow({ orderId, label, currency, timeZone, showDirection }: { order
       )}
       {label.status === "pending" && <p className="text-xs text-muted">The purchase has not finished. Resume it to check with the provider.</p>}
       {label.status === "purchased_unreadable" && <p className="text-xs text-muted">Postage was purchased. Resume to retrieve the label details.</p>}
+      {label.adjustments.length > 0 && (
+        <ul className="space-y-0.5 text-xs" aria-label="Carrier adjustments" data-testid="label-adjustments">
+          {label.adjustments.map((a) => {
+            const s = adjustmentSummary(a);
+            const money = formatMoney(s.amountMinor, a.currency);
+            return (
+              <li key={a.id} className="text-muted" data-testid="label-adjustment" data-adjustment-kind={s.kind}>
+                <span className="font-medium text-fg">{s.kind === "credit" ? `Carrier credit -${money}` : s.kind === "surcharge" ? `Carrier surcharge +${money}` : `Carrier adjustment ${money}`}</span>
+                {s.reason ? ` · ${s.reason}` : ""}
+                {s.weight ? ` · ${s.weight}` : ""}
+                {` · ${formatDateTime(a.createdAt, timeZone)}`}
+              </li>
+            );
+          })}
+        </ul>
+      )}
       <NoticeView notice={notice} />
       <ConfirmDialog
         open={confirming}

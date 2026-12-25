@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { BarChart3, Download, FileSpreadsheet, Search } from "lucide-react";
+import { BarChart3, Download, Search } from "lucide-react";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, Page } from "../../../components/page.tsx";
 import { EmptyState, StatusBadge } from "../../../components/ui.tsx";
 import {
@@ -10,7 +10,7 @@ import {
   resolveDateRange,
 } from "../../../lib/analytics-helpers.ts";
 import { engineOrgFetch } from "../../../lib/engine.ts";
-import type { ReportCatalogResponse } from "../../../lib/engine-types.ts";
+import type { CustomReportRecord, ReportCatalogResponse } from "../../../lib/engine-types.ts";
 import { requireServerSession } from "../../../lib/principal.ts";
 import { NativeSelect } from "../../../components/ui/native-select.tsx";
 
@@ -39,8 +39,12 @@ export default async function ReportsLibraryPage({
   const q = (params.q ?? "").trim();
   const { preset, from, to } = resolveDateRange(params);
 
-  const catalogRes = await engineOrgFetch<ReportCatalogResponse>(session, "/reports");
+  const [catalogRes, customRes] = await Promise.all([
+    engineOrgFetch<ReportCatalogResponse>(session, "/reports"),
+    engineOrgFetch<{ reports: CustomReportRecord[] }>(session, "/reports/custom"),
+  ]);
   const allReports = catalogRes.ok ? catalogRes.data.reports : [];
+  const customReports = customRes.ok ? customRes.data.reports : [];
 
   const filtered = allReports.filter((r) => {
     if (activeCategory !== "All" && r.category !== activeCategory) return false;
@@ -72,15 +76,17 @@ export default async function ReportsLibraryPage({
   return (
     <Page
       title="Reports"
-      icon={FileSpreadsheet}
       subtitle={`${allReports.length} reports · Date window ${formatCalendarDate(from)} – ${formatCalendarDate(to)}`}
       primary={
-        <Link href={`/analytics?preset=${encodeURIComponent(preset)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`} className={BUTTON_PRIMARY}>
+        <Link href={`/analytics?preset=${encodeURIComponent(preset)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`} prefetch={false} className={BUTTON_PRIMARY}>
           <BarChart3 className="size-4" aria-hidden="true" />
           Analytics overview
         </Link>
       }
-      secondary={[<Link key="briefing" href="/reports/briefing" className={BUTTON_SECONDARY}>Traffic and orders</Link>]}
+      secondary={[
+        <Link key="new" href="/reports/custom/new" prefetch={false} className={BUTTON_SECONDARY}>New custom report</Link>,
+        <Link key="briefing" href="/reports/briefing" prefetch={false} className={BUTTON_SECONDARY}>Traffic and orders</Link>,
+      ]}
     >
     <div className="space-y-5">
       {!catalogRes.ok && (
@@ -99,6 +105,7 @@ export default async function ReportsLibraryPage({
                 <Link
                   key={cat}
                   href={tabHref(cat)}
+                  prefetch={false}
                   role="tab"
                   aria-selected={active}
                   className={`rounded-[var(--radius-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
@@ -159,6 +166,7 @@ export default async function ReportsLibraryPage({
               action={
                 <Link
                   href="/reports"
+                  prefetch={false}
                   className="inline-flex min-h-8 items-center justify-center rounded-[var(--radius-sm)] bg-primary px-3 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover"
                 >
                   Show all reports
@@ -185,7 +193,7 @@ export default async function ReportsLibraryPage({
                   return (
                     <tr key={report.slug} className="hover:bg-hover">
                       <td className="px-4 py-2.5">
-                        <Link href={openHref} className="font-medium text-fg underline-offset-4 hover:underline">
+                        <Link href={openHref} prefetch={false} className="font-medium text-fg underline-offset-4 hover:underline">
                           {report.name}
                         </Link>
                       </td>
@@ -211,6 +219,28 @@ export default async function ReportsLibraryPage({
               </tbody>
             </table>
           </div>
+        )}
+      </section>
+
+      <section id="custom-reports" className="mt-5 overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
+        <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
+          <h2 className="text-sm font-semibold text-fg">Custom reports</h2>
+          <Link href="/reports/custom/new" prefetch={false} className="text-xs font-medium text-muted hover:text-fg">New custom report</Link>
+        </div>
+        {customReports.length === 0 ? (
+          <p className="px-4 py-4 text-xs text-muted">No saved custom reports. Build one from sales, orders, products or inventory.</p>
+        ) : (
+          <ul className="divide-y divide-line">
+            {customReports.map((r) => (
+              <li key={r.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                <div className="min-w-0">
+                  <Link href={`/reports/custom/${r.id}`} prefetch={false} className="font-medium text-fg underline-offset-4 hover:underline">{r.name}</Link>
+                  {r.description && <p className="truncate text-xs text-muted">{r.description}</p>}
+                </div>
+                <StatusBadge label={r.dataset} tone="neutral" />
+              </li>
+            ))}
+          </ul>
         )}
       </section>
     </div>

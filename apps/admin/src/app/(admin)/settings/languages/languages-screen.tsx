@@ -12,6 +12,7 @@ import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../components/page.ts
 import { EmptyState, StatusBadge } from "../../../../components/ui.tsx";
 import { RowMenu, type RowMenuItem } from "../apps/row-menu.tsx";
 import { buildRows, languageName, marketCount, MAX_LANGUAGES_PER_MARKET, pickerOptions, webPresenceAfter, type LanguageRow, type MarketLanguages } from "./languages-model.ts";
+import { translatePath } from "./[locale]/translate-model.ts";
 import { NativeSelect } from "../../../../components/ui/native-select.tsx";
 
 type Notice = { kind: "ok" | "pending" | "error"; message: string };
@@ -191,6 +192,7 @@ export function LanguagesScreen({ markets, truncated }: { markets: readonly Mark
                       <span className="flex flex-wrap items-center gap-2">
                         <span className="font-medium text-fg">{row.name}</span>
                         {row.isDefault && <StatusBadge label="Default" tone="info" />}
+                        {!row.isDefault && <Link href={translatePath(row.code)} className="text-xs font-medium text-fg underline underline-offset-4" aria-label={`Translate into ${row.name}`}>Translate</Link>}
                       </span>
                       <span className="block text-xs text-muted sm:hidden">{marketCount(row.markets.length)}</span>
                     </td>

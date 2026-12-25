@@ -13,10 +13,11 @@ export type LinePlan = {
   trialDays?: number;
 };
 
+/** A SUBSCRIPTION plan's line plan: its intervals are set (db/0895 cm__selling_plans_category_terms_ck). */
 export const subscriptionPlanOf = ({ plan, group }: PlanInfo): LinePlan => ({
   id: plan.id, legacyId: String(plan.legacyId), name: plan.name, groupName: group.name,
-  billingInterval: plan.billingInterval, billingIntervalCount: plan.billingIntervalCount,
-  deliveryInterval: plan.deliveryInterval, deliveryIntervalCount: plan.deliveryIntervalCount, trialDays: plan.trialDays,
+  billingInterval: plan.billingInterval!, billingIntervalCount: plan.billingIntervalCount!,
+  deliveryInterval: plan.deliveryInterval!, deliveryIntervalCount: plan.deliveryIntervalCount!, trialDays: plan.trialDays,
 });
 
 const STRIPE_INTERVAL = { DAY: "day", WEEK: "week", MONTH: "month", YEAR: "year" } as const;
@@ -152,14 +153,23 @@ export const checkoutChargePercent = (plan: { trialDays?: number } | null | unde
 /** What Stripe charges at checkout of `amountMinor`, the price of a line on `plan` (or on none). */
 export const checkoutChargeOf = (plan: { trialDays?: number } | null | undefined, amountMinor: bigint): bigint => (checkoutChargePercent(plan) === 0 ? 0n : amountMinor);
 
+type SignupCheckout = { lines: readonly (CouponLine & { requiresShipping: boolean })[]; discountMinor: bigint; shippingMinor: bigint };
+
 /**
  * What a trial's checkout charges now, before tax: the lines off a plan less the coupon Stripe applies to them (signupCouponMinor), and the shipping
  * unless it recurs with the plan. Null when the checkout has no trial: its total is due.
  */
-export function dueAtSignupMinor(c: { lines: readonly (CouponLine & { requiresShipping: boolean })[]; discountMinor: bigint; shippingMinor: bigint }): bigint | null {
+export function trialSignupTotals(c: SignupCheckout) {
   if (!trialDaysOf(c.lines)) return null;
-  const lines = sumMinor(c.lines.map((l) => checkoutChargeOf(l.sellingPlan, grossOf(l))));
-  return sumMinor([subtractMinor(lines, signupCouponMinor(c.lines, c.discountMinor)), recurringShippingPlan(c.lines) || trialShippingWaived(c.lines) ? 0n : c.shippingMinor]);
+  const subtotalMinor = sumMinor(c.lines.map(l => checkoutChargeOf(l.sellingPlan, grossOf(l))));
+  const discountMinor = signupCouponMinor(c.lines, c.discountMinor);
+  const shippingMinor = recurringShippingPlan(c.lines) || trialShippingWaived(c.lines) ? 0n : c.shippingMinor;
+  const totalMinor = sumMinor([subtractMinor(subtotalMinor, discountMinor), shippingMinor]);
+  return { subtotalMinor, discountMinor, shippingMinor, totalMinor };
+}
+
+export function dueAtSignupMinor(c: SignupCheckout): bigint | null {
+  return trialSignupTotals(c)?.totalMinor ?? null;
 }
 
 /** What a line costs before its discounts. */

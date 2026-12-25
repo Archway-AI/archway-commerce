@@ -5,7 +5,7 @@
 import { randomUUIDv7 } from "node:crypto";
 import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import type { Tx } from "../db/client.ts";
-import { media, metafields, productOptions, productOptionValues, products, variantOptionValues, variants } from "../db/schema.ts";
+import { inventoryAdjustments, inventoryLevels, media, metafields, productOptions, productOptionValues, products, variantOptionValues, variants } from "../db/schema.ts";
 import { syncProducts } from "../catalog/smart-collections.ts";
 import { allocateLegacyIds, lockProduct, productSearch } from "./catalog.ts";
 import { queueProduct } from "./events.ts";
@@ -14,11 +14,21 @@ import { userError } from "./input.ts";
 const STATUS = { ACTIVE: "active", ARCHIVED: "archived", DRAFT: "draft" } as const;
 
 export function duplicateInput(body: Record<string, unknown>) {
-  const { newTitle, includeImages, newStatus } = body;
+  const { newTitle, includeImages, newStatus, copySku, copyBarcode, copyInventory } = body;
   if (typeof newTitle !== "string" || !newTitle.trim() || newTitle.length > 255 || newTitle.includes("\0")) throw userError(400, ["newTitle"], "Give a title of 1 to 255 characters.", "INVALID");
   if (includeImages !== undefined && typeof includeImages !== "boolean") throw userError(400, ["includeImages"], "Expected true or false.", "INVALID");
+  if (copySku !== undefined && typeof copySku !== "boolean") throw userError(400, ["copySku"], "Expected true or false.", "INVALID");
+  if (copyBarcode !== undefined && typeof copyBarcode !== "boolean") throw userError(400, ["copyBarcode"], "Expected true or false.", "INVALID");
+  if (copyInventory !== undefined && typeof copyInventory !== "boolean") throw userError(400, ["copyInventory"], "Expected true or false.", "INVALID");
   if (newStatus !== undefined && !(typeof newStatus === "string" && Object.hasOwn(STATUS, newStatus))) throw userError(400, ["newStatus"], "Give ACTIVE, ARCHIVED or DRAFT.", "INVALID");
-  return { newTitle: newTitle.trim(), includeImages: includeImages === true, status: STATUS[(newStatus as keyof typeof STATUS | undefined) ?? "DRAFT"] };
+  return {
+    newTitle: newTitle.trim(),
+    includeImages: includeImages === true,
+    copySku: copySku !== false,
+    copyBarcode: copyBarcode !== false,
+    copyInventory: copyInventory === true,
+    status: STATUS[(newStatus as keyof typeof STATUS | undefined) ?? "DRAFT"],
+  };
 }
 
 /** A handle from a title: lowercase letters and digits joined by hyphens, with accents dropped. */
@@ -47,7 +57,7 @@ export async function duplicateProduct(tx: Tx, orgId: string, id: string, input:
 
   const [copy] = await tx.insert(products).values({
     orgId, id: randomUUIDv7(), legacyId: nextLegacy(), handle, title: input.newTitle, description: source.description, descriptionHtml: source.descriptionHtml, vendor: source.vendor,
-    productType: source.productType, tags: source.tags, status: input.status, isGiftCard: source.isGiftCard, categoryId: source.categoryId, seoTitle: source.seoTitle, seoDescription: source.seoDescription,
+    productType: source.productType, tags: source.tags, status: input.status, isGiftCard: source.isGiftCard, taxCode: source.taxCode, categoryId: source.categoryId, seoTitle: source.seoTitle, seoDescription: source.seoDescription,
     publishedAt: input.status === "active" ? sql`now()` : null,
     search: productSearch({ title: input.newTitle, description: source.description, vendor: source.vendor, productType: source.productType, tags: source.tags }),
   }).returning();
@@ -71,11 +81,49 @@ export async function duplicateProduct(tx: Tx, orgId: string, id: string, input:
   const variantMap = new Map(ownVariants.map((v) => [v.id, randomUUIDv7()]));
   if (ownVariants.length) {
     await tx.insert(variants).values(ownVariants.map((v) => ({
-      orgId, id: variantMap.get(v.id)!, legacyId: nextLegacy(), productId: copy.id, title: v.title, sku: v.sku, barcode: v.barcode, position: v.position, priceMinor: v.priceMinor,
+      orgId, id: variantMap.get(v.id)!, legacyId: nextLegacy(), productId: copy.id, title: v.title,
+      sku: input.copySku ? v.sku : null,
+      barcode: input.copyBarcode ? v.barcode : null,
+      position: v.position, priceMinor: v.priceMinor,
       compareAtMinor: v.compareAtMinor, currency: v.currency, mediaId: v.mediaId ? mediaIds.get(v.mediaId) ?? null : null, taxable: v.taxable, requiresShipping: v.requiresShipping,
       weightGrams: v.weightGrams, inventoryPolicy: v.inventoryPolicy, inventoryTracked: v.inventoryTracked,
       lengthMm: v.lengthMm, widthMm: v.widthMm, heightMm: v.heightMm, hsCode: v.hsCode, countryOfOrigin: v.countryOfOrigin,
     })));
+  }
+  if (input.copyInventory && variantIds.length) {
+    const levels = await tx.select().from(inventoryLevels).where(and(eq(inventoryLevels.orgId, orgId), inArray(inventoryLevels.variantId, variantIds)));
+    if (levels.length) {
+      await tx.insert(inventoryLevels).values(levels.map((lvl) => ({
+        orgId,
+        variantId: variantMap.get(lvl.variantId)!,
+        locationId: lvl.locationId,
+        onHand: lvl.onHand,
+        committed: 0,
+        reserved: 0,
+        allowOversell: lvl.allowOversell,
+        incoming: 0,
+        lowStockThreshold: lvl.lowStockThreshold,
+        damaged: 0,
+        qualityControl: 0,
+        safetyStock: 0,
+        otherUnavailable: 0,
+      })));
+      const nonzero = levels.filter((lvl) => lvl.onHand !== 0);
+      if (nonzero.length) {
+        await tx.insert(inventoryAdjustments).values(nonzero.map((lvl) => ({
+          orgId,
+          id: randomUUIDv7(),
+          variantId: variantMap.get(lvl.variantId)!,
+          locationId: lvl.locationId,
+          onHandDelta: lvl.onHand,
+          committedDelta: 0,
+          reason: "correction" as const,
+          refType: "product_duplicate",
+          refId: copy.id,
+          note: `Copied from ${source.title}`,
+        })));
+      }
+    }
   }
   if (links.length) {
     await tx.insert(variantOptionValues).values(links.map((l) => ({

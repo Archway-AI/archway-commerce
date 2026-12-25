@@ -13,6 +13,7 @@ import { routeColumns } from "../payments/events.ts";
 import { isLivePaymentsAllowed, type PaymentGatewayPort, type Payment, type Route } from "../payments/port.ts";
 import { editFlag, withSegment } from "../orders/attention.ts";
 import { logger } from "../ops/log.ts";
+import { currentShopSettings } from "../shop/settings.ts";
 import { keyedDigest } from "../shop/secrets.ts";
 import type { TaxProviderPort } from "../tax/port.ts";
 import { addInterval, queueContractEvent, queueContractTransition, skipHeld, type ContractRow } from "./contracts.ts";
@@ -133,6 +134,10 @@ async function forDueMitCycles(db: Db, orgId: string, now: Date, tax: TaxProvide
   deadline: number | undefined, visit: (claim: Claim, i: number) => Promise<void>) {
   return withOrg(orgId, async () => {
     if (elapsed(deadline)) return;
+    if ((await currentShopSettings(db, orgId)).subscriptions.billingAuthority === "external") {
+      logger.info("mit.scheduler.skipped_external_authority", { orgId });
+      return;
+    }
     const dueWhere = and(eq(contracts.orgId, orgId), eq(contracts.billingEngine, engine),
       eq(contracts.status, "active"), lte(contracts.nextBillingAt, now));
     const rows = await db.select(candidate).from(contracts).where(dueWhere).orderBy(contracts.nextBillingAt, contracts.id);

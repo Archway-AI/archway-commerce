@@ -3,15 +3,17 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
-import { Globe, Pencil, Plus, Search, Trash2, Truck } from "lucide-react";
+import { Globe, Layers, Pencil, Plus, RotateCcw, Search, Trash2, Truck, Undo2 } from "lucide-react";
 import { PlainBadge } from "../../../components/badges.tsx";
 import { ModalDialog } from "../../../components/modal-dialog.tsx";
+import { MarketCatalogDialog } from "./market-catalog-dialog.tsx";
 import { Button } from "../../../components/ui/button.tsx";
 import {
   buildMarketPayload,
   COMMON_COUNTRIES,
   COMMON_CURRENCIES,
   countryLabel,
+  formatExchangeRate,
   LOCALE_OPTIONS,
   marketCheckoutImpact,
   marketDeliveryImpact,
@@ -50,6 +52,15 @@ export function MarketsManager({
   const [statusFilter, setStatusFilter] = useState<"all" | "ACTIVE" | "DRAFT">("all");
   const [currencyFilter, setCurrencyFilter] = useState<string>("all");
   const [dialog, setDialog] = useState<DialogState>({ kind: "closed" });
+  const [catalogMarket, setCatalogMarket] = useState<MarketRecord | null>(null);
+  const [resetSnapshot, setResetSnapshot] = useState<{
+    currency: string;
+    manualRate: string;
+    taxInclusive: boolean;
+    adjustmentType: "PERCENTAGE_INCREASE" | "PERCENTAGE_DECREASE";
+    adjustmentPercent: string;
+    rounding: string;
+  } | null>(null);
   const [banner, setBanner] = useState<{ tone: "ok" | "err" | "info"; text: string } | null>(null);
 
   // Form fields for create/edit
@@ -128,6 +139,7 @@ export function MarketsManager({
     setAdjustmentPercent("0");
     setRounding("none");
     setDefaultLocale("EN");
+    setResetSnapshot(null);
     setFormError(null);
     setDialog({ kind: "create" });
   }
@@ -138,14 +150,50 @@ export function MarketsManager({
     setCountries(m.regions.map((r) => r.countryCode.toUpperCase()));
     setCustomCountry("");
     setCurrency(m.currencySettings.baseCurrency.toUpperCase());
-    setManualRate(ratesByCurrency.get(m.currencySettings.baseCurrency.toUpperCase())?.rate ?? "");
+    const storedRate = ratesByCurrency.get(m.currencySettings.baseCurrency.toUpperCase())?.rate;
+    setManualRate(storedRate ? formatExchangeRate(storedRate) : "");
     setTaxInclusive(m.priceInclusions.taxPricingStrategy === "INCLUDES_TAXES_IN_PRICE");
     setAdjustmentType(m.priceAdjustment.type);
     setAdjustmentPercent(String(m.priceAdjustment.value));
     setRounding(m.rounding.toLowerCase());
     setDefaultLocale(m.webPresence.defaultLocale.toUpperCase());
+    setResetSnapshot(null);
     setFormError(null);
     setDialog({ kind: "edit", market: m });
+  }
+
+  const hasCustomPricingOverrides =
+    currency.toUpperCase() !== shopCurrency.toUpperCase() ||
+    taxInclusive ||
+    Number(adjustmentPercent || "0") !== 0 ||
+    rounding !== "none";
+
+  function stageResetToStoreDefaults() {
+    setResetSnapshot({
+      currency,
+      manualRate,
+      taxInclusive,
+      adjustmentType,
+      adjustmentPercent,
+      rounding,
+    });
+    setCurrency(shopCurrency);
+    setManualRate("");
+    setTaxInclusive(false);
+    setAdjustmentType("PERCENTAGE_INCREASE");
+    setAdjustmentPercent("0");
+    setRounding("none");
+  }
+
+  function undoResetToStoreDefaults() {
+    if (!resetSnapshot) return;
+    setCurrency(resetSnapshot.currency);
+    setManualRate(resetSnapshot.manualRate);
+    setTaxInclusive(resetSnapshot.taxInclusive);
+    setAdjustmentType(resetSnapshot.adjustmentType);
+    setAdjustmentPercent(resetSnapshot.adjustmentPercent);
+    setRounding(resetSnapshot.rounding);
+    setResetSnapshot(null);
   }
 
   function toggleCountry(code: string) {
@@ -277,9 +325,9 @@ export function MarketsManager({
   const effectiveRateText = currency.toUpperCase() === shopCurrency.toUpperCase()
     ? `${currency} (store base currency)`
     : manualRate.trim()
-      ? `${currency} at manual rate 1 ${shopCurrency} = ${manualRate.trim()} ${currency}`
+      ? `${currency} at manual rate 1 ${shopCurrency} = ${formatExchangeRate(manualRate.trim())} ${currency}`
       : storedRateForDraft
-        ? `${currency} at stored rate 1 ${shopCurrency} = ${storedRateForDraft.rate} ${currency}`
+        ? `${currency} at stored rate 1 ${shopCurrency} = ${formatExchangeRate(storedRateForDraft.rate)} ${currency}`
         : `${currency} (enter an exchange rate to enable checkout conversion)`;
 
   return (
@@ -300,21 +348,21 @@ export function MarketsManager({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-4" data-testid="markets-summary">
         <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
           <div className="text-xs text-muted">Active markets</div>
-          <div className="mt-1 text-lg font-semibold text-fg">
+          <div className="mt-1 text-lg font-semibold tabular-nums text-fg">
             {metrics.active} <span className="text-xs font-normal text-muted">of {metrics.total}</span>
           </div>
         </div>
         <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
           <div className="text-xs text-muted">Countries assigned</div>
-          <div className="mt-1 text-lg font-semibold text-fg">{metrics.countries}</div>
+          <div className="mt-1 text-lg font-semibold tabular-nums text-fg">{metrics.countries}</div>
         </div>
         <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
           <div className="text-xs text-muted">Checkout currencies</div>
-          <div className="mt-1 text-lg font-semibold text-fg">{metrics.currencies}</div>
+          <div className="mt-1 text-lg font-semibold tabular-nums text-fg">{metrics.currencies}</div>
         </div>
         <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
           <div className="text-xs text-muted">Shipping zone coverage</div>
-          <div className="mt-1 text-lg font-semibold text-fg">
+          <div className="mt-1 text-lg font-semibold tabular-nums text-fg">
             {metrics.covered} <span className="text-xs font-normal text-muted">of {metrics.countries} countries</span>
           </div>
         </div>
@@ -331,7 +379,7 @@ export function MarketsManager({
                 placeholder="Search markets, countries, or currencies"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                className="h-8 w-64 rounded-[var(--radius-sm)] border border-line-strong bg-surface pl-8 pr-2.5 text-xs text-fg placeholder:text-muted focus:border-fg focus:outline-none"
+                className="h-8 w-72 sm:w-80 rounded-[var(--radius-sm)] border border-line-strong bg-surface pl-8 pr-2.5 text-xs text-fg placeholder:text-muted focus:border-fg focus:outline-none"
               />
             </div>
 
@@ -399,12 +447,12 @@ export function MarketsManager({
             <table className="w-full min-w-4xl border-collapse text-left text-sm" data-testid="markets-table">
               <thead>
                 <tr className="border-b border-line bg-surface-subtle text-xs font-medium text-muted">
-                  <th className="px-3 py-2">Market</th>
-                  <th className="px-3 py-2">Status</th>
-                  <th className="px-3 py-2">Countries / regions</th>
-                  <th className="px-3 py-2">Checkout pricing &amp; currency</th>
-                  <th className="px-3 py-2">Delivery impact</th>
-                  {canEdit && <th className="px-3 py-2 text-right">Actions</th>}
+                  <th className="min-w-[170px] px-3 py-2">Market</th>
+                  <th className="w-[92px] whitespace-nowrap px-3 py-2">Status</th>
+                  <th className="min-w-[200px] max-w-[280px] px-3 py-2">Countries / regions</th>
+                  <th className="min-w-[230px] px-3 py-2">Checkout pricing &amp; currency</th>
+                  <th className="min-w-[210px] max-w-[280px] px-3 py-2">Delivery impact</th>
+                  {canEdit && <th className="w-[1%] whitespace-nowrap px-3 py-2 text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
@@ -415,7 +463,7 @@ export function MarketsManager({
                   const delivery = marketDeliveryImpact(codes, zones);
                   return (
                     <tr key={m.uuid} className="align-top hover:bg-hover/40">
-                      <td className="px-3 py-3">
+                      <td className="min-w-[170px] px-3 py-3">
                         <div className="flex items-center gap-1.5 font-medium text-fg">
                           <span>{m.name}</span>
                           {m.primary && <PlainBadge label="Primary" tone="info" />}
@@ -424,10 +472,10 @@ export function MarketsManager({
                           Handle: {m.handle} · Default language: {m.webPresence.defaultLocale}
                         </div>
                       </td>
-                      <td className="px-3 py-3 whitespace-nowrap">
+                      <td className="w-[92px] px-3 py-3 whitespace-nowrap">
                         <PlainBadge label={m.enabled ? "Active" : "Draft"} tone={m.enabled ? "success" : "neutral"} />
                       </td>
-                      <td className="px-3 py-3">
+                      <td className="min-w-[200px] max-w-[280px] px-3 py-3">
                         {codes.length === 0 ? (
                           <span className="text-xs text-muted">No countries assigned</span>
                         ) : (
@@ -442,24 +490,31 @@ export function MarketsManager({
                               </span>
                             ))}
                             {codes.length > 6 && (
-                              <span className="text-xs text-muted">+{codes.length - 6} more</span>
+                              <span className="inline-flex items-center px-1 py-0.5 text-xs text-muted" title={codes.slice(6).map((c) => `${countryLabel(c)} (${c})`).join(", ")}>
+                                +{codes.length - 6} more
+                              </span>
                             )}
                           </div>
                         )}
                       </td>
-                      <td className="px-3 py-3">
-                        <div className="text-xs font-medium text-fg">{checkout.currencySummary}</div>
+                      <td className="min-w-[230px] px-3 py-3">
+                        <div className="whitespace-nowrap text-xs font-medium tabular-nums text-fg">{checkout.currencySummary}</div>
                         <div className="mt-0.5 text-xs text-muted">{checkout.taxSummary}</div>
                         <div className="mt-0.5 text-xs text-muted">{checkout.pricingSummary}</div>
                       </td>
-                      <td className="px-3 py-3">
+                      <td className="min-w-[210px] max-w-[280px] px-3 py-3">
                         <div className="flex items-center gap-1.5">
                           <PlainBadge
                             label={delivery.uncoveredCountries.length === 0 && codes.length > 0 ? "Deliverable" : codes.length === 0 ? "No regions" : "Action needed"}
                             tone={delivery.tone}
                           />
                         </div>
-                        <p className="mt-1 text-xs text-muted">{delivery.summary}</p>
+                        <p
+                          className="mt-1 text-xs leading-relaxed text-muted"
+                          title={delivery.uncoveredCountries.length > 5 ? `Missing shipping zone for: ${delivery.uncoveredCountries.join(", ")}` : undefined}
+                        >
+                          {delivery.summary}
+                        </p>
                         {delivery.uncoveredCountries.length > 0 && (
                           <Link
                             href="/settings/shipping"
@@ -473,6 +528,16 @@ export function MarketsManager({
                       {canEdit && (
                         <td className="px-3 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => setCatalogMarket(m)}
+                              aria-label={`Manage catalog and fixed prices for ${m.name}`}
+                            >
+                              <Layers className="size-3.5" aria-hidden />
+                              {m.primary ? "Catalog" : "Catalog & prices"}
+                            </Button>
                             <Button
                               type="button"
                               variant="secondary"
@@ -521,6 +586,35 @@ export function MarketsManager({
               {formError}
             </div>
           )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] border border-line bg-surface-subtle px-3 py-2 text-xs">
+            <div className="flex items-center gap-2">
+              <PlainBadge
+                label={hasCustomPricingOverrides ? "Customized overrides" : "Inherited store defaults"}
+                tone={hasCustomPricingOverrides ? "info" : "neutral"}
+              />
+              <span className="text-muted">
+                {resetSnapshot
+                  ? "Reset to store defaults is staged in this form. Save market to apply or undo."
+                  : hasCustomPricingOverrides
+                    ? "Currency, tax inclusion, rounding, or price adjustment differs from store defaults."
+                    : `Using store base currency (${shopCurrency}) and standard pricing.`}
+              </span>
+            </div>
+            {!(dialog.kind === "edit" && dialog.market.primary) && (
+              resetSnapshot ? (
+                <Button type="button" variant="secondary" size="sm" onClick={undoResetToStoreDefaults} data-testid="undo-market-reset-btn">
+                  <Undo2 className="size-3.5" aria-hidden />
+                  Undo reset
+                </Button>
+              ) : hasCustomPricingOverrides ? (
+                <Button type="button" variant="secondary" size="sm" onClick={stageResetToStoreDefaults} data-testid="reset-market-defaults-btn">
+                  <RotateCcw className="size-3.5" aria-hidden />
+                  Reset to store defaults
+                </Button>
+              ) : null
+            )}
+          </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
@@ -618,7 +712,8 @@ export function MarketsManager({
                 onChange={(e) => {
                   const next = e.target.value;
                   setCurrency(next);
-                  setManualRate(ratesByCurrency.get(next)?.rate ?? "");
+                  const stored = ratesByCurrency.get(next)?.rate;
+                  setManualRate(stored ? formatExchangeRate(stored) : "");
                 }}
                 className={`mt-1 ${inputCls}`}
               >
@@ -642,12 +737,12 @@ export function MarketsManager({
                   inputMode="decimal"
                   value={manualRate}
                   onChange={(e) => setManualRate(e.target.value)}
-                  placeholder={storedRateForDraft ? storedRateForDraft.rate : "e.g. 0.92"}
-                  className={`mt-1 ${inputCls}`}
+                  placeholder={storedRateForDraft ? formatExchangeRate(storedRateForDraft.rate) : "e.g. 0.92"}
+                  className={`mt-1 tabular-nums ${inputCls}`}
                 />
-                <p className="mt-1 text-xs text-muted">
+                <p className="mt-1 text-xs text-muted tabular-nums">
                   {storedRateForDraft
-                    ? `Current stored rate: ${storedRateForDraft.rate} (${storedRateForDraft.source}). Enter a new number to override.`
+                    ? `Current stored rate: ${formatExchangeRate(storedRateForDraft.rate)} (${storedRateForDraft.source}). Enter a new number to override.`
                     : `No stored ${shopCurrency} → ${currency} rate yet; provide a manual rate to save.`}
                 </p>
               </div>
@@ -758,6 +853,14 @@ export function MarketsManager({
           </div>
         </form>
       </ModalDialog>
+
+      <MarketCatalogDialog
+        key={catalogMarket?.uuid ?? "closed"}
+        market={catalogMarket}
+        shopCurrency={shopCurrency}
+        canEdit={canEdit}
+        onClose={() => setCatalogMarket(null)}
+      />
 
       <ModalDialog
         open={dialog.kind === "delete"}

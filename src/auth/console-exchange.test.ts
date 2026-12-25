@@ -125,6 +125,14 @@ describe("Console person key exchange", () => {
     }
   });
 
+  test("never shows the Console user ID as a name", async () => {
+    for (const [over, shown] of [[{ email: "olive@example.com" }, "Olive"], [{ name: undefined, email: "olive@example.com" }, "olive@example.com"], [{ name: " " }, "Console user"]] as const) {
+      const res = await exchange(jwt(over));
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).principal.name, shown);
+    }
+  });
+
   test("bounds attempts by source address and verified subject", async () => {
     const limited = await createShopApp(t.db, { env: { ...env, TRUST_PROXY: "true" } });
     const request = (ip: string, token: string) => limited.request(path, {

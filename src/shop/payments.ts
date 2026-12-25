@@ -281,8 +281,11 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
     adyen,
     adyenGateway: adyen && ((db, route, opts) => {
       if (route.live !== adyen.live) throw new Error("Adyen route is in the other mode");
+      const origin = [settings.urls.checkoutUrl, settings.urls.storefrontUrl, settings.urls.publicUrl]
+        .map((u) => { const p = u?.trim() ? URL.parse(u.trim()) : null; return p && (p.protocol === "https:" || (!adyen.live && p.protocol === "http:")) ? p.origin : null; })
+        .find((o): o is string => Boolean(o));
       return adyenGateway(db, route, { apiKey: adyen.apiKey, merchantAccount: adyen.merchantAccount, environment: adyen.live ? "live" : "test",
-        livePrefix: adyen.livePrefix }, { env, ...opts });
+        livePrefix: adyen.livePrefix }, { env, ...(origin ? { mitReturnUrl: `${origin}/checkout/adyen/return` } : {}), ...opts });
     }),
     stripe: scoped,
     stripeAccount,

@@ -2,7 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Geist_Mono, Instrument_Sans } from "next/font/google";
 import { headers } from "next/headers";
 import type { ReactNode } from "react";
-import { sidebarPrePaintScript, themePrePaintScript } from "@archwayai/ui/persistence";
+import { themePrePaintScript } from "@archwayai/ui/persistence";
 import { PRODUCT_LOCKUP } from "../components/brand-mark.tsx";
 import "./globals.css";
 
@@ -33,7 +33,6 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
       suppressHydrationWarning
     >
       <head>
-        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: sidebarPrePaintScript }} />
         <script nonce={nonce} dangerouslySetInnerHTML={{ __html: themePrePaintScript }} />
       </head>
       <body>{children}</body>

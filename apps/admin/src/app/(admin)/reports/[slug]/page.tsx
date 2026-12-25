@@ -6,16 +6,26 @@ import { BUTTON_PRIMARY, Page } from "../../../../components/page.tsx";
 import { TimeSeriesChart } from "../../../../components/analytics-charts.tsx";
 import { Card, EmptyState, StatCard, StatusBadge } from "../../../../components/ui.tsx";
 import {
+  buildReportQuerySpec,
   buildReportQueryString,
+  COMPARE_OPTIONS,
+  computeComparisonRange,
+  computeDelta,
   DATE_PRESETS,
   formatCalendarDate,
   formatPercent,
+  resolveCompareOption,
   resolveDateRange,
   resolveIntervalOption,
 } from "../../../../lib/analytics-helpers.ts";
+import { ConversionFunnelView, InventorySellThroughView, ProfitByProductView } from "./depth-views.tsx";
+import { ReportExplorer, type ReportMetricItem } from "./report-explorer.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type {
   AverageOrderValueReportResponse,
+  ConversionFunnelReportResponse,
+  InventorySellThroughReportResponse,
+  ProfitByProductReportResponse,
   InventoryValueReportResponse,
   LocationsListResponse,
   LowStockReportResponse,
@@ -40,6 +50,10 @@ type ReportSearchParams = {
   to?: string;
   interval?: string;
   locationId?: string;
+  compare?: string;
+  compareFrom?: string;
+  compareTo?: string;
+  target?: string;
 };
 
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {
@@ -71,6 +85,10 @@ export default async function ReportDetailPage({
   const { preset, from, to } = resolveDateRange(sp);
   const interval = resolveIntervalOption(sp.interval, from, to);
   const locationId = (sp.locationId ?? "").trim();
+  const compare = sp.compare ? resolveCompareOption(sp.compare) : "none";
+  const targetRaw = (sp.target ?? "").trim();
+  const targetNum = targetRaw && Number.isFinite(Number(targetRaw)) ? Number(targetRaw) : null;
+  const compareRange = def?.supportsDateRange ? computeComparisonRange(from, to, compare, sp.compareFrom, sp.compareTo) : null;
 
   const qs = buildReportQueryString({
     from: def?.supportsDateRange ? from : undefined,
@@ -78,16 +96,30 @@ export default async function ReportDetailPage({
     interval: def?.supportsInterval ? interval : undefined,
     locationId: def?.supportsLocationFilter && locationId ? locationId : undefined,
   });
+  const compareQs = compareRange
+    ? buildReportQueryString({
+        from: compareRange.from,
+        to: compareRange.to,
+        interval: def?.supportsInterval ? interval : undefined,
+        locationId: def?.supportsLocationFilter && locationId ? locationId : undefined,
+      })
+    : null;
 
   const endpoint = def ? `${def.endpoint}${qs}` : `/reports/${slug}${qs}`;
+  const compareEndpoint = compareQs ? `${def ? def.endpoint : `/reports/${slug}`}${compareQs}` : null;
   const csvHref = `/api/admin${def ? def.csvEndpoint : `/reports/${slug}.csv`}${qs}`;
 
-  const [reportRes, locationsRes] = await Promise.all([
+  const [reportRes, compareRes, locationsRes] = await Promise.all([
     engineOrgFetch<unknown>(session, endpoint),
+    compareEndpoint ? engineOrgFetch<unknown>(session, compareEndpoint) : Promise.resolve(null),
     def?.supportsLocationFilter
       ? engineOrgFetch<LocationsListResponse>(session, "/locations")
       : Promise.resolve(null),
   ]);
+  const prevData = compareRes?.ok ? compareRes.data : null;
+  const compareSummary = compareRange
+    ? `${compareRange.label} (${formatCalendarDate(compareRange.from)} to ${formatCalendarDate(compareRange.to)})`
+    : null;
 
   const currency =
     (reportRes.ok && typeof (reportRes.data as { currency?: string | null }).currency === "string"
@@ -158,6 +190,65 @@ export default async function ReportDetailPage({
                     className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
                   />
                 </div>
+                <div>
+                  <label htmlFor="rpt-compare" className="mb-1 block text-xs font-medium text-muted">
+                    Compare to
+                  </label>
+                  <NativeSelect
+                    id="rpt-compare"
+                    name="compare"
+                    defaultValue={compare}
+                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
+                  >
+                    {COMPARE_OPTIONS.map((c) => (
+                      <option key={c.key} value={c.key}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </NativeSelect>
+                </div>
+                <div>
+                  <label htmlFor="rpt-target" className="mb-1 block text-xs font-medium text-muted">
+                    Target (optional)
+                  </label>
+                  <input
+                    id="rpt-target"
+                    name="target"
+                    type="number"
+                    step="any"
+                    defaultValue={targetRaw}
+                    placeholder="e.g. 5000"
+                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm tabular-nums text-fg"
+                  />
+                </div>
+                {compare === "custom" && (
+                  <>
+                    <div>
+                      <label htmlFor="rpt-cfrom" className="mb-1 block text-xs font-medium text-muted">
+                        Compare from
+                      </label>
+                      <input
+                        id="rpt-cfrom"
+                        name="compareFrom"
+                        type="date"
+                        defaultValue={compareRange?.from ?? ""}
+                        className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpt-cto" className="mb-1 block text-xs font-medium text-muted">
+                        Compare to
+                      </label>
+                      <input
+                        id="rpt-cto"
+                        name="compareTo"
+                        type="date"
+                        defaultValue={compareRange?.to ?? ""}
+                        className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
+                      />
+                    </div>
+                  </>
+                )}
               </>
             )}
 
@@ -209,6 +300,7 @@ export default async function ReportDetailPage({
               </button>
               <Link
                 href={`/reports/${slug}`}
+                prefetch={false}
                 className="inline-flex min-h-8 items-center justify-center rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 py-1 text-sm font-medium text-fg hover:bg-hover"
               >
                 Reset
@@ -225,7 +317,26 @@ export default async function ReportDetailPage({
       )}
 
       {reportRes.ok && slug === "sales-over-time" && (
-        <SalesOverTimeView data={reportRes.data as SalesOverTimeReportResponse} fmtMoney={fmtMoney} fmtMoneyAxis={fmtMoneyAxis} />
+        <SalesOverTimeView
+          data={reportRes.data as SalesOverTimeReportResponse}
+          prev={prevData as SalesOverTimeReportResponse | null}
+          compareSummary={compareSummary}
+          targetNum={targetNum}
+          querySpec={buildReportQuerySpec({
+            slug,
+            metrics: ["total_sales", "net_sales", "orders", "units_sold", "discounts", "returns"],
+            dimension: "day",
+            from,
+            to,
+            interval,
+            compareLabel: compareRange?.label,
+            compareFrom: compareRange?.from,
+            compareTo: compareRange?.to,
+            target: targetRaw || undefined,
+          })}
+          fmtMoney={fmtMoney}
+          fmtMoneyAxis={fmtMoneyAxis}
+        />
       )}
       {reportRes.ok && (slug === "sales-by-product" || slug === "sales-by-variant") && (
         <SalesByProductView data={reportRes.data as SalesByProductReportResponse} isVariant={slug === "sales-by-variant"} fmtMoney={fmtMoney} />
@@ -237,7 +348,25 @@ export default async function ReportDetailPage({
         <SalesByChannelView data={reportRes.data as SalesByChannelReportResponse} fmtMoney={fmtMoney} />
       )}
       {reportRes.ok && slug === "orders-over-time" && (
-        <OrdersOverTimeView data={reportRes.data as OrdersOverTimeReportResponse} fmtInt={fmtInt} />
+        <OrdersOverTimeView
+          data={reportRes.data as OrdersOverTimeReportResponse}
+          prev={prevData as OrdersOverTimeReportResponse | null}
+          compareSummary={compareSummary}
+          targetNum={targetNum}
+          querySpec={buildReportQuerySpec({
+            slug,
+            metrics: ["orders", "active_orders", "paid_orders", "cancelled_orders", "units_sold"],
+            dimension: "day",
+            from,
+            to,
+            interval,
+            compareLabel: compareRange?.label,
+            compareFrom: compareRange?.from,
+            compareTo: compareRange?.to,
+            target: targetRaw || undefined,
+          })}
+          fmtInt={fmtInt}
+        />
       )}
       {reportRes.ok && slug === "inventory-value" && (
         <InventoryValueView data={reportRes.data as InventoryValueReportResponse} fmtMoney={fmtMoney} />
@@ -257,6 +386,15 @@ export default async function ReportDetailPage({
       {reportRes.ok && slug === "sessions" && (
         <SessionsView data={reportRes.data as SessionsReportResponse} fmtInt={fmtInt} />
       )}
+      {reportRes.ok && slug === "conversion-funnel" && (
+        <ConversionFunnelView data={reportRes.data as ConversionFunnelReportResponse} />
+      )}
+      {reportRes.ok && slug === "profit-by-product" && (
+        <ProfitByProductView data={reportRes.data as ProfitByProductReportResponse} fmtMoney={fmtMoney} />
+      )}
+      {reportRes.ok && slug === "inventory-sell-through" && (
+        <InventorySellThroughView data={reportRes.data as InventorySellThroughReportResponse} />
+      )}
       {reportRes.ok && slug === "low-stock" && (
         <LowStockView data={reportRes.data as LowStockReportResponse} />
       )}
@@ -267,80 +405,150 @@ export default async function ReportDetailPage({
 
 function SalesOverTimeView({
   data,
+  prev,
+  compareSummary,
+  targetNum,
+  querySpec,
   fmtMoney,
   fmtMoneyAxis,
 }: {
   data: SalesOverTimeReportResponse;
+  prev: SalesOverTimeReportResponse | null;
+  compareSummary: string | null;
+  targetNum: number | null;
+  querySpec: string;
   fmtMoney: (v: number | null | undefined) => string;
   fmtMoneyAxis: (v: number) => string;
 }) {
+  const targetMinor = targetNum !== null ? Math.round(targetNum * 100) : null;
+  const metrics: ReportMetricItem[] = [
+    {
+      id: "total_sales",
+      label: "Total sales",
+      group: "Sales",
+      currentText: fmtMoney(data.totals.total_sales),
+      previousText: prev ? fmtMoney(prev.totals.total_sales) : null,
+      deltaPct: prev ? computeDelta(data.totals.total_sales, prev.totals.total_sales) : null,
+      targetMet: targetMinor !== null ? data.totals.total_sales >= targetMinor : null,
+    },
+    {
+      id: "net_sales",
+      label: "Net sales",
+      group: "Sales",
+      currentText: fmtMoney(data.totals.net_sales),
+      previousText: prev ? fmtMoney(prev.totals.net_sales) : null,
+      deltaPct: prev ? computeDelta(data.totals.net_sales, prev.totals.net_sales) : null,
+    },
+    {
+      id: "orders",
+      label: "Orders",
+      group: "Volume",
+      currentText: data.totals.orders.toLocaleString("en-US"),
+      previousText: prev ? prev.totals.orders.toLocaleString("en-US") : null,
+      deltaPct: prev ? computeDelta(data.totals.orders, prev.totals.orders) : null,
+    },
+    {
+      id: "units_sold",
+      label: "Units sold",
+      group: "Volume",
+      currentText: data.totals.units_sold.toLocaleString("en-US"),
+      previousText: prev ? prev.totals.units_sold.toLocaleString("en-US") : null,
+      deltaPct: prev ? computeDelta(data.totals.units_sold, prev.totals.units_sold) : null,
+    },
+    {
+      id: "gross_sales",
+      label: "Gross sales",
+      group: "Sales",
+      currentText: fmtMoney(data.totals.gross_sales),
+      previousText: prev ? fmtMoney(prev.totals.gross_sales) : null,
+      deltaPct: prev ? computeDelta(data.totals.gross_sales, prev.totals.gross_sales) : null,
+    },
+    {
+      id: "discounts",
+      label: "Discounts",
+      group: "Adjustments",
+      currentText: fmtMoney(data.totals.discounts > 0 ? -data.totals.discounts : 0),
+      previousText: prev ? fmtMoney(prev.totals.discounts > 0 ? -prev.totals.discounts : 0) : null,
+      deltaPct: prev ? computeDelta(data.totals.discounts, prev.totals.discounts) : null,
+    },
+    {
+      id: "returns",
+      label: "Returns",
+      group: "Adjustments",
+      currentText: fmtMoney(data.totals.returns > 0 ? -data.totals.returns : 0),
+      previousText: prev ? fmtMoney(prev.totals.returns > 0 ? -prev.totals.returns : 0) : null,
+      deltaPct: prev ? computeDelta(data.totals.returns, prev.totals.returns) : null,
+    },
+  ];
   return (
-    <div className="space-y-5">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <StatCard label="Total sales" value={fmtMoney(data.totals.total_sales)} />
-        <StatCard label="Net sales" value={fmtMoney(data.totals.net_sales)} />
-        <StatCard label="Orders" value={data.totals.orders.toLocaleString("en-US")} />
-        <StatCard label="Units sold" value={data.totals.units_sold.toLocaleString("en-US")} />
-      </div>
-
-      <Card title="Total sales over time">
-        <TimeSeriesChart
-          title="Total sales over time"
-          current={data.rows.map((r) => ({ label: r.date, value: r.total_sales }))}
-          formatValue={fmtMoneyAxis}
-          height={180}
-        />
-      </Card>
-
-      <DataTableCard empty={data.rows.length === 0}>
-        <table className="w-full border-collapse text-left text-sm tabular-nums">
-          <thead>
-            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
-              <th className="px-4 py-2.5">Date</th>
-              <th className="px-4 py-2.5 text-right">Orders</th>
-              <th className="px-4 py-2.5 text-right">Units sold</th>
-              <th className="px-4 py-2.5 text-right">Gross sales</th>
-              <th className="px-4 py-2.5 text-right">Discounts</th>
-              <th className="px-4 py-2.5 text-right">Returns</th>
-              <th className="px-4 py-2.5 text-right">Net sales</th>
-              <th className="px-4 py-2.5 text-right">Shipping</th>
-              <th className="px-4 py-2.5 text-right">Taxes</th>
-              <th className="px-4 py-2.5 text-right">Total sales</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            {data.rows.map((r) => (
-              <tr key={r.date} className="hover:bg-hover">
-                <td className="whitespace-nowrap px-4 py-2.5 font-medium text-fg">{formatCalendarDate(r.date)}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums">{r.orders}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums">{r.units_sold}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.gross_sales)}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.discounts > 0 ? -r.discounts : 0)}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.returns > 0 ? -r.returns : 0)}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.net_sales)}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.shipping)}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.taxes)}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{fmtMoney(r.total_sales)}</td>
+    <ReportExplorer
+      slug="sales-over-time"
+      querySpec={querySpec}
+      metrics={metrics}
+      compareSummary={compareSummary}
+      targetText={targetMinor !== null ? fmtMoney(targetMinor) : null}
+      chart={
+        <Card title="Total sales over time">
+          <TimeSeriesChart
+            title="Total sales over time"
+            current={data.rows.map((r) => ({ label: r.date, value: r.total_sales }))}
+            comparison={prev ? prev.rows.map((r) => ({ label: r.date, value: r.total_sales })) : []}
+            formatValue={fmtMoneyAxis}
+            height={180}
+          />
+        </Card>
+      }
+      table={
+        <DataTableCard empty={data.rows.length === 0}>
+          <table className="w-full border-collapse text-left text-sm tabular-nums">
+            <thead>
+              <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+                <th className="px-4 py-2.5">Date</th>
+                <th className="px-4 py-2.5 text-right">Orders</th>
+                <th className="px-4 py-2.5 text-right">Units sold</th>
+                <th className="px-4 py-2.5 text-right">Gross sales</th>
+                <th className="px-4 py-2.5 text-right">Discounts</th>
+                <th className="px-4 py-2.5 text-right">Returns</th>
+                <th className="px-4 py-2.5 text-right">Net sales</th>
+                <th className="px-4 py-2.5 text-right">Shipping</th>
+                <th className="px-4 py-2.5 text-right">Taxes</th>
+                <th className="px-4 py-2.5 text-right">Total sales</th>
               </tr>
-            ))}
-          </tbody>
-          <tfoot>
-            <tr className="border-t border-line-strong bg-surface-strong font-semibold text-fg">
-              <td className="px-4 py-2.5">Summary</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.orders}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.units_sold}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.gross_sales)}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.discounts > 0 ? -data.totals.discounts : 0)}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.returns > 0 ? -data.totals.returns : 0)}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.net_sales)}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.shipping)}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.taxes)}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.total_sales)}</td>
-            </tr>
-          </tfoot>
-        </table>
-      </DataTableCard>
-    </div>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {data.rows.map((r) => (
+                <tr key={r.date} className="hover:bg-hover">
+                  <td className="whitespace-nowrap px-4 py-2.5 font-medium text-fg">{formatCalendarDate(r.date)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{r.orders}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{r.units_sold}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.gross_sales)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.discounts > 0 ? -r.discounts : 0)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums text-muted">{fmtMoney(r.returns > 0 ? -r.returns : 0)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.net_sales)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.shipping)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(r.taxes)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{fmtMoney(r.total_sales)}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr className="border-t border-line-strong bg-surface-strong font-semibold text-fg">
+                <td className="px-4 py-2.5">Summary</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.units_sold}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.gross_sales)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.discounts > 0 ? -data.totals.discounts : 0)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.returns > 0 ? -data.totals.returns : 0)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.net_sales)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.shipping)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.taxes)}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{fmtMoney(data.totals.total_sales)}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </DataTableCard>
+      }
+    />
   );
 }
 
@@ -551,66 +759,111 @@ function SalesByChannelView({
 
 function OrdersOverTimeView({
   data,
+  prev,
+  compareSummary,
+  targetNum,
+  querySpec,
   fmtInt,
 }: {
   data: OrdersOverTimeReportResponse;
+  prev: OrdersOverTimeReportResponse | null;
+  compareSummary: string | null;
+  targetNum: number | null;
+  querySpec: string;
   fmtInt: (v: number) => string;
 }) {
+  const metrics: ReportMetricItem[] = [
+    {
+      id: "orders",
+      label: "Total orders",
+      group: "Orders",
+      currentText: data.totals.orders.toLocaleString("en-US"),
+      previousText: prev ? prev.totals.orders.toLocaleString("en-US") : null,
+      deltaPct: prev ? computeDelta(data.totals.orders, prev.totals.orders) : null,
+      targetMet: targetNum !== null ? data.totals.orders >= targetNum : null,
+    },
+    {
+      id: "active_orders",
+      label: "Active orders",
+      group: "Orders",
+      currentText: data.totals.active_orders.toLocaleString("en-US"),
+      previousText: prev ? prev.totals.active_orders.toLocaleString("en-US") : null,
+      deltaPct: prev ? computeDelta(data.totals.active_orders, prev.totals.active_orders) : null,
+    },
+    {
+      id: "cancelled_orders",
+      label: "Cancelled",
+      group: "Orders",
+      currentText: data.totals.cancelled_orders.toLocaleString("en-US"),
+      previousText: prev ? prev.totals.cancelled_orders.toLocaleString("en-US") : null,
+      deltaPct: prev ? computeDelta(data.totals.cancelled_orders, prev.totals.cancelled_orders) : null,
+    },
+    {
+      id: "units_sold",
+      label: "Units sold",
+      group: "Volume",
+      currentText: data.totals.units_sold.toLocaleString("en-US"),
+      previousText: prev ? prev.totals.units_sold.toLocaleString("en-US") : null,
+      deltaPct: prev ? computeDelta(data.totals.units_sold, prev.totals.units_sold) : null,
+    },
+  ];
   return (
-    <div className="space-y-5">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <StatCard label="Total orders" value={data.totals.orders.toLocaleString("en-US")} />
-        <StatCard label="Active orders" value={data.totals.active_orders.toLocaleString("en-US")} />
-        <StatCard label="Cancelled" value={data.totals.cancelled_orders.toLocaleString("en-US")} />
-        <StatCard label="Units sold" value={data.totals.units_sold.toLocaleString("en-US")} />
-      </div>
-
-      <Card title="Orders over time">
-        <TimeSeriesChart
-          title="Orders over time"
-          current={data.rows.map((r) => ({ label: r.date, value: r.orders }))}
-          formatValue={fmtInt}
-          height={180}
-        />
-      </Card>
-
-      <DataTableCard empty={data.rows.length === 0}>
-        <table className="w-full border-collapse text-left text-sm tabular-nums">
-          <thead>
-            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
-              <th className="px-4 py-2.5">Date</th>
-              <th className="px-4 py-2.5 text-right">Orders</th>
-              <th className="px-4 py-2.5 text-right">Active</th>
-              <th className="px-4 py-2.5 text-right">Paid</th>
-              <th className="px-4 py-2.5 text-right">Cancelled</th>
-              <th className="px-4 py-2.5 text-right">Units sold</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            {data.rows.map((r) => (
-              <tr key={r.date} className="hover:bg-hover">
-                <td className="whitespace-nowrap px-4 py-2.5 font-medium text-fg">{formatCalendarDate(r.date)}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{r.orders}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums">{r.active_orders}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums">{r.paid_orders}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums text-muted">{r.cancelled_orders}</td>
-                <td className="px-4 py-2.5 text-right tabular-nums">{r.units_sold}</td>
+    <ReportExplorer
+      slug="orders-over-time"
+      querySpec={querySpec}
+      metrics={metrics}
+      compareSummary={compareSummary}
+      targetText={targetNum !== null ? fmtInt(targetNum) : null}
+      chart={
+        <Card title="Orders over time">
+          <TimeSeriesChart
+            title="Orders over time"
+            current={data.rows.map((r) => ({ label: r.date, value: r.orders }))}
+            comparison={prev ? prev.rows.map((r) => ({ label: r.date, value: r.orders })) : []}
+            formatValue={fmtInt}
+            height={180}
+          />
+        </Card>
+      }
+      table={
+        <DataTableCard empty={data.rows.length === 0}>
+          <table className="w-full border-collapse text-left text-sm tabular-nums">
+            <thead>
+              <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+                <th className="px-4 py-2.5">Date</th>
+                <th className="px-4 py-2.5 text-right">Orders</th>
+                <th className="px-4 py-2.5 text-right">Active</th>
+                <th className="px-4 py-2.5 text-right">Paid</th>
+                <th className="px-4 py-2.5 text-right">Cancelled</th>
+                <th className="px-4 py-2.5 text-right">Units sold</th>
               </tr>
-            ))}
-          </tbody>
-          <tfoot>
-            <tr className="border-t border-line-strong bg-surface-strong font-semibold text-fg">
-              <td className="px-4 py-2.5">Summary</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.orders}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.active_orders}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.paid_orders}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.cancelled_orders}</td>
-              <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.units_sold}</td>
-            </tr>
-          </tfoot>
-        </table>
-      </DataTableCard>
-    </div>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {data.rows.map((r) => (
+                <tr key={r.date} className="hover:bg-hover">
+                  <td className="whitespace-nowrap px-4 py-2.5 font-medium text-fg">{formatCalendarDate(r.date)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-fg">{r.orders}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{r.active_orders}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{r.paid_orders}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums text-muted">{r.cancelled_orders}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{r.units_sold}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr className="border-t border-line-strong bg-surface-strong font-semibold text-fg">
+                <td className="px-4 py-2.5">Summary</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.active_orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.paid_orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.cancelled_orders}</td>
+                <td className="px-4 py-2.5 text-right tabular-nums">{data.totals.units_sold}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </DataTableCard>
+      }
+    />
   );
 }
 

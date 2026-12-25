@@ -15,7 +15,7 @@ import { paramsDigest } from "../governance/canonical.ts";
 import type { GovRuntime } from "../governance/run.ts";
 import { HoldError, orderRefMatch, parseHoldBody } from "./holds.ts";
 import { orderRefKey, orderRefKeys } from "./order-ref.ts";
-import { getOrder, listOrders, orderListFilters, OrderQueryError, parseLimit, parseWhen, summarizeOrders } from "./queries.ts";
+import { countOpenUnfulfilledOrders, getOrder, listOrders, orderListFilters, OrderQueryError, parseLimit, parseWhen, summarizeOrders } from "./queries.ts";
 import { buildRefundParams, checkRefund, parseRefundBody, parseStoredRefundParams, parseSuggestBody, parseSuggestQuery, RefundError, refuseReplacementCard, suggestRefund } from "./refund.ts";
 
 export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
@@ -57,10 +57,18 @@ export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
     try {
       const orgId = orgOf(c.req.param("orgId"));
       const q = (name: string) => c.req.query(name);
-      return c.json(await summarizeOrders(db, orgId, {
+      const opts = {
         createdMin: parseWhen(q("created_at_min"), "created_at_min"),
         createdMax: parseWhen(q("created_at_max"), "created_at_max", "max"),
-      }));
+      };
+      const fields = q("fields")?.trim();
+      if (fields === "open_unfulfilled") {
+        return c.json(await countOpenUnfulfilledOrders(db, orgId, opts));
+      }
+      if (fields) {
+        throw new OrderQueryError(400, "fields must be open_unfulfilled");
+      }
+      return c.json(await summarizeOrders(db, orgId, opts));
     } catch (error) {
       if (error instanceof OrderQueryError) return c.json({ error: error.message }, error.status);
       throw error;

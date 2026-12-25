@@ -3,12 +3,14 @@
 // A bulk add judges every code on its own: a bad or taken code is refused with its own error and the rest are added. Shopify runs the add as a job;
 // here it finishes inside the call, so the creation is stored done.
 import { randomUUIDv7 } from "node:crypto";
-import { and, count, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, count, eq, gt, inArray, like, sql, sum } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
-import { discountCodes, discountRedeemCodeBulkCreations, discountRedeemCodes } from "../db/schema.ts";
+import { discountCodes, discountRedeemCodeBulkCreations, discountRedeemCodes, outbox } from "../db/schema.ts";
 import type { BulkCodeResult } from "../db/schema.ts";
 import { uuid, WriteError } from "./input.ts";
+import { pageOf } from "./paging.ts";
+import { shardUsesOf } from "./pricing.ts";
 
 /** Shopify's `codes` argument: "Maximum: 250 codes." */
 export const MAX_BULK_CODES = 250;
@@ -54,6 +56,13 @@ async function lockCodeDiscount(tx: Tx, orgId: string, discountId: string) {
   if (!row) throw new WriteError(404, NO_CODE_DISCOUNT, [{ field: ["discountId"], message: NO_CODE_DISCOUNT, code: "INVALID" }]);
 }
 
+/** Shopify's discounts/redeemcode_added and _removed: one event per code, in the order given (sorted ids: uuidv7s of one millisecond are not ordered). */
+async function queueRedeemCodeEvents(tx: Tx, orgId: string, topic: "discounts/redeemcode_added" | "discounts/redeemcode_removed", discountId: string, redeemCodes: readonly { id: string; code: string }[]) {
+  if (!redeemCodes.length) return;
+  const ids = redeemCodes.map(() => randomUUIDv7()).sort();
+  await tx.insert(outbox).values(redeemCodes.map((r, i) => ({ orgId, id: ids[i], topic, payload: { id: discountId, method: "code", redeemCode: { id: r.id, code: r.code } } })));
+}
+
 export type BulkCreationRow = typeof discountRedeemCodeBulkCreations.$inferSelect;
 
 /** Adds `codes` to the code discount `discountId`, in one statement, and records the creation with each code's result. */
@@ -95,6 +104,8 @@ export async function addRedeemCodes(tx: Tx, orgId: string, discountId: string, 
   }
 
   const importedCount = results.filter((r) => r.redeemCodeId).length;
+  // In the add's own transaction, so an event exists exactly when its code does; a refused or skipped code has none.
+  await queueRedeemCodeEvents(tx, orgId, "discounts/redeemcode_added", discountId, accepted.filter((a) => inserted.has(a.id)));
   const [creation] = await tx.insert(discountRedeemCodeBulkCreations).values({
     orgId, id: creationId, discountId, codesCount: results.length, importedCount, failedCount: results.length - importedCount, done: true, codes: results,
   }).returning();
@@ -126,6 +137,7 @@ export async function deleteRedeemCodes(tx: Tx, orgId: string, discountId: strin
   });
   if (refusals.length) throw new WriteError(409, refusals[0].message, refusals);
   await tx.delete(discountRedeemCodes).where(and(eq(discountRedeemCodes.orgId, orgId), inArray(discountRedeemCodes.id, unique)));
+  await queueRedeemCodeEvents(tx, orgId, "discounts/redeemcode_removed", discountId, rows);
   return { discountId, deletedCount: rows.length };
 }
 
@@ -135,3 +147,55 @@ export async function getBulkCreation(db: Db, orgId: string, id: string): Promis
     return row;
   });
 }
+
+const MAX_SEARCH = 255;
+
+/** A search term as a LIKE pattern that matches it literally. Codes are stored upper case, so the term is too. */
+const likePattern = (term: string) => `%${term.trim().toUpperCase().replace(/[\\%_]/g, "\\$&")}%`;
+
+/**
+ * One page of a code discount's bulk-added codes in id (creation) order, with the counts of the whole discount: `totalCount` includes the discount's
+ * own first code, `totalUsed` all uses of every code of the discount. `search` narrows the page (and `matchCount`), never the totals.
+ */
+export async function listRedeemCodes(db: Db, orgId: string, discountId: string, opts: { search?: string; limit: number; after?: string }) {
+  const [discount] = await db.select({ id: discountCodes.id, code: discountCodes.code, usedCount: discountCodes.usedCount }).from(discountCodes)
+    .where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.id, discountId), eq(discountCodes.method, "code")));
+  if (!discount) throw new WriteError(404, NO_CODE_DISCOUNT);
+  const search = opts.search?.trim();
+  if (search && search.length > MAX_SEARCH) throw new WriteError(400, `search is at most ${MAX_SEARCH} characters`);
+  const mine = and(eq(discountRedeemCodes.orgId, orgId), eq(discountRedeemCodes.discountId, discountId));
+  const matching = and(mine, search ? like(discountRedeemCodes.code, likePattern(search)) : undefined);
+  const [[totals], [matches], rows] = await Promise.all([
+    db.select({ n: count(), used: sum(discountRedeemCodes.usedCount) }).from(discountRedeemCodes).where(mine),
+    db.select({ n: count() }).from(discountRedeemCodes).where(matching),
+    db.select({ id: discountRedeemCodes.id, code: discountRedeemCodes.code, usedCount: discountRedeemCodes.usedCount, createdAt: discountRedeemCodes.createdAt }).from(discountRedeemCodes)
+      .where(and(matching, opts.after ? gt(discountRedeemCodes.id, opts.after) : undefined)).orderBy(asc(discountRedeemCodes.id)).limit(opts.limit + 1),
+  ]);
+  const { items, pageInfo } = pageOf(rows, opts.limit);
+  return {
+    codes: items.map((r) => ({ id: r.id, code: r.code, usedCount: r.usedCount, createdAt: r.createdAt.toISOString() })),
+    totalCount: totals.n + 1,
+    totalUsed: discount.usedCount + ((await shardUsesOf(db, orgId, [discountId])).get(discountId) ?? 0) + Number(totals.used ?? 0),
+    matchCount: matches.n,
+    pageInfo,
+  };
+}
+
+/** Every code of the discount, its own first code first, then the bulk-added ones in creation order, as CSV rows: code, times used, created. */
+export async function* redeemCodeRows(db: Db, orgId: string, discountId: string): AsyncGenerator<(string | number)[]> {
+  const [discount] = await db.select({ code: discountCodes.code, usedCount: discountCodes.usedCount }).from(discountCodes)
+    .where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.id, discountId), eq(discountCodes.method, "code")));
+  if (!discount) throw new WriteError(404, NO_CODE_DISCOUNT);
+  yield [discount.code ?? "", discount.usedCount + ((await shardUsesOf(db, orgId, [discountId])).get(discountId) ?? 0), ""];
+  let after: string | undefined;
+  for (;;) {
+    const rows = await db.select({ id: discountRedeemCodes.id, code: discountRedeemCodes.code, usedCount: discountRedeemCodes.usedCount, createdAt: discountRedeemCodes.createdAt }).from(discountRedeemCodes)
+      .where(and(eq(discountRedeemCodes.orgId, orgId), eq(discountRedeemCodes.discountId, discountId), after ? gt(discountRedeemCodes.id, after) : undefined))
+      .orderBy(asc(discountRedeemCodes.id)).limit(1000);
+    for (const r of rows) yield [r.code, r.usedCount, r.createdAt.toISOString()];
+    if (rows.length < 1000) return;
+    after = rows[rows.length - 1].id;
+  }
+}
+
+export const REDEEM_CODE_HEADERS = ["Code", "Times used", "Created at"];

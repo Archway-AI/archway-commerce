@@ -9,8 +9,17 @@ import { PrintPicker } from "./print-picker.tsx";
 export const metadata: Metadata = { title: "Print packing slips" };
 export const dynamic = "force-dynamic";
 
-export default async function PrintPackingSlipsPage() {
+export default async function PrintPackingSlipsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ orders?: string }>;
+}) {
   const session = await requireServerSession();
+  const { orders: initialParam } = await searchParams;
+  const initialSelected = (initialParam ?? "")
+    .split(",")
+    .map((v) => Number(v.trim()))
+    .filter((n) => Number.isInteger(n) && n > 0);
   const res = await engineOrgFetch<OrderListResponse>(session, "/orders?limit=50&status=open&fulfillment_status=unfulfilled");
   return (
     <div className="space-y-6">
@@ -28,7 +37,10 @@ export default async function PrintPackingSlipsPage() {
           Could not load orders: {res.error}
         </div>
       ) : (
-        <PrintPicker orders={res.data.orders.map((o) => ({ number: o.number, email: o.email, created: o.created, lineCount: o.lineCount, paymentStatus: o.financialStatus }))} />
+        <PrintPicker
+          orders={res.data.orders.map((o) => ({ number: o.number, email: o.email, created: o.created, lineCount: o.lineCount, paymentStatus: o.financialStatus }))}
+          initialSelected={initialSelected}
+        />
       )}
     </div>
   );

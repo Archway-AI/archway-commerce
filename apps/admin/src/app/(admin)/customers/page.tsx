@@ -1,18 +1,16 @@
 import type { Metadata } from "next";
-import { Users } from "lucide-react";
 import { Page } from "../../../components/page.tsx";
+import { CsvImportDialogButton } from "../../../components/csv-import-dialog.tsx";
+import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { PlainBadge } from "../../../components/badges.tsx";
-import { engineOrgFetch } from "../../../lib/engine.ts";
-import type { OrderListResponse } from "../../../lib/engine-types.ts";
-import { exportHref } from "../../../lib/export.ts";
-import { formatMoney } from "../../../lib/format.ts";
+import { formatInt, formatMoney } from "../../../lib/format.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
 import { RowLink, dash, flat } from "../../../lib/list-page.tsx";
 import { requireServerSession } from "../../../lib/principal.ts";
 import { loadList, pagingQuery } from "../../../lib/reads.ts";
 import { savedViewsFor } from "../../../lib/views.ts";
-import { fullName, locationOf, totalsByEmail, type EngineCustomer } from "./customer-data.ts";
+import { fullName, locationOf, type EngineCustomer } from "./customer-data.ts";
 
 export const metadata: Metadata = { title: "Customers" };
 export const dynamic = "force-dynamic";
@@ -22,31 +20,29 @@ const ORDER_COUNTS = [{ value: "0", label: "No orders" }, { value: "1", label: "
 export default async function CustomersPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const session = await requireServerSession();
   const params = flat(await searchParams);
-  const [loaded, ordersRes, views] = await Promise.all([
+  const [loaded, views] = await Promise.all([
     loadList<"customers", EngineCustomer>(session, "/customers", "customers", pagingQuery(params, {
-      redacted: "false", q: params.q ?? "", marketing: params.marketing ?? "", tag: params.tag ?? "",
+      redacted: "false",
+      includeStats: "true",
+      includeDefaultAddress: "true",
+      q: params.q ?? "",
+      marketing: params.marketing ?? "",
+      tag: params.tag ?? "",
     })),
-    engineOrgFetch<OrderListResponse>(session, "/orders?limit=100"),
     savedViewsFor(session, "customers"),
   ]);
-  const totals = totalsByEmail(ordersRes.ok ? ordersRes.data.orders : []);
-  const countOf = (email: string) => totals.get(email.toLowerCase())?.count ?? 0;
+  const countOf = (c: EngineCustomer) => c.ordersCount ?? 0;
 
   let items = loaded.items;
-  if (params.orders === "0") items = items.filter((c) => countOf(c.email) === 0);
-  if (params.orders === "1") items = items.filter((c) => countOf(c.email) === 1);
-  if (params.orders === "2") items = items.filter((c) => countOf(c.email) >= 2);
+  if (params.orders === "0") items = items.filter((c) => countOf(c) === 0);
+  if (params.orders === "1") items = items.filter((c) => countOf(c) === 1);
+  if (params.orders === "2") items = items.filter((c) => countOf(c) >= 2);
 
-  // The list carries no address, so the location comes from each customer's saved default address.
-  const details = await Promise.all(items.map((c) => engineOrgFetch<EngineCustomer>(session, `/customers/${encodeURIComponent(c.id)}`)));
-
-  const rows: IndexRow[] = items.map((c, i) => {
+  const rows: IndexRow[] = items.map((c) => {
     const name = fullName(c);
-    const detail = details[i]?.ok ? details[i].data : null;
-    const location = locationOf(detail?.defaultAddress ?? detail?.addresses?.[0] ?? null, c);
-    const t = totals.get(c.email.toLowerCase());
-    const orders = t?.count ?? c.ordersCount ?? 0;
-    const spent = t ? t.spentMinor.toString() : (c.totalSpentMinor ?? "0");
+    const location = locationOf(c.defaultAddress ?? null, c);
+    const orders = c.ordersCount ?? 0;
+    const spent = c.totalSpentMinor ?? "0";
     const currency = c.currency ?? session.principal.currency;
     return {
       id: c.id,
@@ -56,7 +52,7 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
         name: <RowLink href={`/customers/${c.id}`}>{name}</RowLink>,
         subscription: c.acceptsMarketing === undefined ? dash : <PlainBadge label={c.acceptsMarketing ? "Subscribed" : "Not subscribed"} tone={c.acceptsMarketing ? "success" : "neutral"} />,
         location: location || dash,
-        orders: <span className="tabular-nums">{orders}</span>,
+        orders: <span className="tabular-nums">{formatInt(orders)}</span>,
         spent: <span className="tabular-nums">{formatMoney(spent, currency)}</span>,
         tags: c.tags && c.tags.length > 0 ? c.tags.join(", ") : dash,
       },
@@ -67,12 +63,22 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
   return (
     <Page
       title="Customers"
-      icon={Users}
       primary={{ label: "Add customer", action: "cm.customer.create", href: "/customers/new" }}
       secondary={[
         { label: "Merge customers", action: "cm.customer.merge", href: "/customers/merge" },
-        { label: "Import", action: "cm.import.start", href: "/settings/migrate-from-shopify?focus=customers" },
-        { label: "Export", action: "customers.export", href: exportHref("customers", params) },
+        <CsvImportDialogButton
+          key="import"
+          resource="customers"
+          entityPlural="customers"
+          shopCurrency={session.principal.currency}
+        />,
+        <ExportDialogButton
+          key="export"
+          resource="customers"
+          entityPlural="customers"
+          params={params}
+          action="customers.export"
+        />,
       ]}
     >
       <IndexTable
@@ -94,6 +100,21 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
         ]}
         params={params}
         views={views}
+        availableTags={[...new Set(items.flatMap((c) => c.tags ?? []))]}
+        selectAllConfig={{
+          listPath: "/customers",
+          responseKey: "customers",
+          query: {
+            redacted: "false",
+            q: params.q ?? "",
+            marketing: params.marketing ?? "",
+            tag: params.tag ?? "",
+          },
+        }}
+        selectionLinks={[
+          { label: "Bulk edit", action: "cm.customer.update", href: "/customers/bulk" },
+          { label: "Merge customers", action: "cm.customer.merge", href: "/customers/merge", min: 2, max: 2 },
+        ]}
         bulkActions={[
           {
             label: "Add tags",
@@ -112,6 +133,25 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
             tagResource: "customer",
             method: "POST",
             path: "/tags/bulk",
+            overflow: true,
+          },
+          {
+            label: "Send account invite",
+            action: "cm.customer.send_invite",
+            method: "POST",
+            path: "/customers/{id}/send-invite",
+            body: {},
+            overflow: true,
+          },
+          {
+            label: "Erase personal data",
+            action: "cm.customers.redact",
+            method: "POST",
+            path: "/customers/{id}/privacy/redact",
+            body: { by: session.principal.name, reason: "Bulk erasure from Customers list" },
+            tone: "danger",
+            confirm: "Erase personal data for {n} customer(s)? This cannot be undone.",
+            overflow: true,
           },
         ]}
         prevHref={prevHref}

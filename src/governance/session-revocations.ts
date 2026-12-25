@@ -1,13 +1,13 @@
 // Shared by the Admin API and the engine's orders and OAuth pages. Call in the session's org scope.
 import { and, count, eq, gt, sql } from "drizzle-orm";
-import { type Db, withTx } from "../db/client.ts";
+import { type Db, type Queryable, withTx } from "../db/client.ts";
 import { adminSessionRevocations } from "../db/schema.ts";
 import { logger } from "../ops/log.ts";
 
 export const MAX_LIVE_SIGN_OUTS_PER_ACTOR = 200;
 const CLEANUP_BATCH = 100;
 
-export async function signedOut(db: Db, orgId: string, sessionId: string): Promise<boolean> {
+export async function signedOut(db: Queryable, orgId: string, sessionId: string): Promise<boolean> {
   const t = adminSessionRevocations;
   const [row] = await db.select({ id: t.sessionId }).from(t).where(and(eq(t.orgId, orgId), eq(t.sessionId, sessionId))).limit(1);
   return row !== undefined;

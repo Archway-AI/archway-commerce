@@ -16,6 +16,7 @@ import { gid } from "../format.ts";
 import { luhn } from "../ops/log.ts";
 import { servesShop } from "../ops/payments-shop.ts";
 import { livemodeFor } from "../checkout/config.ts";
+import { agentAllowance, OVER_ALLOWANCE_MESSAGE, overAllowance } from "../checkout/agent-allowance.ts";
 import { paymentsFor } from "../shop/payments.ts";
 import type { Caller } from "./auth.ts";
 import { InvalidParams } from "./catalog.ts";
@@ -535,11 +536,19 @@ const idArg = (args: Json): string => {
 
 const profileUrlOf = (args: Json): string | null => (typeof args.meta?.["ucp-agent"]?.profile === "string" ? args.meta["ucp-agent"].profile : null);
 
+/** Settings > Agentic commerce > Agent checkout: Off blocks ACP and UCP checkout calls while leaving discovery public. */
+async function requireAgentCheckoutEnabled(deps: Pick<UcpCheckoutDeps, "db" | "orgId">): Promise<void> {
+  if (!(await agentAllowance(deps.db, deps.orgId)).acpEnabled) {
+    throw new UcpProtocolError(-32001, "Agent checkout is disabled for this shop.", 403, { code: "agent_checkout_disabled" });
+  }
+}
+
 /**
  * A checkout a platform made with a verified signature records its cart as that platform's (cm__ucp_cart_origins, as create_cart does), so the order it
  * becomes is that platform's to read with get_order, by either id. A cart some platform already made keeps its first origin.
  */
 export async function createCheckout(deps: UcpCheckoutDeps & { caller?: Caller }, args: Json): Promise<Json> {
+  await requireAgentCheckoutEnabled(deps);
   const parsed = parseCheckoutBody(args, "create");
   const made = await createAgentCheckout(deps, {
     protocol: "ucp",
@@ -582,6 +591,7 @@ function replacementOf(parsed: ReturnType<typeof parseCheckoutBody>): ReturnType
 }
 
 export async function updateCheckout(deps: UcpCheckoutDeps, args: Json): Promise<Json> {
+  await requireAgentCheckoutEnabled(deps);
   const id = idArg(args);
   const parsed = replacementOf(parseCheckoutBody(args, "update"));
   const current = await loadAgentCheckout(deps, id, "ucp");
@@ -621,6 +631,8 @@ export async function completeCheckout(deps: UcpCheckoutDeps, args: Json): Promi
     if (current.state === "canceled") {
       return { httpStatus: 200, body: errorResult(CAP.checkout, [{ type: "error", code: "checkout_canceled", content: "A canceled checkout cannot be completed.", severity: "unrecoverable" }]) };
     }
+    // Check the kill switch after idempotency replay and already-completed short-circuits so an agent retrying a lost response still gets its order receipt.
+    await requireAgentCheckoutEnabled(deps);
 
     // The agent completes only the total it was shown. If the price moved since (a tax quote, a browser edit), show it again first.
     if (!quoteMatches(current)) return { httpStatus: 200, transient: true, body: presentOpen(deps, await recordQuote(deps, current), { extraMessages: [totalChanged()] }) };
@@ -636,6 +648,11 @@ export async function completeCheckout(deps: UcpCheckoutDeps, args: Json): Promi
 
     if (active.missing.length) {
       return { httpStatus: 200, body: presentOpen(deps, active) };
+    }
+
+    // Settings > Agentic commerce > Agent allowances: an order over the cap is the buyer's to finish, never an agent's.
+    if (overAllowance(active.totalMinor, active.currency, await agentAllowance(deps.db, deps.orgId))) {
+      throw new UcpProtocolError(-32001, OVER_ALLOWANCE_MESSAGE, 403, { code: "agent_allowance_exceeded" });
     }
 
     const instruments = Array.isArray(body.payment?.instruments) ? body.payment.instruments : [];

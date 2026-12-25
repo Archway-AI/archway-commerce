@@ -2,7 +2,7 @@
 // `data.checkout`. The page's analytics module (assets/analytics.js) copies only the fields it knows from this object.
 // Nothing secret goes in: not the cart key, not the Stripe client secret. `token` is the checkout's own id. The addresses and phone are here for the
 // page to gate: an event carries them only with marketing consent (analytics.js buildEvent), and the collector never stores them.
-import { and, eq, lt, sql } from "drizzle-orm";
+import { and, eq, lt, sql, type SQL } from "drizzle-orm";
 import { prepared } from "../db/prepared.ts";
 import type { Db } from "../db/client.ts";
 import { customers, orders } from "../db/schema.ts";
@@ -66,29 +66,63 @@ export type LegacyIds = Map<string, CatalogEntry>;
 type CatalogRow = Omit<CatalogEntry, "image"> & { id: string; productId: string; image: Thumbnail | null };
 /** What the catalog read answers: the lines' variants with their own image, and the first image of each product a thumbnail may fall back to. */
 export type Catalog = { items: CatalogRow[]; images: (Thumbnail & { productId: string })[] };
-/**
- * The catalog read's CTEs, over $1 (the org), $2 (the variants) and $3 (the products of the lines): `items` and `images` (see Catalog). The page
- * read (page-data.ts) runs them in its own statement, so the pages need no read of their own for the thumbnails.
- */
-export const CATALOG_CTES = sql`
-  items as (
+export const CATALOG_SMALL_LIMIT = 4;
+export type SmallUuidSlots = [string | null, string | null, string | null, string | null];
+export const padUuidSlots = (ids: readonly string[]): SmallUuidSlots => [ids[0] ?? null, ids[1] ?? null, ids[2] ?? null, ids[3] ?? null];
+
+// PK-lookup laterals with LIMIT 1 keep PostgreSQL from pulling up cm__products / cm__media into full-table Seq Scans
+// under generic plans, and splitting product-fallback images into two indexed branches avoids scanning cm__media on
+// `$3 || array(...)`. Small checkouts (<= 4 lines) bind 4 scalar slots so PG knows the array cardinality at generic-plan time.
+function catalogCtes(variantFilter: SQL, productFilter: SQL) {
+  return sql`
+  items as materialized (
     select v.id, v.legacy_id::text as variant, p.id as "productId", p.legacy_id::text as product,
       p.handle, p.product_type as "productType", p.vendor,
       case when m.id is not null then json_build_object('url', ${stillUrl(sql`m`)}, 'alt', m.alt) end as image
     from base.cm__variants v
-    join base.cm__products p on p.org_id = v.org_id and p.id = v.product_id
-    left join base.cm__media m on m.org_id = v.org_id and m.id = v.media_id and ${hasStill(sql`m`)}
-    where v.org_id = $1 and v.id = any($2::uuid[])
+    join lateral (
+      select p0.id, p0.legacy_id, p0.handle, p0.product_type, p0.vendor
+      from base.cm__products p0 where p0.org_id = v.org_id and p0.id = v.product_id limit 1
+    ) p on true
+    left join lateral (
+      select m0.id, m0.kind, m0.url, m0.preview_url, m0.alt
+      from base.cm__media m0 where v.media_id is not null and m0.org_id = v.org_id and m0.id = v.media_id and ${hasStill(sql`m0`)} limit 1
+    ) m on true
+    where v.org_id = $1 and ${variantFilter}
   ), images as (
-    select distinct on (m.product_id) m.product_id as "productId", ${stillUrl(sql`m`)} as url, m.alt from base.cm__media m
-    where m.org_id = $1 and ${hasStill(sql`m`)}
-      and m.product_id = any($3::uuid[] || array(select "productId" from items where image is null))
-    order by m.product_id, (m.kind = 'image') desc, m.position, m.legacy_id
+    select distinct on (product_id) product_id as "productId", url, alt
+    from (
+      select m.product_id, ${stillUrl(sql`m`)} as url, m.alt,
+        (m.kind = 'image') as is_img, m.position, m.legacy_id
+      from base.cm__media m
+      where m.org_id = $1 and ${productFilter} and ${hasStill(sql`m`)}
+      union all
+      select m.product_id, ${stillUrl(sql`m`)} as url, m.alt,
+        (m.kind = 'image') as is_img, m.position, m.legacy_id
+      from (select distinct "productId" as pid from items where image is null) missing
+      join base.cm__media m on m.org_id = $1 and m.product_id = missing.pid and ${hasStill(sql`m`)}
+    ) all_m
+    order by product_id, is_img desc, position, legacy_id
   )`;
-const lineCatalog = prepared<[orgId: string, variants: string[], products: string[]], Catalog>("checkout_catalog", sql`
-  with ${CATALOG_CTES}
+}
+
+/**
+ * The catalog read's CTEs, over $1 (the org), $2 (the variants) and $3 (the products of the lines): `items` and `images` (see Catalog). The page
+ * read (page-data.ts) runs them in its own statement, so the pages need no read of their own for the thumbnails.
+ */
+export const CATALOG_CTES = catalogCtes(sql`v.id = any($2::uuid[])`, sql`m.product_id = any($3::uuid[])`);
+/** Fixed-arity variant of CATALOG_CTES for up to 4 variants ($2..$5) and 4 products ($6..$9), caching a Seq-Scan-free generic plan. */
+export const CATALOG_CTES_SMALL = catalogCtes(
+  sql`v.id = any(array[$2::uuid, $3::uuid, $4::uuid, $5::uuid])`,
+  sql`m.product_id = any(array[$6::uuid, $7::uuid, $8::uuid, $9::uuid])`,
+);
+
+const catalogSelect = (ctes: SQL) => sql`
+  with ${ctes}
   select coalesce((select json_agg(i) from items i), '[]') as items,
-    coalesce((select json_agg(m) from images m), '[]') as images`);
+    coalesce((select json_agg(m) from images m), '[]') as images`;
+const lineCatalog = prepared<[orgId: string, variants: string[], products: string[]], Catalog>("checkout_catalog", catalogSelect(CATALOG_CTES));
+const lineCatalogSmall = prepared<[orgId: string, ...SmallUuidSlots, ...SmallUuidSlots], Catalog>("checkout_catalog_small", catalogSelect(CATALOG_CTES_SMALL));
 
 type ImageLine = { variantId: string | null; productId: string | null };
 
@@ -96,7 +130,9 @@ type ImageLine = { variantId: string | null; productId: string | null };
 export async function checkoutCatalog(db: Db, orgId: string, lines: ImageLine[]) {
   const { variants, products } = catalogKeys(lines);
   if (!variants.length) return catalogOf(lines, null);
-  const [row] = await lineCatalog(db, orgId, variants, products);
+  const [row] = variants.length <= CATALOG_SMALL_LIMIT && products.length <= CATALOG_SMALL_LIMIT
+    ? await lineCatalogSmall(db, orgId, ...padUuidSlots(variants), ...padUuidSlots(products))
+    : await lineCatalog(db, orgId, variants, products);
   return catalogOf(lines, row);
 }
 

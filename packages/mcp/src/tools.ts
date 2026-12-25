@@ -40,7 +40,13 @@ const READ_QUERY: Record<string, Record<string, Record<string, unknown>>> = {
   articles_list: { ...PAGE, blogId: { type: "string" }, handle: { type: "string" }, published: { type: "string", enum: ["true", "false"] } },
   gift_cards_list: { ...PAGE, status: { type: "string", enum: ["active", "disabled"] } },
   returns_list: { ...PAGE, status: { type: "string", enum: ["requested", "open", "declined", "closed"] } },
-  orders_list: { ...PAGE, financial_status: { type: "string" }, created_at_min: { type: "string", description: "ISO 8601" }, created_at_max: { type: "string", description: "ISO 8601" } },
+  orders_list: {
+    ...PAGE,
+    financial_status: { type: "string" },
+    imported: { type: "string", enum: ["true", "false"], description: "true for imported orders only, false to leave out imported orders" },
+    created_at_min: { type: "string", description: "ISO 8601" },
+    created_at_max: { type: "string", description: "ISO 8601" },
+  },
   approvals_list: { status: { type: "string", enum: ["pending", "approved", "rejected", "executed", "failed", "expired", "all"], description: "Default pending" } },
   content_list: { kind: { type: "string" }, status: { type: "string", enum: ["published", "draft"] } },
 };

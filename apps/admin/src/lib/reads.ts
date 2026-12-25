@@ -47,9 +47,13 @@ export function matchesNeedle(needle: string, ...fields: (string | null | undefi
 /** The list filters the engine applies across every page, for its list and its CSV export alike (src/admin/list-filters.ts). */
 const engineFilters = (params: Record<string, string>, keys: readonly string[]) => Object.fromEntries(keys.map((k) => [k, params[k] ?? ""]));
 
-/** Products, a page at a time (GET /products?first=&after=&status=&q=&vendor=&type=&tag=). */
+/** Products, a page at a time (GET /products?first=&after=&status=&q=&vendor=&type=&tag=&sort=). */
 export async function loadProducts(session: SessionData, params: Record<string, string>): Promise<Loaded<ProductSummary>> {
-  const res = await engineOrgFetch<ProductListResponse>(session, `/products?${pagingQuery(params, engineFilters(params, ["status", "q", "vendor", "type", "tag"])).toString()}`);
+  const extra = {
+    ...engineFilters(params, ["status", "q", "vendor", "type", "tag"]),
+    sort: params.sort?.trim() || "created_desc",
+  };
+  const res = await engineOrgFetch<ProductListResponse>(session, `/products?${pagingQuery(params, extra).toString()}`);
   if (!res.ok) return { ...EMPTY, error: res.error };
   return { ...EMPTY, items: res.data.products, nextCursor: res.data.pageInfo?.nextCursor ?? null };
 }

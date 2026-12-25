@@ -33,7 +33,7 @@ Thumbnails (`featuredImage`, the cart, checkout, feeds, inventory and order line
 | Storage | `local`, `vercel_blob`, `s3`, `cloudinary` | `media.storage` |
 | Transform | `none`, `cloudflare`, `cloudinary`, `imgproxy` | `media.transform` |
 
-`s3` means any S3-compatible store: AWS S3, Cloudflare R2, SeaweedFS, Garage, Backblaze B2 or MinIO.
+`s3` means any S3-compatible store: AWS S3, Cloudflare R2, DigitalOcean Spaces, SeaweedFS, Garage, Backblaze B2 or MinIO. It is also the cloud adapter that supports private namespaces (`digital` downloads, `bulk` staged uploads and results, and `backup` archives).
 
 Each shop chooses for itself in its settings. A shop that leaves `media.storage` or `media.transform` unset uses the deployment's default from the environment. A one-shop install sets only the environment. Credentials come from the same place as the choice: a shop that chooses `s3` must set its own S3 credentials. The engine never borrows the deployment's.
 
@@ -48,8 +48,10 @@ Each shop chooses for itself in its settings. A shop that leaves `media.storage`
 | `media.s3Endpoint` | `ARCHWAY_MEDIA_S3_ENDPOINT` | Unset: AWS, `https://s3.<region>.amazonaws.com`. |
 | `media.s3Region` | `ARCHWAY_MEDIA_S3_REGION` | `auto` for R2. |
 | `media.s3Bucket` | `ARCHWAY_MEDIA_S3_BUCKET` | |
-| `media.s3ForcePathStyle` | `ARCHWAY_MEDIA_S3_FORCE_PATH_STYLE` | `true` for SeaweedFS, Garage and MinIO. |
-| `media.s3PublicUrl` | `ARCHWAY_MEDIA_S3_PUBLIC_URL` | Where the bucket is public, for example an R2 custom domain. Unset: the object URL. |
+| (deployment only) | `ARCHWAY_MEDIA_S3_PRIVATE_BUCKET` | Optional separate private bucket for `digital`, `bulk` and `backup` objects. Defaults to `ARCHWAY_MEDIA_S3_BUCKET`. |
+| `media.s3ForcePathStyle` | `ARCHWAY_MEDIA_S3_FORCE_PATH_STYLE` | `true` for SeaweedFS, Garage, MinIO, Cloudflare R2 and DigitalOcean Spaces. |
+| `media.s3PublicUrl` | `ARCHWAY_MEDIA_S3_PUBLIC_URL` | Where the bucket is public, for example an R2 custom domain. Unset: the object URL (or `/media/<orgId>/<file>` when `ARCHWAY_MEDIA_S3_PROXY=true`). |
+| (deployment only) | `ARCHWAY_MEDIA_S3_PROXY` | `true` keeps the S3 bucket completely private and serves validated `<orgId>/<uuid>.<ext>` public media through `GET /media/:orgId/:filename` with immutable cache headers, while blocking private `digital`/`bulk`/`backup` keys. |
 | `media.s3AccessKeyId` | `ARCHWAY_MEDIA_S3_ACCESS_KEY_ID` | |
 | `media.s3SecretAccessKey` (secret) | `ARCHWAY_MEDIA_S3_SECRET_ACCESS_KEY` | |
 | `media.cloudinaryCloudName` | `ARCHWAY_MEDIA_CLOUDINARY_CLOUD_NAME` | Also used by the `cloudinary` transform. |
@@ -74,7 +76,7 @@ Set a shop's plain values with `PATCH /admin/v1/orgs/:orgId/settings` and `{ "me
 - **A storage without its credentials.** Uploads answer `503` and name the missing settings.
 - **A transform that cannot build URLs** (its URL unset). `Image.url(transform:)` returns the original image, as Shopify's best effort does.
 
-Files already stored keep their URLs when you change storage. Nothing is moved.
+Files already stored keep their URLs when you change storage. Nothing is moved. In particular, setting `ARCHWAY_MEDIA_S3_PRIVATE_BUCKET` on an existing deployment requires copying existing `digital/`, `bulk/` and `backup/` objects to the new private bucket first, and turning off `ARCHWAY_MEDIA_S3_PROXY` stops serving previously stored `/media/<orgId>/<file>` URLs until they are migrated or served by another proxy.
 
 ## Image.url(transform:)
 

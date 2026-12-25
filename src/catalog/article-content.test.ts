@@ -14,7 +14,7 @@ test("Article.content converts HTML once per row across 128 aliases and truncate
     };
   });
   const aliases = Array.from({ length: 128 }, (_, i) => `a${i}: content(truncateAt: ${20 + i})`).join(" ");
-  const result = graphqlSync({ schema, source: `{ articles { ${aliases} full: content } }`, rootValue: { articles } });
+  const result = graphqlSync({ schema, source: `{ articles { ${aliases} full: content } }`, rootValue: { articles }, contextValue: { language: null } });
   assert.equal(result.errors, undefined);
   assert.deepEqual(reads, [1, 1]);
   const rows = result.data!.articles as Record<string, string>[];

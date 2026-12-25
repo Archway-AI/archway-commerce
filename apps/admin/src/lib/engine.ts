@@ -85,14 +85,6 @@ export async function verifyStaffKey(key: string, orgId?: string, sid?: string):
   };
 }
 
-/** Sessions issued before the engine returned the organization's name still carry the store name in orgName. */
-export async function organizationNameFor(session: SessionData): Promise<string | undefined> {
-  const { organizationName, orgId } = session.principal;
-  if (organizationName !== undefined) return organizationName;
-  const identity = await verifyStaffKey(session.key, orgId, session.sid);
-  return identity.ok ? identity.principal.organizationName : undefined;
-}
-
 export type PendingApprovalInfo = {
   status: "pending_approval";
   requestId: string;

@@ -193,12 +193,18 @@ describe("checkout.js", () => {
     const changeCountry = () => { for (const fn of formListeners.change ?? []) (fn as (event: unknown) => void)({ target: countrySelect }); };
     /** The shopper picks a shipping rate the page listed itself (a subscription's). */
     const pickRate = (value: string) => { for (const fn of formListeners.change ?? []) (fn as (event: unknown) => void)({ target: element({ name: "shipping-method", type: "radio", value, checked: true }) }); };
+    /** Picks `picks[0]`'s rate on a page that lists shipments; every pick in `picks` is checked. */
+    const pickShipment = (picks: [group: string, rate: string][]) => {
+      const inputs = picks.map(([group, value]) => element({ name: `shipment-${group}`, type: "radio", value, checked: true, dataset: { group } }));
+      form.querySelectorAll = (selector: string) => (selector === "input[data-group]:checked" ? inputs : []);
+      for (const fn of formListeners.change ?? []) (fn as (event: unknown) => void)({ target: inputs[0] });
+    };
     const typeDiscount = (code: string) => { discountInput.value = code; for (const fn of discountListeners.input ?? []) fn({ target: discountInput }); };
     const submitDiscount = (code: string) => { discountInput.value = code; for (const fn of discountListeners.submit ?? []) fn({ preventDefault() {} }); };
     const clickRemove = (code: string) => { for (const fn of discountListeners.click ?? []) fn({ target: { dataset: { removeCode: code } } }); };
     /** The shopper presses Pay. */
     const submit = async () => { for (const fn of formListeners.submit ?? []) await (fn as (event: unknown) => unknown)({ preventDefault() {} }); };
-    return { log, win, stripe, root, addressSlot, expressBox, marketingBox, submit, pickRate, discountApply, typeDiscount, submitDiscount, clickRemove, discountError, changeCountry, changeMarketing, typeInto, fields, stripeScript: scripts[0], scripts, retry, loading, pay, finish, fail, clickRetry, flush, shown: () => shown, reloads: () => win.location.reloads };
+    return { log, win, stripe, root, addressSlot, expressBox, marketingBox, submit, pickRate, pickShipment, discountApply, typeDiscount, submitDiscount, clickRemove, discountError, changeCountry, changeMarketing, typeInto, fields, stripeScript: scripts[0], scripts, retry, loading, pay, finish, fail, clickRetry, flush, shown: () => shown, reloads: () => win.location.reloads };
   }
   // The deadlines the script starts are real timers in most tests. Clear them when the suite ends, so a 20 s deadline cannot fire after the
   // fake browser is gone.
@@ -861,6 +867,13 @@ describe("checkout.js", () => {
       assert.deepEqual(updates, ["ada@example.com"]);
       assert.deepEqual(log.errors, []);
     });
+  });
+
+  test("a shipment's rate, picked on the page, loads it again with every shipment's pick and the same key (split shipping, SHIP-14)", async () => {
+    const page = await runScript({ stripeAtStart: false, root: { shipping: "1" }, fields: { email: "" } });
+    page.pickShipment([["0190f000-0000-7000-8000-00000000f001", "rate-overnight"], ["general", "rate:a,b"]]);
+    await page.flush();
+    assert.equal(page.win.location.search, `?key=SECRET&shipping_rates=${encodeURIComponent("0190f000-0000-7000-8000-00000000f001:rate-overnight,general:rate%3Aa%2Cb")}`);
   });
 
   test("a subscription's rate, picked on the page, loads it again with that rate and the same key; a one-time page leaves it to Stripe", async () => {

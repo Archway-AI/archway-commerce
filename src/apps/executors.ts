@@ -16,6 +16,8 @@ import { appInput, appView, createApp, grantedScopes, installApp, liveInstallati
 import type { Installer } from "./store.ts";
 import { cancelShopRedact, syncCompliance } from "./compliance.ts";
 import type { ComplianceUrls } from "./compliance.ts";
+import { assertSourcePin, installAppFromSource, sourceFetchErrorToUserError, upgradeAppFromSource } from "./source-install.ts";
+import { resolveAppSource, type ResolvedAppSource } from "./source-resolver.ts";
 
 const body = (p: Record<string, unknown>) => object(p.body ?? {}, "body");
 
@@ -39,9 +41,16 @@ export function appExecutors(write: Write, config: EventsConfig): Executors {
     if (!config.key) throw new WriteError(409, "Apps need ARCHWAY_WEBHOOK_KEY on this server", [{ field: null, message: "Apps are not configured on this server", code: "NOT_CONFIGURED" }]);
     return config.key;
   };
-  const once = (name: "clientSecret" | "accessToken") => (result: Record<string, unknown>) => {
-    const { [name]: secret, ...stored } = result;
-    return { body: stored, ...(secret ? { once: { [name]: secret } } : {}) };
+  const once = (...names: ("clientSecret" | "accessToken")[]) => (result: Record<string, unknown>) => {
+    const stored: Record<string, unknown> = { ...result };
+    const secretMap: Record<string, unknown> = {};
+    for (const name of names) {
+      if (stored[name]) {
+        secretMap[name] = stored[name];
+      }
+      delete stored[name];
+    }
+    return { body: stored, ...(Object.keys(secretMap).length ? { once: secretMap } : {}) };
   };
   const create = write(201, async (tx, org, p, requestId) => {
     const key = needKey();
@@ -69,8 +78,68 @@ export function appExecutors(write: Write, config: EventsConfig): Executors {
     return { app: await appView(tx, row), clientSecret: clientSecretOf(key, org, row.id, row.secretVersion) };
   }, once("clientSecret"));
 
+  const installSourceTx = write(201, async (tx, org, p, requestId) => {
+    const key = needKey();
+    const resolved = p._resolved as ResolvedAppSource;
+    const who = installerOf((p.requester ?? { kind: "person", id: "", display: "" }) as { kind: string; id: string; display: string });
+    const done = await installAppFromSource(tx, org, resolved, who, requestId, config, {
+      enableFunctions: p.enableFunctions === true,
+      connectPixels: p.connectPixels === true,
+    });
+    return {
+      app: await appView(tx, done.app),
+      clientSecret: done.app.kind === "oauth" ? clientSecretOf(key, org, done.app.id, done.app.secretVersion) : undefined,
+      accessToken: done.accessToken,
+    };
+  }, once("clientSecret", "accessToken"));
+
+  const upgradeSourceTx = write(200, async (tx, org, p) => {
+    needKey();
+    const resolved = p._resolved as ResolvedAppSource;
+    const who = installerOf((p.requester ?? { kind: "person", id: "", display: "" }) as { kind: string; id: string; display: string });
+    const done = await upgradeAppFromSource(tx, org, uuid(p.id, "id"), resolved, who, config, {
+      acknowledgeDiffHash: typeof p.acknowledgeDiffHash === "string" ? p.acknowledgeDiffHash : undefined,
+      enableFunctions: p.enableFunctions === true,
+      connectPixels: p.connectPixels === true,
+    });
+    return {
+      app: await appView(tx, done.app),
+      upgradeDiff: done.upgradeDiff,
+      diffHash: done.diffHash,
+      accessToken: done.accessToken,
+    };
+  }, once("accessToken"));
+
+  const resolvePinnedOutsideTx = async (p: Record<string, unknown>): Promise<ResolvedAppSource> => {
+    const source = typeof p.source === "string" ? p.source : "";
+    let resolved: ResolvedAppSource;
+    try {
+      resolved = await resolveAppSource(source, {
+        allowInsecure: config.allowInsecure,
+        fetchImpl: config.fetch,
+        resolve: config.resolve,
+      });
+    } catch (error) {
+      sourceFetchErrorToUserError(error);
+    }
+    assertSourcePin(
+      resolved,
+      typeof p.expectedSha === "string" ? p.expectedSha : undefined,
+      typeof p.expectedManifestSha256 === "string" ? p.expectedManifestSha256 : undefined,
+    );
+    return resolved;
+  };
+
   return {
     "cm.app.create": create,
+    "cm.app.install_source": async (ctx, p) => {
+      const resolved = await resolvePinnedOutsideTx(p);
+      return installSourceTx(ctx, { ...p, _resolved: resolved, requester: ctx.requester });
+    },
+    "cm.app.upgrade_source": async (ctx, p) => {
+      const resolved = await resolvePinnedOutsideTx(p);
+      return upgradeSourceTx(ctx, { ...p, _resolved: resolved, requester: ctx.requester });
+    },
     "cm.app.update": write(200, async (tx, org, p) => {
       const input = appInput(body(p), { create: false, allowInsecure: config.allowInsecure });
       platformManaged(await lockApp(tx, org, uuid(p.id, "id")), "configuration");
@@ -83,7 +152,14 @@ export function appExecutors(write: Write, config: EventsConfig): Executors {
     "cm.app.install": (ctx, p) => install(ctx, { ...p, requester: ctx.requester }),
     "cm.app.uninstall": write(200, async (tx, org, p) => {
       const done = await uninstallApp(tx, org, uuid(p.id, "id"), () => shopPayload(tx, org));
-      return { app: await appView(tx, done.app), subscriptionsEnded: done.subscriptionsEnded };
+      return {
+        app: await appView(tx, done.app),
+        subscriptionsEnded: done.subscriptionsEnded,
+        removedFunctions: done.removedFunctions,
+        removedPixels: done.removedPixels,
+        removedCheckoutBlocks: done.removedCheckoutBlocks,
+        removedMetafieldDefinitions: done.removedMetafieldDefinitions,
+      };
     }),
     "cm.app.rotate_secret": rotate,
     "cm.app.webhook_subscribe": write(201, async (tx, org, p) => {

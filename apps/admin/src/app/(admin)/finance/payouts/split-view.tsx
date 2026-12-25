@@ -2,14 +2,14 @@
 // /finance/payouts selects Pending. /finance/payouts/<id> selects a payout.
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ChevronLeft, ChevronRight, Download, Landmark, ListFilter, Search } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, ListFilter, Search } from "lucide-react";
 import { ConnectStripe, FinanceError, NoFinanceAccess, StaleNotice, TransactionsTable } from "../../../../components/finance.tsx";
 import { BUTTON_SECONDARY, Page } from "../../../../components/page.tsx";
 import { StatusBadge } from "../../../../components/ui.tsx";
 import type { FinancePayout, FinancePayoutDetailResponse, FinancePayoutListResponse, FinanceSummaryResponse, FinanceTransaction, FinanceTransactionListResponse } from "../../../../lib/engine-types.ts";
 import { financeExportHref } from "../../../../lib/export.ts";
 import {
-  formatMoneyV2, gidTail, groupByWeek, inTab, PAYOUT_STATUSES, parseTab, payoutStatus, pickCurrency, sumMoney, TRANSACTION_TABS, transactionTypeLabel,
+  formatMoneyV2, gidTail, groupByLocalDay, groupByWeek, inTab, localDay, PAYOUT_STATUSES, parseTab, payoutStatus, pickCurrency, sumMoney, TRANSACTION_TABS, transactionTypeLabel,
 } from "../../../../lib/finance.ts";
 import { financeRead, type FinanceRead } from "../../../../lib/finance-reads.ts";
 import { formatDateShort } from "../../../../lib/format.ts";
@@ -44,7 +44,7 @@ export async function PayoutsSplitView({ params, selectedId }: { params: Record<
     { label: "Export", action: "finance.payouts.export", href: financeExportHref("payouts/export.csv", filters) },
     { label: "View transactions", action: "finance.transactions", href: "/finance/transactions" },
   ];
-  const frame = (body: React.ReactNode) => <Page title="Payouts" icon={Landmark} secondary={actions}>{body}</Page>;
+  const frame = (body: React.ReactNode) => <Page title="Payouts" secondary={actions}>{body}</Page>;
 
   const reads = [list, summary, ...(detail ? [detail] : []), ...(pendingTx ? [pendingTx] : [])];
   const failed = failure(reads);
@@ -83,6 +83,10 @@ export async function PayoutsSplitView({ params, selectedId }: { params: Record<
   const tabHref = (key: string) => withFilters(basePath, { tab: key === "all" ? "" : key, q });
   const filtered = FILTER_KEYS.some((k) => filters[k]);
   const weeks = groupByWeek(payouts, (p) => p.arrivalDate, timeZone);
+  const selectedDay = selected ? localDay(selected.arrivalDate, timeZone) : "";
+  const sameDayPayouts = selected
+    ? payouts.filter((p) => localDay(p.arrivalDate, timeZone) === selectedDay)
+    : [];
   const rowCls = (on: boolean) => `flex items-center justify-between gap-2 px-3 py-2 text-[13px] hover:bg-hover ${on ? "bg-surface-strong font-semibold" : ""}`;
 
   const title = selected ? payoutStatus(selected.status).label : "Pending";
@@ -114,39 +118,75 @@ export async function PayoutsSplitView({ params, selectedId }: { params: Record<
                 </label>
                 <div className="flex items-center justify-between gap-2">
                   <button type="submit" data-archway-action="finance.payouts.filter" className={BUTTON_SECONDARY}>Apply</button>
-                  {filtered && <Link href={basePath} className="text-muted underline">Clear</Link>}
+                  {filtered && <Link href={basePath} prefetch={false} className="text-muted underline">Clear</Link>}
                 </div>
               </form>
             </details>
           </div>
           <div className="max-h-[70vh] overflow-y-auto">
-            <Link href={withFilters("/finance/payouts")} aria-current={selected ? undefined : "page"} data-testid="payout-row-pending" className={rowCls(!selected)}>
+            <Link href={withFilters("/finance/payouts")} prefetch={false} aria-current={selected ? undefined : "page"} data-testid="payout-row-pending" className={rowCls(!selected)}>
               <span>Pending</span>
               <span className="tabular-nums">{formatMoneyV2(pendingTotal)}</span>
             </Link>
             {payouts.length === 0 && <p className="border-t border-line px-3 py-6 text-center text-xs text-muted">{filtered ? "No payouts match these filters." : "Payouts will show here once Stripe sends the first one."}</p>}
-            {weeks.map((w) => (
-              <div key={w.key} className="border-t border-line">
-                <h3 className="bg-surface-strong px-3 py-1 text-xs font-medium text-muted">{w.label}</h3>
-                <ul className="divide-y divide-line">
-                  {w.items.map((p) => {
-                    const on = selected?.id === p.id;
-                    const st = payoutStatus(p.status);
-                    return (
-                      <li key={p.id}>
-                        <Link href={withFilters(`/finance/payouts/${gidTail(p.id)}`)} aria-current={on ? "page" : undefined} data-testid="payout-row" className={rowCls(on)}>
-                          <span className="flex items-center gap-2">
-                            {formatDateShort(p.arrivalDate, timeZone)}
-                            {p.status !== "PAID" && <StatusBadge label={st.label} tone={st.tone} />}
-                          </span>
-                          <span className="tabular-nums">{formatMoneyV2(p.net)}</span>
-                        </Link>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            ))}
+            {weeks.map((w) => {
+              const dayGroups = groupByLocalDay(w.items, (p) => p.arrivalDate, timeZone);
+              return (
+                <div key={w.key} className="border-t border-line">
+                  <h3 className="bg-surface-strong px-3 py-1 text-xs font-medium text-muted">{w.label}</h3>
+                  <ul className="divide-y divide-line">
+                    {dayGroups.map((dg) => {
+                      if (dg.items.length === 1) {
+                        const p = dg.items[0]!;
+                        const on = selected?.id === p.id;
+                        const st = payoutStatus(p.status);
+                        return (
+                          <li key={p.id}>
+                            <Link href={withFilters(`/finance/payouts/${gidTail(p.id)}`)} prefetch={false} aria-current={on ? "page" : undefined} data-testid="payout-row" className={rowCls(on)}>
+                              <span className="flex items-center gap-2">
+                                {formatDateShort(p.arrivalDate, timeZone)}
+                                {p.status !== "PAID" && <StatusBadge label={st.label} tone={st.tone} />}
+                              </span>
+                              <span className="tabular-nums">{formatMoneyV2(p.net)}</span>
+                            </Link>
+                          </li>
+                        );
+                      }
+                      const firstCurrency = dg.items[0]?.net.currencyCode;
+                      const sameCurrency = Boolean(firstCurrency && dg.items.every((p) => p.net.currencyCode === firstCurrency));
+                      const dayTotal = sameCurrency ? sumMoney(dg.items.map((p) => p.net)) : null;
+                      return (
+                        <li key={dg.day} data-testid="payout-day-group" className="bg-surface">
+                          <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-muted">
+                            <span className="font-medium text-fg">
+                              {formatDateShort(dg.items[0]!.arrivalDate, timeZone)} · {dg.items.length} payouts
+                            </span>
+                            {dayTotal && <span className="tabular-nums font-medium">{formatMoneyV2(dayTotal)}</span>}
+                          </div>
+                          <ul className="divide-y divide-line border-t border-line/60">
+                            {dg.items.map((p, idx) => {
+                              const on = selected?.id === p.id;
+                              const st = payoutStatus(p.status);
+                              return (
+                                <li key={p.id}>
+                                  <Link href={withFilters(`/finance/payouts/${gidTail(p.id)}`)} prefetch={false} aria-current={on ? "page" : undefined} data-testid="payout-row" className={`${rowCls(on)} pl-5`}>
+                                    <span className="flex items-center gap-2">
+                                      <span className="text-xs text-muted">#{idx + 1}</span>
+                                      {p.status !== "PAID" ? <StatusBadge label={st.label} tone={st.tone} /> : <span className="text-xs text-muted">{st.label}</span>}
+                                    </span>
+                                    <span className="tabular-nums">{formatMoneyV2(p.net)}</span>
+                                  </Link>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              );
+            })}
           </div>
         </aside>
 
@@ -156,6 +196,27 @@ export async function PayoutsSplitView({ params, selectedId }: { params: Record<
               <h2 data-testid="payout-title" className="text-base font-semibold text-fg">{title}</h2>
             </div>
             {selected && <p className="mt-0.5 text-xs text-muted">Payout date {formatDateShort(selected.arrivalDate, timeZone)} · {selected.stripePayoutId}</p>}
+            {selected && sameDayPayouts.length > 1 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="same-day-payout-switcher">
+                <span className="text-xs text-muted">{sameDayPayouts.length} payouts on this date:</span>
+                {sameDayPayouts.map((p, idx) => {
+                  const active = p.id === selected.id;
+                  return (
+                    <Link
+                      key={p.id}
+                      href={withFilters(`/finance/payouts/${gidTail(p.id)}`)}
+                      prefetch={false}
+                      aria-current={active ? "page" : undefined}
+                      className={`rounded-[var(--radius-sm)] border px-2 py-0.5 text-xs tabular-nums ${
+                        active ? "border-line-strong bg-surface-strong font-semibold text-fg" : "border-line text-muted hover:bg-hover hover:text-fg"
+                      }`}
+                    >
+                      #{idx + 1} · {formatMoneyV2(p.net)}
+                    </Link>
+                  );
+                })}
+              </div>
+            )}
             <p className="mt-2 text-xs font-medium text-muted">Total</p>
             <p data-testid="payout-total" className="text-2xl font-semibold tracking-tight tabular-nums text-fg">{formatMoneyV2(total)}</p>
             {!selected && <p className="mt-1 text-xs text-muted">Pending balances may change as payments, fees, refunds, or adjustments are processed</p>}
@@ -174,7 +235,7 @@ export async function PayoutsSplitView({ params, selectedId }: { params: Record<
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-2 py-1.5">
             <div role="tablist" aria-label="Period" className="flex flex-wrap items-center gap-0.5">
               {TRANSACTION_TABS.map((t) => (
-                <Link key={t.key} role="tab" aria-selected={tab === t.key} href={tabHref(t.key)}
+                <Link key={t.key} role="tab" prefetch={false} aria-selected={tab === t.key} href={tabHref(t.key)}
                   className={`inline-flex items-center rounded-[var(--radius-sm)] px-2 py-1 text-[13px] font-medium ${tab === t.key ? "bg-surface-strong text-fg" : "text-muted hover:bg-hover"}`}>{t.label}</Link>
               ))}
             </div>
@@ -201,8 +262,8 @@ export async function PayoutsSplitView({ params, selectedId }: { params: Record<
           )}
           {(prevHref || nextHref) && (
             <nav aria-label="Pagination" className="flex items-center justify-center gap-1 border-t border-line py-1.5">
-              {prevHref ? <Link href={prevHref} aria-label="Previous page" className={iconBtn}><ChevronLeft className="size-4" aria-hidden /></Link> : <span aria-disabled="true" className={`${iconBtn} opacity-30`}><ChevronLeft className="size-4" aria-hidden /></span>}
-              {nextHref ? <Link href={nextHref} aria-label="Next page" className={iconBtn}><ChevronRight className="size-4" aria-hidden /></Link> : <span aria-disabled="true" className={`${iconBtn} opacity-30`}><ChevronRight className="size-4" aria-hidden /></span>}
+              {prevHref ? <Link href={prevHref} prefetch={false} aria-label="Previous page" className={iconBtn}><ChevronLeft className="size-4" aria-hidden /></Link> : <span aria-disabled="true" className={`${iconBtn} opacity-30`}><ChevronLeft className="size-4" aria-hidden /></span>}
+              {nextHref ? <Link href={nextHref} prefetch={false} aria-label="Next page" className={iconBtn}><ChevronRight className="size-4" aria-hidden /></Link> : <span aria-disabled="true" className={`${iconBtn} opacity-30`}><ChevronRight className="size-4" aria-hidden /></span>}
             </nav>
           )}
         </section>

@@ -43,27 +43,36 @@ export function lockoutShop() {
   let app: Hono;
   let orgId: string;
   let owner: string;
+  type WorkerShop = { orgId: string; owner: string; plainSecrets: boolean };
+  let extraWorkers: WorkerShop[] = [];
+  let plainSecretsApplied = false;
   const restoreLog = setLogSink(() => {});
   const originalKey = process.env.ARCHWAY_SECRETS_KEY;
   const env = { VERCEL_ENV: "preview", STOREFRONT_ORIGIN: "https://shop.test", ARCHWAY_STOREFRONT_URL: "https://shop.test", ARCHWAY_MEDIA_DIR: ".data/media-lockout" };
 
-  const call = async (method: string, path: string, body?: unknown) => {
-    const res = await app.request(`/admin/v1/orgs/${orgId}${path}`, {
-      method, headers: { authorization: `Bearer ${owner}`, "content-type": "application/json", "idempotency-key": randomUUID() }, body: body === undefined ? undefined : JSON.stringify(body),
+  const callFor = async (id: string, key: string, method: string, path: string, body?: unknown) => {
+    const res = await app.request(`/admin/v1/orgs/${id}${path}`, {
+      method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "idempotency-key": randomUUID() }, body: body === undefined ? undefined : JSON.stringify(body),
     });
     return { status: res.status, json: await res.json().catch(() => ({})) as Record<string, any> };
   };
-  const store = async (settings: Record<string, string>) => {
+  const call = (method: string, path: string, body?: unknown) => callFor(orgId, owner, method, path, body);
+  const storeFor = async (id: string, settings: Record<string, string>) => {
     await t.pool.query(`insert into base.cm__shop_settings (org_id, settings) values ($1, $2::jsonb)
-      on conflict (org_id) do update set settings = excluded.settings`, [orgId, JSON.stringify(settings)]);
-    invalidateShopSettings(t.db, orgId);
+      on conflict (org_id) do update set settings = excluded.settings`, [id, JSON.stringify(settings)]);
+    invalidateShopSettings(t.db, id);
   };
+  const store = (settings: Record<string, string>) => storeFor(orgId, settings);
   /** The routes a merchant needs to get out of trouble: a catalogue read, the settings read, and the PATCH that clears the value. */
-  const stillAnswers = async (clear: Record<string, unknown>) => ({
-    products: (await call("GET", "/products")).status,
-    settings: (await call("GET", "/settings")).status,
-    fix: (await call("PATCH", "/settings", clear)).status,
-  });
+  const stillAnswersFor = async (id: string, key: string, clear: Record<string, unknown>) => {
+    const [products, settings] = await Promise.all([
+      callFor(id, key, "GET", "/products"),
+      callFor(id, key, "GET", "/settings"),
+    ]);
+    const fix = await callFor(id, key, "PATCH", "/settings", clear);
+    return { products: products.status, settings: settings.status, fix: fix.status };
+  };
+  const stillAnswers = (clear: Record<string, unknown>) => stillAnswersFor(orgId, owner, clear);
 
   const restartApp = async () => {
     app = await createShopApp(t.db, { env }) as unknown as Hono;
@@ -74,6 +83,8 @@ export function lockoutShop() {
     t = await testDatabase("lock");
     ({ orgId } = await seedShop(t.db));
     owner = (await createKey(t.db, { orgId, kind: "person", display: "Owner", role: "owner" })).key;
+    extraWorkers = [];
+    plainSecretsApplied = false;
     await restartApp();
     const secret = await call("POST", "/settings/secrets", { name: "media.s3SecretAccessKey", value: "test-secret-not-real" });
     assert.equal(secret.status, 200, JSON.stringify(secret.json));
@@ -84,28 +95,57 @@ export function lockoutShop() {
     await t?.drop();
   });
 
-  const setPlainSecrets = async () => {
+  const applyPlainSecretsFor = async (id: string, key: string) => {
     let set = 0;
     for (const [name, value] of Object.entries(PLAIN_SECRETS)) {
-      const res = await call("POST", "/settings/secrets", { name, value });
+      const res = await callFor(id, key, "POST", "/settings/secrets", { name, value });
       assert.equal(res.status, 200, `${name}: ${JSON.stringify(res.json)}`);
       set++;
     }
     assert.equal(set, Object.keys(PLAIN_SECRETS).length);
   };
 
+  const setPlainSecrets = async () => {
+    await applyPlainSecretsFor(orgId, owner);
+    plainSecretsApplied = true;
+  };
+
+  const ensureWorkers = async (count: number): Promise<WorkerShop[]> => {
+    while (extraWorkers.length < count - 1) {
+      const shop = await seedShop(t.db);
+      const key = (await createKey(t.db, { orgId: shop.orgId, kind: "person", display: "Owner", role: "owner" })).key;
+      const secret = await callFor(shop.orgId, key, "POST", "/settings/secrets", { name: "media.s3SecretAccessKey", value: "test-secret-not-real" });
+      assert.equal(secret.status, 200, JSON.stringify(secret.json));
+      extraWorkers.push({ orgId: shop.orgId, owner: key, plainSecrets: false });
+    }
+    if (plainSecretsApplied) {
+      await Promise.all(extraWorkers.filter(w => !w.plainSecrets).map(async (w) => {
+        await applyPlainSecretsFor(w.orgId, w.owner);
+        w.plainSecrets = true;
+      }));
+    }
+    return [{ orgId, owner, plainSecrets: plainSecretsApplied }, ...extraWorkers];
+  };
+
   const checkHostileSettings = async (base: Record<string, string> = {}) => {
     assert.ok(NAMES.length > 30, "the registry lists the settings");
-    const failures: string[] = [];
-    for (const name of NAMES) {
-      const [group, field] = name.split(".");
-      for (const value of HOSTILE) {
-        await store({ ...base, [name]: value });
-        const got = await stillAnswers({ [group]: { [field]: null } });
-        if (got.products !== 200 || got.settings !== 200 || got.fix !== 200) failures.push(`${name}=${JSON.stringify(value.slice(0, 20))} -> ${JSON.stringify(got)}`);
+    const workers = await ensureWorkers(4);
+    const results = await Promise.all(workers.map(async (worker, workerIndex) => {
+      const localFailures: string[] = [];
+      for (let i = workerIndex; i < NAMES.length; i += workers.length) {
+        const name = NAMES[i]!;
+        const [group, field] = name.split(".");
+        for (const value of HOSTILE) {
+          await storeFor(worker.orgId, { ...base, [name]: value });
+          const got = await stillAnswersFor(worker.orgId, worker.owner, { [group]: { [field]: null } });
+          if (got.products !== 200 || got.settings !== 200 || got.fix !== 200) {
+            localFailures.push(`${name}=${JSON.stringify(value.slice(0, 20))} -> ${JSON.stringify(got)}`);
+          }
+        }
       }
-    }
-    assert.deepEqual(failures, []);
+      return localFailures;
+    }));
+    assert.deepEqual(results.flat(), []);
   };
 
   const checkStorage = async (storage: string, configured = CONFIGURED) => {

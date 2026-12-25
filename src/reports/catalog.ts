@@ -5,7 +5,10 @@ import { fractionDigits } from "../format.ts";
 import { toCsv } from "../importer/csv.ts";
 import {
   averageOrderValue,
+  conversionFunnel,
   customerCohorts,
+  inventorySellThrough,
+  profitByProduct,
   taxLiability,
   inventoryOnHand,
   lowStock,
@@ -42,7 +45,50 @@ export type ReportDefinition = {
 const cohortColumns = ["cohort_month", "currency", "customers", "first_order_revenue", "total_revenue", "ltv", "month_offset", "active_customers", "orders", "revenue", "retention_bps"];
 const liabilityColumns = ["country_code", "province_code", "tax_provider", "currency", "taxes_included", "order_count", "taxable_sales", "shipping_tax", "gross_tax", "refunded_tax", "net_tax_liability", "effective_rate_bps"];
 
+const funnelColumns = ["date", "sessions", "added_to_cart", "reached_checkout", "completed_orders", "add_to_cart_bps", "cart_to_checkout_bps", "checkout_to_purchase_bps", "conversion_bps"];
+const profitColumns = ["product_title", "units_sold", "net_sales", "cost_recorded", "cogs", "gross_profit", "gross_margin_bps"];
+const sellThroughColumns = ["product_title", "variant_title", "sku", "starting_inventory", "units_sold", "ending_inventory", "sell_through_bps", "avg_daily_units", "days_of_inventory_remaining"];
+
 export const REPORT_CATALOG: readonly ReportDefinition[] = [
+  {
+    slug: "conversion-funnel",
+    name: "Conversion funnel",
+    category: "Behavior",
+    description: "Sessions, sessions that added to cart, sessions that reached checkout and completed orders, with the drop-off between stages.",
+    featured: false,
+    supportsDateRange: true,
+    supportsInterval: true,
+    supportsLocationFilter: false,
+    endpoint: "/reports/conversion-funnel",
+    csvEndpoint: "/reports/conversion-funnel.csv",
+    columns: funnelColumns,
+  },
+  {
+    slug: "profit-by-product",
+    name: "Profit by product",
+    category: "Sales",
+    description: "Net sales against cost of goods sold (variant cost), gross profit and gross margin per product. A product with an uncosted variant shows no profit.",
+    featured: false,
+    supportsDateRange: true,
+    supportsInterval: false,
+    supportsLocationFilter: false,
+    endpoint: "/reports/profit-by-product",
+    csvEndpoint: "/reports/profit-by-product.csv",
+    columns: profitColumns,
+  },
+  {
+    slug: "inventory-sell-through",
+    name: "Inventory sell-through",
+    category: "Inventory",
+    description: "Units sold against the stock left: sell-through rate, average daily units and the days of inventory remaining at that pace.",
+    featured: false,
+    supportsDateRange: true,
+    supportsInterval: false,
+    supportsLocationFilter: false,
+    endpoint: "/reports/inventory-sell-through",
+    csvEndpoint: "/reports/inventory-sell-through.csv",
+    columns: sellThroughColumns,
+  },
   {
     slug: "sales-by-product",
     name: "Sales by product",
@@ -346,6 +392,33 @@ export async function exportReportCsv(
         money(r.netTaxLiabilityMinor, r.currency), r.effectiveRateBps,
       ]));
       return { filename: "tax-liability.csv", csv };
+    }
+    case "conversion-funnel": {
+      const data = await conversionFunnel(db, orgId, range());
+      const csv = toCsv(funnelColumns, data.rows.map((r) => funnelColumns.map((c) => (r as Record<string, unknown>)[c] ?? "") as (string | number)[]));
+      return { filename: "conversion-funnel.csv", csv };
+    }
+    case "profit-by-product": {
+      const data = await profitByProduct(db, orgId, range());
+      const cur = data.currency;
+      const csv = toCsv(
+        ["product_title", "currency", "units_sold", "net_sales", "cost_recorded", "cogs", "gross_profit", "gross_margin_bps"],
+        data.rows.map((r) => [
+          r.product_title, cur, r.units_sold, money(r.net_sales, cur), r.cost_recorded, money(r.cogs, cur), money(r.gross_profit, cur), r.gross_margin_bps ?? "",
+        ]),
+      );
+      return { filename: "profit-by-product.csv", csv };
+    }
+    case "inventory-sell-through": {
+      const data = await inventorySellThrough(db, orgId, range());
+      const csv = toCsv(
+        sellThroughColumns,
+        data.rows.map((r) => [
+          r.product_title, r.variant_title, r.sku ?? "", r.starting_inventory, r.units_sold, r.ending_inventory,
+          r.sell_through_bps ?? "", r.avg_daily_units, r.days_of_inventory_remaining ?? "",
+        ]),
+      );
+      return { filename: "inventory-sell-through.csv", csv };
     }
     case "sessions": {
       const data = await sessionsOverTime(db, orgId, range());

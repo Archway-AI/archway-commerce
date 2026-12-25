@@ -21,6 +21,7 @@ const { loadShippingLabels } = await import("../../src/lib/shipping-labels-data.
 const { ShippingLabelsCard, ReturnLabelCard, SHIPPING_PROVIDERS_HREF } = await import("../../src/app/(admin)/orders/[id]/shipping-labels.tsx");
 const { httpsUrl, toLabelView, labelDownload, returnLabels, labelFulfillments, parcelInput, labelRequest, labelOutcome, EMPTY_PARCEL_FORM, LABEL_STATUS } = model;
 type ShippingLabelRecord = import("../../src/lib/shipping-labels.ts").ShippingLabelRecord;
+type LabelAdj = import("../../src/lib/shipping-labels.ts").LabelAdjustmentRecord[];
 
 const ORDER = "0190f5a2-1111-7222-8333-944455556666";
 const RETURN = "0190f5a2-2222-7222-8333-944455556666";
@@ -49,7 +50,7 @@ describe("link safety", () => {
 describe("the label view that crosses to the client", () => {
   it("keeps only the fields the cards show", () => {
     const view = toLabelView(record({ providerShipmentId: "shp_X", providerRateId: "rate_X" } as Partial<ShippingLabelRecord>))!;
-    expect(Object.keys(view).sort()).toEqual(["carrier", "costMinor", "createdAt", "currency", "direction", "format", "fulfillmentId", "id", "labelUrl",
+    expect(Object.keys(view).sort()).toEqual(["adjustments", "carrier", "costMinor", "createdAt", "currency", "direction", "format", "fulfillmentId", "id", "labelUrl",
       "provider", "providerLabelId", "returnId", "serviceName", "status", "trackingNumber", "trackingUrl"]);
     const json = JSON.stringify(view);
     for (const leak of ["LAST_ERROR_TEXT", "shp_X", "rate_X", "out:"]) expect(json).not.toContain(leak);
@@ -201,6 +202,27 @@ describe("the cards", () => {
     expect(out).not.toContain("Buy shipping label");
     expect(card({})).toContain("Buy shipping label");
     expect(card({ canBuy: false })).not.toContain("Buy shipping label");
+  });
+
+  it("shows carrier surcharges and credits with the reason and the weight correction", () => {
+    const adj = (over: Record<string, unknown>) => ({ id: "a1", entryType: "carrier_adjustment", currency: "USD", carrierCostMinor: "250", platformFeeMinor: "0", billedMinor: "250", billingMode: "pass_through",
+      providerReference: "adj_1", adjustmentReason: "Weight correction", declaredWeightGrams: 500, actualWeightGrams: 900, createdAt: "2026-12-19T10:00:00.000Z", ...over });
+    const out = card({ data: data({ labels: [view({ adjustments: [adj({}), adj({ id: "a2", billedMinor: "-120", adjustmentReason: null, declaredWeightGrams: null })] as unknown as LabelAdj })] }) });
+    expect(out.match(/data-testid="label-adjustment"/g)).toHaveLength(2);
+    expect(out).toContain("Carrier surcharge +$2.50");
+    expect(out).toContain("Weight correction");
+    expect(out).toContain("declared 500 g -&gt; actual 900 g");
+    expect(out).toContain("Carrier credit -$1.20");
+    expect(card({ data: data({ labels: [view()] }) })).not.toContain("label-adjustment");
+  });
+
+  it("reads an adjustment as surcharge, credit or no change", () => {
+    const base = { id: "a", currency: "USD", reason: null, declaredWeightGrams: null, actualWeightGrams: 10, createdAt: "x" };
+    expect(model.adjustmentSummary({ ...base, billedMinor: "300" })).toMatchObject({ kind: "surcharge", amountMinor: "300", weight: null });
+    expect(model.adjustmentSummary({ ...base, billedMinor: "-75" })).toMatchObject({ kind: "credit", amountMinor: "75" });
+    expect(model.adjustmentSummary({ ...base, billedMinor: "0" }).kind).toBe("none");
+    expect(model.adjustmentSummary({ ...base, billedMinor: "5", declaredWeightGrams: 4 }).weight).toBe("declared 4 g -> actual 10 g");
+    expect(model.toAdjustmentViews([{ billedMinor: "1.5" } as never])).toEqual([]);
   });
 
   it("shows each label with its download, tracking, cost and void action", () => {

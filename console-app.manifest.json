@@ -1,0 +1,44 @@
+{
+  "schema": "archway.console-app.v1",
+  "appSlug": "commerce",
+  "displayName": "Commerce",
+  "category": "commerce",
+  "tier": 1,
+  "launcherOrder": 10,
+  "storeScope": "required",
+  "surfaces": {
+    "studioUrl": "https://commerce.archwayai.com",
+    "apiBaseUrl": "https://api.commerce.archwayai.com",
+    "healthPath": "/health",
+    "readyPath": "/health",
+    "mcpPath": "/api/ucp/mcp"
+  },
+  "auth": {
+    "mode": "oidc_jwt_v1",
+    "actorKinds": ["person"],
+    "allowedRoles": ["owner", "admin"],
+    "roleMap": {
+      "owner": "owner",
+      "admin": "staff"
+    }
+  },
+  "deepLinks": {
+    "overview": "/",
+    "orders": "/orders",
+    "order": "/orders/{id}",
+    "drafts": "/drafts",
+    "returns": "/returns",
+    "products": "/products",
+    "collections": "/collections",
+    "inventory": "/inventory",
+    "customers": "/customers",
+    "discounts": "/discounts",
+    "content": "/content",
+    "markets": "/markets",
+    "finance": "/finance",
+    "analytics": "/analytics",
+    "reports": "/reports",
+    "settings": "/settings"
+  },
+  "pairedApps": ["subscriptions", "convert", "reviews", "campaigns", "connections"]
+}

@@ -17,6 +17,36 @@ import { clarifyProof, readAction, type SurveyAction } from "./block-actions.ts"
 import { postProvider, providerSecret, registeredProvider, type ProviderKeys } from "./block-provider.ts";
 import type { CheckoutDeps } from "./config.ts";
 import { blockCheckoutOrigin, checkoutLink } from "./origin.ts";
+import { formatMoney } from "./pages.ts";
+import { acceptPostPurchaseOffer, type IneligibleReason, type PostPurchaseOffer } from "./post-purchase.ts";
+
+/** The reasons a one-click offer is sold as a new checkout instead: the order is fine, only the saved card or the tax quote is missing. */
+const DEGRADES: ReadonlySet<IneligibleReason> = new Set(["no_saved_payment_method", "unsupported_provider", "tax_unavailable"]);
+const INELIGIBLE_MESSAGE: Partial<Record<IneligibleReason, string>> = {
+  out_of_stock: "Sorry, this item just sold out. Your order is unchanged.",
+  in_progress: "Another offer is being added to your order. Please wait a moment.",
+  price_changed: "Refresh to see the current price and availability.",
+  order_changed: "Your order was just updated. Please try again.",
+  window_closed: "This offer has ended. Your order is unchanged.",
+};
+
+/** What the shopper is told about an accept. Nothing here names a payment, a card or a provider's error. */
+function acceptBody(status: Exclude<PostPurchaseOffer["status"], "requires_action">, offer: PostPurchaseOffer): { status: 200 | 402 | 409 | 503; body: Record<string, unknown> } {
+  switch (status) {
+    case "charged":
+      return { status: 200, body: { status: "charged", message: `Added to your order. ${formatMoney(offer.totalMinor, offer.currency)} was charged to your card.` } };
+    case "failed":
+      return offer.providerPaymentId
+        ? { status: 409, body: { status: "failed", error: "We could not add this to your order. The charge is being refunded." } }
+        : { status: 402, body: { status: "failed", error: "Your card was declined. Your order is unchanged and you were not charged." } };
+    case "expired":
+      // A charge that landed after the accept was closed is refunded (src/checkout/post-purchase.ts, settle).
+      return { status: 409, body: { status: "expired", error: offer.errorCode === "refund_due" || offer.errorCode === "refunded"
+        ? "This offer has ended. Your order is unchanged and the charge is being refunded." : "This offer has ended. Your order is unchanged." } };
+    case "pending":
+      return { status: 503, body: { status: "pending", error: "We could not confirm the payment yet. Please try again." } };
+  }
+}
 
 function smsPhone(value: string, country: string) {
   const digits = value.trim().replace(/[\s().-]/g, "");
@@ -150,7 +180,7 @@ export async function submitBlock(c: Context, db: Db, deps: CheckoutDeps & { tra
   const origin = blockCheckoutOrigin(c.req.raw, shopSettings(orgId).urls);
   if (!origin) return deny();
   // The receipt script only opens same-origin checkout links. Reject before creating a cart it cannot open.
-  if (thanks && action.type === "offer" && origin !== c.req.header("Origin")) return deny();
+  if (thanks && (action.type === "offer" || action.type === "amend") && origin !== c.req.header("Origin")) return deny();
   return boundTo(orgId, async () => {
     const [row] = await db.select({ cartId: carts.id, token: carts.token, hash: carts.keySha256, agent: checkouts.agentSource })
       .from(checkouts).innerJoin(carts, and(eq(carts.orgId, orgId), eq(carts.id, checkouts.cartId)))
@@ -183,6 +213,30 @@ export async function submitBlock(c: Context, db: Db, deps: CheckoutDeps & { tra
       }
     }
 
+    if (action.type === "amend") {
+      if (!thanks || block.slot !== "thank_you_after_details") return deny();
+      const given = body.idempotencyKey;
+      if (given !== undefined && (typeof given !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(given))) return deny();
+      // Without a key from the browser, the signed offer is the key: the same offer clicked twice is one accept.
+      const idempotencyKey = given ?? createHash("sha256").update(String(body.proof)).digest("hex");
+      const { orderId, variantId, quantity, unitMinor, currency, attributes, fallback } = action;
+      const result = await acceptPostPurchaseOffer(db, deps, { orgId, checkoutId, blockId: action.blockId, orderId, variantId, quantity, unitMinor, currency, attributes }, idempotencyKey);
+      if ("offer" in result && result.status !== "requires_action") {
+        const answer = acceptBody(result.status, result.offer);
+        return c.json(answer.body, answer.status);
+      }
+      if ("reason" in result && !DEGRADES.has(result.reason)) {
+        return c.json({ status: "ineligible", ineligible_reason: result.reason, error: INELIGIBLE_MESSAGE[result.reason] ?? "This offer is no longer available for your order." }, 409);
+      }
+      // The card wants its buyer (3DS), or none was saved: the same offer as a new checkout. Nothing was charged and the order is unchanged.
+      const cart = await writeCart({ db, orgId, language: null, country: fallback.country },
+        { kind: "create", input: { lines: [{ merchandiseId: fallback.merchandiseId, quantity: 1, attributes }] } }, undefined, { checkoutId, ...fallback });
+      const reason = "reason" in result ? { ineligible_reason: result.reason } : {};
+      if (!cart.cart) return c.json({ status: result.status, ...reason, error: "Refresh to see the current price and availability." }, 409);
+      return c.json({ status: "reason" in result ? "new_checkout" : "requires_action", ...reason,
+        checkoutUrl: checkoutLink(origin, cart.cart.credentials.token, cart.cart.credentials.key) });
+    }
+
     if (action.type === "offer") {
       if (!thanks && (body.token !== row.token || typeof body.key !== "string" ||
           createHash("sha256").update(body.key).digest("hex") !== row.hash)) return deny();
@@ -192,7 +246,7 @@ export async function submitBlock(c: Context, db: Db, deps: CheckoutDeps & { tra
         ? await writeCart(context, { kind: "create", input: { lines: [line] } }, undefined, action)
         : await writeCart(context, { kind: "add", lines: [line] }, cartGid({ token: row.token, key: String(body.key) }), action);
       if (!result.cart) return c.json({ error: "Refresh to see the current price and availability." }, 409);
-      // A completed order is immutable. Thank-you offers start a distinct checkout.
+      // A new-checkout offer never changes the completed order: it starts a distinct checkout. One-click offers amend it (post-purchase.ts).
       return c.json({ checkoutUrl: checkoutLink(origin, result.cart.credentials.token, result.cart.credentials.key) });
     }
 

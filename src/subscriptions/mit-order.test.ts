@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { levelOf, setTestOnHand } from "../checkout/test-support.ts";
 import { recordSaleTax } from "../checkout/tax-sale.ts";
-import { checkouts, orderLines, orders, paymentSnapshots, shops, subscriptionContracts, subscriptionCycleCharges } from "../db/schema.ts";
+import { withTx } from "../db/client.ts";
+import { checkouts, orderLines, orders, paymentSnapshots, products, shops, subscriptionContracts, subscriptionCycleCharges } from "../db/schema.ts";
 import { registerTaxAccount } from "../payments/accounts.ts";
 import { noneTaxProvider, type TaxProviderPort } from "../tax/port.ts";
+import { previewMitTax } from "./mit-order.ts";
 import { claimMitCycle, dispatchMitClaim } from "./mit-scheduler.ts";
 import { fixture } from "./p2c-support.ts";
 
@@ -120,4 +122,28 @@ test("MIT tax timeout leaves the committed paid cycle available for tax recovery
   const [recovered] = await admin.select().from(checkouts).where(eq(checkouts.id, checkout.id));
   assert.equal(recovered.taxTransactionId, "recovered");
   assert.equal(requests.length, 1);
+});
+
+test("an MIT renewal's tax quote carries the product's tax code, and no taxCode key when the product has none", async t => {
+  const { db, admin, orgId, contract, now } = await fixture(t);
+  const account = await registerTaxAccount(admin, orgId, { taxProvider: "avalara", accountRef: "test" });
+  await admin.update(shops).set({ taxProvider: "avalara", taxAccountId: account.id }).where(eq(shops.orgId, orgId));
+  const sent: { reference: string; taxCode?: string | null }[][] = [];
+  const tax: TaxProviderPort = {
+    ...noneTaxProvider, id: "avalara",
+    async calculateTax({ lines }) {
+      sent.push(lines.map(l => ({ ...l })));
+      return { ok: true, value: { calculationId: "quote", taxMinor: 0n, expiresAt: null, lineTaxes: { [lines[0].reference]: 0n } } };
+    },
+  };
+  const setCode = (taxCode: string | null) => admin.update(products).set({ taxCode }).where(and(eq(products.orgId, orgId), eq(products.id, contract.lines[0].productId)));
+  await setCode("P0000000");
+  const preview = await withTx(admin, tx => previewMitTax(tx, contract, tax, now));
+  assert.ok(preview);
+  assert.equal(preview.request.lines[0].taxCode, "P0000000");
+  assert.ok(await claimMitCycle(db, orgId, contract.id, now, tax));
+  assert.equal(sent.at(-1)![0].taxCode, "P0000000");
+  await setCode(null);
+  const plain = await withTx(admin, tx => previewMitTax(tx, contract, tax, now));
+  assert.equal("taxCode" in plain!.request.lines[0], false);
 });

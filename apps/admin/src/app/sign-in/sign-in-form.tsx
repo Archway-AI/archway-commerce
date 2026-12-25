@@ -4,7 +4,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { redactHeldBodies } from "../../lib/held-request.ts";
 
-export function SignInForm() {
+export function SignInForm({ secondary = false }: { secondary?: boolean }) {
   const router = useRouter();
   const [staffKey, setStaffKey] = useState("");
   const [orgId, setOrgId] = useState("");
@@ -107,7 +107,11 @@ export function SignInForm() {
       <button
         type="submit" data-archway-action="auth.sign_in"
         disabled={submitting}
-        className="w-full rounded-[var(--radius-sm)] bg-primary px-4 min-h-8 py-1 text-sm font-medium text-on-primary transition-colors hover:bg-primary-hover disabled:opacity-60"
+        className={
+          secondary
+            ? "w-full rounded-[var(--radius-sm)] border border-line-strong bg-surface px-4 min-h-8 py-1 text-sm font-medium text-fg transition-colors hover:bg-hover disabled:opacity-60"
+            : "w-full rounded-[var(--radius-sm)] bg-primary px-4 min-h-8 py-1 text-sm font-medium text-on-primary transition-colors hover:bg-primary-hover disabled:opacity-60"
+        }
       >
         {submitting ? "Verifying key…" : "Sign in"}
       </button>

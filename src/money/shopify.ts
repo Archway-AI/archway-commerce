@@ -376,6 +376,7 @@ export type RefundMoneyPart = { subtotal: bigint; tax: bigint };
 type RefundMoneyEntry = {
   key: string; live: boolean; amount: bigint; pending?: { amount: bigint; tax: bigint };
   lines: readonly (RefundMoneyPart & { key: string })[];
+  duty?: RefundMoneyPart;
   shipping: RefundMoneyPart; adjustment: RefundMoneyPart;
   transactions: readonly { id: string; amountMinor: bigint; status: string }[];
 };
@@ -384,7 +385,7 @@ export function shopRefundMoney(order: PlacedOrder, entries: readonly RefundMone
   if (!isMarketOrder(order)) return null;
   const shop = orderShopMoney(order)!;
   const refundTax = (entry: RefundMoneyEntry) => sum([
-    ...entry.lines.map((line) => line.tax), entry.shipping.tax, entry.adjustment.tax,
+    ...entry.lines.map((line) => line.tax), entry.shipping.tax, entry.adjustment.tax, entry.duty?.tax ?? 0n,
   ]);
   const live = entries.filter((entry) => entry.live);
   const settledAmounts = live.map((entry) => entry.amount - (entry.pending?.amount ?? 0n));
@@ -402,7 +403,8 @@ export function shopRefundMoney(order: PlacedOrder, entries: readonly RefundMone
     const total = entry.live ? totals[i] + shop.share(pendingAmount) : shop.share(entry.amount);
     const tax = entry.live ? taxes[i] + taxRun([pendingTax])[0] : taxRun([recordedTax])[0];
     const ordered = [...entry.lines].sort((a, b) => a.key.localeCompare(b.key));
-    const parts = [...ordered, entry.shipping, entry.adjustment];
+    const hasDuty = entry.duty !== undefined && (entry.duty.subtotal !== 0n || entry.duty.tax !== 0n);
+    const parts = [...ordered, entry.shipping, entry.adjustment, ...(hasDuty ? [entry.duty!] : [])];
     const allocated = allocateRefundComponents(money(total, shop.code), parts, shop.share, tax);
     const allocateTenders = (tenders: RefundMoneyEntry["transactions"], amount: bigint, shopAmount: bigint) => {
       const shares = tenders.map((t) => t.amountMinor);
@@ -420,13 +422,14 @@ export function shopRefundMoney(order: PlacedOrder, entries: readonly RefundMone
     return [entry.key, {
       total, lines: new Map(ordered.map((line, i) => [line.key, allocated[i]])),
       shipping: allocated[ordered.length], adjustment: allocated[ordered.length + 1],
+      duty: hasDuty ? allocated[ordered.length + 2] : { subtotal: 0n, tax: 0n },
     }] as const;
   }));
   return { refunds, transactions, total: sum(totals), tax: sum(taxes), presentmentTotal: sum(settledAmounts) };
 }
 
 export type ShopRefundAllocation = {
-  total: bigint; lines: ReadonlyMap<string, RefundMoneyPart>; shipping: RefundMoneyPart; adjustment: RefundMoneyPart;
+  total: bigint; lines: ReadonlyMap<string, RefundMoneyPart>; shipping: RefundMoneyPart; adjustment: RefundMoneyPart; duty: RefundMoneyPart;
 };
 
 export function shopPaymentMoney(
@@ -449,18 +452,19 @@ export function shopPaymentMoney(
  */
 export function shopCurrentParts(
   order: PlacedOrder & { shippingMinor: bigint; shopShippingMinor: bigint | null },
-  current: { subtotal: bigint; subtotalShop: bigint | null; shipping: bigint; tax: bigint; total: bigint },
+  current: { subtotal: bigint; subtotalShop: bigint | null; shipping: bigint; tax: bigint; total: bigint; other?: bigint },
 ) {
   if (!isMarketOrder(order)) return null;
   const shop = orderShopMoney(order)!;
   const kept = (now: bigint, placed: bigint, stored: bigint | null) => (now === placed && stored !== null ? stored : null);
   const total = kept(current.total, order.totalMinor, order.shopTotalMinor) ?? shop.share(current.total);
+  const otherShop = current.other ? shop.share(current.other) : 0n;
   const parts = [
     { now: current.subtotal, stored: current.subtotalShop, changed: () => shop.share(current.subtotal) },
     { now: current.shipping, stored: kept(current.shipping, order.shippingMinor, order.shopShippingMinor), changed: () => shop.share(current.shipping) },
     { now: current.tax, stored: kept(current.tax, order.taxMinor, order.shopTaxMinor), changed: () => shop.atRate(current.tax) },
   ].map((p) => ({ ...p, shop: p.stored ?? p.changed() }));
-  const rest = total - sum((order.taxesIncluded ? parts.slice(0, 2) : parts).map((p) => p.shop));
+  const rest = total - otherShop - sum((order.taxesIncluded ? parts.slice(0, 2) : parts).map((p) => p.shop));
   const taker = parts.slice(0, 2).find((p) => p.now !== 0n && p.stored === null && p.shop + rest >= 0n);
   if (taker) taker.shop += rest;
   return { subtotal: parts[0].shop, shipping: parts[1].shop, tax: parts[2].shop };

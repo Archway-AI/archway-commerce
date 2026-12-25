@@ -10,6 +10,7 @@ import { after, before, describe, test } from "node:test";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import pg from "pg";
 import { writeCart } from "../cart/cart.ts";
+import { discountUseShard } from "../cart/store.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import {
@@ -29,7 +30,7 @@ const BUDGET = {
   orderThreeLines: 48, // 70 before; 50 before SCALE-SHOP-COUNTERS1; 49 until re-measured at ee7bdbc3
   orderSubscriptionMarket: 47, // 64 before (db/0807 contractAppOf adds one read on both sides); 49 before SCALE-SHOP-COUNTERS1; 48 until re-measured at ee7bdbc3 (PERF-TRACK1-3)
   orderRedelivery: 9, // 9 before
-  orderReleasedHolds: 61, // 69 before; 63 before SCALE-SHOP-COUNTERS1; 62 until re-measured at ee7bdbc3
+  orderReleasedHolds: 62, // 61 before db/0893 (one cm__order_shipping_lines insert per order, T2 split shipping); 69 before; 63 before SCALE-SHOP-COUNTERS1; 62 until re-measured at ee7bdbc3
 };
 const PROFILE = process.env.SQL_PROFILE === "1";
 const WRITE = process.env.PARITY_WRITE === "1";
@@ -194,7 +195,12 @@ describe("CHECKOUT-ORDER-SQL2: statement budget and parity of a checkout's compl
       .from(inventoryReservations).where(and(eq(inventoryReservations.orgId, orgId), eq(inventoryReservations.checkoutId, checkoutId)));
     const ledger = await w.db.select({ v: inventoryAdjustments.variantId, onHand: inventoryAdjustments.onHandDelta, committed: inventoryAdjustments.committedDelta, reason: inventoryAdjustments.reason, refType: inventoryAdjustments.refType })
       .from(inventoryAdjustments).where(and(eq(inventoryAdjustments.orgId, orgId), eq(inventoryAdjustments.refId, order.id)));
-    const uses = await w.db.select({ code: discountCodes.code, used: discountCodes.usedCount, version: discountCodes.version }).from(discountCodes).where(eq(discountCodes.orgId, orgId));
+    // Uncapped codes count into base.cm__discount_code_use_shards (db/0878), so their total uses sum base + shards and cm__discount_codes.version stays untouched.
+    const { rows: uses } = await w.db.execute<{ code: string | null; used: number; version: number }>(sql`
+      select d.code,
+        (d.used_count + coalesce((select sum(s.used_count)::int from base.cm__discount_code_use_shards s where s.org_id = d.org_id and s.discount_id = d.id), 0))::int as used,
+        d.version
+      from base.cm__discount_codes d where d.org_id = ${orgId}`);
     const [checkout] = await w.db.select({ status: checkouts.status, version: checkouts.version, closeRequestedAt: checkouts.closeRequestedAt, cartId: checkouts.cartId })
       .from(checkouts).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId)));
     const [cart] = await w.db.select({ status: carts.status, version: carts.version }).from(carts).where(and(eq(carts.orgId, orgId), eq(carts.id, checkout.cartId)));
@@ -202,9 +208,9 @@ describe("CHECKOUT-ORDER-SQL2: statement budget and parity of a checkout's compl
     const foLines = fos.length ? await w.db.select().from(fulfillmentOrderLines).where(and(eq(fulfillmentOrderLines.orgId, orgId), inArray(fulfillmentOrderLines.fulfillmentOrderId, fos.map((f) => f.id)))) : [];
     const contracts = await w.db.select().from(subscriptionContracts).where(and(eq(subscriptionContracts.orgId, orgId), eq(subscriptionContracts.checkoutId, checkoutId)));
     const customer = order.customerId ? (await w.db.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, order.customerId))))[0] : null;
-    // Insert order: the outbox is only appended to here, so the heap keeps the order rows were written in.
+    // Insert order within ensureOrder's transaction: cmin is the per-transaction command counter (unlike ctid, it stays monotonic when the FSM reuses space on an earlier 8 KB page).
     const events = (await w.db.select({ id: outbox.id, topic: outbox.topic, payload: outbox.payload, email: outbox.emailRecipient }).from(outbox)
-      .where(eq(outbox.orgId, orgId)).orderBy(asc(sql`ctid`))).filter((e) => !outboxBefore.has(e.id));
+      .where(eq(outbox.orgId, orgId)).orderBy(asc(sql`cmin::text::bigint`), asc(sql`ctid`))).filter((e) => !outboxBefore.has(e.id));
     const byVariant = <T extends { v: string }>(rows: T[]) => rows.map((r) => ({ ...r, v: name(r.v) })).sort((a, b) => a.v.localeCompare(b.v) || JSON.stringify(a, (_k, x) => (typeof x === "bigint" ? `${x}` : x)).localeCompare(JSON.stringify(b, (_k, x) => (typeof x === "bigint" ? `${x}` : x))));
     return {
       answer: result ? { created: result.created, order: result.order } : null,
@@ -321,13 +327,20 @@ describe("CHECKOUT-ORDER-SQL2: statement budget and parity of a checkout's compl
     const email = "async-first@example.com";
     const checkout = await open("US", [{ merchandiseId: A.gid, quantity: 1 }], ["SAVE10"], email);
     const session = paidSession(checkout, email, { payment_status: "unpaid" });
+    const [save10] = await w.db.select({ id: discountCodes.id }).from(discountCodes).where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.code, "SAVE10")));
     await withTx(w.db, async (tx) => {
       const made = await ensureOrder(tx, { orgId, eventId: "evt_async_first", now: new Date() }, session, { livemode: false, settledBy: true });
       assert.equal(made?.created, true);
+      // Uncapped SAVE10 locks its checkout shard row (db/0878), leaving base.cm__discount_codes unlocked for concurrent checkouts.
       await assert.rejects(w.t.pool.query(
+        "select 1 from base.cm__discount_code_use_shards where org_id = $1 and discount_id = $2 and shard = $3 for no key update nowait",
+        [orgId, save10.id, discountUseShard(checkout.id)],
+      ), { code: "55P03" });
+      const { rows } = await w.t.pool.query(
         "select 1 from base.cm__discount_codes where org_id = $1 and code = 'SAVE10' for no key update nowait",
         [orgId],
-      ), { code: "55P03" });
+      );
+      assert.equal(rows.length, 1, "uncapped SAVE10 master row stays unlocked");
     }, { orgId });
   });
 

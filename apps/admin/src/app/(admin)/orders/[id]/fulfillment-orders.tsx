@@ -10,8 +10,13 @@ import { formatDateTime } from "../../../../lib/format.ts";
 import {
   DELIVERY_LABEL,
   HOLD_REASON_LABEL,
+  REQUEST_ACTIONS,
+  REQUEST_STATUS_LABEL,
   SHIPMENT_LABEL,
   STATUS_LABEL,
+  isServiceAssigned,
+  requestActions,
+  type RequestActionKey,
   type FulfillmentOrderStatus,
   type FulfillmentOrderView,
   type FulfillmentView,
@@ -60,12 +65,15 @@ export function FulfillmentOrderCards({
   fulfillmentOrders,
   fulfillments,
   locations,
+  serviceLocationIds = [],
 }: {
   orderId: string;
   orderNumber: number;
   fulfillmentOrders: FulfillmentOrderView[];
   fulfillments: FulfillmentView[];
   locations: LocationOption[];
+  /** Locations that belong to a 3PL fulfilment service (GET /fulfillment-services). */
+  serviceLocationIds?: string[];
 }) {
   if (fulfillmentOrders.length === 0) {
     return (
@@ -84,6 +92,7 @@ export function FulfillmentOrderCards({
           fo={fo}
           fulfillments={fulfillments.filter((f) => f.fulfillmentOrderId === fo.id)}
           locations={locations}
+          serviceLocationIds={serviceLocationIds}
         />
       ))}
     </div>
@@ -96,16 +105,21 @@ function FulfillmentOrderCard({
   fo,
   fulfillments,
   locations,
+  serviceLocationIds,
 }: {
   orderId: string;
   orderNumber: number;
   fo: FulfillmentOrderView;
   fulfillments: FulfillmentView[];
   locations: LocationOption[];
+  serviceLocationIds: string[];
 }) {
   const { feedback, setFeedback, busy, run } = useWrite();
   const [panel, setPanel] = useState<"fulfill" | null>(null);
   const [dialog, setDialog] = useState<"move" | "hold" | null>(null);
+  const [requestAction, setRequestAction] = useState<RequestActionKey | null>(null);
+  const serviceAssigned = isServiceAssigned(fo, serviceLocationIds);
+  const requestButtons = requestActions(fo, serviceLocationIds);
   const actions = new Set(fo.supportedActions);
   const open = fo.lineItems.filter((l) => l.remainingQuantity > 0);
   const done = fo.lineItems.filter((l) => l.fulfilledQuantity > 0);
@@ -156,6 +170,24 @@ function FulfillmentOrderCard({
                 </li>
               ))}
             </ul>
+          </div>
+        )}
+        {serviceAssigned && (
+          <div className="space-y-1 text-sm" data-testid="fulfillment-request">
+            <p className="flex flex-wrap items-center gap-2 text-fg">
+              Fulfillment service
+              <StatusBadge label={REQUEST_STATUS_LABEL[fo.requestStatus ?? "unsubmitted"]} tone={requestTone(fo.requestStatus ?? "unsubmitted")} />
+            </p>
+            {fo.requestMessage && <p className="text-xs text-muted" data-testid="fulfillment-request-message">{fo.requestMessage}</p>}
+            {requestButtons.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {requestButtons.map((key) => (
+                  <button key={key} type="button" className={REQUEST_ACTIONS[key].danger ? dangerButton : secondaryButton} disabled={busy !== null} onClick={() => setRequestAction(key)}>
+                    {REQUEST_ACTIONS[key].label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
         {fo.status === "scheduled" && fo.fulfillAt && (
@@ -235,6 +267,7 @@ function FulfillmentOrderCard({
         <MoveDialog fo={fo} locations={locations} onClose={() => setDialog(null)} onFeedback={setFeedback} />
       )}
       {fo.id && dialog === "hold" && <HoldDialog fo={fo} onClose={() => setDialog(null)} onFeedback={setFeedback} />}
+      {fo.id && requestAction && <RequestDialog fo={fo} action={requestAction} onClose={() => setRequestAction(null)} onFeedback={setFeedback} />}
     </Card>
   );
 }
@@ -447,6 +480,42 @@ function HoldDialog({ fo, onClose, onFeedback }: { fo: FulfillmentOrderView; onC
           </button>
           <button type="submit" className={primaryButton} disabled={busy !== null}>
             {busy === "hold" ? "Holding…" : "Hold fulfillment"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+const requestTone = (s: NonNullable<FulfillmentOrderView["requestStatus"]>): BadgeTone =>
+  s === "accepted" || s === "cancellation_accepted" ? "success" : s === "rejected" || s === "cancellation_rejected" || s === "closed" ? "danger" : s === "submitted" || s === "cancellation_requested" ? "warning" : "neutral";
+
+/** One step of the 3PL request handshake, with an optional message to the other side. */
+function RequestDialog({ fo, action, onClose, onFeedback }: { fo: FulfillmentOrderView; action: RequestActionKey; onClose: () => void; onFeedback: (f: ActionFeedback | null) => void }) {
+  const { feedback, busy, run } = useWrite();
+  const [message, setMessage] = useState("");
+  const spec = REQUEST_ACTIONS[action];
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    const res = await run(`request-${action}`, () => callAdminApi(`/fulfillment-orders/${fo.id}/${spec.path}`, { method: "POST", body: { message: message.trim() || undefined } }), spec.done);
+    if (res.ok) {
+      onFeedback({ kind: "ok", message: spec.done });
+      onClose();
+    }
+  }
+  return (
+    <Modal open title={spec.label} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        <GovernedFeedback feedback={feedback} />
+        <Field id={`req-msg-${action}`} label="Message" hint="optional">
+          <textarea id={`req-msg-${action}`} className={inputClass} rows={3} value={message} onChange={(e) => setMessage(e.target.value)} />
+        </Field>
+        <div className="flex justify-end gap-2">
+          <button type="button" className={secondaryButton} onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className={spec.danger ? dangerButton : primaryButton} disabled={busy !== null}>
+            {busy === `request-${action}` ? "Sending…" : spec.label}
           </button>
         </div>
       </form>

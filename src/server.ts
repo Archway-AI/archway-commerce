@@ -34,6 +34,9 @@ import { buildSchema } from "./schema.ts";
 import { adminDepsFromEnv, adminRoutes } from "./admin/routes.ts";
 import type { AdminDeps } from "./admin/routes.ts";
 import { mediaStorageFor } from "./storage/config.ts";
+import { digitalDownloadRoutes } from "./digital/routes.ts";
+import { bulkOperationCronRoutes, bulkOperationFileRoutes } from "./bulk-operations/routes.ts";
+import { backupDownloadRoutes } from "./ops/backups-routes.ts";
 import type { SettingsProbes } from "./shop/platform-tests.ts";
 import { appOauthRoutes } from "./apps/oauth-routes.ts";
 import { ADMIN_GRAPHQL_UNAUTHORIZED, adminGraphqlRoutes } from "./admin-graphql/routes.ts";
@@ -58,6 +61,7 @@ import { webhookRoutes } from "./webhooks/stripe.ts";
 import { emailDepsFromEnv } from "./email/config.ts";
 import type { EmailDeps } from "./email/config.ts";
 import { emailRoutes } from "./email/deliver.ts";
+import { emailWebhookRoutes } from "./email/suppressions.ts";
 import { abandonedConfigFromEnv } from "./abandoned/config.ts";
 import type { AbandonedConfig } from "./abandoned/config.ts";
 import { abandonedRoutes } from "./abandoned/routes.ts";
@@ -77,6 +81,7 @@ import { API_VERSION, unsupportedVersion } from "./http/api-version.ts";
 import { strictTransportSecurity } from "./http/transport-security.ts";
 import { requestPublicOrigin } from "./http/request-origin.ts";
 import { collectRoutes } from "./collect/routes.ts";
+import { waitlistStorefrontRoutes } from "./inventory/waitlist.ts";
 import { eventsConfigFromEnv, REQUEST_TIMEOUT_MS as WEBHOOK_TIMEOUT_MS } from "./events/webhooks.ts";
 import type { EventsConfig } from "./events/webhooks.ts";
 import { eventCronRoutes, WEBHOOK_CRON_PATH } from "./events/routes.ts";
@@ -174,7 +179,7 @@ function routeDeps(db: Db, checkout: CheckoutDeps, ops: OpsDeps) {
     checkout,
     ops,
     get runtime() { return governed(); },
-    admin: { ...ops.admin, evidenceCheckout: checkout, outbox, paymentsShop: only, events, mediaStorage, rateOptions: checkout.liveRates },
+    admin: { ...ops.admin, digital: ops.admin.digital ?? { secret: customer.secret, publicUrl: customer.publicUrl }, checkout, evidenceCheckout: checkout, outbox, paymentsShop: only, events, mediaStorage, rateOptions: checkout.liveRates },
     shared: sharedTokenOf(ops.admin),
     events: eventConfig,
     oauthEvents: events,
@@ -214,6 +219,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
   // CORS is for the Storefront API only. The checkout and thank-you pages, the admin pages and the webhook and cron routes must not
   // be readable from another site's script.
   app.use("/api/*", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["POST", "OPTIONS"], exposeHeaders: ["x-request-id"] }));
+  app.use("/storefront/v1/back-in-stock", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["POST", "OPTIONS"], exposeHeaders: ["x-request-id"] }));
 
   app.onError(onServerError);
   app.notFound((c) => c.json(c.req.path.startsWith("/admin/") ? errorBody(404, "not found") : { error: "not found" }, 404));
@@ -230,19 +236,28 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
   const paymentOrg = () => checkout.paymentsShop;
   const cache = new CatalogCache();
   const shop = { get orgId() { return current().orgId; }, limiter };
+  // Digital download links and bulk operation links are signed alike: the admin's digital deps, else the customer secret and public address.
+  const signing = () => current().admin.digital ?? { secret: current().customer.secret, publicUrl: current().customer.publicUrl };
+  const privateStorage = () => current().admin.mediaStorage ?? mediaStorageFor({}, {});
 
   registerPreviewRead(app, db);
   app.get("/health", (c) => c.json({ ok: true }));
   app.route("/", checkoutRoutes(db, checkout, email, { events, limiter }));
-  app.route("/", webhookRoutes(db, checkout, email, { env: options.env, withShop: options.withShop }));
+  app.route("/", webhookRoutes(db, checkout, email, { env: options.env, events, withShop: options.withShop }));
   app.route("/", shippingWebhookRoutes(db, email, () => current().admin.outbox, events, () => current().ops.shipping?.webhooks));
-  app.route("/", cronRoutes(db, checkout, cronSecret, email, options.env));
+  const backupDeps = () => {
+    const d = current().admin.backups ?? current().admin.digital ?? { secret: current().customer.secret, publicUrl: current().customer.publicUrl };
+    return { ...d, storage: current().admin.mediaStorage ?? mediaStorageFor({}, {}) };
+  };
+  app.route("/", cronRoutes(db, checkout, cronSecret, email, options.env, backupDeps));
   app.route("/", moduleCronRoutes(runtime, cronSecret, paymentOrg));
+  app.route("/", bulkOperationCronRoutes(runtime, privateStorage, cronSecret, paymentOrg));
   app.route("/", opsRoutes(db, runtime, { shared, cronSecret }));
   app.route("/", adminRoutes(db, requestDeps(() => current().admin, { runtime, events }), email, limiter, scoped));
   app.route("/", adminGraphqlRoutes(db, {
     runtime, shared,
     get orderStatus() { return customer; },
+    get bulkSigning() { return signing(); },
     get throttle() { return current().ops.adminGraphql?.throttle ?? adminThrottle; },
     cost: defaults.ops.adminGraphql?.cost,
   }));
@@ -250,6 +265,8 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
   app.route("/", outboxRoutes(db, requestDeps(() => current().outbox)));
   app.route("/", eventCronRoutes(db, events, cronSecret));
   app.route("/", emailRoutes(db, email, cronSecret));
+  app.route("/", emailWebhookRoutes(db));
+  app.route("/", waitlistStorefrontRoutes(db, limiter));
   app.route("/", collectRoutes(db, undefined, requestDeps(() => current().collect), limiter));
   app.route("/", abandonedRoutes(db, requestDeps(() => current().abandoned), cronSecret, paymentOrg));
   app.route("/", ratesRoutes(runtime, () => current().ops.rates, cronSecret, paymentOrg));
@@ -261,6 +278,9 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
   app.route("/", ucpRoutes(db, hydrogen, checkout, defaults.ops.ucp, limiter, customer));
   app.route("/", acpRoutes(db, checkout, defaults.ops.acp, limiter));
   app.route("/", customerRoutes(db, requestDeps(() => current().customerRoutes), limiter));
+  app.route("/", digitalDownloadRoutes(db, signing, privateStorage, limiter));
+  app.route("/", bulkOperationFileRoutes(db, signing, privateStorage));
+  app.route("/", backupDownloadRoutes(db, backupDeps, limiter));
   app.route("/", customerMcpRoutes(db, customer, shop));
 
   app.post("/api/:version/graphql.json", async (c) => {

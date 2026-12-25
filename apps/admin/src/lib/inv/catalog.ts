@@ -47,6 +47,7 @@ export type ProductView = {
   productType: string;
   tags: string[];
   isGiftCard: boolean;
+  taxCode: string | null;
   version: number;
   variants: ProductVariantView[];
 };
@@ -69,7 +70,11 @@ export async function getMetafields(session: SessionData, ownerType: "PRODUCT" |
   return res.ok ? res.data.metafields : [];
 }
 
-export async function getMetafieldDefinitions(session: SessionData, ownerType: "PRODUCT" | "PRODUCTVARIANT"): Promise<MetafieldDefinition[]> {
+export async function getAllMetafieldDefinitions(session: SessionData): Promise<MetafieldDefinition[]> {
   const res = await invFetch<{ definitions: MetafieldDefinition[] }>(session, "/metafield-definitions");
-  return res.ok ? res.data.definitions.filter((d) => d.ownerType === ownerType) : [];
+  return res.ok ? res.data.definitions : [];
+}
+
+export async function getMetafieldDefinitions(session: SessionData, ownerType: "PRODUCT" | "PRODUCTVARIANT"): Promise<MetafieldDefinition[]> {
+  return (await getAllMetafieldDefinitions(session)).filter((d) => d.ownerType === ownerType);
 }

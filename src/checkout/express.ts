@@ -3,6 +3,9 @@ import type { Context, MiddlewareHandler } from "hono";
 import { parseCartId, variantLegacyId, writeCart } from "../cart/cart.ts";
 import { withTx, type Db, type Tx } from "../db/client.ts";
 import { checkouts, variants } from "../db/schema.ts";
+import type { EmailDeps } from "../email/config.ts";
+import { deliverEmailsInBackground } from "../email/deliver.ts";
+import { deliverWebhooksInBackground, type EventsConfig } from "../events/webhooks.ts";
 import { ratePortFromSettings } from "../fulfillment/shop-ports.ts";
 import { clientRetryAfter, throttled } from "../http/client-limit.ts";
 import { readBoundedText } from "../http/body.ts";
@@ -155,7 +158,12 @@ function totals(checkout: Created) {
 const error = (c: Context, status: 400 | 403 | 409 | 413 | 415 | 422 | 503, code: string, message: string) =>
   c.json({ error: { code, message } }, status);
 
-export function expressCheckout(db: Db, deps: CheckoutDeps, limits: Record<"quote" | "session" | "discounts", Limiter>) {
+export function expressCheckout(
+  db: Db,
+  deps: CheckoutDeps,
+  limits: Record<"quote" | "session" | "discounts", Limiter>,
+  opts: { events?: EventsConfig; email?: EmailDeps } = {},
+) {
   const guard: MiddlewareHandler = async (c, next) => {
     c.header("Cache-Control", "no-store");
     c.header("Vary", "Origin");
@@ -231,6 +239,8 @@ export function expressCheckout(db: Db, deps: CheckoutDeps, limits: Record<"quot
           .from(checkouts).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkout.checkoutId),
             eq(checkouts.stripeSessionId, outcome.sessionId), eq(checkouts.status, "completed")));
         if (!completed) throw new InvalidCart();
+        if (outcome.free && opts.email) void deliverEmailsInBackground(db, opts.email);
+        if (outcome.free && opts.events) deliverWebhooksInBackground(db, opts.events, outcome.orgId ?? checkout.orgId ?? orgId);
         return c.json({ checkoutId: checkout.checkoutId, checkoutHandle: completed.checkoutHandle, revision: String(completed.version),
           provider: null, sessionId: outcome.sessionId, totals: amounts,
           checkoutUrl: deps.checkoutOrigin + "/orders/thanks?session_id=" + encodeURIComponent(outcome.sessionId) });

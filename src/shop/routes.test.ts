@@ -20,7 +20,9 @@ const env = { ARCHWAY_CUSTOMER_SECRET: "c".repeat(40), ARCHWAY_ADMIN_TOKEN: ADMI
 
 /** A concrete path for a route as declared: `:orgId` becomes an org id, a constrained parameter a value that fits. */
 function concrete(path: string): string {
-  return path.replace(/:(\w+)(\{(?:[^{}]|\{[^{}]*\})*\})?/g, (_m, name: string) => {
+  return path.replace(/:(\w+)(\{(?:[^{}]|\{[^{}]*\})*\})?/g, (_m, name: string, constraint: string | undefined) => {
+    if (path.startsWith("/account/") && (name === "number" || name === "id")) return "1";
+    if (path.startsWith("/account/") && name === "action" && constraint) return constraint.slice(1, -1).split("|")[0];
     if (name === "provider" && path.startsWith("/webhooks/shipping/")) return "shipengine";
     if (name === "provider" && path.startsWith("/webhooks/fraud/")) return "signifyd";
     if (name === "orgId") return ORG;

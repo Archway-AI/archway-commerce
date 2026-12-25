@@ -33,7 +33,7 @@ test.describe("Notifications, custom data, privacy and policies", () => {
       await expect(page.getByText(name, { exact: true })).toBeVisible();
     }
     await expect(page.locator("main").getByRole("switch")).toHaveCount(0);
-    await expect(page.getByRole("link", { name: /Back to Notifications/ })).toHaveAttribute("href", "/settings/notifications");
+    await expect(page.getByRole("banner").getByRole("link", { name: "Notifications", exact: true })).toHaveAttribute("href", "/settings/notifications");
   });
 
   test("Staff notifications: add a recipient, see it kept after reload, remove it from the row menu", async ({ page }) => {
@@ -74,7 +74,7 @@ test.describe("Notifications, custom data, privacy and policies", () => {
   test("Webhooks: actions live in a row menu, and the signing secret is its own card below the list", async ({ page }) => {
     await page.goto("/settings/notifications/webhooks");
     await expect(page.getByRole("heading", { name: "Webhooks", level: 1 })).toBeVisible();
-    await expect(page.getByRole("link", { name: "Back to Notifications" })).toHaveAttribute("href", "/settings/notifications");
+    await expect(page.getByRole("banner").getByRole("link", { name: "Notifications", exact: true })).toHaveAttribute("href", "/settings/notifications");
     const url = "https://example.com/hooks/setd-d";
     const rows = page.getByRole("row").filter({ hasText: url });
     // A leftover from a failed run goes first.
@@ -134,7 +134,7 @@ test.describe("Notifications, custom data, privacy and policies", () => {
 
   test("Metafield owner list: Definition name, Type, Used in, pin", async ({ page }) => {
     await page.goto("/settings/custom-data/metafields/products");
-    await expect(page.getByRole("link", { name: "Back to Metafields and metaobjects" })).toBeVisible();
+    await expect(page.getByRole("banner").getByRole("link", { name: "Metafields and metaobjects", exact: true })).toBeVisible();
     await expect(page.getByRole("columnheader")).toHaveText(["Definition name", "Type", "Used in", "Pin"]);
     const first = page.locator("tbody tr").first();
     await expect(first).toContainText(/\d+ products?/);

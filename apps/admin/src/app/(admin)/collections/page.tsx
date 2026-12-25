@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Layers } from "lucide-react";
 import { PlainBadge } from "../../../components/badges.tsx";
 import { Page } from "../../../components/page.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
@@ -66,6 +65,7 @@ export default async function CollectionsPage({ searchParams }: { searchParams: 
         conditions: (
           <Link
             href={detailHref}
+            prefetch={false}
             className="block max-w-[340px] truncate text-xs text-muted hover:text-fg hover:underline"
             title={ruleSummary.rules.length > 0 ? ruleSummary.rules.join("\n") : ruleSummary.summary}
           >
@@ -80,7 +80,7 @@ export default async function CollectionsPage({ searchParams }: { searchParams: 
   const createHref = collectionNewHref(params);
 
   return (
-    <Page title="Collections" icon={Layers} primary={{ label: "Create collection", action: "cm.collection.create", href: createHref }}>
+    <Page title="Collections" primary={{ label: "Create collection", action: "cm.collection.create", href: createHref }}>
       <IndexTable
         resource="collections"
         staffId={session.principal.id}
@@ -104,6 +104,7 @@ export default async function CollectionsPage({ searchParams }: { searchParams: 
         ]}
         params={params}
         views={views}
+        selectionLink={{ label: "Bulk edit", action: "cm.collection.update", href: "/collections/bulk" }}
         bulkActions={[{ label: "Delete collections", action: "cm.collection.delete", method: "DELETE", path: "/collections/{id}?expectedVersion={version}", tone: "danger", confirm: "Delete {n} collection(s)?" }]}
         prevHref={prevHref}
         nextHref={nextHref}

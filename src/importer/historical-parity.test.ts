@@ -7,6 +7,7 @@ import { renderPayload } from "../events/shopify/render.ts";
 import { displayCurrentTotal } from "../orders/edit.ts";
 import { API_VERSION } from "../http/api-version.ts";
 import { appApi } from "./api.ts";
+import { CANONICAL_CONTRACT_VERSION, canonicalOrderToDraft, parseCanonicalNdjsonLine } from "./canonical-ndjson.ts";
 import { readInputs } from "./files.ts";
 import { runImport } from "./run.ts";
 
@@ -52,6 +53,129 @@ describe("Shopify history and ledger cash", () => {
     const { admin, hook } = await shown(s, 9811);
     assert.deepEqual([admin.totalDiscountsSet.shopMoney.amount, admin.totalShippingPriceSet.shopMoney.amount, admin.subtotalPriceSet.shopMoney.amount].map(Number), [54.98, 29.99, 0]);
     assert.deepEqual([hook.total_discounts, hook.subtotal_price], ["54.98", "0.00"]);
+  });
+
+  test("$0 subscriber-credit and combined book+shipping free orders with net-$0 shipping keep exact ledger invariants", async () => {
+    // 1. Direct POST /orders/import: $0 subscriber-credit line + free-shipping discount ($3.99), shippingMinor already net (0).
+    await s.ok("POST", "/orders/import", {
+      sourceIdentifier: "9841",
+      number: 9841,
+      name: "#9841",
+      email: "reader@storybook.example",
+      processedAt: "2026-01-02T11:12:10Z",
+      currency: "USD",
+      financialStatus: "PAID",
+      lineItems: [{ title: "Forest Lantern Tale", variantTitle: "Hardcover / Subscriber Credit", sku: "SB-FLT-SUBC", quantity: 1, priceMinor: 0, discountMinor: 0 }],
+      subtotalMinor: 0,
+      shippingMinor: 0,
+      taxMinor: 0,
+      discountMinor: 399,
+      totalMinor: 0,
+      discountCodes: ["FREESHIPCREDIT"],
+    }, 201);
+    assert.deepEqual(
+      await s.one("select subtotal_minor,discount_minor,shipping_minor,tax_minor,total_minor from base.cm__orders where number=9841"),
+      { subtotal_minor: "0", discount_minor: "0", shipping_minor: "0", tax_minor: "0", total_minor: "0" },
+    );
+    const creditShown = await shown(s, 9841);
+    assert.deepEqual(
+      [creditShown.admin.totalDiscountsSet.shopMoney.amount, creditShown.admin.totalShippingPriceSet.shopMoney.amount, creditShown.admin.subtotalPriceSet.shopMoney.amount].map(Number),
+      [3.99, 3.99, 0],
+    );
+    assert.deepEqual([creditShown.hook.total_discounts, creditShown.hook.subtotal_price], ["3.99", "0.00"]);
+
+    // 2. Canonical NDJSON -> POST /orders/import: $44.99 book 100% discounted + $3.99 free shipping, line discount_minor=0 placeholder.
+    const comboParsed = parseCanonicalNdjsonLine(JSON.stringify({
+      contract_version: CANONICAL_CONTRACT_VERSION,
+      entity_type: "order",
+      source_system: "shopify",
+      external_id: "9842",
+      source_updated_at: "2026-01-02T21:02:41.000Z",
+      source_created_at: "2026-01-02T21:02:42.000Z",
+      is_deleted: false,
+      order_number: 9842,
+      order_name: "#9842",
+      customer_external_id: "501",
+      email: "gift@storybook.example",
+      currency: "USD",
+      subtotal_minor: 0,
+      tax_minor: 0,
+      shipping_minor: 0,
+      discount_minor: 4898,
+      total_minor: 0,
+      financial_status: "paid",
+      fulfillment_status: null,
+      cancelled_at: null,
+      closed_at: null,
+      tags: "transactional",
+      note: null,
+      payload_json: JSON.stringify({
+        processed_at: "2026-01-02T21:02:41.000Z",
+        discount_codes: ["STORYBOOK-BOOK|STORYBOOK-SHIP"],
+        line_items: [{ id: "98421", title: "Moonlit Compass", sku: "SB-MLC-STD", quantity: 1, price_minor: 4499, discount_minor: 0, requires_shipping: true }],
+      }),
+    }), 1);
+    assert.equal(comboParsed.ok, true);
+    assert.equal(comboParsed.record.entity_type, "order");
+    await s.ok("POST", "/orders/import", canonicalOrderToDraft(comboParsed.record).body, 201);
+    assert.deepEqual(
+      await s.one("select subtotal_minor,discount_minor,shipping_minor,tax_minor,total_minor from base.cm__orders where number=9842"),
+      { subtotal_minor: "4499", discount_minor: "4499", shipping_minor: "0", tax_minor: "0", total_minor: "0" },
+    );
+    const comboShown = await shown(s, 9842);
+    assert.deepEqual(
+      [comboShown.admin.totalDiscountsSet.shopMoney.amount, comboShown.admin.totalShippingPriceSet.shopMoney.amount, comboShown.admin.subtotalPriceSet.shopMoney.amount].map(Number),
+      [48.98, 3.99, 0],
+    );
+
+    // 3. 100% discounted item + partial shipping discount ($3.99 off $5.99) with net shippingMinor=200 and tax=16 keeps net shipping and tax exact.
+    await s.ok("POST", "/orders/import", {
+      sourceIdentifier: "9843",
+      number: 9843,
+      name: "#9843",
+      email: "buyer@storybook.example",
+      processedAt: "2026-01-02T20:17:45Z",
+      currency: "USD",
+      financialStatus: "PAID",
+      lineItems: [
+        { title: "Moonlit Compass", sku: "SB-MLC-STD", quantity: 1, priceMinor: 1999, discountMinor: 1999 },
+        { title: "Forest Lantern Tale", sku: "SB-FLT-SUBC", quantity: 1, priceMinor: 0, discountMinor: 0 },
+      ],
+      subtotalMinor: 0,
+      shippingMinor: 200,
+      taxMinor: 16,
+      discountMinor: 2398,
+      totalMinor: 216,
+      discountCodes: ["BOOKFREE", "SHIP399"],
+    }, 201);
+    assert.deepEqual(
+      await s.one("select subtotal_minor,discount_minor,shipping_minor,tax_minor,total_minor from base.cm__orders where number=9843"),
+      { subtotal_minor: "1999", discount_minor: "1999", shipping_minor: "200", tax_minor: "16", total_minor: "216" },
+    );
+    const partialShipShown = await shown(s, 9843);
+    assert.deepEqual(
+      [partialShipShown.admin.totalDiscountsSet.shopMoney.amount, partialShipShown.admin.totalShippingPriceSet.shopMoney.amount, partialShipShown.admin.subtotalPriceSet.shopMoney.amount].map(Number),
+      [23.98, 5.99, 0],
+    );
+
+    // 4. Unproven $0 line with shipping discount but no subtotalMinor/shippingLines still fails closed with 400.
+    const unprovenZero = await s.admin("POST", "/orders/import", {
+      sourceIdentifier: "9844-invalid",
+      number: 9844,
+      name: "#9844",
+      processedAt: "2026-01-02T20:00:00Z",
+      currency: "USD",
+      financialStatus: "PAID",
+      lineItems: [{ title: "Forest Lantern Tale", quantity: 1, priceMinor: 0 }],
+      shippingMinor: 0,
+      taxMinor: 0,
+      discountMinor: 399,
+      totalMinor: 0,
+    });
+    assert.equal(unprovenZero.status, 400);
+
+    // Every imported order satisfies all database money and stock invariants.
+    assert.deepEqual(await s.t_pool_rows(readFileSync(new URL("../../scripts/check-invariants.sql", import.meta.url), "utf8")), []);
   });
 
   test("Markets refund cash stops at capture while both surfaces show the source refund", async () => {

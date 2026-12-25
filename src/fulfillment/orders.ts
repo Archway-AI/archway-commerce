@@ -46,14 +46,18 @@ export const orderedOf = (l: Pick<LineRow, "quantity" | "editedQuantity">) => l.
 
 // ---- the pure parts -----------------------------------------------------------------------------
 
-export type StatusInput = { orderCancelled: boolean; assigned: number; shipped: number; holds: number; fulfillAt: Date | null; failedShipment: boolean; now: Date };
+export type StatusInput = { orderCancelled: boolean; assigned: number; shipped: number; holds: number; fulfillAt: Date | null; failedShipment: boolean; closedByService?: boolean; now: Date };
+
+/** A fulfilment service closed this fulfilment order as incomplete (services.ts closeFulfillmentOrder): it stays incomplete until fulfilled, cancelled, held or moved. */
+const closedByService = (fo: Pick<FoRow, "status" | "requestStatus">) =>
+  fo.status === "incomplete" && fo.requestStatus === "closed";
 
 export function deriveStatus(i: StatusInput): FulfillmentOrderStatus {
   if (i.orderCancelled) return "cancelled";
   if (i.shipped >= i.assigned) return "closed";
   if (i.holds > 0) return "on_hold";
   if (i.fulfillAt && i.fulfillAt > i.now) return "scheduled";
-  if (i.failedShipment && i.shipped === 0) return "incomplete";
+  if (i.closedByService || (i.failedShipment && i.shipped === 0)) return "incomplete";
   return i.shipped > 0 ? "in_progress" : "open";
 }
 
@@ -70,7 +74,8 @@ export function supportedActions(status: FulfillmentOrderStatus, requestStatus: 
       default: return [];
     }
   })();
-  return actions.filter((a) => !(a === "move" && (requestStatus === "submitted" || requestStatus === "accepted")) && !(a === "create_fulfillment" && requestStatus === "submitted"));
+  const pinned = requestStatus === "submitted" || requestStatus === "accepted" || requestStatus === "cancellation_requested" || requestStatus === "cancellation_rejected";
+  return actions.filter((a) => !(a === "move" && pinned) && !(a === "create_fulfillment" && (requestStatus === "submitted" || requestStatus === "cancellation_requested")));
 }
 
 export type AllocLine = { id: string; quantity: number; variantId: string | null; components: { variantId: string; quantity: number; tracked: boolean }[] };
@@ -116,7 +121,10 @@ export type Snapshot = {
   shipped: Assignments; // active fulfilments' units, by fulfilment order (NONE for those with none)
   holds: Map<string, HoldRow[]>; // unreleased, by fulfilment order
   failed: Set<string>; // fulfilment orders with a failed provider shipment
+  shipments: ShipmentRef[]; // the order's shipments (db/0893), in no particular order
 };
+/** An order's shipment as a fulfilment order binds to it. */
+export type ShipmentRef = { id: string; groupKey: string; kind: "shipping" | "local_delivery" | "pickup" };
 
 const bump = (m: Assignments, a: string, b: string, n: number) => {
   const inner = m.get(a) ?? new Map<string, number>();
@@ -138,6 +146,7 @@ type PackedSnapshot = {
   shipped: { fo: string | null; line: string; quantity: number }[];
   failed: { fo: string | null }[];
   cancelled: { line: string; quantity: number }[];
+  shipments: ShipmentRef[];
 };
 
 // One snapshot for the order's lines, fulfilments, stock locations and cancellations.
@@ -168,7 +177,9 @@ const snapshot = prepared<[orgId: string, orderId: string, active: readonly stri
     coalesce((select json_agg(json_build_object('fo', fulfillment_order_id)) from base.cm__fulfillments
       where org_id = $1 and order_id = $2 and status = 'failure'), '[]') as failed,
     coalesce((select json_agg(s) from shipped s), '[]') as shipped,
-    coalesce((select json_agg(c) from cancelled c), '[]') as cancelled`);
+    coalesce((select json_agg(c) from cancelled c), '[]') as cancelled,
+    coalesce((select json_agg(json_build_object('id', id, 'groupKey', group_key, 'kind', kind))
+      from base.cm__order_shipping_lines where org_id = $1 and order_id = $2), '[]') as shipments`);
 
 export async function readSnapshot(db: Queryable, order: OrderRow): Promise<Snapshot> {
   const [data] = await snapshot(db, order.orgId, order.id, ACTIVE);
@@ -176,7 +187,7 @@ export async function readSnapshot(db: Queryable, order: OrderRow): Promise<Snap
   const fos = data.orders.map((r) => unpackRow(orderFields, r));
   const locs = data.locations.map((r) => unpackRow(locationFields, r));
   const holdRows = data.holds.map((r) => unpackRow(holdFields, r));
-  const { assignments: foLines, shipped: shippedRows, failed: failedRows, cancelled: cancelRows } = data;
+  const { assignments: foLines, shipped: shippedRows, failed: failedRows, cancelled: cancelRows, shipments } = data;
   const cancelledBy = new Map(cancelRows.map((r) => [r.line, r.quantity]));
   // The ordered count a fulfilment order is planned from is what is still to ship: edits and CANCEL refunds both take units off it.
   const lines = rawLines.map((l) => (cancelledBy.get(l.id) ? { ...l, editedQuantity: Math.max(0, orderedOf(l) - cancelledBy.get(l.id)!) } : l));
@@ -186,26 +197,35 @@ export async function readSnapshot(db: Queryable, order: OrderRow): Promise<Snap
   for (const r of shippedRows) bump(shipped, r.fo ?? NONE, r.line, r.quantity);
   const holds = new Map<string, HoldRow[]>();
   for (const h of holdRows) holds.set(h.fulfillmentOrderId, [...(holds.get(h.fulfillmentOrderId) ?? []), h]);
-  return { order, lines, fos, locs: rankLocations(locs), assigned, shipped, holds, failed: new Set(failedRows.flatMap((r) => (r.fo ? [r.fo] : []))) };
+  return { order, lines, fos, locs: rankLocations(locs), assigned, shipped, holds, failed: new Set(failedRows.flatMap((r) => (r.fo ? [r.fo] : []))), shipments };
 }
 
-// The order's committed units by variant and location. The releases are one array parameter, so the text is the same for every order.
+// The order's committed units by variant and location. Using a deduplicated `refs` CTE lets Postgres
+// drive every branch through cm__inventory_adjustments_ref_ix (org_id, ref_type, ref_id) instead of a Seq Scan.
 const committedByLocation = prepared<[orgId: string, orderId: string, releases: string[]], { variant_id: string; location_id: string; q: number }>("order_committed_by_location", sql`
+  with refs(ref_type, ref_id) as (
+    select 'order'::text, $2::uuid
+    union
+    select 'order_edit'::text, id from base.cm__order_edits where org_id = $1 and order_id = $2
+    union
+    select 'fulfillment'::text, id from base.cm__fulfillments where org_id = $1 and order_id = $2
+    union
+    select 'fulfillment_order_move'::text, id from base.cm__fulfillment_order_moves where org_id = $1 and order_id = $2
+    union
+    select 'return_exchange'::text, id from base.cm__return_exchange_lines where org_id = $1 and order_id = $2
+    union
+    select 'refund_line'::text, unnest($3::uuid[])
+  )
   select a.variant_id, a.location_id, sum(a.committed_delta)::int as q
-  from base.cm__inventory_adjustments a
-  where a.org_id = $1 and a.committed_delta <> 0 and (
-    (a.ref_type = 'order' and a.ref_id = $2)
-    or (a.ref_type = 'order_edit' and a.ref_id in (select id from base.cm__order_edits where org_id = $1 and order_id = $2))
-    or (a.ref_type = 'fulfillment' and a.ref_id in (select id from base.cm__fulfillments where org_id = $1 and order_id = $2))
-    or (a.ref_type = 'fulfillment_order_move' and a.ref_id in (select id from base.cm__fulfillment_order_moves where org_id = $1 and order_id = $2))
-    or (a.ref_type = 'return_exchange' and a.ref_id in (select id from base.cm__return_exchange_lines where org_id = $1 and order_id = $2))
-    or (a.ref_type = 'refund_line' and a.ref_id::text = any($3::text[])))
+  from refs r
+  join base.cm__inventory_adjustments a
+    on a.org_id = $1 and a.ref_type = r.ref_type and a.ref_id = r.ref_id and a.committed_delta <> 0
   group by a.variant_id, a.location_id having sum(a.committed_delta) > 0`);
 
 /** Where the order's committed stock sits now: variant -> locations in rank order with the units each holds for this order. */
 export async function heldStock(db: Queryable, orgId: string, orderId: string, ranked: { id: string }[]): Promise<Pool> {
   // What a CANCEL refund already let go of leaves the order's holdings (src/orders/stock.ts).
-  const rows = await committedByLocation(db, orgId, orderId, ["", ...(await cancelReleaseIds(db, orgId, orderId))]);
+  const rows = await committedByLocation(db, orgId, orderId, await cancelReleaseIds(db, orgId, orderId));
   const rank = new Map(ranked.map((l, i) => [l.id, i]));
   const pool: Pool = new Map();
   for (const r of rows) pool.set(r.variant_id, [...(pool.get(r.variant_id) ?? []), { locationId: r.location_id, quantity: r.q }]);
@@ -257,17 +277,23 @@ export function unitsReleasedAt(s: Snapshot, lineId: string, units: number): Map
 }
 
 /**
- * An exchange's replacement items ship on a fulfilment order of their own (db/0700 `return_id`): the order's own lines (no `addedByReturnId`) and each return's lines are
- * planned apart, each over the fulfilment orders of its scope. `null` is the order's own scope.
+ * An exchange's replacement items ship on a fulfilment order of their own (db/0700 `return_id`), and so does each shipment of a split order
+ * (db/0893 `shipment_group_key`): the order's own lines of each shipment and each return's lines are planned apart, each over the fulfilment
+ * orders of its scope. The order's own lines of an order in one shipment have the scope { returnId: null, group: null }.
  */
-export type Scope = string | null;
-export const lineScope = (l: Pick<LineRow, "addedByReturnId">): Scope => l.addedByReturnId ?? null;
-export const scopesOf = (s: Snapshot): Scope[] => [...new Set<Scope>([null, ...s.lines.map(lineScope), ...s.fos.map((f) => f.returnId ?? null)])];
+export type Scope = { returnId: string | null; group: string | null };
+const scopeKey = (scope: Scope) => `${scope.returnId ?? ""}|${scope.group ?? ""}`;
+export const lineScope = (l: Pick<LineRow, "addedByReturnId" | "shipmentGroupKey">): Scope =>
+  ({ returnId: l.addedByReturnId ?? null, group: l.addedByReturnId ? null : l.shipmentGroupKey ?? null });
+export const foScope = (f: Pick<FoRow, "returnId" | "shipmentGroupKey">): Scope => ({ returnId: f.returnId ?? null, group: f.shipmentGroupKey ?? null });
+export const sameScope = (a: Scope, b: Scope) => scopeKey(a) === scopeKey(b);
+export const scopesOf = (s: Snapshot): Scope[] =>
+  [...new Map([{ returnId: null, group: null }, ...s.lines.map(lineScope), ...s.fos.map(foScope)].map((scope) => [scopeKey(scope), scope])).values()];
 const inScope = (s: Snapshot, scope: Scope): Snapshot => {
-  const fos = s.fos.filter((f) => (f.returnId ?? null) === scope);
+  const fos = s.fos.filter((f) => sameScope(foScope(f), scope));
   const ids = new Set(fos.map((f) => f.id));
   const only = (m: Assignments, keep: (k: string) => boolean): Assignments => new Map([...m].filter(([k]) => keep(k)));
-  return { ...s, lines: s.lines.filter((l) => lineScope(l) === scope), fos, assigned: only(s.assigned, (k) => ids.has(k)), shipped: only(s.shipped, (k) => ids.has(k) || k === NONE) };
+  return { ...s, lines: s.lines.filter((l) => sameScope(lineScope(l), scope)), fos, assigned: only(s.assigned, (k) => ids.has(k)), shipped: only(s.shipped, (k) => ids.has(k) || k === NONE) };
 };
 
 /** The stock the order holds, less what the assignments of the other scopes still to ship will take from it. */
@@ -275,7 +301,7 @@ function heldWithout(s: Snapshot, held: Pool, scope: Scope): Pool {
   const pool: Pool = new Map([...held].map(([v, entries]) => [v, entries.map((e) => ({ ...e }))]));
   const lineOf = new Map(s.lines.map((l) => [l.id, l]));
   for (const fo of s.fos) {
-    if ((fo.returnId ?? null) === scope) continue;
+    if (sameScope(foScope(fo), scope)) continue;
     for (const [lineId, q] of s.assigned.get(fo.id) ?? []) {
       const line = lineOf.get(lineId);
       const key = line && stockKey(allocLine(line, 0));
@@ -330,10 +356,11 @@ export const deliveryMethodOf = (order: Pick<OrderRow, "shippingMethod">): "SHIP
 };
 
 type PackedFo = { fields: (string | null)[] };
-const insertFo = prepared<[orgId: string, id: string, legacyId: string, orderId: string, locationId: string, returnId: string | null, deliveryMethod: FoRow["deliveryMethod"], now: Date], PackedFo>(
+const insertFo = prepared<[orgId: string, id: string, legacyId: string, orderId: string, locationId: string, returnId: string | null, deliveryMethod: FoRow["deliveryMethod"], now: Date,
+  shippingLineId: string | null, shipmentGroupKey: string | null], PackedFo>(
   "insert_fulfillment_order", sql`
-  insert into base.cm__fulfillment_orders (org_id, id, legacy_id, order_id, location_id, return_id, delivery_method, created_at, updated_at)
-  values ($1, $2, $3, $4, $5, $6, $7, $8, $8) returning ${packRow(orderFields)} as fields`);
+  insert into base.cm__fulfillment_orders (org_id, id, legacy_id, order_id, location_id, return_id, delivery_method, created_at, updated_at, shipping_line_id, shipment_group_key)
+  values ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10) returning ${packRow(orderFields)} as fields`);
 const setFoStatus = prepared<[orgId: string, id: string, status: FulfillmentOrderStatus, now: Date], PackedFo>("set_fulfillment_order_status", sql`
   update base.cm__fulfillment_orders set status = $3, updated_at = $4, version = version + 1
   where org_id = $1 and id = $2 returning ${packRow(orderFields)} as fields`);
@@ -341,9 +368,21 @@ const endFoStatus = prepared<[orgId: string, id: string, status: FulfillmentOrde
   update base.cm__fulfillment_orders set status = $3, request_status = 'closed', updated_at = $4, version = version + 1
   where org_id = $1 and id = $2 returning ${packRow(orderFields)} as fields`);
 
-export async function insertFulfillmentOrder(tx: Tx, order: OrderRow, locationId: string, now: Date, returnId: string | null = null): Promise<FoRow> {
+const METHOD_OF_KIND = { shipping: "SHIPPING", local_delivery: "LOCAL", pickup: "PICK_UP" } as const;
+
+/**
+ * The shipment a fulfilment order of `scope` ships: the one of its group, or an order's only shipment for its own lines. An exchange's
+ * fulfilment order ships no shipment of the order.
+ */
+export const shipmentOf = (shipments: readonly ShipmentRef[], scope: Scope): ShipmentRef | null =>
+  scope.returnId ? null : scope.group ? shipments.find((m) => m.groupKey === scope.group) ?? null : shipments.length === 1 ? shipments[0] : null;
+
+export async function insertFulfillmentOrder(tx: Tx, s: Pick<Snapshot, "order" | "shipments">, locationId: string, now: Date, scope: Scope = { returnId: null, group: null }): Promise<FoRow> {
+  const { order } = s;
   const [legacyId] = await allocateLegacyIds(tx, order.orgId);
-  const [row] = await insertFo(tx, order.orgId, randomUUIDv7(), String(legacyId), order.id, locationId, returnId, deliveryMethodOf(order), now);
+  const shipment = shipmentOf(s.shipments, scope);
+  const method = shipment ? METHOD_OF_KIND[shipment.kind] : deliveryMethodOf(order);
+  const [row] = await insertFo(tx, order.orgId, randomUUIDv7(), String(legacyId), order.id, locationId, scope.returnId, method, now, shipment?.id ?? null, scope.group);
   return unpackRow(orderFields, row.fields);
 }
 
@@ -400,7 +439,7 @@ export async function syncFulfillmentOrders(tx: Tx, order: OrderRow, now: Date):
       const foAt = new Map(part.fos.map((f) => [f.locationId, f]));
       for (const [loc, m] of plan.byLocation) {
         if (!m.size || foAt.has(loc)) continue;
-        const fo = await insertFulfillmentOrder(tx, order, loc, now, scope);
+        const fo = await insertFulfillmentOrder(tx, s, loc, now, scope);
         foAt.set(loc, fo);
         created.push(fo);
       }
@@ -430,7 +469,7 @@ export async function syncFulfillmentOrders(tx: Tx, order: OrderRow, now: Date):
   for (const fo of s.fos.concat(created.filter((c) => !s.fos.some((f) => f.id === c.id)))) {
     const status = deriveStatus({
       orderCancelled: cancelled, assigned: sum(s.assigned.get(fo.id)), shipped: sum(s.shipped.get(fo.id)), holds: s.holds.get(fo.id)?.length ?? 0,
-      fulfillAt: fo.fulfillAt, failedShipment: s.failed.has(fo.id), now,
+      fulfillAt: fo.fulfillAt, failedShipment: s.failed.has(fo.id), closedByService: closedByService(fo), now,
     });
     if (status === fo.status) { fos.push(fo); continue; }
     // A fulfilment order that closes or is cancelled closes its fulfilment request too (src/fulfillment/services.ts): it never shows submitted or accepted once done.

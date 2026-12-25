@@ -13,7 +13,8 @@ import type { SnapshotLine } from "../checkout/start.ts";
 import { sumMinor } from "../money/money.ts";
 import { requireMitMethod } from "./mit-consent.ts";
 import { dueAtSignupMinor, recurringShippingPlan, requestedRecurringShipping, trialDaysOf } from "./checkout.ts";
-import { contractAttributesOf } from "./custom-attributes.ts";
+import { contractAttributesOf, recurringLineAttributesOf } from "./custom-attributes.ts";
+import { currentShopSettings, parseNonRecurringLineAttributeKeys } from "../shop/settings.ts";
 import { addInterval, queueContractEvent, syncContract } from "./contracts.ts";
 import type { SubscriptionLike } from "./contracts.ts";
 
@@ -27,10 +28,10 @@ export type SubscriptionSession = {
 
 const idOf = (value: string | { id: string } | null | undefined) => (typeof value === "string" ? value : value?.id ?? null);
 
-/** The recurring part of a checkout's lines, as the contract keeps them. */
-export const contractLines = (lines: SnapshotLine[]): ContractLine[] => lines.flatMap((l) => l.sellingPlan ? [{
+/** The recurring part of a checkout's lines, as the contract keeps them (stripping single-use checkout-ephemeral attributes). */
+export const contractLines = (lines: SnapshotLine[], extraExcludedKeys?: readonly string[]): ContractLine[] => lines.flatMap((l) => l.sellingPlan ? [{
   variantId: l.variantId, productId: l.productId, productTitle: l.productTitle, variantTitle: l.variantTitle, sku: l.sku, quantity: l.quantity, unitMinor: l.unitMinor,
-  requiresShipping: l.requiresShipping, attributes: l.attributes, sellingPlanId: l.sellingPlan.id, sellingPlanName: l.sellingPlan.name, sellingPlanLegacyId: l.sellingPlan.legacyId,
+  requiresShipping: l.requiresShipping, attributes: recurringLineAttributesOf(l.attributes, extraExcludedKeys), sellingPlanId: l.sellingPlan.id, sellingPlanName: l.sellingPlan.name, sellingPlanLegacyId: l.sellingPlan.legacyId,
 }] : []);
 
 /** A recovery found the checkout's order made (the webhook made it pending): its contract takes the subscription's state, in the caller's transaction. */
@@ -63,7 +64,10 @@ export async function contractAppOf(tx: Tx, orgId: string, lines: readonly Contr
 export async function attachContract(tx: Tx, orgId: string, now: Date, session: SubscriptionSession, order: OrderRow, checkoutId: string, snapshot: SnapshotLine[]) {
   const subscriptionId = idOf(session.subscription);
   if (!subscriptionId) throw new Error(`Stripe session ${session.id} is in subscription mode but names no subscription`);
-  const lines = contractLines(snapshot);
+  const extraExcluded = snapshot.some((l) => l.sellingPlan && l.attributes?.length)
+    ? parseNonRecurringLineAttributeKeys((await currentShopSettings(tx, orgId)).subscriptions.nonRecurringLineAttributeKeys)
+    : [];
+  const lines = contractLines(snapshot, extraExcluded);
   const plan = snapshot.find((l) => l.sellingPlan)?.sellingPlan;
   if (!plan || !lines.length) throw new Error(`Stripe session ${session.id} is in subscription mode but its checkout ${checkoutId} has no selling plan line`);
   if (!order.customerId) throw new Error(`Stripe session ${session.id} is in subscription mode but carries no email, so a contract has no customer to belong to`);
@@ -131,7 +135,10 @@ export async function attachMitContract(tx: Tx, orgId: string, orderId: string, 
   if (due !== null && sumMinor([due, checkout.taxesIncluded ? 0n : order.taxMinor]) !== order.totalMinor) {
     throw new Error("The signup order does not match the trial terms");
   }
-  const lines = contractLines(snapshot);
+  const extraExcluded = snapshot.some((l) => l.sellingPlan && l.attributes?.length)
+    ? parseNonRecurringLineAttributeKeys((await currentShopSettings(tx, orgId)).subscriptions.nonRecurringLineAttributeKeys)
+    : [];
+  const lines = contractLines(snapshot, extraExcluded);
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const [contract] = await tx.insert(subscriptionContracts).values({
     ...binding, orgId, id: randomUUIDv7(), legacyId, appId: await contractAppOf(tx, orgId, lines),

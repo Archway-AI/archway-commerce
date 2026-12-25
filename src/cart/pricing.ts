@@ -1,7 +1,8 @@
 // Cart pricing: the cart's lines, discount codes and shop settings go to the Rust engine (crates/pricing, via src/pricing/engine.ts) and
 // the answer comes back in the shape the cart and checkout code reads. The rules (sale prices, discounts, combination classes, shipping
 // zones and rates, tax) live in the engine and nowhere else.
-import { resolveProfiles } from "../fulfillment/multi-profile.ts";
+import { resolveDeliveryGroups } from "../fulfillment/multi-profile.ts";
+import type { DeliverySelection } from "../db/schema.ts";
 import { priceRequest } from "../pricing/engine.ts";
 import type { DiscountRejection, EngineDiscount, EngineRequest, EngineResponse } from "../pricing/engine.ts";
 
@@ -16,6 +17,7 @@ export type PriceLine = {
   weightGrams?: number;
   scheduled?: { priceMinor: bigint; startsAt: number; endsAt: number | null }[];
   giftCard?: boolean;
+  discountable?: boolean;
 };
 
 export type DiscountValue =
@@ -44,6 +46,8 @@ export type PriceContext = Pick<EngineRequest, "customer" | "destination" | "shi
   automatic?: EngineDiscount[];
   /** Gift cards on the cart, in the order entered. */
   giftCards?: EngineRequest["giftCards"];
+  /** The rate picked per delivery group (src/fulfillment/multi-profile.ts); a group with none takes its cheapest. */
+  deliverySelection?: DeliverySelection | null;
   now?: Date;
 };
 
@@ -110,8 +114,9 @@ export function priceCart(lines: readonly PriceLine[], discounts: readonly Price
   const definitions = discounts.flatMap((discount) => definitionOf(discount, currency) ?? []);
   const now = Math.floor((context.now ?? new Date()).getTime() / 1000);
   const engineLines = lines.map((line) => ({ ...line }));
-  // Shipping profiles (db/0831): the zones each profile in the cart is priced by, as one set the engine reads. Untouched for a shop with none.
-  const shipping = resolveProfiles({ lines: engineLines, destination: context.destination, currency, now }, context.shipping);
+  // Shipping profiles (db/0831): the zones each profile in the cart is priced by, as one set the engine reads, and the cart's delivery groups
+  // when it ships in two or more (db/0893). Untouched for a shop with none.
+  const { shipping, groups } = resolveDeliveryGroups({ lines: engineLines, destination: context.destination, currency, now }, context.shipping, context.deliverySelection);
   const response = priceRequest({
     currency,
     now,
@@ -175,6 +180,8 @@ export function priceCart(lines: readonly PriceLine[], discounts: readonly Price
     engine: response,
     /** The shipping the engine priced, when shipping profiles changed it from the context's: the zone of a chosen rate is looked up here. */
     ...(shipping !== context.shipping ? { resolvedShipping: shipping } : {}),
+    /** The cart's shipments when it ships in two or more, each with all of its rates and the one charged. */
+    ...(groups ? { deliveryGroups: groups } : {}),
   };
 }
 

@@ -133,6 +133,16 @@ describe("input domain", () => {
     assert.equal(append(o, { type: "outside_refund", key: "o1", refundId: "o1", ref: "pi_1", amount: -5n }).refused?.code, "negative_amount");
     assert.equal(o.entries.length, 2);
   });
+  test("a deposit with its balance still scheduled is partially paid; once the balance is in, paid (db/0895)", () => {
+    const o = newOrder("deposit", { deferredBalance: true });
+    append(o, { type: "place", key: "place", lines: [{ line: "B", qty: 1n, amount: 4000n }] });
+    append(o, { type: "pay", key: "pay", ref: "pi_deposit", amount: 1000n });
+    assert.equal(derive(o.header, o.entries).status, "partially_paid");
+    append(o, { type: "pay", key: "balance", ref: "pi_balance", amount: 3000n });
+    assert.equal(derive({ ...o.header, deferredBalance: false }, o.entries).status, "paid");
+    // Without a schedule, a payment short of the charge (an edit's balance due) stays paid, as before.
+    assert.equal(derive({ ...o.header, deferredBalance: false }, o.entries.slice(0, -1)).status, "paid");
+  });
 });
 
 after(() => { console.log(`ledger exit check: ${Object.keys(CORRECT).length} correct cases, ${Object.keys(FAULTY).length} faulty cases, ${checks} checks`); });

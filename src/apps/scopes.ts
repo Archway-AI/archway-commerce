@@ -54,8 +54,8 @@ const FAMILIES: readonly Family[] = [
   { resource: "gift_card_transactions", support: "recorded", note: "Gift card credits and debits." },
   { resource: "gift_cards", support: "webhooks", note: "Gift cards." },
   { resource: "inventory", support: "api", note: "Inventory items, levels and quantity changes." },
-  { resource: "inventory_shipments", support: "recorded", note: "Inventory shipments." },
-  { resource: "inventory_shipments_received_items", support: "recorded", note: "Received items on inventory shipments." },
+  { resource: "inventory_shipments", support: "webhooks", note: "Inventory shipments: the inventory_shipments/* webhook topics." },
+  { resource: "inventory_shipments_received_items", support: "webhooks", note: "Received items on inventory shipments: the inventory_shipments/receive webhook topic." },
   { resource: "inventory_transfers", support: "webhooks", note: "Inventory transfers." },
   { resource: "legal_policies", support: "recorded", note: "Shop policies." },
   { resource: "locales", support: "recorded", note: "Shop locales." },
@@ -91,7 +91,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "shopify_payments_dispute_file_uploads", support: "recorded", note: "Payments dispute file uploads." },
   { resource: "store_credit_account_transactions", support: "recorded", note: "Store credit transactions." },
   { resource: "themes", support: "recorded", note: "Online store themes." },
-  { resource: "translations", support: "recorded", note: "Translations." },
+  { resource: "translations", support: "recorded", note: "Translations: write_translations is checked on the governed translation writes (cm.translation.*); Admin GraphQL's translation fields are not in the 2026-10 subset, so no app reaches them yet." },
   { resource: "validations", support: "recorded", note: "Validation functions." },
   { resource: "purchase_options", support: "api", note: "Selling plan groups: an app changes only the groups it owns (app_id), and a checkout of its plans makes contracts it owns; reads are the shop's." },
   { resource: "server_pixels", support: "recorded", note: "Server pixels." },
@@ -216,24 +216,29 @@ export function userCeiling(role: Role, granted: ReadonlySet<string>): Set<strin
 const TOPIC_NEEDS: Record<string, readonly string[] | null> = {
   app: [],
   shop: [], // only shop/update is open; see topicNeeds
-  products: ["read_products"], collections: ["read_products"], bundles: ["read_products"], selling_plan_groups: ["read_products", "read_purchase_options"],
+  products: ["read_products"], variants: ["read_products"], collections: ["read_products"], bundles: ["read_products"], selling_plan_groups: ["read_products", "read_purchase_options"],
   pages: ["read_content", "read_online_store_pages"], blogs: ["read_content", "read_online_store_pages"], articles: ["read_content", "read_online_store_pages"],
   menus: ["read_online_store_navigation"], redirects: ["read_online_store_navigation"],
   metaobject_definitions: ["read_metaobject_definitions"], metaobjects: ["read_metaobjects"],
   locations: ["read_locations"],
+  product_publications: ["read_publications"], collection_publications: ["read_publications"],
+  fulfillment_orders: ["read_assigned_fulfillment_orders", "read_merchant_managed_fulfillment_orders", "read_third_party_fulfillment_orders"],
   orders: ["read_orders"], refunds: ["read_orders"], fulfillments: ["read_orders", "read_assigned_fulfillment_orders", "read_merchant_managed_fulfillment_orders", "read_third_party_fulfillment_orders"],
   checkouts: ["read_orders"],
   draft_orders: ["read_draft_orders"], gift_cards: ["read_gift_cards"], returns: ["read_returns"], discounts: ["read_discounts"],
   customer_segments: ["read_customers"], marketing: ["read_customers"], customers: ["read_customers"], customer_addresses: ["read_customers"],
   inventory_levels: ["read_inventory"], inventory_transfers: ["read_inventory_transfers"],
+  inventory_shipments: ["read_inventory_shipments", "read_inventory_shipments_received_items"],
   shipping_zones: ["read_shipping"], shipping_rates: ["read_shipping"],
   // MQ6's topics (lanes MKT, IMP, CMS, ORD). An exchange rate belongs to the markets that use it; an import's progress is open to an app that may read
   // what it imports. Keys, saved views and content previews (a preview token's document) are a person's and stay closed.
   markets: ["read_markets"], exchange_rates: ["read_markets"], taxonomy_categories: ["read_products"],
   imports: ["read_products", "read_customers", "read_orders"],
+  // An app hears only of its own bulk operations (the event's audience is its installation): no scope.
+  bulk_operations: [],
 };
 /** Topics whose payload carries a customer's personal data (email, address, phone). Subscribing needs read_customers as well, since Archway does not strip fields per scope. */
-const PERSONAL_DATA_TOPICS = new Set(["orders", "checkouts", "fulfillments", "draft_orders", "refunds", "returns"]);
+const PERSONAL_DATA_TOPICS = new Set(["orders", "checkouts", "fulfillments", "fulfillment_orders", "draft_orders", "refunds", "returns"]);
 export const topicAlso = (topic: string): readonly string[] => (PERSONAL_DATA_TOPICS.has(topic.split("/")[0]) ? ["read_customers"] : []);
 export function topicNeeds(topic: string): readonly string[] | null {
   // The compliance webhooks are an app's configuration (apps.compliance_urls), not subscriptions it makes.
@@ -259,30 +264,37 @@ type ActionArea = ActionName extends `cm.${infer Area}.${string}` ? Area : never
 export type AreaNeeds = Readonly<Record<Exclude<ActionArea, "tags" | "app">, readonly string[] | null>>;
 const AREA_NEEDS: AreaNeeds = {
   product: PRODUCTS, // Includes bulk edits of products and their variants.
-  variant: PRODUCTS, product_media: PRODUCTS, product_options: PRODUCTS, collection: PRODUCTS, bundle: PRODUCTS, price: PRODUCTS,
+  variant: PRODUCTS, product_media: PRODUCTS, product_options: PRODUCTS, collection: PRODUCTS, search: PRODUCTS, bundle: PRODUCTS, price: PRODUCTS,
   scheduled_price: PRODUCTS, selling_plan_group: ["write_purchase_options"],
-  inventory: ["write_inventory"], location: ["write_locations"],
+  inventory: ["write_inventory"], inventory_shipment: ["write_inventory_shipments", "write_inventory_transfers"], waitlist: ["write_inventory"], location: ["write_locations"],
   order: ["write_orders"], payment: ["write_orders"], checkout: ["write_orders"], draft_order: ["write_draft_orders"], order_edit: ["write_order_edits"],
   fulfillment: FULFILLMENT_ORDER_WRITE_SCOPES,
   return: ["write_returns"],
   // An app changes only the contracts and drafts it owns (src/subscriptions/ownership.ts): checked before submission and again as each action runs.
   subscription: ["write_own_subscription_contracts"],
-  customer_segment: ["write_customers"], customer: ["write_customers"], customers: ["write_customers"],
+  report: null, customer_segment: ["write_customers"], customer: ["write_customers"], customers: ["write_customers"],
   discount: ["write_discounts"], giftcard: null, gift_card: ["write_gift_cards"], shipping_zone: ["write_shipping"], shipping_rate: ["write_shipping"],
   shipping_profile: ["write_shipping"], package: ["write_shipping"],
   // A shipping label spends postage on the merchant's own label provider account: a person's or the shop's agent's, never an app's.
   shipping_label: null,
   // Archway Shipping's managed account: an owner's, never an app's.
   shipping: null,
-  market: ["write_markets"], exchange_rate: ["write_markets"],
+  market: ["write_markets"], exchange_rate: ["write_markets"], channel: ["write_publications"],
   article: CONTENT, blog: CONTENT, page: CONTENT, content: CONTENT, landing_page: ["write_online_store_pages"],
   menu: ["write_online_store_navigation"], redirect: ["write_online_store_navigation"],
   metaobject: ["write_metaobjects"], metaobject_definition: ["write_metaobject_definitions"], file: ["write_files"],
   policy: ["write_legal_policies"], tax: ["write_taxes"],
+  translation: ["write_translations"],
+  // Digital files and the downloads they grant are a person's: a file an app attached would be delivered to every buyer.
+  digital_asset: null, digital_grant: null,
+  // A bulk operation needs no scope of its own: its inner query or mutation is held to the app's scopes at submission and run with no more.
+  bulk_operation: [], staged_upload: [],
+  // Store backups hold the whole shop's data: the owner's.
+  backup: null,
   // A person's: the shop's settings and money setup, keys, imports, storefront and agent registrations, saved views, the shop's own webhooks,
   // and ending a governance hold on a request (an owner's recovery, cm.approval.close).
   // reconcile: the Payments check run, an owner's button.
-  fraud: null, landed_cost: null, approval: null, reconcile: null, shop: null, brand: null, filter: null, key: null, import: null, customer_account: null, ucp_platform: null, staff_preference: null, webhook: null,
+  fraud: null, landed_cost: null, approval: null, reconcile: null, shop: null, brand: null, filter: null, key: null, import: null, customer_account: null, privacy: null, abandoned_checkout: null, ucp_platform: null, staff_preference: null, webhook: null,
   // Platform apps are registered and installed by the deployment operator with the platform credential, never by an app.
   platform_app: null,
   // A Console token exchange (cm.session.console_exchange) signs a person in to Admin: never an app's.
@@ -305,14 +317,14 @@ const AREA_NEEDS: AreaNeeds = {
   // Loyalty points (LOOP2) have no Shopify scope. Follow-up: a Shopify-scope answer.
   loyalty: null,
   fulfillment_service: ["write_fulfillments"],
-  purchase_order: null, fulfillment_order: null, fulfillment_event: null, local_delivery: null, packing_slip_template: null,
+  purchase_order: null, fulfillment_order: null, fulfillment_event: null, local_delivery: null, packing_slip_template: null, domain: null,
 };
 /** Actions that differ from their area. */
 const ACTION_NEEDS_EXCEPT: Readonly<Record<string, readonly string[] | null>> = {
   // An app's own installation and subscriptions need no scope (which topics it may subscribe to is checked by the subscribe action); making,
   // changing, installing or re-keying an app is the owner's.
   "cm.app.webhook_subscribe": [], "cm.app.webhook_update": [], "cm.app.webhook_unsubscribe": [], "cm.app.uninstall": [],
-  "cm.app.create": null, "cm.app.update": null, "cm.app.install": null, "cm.app.rotate_secret": null,
+  "cm.app.create": null, "cm.app.install_source": null, "cm.app.upgrade_source": null, "cm.app.update": null, "cm.app.install": null, "cm.app.rotate_secret": null,
   "cm.order.edit": ["write_order_edits"], "cm.order.import": null, "cm.gift_card.import": null,
   // Which app owns a contract is the shop owner's to say: no app may move a contract to itself or away from another.
   "cm.subscription.assign_app": null,
@@ -326,18 +338,23 @@ const ACTION_NEEDS_EXCEPT: Readonly<Record<string, readonly string[] | null>> = 
   "cm.inventory.transfer_create": ["write_inventory_transfers"], "cm.inventory.transfer_update": ["write_inventory_transfers"],
   "cm.inventory.transfer_delete": ["write_inventory_transfers"], "cm.inventory.transfer_ship": ["write_inventory_transfers"],
   "cm.inventory.transfer_receive": ["write_inventory_transfers"], "cm.inventory.transfer_cancel": ["write_inventory_transfers"],
+  "cm.inventory_shipment.receive": ["write_inventory_shipments_received_items", "write_inventory_shipments", "write_inventory_transfers"],
   "cm.fulfillment_order.hold": FULFILLMENT_ORDER_WRITE_SCOPES,
   "cm.fulfillment_order.release_hold": FULFILLMENT_ORDER_WRITE_SCOPES,
   // A merchant (or an app acting for one) submits a fulfilment request; the fulfilment service's app accepts or rejects it, as Shopify scopes them.
   "cm.fulfillment_order.submit_request": FULFILLMENT_ORDER_WRITE_SCOPES,
   "cm.fulfillment_order.accept_request": ["write_assigned_fulfillment_orders"],
   "cm.fulfillment_order.reject_request": ["write_assigned_fulfillment_orders"],
+  "cm.fulfillment_order.submit_cancellation_request": FULFILLMENT_ORDER_WRITE_SCOPES,
+  "cm.fulfillment_order.accept_cancellation_request": ["write_assigned_fulfillment_orders"],
+  "cm.fulfillment_order.reject_cancellation_request": ["write_assigned_fulfillment_orders"],
+  "cm.fulfillment_order.close": ["write_assigned_fulfillment_orders"],
 };
 /** The scopes `cm.tags.bulk_update` needs, by the resource it tags (TAGGABLE in guard.ts, by GraphQL type). */
 const TAGS_NEEDS: Readonly<Record<string, readonly string[]>> = { product: ["write_products"], order: ["write_orders"], customer: ["write_customers"] };
 /** The scope an app needs to set a metafield, by its owner's type (Admin GraphQL's METAFIELD_WRITERS in guard.ts, by GraphQL type). Other owners are a person's. */
 const METAFIELD_OWNER_NEEDS: Readonly<Record<string, readonly string[]>> = {
-  PRODUCT: PRODUCTS, PRODUCTVARIANT: PRODUCTS, COLLECTION: PRODUCTS, ORDER: ["write_orders"],
+  PRODUCT: PRODUCTS, PRODUCTVARIANT: PRODUCTS, COLLECTION: PRODUCTS, ORDER: ["write_orders"], CUSTOMER: ["write_customers"],
 };
 
 /**

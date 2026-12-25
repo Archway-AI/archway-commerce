@@ -266,6 +266,8 @@ export function sampleContextFor(handle: NotificationHandle, shopInfo: SampleSho
     exchange,
     location,
     inventory_level: inventoryLevel,
+    product: { title: "Canvas Chore Jacket", url: `${shopUrl}/products/canvas-chore-jacket` },
+    variant: { title: "Medium / Olive" },
     // Top-level aliases every delivered mail gets (deliver-hook.ts): shop_name beside shop.name, order_name beside name.
     shop_name: shopName,
     order_name: handle === "draft_order_invoice" || handle === "staff_new_draft_order" ? draftOrder.name : order.name,

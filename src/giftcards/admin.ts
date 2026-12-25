@@ -32,6 +32,9 @@ export function registerGiftCardRoutes(app: Hono, kit: AdminKit, email?: EmailDe
       throw new UserError(409, "Configure the customer secret before emailing a gift card", {field: "recipientAttributes"});
     if (recipient && (!isPlainAddress(recipient.email) || !wouldSendTo(email, recipient.email)))
       throw new UserError(409, "Email delivery is unavailable for this recipient", {field: "recipientAttributes.id"});
+    // A buyer who sends the card to someone else is told by a receipt (the gift_card_receipt notification); the code goes to the recipient only.
+    const buyer = body.buyerCustomerId == null || !recipient ? null : await giftRecipient(db, orgId, body.buyerCustomerId);
+    if (buyer && !isPlainAddress(buyer.email)) throw new UserError(409, "Email delivery is unavailable for the buyer", { field: "buyerCustomerId" });
     let sealedCode: string | undefined;
     let codeSha256: string | null = null;
     let lastCharacters: string | null = null;
@@ -55,7 +58,7 @@ export function registerGiftCardRoutes(app: Hono, kit: AdminKit, email?: EmailDe
     return {
         plan: {
           initialMinor: parseAmount(body.initialValue, shop.currency, "initialValue"), currency: shop.currency, codeSha256, lastCharacters,
-          ...(recipient ? { recipientId: recipient.id, ...(sealedCode ? { sealedCode } : {}) } : {}),
+          ...(recipient ? { recipientId: recipient.id, ...(sealedCode ? { sealedCode } : {}), ...(buyer && buyer.id !== recipient.id ? { buyerId: buyer.id } : {}) } : {}),
           expiresAt: expires ? expires.toISOString() : null, note: parseNote(body.note, "note"),
         },
       };

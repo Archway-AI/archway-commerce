@@ -54,9 +54,57 @@ export type OutboxConfig = {
   shopDomain: string;
   /** The storefront deployment's Vercel protection-bypass secret, sent as x-vercel-protection-bypass. Keeps it out of the URL and its logs. */
   protectionBypass?: string;
+  /** Optional shadow-soak sink base URL (WEBHOOKS_SHADOW_SINK_URL). When set, all outbound deliveries rewrite to this sink and never contact the original URL. */
+  shadowSinkUrl?: string;
   /** The shop that owns the destination and signing secret. */
   onlyOrgId?: string;
 };
+
+const SHADOW_SCRUBBED_HEADERS = new Set(["authorization", "proxy-authorization", "cookie", "x-api-key", "x-vercel-protection-bypass"]);
+
+/** Validates and normalizes WEBHOOKS_SHADOW_SINK_URL (http/https, no embedded credentials, query, or fragment; trailing slashes stripped). Fails closed on malformed non-empty values. */
+export function parseWebhookShadowSinkUrl(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("WEBHOOKS_SHADOW_SINK_URL must be a valid http:// or https:// URL");
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("WEBHOOKS_SHADOW_SINK_URL must be an http:// or https:// base URL without credentials, query, or fragment");
+  }
+  const path = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${path}`;
+}
+
+/** Resolves the effective shadow sink base URL from explicit config or process.env.WEBHOOKS_SHADOW_SINK_URL (failing closed if invalid). */
+export function resolveWebhookShadowSinkBase(configured: string | undefined): string | undefined {
+  return parseWebhookShadowSinkUrl(configured !== undefined ? configured : process.env.WEBHOOKS_SHADOW_SINK_URL);
+}
+
+/** Rewrites an outbound webhook delivery target and headers to the shadow sink when active, scrubbing sensitive auth headers. */
+export function rewriteForWebhookShadowSink(
+  shadowSinkBase: string | undefined,
+  originalTarget: string,
+  topic: string,
+  headers: Record<string, string>,
+): { url: string; headers: Record<string, string>; shadowed: boolean } {
+  if (!shadowSinkBase) return { url: originalTarget, headers, shadowed: false };
+  const scrubbed: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (!SHADOW_SCRUBBED_HEADERS.has(k.toLowerCase())) scrubbed[k] = v;
+  }
+  scrubbed["x-archway-shadow-mode"] = "1";
+  scrubbed["x-archway-shadow-original-target"] = printableHeader(originalTarget);
+  return {
+    url: `${shadowSinkBase}/webhook/commerce/${encodeURIComponent(topic)}`,
+    headers: scrubbed,
+    shadowed: true,
+  };
+}
 
 export function outboxConfigFromEnv(env: NodeJS.ProcessEnv, settings = settingsFromEnv(env)): OutboxConfig {
   const { webhooks, urls } = settings;
@@ -64,6 +112,7 @@ export function outboxConfigFromEnv(env: NodeJS.ProcessEnv, settings = settingsF
     url: webhooks.storefrontUrl || undefined,
     secret: webhooks.storefrontSecret || undefined,
     protectionBypass: webhooks.storefrontProtectionBypass || undefined,
+    shadowSinkUrl: parseWebhookShadowSinkUrl(env.WEBHOOKS_SHADOW_SINK_URL),
     shopDomain: urls.shopDomain || new URL(urls.publicUrl ?? "http://127.0.0.1:4318").host,
   };
 }
@@ -111,7 +160,7 @@ type Claimed = { org_id: string; id: string; topic: string; payload: { id?: numb
 /** Legacy settings and subscription names may predate header validation. */
 export const printableHeader = (value: string) => value.replace(/[^\x20-\x7e]/g, "");
 
-async function send(db: Db, config: Required<Pick<OutboxConfig, "url" | "secret">> & OutboxConfig, row: Claimed, fetcher: typeof fetch): Promise<string | null> {
+async function send(db: Db, config: Required<Pick<OutboxConfig, "url" | "secret">> & OutboxConfig, row: Claimed, fetcher: typeof fetch, shadowSinkBase: string | undefined): Promise<string | null> {
   try {
     const catalog = row.topic.startsWith("products/") || row.topic.startsWith("collections/");
     const archway = archwayTopics.has(row.topic);
@@ -119,19 +168,21 @@ async function send(db: Db, config: Required<Pick<OutboxConfig, "url" | "secret"
     const { id } = row.payload;
     const publicFields = editorial && await publicEditorialFields(db, row.org_id, editorial, id);
     const body = JSON.stringify(catalog ? row.payload : { id, handle: publicFields?.handle });
-    const res = await fetcher(config.url, {
+    const rawHeaders: Record<string, string> = {
+      "content-type": "application/json",
+      "x-shopify-topic": archway ? `archway/${row.topic}` : row.topic,
+      "x-shopify-hmac-sha256": signBody(body, config.secret),
+      "x-shopify-shop-domain": printableHeader(config.shopDomain),
+      // Stable across retries, so a receiver can drop a repeat.
+      "x-shopify-webhook-id": row.id,
+      ...(config.protectionBypass ? { "x-vercel-protection-bypass": printableHeader(config.protectionBypass) } : {}),
+    };
+    const delivery = rewriteForWebhookShadowSink(shadowSinkBase, config.url, row.topic, rawHeaders);
+    const res = await fetcher(delivery.url, {
       method: "POST",
       redirect: "manual",
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      headers: {
-        "content-type": "application/json",
-        "x-shopify-topic": archway ? `archway/${row.topic}` : row.topic,
-        "x-shopify-hmac-sha256": signBody(body, config.secret),
-        "x-shopify-shop-domain": printableHeader(config.shopDomain),
-        // Stable across retries, so a receiver can drop a repeat.
-        "x-shopify-webhook-id": row.id,
-        ...(config.protectionBypass ? { "x-vercel-protection-bypass": printableHeader(config.protectionBypass) } : {}),
-      },
+      headers: delivery.headers,
       body,
     });
     if (res.status >= 200 && res.status < 300) {
@@ -153,8 +204,9 @@ export function deliverOutbox(db: Db, config: OutboxConfig, opts: DeliverOptions
 async function deliverOutboxOnce(db: Db, config: OutboxConfig, opts: DeliverOptions): Promise<DeliverResult> {
   const { url, secret } = config;
   if (!url || !secret) throw new OutboxNotConfigured();
+  const shadowSinkBase = resolveWebhookShadowSinkBase(config.shadowSinkUrl);
   const now = opts.now ?? new Date();
-  const fetcher = opts.fetch ?? config.fetch ?? pinnedFetch({ allowInsecure: false, timeoutMs: REQUEST_TIMEOUT_MS });
+  const fetcher = opts.fetch ?? config.fetch ?? pinnedFetch({ allowInsecure: Boolean(shadowSinkBase), timeoutMs: REQUEST_TIMEOUT_MS });
 
   const dueAt = dbNow(opts.now);
   const eligible = sql`${CLAIM_PREDICATE} and next_attempt_at <= ${dueAt} and created_at > ${new Date(now.getTime() - MAX_AGE_MS)}`;
@@ -166,7 +218,7 @@ async function deliverOutboxOnce(db: Db, config: OutboxConfig, opts: DeliverOpti
 
   const result: DeliverResult = { claimed: claimed.rows.length, delivered: 0, failed: 0 };
   await Promise.all(claimed.rows.map(async (row) => {
-    const error = await send(db, { ...config, url, secret }, row, fetcher);
+    const error = await send(db, { ...config, url, secret }, row, fetcher, shadowSinkBase);
     const key = and(eq(outbox.orgId, row.org_id), eq(outbox.id, row.id));
     // One line per delivery attempt. The error text comes from the receiver, so the logger cleans it.
     const line = { orgId: row.org_id, outboxId: row.id, topic: row.topic, attempt: row.attempts };

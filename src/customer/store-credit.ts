@@ -10,7 +10,9 @@
 import { randomUUIDv7 } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.ts";
-import { customers, shops, storeCreditEntries } from "../db/schema.ts";
+import { customers, shops, storeCreditEntries, storeCreditHolds } from "../db/schema.ts";
+import { sumMinor } from "../money/money.ts";
+import { availableStoreCreditLots } from "./store-credit-tender.ts";
 import { UserError } from "../admin/input.ts";
 import { gid, money } from "../format.ts";
 import { parseAmount } from "../giftcards/store.ts";
@@ -112,7 +114,7 @@ export async function postEntryIn(tx: Tx, orgId: string, customerId: string, kin
   // A retry finds the rows its request wrote, even when the customer was merged away or redacted since; it answers with the balance now.
   const seenRows = () => tx.select().from(storeCreditEntries).where(and(eq(storeCreditEntries.orgId, orgId), eq(storeCreditEntries.requestId, requestId))).orderBy(asc(storeCreditEntries.createdAt), asc(storeCreditEntries.id));
   const seen = await seenRows();
-  const balanceOf = async (owner: string, currency: string) => lotsOf(await entriesOf(tx, orgId, owner, currency), now).balanceMinor;
+  const balanceOf = async (owner: string, currency: string) => (await availableStoreCreditLots(tx, orgId, owner, currency, now)).balanceMinor;
   const view = async (rows: Entry[]) => ({ entry: groupEntries(rows)[0], balance: money(await balanceOf(rows[0].customerId, rows[0].currency), rows[0].currency) });
   if (seen.length) return view(seen);
   const [customer] = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, customerId))).for("update");
@@ -121,11 +123,11 @@ export async function postEntryIn(tx: Tx, orgId: string, customerId: string, kin
   if (late.length) return view(late);
   if (!customer || customer.redactedAt) throw new UserError(404, "Customer not found", { field: ["customerId"], code: "ACCOUNT_NOT_FOUND" });
   const input = await accountInput(tx, orgId, customerId, kind, body, { plannedCurrency });
-  const before = lotsOf(await entriesOf(tx, orgId, customerId, input.currency), now);
+  const before = await availableStoreCreditLots(tx, orgId, customerId, input.currency, now);
   const amount = BigInt(input.amountMinor);
   if (kind === "debit" && amount > before.balanceMinor)
     throw new UserError(409, `The customer has ${money(before.balanceMinor, input.currency).amount} ${input.currency} of store credit, less than the debit`, { field: ["debitAmount", "amount"], code: "INSUFFICIENT_FUNDS" });
-  if (kind === "credit" && before.balanceMinor + amount > MAX_BALANCE_MINOR) throw new UserError(409, "The credit would take the balance over the limit", { field: ["creditAmount", "amount"], code: "CREDIT_LIMIT_EXCEEDED" });
+  if (kind === "credit" && sumMinor([before.balanceMinor, before.heldMinor, amount]) > MAX_BALANCE_MINOR) throw new UserError(409, "The credit would take the balance over the limit", { field: ["creditAmount", "amount"], code: "CREDIT_LIMIT_EXCEEDED" });
   const values = kind === "credit"
     ? [{ orgId, id: randomUUIDv7(), customerId, currency: input.currency, kind, amountMinor: amount, expiresAt: input.expiresAt, creditId: null, requestId, createdAt: now }]
     : allocate(before.lots, amount).map((a) => ({ orgId, id: randomUUIDv7(), customerId, currency: input.currency, kind, amountMinor: -a.amountMinor, expiresAt: null, creditId: a.creditId, creditKind: "credit" as const, requestId, createdAt: now }));
@@ -159,9 +161,10 @@ export async function storeCreditOf(db: Db, orgId: string, customerId: string, n
   const accounts = [];
   for (const currency of wanted) {
     const entries = await entriesOf(db, orgId, customerId, currency);
-    const { lots, balanceMinor } = lotsOf(entries, now);
+    const { lots, balanceMinor, heldMinor } = await availableStoreCreditLots(db, orgId, customerId, currency, now);
     accounts.push({
       currencyCode: currency, balance: money(balanceMinor, currency),
+      ...(heldMinor > 0n ? { held: money(heldMinor, currency) } : {}),
       credits: lots.map((l) => ({ id: l.id, amount: money(l.amountMinor, currency), remaining: money(l.expired ? 0n : l.remainingMinor, currency), expiresAt: l.expiresAt?.toISOString() ?? null, expired: l.expired, createdAt: l.createdAt.toISOString() })),
       entries: groupEntries(entries).slice(-recent).reverse(),
     });
@@ -172,6 +175,7 @@ export async function storeCreditOf(db: Db, orgId: string, customerId: string, n
 /** A merge: the merged-away customer's rows become the kept customer's. The amounts and times stay as they were, so the balance is the sum of both. */
 export async function moveCreditIn(tx: Tx, orgId: string, from: string, to: string, _now: Date): Promise<number> {
   const rows = await tx.update(storeCreditEntries).set({ customerId: to }).where(and(eq(storeCreditEntries.orgId, orgId), eq(storeCreditEntries.customerId, from))).returning({ id: storeCreditEntries.id });
+  await tx.update(storeCreditHolds).set({ customerId: to }).where(and(eq(storeCreditHolds.orgId, orgId), eq(storeCreditHolds.customerId, from)));
   return rows.length;
 }
 

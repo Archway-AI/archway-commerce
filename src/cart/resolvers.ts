@@ -4,10 +4,13 @@ import { GraphQLError, isObjectType } from "graphql";
 import { createCatalogPort } from "../catalog/port.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
 import { gid, iso, money as formatMoney } from "../format.ts";
+import { allocateByWeight } from "../money/allocate.ts";
 import { sumMinor } from "../money/money.ts";
 import { checkoutChargeOf } from "../subscriptions/checkout.ts";
+import { checkoutChargeOf as depositOf, presentTerms, termsOf } from "../subscriptions/deferred.ts";
 import { allocationNode } from "../subscriptions/storefront.ts";
 import { cartGid, lineGid, readCart, writeCart, writeCartMetafields } from "./cart.ts";
+import { cartDeliveryGroups, pickedShippingMinor } from "./delivery-groups.ts";
 import { cartMetafieldName, validateCartMetafields, type CartMetafieldInput } from "./metafields.ts";
 import type { CartChange, CartSnapshot, CreateInput } from "./cart.ts";
 import type { Attribute, DeliveryAddress } from "../db/schema.ts";
@@ -41,17 +44,23 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
   const market = snapshot.inputs.presentment;
   const shown = (variantId: string, minor: string) => (market ? unitPrice(market, variantId, BigInt(minor)) : BigInt(minor));
   const shownCompareAt = (variantId: string, minor: string | null) => (market ? compareAtPrice(market, variantId, minor === null ? null : BigInt(minor)) : minor === null ? null : BigInt(minor));
-  let remainingForCards = pricing.totalMinor;
   // Shopify's cart: the subtotal is the lines after the discounts on the lines, the total takes off the order-level discount and the gift cards,
   // and the charge is the lines before any discount.
   const subtotalAmount = money(pricing.lineLevelSubtotalMinor, currency);
-  const afterDiscounts = pricing.totalMinor;
+  // Once the buyer has picked delivery, the total holds the shipping picked (Shopify's); before, it is the items only.
+  const shippingPicked = cart.deliveryAddress ? pickedShippingMinor(pricing, cart.selectedDeliveryOptions) : null;
+  const afterDiscounts = sumMinor([pricing.totalMinor, shippingPicked ?? 0n]);
+  let remainingForCards = afterDiscounts;
   const giftCardPays = pricing.giftCardMinor < afterDiscounts ? pricing.giftCardMinor : afterDiscounts;
   const cost = {
     subtotalAmount,
     totalAmount: money(afterDiscounts - giftCardPays, currency),
-    // A line on a plan with a trial charges nothing at checkout (checkoutChargeOf); every other line its price before discounts.
-    checkoutChargeAmount: money(sumMinor(pricing.lines.map((l, i) => checkoutChargeOf(entries[i]?.plan?.plan, l.subtotalMinor))), currency),
+    // A line on a plan with a trial charges nothing at checkout (checkoutChargeOf), a pre-order its deposit; every other line its price before discounts.
+    checkoutChargeAmount: money(sumMinor(pricing.lines.map((l, i) => {
+      const plan = entries[i]?.plan?.plan;
+      const terms = plan ? termsOf(plan) : null;
+      return terms ? depositOf(presentTerms(terms, market), l.subtotalMinor, entries[i]!.line.quantity) : checkoutChargeOf(plan, l.subtotalMinor);
+    })), currency),
     subtotalAmountEstimated: true,
     totalAmountEstimated: true,
     totalDutyAmountEstimated: true,
@@ -161,7 +170,7 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
       },
       // The plan the line is bought on: its price per unit before the plan is what the allocation says it replaces.
       // Its price per delivery is the line's own unit price, which takes a scheduled sale: the price checkout charges and the contract keeps.
-      sellingPlanAllocation: plan ? allocationNode(plan.plan, plan.group, {
+      sellingPlanAllocation: plan ? allocationNode({ ...plan.plan, terms: termsOf(plan.plan) }, plan.group, {
         price: shown(variant.id, variant.priceMinor), currency, presentment: market,
       }, priced.unitMinor) : null,
       parentRelationship: null,
@@ -195,28 +204,33 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
     return node;
   });
 
-  // Delivery: a cart that was given an address has one group, with the rates that fit it. Without an address Shopify has no groups.
-  const shipping = pricing.engine.shipping;
+  // Delivery: a cart that was given an address has a group per shipment (one, unless its lines sit in two or more shipping profiles), each with
+  // the rates that fit it and the one picked (cartSelectedDeliveryOptionsUpdate), or null until picked (matching Shopify). Without an address Shopify has no groups.
   const address = cart.deliveryAddress;
   const shippable = nodes.filter(node => node.requiresShipping);
-  const freeShipping = applied.filter(a => a.shippingAmountMinor > 0n).map(a => allocate(a.key, money(a.shippingAmountMinor, currency)));
-  const options = shipping.options.map(option => ({
-    __typename: "CartDeliveryOption",
-    handle: option.id, code: option.id, title: option.title, description: null,
-    deliveryMethodType: option.kind === "pickup" ? "PICK_UP" : option.id.startsWith(LOCAL_RATE_PREFIX) ? "LOCAL" : "SHIPPING",
-    estimatedCost: money(option.discountedMinor, currency),
-  }));
-  const deliveryGroups = address && shippable.length ? [{
-    __typename: "CartDeliveryGroup",
-    id: `gid://shopify/CartDeliveryGroup/${credentials.token}`,
-    groupType: "ONE_TIME_PURCHASE",
-    deliveryAddress: { __typename: "MailingAddress", id: `gid://shopify/MailingAddress/${credentials.token}`, ...mailingAddress(address) },
-    deliveryOptions: options,
-    // Shopify leaves this null until the buyer chooses (cartSelectedDeliveryOptionsUpdate); Archway has the shopper choose inside Stripe's checkout.
-    selectedDeliveryOption: null,
-    cartLines: shippable,
-    discountAllocations: freeShipping,
-  }] : [];
+  const lineIdOf = new Map(nodes.map((node, i) => [node, entries[i].line.id]));
+  const groups = address && shippable.length ? cartDeliveryGroups(credentials.token, pricing, cart.selectedDeliveryOptions) : [];
+  const freeShipping = applied.filter(a => a.shippingAmountMinor > 0n);
+  // A free-shipping discount on a split cart is shared among its groups in proportion to the rate each was charged.
+  const weights = groups.length > 1 ? groups.map(g => g.options.find(o => o.id === g.chargedId)?.amountMinor ?? 0n) : [1n];
+  const deliveryGroups = groups.map((group, index) => {
+    const options = group.options.map(option => ({
+      __typename: "CartDeliveryOption",
+      handle: option.id, code: option.id, title: option.title, description: null,
+      deliveryMethodType: option.kind === "pickup" ? "PICK_UP" : option.id.startsWith(LOCAL_RATE_PREFIX) ? "LOCAL" : "SHIPPING",
+      estimatedCost: money(option.amountMinor, currency),
+    }));
+    return {
+      __typename: "CartDeliveryGroup",
+      id: group.id,
+      groupType: "ONE_TIME_PURCHASE",
+      deliveryAddress: { __typename: "MailingAddress", id: `gid://shopify/MailingAddress/${credentials.token}`, ...mailingAddress(address!) },
+      deliveryOptions: options,
+      selectedDeliveryOption: options.find(option => option.handle === group.selectedId) ?? null,
+      cartLines: group.lineIds ? shippable.filter(node => group.lineIds!.includes(lineIdOf.get(node)!)) : shippable,
+      discountAllocations: freeShipping.map(a => allocate(a.key, money(allocateByWeight(a.shippingAmountMinor, weights)[index], currency))),
+    };
+  });
   const deliveryAddresses = address ? [{
     __typename: "CartSelectableAddress", id: `gid://shopify/CartSelectableAddress/${credentials.token}`, selected: true, oneTimeUse: false,
     address: { __typename: "CartDeliveryAddress", ...cartDeliveryAddress(address) },
@@ -417,6 +431,8 @@ export const cartResolvers = {
       mutate({ kind: "note", note }, ctx, cartId),
     cartAttributesUpdate: (_parent, { cartId, attributes }: Args<"attributes">, ctx) =>
       mutate({ kind: "attributes", attributes }, ctx, cartId),
+    cartSelectedDeliveryOptionsUpdate: (_parent, { cartId, selectedDeliveryOptions }: Args<"deliveryOptions">, ctx) =>
+      mutate({ kind: "deliveryOptions", selectedDeliveryOptions }, ctx, cartId),
   },
   Cart: {
     lines: cartLines, deliveryGroups, attribute, metafield: cartMetafield,

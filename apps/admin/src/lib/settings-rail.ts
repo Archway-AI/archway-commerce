@@ -1,4 +1,5 @@
-export type SettingsScope = "organization" | "store" | "platform";
+/** Settings pages belong either to the store or to Archway Commerce. */
+export type SettingsScope = "store" | "platform";
 
 export type SettingsMenuItem = {
   id: string;
@@ -8,7 +9,7 @@ export type SettingsMenuItem = {
 };
 
 const KEYWORDS: Record<string, string> = {
-  general: "brand store details units currency timezone",
+  general: "brand store details units currency timezone organization",
   shipping: "delivery pickup local delivery packing slips rates zones",
   taxes: "duties registrations",
   locations: "warehouse fulfillment inventory",

@@ -8,10 +8,16 @@ import { beginCheckout, deliver, FakeStripe, fakeDeps, seedShop, sessionObject, 
 type Plan = {
   "Node Type": string;
   "Relation Name"?: string;
+  "CTE Name"?: string;
+  "Subplan Name"?: string;
   "Index Cond"?: string;
   "Actual Loops"?: number;
   Plans?: Plan[];
 };
+
+function allPlans(plan: Plan): Plan[] {
+  return [plan, ...(plan.Plans ?? []).flatMap(allPlans)];
+}
 
 function inventoryScans(plan: Plan): Plan[] {
   const children = (plan.Plans ?? []).flatMap(inventoryScans);
@@ -48,7 +54,7 @@ test("small carts lock and update stock by index under both owner and forced RLS
   t.mock.method(pg.Client.prototype, "query", function (this: pg.Client, ...args: unknown[]) {
     const run = () => Reflect.apply(send, this, args);
     const query = args[0] as pg.QueryConfig;
-    const match = query.text?.match(/^\s*with (locked|ordered) as materialized/i);
+    const match = query.text?.match(/^\s*with\b[\s\S]*?\bstock_locks as materialized \([\s\S]*?\),\s*(locked|ordered) as materialized/i);
     if (!match || !query.text.includes("cm__inventory_levels")) return run();
     const values = query.values ?? args[1] as unknown[];
     const label = `${scenario} ${match[1]}`;
@@ -87,6 +93,20 @@ test("small carts lock and update stock by index under both owner and forced RLS
     }
   }
   for (const { label, plan } of plans) {
+    const stockLockCte = (plan.Plans ?? []).find(p => p["Subplan Name"] === "CTE stock_locks");
+    assert.ok(stockLockCte, `${label}: advisory lock must live in top-level CTE stock_locks`);
+    const lockRows = allPlans(plan).find(p => p["Node Type"] === "LockRows");
+    assert.ok(lockRows, `${label}: missing LockRows`);
+    const lockRowsInitPlans = (lockRows.Plans ?? []).filter(p => (p["Subplan Name"] ?? "").startsWith("InitPlan "));
+    assert.ok(
+      lockRowsInitPlans.some(initPlan => allPlans(initPlan).some(p => p["Node Type"] === "CTE Scan" && p["CTE Name"] === "stock_locks")),
+      `${label}: LockRows InitPlan must read materialized stock_locks CTE`,
+    );
+    assert.equal(
+      lockRowsInitPlans.some(initPlan => allPlans(initPlan).some(p => p["Node Type"] === "Function Scan")),
+      false,
+      `${label}: LockRows InitPlan must not directly re-invoke advisory lock Function Scan`,
+    );
     const scans = inventoryScans(plan);
     assert.equal(scans.length, 2, label);
     for (const scan of scans) {

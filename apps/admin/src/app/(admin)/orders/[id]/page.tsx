@@ -7,7 +7,7 @@ import { RecordVersionProvider } from "../../../../components/record-version.tsx
 import { BUTTON_QUIET, Page } from "../../../../components/page.tsx";
 import { FulfillmentBadge, PaymentBadge, PlainBadge } from "../../../../components/badges.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
-import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, OrderListResponse, SubscriptionContractView } from "../../../../lib/engine-types.ts";
+import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, OrderListResponse, PaymentSchedulesResponse, SubscriptionContractView } from "../../../../lib/engine-types.ts";
 import { awaitsEvidence, canViewFinance, disputeHref, disputeStatus, disputeTypeLabel, evidenceDueText, formatMoneyV2 } from "../../../../lib/finance.ts";
 import { financeRead } from "../../../../lib/finance-reads.ts";
 import { extractConversionSummary } from "../../../../lib/conversion-summary.ts";
@@ -20,13 +20,16 @@ import { fulfillmentEntries, isShipped, type TimelineEntry } from "../../../../l
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { labelFulfillments } from "../../../../lib/shipping-labels.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
+import type { FulfillmentOrderView, FulfillmentView, LocationOption } from "../../../../lib/fulfillment-types.ts";
 import { FulfillmentSection } from "./fulfillment-section.tsx";
+import { ShippingBreakdown, hasShipmentBreakdown } from "./shipping-lines.tsx";
 import { ShippingLabelsSection } from "./shipping-labels-section.tsx";
 import { fulfillmentCards, fulfillmentTimeline, locationNames, remainingLines, shippingLocations, type LocationLike } from "../../../../lib/order-fulfillments.ts";
 import { EditBalance } from "./edit-balance.tsx";
 import { RiskCard } from "./risk-card.tsx";
 import { Properties, splitProperties } from "./properties.tsx";
 import { AuthorizationPanel } from "./authorization-panel.tsx";
+import { PaymentSchedules } from "./payment-schedules.tsx";
 import { ArchiveOrderPanel, CancelPanel, CommentBox, FulfillActions, FulfillPanel, HoldPanel, OrderNotesCard, OrderShippingAddress, OrderTagsCard } from "./order-panels.tsx";
 
 export const metadata: Metadata = { title: "Order detail" };
@@ -44,7 +47,7 @@ export default async function OrderDetailPage({
     engineOrgFetch<OrderDetailResponse>(session, `/orders/${encodeURIComponent(id)}`),
     engineOrgFetch<OrderListResponse>(session, "/orders?limit=50"),
     engineOrgFetch<{ comments: { id: string; author: { name: string }; message: string; createdAt: string }[] }>(session, `/orders/${encodeURIComponent(id)}/comments?first=100`),
-    engineOrgFetch<{ locations: LocationLike[] }>(session, "/locations"),
+    engineOrgFetch<{ locations: (LocationLike & { fulfillsOnlineOrders?: boolean })[] }>(session, "/locations"),
     getShopTimezone(session),
     // Show order chargebacks only to staff with finance access.
     canViewFinance(session.principal) ? financeRead<FinanceDisputeListResponse>(session, "disputes", { limit: "100" }) : Promise.resolve(null),
@@ -65,11 +68,18 @@ export default async function OrderDetailPage({
     );
   }
 
-  const { order, lines, discounts, paymentTransactions, refunds, customer, edits = [], fence = { unitRefunds: null, edits: null }, risk = null, returns: orderReturns = [], fulfillments = [], fulfillmentOrders = [] } = orderRes.data;
-  const [contractsRes, metafieldsRes] = await Promise.all([
+  const { order, lines, shippingLines = [], discounts, paymentTransactions, refunds, customer, edits = [], fence = { unitRefunds: null, edits: null }, risk = null, returns: orderReturns = [], fulfillments = [], fulfillmentOrders = [] } = orderRes.data;
+  const [contractsRes, metafieldsRes, schedulesRes] = await Promise.all([
     engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, `/subscription-contracts?originOrderId=${encodeURIComponent(order.id)}&limit=50`),
     engineOrgFetch<{ metafields: OrderMetafieldView[] }>(session, `/metafields?ownerType=ORDER&ownerId=${encodeURIComponent(order.id)}`),
+    // Only an order placed with a deposit has instalments: one part-paid, or one still waiting for its first charge.
+    order.financialStatus === "partially_paid" || order.financialStatus === "pending"
+      ? engineOrgFetch<PaymentSchedulesResponse>(session, `/orders/${encodeURIComponent(order.id)}/payment-schedules`)
+      : Promise.resolve(null),
   ]);
+  const paymentSchedules = schedulesRes?.ok ? schedulesRes.data : null;
+  // A part-paid order always says what is left; one still pending only when the engine holds instalments for it.
+  const showSchedules = paymentSchedules !== null && (order.financialStatus === "partially_paid" || paymentSchedules.schedules.length > 0);
   // The order-scoped endpoint omits personal data for restricted readers.
   const metafields = metafieldsRes.ok ? metafieldsRes.data.metafields : [];
   const hasOpenEditDraft =
@@ -102,10 +112,11 @@ export default async function OrderDetailPage({
     },
   ];
   for (const tx of paymentTransactions) {
+    const providerLabel = tx.provider === "store_credit" ? " · Store credit" : tx.provider === "gift_card" ? " · Gift card" : "";
     timeline.push({
       at: tx.created,
       label: `Payment ${tx.kind} ${tx.status}`,
-      detail: formatMoney(tx.amountMinor, tx.currency),
+      detail: `${formatMoney(tx.amountMinor, tx.currency)}${providerLabel}`,
     });
   }
   if (order.hold?.resolvedAt) {
@@ -128,7 +139,13 @@ export default async function OrderDetailPage({
     timeline.push({ at: c.createdAt, label: `Comment by ${c.author.name}`, detail: c.message, comment: true });
   }
   for (const e of edits) {
-    const summary = e.changes.map((c) => (c.op === "add" ? `Added ${c.title} × ${c.toQuantity}` : c.toQuantity === 0 ? `Removed ${c.title}` : `${c.title}: ${c.fromQuantity} → ${c.toQuantity}`)).join(", ");
+    const lineSummary = e.changes.map((c) => (c.op === "add" ? `Added ${c.title} × ${c.toQuantity}` : c.toQuantity === 0 ? `Removed ${c.title}` : `${c.title}: ${c.fromQuantity} → ${c.toQuantity}`));
+    const shippingSummary = (e.shippingChanges ?? []).map((s) => (
+      s.op === "add_shipping" ? `Added shipping ${s.title} (${formatMoney(s.toPriceMinor ?? "0", order.currency)})`
+        : s.op === "remove_shipping" ? `Removed shipping ${s.title}`
+          : `Updated shipping ${s.title} (${formatMoney(s.toPriceMinor ?? "0", order.currency)})`
+    ));
+    const summary = [...lineSummary, ...shippingSummary].join(", ");
     const balance = e.balanceMinor === null ? "" : Number(e.balanceMinor) > 0 ? ` · ${formatMoney(e.balanceMinor, order.currency)} to collect` : Number(e.balanceMinor) < 0 ? ` · ${formatMoney(String(-Number(e.balanceMinor)), order.currency)} to refund` : "";
     timeline.push({ at: e.created, label: `Order edited by ${e.by}`, detail: `${summary}${balance}${e.note ? ` — ${e.note}` : ""}` });
     if (e.paidAt) timeline.push({ at: e.paidAt, label: "Payment collected for the edit", detail: `${formatMoney(e.paidMinor, order.currency)}${e.paidBy && e.paidBy !== "stripe" ? ` · marked as paid by ${e.paidBy}` : " · paid with the payment link"}` });
@@ -227,7 +244,6 @@ export default async function OrderDetailPage({
     <Page
       title={`#${order.number}`}
       breadcrumb={[{ label: "Orders", href: "/orders" }]}
-      titleInContent
       badges={
         <span className="flex flex-wrap items-center gap-1.5">
           <PaymentBadge status={order.financialStatus} />
@@ -272,7 +288,7 @@ export default async function OrderDetailPage({
                 <div key={d.id} role="status" data-testid="order-dispute" className={`banner ${awaitsEvidence(d.status) ? "banner-warn" : "banner-info"}`}>
                   <p className="font-medium text-fg">{disputeTypeLabel(d.type)} of {formatMoneyV2(d.amount)}: {disputeStatus(d.status).label}</p>
                   <p className="mt-0.5 text-xs text-muted">
-                    {due ? `${due}. ` : ""}<Link href={disputeHref(d.id)} className="font-medium underline">View {disputeTypeLabel(d.type).toLowerCase()}</Link>
+                    {due ? `${due}. ` : ""}<Link href={disputeHref(d.id)} prefetch={false} className="font-medium underline">View {disputeTypeLabel(d.type).toLowerCase()}</Link>
                   </p>
                 </div>
               );
@@ -281,7 +297,7 @@ export default async function OrderDetailPage({
             {hasOpenEditDraft && !imported && order.status !== "cancelled" && (
               <div role="status" data-testid="open-edit-draft-banner" className="banner banner-warn flex flex-wrap items-center justify-between gap-2">
                 <p className="font-medium text-fg">An unfinished edit draft is open for this order.</p>
-                <Link href={`/orders/${order.id}/edit`} className="text-xs font-medium text-fg underline underline-offset-4">
+                <Link href={`/orders/${order.id}/edit`} prefetch={false} className="text-xs font-medium text-fg underline underline-offset-4">
                   Resume edit
                 </Link>
               </div>
@@ -307,7 +323,7 @@ export default async function OrderDetailPage({
                       <ProductThumb url={line.imageUrl ? mediaPreviewUrl(line.imageUrl) : null} alt={line.productTitle} size={36} showPlaceholderIcon={false} />
                       <div className="min-w-0 flex-1 wrap-anywhere">
                         {line.productId ? (
-                          <Link href={`/products/${line.productId}?title=${encodeURIComponent(line.productTitle)}`} className="font-medium text-fg hover:underline">{line.productTitle}</Link>
+                          <Link href={`/products/${line.productId}?title=${encodeURIComponent(line.productTitle)}`} prefetch={false} className="font-medium text-fg hover:underline">{line.productTitle}</Link>
                         ) : (
                           <span className="font-medium text-fg">{line.productTitle}</span>
                         )}
@@ -364,7 +380,16 @@ export default async function OrderDetailPage({
               </section>
             ))}
             {unfulfilled && !cancelled && !imported && <FulfillPanel orderId={order.id} orderNumber={order.number} lines={toShip} email={order.email || null} />}
-            {!imported && <FulfillmentSection session={session} orderId={order.id} orderNumber={order.number} />}
+            {!imported && (
+              <FulfillmentSection
+                session={session}
+                orderId={order.id}
+                orderNumber={order.number}
+                initialFulfillmentOrders={orderRes.data.fulfillmentOrders as FulfillmentOrderView[] | undefined}
+                initialFulfillments={orderRes.data.fulfillments as unknown as FulfillmentView[] | undefined}
+                initialLocations={locationsRes.ok ? (allLocations as LocationOption[]) : undefined}
+              />
+            )}
             {!imported && (
               <ShippingLabelsSection session={session} orderId={order.id} currency={order.currency} timeZone={timeZone}
                 fulfillments={labelFulfillments(shipments)} canBuy={!cancelled} />
@@ -374,7 +399,7 @@ export default async function OrderDetailPage({
               <section aria-label="Returns and exchanges" className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="text-[13px] font-semibold text-fg">Returns &amp; exchanges</h2>
-                  {!imported && returnable && fence.unitRefunds === null && <Link href={`/orders/${order.id}/return`} className="text-xs font-medium text-fg hover:underline">Return items</Link>}
+                  {!imported && returnable && fence.unitRefunds === null && <Link href={`/orders/${order.id}/return`} prefetch={false} className="text-xs font-medium text-fg hover:underline">Return items</Link>}
                 </div>
                 <ul className="mt-2 divide-y divide-line text-[13px]">
                   {orderReturns.map((ret) => {
@@ -382,7 +407,7 @@ export default async function OrderDetailPage({
                     return (
                       <li key={ret.id} className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0 last:pb-0">
                         <div className="min-w-0">
-                          <Link href={`/returns/${ret.id}`} className="font-medium text-fg hover:underline">{ret.name}</Link>
+                          <Link href={`/returns/${ret.id}`} prefetch={false} className="font-medium text-fg hover:underline">{ret.name}</Link>
                           <p className="text-xs text-muted">
                             {ret.totalQuantity} {ret.totalQuantity === 1 ? "item" : "items"}
                             {ret.isExchange ? `, exchange for ${exchangeSummary(ret)}` : ""}
@@ -408,7 +433,8 @@ export default async function OrderDetailPage({
                   {hasDiscount && (
                     <div className={row}><dt>Discounts</dt><dd className="mr-auto pl-8 text-muted">{discounts.map((d) => d.code ?? "Automatic discount").join(", ")}</dd><dd>-{money(order.totals.discountMinor)}</dd></div>
                   )}
-                  <div className={row}><dt>Shipping</dt><dd className="mr-auto pl-8 text-muted">{shippingMethod ?? ""}</dd><dd>{money(order.totals.shippingMinor)}</dd></div>
+                  <div className={row}><dt>Shipping</dt><dd className="mr-auto pl-8 text-muted">{hasShipmentBreakdown(shippingLines) ? "" : (shippingMethod ?? "")}</dd><dd>{money(order.currentShippingMinor ?? order.totals.shippingMinor)}</dd></div>
+                  {hasShipmentBreakdown(shippingLines) && <ShippingBreakdown lines={shippingLines} currency={order.currency} />}
                   <div className={row}><dt>Taxes</dt><dd>{money(order.totals.taxMinor)}</dd></div>
                   {order.totals.tipMinor && BigInt(order.totals.tipMinor) > 0n && (
                     <div className={row}><dt>Tip</dt><dd>{money(order.totals.tipMinor)}</dd></div>
@@ -416,6 +442,9 @@ export default async function OrderDetailPage({
                   <div className={`${row} font-semibold`}><dt>Total</dt><dd>{money(order.totals.totalMinor)}</dd></div>
                 </dl>
                 <dl className="space-y-1.5 border-t border-line px-3 py-2.5">
+                  {order.storeCreditMinor && BigInt(order.storeCreditMinor) > 0n && (
+                    <div className={row}><dt>Store credit</dt><dd>{money(order.storeCreditMinor)}</dd></div>
+                  )}
                   <div className={row}><dt>Paid</dt><dd>{money(order.totals.capturedMinor)}</dd></div>
                   {Number(order.totals.refundedMinor) > 0 && (
                     <>
@@ -434,6 +463,16 @@ export default async function OrderDetailPage({
                   onFulfill={order.captureMethod === "manual_on_fulfill"} held={Boolean(order.hold && !order.hold.resolution)} />
               )}
             </section>
+            {showSchedules && paymentSchedules && (
+              <PaymentSchedules
+                orderId={order.id}
+                currency={paymentSchedules.currency || order.currency}
+                remainingBalanceMinor={paymentSchedules.remainingBalanceMinor}
+                schedules={paymentSchedules.schedules}
+                timeZone={timeZone}
+                readOnly={imported || cancelled}
+              />
+            )}
             {!imported && (
               <>
                 {order.financialStatus !== "authorized" && <EditBalance orderId={order.id} currency={order.currency} owedMinor={owedMinor} refundableMinor={refundableByEditMinor} edit={edits.at(-1) ?? null} manualPending={manualPending} />}
@@ -515,7 +554,7 @@ export default async function OrderDetailPage({
               {customer ? (
                 <div className="space-y-2 text-[13px]">
                   <div>
-                    <Link href={`/customers/${customer.id}?email=${encodeURIComponent(customer.email)}`} className="font-medium text-fg hover:underline">{customerName}</Link>
+                    <Link href={`/customers/${customer.id}?email=${encodeURIComponent(customer.email)}`} prefetch={false} className="font-medium text-fg hover:underline">{customerName}</Link>
                     {orderCount > 0 && <p className="text-xs text-muted">{orderCount} {orderCount === 1 ? "order" : "orders"}</p>}
                   </div>
                   <div>
@@ -568,7 +607,7 @@ export default async function OrderDetailPage({
                 <h2 className={sideTitle}>Subscription</h2>
                 <ul className="space-y-1 text-xs">
                   {subLink.contractIds.map((cid) => (
-                    <li key={cid}><Link href={`/subscriptions/${cid}`} className="text-fg underline underline-offset-4">View subscription</Link></li>
+                    <li key={cid}><Link href={`/subscriptions/${cid}`} prefetch={false} className="text-fg underline underline-offset-4">View subscription</Link></li>
                   ))}
                 </ul>
               </div>

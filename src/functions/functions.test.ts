@@ -492,17 +492,20 @@ describe("Shopify-compatible Wasm discount functions end-to-end", () => {
   });
 
   describe("install input contract", () => {
-    test("Shopify's DiscountAutomaticAppInput scheduling and metafield fields are refused by name with NOT_SUPPORTED; the module field is wasmBase64", async () => {
-      for (const field of ["startsAt", "endsAt", "metafields"]) {
-        const res = await adminCall("POST", "/functions", ownerKey, {
-          handle: `fn-${randomUUIDv7().slice(-8)}`, title: "T", inputQuery: MINIMAL_QUERY, wasmBase64: SAMPLE_BASE64,
-          [field]: field === "metafields" ? [] : "2026-12-01T00:00:00Z",
-        });
-        assert.equal(res.status, 400, JSON.stringify(res.json));
-        const errors = (res.json.userErrors ?? res.json.errors) as { field: string[]; code: string; message: string }[];
-        assert.deepEqual(errors.map((e) => [e.field, e.code]), [[[field], "NOT_SUPPORTED"]], JSON.stringify(res.json));
-        assert.match(errors[0].message, /not supported/i);
-      }
+    test("Shopify's DiscountAutomaticAppInput metafields field is refused by name with NOT_SUPPORTED, startsAt and endsAt are stored (db/0886); the module field is wasmBase64", async () => {
+      const res = await adminCall("POST", "/functions", ownerKey, {
+        handle: `fn-${randomUUIDv7().slice(-8)}`, title: "T", inputQuery: MINIMAL_QUERY, wasmBase64: SAMPLE_BASE64, metafields: [],
+      });
+      assert.equal(res.status, 400, JSON.stringify(res.json));
+      const errors = (res.json.userErrors ?? res.json.errors) as { field: string[]; code: string; message: string }[];
+      assert.deepEqual(errors.map((e) => [e.field, e.code]), [[["metafields"], "NOT_SUPPORTED"]], JSON.stringify(res.json));
+      assert.match(errors[0].message, /not supported/i);
+      const scheduled = await adminCall("POST", "/functions", ownerKey, {
+        handle: `fn-${randomUUIDv7().slice(-8)}`, title: "T", inputQuery: MINIMAL_QUERY, wasmBase64: SAMPLE_BASE64,
+        startsAt: "2026-12-01T00:00:00Z", endsAt: "2026-12-31T00:00:00Z",
+      });
+      assert.equal(scheduled.status, 201, JSON.stringify(scheduled.json));
+      assert.deepEqual([scheduled.json.startsAt, scheduled.json.endsAt], ["2026-12-01T00:00:00.000Z", "2026-12-31T00:00:00.000Z"]);
       const old = await adminCall("POST", "/functions", ownerKey, {
         handle: `fn-${randomUUIDv7().slice(-8)}`, title: "T", inputQuery: MINIMAL_QUERY, moduleBase64: SAMPLE_BASE64,
       });

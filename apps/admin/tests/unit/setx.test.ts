@@ -28,6 +28,19 @@ describe("the proxy opens the settings registry to people only", () => {
     expect(proxyPathProblem(["settings-pages"], "GET", "agent")?.status).toBe(403);
     expect(proxyPathProblem(["settings-pages", "email", "test-send"], "POST", "agent")?.status).toBe(403);
   });
+  it("allows only backup and UCP platform writes through the browser proxy, never their server-only GET reads", () => {
+    const uuid = "01950000-0000-7000-8000-000000000001";
+    for (const role of ["owner", "staff"]) {
+      expect(proxyPathProblem(["backups"], "GET", role)?.status).toBe(403);
+      expect(proxyPathProblem(["ucp", "platforms"], "GET", role)?.status).toBe(403);
+      expect(proxyPathProblem(["backups"], "POST", role)).toBeNull();
+      expect(proxyPathProblem(["backups", "schedule"], "PUT", role)).toBeNull();
+      expect(proxyPathProblem(["ucp", "platforms"], "POST", role)).toBeNull();
+      expect(proxyPathProblem(["ucp", "platforms", uuid, "revoke"], "POST", role)).toBeNull();
+    }
+    expect(proxyPathProblem(["backups"], "POST", "agent")?.status).toBe(403);
+    expect(proxyPathProblem(["ucp", "platforms"], "POST", "agent")?.status).toBe(403);
+  });
 });
 
 describe("the platform page form", () => {

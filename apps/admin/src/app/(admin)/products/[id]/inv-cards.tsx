@@ -21,6 +21,7 @@ import {
 import { DuplicateAction } from "./duplicate-action.tsx";
 import { InventorySettingsCard } from "./inventory-settings-card.tsx";
 import { MetafieldsCard } from "./metafields-card.tsx";
+import { taxCodePayload, taxCodeProblem } from "../../../../lib/inv/tax-code.ts";
 import { TaxShippingCard } from "./tax-shipping-card.tsx";
 
 type Props = {
@@ -33,6 +34,7 @@ type Props = {
 
 type Drafts = {
   giftCard: boolean;
+  taxCode: string;
   variants: Record<string, VariantDraft>;
   product: MetafieldDraft[];
   variantMf: Record<string, MetafieldDraft[]>;
@@ -41,6 +43,7 @@ type Drafts = {
 function draftsFrom(p: Props): Drafts {
   return {
     giftCard: p.product.isGiftCard,
+    taxCode: p.product.taxCode ?? "",
     variants: Object.fromEntries(p.product.variants.map((v) => [v.id, variantDraft(v)])),
     product: metafieldDrafts(p.productMetafields, p.productDefs),
     variantMf: Object.fromEntries(p.product.variants.map((v) => [v.id, metafieldDrafts(p.variantMetafields[v.id] ?? [], p.variantDefs)])),
@@ -67,6 +70,7 @@ export function InvCards(props: Props) {
   const variantChanges = product.variants.map((v) => ({ v, changes: metafieldChanges(variantMetafields[v.id] ?? [], drafts.variantMf[v.id] ?? []) }));
   const dirty =
     drafts.giftCard !== product.isGiftCard ||
+    taxCodePayload(drafts.taxCode) !== product.taxCode ||
     variantPatches.some((x) => Object.keys(x.patch).length > 0) ||
     hasMetafieldChanges(productChanges) ||
     variantChanges.some((x) => hasMetafieldChanges(x.changes));
@@ -91,6 +95,11 @@ export function InvCards(props: Props) {
       setNotice({ kind: "error", message: metafieldNameProblem(named) ?? "Check the metafield names." });
       return;
     }
+    const badTaxCode = taxCodeProblem(drafts.taxCode);
+    if (badTaxCode) {
+      setNotice({ kind: "error", message: `Tax code: ${badTaxCode}` });
+      return;
+    }
     setBusy(true);
     setNotice(null);
     const savedProduct = { ...product, variants: [...product.variants] };
@@ -107,10 +116,13 @@ export function InvCards(props: Props) {
       return res.data;
     }
     try {
-      if (drafts.giftCard !== product.isGiftCard) {
+      const nextTaxCode = taxCodePayload(drafts.taxCode);
+      const giftCardChanged = drafts.giftCard !== product.isGiftCard;
+      const taxCodeChanged = nextTaxCode !== product.taxCode;
+      if (giftCardChanged || taxCodeChanged) {
         const result = await invWrite<{ version: number }>(`/products/${product.id}`, {
           method: "PATCH",
-          body: { expectedVersion: version, isGiftCard: drafts.giftCard },
+          body: { expectedVersion: version, ...(giftCardChanged ? { isGiftCard: drafts.giftCard } : {}), ...(taxCodeChanged ? { taxCode: nextTaxCode } : {}) },
         });
         if (result.kind === "conflict") {
           setNotice({ ...result, onReload: () => window.location.reload() });
@@ -118,6 +130,7 @@ export function InvCards(props: Props) {
         }
         if (result.kind === "ok") {
           savedProduct.isGiftCard = drafts.giftCard;
+          savedProduct.taxCode = nextTaxCode;
           savedProduct.version = result.data.version;
           setVersion(result.data.version);
           wrote = true;
@@ -163,7 +176,7 @@ export function InvCards(props: Props) {
       </div>
       <NoticeBanner notice={notice} />
       <InventorySettingsCard variants={product.variants} drafts={drafts.variants} onChange={changeVariant} />
-      <TaxShippingCard variants={product.variants} drafts={drafts.variants} isGiftCard={drafts.giftCard} onGiftCard={(on) => patch("giftCard", on)} onChange={changeVariant} />
+      <TaxShippingCard variants={product.variants} drafts={drafts.variants} isGiftCard={drafts.giftCard} onGiftCard={(on) => patch("giftCard", on)} taxCode={drafts.taxCode} onTaxCode={(v) => patch("taxCode", v)} onChange={changeVariant} />
       <MetafieldsCard title="Product metafields" empty="This product has no metafields yet." drafts={drafts.product} onChange={(next) => patch("product", next)} />
       {product.variants.length > 0 && (
         <MetafieldsCard

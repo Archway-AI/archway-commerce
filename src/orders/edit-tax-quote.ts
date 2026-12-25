@@ -8,11 +8,13 @@ import { quoteOrderTax } from "../tax/order-tax.ts";
 import { TaxError, shopTaxMode } from "../tax/quote.ts";
 import type { OrderRow } from "./common.ts";
 import { allocateIncludedTax, splitTaxInclusiveLine, storedLineGrossMinor } from "../money/tax-inclusive.ts";
-import { minorAsNumber, money, multiplyMinor, shareMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import { minorAsNumber, money, multiplyMinor, negateMinor, shareMinor, subtractMinor, sumMinor } from "../money/money.ts";
 
 export type EditTaxLine = {
   id: string; quantity: number; fromQuantity: number; totalMinor: bigint; fromTotalMinor: bigint;
   fromTaxMinor: bigint; taxReference: string | null; sourceEditId: string | null; taxRecoveryState?: string | null;
+  /** The line's product, whose tax code (db/0883) the quote carries. Null for a custom line. */
+  productId?: string | null;
 };
 
 const roundedShare = (total: bigint, part: bigint, whole: bigint) => whole > 0n ? shareMinor(sumMinor([multiplyMinor(multiplyMinor(total, part), 2n), whole]), 1n, multiplyMinor(whole, 2n)) : 0n;
@@ -40,28 +42,37 @@ export function hasManualDraftTax(order: OrderRow) {
   return !!order.draftOrderId && !order.taxCalculationId && order.taxMinor > 0n;
 }
 
-export async function quoteEditChanges(db: Queryable, stripe: StripePort | undefined, order: OrderRow, lines: EditTaxLine[], scope: string) {
+export async function quoteEditChanges(db: Queryable, stripe: StripePort | undefined, order: OrderRow, lines: EditTaxLine[], scope: string, shippingDeltaMinor = 0n) {
   if (lines.some(l => (l.taxRecoveryState === "pending" || l.taxRecoveryState === "review") && l.totalMinor !== l.fromTotalMinor)) {
     throw new TaxError("NOT_RECALCULABLE", "The original line tax needs reconciliation before changing this line.");
   }
   const increases = lines.filter((line) => line.totalMinor > line.fromTotalMinor).map((line) => {
     const net = subtractMinor(line.totalMinor, line.fromTotalMinor);
     const included = order.taxesIncluded ? roundedShare(line.fromTaxMinor, net, line.fromTotalMinor) : 0n;
-    return { reference: line.id, amountMinor: sumMinor([net, included]), quantity: Math.max(1, line.quantity - line.fromQuantity) };
+    return { reference: line.id, amountMinor: sumMinor([net, included]), quantity: Math.max(1, line.quantity - line.fromQuantity), productId: line.productId };
   });
+  const shippingIncrease = shippingDeltaMinor > 0n ? shippingDeltaMinor : 0n;
   const manual = hasManualDraftTax(order) && await shopTaxMode(db, order.orgId) === "none";
-  const additional = manual ? { taxMinor: 0n, calculationId: null, lineTaxes: undefined } : await quoteOrderTax(db, stripe, order, increases, scope + "-collection", 0n);
+  const additional = manual ? { taxMinor: 0n, calculationId: null, lineTaxes: undefined } : await quoteOrderTax(db, stripe, order, increases, scope + "-collection", shippingIncrease);
   let taxes = additional.lineTaxes;
-  if (order.taxesIncluded && increases.length) {
-    const amounts = increases.map(line => line.amountMinor);
+  let shippingTaxAdded = 0n;
+  if (order.taxesIncluded && (increases.length || shippingIncrease > 0n)) {
+    const amounts = [...increases.map(line => line.amountMinor), ...(shippingIncrease > 0n ? [shippingIncrease] : [])];
     if (additional.taxMinor > sumMinor(amounts) || increases.some(({ reference, amountMinor }) => {
       const tax = taxes?.[reference] ?? 0n;
       return tax < 0n || tax > amountMinor;
     })) throw new TaxError("NOT_RECALCULABLE", "The quoted tax does not fit inside the edited prices.");
-    if (!taxes || sumMinor(increases.map(l => taxes?.[l.reference] ?? 0n)) !== additional.taxMinor) {
+    const linesTaxSum = sumMinor(increases.map(l => taxes?.[l.reference] ?? 0n));
+    if (!taxes || (shippingIncrease === 0n && linesTaxSum !== additional.taxMinor) || linesTaxSum > additional.taxMinor) {
       const allocated = allocateIncludedTax(money(additional.taxMinor, order.currency), amounts);
       taxes = Object.fromEntries(increases.map((line, i) => [line.reference, allocated[i]]));
+      if (shippingIncrease > 0n) shippingTaxAdded = allocated[increases.length] ?? 0n;
+    } else if (shippingIncrease > 0n) {
+      shippingTaxAdded = subtractMinor(additional.taxMinor, linesTaxSum);
     }
+  } else if (shippingIncrease > 0n) {
+    const linesTaxSum = sumMinor(increases.map(l => taxes?.[l.reference] ?? 0n));
+    shippingTaxAdded = additional.taxMinor >= linesTaxSum ? subtractMinor(additional.taxMinor, linesTaxSum) : 0n;
   }
   const lineTaxes: Record<string, string> = {};
   const credits: Record<string, EditTaxCredit> = {};
@@ -78,6 +89,14 @@ export async function quoteEditChanges(db: Queryable, stripe: StripePort | undef
       lineTaxes[line.id] = sumMinor([line.fromTaxMinor, taxes?.[line.id] ?? 0n]).toString();
     }
   }
+  let shippingTaxCredit = 0n;
+  if (shippingDeltaMinor < 0n && order.shippingTaxMinor !== null && order.shippingTaxMinor > 0n && order.shippingMinor > 0n) {
+    const reduction = negateMinor(shippingDeltaMinor);
+    const capped = reduction < order.shippingMinor ? reduction : order.shippingMinor;
+    shippingTaxCredit = roundedShare(order.shippingTaxMinor, capped, order.shippingMinor);
+    if (shippingTaxCredit > order.shippingTaxMinor) shippingTaxCredit = order.shippingTaxMinor;
+    creditTax = sumMinor([creditTax, shippingTaxCredit]);
+  }
   if (Object.keys(credits).length) {
     const history = await db.select({ changes: orderEdits.changes }).from(orderEdits).where(and(
       eq(orderEdits.orgId, order.orgId), eq(orderEdits.orderId, order.id), isNotNull(orderEdits.taxCalculationId)));
@@ -88,5 +107,6 @@ export async function quoteEditChanges(db: Queryable, stripe: StripePort | undef
     }
   }
   const taxDifferenceMinor = subtractMinor(additional.taxMinor, creditTax);
-  return { taxDifferenceMinor, lineTaxes, credits, calculationId: additional.calculationId, collectionCalculationId: additional.calculationId };
+  const shippingTaxMinor = subtractMinor(shippingTaxAdded, shippingTaxCredit).toString();
+  return { taxDifferenceMinor, lineTaxes, credits, shippingTaxMinor, calculationId: additional.calculationId, collectionCalculationId: additional.calculationId };
 }

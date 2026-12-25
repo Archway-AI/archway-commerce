@@ -3,9 +3,8 @@
 // Edit quantities and discounts or add products and custom items. The summary shows the amount to collect or refund.
 // Each edit fetches updated totals from the pricing engine before staff commit the changes.
 import { useCallback, useEffect, useRef, useState } from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, Percent, Trash2 } from "lucide-react";
+import { Pencil, Percent, Trash2, Truck } from "lucide-react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../../components/governed-notice.tsx";
 import { useGovernedAction } from "../../../../../components/use-governed-action.ts";
 import { Card } from "../../../../../components/ui.tsx";
@@ -14,6 +13,7 @@ import type { CalculatedOrder } from "../../../../../lib/engine-types.ts";
 import { formatMoney } from "../../../../../lib/format.ts";
 import { discardConfirmCopy, discardOrderEdit, draftStatusCopy, openOrResumeOrderEdit, type OrderEditDraftState } from "../../../../../lib/order-edit-session.ts";
 import { NativeSelect } from "../../../../../components/ui/native-select.tsx";
+import { FramePage } from "../../../../../components/frame-page.tsx";
 
 type Calculated = { calculatedOrder: CalculatedOrder; addedLineId?: string };
 type Variant = { id: string; title: string; sku: string | null; priceMinor: string; currency: string };
@@ -33,6 +33,8 @@ export function EditOrder({ orderId, orderNumber, currency, email, cancelled }: 
   const [products, setProducts] = useState<Product[]>([]);
   const [custom, setCustom] = useState({ open: false, title: "", price: "", quantity: "1" });
   const [discountFor, setDiscountFor] = useState<{ lineId: string; kind: "percent" | "fixed"; value: string; description: string } | null>(null);
+  const [newShipping, setNewShipping] = useState({ open: false, title: "", price: "" });
+  const [editShipping, setEditShipping] = useState<{ id: string; title: string; price: string } | null>(null);
   const [notify, setNotify] = useState(false);
   const [note, setNote] = useState("");
   const [collect, setCollect] = useState<"payment_link" | "later">("payment_link");
@@ -127,16 +129,15 @@ export function EditOrder({ orderId, orderNumber, currency, email, cancelled }: 
   const balance = calc?.balance;
   const taxPending = calc?.tax?.status === "pending";
   const taxChanged = calc !== null && calc.totals.taxDifferenceMinor !== undefined && calc.totals.taxDifferenceMinor !== "0";
-  const changed = calc ? calc.lines.some((l) => l.quantity !== l.fromQuantity || l.kind !== "existing" || l.discount) && calc.totals.differenceMinor !== undefined : false;
+  const shippingChanged = calc !== null && calc.totals.shippingDifferenceMinor !== undefined && calc.totals.shippingDifferenceMinor !== "0";
+  const shippingStaged = calc ? (calc.shippingLines ?? []).some((s) => s.stagedStatus !== "existing") : false;
+  const changed = calc ? (calc.lines.some((l) => l.quantity !== l.fromQuantity || l.kind !== "existing" || l.discount) || shippingStaged) && calc.totals.differenceMinor !== undefined : false;
 
   const draftCopy = draftStatusCopy(draftStatus);
 
   return (
     <div>
-      <div className="mb-4 flex items-center gap-2">
-        <Link href={`/orders/${orderId}`} aria-label={`Back to order #${orderNumber}`} className="rounded-[var(--radius-sm)] p-1 hover:bg-hover"><ArrowLeft className="size-4" /></Link>
-        <h1 className="text-lg font-semibold text-fg">Edit order <span className="text-muted">#{orderNumber}</span></h1>
-      </div>
+      <FramePage title="Edit order" back={{ label: `Order #${orderNumber}`, href: `/orders/${orderId}` }} />
       {draftCopy && (
         <div
           role="status"
@@ -260,6 +261,122 @@ export function EditOrder({ orderId, orderNumber, currency, email, cancelled }: 
               </form>
             )}
           </Card>
+
+          <Card
+            title="Shipping fees"
+            actions={
+              <button
+                type="button"
+                className={button}
+                disabled={busy || !calc}
+                onClick={() => setNewShipping((prev) => ({ ...prev, open: !prev.open }))}
+              >
+                Add shipping fee
+              </button>
+            }
+          >
+            {newShipping.open && (
+              <form
+                className="mb-4 flex flex-wrap items-end gap-2 rounded-[var(--radius-md)] border border-line bg-bg p-3"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const done = await call(`${sessionPath}/shipping-lines`, "POST", {
+                    title: newShipping.title.trim(),
+                    price: { amount: newShipping.price.trim(), currencyCode: currency },
+                  });
+                  if (done) setNewShipping({ open: false, title: "", price: "" });
+                }}
+              >
+                <label className="text-xs text-muted">
+                  Shipping name
+                  <input required className={`${field} mt-1 block`} placeholder="Express shipping" value={newShipping.title} onChange={(e) => setNewShipping({ ...newShipping, title: e.target.value })} />
+                </label>
+                <label className="text-xs text-muted">
+                  Price
+                  <input required inputMode="decimal" className={`${field} mt-1 block w-28`} placeholder="10.00" value={newShipping.price} onChange={(e) => setNewShipping({ ...newShipping, price: e.target.value })} />
+                </label>
+                <button className={primary} disabled={busy}>Add fee</button>
+                <button type="button" className={button} onClick={() => setNewShipping({ open: false, title: "", price: "" })}>Cancel</button>
+              </form>
+            )}
+
+            {(calc?.shippingLines ?? []).length === 0 ? (
+              <p className="text-sm text-muted">No shipping fees on this order.</p>
+            ) : (
+              <ul className="divide-y divide-line text-sm">
+                {(calc?.shippingLines ?? []).map((s) => (
+                  <li key={s.id} className={`flex items-center justify-between gap-3 py-2.5 ${s.stagedStatus === "removed" ? "opacity-50" : ""}`}>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Truck className="size-4 shrink-0 text-muted" />
+                      <div className="min-w-0">
+                        <p className="truncate font-medium text-fg">
+                          {s.title}
+                          {s.stagedStatus === "added" ? <span className="ml-2 text-xs text-success">Added</span> : null}
+                          {s.stagedStatus === "updated" ? <span className="ml-2 text-xs text-warning">Updated</span> : null}
+                          {s.stagedStatus === "removed" ? <span className="ml-2 text-xs text-muted">Removed</span> : null}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="tabular-nums">
+                        {s.originalPriceMinor !== null && s.originalPriceMinor !== s.priceMinor ? (
+                          <s className="mr-2 text-xs text-muted">{money(s.originalPriceMinor)}</s>
+                        ) : null}
+                        {money(s.priceMinor)}
+                      </span>
+                      {s.stagedStatus !== "removed" && (
+                        <>
+                          <button
+                            type="button"
+                            aria-label={`Edit shipping fee ${s.title}`}
+                            className="rounded p-1 hover:bg-hover"
+                            disabled={busy}
+                            onClick={() => setEditShipping({ id: s.id, title: s.title, price: (Number(s.priceMinor) / 100).toFixed(2) })}
+                          >
+                            <Pencil className="size-4" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Remove shipping fee ${s.title}`}
+                            className="rounded p-1 hover:bg-hover"
+                            disabled={busy}
+                            onClick={() => void call(`${sessionPath}/shipping-lines/${s.id}`, "DELETE")}
+                          >
+                            <Trash2 className="size-4" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {editShipping && (
+              <form
+                className="mt-4 flex flex-wrap items-end gap-2 rounded-[var(--radius-md)] border border-line bg-bg p-3"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const done = await call(`${sessionPath}/shipping-lines/${editShipping.id}`, "PATCH", {
+                    title: editShipping.title.trim(),
+                    price: { amount: editShipping.price.trim(), currencyCode: currency },
+                  });
+                  if (done) setEditShipping(null);
+                }}
+              >
+                <label className="text-xs text-muted">
+                  Shipping name
+                  <input required className={`${field} mt-1 block`} value={editShipping.title} onChange={(e) => setEditShipping({ ...editShipping, title: e.target.value })} />
+                </label>
+                <label className="text-xs text-muted">
+                  Price
+                  <input required inputMode="decimal" className={`${field} mt-1 block w-28`} value={editShipping.price} onChange={(e) => setEditShipping({ ...editShipping, price: e.target.value })} />
+                </label>
+                <button className={primary} disabled={busy}>Save shipping</button>
+                <button type="button" className={button} onClick={() => setEditShipping(null)}>Cancel</button>
+              </form>
+            )}
+          </Card>
         </div>
 
         <div className="space-y-6">
@@ -268,7 +385,8 @@ export function EditOrder({ orderId, orderNumber, currency, email, cancelled }: 
               <dl className="space-y-1.5 text-sm">
                 <div className="flex justify-between"><dt className="text-muted">Subtotal</dt><dd className="tabular-nums">{money(calc.totals.subtotalMinor)}</dd></div>
                 {Number(calc.totals.discountMinor) > 0 && <div className="flex justify-between"><dt className="text-muted">Discount</dt><dd className="tabular-nums">-{money(calc.totals.discountMinor)}</dd></div>}
-                <div className="flex justify-between"><dt className="text-muted">Shipping</dt><dd className="tabular-nums">{money(calc.totals.shippingMinor)}</dd></div>
+                <div className="flex justify-between"><dt className="text-muted">Shipping</dt><dd className="tabular-nums" data-testid="edit-shipping">{money(calc.totals.shippingMinor)}</dd></div>
+                {shippingChanged && <div className="flex justify-between text-xs text-muted"><dt>Shipping was</dt><dd className="tabular-nums">{money(calc.totals.previousShippingMinor ?? "0")}</dd></div>}
                 <div className="flex justify-between"><dt className="text-muted">Tax</dt><dd className="tabular-nums" data-testid="edit-tax">{taxPending ? "Not calculated" : money(calc.totals.taxMinor)}</dd></div>
                 {taxChanged && <div className="flex justify-between text-xs text-muted"><dt>Tax was</dt><dd className="tabular-nums">{money(calc.totals.previousTaxMinor ?? "0")}</dd></div>}
                 <div className="flex justify-between border-t border-line pt-2 font-semibold text-fg"><dt>New total</dt><dd className="tabular-nums">{money(calc.totals.totalMinor)}</dd></div>
@@ -278,7 +396,7 @@ export function EditOrder({ orderId, orderNumber, currency, email, cancelled }: 
                   <dt>{balance?.kind === "owed" ? "Amount to collect" : balance?.kind === "refundable" ? "Amount to refund" : "Balance"}</dt>
                   <dd className="tabular-nums">{money(balance?.amountMinor ?? "0")}</dd>
                 </div>
-                <p className="pt-1 text-xs text-muted">Shipping stays as it was when the order was placed. Tax is calculated again for the new items.</p>
+                <p className="pt-1 text-xs text-muted">Shipping and tax reflect your staged changes before you update the order.</p>
                 {taxPending && (
                   <div role="alert" className="banner banner-warn space-y-2" data-testid="edit-tax-pending">
                     <p>The tax for these changes has not been calculated{calc.tax?.error ? `: ${calc.tax.error}` : "."}</p>

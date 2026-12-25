@@ -58,6 +58,14 @@ export function governanceRoutes(rt: GovRuntime): Hono {
     return c.json({ approvals: list.map(viewOf) });
   }));
 
+  app.get(`${org}/approvals/count`, guarded(async (c, orgId) => {
+    const status = c.req.query("status") ?? "pending";
+    if (status !== "all" && !STATUSES.includes(status)) throw new GovernanceError(400, "bad_status", `status must be all or one of ${STATUSES.join(", ")}`);
+    const target = status === "all" ? undefined : (status as RequestStatus);
+    const count = rt.gov.count ? await rt.gov.count(orgId, target) : (await rt.gov.list(orgId, target)).length;
+    return c.json({ count });
+  }));
+
   app.get(`${org}/approvals/:id`, guarded(async (c, orgId) => c.json({ approval: viewOf(await rt.gov.get(orgId, param(c, "id"))) })));
 
   const decision = (verdict: "approve" | "reject") => guarded(async (c, orgId) => {

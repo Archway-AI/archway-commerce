@@ -23,6 +23,14 @@ with tender as (
   left join base.cm__refund_plans p on (p.org_id, p.request_id) = (rl.org_id, rl.refund_id)
   where rl.restock_type = 'CANCEL' and (r.status <> 'failed' or p.restocked)
   group by rl.org_id, rl.order_line_id
+), deferred_balance as (
+  -- A pre-order's balance (db/0895): what checkout left to its schedules (scheduled, whatever became of them since), what they still have to collect
+  -- (open), what they collected (paid), and what they never will or have not yet (uncollected: open, or closed by a cancel).
+  select org_id, order_id, coalesce(sum(amount_minor), 0) as scheduled,
+    coalesce(sum(amount_minor) filter (where status in ('pending', 'overdue')), 0) as open,
+    coalesce(sum(amount_minor) filter (where status = 'paid'), 0) as paid,
+    coalesce(sum(amount_minor) filter (where status <> 'paid'), 0) as uncollected
+  from base.cm__order_payment_schedules group by org_id, order_id
 ), edit_paid as (
   -- What the customer paid for order edits (a payment link, or marked as paid): money beyond the placed order, recorded as sales on the order.
   select org_id, order_id, sum(paid_minor) as paid
@@ -122,6 +130,23 @@ from base.cm__orders o
 where o.total_minor <> o.subtotal_minor - o.discount_minor + o.shipping_minor + o.tax_minor + o.duty_minor + o.import_tax_minor + o.customs_fee_minor + o.tip_minor
 
 union all
+-- SPLIT SHIPPING (db/0893): an order's shipping lines add up to its shipping and its shipping tax, and a fulfilment order ships a shipment of its own order.
+select 'order_shipping_lines_add_up', '#' || o.number,
+  format('shipping %s <> shipping lines %s, or shipping tax %s <> shipping lines tax %s', o.shipping_minor, sl.price, coalesce(o.shipping_tax_minor, 0), sl.tax)
+from base.cm__orders o
+join (select org_id, order_id, sum(price_minor) as price, sum(tax_minor) as tax from base.cm__order_shipping_lines group by org_id, order_id) sl
+  on (sl.org_id, sl.order_id) = (o.org_id, o.id)
+where sl.price <> o.shipping_minor or (o.shipping_tax_minor is not null and o.shipping_tax_minor >= 0 and sl.tax <> o.shipping_tax_minor)
+
+union all
+select 'fulfillment_order_ships_own_shipment', '#' || o.number,
+  format('fulfilment order %s is bound to shipping line %s of another order or group', f.id, f.shipping_line_id)
+from base.cm__fulfillment_orders f
+join base.cm__orders o on (o.org_id, o.id) = (f.org_id, f.order_id)
+join base.cm__order_shipping_lines sl on (sl.org_id, sl.id) = (f.org_id, f.shipping_line_id)
+where sl.order_id <> f.order_id or (f.shipment_group_key is not null and sl.group_key <> f.shipment_group_key)
+
+union all
 select 'order_taxes_included_from_checkout', '#' || o.number,
   format('order taxes_included %s differs from checkout %s (%s)', o.taxes_included, c.id, c.taxes_included)
 from base.cm__orders o
@@ -164,7 +189,8 @@ select 'order_matches_stripe_or_is_flagged', '#' || o.number,
   format('stripe charged %s, order total %s, no attention reason', o.stripe_amount_total_minor, o.total_minor)
 from base.cm__orders o
 join base.cm__checkouts c on c.org_id=o.org_id and c.id=o.checkout_id
-where o.stripe_amount_total_minor + c.gift_card_minor <> o.total_minor and o.attention_reason is null
+left join deferred_balance db on db.org_id=o.org_id and db.order_id=o.id
+where o.stripe_amount_total_minor + c.gift_card_minor + coalesce(db.scheduled,0) <> o.total_minor and o.attention_reason is null
 
 -- PAYMENTS: captured and refunded follow the transactions --------------------------------------------------------------
 union all
@@ -257,7 +283,8 @@ union all
 select 'mismatched_payment_is_held', '#' || o.number, format('stripe charged %s, order total %s, no hold reason', o.stripe_amount_total_minor, o.total_minor)
 from base.cm__orders o
 join base.cm__checkouts c on c.org_id=o.org_id and c.id=o.checkout_id
-where o.stripe_amount_total_minor + c.gift_card_minor <> o.total_minor and o.hold_reason is null and o.hold_resolution is null
+left join deferred_balance db on db.org_id=o.org_id and db.order_id=o.id
+where o.stripe_amount_total_minor + c.gift_card_minor + coalesce(db.scheduled,0) <> o.total_minor and o.hold_reason is null and o.hold_resolution is null
 
 -- An imported order (source set) holds the money its source took: captured is the sum of Shopify's successful sale and capture transactions, never
 -- its total. Its stripe_amount_total_minor is the order's total, as no Stripe charge exists, so the paid arm compares captured with
@@ -270,12 +297,15 @@ select 'financial_status_matches_money', '#' || o.number,
 from base.cm__orders o
 left join tender t on t.org_id=o.org_id and t.order_id=o.id
 left join edit_paid ep on ep.org_id=o.org_id and ep.order_id=o.id
+left join deferred_balance db on db.org_id=o.org_id and db.order_id=o.id
 where case o.financial_status
   when 'pending' then o.captured_minor <> 0 or o.refunded_minor <> 0
   when 'authorized' then o.captured_minor <> 0 or o.refunded_minor <> 0 or o.authorized_minor <= 0
   when 'paid' then o.refunded_minor <> 0 or (o.source is null and o.captured_minor <>
     case when o.capture_method = 'automatic' then o.stripe_amount_total_minor else coalesce(t.provider_captured,0) end
-    + coalesce(t.non_stripe_paid,0) + coalesce(ep.paid,0) + o.exchange_paid_minor)
+    + coalesce(t.non_stripe_paid,0) + coalesce(ep.paid,0) + o.exchange_paid_minor + coalesce(db.paid,0))
+  -- A pre-order's deposit is taken and its balance is still to collect: together they are the order's total.
+  when 'partially_paid' then o.refunded_minor <> 0 or o.captured_minor <= 0 or coalesce(db.open,0) <= 0 or o.captured_minor + coalesce(db.open,0) <> o.total_minor
   when 'partially_refunded' then not (o.refunded_minor > 0 and o.refunded_minor < o.captured_minor)
   when 'refunded' then o.refunded_minor <> o.captured_minor or o.captured_minor = 0
   else false
@@ -503,20 +533,33 @@ where m.top >= s.next_order_number
 
 -- DISCOUNTS: uses match the checkouts that hold them ------------------------------------------------------------------
 union all
--- Every code of a discount: its first code, and the codes added to it in bulk (db/0738). The discount's limit applies to each code.
+-- Every code of a discount: its first code (base + sharded uses, db/0878), and the codes added to it in bulk (db/0738). The discount's limit applies to each code.
 select 'discount_within_limit', 'code ' || d.code, format('used %s of %s', d.used_count, d.usage_limit)
 from (
-  select c.org_id, c.code, c.used_count, c.usage_limit from base.cm__discount_codes c where c.code is not null
+  select c.org_id, c.code,
+    c.used_count + coalesce((select sum(s.used_count)::int from base.cm__discount_code_use_shards s where s.org_id = c.org_id and s.discount_id = c.id), 0) as used_count,
+    c.usage_limit
+  from base.cm__discount_codes c where c.code is not null
   union all
   select r.org_id, r.code, r.used_count, c.usage_limit from base.cm__discount_redeem_codes r join base.cm__discount_codes c on c.org_id = r.org_id and c.id = r.discount_id
 ) d
 where d.usage_limit is not null and d.used_count > d.usage_limit
 
 union all
+-- Sharded use rows exist only for uncapped codes: once a code has a usage_limit, all uses live on cm__discount_codes.used_count.
+select 'discount_shards_only_when_uncapped', 'code ' || coalesce(c.code, c.id::text), format('capped code (limit %s) has %s sharded uses', c.usage_limit, sh.uses)
+from base.cm__discount_codes c
+join lateral (select sum(s.used_count)::int as uses from base.cm__discount_code_use_shards s where s.org_id = c.org_id and s.discount_id = c.id) sh on sh.uses > 0
+where c.usage_limit is not null
+
+union all
 -- A checkout whose order was cancelled (its payment failed) has given its use back, so it no longer counts.
 select 'discount_uses_equal_live_checkouts', 'code ' || d.code, format('used_count %s but %s open or completed checkout(s) carry it', d.used_count, n.live)
 from (
-  select c.org_id, c.code, c.used_count, c.id from base.cm__discount_codes c
+  select c.org_id, c.code,
+    c.used_count + coalesce((select sum(s.used_count)::int from base.cm__discount_code_use_shards s where s.org_id = c.org_id and s.discount_id = c.id), 0) as used_count,
+    c.id
+  from base.cm__discount_codes c
   union all
   -- A bulk code has no id of its own here: a contract takes a discount by its own code only, so contract uses count on the discount's row.
   select r.org_id, r.code, r.used_count, null from base.cm__discount_redeem_codes r
@@ -567,7 +610,7 @@ union all
 -- sale of 100.00 on an 80.00 order, 20.00 refunded). The importer stores them as they were and neither invents a payment nor holds the order.
 -- refunds_not_above_captured still bounds what was given back.
 select 'paid_order_equals_payment_transactions', '#' || o.number,
-  format('settled order total %s but successful payments sum to %s', o.total_minor + reduction.delta + o.manual_paid_edit_minor + coalesce(ep.paid,0) + o.exchange_paid_minor, p.paid)
+  format('settled order total %s but successful payments sum to %s', o.total_minor + reduction.delta + o.manual_paid_edit_minor + coalesce(ep.paid,0) + o.exchange_paid_minor - coalesce(db.uncollected,0), p.paid)
 from base.cm__orders o
 cross join lateral (
   select coalesce(sum(t.amount_minor),0) as paid from base.cm__payment_transactions t
@@ -584,8 +627,11 @@ cross join lateral (
     )
 ) reduction
 left join edit_paid ep on ep.org_id=o.org_id and ep.order_id=o.id
+-- A pre-order (db/0895) settled with part of its balance never collected (cancelled, or refunded before it was due) took that much less.
+left join deferred_balance db on db.org_id=o.org_id and db.order_id=o.id
 where o.financial_status in ('paid','partially_refunded','refunded') and o.source is null
-  and o.hold_reason is null and o.hold_resolution is null and o.total_minor + reduction.delta + o.manual_paid_edit_minor + coalesce(ep.paid,0) + o.exchange_paid_minor <> p.paid
+  and o.hold_reason is null and o.hold_resolution is null
+  and o.total_minor + reduction.delta + o.manual_paid_edit_minor + coalesce(ep.paid,0) + o.exchange_paid_minor - coalesce(db.uncollected,0) <> p.paid
 
 union all
 -- What the order says its exchanges were paid (db/0719) is what its exchange charges took, each booked as a sale.
@@ -944,6 +990,8 @@ join base.cm__orders o on (o.org_id, o.id) = (t.org_id, t.order_id)
 where (t.kind = 'sale' or (o.capture_method <> 'automatic' and o.source is null and t.kind = 'capture'))
   and t.status = 'succeeded' and t.provider <> 'gift_card' and t.edit_allocations is null
   and coalesce(t.provider_event_id, '') not like 'exchange:%'
+  -- A pre-order's balance (db/0895) is a second sale by design: one per paid schedule, keyed balance:<schedule id>.
+  and coalesce(t.provider_event_id, '') not like 'balance:%'
 group by t.org_id, t.order_id
 having count(*) > 1
 

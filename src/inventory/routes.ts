@@ -3,10 +3,14 @@
 import type { Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
 import { uuid, WriteError } from "../admin/input.ts";
-import { adjustInput, moveInput, receiveIncomingInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
+import { adjustInput, moveInput, receiveIncomingInput, shipmentCreateInput, shipmentReceiveInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
 import { readItems } from "./items.ts";
 import { readAdjustments, readLevels } from "./ops.ts";
+import { readShipments } from "./shipments.ts";
 import { readTransfers } from "./transfers.ts";
+import { readWaitlistDemand } from "./waitlist.ts";
+import { credentialOf } from "../governance/auth.ts";
+import { mayReadPersonalData } from "../governance/pii.ts";
 
 export function registerInventoryRoutes(app: Hono, kit: AdminKit): void {
   const { org, write, read, id, version } = kit;
@@ -26,6 +30,12 @@ export function registerInventoryRoutes(app: Hono, kit: AdminKit): void {
   })));
   // Inventory items for the admin's inventory screens: one row per item with its levels at each location (or at one), the unavailable states and totals.
   app.get(`${org}/inventory/items`, read(async (db, orgId, c) => readItems(db, orgId, c.req.query())));
+
+  // Back-in-stock waitlist (db/0892): demand per variant; the shoppers' addresses only for a reader that may read personal data.
+  app.get(`${org}/inventory/waitlist`, read(async (db, orgId, c) => readWaitlistDemand(db, orgId, {
+    includeSubscribers: c.req.query("includeSubscribers") === "true", mayReadPii: mayReadPersonalData(credentialOf(c)), limit: Number(c.req.query("limit") ?? 100) || 100,
+  })));
+  app.delete(`${org}/inventory/waitlist/:id`, write("cm.waitlist.remove", async (_o, _body, c) => ({ id: id(c, "id") })));
 
   // inventoryAdjustQuantities
   app.post(`${org}/inventory/adjustments`, write("cm.inventory.adjust", async (_o, body) => { adjustInput(body); return { body }; }));
@@ -58,4 +68,16 @@ export function registerInventoryRoutes(app: Hono, kit: AdminKit): void {
   }));
   app.post(`${org}/inventory/transfers/:transferId/cancel`, write("cm.inventory.transfer_cancel", async (_o, body, c) => ({ id: id(c, "transferId"), ...optionalVersion(body, c) })));
   app.delete(`${org}/inventory/transfers/:transferId`, write("cm.inventory.transfer_delete", async (_o, body, c) => ({ id: id(c, "transferId"), expectedVersion: version(c, body) })));
+
+  // Shipments of a transfer (db/0896): each carries part of the transfer, with its own tracking, and is shipped and received on its own.
+  app.get(`${org}/inventory/transfers/:transferId/shipments`, read(async (db, orgId, c) => readShipments(db, orgId, id(c, "transferId"))));
+  app.post(`${org}/inventory/transfers/:transferId/shipments`, write("cm.inventory_shipment.create", async (_o, body, c) => {
+    shipmentCreateInput(body);
+    return { id: id(c, "transferId"), body };
+  }));
+  app.post(`${org}/inventory/shipments/:shipmentId/ship`, write("cm.inventory_shipment.ship", async (_o, _body, c) => ({ id: id(c, "shipmentId") })));
+  app.post(`${org}/inventory/shipments/:shipmentId/receive`, write("cm.inventory_shipment.receive", async (_o, body, c) => {
+    shipmentReceiveInput(body);
+    return { id: id(c, "shipmentId"), body };
+  }));
 }

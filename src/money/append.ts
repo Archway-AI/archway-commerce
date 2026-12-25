@@ -66,7 +66,8 @@ export async function readEntries(tx: Sql, orgId: string, orderId: string): Prom
 export async function readHeader(tx: Sql, orgId: string, orderId: string, entries: Entry[]): Promise<Header> {
   const { rows: [o] } = await tx.query(
     `select currency, taxes_included, shop_currency, shop_total_minor::text as shop_total, status, source, financial_status,
-            authorized_minor::text as authorized_minor
+            authorized_minor::text as authorized_minor,
+            exists (select 1 from base.cm__order_payment_schedules s where s.org_id = $1 and s.order_id = $2 and s.status in ('pending', 'overdue')) as deferred_balance
      from base.cm__orders where org_id = $1 and id = $2`,
     [orgId, orderId]);
   const sales = entries.filter((e) => e.kind === "sale");
@@ -76,7 +77,7 @@ export async function readHeader(tx: Sql, orgId: string, orderId: string, entrie
     orderId, currency: o.currency as string, taxesIncluded: o.taxes_included as boolean, shopCurrency: (o.shop_currency as string | null) ?? null,
     shopTotal: o.shop_total == null ? undefined : BigInt(o.shop_total as string), cancelled: o.status === "cancelled",
     authorizedMinor: BigInt(o.authorized_minor as string),
-    imported: o.source != null, importedStatus: o.financial_status as string,
+    imported: o.source != null, importedStatus: o.financial_status as string, deferredBalance: o.deferred_balance as boolean,
     total: placed ? sales.reduce((s, e) => s + e.amount_minor, 0n) : undefined,
   };
 }

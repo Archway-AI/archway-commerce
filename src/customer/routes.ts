@@ -2,6 +2,7 @@
 import { Hono } from "hono";
 import type { Db } from "../db/client.ts";
 import type { CustomerDeps } from "./config.ts";
+import { accountPortalRoutes } from "./account-portal.ts";
 import { customerAccountRoutes } from "./graphql.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
 import { oauthRoutes } from "./oauth.ts";
@@ -14,5 +15,6 @@ export function customerRoutes(db: Db, deps: CustomerDeps, limiter = makeLimiter
   app.route("/", customerAccountRoutes(db, deps));
   app.route("/", orderStatusRoutes(db, deps, limiter));
   app.route("/", returnPortalRoutes(db, deps));
+  app.route("/", accountPortalRoutes(db, deps, limiter));
   return app;
 }

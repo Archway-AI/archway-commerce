@@ -1,5 +1,5 @@
 // ARCHWAY_SECRETS_KEY accepts one 32-byte base64 key, or {"active":"v2","keys":{"v1":"…","v2":"…"}}.
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
 
 function readKeyring(): { active: string; keys: Record<string, string> } {
   const raw = process.env.ARCHWAY_SECRETS_KEY?.trim();
@@ -31,6 +31,14 @@ export const activeKekId = () => keyFor().keyId;
 
 function reference(key: Buffer, orgId: string, name: string, idempotencyKey: string, value: string) {
   return createHmac("sha256", key).update(JSON.stringify(["proposal", orgId, name, idempotencyKey, value])).digest("hex");
+}
+
+/**
+ * A 32-byte key for one purpose, HKDF-SHA256 from the deployment's active key (ARCHWAY_SECRETS_KEY) with `info` as the context. Unlike keyedDigest it
+ * fails closed: it throws "Shop secrets encryption key unavailable" when no valid key is configured, so a caller never keys a stored value with a guessable fallback.
+ */
+export function deriveKey(info: string): Buffer {
+  return Buffer.from(hkdfSync("sha256", keyFor().key, Buffer.alloc(0), info, 32));
 }
 
 let processKey: Buffer | undefined;

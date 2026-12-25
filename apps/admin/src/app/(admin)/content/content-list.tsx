@@ -3,16 +3,16 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { ArrowDownUp, BookOpen, ChevronLeft, ChevronRight, Columns3, FileText, Layers, Search } from "lucide-react";
+import { ArrowDownUp, ChevronLeft, ChevronRight, Columns3, Search } from "lucide-react";
 import { CONTENT_AREAS, contentStatus, relativeUpdate, type ContentArea, type ContentRecord } from "@/lib/cms.ts";
 import { paginate } from "@/lib/format.ts";
 import { callAdminApi } from "@/components/governed-notice.tsx";
 import { NativeSelect } from "../../../components/ui/native-select.tsx";
+import { FramePage } from "../../../components/frame-page.tsx";
 
 export function ContentList({ area, records, now }: { area: ContentArea; records: ContentRecord[]; now: number }) {
   const { title, singular, resource } = CONTENT_AREAS[area];
   const base = `/content/${area}`;
-  const Icon = area === "landing-pages" ? Layers : area === "blog-posts" || area === "blogs" ? BookOpen : FileText;
   const router = useRouter();
   const [search, setSearch] = useState("");
   const [view, setView] = useState("All");
@@ -71,7 +71,7 @@ export function ContentList({ area, records, now }: { area: ContentArea; records
   }
 
   return <div className="cms">
-    <header className="cms-header"><h1><Icon aria-hidden="true" />{title}</h1><div className="flex items-center gap-2">
+    <FramePage title={title} /><header className="cms-header"><div className="flex items-center gap-2">
       {area === "blog-posts" && <Link className="cms-button" href="/content/blogs">Manage blogs</Link>}
       <Link className="cms-primary" href={base + "/new"}>Add {singular}</Link>
     </div></header>

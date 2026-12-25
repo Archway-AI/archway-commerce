@@ -6,7 +6,7 @@
 import { randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.ts";
-import { collections, customers, discountCodes, outbox, products, scheduledPrices, shippingRates, shippingZones, shops, shopSettingsRows, variants } from "../db/schema.ts";
+import { collections, customers, discountCodes, discountCodeUseShards, outbox, products, scheduledPrices, shippingRates, shippingZones, shops, shopSettingsRows, variants } from "../db/schema.ts";
 import { requireProfile } from "../fulfillment/profiles.ts";
 import { requireVersion } from "./catalog.ts";
 import { required, WriteError } from "./input.ts";
@@ -121,21 +121,52 @@ export async function createDiscount(tx: Tx, orgId: string, patch: DiscountPatch
   return discountView(created);
 }
 
-async function lockDiscount(tx: Tx, orgId: string, id: string) {
+async function lockDiscountForLifecycle(tx: Tx, orgId: string, id: string) {
+  // Take all 64 shard exclusive advisory locks in deterministic shard order (0..63) to linearize
+  // against concurrent uncapped sharded checkouts (db/0878) before locking cm__discount_codes.
+  await tx.execute(sql`
+    select pg_advisory_xact_lock(hashtextextended('cm__discount_use:' || ${orgId}::text || ':' || ${id}::text || ':' || s::text, 0))
+      from generate_series(0, 63) as s`);
   const [row] = await tx.select().from(discountCodes).where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.id, id))).for("no key update");
   if (!row) throw new WriteError(404, "Discount not found");
   return row;
 }
 
+export async function shardUsesOf(db: Db | Tx, orgId: string, discountIds: readonly string[]): Promise<Map<string, number>> {
+  if (!discountIds.length) return new Map();
+  const { rows } = await db.execute<{ discount_id: string; uses: number }>(sql`
+    select discount_id, coalesce(sum(used_count), 0)::int as uses
+      from base.cm__discount_code_use_shards
+     where org_id = ${orgId} and discount_id = any(${sql.param([...discountIds])}::uuid[])
+     group by discount_id`);
+  return new Map(rows.map((r) => [r.discount_id, r.uses]));
+}
+
 export async function updateDiscount(tx: Tx, orgId: string, id: string, expected: number, patch: DiscountPatch) {
-  const current = await lockDiscount(tx, orgId, id);
+  const current = await lockDiscountForLifecycle(tx, orgId, id);
   requireVersion(expected, current.version);
   if (patch.method !== undefined && patch.method !== current.method) throw new WriteError(400, "method cannot be changed; create a new discount");
   if (patch.kind !== undefined && patch.kind !== current.kind) throw new WriteError(400, "kind cannot be changed; create a new discount");
   if (patch.code !== undefined && patch.code !== current.code) throw new WriteError(400, "a code cannot be changed; create a new discount and deactivate this one");
-  // The limit applies to each code: the first code and every code added in bulk (db/0738).
+  // The limit applies to each code: the first code (base + sharded uses, db/0878) and every code added in bulk (db/0738).
   const [{ most }] = (await tx.execute<{ most: number }>(sql`select coalesce(max(used_count), 0)::int as most from base.cm__discount_redeem_codes where org_id = ${orgId} and discount_id = ${id}`)).rows;
-  const used = Math.max(current.usedCount, most);
+  const settingCap = patch.usageLimit !== undefined && patch.usageLimit !== null;
+  let shardExtra = 0;
+  if (settingCap) {
+    // Roll up and delete uncapped shards into cm__discount_codes.used_count so the table CHECK enforces the cap atomically.
+    const [rolled] = (await tx.execute<{ extra: number }>(sql`
+      with drained as (
+        delete from base.cm__discount_code_use_shards
+         where org_id = ${orgId} and discount_id = ${id}
+        returning used_count
+      )
+      select coalesce(sum(used_count), 0)::int as extra from drained`)).rows;
+    shardExtra = rolled?.extra ?? 0;
+  } else {
+    shardExtra = (await shardUsesOf(tx, orgId, [id])).get(id) ?? 0;
+  }
+  const firstUsed = current.usedCount + shardExtra;
+  const used = Math.max(firstUsed, most);
   if (patch.usageLimit != null && patch.usageLimit < used) throw new WriteError(409, `usageLimit is below the ${used} uses already counted`);
   const { combinesWith, method: _m, kind: _k, code: _c, ...rest } = patch;
   const next = {
@@ -149,15 +180,21 @@ export async function updateDiscount(tx: Tx, orgId: string, id: string, expected
   const stored = await withCurrency(tx, orgId, next);
   await validateDiscount(tx, orgId, stored);
   const { orgId: _o, id: _i, version: _v, usedCount: _u, ...values } = stored;
-  const [row] = await tx.update(discountCodes).set({ ...values, version: current.version + 1 })
-    .where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.id, id))).returning();
+  const [row] = await tx.update(discountCodes).set({
+    ...values,
+    ...(settingCap && shardExtra > 0 ? { usedCount: firstUsed } : {}),
+    version: current.version + 1,
+  }).where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.id, id))).returning();
   await queue(tx, orgId, "discounts/update", eventOf(row));
-  return discountView(row);
+  return discountView(settingCap ? row : { ...row, usedCount: row.usedCount + shardExtra });
 }
 
 export async function deleteDiscount(tx: Tx, orgId: string, id: string, expected: number) {
-  const current = await lockDiscount(tx, orgId, id);
+  const current = await lockDiscountForLifecycle(tx, orgId, id);
   requireVersion(expected, current.version);
+  // Clear sharded use rows under the exclusive advisory lock before deleting the discount; if an order
+  // still references the discount via cm__order_discounts, the transaction fails and rolls back cleanly.
+  await tx.delete(discountCodeUseShards).where(and(eq(discountCodeUseShards.orgId, orgId), eq(discountCodeUseShards.discountId, id)));
   // An order that used the discount keeps a row that points here: the database refuses the delete (409), and the discount is deactivated instead.
   await tx.delete(discountCodes).where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.id, id)));
   await queue(tx, orgId, "discounts/delete", eventOf(current));
@@ -166,13 +203,15 @@ export async function deleteDiscount(tx: Tx, orgId: string, id: string, expected
 
 export async function listDiscounts(db: Db, orgId: string, where?: import("drizzle-orm").SQL) {
   const rows = await db.select().from(discountCodes).where(and(eq(discountCodes.orgId, orgId), where)).orderBy(asc(discountCodes.method), asc(discountCodes.code), asc(discountCodes.id));
-  return { discounts: rows.map(discountView) };
+  const extra = await shardUsesOf(db, orgId, rows.map((r) => r.id));
+  return { discounts: rows.map((r) => discountView({ ...r, usedCount: r.usedCount + (extra.get(r.id) ?? 0) })) };
 }
 
 export async function getDiscount(db: Db, orgId: string, id: string) {
   const [row] = await db.select().from(discountCodes).where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.id, id)));
   if (!row) throw new WriteError(404, "Discount not found");
-  return discountView(row);
+  const extra = (await shardUsesOf(db, orgId, [row.id])).get(row.id) ?? 0;
+  return discountView({ ...row, usedCount: row.usedCount + extra });
 }
 
 // ---- shipping zones and rates -----------------------------------------------------------------

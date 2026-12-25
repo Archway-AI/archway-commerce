@@ -1,0 +1,9 @@
+# Managed PostgreSQL root CA overlay for `deploy/production/docker-compose.migrate.yml`.
+
+services:
+  migrator:
+    environment:
+      PGSSLROOTCERT: /etc/archway/do-pg-ca.crt
+      NODE_EXTRA_CA_CERTS: /etc/archway/do-pg-ca.crt
+    volumes:
+      - ${PG_CA_CERT_PATH:-/etc/archway/do-pg-ca.crt}:/etc/archway/do-pg-ca.crt:ro

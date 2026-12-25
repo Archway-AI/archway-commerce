@@ -1,0 +1,33 @@
+name: Production health poll
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  poll:
+    # Skip repositories and forks with no production API configured.
+    if: ${{ vars.PROD_API_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Check production uptime and edge guards
+        env:
+          PROD_API_URL: ${{ vars.PROD_API_URL }}
+          PROD_ADMIN_URL: ${{ vars.PROD_ADMIN_URL }}
+          PROD_EXTRA_HEALTH_URLS: ${{ vars.PROD_EXTRA_HEALTH_URLS }}
+          ARCHWAY_OPS_ALERT_WEBHOOK_URL: ${{ secrets.ARCHWAY_OPS_ALERT_WEBHOOK_URL }}
+          ARCHWAY_OPS_SLACK_BOT_TOKEN: ${{ secrets.ARCHWAY_OPS_SLACK_BOT_TOKEN }}
+          ARCHWAY_OPS_SLACK_CHANNEL: ${{ vars.ARCHWAY_OPS_SLACK_CHANNEL }}
+        run: node scripts/prod-health-check.ts --alert-label commerce-prod

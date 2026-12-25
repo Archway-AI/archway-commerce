@@ -248,7 +248,8 @@ const bulkReads = [
   { kind: "collections", fields: collectionFields },
   { kind: "customers", fields: `id firstName lastName tags note taxExempt defaultEmailAddress { emailAddress marketingState marketingUpdatedAt }
     defaultPhoneNumber { phoneNumber smsMarketingConsent { state updatedAt } }
-    defaultAddress { ${address} } addressesV2 ${edges(`id ${address}`)}` },
+    defaultAddress { ${address} } addressesV2 ${edges(`id ${address}`)}
+    metafields ${edges("id namespace key type value")}` },
   { kind: "orders", fields: `id name number email phone tags note currencyCode createdAt processedAt closedAt cancelledAt displayFinancialStatus displayFulfillmentStatus taxesIncluded sourceName
     customer { defaultEmailAddress { emailAddress } } billingAddress { ${address} } shippingAddress { ${address} }
     totalPriceSet { ${settlement} } currentTotalPriceSet { ${money} } subtotalPriceSet { ${money} } totalOutstandingSet { ${money} } totalTaxSet { ${money} } totalDiscountsSet { ${money} } totalShippingPriceSet { ${money} }
@@ -257,7 +258,8 @@ const bulkReads = [
     refunds { id createdAt note totalRefundedSet { ${settlement} } }
     fulfillments { id status createdAt trackingInfo { company number url } }
     lineItems ${edges(`id title variantTitle sku quantity requiresShipping isGiftCard originalUnitPriceSet { ${money} }
-      totalDiscountSet { ${money} } discountAllocations { allocatedAmountSet { ${money} } } ${taxes}`)}` },
+      totalDiscountSet { ${money} } discountAllocations { allocatedAmountSet { ${money} } } ${taxes}`)}
+    metafields ${edges("id namespace key type value")}` },
   { kind: "discountNodes", fields: `id discount { __typename ${discountFragments} }` },
   { kind: "giftCards", fields: "id lastCharacters enabled expiresOn note initialValue { amount currencyCode } balance { amount currencyCode }" },
   { kind: "pages", fields: "id handle title body isPublished" },

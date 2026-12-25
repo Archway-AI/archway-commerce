@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowRight, Mail, Megaphone, Percent, Radio, ShoppingBag, Users } from "lucide-react";
+import { ArrowRight, Mail, Percent, Radio, ShoppingBag, Users } from "lucide-react";
 import { PlainBadge } from "../../../components/badges.tsx";
 import { Page } from "../../../components/page.tsx";
 import { DATE_PRESETS, formatPercent, resolveDateRange } from "../../../lib/analytics-helpers.ts";
@@ -11,7 +11,6 @@ import type {
   CustomerListResponse,
   DiscountView,
   NotificationsListResponse,
-  SalesByChannelReportResponse,
   SalesByDiscountReportResponse,
 } from "../../../lib/engine-types.ts";
 import { formatMoney } from "../../../lib/format.ts";
@@ -38,7 +37,6 @@ export default async function MarketingPage({
 
   const [
     overviewRes,
-    channelRes,
     discountReportRes,
     discountsRes,
     abandonedRes,
@@ -46,8 +44,7 @@ export default async function MarketingPage({
     subscribersRes,
     pixelsRes,
   ] = await Promise.all([
-    engineOrgFetch<AnalyticsOverviewResponse>(session, `/reports/overview?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&compare=previous_period&interval=day`),
-    engineOrgFetch<SalesByChannelReportResponse>(session, `/reports/sales-by-channel?${reportQuery.toString()}`),
+    engineOrgFetch<AnalyticsOverviewResponse>(session, `/reports/overview?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&compare=none&interval=day&cards=metrics,sales_by_channel,returning,sessions`),
     engineOrgFetch<SalesByDiscountReportResponse>(session, `/reports/sales-by-discount?${reportQuery.toString()}`),
     engineOrgFetch<{ discounts: DiscountView[] }>(session, "/discounts?limit=50"),
     engineOrgFetch<AbandonedCheckoutListResponse>(session, "/abandoned-checkouts?limit=5"),
@@ -60,7 +57,7 @@ export default async function MarketingPage({
 
   const overview = overviewRes.ok ? overviewRes.data : null;
   const currency = overview?.currency ?? session.principal.currency ?? "USD";
-  const channels = channelRes.ok ? channelRes.data.rows : [];
+  const channels = overview?.cards.sales_by_channel.rows ?? [];
   const discounts = discountsRes.ok ? discountsRes.data.discounts : [];
   const discountRows = discountReportRes.ok ? discountReportRes.data.rows : [];
   const campaigns = summarizeDiscountCampaigns(discounts, discountRows);
@@ -80,7 +77,6 @@ export default async function MarketingPage({
   return (
     <Page
       title="Marketing"
-      icon={Megaphone}
       secondary={[
         { label: "Customer segments", action: "segments.view", href: "/segments" },
         { label: "Full analytics", action: "analytics.view", href: `/analytics?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}` },
@@ -95,6 +91,7 @@ export default async function MarketingPage({
               <Link
                 key={p.key}
                 href={`/marketing?preset=${p.key}`}
+                prefetch={false}
                 aria-current={active ? "page" : undefined}
                 className={`rounded-[var(--radius-sm)] border px-2.5 py-1 text-xs font-medium ${
                   active
@@ -127,7 +124,7 @@ export default async function MarketingPage({
             <p className="mt-1 text-xs text-muted">
               No session data.{" "}
               {session.principal.role !== "agent" && (
-                <Link href="/settings/customer-events" className="font-medium text-primary hover:underline">Check customer events</Link>
+                <Link href="/settings/customer-events" prefetch={false} className="font-medium text-primary hover:underline">Check customer events</Link>
               )}
             </p>
           )}
@@ -149,7 +146,7 @@ export default async function MarketingPage({
             {subscriberCount}{hasMoreSubscribers ? "+" : ""}
           </div>
           <div className="mt-1 text-xs text-muted">
-            <Link href="/customers?marketing=subscribed" className={actionLink}>
+            <Link href="/customers?marketing=subscribed" prefetch={false} className={actionLink}>
               View subscribed customers
             </Link>
           </div>
@@ -178,6 +175,7 @@ export default async function MarketingPage({
             </div>
             <Link
               href={`/reports/sales-by-channel?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`}
+              prefetch={false}
               className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-fg underline-offset-2 hover:underline"
             >
               Report <ArrowRight className="size-3" aria-hidden />
@@ -221,6 +219,7 @@ export default async function MarketingPage({
             </div>
             <Link
               href="/discounts"
+              prefetch={false}
               className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-fg underline-offset-2 hover:underline"
             >
               All discounts <ArrowRight className="size-3" aria-hidden />
@@ -234,6 +233,7 @@ export default async function MarketingPage({
               <p className="mt-0.5 text-xs text-muted">Create a discount code or automatic promotion to measure campaign attribution.</p>
               <Link
                 href="/discounts/new"
+                prefetch={false}
                 className="mt-2.5 inline-flex h-8 items-center rounded-[var(--radius-sm)] bg-primary px-3 text-xs font-semibold text-on-primary hover:bg-primary-hover"
               >
                 Create discount
@@ -255,7 +255,7 @@ export default async function MarketingPage({
                     <tr key={row.id ?? `${row.code ?? row.label}-${idx}`}>
                       <td className="py-2 pr-3">
                         {row.id ? (
-                          <Link href={`/discounts/${row.id}`} className="font-medium text-fg hover:underline">
+                          <Link href={`/discounts/${row.id}`} prefetch={false} className="font-medium text-fg hover:underline">
                             {row.label}
                           </Link>
                         ) : (
@@ -310,10 +310,10 @@ export default async function MarketingPage({
               </p>
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
-              <Link href="/abandoned-checkouts" className={actionLink}>
+              <Link href="/abandoned-checkouts" prefetch={false} className={actionLink}>
                 Review checkouts
               </Link>
-              <Link href="/settings/notifications/abandoned_checkout" className={actionLink}>
+              <Link href="/settings/notifications/abandoned_checkout" prefetch={false} className={actionLink}>
                 Edit template
               </Link>
             </div>
@@ -336,7 +336,7 @@ export default async function MarketingPage({
               </p>
             </div>
             <div className="mt-3">
-              <Link href="/settings/customer-events" className={actionLink}>
+              <Link href="/settings/customer-events" prefetch={false} className={actionLink}>
                 Manage pixels
               </Link>
             </div>
@@ -356,10 +356,10 @@ export default async function MarketingPage({
               </p>
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
-              <Link href="/segments" className={actionLink}>
+              <Link href="/segments" prefetch={false} className={actionLink}>
                 Open segments
               </Link>
-              <Link href="/settings/notifications" className={actionLink}>
+              <Link href="/settings/notifications" prefetch={false} className={actionLink}>
                 <Mail className="size-3" aria-hidden /> Notifications
               </Link>
             </div>
@@ -371,9 +371,9 @@ export default async function MarketingPage({
         <p className="font-medium text-fg">Measuring a promotion?</p>
         <p className="mt-1">Compare discount sales across channels and check which customer events your store tracks. For ad spend, open your ad platform.</p>
         <div className="mt-2 flex flex-wrap gap-2">
-          <Link href="/discounts" className={actionLink}>Discounts</Link>
-          <Link href="/reports/sales-by-channel" className={actionLink}>Sales by channel</Link>
-          <Link href="/settings/customer-events" className={actionLink}>Customer events</Link>
+          <Link href="/discounts" prefetch={false} className={actionLink}>Discounts</Link>
+          <Link href="/reports/sales-by-channel" prefetch={false} className={actionLink}>Sales by channel</Link>
+          <Link href="/settings/customer-events" prefetch={false} className={actionLink}>Customer events</Link>
         </div>
       </div>
     </Page>

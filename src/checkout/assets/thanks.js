@@ -37,6 +37,11 @@ async function submitAction(button, data) {
       status.textContent = "You’re signed up.";
       return;
     }
+    if (response.ok && result.status === "charged") {
+      status.textContent = result.message;
+      button.remove();
+      return;
+    }
     if (response.ok && result.checkoutUrl) {
       const target = new URL(result.checkoutUrl);
       if (target.origin === location.origin && target.pathname.startsWith("/checkouts/cn/")) {
@@ -49,7 +54,9 @@ async function submitAction(button, data) {
   button.disabled = false;
 }
 for (const button of document.querySelectorAll("[data-offer]")) {
-  button.addEventListener("click", () => submitAction(button, { proof: button.dataset.offer }));
+  // A one-click offer charges the saved card: every click of one button sends the same key, so a double click is one charge.
+  button.addEventListener("click", () => submitAction(button, "oneClick" in button.dataset
+    ? { proof: button.dataset.offer, idempotencyKey: (button.dataset.key ||= crypto.randomUUID()) } : { proof: button.dataset.offer }));
 }
 for (const form of document.querySelectorAll("form[data-sms]")) {
   form.addEventListener("submit", event => {

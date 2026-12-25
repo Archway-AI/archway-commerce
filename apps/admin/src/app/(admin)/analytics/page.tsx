@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowRight, BarChart3, Calendar, FileSpreadsheet } from "lucide-react";
+import { ArrowRight, Calendar, FileSpreadsheet } from "lucide-react";
 import { BUTTON_SECONDARY, Page } from "../../../components/page.tsx";
 import { DeltaBadge, HorizontalBarList, TimeSeriesChart } from "../../../components/analytics-charts.tsx";
 import { Card } from "../../../components/ui.tsx";
@@ -15,7 +15,7 @@ import {
 } from "../../../lib/analytics-helpers.ts";
 import { engineOrgFetch } from "../../../lib/engine.ts";
 import type { AnalyticsOverviewResponse } from "../../../lib/engine-types.ts";
-import { formatMoney, formatMoneyAxis } from "../../../lib/format.ts";
+import { formatInt, formatMoney, formatMoneyAxis } from "../../../lib/format.ts";
 import { requireServerSession } from "../../../lib/principal.ts";
 import { NativeSelect } from "../../../components/ui/native-select.tsx";
 
@@ -51,7 +51,7 @@ export default async function AnalyticsOverviewPage({
 
   const fmtMoney = (v: number | null | undefined) => formatMoney(v, currency);
   const fmtMoneyAxis = (v: number) => formatMoneyAxis(v, currency);
-  const fmtInt = (v: number) => Math.round(v).toLocaleString("en-US");
+  const fmtInt = (v: number) => formatInt(v);
 
   const compLabel = data?.comparison_period
     ? `Compared to ${formatCalendarDate(data.comparison_period.from)} – ${formatCalendarDate(data.comparison_period.to)}`
@@ -60,13 +60,12 @@ export default async function AnalyticsOverviewPage({
   return (
     <Page
       title="Analytics"
-      icon={BarChart3}
       subtitle={`${formatCalendarDate(from)} – ${formatCalendarDate(to)}${data ? ` · ${compLabel} · ${currency}` : ""}`}
       secondary={[
-        <Link key="live" href="/reports/briefing?range=live" className={BUTTON_SECONDARY}>
+        <Link key="live" href="/reports/briefing?range=live" prefetch={false} className={BUTTON_SECONDARY}>
           Live view
         </Link>,
-        <Link key="reports" href={`/reports${rangeOnlyQuery}`} className={BUTTON_SECONDARY}>
+        <Link key="reports" href={`/reports${rangeOnlyQuery}`} prefetch={false} className={BUTTON_SECONDARY}>
           <FileSpreadsheet className="size-4 text-muted" aria-hidden="true" />
           Reports
         </Link>,
@@ -162,6 +161,7 @@ export default async function AnalyticsOverviewPage({
             </button>
             <Link
               href="/analytics"
+              prefetch={false}
               className="inline-flex min-h-8 items-center justify-center rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 py-1 text-sm font-medium text-fg hover:bg-hover"
             >
               Reset
@@ -185,6 +185,7 @@ export default async function AnalyticsOverviewPage({
               actions={
                 <Link
                   href={`/reports/sales-over-time${reportLinkQuery}`}
+                  prefetch={false}
                   className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg"
                 >
                   View report
@@ -218,6 +219,7 @@ export default async function AnalyticsOverviewPage({
               actions={
                 <Link
                   href={`/reports/sales-over-time${reportLinkQuery}`}
+                  prefetch={false}
                   className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg"
                 >
                   View report
@@ -257,6 +259,7 @@ export default async function AnalyticsOverviewPage({
               actions={
                 <Link
                   href={`/reports/orders-over-time${reportLinkQuery}`}
+                  prefetch={false}
                   className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg"
                 >
                   View report
@@ -266,12 +269,12 @@ export default async function AnalyticsOverviewPage({
             >
               <div className="mb-3 flex flex-wrap items-baseline gap-2.5">
                 <p className="text-2xl font-semibold tracking-tight text-fg tabular-nums" data-testid="metric-orders">
-                  {data.cards.orders_over_time.orders.toLocaleString("en-US")}
+                  {formatInt(data.cards.orders_over_time.orders)}
                 </p>
                 <DeltaBadge delta={data.cards.orders_over_time.delta} />
               </div>
-              <p className="mb-3 text-xs text-muted">
-                {data.cards.orders_over_time.units_sold.toLocaleString("en-US")} units sold
+              <p className="mb-3 text-xs text-muted tabular-nums">
+                {formatInt(data.cards.orders_over_time.units_sold)} units sold
               </p>
               <TimeSeriesChart
                 title="Orders over time"
@@ -287,6 +290,7 @@ export default async function AnalyticsOverviewPage({
               actions={
                 <Link
                   href={`/reports/average-order-value${reportLinkQuery}`}
+                  prefetch={false}
                   className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg"
                 >
                   View report
@@ -325,6 +329,7 @@ export default async function AnalyticsOverviewPage({
               actions={
                 <Link
                   href={`/reports/returning-customer-rate${reportLinkQuery}`}
+                  prefetch={false}
                   className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg"
                 >
                   View report
@@ -338,9 +343,9 @@ export default async function AnalyticsOverviewPage({
                 </p>
                 <DeltaBadge delta={data.cards.returning_customer_rate.delta} />
               </div>
-              <p className="mb-3 text-xs text-muted">
-                {data.cards.returning_customer_rate.returning_customers} returning ·{" "}
-                {data.cards.returning_customer_rate.first_time_customers} first-time
+              <p className="mb-3 text-xs text-muted tabular-nums">
+                {formatInt(data.cards.returning_customer_rate.returning_customers)} returning ·{" "}
+                {formatInt(data.cards.returning_customer_rate.first_time_customers)} first-time
               </p>
               <TimeSeriesChart
                 title="Returning customer rate over time"
@@ -351,6 +356,7 @@ export default async function AnalyticsOverviewPage({
                   .filter((p) => p.returning_customer_rate !== null)
                   .map((p) => ({ label: p.date, value: (p.returning_customer_rate ?? 0) * 100 }))}
                 formatValue={(v) => `${Math.round(v)}%`}
+                maxY={100}
                 height={145}
               />
             </Card>
@@ -363,6 +369,7 @@ export default async function AnalyticsOverviewPage({
               actions={
                 <Link
                   href={`/reports/sales-by-product${rangeOnlyQuery}`}
+                  prefetch={false}
                   className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg"
                 >
                   View report
@@ -375,7 +382,7 @@ export default async function AnalyticsOverviewPage({
                   id: p.product_id ?? `${p.product_title}-${idx}`,
                   label: p.product_title,
                   value: p.units_sold,
-                  formattedValue: `${p.units_sold.toLocaleString("en-US")} units`,
+                  formattedValue: `${formatInt(p.units_sold)} units`,
                   sublabel: fmtMoney(p.net_sales),
                 }))}
                 emptyLabel="No product sales in this date range"
@@ -387,6 +394,7 @@ export default async function AnalyticsOverviewPage({
               actions={
                 <Link
                   href={`/reports/sales-by-channel${rangeOnlyQuery}`}
+                  prefetch={false}
                   className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg"
                 >
                   View report
@@ -402,7 +410,7 @@ export default async function AnalyticsOverviewPage({
                   badgeTone: c.channel_type === "agent" ? "info" : undefined,
                   value: c.total_sales,
                   formattedValue: fmtMoney(c.total_sales),
-                  sublabel: `${c.orders} ${c.orders === 1 ? "order" : "orders"}`,
+                  sublabel: `${formatInt(c.orders)} ${c.orders === 1 ? "order" : "orders"}`,
                 }))}
                 emptyLabel="No channel sales in this date range"
               />
@@ -416,6 +424,7 @@ export default async function AnalyticsOverviewPage({
             actions={
               <Link
                 href={`/reports/sessions${reportLinkQuery}`}
+                prefetch={false}
                 className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg"
               >
                 View report
@@ -425,12 +434,12 @@ export default async function AnalyticsOverviewPage({
           >
             <div className="mb-3 flex flex-wrap items-baseline gap-2.5">
               <p className="text-2xl font-semibold tracking-tight text-fg tabular-nums" data-testid="metric-sessions">
-                {data.cards.sessions.sessions.toLocaleString("en-US")}
+                {formatInt(data.cards.sessions.sessions)}
               </p>
               <DeltaBadge delta={data.cards.sessions.delta} />
               {data.cards.sessions.comparison_sessions !== null && (
-                <span className="text-xs text-muted">
-                  vs {data.cards.sessions.comparison_sessions.toLocaleString("en-US")} prior
+                <span className="text-xs text-muted tabular-nums">
+                  vs {formatInt(data.cards.sessions.comparison_sessions)} prior
                 </span>
               )}
             </div>

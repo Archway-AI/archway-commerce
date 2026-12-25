@@ -36,6 +36,7 @@ export function avalaraTaxProvider({ environment, accountId, licenseKey, company
         customerCode: "guest", referenceCode: doc.parent, addresses: { singleLocation: { ...address, region: state } },
         lines: doc.lines.map(l => ({
           number: l.reference, quantity: l.quantity, amount: fromMinor(l.amountMinor, doc.currency), taxIncluded: doc.inclusive,
+          ...(l.taxCode && { taxCode: l.taxCode }),
           ...(l.reference === "shipping" && { taxCode: "FR020100" }),
           ...(l.creditTax !== undefined && { taxOverride: { type: "TaxAmount", taxDate: doc.date, taxAmount: fromMinor(l.creditTax, doc.currency), reason: "Refund" } }),
         })),

@@ -2,6 +2,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { NextResponse } from "next/server";
 import { cache } from "react";
+import { consoleLoginSettings } from "./console-login.ts";
 import { authenticateConsoleRequest, consoleOidcSettings, jwksKeySource, type ConsoleIdentity, type KeySource } from "./console-oidc.ts";
 import { sessionState } from "./engine.ts";
 import { SESSION_COOKIE_NAME, unsealSession, type Principal, type SessionData } from "./session.ts";
@@ -25,20 +26,28 @@ export async function getPrincipal(): Promise<Principal | null> {
 }
 
 /**
+ * Server-only: reads and validates the encrypted session cookie without hitting the engine.
+ * Only safe when the caller will immediately forward the session to the engine (which enforces revocation on every request).
+ */
+export const getLocalSession = cache(async (): Promise<SessionData | null> => {
+  const store = await cookies();
+  return unsealSession(store.get(SESSION_COOKIE_NAME)?.value);
+});
+
+/**
  * Server-only: reads both principal metadata and the staff key for engine API calls. Never pass `key` to client components.
  * A cookie is only a session while the engine has no record of its sign-out: null once it was signed out, and SessionCheckUnavailable when the
  * engine cannot be asked. Checked once per render.
  */
 export const getServerSession = cache(async (): Promise<SessionData | null> => {
-  const store = await cookies();
-  const session = unsealSession(store.get(SESSION_COOKIE_NAME)?.value);
+  const session = await getLocalSession();
   if (!session) return null;
   const state = await sessionState(session);
   if (state === "unknown") throw new SessionCheckUnavailable();
   return state === "live" ? session : null;
 });
 
-/** Server-only guard for authenticated admin pages; redirects unauthenticated visitors to /sign-in. */
+/** Server-only guard for authenticated admin pages; auto-starts Console OIDC when enabled, else redirects to /sign-in. */
 export async function requireServerSession(): Promise<SessionData> {
   let session: SessionData | null;
   try {
@@ -47,12 +56,30 @@ export async function requireServerSession(): Promise<SessionData> {
     if (error instanceof SessionCheckUnavailable) redirect("/sign-in?session=unconfirmed");
     throw error;
   }
-  if (!session) redirect("/sign-in");
+  if (!session) {
+    let consoleLogin: ReturnType<typeof consoleLoginSettings> = null;
+    try {
+      consoleLogin = consoleLoginSettings();
+    } catch {
+      // Misconfigured Console OIDC falls back to the standalone sign-in screen.
+    }
+    redirect(consoleLogin ? "/api/auth/console/start" : "/sign-in");
+  }
   return session;
 }
 
-/** For route handlers: the session, or the answer to send instead (401 when signed out, 503 when the session cannot be checked). */
-export async function routeSession(signedOutMessage = "Not signed in."): Promise<SessionData | NextResponse> {
+/**
+ * For route handlers: the session, or the answer to send instead (401 when signed out, 503 when the session cannot be checked).
+ * Pass `{ verifyUpstream: true }` when the handler immediately forwards the request to the engine (which validates key + revocation itself),
+ * avoiding a duplicate GET /session round-trip on every proxy call.
+ */
+export async function routeSession(
+  signedOutMessage = "Not signed in.",
+  opts?: { verifyUpstream?: boolean },
+): Promise<SessionData | NextResponse> {
+  if (opts?.verifyUpstream) {
+    return (await getLocalSession()) ?? NextResponse.json({ error: signedOutMessage }, { status: 401 });
+  }
   try {
     return (await getServerSession()) ?? NextResponse.json({ error: signedOutMessage }, { status: 401 });
   } catch (error) {

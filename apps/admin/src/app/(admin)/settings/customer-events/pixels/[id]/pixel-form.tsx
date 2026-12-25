@@ -2,8 +2,9 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { CheckCircle2, AlertTriangle, XCircle, Play } from "lucide-react";
 import { callAdminApi } from "../../../../../../components/admin-api.ts";
-import { CheckboxRow, Field, RadioGroup, SaveNotice, TextInput, saveSettings, saveVersioned, useHeldVersions, useSettingsForm, type SaveOutcome } from "../../../../../../components/settings-kit.tsx";
+import { CheckboxRow, Field, RadioGroup, SaveNotice, SelectInput, TextInput, saveSettings, saveVersioned, useHeldVersions, useSettingsForm, type SaveOutcome } from "../../../../../../components/settings-kit.tsx";
 import { SectionCard } from "../../../../../../components/settings-screen.tsx";
 import { SaveBar } from "../../../../../../components/save-bar.tsx";
 import { Button } from "../../../../../../components/ui/button.tsx";
@@ -66,6 +67,42 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
   const err = form.fieldErrors;
   const [action, setAction] = useState<SaveOutcome | null>(null);
   const [busy, setBusy] = useState(false);
+  const [testEvent, setTestEvent] = useState("checkout_completed");
+  const [testDomain, setTestDomain] = useState("");
+  const [testConsent, setTestConsent] = useState({ analytics: true, marketing: true, preferences: false, saleOfData: false });
+  const [testing, setTesting] = useState(false);
+  const [testError, setTestError] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    wouldFire: boolean;
+    eventName: string;
+    subscribedEvents: string[];
+    syntaxError: string | null;
+    checks: { id: string; label: string; status: "pass" | "warn" | "fail"; detail: string }[];
+  } | null>(null);
+
+  async function runPixelTest() {
+    if (!pixel) return;
+    setTesting(true);
+    setTestError(null);
+    try {
+      const res = await callAdminApi<NonNullable<typeof testResult>>(`/custom-pixels/${pixel.id}/test`, {
+        method: "POST",
+        body: {
+          eventName: testEvent,
+          ...(testDomain.trim() ? { domain: testDomain.trim() } : {}),
+          consent: testConsent,
+        },
+      });
+      if (!res.ok || !res.data) {
+        setTestError(res.error ?? "Could not run pixel test.");
+      } else {
+        setTestResult(res.data);
+      }
+    } finally {
+      setTesting(false);
+    }
+  }
 
   const run = async (path: string, method: "POST" | "DELETE") => {
     if (!pixel) return;
@@ -168,6 +205,72 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
           </div>
         )}
       </SectionCard>
+
+      {pixel && (
+        <SectionCard
+          title="Test pixel"
+          description="Simulate a storefront or checkout event against this saved pixel's syntax, privacy rules, and allowed domains."
+          actions={
+            <Button type="button" size="sm" variant="secondary" disabled={testing || form.dirty} onClick={() => void runPixelTest()} data-testid="run-pixel-test">
+              <Play className="mr-1.5 size-3.5" aria-hidden />
+              {testing ? "Testing..." : "Run test"}
+            </Button>
+          }
+        >
+          {form.dirty && <p className="mb-2 text-xs text-muted">Save your changes before testing.</p>}
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field id="test-pixel-event" label="Sample event">
+              <SelectInput
+                id="test-pixel-event"
+                value={testEvent}
+                onChange={setTestEvent}
+                options={[
+                  { value: "checkout_completed", label: "checkout_completed" },
+                  { value: "checkout_started", label: "checkout_started" },
+                  { value: "payment_info_submitted", label: "payment_info_submitted" },
+                  { value: "product_added_to_cart", label: "product_added_to_cart" },
+                  { value: "page_viewed", label: "page_viewed" },
+                ]}
+              />
+            </Field>
+            <Field id="test-pixel-domain" label="Test outbound domain (optional)">
+              <TextInput id="test-pixel-domain" value={testDomain} onChange={setTestDomain} placeholder="connect.facebook.net" />
+            </Field>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-4">
+            <CheckboxRow id="test-consent-analytics" checked={testConsent.analytics} onChange={(x) => setTestConsent((c) => ({ ...c, analytics: x }))} label="Analytics consent" />
+            <CheckboxRow id="test-consent-marketing" checked={testConsent.marketing} onChange={(x) => setTestConsent((c) => ({ ...c, marketing: x }))} label="Marketing consent" />
+            <CheckboxRow id="test-consent-preferences" checked={testConsent.preferences} onChange={(x) => setTestConsent((c) => ({ ...c, preferences: x }))} label="Preferences consent" />
+          </div>
+          {testError && <p role="alert" className="mt-3 text-xs text-danger">{testError}</p>}
+          {testResult && (
+            <div className="mt-3 space-y-2 rounded-[var(--radius-md)] border border-line bg-bg p-3 text-xs" data-testid="pixel-test-results">
+              <p className="font-semibold text-fg">
+                {testResult.wouldFire
+                  ? `Ready to fire on ${testResult.eventName}`
+                  : `Would not fire on ${testResult.eventName}`}
+              </p>
+              <ul className="space-y-1.5">
+                {testResult.checks.map((c) => (
+                  <li key={c.id} className="flex items-start gap-2">
+                    {c.status === "pass" ? (
+                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-fg" aria-hidden />
+                    ) : c.status === "warn" ? (
+                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-muted" aria-hidden />
+                    ) : (
+                      <XCircle className="mt-0.5 size-3.5 shrink-0 text-danger" aria-hidden />
+                    )}
+                    <div>
+                      <span className="font-medium text-fg">{c.label}: </span>
+                      <span className="text-muted">{c.detail}</span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </SectionCard>
+      )}
     </div>
   );
 }

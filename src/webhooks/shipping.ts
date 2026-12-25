@@ -12,7 +12,7 @@
 //
 // Every read and write is bound to the addressed shop (withOrg, withTx { orgId }). A delivery that names nothing of the shop's, or that was recorded
 // before, answers 200 so the provider does not retry it for ever; a delivery that does not verify answers 401.
-import { sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { UserError, WriteError } from "../admin/input.ts";
@@ -22,7 +22,7 @@ import { shippingAccountOrg } from "../db/preorg.ts";
 import type { EmailDeps } from "../email/config.ts";
 import { deliverEmailsInBackground } from "../email/deliver.ts";
 import { deliverWebhooksInBackground, type EventsConfig } from "../events/webhooks.ts";
-import { parseEasyPostAccountEvent, parseEasyPostWebhook, verifyEasyPostWebhook } from "../fulfillment/adapters/easypost-tracking.ts";
+import { parseEasyPostAccountEvent, parseEasyPostAdjustment, parseEasyPostWebhook, verifyEasyPostWebhook } from "../fulfillment/adapters/easypost-tracking.ts";
 import { parseShipBobWebhook, verifyShipBobWebhook } from "../fulfillment/adapters/shipbob.ts";
 import { parseShipEngineWebhook, verifyShipEngineWebhook } from "../fulfillment/adapters/shipengine-tracking.ts";
 import { fetchShipStationShipNotify, parseShipStationWebhook, verifyShipStationWebhook, verifyShipStationWebhookToken } from "../fulfillment/adapters/shipstation.ts";
@@ -30,6 +30,10 @@ import { carrierByCompany, detectCarrier, normalizeNumber } from "../fulfillment
 import { MAX_EVENT_SKEW_MS, recordShipmentEvent } from "../fulfillment/events.ts";
 import type { EventInput } from "../fulfillment/events.ts";
 import { recordManagedRefund } from "../fulfillment/labels.ts";
+import { MANAGED, recordCarrierAdjustment } from "../fulfillment/label-ledger.ts";
+import { shippingLabels } from "../db/schema.ts";
+import { CurrencyError } from "../money/currencies.ts";
+import { toMinor } from "../money/money.ts";
 import { FulfillmentPortError } from "../fulfillment/port.ts";
 import type { Tracking } from "../fulfillment/port.ts";
 import { lockFulfillment, providerTracking, updateFulfillment } from "../fulfillment/service.ts";
@@ -233,6 +237,34 @@ export function shippingWebhookRoutes(db: Db, email?: EmailDeps, outbox?: () => 
   }
 
   /**
+   * A carrier's postage adjustment, from a verified EasyPost event, for the shop's purchased label through `provider` that the shipment names: one ledger entry
+   * per adjustment (src/fulfillment/label-ledger.ts recordCarrierAdjustment), so a repeated delivery changes nothing. An event that names no label of the shop's,
+   * or an amount the label's currency cannot hold, is acknowledged and changes nothing.
+   */
+  async function recordAdjustment(c: Context, orgId: string, provider: string, adjustment: NonNullable<ReturnType<typeof parseEasyPostAdjustment>>) {
+    const done = await withTx(db, async (tx) => {
+      const [label] = await tx.select().from(shippingLabels).where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.provider, provider),
+        or(eq(shippingLabels.providerLabelId, adjustment.providerLabelId), eq(shippingLabels.providerShipmentId, adjustment.providerLabelId)),
+        inArray(shippingLabels.status, ["purchased", "purchased_unreadable"]))).for("update");
+      if (!label) return null;
+      // An adjustment in a currency the label was not bought in is not one this ledger can hold: acknowledged, so the carrier does not send it for ever.
+      if (adjustment.currency && label.currency && adjustment.currency !== label.currency) return null;
+      let amountMinor: bigint;
+      try { amountMinor = toMinor(adjustment.amount, label.currency ?? adjustment.currency ?? ""); }
+      catch (error) {
+        if (error instanceof CurrencyError) return null;
+        throw error;
+      }
+      if (amountMinor === 0n) return null;
+      return recordCarrierAdjustment(tx, label, { amountMinor, currency: adjustment.currency, providerReference: adjustment.reference, reason: adjustment.reason,
+        declaredWeightGrams: adjustment.declaredWeightGrams, actualWeightGrams: adjustment.actualWeightGrams });
+    }, { orgId });
+    if (!done) return c.json(ignored);
+    if (done.created) sendQueued(orgId);
+    return c.json({ ok: true, adjusted: done.created });
+  }
+
+  /**
    * POST /webhooks/shipping/platform/:provider: Archway Shipping's managed accounts (src/fulfillment/managed-shipping.ts). One endpoint serves every
    * shop, so the platform's own secret verifies the delivery first, and only then does the account the event names (user_id and mode) name the shop.
    * An event that names no managed account is acknowledged and changes nothing.
@@ -259,6 +291,8 @@ export function shippingWebhookRoutes(db: Db, email?: EmailDeps, outbox?: () => 
         if (voided) sendQueued(orgId);
         return c.json({ ok: true, voided });
       }
+      const adjustment = parseEasyPostAdjustment(payload);
+      if (adjustment) return recordAdjustment(c, orgId, MANAGED, adjustment);
       const input = parseEasyPostWebhook(payload);
       return input?.events.length ? recordTracking(c, orgId, "archway_shipping", input) : c.json(ignored);
     });
@@ -283,6 +317,10 @@ export function shippingWebhookRoutes(db: Db, email?: EmailDeps, outbox?: () => 
     let payload: unknown;
     try { payload = JSON.parse(raw.toString("utf8")); }
     catch { return c.json({ error: "invalid JSON" }, 400); }
+    if (provider === "easypost") {
+      const adjustment = parseEasyPostAdjustment(payload);
+      if (adjustment) return withOrg(orgId, () => recordAdjustment(c, orgId, "easypost", adjustment));
+    }
     const input = adapter.parse(payload);
     if (!input?.events.length) return c.json(ignored);
 

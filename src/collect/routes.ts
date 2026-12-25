@@ -7,6 +7,7 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import type { Db } from "../db/client.ts";
 import { resolveByStorefrontToken } from "../shop/resolve.ts";
+import { readPrivacySettings } from "../shop/privacy-settings.ts";
 import { events } from "../db/schema.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
 import { respondError } from "../http/errors.ts";
@@ -45,6 +46,15 @@ export function collectRoutes(db: Db, now: () => Date = () => new Date(), opts: 
   const perClient = limiter({ name: "collect", max: 600, windowMs: 60_000 });
   app.use("*", orgScope());
   app.post("/api/consent", (c) => recordConsent(c, db, now(), opts.orgId));
+  app.get("/api/privacy-settings", async (c: Context) => {
+    const token = c.req.header("X-Shopify-Storefront-Access-Token") ?? c.req.header("Shopify-Storefront-Private-Token") ?? c.req.query("token") ?? undefined;
+    const orgId = opts.orgId ?? await resolveByStorefrontToken(db, token);
+    if (!orgId) return c.json({ error: "unknown storefront access token" }, 401);
+    bindOrg(orgId);
+    const settings = await readPrivacySettings(db, orgId);
+    c.header("Cache-Control", "public, max-age=60");
+    return c.json(settings);
+  });
   app.post("/api/collect", async (c: Context) => {
     try {
       const text = await readBoundedText(c.req.raw, MAX_BODY_BYTES);

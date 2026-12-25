@@ -2,7 +2,7 @@
 // An init script deletes both before any page script runs, so a page that calls either one fails here the way it fails in an old browser.
 // Next ships its own URL.canParse polyfill and adds it back, so only URL.parse is asserted to stay missing.
 import { expect, test, type Page } from "@playwright/test";
-import { loadFixture, signIn } from "./helpers.ts";
+import { loadFixture, openSettings, signIn } from "./helpers.ts";
 
 const COULD_NOT_LOAD = /This page couldn.t load/i;
 
@@ -29,8 +29,7 @@ for (const width of [1440, 390]) {
       await expect(page.getByRole("heading", { name: "Orders", level: 1 })).toBeVisible();
       await expect(page.getByText(COULD_NOT_LOAD)).toHaveCount(0);
 
-      if (width === 390) await page.getByRole("button", { name: /open (menu|navigation|sidebar)/i }).click();
-      await page.getByRole("navigation", { name: "Primary" }).getByRole("link", { name: "Settings", exact: true }).click();
+      await openSettings(page);
       const settings = page.getByRole("navigation", { name: "Settings", exact: true });
       await expect(settings).toBeVisible();
       await expect(page.getByText(COULD_NOT_LOAD)).toHaveCount(0);
@@ -38,9 +37,9 @@ for (const width of [1440, 390]) {
       await expect(page.getByRole("heading", { name: "Payments", level: 1 })).toBeVisible();
 
       // The in-page Settings control returns to the page the user came from, with its query and fragment.
-      if (width === 390) await page.getByRole("link", { name: "Settings", exact: true }).click();
-      await expect(settings.getByRole("link", { name: "Back to admin", exact: true })).toHaveAttribute("href", "/orders?status=open#order-list");
-      await settings.getByRole("link", { name: "Back to admin", exact: true }).click();
+      if (width === 390) await page.getByRole("link", { name: "Back to Settings", exact: true }).click();
+      await expect(page.getByRole("link", { name: "Back to admin", exact: true })).toHaveAttribute("href", "/orders?status=open#order-list");
+      await page.getByRole("link", { name: "Back to admin", exact: true }).click();
       await expect(page).toHaveURL(/\/orders\?status=open#order-list$/);
       await expect(page.getByRole("heading", { name: "Orders", level: 1 })).toBeVisible();
 

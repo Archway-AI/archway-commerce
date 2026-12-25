@@ -67,6 +67,7 @@ export type VerifiedCustomer = {
 
 export type PricingInputs = {
   automatic: EngineDiscount[];
+  /** Enabled functions inside their schedule window, every target: src/functions/apply.ts runs each where its target belongs. */
   functions: EnabledDiscountFunction[];
   customer: NonNullable<EngineRequest["customer"]>;
   verifiedCustomer?: VerifiedCustomer | null;
@@ -128,7 +129,7 @@ const DISCOUNT_FIELDS = allColumns(discountCodes);
 
 /**
  * The shop's own pricing settings in one statement, so one snapshot: its row, its active shipping zones and rates, its automatic discounts that have
- * not ended, and its enabled discount functions (in creation order). Each list keeps the rows and order its own select returned (packed-rows.ts).
+ * not ended, and its enabled functions of every target that are inside their schedule window at `now` (in creation order). Each list keeps the rows and order its own select returned (packed-rows.ts).
  */
 type ShopPricing = Record<"shop" | "zones" | "rates" | "automatic" | "functions", (string | null)[][]> & { known: string | null; profiled: [productId: string, profileId: string][]; general: string | null };
 // db/0831: `profiled` is the cart's products that are in a custom shipping profile, and `general` the row naming the general profile, if any. Both
@@ -141,7 +142,7 @@ const readPricing = prepared<[orgId: string, now: Date, email: string | null, va
     coalesce((select json_agg(${packRow(DISCOUNT_FIELDS)}) from base.cm__discount_codes
       where org_id = $1 and method = 'automatic' and active and (ends_at is null or ends_at > $2)), '[]') as automatic,
     coalesce((select json_agg(${packRow(DISCOUNT_FUNCTION_FIELDS)} order by created_at, id) from base.cm__functions
-      where org_id = $1 and enabled and target = 'cart.lines.discounts.generate.run'), '[]') as functions,
+      where org_id = $1 and enabled and (starts_at is null or starts_at <= $2) and (ends_at is null or ends_at > $2)), '[]') as functions,
     (select id from base.cm__customers where org_id = $1 and email = $3 limit 1) as known,
     coalesce((select json_agg(json_build_array(spp.product_id, spp.profile_id) order by spp.product_id) from base.cm__shipping_profile_products spp
       join base.cm__shipping_profiles sp on sp.org_id = spp.org_id and sp.id = spp.profile_id and not sp.is_default

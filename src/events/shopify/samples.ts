@@ -211,11 +211,15 @@ export const SAMPLES: Record<string, unknown> = {
   "products/create": PRODUCT,
   "products/update": PRODUCT,
   "products/delete": { id: ID },
+  "variants/in_stock": variant(1000000021, 1, "Small", "10.00"),
   "collections/create": COLLECTION,
   "collections/update": COLLECTION,
+  "product_publications/update": { product_id: ID, admin_graphql_api_id: gid("Product"), channel: "google", published: true },
+  "collection_publications/update": { collection_id: ID, admin_graphql_api_id: gid("Collection"), channel: "google", published: true },
   "collections/delete": { id: ID, published_scope: "web", admin_graphql_api_id: gid("Collection") },
   "inventory_levels/update": { inventory_item_id: ID, location_id: ID, available: 10, updated_at: AT, admin_graphql_api_id: `${gid("InventoryLevel")}?inventory_item_id=${ID}` },
   "inventory_transfers/cancel": { id: gid("InventoryTransfer"), happened_at: AT, origin: { id: gid("Location") }, destination: { id: gid("Location", 1000000002) }, status: "CANCELED" },
+  "inventory_shipments/create": { id: gid("InventoryShipment"), happened_at: AT, transfer: { id: gid("InventoryTransfer") }, status: "DRAFT" },
   "locations/create": LOCATION,
   "locations/update": LOCATION,
   "locations/deactivate": { ...LOCATION, active: false },
@@ -265,6 +269,14 @@ export const SAMPLES: Record<string, unknown> = {
   },
   "fulfillment_orders/fulfillment_request_accepted": { fulfillment_order: fulfillmentOrder("in_progress", { request_status: "accepted" }), message: "Example message" },
   "fulfillment_orders/fulfillment_request_rejected": { fulfillment_order: fulfillmentOrder("open", { request_status: "rejected" }), message: "Example message" },
+  "shipping_labels/carrier_adjustment": { id: gid("ShippingLabelLedgerEntry"), label_id: gid("ShippingLabel"), order_id: gid("Order"), fulfillment_id: null, currency: "USD", carrier_cost: "1.25", platform_fee: "0.06", billed: "1.31", billing_mode: "platform_consolidated", provider_reference: "adj_example", reason: "Reweighed by the carrier", declared_weight_grams: 454, actual_weight_grams: 680 },
+  "fulfillment_orders/cancellation_request_submitted": {
+    fulfillment_order: fulfillmentOrder("open", { request_status: "cancellation_requested" }),
+    fulfillment_order_merchant_request: { id: gid("FulfillmentOrderMerchantRequest"), message: "Example message", kind: "CANCELLATION_REQUEST" },
+  },
+  "fulfillment_orders/cancellation_request_accepted": { fulfillment_order: fulfillmentOrder("open", { request_status: "cancellation_accepted" }), message: "Example message" },
+  "fulfillment_orders/cancellation_request_rejected": { fulfillment_order: fulfillmentOrder("open", { request_status: "cancellation_rejected" }), message: "Example message" },
+  "fulfillment_orders/fulfillment_service_failed_to_complete": { fulfillment_order: fulfillmentOrder("incomplete", { request_status: "closed" }), message: "Example message" },
 
   "returns/request": RETURN_REQUESTED,
   "returns/approve": {
@@ -300,6 +312,7 @@ export const SAMPLES: Record<string, unknown> = {
 
   "shop/update": SHOP,
   "app/uninstalled": SHOP,
+  "bulk_operations/finish": { admin_graphql_api_id: gid("BulkOperation"), completed_at: AT, created_at: AT, error_code: null, status: "completed", type: "query" },
   "app/scopes_update": {
     id: ID, admin_graphql_api_id: gid("AppInstallation"), shop_id: gid("Shop"), previous: ["read_products"], current: ["read_products", "write_products"], updated_at: AT,
   },
@@ -308,6 +321,9 @@ export const SAMPLES: Record<string, unknown> = {
   "markets/delete": { id: ID },
   "discounts/create": DISCOUNT,
   "discounts/update": DISCOUNT,
+  // Shopify 2026-10: one code per event.
+  "discounts/redeemcode_added": { admin_graphql_api_id: gid("DiscountCodeNode"), redeem_code: { id: gid("DiscountRedeemCode"), code: "code1" }, updated_at: AT },
+  "discounts/redeemcode_removed": { admin_graphql_api_id: gid("DiscountCodeNode"), redeem_code: { id: gid("DiscountRedeemCode"), code: "code1" }, updated_at: AT },
   "discounts/delete": { admin_graphql_api_id: gid("DiscountCodeNode"), deleted_at: AT },
 
   "selling_plan_groups/create": SELLING_PLAN_GROUP,

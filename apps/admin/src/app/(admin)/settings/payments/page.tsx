@@ -30,6 +30,13 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
   if (!res.ok) return <SettingsFrame title="Payments"><LoadError what="Payment settings" /></SettingsFrame>;
   const { provider, methods } = res.data;
   const manual = methods.find((m) => m.id === "manual");
+  const liveOff = provider.mode === "live" && !provider.livePaymentsAllowed;
+  const shownProblems = (provider.problems ?? []).filter(
+    (problem) =>
+      !(liveOff && problem === "Live payments are off for this deployment.") &&
+      problem !== res.data.connect?.banner &&
+      problem !== res.data.paypalConnect?.banner,
+  );
 
   return (
     <SettingsFrame title="Payments">
@@ -41,7 +48,8 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
           {provider.usable ? <Pill tone="success">Accepting payments</Pill> : provider.connected ? <Pill tone="warning">Not accepting payments</Pill> : <Pill tone="warning">Not set up</Pill>}
           {provider.mode === "live" ? <Pill tone="info">Live</Pill> : provider.mode === "test" ? <Pill>Test mode</Pill> : null}
         </div>
-        {provider.mode === "live" && !provider.livePaymentsAllowed && <p className="text-xs text-warning">Live payments are turned off where this store is hosted, so the live key is not used yet.</p>}
+        {liveOff && <p className="text-xs text-warning">Live payments are turned off where this store is hosted, so the live key is not used yet.</p>}
+        {shownProblems.map((problem) => <p key={problem} className="text-xs text-warning">{problem}</p>)}
         {provider.mode === "test" && <p className="text-xs text-muted">Test mode takes no real money.</p>}
         <SummaryList>
           <PaymentMethodsRow methods={methods} />

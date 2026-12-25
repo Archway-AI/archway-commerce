@@ -583,6 +583,20 @@ export async function renderOrderPaymentNotification(db: Db, orgId: string, m: O
   return deliver(db, orgId, m.handle, context, at);
 }
 
+export async function renderBackInStockNotification(
+  db: Db,
+  orgId: string,
+  m: { shopName?: string; productTitle: string; variantTitle: string | null; productUrl?: string },
+  at: Delivery = {},
+): Promise<DeliveredRender> {
+  const shop = await shopContext(db, orgId, m.shopName ?? "");
+  return deliver(db, orgId, "back_in_stock", {
+    shop,
+    product: { title: m.productTitle, url: httpLink(m.productUrl) },
+    variant: { title: m.variantTitle && m.variantTitle !== "Default Title" ? m.variantTitle : "" },
+  }, at);
+}
+
 export async function renderStaffLowStockNotification(
   db: Db,
   orgId: string,
@@ -620,3 +634,26 @@ export async function renderStaffNewDraftOrderNotification(
     draft_order: { name: m.name, total_price: minorAsNumber(m.totalMinor), line_items },
   }, at);
 }
+
+/** The handles whose mail a person or a customer action asks for one message at a time (src/email/topics.ts TRIGGERED_TOPICS). */
+export type TriggeredHandle =
+  | "order_link" | "payment_reminder" | "gift_card_receipt" | "contact_customer" | "customer_email_change_confirmation"
+  | "customer_marketing_confirmation" | "customer_payment_method_update_request";
+
+/**
+ * One triggered notification through the shop's template: `values` are the template's own variables (src/notifications/catalogue.ts),
+ * given here as plain JSON; links are checked to be http(s) so a stored value cannot become a script URL.
+ */
+export async function renderTriggeredNotification(
+  db: Db,
+  orgId: string,
+  handle: TriggeredHandle,
+  values: Record<string, unknown>,
+  at: Delivery = {},
+  opts: { shopName?: string; currency?: string } = {},
+): Promise<DeliveredRender> {
+  const shop = await shopContext(db, orgId, opts.shopName ?? "", opts.currency);
+  return deliver(db, orgId, handle, { shop, currency: shop.currency, ...values }, at);
+}
+
+export { httpLink };

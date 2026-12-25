@@ -23,12 +23,12 @@ const statusLabel = (s: string) => s[0]!.toUpperCase() + s.slice(1);
 
 export default async function ApprovalsPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const session = await requireServerSession();
-  const timeZone = await getShopTimezone(session);
   const params = flat(await searchParams);
   const status = (STATUSES as readonly string[]).includes(params.status ?? "") ? params.status! : "all";
-  const [res, views] = await Promise.all([
+  const [res, views, timeZone] = await Promise.all([
     engineOrgFetch<ApprovalsListResponse>(session, `/approvals?status=${encodeURIComponent(status)}`),
     savedViewsFor(session, "approvals"),
+    getShopTimezone(session),
   ]);
   let items = res.ok ? res.data.approvals : [];
   if (params.q) items = items.filter((i) => matchesNeedle(params.q!, actionLabel(i.action), i.requester.display, i.reason));

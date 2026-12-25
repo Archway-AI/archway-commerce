@@ -12,7 +12,7 @@ import { checkoutBlocksOf, readCheckoutBlocks } from "../shop/checkout-blocks.ts
 import type { ShopUrls } from "../shop/checkout-theme.ts";
 import { blockIconUrls, renderCheckoutBlocks, selectCheckoutBlocks, surveyStyle, type BlockSlot, type CheckoutBlock, type Selected } from "./blocks.ts";
 
-type Page = ProviderPage & { transport?: typeof fetch; cartId?: string; cartToken?: string; orderId?: string; smsEligible?: boolean; slots: BlockSlot[] };
+type Page = ProviderPage & { transport?: typeof fetch; cartId?: string; cartToken?: string; orderId?: string; smsEligible?: boolean; stripe?: import("./stripe.ts").StripePort; slots: BlockSlot[] };
 export type BlockPage = Awaited<ReturnType<typeof pageBlocks>>;
 
 export function blockMetadata(block: Selected, cartToken: string) {

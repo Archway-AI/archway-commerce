@@ -90,7 +90,6 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
     <Page
       title={ret.name}
       breadcrumb={[{ label: "Returns", href: "/returns" }]}
-      titleInContent
       badges={
         <span className="flex flex-wrap items-center gap-1.5">
           <PlainBadge label={status.label} tone={status.tone} />

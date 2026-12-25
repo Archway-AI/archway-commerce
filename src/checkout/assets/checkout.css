@@ -103,6 +103,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visibl
 .summary-body { padding: 0 1.25rem 1.25rem; }
 .summary-body[data-collapsed="true"] { display: none; }
 .step { margin: 0 0 1.75rem; }
+.renewal { margin: 0 0 1rem; padding: .85rem 1rem; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); font-size: .92rem; }
+.renewal strong { display: block; margin-bottom: .2rem; font-size: 1rem; }
 .slot { min-height: 2.5rem; }
 .address-slot { margin-bottom: 1rem; }
 .address-slot:empty { min-height: 0; margin-bottom: 0; }

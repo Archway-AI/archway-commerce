@@ -13,10 +13,12 @@ export type FakeSignifydFault = number | "timeout" | "lose_response" | "malforme
 
 type Case = {
   signifydId: number; orderId: string; action: SignifydAction; score: number; reason: string;
+  amount: number; currency: string;
   guarantee: "APPROVED" | "DECLINED" | "PENDING" | null; decidedAt: number;
   checkout: boolean; sale: boolean; cancelled: boolean; fulfillments: string[]; returns: string[];
 };
-type Claim = { claimId: string; orderId: string; disputeId: string; status: "SUBMITTED" | "WON" | "LOST"; updatedAt: number };
+type Claim = { signifydClaimId: number; claimId: string; orderId: string; disputeId: string; status: "PENDING" | "CLOSED"; disposition: "APPROVED" | "DECLINED" | null; updatedAt: number };
+const SHIPMENT_STATUSES = new Set(["WAITING_FOR_PICKUP", "IN_TRANSIT", "OUT_FOR_DELIVERY", "FAILED_ATTEMPT", "DELIVERED", "EXCEPTION"]);
 export type SignedWebhook = { rawBody: string; headers: Record<string, string> };
 
 function hang(signal: AbortSignal | null | undefined): Promise<never> {
@@ -76,7 +78,9 @@ export class FakeSignifyd {
     return {
       signifydId: c.signifydId, orderId: c.orderId,
       decision: { checkpointAction: c.action, score: c.score, checkpointActionReason: c.reason, createdAt: new Date(c.decidedAt).toISOString() },
-      guarantee: c.guarantee,
+      ...(c.guarantee === null ? {} : {
+        coverage: c.guarantee === "APPROVED" ? { allChargebacks: { amount: c.amount, currency: c.currency } } : {},
+      }),
     };
   }
 
@@ -85,25 +89,38 @@ export class FakeSignifyd {
     return action === "ACCEPT" ? "APPROVED" : action === "REJECT" ? "DECLINED" : "PENDING";
   }
 
-  private score(orderId: string, body: Json): [number, string] | null {
+  private score(orderId: string, body: Json, preAuth: boolean): { score: number; action: SignifydAction; amount: number; currency: string } | null {
     const purchase = (body.purchase ?? {}) as Json;
     const code = String(purchase.currency ?? "");
+    if (typeof purchase.totalPrice !== "number" || !Number.isFinite(purchase.totalPrice)) return null;
     try {
       toMinor(String(purchase.totalPrice), code);
-      for (const p of (purchase.products ?? []) as Json[]) toMinor(String(p.itemPrice), code);
+      for (const p of (purchase.products ?? []) as Json[]) {
+        if (typeof p.itemPrice !== "number" || !Number.isFinite(p.itemPrice)) return null;
+        toMinor(String(p.itemPrice), code);
+      }
     } catch { return null; }
-    if (!Array.isArray(purchase.products) || !purchase.products.length || !Array.isArray(body.transactions)) return null;
+    if (!Array.isArray(purchase.products) || !purchase.products.length || !Array.isArray(body.transactions) || !body.transactions.length) return null;
+    if (body.userAccount !== undefined) {
+      const ua = body.userAccount as Json;
+      if (typeof ua.username !== "string" || !ua.username) return null;
+    }
+    for (const tx of body.transactions as Json[]) {
+      if (typeof tx.amount !== "number" || !Number.isFinite(tx.amount)) return null;
+      if (preAuth && ("transactionId" in tx || "gatewayStatusCode" in tx || "verifications" in tx)) return null;
+      if (!preAuth && (typeof tx.transactionId !== "string" || typeof tx.gatewayStatusCode !== "string")) return null;
+    }
     const scripted = this.script.get(orderId);
     const email = String(purchase.confirmationEmail ?? "");
     const action: SignifydAction = scripted ?? (email.includes("+reject") ? "REJECT" : email.includes("+review") ? "HOLD" : "ACCEPT");
-    return [action === "ACCEPT" ? 120 : action === "HOLD" ? 520 : 940, action];
+    return { score: action === "ACCEPT" ? 120 : action === "HOLD" ? 520 : 940, action, amount: purchase.totalPrice, currency: code };
   }
 
   private route(method: string, path: string, body: Json | null): [number, object | undefined] {
     if (method === "GET") {
-      const prefix = SIGNIFYD_PATHS.decision("");
-      if (!path.startsWith(prefix)) return [404, undefined];
-      const c = this.cases.get(decodeURIComponent(path.slice(prefix.length)));
+      const match = /^\/orders\/([^/]+)\/decision$/.exec(path);
+      if (!match) return [404, undefined];
+      const c = this.cases.get(decodeURIComponent(match[1]));
       return c ? [200, this.decisionBody(c)] : [404, undefined];
     }
     const b = body!;
@@ -112,7 +129,7 @@ export class FakeSignifyd {
     if (path === SIGNIFYD_PATHS.checkout || path === SIGNIFYD_PATHS.sale) {
       const preAuth = path === SIGNIFYD_PATHS.checkout;
       if (preAuth && b.checkoutId !== orderId) return [400, { messages: ["checkoutId is required"] }];
-      const scored = this.score(orderId, b);
+      const scored = this.score(orderId, b, preAuth);
       if (!scored) return [400, { messages: ["invalid purchase"] }];
       const existing = this.cases.get(orderId);
       if (existing) {
@@ -122,10 +139,10 @@ export class FakeSignifyd {
         if (preAuth) existing.checkout = true; else existing.sale = true;
         return [200, this.decisionBody(existing)];
       }
-      const [score, action] = scored;
       const c: Case = {
-        signifydId: ++this.seq, orderId, action: action as SignifydAction, score, reason: `SIGNIFYD_${action}`,
-        guarantee: this.guaranteeFor(action as SignifydAction), decidedAt: this.tick(),
+        signifydId: ++this.seq, orderId, action: scored.action, score: scored.score, reason: `SIGNIFYD_${scored.action}`,
+        amount: scored.amount, currency: scored.currency,
+        guarantee: this.guaranteeFor(scored.action), decidedAt: this.tick(),
         checkout: preAuth, sale: !preAuth, cancelled: false, fulfillments: [], returns: [],
       };
       this.cases.set(orderId, c);
@@ -134,32 +151,38 @@ export class FakeSignifyd {
     const c = this.cases.get(orderId);
     if (!c) return [404, undefined];
     if (path === SIGNIFYD_PATHS.fulfillment) {
+      if (b.fulfillmentStatus === "CANCELED") {
+        c.cancelled = true;
+        return [200, { orderId, shipmentIds: c.fulfillments }];
+      }
       if (!c.sale) return [409, { messages: ["no sale for this order"] }];
       if (c.cancelled) return [409, { messages: ["order cancelled"] }];
       const items = Array.isArray(b.fulfillments) ? (b.fulfillments as Json[]) : [];
-      if (!items.length || items.some(f => typeof f.fulfillmentId !== "string")) return [400, undefined];
-      for (const f of items) if (!c.fulfillments.includes(String(f.fulfillmentId))) c.fulfillments.push(String(f.fulfillmentId));
-      return [200, {}];
+      if (!items.length || items.some(f => typeof f.shipmentId !== "string" || !SHIPMENT_STATUSES.has(String(f.shipmentStatus)))) return [400, undefined];
+      for (const f of items) if (!c.fulfillments.includes(String(f.shipmentId))) c.fulfillments.push(String(f.shipmentId));
+      return [200, { orderId, shipmentIds: c.fulfillments }];
     }
     if (path === SIGNIFYD_PATHS.return) {
-      if (!c.sale || typeof b.returnId !== "string") return [400, undefined];
+      if (!c.sale || typeof b.returnId !== "string" || b.returnStatus !== "REFUNDED") return [400, undefined];
       const refund = (b.refund ?? {}) as Json;
+      if (typeof refund.amount !== "number" || !Number.isFinite(refund.amount)) return [400, undefined];
       try { if (toMinor(String(refund.amount), String(refund.currency)) <= 0n) return [400, undefined]; } catch { return [400, undefined]; }
       if (!c.returns.includes(b.returnId)) c.returns.push(b.returnId);
-      return [200, {}];
-    }
-    if (path === SIGNIFYD_PATHS.cancellation) {
-      c.cancelled = true;
-      return [200, {}];
+      return [200, { orderId, returnId: b.returnId }];
     }
     if (path === SIGNIFYD_PATHS.claim) {
       if (c.guarantee !== "APPROVED") return [400, { messages: ["order has no approved guarantee"] }];
-      if (typeof b.chargebackRef !== "string" || !b.chargebackRef) return [400, undefined];
-      const prior = [...this.claims.values()].find(cl => cl.orderId === orderId && cl.disputeId === b.chargebackRef);
-      if (prior) return [200, { claimId: prior.claimId, orderId, status: prior.status }];
-      const claim: Claim = { claimId: `claim_${++this.seq}`, orderId, disputeId: b.chargebackRef, status: "SUBMITTED", updatedAt: this.tick() };
+      const chargeback = (b.chargeback ?? {}) as Json;
+      const reason = (chargeback.reason ?? {}) as Json;
+      if (typeof b.chargebackId !== "string" || !b.chargebackId || typeof reason.processorReasonDescription !== "string" || !reason.processorReasonDescription.trim()) return [400, undefined];
+      const prior = [...this.claims.values()].find(cl => cl.orderId === orderId && cl.disputeId === b.chargebackId);
+      if (prior) {
+        return [200, { orderId, signifydId: c.signifydId, chargebackCaseSummary: { chargebackSummary: {}, claimSummary: { signifydClaimId: prior.signifydClaimId, status: prior.status, ...(prior.disposition ? { disposition: prior.disposition } : {}) } } }];
+      }
+      const signifydClaimId = ++this.seq;
+      const claim: Claim = { signifydClaimId, claimId: String(signifydClaimId), orderId, disputeId: b.chargebackId, status: "PENDING", disposition: null, updatedAt: this.tick() };
       this.claims.set(claim.claimId, claim);
-      return [200, { claimId: claim.claimId, orderId, status: claim.status }];
+      return [200, { orderId, signifydId: c.signifydId, chargebackCaseSummary: { chargebackSummary: {}, claimSummary: { signifydClaimId: claim.signifydClaimId, status: claim.status } } }];
     }
     return [404, undefined];
   }
@@ -192,9 +215,17 @@ export class FakeSignifyd {
   /** A guarantee claim is decided. Terminal: a decided claim cannot be decided again. */
   decideClaim(claimId: string, status: "WON" | "LOST"): SignedWebhook {
     const claim = this.claims.get(claimId);
-    if (!claim || claim.status !== "SUBMITTED") throw new Error("claim is not open");
-    claim.status = status;
+    if (!claim || claim.status !== "PENDING") throw new Error("claim is not open");
+    claim.status = "CLOSED";
+    claim.disposition = status === "WON" ? "APPROVED" : "DECLINED";
     claim.updatedAt = this.tick();
-    return this.sign({ orderId: claim.orderId, claim: { claimId, status, updatedAt: new Date(claim.updatedAt).toISOString() } });
+    const updatedAt = new Date(claim.updatedAt).toISOString();
+    return this.sign({
+      orderId: claim.orderId,
+      updatedAt,
+      chargebackCaseSummary: {
+        claimSummary: { signifydClaimId: claim.signifydClaimId, status: claim.status, disposition: claim.disposition, updatedAt },
+      },
+    });
   }
 }

@@ -39,9 +39,23 @@ const HASH_EMAIL = "a sha-256 hex digest of an erased customer's email (the CHEC
 const COUNTRY_CODE = "an ISO 3166 country code (the CHECK allows only two capital letters): no words";
 const LEDGER_CHECKED = "a CHECK pins it to the order money ledger's fixed vocabulary or key format (db/0723)";
 const CHECK_PINNED: Readonly<Record<string, string>> = {
+  "apps.source_kind": FIXED_LIST,
+  "apps.source_pinned_sha": "a 40-char git commit sha pinned at install (the CHECK allows only 40 lowercase hex chars): no words",
+  "apps.source_manifest_sha256": "a sha-256 hex digest of the installed manifest bytes (the CHECK allows only 64 lowercase hex chars): no words",
+  "back_in_stock_subscriptions.status": FIXED_LIST,
+  "backup_schedules.cadence": FIXED_LIST,
+  "backup_snapshots.status": FIXED_LIST,
+  "backup_snapshots.trigger": FIXED_LIST,
+  "order_shipping_lines.kind": FIXED_LIST,
+  "bulk_operations.type": FIXED_LIST,
+  "bulk_operations.status": FIXED_LIST,
+  "bulk_operations.error_code": FIXED_LIST,
+  "staged_uploads.resource": FIXED_LIST,
   "agent_payment_attempts.payment_provider": FIXED_LIST,
+  "custom_reports.dataset": FIXED_LIST,
   "payment_accounts.auth_mode": FIXED_LIST,
   "shops.capture_method": FIXED_LIST,
+  "email_suppressions.reason": FIXED_LIST,
   "checkouts.capture_method": FIXED_LIST,
   "orders.capture_method": FIXED_LIST,
   "checkouts.payment_provider": FIXED_LIST,
@@ -59,6 +73,8 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "refund_plans.payment_provider": FIXED_LIST,
   "refunds.payment_provider": FIXED_LIST,
   "return_settlements.payment_provider": FIXED_LIST,
+  "store_credit_holds.status": FIXED_LIST,
+  "post_purchase_offers.status": FIXED_LIST,
   "subscription_billing_attempts.billing_engine": FIXED_LIST,
   "subscription_billing_attempts.payment_provider": FIXED_LIST,
   "subscription_contracts.billing_engine": FIXED_LIST,
@@ -115,6 +131,8 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "shipping_accounts.mode": FIXED_LIST,
   "shipping_accounts.provider": FIXED_LIST,
   "shipping_accounts.status": FIXED_LIST,
+  // db/0885: the wallet method's priority is primary or secondary (the Stripe references are never stored).
+  "shipping_accounts.wallet_method_priority": FIXED_LIST,
   "shipping_label_ledger.billing_mode": FIXED_LIST,
   "shipping_label_ledger.currency": "a three-letter ISO currency code",
   "shipping_label_ledger.entry_type": FIXED_LIST,
@@ -123,6 +141,8 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "shipping_labels.format": FIXED_LIST,
   // db/0834: a webhook delivery's first-attempt response category is one of eleven engine labels.
   "webhook_deliveries.first_response_category": FIXED_LIST,
+  // db/0875: a webhook subscription's payload format is either 'shopify' or 'archway_v1'.
+  "webhook_subscriptions.payload_format": FIXED_LIST,
   "variants.hs_code": "a Harmonized System code: 4 to 12 digits, with dotted digit groups, by its CHECK",
   "variants.country_of_origin": "an ISO 3166 alpha-2 country code: two upper case letters, by its CHECK",
   "agent_checkouts.key_sha256": "the checkout credential's sha-256 hex digest",
@@ -178,6 +198,11 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "checkout_settings.company_field": FIXED_LIST,
   "checkout_settings.address_line2_field": FIXED_LIST,
   "checkout_settings.sms_marketing_mode": FIXED_LIST,
+  "privacy_settings.banner_position": FIXED_LIST,
+  "privacy_settings.banner_theme": FIXED_LIST,
+  "translations.resource_type": FIXED_LIST,
+  "translations.locale": "a BCP-47 language tag (the CHECK allows a 2-3 letter language, a script and a region only): no words",
+  "translations.source_digest": "a sha-256 hex digest of the translated field's source text (the CHECK allows only 64 hex characters): no words",
   "checkout_settings.order_actions": "exactly three named booleans (buyAgain, return, cancel), with no other keys or text",
   "custom_pixels.kind": FIXED_LIST,
   "custom_pixels.status": FIXED_LIST,
@@ -196,6 +221,7 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "import_jobs.status": FIXED_LIST,
   "import_runs.format": FIXED_LIST,
   "import_runs.source": FIXED_LIST,
+  "inventory_shipments.status": FIXED_LIST,
   "inventory_transfers.status": FIXED_LIST,
   "markets.rounding": FIXED_LIST,
   "media.kind": FIXED_LIST,
@@ -210,6 +236,12 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "product_recommendations.intent": FIXED_LIST,
   "publish_announcements.resource_type": FIXED_LIST,
   "selling_plans.adjustment_type": FIXED_LIST,
+  "selling_plans.category": FIXED_LIST,
+  "selling_plans.checkout_charge_type": FIXED_LIST,
+  "selling_plans.fulfillment_trigger": FIXED_LIST,
+  "selling_plans.remaining_balance_charge_trigger": FIXED_LIST,
+  "order_payment_schedules.payment_terms_type": FIXED_LIST,
+  "order_payment_schedules.status": FIXED_LIST,
   "selling_plans.billing_interval": FIXED_LIST,
   "selling_plans.delivery_interval": FIXED_LIST,
   "server_event_deliveries.status": FIXED_LIST,
@@ -266,9 +298,13 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "returns.decline_reason": FIXED_LIST,
   "returns.status": FIXED_LIST,
   "shops.tax_mode": FIXED_LIST,
+  "channel_publications.resource_type": FIXED_LIST,
+  "channels.kind": FIXED_LIST,
   "shops.unit_system": FIXED_LIST,
   "shops.weight_unit": FIXED_LIST,
   "subscription_contracts.last_payment_status": FIXED_LIST,
+  "tax_overrides.kind": FIXED_LIST,
+  "tax_overrides.country_code": "ISO 3166-1 alpha-2 country code (^[A-Z]{2}$): cannot hold personal data",
   "variants.inventory_policy": FIXED_LIST,
 };
 // A column a CHECK ties to another (the default language is one of the market's languages) is planted together with it.
@@ -315,6 +351,8 @@ const SEED_VALUES: Readonly<Record<string, Readonly<Record<string, string>>>> = 
   agent_checkouts: { protocol: "'ucp'", key_sha256: "repeat('a', 64)" },
   agent_idempotency: { request_hash: "repeat('a', 64)" },
   balance_transactions: { stripe_balance_transaction_id: "'txn_seed'", currency: "'CAD'" },
+  digital_assets: { byte_size: "1" },
+  staged_uploads: { resource: "'BULK_MUTATION_VARIABLES'" },
   disputes: { stripe_dispute_id: "'dp_seed'", kind: "'chargeback'", currency: "'CAD'" },
   functions: { api_type: "'discounts'", target: "'cart.lines.discounts.generate.run'", wasm_bytes: "decode('00', 'hex')", wasm_sha256: "repeat('a', 64)", wasm_size_bytes: "1" },
   payouts: { stripe_payout_id: "'po_seed'", currency: "'CAD'", transactions_synced_at: "now()" },
@@ -341,11 +379,16 @@ const SEED_VALUES: Readonly<Record<string, Readonly<Record<string, string>>>> = 
   // A draft holds a contract or the proposal of a new one (db/0741's CHECK); a contract's discount takes something off (db/0742).
   subscription_drafts: { proposal: "'{}'::jsonb" },
   subscription_discounts: { status: "'pending'", amount_minor: "1" },
+  tax_overrides: { kind: "'shipping'", country_code: "'US'", collection_id: "NULL", rate_bp: "500" },
+  // A translation of the seeded product, so GET /translations lists it under its resource.
+  translations: { locale: "'fr'", source_digest: "repeat('0', 64)", resource_id: "(select id from base.cm__products order by legacy_id limit 1)" },
   ucp_platforms: { profile_url: "'https://seed.example/'", keys: "'[{}]'::jsonb" },
   url_redirects: { path: "'/seed'" },
   // A signed-out Admin session's id is 16 to 100 URL-safe characters (db/0760's CHECK).
   admin_session_revocations: { session_id: "'seed-session-id-0001'" },
   fraud_evaluations: { checkout_id: "gen_random_uuid()", hold_until_decision: "true" },
+  // A subscription plan has its intervals (db/0895's CHECK; they are nullable for a pre-order's fixed terms).
+  selling_plans: { billing_interval: "'MONTH'", billing_interval_count: "1", delivery_interval: "'MONTH'", delivery_interval_count: "1" },
 };
 // Tables the crawl plants no row into, because nothing in the seed below makes one. Each is listed with the reason; the test fails on an empty table that is not here, and on an entry that is not empty.
 const EMPTY_TABLES: Readonly<Record<string, string>> = {
@@ -356,9 +399,13 @@ const EMPTY_TABLES: Readonly<Record<string, string>> = {
 // and on an entry whose table is now read.
 const NOT_ON_V1 = "measured: no admin v1 GET route or webhook body showed a canary from it. This crawl reads admin v1 only; whether Admin GraphQL, the Shopify REST routes or a buyer-facing route shows its rows is judged by their own tests (agent-read-leaks.test.ts, the schema guard), not here";
 const UNREAD_TABLES: Readonly<Record<string, string>> = {
-  // BULKCODE1: a discount's bulk codes and its bulk creations are read through Admin GraphQL (the discount's codes, discountRedeemCodeBulkCreation), whose scope guard needs read_discounts.
-  discount_redeem_codes: NOT_ON_V1,
+  // BULKCODE1: a discount's bulk creations are read through Admin GraphQL (discountRedeemCodeBulkCreation), whose scope guard needs read_discounts. Its codes are also listed by GET /discounts/:id/redeem-codes.
   discount_redeem_code_bulk_creations: NOT_ON_V1,
+  back_in_stock_subscriptions: "a shopper's address is returned only by GET /inventory/waitlist?includeSubscribers=true, and only to a reader with customer_pii (src/inventory/waitlist.test.ts proves an agent without it gets counts alone); the plain demand summary holds counts",
+  backup_schedules: "GET /backups returns the schedule to an owner only (an agent key is refused 403); tested in src/shop/billing-and-agentic-backups.test.ts",
+  channel_publications: "ids and flags only (no text column to plant a canary in); read on /channels/:id/publications and /products/:id/channels",
+  staged_uploads: "no route reads a staged upload: its one signed link takes the file (POST /bulk-operations/:orgId/uploads/:id), and only the bulk worker reads it back, as the operation's creator; proven in src/bulk-operations/bulk-operations.test.ts",
+  digital_download_grants: "GET /orders/:id/digital-grants lists a grant through its order, asset and order line, which the crawl's planted row does not join to; the route and its columns are tested in src/digital/digital-downloads.test.ts",
   admin_session_revocations: "the engine only asks whether a signed-out Admin session's row exists (src/governance/auth.ts); no route returns its columns",
   agent_checkouts: "buyer and cart data live on authenticated agent checkout routes, outside the admin API",
   agent_idempotency: "the checkout protocol's replay rows are internal and have no admin read",
@@ -402,16 +449,16 @@ const UNREAD_TABLES: Readonly<Record<string, string>> = {
   payment_attempts: NOT_ON_V1,
   product_recommendations: NOT_ON_V1,
   payment_accounts: NOT_ON_V1,
+  shipping_accounts: "GET /shipping/managed gives the managed account's mode, status and wallet time and priority, never its id at the provider",
   stripe_connect_states: NOT_ON_V1,
   paypal_connect_states: NOT_ON_V1,
-  shipping_accounts: "GET /shipping/managed gives the managed account's mode and status, never its id at the provider",
-  shipping_label_ledger: NOT_ON_V1,
   payment_consents: NOT_ON_V1,
   payment_merchant_accounts: NOT_ON_V1,
   payment_snapshots: NOT_ON_V1,
   provider_balance_transactions: "this fixture uses legacy finance ownership, so the mirror is not the read source",
   provider_finance_state: "the legacy owner supplies this fixture's balance",
   provider_operations: NOT_ON_V1,
+  store_credit_holds: "internal checkout store-credit tender holds (db/0873); no admin route or webhook returns its rows",
   provider_payouts: "this fixture reads payouts from the legacy finance owner",
   tax_accounts: NOT_ON_V1,
   tax_operations: NOT_ON_V1,
@@ -433,8 +480,8 @@ const UNREAD_TABLES: Readonly<Record<string, string>> = {
   staff_preferences: NOT_ON_V1,
   subscription_billing_attempts: NOT_ON_V1,
   subscription_skips: NOT_ON_V1,
-  customer_payment_methods: NOT_ON_V1,
   orgs: NOT_ON_V1,
+  abandoned_checkout_ops: NOT_ON_V1,
 };
 // Topics the agent subscribes to that deliver no body in the seed below, with the reason.
 const NOT_SEEDED = "no step of the seed below makes it happen: the test checks the outbox holds no row for it, so a body that failed to render is not hidden here";
@@ -442,6 +489,12 @@ const NO_BODY: Readonly<Record<string, string>> = {
   "disputes/create": NOT_SEEDED,
   "disputes/update": NOT_SEEDED,
   "customers/enable": NOT_SEEDED,
+  // db/0884: notices a person asks for one at a time; the seed asks for none.
+  "customers/contacted": NOT_SEEDED,
+  "customers/email_changed": NOT_SEEDED,
+  "orders/link_sent": NOT_SEEDED,
+  "orders/payment_reminder": NOT_SEEDED,
+  "gift_cards/receipt": NOT_SEEDED,
   "orders/status_links_revoked": NOT_SEEDED,
   "returns/receive": NOT_SEEDED,
   "returns/restock": NOT_SEEDED,
@@ -451,6 +504,11 @@ const NO_BODY: Readonly<Record<string, string>> = {
   // Their bodies are not read as an agent here until it does; each is a place to look for personal data (a merged-away address, a hold's notes), so this is a gap of the crawl, not a finding.
   // placed_on_hold is not on this list: the hold placed below sends it.
   "fulfillment_orders/hold_released": NOT_SEEDED,
+  // T2 fulfilment: a cancellation request and a close come after a request the seed leaves accepted; their bodies are proven hidden in src/fulfillment/cancellation-and-adjustments.test.ts.
+  "fulfillment_orders/cancellation_request_submitted": NOT_SEEDED,
+  "fulfillment_orders/cancellation_request_accepted": NOT_SEEDED,
+  "fulfillment_orders/cancellation_request_rejected": NOT_SEEDED,
+  "fulfillment_orders/fulfillment_service_failed_to_complete": NOT_SEEDED,
   "fulfillment_orders/rescheduled": NOT_SEEDED,
   "customers/merge": NOT_SEEDED,
   "customers/comment_added": NOT_SEEDED,
@@ -631,6 +689,10 @@ before(async () => {
   await ok("custom pixel", call(owner, "POST", "/custom-pixels", { name: "Crawl pixel", code: "analytics.subscribe('all_events', function () {});", allowedDomains: ["collect.example.com"], cookieNames: ["_crawl"] }));
   // A named checkout link, so the crawl plants its columns and the list and single reads return them.
   await ok("checkout link", call(owner, "POST", "/checkout-links", { slug: "crawl-link", title: "Crawl link", lines: [{ variantLegacyId: "1", quantity: 1 }], discountCode: "CRAWL", note: "crawl note", attributes: [{ key: "creator", value: "crawl" }], tags: ["crawl"] }));
+  // A synonym group and a boost rule, so the crawl plants their columns and the list reads return them.
+  await ok("search synonym", call(owner, "POST", "/search/synonyms", { name: "Crawl synonyms", terms: ["crawlone", "crawltwo"] }));
+  const [{ id: pinnedProduct }] = (await t.pool.query("select id from base.cm__products where org_id = $1 order by legacy_id limit 1", [orgId])).rows;
+  await ok("search boost", call(owner, "POST", "/search/boosts", { query: "crawl query", productIds: [pinnedProduct] }));
   // Keep a catalogued handle reachable while separately planting each table's unconstrained handle column.
   for (const handle of ["order_confirmation", "unlisted_probe"]) {
     await t.pool.query("insert into base.cm__notification_templates (org_id, handle, subject, body, updated_by) values ($1, $2, 'custom subject', 'retained body', 'template author')", [orgId, handle]);
@@ -787,7 +849,8 @@ test("an agent without customer_pii reads only the columns agent-readable.ts lis
         && keys.every((key) => k.def.includes(`jsonb_typeof((order_actions -> '${key}'::text)) = 'boolean'::text`)));
     }
     const col = name.slice(name.indexOf(".") + 1);
-    return checks.some((k) => k.name === name && (k.def.includes(`${col} = ANY (ARRAY[`) || k.def.includes(`(${col} = '`) || k.def.includes(`${col} ~ '^[0-9a-f]{64}$'`) || k.def.includes(`length(${col}) = 4`) || k.def.includes(`${col} <@ ARRAY[`) || k.def.includes(`${col} ~ '^[A-Z]{2}$'`) || k.def.includes(`${col} ~ '^[A-Z]{3}$'`) || k.def.includes(`${col} ~ '^[A-Za-z0-9_.:-]+$'`) || k.def.includes(`${col} ~ '^(sale|`) || k.def.includes(`${col} ~ '^[0-9]{4,12}(\\.[0-9]{1,4})*$'`)));
+    return checks.some((k) => k.name === name && (k.def.includes(`${col} = ANY (ARRAY[`) || k.def.includes(`(${col} = '`) || k.def.includes(`${col} ~ '^[0-9a-f]{64}$'`) || k.def.includes(`${col} ~ '^[0-9a-f]{40}$'`) || k.def.includes(`length(${col}) = 4`) || k.def.includes(`${col} <@ ARRAY[`) || k.def.includes(`${col} ~ '^[A-Z]{2}$'`) || k.def.includes(`${col} ~ '^[A-Z]{3}$'`) || k.def.includes(`${col} ~ '^[A-Za-z0-9_.:-]+$'`) || k.def.includes(`${col} ~ '^(sale|`) || k.def.includes(`${col} ~ '^[0-9]{4,12}(\\.[0-9]{1,4})*$'`)
+      || k.def.includes(`${col} ~ '^[a-z]{2,3}(-[A-Z][a-z]{3})?(-([A-Z]{2}|[0-9]{3}))?$'`)));
   };
   const refusedNames = refused.map((r) => r.slice(0, r.indexOf(":")));
   assert.deepEqual(refusedNames.filter((r) => !(r in CHECK_PINNED)), [], "a column refused its canary and CHECK_PINNED does not list it, so the crawl cannot see it: plant a value its CHECK accepts, or list it with the reason");
@@ -804,32 +867,57 @@ test("an agent without customer_pii reads only the columns agent-readable.ts lis
 
   // Every admin GET route, filled with every id the owner can open there.
   const ids = new Set<string>();
-  const keyed: { table: string }[] = (await t.pool.query(`select table_name as table from information_schema.columns where table_schema = 'base' and column_name = 'org_id'`)).rows;
-  for (const { table } of keyed) {
-    for (const key of ["id", "number", "handle"]) {
-      const rows = (await t.pool.query(`select "${key}"::text as v from base."${table}" where org_id = $1`, [orgId]).catch(() => ({ rows: [] as Json[] }))).rows;
-      for (const r of rows) if (r.v && !/cnry/i.test(r.v)) ids.add(r.v);
-    }
+  const keyCols: { table: string; key: string }[] = (await t.pool.query(`
+    select c.table_name as table, c.column_name as key from information_schema.columns c
+    join information_schema.tables tb on tb.table_schema = c.table_schema and tb.table_name = c.table_name and tb.table_type = 'BASE TABLE'
+    where c.table_schema = 'base' and c.column_name = any(array['id', 'number', 'handle'])
+      and exists (select 1 from information_schema.columns o where o.table_schema = 'base' and o.table_name = c.table_name and o.column_name = 'org_id')
+    order by 1, 2`)).rows;
+  for (const { table, key } of keyCols) {
+    // High-row bookkeeping/subscription tables share identical row shapes; taking the earliest and latest rows keeps every distinct state without flooding 404 probes.
+    const rows = (await t.pool.query(`
+      with numbered as (
+        select "${key}"::text as v, row_number() over (order by ctid asc) as rn_asc, row_number() over (order by ctid desc) as rn_desc, count(*) over () as total
+        from base."${table}" where org_id = $1
+      )
+      select v from numbered where total <= 20 or rn_asc <= 6 or rn_desc <= 6`, [orgId])).rows;
+    for (const r of rows) if (r.v && !/cnry/i.test(r.v)) ids.add(r.v);
   }
   const patterns = [...new Set((app.routes as { method: string; path: string }[]).filter((r) => r.method === "GET" && r.path.startsWith("/admin/v1/orgs/:orgId/")).map((r) => r.path.slice("/admin/v1/orgs/:orgId".length)))];
   const PARAM = /:[A-Za-z]+\??(?:\{[^}]*\})?/g;
   const urls: { pattern: string; url: string }[] = [];
   // What the owner can read, for the table check below: the crawl is only as wide as the tables some route shows.
   const ownerSeen = new Set<string>();
-  const seeing = (text: string) => { for (const c of readCanaries(text)) ownerSeen.add(c.column.slice(0, c.column.indexOf("."))); };
+  const seeing = (text: string) => { const found = readCanaries(text); for (const c of found) ownerSeen.add(c.column.slice(0, c.column.indexOf("."))); return found.length; };
   // Bound independent owner reads below the ten-connection pool limit. Keep
   // discovery order and finish the owner crawl before testing agent access.
   const candidates = [...ids];
   const batchSize = 6;
+  const staticPatterns = patterns.filter((pattern) => (pattern.match(PARAM) ?? []).length === 0);
+  for (let i = 0; i < staticPatterns.length; i += batchSize) {
+    const chunk = staticPatterns.slice(i, i + batchSize);
+    const responses = await Promise.all(chunk.map((pattern) => call(owner, "GET", pattern)));
+    for (const [j, r] of responses.entries()) {
+      const pattern = chunk[j]!;
+      urls.push({ pattern, url: pattern }, { pattern, url: `${pattern}?status=all` });
+      seeing(r.text);
+    }
+  }
   for (const pattern of patterns) {
     const params = pattern.match(PARAM) ?? [];
-    if (params.length === 0) { urls.push({ pattern, url: pattern }, { pattern, url: `${pattern}?status=all` }); seeing((await call(owner, "GET", pattern)).text); continue; }
-    if (params.length > 1) continue;
+    if (params.length !== 1) continue;
+    let keptEmpty = false;
     for (let i = 0; i < candidates.length; i += batchSize) {
       const batch = candidates.slice(i, i + batchSize).map(id => pattern.replace(PARAM, encodeURIComponent(id)));
       const responses = await Promise.all(batch.map(url => call(owner, "GET", url)));
       for (const [j, r] of responses.entries()) {
-        if (r.status === 200) { urls.push({ pattern, url: batch[j]! }); seeing(r.text); }
+        if (r.status === 200) {
+          const canaryCount = seeing(r.text);
+          if (canaryCount > 0 || !keptEmpty) {
+            urls.push({ pattern, url: batch[j]! });
+            if (canaryCount === 0) keptEmpty = true;
+          }
+        }
       }
     }
   }
@@ -842,10 +930,14 @@ test("an agent without customer_pii reads only the columns agent-readable.ts lis
   assert.deepEqual(MUST_CRAWL.filter((p) => !crawled.has(p)), [], "the crawl no longer reaches a route that leaked before: fix the setup above");
   assert.ok(crawled.size >= ROUTES_FLOOR, `only ${crawled.size} GET routes answered the owner; the setup above broke`);
 
-  for (const { pattern, url } of urls) {
-    const { status, text } = await call(agent, "GET", url);
-    if (status !== 200) continue;
-    for (const c of readCanaries(text)) if (!isReadable(c)) note(keyOf(c), `GET ${pattern}`);
+  for (let i = 0; i < urls.length; i += batchSize) {
+    const chunk = urls.slice(i, i + batchSize);
+    const responses = await Promise.all(chunk.map(({ url }) => call(agent, "GET", url)));
+    for (const [j, { status, text }] of responses.entries()) {
+      if (status !== 200) continue;
+      const pattern = chunk[j]!.pattern;
+      for (const c of readCanaries(text)) if (!isReadable(c)) note(keyOf(c), `GET ${pattern}`);
+    }
   }
 
   const toAgent = sent.filter((m) => m.url.startsWith("https://agent-sink.example"));
@@ -885,16 +977,28 @@ test("an agent without customer_pii reads only the columns agent-readable.ts lis
   }
   assert.ok(terms.length >= 10, `only ${terms.length} hidden columns had a value to search for`);
   let reacting = 0;
-  for (const pattern of listRoutes) {
-    const base = await call(agent, "GET", pattern);
-    if (base.status !== 200) continue;
-    // A route searches by a parameter when an answer for a value nothing holds has no rows while the route has some (/metrics, and a route that ignores the parameter, answer the same either way).
-    const params: string[] = [];
-    if (hasRows(base.text)) for (const p of ["email", "query", "q"]) { const r = await call(agent, "GET", `${pattern}?${p}=no-such-value-zq`); if (r.status === 200 && !hasRows(r.text)) params.push(p); }
-    if (params.length === 0) continue;
-    reacting++;
-    for (const param of params) for (const term of terms) {
-      const r = await call(agent, "GET", `${pattern}?${param}=${encodeURIComponent(term.value)}`);
+  const reactingChecks: { pattern: string; param: string }[] = [];
+  for (let i = 0; i < listRoutes.length; i += batchSize) {
+    const chunk = listRoutes.slice(i, i + batchSize);
+    const bases = await Promise.all(chunk.map((pattern) => call(agent, "GET", pattern)));
+    for (const [j, base] of bases.entries()) {
+      const pattern = chunk[j]!;
+      if (base.status !== 200 || !hasRows(base.text)) continue;
+      // A route searches by a parameter when an answer for a value nothing holds has no rows while the route has some (/metrics, and a route that ignores the parameter, answer the same either way).
+      const probeParams = ["email", "query", "q"] as const;
+      const probeRes = await Promise.all(probeParams.map((p) => call(agent, "GET", `${pattern}?${p}=no-such-value-zq`)));
+      const matchedParams = probeParams.filter((_, idx) => probeRes[idx]!.status === 200 && !hasRows(probeRes[idx]!.text));
+      if (matchedParams.length === 0) continue;
+      reacting++;
+      for (const param of matchedParams) reactingChecks.push({ pattern, param });
+    }
+  }
+  const filterProbes = reactingChecks.flatMap(({ pattern, param }) => terms.map((term) => ({ pattern, param, term })));
+  for (let i = 0; i < filterProbes.length; i += batchSize) {
+    const chunk = filterProbes.slice(i, i + batchSize);
+    const responses = await Promise.all(chunk.map(({ pattern, param, term }) => call(agent, "GET", `${pattern}?${param}=${encodeURIComponent(term.value)}`)));
+    for (const [j, r] of responses.entries()) {
+      const { pattern, param, term } = chunk[j]!;
       if (r.status === 200 && hasRows(r.text)) note(`${term.column} (a filter)`, `GET ${pattern}?${param}=`);
     }
   }

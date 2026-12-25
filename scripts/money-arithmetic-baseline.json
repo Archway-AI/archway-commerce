@@ -125,10 +125,6 @@
    "bigint: subtotalMinor - discountMinor + shippingMinor": 1,
    "bigint: subtotalMinor - discountMinor": 1
   },
-  "src/checkout/checkout-page.ts": {
-   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
-   "bigint: c.totalMinor - (c.giftCardMinor ?? 0n)": 1
-  },
   "src/checkout/core.ts": {
    "to-number: Number(o.amountMinor)": 1,
    "to-number: Number(c.shippingMinor)": 3,
@@ -149,9 +145,8 @@
    "bigint: subtotal - discount + shipping + tax": 1,
    "bigint: subtotal - discount + shipping": 1,
    "bigint: subtotal - discount": 1,
-   "bigint: stripeTotal + expectedGift": 1,
    "bigint: row.amount += BigInt(a.amountMinor)": 1,
-   "bigint: amount + gift": 2,
+   "bigint: amount + gift": 1,
    "bigint: order.refundedMinor + rows.filter((r) => r.status === \"pending\").reduce((sum, r) => sum + r.amountMinor, 0n)": 1,
    "bigint: sum + r.amountMinor": 1,
    "bigint: known += sign * amount": 1,
@@ -198,11 +193,6 @@
    "bigint: BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
    "to-number: Number(c.shippingMinor)": 1,
    "bigint: c.totalMinor += tax": 1,
-   "bigint: remaining -= amount": 1,
-   "bigint: wanted - share": 1,
-   "bigint: a.amount - giveBack": 1,
-   "bigint: giveBack -= a.amount - keep": 1,
-   "bigint: a.amount - keep": 1,
    "to-number: Number(couponAmount)": 1
   },
   "src/checkout/tax-quote.ts": {
@@ -214,8 +204,6 @@
   },
   "src/checkout/thanks-page.ts": {
    "bigint: captured - refunded": 1,
-   "bigint: order.capturedMinor - gifts.reduce((sum, g) => sum + g.amountMinor, 0n)": 1,
-   "bigint: sum + g.amountMinor": 1,
    "bigint: l.unitPriceMinor * BigInt(l.quantity)": 1
   },
   "src/collect/metrics.ts": {
@@ -257,7 +245,6 @@
    "bigint: lot.remainingMinor += e.amountMinor": 1,
    "bigint: balanceMinor += lot.remainingMinor": 1,
    "bigint: need -= take": 1,
-   "bigint: before.balanceMinor + amount": 1,
    "negate: -a.amountMinor": 1,
    "bigint: sum + r.amountMinor": 1
   },
@@ -397,7 +384,6 @@
   },
   "src/importer/writes.ts": {
    "bigint: sum + r.amountMinor": 1,
-   "bigint: o.totalMinor - o.outstandingMinor": 1,
    "bigint: sum + t.amountMinor": 1,
    "to-number: Number(value)": 1
   },
@@ -618,7 +604,6 @@
    "bigint: s + l.subtotalMinor": 1,
    "bigint: subtotalMinor + shippingMinor + totalTaxMinor": 1,
    "bigint: subtotalMinor + shippingMinor": 1,
-   "bigint: remaining -= take": 1,
    "bigint: remaining -= toStripe": 1,
    "bigint: s + u.availableMinor": 1,
    "bigint: s + a": 1,
@@ -720,14 +705,11 @@
   },
   "src/reports/reports.ts": {
    "sql: l.discount_minor::numeric * sized.qty": 1,
-   "sql: l.unit_price_minor * sized.qty": 3,
+   "sql: l.unit_price_minor * sized.qty": 2,
    "sql: e.price_difference_minor::numeric * o.shop_total_minor": 1,
    "sql: o.shop_total_minor / nullif(o.total_minor, 0)": 1,
-   "sql: o.shop_subtotal_minor + ${editedLines}": 4,
    "sql: amount_minor - shipping_minor": 2,
    "sql: shipping_minor - tax_minor": 2,
-   "sql: coalesce(o.shop_total_minor, o.total_minor) + o.manual_paid_edit_minor": 1,
-   "sql: o.manual_paid_edit_minor + ${editedLines}": 1,
    "sql: l.unit_price_minor * l.sale_qty": 1,
    "sql: f.amount_minor - f.shipping_minor": 2,
    "sql: f.shipping_minor - f.tax_minor": 2,

@@ -191,7 +191,7 @@ ${discounts.map((d) => html`<tr><td><code>${d.code}</code></td><td>${d.kind === 
 
 <h2>Payments</h2>
 ${paymentTransactions.length ? html`<table><thead><tr><th>When</th><th>Kind</th><th>Status</th><th class="num">Amount</th><th>Payment method</th></tr></thead><tbody>
-${paymentTransactions.map((p) => html`<tr><td>${when(p.created)}</td><td>${p.kind}</td><td>${statusBadge(p.status)}</td><td class="num">${money(p.amountMinor, p.providerCurrency ?? p.currency)}</td><td>${p.provider === "gift_card" ? "Gift card" : stripeLink(p.stripeObjectId, stripeBase)}</td></tr>`)}</tbody></table>`
+${paymentTransactions.map((p) => html`<tr><td>${when(p.created)}</td><td>${p.kind}</td><td>${statusBadge(p.status)}</td><td class="num">${money(p.amountMinor, p.providerCurrency ?? p.currency)}</td><td>${p.provider === "gift_card" ? "Gift card" : p.provider === "store_credit" ? "Store credit" : stripeLink(p.stripeObjectId, stripeBase)}</td></tr>`)}</tbody></table>`
     : html`<div class="card muted">No payment recorded yet.</div>`}
 
 ${refunds.length ? html`<h2>Refunds</h2><table><thead><tr><th>When</th><th>Status</th><th class="num">Amount</th><th>Reason</th><th>Stripe</th></tr></thead><tbody>

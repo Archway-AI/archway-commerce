@@ -10,18 +10,18 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { fulfillmentServiceAction } from "./fulfillment-services-actions.ts";
 import {
   CALLBACK_MAX, EMPTY_SERVICE_FORM, NAME_MAX, createBody, serviceFormFor, updateBody, validateServiceForm,
-  type FulfillmentServiceView, type ServiceForm, type ServiceOp,
+  type FulfillmentServiceView, type ServiceForm,
 } from "./fulfillment-services-model.ts";
 
-function useServiceWrite(onDone: () => void) {
+export function useShippingWrite<Op>(onDone: () => void, send: (op: Op) => Promise<SaveOutcome>) {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<SaveOutcome | null>(null);
-  async function run(op: ServiceOp) {
+  async function run(op: Op) {
     setBusy(true);
     setOutcome(null);
     try {
-      const result = await fulfillmentServiceAction(op).catch((): SaveOutcome => ({ kind: "error", message: "The store did not confirm the change, and it may have been saved. Reload the page to check before you try again.", fields: {} }));
+      const result = await send(op).catch((): SaveOutcome => ({ kind: "error", message: "The store did not confirm the change, and it may have been saved. Reload the page to check before you try again.", fields: {} }));
       setOutcome(result);
       if (result.kind === "saved") { router.refresh(); onDone(); }
     } finally {
@@ -31,7 +31,7 @@ function useServiceWrite(onDone: () => void) {
   return { busy, outcome, run, reload: () => router.refresh() };
 }
 
-function ActionDialog({ open, onOpenChange, title, action, submitLabel, busyLabel, busy, outcome, onReload, danger, onSubmit, children }: {
+export function ActionDialog({ open, onOpenChange, title, action, submitLabel, busyLabel, busy, outcome, onReload, danger, onSubmit, children }: {
   open: boolean; onOpenChange: (open: boolean) => void; title: string; action: string; submitLabel: string; busyLabel: string; busy: boolean;
   outcome: SaveOutcome | null; onReload: () => void; danger?: boolean; onSubmit: () => void; children: ReactNode;
 }) {
@@ -63,7 +63,7 @@ function ActionDialog({ open, onOpenChange, title, action, submitLabel, busyLabe
 export function ServiceDialog({ open, onOpenChange, service }: { open: boolean; onOpenChange: (open: boolean) => void; service?: FulfillmentServiceView | undefined }) {
   const id = useId();
   const close = () => onOpenChange(false);
-  const write = useServiceWrite(close);
+  const write = useShippingWrite(close, fulfillmentServiceAction);
   const [form, setForm] = useState<ServiceForm>(service ? serviceFormFor(service) : EMPTY_SERVICE_FORM);
   const [errors, setErrors] = useState<Partial<Record<keyof ServiceForm, string>>>({});
   // One key per distinct request, so sending the same service again after a lost answer is not applied twice.
@@ -113,7 +113,7 @@ export function ServiceDialog({ open, onOpenChange, service }: { open: boolean; 
 
 /** Deletes a service after a confirmation. Its location is deactivated with it. */
 export function DeleteServiceDialog({ open, onOpenChange, service }: { open: boolean; onOpenChange: (open: boolean) => void; service: FulfillmentServiceView }) {
-  const write = useServiceWrite(() => onOpenChange(false));
+  const write = useShippingWrite(() => onOpenChange(false), fulfillmentServiceAction);
   return (
     <ActionDialog open={open} onOpenChange={onOpenChange} title="Delete fulfillment service" action="cm.fulfillment_service.delete" submitLabel="Delete" busyLabel="Deleting…"
       busy={write.busy} outcome={write.outcome} onReload={write.reload} danger onSubmit={() => void write.run({ kind: "delete", id: service.id })}>

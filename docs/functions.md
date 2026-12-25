@@ -1,6 +1,16 @@
 # Functions
 
-Archway runs Shopify-compatible Wasm functions inside a sandboxed host. The first slice implements the Discount Function API for cart and checkout pricing.
+Archway runs Shopify-compatible Wasm functions inside a sandboxed host. It runs four targets:
+
+| Target | `apiType` | Discount classes | What it changes |
+|---|---|---|---|
+| `cart.lines.discounts.generate.run` | `discounts` | `PRODUCT`, `ORDER` | Line and order subtotal discounts |
+| `cart.delivery-options.discounts.generate.run` | `discounts` | `SHIPPING` | Delivery option rates |
+| `purchase.delivery-customization.run` | `delivery_customization` | none | Which delivery options are offered, their titles and order |
+| `purchase.payment-customization.run` | `payment_customization` | none | Which payment methods are offered, their names and order |
+
+`src/functions/targets.ts` holds this table, and `cm__functions_target_ck` (`db/0886_functions_expanded_targets.sql`) enforces it in the database.
+`host.wasm` is target-agnostic: every target is a WASI preview1 guest that reads JSON on stdin and writes JSON on stdout, so no target needed a host change.
 
 ## Host architecture
 
@@ -31,21 +41,35 @@ The host enforces Shopify's published function limits (`src/functions/limits.ts`
 | Wall-clock timeout | 500 ms | Worker terminated (`TIMEOUT`) |
 | Wasm tables and memories | 10,000 elements, 4 tables, 1 memory, 1 instance | Enforced by `ResourceLimiter`, and at install |
 | WASI iovecs per `fd_read` or `fd_write` | 1,024 (IOV_MAX) | More returns `EINVAL`; each iovec costs one instruction of fuel |
-| Enabled discount functions per shop | 25 | Shopify's cap on active automatic discounts. Enabling a 26th returns 400 `MAXIMUM_EXCEEDED` |
+| Enabled functions per shop, per target | 25 | Shopify's cap on active automatic discounts, delivery customizations and payment customizations. Enabling a 26th of one target returns 400 `MAXIMUM_EXCEEDED` |
 
-Every execution writes an audit row to `base.cm__function_runs` with status, error code, fuel used, fuel limit, peak memory bytes, duration, input JSON, output JSON, stderr logs, and cart ID. Rows are kept 30 days, as Shopify keeps runs: each write of a function's runs drops up to 500 of that function's older rows. A function that traps, exceeds a resource cap, times out, or emits invalid output is recorded as `status = 'failure'` and skipped. Carts and checkouts still succeed, and other enabled functions still apply.
+Every execution of every target writes an audit row to `base.cm__function_runs` with target, status, error code, fuel used, fuel limit, peak memory bytes, duration, input JSON, output JSON, stderr logs, and cart ID. Rows are kept 30 days, as Shopify keeps runs: each write of a function's runs drops up to 500 of that function's older rows. A function that traps, exceeds a resource cap, times out, or emits invalid output is recorded as `status = 'failure'` and skipped (fail-open). Carts and checkouts still succeed, and other enabled functions still apply.
+
+## Schedule
+
+An install may carry Shopify's `startsAt` and `endsAt` (ISO 8601 date-times with an offset). Both are optional and stored in `starts_at` and `ends_at`. An enabled function runs only when `startsAt <= now < endsAt`; a missing bound is open-ended. `endsAt` must be after `startsAt` (`cm__functions_schedule_ck`). The pricing loader (`src/pricing/load.ts`) applies the window at the moment it prices, so a function starts and stops on schedule with no job. A function outside its window writes no run row.
 
 ## Discount Function API
 
-Supported target is `cart.lines.discounts.generate.run` (`apiType = "discounts"`, `apiVersion = "2026-10"`, default export `_start`). A sample Rust discount function lives in `tests/fixtures/discount-function/` and builds `discount_function.wasm` via `scripts/build-fixture-discount-wasm.sh`.
+The line target is `cart.lines.discounts.generate.run` (`apiType = "discounts"`, `apiVersion = "2026-10"`, default export `_start`). A sample Rust discount function lives in `tests/fixtures/discount-function/` and builds `discount_function.wasm` via `scripts/build-fixture-discount-wasm.sh`.
 
 ### GraphQL input schema
 
-`src/functions/input.ts` validates each function's single query operation at install time and executes it against the cart snapshot before invoking Wasm. The root `Query` exposes `cart`, `discount`, `shop`, `presentmentCurrencyRate`, and `enteredDiscountCodes`.
+`src/functions/input.ts` validates each function's single query operation at install time against its target's schema, and executes it against the cart snapshot before invoking Wasm. The targets share every type and differ in their root `Query`:
 
-- `cart` exposes `lines` (`id`, `quantity`, `cost`, `merchandise`, `attribute`), `cost` (`subtotalAmount`, `totalAmount`), `buyerIdentity` (`email`, `isAuthenticated`, `customer`), and `attribute`.
+| Target | Root fields |
+|---|---|
+| `cart.lines.discounts.generate.run` | `cart`, `discount`, `shop`, `presentmentCurrencyRate`, `enteredDiscountCodes` |
+| `cart.delivery-options.discounts.generate.run` | `cart`, `discount`, `shop`, `presentmentCurrencyRate`, `enteredDiscountCodes` |
+| `purchase.delivery-customization.run` | `cart`, `deliveryCustomization`, `shop`, `presentmentCurrencyRate` |
+| `purchase.payment-customization.run` | `cart`, `paymentCustomization`, `paymentMethods`, `shop`, `presentmentCurrencyRate` |
+
+- `cart` exposes `lines` (`id`, `quantity`, `cost`, `merchandise`, `attribute`), `deliveryGroups`, `cost` (`subtotalAmount`, `totalAmount`), `buyerIdentity` (`email`, `isAuthenticated`, `customer`), and `attribute`.
+- `deliveryGroups` holds the cart's one group when something ships and a rate is offered: `id` (`gid://shopify/CartDeliveryGroup/<cart token>`), `deliveryAddress` (`address1`, `address2`, `city`, `provinceCode`, `countryCode`, `zip`, `company`, `phone`), `deliveryOptions` and `selectedDeliveryOption`. Each `CartDeliveryOption` has `handle` (the rate id), `title`, `code`, `deliveryMethodType` (`SHIPPING`, `PICK_UP` or `LOCAL`) and `cost` (the rate before discounts).
+- For a payment customization, `cart.cost.totalAmount` is the checkout total (items, shipping and tax after discounts). For the other targets it is the subtotal before discounts.
 - `merchandise` resolves the `ProductVariant` union member (`id`, `title`, `sku`, `product` with `id`, `title`, `handle`, `vendor`, `productType`, `inCollection`, `inCollections`, `inAnyCollection`, `hasAnyTag`, `hasTags`).
-- `discount` exposes `discountClasses` and `metafield(namespace, key)` backed by the function's stored JSON `configuration`.
+- `discount`, `deliveryCustomization` and `paymentCustomization` expose `metafield(namespace, key)` backed by the function's stored JSON `configuration`. `discount` also exposes `discountClasses`.
+- `paymentMethods` lists the checkout's payment methods as `PaymentCustomizationPaymentMethod` (`id`, `name`). See "Payment customization" below.
 - `shop` exposes `localTime.date`.
 
 ### Output validation
@@ -57,6 +81,17 @@ Supported target is `cart.lines.discounts.generate.run` (`apiType = "discounts"`
 - Percentages must be finite values between 0 and 100. Fixed amounts must be non-negative decimal strings converted to exact `BigInt` minor units via `decimalToMinor` with half-up rounding.
 - Selection strategies must be `FIRST`, `MAXIMUM`, or `ALL` for product discounts, and `FIRST` or `MAXIMUM` for order discounts.
 
+### Delivery option discounts
+
+`cart.delivery-options.discounts.generate.run` functions run when the cart has a delivery option. Their output is validated by `validateDeliveryDiscountOutput` (`src/functions/output.ts`): `{ operations: [{ deliveryDiscountsAdd: { selectionStrategy, candidates } }] }`, with at most one operation.
+
+- Each candidate has `targets` (one or more of `{ deliveryOption: { handle } }` and `{ deliveryGroup: { id } }`), `value` (`{ percentage: { value } }` or `{ fixedAmount: { amount } }`), and optional `message` and `associatedDiscountCode`.
+- A `deliveryOption` target names one offered option. A `deliveryGroup` target names every option of the cart's group, and only when its `id` is the cart's group. A target that names nothing offered is ignored.
+- `selectionStrategy` is `ALL` (every candidate), `FIRST` (the first candidate that takes something off) or `MAXIMUM` (the candidate with the largest saving on one option).
+- A reduction is never more than the option's rate, so a rate never goes below zero. A function never adds an option.
+
+The function competes in the combination pool below as a `shipping` class discount. Its rates are lowered before the engine prices the cart, so the engine's default option is the cheapest after discounts. The option list keeps each rate's full price in `amountMinor` and the discounted price in `discountedMinor`. The checkout's shipping offer lists the function's discount with `discountCodeId = null` and its `functionId`. A paid order records it in `base.cm__order_discounts` with `discount_code_id = NULL`, the message as `code`, its kind (`percentage` or `fixed_amount`) and `amount_minor = 0`. As for a built-in free shipping discount, what it took off is the shipping rate, not the items.
+
 ### Combination rules
 
 `src/functions/merge.ts` merges valid function outputs with built-in discount codes and built-in automatic discounts using Shopify's combination rules, then delegates final pricing, line allocation, shipping, tax, and gift-card settlement to `src/pricing/engine.wasm`.
@@ -66,6 +101,28 @@ Supported target is `cart.lines.discounts.generate.run` (`apiType = "discounts"`
 - When two discounts conflict, the candidate producing the larger saving wins. Ties break deterministically in favor of discount codes, then built-in automatic discounts, then functions.
 - A built-in discount code that loses a conflict is reported as `DISCOUNT_CODE_NOT_HONOURED` on the cart and its `used_count` is not incremented at checkout.
 - Paid orders record function discounts in `base.cm__order_discounts` with `discount_code_id = NULL` and the discount message as `code`.
+
+## Delivery customization
+
+`purchase.delivery-customization.run` functions run before the cart is priced, in cart reads, cart writes and checkout. Their output is validated by `validateDeliveryCustomizationOutput`: `{ operations: [{ hide: { deliveryOptionHandle } } | { rename: { deliveryOptionHandle, title } } | { move: { deliveryOptionHandle, index } }] }`.
+
+`applyCustomizations` applies every function's operations in a fixed order: every hide, then every rename, then every move in the order given. An operation that names an option not offered is ignored.
+
+- A hide removes the rate before pricing, so the default option and the totals are those of the options left. Hides that would leave no option at all are ignored, so a function cannot stop checkout.
+- A rename changes the title shown in the cart's `deliveryGroups`, the checkout offer and Stripe's shipping options. It never changes a price.
+- A move changes the order of the cart's `deliveryOptions`. The default option is still the cheapest one, and the checkout still offers it first.
+
+## Payment customization
+
+`purchase.payment-customization.run` functions run once per checkout (`prepareCheckout` in `src/checkout/start.ts`), after the checkout is priced and before any payment method is chosen or shown. Their output is validated by `validatePaymentCustomizationOutput`: `{ operations: [{ hide: { paymentMethodId, placements? } } | { rename: { paymentMethodId, name } } | { move: { paymentMethodId, index } }] }`.
+
+`paymentMethods` is the catalogue in `src/checkout/payment-methods.ts`: `card` (Credit card), `paypal`, `venmo`, `apple_pay` and `google_pay`. Each `id` is `gid://shopify/PaymentCustomizationPaymentMethod/<key>`. The result is kept on the prepared checkout as `paymentMethods`.
+
+- The Braintree page offers its methods (card, PayPal, Venmo) in the function's order, without the hidden ones. Fastlane is offered only while the card is.
+- The Adyen page offers its express wallets (Apple Pay, Google Pay, PayPal) in the function's order, without the hidden ones.
+- A `hide` applies across every placement: `placements` is validated but does not narrow it.
+- A `rename` is recorded in the result and the function's run output, but the Braintree and Adyen pages render each method by its key, so the custom label is not shown there.
+- Hides that would leave no method are ignored, so a broken function cannot leave the buyer with no way to pay. This is checked against the whole catalogue and again against what the Braintree page offers (a non-US shop's card and PayPal, or a card-blocked shop's PayPal and Venmo). Adyen always keeps its card form, so hiding every wallet there is honoured.
 
 ## Admin API, governance, and outbox
 
@@ -86,18 +143,24 @@ Every install, enable, and disable queues an outbox row under topic `functions/u
 
 ### Install body
 
-`POST /functions` follows Shopify's `DiscountAutomaticAppInput` where this slice implements it: `title`, `combinesWith` (`DiscountCombinesWithInput`: `productDiscounts`, `orderDiscounts`, `shippingDiscounts`) and `discountClasses`. Archway adds `handle`, `inputQuery`, `target`, `apiType`, `apiVersion`, `exportName`, `configuration`, `wasmSha256` and the module itself as base64 in `wasmBase64` (not `moduleBase64`).
+`POST /functions` follows Shopify's `DiscountAutomaticAppInput` where Archway implements it: `title`, `combinesWith` (`DiscountCombinesWithInput`: `productDiscounts`, `orderDiscounts`, `shippingDiscounts`), `discountClasses`, `startsAt` and `endsAt`. Archway adds `handle`, `inputQuery`, `target`, `apiType`, `apiVersion`, `exportName`, `configuration`, `wasmSha256` and the module itself as base64 in `wasmBase64` (not `moduleBase64`).
 
-`startsAt`, `endsAt` and `metafields` are Shopify fields this slice does not implement. A function is live from enable to disable. Sending one of them returns 400 with a `userErrors` entry `{ field: [name], code: "NOT_SUPPORTED" }`, so a client never believes a schedule was stored. A fixture in `src/functions/functions.test.ts` ("install input contract") pins this.
+- `target` defaults to `cart.lines.discounts.generate.run`. `apiType` may be left out; when given it must be the target's.
+- `discountClasses` defaults to `PRODUCT` for the line target and `SHIPPING` for the delivery option target. A customization target takes no discount classes.
+- `inputQuery` is validated against the target's schema.
+
+`metafields` is a Shopify field Archway does not implement: pass `configuration` instead. Sending it returns 400 with a `userErrors` entry `{ field: ["metafields"], code: "NOT_SUPPORTED" }`. A fixture in `src/functions/functions.test.ts` ("install input contract") pins this.
 
 ### The `functions/update` event is Archway-specific
 
 Shopify has no `functions/update` webhook topic. Its `discounts/update` payload names a discount by GraphQL id and carries its status; ours names a function module by UUID with its SHA-256 and `enabled` flag, and is queued on install, enable and disable. Subscribers must treat `functions/update` as an Archway topic. Its `EVENT_CATALOGUE` description starts "Archway-specific (no Shopify topic)", and a fixture in `src/functions/event-contract.test.ts` fails if that marking is removed. Shopify's own `discounts/*` topics are not emitted by this slice.
 
-## Intentional first-slice departures
+## Intentional departures
 
-This first slice makes three deliberate departures from Shopify's full Functions platform.
+Archway makes these deliberate departures from Shopify's full Functions platform.
 
 1. Guest modules use the WASI preview1 stdin and stdout JSON protocol (matching Rust `wasm32-wasip1` and Javy-compiled Shopify functions) rather than Shopify's newer `shopify_function_wasm_api` custom hostcall ABI.
-2. Only `PRODUCT` and `ORDER` discount classes on `cart.lines.discounts.generate.run` are supported. `SHIPPING` discounts (`cart.delivery-options.discounts.generate.run`) and non-discount targets (payment customization, delivery customization, cart transform) are deferred to later slices.
-3. Management endpoints are exposed under `/admin/v1/orgs/:orgId/functions` ahead of sprint C3's Admin GraphQL server, where Shopify's Admin GraphQL mutations and queries will wrap the same storage and executors.
+2. The cart transform, fulfillment constraint, order routing and validation targets are not supported.
+3. A delivery customization `move` reorders the options shown but does not change the default option, which is the cheapest. A payment customization sees a fixed catalogue of methods, not only those the checkout's provider offers. A Stripe hosted page and a PayPal-primary checkout choose their own methods and ignore payment customizations. An Adyen page loaded again for an open checkout offers its wallets without the customization, because the result is not stored on the checkout row.
+4. With custom shipping profiles, a delivery customization hide and a delivery option discount apply to the shop's own rate ids, not to the combined options the profiles build.
+5. Management endpoints are exposed under `/admin/v1/orgs/:orgId/functions` ahead of sprint C3's Admin GraphQL server, where Shopify's Admin GraphQL mutations and queries will wrap the same storage and executors.

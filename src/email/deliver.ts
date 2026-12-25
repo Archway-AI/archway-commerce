@@ -25,13 +25,13 @@
 // plus a crash between the send and the one UPDATE that records it.
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { waitUntil } from "@vercel/functions";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { withReadOnlyOrgTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { boundTo, orgInScope } from "../db/org-scope.ts";
 import { dbNow } from "../db/clock.ts";
-import { orderEdits, products, variants, returns, shippingLabels, carts, checkouts, redactedEmails, customerInvites, customers, draftOrders, fulfillmentLines, fulfillments, giftCards, locations, orderDiscounts, orderGiftCards, orderLines, orders, outbox, shops } from "../db/schema.ts";
+import { backInStockSubscriptions, customerPaymentMethods, orderEdits, products, variants, returns, shippingLabels, carts, checkouts, redactedEmails, customerInvites, customers, draftOrders, fulfillmentLines, fulfillments, giftCards, locations, orderDiscounts, orderGiftCards, orderLines, orders, outbox, shops } from "../db/schema.ts";
 import { hasBearer } from "../http/bearer.ts";
 import { logger } from "../ops/log.ts";
 import { isUuid } from "../admin-graphql/gids.ts";
@@ -56,6 +56,7 @@ import {
   renderOrderPaymentNotification,
   renderReturnEventNotification,
   renderStaffLowStockNotification,
+  renderBackInStockNotification,
   renderStaffNewDraftOrderNotification,
   renderCustomerAccountInviteNotification,
   renderDraftInvoiceNotification,
@@ -72,13 +73,18 @@ import {
   renderStaffNewOrderNotification,
   renderStaffOrderDisputeNotification,
 } from "../notifications/deliver-hook.ts";
-import { customerVars, orderCustomer } from "../notifications/deliver-hook.ts";
+import { customerVars, httpLink, orderCustomer, renderTriggeredNotification } from "../notifications/deliver-hook.ts";
+import { displayOrderName } from "../orders/name.ts";
+import { minorAsNumber } from "../money/money.ts";
+import { outstandingOf, paymentLinkOf } from "./notice-queue.ts";
 import type { DeliveredRender, Delivery, LocalFulfillmentHandle } from "../notifications/deliver-hook.ts";
 import { deliveryMethodOf } from "../fulfillment/orders.ts";
 import { deliveryInstructions } from "../fulfillment/local-delivery.ts";
 
-import { DISPATCHED_TOPICS, EMAIL_TOPICS } from "./topics.ts";
-export { DISPATCHED_TOPICS, EMAIL_TOPICS } from "./topics.ts";
+import { DISPATCHED_TOPICS, EMAIL_TOPICS, TRIGGERED_TOPICS } from "./topics.ts";
+import { SUPPRESSION_EXEMPT_TOPICS, suppressionOf } from "./suppressions.ts";
+import { backInStockDeliveryMode } from "../shop/settings.ts";
+export { DISPATCHED_TOPICS, EMAIL_TOPICS, TRIGGERED_TOPICS } from "./topics.ts";
 type Topic = (typeof DISPATCHED_TOPICS)[number];
 
 const LEASE_MS = 60_000;
@@ -308,6 +314,19 @@ async function composeMessages(db: Db, deps: EmailDeps, row: Claimed): Promise<M
         name: `#D${draft.number}`, currency: draft.currency, totalMinor: draft.totalMinor, lines: draft.lines,
       }, { ...at, customer: customerVars("", "", draft.email) }));
     }
+    case "back_in_stock/notify": {
+      if (await backInStockDeliveryMode(db, orgId) === "external") throw new Skip("delegated to external provider");
+      const [sub] = await db.select({ email: backInStockSubscriptions.email, normalized: backInStockSubscriptions.emailNormalized, productTitle: products.title, variantTitle: variants.title, handle: products.handle })
+        .from(backInStockSubscriptions)
+        .innerJoin(variants, and(eq(variants.orgId, backInStockSubscriptions.orgId), eq(variants.id, backInStockSubscriptions.variantId)))
+        .innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId)))
+        .where(and(eq(backInStockSubscriptions.orgId, orgId), eq(backInStockSubscriptions.id, text(payload.subscription_id))));
+      if (!sub) throw new Skip("subscription unavailable");
+      const [erased] = await db.select({ at: redactedEmails.redactedAt }).from(redactedEmails).where(and(eq(redactedEmails.orgId, orgId), eq(redactedEmails.emailSha256, emailHash(sub.normalized))));
+      if (erased) throw new Skip("address erased");
+      const productUrl = deps.storefrontUrl ? `${deps.storefrontUrl.replace(/\/+$/, "")}/products/${encodeURIComponent(sub.handle)}` : undefined;
+      return [finish(sub.email, await renderBackInStockNotification(db, orgId, { productTitle: sub.productTitle, variantTitle: sub.variantTitle, productUrl }, { ...at, customer: customerVars("", "", sub.email) }))];
+    }
     case "inventory_levels/low_stock": {
       const [item] = await db.select({ productTitle: products.title, variantTitle: variants.title, sku: variants.sku, locationName: locations.name })
         .from(variants).innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId)))
@@ -323,9 +342,89 @@ async function composeMessages(db: Db, deps: EmailDeps, row: Claimed): Promise<M
   }
 }
 
+/**
+ * The seven notifications a person or a customer action asked for (src/email/triggers.ts). Each reads the order, customer or gift card as it is stored
+ * now, so a row that waited shows current facts, and skips what is no longer true (a paid order's reminder, an erased customer, a withdrawn opt-in).
+ */
+async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: string } & Rendered> {
+  const { org_id: orgId, payload } = row;
+  const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
+  const accountUrl = deps.storefrontUrl ? `${deps.storefrontUrl}/account` : "";
+  const customerByLegacy = async () => {
+    const [customer] = await db.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.legacyId, big(payload.id))));
+    if (!customer || customer.redactedAt) throw new Skip("customer unavailable");
+    return { customer, vars: customerVars(customer.firstName, customer.lastName, customer.email) };
+  };
+  const [shop] = await db.select({ name: shops.name }).from(shops).where(eq(shops.orgId, orgId));
+  const opts = { shopName: shop?.name ?? "" };
+  switch (row.topic) {
+    case "orders/link_sent":
+    case "orders/payment_reminder": {
+      const { order } = await loadOrder(db, orgId, big(payload.id));
+      if (!order.email) throw new Skip("the order has no email address");
+      const { statusUrl } = orderLinks(deps, order);
+      const customer = await orderCustomer(db, orgId, order);
+      const name = displayOrderName(order);
+      if (row.topic === "orders/link_sent") {
+        if (!statusUrl) throw new Skip("no status link is available (the customer secret is unset)");
+        return finish(order.email, await renderTriggeredNotification(db, orgId, "order_link", { name, order_status_url: statusUrl }, { ...at, customer }, { ...opts, currency: order.currency }));
+      }
+      const outstanding = outstandingOf(order);
+      if (outstanding <= 0n) throw new Skip("the order has no payment outstanding");
+      const url = httpLink(await paymentLinkOf(db, orgId, order.id)) || statusUrl || "";
+      return finish(order.email, await renderTriggeredNotification(db, orgId, "payment_reminder", {
+        name, order: { name, order_number: order.number, currency: order.currency },
+        outstanding_amount: minorAsNumber(outstanding), invoice: { url, due_date: "", overdue: false },
+      }, { ...at, customer }, { ...opts, currency: order.currency }));
+    }
+    case "gift_cards/receipt": {
+      const [card] = await db.select().from(giftCards).where(and(eq(giftCards.orgId, orgId), eq(giftCards.legacyId, big(payload.id))));
+      if (!card || card.status !== "active") throw new Skip("the gift card is unavailable");
+      const people = await db.select().from(customers).where(and(eq(customers.orgId, orgId), inArray(customers.id, [text(payload.buyer_id), text(payload.recipient_id)])));
+      const buyer = people.find((c) => c.id === text(payload.buyer_id)), recipient = people.find((c) => c.id === text(payload.recipient_id));
+      if (!buyer || buyer.redactedAt) throw new Skip("the buyer is unavailable");
+      return finish(buyer.email, await renderTriggeredNotification(db, orgId, "gift_card_receipt", {
+        name: "", gift_card: {
+          initial_value: minorAsNumber(card.initialMinor), last_characters: card.lastCharacters ?? "", send_on: "",
+          recipient: { name: recipient && !recipient.redactedAt ? [recipient.firstName, recipient.lastName].filter(Boolean).join(" ") : "", email: recipient && !recipient.redactedAt ? recipient.email : "" },
+        },
+      }, { ...at, customer: customerVars(buyer.firstName, buyer.lastName, buyer.email) }, { ...opts, currency: card.currency }));
+    }
+    case "customers/contacted": {
+      const { customer, vars } = await customerByLegacy();
+      return finish(customer.email, await renderTriggeredNotification(db, orgId, "contact_customer", {
+        message: { subject: text(payload.subject), body: text(payload.message), sender_name: text(payload.sender_name) },
+      }, { ...at, customer: vars }, opts));
+    }
+    case "customers/email_changed": {
+      const { customer, vars } = await customerByLegacy();
+      return finish(customer.email, await renderTriggeredNotification(db, orgId, "customer_email_change_confirmation", {
+        email_change: { new_email: customer.email, confirmation_url: httpLink(accountUrl) },
+      }, { ...at, customer: vars }, opts));
+    }
+    case "customers/marketing_confirmed": {
+      const { customer, vars } = await customerByLegacy();
+      if (!customer.acceptsMarketing) throw new Skip("the customer is no longer subscribed");
+      return finish(customer.email, await renderTriggeredNotification(db, orgId, "customer_marketing_confirmation", {
+        marketing_confirmation: { url: httpLink(accountUrl) },
+      }, { ...at, customer: vars }, opts));
+    }
+    default: {
+      const { customer, vars } = await customerByLegacy();
+      const [method] = await db.select().from(customerPaymentMethods).where(and(eq(customerPaymentMethods.orgId, orgId),
+        eq(customerPaymentMethods.id, text(payload.payment_method_id)), eq(customerPaymentMethods.customerId, customer.id), isNull(customerPaymentMethods.revokedAt)));
+      if (!method) throw new Skip("the saved payment method is gone");
+      return finish(customer.email, await renderTriggeredNotification(db, orgId, "customer_payment_method_update_request", {
+        payment_method: { brand: method.brand, last_digits: method.last4, expiry: `${String(method.expMonth).padStart(2, "0")}/${method.expYear}`, url: httpLink(accountUrl) },
+      }, { ...at, customer: vars }, opts));
+    }
+  }
+}
+
 /** The message for one claimed row, from the order as it is stored. */
 async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: string } & Rendered> {
   if (row.topic === "fulfillments/create" || row.topic === "fulfillments/update") return composeShipping(db, deps, row);
+  if ((TRIGGERED_TOPICS as readonly string[]).includes(row.topic)) return composeTriggered(db, deps, row);
   const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
   if (row.topic === "checkouts/payment_failed") {
     const checkoutId = text(row.payload.checkoutId).toLowerCase();
@@ -526,6 +625,13 @@ async function sendRow(db: Db, deps: ReturnType<typeof requireReady>, row: Claim
     const key = message.staff ? row.id + "." + emailHash(message.to) : row.id;
     if (sent.has(key)) continue;
     try {
+      // A shop does not mail an address its provider reported dead or that complained (db/0884). The row is marked done, not retried.
+      const held = SUPPRESSION_EXEMPT_TOPICS.has(row.topic) ? null : await inRowReadScope(db, row.org_id, () => suppressionOf(db, row.org_id, message.to));
+      if (held) {
+        logger.info("email.suppressed", { reason: held, key: row.id, to: maskAddress(message.to) });
+        if (outcome !== "sent") outcome = `suppressed:${held}`;
+        continue;
+      }
       const result = await sendMessage(deps, row, message, key);
       if (outcome !== "sent") outcome = result;
       if (result === "sent") sent.add(key);
@@ -594,7 +700,17 @@ async function deliverEmailsOnce(db: Db, rawDeps: EmailDeps, opts: EmailDeliverO
           and coalesce(payload ->> 'imported', '') <> 'true'
         order by created_at limit ${limit} for update skip locked
       ) f
-    ), batch as (select org_id, id from picked union all select org_id, id from notices limit ${limit})
+    ), triggered as (
+      -- Asked-for notices (TRIGGERED_TOPICS): few, so claimed per shop on the (org_id, topic, created_at) index, outside the indexed claim above. They retry like other mail.
+      select f.org_id, f.id from (${sources}) s cross join lateral (
+        select org_id, id from ${outbox}
+        where org_id = s.org_id and topic in (${sql.raw(TRIGGERED_TOPICS.map((t) => `'${t}'`).join(", "))})
+          and created_at > ${cutoff} and next_attempt_at <= ${dueAt}
+          and delivered_at is null and attempts < ${MAX_ATTEMPTS}
+          and coalesce(payload ->> 'imported', '') <> 'true'
+        order by created_at limit ${limit} for update skip locked
+      ) f
+    ), batch as (select org_id, id from picked union all select org_id, id from notices union all select org_id, id from triggered limit ${limit})
     update ${outbox} o set attempts = o.attempts + 1, next_attempt_at = ${new Date(now.getTime() + LEASE_MS)}
     from batch where o.org_id = batch.org_id and o.id = batch.id
     returning o.org_id, o.id, o.topic, o.payload, o.attempts, o.email_recipient, o.email_envelope`);

@@ -17,6 +17,9 @@ import { deliverEmailsInBackground } from "../email/deliver.ts";
 import { pricingExecutors } from "../admin/pricing-executors.ts";
 import { subscriptionExecutors } from "../subscriptions/executors.ts";
 import { contentExecutors } from "../content/executors.ts";
+import { digitalExecutors } from "../digital/executors.ts";
+import { bulkOperationExecutors } from "../bulk-operations/executors.ts";
+import { backupExecutors } from "../ops/backups-executors.ts";
 import { shopDetailsExecutors } from "../shop/details.ts";
 import type { Write } from "../content/executors.ts";
 import { appExecutors } from "../apps/executors.ts";
@@ -24,6 +27,7 @@ import { platformAppExecutors } from "../apps/platform.ts";
 import { eventExecutors } from "../events/executors.ts";
 import { deliverWebhooksInBackground, eventsConfigFromEnv } from "../events/webhooks.ts";
 import type { EventsConfig } from "../events/webhooks.ts";
+import { domainExecutors } from "../shop/domains-admin.ts";
 import { shopExecutors } from "../shop/executors.ts";
 import { submitDisputeEvidence } from "../finance/dispute-evidence.ts";
 import { managedShippingExecutors } from "../fulfillment/managed-shipping.ts";
@@ -32,11 +36,19 @@ import { connectExecutors } from "../payments/stripe-connect.ts";
 import { routingExecutors } from "../payments/routing-admin.ts";
 import { platformTestExecutors, type SettingsProbes } from "../shop/platform-tests.ts";
 import { preferenceExecutors as settingsExecutors } from "../shop/preferences.ts";
+import { privacySettingsExecutors } from "../shop/privacy-settings.ts";
+import { translationExecutors } from "../translations/routes.ts";
+import { abandonedCheckoutExecutors } from "../admin/abandoned-checkouts.ts";
+import { emailSuppressionExecutors } from "../email/suppressions.ts";
+import { emailTriggerExecutors } from "../email/triggers.ts";
 import { checkoutBlockExecutors } from "../shop/checkout-blocks.ts";
 import { checkoutLinkExecutors } from "../checkout/links.ts";
+import { searchMerchandisingExecutors } from "../catalog/search-merchandising.ts";
+import { checkoutSessionExecutors } from "../checkout/admin-sessions.ts";
 import { checkoutThemeExecutors } from "../shop/checkout-theme.ts";
 import { customPixelExecutors } from "../pixels/store.ts";
 import { segmentExecutors } from "../customer/segments-routes.ts";
+import { customReportExecutors } from "../reports/custom-routes.ts";
 import { customerExecutors } from "../customer/executors.ts";
 import type { CarrierPorts } from "../fulfillment/carrier-port.ts";
 import type { RateOptions } from "../fulfillment/shop-ports.ts";
@@ -66,6 +78,7 @@ import { duplicateExecutors } from "../admin/duplicate-routes.ts";
 import { manualPaymentExecutors } from "../orders/manual-payment-executors.ts";
 import { timelineExecutors } from "../orders/timeline.ts";
 import { inventoryExecutors } from "../inventory/executors.ts";
+import { channelExecutors } from "../channels/executors.ts";
 import { marketExecutors } from "../markets/executors.ts";
 import { reconcileExecutors } from "../reconcile/executors.ts";
 import { runReconcile } from "../reconcile/run.ts";
@@ -87,6 +100,7 @@ import { recoverCheckout } from "../ops/recover.ts";
 import { deliverInBackground } from "../webhooks/outbox.ts";
 import type { OutboxConfig } from "../webhooks/outbox.ts";
 import { taxExecutors } from "../tax/executors.ts";
+import { taxOverrideExecutors } from "../tax/nexus-overrides.ts";
 import type { TaxRegistrationPort } from "../tax/registrations.ts";
 import type { Params } from "./port.ts";
 import { storeExecutionResult } from "./ledger.ts";
@@ -158,6 +172,12 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     "cm.page.update": write(200, (tx, org, p) => updatePage(tx, org, text(p, "id"), version(p), pageInput(body(p), versioned))),
     // Discovery and the content model: menus, redirects, metafields, metaobjects, files, the brand, smart collection rules, filter settings.
     ...contentExecutors(write),
+    // Digital downloads: variant files and the grants a paid order owes its buyer.
+    ...digitalExecutors(write),
+    // Bulk operations: the row the worker runs, its cancel, and the staged uploads a bulk mutation reads.
+    ...bulkOperationExecutors(write),
+    // Store backups: a snapshot of the shop's exported data and its schedule, owner-only.
+    ...backupExecutors(write),
     // Store details after setup.
     ...shopDetailsExecutors(write),
     // Customer accounts: privacy requests, marketing consent, the OAuth clients of storefronts.
@@ -168,15 +188,20 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     ...connectExecutors,
     ...paypalConnectExecutors,
     ...managedShippingExecutors,
+    ...domainExecutors,
     ...platformTestExecutors(deps.probes),
     // Settings > Checkout and Settings > Customer accounts.
     ...settingsExecutors(write),
     ...checkoutThemeExecutors(write, deps.email),
     ...checkoutBlockExecutors(write, deps.email),
     ...checkoutLinkExecutors(write),
+    // Storefront search: synonym groups and pinned product boosts.
+    ...searchMerchandisingExecutors(write),
+    ...checkoutSessionExecutors(write, deps.checkout),
     // Settings > Customer events: custom pixels and the GTM pixel, owner-only.
     ...customPixelExecutors(write),
     ...segmentExecutors(write),
+    ...customReportExecutors(write),
     ...customerExecutors(write, deps.email),
     // Agent platforms: approving and revoking the apps that may sign UCP requests.
     ...ucpExecutors(write),
@@ -216,6 +241,8 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     ...inventoryExecutors(write),
     // Markets: the countries a shop sells in, their prices, and the exchange rates.
     ...marketExecutors(write, deps.rates),
+    // Sales channels: create and edit channels, publish products and collections to them.
+    ...channelExecutors(write),
     ...purchaseOrderExecutors(write),
     // Keys: granting an agent key a scope.
     ...keyScopeExecutors(write),
@@ -234,6 +261,12 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     ...refundReservationReleaseExecutors(write),
     ...lineTaxReviewExecutors(write),
     ...preferenceExecutors(write),
+    ...privacySettingsExecutors(write),
+    ...translationExecutors(write),
+    ...abandonedCheckoutExecutors(write),
+    ...emailSuppressionExecutors(write),
+    ...emailTriggerExecutors(write, deps.email),
+    ...taxOverrideExecutors(write),
     // Admin polish: bulk product edits, tags/status, product option-and-variant sync. cm.shop.update is shopDetailsExecutors'.
     ...bulkExecutors(write),
     ...productOptionsExecutors(write),

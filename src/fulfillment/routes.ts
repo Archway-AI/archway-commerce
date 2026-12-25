@@ -19,6 +19,8 @@
 //   GET  orders/:idOrNumber/shipping-labels            the order's labels -> {labels, providerConfigured, provider}
 //   POST orders/:idOrNumber/shipping-labels            cm.shipping_label.buy (direction outbound)  {rateId, shipmentId?} | {carrierCode, serviceCode}, fulfillmentId?, format?, packageId?, parcel?
 //   POST shipping-labels/:labelId/void                 cm.shipping_label.void  (the return route is in src/returns/admin.ts)
+//   POST shipping-labels/:labelId/adjustments          cm.shipping_label.record_adjustment  {amount (signed decimal), reason?, providerReference?, declaredWeightGrams?, actualWeightGrams?}
+//   GET  shipping/ledger                               the label fee ledger, newest first {labelId?, entryType?, limit?} -> {entries}
 import { and, eq, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { UserError } from "../admin/input.ts";
@@ -34,6 +36,7 @@ import { moveInput } from "./move.ts";
 import { pageCsp, renderSlips, templateInput, templateOf } from "./packing-slip.ts";
 import { readSnapshot, viewOf } from "./orders.ts";
 import { buyInput, labelProviderOf, listOrderLabels, quoteInput, quoteOrderLabelRates } from "./labels.ts";
+import { adjustmentBody, listLabelAdjustments, readLedger } from "./label-ledger.ts";
 import type { RateOptions } from "./shop-ports.ts";
 import { currentShopSettings } from "../shop/settings.ts";
 
@@ -115,13 +118,21 @@ export function registerFulfillmentOrderRoutes(app: Hono, kit: AdminKit, rateOpt
   app.get(`${org}/orders/:idOrNumber/shipping-labels`, read(async (_db, orgId, c) => {
     const order = await orderOf(orgId, c);
     const provider = labelProviderOf(await currentShopSettings(db, orgId), rateOptions);
-    return { labels: await listOrderLabels(db, orgId, order.id), providerConfigured: provider !== null, provider };
+    const labels = await listOrderLabels(db, orgId, order.id);
+    const adjustments = await listLabelAdjustments(db, orgId, labels.map((l) => l.id));
+    return { labels: labels.map((label) => ({ ...label, adjustments: adjustments.get(label.id) ?? [] })), providerConfigured: provider !== null, provider };
   }));
   app.post(`${org}/orders/:idOrNumber/shipping-labels`, write("cm.shipping_label.buy", async (orgId, body, c) => {
     const order = await orderOf(orgId, c);
     return buyInput({ ...body, orderId: order.id, direction: "outbound" });
   }));
   app.post(`${org}/shipping-labels/:labelId/void`, write("cm.shipping_label.void", async (_orgId, _body, c) => ({ id: id(c, "labelId") })));
+  app.post(`${org}/shipping-labels/:labelId/adjustments`, write("cm.shipping_label.record_adjustment", async (_orgId, body, c) => { adjustmentBody(body); return { id: id(c, "labelId"), body }; }));
+  app.get(`${org}/shipping/ledger`, read(async (_db, orgId, c) => {
+    const entryType = c.req.query("entryType");
+    if (entryType !== undefined && !["purchase", "void_refund", "carrier_adjustment"].includes(entryType)) throw new UserError(400, "entryType must be purchase, void_refund or carrier_adjustment", { field: "entryType", code: "INVALID" });
+    return { entries: await readLedger(db, orgId, { labelId: c.req.query("labelId") ? uuidOf(c.req.query("labelId"), "labelId") : undefined, entryType: entryType as "purchase" | undefined, limit: Number(c.req.query("limit") ?? 100) || 100 }) };
+  }));
   app.post(`${org}/fulfillment-orders/:fulfillmentOrderId/move`, plan("cm.fulfillment_order.move", moveInput));
   app.post(`${org}/fulfillment-orders/:fulfillmentOrderId/hold`, plan("cm.fulfillment_order.hold", holdInput));
   app.post(`${org}/fulfillment-orders/:fulfillmentOrderId/release-hold`, plan("cm.fulfillment_order.release_hold", releaseInput));

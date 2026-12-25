@@ -64,7 +64,12 @@ const SECRET_IN_TEXT: [RegExp, string | ((match: string) => string)][] = [
   [/\b((?:cart[-_]?)?key|token|secret|password|api[-_]?key|client[-_]secret|access[-_]token|sig)=[^&\s"'#,;]+/gi, "$1=[redacted]"],
   [/\b(?:t=\d+,)?v1=[0-9a-f]{16,}/gi, "[redacted]"],
   // A run of 13 to 19 digits, spaces or dashes that starts and ends on a digit looks like a card number.
-  [/\b\d(?:[ -]?\d){12,18}\b/g, (m) => (luhn(m.replace(/\D/g, "")) ? "[redacted]" : m)],
+  // Match canonical UUIDs first so a UUID whose trailing segments happen to be all decimal digits passing Luhn is preserved.
+  [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b\d(?:[ -]?\d){12,18}\b/gi, (m) => (
+    m.length === 36 && m[8] === "-" && m[13] === "-" && m[18] === "-" && m[23] === "-"
+      ? m
+      : (luhn(m.replace(/\D/g, "")) ? "[redacted]" : m)
+  )],
   // Drizzle appends the query's parameter values (customer data) to its message.
   // Its values can span lines (an address, a note), so everything after "params:" goes, up to the stack that follows it (a line
   // shaped like "    at fn (file:12:3)"), which the log keeps.

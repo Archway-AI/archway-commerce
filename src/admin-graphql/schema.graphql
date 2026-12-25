@@ -96,6 +96,88 @@ enum BillingAttemptUserErrorCode {
   PROCESSING_FAILED
 }
 
+type BulkMutationUserError {
+  code: BulkMutationErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum BulkMutationErrorCode {
+  INTERNAL_FILE_SERVER_ERROR
+  INVALID_MUTATION
+  INVALID_STAGED_UPLOAD_FILE
+  LIMIT_REACHED
+  NO_SUCH_FILE
+  OPERATION_IN_PROGRESS
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type BulkOperation implements Node {
+  completedAt: DateTime
+  createdAt: DateTime!
+  errorCode: BulkOperationErrorCode
+  fileSize: UnsignedInt64
+  id: ID!
+  objectCount: UnsignedInt64!
+  partialDataUrl: URL
+  query: String!
+  rootObjectCount: UnsignedInt64!
+  status: BulkOperationStatus!
+  type: BulkOperationType!
+  url: URL
+}
+
+type BulkOperationCancelPayload {
+  bulkOperation: BulkOperation
+  userErrors: [UserError!]!
+}
+
+enum BulkOperationErrorCode {
+  ACCESS_DENIED
+  INTERNAL_SERVER_ERROR
+  TIMEOUT
+}
+
+type BulkOperationRunMutationPayload {
+  bulkOperation: BulkOperation
+  userErrors: [BulkMutationUserError!]!
+}
+
+type BulkOperationRunQueryPayload {
+  bulkOperation: BulkOperation
+  userErrors: [BulkOperationUserError!]!
+}
+
+enum BulkOperationStatus {
+  CANCELED
+  CANCELING
+  COMPLETED
+  CREATED
+  EXPIRED
+  FAILED
+  RUNNING
+}
+
+enum BulkOperationType {
+  MUTATION
+  QUERY
+}
+
+type BulkOperationUserError {
+  code: BulkOperationUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum BulkOperationUserErrorCode {
+  INVALID
+  LIMIT_REACHED
+  OPERATION_IN_PROGRESS
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 type Collection implements Node {
   description(truncateAt: Int): String!
   descriptionHtml: HTML!
@@ -1887,6 +1969,11 @@ type FulfillmentOrder implements Node {
   updatedAt: DateTime!
 }
 
+type FulfillmentOrderAcceptCancellationRequestPayload {
+  fulfillmentOrder: FulfillmentOrder
+  userErrors: [UserError!]!
+}
+
 type FulfillmentOrderAcceptFulfillmentRequestPayload {
   fulfillmentOrder: FulfillmentOrder
   userErrors: [UserError!]!
@@ -1902,6 +1989,18 @@ type FulfillmentOrderAssignedLocation {
   phone: String
   province: String
   zip: String
+}
+
+enum FulfillmentOrderAssignmentStatus {
+  CANCELLATION_REQUESTED
+  FULFILLMENT_REQUESTED
+  FULFILLMENT_ACCEPTED
+  FULFILLMENT_UNSUBMITTED
+}
+
+type FulfillmentOrderClosePayload {
+  fulfillmentOrder: FulfillmentOrder
+  userErrors: [UserError!]!
 }
 
 type FulfillmentOrderConnection {
@@ -1983,6 +2082,11 @@ input FulfillmentOrderLineItemsInput {
   fulfillmentOrderLineItems: [FulfillmentOrderLineItemInput!]
 }
 
+type FulfillmentOrderRejectCancellationRequestPayload {
+  fulfillmentOrder: FulfillmentOrder
+  userErrors: [UserError!]!
+}
+
 type FulfillmentOrderRejectFulfillmentRequestPayload {
   fulfillmentOrder: FulfillmentOrder
   userErrors: [UserError!]!
@@ -2035,6 +2139,11 @@ enum FulfillmentOrderRequestStatus {
   CLOSED
 }
 
+enum FulfillmentOrderSortKeys {
+  ID
+  UPDATED_AT
+}
+
 enum FulfillmentOrderStatus {
   OPEN
   IN_PROGRESS
@@ -2043,6 +2152,11 @@ enum FulfillmentOrderStatus {
   CLOSED
   SCHEDULED
   ON_HOLD
+}
+
+type FulfillmentOrderSubmitCancellationRequestPayload {
+  fulfillmentOrder: FulfillmentOrder
+  userErrors: [UserError!]!
 }
 
 type FulfillmentOrderSubmitFulfillmentRequestPayload {
@@ -2080,10 +2194,26 @@ type FulfillmentServiceCreatePayload {
   userErrors: [UserError!]!
 }
 
+enum FulfillmentServiceDeleteInventoryAction {
+  DELETE
+  KEEP
+  TRANSFER
+}
+
+type FulfillmentServiceDeletePayload {
+  deletedId: ID
+  userErrors: [UserError!]!
+}
+
 enum FulfillmentServiceType {
   GIFT_CARD
   MANUAL
   THIRD_PARTY
+}
+
+type FulfillmentServiceUpdatePayload {
+  fulfillmentService: FulfillmentService
+  userErrors: [UserError!]!
 }
 
 enum FulfillmentStatus {
@@ -2314,10 +2444,12 @@ type LineItem implements Node {
   id: ID!
   lineItemGroup: LineItemGroup
   name: String!
+  nonFulfillableQuantity: Int!
   originalTotalSet: MoneyBag!
   originalUnitPriceSet: MoneyBag!
   product: Product
   quantity: Int!
+  refundableQuantity: Int!
   requiresShipping: Boolean!
   sku: String
   taxable: Boolean!
@@ -2730,6 +2862,9 @@ type MoneyV2 {
 
 type Mutation {
   appUninstall: AppUninstallPayload
+  bulkOperationCancel(id: ID!): BulkOperationCancelPayload
+  bulkOperationRunMutation(mutation: String!, stagedUploadPath: String!, clientIdentifier: String): BulkOperationRunMutationPayload
+  bulkOperationRunQuery(query: String!, groupObjects: Boolean! = false): BulkOperationRunQueryPayload
   collectionCreate(collection: CollectionCreateInput): CollectionCreatePayload
   collectionUpdate(collection: CollectionUpdateInput): CollectionUpdatePayload
   customerCreate(input: CustomerInput!): CustomerCreatePayload
@@ -2738,12 +2873,18 @@ type Mutation {
   discountCodeRedeemCodeBulkDelete(discountId: ID!, search: String, savedSearchId: ID, ids: [ID!]): DiscountCodeRedeemCodeBulkDeletePayload
   discountRedeemCodeBulkAdd(discountId: ID!, codes: [DiscountRedeemCodeInput!]!): DiscountRedeemCodeBulkAddPayload
   fulfillmentCreate(fulfillment: FulfillmentInput!, message: String): FulfillmentCreatePayload
+  fulfillmentOrderAcceptCancellationRequest(id: ID!, message: String): FulfillmentOrderAcceptCancellationRequestPayload
   fulfillmentOrderAcceptFulfillmentRequest(id: ID!, message: String, estimatedShippedAt: DateTime): FulfillmentOrderAcceptFulfillmentRequestPayload
+  fulfillmentOrderClose(id: ID!, message: String): FulfillmentOrderClosePayload
   fulfillmentOrderHold(id: ID!, fulfillmentHold: FulfillmentOrderHoldInput!): FulfillmentOrderHoldPayload
+  fulfillmentOrderRejectCancellationRequest(id: ID!, message: String): FulfillmentOrderRejectCancellationRequestPayload
   fulfillmentOrderRejectFulfillmentRequest(id: ID!, reason: FulfillmentOrderRejectionReason, message: String, lineItems: [IncomingRequestLineItemInput!]): FulfillmentOrderRejectFulfillmentRequestPayload
   fulfillmentOrderReleaseHold(id: ID!, holdIds: [ID!], externalId: String): FulfillmentOrderReleaseHoldPayload
+  fulfillmentOrderSubmitCancellationRequest(id: ID!, message: String): FulfillmentOrderSubmitCancellationRequestPayload
   fulfillmentOrderSubmitFulfillmentRequest(id: ID!, message: String, notifyCustomer: Boolean, fulfillmentOrderLineItems: [FulfillmentOrderLineItemInput!]): FulfillmentOrderSubmitFulfillmentRequestPayload
   fulfillmentServiceCreate(name: String!, callbackUrl: URL, trackingSupport: Boolean = false, inventoryManagement: Boolean = false, requiresShippingMethod: Boolean = true): FulfillmentServiceCreatePayload
+  fulfillmentServiceDelete(id: ID!, destinationLocationId: ID, inventoryAction: FulfillmentServiceDeleteInventoryAction = TRANSFER): FulfillmentServiceDeletePayload
+  fulfillmentServiceUpdate(id: ID!, name: String, callbackUrl: URL, trackingSupport: Boolean, inventoryManagement: Boolean, requiresShippingMethod: Boolean = true): FulfillmentServiceUpdatePayload
   inventorySetQuantities(input: InventorySetQuantitiesInput!): InventorySetQuantitiesPayload
   metafieldsSet(metafields: [MetafieldsSetInput!]!): MetafieldsSetPayload
   orderUpdate(input: OrderInput!): OrderUpdatePayload
@@ -2758,6 +2899,7 @@ type Mutation {
   sellingPlanGroupRemoveProductVariants(id: ID!, productVariantIds: [ID!]!): SellingPlanGroupRemoveProductVariantsPayload
   sellingPlanGroupRemoveProducts(id: ID!, productIds: [ID!]!): SellingPlanGroupRemoveProductsPayload
   sellingPlanGroupUpdate(id: ID!, input: SellingPlanGroupInput!): SellingPlanGroupUpdatePayload
+  stagedUploadsCreate(input: [StagedUploadInput!]!): StagedUploadsCreatePayload
   subscriptionBillingAttemptCreate(subscriptionContractId: ID!, subscriptionBillingAttemptInput: SubscriptionBillingAttemptInput!): SubscriptionBillingAttemptCreatePayload
   subscriptionBillingCycleSkip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleSkipPayload
   subscriptionBillingCycleUnskip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleUnskipPayload
@@ -3320,13 +3462,17 @@ enum ProductVariantsBulkUpdateUserErrorCode {
 }
 
 type QueryRoot {
+  assignedFulfillmentOrders(assignmentStatus: FulfillmentOrderAssignmentStatus, locationIds: [ID!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FulfillmentOrderSortKeys = ID): FulfillmentOrderConnection!
+  bulkOperation(id: ID!): BulkOperation
   codeDiscountNode(id: ID!): DiscountCodeNode @deprecated
   collection(id: ID!): Collection
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String, savedSearchId: ID): CollectionConnection!
   currentAppInstallation: AppInstallation!
+  currentBulkOperation(type: BulkOperationType = QUERY): BulkOperation
   customer(id: ID!): Customer
   customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
   discountRedeemCodeBulkCreation(id: ID!): DiscountRedeemCodeBulkCreation
+  fulfillmentService(id: ID!): FulfillmentService
   inventoryItem(id: ID!): InventoryItem
   inventoryItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryItemConnection!
   inventoryLevel(id: ID!): InventoryLevel
@@ -3504,7 +3650,7 @@ enum SellingPlanAnchorType {
   YEARDAY
 }
 
-union SellingPlanBillingPolicy = SellingPlanRecurringBillingPolicy
+union SellingPlanBillingPolicy = SellingPlanFixedBillingPolicy | SellingPlanRecurringBillingPolicy
 
 input SellingPlanBillingPolicyInput {
   fixed: SellingPlanFixedBillingPolicyInput
@@ -3518,15 +3664,26 @@ enum SellingPlanCategory {
   TRY_BEFORE_YOU_BUY
 }
 
+type SellingPlanCheckoutCharge {
+  type: SellingPlanCheckoutChargeType!
+  value: SellingPlanCheckoutChargeValue!
+}
+
 input SellingPlanCheckoutChargeInput {
   type: SellingPlanCheckoutChargeType
   value: SellingPlanCheckoutChargeValueInput
+}
+
+type SellingPlanCheckoutChargePercentageValue {
+  percentage: Float!
 }
 
 enum SellingPlanCheckoutChargeType {
   PERCENTAGE
   PRICE
 }
+
+union SellingPlanCheckoutChargeValue = MoneyV2 | SellingPlanCheckoutChargePercentageValue
 
 input SellingPlanCheckoutChargeValueInput {
   percentage: Float
@@ -3539,7 +3696,7 @@ type SellingPlanConnection {
   pageInfo: PageInfo!
 }
 
-union SellingPlanDeliveryPolicy = SellingPlanRecurringDeliveryPolicy
+union SellingPlanDeliveryPolicy = SellingPlanFixedDeliveryPolicy | SellingPlanRecurringDeliveryPolicy
 
 input SellingPlanDeliveryPolicyInput {
   fixed: SellingPlanFixedDeliveryPolicyInput
@@ -3551,11 +3708,28 @@ type SellingPlanEdge {
   node: SellingPlan!
 }
 
+type SellingPlanFixedBillingPolicy {
+  checkoutCharge: SellingPlanCheckoutCharge!
+  createdAt: DateTime!
+  remainingBalanceChargeExactTime: DateTime
+  remainingBalanceChargeTimeAfterCheckout: String
+  remainingBalanceChargeTrigger: SellingPlanRemainingBalanceChargeTrigger!
+}
+
 input SellingPlanFixedBillingPolicyInput {
   remainingBalanceChargeTrigger: SellingPlanRemainingBalanceChargeTrigger
   remainingBalanceChargeExactTime: DateTime
   remainingBalanceChargeTimeAfterCheckout: String
   checkoutCharge: SellingPlanCheckoutChargeInput
+}
+
+type SellingPlanFixedDeliveryPolicy {
+  anchors: [SellingPlanAnchor!]!
+  cutoff: Int
+  fulfillmentExactTime: DateTime
+  fulfillmentTrigger: SellingPlanFulfillmentTrigger!
+  intent: SellingPlanFixedDeliveryPolicyIntent!
+  preAnchorBehavior: SellingPlanFixedDeliveryPolicyPreAnchorBehavior!
 }
 
 input SellingPlanFixedDeliveryPolicyInput {
@@ -3911,6 +4085,48 @@ type ShopAddress {
   province: String
   provinceCode: String
   zip: String
+}
+
+type StagedMediaUploadTarget {
+  parameters: [StagedUploadParameter!]!
+  resourceUrl: URL
+  url: URL
+}
+
+enum StagedUploadHttpMethodType {
+  POST
+  PUT
+}
+
+input StagedUploadInput {
+  fileSize: UnsignedInt64
+  filename: String!
+  httpMethod: StagedUploadHttpMethodType = PUT
+  mimeType: String!
+  resource: StagedUploadTargetGenerateUploadResource!
+}
+
+type StagedUploadParameter {
+  name: String!
+  value: String!
+}
+
+enum StagedUploadTargetGenerateUploadResource {
+  BULK_MUTATION_VARIABLES
+  COLLECTION_IMAGE
+  FILE
+  IMAGE
+  MODEL_3D
+  PRODUCT_IMAGE
+  RETURN_LABEL
+  SHOP_IMAGE
+  URL_REDIRECT_IMPORT
+  VIDEO
+}
+
+type StagedUploadsCreatePayload {
+  stagedTargets: [StagedMediaUploadTarget!]
+  userErrors: [UserError!]!
 }
 
 input StoreCreditRefundInput {

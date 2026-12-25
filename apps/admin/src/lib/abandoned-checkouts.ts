@@ -129,3 +129,13 @@ export async function sendRecovery(
   attempt.current = null;
   return presentRecoveryResult(res.status, body);
 }
+
+export function buildRecoveryCartUrl(
+  primaryDomain: string | null | undefined,
+  checkoutNumber?: string | null,
+): string | null {
+  const host = (primaryDomain ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  if (!host) return null;
+  const num = (checkoutNumber ?? "").trim();
+  return num ? `https://${host}/cart?recovery=${encodeURIComponent(num)}` : `https://${host}/cart`;
+}

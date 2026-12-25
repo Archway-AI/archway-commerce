@@ -223,10 +223,11 @@ test("a restricted mixed write coalesces once and a repeatable reader keeps its 
     await reader.query("commit");
     const next = await version(reader);
     for (const i of [2, 5, 8]) assert.equal(BigInt(next[i]), BigInt(old[i]) + 1n);
-    for (const i of [3, 6, 9]) {
-      assert.notEqual(next[i], old[i]);
-      assert.equal(next[i], next[3]);
-    }
+    for (const i of [3, 6, 9]) assert.notEqual(next[i], old[i]);
+    // Global (slot 3) and inventory (slot 9) include the shard signature (`<xid>:<sig>`) once inventory shards exist;
+    // catalog (slot 6) carries the plain transaction id, which matches the leading xid of slots 3 and 9.
+    assert.equal(next[9], next[3]);
+    assert.equal(next[3].split(":")[0], next[6]);
     assert.deepEqual(next.slice(10), old.slice(10));
     await writer.query("begin");
     await writer.query("update base.cm__collections set published_at = now() + interval '2 days'");
@@ -246,7 +247,8 @@ test("a restricted mixed write coalesces once and a repeatable reader keeps its 
     await writer.query("truncate base.cm__pages cascade");
     const truncated = await version(reader);
     for (const i of [2, 5, 8, 10, 13]) assert.equal(BigInt(truncated[i]), BigInt(next[i]) + 1n);
-    for (const i of [6, 9, 11, 14]) assert.equal(truncated[i], truncated[3]);
+    assert.equal(truncated[9], truncated[3]);
+    for (const i of [6, 11, 14]) assert.equal(truncated[i], truncated[3].split(":")[0]);
   } finally {
     writer.release(true);
     reader.release(true);

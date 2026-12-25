@@ -7,7 +7,7 @@ import { after, before, describe, test } from "node:test";
 import { and, asc, eq } from "drizzle-orm";
 import { SHIPPING_TAX_CODE } from "../checkout/start.ts";
 import { stripeEvent } from "../checkout/test-support.ts";
-import { customerPaymentMethods, customers, orderLines, orders, sellingPlans, shops, subscriptionContracts, subscriptionDrafts } from "../db/schema.ts";
+import { customerPaymentMethods, customers, orderLines, orders, products, sellingPlans, shops, subscriptionContracts, subscriptionDrafts } from "../db/schema.ts";
 import { settleBackgroundEmails } from "../email/deliver.ts";
 import { setLogSink } from "../ops/log.ts";
 import { ADMIN_TOKEN, GROUP_BODY, IDS, deliver, invoiceObject, planCart, startCheckout, subscriptionEvent, subscriptionSessionEvent, world } from "../subscriptions/test-support.ts";
@@ -274,6 +274,37 @@ describe("Admin GraphQL: a new subscription contract on a Stripe Tax shop", () =
       assert.equal((await state(exempt.id)).shipping_address.provinceCode, "AB");
     } finally {
       await w.t.db.update(customers).set({ taxExempt: false }).where(and(eq(customers.orgId, orgId), eq(customers.id, contract.customerId)));
+    }
+  });
+
+  test("a product's tax code goes on its Stripe product when the contract is made and again when a contract edit rebuilds the items", async () => {
+    const productOf = eq(products.id, w.product.id);
+    const setCode = (taxCode: string | null) => w.t.db.update(products).set({ taxCode }).where(and(eq(products.orgId, w.shop.orgId), productOf));
+    const codes = (from: number) => w.stripe.products.slice(from).map((p) => (p.params as { tax_code?: string }).tax_code ?? null);
+    await setCode("txcd_99999999");
+    try {
+      const atCreate = w.stripe.products.length;
+      const out = (await gql(ATOMIC, { input: { ...createInput(), lines: lines() } })).subscriptionContractAtomicCreate;
+      assert.deepEqual(out.userErrors, []);
+      assert.deepEqual(codes(atCreate), ["txcd_99999999", SHIPPING_TAX_CODE]);
+
+      // Stripe holds the two items the create made, tax-exclusive. Three Tees instead of two: the commit makes new products for the items.
+      const made = w.stripe.createdSubscriptions.at(-1)!;
+      const [tee, ship] = w.stripe.products.slice(atCreate);
+      const item = (i: number, product: string, quantity: number, unit: number) => ({ id: `si_tc_${i}`, object: "subscription_item", quantity,
+        price: { id: `price_tc_${i}`, product, unit_amount: unit, currency: "cad", tax_behavior: "exclusive" } });
+      w.stripe.subscriptionObjects.set(made.id, { id: made.id, object: "subscription", status: "active",
+        items: { object: "list", data: [item(0, tee.id, 2, 900), item(1, ship.id, 1, 300)], has_more: false } });
+      const opened = (await gql(`mutation($id: ID!) { subscriptionContractUpdate(contractId: $id) { draft { id } ${ERRORS} } }`, { id: out.contract.id })).subscriptionContractUpdate;
+      assert.deepEqual(opened.userErrors, []);
+      const draft = opened.draft.id;
+      const line = (await gql(`query($id: ID!) { subscriptionDraft(id: $id) { lines(first: 1) { nodes { id } } } }`, { id: draft })).subscriptionDraft.lines.nodes[0].id;
+      assert.deepEqual((await gql(`mutation($d: ID!, $l: ID!) { subscriptionDraftLineUpdate(draftId: $d, lineId: $l, input: { quantity: 3 }) { ${ERRORS} } }`, { d: draft, l: line })).subscriptionDraftLineUpdate.userErrors, []);
+      const atEdit = w.stripe.products.length;
+      assert.deepEqual((await gql(COMMIT, { d: draft })).subscriptionDraftCommit.userErrors, []);
+      assert.deepEqual(codes(atEdit), ["txcd_99999999", SHIPPING_TAX_CODE]);
+    } finally {
+      await setCode(null);
     }
   });
 });

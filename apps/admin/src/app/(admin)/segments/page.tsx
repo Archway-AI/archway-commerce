@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { Users } from "lucide-react";
 import { Page } from "../../../components/page.tsx";
 import { engineOrgFetch } from "../../../lib/engine.ts";
 import type { CustomerSegment } from "../../../lib/segments.ts";
@@ -22,7 +21,6 @@ export default async function SegmentsPage({
   return (
     <Page
       title="Segments"
-      icon={Users}
       breadcrumb={[{ label: "Customers", href: "/customers" }]}
     >
       {!result.ok ? (

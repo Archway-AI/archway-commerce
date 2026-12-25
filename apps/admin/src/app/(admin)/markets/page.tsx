@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { Globe } from "lucide-react";
 import { Page } from "../../../components/page.tsx";
 import { engineOrgFetch } from "../../../lib/engine.ts";
 import type { ShippingListResponse } from "../../../lib/engine-types.ts";
@@ -31,7 +30,6 @@ export default async function MarketsPage() {
   return (
     <Page
       title="Markets"
-      icon={Globe}
       secondary={[
         { label: "Shipping & delivery", action: "shipping.view", href: "/settings/shipping" },
         { label: "Languages", action: "languages.view", href: "/settings/languages" },

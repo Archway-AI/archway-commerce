@@ -4,6 +4,8 @@ import { LoadError, settingsSession } from "../../../../components/settings-gate
 import { EmptyNote, Pill, SectionCard, SettingsFrame } from "../../../../components/settings-screen.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { DomainsView } from "../../../../lib/settings-types.ts";
+import { DomainDiagnostics } from "./domain-diagnostics.tsx";
+import { DomainManager } from "./domain-manager.tsx";
 
 export const metadata: Metadata = { title: "Domains" };
 export const dynamic = "force-dynamic";
@@ -15,11 +17,12 @@ export default async function DomainsPage() {
   if (!res.ok) return <SettingsFrame title="Domains"><LoadError what="Domains" /></SettingsFrame>;
   const { domains, shopDomain, verification } = res.data;
   const pending = domains.filter((d) => d.records.length > 0);
+  const isOwner = gate.session.principal.role === "owner";
 
   return (
     <SettingsFrame title="Domains">
       {domains.length === 0 && !shopDomain ? (
-        <EmptyNote title="No domains yet">Your platform operator connects a domain to this store. Once one is connected it shows here.</EmptyNote>
+        <EmptyNote title="No domains yet">Connect a domain you own below, or ask your platform operator to. Once one is connected it shows here.</EmptyNote>
       ) : (
         <section aria-label="Domains" className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
           <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
@@ -76,6 +79,13 @@ export default async function DomainsPage() {
                       </tr>
                     </thead>
                     <tbody>
+                      {d.challenge && (
+                        <tr>
+                          <td className="py-2 pr-3 align-top font-mono text-xs">TXT</td>
+                          <td className="break-all py-2 pr-3 align-top font-mono text-xs">{d.challenge.name}</td>
+                          <td className="break-all py-2 align-top font-mono text-xs">{d.challenge.value}</td>
+                        </tr>
+                      )}
                       {d.records.map((r) => (
                         <tr key={`${r.type}-${r.name}`}>
                           <td className="py-2 pr-3 align-top font-mono text-xs">{r.type}</td>
@@ -92,6 +102,10 @@ export default async function DomainsPage() {
           <p className="mt-4 text-xs text-muted">{verification}</p>
         </SectionCard>
       )}
+
+      <DomainManager domains={domains} isOwner={isOwner} />
+
+      {domains.length > 0 && <DomainDiagnostics domains={domains} />}
     </SettingsFrame>
   );
 }

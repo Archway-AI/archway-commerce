@@ -275,7 +275,22 @@ export async function appendAssessment(tx: Tx, orgId: string, orderId: string, p
 /**
  * Assesses one order under its row lock. Repeating an assessment with the same facts writes only if the current policy puts the order on hold.
  */
-export async function assessOrder(tx: Tx, orgId: string, orderId: string, now: Date): Promise<{ order: OrderRow; assessment: AssessmentRow; changed: boolean; held: boolean; stripeRiskReady: boolean; riskReady: boolean; holdHighRiskOrders: boolean }> {
+export async function assessOrder(
+  tx: Tx,
+  orgId: string,
+  orderId: string,
+  now: Date,
+  opts: { deferEvent?: boolean } = {},
+): Promise<{
+  order: OrderRow;
+  assessment: AssessmentRow;
+  changed: boolean;
+  held: boolean;
+  stripeRiskReady: boolean;
+  riskReady: boolean;
+  holdHighRiskOrders: boolean;
+  queueRiskEvent?: () => Promise<void>;
+}> {
   const [order] = await lockOrder(tx, orgId, orderId);
   if (!order) throw new Error(`Order ${orderId} does not exist`);
   // MQ6 (IMP x ORD): an imported order's risk was Shopify's to judge; Archway holds no payment of it to assess.
@@ -303,6 +318,11 @@ export async function assessOrder(tx: Tx, orgId: string, orderId: string, now: D
     }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderId))).returning()
     : await rateOrder(tx, orgId, orderId, level, assessedAt);
   if (hold) logger.warn("order.held_for_risk", { orgId, orderId, level: result.level });
-  await queueEvent(tx, orgId, "orders/risk_assessment_changed", riskAssessmentBody(order, { level: result.level, previous: previous?.riskLevel ?? null, facts: result.facts, held: hold, now: assessedAt, provider: "archway", orderLevel: level }));
+  const body = riskAssessmentBody(order, { level: result.level, previous: previous?.riskLevel ?? null, facts: result.facts, held: hold, now: assessedAt, provider: "archway", orderLevel: level });
+  const emitRiskEvent = () => queueEvent(tx, orgId, "orders/risk_assessment_changed", body);
+  if (opts.deferEvent) {
+    return { order: after, assessment, changed: true, held: hold, stripeRiskReady, riskReady, holdHighRiskOrders, queueRiskEvent: emitRiskEvent };
+  }
+  await emitRiskEvent();
   return { order: after, assessment, changed: true, held: hold, stripeRiskReady, riskReady, holdHighRiskOrders };
 }

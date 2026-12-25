@@ -9,6 +9,7 @@ import type { Db, Tx } from "../db/client.ts";
 import { functionRuns, outbox, shopFunctions } from "../db/schema.ts";
 import type { InstallFunctionInput } from "./admin-input.ts";
 import { MAX_ENABLED_DISCOUNT_FUNCTIONS } from "./limits.ts";
+import { FUNCTION_TARGETS } from "./targets.ts";
 
 type FunctionRow = typeof shopFunctions.$inferSelect;
 type FunctionPublicRow = Omit<FunctionRow, "wasmBytes">;
@@ -32,9 +33,12 @@ const FUNCTION_PUBLIC_COLUMNS = {
   combinesWithShipping: shopFunctions.combinesWithShipping,
   configuration: shopFunctions.configuration,
   enabled: shopFunctions.enabled,
+  startsAt: shopFunctions.startsAt,
+  endsAt: shopFunctions.endsAt,
   createdAt: shopFunctions.createdAt,
   updatedAt: shopFunctions.updatedAt,
   version: shopFunctions.version,
+  appId: shopFunctions.appId,
 } as const;
 
 export const functionView = (row: FunctionPublicRow) => ({
@@ -56,6 +60,8 @@ export const functionView = (row: FunctionPublicRow) => ({
   },
   configuration: row.configuration,
   enabled: row.enabled,
+  startsAt: row.startsAt?.toISOString() ?? null,
+  endsAt: row.endsAt?.toISOString() ?? null,
   version: row.version,
   createdAt: row.createdAt.toISOString(),
   updatedAt: row.updatedAt.toISOString(),
@@ -91,6 +97,8 @@ export const functionEvent = (row: FunctionPublicRow) => ({
   wasmSizeBytes: row.wasmSizeBytes,
   discountClasses: row.discountClasses,
   enabled: row.enabled,
+  startsAt: row.startsAt?.toISOString() ?? null,
+  endsAt: row.endsAt?.toISOString() ?? null,
   version: row.version,
   updatedAt: row.updatedAt.toISOString(),
 });
@@ -135,6 +143,8 @@ export async function installFunction(tx: Tx, orgId: string, input: InstallFunct
       combinesWithOrder: input.combinesWith.orderDiscounts,
       combinesWithShipping: input.combinesWith.shippingDiscounts,
       configuration: input.configuration,
+      startsAt: input.startsAt ?? null,
+      endsAt: input.endsAt ?? null,
       enabled: false,
       version: 1,
     })
@@ -163,7 +173,8 @@ export async function setFunctionEnabled(
     const [{ n }] = await tx.select({ n: count() }).from(shopFunctions)
       .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.enabled, true), eq(shopFunctions.target, current.target)));
     if (n >= MAX_ENABLED_DISCOUNT_FUNCTIONS) {
-      throw userError(400, ["id"], `A shop can have at most ${MAX_ENABLED_DISCOUNT_FUNCTIONS} discount functions enabled. Disable one first.`, "MAXIMUM_EXCEEDED");
+      const label = FUNCTION_TARGETS[current.target].label;
+      throw userError(400, ["id"], `A shop can have at most ${MAX_ENABLED_DISCOUNT_FUNCTIONS} ${label} enabled. Disable one first.`, "MAXIMUM_EXCEEDED");
     }
   }
 

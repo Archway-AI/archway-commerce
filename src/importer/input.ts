@@ -8,6 +8,7 @@
 //   media      CreateMediaInput (originalSource, alt), with `kind` for mediaContentType and the preview and sources of a video or 3D model
 // A bad request is a WriteError (400) naming the field; Shopify's userErrors shape is {field, message, code} in the 4xx body (see routes.ts).
 import { object, readers, UserError, uuid, WriteError } from "../admin/input.ts";
+import { numberAsMinor, positiveMinor } from "../money/money.ts";
 import { canonicalLocale, checkProfile, normalizePhone } from "../customer/profile-input.ts";
 import { smsConsentInput } from "../customer/sms-consent.ts";
 import { parseExemptions } from "../customer/tax-exemptions.ts";
@@ -94,6 +95,13 @@ export const customerInput = (input: Fields, opts?: FieldsOptions) => {
 export type CustomerPatch = Partial<ReturnType<typeof customerInput>>;
 
 const moneyMinor = (value: unknown, field: string) => minor(value, field);
+// Shopify returns negative totalOutstandingSet / total_outstanding on downward-edited overpaid orders before refunding; clamp to 0 owed.
+const outstandingMoneyMinor = (value: unknown, field: string) => {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new UserError(400, `${field} must be a safe integer`, { field });
+  }
+  return positiveMinor(numberAsMinor(value));
+};
 const decimal = (value: unknown, field: string) => {
   if (typeof value !== "number" || !Number.isFinite(value)) throw new WriteError(400, `${field} must be a finite number`);
   return value;
@@ -140,7 +148,7 @@ export function orderImportInput(input: Fields) {
     processedAt: when, financialStatus: oneOf(...ORDER_FINANCIAL), taxesIncluded: optional(bool), pricesHoldTax: optional(bool), cancelledAt: optional(nullable(when)), closedAt: optional(nullable(when)),
     note: optional(nullable(text)), tags: optional(list(nonempty)), fulfillmentStatus: optional(text),
     lineItems: list(orderLine), refunds: optional(list(orderRefund)), fulfillments: optional(list(orderFulfillment)),
-    shippingMinor: optional(moneyMinor), taxMinor: optional(moneyMinor), discountMinor: optional(moneyMinor), totalMinor: moneyMinor, outstandingMinor: optional(moneyMinor),
+    shippingMinor: optional(moneyMinor), taxMinor: optional(moneyMinor), discountMinor: optional(moneyMinor), totalMinor: moneyMinor, outstandingMinor: optional(outstandingMoneyMinor),
     // Shopify's stated subtotal (a CSV export's Subtotal, a bulk file's subtotalPriceSet), kept when the order's other figures constrain it to that
     // (orders/imported-refunds.ts statedSubtotalOf).
     subtotalMinor: optional(moneyMinor), currentTotalMinor: optional(moneyMinor),

@@ -192,6 +192,9 @@ importers:
 
   .:
     dependencies:
+      '@archwayai/sender-port':
+        specifier: 0.2.0
+        version: 0.2.0
       '@babel/parser':
         specifier: ^7.29.17
         version: 7.29.17
@@ -209,7 +212,7 @@ importers:
         version: 3.41.1
       drizzle-orm:
         specifier: 0.45.4
-        version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)(postgres@4.2.0)(sql.js@1.17.0)
+        version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)(sql.js@1.17.0)
       graphql:
         specifier: 17.0.2
         version: 17.0.2
@@ -265,9 +268,12 @@ importers:
 
   apps/admin:
     dependencies:
+      '@archwayai/console-kit':
+        specifier: 0.2.0
+        version: 0.2.0
       '@archwayai/ui':
-        specifier: 0.9.1
-        version: 0.9.1(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: 0.13.2
+        version: 0.13.2(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@base-ui/react':
         specifier: 1.9.0
         version: 1.9.0(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -396,7 +402,7 @@ importers:
     dependencies:
       drizzle-orm:
         specifier: ^0.45.4
-        version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)(postgres@4.2.0)(sql.js@1.17.0)
+        version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)(sql.js@1.17.0)
 
   scripts/verify-hydrogen:
     devDependencies:
@@ -426,8 +432,16 @@ packages:
     resolution: {integrity: sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA==}
     engines: {node: '>=10'}
 
-  '@archwayai/ui@0.9.1':
-    resolution: {integrity: sha512-sDrs/MHBZcxeD9DUTzr9QE0Sxf2j2sjiqXVT6pAETPXJYYIQCgYCgEhjAIe+Q6XyE3nieS2Bx+NxLD8sg+ygVg==}
+  '@archwayai/console-kit@0.2.0':
+    resolution: {integrity: sha512-H0gMZwpuafJlfE79z2NBpERyk/R4Ryxu40ujnK5HHUC1rdrJx8dkrmWOxQONiLlxG5bpcs5l71MbWEfXmEruXA==}
+    engines: {node: '>=24.11.0'}
+
+  '@archwayai/sender-port@0.2.0':
+    resolution: {integrity: sha512-7Jn40+8MevpVWZr2klkADL7OcpEQvNYEx4aAiCCpZ/5YvhyRZ30NBaTo4F/Z+d7BMdXXJy4YVEEX57xSaX6Pwg==}
+    engines: {node: '>=24.11.0'}
+
+  '@archwayai/ui@0.13.2':
+    resolution: {integrity: sha512-IsmJqZ7lYFpA8MNCD35ELEe29mSULNioqFJAiDEg1T25N/7yItpmeJ6E+D3uFcHCD3Hu1kItKUEGrl029EsHlg==}
     engines: {node: '>=22.6.0', pnpm: '>=10.0.0'}
     peerDependencies:
       lucide-react: '>=0.445 <2'
@@ -4218,10 +4232,6 @@ packages:
     resolution: {integrity: sha512-9ZhXKM/rw350N1ovuWHbGxnGh/SNJ4cnxHiM0rxE4VN41wsg8P8zWn9hv/buK00RP4WvlOyr/RBDiptyxVbkZQ==}
     engines: {node: '>=0.10.0'}
 
-  postgres@4.2.0:
-    resolution: {integrity: sha512-9/HKJPaDuY7bhg97y8aYcTaF9hNAXGu85Fo/TNGnPkVoTGZWLsJNcLmhjv291K4mxC4glRdsfsbV42986JbntQ==}
-    engines: {node: '>=18'}
-
   prelude-ls@1.2.1:
     resolution: {integrity: sha512-vkcDPrRZo1QZLbn5RLGPpg/WmIQ65qoWWhcGKf/b5eplkkarX0m9z8ppCat4mlOqUsWpyNuYgO3VRyrYHSzX5g==}
     engines: {node: '>= 0.8.0'}
@@ -4971,7 +4981,11 @@ snapshots:
 
   '@alloc/quick-lru@5.3.0': {}
 
-  '@archwayai/ui@0.9.1(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+  '@archwayai/console-kit@0.2.0': {}
+
+  '@archwayai/sender-port@0.2.0': {}
+
+  '@archwayai/ui@0.13.2(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
       clsx: 2.1.1
       radix-ui: 1.8.1(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -7254,11 +7268,10 @@ snapshots:
     dependencies:
       esutils: 2.0.3
 
-  drizzle-orm@0.45.4(@types/pg@8.23.1)(pg@8.23.1)(postgres@4.2.0)(sql.js@1.17.0):
+  drizzle-orm@0.45.4(@types/pg@8.23.1)(pg@8.23.1)(sql.js@1.17.0):
     optionalDependencies:
       '@types/pg': 8.23.1
       pg: 8.23.1
-      postgres: 4.2.0
       sql.js: 1.17.0
 
   dunder-proto@1.0.1:
@@ -8607,9 +8620,6 @@ snapshots:
   postgres-interval@1.2.0:
     dependencies:
       xtend: 4.0.2
-
-  postgres@4.2.0:
-    optional: true
 
   prelude-ls@1.2.1: {}
 

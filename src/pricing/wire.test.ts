@@ -98,7 +98,7 @@ function randomRequest(): EngineRequest {
     lines: Array.from({ length: next(6) }, (_, i) => shuffled({
       id: `l${i}`, quantity: 1 + next(5), unitMinor: money(), compareAtMinor: nullable(money), productId: maybe(() => pick(["p1", "p2", "p3"])),
       collectionIds: maybe(() => ["c1", "c2"].slice(0, next(3))), requiresShipping: maybe(() => next(4) !== 0), weightGrams: maybe(() => next(3000)),
-      scheduled: maybe(() => [{ priceMinor: money(), startsAt: 1_699_999_000, endsAt: next(2) ? null : 1_700_001_000 }]), giftCard: maybe(() => next(8) === 0),
+      scheduled: maybe(() => [{ priceMinor: money(), startsAt: 1_699_999_000, endsAt: next(2) ? null : 1_700_001_000 }]), giftCard: maybe(() => next(8) === 0), discountable: maybe(() => next(4) !== 0),
     })),
     codes: maybe(() => ["SAVE", "FREESHIP", "nope"].slice(0, next(4))),
     discounts: maybe(() => Array.from({ length: next(4) }, (_, i) => randomDiscount(i))),

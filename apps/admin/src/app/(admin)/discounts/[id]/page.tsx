@@ -6,6 +6,7 @@ import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { DiscountView } from "../../../../lib/engine-types.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { DiscountForm } from "../discount-form.tsx";
+import { RedeemCodesCard } from "./redeem-codes-card.tsx";
 import { statusOf, typeLabel, typeOf } from "../discount-info.ts";
 
 export const metadata: Metadata = { title: "Discount" };
@@ -15,7 +16,10 @@ export default async function DiscountDetailPage({ params }: { params: Promise<{
   const session = await requireServerSession();
   const { id } = await params;
 
-  const res = await engineOrgFetch<DiscountView>(session, `/discounts/${encodeURIComponent(id)}`);
+  const [res, domainsRes] = await Promise.all([
+    engineOrgFetch<DiscountView>(session, `/discounts/${encodeURIComponent(id)}`),
+    engineOrgFetch<{ primary: string | null }>(session, "/domains?view=summary"),
+  ]);
   if (!res.ok && res.status === 404) notFound();
   const back = [{ label: "Discounts", href: "/discounts" }];
   if (!res.ok) {
@@ -27,6 +31,7 @@ export default async function DiscountDetailPage({ params }: { params: Promise<{
   }
 
   const discount = res.data;
+  const storefrontDomain = domainsRes.ok ? domainsRes.data.primary : null;
   return (
     <Page
       title={discount.code || discount.title || "Discount"}
@@ -34,7 +39,10 @@ export default async function DiscountDetailPage({ params }: { params: Promise<{
       badges={<DiscountStatusBadge status={statusOf(discount)} />}
     >
       <p className="-mt-1 mb-3 text-xs text-muted">{typeLabel(typeOf(discount))} · Used {discount.usedCount} {discount.usedCount === 1 ? "time" : "times"}</p>
-      <DiscountForm mode="edit" type={typeOf(discount)} discount={discount} currency={session.principal.currency} />
+      <DiscountForm mode="edit" type={typeOf(discount)} discount={discount} storefrontDomain={storefrontDomain} currency={session.principal.currency} />
+      {discount.method === "code" && (
+        <div className="mt-4"><RedeemCodesCard discountId={discount.id} primaryCode={discount.code} /></div>
+      )}
     </Page>
   );
 }

@@ -5,9 +5,9 @@
 // A fulfilment by a provider is three steps, because the provider is an outside service and is never called inside a database transaction:
 // the fulfilment is written `pending` (stock taken out), the port is asked (idempotent on the fulfilment's id), and the answer is written back.
 // If the provider refuses, the fulfilment becomes `failure` and its stock goes back; the caller gets the refusal.
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { withTx } from "../db/client.ts";
-import { draftOrders, fulfillments } from "../db/schema.ts";
+import { draftOrders, fulfillments, orderPaymentSchedules } from "../db/schema.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { readers, WriteError } from "../admin/input.ts";
 import type { CheckoutDeps } from "../checkout/config.ts";
@@ -28,6 +28,7 @@ import { currentShopSettings } from "../shop/settings.ts";
 import { setOrderOpen } from "./archive.ts";
 import { personOnly } from "../governance/person-only.ts";
 import { captureAuthorizedOrder, voidAuthorizedOrder } from "./capture.ts";
+import { collectOrderBalance } from "./deferred-balance.ts";
 import { cancelInput, cancelOrder } from "./cancel.ts";
 import { pendingPaymentInput, completeDraft, createDraft, deleteDraft, draftInput, draftViewWithTax, quoteDraftTax, updateDraft } from "./drafts.ts";
 import type { DraftInput } from "./drafts.ts";
@@ -42,7 +43,7 @@ export type OrderExecutorDeps = {
   email?: EmailDeps;
   stripe?: StripePort;
   /** What the draft-order payment link needs from the checkout settings: the public URLs and the environment tag. */
-  checkout?: Pick<CheckoutDeps, "publicUrl" | "storefrontUrl" | "tag" | "tax" | "taxFor" | "registry" | "adyenGateway">;
+  checkout?: Pick<CheckoutDeps, "publicUrl" | "storefrontUrl" | "tag" | "tax" | "taxFor" | "registry" | "adyenGateway"> & Partial<Pick<CheckoutDeps, "checkoutOrigin">>;
   /** The providers fulfilments can go through, by name. Omitted: the stub, and the 3PLs whose sealed credentials the request's shop has set. */
   fulfillment?: FulfillmentPorts;
   /** Test seams for the shop's own 3PL adapters: local base URLs. A shop's settings never name a host. */
@@ -190,6 +191,15 @@ export function orderExecutors(deps: OrderExecutorDeps, background: (db: Db) => 
       return ok(201, { edit: { id: done.edit.id, priceDifferenceMinor: done.edit.priceDifferenceMinor.toString(), changes: done.edit.changes, by: done.edit.actor, note: done.edit.note, created: iso(done.edit.createdAt) }, order: orderBrief(done.order) });
     },
 
+    // Without Stripe there is no saved card and no payment link: the action has no executor and is refused before anything is stored.
+    ...(deps.stripe ? {
+      "cm.order.collect_balance": async ({ db, orgId }: { db: Db; orgId: string }, p: Params) => {
+        const done = await collectOrderBalance(db, { stripe: deps.stripe!, pay: deps.checkout ?? DEFAULT_PAY }, orgId, text(p, "idOrNumber"), p.scheduleId as string | undefined);
+        after(db);
+        return ok(200, done);
+      },
+    } : {}),
+
     "cm.orders.capture": personOnly("capture an authorization", async ({ db, orgId, requestId, requester }, p) => {
       const amountMinor = p.amountMinor === undefined ? undefined : readers.minor(p.amountMinor, "amountMinor");
       const order = await captureAuthorizedOrder(db, orgId, text(p, "orderId"), { ...deps, requestId, actor: requester.display, amountMinor });
@@ -210,6 +220,13 @@ export function orderExecutors(deps: OrderExecutorDeps, background: (db: Db) => 
       // A draft order's payment link is closed so nobody pays for an order that is gone. Best effort: the webhook ignores a payment on a cancelled order's session.
       if (deps.stripe && order.stripeCheckoutSessionId && !order.manualPayment && order.draftOrderId && order.financialStatus === "pending") {
         await deps.stripe.expireSession(order.stripeCheckoutSessionId, STRIPE_CLIENT_CALL).catch((error) => logger.warn("order.cancel.session_not_expired", { orgId, orderId: order.id, reason: error instanceof Error ? error.message : String(error) }));
+      }
+      // A pre-order balance's payment link is closed too, so the buyer cannot pay a balance the cancel ended. Best effort: a payment that still
+      // arrives is booked on the cancelled order, as money to give back.
+      if (deps.stripe) {
+        const links = await db.select({ id: orderPaymentSchedules.paymentSessionId }).from(orderPaymentSchedules).where(and(eq(orderPaymentSchedules.orgId, orgId),
+          eq(orderPaymentSchedules.orderId, order.id), eq(orderPaymentSchedules.status, "cancelled"), isNotNull(orderPaymentSchedules.paymentSessionId)));
+        await Promise.all(links.map((l) => deps.stripe!.expireSession(l.id!, STRIPE_CLIENT_CALL).catch((error) => logger.warn("order.cancel.balance_link_not_expired", { orgId, orderId: order.id, reason: error instanceof Error ? error.message : String(error) }))));
       }
       after(db);
       return ok(200, { order: orderBrief(order), ...(input.cancelSubscription ? { subscriptionContract: contract } : {}) });

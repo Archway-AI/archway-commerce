@@ -11,7 +11,7 @@ import type { SQL } from "drizzle-orm";
 import type { Queryable } from "../db/client.ts";
 import * as cm from "../db/schema.ts";
 import { decimal, gid } from "../format.ts";
-import { LISTED_VARIANT, filterGroups, priceBound, priceRange, searchTokens, visible, wordMatch, p } from "./port.ts";
+import { LISTED_VARIANT, filterGroups, priceBound, priceRange, searchConditions, visible, p } from "./port.ts";
 import type { ProductListQuery } from "./port.ts";
 
 export type FilterSetting = { key: string; label: string | null; position: number };
@@ -85,12 +85,18 @@ function priceInput(applied: ProductListQuery["filters"], currency: string, ceil
 const lower = (s: string) => s.toLowerCase();
 const json = (o: unknown) => JSON.stringify(o);
 
+/**
+ * Up to this many distinct `(product, option, value)` triples, the option facet probes `cm__product_options` and `cm__product_option_values`
+ * one by one by primary key; past it, one hash-joined pass over the shop's options and values avoids thousands of random key lookups and
+ * avoids Postgres's 0.005 selectivity cliff on `lower(o.name) = lower($2)`.
+ */
+const FEW_OPTION_CHOICES = 600;
+
 type Row = Record<string, unknown>;
 
 export async function computeFilters(db: Queryable, orgId: string, currency: string, q: ProductListQuery, settings: FilterSetting[], nothingFound = false): Promise<FilterNode[]> {
   // A search or collection that holds no product, with no filter applied, has no filters at all (Shopify: []).
   if (!settings.length || (nothingFound && !q.filters?.length)) return [];
-  const tokens = searchTokens(q.search);
   const groups = filterGroups(orgId, q.filters, currency);
   // The products every count starts from: the collection or search, and every active filter except the facet's own group.
   const from = q.collection
@@ -98,7 +104,7 @@ export async function computeFilters(db: Queryable, orgId: string, currency: str
     : sql`base.cm__products p`;
   const where = (...own: string[]): SQL => sql.join([
     sql`p.org_id = ${orgId} and ${visible(p)}`,
-    ...tokens.map((t) => sql`(${wordMatch(t)})`),
+    ...searchConditions(q),
     ...[...groups].filter(([kind]) => !own.includes(kind)).map(([, frags]) => sql`(${sql.join(frags, sql` or `)})`),
   ], sql` and `);
   const rows = async (query: SQL) => (await db.execute<Row>(query)).rows;
@@ -138,13 +144,18 @@ export async function computeFilters(db: Queryable, orgId: string, currency: str
         select v.product_id, ${variantCols} from base.cm__variants v where v.org_id = ${orgId} and v.product_id in (select id from matched)
         union all select c.combined_listing_parent_id, ${variantCols} from base.cm__products c
           join base.cm__variants v on v.org_id = ${orgId} and v.product_id = c.id
-          where c.org_id = ${orgId} and c.combined_listing_parent_id in (select id from matched)
+          where c.org_id = ${orgId} and c.combined_listing_parent_id is not null and c.combined_listing_parent_id in (select id from matched)
       ), counted as materialized (
         select distinct id from listed where not always
+      ), active_locs as materialized (
+        select id from base.cm__locations where org_id = ${orgId} and active and fulfills_online_orders
       ), stock as (
-        select i.variant_id as id, sum(i.on_hand::bigint - i.committed - i.reserved) as n
-        from base.cm__inventory_levels i join base.cm__locations loc on loc.org_id = i.org_id and loc.id = i.location_id and loc.active and loc.fulfills_online_orders
-        where i.org_id = ${orgId} and i.variant_id in (select id from counted) group by i.variant_id
+        -- Keep location filtering inside the aggregate so Postgres never multiplies counted x locations or distorts inventory selectivity.
+        select i.variant_id as id,
+          sum(i.on_hand::bigint - i.committed - i.reserved) filter (where i.location_id = any(array(select id from active_locs))) as n
+        from base.cm__inventory_levels i
+        where i.org_id = ${orgId} and i.variant_id in (select id from counted)
+        group by i.variant_id
       ), bundled as (
         select distinct bc.bundle_variant_id as id from base.cm__bundle_components bc where bc.org_id = ${orgId} and bc.bundle_variant_id in (select id from counted)
       ), sellable as (
@@ -206,14 +217,30 @@ export async function computeFilters(db: Queryable, orgId: string, currency: str
       }
       case "option": {
         const r = await rows(sql`with ${listed(W)},
-          chosen as materialized (select listed.product_id, vov.option_id, vov.option_value_id from listed
-            join base.cm__variant_option_values vov on vov.org_id = ${orgId} and vov.variant_id = listed.variant_id)
-          select min(ov.name) as v, count(distinct c.product_id)::int as n, max(ov.swatch_color) as color, max(sm.url) as image_url, max(sm.legacy_id)::text as image_id
-          from chosen c
-          join base.cm__product_options o on o.org_id = ${orgId} and o.id = c.option_id
-          join base.cm__product_option_values ov on ov.org_id = ${orgId} and ov.id = c.option_value_id
-          left join base.cm__media sm on sm.org_id = ov.org_id and sm.id = ov.swatch_media_id and sm.kind = 'image'
-          where lower(o.name) = lower(${parsed.name})
+          chosen as materialized (select distinct listed.product_id, vov.option_id, vov.option_value_id from listed
+            join base.cm__variant_option_values vov on vov.org_id = ${orgId} and vov.variant_id = listed.variant_id),
+          opt_few as materialized (select count(*) <= ${FEW_OPTION_CHOICES} as yes from chosen),
+          opt_rows as (
+            select c.product_id, ov.name, ov.position, ov.swatch_color, ov.swatch_media_id
+            from (select product_id, option_id, option_value_id from chosen limit ${FEW_OPTION_CHOICES}) c
+            cross join lateral (select 1 from base.cm__product_options o
+              where o.org_id = ${orgId} and o.id = c.option_id and lower(o.name) = lower(${parsed.name}) offset 0) mo
+            cross join lateral (select ov.name, ov.position, ov.swatch_color, ov.swatch_media_id
+              from base.cm__product_option_values ov where ov.org_id = ${orgId} and ov.id = c.option_value_id offset 0) ov
+            where (select yes from opt_few)
+            union all
+            select c.product_id, ov.name, ov.position, ov.swatch_color, ov.swatch_media_id
+            from (select o.id, (lower(o.name) = lower(${parsed.name})) as want from base.cm__product_options o
+              where not (select yes from opt_few) and o.org_id = ${orgId} offset 0) o
+            join (select ov.id, ov.option_id, ov.name, ov.position, ov.swatch_color, ov.swatch_media_id from base.cm__product_option_values ov
+              where not (select yes from opt_few) and ov.org_id = ${orgId} offset 0) ov on ov.option_id = o.id
+            join chosen c on c.option_id = o.id and c.option_value_id = ov.id
+            where not (select yes from opt_few) and o.want
+          )
+          select min(ov.name) as v, count(distinct ov.product_id)::int as n, max(ov.swatch_color) as color, max(sm.url) as image_url, max(sm.legacy_id)::text as image_id
+          from opt_rows ov
+          left join lateral (select sm.url, sm.legacy_id from base.cm__media sm
+            where ov.swatch_media_id is not null and sm.org_id = ${orgId} and sm.id = ov.swatch_media_id and sm.kind = 'image' offset 0) sm on true
           group by lower(ov.name) order by min(ov.position), lower(min(ov.name))`);
         const id = `filter.v.option.${lower(parsed.name)}`;
         const swatched = r.some((x) => x.color || x.image_url);

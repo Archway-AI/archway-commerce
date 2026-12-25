@@ -18,6 +18,7 @@ import type { Db, Tx } from "../db/client.ts";
 import { outbox, products, purchaseOrderLines, purchaseOrders, shops, variants } from "../db/schema.ts";
 import { money } from "../format.ts";
 import { lockLevels, move, queueLevelEvents, requireLocation, requireStocked } from "./ledger.ts";
+import { moveUnavailableReceived } from "./receipt.ts";
 import { unitCostMinor } from "./purchase-orders-input.ts";
 import type { purchaseOrderCreateInput, purchaseOrderReceiveInput, purchaseOrderUpdateInput } from "./purchase-orders-input.ts";
 
@@ -180,18 +181,19 @@ export async function receivePurchaseOrder(tx: Tx, orgId: string, id: string, ex
   if (po.status !== "ordered" && po.status !== "partially_received") throw BAD_STATUS("Only an ordered purchase order can be received");
   const lines = [...(await linesOf(tx, orgId, [id])).get(id) ?? []];
   const outstanding = (l: Line) => l.quantity - l.receivedQuantity - l.rejectedQuantity;
-  const wanted = input.lineItems ?? lines.filter((l) => outstanding(l) > 0).map((l) => ({ purchaseOrderLineItemId: l.id, quantity: outstanding(l), reason: "ACCEPTED" as const }));
+  const wanted = input.lineItems ?? lines.filter((l) => outstanding(l) > 0).map((l) => ({ purchaseOrderLineItemId: l.id, quantity: outstanding(l), damaged: 0, qualityControl: 0, reason: "ACCEPTED" as const }));
   const byId = new Map(lines.map((l) => [l.id, l]));
   const left = new Map(lines.map((l) => [l.id, outstanding(l)]));
   for (const [i, w] of wanted.entries()) {
     const l = byId.get(w.purchaseOrderLineItemId);
     if (!l) throw userError(404, ["input", "lineItems", i, "purchaseOrderLineItemId"], "The purchase order line was not found", "PURCHASE_ORDER_LINE_ITEM_NOT_FOUND");
     const remaining = left.get(l.id)!;
-    if (w.quantity > remaining) throw userError(409, ["input", "lineItems", i, "quantity"], `Only ${remaining} units are still on their way`, "INVALID_QUANTITY_TOO_HIGH");
-    left.set(l.id, remaining - w.quantity);
+    const total = w.quantity + w.damaged + w.qualityControl;
+    if (total > remaining) throw userError(409, ["input", "lineItems", i, "quantity"], `Only ${remaining} units are still on their way`, "INVALID_QUANTITY_TOO_HIGH");
+    left.set(l.id, remaining - total);
   }
   if (!wanted.length) throw userError(409, ["input", "lineItems"], "Nothing is on its way", "INVALID_QUANTITY_TOO_LOW");
-  const accepting = wanted.filter((w) => (w.reason ?? "ACCEPTED") === "ACCEPTED");
+  const accepting = wanted.filter((w) => (w.reason ?? "ACCEPTED") === "ACCEPTED" && w.quantity > 0);
   const variantIds = wanted.map((w) => byId.get(w.purchaseOrderLineItemId)!.variantId);
   // Stock that is already on its way is received even if the item stopped being tracked since it was ordered.
   const byVariant = await variantPolicies(tx, orgId, variantIds);
@@ -220,7 +222,12 @@ export async function receivePurchaseOrder(tx: Tx, orgId: string, id: string, ex
       variantId: l.variantId, locationId: po.destinationLocationId, reason: accepted ? "received" : "movement_received", refType: "purchase_order_receipt", refId: receiptId,
       onHand: accepted ? w.quantity : 0, incoming: -w.quantity, note: `purchase order #PO${po.number}${accepted ? "" : " (rejected)"}`, actor, path: ["input", "lineItems", i, "quantity"],
     });
-    const next = accepted ? { receivedQuantity: l.receivedQuantity + w.quantity } : { rejectedQuantity: l.rejectedQuantity + w.quantity };
+    await moveUnavailableReceived(tx, orgId, levels, {
+      variantId: l.variantId, locationId: po.destinationLocationId, damaged: w.damaged, qualityControl: w.qualityControl, refType: "purchase_order_receipt", refId: receiptId,
+      note: `purchase order #PO${po.number}`, actor, path: ["input", "lineItems", i, "quantity"],
+    });
+    // Damaged and quality control units have arrived, so they count as received; they just are not sellable.
+    const next = { receivedQuantity: l.receivedQuantity + (accepted ? w.quantity : 0) + w.damaged + w.qualityControl, rejectedQuantity: l.rejectedQuantity + (accepted ? 0 : w.quantity) };
     await tx.update(purchaseOrderLines).set(next).where(and(eq(purchaseOrderLines.orgId, orgId), eq(purchaseOrderLines.id, l.id)));
     byId.set(l.id, { ...l, ...next });
   }

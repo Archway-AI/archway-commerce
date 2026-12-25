@@ -1321,3 +1321,59 @@ test("a fixed amount over part of each line's quantity is spread over the mercha
   assert.equal(lineTotal(pricing, gifts.id), 20_000n);
   assert.equal(pricing.discountMinor, 1_000n, "the whole 10.00 off one tee");
 });
+
+// ---- Non-discountable lines: never a target, never in a base or minimum subtotal -----------------
+
+const NON_DISCOUNTABLE: MergeLine = {
+  id: "line-nondisc", gid: "gid://shopify/CartLine/290", quantity: 1, unitMinor: 10_000n, productId: "prod-nondisc", collectionIds: [], requiresShipping: true, weightGrams: 100, discountable: false,
+};
+
+test("fractional order percentage in Discount Function excludes discountable: false lines with zero over-discounting", () => {
+  const pricing = priceCartWithFunctions([NON_DISCOUNTABLE, TEE], [], "USD", { now: NOW }, one({
+    orderDiscountsAdd: { selectionStrategy: "FIRST", candidates: [{ targets: [{ orderSubtotal: { excludedCartLineIds: [] } }], value: { percentage: { value: 12.555 } } }] },
+  }, "Non-discountable order %"));
+  assertInvariants(pricing);
+  assert.equal(lineTotal(pricing, NON_DISCOUNTABLE.id), 10_000n);
+  assert.equal(pricing.discountMinor, 628n, "12.555% of 50.00 TEE only, never 150.00");
+  assert.equal(lineTotal(pricing, TEE.id), 4_372n);
+});
+
+for (const selectionStrategy of ["FIRST", "MAXIMUM"] as const) {
+  test(`product candidate targeting only a non-discountable line is skipped and falls through (${selectionStrategy})`, () => {
+    const pricing = priceCartWithFunctions([NON_DISCOUNTABLE, TEE], [], "USD", { now: NOW }, one({
+      productDiscountsAdd: { selectionStrategy, candidates: [
+        { targets: [{ cartLine: { id: NON_DISCOUNTABLE.gid } }], value: { percentage: { value: 50 } } },
+        { targets: [{ cartLine: { id: TEE.gid } }], value: { percentage: { value: 20 } } },
+      ] },
+    }, "Non-discountable product fallback"));
+    assertInvariants(pricing);
+    assert.equal(lineTotal(pricing, NON_DISCOUNTABLE.id), 10_000n);
+    assert.equal(pricing.discountMinor, 1_000n, "20% off 50.00 TEE only");
+  });
+}
+
+test("orderMinimumSubtotal in Discount Function excludes non-discountable lines", () => {
+  const pricing = priceCartWithFunctions([NON_DISCOUNTABLE, TEE], [], "USD", { now: NOW }, one({
+    orderDiscountsAdd: { selectionStrategy: "FIRST", candidates: [{
+      targets: [{ orderSubtotal: { excludedCartLineIds: [] } }], value: { percentage: { value: 20 } },
+      conditions: [{ orderMinimumSubtotal: { minimumAmount: "80.00", targetType: "ORDER_SUBTOTAL", excludedCartLineIds: [] } }],
+    }] },
+  }, "Non-discountable min subtotal"));
+  assertInvariants(pricing);
+  assert.equal(pricing.discountMinor, 0n, "50.00 discountable subtotal is below 80.00 minimum");
+});
+
+test("partial-quantity fixed amount in Discount Function spreads over discountable lines only", () => {
+  const addons: MergeLine = { ...NON_DISCOUNTABLE, quantity: 2 };
+  const tees: MergeLine = { ...TEE, quantity: 2, unitMinor: 2_000n };
+  const pricing = priceCartWithFunctions([addons, tees], [], "USD", { now: NOW }, one({
+    productDiscountsAdd: { selectionStrategy: "FIRST", candidates: [{
+      targets: [{ cartLine: { id: addons.gid, quantity: 1 } }, { cartLine: { id: tees.gid, quantity: 1 } }],
+      value: { fixedAmount: { amount: "10.00", appliesToEachItem: false } },
+    }] },
+  }, "Non-discountable partial qty"));
+  assertInvariants(pricing);
+  assert.equal(lineTotal(pricing, addons.id), 20_000n);
+  assert.equal(pricing.discountMinor, 1_000n);
+  assert.equal(lineTotal(pricing, tees.id), 3_000n);
+});

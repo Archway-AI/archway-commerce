@@ -30,6 +30,8 @@ export type AdyenGatewayOptions = Readonly<{
   env?: NodeJS.ProcessEnv;
   /** Tests only: a loopback origin (the in-process fake). Refused for a live route. */
   testEndpoint?: string;
+  /** Return URL sent on ContAuth /payments requests (required by Adyen Checkout v71). */
+  mitReturnUrl?: string;
   singlePartialCapture?: boolean;
   fetch?: typeof fetch;
   clock?: () => Date;
@@ -150,13 +152,14 @@ const sameAmount = (a: Amount, b: Amount) => a.minor === b.minor && a.currency.t
 const SESSION_STATES: Readonly<Record<string, PaymentState>> = {
   completed: "paid", paymentPending: "processing", active: "open", refused: "declined", canceled: "voided", expired: "expired",
 };
-const ACTIONS = new Set(["RedirectShopper", "IdentifyShopper", "ChallengeShopper", "PresentToShopper", "AuthenticationRequired"]);
-/** Adyen's resultCode for a shopper-present payment. An authorisation is never paid here: capture is confirmed by CAPTURE or authoritative evidence. */
+const ACTIONS = new Set(["RedirectShopper", "IdentifyShopper", "ChallengeShopper", "PresentToShopper"]);
+const PROCESSING = new Set(["Pending", "Received", "AuthenticationFinished", "AuthenticationNotRequired", "Success"]);
+/** Adyen Checkout v71 resultCode mapping. Never treats Pending/Success/3DS-auth-only as authorized, and refuses PartiallyAuthorised. */
 function resultState(resultCode: string): PaymentState | null {
   if (resultCode === "Authorised") return "authorized";
-  if (resultCode === "Pending" || resultCode === "Received") return "processing";
+  if (PROCESSING.has(resultCode)) return "processing";
   if (ACTIONS.has(resultCode)) return "action";
-  if (resultCode === "Refused" || resultCode === "Error") return "declined";
+  if (resultCode === "Refused" || resultCode === "Error" || resultCode === "PartiallyAuthorised") return "declined";
   if (resultCode === "Cancelled") return "voided";
   return null;
 }
@@ -241,6 +244,8 @@ export const ADYEN_CAPABILITIES: Capability = Object.freeze({
 export function adyenGateway(db: Db, route: Route, credentials: AdyenCredentials, opts: AdyenGatewayOptions = {}): PaymentGatewayPort {
   const env = opts.env ?? process.env;
   const endpoint = adyenCheckoutEndpoint(route, credentials, env, opts.testEndpoint);
+  const mitReturnUrl = opts.mitReturnUrl ?? "https://checkout.archway.invalid/checkout/adyen/return";
+  if (!/^https?:\/\//.test(mitReturnUrl) || (route.live && !mitReturnUrl.startsWith("https://"))) throw new AdyenConfigError("Invalid Adyen MIT returnUrl");
   const doFetch = opts.fetch ?? fetch;
   const clock = opts.clock ?? (() => new Date());
   const bound = Object.freeze({ ...route });
@@ -420,13 +425,13 @@ export function adyenGateway(db: Db, route: Route, credentials: AdyenCredentials
       });
     },
 
-    // `id` is a session id, or adyenSessionStatusRef(id, sessionResult): the result is forwarded as Adyen v71's sessionResult query parameter.
+    // `ref` must be adyenSessionStatusRef(id, sessionResult): Adyen Checkout v71 requires sessionResult on GET /sessions/{id}.
     retrieveSessionStatus(ref, o) {
       const parts = typeof ref === "string" ? SESSION_REF.exec(ref) : null;
       const id = parts?.[1] ?? "";
       const sessionResult = parts?.[2];
-      if (!parts || !validRef(id) || (sessionResult !== undefined && !SESSION_RESULT.test(sessionResult))) return Promise.resolve(fail(invalid));
-      const query = sessionResult === undefined ? "" : `?sessionResult=${encodeURIComponent(sessionResult)}`;
+      if (!parts || !validRef(id) || !sessionResult || !SESSION_RESULT.test(sessionResult)) return Promise.resolve(fail(invalid));
+      const query = `?sessionResult=${encodeURIComponent(sessionResult)}`;
       return read<Payment>("retrieve_session", `/sessions/${encodeURIComponent(id)}${query}`, o, async (r) => {
         const s = object(r.json);
         const state = typeof s.status === "string" ? SESSION_STATES[s.status] : undefined;
@@ -439,8 +444,10 @@ export function adyenGateway(db: Db, route: Route, credentials: AdyenCredentials
       });
     },
 
-    // Adyen sessions end on their own (expiresAt); there is no remote expiry call. A session that is still active stays held, never assumed gone.
+    // Adyen sessions end on their own (expiresAt); there is no remote expiry call, and GET /sessions/{id} requires sessionResult.
     async expireSession(p, o) {
+      const parts = typeof p.sessionId === "string" ? SESSION_REF.exec(p.sessionId) : null;
+      if (!parts?.[2]) return fail({ kind: "provider", code: "unsupported", unknown: false });
       const current = await gateway.retrieveSessionStatus(p.sessionId, { ...o, retries: 0 });
       if (!current.ok || current.value.state !== "open") return current;
       return fail({ kind: "provider", code: "unsupported", unknown: false });
@@ -550,7 +557,7 @@ export function adyenGateway(db: Db, route: Route, credentials: AdyenCredentials
       if (!amount) return fail(unsupportedCurrency);
       const reference = adyenReference(p.key);
       const body = {
-        merchantAccount: credentials.merchantAccount, amount, reference, shopperReference: p.vault.customerId,
+        merchantAccount: credentials.merchantAccount, amount, reference, returnUrl: mitReturnUrl, shopperReference: p.vault.customerId,
         paymentMethod: { type: "scheme", storedPaymentMethodId: p.vault.methodId },
         shopperInteraction: "ContAuth", recurringProcessingModel: "Subscription", captureDelayHours: 0,
       };
@@ -563,8 +570,10 @@ export function adyenGateway(db: Db, route: Route, credentials: AdyenCredentials
         const networkTx = text(additional.networkTxReference);
         const remoteId = psp ? JSON.stringify({ pspReference: psp, networkTxReference: networkTx }) : null;
         if (resultCode === "Refused") return { failure: mitDecline(text(additional.refusalReasonCode) ?? text(d.refusalReasonCode)), state: "refused" };
+        if (resultCode === "PartiallyAuthorised") throw new InvalidAdyenResponse();
         const state = resultState(resultCode);
-        if (!state || state === "declined") return { failure: { kind: "decline", code: "other", final: false }, state: "refused" };
+        if (!state) throw new InvalidAdyenResponse();
+        if (state === "declined") return { failure: { kind: "decline", code: "other", final: false }, state: "refused" };
         const answered = d.amount !== undefined ? wireAmount(d.amount) : p.amount;
         if (!sameAmount(answered, p.amount) || (state !== "action" && !psp)) throw new InvalidAdyenResponse();
         const paid = state === "authorized" ? "paid" : state;

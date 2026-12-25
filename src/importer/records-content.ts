@@ -8,6 +8,7 @@ import {
   createMetaobject, createMetaobjectDefinition, metaobjectDefinitionInput, metaobjectInput, updateMetaobject, updateMetaobjectDefinition,
 } from "../content/data.ts";
 import { array, handle, int, str } from "../content/input.ts";
+import { parseReferenceGid } from "../content/values.ts";
 import { createMenu, menuInput, readMenus, updateMenu, type MenuItem } from "../content/menus.ts";
 import * as cm from "../db/schema.ts";
 import { gid, parseGid } from "../format.ts";
@@ -178,12 +179,21 @@ const refTypes: Record<string, TargetKind | "PRODUCTVARIANT"> = { Product: "PROD
 
 async function resolveReference(c: RecordContext, type: string, value: string): Promise<string | null> {
   const list = type.startsWith("list.");
+  const base = list ? type.slice(5) : type;
   let values: unknown = [value];
   if (list) {
     try { values = JSON.parse(value); } catch { throw new WriteError(400, "A metafield reference list must contain JSON"); }
   }
   if (!Array.isArray(values)) throw new WriteError(400, "A metafield reference list must contain an array");
   const mapped: string[] = [];
+  if (base === "product_taxonomy_value_reference") {
+    for (const ref of values) {
+      const parsed = typeof ref === "string" ? parseReferenceGid(ref) : null;
+      if (!parsed || parsed.type !== "TaxonomyValue") return null;
+      mapped.push(parsed.gid);
+    }
+    return list ? JSON.stringify(mapped) : mapped[0];
+  }
   for (const ref of values) {
     const parsed = typeof ref === "string" ? parseGid(ref) : null;
     const targetType = parsed && refTypes[parsed.type];

@@ -18,6 +18,12 @@ export type AppTableRow = {
   href: string;
   /** "Custom app by Acme". */
   byline: string;
+  /** Optional GitHub source label, e.g. "northwind/vip-app @ 1111111". */
+  sourceLabel?: string | null;
+  /** Optional manifest version label, e.g. "v1.0.0". */
+  versionLabel?: string | null;
+  /** Optional summary of installed extensions, e.g. "1 function · 1 checkout block". */
+  ownedSummary?: string | null;
   /** "Installed Dec 3" or "Not installed. Added Dec 3". */
   detail: string;
   accessChanged: boolean;
@@ -63,10 +69,17 @@ export function AppsTable({ rows }: { rows: readonly AppTableRow[] }) {
                 <td className="min-w-0 px-4 py-3">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <Link href={row.href} className="break-words font-medium text-fg hover:underline">{row.title}</Link>
+                    {row.versionLabel && <StatusBadge label={row.versionLabel} tone="neutral" />}
                     {row.accessChanged && <StatusBadge label="Access changed" tone="warning" />}
                   </div>
                   <p className="break-words text-xs text-muted">{row.byline}</p>
-                  <p className="text-xs text-muted">{row.detail}</p>
+                  {row.sourceLabel && (
+                    <p className="mt-0.5 break-all font-mono text-[11px] text-muted">{row.sourceLabel}</p>
+                  )}
+                  <p className="text-xs text-muted">
+                    {row.detail}
+                    {row.ownedSummary ? ` · ${row.ownedSummary}` : ""}
+                  </p>
                 </td>
                 <td className="px-2 py-3 text-right align-top"><RowMenu label={`More actions for ${row.title}`} items={menu(row)} /></td>
               </tr>

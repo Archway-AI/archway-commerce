@@ -26,11 +26,13 @@
     "pressure": "node scripts/pressure.ts",
     "invariants": "node scripts/check-invariants.ts",
     "check:guardrails": "node scripts/check-repo-guardrails.ts && node scripts/check-money-arithmetic.ts && node scripts/oss-hygiene.ts && node scripts/check-migration-safety.ts && node scripts/build-checkout.ts --check",
+    "check:rls-money": "node scripts/check-tenant-rls-money.ts",
     "check:cleanroom": "node scripts/check-cleanroom-export.ts",
     "verify:sandboxes": "node scripts/verify-vendor-sandboxes.ts",
     "verify": "node scripts/verify/cli.ts"
   },
   "dependencies": {
+    "@archwayai/sender-port": "0.2.0",
     "@babel/parser": "^7.29.17",
     "@csstools/css-tokenizer": "4.0.3",
     "@hono/node-server": "^2.1.11",

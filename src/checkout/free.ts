@@ -16,6 +16,7 @@ import { CheckoutRefused } from "./start.ts";
 import type { Created } from "./start.ts";
 import { logger } from "../ops/log.ts";
 import { preallocateCheckoutOrderCounters, withPreallocatedOrder } from "../db/shop-counters.ts";
+import { minorAsNumber } from "../money/money.ts";
 
 export const freeSessionId = (checkoutId: string) => `free_${checkoutId}`;
 export const isFreeSession = (sessionId: string) => sessionId.startsWith("free_");
@@ -28,13 +29,18 @@ export function requireFreeOrderDetails(c: { buyerEmail: string | null; shipping
   }
 }
 
-export async function placeFreeOrder(db: Db, c: Created): Promise<{ kind: "paid"; sessionId: string; free: true; commitMs?: number }> {
+export async function placeFreeOrder(db: Db, c: Created): Promise<{ kind: "paid"; sessionId: string; free: true; orgId: string; successUrl?: string | null; commitMs?: number }> {
   const sessionId = freeSessionId(c.checkoutId);
   const address = c.shipping ? c.deliveryAddress ?? null : null;
   const name = address ? [address.firstName, address.lastName].filter(Boolean).join(" ") || null : null;
+  const chosen = c.shipping ? c.offer?.options[0] : undefined;
   const session: SessionLike = {
     id: sessionId, payment_status: "no_payment_required", amount_total: 0, currency: c.currency.toLowerCase(), payment_intent: null, client_reference_id: c.checkoutId,
     customer_email: c.buyerEmail, customer_details: { email: c.buyerEmail, name, phone: null, address: null } as never,
+    ...(chosen ? {
+      shipping_options: [{ shipping_rate: chosen.id }],
+      shipping_cost: { amount_subtotal: minorAsNumber(c.shippingMinor), amount_total: minorAsNumber(c.shippingMinor), shipping_rate: chosen.id },
+    } : {}),
     metadata: { org_id: c.orgId, checkout_id: c.checkoutId },
   };
   const txStart = shopServerTimingEnabled(c.orgId) ? performance.now() : undefined;
@@ -57,9 +63,10 @@ export async function placeFreeOrder(db: Db, c: Created): Promise<{ kind: "paid"
     if (lockFailure(error)) throw new CheckoutRefused("in_progress", "This cart is being changed by another request. Please try again.");
     throw error;
   }
+  const success = c.successUrl ? { successUrl: c.successUrl } : {};
   if (txStart !== undefined && made.created) {
     const commitMs = await recordOrderCommit(db, c.orgId, made.order.id, performance.now() - txStart);
-    return { kind: "paid", sessionId, free: true, commitMs };
+    return { kind: "paid", sessionId, free: true, orgId: c.orgId, ...success, commitMs };
   }
-  return { kind: "paid", sessionId, free: true };
+  return { kind: "paid", sessionId, free: true, orgId: c.orgId, ...success };
 }

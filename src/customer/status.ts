@@ -12,6 +12,8 @@ import { Hono } from "hono";
 import type { Db } from "../db/client.ts";
 import { customers, fulfillmentLines, fulfillments, orderDiscounts, orderLines, orders, refunds } from "../db/schema.ts";
 import { esc, formatMoney, logoHosts, page, summaryHtml } from "../checkout/pages.ts";
+import { downloadsHtml } from "../checkout/thanks-page.ts";
+import { buyerLinks } from "../digital/store.ts";
 import { imageHosts, loadLineImages, shopBrand } from "../checkout/checkout-page.ts";
 import { multiplyMinor } from "../money/money.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
@@ -77,6 +79,7 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
       return c.html(invoiceHtml(invoices));
     }
     const brand = await shopBrand(db, orgId);
+    const downloads = await buyerLinks(db, order, deps.secret, deps.publicUrl, deps.now());
     const [lines, shipments, shipmentLines, refundRows, returnRows, discounts] = await Promise.all([
       db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))).orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id)),
       db.select().from(fulfillments).where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.orderId, order.id))).orderBy(asc(fulfillments.createdAt), asc(fulfillments.id)),
@@ -142,6 +145,7 @@ ${box("status-h", "Order status", `<dl class="details">
 <div><dt>Payment</dt><dd data-testid="payment-status">${esc(cancelled ? "Cancelled" : PAYMENT[order.financialStatus] ?? order.financialStatus)}</dd></div>
 <div><dt>Shipping</dt><dd data-testid="fulfillment-status">${esc(cancelled ? "Cancelled" : SHIPPING[order.fulfillmentStatus] ?? order.fulfillmentStatus)}</dd></div>
 </dl><p><a href="${esc(receiptHref)}">Print receipt</a></p>${hasOtherReason(shopperFlag(order.attentionReason)) ? `<p role="status">We are reviewing this order and will email you if we need anything.</p>` : ""}`)}
+${downloadsHtml(downloads, "status-downloads-h")}
 ${box("shipments-h", "Shipments", shipmentsHtml, "box shipments")}
 ${refundRows.length ? box("refunds-h", "Refunds", `<ul class="plain-list" data-testid="refunds">${refundRows.map((r) => `<li>${fm(r.amountMinor)} on ${esc(when(r.createdAt))}</li>`).join("")}</ul>`) : ""}
 ${returnsHtml}

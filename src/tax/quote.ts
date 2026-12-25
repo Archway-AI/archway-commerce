@@ -24,8 +24,8 @@ export async function shopTaxMode(db: Queryable, orgId: string): Promise<TaxMode
 }
 
 export type TaxAddress = { country: string; state: string | null; postalCode: string | null; city: string | null; line1: string | null; line2: string | null };
-/** One line of what is taxed: its amount after discounts for `quantity` units, holding its tax when the quote is `inclusive`. */
-export type TaxLine = { reference: string; quantity: number; amountMinor: bigint };
+/** One line of what is taxed: its amount after discounts for `quantity` units, holding its tax when the quote is `inclusive`. `taxCode` is the product's provider tax code (db/0883); absent means the provider's default. */
+export type TaxLine = { reference: string; quantity: number; amountMinor: bigint; taxCode?: string | null };
 export type TaxQuoteInput = {
   /** Names the thing being quoted (an edit session, a draft, an exchange); part of the idempotency key. */
   scope: string;
@@ -101,7 +101,7 @@ export async function quoteTax(mode: TaxProviderId, stripe: TaxClient | undefine
       country: a.country, ...(a.state ? { state: a.state } : {}), ...(a.postalCode ? { postal_code: a.postalCode } : {}),
       ...(a.city ? { city: a.city } : {}), ...(a.line1 ? { line1: a.line1 } : {}), ...(a.line2 ? { line2: a.line2 } : {}),
     } },
-    line_items: lines.map((l) => ({ reference: l.reference, quantity: l.quantity, amount: minorAsNumber(l.amountMinor), tax_behavior: behavior })),
+    line_items: lines.map((l) => ({ reference: l.reference, quantity: l.quantity, amount: minorAsNumber(l.amountMinor), tax_behavior: behavior, ...(l.taxCode ? { tax_code: l.taxCode } : {}) })),
     shipping_cost: { amount: minorAsNumber(input.shippingMinor), tax_behavior: behavior },
   };
   const key = `taxcalc-${input.scope}-${createHash("sha256").update(JSON.stringify(params)).digest("hex").slice(0, 24)}`;

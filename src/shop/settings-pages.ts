@@ -2,16 +2,16 @@
 // stored settings: every non-secret setting tagged with the page (null when unset), whether each of its secrets is set (never the value), the
 // destination a bound secret is tied to, and what the page shows beside its settings (a platform page's status). A parity page gets only its own
 // settings, so it cannot show a platform one.
-import { eq } from "drizzle-orm";
+import { and, count, eq, gte } from "drizzle-orm";
 import type { Hono } from "hono";
 import { UserError } from "../admin/input.ts";
 import type { AdminKit } from "../admin/kit.ts";
 import { readServerDestinations } from "../collect/pixels-admin.ts";
 import type { Db } from "../db/client.ts";
-import { shops, shopSecrets, shopSettingsRows } from "../db/schema.ts";
+import { agentCheckouts, shops, shopSecrets, shopSettingsRows, ucpPlatforms } from "../db/schema.ts";
 import { emailDepsFromEnv, requireReady } from "../email/config.ts";
 import { isLocalDeployment } from "../ops/deployment.ts";
-import { deploymentMediaSettings } from "../storage/config.ts";
+import { mediaStorageStatus } from "../storage/config.ts";
 import { DESTINATION_FIELDS, secretDestination } from "./admin.ts";
 import { braintreeWallet, PAYMENT_NAMES, primaryProvider, providerReadiness, taxReadiness } from "./payments-admin.ts";
 import { shopDeksFor } from "./shop-keys.ts";
@@ -41,8 +41,7 @@ export function healthChecks(s: ShopSettings, env: NodeJS.ProcessEnv): Check[] {
   const primary = primaryProvider(s);
   const payment = providerReadiness(s, env)[primary];
   const paymentDetail = payment.configured ? `${payment.live ? "live" : "test"} mode.` : "credentials are incomplete.";
-  const m = s.media.storage?.trim() ? s.media : deploymentMediaSettings(env);
-  const storage = m.storage?.trim() || (m.blobToken?.trim() ? "vercel_blob" : "local");
+  const media = mediaStorageStatus(s.media, env);
   const mail = mailProblem(s, env);
   const provider = (s.email.provider || "log").trim().toLowerCase();
   return [
@@ -51,7 +50,7 @@ export function healthChecks(s: ShopSettings, env: NodeJS.ProcessEnv): Check[] {
       id: "storefront", label: "Storefront", ok: local || Boolean(s.urls.storefrontUrl?.trim() && s.urls.storefrontOrigin?.trim()),
       detail: s.urls.storefrontUrl?.trim() && s.urls.storefrontOrigin?.trim() ? "Storefront URL and origin are set." : local ? "Not set: this local engine links to http://localhost:3000." : "The storefront URL or origin is not set: the Storefront API cannot build links.",
     },
-    { id: "media", label: "Media storage", ok: storage !== "local" || local, detail: storage !== "local" || local ? `Uploads go to ${storage}.` : "Uploads are off: a deployed engine cannot keep files on local disk." },
+    { id: "media", label: "Media storage", ok: media.problem === null, detail: media.problem ?? `Uploads go to ${media.kind}.` },
     { id: "email", label: "Email", ok: mail === null && provider !== "log", detail: mail ?? (provider === "log" ? "Emails are written to the log, not sent." : "Ready to send.") },
     { id: "payments", label: "Payments", ok: payment.usable, detail: [PAYMENT_NAMES[primary], paymentDetail, ...payment.problems].join(" ") },
   ];
@@ -90,10 +89,24 @@ const STATUS: Partial<Record<string, (db: Db, orgId: string, s: ShopSettings, en
     };
   },
   email: (_db, _orgId, s, env) => ({ provider: (s.email.provider || "log").trim().toLowerCase(), problem: mailProblem(s, env), sender: s.email.from?.trim() || null, testRecipient: s.email.senderAddress?.trim() || null }),
-  media: (_db, _orgId, s) => ({ usesDeploymentDefault: !s.media.storage?.trim() }),
+  media: (_db, _orgId, s, env) => {
+    const status = mediaStorageStatus(s.media, env);
+    return { usesDeploymentDefault: !s.media.storage?.trim(), storage: status.kind, problem: status.problem };
+  },
   hosting: (_db, _orgId, s, env) => ({ health: healthChecks(s, env) }),
   "server-events": async (db, orgId, s) => ({ destinations: await readServerDestinations(db, orgId, s) }),
-  agentic: (_db, _orgId, s) => ({ discovery: { ucpProfile: urlOf(s.urls.publicUrl, "/.well-known/ucp"), ucpMcp: urlOf(s.urls.publicUrl, "/api/ucp/mcp") } }),
+  agentic: async (db, orgId, s, env) => {
+    const [platforms] = await db.select({ n: count() }).from(ucpPlatforms).where(and(eq(ucpPlatforms.orgId, orgId), eq(ucpPlatforms.status, "active")));
+    const [recent] = await db.select({ n: count() }).from(agentCheckouts).where(and(eq(agentCheckouts.orgId, orgId), gte(agentCheckouts.createdAt, new Date(Date.now() - 30 * 86_400_000))));
+    // The contract-tested stand-in for an ACP payment vault: only in a deployment that turned it on, and never with a live Stripe key.
+    const live = providerReadiness(s, env).stripe.live;
+    return {
+      discovery: { ucpProfile: urlOf(s.urls.publicUrl, "/.well-known/ucp"), ucpMcp: urlOf(s.urls.publicUrl, "/api/ucp/mcp"), acp: urlOf(s.urls.publicUrl, "/.well-known/acp.json") },
+      testPaymentVaultEnabled: env.ARCHWAY_ACP_TEST_VAULT === "1" && !live,
+      activePlatforms: platforms?.n ?? 0,
+      recentAgentCheckouts: { days: 30, count: recent?.n ?? 0 },
+    };
+  },
   "api-access": (_db, _orgId, s) => ({
     endpoints: {
       adminApi: urlOf(s.urls.publicUrl, "/admin/v1"),

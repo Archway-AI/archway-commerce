@@ -18,6 +18,8 @@ export type Draft = { [K in keyof Entry]?: K extends Unfilled ? Entry[K] | null 
 export interface Header {
   orderId: string; currency: string; taxesIncluded: boolean; shopCurrency: string | null; shopTotal?: bigint; total?: bigint;
   authorizedMinor?: bigint; cancelled?: boolean; imported?: boolean; importedStatus?: string;
+  /** A pre-order's balance is still to collect (db/0895 cm__order_payment_schedules pending or overdue): a payment short of the charge is partial. */
+  deferredBalance?: boolean;
 }
 export interface Flag { rule: string; opened_seq: number; opened_at: number; opened_key: string; closed_seq: number | null; resolution: string | null; closed_at?: number; closed_by_kind?: string }
 export interface FlagOp { op: "open" | "close"; rule: string; resolution?: string }
@@ -130,6 +132,7 @@ export function derive(header: Header, es: Entry[]) {
     : header.cancelled && captured === 0n ? "voided"
     : captured === 0n && (header.authorizedMinor ?? 0n) > 0n && charged > 0n ? "authorized"
     : captured === 0n ? (charged > 0n ? "pending" : "paid")
+    : refunded === 0n && captured < charged && header.deferredBalance ? "partially_paid"
     : refunded === 0n ? "paid" : refunded >= captured ? "refunded" : "partially_refunded";
   return { charged, captured, refunded, disputed, reserved, netPaid, owed, position, due: max(0n, position), credit: max(0n, -position),
     refundable: max(0n, refundableRaw), excess: max(0n, -refundableRaw), refundableRaw, valueTax, cashTax, reservedTax, stripeTax,

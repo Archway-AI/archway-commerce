@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { assertKnownKeys, UserError, uuid, type Fields } from "../admin/input.ts";
-import type { Tx } from "../db/client.ts";
+import type { Queryable, Tx } from "../db/client.ts";
 import { landedCostOperations as ops, refunds } from "../db/schema.ts";
 import { releaseGateHolds } from "../fulfillment/holds.ts";
 import { positiveMinor, subtractMinor } from "../money/money.ts";
@@ -16,16 +16,16 @@ function gateRow(row: Operation): LandedCostOperationRow {
     dapDisclosureNotificationId: row.dapDisclosedAt ? row.operationKey : null };
 }
 
-async function evaluate(tx: Tx, order: OrderRow, rows: Operation[]) {
+async function evaluate(db: Queryable, order: OrderRow, rows: Operation[]) {
   const succeeded = rows.some(r => r.operation === "waive")
-    ? await tx.select().from(refunds).where(and(eq(refunds.orgId, order.orgId), eq(refunds.orderId, order.id), eq(refunds.status, "succeeded"))) : [];
+    ? await db.select().from(refunds).where(and(eq(refunds.orgId, order.orgId), eq(refunds.orderId, order.id), eq(refunds.status, "succeeded"))) : [];
   return evaluateLandedCostGate({ orderId: order.id, landedCostMode: order.landedCostMode, collected: order,
     operations: rows.map(gateRow), refunds: succeeded, fulfillmentCreatedAts: [] });
 }
 
-export async function landedCostGate(tx: Tx, order: OrderRow) {
+export async function landedCostGate(db: Queryable, order: OrderRow) {
   if (order.landedCostMode !== "ddp") return "none" as const;
-  return (await evaluate(tx, order, await tx.select().from(ops).where(forOrder(order)))).status;
+  return (await evaluate(db, order, await db.select().from(ops).where(forOrder(order)))).status;
 }
 
 export async function hasLandedCostWaive(tx: Tx, order: OrderRow) {

@@ -1,9 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { SettingsFrame } from "../../../../components/settings-screen.tsx";
-import { BUTTON_SECONDARY } from "../../../../components/page.tsx";
+import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../components/page.tsx";
 import { EmptyState } from "../../../../components/ui.tsx";
-import { appHref, appState, formatRelativeDate } from "../../../../lib/apps.ts";
+import { appHref, appState, formatAppSourceBadge, formatOwnedResources, formatRelativeDate } from "../../../../lib/apps.ts";
 import type { AppView } from "../../../../lib/engine-types.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { AppsNoticeBanner, AppsNoticeProvider } from "./apps-notice.tsx";
@@ -44,6 +44,9 @@ export default async function AppsPage({ searchParams }: { searchParams?: Promis
     title: app.title,
     href: appHref(app),
     byline: byline(app),
+    sourceLabel: formatAppSourceBadge(app.source),
+    versionLabel: app.source?.version ? `v${app.source.version}` : null,
+    ownedSummary: formatOwnedResources(app.ownedResources),
     detail: app.installation ? `Installed ${formatRelativeDate(app.installation.installedAt, new Date(), session.principal.timezone)}` : `Not installed. Added ${formatRelativeDate(app.createdAt, new Date(), session.principal.timezone)}`,
     accessChanged: appState(app, scopes) === "access_changed",
     canUninstall: owner && Boolean(app.installation),
@@ -52,7 +55,18 @@ export default async function AppsPage({ searchParams }: { searchParams?: Promis
   return (
     <SettingsFrame
       title="Apps"
-      actions={<Link href="/settings/apps/develop" data-archway-action="app.develop" className={BUTTON_SECONDARY}>Develop apps</Link>}
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          {owner && (
+            <Link href="/settings/apps/install" data-archway-action="app.install_github" className={BUTTON_PRIMARY}>
+              Install from GitHub
+            </Link>
+          )}
+          <Link href="/settings/apps/develop" data-archway-action="app.develop" className={BUTTON_SECONDARY}>
+            Develop apps
+          </Link>
+        </div>
+      }
     >
       <AppsNoticeProvider key={view}>
         {!owner && <ReadOnlyNotice what="the apps in this store" />}
@@ -62,7 +76,12 @@ export default async function AppsPage({ searchParams }: { searchParams?: Promis
           <EmptyState
             title={EMPTY_VIEW.all.title}
             description={EMPTY_VIEW.all.description}
-            action={<Link href="/settings/apps/develop" className={BUTTON_SECONDARY}>Develop apps</Link>}
+            action={
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {owner && <Link href="/settings/apps/install" className={BUTTON_PRIMARY}>Install from GitHub</Link>}
+                <Link href="/settings/apps/develop" className={BUTTON_SECONDARY}>Develop apps</Link>
+              </div>
+            }
           />
         ) : !error && (
           <section aria-label="Apps" className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">

@@ -135,6 +135,7 @@ describe("notifications parity delivery", () => {
       await flush();
       const f = (await w.ok("POST", `/orders/${order.number}/fulfillments`, { notifyCustomer: true }, 201)).fulfillment as { id: string; version: number };
       const ready = await w.ok("PATCH", `/fulfillments/${f.id}`, { expectedVersion: f.version, shipmentStatus: "READY_FOR_PICKUP", notifyCustomer: true });
+      await flush();
       await w.ok("PATCH", `/fulfillments/${f.id}`, { expectedVersion: (ready.fulfillment as { version: number }).version, shipmentStatus: "DELIVERED", notifyCustomer: true });
       await flush();
       return order;

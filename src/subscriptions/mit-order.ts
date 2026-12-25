@@ -22,11 +22,13 @@ import { activeTaxRoute, taxColumns, taxDigest, taxOperation, type TaxRoute } fr
 import { type TaxProviderPort, type TaxProviderId } from "../tax/port.ts";
 import { addressOf } from "../tax/quote.ts";
 import { contractShipping, type ContractRow } from "./contracts.ts";
-import { contractAttributes } from "./custom-attributes.ts";
+import { contractAttributes, recurringLineAttributesOf } from "./custom-attributes.ts";
+import { currentShopSettings, parseNonRecurringLineAttributeKeys } from "../shop/settings.ts";
 import { countDiscountedCycle, discountValue, renewalDiscount } from "./discounts.ts";
 import { contractLineIds } from "./drafts.ts";
 import { loadPlans } from "./plans.ts";
 import { commitStock, renewalTerms } from "./webhooks.ts";
+import { productTaxCodes, taxCodeOf } from "../tax/product-tax-code.ts";
 
 type Snapshot = typeof paymentSnapshots.$inferSelect;
 type FrozenLine = Omit<SnapshotLine, "attributes"> & { sellingPlanId: string; sellingPlanLegacyId?: string };
@@ -108,8 +110,9 @@ async function snapshotInputs(tx: Tx, contract: ContractRow, tax: TaxProviderPor
   const amounts = lines.map(l => multiplyMinor(BigInt(l.unitMinor), BigInt(l.quantity)));
   const subtotal = sumMinor(amounts);
   const shippingMinor = contract.deliveryPriceMinor;
+  const codes = await productTaxCodes(tx, orgId, lines.map(l => l.productId));
   const taxable = lines.map((l, i) => ({
-    reference: l.lineId, quantity: l.quantity, amountMinor: subtractMinor(amounts[i], BigInt(l.discountMinor)),
+    reference: l.lineId, quantity: l.quantity, amountMinor: subtractMinor(amounts[i], BigInt(l.discountMinor)), ...taxCodeOf(codes.get(l.productId)),
   }));
   if (taxable.some(l => l.amountMinor < 0n)) return null;
 
@@ -179,9 +182,12 @@ export async function prepareMitSnapshot(tx: Tx, contract: ContractRow, tax: Tax
     subtotalMinor: String(subtotal), discountMinor: String(discount), shippingMinor: String(shippingMinor), totalMinor: String(total),
     market: { ...terms, rateFetchedAt: terms.rateFetchedAt?.toISOString() ?? null },
   };
+  const extraExcluded = contract.lines.some(l => l.attributes?.length)
+    ? parseNonRecurringLineAttributeKeys((await currentShopSettings(tx, orgId)).subscriptions.nonRecurringLineAttributeKeys)
+    : [];
   const details: Details = {
     shipping, billingAddress: origin?.billingAddress ?? null, note: contract.note,
-    attributes: await contractAttributes(tx, contract, origin), lineAttributes: contract.lines.map(l => l.attributes),
+    attributes: await contractAttributes(tx, contract, origin), lineAttributes: contract.lines.map(l => recurringLineAttributesOf(l.attributes, extraExcluded)),
   };
   const sealed = sealSecret(orgId, `mit-delivery:${id}`, JSON.stringify(details), id);
   const [snapshot] = await tx.insert(paymentSnapshots).values({
@@ -210,7 +216,10 @@ export async function createMitOrder(
   const details: Details | null = snapshot.customerDetailsCiphertext ? JSON.parse(openSecret(orgId, {
     ...JSON.parse(snapshot.customerDetailsCiphertext.toString()), name: `mit-delivery:${snapshot.id}`,
   })) : null;
-  const lines = (snapshot.lines as FrozenLine[]).map((l, i) => ({ ...l, attributes: details?.lineAttributes[i] ?? [] }));
+  const extraExcluded = details?.lineAttributes.some(attrs => attrs?.length)
+    ? parseNonRecurringLineAttributeKeys((await currentShopSettings(tx, orgId)).subscriptions.nonRecurringLineAttributeKeys)
+    : [];
+  const lines = (snapshot.lines as FrozenLine[]).map((l, i) => ({ ...l, attributes: recurringLineAttributesOf(details?.lineAttributes[i], extraExcluded) }));
   const { currency } = snapshot;
   const [customer] = await tx.select({ email: customers.email, phone: customers.phone }).from(customers)
     .where(and(eq(customers.orgId, orgId), eq(customers.id, contract.customerId)));
@@ -285,8 +294,9 @@ export async function createMitOrder(
     providerObjectId: providerPaymentId, providerPaymentId, providerCurrency: currency, createdAt: now,
     providerEventId: `mit:${provider}:${claim.id}:${claim.attemptNumber}:success`,
   });
-  const { order: final } = await assessOrder(tx, orgId, orderId, now);
-  await queueOrderCreated(tx, final, { subscriptionContractId: Number(contract.legacyId) });
-  await queueOrderPaid(tx, final);
-  return final;
+  const assessed = await assessOrder(tx, orgId, orderId, now, { deferEvent: true });
+  await queueOrderCreated(tx, assessed.order, { subscriptionContractId: Number(contract.legacyId) });
+  await queueOrderPaid(tx, assessed.order, { timing: "separate", riskAssessment: assessed });
+  await assessed.queueRiskEvent?.();
+  return assessed.order;
 }

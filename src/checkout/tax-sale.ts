@@ -19,6 +19,7 @@ import { addressOf, type TaxQuoteInput } from "../tax/quote.ts";
 import type { SnapshotLine } from "./start.ts";
 import { minorAsNumber, multiplyMinor, sumMinor, subtractMinor } from "../money/money.ts";
 import { mergeByReference, rebuildForInclusiveQuote } from "../money/tax-inclusive.ts";
+import { productTaxCodes, taxCodeOf } from "../tax/product-tax-code.ts";
 
 /** Stateless engines need the original taxable lines again after a restart.
  * Read the checkout snapshot (or the original, pre-edit lines of a draft).
@@ -45,7 +46,7 @@ async function saleQuote({ db, orgId, taxProvider }: TaxContext, orderId: string
   const snapshot = sale.lines as SnapshotLine[] | null;
   const lines = snapshot?.length ? snapshot.map(line => ({
     reference: line.lineId, quantity: line.quantity,
-    amountMinor: subtractMinor(multiplyMinor(BigInt(line.unitMinor), BigInt(line.quantity)), BigInt(line.discountMinor)),
+    amountMinor: subtractMinor(multiplyMinor(BigInt(line.unitMinor), BigInt(line.quantity)), BigInt(line.discountMinor)), ...taxCodeOf(line.taxCode),
   })) : await storedSaleLines(db, orgId, orderId, stored);
   return {
     scope: sale.snapshot ?? sale.checkout ?? orderId, currency: sale.currency, lines, shippingMinor: rebuildForInclusiveQuote({ ...stored, lines: [] }).shippingMinor,
@@ -62,7 +63,8 @@ async function storedSaleLines(db: Db, orgId: string, orderId: string, stored: {
       return { ...line, taxReference: line.taxReference };
     });
   const { lineAmountsMinor } = rebuildForInclusiveQuote({ ...stored, lines: rows });
-  const sent = rows.map((line, i) => ({ reference: line.taxReference, quantity: line.quantity, amountMinor: lineAmountsMinor[i] }));
+  const codes = await productTaxCodes(db, orgId, rows.map(line => line.productId));
+  const sent = rows.map((line, i) => ({ reference: line.taxReference, quantity: line.quantity, amountMinor: lineAmountsMinor[i], ...taxCodeOf(line.productId ? codes.get(line.productId) : null) }));
   return stored.taxesIncluded ? mergeByReference(sent, line => line.reference, ["quantity", "amountMinor"]) : sent;
 }
 

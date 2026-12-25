@@ -889,7 +889,7 @@ describe("ci.yml workflow structure", () => {
       "pnpm --filter @archway-ai/mcp run lint", "pnpm --filter @archway-ai/mcp test", ".github/scripts/preview-cron.test.ts",
       ".github/scripts/ci-scope.test.ts", "pnpm conformance\n", "pnpm conformance:discovery", "pnpm conformance:events",
       "node scripts/seed-mockshop.ts --second-shop", "prototype-not-a-secret second-conformance-shop",
-      "node scripts/shopify-events/seed-engine.ts", "node conformance/cart/flow.ts", "pnpm invariants",
+      "node scripts/shopify-events/seed-engine.ts", "node conformance/cart/flow.ts", "pnpm invariants", "pnpm check:rls-money",
     ]) assert.ok(driver.includes(command), command);
     assert.equal(driver.match(/pnpm db:reset/g)?.length, 1);
     assert.deepEqual(driver.match(/CREATE DATABASE \w+ TEMPLATE commerce_ci_template/g), [
@@ -897,7 +897,7 @@ describe("ci.yml workflow structure", () => {
       "CREATE DATABASE commerce_events TEMPLATE commerce_ci_template",
       "CREATE DATABASE commerce_cart TEMPLATE commerce_ci_template",
     ]);
-    assert.match(driver, /wait_all "\$api_pid" "\$events_pid" "\$cart_pid"/);
+    assert.match(driver, /wait_all "\$api_pid" "\$events_pid" "\$cart_pid" "\$rls_pid"/);
     assert.match(driver, /wait_all "\$suites" "\$guards" "\$types" "\$operator" "\$workflow"/);
     assert.match(driver, /wait "\$pid" \|\| status=1/);
   });

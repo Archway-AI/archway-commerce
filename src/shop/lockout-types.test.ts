@@ -104,18 +104,44 @@ describe("a stored setting of any type never locks the admin", () => {
   });
 
   test("a value of any JSON type in any one setting, in a bare shop and in a fully configured one, leaves the admin answering and is reported as not in use", async () => {
-    const failures: string[] = [];
-    for (const [label, base] of [["bare", {}], ["s3", CONFIGURED], ["cloudinary", { ...CONFIGURED, "media.storage": "cloudinary", "media.transform": "cloudinary" }]] as const) {
+    const runBase = async (label: string, base: Record<string, string>) => {
+      const shop = label === "bare" ? A : await seedShop(t.db);
+      const id = shop.orgId;
+      const key = label === "bare" ? owner : (await createKey(t.db, { orgId: id, kind: "person", display: "Owner", role: "owner" })).key;
+      const callShop = async (method: string, path: string, body?: unknown) => {
+        const res = await app.request(`/admin/v1/orgs/${id}${path}`, {
+          method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "idempotency-key": randomUUID() },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return { status: res.status };
+      };
+      if (label !== "bare") {
+        for (const [name, value] of Object.entries(SECRETS)) assert.equal((await callShop("POST", "/settings/secrets", { name, value })).status, 200, name);
+      }
+      const localFailures: string[] = [];
       for (const name of NAMES) {
         const [group, field] = name.split(".");
         for (const value of TYPES) {
-          await store({ ...base, [name]: value });
-          const got = await stillAnswers({ [group]: { [field]: null } });
-          if (JSON.stringify(got) !== JSON.stringify(ANSWERING)) failures.push(`${label} ${name}=${JSON.stringify(value)} -> ${JSON.stringify(got)}`);
+          await t.pool.query(`insert into base.cm__shop_settings (org_id, settings) values ($1, $2::jsonb) on conflict (org_id) do update set settings = excluded.settings`, [id, JSON.stringify({ ...base, [name]: value })]);
+          invalidateShopSettings(t.db, id);
+          const [products, settings, page] = await Promise.all([
+            callShop("GET", "/products"),
+            callShop("GET", "/settings"),
+            callShop("GET", "/settings-pages/hosting"),
+          ]);
+          const fix = await callShop("PATCH", "/settings", { [group]: { [field]: null } });
+          const got = { products: products.status, settings: settings.status, page: page.status, fix: fix.status };
+          if (JSON.stringify(got) !== JSON.stringify(ANSWERING)) localFailures.push(`${label} ${name}=${JSON.stringify(value)} -> ${JSON.stringify(got)}`);
         }
       }
-    }
-    assert.deepEqual(failures, []);
+      return localFailures;
+    };
+    const results = await Promise.all([
+      runBase("bare", {}),
+      runBase("s3", CONFIGURED),
+      runBase("cloudinary", { ...CONFIGURED, "media.storage": "cloudinary", "media.transform": "cloudinary" }),
+    ]);
+    assert.deepEqual(results.flat(), []);
   });
 
   test("the settings reads leave a value that is not text out of `settings`, and say it is not in use", async () => {

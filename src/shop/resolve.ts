@@ -40,6 +40,8 @@ const used = (via: Via) => listener?.(via);
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+/** Shared empty settings object for GET /session so depsBySettings WeakMap cache hits on every session check. */
+const SESSION_DEFAULT_SETTINGS: ShopSettings = settingsFromEnv({});
 
 /** The org a Storefront access token belongs to, or null (also for no token). */
 export async function resolveByStorefrontToken(db: Db, token: string | null | undefined): Promise<string | null> {
@@ -119,7 +121,7 @@ export async function resolveAdminPageShop(db: Db, asked: string | undefined) {
 const activeShopRow = prepared<[orgId: string], { orgId: string; name: string }>("shop_active_by_org",
   sql`select s.org_id as "orgId", s.name from base.cm__shops s where s.org_id = $1 and s.disabled_at is null`);
 
-async function activeShop(db: Db, orgId: string | undefined | null) {
+async function activeShop(db: Queryable, orgId: string | undefined | null) {
   if (!orgId || !UUID.test(orgId)) return undefined;
   const [shop] = await activeShopRow(db, orgId);
   return shop;
@@ -173,24 +175,33 @@ async function verifiedDomain(db: Db, hostname: string) {
   return domainShop(db, host);
 }
 
-/** Only the same read request can reuse a verified key. Writes recheck credentials at dispatch. */
-export function staffKeyAnswer(req: Request, access: StaffAccess) {
+/** Only the same read request can reuse a verified key (and optional revocation check from the same snapshot). Writes recheck credentials at dispatch. */
+export function staffKeyAnswer(req: Request, access: StaffAccess, session?: { id: string; revoked: boolean }) {
   if (req.method !== "GET" && req.method !== "HEAD") return;
   return {
     via: "staffKey" as const,
     accessFor: (request: Request, orgId: string) => request === req && orgId === access.actor.orgId ? access : undefined,
+    sessionRevokedFor: (request: Request, orgId: string, sessionId: string) =>
+      session && request === req && orgId === access.actor.orgId && sessionId === session.id ? session.revoked : undefined,
   };
 }
 
 /** How the router chose a request's shop, when a route asks the same question again: that route takes the answer instead (`routedShopOf`). */
 export type ShopAnswer = { via: "storefrontToken" } | { via: "stripeWebhook"; name: string | undefined } | { via: "sitemap" }
   | NonNullable<ReturnType<typeof staffKeyAnswer>>;
-/** What the router learnt of the request's shop: how it chose it, and the brand fields read when routing a checkout page. */
-export type RoutedShop = { orgId: string; answer?: ShopAnswer; brand?: { name: string; wide: string | null; square: string | null } };
+/** What the router learnt of the request's shop: how it chose it, optional read-only session check for shared tokens, and the brand fields read when routing a checkout page. */
+export type RoutedShop = {
+  orgId: string;
+  answer?: ShopAnswer;
+  sessionRevokedFor?: (request: Request, orgId: string, sessionId: string) => boolean | undefined;
+  brand?: { name: string; wide: string | null; square: string | null };
+};
 const routedShop = Symbol("routed shop");
 /** The env the router dispatches a request with, carrying what it learnt of the shop (none: the env as it is). */
 export const withRoutedShop = (env: unknown, shop: RoutedShop) =>
-  shop.answer || shop.brand ? Object.assign({}, env, { [routedShop]: { orgId: shop.orgId, answer: shop.answer, brand: shop.brand } }) : env;
+  shop.answer || shop.brand || shop.sessionRevokedFor
+    ? Object.assign({}, env, { [routedShop]: { orgId: shop.orgId, answer: shop.answer, sessionRevokedFor: shop.sessionRevokedFor, brand: shop.brand } })
+    : env;
 /** What the router learnt of the request's shop, if it said (withRoutedShop). */
 export const routedShopOf = (env: unknown): RoutedShop | undefined => (env as { [routedShop]?: RoutedShop } | undefined)?.[routedShop];
 
@@ -235,6 +246,9 @@ async function routingBody(req: Request, maxBytes: number): Promise<string | nul
     chunks.push(value);
   }
 }
+
+/** The hosted account portal's session cookie (src/customer/account-portal.ts). Its payload names its shop. */
+export const PORTAL_COOKIE = "archway_account";
 
 function jsonField(encoded: string | null | undefined, field: string): string | undefined {
   if (!encoded || encoded.length > 8192) return undefined;
@@ -287,17 +301,18 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
     || path.startsWith("/admin/v1/platform/") || /^\/admin\/sign-(in|out)$/.test(path)
     || (req.method === "OPTIONS" && !express) || (path === "/api/ucp/mcp" && ["GET", "HEAD"].includes(req.method))
     || ((path.startsWith("/cart/") || path.startsWith("/buy/") || path === "/checkout") && !["GET", "HEAD"].includes(req.method))
-    || (req.method === "POST" && /^\/checkouts\/cn\/[^/]+(?:\/discount)?$/.test(path))) return { kind: "shopless" };
+    || (req.method === "POST" && /^\/checkouts\/cn\/[^/]+(?:\/(?:discount|store-credit))?$/.test(path))) return { kind: "shopless" };
 
   const graphql = /^\/api\/[^/]+\/graphql\.json$/.test(path);
   const feed = path.startsWith("/feeds/");
+  const privacy = path === "/api/privacy-settings";
   const headerToken = req.headers.get("X-Shopify-Storefront-Access-Token") ?? req.headers.get("Shopify-Storefront-Private-Token");
   // An agent's ACP request names its shop by the storefront token, as a Bearer credential or in the Storefront headers.
   const acp = path.startsWith("/api/acp/");
-  if (graphql || feed || acp || (path === "/api/collect" && headerToken !== null)) {
+  if (graphql || feed || acp || privacy || (path === "/api/collect" && headerToken !== null)) {
     used("storefrontToken");
     const bearer = acp ? /^Bearer\s+([^\s,]+)$/i.exec(req.headers.get("authorization") ?? "")?.[1] : undefined;
-    const token = bearer ?? headerToken ?? (feed ? q.get("token") : null);
+    const token = bearer ?? headerToken ?? (feed || privacy ? q.get("token") : null);
     return storefrontShop(db, token, url.hostname, graphql, graphql && options.catalog);
   }
   // Behind a proxy (the shop's own domain forwards checkout paths here) the request names the API's host, and the shopper's host arrives as
@@ -313,21 +328,41 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
   let checkoutPage = false;
   if (path.startsWith("/admin/v1/")) {
     const asked = /^\/admin\/v1\/orgs\/([^/]+)/.exec(path)?.[1] ?? "";
+    const rawSessionId = req.headers.get("x-archway-admin-session");
+    const validSessionId = rawSessionId !== null && /^[A-Za-z0-9_-]{16,100}$/.test(rawSessionId) ? rawSessionId : null;
+    const isSessionCheck = /^\/admin\/v1\/orgs\/[^/]+\/session\/?$/.test(path);
+    const isRepair = /^\/admin\/v1\/orgs\/[^/]+\/(?:settings(?:\/secrets(?:\/[^/]+)?)?|settings-pages\/[^/]+)\/?$/.test(path);
     const resolveStaff = async (reader: Queryable): Promise<RoutedShop | undefined> => {
       const key = await resolveByStaffKey(reader, asked, authorization, options.shared, { anyOrg: path === "/admin/v1/me" });
       if (!key) return;
       return key.kind === "key" ? { orgId: key.actor.orgId, answer: staffKeyAnswer(req, key) } : { orgId: key.orgId };
     };
-    // Read settings only after authentication. Their active-shop join also supplies the routing check.
-    if (options.prepareAdmin && authorization && req.method === "GET" && UUID.test(asked)
-      && /^\/admin\/v1\/orgs\/[^/]+\/products(?:\/[^/]+)?$/.test(path)) {
+    // Batch staff authentication, session revocation, active-shop check, and shop settings into ONE read-only
+    // transaction for every Admin GET (eliminating 4-5 separate RLS BEGIN/set_config/COMMIT cycles per request).
+    // Repair routes (/settings, /settings-pages/:page) stay outside so a corrupted secret falls back to repair mode.
+    // GET /session never reads shop settings, so it skips settings/secrets/payment-account joins entirely.
+    if (options.prepareAdmin && authorization && req.method === "GET" && UUID.test(asked) && !isRepair) {
       return withTx(db, async (tx): Promise<RoutedRequest> => {
-        const staff = await resolveStaff(tx);
-        if (!staff) return refused(401);
-        if (domain && domain.orgId !== staff.orgId) return refused(404);
-        const rows = await readShopSettings(tx, staff.orgId);
+        const key = await resolveByStaffKey(tx, asked, authorization, options.shared);
+        if (!key) return refused(401);
+        const staffOrgId = key.kind === "key" ? key.actor.orgId : key.orgId;
+        if (domain && domain.orgId !== staffOrgId) return refused(404);
+        const revoked = validSessionId !== null ? await signedOut(tx, staffOrgId, validSessionId) : undefined;
+        const session = validSessionId !== null && revoked !== undefined ? { id: validSessionId, revoked } : undefined;
+        const staff: RoutedShop = key.kind === "key"
+          ? { orgId: staffOrgId, answer: staffKeyAnswer(req, key, session) }
+          : {
+              orgId: staffOrgId,
+              ...(session ? { sessionRevokedFor: (request: Request, orgId: string, sid: string) => (request === req && orgId === staffOrgId && sid === session.id ? session.revoked : undefined) } : {}),
+            };
+        if (isSessionCheck) {
+          const shop = await activeShop(tx, staffOrgId);
+          if (!shop) return refused(404);
+          return { kind: "shop", ...staff, adminSettings: SESSION_DEFAULT_SETTINGS };
+        }
+        const rows = await readShopSettings(tx, staffOrgId);
         if (!rows.length) return refused(404);
-        return { kind: "shop", ...staff, adminSettings: shopSettingsFrom(db, staff.orgId, rows, await shopDeksFor(tx, staff.orgId, sealedOf(rows))) };
+        return { kind: "shop", ...staff, adminSettings: shopSettingsFrom(db, staffOrgId, rows, await shopDeksFor(tx, staffOrgId, sealedOf(rows))) };
       }, { orgId: asked, accessMode: "read only" });
     }
     const staff = await resolveStaff(db);
@@ -379,6 +414,11 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
   } else if (/^\/webhooks\/fraud\/[^/]+\/[^/]+$/.test(path)) {
     const [, , , provider, name] = path.split("/");
     if (!["signifyd", "nofraud"].includes(provider)) return refused(404);
+    orgId = await resolveStripeWebhookShop(db, name);
+    answer = { via: "stripeWebhook", name };
+  } else if (/^\/webhooks\/email\/[^/]+\/[^/]+$/.test(path)) {
+    const [, , , provider, name] = path.split("/");
+    if (!["resend", "ses"].includes(provider)) return refused(404);
     orgId = await resolveStripeWebhookShop(db, name);
     answer = { via: "stripeWebhook", name };
   } else if (/^\/webhooks\/shipping\/[^/]+\/[^/]+$/.test(path)) {
@@ -461,6 +501,14 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
     // An uploaded file: its org-scoped generated filename names the shop.
     used("capability");
     orgId = path.split("/")[2];
+  } else if (/^\/bulk-operations\/[^/]+\/(?:uploads\/[^/]+|[^/]+\/result\.jsonl)$/.test(path)) {
+    // A bulk operation's signed result link or staged upload link: the path names the shop; the handler verifies the signature before reading anything.
+    used("capability");
+    orgId = path.split("/")[2];
+  } else if (/^\/(downloads|backups)\/[^/]+\/[^/]+$/.test(path)) {
+    // A buyer's digital download: the path names the shop and the grant; the handler verifies the signed link before reading anything.
+    used("capability");
+    orgId = path.split("/")[2];
   } else if (/^\/account\/returns(?:\/|$)/.test(path)) {
     // The returns portal. The lookup names its shop the way a cart permalink does. A submit carries the token the lookup sealed:
     // its org is a routing hint only, and the handler checks the seal and its expiry before it reads anything.
@@ -479,6 +527,24 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
       }
       orgId = jsonField(token?.split(".")[0], "orgId");
     } else return refused(404);
+  } else if (path === "/account" || path.startsWith("/account/")) {
+    // The hosted account portal (src/customer/account-portal.ts). The sign-in steps carry their shop in the sealed `ctx`; every other page names it
+    // like the returns lookup, else by the shop in the portal's session cookie. All are routing hints: the handler checks the seal, and the
+    // session row, before it reads anything.
+    if (path === "/account/login/email" || path === "/account/login/code" || path === "/account/login/restart") {
+      used("capability");
+      let ctx = q.get("ctx");
+      if (req.method === "POST") {
+        const body = await routingBody(req, 16384);
+        if (body === null) return refused(413);
+        ctx = new URLSearchParams(body).get("ctx");
+      }
+      orgId = jsonField(ctx?.split(".")[0], "org");
+    } else {
+      used("deploymentShop");
+      const cookie = req.headers.get("cookie")?.split(/;\s*/).find((part) => part.startsWith(`${PORTAL_COOKIE}=`))?.slice(PORTAL_COOKIE.length + 1);
+      orgId = q.get("orgId") ?? domain?.orgId ?? jsonField(cookie?.split(".")[0], "org") ?? developmentShop();
+    }
   } else if (/^\/\d+\/account\/customer\/api\/(?:[^/]+\/graphql|returns(?:\/orders\/[^/]+)?)$/.test(path)) {
     orgId = (await resolveByCustomerSession(db, authorization?.replace(/^Bearer\s+/i, "").trim(), new Date()))?.orgId;
     failStatus = 401;
@@ -520,18 +586,20 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
     }
   } else {
     const beacon = path === "/api/consent" || path === "/api/collect" || path === "/.well-known/shopify/fec/produce";
+    // The waitlist's subscribe names its shop by the storefront token, as the collect beacon does.
+    const waitlist = path === "/storefront/v1/back-in-stock";
     const permalink = path.startsWith("/cart/") || path.startsWith("/buy/");
     const hydrogen = permalink || path === "/checkout" || express || path === APPLE_FILE;
     const sitemap = path === "/sitemap.xml" || /^\/sitemap_[a-z]+_[0-9]+\.xml$/.test(path);
-    if (!(beacon || hydrogen || sitemap || path === "/.well-known/ucp" || path === "/.well-known/acp.json" || path === "/api/ucp/mcp")) return refused(404);
-    const acceptsToken = beacon || path === "/api/ucp/mcp";
+    if (!(beacon || waitlist || hydrogen || sitemap || path === "/.well-known/ucp" || path === "/.well-known/acp.json" || path === "/api/ucp/mcp")) return refused(404);
+    const acceptsToken = beacon || waitlist || path === "/api/ucp/mcp";
     let token = acceptsToken ? headerToken : null;
-    if (beacon && token === null) {
+    if ((beacon || waitlist) && token === null) {
       const body = await routingBody(req, path === "/api/consent" ? MAX_CONSENT_BYTES : MAX_BODY_BYTES);
       if (body === null) return refused(413);
       try { const raw = JSON.parse(body); if (typeof raw?.token === "string") token = raw.token; } catch { /* The route validates the batch. */ }
     }
-    if (path === "/api/collect") {
+    if (path === "/api/collect" || waitlist) {
       failStatus = 401;
       orgId = await resolveByStorefrontToken(db, token);
     } else {

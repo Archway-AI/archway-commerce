@@ -29,8 +29,12 @@
 //   POST   fulfillment-orders/:id/fulfillment-request            cm.fulfillment_order.submit_request    {message?, notifyCustomer?}
 //   POST   fulfillment-orders/:id/fulfillment-request/accept     cm.fulfillment_order.accept_request    {message?, estimatedShippedAt?}
 //   POST   fulfillment-orders/:id/fulfillment-request/reject     cm.fulfillment_order.reject_request    {message?, reason?}
+//   POST   fulfillment-orders/:id/cancellation-request           cm.fulfillment_order.submit_cancellation_request  {message?}   (accepted -> cancellation_requested)
+//   POST   fulfillment-orders/:id/cancellation-request/accept    cm.fulfillment_order.accept_cancellation_request  {message?}   (-> cancellation_accepted: the fulfilment order may move again)
+//   POST   fulfillment-orders/:id/cancellation-request/reject    cm.fulfillment_order.reject_cancellation_request  {message?}   (-> cancellation_rejected: the service will fulfil it)
+//   POST   fulfillment-orders/:id/close                          cm.fulfillment_order.close                        {message?}   (the service marks it incomplete)
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { UserError } from "../admin/input.ts";
@@ -114,6 +118,13 @@ export function acceptInput(raw: unknown): AcceptInput {
     if (Number.isNaN(estimatedShippedAt.getTime())) throw new UserError(400, "estimatedShippedAt must be a date and time (ISO 8601)", { field: "estimatedShippedAt", code: "INVALID" });
   }
   return { message: optStr(input.message, "message", 5000) ?? null, estimatedShippedAt };
+}
+
+export type MessageInput = { message: string | null };
+/** The body of a cancellation request, its answer, or a close: an optional message. */
+export function messageInput(raw: unknown): MessageInput {
+  const input = raw === undefined || raw === null ? {} : obj(raw, "body");
+  return { message: optStr(input.message, "message", 5000) ?? null };
 }
 
 /** Shopify's FulfillmentOrderRejectionReason. */
@@ -245,7 +256,7 @@ export async function submitFulfillmentRequest(tx: Tx, orgId: string, foId: stri
   await requireShippingPayment(tx, order, now);
   const original = await fulfillmentOrderPayload(tx, s, fo);
   // closed: a fulfilment order that closed (its request with it) and opened again, when its fulfilment was cancelled, is submitted afresh.
-  await moveRequest(tx, orgId, fo, ["unsubmitted", "rejected", "closed"], "submitted", now, input.message);
+  await moveRequest(tx, orgId, fo, ["unsubmitted", "rejected", "closed", "cancellation_accepted"], "submitted", now, input.message);
   const after = await readSnapshot(tx, order);
   const submitted = after.fos.find((f) => f.id === fo.id)!;
   await queueEvent(tx, orgId, "fulfillment_orders/fulfillment_request_submitted", {
@@ -282,6 +293,75 @@ export async function rejectFulfillmentRequest(tx: Tx, orgId: string, foId: stri
   return { fulfillmentOrder: viewOf(after, rejected), snapshot: after, fo: rejected };
 }
 
+// ---- cancellation requests ---------------------------------------------------------------------
+//
+//   request_status   accepted  --submit-->  cancellation_requested  --accept-->  cancellation_accepted   (the fulfilment order moves again, or is submitted afresh)
+//                                           cancellation_requested  --reject-->  cancellation_rejected   (the service will fulfil it; it stays pinned)
+// While a cancellation is requested the fulfilment order is the service's to answer, as it is while a fulfilment request is submitted.
+
+const requireWorking = (fo: FoRow, what: string) => {
+  if (fo.status !== "open" && fo.status !== "in_progress") throw new UserError(409, `a ${fo.status.replace("_", " ")} fulfilment order's cancellation cannot be ${what}`, { field: "id", code: "INVALID_FULFILLMENT_ORDER" });
+};
+
+/** accepted -> cancellation_requested, by the merchant. Queues `fulfillment_orders/cancellation_request_submitted`. */
+export async function submitCancellationRequest(tx: Tx, orgId: string, foId: string, input: MessageInput, now: Date) {
+  const { order, fo } = await requestTarget(tx, orgId, foId, now);
+  requireWorking(fo, "requested");
+  await moveRequest(tx, orgId, fo, ["accepted"], "cancellation_requested", now, input.message);
+  const after = await readSnapshot(tx, order);
+  const requested = after.fos.find((f) => f.id === fo.id)!;
+  await queueEvent(tx, orgId, "fulfillment_orders/cancellation_request_submitted", {
+    fulfillment_order: (await fulfillmentOrderPayload(tx, after, requested)).fulfillment_order,
+    fulfillment_order_merchant_request: { id: null, kind: "CANCELLATION_REQUEST", message: input.message, request_options: {}, sent_at: now.toISOString() },
+  });
+  return { fulfillmentOrder: viewOf(after, requested), snapshot: after, fo: requested };
+}
+
+/** cancellation_requested -> cancellation_accepted, by the service's own app (or a person or an agent key). Queues `fulfillment_orders/cancellation_request_accepted`. */
+export async function acceptCancellationRequest(tx: Tx, orgId: string, foId: string, input: MessageInput, now: Date, app?: string) {
+  const { order, fo, service } = await requestTarget(tx, orgId, foId, now);
+  requireServiceApp(app, service);
+  requireWorking(fo, "accepted");
+  await moveRequest(tx, orgId, fo, ["cancellation_requested"], "cancellation_accepted", now);
+  const after = await readSnapshot(tx, order);
+  const accepted = after.fos.find((f) => f.id === fo.id)!;
+  await queueEvent(tx, orgId, "fulfillment_orders/cancellation_request_accepted", { ...(await fulfillmentOrderPayload(tx, after, accepted)), message: input.message });
+  return { fulfillmentOrder: viewOf(after, accepted), snapshot: after, fo: accepted };
+}
+
+/** cancellation_requested -> cancellation_rejected, by the service's own app (or a person or an agent key). Queues `fulfillment_orders/cancellation_request_rejected`. */
+export async function rejectCancellationRequest(tx: Tx, orgId: string, foId: string, input: MessageInput, now: Date, app?: string) {
+  const { order, fo, service } = await requestTarget(tx, orgId, foId, now);
+  requireServiceApp(app, service);
+  requireWorking(fo, "rejected");
+  await moveRequest(tx, orgId, fo, ["cancellation_requested"], "cancellation_rejected", now);
+  const after = await readSnapshot(tx, order);
+  const rejected = after.fos.find((f) => f.id === fo.id)!;
+  await queueEvent(tx, orgId, "fulfillment_orders/cancellation_request_rejected", { ...(await fulfillmentOrderPayload(tx, after, rejected)), message: input.message });
+  return { fulfillmentOrder: viewOf(after, rejected), snapshot: after, fo: rejected };
+}
+
+/**
+ * The service marks an accepted fulfilment order incomplete (Shopify's fulfillmentOrderClose): it cannot ship what remains. Allowed on an open or
+ * in-progress fulfilment order the service has accepted (or kept, by rejecting a cancellation). Sets status to incomplete and request_status to
+ * closed so the merchant can reroute or move remaining units; orders.ts syncFulfillmentOrders keeps incomplete until fulfilled, cancelled, held
+ * or moved. Queues `fulfillment_orders/fulfillment_service_failed_to_complete`.
+ */
+export async function closeFulfillmentOrder(tx: Tx, orgId: string, foId: string, input: MessageInput, now: Date, app?: string) {
+  const { order, fo, service } = await requestTarget(tx, orgId, foId, now);
+  requireServiceApp(app, service);
+  if (fo.status !== "open" && fo.status !== "in_progress") throw new UserError(409, `a ${fo.status.replace("_", " ")} fulfilment order cannot be closed as incomplete`, { field: "id", code: "INVALID_FULFILLMENT_ORDER" });
+  if (fo.requestStatus !== "accepted" && fo.requestStatus !== "cancellation_rejected") {
+    throw new UserError(409, `the fulfilment request is ${fo.requestStatus}; it must be accepted or cancellation_rejected`, { field: "id", code: "INVALID_REQUEST_STATUS" });
+  }
+  await tx.update(fulfillmentOrders).set({ status: "incomplete", requestStatus: "closed", updatedAt: now, version: sql`${fulfillmentOrders.version} + 1` })
+    .where(and(eq(fulfillmentOrders.orgId, orgId), eq(fulfillmentOrders.id, fo.id), inArray(fulfillmentOrders.status, ["open", "in_progress"]), eq(fulfillmentOrders.requestStatus, fo.requestStatus)));
+  const after = await readSnapshot(tx, order);
+  const closed = after.fos.find((f) => f.id === fo.id)!;
+  await queueEvent(tx, orgId, "fulfillment_orders/fulfillment_service_failed_to_complete", { ...(await fulfillmentOrderPayload(tx, after, closed)), message: input.message });
+  return { fulfillmentOrder: viewOf(after, closed), snapshot: after, fo: closed };
+}
+
 // ---- executors and routes ----------------------------------------------------------------------
 
 const text = (p: Record<string, unknown>, name: string) => p[name] as string;
@@ -302,7 +382,7 @@ export function fulfillmentServiceExecutors(write: Write, events: Insecure, deps
       const order = await withTx(db, async tx => {
         const { order, fo } = await requestTarget(tx, orgId, id, new Date());
         requireOpen(fo, "submitted");
-        if (!["unsubmitted", "rejected", "closed"].includes(fo.requestStatus))
+        if (!["unsubmitted", "rejected", "closed", "cancellation_accepted"].includes(fo.requestStatus))
           throw new UserError(409, `the fulfilment request is ${fo.requestStatus}`, { field: "id", code: "INVALID_REQUEST_STATUS" });
         return order;
       }, { orgId });
@@ -311,6 +391,10 @@ export function fulfillmentServiceExecutors(write: Write, events: Insecure, deps
     },
     "cm.fulfillment_order.accept_request": write(200, (tx, orgId, p, _requestId, requester) => acceptFulfillmentRequest(tx, orgId, text(p, "id"), acceptInput(p.body), new Date(), appOf(requester)), project),
     "cm.fulfillment_order.reject_request": write(200, (tx, orgId, p, _requestId, requester) => rejectFulfillmentRequest(tx, orgId, text(p, "id"), rejectInput(p.body), new Date(), appOf(requester)), project),
+    "cm.fulfillment_order.submit_cancellation_request": write(200, (tx, orgId, p) => submitCancellationRequest(tx, orgId, text(p, "id"), messageInput(p.body), new Date()), project),
+    "cm.fulfillment_order.accept_cancellation_request": write(200, (tx, orgId, p, _requestId, requester) => acceptCancellationRequest(tx, orgId, text(p, "id"), messageInput(p.body), new Date(), appOf(requester)), project),
+    "cm.fulfillment_order.reject_cancellation_request": write(200, (tx, orgId, p, _requestId, requester) => rejectCancellationRequest(tx, orgId, text(p, "id"), messageInput(p.body), new Date(), appOf(requester)), project),
+    "cm.fulfillment_order.close": write(200, (tx, orgId, p, _requestId, requester) => closeFulfillmentOrder(tx, orgId, text(p, "id"), messageInput(p.body), new Date(), appOf(requester)), project),
   };
 }
 
@@ -334,4 +418,10 @@ export function registerFulfillmentServiceRoutes(app: Hono, kit: AdminKit, event
   app.post(`${org}/fulfillment-orders/:fulfillmentOrderId/fulfillment-request`, request("cm.fulfillment_order.submit_request", submitInput));
   app.post(`${org}/fulfillment-orders/:fulfillmentOrderId/fulfillment-request/accept`, request("cm.fulfillment_order.accept_request", acceptInput));
   app.post(`${org}/fulfillment-orders/:fulfillmentOrderId/fulfillment-request/reject`, request("cm.fulfillment_order.reject_request", rejectInput));
+  const answer = (action: "cm.fulfillment_order.submit_cancellation_request" | "cm.fulfillment_order.accept_cancellation_request" | "cm.fulfillment_order.reject_cancellation_request" | "cm.fulfillment_order.close") =>
+    write(action, async (_orgId, body, c) => { messageInput(body); return { id: id(c, "fulfillmentOrderId"), body }; });
+  app.post(`${org}/fulfillment-orders/:fulfillmentOrderId/cancellation-request`, answer("cm.fulfillment_order.submit_cancellation_request"));
+  app.post(`${org}/fulfillment-orders/:fulfillmentOrderId/cancellation-request/accept`, answer("cm.fulfillment_order.accept_cancellation_request"));
+  app.post(`${org}/fulfillment-orders/:fulfillmentOrderId/cancellation-request/reject`, answer("cm.fulfillment_order.reject_cancellation_request"));
+  app.post(`${org}/fulfillment-orders/:fulfillmentOrderId/close`, answer("cm.fulfillment_order.close"));
 }

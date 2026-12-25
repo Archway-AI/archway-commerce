@@ -51,19 +51,28 @@ const D2_TOPICS = ["keys/access_set"];
 /** SUB-APP-OWNERSHIP1 (db/0807): an owner chooses which app owns a subscription contract. */
 const SUBAPP1_ACTIONS = ["cm.subscription.assign_app"];
 /** BULKCODE1: a code discount's codes, added in bulk and deleted by id. */
+/** The events the bulk code actions queue: Shopify's discounts/redeemcode_added and _removed. */
+const INVENTORY_SHIPMENT_ACTIONS = ["cm.inventory_shipment.create", "cm.inventory_shipment.ship", "cm.inventory_shipment.receive"];
+const INVENTORY_SHIPMENT_TOPICS = ["inventory_shipments/create", "inventory_shipments/update", "inventory_shipments/receive"];
+const REDEEM_CODE_TOPICS = ["discounts/redeemcode_added", "discounts/redeemcode_removed"];
 const BULKCODE1_ACTIONS = ["cm.discount.redeem_codes_add", "cm.discount.redeem_codes_delete"];
 const THEME_ACTIONS = ["cm.checkout.theme_set", "cm.checkout.blocks_set"];
 /** Custom pixels and the GTM pixel, owner-only. */
 const PIXEL_ACTIONS = ["cm.pixel.create", "cm.pixel.update", "cm.pixel.connect", "cm.pixel.disconnect", "cm.pixel.delete"];
+/** Search merchandising (db/0891): synonym groups and boost rules. */
+const SEARCH_ACTIONS = ["cm.search.synonym_create", "cm.search.synonym_update", "cm.search.synonym_delete", "cm.search.boost_upsert", "cm.search.boost_delete"];
 /** CHECKOUT-LINKS1 (db/0813): named checkout links served at /buy/<slug>. */
 const CHECKOUT_LINKS_ACTIONS = ["cm.checkout_link.create", "cm.checkout_link.update", "cm.checkout_link.delete"];
 const CORESUB1_TOPICS = ["customer_payment_methods/create", "customer_payment_methods/revoke", "customer_payment_methods/update", "subscription_billing_attempts/challenged"];
 /** RECON1 added one action and no topic: an owner runs the Payments check now. RECON2 added a second: an owner dismisses a finding. A finding is a record of Stripe and the orders, not a thing an app subscribes to. */
+/** db/0884: the notifications a person or a customer action asks for one at a time (src/email/topics.ts TRIGGERED_TOPICS). */
+const NOTIFICATION_TRIGGER_TOPICS = ["orders/link_sent", "orders/payment_reminder", "gift_cards/receipt", "customers/contacted", "customers/email_changed", "customers/marketing_confirmed", "customer_payment_methods/update_requested"];
 const RECON1_ACTIONS = ["cm.reconcile.run", "cm.reconcile.dismiss"];
 /** SHIPPING-S2B: Shopify 2026-10 FulfillmentService and its fulfillment request lifecycle. A service's location queues locations/create, update and deactivate. */
 const S2B_ACTIONS = [
   "cm.fulfillment_service.create", "cm.fulfillment_service.update", "cm.fulfillment_service.delete",
   "cm.fulfillment_order.submit_request", "cm.fulfillment_order.accept_request", "cm.fulfillment_order.reject_request",
+  "cm.fulfillment_order.submit_cancellation_request", "cm.fulfillment_order.accept_cancellation_request", "cm.fulfillment_order.reject_cancellation_request", "cm.fulfillment_order.close",
 ];
 /** SHIPPING-S3B1: shipping profiles (Shopify DeliveryProfile) and packages, db/0831. No topic: Shopify has none for either. */
 const S3B1_ACTIONS = [
@@ -71,17 +80,22 @@ const S3B1_ACTIONS = [
   "cm.package.create", "cm.package.update", "cm.package.delete",
 ];
 /** SHIPPING-S3B2: shipping labels, db/0833. Outbound tracking reaches its fulfilment as fulfillments/update. */
-const S3B2_ACTIONS = ["cm.shipping_label.buy", "cm.shipping_label.void"];
+const S3B2_ACTIONS = ["cm.shipping_label.buy", "cm.shipping_label.void", "cm.shipping_label.record_adjustment"];
 /** Archway Shipping, managed mode (db/0870): enable and disable the shop's managed label account. */
-const MANAGED_SHIPPING_ACTIONS = ["cm.shipping.managed_enable", "cm.shipping.managed_disable"];
-const S2B_TOPICS = ["fulfillment_orders/fulfillment_request_submitted", "fulfillment_orders/fulfillment_request_accepted", "fulfillment_orders/fulfillment_request_rejected"];
+const BACKUP_ACTIONS = ["cm.backup.create", "cm.backup.schedule_set"];
+const DIGITAL_ACTIONS = ["cm.digital_asset.attach", "cm.digital_asset.delete", "cm.digital_grant.revoke", "cm.digital_grant.reissue"];
+const BULK_OPERATION_ACTIONS = ["cm.bulk_operation.run_query", "cm.bulk_operation.run_mutation", "cm.bulk_operation.cancel", "cm.staged_upload.create"];
+/** db/0885 adds the wallet funding action and the three self-serve domain actions (all owner-only, level 1). */
+const MANAGED_SHIPPING_ACTIONS = ["cm.shipping.managed_enable", "cm.shipping.managed_disable", "cm.shipping.managed_wallet_add", "cm.domain.add", "cm.domain.verify", "cm.domain.remove"];
+const S2B_TOPICS = ["fulfillment_orders/fulfillment_request_submitted", "fulfillment_orders/fulfillment_request_accepted", "fulfillment_orders/fulfillment_request_rejected",
+  "fulfillment_orders/cancellation_request_submitted", "fulfillment_orders/cancellation_request_accepted", "fulfillment_orders/cancellation_request_rejected", "fulfillment_orders/fulfillment_service_failed_to_complete"];
 
 /** Platform, webhook and settings actions and topics. */
 const ADMIN_ACTIONS: Record<string, string[]> = {
   smcp: ["cm.ucp_platform.register", "cm.ucp_platform.revoke"],
   whk: [
     "cm.app.create", "cm.app.install", "cm.app.rotate_secret", "cm.app.uninstall", "cm.app.update", "cm.app.webhook_subscribe", "cm.app.webhook_unsubscribe",
-    "cm.app.webhook_update", "cm.webhook.retry_delivery", "cm.webhook.send_test", "cm.webhook.update",
+    "cm.app.webhook_update", "cm.webhook.replay_deliveries", "cm.webhook.retry_delivery", "cm.webhook.send_test", "cm.webhook.update",
   ],
   // SET1 adds no topic: both settings saves queue shop/update.
   set1: ["cm.checkout.settings_update", "cm.customer_account.settings_update"],
@@ -120,6 +134,10 @@ const BUSINESS_DOMAINS: Record<string, { actions: string[]; topics: string[] }> 
   segments: {
     actions: ["cm.customer_segment.create", "cm.customer_segment.update", "cm.customer_segment.delete"],
     topics: ["customer_segments/create", "customer_segments/update", "customer_segments/delete"],
+  },
+  reports: {
+    actions: ["cm.report.create", "cm.report.update", "cm.report.delete"],
+    topics: [],
   },
   cus: {
     actions: [
@@ -168,7 +186,7 @@ const M1V1_ACTIONS = [
   "cm.menu.update", "cm.metafield.delete", "cm.metafield.set", "cm.metafield_definition.create", "cm.metafield_definition.delete",
   "cm.metafield_definition.update", "cm.metaobject.create", "cm.metaobject.delete", "cm.metaobject.update", "cm.metaobject.upsert",
   "cm.metaobject_definition.create", "cm.metaobject_definition.delete", "cm.metaobject_definition.update", "cm.order.cancel", "cm.order.close",
-  "cm.order.comment_add", "cm.order.edit", "cm.order.import", "cm.order.mark_as_paid", "cm.order.open", "cm.order.release_hold",
+  "cm.order.collect_balance", "cm.order.comment_add", "cm.order.edit", "cm.order.import", "cm.order.mark_as_paid", "cm.order.open", "cm.order.release_hold",
   "cm.order.revoke_status_links", "cm.order.update", "cm.page.create", "cm.page.update", "cm.payment.refund", "cm.policy.set", "cm.price.set",
   "cm.product.create", "cm.product.delete", "cm.product.update", "cm.product_media.set", "cm.redirect.create", "cm.redirect.delete",
   "cm.redirect.update", "cm.return.approve", "cm.return.close", "cm.return.decline", "cm.return.receive", "cm.return.request", "cm.return.restock",
@@ -228,14 +246,21 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     // CHECKOUT-LINKS1 adds the three checkout link actions. SHIPPING-S2B adds the three fulfillment service and the three fulfillment request actions.
     // SHIPPING-S3B1 adds the four shipping profile and the three package actions. SHIPPING-S3B2 adds the shipping label purchase and void. GR-19 adds the six platform app actions. The custom domain removal and Console token exchange add cm.shop.domain_remove and cm.session.console_exchange.
     // C2.4C adds the four Console binding and data encryption key actions. D2 adds cm.key.access_set.
-    assert.equal(actions.length, 312);
+    // T2 analytics depth adds the three saved custom report actions (cm.report.create, update, delete).
+    // DIGITAL1 adds the four digital download actions (attach and delete a variant file, revoke and reissue an order's grants).
+    // T2 bulk operations (db/0894) add a bulk query, a bulk mutation, a cancel and a staged upload.
+    // T2 pre-orders & deposits (db/0895) add cm.order.collect_balance.
+    // T2 fulfillment, carrier adjustments & inbound shipments (db/0896) add 8 actions.
+    // BACKUPS1 (db/0897) adds the two owner-only store backup actions (create a snapshot, set the schedule).
+    // ARCHWAY-APP-V1 (db/0900) adds cm.app.install_source and cm.app.upgrade_source (level 1, owner-only).
+    assert.equal(actions.length, 368);
     assert.deepEqual(names(DEFAULT_RULES), actions);
     assert.deepEqual(names(ACTION_ENTRIES), actions);
     assert.deepEqual(executors, actions);
-    assert.deepEqual(actions, [...M1V1_ACTIONS, ...MQ6_ACTIONS, ...Object.values(ADMIN_ACTIONS).flat(), ...Object.values(BUSINESS_DOMAINS).flatMap((l) => l.actions), ...Object.values(MERGE_FIX_ACTIONS).flat(), ...TAXCALC_ACTIONS, ...BASE0B_ACTIONS, ...BASE0F_ACTIONS, ...RECON1_ACTIONS, ...CORESUB1_ACTIONS, ...CORESUB3_ACTIONS, ...SUBAPP1_ACTIONS, ...BULKCODE1_ACTIONS, ...THEME_ACTIONS, ...PIXEL_ACTIONS, ...CHECKOUT_LINKS_ACTIONS, ...S2B_ACTIONS, ...S3B1_ACTIONS, ...S3B2_ACTIONS, ...PLATFORM_APP_ACTIONS, "cm.giftcard.reissue_code", "cm.shop.domain_remove", "cm.session.console_exchange", ...C24C_ACTIONS, ...D2_ACTIONS, ...MANAGED_SHIPPING_ACTIONS, "cm.fraud.override_evaluation", "cm.landed_cost.waive_gate", "cm.landed_cost.recommit", "cm.orders.capture", "cm.orders.void", "cm.payments.stripe_connect.complete", "cm.payments.stripe_connect.disconnect", "cm.payments.stripe_connect.verify", "cm.finance.dispute_evidence.submit", "cm.payments.stripe_connect.start", "cm.payments.paypal_connect.start", "cm.payments.paypal_connect.complete", "cm.payments.paypal_connect.verify", "cm.payments.paypal_connect.disconnect", "cm.payments.create_routing_rule", "cm.payments.retire_routing_rule"].sort());
+    assert.deepEqual(actions, [...M1V1_ACTIONS, ...MQ6_ACTIONS, ...Object.values(ADMIN_ACTIONS).flat(), ...Object.values(BUSINESS_DOMAINS).flatMap((l) => l.actions), ...Object.values(MERGE_FIX_ACTIONS).flat(), ...TAXCALC_ACTIONS, ...BASE0B_ACTIONS, ...BASE0F_ACTIONS, ...RECON1_ACTIONS, ...CORESUB1_ACTIONS, ...CORESUB3_ACTIONS, ...SUBAPP1_ACTIONS, ...BULKCODE1_ACTIONS, ...THEME_ACTIONS, ...PIXEL_ACTIONS, ...CHECKOUT_LINKS_ACTIONS, ...SEARCH_ACTIONS, ...S2B_ACTIONS, ...S3B1_ACTIONS, ...S3B2_ACTIONS, ...PLATFORM_APP_ACTIONS, "cm.app.install_source", "cm.app.upgrade_source", "cm.giftcard.reissue_code", "cm.shop.domain_remove", "cm.session.console_exchange", ...C24C_ACTIONS, ...D2_ACTIONS, ...MANAGED_SHIPPING_ACTIONS, "cm.privacy.settings_update", "cm.translation.upsert", "cm.translation.delete", "cm.abandoned_checkout.bulk_archive", "cm.abandoned_checkout.update_note", "cm.market.set_catalog", "cm.channel.create", "cm.channel.update", "cm.channel.publish", "cm.tax.create_override", "cm.tax.update_override", "cm.tax.delete_override", "cm.order_edit.add_shipping_line", "cm.order_edit.update_shipping_line", "cm.order_edit.remove_shipping_line", "cm.fraud.override_evaluation", "cm.landed_cost.waive_gate", "cm.landed_cost.recommit", "cm.orders.capture", "cm.orders.void", "cm.payments.stripe_connect.complete", "cm.payments.stripe_connect.disconnect", "cm.payments.stripe_connect.verify", "cm.finance.dispute_evidence.submit", "cm.payments.stripe_connect.start", "cm.payments.paypal_connect.start", "cm.payments.paypal_connect.complete", "cm.payments.paypal_connect.verify", "cm.payments.paypal_connect.disconnect", "cm.payments.create_routing_rule", "cm.payments.retire_routing_rule", "cm.checkout.create_session", "cm.order.send_status_link", "cm.order.send_payment_reminder", "cm.customer.contact", "cm.customer.request_payment_method_update", "cm.email.suppression_remove", ...DIGITAL_ACTIONS, "cm.waitlist.remove", ...BULK_OPERATION_ACTIONS, ...INVENTORY_SHIPMENT_ACTIONS, ...BACKUP_ACTIONS].sort());
   });
 
-  test("policy levels: 143 actions at level 1 and 169 at level 2, and the merged article actions keep both lanes' levels", () => {
+  test("policy levels: 164 actions at level 1 and 204 at level 2, and the merged article actions keep both lanes' levels", () => {
     const byLevel: Record<string, number> = {};
     for (const rule of Object.values(DEFAULT_RULES)) byLevel[rule.level] = (byLevel[rule.level] ?? 0) + 1;
     // #35 had 91 at level 1; m1/v1 #63 adds cm.giftcard.reissue_code at level 1; TAXCALC adds cm.order.clear_line_tax_review at level 1 and cm.order_edit.recalculate_tax at level 2.
@@ -249,8 +274,13 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     // GR-19's six platform app actions are level 1, as the platform's shop actions are.
     // cm.shop.domain_remove is level 1 and cm.session.console_exchange level 2.
     // C2.4C's four Console binding and data encryption key actions are level 1, as the platform's other shop actions are.
-    // D2's cm.key.access_set is level 1, as minting a key is.
-    assert.deepEqual(byLevel, { 1: 143, 2: 169 });
+    // D2's cm.key.access_set is level 1, as minting a key is. cm.waitlist.remove (back-in-stock waitlist) is level 2, as a threshold change is.
+    // The three saved custom report actions are level 2, as a saved segment is.
+    // The four bulk operation actions are level 2: what an operation reads or writes is held to its caller's scopes, and each inner write is governed on its own.
+    // Pre-order balance collection (db/0895) is level 2; carrier adjustment (db/0896) is level 1 and the 7 fulfillment/shipment actions are level 2.
+    // The two store backup actions (db/0897) are level 1, owner-only, as the custom pixel actions are.
+    // ARCHWAY-APP-V1 (db/0900): cm.app.install_source and cm.app.upgrade_source are level 1.
+    assert.deepEqual(byLevel, { 1: 164, 2: 204 });
     assert.equal(DEFAULT_RULES["cm.finance.dispute_evidence.submit"].level, 1);
     assert.equal(DEFAULT_RULES["cm.payments.stripe_connect.verify"].level, 1);
     assert.equal(DEFAULT_RULES["cm.fraud.override_evaluation"].level, 1);
@@ -304,6 +334,11 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     // GET (HEAD runs it) for UCP's /buy/<variant>:<qty> permalink and a named link, and POST, PUT, PATCH and DELETE, which answer 405.
     for (const route of ["GET /admin/v1/orgs/:x/checkout-links", "POST /admin/v1/orgs/:x/checkout-links", "GET /admin/v1/orgs/:x/checkout-links/:x",
       "PATCH /admin/v1/orgs/:x/checkout-links/:x", "DELETE /admin/v1/orgs/:x/checkout-links/:x", "GET /buy/:x", "POST /buy/:x", "PUT /buy/:x", "PATCH /buy/:x", "DELETE /buy/:x"]) {
+      assert.ok(declared.has(route), route);
+    }
+    // 713 adds GET and POST /search/synonyms, PATCH and DELETE /search/synonyms/:id, GET and POST /search/boosts and DELETE /search/boosts/:id (db/0891).
+    for (const route of ["GET /admin/v1/orgs/:x/search/synonyms", "POST /admin/v1/orgs/:x/search/synonyms", "PATCH /admin/v1/orgs/:x/search/synonyms/:x",
+      "DELETE /admin/v1/orgs/:x/search/synonyms/:x", "GET /admin/v1/orgs/:x/search/boosts", "POST /admin/v1/orgs/:x/search/boosts", "DELETE /admin/v1/orgs/:x/search/boosts/:x"]) {
       assert.ok(declared.has(route), route);
     }
     assert.ok(declared.has("POST /webhooks/payments/:x/:x"));
@@ -367,7 +402,7 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     }
     assert.ok(declared.has("POST /checkouts/cn/:x/tip"));
     assert.ok(declared.has("GET /orders/status/:x/:x/receipt"));
-    for (const job of ["cron/sync-tracking", "cron/replay-stripe-events", "cron/sweep-checkouts", "cron/sweep-tax", "cron/reconcile-stripe", "cron/publish-scheduled", "cron/deliver-modules"]) {
+    for (const job of ["cron/sync-tracking", "cron/replay-stripe-events", "cron/sweep-checkouts", "cron/sweep-tax", "cron/reconcile-stripe", "cron/publish-scheduled", "cron/store-backups", "cron/deliver-modules"]) {
       assert.ok(declared.has(`POST /internal/${job}`), job);
     }
     for (const report of ["customer-cohorts", "customer-cohorts.csv", "tax-liability", "tax-liability.csv"]) {
@@ -381,7 +416,48 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     for (const route of ["GET /admin/v1/orgs/:x/shipping/managed", "POST /admin/v1/orgs/:x/shipping/managed/enable", "POST /admin/v1/orgs/:x/shipping/managed/disable", "POST /webhooks/shipping/platform/:x"]) {
       assert.ok(declared.has(route), route);
     }
-    assert.equal(declared.size, 683);
+    assert.ok(declared.has("POST /admin/v1/orgs/:x/domains/diagnose"));
+    assert.ok(declared.has("POST /admin/v1/orgs/:x/custom-pixels/:x/test"));
+    assert.ok(declared.has("GET /admin/v1/orgs/:x/privacy-settings"));
+    assert.ok(declared.has("PATCH /admin/v1/orgs/:x/privacy-settings"));
+    assert.ok(declared.has("GET /api/privacy-settings"));
+    assert.ok(declared.has("GET /admin/v1/orgs/:x/translations"));
+    assert.ok(declared.has("PUT /admin/v1/orgs/:x/translations/:x/:x"));
+    assert.ok(declared.has("DELETE /admin/v1/orgs/:x/translations/:x/:x"));
+    assert.ok(declared.has("POST /admin/v1/orgs/:x/abandoned-checkouts/bulk-archive"));
+    assert.ok(declared.has("PATCH /admin/v1/orgs/:x/abandoned-checkouts/:x/note"));
+    assert.ok(declared.has("GET /admin/v1/orgs/:x/markets/:x/prices"));
+    assert.ok(declared.has("GET /admin/v1/orgs/:x/markets/:x/catalog"));
+    assert.ok(declared.has("PUT /admin/v1/orgs/:x/markets/:x/catalog"));
+    assert.ok(declared.has("GET /admin/v1/orgs/:x/tax/nexus"));
+    assert.ok(declared.has("GET /admin/v1/orgs/:x/tax/overrides"));
+    assert.ok(declared.has("POST /admin/v1/orgs/:x/tax/overrides"));
+    assert.ok(declared.has("PATCH /admin/v1/orgs/:x/tax/overrides/:x"));
+    assert.ok(declared.has("DELETE /admin/v1/orgs/:x/tax/overrides/:x"));
+    assert.ok(declared.has("POST /admin/v1/orgs/:x/edit-sessions/:x/shipping-lines"));
+    assert.ok(declared.has("PATCH /admin/v1/orgs/:x/edit-sessions/:x/shipping-lines/:x"));
+    assert.ok(declared.has("DELETE /admin/v1/orgs/:x/edit-sessions/:x/shipping-lines/:x"));
+    assert.ok(declared.has("POST /checkouts/cn/:x/store-credit"));
+    for (const route of ["GET /admin/v1/orgs/:x/webhooks/:x/dead-letters", "POST /admin/v1/orgs/:x/webhooks/:x/deliveries/replay"]) {
+      assert.ok(declared.has(route), route);
+    }
+    assert.ok(declared.has("POST /admin/v1/orgs/:x/checkout-sessions"));
+    assert.ok(declared.has("GET /admin/v1/orgs/:x/orders/:x/fulfillment-eligibility"));
+    assert.ok(declared.has("GET /admin/v1/orgs/:x/orders/:x/post-purchase-offers"));
+    assert.ok(declared.has("PUT /admin/v1/orgs/:x/imports/order-metafields"));
+    assert.ok(declared.has("POST /admin/v1/orgs/:x/import/canonical-ndjson"));
+    // T2 analytics depth adds 16; back-in-stock waitlist adds 3 (db/0892); redeem-codes card adds 2; hosted /account portal adds 16; order metafield import adds 1.
+    // T2 bulk operations (db/0894) add 10; pre-orders & deposits (db/0895) add 2; fulfillment, carrier adjustments & inbound shipments (db/0896) add 10; billing + backups + cron (db/0897) add 7.
+    for (const route of ["GET /internal/cron/bulk-operations", "POST /bulk-operations/:x/uploads/:x", "GET /bulk-operations/:x/:x/result.jsonl",
+      "GET /admin/v1/orgs/:x/bulk-operations", "GET /admin/v1/orgs/:x/bulk-operations/:x", "POST /admin/v1/orgs/:x/bulk-operations/queries",
+      "POST /admin/v1/orgs/:x/bulk-operations/mutations", "POST /admin/v1/orgs/:x/bulk-operations/staged-uploads", "POST /admin/v1/orgs/:x/bulk-operations/:x/cancel",
+      "GET /admin/v1/orgs/:x/approvals/count",
+      "POST /admin/v1/orgs/:x/apps/inspect-source",
+      "POST /admin/v1/orgs/:x/apps/install-source",
+      "POST /admin/v1/orgs/:x/apps/:x/upgrade-source"]) {
+      assert.ok(declared.has(route), route);
+    }
+    assert.equal(declared.size, 817);
     const missing = Object.entries(ACTION_ENTRIES).filter(([, e]) => {
       const path = (e.path.startsWith("/admin/") ? e.path : `/admin/v1/orgs/{orgId}${e.path}`).replace(/\{\w+\}/g, ":x");
       // A route parameter matches any one segment: the Admin GraphQL route is /admin/api/:version/graphql.json, its entries name 2026-10.
@@ -390,10 +466,10 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     assert.deepEqual(missing, []);
   });
 
-  test("197 outbox topics, all emitted, each naming only registered actions; none of m1/v1's is lost", () => {
+  test("219 outbox topics, all emitted, each naming only registered actions; none of m1/v1's is lost", () => {
     const topics = names(EVENT_CATALOGUE);
-    assert.equal(topics.length, 197);
-    assert.deepEqual(topics, [...M1V1_TOPICS, ...MQ6_TOPICS, ...Object.values(ADMIN_TOPICS).flat(), ...Object.values(BUSINESS_DOMAINS).flatMap((l) => l.topics), ...Object.values(MERGE_FIX_TOPICS).flat(), ...TAXCALC_TOPICS, ...BASE0B_TOPICS, ...BASE0F_TOPICS, ...CORESUB1_TOPICS, ...S2B_TOPICS, "shipping_labels/return_purchased", "subscription_contracts/expire", "subscription_billing_cycles/skip", "subscription_billing_cycles/unskip", "marketing/sms_opt_in", "shop/domain_remove", ...C24C_TOPICS, ...D2_TOPICS].sort());
+    assert.equal(topics.length, 219);
+    assert.deepEqual(topics, [...M1V1_TOPICS, ...MQ6_TOPICS, ...NOTIFICATION_TRIGGER_TOPICS, ...Object.values(ADMIN_TOPICS).flat(), ...Object.values(BUSINESS_DOMAINS).flatMap((l) => l.topics), ...Object.values(MERGE_FIX_TOPICS).flat(), ...TAXCALC_TOPICS, ...BASE0B_TOPICS, ...BASE0F_TOPICS, ...CORESUB1_TOPICS, ...S2B_TOPICS, "shipping_labels/return_purchased", "shipping_labels/carrier_adjustment", "subscription_contracts/expire", "subscription_billing_cycles/skip", "subscription_billing_cycles/unskip", "marketing/sms_opt_in", "shop/domain_remove", ...C24C_TOPICS, ...D2_TOPICS, "product_publications/update", "collection_publications/update", "back_in_stock/notify", "variants/in_stock", ...REDEEM_CODE_TOPICS, "bulk_operations/finish", ...INVENTORY_SHIPMENT_TOPICS].sort());
     for (const [topic, def] of Object.entries(EVENT_CATALOGUE)) {
       assert.equal(def.status, "emitted", topic);
       assert.deepEqual(def.emittedBy.filter((a) => !(a in ACTIONS)), [], topic);

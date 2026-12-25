@@ -158,7 +158,7 @@ test("vendor probes use fixed sandbox routes and read-only bodies", async () => 
     else assert.equal([...req.headers].length, 0);
     return req;
   }
-  const signifyd = request(/^https:\/\/api\.signifyd\.com\/v3\/decisions\/[0-9a-f-]{36}$/, "GET", "authorization");
+  const signifyd = request(/^https:\/\/api\.signifyd\.com\/v3\/orders\/[0-9a-f-]{36}\/decision$/, "GET", "authorization");
   assert.equal(signifyd.headers.get("authorization"), "Basic " + Buffer.from("fixture:").toString("base64"));
   request(/^https:\/\/apitest\.nofraud\.com\/api\/v1\/status_by_url\/fixture\/[0-9a-f-]{36}$/, "GET");
   request("sandbox-rest.avatax.com/api/v2/utilities/ping", "GET", "authorization");

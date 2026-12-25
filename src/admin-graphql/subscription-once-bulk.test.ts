@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import pg from "pg";
+import { usedCount } from "../checkout/test-support.ts";
 import { discountCodes, discountRedeemCodes, sellingPlans, subscriptionContracts } from "../db/schema.ts";
 import { setLogSink } from "../ops/log.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
@@ -41,7 +42,7 @@ describe("a once-per-customer discount and its bulk codes, on a subscription con
     return json.data.cartCreate.cart.discountCodes as { code: string; applicable: boolean }[];
   };
   const uses = async () => ({
-    ONCE: (await w.t.db.select({ n: discountCodes.usedCount }).from(discountCodes).where(and(eq(discountCodes.orgId, w.shop.orgId), eq(discountCodes.code, "ONCE"))))[0].n,
+    ONCE: await usedCount(w.t.db, w.shop.orgId, "ONCE"),
     ...Object.fromEntries((await w.t.db.select({ code: discountRedeemCodes.code, n: discountRedeemCodes.usedCount }).from(discountRedeemCodes).where(eq(discountRedeemCodes.orgId, w.shop.orgId))).map((r) => [r.code, r.n])),
   });
   /** How many statements loadPricingInputs sends for a cart of `email`. */

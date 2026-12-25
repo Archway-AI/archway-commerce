@@ -16,7 +16,21 @@ export type OrderLineRow = typeof orderLines.$inferSelect;
 /** A fulfilment that still counts: shipped or on its way. A cancelled or failed one gave its units back. */
 export const ACTIVE_FULFILLMENT = ["pending", "open", "success"] as const;
 
-export type LineState = { line: OrderLineRow; ordered: number; fulfilled: number; cancelledByRefund: number; confirmedCancelled: number; returnable: number; remaining: number };
+export type LineState = {
+  line: OrderLineRow;
+  ordered: number;
+  fulfilled: number;
+  cancelledByRefund: number;
+  confirmedCancelled: number;
+  returnedByRefund: number;
+  noRestockRefunded: number;
+  refunded: number;
+  currentQuantity: number;
+  returnable: number;
+  remaining: number;
+  nonFulfillableQuantity: number;
+  refundableQuantity: number;
+};
 
 /** The quantity an order line stands for now: what an edit left it at, else what was placed. */
 export const orderedQuantity = (l: Pick<OrderLineRow, "quantity" | "editedQuantity">) => l.editedQuantity ?? l.quantity;
@@ -58,10 +72,13 @@ export async function lineStates(db: Queryable, orgId: string, orderId: string):
     cancelled: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'CANCEL'), 0)::int`,
     confirmedCancelled: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'CANCEL' and ${refunds.status} <> 'pending'), 0)::int`,
     returned: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'RETURN'), 0)::int`,
+    noRestock: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'NO_RESTOCK' and ${refunds.status} <> 'failed'), 0)::int`,
+    refunded: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refunds.status} <> 'failed'), 0)::int`,
   }).from(refundLines)
     .innerJoin(refunds, and(eq(refunds.orgId, refundLines.orgId), eq(refunds.id, refundLines.refundId)))
     .where(and(eq(refundLines.orgId, orgId), eq(refundLines.orderId, orderId),
-      inArray(refundLines.restockType, ["CANCEL", "RETURN"]), sql`(${refunds.status} <> 'failed' or ${applied})`))
+      inArray(refundLines.restockType, ["CANCEL", "RETURN", "NO_RESTOCK"]),
+      sql`(${refunds.status} <> 'failed' or (${refundLines.restockType} <> 'NO_RESTOCK' and ${applied}))`))
     .groupBy(refundLines.orderLineId);
   const received = await db.select({ orderLineId: returnLines.orderLineId, restocked: sql<number>`sum(${returnLines.restockedQuantity})::int` })
     .from(returnLines).where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId))).groupBy(returnLines.orderLineId);
@@ -74,8 +91,19 @@ export async function lineStates(db: Queryable, orgId: string, orderId: string):
     const claim = claimsByLine.get(line.id);
     const cancelledByRefund = claim?.cancelled ?? 0;
     const confirmedCancelled = claim?.confirmedCancelled ?? 0;
-    const returnable = Math.max(0, fulfilled - (claim?.returned ?? 0) - (receivedByLine.get(line.id) ?? 0));
-    return { line, ordered, fulfilled, cancelledByRefund, confirmedCancelled, returnable, remaining: Math.max(0, ordered - fulfilled - cancelledByRefund) };
+    const returnedByRefund = claim?.returned ?? 0;
+    const noRestockRefunded = claim?.noRestock ?? 0;
+    const refunded = claim?.refunded ?? 0;
+    const currentQuantity = Math.max(0, ordered - refunded);
+    const returnable = Math.max(0, fulfilled - returnedByRefund - (receivedByLine.get(line.id) ?? 0));
+    const remaining = Math.max(0, ordered - fulfilled - cancelledByRefund);
+    const nonFulfillableQuantity = Math.min(Math.max(0, ordered - fulfilled), cancelledByRefund);
+    const refundableQuantity = Math.max(0, ordered - refunded);
+    return {
+      line, ordered, fulfilled, cancelledByRefund, confirmedCancelled,
+      returnedByRefund, noRestockRefunded, refunded, currentQuantity,
+      returnable, remaining, nonFulfillableQuantity, refundableQuantity,
+    };
   });
 }
 

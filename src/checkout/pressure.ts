@@ -14,7 +14,7 @@ import { checkouts, discountCodes, inventoryAdjustments, inventoryLevels, orders
 import { checkInvariants, formatViolations } from "./invariants.ts";
 import { signPayload } from "./stripe.ts";
 import type { StripeEvent } from "./stripe.ts";
-import { FakeStripe, WEBHOOK_SECRET, chargeObject, fakeDeps, refundHistory, seedShop, sessionObject, stripeEvent, testDatabase } from "./test-support.ts";
+import { FakeStripe, WEBHOOK_SECRET, chargeObject, fakeDeps, refundHistory, seedShop, sessionObject, stripeEvent, testDatabase, usedCount } from "./test-support.ts";
 import type { Shop } from "./test-support.ts";
 
 export type Check = { name: string; ok: boolean; detail: string };
@@ -155,7 +155,7 @@ const levelA = async (w: World) => (await w.db.select().from(inventoryLevels).wh
 const orderOf = async (w: World, sessionId: string) => (await w.db.select().from(orders).where(and(eq(orders.orgId, w.shop.orgId), eq(orders.stripeCheckoutSessionId, sessionId))));
 const salesOf = (w: World, orderId: string) => w.db.select().from(paymentTransactions)
   .where(and(eq(paymentTransactions.orgId, w.shop.orgId), eq(paymentTransactions.orderId, orderId)));
-const codeUses = async (w: World, code: string) => (await w.db.select().from(discountCodes).where(and(eq(discountCodes.orgId, w.shop.orgId), eq(discountCodes.code, code))))[0].usedCount;
+const codeUses = (w: World, code: string) => usedCount(w.db, w.shop.orgId, code);
 
 /** Polls the stock levels while a scenario runs, on a connection of its own. Reports the worst values it ever saw. */
 function watchStock(w: World) {

@@ -53,7 +53,6 @@ export default async function DisputePage({ params }: { params: Promise<{ disput
     <Page
       title={`${disputeTypeLabel(d.type)}${d.order ? ` for ${d.order.name}` : ""}`}
       breadcrumb={BACK}
-      titleInContent
       badges={<StatusBadge label={st.label} tone={st.tone} />}
       subtitle={`${disputeReference(d)} · Opened ${formatDateTime(d.initiatedAt, timeZone)}`}
       primary={dashboardLink ?? undefined}

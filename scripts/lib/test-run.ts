@@ -1,7 +1,14 @@
 export const DEFAULT_PATTERNS = ["src/**/*.test.ts", "scripts/**/*.test.ts", "conformance/**/*.test.ts"];
 
-type Shard = { index: number; total: number };
-type WeightedFile = { path: string; weight: number };
+export type Shard = { index: number; total: number };
+export type WeightedFile = { path: string; weight: number };
+export type ParsedRunnerFlags = {
+  concurrency: number;
+  childFlags: string[];
+  useSingleProcess: boolean;
+  timingReporter: boolean;
+  timingDestination: string;
+};
 
 const FLAGS_WITH_VALUES = new Set([
   "--test-concurrency", "--test-coverage-branches", "--test-coverage-exclude", "--test-coverage-functions",
@@ -10,6 +17,109 @@ const FLAGS_WITH_VALUES = new Set([
   "--test-reporter-destination", "--test-rerun-failures", "--test-shard", "--test-skip-pattern", "--test-timeout",
   "--import", "--require", "-r",
 ]);
+
+const SINGLE_PROCESS_FLAGS = new Set([
+  "--test-shard", "--test-coverage", "--experimental-test-coverage", "--test-coverage-branches",
+  "--test-coverage-exclude", "--test-coverage-functions", "--test-coverage-include", "--test-coverage-lines",
+  "--test-global-setup", "--test-isolation", "--experimental-test-isolation", "--test-rerun-failures",
+  "--watch", "--watch-path", "--watch-preserve-output",
+]);
+
+function comparePath(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareHeaviestFirst(a: WeightedFile, b: WeightedFile): number {
+  return b.weight - a.weight || comparePath(a.path, b.path);
+}
+
+export function orderByWeight(files: readonly WeightedFile[]): string[] {
+  return files.toSorted(compareHeaviestFirst).map(file => file.path);
+}
+
+function isTimingReporter(value: string): boolean {
+  const normalized = value.replaceAll("\\", "/");
+  return normalized === "test-timing-reporter.mjs" || normalized.endsWith("/test-timing-reporter.mjs");
+}
+
+function flagName(arg: string): string {
+  const eq = arg.indexOf("=");
+  return eq >= 0 ? arg.slice(0, eq) : arg;
+}
+
+export function parseRunnerFlags(flags: readonly string[], defaultConcurrency: number): ParsedRunnerFlags {
+  type Entry = { name: string; raw: string[]; value?: string };
+  const entries: Entry[] = [];
+  for (let i = 0; i < flags.length; i++) {
+    const arg = flags[i]!;
+    const eq = arg.indexOf("=");
+    if (eq >= 0) {
+      entries.push({ name: arg.slice(0, eq), raw: [arg], value: arg.slice(eq + 1) });
+    } else if (FLAGS_WITH_VALUES.has(arg) && i + 1 < flags.length) {
+      const value = flags[++i]!;
+      entries.push({ name: arg, raw: [arg, value], value });
+    } else {
+      entries.push({ name: arg, raw: [arg] });
+    }
+  }
+
+  let parsedConcurrency = defaultConcurrency;
+  let useSingleProcess = false;
+  const reporterIndexes: number[] = [];
+  const destIndexes: number[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (SINGLE_PROCESS_FLAGS.has(entry.name)) useSingleProcess = true;
+    if (entry.name === "--test-concurrency") {
+      const n = Number(entry.value);
+      if (!Number.isInteger(n) || n < 1) {
+        throw new Error(`--test-concurrency must be a whole number of at least 1, got "${entry.value ?? ""}"`);
+      }
+      parsedConcurrency = n;
+    } else if (entry.name === "--test-reporter") {
+      reporterIndexes.push(i);
+    } else if (entry.name === "--test-reporter-destination") {
+      destIndexes.push(i);
+    }
+  }
+
+  const dropped = new Set<number>();
+  let timingReporter = false;
+  let timingDestination = "stdout";
+
+  for (let k = 0; k < reporterIndexes.length; k++) {
+    const rIdx = reporterIndexes[k]!;
+    const dIdx = destIndexes[k];
+    const rVal = entries[rIdx]!.value ?? "";
+    const dVal = dIdx !== undefined ? (entries[dIdx]!.value ?? "stdout") : "stdout";
+    if (isTimingReporter(rVal)) {
+      timingReporter = true;
+      timingDestination = dVal;
+      dropped.add(rIdx);
+      if (dIdx !== undefined) dropped.add(dIdx);
+    } else if (dIdx !== undefined && dVal !== "stdout" && dVal !== "stderr") {
+      useSingleProcess = true;
+    }
+  }
+  for (let k = reporterIndexes.length; k < destIndexes.length; k++) {
+    const dVal = entries[destIndexes[k]!]!.value ?? "";
+    if (dVal !== "stdout" && dVal !== "stderr") useSingleProcess = true;
+  }
+
+  const childFlags: string[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (dropped.has(i) || entry.name === "--test-concurrency") continue;
+    childFlags.push(...entry.raw);
+  }
+
+  return { concurrency: parsedConcurrency, childFlags, useSingleProcess, timingReporter, timingDestination };
+}
+
+export function shouldUsePool(fileCount: number, parsed: ParsedRunnerFlags): boolean {
+  return !parsed.useSingleProcess && fileCount > 1 && parsed.concurrency > 1;
+}
 
 export function concurrency(env: Record<string, string | undefined>): number {
   const asked = env.TEST_CONCURRENCY;
@@ -58,13 +168,12 @@ export function timingWeights(paths: string[], reports: Record<string, unknown>[
   return weights;
 }
 
-// Node sorts the selected paths before starting eight test processes in CI. A
-// long file near the end can keep a shard running after every other slot empties.
+// Each CI shard runs eight files at once in heaviest-first (LPT) order.
 const CI_SLOTS = 8;
 
 function slotFinishes(group: WeightedFile[]): number[] {
   const finishes = Array<number>(CI_SLOTS).fill(0);
-  for (const next of group.toSorted((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) {
+  for (const next of group.toSorted(compareHeaviestFirst)) {
     const slot = finishes.indexOf(Math.min(...finishes));
     finishes[slot] += next.weight;
   }
@@ -82,12 +191,12 @@ function earlier(next: number[], previous: number[]): boolean {
 
 function rebalance(groups: WeightedFile[][], files: readonly WeightedFile[]) {
   const finishes = groups.map(slotFinishes);
-  const lateFirst = files.toSorted((a, b) => a.path < b.path ? 1 : a.path > b.path ? -1 : 0);
-  // Revisit placements made before the small files shifted later starts.
+  const ordered = files.toSorted(compareHeaviestFirst);
+  // Revisit placements made before smaller files filled remaining slots.
   // Bound planning time even if tiny improvements remain.
   for (let pass = 0; pass < 8; pass++) {
     let moved = false;
-    for (const file of lateFirst) {
+    for (const file of ordered) {
       const from = groups.findIndex(group => group.includes(file));
       if (groups[from].length === 1) continue;
       const remaining = groups[from].toSpliced(groups[from].indexOf(file), 1);
@@ -114,7 +223,7 @@ export function planShards(files: readonly WeightedFile[], total: number): strin
   const loads = groups.map(() => 0);
   const waveSize = total * CI_SLOTS;
   const multiWave = files.length > waveSize;
-  for (const [index, file] of files.toSorted((a, b) => b.weight - a.weight).entries()) {
+  for (const [index, file] of files.toSorted(compareHeaviestFirst).entries()) {
     // Spread the heaviest wave by average load as well as finish time.
     // Later files can fill idle slots without extending the longest run.
     const costs = multiWave ? groups.map((group, i) => {
@@ -127,7 +236,7 @@ export function planShards(files: readonly WeightedFile[], total: number): strin
     loads[lightest] += file.weight;
   }
   if (groups.length > 1 && multiWave) rebalance(groups, files);
-  return groups.map(group => group.map(file => file.path));
+  return groups.map(group => orderByWeight(group));
 }
 
 export function shardFiles(files: readonly WeightedFile[], { index, total }: Shard): string[] {
@@ -165,7 +274,8 @@ export function splitArgs(args: string[]): { flags: string[]; patterns: string[]
       if (shard) throw new Error("Pass --shard once");
       shard = parseShard(arg === "--shard" ? args[++i] : arg.slice("--shard=".length));
     } else if (arg.startsWith("-")) {
-      nodeShard ||= arg === "--test-shard" || arg.startsWith("--test-shard=");
+      const name = flagName(arg);
+      nodeShard ||= name === "--test-shard";
       flags.push(arg);
       if (FLAGS_WITH_VALUES.has(arg) && i + 1 < args.length) flags.push(args[++i]);
     } else {

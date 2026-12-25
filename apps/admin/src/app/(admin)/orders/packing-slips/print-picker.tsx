@@ -8,8 +8,11 @@ import { formatDateShort } from "../../../../lib/format.ts";
 
 type Row = { number: number; email: string; created: string; lineCount: number; paymentStatus: string };
 
-export function PrintPicker({ orders }: { orders: Row[] }) {
-  const [picked, setPicked] = useState<Set<number>>(new Set());
+export function PrintPicker({ orders, initialSelected = [] }: { orders: Row[]; initialSelected?: readonly number[] | undefined }) {
+  const [picked, setPicked] = useState<Set<number>>(() => {
+    const valid = new Set(orders.map((o) => o.number));
+    return new Set(initialSelected.filter((n) => valid.has(n)));
+  });
   if (orders.length === 0) {
     return (
       <Card>

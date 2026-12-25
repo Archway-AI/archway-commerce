@@ -57,7 +57,7 @@ export async function settleDraftPayment(tx: Tx, ctx: EventCtx, type: string, se
   if (!paid) return true;
   const payment = sessionSettlement(session);
   const amount = BigInt(session.amount_total ?? 0);
-  await settlePayment(tx, ctx, order.id, payment, amount, "succeeded", session.currency ?? null, type === "checkout.session.async_payment_succeeded");
-  await assessOrder(tx, orgId, order.id, ctx.now);
+  const riskAssessed = await settlePayment(tx, ctx, order.id, payment, amount, "succeeded", session.currency ?? null, type === "checkout.session.async_payment_succeeded");
+  if (!riskAssessed) await assessOrder(tx, orgId, order.id, ctx.now);
   return true;
 }

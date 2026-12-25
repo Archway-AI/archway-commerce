@@ -1,14 +1,9 @@
-import type { LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { Page } from "../page.tsx";
 
-/**
- * The inventory screens' header props, rendered by the admin's one page shell (components/page.tsx): list pages show icon and name, detail pages
- * (`back` given) show the back arrow, the parent's name and "/ item". There is no second header.
- */
+/** The inventory screens' header props, rendered by the admin's one page part (components/page.tsx). `back` makes it a detail page. */
 export function PageFrame({
   title,
-  icon,
   back,
   badges,
   context,
@@ -17,7 +12,6 @@ export function PageFrame({
   children,
 }: {
   title: string;
-  icon?: LucideIcon | undefined;
   back?: { href: string; label: string } | undefined;
   badges?: ReactNode;
   context?: ReactNode;
@@ -28,7 +22,6 @@ export function PageFrame({
   return (
     <Page
       title={title}
-      icon={icon}
       breadcrumb={back ? [{ label: back.label, href: back.href }] : undefined}
       badges={badges}
       context={context}

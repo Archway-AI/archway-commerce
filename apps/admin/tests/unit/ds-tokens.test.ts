@@ -127,22 +127,18 @@ describe("@archwayai/ui token coverage", () => {
     expect(caught.every((entry) => entry.token === "--color-surface-subtle")).toBe(true);
   });
 
-  it("restricts direct useSidebar imports from @archwayai/ui/shell to the hydration-safe wrapper in admin-shell.tsx", () => {
+  it("draws one menu and one h1: the shared frame's, in admin-shell.tsx", () => {
     const sourceFiles = walkFiles(SRC_DIR)
-      .filter((file) => file.endsWith(".ts") || file.endsWith(".tsx"))
-      .map((file) => ({ file: path.relative(SRC_DIR, file), text: readFileSync(file, "utf8") }));
+      .filter((file) => file.endsWith(".tsx"))
+      .map((file) => ({ file: path.relative(SRC_DIR, file).replace(/\\/g, "/"), text: readFileSync(file, "utf8") }));
 
-    expect(findDirectUseSidebarImports(sourceFiles)).toEqual([]);
+    expect(findSecondMenus(sourceFiles)).toEqual([]);
 
-    // Prove the guard catches an unguarded direct import outside admin-shell.tsx.
-    const caught = findDirectUseSidebarImports([
-      {
-        file: "app/(admin)/settings/example.tsx",
-        text: 'import { useSidebar } from "@archwayai/ui/shell";\nexport function Example() { return useSidebar().viewport; }\n',
-      },
-    ]);
-    expect(caught).toHaveLength(1);
-    expect(caught[0]?.detail).toMatch(/useAdminSidebar/);
+    // Prove the guard catches each kind.
+    expect(findSecondMenus([
+      { file: "components/example.tsx", text: 'import { Sidebar } from "@archwayai/ui/shell";' },
+      { file: "app/(admin)/example/page.tsx", text: "export default () => <h1>Example</h1>;" },
+    ])).toEqual(["components/example.tsx", "app/(admin)/example/page.tsx"]);
   });
 });
 
@@ -184,22 +180,15 @@ function findMissingThemeColorUtilities(
   return missing;
 }
 
-const DIRECT_USE_SIDEBAR = /import\s*\{[^}]*\buseSidebar\b[^}]*\}\s*from\s*["']@archwayai\/ui\/shell["']/;
+const OLD_MENU = /import\s*\{[^}]*\b(?:Sidebar\w*|useSidebar|ArchwayAppShell|AppShell|Header|OrgSwitcher|NavUser)\b[^}]*\}\s*from\s*["']@archwayai\/ui\/shell["']/;
 
-function findDirectUseSidebarImports(
-  files: readonly { file: string; text: string }[],
-): { file: string; detail: string }[] {
-  const violations: { file: string; detail: string }[] = [];
-  for (const { file, text } of files) {
-    const normalized = file.replace(/\\/g, "/");
-    if (normalized === "components/admin-shell.tsx") continue;
-    const code = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-    if (DIRECT_USE_SIDEBAR.test(code)) {
-      violations.push({
-        file: normalized,
-        detail: "Do not import useSidebar from @archwayai/ui/shell directly (causes React 19 SSR hydration mismatches); use useAdminSidebar() in apps/admin/src/components/admin-shell.tsx.",
-      });
-    }
-  }
-  return violations;
+/** Files that draw a menu of their own, or an h1 inside the shared menu. A page gives its title to the title bar with <Page> or <FramePage>. */
+function findSecondMenus(files: readonly { file: string; text: string }[]): string[] {
+  return files
+    .filter(({ file, text }) => {
+      const code = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+      const insideMenu = file.startsWith("app/(admin)/") || file.startsWith("components/");
+      return OLD_MENU.test(code) || (insideMenu && /<h1[\s>]/.test(code));
+    })
+    .map(({ file }) => file);
 }

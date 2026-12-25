@@ -35,9 +35,12 @@ import { postGiftEntry } from "../giftcards/tender.ts";
 import { issueGiftCard, lockCard, rekeyGiftCard } from "../giftcards/store.ts";
 import type { GiftCard } from "../giftcards/store.ts";
 import {
-  giftCards, govRequests, locations, orderLines, orders, paymentAccounts,
-  paymentTransactions, refundLines, refundPlans, refunds, returnLines, returns, variants,
+  customers, giftCards, govRequests, locations, orderLines, orders, paymentAccounts,
+  paymentTransactions, refundLines, refundPlans, refunds, returnLines, returns, storeCreditEntries, variants,
 } from "../db/schema.ts";
+import { gid, money } from "../format.ts";
+import { queueCustomerEvent } from "../customer/events.ts";
+import { availableStoreCreditLots } from "../customer/store-credit-tender.ts";
 import type { ReturnTaxCredit } from "../db/schema.ts";
 import type { RefundRestockEntry } from "../db/schema.ts";
 import type { ExecResult } from "../governance/run.ts";
@@ -197,6 +200,11 @@ async function evaluateRefund(
     eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id),
     eq(paymentTransactions.provider, "gift_card"), eq(paymentTransactions.kind, "sale"),
   )).orderBy(asc(paymentTransactions.giftCardId), asc(paymentTransactions.createdAt), asc(paymentTransactions.id));
+  const storeCreditSales = await db.select().from(paymentTransactions).where(and(
+    eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id),
+    eq(paymentTransactions.provider, "store_credit"), eq(paymentTransactions.kind, "sale"),
+    eq(paymentTransactions.status, "succeeded"),
+  )).orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id));
   const states = await lineStates(db, orgId, order.id);
   const paid = await paidUnits(db, order);
   const [refundAgg] = await db.select({
@@ -222,7 +230,7 @@ async function evaluateRefund(
   const shippingStillOwed = order.source !== null && order.shippingTaxMinor !== null && refundedShipping > 0n
     ? await shippingNotRefunded(db, orgId, order, refundedShipping, refundedTax, sumMinor(0n, ...beyondLine.values())) : null;
   if (opts.requireRefundable) {
-    if (!(order.providerPaymentId ?? order.stripePaymentIntentId) && !sales.length && !(await editPayments(db, order)).length) throw new RefundError(409, `order #${order.number} has no Stripe payment to refund`);
+    if (!(order.providerPaymentId ?? order.stripePaymentIntentId) && !sales.length && !storeCreditSales.length && !(await editPayments(db, order)).length) throw new RefundError(409, `order #${order.number} has no Stripe payment to refund`);
     if (order.financialStatus !== "paid" && order.financialStatus !== "partially_refunded") {
       throw new RefundError(409, `order #${order.number} is ${order.financialStatus}, not paid: there is nothing to refund`);
     }
@@ -470,7 +478,30 @@ function orderShippingTax(order: OrderRow, lineTaxKnown: boolean, sumOrderLinesT
     ? positiveMinor(subtractMinor(order.taxMinor, sumOrderLinesTaxMinor)) : null);
 }
 
-/** How `amount` goes back, tender by tender, in the order the refund pays back: usable gift cards, then Stripe, then a replacement gift card. */
+async function storeCreditRefundable(db: Queryable, orgId: string, order: OrderRow) {
+  const sales = await db.select({ id: paymentTransactions.id, amountMinor: paymentTransactions.amountMinor }).from(paymentTransactions)
+    .where(and(
+      eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id),
+      eq(paymentTransactions.provider, "store_credit"), eq(paymentTransactions.kind, "sale"), eq(paymentTransactions.status, "succeeded"),
+    )).orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id));
+  if (!sales.length) return null;
+  const refunded = await db.select({ amountMinor: paymentTransactions.amountMinor }).from(paymentTransactions)
+    .where(and(
+      eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id),
+      eq(paymentTransactions.provider, "store_credit"), eq(paymentTransactions.kind, "refund"), eq(paymentTransactions.status, "succeeded"),
+    ));
+  const sold = sumMinor(...sales.map((s) => s.amountMinor));
+  const back = sumMinor(...refunded.map((r) => r.amountMinor));
+  const availableMinor = sold > back ? subtractMinor(sold, back) : 0n;
+  if (availableMinor <= 0n) return null;
+  const [customer] = order.customerId
+    ? await db.select({ id: customers.id, redactedAt: customers.redactedAt }).from(customers)
+      .where(and(eq(customers.orgId, orgId), eq(customers.id, order.customerId))).limit(1)
+    : [];
+  return { transactionId: sales[0].id, availableMinor, usable: Boolean(customer && !customer.redactedAt) };
+}
+
+/** How `amount` goes back, tender by tender, in the order the refund pays back: usable gift cards, store credit, Stripe, then a replacement gift card. */
 async function tenderPlan(db: Queryable, orgId: string, order: OrderRow, sales: (typeof paymentTransactions.$inferSelect)[], amount: bigint): Promise<SuggestedTransaction[]> {
   if (amount <= 0n) return [];
   const giftCardIds = [...new Set(sales.map((s) => s.giftCardId).filter((id): id is string => id !== null))];
@@ -502,9 +533,11 @@ async function tenderPlan(db: Queryable, orgId: string, order: OrderRow, sales: 
     tenderGiftSales.push({ transactionId: sale.id, giftCardId: sale.giftCardId, availableMinor: available, usable });
   }
   const stripeAvailable = totalRoom(await refundLegs(db, order));
+  const storeCredit = await storeCreditRefundable(db, orgId, order);
   return computeSuggestedTransactions(
     amount, tenderGiftSales,
     (order.providerPaymentId ?? order.stripePaymentIntentId) ? { transactionId: stripeSale?.id ?? null, availableMinor: stripeAvailable } : null,
+    storeCredit,
   );
 }
 
@@ -792,6 +825,7 @@ export async function lockForBaseRefund(tx: Tx, orgId: string, params: Record<st
 
 /** Where a refund went, for the result: each gift card credited, a replacement card made for a card that could not take its share, and Stripe. */
 export type Allocation = { tender: "gift_card" | "replacement_gift_card"; giftCardId: string; lastCharacters: string; amountMinor: string }
+  | { tender: "store_credit"; amountMinor: string }
   /** `paymentIntent`: the payment this share returns to, when it is not the order's own. `refundId`: the leg's id, when it is not the request's. */
   | { tender: "stripe" | "paypal"; amountMinor: string; paymentIntent?: string; refundId?: string };
 type Plan = { result: Record<string, unknown>; stripeMinor: bigint };
@@ -941,19 +975,30 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
     const sourceFor = (amount: bigint, matches: (c: ReturnTaxCredit) => boolean) => returned
       ? { returnId: input.returnId, returnTaxCredits: takeReturnCredits(returned, amount, matches) } : {};
     const { gifts: giftSteps, unusable, remaining: afterGifts } = await splitGiftShare(tx, order, amountMinorBig, sales, id => lockCard(tx, orgId, id));
-    const redirects = unusable.length > 0 && afterGifts > 0n;
+    const storeCreditRoom = afterGifts > 0n ? await storeCreditRefundable(tx, orgId, order) : null;
+    const storeCreditAmount = storeCreditRoom?.usable && storeCreditRoom.availableMinor > 0n
+      ? (afterGifts < storeCreditRoom.availableMinor ? afterGifts : storeCreditRoom.availableMinor)
+      : 0n;
+    const afterStoreCredit = subtractMinor(afterGifts, storeCreditAmount);
+    const redirects = unusable.length > 0 && afterStoreCredit > 0n;
     const { toStripe: remaining, rest: replacementAmount } = redirects
-      ? await placeUnusableShare(tx, order, unusable, afterGifts)
-      : { toStripe: afterGifts, rest: 0n };
+      ? await placeUnusableShare(tx, order, unusable, afterStoreCredit)
+      : { toStripe: afterStoreCredit, rest: 0n };
     if (replacementAmount > 0n && (!mayReadPersonalData || onGraphql)) throw replacementRefusal(mayReadPersonalData, onGraphql, orgId, input);
     const stripeLegs = remaining > 0n ? await allocateOrderRefund(tx, order, remaining, returned) : { legs: [], rest: 0n };
-    if (remaining > 0n && !stripeLegs.legs.length) throw new RefundError(409, "No Stripe charge is available for the remaining refund.");
+    if (remaining > 0n && !stripeLegs.legs.length) {
+      if (storeCreditRoom && !storeCreditRoom.usable) {
+        throw new RefundError(409, "Store credit cannot be refunded to an erased customer account.");
+      }
+      throw new RefundError(409, "No Stripe charge is available for the remaining refund.");
+    }
     if (stripeLegs.rest > 0n) {
       throw new RefundError(409, `${stripeLegs.rest} (minor units) of this refund cannot go back through Stripe: it was paid another way (cash or a bank transfer), or Stripe already holds less on this order. Refund that part by hand`);
     }
 
     const rowAmounts: bigint[] = [
       ...giftSteps.map((g) => g.amount),
+      ...(storeCreditAmount > 0n ? [storeCreditAmount] : []),
       ...(replacementAmount > 0n ? [replacementAmount] : []),
       ...stripeLegs.legs.map((l) => l.amountMinor),
     ];
@@ -992,6 +1037,41 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
       );
       if (firstGiftRefundId === null) firstGiftRefundId = done.refundId;
       allocation.push({ tender: "gift_card", giftCardId: step.card.id, lastCharacters: step.card.lastCharacters, amountMinor: String(step.amount) });
+    }
+
+    if (storeCreditAmount > 0n) {
+      const split = rowSplits[splitIdx++];
+      const now = new Date();
+      const [cust] = order.customerId
+        ? await tx.select({ id: customers.id, legacyId: customers.legacyId, redactedAt: customers.redactedAt }).from(customers)
+          .where(and(eq(customers.orgId, orgId), eq(customers.id, order.customerId))).for("update")
+        : [];
+      if (!cust || cust.redactedAt) throw new RefundError(409, "Store credit cannot be refunded to an erased customer account.");
+      const entryId = randomUUIDv7();
+      const txId = randomUUIDv7();
+      await tx.insert(storeCreditEntries).values({
+        orgId, id: entryId, customerId: cust.id, currency: order.currency, kind: "credit",
+        amountMinor: storeCreditAmount, expiresAt: null, creditId: null, requestId: `refund:${requestId}`, createdAt: now,
+      });
+      await tx.insert(paymentTransactions).values({
+        orgId, orderId: order.id, id: txId, kind: "refund", status: "succeeded", provider: "store_credit",
+        amountMinor: storeCreditAmount, currency: order.currency, stripeObjectId: entryId, providerEventId: requestId, createdAt: now,
+      });
+      await tx.insert(refunds).values({
+        ...taxColumns(order),
+        orgId, orderId: order.id, id: entryId, giftTransactionId: txId,
+        amountMinor: storeCreditAmount, ...split, reason: effectiveNote, status: "succeeded", createdAt: now,
+        ...sourceFor(storeCreditAmount, c => c.sourceEditId === null),
+      });
+      const afterBal = await availableStoreCreditLots(tx, orgId, cust.id, order.currency, now);
+      await queueCustomerEvent(tx, orgId, "store_credit/credit", {
+        customer_id: Number(cust.legacyId), admin_graphql_api_id: gid("Customer", cust.legacyId),
+        entry_id: entryId, currency: order.currency, amount: money(storeCreditAmount, order.currency).amount,
+        balance: money(afterBal.balanceMinor, order.currency).amount, expires_at: null, order_id: order.id,
+      });
+      refunded = sumMinor(refunded, storeCreditAmount);
+      if (firstGiftRefundId === null) firstGiftRefundId = entryId;
+      allocation.push({ tender: "store_credit", amountMinor: String(storeCreditAmount) });
     }
 
     let replacement: { card: GiftCard } | undefined;
@@ -1255,7 +1335,10 @@ async function finishPlan(db: Db, orgId: string, requestId: string, answer: Reco
 
 /** Queues refunds/create for what the request has made, once Stripe has accepted (or refused) every leg it was asked for. */
 const queueCreated = (db: Db, order: OrderRow, requestId: string, input: RefundInput) =>
-  withTx(db, (tx) => queueRequestRefundCreated(tx, order, requestId, input.notify));
+  withTx(db, async (tx) => {
+    const [freshOrder] = await tx.select().from(orders).where(and(eq(orders.orgId, order.orgId), eq(orders.id, order.id)));
+    await queueRequestRefundCreated(tx, freshOrder ?? order, requestId, input.notify);
+  });
 
 /** `mayReadPersonalData`: the requester's right, which decides whether a refund that would make a replacement gift card may run; `onGraphql`: the request came by Admin GraphQL, which cannot show the card's code, so none may (see `refuseReplacementCard`). */
 export async function refundOrder(db: Db, stripe: StripePort | undefined, orgId: string, requestId: string, input: RefundRequestInput, mayReadPersonalData: boolean, onGraphql = false, tax: TaxClient | undefined = stripe, registry?: CheckoutDeps["registry"]): Promise<ExecResult> {

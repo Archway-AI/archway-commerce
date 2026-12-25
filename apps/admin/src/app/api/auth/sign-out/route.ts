@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { consoleTokenCookie } from "../../../../lib/console-login.ts";
 import { endSession } from "../../../../lib/engine.ts";
 import { isSameOriginRequest } from "../../../../lib/same-origin.ts";
 import { SESSION_COOKIE_NAME, sessionCookieOptions, unsealSession } from "../../../../lib/session.ts";
@@ -10,7 +11,8 @@ export async function POST(request: NextRequest) {
   }
   const session = unsealSession(request.cookies.get(SESSION_COOKIE_NAME)?.value);
   const recorded = session ? await endSession(session) : true;
-  const response = new NextResponse(null, { status: 303, headers: { location: recorded ? "/sign-in" : "/sign-in?signout=incomplete" } });
+  const response = new NextResponse(null, { status: 303, headers: { location: recorded ? "/sign-in?signed_out=1" : "/sign-in?signout=incomplete" } });
   response.cookies.set({ ...sessionCookieOptions(0), value: "" });
+  response.cookies.set({ ...consoleTokenCookie, value: "", maxAge: 0 });
   return response;
 }

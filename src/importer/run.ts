@@ -5,6 +5,7 @@ import { codeHash, normalizeCode, validCode } from "../giftcards/store.ts";
 import type { Api } from "./api.ts";
 import { inventoryDraftMatches } from "./inventory-source.ts";
 import type { CustomerDraft, Drafts, DiscountDraft, ExtraDraft, ImportError, MetafieldDraft, ProductDraft, VariantDraft } from "./model.ts";
+import { addUniqueWarning, normalizeImportedPhone } from "./phone.ts";
 import { LEGACY_METAFIELD_TYPES } from "./records-metafield-types.ts";
 
 export type Action = "create" | "update" | "unchanged" | "skip" | "error" | "pending_approval";
@@ -44,7 +45,7 @@ const sameSet = (a: string[], b: string[]) => a.length === b.length && [...a].so
 // ---- products ----------------------------------------------------------------------------------
 
 const productBody = (d: ProductDraft, categoryId?: string | null) => ({
-  shopifyId: d.sourceId ?? undefined, categoryId, isGiftCard: d.isGiftCard,
+  shopifyId: d.sourceId ?? undefined, categoryId, isGiftCard: d.isGiftCard, taxCode: d.taxCode,
   title: d.title, handle: d.handle, descriptionHtml: d.descriptionHtml, vendor: d.vendor, productType: d.productType, tags: d.tags, status: d.status,
   seo: { title: d.seoTitle, description: d.seoDescription },
 });
@@ -54,6 +55,12 @@ const variantBody = (v: VariantDraft) => ({
 });
 const optionsKey = (o: { name: string; value: string }[]) => o.map((x) => `${x.name}=${x.value}`).join("|");
 const metaKey = (m: MetafieldDraft) => `${m.namespace}.${m.key}`;
+const normalizeMetafields = (fields: MetafieldDraft[]) =>
+  fields
+    .filter((m) => !m.type.endsWith("_reference"))
+    .map((m) => ({ ...m, type: LEGACY_METAFIELD_TYPES.get(m.type, m.value) ?? m.type }));
+const diffMetafields = (wanted: MetafieldDraft[], have: MetafieldDraft[]) =>
+  wanted.filter((m) => !have.some((h) => metaKey(h) === metaKey(m) && h.type === m.type && h.value === m.value));
 
 function matchVariant(existing: any[], v: VariantDraft, taken: Set<string>) {
   const free = existing.filter((e) => !taken.has(e.id));
@@ -85,7 +92,7 @@ async function doProduct(o: RunOptions, d: ProductDraft, categoryId?: string | n
     if (!o.dryRun) { const r = await w("POST", "/products", productBody(d, categoryId)); if (pending) return { ...item, action: "pending_approval" }; id = r.id; version = r.version; }
   } else {
     const differs = found.handle !== d.handle || (!!d.sourceId && found.shopifyId !== d.sourceId)
-      || (categoryId !== undefined && found.categoryId !== categoryId) || (d.isGiftCard !== undefined && found.isGiftCard !== d.isGiftCard) || found.title !== d.title || found.descriptionHtml !== d.descriptionHtml || found.vendor !== d.vendor || found.productType !== d.productType
+      || (categoryId !== undefined && found.categoryId !== categoryId) || (d.isGiftCard !== undefined && found.isGiftCard !== d.isGiftCard) || (d.taxCode !== undefined && (found.taxCode ?? null) !== d.taxCode) || found.title !== d.title || found.descriptionHtml !== d.descriptionHtml || found.vendor !== d.vendor || found.productType !== d.productType
       || !sameSet(found.tags, d.tags) || found.status !== d.status || nul(found.seo?.title) !== d.seoTitle || nul(found.seo?.description) !== d.seoDescription;
     if (differs) { changes.push("update product"); if (!o.dryRun) { const r = await w("PATCH", `/products/${id}`, { ...productBody(d, categoryId), expectedVersion: version }); if (pending) return { ...item, action: "pending_approval" }; version = r.version; } }
   }
@@ -135,10 +142,7 @@ async function doProduct(o: RunOptions, d: ProductDraft, categoryId?: string | n
   }
 
   const haveMeta: MetafieldDraft[] = found?.metafields ?? [];
-  const metaTodo = d.metafields
-    .filter((m) => !m.type.endsWith("_reference"))
-    .map((m) => ({ ...m, type: LEGACY_METAFIELD_TYPES.get(m.type, m.value) ?? m.type }))
-    .filter((m) => !haveMeta.some((h) => metaKey(h) === metaKey(m) && h.type === m.type && h.value === m.value));
+  const metaTodo = diffMetafields(normalizeMetafields(d.metafields), haveMeta);
   if (metaTodo.length) {
     changes.push(`set ${metaTodo.length} metafield(s)`);
     if (!o.dryRun) for (let i = 0; i < metaTodo.length; i += 25) {
@@ -160,16 +164,36 @@ const customerBody = (d: CustomerDraft, liveEvents?: boolean) => ({
   emailMarketingConsent: d.consent ? { marketingState: d.consent.marketingState, consentUpdatedAt: d.consent.consentUpdatedAt } : undefined,
 });
 
-async function doCustomer(o: RunOptions, d: CustomerDraft): Promise<Item> {
+async function doCustomer(o: RunOptions, rawDraft: CustomerDraft): Promise<Item> {
+  const warnings = [...rawDraft.warnings];
+  const addresses = rawDraft.addresses.map((a) => {
+    const normalized = normalizeImportedPhone(a.phone, a.countryCode);
+    if (normalized.dropped) addUniqueWarning(warnings, "omitted invalid address phone number");
+    return { ...a, phone: normalized.phone };
+  });
+  const phoneResult = normalizeImportedPhone(rawDraft.phone, addresses[0]?.countryCode ?? null);
+  if (phoneResult.dropped) addUniqueWarning(warnings, "omitted invalid customer phone number");
+  const d: CustomerDraft = { ...rawDraft, phone: phoneResult.phone, addresses, warnings };
   const item: Item = { kind: "customer", ref: d.ref, action: "unchanged", warnings: d.warnings };
   const bySource = d.sourceId ? (await get(o.api, `/imports/customer?sourceId=${encodeURIComponent(d.sourceId)}`)).customer : null;
   const byEmail = (await get(o.api, `/customers?email=${encodeURIComponent(d.email)}`)).customer;
   const found = byEmail?.redacted ? byEmail : bySource ?? byEmail;
   if (found?.redacted) return { ...item, action: "skip", detail: "this customer was redacted (privacy request); nothing is imported over it" };
+  const wantedMeta = d.metafields?.length ? normalizeMetafields(d.metafields) : [];
   if (!found) {
     if (o.dryRun) return { ...item, action: "create" };
     const r = await send(o.api, "POST", "/customers", customerBody(d, o.liveEvents));
-    return { ...item, action: r.pending ? "pending_approval" : "create" };
+    if (r.pending) return { ...item, action: "pending_approval" };
+    let pending = false;
+    if (wantedMeta.length && r.json?.id) {
+      for (let i = 0; i < wantedMeta.length; i += 25) {
+        const res = await send(o.api, "PUT", "/metafields", {
+          metafields: wantedMeta.slice(i, i + 25).map((m) => ({ ownerType: "CUSTOMER", ownerId: r.json.id, namespace: m.namespace, key: m.key, type: m.type, value: m.value })),
+        });
+        pending ||= res.pending;
+      }
+    }
+    return { ...item, action: pending ? "pending_approval" : "create" };
   }
   const changes: string[] = [];
   const names = found.email !== d.email || (!!d.sourceId && found.shopifyId !== d.sourceId) || (d.tags !== undefined && !sameSet(found.tags, d.tags))
@@ -188,14 +212,33 @@ async function doCustomer(o: RunOptions, d: CustomerDraft): Promise<Item> {
   const consent = d.consent && (d.consent.marketingState === "SUBSCRIBED" || d.consent.marketingState === "UNSUBSCRIBED")
     && (at === null || (draftAt !== null && Date.parse(draftAt) > Date.parse(at) && wanted));
   if (consent) changes.push(`record consent ${d.consent!.marketingState}`);
+  const hasCustomerFieldChanges = changes.length > 0;
+  let metaTodo: MetafieldDraft[] = [];
+  if (wantedMeta.length) {
+    const haveMeta: MetafieldDraft[] = (await get(o.api, `/metafields?ownerType=CUSTOMER&ownerId=${encodeURIComponent(found.id)}`)).metafields ?? [];
+    metaTodo = diffMetafields(wantedMeta, haveMeta);
+    if (metaTodo.length) changes.push(`set ${metaTodo.length} metafield(s)`);
+  }
   if (!changes.length) return item;
   item.detail = changes.join("; ");
   if (o.dryRun) return { ...item, action: "update" };
-  const r = await send(o.api, "PATCH", `/customers/${found.id}`, {
-    ...customerBody({ ...d, smsConsent: smsDecision, addresses: missing, firstName: d.firstName ?? found.firstName, lastName: d.lastName ?? found.lastName, phone: d.phone ?? found.phone }, o.liveEvents), expectedVersion: found.version,
-    ...(consent ? {} : { emailMarketingConsent: undefined }),
-  });
-  return { ...item, action: r.pending ? "pending_approval" : "update" };
+  let pending = false;
+  if (hasCustomerFieldChanges) {
+    const r = await send(o.api, "PATCH", `/customers/${found.id}`, {
+      ...customerBody({ ...d, smsConsent: smsDecision, addresses: missing, firstName: d.firstName ?? found.firstName, lastName: d.lastName ?? found.lastName, phone: d.phone ?? found.phone }, o.liveEvents), expectedVersion: found.version,
+      ...(consent ? {} : { emailMarketingConsent: undefined }),
+    });
+    pending ||= r.pending;
+  }
+  if (metaTodo.length) {
+    for (let i = 0; i < metaTodo.length; i += 25) {
+      const res = await send(o.api, "PUT", "/metafields", {
+        metafields: metaTodo.slice(i, i + 25).map((m) => ({ ownerType: "CUSTOMER", ownerId: found.id, namespace: m.namespace, key: m.key, type: m.type, value: m.value })),
+      });
+      pending ||= res.pending;
+    }
+  }
+  return { ...item, action: pending ? "pending_approval" : "update" };
 }
 
 // ---- discounts ---------------------------------------------------------------------------------
@@ -233,6 +276,24 @@ async function importProductReferences(o: RunOptions, d: ProductDraft, fields: M
   let pending = false;
   if (!o.dryRun) for (let i = 0; i < changes.length; i += 25) {
     const response = await send(o.api, "PUT", "/metafields", { metafields: changes.slice(i, i + 25).map((m) => ({ ...m, ownerType: "PRODUCT", ownerId: product.id })) });
+    pending ||= response.pending;
+  }
+  return { ...item, action: pending ? "pending_approval" : changes.length ? "update" : warnings.length && !o.dryRun ? "skip" : "unchanged", warnings };
+}
+
+async function importCustomerReferences(o: RunOptions, d: CustomerDraft, fields: MetafieldDraft[]): Promise<Item> {
+  const item: Item = { kind: "customerMetafield", ref: d.ref, action: "unchanged" };
+  const bySource = d.sourceId ? (await get(o.api, `/imports/customer?sourceId=${encodeURIComponent(d.sourceId)}`)).customer : null;
+  const byEmail = (await get(o.api, `/customers?email=${encodeURIComponent(d.email)}`)).customer;
+  const customer = byEmail?.redacted ? byEmail : bySource ?? byEmail;
+  if (!customer || customer.redacted) return { ...item, action: o.dryRun ? "create" : "skip", detail: "The metafield owner is not yet in the shop" };
+  const { json } = await send(o.api, "POST", "/imports/resolve-metafields", { fields });
+  const current: MetafieldDraft[] = (await get(o.api, `/metafields?ownerType=CUSTOMER&ownerId=${encodeURIComponent(customer.id)}`)).metafields ?? [];
+  const changes = diffMetafields(json.fields as MetafieldDraft[], current);
+  const warnings: string[] = json.skipped;
+  let pending = false;
+  if (!o.dryRun) for (let i = 0; i < changes.length; i += 25) {
+    const response = await send(o.api, "PUT", "/metafields", { metafields: changes.slice(i, i + 25).map((m) => ({ ...m, ownerType: "CUSTOMER", ownerId: customer.id })) });
     pending ||= response.pending;
   }
   return { ...item, action: pending ? "pending_approval" : changes.length ? "update" : warnings.length && !o.dryRun ? "skip" : "unchanged", warnings };
@@ -315,7 +376,9 @@ export async function runImport(drafts: Drafts, o: RunOptions): Promise<Report> 
   const categoryIds = new Map<string, string>();
   const productRefs = drafts.products.map((product) => ({ product, fields: product.metafields.filter(({ type }) => type.endsWith("_reference")) }))
     .filter(({ fields }) => fields.length);
-  const total = drafts.customers.length + drafts.products.length + drafts.discounts.length + drafts.orders.length + extra.length + skips.length + errors.length + categories.size + productRefs.length;
+  const customerRefs = drafts.customers.map((customer) => ({ customer, fields: (customer.metafields ?? []).filter(({ type }) => type.endsWith("_reference")) }))
+    .filter(({ fields }) => fields.length);
+  const total = drafts.customers.length + drafts.products.length + drafts.discounts.length + drafts.orders.length + extra.length + skips.length + errors.length + categories.size + productRefs.length + customerRefs.length;
   const add = async (item: Item) => {
     items.push(item);
     await o.onProgress?.(item, items.length, total);
@@ -347,18 +410,53 @@ export async function runImport(drafts: Drafts, o: RunOptions): Promise<Report> 
   for (const { product, fields } of productRefs) {
     await guarded("productMetafield", product.ref, [], () => importProductReferences(o, product, fields));
   }
+  for (const { customer, fields } of customerRefs) {
+    await guarded("customerMetafield", customer.ref, [], () => importCustomerReferences(o, customer, fields));
+  }
   for (const d of drafts.discounts) await guarded("discount", d.ref, d.warnings, () => doDiscount(o, d));
   for (const d of drafts.orders) {
     const warnings = o.shopCurrency && d.body.currency !== o.shopCurrency
       ? [...d.warnings, "No historical exchange rate for the shop currency. Customer spend is unavailable for unconverted payments."]
-      : d.warnings;
+      : [...d.warnings];
     await guarded("order", d.ref, warnings, async () => {
       const sourceId = String(d.body.sourceIdentifier);
       const { order } = await get(o.api, `/orders-by-source/${encodeURIComponent(sourceId)}`);
-      if (order) return { kind: "order", ref: d.ref, action: "unchanged", detail: `already in as #${order.number}`, warnings };
+      const rawMetafields = d.metafields ?? [];
+      let wantedMeta: MetafieldDraft[] = normalizeMetafields(rawMetafields);
+      const refFields = rawMetafields.filter(({ type }) => type.endsWith("_reference"));
+      if (refFields.length) {
+        const resolved = await send(o.api, "POST", "/imports/resolve-metafields", { fields: refFields });
+        wantedMeta = [...wantedMeta, ...(resolved.json.fields as MetafieldDraft[])];
+        if (Array.isArray(resolved.json.skipped)) warnings.push(...(resolved.json.skipped as string[]));
+      }
+      if (order) {
+        if (!wantedMeta.length) return { kind: "order", ref: d.ref, action: "unchanged", detail: `already in as #${order.number}`, warnings };
+        const haveMeta: MetafieldDraft[] = (await get(o.api, `/metafields?ownerType=ORDER&ownerId=${encodeURIComponent(order.id)}`)).metafields ?? [];
+        const metaTodo = diffMetafields(wantedMeta, haveMeta);
+        if (!metaTodo.length) return { kind: "order", ref: d.ref, action: "unchanged", detail: `already in as #${order.number}`, warnings };
+        if (o.dryRun) return { kind: "order", ref: d.ref, action: "update", detail: `set ${metaTodo.length} metafield(s)`, warnings };
+        let pending = false;
+        for (let i = 0; i < metaTodo.length; i += 25) {
+          const res = await send(o.api, "PUT", "/imports/order-metafields", {
+            metafields: metaTodo.slice(i, i + 25).map((m) => ({ ownerType: "ORDER", ownerId: order.id, namespace: m.namespace, key: m.key, type: m.type, value: m.value })),
+          });
+          pending ||= res.pending;
+        }
+        return { kind: "order", ref: d.ref, action: pending ? "pending_approval" : "update", detail: `set ${metaTodo.length} metafield(s)`, warnings };
+      }
       if (o.dryRun) return { kind: "order", ref: d.ref, action: "create", warnings };
       const r = await send(o.api, "POST", "/orders/import", o.liveEvents ? { ...d.body, liveEvents: true } : d.body);
-      return { kind: "order", ref: d.ref, action: r.pending ? "pending_approval" : "create", detail: r.pending ? undefined : `order #${r.json.number}`, warnings };
+      if (r.pending) return { kind: "order", ref: d.ref, action: "pending_approval", warnings };
+      let pending = false;
+      if (wantedMeta.length && r.json?.id) {
+        for (let i = 0; i < wantedMeta.length; i += 25) {
+          const res = await send(o.api, "PUT", "/imports/order-metafields", {
+            metafields: wantedMeta.slice(i, i + 25).map((m) => ({ ownerType: "ORDER", ownerId: r.json.id, namespace: m.namespace, key: m.key, type: m.type, value: m.value })),
+          });
+          pending ||= res.pending;
+        }
+      }
+      return { kind: "order", ref: d.ref, action: pending ? "pending_approval" : "create", detail: pending ? undefined : `order #${r.json.number}`, warnings };
     });
   }
   for (const e of drafts.errors) await add({ kind: "source", ref: e.ref, action: "error", detail: e.message });

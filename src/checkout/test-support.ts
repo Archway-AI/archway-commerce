@@ -1,7 +1,7 @@
 // Shared fixtures for the checkout and webhook tests: a throwaway database built from db/*.sql, a small shop, carts made through
 // the real cart code, a fake Stripe, and Stripe-shaped event payloads. Not imported by production code.
 import { createHash, randomBytes, randomUUID, randomUUIDv7 } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import pg from "pg";
 import type Stripe from "stripe";
@@ -20,6 +20,9 @@ import type { RefundLike } from "./orders.ts";
 import { checkoutRoutes } from "./routes.ts";
 import { signPayload, TaxReconciliationError } from "./stripe.ts";
 import type { CallOptions, CheckoutSession, ConfirmPaymentIntentParams, HistoricalTaxLine, HistoricalTaxSource, PaymentError, PaymentIntentResult, StripeEvent, StripePort, StripeTaxAddress, TaxTransactionRecord, TaxTransactionView } from "./stripe.ts";
+
+// deliverEmails keys its suppression lookup by ARCHWAY_SECRETS_KEY and fails closed without it, so every test engine that sends mail has one.
+process.env.ARCHWAY_SECRETS_KEY ??= randomBytes(32).toString("base64");
 
 export const WEBHOOK_SECRET = "whsec_test_secret_for_unit_tests";
 
@@ -150,7 +153,10 @@ export async function setTestOnHand(db: Db, orgId: string, variantId: string, lo
   }
 }
 export async function usedCount(db: Db, orgId: string, code: string) {
-  const [row] = await db.select({ n: discountCodes.usedCount }).from(discountCodes).where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.code, code)));
+  const { rows: [row] } = await db.execute<{ n: number }>(sql`
+    select (d.used_count + coalesce((select sum(s.used_count)::int from base.cm__discount_code_use_shards s where s.org_id = d.org_id and s.discount_id = d.id), 0))::int as n
+      from base.cm__discount_codes d
+     where d.org_id = ${orgId} and d.code = ${code}`);
   return row.n;
 }
 
@@ -794,23 +800,37 @@ export class FakeStripe implements StripePort {
   }
   /** Saved Stripe customer + payment_method per original payment intent id, for testing off-session exchange charges. */
   savedPaymentMethods = new Map<string, { customer: string; payment_method: string }>();
-  exchangePaymentIntentCalls: { params: Parameters<StripePort["createPaymentIntent"]>[0]; key: string; id: string }[] = [];
+  exchangePaymentIntentCalls: { params: Parameters<StripePort["createPaymentIntent"]>[0]; key: string; id: string; status: string; expired?: boolean }[] = [];
+  /** Live status per payment intent id, as `retrievePaymentIntent` reports it after asynchronous transitions. */
+  intentStatuses = new Map<string, string>();
   failPaymentIntent = false;
   paymentIntentStatus = "succeeded";
   /** What the next `createPaymentIntent` does wrong, once: `timeout_after` makes the payment intent and then fails as a timed-out call does, `timeout_before` fails without making it. */
   paymentIntentFault: "timeout_after" | "timeout_before" | null = null;
   /** Runs inside `createPaymentIntent`, after the payment intent exists and before the answer: as a second admin acting at the same moment would. */
   duringPaymentIntent: (() => Promise<void>) | null = null;
+  /** The card error the next `createPaymentIntent` calls are refused with, as Stripe refuses a declined off-session card (`card_declined`, `insufficient_funds`). */
+  declinePaymentIntent: string | null = null;
+  /** Simulates Stripe pruning idempotency keys after 24 hours so subsequent creates with the same key no longer replay. */
+  expirePaymentIntentKeys(prefix = "") {
+    for (const c of this.exchangePaymentIntentCalls) if (!prefix || c.key.startsWith(prefix)) c.expired = true;
+  }
   async createPaymentIntent(params: Parameters<StripePort["createPaymentIntent"]>[0], key: string) {
+    const existing = this.exchangePaymentIntentCalls.find((c) => c.key === key && !c.expired);
+    if (existing) {
+      return { id: existing.id, status: existing.status, amount: Number(existing.params.amount), currency: String(existing.params.currency), client_secret: `${existing.id}_secret_test` };
+    }
+    if (this.declinePaymentIntent) throw Object.assign(new Error("Your card was declined."), { type: "StripeCardError", statusCode: 402, code: "card_declined", decline_code: this.declinePaymentIntent });
     if (this.failPaymentIntent) throw Object.assign(new Error("Your card requires authentication"), { type: "StripeCardError", statusCode: 402, code: "authentication_required" });
     const fault = this.paymentIntentFault;
     this.paymentIntentFault = null;
     if (fault === "timeout_before") throw Object.assign(new Error("Request timed out"), { type: "StripeConnectionError" });
-    let call = this.exchangePaymentIntentCalls.find((c) => c.key === key);
-    if (!call) this.exchangePaymentIntentCalls.push((call = { params, key, id: `pi_test_exch_${this.exchangePaymentIntentCalls.length + 1}` }));
+    const call = { params, key, id: `pi_test_exch_${this.exchangePaymentIntentCalls.length + 1}`, status: this.paymentIntentStatus };
+    this.exchangePaymentIntentCalls.push(call);
+    if (!this.intentStatuses.has(call.id)) this.intentStatuses.set(call.id, call.status);
     await this.duringPaymentIntent?.();
     if (fault === "timeout_after") throw Object.assign(new Error("Request timed out"), { type: "StripeConnectionError" });
-    return { id: call.id, status: this.paymentIntentStatus, amount: Number(call.params.amount), currency: String(call.params.currency), client_secret: `${call.id}_secret_test` };
+    return { id: call.id, status: call.status, amount: Number(call.params.amount), currency: String(call.params.currency), client_secret: `${call.id}_secret_test` };
   }
   /** The charge each payment intent made (its `latest_charge`); `failRetrievePaymentIntent` makes the retrieve fail. */
   latestCharges = new Map<string, string>();
@@ -825,7 +845,7 @@ export class FakeStripe implements StripePort {
     this.paymentIntentRetrieves.push(id);
     if (this.failRetrievePaymentIntent) throw Object.assign(new Error("stripe is down"), { type: "StripeConnectionError" });
     const saved = this.savedPaymentMethods.get(id);
-    return { id, status: "succeeded", customer: saved?.customer ?? null, payment_method: saved?.payment_method ?? null, latest_charge: this.latestCharges.get(id) ?? null,
+    return { id, status: this.intentStatuses.get(id) ?? "succeeded", customer: saved?.customer ?? null, payment_method: saved?.payment_method ?? null, latest_charge: this.latestCharges.get(id) ?? null,
       metadata: this.intentMetadata.get(id) ?? {}, last_payment_error: this.paymentErrors.get(id) ?? null };
   }
   /** Every direct PaymentIntent confirmation (agent checkout), deduplicated by idempotency key like Stripe. */
@@ -849,7 +869,14 @@ export class FakeStripe implements StripePort {
   failFindPaymentIntent = false;
   async findPaymentIntent(attemptId: string) {
     if (this.failFindPaymentIntent) throw new Error("stripe is down");
-    return this.paymentIntentCalls.find((c) => c.params.metadata.attempt_id === attemptId)?.result ?? null;
+    const confirmed = this.paymentIntentCalls.find((c) => c.params.metadata.attempt_id === attemptId)?.result;
+    if (confirmed) return confirmed;
+    // An off-session payment intent (`createPaymentIntent`) is found by the same metadata.
+    const made = this.exchangePaymentIntentCalls.find((c) => (c.params.metadata as Record<string, string> | undefined)?.attempt_id === attemptId);
+    if (!made) return null;
+    const amount = Number(made.params.amount);
+    const status = this.canceledIntents.includes(made.id) ? "canceled" : this.paymentIntentStatus;
+    return { id: made.id, status, amount, amountReceived: status === "succeeded" ? amount : 0, currency: String(made.params.currency), chargeId: null, clientSecret: null };
   }
   async confirmPaymentIntent(params: ConfirmPaymentIntentParams, key: string): Promise<PaymentIntentResult> {
     if (this.failConfirmPaymentIntent) throw new Error("stripe is down");

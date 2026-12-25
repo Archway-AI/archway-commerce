@@ -10,7 +10,7 @@ const drops = Array.from(migration.matchAll(/^ALTER TABLE base\.(cm__\w+) DROP C
 // Count strict paths through shops(org_id) as well as composite parent keys.
 // Keep this exhaustive so a new gap or a repaired path requires revisiting it.
 const outsideProof = [
-  "cm__catalog_versions", "cm__content_previews", "cm__customer_emails", "cm__module_action_results",
+  "cm__catalog_version_shards", "cm__catalog_versions", "cm__content_previews", "cm__customer_emails", "cm__module_action_results",
   "cm__module_deliveries", "cm__notification_ops_notices", "cm__notification_template_versions",
   "cm__notification_templates",
   // The platform's app catalogue (db/0846) has no org_id: it is no tenant table and has no path to orgs to prove.

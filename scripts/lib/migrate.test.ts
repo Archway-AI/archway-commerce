@@ -527,10 +527,26 @@ describe("db-migrate-remote.ts", () => {
           or exists (select from pg_policy p where p.polrelid = c.oid))
         order by c.relname
       `)).rows, [
+        { relname: "cm__abandoned_checkout_ops" },
+        { relname: "cm__back_in_stock_subscriptions" },
+        { relname: "cm__backup_schedules" },
+        { relname: "cm__backup_snapshots" },
+        { relname: "cm__bulk_operations" },
+        { relname: "cm__channel_publications" },
+        { relname: "cm__channels" },
+        { relname: "cm__custom_reports" },
         { relname: "cm__customer_segments" },
+        { relname: "cm__inventory_shipment_lines" }, { relname: "cm__inventory_shipments" },
+        { relname: "cm__market_catalog_exclusions" },
+        { relname: "cm__order_payment_schedules" },
+        { relname: "cm__order_shipping_lines" },
         { relname: "cm__payment_routing_fallbacks" }, { relname: "cm__payment_routing_rules" },
-        { relname: "cm__paypal_connect_states" }, { relname: "cm__shipping_accounts" }, { relname: "cm__shipping_label_ledger" },
+        { relname: "cm__paypal_connect_states" }, { relname: "cm__post_purchase_offers" }, { relname: "cm__privacy_settings" }, { relname: "cm__shipping_accounts" }, { relname: "cm__shipping_label_ledger" },
+        { relname: "cm__staged_uploads" },
+        { relname: "cm__store_credit_holds" },
         { relname: "cm__stripe_connect_states" },
+        { relname: "cm__tax_overrides" },
+        { relname: "cm__translations" },
       ]);
       assert.equal(await shopCount(client), 0, "no demo shop without --seed");
       assert.doesNotMatch(first.stdout, /seed/i);
@@ -696,6 +712,37 @@ test("0861 upgrades the original 0811 ledger and replays preserve the new record
     for (const file of ["0623_subject_customer_ids.sql", name, "0861_subject_record_probes.sql"]) {
       await runMigrationFile(client, readFileSync(new URL(file, REAL), "utf8"));
       assert.equal(await definition(), after);
+    }
+  } finally { await client.end(); }
+});
+
+test("0877 upgrades the original 0811/0861 ledger and replays preserve the fast-path subject and mail functions", async () => {
+  const { client } = await freshDatabase();
+  try {
+    const f0811 = "0811_subject_trigger_fastpath.sql";
+    const f0861 = "0861_subject_record_probes.sql";
+    const prev0811 = "ec11bcef2650f64cf66057041b90c27542b60a6fa8d452a414d6341275912330";
+    const orig0861 = "a63642a210c5102403acbe4922eb907c3487b8e9e4b68209bedb718a381cfbba";
+    const migrations = loadCommerceMigrations().filter(m => m.name.includes("/") || m.name < "0878_");
+    const defs = async () => (await client.query<{ scan: string; emails: string; mail: string }>(`
+      select pg_get_functiondef('base.cm_subject_scan(uuid, text, jsonb, timestamptz, boolean)'::regprocedure) as scan,
+        pg_get_functiondef('base.cm_json_emails(jsonb)'::regprocedure) as emails,
+        pg_get_functiondef('base.cm_queue_staff_order_mail()'::regprocedure) as mail`)).rows[0];
+    await migrate(client, migrations.filter(m => !m.name.startsWith("0877_")));
+    const before = await defs();
+    await client.query(`update ${LEDGER} set checksum = $1 where name = $2`, [prev0811, f0811]);
+    await client.query(`update ${LEDGER} set checksum = $1 where name = $2`, [orig0861, f0861]);
+    assert.deepEqual((await migrate(client, migrations)).applied, ["0877_outbox_subject_scan_fastpath.sql"]);
+    const rows = await ledger(client);
+    assert.equal(rows.find(row => row.name === f0811).checksum, prev0811);
+    assert.equal(rows.find(row => row.name === f0861).checksum, orig0861);
+    const after = await defs();
+    assert.notEqual(before.scan, after.scan);
+    assert.notEqual(before.emails, after.emails);
+    assert.notEqual(before.mail, after.mail);
+    for (const file of ["0090_notifications.sql", "0623_subject_customer_ids.sql", f0811, f0861, "0877_outbox_subject_scan_fastpath.sql"]) {
+      await runMigrationFile(client, readFileSync(new URL(file, REAL), "utf8"));
+      assert.deepEqual(await defs(), after);
     }
   } finally { await client.end(); }
 });

@@ -2,6 +2,10 @@
 -- an IN subquery can probe all four tables again for every order in the shop.
 BEGIN;
 SET LOCAL lock_timeout = '5s';
+-- Preserve later fast-path definitions such as 0877 on replay.
+DO $install$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE oid = to_regprocedure('base.cm_subject_scan(uuid, text, jsonb, timestamptz, boolean)') AND prosrc LIKE '%rec_orders uuid[]%') THEN
 CREATE OR REPLACE FUNCTION base.cm_subject_scan(p_org uuid, p_topic text, p_doc jsonb, p_at timestamptz, p_backfill boolean,
   OUT t_customer uuid[], OUT t_order uuid[], OUT t_draft uuid[], OUT t_record uuid[], OUT t_email uuid[], OUT emails text[], OUT customers uuid[], OUT owner uuid)
 LANGUAGE plpgsql STABLE AS $fn$
@@ -65,4 +69,7 @@ BEGIN
     WHEN cardinality(t_email) > 0 THEN CASE WHEN cardinality(t_email) = 1 THEN t_email[1] END END;
 END
 $fn$;
+  END IF;
+END
+$install$;
 COMMIT;

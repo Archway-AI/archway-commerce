@@ -21,13 +21,12 @@ export default async function ApprovalDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const session = await requireServerSession();
-  const timeZone = await getShopTimezone(session);
   const { id } = await params;
 
-  const res = await engineOrgFetch<ApprovalDetailResponse>(
-    session,
-    `/approvals/${encodeURIComponent(id)}`,
-  );
+  const [res, timeZone] = await Promise.all([
+    engineOrgFetch<ApprovalDetailResponse>(session, `/approvals/${encodeURIComponent(id)}`),
+    getShopTimezone(session),
+  ]);
 
   if (!res.ok && res.status === 404) {
     notFound();
@@ -128,7 +127,7 @@ export default async function ApprovalDetailPage({
             {runnable && approval.action === "cm.giftcard.reissue_code" && typeof approval.params.id === "string" ? (
               <p className="text-sm">
                 {finishCheck.allowed && session.principal.role === "owner" && session.principal.id === approval.requester.id ? (
-                  <Link className="underline" href={`/gift-cards/${encodeURIComponent(approval.params.id)}?approval=${encodeURIComponent(approval.id)}#reissue-code`}>
+                  <Link className="underline" prefetch={false} href={`/gift-cards/${encodeURIComponent(approval.params.id)}?approval=${encodeURIComponent(approval.id)}#reissue-code`}>
                     Finish on the gift card and copy the new code
                   </Link>
                 ) : "The requesting owner can finish this reissue on the gift card and copy its new code."}

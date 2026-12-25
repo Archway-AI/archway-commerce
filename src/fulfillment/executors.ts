@@ -13,6 +13,7 @@ import { currentShopSettings } from "../shop/settings.ts";
 import { carrierPortsFromSettings } from "./shop-ports.ts";
 import type { RateOptions } from "./shop-ports.ts";
 import { buyInput, buyShippingLabel, voidShippingLabel } from "./labels.ts";
+import { ledgerEntryView, recordManualAdjustment } from "./label-ledger.ts";
 import { eventInput, eventView, recordShipmentEvent, syncCarrierTracking } from "./events.ts";
 import type { Recorded } from "./events.ts";
 import { moveFulfillmentOrder, moveInput } from "./move.ts";
@@ -83,6 +84,12 @@ export function fulfillmentOrderExecutors({ background, carriers = {}, rateOptio
       const done = await buyShippingLabel(db, orgId, buyInput(p), await currentShopSettings(db, orgId), rateOptions, { ...payment, requestId });
       background(db);
       return ok(done, 201);
+    },
+    // A carrier charge or credit on a bought label that came on an invoice, not by webhook: one ledger entry per request (or per providerReference).
+    "cm.shipping_label.record_adjustment": async ({ db, orgId, requestId }, p) => {
+      const done = await withTx(db, (tx) => recordManualAdjustment(tx, orgId, text(p, "id"), p.body, requestId), { orgId });
+      background(db);
+      return ok({ entry: ledgerEntryView(done.entry), created: done.created }, done.created ? 201 : 200);
     },
     "cm.shipping_label.void": async ({ db, orgId }, p) => ok(await voidShippingLabel(db, orgId, text(p, "id"), await currentShopSettings(db, orgId), rateOptions)),
     "cm.fulfillment_order.move": async ({ db, orgId, requester }, p) => {
