@@ -9,6 +9,7 @@
 //                                             way, or the order with its lines, discounts and what the analytics report may say about it
 //
 // Behavior is the one checkout/routes.ts had before the split; the existing checkout tests run unchanged through it.
+import { parseShipmentRates } from "../cart/delivery-groups.ts";
 import { startPayPal, resumePayPal } from "./paypal.ts";
 import { startHostedCard } from "./hosted-card.ts";
 import { startBraintree, resumeBraintree } from "./braintree.ts";
@@ -43,10 +44,12 @@ import { STRIPE_CLIENT_CALL } from "./stripe.ts";
 import type { PaymentIntentResult } from "./stripe.ts";
 import { recordSaleTax } from "./tax-sale.ts";
 import { addressOf, quoteTax } from "../tax/quote.ts";
+import { taxCodeOf } from "../tax/product-tax-code.ts";
 import { quoteStripeTax } from "./tax-quote.ts";
 import { paymentAnswer } from "./status-reconcile.ts";
 import type { PaymentAnswer, ReconcileOutcome, StatusReconciler } from "./status-reconcile.ts";
 import type { PendingKind } from "./thanks-page.ts";
+import { checkoutProviderModes, isCheckoutPaymentConfigured } from "./payment-readiness.ts";
 import { CheckoutRefused, PAID_CART_MESSAGE, prepareCheckout, finishStripe } from "./start.ts";
 import { isCheckoutHandle, resumeAdyen, startAdyen } from "./adyen.ts";
 import { placeFreeOrder } from "./free.ts";
@@ -80,27 +83,20 @@ export type SessionOutcome =
  * `adyenHandle`: the page's URL is Adyen's return address (src/checkout/adyen.ts adyenReturnUrl), which carries the checkout's handle and never
  * the cart's key: the same open Adyen checkout is shown again, proved by the token and that handle.
  */
-export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: unknown; express?: PrepareOptions["express"]; token: string; key: string | undefined; shippingRate?: string; adyenHandle?: string; walletReturn?: string; requestOrigin?: string; browserCompleted?: (cart: { orgId: string; cartId: string }) => boolean }): Promise<SessionOutcome> {
+export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: unknown; express?: PrepareOptions["express"]; token: string; key: string | undefined; shippingRate?: string; shippingRates?: string; adyenHandle?: string; walletReturn?: string; requestOrigin?: string; browserCompleted?: (cart: { orgId: string; cartId: string }) => boolean }): Promise<SessionOutcome> {
   const { stripe } = deps;
   const adyen = deps.adyen?.(deps.paymentsShop ?? "");
   const hostedCard = deps.hostedCard;
-  const stripeReady = stripe && (deps.checkoutUi !== "elements" || deps.stripePublishableKey);
   try {
     if (adyen && input.adyenHandle) return await resumeAdyen(db, deps, adyen, input.token, input.adyenHandle);
     if (!input.key) return { kind: "refused", reason: "invalid_link", message: "This checkout link is not valid." };
     if (input.walletReturn && deps.paypalPrimary) return await resumePayPal(db, deps, input.token, input.key, input.walletReturn);
     if (input.walletReturn) return await resumeBraintree(db, deps, input.token, input.key, input.walletReturn, input.requestOrigin);
-    if (deps.paypalPrimary ? !deps.paypal || !deps.registry : deps.adyenPrimary ? !adyen : deps.hostedCardPrimary ? hostedCard?.provider !== deps.hostedCardPrimary || !deps.registry
-      : deps.braintreePrimary ? deps.braintreeLive === undefined : !stripeReady) return { kind: "not_configured" };
+    if (!isCheckoutPaymentConfigured(deps, adyen)) return { kind: "not_configured" };
     const prepared = await prepareCheckout(db, deps, input.token, input.key, {
-      tip: input.tip, express: input.express,
+      tip: input.tip, express: input.express, shipmentRates: parseShipmentRates(input.shippingRates), pickOnPage: deps.checkoutUi !== "hosted",
       braintreeSCA: (deps.braintreeThreeDSecure ?? "off") !== "off",
-      modes: {
-        paypal: deps.registry ? deps.paypal?.live : undefined,
-        stripe: stripeReady ? deps.stripeLivemode ?? false : undefined,
-        braintree: deps.registry ? deps.braintreeLive : undefined, adyen: adyen?.live,
-        ...(hostedCard && deps.registry && { [hostedCard.provider]: hostedCard.live }),
-      },
+      modes: checkoutProviderModes(deps, adyen),
       ...(deps.paypalPrimary ? { paypalLive: deps.paypal?.live } : deps.adyenPrimary ? { adyenLive: adyen?.live } : deps.hostedCardPrimary ? { hostedCard }
         : deps.braintreePrimary ? { braintreeLive: deps.braintreeLive } : { subscriptionShippingRateId: input.shippingRate || null }),
     });
@@ -548,7 +544,7 @@ export async function completeDirectSession(db: Db, deps: CheckoutDeps, input: D
         currency: c.currency,
         address: { country: addr.country, state: addr.state, postalCode: addr.postalCode, line1: addr.line1, line2: addr.line2, city: addr.city },
         addressSource: c.shipping ? "shipping" as const : "billing" as const,
-        lines: c.lines.map((l) => ({ reference: l.lineId, quantity: l.quantity, amountMinor: BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor) })),
+        lines: c.lines.map((l) => ({ reference: l.lineId, quantity: l.quantity, amountMinor: BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor), ...taxCodeOf(l.taxCode) })),
         shippingMinor: c.shippingMinor,
       };
       const quote = deps.tax && c.taxRoute?.taxAccountId

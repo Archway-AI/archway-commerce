@@ -13,11 +13,12 @@ import { UserError } from "../admin/input.ts";
 import { withTx, type Db, type Tx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { appClientOrg, appTokenOrg, domainShop } from "../db/preorg.ts";
-import { appAuthCodes, appInstallations, appTokens, apps, outbox, platformApps, shops, webhookSubscriptions } from "../db/schema.ts";
+import { appAuthCodes, appInstallations, appTokens, apps, customPixels, metafieldDefinitions, outbox, platformApps, shopFunctions, shops, webhookSubscriptions } from "../db/schema.ts";
 import { COMPLIANCE_TOPICS } from "../events/shopify/topics.ts";
 import { setNoPersonalData } from "../events/webhooks.ts";
 import { inboundGid, gid } from "../format.ts";
 import { personById } from "../governance/keys.ts";
+import { readCheckoutBlocks, saveCheckoutBlocks } from "../shop/checkout-blocks.ts";
 import { complianceInput } from "./compliance.ts";
 import type { ComplianceUrls } from "./compliance.ts";
 import { expand, InvalidScope, parseScopes, topicAlso, topicNeeds, userCeiling } from "./scopes.ts";
@@ -189,14 +190,61 @@ export async function liveInstallation(db: Db | Tx, orgId: string, appId: string
   return row;
 }
 
+export type OwnedResourceCounts = {
+  functions: number;
+  pixels: number;
+  checkoutBlocks: number;
+  metafieldDefinitions: number;
+};
+
+const emptyOwnedCounts = (): OwnedResourceCounts => ({ functions: 0, pixels: 0, checkoutBlocks: 0, metafieldDefinitions: 0 });
+
+async function ownedCountsForOrg(db: Db | Tx, orgId: string): Promise<Map<string, OwnedResourceCounts>> {
+  const map = new Map<string, OwnedResourceCounts>();
+  const ensure = (appId: string) => {
+    let entry = map.get(appId);
+    if (!entry) {
+      entry = emptyOwnedCounts();
+      map.set(appId, entry);
+    }
+    return entry;
+  };
+  const [fnRows, pxRows, mfRows, blocks] = await withOrg(orgId, () => Promise.all([
+    db.select({ appId: shopFunctions.appId }).from(shopFunctions).where(and(eq(shopFunctions.orgId, orgId), isNotNull(shopFunctions.appId))),
+    db.select({ appId: customPixels.appId }).from(customPixels).where(and(eq(customPixels.orgId, orgId), isNotNull(customPixels.appId))),
+    db.select({ appId: metafieldDefinitions.appId }).from(metafieldDefinitions).where(and(eq(metafieldDefinitions.orgId, orgId), isNotNull(metafieldDefinitions.appId))),
+    readCheckoutBlocks(db, orgId),
+  ]));
+  for (const r of fnRows) if (r.appId) ensure(r.appId).functions++;
+  for (const r of pxRows) if (r.appId) ensure(r.appId).pixels++;
+  for (const r of mfRows) if (r.appId) ensure(r.appId).metafieldDefinitions++;
+  for (const b of blocks.blocks) {
+    if ("appId" in b && b.appId) ensure(b.appId).checkoutBlocks++;
+  }
+  return map;
+}
+
 /** An app as the admin shows it: no secret, the live installation's scopes, its tokens by label and date. A platform app's row shows the platform's client id. */
-export async function appView(db: Db | Tx, row: AppRow) {
+export async function appView(db: Db | Tx, row: AppRow, preloadedOwned?: OwnedResourceCounts) {
   const platform = await platformLinkOf(db, row);
   const installation = await liveInstallation(db, row.orgId, row.id);
   const tokens = installation ? await withOrg(row.orgId, () => db.select().from(appTokens).where(and(eq(appTokens.orgId, row.orgId), eq(appTokens.installationId, installation.id), isNull(appTokens.revokedAt))).orderBy(asc(appTokens.createdAt))) : [];
+  const ownedResources = preloadedOwned ?? ((await ownedCountsForOrg(db, row.orgId)).get(row.id) ?? emptyOwnedCounts());
+  const source = row.sourceKind ? {
+    kind: row.sourceKind,
+    spec: row.sourceSpec,
+    repo: row.sourceRepo,
+    ref: row.sourceRef,
+    pinnedSha: row.sourcePinnedSha,
+    manifestSha256: row.sourceManifestSha256,
+    version: row.sourceVersion,
+    syncedAt: row.sourceSyncedAt?.toISOString() ?? null,
+  } : null;
   return {
     id: row.id, appId: appGid(row), kind: row.kind, title: row.title, handle: row.handle, clientId: platform?.clientId ?? row.clientId, appUrl: row.appUrl, developerName: row.developerName,
     platformApp: platform ? { handle: platform.handle } : null,
+    source,
+    ownedResources,
     redirectUrls: row.redirectUrls, requestedScopes: row.requestedScopes, complianceUrls: (row.complianceUrls ?? {}) as ComplianceUrls, version: row.version, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
     installation: installation ? {
       id: installation.id, installationId: installationGid(installation), grantedScopes: installation.grantedScopes, installedBy: installation.installedBy,
@@ -208,8 +256,11 @@ export async function appView(db: Db | Tx, row: AppRow) {
 
 export function listApps(db: Db, orgId: string) {
   return withOrg(orgId, async () => {
-    const rows = await db.select().from(apps).where(eq(apps.orgId, orgId)).orderBy(asc(apps.createdAt), asc(apps.id));
-    return Promise.all(rows.map((r) => appView(db, r)));
+    const [rows, ownedByApp] = await Promise.all([
+      db.select().from(apps).where(eq(apps.orgId, orgId)).orderBy(asc(apps.createdAt), asc(apps.id)),
+      ownedCountsForOrg(db, orgId),
+    ]);
+    return Promise.all(rows.map((r) => appView(db, r, ownedByApp.get(r.id) ?? emptyOwnedCounts())));
   });
 }
 
@@ -332,10 +383,44 @@ export async function uninstallApp(tx: Tx, orgId: string, ref: string, shopPaylo
   await tx.update(webhookSubscriptions).set({ retireAfterDelivery: true }).where(and(mine, inArray(webhookSubscriptions.topic, ["app/uninstalled", "shop/redact"])));
   const gone = await tx.delete(webhookSubscriptions).where(and(mine, sql`${webhookSubscriptions.topic} not in ('app/uninstalled', 'shop/redact')`)).returning({ id: webhookSubscriptions.id, legacyId: webhookSubscriptions.legacyId, topic: webhookSubscriptions.topic, callbackUrl: webhookSubscriptions.callbackUrl });
   for (const s of gone) await queue(tx, orgId, "webhook_subscriptions/delete", { id: gid("WebhookSubscription", s.legacyId), topic: s.topic, callbackUrl: s.callbackUrl });
+  // Cascade-remove resources owned by this app (db/0900): Wasm functions, custom pixels, checkout blocks, and metafield definitions.
+  // Merchant-owned resources (app_id IS NULL or checkout blocks without appId === app.id) are left untouched.
+  const removedFunctions = await tx
+    .delete(shopFunctions)
+    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, app.id)))
+    .returning({ id: shopFunctions.id, handle: shopFunctions.handle, title: shopFunctions.title, apiType: shopFunctions.apiType, apiVersion: shopFunctions.apiVersion, target: shopFunctions.target, wasmSha256: shopFunctions.wasmSha256, wasmSizeBytes: shopFunctions.wasmSizeBytes, discountClasses: shopFunctions.discountClasses, version: shopFunctions.version });
+  for (const fn of removedFunctions) {
+    await queue(tx, orgId, "functions/update", { ...fn, enabled: false, startsAt: null, endsAt: null, updatedAt: now.toISOString() });
+  }
+  const removedPixels = await tx
+    .delete(customPixels)
+    .where(and(eq(customPixels.orgId, orgId), eq(customPixels.appId, app.id)))
+    .returning({ id: customPixels.id });
+  if (removedPixels.length > 0) {
+    await queue(tx, orgId, "shop/update", { changed: ["customPixels"] });
+  }
+  const currentBlocks = await readCheckoutBlocks(tx, orgId);
+  const keptBlocks = currentBlocks.blocks.filter((b) => !("appId" in b && b.appId === app.id));
+  const removedCheckoutBlocks = currentBlocks.blocks.length - keptBlocks.length;
+  if (removedCheckoutBlocks > 0) {
+    await saveCheckoutBlocks(tx, orgId, keptBlocks);
+  }
+  const removedMetafieldDefinitions = await tx
+    .delete(metafieldDefinitions)
+    .where(and(eq(metafieldDefinitions.orgId, orgId), eq(metafieldDefinitions.appId, app.id)))
+    .returning({ id: metafieldDefinitions.id });
   const shop = await shopPayload();
   await queue(tx, orgId, "app/uninstalled", shop, installation.id);
   await queue(tx, orgId, "shop/redact", shop, installation.id);
-  return { app, installation, subscriptionsEnded: gone.length };
+  return {
+    app,
+    installation,
+    subscriptionsEnded: gone.length,
+    removedFunctions: removedFunctions.length,
+    removedPixels: removedPixels.length,
+    removedCheckoutBlocks,
+    removedMetafieldDefinitions: removedMetafieldDefinitions.length,
+  };
 }
 
 // ---- tokens -------------------------------------------------------------------------------------------

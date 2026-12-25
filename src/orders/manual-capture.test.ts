@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { test, type TestContext } from "node:test";
-import { eq } from "drizzle-orm";
+import { after, before, test, type TestContext } from "node:test";
+import { and, eq } from "drizzle-orm";
 import { adyenAuthorizationDeadline } from "../payments/adyen-webhooks.ts";
-import { adyenPrimaryShop } from "../payments/adyen-test-support.ts";
+import { adyenPrimaryShop, useSharedAdyenDb } from "../payments/adyen-test-support.ts";
 import { minorAsNumber } from "../money/money.ts";
 import { startLabelProviders } from "../fulfillment/label-test-support.ts";
 import { buyInput, buyShippingLabel } from "../fulfillment/labels.ts";
@@ -51,6 +51,18 @@ import { sweepAuthorizations } from "./authorization-expiry.ts";
 import { cancelOrder } from "./cancel.ts";
 import { orderExecutors } from "./executors.ts";
 
+let sharedDbPromise: Promise<Awaited<ReturnType<typeof testDatabase>>> | undefined;
+const getSharedDb = () => (sharedDbPromise ??= testDatabase("manual_checkout_shared"));
+let releaseSharedAdyenDb: (() => Promise<void>) | undefined;
+before(() => { releaseSharedAdyenDb = useSharedAdyenDb("mc_adyen_shared"); });
+after(async () => {
+  await releaseSharedAdyenDb?.();
+  if (sharedDbPromise) {
+    const db = await sharedDbPromise.catch(() => undefined);
+    await db?.drop();
+  }
+});
+
 test("V-W4-CAP1 subscriptions and zero card balances stay automatic", () => {
   const deps = fakeDeps(new FakeStripe(), { paymentMethodConfiguration: "pmc_Test" });
   for (const checkout of [fixture("subscription"), { ...fixture("payment"), totalMinor: 0n }, { ...fixture("payment"), giftCardMinor: 2500n }]) {
@@ -62,8 +74,8 @@ test("V-W4-CAP1 subscriptions and zero card balances stay automatic", () => {
 });
 
 test("V-W4-CAP1 card-only Stripe Tax authorization survives a settings edit and captures the full taxed amount once", async t => {
-  const { db, app, shop, orgId, stripe, parent, child } = await setup(t);
-  const tax = await registerTaxAccount(db, orgId, { taxProvider: "stripe_tax", accountRef: "test" });
+  const { db, app, shop, orgId, stripe, parent, child } = await setup(t, await getSharedDb());
+  const tax = await registerTaxAccount(db, orgId, { taxProvider: "stripe_tax", accountRef: `test-${orgId.slice(0, 8)}` });
   await db.update(shops).set({ taxProvider: "stripe_tax", taxAccountId: tax.id }).where(eq(shops.orgId, orgId));
   const { checkout, sessionId, session: { params } } = await beginCheckout(app, shop, stripe, [{ variant: shop.A, quantity: 1 }]);
   assert.equal(checkout.captureMethod, "manual");
@@ -79,18 +91,18 @@ test("V-W4-CAP1 card-only Stripe Tax authorization survives a settings edit and 
   stripe.authorize(session);
   stripe.capturable = 2700;
   await assert.rejects(receiveEvent(db, orgId, stripeEvent("checkout.session.completed", session), { stripe }), /authorization does not match/);
-  assert.deepEqual(await db.select().from(orders), []);
+  assert.deepEqual(await db.select().from(orders).where(eq(orders.orgId, orgId)), []);
   stripe.capturable = 2800;
   const event = stripeEvent("checkout.session.completed", session);
   assert.equal((await deliver(app, orgId, event)).status, 200);
   assert.equal((await deliver(app, orgId, event)).status, 200);
-  const [order] = await db.select().from(orders);
+  const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
   assert.deepEqual([order.captureMethod, order.financialStatus, order.authorizedMinor, order.capturedMinor, order.taxMinor],
     ["manual", "authorized", 2800n, 0n, 300n]);
   assert.equal(order.authorizationExpiresAt?.getTime(), stripe.captureBefore! * 1000);
-  assert.deepEqual((await db.select().from(paymentTransactions)).map(tx => [tx.kind, tx.providerAccountId, tx.merchantAccountId, tx.providerPaymentId]),
+  assert.deepEqual((await db.select().from(paymentTransactions).where(eq(paymentTransactions.orgId, orgId))).map(tx => [tx.kind, tx.providerAccountId, tx.merchantAccountId, tx.providerPaymentId]),
     [["authorization", parent.id, child.id, session.payment_intent]]);
-  const topics = async () => (await db.select().from(outbox)).map(r => r.topic).filter(t => t === "orders/create" || t === "orders/paid");
+  const topics = async () => (await db.select().from(outbox).where(eq(outbox.orgId, orgId))).map(r => r.topic).filter(t => t === "orders/create" || t === "orders/paid");
   assert.deepEqual(await topics(), ["orders/create"]);
   const capture = (amountMinor?: bigint) => captureAuthorizedOrder(db, orgId, order.id, { requestId: randomUUID(), stripe, actor: "test", amountMinor });
   await assert.rejects(capture(1500n));
@@ -102,7 +114,7 @@ test("V-W4-CAP1 card-only Stripe Tax authorization survives a settings edit and 
 });
 
 test("V-W4-CAP1 capturable update orders once, opens fraud evaluation, and confirmed cancellation releases stock", async t => {
-  const { db, pool, app, shop, orgId, stripe } = await setup(t);
+  const { db, pool, app, shop, orgId, stripe } = await setup(t, await getSharedDb());
   const account = randomUUID();
   await pool.query("insert into base.cm__fraud_accounts (org_id, id, fraud_provider, account_ref, live) values ($1, $2, 'signifyd', 'test', false)", [orgId, account]);
   await pool.query("update base.cm__shops set fraud_provider='signifyd', fraud_account_id=$2 where org_id=$1", [orgId, account]);
@@ -112,11 +124,11 @@ test("V-W4-CAP1 capturable update orders once, opens fraud evaluation, and confi
   stripe.captureBefore = undefined;
   const intent = await stripe.retrievePaymentIntent(session.payment_intent!);
   assert.equal((await deliver(app, orgId, stripeEvent("payment_intent.amount_capturable_updated", intent))).status, 200);
-  const [order] = await db.select().from(orders);
+  const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
   assert.equal(order.financialStatus, "authorized");
   assert.equal(order.authorizationExpiresAt?.getTime(), checkout.createdAt.getTime() + 5 * 86_400_000);
   assert.equal((await deliver(app, orgId, stripeEvent("checkout.session.completed", session))).status, 200);
-  const evaluations = await db.select().from(fraudEvaluations);
+  const evaluations = await db.select().from(fraudEvaluations).where(eq(fraudEvaluations.orgId, orgId));
   assert.equal(evaluations.length, 1);
   const declined = await withTx(db, tx => applyFraudResult(tx, orgId, evaluations[0].id, {
     provider: "signifyd", eventId: randomUUID(), caseId: checkout.id, decision: "decline", guarantee: null,
@@ -128,11 +140,11 @@ test("V-W4-CAP1 capturable update orders once, opens fraud evaluation, and confi
   const cancel = stripeEvent("payment_intent.canceled", { ...intent, status: "canceled", amount_capturable: 0 });
   assert.equal((await deliver(app, orgId, cancel)).status, 200);
   assert.equal((await deliver(app, orgId, cancel)).status, 200);
-  const [voided] = await db.select().from(orders);
+  const [voided] = await db.select().from(orders).where(eq(orders.orgId, orgId));
   assert.equal(voided.financialStatus, "voided");
   assert.equal((await levelOf(db, orgId, shop.A.id)).onHand, 1);
   assert.match(voided.attentionReason ?? "", /canceled/);
-  assert.deepEqual((await db.select().from(paymentTransactions)).map(tx => tx.kind).sort(), ["authorization", "void"]);
+  assert.deepEqual((await db.select().from(paymentTransactions).where(eq(paymentTransactions.orgId, orgId))).map(tx => tx.kind).sort(), ["authorization", "void"]);
 });
 
 async function giftCart({ db, shop, orgId }: Awaited<ReturnType<typeof setup>>) {
@@ -160,9 +172,9 @@ test("V-W4-CAP1 a fully held gift payment settles a manual checkout without auth
   const session = sessionObject({ orgId, checkoutId: checkout.id, sessionId: checkout.stripeSessionId!, amountTotal: 0,
     paymentStatus: "no_payment_required", paymentIntent: null });
   assert.equal((await deliver(app, orgId, stripeEvent("checkout.session.completed", session))).status, 200);
-  const [order] = await db.select().from(orders);
+  const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
   assert.deepEqual([order.financialStatus, order.capturedMinor, order.authorizedMinor], ["paid", checkout.totalMinor, 0n]);
-  assert.deepEqual((await db.select().from(paymentTransactions)).map(row => row.provider), ["gift_card"]);
+  assert.deepEqual((await db.select().from(paymentTransactions).where(eq(paymentTransactions.orgId, orgId))).map(row => row.provider), ["gift_card"]);
 });
 
 test("V-W4-CAP2 Adyen requires an explicit valid zone and caps future authorization times", () => {
@@ -175,19 +187,19 @@ test("V-W4-CAP2 Adyen requires an explicit valid zone and caps future authorizat
 });
 
 async function mixedAuthorization(t: TestContext) {
-  const world = await setup(t);
+  const world = await setup(t, await getSharedDb());
   const { db, shop, orgId, deps, stripe } = world;
   const cart = await giftCart(world);
   await withOrg(orgId, () => startCheckout(db, { ...deps, stripe }, cart.credentials.token, cart.credentials.key));
-  const [checkout] = await db.select().from(checkouts);
+  const [checkout] = await db.select().from(checkouts).where(eq(checkouts.orgId, orgId));
   assert.equal(checkout.giftCardMinor, 500n);
   const sessionId = checkout.stripeSessionId!;
   stripe.authorize(sessionObject({ checkoutId: checkout.id, orgId, sessionId, amountTotal: 2000, paymentStatus: "unpaid" }));
   const reconciler = new StatusReconciler(db, deps, undefined, { graceMs: 0 });
   assert.deepEqual(await reconciler.check(checkout, sessionId), { kind: "order" });
-  const [order] = await db.select().from(orders);
+  const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
   assert.deepEqual([order.authorizedMinor, order.capturedMinor], [2000n, 0n]);
-  const holds = async () => (await db.select().from(giftCardLedger)).filter(e => e.refId === checkout.id).map(e => e.kind).sort();
+  const holds = async () => (await db.select().from(giftCardLedger).where(eq(giftCardLedger.orgId, orgId))).filter(e => e.refId === checkout.id).map(e => e.kind).sort();
   assert.deepEqual(await holds(), ["pending"]);
   return { ...world, order, holds };
 }
@@ -200,27 +212,27 @@ test("V-W4-CAP1 polling verifies mixed tender and leaves the gift hold open thro
 });
 
 test("V-W4-CAP1 a signed success can settle a timed-out capture only for the dispatched amount", async t => {
-  const { db, app, shop, orgId, stripe } = await setup(t);
+  const { db, app, shop, orgId, stripe } = await setup(t, await getSharedDb());
   const { checkout, sessionId } = await beginCheckout(app, shop, stripe, [{ variant: shop.A, quantity: 1 }]);
   const session = sessionObject({ checkoutId: checkout.id, orgId, sessionId, amountTotal: 2500, paymentStatus: "unpaid" });
   stripe.authorize(session);
   assert.equal((await deliver(app, orgId, stripeEvent("checkout.session.completed", session))).status, 200);
-  const [order] = await db.select().from(orders);
+  const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
   stripe.loseResponse = true;
   await assert.rejects(captureAuthorizedOrder(db, orgId, order.id, { requestId: randomUUID(), stripe, actor: "test" }), /pending/);
   const intent = await stripe.retrievePaymentIntent(session.payment_intent!);
   await assert.rejects(receiveEvent(db, orgId, stripeEvent("payment_intent.succeeded", { ...intent, amount_received: 2000 }), { stripe }), /amount mismatch/);
-  assert.equal((await db.select().from(orders))[0].financialStatus, "authorized");
+  assert.equal((await db.select().from(orders).where(eq(orders.orgId, orgId)))[0].financialStatus, "authorized");
   const event = stripeEvent("payment_intent.succeeded", { ...intent, amount_received: 2500 });
   assert.equal((await deliver(app, orgId, event)).status, 200);
   assert.equal((await deliver(app, orgId, event)).status, 200);
-  assert.equal((await db.select().from(orders))[0].capturedMinor, 2500n);
+  assert.equal((await db.select().from(orders).where(eq(orders.orgId, orgId)))[0].capturedMinor, 2500n);
   assert.deepEqual(stripe.captured, [2500]);
 });
 
 for (const provider of ["avalara", "anrok"] as const) {
   test(`V-W4-CAP2 ${provider} calculates before authorization and books one tax sale only after capture`, async t => {
-    const world = await setup(t);
+    const world = await setup(t, await getSharedDb());
     const { db, stripe, deps, orgId } = world;
     const server = provider === "avalara" ? new FakeAvalara() : new FakeAnrok();
     const baseUrl = await server.start();
@@ -232,13 +244,13 @@ for (const provider of ["avalara", "anrok"] as const) {
     await db.update(shops).set({ taxProvider: provider, taxAccountId: account.id }).where(eq(shops.orgId, orgId));
     const cart = await giftCart(world);
     await withOrg(orgId, () => startCheckout(db, { ...deps, tax, stripe }, cart.credentials.token, cart.credentials.key));
-    const [checkout] = await db.select().from(checkouts);
+    const [checkout] = await db.select().from(checkouts).where(eq(checkouts.orgId, orgId));
     assert.equal(checkout.taxMinor, 250n);
     const sessionId = checkout.stripeSessionId!;
     const session = sessionObject({ checkoutId: checkout.id, orgId, sessionId, amountTotal: 2250, paymentStatus: "unpaid" });
     stripe.authorize(session);
     assert.equal((await deliver(testApp(db, { ...deps, tax }), orgId, stripeEvent("checkout.session.completed", session))).status, 200);
-    const [order] = await db.select().from(orders);
+    const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
     assert.equal(order.financialStatus, "authorized");
     await recordSaleTax(db, tax, orgId, checkout.id);
     assert.deepEqual(await sweepStripeTax(db, tax, orgId), { sales: 0, refunds: 0, failed: 0 });
@@ -248,14 +260,14 @@ for (const provider of ["avalara", "anrok"] as const) {
     });
     assert.equal(paid.capturedMinor, 2750n);
     assert.equal(server.sales.size, 1);
-    assert.ok((await db.select().from(checkouts))[0].taxTransactionId);
+    assert.ok((await db.select().from(checkouts).where(eq(checkouts.orgId, orgId)))[0].taxTransactionId);
     assert.deepEqual(await sweepStripeTax(db, tax, orgId), { sales: 0, refunds: 0, failed: 0 });
     assert.deepEqual([server.calls, server.sales.size], [2, 1]);
   });
 }
 
 test("V-W4-CAP1 a route without a capture implementation and a zero-total checkout snapshot automatic", async t => {
-  const { db, shop, orgId, deps, stripe } = await setup(t);
+  const { db, shop, orgId, deps, stripe } = await setup(t, await getSharedDb());
   const unsupported = new FakeStripe();
   const started = await beginCheckout(testApp(db, fakeDeps(unsupported)), shop, unsupported, [{ variant: shop.B, quantity: 1 }]);
   assert.equal(started.checkout.captureMethod, "automatic");
@@ -265,7 +277,7 @@ test("V-W4-CAP1 a route without a capture implementation and a zero-total checko
   const result = await withOrg(orgId, () => startCheckout(db, { ...deps, stripe }, cart.token, cart.key));
   assert.equal(result.kind, "paid");
   assert.equal((await db.select().from(checkouts).where(eq(checkouts.cartId, cart.id)))[0].captureMethod, "automatic");
-  assert.equal((await db.select().from(orders))[0].captureMethod, "automatic");
+  assert.equal((await db.select().from(orders).where(eq(orders.orgId, orgId)))[0].captureMethod, "automatic");
   assert.equal(stripe.sessions.size, 0);
 });
 
@@ -288,11 +300,10 @@ test("V-W4-CAP1 mixed recurring and one-off cart snapshots automatic", async t =
 for (const provider of ["braintree", "nmi", "authorizenet"] as const) {
   for (const kind of ["capture", "partial", "void", "lost capture", "lost void", "retry capture", "retry void"] as const) {
     test(`V-W4-CAP2 ${provider} embedded authorization and ${kind}`, async t => {
-      const { db, pool, drop } = await testDatabase("manual_checkout");
-      t.after(drop);
+      const { db, pool } = await getSharedDb();
       const shop = await seedShop(db);
       const { orgId } = shop;
-      const parent = await registerPaymentAccount(db, orgId, { paymentProvider: provider, merchantRef: "test", accepting: true, live: false });
+      const parent = await registerPaymentAccount(db, orgId, { paymentProvider: provider, merchantRef: `test-${orgId.slice(0, 8)}`, accepting: true, live: false });
       const merchant = await registerMerchantAccount(db, orgId, { providerAccountId: parent.id, externalRef: "test", currency: "CAD" });
       await db.update(shops).set({ captureMethod: "manual", defaultPaymentProvider: provider, defaultPaymentAccountId: parent.id })
         .where(eq(shops.orgId, orgId));
@@ -312,7 +323,7 @@ for (const provider of ["braintree", "nmi", "authorizenet"] as const) {
         return fetcher(...args);
       };
       const bt = provider === "braintree" ? braintreeGateway(db, route, { environment: "sandbox",
-        merchantId: "test", merchantAccountId: "test", privateKey: "fake_private", publicKey: "fake_public" }, { gateway: fake }) : undefined;
+        merchantId: `test-${orgId.slice(0, 8)}`, merchantAccountId: "test", privateKey: "fake_private", publicKey: "fake_public" }, { gateway: fake }) : undefined;
       const gateway = bt ?? (provider === "nmi"
         ? nmiGateway(db, route, { securityKey: "fixture", currency: "CAD", environment: "sandbox" }, { fetch: transport(nmi.fetch) })
         : authorizeNetGateway(db, route, { apiLoginId: "test-login", transactionKey: "test-key", currency: "CAD", environment: "sandbox" },
@@ -356,7 +367,7 @@ for (const provider of ["braintree", "nmi", "authorizenet"] as const) {
       if (kind === "partial" && provider !== "braintree") {
         assert.equal(gateway.capabilities.supportsFinalPartialCapture, false);
         await assert.rejects(request(), /release the remainder/);
-        assert.equal((await db.select().from(providerOperations).where(eq(providerOperations.operation, "capture"))).length, 0);
+        assert.equal((await db.select().from(providerOperations).where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operation, "capture")))).length, 0);
         return;
       }
       if (kind.startsWith("retry")) {
@@ -368,7 +379,7 @@ for (const provider of ["braintree", "nmi", "authorizenet"] as const) {
         await assert.rejects(request(), /pending/);
         fake.transaction.submitForSettlement = submitForSettlement;
         fake.transaction.void = cancel;
-        const [dispatch] = await db.select().from(providerOperations).where(eq(providerOperations.operation, operation));
+        const [dispatch] = await db.select().from(providerOperations).where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operation, operation)));
         assert.equal(dispatch.state, "unknown");
       }
       if (kind.startsWith("lost")) {
@@ -381,7 +392,7 @@ for (const provider of ["braintree", "nmi", "authorizenet"] as const) {
       const settled = await request();
       assert.equal(settled.financialStatus, operation === "void" ? "voided" : "paid");
       assert.equal(settled.capturedMinor, operation === "void" ? 0n : amountMinor);
-      const writes = await db.select().from(providerOperations).where(eq(providerOperations.operation, operation));
+      const writes = await db.select().from(providerOperations).where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operation, operation)));
       assert.deepEqual(writes.map(w => w.state), ["confirmed"]);
       if (kind.startsWith("retry")) assert.equal(writes[0].attemptFence, 2);
       if (kind === "partial") {
@@ -451,8 +462,8 @@ for (const kind of ["capture", "partial", "void"] as const) {
   });
 }
 
-async function authorized(t: TestContext, method: "manual" | "manual_on_fulfill" = "manual") {
-  const f = await setup(t);
+async function authorized(t: TestContext, method: "manual" | "manual_on_fulfill" = "manual", isolated = false) {
+  const f = await setup(t, isolated ? undefined : await getSharedDb());
   const { db, shop, stripe, orgId, app } = f;
   await db.update(shops).set({ captureMethod: method }).where(eq(shops.orgId, orgId));
   const { checkout, sessionId } = await beginCheckout(app, shop, stripe, [{ variant: shop.B, quantity: 2 }]);
@@ -460,7 +471,7 @@ async function authorized(t: TestContext, method: "manual" | "manual_on_fulfill"
   stripe.authorize(session);
   const response = await deliver(app, orgId, stripeEvent("checkout.session.completed", session));
   assert.equal(response.status, 200, await response.text());
-  const [order] = await db.select().from(orders);
+  const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
   assert.equal(order.financialStatus, "authorized");
   const request = () => ({ requestId: randomUUID(), actor: "staff", stripe });
   return { ...f, order, request };
@@ -469,7 +480,7 @@ async function authorized(t: TestContext, method: "manual" | "manual_on_fulfill"
 const cancellation = { restock: true, cancelSubscription: false, reason: "customer", note: null, by: null } as const;
 
 test("V-W4-CAP2 capture, void and cancellation serialize across request keys", async t => {
-  const { db, pool, stripe, orgId, order, request } = await authorized(t);
+  const { db, pool, stripe, orgId, order, request } = await authorized(t, "manual", true);
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const capture = stripe.capturePaymentIntent.bind(stripe);
@@ -498,7 +509,7 @@ test("V-W4-CAP2 capture, void and cancellation serialize across request keys", a
 
 test("V-W4-CAP2 a committed quantity reduction permits one final Stripe partial", async t => {
   const { db, pool, orgId, order, stripe, request } = await authorized(t);
-  const [line] = await db.select().from(orderLines);
+  const [line] = await db.select().from(orderLines).where(eq(orderLines.orderId, order.id));
   const partial = () => captureAuthorizedOrder(db, orgId, order.id, { ...request(), amountMinor: 1500n });
   await assert.rejects(partial(), /documented/);
   assert.deepEqual(stripe.captured, []);
@@ -514,7 +525,7 @@ test("V-W4-CAP2 a committed quantity reduction permits one final Stripe partial"
   assert.deepEqual([paid.authorizedMinor, paid.capturedMinor, stripe.capturable], [2500n, 1500n, 0]);
   await assert.rejects(partial());
   assert.deepEqual(stripe.captured, [1500]);
-  const [event] = await db.select().from(outbox).where(eq(outbox.topic, "orders/paid"));
+  const [event] = await db.select().from(outbox).where(and(eq(outbox.orgId, orgId), eq(outbox.topic, "orders/paid")));
   assert.equal((event.payload as Record<string, unknown>).payment_minor, "1500");
   assert.deepEqual(await checkInvariants(pool), []);
 });
@@ -533,7 +544,7 @@ test("V-W4-CAP2 authorized cancellation dispatches a single void", async t => {
   assert.equal(result.order.financialStatus, "voided");
   await assert.rejects(voidAuthorizedOrder(db, orgId, order.id, request()));
   assert.deepEqual(stripe.canceledIntents, [order.providerPaymentId]);
-  assert.equal((await db.select().from(outbox).where(eq(outbox.topic, "orders/cancelled"))).length, 1);
+  assert.equal((await db.select().from(outbox).where(and(eq(outbox.orgId, orgId), eq(outbox.topic, "orders/cancelled")))).length, 1);
   assert.deepEqual(await checkInvariants(pool), []);
 });
 
@@ -545,7 +556,7 @@ function shipping(db: Awaited<ReturnType<typeof setup>>["db"], orgId: string, id
   const blocked = async () => {
     for (const provider of ["manual", "carrier"]) await assert.rejects(ship(provider));
     assert.equal(carrier.calls, 0);
-    assert.deepEqual(await db.select().from(fulfillments), []);
+    assert.deepEqual(await db.select().from(fulfillments).where(eq(fulfillments.orgId, orgId)), []);
   };
   return { ship, blocked, carrier };
 }
@@ -576,20 +587,20 @@ test("V-W4-CAP3 fraud hold, expiry, decline and pending capture block both paths
   stripe.delaySettlement = true;
   await blocked();
   assert.deepEqual(stripe.captured, [2500]);
-  assert.equal((await db.select().from(orders))[0].financialStatus, "authorized");
+  assert.equal((await db.select().from(orders).where(eq(orders.orgId, orgId)))[0].financialStatus, "authorized");
   stripe.status = "succeeded";
   const requestId = randomUUID();
   assert.equal((await ship("carrier", requestId)).status, 201);
   assert.equal((await ship("carrier", requestId)).status, 201);
   assert.equal(carrier.calls, 1);
-  assert.equal((await db.select().from(fulfillments)).length, 1);
+  assert.equal((await db.select().from(fulfillments).where(eq(fulfillments.orgId, orgId))).length, 1);
   assert.deepEqual(stripe.captured, [2500]);
   assert.deepEqual(await checkInvariants(pool), []);
 });
 
 test("V-W4-CAP4 overdue authorization needs provider expiry proof and keeps ledger parity", async t => {
   const { db, pool, order, orgId, parent, child, stripe, shop } = await authorized(t);
-  const [line] = await db.select().from(orderLines);
+  const [line] = await db.select().from(orderLines).where(eq(orderLines.orderId, order.id));
   const tx = await pool.connect();
   try {
     await tx.query("begin");
@@ -607,7 +618,7 @@ test("V-W4-CAP4 overdue authorization needs provider expiry proof and keeps ledg
     assert.equal((await sweepAuthorizations(db, orgId, { now: warn, stripe })).warned, 1);
     assert.equal((await sweepAuthorizations(db, orgId, { now: warn, stripe })).warned, 0);
     assert.equal((await sweepAuthorizations(db, orgId, { now: cutoff, stripe })).unresolved, 1);
-    assert.equal((await db.select().from(orders))[0].financialStatus, "authorized");
+    assert.equal((await db.select().from(orders).where(eq(orders.orgId, orgId)))[0].financialStatus, "authorized");
     const route = { orgId, paymentProvider: "stripe" as const, accountId: parent.id, merchantAccountId: child.id, live: false };
     class ExpiredGateway extends StripeGatewayAdapter {
       override async retrievePayment(id: string) {
@@ -619,11 +630,11 @@ test("V-W4-CAP4 overdue authorization needs provider expiry proof and keeps ledg
     const opts = { now: cutoff, checkout: { registry: () => new Map([[child.id, new ExpiredGateway(route, stripe)]]) } };
     assert.equal((await sweepAuthorizations(db, orgId, opts)).voided, 1);
     assert.equal((await sweepAuthorizations(db, orgId, opts)).voided, 0);
-    const [after] = await db.select().from(orders);
+    const [after] = await db.select().from(orders).where(eq(orders.orgId, orgId));
     assert.match(after.attentionReason!, /Review identity.*expired/);
     assert.equal(after.status, "cancelled");
     assert.equal((await levelOf(db, orgId, shop.B.id)).committed, 0);
-    assert.equal((await db.select().from(paymentTransactions).where(eq(paymentTransactions.kind, "void"))).length, 1);
+    assert.equal((await db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.kind, "void")))).length, 1);
     await tx.query("begin");
     await append(tx, orgId, order.id, { type: "cancel", key: "cancel" });
     await tx.query("commit");
@@ -632,12 +643,11 @@ test("V-W4-CAP4 overdue authorization needs provider expiry proof and keeps ledg
   assert.deepEqual(await checkInvariants(pool), []);
 });
 
-async function authorizedDdp(t: TestContext) {
-  const { db, pool, drop } = await testDatabase("capture_ddp");
-  t.after(drop);
+async function authorizedDdp(_t: TestContext) {
+  const { db, pool } = await getSharedDb();
   const { shop, cart, fake, port } = await zonosCart(db);
   const { orgId } = shop;
-  const account = await registerPaymentAccount(db, orgId, { paymentProvider: "stripe", merchantRef: "acct_Ddp", live: false, accepting: true });
+  const account = await registerPaymentAccount(db, orgId, { paymentProvider: "stripe", merchantRef: `acct_Ddp_${orgId.slice(0, 8)}`, live: false, accepting: true });
   await registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: account.merchantRef, isDefault: true });
   await db.update(shops).set({ captureMethod: "manual_on_fulfill", defaultPaymentProvider: "stripe", defaultPaymentAccountId: account.id })
     .where(eq(shops.orgId, orgId));
@@ -650,7 +660,7 @@ async function authorizedDdp(t: TestContext) {
   stripe.authorize(session);
   const response = await deliver(testApp(db, deps), orgId, stripeEvent("checkout.session.completed", session));
   assert.equal(response.status, 200, await response.text());
-  const [order] = await db.select().from(orders);
+  const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
   return { db, pool, order, orgId, stripe, port, fake };
 }
 
@@ -661,9 +671,9 @@ test("V-W4-CAP2 a void invalidates the unused DDP quote locally", async t => {
   stripe.capturable = 0;
   const intent = await stripe.retrievePaymentIntent(order.providerPaymentId!);
   await receiveEvent(db, orgId, stripeEvent("payment_intent.canceled", intent), { stripe });
-  const [quote] = await db.select().from(landedCostQuotes);
+  const [quote] = await db.select().from(landedCostQuotes).where(eq(landedCostQuotes.orgId, orgId));
   assert.ok(quote.expiresAt && quote.expiresAt <= new Date());
-  assert.deepEqual((await db.select().from(landedCostOperations)).map(r => r.operation), ["quote"]);
+  assert.deepEqual((await db.select().from(landedCostOperations).where(eq(landedCostOperations.orgId, orgId))).map(r => r.operation), ["quote"]);
   assert.equal(fake.calls, calls);
   assert.deepEqual(await checkInvariants(pool), []);
 });
@@ -671,8 +681,8 @@ test("V-W4-CAP2 a void invalidates the unused DDP quote locally", async t => {
 test("V-W4-CAP3 frozen DDP quote and post-capture duty gate precede carrier dispatch", async t => {
   const { db, pool, order, orgId, stripe, port, fake } = await authorizedDdp(t);
   const { ship, blocked, carrier } = shipping(db, orgId, order.id, stripe);
-  const [quote] = await db.select().from(landedCostQuotes);
-  const commits = () => db.select().from(landedCostOperations).where(eq(landedCostOperations.operation, "commit"));
+  const [quote] = await db.select().from(landedCostQuotes).where(eq(landedCostQuotes.orgId, orgId));
+  const commits = () => db.select().from(landedCostOperations).where(and(eq(landedCostOperations.orgId, orgId), eq(landedCostOperations.operation, "commit")));
   assert.deepEqual(await commits(), []);
   await db.update(landedCostQuotes).set({ expiresAt: new Date(0) }).where(eq(landedCostQuotes.id, quote.id));
   await blocked();
@@ -757,7 +767,7 @@ for (const state of ["sent", "unknown"]) {
         const start = action === "retry_void" ? voidAuthorizedOrder : captureAuthorizedOrder;
         await assert.rejects(start(db, orgId, order.id, first), /pending/);
       }
-      const [prior] = await db.select().from(providerOperations).where(eq(providerOperations.operation, operation));
+      const [prior] = await db.select().from(providerOperations).where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operation, operation)));
       assert.equal(prior.state, state);
       assert.equal(prior.requestDigest, requestDigest);
       let reads = 0;
@@ -801,13 +811,13 @@ for (const method of ["manual", "manual_on_fulfill"] as const) {
     await db.insert(fulfillmentServices).values({ orgId, id: randomUUID(), locationId: fo.locationId, legacyId: 1n, name: "Warehouse", handle: "warehouse" });
     const submit = buildExecutors({ stripe })["cm.fulfillment_order.submit_request"]!;
     const run = () => submit({ db, orgId, requestId: randomUUID(), requester: { kind: "person", role: "owner", display: "Staff", id: "staff", orgId } }, { id: fo.id, body: {} });
-    const calls = () => db.select().from(outbox).where(eq(outbox.topic, "fulfillment_orders/fulfillment_request_submitted"));
+    const calls = () => db.select().from(outbox).where(and(eq(outbox.orgId, orgId), eq(outbox.topic, "fulfillment_orders/fulfillment_request_submitted")));
     const capture = stripe.capturePaymentIntent.bind(stripe);
     stripe.capturePaymentIntent = async () => { throw Object.assign(new Error("Decline"), { type: "StripeCardError" }); };
     await assert.rejects(run(), /capture before shipment|operation declined/);
     assert.equal((await calls()).length, 0);
-    assert.equal((await db.select().from(fulfillmentOrders))[0].requestStatus, "unsubmitted");
-    assert.equal((await db.select().from(providerOperations).where(eq(providerOperations.operation, "order_capture"))).length, method === "manual" ? 0 : 1);
+    assert.equal((await db.select().from(fulfillmentOrders).where(eq(fulfillmentOrders.orgId, orgId)))[0].requestStatus, "unsubmitted");
+    assert.equal((await db.select().from(providerOperations).where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operation, "order_capture")))).length, method === "manual" ? 0 : 1);
     if (method === "manual") return;
     stripe.capturePaymentIntent = capture;
     assert.equal((await run()).status, 200);
@@ -840,10 +850,10 @@ for (const status of ["succeeded", "canceled"] as const) {
     const deliverOne = () => deliver(app, orgId, stripeEvent(paid ? "payment_intent.succeeded" : "payment_intent.canceled",
       { ...intent, amount: paid ? 2500 : 2000, amount_received: paid ? 2500 : 0, amount_capturable: 0, status }));
     assert.equal((await deliverOne()).status, 200);
-    const [first] = await db.select().from(orders);
+    const [first] = await db.select().from(orders).where(eq(orders.orgId, orgId));
     assert.match(first.attentionReason!, paid ? /capture has no matching request/ : /void amount/);
     assert.equal((await deliverOne()).status, 200);
-    const [second] = await db.select().from(orders);
+    const [second] = await db.select().from(orders).where(eq(orders.orgId, orgId));
     assert.equal(second.version, first.version);
     assert.equal(second.financialStatus, "authorized");
   });

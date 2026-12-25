@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { ShieldCheck } from "lucide-react";
 import { PlainBadge } from "../../../components/badges.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { Page } from "../../../components/page.tsx";
@@ -20,9 +19,11 @@ export const dynamic = "force-dynamic";
 
 export default async function PaymentsCheckPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const session = await requireServerSession();
-  const timeZone = await getShopTimezone(session);
   const params = flat(await searchParams);
-  const res = await engineOrgFetch<PaymentsCheckResponse>(session, `/payments-check?${pagingQuery(params).toString()}`);
+  const [res, timeZone] = await Promise.all([
+    engineOrgFetch<PaymentsCheckResponse>(session, `/payments-check?${pagingQuery(params).toString()}`),
+    getShopTimezone(session),
+  ]);
   const data = res.ok ? res.data : null;
   const isOwner = session.principal.role === "owner";
   const rows: IndexRow[] = (data?.findings ?? []).map((f) => ({
@@ -43,7 +44,6 @@ export default async function PaymentsCheckPage({ searchParams }: { searchParams
   return (
     <Page
       title="Payments check"
-      icon={ShieldCheck}
       subtitle="Commerce compares each order with what Stripe holds, every hour for the last two days. Each difference stays here until a later check finds the two sides equal, or an owner dismisses it with a reason."
       primary={isOwner ? <RunCheckButton /> : undefined}
       badges={latest === "running" ? <PlainBadge label="Check in progress" tone="warning" /> : latest === "failed" ? <PlainBadge label="Last check could not finish" tone="critical" /> : undefined}

@@ -18,7 +18,7 @@ import { anrokAccountRef } from "../tax/anrok-adapter.ts";
 import { avalaraAccountRef } from "../tax/avalara-adapter.ts";
 import { openSecret, proposalReferences, sealSecret, sealSecretWithDek } from "./secrets.ts";
 import { activeShopDek, ensureActiveShopDek, lockShopDeks, MANAGED_KEY_FIELD, shopDeksFor } from "./shop-keys.ts";
-import { CAPTURE_METHODS, ARCHWAY_SETTING_GROUPS, ignoredInRow, ignoredReason, ignoredSecrets, isAdyenLivePrefix, isStripePublishableKey, parseExpressWallets, parseTippingPresets, checkoutBoolean, PAYMENT_SETTING_VALUES, publicSettingsFields, SECRET_FIELDS, SETTING_FIELDS, storedSettings } from "./settings.ts";
+import { CAPTURE_METHODS, ARCHWAY_SETTING_GROUPS, ignoredInRow, ignoredReason, ignoredSecrets, isAdyenLivePrefix, isStripePublishableKey, parseExpressWallets, parseNonRecurringLineAttributeKeys, parseTippingPresets, checkoutBoolean, PAYMENT_SETTING_VALUES, publicSettingsFields, SECRET_FIELDS, SETTING_FIELDS, storedSettings } from "./settings.ts";
 
 const MEDIA_URLS = new Set(["media.s3Endpoint", "media.s3PublicUrl", "media.cloudflareZoneUrl", "media.imgproxyUrl", "onlineStore.socialSharingImageUrl"]);
 
@@ -53,6 +53,14 @@ function validateValue(field: string, input: unknown): string {
   if (field === "webhooks.storefrontUrl" && URL.parse(value)?.protocol !== "https:") throw new UserError(400, "Expected an HTTPS webhook URL", { field });
   if (field === "webhooks.includeOrderStatusUrl" && ignoredReason(field, value)) throw new UserError(400, "Expected true or false", { field });
   if (field === "privacy.defaultConsentMode" && ignoredReason(field, value)) throw new UserError(400, "Expected opt_in or opt_out", { field });
+  if (field === "agentic.acpEnabled" && ignoredReason(field, value)) throw new UserError(400, "Expected true or false", { field });
+  if (field === "agentic.maxOrderMinor" && ignoredReason(field, value)) throw new UserError(400, "Expected a positive whole number in the shop's minor units, such as 50000 for 500.00", { field });
+  if (field === "subscriptions.portalUrl" && ignoredReason(field, value)) {
+    throw new UserError(400, "Expected an HTTPS URL without credentials or a fragment", { field });
+  }
+  if (field === "subscriptions.nonRecurringLineAttributeKeys" && ignoredReason(field, value)) {
+    throw new UserError(400, "Expected up to 50 comma-separated line attribute keys without control characters", { field });
+  }
   if (Object.hasOwn(PAYMENT_SETTING_VALUES, field) && !PAYMENT_SETTING_VALUES[field].includes(value)) throw new UserError(400, `Expected ${PAYMENT_SETTING_VALUES[field].join(", ")}`, { field });
   if (field === "paypal.clientId" && !/^[A-Za-z0-9_-]{1,256}$/.test(value)) throw new UserError(400, "Enter a valid PayPal client ID", { field });
   if (PROVIDER_IDS.has(field) && !isProviderId(value)) throw new UserError(400, "Expected the identifier from the provider's dashboard: letters, digits, underscores and hyphens", { field });
@@ -115,6 +123,8 @@ export function settingsPatch(body: Record<string, unknown>): Record<string, str
       } else if (name === "checkout.tippingLabel" && value !== null) {
         if (typeof value !== "string" || ignoredReason(name, value)) throw new UserError(400, "Expected a single line of up to 80 characters", { field: name });
         patch[name] = value.trim();
+      } else if (name === "subscriptions.nonRecurringLineAttributeKeys" && value !== null) {
+        patch[name] = parseNonRecurringLineAttributeKeys(validateValue(name, value)).join(",");
       } else if (checkoutBoolean(name) && typeof value === "boolean") patch[name] = String(value);
       else patch[name] = value === null && !REQUIRED.has(name) ? null : validateValue(name, value);
     }

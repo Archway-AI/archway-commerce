@@ -47,14 +47,13 @@ const domainSources = {
 /** Every Settings page, in the index's order. Parity pages follow Shopify's Settings list. */
 export const SETTINGS_PAGES = [
   // ---- Store settings (Shopify parity) --------------------------------------------------------------------------------------------------------
-  { id: "general", group: "parity", title: "General", hint: "Store details, address, units and order numbers", href: "/settings/general", reads: ["/shop", SELF("general")] },
-  { id: "organization", group: "parity", title: "Organization", hint: "Organization details and stores", href: "/settings/organization", reads: ["/shop", "/domains?view=summary"], ownerOnly: true, derives: domainSources },
+  { id: "general", group: "parity", title: "General", hint: "Store details, address, units and order numbers", href: "/settings/general", routes: ["/settings/organization"], reads: ["/shop", SELF("general")] },
   { id: "users", group: "parity", title: "Users and permissions", hint: "Staff and their access", href: "/keys", reads: [], ownerOnly: true },
-  { id: "payouts", group: "parity", title: "Payouts", hint: "Partner earnings and payout method", href: "/settings/payouts", reads: [], ownerOnly: true },
-  { id: "partner-billing", group: "parity", title: "Partner billing", hint: "Partner invoices and billing details", href: "/settings/partner-billing", reads: [], ownerOnly: true },
-  { id: "plan", group: "parity", title: "Plan", hint: "Store subscription plan", href: "/settings/plan", reads: [], ownerOnly: true },
-  { id: "billing", group: "parity", title: "Billing", hint: "Organization bills and billing profile", href: "/settings/billing", reads: [], ownerOnly: true },
+  { id: "plan", group: "parity", title: "Plan", hint: "Store subscription plan", href: "/settings/plan", reads: ["/billing"], ownerOnly: true },
+  { id: "billing", group: "parity", title: "Billing", hint: "Store bills and billing profile", href: "/settings/billing", reads: ["/billing"], ownerOnly: true },
   { id: "payments", group: "parity", title: "Payments", hint: "Payment methods, capture and provider status", href: "/settings/payments", reads: ["/payments"] },
+  { id: "payouts", group: "parity", title: "Payouts", hint: "Partner earnings and payout method", href: "/settings/payouts", reads: ["/finance/summary", "/finance/payouts?limit=5", "/payments"], ownerOnly: true },
+  { id: "partner-billing", group: "parity", title: "Partner billing", hint: "Partner invoices and billing details", href: "/settings/partner-billing", reads: ["/billing"], ownerOnly: true },
   { id: "checkout", group: "parity", title: "Checkout", hint: "Contact and delivery fields, marketing choices, order actions and the checkout theme", href: "/settings/checkout", reads: ["/checkout-settings", "/checkout-theme", "/checkout-blocks", SELF("checkout")] },
   { id: "customer-accounts", group: "parity", title: "Customer accounts", hint: "Whether customers sign in", href: "/settings/customer-accounts", reads: ["/customer-account/settings"] },
   { id: "shipping", group: "parity", title: "Shipping and delivery", hint: "Shipping zones and rates", href: "/settings#shipping", routes: ["/settings/shipping", "/settings/local-delivery", "/settings/packing-slips"], reads: ["/shipping", SELF("shipping")] },
@@ -62,6 +61,7 @@ export const SETTINGS_PAGES = [
   { id: "locations", group: "parity", title: "Locations", hint: "Where you stock and fulfill orders", href: "/settings/locations", reads: ["/locations?first=20"] },
   { id: "markets", group: "parity", title: "Markets", hint: "Countries, currencies and prices", href: "/markets", reads: [] },
   { id: "apps", group: "parity", title: "Apps and sales channels", hint: "Apps made for this store, their access and installs", href: "/settings/apps", reads: ["/apps"] },
+  { id: "bulk-operations", group: "parity", title: "Bulk operations", hint: "Bulk queries and mutations apps and keys ran, and their results", href: "/settings/bulk-operations", reads: ["/bulk-operations?limit=50"] },
   { id: "sales-channels", group: "parity", title: "Sales channels", hint: "Online store and sales channels", href: "/settings/sales-channels", reads: ["/domains?view=summary", SELF("sales-channels")], derives: domainSources },
   {
     id: "domains", group: "parity", title: "Domains", hint: "Your store's addresses", href: "/settings/domains", reads: ["/domains", SELF("domains")],
@@ -157,9 +157,11 @@ export const SETTINGS_PAGES = [
       { title: "Email service", description: "The sender name and address are set in Notifications.", fields: [
         { name: "email.provider", label: "Service", input: opts(["log", "Don't send (write to the log only)"], ["resend", "Resend"], ["smtp", "SMTP (Amazon SES, Postmark, Mailgun or your own server)"]) },
         { name: "email.from", label: "From header", help: "Used only when Notifications has no sender email.", input: "text" },
+        { name: "email.backInStockDelivery", label: "Back-in-stock notifications", help: "Empty: Commerce emails waitlisted shoppers on restock. Set to External when a paired app such as Archway Campaigns handles variants/in_stock notifications.", input: opts(["commerce", "Commerce (built-in email)"], ["external", "External provider (variants/in_stock webhook only)"]) },
       ] },
       { title: "Resend", when: [{ name: "email.provider", is: ["resend"] }], fields: [
         { name: "email.resendApiKey", label: "API key", input: "secret" },
+        { name: "email.resendWebhookSecret", label: "Webhook signing secret", help: "Starts with whsec_. Verifies the bounce and complaint webhook at /webhooks/email/resend/<shop>.", input: "secret" },
       ] },
       { title: "SMTP", when: [{ name: "email.provider", is: ["smtp"] }], fields: [
         { name: "email.smtpHost", label: "Host", help: "For Amazon SES, the SMTP endpoint of your region.", input: "text" },
@@ -167,6 +169,7 @@ export const SETTINGS_PAGES = [
         { name: "email.smtpSecurity", label: "Security", input: opts(["starttls", "STARTTLS"], ["tls", "TLS"]) },
         { name: "email.smtpUser", label: "User name", input: "text" },
         { name: "email.smtpPassword", label: "Password", help: "Changing the SMTP destination clears its password unless you save a replacement with it.", input: "secret" },
+        { name: "email.sesWebhookSecret", label: "Bounce webhook secret", help: "Sent as X-Archway-Email-Signature by your SNS forwarder to /webhooks/email/ses/<shop>.", input: "secret" },
       ] },
     ],
   },
@@ -178,6 +181,11 @@ export const SETTINGS_PAGES = [
         { name: "payments.primary", label: "Primary payment provider", help: "Empty: Stripe.", input: opts(["stripe", "Stripe"], ["braintree", "Braintree"], ["adyen", "Adyen"], ["nmi", "NMI"], ["authorizenet", "Authorize.Net"], ["paypal", "Direct PayPal"]) },
         { name: "payments.walletProvider", label: "Wallet provider", help: "PayPal and Venmo through Braintree beside the primary provider's cards.", input: opts(["none", "None"], ["braintree", "Braintree (PayPal and Venmo)"]) },
         { name: "tax.provider", label: "Tax engine", help: "Chosen apart from the payment provider. Empty: the store's tax setting.", input: opts(["none", "No tax engine"], ["stripe_tax", "Stripe Tax"], ["built_in_rates", "Built-in rates"], ["avalara", "Avalara"], ["taxjar", "TaxJar"], ["anrok", "Anrok"]) },
+      ] },
+      { title: "Subscriptions billing authority", description: "Choose whether Commerce runs its scheduled Archway MIT renewal scanner/dispatcher or delegates recurring billing to an external engine such as Archway Subscriptions. Stripe Billing webhooks and explicit billing attempts are unaffected.", fields: [
+        { name: "subscriptions.billingAuthority", label: "Billing authority", help: "Empty: Commerce runs scheduled MIT renewals. Set to External to skip Commerce's scheduled MIT cron while keeping expired-lease reconciliation active.", input: opts(["commerce", "Commerce (built-in scheduler)"], ["external", "External billing engine"]) },
+        { name: "subscriptions.portalUrl", label: "External customer portal URL", help: "Optional HTTPS URL of an external subscription portal (such as Archway Subscriptions). When set, /account/subscriptions links shoppers there and disables local pause/resume/skip mutations.", input: "url" },
+        { name: "subscriptions.nonRecurringLineAttributeKeys", label: "Non-recurring line attribute keys", help: "Comma-separated checkout line attribute keys stripped from subscription contracts and renewal orders (single-use _ephemeral_*, _once_*, *_nonce and _checkout/_fulfillment/_order/_session _binding/_token keys are always stripped).", input: "text" },
       ] },
       { title: "Stripe keys", description: "Keys are stored encrypted and never shown again. The mode follows the secret key: sk_test_ is test, sk_live_ is live.", fields: [
         { name: "stripe.publishableKey", label: "Publishable key", help: "Starts with pk_. It is safe to show shoppers.", input: "text" },
@@ -326,7 +334,15 @@ export const SETTINGS_PAGES = [
       ] },
     ],
   },
-  { id: "agentic", group: "platform", title: "Agentic commerce", hint: "How shopping agents find and buy from your store", href: "/settings/archway/agentic", reads: [SELF("agentic"), "/ucp/platforms"], sections: [] },
+  { id: "agentic", group: "platform", title: "Agentic commerce", hint: "How shopping agents find and buy from your store", href: "/settings/archway/agentic", reads: [SELF("agentic"), "/ucp/platforms"],
+    sections: [
+      { title: "Agent checkout", description: "Whether shopping agents may start and complete checkouts over the Agentic Commerce Protocol or Universal Commerce Protocol.", fields: [
+        { name: "agentic.acpEnabled", label: "Agent checkout", help: "Off: ACP and UCP checkout calls get a 403 and discovery documents stay public.", input: opts(["true", "On"], ["false", "Off"]) },
+      ] },
+      { title: "Agent allowances", description: "The largest order an agent may complete without a person.", fields: [
+        { name: "agentic.maxOrderMinor", label: "Maximum order total", help: "In the shop's minor units (50000 is 500.00 in a two-decimal currency). Empty: no cap.", input: "text" },
+      ] },
+    ] },
   {
     id: "api-access", group: "platform", title: "API and MCP access", hint: "API keys, MCP servers and signing keys", href: "/settings/archway/api-access", reads: [SELF("api-access")],
     sections: [
@@ -343,6 +359,7 @@ export const SETTINGS_PAGES = [
   // Archway's own, with no place in Shopify's Settings: governance, and the facets Shopify keeps in its Search & Discovery app.
   { id: "approvals", group: "platform", title: "Approvals", hint: "Requests waiting for a second person", href: "/approvals", reads: [] },
   { id: "filters", group: "platform", title: "Storefront filters", hint: "Facets on collection and search pages", href: "/settings#filters", reads: ["/filters/settings"] },
+  { id: "search", group: "platform", title: "Search and discovery", hint: "Synonyms and pinned products for storefront search", href: "/settings/search", reads: ["/search/synonyms", "/search/boosts"] },
 ] as const satisfies readonly SettingsPage[];
 
 export type PageId = (typeof SETTINGS_PAGES)[number]["id"];
@@ -362,6 +379,9 @@ export const SETTING_PAGE: Readonly<Record<SettingName, PageId>> = {
   "payments.primary": "payment-provider",
   "payments.walletProvider": "payment-provider",
   "tax.provider": "payment-provider",
+  "subscriptions.billingAuthority": "payment-provider",
+  "subscriptions.portalUrl": "payment-provider",
+  "subscriptions.nonRecurringLineAttributeKeys": "payment-provider",
   "landedCost.provider": "payment-provider",
   "landedCost.ddpCountries": "payment-provider",
   "landedCost.nonDdpPolicy": "payment-provider",
@@ -425,6 +445,9 @@ export const SETTING_PAGE: Readonly<Record<SettingName, PageId>> = {
   "email.provider": "email",
   "email.from": "email",
   "email.resendApiKey": "email",
+  "email.resendWebhookSecret": "email",
+  "email.sesWebhookSecret": "email",
+  "email.backInStockDelivery": "email",
   "email.smtpHost": "email",
   "email.smtpPort": "email",
   "email.smtpSecurity": "email",
@@ -455,6 +478,8 @@ export const SETTING_PAGE: Readonly<Record<SettingName, PageId>> = {
   "webhooks.includeOrderStatusUrl": "api-access",
   "abandoned.afterHours": "checkout",
   "privacy.defaultConsentMode": "customer-privacy",
+  "agentic.acpEnabled": "agentic",
+  "agentic.maxOrderMinor": "agentic",
   "serverEvents.ga4MeasurementId": "server-events",
   "serverEvents.ga4ApiSecret": "server-events",
   "serverEvents.metaPixelId": "server-events",

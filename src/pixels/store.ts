@@ -12,6 +12,7 @@
 // leaves out (as the store profile, src/store-profile): delete is its own action. Each change is one version of the pixel and one `shop/update` event,
 // which names the pixel and never carries its code. Every value is parsed again when a held request runs, and again where a sandbox page is built.
 import { randomUUID, randomUUIDv7 } from "node:crypto";
+import vm from "node:vm";
 import { and, asc, eq, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { object, UserError, WriteError } from "../admin/input.ts";
@@ -273,11 +274,175 @@ export const customPixelExecutors = (write: Write): Executors => {
   };
 };
 
+export type PixelTestInput = {
+  eventName?: string;
+  domain?: string;
+  consent?: {
+    analytics?: boolean;
+    marketing?: boolean;
+    preferences?: boolean;
+    saleOfData?: boolean;
+  };
+};
+
+export type PixelTestCheck = {
+  id: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  detail: string;
+};
+
+export type PixelTestResult = {
+  ok: boolean;
+  wouldFire: boolean;
+  eventName: string;
+  subscribedEvents: string[];
+  syntaxError: string | null;
+  checks: PixelTestCheck[];
+  samplePayload: Record<string, unknown>;
+};
+
+const STANDARD_PIXEL_EVENTS = new Set([
+  "page_viewed",
+  "product_viewed",
+  "product_added_to_cart",
+  "checkout_started",
+  "checkout_contact_info_submitted",
+  "checkout_address_info_submitted",
+  "checkout_shipping_info_submitted",
+  "payment_info_submitted",
+  "checkout_completed",
+]);
+
+function extractSubscribedEvents(code: string): string[] {
+  const found = new Set<string>();
+  const re = /analytics\.subscribe\(\s*["'`]([a-zA-Z0-9_.*-]+)["'`]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(code)) !== null) {
+    if (m[1]) found.add(m[1]);
+  }
+  return [...found];
+}
+
+export function testPixelDryRun(pixel: PixelView, input: PixelTestInput = {}): PixelTestResult {
+  const eventName = typeof input.eventName === "string" && input.eventName.trim() ? input.eventName.trim() : "checkout_completed";
+  const consent = {
+    analytics: input.consent?.analytics ?? true,
+    marketing: input.consent?.marketing ?? true,
+    preferences: input.consent?.preferences ?? false,
+    saleOfData: input.consent?.saleOfData ?? false,
+  };
+  const checks: PixelTestCheck[] = [];
+  let syntaxError: string | null = null;
+  let subscribedEvents: string[] = [];
+
+  const specValid = passesToday(pixel);
+  checks.push({
+    id: "spec",
+    label: "Pixel configuration",
+    status: specValid ? "pass" : "fail",
+    detail: specValid ? "Passes current sandbox and privacy validation rules." : "Pixel configuration fails current validation rules.",
+  });
+
+  if (pixel.kind === "custom") {
+    const source = pixel.code ?? "";
+    try {
+      new vm.Script(source, { filename: "custom-pixel.js" });
+      checks.push({ id: "syntax", label: "JavaScript syntax", status: "pass", detail: "Code parses without syntax errors." });
+    } catch (err) {
+      syntaxError = err instanceof Error ? err.message : "Syntax error";
+      checks.push({ id: "syntax", label: "JavaScript syntax", status: "fail", detail: syntaxError });
+    }
+    subscribedEvents = extractSubscribedEvents(source);
+    const listensToEvent = subscribedEvents.includes(eventName) || subscribedEvents.includes("all_events") || subscribedEvents.includes("all_standard_events");
+    checks.push({
+      id: "subscription",
+      label: `Event listener (${eventName})`,
+      status: listensToEvent ? "pass" : subscribedEvents.length > 0 ? "warn" : "warn",
+      detail: listensToEvent
+        ? `Subscribes to ${eventName}.`
+        : subscribedEvents.length > 0
+          ? `Listens to ${subscribedEvents.join(", ")}, not ${eventName}.`
+          : `No analytics.subscribe("${eventName}", ...) call detected in pixel source.`,
+    });
+  } else {
+    const cid = pixel.gtm?.containerId ?? "";
+    subscribedEvents = pixel.gtm?.emitGa4Events
+      ? ["checkout_started", "checkout_shipping_info_submitted", "payment_info_submitted", "checkout_completed"]
+      : ["checkout_started", "checkout_completed"];
+    checks.push({
+      id: "gtm",
+      label: "GTM container",
+      status: cid ? "pass" : "fail",
+      detail: cid
+        ? `Container ${cid}${pixel.gtm?.emitGa4Events ? " with GA4 ecommerce events enabled" : ""}.`
+        : "Missing GTM container ID.",
+    });
+  }
+
+  const missingConsent: string[] = [];
+  if (!consent.analytics) missingConsent.push("analytics");
+  if (pixel.privacy.permission === "required") {
+    if (pixel.privacy.marketing && !consent.marketing) missingConsent.push("marketing");
+    if (pixel.privacy.preferences && !consent.preferences) missingConsent.push("preferences");
+    if (pixel.privacy.saleOfData && !consent.saleOfData) missingConsent.push("sale of data");
+  }
+  checks.push({
+    id: "consent",
+    label: "Customer privacy consent",
+    status: missingConsent.length === 0 ? "pass" : "fail",
+    detail: missingConsent.length === 0
+      ? "Simulated shopper consent satisfies this pixel's privacy requirements."
+      : `Blocked until shopper grants: ${missingConsent.join(", ")}.`,
+  });
+
+  const testDomain = typeof input.domain === "string" ? input.domain.trim().toLowerCase() : "";
+  if (testDomain) {
+    const allowed = pixel.allowedDomains.map((d) => d.toLowerCase());
+    const okDomain = allowed.includes(testDomain);
+    checks.push({
+      id: "domain",
+      label: `Outbound domain (${testDomain})`,
+      status: okDomain ? "pass" : "fail",
+      detail: okDomain ? `${testDomain} is in allowedDomains.` : `${testDomain} is blocked by sandbox CSP (not in allowedDomains).`,
+    });
+  }
+
+  checks.push({
+    id: "status",
+    label: "Connection status",
+    status: pixel.status === "connected" ? "pass" : "warn",
+    detail: pixel.status === "connected" ? "Connected and active on checkout pages." : "Currently disconnected; connect to run on live checkouts.",
+  });
+
+  const failed = checks.some((c) => c.status === "fail");
+  const wouldFire = !failed && (pixel.kind === "gtm" || subscribedEvents.includes(eventName) || subscribedEvents.includes("all_events") || subscribedEvents.includes("all_standard_events"));
+  const samplePayload = {
+    name: STANDARD_PIXEL_EVENTS.has(eventName) ? eventName : "checkout_completed",
+    timestamp: new Date().toISOString(),
+    data: {
+      checkout: {
+        currencyCode: "USD",
+        totalPrice: { amount: 48.0, currencyCode: "USD" },
+        lineItems: [{ title: "Sample product", quantity: 1, variant: { sku: "SAMPLE-01" } }],
+      },
+    },
+  };
+
+  return { ok: !failed, wouldFire, eventName, subscribedEvents, syntaxError, checks, samplePayload };
+}
+
 export function registerCustomPixelRoutes(app: Hono, kit: AdminKit): void {
   const { org, read, write, id } = kit;
   const base = `${org}/custom-pixels`;
   const optionalVersion = (b: Record<string, unknown>) => (b.expectedVersion === undefined ? {} : { expectedVersion: parseVersion(b.expectedVersion) });
   app.get(base, read((db, orgId) => readPixelsConfig(db, orgId)));
+  app.post(`${base}/:id/test`, read(async (db, orgId, c) => {
+    const pixel = await readPixel(db, orgId, id(c, "id"));
+    if (!pixel) throw new WriteError(404, "Pixel not found");
+    const raw = await kit.readBody(c).catch(() => ({}));
+    return testPixelDryRun(pixel, raw as PixelTestInput);
+  }));
   // Each planner parses the body first, so a mistake is a 400 before anything is stored or waits for an owner.
   app.put(base, write("cm.pixel.update", async (_orgId, b) => { parsePixelsConfig(b); return { config: true, body: b }; }));
   app.post(base, write("cm.pixel.create", async (_orgId, b) => {

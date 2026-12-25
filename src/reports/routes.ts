@@ -14,6 +14,7 @@
 //   GET .../reports/sessions[.csv]
 //   GET .../reports/inventory[.csv]         (and /inventory-value[.csv], ?locationId)
 //   GET .../reports/low-stock[.csv]
+//   GET .../reports/conversion-funnel[.csv], /profit-by-product[.csv], /inventory-sell-through[.csv]  (?from&to&timezone)
 import type { Context, Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
 import { WriteError, refusalBody, uuid } from "../admin/input.ts";
@@ -23,7 +24,10 @@ import { exportReportCsv, REPORT_CATALOG } from "./catalog.ts";
 import { analyticsOverview, parseOverviewParams } from "./overview.ts";
 import {
   averageOrderValue,
+  conversionFunnel,
   customerCohorts,
+  inventorySellThrough,
+  profitByProduct,
   taxLiability,
   inventoryOnHand,
   lowStock,
@@ -119,5 +123,8 @@ export function registerReportRoutes(app: Hono, kit: AdminKit): void {
   reportRoute("sessions", async (orgId, c) => sessionsOverTime(db, orgId, await rangeFor(orgId, c)));
   reportRoute("inventory", async (orgId, c) => inventoryOnHand(db, orgId, { locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined }));
   reportRoute("inventory-value", async (orgId, c) => inventoryOnHand(db, orgId, { locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined }));
+  reportRoute("conversion-funnel", async (orgId, c) => conversionFunnel(db, orgId, await rangeFor(orgId, c)));
+  reportRoute("profit-by-product", async (orgId, c) => profitByProduct(db, orgId, await rangeFor(orgId, c)));
+  reportRoute("inventory-sell-through", async (orgId, c) => inventorySellThrough(db, orgId, await rangeFor(orgId, c)));
   reportRoute("low-stock", async (orgId) => lowStock(db, orgId));
 }

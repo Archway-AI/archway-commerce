@@ -16,6 +16,7 @@ import { WEBHOOK_SECRET } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { createKey } from "../governance/keys.ts";
 import { registerPaymentAccount, registerMerchantAccount } from "../payments/accounts.ts";
+import { suppressionHash } from "../email/suppressions.ts";
 import { ACTIONS } from "../governance/actions.ts";
 import { setLogSink } from "../ops/log.ts";
 import { GROUP_BODY, registerBillingRoute } from "../subscriptions/test-support.ts";
@@ -38,6 +39,8 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.loyalty.reverse": "a refunded or cancelled order takes its points back once, in modules/loyalty-policy.test.ts",
   "cm.loyalty.redeem": "an approved redemption is replayed in modules/modules.test.ts",
   "cm.app.create": "replay proven in apps/apps.test.ts (a retried write with the same idempotency key)",
+  "cm.app.install_source": "resolves remote manifests outside the tx; same-key replay without re-exposing one-time secrets is proven in apps/source-apps.test.ts",
+  "cm.app.upgrade_source": "resolves remote manifests outside the tx; same-key replay without re-exposing one-time secrets is proven in apps/source-apps.test.ts",
   "cm.app.update": "replay proven in apps/apps.test.ts",
   "cm.app.install": "replay proven in apps/apps.test.ts, which also shows a replay mints no second token",
   "cm.app.uninstall": "replay proven in apps/apps.test.ts",
@@ -74,6 +77,9 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.order_edit.set_quantity": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.add_discount": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.remove_discount": "staged order edit; same ledger path, no replay case written",
+  "cm.order_edit.add_shipping_line": "staged order edit; same ledger path, no replay case written",
+  "cm.order_edit.update_shipping_line": "staged order edit; same ledger path, no replay case written",
+  "cm.order_edit.remove_shipping_line": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.discard": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.recalculate_tax": "staged order edit; asks Stripe Tax again and keeps the quote on the session, no replay case written (flow proven in orders/edit-tax.test.ts)",
   "cm.order_edit.commit": "money action: needs a paid order and, for a balance, Stripe; flow proven in orders/edit-session.test.ts",
@@ -107,6 +113,16 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.subscription.draft_edit": "Admin GraphQL only; needs a subscription draft",
   "cm.subscription.draft_commit": "Admin GraphQL only; needs a live Stripe subscription; replay proven in admin-graphql/subscription-drafts.test.ts",
   "cm.subscription.set_next_billing_date": "Admin GraphQL only; needs a live Stripe subscription",
+  "cm.backup.create": "runs a whole-shop export into private storage the admin app here is built without; it records a pending snapshot in one write like cm.file.create; the snapshot, its bytes and the signed download are proven in shop/billing-and-agentic-backups.test.ts",
+  "cm.backup.schedule_set": "an owner-only upsert of the one schedule row (an overwrite, never a duplicate); same ledger path as cm.privacy.settings_update; proven in shop/billing-and-agentic-backups.test.ts",
+  "cm.digital_asset.attach": "needs a multipart file upload and private storage the admin app here is built without; same ledger path as cm.file.create; attach and the stored file are proven in digital/digital-downloads.test.ts",
+  "cm.digital_asset.delete": "needs an attached asset (a multipart upload); same ledger path as cm.file.delete; proven in digital/digital-downloads.test.ts",
+  "cm.digital_grant.revoke": "needs a paid order with an issued grant; same ledger path as cm.order.close; revoked links answer 410, proven in digital/digital-downloads.test.ts",
+  "cm.digital_grant.reissue": "needs a paid order with an issued grant; same ledger path as cm.order.close; proven in digital/digital-downloads.test.ts",
+  "cm.bulk_operation.run_query": "one in progress per key, so a second submission is a 409, not a replay; the same Idempotency-Key replaying one operation and one governance request is proven in bulk-operations/bulk-operations.test.ts",
+  "cm.bulk_operation.run_mutation": "needs a signed staged upload that holds a file; each line's replay under bulk:<operation>:<line> is proven in bulk-operations/bulk-operations.test.ts",
+  "cm.bulk_operation.cancel": "needs a submitted bulk operation; the REST cancel and its 409 on a second call are proven in bulk-operations/bulk-operations.test.ts",
+  "cm.staged_upload.create": "its links need the deployment's signing secret; proven in bulk-operations/bulk-operations.test.ts",
   "cm.subscription.unskip": "Admin GraphQL only; needs a live Stripe subscription",
   "cm.subscription.billing_attempt_create": "Admin GraphQL only; needs a Stripe invoice; one pay call for two concurrent calls proven in admin-graphql/subscription-billing-attempt.test.ts",
   "cm.subscription.create": "Admin GraphQL only; needs a customer's saved card",
@@ -143,6 +159,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.landed_cost.waive_gate": "needs a gated DDP order with a succeeded landed-cost refund; same-key replay returns the first answer and a second key is refused 409, proven in landed-cost/p7a.test.ts",
   "cm.landed_cost.recommit": "needs a gated DDP order with a refused commit and fake Zonos quote; same-key replay returns the first answer and a second key is refused 409, proven in landed-cost/p7a.test.ts",
   "cm.webhook.retry_delivery": "resetting a delivery that is already reset changes nothing, so a replay is harmless",
+  "cm.webhook.replay_deliveries": "requeuing already-requeued dead letters is an idempotent no-op, proven in events/webhook-durability.test.ts",
   "cm.inventory.transfer_update": "same ledger path as transfer_create; stale version proven in inventory/inventory.test.ts",
   "cm.inventory.transfer_delete": "same ledger path as transfer_create",
   "cm.approval.close": "same ledger path; closing twice is refused 409 (nothing left that Base holds), proven in governance/held-by-base.test.ts",
@@ -158,6 +175,8 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.shipping_rate.update": "same ledger path", "cm.shipping_rate.delete": "same ledger path",
   "cm.scheduled_price.create": "same ledger path as cm.price.set", "cm.scheduled_price.update": "same ledger path", "cm.scheduled_price.delete": "same ledger path",
   "cm.collection.delete": "same ledger path", "cm.page.update": "same ledger path as page.create", "cm.menu.update": "same ledger path", "cm.menu.delete": "same ledger path",
+  "cm.search.synonym_create": "same ledger path as cm.redirect.create", "cm.search.synonym_update": "same ledger path", "cm.search.synonym_delete": "same ledger path",
+  "cm.search.boost_upsert": "same ledger path as cm.redirect.create", "cm.search.boost_delete": "same ledger path",
   "cm.redirect.update": "same ledger path", "cm.redirect.delete": "same ledger path", "cm.metafield_definition.update": "same ledger path", "cm.metafield_definition.delete": "same ledger path",
   "cm.metafield.set": "same ledger path as metafield_definition.create", "cm.metafield.delete": "same ledger path", "cm.metaobject_definition.update": "same ledger path",
   "cm.metaobject_definition.delete": "same ledger path", "cm.metaobject.update": "same ledger path", "cm.metaobject.upsert": "same ledger path", "cm.metaobject.delete": "same ledger path",
@@ -179,12 +198,21 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.package.delete": "same ledger path as cm.package.create; proven in fulfillment/packages.test.ts",
   "cm.shipping.managed_enable": "opens one account at a provider fake; a second enable reconnects it, proven in fulfillment/managed-shipping.test.ts",
   "cm.shipping.managed_disable": "a second disable changes nothing, proven in fulfillment/managed-shipping.test.ts",
+  "cm.shipping.managed_wallet_add": "a replay of one Idempotency-Key answers from the ledger and calls EasyPost once, proven in fulfillment/managed-shipping-wallet.test.ts",
+  "cm.domain.add": "asking again for a pending domain returns the same challenge and a second row is never made, proven in shop/domains-self-serve.test.ts",
+  "cm.domain.verify": "a verified domain is answered as it is and queues no second event, proven in shop/domains-self-serve.test.ts",
+  "cm.domain.remove": "a second removal is a 404 and queues no second event, proven in shop/domains-self-serve.test.ts",
   "cm.shipping_label.buy": "buys from a provider mock: idempotent on the target's reference (a replay answers with the label it has and buys nothing), proven in fulfillment/labels.test.ts",
+  "cm.shipping_label.record_adjustment": "one ledger entry per (label, carrier reference), a unique index and ON CONFLICT DO NOTHING; the request id is the default reference, proven in fulfillment/cancellation-and-adjustments.test.ts",
   "cm.shipping_label.void": "voids at a provider mock: a voided label is answered as it is with no provider call, proven in fulfillment/labels.test.ts",
   "cm.fulfillment_service.delete": "same ledger path as cm.location.deactivate; proven in fulfillment/services.test.ts",
   "cm.fulfillment_order.submit_request": "same ledger path as cm.fulfillment_order.hold; a repeated request is refused by its status, proven in fulfillment/services.test.ts",
   "cm.fulfillment_order.accept_request": "same ledger path as cm.fulfillment_order.submit_request; proven in fulfillment/services.test.ts",
   "cm.fulfillment_order.reject_request": "same ledger path as cm.fulfillment_order.submit_request; proven in fulfillment/services.test.ts",
+  "cm.fulfillment_order.submit_cancellation_request": "same ledger path as cm.fulfillment_order.submit_request; proven in fulfillment/cancellation-and-adjustments.test.ts",
+  "cm.fulfillment_order.accept_cancellation_request": "same ledger path as cm.fulfillment_order.submit_request; proven in fulfillment/cancellation-and-adjustments.test.ts",
+  "cm.fulfillment_order.reject_cancellation_request": "same ledger path as cm.fulfillment_order.submit_request; proven in fulfillment/cancellation-and-adjustments.test.ts",
+  "cm.fulfillment_order.close": "same ledger path as cm.fulfillment_order.submit_request; proven in fulfillment/cancellation-and-adjustments.test.ts",
   "cm.packing_slip_template.set": "one row per shop, replaced whole; proven in fulfillment/packing-slip.test.ts",
   "cm.packing_slip_template.reset": "deleting a missing row is a no-op; proven in fulfillment/packing-slip.test.ts",
   "cm.local_delivery.settings_set": "same ledger path as cm.location.update; proven in fulfillment/local-delivery.test.ts",
@@ -200,6 +228,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.orders.capture": "needs an active authorization, covered by orders/manual-capture-admin.test.ts",
   "cm.orders.void": "shares the active authorization with capture and cancellation, covered by orders/manual-capture-admin.test.ts",
   "cm.order.mark_as_paid": "money action: needs a pending manual-payment draft order; replay is the same ledger path",
+  "cm.order.collect_balance": "money action needing a Stripe port and a pre-order's open schedule; replay proven in subscriptions/preorder-deposits.test.ts",
   "cm.tags.bulk_update": "same ledger path as cm.order.update; tested in admin/aux3.test.ts",
   "cm.product.bulk_edit": "version-pinned bulk write covered in admin/bulk-edit.test.ts",
   "cm.product.bulk_status": "same ledger path as cm.product.update; tested in admin/aux3.test.ts",
@@ -208,6 +237,18 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.tax.add_registration": "needs a TaxRegistrationPort the admin app is built without (503); replay proven in src/tax/admin.test.ts",
   "cm.tax.expire_registration": "needs a TaxRegistrationPort the admin app is built without (503); replay proven in src/tax/admin.test.ts",
   "cm.tax.set_origin": "needs a TaxRegistrationPort the admin app is built without (503); replay proven in src/tax/admin.test.ts",
+  "cm.privacy.settings_update": "same ledger path as cm.checkout.settings_update; version-checked upsert covered in src/shop/privacy-and-abandoned.test.ts",
+  "cm.abandoned_checkout.bulk_archive": "idempotent bulk upsert on abandoned checkout ops; covered in src/shop/privacy-and-abandoned.test.ts",
+  "cm.abandoned_checkout.update_note": "idempotent note upsert on abandoned checkout ops; covered in src/shop/privacy-and-abandoned.test.ts",
+  "cm.channel.create": "a duplicate handle is refused 409; covered in src/channels/channels.test.ts",
+  "cm.channel.update": "last-writer-wins on name and flags; covered in src/channels/channels.test.ts",
+  "cm.channel.publish": "idempotent upsert per (channel, resource); covered in src/channels/channels.test.ts",
+  "cm.market.set_catalog": "idempotent per-market product exclusion update; covered in src/markets/wave3b2-markets-taxes-metafields.test.ts",
+  "cm.tax.create_override": "same ledger path as cm.shipping_zone.create; covered in src/markets/wave3b2-markets-taxes-metafields.test.ts",
+  "cm.tax.update_override": "version-pinned update; covered in src/markets/wave3b2-markets-taxes-metafields.test.ts",
+  "cm.tax.delete_override": "version-pinned delete; covered in src/markets/wave3b2-markets-taxes-metafields.test.ts",
+  "cm.translation.upsert": "needs a market that publishes a non-default language and the source's digests; same ledger path as cm.page.create, no replay case written (digest checks proven in src/translations/translations.test.ts)",
+  "cm.translation.delete": "needs a market that publishes a non-default language; same ledger path as cm.translation.upsert, no replay case written (removal proven in src/translations/translations.test.ts)",
 };
 
 describe("concurrency, retries and bad requests", () => {
@@ -247,6 +288,7 @@ describe("concurrency, retries and bad requests", () => {
   const domain = (d: Record<string, number>) => Object.fromEntries(Object.entries(d).filter(([t]) => !t.startsWith("cm__gov_")));
   const diff = (a: Map<string, number>, b: Map<string, number>) => Object.fromEntries([...b].filter(([t, n]) => n !== (a.get(t) ?? 0)).map(([t, n]) => [t, n - (a.get(t) ?? 0)]));
   const version = async (table: string, id: string) => Number((await w.t.pool.query(`select version from base.${table} where org_id = $1 and id = $2`, [w.shop.orgId, id])).rows[0].version);
+  const orderId = async (n: number) => (await w.t.pool.query("select id from base.cm__orders where org_id = $1 and number = $2", [w.shop.orgId, n])).rows[0].id as string;
   const orderNumber = async () => Number((await w.t.pool.query("select number from base.cm__orders where org_id = $1 order by number desc limit 1", [w.shop.orgId])).rows[0].number);
   const ok = async (method: string, path: string, body?: unknown, status = 200) => {
     const r = await call(method, path, body);
@@ -279,9 +321,17 @@ describe("concurrency, retries and bad requests", () => {
     await w.pay(c);
     s.orderC = await orderNumber();
     s.zone = await ok("POST", "/shipping/zones", { name: "Idem zone", countries: ["CA"] }, 201);
+    const waitlisted = await w.product("Idem sold out", "idem-sold-out", { priceMinor: 1000, stock: 0 });
+    s.waitlistId = crypto.randomUUID();
+    await w.t.pool.query("insert into base.cm__back_in_stock_subscriptions (org_id, id, variant_id, email, email_normalized) values ($1, $2, $3, 'idem@example.com', 'idem@example.com')", [w.shop.orgId, s.waitlistId, waitlisted.variants[0].id]);
     s.transfer = (await ok("POST", "/inventory/transfers", { originLocationId: w.shop.locationId, destinationLocationId: s.annex, lineItems: [{ inventoryItemId: s.variant.id, quantity: 3 }] }, 201)).inventoryTransfer;
     s.transferB = (await ok("POST", "/inventory/transfers", { originLocationId: w.shop.locationId, destinationLocationId: s.annex, lineItems: [{ inventoryItemId: s.variant.id, quantity: 1 }] }, 201)).inventoryTransfer;
     await ok("POST", `/inventory/transfers/${s.transferB.id}/ship`, {});
+    s.transferS = (await ok("POST", "/inventory/transfers", { originLocationId: w.shop.locationId, destinationLocationId: s.annex, lineItems: [{ inventoryItemId: s.variant.id, quantity: 10 }] }, 201)).inventoryTransfer;
+    const shipmentOf = async (quantity: number) => (await ok("POST", `/inventory/transfers/${s.transferS.id}/shipments`, { lines: [{ inventoryItemId: s.variant.id, quantity }] }, 201)).inventoryShipment;
+    s.shipmentShip = await shipmentOf(2);
+    s.shipmentReceive = await shipmentOf(2);
+    await ok("POST", `/inventory/shipments/${s.shipmentReceive.id}/ship`, {});
     const po = async (verb?: "order") => {
       const made = (await ok("POST", "/purchase-orders", { supplier: { name: "Idem supply" }, destinationLocationId: s.annex, currencyCode: "CAD", lineItems: [{ inventoryItemId: s.variant.id, quantity: 2, unitCost: { amount: "3.00" } }] }, 201)).purchaseOrder;
       return verb ? (await ok("POST", `/purchase-orders/${made.id}/${verb}`, {})).purchaseOrder : made;
@@ -376,6 +426,10 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.inventory.receive_incoming", family: "inventory", req: () => ({ method: "POST", path: "/inventory/incoming/receive", body: { inventoryItemId: s.variant.id, locationId: s.annex, quantity: 2 } }) },
     { action: "cm.inventory.set_threshold", family: "inventory", req: () => ({ method: "PUT", path: `/variants/${s.variant.id}/low-stock-threshold`, body: { locationId: w.shop.locationId, lowStockThreshold: 3 + seq++ } }) },
     { action: "cm.inventory.transfer_create", family: "inventory", req: () => ({ method: "POST", path: "/inventory/transfers", body: { originLocationId: w.shop.locationId, destinationLocationId: s.annex, lineItems: [{ inventoryItemId: s.variant.id, quantity: 1 }] } }) },
+    { action: "cm.inventory_shipment.create", family: "inventory", req: () => ({ method: "POST", path: `/inventory/transfers/${s.transferS.id}/shipments`, body: { lines: [{ inventoryItemId: s.variant.id, quantity: 1 }], trackingNumber: uniq("TRK") } }) },
+    { action: "cm.inventory_shipment.ship", family: "inventory", req: () => ({ method: "POST", path: `/inventory/shipments/${s.shipmentShip.id}/ship`, body: {} }) },
+    { action: "cm.inventory_shipment.receive", family: "inventory", req: () => ({ method: "POST", path: `/inventory/shipments/${s.shipmentReceive.id}/receive`, body: { lines: [{ shipmentLineId: s.shipmentReceive.lines[0].id, accepted: 1, damaged: 1 }] } }) },
+    { action: "cm.waitlist.remove", family: "inventory", req: () => ({ method: "DELETE", path: `/inventory/waitlist/${s.waitlistId}`, body: {} }) },
     { action: "cm.inventory.transfer_ship", family: "inventory", req: () => ({ method: "POST", path: `/inventory/transfers/${s.transfer.id}/ship`, body: {} }) },
     { action: "cm.inventory.transfer_receive", family: "inventory", req: () => ({ method: "POST", path: `/inventory/transfers/${s.transfer.id}/receive`, body: {} }) },
     { action: "cm.inventory.transfer_cancel", family: "inventory", req: () => ({ method: "POST", path: `/inventory/transfers/${s.transferB.id}/cancel`, body: {} }) },
@@ -396,6 +450,7 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.order.revoke_status_links", family: "orders", req: () => ({ method: "POST", path: `/orders/${s.orderC}/status-links/revoke`, body: {} }) },
     { action: "cm.order.cancel", family: "orders", req: () => ({ method: "POST", path: `/orders/${s.orderC}/cancel`, body: { reason: "customer", restock: true, by: "idem" } }) },
     { action: "cm.draft_order.create", family: "orders", req: () => ({ method: "POST", path: "/draft-orders", body: { email: "draft@example.com", lines: [{ variantId: s.variant.id, quantity: 1 }] } }) },
+    { action: "cm.checkout.create_session", family: "orders", req: () => ({ method: "POST", path: "/checkout-sessions", body: { lines: [{ variantId: s.variant.id, quantity: 1 }] } }) },
     { action: "cm.order.comment_add", family: "orders", req: () => ({ method: "POST", path: `/orders/${s.orderC}/comments`, body: { message: uniq("comment") } }) },
     { action: "cm.staff_preference.set", family: "admin", req: () => ({ method: "PUT", path: `/preferences/${uniq("views").replace(/-/g, ".")}`, body: { value: [{ name: "x" }] } }) },
     { action: "cm.key.mint", family: "admin", shownOnce: ["key"], req: () => ({ method: "POST", path: "/keys", body: { kind: "person", role: "staff", display: uniq("Idem key") } }) },
@@ -425,6 +480,14 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.customer_segment.delete", family: "customer", req: () => ({
       method: "DELETE", path: `/customer-segments/${s.segment.id}`, body: { expectedVersion: s.segment.version },
     }) },
+    { action: "cm.report.create", family: "reports", req: () => ({
+      method: "POST", path: "/reports/custom",
+      body: { name: uniq("Report"), dataset: "sales", spec: { dimensions: ["day"], metrics: ["orders"] } },
+    }), after: (r) => { s.report = r.report; } },
+    { action: "cm.report.update", family: "reports", req: () => ({
+      method: "PATCH", path: `/reports/custom/${s.report.id}`, body: { description: "Orders per day" },
+    }), after: (r) => { s.report = r.report; } },
+    { action: "cm.report.delete", family: "reports", req: () => ({ method: "DELETE", path: `/reports/custom/${s.report.id}` }) },
     { action: "cm.customer.create", family: "customer", req: () => ({ method: "POST", path: "/customers", body: { email: `${uniq("c")}@example.com`, firstName: "Idem" } }) },
     { action: "cm.customer.address_create", family: "customer", req: () => ({ method: "POST", path: `/customers/${s.customer.id}/addresses`, body: { address: { address1: uniq("1 Idem St"), city: "Lyon", countryCode: "FR" } } }), after: (r) => { s.addressId = r.address.id; } },
     { action: "cm.customer.address_update", family: "customer", req: () => ({ method: "PATCH", path: `/customers/${s.customer.id}/addresses/${s.addressId}`, body: { address: { city: uniq("City") } } }) },
@@ -438,6 +501,24 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.customer.comment_add", family: "customer", req: () => ({ method: "POST", path: `/customers/${s.customer.id}/comments`, body: { message: "Called about a late parcel" } }) },
     { action: "cm.customer.store_credit_credit", family: "customer", req: () => ({ method: "POST", path: `/customers/${s.customer.id}/store-credit/credit`, body: { creditAmount: { amount: "12.50" } } }) },
     { action: "cm.customer.store_credit_debit", family: "customer", req: async () => { await ok("POST", `/customers/${s.customer.id}/store-credit/credit`, { creditAmount: { amount: "30.00" } }, 200); return { method: "POST", path: `/customers/${s.customer.id}/store-credit/debit`, body: { debitAmount: { amount: "5.00" } } }; } },
+    { action: "cm.customer.contact", family: "customer", req: () => ({ method: "POST", path: `/customers/${s.customer.id}/contact`, body: { subject: uniq("Hello"), message: "We have news" } }) },
+    { action: "cm.customer.request_payment_method_update", family: "customer", req: async () => {
+      const c = await ok("POST", "/customers", { email: `${uniq("pmu")}@example.com` }, 201);
+      await w.t.pool.query(`insert into base.cm__customer_payment_methods (org_id, id, customer_id, stripe_payment_method_id, stripe_customer_id, brand, last4, exp_month, exp_year, created_at, updated_at)
+        values ($1, $2, $3, $4, $5, 'Visa', '4242', 3, 2031, now(), now())`, [w.shop.orgId, randomUUID(), c.id, uniq("pm_idem"), uniq("cus_idem")]);
+      return { method: "POST", path: `/customers/${c.id}/payment-methods/request-update`, body: {} };
+    } },
+    { action: "cm.order.send_status_link", family: "orders", req: async () => ({ method: "POST", path: `/orders/${await orderId(s.orderB)}/send-status-link`, body: {} }) },
+    { action: "cm.order.send_payment_reminder", family: "orders", req: async () => {
+      const id = await orderId(s.orderB);
+      await w.t.pool.query("update base.cm__orders set financial_status = 'pending', captured_minor = 0 where org_id = $1 and id = $2", [w.shop.orgId, id]);
+      return { method: "POST", path: `/orders/${id}/send-payment-reminder`, body: {} };
+    } },
+    { action: "cm.email.suppression_remove", family: "admin", req: async () => {
+      const hash = suppressionHash(w.shop.orgId, `${uniq("gone")}@example.com`);
+      await w.t.pool.query("insert into base.cm__email_suppressions (org_id, email_hash, reason, provider) values ($1, $2, 'manual', 'admin')", [w.shop.orgId, hash]);
+      return { method: "DELETE", path: `/email/suppressions/${hash}` };
+    } },
     { action: "cm.customers.record_marketing_consent", family: "customer", req: () => ({ method: "POST", path: `/customers/${s.customer.id}/marketing-consent`, body: { state: "subscribed", source: "admin" } }) },
     { action: "cm.selling_plan_group.create", family: "subscriptions", req: () => ({ method: "POST", path: "/selling-plan-groups", body: GROUP_BODY(s.product.productId) }) },
     // No Stripe call: the owner gives a shop-owned contract (seeded here, no checkout needed) to an app of the shop.

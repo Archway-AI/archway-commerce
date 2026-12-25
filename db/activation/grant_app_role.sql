@@ -35,4 +35,47 @@ GRANT SELECT, INSERT, UPDATE ON base.cm__shipping_accounts TO :"app_role";
 REVOKE DELETE, TRUNCATE ON base.cm__shipping_accounts FROM :"app_role";
 GRANT SELECT, INSERT ON base.cm__shipping_label_ledger TO :"app_role";
 REVOKE UPDATE, DELETE, TRUNCATE ON base.cm__shipping_label_ledger FROM :"app_role";
+-- Customer privacy settings and abandoned checkout operational metadata (db/0871).
+GRANT SELECT, INSERT, UPDATE ON TABLE base.cm__privacy_settings TO :"app_role";
+REVOKE DELETE, TRUNCATE ON base.cm__privacy_settings FROM :"app_role";
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__abandoned_checkout_ops TO :"app_role";
+-- Market catalog exclusions and tax overrides (db/0872).
+GRANT SELECT, INSERT, DELETE ON TABLE base.cm__market_catalog_exclusions TO :"app_role";
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__tax_overrides TO :"app_role";
+-- Store credit checkout holds (db/0873).
+GRANT SELECT, INSERT, UPDATE ON TABLE base.cm__store_credit_holds TO :"app_role";
+REVOKE DELETE, TRUNCATE ON base.cm__store_credit_holds FROM :"app_role";
+-- Saved custom reports (db/0889).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__custom_reports TO :"app_role";
+-- Sharded uncapped discount code usage counters (db/0878).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__discount_code_use_shards TO :"app_role";
+GRANT EXECUTE ON FUNCTION
+  base.cm_count_discount_code_use(uuid, text, integer, smallint),
+  base.cm_lock_discount_code_uses(uuid, text[], smallint)
+TO :"app_role";
+-- Sharded inventory-only catalog version counters (db/0879).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__catalog_version_shards TO :"app_role";
+-- Storefront content translations (db/0887).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__translations TO :"app_role";
+-- Sales channels and catalog publications (db/0888).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__channels, base.cm__channel_publications TO :"app_role";
+-- Digital downloads (db/0890): assets are managed by staff; grants are revoked, never deleted.
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__digital_assets TO :"app_role";
+GRANT SELECT, INSERT, UPDATE ON TABLE base.cm__digital_download_grants TO :"app_role";
+REVOKE DELETE, TRUNCATE ON base.cm__digital_download_grants FROM :"app_role";
+-- Search synonym groups and product boosts (db/0891).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__search_synonyms, base.cm__search_boosts TO :"app_role";
+-- Back-in-stock waitlist subscriptions (db/0892).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__back_in_stock_subscriptions TO :"app_role";
+-- A placed order's shipments (db/0893) are a record: inserted with the order, never changed.
+GRANT SELECT, INSERT ON TABLE base.cm__order_shipping_lines TO :"app_role";
+REVOKE UPDATE, DELETE, TRUNCATE ON base.cm__order_shipping_lines FROM :"app_role";
+-- Bulk operations and their staged uploads (db/0894).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__bulk_operations, base.cm__staged_uploads TO :"app_role";
+-- Pre-order and try-before-you-buy remaining balances (db/0895).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__order_payment_schedules TO :"app_role";
+-- Inbound inventory shipments and their lines (db/0896).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__inventory_shipments, base.cm__inventory_shipment_lines TO :"app_role";
+-- Store backups (db/0897).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__backup_snapshots, base.cm__backup_schedules TO :"app_role";
 COMMIT;

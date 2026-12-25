@@ -3,13 +3,14 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { ReactNode } from "react";
 import { LoadError, settingsSession } from "../../../../../components/settings-gate.tsx";
-import { NotAvailableRow, SummaryList } from "../../../../../components/settings-patterns.tsx";
 import { Pill, Row, SectionCard, SettingsFrame } from "../../../../../components/settings-screen.tsx";
 import { engineOrgFetch } from "../../../../../lib/engine.ts";
 import type { SettingsPageView } from "../../../../../lib/settings-types.ts";
+import { BackupsPanel, type BackupsView } from "./backups-panel.tsx";
 import { CheckButton } from "./check-button.tsx";
 import { PaymentProviderPanel, type PaymentProviderStatus } from "./payment-provider-panel.tsx";
 import { PlatformForm } from "./platform-form.tsx";
+import { UcpPlatforms, type UcpPlatform } from "./ucp-platforms.tsx";
 
 export const metadata: Metadata = { title: "Archway Commerce settings" };
 export const dynamic = "force-dynamic";
@@ -18,26 +19,25 @@ export const dynamic = "force-dynamic";
 type Health = { id: string; label: string; ok: boolean; detail: string };
 type Status = {
   email: { provider: string; problem: string | null; sender: string | null; testRecipient: string | null };
-  media: { usesDeploymentDefault: boolean };
+  media: { usesDeploymentDefault: boolean; storage?: string; problem?: string | null };
   hosting: { health: Health[] };
   "server-events": { destinations: { id: string; name: string; status: "connected" | "not_connected"; sent7d: number; failed7d: number }[] };
-  agentic: { discovery: { ucpProfile: string | null; ucpMcp: string | null } };
+  agentic: {
+    discovery: { ucpProfile: string | null; ucpMcp: string | null; acp?: string | null };
+    testPaymentVaultEnabled: boolean; activePlatforms: number; recentAgentCheckouts: { days: number; count: number };
+  };
   "api-access": { endpoints: Record<"adminApi" | "adminGraphql" | "customerAccountMcp" | "ucpMcp", string | null> };
   data: { exports: string[] };
 };
-
-/** What this store does not have yet, as one honest row each inside the section it belongs to. */
-const notAvailable = (title: string, items: readonly (readonly [label: string, reason: string])[]) => (
-  <SectionCard title={title}>
-    <SummaryList>{items.map(([label, reason]) => <NotAvailableRow key={label} label={label} reason={reason} />)}</SummaryList>
-  </SectionCard>
-);
 
 const Address = ({ value }: { value: string | null }) =>
   value ? <span className="break-all font-mono text-xs">{value}</span> : <span className="text-muted">Set the engine public URL in <Link href="/settings/archway/hosting" className="underline underline-offset-4">Hosting and URLs</Link></span>;
 
 /** What a page shows above its settings cards, from the page's status. */
-function before(view: SettingsPageView, platforms: number | null, isOwner: boolean): ReactNode {
+/** What the engine answered besides the page itself: the registered agent platforms and the store backups (null when a read failed). */
+type Extras = { platforms: UcpPlatform[] | null; backups: BackupsView | null };
+
+function before(view: SettingsPageView, extras: Extras, isOwner: boolean): ReactNode {
   switch (view.id) {
     case "payment-provider":
       return <PaymentProviderPanel status={view.status as PaymentProviderStatus} />;
@@ -61,6 +61,21 @@ function before(view: SettingsPageView, platforms: number | null, isOwner: boole
       return (
         <SectionCard title="Connection">
           {s.usesDeploymentDefault && <p className="mb-3 text-sm text-muted">This store has not chosen its own storage, so it uses this deployment&rsquo;s default.</p>}
+          <dl className="mb-3">
+            <Row label="Uploads">
+              {s.problem ? (
+                <>
+                  <Pill tone="warning">Needs attention</Pill>
+                  <p className="mt-1 text-xs text-muted">{s.problem}</p>
+                </>
+              ) : (
+                <>
+                  <Pill tone="success">Ready</Pill>
+                  {s.storage && <p className="mt-1 text-xs text-muted">Uploads go to {s.storage}.</p>}
+                </>
+              )}
+            </Row>
+          </dl>
           <CheckButton check="media" />
           <p className="mt-1 text-xs text-muted">Stores a tiny image with the saved settings and deletes it again. Save your changes first.</p>
         </SectionCard>
@@ -100,18 +115,26 @@ function before(view: SettingsPageView, platforms: number | null, isOwner: boole
       const s = view.status as Status["agentic"];
       return (
         <>
-          <SectionCard title="Discovery" description="Where shopping agents find this store and its tools (Universal Commerce Protocol).">
+          <SectionCard title="Discovery" description="Where shopping agents find this store and its tools (Universal Commerce Protocol and Agentic Commerce Protocol).">
             <dl>
               <Row label="Business profile"><Address value={s.discovery.ucpProfile} /></Row>
               <Row label="Catalog and cart MCP"><Address value={s.discovery.ucpMcp} /></Row>
-              <Row label="Approved agent platforms">{platforms === null ? <span className="text-muted">Could not be loaded</span> : platforms}</Row>
+              <Row label="Agent checkout discovery"><Address value={s.discovery.acp ?? null} /></Row>
+              <Row label="Approved agent platforms">{extras.platforms === null ? <span className="text-muted">Could not be loaded</span> : s.activePlatforms}</Row>
+              <Row label={`Agent checkouts, last ${s.recentAgentCheckouts.days} days`}>{s.recentAgentCheckouts.count}</Row>
             </dl>
           </SectionCard>
-          {notAvailable("Agent checkout", [
-            ["Agent checkout", "Let shopping agents pay through the Agentic Commerce Protocol"],
-            ["Agent allowances", "Spending limits for each agent"],
-            ["Test payment vault", "Test payments for agents while the store is in test mode"],
-          ])}
+          <SectionCard title="Test payment vault" description="A stand-in for an agent payment vault, so agents can try a checkout with test cards. It never accepts real cards.">
+            <dl>
+              <Row label="Status">
+                {s.testPaymentVaultEnabled
+                  ? <Pill tone="info">On: test mode only</Pill>
+                  : <Pill>Off</Pill>}
+                <p className="mt-1 text-xs text-muted">{s.testPaymentVaultEnabled ? "Agents can use the test vault while this store is in test mode." : "Turned on by the deployment (ARCHWAY_ACP_TEST_VAULT=1), and only while the store takes test payments."}</p>
+              </Row>
+            </dl>
+          </SectionCard>
+          {extras.platforms && <UcpPlatforms platforms={extras.platforms} />}
         </>
       );
     }
@@ -149,7 +172,7 @@ function before(view: SettingsPageView, platforms: number | null, isOwner: boole
               {s.exports.map((r) => <li key={r}><a href={`/api/admin/${r}/export.csv`} className="font-medium text-fg underline underline-offset-4">{r.replace("-", " ").replace(/^./, (c) => c.toUpperCase())}</a></li>)}
             </ul>
           </SectionCard>
-          {notAvailable("Backups", [["Store data backups", "Scheduled backups of the store’s data"]])}
+          {extras.backups ? <BackupsPanel view={extras.backups} /> : <SectionCard title="Backups"><p className="text-sm text-muted">{isOwner ? "Backups could not be loaded. Reload the page, or try again in a moment." : "Only a store owner can make, schedule or download backups."}</p></SectionCard>}
         </>
       );
     }
@@ -168,12 +191,16 @@ export default async function ArchwaySettingsPage({ params }: { params: Promise<
   const view = res.data;
   // Only the Archway Commerce pages with cards live here; every other page has its own address.
   if (view.href !== `/settings/archway/${page}`) notFound();
-  const platforms = view.id === "agentic" ? await engineOrgFetch<{ platforms: unknown[] }>(gate.session, "/ucp/platforms") : null;
-  const count = platforms?.ok ? platforms.data.platforms.length : null;
+  const isOwner = gate.session.principal.role === "owner";
+  const [platforms, backups] = await Promise.all([
+    view.id === "agentic" ? engineOrgFetch<{ platforms: UcpPlatform[] }>(gate.session, "/ucp/platforms") : null,
+    view.id === "data" && isOwner ? engineOrgFetch<BackupsView>(gate.session, "/backups") : null,
+  ]);
+  const extras: Extras = { platforms: platforms?.ok ? platforms.data.platforms : null, backups: backups?.ok ? backups.data : null };
 
   return (
     <SettingsFrame title={view.title} subtitle={view.hint}>
-      {before(view, count, gate.session.principal.role === "owner")}
+      {before(view, extras, isOwner)}
       {view.sections.length > 0 && <PlatformForm view={view} />}
     </SettingsFrame>
   );

@@ -5,7 +5,7 @@ import { RESOURCE_SCOPES } from "../../../../src/governance/staff-roles.ts";
 import type { KeyRecord } from "../../src/lib/engine-types.ts";
 import { ACCESS_CHOICES, RESOURCE_ROWS, SENSITIVE_ROWS, accessBody, accessSummary, choiceOf, customRefusal, toggleScope } from "../../src/lib/staff-roles.ts";
 
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => {} }) }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ refresh: () => {} }) }));
 
 const base = { principalId: "p", kind: "person" as const, onBehalfOf: null, status: "active" as const, keyPrefix: "cmk_", expiresAt: null, revokedAt: null, createdAt: "2026-01-01T00:00:00Z" };
 const rec = (over: Partial<KeyRecord> & Pick<KeyRecord, "id" | "role" | "display">): KeyRecord => ({ ...base, scopes: [], ...over });

@@ -6,6 +6,7 @@ import { subtractMinor } from "../money/money.ts";
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { displayOrderName } from "../orders/name.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
+import { lineStates } from "../orders/state.ts";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import {
@@ -136,7 +137,7 @@ function orderAddressNode(orderLegacyId: bigint, kind: string, a: MailingAddress
 type OrderRow = typeof orders.$inferSelect;
 
 const FINANCIAL: Record<OrderRow["financialStatus"], string> = {
-  pending: "PENDING", authorized: "AUTHORIZED", paid: "PAID", partially_refunded: "PARTIALLY_REFUNDED", refunded: "REFUNDED", voided: "VOIDED",
+  pending: "PENDING", authorized: "AUTHORIZED", partially_paid: "PARTIALLY_PAID", paid: "PAID", partially_refunded: "PARTIALLY_REFUNDED", refunded: "REFUNDED", voided: "VOIDED",
 };
 const FULFILLMENT: Record<OrderRow["fulfillmentStatus"], string> = { unfulfilled: "UNFULFILLED", partial: "PARTIALLY_FULFILLED", fulfilled: "FULFILLED" };
 const SHIPMENT_STATUS: Record<string, string> = {
@@ -220,7 +221,12 @@ async function linesOf(ctx: AccountCtx, order: OrderRow) {
   return once(ctx, `lines:${order.id}`, async () => {
     const { orgId } = ctx.principal;
     // A line an order edit took to zero is no longer on the order; a line it added is.
-    const rows = (await ctx.db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))).orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id))).filter((l) => l.editedQuantity !== 0);
+    const states = (await lineStates(ctx.db, orgId, order.id))
+      .filter((s) => s.line.editedQuantity !== 0)
+      .sort((a, b) => a.line.productTitle.localeCompare(b.line.productTitle)
+        || a.line.variantTitle.localeCompare(b.line.variantTitle)
+        || a.line.id.localeCompare(b.line.id));
+    const rows = states.map((s) => s.line);
     const variantIds = rows.flatMap((l) => (l.variantId ? [l.variantId] : []));
     const productIds = rows.flatMap((l) => (l.productId ? [l.productId] : []));
     const own = variantIds.length ? await ctx.db.select({ variantId: variants.id, ...STILL_COLUMNS })
@@ -231,7 +237,11 @@ async function linesOf(ctx: AccountCtx, order: OrderRow) {
     const ownBy = new Map(own.map((m) => [m.variantId, m]));
     const firstBy = new Map<string, (typeof first)[number]>();
     for (const m of first) if (m.productId && !firstBy.has(m.productId)) firstBy.set(m.productId, m);
-    return rows.map((l) => ({ line: l, image: (l.variantId && ownBy.get(l.variantId)) || (l.productId && firstBy.get(l.productId)) || null }));
+    return states.map((s) => ({
+      line: s.line,
+      refundableQuantity: s.refundableQuantity,
+      image: (s.line.variantId && ownBy.get(s.line.variantId)) || (s.line.productId && firstBy.get(s.line.productId)) || null,
+    }));
   });
 }
 
@@ -274,7 +284,7 @@ function lineNode(order: OrderRow, entry: Awaited<ReturnType<typeof linesOf>>[nu
   return {
     __typename: "LineItem", id: `gid://shopify/LineItem/${line.id}`, title: line.productTitle, name: [line.productTitle, line.variantTitle].filter(Boolean).join(" - "),
     presentmentTitle: line.productTitle, presentmentName: line.productTitle, variantTitle: line.variantTitle || null, presentmentVariantTitle: line.variantTitle || null,
-    sku: line.sku, quantity: line.quantity, refundableQuantity: line.quantity, soldQuantity: line.quantity, requiresShipping: line.requiresShipping,
+    sku: line.sku, quantity: line.quantity, refundableQuantity: entry.refundableQuantity, soldQuantity: line.quantity, requiresShipping: line.requiresShipping,
     productId: null, variantId: null, price: money(line.unitPriceMinor, c), totalPrice: money(after, c), totalPriceBeforeDiscounts: money(before, c), totalPriceWithDiscounts: money(after, c),
     currentTotalPrice: money(after, c), soldTotalPrice: money(before, c), soldDiscountedTotalPrice: money(after, c), totalDiscount: money(line.discountMinor, c),
     // A bundle line is its own group: Shopify's LineItemGroup, with the bundle as the parent (db/0023 holds the parts it was sold with).

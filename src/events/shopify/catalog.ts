@@ -146,6 +146,64 @@ const productResource: Renderer = async (ctx, payload) => {
   return withMetafields(ctx, rendered, { type: "PRODUCT", resource: "product", uuid: p.id, legacyId: productId });
 };
 
+/** A single variant for `variants/in_stock`, matching Shopify's REST ProductVariant shape. */
+const variantInStockResource: Renderer = async (ctx, payload) => {
+  const { db, orgId } = ctx;
+  const [v] = await db.select().from(variants).where(and(eq(variants.orgId, orgId), eq(variants.legacyId, legacyOf(payload))));
+  if (!v) return missing("variant", payload.id);
+  const [p] = await db.select().from(products).where(and(eq(products.orgId, orgId), eq(products.id, v.productId)));
+  if (!p) return missing("product", v.productId);
+  const siblings = await db.select({ id: variants.id }).from(variants)
+    .where(and(eq(variants.orgId, orgId), eq(variants.productId, p.id))).orderBy(asc(variants.position), asc(variants.legacyId));
+  const position = Math.max(1, siblings.findIndex((row) => row.id === v.id) + 1);
+  const opts = await db.select().from(productOptions).where(and(eq(productOptions.orgId, orgId), eq(productOptions.productId, p.id)))
+    .orderBy(asc(productOptions.position), asc(productOptions.legacyId));
+  const chosen = opts.length
+    ? await db.select({ optionId: variantOptionValues.optionId, name: productOptionValues.name }).from(variantOptionValues)
+      .innerJoin(productOptionValues, and(eq(productOptionValues.orgId, variantOptionValues.orgId), eq(productOptionValues.id, variantOptionValues.optionValueId)))
+      .where(and(eq(variantOptionValues.orgId, orgId), eq(variantOptionValues.variantId, v.id)))
+    : [];
+  const [stock] = await db.select({
+    available: sql<number>`coalesce(sum(${inventoryLevels.onHand} - ${inventoryLevels.committed} - ${inventoryLevels.reserved}), 0)::int`,
+  }).from(inventoryLevels)
+    .innerJoin(locations, and(eq(locations.orgId, inventoryLevels.orgId), eq(locations.id, inventoryLevels.locationId), eq(locations.active, true), eq(locations.fulfillsOnlineOrders, true)))
+    .where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, v.id)));
+  const [img] = v.mediaId
+    ? await db.select({ imageLegacyId: media.imageLegacyId, legacyId: media.legacyId }).from(media)
+      .where(and(eq(media.orgId, orgId), eq(media.id, v.mediaId), eq(media.kind, "image")))
+    : [];
+  const [shop] = await db.select({ currency: shops.currency }).from(shops).where(eq(shops.orgId, orgId));
+  const values = opts.map((o) => chosen.find((c) => c.optionId === o.id)?.name ?? null);
+  const available = stock?.available ?? 0;
+  const oldQty = typeof payload.old_inventory_quantity === "number" ? payload.old_inventory_quantity : 0;
+  const id = Number(v.legacyId);
+  const imageLegacyId = img ? (img.imageLegacyId ?? img.legacyId) : null;
+  const rendered = {
+    admin_graphql_api_id: gid("ProductVariant", v.legacyId),
+    barcode: v.barcode,
+    compare_at_price: v.compareAtMinor === null ? null : decimal(v.compareAtMinor, v.currency || shop.currency),
+    created_at: iso(p.createdAt),
+    id,
+    inventory_policy: v.inventoryPolicy,
+    position,
+    price: decimal(v.priceMinor, v.currency || shop.currency),
+    product_id: Number(p.legacyId),
+    sku: v.sku,
+    taxable: v.taxable,
+    title: v.title,
+    updated_at: iso(p.updatedAt),
+    option1: values[0] ?? null,
+    option2: values[1] ?? null,
+    option3: values[2] ?? null,
+    image_id: imageLegacyId === null ? null : Number(imageLegacyId),
+    inventory_item_id: id,
+    inventory_quantity: available,
+    old_inventory_quantity: oldQty,
+    barcodes: [] as string[],
+  };
+  return withMetafields(ctx, rendered, { type: "PRODUCTVARIANT", resource: "variant", uuid: v.id, legacyId: id });
+};
+
 // ---- collections --------------------------------------------------------------------------------
 
 /** Archway's sort orders as Shopify's REST `sort_order` names them (the GraphQL API maps the same five to its enum). */
@@ -236,7 +294,7 @@ const collectionDelete: Renderer = async (_ctx, payload) => ({
 // ---- metafield definitions and metaobjects ----------------------------------------------------------
 
 /** Shopify's name for the owner of a metafield definition (the REST payload spells it as the resource's class). */
-const OWNER_TYPE = { PRODUCT: "Product", PRODUCTVARIANT: "ProductVariant", COLLECTION: "Collection", PAGE: "Page", ARTICLE: "Article", BLOG: "Blog", SHOP: "Shop", LOCATION: "Location", ORDER: "Order" } as const;
+const OWNER_TYPE = { PRODUCT: "Product", PRODUCTVARIANT: "ProductVariant", COLLECTION: "Collection", PAGE: "Page", ARTICLE: "Article", BLOG: "Blog", SHOP: "Shop", LOCATION: "Location", ORDER: "Order", CUSTOMER: "Customer" } as const;
 
 /** The class Shopify names a metafield type by in a delete payload: `single_line_text_field` is `ShopifyMetafields::Types::SingleLineTextFieldType` (the sample's one case; the other types, `list.*` among them, follow the same pattern as a guess). */
 const typeClass = (type: string) => `ShopifyMetafields::Types::${type.split(/[._]/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join("")}Type`;
@@ -311,6 +369,7 @@ registerRenderers({
   "products/create": productResource,
   "products/update": productResource,
   "products/delete": productDelete,
+  "variants/in_stock": variantInStockResource,
   "collections/create": collectionResource,
   "collections/update": collectionResource,
   "collections/delete": collectionDelete,

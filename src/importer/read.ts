@@ -66,7 +66,7 @@ export async function readProductView(db: Queryable, orgId: string, handle: stri
   if (!x) return null;
   const p = x.product;
   return {
-    id: p.id, ...(includeSourceIds ? { shopifyId: p.shopifyId } : {}), version: p.version, categoryId: p.categoryId, isGiftCard: p.isGiftCard, handle: p.handle, title: p.title, descriptionHtml: p.descriptionHtml, vendor: p.vendor, productType: p.productType, tags: p.tags, status: p.status,
+    id: p.id, ...(includeSourceIds ? { shopifyId: p.shopifyId } : {}), version: p.version, categoryId: p.categoryId, isGiftCard: p.isGiftCard, taxCode: p.taxCode, discountable: p.discountable, handle: p.handle, title: p.title, descriptionHtml: p.descriptionHtml, vendor: p.vendor, productType: p.productType, tags: p.tags, status: p.status,
     seo: { title: p.seoTitle, description: p.seoDescription },
     variants: x.variants.map((v) => ({
       id: v.row.id, ...(includeSourceIds ? { shopifyId: v.row.shopifyId } : {}), version: v.row.version, sku: v.row.sku, options: v.options, priceMinor: Number(v.row.priceMinor), compareAtMinor: v.row.compareAtMinor === null ? null : Number(v.row.compareAtMinor),
@@ -81,7 +81,7 @@ export async function readProductView(db: Queryable, orgId: string, handle: stri
 export const PRODUCT_HEADERS = [
   "Handle", "Title", "Body (HTML)", "Vendor", "Product Category", "Type", "Tags", "Published", "Option1 Name", "Option1 Value", "Option2 Name", "Option2 Value", "Option3 Name", "Option3 Value",
   "Variant SKU", "Variant Grams", "Variant Inventory Tracker", "Variant Inventory Qty", "Variant Inventory Policy", "Variant Fulfillment Service", "Variant Price", "Variant Compare At Price",
-  "Variant Requires Shipping", "Variant Taxable", "Variant Barcode", "Image Src", "Image Position", "Image Alt Text", "Gift Card", "SEO Title", "SEO Description", "Variant Image", "Status",
+  "Variant Requires Shipping", "Variant Taxable", "Variant Barcode", "Image Src", "Image Position", "Image Alt Text", "Gift Card", "SEO Title", "SEO Description", "Variant Image", "Status", "Tax Code",
 ];
 
 // Shopify product CSV columns. Legacy labels remain readable by existing CSV consumers.
@@ -113,7 +113,7 @@ async function* productRows(db: Db, orgId: string, where: SQL | undefined, field
           o(0)?.name ?? (v ? "Title" : ""), o(0)?.value ?? (v ? "Default Title" : ""), o(1)?.name, o(1)?.value, o(2)?.name, o(2)?.value,
           v?.row.sku, v?.row.weightGrams, v?.row.inventoryTracked ? "shopify" : "", v?.stock, v?.row.inventoryPolicy, v ? (p.isGiftCard ? "gift_card" : "manual") : "",
           v ? decimalOf(v.row.priceMinor, x.currency) : "", v ? decimalOf(v.row.compareAtMinor, x.currency) : "", v?.row.requiresShipping, v?.row.taxable, v?.row.barcode,
-          m?.url, m ? m.position + 1 : "", m?.alt, first ? p.isGiftCard : "", first ? p.seoTitle : "", first ? p.seoDescription : "", v?.image, first ? p.status : "",
+          m?.url, m ? m.position + 1 : "", m?.alt, first ? p.isGiftCard : "", first ? p.seoTitle : "", first ? p.seoDescription : "", v?.image, first ? p.status : "", first ? p.taxCode : "",
           ...fields.map((field) => first ? x.metafields.find((m) => m.namespace === field.namespace && m.key === field.key)?.value : ""),
         ];
       }

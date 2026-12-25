@@ -1,11 +1,12 @@
 // Media upload and file listing routes for the admin API.
 // Uploads validate and store image, video and 3D model payloads through MediaStoragePort (local-disk or Vercel Blob), then record the file via governed `cm.file.create`.
 import { desc, eq } from "drizzle-orm";
-import type { Context, Hono } from "hono";
+import type { Hono } from "hono";
 import { files } from "../db/schema.ts";
 import { actorFor, idempotencyKeyOf, respond } from "../governance/http.ts";
 import { readBoundedBytes } from "../http/body.ts";
 import { respondError } from "../http/errors.ts";
+import { isLoopbackHost } from "../ops/deployment.ts";
 import { logger } from "../ops/log.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { paramsDigest } from "../governance/canonical.ts";
@@ -25,17 +26,39 @@ const MAX_UPLOAD_BODY_BYTES = Math.ceil(MAX_UPLOAD_BYTES / 3) * 4 + 64 * 1024;
 const NEEDS_PERSON = "This upload needs a person's approval, and an upload cannot wait for one: ask a person to upload it, or add the image by URL.";
 
 /**
- * A stored path as an address on the host the request reached. X-Forwarded-Host is the caller's claim, so it never names the host. A proxy's
- * X-Forwarded-Proto may only upgrade the scheme to https.
+ * A stored path as an address shoppers and browsers can load. Prefers the shop or deployment's configured `publicUrl` (so internal
+ * Admin-to-Engine calls over `http://app:4318` still emit the public HTTPS origin); otherwise falls back to the request host, never
+ * trusting `X-Forwarded-Host` and allowing `X-Forwarded-Proto` only to upgrade to `https`.
  */
-function absoluteUrl(storedUrl: string, c: Context): string {
+export function absoluteMediaUrl(storedUrl: string, requestUrl: string, forwardedProto: string | undefined, publicUrl?: string): string {
   if (/^https?:\/\//.test(storedUrl)) return storedUrl;
-  const reqUrl = new URL(c.req.url);
-  const https = reqUrl.protocol === "https:" || c.req.header("x-forwarded-proto")?.split(",")[0].trim() === "https";
-  return `${https ? "https" : "http"}://${reqUrl.host}${storedUrl.startsWith("/") ? storedUrl : `/${storedUrl}`}`;
+  const rel = storedUrl.startsWith("/") ? storedUrl : `/${storedUrl}`;
+  const reqUrl = new URL(requestUrl);
+  const configured = publicUrl?.trim();
+  if (configured) {
+    const parsed = URL.parse(configured);
+    if (
+      parsed
+      && (parsed.protocol === "https:" || parsed.protocol === "http:")
+      && !parsed.username
+      && !parsed.password
+      && (!isLoopbackHost(parsed.hostname) || isLoopbackHost(reqUrl.hostname))
+    ) {
+      const basePath = parsed.pathname.replace(/\/+$/, "");
+      return `${parsed.origin}${basePath}${rel}`;
+    }
+  }
+  const https = reqUrl.protocol === "https:" || forwardedProto?.split(",")[0]?.trim() === "https";
+  return `${https ? "https" : "http"}://${reqUrl.host}${rel}`;
 }
 
-export function registerMediaRoutes(app: Hono, kit: AdminKit, storageFor: () => MediaStoragePort, rt: GovRuntime): void {
+export function registerMediaRoutes(
+  app: Hono,
+  kit: AdminKit,
+  storageFor: () => MediaStoragePort,
+  rt: GovRuntime,
+  publicUrlFor?: () => string | undefined,
+): void {
   const { org, read } = kit;
 
   // Lists uploaded files in base.cm__files (newest first) for Content > Files and media pickers.
@@ -126,7 +149,7 @@ export function registerMediaRoutes(app: Hono, kit: AdminKit, storageFor: () => 
           ? "Media storage is not configured on this server: it has no writable disk. Set BLOB_READ_WRITE_TOKEN (Vercel Blob), or add the image by URL."
           : "Media storage did not accept the upload. Try again, or add the image by URL.");
       }
-      const url = absoluteUrl(stored.url, c);
+      const url = absoluteMediaUrl(stored.url, c.req.url, c.req.header("x-forwarded-proto"), publicUrlFor?.());
       const fileBody = {
         kind,
         url,
@@ -177,27 +200,34 @@ function byteRange(header: string | undefined, size: number): { start: number; e
   return start >= size ? "unsatisfiable" : { start, end };
 }
 
-/** Public read route for local-disk and in-memory adapters: serves uploaded files at GET /media/:orgId/:filename. Safari plays a video only from a server that answers ranges. */
+/** Public read route for local-disk, in-memory, and proxied S3 adapters: serves uploaded files at GET /media/:orgId/:filename. Safari plays a video only from a server that answers ranges. */
 export function registerMediaServeRoute(app: Hono, storageFor: () => MediaStoragePort, scoped = false): void {
   if (!scoped && !storageFor().read) return;
   app.get("/media/:orgId/:filename", async (c) => {
-    const found = await storageFor().read?.(c.req.param("orgId"), c.req.param("filename"));
-    if (!found) return c.json({ error: "not found" }, 404);
-    const size = found.bytes.byteLength;
-    const range = byteRange(c.req.header("range"), size);
-    const headers = {
-      "content-type": found.contentType,
-      "cache-control": "public, max-age=31536000, immutable",
-      "accept-ranges": "bytes",
-      "x-content-type-options": "nosniff",
-      "content-security-policy": "default-src 'none'",
-    };
-    if (range === "unsatisfiable") return new Response(null, { status: 416, headers: { ...headers, "content-range": `bytes */${size}` } });
-    if (range) {
-      return new Response(Buffer.from(found.bytes.subarray(range.start, range.end + 1)), {
-        status: 206, headers: { ...headers, "content-range": `bytes ${range.start}-${range.end}/${size}` },
-      });
+    try {
+      const found = await storageFor().read?.(c.req.param("orgId"), c.req.param("filename"));
+      if (!found) return c.json({ error: "not found" }, 404, { "cache-control": "no-store" });
+      const size = found.bytes.byteLength;
+      const range = byteRange(c.req.header("range"), size);
+      const headers = {
+        "content-type": found.contentType,
+        "cache-control": "public, max-age=31536000, immutable",
+        "accept-ranges": "bytes",
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'",
+      };
+      if (range === "unsatisfiable") return new Response(null, { status: 416, headers: { ...headers, "content-range": `bytes */${size}` } });
+      if (range) {
+        return new Response(Buffer.from(found.bytes.subarray(range.start, range.end + 1)), {
+          status: 206, headers: { ...headers, "content-range": `bytes ${range.start}-${range.end}/${size}` },
+        });
+      }
+      return new Response(Buffer.from(found.bytes), { status: 200, headers });
+    } catch (error) {
+      c.header("cache-control", "no-store");
+      const refused = respondError(c, error);
+      if (refused) return refused;
+      throw error;
     }
-    return new Response(Buffer.from(found.bytes), { status: 200, headers });
   });
 }

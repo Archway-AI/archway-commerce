@@ -106,7 +106,7 @@ describe("role-filtered shell nav, commands, and breadcrumbs", () => {
     expect(kids("Orders")).toEqual(["Drafts", "Abandoned checkouts", "Returns", "Payments check"]);
     expect(kids("Products")).toEqual(["Collections", "Inventory", "Gift cards", "Subscriptions"]);
     expect(kids("Customers")).toEqual(["Segments"]);
-    expect(kids("Content")).toEqual(["Pages", "Blog posts", "Landing pages", "Menus", "Files", "URL redirects"]);
+    expect(kids("Content")).toEqual(["Pages", "Blog posts", "Landing pages", "Menus", "Metaobjects", "Files", "URL redirects"]);
     expect(kids("Analytics")).toEqual(["Reports"]);
   });
 

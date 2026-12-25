@@ -241,6 +241,16 @@ const discountWritten = (created: boolean): Renderer => async (ctx, payload) => 
 /** The row is gone by the time a delete is rendered: the outbox payload names the discount, the event's time is when it was deleted. */
 const discountDeleted: Renderer = async (ctx, payload) => ({ admin_graphql_api_id: discountGid(payload.method, String(payload.id)), deleted_at: ctx.at.toISOString() });
 
+/** discounts/redeemcode_added and _removed: one code each, as Shopify's 2026-10 sample, with the discount's id as discounts/create gives it. */
+const redeemCodeChanged: Renderer = async (ctx, payload) => {
+  const code = payload.redeemCode as { id: string; code: string };
+  return {
+    admin_graphql_api_id: discountGid("code", String(payload.id)),
+    redeem_code: { id: gid("DiscountRedeemCode", exactDerivedId(code.id)), code: code.code },
+    updated_at: ctx.at.toISOString(),
+  };
+};
+
 // ---- returns --------------------------------------------------------------------------------------
 
 const readReturn = async (ctx: RenderContext, payload: Payload) => {
@@ -304,9 +314,9 @@ const sellingPlanGroup: Renderer = async (ctx, payload) => {
     summary: `${plans.length} delivery frequenc${plans.length === 1 ? "y" : "ies"}${discounted ? ", discount" : ""}`,
     selling_plans: plans.map((p, index) => ({
       name: p.name, options: p.optionValues, position: index + 1, description: p.description,
-      billing_policy: { interval: p.billingInterval.toLowerCase(), interval_count: p.billingIntervalCount, min_cycles: null, max_cycles: null },
+      billing_policy: { interval: p.billingInterval?.toLowerCase() ?? null, interval_count: p.billingIntervalCount, min_cycles: null, max_cycles: null },
       // Archway has no delivery anchors or cutoffs: a delivery is made as soon as it is due.
-      delivery_policy: { interval: p.deliveryInterval.toLowerCase(), interval_count: p.deliveryIntervalCount, anchors: [], cutoff: null, pre_anchor_behavior: "asap" },
+      delivery_policy: { interval: p.deliveryInterval?.toLowerCase() ?? null, interval_count: p.deliveryIntervalCount, anchors: [], cutoff: null, pre_anchor_behavior: "asap" },
       pricing_policies: p.adjustmentType === "none" ? [] : [{
         policy_type: "fixed", adjustment_type: p.adjustmentType, adjustment_value: p.adjustmentType === "percentage" ? Number(p.adjustmentValue) : decimal(p.adjustmentValue, currency),
       }],
@@ -417,6 +427,8 @@ registerRenderers({
   "discounts/create": discountWritten(true),
   "discounts/update": discountWritten(false),
   "discounts/delete": discountDeleted,
+  "discounts/redeemcode_added": redeemCodeChanged,
+  "discounts/redeemcode_removed": redeemCodeChanged,
   "returns/request": returnWhole,
   "returns/approve": returnWhole,
   "returns/decline": returnDeclined,

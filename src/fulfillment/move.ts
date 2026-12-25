@@ -13,12 +13,12 @@ import type { Tx } from "../db/client.ts";
 import { fulfillmentOrderLines, fulfillmentOrderMoves, fulfillmentOrders, inventoryLevels, locations, variants } from "../db/schema.ts";
 import { array, bool, int, obj, queueEvent, uuidOf } from "../orders/common.ts";
 import { move as moveStock, perVariant } from "../orders/stock.ts";
-import { foLineStates, fulfillmentOrderPayload, heldRanked, insertFulfillmentOrder, readSnapshot, syncFulfillmentOrders } from "./orders.ts";
+import { foLineStates, foScope, fulfillmentOrderPayload, heldRanked, insertFulfillmentOrder, readSnapshot, sameScope, syncFulfillmentOrders } from "./orders.ts";
 import type { FoRow, Snapshot } from "./orders.ts";
 import { lockFulfillmentOrder } from "./holds.ts";
 
-/** Request statuses that pin a fulfilment order where it is: submitted (waiting on the service) and accepted (the service is fulfilling it). */
-const PINNED_REQUESTS: ReadonlySet<string> = new Set(["submitted", "accepted"]);
+/** Request statuses that pin a fulfilment order where it is: submitted (waiting on the service), accepted (the service is fulfilling it), a cancellation requested (waiting on the service) or rejected (the service keeps it). */
+const PINNED_REQUESTS: ReadonlySet<string> = new Set(["submitted", "accepted", "cancellation_requested", "cancellation_rejected"]);
 
 export type MoveInput = { newLocationId: string; lines?: { orderLineId: string; quantity: number }[]; force: boolean };
 
@@ -46,7 +46,7 @@ export async function moveFulfillmentOrder(tx: Tx, orgId: string, foId: string, 
   if (fo.status === "on_hold") throw new UserError(409, "the fulfilment order is on hold: release the hold before moving it", { field: "id", code: "INVALID" });
   // A fulfilment request the service has not answered, or has accepted, keeps the fulfilment order at the service (src/fulfillment/services.ts).
   if (PINNED_REQUESTS.has(fo.requestStatus)) {
-    throw new UserError(409, `the fulfilment order's request to its fulfilment service is ${fo.requestStatus}: it must be rejected before the fulfilment order moves`, { field: "id", code: "INVALID_REQUEST_STATUS" });
+    throw new UserError(409, `the fulfilment order's request to its fulfilment service is ${fo.requestStatus}: it must be rejected, or its cancellation accepted, before the fulfilment order moves`, { field: "id", code: "INVALID_REQUEST_STATUS" });
   }
   if (input.newLocationId === fo.locationId) throw new UserError(400, "the fulfilment order is already at that location", { field: "newLocationId", code: "INVALID" });
   const [dest] = await tx.select().from(locations).where(and(eq(locations.orgId, orgId), eq(locations.id, input.newLocationId)));
@@ -55,7 +55,7 @@ export async function moveFulfillmentOrder(tx: Tx, orgId: string, foId: string, 
   if (!dest.fulfillsOnlineOrders) throw new UserError(409, `${dest.name} does not fulfil online orders`, { field: "newLocationId", code: "INVALID" });
 
   // The lines join the fulfilment order the order already has at the new location. One that is held or scheduled would silently stop them shipping.
-  const joined = s.fos.find((f) => f.locationId === dest.id && f.status !== "closed" && f.status !== "cancelled");
+  const joined = s.fos.find((f) => f.locationId === dest.id && sameScope(foScope(f), foScope(fo)) && f.status !== "closed" && f.status !== "cancelled");
   if (joined?.status === "on_hold") throw new UserError(409, `the order's fulfilment order at ${dest.name} is on hold: release the hold before moving more into it`, { field: "newLocationId", code: "INVALID" });
   if (joined && PINNED_REQUESTS.has(joined.requestStatus)) {
     throw new UserError(409, `the order's fulfilment order at ${dest.name} has a ${joined.requestStatus} request to its fulfilment service: nothing more moves into it`, { field: "newLocationId", code: "INVALID_REQUEST_STATUS" });
@@ -121,8 +121,9 @@ export async function moveFulfillmentOrder(tx: Tx, orgId: string, foId: string, 
   for (const [variantId, hold] of uncoveredBy) {
     if (!untracked.has(variantId) && hold > 0) commitForced.push({ variantId, quantity: hold });
   }
-  const target = s.fos.find((f) => f.locationId === dest.id) ?? null;
-  const toId = target?.id ?? await createFoAt(tx, s, dest.id, now);
+  // The moved units stay in their fulfilment order's scope: its exchange or its shipment.
+  const target = s.fos.find((f) => f.locationId === dest.id && sameScope(foScope(f), foScope(fo))) ?? null;
+  const toId = target?.id ?? (await insertFulfillmentOrder(tx, s, dest.id, now, foScope(fo))).id;
   if (scheduledFor) await tx.update(fulfillmentOrders).set({ fulfillAt: scheduledFor, updatedAt: now, version: sql`${fulfillmentOrders.version} + 1` }).where(and(eq(fulfillmentOrders.orgId, orgId), eq(fulfillmentOrders.id, toId)));
   await tx.insert(fulfillmentOrderMoves).values({
     orgId, id, orderId: order.id, fromFulfillmentOrderId: fo.id, toFulfillmentOrderId: toId, fromLocationId: fo.locationId, toLocationId: dest.id,
@@ -154,7 +155,3 @@ export async function moveFulfillmentOrder(tx: Tx, orgId: string, foId: string, 
   return { original, moved, remaining, snapshot: s, forced };
 }
 
-/** syncFulfillmentOrders makes fulfilment orders from the assignments, but this one has none yet: make it here, empty, and fill it right after. */
-async function createFoAt(tx: Tx, s: Snapshot, locationId: string, now: Date): Promise<string> {
-  return (await insertFulfillmentOrder(tx, s.order, locationId, now)).id;
-}

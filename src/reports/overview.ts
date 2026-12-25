@@ -17,11 +17,15 @@ import type { Interval, Range } from "./reports.ts";
 
 export type CompareMode = "previous_period" | "previous_year" | "custom" | "none";
 
+export type OverviewCard = "metrics" | "sales_by_product" | "sales_by_channel" | "returning" | "sessions";
+const ALL_OVERVIEW_CARDS: readonly OverviewCard[] = ["metrics", "sales_by_product", "sales_by_channel", "returning", "sessions"];
+
 export type OverviewParams = {
   range: Range;
   compare: CompareMode;
   comparisonRange: Range | null;
   topProductsLimit: number;
+  cards?: ReadonlySet<OverviewCard>;
 };
 
 export type MetricDelta = {
@@ -142,29 +146,57 @@ export function parseOverviewParams(
     topProductsLimit = parsed;
   }
 
-  return { range: { from, to, interval, timezone }, compare, comparisonRange, topProductsLimit };
+  const cardsRaw = query("cards")?.trim();
+  let cards: ReadonlySet<OverviewCard> | undefined;
+  if (cardsRaw) {
+    const requested = cardsRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    for (const c of requested) {
+      if (!(ALL_OVERVIEW_CARDS as readonly string[]).includes(c)) {
+        throw new WriteError(400, `cards must be a comma-separated subset of ${ALL_OVERVIEW_CARDS.join(", ")}`);
+      }
+    }
+    if (requested.length) cards = new Set(requested as OverviewCard[]);
+  }
+
+  return { range: { from, to, interval, timezone }, compare, comparisonRange, topProductsLimit, ...(cards ? { cards } : {}) };
 }
 
 /**
  * Analytics overview: every card shaped on Shopify's Analytics dashboard, computed from the single reports query layer.
  */
 export async function analyticsOverview(db: Db, orgId: string, params: OverviewParams) {
-  const { range, compare, comparisonRange, topProductsLimit } = params;
+  const { range, compare, comparisonRange, topProductsLimit, cards } = params;
+  const want = (card: OverviewCard) => !cards || cards.has(card);
   const meta = await shopMeta(db, orgId);
 
+  // Run current period cards in one wave, then comparison period in a second wave to bound peak DB pool
+  // concurrency (<= 5 connections per request instead of 8-10) while skipping duplicate `querySalesBuckets`
+  // inside `salesByProduct` / `salesByChannel` (overview already reconciles via `sales.reconciliation`).
+  // Callers that only need a subset (e.g. Home KPIs or Marketing) pass `?cards=` to skip unneeded scans.
   const [sales, byProduct, byChannel, returning, sessions] = await Promise.all([
-    salesOverTimeSemantic(db, orgId, range),
-    salesByProduct(db, orgId, range, "product"),
-    salesByChannel(db, orgId, range),
-    returningCustomerRate(db, orgId, range),
-    sessionsOverTime(db, orgId, range),
+    salesOverTimeSemantic(db, orgId, range, { currency: meta.currency }),
+    want("sales_by_product")
+      ? salesByProduct(db, orgId, range, "product", { skipReconciliation: true, currency: meta.currency })
+      : Promise.resolve({ rows: [] as Awaited<ReturnType<typeof salesByProduct<"product", true>>>["rows"] }),
+    want("sales_by_channel")
+      ? salesByChannel(db, orgId, range, { skipReconciliation: true, currency: meta.currency })
+      : Promise.resolve({ rows: [] as Awaited<ReturnType<typeof salesByChannel>>["rows"] }),
+    want("returning")
+      ? returningCustomerRate(db, orgId, range)
+      : Promise.resolve({ rows: [] as Awaited<ReturnType<typeof returningCustomerRate>>["rows"], totals: { customers: 0, returning_customers: 0, returning_customer_rate: null } }),
+    want("sessions")
+      ? sessionsOverTime(db, orgId, range)
+      : Promise.resolve({ rows: [] as Awaited<ReturnType<typeof sessionsOverTime>>["rows"], totals: { sessions: 0 } }),
   ]);
-
   const comp = comparisonRange
     ? await Promise.all([
-        salesOverTimeSemantic(db, orgId, comparisonRange),
-        returningCustomerRate(db, orgId, comparisonRange),
-        sessionsOverTime(db, orgId, comparisonRange),
+        salesOverTimeSemantic(db, orgId, comparisonRange, { currency: meta.currency }),
+        want("returning")
+          ? returningCustomerRate(db, orgId, comparisonRange)
+          : Promise.resolve({ rows: [] as Awaited<ReturnType<typeof returningCustomerRate>>["rows"], totals: { customers: 0, returning_customers: 0, returning_customer_rate: null } }),
+        want("sessions")
+          ? sessionsOverTime(db, orgId, comparisonRange)
+          : Promise.resolve({ rows: [] as Awaited<ReturnType<typeof sessionsOverTime>>["rows"], totals: { sessions: 0 } }),
       ])
     : null;
 

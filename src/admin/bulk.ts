@@ -1,18 +1,19 @@
 // Governed bulk admin operations:
-//   POST /tags/bulk             cm.tags.bulk_update     Shopify tagsAdd / tagsRemove across orders, products, or customers
+//   POST /tags/bulk             cm.tags.bulk_update     Shopify tagsAdd / tagsRemove across orders, products, customers, or draft orders
 //   POST /products/bulk-edit    cm.product.bulk_edit    Edit products and their variants atomically
-//   POST /products/bulk-status  cm.product.bulk_status  Set status (active, draft, archived) on up to 100 products
+//   POST /products/bulk-status  cm.product.bulk_status  Set status (active, draft, archived, unlisted) on up to 100 products
 //   POST /orders/bulk-status    cm.order.bulk_status    Archive (close) or unarchive (open) up to 100 orders
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import type { Tx } from "../db/client.ts";
-import { customers, orders, products } from "../db/schema.ts";
+import { customers, draftOrders, orders, products } from "../db/schema.ts";
 import type { Write } from "../content/executors.ts";
 import { customerPayload, queueCustomerEvent } from "../customer/events.ts";
 import type { Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
 import { setOrderOpen } from "../orders/archive.ts";
 import { addTags as addTagsAfter, orderPayload, queueEvent as queueOrderEvent, refuseImported, tagList } from "../orders/common.ts";
+import { draftPayload } from "../orders/drafts.ts";
 import { syncProducts } from "../catalog/smart-collections.ts";
 import { planBulkEdit, runBulkEdit } from "./bulk-edit.ts";
 import { productSearch } from "./catalog.ts";
@@ -21,9 +22,9 @@ import { object, readers, userError, uuid } from "./input.ts";
 import type { AdminKit } from "./kit.ts";
 
 const MAX_BULK_IDS = 100;
-const RESOURCES = ["order", "product", "customer"] as const;
+const RESOURCES = ["order", "product", "customer", "draft_order"] as const;
 type BulkResource = (typeof RESOURCES)[number];
-const PRODUCT_STATUSES = ["active", "draft", "archived"] as const;
+const PRODUCT_STATUSES = ["active", "draft", "archived", "unlisted"] as const;
 type ProductStatus = (typeof PRODUCT_STATUSES)[number];
 const ORDER_ACTIONS = ["close", "open"] as const;
 type OrderBulkAction = (typeof ORDER_ACTIONS)[number];
@@ -107,6 +108,21 @@ export async function runBulkTags(
       updatedIds.push(after.id);
     }
     if (updatedIds.length > 0) await syncProducts(tx, orgId, updatedIds);
+  } else if (input.resource === "draft_order") {
+    const rows = await tx.select().from(draftOrders).where(and(eq(draftOrders.orgId, orgId), inArray(draftOrders.id, input.ids))).for("update");
+    for (const row of rows) {
+      if (row.status === "completed") {
+        throw userError(409, ["ids"], `Draft #D${row.number} is completed and cannot be updated`, "INVALID");
+      }
+    }
+    for (const row of rows) {
+      const next = mergeTags(row.tags, input.addTags, input.removeTags);
+      if (next.join("\0") === row.tags.join("\0")) continue;
+      const [after] = await tx.update(draftOrders).set({ tags: next, updatedAt: now, version: sql`${draftOrders.version} + 1` })
+        .where(and(eq(draftOrders.orgId, orgId), eq(draftOrders.id, row.id))).returning();
+      await queueOrderEvent(tx, orgId, "draft_orders/update", draftPayload(after));
+      updatedIds.push(after.id);
+    }
   } else {
     const rows = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), inArray(customers.id, input.ids))).for("update");
     for (const row of rows) {
@@ -137,7 +153,7 @@ export async function runBulkProductStatus(
       status: input.status,
       updatedAt: now,
       version: row.version + 1,
-      publishedAt: input.status === "active" && !row.publishedAt ? now : row.publishedAt,
+      publishedAt: (input.status === "active" || input.status === "unlisted") && !row.publishedAt ? now : row.publishedAt,
     }).where(and(eq(products.orgId, orgId), eq(products.id, row.id))).returning();
     const entered = row.status !== "active" && after.status === "active";
     const left = row.status === "active" && after.status !== "active";

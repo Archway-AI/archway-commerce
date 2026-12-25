@@ -48,14 +48,14 @@ export class ManualStripe extends FakeStripe {
   }
 }
 
-export async function setup(t: TestContext) {
-  const database = await testDatabase("manual_checkout");
-  t.after(() => database.drop());
+export async function setup(t: TestContext, shared?: Awaited<ReturnType<typeof testDatabase>>) {
+  const database = shared ?? await testDatabase("manual_checkout");
+  if (!shared) t.after(() => database.drop());
   const { db, pool } = database;
   const shop = await seedShop(db);
   const { orgId } = shop;
   const stripe = new ManualStripe();
-  const parent = await withOrg(orgId, () => registerPaymentAccount(db, orgId, { paymentProvider: "stripe", merchantRef: "acct_Manual", live: false, accepting: true }));
+  const parent = await withOrg(orgId, () => registerPaymentAccount(db, orgId, { paymentProvider: "stripe", merchantRef: `acct_Manual_${orgId.slice(0, 8)}`, live: false, accepting: true }));
   const child = await withOrg(orgId, () => registerMerchantAccount(db, orgId, { providerAccountId: parent.id, externalRef: parent.merchantRef, isDefault: true }));
   await db.update(shops).set({ captureMethod: "manual", defaultPaymentProvider: "stripe", defaultPaymentAccountId: parent.id }).where(eq(shops.orgId, orgId));
   const deps = fakeDeps(stripe, { paymentMethodConfiguration: "pmc_Test" });

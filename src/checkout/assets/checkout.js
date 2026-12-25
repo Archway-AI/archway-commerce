@@ -38,6 +38,7 @@ const methods = $("#shipping-options");
 
 const form = $("#checkout-form");
 const payLabel = payButton.querySelector(".label");
+const idlePayLabel = payLabel.textContent;
 const overlay = $("#pay-overlay");
 const overlayText = $("#pay-overlay-text");
 
@@ -107,7 +108,7 @@ const setBusy = (busy, message = "Processing payment\u2026") => {
   payButton.classList.toggle("busy", busy);
   payButton.setAttribute("aria-busy", String(busy));
   payButton.setAttribute("aria-disabled", String(busy));
-  payLabel.textContent = busy ? message : "Pay now";
+  payLabel.textContent = busy ? message : idlePayLabel;
   form.setAttribute("aria-busy", String(busy));
   for (const step of document.querySelectorAll("#checkout-form .step")) step.inert = busy;
   overlay.hidden = !busy;
@@ -381,6 +382,17 @@ if (form.addEventListener) {
       location.search = `?${params}`;
       return;
     }
+    // Each shipment's rate is picked on this page and priced into the session when it starts (SHIP-14, split shipping): a pick loads the link
+    // again with every shipment's pick (the key stays).
+    if (target?.dataset?.group) {
+      if (paying) return;
+      saveFields();
+      const params = new URLSearchParams(location.search);
+      const picks = [...form.querySelectorAll("input[data-group]:checked")].map((input) => `${encodeURIComponent(input.dataset.group)}:${encodeURIComponent(input.value)}`);
+      params.set("shipping_rates", picks.join(","));
+      location.search = `?${params}`;
+      return;
+    }
     if (target === countrySelect) swapLayout();
     saveFields();
     if (target === marketingBox) return saveMarketing();
@@ -502,6 +514,35 @@ discountForm?.addEventListener?.("submit", (event) => {
 discountForm?.addEventListener?.("click", (event) => {
   const code = event.target?.dataset?.removeCode;
   if (code) changeDiscount(code, true);
+});
+
+const storeCreditToggle = $("#store-credit-toggle");
+const storeCreditError = $("#e-store-credit");
+storeCreditToggle?.addEventListener?.("click", async () => {
+  const key = new URLSearchParams(location.search).get("key");
+  if (paying || discountBusy || !sessionId || !key) return;
+  discountBusy = true;
+  storeCreditToggle.disabled = true;
+  if (storeCreditError) storeCreditError.textContent = "";
+  const token = location.pathname.split("/").pop();
+  const apply = storeCreditToggle.dataset.apply === "1";
+  try {
+    const response = await fetch(`/checkouts/cn/${token}/store-credit`, {
+      method: "POST", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key, sessionId, apply }),
+    });
+    if (response.ok) {
+      saveFields();
+      location.reload();
+      return;
+    }
+    const body = response.status === 422 ? await response.json().catch(() => null) : null;
+    if (storeCreditError) storeCreditError.textContent = typeof body?.error === "string" ? body.error : "Store credit could not be updated. Please try again.";
+  } catch {
+    if (storeCreditError) storeCreditError.textContent = "Store credit could not be updated. Please try again.";
+  }
+  discountBusy = false;
+  storeCreditToggle.disabled = false;
 });
 
 // Like a discount, a new line invalidates the quoted amount. Do not allow Pay or
@@ -628,7 +669,7 @@ async function start() {
 
   const renderMethods = (session) => {
     const options = session.shippingOptions || [];
-    if (!options.length) return;
+    if (!options.length || !methods) return;
     const selected = session.shipping?.shippingOption?.id ?? session.shippingOption?.id ?? options[0].id;
     methods.replaceChildren(...options.map((option) => {
       const label = document.createElement("label");
@@ -709,6 +750,11 @@ async function start() {
     forgetFields();
     const receipt = adapter.handle || sessionId;
     await pollOrderStatus(receipt, { stop: (state) => settled(state) || state === "processing", deadlineMs: 20_000 });
+    const successUrl = root.dataset.successUrl;
+    if (successUrl && /^https?:\/\//i.test(successUrl)) {
+      location.assign(successUrl);
+      return;
+    }
     location.assign(`/orders/thanks?${adapter.handle ? "checkout_handle" : "session_id"}=${encodeURIComponent(receipt)}`);
   }
 

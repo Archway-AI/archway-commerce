@@ -11,7 +11,7 @@ describe("Customer notification groups", () => {
   it("lists groups from Order processing to Abandoned checkouts", () => {
     expect(CUSTOMER_NOTIFICATION_GROUPS.map((g) => g.title)).toEqual([
       "Order processing", "Order exceptions", "Payments", "Shipping updated", "Local pickup", "Local delivery", "Returns and cancellations",
-      "Gift cards and store credit", "Customer accounts", "Saved payment methods", "Abandoned checkouts",
+      "Gift cards and store credit", "Back in stock", "Customer accounts", "Saved payment methods", "Abandoned checkouts",
     ]);
   });
 
@@ -48,6 +48,7 @@ describe("Customer notification groups", () => {
       "New gift card": "gift_cards/create",
       "Gift card receipt": null,
       "Store credit issued": "store_credit/credit",
+      "Back in stock": "back_in_stock/notify",
       "Customer account invite": "customer_invites/create",
       "Customer account welcome": "customers/enable",
       "Customer password reset": null,

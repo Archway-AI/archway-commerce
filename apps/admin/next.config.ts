@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 import type { NextConfig } from "next";
 import { buildPackingSlipCsp } from "./src/lib/csp.ts";
 import { allowedDevOrigins } from "./src/lib/dev-origins.ts";
-import { UPLOAD_LIMIT } from "./src/lib/request-body.ts";
+import { DIGITAL_UPLOAD_LIMIT } from "./src/lib/request-body.ts";
 
 // Two years, as the API sends (src/http/transport-security.ts). includeSubDomains and preload bind every host under the domain: the owner's choice.
 const STRICT_TRANSPORT_SECURITY = "max-age=63072000";
@@ -16,7 +16,7 @@ const config: NextConfig = {
   allowedDevOrigins: allowedDevOrigins(process.env.ARCHWAY_ADMIN_ALLOWED_DEV_ORIGINS),
   turbopack: { root: fileURLToPath(new URL("../..", import.meta.url)) },
   // Next buffers a request body for the proxy and cuts off what is over this limit (default 10 MB), which would corrupt a larger video upload.
-  experimental: { agentUpgrade: "security", proxyClientMaxBodySize: UPLOAD_LIMIT + 1 },
+  experimental: { agentUpgrade: "security", proxyClientMaxBodySize: DIGITAL_UPLOAD_LIMIT + 1 },
   // Apps live under Settings; /apps is where a merchant used to Shopify looks for them.
   async redirects() {
     return [{ source: "/apps", destination: "/settings/apps", permanent: false }];

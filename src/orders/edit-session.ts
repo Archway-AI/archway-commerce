@@ -13,15 +13,16 @@
 import { protectReturnCredits } from "../returns/store.ts";
 import { balanceAtTotal } from "./edit-balance.ts";
 import { randomUUIDv7 } from "node:crypto";
+import { placedShippingId } from "../events/archway-v1.ts";
 import { databaseTime, uuidV7At } from "./money-clock.ts";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { UserError } from "../admin/input.ts";
 import { bundleParts } from "../bundles/stock.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import { orderEditSessions, orderEdits, orderLines, orders, products, variants } from "../db/schema.ts";
 import type { SessionTaxQuote } from "../db/schema.ts";
 import { orderEditUnitPrice } from "../markets/store.ts";
-import type { OrderEditChange, OrderLineComponent, StagedDiscount, StagedLine } from "../db/schema.ts";
+import type { OrderEditChange, OrderEditShippingChange, OrderLineComponent, StagedDiscount, StagedLine, StagedShippingLine } from "../db/schema.ts";
 import { fractionDigits, gid, parseGid } from "../format.ts";
 import { priceRequest, toEngineTime } from "../pricing/engine.ts";
 import type { StripePort } from "../checkout/stripe.ts";
@@ -102,6 +103,20 @@ export function addDiscountInput(raw: unknown): AddDiscountInput {
   }
   return { description, fixedValue: d.fixedValue };
 }
+export type AddShippingLineInput = { title: string; priceRaw: unknown };
+export function addShippingLineInput(raw: unknown): AddShippingLineInput {
+  const i = obj(raw, "body");
+  if (i.price === undefined) throw refuse(400, ["price"], "price is required");
+  return { title: str(i.title, "title", 255), priceRaw: i.price };
+}
+export type UpdateShippingLineInput = { title?: string; priceRaw?: unknown };
+export function updateShippingLineInput(raw: unknown): UpdateShippingLineInput {
+  const i = obj(raw, "body");
+  const title = i.title !== undefined ? str(i.title, "title", 255) : undefined;
+  const priceRaw = i.price !== undefined ? i.price : undefined;
+  if (title === undefined && priceRaw === undefined) throw refuse(400, ["body"], "give at least one of title or price");
+  return { title, priceRaw };
+}
 export type CommitInput = { by: string; notifyCustomer: boolean; staffNote: string | null; collectBalance: "payment_link" | "later" };
 export function commitInput(raw: unknown): CommitInput {
   const i = obj(raw, "body");
@@ -133,10 +148,12 @@ export type CalculatedLine = EditTaxLine & {
 export type TaxState = { status: "none" | "calculated" | "pending"; error: string | null; calculationId: string | null };
 export type Calculation = {
   lines: CalculatedLine[];
-  /** The order's total before this session, and after it. Shipping is the order's as placed; the tax is recalculated. */
+  shippingLines: StagedShippingLine[];
+  /** The order's total before this session, and after it. Shipping and tax reflect staged changes. */
   previousTotalMinor: bigint; totalMinor: bigint;
-  /** The whole change to the total: the lines' (`lineDifferenceMinor`) plus the tax's (`taxDifferenceMinor`). */
+  /** The whole change to the total: the lines' (`lineDifferenceMinor`), shipping (`shippingDifferenceMinor`) and tax (`taxDifferenceMinor`). */
   differenceMinor: bigint; lineDifferenceMinor: bigint;
+  previousShippingMinor: bigint; shippingMinor: bigint; shippingDifferenceMinor: bigint;
   /** The order's tax now, after the staged lines, and what the staged lines change in it. While the tax is pending the tax does not move. */
   previousTaxMinor: bigint; taxMinor: bigint; taxDifferenceMinor: bigint; tax: TaxState;
   /** What the customer has paid, net of refunds, and what is left: positive owed, negative refundable. */
@@ -146,13 +163,59 @@ export type Calculation = {
 };
 
 const UNIT = (l: { unitPriceMinor: string }) => BigInt(l.unitPriceMinor);
-const linesUnchanged = (lines: CalculatedLine[]) => lines.every((l) =>
-  l.orderLineId !== null && l.quantity === l.fromQuantity && l.totalMinor === l.fromTotalMinor);
+const sessionUnchanged = (lines: CalculatedLine[], shippingLines: readonly StagedShippingLine[]) =>
+  lines.every((l) => l.orderLineId !== null && l.quantity === l.fromQuantity && l.totalMinor === l.fromTotalMinor)
+  && shippingLines.every((s) => s.stagedStatus === "existing");
+
+async function currentShippingLines(db: Queryable, order: OrderRow): Promise<StagedShippingLine[]> {
+  const method = order.shippingMethod as { title?: string } | null | undefined;
+  const list: StagedShippingLine[] = [];
+  if (order.shippingMinor > 0n || method?.title) {
+    list.push({
+      id: placedShippingId(order.id),
+      title: method?.title ?? "Shipping",
+      priceMinor: m(order.shippingMinor),
+      originalPriceMinor: m(order.shippingMinor),
+      stagedStatus: "existing",
+    });
+  }
+  const edits = await db.select({ shippingChanges: orderEdits.shippingChanges }).from(orderEdits)
+    .where(and(eq(orderEdits.orgId, order.orgId), eq(orderEdits.orderId, order.id)))
+    .orderBy(asc(orderEdits.createdAt), asc(orderEdits.id));
+  for (const edit of edits) {
+    for (const change of edit.shippingChanges ?? []) {
+      if (change.op === "add_shipping") {
+        list.push({
+          id: change.shippingLineId,
+          title: change.title,
+          priceMinor: change.toPriceMinor ?? "0",
+          originalPriceMinor: change.toPriceMinor ?? "0",
+          stagedStatus: "existing",
+        });
+      } else if (change.op === "update_shipping") {
+        const idx = list.findIndex((s) => s.id === change.shippingLineId);
+        if (idx >= 0) {
+          list[idx] = {
+            ...list[idx],
+            title: change.title,
+            priceMinor: change.toPriceMinor ?? list[idx].priceMinor,
+            originalPriceMinor: change.toPriceMinor ?? list[idx].originalPriceMinor,
+            stagedStatus: "existing",
+          };
+        }
+      } else if (change.op === "remove_shipping") {
+        const idx = list.findIndex((s) => s.id === change.shippingLineId);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+    }
+  }
+  return list;
+}
 
 /** The staged lines priced: the engine allocates each staged discount, then the order's own discounts and the quantity changes settle the net. */
-export async function calculate(db: Queryable, order: OrderRow, session: Pick<SessionRow, "lines" | "discounts" | "taxQuote" | "version">, now: Date): Promise<Calculation> {
+export async function calculate(db: Queryable, order: OrderRow, session: Pick<SessionRow, "lines" | "discounts" | "shippingLines" | "taxQuote" | "version">, now: Date): Promise<Calculation> {
   const states = await lineStates(db, order.orgId, order.id);
-  const edits = await db.select({ priceDifferenceMinor: orderEdits.priceDifferenceMinor }).from(orderEdits).where(and(eq(orderEdits.orgId, order.orgId), eq(orderEdits.orderId, order.id)));
+  const edits = await db.select({ priceDifferenceMinor: orderEdits.priceDifferenceMinor, shippingDifferenceMinor: orderEdits.shippingDifferenceMinor }).from(orderEdits).where(and(eq(orderEdits.orgId, order.orgId), eq(orderEdits.orderId, order.id)));
   const placed = new Map(states.map((s) => [s.line.id, s]));
   // Each staged line is its own product to the engine, so a discount on a line reaches that line only.
   const engineLines: EngineLine[] = session.lines.filter((l) => l.quantity > 0).map((l) => ({ id: l.id, productId: l.id, quantity: l.quantity, unitMinor: UNIT(l), requiresShipping: l.requiresShipping }));
@@ -180,24 +243,37 @@ export async function calculate(db: Queryable, order: OrderRow, session: Pick<Se
     const fromTotal = state && state.ordered > 0 ? lineNetAt(state.line, state.ordered) : 0n;
     after += total; before += fromTotal; subtotal += gross; discount += placedDiscount + editDiscount;
     return {
-      id: l.id, orderLineId: l.orderLineId, kind: l.kind, variantId: l.variantId, title: l.title, variantTitle: l.variantTitle, sku: l.sku, unitPriceMinor: unit, quantity: l.quantity,
+      id: l.id, orderLineId: l.orderLineId, kind: l.kind, variantId: l.variantId, productId: l.productId, title: l.title, variantTitle: l.variantTitle, sku: l.sku, unitPriceMinor: unit, quantity: l.quantity,
       fromQuantity: state?.ordered ?? 0, requiresShipping: l.requiresShipping, restock: l.restock, discountMinor: placedDiscount + editDiscount, editDiscountMinor: editDiscount, totalMinor: total,
       fromTotalMinor: fromTotal, fromTaxMinor: state?.line.editedTaxMinor ?? state?.line.taxMinor ?? 0n, taxReference: state?.line.taxReference ?? null, sourceEditId: state?.line.addedByEditId ?? null, taxRecoveryState: state?.line.taxRecoveryState, discount: session.discounts.find((d) => d.lineId === l.id) ?? null,
     };
   });
+  const shippingLines = session.shippingLines ?? [];
+  const previousShippingMinor = sumMinor([order.shippingMinor, ...edits.map((e) => e.shippingDifferenceMinor)]);
+  let shippingDeltaGross = 0n;
+  for (const s of shippingLines) {
+    const from = s.originalPriceMinor !== null ? BigInt(s.originalPriceMinor) : 0n;
+    const to = s.stagedStatus === "removed" ? 0n : BigInt(s.priceMinor);
+    shippingDeltaGross = sumMinor([shippingDeltaGross, subtractMinor(to, from)]);
+  }
   const previousTaxMinor = await currentOrderTax(db, order);
-  const { tax, taxMinor } = await taxOf(db, order, session, previousTaxMinor, linesUnchanged(lines));
+  const { tax, taxMinor } = await taxOf(db, order, session, previousTaxMinor, sessionUnchanged(lines, shippingLines));
   const taxDifferenceMinor = subtractMinor(taxMinor, previousTaxMinor);
-  const included = order.taxesIncluded && tax.status === "calculated"
+  const includedLines = order.taxesIncluded && tax.status === "calculated"
     ? sumMinor(lines.filter(line => !line.orderLineId).map(line => BigInt(session.taxQuote?.lineTaxes?.[line.id] ?? 0n))) : 0n;
-  const lineDifferenceMinor = subtractMinor(after, before, included);
-  const differenceMinor = sumMinor([lineDifferenceMinor, taxDifferenceMinor]);
+  const includedShipping = order.taxesIncluded && tax.status === "calculated" && shippingDeltaGross > 0n
+    ? BigInt(session.taxQuote?.shippingTaxMinor ?? 0n) : 0n;
+  const lineDifferenceMinor = subtractMinor(after, before, includedLines);
+  const shippingDifferenceMinor = subtractMinor(shippingDeltaGross, includedShipping);
+  const shippingMinor = sumMinor([previousShippingMinor, shippingDifferenceMinor]);
+  const differenceMinor = sumMinor([lineDifferenceMinor, shippingDifferenceMinor, taxDifferenceMinor]);
   const previousTotalMinor = currentTotal(order, edits);
   const totalMinor = previousTotalMinor + differenceMinor;
   const paidMinor = order.capturedMinor - order.refundedMinor;
   return {
-    lines, previousTotalMinor, totalMinor, differenceMinor, lineDifferenceMinor, previousTaxMinor, taxMinor, taxDifferenceMinor, tax, paidMinor, balanceMinor: await balanceAtTotal(db, order, totalMinor),
-    subtotalMinor: subtractMinor(subtotal, included), discountMinor: discount, engineVersion: priced?.engineVersion ?? "none",
+    lines, shippingLines, previousTotalMinor, totalMinor, differenceMinor, lineDifferenceMinor, previousShippingMinor, shippingMinor, shippingDifferenceMinor,
+    previousTaxMinor, taxMinor, taxDifferenceMinor, tax, paidMinor, balanceMinor: await balanceAtTotal(db, order, totalMinor),
+    subtotalMinor: subtractMinor(subtotal, includedLines), discountMinor: discount, engineVersion: priced?.engineVersion ?? "none",
   };
 }
 
@@ -234,14 +310,20 @@ export async function quoteSession(db: Queryable, stripe: StripePort | undefined
   if (session.status !== "open") return;
   const calc = await calculate(db, order, session, now);
   const mode = await shopTaxMode(db, orgId);
-  if ((mode === "none" && !hasManualDraftTax(order)) || linesUnchanged(calc.lines)) {
+  if ((mode === "none" && !hasManualDraftTax(order)) || sessionUnchanged(calc.lines, calc.shippingLines)) {
     if (session.taxQuote) await clearQuote(db, orgId, session);
     return;
   }
   const forVersion = session.version;
+  let shippingDeltaGross = 0n;
+  for (const s of calc.shippingLines) {
+    const from = s.originalPriceMinor !== null ? BigInt(s.originalPriceMinor) : 0n;
+    const to = s.stagedStatus === "removed" ? 0n : BigInt(s.priceMinor);
+    shippingDeltaGross = sumMinor([shippingDeltaGross, subtractMinor(to, from)]);
+  }
   let quote: SessionTaxQuote;
   try {
-    const { taxDifferenceMinor, ...quoted } = await quoteEditChanges(db, stripe, order, calc.lines, `edit-${session.id}`);
+    const { taxDifferenceMinor, ...quoted } = await quoteEditChanges(db, stripe, order, calc.lines, `edit-${session.id}`, shippingDeltaGross);
     quote = { ...quoted, forVersion, forOrderVersion: order.version, taxMinor: sumMinor([calc.previousTaxMinor, taxDifferenceMinor]).toString() };
   } catch (error) {
     if (!(error instanceof TaxError)) throw error;
@@ -266,8 +348,13 @@ export async function sessionView(db: Queryable, order: OrderRow, session: Sessi
         unitPriceMinor: m(l.unitPriceMinor), discountMinor: m(l.discountMinor), totalMinor: m(l.totalMinor), requiresShipping: l.requiresShipping, restock: l.restock,
         discount: l.discount && { id: l.discount.id, description: l.discount.description, kind: l.discount.kind, ...(l.discount.kind === "percent" ? { percentValue: (l.discount.basisPoints ?? 0) / 100 } : { amountMinor: l.discount.amountMinor }) },
       })),
+      shippingLines: calc.shippingLines.map((s) => ({
+        id: s.id, title: s.title, priceMinor: s.priceMinor, originalPriceMinor: s.originalPriceMinor, stagedStatus: s.stagedStatus,
+      })),
       totals: {
-        subtotalMinor: m(calc.subtotalMinor), discountMinor: m(calc.discountMinor), shippingMinor: m(order.shippingMinor), taxMinor: m(calc.taxMinor), totalMinor: m(calc.totalMinor),
+        subtotalMinor: m(calc.subtotalMinor), discountMinor: m(calc.discountMinor), shippingMinor: m(calc.shippingMinor),
+        previousShippingMinor: m(calc.previousShippingMinor), shippingDifferenceMinor: m(calc.shippingDifferenceMinor),
+        taxMinor: m(calc.taxMinor), totalMinor: m(calc.totalMinor),
         previousTaxMinor: m(calc.previousTaxMinor), taxDifferenceMinor: m(calc.taxDifferenceMinor), lineDifferenceMinor: m(calc.lineDifferenceMinor),
         previousTotalMinor: m(calc.previousTotalMinor), differenceMinor: m(calc.differenceMinor), paidMinor: m(calc.paidMinor), balanceMinor: m(calc.balanceMinor),
       },
@@ -301,7 +388,7 @@ async function lockOpenSession(tx: Tx, orgId: string, id: string) {
   return locked;
 }
 
-async function save(tx: Tx, order: OrderRow, session: SessionRow, patch: Partial<Pick<SessionRow, "lines" | "discounts">>, now: Date) {
+async function save(tx: Tx, order: OrderRow, session: SessionRow, patch: Partial<Pick<SessionRow, "lines" | "discounts" | "shippingLines">>, now: Date) {
   const [row] = await tx.update(orderEditSessions).set({ ...patch, updatedAt: now, version: sql`${orderEditSessions.version} + 1` })
     .where(and(eq(orderEditSessions.orgId, order.orgId), eq(orderEditSessions.id, session.id))).returning();
   return { order, session: row };
@@ -354,7 +441,8 @@ export async function beginSession(tx: Tx, orgId: string, ref: string, by: strin
   // A discount an earlier edit gave a line shows as a staged discount, so beginning an edit does not change the order's total.
   const discounts: StagedDiscount[] = states.filter((s) => s.ordered > 0 && s.line.editDiscountMinor > 0n)
     .map((s) => ({ id: randomUUIDv7(), lineId: s.line.id, description: "Order edit discount", kind: "fixed", amountMinor: m(s.line.editDiscountMinor) }));
-  const [session] = await tx.insert(orderEditSessions).values({ orgId, id: randomUUIDv7(), orderId: order.id, actor: by, baseVersion: order.version, lines, discounts, createdAt: now, updatedAt: now }).returning();
+  const shippingLines = await currentShippingLines(tx, order);
+  const [session] = await tx.insert(orderEditSessions).values({ orgId, id: randomUUIDv7(), orderId: order.id, actor: by, baseVersion: order.version, lines, discounts, shippingLines, createdAt: now, updatedAt: now }).returning();
   return { order, session };
 }
 
@@ -425,6 +513,46 @@ export async function removeDiscount(tx: Tx, orgId: string, id: string, discount
   const { order, session } = await lockOpenSession(tx, orgId, id);
   if (!session.discounts.some((d) => d.id === discountId)) throw refuse(404, ["discountApplicationId"], `discount ${discountId} is not on this edit`);
   return save(tx, order, session, { discounts: session.discounts.filter((d) => d.id !== discountId) }, now);
+}
+
+/** orderEditAddShippingLine. Adds a staged shipping fee line to the edit session. */
+export async function addShippingLine(tx: Tx, orgId: string, id: string, input: AddShippingLineInput, now: Date) {
+  const { order, session } = await lockOpenSession(tx, orgId, id);
+  const price = moneyInput(input.priceRaw, "price", order.currency);
+  const shippingLine: StagedShippingLine = {
+    id: randomUUIDv7(),
+    title: input.title,
+    priceMinor: m(price),
+    originalPriceMinor: null,
+    stagedStatus: "added",
+  };
+  const saved = await save(tx, order, session, { shippingLines: [...(session.shippingLines ?? []), shippingLine] }, now);
+  return { ...saved, shippingLineId: shippingLine.id };
+}
+
+/** orderEditUpdateShippingLine. Updates a staged shipping line's title and/or price. */
+export async function updateShippingLine(tx: Tx, orgId: string, id: string, shippingLineId: string, input: UpdateShippingLineInput, now: Date) {
+  const { order, session } = await lockOpenSession(tx, orgId, id);
+  const current = (session.shippingLines ?? []).find((s) => s.id === shippingLineId && s.stagedStatus !== "removed");
+  if (!current) throw refuse(404, ["shippingLineId"], `shipping line ${shippingLineId} is not on this edit`);
+  const nextPrice = input.priceRaw !== undefined ? m(moneyInput(input.priceRaw, "price", order.currency)) : current.priceMinor;
+  const nextTitle = input.title ?? current.title;
+  const nextStatus = current.stagedStatus === "added" ? "added" as const : "updated" as const;
+  const shippingLines = (session.shippingLines ?? []).map((s) =>
+    s.id === shippingLineId ? { ...s, title: nextTitle, priceMinor: nextPrice, stagedStatus: nextStatus } : s,
+  );
+  return save(tx, order, session, { shippingLines }, now);
+}
+
+/** orderEditRemoveShippingLine. Removes an existing or added shipping line from the edit session. */
+export async function removeShippingLine(tx: Tx, orgId: string, id: string, shippingLineId: string, now: Date) {
+  const { order, session } = await lockOpenSession(tx, orgId, id);
+  const current = (session.shippingLines ?? []).find((s) => s.id === shippingLineId && s.stagedStatus !== "removed");
+  if (!current) throw refuse(404, ["shippingLineId"], `shipping line ${shippingLineId} is not on this edit`);
+  const shippingLines = current.stagedStatus === "added"
+    ? (session.shippingLines ?? []).filter((s) => s.id !== shippingLineId)
+    : (session.shippingLines ?? []).map((s) => (s.id === shippingLineId ? { ...s, priceMinor: "0", stagedStatus: "removed" as const } : s));
+  return save(tx, order, session, { shippingLines }, now);
 }
 
 /** Closes a session without changing the order. */
@@ -500,7 +628,17 @@ export async function commitSession(tx: Tx, orgId: string, id: string, input: Co
     change.taxChangeMinor = taxChange.toString();
   }
   const additions = order.taxesIncluded ? splitEditAdditions(quotedAdditions, changes) : quotedAdditions;
-  if (!changes.length) throw refuse(400, null, "the edit changes nothing");
+  const shippingChanges: OrderEditShippingChange[] = [];
+  for (const s of calc.shippingLines) {
+    if (s.stagedStatus === "added") {
+      shippingChanges.push({ op: "add_shipping", shippingLineId: s.id, title: s.title, fromPriceMinor: null, toPriceMinor: s.priceMinor });
+    } else if (s.stagedStatus === "updated") {
+      shippingChanges.push({ op: "update_shipping", shippingLineId: s.id, title: s.title, fromPriceMinor: s.originalPriceMinor, toPriceMinor: s.priceMinor });
+    } else if (s.stagedStatus === "removed") {
+      shippingChanges.push({ op: "remove_shipping", shippingLineId: s.id, title: s.title, fromPriceMinor: s.originalPriceMinor, toPriceMinor: null });
+    }
+  }
+  if (!changes.length && !shippingChanges.length) throw refuse(400, null, "the edit changes nothing");
 
   await protectReturnCredits(tx, orgId, order.id, edited.map(e => {
     const line = states.get(e.id)!.line;
@@ -512,7 +650,8 @@ export async function commitSession(tx: Tx, orgId: string, id: string, input: Co
   const absorbed = await absorbedByCuts(tx, order, cuts);
   for (const c of changes) if (absorbed.has(c.lineId) && c.toQuantity < c.fromQuantity) c.absorbed = absorbed.get(c.lineId);
   const [edit] = await tx.insert(orderEdits).values({
-    orgId, id: editId, orderId: order.id, actor: input.by, note: input.staffNote, changes, priceDifferenceMinor: calc.differenceMinor, createdAt: now,
+    orgId, id: editId, orderId: order.id, actor: input.by, note: input.staffNote, changes,
+    priceDifferenceMinor: calc.differenceMinor, shippingDifferenceMinor: calc.shippingDifferenceMinor, shippingChanges, createdAt: now,
     sessionId: session.id, notifyCustomer: input.notifyCustomer, balanceMinor, taxDifferenceMinor: calc.taxDifferenceMinor, taxCalculationId: calc.tax.calculationId,
     allocatedPaidMinor: 0n,
     taxCollectionCalculationId: session.taxQuote?.collectionCalculationId,
@@ -539,10 +678,11 @@ export async function commitSession(tx: Tx, orgId: string, id: string, input: Co
       id: edit.id, admin_graphql_api_id: gid("OrderEdit", edit.id), order_id: Number(order.legacyId), created_at: now.toISOString(), staff_note: input.staffNote, edited_by: input.by,
       notify_customer: input.notifyCustomer,
       line_items: { additions: changes.filter((c) => c.op === "add").map(line), removals: changes.filter((c) => c.op !== "add" && c.toQuantity < c.fromQuantity).map(line) },
+      ...(shippingChanges.length ? { shipping_lines: shippingChanges, shipping_difference_minor: calc.shippingDifferenceMinor.toString() } : {}),
       price_difference_minor: calc.differenceMinor.toString(), tax_difference_minor: calc.taxDifferenceMinor.toString(), balance_minor: balanceMinor.toString(), total_minor: calc.totalMinor.toString(),
     },
     order: orderPayload(after),
   });
-  await queueEvent(tx, orgId, "orders/updated", orderPayload(after, { current_total_price_minor: calc.totalMinor.toString(), current_total_tax_minor: calc.taxMinor.toString(), edited_at: now.toISOString() }));
+  await queueEvent(tx, orgId, "orders/updated", orderPayload(after, { current_total_price_minor: calc.totalMinor.toString(), current_total_shipping_minor: calc.shippingMinor.toString(), current_total_tax_minor: calc.taxMinor.toString(), edited_at: now.toISOString() }));
   return { order: after, edit, calc };
 }

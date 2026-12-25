@@ -6,7 +6,6 @@ import {
 } from "../../src/lib/settings-rail.ts";
 
 const ITEMS: SettingsMenuItem[] = [
-  { id: "organization", scope: "organization", label: "Organization", href: "/settings/organization" },
   { id: "general", scope: "store", label: "General", href: "/settings/general" },
   { id: "shipping", scope: "store", label: "Shipping and delivery", href: "/settings/shipping" },
   { id: "locations", scope: "store", label: "Locations", href: "/settings/locations" },
@@ -36,6 +35,7 @@ describe("settings rail helpers (item 31)", () => {
     expect(filterSettingsMenuItems(ITEMS, "local delivery").map((i) => i.id)).toEqual(["shipping"]);
     expect(filterSettingsMenuItems(ITEMS, "packing slips").map((i) => i.id)).toEqual(["shipping"]);
     expect(filterSettingsMenuItems(ITEMS, "brand").map((i) => i.id)).toEqual(["general"]);
+    expect(filterSettingsMenuItems(ITEMS, "organization").map((i) => i.id)).toEqual(["general"]);
     expect(filterSettingsMenuItems(ITEMS, "zzz-nonexistent")).toEqual([]);
   });
 });

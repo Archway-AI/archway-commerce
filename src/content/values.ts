@@ -16,8 +16,9 @@ const richTextUrls = (node: unknown): unknown[] => !node || typeof node !== "obj
 const LISTABLE = new Set([
   "single_line_text_field", "number_integer", "number_decimal", "date", "date_time", "url", "color", "weight", "dimension", "volume", "rating", "link",
   "product_reference", "variant_reference", "collection_reference", "page_reference", "file_reference", "metaobject_reference", "article_reference", "mixed_reference",
+  "product_taxonomy_value_reference",
 ]);
-const SCALARS = new Set([...LISTABLE, "multi_line_text_field", "rich_text_field", "boolean", "json", "money"]);
+const SCALARS = new Set([...LISTABLE, "multi_line_text_field", "rich_text_field", "boolean", "json", "money", "id"]);
 
 /** What a reference type may point at, as Shopify gid types. */
 export const REFERENCE_TARGETS: Record<string, string[]> = {
@@ -29,7 +30,23 @@ export const REFERENCE_TARGETS: Record<string, string[]> = {
   file_reference: ["MediaImage", "GenericFile", "Video"],
   metaobject_reference: ["Metaobject"],
   mixed_reference: ["Product", "ProductVariant", "Collection", "OnlineStorePage", "Article", "MediaImage", "GenericFile", "Video", "Metaobject"],
+  product_taxonomy_value_reference: ["TaxonomyValue"],
 };
+
+const TAXONOMY_VALUE_GID = /^gid:\/\/shopify\/TaxonomyValue\/([A-Za-z0-9_-]+)(?:\?.*)?$/;
+
+/** Parses a reference GID, supporting Shopify's alphanumeric TaxonomyValue ids alongside numeric resource ids. */
+export function parseReferenceGid(value: string): { type: string; id: string; gid: string } | null {
+  const normalized = inboundGid(value);
+  const g = parseGid(normalized);
+  if (g) {
+    const type = g.type === "Page" ? "OnlineStorePage" : g.type;
+    return { type, id: g.id, gid: g.type === "Page" ? `gid://shopify/OnlineStorePage/${g.id}` : normalized };
+  }
+  const tv = TAXONOMY_VALUE_GID.exec(normalized);
+  if (tv) return { type: "TaxonomyValue", id: tv[1], gid: normalized };
+  return null;
+}
 
 export type ParsedType = { list: boolean; base: string };
 
@@ -56,6 +73,10 @@ function scalar(base: string, value: string, type: string): string {
   switch (base) {
     case "single_line_text_field":
       if (/[\r\n]/.test(value)) bad(type, "a single line cannot contain a line break");
+      return value;
+    case "id":
+      if (!value.trim()) bad(type, "expected a non-empty identifier");
+      if (/[\r\n]/.test(value)) bad(type, "an id cannot contain a line break");
       return value;
     case "multi_line_text_field": return value;
     case "number_integer":
@@ -100,9 +121,9 @@ function scalar(base: string, value: string, type: string): string {
       return value;
     default: {
       const targets = REFERENCE_TARGETS[base];
-      const g = parseGid(value);
-      if (!targets || !g || !targets.includes(g.type === "Page" ? "OnlineStorePage" : g.type)) bad(type, `expected a gid of ${targets?.join(" or ")}`);
-      return g!.type === "Page" ? `gid://shopify/OnlineStorePage/${g!.id}` : inboundGid(value);
+      const g = parseReferenceGid(value);
+      if (!targets || !g || !targets.includes(g.type)) bad(type, `expected a gid of ${targets?.join(" or ")}`);
+      return g!.gid;
     }
   }
 }

@@ -124,4 +124,6 @@ export interface Governance {
   /** The request as it stands now. In base mode a pending request is asked of Base first, because a person may have approved it there. */
   get(orgId: string, requestId: string): Promise<GovRequest>;
   list(orgId: string, status?: RequestStatus): Promise<GovRequest[]>;
+  /** Optional read-only count for sidebar badges (avoids materializing full JSONB rows or write transactions). */
+  count?(orgId: string, status?: RequestStatus): Promise<number>;
 }

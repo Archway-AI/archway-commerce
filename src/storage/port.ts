@@ -1,6 +1,6 @@
 // Media storage port: outside blob stores sit behind this interface. Adapters: local disk (dev), Vercel Blob, any S3-compatible store
 // (AWS S3, Cloudflare R2, SeaweedFS, Garage, Backblaze B2), Cloudinary, and in-memory (tests). src/storage/config.ts picks one per shop.
-import { randomUUIDv7 } from "node:crypto";
+import { randomUUID, randomUUIDv7 } from "node:crypto";
 import { WriteError } from "../admin/input.ts";
 
 export type PutMediaInput = {
@@ -29,7 +29,31 @@ export type MediaStoragePort = {
   put(input: PutMediaInput): Promise<StoredMedia>;
   read?(orgId: string, filename: string): Promise<ReadMediaResult | null>;
   delete?(key: string): Promise<void>;
+  /**
+   * Private objects: a file kept under `<orgId>/<namespace>/<uuid>` that no public URL names and `/media` never serves. `digital` holds digital downloads,
+   * `bulk` bulk operation results and staged uploads. Only a signed route reads one back. An adapter that cannot keep a file private leaves these out.
+   */
+  putPrivate?(input: PutPrivateInput): Promise<{ key: string }>;
+  readPrivate?(key: string): Promise<Uint8Array | null>;
+  deletePrivate?(key: string): Promise<void>;
 };
+
+/** What a private object is for: a digital download file, bulk operation result/upload (db/0894), or a store backup archive (db/0897). */
+export type PrivateNamespace = "digital" | "bulk" | "backup";
+export type PutPrivateInput = { orgId: string; bytes: Uint8Array; contentType: string; namespace?: PrivateNamespace };
+
+const PRIVATE_KEY_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(?:digital|bulk|backup)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+
+/** A private object key `<orgId>/(digital|bulk|backup)/<uuid>`: the only shape a private file is stored or read under. */
+export const isPrivateKey = (key: string): boolean => PRIVATE_KEY_RE.test(key);
+export const privateKeyOrg = (key: string): string | null => PRIVATE_KEY_RE.exec(key)?.[1] ?? null;
+
+/** A new private key for an org: an unguessable random UUID, so a bucket that serves its prefix publicly still names nothing. */
+export function newPrivateKey(orgId: string, namespace: PrivateNamespace = "digital"): string {
+  const org = orgId.toLowerCase();
+  if (!UUID_RE.test(org)) throw new WriteError(400, "orgId must be a UUID");
+  return `${org}/${namespace}/${randomUUID()}`;
+}
 
 /** The origins in a comma-separated list: `https://host[:port]` (or http for a local server), nothing else; anything with a path, a login or another scheme is left out. */
 export function parseOrigins(list: string | undefined): string[] {
@@ -53,6 +77,8 @@ export const MAX_MODEL_BYTES = 20 * MIB;
 export const MAX_MEDIA_BYTES = MAX_IMAGE_BYTES;
 /** The largest file of any kind. */
 export const MAX_UPLOAD_BYTES = MAX_VIDEO_BYTES;
+/** The largest digital download file. */
+export const MAX_DIGITAL_BYTES = 50 * MIB;
 
 /** What a stored file is on a product (`cm__media.kind`). */
 export type StoredMediaKind = "image" | "video" | "model_3d";

@@ -8,6 +8,7 @@ import { UserError } from "../admin/input.ts";
 import { optionalPageArgs, pageArgs, pageOf } from "../admin/paging.ts";
 import { exchangeRates, marketPrices, shops } from "../db/schema.ts";
 import { currencyOf, parseExchangeRate, parseMarketInput, parsePrices, parseVariantIds, presentMarket } from "./admin.ts";
+import { parseMarketCatalogInput, readMarketCatalog, readMarketFixedPrices } from "./catalog.ts";
 import { currentRate, readMarket, readMarkets } from "./store.ts";
 
 export function registerMarketRoutes(app: Hono, kit: AdminKit): void {
@@ -34,6 +35,12 @@ export function registerMarketRoutes(app: Hono, kit: AdminKit): void {
   }));
   app.post(`${org}/markets/:marketId/prices/delete`, write("cm.market.remove_prices", async (_orgId, body, c) => {
     parseVariantIds(body.variantIds);
+    return { id: id(c, "marketId"), body };
+  }));
+  app.get(`${org}/markets/:marketId/prices`, read((db, orgId, c) => readMarketFixedPrices(db, orgId, id(c, "marketId"))));
+  app.get(`${org}/markets/:marketId/catalog`, read((db, orgId, c) => readMarketCatalog(db, orgId, id(c, "marketId"))));
+  app.put(`${org}/markets/:marketId/catalog`, write("cm.market.set_catalog", async (_orgId, body, c) => {
+    parseMarketCatalogInput(body);
     return { id: id(c, "marketId"), body };
   }));
 

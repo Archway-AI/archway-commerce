@@ -5,6 +5,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
 import { customerConsents, customers } from "../db/schema.ts";
+import { queueNotice } from "../email/notice-queue.ts";
 import { customerPayload, queueCustomerEvent } from "./events.ts";
 
 export type ConsentState = "subscribed" | "unsubscribed";
@@ -26,6 +27,8 @@ export async function recordConsentIn(tx: Tx, orgId: string, customerId: string,
   await queueCustomerEvent(tx, orgId, "customers/marketing_consent_update", {
     ...customerPayload(updated), marketing_consent: { channel: "email", state, source, consented_at: now.toISOString() },
   });
+  // A new subscription is confirmed to the subscriber. An import is another shop's record of a consent given long ago, so it mails nobody.
+  if (subscribed && source !== "import") await queueNotice(tx, orgId, "customers/marketing_confirmed", { id: String(updated.legacyId) });
   return updated;
 }
 

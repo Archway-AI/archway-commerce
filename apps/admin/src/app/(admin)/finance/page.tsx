@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Landmark } from "lucide-react";
 import { ConnectStripe, FinanceError, NoFinanceAccess, StaleNotice } from "../../../components/finance.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, Page } from "../../../components/page.tsx";
 import { Card, StatusBadge } from "../../../components/ui.tsx";
@@ -39,21 +38,21 @@ export default async function FinancePage({ searchParams }: { searchParams: Prom
 
   const actions = [{ label: "View payouts", action: "finance.payouts", href: "/finance/payouts" }];
 
-  if (read.kind === "forbidden") return <Page title="Finance" icon={Landmark}><NoFinanceAccess /></Page>;
-  if (read.kind !== "ok") return <Page title="Finance" icon={Landmark}><FinanceError what="your finances" /></Page>;
+  if (read.kind === "forbidden") return <Page title="Finance"><NoFinanceAccess /></Page>;
+  if (read.kind !== "ok") return <Page title="Finance"><FinanceError what="your finances" /></Page>;
   const s = read.data;
   const disputesLink = (
-    <Link href="/finance/disputes?status=NEEDS_RESPONSE" data-testid="open-disputes" className="block rounded-[var(--radius-lg)] border border-line bg-surface p-4 hover:border-line-strong">
+    <Link href="/finance/disputes?status=NEEDS_RESPONSE" prefetch={false} data-testid="open-disputes" className="block rounded-[var(--radius-lg)] border border-line bg-surface p-4 hover:border-line-strong">
       <p className="text-xs font-medium text-muted">Open chargebacks and inquiries</p>
       <p className="mt-1.5 text-2xl font-semibold tracking-tight text-fg tabular-nums">{s.disputes.open}</p>
       <p className="mt-1 text-xs text-dim">{s.disputes.total} in total</p>
     </Link>
   );
-  if (!s.configured) return <Page title="Finance" icon={Landmark}>{disputesLink}<ConnectStripe /></Page>;
+  if (!s.configured) return <Page title="Finance">{disputesLink}<ConnectStripe /></Page>;
 
   const presetHref = (key: string) => `/finance?range=${key}`;
   return (
-    <Page title="Finance" icon={Landmark} secondary={actions}>
+    <Page title="Finance" secondary={actions}>
       {s.stale && <StaleNotice syncedAt={s.syncedAt} timeZone={timeZone} />}
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -70,7 +69,7 @@ export default async function FinancePage({ searchParams }: { searchParams: Prom
         <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-4" data-testid="next-payout">
           <p className="text-xs font-medium text-muted">Next payout</p>
           {s.nextPayout ? (
-            <Link href={`/finance/payouts/${gidTail(s.nextPayout.id)}`} className="mt-1.5 block">
+            <Link href={`/finance/payouts/${gidTail(s.nextPayout.id)}`} prefetch={false} className="mt-1.5 block">
               <span className="block text-2xl font-semibold tracking-tight text-fg tabular-nums">{formatMoneyV2(s.nextPayout.net)}</span>
               <span className="mt-1 flex items-center gap-2 text-xs text-dim">
                 {formatDateShort(s.nextPayout.arrivalDate, timeZone)}
@@ -91,7 +90,7 @@ export default async function FinancePage({ searchParams }: { searchParams: Prom
         actions={
           <>
             {Object.entries(FINANCE_RANGES).map(([key, r]) => (
-              <Link key={key} href={presetHref(key)} aria-current={range.key === key ? "true" : undefined} className={range.key === key ? BUTTON_PRIMARY : BUTTON_SECONDARY}>{r.label}</Link>
+              <Link key={key} href={presetHref(key)} prefetch={false} aria-current={range.key === key ? "true" : undefined} className={range.key === key ? BUTTON_PRIMARY : BUTTON_SECONDARY}>{r.label}</Link>
             ))}
           </>
         }
@@ -123,7 +122,7 @@ export default async function FinancePage({ searchParams }: { searchParams: Prom
         )}
       </Card>
 
-      <Card className="mt-4" title="Recent payouts" actions={<Link href="/finance/payouts" className={BUTTON_SECONDARY}>All payouts</Link>}>
+      <Card className="mt-4" title="Recent payouts" actions={<Link href="/finance/payouts" prefetch={false} className={BUTTON_SECONDARY}>All payouts</Link>}>
         {s.recentPayouts.length === 0 ? (
           <p className="text-sm text-muted">Payouts will show here once Stripe sends the first one.</p>
         ) : (
@@ -140,7 +139,7 @@ export default async function FinancePage({ searchParams }: { searchParams: Prom
                 <tbody className="divide-y divide-line">
                   {s.recentPayouts.map((p) => (
                     <tr key={p.id} className="h-9 hover:bg-hover">
-                      <td className="whitespace-nowrap px-4 py-1 sm:px-5"><Link href={`/finance/payouts/${gidTail(p.id)}`} className="font-medium text-fg hover:underline">{formatDateShort(p.arrivalDate, timeZone)}</Link></td>
+                      <td className="whitespace-nowrap px-4 py-1 sm:px-5"><Link href={`/finance/payouts/${gidTail(p.id)}`} prefetch={false} className="font-medium text-fg hover:underline">{formatDateShort(p.arrivalDate, timeZone)}</Link></td>
                       <td className="whitespace-nowrap px-3 py-1"><StatusBadge label={payoutStatus(p.status).label} tone={payoutStatus(p.status).tone} /></td>
                       <td className="whitespace-nowrap px-4 py-1 text-right tabular-nums sm:px-5">{formatMoneyV2(p.net)}</td>
                     </tr>

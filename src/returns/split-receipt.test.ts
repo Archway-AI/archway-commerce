@@ -3,7 +3,7 @@
 // its reservation less a fee on its own reserved value; together they pay the reservations less the fees. CAD (exponent 2) and JPY (exponent 0).
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { deliver, stripeEvent } from "../checkout/test-support.ts";
+import { deliver, stripeEvent, testDatabase } from "../checkout/test-support.ts";
 import { settleBackgroundEmails } from "../email/deliver.ts";
 import { orderWorld, type OrderWorld } from "../orders/test-support.ts";
 import { computeRestockingFee } from "./policy.ts";
@@ -12,19 +12,36 @@ const permutations = (n: number): number[][] => n === 1 ? [[0]]
   : permutations(n - 1).flatMap(p => Array.from({ length: n }, (_, i) => [...p.slice(0, i), n - 1, ...p.slice(i)]));
 const FEES = [0, 25, 50, 100];
 
+let sharedDbPromise: Promise<Awaited<ReturnType<typeof testDatabase>>> | undefined;
+const getSharedDb = () => (sharedDbPromise ??= testDatabase("splitret"));
+after(async () => {
+  await settleBackgroundEmails();
+  if (sharedDbPromise) {
+    const db = await sharedDbPromise.catch(() => undefined);
+    await db?.drop();
+  }
+});
+
 for (const currency of ["CAD", "JPY"] as const) {
   describe(`split returns of one line pay what each reserved, in any order of receipt (${currency})`, () => {
-    let w: OrderWorld;
-    before(async () => {
-      w = await orderWorld(`splitret${currency.toLowerCase()}`, { stockA: 50 });
+    let workers: OrderWorld[] = [];
+    const makeWorker = async (idx: number) => {
+      const shared = await getSharedDb();
+      const w = await orderWorld(`splitret${currency.toLowerCase()}${idx}`, { shared, stockA: 50 });
       await w.t.pool.query("update base.cm__shops set tax_mode='stripe_tax', flat_shipping_minor=0 where org_id=$1", [w.shop.orgId]);
       await w.t.pool.query("update base.cm__variants set inventory_quantity = 100 where org_id = $1", [w.shop.orgId]).catch(() => {});
       w.stripe.taxRateBps = 1300;
-    });
-    after(async () => { await settleBackgroundEmails(); await w.done(); });
+      return w;
+    };
+    const ensureWorkers = async (count: number) => {
+      while (workers.length < count) workers.push(await makeWorker(workers.length));
+      return workers.slice(0, count);
+    };
+    before(async () => { workers = [await makeWorker(0)]; });
+    after(async () => { await Promise.all(workers.map(w => w.done())); workers = []; });
 
     /** A paid order of `units` B (1000 each) with an order discount of `discountMinor`: tax 13% on the discounted price. */
-    async function paidOrder(units: number, discountMinor: number) {
+    async function paidOrder(w: OrderWorld, units: number, discountMinor: number) {
       const draft = (await w.ok("POST", "/draft-orders", { email: "split@example.test", discountMinor, lines: [{ variantId: w.shop.B.id, quantity: units }],
         shippingAddress: { address1: "1 King St", city: "Toronto", provinceCode: "ON", countryCode: "CA", zip: "M5V 2T6" } }, 201)).draftOrder;
       const order = (await w.ok("POST", `/draft-orders/${draft.id}/complete`, { expectedVersion: draft.version }, 201)).order;
@@ -48,7 +65,7 @@ for (const currency of ["CAD", "JPY"] as const) {
     }
 
     /** Requests one return per entry of `sizes`, each with fee `fees[i]` percent; returns each one's id, line and reserved credit. */
-    async function request(order: { number: number }, lineId: string, sizes: number[], fees: number[]) {
+    async function request(w: OrderWorld, order: { number: number }, lineId: string, sizes: number[], fees: number[]) {
       const out = [];
       for (const [i, quantity] of sizes.entries()) {
         const r = (await w.ok("POST", `/orders/${order.number}/returns`, { returnLineItems: [{ lineItemId: lineId, quantity, restockingFee: { percentage: fees[i] } }] }, 201)).return;
@@ -60,7 +77,7 @@ for (const currency of ["CAD", "JPY"] as const) {
     }
 
     /** Receives `units` of a return and refunds what it offers: the offer, the status, and what Stripe was asked for. */
-    async function receiveAndRefund(ret: { id: string; lineId: string; version: number }, units: number) {
+    async function receiveAndRefund(w: OrderWorld, ret: { id: string; lineId: string; version: number }, units: number) {
       const received = (await w.ok("POST", `/returns/${ret.id}/receive`, { expectedVersion: ret.version, returnLineItems: [{ returnLineItemId: ret.lineId, quantity: units }] })).return;
       ret.version = received.version;
       const offer = BigInt((await w.ok("GET", `/returns/${ret.id}`, undefined)).refund.refundableMinor);
@@ -71,30 +88,36 @@ for (const currency of ["CAD", "JPY"] as const) {
 
     for (const n of [2, 3, 4]) {
       test(`${n} returns of one unit each, every order of receipt, fees ${FEES.join("/")} %`, async () => {
-        for (const [k, order] of permutations(n).entries()) {
-          const fees = Array.from({ length: n }, (_, i) => FEES[(i + k) % FEES.length]);
-          const { order: placed, lineId } = await paidOrder(n, 7);
-          const returns = await request(placed, lineId, Array(n).fill(1), fees);
-          let paid = 0n, owed = 0n;
-          for (const i of order) {
-            const ret = returns[i];
-            const want = ret.reserved - computeRestockingFee(ret.reserved, ret.fee);
-            const got = await receiveAndRefund(ret, 1);
-            assert.deepEqual({ offer: got.offer, status: want > 0n ? got.status : 201 }, { offer: want, status: 201 }, `receipt order ${order}, return ${i + 1} (${ret.fee}% fee, reserved ${ret.reserved})`);
-            paid += got.paid;
-            owed += want;
+        const perms = permutations(n);
+        const pool = await ensureWorkers(Math.min(4, perms.length));
+        await Promise.all(pool.map(async (w, workerIdx) => {
+          for (let k = workerIdx; k < perms.length; k += pool.length) {
+            const order = perms[k]!;
+            const fees = Array.from({ length: n }, (_, i) => FEES[(i + k) % FEES.length]);
+            const { order: placed, lineId } = await paidOrder(w, n, 7);
+            const returns = await request(w, placed, lineId, Array(n).fill(1), fees);
+            let paid = 0n, owed = 0n;
+            for (const i of order) {
+              const ret = returns[i];
+              const want = ret.reserved - computeRestockingFee(ret.reserved, ret.fee);
+              const got = await receiveAndRefund(w, ret, 1);
+              assert.deepEqual({ offer: got.offer, status: want > 0n ? got.status : 201 }, { offer: want, status: 201 }, `receipt order ${order}, return ${i + 1} (${ret.fee}% fee, reserved ${ret.reserved})`);
+              paid += got.paid;
+              owed += want;
+            }
+            assert.equal(paid, owed, `receipt order ${order}: the payouts are the reservations less the fees`);
           }
-          assert.equal(paid, owed, `receipt order ${order}: the payouts are the reservations less the fees`);
-        }
+        }));
       });
     }
 
     test("TR4-R1 B: 7 units less 5, returns of 3, 1 and 3 received second, third, first", async () => {
-      const { order, lineId } = await paidOrder(7, 5);
-      const returns = await request(order, lineId, [3, 1, 3], [0, 0, 0]);
+      const w = workers[0]!;
+      const { order, lineId } = await paidOrder(w, 7, 5);
+      const returns = await request(w, order, lineId, [3, 1, 3], [0, 0, 0]);
       let paid = 0n;
       for (const i of [1, 2, 0]) {
-        const got = await receiveAndRefund(returns[i], returns[i].quantity);
+        const got = await receiveAndRefund(w, returns[i], returns[i].quantity);
         assert.deepEqual([got.offer, got.status, got.paid], [returns[i].reserved, 201, returns[i].reserved], `return ${i + 1}`);
         paid += got.paid;
       }
@@ -103,11 +126,12 @@ for (const currency of ["CAD", "JPY"] as const) {
     });
 
     test("TR4-R1 B: 4 units less 7, one return of 3 received one unit at a time with a refund after each", async () => {
-      const { order, lineId } = await paidOrder(4, 7);
-      const [ret] = await request(order, lineId, [3], [0]);
+      const w = workers[0]!;
+      const { order, lineId } = await paidOrder(w, 4, 7);
+      const [ret] = await request(w, order, lineId, [3], [0]);
       let paid = 0n;
       for (let unit = 1; unit <= 3; unit++) {
-        const got = await receiveAndRefund(ret, 1);
+        const got = await receiveAndRefund(w, ret, 1);
         assert.equal(got.status, 201, `unit ${unit}: offered ${got.offer}`);
         assert.equal(got.paid, got.offer);
         paid += got.paid;

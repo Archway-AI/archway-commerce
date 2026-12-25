@@ -1,0 +1,42 @@
+// SQL fragments for the custom reports and the profit report: the arithmetic on minor-unit columns they need, kept here with the rest of the money
+// arithmetic (scripts/check-money-arithmetic.ts). Each fragment names the aliases it reads: `o` the order, `l` an order line, `sized` its sale
+// quantity (reports.ts saleSize), `v` its variant, `g` the order's gift card amounts, `rf` its refunds, `rt` the refunds of the line, `fx` the order's rate.
+import { sql } from "drizzle-orm";
+import type { SQL } from "drizzle-orm";
+
+/** Shop money per unit of the order's own currency: 1 for an order in the shop currency, else the order's frozen shop total over its own total. */
+export const orderRate: SQL = sql`case when o.shop_total_minor is null or o.total_minor = 0 then 1::numeric else o.shop_total_minor::numeric / o.total_minor end`;
+
+/** A variant's cost for the units sold on a line. */
+export const unitsCost: SQL = sql`v.cost_minor * sized.qty`;
+
+/** An order's gross sales without its gift card lines, in the shop currency. `editedLines` is reports.ts' edits term. */
+export const orderGross = (editedLines: SQL): SQL => sql`(coalesce(o.shop_subtotal_minor + ${editedLines}, sums.gross) - g.gift_gross)::bigint`;
+/** An order's discounts without those on its gift card lines. */
+export const orderDiscounts: SQL = sql`(coalesce(o.shop_discount_minor, case when o.manual_payment then sums.discount else o.discount_minor end) - g.gift_discount)::bigint`;
+/** Shipping and tax still held after the refunds took theirs back. */
+export const orderShippingNet: SQL = sql`(coalesce(o.shop_shipping_minor, o.shipping_minor) - coalesce(rf.shp, 0))::bigint`;
+export const orderTaxNet: SQL = sql`(coalesce(o.shop_tax_minor, o.tax_minor) - coalesce(rf.tx, 0))::bigint`;
+/** What a set of succeeded refunds (`f`, from refundsInShop) gave back as returns: the amount less its shipping, tax and gift card parts. */
+export const refundReturns: SQL = sql`sum(f.amount_minor - f.shipping_minor - f.tax_minor - f.gift_returned)`;
+
+/** A line's price for the quantity sold, in the order's own currency, and in the shop currency (rounded per line). */
+export const lineGross: SQL = sql`l.unit_price_minor * sized.qty`;
+export const lineGrossShop: SQL = sql`round(l.unit_price_minor * sized.qty * fx.rate)::bigint`;
+/** Prorated line discount for `sized.qty` units sold (`orders/edit.ts` netOf rounding rule). */
+export const lineSaleDiscount: SQL = sql`case when sized.qty = l.quantity then l.discount_minor else div(l.discount_minor::numeric * sized.qty, l.quantity) end`;
+/** One order edit's price difference converted to the shop's currency. */
+export const editPriceDifferenceShop: SQL = sql`case when o.shop_total_minor is null then e.price_difference_minor else round(e.price_difference_minor::numeric * o.shop_total_minor / nullif(o.total_minor, 0)) end`;
+/** An order's shop subtotal plus pre-aggregated edit adjustments (`es.edit_diff`), falling back to line gross (`ls.gross`). */
+export const orderGrossWithEdits: SQL = sql`coalesce(o.shop_subtotal_minor + coalesce(es.edit_diff, 0), coalesce(ls.gross, 0))`;
+/** An order's ledger charged amount including settled manual edits and pre-aggregated edit adjustments (`es.edit_diff`). */
+export const orderChargedWithEdits: SQL = sql`coalesce(o.shop_total_minor, o.total_minor) + o.manual_paid_edit_minor + coalesce(es.edit_diff, 0)`;
+/** What a line earned beyond its cost: price for the quantity, less its discount and what was refunded on it, in the shop currency, less the cost of the units sold. */
+export const lineProfit = (discount: SQL): SQL => sql`((l.unit_price_minor * sized.qty - ${discount}) - rt.amount) * fx.rate - v.cost_minor * sized.qty`;
+
+/** Allocates a gift-card part in shop currency when `o.shop_total_minor` is set, else keeps the own-currency amount. */
+export const allocatedOrderGift = (amount: SQL, shopColumn: SQL, ownColumn: SQL, allocFn: (part: SQL, running: SQL, shop: SQL, original: SQL) => SQL): SQL =>
+  sql`(case when o.shop_total_minor is null or ${ownColumn} = 0 then ${amount} else ${allocFn(amount, amount, shopColumn, ownColumn)} end)::bigint`;
+
+/** Stock on hand (sellable plus every unavailable state) at the variant's price. */
+export const stockValue: SQL = sql`((i.on_hand + i.damaged + i.quality_control + i.safety_stock + i.other_unavailable)::bigint * v.price_minor)::bigint`;

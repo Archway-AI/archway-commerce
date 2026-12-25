@@ -8,8 +8,9 @@ import { mayReadPersonalData } from "../governance/pii.ts";
 import type { ActionName } from "../governance/actions.ts";
 import { pageInput, required, WriteError } from "../admin/input.ts";
 import {
-  brandInput, fileInput, listMetafields, metafieldDefinitionInput, metafieldInputs, metaobjectDefinitionInput, metaobjectInput, readMetaobjectDefinitions, readMetaobjects,
+  brandInput, fileInput, governedMetafieldParams, listMetafields, metafieldDefinitionInput, metaobjectDefinitionInput, metaobjectInput, readMetaobjectDefinitions, readMetaobjects, restDeleteMetafieldInputs,
 } from "./data.ts";
+import { carryMetafieldValue, withMetafieldValueScope } from "./order-metafield-values.ts";
 import { registerArticleReads } from "./article-reads.ts";
 import { articleInput, articlePatch, blogInput, blogPatch, deleteTarget, redirectOptions, updateFields } from "./editorial.ts";
 import { policyInput, registerLookupRoutes } from "./blog.ts";
@@ -111,10 +112,24 @@ export function registerContentRoutes(app: Hono, kit: AdminKit): void {
   app.patch(`${org}/metafield-definitions/:definitionId`, update("cm.metafield_definition.update", "definitionId", metafieldDefinitionInput));
   app.delete(`${org}/metafield-definitions/:definitionId`, write("cm.metafield_definition.delete", async (_o, body, c) => ({ id: id(c, "definitionId"), expectedVersion: version(c, body), deleteValues: body.deleteValues === true || c.req.query("deleteValues") === "true" })));
 
-  // Metafield values
+  // Metafield values (CUSTOMER values are stubbed in governance history and require personal data permission)
   app.get(`${org}/metafields`, read(async (db, orgId, c) => plain({ metafields: await listMetafields(db, orgId, mayReadPersonalData(credentialOf(c)), { ownerType: c.req.query("ownerType"), ownerId: c.req.query("ownerId"), namespace: c.req.query("namespace") }) })));
-  app.put(`${org}/metafields`, create("cm.metafield.set", metafieldInputs));
-  app.delete(`${org}/metafields`, create("cm.metafield.delete", metafieldInputs));
+  const putMetafields = write("cm.metafield.set", async (orgId, body, c) => {
+    const { body: paramsBody, orderValues } = governedMetafieldParams(orgId, body, { allowOrder: false });
+    if (paramsBody.metafields.some((m) => m.ownerType === "CUSTOMER") && !mayReadPersonalData(credentialOf(c))) {
+      throw new WriteError(403, "customer_pii scope is required to write customer metafields");
+    }
+    for (const v of orderValues) carryMetafieldValue(orgId, v);
+    return { body: paramsBody };
+  });
+  app.put(`${org}/metafields`, (c, next) => withMetafieldValueScope(c.req.param("orgId") ?? "", next), putMetafields);
+  app.delete(`${org}/metafields`, write("cm.metafield.delete", async (_o, body, c) => {
+    const parsed = restDeleteMetafieldInputs(body);
+    if (parsed.some((m) => m.ownerType === "CUSTOMER") && !mayReadPersonalData(credentialOf(c))) {
+      throw new WriteError(403, "customer_pii scope is required to delete customer metafields");
+    }
+    return { body };
+  }));
 
   // Metaobject definitions and entries
   app.get(`${org}/metaobject-definitions`, read(async (db, orgId) => plain({ definitions: await readMetaobjectDefinitionViews(db, orgId) })));

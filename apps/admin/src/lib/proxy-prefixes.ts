@@ -35,6 +35,8 @@ export const ALLOWED_PREFIXES: ReadonlySet<string> = new Set([
   "inventory",
   "locations",
   "markets",
+  // Settings > Sales channels (a person's screen; see CHANNEL_ROUTES).
+  "channels",
   "gift-cards",
   "returns",
   "return-policy",
@@ -82,10 +84,19 @@ export const ALLOWED_PREFIXES: ReadonlySet<string> = new Set([
   "packing-slip-template",
   // Discounts > Checkout links (/buy/<slug>): a person's screen. An agent key asks through the engine's API, where its change waits for approval.
   "checkout-links",
+  // Settings > Languages > Translate: cm.translation.{upsert,delete} are governed actions, so an agent's write waits for approval.
+  "translations",
+  // Settings > Search and discovery: synonym groups and boost rules. The engine decides what an agent key may change (level 2).
+  "search",
+  // Settings > Bulk operations: the run list is read by the server page; Cancel (cm.bulk_operation.cancel) is governed, so the engine decides what an agent key may do.
+  "bulk-operations",
+  // Settings > Archway Commerce > Agentic commerce (register and revoke an agent platform) and > Data (store backups): owner or staff screens, the engine decides.
+  "ucp",
+  "backups",
 ]);
 
 /** Store settings: a person's screens. An agent's key is refused here, as Settings refuses it (SET2's proxy did the same). */
-const PEOPLE_ONLY: ReadonlySet<string> = new Set(["settings", "settings-pages", "checkout-settings", "checkout-theme", "checkout-blocks", "payments", "domains", "customer-events", "custom-pixels", "checkout-links"]);
+const PEOPLE_ONLY: ReadonlySet<string> = new Set(["ucp", "backups", "settings", "settings-pages", "checkout-settings", "checkout-theme", "checkout-blocks", "payments", "domains", "customer-events", "custom-pixels", "checkout-links"]);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -102,6 +113,15 @@ const STORE_SETTINGS_ROUTES: ReadonlySet<string> = new Set([
   "PATCH markets/:id",
   "DELETE markets/:id",
 ]);
+
+/** The sales channel routes the admin's screens send: a channel is named by its handle or its id. */
+const CHANNEL_ROUTES: ReadonlySet<string> = new Set(["GET channels", "GET channels/:ref", "POST channels", "PATCH channels/:ref", "GET channels/:ref/publications", "PUT channels/:ref/publications"]);
+const CHANNEL_REF = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+
+/** The agent platform writes the Agentic commerce screen sends. The list is read by the server page only. */
+const UCP_ROUTES: ReadonlySet<string> = new Set(["POST ucp/platforms", "POST ucp/platforms/:id/revoke"]);
+/** The store backup writes the Data screen sends. Snapshots and signed download URLs are read by the server page only, never through this proxy. */
+const BACKUP_ROUTES: ReadonlySet<string> = new Set(["POST backups", "PUT backups/schedule"]);
 
 export const isFinanceCsv = (path: readonly string[], method: string): boolean => method === "GET" && path[0] === "finance" && (
   (path.length === 3 && path[1] === "payouts" && path[2] === "export.csv") ||
@@ -126,6 +146,16 @@ export function proxyPathProblem(path: readonly string[] | undefined, method = "
     const shape = path.map((seg, i) => (i !== 1 ? seg : UUID.test(seg) ? ":id" : "?")).join("/");
     return STORE_SETTINGS_ROUTES.has(`${method} ${shape}`) ? null : { status: 403, error: "This route is not available from the admin app." };
   }
+  if (first === "channels") {
+    if (role !== "owner" && role !== "staff") return { status: 403, error: "Sales channels require a person." };
+    const shape = path.map((seg, i) => (i !== 1 ? seg : UUID.test(seg) || CHANNEL_REF.test(seg) ? ":ref" : "?")).join("/");
+    return CHANNEL_ROUTES.has(`${method} ${shape}`) ? null : { status: 403, error: "This route is not available from the admin app." };
+  }
+  if (first === "ucp") {
+    const shape = path.map((seg, i) => (i !== 2 ? seg : UUID.test(seg) ? ":id" : "?")).join("/");
+    if (!UCP_ROUTES.has(`${method} ${shape}`)) return { status: 403, error: "This route is not available from the admin app." };
+  }
+  if (first === "backups" && !BACKUP_ROUTES.has(`${method} ${path.join("/")}`)) return { status: 403, error: "This route is not available from the admin app." };
   if (role === "agent" && PEOPLE_ONLY.has(first)) return { status: 403, error: "Agent credentials cannot change store settings." };
   if (first === "settings-pages") {
     const read = method === "GET" && path.length <= 2;

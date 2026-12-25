@@ -13,6 +13,7 @@ import type { PaymentGatewayPort, Route } from "../payments/port.ts";
 import { currentShopSettings, type ExpressWallet, type ShopSettings } from "../shop/settings.ts";
 import type { AdyenShopConfig } from "../shop/payments.ts";
 import { providerAdapterUrl } from "./asset-names.ts";
+import { customizedMethods } from "./payment-methods.ts";
 import type { CheckoutClient } from "./checkout-page.ts";
 import type { CheckoutDeps } from "./config.ts";
 import { releaseCheckout } from "./release.ts";
@@ -57,10 +58,11 @@ export const adyenWallets: readonly ExpressWallet[] = ["apple_pay", "google_pay"
 export const adyenExpressEnabled = (captureMethod: Created["captureMethod"]) => captureMethod === "automatic";
 
 /** The page's Adyen client: public metadata only (the client key is Adyen's browser key). Never the API key, the HMAC key or session data. */
-export function adyenClient(token: string, route: Route, handle: string | null, config: Pick<AdyenShopConfig, "clientKey">, captureMethod: Created["captureMethod"], settings: ShopSettings["checkout"]): CheckoutClient {
+export function adyenClient(token: string, route: Route, handle: string | null, config: Pick<AdyenShopConfig, "clientKey">, captureMethod: Created["captureMethod"], settings: ShopSettings["checkout"], paymentMethods?: Created["paymentMethods"]): CheckoutClient {
   const allowed = settings.expressWallets;
+  // The wallets the shop allows, as its payment customization functions left them (hidden ones dropped, in their order). The card form stays whatever they hide.
   const expressWallets = adyenExpressEnabled(captureMethod) && settings.expressButtonsEnabled !== false
-    ? adyenWallets.filter(wallet => !allowed?.length || allowed.includes(wallet)) : [];
+    ? customizedMethods(adyenWallets.filter(wallet => !allowed?.length || allowed.includes(wallet)), paymentMethods, false) : [];
   return {
     provider: "adyen", live: route.live, locale: "en", handle, clientKey: config.clientKey,
     ...(expressWallets.length > 0 && { expressWallets, cspNonce: randomBytes(24).toString("base64") }),
@@ -90,7 +92,7 @@ export async function startAdyen(db: Db, deps: CheckoutDeps, config: AdyenShopCo
       eq(checkouts.paymentProvider, "adyen"), isNull(checkouts.stripeSessionId), isNull(checkouts.closeRequestedAt),
       or(isNull(checkouts.providerSessionId), eq(checkouts.providerSessionId, session.value.id)))).returning({ handle: checkouts.checkoutHandle });
     if (!saved) throw unavailable();
-    return { kind: "payment" as const, client: adyenClient(token, route, saved.handle, config, row.captureMethod, settings.checkout), sessionData: session.value.clientRef, clientSecret: "", sessionId: session.value.id, checkout };
+    return { kind: "payment" as const, client: adyenClient(token, route, saved.handle, config, row.captureMethod, settings.checkout, checkout.paymentMethods), sessionData: session.value.clientRef, clientSecret: "", sessionId: session.value.id, checkout };
   } catch (error) {
     await release();
     throw error instanceof CheckoutRefused ? error : unavailable();

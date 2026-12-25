@@ -1,5 +1,17 @@
 // The engine's inventory shapes as the admin reads them (see docs/inventory-states.md in the engine). Ids are used for links and requests only; screens never print them.
 
+/** One variant on the back-in-stock waitlist (GET /inventory/waitlist): demand counts only, never a shopper's address. */
+export type WaitlistRow = {
+  variantId: string;
+  productId: string;
+  productTitle: string;
+  variantTitle: string;
+  sku: string | null;
+  waitingCount: number;
+  notifiedCount: number;
+  available: number;
+};
+
 export type Unavailable = { damaged: number; qualityControl: number; safetyStock: number; other: number; total: number };
 
 export type Counts = {

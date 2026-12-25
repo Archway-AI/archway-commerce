@@ -1,8 +1,15 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { loginHeaders, namedStoreRedirect } from "./lib/console-login.ts";
 import { buildEnforcedCsp } from "./lib/csp.ts";
+import { SESSION_COOKIE_NAME, unsealSession } from "./lib/session.ts";
 import { unknownSettingsSection } from "./lib/settings-sections.ts";
 
 export function proxy(request: NextRequest) {
+  if (request.method === "GET" && !request.nextUrl.pathname.startsWith("/api/") && request.nextUrl.searchParams.has("store_id")) {
+    const target = namedStoreRedirect(new URL(request.url), unsealSession(request.cookies.get(SESSION_COOKIE_NAME)?.value));
+    if (target) return NextResponse.redirect(target, { status: 303, headers: loginHeaders });
+  }
+
   const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64");
   const policy = buildEnforcedCsp({ nonce, dev: process.env.NODE_ENV === "development" });
   const headers = new Headers(request.headers);

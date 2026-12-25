@@ -255,7 +255,7 @@ export function SegmentsWorkspace({ segments, initialSelectedId, shopCurrency }:
             <h2 id="saved-segments-heading" className="text-sm font-semibold text-fg">
               Saved segments ({segments.length})
             </h2>
-            <p className="text-xs text-muted">Shared across your organization. Open a segment to see its current members.</p>
+            <p className="text-xs text-muted">Shared across this store. Open a segment to see its current members.</p>
           </div>
         </div>
 
@@ -308,7 +308,7 @@ export function SegmentsWorkspace({ segments, initialSelectedId, shopCurrency }:
                               aria-label={`Delete ${seg.name}`}
                               disabled={saving}
                               onClick={() => {
-                                if (window.confirm(`Delete "${seg.name}" for everyone in your organization?`)) {
+                                if (window.confirm(`Delete "${seg.name}" for everyone in this store?`)) {
                                   void persist({ kind: "delete", before: seg });
                                 }
                               }}

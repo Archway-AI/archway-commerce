@@ -67,7 +67,7 @@ export function StatCard({
   );
   if (href) {
     return (
-      <Link href={href} className="block focus-visible:rounded-[var(--radius-lg)]">
+      <Link href={href} prefetch={false} className="block focus-visible:rounded-[var(--radius-lg)]">
         {inner}
       </Link>
     );
@@ -149,6 +149,7 @@ export function PaginationBar({
         {prevHref && (
           <Link
             href={prevHref}
+            prefetch={false}
             className="rounded-[var(--radius-sm)] border border-line-strong px-2.5 py-1 font-medium text-fg hover:bg-hover"
           >
             Previous
@@ -157,6 +158,7 @@ export function PaginationBar({
         {nextHref && (
           <Link
             href={nextHref}
+            prefetch={false}
             className="rounded-[var(--radius-sm)] border border-line-strong px-2.5 py-1 font-medium text-fg hover:bg-hover"
           >
             Next
@@ -172,6 +174,7 @@ export function financialTone(status: string): BadgeTone {
     case "paid":
       return "success";
     case "partially_refunded":
+    case "partially_paid":
     case "authorized":
     case "pending":
       return "warning";

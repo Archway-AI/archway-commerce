@@ -38,19 +38,23 @@ function need<K extends keyof MediaSettings>(m: MediaSettings, ...fields: K[]): 
   return { values: Object.fromEntries(fields.map((f) => [f, m[f]!.trim()])) as Record<K, string> };
 }
 
+const ON = /^(?:1|true|yes|on)$/i;
+
 const STORAGES: Record<MediaStoragePort["kind"] & string, ((m: MediaSettings, env: NodeJS.ProcessEnv, fromShop: boolean) => Built<MediaStoragePort>) | undefined> = {
   local: (_m, env) => ({ port: localDiskStorage({ dir: env.ARCHWAY_MEDIA_DIR?.trim() || ".data/media" }) }),
   vercel_blob: (m) => {
     const got = need(m, "blobToken");
     return "missing" in got ? got : { port: vercelBlobStorage({ token: got.values.blobToken }) };
   },
-  s3: (m, _env, fromShop) => {
+  s3: (m, env, fromShop) => {
     const got = need(m, "s3Region", "s3Bucket", "s3AccessKeyId", "s3SecretAccessKey");
     if ("missing" in got) return got;
     const { s3Region: region, s3Bucket: bucket, s3AccessKeyId: accessKeyId, s3SecretAccessKey: secretAccessKey } = got.values;
     return { port: s3Storage({
       region, bucket, accessKeyId, secretAccessKey, endpoint: m.s3Endpoint?.trim() || undefined,
-      forcePathStyle: m.s3ForcePathStyle === "true", publicBaseUrl: m.s3PublicUrl?.trim() || undefined,
+      privateBucket: fromShop ? undefined : env.ARCHWAY_MEDIA_S3_PRIVATE_BUCKET?.trim() || undefined,
+      forcePathStyle: ON.test(m.s3ForcePathStyle?.trim() ?? ""), publicBaseUrl: m.s3PublicUrl?.trim() || undefined,
+      proxyPublicReads: !fromShop && ON.test(env.ARCHWAY_MEDIA_S3_PROXY?.trim() ?? ""),
       allowPrivateEndpoint: !fromShop,
     }) };
   },
@@ -94,7 +98,17 @@ export function mediaStorageFor(shop: MediaSettings, env: NodeJS.ProcessEnv): Me
 /** The origins a page may load the shop's own images from, besides this server's `/media/` paths. */
 export const mediaOriginsOf = (storage: MediaStoragePort): readonly string[] => storage.origins ?? [];
 
+/** The resolved storage kind and why uploads would fail, or null when uploads can run. Matches `mediaStorageFor` without throwing or logging. */
+export function mediaStorageStatus(shop: MediaSettings, env: NodeJS.ProcessEnv): { kind: string; problem: string | null } {
+  const { kind, problem } = resolveMediaStorage(shop, env, { log: false });
+  return { kind, problem };
+}
+
 function storageOf(shop: MediaSettings, env: NodeJS.ProcessEnv): MediaStoragePort {
+  return resolveMediaStorage(shop, env, { log: true }).port;
+}
+
+function resolveMediaStorage(shop: MediaSettings, env: NodeJS.ProcessEnv, opts: { log: boolean }): { kind: string; port: MediaStoragePort; problem: string | null } {
   // This runs while a shop's routes are built, so it must never throw: a value that threw here would take down every admin route of the shop,
   // including the PATCH that fixes it. Every read of a setting is inside the guard (a value that is not text throws at `.trim()`). Any failure becomes a
   // storage that refuses uploads and names the settings to check, never the value.
@@ -104,13 +118,20 @@ function storageOf(shop: MediaSettings, env: NodeJS.ProcessEnv): MediaStoragePor
     const m = fromShop ? shop : deploymentMediaSettings(env);
     kind = m.storage?.trim() || (m.blobToken?.trim() ? "vercel_blob" : "local");
     const build = Object.hasOwn(STORAGES, kind) ? STORAGES[kind as keyof typeof STORAGES] : undefined;
-    if (!build) return refusingUploads(undefined, `Media storage "${kind}" is not one of local, vercel_blob, s3, cloudinary. Fix media.storage (docs/media.md).`);
+    if (!build) {
+      const problem = `Media storage "${kind}" is not one of local, vercel_blob, s3, cloudinary. Fix media.storage (docs/media.md).`;
+      return { kind, port: refusingUploads(undefined, problem), problem };
+    }
     const built = build(m, env, fromShop);
-    if ("missing" in built) return refusingUploads(undefined, `Media storage ${kind} is chosen but ${built.missing.join(", ")} ${built.missing.length > 1 ? "are" : "is"} not set (docs/media.md).`);
-    const problem = checkMediaStorage(env, built.port.kind);
-    return problem ? refusingUploads(built.port, problem) : built.port;
+    if ("missing" in built) {
+      const problem = `Media storage ${kind} is chosen but ${built.missing.join(", ")} ${built.missing.length > 1 ? "are" : "is"} not set (docs/media.md).`;
+      return { kind, port: refusingUploads(undefined, problem), problem };
+    }
+    const problem = checkMediaStorage(env, built.port.kind, opts);
+    return problem ? { kind, port: refusingUploads(built.port, problem), problem } : { kind, port: built.port, problem: null };
   } catch {
-    return refusingUploads(undefined, `Media storage ${kind} is chosen but its settings cannot be used. Check ${SETTINGS_OF[kind as keyof typeof SETTINGS_OF] ?? "media.storage"} (docs/media.md).`);
+    const problem = `Media storage ${kind} is chosen but its settings cannot be used. Check ${SETTINGS_OF[kind as keyof typeof SETTINGS_OF] ?? "media.storage"} (docs/media.md).`;
+    return { kind, port: refusingUploads(undefined, problem), problem };
   }
 }
 
@@ -122,8 +143,6 @@ const TRANSFORMS: Record<ImageTransformPort["kind"], (m: MediaSettings, d: Image
     ? imgproxyTransform({ baseUrl: m.imgproxyUrl.trim(), key: m.imgproxyKey?.trim() || undefined, salt: m.imgproxySalt?.trim() || undefined, ...d })
     : undefined),
 };
-
-const ON = /^(?:1|true|yes|on)$/i;
 
 /**
  * The deployment's delivery options, off unless set. ARCHWAY_IMAGE_AUTO_FORMAT=1 lets the CDN pick AVIF/WebP when no content type is

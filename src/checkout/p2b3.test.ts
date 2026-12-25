@@ -7,12 +7,12 @@ import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { adminRoutes } from "../admin/routes.ts";
 import { withOrg } from "../db/org-scope.ts";
-import { checkouts, shopDomains } from "../db/schema.ts";
-import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
+import { checkouts, paymentAccounts, paymentRoutingFallbacks, paymentRoutingRules, shopDomains, shops } from "../db/schema.ts";
+import { registerMerchantAccount, registerPaymentAccount, retirePaymentAccount } from "../payments/accounts.ts";
 import { platformShopRoutes } from "../shop/platform.ts";
 import { readPayments } from "../shop/payments-admin.ts";
 import { readSettingsPage } from "../shop/settings-pages.ts";
-import { expandSettings, ignoredReason, SECRET_FIELDS, SETTING_FIELDS, settingsFromEnv } from "../shop/settings.ts";
+import { expandSettings, ignoredReason, invalidateShopSettings, SECRET_FIELDS, SETTING_FIELDS, settingsFromEnv } from "../shop/settings.ts";
 import { settingsPatch } from "../shop/admin.ts";
 import { assetUrl } from "./asset-names.ts";
 import { checkoutCsp } from "./checkout-page.ts";
@@ -284,7 +284,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
   test("unset or Stripe primary: the same Stripe wallet and local method readiness", async () => {
     const s = await makeShop();
     const stripeResponse = (connected: boolean) => ({
-      provider: { name: "Stripe", connected, mode: connected ? "test" : null, livePaymentsAllowed: false, usable: connected },
+      provider: { name: "Stripe", connected, mode: connected ? "test" : null, livePaymentsAllowed: false, usable: connected, problems: [] },
       methods: [
         { id: "stripe", name: "Cards and wallets through Stripe", enabled: connected, detail: "Stripe shows the methods your Stripe account turns on." },
         { id: "apple_pay", name: "Apple Pay", enabled: false, detail: "Needs Apple Pay's domain file in the payment provider settings." },
@@ -303,6 +303,11 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
     });
     assert.deepEqual(await readPayments(t.db, s.orgId, {}), stripeResponse(false));
     await s.secret("stripe.secretKey", "sk_test_p2b3" + randomBytes(4).toString("hex"));
+    const withoutPk = await readPayments(t.db, s.orgId, {});
+    assert.equal(withoutPk.provider.connected, true);
+    assert.equal(withoutPk.provider.usable, false);
+    assert.deepEqual(withoutPk.provider.problems, ["Save your Stripe publishable key for embedded checkout."]);
+    await s.patch({ stripe: { publishableKey: "pk_test_" + randomBytes(12).toString("hex") } });
     assert.deepEqual(await readPayments(t.db, s.orgId, {}), stripeResponse(true));
     await s.patch({ payments: { primary: "stripe" } });
     assert.deepEqual(await readPayments(t.db, s.orgId, {}), stripeResponse(true));
@@ -321,10 +326,18 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
     const partial = await readPayments(t.db, s.orgId, {});
     assert.deepEqual([partial.provider.name, partial.provider.connected, partial.provider.usable], ["Braintree", false, false], "no private key yet");
     await s.secret("braintree.privateKey", BT_PRIVATE);
+    const withoutRoute = await readPayments(t.db, s.orgId, {});
+    assert.equal(withoutRoute.provider.usable, false);
+    assert.deepEqual(withoutRoute.provider.problems, ["No active Braintree payment account is registered for checkout."]);
+    const btSandboxAcct = await registerPaymentAccount(t.db, s.orgId, { paymentProvider: "braintree", merchantRef: BT.merchantId, live: false, accepting: true });
+    await registerMerchantAccount(t.db, s.orgId, { providerAccountId: btSandboxAcct.id, externalRef: BT.merchantAccountId, isDefault: true });
     const sandbox = await readPayments(t.db, s.orgId, {});
     assert.deepEqual(sandbox.provider, { id: "braintree", name: "Braintree", connected: true, mode: "test", livePaymentsAllowed: false, usable: true, problems: [] });
     assert.deepEqual(sandbox.methods.map((m) => [m.id, m.enabled]), [["braintree", true], ["paypal", true], ["venmo", true], ["gift_cards", true], ["manual", true]]);
     await s.patch({ braintree: { environment: "production" } });
+    const btLiveAcct = await registerPaymentAccount(t.db, s.orgId, { paymentProvider: "braintree", merchantRef: BT.merchantId, live: true });
+    await t.db.update(paymentAccounts).set({ accepting: true }).where(eq(paymentAccounts.id, btLiveAcct.id));
+    await registerMerchantAccount(t.db, s.orgId, { providerAccountId: btLiveAcct.id, externalRef: BT.merchantAccountId, isDefault: true });
     const off = await readPayments(t.db, s.orgId, { ARCHWAY_ALLOW_LIVE_STRIPE: "1" });
     assert.deepEqual([off.provider.mode, off.provider.usable, off.provider.problems], ["live", false, ["Live payments are off for this deployment."]]);
     const on = await readPayments(t.db, s.orgId, { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" });
@@ -343,12 +356,79 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
     assert.equal(mixed.provider.usable, false);
     assert.deepEqual(mixed.provider.problems, ["The client key is for the other environment.", "A live account needs its live endpoint prefix."]);
     await s.patch({ adyen: { clientKey: AD.clientKey, livePrefix: AD.livePrefix } });
+    const adyenAcct = await registerPaymentAccount(t.db, s.orgId, { paymentProvider: "adyen", merchantRef: AD.merchantAccount, live: true });
+    await t.db.update(paymentAccounts).set({ accepting: true }).where(eq(paymentAccounts.id, adyenAcct.id));
+    await registerMerchantAccount(t.db, s.orgId, { providerAccountId: adyenAcct.id, externalRef: AD.merchantAccount, isDefault: true });
+    await t.db.update(shops).set({ defaultPaymentProvider: "adyen", defaultPaymentAccountId: adyenAcct.id }).where(eq(shops.orgId, s.orgId));
+    invalidateShopSettings(t.db, s.orgId);
     const live = await readPayments(t.db, s.orgId, { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" });
     assert.deepEqual(live.provider, { id: "adyen", name: "Adyen", connected: true, mode: "live", livePaymentsAllowed: true, usable: true, problems: [] });
     assert.deepEqual(live.methods.map((m) => m.id), ["adyen", "gift_cards", "manual"]);
     noLeak(JSON.stringify(live));
     noLeak(await s.raw("/payments"));
     assert.equal(await s.patchStatus({ adyen: { livePrefix: "evil.example" } }), 400, "the SSRF-shaped prefix never reaches the row");
+  });
+
+  test("routing rules: a store without a default account is usable only while an active checkout rule targets a usable account in the same mode", async () => {
+    const s = await makeShop();
+    await s.secret("stripe.secretKey", "sk_test_rule" + randomBytes(4).toString("hex"));
+    await s.patch({
+      stripe: { publishableKey: "pk_test_ruleabcdefgh" },
+      adyen: { merchantAccount: AD.merchantAccount, clientKey: "test_CLIENTKEYZQ6abc", environment: "test" },
+      braintree: { ...BT, environment: "sandbox" },
+    });
+    await s.secret("adyen.apiKey", AD_API);
+    await s.secret("adyen.hmacKey", AD_HMAC);
+    await s.secret("braintree.privateKey", BT_PRIVATE);
+
+    const adyenTestAcct = await registerPaymentAccount(t.db, s.orgId, { paymentProvider: "adyen", merchantRef: "adyen-test-rule", live: false, accepting: true });
+    const adyenTestMid = await registerMerchantAccount(t.db, s.orgId, { providerAccountId: adyenTestAcct.id, externalRef: "adyen-test-rule", isDefault: true });
+    const adyenLiveAcct = await registerPaymentAccount(t.db, s.orgId, { paymentProvider: "adyen", merchantRef: "adyen-live-rule", live: true });
+    await t.db.update(paymentAccounts).set({ accepting: true }).where(eq(paymentAccounts.id, adyenLiveAcct.id));
+    const adyenLiveMid = await registerMerchantAccount(t.db, s.orgId, { providerAccountId: adyenLiveAcct.id, externalRef: "adyen-live-rule", isDefault: true });
+    const btFallbackAcct = await registerPaymentAccount(t.db, s.orgId, { paymentProvider: "braintree", merchantRef: "bt-fallback-rule", live: false, accepting: true });
+    const btFallbackMid = await registerMerchantAccount(t.db, s.orgId, { providerAccountId: btFallbackAcct.id, externalRef: "bt-fallback-rule", isDefault: true });
+
+    // No rule and no default Stripe account -> unusable.
+    assert.equal((await readPayments(t.db, s.orgId, {})).provider.usable, false);
+
+    // Non-checkout rules (mit_renewal channel / billingCountry) are ignored -> still unusable.
+    await t.db.insert(paymentRoutingRules).values({
+      id: randomUUID(), orgId: s.orgId, priority: 1, name: "Renewals only", channel: "mit_renewal",
+      paymentProvider: "adyen", providerAccountId: adyenTestAcct.id, merchantAccountId: adyenTestMid.id, createdBy: "test",
+    });
+    await t.db.insert(paymentRoutingRules).values({
+      id: randomUUID(), orgId: s.orgId, priority: 2, name: "Billing country", billingCountry: "US",
+      paymentProvider: "adyen", providerAccountId: adyenTestAcct.id, merchantAccountId: adyenTestMid.id, createdBy: "test",
+    });
+    assert.equal((await readPayments(t.db, s.orgId, {})).provider.usable, false);
+
+    // Active rule in the other mode (live Adyen target on test Stripe store) -> still unusable.
+    const wrongModeRuleId = randomUUID();
+    await t.db.insert(paymentRoutingRules).values({
+      id: wrongModeRuleId, orgId: s.orgId, priority: 3, name: "Wrong mode", channel: "checkout",
+      paymentProvider: "adyen", providerAccountId: adyenLiveAcct.id, merchantAccountId: adyenLiveMid.id, createdBy: "test",
+    });
+    assert.equal((await readPayments(t.db, s.orgId, {})).provider.usable, false);
+
+    // Active checkout rule with a usable same-mode target (even with a cart productTag) -> usable, problems empty.
+    const usableRuleId = randomUUID();
+    await t.db.insert(paymentRoutingRules).values({
+      id: usableRuleId, orgId: s.orgId, priority: 4, name: "Adyen test", channel: "checkout", productTag: "vip",
+      paymentProvider: "adyen", providerAccountId: adyenTestAcct.id, merchantAccountId: adyenTestMid.id, createdBy: "test",
+    });
+    await t.db.insert(paymentRoutingFallbacks).values({
+      orgId: s.orgId, ruleId: usableRuleId, position: 1,
+      paymentProvider: "braintree", providerAccountId: btFallbackAcct.id, merchantAccountId: btFallbackMid.id,
+    });
+    const viaRule = await readPayments(t.db, s.orgId, {});
+    assert.equal(viaRule.provider.usable, true);
+    assert.deepEqual(viaRule.provider.problems, []);
+    noLeak(JSON.stringify(viaRule));
+
+    // Retiring the rule's target account makes the store unusable again (even with an active fallback, matching checkoutRoute).
+    await retirePaymentAccount(t.db, s.orgId, adyenTestAcct.id);
+    assert.equal((await readPayments(t.db, s.orgId, {})).provider.usable, false);
   });
 
   test("the payment-provider page reports presence, mode and routing; no read returns a new secret, and the raw API marks each secret only as set", async () => {

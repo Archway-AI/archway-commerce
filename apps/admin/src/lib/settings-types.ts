@@ -57,6 +57,31 @@ export type PolicyListResponse = {
   policies: { kind: string; type: PolicyType | null; title: string; handle: string; bodyHtml: string; version: number }[];
 };
 
+export type BannerPosition = "bottom_bar" | "bottom_left" | "bottom_right" | "center_modal";
+export type BannerTheme = "light" | "dark" | "custom";
+
+export type PrivacySettingsResponse = {
+  bannerEnabled: boolean;
+  bannerRegions: string[];
+  bannerPosition: BannerPosition;
+  bannerTheme: BannerTheme;
+  bannerBgHex: string;
+  bannerTextHex: string;
+  bannerButtonHex: string;
+  bannerHeading: string;
+  bannerBody: string;
+  bannerAcceptLabel: string;
+  bannerDeclineLabel: string;
+  bannerPreferencesLabel: string;
+  optOutEnabled: boolean;
+  optOutRegions: string[];
+  optOutHeading: string;
+  optOutBody: string;
+  optOutPageSlug: string;
+  checkoutEmailMarketingEnabled: boolean;
+  version: number;
+};
+
 export type CheckoutSettingsResponse = {
   shippingPhone: "DONT_INCLUDE" | "OPTIONAL" | "REQUIRED";
   contactMethod?: "EMAIL" | "PHONE_OR_EMAIL";
@@ -151,6 +176,9 @@ export type ManagedShippingView = {
     status: "active" | "suspended" | "disconnected";
     createdAt: string;
     disconnectedAt: string | null;
+    /** When a tokenized payment method was last attached to the account's EasyPost wallet. The references themselves are never kept. */
+    walletFundedAt: string | null;
+    walletMethodPriority: "primary" | "secondary" | null;
   } | null;
   rates: boolean;
   tracking: boolean;
@@ -159,7 +187,7 @@ export type ManagedShippingView = {
 export type PaymentsView = {
   paypalConnect?: PayPalConnectSummary;
   connect?: import("./engine-types.ts").StripeConnectSummary;
-  provider: { name: string; connected: boolean; mode: "test" | "live" | null; livePaymentsAllowed: boolean; usable: boolean };
+  provider: { id?: string; name: string; connected: boolean; mode: "test" | "live" | null; livePaymentsAllowed: boolean; usable: boolean; problems?: string[] };
   methods: { id: string; name: string; enabled: boolean; detail: string }[];
   capture: { method: CaptureMethod; options: CaptureMethod[]; detail: string };
 };
@@ -168,7 +196,13 @@ export type DomainAddresses = { shopDomain: string | null; primary: string | nul
 
 export type DomainsView = DomainAddresses & {
   apiHost: string | null;
-  domains: { host: string; primary: boolean; status: "connected" | "awaiting_verification"; verified: boolean; records: { type: "CNAME" | "ALIAS"; name: string; value: string | null }[] }[];
+  domains: {
+    host: string; primary: boolean; status: "connected" | "awaiting_verification"; verified: boolean; records: { type: "CNAME" | "ALIAS"; name: string; value: string | null }[];
+    /** The TXT record an owner-connected, unverified domain must publish. Null for a domain the platform bound, and once verified. */
+    challenge: { type: "TXT"; name: string; value: string } | null;
+    /** False for the shop's permanent domain and its storefront's host. */
+    removable: boolean; checkedAt: string | null; verifiedAt: string | null;
+  }[];
   verification: string;
 };
 

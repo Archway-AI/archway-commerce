@@ -11,6 +11,8 @@ import { quoteOrderTax } from "../tax/order-tax.ts";
 import { TaxError } from "../tax/quote.ts";
 import { currentTotal, lineNetAt } from "./edit.ts";
 import { orderPayload, queueEvent } from "./common.ts";
+import { buildOrderSnapshot } from "../events/archway-v1.ts";
+import { computePaidSnapshotEligibility } from "./fulfillment-eligibility.ts";
 import { applyEditPayment, editPaymentAllocation, paymentShares } from "./edit-balance.ts";
 import { manualAmount } from "./manual-payment.ts";
 import { orderBrief } from "./views.ts";
@@ -40,7 +42,7 @@ async function reducedDraftTax(db: Db, deps: PaymentPort, order: typeof orders.$
   if (!servesShop(deps.paymentsShop, orgId)) throw userError(409, ["id"], paymentsShopMessage, "PAYMENTS_SHOP_MISMATCH");
   const rows = items.flatMap(line => {
     const quantity = line.editedQuantity ?? line.quantity;
-    return quantity > 0 ? [{ reference: line.taxReference ?? line.id, quantity, unitPriceMinor: line.unitPriceMinor,
+    return quantity > 0 ? [{ reference: line.taxReference ?? line.id, productId: line.productId, quantity, unitPriceMinor: line.unitPriceMinor,
       discountMinor: subtractMinor(multiplyMinor(line.unitPriceMinor, BigInt(quantity)), lineNetAt(line, quantity)),
       taxMinor: line.editedTaxMinor ?? line.taxMinor }] : [];
   });
@@ -93,7 +95,9 @@ export function manualPaymentExecutors(write: Write, deps: PaymentPort): Executo
       ...(quote ? { taxCalculationId: quote.calculationId, manualTaxSaleMinor: amount } : {}),
       updatedAt: now, version: sql`${orders.version} + 1`,
     }).where(where).returning();
-    await queueEvent(tx, orgId, "orders/paid", orderPayload(paid, { number: paid.number, totalMinor: amount.toString(), transaction_id: id, separate_payment: true, payment_minor: amount.toString(), payment_gateway_names: ["manual"] }));
+    const eligibility = await computePaidSnapshotEligibility(tx, paid, { now, timing: "separate" });
+    const snapshot = await buildOrderSnapshot(tx, paid, { totalMinorOverride: amount, eligibility });
+    await queueEvent(tx, orgId, "orders/paid", orderPayload(paid, { number: paid.number, totalMinor: amount.toString(), transaction_id: id, separate_payment: true, payment_minor: amount.toString(), payment_gateway_names: ["manual"] }), undefined, snapshot);
     return paymentReceipt(paid, { id, amountMinor: amount });
   });
   return {

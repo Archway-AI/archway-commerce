@@ -51,6 +51,11 @@ describe("every setting is tagged", () => {
   });
 });
 
+test("the index starts with the store, its people and its money, and has no page named Organization", () => {
+  assert.deepEqual(PAGES.slice(0, 8).map((p) => p.id), ["general", "users", "plan", "billing", "payments", "payouts", "partner-billing", "checkout"]);
+  assert.ok(!PAGES.some((p) => /organization/i.test(p.title + p.hint)));
+});
+
 describe("every settings route is tagged", () => {
   const SETTINGS_DIR = join(import.meta.dirname, "../../apps/admin/src/app/(admin)/settings");
   const pagesUnder = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
@@ -117,7 +122,7 @@ describe("what the reads show", () => {
   // Each secret ends in its own random tail, so a hint of the last characters is caught as well as the whole value.
   const tails = new Map<string, string>();
   const valueFor = (name: SettingName) => {
-    if (["urls.publicUrl", "urls.storefrontUrl", "urls.storefrontOrigin", "urls.checkoutUrl", "urls.cartUrl", "media.s3Endpoint", "media.s3PublicUrl", "media.cloudflareZoneUrl", "media.imgproxyUrl"].includes(name)) return `https://${mark(name)}.example`;
+    if (["urls.publicUrl", "urls.storefrontUrl", "urls.storefrontOrigin", "urls.checkoutUrl", "urls.cartUrl", "subscriptions.portalUrl", "media.s3Endpoint", "media.s3PublicUrl", "media.cloudflareZoneUrl", "media.imgproxyUrl"].includes(name)) return `https://${mark(name)}.example`;
     if (name === "webhooks.storefrontUrl") return `https://${mark(name)}.example/revalidate`;
     if (name === "checkout.expressWallets") return "google_pay,venmo,fastlane";
     if (name === "braintree.fastlaneDomains") return `${mark(name)}.com`;
@@ -126,6 +131,7 @@ describe("what the reads show", () => {
     if (name === "landedCost.commitDeadlineHours") return "26";
     if (name === "landedCost.ddpCountries") return "GB, CA";
     if (name === "shipping.liveRateTimeoutMs") return "2468";
+    if (name === "agentic.maxOrderMinor") return "9876543";
     if (name === "stripe.publishableKey") return "pk_" + mark(name);
     if (name === "adyen.clientKey") return "live_" + mark(name);
     if (name === "stripe.paymentMethodConfiguration") return "pmc_" + mark(name);

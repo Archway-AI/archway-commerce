@@ -19,7 +19,9 @@ const QUEUES = {
   "/internal/cron/sweep-tax": "Stripe Tax catch-up (gift card sales to record and refunds to reverse)",
   "/internal/cron/publish-scheduled": "scheduled publishing (storefront cache revalidation when an item goes live)",
   "/internal/cron/deliver-modules": "module outbox delivery",
+  "/internal/cron/bulk-operations": "Admin GraphQL bulk queries and mutations (one claimed operation at a time, under a lease)",
   "/internal/cron/reconcile-stripe": "the daily Stripe reconcile (sessions, charges and refunds against the order tables)",
+  "/internal/cron/store-backups": "scheduled store backups (one snapshot per shop whose daily or weekly schedule is due; expired snapshots pruned)",
   "/internal/email/deliver": "email delivery and its retries",
   "/internal/markets/refresh-rates": "exchange rates of the shops' markets (stored only when the newest rate is over six hours old)",
   "/internal/governance/deliver-outcomes": "the outcomes of governed actions that Base has not been told yet (base mode; retried with backoff)",
@@ -28,7 +30,8 @@ const QUEUES = {
  * Routes that run once an hour, not every few minutes: each one skips a shop it compared in the last 20 hours, so a scheduler that calls it more often does no harm,
  * and a check too large for one call is carried on by the next hour's call (a daily call never finished a mid-size shop: RECON2).
  */
-const HOURLY = new Set(["/internal/cron/reconcile-stripe"]);
+// The store backups route is hourly too: each shop's schedule row is its claim (one snapshot per daily or weekly window), and a shop the call ran out of time for is the next call's.
+const HOURLY = new Set(["/internal/cron/reconcile-stripe", "/internal/cron/store-backups"]);
 /** Routes under /internal that are read by an alert, not run on a schedule. */
 const MONITORS = ["/internal/ops/health"];
 /** Routes under /internal that the deployment's TLS proxy calls on demand, never a scheduler: the on-demand certificate ask (docs/custom-domains.md). */

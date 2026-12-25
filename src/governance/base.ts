@@ -16,7 +16,7 @@
 import { paramsDigest } from "./canonical.ts";
 import { ACTIONS, isAction, isOwnerOnly } from "./actions.ts";
 import { affectedActions } from "./policy.ts";
-import { expireDue, findByKey, insertRequest, listRequests, recordDecision, recordDenied, requireRequest } from "./ledger.ts";
+import { countRequests, expireDue, findByKey, insertRequest, listRequests, recordDecision, recordDenied, requireRequest } from "./ledger.ts";
 import { deliverDue, reportOutcome } from "./outcome-outbox.ts";
 import type { SendFailure } from "./outcome-outbox.ts";
 import { orgBound } from "./org-bound.ts";
@@ -249,5 +249,9 @@ export function baseGovernance(db: Db, cfg: BaseConfig, opts: { now?: () => Date
     }
   }
 
-  return orgBound({ mode: "base", preview, submit, decide, report, deliverOutcomes, get, list: async (orgId, status) => { await expireDue(db, orgId, "base", now()); return listRequests(db, orgId, status); } });
+  return orgBound({
+    mode: "base", preview, submit, decide, report, deliverOutcomes, get,
+    list: async (orgId, status) => { await expireDue(db, orgId, "base", now()); return listRequests(db, orgId, status); },
+    count: (orgId, status) => countRequests(db, orgId, status, now()),
+  });
 }

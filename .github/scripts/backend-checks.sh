@@ -63,6 +63,10 @@ cart() {
   PORT="$CART_PORT" node conformance/cart/flow.ts
 }
 
+rls_money() {
+  DATABASE_URL="$cluster/commerce_rls_money" pnpm check:rls-money
+}
+
 conformance() {
   # db:reset applies all migrations and activates tenant RLS before any clone.
   DATABASE_URL="$cluster/commerce_ci_template" PG_DIRECT=1 pnpm db:reset commerce_ci_template
@@ -74,7 +78,8 @@ conformance() {
   api & api_pid=$!
   events & events_pid=$!
   cart & cart_pid=$!
-  wait_all "$api_pid" "$events_pid" "$cart_pid"
+  rls_money & rls_pid=$!
+  wait_all "$api_pid" "$events_pid" "$cart_pid" "$rls_pid"
 }
 
 mcp() {

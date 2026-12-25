@@ -7,6 +7,7 @@ export const DEFINITION_OWNERS: readonly DefinitionOwner[] = [
   { type: "PRODUCT", slug: "products", label: "Product", plural: "Products" },
   { type: "PRODUCTVARIANT", slug: "variants", label: "Variant", plural: "Variants" },
   { type: "COLLECTION", slug: "collections", label: "Collection", plural: "Collections" },
+  { type: "CUSTOMER", slug: "customers", label: "Customer", plural: "Customers" },
   { type: "LOCATION", slug: "locations", label: "Location", plural: "Locations" },
   { type: "PAGE", slug: "pages", label: "Page", plural: "Pages" },
   { type: "BLOG", slug: "blogs", label: "Blog", plural: "Blogs" },

@@ -10,7 +10,6 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(),
 }));
 
-import { SettingsMenu } from "../../src/app/(admin)/settings/settings-menu.tsx";
 
 describe("P2 polish: 1280px metric legibility, Settings return-arrow label, and effective gift-card status", () => {
   it("does not apply single-line truncate to MetricsStrip labels so long labels remain legible at 1280px", () => {
@@ -28,25 +27,6 @@ describe("P2 polish: 1280px metric legibility, Settings return-arrow label, and 
     );
     expect(html).toContain("Order to fulfillment time");
     expect(html).not.toMatch(/<dt[^>]*class="[^"]*\btruncate\b/);
-  });
-
-  it("gives the Settings return arrow an explicit accessible name", () => {
-    const html = renderToStaticMarkup(
-      createElement(
-        SettingsMenu,
-        {
-          items: [{ id: "general", scope: "store", label: "General", href: "/settings" }],
-          loadFailed: false,
-          organizationName: "Org",
-          storeName: "Store",
-          domain: "store.example.com",
-          userName: "Owner",
-          userRole: "owner",
-        } as never,
-        createElement("div", null, "Body"),
-      ),
-    );
-    expect(html).toContain('aria-label="Back to admin"');
   });
 
   it("derives Expired effective status for an enabled gift card whose expiry has passed", () => {

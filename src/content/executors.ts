@@ -10,7 +10,7 @@ import { resyncCollections, ruleSetOf, setCollectionRules } from "../catalog/col
 import { addDefaultFilters, expectedDigestOf, replaceFilters } from "../catalog/filters.ts";
 import {
   brandInput, createFile, createMetafieldDefinition, createMetaobject, createMetaobjectDefinition, deleteFile, deleteMetafieldDefinition, deleteMetafields, deleteMetaobject,
-  deleteMetaobjectDefinition, fileInput, governedMetafieldInputs, setDefinitionPinned, metafieldDefinitionInput, metafieldInputs, metaobjectDefinitionInput, metaobjectInput, setBrand, setMetafields, updateMetafieldDefinition,
+  deleteMetaobjectDefinition, fileInput, governedMetafieldInputs, setDefinitionPinned, metafieldDefinitionInput, metaobjectDefinitionInput, metaobjectInput, restDeleteMetafieldInputs, setBrand, setMetafields, updateMetafieldDefinition,
   updateMetaobject, updateMetaobjectDefinition, upsertMetaobject,
 } from "./data.ts";
 import { sectionExecutors } from "./sections/executors.ts";
@@ -74,12 +74,19 @@ export function contentExecutors(write: Write): Executors {
       await notifyLocations(tx, org, result.metafields);
       return result;
     }, (result) => {
-      // An order's value is shown to the caller once and never stored with the request's result (order-metafield-values.ts).
-      if (!result.metafields.some((m) => m.ownerType === "ORDER")) return { body: result };
-      return { body: { metafields: result.metafields.map((m) => (m.ownerType === "ORDER" ? { ...m, value: null, valueLength: m.value.length } : m)) }, once: result };
+      // Order and customer values are shown to the caller once and never stored with the request's result (order-metafield-values.ts).
+      if (!result.metafields.some((m) => m.ownerType === "ORDER" || m.ownerType === "CUSTOMER")) return { body: result };
+      return {
+        body: {
+          metafields: result.metafields.map((m) =>
+            m.ownerType === "ORDER" || m.ownerType === "CUSTOMER" ? { ...m, value: null, valueLength: m.value.length } : m,
+          ),
+        },
+        once: result,
+      };
     }),
     "cm.metafield.delete": write(200, async (tx, org, p) => {
-      const result = await deleteMetafields(tx, org, metafieldInputs(body(p)));
+      const result = await deleteMetafields(tx, org, restDeleteMetafieldInputs(body(p)));
       await notifyLocations(tx, org, result.deleted);
       return result;
     }),

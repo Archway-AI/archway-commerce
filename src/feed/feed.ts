@@ -4,6 +4,9 @@
 //   Google: id, title, description, link, image_link, availability (in_stock | out_of_stock), price ("12.34 CAD"), sale_price, brand, gtin, mpn,
 //           condition, item_group_id, product_type, shipping_weight.
 //   Meta:   the same ids and prices; availability is "in stock" | "out of stock" (with spaces).
+//   TikTok: sku_id, title, description, availability ("in stock" | "out of stock"), condition, price, sale_price, link, image_link, brand, gtin, mpn, item_group_id, product_type.
+//   Pinterest: Meta's columns without spaces in the header names that differ (id, link, image_link, price, availability ...), plus product_type.
+//   Each feed lists only the products published on its channel (src/channels/visibility.ts); a disabled channel lists none.
 //   ACP:    JSON/JSONL follows ACP 2026-04-17 `schema.feed.json` (Product -> Variant[], minor-unit integer prices, UPPERCASE currency,
 //           availability `{ available, status }` with no exact stock counts); CSV follows the flat OpenAI/ACP Commerce feed without `inventory_quantity`.
 //
@@ -11,6 +14,7 @@
 // variant has a compare-at price above it (Google and Meta read "price" as the original and "sale_price" as what the shopper pays).
 import { eq, sql } from "drizzle-orm";
 import { visible } from "../catalog/port.ts";
+import { excludedFromChannel } from "../channels/visibility.ts";
 import { loadShopLinks } from "../checkout/agent.ts";
 import { CHECKOUT_CURRENCIES } from "../money/currencies.ts";
 import { fixedDecimal } from "../format.ts";
@@ -18,7 +22,8 @@ import type { Db } from "../db/client.ts";
 import { shops } from "../db/schema.ts";
 import { PRODUCT_STILL_URL, stillUrl } from "../catalog/media-view.ts";
 
-export type Platform = "google" | "meta" | "acp";
+export type Platform = "google" | "meta" | "acp" | "tiktok" | "pinterest";
+export const PLATFORMS: readonly Platform[] = ["google", "meta", "tiktok", "pinterest", "acp"];
 export type FeedRow = Record<string, string>;
 
 type Raw = {
@@ -55,7 +60,7 @@ export type AcpFeedProduct = {
   }[];
 };
 
-async function queryRawFeed(db: Db, orgId: string): Promise<Raw[]> {
+async function queryRawFeed(db: Db, orgId: string, platform: Platform): Promise<Raw[]> {
   const { rows } = await db.execute<Raw>(sql`
     select v.legacy_id::text as variant_legacy, p.legacy_id::text as product_legacy, p.handle, p.title as product_title, v.title as variant_title,
       p.description, p.description_html, p.vendor, p.product_type, v.sku, v.barcode, v.price_minor::text as price, v.compare_at_minor::text as compare_at, v.currency::text as currency,
@@ -71,6 +76,7 @@ async function queryRawFeed(db: Db, orgId: string): Promise<Raw[]> {
          where vov.org_id = v.org_id and vov.variant_id = v.id) as option_pairs
     from base.cm__products p join base.cm__variants v on v.org_id = p.org_id and v.product_id = p.id
     where p.org_id = ${orgId} and ${visible({ status: sql.raw("p.status") as never, publishedAt: sql.raw("p.published_at") as never })} and not p.is_gift_card
+      and not ${excludedFromChannel(platform, { orgId: sql.raw("p.org_id") as never, id: sql.raw("p.id") as never }, true)}
     order by p.legacy_id, v.position, v.legacy_id`);
   return rows;
 }
@@ -80,7 +86,7 @@ const ACP_LINK_TYPES = { privacy: "privacy_policy", terms_of_service: "terms_of_
 /** ACP 2026-04-17 `schema.feed.json` products, grouped by product with variant availability bands and no stock numbers. */
 export async function acpFeedProducts(db: Db, orgId: string, storefrontUrl: string): Promise<{ metadata: { id: string; target_country: string; updated_at: string }; products: AcpFeedProduct[] }> {
   const [rows, [shop], links] = await Promise.all([
-    queryRawFeed(db, orgId),
+    queryRawFeed(db, orgId, "acp"),
     db.select({ name: shops.name, country: shops.country }).from(shops).where(eq(shops.orgId, orgId)),
     loadShopLinks(db, orgId, storefrontUrl),
   ]);
@@ -143,7 +149,7 @@ export const toAcpJsonl = (products: AcpFeedProduct[]): string =>
 /** The feed's rows for a shop, in variant order (Google, Meta, or flat ACP/OpenAI CSV). */
 export async function feedRows(db: Db, orgId: string, opts: FeedOptions): Promise<FeedRow[]> {
   const [rows, [shop]] = await Promise.all([
-    queryRawFeed(db, orgId),
+    queryRawFeed(db, orgId, opts.platform),
     opts.platform === "acp" ? db.select({ name: shops.name, country: shops.country }).from(shops).where(eq(shops.orgId, orgId)) : Promise.resolve([]),
   ]);
   const base = opts.storefrontUrl.replace(/\/+$/, "");
@@ -183,6 +189,24 @@ export async function feedRows(db: Db, orgId: string, opts: FeedOptions): Promis
         enable_checkout: CHECKOUT_CURRENCIES.includes(r.currency.toUpperCase()) ? "true" : "false",
       };
     }
+    if (opts.platform === "tiktok") {
+      // TikTok Catalog columns. Availability is a band, never a quantity.
+      return {
+        sku_id: r.sku || r.variant_legacy, title: title.slice(0, 150), description: clean(r.description) || r.product_title,
+        availability: inStock ? "in stock" : "out of stock", condition: "new", price: money(onSale ? r.compare_at! : r.price, r.currency),
+        sale_price: onSale ? money(r.price, r.currency) : "", link: `${base}/products/${r.handle}?variant=${r.variant_legacy}`, image_link: r.image ?? "",
+        brand: r.vendor, gtin: r.barcode ?? "", mpn: r.sku ?? "", item_group_id: r.product_legacy, product_type: r.product_type,
+      };
+    }
+    if (opts.platform === "pinterest") {
+      // Pinterest Catalog columns (the same id, price and availability vocabulary as Meta, plus product_type for the shopping category).
+      return {
+        id: r.sku || r.variant_legacy, title: title.slice(0, 150), description: clean(r.description) || r.product_title, link: `${base}/products/${r.handle}?variant=${r.variant_legacy}`,
+        image_link: r.image ?? "", price: money(onSale ? r.compare_at! : r.price, r.currency), sale_price: onSale ? money(r.price, r.currency) : "",
+        availability: inStock ? "in stock" : "out of stock", condition: "new", brand: r.vendor, gtin: r.barcode ?? "", mpn: r.sku ?? "",
+        item_group_id: r.product_legacy, product_type: r.product_type,
+      };
+    }
     const row: FeedRow = {
       id: r.sku || r.variant_legacy, title: title.slice(0, 150), description: clean(r.description) || r.product_title,
       ...(opts.platform === "meta" ? { availability: inStock ? "in stock" : "out of stock", condition: "new" } : {}),
@@ -203,12 +227,14 @@ const field = (value: string) => {
 };
 
 export function toCsv(rows: FeedRow[], platform: Platform): string {
-  const empty = platform === "google" ? EMPTY_GOOGLE : platform === "meta" ? EMPTY_META : EMPTY_ACP;
+  const empty = platform === "google" ? EMPTY_GOOGLE : platform === "meta" ? EMPTY_META : platform === "tiktok" ? EMPTY_TIKTOK : platform === "pinterest" ? EMPTY_PINTEREST : EMPTY_ACP;
   const columns = Object.keys(rows[0] ?? empty);
   return [columns.join(","), ...rows.map((r) => columns.map((c) => field(r[c] ?? "")).join(","))].join("\r\n") + "\r\n";
 }
 const EMPTY_GOOGLE = { id: "", title: "", description: "", link: "", image_link: "", availability: "", condition: "", price: "", sale_price: "", brand: "", gtin: "", mpn: "", item_group_id: "", product_type: "", shipping_weight: "" };
 const EMPTY_META = { id: "", title: "", description: "", availability: "", condition: "", link: "", image_link: "", price: "", sale_price: "", brand: "", gtin: "", mpn: "", item_group_id: "", product_type: "" };
+const EMPTY_TIKTOK = { sku_id: "", title: "", description: "", availability: "", condition: "", price: "", sale_price: "", link: "", image_link: "", brand: "", gtin: "", mpn: "", item_group_id: "", product_type: "" };
+const EMPTY_PINTEREST = { id: "", title: "", description: "", link: "", image_link: "", price: "", sale_price: "", availability: "", condition: "", brand: "", gtin: "", mpn: "", item_group_id: "", product_type: "" };
 const EMPTY_ACP = { item_id: "", id: "", title: "", description: "", url: "", image_url: "", availability: "", condition: "", price: "", sale_price: "", brand: "", gtin: "", mpn: "", group_id: "", listing_has_variations: "", product_type: "", seller_name: "", seller_url: "", store_country: "", target_countries: "", enable_search: "", enable_checkout: "" };
 
 export const toJson = (rows: FeedRow[]) => JSON.stringify({ items: rows.map((r) => Object.fromEntries(Object.entries(r).filter(([, v]) => v !== ""))) });

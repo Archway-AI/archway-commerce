@@ -69,7 +69,13 @@ async function refused(tx: Tx, order: OrderRow, prefix: string, reason: string, 
 }
 
 /** Runs under the order lock after payment, when Stripe reports a charge, or when staff release a hold. */
-export async function processPaidOrder(tx: Tx, order: OrderRow, awaitsStripeRisk = false, commitStock?: () => Promise<void>): Promise<void> {
+export async function processPaidOrder(
+  tx: Tx,
+  order: OrderRow,
+  awaitsStripeRisk = false,
+  commitStock?: () => Promise<void>,
+  precomputedRisk?: { order: OrderRow; riskReady: boolean; holdHighRiskOrders: boolean },
+): Promise<void> {
   const refundedDdp = order.financialStatus === "partially_refunded" && order.landedCostMode === "ddp" && await hasLandedCostWaive(tx, order);
   if ((order.financialStatus !== "paid" && !refundedDdp) || order.status === "cancelled" || order.holdReason !== null) return;
   const settings = await readCheckoutSettings(tx, order.orgId);
@@ -80,7 +86,7 @@ export async function processPaidOrder(tx: Tx, order: OrderRow, awaitsStripeRisk
     if (await landedCostGate(tx, order) === "active") return;
     if ((await fraudGate(tx, order)).status === "active") return;
     if (awaitsStripeRisk && order.holdResolution !== "released") {
-      const risk = await assessOrder(tx, order.orgId, order.id, now);
+      const risk = precomputedRisk ?? await assessOrder(tx, order.orgId, order.id, now);
       if (risk.order.holdReason !== null || (risk.holdHighRiskOrders && !risk.riskReady)) return;
     }
     // Checkout may still have its stock reserved. Fulfillment debits committed units.

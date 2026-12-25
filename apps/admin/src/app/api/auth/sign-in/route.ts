@@ -1,5 +1,6 @@
 import { readBoundedBody, SIGN_IN_LIMIT } from "../../../../lib/request-body.ts";
 import { NextResponse } from "next/server";
+import { consoleTokenCookie } from "../../../../lib/console-login.ts";
 import { verifyStaffKey } from "../../../../lib/engine.ts";
 import { isSameOriginRequest } from "../../../../lib/same-origin.ts";
 import { sealSession, sessionCookieOptions, sessionEnd } from "../../../../lib/session.ts";
@@ -45,5 +46,6 @@ export async function POST(request: Request) {
   const sealed = sealSession({ key, principal: verified.principal }, now, undefined, exp);
   const response = NextResponse.json({ principal: verified.principal }, { status: 200 });
   response.cookies.set({ ...sessionCookieOptions(Math.max(0, Math.floor((exp - now) / 1000))), value: sealed });
+  response.cookies.set({ ...consoleTokenCookie, value: "", maxAge: 0 });
   return response;
 }

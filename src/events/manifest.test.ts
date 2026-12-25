@@ -89,11 +89,17 @@ const NON_ACTION_ADMIN_WRITES: ReadonlySet<string> = new Set([
   "POST /admin/v1/orgs/:_/approvals/:_/execute",
   // Read-only gift card balance check: POST keeps the secret code out of URLs and logs.
   "POST /admin/v1/orgs/:_/gift-cards/balance",
+  // Read-only suppression check: POST keeps the address out of the URL and the access log.
+  "POST /admin/v1/orgs/:_/email/suppressions/check",
   // The Shopify settings preview reads the source and destination. POST keeps credentials out of the URL.
   "POST /admin/v1/orgs/:_/import-jobs/store-profile",
   // Reads that take a body: an import record or metafield dry run, a notification preview, a suggested refund, a redirect CSV preview and a collection rules preview change nothing.
   "POST /admin/v1/orgs/:_/collections/preview-rules",
+  "POST /admin/v1/orgs/:_/custom-pixels/:_/test",
   "POST /admin/v1/orgs/:_/customer-segments/preview",
+  "POST /admin/v1/orgs/:_/reports/custom/run",
+  "POST /admin/v1/orgs/:_/reports/custom/run.csv",
+  "POST /admin/v1/orgs/:_/domains/diagnose",
   "POST /admin/v1/orgs/:_/imports/records/preview",
   "POST /admin/v1/orgs/:_/imports/resolve-metafields",
   "POST /admin/v1/orgs/:_/notifications/:_/preview",
@@ -101,6 +107,8 @@ const NON_ACTION_ADMIN_WRITES: ReadonlySet<string> = new Set([
   // A shipping label quote asks the shop's label provider for rates and stores nothing (src/fulfillment/labels.ts); the purchase is cm.shipping_label.buy.
   "POST /admin/v1/orgs/:_/orders/:_/shipping-labels/rates",
   "POST /admin/v1/orgs/:_/redirects/preview",
+  // Read-only archway.app.v1 GitHub/URL repository inspect & upgrade diff preview: POST keeps source URLs out of access logs.
+  "POST /admin/v1/orgs/:_/apps/inspect-source",
   // The Admin's sign-out of one of its own sessions (src/admin/admin-sessions.ts): it changes no shop data and needs no one's approval.
   "POST /admin/v1/orgs/:_/session/sign-out",
 ]);

@@ -15,12 +15,37 @@ export type CheckoutRule = {
   min: string | null; max: string | null; primary: string; refuse: boolean; fallbacks: string[];
 };
 
+/** Whether a route candidate is active, unretired, and accepting payments. */
+export function isRouteCandidateActive(r: Pick<CheckoutCandidate, "active" | "retired" | "accepting">): boolean {
+  return r.active && !r.retired && r.accepting;
+}
+
+/**
+ * Pure routing-target eligibility shared by checkoutRoute and GET /payments (never mutates routingHealth).
+ * `active`: merchant accounts that are active, unretired, and accepting.
+ * `eligible`: active accounts in `live` mode whose provider is configured in that mode (and for Stripe, the unique connected account).
+ */
+export function eligibleRoutingAccountIds(
+  routes: readonly CheckoutCandidate[],
+  modes: Partial<Record<Route["paymentProvider"], boolean>>,
+  live: boolean,
+): { active: Set<string>; eligible: Set<string> } {
+  const activeRoutes = routes.filter(isRouteCandidateActive);
+  const active = new Set(activeRoutes.map((r) => r.merchantAccountId));
+  const connected = activeRoutes.filter((r) => r.provider === "stripe" && r.live === live && r.connected);
+  const eligible = new Set(
+    activeRoutes
+      .filter((r) => r.live === live && modes[r.provider] === live && (r.provider !== "stripe" || (connected.length === 1 && connected[0] === r)))
+      .map((r) => r.merchantAccountId),
+  );
+  return { active, eligible };
+}
+
 export function checkoutRoute(orgId: string, routes: CheckoutCandidate[], rules: CheckoutRule[],
   modes: Partial<Record<Route["paymentProvider"], boolean>>, live: boolean,
   checkoutId: string, context: { currency: string; country?: string | null; amountMinor: bigint }) {
   const now = Date.now();
-  const active = new Set(routes.filter(r => r.active && !r.retired && r.accepting).map(r => r.merchantAccountId));
-  const connected = routes.filter(r => r.provider === "stripe" && r.live === live && r.connected && active.has(r.merchantAccountId));
+  const { active, eligible } = eligibleRoutingAccountIds(routes, modes, live);
   const { result, inactive } = evaluateRoutingTargets({
     orgId, live, context,
     rules: rules.map(r => ({
@@ -34,7 +59,7 @@ export function checkoutRoute(orgId: string, routes: CheckoutCandidate[], rules:
     accounts: routes.map(r => ({
       id: r.merchantAccountId, provider: r.provider, live: r.live, active: r.active, retired: r.retired,
       retiredAt: null, accepting: r.accepting,
-      supportedCurrencies: modes[r.provider] !== live || (r.provider === "stripe" && (connected.length !== 1 || connected[0] !== r))
+      supportedCurrencies: !eligible.has(r.merchantAccountId)
         ? [] : r.currency ? [r.currency] : undefined,
     })),
     openCircuits: new Set(routes.filter(r => !routingHealth.peekEligible(orgId, r.merchantAccountId, now)).map(r => r.merchantAccountId)),

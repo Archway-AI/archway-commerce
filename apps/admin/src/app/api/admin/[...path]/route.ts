@@ -1,4 +1,4 @@
-import { readBoundedBody, readProxyJson, UPLOAD_LIMIT } from "../../../../lib/request-body.ts";
+import { DIGITAL_UPLOAD_LIMIT, readBoundedBody, readProxyJson, UPLOAD_LIMIT } from "../../../../lib/request-body.ts";
 import { NextResponse } from "next/server";
 import { engineOrgFetch, engineOrgRequest } from "../../../../lib/engine.ts";
 import { routeSession } from "../../../../lib/principal.ts";
@@ -9,7 +9,7 @@ async function handle(
   request: Request,
   context: { params: Promise<{ path: string[] }> },
 ) {
-  const session = await routeSession();
+  const session = await routeSession("Not signed in.", { verifyUpstream: true });
   if (session instanceof Response) return session;
 
   if (request.method !== "GET" && request.method !== "HEAD" && !isSameOriginRequest(request)) {
@@ -27,7 +27,7 @@ async function handle(
   // Pass multipart uploads straight through to the engine (used by POST /media/upload).
   const contentType = request.headers.get("content-type") ?? "";
   if (request.method === "POST" && contentType.toLowerCase().includes("multipart/form-data")) {
-    const bytes = await readBoundedBody(request, path.join("/") === "media/upload" ? UPLOAD_LIMIT : undefined);
+    const bytes = await readBoundedBody(request, path.join("/") === "media/upload" ? UPLOAD_LIMIT : path[0] === "variants" && path[2] === "digital-assets" ? DIGITAL_UPLOAD_LIMIT : undefined);
     if (bytes instanceof Response) return bytes;
     const form = await new Response(bytes, { headers: { "content-type": contentType } }).formData().catch(() => null);
     if (!form) return NextResponse.json({ error: "Invalid multipart body." }, { status: 400 });

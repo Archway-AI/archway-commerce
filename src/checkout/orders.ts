@@ -1,4 +1,5 @@
 import { assertNoDoubleTaxation } from "../landed-cost/port.ts";
+import { revokeDigitalGrants } from "../digital/store.ts";
 import { prepareLandedCostCommit } from "../landed-cost/service.ts";
 import { taxColumns } from "../tax/operations.ts";
 // What a Stripe event does to the order tables. Every function takes the open transaction of the webhook that
@@ -17,24 +18,26 @@ import { allocateOrderCountersInTx, reserveLegacyIdsBeforeStockInTx } from "../d
 import { allColumns, packRow, unpackRow } from "../db/packed-rows.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import {
-  agentPaymentAttempts, carts, checkouts, customers, discountCodes, discountRedeemCodes, inventoryAdjustments, inventoryLevels, inventoryReservations, orderDiscounts, orderLines,
-  orders, paymentTransactions, products, providerEvents, refundLines, refunds, subscriptionContracts, subscriptionDiscounts, variants,
+  agentPaymentAttempts, carts, checkouts, customers, discountCodes, inventoryAdjustments, inventoryLevels, inventoryReservations, orderDiscounts, orderLines,
+  orders, paymentTransactions, postPurchaseOffers, products, providerEvents, refundLines, refunds, subscriptionContracts, subscriptionDiscounts, variants,
 } from "../db/schema.ts";
 import { loadPlans } from "../subscriptions/plans.ts";
 import { copyCartMetafields, MAX_FIELDS as MAX_CART_METAFIELDS } from "../cart/metafields.ts";
-import { countCodeUse } from "../cart/store.ts";
+import { countCodeUse, discountUseShard } from "../cart/store.ts";
 import { disableRefundedProductCards } from "../giftcards/refunded-products.ts";
 import { retireVoidedCards } from "../giftcards/products.ts";
 import { LOCAL_DELIVERY_LEFT, routeLocalDelivery, shippingKindOf, zoneCoversAddress, zoneIdOfRate } from "../fulfillment/local-delivery.ts";
 import { heldRanked, syncFulfillmentOrders } from "../fulfillment/orders.ts";
+import { insertShippingLines, shippingLinesOf } from "../orders/shipping-lines.ts";
 import { AUTO_FULFIL, withSegment } from "../orders/attention.ts";
-import { orderPayload, queueEvent } from "../orders/common.ts";
+import { orderPayload, queueEvent, queueOrderCancelled } from "../orders/common.ts";
 import { applyPendingRestockInTx } from "../orders/refund-restock.ts";
 import { queueRefundCreated, queueRequestRefundCreated, requestOfRow } from "../orders/refund-webhook.ts";
 import { lineStates, refreshFulfillmentState, releaseRemaining } from "../orders/state.ts";
 import { recordConsentIn } from "../customer/consent.ts";
 import { acceptsMarketing, pagePhoneOf, withoutHidden } from "./consent.ts";
 import { finishTender, heldTender } from "../giftcards/tender.ts";
+import { finishStoreCreditTender, heldStoreCreditTender } from "../customer/store-credit-tender.ts";
 import { logger } from "../ops/log.ts";
 import { CHECK_VIOLATION, pgError } from "./db-errors.ts";
 import { lockHolders } from "../customer/holders.ts";
@@ -45,6 +48,9 @@ import { requestedRecurringShipping, trialSignup } from "../subscriptions/checko
 import { mailingAddress, mailingAddressFromStripe } from "../orders/address.ts";
 import type { StripeAddressDetails } from "../orders/address.ts";
 import { queueOrderCreated, queueOrderPaid, type PaymentTiming } from "../orders/common.ts";
+import { openSchedules, placeDeferredBalance } from "../orders/deferred-balance.ts";
+import { deferredBalance } from "../subscriptions/deferred.ts";
+import type { OrderSnapshotLineInput } from "../events/archway-v1.ts";
 import { attachStripeSaleIntent, orderOfPaymentIntent, recordStripeSale, routeMatches, stripeAccountFields, stripePaidMinor } from "../orders/payment-intents.ts";
 import { flagRefundBeyondEdits } from "../orders/refund.ts";
 import { assessOrder, lockChargeAssessment } from "../orders/risk.ts";
@@ -115,10 +121,16 @@ export const checkoutIdOf = (orgId: string, session: Pick<SessionLike, "client_r
   session.metadata?.org_id === orgId ? (session.client_reference_id ?? session.metadata?.checkout_id ?? null) : null;
 
 type CheckoutKey = [orgId: string, checkoutId: string];
+// Materialize the checkout PK lookup first so PG18 always drives cm__carts_pkey on (chk.org_id, chk.cart_id)
+// instead of mis-planning an O(N^2) Nested Loop or cm__carts_org_id_token_key scan when a new org has stale MCV stats.
 const lockCheckoutCart = prepared<CheckoutKey, { id: string }>("lock_checkout_cart", sql`
-  select c.id from base.cm__carts c
-  join base.cm__checkouts co on co.org_id = c.org_id and co.cart_id = c.id
-  where c.org_id = $1 and co.id = $2 for update of c`);
+  with chk as materialized (
+    select co.org_id, co.cart_id from base.cm__checkouts co
+    where co.org_id = $1 and co.id = $2
+  )
+  select c.id from chk
+  join base.cm__carts c on c.org_id = chk.org_id and c.id = chk.cart_id
+  for update of c`);
 
 const checkoutFields = allColumns(checkouts);
 const orderFields = allColumns(orders);
@@ -129,7 +141,7 @@ const newOrder = insertShape(orders, [
   "paymentProvider", "providerAccountId", "merchantAccountId", "taxProvider", "taxAccountId", "stripeInvoiceId",
   "providerAmountTotalMinor", "providerSessionId", "providerPaymentId", "providerChargeId", "providerInvoiceId",
   "orgId", "id", "legacyId", "number", "checkoutId", "customerId", "email", "phone", "currency", "subtotalMinor", "discountMinor",
-  "shippingMinor", "shippingTaxMinor", "taxMinor", "totalMinor", "tipMinor", "stripeAmountTotalMinor", "financialStatus", "attentionReason", "holdReason",
+  "shippingMinor", "shippingTaxMinor", "taxMinor", "totalMinor", "tipMinor", "storeCreditMinor", "stripeAmountTotalMinor", "financialStatus", "attentionReason", "holdReason",
   "shippingAddress", "billingAddress", "shippingMethod", "note", "attributes", "stripeCheckoutSessionId", "checkoutExperiments",
   "stripePaymentIntentId", "stripeChargeId", "agentSource", "agentProfileUrl", "placedAt", "createdAt", "updatedAt",
   "marketId", "exchangeRate", "taxesIncluded", "shopCurrency", "shopSubtotalMinor", "shopDiscountMinor", "shopShippingMinor", "shopTaxMinor", "shopTotalMinor",
@@ -137,12 +149,12 @@ const newOrder = insertShape(orders, [
 const insertOrder = prepared<[unknown, ...unknown[]], OrderRow>("place_checkout_order", sql`${newOrder.statement} returning ${orderResult.columns}`, orderResult);
 const insertLines = prepared<[orgId: string, orderId: string, lines: string], never>("place_checkout_lines", sql`
   insert into ${orderLines} (org_id, order_id, id, selling_plan_id, variant_id, product_id, product_title, variant_title, sku, quantity,
-    unit_price_minor, discount_minor, tax_minor, tax_recovery_state, tax_reference, requires_shipping, attributes, components)
+    unit_price_minor, discount_minor, tax_minor, tax_recovery_state, tax_reference, requires_shipping, attributes, components, shipment_group_key)
   select $1, $2, id, "sellingPlanId", "variantId", "productId", "productTitle", "variantTitle", sku, quantity,
-    "unitMinor", "discountMinor", "taxMinor", "taxRecoveryState", "taxReference", coalesce("requiresShipping", true), coalesce(attributes, '[]'), components
+    "unitMinor", "discountMinor", "taxMinor", "taxRecoveryState", "taxReference", coalesce("requiresShipping", true), coalesce(attributes, '[]'), components, "shipmentGroupKey"
   from jsonb_to_recordset($3::jsonb) as l(id uuid, "sellingPlanId" bigint, "variantId" uuid, "productId" uuid, "productTitle" text,
     "variantTitle" text, sku text, quantity integer, "unitMinor" bigint, "discountMinor" bigint, "taxMinor" bigint, "taxRecoveryState" text,
-    "taxReference" text, "requiresShipping" boolean, attributes jsonb, components jsonb)`);
+    "taxReference" text, "requiresShipping" boolean, attributes jsonb, components jsonb, "shipmentGroupKey" text)`);
 const flagOrder = prepared<[orgId: string, id: string, attention: string | null, hold: string | null], OrderRow>("flag_checkout_order", sql`
   update ${orders} set attention_reason = $3, hold_reason = $4 where org_id = $1 and id = $2 returning ${orderResult.columns}`, orderResult);
 const finalOrder = prepared<CheckoutKey, OrderRow>("settled_checkout_order", sql`
@@ -308,11 +320,12 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
 
   // Shipping. The shopper may have picked another rate inside Stripe's page: take the one Stripe charged, when it is one Archway offered.
   let shipping = checkout.shippingMinor ?? 0n;
-  // A gift card session and a subscription charge the first offered rate as a line (start.ts sessionParams): the order takes its title.
-  let shippingTitle = (checkout.giftCardMinor > 0n || checkout.mode === "subscription") && offer ? offer.options[0]?.title ?? null : shipping > 0n ? "Standard shipping" : null;
+  // A gift card or store credit session and a subscription charge the first offered rate as a line (start.ts sessionParams): the order takes its title.
+  const hasCheckoutTender = checkout.giftCardMinor > 0n || checkout.storeCreditMinor > 0n;
+  let shippingTitle = (hasCheckoutTender || checkout.mode === "subscription") && offer ? offer.options[0]?.title ?? null : shipping > 0n ? "Standard shipping" : null;
   // The option the order took, so it knows whether it is shipped, delivered locally or picked up (src/fulfillment/local-delivery.ts).
   let shippingOption: { id: string; kind: string } | null = offer?.options[0] ?? null;
-  if (offer && checkout.giftCardMinor === 0n && session.shipping_cost) {
+  if (offer && !hasCheckoutTender && session.shipping_cost) {
     const charged = BigInt(session.shipping_cost.amount_subtotal ?? session.shipping_cost.amount_total ?? 0);
     const rate = session.shipping_cost.shipping_rate;
     const rateId = typeof rate === "string" ? rate : (rate as { id?: string } | null)?.id;
@@ -405,9 +418,15 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   const total = sumMinor([subtotal - discount + shipping + tax, checkout.tipMinor, dutyMinor, importTaxMinor, customsFeeMinor]);
   const stripeTotal = BigInt(session.amount_total ?? 0);
   const expectedGift = checkout.status === "expired" ? 0n : checkout.giftCardMinor;
-  const coveredByGift = checkout.captureMethod !== "automatic" && session.amount_total === 0 && total === expectedGift &&
+  const expectedStoreCredit = checkout.status === "expired" ? 0n : checkout.storeCreditMinor;
+  const expectedTender = sumMinor([expectedGift, expectedStoreCredit]);
+  const heldAll = async () => sumMinor([
+    expectedGift > 0n ? await heldTender(tx, orgId, checkoutId) : 0n,
+    expectedStoreCredit > 0n ? await heldStoreCreditTender(tx, orgId, checkoutId) : 0n,
+  ]);
+  const coveredByGift = checkout.captureMethod !== "automatic" && session.amount_total === 0 && total === expectedTender &&
     (session.payment_status === "no_payment_required" || session.payment_status === "paid") &&
-    expectedGift > 0n && checkout.status === "open" && await heldTender(tx, orgId, checkoutId) === expectedGift;
+    expectedTender > 0n && checkout.status === "open" && await heldAll() === expectedTender;
   const authorized = checkout.captureMethod !== "automatic" && !coveredByGift;
   const authorizationExpiresAt = session.authorizationExpiresAt ?? null;
   if (authorized) {
@@ -415,14 +434,21 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
         !checkout.paymentProvider || !checkout.providerAccountId || !checkout.merchantAccountId ||
         !paymentIntent || !expectedSession || session.payment_status !== "unpaid" ||
         !authorizationExpiresAt || !(authorizationExpiresAt > new Date()) ||
-        session.currency?.toUpperCase() !== currency || stripeTotal <= 0n || sumMinor([stripeTotal, expectedGift]) !== total) {
+        session.currency?.toUpperCase() !== currency || stripeTotal <= 0n || sumMinor([stripeTotal, expectedTender]) !== total) {
       throw new Error("Authorization does not match the open checkout");
     }
-    if (expectedGift && await heldTender(tx, orgId, checkoutId) !== expectedGift) throw new Error("Gift tender does not cover this authorization");
+    if (expectedTender && await heldAll() !== expectedTender) throw new Error("Tender does not cover this authorization");
   } else if (authorizationExpiresAt) throw new Error("Unexpected manual authorization");
-  if (stripeTotal + expectedGift !== total) {
-    const gift = expectedGift ? ` and gift cards covered ${expectedGift}` : "";
-    flag(`Stripe charged ${stripeTotal}${gift} but the Archway total is ${total} (minor units)`, true);
+  // A pre-order's checkout charged its deposit: the balance it leaves is collected later (src/orders/deferred-balance.ts), so it is part of what is paid.
+  const deferredMinor = deferredBalance(snapshot)?.remainingMinor ?? 0n;
+  if (sumMinor([stripeTotal, expectedTender, deferredMinor]) !== total) {
+    const parts = [
+      expectedGift ? `gift cards covered ${expectedGift}` : "",
+      expectedStoreCredit ? `store credit covered ${expectedStoreCredit}` : "",
+    ].filter(Boolean);
+    if (deferredMinor > 0n) parts.push(`${deferredMinor} is left to pay later`);
+    const tenderNote = parts.length ? ` and ${parts.join(" and ")}` : "";
+    flag(`Stripe charged ${stripeTotal}${tenderNote} but the Archway total is ${total} (minor units)`, true);
   }
 
   let customer = customerId ? { id: customerId } : undefined;
@@ -453,6 +479,9 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   if (checkout.taxExemptCustomerId && customer?.id !== checkout.taxExemptCustomerId) {
     flag("The paid order belongs to a different customer than the checkout's tax exemption.", true);
   }
+  if (expectedStoreCredit > 0n && checkout.storeCreditCustomerId && customer?.id !== checkout.storeCreditCustomerId) {
+    flag("The paid order belongs to a different customer than the checkout's store credit.", true);
+  }
   // The order's id is the last of its legacy ids: the one after the customer's, or the only one.
   const orderLegacyId = counters.legacyIds[legacyIds - 1];
 
@@ -463,21 +492,17 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   const expanded = typeof session.payment_intent === "object" ? session.payment_intent : null;
   const chargeId = session.charge_id ?? paymentIntentOf(expanded?.latest_charge) ?? priorCharge;
   // Expired checkouts retake uses. Async failure can create and cancel an order in one
-  // transaction, returning uses after placement. Lock all counted codes in countCodeUse
-  // order before the once-per-customer subset, in the order insert's round trip.
+  // transaction, returning uses after placement. Lock all counted codes (or their uncapped
+  // use shards, db/0878) in countCodeUse order before the once-per-customer subset, in the
+  // order insert's round trip.
   const codes = checkout.status === "expired" || opts.settledBy ? [...checkout.discountCodes].sort() : [];
-  const lockUses = codes.length ? sql`array(
-    select coalesce(
-      (select id from ${discountCodes} where org_id = ${orgId} and code = wanted.code for no key update),
-      (select id from ${discountRedeemCodes} where org_id = ${orgId} and code = wanted.code for no key update)
-    ) from unnest(${sql.param(codes)}::text[]) as wanted(code)
-  )` : undefined;
+  const lockUses = codes.length ? sql`base.cm_lock_discount_code_uses(${orgId}::uuid, ${sql.param(codes)}::text[], ${discountUseShard(checkoutId)}::smallint)` : undefined;
   const values = {
     landedCostProvider, landedCostAccountId, landedCostMode, landedCostQuoteId, dutyMinor, importTaxMinor, customsFeeMinor,
     ...taxColumns(checkout), ...routeColumns(checkout), providerAmountTotalMinor: stripeTotal, providerSessionId: session.id,
     providerPaymentId: payment.paymentIntent, providerChargeId: chargeId, providerInvoiceId: invoiceId,
     orgId, id: orderId, legacyId: orderLegacyId, number: counters.orderNumber, checkoutId, customerId: customer?.id ?? null, email, phone, currency,
-    subtotalMinor: subtotal, discountMinor: discount, shippingMinor: shipping, shippingTaxMinor: shippingTax, taxMinor: tax, tipMinor: checkout.tipMinor, totalMinor: total,
+    subtotalMinor: subtotal, discountMinor: discount, shippingMinor: shipping, shippingTaxMinor: shippingTax, taxMinor: tax, tipMinor: checkout.tipMinor, storeCreditMinor: expectedStoreCredit, totalMinor: total,
     captureMethod: coveredByGift ? "automatic" : checkout.captureMethod, authorizedMinor: authorized ? stripeTotal : 0n, authorizationExpiresAt,
     stripeAmountTotalMinor: !stripe ? null : stripeTotal, financialStatus: authorized ? "authorized" : "pending", attentionReason: reasons.length ? reasonText(reasons) : null,
     // Written now, not after the payment: paying the order runs the shop's automatic fulfilment, which must see the hold.
@@ -504,14 +529,32 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   // A checkout started before the snapshot kept the public plan ID needs one lookup for its remaining plans.
   const plans = await loadPlans(tx, orgId, snapshot.flatMap(({ sellingPlan: p }) => p && !p.legacyId ? [p.id] : []));
   if (!snapshot.length) throw new Error(`Checkout ${checkoutId} has no order lines`);
-  await insertLines(tx, orgId, orderId, JSON.stringify(placed.map((l) => ({
+  // The order's shipments (db/0893): a split order's lines each ship in their own.
+  const shippingLines = shippingLinesOf(offer, shippingOption, shippingTitle, shipping, shippingTax);
+  const shipmentOf = new Map(shippingLines.length > 1 ? (offer?.shipments ?? []).flatMap((m) => m.lineIds.map((id) => [id, m.groupKey] as const)) : []);
+  const insertedLines = placed.map((l) => ({
     sellingPlanId: l.sellingPlan?.legacyId ? BigInt(l.sellingPlan.legacyId).toString() : l.sellingPlan ? plans.get(l.sellingPlan.id)?.plan.legacyId.toString() : null,
     id: randomUUIDv7(), variantId: l.variantId, productId: l.productId, productTitle: l.productTitle, variantTitle: l.variantTitle,
     sku: l.sku, quantity: l.quantity, unitMinor: l.unitMinor, discountMinor: l.discountMinor, taxMinor: l.taxMinor ?? singleLineTax?.toString() ?? "0",
     taxRecoveryState: l.taxMinor != null || tax === 0n || singleLineTax !== null ? "known" as const : "pending" as const,
     taxReference: landedCostMode === "ddp" || (l.taxMinor != null && checkout.taxCalculationId) ? l.lineId : null,
     requiresShipping: l.requiresShipping, attributes: l.attributes, components: l.components ?? unrecorded.get(l.variantId) ?? [],
-  }))));
+    shipmentGroupKey: shipmentOf.get(l.lineId) ?? null,
+  }));
+  await insertLines(tx, orgId, orderId, JSON.stringify(insertedLines));
+  await insertShippingLines(tx, orgId, orderId, currency, shippingLines, ctx.now);
+  const snapshotLines: OrderSnapshotLineInput[] = insertedLines.map((l) => ({
+    id: l.id,
+    productId: l.productId,
+    variantId: l.variantId,
+    sku: l.sku,
+    quantity: l.quantity,
+    editedQuantity: null,
+    unitPriceMinor: BigInt(l.unitMinor),
+    discountMinor: BigInt(l.discountMinor),
+    editDiscountMinor: 0n,
+    attributes: l.attributes,
+  }));
   const byDiscount = new Map<string, { discountCodeId: string | null; code: string; kind: "percentage" | "fixed_amount" | "buy_x_get_y" | "free_shipping"; percentOff: string | null; amount: bigint }>();
   for (const a of snapshot.flatMap((l) => l.allocations)) {
     const key = a.discountCodeId ?? `fn:${a.functionId ?? ""}:${a.code}:${a.kind}:${a.percentOff ?? ""}`;
@@ -519,9 +562,15 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
     row.amount += BigInt(a.amountMinor);
     byDiscount.set(key, row);
   }
-  // A free-shipping discount is a row of its own with nothing taken off the items (what it took off is the shipping rate).
+  // A shipping discount is a row of its own with nothing taken off the items (what it took off is the shipping rate). A delivery discount
+  // function's has no code row: it is recorded by its message, with its own kind, as a line discount function's is.
   for (const d of offer?.discounts ?? []) {
-    if (!byDiscount.has(d.discountCodeId)) byDiscount.set(d.discountCodeId, { discountCodeId: d.discountCodeId, code: d.code, kind: "free_shipping", percentOff: null, amount: 0n });
+    const key = d.discountCodeId ?? `fn:${d.functionId ?? ""}:shipping:${d.code}`;
+    if (!byDiscount.has(key)) {
+      byDiscount.set(key, d.discountCodeId
+        ? { discountCodeId: d.discountCodeId, code: d.code, kind: "free_shipping", percentOff: null, amount: 0n }
+        : { discountCodeId: null, code: d.code, kind: d.kind ?? "fixed_amount", percentOff: d.percentOff ?? null, amount: 0n });
+    }
   }
   if (byDiscount.size) {
     await tx.insert(orderDiscounts).values([...byDiscount.values()].map((d) => ({
@@ -554,7 +603,7 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   if (checkout.status === "expired") {
     for (const code of [...checkout.discountCodes].sort()) {
       try {
-        await tx.transaction((sp) => countCodeUse(sp, orgId, code, 1));
+        await tx.transaction((sp) => countCodeUse(sp, orgId, code, 1, checkoutId));
       } catch (error) {
         if (pgError(error)?.code !== CHECK_VIOLATION) throw error; // only the usage limit is a note; a lock timeout or deadlock fails the event
         reasons.push(`Discount code ${code} was past its usage limit when the order arrived`);
@@ -566,6 +615,7 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   if (!authorized) await prepareLandedCostCommit(tx, order);
   await openOrderFraudEvaluation(tx, order, checkout, ctx.now);
   await syncFulfillmentOrders(tx, order, ctx.now);
+  if (deferredMinor > 0n || snapshot.some((l) => l.deferredPlan)) await placeDeferredBalance(tx, order, snapshot, typeof session.customer === "string" ? session.customer : session.customer?.id ?? null, ctx.now);
   // Local delivery may move commitments to the zone's location.
   if (localZoneId) await commitStock();
   const routed = await routeLocalDelivery(tx, order, ctx.now);
@@ -592,12 +642,17 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   // `orders/create` carries the order as settled below, but it is queued first in the outbox order: `orders/paid` must not reach a subscriber before it.
   const createdEventId = randomUUIDv7();
   const status = session.payment_status;
-  if (status !== "paid" && status !== "unpaid" && (stripeTotal !== 0n || total !== expectedGift)) {
+  if (status !== "paid" && status !== "unpaid" && (stripeTotal !== 0n || total !== expectedTender)) {
     flag("Stripe reported no payment required for a non-zero total", true);
   }
-  // The order was inserted by this transaction, so the row this update returns is the locked row settlement would read again.
-  const [flagged] = await flagOrder(tx, orgId, orderId, reasonText(reasons) || null, holds.length ? reasonText(holds) : null);
+  // The order was inserted by this transaction; skip a redundant UPDATE when neither attention nor hold changed.
+  const nextAttention = reasonText(reasons) || null;
+  const nextHold = holds.length ? reasonText(holds) : null;
+  const flagged = nextAttention === order.attentionReason && nextHold === order.holdReason
+    ? order
+    : (await flagOrder(tx, orgId, orderId, nextAttention, nextHold))[0];
 
+  let settlement: { riskAssessed: boolean; queueRiskEvent?: () => Promise<void> } = { riskAssessed: false };
   if (authorized) {
     await tx.insert(paymentTransactions).values({
       orgId, id: randomUUIDv7(), orderId, ...stripeAccountFields(order), provider: checkout.paymentProvider!,
@@ -605,20 +660,35 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
       providerSessionId: session.id, providerPaymentId: paymentIntent, providerObjectId: paymentIntent, providerChargeId: chargeId,
       stripeSessionId: stripe ? session.id : null, stripeObjectId: stripe ? paymentIntent : null, createdAt: ctx.now,
     });
-  } else if (status === "paid") await settleLockedPayment(tx, ctx, flagged, payment, stripeTotal, "succeeded", session.currency ?? null, {
-    commitStock, timing: stripe && opts.settledBy && !opts.recovery ? "async" : "placement",
-  });
-  else if (status === "unpaid") { if (!opts.settledBy) await settleLockedPayment(tx, ctx, flagged, payment, stripeTotal, "pending", session.currency ?? null); }
-  else if (stripeTotal === 0n && total === expectedGift) await settleLockedPayment(tx, ctx, flagged, payment, 0n, "succeeded", session.currency, { commitStock });
+  } else if (status === "paid") {
+    settlement = await settleLockedPayment(tx, ctx, flagged, payment, stripeTotal, "succeeded", session.currency ?? null, {
+      commitStock, timing: stripe && opts.settledBy && !opts.recovery ? "async" : "placement", snapshotLines, deferRiskEvent: true,
+    });
+  } else if (status === "unpaid") {
+    if (!opts.settledBy) await settleLockedPayment(tx, ctx, flagged, payment, stripeTotal, "pending", session.currency ?? null, { snapshotLines });
+  } else if (stripeTotal === 0n && total === expectedTender) {
+    settlement = await settleLockedPayment(tx, ctx, flagged, payment, 0n, "succeeded", session.currency, { commitStock, snapshotLines, deferRiskEvent: true });
+  }
 
-  const [final] = await finalOrder(tx, orgId, orderId);
+  let [final] = await finalOrder(tx, orgId, orderId);
   await queueOrderCreated(tx, final, {}, createdEventId);
   // Paid for real (money taken, or a free order): the cart is paid. A payment still processing displaces nothing; its success does (see handleEvent).
   if (authorized || final.financialStatus === "paid") await requestSiblingClosure(tx, ctx, orgId, checkout.cartId, checkoutId);
-  if (stripe && final.capturedMinor > 0n && payment.paymentIntent) await applyEarlyRefunds(tx, orgId, payment.paymentIntent, opts.livemode);
+  if (stripe && final.capturedMinor > 0n && payment.paymentIntent) {
+    const refundedEarly = await applyEarlyRefunds(tx, orgId, payment.paymentIntent, opts.livemode);
+    if (refundedEarly) [final] = await finalOrder(tx, orgId, orderId);
+  }
   // A subscription session is the order of the first invoice and the start of a contract.
-  if (session.mode === "subscription") await attachContract(tx, orgId, ctx.now, session, final, checkoutId, checkout.lines as SnapshotLine[]);
-  const orderAfterRisk = opts.settledBy ? final : (await assessOrder(tx, orgId, orderId, ctx.now)).order;
+  if (session.mode === "subscription") {
+    const attached = await attachContract(tx, orgId, ctx.now, session, final, checkoutId, checkout.lines as SnapshotLine[]);
+    final = { ...final, subscriptionContractId: attached.id, stripeInvoiceId: paymentIntentOf(session.invoice) ?? null };
+  }
+  let orderAfterRisk = final;
+  if (settlement.queueRiskEvent) {
+    await settlement.queueRiskEvent();
+  } else if (!opts.settledBy && !settlement.riskAssessed) {
+    orderAfterRisk = (await assessOrder(tx, orgId, orderId, ctx.now)).order;
+  }
   // Finish any receipt work in the same transaction before taking the remaining shared stock locks.
   await opts.beforeFinalStock?.();
   await commitStock();
@@ -680,8 +750,9 @@ const earlyRefunds = prepared<[orgId: string, types: readonly string[], paymentI
  * deadlock. An event that cannot be applied yet (its refund list is not complete, say) is skipped too, in a savepoint, so it never
  * keeps the order itself from being made. Skipped events stay unprocessed, and their own delivery (or Stripe's next retry) applies them.
  */
-export async function applyEarlyRefunds(tx: Tx, orgId: string, paymentIntent: string, livemode: boolean) {
+export async function applyEarlyRefunds(tx: Tx, orgId: string, paymentIntent: string, livemode: boolean): Promise<boolean> {
   const early = await earlyRefunds(tx, orgId, REFUND_EVENT_TYPES, paymentIntent, livemode);
+  let applied = false;
   for (const row of early) {
     const event = row.payload as StripeEvent;
     const route: Route | undefined = row.providerAccountId && row.merchantAccountId
@@ -694,10 +765,12 @@ export async function applyEarlyRefunds(tx: Tx, orgId: string, paymentIntent: st
         await sp.update(providerEvents).set({ processedAt: new Date(), lastError: null, nextAttemptAt: null, leaseUntil: null })
           .where(and(eq(providerEvents.orgId, orgId), eq(providerEvents.provider, "stripe"), eq(providerEvents.eventId, row.eventId)));
       });
+      applied = true;
     } catch {
       logger.warn("refund.early_event_kept", { eventId: row.eventId, type: row.type });
     }
   }
+  return applied;
 }
 
 /**
@@ -741,13 +814,14 @@ async function placeStock(tx: Tx, orgId: string, checkoutId: string, orderId: st
     const quantities = active.map(r => r.quantity);
     // For a local move lock possible destinations in the same pass, updating only held pairs.
     const local = localDelivery && !prelocked;
+    const stockLocks = prelocked ? null : checkoutStockLocks(orgId, variantIds);
     const result = await tx.execute(sql`
-      with ordered as materialized (
+      with ${stockLocks ? sql`${stockLocks.cte}, ` : sql``}ordered as materialized (
         select l.variant_id, l.location_id, h.quantity from ${inventoryLevels} l
         ${local ? sql`left` : sql``} join unnest(${sql.param(variantIds)}::uuid[], ${sql.param(locationIds)}::uuid[], ${sql.param(quantities)}::int[])
           as h(variant_id, location_id, quantity)
           using (variant_id, location_id)
-        where l.org_id = ${orgId} and ${prelocked ? sql`true` : checkoutStockLocks(orgId, variantIds)}
+        where l.org_id = ${orgId} and ${stockLocks ? stockLocks.predicate : sql`true`}
           ${local ? sql`and l.variant_id = any(${sql.param(variantIds)}::uuid[])` : sql``}
         order by l.variant_id, l.location_id for no key update of l
       )
@@ -867,7 +941,7 @@ function assertDirectRoute(ctx: EventCtx, row: Pick<OrderRow, "paymentProvider" 
  * `succeeded` is idempotent: once the order has captured its amount, a second call changes nothing.
  * A zero amount writes no transaction (a 100%-off order moves no money).
  */
-export async function settlePayment(tx: Tx, ctx: EventCtx, orderId: string, payment: string | SettlementIdentity, amount: bigint, outcome: "succeeded" | "pending" | "failed", providerCurrency: string | null = null, asyncPayment = false) {
+export async function settlePayment(tx: Tx, ctx: EventCtx, orderId: string, payment: string | SettlementIdentity, amount: bigint, outcome: "succeeded" | "pending" | "failed", providerCurrency: string | null = null, asyncPayment = false): Promise<boolean> {
   const [locked] = await lockOrder(tx, ctx.orgId, orderId);
   if (!locked) throw new Error(`Order ${orderId} does not exist`);
   const order = unpackRow(orderFields, locked.fields);
@@ -875,19 +949,22 @@ export async function settlePayment(tx: Tx, ctx: EventCtx, orderId: string, paym
   else if (ctx.route?.paymentProvider === "adyen") assertAdyenRoute(ctx, order);
   else await assertStripeRoute(tx, ctx.orgId, order, ctx.route);
   const separate = order.draftOrderId || directProvider(ctx) || ctx.route?.paymentProvider === "adyen";
-  await settleLockedPayment(tx, ctx, order, payment, amount, outcome, providerCurrency, {
+  const settled = await settleLockedPayment(tx, ctx, order, payment, amount, outcome, providerCurrency, {
     timing: asyncPayment ? "async" : separate ? "separate" : "placement",
     delayed: asyncPayment && !order.draftOrderId,
+    deferRiskEvent: true,
   });
+  await settled.queueRiskEvent?.();
+  return settled.riskAssessed;
 }
 
 /** settlePayment of an order row this transaction already holds locked, as it stands now. */
 async function settleLockedPayment(tx: Tx, ctx: EventCtx, order: OrderRow, payment: string | SettlementIdentity, amount: bigint, outcome: "succeeded" | "pending" | "failed", providerCurrency: string | null = null, {
-  commitStock, timing = "placement", delayed = false,
-}: { commitStock?: () => Promise<void>; timing?: PaymentTiming; delayed?: boolean } = {}) {
+  commitStock, timing = "placement", delayed = false, snapshotLines, deferRiskEvent = false,
+}: { commitStock?: () => Promise<void>; timing?: PaymentTiming; delayed?: boolean; snapshotLines?: readonly OrderSnapshotLineInput[]; deferRiskEvent?: boolean } = {}): Promise<{ riskAssessed: boolean; queueRiskEvent?: () => Promise<void> }> {
   const { orgId } = ctx;
   const orderId = order.id;
-  if (order.captureMethod !== "automatic") return;
+  if (order.captureMethod !== "automatic") return { riskAssessed: false };
   const direct = directProvider(ctx);
   if (direct && (typeof payment === "string" || !payment.paymentIntent || payment.sessionId !== order.providerSessionId ||
       payment.paymentIntent !== order.providerPaymentId || amount !== order.providerAmountTotalMinor || providerCurrency !== order.currency)) {
@@ -900,12 +977,12 @@ async function settleLockedPayment(tx: Tx, ctx: EventCtx, order: OrderRow, payme
       providerCurrency?.toUpperCase() !== order.currency)) throw new Error("Adyen settlement does not match order");
   if (order.capturedMinor > 0n) {
     if (!adyen && !direct && outcome === "succeeded" && typeof payment !== "string") await attachPlacedPaymentIntent(tx, order, payment);
-    return;
+    return { riskAssessed: false };
   }
-  if (order.financialStatus === "voided") return;
+  if (order.financialStatus === "voided") return { riskAssessed: false };
   // A delayed settlement meets an order that was priced earlier: what it settles must be that order's money, or a person decides.
   const session = typeof payment === "string" ? null : payment;
-  if (delayed && session && (order.paymentProvider || outcome === "succeeded") && (await holdForForeignSettlement(tx, ctx, order, session))) return;
+  if (delayed && session && (order.paymentProvider || outcome === "succeeded") && (await holdForForeignSettlement(tx, ctx, order, session))) return { riskAssessed: false };
 
   if (amount !== 0n) {
     const sale = {
@@ -930,7 +1007,7 @@ async function settleLockedPayment(tx: Tx, ctx: EventCtx, order: OrderRow, payme
       else await insert.onConflictDoNothing();
     } else if (outcome === "succeeded") {
       const { inserted } = await recordStripeSale(tx, sale, ctx.route, order);
-      if (!inserted) return;
+      if (!inserted) return { riskAssessed: false };
     } else {
       await tx.insert(paymentTransactions).values({
         ...sale, ...stripeAccountFields(order), providerObjectId: sale.stripeObjectId, providerSessionId: sale.stripeSessionId,
@@ -949,35 +1026,60 @@ async function settleLockedPayment(tx: Tx, ctx: EventCtx, order: OrderRow, payme
     logger.warn("draft_order.payment_mismatch", { orgId, orderId, amount: amount.toString() });
     await tx.update(orders).set({ stripeAmountTotalMinor: amount, providerAmountTotalMinor: amount, attentionReason: reason, holdReason: reason, updatedAt: ctx.now, version: sql`${orders.version} + 1` }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)));
   }
-  // An imported order (lane I) has no checkout, so no gift card hold.
+  // An imported order (lane I) has no checkout, so no gift card or store credit hold.
   const gift = outcome === "succeeded" && order.checkoutId ? await finishTender(tx, orgId, order.checkoutId, orderId) : 0n;
+  const storeCredit = outcome === "succeeded" && order.checkoutId && order.storeCreditMinor > 0n ? await finishStoreCreditTender(tx, orgId, order.checkoutId, orderId, ctx.now) : 0n;
+  const tender = sumMinor([gift, storeCredit]);
   if (amount === 0n) {
-    if (outcome !== "succeeded") return;
-    if (order.totalMinor === gift) {
-      const [paid] = await tx.update(orders).set({ capturedMinor: gift, financialStatus: "paid", updatedAt: ctx.now }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderId))).returning();
+    if (outcome !== "succeeded") return { riskAssessed: false };
+    if (order.totalMinor === tender) {
+      const [paid] = await tx.update(orders).set({ capturedMinor: tender, financialStatus: "paid", updatedAt: ctx.now }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderId))).returning();
       if (order.financialStatus !== "paid") {
-        const risk = await assessOrder(tx, orgId, orderId, paid.updatedAt);
-        await queueOrderPaid(tx, risk.order, { timing, commitStock });
+        const assessed = paid.source === null ? await assessOrder(tx, orgId, orderId, paid.updatedAt, { deferEvent: deferRiskEvent }) : undefined;
+        await queueOrderPaid(tx, assessed?.order ?? paid, { timing, commitStock, lines: snapshotLines, riskAssessment: assessed });
+        return { riskAssessed: assessed !== undefined, queueRiskEvent: assessed?.queueRiskEvent };
       }
     } else if (order.holdReason === null && !draftMismatch) {
       // A payment of nothing for an order that has a price is not a payment.
       const reason = `Stripe settled a payment of 0 for an order of ${order.totalMinor}`;
       await tx.update(orders).set({ attentionReason: addReason(order.attentionReason, reason), holdReason: reason, updatedAt: ctx.now }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)));
     }
-    return;
+    return { riskAssessed: false };
   }
   if (outcome === "succeeded" && delayed) {
-    const reason = netTenderMismatch(order, amount, gift, providerCurrency);
+    const reason = netTenderMismatch(order, amount, tender, providerCurrency);
     if (reason) await holdOrder(tx, ctx, order, reason);
   }
   if (outcome === "succeeded") {
-    const [paid] = await markOrderPaid(tx, orgId, orderId, String(amount + gift), ctx.now);
+    // A pre-order's deposit pays part of the order and its schedules the rest (src/orders/deferred-balance.ts): it is partially paid until they are.
+    // Only a payment short of the total reads them, so every other order settles with no extra statement.
+    const captured = sumMinor([amount, tender]);
+    if (captured < order.totalMinor && sumMinor([captured, ...(await openSchedules(tx, orgId, orderId)).map((s) => s.amountMinor)]) === order.totalMinor) {
+      await tx.update(orders).set({ capturedMinor: captured, financialStatus: "partially_paid", updatedAt: ctx.now, version: sql`${orders.version} + 1` })
+        .where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)));
+      return { riskAssessed: false };
+    }
+    const [paid] = await markOrderPaid(tx, orgId, orderId, String(captured), ctx.now);
     // A payment that arrives for an order already cancelled (a link paid after the cancel) is money to give back, not a sale to report.
-    if (order.financialStatus !== "paid" && order.status !== "cancelled") await queueOrderPaid(tx, paid, { timing, awaitsStripeRisk: true, commitStock });
+    if (order.financialStatus !== "paid" && order.status !== "cancelled") {
+      const assessed = paid.source === null ? await assessOrder(tx, orgId, orderId, ctx.now, { deferEvent: deferRiskEvent }) : undefined;
+      await queueOrderPaid(tx, assessed?.order ?? paid, {
+        timing,
+        awaitsStripeRisk: true,
+        commitStock,
+        lines: snapshotLines,
+        riskAssessment: assessed,
+      });
+      return { riskAssessed: assessed !== undefined, queueRiskEvent: assessed?.queueRiskEvent };
+    }
   } else if (outcome === "failed") {
     await cancelOrder(tx, ctx, order, { asyncPaymentFailed: timing === "async" });
-    if (order.checkoutId) await finishTender(tx, orgId, order.checkoutId);
+    if (order.checkoutId) {
+      await finishTender(tx, orgId, order.checkoutId);
+      if (order.storeCreditMinor > 0n) await finishStoreCreditTender(tx, orgId, order.checkoutId, undefined, ctx.now);
+    }
   }
+  return { riskAssessed: false };
 }
 
 /**
@@ -994,7 +1096,7 @@ export async function cancelOrder(tx: Tx, ctx: EventCtx, order: OrderRow, opts: 
     for (const code of [...checkout.discountCodes].sort()) {
       // A use the order never took (it was past its limit when the order arrived) is not given back.
       if (order.attentionReason?.includes(`Discount code ${code} was past its usage limit`)) continue;
-      await countCodeUse(tx, orgId, code, -1);
+      await countCodeUse(tx, orgId, code, -1, order.checkoutId);
     }
     // The cart is reopened only when no other live order holds it.
     const [otherOrder] = await tx.select({ id: orders.id }).from(orders).innerJoin(checkouts, and(eq(checkouts.orgId, orders.orgId), eq(checkouts.id, orders.checkoutId)))
@@ -1013,10 +1115,11 @@ export async function cancelOrder(tx: Tx, ctx: EventCtx, order: OrderRow, opts: 
     ...(opts.voidMoney === false ? {} : { financialStatus: "voided" as const }), status: "cancelled", attentionReason: withSegment(order.attentionReason, AUTO_FULFIL, null), // an automatic fulfilment will not run for it now
     cancelReason: opts.voidMoney === false ? "other" : "declined", cancelledAt: ctx.now, updatedAt: ctx.now, version: sql`${orders.version} + 1`,
   }).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id))).returning();
+  await revokeDigitalGrants(tx, orgId, order.id); // a cancelled order owes no downloads; the download route also checks the order live
   await cancelOrderFraudEvaluations(tx, cancelled, ctx.now);
   await syncFulfillmentOrders(tx, cancelled, ctx.now); // the order's fulfilment orders close with it, so nothing is printed or fulfilled for a voided order
   await retireVoidedCards(tx, cancelled); // a card its hold voided stays disabled for good (src/giftcards/products.ts)
-  await queueEvent(tx, orgId, "orders/cancelled", orderPayload(cancelled, { restock: true, cancelled_by: "system", ...(opts.asyncPaymentFailed ? { async_payment_failed: true } : {}) }));
+  await queueOrderCancelled(tx, cancelled, { restock: true, cancelled_by: "system", ...(opts.asyncPaymentFailed ? { async_payment_failed: true } : {}) });
 }
 
 /** The part of a Stripe refund object that is kept. */
@@ -1083,6 +1186,10 @@ export async function applyRefund(tx: Tx, ctx: EventCtx, charge: ChargeLike): Pr
   const paymentIntent = paymentIntentOf(charge.payment_intent);
   if (!paymentIntent) throw new Error(`Charge ${charge.id} has no payment intent`);
   const order = await refundableOrder(tx, ctx.orgId, paymentIntent, `Charge ${charge.id}`);
+  if (!order && await unbookedOfferPayment(tx, ctx.orgId, paymentIntent, charge.metadata?.post_purchase_offer_id)) {
+    logger.info("refund.offer_refund_skipped", { chargeId: charge.id, paymentIntent, reason: "a post-purchase offer's charge that no order took" });
+    return "unchanged";
+  }
   if (!order) throw new Error(`Charge ${charge.id} refunds payment intent ${paymentIntent}, which has no order`);
   const list = charge.refunds?.data;
   // A page that says `has_more` is not the whole list: refunds beyond it (a failed one, say) would be missing from the books.
@@ -1101,6 +1208,10 @@ export async function applyRefundUpdate(tx: Tx, ctx: EventCtx, refund: RefundObj
   const paymentIntent = paymentIntentOf(refund.payment_intent);
   if (!paymentIntent) return "skipped";
   const order = await refundableOrder(tx, ctx.orgId, paymentIntent, `Refund ${refund.id}`);
+  if (!order && await unbookedOfferPayment(tx, ctx.orgId, paymentIntent, refund.metadata?.post_purchase_offer_id)) {
+    logger.info("refund.update_skipped", { refundId: refund.id, paymentIntent, reason: "a post-purchase offer's charge that no order took" });
+    return "skipped";
+  }
   if (!order) {
     const [kept] = await tx.select({ id: providerEvents.eventId }).from(providerEvents).where(and(
       eq(providerEvents.orgId, ctx.orgId), eq(providerEvents.provider, "stripe"), eq(providerEvents.type, "charge.refunded"), isNull(providerEvents.processedAt),
@@ -1112,6 +1223,19 @@ export async function applyRefundUpdate(tx: Tx, ctx: EventCtx, refund: RefundObj
   return recordRefunds(tx, ctx, order, {
     chargeId: paymentIntentOf(refund.charge as string | { id: string } | null | undefined) ?? null, paymentIntent, listed: [refund], complete: false, chargeTotal: null, currency: refund.currency ?? null,
   });
+}
+
+/**
+ * Whether a payment intent is a one-click post-purchase offer's charge that no order booked (src/checkout/post-purchase.ts): the accept
+ * was refused or closed and its money given back, so its refund events have no sale to land on. A `charged` accept's payment is the
+ * order's and is refunded the normal way. `offerId` is the charge's or refund's `post_purchase_offer_id` metadata, when it has it.
+ */
+async function unbookedOfferPayment(tx: Tx, orgId: string, paymentIntent: string, offerId?: string | null): Promise<boolean> {
+  const t = postPurchaseOffers;
+  const named = offerId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(offerId) ? [eq(t.id, offerId)] : [];
+  const [row] = await tx.select({ id: t.id }).from(t).where(and(
+    eq(t.orgId, orgId), eq(t.providerPaymentId, paymentIntent), ne(t.status, "charged"), ...named)).limit(1);
+  return row !== undefined;
 }
 
 /** The order of a payment intent, locked. Null when there is none. Throws while its payment is pending: nothing is captured to refund against yet. */

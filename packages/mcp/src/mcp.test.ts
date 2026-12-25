@@ -220,7 +220,12 @@ describe("operator MCP server", () => {
         idempotencyKey: `mcp-canary-${id}`, status: PLANTED_STATUSES[i % 2], executor: "commerce", approval: "person", approverId: "p", decisionNote: "CANARY<note>", reason: "CANARY<reason>",
         outcome: { ok: true }, expiresAt: new Date(Date.now() + 3_600_000),
       });
-      if (action !== "cm.shop.secret_set") canariesPlanted.push(...canaries); // a secret's reference is withheld from everyone
+      if (action === "cm.shipping.managed_wallet_add") {
+        // Stripe customer and payment-method references are withheld from everyone (src/governance/http.ts visibleParams).
+        canariesPlanted.push(...canaries.filter((c) => !c.includes("|params.stripeCustomerId|") && !c.includes("|params.paymentMethodReference|")));
+      } else if (action !== "cm.shop.secret_set") {
+        canariesPlanted.push(...canaries); // a secret's reference is withheld from everyone
+      }
     }
     const text = await approvalsSeen();
     assert.ok(text.includes("cm.return.decline"), "the agent lists the requests");

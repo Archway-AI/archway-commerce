@@ -12,7 +12,7 @@
 // The error's wording and its extensions are the ones Shopify sends (shopify.dev, "Manage access scopes", troubleshooting ACCESS_DENIED).
 // A scope list is "any of": the field opens when the token holds one of them. A write scope grants its read scope (scopes.ts `expand`).
 import { GraphQLError, getNamedType, isObjectType } from "graphql";
-import type { GraphQLSchema } from "graphql";
+import type { GraphQLField, GraphQLSchema } from "graphql";
 import { parseAdminGid } from "../admin-graphql/gids.ts";
 import { FULFILLMENT_ORDER_WRITE_SCOPES, satisfies } from "./scopes.ts";
 
@@ -67,6 +67,8 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   // selling plan groups (SUB-APP-OWNERSHIP2). A group's products and variants are read with read_products, as anywhere else.
   SellingPlanGroup: PURCHASE_OPTIONS, SellingPlan: PURCHASE_OPTIONS, SellingPlanRecurringBillingPolicy: PURCHASE_OPTIONS,
   SellingPlanRecurringDeliveryPolicy: PURCHASE_OPTIONS, SellingPlanFixedPricingPolicy: PURCHASE_OPTIONS, SellingPlanPricingPolicyPercentageValue: PURCHASE_OPTIONS,
+  SellingPlanFixedBillingPolicy: PURCHASE_OPTIONS, SellingPlanFixedDeliveryPolicy: PURCHASE_OPTIONS, SellingPlanCheckoutCharge: PURCHASE_OPTIONS,
+  SellingPlanCheckoutChargePercentageValue: PURCHASE_OPTIONS,
   SellingPlanGroupUserError: OPEN,
   // customer payment methods (CORE-SUB-1)
   CustomerPaymentMethod: PAYMENT_METHODS, CustomerCreditCard: PAYMENT_METHODS,
@@ -76,6 +78,9 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   App: OPEN, AppInstallation: OPEN, AccessScope: OPEN,
   WebhookSubscription: OPEN, WebhookHttpEndpoint: OPEN, WebhookEventBridgeEndpoint: OPEN, WebhookPubSubEndpoint: OPEN,
   QueryRoot: OPEN, Mutation: OPEN, Job: OPEN,
+  // Bulk operations (db/0894) and their staged uploads: open, because what an operation reads or writes is checked field by field against the
+  // caller's scopes when it is submitted (src/bulk-operations/inner.ts), and the worker runs it with no more than those scopes.
+  BulkOperation: OPEN, StagedMediaUploadTarget: OPEN, StagedUploadParameter: OPEN,
 };
 
 /** What each mutation needs. The three fulfillment scopes are alternatives, as Shopify's are. */
@@ -95,6 +100,12 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   fulfillmentOrderSubmitFulfillmentRequest: FULFILLMENT_ORDER_WRITE_SCOPES,
   fulfillmentOrderAcceptFulfillmentRequest: ["write_assigned_fulfillment_orders"],
   fulfillmentOrderRejectFulfillmentRequest: ["write_assigned_fulfillment_orders"],
+  // The service changes or removes its own service, and answers a cancellation request or closes a fulfilment order as incomplete; the merchant asks.
+  fulfillmentServiceUpdate: ["write_fulfillments"], fulfillmentServiceDelete: ["write_fulfillments"],
+  fulfillmentOrderSubmitCancellationRequest: FULFILLMENT_ORDER_WRITE_SCOPES,
+  fulfillmentOrderAcceptCancellationRequest: ["write_assigned_fulfillment_orders"],
+  fulfillmentOrderRejectCancellationRequest: ["write_assigned_fulfillment_orders"],
+  fulfillmentOrderClose: ["write_assigned_fulfillment_orders"],
   // tagsAdd and tagsRemove need the scope of the tagged resource: see TAGGABLE. metafieldsSet the scopes of its owners: see METAFIELD_WRITERS.
   tagsAdd: OPEN, tagsRemove: OPEN, metafieldsSet: OPEN,
   // An app uses its own installation and subscriptions: no scope. (Which topics it may subscribe to is checked by the subscribe action.)
@@ -113,6 +124,8 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   sellingPlanGroupCreate: ["write_purchase_options"], sellingPlanGroupUpdate: ["write_purchase_options"], sellingPlanGroupDelete: ["write_purchase_options"],
   sellingPlanGroupAddProducts: ["write_purchase_options"], sellingPlanGroupRemoveProducts: ["write_purchase_options"],
   sellingPlanGroupAddProductVariants: ["write_purchase_options"], sellingPlanGroupRemoveProductVariants: ["write_purchase_options"],
+  // Bulk operations: the inner query or mutation is held to the caller's scopes at submission, so the outer mutations need none of their own.
+  bulkOperationRunQuery: OPEN, bulkOperationRunMutation: OPEN, bulkOperationCancel: OPEN, stagedUploadsCreate: OPEN,
 };
 
 /** The scopes tagsAdd and tagsRemove need, by the type of the id they are given. */
@@ -158,27 +171,28 @@ export function accessDenied(fieldName: string, need: readonly string[]): GraphQ
 type Resolver = (source: unknown, args: any, ctx: any, info: any) => unknown;
 type GrantCtx = { credential?: { app?: { scopes: ReadonlySet<string> } } };
 
+/** The scopes a field of `typeName` needs before it runs ([] for none). The guard below checks it as the field resolves; a bulk operation checks its inner query with it before the query is stored. */
+export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown>): readonly string[] {
+  if (typeName === "Mutation") return MUTATION_NEEDS[field.name] ?? ["__unlisted_mutation__"];
+  // A payload's fields are checked like any other field: the mutation was allowed, what it returns is read with the reader's scopes.
+  let returned = getNamedType(field.type);
+  // A connection needs what its nodes need.
+  if (isObjectType(returned) && /Connection$/.test(returned.name)) returned = getNamedType(returned.getFields().nodes?.type ?? returned);
+  // An order's metafield follows order access. The personal-data guard also requires customer access.
+  // metafieldsSet's payload holds only what the caller just wrote, each owner of which METAFIELD_WRITERS already checked.
+  const need = typeName === "Order" && field.name === "metafield" ? ORDERS
+    : typeName === "MetafieldsSetPayload" && field.name === "metafields" ? OPEN
+    : TYPE_NEEDS[returned.name] ?? OPEN;
+  return need.length && sameScopes(need, TYPE_NEEDS[typeName] ?? OPEN) ? OPEN : need;
+}
+
 /** Sets a checking resolver on every field of `schema` that needs scopes. `defaultResolver` runs a field that has none of its own. */
 export function installScopeGuard(schema: GraphQLSchema, defaultResolver: Resolver): void {
   for (const type of Object.values(schema.getTypeMap())) {
     if (!isObjectType(type) || type.name.startsWith("__")) continue;
-    const parentNeed = TYPE_NEEDS[type.name] ?? OPEN;
     for (const field of Object.values(type.getFields())) {
       const inner: Resolver = (field.resolve as Resolver | undefined) ?? defaultResolver;
-      let need: readonly string[] = OPEN;
-      if (type.name === "Mutation") need = MUTATION_NEEDS[field.name] ?? ["__unlisted_mutation__"];
-      else {
-        // A payload's fields are checked like any other field: the mutation was allowed, what it returns is read with the reader's scopes.
-        let returned = getNamedType(field.type);
-        // A connection needs what its nodes need.
-        if (isObjectType(returned) && /Connection$/.test(returned.name)) returned = getNamedType(returned.getFields().nodes?.type ?? returned);
-        // An order's metafield follows order access. The personal-data guard also requires customer access.
-        // metafieldsSet's payload holds only what the caller just wrote, each owner of which METAFIELD_WRITERS already checked.
-        need = type.name === "Order" && field.name === "metafield" ? ORDERS
-          : type.name === "MetafieldsSetPayload" && field.name === "metafields" ? OPEN
-          : TYPE_NEEDS[returned.name] ?? OPEN;
-        if (need.length && sameScopes(need, parentNeed)) need = OPEN;
-      }
+      const need = fieldNeed(type.name, field);
       const byId = type.name === "QueryRoot" && (field.name === "node" || field.name === "nodes");
       const tagged = type.name === "Mutation" && (field.name === "tagsAdd" || field.name === "tagsRemove");
       const metafieldWrite = type.name === "Mutation" && field.name === "metafieldsSet";

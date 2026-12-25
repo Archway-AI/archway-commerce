@@ -39,7 +39,9 @@ export const fulfillmentOrdersOf = (db: Queryable, _orgId: string, order: OrderR
 
 /** An order edit as the API shows it. `balanceMinor` is what it left to settle when it was committed (positive: owed; negative: refundable); null for an edit made before db/0287. */
 export const editView = (e: typeof orderEdits.$inferSelect) => ({
-  id: e.id, by: e.actor, note: e.note, changes: e.changes.map(({ grossMinor: _, taxChangeMinor: __, ...c }) => c), priceDifferenceMinor: e.priceDifferenceMinor.toString(), taxDifferenceMinor: e.taxDifferenceMinor.toString(), created: e.createdAt.toISOString(),
+  id: e.id, by: e.actor, note: e.note, changes: e.changes.map(({ grossMinor: _, taxChangeMinor: __, ...c }) => c),
+  shippingChanges: e.shippingChanges ?? [],
+  priceDifferenceMinor: e.priceDifferenceMinor.toString(), shippingDifferenceMinor: e.shippingDifferenceMinor.toString(), taxDifferenceMinor: e.taxDifferenceMinor.toString(), created: e.createdAt.toISOString(),
   notifyCustomer: e.notifyCustomer, balanceMinor: e.balanceMinor === null ? null : e.balanceMinor.toString(), paymentUrl: e.paymentUrl,
   paidMinor: (e.allocatedPaidMinor ?? e.paidMinor).toString(), paidAt: e.paidAt ? e.paidAt.toISOString() : null, paidBy: e.paidBy,
 });

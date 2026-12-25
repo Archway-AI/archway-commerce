@@ -4,8 +4,8 @@ import { withTx, type Db, type Tx } from "../db/client.ts";
 import { shops } from "../db/schema.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 
-type UsageWindow = { from: string; to: string };
-type ShopUsage = {
+export type UsageWindow = { from: string; to: string };
+export type ShopUsage = {
   orgId: string;
   handle: string | null;
   myshopifyDomain: string | null;
@@ -16,7 +16,7 @@ type ShopUsage = {
   apps: { installed: number; platform: number };
   /** Labels the platform paid for and bills the shop (db/0870, platform_consolidated). Absent when the window has none. */
   shippingLabels?: {
-    purchasedCount: number; voidedCount: number;
+    purchasedCount: number; voidedCount: number; adjustmentCount: number;
     carrierCostMinor: Record<string, string>; platformFeeMinor: Record<string, string>; billedMinor: Record<string, string>;
   };
 };
@@ -31,7 +31,7 @@ function instant(values: string[] | undefined): Date | null {
   return new Date(day).toISOString().startsWith(day) ? date : null;
 }
 
-async function readUsage(tx: Tx, { from, to }: UsageWindow, orgId?: string): Promise<ShopUsage[]> {
+export async function readUsage(tx: Tx, { from, to }: UsageWindow, orgId?: string): Promise<ShopUsage[]> {
   const result = await tx.execute<ShopUsage & { shippingLabels: ShopUsage["shippingLabels"] | null }>(sql`
     select s.org_id as "orgId", s.handle, s.myshopify_domain as "myshopifyDomain", s.disabled_at is null as active,
       (select jsonb_build_object('count', coalesce(sum(n), 0), 'gmvMinorByCurrency', coalesce(jsonb_object_agg(currency, gmv), '{}'::jsonb))
@@ -45,9 +45,9 @@ async function readUsage(tx: Tx, { from, to }: UsageWindow, orgId?: string): Pro
       (select jsonb_build_object('installed', count(*), 'platform', count(a.platform_app_id))
        from base.cm__app_installations i join base.cm__apps a on a.org_id = i.org_id and a.id = i.app_id
        where i.org_id = s.org_id and i.uninstalled_at is null) as apps,
-      (select jsonb_build_object('purchasedCount', sum(purchased), 'voidedCount', sum(voided), 'carrierCostMinor', jsonb_object_agg(currency, cost),
+      (select jsonb_build_object('purchasedCount', sum(purchased), 'voidedCount', sum(voided), 'adjustmentCount', sum(adjusted), 'carrierCostMinor', jsonb_object_agg(currency, cost),
           'platformFeeMinor', jsonb_object_agg(currency, fee), 'billedMinor', jsonb_object_agg(currency, billed))
-        from (select currency, count(*) filter (where entry_type = 'purchase') as purchased, count(*) filter (where entry_type = 'void_refund') as voided,
+        from (select currency, count(*) filter (where entry_type = 'purchase') as purchased, count(*) filter (where entry_type = 'void_refund') as voided, count(*) filter (where entry_type = 'carrier_adjustment') as adjusted,
                 sum(carrier_cost_minor)::text as cost, sum(platform_fee_minor)::text as fee, sum(billed_minor)::text as billed
               from base.cm__shipping_label_ledger where org_id = s.org_id and billing_mode = 'platform_consolidated'
                 and created_at >= ${from} and created_at < ${to}

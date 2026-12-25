@@ -18,11 +18,16 @@ export function registerMetricsRoutes(app: Hono, kit: AdminKit): void {
     if (from >= to) throw new WriteError(400, "from must be before to");
     const basis = c.req.query("trafficBasis");
     if (basis !== undefined && !(TRAFFIC_BASES as readonly string[]).includes(basis)) throw new WriteError(400, `trafficBasis must be one of ${TRAFFIC_BASES.join(", ")}`);
+    const includeOperationsRaw = c.req.query("includeOperations");
+    if (includeOperationsRaw !== undefined && includeOperationsRaw !== "true" && includeOperationsRaw !== "false") {
+      throw new WriteError(400, "includeOperations must be true or false");
+    }
+    const includeOperations = includeOperationsRaw !== "false";
     const window = { from, to };
     const [metrics, operations] = await Promise.all([
       readMetrics(db, orgId, window, { basis: basis as TrafficBasis | undefined }),
-      readOperations(db, orgId, window),
+      includeOperations ? readOperations(db, orgId, window) : Promise.resolve(undefined),
     ]);
-    return { from: from.toISOString(), to: to.toISOString(), available: METRICS, metrics, operations };
+    return { from: from.toISOString(), to: to.toISOString(), available: METRICS, metrics, ...(operations !== undefined ? { operations } : {}) };
   }));
 }

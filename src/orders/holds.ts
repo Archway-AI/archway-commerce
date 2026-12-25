@@ -19,6 +19,7 @@ import { assertKnownKeys, WriteError } from "../admin/input.ts";
 import type { UserErrorEntry } from "../admin/input.ts";
 import { cancelOrder, lockCartOf } from "../checkout/orders.ts";
 import { issueCardsForOrder, settleVoidedCardsOnRelease } from "../giftcards/products.ts";
+import { issueDigitalGrants } from "../digital/store.ts";
 import { logger } from "../ops/log.ts";
 import { processPaidOrder } from "./processing.ts";
 
@@ -110,6 +111,7 @@ export async function resolveHold(db: Db, orgId: string, ref: string, input: { r
     if (input.resolution === "released") {
       await settleVoidedCardsOnRelease(tx, after); // the cards the hold voided: restored, or disabled for good when the order had a refund meanwhile
       await issueCardsForOrder(tx, after);
+      await issueDigitalGrants(tx, after);
       await processPaidOrder(tx, after);
       const [released] = await tx.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
       return released;

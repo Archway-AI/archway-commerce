@@ -19,13 +19,32 @@ import { AddressBook } from "./address-book.tsx";
 import { ConsentTaxCard } from "./consent-tax-card.tsx";
 import { CustomerHeaderActions, customerName } from "./customer-depth.tsx";
 import { CustomerNotesCard, CustomerTagsCard, PrivacyActions } from "./customer-actions.tsx";
+import {
+  CustomerMetafieldsCard,
+  type CustomerMetafieldDefinition,
+  type CustomerMetafieldItem,
+} from "./customer-metafields-card.tsx";
 import { StoreCreditCard } from "./store-credit-card.tsx";
 import { TimelineCard } from "./timeline-card.tsx";
 
 export const metadata: Metadata = { title: "Customer" };
 export const dynamic = "force-dynamic";
 
-type CustomerDetailPayload = (EngineCustomer & Partial<CustomerRecord>) | { id: string; redacted: true; version?: number };
+type SavedPaymentMethodView = {
+  id: string;
+  provider: string;
+  brand: string;
+  last4: string;
+  expMonth: number;
+  expYear: number;
+  cardholderName: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+};
+
+type CustomerDetailPayload =
+  | (EngineCustomer & Partial<CustomerRecord> & { paymentMethods?: SavedPaymentMethodView[] })
+  | { id: string; redacted: true; version?: number };
 
 function asCustomerRecord(data: CustomerDetailPayload | null): CustomerRecord | null {
   if (!data || ("redacted" in data && data.redacted)) return null;
@@ -38,27 +57,41 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
   const { id } = await params;
   const now = new Date();
 
-  const [detailRes, contractsRes, list, rawTimeZone] = await Promise.all([
+  const [detailRes, ordersByCustomerRes, contractsRes, list, rawTimeZone, mfDefsRes, mfValsRes] = await Promise.all([
     engineOrgFetch<CustomerDetailPayload>(session, `/customers/${encodeURIComponent(id)}`),
+    engineOrgFetch<OrderListResponse>(session, `/orders?customer_id=${encodeURIComponent(id)}&limit=50`),
     engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, `/subscription-contracts?customerId=${encodeURIComponent(id)}`),
     loadCustomers(session, {}),
     getShopTimezone(session),
+    engineOrgFetch<{ definitions: CustomerMetafieldDefinition[] }>(session, "/metafield-definitions?ownerType=CUSTOMER"),
+    engineOrgFetch<{ metafields: CustomerMetafieldItem[] }>(session, `/metafields?ownerType=CUSTOMER&ownerId=${encodeURIComponent(id)}`),
   ]);
+  const customerMetafieldDefs = mfDefsRes.ok ? mfDefsRes.data.definitions : [];
+  const customerMetafieldVals = mfValsRes.ok ? mfValsRes.data.metafields : [];
   const timeZone = safeTimeZone(rawTimeZone);
   const rawCustomer = detailRes.ok ? detailRes.data : null;
   const redacted = Boolean(rawCustomer && "redacted" in rawCustomer && rawCustomer.redacted);
   const customer: EngineCustomer | null = rawCustomer && !redacted ? (rawCustomer as EngineCustomer) : null;
   const depth = asCustomerRecord(rawCustomer);
   const privacyRequests: PrivacyRequestRecord[] = customer?.privacyRequests ?? [];
+  const paymentMethods: SavedPaymentMethodView[] =
+    rawCustomer && !redacted && "paymentMethods" in rawCustomer && Array.isArray(rawCustomer.paymentMethods)
+      ? rawCustomer.paymentMethods
+      : [];
   const canManagePrivacy = session.principal.role === "owner";
   const known: EngineCustomer | null = redacted ? null : customer ?? (list.items.find((c) => c.id === id) as EngineCustomer | undefined) ?? null;
   const email = known?.email ?? "";
   const name = known && !known.redacted ? fullName(known) : "Customer";
-  const ordersRes = email
-    ? await engineOrgFetch<OrderListResponse>(session, `/orders?email=${encodeURIComponent(email)}&limit=50`)
-    : null;
-  const orders = (ordersRes?.ok ? ordersRes.data.orders : [])
-    .filter((o) => o.email.toLowerCase() === email.toLowerCase() && o.status !== "cancelled")
+  // Use the parallel customer_id lookup when populated; fall back to email only for guest-placed orders or an older engine.
+  let rawOrders = ordersByCustomerRes.ok ? ordersByCustomerRes.data.orders : [];
+  if (rawOrders.length === 0 && email && (!ordersByCustomerRes.ok || (known?.ordersCount ?? 1) > 0)) {
+    const emailOrdersRes = await engineOrgFetch<OrderListResponse>(session, `/orders?email=${encodeURIComponent(email)}&limit=50`);
+    if (emailOrdersRes.ok) {
+      rawOrders = emailOrdersRes.data.orders.filter((o) => o.email.toLowerCase() === email.toLowerCase());
+    }
+  }
+  const orders = rawOrders
+    .filter((o) => o.status !== "cancelled")
     .sort((a, b) => b.created.localeCompare(a.created));
   const contracts = contractsRes.ok ? contractsRes.data.contracts : [];
   const currency = orders[0]?.currency ?? known?.currency ?? session.principal.currency;
@@ -73,7 +106,7 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
 
   // Fallback timeline when the full customer record is unavailable (e.g. redacted).
   const timeline = [
-    ...orders.map((o) => ({ at: o.created, text: <>Order <Link href={`/orders/${o.number}`} className="font-medium underline">#{o.number}</Link> was placed for {formatMoney(o.totals.totalMinor, o.currency)}.</> })),
+    ...orders.map((o) => ({ at: o.created, text: <>Order <Link href={`/orders/${o.number}`} prefetch={false} className="font-medium underline">#{o.number}</Link> was placed for {formatMoney(o.totals.totalMinor, o.currency)}.</> })),
     ...(since ? [{ at: since, text: <>{name} became a customer.</> }] : []),
   ].sort((a, b) => b.at.localeCompare(a.at));
   const days: { heading: string; items: typeof timeline }[] = [];
@@ -87,7 +120,6 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
   return (
     <Page
       title={name}
-      titleInContent
       primary={!redacted && <CustomerHeaderActions id={id} />}
       breadcrumb={[{ label: "Customers", href: "/customers" }]}
       subtitle={[location, since ? customerFor(since, now) : ""].filter(Boolean).join(" · ")}
@@ -110,7 +142,7 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
                   <div className="space-y-0.5">
                     <p className="flex flex-wrap items-center gap-2">
-                      <Link href={`/orders/${last.number}`} className="font-semibold text-fg hover:underline">#{last.number}</Link>
+                      <Link href={`/orders/${last.number}`} prefetch={false} className="font-semibold text-fg hover:underline">#{last.number}</Link>
                       <PaymentBadge status={last.financialStatus} />
                       <FulfillmentBadge status={last.fulfillmentStatus} />
                     </p>
@@ -128,7 +160,7 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
                 <ul className="divide-y divide-line text-[13px]">
                   {contracts.map((c) => (
                     <li key={c.id} className="flex items-center justify-between gap-2 py-2">
-                      <Link href={`/subscriptions/${c.id}`} className="font-medium text-fg hover:underline">
+                      <Link href={`/subscriptions/${c.id}`} prefetch={false} className="font-medium text-fg hover:underline">
                         Every {c.billing.intervalCount} {c.billing.interval.toLowerCase()}
                       </Link>
                       <span className="text-xs text-muted">{c.status.replace(/_/g, " ").toLowerCase()} · next billing {relativeDate(c.nextBillingAt, now, timeZone)}</span>
@@ -142,6 +174,12 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
               <>
                 <AddressBook customerId={depth.id} addresses={depth.addresses} />
                 <StoreCreditCard key={depth.id} customerId={depth.id} customerName={customerName(depth)} timeZone={timeZone} />
+                <CustomerMetafieldsCard
+                  customerId={depth.id}
+                  definitions={customerMetafieldDefs}
+                  values={customerMetafieldVals}
+                  canEdit={session.principal.role === "owner" || session.principal.role === "staff"}
+                />
                 <TimelineCard customerId={depth.id} timeZone={timeZone} />
               </>
             ) : (
@@ -221,6 +259,29 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
                   initialNote={customer?.note ?? known?.note ?? null}
                   initialVersion={customer?.version ?? known?.version ?? 1}
                 />
+                <Card title="Payment methods">
+                  {paymentMethods.length === 0 ? (
+                    <p className="text-xs text-muted">No saved payment methods on file.</p>
+                  ) : (
+                    <ul className="divide-y divide-line text-[13px]" data-testid="customer-payment-methods">
+                      {paymentMethods.map((pm) => (
+                        <li key={pm.id} className="flex items-center justify-between gap-2 py-2 first:pt-0 last:pb-0">
+                          <div className="min-w-0">
+                            <p className="font-medium text-fg">
+                              {pm.brand} •••• {pm.last4}
+                            </p>
+                            <p className="text-xs text-muted">
+                              Expires {String(pm.expMonth).padStart(2, "0")}/{pm.expYear} · {pm.provider}
+                            </p>
+                          </div>
+                          <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${pm.revokedAt ? "bg-surface-strong text-muted" : "bg-surface-strong text-fg"}`}>
+                            {pm.revokedAt ? "Revoked" : "Active"}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </Card>
               </>
             )}
             <PrivacyActions

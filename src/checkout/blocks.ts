@@ -97,7 +97,7 @@ function readContent(value: unknown, field: string) {
     }
     case "upsell_offer": {
       const offer = fields(data, {
-        heading: plain(100), ctaLabel: plain(40),
+        heading: plain(100), ctaLabel: plain(40), mode: optional(oneOf("new_checkout", "one_click_order_amend")),
         variantIds: (ids, path) => {
           if (!Array.isArray(ids) || !ids.length || ids.length > 3) throw invalid(path, "Select one to three variants");
           const unique = new Set(ids.map((id: unknown) => {
@@ -162,7 +162,7 @@ function readContent(value: unknown, field: string) {
 }
 
 type Content = ReturnType<typeof readContent>;
-type Placement = { id: string; slot: BlockSlot; order: number; enabled: boolean };
+type Placement = { id: string; slot: BlockSlot; order: number; enabled: boolean; appId?: string };
 type Experiment = { experimentId: string; sourceApp?: string };
 export type Selected = Placement & Content & {
   suppliedBy?: string;
@@ -192,6 +192,9 @@ function checkSurface(content: Content, slot: BlockSlot, field: string, provider
   if (content.type === "upsell_offer" && slot === "order_status_after_details") {
     throw invalid(field, "Use a checkout or thank-you slot for an offer");
   }
+  if (content.type === "upsell_offer" && content.mode === "one_click_order_amend" && slot !== "thank_you_after_details") {
+    throw invalid(field + ".mode", "A one-click offer amends a paid order: it belongs on the thank-you page only");
+  }
 }
 
 export type Provider = Placement & {
@@ -211,9 +214,19 @@ function readProvider(content: Record<string, unknown>, placement: Placement, pr
 
 
 function readPlacement(input: unknown, prefix: string): CheckoutBlock {
-  const { id, slot, order, enabled, experiment, variants, ...content } = object(input, prefix);
-  const placement = fields({ id, slot, order, enabled }, { id: identifier, slot: oneOf(...BLOCK_SLOTS), order: int32, enabled: bool }, { prefix });
-  if (content.source === "app" && experiment === undefined && variants === undefined) return readProvider(content, placement, prefix);
+  const { id, slot, order, enabled, appId, experiment, variants, ...content } = object(input, prefix);
+  const placementBase = fields({ id, slot, order, enabled }, { id: identifier, slot: oneOf(...BLOCK_SLOTS), order: int32, enabled: bool }, { prefix });
+  if (content.source === "app" && experiment === undefined && variants === undefined) {
+    return readProvider({ ...content, appId }, placementBase, prefix);
+  }
+  let ownerAppId: string | undefined;
+  if (appId !== undefined) {
+    if (typeof appId !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(appId)) {
+      throw invalid(prefix + ".appId", "Use the installed app UUID");
+    }
+    ownerAppId = appId;
+  }
+  const placement: Placement = ownerAppId ? { ...placementBase, appId: ownerAppId } : placementBase;
   const metadata = { experimentId: identifier, sourceApp: optional(identifier) };
   const path = prefix + ".experiment";
   if (variants === undefined) {
@@ -378,7 +391,7 @@ export function renderCheckoutBlocks(selected: Selected[], slot: BlockSlot, poli
             origins.add(new URL(item.image).origin);
             image = `<img src="${esc(item.image)}" alt="" width="48" height="48">`;
           }
-          return `<li>${image}<span>${esc(item.label ?? "")} · ${esc(item.price ?? "")}</span><button type="button" data-offer="${item.proof}">${esc(block.ctaLabel)}</button></li>`;
+          return `<li>${image}<span>${esc(item.label ?? "")} · ${esc(item.price ?? "")}</span><button type="button" data-offer="${item.proof}"${item.oneClick ? " data-one-click" : ""}>${esc(block.ctaLabel)}</button></li>`;
         });
         markup.push(`<section ${attr} class="box block-offer"><h2>${esc(block.heading)}</h2><ul>${rows.join("")}</ul><p role="status"></p></section>`);
         break;

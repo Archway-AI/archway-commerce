@@ -5,12 +5,13 @@
 //   cancel      what has not been received goes back to the origin's on hand and leaves the destination's incoming (movement_canceled).
 // Stock in transit is therefore counted once, as incoming at the destination. Every move is a ledger row; each change queues `inventory_transfers/<verb>`.
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { userError, WriteError } from "../admin/input.ts";
 import type { Db, Tx } from "../db/client.ts";
-import { inventoryTransferLines, inventoryTransfers, outbox, shops } from "../db/schema.ts";
+import { inventoryShipments, inventoryTransferLines, inventoryTransfers, outbox, shops } from "../db/schema.ts";
 import { requireVersion } from "../admin/catalog.ts";
 import { lockLevels, move, queueLevelEvents, requireLocation, requireStocked } from "./ledger.ts";
+import { moveUnavailableReceived } from "./receipt.ts";
 import type { transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
 
 type Transfer = typeof inventoryTransfers.$inferSelect;
@@ -30,25 +31,32 @@ export function transferView(t: Transfer, lines: Line[]) {
   };
 }
 
-async function linesOf(tx: Tx | Db, orgId: string, transferId: string) {
+export async function linesOf(tx: Tx | Db, orgId: string, transferId: string) {
   return tx.select().from(inventoryTransferLines).where(and(eq(inventoryTransferLines.orgId, orgId), eq(inventoryTransferLines.transferId, transferId)))
     .orderBy(asc(inventoryTransferLines.variantId));
 }
 
-async function lockTransfer(tx: Tx, orgId: string, id: string) {
+export async function lockTransfer(tx: Tx, orgId: string, id: string) {
   const [t] = await tx.select().from(inventoryTransfers).where(and(eq(inventoryTransfers.orgId, orgId), eq(inventoryTransfers.id, id))).for("update");
   if (!t) throw new WriteError(404, "Transfer not found");
   return t;
 }
 
-async function queue(tx: Tx, orgId: string, verb: string, t: Transfer, lines: Line[]) {
+export async function queue(tx: Tx, orgId: string, verb: string, t: Transfer, lines: Line[]) {
   await tx.insert(outbox).values({ orgId, id: randomUUIDv7(), topic: `inventory_transfers/${verb}`, payload: transferView(t, lines) });
 }
 
-async function bump(tx: Tx, orgId: string, t: Transfer, set: Partial<Transfer>) {
+export async function bump(tx: Tx, orgId: string, t: Transfer, set: Partial<Transfer>) {
   const [row] = await tx.update(inventoryTransfers).set({ ...set, version: t.version + 1 })
     .where(and(eq(inventoryTransfers.orgId, orgId), eq(inventoryTransfers.id, t.id))).returning();
   return row;
+}
+
+/** A transfer that has shipments is shipped, received and re-lined by them (src/inventory/shipments.ts), not as a whole. */
+async function refuseIfShipments(tx: Tx, orgId: string, id: string, what: string) {
+  const [open] = await tx.select({ id: inventoryShipments.id }).from(inventoryShipments)
+    .where(and(eq(inventoryShipments.orgId, orgId), eq(inventoryShipments.transferId, id), sql`${inventoryShipments.status} <> 'CANCELED'`)).limit(1);
+  if (open) throw userError(409, ["id"], `This transfer has shipments; ${what} through them`, "INVALID_TRANSFER_STATUS");
 }
 
 async function checkLines(tx: Tx, orgId: string, originId: string, destinationId: string, items: { inventoryItemId: string; quantity: number }[]) {
@@ -77,6 +85,7 @@ export async function updateTransfer(tx: Tx, orgId: string, id: string, expected
   const t = await lockTransfer(tx, orgId, id);
   requireVersion(expected, t.version);
   if (t.status !== "draft") throw userError(409, ["id"], "Only a draft transfer can be edited", "INVALID_TRANSFER_STATUS");
+  if (input.lineItems) await refuseIfShipments(tx, orgId, id, "change its lines");
   const origin = input.originLocationId ?? t.originLocationId;
   const destination = input.destinationLocationId ?? t.destinationLocationId;
   if (origin === destination) throw userError(400, ["input", "destinationLocationId"], "The origin and destination must be different locations", "INVALID");
@@ -100,6 +109,7 @@ export async function shipTransfer(tx: Tx, orgId: string, id: string, expected: 
   const t = await lockTransfer(tx, orgId, id);
   if (expected !== undefined) requireVersion(expected, t.version);
   if (t.status !== "draft") throw userError(409, ["id"], "Only a draft transfer can be shipped", "INVALID_TRANSFER_STATUS");
+  await refuseIfShipments(tx, orgId, id, "ship it");
   const lines = await linesOf(tx, orgId, id);
   const byVariant = await requireStocked(tx, orgId, lines.map((l) => l.variantId), ["id"]);
   await requireLocation(tx, orgId, t.originLocationId, ["originLocationId"]);
@@ -125,14 +135,15 @@ export async function receiveTransfer(tx: Tx, orgId: string, id: string, expecte
   const t = await lockTransfer(tx, orgId, id);
   if (expected !== undefined) requireVersion(expected, t.version);
   if (t.status !== "in_transit" && t.status !== "in_progress") throw userError(409, ["id"], "Only a transfer in transit can be received", "INVALID_TRANSFER_STATUS");
+  await refuseIfShipments(tx, orgId, id, "receive it");
   const lines = await linesOf(tx, orgId, id);
   const outstanding = (l: Line) => l.shippedQuantity - l.receivedQuantity - l.rejectedQuantity;
-  const wanted = input.lineItems ?? lines.filter((l) => outstanding(l) > 0).map((l) => ({ transferLineItemId: l.id, quantity: outstanding(l), reason: "ACCEPTED" as const }));
+  const wanted = input.lineItems ?? lines.filter((l) => outstanding(l) > 0).map((l) => ({ transferLineItemId: l.id, quantity: outstanding(l), damaged: 0, qualityControl: 0, reason: "ACCEPTED" as const }));
   const byId = new Map(lines.map((l) => [l.id, l]));
   for (const [i, w] of wanted.entries()) {
     const l = byId.get(w.transferLineItemId);
     if (!l) throw userError(404, ["input", "lineItems", i, "transferLineItemId"], "The transfer line was not found", "TRANSFER_LINE_ITEM_NOT_FOUND");
-    if (w.quantity > outstanding(l)) throw userError(409, ["input", "lineItems", i, "quantity"], `Only ${outstanding(l)} units are still on their way`, "INVALID_QUANTITY_TOO_HIGH");
+    if (w.quantity + w.damaged + w.qualityControl > outstanding(l)) throw userError(409, ["input", "lineItems", i, "quantity"], `Only ${outstanding(l)} units are still on their way`, "INVALID_QUANTITY_TOO_HIGH");
   }
   if (!wanted.length) throw userError(409, ["input", "lineItems"], "Nothing is on its way", "INVALID_QUANTITY_TOO_LOW");
   const byVariant = await requireStocked(tx, orgId, lines.map((l) => l.variantId), ["id"]);
@@ -147,9 +158,14 @@ export async function receiveTransfer(tx: Tx, orgId: string, id: string, expecte
       variantId: l.variantId, locationId: t.destinationLocationId, reason: "movement_received", refType: "transfer_receipt", refId: receipt,
       onHand: accepted ? w.quantity : 0, incoming: -w.quantity, note: `transfer #T${t.number}${accepted ? "" : " (rejected)"}`, actor, path: ["input", "lineItems", i, "quantity"],
     });
-    await tx.update(inventoryTransferLines).set(accepted ? { receivedQuantity: l.receivedQuantity + w.quantity } : { rejectedQuantity: l.rejectedQuantity + w.quantity })
-      .where(and(eq(inventoryTransferLines.orgId, orgId), eq(inventoryTransferLines.id, l.id)));
-    byId.set(l.id, accepted ? { ...l, receivedQuantity: l.receivedQuantity + w.quantity } : { ...l, rejectedQuantity: l.rejectedQuantity + w.quantity });
+    await moveUnavailableReceived(tx, orgId, levels, {
+      variantId: l.variantId, locationId: t.destinationLocationId, damaged: w.damaged, qualityControl: w.qualityControl, refType: "transfer_receipt", refId: receipt,
+      note: `transfer #T${t.number}`, actor, path: ["input", "lineItems", i, "quantity"],
+    });
+    // Damaged and quality control units have arrived, so they count as received; they just are not sellable.
+    const next = { receivedQuantity: l.receivedQuantity + (accepted ? w.quantity : 0) + w.damaged + w.qualityControl, rejectedQuantity: l.rejectedQuantity + (accepted ? 0 : w.quantity) };
+    await tx.update(inventoryTransferLines).set(next).where(and(eq(inventoryTransferLines.orgId, orgId), eq(inventoryTransferLines.id, l.id)));
+    byId.set(l.id, { ...l, ...next });
   }
   const done = [...byId.values()].every((l) => outstanding(l) === 0);
   const row = await bump(tx, orgId, t, { status: done ? "transferred" : "in_progress", completedAt: done ? new Date() : null });
@@ -180,6 +196,8 @@ export async function cancelTransfer(tx: Tx, orgId: string, id: string, expected
     }
     touched.push(...places.map((p) => `${p.variantId}|${p.locationId}`));
   }
+  await tx.update(inventoryShipments).set({ status: "CANCELED", updatedAt: new Date() })
+    .where(and(eq(inventoryShipments.orgId, orgId), eq(inventoryShipments.transferId, id), sql`${inventoryShipments.status} in ('DRAFT', 'IN_TRANSIT', 'PARTIALLY_RECEIVED')`));
   const row = await bump(tx, orgId, t, { status: "canceled", completedAt: new Date() });
   await queueLevelEvents(tx, orgId, levels, touched);
   await queue(tx, orgId, "cancel", row, lines);
@@ -202,7 +220,10 @@ export async function readTransfers(db: Db, orgId: string, filter: { id?: string
   const rows = await db.select().from(inventoryTransfers).where(and(
     eq(inventoryTransfers.orgId, orgId), filter.id ? eq(inventoryTransfers.id, filter.id) : undefined, status ? eq(inventoryTransfers.status, status) : undefined,
   )).orderBy(desc(inventoryTransfers.number)).limit(Math.min(Math.max(filter.limit, 1), 250));
-  const out = [];
-  for (const t of rows) out.push(transferView(t, await linesOf(db, orgId, t.id)));
-  return out;
+  if (!rows.length) return [];
+  const allLines = await db.select().from(inventoryTransferLines)
+    .where(and(eq(inventoryTransferLines.orgId, orgId), inArray(inventoryTransferLines.transferId, rows.map((t) => t.id))))
+    .orderBy(asc(inventoryTransferLines.variantId));
+  const byTransfer = Map.groupBy(allLines, (l) => l.transferId);
+  return rows.map((t) => transferView(t, byTransfer.get(t.id) ?? []));
 }

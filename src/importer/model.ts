@@ -11,6 +11,8 @@ export type ProductDraft = {
   ref: string; sourceId: string | null; handle: string; title: string; descriptionHtml: string; vendor: string; productType: string; tags: string[];
   status: "active" | "draft" | "archived" | "unlisted"; seoTitle: string | null; seoDescription: string | null;
   category?: { id: string | null; name: string } | null; isGiftCard?: boolean;
+  /** The product's provider tax code (db/0883). Undefined when the source has no such column: the product keeps its own. */
+  taxCode?: string | null;
   variants: VariantDraft[]; media: { src: string; alt: string | null }[]; metafields: MetafieldDraft[]; warnings: string[];
 };
 export type AddressDraft = {
@@ -21,7 +23,8 @@ export type CustomerDraft = {
   ref: string; sourceId: string | null; email: string; firstName: string | null; lastName: string | null; phone: string | null; addresses: AddressDraft[];
   tags?: string[]; note?: string | null; taxExempt?: boolean;
   smsConsent?: { marketingState: string; consentUpdatedAt: string | null } | null;
-  consent: { marketingState: "SUBSCRIBED" | "UNSUBSCRIBED" | "NOT_SUBSCRIBED"; consentUpdatedAt: string | null } | null; warnings: string[];
+  consent: { marketingState: "SUBSCRIBED" | "UNSUBSCRIBED" | "NOT_SUBSCRIBED"; consentUpdatedAt: string | null } | null;
+  metafields?: MetafieldDraft[]; warnings: string[];
 };
 export type DiscountDraft = {
   sourceId?: string | null; method?: "code" | "automatic";
@@ -34,7 +37,7 @@ export type DiscountDraft = {
   active: boolean; warnings: string[];
 };
 /** The body of POST /orders/import (OrderCreateOrderInput's names; money in minor units). */
-export type OrderDraft = { ref: string; body: Record<string, unknown>; warnings: string[] };
+export type OrderDraft = { ref: string; body: Record<string, unknown>; metafields?: MetafieldDraft[]; warnings: string[] };
 
 export type SourceImage = { url: string; alt: string | null; width: number | null; height: number | null };
 export type MenuItemDraft = { title: string; type: string; resourceId: string | null; url: string | null; tags: string[]; items: MenuItemDraft[] };

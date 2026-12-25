@@ -57,7 +57,7 @@ export function refundGroups(
   const requestOf = new Map<string, string>();
   for (const plan of plans) {
     const legs = ((plan.result as { allocation?: { refundId?: string }[] }).allocation ?? []).flatMap((a) => (a.refundId ? [a.refundId] : []));
-    const gifts = new Set(txs.filter((t) => t.kind === "refund" && t.provider === "gift_card" && t.providerEventId === plan.requestId).map((t) => t.id));
+    const gifts = new Set(txs.filter((t) => t.kind === "refund" && (t.provider === "gift_card" || t.provider === "store_credit") && t.providerEventId === plan.requestId).map((t) => t.id));
     for (const r of rows) {
       if (r.id === plan.requestId || legs.includes(r.id) || (r.giftTransactionId !== null && gifts.has(r.giftTransactionId))) requestOf.set(r.id, plan.requestId);
     }
@@ -113,13 +113,16 @@ export function refundParts(
       return [{ key: `${g.key}:${orderLineId}`, orderLineId, quantity, locationId: null, restockType: "return", subtotal: subtractMinor(credit, tax), tax }];
     });
   }
+  const duty = sumMinor(counted.map((r) => r.dutyMinor));
+  const importTax = sumMinor(counted.map((r) => r.importTaxMinor));
   const shipping = sumMinor([...counted.map((r) => r.shippingMinor), ...beyond.map((b) => b.shipping)]);
   const lineTax = sumMinor(lines.map((line) => line.tax));
-  const refundTax = sumMinor([...counted.map((r) => r.taxMinor), ...beyond.map((b) => b.tax)]);
+  const refundTax = sumMinor([...counted.map((r) => r.taxMinor), importTax, ...beyond.map((b) => b.tax)]);
   const otherTax = positiveMinor(subtractMinor(refundTax, lineTax));
-  const unexplained = subtractMinor(amount, ...lines.flatMap((line) => [line.subtotal, line.tax]), shipping, otherTax);
+  const unexplained = subtractMinor(amount, ...lines.flatMap((line) => [line.subtotal, line.tax]), shipping, otherTax, duty);
   return {
     amount, lines,
+    duty: { subtotal: duty, tax: 0n },
     shipping: { subtotal: shipping, tax: shipping > 0n ? otherTax : 0n },
     adjustment: { subtotal: unexplained, tax: shipping > 0n ? 0n : otherTax },
   };
@@ -135,7 +138,7 @@ export function marketRefundLedger(
     return {
       key: group.key,
       live: group.rows.some((r) => r.status === "succeeded"),
-      pending: pending.length ? { amount: sumMinor(pending.map((r) => r.amountMinor)), tax: sumMinor(pending.map((r) => r.taxMinor)) } : undefined,
+      pending: pending.length ? { amount: sumMinor(pending.map((r) => r.amountMinor)), tax: sumMinor(pending.map((r) => sumMinor([r.taxMinor, r.importTaxMinor]))) } : undefined,
       ...refundParts(order, group, lines, states, returns),
       transactions: refundTransactions(group, txRows),
     };
@@ -148,7 +151,7 @@ export function refundTransactions(group: RefundGroup, txs: TransactionRow[]) {
   const latest = new Map<string, TransactionRow>();
   for (const t of txs) {
     if (t.kind !== "refund") continue;
-    if (group.rows.some((r) => (r.giftTransactionId !== null && t.id === r.giftTransactionId) || (r.stripeRefundId !== null && t.provider !== "gift_card" && t.stripeObjectId === r.stripeRefundId)
+    if (group.rows.some((r) => (r.giftTransactionId !== null && t.id === r.giftTransactionId) || (r.stripeRefundId !== null && t.provider !== "gift_card" && t.provider !== "store_credit" && t.stripeObjectId === r.stripeRefundId)
       || t.providerEventId === r.id)) {
       latest.delete(t.stripeObjectId ?? t.id);
       latest.set(t.stripeObjectId ?? t.id, t);

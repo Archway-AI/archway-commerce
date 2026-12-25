@@ -1,4 +1,6 @@
-import type { ShellBreadcrumb, ShellNavGroup, ShellProps } from "@archwayai/ui/shell";
+import type { FrameIconName } from "@archwayai/ui/frame";
+import { findActiveEntry } from "@archwayai/ui/helpers";
+import type { ShellBreadcrumb, ShellNavGroup, ShellNavItem, ShellProps } from "@archwayai/ui/shell";
 import type { Role } from "./session.ts";
 
 type ChildSpec = {
@@ -8,11 +10,13 @@ type ChildSpec = {
   roles?: readonly Role[];
 };
 
+export type AdminNavIconName = FrameIconName | "tag" | "document";
+
 type NavEntrySpec = {
   id: string;
   label: string;
   href: string;
-  icon: string;
+  icon: AdminNavIconName;
   roles: readonly Role[];
   /** A key scope (GET /me `scopes`) that opens the entry to a staff or agent principal; an owner never needs it. */
   scope?: string;
@@ -36,7 +40,7 @@ export const NAV_SPEC: readonly NavGroupSpec[] = [
         id: "orders",
         label: "Orders",
         href: "/orders",
-        icon: "inbox",
+        icon: "box",
         roles: ALL_ROLES,
         children: [
           { id: "drafts", label: "Drafts", href: "/drafts" },
@@ -49,7 +53,7 @@ export const NAV_SPEC: readonly NavGroupSpec[] = [
         id: "products",
         label: "Products",
         href: "/products",
-        icon: "tag",
+        icon: "grid",
         roles: ALL_ROLES,
         children: [
           { id: "collections", label: "Collections", href: "/collections" },
@@ -62,16 +66,16 @@ export const NAV_SPEC: readonly NavGroupSpec[] = [
         id: "customers",
         label: "Customers",
         href: "/customers",
-        icon: "users",
+        icon: "people",
         roles: ALL_ROLES,
         children: [{ id: "segments", label: "Segments", href: "/segments" }],
       },
-      { id: "marketing", label: "Marketing", href: "/marketing", icon: "megaphone", roles: ALL_ROLES },
+      { id: "marketing", label: "Marketing", href: "/marketing", icon: "mail", roles: ALL_ROLES },
       {
         id: "discounts",
         label: "Discounts",
         href: "/discounts",
-        icon: "percent",
+        icon: "tag",
         roles: ALL_ROLES,
         children: [{ id: "checkout-links", label: "Checkout links", href: "/checkout-links", roles: HUMAN_ROLES }],
       },
@@ -79,23 +83,24 @@ export const NAV_SPEC: readonly NavGroupSpec[] = [
         id: "content",
         label: "Content",
         href: "/content",
-        icon: "file-text",
+        icon: "document",
         roles: ALL_ROLES,
         children: [
           { id: "content-pages", label: "Pages", href: "/content/pages" },
           { id: "content-posts", label: "Blog posts", href: "/content/blog-posts" },
           { id: "content-landings", label: "Landing pages", href: "/content/landing-pages" },
           { id: "content-menus", label: "Menus", href: "/content/menus" },
+          { id: "content-metaobjects", label: "Metaobjects", href: "/content/metaobjects" },
           { id: "content-files", label: "Files", href: "/content/files" },
           { id: "content-redirects", label: "URL redirects", href: "/content/redirects" },
         ],
       },
-      { id: "markets", label: "Markets", href: "/markets", icon: "globe", roles: ALL_ROLES },
+      { id: "markets", label: "Markets", href: "/markets", icon: "building", roles: ALL_ROLES },
       {
         id: "finance",
         label: "Finance",
         href: "/finance",
-        icon: "landmark",
+        icon: "receipt",
         roles: ALL_ROLES,
         scope: "finance",
         // Staff reach transactions and disputes from Payouts, the summary and individual orders.
@@ -105,7 +110,7 @@ export const NAV_SPEC: readonly NavGroupSpec[] = [
         id: "analytics",
         label: "Analytics",
         href: "/analytics",
-        icon: "bar-chart-3",
+        icon: "pie",
         roles: ALL_ROLES,
         children: [{ id: "reports", label: "Reports", href: "/reports" }],
       },
@@ -118,19 +123,22 @@ export const NAV_SPEC: readonly NavGroupSpec[] = [
         id: "settings",
         label: "Settings",
         href: "/settings",
-        icon: "settings",
+        icon: "gear",
         roles: HUMAN_ROLES,
       },
-      { id: "approvals", label: "Approvals", href: "/approvals", icon: "shield-check", roles: ["agent"] },
+      { id: "approvals", label: "Approvals", href: "/approvals", icon: "check", roles: ["agent"] },
     ],
   },
 ];
 
-/** Returns the shell's nav groups pre-filtered for the signed-in role (the shell itself never decides authz). */
-export function navForRole(role: Role, scopes: readonly string[] = []): ShellNavGroup[] {
-  const groups: ShellNavGroup[] = [];
+export type AdminNavItem = ShellNavItem & { readonly icon: AdminNavIconName };
+export type AdminNavGroup = ShellNavGroup & { items: AdminNavItem[] };
+
+/** Returns the menu's groups pre-filtered for the signed-in role (the menu itself never decides authz). */
+export function navForRole(role: Role, scopes: readonly string[] = []): AdminNavGroup[] {
+  const groups: AdminNavGroup[] = [];
   for (const group of NAV_SPEC) {
-    const items: ShellNavGroup["items"] = [];
+    const items: AdminNavItem[] = [];
     for (const item of group.items) {
       if (!item.roles.includes(role)) continue;
       if (item.scope !== undefined && role !== "owner" && !scopes.includes(item.scope)) continue;
@@ -261,6 +269,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   "low-stock": "Low stock",
   apps: "Apps",
   develop: "Develop apps",
+  install: "Install from GitHub",
   customer: "Customer notifications",
   staff: "Staff notifications",
   webhooks: "Webhooks",
@@ -283,10 +292,36 @@ export function breadcrumbsForPath(pathname: string): ShellBreadcrumb[] {
     const isLast = index === segments.length - 1;
     // The number in an app's address is an id, which the admin never shows; any other id is not a name a person reads either: its crumb says "Details".
     const isAppId = segments[index - 1] === "apps" && /^\d+$/.test(seg);
-    const label = isAppId ? "App details" : (SEGMENT_LABELS[seg] ?? (ID_SEGMENT.test(seg) ? "Details" : decodeURIComponent(seg)));
+    const isContentMetaobjects = seg === "metaobjects" && segments[index - 1] === "content";
+    const label = isAppId
+      ? "App details"
+      : isContentMetaobjects
+        ? "Metaobjects"
+        : (SEGMENT_LABELS[seg] ?? (ID_SEGMENT.test(seg) ? "Details" : decodeURIComponent(seg)));
     crumbs.push(isLast ? { label } : { label, href: current });
   });
   return crumbs;
+}
+
+/** "packing-slips" is "Packing slips". Anything but plain words is an id, which is not a name a person reads. */
+function wordsOf(segment: string): string {
+  if (!/^[a-z]+([-_][a-z]+)*$/.test(segment)) return "Details";
+  const words = segment.replace(/[-_]/g, " ");
+  return words[0]!.toUpperCase() + words.slice(1);
+}
+
+/** The title bar for an address, shown until the page that is loading gives its own title. */
+export function titleBarForPath(pathname: string, nav: readonly ShellNavGroup[]): { title: string; back?: { label: string; href: string } } {
+  const crumbs = breadcrumbsForPath(pathname);
+  const label = crumbs.at(-1)?.label ?? "Home";
+  // A label the admin did not write is the address itself.
+  const last = pathname.split("/").filter(Boolean).at(-1);
+  const title = last !== undefined && label === decodeURIComponent(last) ? wordsOf(label) : label;
+  const parent = crumbs.at(-2);
+  const entry = findActiveEntry(nav, pathname, { homeHref: "/" });
+  // A page of the menu has no way back, and neither has a page right below Home or Settings.
+  if (!parent?.href || parent.href === "/" || parent.href === "/settings" || entry?.href === pathname) return { title };
+  return { title, back: { label: parent.label, href: parent.href } };
 }
 
 export function roleLabel(role: Role): string {

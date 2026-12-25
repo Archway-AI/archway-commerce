@@ -10,6 +10,7 @@ import type { GraphQLFormattedError } from "graphql";
 import type { Context, MiddlewareHandler } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { html } from "../http/html.ts";
+import { notifyServerError } from "./alerts.ts";
 import { currentScope, logger, runInScope } from "./log.ts";
 
 const REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -73,7 +74,18 @@ export function errorResponse(request: Request, error: unknown, requestId: strin
 /** The app's `onError`. The real error is logged here and goes nowhere else. */
 export function onServerError(error: Error, c: Context): Response {
   const requestId = currentScope()?.requestId ?? requestIdFrom(c.req.header("x-request-id"));
-  if (!(error instanceof HTTPException) || error.status >= 500) logger.error("http.error", error, { method: c.req.method, path: logPath(new URL(c.req.url).pathname) });
+  if (!(error instanceof HTTPException) || error.status >= 500) {
+    const path = logPath(new URL(c.req.url).pathname);
+    logger.error("http.error", error, { method: c.req.method, path });
+    notifyServerError({
+      event: "http.error",
+      method: c.req.method,
+      routeTemplate: c.req.routePath,
+      path,
+      requestId,
+      error,
+    });
+  }
   return errorResponse(c.req.raw, error, requestId);
 }
 
@@ -99,7 +111,11 @@ function safeGraphqlError(error: GraphQLError, requestId: string | undefined): F
   // and is told by where it points. It is for the client who sent it and is not logged, because it quotes what was sent, such as a shopper's address.
   if (!original || (!error.path && error.nodes?.every((node) => node.kind === Kind.VARIABLE_DEFINITION))) return clientQueryError(error, "BAD_USER_INPUT");
   // Anything else is ours, and may carry SQL, constraint names, driver text or a stored value.
-  logger.error("graphql.error", original, { path: error.path?.join(".") });
+  const path = error.path?.join(".");
+  const fieldNode = error.nodes?.find((node) => node.kind === Kind.FIELD);
+  const graphqlField = fieldNode && fieldNode.kind === Kind.FIELD ? fieldNode.name.value : undefined;
+  logger.error("graphql.error", original, { path });
+  notifyServerError({ event: "graphql.error", graphqlField, path, requestId, error: original });
   return { message: GENERIC, ...placed(error), extensions: { code: "INTERNAL_SERVER_ERROR", ...(requestId ? { requestId } : {}) } } as Formatted;
 }
 

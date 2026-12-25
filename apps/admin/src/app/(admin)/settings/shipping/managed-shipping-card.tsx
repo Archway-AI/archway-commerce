@@ -4,7 +4,7 @@
 // EasyPost keys stay on their own page, and turning this on or off never changes them.
 import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Row, SectionCard, dangerButton, primaryButton, secondaryButton } from "../../../../components/settings-screen.tsx";
+import { Field, Row, SectionCard, dangerButton, inputClass, primaryButton, secondaryButton } from "../../../../components/settings-screen.tsx";
 import { StatusBadge } from "../../../../components/ui.tsx";
 import type { ManagedShippingView } from "../../../../lib/settings-types.ts";
 import { settingsWrite, type SettingsRetry } from "../../../../lib/settings-write.ts";
@@ -31,6 +31,82 @@ export function managedShippingState({ available, mode, account, rates, tracking
     enable,
     disable: active,
   };
+}
+
+/** The three fields the wallet route takes, checked before the request leaves the browser (the engine checks them again). Null when they are fine. */
+export function walletFormError({ customer, method }: { customer: string; method: string }): string | null {
+  const digits = (value: string) => value.replace(/\D/g, "");
+  if (/^[\d\s.-]+$/.test(method) && digits(method).length >= 12) return "That looks like a card number. Paste the Stripe payment method reference (pm_...), never a card number.";
+  if (!/^cus_[A-Za-z0-9]{1,200}$/.test(customer.trim())) return "Enter the Stripe customer id, which starts with cus_.";
+  if (!/^(?:pm|card|ba)_[A-Za-z0-9]{1,200}$/.test(method.trim())) return "Enter the Stripe payment method reference, which starts with pm_, card_ or ba_.";
+  return null;
+}
+
+/** Funding wallet: attach a card or bank account the merchant already tokenized with Stripe to the account's EasyPost wallet. Nothing typed here is kept. */
+function WalletSection({ account, canEdit }: { account: NonNullable<ManagedShippingView["account"]>; canEdit: boolean }) {
+  const router = useRouter();
+  const retry = useRef<SettingsRetry["current"]>(null);
+  const [customer, setCustomer] = useState("");
+  const [method, setMethod] = useState("");
+  const [priority, setPriority] = useState<"primary" | "secondary">("primary");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
+  const funded = account.walletFundedAt;
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    const problem = walletFormError({ customer, method });
+    if (problem) return setMessage({ text: problem, error: true });
+    setBusy(true);
+    setMessage(null);
+    try {
+      const result = await settingsWrite("/shipping/managed/wallet", { body: { stripeCustomerId: customer.trim(), paymentMethodReference: method.trim(), priority } }, retry);
+      if (result.kind === "ok") {
+        // Cleared at once: the references are not shown again and not kept.
+        setCustomer("");
+        setMethod("");
+        setMessage({ text: "Payment method added to your postage wallet.", error: false });
+        router.refresh();
+      } else setMessage({ text: result.kind === "pending" ? "Awaiting approval." : result.message, error: result.kind !== "pending" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section aria-label="Funding wallet" className="mt-4 border-t border-line pt-4">
+      <h3 className="text-sm font-semibold text-fg">Funding wallet</h3>
+      <p className="mt-1 text-xs text-muted">
+        Postage is paid from your own EasyPost wallet. Attach a card or bank account you already saved with Stripe, using its Stripe customer id and payment method reference. Never enter a card number.
+      </p>
+      <dl>
+        <Row label="Wallet">
+          {funded ? <>Funded {new Date(funded).toLocaleDateString("en-US", { dateStyle: "medium" })}{account.walletMethodPriority ? ` (${account.walletMethodPriority} method)` : ""}</> : "No payment method attached yet"}
+        </Row>
+      </dl>
+      {message && <p role={message.error ? "alert" : "status"} className={`mt-2 text-sm ${message.error ? "text-danger" : "text-fg"}`}>{message.text}</p>}
+      {canEdit && account.status === "active" && (
+        <form onSubmit={(e) => void submit(e)} className="mt-3 grid gap-3 sm:grid-cols-2" aria-label="Attach a payment method">
+          <Field label="Stripe customer id" htmlFor="wallet-customer" hint="Starts with cus_">
+            <input id="wallet-customer" className={inputClass} value={customer} onChange={(e) => setCustomer(e.target.value)} autoComplete="off" spellCheck={false} placeholder="cus_..." disabled={busy} />
+          </Field>
+          <Field label="Payment method reference" htmlFor="wallet-method" hint="Starts with pm_, card_ or ba_">
+            <input id="wallet-method" className={inputClass} value={method} onChange={(e) => setMethod(e.target.value)} autoComplete="off" spellCheck={false} placeholder="pm_..." disabled={busy} />
+          </Field>
+          <Field label="Priority" htmlFor="wallet-priority">
+            <select id="wallet-priority" className={inputClass} value={priority} onChange={(e) => setPriority(e.target.value === "secondary" ? "secondary" : "primary")} disabled={busy}>
+              <option value="primary">Primary</option>
+              <option value="secondary">Secondary (backup)</option>
+            </select>
+          </Field>
+          <div className="flex items-end">
+            <button type="submit" disabled={busy || !customer || !method} data-archway-action="cm.shipping.managed_wallet_add" className={primaryButton}>{busy ? "Adding…" : "Add payment method"}</button>
+          </div>
+        </form>
+      )}
+      {!canEdit && <p role="status" className="mt-2 text-xs text-muted">Only a store owner can add a payment method.</p>}
+    </section>
+  );
 }
 
 export function ManagedShippingCard({ view, isOwner }: { view: ManagedShippingView | null; isOwner: boolean }) {
@@ -74,8 +150,8 @@ export function ManagedShippingCard({ view, isOwner }: { view: ManagedShippingVi
             </dl>
           )}
           {view.account?.status === "active" && view.account.mode === "test" && <p className="text-xs text-muted">Labels bought in test mode cannot be mailed.</p>}
-          {view.account?.status === "active" && view.account.mode === "live" && view.account.billingMode === "merchant_wallet" && (
-            <p className="text-xs text-muted">Live labels need money in your postage wallet. Ask your platform operator to add a payment method to it.</p>
+          {view.account?.status === "active" && view.account.mode === "live" && view.account.billingMode === "merchant_wallet" && !view.account.walletFundedAt && (
+            <p className="text-xs text-muted">Live labels need money in your postage wallet. Add a payment method to it below.</p>
           )}
           {view.account?.status === "suspended" && <p role="alert" className="text-sm text-warning">Your platform operator suspended this account, so no labels can be bought through it.</p>}
           {!view.available && !state.disable && view.account?.status !== "suspended" && <p className="text-sm text-muted">Archway Shipping is not available on this store&rsquo;s platform.</p>}
@@ -99,6 +175,7 @@ export function ManagedShippingCard({ view, isOwner }: { view: ManagedShippingVi
               </div>
             </>
           ) : (state.enable || state.disable) && <p role="status" className="text-xs text-muted">Only a store owner can enable or disable Archway Shipping.</p>}
+          {view.account && view.account.status !== "disconnected" && view.account.billingMode === "merchant_wallet" && <WalletSection account={view.account} canEdit={isOwner} />}
         </>
       )}
     </SectionCard>

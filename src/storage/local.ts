@@ -1,8 +1,8 @@
 // Local-disk adapter for dev and local E2E runs: stores files under `<dir>/<orgId>/<uuid>.<ext>` and serves them via `/media/:orgId/:filename`.
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { isSafeStoredPath, mimeForExtension, prepareMediaUpload } from "./port.ts";
-import type { MediaStoragePort, PutMediaInput, ReadMediaResult, StoredMedia } from "./port.ts";
+import { isPrivateKey, isSafeStoredPath, mimeForExtension, newPrivateKey, prepareMediaUpload } from "./port.ts";
+import type { MediaStoragePort, PutMediaInput, PutPrivateInput, ReadMediaResult, StoredMedia } from "./port.ts";
 
 export type LocalDiskStorageOptions = {
   dir: string;
@@ -41,6 +41,21 @@ export function localDiskStorage(opts: LocalDiskStorageOptions): MediaStoragePor
       } catch {
         return null;
       }
+    },
+    async putPrivate(input: PutPrivateInput) {
+      const key = newPrivateKey(input.orgId, input.namespace);
+      const target = path.join(root, ...key.split("/"));
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, input.bytes);
+      return { key };
+    },
+    async readPrivate(key: string): Promise<Uint8Array | null> {
+      if (!isPrivateKey(key)) return null;
+      try { return new Uint8Array(await readFile(path.join(root, ...key.split("/")))); } catch { return null; }
+    },
+    async deletePrivate(key: string): Promise<void> {
+      if (!isPrivateKey(key)) return;
+      await unlink(path.join(root, ...key.split("/"))).catch(() => {});
     },
     async delete(key: string): Promise<void> {
       const parts = key.split("/");

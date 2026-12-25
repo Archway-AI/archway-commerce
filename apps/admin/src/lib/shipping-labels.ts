@@ -7,6 +7,22 @@ export type LabelStatus = "pending" | "purchased" | "purchased_unreadable" | "vo
 export type LabelFormat = "pdf" | "zpl" | "png";
 export const LABEL_FORMATS: readonly LabelFormat[] = ["pdf", "zpl", "png"];
 
+/** A carrier adjustment on a label as the engine answers with it (a surcharge or a credit; amounts are minor-unit strings, negative = credit). */
+export type LabelAdjustmentRecord = {
+  id: string;
+  entryType: string;
+  currency: string;
+  carrierCostMinor: string;
+  platformFeeMinor: string;
+  billedMinor: string;
+  billingMode: string;
+  providerReference: string | null;
+  adjustmentReason: string | null;
+  declaredWeightGrams: number | null;
+  actualWeightGrams: number | null;
+  createdAt: string;
+};
+
 /** One label as the engine answers with it. Server-only: it carries the provider's references and last error, which stay out of the page. */
 export type ShippingLabelRecord = {
   id: string;
@@ -33,8 +49,21 @@ export type ShippingLabelRecord = {
   updatedAt: string;
   voidedAt: string | null;
   version: number;
+  /** Absent from an engine that predates carrier adjustments. */
+  adjustments?: LabelAdjustmentRecord[];
 };
 export type ShippingLabelsResponse = { labels: ShippingLabelRecord[]; providerConfigured: boolean; provider: string | null };
+
+/** The adjustment fields the page shows. */
+export type LabelAdjustmentView = {
+  id: string;
+  currency: string;
+  billedMinor: string;
+  reason: string | null;
+  declaredWeightGrams: number | null;
+  actualWeightGrams: number | null;
+  createdAt: string;
+};
 
 /** What a client component is given. Its props are embedded in the page source, so this is an allowlist, and URLs are https or null. */
 export type LabelView = {
@@ -54,6 +83,7 @@ export type LabelView = {
   costMinor: string | null;
   currency: string | null;
   createdAt: string;
+  adjustments: LabelAdjustmentView[];
 };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -69,6 +99,28 @@ export function httpsUrl(raw: unknown): string | null {
   return url && url.protocol === "https:" ? url.href : null;
 }
 
+const signedMinor = (v: unknown): string | null => (typeof v === "string" && /^-?\d+$/.test(v) ? v : null);
+const grams = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+
+/** Carrier adjustments the page can show: an entry without a readable billed amount is dropped. */
+export function toAdjustmentViews(list: readonly LabelAdjustmentRecord[] | undefined): LabelAdjustmentView[] {
+  const out: LabelAdjustmentView[] = [];
+  for (const a of list ?? []) {
+    const billedMinor = signedMinor(a.billedMinor);
+    if (billedMinor === null) continue;
+    out.push({ id: String(a.id), currency: text(a.currency) ?? "USD", billedMinor, reason: text(a.adjustmentReason), declaredWeightGrams: grams(a.declaredWeightGrams), actualWeightGrams: grams(a.actualWeightGrams), createdAt: String(a.createdAt) });
+  }
+  return out;
+}
+
+/** How one adjustment reads: a surcharge (the merchant pays more), a credit (a refund), or no change; and the weight correction when both weights are known. */
+export function adjustmentSummary(a: LabelAdjustmentView): { kind: "surcharge" | "credit" | "none"; amountMinor: string; reason: string | null; weight: string | null } {
+  const billed = BigInt(a.billedMinor);
+  const kind = billed > 0n ? "surcharge" : billed < 0n ? "credit" : "none";
+  const weight = a.declaredWeightGrams !== null && a.actualWeightGrams !== null ? `declared ${a.declaredWeightGrams} g -> actual ${a.actualWeightGrams} g` : null;
+  return { kind, amountMinor: (billed < 0n ? -billed : billed).toString(), reason: a.reason, weight };
+}
+
 /** The one place an engine record becomes client props. A record whose status, direction or format this page does not know is dropped. */
 export function toLabelView(r: ShippingLabelRecord): LabelView | null {
   if (!oneOf(STATUSES, r.status) || !oneOf(DIRECTIONS, r.direction) || !oneOf(LABEL_FORMATS, r.format)) return null;
@@ -78,6 +130,7 @@ export function toLabelView(r: ShippingLabelRecord): LabelView | null {
     carrier: text(r.trackingCompany) ?? text(r.carrierCode), serviceName: text(r.serviceName) ?? text(r.serviceCode),
     trackingNumber: text(r.trackingNumber), trackingUrl: httpsUrl(r.trackingUrl), labelUrl: httpsUrl(r.labelUrl),
     costMinor: typeof r.costMinor === "string" && /^\d+$/.test(r.costMinor) ? r.costMinor : null, currency: text(r.currency), createdAt: String(r.createdAt),
+    adjustments: toAdjustmentViews(r.adjustments),
   };
 }
 

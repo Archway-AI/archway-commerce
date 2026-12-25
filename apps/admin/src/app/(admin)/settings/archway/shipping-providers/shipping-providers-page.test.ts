@@ -4,7 +4,7 @@ import { renderToStaticMarkup as html } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { read, session } = vi.hoisted(() => ({ read: vi.fn(), session: vi.fn() }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }) }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }) }));
 vi.mock("../../../../../lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../../../../lib/principal.ts", () => ({ requireServerSession: session }));
 
@@ -38,7 +38,6 @@ describe("shipping providers page", () => {
   it("shows configured and unconfigured credentials as badges, with copy-ready webhook URLs and no secret", async () => {
     engine({ "/settings-pages/shipping-providers": configured, "/settings-pages/api-access": API_ACCESS });
     const out = html(await ShippingProvidersPage());
-    expect(out).toContain("Shipping providers");
     expect(out).toContain("Configured");
     expect(out).toContain("Not set");
     expect(out).toContain("Not in use: unreadable");

@@ -66,6 +66,18 @@ This runs `cm.shop.domain_remove`. The response is `{"orgId":"...","host":"store
 
 Binding and creation take the same per-host advisory lock, so a concurrent `cm.shop.create` and `cm.shop.domain_set` cannot both claim one name.
 
+### Self-serve domains (owner)
+
+An owner connects a domain from Settings > Domains with no operator, through three owner-only governed actions (an owner's personal key and an `Idempotency-Key`; staff, agents and the shared token get 403):
+
+| Route | Action | What it does |
+| --- | --- | --- |
+| `POST /admin/v1/orgs/:orgId/domains` `{ host }` | `cm.domain.add` | Applies the same host rules as `cm.shop.domain_set` (punycode, reserved suffixes, another shop's host or permanent domain) and always reserves `myshopify.com` and the canonical suffix. Stores the host with `verified = false` and a random token, and returns the TXT record `_archway-verify.<host>` = `archway-verify=<32 hex>` and the CNAME or ALIAS to the API host. Asking again for a pending host returns the same token. At most 20 per shop. |
+| `POST .../domains/:host/verify` | `cm.domain.verify` | Reads the TXT record (no transaction open). A match sets `verified = true` and `verified_at`, queues `shop/domain_set`, and from then on the TLS ask approves the name. Otherwise the answer is `verified: false` with the reason and `dns_checked_at` is stamped. |
+| `DELETE .../domains/:host` | `cm.domain.remove` | Removes the row and queues `shop/domain_remove`. Refused for the permanent domain and the storefront's host. Another shop's host is a 404. |
+
+The TXT record is always required, even when the CNAME already points at the API host: otherwise anyone who controls a dangling name that CNAMEs to the API host could claim it. A host a shop holds unverified also blocks other shops from adding it, until its owner removes it. A domain the platform bound (no token) is verified by the operator only.
+
 ## On-demand TLS with Caddy
 
 With on-demand TLS, the proxy obtains a certificate during the first TLS handshake for a hostname. Before it does, it asks the engine whether that hostname belongs to an active shop. This avoids keeping a certificate list in the proxy configuration. It also stops anyone from pointing an arbitrary name at your IP address and making your proxy request certificates for it.

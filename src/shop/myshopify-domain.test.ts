@@ -328,7 +328,7 @@ describe("a shop's permanent domain (GR-21)", () => {
     assert.equal(seeded.json.primary, host);
     assert.equal(seeded.json.apiHost, host);
     const primary = seeded.json.domains.find((d: Json) => d.host === host);
-    assert.deepEqual(primary, { host, primary: true, status: "connected", verified: true, records: [] });
+    assert.deepEqual(primary, { host, primary: true, status: "connected", verified: true, records: [], challenge: null, removable: false, checkedAt: null, verifiedAt: null });
     // Host-routed endpoints answer on the hosted domain the moment the shop is created, with no separate cm.shop.domain_set round trip.
     const site = await app.request(`https://${host}/sitemap.xml`);
     assert.equal(site.status, 200, await site.clone().text());

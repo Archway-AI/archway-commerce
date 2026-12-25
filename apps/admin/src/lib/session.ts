@@ -8,6 +8,8 @@ export type Role = "owner" | "staff" | "agent";
 
 export type Principal = {
   via?: "console";
+  /** The store Console signed this person in for. Absent after a sign-in with a staff key. */
+  consoleStoreId?: string | undefined;
   id: string;
   name: string;
   kind: "person" | "agent";
@@ -113,7 +115,7 @@ export function unsealSession(token: string | undefined, nowMs = Date.now(), sec
 }
 
 export const CONSOLE_TX_COOKIE = "archway_admin_oidc_tx";
-type ConsoleTransaction = { state: string; verifier: string; returnTo: string; exp: number };
+type ConsoleTransaction = { state: string; verifier: string; returnTo: string; exp: number; storeId?: string | undefined };
 
 export function sealConsoleTransaction(tx: ConsoleTransaction): string {
   return seal(tx, undefined, CONSOLE_TX_COOKIE);
@@ -124,6 +126,19 @@ export function unsealConsoleTransaction(token: string | undefined): ConsoleTran
   if (!tx || typeof tx.exp !== "number" || tx.exp <= Date.now() ||
       typeof tx.state !== "string" || typeof tx.verifier !== "string" || typeof tx.returnTo !== "string") return null;
   return tx;
+}
+
+export const CONSOLE_TOKEN_COOKIE = "archway_admin_console";
+
+/** The person's Console access token, kept for the shared menu only. It names its session, so it is worth nothing beside another one. */
+export function sealConsoleToken(token: string, session: SessionData): string {
+  return seal({ token, sid: session.sid, exp: session.exp }, undefined, CONSOLE_TOKEN_COOKIE);
+}
+
+export function unsealConsoleToken(cookie: string | undefined, session: SessionData): string | null {
+  const kept = open(cookie, undefined, CONSOLE_TOKEN_COOKIE)?.payload as { token?: unknown; sid?: unknown; exp?: unknown } | undefined;
+  if (typeof kept?.token !== "string" || kept.sid !== session.sid || typeof kept.exp !== "number" || kept.exp <= Date.now()) return null;
+  return kept.token;
 }
 
 // run-e2e-setx.sh runs a production build on loopback. Match literal hosts before URL normalizes numeric aliases.

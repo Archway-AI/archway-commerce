@@ -3,6 +3,8 @@
 //   GET  shipping/managed           whether the deployment offers it and what the shop has
 //   POST shipping/managed/enable    cm.shipping.managed_enable   {rates?, tracking?}: opens (or reconnects) the shop's account and makes it the provider
 //   POST shipping/managed/disable   cm.shipping.managed_disable  {}: disconnects it; its labels and ledger stay, and its labels can still be voided
+//   POST shipping/managed/wallet    cm.shipping.managed_wallet_add {stripeCustomerId, paymentMethodReference, priority}: attaches a card or bank account the
+//                                   merchant tokenized with Stripe to the account's EasyPost wallet. Only the time and the priority are kept (db/0885).
 //
 // The provider opens an EasyPost ReferralCustomer (src/fulfillment/easypost-referral.ts). Its keys are sealed at once under names of their own, because
 // EasyPost never shows them again, and the mode in use is also sealed as shipping.archwayManagedApiKey, which src/fulfillment/shop-ports.ts reads.
@@ -28,10 +30,11 @@ import { applySettings, lockSecretWrite, lockSettings } from "../shop/admin.ts";
 import { activeKekId, sealSecret, sealSecretWithDek } from "../shop/secrets.ts";
 import { invalidateShopSettings, storedSettings } from "../shop/settings.ts";
 import { activeShopDek, ensureActiveShopDek, MANAGED_KEY_FIELD } from "../shop/shop-keys.ts";
-import { createReferralCustomer, ReferralError } from "./easypost-referral.ts";
+import { addReferralPaymentMethod, createReferralCustomer, ReferralError } from "./easypost-referral.ts";
 import type { ReferralCustomer } from "./easypost-referral.ts";
 import { MANAGED, managedAccount, managedKey, managedKeyName } from "./label-ledger.ts";
 import type { ShippingAccount } from "./label-ledger.ts";
+import { isFulfillmentForcedStub } from "./shop-ports.ts";
 
 export type ManagedShippingOptions = { env?: NodeJS.ProcessEnv; fetch?: typeof fetch };
 type Mode = ShippingAccount["mode"];
@@ -44,6 +47,7 @@ export const managedMode = (env: NodeJS.ProcessEnv): Mode => (env.ARCHWAY_ALLOW_
 
 /** The deployment's managed shipping, or null when it is off, has no platform key or names a provider this engine does not have. */
 export function managedShippingConfig(env: NodeJS.ProcessEnv) {
+  if (isFulfillmentForcedStub(env)) return null;
   const platformKey = env.ARCHWAY_SHIPPING_PLATFORM_KEY?.trim();
   if (env.ARCHWAY_SHIPPING_ENABLED !== "1" || !platformKey || (env.ARCHWAY_SHIPPING_PROVIDER?.trim() || "easypost") !== "easypost") return null;
   const markup = env.ARCHWAY_SHIPPING_MARKUP_BPS?.trim() || "0";
@@ -60,6 +64,7 @@ const suspended = () => new WriteError(409, "Archway Shipping is suspended for t
 const inUse = (settings: Record<string, unknown>) => ({ rates: settings["shipping.rateProvider"] === MANAGED, tracking: settings["shipping.trackingProvider"] === MANAGED });
 const view = (row: ShippingAccount) => ({
   mode: row.mode, billingMode: row.billingMode, status: row.status, createdAt: row.createdAt.toISOString(), disconnectedAt: row.disconnectedAt?.toISOString() ?? null,
+  walletFundedAt: row.walletFundedAt?.toISOString() ?? null, walletMethodPriority: row.walletMethodPriority,
 });
 
 /** What the Admin shows: never the account's id at the provider or a key. */
@@ -198,7 +203,54 @@ export async function disableManagedShipping(ctx: ExecCtx) {
   return { status: 200 as const, body };
 }
 
+/** A card number written out: digits, spaces and dashes only, 12 or more digits. A real reference has a prefix, so this never takes one. */
+const looksLikeCardNumber = (value: string) => /^[\d\s.-]+$/.test(value) && value.replace(/\D/g, "").length >= 12;
+
+/** The wallet request, checked in the route's planner so a card number never reaches the request ledger. */
+export function walletInput(body: Record<string, unknown>) {
+  assertKnownKeys(body, ["stripeCustomerId", "paymentMethodReference", "priority"]);
+  for (const name of ["stripeCustomerId", "paymentMethodReference", "priority"]) {
+    if (typeof body[name] !== "string") throw new WriteError(400, `${name} is required`);
+    if (looksLikeCardNumber(body[name] as string)) throw new WriteError(400, "Send a Stripe reference (pm_..., card_... or ba_...), never a card number");
+  }
+  const { stripeCustomerId, paymentMethodReference, priority } = body as Record<string, string>;
+  if (!/^cus_[A-Za-z0-9]{1,200}$/.test(stripeCustomerId)) throw new WriteError(400, "stripeCustomerId must be a Stripe customer id (cus_...)");
+  if (!/^(?:pm|card|ba)_[A-Za-z0-9]{1,200}$/.test(paymentMethodReference)) throw new WriteError(400, "paymentMethodReference must be pm_..., card_... or ba_...");
+  if (priority !== "primary" && priority !== "secondary") throw new WriteError(400, "priority must be primary or secondary");
+  return { stripeCustomerId, paymentMethodReference, priority } as const;
+}
+
+export async function addManagedWallet(ctx: ExecCtx, params: Params) {
+  required(ctx);
+  const { db, orgId } = ctx;
+  const options = context.getStore() ?? {};
+  const input = walletInput(params);
+  const found = await withTx(db, async (tx) => {
+    const account = await managedAccount(tx, orgId);
+    if (!account || account.status === "disconnected") throw new WriteError(409, "Enable Archway Shipping before you add a payment method");
+    if (account.status === "suspended") throw suspended();
+    return { account, key: await managedKey(tx, orgId, account) };
+  }, { orgId });
+  if (!found.key) throw new WriteError(409, `The shop's Archway Shipping ${found.account.mode} key is not available. Disable and enable Archway Shipping again`);
+  // EasyPost is called with no transaction open. Its error text never quotes the key or the references (easypost-referral.ts).
+  try {
+    await addReferralPaymentMethod(input, { apiKey: found.key, fetch: options.fetch });
+  } catch (error) {
+    if (!(error instanceof ReferralError)) throw error;
+    if (error.code === "rejected") throw new WriteError(422, `The shipping provider refused the payment method: ${error.message}`);
+    throw new WriteError(502, `The shipping provider did not confirm the payment method: ${error.message}`);
+  }
+  const body = await withTx(db, async (tx) => {
+    const [row] = await tx.update(accounts).set({ walletFundedAt: sql`now()`, walletMethodPriority: input.priority, updatedAt: sql`now()` })
+      .where(and(eq(accounts.orgId, orgId), eq(accounts.id, found.account.id), eq(accounts.status, "active"))).returning();
+    if (!row) throw new WriteError(409, "Archway Shipping changed while the payment method was added. Reload the page");
+    return { walletConfigured: true as const, priority: input.priority, walletFundedAt: row.walletFundedAt!.toISOString() };
+  }, { orgId });
+  return { status: 200 as const, body };
+}
+
 export const managedShippingExecutors: Executors = {
+  "cm.shipping.managed_wallet_add": personOnly("add a payment method to Archway Shipping", addManagedWallet),
   "cm.shipping.managed_enable": personOnly("enable Archway Shipping", enableManagedShipping),
   "cm.shipping.managed_disable": personOnly("disable Archway Shipping", disableManagedShipping),
 };
@@ -217,6 +269,7 @@ export function registerManagedShippingRoutes(app: Hono, kit: AdminKit, options:
     for (const name of ["rates", "tracking"]) if (body[name] !== undefined && typeof body[name] !== "boolean") throw new WriteError(400, `${name} must be a boolean`);
     return { rates: body.rates !== false, tracking: body.tracking !== false };
   }));
+  app.post(`${path}/wallet`, kit.write("cm.shipping.managed_wallet_add", async (_orgId, body) => walletInput(body)));
   app.post(`${path}/disable`, kit.write("cm.shipping.managed_disable", async (_orgId, body) => {
     assertKnownKeys(body, []);
     return {};

@@ -6,13 +6,13 @@ import type { Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
 import { events, serverEventDeliveries } from "../db/schema.ts";
 import { assumeConsentFromEnv } from "../ops/deployment.ts";
-import { loadShopSettings, type ShopSettings } from "../shop/settings.ts";
+import { currentShopSettings, type ShopSettings } from "../shop/settings.ts";
 
 const DAY = 24 * 3_600_000;
 
 export async function readCustomerEvents(db: Parameters<Parameters<AdminKit["read"]>[0]>[0], orgId: string, now = new Date(), env: NodeJS.ProcessEnv = process.env) {
   const since = new Date(now.getTime() - 7 * DAY);
-  const settings = await loadShopSettings(db, orgId);
+  const settings = await currentShopSettings(db, orgId);
   const assumeConsent = assumeConsentFromEnv(env, {}, settings);
   const browser = await db.select({ name: events.name, n: sql<number>`count(*)::int`, last: sql<Date>`max(${events.occurredAt})` }).from(events)
     .where(and(eq(events.orgId, orgId), eq(events.source, "browser"), gte(events.occurredAt, since))).groupBy(events.name).orderBy(desc(sql`count(*)`));

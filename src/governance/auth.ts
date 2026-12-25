@@ -53,7 +53,13 @@ export function authenticate(db: Db, shared: SharedToken | undefined): Middlewar
     if (!orgOfActor) return next();
     return withOrg(orgOfActor, async () => {
       // A database error propagates: a session that cannot be checked is never let through.
-      if (sessionId !== undefined && await signedOut(db, orgOfActor, sessionId)) return c.json(SIGNED_OUT, 401, { "www-authenticate": "Bearer" });
+      if (sessionId !== undefined) {
+        const prechecked = routed?.answer?.via === "staffKey"
+          ? routed.answer.sessionRevokedFor(c.req.raw, orgOfActor, sessionId)
+          : routed?.sessionRevokedFor?.(c.req.raw, orgOfActor, sessionId);
+        const revoked = prechecked !== undefined ? prechecked : await signedOut(db, orgOfActor, sessionId);
+        if (revoked) return c.json(SIGNED_OUT, 401, { "www-authenticate": "Bearer" });
+      }
       await next();
     });
   };

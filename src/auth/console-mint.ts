@@ -27,7 +27,7 @@ export const consoleMint = (grant?: ConsoleGrant): Executor => async ({ db, orgI
   const { identity } = grant;
   const role = commerceRole(identity);
   if (params.role !== role) throw new UserError(403, "Invalid Console role");
-  const display = (identity.name?.trim() || identity.email?.trim() || requester.id).slice(0, 200);
+  const display = (identity.name?.trim() || identity.email?.trim() || "Console user").slice(0, 200);
   return withTx(db, async tx => {
     // The pair lock and then the shop lock, the order cm.shop.console_bind takes them in, both held to commit and taken before the shop row.
     // A bind of this pair to another shop, or an unbind of this shop, therefore commits wholly before or after this mint, never inside it.

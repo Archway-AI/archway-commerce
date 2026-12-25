@@ -13,11 +13,11 @@ import type { Credential } from "./auth.ts";
 
 /** Fields that identify or locate a person, as the admin API names them (Shopify's camelCase, and the snake_case of imported and webhook shapes). */
 const PERSONAL = new Set([
-  "email", "emailAddress", "customerName", "displayName", "phone", "phoneNumber", "firstName", "lastName", "first_name", "last_name", "company",
+  "email", "emailAddress", "customerName", "cardholderName", "displayName", "phone", "phoneNumber", "firstName", "lastName", "first_name", "last_name", "company",
   "address1", "address2", "city", "zip", "province", "provinceCode", "province_code",
   // A saved segment can contain a name or email search in a predicate value.
   "queryAst",
-  "buyerEmail", "customerEmail", "contactEmail", "note", "customerNote", "declineNote", "holdResolutionNote", "staffNote",
+  "buyerEmail", "customerEmail", "contactEmail", "note", "customerNote", "declineNote", "holdReason", "hold_reason", "attentionReason", "attention_reason", "holdResolutionNote", "staffNote",
   "shippingAddress", "billingAddress", "deliveryAddress", "defaultAddress", "addresses",
   // Who did it, as the caller typed it: a staff member's name, or the customer's own on a privacy request (`by` of an action, a return's requestedBy, who placed or ended a hold).
   "by", "requestedBy", "holdResolvedBy", "resolvedBy", "paidBy", "cancelReservedBy", "heldBy", "held_by",
@@ -28,6 +28,10 @@ const PERSONAL = new Set([
   "attributes", "customAttributes", "cartMetafields", "shopifyHistory", "staffNotificationAddresses",
   // What Stripe said when a subscriber's payment failed: it can name the card, the bank and the reason for this person.
   "lastBillingError",
+  // Why a carrier adjusted a label (db/0896): the carrier's words, or a person's on a manual entry.
+  "adjustmentReason", "adjustment_reason",
+  // A suppressed address as the shop-keyed hash of it (db/0884). The key is the shop id, so the hash can be tested against guessed addresses: it is about a customer.
+  "emailHash", "email_hash",
 ]);
 
 /** A key compared by its letters alone, so `postal_code`, `postalCode` and `PostalCode` are one name. */
@@ -63,8 +67,8 @@ const blank = (value: unknown): unknown => (Array.isArray(value) ? value.map(bla
  */
 export const SHOP_OWN_TYPES: ReadonlySet<string> = new Set(["Shop", "ShopAddress", "LocationAddress", "FulfillmentOrderAssignedLocation", "FulfillmentTrackingInfo"]);
 
-/** References that are keys to a page showing the same personal data: the receipt at /orders/thanks is opened by the checkout session id alone, and whoever holds a payment link opens the buyer's payment page. */
-const BEARER = new Set(["checkoutSessionId", "stripeCheckoutSessionId", "paymentUrl", "payment_url", "invoiceUrl", "invoice_url"]);
+/** References that are keys to a page showing the same personal data: the receipt at /orders/thanks is opened by the checkout session id alone, and whoever holds a payment or checkout link opens the buyer's payment page. */
+const BEARER = new Set(["checkoutSessionId", "stripeCheckoutSessionId", "paymentUrl", "payment_url", "invoiceUrl", "invoice_url", "checkoutUrl", "checkout_url"]);
 
 export const shouldRedactField = (name: string): boolean => PERSONAL_ANYWHERE.has(norm(name)) || BEARER.has(name);
 
@@ -88,6 +92,8 @@ export const personalFilter = <T>(allowed: boolean, predicate: T): T | undefined
 const PERSONAL_UNDER: Readonly<Record<string, ReadonlySet<string>>> = {
   // Staff can put customer details in either free-text field of a saved segment.
   segments: new Set(["name", "description"]), segment: new Set(["name", "description"]),
+  // The same for a saved custom report: staff type its name and description, and its author is a staff name.
+  reports: new Set(["name", "description", "createdBy"]), report: new Set(["name", "description", "createdBy"]),
   refunds: new Set(["reason"]), refund: new Set(["reason"]),
   // What staff wrote when a customer asked for their data or its erasure.
   privacyRequests: new Set(["reason"]), privacyRequest: new Set(["reason"]),
@@ -96,13 +102,15 @@ const PERSONAL_UNDER: Readonly<Record<string, ReadonlySet<string>>> = {
   // A stock adjustment's author, as the caller typed it, and the document it points to (a URI the caller wrote: it can carry a customer's name or order).
   adjustments: new Set(["actor", "referenceDocumentUri"]),
   // A fulfilment hold's handle and external id are strings the caller typed (up to 64 and 200 characters): they can hold words about the order's customer.
-  holds: new Set(["handle", "externalId"]), fulfillment_holds: new Set(["handle", "external_id"]),
+  hold: new Set(["reason"]), holds: new Set(["handle", "externalId"]), fulfillment_holds: new Set(["handle", "external_id"]), activeFulfillmentHolds: new Set(["handle"]),
   // A risk fact's sentence names the billing and shipping countries and any Stripe Radar rule that matched; its `signal` and `sentiment` are engine values and show.
   facts: new Set(["description"]),
   // A fulfilment service's callback URL can carry a token in its query (`?key=...`), as a webhook subscription's can: hidden on every REST read and write answer.
   fulfillmentServices: new Set(["callbackUrl"]), fulfillmentService: new Set(["callbackUrl"]),
   // A shipping label's file prints the customer's name and address; a provider's error can quote them; its service name is free text the caller gave.
   labels: new Set(["labelUrl", "lastError", "serviceName"]), label: new Set(["labelUrl", "lastError", "serviceName"]),
+  // A balance's decline can quote the card holder, and its hosted payment link is the buyer's own page to pay on (db/0895).
+  schedules: new Set(["lastError", "paymentUrl"]), schedule: new Set(["lastError", "paymentUrl"]),
 };
 
 /**
@@ -258,7 +266,7 @@ export function redactPersonal(value: unknown, holder = ""): unknown {
  * (a gift message), and the fields of a customer's address the name list misses (`name`, `country`, coordinates), which go whole with the address: an object with two address parts is one.
  */
 const WEBHOOK_PERSONAL = normed(["properties", "note_attributes", "noteAttributes", "client_details", "browser_ip", "user_agent", "landing_site", "referring_site"]);
-const walkWebhook = (value: unknown): unknown => {
+export const walkWebhook = (value: unknown): unknown => {
   if (Array.isArray(value)) return value.map(walkWebhook);
   if (!value || typeof value !== "object") return value;
   if (looksLikeAddress(value)) return blank(value);

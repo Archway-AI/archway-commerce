@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowDownUp, Boxes, ChevronLeft, ChevronRight, Columns3, FileEdit, FileText, Gift, Link2, ListFilter, Menu as MenuIcon, Package, Percent, Plus, Repeat, RotateCcw, Search, ShieldCheck,
+  ArrowDownUp, Boxes, ChevronDown, ChevronLeft, ChevronRight, Columns3, FileEdit, FileText, Gift, Link2, ListFilter, Menu as MenuIcon, MoreHorizontal, Package, Percent, Plus, Repeat, RotateCcw, Search, ShieldCheck,
   ShoppingBag, Users, X, Landmark, ShieldAlert,
 } from "lucide-react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "./governed-notice.tsx";
@@ -17,6 +17,14 @@ import { Input } from "./ui/input.tsx";
 import { SimpleSelect } from "./ui/select.tsx";
 import { SimpleTooltip } from "./ui/tooltip.tsx";
 import { activeView, filterQuery, nextServerSort, parseServerSort, tabHrefWithSort, type SavedView } from "../lib/index-query.ts";
+import {
+  buildStorePagePath,
+  DEFAULT_STORE_SELECTION_MAX,
+  extractStorePageItems,
+  mergeStoreSelected,
+  type SelectAllConfig,
+  type StoreSelectedItem,
+} from "../lib/index-selection.ts";
 
 const ICONS = {
   orders: ShoppingBag, products: Package, customers: Users, discounts: Percent, "gift-cards": Gift,
@@ -27,7 +35,7 @@ export type EmptyIcon = keyof typeof ICONS;
 
 export type IndexColumn = { key: string; label: string; align?: "right" | undefined; defaultHidden?: boolean | undefined; sortable?: boolean | undefined };
 /** `label` names the row for assistive tech ("Select #1001"); `sort` holds each sortable column's value. */
-export type IndexRow = { id: string; label?: string | undefined; version?: number | undefined; cells: Record<string, ReactNode>; sort?: Record<string, string | number> | undefined };
+export type IndexRow = { id: string; label?: string | undefined; version?: number | undefined; linkValue?: string | undefined; cells: Record<string, ReactNode>; sort?: Record<string, string | number> | undefined };
 /** A built-in view tab: a name and the query it stands for. The empty query is "All". */
 export type ViewTab = { key: string; label: string; query: string };
 export type FilterDef = {
@@ -46,14 +54,28 @@ export type FilterDef = {
 export type BulkAction = {
   label: string;
   action: string;
-  kind?: "per_row" | "batch" | "tags" | undefined;
+  kind?: "per_row" | "batch" | "tags" | "collection" | undefined;
   method: "POST" | "PATCH" | "PUT" | "DELETE";
   path: string;
   body?: Record<string, unknown> | undefined;
   tagMode?: "add" | "remove" | undefined;
-  tagResource?: "order" | "product" | "customer" | undefined;
+  tagResource?: "order" | "product" | "customer" | "draft_order" | undefined;
+  collectionMode?: "add" | "remove" | undefined;
   tone?: "danger" | undefined;
   confirm?: string | undefined;
+  overflow?: boolean | undefined;
+};
+
+export type CollectionOption = { id: string; title: string; version: number };
+
+export type SelectionLink = {
+  label: string;
+  action: string;
+  href: string;
+  param?: string | undefined;
+  min?: number | undefined;
+  max?: number | undefined;
+  useLinkValue?: boolean | undefined;
 };
 
 export type EmptyConfig = {
@@ -75,8 +97,12 @@ export type IndexTableProps = {
   views: readonly SavedView[];
   /** Built-in tabs after "All" (Unfulfilled, Unpaid ...); saved views follow them. */
   tabs?: readonly ViewTab[] | undefined;
-  selectionLink?: { label: string; action: string; href: string };
+  selectionLink?: SelectionLink | undefined;
+  selectionLinks?: readonly SelectionLink[] | undefined;
   bulkActions?: readonly BulkAction[] | undefined;
+  availableTags?: readonly string[] | undefined;
+  availableCollections?: readonly CollectionOption[] | undefined;
+  selectAllConfig?: SelectAllConfig | undefined;
   prevHref?: string | undefined;
   nextHref?: string | undefined;
   empty: EmptyConfig;
@@ -117,6 +143,9 @@ export function IndexTable(props: IndexTableProps) {
   }
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [storeSelection, setStoreSelection] = useState<{ items: StoreSelectedItem[]; capped: boolean } | null>(null);
+  const [selectingStore, setSelectingStore] = useState(false);
+  const [showSelectedOnly, setShowSelectedOnly] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const [busy, setBusy] = useState(false);
   const [adding, setAdding] = useState<string | null>(null);
@@ -128,6 +157,10 @@ export function IndexTable(props: IndexTableProps) {
   const [confirmAction, setConfirmAction] = useState<BulkAction | null>(null);
   const [tagAction, setTagAction] = useState<BulkAction | null>(null);
   const [tagInput, setTagInput] = useState("");
+  const [tagFilter, setTagFilter] = useState("");
+  const [collectionAction, setCollectionAction] = useState<BulkAction | null>(null);
+  const [collectionId, setCollectionId] = useState("");
+  const [collectionFilter, setCollectionFilter] = useState("");
   const [viewBusy, setViewBusy] = useState(false);
   const [deletingView, setDeletingView] = useState<SavedView | null>(null);
   /** The bulk result banner takes focus when a bulk action ends: the toolbar that held the focused button is gone by then. */
@@ -175,10 +208,55 @@ export function IndexTable(props: IndexTableProps) {
   const allSelected = rows.length > 0 && selected.size === rows.length;
   const tabMatch = tabs.find((t) => (serverSort ? t.query === currentWithoutSort : t.query === current));
 
+  function clearAllSelection() {
+    setSelected(new Set());
+    setStoreSelection(null);
+    setShowSelectedOnly(false);
+  }
+
+  async function selectAllMatchingInStore() {
+    if (!props.selectAllConfig || selectingStore) return;
+    setSelectingStore(true);
+    setFeedback(null);
+    const max = props.selectAllConfig.max ?? DEFAULT_STORE_SELECTION_MAX;
+    let collected: StoreSelectedItem[] = rows.map((r) => ({
+      id: r.id,
+      version: r.version ?? 1,
+      ...(r.linkValue ? { linkValue: r.linkValue } : {}),
+    }));
+    let capped = false;
+    let cursor: string | null = null;
+    try {
+      for (let page = 0; page < 10; page += 1) {
+        const path = buildStorePagePath(props.selectAllConfig, cursor, Math.min(100, max));
+        const res = await callAdminApi<Record<string, unknown>>(path, { method: "GET" });
+        if (!res.ok || !res.data) {
+          setFeedback({ kind: "error", message: res.error ?? "Could not load matching items across pages." });
+          return;
+        }
+        const extracted = extractStorePageItems(res.data, props.selectAllConfig);
+        const merged = mergeStoreSelected(collected, extracted.items, max);
+        collected = merged.items;
+        if (merged.capped || (extracted.nextCursor && collected.length >= max)) {
+          capped = true;
+          break;
+        }
+        if (!extracted.nextCursor) break;
+        cursor = extracted.nextCursor;
+      }
+      setSelected(new Set(rows.map((r) => r.id)));
+      setStoreSelection({ items: collected, capped });
+    } catch {
+      setFeedback({ kind: "error", message: "Could not load matching items across pages." });
+    } finally {
+      setSelectingStore(false);
+    }
+  }
+
   function go(next: Record<string, string>) {
     const q = new URLSearchParams();
     for (const [k, v] of Object.entries(next)) if (v.trim() !== "") q.set(k, v.trim());
-    setSelected(new Set());
+    clearAllSelection();
     router.push(q.size > 0 ? `${pathname}?${q.toString()}` : pathname);
   }
   const filterOnly = (): Record<string, string> => Object.fromEntries(new URLSearchParams(current));
@@ -186,7 +264,14 @@ export function IndexTable(props: IndexTableProps) {
   function requestBulk(a: BulkAction) {
     if (a.kind === "tags") {
       setTagInput("");
+      setTagFilter("");
       setTagAction(a);
+      return;
+    }
+    if (a.kind === "collection") {
+      setCollectionFilter("");
+      setCollectionId(props.availableCollections?.[0]?.id ?? "");
+      setCollectionAction(a);
       return;
     }
     if (a.confirm) {
@@ -196,14 +281,52 @@ export function IndexTable(props: IndexTableProps) {
     void executeBulk(a);
   }
 
-  async function executeBulk(a: BulkAction, tagsList?: string[]) {
+  async function executeBulk(a: BulkAction, tagsList?: string[], pickedCollection?: CollectionOption) {
     setBusy(true);
     setFeedback(null);
-    const ids = [...selected];
+    const activeItems: StoreSelectedItem[] = storeSelection
+      ? storeSelection.items
+      : [...selected].map((id) => {
+          const row = rows.find((r) => r.id === id);
+          return { id, version: row?.version ?? 1, ...(row?.linkValue ? { linkValue: row.linkValue } : {}) };
+        });
+    const ids = activeItems.map((x) => x.id);
     let done = false;
 
     try {
-      if (a.kind === "batch" || a.kind === "tags") {
+      if (a.kind === "collection") {
+        if (!pickedCollection) {
+          setFeedback({ kind: "error", message: "Select a collection first." });
+          return;
+        }
+        let ver = pickedCollection.version;
+        let ok = 0;
+        let pending = 0;
+        const errors: string[] = [];
+        let firstPending: { requestId: string; reason: string } | null = null;
+        for (const id of ids) {
+          const res = await callAdminApi<{ version?: number }>(
+            `/collections/${encodeURIComponent(pickedCollection.id)}/products/${encodeURIComponent(id)}?expectedVersion=${ver}`,
+            {
+              method: a.collectionMode === "remove" ? "DELETE" : "PUT",
+              idempotencyKey: `ui-bulk-${a.action}-${pickedCollection.id}-${id}-${crypto.randomUUID()}`,
+            },
+          );
+          if (res.pending) {
+            pending += 1;
+            firstPending ??= res.pending;
+          } else if (res.ok) {
+            ok += 1;
+            if (typeof res.data?.version === "number") ver = res.data.version;
+          } else {
+            errors.push(res.error ?? "failed");
+          }
+        }
+        if (errors.length > 0) setFeedback({ kind: "error", message: `${errors.length} of ${ids.length} failed: ${errors[0]}` });
+        else if (pending > 0 && firstPending) setFeedback({ kind: "pending", ...firstPending, reason: `${pending} sent for approval. ${firstPending.reason}` });
+        else setFeedback({ kind: "ok", message: `${a.label} (${pickedCollection.title}): ${ok} updated.` });
+        done = errors.length === 0;
+      } else if (a.kind === "batch" || a.kind === "tags") {
         const body =
           a.kind === "tags"
             ? {
@@ -231,12 +354,11 @@ export function IndexTable(props: IndexTableProps) {
         let pending = 0;
         const errors: string[] = [];
         let firstPending: { requestId: string; reason: string } | null = null;
-        for (const id of ids) {
-          const version = rows.find((r) => r.id === id)?.version ?? 1;
-          const res = await callAdminApi(a.path.replace("{id}", encodeURIComponent(id)).replace("{version}", String(version)), {
+        for (const item of activeItems) {
+          const res = await callAdminApi(a.path.replace("{id}", encodeURIComponent(item.id)).replace("{version}", String(item.version)), {
             method: a.method,
             ...(a.body !== undefined ? { body: a.body } : {}),
-            idempotencyKey: `ui-bulk-${a.action}-${id}-${crypto.randomUUID()}`,
+            idempotencyKey: `ui-bulk-${a.action}-${item.id}-${crypto.randomUUID()}`,
           });
           if (res.pending) {
             pending += 1;
@@ -256,7 +378,10 @@ export function IndexTable(props: IndexTableProps) {
       setBusy(false);
       setConfirmAction(null);
       setTagAction(null);
-      if (done) setSelected(new Set());
+      setCollectionAction(null);
+      if (done) {
+        clearAllSelection();
+      }
       router.refresh();
       requestAnimationFrame(() => feedbackRef.current?.focus());
     }
@@ -310,6 +435,42 @@ export function IndexTable(props: IndexTableProps) {
     .split(",")
     .map((t) => t.trim())
     .filter(Boolean);
+  const tagSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of props.availableTags ?? []) if (t.trim()) set.add(t.trim());
+    const needle = tagFilter.trim().toLowerCase();
+    return [...set].sort((a, b) => a.localeCompare(b)).filter((t) => !needle || t.toLowerCase().includes(needle));
+  }, [props.availableTags, tagFilter]);
+
+  function toggleSuggestedTag(tag: string) {
+    const lower = tag.toLowerCase();
+    const exists = parsedTags.some((t) => t.toLowerCase() === lower);
+    const next = exists ? parsedTags.filter((t) => t.toLowerCase() !== lower) : [...parsedTags, tag];
+    setTagInput(next.join(", "));
+  }
+
+  const allSelectionLinks: readonly SelectionLink[] = [
+    ...(props.selectionLink ? [props.selectionLink] : []),
+    ...(props.selectionLinks ?? []),
+  ];
+  const hasSelection = bulkActions.length > 0 || allSelectionLinks.length > 0;
+  const primaryBulkActions = bulkActions.filter((a) => !a.overflow);
+  const overflowBulkActions = bulkActions.filter((a) => a.overflow);
+  const visibleRows = showSelectedOnly && selected.size > 0 ? shown.filter((r) => selected.has(r.id)) : shown;
+  const activeSelectionCount = storeSelection ? storeSelection.items.length : selected.size;
+  const filteredCollections = useMemo(() => {
+    const needle = collectionFilter.trim().toLowerCase();
+    return (props.availableCollections ?? []).filter((c) => !needle || c.title.toLowerCase().includes(needle));
+  }, [props.availableCollections, collectionFilter]);
+
+  function selectionLinkHref(link: SelectionLink) {
+    const values = storeSelection
+      ? storeSelection.items.map((r) => (link.useLinkValue && r.linkValue ? r.linkValue : r.id))
+      : rows
+          .filter((r) => selected.has(r.id))
+          .map((r) => (link.useLinkValue && r.linkValue ? r.linkValue : r.id));
+    return `${link.href}?${link.param ?? "ids"}=${values.map(encodeURIComponent).join(",")}`;
+  }
 
   const chips = filters.filter((f) => (params[f.key] ?? "") !== "");
   const EmptyIconC = ICONS[empty.icon];
@@ -320,24 +481,62 @@ export function IndexTable(props: IndexTableProps) {
   const iconBtn = "inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg";
   const someSelected = selected.size > 0 && !allSelected;
   const allChecked = (
-    <input
-      type="checkbox"
-      aria-label="Select all on page"
-      checked={allSelected}
-      ref={(el) => { if (el) el.indeterminate = someSelected; }}
-      onChange={() => setSelected(allSelected ? new Set() : new Set(rows.map((r) => r.id)))}
-    />
+    <span className="inline-flex items-center gap-0.5">
+      <input
+        type="checkbox"
+        aria-label="Select all on page"
+        checked={allSelected}
+        ref={(el) => { if (el) el.indeterminate = someSelected; }}
+        onChange={() => {
+          if (allSelected) clearAllSelection();
+          else {
+            setStoreSelection(null);
+            setSelected(new Set(rows.map((r) => r.id)));
+          }
+        }}
+      />
+      {props.selectAllConfig && (
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label="Selection options"
+              disabled={selectingStore}
+              className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-muted hover:bg-hover hover:text-fg"
+            >
+              <ChevronDown className="size-3" aria-hidden />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start">
+            <DropdownMenuItem
+              onSelect={() => {
+                setStoreSelection(null);
+                setSelected(new Set(rows.map((r) => r.id)));
+              }}
+            >
+              Select this page ({rows.length})
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => void selectAllMatchingInStore()}>
+              {selectingStore ? "Loading matching items..." : "Select all matching in store"}
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => clearAllSelection()}>
+              Unselect all
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+    </span>
   );
 
   return (
-    <div className="min-w-0 max-w-full rounded-[var(--radius-lg)] border border-line bg-surface" data-testid={`index-${resource}`}>
+    <div className="min-w-0 max-w-full overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface" data-testid={`index-${resource}`}>
       {/* Confirm dialog for destructive bulk actions */}
       {confirmAction && (
         <ConfirmDialog
           open={Boolean(confirmAction)}
           onOpenChange={(open) => { if (!open) setConfirmAction(null); }}
           title={confirmAction.label}
-          description={(confirmAction.confirm ?? "").replace("{n}", String(selected.size))}
+          description={(confirmAction.confirm ?? "").replace("{n}", String(activeSelectionCount))}
           confirmLabel={confirmAction.label}
           danger={confirmAction.tone === "danger"}
           busy={busy}
@@ -366,8 +565,8 @@ export function IndexTable(props: IndexTableProps) {
               <DialogTitle>{tagAction.label}</DialogTitle>
               <DialogDescription>
                 {tagAction.tagMode === "remove"
-                  ? `Enter comma-separated tags to remove from ${selected.size} selected item(s).`
-                  : `Enter comma-separated tags to add to ${selected.size} selected item(s).`}
+                  ? `Enter comma-separated tags to remove from ${activeSelectionCount} selected item(s).`
+                  : `Enter comma-separated tags to add to ${activeSelectionCount} selected item(s).`}
               </DialogDescription>
             </DialogHeader>
             <form
@@ -385,6 +584,32 @@ export function IndexTable(props: IndexTableProps) {
                   onChange={(e) => setTagInput(e.target.value)}
                   placeholder="vip, summer, priority"
                 />
+                {(props.availableTags?.length ?? 0) > 0 && (
+                  <div className="space-y-1.5 rounded-[var(--radius-sm)] border border-line bg-surface-subtle p-2">
+                    <Input
+                      aria-label="Filter existing tags"
+                      value={tagFilter}
+                      onChange={(e) => setTagFilter(e.target.value)}
+                      placeholder="Filter existing tags..."
+                      className="h-7 text-xs"
+                    />
+                    <div className="max-h-32 space-y-1 overflow-y-auto">
+                      {tagSuggestions.length === 0 ? (
+                        <p className="px-1 py-1 text-xs text-muted">No matching existing tags.</p>
+                      ) : (
+                        tagSuggestions.map((tag) => {
+                          const checked = parsedTags.some((t) => t.toLowerCase() === tag.toLowerCase());
+                          return (
+                            <label key={tag} className="flex cursor-pointer items-center gap-2 rounded px-1 py-0.5 text-xs text-fg hover:bg-hover">
+                              <input type="checkbox" checked={checked} onChange={() => toggleSuggestedTag(tag)} />
+                              <span className="truncate">{tag}</span>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
                 {parsedTags.length > 0 && (
                   <div className="flex flex-wrap gap-1">
                     {parsedTags.map((t) => (
@@ -406,11 +631,71 @@ export function IndexTable(props: IndexTableProps) {
         </Dialog>
       )}
 
+      {/* Bulk collection membership dialog */}
+      {collectionAction && (
+        <Dialog open={Boolean(collectionAction)} onOpenChange={(open) => { if (!open) setCollectionAction(null); }}>
+          <DialogContent className="max-w-sm">
+            <DialogHeader>
+              <DialogTitle>{collectionAction.label}</DialogTitle>
+              <DialogDescription>
+                {collectionAction.collectionMode === "remove"
+                  ? `Choose a manual collection to remove ${activeSelectionCount} selected product(s) from.`
+                  : `Choose a manual collection to add ${activeSelectionCount} selected product(s) to.`}
+              </DialogDescription>
+            </DialogHeader>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const picked = (props.availableCollections ?? []).find((c) => c.id === collectionId);
+                if (!picked) return;
+                void executeBulk(collectionAction, undefined, picked);
+              }}
+            >
+              <div className="space-y-2.5 p-4">
+                <Input
+                  aria-label="Filter collections"
+                  value={collectionFilter}
+                  onChange={(e) => setCollectionFilter(e.target.value)}
+                  placeholder="Search manual collections..."
+                  className="h-8 text-xs"
+                />
+                <div className="max-h-44 space-y-1 overflow-y-auto rounded-[var(--radius-sm)] border border-line bg-surface-subtle p-2">
+                  {filteredCollections.length === 0 ? (
+                    <p className="px-1 py-1 text-xs text-muted">No manual collections found.</p>
+                  ) : (
+                    filteredCollections.map((col) => (
+                      <label key={col.id} className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs text-fg hover:bg-hover">
+                        <input
+                          type="radio"
+                          name="bulk-collection"
+                          checked={collectionId === col.id}
+                          onChange={() => setCollectionId(col.id)}
+                        />
+                        <span className="truncate">{col.title}</span>
+                      </label>
+                    ))
+                  )}
+                </div>
+              </div>
+              <DialogFooter>
+                <Button type="button" variant="secondary" disabled={busy} onClick={() => setCollectionAction(null)}>
+                  Cancel
+                </Button>
+                <Button type="submit" disabled={busy || !collectionId} data-archway-action={collectionAction.action}>
+                  {busy ? "Saving..." : collectionAction.label}
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
+
       {/* One line: view tabs, search, filter, columns, sort. */}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-2 py-1.5">
         <div role="tablist" aria-label="Saved views" className="flex flex-wrap items-center gap-0.5">
           <Link
             role="tab"
+            prefetch={false}
             aria-selected={serverSort ? currentWithoutSort === "" && !matched : current === ""}
             href={serverSort ? tabHrefWithSort(pathname, "", activeSortParam) : pathname}
             className={tab(serverSort ? currentWithoutSort === "" && !matched : current === "")}
@@ -421,6 +706,7 @@ export function IndexTable(props: IndexTableProps) {
             <Link
               key={t.key}
               role="tab"
+              prefetch={false}
               aria-selected={tabMatch?.key === t.key && !matched}
               href={serverSort ? tabHrefWithSort(pathname, t.query, activeSortParam) : `${pathname}?${t.query}`}
               className={tab(tabMatch?.key === t.key && !matched)}
@@ -430,7 +716,7 @@ export function IndexTable(props: IndexTableProps) {
           ))}
           {views.map((v) => (
             <span key={v.id} className="inline-flex items-center">
-              <Link role="tab" aria-selected={matched?.id === v.id} href={`${pathname}?${v.query}`} className={tab(matched?.id === v.id)}>{v.name}</Link>
+              <Link role="tab" prefetch={false} aria-selected={matched?.id === v.id} href={`${pathname}?${v.query}`} className={tab(matched?.id === v.id)}>{v.name}</Link>
               {matched?.id === v.id && (
                 <button type="button" aria-label={`Delete view ${v.name}`} data-archway-action="admin.view.delete" onClick={() => setDeletingView(v)} className="rounded p-1 text-muted hover:bg-hover cursor-pointer">
                   <X className="size-3.5" aria-hidden />
@@ -633,32 +919,43 @@ export function IndexTable(props: IndexTableProps) {
           <EmptyIconC className="size-9 text-dim" aria-hidden />
           <p className="max-w-sm text-sm text-fg">{current !== "" ? "No results match these filters." : empty.text}</p>
           {current === "" && empty.actionLabel && empty.actionHref && (
-            <Link href={empty.actionHref} data-archway-action={empty.actionName ?? `${resource}.create`} className={`${BUTTON_PRIMARY} mt-2`}>{empty.actionLabel}</Link>
+            <Link href={empty.actionHref} prefetch={false} data-archway-action={empty.actionName ?? `${resource}.create`} className={`${BUTTON_PRIMARY} mt-2`}>{empty.actionLabel}</Link>
           )}
-          {current !== "" && <Link href={pathname} className={`${BUTTON_SECONDARY} mt-2`}>Clear filters</Link>}
+          {current !== "" && <Link href={pathname} prefetch={false} className={`${BUTTON_SECONDARY} mt-2`}>Clear filters</Link>}
         </div>
       ) : (
         <>
         {/* Anchor absolute screen-reader labels inside the scroll area, even in offscreen columns. */}
         <div className="relative min-w-0 max-w-full overflow-x-auto">
-          <table className={`w-full border-collapse text-left text-[13px] ${visible.length >= 6 ? "min-w-3xl" : visible.length === 5 ? "min-w-xl" : ""}`}>
+          <table className={`w-full border-collapse text-left text-[13px] ${visible.length >= 9 ? "min-w-max" : visible.length >= 6 ? "min-w-3xl" : visible.length === 5 ? "min-w-xl" : ""}`}>
             <thead>
               {selected.size > 0 ? (
+                <>
                 <tr className="border-b border-line bg-surface-strong">
-                  <th className="w-9 px-3 py-1.5">{allChecked}</th>
+                  <th className="w-12 px-3 py-2 align-middle">{allChecked}</th>
                   <th colSpan={visible.length} className="px-3 py-1 font-normal">
                     <div role="toolbar" aria-label="Bulk actions" className="flex flex-wrap items-center gap-1.5">
-                      <span className="mr-1 text-[13px] font-medium" aria-live="polite">{selected.size} selected on this page</span>
-                      {props.selectionLink && !busy && (
-                        <Link
-                          className={BUTTON_SECONDARY}
-                          data-archway-action={props.selectionLink.action}
-                          href={`${props.selectionLink.href}?ids=${[...selected].map(encodeURIComponent).join(",")}`}
-                        >
-                          {props.selectionLink.label}
-                        </Link>
-                      )}
-                      {bulkActions.map((a) => (
+                      <span className="mr-1 text-[13px] font-medium" aria-live="polite">
+                        {storeSelection
+                          ? `All ${storeSelection.items.length} matching selected${storeSelection.capped ? ` (first ${props.selectAllConfig?.max ?? DEFAULT_STORE_SELECTION_MAX})` : ""}`
+                          : `${selected.size} selected on this page`}
+                      </span>
+                      {allSelectionLinks
+                        .filter((link) => (link.min === undefined || activeSelectionCount >= link.min) && (link.max === undefined || activeSelectionCount <= link.max))
+                        .map((link) =>
+                          !busy ? (
+                            <Link
+                              key={link.action + link.label}
+                              prefetch={false}
+                              className={BUTTON_SECONDARY}
+                              data-archway-action={link.action}
+                              href={selectionLinkHref(link)}
+                            >
+                              {link.label}
+                            </Link>
+                          ) : null,
+                        )}
+                      {primaryBulkActions.map((a) => (
                         <Button
                           key={a.action + a.label}
                           type="button"
@@ -671,18 +968,81 @@ export function IndexTable(props: IndexTableProps) {
                           {a.label}
                         </Button>
                       ))}
-                      <button type="button" onClick={() => setSelected(new Set())} className="ml-auto text-xs text-muted underline cursor-pointer">Clear selection</button>
+                      {overflowBulkActions.length > 0 && (
+                        <DropdownMenu modal={false}>
+                          <DropdownMenuTrigger asChild>
+                            <Button type="button" size="sm" variant="secondary" disabled={busy} aria-label="More bulk actions">
+                              <MoreHorizontal className="size-4" aria-hidden />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="start">
+                            {overflowBulkActions.map((a) => (
+                              <DropdownMenuItem
+                                key={a.action + a.label}
+                                destructive={a.tone === "danger"}
+                                data-archway-action={a.action}
+                                onSelect={() => requestBulk(a)}
+                              >
+                                {a.label}
+                              </DropdownMenuItem>
+                            ))}
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      )}
+                      <button
+                        type="button"
+                        aria-pressed={showSelectedOnly}
+                        onClick={() => setShowSelectedOnly((prev) => !prev)}
+                        className="ml-auto text-xs text-muted underline cursor-pointer hover:text-fg"
+                      >
+                        {showSelectedOnly ? "Show all rows" : "Show all selected"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => clearAllSelection()}
+                        className="text-xs text-muted underline cursor-pointer hover:text-fg"
+                      >
+                        Clear selection
+                      </button>
                     </div>
                   </th>
                 </tr>
+                {allSelected && props.selectAllConfig && (nextHref || storeSelection) && (
+                  <tr className="border-b border-line bg-surface-subtle text-xs text-muted">
+                    <td colSpan={visible.length + 1} className="px-3 py-1.5 text-center">
+                      {storeSelection ? (
+                        <span>
+                          All {storeSelection.items.length} matching item(s) in this store are selected
+                          {storeSelection.capped ? ` (limited to ${props.selectAllConfig.max ?? DEFAULT_STORE_SELECTION_MAX} per bulk action)` : ""}.{" "}
+                          <button type="button" onClick={() => clearAllSelection()} className="cursor-pointer font-medium text-fg underline">
+                            Clear selection
+                          </button>
+                        </span>
+                      ) : (
+                        <span>
+                          All {rows.length} item(s) on this page are selected.{" "}
+                          <button
+                            type="button"
+                            disabled={selectingStore}
+                            onClick={() => void selectAllMatchingInStore()}
+                            className="cursor-pointer font-medium text-fg underline"
+                          >
+                            {selectingStore ? "Loading matching items..." : "Select all matching in store"}
+                          </button>
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                )}
+                </>
               ) : (
                 <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
-                  <th className="w-9 px-3 py-1.5">{bulkActions.length > 0 && allChecked}</th>
+                  <th className="w-12 whitespace-nowrap px-3 py-2 align-middle">{hasSelection && allChecked}</th>
                   {visible.map((c) => (
                     <th key={c.key} aria-sort={effectiveSort?.key === c.key ? (effectiveSort.dir === 1 ? "ascending" : "descending") : undefined}
-                      className={`whitespace-nowrap px-3 py-1.5 font-medium ${c.align === "right" ? "text-right" : ""}`}>
+                      className={`whitespace-nowrap px-3 py-2 align-middle font-medium ${c.align === "right" ? "text-right" : ""}`}>
                       {c.sortable ? (
-                        <button type="button" onClick={() => toggleSort(c.key)} className="inline-flex items-center gap-1 hover:text-fg cursor-pointer">
+                        <button type="button" onClick={() => toggleSort(c.key)} className="inline-flex items-center gap-1 whitespace-nowrap hover:text-fg cursor-pointer">
                           {c.label}{effectiveSort?.key === c.key ? <span aria-hidden>{effectiveSort.dir === 1 ? "↑" : "↓"}</span> : null}
                         </button>
                       ) : c.label}
@@ -692,15 +1052,22 @@ export function IndexTable(props: IndexTableProps) {
               )}
             </thead>
             <tbody className="divide-y divide-line">
-              {shown.map((r) => (
-                <tr key={r.id} data-selected={selected.has(r.id)} className={`h-9 hover:bg-hover ${selected.has(r.id) ? "bg-surface-strong" : ""}`}>
-                  <td className="px-3 py-1">
-                    {bulkActions.length > 0 && (
+              {visibleRows.map((r) => (
+                <tr key={r.id} data-selected={selected.has(r.id)} className={`h-10 hover:bg-hover ${selected.has(r.id) ? "bg-surface-strong" : ""}`}>
+                  <td className="whitespace-nowrap px-3 py-2 align-middle">
+                    {hasSelection && (
                       <input type="checkbox" aria-label={`Select ${r.label ?? "row"}`} checked={selected.has(r.id)}
-                        onChange={() => { const n = new Set(selected); if (n.has(r.id)) n.delete(r.id); else n.add(r.id); setSelected(n); }} />
+                        onChange={() => {
+                          setStoreSelection(null);
+                          const n = new Set(selected);
+                          if (n.has(r.id)) n.delete(r.id);
+                          else n.add(r.id);
+                          setSelected(n);
+                          if (n.size === 0) setShowSelectedOnly(false);
+                        }} />
                     )}
                   </td>
-                  {visible.map((c) => <td key={c.key} className={`px-3 py-1 ${c.align === "right" ? "text-right" : ""}`}>{r.cells[c.key] ?? ""}</td>)}
+                  {visible.map((c) => <td key={c.key} className={`whitespace-nowrap px-3 py-2 align-middle ${c.align === "right" ? "text-right" : ""}`}>{r.cells[c.key] ?? ""}</td>)}
                 </tr>
               ))}
             </tbody>
@@ -708,8 +1075,8 @@ export function IndexTable(props: IndexTableProps) {
         </div>
         {(prevHref || nextHref) && (
           <nav aria-label="Pagination" className="flex items-center justify-center gap-1 border-t border-line py-1.5">
-            {prevHref ? <Link href={prevHref} aria-label="Previous page" className={iconBtn}><ChevronLeft className="size-4" aria-hidden /></Link> : <span aria-disabled="true" aria-label="Previous page" className={`${iconBtn} opacity-30`}><ChevronLeft className="size-4" aria-hidden /></span>}
-            {nextHref ? <Link href={nextHref} aria-label="Next page" className={iconBtn}><ChevronRight className="size-4" aria-hidden /></Link> : <span aria-disabled="true" aria-label="Next page" className={`${iconBtn} opacity-30`}><ChevronRight className="size-4" aria-hidden /></span>}
+            {prevHref ? <Link href={prevHref} prefetch={false} aria-label="Previous page" className={iconBtn}><ChevronLeft className="size-4" aria-hidden /></Link> : <span aria-disabled="true" aria-label="Previous page" className={`${iconBtn} opacity-30`}><ChevronLeft className="size-4" aria-hidden /></span>}
+            {nextHref ? <Link href={nextHref} prefetch={false} aria-label="Next page" className={iconBtn}><ChevronRight className="size-4" aria-hidden /></Link> : <span aria-disabled="true" aria-label="Next page" className={`${iconBtn} opacity-30`}><ChevronRight className="size-4" aria-hidden /></span>}
           </nav>
         )}
         </>

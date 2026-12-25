@@ -3,13 +3,14 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowDown, ArrowLeft, ArrowUp, ChevronLeft, ChevronRight, Bold, Italic, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Bold, Italic, X } from "lucide-react";
 import { callAdminApi } from "@/components/governed-notice.tsx";
 import { CONTENT_AREAS, contentWriteError, sectionChoice, type ContentArea, type ContentRecord, type SectionChoice, type SectionDefinition, type SectionReferences } from "@/lib/cms.ts";
 
 import { ReferencePicker } from "./reference-picker.tsx";
 import { SectionEditor } from "./section-editor.tsx";
 import { NativeSelect } from "../../../components/ui/native-select.tsx";
+import { FramePage } from "../../../components/frame-page.tsx";
 
 type Props = {
   area: ContentArea; previous: string | null; next: string | null; initial: ContentRecord | null; blogs: { id: string; title: string }[];
@@ -159,15 +160,12 @@ export function ContentEditor({ area, initial, blogs, choices: initialChoices, o
     requestAnimationFrame(() => { input.focus(); input.setSelectionRange(start + tag.length + 2, end + tag.length + 2); });
   }
 
-  return <div className="cms"><header className="cms-header"><div className="min-w-0">
-    <Link className="mb-2 flex items-center gap-1 text-sm text-muted" href={base}><ArrowLeft size={16}/>{listTitle}</Link>
-    <h1>{initial?.title || `Add ${singular}`}</h1></div>
-    {initial && <div className="flex gap-2"><button className="cms-button" disabled={busy || dirty} onClick={showPreview}>Preview</button>
+  return <div className="cms"><FramePage title={initial?.title || `Add ${singular}`} back={{ label: listTitle, href: base }} />
+    {initial && <header className="cms-header"><div className="flex gap-2"><button className="cms-button" disabled={busy || dirty} onClick={showPreview}>Preview</button>
       <details className="relative"><summary className="cms-button cursor-pointer">More actions</summary><div className="cms-menu"><button className="text-danger" onClick={() => removeDialog.current?.showModal()}>Delete {singular}</button></div></details>
       <div aria-label="Adjacent items" className="flex items-center">{[{ id: previous, label: "Previous", icon: ChevronLeft }, { id: next, label: "Next", icon: ChevronRight }].map(({ id, label, icon: Icon }) =>
         id && !dirty ? <Link key={label} className="cms-button" aria-label={label + " " + singular} href={base + "/" + id}><Icon size={16}/></Link>
-          : <button key={label} disabled className="cms-button" aria-label={label + " " + singular}><Icon size={16}/></button>)}</div></div>}
-  </header>
+          : <button key={label} disabled className="cms-button" aria-label={label + " " + singular}><Icon size={16}/></button>)}</div></div></header>}
     {notice && <div role={notice.kind === "error" || notice.kind === "conflict" ? "alert" : "status"} className={`banner mb-4 ${notice.kind === "ok" ? "banner-ok" : notice.kind === "pending" ? "banner-warn" : "banner-err"}`}>{notice.text}
       {notice.kind === "conflict" && <button className="ml-2 underline" onClick={() => window.location.reload()}>Reload</button>}</div>}
     {preview && <section className="cms-card cms-panel mb-4" aria-label="Saved content preview"><div className="flex justify-between"><h2>Preview</h2><button onClick={() => setPreview(null)} aria-label="Close preview"><X size={16}/></button></div>

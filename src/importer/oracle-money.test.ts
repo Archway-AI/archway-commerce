@@ -5,23 +5,88 @@ import assert from "node:assert/strict";
 import { randomUUIDv7 } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
-import { mockShop, ADMIN_TOKEN } from "../content/test-support.ts";
-import type { MockShop } from "../content/test-support.ts";
+import { adminDepsFromEnv } from "../admin/routes.ts";
+import { seedShop, testDatabase } from "../checkout/test-support.ts";
 import { products, variants } from "../db/schema.ts";
+import { emailDepsFromEnv } from "../email/config.ts";
 import { anonymizeExport } from "../../scripts/verify/oracle/anonymize.ts";
 import "../events/shopify/register.ts";
 import { renderPayload } from "../events/shopify/render.ts";
+import { seedKey, testKey } from "../governance/test-support.ts";
 import { API_VERSION } from "../http/api-version.ts";
 import { suggestRefund } from "../orders/refund.ts";
 import { salesByProduct, salesOverTime, salesOverTimeSemantic } from "../reports/reports.ts";
+import { createApp } from "../server.ts";
+import { outboxDepsFromEnv } from "../webhooks/outbox.ts";
 import { appApi } from "./api.ts";
 import { readInputs } from "./files.ts";
+import { orderImportInput } from "./input.ts";
 import { runImport } from "./run.ts";
 
 type Row = Record<string, unknown>;
+type Json = any;
+type SharedDb = { t: Awaited<ReturnType<typeof testDatabase>>; app: Awaited<ReturnType<typeof createApp>> };
+let sharedDbPromise: Promise<SharedDb> | undefined;
+const getSharedDb = () => (sharedDbPromise ??= (async () => {
+  const t = await testDatabase("oracle_money_shared");
+  const app = await createApp(t.db, undefined, {
+    admin: adminDepsFromEnv({}), outbox: outboxDepsFromEnv({}), email: emailDepsFromEnv({}),
+  });
+  return { t, app };
+})());
+after(async () => {
+  if (sharedDbPromise) {
+    const shared = await sharedDbPromise.catch(() => undefined);
+    await shared?.t.drop();
+  }
+});
+
+async function mockShop(tag: string, opts: { isolated?: boolean } = {}) {
+  let t: Awaited<ReturnType<typeof testDatabase>>;
+  let app: Awaited<ReturnType<typeof createApp>>;
+  if (opts.isolated) {
+    t = await testDatabase(tag);
+    app = await createApp(t.db, undefined, {
+      admin: adminDepsFromEnv({}), outbox: outboxDepsFromEnv({}), email: emailDepsFromEnv({}),
+    });
+  } else {
+    ({ t, app } = await getSharedDb());
+  }
+  const { orgId } = await seedShop(t.db);
+  const shopToken = testKey(`oracle-${orgId}`);
+  await seedKey(t.db, orgId, shopToken);
+  return {
+    ...t, app, orgId, token: shopToken,
+    async admin(method: string, path: string, body?: unknown, token: string | null = shopToken): Promise<{ status: number; json: Json }> {
+      const res = await app.request(`/admin/v1/orgs/${orgId}${path}`, {
+        method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { status: res.status, json: await res.json() };
+    },
+    async ok(method: string, path: string, body?: unknown, status = 200): Promise<Json> {
+      const res = await this.admin(method, path, body);
+      assert.equal(res.status, status, JSON.stringify(res.json));
+      return res.json;
+    },
+    async topics(): Promise<string[]> {
+      const { rows } = await t.pool.query<{ topic: string }>("select topic from base.cm__outbox where org_id = $1 order by created_at, id", [orgId]);
+      return rows.map((r) => r.topic);
+    },
+    async one<T = Json>(sql: string, params: unknown[] = []): Promise<T> {
+      const { rows } = await t.pool.query(sql, params);
+      return rows[0] as T;
+    },
+    async t_pool_rows(sql: string, params: unknown[] = []): Promise<Json[]> { return (await t.pool.query(sql, params)).rows; },
+    async t_pool_rows_raw(sql: string, params: unknown[] = []): Promise<{ rows: Json[] }> { return t.pool.query(sql, params); },
+    async dropAll() {
+      if (opts.isolated) await t.drop();
+    },
+  };
+}
+type MockShop = Awaited<ReturnType<typeof mockShop>>;
 const ALL_TIME = { from: null, to: null, interval: "total", timezone: "UTC" } as const;
 
-const currencyOf = async (s: MockShop) => (await s.one<{ currency: string }>("select currency from base.cm__shops limit 1")).currency;
+const currencyOf = async (s: MockShop) => (await s.one<{ currency: string }>("select currency from base.cm__shops where org_id = $1", [s.orgId])).currency;
 /** The rows as a bulk export file: "CUR" is the shop's currency. */
 const bulkText = (rows: Row[], currency: string) => rows.map((r) => JSON.stringify(r).replaceAll("CUR", currency)).join("\n");
 async function importBulk(s: MockShop, rows: Row[] | string) {
@@ -29,7 +94,7 @@ async function importBulk(s: MockShop, rows: Row[] | string) {
   const text = typeof rows === "string" ? rows : bulkText(rows, currency);
   const { drafts } = readInputs({ bulk: ["orders.jsonl"] }, currency, () => text);
   assert.deepEqual(drafts.errors, []);
-  const report = await runImport(drafts, { api: appApi(s.app, s.orgId, ADMIN_TOKEN), dryRun: false, by: "test", record: false });
+  const report = await runImport(drafts, { api: appApi(s.app, s.orgId, s.token), dryRun: false, by: "test", record: false });
   assert.equal(report.errors.length, 0, JSON.stringify(report.errors));
 }
 /** Every violated money and stock invariant of the shop's database (scripts/check-invariants.sql). */
@@ -339,7 +404,7 @@ describe("an imported line Shopify calls no gift card is a sale, whatever produc
   let s: MockShop;
   before(async () => {
     s = await mockShop("imw");
-    const { currency } = await s.one<{ currency: string }>("select currency from base.cm__shops limit 1");
+    const currency = await currencyOf(s);
     // The destination catalogue's SKU GC-25 is now a gift card.
     const productId = randomUUIDv7();
     await s.db.insert(products).values({ orgId: s.orgId, id: productId, legacyId: 2600n, handle: "card", title: "Gift card", isGiftCard: true });
@@ -474,7 +539,7 @@ describe("a tax-included order stored as Shopify listed it counts its tax once",
 describe("the imported-order exemption leaves the rest of financial_status_matches_money's paid and refunded arms", () => {
   let s: MockShop;
   before(async () => {
-    s = await mockShop("imz");
+    s = await mockShop("imz", { isolated: true });
     await importBulk(s, [
       order(2901, { displayFinancialStatus: "PAID", totalPriceSet: money("10.00"), transactions: [sale(92901, "10.00")] }),
       line(94901, 2901, "Coaster", 1, "10.00"),
@@ -650,7 +715,7 @@ describe("an imported order exported to orders/export.csv and imported again is 
   let a: MockShop;
   let b: MockShop;
   const giftCatalog = async (s: MockShop) => {
-    const { currency } = await s.one<{ currency: string }>("select currency from base.cm__shops limit 1");
+    const currency = await currencyOf(s);
     const productId = randomUUIDv7();
     await s.db.insert(products).values({ orgId: s.orgId, id: productId, legacyId: 3300n, handle: "card", title: "Gift card", isGiftCard: true });
     await s.db.insert(variants).values({ orgId: s.orgId, id: randomUUIDv7(), legacyId: 3301n, productId, title: "25", position: 1, priceMinor: 2500n, currency, sku: "GC-25",
@@ -700,12 +765,12 @@ describe("an imported order exported to orders/export.csv and imported again is 
         totalTaxSet: money("22.00"), totalTipReceivedSet: money("5.00"), transactions: [sale(93308, "137.00")], shippingLines: { nodes: [vatFreight] } }),
       line(95308, 3308, "Throw", 1, "120.00", { taxLines: tax("20.00") }),
     ]);
-    const res = await a.app.request(`/admin/v1/orgs/${a.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${ADMIN_TOKEN}` } });
+    const res = await a.app.request(`/admin/v1/orgs/${a.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${a.token}` } });
     assert.equal(res.status, 200);
     const text = await res.text();
     const { drafts } = readInputs({ orders: ["orders.csv"] }, await currencyOf(b), () => text);
     assert.deepEqual(drafts.errors, []);
-    const report = await runImport(drafts, { api: appApi(b.app, b.orgId, ADMIN_TOKEN), dryRun: false, by: "test", record: false });
+    const report = await runImport(drafts, { api: appApi(b.app, b.orgId, b.token), dryRun: false, by: "test", record: false });
     assert.equal(report.errors.length, 0, JSON.stringify(report.errors));
   });
   after(async () => { await a.dropAll(); await b.dropAll(); });
@@ -1291,7 +1356,7 @@ describe("a plain order CSV whose tax convention the importer inferred keeps eac
   const importCsv = async (s: MockShop, text: string) => {
     const { drafts } = readInputs({ orders: ["orders.csv"] }, await currencyOf(s), () => text);
     assert.deepEqual(drafts.errors, []);
-    const report = await runImport(drafts, { api: appApi(s.app, s.orgId, ADMIN_TOKEN), dryRun: false, by: "test", record: false });
+    const report = await runImport(drafts, { api: appApi(s.app, s.orgId, s.token), dryRun: false, by: "test", record: false });
     assert.equal(report.errors.length, 0, JSON.stringify(report.errors));
   };
   const quotes = async (s: MockShop, name = "#3901") => {
@@ -1308,7 +1373,7 @@ describe("a plain order CSV whose tax convention the importer inferred keeps eac
     a = await mockShop("int");
     b = await mockShop("inu");
     await importCsv(a, plain.replaceAll("CUR", await currencyOf(a)));
-    const res = await a.app.request(`/admin/v1/orgs/${a.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${ADMIN_TOKEN}` } });
+    const res = await a.app.request(`/admin/v1/orgs/${a.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${a.token}` } });
     assert.equal(res.status, 200);
     await importCsv(b, await res.text());
   });
@@ -1417,13 +1482,13 @@ describe("Codex IMPREV5, rebuilt from its report (round 9)", () => {
         transactions: [sale(94302, "33.00")], fulfillments: ship(94302, 96302, 1), refunds: [refund(94312, "11.00", { refundLineItems: { nodes: [cancel(96302, 1, "10.00", "1.00")] } })] }),
       line(96302, 4302, "Cap", 3, "10.00", { taxLines: tax("3.00") }),
     ]);
-    const res = await s.app.request(`/admin/v1/orgs/${s.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${ADMIN_TOKEN}` } });
+    const res = await s.app.request(`/admin/v1/orgs/${s.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${s.token}` } });
     assert.equal(res.status, 200);
     const text = await res.text();
     // Every order goes round, the fee kept ones too (#4001-#4005).
     const read = readInputs({ orders: ["orders.csv"] }, await currencyOf(b), () => text);
     assert.deepEqual(read.drafts.errors, []);
-    const report = await runImport(read.drafts, { api: appApi(b.app, b.orgId, ADMIN_TOKEN), dryRun: false, by: "test", record: false });
+    const report = await runImport(read.drafts, { api: appApi(b.app, b.orgId, b.token), dryRun: false, by: "test", record: false });
     assert.equal(report.errors.length, 0, JSON.stringify(report.errors));
   });
   after(async () => { await s.dropAll(); await b.dropAll(); });
@@ -1521,12 +1586,12 @@ describe("model: with or without a tip, each line quotes what Shopify charged fo
     a = await mockShop("inx");
     b = await mockShop("iny");
     await importBulk(a, out);
-    const res = await a.app.request(`/admin/v1/orgs/${a.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${ADMIN_TOKEN}` } });
+    const res = await a.app.request(`/admin/v1/orgs/${a.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${a.token}` } });
     assert.equal(res.status, 200);
     const text = await res.text();
     const { drafts } = readInputs({ orders: ["orders.csv"] }, await currencyOf(b), () => text);
     assert.deepEqual(drafts.errors, []);
-    const report = await runImport(drafts, { api: appApi(b.app, b.orgId, ADMIN_TOKEN), dryRun: false, by: "test", record: false });
+    const report = await runImport(drafts, { api: appApi(b.app, b.orgId, b.token), dryRun: false, by: "test", record: false });
     assert.equal(report.errors.length, 0, JSON.stringify(report.errors));
   });
   after(async () => { await a?.dropAll(); await b?.dropAll(); });
@@ -1550,6 +1615,52 @@ describe("model: with or without a tip, each line quotes what Shopify charged fo
   }
 });
 
+describe("downward-edited overpaid Shopify order with negative totalOutstandingSet", () => {
+  let s: MockShop;
+  before(async () => {
+    s = await mockShop("imp_overpaid");
+    // Buyer paid $60.00, merchant edited the order down to $45.00 before issuing the refund:
+    // Shopify GraphQL totalOutstandingSet reports "-15.00".
+    await importBulk(s, [
+      order(78001, {
+        displayFinancialStatus: "PAID",
+        totalPriceSet: money("45.00"),
+        subtotalPriceSet: money("45.00"),
+        currentTotalPriceSet: money("45.00"),
+        totalOutstandingSet: money("-15.00"),
+        transactions: [sale(78101, "60.00")],
+      }),
+      line(78201, 78001, "Hardcover Storybook", 1, "45.00"),
+    ]);
+  });
+  after(async () => { await s?.dropAll(); });
+
+  test("clamps negative outstandingMinor to 0, preserves capturedMinor and totalMinor, and satisfies check-invariants.sql", async () => {
+    // Direct input validation also clamps negative outstandingMinor cleanly to 0n.
+    const parsed = orderImportInput({
+      sourceIdentifier: "overpaid-direct-test",
+      currency: "USD",
+      processedAt: "2026-10-09T10:00:00Z",
+      financialStatus: "PAID",
+      lineItems: [{ title: "Hardcover Storybook", quantity: 1, priceMinor: 4500 }],
+      totalMinor: 4500,
+      outstandingMinor: -1500,
+    });
+    assert.equal(parsed.outstandingMinor, 0n);
+
+    const row = await s.one<Row>(
+      "select total_minor::text total, captured_minor::text captured, refunded_minor::text refunded, financial_status status, shopify_history from base.cm__orders where org_id = $1 and display_name = '#78001'",
+      [s.orgId],
+    );
+    assert.equal(row.total, "4500");
+    assert.equal(row.captured, "6000");
+    assert.equal(row.refunded, "0");
+    assert.equal(row.status, "paid");
+    assert.equal((row.shopify_history as Record<string, unknown>).outstandingMinor, 0);
+    assert.deepEqual(await violations(s), []);
+  });
+});
+
 describe("Codex IMPREV6, its exact inputs (round 10)", () => {
   // The class is closed by src/importer/import-model.test.ts; these are Codex's own five witnesses, imported into shop A and, through
   // orders/export.csv, into shop B.
@@ -1571,8 +1682,8 @@ describe("Codex IMPREV6, its exact inputs (round 10)", () => {
   /** The current total on Admin REST, Admin GraphQL and orders/updated. */
   const current = async (shop: MockShop, name: string) => {
     const o = await orderOf(shop, name);
-    const rest = await (await shop.app.request(`/admin/v1/orgs/${shop.orgId}/orders/${o.number}`, { headers: { authorization: `Bearer ${ADMIN_TOKEN}` } })).json() as { order: { currentTotalMinor: string } };
-    const gql = await (await shop.app.request(`/admin/api/${API_VERSION}/graphql.json`, { method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN },
+    const rest = await (await shop.app.request(`/admin/v1/orgs/${shop.orgId}/orders/${o.number}`, { headers: { authorization: `Bearer ${shop.token}` } })).json() as { order: { currentTotalMinor: string } };
+    const gql = await (await shop.app.request(`/admin/api/${API_VERSION}/graphql.json`, { method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": shop.token },
       body: JSON.stringify({ query: `{ order(id: "gid://shopify/Order/${o.legacy}") { currentTotalPriceSet { shopMoney { amount } } } }` }) })).json() as { data: { order: { currentTotalPriceSet: { shopMoney: { amount: string } } } } };
     const hook = await renderPayload({ db: shop.db, orgId: shop.orgId, topic: "orders/updated", shopDomain: "x.myshopify.com", metafieldNamespaces: [], at: new Date() }, { id: o.legacy }) as Row;
     return [rest.order.currentTotalMinor, gql.data.order.currentTotalPriceSet.shopMoney.amount, hook.current_total_price];
@@ -1642,11 +1753,11 @@ describe("Codex IMPREV6, its exact inputs (round 10)", () => {
       line(97107, 6107, "Lamp", 2, "42.00", { taxLines: tax("14.00") }),
       line(97117, 6107, "Book", 1, "30.00"),
     ]);
-    const res = await s.app.request(`/admin/v1/orgs/${s.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${ADMIN_TOKEN}` } });
+    const res = await s.app.request(`/admin/v1/orgs/${s.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${s.token}` } });
     assert.equal(res.status, 200);
     const csv = await res.text();
     const read = readInputs({ orders: ["orders.csv"] }, await currencyOf(b), () => csv);
-    reimport = [...read.drafts.errors, ...(await runImport(read.drafts, { api: appApi(b.app, b.orgId, ADMIN_TOKEN), dryRun: false, by: "test", record: false })).errors];
+    reimport = [...read.drafts.errors, ...(await runImport(read.drafts, { api: appApi(b.app, b.orgId, b.token), dryRun: false, by: "test", record: false })).errors];
   });
   after(async () => { await s?.dropAll(); await b?.dropAll(); });
 
@@ -1684,6 +1795,52 @@ describe("Codex IMPREV6, its exact inputs (round 10)", () => {
       assert.deepEqual(await violations(shop()), []);
     });
   }
+});
+
+describe("downward-edited overpaid Shopify order with negative totalOutstandingSet", () => {
+  let s: MockShop;
+  before(async () => {
+    s = await mockShop("imp_overpaid");
+    // Buyer paid $60.00, merchant edited the order down to $45.00 before issuing the refund:
+    // Shopify GraphQL totalOutstandingSet reports "-15.00".
+    await importBulk(s, [
+      order(78001, {
+        displayFinancialStatus: "PAID",
+        totalPriceSet: money("45.00"),
+        subtotalPriceSet: money("45.00"),
+        currentTotalPriceSet: money("45.00"),
+        totalOutstandingSet: money("-15.00"),
+        transactions: [sale(78101, "60.00")],
+      }),
+      line(78201, 78001, "Hardcover Storybook", 1, "45.00"),
+    ]);
+  });
+  after(async () => { await s?.dropAll(); });
+
+  test("clamps negative outstandingMinor to 0, preserves capturedMinor and totalMinor, and satisfies check-invariants.sql", async () => {
+    // Direct input validation also clamps negative outstandingMinor cleanly to 0n.
+    const parsed = orderImportInput({
+      sourceIdentifier: "overpaid-direct-test",
+      currency: "USD",
+      processedAt: "2026-10-09T10:00:00Z",
+      financialStatus: "PAID",
+      lineItems: [{ title: "Hardcover Storybook", quantity: 1, priceMinor: 4500 }],
+      totalMinor: 4500,
+      outstandingMinor: -1500,
+    });
+    assert.equal(parsed.outstandingMinor, 0n);
+
+    const row = await s.one<Row>(
+      "select total_minor::text total, captured_minor::text captured, refunded_minor::text refunded, financial_status status, shopify_history from base.cm__orders where org_id = $1 and display_name = '#78001'",
+      [s.orgId],
+    );
+    assert.equal(row.total, "4500");
+    assert.equal(row.captured, "6000");
+    assert.equal(row.refunded, "0");
+    assert.equal(row.status, "paid");
+    assert.equal((row.shopify_history as Record<string, unknown>).outstandingMinor, 0);
+    assert.deepEqual(await violations(s), []);
+  });
 });
 
 describe("Codex IMPREV7 #3, its exact inputs: a return comes from a shipment dated on or before it (round 11)", () => {
@@ -1725,11 +1882,11 @@ describe("Codex IMPREV7 #3, its exact inputs: a return comes from a shipment dat
           refundLineItems: { nodes: [{ ...refundLine(77303, 1, "9.99", n ? "1.66" : "1.67"), restockType: "RETURN" }] } })) }),
       line(77303, 77003, "Cap", 2, "9.99", { taxLines: tax("3.33") }),
     ]));
-    const res = await s.app.request(`/admin/v1/orgs/${s.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${ADMIN_TOKEN}` } });
+    const res = await s.app.request(`/admin/v1/orgs/${s.orgId}/orders/export.csv`, { headers: { authorization: `Bearer ${s.token}` } });
     assert.equal(res.status, 200);
     const csv = await res.text();
     const read = readInputs({ orders: ["orders.csv"] }, await currencyOf(b), () => csv);
-    reimport = [...read.drafts.errors, ...(await runImport(read.drafts, { api: appApi(b.app, b.orgId, ADMIN_TOKEN), dryRun: false, by: "test", record: false })).errors];
+    reimport = [...read.drafts.errors, ...(await runImport(read.drafts, { api: appApi(b.app, b.orgId, b.token), dryRun: false, by: "test", record: false })).errors];
   });
   after(async () => { await s?.dropAll(); await b?.dropAll(); });
 
@@ -1757,4 +1914,50 @@ describe("Codex IMPREV7 #3, its exact inputs: a return comes from a shipment dat
       assert.deepEqual(await violations(shop()), []);
     });
   }
+});
+
+describe("downward-edited overpaid Shopify order with negative totalOutstandingSet", () => {
+  let s: MockShop;
+  before(async () => {
+    s = await mockShop("imp_overpaid");
+    // Buyer paid $60.00, merchant edited the order down to $45.00 before issuing the refund:
+    // Shopify GraphQL totalOutstandingSet reports "-15.00".
+    await importBulk(s, [
+      order(78001, {
+        displayFinancialStatus: "PAID",
+        totalPriceSet: money("45.00"),
+        subtotalPriceSet: money("45.00"),
+        currentTotalPriceSet: money("45.00"),
+        totalOutstandingSet: money("-15.00"),
+        transactions: [sale(78101, "60.00")],
+      }),
+      line(78201, 78001, "Hardcover Storybook", 1, "45.00"),
+    ]);
+  });
+  after(async () => { await s?.dropAll(); });
+
+  test("clamps negative outstandingMinor to 0, preserves capturedMinor and totalMinor, and satisfies check-invariants.sql", async () => {
+    // Direct input validation also clamps negative outstandingMinor cleanly to 0n.
+    const parsed = orderImportInput({
+      sourceIdentifier: "overpaid-direct-test",
+      currency: "USD",
+      processedAt: "2026-10-09T10:00:00Z",
+      financialStatus: "PAID",
+      lineItems: [{ title: "Hardcover Storybook", quantity: 1, priceMinor: 4500 }],
+      totalMinor: 4500,
+      outstandingMinor: -1500,
+    });
+    assert.equal(parsed.outstandingMinor, 0n);
+
+    const row = await s.one<Row>(
+      "select total_minor::text total, captured_minor::text captured, refunded_minor::text refunded, financial_status status, shopify_history from base.cm__orders where org_id = $1 and display_name = '#78001'",
+      [s.orgId],
+    );
+    assert.equal(row.total, "4500");
+    assert.equal(row.captured, "6000");
+    assert.equal(row.refunded, "0");
+    assert.equal(row.status, "paid");
+    assert.equal((row.shopify_history as Record<string, unknown>).outstandingMinor, 0);
+    assert.deepEqual(await violations(s), []);
+  });
 });

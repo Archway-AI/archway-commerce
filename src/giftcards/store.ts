@@ -3,6 +3,7 @@
 // A code is a bearer secret, so it is stored as its sha256 and shown once, when the card is issued (like a client secret: governance keeps
 // it out of the stored request). Every change of a balance is a row of cm__gift_card_ledger in the same transaction as the change, and the
 // database refuses a balance below zero or above the first value (db/0011_returns_giftcards.sql).
+import { queueNotice } from "../email/notice-queue.ts";
 import { createHash, randomInt, randomUUIDv7 } from "node:crypto";
 import { and, asc, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { UserError } from "../admin/input.ts";
@@ -134,6 +135,8 @@ export type IssuePlan = {
   codeSha256: string | null; lastCharacters: string | null;
   expiresAt: string | null; note: string | null;
   recipientId?: string; sealedCode?: string;
+  /** The customer who bought the card for someone else: told by a receipt, never given the code. */
+  buyerId?: string;
 };
 
 /** Reads a stored plan back and refuses one the planner would not have made. */
@@ -148,6 +151,7 @@ export function checkedIssuePlan(raw: unknown): IssuePlan {
   return {
     ...(typeof plan.recipientId === "string" ? {recipientId: plan.recipientId} : {}),
     ...(typeof plan.sealedCode === "string" ? {sealedCode: plan.sealedCode} : {}),
+    ...(typeof plan.buyerId === "string" ? {buyerId: plan.buyerId} : {}),
     initialMinor, currency, codeSha256: codeSha256 as string | null, lastCharacters: lastCharacters as string | null,
     expiresAt: expiresAt as string | null, note: parseNote(note, "note"),
   };
@@ -186,6 +190,10 @@ export async function issueGiftCard(tx: Tx, orgId: string, plan: IssuePlan, issu
     delivery = { emailRecipient: recipient.id, emailEnvelope: sealGiftCode(code, orgId + ":" + card.legacyId + ":" + recipient.id, mailSecret) };
   }
   await queueGiftCardEvent(tx, "gift_cards/create", card, delivery);
+  // The buyer of a gift for someone else gets a receipt that names the recipient; the code goes only to the recipient.
+  if (plan.recipientId && plan.buyerId && plan.buyerId !== plan.recipientId) {
+    await queueNotice(tx, orgId, "gift_cards/receipt", { id: String(card.legacyId), buyer_id: plan.buyerId, recipient_id: plan.recipientId }, { emailRecipient: plan.buyerId });
+  }
   return { card, code: delivery ? null : generated?.display ?? null };
 }
 

@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionData } from "../../../../lib/session.ts";
 
 const { read } = vi.hoisted(() => ({ read: vi.fn() }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }) }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }) }));
 vi.mock("../../../../lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../../../lib/principal.ts", () => ({ getServerSession: vi.fn(), SessionCheckUnavailable: class extends Error {} }));
 
@@ -68,7 +68,7 @@ describe("fulfillment services on Shipping and delivery", () => {
     const out = html(await ShippingAndDelivery({ session }));
     expect(out).toContain('href="/settings/archway/shipping-providers"');
     expect(out).toContain("General profile");
-    expect(read.mock.calls.map((c) => c[1]).sort()).toEqual(["/fulfillment-services", "/locations?first=100", "/shipping", "/shipping/managed", "/shop"]);
+    expect(read.mock.calls.map((c) => c[1]).sort()).toEqual(["/fulfillment-services", "/locations?first=100", "/packages", "/shipping", "/shipping-profiles", "/shipping/managed", "/shop"]);
   });
 
   it("still renders the page when services cannot be read", async () => {

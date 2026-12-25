@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Gift } from "lucide-react";
 import { Page } from "../../../components/page.tsx";
+import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { StatusBadge } from "../../../components/ui.tsx";
 import type { GiftCardSummary } from "../../../lib/engine-types.ts";
@@ -12,7 +12,6 @@ import { requireServerSession } from "../../../lib/principal.ts";
 import { getShopTimezone } from "../../../lib/shop-timezone.ts";
 import { loadList, pagingQuery } from "../../../lib/reads.ts";
 import { savedViewsFor } from "../../../lib/views.ts";
-import { exportHref } from "../../../lib/export.ts";
 import { effectiveGiftCardStatus, giftCardStatusBadge, giftCardStatusQueryParam } from "../../../lib/gift-cards.ts";
 
 export const metadata: Metadata = { title: "Gift cards" };
@@ -38,6 +37,7 @@ export default async function GiftCardsPage({ searchParams }: { searchParams: Pr
     const badge = giftCardStatusBadge(effectiveGiftCardStatus(g, now));
     return {
       id: g.id,
+      version: g.version ?? 1,
       label: `gift card ending ${g.lastCharacters ?? ""}`,
       cells: {
         code: <Link href={`/gift-cards/${g.id}`} className="font-medium hover:underline">Gift card ending {g.lastCharacters ?? "—"}</Link>,
@@ -54,13 +54,15 @@ export default async function GiftCardsPage({ searchParams }: { searchParams: Pr
   return (
     <Page
       title="Gift cards"
-      icon={Gift}
-      secondary={[{
-        label: "Export",
-        action: "gift-cards.export",
-        // The list filters on enabled=true|expired|false; the engine's filter is status=active|expired|disabled.
-        href: exportHref("gift-cards", { ...params, enabled: "", status: statusParam }),
-      }]}
+      secondary={[
+        <ExportDialogButton
+          key="export"
+          resource="gift-cards"
+          entityPlural="gift cards"
+          params={{ ...params, enabled: "", status: statusParam }}
+          action="gift-cards.export"
+        />,
+      ]}
     >
       <IndexTable
         resource="gift-cards"
@@ -86,6 +88,21 @@ export default async function GiftCardsPage({ searchParams }: { searchParams: Pr
         }]}
         params={params}
         views={views}
+        selectAllConfig={{
+          listPath: "/gift-cards",
+          responseKey: "giftCards",
+          query: { q: params.q ?? "", status: statusParam },
+        }}
+        bulkActions={[
+          {
+            label: "Deactivate gift cards",
+            action: "cm.gift_card.disable",
+            method: "POST",
+            path: "/gift-cards/{id}/disable?expectedVersion={version}",
+            tone: "danger",
+            confirm: "Deactivate {n} gift card(s)? This cannot be undone.",
+          },
+        ]}
         prevHref={prevHref}
         nextHref={nextHref}
         empty={{ icon: "gift-cards", text: "Gift cards you issue will show here." }}

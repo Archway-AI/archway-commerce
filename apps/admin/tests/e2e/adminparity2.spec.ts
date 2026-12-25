@@ -56,7 +56,7 @@ test.describe("Collections and store settings", () => {
     await expect(page.getByRole("heading", { name: `TabTarget Smart ${tag}` })).toBeVisible();
 
     // Returning via breadcrumb keeps the exact filtered list
-    await page.locator("main").getByRole("link", { name: "Back to Collections" }).click();
+    await page.getByRole("banner").getByRole("link", { name: "Collections", exact: true }).click();
     await expect(page).toHaveURL(/\/collections\?/);
     await expect(page).toHaveURL(/kind=smart/);
     await expect(page).toHaveURL(new RegExp(`q=${tag}`));
@@ -347,7 +347,7 @@ test.describe("Collections and store settings", () => {
       await page.goto("/settings?section=shipping");
       await page.locator("main").getByRole("link", { name: linkName }).click();
       await expect(page).toHaveURL(expectedUrl);
-      await expect(page.getByRole("link", { name: /Back to Shipping and delivery/ })).toHaveAttribute("href", "/settings?section=shipping");
+      await expect(page.getByRole("banner").getByRole("link", { name: "Shipping and delivery", exact: true })).toHaveAttribute("href", "/settings?section=shipping");
     }
 
     // Create a zone, reject a conflicting country zone, reject an inverted price rate, then save valid rate
@@ -503,7 +503,7 @@ test.describe("Collections and store settings", () => {
     await page.goto("/settings");
     const settingsNav = page.getByRole("navigation", { name: "Settings", exact: true });
     await expect(settingsNav).toBeVisible();
-    await expect(settingsNav.getByRole("heading", { name: "Settings", level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Settings", level: 1 })).toBeVisible();
     await captureModes(page, "07-settings-narrow-index", [[640, 900]]);
 
     await page.setViewportSize({ width: 640, height: 900 });
@@ -511,8 +511,7 @@ test.describe("Collections and store settings", () => {
     await expect(page).toHaveURL(/\/settings\/locations$/);
     await expect(settingsNav).toBeHidden();
     await expect(page.getByRole("heading", { name: "Locations", level: 1 })).toBeVisible();
-    // Item 31 made the narrow back link a breadcrumb ("Back to Settings").
-    const narrowBack = page.locator("main").getByRole("navigation", { name: "Settings breadcrumb" }).getByRole("link", { name: "Back to Settings" });
+    const narrowBack = page.getByRole("banner").getByRole("link", { name: "Back to Settings", exact: true });
     await expect(narrowBack).toBeVisible();
     await expect(narrowBack).toHaveAttribute("href", "/settings?selected=locations");
     await captureModes(page, "07-settings-narrow-locations", [[640, 900]]);

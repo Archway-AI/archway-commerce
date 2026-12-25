@@ -28,9 +28,10 @@ import { allocateLegacyIdsInTx, allocateOrderCountersInTx } from "../db/shop-cou
 import { customers, draftOrders, orderDiscounts, orderLines, orders, products, redactedEmails, shops, variants } from "../db/schema.ts";
 import { emailHash } from "../customer/privacy.ts";
 import { lockHolders } from "../customer/holders.ts";
-import type { DraftLine } from "../db/schema.ts";
+import type { Attribute, DraftLine } from "../db/schema.ts";
 import { decimal, fractionDigits, gid, parseGid } from "../format.ts";
 import { TaxError, addressOf, quoteTax, shopTaxMode } from "../tax/quote.ts";
+import { productTaxCodes, taxCodeOf } from "../tax/product-tax-code.ts";
 import type { TaxMode, TaxQuoteInput } from "../tax/quote.ts";
 import { createHash } from "node:crypto";
 import type { Queryable } from "../db/client.ts";
@@ -54,8 +55,8 @@ export type DraftRow = typeof draftOrders.$inferSelect;
 // ---- input -------------------------------------------------------------------------------------
 
 type LineInput =
-  | { kind: "variant"; variantId: string; quantity: number; priceMinor?: bigint }
-  | { kind: "custom"; title: string; quantity: number; priceMinor: bigint; requiresShipping: boolean; sku: string | null };
+  | { kind: "variant"; variantId: string; quantity: number; priceMinor?: bigint; attributes?: Attribute[] }
+  | { kind: "custom"; title: string; quantity: number; priceMinor: bigint; requiresShipping: boolean; sku: string | null; attributes?: Attribute[] };
 
 export type DraftInput = {
   email?: string | null; customerId?: string | null; lines?: LineInput[]; discountMinor?: bigint; shipping?: { title: string; priceMinor: bigint } | null;
@@ -77,6 +78,24 @@ function draftAddress(value: unknown, field: string): MailingAddress | null {
   return address;
 }
 
+function parseLineAttributes(raw: unknown, field: string): Attribute[] | undefined {
+  if (raw === undefined) return undefined;
+  const seen = new Set<string>();
+  return array(raw, field, 50).map((item, i) => {
+    const entry = obj(item, `${field}[${i}]`);
+    assertKnownKeys(entry, ["key", "value"], `${field}[${i}]`);
+    const key = str(entry.key, `${field}[${i}].key`, 255);
+    if (seen.has(key)) {
+      throw userError(400, [field, i, "key"], `Duplicate attribute key "${key}" in ${field}`, "INVALID");
+    }
+    seen.add(key);
+    if (typeof entry.value !== "string" || entry.value.length > 1000 || entry.value.includes("\0")) {
+      throw userError(400, [field, i, "value"], `${field}[${i}].value must be text of at most 1000 characters`, "INVALID");
+    }
+    return { key, value: entry.value };
+  });
+}
+
 export function draftInput(raw: unknown, creating: boolean): DraftInput {
   const input: Input = obj(raw, "body");
   assertKnownKeys(input, creating ? DRAFT_KEYS : [...DRAFT_KEYS, "expectedVersion"]);
@@ -87,13 +106,15 @@ export function draftInput(raw: unknown, creating: boolean): DraftInput {
     out.lines = array(input.lines, "lines", 100).map((l, i): LineInput => {
       const line = obj(l, `lines[${i}]`);
       assertKnownKeys(line, line.variantId === undefined
-        ? ["title", "quantity", "priceMinor", "requiresShipping", "sku"]
-        : ["variantId", "quantity", "priceMinor"], `lines[${i}]`);
+        ? ["title", "quantity", "priceMinor", "requiresShipping", "sku", "attributes"]
+        : ["variantId", "quantity", "priceMinor", "attributes"], `lines[${i}]`);
       const quantity = int(line.quantity, `lines[${i}].quantity`, 1, 10_000);
-      if (line.variantId !== undefined) return { kind: "variant", variantId: uuidOf(line.variantId, `lines[${i}].variantId`), quantity, priceMinor: line.priceMinor === undefined ? undefined : minor(line.priceMinor, `lines[${i}].priceMinor`) };
+      const attributes = parseLineAttributes(line.attributes, `lines[${i}].attributes`);
+      if (line.variantId !== undefined) return { kind: "variant", variantId: uuidOf(line.variantId, `lines[${i}].variantId`), quantity, priceMinor: line.priceMinor === undefined ? undefined : minor(line.priceMinor, `lines[${i}].priceMinor`), ...(attributes !== undefined ? { attributes } : {}) };
       return {
         kind: "custom", title: str(line.title, `lines[${i}].title`, 255), quantity, priceMinor: minor(line.priceMinor, `lines[${i}].priceMinor`),
         requiresShipping: bool(line.requiresShipping, `lines[${i}].requiresShipping`) ?? true, sku: optStr(line.sku, `lines[${i}].sku`, 100) ?? null,
+        ...(attributes !== undefined ? { attributes } : {}),
       };
     });
   }
@@ -160,13 +181,17 @@ export function shopifyDraftBody(raw: unknown, currency: string): Record<string,
   if (input.lineItems !== undefined) {
     out.lines = array(input.lineItems, "lineItems", 100).map((l, i) => {
       const line = obj(l, `lineItems[${i}]`);
-      const known = ["variantId", "quantity", "title", "originalUnitPrice", "originalUnitPriceWithCurrency", "requiresShipping", "sku"];
+      const known = ["variantId", "quantity", "title", "originalUnitPrice", "originalUnitPriceWithCurrency", "requiresShipping", "sku", "customAttributes", "attributes"];
       const extra = Object.keys(line).find((k) => !known.includes(k));
       if (extra) throw new WriteError(400, `lineItems[${i}].${extra} is not supported on a draft order yet`);
+      if (line.customAttributes !== undefined && line.attributes !== undefined) {
+        throw new WriteError(400, `lineItems[${i}] must send customAttributes or attributes, not both`);
+      }
+      const attrs = line.customAttributes ?? line.attributes;
       const unitMinor = linePrice(line, i);
-      if (line.variantId !== undefined) return { variantId: line.variantId, quantity: line.quantity, ...(unitMinor === undefined ? {} : { priceMinor: unitMinor }) };
+      if (line.variantId !== undefined) return { variantId: line.variantId, quantity: line.quantity, ...(unitMinor === undefined ? {} : { priceMinor: unitMinor }), ...(attrs === undefined ? {} : { attributes: attrs }) };
       if (unitMinor === undefined) throw new WriteError(400, `lineItems[${i}].originalUnitPrice or originalUnitPriceWithCurrency is required for a custom item`);
-      return { title: line.title, quantity: line.quantity, priceMinor: unitMinor, requiresShipping: line.requiresShipping, sku: line.sku };
+      return { title: line.title, quantity: line.quantity, priceMinor: unitMinor, requiresShipping: line.requiresShipping, sku: line.sku, ...(attrs === undefined ? {} : { attributes: attrs }) };
     });
   }
   for (const k of ["email", "note", "tags", "shippingAddress", "billingAddress", "taxExempt"]) if (input[k] !== undefined) out[k] = input[k];
@@ -241,14 +266,14 @@ async function snapshot(tx: Queryable, orgId: string, currency: string, lines: L
   const out: DraftLine[] = [];
   for (const l of lines) {
     if (l.kind === "custom") {
-      out.push({ variantId: null, productId: null, title: l.title, variantTitle: "", sku: l.sku, quantity: l.quantity, unitPriceMinor: l.priceMinor.toString(), discountMinor: "0", requiresShipping: l.requiresShipping });
+      out.push({ variantId: null, productId: null, title: l.title, variantTitle: "", sku: l.sku, quantity: l.quantity, unitPriceMinor: l.priceMinor.toString(), discountMinor: "0", requiresShipping: l.requiresShipping, attributes: l.attributes ?? [] });
       continue;
     }
     const [v] = await tx.select({ id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, priceMinor: variants.priceMinor, currency: variants.currency, requiresShipping: variants.requiresShipping, productTitle: products.title })
       .from(variants).innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId))).where(and(eq(variants.orgId, orgId), eq(variants.id, l.variantId)));
     if (!v) throw new WriteError(404, `variant ${l.variantId} not found`);
     if (v.currency !== currency) throw new WriteError(409, `"${v.productTitle}" is priced in ${v.currency}, the draft is in ${currency}`);
-    out.push({ variantId: v.id, productId: v.productId, title: v.productTitle, variantTitle: v.title, sku: v.sku, quantity: l.quantity, unitPriceMinor: (l.priceMinor ?? v.priceMinor).toString(), discountMinor: "0", requiresShipping: v.requiresShipping });
+    out.push({ variantId: v.id, productId: v.productId, title: v.productTitle, variantTitle: v.title, sku: v.sku, quantity: l.quantity, unitPriceMinor: (l.priceMinor ?? v.priceMinor).toString(), discountMinor: "0", requiresShipping: v.requiresShipping, attributes: l.attributes ?? [] });
   }
   return out;
 }
@@ -307,6 +332,8 @@ type DraftBasis = {
   discountMinor: bigint; shippingMinor: bigint; shippingAddress: MailingAddress | null; billingAddress: MailingAddress | null;
   /** The draft's own flag (DraftOrderInput.taxExempt); the customer's exemption is added to it in `exempt`. */
   taxExempt: boolean; exempt: boolean; taxesIncluded: boolean;
+  /** The lines' product tax codes (db/0883), by product id. */
+  taxCodes: Map<string, string>;
 };
 
 /** `lock`: the customer's row is shared-locked while it is read, as draftCustomer says (a write, under the transaction that saves the draft). */
@@ -330,6 +357,7 @@ async function basisOf(q: Tx | Db, orgId: string, d: DraftRow | null, input: Dra
     shippingAddress: input.shippingAddress === undefined ? d?.shippingAddress ?? null : input.shippingAddress,
     billingAddress: input.billingAddress === undefined ? d?.billingAddress ?? null : input.billingAddress,
     taxExempt, exempt: taxExempt || customer?.taxExempt === true,
+    taxCodes: await productTaxCodes(q, orgId, lines.map((l) => l.productId)),
   };
 }
 
@@ -338,7 +366,8 @@ function taxInputOf(b: DraftBasis, scope: string): TaxQuoteInput {
   const shares = allocateDiscount(b.lines.map((l) => multiplyMinor(BigInt(l.unitPriceMinor), BigInt(l.quantity))), b.discountMinor);
   return {
     scope, inclusive: b.taxesIncluded, currency: b.currency, shippingMinor: b.shippingMinor, exempt: b.exempt, address: addressOf(b.shippingAddress) ?? addressOf(b.billingAddress),
-    lines: b.lines.map((l, i) => ({ reference: `line-${i}`, quantity: l.quantity, amountMinor: subtractMinor(multiplyMinor(BigInt(l.unitPriceMinor), BigInt(l.quantity)), shares[i]) })),
+    lines: b.lines.map((l, i) => ({ reference: `line-${i}`, quantity: l.quantity, amountMinor: subtractMinor(multiplyMinor(BigInt(l.unitPriceMinor), BigInt(l.quantity)), shares[i]),
+      ...taxCodeOf(l.productId ? b.taxCodes.get(l.productId) : null) })),
   };
 }
 const fingerprintOf = (i: TaxQuoteInput) => createHash("sha256").update(JSON.stringify({ ...i, scope: "" }, (_k, v) => (typeof v === "bigint" ? v.toString() : v))).digest("hex");
@@ -402,7 +431,7 @@ async function erasedAddress(db: Tx | Db, orgId: string, email: string) {
   return !!hit;
 }
 
-const draftPayload = (d: DraftRow, extra: Record<string, unknown> = {}) => ({
+export const draftPayload = (d: DraftRow, extra: Record<string, unknown> = {}) => ({
   id: Number(d.legacyId), admin_graphql_api_id: gid("DraftOrder", d.legacyId), name: `#D${d.number}`, status: d.status, email: d.email, currency: d.currency,
   total_price: decimal(d.totalMinor, d.currency), total_tax: decimal(d.taxMinor, d.currency), tax_exempt: d.taxExempt, taxes_included: d.taxesIncluded, tags: d.tags.join(", "), note: d.note, order_id: d.completedOrderId, invoice_url: d.paymentUrl, updated_at: d.updatedAt.toISOString(), ...extra,
 });
@@ -652,7 +681,7 @@ async function placeOrder(tx: Tx, d: DraftRow, orderId: string, session: { id: s
   const bundled = await bundleParts(tx, orgId, d.lines.flatMap((l) => (l.variantId ? [l.variantId] : [])));
   await tx.insert(orderLines).values(placement.lines.map((l) => ({
     orgId, id: randomUUIDv7(), orderId, variantId: l.variantId, productId: l.productId, productTitle: l.title, variantTitle: l.variantTitle || "Default Title", sku: l.sku,
-    quantity: l.quantity, unitPriceMinor: BigInt(l.unitMinor), discountMinor: BigInt(l.discountMinor), taxMinor: BigInt(l.taxMinor!), taxRecoveryState: "known" as const, taxReference: d.taxCalculationId ? l.reference : null, requiresShipping: l.requiresShipping, components: (l.variantId && bundled.get(l.variantId)) || [],
+    quantity: l.quantity, unitPriceMinor: BigInt(l.unitMinor), discountMinor: BigInt(l.discountMinor), taxMinor: BigInt(l.taxMinor!), taxRecoveryState: "known" as const, taxReference: d.taxCalculationId ? l.reference : null, requiresShipping: l.requiresShipping, attributes: l.attributes ?? [], components: (l.variantId && bundled.get(l.variantId)) || [],
   })));
   if (d.discountMinor > 0n) await tx.insert(orderDiscounts).values({ orgId, id: randomUUIDv7(), orderId, code: "DRAFT", kind: "fixed_amount", amountMinor: d.discountMinor });
 
@@ -662,9 +691,18 @@ async function placeOrder(tx: Tx, d: DraftRow, orderId: string, session: { id: s
     if (at) await move(tx, orgId, { variantId, locationId: at, committed: quantity, reason: "order_placed", refType: "order", refId: orderId });
   }
   await syncFulfillmentOrders(tx, order, now);
-  await queueOrderCreated(tx, order);
-  if (order.financialStatus === "paid") await queueOrderPaid(tx, order); // a draft with nothing to pay
-  return (await assessOrder(tx, orgId, orderId, now)).order;
+  const createdEventId = randomUUIDv7();
+  const assessed = await assessOrder(tx, orgId, orderId, now, { deferEvent: true });
+  await queueOrderCreated(tx, assessed.order, {}, createdEventId);
+  if (assessed.order.financialStatus === "paid") {
+    await queueOrderPaid(tx, assessed.order, { timing: "placement", riskAssessment: assessed }); // a draft with nothing to pay
+  }
+  await assessed.queueRiskEvent?.();
+  if (assessed.order.financialStatus === "paid") {
+    const [fresh] = await tx.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)));
+    if (fresh) return fresh;
+  }
+  return assessed.order;
 }
 
 // ---- reads -------------------------------------------------------------------------------------
@@ -673,7 +711,7 @@ export function draftView(d: DraftRow) {
   const { subtotalMinor, shippingMinor } = draftGrossAmounts(d);
   return {
     id: d.id, legacyId: d.legacyId.toString(), name: `#D${d.number}`, number: d.number, status: d.status, email: d.email, customerId: d.customerId, currency: d.currency,
-    lines: d.lines, totals: { subtotalMinor: subtotalMinor.toString(), discountMinor: d.discountMinor.toString(), shippingMinor: shippingMinor.toString(), taxMinor: d.taxMinor.toString(), totalMinor: d.totalMinor.toString() },
+    lines: d.lines.map((l) => ({ ...l, attributes: l.attributes ?? [] })), totals: { subtotalMinor: subtotalMinor.toString(), discountMinor: d.discountMinor.toString(), shippingMinor: shippingMinor.toString(), taxMinor: d.taxMinor.toString(), totalMinor: d.totalMinor.toString() },
     taxExempt: d.taxExempt, taxesIncluded: d.taxesIncluded,
     shippingTitle: d.shippingTitle, shippingAddress: d.shippingAddress, billingAddress: d.billingAddress, note: d.note, tags: d.tags,
     orderId: d.completedOrderId, completedAt: d.completedAt?.toISOString() ?? null, paymentUrl: d.paymentUrl, created: d.createdAt.toISOString(), updatedAt: d.updatedAt.toISOString(), version: d.version,
@@ -689,8 +727,13 @@ export async function draftViewWithTax(db: Queryable, d: DraftRow) {
   return { ...draftView(d), taxExempt: exempt, tax: { status, ...(status === "pending" ? { pendingReason } : {}) } };
 }
 
-export async function listDrafts(db: Db, orgId: string, limit = 50) {
-  const rows = await db.select().from(draftOrders).where(eq(draftOrders.orgId, orgId)).orderBy(desc(draftOrders.createdAt), desc(draftOrders.number)).limit(limit);
+export async function listDrafts(db: Db, orgId: string, opts: number | { limit?: number; tag?: string } = 50) {
+  const limit = typeof opts === "number" ? opts : opts.limit ?? 50;
+  const tag = typeof opts === "number" ? undefined : opts.tag;
+  const where = tag
+    ? and(eq(draftOrders.orgId, orgId), sql`${draftOrders.tags} @> array[${tag}]::text[]`)
+    : eq(draftOrders.orgId, orgId);
+  const rows = await db.select().from(draftOrders).where(where).orderBy(desc(draftOrders.createdAt), desc(draftOrders.number)).limit(limit);
   return { draftOrders: rows.map(draftView) };
 }
 

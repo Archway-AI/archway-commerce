@@ -1,8 +1,16 @@
 // Analytics date presets, comparison ranges and delta formatting.
 
 export type DatePresetKey = "today" | "7d" | "30d" | "90d" | "custom";
-export type CompareOption = "previous_period" | "previous_year" | "none";
+export type CompareOption = "previous_period" | "previous_year" | "weekday_previous_year" | "custom" | "none";
 export type IntervalOption = "day" | "week" | "month";
+
+export const COMPARE_OPTIONS: readonly { key: CompareOption; label: string }[] = [
+  { key: "none", label: "No comparison" },
+  { key: "previous_period", label: "Previous period" },
+  { key: "previous_year", label: "Previous year" },
+  { key: "weekday_previous_year", label: "Previous year (match day of week)" },
+  { key: "custom", label: "Custom period" },
+];
 
 export const DATE_PRESETS: readonly { key: DatePresetKey; label: string; days?: number }[] = [
   { key: "today", label: "Today", days: 1 },
@@ -48,8 +56,83 @@ export function resolveDateRange(
 }
 
 export function resolveCompareOption(value?: string): CompareOption {
-  if (value === "previous_year" || value === "none" || value === "previous_period") return value;
+  if (
+    value === "previous_year" ||
+    value === "weekday_previous_year" ||
+    value === "custom" ||
+    value === "none" ||
+    value === "previous_period"
+  ) {
+    return value;
+  }
   return "previous_period";
+}
+
+export function computeComparisonRange(
+  from: string,
+  to: string,
+  compare: CompareOption,
+  customFrom?: string,
+  customTo?: string,
+): { from: string; to: string; label: string } | null {
+  if (compare === "none" || !DAY_RE.test(from) || !DAY_RE.test(to)) return null;
+  const spanDays = Math.max(1, Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS) + 1);
+  if (compare === "previous_period") {
+    const prevTo = shiftCalendarDay(from, -1);
+    const prevFrom = shiftCalendarDay(prevTo, -(spanDays - 1));
+    return { from: prevFrom, to: prevTo, label: "Previous period" };
+  }
+  if (compare === "weekday_previous_year") {
+    return {
+      from: shiftCalendarDay(from, -364),
+      to: shiftCalendarDay(to, -364),
+      label: "Previous year (weekday-matched)",
+    };
+  }
+  if (compare === "previous_year") {
+    const shiftYear = (day: string) => {
+      const [y, m, d] = day.split("-").map(Number);
+      const dt = new Date(Date.UTC((y ?? 2026) - 1, (m ?? 1) - 1, d ?? 1));
+      return dt.toISOString().slice(0, 10);
+    };
+    return { from: shiftYear(from), to: shiftYear(to), label: "Previous year" };
+  }
+  const cFrom = customFrom && DAY_RE.test(customFrom) ? customFrom : shiftCalendarDay(from, -spanDays);
+  const cTo = customTo && DAY_RE.test(customTo) ? customTo : shiftCalendarDay(cFrom, spanDays - 1);
+  return { from: cFrom <= cTo ? cFrom : cTo, to: cTo, label: "Custom comparison" };
+}
+
+export function computeDelta(current: number, previous: number | null | undefined): number | null {
+  if (previous === null || previous === undefined || !Number.isFinite(previous)) return null;
+  if (previous === 0) return current === 0 ? 0 : null;
+  return (current - previous) / Math.abs(previous);
+}
+
+export function buildReportQuerySpec(opts: {
+  slug: string;
+  metrics: readonly string[];
+  dimension: string;
+  from?: string | undefined;
+  to?: string | undefined;
+  interval?: string | undefined;
+  compareLabel?: string | null | undefined;
+  compareFrom?: string | undefined;
+  compareTo?: string | undefined;
+  locationId?: string | undefined;
+  target?: string | undefined;
+}): string {
+  const lines = [
+    `FROM ${opts.slug.replace(/-/g, "_")}`,
+    `  SHOW ${opts.metrics.join(", ")}`,
+    `  GROUP BY ${opts.dimension}${opts.interval ? ` (${opts.interval})` : ""}`,
+  ];
+  if (opts.from && opts.to) lines.push(`  SINCE ${opts.from} UNTIL ${opts.to}`);
+  if (opts.compareLabel && opts.compareFrom && opts.compareTo) {
+    lines.push(`  COMPARE TO ${opts.compareFrom}..${opts.compareTo} -- ${opts.compareLabel}`);
+  }
+  if (opts.locationId) lines.push(`  WHERE location_id = '${opts.locationId}'`);
+  if (opts.target) lines.push(`  TARGET ${opts.target}`);
+  return lines.join("\n");
 }
 
 export function resolveIntervalOption(value?: string, from?: string, to?: string): IntervalOption {

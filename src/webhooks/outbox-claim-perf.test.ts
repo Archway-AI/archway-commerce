@@ -27,7 +27,7 @@ import { MAX_INLINE_BATCHES } from "./coalesce.ts";
 import { CLAIM_PREDICATE as STOREFRONT_CLAIM, MAX_ATTEMPTS as STOREFRONT_MAX_ATTEMPTS, STOREFRONT_TOPICS, deliverInBackground, deliverOutbox, settleBackgroundDeliveries } from "./outbox.ts";
 import type { OutboxConfig } from "./outbox.ts";
 
-const EMAIL_MIGRATION = readFileSync(new URL("../../db/0867_outbox_email_claim_indexes_v2.sql", import.meta.url), "utf8");
+const EMAIL_MIGRATION = readFileSync(new URL("../../db/0892_back_in_stock_waitlist.sql", import.meta.url), "utf8");
 const MIGRATION = readFileSync(new URL("../../db/0809_outbox_claim_indexes.sql", import.meta.url), "utf8");
 const NEW_INDEXES = ["cm__outbox_email_org_claim_ix", "cm__outbox_email_claim_ix", "cm__outbox_storefront_claim_ix", "cm__outbox_org_topic_created_ix"];
 const WEBHOOK_ORG_INDEX = "cm__webhook_deliveries_org_tryable_ix";
@@ -36,7 +36,7 @@ const PLAN_ROUNDS = 4;
 const PICK_BUFFERS = 1_000;
 const dialect = new PgDialect();
 const flat = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
-/** The WHERE of `name`'s CREATE INDEX in db/0809 and 0867. */
+/** The WHERE of `name`'s CREATE INDEX in db/0809 and 0892 (which rebuilt the email indexes of db/0867). */
 const predicateOf = (name: string) => {
   const m = new RegExp(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON [^\\n]+\\n\\s+WHERE ([^;]+);`).exec(name.startsWith("cm__outbox_email_") ? EMAIL_MIGRATION : MIGRATION);
   assert.ok(m, `the migration builds ${name} with a WHERE`);
@@ -45,11 +45,11 @@ const predicateOf = (name: string) => {
 const topicsOf = (predicate: string) => [...(/topic in \(([^)]*)\)/.exec(predicate)?.[1] ?? "").matchAll(/'([^']+)'/g)].map((x) => x[1]);
 
 describe("1. db/0809 and 0867's partial predicates are the claims' predicates", () => {
-  test("the email indexes: the 23 EMAIL_TOPICS, attempts < MAX_ATTEMPTS, imported rows left out, spelled as deliverEmails spells its claim", () => {
+  test("the email indexes: the 24 EMAIL_TOPICS, attempts < MAX_ATTEMPTS, imported rows left out, spelled as deliverEmails spells its claim", () => {
     for (const name of ["cm__outbox_email_org_claim_ix", "cm__outbox_email_claim_ix"]) {
       const p = predicateOf(name);
       assert.deepEqual(topicsOf(p), [...EMAIL_TOPICS]);
-      assert.equal(EMAIL_TOPICS.length, 23);
+      assert.equal(EMAIL_TOPICS.length, 24);
       assert.match(p, new RegExp(`attempts < ${EMAIL_MAX_ATTEMPTS}\\b`));
       assert.equal(p, flat(dialect.sqlToQuery(EMAIL_CLAIM).sql), `${name} and the email claim say the same thing`);
     }

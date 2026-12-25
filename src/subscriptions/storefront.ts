@@ -10,13 +10,17 @@ import { presentPlan } from "../markets/apply.ts";
 import type { Presentment } from "../markets/store.ts";
 import { subtractMinor } from "../money/money.ts";
 import { checkoutChargeOf, checkoutChargePercent } from "./checkout.ts";
+import { checkoutChargeOf as depositOf, percentOf, presentTerms } from "./deferred.ts";
+import type { DeferredTerms } from "./deferred.ts";
 import { adjustedUnit } from "./plans.ts";
 
 /** A plan as the storefront reads it: the columns the answer needs, with the money exact. */
 export type StorePlan = {
   id: string; legacyId: string; name: string; description: string | null; optionValues: string[]; position: number;
-  billingInterval: IntervalUnit; billingIntervalCount: number; deliveryInterval: IntervalUnit; deliveryIntervalCount: number;
+  billingInterval: IntervalUnit | null; billingIntervalCount: number | null; deliveryInterval: IntervalUnit | null; deliveryIntervalCount: number | null;
   adjustmentType: AdjustmentType; adjustmentValue: bigint; trialDays: number;
+  /** A pre-order or try-before-you-buy plan's terms (db/0895); null on a subscription. */
+  terms: DeferredTerms | null;
 };
 export type StoreGroup = { id: string; legacyId: string; name: string; appName: string | null; optionNames: string[]; plans: StorePlan[]; productIds: string[]; variantIds: string[] };
 
@@ -31,7 +35,13 @@ export function storeGroups(ctx: Ctx): Promise<StoreGroup[]> {
         'plans', coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'legacyId', p.legacy_id::text, 'name', p.name, 'description', p.description,
             'optionValues', p.option_values, 'position', p.position, 'billingInterval', p.billing_interval, 'billingIntervalCount', p.billing_interval_count,
             'deliveryInterval', p.delivery_interval, 'deliveryIntervalCount', p.delivery_interval_count, 'adjustmentType', p.adjustment_type,
-            'adjustmentValue', p.adjustment_value::text, 'trialDays', p.trial_days) order by p.position, p.legacy_id)
+            'adjustmentValue', p.adjustment_value::text, 'trialDays', p.trial_days,
+            'terms', case when p.category <> 'SUBSCRIPTION' then jsonb_build_object('category', p.category,
+              'checkoutCharge', jsonb_build_object('type', p.checkout_charge_type, 'value', p.checkout_charge_value::text),
+              'remainingBalanceChargeTrigger', p.remaining_balance_charge_trigger,
+              'remainingBalanceChargeExactTime', to_char(p.remaining_balance_charge_exact_time at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+              'remainingBalanceChargeAfterDays', p.remaining_balance_charge_after_days, 'fulfillmentTrigger', p.fulfillment_trigger,
+              'fulfillmentExactTime', to_char(p.fulfillment_exact_time at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) end) order by p.position, p.legacy_id)
           from base.cm__selling_plans p where p.org_id = g.org_id and p.group_id = g.id), '[]'::jsonb),
         'productIds', coalesce((select jsonb_agg(gp.product_id) from base.cm__selling_plan_group_products gp where gp.org_id = g.org_id and gp.group_id = g.id), '[]'::jsonb),
         'variantIds', coalesce((select jsonb_agg(gv.variant_id) from base.cm__selling_plan_group_variants gv where gv.org_id = g.org_id and gv.group_id = g.id), '[]'::jsonb)
@@ -46,7 +56,7 @@ export function storeGroups(ctx: Ctx): Promise<StoreGroup[]> {
 
 const MONEY = (minor: bigint, currency: string) => ({ __typename: "MoneyV2", ...money(minor, currency) });
 
-type PlanLike = Pick<StorePlan, "id" | "name" | "description" | "optionValues" | "billingInterval" | "billingIntervalCount" | "deliveryInterval" | "deliveryIntervalCount" | "adjustmentType" | "adjustmentValue"> & { legacyId: string | bigint; trialDays?: number };
+type PlanLike = Pick<StorePlan, "id" | "name" | "description" | "optionValues" | "billingInterval" | "billingIntervalCount" | "deliveryInterval" | "deliveryIntervalCount" | "adjustmentType" | "adjustmentValue" | "terms"> & { legacyId: string | bigint; trialDays?: number };
 type GroupLike = { optionNames: string[]; name?: string };
 type ShownPrice = { price: bigint; currency: string; presentment: Presentment | null };
 
@@ -58,8 +68,35 @@ function adjustmentValue(plan: PlanLike, currency: string) {
   }
 }
 
-/** Shopify's SellingPlan. The shopper pays the whole price at checkout (a percentage charge of 100), or nothing during a trial, then each renewal on its date. */
+/** A plan's fixed amounts in the market: its price adjustment, and a deferred plan's PRICE checkout charge. */
+const presented = <T extends PlanLike>(plan: T, presentment: Presentment | null): T => {
+  const p = presentPlan(plan, presentment);
+  return p.terms ? { ...p, terms: presentTerms(p.terms, presentment) } : p;
+};
+
+/** A deferred plan's checkout charge: a percentage of the price (Shopify's percentage is out of 100; the plan keeps basis points), or an amount. */
+const deferredCharge = (terms: DeferredTerms, currency: string) => ({
+  __typename: "SellingPlanCheckoutCharge", type: terms.checkoutCharge.type,
+  value: terms.checkoutCharge.type === "PERCENTAGE"
+    ? { __typename: "SellingPlanCheckoutChargePercentageValue", percentage: percentOf(terms.checkoutCharge.value) }
+    : MONEY(BigInt(terms.checkoutCharge.value), currency),
+});
+
+/**
+ * Shopify's SellingPlan. The shopper pays the whole price at checkout (a percentage charge of 100), or nothing during a trial, then each renewal on its date.
+ * A pre-order or try-before-you-buy plan does not recur: its checkout charge is its deposit, and it has no recurring policy to show (the Storefront
+ * API's policies are recurring only, so they are null).
+ */
 export function sellingPlanNode(plan: PlanLike, group: GroupLike, currency: string) {
+  if (plan.terms) {
+    return {
+      __typename: "SellingPlan", id: gid("SellingPlan", plan.legacyId), name: plan.name, description: plan.description,
+      options: group.optionNames.map((name, i) => ({ __typename: "SellingPlanOption", name, value: plan.optionValues[i] ?? null })),
+      recurringDeliveries: false, billingPolicy: null, deliveryPolicy: null,
+      priceAdjustments: plan.adjustmentType === "none" ? [] : [{ __typename: "SellingPlanPriceAdjustment", orderCount: null, adjustmentValue: adjustmentValue(plan, currency) }],
+      checkoutCharge: deferredCharge(plan.terms, currency), metafields: [],
+    };
+  }
   return {
     __typename: "SellingPlan",
     id: gid("SellingPlan", plan.legacyId),
@@ -81,14 +118,15 @@ export function sellingPlanNode(plan: PlanLike, group: GroupLike, currency: stri
  */
 export function allocationNode(shopPlan: PlanLike, group: GroupLike, shown: ShownPrice, chargedMinor?: bigint) {
   const { price: unitMinor, currency, presentment } = shown;
-  const plan = presentPlan(shopPlan, presentment);
+  const plan = presented(shopPlan, presentment);
   const price = chargedMinor ?? adjustedUnit(plan, unitMinor);
+  const charge = plan.terms ? depositOf(plan.terms, price, 1) : checkoutChargeOf(plan, price);
   return {
     __typename: "SellingPlanAllocation",
     sellingPlan: sellingPlanNode(plan, group, currency),
     priceAdjustments: [{ __typename: "SellingPlanAllocationPriceAdjustment", compareAtPrice: MONEY(unitMinor, currency), perDeliveryPrice: MONEY(price, currency), price: MONEY(price, currency), unitPrice: null }],
-    checkoutChargeAmount: MONEY(checkoutChargeOf(plan, price), currency),
-    remainingBalanceChargeAmount: MONEY(subtractMinor(price, checkoutChargeOf(plan, price)), currency),
+    checkoutChargeAmount: MONEY(charge, currency),
+    remainingBalanceChargeAmount: MONEY(subtractMinor(price, charge), currency),
     legacyId: String(plan.legacyId),
   };
 }
@@ -99,7 +137,7 @@ const groupNode = (g: StoreGroup, currency: string, presentment: Presentment | n
   appName: g.appName,
   name: g.name,
   options: g.optionNames.map((name, i) => ({ __typename: "SellingPlanGroupOption", name, values: [...new Set(g.plans.map((p) => p.optionValues[i]).filter((v): v is string => v !== undefined))] })),
-  sellingPlans: (args: PageArgs) => listConnection("SellingPlan", g.plans, args, (p) => sellingPlanNode(presentPlan(p, presentment), g, currency)),
+  sellingPlans: (args: PageArgs) => listConnection("SellingPlan", g.plans, args, (p) => sellingPlanNode(presented(p, presentment), g, currency)),
 });
 
 // ---- resolvers ----------------------------------------------------------------------------------

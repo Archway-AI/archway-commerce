@@ -1,16 +1,43 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
-import { consoleLoginSettings, loginHeaders, transactionCookie } from "../../../../../lib/console-login.ts";
-import { commerceRole, verifyConsoleAccessToken } from "../../../../../lib/console-oidc.ts";
+import {
+  consoleLoginSettings,
+  consoleSignInErrorPath,
+  consoleTokenCookie,
+  loginHeaders,
+  transactionCookie,
+  type ConsoleSignInError,
+} from "../../../../../lib/console-login.ts";
+import { commerceRole, verifyConsoleAccessToken, type ConsoleAuthResult } from "../../../../../lib/console-oidc.ts";
 import { engineBaseUrl } from "../../../../../lib/engine.ts";
 import { consoleKeySource } from "../../../../../lib/principal.ts";
-import { sealSession, sessionCookieOptions, unsealConsoleTransaction, type Principal } from "../../../../../lib/session.ts";
+import { sealConsoleToken, sealSession, sessionCookieOptions, unsealConsoleTransaction, unsealSession, type Principal } from "../../../../../lib/session.ts";
 
 function reply(status: number, body: string | null, headers: Record<string, string> = {}) {
   const response = new NextResponse(body, { status, headers: { ...loginHeaders, ...headers } });
   response.cookies.set({ ...transactionCookie, value: "", maxAge: 0 });
   return response;
 }
+
+function redirectError(code: ConsoleSignInError) {
+  return reply(303, null, { location: consoleSignInErrorPath(code) });
+}
+
+function classifyVerificationFailure(result: Extract<ConsoleAuthResult, { ok: false }>): ConsoleSignInError {
+  if (result.reason === "store_required") return "store_required";
+  if (result.status === 503) return "unavailable";
+  if (result.status === 403) {
+    if (result.error.includes("not bound")) return "store_unbound";
+    if (result.error.includes("owner or admin") || result.error.includes("Only a person")) return "role_required";
+  }
+  return "failed";
+}
+
+/** These say nothing about the person or the store, so the session they have stays. */
+const KEEPS_SESSION = new Set<ConsoleSignInError>(["expired", "unavailable", "rate_limited"]);
+
+/** Browsers drop a cookie over 4 KB, name and attributes included. */
+const MAX_TOKEN_COOKIE = 3_800;
 
 function formEncode(value: string): string {
   return new URLSearchParams({ v: value }).toString().slice(2);
@@ -21,40 +48,70 @@ export async function GET(request: NextRequest) {
   const tx = unsealConsoleTransaction(request.cookies.get(transactionCookie.name)?.value);
   const params = request.nextUrl.searchParams;
   const state = Buffer.from(params.get("state") ?? "");
+  const stateValid = Boolean(
+    tx &&
+    params.getAll("state").length === 1 &&
+    state.length === Buffer.byteLength(tx.state) &&
+    timingSafeEqual(state, Buffer.from(tx.state)),
+  );
+  if (!tx || !stateValid) {
+    return redirectError("expired");
+  }
+  const refuse = (code: ConsoleSignInError) => {
+    const response = redirectError(code);
+    // The person asked for another store, so nothing may lead back to the one they came from.
+    if (tx.storeId && !KEEPS_SESSION.has(code)) {
+      response.cookies.set({ ...sessionCookieOptions(0), value: "" });
+      response.cookies.set({ ...consoleTokenCookie, value: "", maxAge: 0 });
+    }
+    return response;
+  };
+  if (params.has("error")) {
+    const error = params.get("error") ?? "";
+    if (error === "server_error" || error === "temporarily_unavailable") return refuse("unavailable");
+    return refuse(error === "access_denied" ? "cancelled" : "failed");
+  }
   const code = params.get("code");
-  if (!tx || state.length !== Buffer.byteLength(tx.state) || !timingSafeEqual(state, Buffer.from(tx.state)) ||
-      params.getAll("state").length !== 1 || !code || params.getAll("code").length !== 1 || params.has("error")) {
-    return reply(400, "This sign-in is invalid or expired. Start again.");
+  if (!code || params.getAll("code").length !== 1) {
+    return refuse("expired");
   }
 
   try {
     const login = consoleLoginSettings();
-    if (!login) return reply(503, "Console sign-in is unavailable.");
+    if (!login) return refuse("unavailable");
     const { config, clientId, clientSecret, redirectUri } = login;
-    const basic = Buffer.from(formEncode(clientId) + ":" + formEncode(clientSecret)).toString("base64");
     const tokenResponse = await fetch(`${config.issuer}/api/auth/oauth2/token`, {
       method: "POST", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(10_000),
-      headers: { authorization: `Basic ${basic}`, accept: "application/json" },
-      body: new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: tx.verifier, redirect_uri: redirectUri }),
+      headers: {
+        accept: "application/json",
+        ...(clientSecret ? { authorization: `Basic ${Buffer.from(formEncode(clientId) + ":" + formEncode(clientSecret)).toString("base64")}` } : {}),
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code", code, code_verifier: tx.verifier, redirect_uri: redirectUri, ...(clientSecret ? {} : { client_id: clientId }),
+      }),
     });
-    if (!tokenResponse.ok) return reply(tokenResponse.status >= 500 ? 503 : 401, "Console did not complete sign-in.");
+    if (tokenResponse.status === 429) return refuse("rate_limited");
+    if (!tokenResponse.ok) return refuse(tokenResponse.status >= 500 ? "unavailable" : "failed");
     const { access_token: token } = await tokenResponse.json() as { access_token?: unknown };
-    if (typeof token !== "string") return reply(401, "Console returned no access token.");
+    if (typeof token !== "string") return refuse("failed");
     const verified = await verifyConsoleAccessToken(token, config, consoleKeySource(config.jwksUrl));
     if (!verified.ok) {
-      if (verified.reason === "store_required") {
-        const stores = `${config.issuer}/stores?app=commerce-admin`.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
-        return reply(403, `<p>Choose a store to continue. <a href="${stores}">Select a store in Console</a></p>`, { "content-type": "text/html; charset=utf-8" });
-      }
-      return reply(verified.status, verified.error);
+      const failure = classifyVerificationFailure(verified);
+      return refuse(failure === "store_required" && tx.storeId ? "store_refused" : failure);
     }
-    if (verified.expiresAt * 1000 <= Date.now()) return reply(401, "Console sign-in expired.");
+    if (tx.storeId && verified.identity.storeId.toLowerCase() !== tx.storeId) return refuse("store_refused");
+    if (verified.expiresAt * 1000 <= Date.now()) return refuse("failed");
 
     const exchange = await fetch(`${engineBaseUrl()}/admin/v1/session/console-exchange`, {
       method: "POST", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(10_000),
       headers: { authorization: `Bearer ${token}`, accept: "application/json" },
     });
-    if (exchange.status !== 200) return reply([401, 403, 429].includes(exchange.status) ? exchange.status : 503, "Could not open this store.");
+    if (exchange.status !== 200) {
+      if (exchange.status === 429) return refuse("rate_limited");
+      if (exchange.status === 403) return refuse("store_unbound");
+      if (exchange.status === 401) return refuse("failed");
+      return refuse("unavailable");
+    }
     const { key, keyExpiresAt, principal } = await exchange.json() as { key: string; keyExpiresAt: string; principal: Principal };
     const now = Date.now();
     const exp = Math.min(Date.parse(keyExpiresAt), verified.expiresAt * 1000, now + 3_600_000);
@@ -62,13 +119,24 @@ export async function GET(request: NextRequest) {
     if (typeof key !== "string" || !key || !Number.isFinite(exp) || exp <= now ||
         !(typeof principal?.id === "string" && principal.id.length > 0 && typeof principal?.orgId === "string" && principal.orgId.length > 0) ||
         principal.kind !== "person" || principal.role !== expectedRole) {
-      return reply(503, "Could not confirm the store session.");
+      return refuse("unavailable");
     }
-    const value = sealSession({ key, principal: { ...principal, via: "console" } }, now, undefined, exp);
+    const rawPrincipalName = typeof principal.name === "string" ? principal.name.trim() : "";
+    const resolvedName =
+      rawPrincipalName && rawPrincipalName !== verified.identity.subject
+        ? rawPrincipalName
+        : (verified.identity.name?.trim() || verified.identity.email?.trim() || rawPrincipalName || "Console user");
+    const value = sealSession({ key, principal: { ...principal, name: resolvedName, via: "console", consoleStoreId: verified.identity.storeId } }, now, undefined, exp);
     const response = reply(303, null, { location: tx.returnTo });
-    response.cookies.set({ ...sessionCookieOptions(Math.floor((exp - now) / 1000)), value });
+    const maxAge = Math.floor((exp - now) / 1000);
+    response.cookies.set({ ...sessionCookieOptions(maxAge), value });
+    // The sign-in works without this one. Only the shared menu then has no answer from Console.
+    const session = unsealSession(value, now);
+    const kept = session ? sealConsoleToken(token, session) : "";
+    if (kept && kept.length <= MAX_TOKEN_COOKIE) response.cookies.set({ ...consoleTokenCookie, value: kept, maxAge });
+    else response.cookies.set({ ...consoleTokenCookie, value: "", maxAge: 0 });
     return response;
   } catch {
-    return reply(503, "Console sign-in is unavailable.");
+    return refuse("unavailable");
   }
 }

@@ -1,4 +1,4 @@
-import { sumMinor } from "../money/money.ts";
+import { minorAsNumber, numberAsMinor, positiveMinor, sumMinor } from "../money/money.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { AddressDraft, Drafts, OrderDraft } from "./model.ts";
 import { parseMinor } from "./model.ts";
@@ -176,12 +176,13 @@ export function readOrdersCsv(text: string, into: Drafts): void {
       // statedSubtotalOf verify the subtotal against those allocations before separating freight.
       const allocated = headers.includes("archway history") && !get(first, "Archway History") &&
         lineItems.some((l) => l.discountMinor) && sumMinor(lineItems.map((l) => BigInt(l.discountMinor ?? 0))) < BigInt(minor(first, "Discount Amount"));
+      const rawOutstanding = get(first, "Outstanding Balance") ? minor(first, "Outstanding Balance") : undefined;
       const body = {
         sourceIdentifier, name: showRef, number: orderNumber ? Number(orderNumber) : undefined, email, phone: get(first, "Phone"),
         currency, processedAt, financialStatus, fulfillmentStatus, cancelledAt: date(get(first, "Canceled at", "Cancelled at")),
         note: get(first, "Notes"), tags: splitTags(get(first, "Tags") ?? undefined),
         lineItems, fulfillments, refunds, totalMinor: minor(first, "Total"), shippingMinor, shippingTitle,
-        outstandingMinor: get(first, "Outstanding Balance") ? minor(first, "Outstanding Balance") : undefined,
+        outstandingMinor: rawOutstanding === undefined ? undefined : minorAsNumber(positiveMinor(numberAsMinor(rawOutstanding))),
         taxMinor: minor(first, "Taxes"), taxLines: orderTaxLines, discountMinor: minor(first, "Discount Amount"),
         // Prefer the verified subtotal in history. Legacy exports deducted freight in the visible subtotal.
         ...(get(first, "Subtotal") && (allocated || !headers.includes("archway history")) ? { subtotalMinor: minor(first, "Subtotal") } : {}),

@@ -184,3 +184,130 @@ test("an imported page body is stored sanitized, and importing the same page aga
     await shop.dropAll();
   }
 });
+
+test("Shopify standard taxonomy metaobject definitions and entries preview, import, and resolve cleanly", async () => {
+  const shop = await mockShop("import_taxonomy_metaobjects");
+  try {
+    const defInput = {
+      kind: "metaobjectDefinition",
+      ref: "shopify--genre",
+      sourceId: "gid://shopify/MetaobjectDefinition/7701",
+      data: {
+        type: "shopify--genre",
+        name: "Genre",
+        description: "Standard Shopify taxonomy genre",
+        displayNameKey: "label",
+        storefrontAccess: true,
+        fieldDefinitions: [
+          { key: "label", name: "Label", type: "single_line_text_field", required: true },
+          { key: "taxonomy_reference", name: "Taxonomy reference", type: "product_taxonomy_value_reference" },
+          { key: "related_references", name: "Related references", type: "list.product_taxonomy_value_reference" },
+        ],
+      },
+    };
+    const defPreview = await shop.ok("POST", "/imports/records/preview", defInput);
+    assert.equal(defPreview.action, "create");
+    assert.equal((await shop.ok("POST", "/imports/records", defInput)).action, "create");
+    assert.equal((await shop.ok("POST", "/imports/records", defInput)).action, "unchanged");
+
+    const entryInput = {
+      kind: "metaobject",
+      ref: "shopify--genre:fantasy",
+      sourceId: "gid://shopify/Metaobject/7702",
+      data: {
+        type: "shopify--genre",
+        handle: "fantasy",
+        status: "active",
+        fields: {
+          label: "Fantasy",
+          taxonomy_reference: "gid://shopify/TaxonomyValue/42",
+          related_references: JSON.stringify(["gid://shopify/TaxonomyValue/42", "gid://shopify/TaxonomyValue/99"]),
+        },
+      },
+    };
+    assert.equal((await shop.ok("POST", "/imports/records/preview", entryInput)).action, "create");
+    assert.equal((await shop.ok("POST", "/imports/records", entryInput)).action, "create");
+    assert.equal((await shop.ok("POST", "/imports/records", entryInput)).action, "unchanged");
+
+    const resolved = await shop.ok("POST", "/imports/resolve-metafields", {
+      fields: [
+        { namespace: "shopify", key: "genre", type: "product_taxonomy_value_reference", value: "gid://shopify/TaxonomyValue/42" },
+        { namespace: "shopify", key: "genres", type: "list.product_taxonomy_value_reference", value: JSON.stringify(["gid://shopify/TaxonomyValue/42", "gid://shopify/TaxonomyValue/99"]) },
+        { namespace: "shopify", key: "invalid_ref", type: "product_taxonomy_value_reference", value: "gid://shopify/Product/42" },
+      ],
+    });
+    assert.equal(resolved.fields.length, 2);
+    assert.equal(resolved.fields[0].value, "gid://shopify/TaxonomyValue/42");
+    assert.equal(resolved.fields[1].value, JSON.stringify(["gid://shopify/TaxonomyValue/42", "gid://shopify/TaxonomyValue/99"]));
+    assert.equal(resolved.skipped.length, 1);
+  } finally {
+    await shop.dropAll();
+  }
+});
+
+test("Shopify built-in knowledge-base-fact metaobject definition with id field type previews, imports, and resolves cleanly", async () => {
+  const shop = await mockShop("import_id_metaobjects");
+  try {
+    // Parse from Shopify Admin GraphQL bulk JSONL shape (`fieldDefinitions[].type.name = "id"`).
+    const drafts = emptyDrafts();
+    const jsonl = [
+      JSON.stringify({
+        __typename: "MetaobjectDefinition",
+        id: "gid://shopify/MetaobjectDefinition/8801",
+        type: "shopify--knowledge-base-fact",
+        name: "Knowledge base fact",
+        description: "Built-in Shopify knowledge base fact",
+        displayNameKey: "question",
+        access: { storefront: "PUBLIC_READ" },
+        fieldDefinitions: [
+          { key: "external_id", name: "External ID", type: { name: "id", category: "ID" }, required: false },
+          { key: "question", name: "Question", type: { name: "single_line_text_field" }, required: true },
+          { key: "answer", name: "Answer", type: { name: "multi_line_text_field" }, required: true },
+        ],
+      }),
+      JSON.stringify({
+        __typename: "Metaobject",
+        id: "gid://shopify/Metaobject/8802",
+        type: "shopify--knowledge-base-fact",
+        handle: "return-policy",
+        capabilities: { publishable: { status: "ACTIVE" } },
+        fields: [
+          { key: "external_id", value: "fact-alpine-042" },
+          { key: "question", value: "What is your return window?" },
+          { key: "answer", value: "Returns are accepted within 30 days of delivery." },
+        ],
+      }),
+    ].join("\n");
+    readBulkJsonl(jsonl, "USD", drafts);
+    assert.deepEqual(drafts.errors, []);
+
+    const defDraft = drafts.extra.find((e) => e.kind === "metaobjectDefinition")!;
+    assert.ok(defDraft);
+    const defPreview = await shop.ok("POST", "/imports/records/preview", { kind: defDraft.kind, sourceId: defDraft.sourceId, data: defDraft.data });
+    assert.equal(defPreview.action, "create");
+
+    const options = { api: appApi(shop.app, shop.orgId, ADMIN_TOKEN), by: "test", record: false };
+    const dryRun = await runImport(drafts, { ...options, dryRun: true });
+    assert.deepEqual(dryRun.errors, []);
+    assert.deepEqual(dryRun.counts.metaobjectDefinition, { create: 1 });
+    assert.deepEqual(dryRun.counts.metaobject, { create: 1 });
+
+    const created = await runImport(drafts, { ...options, dryRun: false });
+    assert.deepEqual(created.errors, []);
+    assert.deepEqual(created.counts.metaobjectDefinition, { create: 1 });
+    assert.deepEqual(created.counts.metaobject, { create: 1 });
+
+    const rerun = await runImport(drafts, { ...options, dryRun: false });
+    assert.deepEqual(rerun.errors, []);
+    assert.deepEqual(rerun.counts.metaobjectDefinition, { unchanged: 1 });
+    assert.deepEqual(rerun.counts.metaobject, { unchanged: 1 });
+
+    const resolved = await shop.ok("POST", "/imports/resolve-metafields", {
+      fields: [{ namespace: "erp", key: "external_id", type: "id", value: "nw-ext-9901" }],
+    });
+    assert.deepEqual(resolved.fields, [{ namespace: "erp", key: "external_id", type: "id", value: "nw-ext-9901" }]);
+    assert.deepEqual(resolved.skipped, []);
+  } finally {
+    await shop.dropAll();
+  }
+});

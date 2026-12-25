@@ -5,7 +5,9 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { routeColumns } from "../payments/events.ts";
 import { countCodeUse } from "../cart/store.ts";
 import { finishTender } from "../giftcards/tender.ts";
+import { finishStoreCreditTender } from "../customer/store-credit-tender.ts";
 import type { Tx } from "../db/client.ts";
+import { notifyBackInStock } from "../inventory/waitlist-notify.ts";
 import { agentPaymentAttempts, carts, checkouts, inventoryLevels, inventoryReservations, providerOperations, paymentSnapshots } from "../db/schema.ts";
 import type { AgentPaymentStatus } from "../db/schema.ts";
 import { ENDABLE_ATTEMPT_STATUSES, LIVE_ATTEMPT_STATUSES } from "./attempts.ts";
@@ -91,11 +93,11 @@ export async function releaseCheckout(tx: Tx, orgId: string, checkoutId: string,
     .where(and(
       eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId), eq(checkouts.status, "open"),
     ))
-    .returning({ cartId: checkouts.cartId, discountCodes: checkouts.discountCodes });
+    .returning({ cartId: checkouts.cartId, discountCodes: checkouts.discountCodes, storeCreditMinor: checkouts.storeCreditMinor });
   if (!checkout) return false;
 
   // As in start and payment, take codes before levels, even when giving uses back.
-  for (const code of [...checkout.discountCodes].sort()) await countCodeUse(tx, orgId, code, -1);
+  for (const code of [...checkout.discountCodes].sort()) await countCodeUse(tx, orgId, code, -1, checkoutId);
 
   const held = await tx.update(inventoryReservations)
     .set({ status: "released" })
@@ -108,8 +110,11 @@ export async function releaseCheckout(tx: Tx, orgId: string, checkoutId: string,
       .set({ reserved: sql`${inventoryLevels.reserved} - ${quantity}`, version: sql`${inventoryLevels.version} + 1` })
       .where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, variantId), eq(inventoryLevels.locationId, locationId)));
   }
+  // Released units may put a sold-out variant back on sale: emit `variants/in_stock` and wake its waitlist, after every level row is locked and final.
+  await notifyBackInStock(tx, orgId, held.map((h) => ({ variantId: h.variantId, locationId: h.locationId, delta: h.quantity })));
 
   await finishTender(tx, orgId, checkoutId);
+  if (checkout.storeCreditMinor > 0n) await finishStoreCreditTender(tx, orgId, checkoutId);
   await tx.update(carts)
     .set({ status: "open", version: sql`${carts.version} + 1` })
     .where(and(eq(carts.orgId, orgId), eq(carts.id, checkout.cartId), eq(carts.status, "checking_out")));

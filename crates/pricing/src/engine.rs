@@ -82,7 +82,7 @@ fn half_up(numerator: i128, denominator: i128) -> i128 {
 }
 
 fn matches(scope: Scope, products: &[String], collections: &[String], line: &Line) -> bool {
-    if line.gift_card {
+    if line.gift_card || !line.discountable {
         return false;
     }
     match scope {
@@ -94,6 +94,16 @@ fn matches(scope: Scope, products: &[String], collections: &[String], line: &Lin
 
 fn buy_set(def: &Discount, lines: &[L]) -> Vec<usize> {
     (0..lines.len()).filter(|&i| matches(def.applies_to, &def.product_ids, &def.collection_ids, lines[i].src)).collect()
+}
+
+/// Lines that count toward a discount's minimum subtotal and quantity requirements.
+/// Free shipping waives delivery cost rather than line prices, so all cart lines qualify (aligned with `judge()`).
+fn qualifying_set(def: &Discount, lines: &[L]) -> Vec<usize> {
+    if def.kind == Kind::FreeShipping {
+        (0..lines.len()).collect()
+    } else {
+        buy_set(def, lines)
+    }
 }
 
 fn get_set(def: &Discount, lines: &[L]) -> Vec<usize> {
@@ -269,7 +279,7 @@ fn apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) -> Res
             base.clear();
             base.extend(lines.iter().map(|l| l.total));
         }
-        let eligible = buy_set(def, lines);
+        let eligible = qualifying_set(def, lines);
         if let Some(reason) = minimum_failure(def, lines, &eligible, &base) {
             return Err((i, reason));
         }

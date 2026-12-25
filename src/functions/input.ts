@@ -13,9 +13,10 @@ import {
   validate,
 } from "graphql";
 import type { DocumentNode, FragmentDefinitionNode, GraphQLFieldResolver, GraphQLNamedType, GraphQLSchema, SelectionSetNode } from "graphql";
-import type { FunctionDiscountClass } from "../db/schema.ts";
+import type { FunctionDiscountClass, FunctionTarget } from "../db/schema.ts";
 import { inboundGid, fractionDigits } from "../format.ts";
 import { MAX_QUERY_BYTES, MAX_QUERY_COST } from "./limits.ts";
+import { DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET } from "./targets.ts";
 
 export type { FunctionDiscountClass };
 
@@ -43,10 +44,34 @@ export type FunctionInputLine = {
   };
 };
 
+/** One delivery option as Shopify's CartDeliveryOption shows it: `handle` is the rate's id, `costMinor` what it costs before discounts. */
+export type FunctionDeliveryOption = {
+  handle: string;
+  title: string;
+  costMinor: bigint;
+  methodType: "SHIPPING" | "PICK_UP" | "LOCAL";
+};
+
+/** The cart's one delivery group: every line that ships, to the cart's delivery address. */
+export type FunctionDeliveryGroup = {
+  id: string;
+  address: {
+    address1: string | null; address2: string | null; city: string | null; provinceCode: string | null;
+    countryCode: string | null; zip: string | null; company: string | null; phone: string | null;
+  } | null;
+  options: FunctionDeliveryOption[];
+  selectedHandle: string | null;
+};
+
 export type FunctionInputContext = {
   currency: string;
   presentmentCurrencyRate: string;
   subtotalMinor: bigint;
+  /** `cart.cost.totalAmount`; the subtotal when absent (the lines target prices before discounts, shipping and tax). */
+  totalMinor?: bigint;
+  deliveryGroups?: FunctionDeliveryGroup[];
+  /** The checkout's payment methods (purchase.payment-customization.run only). */
+  paymentMethods?: { id: string; name: string }[];
   lines: FunctionInputLine[];
   attributes: { key: string; value: string }[];
   buyerIdentity: {
@@ -81,7 +106,30 @@ export type BuildInputResult =
 
 const MAX_QUERY_TOKENS = 1_000;
 
-const DISCOUNT_INPUT_SDL = /* GraphQL */ `
+/** Each target's root fields, as its Shopify input schema has them; every target shares the types below. */
+const QUERY_FIELDS: Record<FunctionTarget, string> = {
+  [LINES_DISCOUNT_TARGET]: `cart: Cart!
+    discount: Discount!
+    shop: Shop!
+    presentmentCurrencyRate: Decimal!
+    enteredDiscountCodes: [EnteredDiscountCode!]!`,
+  [DELIVERY_DISCOUNT_TARGET]: `cart: Cart!
+    discount: Discount!
+    shop: Shop!
+    presentmentCurrencyRate: Decimal!
+    enteredDiscountCodes: [EnteredDiscountCode!]!`,
+  [DELIVERY_CUSTOMIZATION_TARGET]: `cart: Cart!
+    deliveryCustomization: DeliveryCustomization!
+    shop: Shop!
+    presentmentCurrencyRate: Decimal!`,
+  [PAYMENT_CUSTOMIZATION_TARGET]: `cart: Cart!
+    paymentCustomization: PaymentCustomization!
+    paymentMethods: [PaymentCustomizationPaymentMethod!]!
+    shop: Shop!
+    presentmentCurrencyRate: Decimal!`,
+};
+
+const INPUT_TYPES_SDL = /* GraphQL */ `
   scalar Decimal
   scalar CurrencyCode
   scalar JSON
@@ -92,12 +140,49 @@ const DISCOUNT_INPUT_SDL = /* GraphQL */ `
     SHIPPING
   }
 
-  type Query {
-    cart: Cart!
-    discount: Discount!
-    shop: Shop!
-    presentmentCurrencyRate: Decimal!
-    enteredDiscountCodes: [EnteredDiscountCode!]!
+  enum DeliveryMethod {
+    SHIPPING
+    PICK_UP
+    LOCAL
+  }
+
+  type CartDeliveryGroup {
+    id: ID!
+    deliveryAddress: MailingAddress
+    deliveryOptions: [CartDeliveryOption!]!
+    selectedDeliveryOption: CartDeliveryOption
+  }
+
+  type CartDeliveryOption {
+    handle: String!
+    title: String
+    code: String
+    deliveryMethodType: DeliveryMethod!
+    cost: MoneyV2!
+  }
+
+  type MailingAddress {
+    address1: String
+    address2: String
+    city: String
+    provinceCode: String
+    countryCode: String
+    zip: String
+    company: String
+    phone: String
+  }
+
+  type DeliveryCustomization {
+    metafield(namespace: String, key: String!): Metafield
+  }
+
+  type PaymentCustomization {
+    metafield(namespace: String, key: String!): Metafield
+  }
+
+  type PaymentCustomizationPaymentMethod {
+    id: ID!
+    name: String!
   }
 
   type EnteredDiscountCode {
@@ -107,6 +192,7 @@ const DISCOUNT_INPUT_SDL = /* GraphQL */ `
 
   type Cart {
     lines: [CartLine!]!
+    deliveryGroups: [CartDeliveryGroup!]!
     cost: CartCost!
     buyerIdentity: BuyerIdentity
     attribute(key: String!): Attribute
@@ -335,22 +421,47 @@ function resolveMetafield(
 type InputProduct = FunctionInputLine["variant"]["product"];
 type InputCustomer = NonNullable<FunctionInputContext["buyerIdentity"]["customer"]>;
 
-function buildDiscountInputSchema(): GraphQLSchema {
-  const schema = buildSchema(DISCOUNT_INPUT_SDL);
+const configurationMetafield = (
+  owner: FunctionInputContext["discount"],
+  args: { namespace?: string | null; key: string },
+) => resolveMetafield(owner.configuration, args.namespace, args.key);
+
+const deliveryOption = (option: FunctionDeliveryOption, currency: string) => ({
+  handle: option.handle,
+  title: option.title,
+  code: option.handle,
+  deliveryMethodType: option.methodType,
+  cost: moneyV2(option.costMinor, currency),
+});
+
+function buildInputSchema(target: FunctionTarget): GraphQLSchema {
+  const schema = buildSchema(`${INPUT_TYPES_SDL}\n  type Query {\n    ${QUERY_FIELDS[target]}\n  }\n`);
 
   const resolvers: Record<string, Record<string, GraphQLFieldResolver<any, FunctionInputContext, any>>> = {
     Query: {
       cart: (_src, _args, ctx) => ctx,
       discount: (_src, _args, ctx) => ctx.discount,
+      deliveryCustomization: (_src, _args, ctx) => ctx.discount,
+      paymentCustomization: (_src, _args, ctx) => ctx.discount,
+      paymentMethods: (_src, _args, ctx) => ctx.paymentMethods ?? [],
       shop: (_src, _args, ctx) => ({ localTime: { date: localDate(ctx.now, ctx.shopTimeZone) } }),
       presentmentCurrencyRate: (_src, _args, ctx) => ctx.presentmentCurrencyRate,
       enteredDiscountCodes: (_src, _args, ctx) => ctx.enteredDiscountCodes,
     },
     Cart: {
       lines: (cart: FunctionInputContext) => cart.lines,
+      deliveryGroups: (cart: FunctionInputContext) => (cart.deliveryGroups ?? []).map((group) => ({
+        id: group.id,
+        deliveryAddress: group.address,
+        deliveryOptions: group.options.map((o) => deliveryOption(o, cart.currency)),
+        selectedDeliveryOption: (() => {
+          const selected = group.options.find((o) => o.handle === group.selectedHandle);
+          return selected ? deliveryOption(selected, cart.currency) : null;
+        })(),
+      })),
       cost: (cart: FunctionInputContext) => ({
         subtotalAmount: moneyV2(cart.subtotalMinor, cart.currency),
-        totalAmount: moneyV2(cart.subtotalMinor, cart.currency),
+        totalAmount: moneyV2(cart.totalMinor ?? cart.subtotalMinor, cart.currency),
       }),
       buyerIdentity: (cart: FunctionInputContext) => cart.buyerIdentity,
       attribute: (cart: FunctionInputContext, args: { key: string }) => findAttribute(cart.attributes, args.key),
@@ -379,24 +490,23 @@ function buildDiscountInputSchema(): GraphQLSchema {
       hasAnyTag: (customer: InputCustomer, args: { tags: string[] }) => hasAnyTag(customer.tags, args.tags),
       hasTags: (customer: InputCustomer, args: { tags: string[] }) => hasTags(customer.tags, args.tags),
     },
-    Discount: {
-      metafield: (
-        discount: FunctionInputContext["discount"],
-        args: { namespace?: string | null; key: string },
-      ) => resolveMetafield(discount.configuration, args.namespace, args.key),
-    },
+    Discount: { metafield: configurationMetafield },
+    DeliveryCustomization: { metafield: configurationMetafield },
+    PaymentCustomization: { metafield: configurationMetafield },
   };
 
   for (const [typeName, fields] of Object.entries(resolvers)) {
     const type = schema.getType(typeName);
     if (!isObjectType(type)) {
-      throw new Error(`Expected object type ${typeName} in discount input schema`);
+      throw new Error(`Expected object type ${typeName} in ${target} input schema`);
     }
     const schemaFields = type.getFields();
     for (const [fieldName, resolve] of Object.entries(fields)) {
       const field = schemaFields[fieldName];
+      // Each target's Query has only its own root fields.
+      if (!field && typeName === "Query") continue;
       if (!field) {
-        throw new Error(`Unknown field ${typeName}.${fieldName} in discount input schema`);
+        throw new Error(`Unknown field ${typeName}.${fieldName} in ${target} input schema`);
       }
       field.resolve = resolve;
     }
@@ -410,13 +520,22 @@ function buildDiscountInputSchema(): GraphQLSchema {
   return schema;
 }
 
-export const DISCOUNT_INPUT_SCHEMA: GraphQLSchema = buildDiscountInputSchema();
+const INPUT_SCHEMAS = new Map<FunctionTarget, GraphQLSchema>();
+
+/** The input schema of `target`, built once. */
+export function inputSchema(target: FunctionTarget): GraphQLSchema {
+  let schema = INPUT_SCHEMAS.get(target);
+  if (!schema) INPUT_SCHEMAS.set(target, (schema = buildInputSchema(target)));
+  return schema;
+}
+
+export const DISCOUNT_INPUT_SCHEMA: GraphQLSchema = inputSchema(LINES_DISCOUNT_TARGET);
 
 type ParseAndValidateResult =
   | { valid: true; document: DocumentNode }
   | { valid: false; errors: string[] };
 
-function parseAndValidateQuery(query: string): ParseAndValidateResult {
+function parseAndValidateQuery(query: string, schema: GraphQLSchema): ParseAndValidateResult {
   if (typeof query !== "string" || query.trim().length === 0) {
     return { valid: false, errors: ["Input query must not be empty"] };
   }
@@ -455,7 +574,7 @@ function parseAndValidateQuery(query: string): ParseAndValidateResult {
   }
 
   // __schema and __type are refused: queryCost cannot price them, and building their output blocks the main thread.
-  const validationErrors = validate(DISCOUNT_INPUT_SCHEMA, document, [...specifiedRules, NoSchemaIntrospectionCustomRule]);
+  const validationErrors = validate(schema, document, [...specifiedRules, NoSchemaIntrospectionCustomRule]);
   if (validationErrors.length > 0) {
     return {
       valid: false,
@@ -475,7 +594,7 @@ const COSTLY_FIELDS = new Set(["hasAnyTag", "hasTags", "inAnyCollection", "inCol
  * A fragment is costed on its own type condition, so once however often it is spread, and a selection stops counting once it passes MAX_QUERY_COST: a query whose fragments
  * each spread the next twice costs in linear time. So a query within the cap gets its exact cost, and one past it some cost past the cap.
  */
-function queryCost(document: DocumentNode): number {
+function queryCost(document: DocumentNode, schema: GraphQLSchema): number {
   const fragments = new Map<string, FragmentDefinitionNode>();
   for (const def of document.definitions) if (def.kind === Kind.FRAGMENT_DEFINITION) fragments.set(def.name.value, def);
   const fragmentCosts = new Map<string, number>();
@@ -491,11 +610,11 @@ function queryCost(document: DocumentNode): number {
         else if (sel.selectionSet && type) cost += costOf(sel.selectionSet, type);
         else cost += 1;
       } else if (sel.kind === Kind.INLINE_FRAGMENT) {
-        const on = sel.typeCondition ? DISCOUNT_INPUT_SCHEMA.getType(sel.typeCondition.name.value) : parent;
+        const on = sel.typeCondition ? schema.getType(sel.typeCondition.name.value) : parent;
         if (on) cost += costOf(sel.selectionSet, on);
       } else {
         const fragment = fragments.get(sel.name.value);
-        const on = fragment && DISCOUNT_INPUT_SCHEMA.getType(fragment.typeCondition.name.value);
+        const on = fragment && schema.getType(fragment.typeCondition.name.value);
         if (!on) continue;
         let fragmentCost = fragmentCosts.get(sel.name.value);
         if (fragmentCost === undefined) fragmentCosts.set(sel.name.value, (fragmentCost = costOf(fragment.selectionSet, on)));
@@ -505,31 +624,33 @@ function queryCost(document: DocumentNode): number {
     return cost;
   };
   const operation = document.definitions.find((def) => def.kind === Kind.OPERATION_DEFINITION);
-  return operation ? costOf(operation.selectionSet, DISCOUNT_INPUT_SCHEMA.getQueryType()!) : 0;
+  return operation ? costOf(operation.selectionSet, schema.getQueryType()!) : 0;
 }
 
 /**
  * Install-time check. The cost cap applies here only: a query stored before it existed keeps building its input at run time,
  * so a discount that applies today still applies.
  */
-export function validateInputQuery(query: string): QueryValidationResult {
-  const result = parseAndValidateQuery(query);
+export function validateInputQuery(query: string, target: FunctionTarget = LINES_DISCOUNT_TARGET): QueryValidationResult {
+  const schema = inputSchema(target);
+  const result = parseAndValidateQuery(query, schema);
   if (!result.valid) return { valid: false, errors: result.errors };
-  const cost = queryCost(result.document);
+  const cost = queryCost(result.document, schema);
   if (cost > MAX_QUERY_COST) {
     return { valid: false, errors: [`Query has complexity of ${cost}, which exceeds max complexity of ${MAX_QUERY_COST}`] };
   }
   return { valid: true };
 }
 
-export function buildFunctionInput(query: string, ctx: FunctionInputContext): BuildInputResult {
-  const parsed = parseAndValidateQuery(query);
+export function buildFunctionInput(query: string, ctx: FunctionInputContext, target: FunctionTarget = LINES_DISCOUNT_TARGET): BuildInputResult {
+  const schema = inputSchema(target);
+  const parsed = parseAndValidateQuery(query, schema);
   if (!parsed.valid) {
     return { ok: false, message: parsed.errors.join("; ") };
   }
 
   const result = executeSync({
-    schema: DISCOUNT_INPUT_SCHEMA,
+    schema,
     document: parsed.document,
     contextValue: ctx,
   });

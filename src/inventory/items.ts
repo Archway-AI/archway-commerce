@@ -31,7 +31,11 @@ const sumOf = (levels: Counts[]): Counts => levels.reduce((t, l) => ({
 export async function readItems(db: Db, orgId: string, query: Record<string, string>) {
   const limit = query.limit === undefined ? 50 : Number(query.limit);
   if (!Number.isInteger(limit) || limit < 1) throw new WriteError(400, "limit must be a whole number of at least 1");
-  const take = Math.min(limit, 250);
+  const rawIds = query.ids?.trim();
+  const ids = rawIds ? [...new Set(rawIds.split(",").map((s) => s.trim()).filter(Boolean))] : undefined;
+  if (ids && ids.length > 250) throw new WriteError(400, "Select at most 250 inventory items");
+  const selection = ids?.map((id) => uuid(id, "ids"));
+  const take = selection ? selection.length : Math.min(limit, 250);
   const locationId = query.locationId ? uuid(query.locationId, "locationId") : undefined;
   const after = query.after ? uuid(query.after, "after") : undefined;
   const lowStock = flag(query.lowStock, "lowStock") === true;
@@ -43,20 +47,23 @@ export async function readItems(db: Db, orgId: string, query: Record<string, str
   const scope = locationId ? sql`i.location_id = ${locationId}` : sql`l.active`;
   const levelsIn = (extra = sql``) => sql`select 1 from base.cm__inventory_levels i join base.cm__locations l on l.org_id = i.org_id and l.id = i.location_id
     where i.org_id = v.org_id and i.variant_id = v.id and ${scope} ${extra}`;
-  const { rows } = await db.execute<{ id: string; productId: string; productTitle: string; variantTitle: string; sku: string | null; tracked: boolean; imageUrl: string | null }>(sql`
+  const { rows } = selection && selection.length === 0
+    ? { rows: [] as { id: string; productId: string; productTitle: string; variantTitle: string; sku: string | null; tracked: boolean; imageUrl: string | null }[] }
+    : await db.execute<{ id: string; productId: string; productTitle: string; variantTitle: string; sku: string | null; tracked: boolean; imageUrl: string | null }>(sql`
     select v.id, p.id as "productId", p.title as "productTitle", v.title as "variantTitle", v.sku, v.inventory_tracked as tracked, coalesce(${stillUrl(sql`vm`)}, ${PRODUCT_STILL_URL}) as "imageUrl"
     from base.cm__variants v
     join base.cm__products p on p.org_id = v.org_id and p.id = v.product_id
     left join base.cm__media vm on vm.org_id = v.org_id and vm.id = v.media_id
     where v.org_id = ${orgId}
       and not exists (select 1 from base.cm__bundle_components b where b.org_id = v.org_id and b.bundle_variant_id = v.id)
+      ${selection ? sql`and v.id = any(${sql.param(selection)}::uuid[])` : sql``}
       ${after ? sql`and v.id > ${after}` : sql``}
       ${tracked === undefined ? sql`` : sql`and v.inventory_tracked = ${tracked}`}
       ${q ? sql`and (p.title ilike ${q} or v.title ilike ${q} or v.sku ilike ${q})` : sql``}
       ${includeUnstocked ? sql`` : sql`and exists (${levelsIn()})`}
       ${lowStock ? sql`and exists (${levelsIn(sql`and i.low_stock_threshold is not null and i.on_hand - i.committed - i.reserved <= i.low_stock_threshold`)})` : sql``}
-    order by v.id limit ${take + 1}`);
-  const page = rows.slice(0, take);
+    order by v.id limit ${selection ? take : take + 1}`);
+  const page = selection ? rows : rows.slice(0, take);
 
   const levelRows = page.length ? await db.select({ level: inventoryLevels, locationName: locations.name }).from(inventoryLevels)
     .innerJoin(locations, and(eq(locations.orgId, inventoryLevels.orgId), eq(locations.id, inventoryLevels.locationId)))

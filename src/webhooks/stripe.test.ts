@@ -1921,7 +1921,7 @@ describe("stripe webhooks", () => {
     test("a failure while taking a discount use again fails the event; only a use past its limit is a note on the order", async () => {
       const c = await beginCheckout(app, shop, stripe, [{ variant: shop.A, quantity: 1 }], ["SAVE10"]);
       await withTx(t.db, (tx) => releaseCheckout(tx, shop.orgId, c.checkout.id));
-      await failOn("cm__discount_codes", "update", async () => {
+      await failOn("cm__discount_code_use_shards", "update", async () => {
         assert.equal((await quietly(() => deliver(app, shop.orgId, completed(c)))).status, 409, "a lock that could not be had fails the event with a retryable 409, not a 2xx and not a 500");
       });
       assert.deepEqual(await ordersOf(), []);

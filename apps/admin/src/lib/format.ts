@@ -34,6 +34,16 @@ export function addressLines(a: MailingAddress | null): string[] {
   return [a.name, a.company, a.address1, a.address2, cityLine, a.country ?? a.countryCode, a.phone].filter((v): v is string => typeof v === "string" && v.trim() !== "");
 }
 
+const INTEGER_FORMATTER = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+
+/** Formats integer counts, KPIs, badges, and subtitles with locale grouping (e.g. 12345 -> "12,345"). */
+export function formatInt(value: number | bigint | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "bigint") return INTEGER_FORMATTER.format(value);
+  if (!Number.isFinite(value)) return "—";
+  return INTEGER_FORMATTER.format(Math.round(value));
+}
+
 /** Formats minor units as currency text, e.g. ("4999", "USD") -> "$49.99", ("500", "JPY") -> "¥500". */
 export function formatMoney(minor: string | number | bigint | null | undefined, currency = "USD"): string {
   if (minor === null || minor === undefined || minor === "") return "—";

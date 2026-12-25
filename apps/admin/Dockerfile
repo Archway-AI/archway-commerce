@@ -17,6 +17,8 @@ COPY apps/admin/src/ ./apps/admin/src/
 COPY src/auth/console-oidc.ts ./src/auth/
 # src/lib/staff-roles.ts imports the engine's staff role presets and scopes.
 COPY src/governance/staff-roles.ts ./src/governance/
+# src/lib/console-app-manifest.ts imports the root archway.console-app.v1 manifest.
+COPY console-app.manifest.json ./
 RUN pnpm --filter @archway-ai/commerce-admin build && rm -rf apps/admin/.next/cache
 
 FROM workspace AS dependencies

@@ -97,6 +97,70 @@ describe("cart pricing fields", () => {
     assert.equal(userErrors[0].code, "ADDRESS_FIELD_IS_REQUIRED");
   });
 
+  const pick = async (cartId: string, picks: { deliveryGroupId: string; deliveryOptionHandle: string }[]) => (await call(`mutation($cartId: ID!, $picks: [CartSelectedDeliveryOptionInput!]!) {
+    cartSelectedDeliveryOptionsUpdate(cartId: $cartId, selectedDeliveryOptions: $picks) { cart { ${FIELDS} } userErrors { field message code } } }`, { cartId, picks })).cartSelectedDeliveryOptionsUpdate;
+
+  test("cartSelectedDeliveryOptionsUpdate picks an option, keeps it on the cart, and puts its cost in the total; an unknown group or option is a user error", async () => {
+    const ca = await zone(["CA"]);
+    await rate(ca, "Standard", 600n);
+    await rate(ca, "Express", 1500n);
+    const { cart } = await create({ lines: [lineOf(shop.A)], buyerIdentity: { deliveryAddressPreferences: [{ deliveryAddress: { country: "CA" } }] } });
+    assert.equal(cart.cost.totalAmount.amount, "20.0", "nothing picked yet: the items only");
+    assert.equal(cart.deliveryGroups.nodes[0].selectedDeliveryOption, null, "nothing picked yet");
+    const [group] = cart.deliveryGroups.nodes;
+    const express = group.deliveryOptions.find((o: any) => o.title === "Express").handle;
+    const groupId = (await call(`query($id: ID!) { cart(id: $id) { deliveryGroups(first: 5) { nodes { id } } } }`, { id: cart.id })).cart.deliveryGroups.nodes[0].id;
+    const picked = await pick(cart.id, [{ deliveryGroupId: groupId, deliveryOptionHandle: express }]);
+    assert.deepEqual(picked.userErrors, []);
+    assert.equal(picked.cart.deliveryGroups.nodes[0].selectedDeliveryOption.handle, express);
+    assert.equal(picked.cart.cost.totalAmount.amount, "35.0", "20.00 of items and 15.00 of Express");
+    const read = (await call(`query($id: ID!) { cart(id: $id) { ${FIELDS} } }`, { id: cart.id })).cart;
+    assert.equal(read.deliveryGroups.nodes[0].selectedDeliveryOption.handle, express, "the pick is stored");
+    const wrongGroup = await pick(cart.id, [{ deliveryGroupId: "gid://shopify/CartDeliveryGroup/nope", deliveryOptionHandle: express }]);
+    assert.deepEqual([wrongGroup.cart, wrongGroup.userErrors.map((e: any) => [e.code, e.field])], [null, [["INVALID_DELIVERY_GROUP", ["selectedDeliveryOptions", "0", "deliveryGroupId"]]]]);
+    const wrongOption = await pick(cart.id, [{ deliveryGroupId: groupId, deliveryOptionHandle: "no-such-rate" }]);
+    assert.deepEqual(wrongOption.userErrors.map((e: any) => e.code), ["INVALID_DELIVERY_OPTION"]);
+  });
+
+  test("a cart in two shipping profiles has a group per profile with its own lines and rates, and a pick per group sets the total", async () => {
+    const org = shop.orgId;
+    const productId = (await t.pool.query("insert into base.cm__products (org_id, id, legacy_id, handle, title) values ($1, gen_random_uuid(), 300, 'vase', 'Vase') returning id", [org])).rows[0].id;
+    const variantId = (await t.pool.query("insert into base.cm__variants (org_id, id, legacy_id, product_id, title, position, price_minor, currency) values ($1, gen_random_uuid(), 31, $2, 'Default Title', 1, 1500, 'CAD') returning id", [org, productId])).rows[0].id;
+    await t.pool.query("insert into base.cm__inventory_levels (org_id, variant_id, location_id, on_hand) values ($1, $2, $3, 5)", [org, variantId, shop.locationId]);
+    await t.pool.query("insert into base.cm__inventory_adjustments (org_id, id, variant_id, location_id, on_hand_delta, reason) values ($1, gen_random_uuid(), $2, $3, 5, 'seed')", [org, variantId, shop.locationId]);
+    const fragile = (await t.pool.query("insert into base.cm__shipping_profiles (org_id, id, name) values ($1, gen_random_uuid(), 'Fragile') returning id", [org])).rows[0].id;
+    await t.pool.query("insert into base.cm__shipping_profile_products (org_id, profile_id, product_id) values ($1, $2, $3)", [org, fragile, productId]);
+    const general = await zone(["CA"]);
+    await rate(general, "Standard", 600n);
+    await rate(general, "Express", 1500n);
+    const fragileZone = randomUUIDv7();
+    await t.db.insert(shippingZones).values({ orgId: org, id: fragileZone, name: "CA fragile", countries: ["CA"], profileId: fragile });
+    for (const [name, amount] of [["Standard", 900n], ["Overnight", 3000n]] as const) {
+      await t.db.insert(shippingRates).values({ orgId: org, id: randomUUIDv7(), zoneId: fragileZone, name, kind: "flat", amountMinor: amount });
+    }
+    const { cart, userErrors } = await create({ lines: [lineOf(shop.A), { merchandiseId: "gid://shopify/ProductVariant/31", quantity: 1 }], buyerIdentity: { deliveryAddressPreferences: [{ deliveryAddress: { country: "CA" } }] } });
+    assert.deepEqual(userErrors, []);
+    const ids = (await call(`query($id: ID!) { cart(id: $id) { deliveryGroups(first: 5) { nodes { id } } } }`, { id: cart.id })).cart.deliveryGroups.nodes.map((g: any) => g.id);
+    const groups = cart.deliveryGroups.nodes;
+    const lineIds = cart.lines.nodes.map((l: any) => l.id);
+    // A group's rates come in the engine's order (position, then id): rates of one position made in the same millisecond have no fixed order.
+    const byTitle = (g: any, title: string) => g.deliveryOptions.find((o: any) => o.title === title);
+    assert.deepEqual(groups.map((g: any) => [g.cartLines.nodes.map((l: any) => lineIds.indexOf(l.id)), g.deliveryOptions.map((o: any) => [o.title, o.estimatedCost.amount]).sort(), g.selectedDeliveryOption]), [
+      [[lineIds.findIndex((_: any, i: number) => cart.lines.nodes[i].cost.amountPerQuantity.amount === "20.0")], [["Express", "15.0"], ["Standard", "6.0"]], null],
+      [[lineIds.findIndex((_: any, i: number) => cart.lines.nodes[i].cost.amountPerQuantity.amount === "15.0")], [["Overnight", "30.0"], ["Standard", "9.0"]], null],
+    ]);
+    const express = byTitle(groups[0], "Express").handle, overnight = byTitle(groups[1], "Overnight").handle;
+    const picked = await pick(cart.id, [
+      { deliveryGroupId: ids[0], deliveryOptionHandle: express },
+      { deliveryGroupId: ids[1], deliveryOptionHandle: overnight },
+    ]);
+    assert.deepEqual(picked.userErrors, []);
+    assert.deepEqual(picked.cart.deliveryGroups.nodes.map((g: any) => g.selectedDeliveryOption.handle), [express, overnight]);
+    assert.equal(picked.cart.cost.totalAmount.amount, "80.0", "35.00 of items, 15.00 Express and 30.00 Overnight");
+    const crossed = await pick(cart.id, [{ deliveryGroupId: ids[0], deliveryOptionHandle: overnight }]);
+    assert.deepEqual(crossed.userErrors.map((e: any) => e.code), ["INVALID_DELIVERY_OPTION"], "a group takes only its own rates");
+  });
+
   test("a free-shipping code shows as a discount on the delivery group", async () => {
     await rate(await zone(["CA"]), "Standard", 600n);
     await t.db.insert(discountCodes).values({ orgId: shop.orgId, id: randomUUIDv7(), code: "SHIPFREE", kind: "free_shipping", class: "shipping" });

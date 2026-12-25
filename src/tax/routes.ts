@@ -5,11 +5,12 @@ import type { Hono } from "hono";
 import { refusalBody, WriteError } from "../admin/input.ts";
 import type { AdminKit } from "../admin/kit.ts";
 import { addRegistrationInput, expireRegistrationInput, registrationIdParam, registrationStatusQuery, setOriginInput } from "./input.ts";
+import { createTaxOverrideInput, listTaxOverrides, readUsNexusThresholds, updateTaxOverrideInput } from "./nexus-overrides.ts";
 import { TaxRegistrationError } from "./registrations.ts";
 import type { TaxRegistrationPort } from "./registrations.ts";
 
 export function registerTaxRegistrationRoutes(app: Hono, kit: AdminKit, deps: { taxRegistrations?: TaxRegistrationPort }): void {
-  const { org, write, id } = kit;
+  const { org, read, write, id, version } = kit;
 
   app.get(`${org}/tax/registrations`, async (c) => {
     try {
@@ -55,4 +56,19 @@ export function registerTaxRegistrationRoutes(app: Hono, kit: AdminKit, deps: { 
     setOriginInput(body);
     return { body };
   }));
+
+  app.get(`${org}/tax/nexus`, read((db, orgId) => readUsNexusThresholds(db, orgId)));
+  app.get(`${org}/tax/overrides`, read((db, orgId) => listTaxOverrides(db, orgId)));
+  app.post(`${org}/tax/overrides`, write("cm.tax.create_override", async (_o, body) => {
+    createTaxOverrideInput(body);
+    return { body };
+  }));
+  app.patch(`${org}/tax/overrides/:overrideId`, write("cm.tax.update_override", async (_o, body, c) => {
+    updateTaxOverrideInput(body);
+    return { id: id(c, "overrideId"), expectedVersion: version(c, body), body };
+  }));
+  app.delete(`${org}/tax/overrides/:overrideId`, write("cm.tax.delete_override", async (_o, body, c) => ({
+    id: id(c, "overrideId"),
+    expectedVersion: version(c, body),
+  })));
 }

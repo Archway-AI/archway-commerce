@@ -204,7 +204,7 @@ describe("Payments", () => {
     const body = await (await send(admin, `/admin/v1/orgs/${shop.orgId}/payments`, "GET", shop.staffKey)).text();
     for (const plumbing of [secretKey, webhookSecret, "sk_test", "whsec_", "pk_test", "1234", "EUR", "hosted", "file-body"]) assert.ok(!body.includes(plumbing), plumbing);
     const json = JSON.parse(body);
-    assert.deepEqual(json.provider, { name: "Stripe", connected: true, mode: "test", livePaymentsAllowed: false, usable: true });
+    assert.deepEqual(json.provider, { name: "Stripe", connected: true, mode: "test", livePaymentsAllowed: false, usable: true, problems: [] });
     assert.equal(json.methods.find((m: { id: string }) => m.id === "apple_pay").enabled, true);
     assert.deepEqual(Object.keys(json).sort(), ["capture", "methods", "provider"]);
   });

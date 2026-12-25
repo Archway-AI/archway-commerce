@@ -1,5 +1,6 @@
 // Read-only order queries for the admin orders API and the orders page. Both call these, so they show the same thing.
 // Every query is scoped by org. Money stays in minor units and goes out as strings (bigint columns), with the currency beside it.
+import { shippingLinesOfOrder, shippingLineView } from "./shipping-lines.ts";
 import { displayOrderName } from "./name.ts";
 import { and, asc, desc, eq, gte, inArray, lte, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
@@ -7,6 +8,7 @@ import type { Query } from "../admin/list-filters.ts";
 import type { Queryable } from "../db/client.ts";
 import { customers, disputes, giftCards, media, orderGiftCards, orderDiscounts, orderLines, orders, paymentTransactions, products, refundLines, refunds, returns, variants } from "../db/schema.ts";
 import { personalFilter } from "../governance/pii.ts";
+import { importedOrderPredicate } from "./common.ts";
 import { displayCurrentTotal } from "./edit.ts";
 import { keptReturnFees, shopifyTotalMinor, shopifyTotalSql } from "./imported-refunds.ts";
 import { outstanding } from "./edit-balance.ts";
@@ -18,10 +20,11 @@ import { editsOf, fulfillmentOrdersOf, fulfillmentsOf } from "./views.ts";
 import { listReturns } from "../returns/store.ts";
 import { hasStill, stillUrl } from "../catalog/media-view.ts";
 
-export const FINANCIAL_STATUSES = ["pending", "authorized", "paid", "partially_refunded", "refunded", "voided"] as const;
+export const FINANCIAL_STATUSES = ["pending", "authorized", "partially_paid", "paid", "partially_refunded", "refunded", "voided"] as const;
 export type FinancialStatus = (typeof FINANCIAL_STATUSES)[number];
 export const ORDER_STATUSES = ["open", "closed", "cancelled"] as const;
 export const FULFILLMENT_STATUSES = ["unfulfilled", "partial", "fulfilled"] as const;
+export const IMPORTED_FILTERS = ["true", "false"] as const;
 export const RISK_LEVELS = ["LOW", "MEDIUM", "HIGH"] as const;
 export const ORDER_SORTS = [
   "date_desc",
@@ -78,7 +81,7 @@ export type OrderSummary = ReturnType<typeof summarize>;
 // ---- list -----------------------------------------------------------------------------------
 
 export type ListOptions = { query?: string | null; limit?: number; cursor?: string | null; sort?: OrderSort | null; financialStatus?: string | null; createdMin?: Date | null; createdMax?: Date | null;
-  status?: string | null; fulfillmentStatus?: string | null; tag?: string | null; email?: string | null; riskLevel?: string | null;
+  status?: string | null; fulfillmentStatus?: string | null; imported?: boolean | null; tag?: string | null; email?: string | null; customerId?: string | null; riskLevel?: string | null;
   /** `mayReadPersonalData(credential)` of the reader. Anything but true: a filter on an email or a customer's name matches nothing (personalFilter in governance/pii.ts). */
   canReadPii?: boolean };
 export const DEFAULT_LIMIT = 50;
@@ -127,13 +130,19 @@ export function parseFinancialStatus(value: string | null | undefined): Financia
 }
 
 export function orderListFilters(q: Query, canReadPii: boolean): ListOptions {
+  const imported = parseOneOf(q("imported"), "imported", IMPORTED_FILTERS);
+  const rawCustomerId = q("customer_id")?.trim();
+  if (rawCustomerId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(rawCustomerId)) {
+    throw new OrderQueryError(400, "customer_id must be a UUID");
+  }
   return {
     canReadPii,
     sort: parseOneOf(q("sort"), "sort", ORDER_SORTS),
     financialStatus: parseFinancialStatus(q("financial_status")),
     status: parseOneOf(q("status"), "status", ORDER_STATUSES),
     fulfillmentStatus: parseOneOf(q("fulfillment_status"), "fulfillment_status", FULFILLMENT_STATUSES),
-    tag: q("tag"), email: q("email"), query: q("query") ?? q("q"), riskLevel: parseOneOf(q("risk_level")?.toUpperCase(), "risk_level", RISK_LEVELS),
+    imported: imported === null ? null : imported === "true",
+    tag: q("tag"), email: q("email"), customerId: rawCustomerId ? rawCustomerId.toLowerCase() : null, query: q("query") ?? q("q"), riskLevel: parseOneOf(q("risk_level")?.toUpperCase(), "risk_level", RISK_LEVELS),
     createdMin: parseWhen(q("created_at_min"), "created_at_min"),
     createdMax: parseWhen(q("created_at_max"), "created_at_max", "max"),
   };
@@ -147,26 +156,38 @@ export async function listOrders(db: Queryable, orgId: string, opts: ListOptions
   const term = opts.query?.trim();
   if (term) {
     if (term.length > 256 || term.includes("\0")) throw new OrderQueryError(400, "query must be at most 256 characters and contain no NUL");
-    // strpos treats %, _ and backslashes as ordinary text. EXISTS keeps pagination at one row per order. The email and the customer's name are personal: a reader who may not
-    // read them has them dropped from the search, as Admin GraphQL's search does, or the search would spell an address out a letter at a time.
-    const personal = (predicate: SQL) => personalFilter(opts.canReadPii === true, predicate);
-    where.push(or(
-      sql`strpos(lower(coalesce(${orders.displayName}, '#' || ${orders.number}::text)), lower(${term})) > 0`,
-      personal(sql`strpos(lower(${orders.email}), lower(${term})) > 0`),
-      sql`strpos(${orders.id}::text, lower(${term})) > 0`,
-      personal(sql`exists (select 1 from ${customers} c where c.org_id = ${orders.orgId} and c.id = ${orders.customerId}
-        and c.redacted_at is null and strpos(lower(concat_ws(' ', c.first_name, c.last_name)), lower(${term})) > 0)`),
-      sql`exists (select 1 from ${orderLines} l where l.org_id = ${orders.orgId} and l.order_id = ${orders.id}
-        and strpos(lower(l.sku), lower(${term})) > 0)`,
-      sql`exists (select 1 from unnest(${orders.tags}) tag where strpos(lower(tag), lower(${term})) > 0)`,
-    )!);
+    // Fast-path exact structured identifiers so `#1001` or a UUID hits B-tree indexes directly instead of scanning
+    // 257k orders + 556k order lines. Plain numbers without `#` still fall through to substring search so SKU/email/name
+    // digits (e.g. "2026" or "100") retain exact substring semantics.
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(term)) {
+      where.push(eq(orders.id, term.toLowerCase()));
+    } else if (/^#\d{1,9}$/.test(term)) {
+      const num = Number(term.slice(1));
+      where.push(or(eq(orders.number, num), sql`strpos(lower(coalesce(${orders.displayName}, '#' || ${orders.number}::text)), lower(${term})) > 0`)!);
+    } else {
+      // strpos treats %, _ and backslashes as ordinary text. EXISTS keeps pagination at one row per order. The email and the customer's name are personal: a reader who may not
+      // read them has them dropped from the search, as Admin GraphQL's search does, or the search would spell an address out a letter at a time.
+      const personal = (predicate: SQL) => personalFilter(opts.canReadPii === true, predicate);
+      where.push(or(
+        sql`strpos(lower(coalesce(${orders.displayName}, '#' || ${orders.number}::text)), lower(${term})) > 0`,
+        personal(sql`strpos(lower(${orders.email}), lower(${term})) > 0`),
+        sql`strpos(${orders.id}::text, lower(${term})) > 0`,
+        personal(sql`exists (select 1 from ${customers} c where c.org_id = ${orders.orgId} and c.id = ${orders.customerId}
+          and c.redacted_at is null and strpos(lower(concat_ws(' ', c.first_name, c.last_name)), lower(${term})) > 0)`),
+        sql`exists (select 1 from ${orderLines} l where l.org_id = ${orders.orgId} and l.order_id = ${orders.id}
+          and strpos(lower(l.sku), lower(${term})) > 0)`,
+        sql`exists (select 1 from unnest(${orders.tags}) tag where strpos(lower(tag), lower(${term})) > 0)`,
+      )!);
+    }
   }
   if (opts.financialStatus) where.push(eq(orders.financialStatus, opts.financialStatus as FinancialStatus));
   if (opts.status) where.push(eq(orders.status, opts.status as (typeof ORDER_STATUSES)[number]));
   if (opts.fulfillmentStatus) where.push(eq(orders.fulfillmentStatus, opts.fulfillmentStatus as (typeof FULFILLMENT_STATUSES)[number]));
+  if (opts.imported != null) where.push(importedOrderPredicate(opts.imported));
   if (opts.riskLevel) where.push(eq(orders.riskLevel, opts.riskLevel as (typeof RISK_LEVELS)[number]));
   if (opts.tag) where.push(sql`exists (select 1 from unnest(${orders.tags}) as t(tag) where lower(t.tag) = ${opts.tag.trim().toLowerCase()})`);
   if (opts.email) where.push(personalFilter(opts.canReadPii === true, sql`lower(${orders.email}) = ${opts.email.trim().toLowerCase()}`) ?? sql`false`);
+  if (opts.customerId) where.push(eq(orders.customerId, opts.customerId));
   if (opts.createdMin) where.push(gte(orders.createdAt, opts.createdMin));
   if (opts.createdMax) where.push(lte(orders.createdAt, opts.createdMax));
   // Never NULL: an order with no customer name and no email (db/0033) sorts as '', or the keyset comparison would be NULL and drop it from every page.
@@ -261,9 +282,30 @@ export type OrderPeriodSummary = {
   ordersCount: number;
   itemsOrdered: number;
   fulfilledCount: number;
+  openUnfulfilledCount: number;
   returnsCount: number;
   daily: { day: string; orders: number; items: number; fulfilled: number }[];
 };
+
+/** Fast index-only count of open unfulfilled orders for the Admin sidebar badge. */
+export async function countOpenUnfulfilledOrders(
+  db: Queryable,
+  orgId: string,
+  opts: { createdMin?: Date | null; createdMax?: Date | null } = {},
+): Promise<{ openUnfulfilledCount: number }> {
+  const where = [
+    eq(orders.orgId, orgId),
+    eq(orders.status, "open"),
+    eq(orders.fulfillmentStatus, "unfulfilled"),
+  ];
+  if (opts.createdMin) where.push(gte(orders.createdAt, opts.createdMin));
+  if (opts.createdMax) where.push(lte(orders.createdAt, opts.createdMax));
+  const [row] = await db
+    .select({ openUnfulfilledCount: sql<number>`count(*)::int` })
+    .from(orders)
+    .where(and(...where));
+  return { openUnfulfilledCount: row?.openUnfulfilledCount ?? 0 };
+}
 
 /** Aggregates order metrics across the entire selected period in SQL without a 100-row list cap. */
 export async function summarizeOrders(
@@ -271,65 +313,66 @@ export async function summarizeOrders(
   orgId: string,
   opts: { createdMin?: Date | null; createdMax?: Date | null } = {},
 ): Promise<OrderPeriodSummary> {
-  const orderWhere = [eq(orders.orgId, orgId)];
-  if (opts.createdMin) orderWhere.push(gte(orders.createdAt, opts.createdMin));
-  if (opts.createdMax) orderWhere.push(lte(orders.createdAt, opts.createdMax));
-
   const returnWhere = [eq(returns.orgId, orgId)];
   if (opts.createdMin) returnWhere.push(gte(returns.requestedAt, opts.createdMin));
   if (opts.createdMax) returnWhere.push(lte(returns.requestedAt, opts.createdMax));
 
-  const [orderAggRows, itemAggRows, returnAggRows, dailyRows] = await Promise.all([
-    db
-      .select({
-        ordersCount: sql<number>`count(*)::int`,
-        fulfilledCount: sql<number>`count(*) filter (where ${orders.fulfillmentStatus} = 'fulfilled')::int`,
-      })
-      .from(orders)
-      .where(and(...orderWhere)),
-    db
-      .select({
-        itemsOrdered: sql<number>`coalesce(sum(${orderLines.quantity}), 0)::int`,
-      })
-      .from(orderLines)
-      .innerJoin(orders, and(eq(orders.orgId, orderLines.orgId), eq(orders.id, orderLines.orderId)))
-      .where(and(...orderWhere)),
+  // Single-pass aggregation over scoped orders + scoped order lines computes both daily buckets and period totals.
+  const [dailyRows, returnAggRows] = await Promise.all([
+    db.execute(sql`
+      with scoped as (
+        select o.id, o.created_at, o.status, o.fulfillment_status
+        from base.cm__orders o
+        where o.org_id = ${orgId}
+          ${opts.createdMin ? sql`and o.created_at >= ${opts.createdMin}` : sql``}
+          ${opts.createdMax ? sql`and o.created_at <= ${opts.createdMax}` : sql``}
+      ),
+      li as (
+        select l.order_id, sum(l.quantity)::int as items
+        from scoped s
+        join base.cm__order_lines l on l.org_id = ${orgId} and l.order_id = s.id
+        group by l.order_id
+      )
+      select
+        to_char(s.created_at at time zone 'UTC', 'YYYY-MM-DD') as day,
+        count(*)::int as orders,
+        count(*) filter (where s.fulfillment_status = 'fulfilled')::int as fulfilled,
+        count(*) filter (where s.status = 'open' and s.fulfillment_status = 'unfulfilled')::int as open_unfulfilled,
+        coalesce(sum(li.items), 0)::int as items
+      from scoped s
+      left join li on li.order_id = s.id
+      group by 1
+      order by 1 asc
+    `),
     db
       .select({ returnsCount: sql<number>`count(*)::int` })
       .from(returns)
       .where(and(...returnWhere)),
-    db.execute(sql`
-      select
-        to_char(o.created_at at time zone 'UTC', 'YYYY-MM-DD') as day,
-        count(*)::int as orders,
-        count(*) filter (where o.fulfillment_status = 'fulfilled')::int as fulfilled,
-        coalesce(sum(li.items), 0)::int as items
-      from base.cm__orders o
-      left join (
-        select org_id, order_id, sum(quantity)::int as items
-        from base.cm__order_lines
-        where org_id = ${orgId}
-        group by org_id, order_id
-      ) li on li.org_id = o.org_id and li.order_id = o.id
-      where o.org_id = ${orgId}
-        ${opts.createdMin ? sql`and o.created_at >= ${opts.createdMin}` : sql``}
-        ${opts.createdMax ? sql`and o.created_at <= ${opts.createdMax}` : sql``}
-      group by 1
-      order by 1 asc
-    `),
   ]);
 
-  const daily = (dailyRows.rows as Array<{ day: string; orders: number; items: number; fulfilled: number }>).map((r) => ({
-    day: String(r.day),
-    orders: Number(r.orders),
-    items: Number(r.items),
-    fulfilled: Number(r.fulfilled),
-  }));
+  let ordersCount = 0;
+  let itemsOrdered = 0;
+  let fulfilledCount = 0;
+  let openUnfulfilledCount = 0;
+  const daily = (
+    dailyRows.rows as Array<{ day: string; orders: number; items: number; fulfilled: number; open_unfulfilled: number }>
+  ).map((r) => {
+    const o = Number(r.orders);
+    const items = Number(r.items);
+    const fulfilled = Number(r.fulfilled);
+    const openUnfulfilled = Number(r.open_unfulfilled);
+    ordersCount += o;
+    itemsOrdered += items;
+    fulfilledCount += fulfilled;
+    openUnfulfilledCount += openUnfulfilled;
+    return { day: String(r.day), orders: o, items, fulfilled };
+  });
 
   return {
-    ordersCount: orderAggRows[0]?.ordersCount ?? 0,
-    itemsOrdered: itemAggRows[0]?.itemsOrdered ?? 0,
-    fulfilledCount: orderAggRows[0]?.fulfilledCount ?? 0,
+    ordersCount,
+    itemsOrdered,
+    fulfilledCount,
+    openUnfulfilledCount,
     returnsCount: returnAggRows[0]?.returnsCount ?? 0,
     daily,
   };
@@ -358,7 +401,7 @@ function orderLineImages(db: Queryable, orgId: string, orderId: string) {
 export async function getOrder(db: Queryable, orgId: string, ref: string, { includeLineImages = false }: { includeLineImages?: boolean } = {}) {
   const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), orderFilter(ref)));
   if (!order) throw new OrderQueryError(404, "order not found");
-  const [states, discounts, transactions, refundRows, refundLineRows, [customer], fulfillmentRows, fulfillmentOrderRows, edits, returnRows, purchasedRows, disputeRows, risk, imageRows] = await Promise.all([
+  const [states, discounts, transactions, refundRows, refundLineRows, [customer], fulfillmentRows, fulfillmentOrderRows, edits, returnRows, purchasedRows, disputeRows, risk, imageRows, shippingLineRows] = await Promise.all([
     lineStates(db, orgId, order.id),
     db.select().from(orderDiscounts).where(and(eq(orderDiscounts.orgId, orgId), eq(orderDiscounts.orderId, order.id))).orderBy(asc(orderDiscounts.code)),
     db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id))).orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id)),
@@ -373,18 +416,14 @@ export async function getOrder(db: Queryable, orgId: string, ref: string, { incl
     db.select().from(disputes).where(and(eq(disputes.orgId, orgId), eq(disputes.orderId, order.id))).orderBy(asc(disputes.openedAt), asc(disputes.id)),
     latestAssessment(db, orgId, order.id),
     includeLineImages ? orderLineImages(db, orgId, order.id) : [],
+    shippingLinesOfOrder(db, orgId, order.id),
   ]);
   const imageByLine = new Map(imageRows.map(({ lineId, url }) => [lineId, url]));
-  const refundStatusById = new Map(refundRows.map((r) => [r.id, r.status]));
   const refundLinesByRefund = new Map<string, (typeof refundLineRows)>();
-  const refundedQtyByLine = new Map<string, number>();
   for (const rl of refundLineRows) {
     const bucket = refundLinesByRefund.get(rl.refundId) ?? [];
     bucket.push(rl);
     refundLinesByRefund.set(rl.refundId, bucket);
-    if (refundStatusById.get(rl.refundId) !== "failed") {
-      refundedQtyByLine.set(rl.orderLineId, (refundedQtyByLine.get(rl.orderLineId) ?? 0) + rl.quantity);
-    }
   }
   const lines = states.map((s) => s.line);
   // What an order edit did to the price is recorded, not collected. The current total shown is the placed total plus every edit's difference, less
@@ -445,17 +484,22 @@ export async function getOrder(db: Queryable, orgId: string, ref: string, { incl
       shippingAddress: order.shippingAddress, billingAddress: order.billingAddress, shippingMethod: order.shippingMethod,
       note: order.note, attributes: order.attributes, tags: order.tags, cancelledAt: order.cancelledAt?.toISOString() ?? null, cancelReason: order.cancelReason, cancelRestock: order.cancelRestock,
       draftOrderId: order.draftOrderId, editedAt: order.editedAt?.toISOString() ?? null,
-      currentTotalMinor: str(current), currentTaxMinor: str(sumMinor([order.taxMinor, ...edits.map(e => BigInt(e.taxDifferenceMinor))])), amountOwedMinor: str(owed > 0n && (order.manualPayment || order.financialStatus !== "pending") ? owed : 0n),
+      currentTotalMinor: str(current), currentShippingMinor: str(sumMinor([order.shippingMinor, ...edits.map(e => BigInt(e.shippingDifferenceMinor))])), currentTaxMinor: str(sumMinor([order.taxMinor, ...edits.map(e => BigInt(e.taxDifferenceMinor))])), storeCreditMinor: str(order.storeCreditMinor), amountOwedMinor: str(owed > 0n && (order.manualPayment || order.financialStatus !== "pending") ? owed : 0n),
       amountRefundableByEditMinor: str(owed < 0n ? negateMinor(owed) : 0n),
       manualPayment: order.manualPayment,
       stripe: { checkoutSessionId: order.manualPayment ? null : order.stripeCheckoutSessionId, paymentIntentId: order.stripePaymentIntentId, chargeId: order.stripeChargeId },
       version: order.version, source: order.source ?? order.agentSource,
       ...(order.shopifyHistory ? { shopifyHistory: order.shopifyHistory } : {}),
     },
-    lines: states.map(({ line: l, ordered, fulfilled }) => ({
+    /** The order's shipments (db/0893): one per shipment of a split order. Their prices add up to shippingMinor. */
+    shippingLines: shippingLineRows.map(shippingLineView),
+    lines: states.map(({ line: l, ordered, fulfilled, refunded, currentQuantity, remaining, nonFulfillableQuantity, refundableQuantity }) => ({
       id: l.id, productId: l.productId, variantId: l.variantId, productTitle: l.productTitle, variantTitle: l.variantTitle, sku: l.sku,
       ...(includeLineImages ? { imageUrl: imageByLine.get(l.id) ?? null } : {}),
-      quantity: ordered, placedQuantity: l.addedByEditId || l.addedByReturnId ? 0 : l.quantity, fulfilledQuantity: fulfilled, refundedQuantity: refundedQtyByLine.get(l.id) ?? 0,
+      quantity: ordered, placedQuantity: l.addedByEditId || l.addedByReturnId ? 0 : l.quantity, fulfilledQuantity: fulfilled, refundedQuantity: refunded,
+      currentQuantity, remainingQuantity: order.status === "cancelled" ? 0 : remaining,
+      nonFulfillableQuantity: order.status === "cancelled" ? Math.max(0, ordered - fulfilled) : nonFulfillableQuantity,
+      refundableQuantity,
       addedByEdit: l.addedByEditId, addedByReturn: l.addedByReturnId, unitPriceMinor: str(l.unitPriceMinor), discountMinor: str(l.discountMinor), editDiscountMinor: str(l.editDiscountMinor), taxMinor: str(l.taxMinor),
       requiresShipping: l.requiresShipping, attributes: l.attributes,
       // A bundle: the parts one unit was sold as (Shopify's line item group), each at its quantity per unit and the quantity this line stands for.

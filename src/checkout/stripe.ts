@@ -192,7 +192,7 @@ export interface StripePort {
   createSubscription(params: Stripe.SubscriptionCreateParams, idempotencyKey: string, options: CallOptions): Promise<{ id: string; status: string }>;
   /** POST /v1/subscriptions/:id: pause or resume collection, change the items, or move the next charge (`trial_end`). */
   updateSubscription(id: string, params: Stripe.SubscriptionUpdateParams, idempotencyKey: string, options: CallOptions): Promise<{ id: string; status: string }>;
-  /** POST /v1/payment_intents: charges an exchange balance off-session on a saved payment method. */
+  /** POST /v1/payment_intents: charges an exchange balance or a one-click post-purchase offer off-session on a saved payment method. */
   createPaymentIntent(params: Stripe.PaymentIntentCreateParams, idempotencyKey: string, options: CallOptions): Promise<{ id: string; status: string; amount: number; currency: string; client_secret: string | null }>;
   /** GET /v1/payment_intents/:id: reads the customer and payment_method on an order's original payment intent for off-session exchange charging. */
   /** `last_payment_error`: only the code, decline code and message of the intent's last failed payment, never Stripe's whole error object. */

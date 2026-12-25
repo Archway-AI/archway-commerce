@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { ENGINE, engine, freshPaidOrder, idOf, loadFixture, SHOTS_DIR, signIn, stripePaidOrder } from "./helpers.ts";
+import { engine, ENGINE, freshPaidOrder, idOf, loadFixture, openSettings, SHOTS_DIR, signIn, stripePaidOrder } from "./helpers.ts";
 
 const CONTROL = `http://127.0.0.1:${Number(new URL(ENGINE).port) + 100}`;
 const TINY_PNG = Buffer.from(
@@ -389,7 +389,7 @@ test.describe("Product editing, inventory and order management", () => {
     await captureModes(page, "06-order-edit-started");
 
     // Click Back -> Order detail shows unfinished draft banner and Resume edit button
-    await page.getByRole("link", { name: `Back to order #${order.number}` }).click();
+    await page.getByRole("banner").getByRole("link", { name: `Order #${order.number}` }).click();
     await expect(page).toHaveURL(new RegExp(`/orders/${order.id}$`));
     await expect(page.getByTestId("open-edit-draft-banner")).toBeVisible();
     await expect(page.getByRole("link", { name: "Resume edit" }).first()).toBeVisible();
@@ -423,7 +423,7 @@ test.describe("Product editing, inventory and order management", () => {
     await signIn(page, fx.keys.owner);
 
     // 7a. Global search Escape + focus return
-    const headerSearch = page.getByRole("button", { name: "Search", exact: true });
+    const headerSearch = page.getByRole("button", { name: "Search store", exact: true });
     await headerSearch.click();
     const searchBox = page.getByRole("searchbox", { name: "Search store" });
     await expect(searchBox).toBeFocused();
@@ -459,7 +459,7 @@ test.describe("Product editing, inventory and order management", () => {
     await expect(createDisc).toBeFocused();
 
     // 7e. Settings return-arrow explicit accessible name returns to originating page (/discounts)
-    await page.getByRole("navigation", { name: "Primary" }).getByRole("link", { name: "Settings", exact: true }).click();
+    await openSettings(page);
     const backToAdmin = page.getByRole("navigation", { name: "Settings", exact: true }).getByRole("link", { name: "Back to admin", exact: true });
     await expect(backToAdmin).toBeVisible();
     await captureModes(page, "07-settings-return");

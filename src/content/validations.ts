@@ -17,6 +17,7 @@ const MINMAX = (kind: Kind): Record<string, Kind> => ({ min: kind, max: kind });
 const REGISTRY: Record<string, Record<string, Kind>> = {
   single_line_text_field: { ...MINMAX("int"), regex: "regex", choices: "stringArray" },
   multi_line_text_field: { ...MINMAX("int"), regex: "regex" },
+  id: { ...MINMAX("int"), regex: "regex" },
   url: { allowed_domains: "stringArray" },
   file_reference: { file_type_options: "fileTypes" },
   number_integer: MINMAX("signedInt"),
@@ -229,7 +230,7 @@ const stored = (validations: unknown[]): Validation[] =>
 
 const NUMERIC_RULES = new Set(["min", "max", "max_precision", "scale_min", "scale_max", "list.min", "list.max"]);
 const CHECKED_KINDS = new Set<Kind>(["int", "signedInt", "decimal", "date", "dateTime"]);
-const TEXT_BASES = new Set(["single_line_text_field", "multi_line_text_field"]);
+const TEXT_BASES = new Set(["single_line_text_field", "multi_line_text_field", "id"]);
 
 /**
  * The reason `value` (as stored, so a list is JSON text) breaks a definition's validations, or null. A rule that is stored but cannot be read (a definition
@@ -287,7 +288,8 @@ function itemProblem(base: string, rules: Map<string, string>, item: unknown): s
   const text = typeof item === "string" ? item : "";
   switch (base) {
     case "single_line_text_field":
-    case "multi_line_text_field": {
+    case "multi_line_text_field":
+    case "id": {
       const length = [...text].length;
       const min = rules.get("min"), max = rules.get("max"), choices = rules.get("choices");
       if (min !== undefined && length < Number(min)) return `must be at least ${min} characters`;

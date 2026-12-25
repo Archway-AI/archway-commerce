@@ -15,11 +15,25 @@ import { credentialOf } from "../governance/auth.ts";
 import type { EventsConfig } from "../events/webhooks.ts";
 import { SCOPES } from "./scopes.ts";
 import { clientSecretOf } from "./secrets.ts";
+import { parseAppSource, withAppSourceRef } from "./manifest.ts";
+import { inspectAppSource, sourceFetchErrorToUserError } from "./source-install.ts";
 import { appInput, appView, findApp, listApps, platformManaged, scopesInput } from "./store.ts";
 
 const owner = (c: Context) => {
   const { actor } = credentialOf(c);
   if (actor.kind !== "person" || actor.role !== "owner" || actor.id === "admin-token") throw new UserError(403, "Only an owner can make or change an app", { code: "ACCESS_DENIED" });
+};
+
+const optStr = (value: unknown, field: string, max = 512): string | undefined => {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string" || value.trim().length > max) throw new UserError(400, `${field} must be a string`, { field, code: "INVALID" });
+  return value.trim();
+};
+
+const optBool = (value: unknown, field: string): boolean | undefined => {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") throw new UserError(400, `${field} must be true or false`, { field, code: "INVALID" });
+  return value;
 };
 
 export function registerAppRoutes(app: import("hono").Hono, kit: AdminKit, config: EventsConfig): void {
@@ -41,6 +55,41 @@ export function registerAppRoutes(app: import("hono").Hono, kit: AdminKit, confi
   }));
   app.get(`${org}/scopes`, read(async () => ({ scopes: SCOPES.map(({ handle, kind, support, implies, removed, note }) => ({ handle, kind, support, implies, note, ...(removed ? { removed } : {}) })) })));
 
+  app.post(`${org}/apps/inspect-source`, read(async (_db, orgId, c) => {
+    owner(c);
+    let raw: unknown;
+    try { raw = await c.req.json(); } catch { throw new UserError(400, "Invalid JSON body"); }
+    const body = object(raw, "body");
+    const source = optStr(body.source, "source", 512);
+    if (!source) throw new UserError(400, "Provide a GitHub repo (owner/repo[@ref]) or https:// manifest URL", { field: "source", code: "INVALID" });
+    const appId = optStr(body.appId, "appId", 128);
+    try {
+      return await inspectAppSource(db, orgId, source, {
+        allowInsecure: config.allowInsecure,
+        fetchImpl: config.fetch,
+        resolve: config.resolve,
+        appId,
+      });
+    } catch (error) {
+      sourceFetchErrorToUserError(error);
+    }
+  }));
+
+  app.post(`${org}/apps/install-source`, write("cm.app.install_source", async (_o, body, c) => {
+    owner(c);
+    const source = optStr(body.source, "source", 512);
+    if (!source) throw new UserError(400, "Provide a GitHub repo (owner/repo[@ref]) or https:// manifest URL", { field: "source", code: "INVALID" });
+    try { parseAppSource(source, { allowInsecure: config.allowInsecure }); }
+    catch (error) { throw new UserError(400, (error as Error).message, { field: "source", code: "INVALID" }); }
+    return {
+      source,
+      expectedSha: optStr(body.expectedSha, "expectedSha", 40),
+      expectedManifestSha256: optStr(body.expectedManifestSha256, "expectedManifestSha256", 64),
+      enableFunctions: optBool(body.enableFunctions, "enableFunctions") ?? false,
+      connectPixels: optBool(body.connectPixels, "connectPixels") ?? false,
+    };
+  }));
+
   app.post(`${org}/apps`, write("cm.app.create", async (_o, body, c) => {
     owner(c);
     appInput(body, { create: true, allowInsecure: config.allowInsecure });
@@ -58,6 +107,32 @@ export function registerAppRoutes(app: import("hono").Hono, kit: AdminKit, confi
     const row = await one(orgId, c);
     const scopes = body.scopes === undefined ? [] : scopesInput(body.scopes, "scopes");
     return { id: row.id, ...(body.scopes === undefined ? {} : { scopes }) };
+  }));
+  app.post(`${org}/apps/:appId/upgrade-source`, write("cm.app.upgrade_source", async (orgId, body, c) => {
+    owner(c);
+    const row = await one(orgId, c);
+    if (!row.sourceKind) throw new UserError(409, "Only apps installed from a GitHub repo or manifest URL can be upgraded from source", { code: "NOT_SOURCE_APP" });
+    const requestedRef = optStr(body.ref, "ref", 128);
+    let source: string | undefined;
+    try {
+      source =
+        optStr(body.source, "source", 512) ??
+        withAppSourceRef(row.sourceSpec, row.sourceRepo, row.sourceRef, requestedRef, { allowInsecure: config.allowInsecure });
+    } catch (error) {
+      throw new UserError(400, (error as Error).message, { field: "source", code: "INVALID" });
+    }
+    if (!source) throw new UserError(400, "Missing app source specifier", { field: "source", code: "INVALID" });
+    try { parseAppSource(source, { allowInsecure: config.allowInsecure }); }
+    catch (error) { throw new UserError(400, (error as Error).message, { field: "source", code: "INVALID" }); }
+    return {
+      id: row.id,
+      source,
+      expectedSha: optStr(body.expectedSha, "expectedSha", 40),
+      expectedManifestSha256: optStr(body.expectedManifestSha256, "expectedManifestSha256", 64),
+      acknowledgeDiffHash: optStr(body.acknowledgeDiffHash, "acknowledgeDiffHash", 64),
+      enableFunctions: optBool(body.enableFunctions, "enableFunctions") ?? false,
+      connectPixels: optBool(body.connectPixels, "connectPixels") ?? false,
+    };
   }));
   app.post(`${org}/apps/:appId/uninstall`, write("cm.app.uninstall", async (orgId, _body, c) => {
     owner(c);

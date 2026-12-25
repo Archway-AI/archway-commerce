@@ -6,7 +6,7 @@ import CustomDataPage from "../../src/app/(admin)/settings/custom-data/page.tsx"
 import MetafieldDefinitionsPage from "../../src/app/(admin)/settings/custom-data/metafields/[owner]/page.tsx";
 
 const read = vi.hoisted(() => vi.fn());
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ refresh: vi.fn() }) }));
 vi.mock("../../src/lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: async () => ({ principal: { role: "owner" } }) }));
 
@@ -51,6 +51,7 @@ it("shows received event names and the engine's custom pixel availability", asyn
 
 it("directs a privacy data request to the customer record and explains the owner requirement", async () => {
   read.mockResolvedValueOnce({ ok: true, data: { policies: [] } });
+  read.mockResolvedValueOnce({ ok: true, data: {} });
   const out = html(await CustomerPrivacyPage());
   expect(out).toContain('href="/customers"');
   expect(out).toContain("Customer data requests");

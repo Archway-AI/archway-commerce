@@ -58,12 +58,15 @@ export function TimeSeriesChart({
   comparison = [],
   formatValue,
   height = 160,
+  maxY,
 }: {
   title: string;
   current: readonly ChartPoint[];
   comparison?: readonly ChartPoint[];
   formatValue: (v: number) => string;
   height?: number;
+  /** Optional upper bound for the Y-axis (e.g. 100 for percentage charts so 10% headroom never draws >100%). */
+  maxY?: number | undefined;
 }) {
   if (current.length === 0 && comparison.length === 0) {
     return (
@@ -89,10 +92,14 @@ export function TimeSeriesChart({
   const rawMax = Math.max(...allValues);
   const span = rawMax - rawMin || 1;
   const minV = rawMin < 0 ? rawMin - span * 0.1 : 0;
-  const maxV = rawMax + span * 0.1;
+  const paddedMax = rawMax + span * 0.1;
+  const maxV = maxY !== undefined ? Math.min(paddedMax, maxY) : paddedMax;
   const vRange = maxV - minV || 1;
 
-  const toY = (v: number) => padT + plotH - ((v - minV) / vRange) * plotH;
+  const toY = (v: number) => {
+    const clamped = maxY !== undefined ? Math.min(v, maxY) : v;
+    return padT + plotH - ((clamped - minV) / vRange) * plotH;
+  };
   const buildPath = (pts: readonly ChartPoint[]) => {
     if (pts.length === 0) return "";
     if (pts.length === 1) {

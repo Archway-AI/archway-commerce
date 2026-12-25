@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { createKey } from "../governance/keys.ts";
 import { testDatabase } from "../checkout/test-support.ts";
 import type { Db } from "../db/client.ts";
-import { govPolicy, govRequests, outbox, shopDomains, shops, shopSecretProposals, shopSecrets } from "../db/schema.ts";
+import { govPolicy, govRequests, locations, outbox, shopDomains, shops, shopSecretProposals, shopSecrets } from "../db/schema.ts";
 import { loadShopSettings, withShopSettings, shopSettings } from "./settings.ts";
 import { platformShopRoutes } from "./platform.ts";
 import { adminRoutes } from "../admin/routes.ts";
@@ -133,7 +133,7 @@ test("a platform credential verifies one shop's domain and cannot silently trans
   await replayPlatformWrite(path(a.orgId), { host: host.toUpperCase(), verified: true });
   assert.equal((await send(platform, path(b.orgId), "POST", platformKey, { host, verified: true })).status, 409);
   const [row] = await db.select().from(shopDomains).where(eq(shopDomains.host, host));
-  assert.deepEqual(row, { orgId: a.orgId, host, verified: true });
+  assert.deepEqual(row, { orgId: a.orgId, host, verified: true, verificationToken: null, verifiedAt: null, dnsCheckedAt: null });
 });
 
 test("a pending secret proposal becomes active only after another person approves", async () => {
@@ -275,4 +275,51 @@ test("a secret-set retry retains its identity after changing the active encrypti
   } finally {
     process.env.ARCHWAY_SECRETS_KEY = testKey;
   }
+});
+
+test("newly provisioned platform shops receive an active default fulfillment location for immediate stock writes", async () => {
+  const { orgId, staffKey } = await createShop();
+  const base = `/admin/v1/orgs/${orgId}`;
+
+  const locRows = await db.select().from(locations).where(eq(locations.orgId, orgId));
+  assert.equal(locRows.length, 1);
+  assert.equal(locRows[0]?.name, "Default");
+  assert.equal(locRows[0]?.active, true);
+  assert.equal(locRows[0]?.isDefault, true);
+  assert.equal(locRows[0]?.fulfillsOnlineOrders, true);
+  assert.deepEqual(locRows[0]?.address, { countryCode: "US" });
+
+  const listed = await send(admin, `${base}/locations`, "GET", staffKey);
+  assert.equal(listed.status, 200);
+  const { locations: apiLocations } = await listed.json() as { locations: Array<{ id: string; name: string; active: boolean; isDefault: boolean }> };
+  assert.equal(apiLocations.length, 1);
+  assert.equal(apiLocations[0]?.id, locRows[0]?.id);
+  assert.equal(apiLocations[0]?.active, true);
+  assert.equal(apiLocations[0]?.isDefault, true);
+
+  const productRes = await send(admin, `${base}/products`, "POST", staffKey, {
+    handle: "storybook-hardcover",
+    title: "Storybook Hardcover",
+    status: "active",
+  });
+  assert.equal(productRes.status, 201);
+  const product = await productRes.json() as { id: string };
+
+  const variantRes = await send(admin, `${base}/products/${product.id}/variants`, "POST", staffKey, {
+    sku: "SB-HC-001",
+    priceMinor: 2999,
+    inventoryTracked: true,
+    options: [{ name: "Format", value: "Hardcover" }],
+  });
+  assert.equal(variantRes.status, 201);
+  const variant = await variantRes.json() as { id: string; version: number };
+
+  const stockRes = await send(admin, `${base}/variants/${variant.id}/stock`, "PUT", staffKey, {
+    expectedVersion: variant.version,
+    onHand: 42,
+    reason: "received",
+  });
+  assert.equal(stockRes.status, 200);
+  const stockBody = await stockRes.json() as { onHand: number };
+  assert.equal(stockBody.onHand, 42);
 });

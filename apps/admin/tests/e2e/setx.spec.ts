@@ -38,6 +38,7 @@ async function nothingLeaks(page: Page) {
 
 const PAGES = [
   ["media", "Media"],
+  ["shipping-providers", "Shipping providers"],
   ["email", "Email delivery"],
   ["payment-provider", "Payment provider credentials"],
   ["hosting", "Hosting and URLs"],
@@ -50,13 +51,13 @@ const PAGES = [
 test.describe.configure({ mode: "serial" });
 
 test.describe("Archway Commerce settings", () => {
-  test("the menu lists organization and store settings before Archway Commerce", async ({ page }) => {
+  test("the menu lists store settings before Archway Commerce", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings");
     const nav = page.getByRole("navigation", { name: "Settings", exact: true });
-    const storeLinks = ["General", "Plan", "Payments", "Checkout", "Customer accounts", "Shipping and delivery", "Taxes and duties", "Locations", "Apps", "Sales channels", "Domains", "Customer events", "Notifications", "Metafields and metaobjects", "Languages", "Customer privacy", "Return rules", "Policies"]; // Return rules: 824725d2
+    const storeLinks = ["General", "Users and permissions", "Plan", "Billing", "Payments", "Payouts", "Partner billing", "Checkout", "Customer accounts", "Shipping and delivery", "Taxes and duties", "Locations", "Apps", "Sales channels", "Domains", "Customer events", "Notifications", "Metafields and metaobjects", "Languages", "Customer privacy", "Return rules", "Policies"]; // Return rules: 824725d2
     await expect(nav.getByRole("link")).toHaveText([
-      "Settings", "Organization", "Users and permissions", "Payouts", "Partner billing", "Billing", "Approvals", ...storeLinks, ...PAGES.map(([, title]) => title), "Storefront filters",
+      "Back to admin", ...storeLinks, ...PAGES.map(([, title]) => title), "Approvals", "Storefront filters",
     ]);
     const archway = nav.locator("#archway-commerce");
     await expect(archway.getByRole("heading", { name: "Archway Commerce" })).toBeVisible();

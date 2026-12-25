@@ -180,10 +180,11 @@ describe("Drizzle models match the migrated catalog", () => {
     const functions = await readFunctionDefinitions(fresh);
     for (const file of files) {
       // The same way the runner applies the file: a `-- migrate: no-transaction` file (0510, 0701, 0702, 0715) a statement at a time, outside a transaction.
-      // 0851 checks the exact five-provider definition. Rebuild that historical domain
-      // on the fully migrated fixture, then restore the 0865 definition before comparing the dump.
+      // 0851 checks the exact five-provider definition and pre-store-credit transaction checks. Rebuild that historical domain
+      // on the fully migrated fixture, then restore the 0865 and 0873 definitions before comparing the dump.
       if (file === "0851_payment_gateways_wave2_domain.sql") {
         await fresh.query("alter table base.cm__payment_accounts drop constraint cm_payment_account_provider_domain");
+        await fresh.query("alter table base.cm__payment_transactions drop constraint cm_payment_transactions_complete_w2, drop constraint cm_payment_txn_provider_domain_w2, drop constraint cm_required_object_id_w2");
       }
       // 0854 verifies the exact pre-tip equations. Rebuild them before replaying the tipping migration.
       if (file === "0854_landed_cost_constraints.sql") {
@@ -196,16 +197,31 @@ describe("Drizzle models match the migrated catalog", () => {
       }
       if (file === "0851_payment_gateways_wave2_domain.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0865_paypal_complete_payments.sql", MIGRATIONS), "utf8"));
+        await runMigrationFile(fresh, readFileSync(new URL("0873_order_edit_shipping_and_store_credit_checkout.sql", MIGRATIONS), "utf8"));
+      }
+      if (file === "0806_catalog_version_domains.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0879_catalog_version_inventory_shards.sql", MIGRATIONS), "utf8"));
       }
       if (file === "0809_outbox_claim_indexes.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0867_outbox_email_claim_indexes_v2.sql", MIGRATIONS), "utf8"));
+        // 0892 rebuilds both claim indexes once more, with the back-in-stock email topic.
+        await runMigrationFile(fresh, readFileSync(new URL("0892_back_in_stock_waitlist.sql", MIGRATIONS), "utf8"));
+      }
+      // 0892 rebuilt the email claim indexes that 0867 (replayed on its own here) builds with one topic fewer.
+      if (file === "0867_outbox_email_claim_indexes_v2.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0892_back_in_stock_waitlist.sql", MIGRATIONS), "utf8"));
+      }
+      if (file === "0876_scale_hot_path_indexes.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0881_checkouts_cart_org_index.sql", MIGRATIONS), "utf8"));
       }
       // 0716 puts back the two-scope check that 0868 replaces with the per-resource staff scopes.
       if (file === "0716_finance.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0868_staff_resource_scopes.sql", MIGRATIONS), "utf8"));
       }
+      // 0863 and then 0895 (partially_paid) patch the status rule 0723 replaces.
       if (file === "0723_order_money_ledger.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0863_manual_payment_capture.sql", MIGRATIONS), "utf8"));
+        await runMigrationFile(fresh, readFileSync(new URL("0895_preorder_deposits.sql", MIGRATIONS), "utf8"));
       }
       if (file === "0835_payment_routing_and_accounts.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0862_stripe_connect_standard.sql", MIGRATIONS), "utf8"));
@@ -251,6 +267,26 @@ describe("Drizzle models match the migrated catalog", () => {
       await runMigrationFile(fresh, sql);
       assert.deepEqual(await indexState(ix), [canonical], `${file} built the index again`);
     }
+  });
+
+  test("0885 adds the nullable domain challenge and wallet columns, changes no existing row, and replays", async () => {
+    const columns = async () => (await fresh.query<{ t: string; c: string; type: string; nullable: string; dflt: string | null }>(`
+      select table_name as t, column_name as c, data_type as type, is_nullable as nullable, column_default as dflt from information_schema.columns
+      where table_schema = 'base' and ((table_name = 'cm__domains' and column_name in ('verification_token', 'verified_at', 'dns_checked_at'))
+        or (table_name = 'cm__shipping_accounts' and column_name in ('wallet_funded_at', 'wallet_method_priority'))) order by table_name, column_name`)).rows;
+    const expected = [
+      { t: "cm__domains", c: "dns_checked_at", type: "timestamp with time zone", nullable: "YES", dflt: null },
+      { t: "cm__domains", c: "verification_token", type: "text", nullable: "YES", dflt: null },
+      { t: "cm__domains", c: "verified_at", type: "timestamp with time zone", nullable: "YES", dflt: null },
+      { t: "cm__shipping_accounts", c: "wallet_funded_at", type: "timestamp with time zone", nullable: "YES", dflt: null },
+      { t: "cm__shipping_accounts", c: "wallet_method_priority", type: "text", nullable: "YES", dflt: null },
+    ];
+    assert.deepEqual(await columns(), expected);
+    // Nothing in the wallet columns can hold a Stripe reference or a key: there is no column for one.
+    const { rows } = await fresh.query<{ c: string }>(`select column_name as c from information_schema.columns where table_schema = 'base' and table_name = 'cm__shipping_accounts'`);
+    assert.deepEqual(rows.map((r) => r.c).filter((c) => /stripe|payment_method|customer|token|key/.test(c)), []);
+    await runMigrationFile(fresh, readFileSync(new URL("0885_self_serve_domains_and_wallet.sql", MIGRATIONS), "utf8"));
+    assert.deepEqual(await columns(), expected);
   });
 
   test("Wave 5 validates the provider, authentication and tip checks", async () => {

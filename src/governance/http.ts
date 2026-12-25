@@ -59,6 +59,8 @@ export function idempotencyKeyOf(c: Context): string {
 
 function visibleParams({ action, params }: GovRequest) {
   if (action === "cm.shop.secret_set") return { name: params.name, ...(params.destination === undefined ? {} : { destination: params.destination }) };
+  // The Stripe customer and method references are tokenized, but no reader of the ledger needs them: only the priority is shown.
+  if (action === "cm.shipping.managed_wallet_add") return { priority: params.priority };
   if (action === "cm.shop.settings_update") {
     const settings = params.settings as { stripe?: { publishableKey?: string | null } } | undefined;
     const stripe = settings?.stripe;

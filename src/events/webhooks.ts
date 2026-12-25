@@ -35,9 +35,9 @@ import type { ResponseCategory } from "../db/schema.ts";
 import { shopDomainOf } from "../shop/domain.ts";
 import { appClientSecretOf } from "../apps/secrets.ts";
 import { inboundGid, gid } from "../format.ts";
-import { redactWebhookPayload } from "../governance/pii.ts";
+import { redactPersonal, redactWebhookPayload, walkWebhook } from "../governance/pii.ts";
 import { logger } from "../ops/log.ts";
-import { outboxConfigFromEnv, printableHeader, signBody } from "../webhooks/outbox.ts";
+import { outboxConfigFromEnv, parseWebhookShadowSinkUrl, printableHeader, resolveWebhookShadowSinkBase, rewriteForWebhookShadowSink, signBody } from "../webhooks/outbox.ts";
 import { drainCoalesced } from "../webhooks/coalesce.ts";
 import { pickDue } from "../webhooks/claim.ts";
 import { topicEnum } from "./catalogue.ts";
@@ -49,12 +49,13 @@ import "./shopify/register.ts";
 import { hasRenderer, renderPayload, ResourceGone } from "./shopify/render.ts";
 import type { RenderContext } from "./shopify/render.ts";
 import { isComplianceTopic, resolveTopic, shopifyTopicName } from "./shopify/topics.ts";
+import { ARCHWAY_V1_TOPICS, archwayV1Headers, archwayV1Sample, archwayV1TopicName, buildArchwayV1Envelope, isArchwayV1Topic, resolveArchwayV1Topic, WEBHOOK_PAYLOAD_FORMATS, type WebhookPayloadFormat } from "./archway-v1.ts";
 import { isLiveDeployment } from "../ops/deployment.ts";
 import { deploymentWebhookKey, settingsFromEnv } from "../shop/settings.ts";
 import { EgressRefused, pinnedFetch } from "./egress.ts";
 import type { Resolver } from "./egress.ts";
 
-export { pickFields };
+export { parseWebhookShadowSinkUrl, pickFields };
 export const WEBHOOK_API_VERSION = "2026-10";
 /**
  * Shopify's schedule (shopify.dev, "Troubleshoot webhooks"): a failed delivery is retried 8 times over the next 4 hours. The wait before retry n is
@@ -76,6 +77,9 @@ export const DELIVERY_CONCURRENCY = 50;
 export const PER_SUBSCRIPTION_CONCURRENCY = 25;
 const FAN_OUT_INTERVAL_MS = 500;
 const PERIODIC_FANOUT_LOOKBACK_MS = 60_000;
+const INLINE_FANOUT_LOOKBACK_MS = 60_000;
+const FULL_FANOUT_INTERVAL_MS = 60_000;
+const MAX_TRACKED_ORGS = 10_000;
 /** Most deliveries one claim takes when a write asks for an inline send (deliverWebhooksInBackground): the request path keeps its old, small claims. */
 const INLINE_BATCH = 25;
 /** How long the cron drain runs when the caller names no deadline, and how many claims it makes at most. */
@@ -103,6 +107,8 @@ export type EventsConfig = {
   platformKey?: string;
   /** Lets an address be http and name a private host. For a local receiver and the tests. */
   allowInsecure: boolean;
+  /** Optional shadow-soak sink base URL (WEBHOOKS_SHADOW_SINK_URL). When set, all outbound deliveries rewrite to this sink and never contact the subscriber's callbackUrl. */
+  shadowSinkUrl?: string;
   /** Not read any more: each delivery names its own shop (shopDomainOf). Kept so existing configs still type. */
   shopDomain?: string;
   /** False: a write does not send what it queued; only the cron route and explicit calls do. The tests set it so no send happens behind their back. */
@@ -116,6 +122,7 @@ export const eventsConfigFromEnv = (env: NodeJS.ProcessEnv, settings = settingsF
   key: settings.webhooks.signingKey || undefined,
   platformKey: deploymentWebhookKey(env),
   allowInsecure: env.ARCHWAY_WEBHOOKS_ALLOW_HTTP === "1" && !isLiveDeployment(env, settings),
+  shadowSinkUrl: parseWebhookShadowSinkUrl(env.WEBHOOKS_SHADOW_SINK_URL),
   shopDomain: outboxConfigFromEnv(env, settings).shopDomain,
 });
 
@@ -158,7 +165,7 @@ export function checkCallbackUrl(value: unknown, allowInsecure: boolean): { url:
   return { url: url.toString() };
 }
 
-export type SubscriptionInput = { topic: string; callbackUrl: string; includeFields: string[]; metafieldNamespaces: string[]; filter: string | null; name: string | null };
+export type SubscriptionInput = { topic: string; callbackUrl: string; includeFields: string[]; metafieldNamespaces: string[]; filter: string | null; name: string | null; preserveOnFailure?: boolean; payloadFormat?: WebhookPayloadFormat };
 
 const stringList = (value: unknown, field: string, errors: UserErrorEntry[]): string[] => {
   if (value === undefined || value === null) return [];
@@ -196,7 +203,7 @@ const checkName = (value: unknown, errors: UserErrorEntry[]): string | null => {
 /** Reads Shopify's webhookSubscriptionCreate arguments: `topic` and `webhookSubscription` (WebhookSubscriptionInput). */
 export function subscriptionInput(body: Record<string, unknown>, config: Pick<EventsConfig, "allowInsecure">): SubscriptionInput {
   const errors: UserErrorEntry[] = [];
-  const topic = resolveTopic(body.topic);
+  const topic = resolveTopic(body.topic) ?? resolveArchwayV1Topic(body.topic);
   if (!topic) errors.push(userError(["topic"], "topic is not in the event catalogue (GET /events/catalogue lists the topics)"));
   const sub = body.webhookSubscription;
   if (!sub || typeof sub !== "object" || Array.isArray(sub)) {
@@ -212,8 +219,23 @@ export function subscriptionInput(body: Record<string, unknown>, config: Pick<Ev
   const metafieldNamespaces = stringList(input.metafieldNamespaces, "metafieldNamespaces", errors);
   const filter = checkFilter(topic, input.filter, includeFields, errors);
   const name = checkName(input.name, errors);
+  let preserveOnFailure = false;
+  if (input.preserveOnFailure !== undefined) {
+    if (typeof input.preserveOnFailure !== "boolean") errors.push(userError(["webhookSubscription", "preserveOnFailure"], "preserveOnFailure must be true or false"));
+    else preserveOnFailure = input.preserveOnFailure;
+  }
+  let payloadFormat: WebhookPayloadFormat = "shopify";
+  if (input.payloadFormat !== undefined) {
+    if (typeof input.payloadFormat !== "string" || !(WEBHOOK_PAYLOAD_FORMATS as readonly string[]).includes(input.payloadFormat)) {
+      errors.push(userError(["webhookSubscription", "payloadFormat"], `payloadFormat must be one of ${WEBHOOK_PAYLOAD_FORMATS.join(", ")}`));
+    } else if (input.payloadFormat === "archway_v1" && topic && !isArchwayV1Topic(topic)) {
+      errors.push(userError(["webhookSubscription", "payloadFormat"], `payloadFormat "archway_v1" is only supported for snapshot-backed topics (${ARCHWAY_V1_TOPICS.join(", ")})`));
+    } else {
+      payloadFormat = input.payloadFormat as WebhookPayloadFormat;
+    }
+  }
   if (errors.length) throw new SubscriptionInvalid(400, errors);
-  return { topic: topic!, callbackUrl: (checked as { url: string }).url, includeFields, metafieldNamespaces, filter, name };
+  return { topic: topic!, callbackUrl: (checked as { url: string }).url, includeFields, metafieldNamespaces, filter, name, preserveOnFailure, payloadFormat };
 }
 
 // ---- the subscription's shape and its writes ---------------------------------------------------
@@ -226,8 +248,9 @@ type Row = typeof webhookSubscriptions.$inferSelect;
  * `showFlag`: whether the reader may see `personalData`, which is the reader's right to read personal data and nothing more (a subscribe shows it to a key that holds the right).
  */
 export const subscriptionView = (r: Row, reveal: boolean, showFlag = reveal) => ({
-  id: gid("WebhookSubscription", r.legacyId), uuid: r.id, topic: topicEnum(r.topic), format: r.format, includeFields: r.includeFields, metafieldNamespaces: r.metafieldNamespaces,
+  id: gid("WebhookSubscription", r.legacyId), uuid: r.id, topic: topicEnum(r.topic), format: r.format, payloadFormat: r.payloadFormat, includeFields: r.includeFields, metafieldNamespaces: r.metafieldNamespaces,
   filter: reveal ? r.filter : null, name: r.name,
+  preserveOnFailure: r.preserveOnFailure, disabledAt: r.disabledAt ? r.disabledAt.toISOString() : null,
   endpoint: { __typename: "WebhookHttpEndpoint", callbackUrl: reveal ? r.callbackUrl : null }, createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
   // Archway's own field, for a reader who may read personal data: whether each event is sent with customers' personal data in (true) or emptied (false). A person turns it on (see `subscriptionPatch`).
   ...(showFlag ? { personalData: r.personalData } : {}),
@@ -256,7 +279,7 @@ export async function createSubscription(tx: Tx, orgId: string, config: EventsCo
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const [row] = await tx.insert(webhookSubscriptions).values({
     orgId, id: randomUUIDv7(), legacyId, topic: input.topic, callbackUrl: input.callbackUrl, includeFields: input.includeFields, metafieldNamespaces: input.metafieldNamespaces,
-    filter: input.filter, name: input.name, personalData,
+    filter: input.filter, name: input.name, personalData, preserveOnFailure: input.preserveOnFailure ?? false, payloadFormat: input.payloadFormat ?? "shopify",
     ...(installationId ? { installationId } : {}),
   }).returning();
   await queue(tx, orgId, "webhook_subscriptions/create", row);
@@ -271,8 +294,8 @@ async function isPlatformInstallation(tx: Tx, orgId: string, installationId: str
   return rows[0]?.platform === true;
 }
 
-/** Shopify's webhookSubscriptionUpdate: the address, `includeFields`, `metafieldNamespaces`, `filter` and `name` change; the topic does not. */
-export type SubscriptionPatch = Partial<Pick<SubscriptionInput, "callbackUrl" | "includeFields" | "metafieldNamespaces" | "filter" | "name">> & { personalData?: boolean };
+/** Shopify's webhookSubscriptionUpdate: the address, `includeFields`, `metafieldNamespaces`, `filter`, `name`, `preserveOnFailure` and `payloadFormat` change; the topic does not. */
+export type SubscriptionPatch = Partial<Pick<SubscriptionInput, "callbackUrl" | "includeFields" | "metafieldNamespaces" | "filter" | "name" | "preserveOnFailure" | "payloadFormat">> & { personalData?: boolean };
 
 /**
  * Reads the `webhookSubscription` of an update: only the fields present are changed. `personalData` is Archway's own field: `true` sends the subscription's events with customers' personal data
@@ -297,6 +320,19 @@ export function subscriptionPatch(topic: string, input: Record<string, unknown>,
   if (input.filter !== undefined) patch.filter = checkFilter(topic, input.filter, patch.includeFields ?? current.includeFields, errors);
   else if (patch.includeFields && current.filter) checkFilter(topic, current.filter, patch.includeFields, errors);
   if (input.name !== undefined) patch.name = checkName(input.name, errors);
+  if (input.preserveOnFailure !== undefined) {
+    if (typeof input.preserveOnFailure !== "boolean") errors.push(userError(["webhookSubscription", "preserveOnFailure"], "preserveOnFailure must be true or false"));
+    else patch.preserveOnFailure = input.preserveOnFailure;
+  }
+  if (input.payloadFormat !== undefined) {
+    if (typeof input.payloadFormat !== "string" || !(WEBHOOK_PAYLOAD_FORMATS as readonly string[]).includes(input.payloadFormat)) {
+      errors.push(userError(["webhookSubscription", "payloadFormat"], `payloadFormat must be one of ${WEBHOOK_PAYLOAD_FORMATS.join(", ")}`));
+    } else if (input.payloadFormat === "archway_v1" && !isArchwayV1Topic(topic)) {
+      errors.push(userError(["webhookSubscription", "payloadFormat"], `payloadFormat "archway_v1" is only supported for snapshot-backed topics (${ARCHWAY_V1_TOPICS.join(", ")})`));
+    } else {
+      patch.payloadFormat = input.payloadFormat as WebhookPayloadFormat;
+    }
+  }
   if (errors.length) throw new SubscriptionInvalid(400, errors);
   return patch;
 }
@@ -336,8 +372,10 @@ export async function updateSubscription(tx: Tx, orgId: string, id: string, patc
   }
   const set = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
   const [row] = await tx.update(webhookSubscriptions).set({ ...set, updatedAt: new Date() }).where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.id, id))).returning();
-  // Personal data going off drops the bodies stored while it was on, in this transaction, whoever turned it off: a later retry, or a delivery still on its schedule, would send those bytes (to an address that may since have moved).
-  if (patch.personalData === false && current.personalData) await dropStoredBodies(tx, orgId, id);
+  // Personal data going off or payload format changing drops stored bodies so retries render under the new setting.
+  if ((patch.personalData === false && current.personalData) || (patch.payloadFormat !== undefined && patch.payloadFormat !== current.payloadFormat)) {
+    await dropStoredBodies(tx, orgId, id);
+  }
   // The address changed: a delivery that was failing for the old one says nothing about the new one.
   if (patch.callbackUrl !== undefined && patch.callbackUrl !== current.callbackUrl) await tx.update(webhookSubscriptions).set({ failingSince: null }).where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.id, id)));
   return { webhookSubscription: subscriptionView(row, readsPersonalData), userErrors: [] };
@@ -392,14 +430,61 @@ export const listSubscriptions = async (db: Db, orgId: string, reveal: boolean) 
 
 // ---- delivery ---------------------------------------------------------------------------------
 
-/** Copies each recent outbox row into a delivery for every subscription of its topic made before it. Idempotent. */
+/** Copies each recent outbox row into a delivery for every subscription of its topic made before it. Disabled subscriptions land directly in the DLQ. Idempotent. */
 export async function fanOut(db: Db, now = new Date(), orgId?: string, lookbackMs = MAX_AGE_MS): Promise<number> {
+  return (await fanOutAttempt(db, now, orgId, lookbackMs, false)).inserted;
+}
+
+async function fanOutAttempt(db: Db, now: Date, orgId: string | undefined, lookbackMs: number, tryLock: boolean): Promise<{ inserted: number; locked: boolean }> {
   const since = new Date(now.getTime() - lookbackMs);
+  if (tryLock) {
+    const lockKey = `cm_webhook_fanout:${orgId ?? "*"}`;
+    const { rows: [row] } = await db.execute<{ locked: boolean; inserted: number }>(sql`
+      with gate as materialized (
+        select pg_try_advisory_xact_lock(hashtextextended(${lockKey}, 0)) as ok
+      ),
+      ins as (
+        insert into base.cm__webhook_deliveries (org_id, subscription_id, outbox_id, attempts, next_attempt_at, dead_lettered_at, last_error, created_at)
+        select candidate.org_id, candidate.subscription_id, candidate.outbox_id,
+          case when candidate.disabled_at is not null then ${MAX_ATTEMPTS} else 0 end,
+          candidate.due_at,
+          case when candidate.disabled_at is not null then clock_timestamp() else null end,
+          case when candidate.disabled_at is not null then 'subscription disabled after prolonged failure' else null end,
+          clock_timestamp()
+        from (
+          select o.org_id, s.id as subscription_id, o.id as outbox_id, s.disabled_at,
+            -- shop/redact is owed 48 hours after the uninstall (shopify.dev, "Privacy law compliance").
+            case when o.topic = 'shop/redact' then o.created_at + interval '48 hours' else now() end as due_at
+          from gate
+          join base.cm__outbox o on gate.ok
+          join base.cm__webhook_subscriptions s on s.org_id = o.org_id and s.topic = o.topic
+          where ${orgId ? sql`o.org_id = ${orgId} and` : sql``} o.created_at >= s.created_at and o.created_at > ${since}
+            and (o.audience_installation_id is null or o.audience_installation_id = s.installation_id)
+          -- Keep both keys together before checking delivery history. With stale statistics a flattened
+          -- anti-join can scan the subscriber's earlier deliveries for every event.
+          offset 0
+        ) candidate
+        where not exists (
+          select 1 from base.cm__webhook_deliveries d
+          where d.org_id = candidate.org_id and d.subscription_id = candidate.subscription_id and d.outbox_id = candidate.outbox_id
+        )
+        order by candidate.outbox_id, candidate.subscription_id
+        on conflict do nothing
+        returning 1
+      )
+      select (select ok from gate) as locked, (select count(*)::int from ins) as inserted`);
+    return { locked: Boolean(row?.locked), inserted: Number(row?.inserted ?? 0) };
+  }
   const res = await db.execute(sql`
-    insert into base.cm__webhook_deliveries (org_id, subscription_id, outbox_id, next_attempt_at, created_at)
-    select candidate.org_id, candidate.subscription_id, candidate.outbox_id, candidate.due_at, clock_timestamp()
+    insert into base.cm__webhook_deliveries (org_id, subscription_id, outbox_id, attempts, next_attempt_at, dead_lettered_at, last_error, created_at)
+    select candidate.org_id, candidate.subscription_id, candidate.outbox_id,
+      case when candidate.disabled_at is not null then ${MAX_ATTEMPTS} else 0 end,
+      candidate.due_at,
+      case when candidate.disabled_at is not null then clock_timestamp() else null end,
+      case when candidate.disabled_at is not null then 'subscription disabled after prolonged failure' else null end,
+      clock_timestamp()
     from (
-      select o.org_id, s.id as subscription_id, o.id as outbox_id,
+      select o.org_id, s.id as subscription_id, o.id as outbox_id, s.disabled_at,
         -- shop/redact is owed 48 hours after the uninstall (shopify.dev, "Privacy law compliance").
         case when o.topic = 'shop/redact' then o.created_at + interval '48 hours' else now() end as due_at
       from base.cm__outbox o join base.cm__webhook_subscriptions s on s.org_id = o.org_id and s.topic = o.topic
@@ -415,7 +500,7 @@ export async function fanOut(db: Db, now = new Date(), orgId?: string, lookbackM
     )
     order by candidate.outbox_id, candidate.subscription_id
     on conflict do nothing`);
-  return res.rowCount ?? 0;
+  return { locked: true, inserted: res.rowCount ?? 0 };
 }
 
 const uuidFrom = (text: string) => { const h = createHash("sha256").update(text).digest("hex"); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`; };
@@ -435,20 +520,41 @@ export function deliveryHeaders(o: { topic: string; body: string; secret: string
 }
 
 /** `deadline` (epoch ms): a claimed delivery not yet sent by then is given back unsent, and no try waits past it. */
-export type DeliverOptions = { now?: Date; limit?: number; fetch?: typeof fetch; deadline?: number };
+export type DeliverOptions = { now?: Date; limit?: number; fetch?: typeof fetch; deadline?: number; lookbackMs?: number; pruneBodies?: boolean; skipFanOut?: boolean };
 export type DrainOptions = DeliverOptions & { maxBatches?: number; reserveRequestWindow?: boolean };
 export type DeliverResult = { fannedOut: number; claimed: number; delivered: number; failed: number; gone: number; removed: number; filtered: number };
 
 type Claimed = {
-  due_at: Date; org_id: string; subscription_id: string; outbox_id: string; attempts: number; topic: string; payload: Record<string, unknown>; created_at: Date; callback_url: string;
+  due_at: Date; org_id: string; subscription_id: string; outbox_id: string; attempts: number; topic: string; payload: Record<string, unknown>; snapshot: Record<string, unknown> | null; created_at: Date; callback_url: string;
   include_fields: string[]; metafield_namespaces: string[]; filter: string | null; name: string | null; body: string | null;
   installation_id: string | null; retire_after_delivery: boolean; app_id: string | null; secret_version: number | null; personal_data: boolean;
+  preserve_on_failure: boolean; disabled_at: Date | null; payload_format: WebhookPayloadFormat;
   /** The platform app the subscribing app installs (GR-19): its one shared secret signs the delivery. */
   platform_app_id: string | null; platform_secret_version: number | null;
 };
 
-/** The body of a delivery: Shopify's resource JSON for the row, cut to `includeFields`; null when the subscription's filter says no. */
+/** The body of a delivery: native immutable `archway_v1` envelope or Shopify's resource JSON cut to `includeFields`; null when the subscription's filter says no. */
 async function bodyFor(db: Db, row: Claimed, shopDomain: string, editorial: EditorialResource | undefined, memo: RenderContext["memo"]): Promise<string | null> {
+  if (row.payload_format === "archway_v1") {
+    if (!isArchwayV1Topic(row.topic) || row.snapshot === null) {
+      throw new Error(`archway_v1 delivery for ${row.topic} requires a commit-time snapshot`);
+    }
+    const envelope = buildArchwayV1Envelope({
+      eventId: row.outbox_id,
+      orgId: row.org_id,
+      topic: row.topic,
+      occurredAt: new Date(row.created_at),
+      snapshot: row.snapshot,
+      personalData: row.personal_data,
+      redact: (value) => redactPersonal(walkWebhook(value)),
+    });
+    if (row.filter) {
+      const parsed = parseFilter(row.filter);
+      if ("problem" in parsed) return null;
+      if (!passes(parsed.filter, envelope)) return null;
+    }
+    return JSON.stringify(row.include_fields.length ? pickFields(envelope, row.include_fields) : envelope);
+  }
   let payload = row.payload;
   let privateEditorial = false;
   if (editorial) {
@@ -478,6 +584,7 @@ async function bodyFor(db: Db, row: Claimed, shopDomain: string, editorial: Edit
 }
 
 async function orderStatusDeliveryBody(db: Db, config: EventsConfig, row: Claimed, body: string): Promise<string> {
+  if (row.payload_format === "archway_v1") return body;
   const signing = config.orderStatusLinks;
   if (!signing || config.onlyOrgId !== row.org_id || !row.personal_data || !isOrderResourceTopic(row.topic)) return body;
   if (row.include_fields.length && !row.include_fields.includes("order_status_url")) return body;
@@ -524,12 +631,24 @@ function transportError(error: unknown): string {
  * commits first and the change then drops it. When the flag or the address differs, the claim is given back, unsent and uncounted, and the next run claims it again with the subscription as it is.
  * `body` is written in the same transaction (a body to store); with none the stored one is about to be sent. False: the caller sends nothing. The lock is held for this read and write only, never across the HTTP call.
  */
-async function claimStillHolds(db: Db, row: Claimed, key: SQL, body?: string): Promise<boolean> {
+async function claimStillHolds(db: Db, row: Claimed, key: SQL, body?: string, now = new Date()): Promise<boolean> {
   return withTx(db, async (tx) => {
-    const [s] = await tx.select({ personalData: webhookSubscriptions.personalData, callbackUrl: webhookSubscriptions.callbackUrl }).from(webhookSubscriptions)
+    const [s] = await tx.select({
+      personalData: webhookSubscriptions.personalData,
+      callbackUrl: webhookSubscriptions.callbackUrl,
+      disabledAt: webhookSubscriptions.disabledAt,
+      payloadFormat: webhookSubscriptions.payloadFormat,
+    }).from(webhookSubscriptions)
       .where(and(eq(webhookSubscriptions.orgId, row.org_id), eq(webhookSubscriptions.id, row.subscription_id))).for("share");
-    if (s && s.personalData === row.personal_data && s.callbackUrl === row.callback_url) {
+    if (s && s.disabledAt === null && s.personalData === row.personal_data && s.callbackUrl === row.callback_url && s.payloadFormat === row.payload_format) {
       return body === undefined || Boolean((await tx.execute(sql`update base.cm__webhook_deliveries set body = ${body} where ${key}`)).rowCount);
+    }
+    if (s && s.disabledAt !== null) {
+      await tx.execute(sql`update base.cm__webhook_deliveries
+        set attempts = ${MAX_ATTEMPTS}, dead_lettered_at = coalesce(dead_lettered_at, ${now}),
+            last_error = coalesce(last_error, 'subscription disabled after prolonged failure')
+        where ${key}`);
+      return false;
     }
     await tx.execute(sql`update base.cm__webhook_deliveries set next_attempt_at = clock_timestamp() where ${key}`);
     return false;
@@ -596,13 +715,44 @@ async function settleAllOrThrow(work: Promise<void>[]) {
   for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
+const lastFullFanOut = new WeakMap<Db, Map<string, number>>();
+const lastInlineFanOut = new WeakMap<Db, Map<string, number>>();
+
+function getOrgTimestamp(store: WeakMap<Db, Map<string, number>>, db: Db, orgId: string | undefined): number {
+  return store.get(db)?.get(orgId ?? "*") ?? 0;
+}
+
+function setOrgTimestamp(store: WeakMap<Db, Map<string, number>>, db: Db, orgId: string | undefined, at: number): void {
+  let byOrg = store.get(db);
+  if (!byOrg) {
+    byOrg = new Map();
+    store.set(db, byOrg);
+  }
+  const key = orgId ?? "*";
+  if (!byOrg.has(key) && byOrg.size >= MAX_TRACKED_ORGS) {
+    const oldest = byOrg.keys().next().value;
+    if (oldest !== undefined) byOrg.delete(oldest);
+  }
+  byOrg.delete(key);
+  byOrg.set(key, at);
+}
+
+function shouldRunFullFanOut(db: Db, orgId: string | undefined, explicitNow: boolean): boolean {
+  if (explicitNow) return true;
+  return Date.now() - getOrgTimestamp(lastFullFanOut, db, orgId) >= FULL_FANOUT_INTERVAL_MS;
+}
+
+function recordFullFanOut(db: Db, orgId: string | undefined): void {
+  setOrgTimestamp(lastFullFanOut, db, orgId, Date.now());
+}
+
 /** One fan-out and one claim. Bound to `config.onlyOrgId` when the deployment serves one shop (org-scope.ts boundTo). */
 export function deliverWebhooks(db: Db, config: EventsConfig, opts: DeliverOptions = {}): Promise<DeliverResult> {
   return boundTo(config.onlyOrgId, async () => {
     if (!config.key && !config.platformKey) return emptyResult();
     const now = opts.now ?? new Date();
-    const fannedOut = await fanOut(db, now, config.onlyOrgId);
-    await pruneBodies(db, now);
+    const fannedOut = opts.skipFanOut ? 0 : await fanOut(db, now, config.onlyOrgId, opts.lookbackMs ?? MAX_AGE_MS);
+    if (opts.pruneBodies !== false) await pruneBodies(db, now);
     const batch = await claimBatch(db, config, opts, now);
     await batch.done;
     return { ...batch.result, fannedOut };
@@ -626,19 +776,23 @@ export function drainWebhooks(db: Db, config: EventsConfig, opts: DrainOptions =
     const limit = opts.limit ?? BATCH;
     const now = () => opts.now ?? new Date();
     if (opts.reserveRequestWindow && Date.now() > latestStart) return total;
-    total.fannedOut = await fanOut(db, now(), config.onlyOrgId);
+    const explicitNow = opts.now !== undefined;
+    const initialFull = shouldRunFullFanOut(db, config.onlyOrgId, explicitNow);
+    const initialScan = await fanOutAttempt(db, now(), config.onlyOrgId, initialFull ? MAX_AGE_MS : PERIODIC_FANOUT_LOOKBACK_MS, !initialFull && !explicitNow);
+    total.fannedOut = initialScan.inserted;
+    if (initialFull && !explicitNow) recordFullFanOut(db, config.onlyOrgId);
     let lastFanOutAt = Date.now();
     // Other drains can share the slot pool without sharing a persistence failure.
     const run = { failed: false };
     const running = () => !run.failed && Date.now() <= latestStart;
     if (opts.reserveRequestWindow && Date.now() > latestStart) return total;
-    await pruneBodies(db, now());
+    if (initialFull || explicitNow) await pruneBodies(db, now());
 
-    async function scan(lookbackMs = MAX_AGE_MS): Promise<number> {
-      const count = await fanOut(db, now(), config.onlyOrgId, lookbackMs);
-      total.fannedOut += count;
+    async function scan(lookbackMs = MAX_AGE_MS, tryLock = false): Promise<number> {
+      const attempt = await fanOutAttempt(db, now(), config.onlyOrgId, lookbackMs, tryLock);
+      total.fannedOut += attempt.inserted;
       lastFanOutAt = Date.now();
-      return count;
+      return attempt.inserted;
     }
 
     async function awaitWithPeriodicFanOut(work: Promise<void>) {
@@ -649,7 +803,7 @@ export function drainWebhooks(db: Db, config: EventsConfig, opts: DrainOptions =
         const tick = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), delay); });
         const elapsed = await Promise.race([work, tick]).finally(() => clearTimeout(timer));
         if (!elapsed || !running()) break;
-        fannedOut += await scan(PERIODIC_FANOUT_LOOKBACK_MS);
+        fannedOut += await scan(PERIODIC_FANOUT_LOOKBACK_MS, !explicitNow);
       }
       await work;
       return fannedOut;
@@ -671,7 +825,7 @@ export function drainWebhooks(db: Db, config: EventsConfig, opts: DrainOptions =
     try {
       for (let batches = 0; batches < maxBatches && running(); batches++) {
         if (Date.now() - lastFanOutAt >= FAN_OUT_INTERVAL_MS) {
-          await scan(PERIODIC_FANOUT_LOOKBACK_MS);
+          await scan(PERIODIC_FANOUT_LOOKBACK_MS, !explicitNow);
           if (!running()) break;
         }
         const batch = await claim();
@@ -696,7 +850,9 @@ export function drainWebhooks(db: Db, config: EventsConfig, opts: DrainOptions =
         if (batch.result.claimed > 0 && !madeProgress(batch.result)) break;
         if (!full) {
           if (Date.now() > latestStart) break;
-          const finalCount = await scan();
+          const finalFull = shouldRunFullFanOut(db, config.onlyOrgId, explicitNow);
+          const finalCount = await scan(finalFull ? MAX_AGE_MS : PERIODIC_FANOUT_LOOKBACK_MS, false);
+          if (finalFull && !explicitNow) recordFullFanOut(db, config.onlyOrgId);
           // An overlapping claim can miss an existing delivery. Fan-out counts inserts only.
           if (!prior && fannedWhileWaiting + finalCount === 0) break;
         }
@@ -711,7 +867,8 @@ export function drainWebhooks(db: Db, config: EventsConfig, opts: DrainOptions =
 /** Claims up to `limit` due deliveries and sends them, DELIVERY_CONCURRENCY at a time. No fan-out: the callers do that. */
 async function claimBatch(db: Db, config: EventsConfig, opts: DeliverOptions, now: Date, minimumMs = 1, excludeSubscription?: Claimed, run = { failed: false }) {
   const { deadline } = opts;
-  const fetcher = opts.fetch ?? config.fetch ?? pinnedFetch({ allowInsecure: config.allowInsecure, resolve: config.resolve });
+  const shadowSinkBase = resolveWebhookShadowSinkBase(config.shadowSinkUrl);
+  const fetcher = opts.fetch ?? config.fetch ?? pinnedFetch({ allowInsecure: config.allowInsecure || Boolean(shadowSinkBase), resolve: config.resolve });
   const result = emptyResult();
   const dueAt = dbNow(opts.now);
   // A claim leases the row until leaseUntil and counts the try only when it is written back: every write below names the lease, so a worker whose
@@ -726,8 +883,8 @@ async function claimBatch(db: Db, config: EventsConfig, opts: DeliverOptions, no
       update base.cm__webhook_deliveries w set next_attempt_at = ${leaseUntil}
       from picked where w.org_id = picked.org_id and w.subscription_id = picked.subscription_id and w.outbox_id = picked.outbox_id
       returning w.org_id, w.subscription_id, w.outbox_id, w.attempts + 1 as attempts, w.body, picked.next_attempt_at as due_at)
-    select d.due_at, d.org_id, d.subscription_id, d.outbox_id, d.attempts, d.body, o.topic, o.payload, o.created_at, s.callback_url, s.include_fields, s.metafield_namespaces, s.filter, s.name,
-      s.installation_id, s.retire_after_delivery, s.personal_data, a.id as app_id, a.secret_version, p.id as platform_app_id, p.secret_version as platform_secret_version
+    select d.due_at, d.org_id, d.subscription_id, d.outbox_id, d.attempts, d.body, o.topic, o.payload, o.snapshot, o.created_at, s.callback_url, s.include_fields, s.metafield_namespaces, s.filter, s.name,
+      s.installation_id, s.retire_after_delivery, s.personal_data, s.preserve_on_failure, s.disabled_at, s.payload_format, a.id as app_id, a.secret_version, p.id as platform_app_id, p.secret_version as platform_secret_version
     from due d join base.cm__outbox o on o.org_id = d.org_id and o.id = d.outbox_id join base.cm__webhook_subscriptions s on s.org_id = d.org_id and s.id = d.subscription_id
     left join base.cm__app_installations i on i.org_id = s.org_id and i.id = s.installation_id
     left join base.cm__apps a on a.org_id = i.org_id and a.id = i.app_id
@@ -754,6 +911,13 @@ async function claimBatch(db: Db, config: EventsConfig, opts: DeliverOptions, no
     };
     // Too little time to start this row: the lease is given back at the row's old due time, untried, so the next run takes it first.
     if (run.failed || (deadline !== undefined && deadline - Date.now() < minimumMs)) return giveBack(row.due_at);
+    if (row.disabled_at !== null) {
+      await db.execute(sql`update base.cm__webhook_deliveries
+        set attempts = ${MAX_ATTEMPTS}, dead_lettered_at = coalesce(dead_lettered_at, ${finishedAt()}),
+            last_error = coalesce(last_error, 'subscription disabled after prolonged failure')
+        where ${key}`);
+      return;
+    }
     const shopDomain = await domainOf(row.org_id);
     // Editorial retries recheck visibility because the item or its parent may have been unpublished since the last attempt.
     const editorial = editorialResource(row.topic);
@@ -767,7 +931,8 @@ async function claimBatch(db: Db, config: EventsConfig, opts: DeliverOptions, no
           logger.info("webhook.delivery", { ...line, outcome: "resource_gone" });
           return;
         }
-        if (!(await db.execute(sql`update base.cm__webhook_deliveries set ${tried}, next_attempt_at = ${new Date(now.getTime() + retryDelayMs(row.attempts))}, last_error = ${`render: ${(e as Error).message}`.slice(0, 500)}, last_attempt_at = ${finishedAt()}, ${firstCategory("render_failed")} where ${key}`)).rowCount) return;
+        const renderDone = finishedAt();
+        if (!(await db.execute(sql`update base.cm__webhook_deliveries set ${tried}, next_attempt_at = ${new Date(now.getTime() + retryDelayMs(row.attempts))}, last_error = ${`render: ${(e as Error).message}`.slice(0, 500)}, last_attempt_at = ${renderDone}, ${firstCategory("render_failed")}${row.attempts >= MAX_ATTEMPTS ? sql`, dead_lettered_at = ${renderDone}` : sql``} where ${key}`)).rowCount) return;
         result.failed++;
         logger.warn("webhook.delivery", { ...line, outcome: "render_failed", error: (e as Error).message });
         return;
@@ -792,7 +957,7 @@ async function claimBatch(db: Db, config: EventsConfig, opts: DeliverOptions, no
     try {
       if (!secret) throw new Error(unsignedReason(row.platform_app_id !== null));
       deliveryBody = await orderStatusDeliveryBody(db, config, row, body);
-      if (!(await claimStillHolds(db, row, key, bodyToStore))) return;
+      if (!(await claimStillHolds(db, row, key, bodyToStore, finishedAt()))) return;
     } catch (e) {
       error = transportError(e);
       prepareFailed = true;
@@ -809,12 +974,16 @@ async function claimBatch(db: Db, config: EventsConfig, opts: DeliverOptions, no
       const leaseRemainingMs = leaseUntil.getTime() - (opts.now?.getTime() ?? Date.now());
       if (leaseRemainingMs < timeoutMs + LEASE_SAFETY_MARGIN_MS) return giveBack(row.due_at);
       try {
-        const res = await fetcher(row.callback_url, {
+        const rawHeaders = row.payload_format === "archway_v1"
+          ? archwayV1Headers({ eventId: row.outbox_id, orgId: row.org_id, topic: row.topic, body: deliveryBody, secret, now: finishedAt() })
+          : deliveryHeaders({
+              topic: row.topic, body: deliveryBody, secret, shopDomain, webhookId: uuidFrom(`${row.subscription_id}:${row.outbox_id}`), eventId: row.outbox_id,
+              triggeredAt: new Date(row.created_at), name: row.name,
+            });
+        const delivery = rewriteForWebhookShadowSink(shadowSinkBase, row.callback_url, row.topic, rawHeaders);
+        const res = await fetcher(delivery.url, {
           method: "POST", redirect: "manual", signal: AbortSignal.timeout(timeoutMs),
-          headers: deliveryHeaders({
-            topic: row.topic, body: deliveryBody, secret, shopDomain, webhookId: uuidFrom(`${row.subscription_id}:${row.outbox_id}`), eventId: row.outbox_id,
-            triggeredAt: new Date(row.created_at), name: row.name,
-          }),
+          headers: delivery.headers,
           body: deliveryBody,
         });
         status = res.status;
@@ -836,25 +1005,40 @@ async function claimBatch(db: Db, config: EventsConfig, opts: DeliverOptions, no
       // An uninstalled app's last subscription (app/uninstalled) ends once the app has been told.
       if (row.retire_after_delivery) await removeSubscription(db, row.org_id, row.subscription_id);
     } else if (status === 410) {
-      // The receiver says the address is gone for good: the subscription ends, as Shopify's does.
-      if (!(await db.execute(sql`update base.cm__webhook_deliveries set ${tried}, last_error = ${error}, ${seen} where ${key}`)).rowCount) return;
-      await removeSubscription(db, row.org_id, row.subscription_id, "the address answered 410 Gone");
-      result.gone++;
-      logger.warn("webhook.delivery", { ...line, outcome: "gone" });
+      // The receiver says the address is gone: disable and preserve DLQ history when preserveOnFailure is enabled, else remove immediately (Shopify-compat).
+      const deliveryUpdate = row.preserve_on_failure
+        ? sql`attempts = ${MAX_ATTEMPTS}, dead_lettered_at = ${completedAt}, last_error = ${error}, ${seen}`
+        : sql`${tried}, last_error = ${error}, ${seen}`;
+      if (!(await db.execute(sql`update base.cm__webhook_deliveries set ${deliveryUpdate} where ${key}`)).rowCount) return;
+      const outcome = await handleSustainedFailure(db, row.org_id, row.subscription_id, "the address answered 410 Gone", completedAt);
+      if (outcome === "removed") {
+        result.gone++;
+        logger.warn("webhook.delivery", { ...line, outcome: "gone" });
+      } else if (outcome === "disabled") {
+        result.failed++;
+        logger.warn("webhook.subscription_disabled", { ...line, reason: "the address answered 410 Gone" });
+      } else {
+        result.failed++;
+      }
     } else {
       const last = row.attempts >= MAX_ATTEMPTS;
       const saved = await db.execute(sql`update base.cm__webhook_deliveries set ${tried}, last_error = ${error}, ${seen},
-        next_attempt_at = ${last ? leaseUntil : new Date(now.getTime() + retryDelayMs(row.attempts))} where ${key}`);
+        next_attempt_at = ${last ? leaseUntil : new Date(now.getTime() + retryDelayMs(row.attempts))}${last ? sql`, dead_lettered_at = ${completedAt}` : sql``} where ${key}`);
       if (!saved.rowCount) return;
       const failingSince = (await db.execute<{ failing_since: Date }>(sql`
         update base.cm__webhook_subscriptions set failing_since = coalesce(failing_since, ${now}) where org_id = ${row.org_id} and id = ${row.subscription_id}
         returning failing_since`)).rows[0]?.failing_since;
       result.failed++;
       logger.warn("webhook.delivery", { ...line, outcome: "failed", error });
-      // The last try failed and nothing has got through since the schedule began: the subscription ends.
+      // The last try failed and nothing has got through since the schedule began: disable when preserved, else end the subscription.
       if (last && failingSince && new Date(failingSince).getTime() <= now.getTime() - RETRY_WINDOW_MS) {
-        if (await removeSubscription(db, row.org_id, row.subscription_id, "its deliveries kept failing for more than four hours")) result.removed++;
-        logger.warn("webhook.subscription_removed", { ...line, reason: "deliveries kept failing", failingSince: new Date(failingSince).toISOString() });
+        const outcome = await handleSustainedFailure(db, row.org_id, row.subscription_id, "its deliveries kept failing for more than four hours", completedAt);
+        if (outcome === "removed") {
+          result.removed++;
+          logger.warn("webhook.subscription_removed", { ...line, reason: "deliveries kept failing", failingSince: new Date(failingSince).toISOString() });
+        } else if (outcome === "disabled") {
+          logger.warn("webhook.subscription_disabled", { ...line, reason: "deliveries kept failing", failingSince: new Date(failingSince).toISOString() });
+        }
       }
     }
   };
@@ -878,6 +1062,17 @@ async function claimBatch(db: Db, config: EventsConfig, opts: DeliverOptions, no
   return { result, progress: progress.promise, done, soleSubscription };
 }
 
+async function notifyStaffWebhookRemoved(tx: Tx, orgId: string, s: Row, reason: string): Promise<void> {
+  const [shop] = await tx.select({ staff: shops.staffNotificationAddresses, contact: shops.contactEmail }).from(shops).where(eq(shops.orgId, orgId));
+  const to = [...new Set([...(shop?.staff ?? []), ...(shop?.contact ? [shop.contact] : [])].map((a) => a.trim().toLowerCase()).filter(Boolean))];
+  for (const recipient of to) {
+    await tx.insert(outbox).values({
+      orgId, id: randomUUIDv7(), topic: "staff_notifications/webhook_removed", emailRecipient: recipient,
+      payload: { id: Number(s.legacyId), admin_graphql_api_id: gid("WebhookSubscription", s.legacyId), topic: shopifyTopicName(s.topic), address: s.callbackUrl, reason },
+    });
+  }
+}
+
 /**
  * Ends a subscription once, however many of its deliveries ask in the same run: the row is locked, and a subscription that is already gone is left alone.
  * With a `reason` (the receiver failed it or said it is gone) the shop's people are told, as Shopify tells an app's developer: one e-mail row per
@@ -888,17 +1083,37 @@ async function removeSubscription(db: Db, orgId: string, id: string, reason?: st
     const [s] = await tx.select().from(webhookSubscriptions).where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.id, id))).for("update");
     if (!s) return false;
     await deleteSubscription(tx, orgId, s.id);
-    if (reason) {
-      const [shop] = await tx.select({ staff: shops.staffNotificationAddresses, contact: shops.contactEmail }).from(shops).where(eq(shops.orgId, orgId));
-      const to = [...new Set([...(shop?.staff ?? []), ...(shop?.contact ? [shop.contact] : [])].map((a) => a.trim().toLowerCase()).filter(Boolean))];
-      for (const recipient of to) {
-        await tx.insert(outbox).values({
-          orgId, id: randomUUIDv7(), topic: "staff_notifications/webhook_removed", emailRecipient: recipient,
-          payload: { id: Number(s.legacyId), admin_graphql_api_id: gid("WebhookSubscription", s.legacyId), topic: shopifyTopicName(s.topic), address: s.callbackUrl, reason },
-        });
-      }
-    }
+    if (reason) await notifyStaffWebhookRemoved(tx, orgId, s, reason);
     return true;
+  }, { orgId });
+}
+
+/**
+ * Handles a subscription whose failure window exceeded RETRY_WINDOW_MS under a row lock.
+ * Subscriptions with `preserveOnFailure` are disabled instead of deleted, preserving their delivery rows in the DLQ for bulk replay.
+ */
+async function handleSustainedFailure(db: Db, orgId: string, id: string, reason: string, now: Date): Promise<"disabled" | "removed" | "noop"> {
+  return withTx(db, async (tx) => {
+    const [s] = await tx.select().from(webhookSubscriptions).where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.id, id))).for("update");
+    if (!s) return "noop";
+    if (s.preserveOnFailure) {
+      if (s.disabledAt !== null) return "noop";
+      await tx.update(webhookSubscriptions).set({ disabledAt: now, updatedAt: now })
+        .where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.id, s.id)));
+      await tx.execute(sql`
+        update base.cm__webhook_deliveries
+        set attempts = ${MAX_ATTEMPTS},
+            dead_lettered_at = coalesce(dead_lettered_at, ${now}),
+            last_error = coalesce(last_error, 'subscription disabled after prolonged failure')
+        where org_id = ${orgId} and subscription_id = ${s.id}
+          and delivered_at is null and suppressed_at is null
+          and (attempts < ${MAX_ATTEMPTS} or dead_lettered_at is null)`);
+      await notifyStaffWebhookRemoved(tx, orgId, s, `${reason}; subscription disabled and deliveries preserved for replay`);
+      return "disabled";
+    }
+    await deleteSubscription(tx, orgId, s.id);
+    await notifyStaffWebhookRemoved(tx, orgId, s, reason);
+    return "removed";
   }, { orgId });
 }
 
@@ -952,18 +1167,34 @@ export type TestNotification = { sent: boolean; status: number | null; error: st
  */
 export async function sendTestNotification(db: Db, config: EventsConfig, orgId: string, sub: Row, opts: { fetch?: typeof fetch; reveal: boolean }): Promise<TestNotification> {
   if (!config.key && !config.platformKey) throw notConfigured();
-  const fetcher = opts.fetch ?? config.fetch ?? pinnedFetch({ allowInsecure: config.allowInsecure, resolve: config.resolve });
+  const shadowSinkBase = resolveWebhookShadowSinkBase(config.shadowSinkUrl);
+  const fetcher = opts.fetch ?? config.fetch ?? pinnedFetch({ allowInsecure: config.allowInsecure || Boolean(shadowSinkBase), resolve: config.resolve });
   // Resolved before the try: a key this server lacks is a 409 for the caller, not a failed send to the receiver.
   const secret = await secretOf(db, config, orgId, sub);
-  const name = shopifyTopicName(sub.topic);
-  const sample = SAMPLES[name] ?? { id: 0, topic: name, note: "Test notification: this topic has no sample payload" };
-  const body = JSON.stringify(pickFields(sample, sub.includeFields));
+  const isArchwayV1 = sub.payloadFormat === "archway_v1";
+  const name = isArchwayV1 ? archwayV1TopicName(sub.topic) : shopifyTopicName(sub.topic);
   const id = randomUUIDv7();
+  const sentAt = new Date();
+  const body = isArchwayV1
+    ? JSON.stringify(buildArchwayV1Envelope({
+        eventId: id,
+        orgId,
+        topic: sub.topic,
+        occurredAt: sentAt,
+        snapshot: archwayV1Sample(sub.topic, sentAt),
+        personalData: sub.personalData,
+        redact: (value) => redactPersonal(walkWebhook(value)),
+      }))
+    : JSON.stringify(pickFields(SAMPLES[shopifyTopicName(sub.topic)] ?? { id: 0, topic: name, note: "Test notification: this topic has no sample payload" }, sub.includeFields));
   const result: TestNotification = { sent: false, status: null, error: null, topic: name, address: sub.callbackUrl };
   try {
-    const res = await fetcher(sub.callbackUrl, {
+    const rawHeaders = isArchwayV1
+      ? archwayV1Headers({ eventId: id, orgId, topic: sub.topic, body, secret, now: sentAt })
+      : deliveryHeaders({ topic: sub.topic, body, secret, shopDomain: await shopDomainOf(db, orgId), webhookId: id, eventId: id, triggeredAt: sentAt, name: sub.name });
+    const delivery = rewriteForWebhookShadowSink(shadowSinkBase, sub.callbackUrl, sub.topic, rawHeaders);
+    const res = await fetcher(delivery.url, {
       method: "POST", redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      headers: deliveryHeaders({ topic: sub.topic, body, secret, shopDomain: await shopDomainOf(db, orgId), webhookId: id, eventId: id, triggeredAt: new Date(), name: sub.name }),
+      headers: delivery.headers,
       body,
     });
     result.status = res.status;
@@ -975,15 +1206,158 @@ export async function sendTestNotification(db: Db, config: EventsConfig, orgId: 
   return opts.reveal ? result : { ...result, address: null, error: result.error === null ? null : "The test did not succeed" };
 }
 
-/** Requeue the delivery. first_response_category preserves its first attempt across manual retries. */
+/** Requeue the delivery. Refuses with 409 while the subscription is disabled; first_response_category preserves its first attempt across manual retries. */
 export async function retryDelivery(tx: Tx, orgId: string, subscriptionId: string, outboxId: string) {
+  const [sub] = await tx.select({ disabledAt: webhookSubscriptions.disabledAt }).from(webhookSubscriptions)
+    .where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.id, subscriptionId)))
+    .for("update");
+  if (!sub) throw new SubscriptionInvalid(404, [userError(["id"], "Webhook subscription does not exist", "NOT_FOUND")]);
+  if (sub.disabledAt !== null) {
+    throw new SubscriptionInvalid(409, [userError(["id"], "Webhook subscription is disabled; re-enable it via replay before retrying deliveries", "DISABLED")]);
+  }
   const res = await tx.execute(sql`
     update base.cm__webhook_deliveries set attempts = 0,
       next_attempt_at = case when attempts = 0 and delivered_at is null and suppressed_at is null then next_attempt_at else clock_timestamp() end,
-      delivered_at = null, acked_at = null, response_code = null, last_error = null, suppressed_at = null
+      delivered_at = null, acked_at = null, response_code = null, last_error = null, suppressed_at = null, dead_lettered_at = null
     where org_id = ${orgId} and subscription_id = ${subscriptionId} and outbox_id = ${outboxId}`);
   if (!res.rowCount) throw new SubscriptionInvalid(404, [userError(["id"], "Delivery does not exist", "NOT_FOUND")]);
   return { retried: true, eventId: outboxId, userErrors: [] };
+}
+
+export const DEFAULT_REPLAY_LIMIT = 100;
+export const MAX_REPLAY_LIMIT = 500;
+export type ReplayDeliveriesInput = { since: Date | null; limit: number; reenable: boolean };
+
+/** Parses and validates the body of POST /webhooks/:webhookId/deliveries/replay. */
+export function replayDeliveriesInput(body: Record<string, unknown>): ReplayDeliveriesInput {
+  const errors: UserErrorEntry[] = [];
+  let since: Date | null = null;
+  if (body.since !== undefined && body.since !== null && body.since !== "") {
+    if (typeof body.since !== "string" || Number.isNaN(Date.parse(body.since))) {
+      errors.push(userError(["since"], "since must be an ISO 8601 date-time string"));
+    } else {
+      since = new Date(body.since);
+    }
+  }
+  let limit = DEFAULT_REPLAY_LIMIT;
+  if (body.limit !== undefined && body.limit !== null) {
+    if (typeof body.limit !== "number" || !Number.isInteger(body.limit) || body.limit < 1 || body.limit > MAX_REPLAY_LIMIT) {
+      errors.push(userError(["limit"], `limit must be a whole number from 1 to ${MAX_REPLAY_LIMIT}`));
+    } else {
+      limit = body.limit;
+    }
+  }
+  let reenable = false;
+  if (body.reenable !== undefined && body.reenable !== null) {
+    if (typeof body.reenable !== "boolean") errors.push(userError(["reenable"], "reenable must be true or false"));
+    else reenable = body.reenable;
+  }
+  if (errors.length) throw new SubscriptionInvalid(400, errors);
+  return { since, limit, reenable };
+}
+
+/**
+ * Requeues dead-lettered/exhausted deliveries for a subscription in chronological order, and optionally re-enables a disabled
+ * subscription. Refuses with 409 if the subscription is still disabled and `reenable` is not true.
+ */
+export async function replayDeliveries(tx: Tx, orgId: string, subscriptionId: string, input: ReplayDeliveriesInput) {
+  const [sub] = await tx.select().from(webhookSubscriptions)
+    .where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.id, subscriptionId)))
+    .for("update");
+  if (!sub) throw new SubscriptionInvalid(404, [userError(["id"], "Webhook subscription does not exist", "NOT_FOUND")]);
+  if (sub.disabledAt !== null && !input.reenable) {
+    throw new SubscriptionInvalid(409, [userError(["reenable"], "Webhook subscription is disabled; pass reenable: true to re-enable and replay its deliveries", "DISABLED")]);
+  }
+  let reenabled = false;
+  if (sub.disabledAt !== null && input.reenable) {
+    // Backfill any not-yet-fanned-out outbox rows for this subscription (no 7-day cutoff) directly into dead-lettered state
+    // before clearing disabled_at and selecting the bounded replay batch, preventing silent >7d loss and thundering-herd fan-out.
+    await tx.execute(sql`
+      insert into base.cm__webhook_deliveries (org_id, subscription_id, outbox_id, attempts, next_attempt_at, dead_lettered_at, last_error, created_at)
+      select o.org_id, ${subscriptionId}, o.id, ${MAX_ATTEMPTS},
+        case when o.topic = 'shop/redact' then o.created_at + interval '48 hours' else clock_timestamp() end,
+        greatest(o.created_at, ${sub.disabledAt}),
+        'subscription disabled after prolonged failure',
+        o.created_at
+      from base.cm__outbox o
+      where o.org_id = ${orgId}
+        and o.topic = ${sub.topic}
+        and o.created_at >= ${sub.createdAt}
+        and (${sub.installationId ? sql`o.audience_installation_id is null or o.audience_installation_id = ${sub.installationId}` : sql`o.audience_installation_id is null`})
+        and not exists (
+          select 1 from base.cm__webhook_deliveries d
+          where d.org_id = o.org_id and d.subscription_id = ${subscriptionId} and d.outbox_id = o.id
+        )
+      order by o.created_at asc, o.id asc
+      on conflict do nothing`);
+    await tx.update(webhookSubscriptions).set({ disabledAt: null, failingSince: null, updatedAt: new Date() })
+      .where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.id, subscriptionId)));
+    reenabled = true;
+  }
+  const { rows } = await tx.execute<{ outbox_id: string }>(sql`
+    with target as (
+      select org_id, subscription_id, outbox_id
+      from base.cm__webhook_deliveries
+      where org_id = ${orgId}
+        and subscription_id = ${subscriptionId}
+        and delivered_at is null
+        and suppressed_at is null
+        and (dead_lettered_at is not null or attempts >= ${MAX_ATTEMPTS})
+        ${input.since ? sql`and coalesce(dead_lettered_at, last_attempt_at, created_at) >= ${input.since}` : sql``}
+      order by created_at asc, outbox_id asc
+      limit ${input.limit}
+      for update
+    )
+    update base.cm__webhook_deliveries d
+    set attempts = 0,
+        next_attempt_at = clock_timestamp(),
+        delivered_at = null,
+        acked_at = null,
+        response_code = null,
+        last_error = null,
+        suppressed_at = null,
+        dead_lettered_at = null
+    from target
+    where d.org_id = target.org_id and d.subscription_id = target.subscription_id and d.outbox_id = target.outbox_id
+    returning d.outbox_id`);
+  if (!reenabled && rows.length > 0 && sub.failingSince !== null) {
+    await tx.update(webhookSubscriptions).set({ failingSince: null, updatedAt: new Date() })
+      .where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.id, subscriptionId)));
+  }
+  return { replayed: rows.length, eventIds: rows.map((r) => r.outbox_id), reenabled, userErrors: [] };
+}
+
+/** Lists dead-lettered or exhausted deliveries for a subscription, matching replayDeliveries' eligibility predicate and PII visibility on `lastError`. */
+export async function listDeadLetters(db: Db, orgId: string, sub: Row, opts: { since?: Date | null; limit?: number; reveal: boolean }) {
+  const limit = opts.limit ?? DEFAULT_REPLAY_LIMIT;
+  const { rows } = await db.execute<{
+    outbox_id: string; topic: string; attempts: number; response_code: number | null;
+    last_error: string | null; last_attempt_at: Date | null; dead_lettered_at: Date | null; created_at: Date;
+  }>(sql`
+    select d.outbox_id, o.topic, d.attempts, d.response_code, d.last_error, d.last_attempt_at, d.dead_lettered_at, d.created_at
+    from base.cm__webhook_deliveries d join base.cm__outbox o on o.org_id = d.org_id and o.id = d.outbox_id
+    where d.org_id = ${orgId}
+      and d.subscription_id = ${sub.id}
+      and d.delivered_at is null
+      and d.suppressed_at is null
+      and (d.dead_lettered_at is not null or d.attempts >= ${MAX_ATTEMPTS})
+      ${opts.since ? sql`and coalesce(d.dead_lettered_at, d.last_attempt_at, d.created_at) >= ${opts.since}` : sql``}
+    order by coalesce(d.dead_lettered_at, d.last_attempt_at, d.created_at) desc, d.outbox_id desc
+    limit ${limit}`);
+  const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null);
+  return {
+    subscription: { uuid: sub.id, preserveOnFailure: sub.preserveOnFailure, disabledAt: iso(sub.disabledAt) },
+    deadLetters: rows.map((r) => ({
+      eventId: r.outbox_id,
+      topic: r.topic,
+      attempts: r.attempts,
+      responseCode: r.response_code,
+      lastAttemptAt: iso(r.last_attempt_at),
+      deadLetteredAt: iso(r.dead_lettered_at),
+      createdAt: iso(r.created_at),
+      lastError: opts.reveal ? r.last_error : null,
+    })),
+  };
 }
 
 const pending = new Set<Promise<unknown>>();
@@ -993,9 +1367,36 @@ const pending = new Set<Promise<unknown>>();
  */
 export function deliverWebhooksInBackground(db: Db, config: EventsConfig | undefined, onlyOrgId = config?.onlyOrgId): void {
   if (!(config?.key || config?.platformKey) || config.inline === false) return;
+  let lastBatchFanOutAt = 0;
+  let prevFull = false;
   const job = drainCoalesced(db, config, onlyOrgId, async () => {
     const scoped = config.onlyOrgId === onlyOrgId ? config : { ...config, onlyOrgId };
-    return (await deliverWebhooks(db, scoped, { limit: INLINE_BATCH })).claimed >= INLINE_BATCH;
+    const nowMs = Date.now();
+    // Always fan out on a fresh wake-up or after a non-full batch so newly committed writes deliver immediately;
+    // only throttle fanOut while draining consecutive full backlog batches.
+    const skipFanOut = prevFull && lastBatchFanOutAt > 0 && nowMs - lastBatchFanOutAt < FAN_OUT_INTERVAL_MS;
+    // Cold process/org runs a full MAX_AGE_MS scan once; warm calls scan only since the last inline fan-out + 60s MVCC overlap,
+    // gated by a non-blocking per-org advisory lock so multi-worker bursts don't collide on identical ON CONFLICT inserts.
+    const prevOrgAt = getOrgTimestamp(lastInlineFanOut, db, scoped.onlyOrgId);
+    const lookbackMs = prevOrgAt === 0
+      ? MAX_AGE_MS
+      : Math.min(MAX_AGE_MS, Math.max(INLINE_FANOUT_LOOKBACK_MS, nowMs - prevOrgAt + INLINE_FANOUT_LOOKBACK_MS));
+    let fanOutLocked = false;
+    if (!skipFanOut) {
+      const attempt = await boundTo(scoped.onlyOrgId, () => fanOutAttempt(db, new Date(nowMs), scoped.onlyOrgId, lookbackMs, true));
+      fanOutLocked = attempt.locked;
+    }
+    const { claimed } = await deliverWebhooks(db, scoped, {
+      limit: INLINE_BATCH,
+      pruneBodies: false,
+      skipFanOut: true,
+    });
+    if (!skipFanOut && fanOutLocked) {
+      lastBatchFanOutAt = nowMs;
+      setOrgTimestamp(lastInlineFanOut, db, scoped.onlyOrgId, nowMs);
+    }
+    prevFull = claimed >= INLINE_BATCH;
+    return prevFull;
   },
     (error) => logger.error("webhook.inline_delivery_failed", error));
   if (pending.has(job)) return;

@@ -10,13 +10,22 @@ Admin accepts standalone staff keys by default. Browser sign-in needs both Admin
 | `CONSOLE_OIDC_JWKS_URL` | Optional key set URL on the issuer origin. Defaults to `/.well-known/jwks.json`. |
 | `CONSOLE_OIDC_STORE_BINDINGS_JSON` | Optional for browser sign-in, required for direct bearer routes. A static allowlist of Console pairs, for example `[{"orgId":"org_1","storeId":"store_1"}]`. See [Store bindings](#store-bindings) for its three states. |
 | `CONSOLE_OIDC_CLIENT_ID` | Registered OAuth client ID. |
-| `CONSOLE_OIDC_CLIENT_SECRET` | OAuth client secret for server-side authentication. |
+| `CONSOLE_OIDC_CLIENT_SECRET` | Optional. Only for a client that Console gave a secret; leave it out for a public PKCE client. |
 | `CONSOLE_OIDC_REDIRECT_URI` | Register the exact public Admin URL ending in `/api/auth/console/callback`. |
 | `CONSOLE_SWITCHER_URL` | Optional canonical URL to the store picker, without a query or fragment. Only Console sessions see this link. |
 | `COMMERCE_ENGINE_URL` | The trusted Commerce engine origin. |
 | `ADMIN_SESSION_SECRET` | A private random session secret shared by all Admin instances. |
 
 Use HTTPS. The issuer, callback and switcher allow HTTP only on loopback outside production. An existing bearer-only installation can omit all three OAuth client settings, including the redirect URI.
+
+## The shared menu
+
+A person who signs in through Console sees their current organization, their other apps, and links back to Console in the menu. The browser asks Admin's own `/api/console/frame`, and Admin asks Console with the access token of that sign-in.
+
+- The token is kept in a sealed, HttpOnly cookie that only `/api/console` receives. It names its Admin session, and it ends with that session, at sign-out, and after an hour at most.
+- Admin asks for the scope `profile`. Console does not answer a token that was asked for with `openid`.
+- When Console is slow or down, every page works and the menu says that the organization is unavailable. A person with a staff key sees no Console menu.
+- Nothing in Console's answer decides what a person may do in Commerce.
 
 On the engine, enable `ARCHWAY_CONSOLE_OIDC_ENABLED` and configure the same issuer and audience.
 
@@ -43,4 +52,4 @@ So once a shop has any database binding, the static list no longer signs in to i
 
 A new database binding works at once, with no restart of Admin or the engine, only when Admin omits its static allowlist. When the allowlist is set, each new store must also be added to it and Admin restarted.
 
-Choose **Sign in with Console** on the sign-in page or open `/api/auth/console/start`. A link can include a URL-encoded relative Admin path in `returnTo`. Start a new sign-in if the ten-minute transaction expires.
+Choose **Sign in with Console** on the sign-in page or open `/api/auth/console/start`. A link can include a URL-encoded relative Admin path in `returnTo`. An Admin page opened with `store_id=<uuid>`, as Console's links do, starts this sign-in by itself unless the session is already for that store. Either way the store then leaves the address, so a reload or the Back button does not sign in again. The sign-in names the store to Console and refuses a token for any other; a refusal clears the earlier Admin browser session so navigation cannot reopen the previous store, while transient errors (`expired`, `unavailable`, `rate_limited`) keep it. Failed browser callbacks clear the sign-in transaction and redirect to `/sign-in` with a recovery action (including a direct link to Console's store picker when the organization has no single active store). Start a new sign-in if the ten-minute transaction expires.

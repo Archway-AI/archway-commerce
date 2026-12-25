@@ -1,11 +1,12 @@
 import type { Metadata } from "next";
-import { Landmark } from "lucide-react";
 import { Page } from "../../../../components/page.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type {
   TaxModeResponse,
   TaxOriginResponse,
+  TaxOverridesResponse,
   TaxRegistrationsListResponse,
+  UsNexusResponse,
 } from "../../../../lib/engine-types.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { TaxesAndDutiesClient, TaxProviderBanner } from "./taxes-client.tsx";
@@ -18,7 +19,7 @@ export default async function TaxesAndDutiesPage() {
 
   if (session.principal.role === "agent") {
     return (
-      <Page title="Taxes and duties" icon={Landmark} breadcrumb={[{ label: "Settings", href: "/settings" }]}>
+      <Page title="Taxes and duties">
         <div role="alert" className="banner banner-warn">
           Agent credentials cannot access tax settings. Sign in with an owner or staff key.
         </div>
@@ -30,15 +31,18 @@ export default async function TaxesAndDutiesPage() {
   const active = taxRes.ok ? taxRes.data.activeTaxProvider : null;
   if (active === "avalara" || active === "anrok") {
     return (
-      <Page title="Taxes and duties" icon={Landmark} breadcrumb={[{ label: "Settings", href: "/settings" }]}>
+      <Page title="Taxes and duties">
         <TaxProviderBanner provider={active} />
       </Page>
     );
   }
 
-  const [regsRes, originRes] = await Promise.all([
+  const [regsRes, originRes, nexusRes, overridesRes, collectionsRes] = await Promise.all([
     engineOrgFetch<TaxRegistrationsListResponse>(session, "/tax/registrations?status=all"),
     engineOrgFetch<TaxOriginResponse>(session, "/tax/origin"),
+    engineOrgFetch<UsNexusResponse>(session, "/tax/nexus"),
+    engineOrgFetch<TaxOverridesResponse>(session, "/tax/overrides"),
+    engineOrgFetch<{ collections: { id: string; title: string }[] }>(session, "/collections?first=100"),
   ]);
 
   const taxMode = taxRes.ok ? taxRes.data.taxMode : "none";
@@ -48,6 +52,10 @@ export default async function TaxesAndDutiesPage() {
   const registrations = regsRes.ok ? regsRes.data.registrations : [];
   const origin = originRes.ok && originRes.data.configured ? originRes.data.origin : null;
   const originStatus = originRes.ok && originRes.data.configured ? originRes.data.status : null;
+  const originMissingFields = originRes.ok && originRes.data.configured ? originRes.data.missingFields : [];
+  const nexus = nexusRes.ok ? nexusRes.data : null;
+  const overrides = overridesRes.ok ? overridesRes.data.overrides : [];
+  const collections = collectionsRes.ok ? collectionsRes.data.collections : [];
 
   const loadError =
     !taxRes.ok || !regsRes.ok || !originRes.ok
@@ -61,6 +69,10 @@ export default async function TaxesAndDutiesPage() {
       initialRegistrations={registrations}
       initialOrigin={origin}
       initialOriginStatus={originStatus}
+      initialOriginMissingFields={originMissingFields}
+      initialNexus={nexus}
+      initialOverrides={overrides}
+      collections={collections}
       loadError={loadError}
     />
   );

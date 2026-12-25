@@ -331,7 +331,7 @@ describe("subscription contracts an app owns (db/0807)", () => {
       await assert.rejects(updateGroup(tx, w.shop.orgId, groupA, a.version, { name: "Mine now" }, { app: appB.id, owner: false }), { status: 403, message: "The app does not own this selling plan group" });
       await assert.rejects(deleteGroup(tx, w.shop.orgId, groupA, a.version, appB.id), { status: 403, message: "The app does not own this selling plan group" });
       await assert.rejects(updateGroup(tx, w.shop.orgId, groupA, a.version, { appId: null }, { app: appA.id, owner: false }), { status: 403, message: "An app can only assign a selling plan group to itself" });
-      const input = { name: "B's own", options: [], plans: [{ name: "Weekly", description: undefined, options: [], position: 0, trialDays: 0, billing: { interval: "WEEK" as const, intervalCount: 1 }, adjustment: { type: "none" as const, value: 0 } }] };
+      const input = { name: "B's own", options: [], plans: [{ name: "Weekly", description: undefined, options: [], position: 0, trialDays: 0, billing: { interval: "WEEK" as const, intervalCount: 1 }, terms: null, adjustment: { type: "none" as const, value: 0 } }] };
       await assert.rejects(createGroup(tx, w.shop.orgId, { ...input, appId: appA.id }, { app: appB.id, owner: false }), { status: 403, message: "An app can only assign a selling plan group to itself" });
       assert.equal((await createGroup(tx, w.shop.orgId, input, { app: appB.id, owner: false })).appId, appB.id);
       throw new Error("rollback");

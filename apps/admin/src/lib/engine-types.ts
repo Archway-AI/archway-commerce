@@ -49,6 +49,8 @@ export type OrderPeriodSummaryResponse = {
   ordersCount: number;
   itemsOrdered: number;
   fulfilledCount: number;
+  /** Absent on older engine builds that predate openUnfulfilledCount. */
+  openUnfulfilledCount?: number;
   returnsCount: number;
   daily: { day: string; orders: number; items: number; fulfilled: number }[];
 };
@@ -62,6 +64,12 @@ export type MailingAddress = {
 };
 
 export type CaptureMethod = "automatic" | "manual" | "manual_on_fulfill";
+
+/** One shipment's shipping charge (a split-shipping order has one per shipment). */
+export type OrderShippingLine = {
+  id: string; groupKey: string; title: string; rateId: string | null; kind: string; priceMinor: string; taxMinor: string; currency: string;
+  locationId: string | null; profileId: string | null;
+};
 
 export type OrderDetailResponse = {
   order: OrderSummary & {
@@ -79,8 +87,10 @@ export type OrderDetailResponse = {
     note: string | null;
     attributes: { key: string; value: string }[];
     currentTotalMinor?: string;
+    currentShippingMinor?: string;
     /** The order's tax now: as charged plus what each edit did to it. Absent on an older engine. */
     currentTaxMinor?: string;
+    storeCreditMinor?: string;
     amountOwedMinor?: string;
     /** What an edit that lowered the total left for the shop to refund (src/orders/edit-balance.ts). */
     amountRefundableByEditMinor?: string;
@@ -110,6 +120,8 @@ export type OrderDetailResponse = {
     addedByReturn?: string | null;
     attributes: { key: string; value: string }[];
   }[];
+  /** Absent on an engine from before split shipping: read it as none. */
+  shippingLines?: OrderShippingLine[];
   discounts: {
     id: string;
     code: string | null;
@@ -119,6 +131,7 @@ export type OrderDetailResponse = {
   }[];
   paymentTransactions: {
     id: string;
+    provider?: string;
     kind: string;
     status: string;
     amountMinor: string;
@@ -158,6 +171,32 @@ export type OrderDetailResponse = {
   } | null;
   returns?: ReturnView[];
   timeline?: { at: string; kind: string; title: string; detail: string }[];
+};
+
+/** One instalment still to take on an order placed with a deposit (GET /orders/:idOrNumber/payment-schedules). */
+export type PaymentScheduleView = {
+  id: string;
+  paymentTermsType: string;
+  amountMinor: string;
+  currency: string;
+  dueAt: string | null;
+  status: "pending" | "overdue" | "paid" | "cancelled";
+  attemptCount: number;
+  /** Why the last attempt failed, as the provider said it. */
+  lastError: string | null;
+  paymentUrl: string | null;
+  paidAt: string | null;
+  createdAt: string;
+};
+
+export type PaymentSchedulesResponse = { currency: string; remainingBalanceMinor: string; schedules: PaymentScheduleView[] };
+
+/** POST /orders/:idOrNumber/collect-balance. `requires_action` means the customer has to finish the payment at `paymentUrl`. */
+export type CollectBalanceResponse = {
+  outcome: "paid" | "processing" | "requires_action" | "declined";
+  schedule: PaymentScheduleView;
+  order: { id: string; number: number; financialStatus: string };
+  paymentUrl: string | null;
 };
 
 export type ApprovalItem = {
@@ -274,6 +313,46 @@ export type SubscriptionContractView = {
   pausedAt: string | null;
 };
 
+/** Every plan carries these, whatever its category. */
+type SellingPlanBase = {
+  id: string;
+  legacyId?: number;
+  gid?: string;
+  name: string;
+  description: string | null;
+  options: string[];
+  position?: number;
+  adjustment: { type: string; value: number };
+  trialDays?: number;
+  version: number;
+};
+
+/** A deposit at checkout, then the rest of the price on a date or a number of days after it. Percentages are basis points (10000 is the whole price). */
+export type DeferredBilling = {
+  checkoutCharge: { type: "PERCENTAGE" | "PRICE"; value: number };
+  remainingBalanceChargeTrigger: "NO_REMAINING_BALANCE" | "EXACT_TIME" | "TIME_AFTER_CHECKOUT";
+  remainingBalanceChargeExactTime: string | null;
+  remainingBalanceChargeAfterDays: number | null;
+};
+
+export type DeferredDelivery = { fulfillmentTrigger: "ASAP" | "EXACT_TIME" | "UNKNOWN"; fulfillmentExactTime: string | null };
+
+/** A pre-order or try-before-you-buy plan: no interval, a checkout charge and the two triggers instead. */
+export type DeferredPlanView = SellingPlanBase & {
+  category: "PRE_ORDER" | "TRY_BEFORE_YOU_BUY";
+  billing: DeferredBilling;
+  delivery: DeferredDelivery;
+};
+
+/** A plan that bills on an interval. `category` is absent on an older engine, which only had these. */
+export type SubscriptionPlanView = SellingPlanBase & {
+  category?: "SUBSCRIPTION";
+  billing: { interval: string; intervalCount: number };
+  delivery: { interval: string; intervalCount: number };
+};
+
+export type SellingPlanView = SubscriptionPlanView | DeferredPlanView;
+
 export type SellingPlanGroupView = {
   id: string;
   legacyId?: number;
@@ -284,16 +363,7 @@ export type SellingPlanGroupView = {
   options: string[];
   productIds?: string[];
   variantIds?: string[];
-  plans: {
-    id: string;
-    name: string;
-    description: string | null;
-    options: string[];
-    billing: { interval: string; intervalCount: number };
-    delivery: { interval: string; intervalCount: number };
-    adjustment: { type: string; value: number };
-    version: number;
-  }[];
+  plans: SellingPlanView[];
 };
 
 export type MetricValue = {
@@ -388,6 +458,43 @@ export type TaxOriginResponse =
       provider: string | null;
       livemode: boolean;
     };
+
+export type UsNexusStateView = {
+  stateCode: string;
+  stateName: string;
+  salesMinor: string;
+  orderCount: number;
+  salesThresholdMinor: number | null;
+  orderThreshold: number | null;
+  pctOfThreshold: number;
+  status: "exceeded" | "approaching" | "below" | "no_sales_tax";
+  noSalesTax: boolean;
+};
+
+export type UsNexusResponse = {
+  windowDays: number;
+  summary: { exceeded: number; approaching: number; activeSalesStates: number; monitored: number };
+  states: UsNexusStateView[];
+};
+
+export type TaxOverrideRecord = {
+  id: string;
+  kind: "collection" | "shipping";
+  countryCode: string;
+  regionCode: string | null;
+  collectionId: string | null;
+  collectionTitle: string | null;
+  rateBp: number;
+  label: string;
+  active: boolean;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type TaxOverridesResponse = {
+  overrides: TaxOverrideRecord[];
+};
 
 export type TaxStripeStatusResponse =
   | { configured: false }
@@ -555,9 +662,14 @@ export type ProductSummary = {
   id: string;
   title: string;
   handle: string;
-  status: "active" | "draft" | "archived" | string;
+  status: "active" | "draft" | "archived" | "unlisted" | string;
   vendor?: string | null;
   productType?: string | null;
+  categoryId?: string | null;
+  categoryName?: string | null;
+  categoryFullName?: string | null;
+  seoTitle?: string | null;
+  seoDescription?: string | null;
   tags?: string[];
   imageUrl?: string | null;
   /** GET /products lists each product with its variants (price in minor units, as text). */
@@ -631,6 +743,7 @@ export type GiftCardSummary = {
   expiresOn?: string | null;
   customerEmail?: string | null;
   createdAt?: string;
+  version?: number;
 };
 export type GiftCardListResponse = { giftCards: GiftCardSummary[]; pageInfo: PageInfo };
 
@@ -704,6 +817,7 @@ export type VariantDetail = {
   inventoryLevels?: VariantLocationLevel[];
   barcode?: string | null;
   inventoryTracked?: boolean;
+  requiresShipping?: boolean;
   location?: string | null;
   /** Shopify's ProductVariantInventoryPolicy, lower-case: `continue` sells when out of stock. */
   inventoryPolicy?: "deny" | "continue";
@@ -775,6 +889,7 @@ export type DraftOrderRow = {
   tax?: { status: "none" | "manual" | "exempt" | "calculated" | "pending"; pendingReason?: "no_address" | "calculation_unavailable" };
   shippingTitle?: string | null;
   shippingAddress?: Record<string, unknown> | null;
+  tags?: string[];
   orderId: string | null;
   created: string;
   version: number;
@@ -813,6 +928,7 @@ export type OrderEditView = {
   note: string | null;
   created: string;
   priceDifferenceMinor: string;
+  shippingDifferenceMinor?: string;
   balanceMinor: string | null;
   notifyCustomer: boolean;
   paymentUrl: string | null;
@@ -820,6 +936,15 @@ export type OrderEditView = {
   paidAt: string | null;
   paidBy: string | null;
   changes: { op: string; title: string; fromQuantity: number; toQuantity: number }[];
+  shippingChanges?: { op: string; shippingLineId: string; title: string; fromPriceMinor: string | null; toPriceMinor: string | null }[];
+};
+
+export type CalculatedShippingLine = {
+  id: string;
+  title: string;
+  priceMinor: string;
+  originalPriceMinor: string | null;
+  stagedStatus: "existing" | "added" | "updated" | "removed";
 };
 
 /** The calculated order of an edit in progress: staged lines and the totals the pricing engine worked out. Money is minor units as strings. */
@@ -844,10 +969,13 @@ export type CalculatedOrder = {
     totalMinor: string;
     discount: { id: string; description: string; kind: "percent" | "fixed"; percentValue?: number; amountMinor?: string } | null;
   }[];
+  shippingLines?: CalculatedShippingLine[];
   totals: {
     subtotalMinor: string;
     discountMinor: string;
     shippingMinor: string;
+    previousShippingMinor?: string;
+    shippingDifferenceMinor?: string;
     taxMinor: string;
     totalMinor: string;
     previousTotalMinor: string;
@@ -1448,6 +1576,24 @@ export type AppInstallationView = {
   tokens: AppTokenView[];
 };
 
+export type AppSourceView = {
+  kind: "github" | "url";
+  spec: string | null;
+  repo: string | null;
+  ref: string | null;
+  pinnedSha: string | null;
+  manifestSha256: string | null;
+  version: string | null;
+  syncedAt: string | null;
+};
+
+export type AppOwnedResourcesView = {
+  functions: number;
+  pixels: number;
+  checkoutBlocks: number;
+  metafieldDefinitions: number;
+};
+
 export type AppView = {
   id: string;
   appId: string;
@@ -1457,12 +1603,87 @@ export type AppView = {
   clientId: string;
   appUrl: string | null;
   developerName: string | null;
+  source?: AppSourceView | null;
+  ownedResources?: AppOwnedResourcesView;
   redirectUrls: string[];
   requestedScopes: string[];
   version: number;
   createdAt: string;
   updatedAt: string;
   installation: AppInstallationView | null;
+};
+
+export type AppUpgradeDiffView = {
+  fromVersion: string;
+  toVersion: string;
+  fromSha: string | null;
+  toSha: string | null;
+  requiresReconsent: boolean;
+  addedScopes: string[];
+  removedScopes: string[];
+  addedOutboundHosts: string[];
+  addedWebhooks: string[];
+  addedOrChangedWasm: string[];
+  addedOrChangedPixels: string[];
+  addedCheckoutBlocks: string[];
+  addedMetafields: string[];
+  addedHosts: string[];
+};
+
+export type AppSourceInspectResponse = {
+  source: {
+    kind: "github" | "url";
+    spec: string;
+    repo: string | null;
+    ref: string | null;
+  };
+  pinnedSha: string | null;
+  manifestSha256: string;
+  manifest: {
+    schema: string;
+    slug: string;
+    name: string;
+    version: string;
+    description: string;
+    developer: { name: string; url?: string };
+    homepage?: string;
+    console?: { group: string; storeScope: string; studioUrl: string; allowedRoles: string[] };
+    extends: {
+      commerce?: {
+        required: boolean;
+        oauth?: { appUrl: string; redirectUrls: string[]; scopes: string[] };
+        webhooks?: { topic: string; path: string }[];
+        functions?: { handle: string; title: string; target: string; sha256: string }[];
+        checkoutBlocks?: string[];
+        pixels?: { handle: string; title: string; source: string; sha256: string }[];
+        metafields?: { ownerType: string; key: string; type: string; name: string }[];
+      };
+      [host: string]: unknown;
+    };
+  };
+  warnings: string[];
+  plan: {
+    installable: boolean;
+    slug: string;
+    version: string;
+    pinnedSha: string | null;
+    piiAccess: boolean;
+    outboundHosts: string[];
+    resources: string[];
+    skippedHosts: string[];
+    blockers: string[];
+  };
+  existingApp: AppView | null;
+  upgradeDiff: AppUpgradeDiffView | null;
+  diffHash: string | null;
+  artifactSummary: {
+    functions: number;
+    checkoutBlocks: number;
+    pixels: number;
+    metafields: number;
+    webhooks: number;
+    scopes: number;
+  };
 };
 
 export type AppsListResponse = { apps: AppView[] };
@@ -1528,6 +1749,11 @@ export type AbandonedCheckoutSummary = {
   hasStripeSession: boolean;
   recoveredOrder: AbandonedCheckoutOrderRef | null;
   recoveredVia: AbandonedCheckoutRecoveredVia | null;
+  archived?: boolean;
+  archivedAt?: string | null;
+  blocked?: boolean;
+  blockedReason?: string | null;
+  staffNote?: string | null;
 };
 
 export type AbandonedCheckoutLineView = {
@@ -1558,7 +1784,7 @@ export type AbandonedCheckoutDetail = AbandonedCheckoutSummary & {
 
 export type AbandonedCheckoutListResponse = {
   abandonedCheckouts: AbandonedCheckoutSummary[];
-  counts: { all: number; notRecovered: number; recovered: number };
+  counts: { all: number; notRecovered: number; recovered: number; blocked?: number; archived?: number };
   pageInfo: { hasNextPage: boolean; nextCursor: string | null };
 };
 
@@ -1580,4 +1806,154 @@ export type StripeConnectSummary = {
   banner: string | null;
   disconnected: boolean;
   domains: { host: string; applePay: string; googlePay: string }[];
+};
+
+export type FunnelStageKey = "sessions" | "added_to_cart" | "reached_checkout" | "completed_orders";
+
+export type ConversionFunnelReportResponse = {
+  report: "conversion_funnel";
+  from: string | null;
+  to: string | null;
+  interval: string;
+  timezone: string;
+  stages: {
+    stage: FunnelStageKey;
+    label: string;
+    count: number;
+    rate_from_previous_bps: number | null;
+    drop_off_bps: number | null;
+    rate_from_sessions_bps: number | null;
+  }[];
+  rows: {
+    date: string;
+    sessions: number;
+    added_to_cart: number;
+    reached_checkout: number;
+    completed_orders: number;
+    add_to_cart_bps: number | null;
+    cart_to_checkout_bps: number | null;
+    checkout_to_purchase_bps: number | null;
+    conversion_bps: number | null;
+  }[];
+  totals: {
+    sessions: number;
+    added_to_cart: number;
+    reached_checkout: number;
+    completed_orders: number;
+    add_to_cart_bps: number | null;
+    cart_to_checkout_bps: number | null;
+    checkout_to_purchase_bps: number | null;
+    conversion_bps: number | null;
+  };
+};
+
+export type ProfitByProductReportResponse = {
+  report: "profit_by_product";
+  money: "minor_units";
+  currency: string | null;
+  from: string | null;
+  to: string | null;
+  rows: {
+    product_id: string | null;
+    product_title: string;
+    units_sold: number;
+    net_sales: number;
+    units_costed: number;
+    units_uncosted: number;
+    cost_recorded: boolean;
+    cost_minor: number | null;
+    cogs: number | null;
+    gross_profit: number | null;
+    gross_margin_bps: number | null;
+  }[];
+  totals: {
+    units_sold: number;
+    net_sales: number;
+    costed_net_sales: number;
+    uncosted_net_sales: number;
+    uncosted_products: number;
+    cogs: number;
+    gross_profit: number;
+    gross_margin_bps: number | null;
+  };
+  reconciliation: { net_sales: number; sales_report_net_sales: number; reconciles: boolean };
+};
+
+export type InventorySellThroughReportResponse = {
+  report: "inventory_sell_through";
+  from: string;
+  to: string;
+  days: number;
+  timezone: string;
+  rows: {
+    variant_id: string;
+    product_title: string;
+    variant_title: string;
+    sku: string | null;
+    starting_inventory: number;
+    units_sold: number;
+    ending_inventory: number;
+    on_hand: number;
+    sell_through_bps: number | null;
+    avg_daily_units: number;
+    days_of_inventory_remaining: number | null;
+  }[];
+  totals: {
+    starting_inventory: number;
+    units_sold: number;
+    ending_inventory: number;
+    on_hand: number;
+    sell_through_bps: number | null;
+    avg_daily_units: number;
+    days_of_inventory_remaining: number | null;
+    units_sold_without_stock_level: number;
+  };
+};
+
+export type CustomReportDataset = "sales" | "orders" | "products" | "inventory";
+export type CustomFilterOp = "eq" | "neq" | "in" | "gte" | "lte";
+export type CustomReportFilter = { field: string; op: CustomFilterOp; value: string | string[] };
+export type CustomReportSpec = {
+  dimensions: string[];
+  metrics: string[];
+  filters: CustomReportFilter[];
+  dateRange: { preset: string; from?: string; to?: string };
+  timezone?: string;
+  sortBy?: string;
+  sortDir: "asc" | "desc";
+  limit: number;
+};
+export type CustomReportRecord = {
+  id: string;
+  name: string;
+  description: string | null;
+  dataset: CustomReportDataset;
+  spec: CustomReportSpec;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+export type CustomReportFieldsResponse = {
+  datasets: {
+    dataset: CustomReportDataset;
+    dated: boolean;
+    dimensions: { key: string; label: string; kind: "time" | "text" }[];
+    metrics: { key: string; label: string; kind: "count" | "money" }[];
+  }[];
+  datePresets: string[];
+  filterOps: CustomFilterOp[];
+  limits: { dimensions: number; metrics: number; filters: number; inValues: number; rows: number };
+};
+export type CustomReportRunResponse = {
+  report: "custom";
+  dataset: CustomReportDataset;
+  currency: string | null;
+  from: string | null;
+  to: string | null;
+  timezone: string;
+  columns: string[];
+  dimensions: string[];
+  metrics: { key: string; label: string; kind: "count" | "money" }[];
+  rows: Record<string, string | number | null>[];
+  truncated: boolean;
 };

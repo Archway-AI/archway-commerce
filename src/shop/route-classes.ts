@@ -20,7 +20,9 @@ export const ROUTE_CLASSES: readonly (readonly [RegExp, RouteClass])[] = [
   // Credentials that name a shop.
   [/^POST \/api\/:version\/graphql\.json$/, { via: "storefrontToken" }],
   [/^POST \/api\/consent$/, { via: "deploymentShop" }],
+  [/^GET \/api\/privacy-settings$/, { via: "storefrontToken" }],
   [/^POST \/api\/collect$/, { via: "storefrontToken" }],
+  [/^POST \/storefront\/v1\/back-in-stock$/, { via: "storefrontToken" }],
   [/^GET \/feeds\/:platform\/:file$/, { via: "storefrontToken" }],
   [/^(GET|POST) \/api\/acp\/(checkout_sessions(\/:id(\/(complete|cancel))?)?|agentic_commerce\/delegate_payment)$/, { via: "storefrontToken" }],
   [/^POST \/:shopId\{\[0-9\]\{1,18\}\}\/account\/customer\/api\/:version\/graphql$/, { via: "customerSession" }],
@@ -51,6 +53,7 @@ export const ROUTE_CLASSES: readonly (readonly [RegExp, RouteClass])[] = [
   [/^POST \/webhooks\/paypal\/:orgId$/, { via: "stripeWebhook" }],
   [/^POST \/webhooks\/payments\/:provider\/:orgId$/, { via: "stripeWebhook" }],
   [/^POST \/webhooks\/fraud\/:provider\/:orgId$/, { via: "stripeWebhook" }],
+  [/^POST \/webhooks\/email\/(?:resend|ses)\/:orgId$/, { via: "stripeWebhook" }],
   [/^POST \/webhooks\/shipping\/platform\/:provider$/, { shopless: "Archway Shipping verifies the platform signature before resolving the managed account" }],
   [/^POST \/webhooks\/shipping\/:provider\/:orgId$/, { via: "shippingWebhook" }],
   [/^POST \/webhooks\/stripe\/connect(?:\/(?:test|live))?$/, { shopless: "Stripe Connect verifies the platform signature before resolving the connected account" }],
@@ -66,6 +69,11 @@ export const ROUTE_CLASSES: readonly (readonly [RegExp, RouteClass])[] = [
   [/^POST \/api\/ucp\/mcp$/, { via: "deploymentShop" }],
   [/^GET \/account\/returns$/, { via: "deploymentShop" }],
   [/^POST \/account\/returns\/(lookup|api\/lookup)$/, { via: "deploymentShop" }],
+  // The hosted account portal (src/customer/account-portal.ts): `?orgId=`, the verified host, else the shop in the portal's session cookie.
+  [/^GET \/account(\/(login|addresses|profile|store-credit|subscriptions|orders\/:number\{\[0-9\]\{1,9\}\}))?$/, { via: "deploymentShop" }],
+  [/^POST \/account\/(logout|addresses|profile|orders\/:number\{\[0-9\]\{1,9\}\}\/reorder)$/, { via: "deploymentShop" }],
+  [/^POST \/account\/addresses\/:id\{\[0-9\]\{1,18\}\}\/:action\{update\|delete\|default\}$/, { via: "deploymentShop" }],
+  [/^POST \/account\/subscriptions\/:id\{\[0-9\]\{1,18\}\}\/:action\{pause\|resume\|skip\}$/, { via: "deploymentShop" }],
 
   // The object names the shop.
   [/^GET \/content\/preview\/:orgId$/, { capability: "an unexpired preview token names one document in the shop in the URL" }],
@@ -75,6 +83,7 @@ export const ROUTE_CLASSES: readonly (readonly [RegExp, RouteClass])[] = [
   [/^POST \/checkouts\/cn\/:token\/3ds-start$/, { capability: "the cart token and key select the shop and the open Braintree session binds the 3DS2 challenge" }],
   [/^POST \/checkouts\/cn\/:token$/, { shopless: "the marketing box: the handler finds the open checkout by the cart's token and the Stripe session id and touches nothing else" }],
   [/^POST \/checkouts\/cn\/:token\/discount$/, { shopless: "the discount code box: the handler finds the cart by its token and secret key, with the page's own open-checkout session id, and changes only that cart's codes" }],
+  [/^POST \/checkouts\/cn\/:token\/store-credit$/, { shopless: "the store credit toggle: the handler finds the cart by its token and secret key, with the page's own open-checkout session id, and toggles store credit only for a verified signed-in customer" }],
   [/^POST \/checkouts\/cn\/:token\/tip$/, { capability: "the cart token and secret key select the shop before repricing" }],
   [/^POST \/checkouts\/cn\/:token\/confirm$/, { capability: "the cart token and secret key select the shop, then the open session binds the grant or payment" }],
   [/^POST \/checkouts\/cn\/:token\/grant$/, { capability: "the payment client grant: the body's cart key (or an Adyen checkout's random handle) names the cart, which names the shop; the handler then finds the cart by its token and secret key (or, for an Adyen checkout, by its token and the checkout's random handle), with the page's own open-checkout session id, and answers only that checkout's short-lived client credential" }],
@@ -87,9 +96,14 @@ export const ROUTE_CLASSES: readonly (readonly [RegExp, RouteClass])[] = [
   [/^GET \/orders\/status\/:orgId\/:legacyId\{\[0-9\]\{1,18\}\}\/receipt$/, { capability: "a link signed over the org and the order; the signature is checked before anything is read" }],
   [/^(GET|POST) \/orders\/status\/:orgId\/:legacyId\{\[0-9\]\{1,18\}\}\/return$/, { capability: "a link signed over the org and the order; the signature is checked before anything is read" }],
   [/^POST \/account\/returns\/(submit|api\/request)$/, { capability: "a sealed return-portal token issued after verifying order number and email" }],
+  [/^(GET \/account\/login\/restart|POST \/account\/login\/(email|code))$/, { capability: "the sealed sign-in state made at /account/login carries the org; the seal is checked before anything is read" }],
   [/^(POST|GET) \/authentication\/:shopId\{\[0-9\]\{1,18\}\}\/login\/(email|code|restart)$/, { capability: "the sealed sign-in state made at /oauth/authorize carries the org" }],
   [/^GET \/checkouts\/pixels\/:orgId\/:pixelId$/, { capability: "a custom pixel's sandbox page: the path names the shop and one connected pixel, whose code every shopper's browser is sent" }],
   [/^GET \/media\/:orgId\/:filename$/, { capability: "public uploaded media addressed by its org-scoped generated filename in MediaStoragePort" }],
+  [/^POST \/bulk-operations\/:orgId\/uploads\/:uploadId$/, { capability: "a signed staged-upload link naming the org and the upload; the handler verifies the HMAC signature and expiry before reading anything" }],
+  [/^GET \/bulk-operations\/:orgId\/:opId\/result\.jsonl$/, { capability: "a signed bulk operation result link naming the org and the operation; the handler verifies the HMAC signature and expiry before reading anything" }],
+  [/^GET \/downloads\/:orgId\/:grantId$/, { capability: "a signed digital-download link naming the org and grant; the handler verifies the HMAC signature before reading anything" }],
+  [/^GET \/backups\/:orgId\/:snapshotId$/, { capability: "a signed, expiring store-backup link naming the org and snapshot; the handler verifies the HMAC signature (over the snapshot's token digest) and the expiry before reading anything" }],
 
   [/^POST \/admin\/v1\/session\/console-exchange$/, { shopless: "the deployment verifies a Console token and binds the exchange to its configured shop" }],
   // No shop work.
@@ -105,7 +119,7 @@ export const ROUTE_CLASSES: readonly (readonly [RegExp, RouteClass])[] = [
   [/^GET \/internal\/tls\/ask$/, { shopless: "the TLS proxy checks a hostname across the deployment" }],
   [/^GET \/health$/, { shopless: "liveness of this process" }],
   [/^GET \/internal\/ops\/health$/, { shopless: "operator counts across the deployment, behind the cron secret" }],
-  [/^(GET|POST) \/internal\/(cron\/sync-tracking|cron\/replay-stripe-events|cron\/sweep-checkouts|cron\/sweep-tax|cron\/reconcile-stripe|cron\/publish-scheduled|cron\/deliver-modules|email\/deliver|outbox\/deliver|webhooks\/deliver|serverevents\/dispatch|abandoned\/queue|markets\/refresh-rates)$/, { shopless: "scheduler jobs behind the cron secret; each walks every shop's rows" }],
+  [/^(GET|POST) \/internal\/(cron\/sync-tracking|cron\/replay-stripe-events|cron\/sweep-checkouts|cron\/sweep-tax|cron\/reconcile-stripe|cron\/publish-scheduled|cron\/store-backups|cron\/deliver-modules|cron\/bulk-operations|email\/deliver|outbox\/deliver|webhooks\/deliver|serverevents\/dispatch|abandoned\/queue|markets\/refresh-rates)$/, { shopless: "scheduler jobs behind the cron secret; each walks every shop's rows" }],
   [/^(GET|POST) \/internal\/governance\/deliver-outcomes$/, { shopless: "delivers Base outcomes across the deployment behind the cron secret" }],
   [/^GET \/checkout-assets\/fake-stripe\.js$/, { shopless: "the load test payment script, disabled outside simulator mode" }],
   [/^POST \/checkout-assets\/fake-stripe-(confirm|update)$/, { shopless: "simulator sessions only, no shop data access" }],

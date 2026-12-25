@@ -75,18 +75,20 @@ describe("cron schedules", () => {
 });
 
 describe("vercel.json", () => {
-  test("all 14 routes parse, and each hour runs them as often as their schedules say", () => {
+  test("all 16 routes parse, and each hour runs them as often as their schedules say", () => {
     const routes = parseCronRoutes(VERCEL_JSON);
-    assert.equal(routes.length, 14);
-    assert.equal(new Set(routes.map(({ path }) => path)).size, 14);
+    assert.equal(routes.length, 16);
+    assert.equal(new Set(routes.map(({ path }) => path)).size, 16);
     const runs = (path: string) => {
       const { schedule } = routes.find((entry) => entry.path === path)!;
       return Array.from({ length: 60 }, (_, minute) => new Date(Date.UTC(2026, 2, 4, 5, minute))).filter((at) => isDue(schedule, at)).length;
     };
     assert.equal(runs("/internal/outbox/deliver"), 60);
+    assert.equal(runs("/internal/cron/bulk-operations"), 60);
     assert.equal(runs("/internal/cron/sweep-checkouts"), 12);
     assert.equal(runs("/internal/cron/sweep-tax"), 4);
     assert.equal(runs("/internal/cron/reconcile-stripe"), 1);
+    assert.equal(runs("/internal/cron/store-backups"), 1);
   });
 
   test("refuses a file with no crons, a path that could leave the engine, or a bad schedule", () => {
@@ -128,7 +130,7 @@ describe("configuration", () => {
 });
 
 describe("--once", () => {
-  test("posts to all 14 routes with the bearer secret and logs only the result of each", async (t) => {
+  test("posts to all 16 routes with the bearer secret and logs only the result of each", async (t) => {
     const seen: string[] = [];
     const url = await listen(t, (req, res) => {
       seen.push(`${req.method} ${req.url} ${req.headers.authorization}`);

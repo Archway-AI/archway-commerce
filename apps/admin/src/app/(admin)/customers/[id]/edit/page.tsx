@@ -1,10 +1,10 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowLeft } from "lucide-react";
 import { engineOrgFetch } from "../../../../../lib/engine.ts";
 import type { CustomerRecord } from "../../../../../lib/customer-form-helpers.ts";
 import { requireServerSession } from "../../../../../lib/principal.ts";
 import { CustomerForm } from "../../customer-form.tsx";
+import { FramePage } from "../../../../../components/frame-page.tsx";
 
 export const metadata: Metadata = { title: "Edit customer" };
 export const dynamic = "force-dynamic";
@@ -28,22 +28,7 @@ export default async function EditCustomerPage({ params }: { params: Promise<{ i
 
   return (
     <div>
-      <div className="mb-6 flex flex-wrap items-center gap-2">
-        <Link
-          href={customer ? `/customers/${encodeURIComponent(id)}` : "/customers"}
-          aria-label={customer ? "Back to customer" : "Back to customers"}
-          className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] px-1.5 py-1 text-sm font-medium text-muted hover:bg-hover hover:text-fg"
-        >
-          <ArrowLeft className="size-4" aria-hidden="true" />
-          {name ?? "Customers"}
-        </Link>
-        <h1 className="text-xl font-semibold tracking-tight text-fg">
-          <span aria-hidden="true" className="mr-2 text-dim">
-            /
-          </span>
-          Edit customer
-        </h1>
-      </div>
+      <FramePage title="Edit customer" back={{ label: name ?? "Customers", href: customer ? `/customers/${encodeURIComponent(id)}` : "/customers" }} />
       {customer ? (
         <CustomerForm mode="edit" customer={customer} />
       ) : (

@@ -29,10 +29,12 @@ function customDataLabel(p: CustomPixel): string {
 export default async function CustomerEventsPage() {
   const gate = await settingsSession("Customer events");
   if (gate.denied) return gate.denied;
-  const res = await engineOrgFetch<CustomerEventsView>(gate.session, "/customer-events");
+  const [res, custom] = await Promise.all([
+    engineOrgFetch<CustomerEventsView>(gate.session, "/customer-events"),
+    engineOrgFetch<CustomPixelsResponse>(gate.session, "/custom-pixels"),
+  ]);
   if (!res.ok) return <SettingsFrame title="Customer events"><LoadError what="Customer events" /></SettingsFrame>;
   const { pixels, assumeConsent, customPixels, events } = res.data;
-  const custom = await engineOrgFetch<CustomPixelsResponse>(gate.session, "/custom-pixels");
   const owner = gate.session.principal.role === "owner";
   const zone = gate.session.principal.timezone;
 
@@ -79,7 +81,7 @@ export default async function CustomerEventsPage() {
         <SectionCard
           title="Custom pixels"
           info="Code you add here runs on the checkout and thank-you pages, each pixel in its own sandbox: it cannot read the page, its payment form or its cookies, and it can only reach the domains you list. It receives the checkout events once the shopper has given the consent it needs."
-          actions={owner && custom.ok && custom.data.pixels.length < custom.data.limit ? <Button asChild variant="secondary"><Link href="/settings/customer-events/pixels/new">Add custom pixel</Link></Button> : undefined}
+          actions={owner && custom.ok && custom.data.pixels.length < custom.data.limit ? <Button asChild variant="secondary"><Link href="/settings/customer-events/pixels/new" prefetch={false}>Add custom pixel</Link></Button> : undefined}
         >
           {!custom.ok ? (
             <LoadError what="Custom pixels" />
@@ -100,7 +102,7 @@ export default async function CustomerEventsPage() {
                     {custom.data.pixels.map((p) => (
                       <tr key={p.id}>
                         <td className="min-w-0 px-4 py-3">
-                          {owner ? <Link href={`/settings/customer-events/pixels/${p.id}`} className="font-medium text-fg underline-offset-4 hover:underline">{p.name}</Link> : <p className="font-medium text-fg">{p.name}</p>}
+                          {owner ? <Link href={`/settings/customer-events/pixels/${p.id}`} prefetch={false} className="font-medium text-fg underline-offset-4 hover:underline">{p.name}</Link> : <p className="font-medium text-fg">{p.name}</p>}
                           <p className="text-xs text-muted">{p.kind === "gtm" ? `Google Tag Manager ${p.gtm?.containerId ?? ""}` : "Custom code"}{p.allowedDomains.length ? ` · reaches ${p.allowedDomains.join(", ")}` : " · reaches no other domain"}</p>
                           <p className="text-xs text-muted sm:hidden">{customDataLabel(p)}</p>
                         </td>

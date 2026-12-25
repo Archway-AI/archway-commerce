@@ -1,11 +1,12 @@
 import type { Metadata } from "next";
-import { Package, Percent, ShoppingBag, Truck } from "lucide-react";
+import { Package, ShoppingBag, Truck } from "lucide-react";
 import { Page } from "../../../components/page.tsx";
+import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { DiscountStatusBadge } from "../../../components/badges.tsx";
 import { engineOrgFetch } from "../../../lib/engine.ts";
 import type { DiscountView } from "../../../lib/engine-types.ts";
-import { exportHref } from "../../../lib/export.ts";
+import { formatInt } from "../../../lib/format.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
 import { RowLink, flat } from "../../../lib/list-page.tsx";
 import { requireServerSession } from "../../../lib/principal.ts";
@@ -70,7 +71,7 @@ export default async function DiscountsPage({ searchParams }: { searchParams: Pr
         eligibility: <span className="whitespace-nowrap text-muted">{d.customerIds.length > 0 ? "Specific customers" : "All customers"}</span>,
         type: <span className="whitespace-nowrap">{typeLabel(typeOf(d))}</span>,
         combinations: <Combinations d={d} />,
-        used: <span className="tabular-nums text-muted">{d.usedCount}{d.usageLimit ? ` / ${d.usageLimit}` : ""}</span>,
+        used: <span className="tabular-nums text-muted">{formatInt(d.usedCount)}{d.usageLimit ? ` / ${formatInt(d.usageLimit)}` : ""}</span>,
       },
     };
   });
@@ -78,8 +79,15 @@ export default async function DiscountsPage({ searchParams }: { searchParams: Pr
   return (
     <Page
       title="Discounts"
-      icon={Percent}
-      secondary={[{ label: "Export", action: "discounts.export", href: exportHref("discounts", params) }]}
+      secondary={[
+        <ExportDialogButton
+          key="export"
+          resource="discounts"
+          entityPlural="discounts"
+          params={params}
+          action="discounts.export"
+        />,
+      ]}
       primary={<CreateDiscountMenu />}
     >
       <IndexTable
@@ -102,7 +110,29 @@ export default async function DiscountsPage({ searchParams }: { searchParams: Pr
         params={params}
         views={views}
         bulkActions={[
-          { label: "Delete discounts", action: "cm.discount.delete", method: "DELETE", path: "/discounts/{id}?expectedVersion={version}", tone: "danger", confirm: "Delete {n} discount(s)?" },
+          {
+            label: "Activate",
+            action: "cm.discount.update",
+            method: "PATCH",
+            path: "/discounts/{id}?expectedVersion={version}",
+            body: { active: true },
+          },
+          {
+            label: "Deactivate",
+            action: "cm.discount.update",
+            method: "PATCH",
+            path: "/discounts/{id}?expectedVersion={version}",
+            body: { active: false },
+          },
+          {
+            label: "Delete discounts",
+            action: "cm.discount.delete",
+            method: "DELETE",
+            path: "/discounts/{id}?expectedVersion={version}",
+            tone: "danger",
+            confirm: "Delete {n} discount(s)?",
+            overflow: true,
+          },
         ]}
         prevHref={prevHref}
         nextHref={nextHref}

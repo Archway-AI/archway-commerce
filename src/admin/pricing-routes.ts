@@ -15,7 +15,10 @@ import type { AdminKit } from "./kit.ts";
 import { discountFilters } from "./list-filters.ts";
 import { getDiscount, getTaxMode, listDiscounts, listScheduledPrices, listShipping } from "./pricing.ts";
 import { discountInput, rateInput, scheduledPriceInput, taxModeInput, zoneInput } from "./pricing-input.ts";
-import { codeIdsInput, codesInput } from "./redeem-codes.ts";
+import { codeIdsInput, codesInput, listRedeemCodes, REDEEM_CODE_HEADERS, redeemCodeRows } from "./redeem-codes.ts";
+import { withOrg } from "../db/org-scope.ts";
+import { csvLine } from "../importer/csv.ts";
+import { limitArg, either } from "./paging.ts";
 
 /** What a scheduled price's governed level is measured on: the price the variant sells at and the sale price the action creates, changes or removes. */
 async function listPrice(db: Db, orgId: string, variantId: string): Promise<number> {
@@ -37,6 +40,36 @@ export function registerPricingRoutes(app: Hono, kit: AdminKit, deps: { taxStatu
     return { id: id(c, "discountId"), expectedVersion: version(c, body), body };
   }));
   app.delete(`${org}/discounts/:discountId`, write("cm.discount.delete", async (_o, body, c) => ({ id: id(c, "discountId"), expectedVersion: version(c, body) })));
+  app.get(`${org}/discounts/:discountId/redeem-codes`, read((db, orgId, c) => {
+    const after = either(c, "after", "cursor");
+    return listRedeemCodes(db, orgId, id(c, "discountId"), { search: c.req.query("search"), limit: limitArg(c), after: after === undefined ? undefined : uuid(after, "cursor") });
+  }));
+  app.get(`${org}/discounts/:discountId/redeem-codes/export.csv`, async (c) => {
+    try {
+      const orgId = uuid(c.req.param("orgId"), "orgId");
+      const discountId = id(c, "discountId");
+      const rows = redeemCodeRows(db, orgId, discountId);
+      const first = await rows.next(); // a missing discount is refused here, before any byte is sent
+      const encoder = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(csvLine(REDEEM_CODE_HEADERS)));
+          if (!first.done) controller.enqueue(encoder.encode(csvLine(first.value)));
+        },
+        // The body is read after the handler returns, outside the request's org scope: under forced RLS an unbound read sees no row.
+        async pull(controller) {
+          const next = await withOrg(orgId, () => rows.next());
+          if (next.done) controller.close(); else controller.enqueue(encoder.encode(csvLine(next.value)));
+        },
+        async cancel() { await withOrg(orgId, () => rows.return(undefined)); },
+      });
+      return new Response(body, { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="discount-${discountId}-codes.csv"`, "cache-control": "private, no-store" } });
+    } catch (error) {
+      const refused = respondError(c, error);
+      if (refused) return refused;
+      throw error;
+    }
+  });
   app.post(`${org}/discounts/:discountId/redeem-codes`, write("cm.discount.redeem_codes_add", async (_o, body, c) => ({ id: id(c, "discountId"), codes: codesInput(body.codes) })));
   app.post(`${org}/discounts/:discountId/redeem-codes/delete`, write("cm.discount.redeem_codes_delete", async (_o, body, c) => ({ id: id(c, "discountId"), ids: codeIdsInput(body.ids) })));
 

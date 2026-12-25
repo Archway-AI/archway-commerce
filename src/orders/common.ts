@@ -3,32 +3,48 @@
 import { displayOrderName } from "./name.ts";
 import { shopifyTotalMinor } from "./imported-refunds.ts";
 import { randomUUIDv7 } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { UserError, WriteError } from "../admin/input.ts";
 import { prepared } from "../db/prepared.ts";
 import type { Tx } from "../db/client.ts";
-import { orderLines, outbox, orders, products, variants } from "../db/schema.ts";
+import { orderLines, outbox, orders, products, variants, type Attribute } from "../db/schema.ts";
 import { decimal, fractionDigits, gid } from "../format.ts";
 import { issueCardsForOrder } from "../giftcards/products.ts";
+import { issueDigitalGrants } from "../digital/store.ts";
 import { isQuietTx } from "../importer/quiet.ts";
 import { orderRefMatch } from "./holds.ts";
+import { computePaidSnapshotEligibility } from "./fulfillment-eligibility.ts";
 import { processPaidOrder } from "./processing.ts";
+import { buildOrderCancelledSnapshot, buildOrderSnapshot, buildOrderSnapshotFromLines, type OrderSnapshotLineInput } from "../events/archway-v1.ts";
 
 export type OrderRow = typeof orders.$inferSelect;
 export type PaymentTiming = "placement" | "separate" | "async";
 
-const insertEvent = prepared<[orgId: string, id: string, topic: string, payload: string], never>("queue_order_event", sql`
-  insert into ${outbox} (org_id, id, topic, payload) values ($1, $2, $3, $4::jsonb)`);
+const insertEvent = prepared<[orgId: string, id: string, topic: string, payload: string, snapshot: string | null], never>("queue_order_event", sql`
+  insert into ${outbox} (org_id, id, topic, payload, snapshot) values ($1, $2, $3, $4::jsonb, $5::jsonb)`);
 
 /** Queues one outbox row unless the caller's transaction is quiet. Topics are Shopify's names where Shopify has one. */
-export async function queueEvent(tx: Tx, orgId: string, topic: string, payload: Record<string, unknown>, id = randomUUIDv7()): Promise<void> {
+export async function queueEvent(
+  tx: Tx,
+  orgId: string,
+  topic: string,
+  payload: Record<string, unknown>,
+  id = randomUUIDv7(),
+  snapshot: Record<string, unknown> | null = null,
+): Promise<void> {
   if (isQuietTx(tx)) return;
-  await insertEvent(tx, orgId, id, topic, JSON.stringify(payload));
+  await insertEvent(tx, orgId, id, topic, JSON.stringify(payload), snapshot === null ? null : JSON.stringify(snapshot));
 }
+
+/** Whether an order was imported from another platform. An order this store took itself has no source (db/0015_import.sql). */
+export const isImportedOrder = (order: Pick<OrderRow, "source">): boolean => order.source !== null;
+
+/** The same question in SQL: imported orders (`true`), or orders this store took itself (`false`). */
+export const importedOrderPredicate = (imported: boolean) => (imported ? isNotNull(orders.source) : isNull(orders.source));
 
 /** An order imported from Shopify is history: no edit, payment, refund, risk assessment or note changes it. */
 export function refuseImported(order: Pick<OrderRow, "source">): void {
-  if (order.source === "shopify") throw new WriteError(409, "Imported Shopify orders are read-only");
+  if (isImportedOrder(order)) throw new WriteError(409, "Imported Shopify orders are read-only");
 }
 
 /** The order a person named (number, legacy id or uuid), locked for the rest of the transaction. */
@@ -66,13 +82,17 @@ export function orderPayload(order: OrderRow, extra: Record<string, unknown> = {
 }
 
 type CreatedLine = {
-  id: string; productId: string | null; variantId: string | null; title: string; variantTitle: string; sku: string | null;
-  quantity: number; unitPrice: string; discount: string; requiresShipping: boolean;
+  id: string; productId: string | null; variantId: string | null; productUuid: string | null; variantUuid: string | null;
+  title: string; variantTitle: string; sku: string | null;
+  quantity: number; editedQuantity: number | null; unitPrice: string; discount: string; editDiscount: string;
+  requiresShipping: boolean; attributes: Attribute[] | null;
 };
 
 const createdLines = prepared<[orgId: string, orderId: string], CreatedLine>("order_created_lines", sql`
-  select l.id, p.legacy_id as "productId", v.legacy_id as "variantId", l.product_title as title, l.variant_title as "variantTitle",
-    l.sku, l.quantity, l.unit_price_minor as "unitPrice", l.discount_minor as discount, l.requires_shipping as "requiresShipping"
+  select l.id, p.legacy_id as "productId", v.legacy_id as "variantId", l.product_id as "productUuid", l.variant_id as "variantUuid",
+    l.product_title as title, l.variant_title as "variantTitle",
+    l.sku, l.quantity, l.edited_quantity as "editedQuantity", l.unit_price_minor as "unitPrice", l.discount_minor as discount,
+    l.edit_discount_minor as "editDiscount", l.requires_shipping as "requiresShipping", l.attributes
   from ${orderLines} l
     left join ${products} p on p.org_id = $1 and p.id = l.product_id
     left join ${variants} v on v.org_id = $1 and v.id = l.variant_id
@@ -89,6 +109,18 @@ export async function queueOrderCreated(tx: Tx, order: OrderRow, extra: Record<s
     return digits ? `${whole}.${fraction.padEnd(digits, "0")}` : whole;
   };
 
+  const snapshot = isQuietTx(tx) ? null : buildOrderSnapshotFromLines(order, lines.map((line) => ({
+    id: line.id,
+    productId: line.productUuid,
+    variantId: line.variantUuid,
+    sku: line.sku,
+    quantity: line.quantity,
+    editedQuantity: line.editedQuantity,
+    unitPriceMinor: BigInt(line.unitPrice),
+    discountMinor: BigInt(line.discount),
+    editDiscountMinor: BigInt(line.editDiscount),
+    attributes: line.attributes,
+  })));
   await queueEvent(tx, orgId, "orders/create", orderPayload(order, {
     id: order.legacyId.toString(), number: order.number, totalMinor: shopifyTotalMinor(order).toString(), total_price: money(shopifyTotalMinor(order)),
     created_at: order.createdAt.toISOString(), processed_at: order.placedAt.toISOString(),
@@ -100,7 +132,7 @@ export async function queueOrderCreated(tx: Tx, order: OrderRow, extra: Record<s
       requires_shipping: line.requiresShipping,
     })),
     ...extra,
-  }), id);
+  }), id, snapshot);
 }
 
 /**
@@ -113,15 +145,31 @@ export async function queueOrderPaid(tx: Tx, order: OrderRow, opts: {
   paymentMinor?: bigint;
   awaitsStripeRisk?: boolean;
   commitStock?: () => Promise<void>;
+  lines?: readonly OrderSnapshotLineInput[];
+  riskAssessment?: { order: OrderRow; riskReady: boolean; holdHighRiskOrders: boolean };
 } = {}): Promise<void> {
+  const eligibility = isQuietTx(tx) ? undefined : await computePaidSnapshotEligibility(tx, order, {
+    timing: opts.timing,
+    awaitsStripeRisk: opts.awaitsStripeRisk,
+    riskAssessment: opts.riskAssessment,
+  });
+  const snapshot = isQuietTx(tx) ? null : await buildOrderSnapshot(tx, order, { lines: opts.lines, eligibility });
   await queueEvent(tx, order.orgId, "orders/paid", orderPayload(order, {
     number: order.number, totalMinor: shopifyTotalMinor(order).toString(), paid_at: order.updatedAt.toISOString(),
     ...(opts.timing === "async" ? { async_payment: true } : opts.timing === "separate" ? { separate_payment: true, payment_minor: (opts.paymentMinor ?? order.capturedMinor).toString() } : {}),
-  }));
+  }), undefined, snapshot);
   // A paid order that holds gift card products owes the buyer their cards (src/giftcards/products.ts); the same transaction makes them.
   await issueCardsForOrder(tx, order);
+  // A paid order that holds variants with digital files owes their download links (src/digital/store.ts); the same transaction makes them.
+  await issueDigitalGrants(tx, order);
   // Settings > Checkout, "order processing": fulfil and archive with no one's action when the shop asks for it.
-  await processPaidOrder(tx, order, opts.awaitsStripeRisk ?? false, opts.commitStock);
+  await processPaidOrder(tx, order, opts.awaitsStripeRisk ?? false, opts.commitStock, opts.riskAssessment);
+}
+
+/** Queues `orders/cancelled` with its immutable commit-time snapshot for `archway_v1` subscribers. */
+export async function queueOrderCancelled(tx: Tx, order: OrderRow, extra: Record<string, unknown> = {}): Promise<void> {
+  const snapshot = isQuietTx(tx) ? null : buildOrderCancelledSnapshot(order);
+  await queueEvent(tx, order.orgId, "orders/cancelled", orderPayload(order, extra), undefined, snapshot);
 }
 
 // ---- readers: each throws WriteError(400) with the field's name ---------------------------------------

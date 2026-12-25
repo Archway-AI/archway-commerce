@@ -123,14 +123,14 @@ type CardOrder = Pick<typeof orders.$inferSelect, "orgId" | "id" | "number" | "c
  */
 export async function issueCardsForOrder(tx: Tx, order: CardOrder): Promise<number> {
   if (order.holdReason !== null || order.status === "cancelled" || (order.financialStatus !== "paid" && order.financialStatus !== "partially_refunded")) return 0;
-  // A unit refunded before its card was issued (the order was held) is owed no card. Refunds retire the lowest units (refunded-products.ts), so
-  // the units owed are the ones above the refunded quantity. A refund that has not failed counts: its money is on its way back.
-  const refunded = new Map((await refundedUnits(tx, order.orgId, order.id)).map((r) => [r.lineId, r.quantity]));
   const lines = (await giftCardLines(tx, order.orgId, order.id)).map((l) => ({ ...l, unitPriceMinor: BigInt(l.unitPriceMinor) }));
   if (!lines.length) return 0;
   // The risk hold is decided before a card exists: Stripe's charge (with its Radar rating) can arrive before the payment that makes the order
   // paid, and an order that assessment holds owes no card yet. A hold a person released is not assessed again here.
   if (order.holdResolution !== "released" && (await assessOrder(tx, order.orgId, order.id, new Date())).order.holdReason !== null) return 0;
+  // A unit refunded before its card was issued (the order was held) is owed no card. Refunds retire the lowest units (refunded-products.ts), so
+  // the units owed are the ones above the refunded quantity. A refund that has not failed counts: its money is on its way back.
+  const refunded = new Map((await refundedUnits(tx, order.orgId, order.id)).map((r) => [r.lineId, r.quantity]));
   let made = 0;
   for (const line of lines) {
     const units = line.editedQuantity ?? line.quantity;

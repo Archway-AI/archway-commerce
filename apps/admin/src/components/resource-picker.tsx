@@ -22,13 +22,28 @@ async function search(kind: PickerKind, q: string): Promise<Picked[]> {
   return rows.map((r) => ({ id: r.id, label: labelOf(kind, r) })).filter((r) => kind !== "collections" || !needle || r.label.toLowerCase().includes(needle));
 }
 
+async function resolveByIds(kind: PickerKind, ids: readonly string[]): Promise<Map<string, Picked>> {
+  const map = new Map<string, Picked>();
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    const res = await callAdminApi<Record<string, Row[]>>(`/${kind}?ids=${encodeURIComponent(chunk.join(","))}&limit=${chunk.length}`);
+    for (const r of res.data?.[kind] ?? []) {
+      map.set(r.id, { id: r.id, label: labelOf(kind, r) });
+    }
+  }
+  return map;
+}
+
 /** Stored ids carry their id as the label until the page has looked the real names up. */
 export function useResolvedLabels(kind: PickerKind, items: Picked[], onResolved: (items: Picked[]) => void) {
   const done = useRef(false);
   useEffect(() => {
     if (done.current || items.length === 0 || items.every((i) => i.label !== i.id)) return;
     done.current = true;
-    void Promise.all(items.map(async (i) => (await search(kind, kind === "collections" ? "" : i.id)).find((r) => r.id === i.id) ?? i)).then(onResolved);
+    const unresolvedIds = items.filter((i) => i.label === i.id).map((i) => i.id);
+    void resolveByIds(kind, unresolvedIds).then((resolved) => {
+      onResolved(items.map((i) => resolved.get(i.id) ?? i));
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 }

@@ -3,7 +3,7 @@
 // multi-currency settlement report replay, and the browser adapter, its policy, the grant and the live endpoint guard.
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { describe, test, type TestContext } from "node:test";
+import { after, before, describe, test, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { adyenReturnUrl } from "../checkout/adyen.ts";
@@ -24,8 +24,12 @@ import { ADYEN_TEST_ENDPOINT, AdyenConfigError, adyenCheckoutEndpoint, adyenChec
 import { adyenFinance, ingestAdyenSettlementReport, SettlementReportError } from "./adyen-finance.ts";
 import { adyenItemSignature, adyenHmacKey, adyenReceiptId, adyenVerifier, normalizeAdyenEvent, type AdyenNotificationItem, type AdyenStoredEvent } from "./adyen-webhooks.ts";
 import { FakeAdyen, type SettlementLine } from "./fake-adyen.ts";
-import { adyenPrimaryShop, world } from "./adyen-test-support.ts";
+import { adyenPrimaryShop, useSharedAdyenDb, world } from "./adyen-test-support.ts";
 import type { Route } from "./port.ts";
+
+let releaseSharedAdyenDb: (() => Promise<void>) | undefined;
+before(() => { releaseSharedAdyenDb = useSharedAdyenDb("p3b_shared"); });
+after(async () => { await releaseSharedAdyenDb?.(); });
 
 const CALL = { timeoutMs: 5_000, retries: 0 as const };
 
@@ -387,6 +391,7 @@ describe("3. ContAuth network-token MIT renewal through P2C", () => {
     assert.equal(body.merchantAccount, "test");
     assert.equal(body.reference, adyenReference(mit[0].idempotencyKey!));
     assert.match(String(body.reference), /^[^:\\]+$/);
+    assert.match(String(body.returnUrl), /^https?:\/\//);
     assert.equal(body.captureDelayHours, 0);
     const [order] = await m.admin.select().from(cm.orders);
     assert.equal(order.mitClaimId, claim.id);
@@ -456,6 +461,83 @@ describe("3. ContAuth network-token MIT renewal through P2C", () => {
     const challenged = await dispatchMitClaim(m.db, m.gateway, m.orgId, claim.id, row.nextAttemptAt!);
     assert.ok(challenged?.token);
   });
+
+  test("Checkout v71 wire contracts: MIT requires returnUrl, expireSession skips invalid bare GET, and all v71 resultCodes fail closed", async (t) => {
+    const w = await world(t);
+    const token = w.fake.storeToken("shopper-v71", "method-v71");
+    const noReturnUrl = await fetch(`${w.fake.endpoint}/payments`, {
+      method: "POST",
+      headers: { "x-api-key": w.fake.apiKey, "content-type": "application/json" },
+      body: JSON.stringify({
+        merchantAccount: w.fake.merchantAccount, amount: { value: 500, currency: "EUR" }, reference: "no-return",
+        shopperReference: token.shopperReference, paymentMethod: { type: "scheme", storedPaymentMethodId: token.storedPaymentMethodId },
+        shopperInteraction: "ContAuth", recurringProcessingModel: "Subscription",
+      }),
+    });
+    assert.equal(noReturnUrl.status, 422);
+
+    const customReturnGateway = adyenGateway(
+      w.db, w.route,
+      { apiKey: w.fake.apiKey, merchantAccount: w.fake.merchantAccount, environment: "test" },
+      { testEndpoint: w.fake.endpoint, mitReturnUrl: "https://shop.example.test/checkout/adyen/return" },
+    );
+    const { row } = await adyenCheckout(w, { totalMinor: 10_000n });
+    const mitOk = await customReturnGateway.chargeMit({
+      key: "mit-v71-return", checkoutId: row.id, amount: { minor: 500n, currency: "EUR" }, cycleId: randomUUID(), snapshotId: randomUUID(),
+      attemptNumber: 0, claimFence: 1,
+      vault: { customerId: token.shopperReference, methodId: token.storedPaymentMethodId, mandateRef: null, networkTxId: null, schemeRef: null, consentId: randomUUID() },
+    }, CALL);
+    assert.ok(mitOk.ok);
+    assert.equal(w.fake.requests.at(-1)!.body!.returnUrl, "https://shop.example.test/checkout/adyen/return");
+
+    const session = await w.gateway.createSession(adyenCheckoutPurchase({ ...row, totalMinor: 10_000n }, "http://localhost/return"), CALL);
+    assert.ok(session.ok);
+    await w.admin.db.update(cm.checkouts).set({ providerSessionId: session.value.id }).where(eq(cm.checkouts.id, row.id));
+    const reqsBefore = w.fake.requests.length;
+    assert.deepEqual(await w.gateway.retrieveSessionStatus(session.value.id, CALL), { ok: false, error: { kind: "provider", code: "invalid", unknown: false } });
+    assert.deepEqual(await w.gateway.expireSession({ key: "exp-bare", sessionId: session.value.id }, CALL), { ok: false, error: { kind: "provider", code: "unsupported", unknown: false } });
+    assert.equal(w.fake.requests.length, reqsBefore);
+
+    for (const [resultCode, expected] of [
+      ["AuthenticationFinished", "processing"],
+      ["AuthenticationNotRequired", "processing"],
+      ["Success", "processing"],
+      ["Pending", "processing"],
+      ["Received", "processing"],
+      ["PartiallyAuthorised", "declined"],
+      ["Cancelled", "voided"],
+    ] as const) {
+      w.fake.detailsOutcomes.push(resultCode);
+      const res = await w.gateway.confirm({ key: `confirm-${resultCode}`, sessionId: session.value.id, token: "redir-v71" }, CALL);
+      assert.ok(res.ok, resultCode);
+      assert.equal(res.value.state, expected, resultCode);
+    }
+
+    w.fake.detailsOutcomes.push("AuthenticationRequired");
+    assert.deepEqual(await w.gateway.confirm({ key: "confirm-invalid-enum", sessionId: session.value.id, token: "redir-v71" }, CALL),
+      { ok: false, error: { kind: "provider", code: "malformed", unknown: true } });
+
+    for (const unknownMitCode of ["PartiallyAuthorised", "AuthenticationRequired"] as const) {
+      w.fake.mitOutcomes.push({ resultCode: unknownMitCode });
+      const res = await w.gateway.chargeMit({
+        key: `mit-v71-${unknownMitCode}`, checkoutId: row.id, amount: { minor: 500n, currency: "EUR" }, cycleId: randomUUID(), snapshotId: randomUUID(),
+        attemptNumber: 0, claimFence: 1,
+        vault: { customerId: token.shopperReference, methodId: token.storedPaymentMethodId, mandateRef: null, networkTxId: null, schemeRef: null, consentId: randomUUID() },
+      }, CALL);
+      assert.deepEqual(res, { ok: false, error: { kind: "provider", code: "malformed", unknown: true } }, unknownMitCode);
+    }
+
+    for (const processingMitCode of ["AuthenticationFinished", "AuthenticationNotRequired", "Success"] as const) {
+      w.fake.mitOutcomes.push({ resultCode: processingMitCode });
+      const res = await w.gateway.chargeMit({
+        key: `mit-v71-${processingMitCode}`, checkoutId: row.id, amount: { minor: 500n, currency: "EUR" }, cycleId: randomUUID(), snapshotId: randomUUID(),
+        attemptNumber: 0, claimFence: 1,
+        vault: { customerId: token.shopperReference, methodId: token.storedPaymentMethodId, mandateRef: null, networkTxId: null, schemeRef: null, consentId: randomUUID() },
+      }, CALL);
+      assert.ok(res.ok, processingMitCode);
+      assert.equal(res.value.state, "processing", processingMitCode);
+    }
+  });
 });
 
 describe("4. multi-currency settlement details report", () => {
@@ -509,7 +591,7 @@ describe("4. multi-currency settlement details report", () => {
     const corrected = Buffer.from(w.fake.settlementReport(LINES({ netCredit: "104.99" })));
     assert.equal((await ingestAdyenSettlementReport(w.db, w.route, corrected, now)).status, "conflict");
     assert.equal((await w.admin.db.select().from(cm.providerBalanceTransactions).where(eq(cm.providerBalanceTransactions.orgId, w.orgId))).length, 4);
-    assert.equal((await w.admin.db.select().from(cm.providerBalanceTransactions).where(eq(cm.providerBalanceTransactions.netMinor, 10_499n))).length, 0);
+    assert.equal((await w.admin.db.select().from(cm.providerBalanceTransactions).where(and(eq(cm.providerBalanceTransactions.orgId, w.orgId), eq(cm.providerBalanceTransactions.netMinor, 10_499n)))).length, 0);
 
     const port = adyenFinance(w.db, w.route, { pending: async () => [report] });
     assert.deepEqual(await port.getBalance(CALL), { ok: true, value: null }, "no balance read: unavailable, never zero");
@@ -1167,7 +1249,9 @@ async function productionShops(t: TestContext) {
   await w.admin.db.update(cm.shops).set({ defaultPaymentProvider: "adyen", defaultPaymentAccountId: w.route.accountId }).where(eq(cm.shops.orgId, w.orgId));
   const stripeShop = await seedShop(w.admin.db);
   await w.admin.db.insert(cm.shopSettingsRows).values({ orgId: stripeShop.orgId, settings: { "stripe.publishableKey": "pk_test_fixture" } });
+  await w.admin.pool.query("delete from base.cm__domains where host in ('a.shop.test', 's.shop.test')");
   await w.admin.pool.query("insert into base.cm__domains (host, org_id, verified) values ('a.shop.test', $1, true), ('s.shop.test', $2, true)", [w.orgId, stripeShop.orgId]);
+  t.after(() => w.admin.pool.query("delete from base.cm__domains where host in ('a.shop.test', 's.shop.test')"));
   const stripe = new FakeStripe();
   const app = await createShopApp(w.db, { env: {}, forShop(orgId, checkout) {
     if (orgId === w.orgId) {

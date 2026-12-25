@@ -6,8 +6,9 @@ import type { SQL } from "drizzle-orm";
 import type { Queryable } from "../db/client.ts";
 import { isBotEventSql, sessionEventSql } from "./bot-sql.ts";
 import { MAX_ATTEMPTS } from "../events/webhooks.ts";
+import { allocatedOrderGift, lineGross, lineSaleDiscount } from "../money/report-sql.ts";
 import { allocatedMinor, succeededRefunds } from "../reports/refund-rounding.ts";
-import { giftCardReturnedOf, giftCardSoldOf } from "../reports/reports.ts";
+import { giftCardReturnedOf } from "../reports/reports.ts";
 
 export const METRICS = [
   "site_traffic/page_views", "site_traffic/sessions", "site_traffic/unique_visitors", "site_traffic/add_to_carts", "site_traffic/checkouts_started",
@@ -31,17 +32,41 @@ export async function readOperations(db: Queryable, orgId: string, { from, to }:
   // Legacy orders predate the Markets snapshot columns. Read the optional fields only for a foreign sale.
   const shopTotal = sql`case when o.currency = shop.currency then o.total_minor
     when to_jsonb(o)->>'shop_currency' = shop.currency then (to_jsonb(o)->>'shop_total_minor')::bigint end`;
+  const refundedOrderFilter = sql`select distinct r2.order_id from base.cm__refunds r2
+    where r2.org_id = ${orgId} and r2.status = 'succeeded' and r2.created_at >= ${from} and r2.created_at < ${to}`;
   const { rows } = await db.execute<{
     currency: string; orders: number; revenueMinor: string; refunds: number; refundedMinor: string;
     failedWebhooks: number; pendingApprovals: number;
   }>(sql`
     with shop as (select currency from base.cm__shops where org_id = ${orgId}),
-    sales as (
-      select count(*)::int as orders, coalesce(sum(${shopTotal})
-        filter (where o.status <> 'cancelled' and o.financial_status <> 'voided'), 0) as charged,
-        coalesce(sum(${giftCardSoldOf}) filter (where o.status <> 'cancelled' and o.financial_status <> 'voided'), 0) as gift
-      from base.cm__orders o cross join shop
+    gift_products as (select id from base.cm__products where org_id = ${orgId} and is_gift_card),
+    period_orders as (
+      select o.*
+      from base.cm__orders o
       where o.org_id = ${orgId} and o.placed_at >= ${from} and o.placed_at < ${to}
+    ),
+    gift_sold as (
+      select l.order_id,
+        coalesce(sum(${lineGross}), 0) as gift_gross,
+        coalesce(sum(${lineSaleDiscount}), 0) as gift_discount
+      from period_orders o
+      join base.cm__order_lines l on l.org_id = ${orgId} and l.order_id = o.id
+      left join gift_products gp on gp.id = l.product_id
+      cross join lateral (select coalesce(l.manual_paid_quantity, case when o.manual_payment and l.added_by_edit_id is not null then 0 else l.quantity end) as qty) sized
+      where o.status <> 'cancelled' and o.financial_status <> 'voided'
+        and coalesce(l.is_gift_card, gp.id is not null)
+      group by l.order_id
+    ),
+    sales as (
+      select count(*)::int as orders,
+        coalesce(sum(${shopTotal}) filter (where o.status <> 'cancelled' and o.financial_status <> 'voided'), 0) as charged,
+        coalesce(sum(
+          ${allocatedOrderGift(sql`coalesce(gs.gift_gross, 0)`, sql`o.shop_subtotal_minor`, sql`o.subtotal_minor`, allocatedMinor)}
+          - ${allocatedOrderGift(sql`coalesce(gs.gift_discount, 0)`, sql`o.shop_discount_minor`, sql`o.discount_minor`, allocatedMinor)}
+        ) filter (where o.status <> 'cancelled' and o.financial_status <> 'voided'), 0) as gift
+      from period_orders o
+      left join gift_sold gs on gs.order_id = o.id
+      cross join shop
     ), edits as (
       select coalesce(sum(case when o.currency = shop.currency then e.paid_minor
         else round(e.paid_minor::numeric * (${shopTotal}) / nullif(o.total_minor, 0)) end), 0) as collected
@@ -58,7 +83,7 @@ export async function readOperations(db: Queryable, orgId: string, { from, to }:
       select count(*)::int as count, coalesce(sum(case when o.currency = shop.currency then f.amount_minor
         else ${allocatedMinor(sql`f.amount_minor`, sql`f.cum_amount`, sql`(${shopTotal})`, sql`nullif(o.total_minor, 0)`)} end), 0) as amount,
         coalesce(sum(${giftCardReturnedOf}) filter (where o.status <> 'cancelled' and o.financial_status <> 'voided'), 0) as gift
-      from ${succeededRefunds(orgId)} f join base.cm__orders o on o.org_id = f.org_id and o.id = f.order_id cross join shop
+      from ${succeededRefunds(orgId, refundedOrderFilter)} f join base.cm__orders o on o.org_id = f.org_id and o.id = f.order_id cross join shop
       where f.created_at >= ${from} and f.created_at < ${to}
     )
     select shop.currency, sales.orders, (sales.charged - sales.gift + edits.collected + settled.edits - refunds.amount + refunds.gift)::text as "revenueMinor",

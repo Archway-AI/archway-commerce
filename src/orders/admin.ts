@@ -31,7 +31,7 @@
 import type { Hono } from "hono";
 import { and, eq } from "drizzle-orm";
 import type { AdminKit } from "../admin/kit.ts";
-import { assertKnownKeys, readers, WriteError } from "../admin/input.ts";
+import { assertKnownKeys, readers, uuid, WriteError } from "../admin/input.ts";
 import { fulfillments } from "../db/schema.ts";
 import { createInput, updateInput } from "../fulfillment/service.ts";
 import { waiveGateInput } from "../landed-cost/gate-actions.ts";
@@ -42,9 +42,12 @@ import type { Params } from "../governance/port.ts";
 import { findOrder, obj, refuseImported, str } from "./common.ts";
 import { pendingPaymentInput, draftInput, getDraft, listDrafts, resolveDraftReferences, shopifyDraftBody } from "./drafts.ts";
 import { editInput } from "./edit.ts";
+import { listPostPurchaseOffers } from "../checkout/post-purchase.ts";
 import { outstanding } from "./edit-balance.ts";
-import { addCustomInput, addDiscountInput, addVariantInput, assertTaxCalculated, beginInput, calculate, commitInput, getSession, sessionView, setQuantityInput } from "./edit-session.ts";
+import { paymentSchedulesOf } from "./deferred-balance.ts";
+import { addCustomInput, addDiscountInput, addShippingLineInput, addVariantInput, assertTaxCalculated, beginInput, calculate, commitInput, getSession, sessionView, setQuantityInput, updateShippingLineInput } from "./edit-session.ts";
 import { assessmentView, latestAssessment } from "./risk.ts";
+import { getOrderFulfillmentEligibility } from "./fulfillment-eligibility.ts";
 import { orderEditSessions, orderEdits, orderRiskAssessments, orders, shops } from "../db/schema.ts";
 import { desc } from "drizzle-orm";
 import { pageCsp } from "../fulfillment/packing-slip.ts";
@@ -67,9 +70,20 @@ export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
     return { idOrNumber: order.id, body };
   }));
   app.get(`${org}/orders/:idOrNumber/fulfillments`, read(async (_db, orgId, c) => ({ fulfillments: await fulfillmentsOf(db, orgId, (await findOrder(db, orgId, ref(c))).id) })));
+  // The one-click post-purchase offers a shopper took on the order (src/checkout/post-purchase.ts): read-only, oldest first.
+  app.get(`${org}/orders/:idOrNumber/post-purchase-offers`, read(async (_db, orgId, c) => ({
+    postPurchaseOffers: await listPostPurchaseOffers(db, orgId, (await findOrder(db, orgId, ref(c))).id),
+  })));
   app.get(`${org}/orders/:idOrNumber/fulfillment-orders`, read(async (_db, orgId, c) => {
     const order = await findOrder(db, orgId, ref(c));
     return { fulfillmentOrders: await fulfillmentOrdersOf(db, orgId, order) };
+  }));
+  app.get(`${org}/orders/:idOrNumber/fulfillment-eligibility`, read(async (_db, orgId, c) => {
+    const credential = credentialOf(c);
+    if (credential.app && !credential.app.scopes.has("read_orders")) {
+      throw new WriteError(403, "Reading fulfillment eligibility requires read_orders");
+    }
+    return getOrderFulfillmentEligibility(db, orgId, ref(c));
   }));
   app.get(`${org}/orders/:idOrNumber/packing-slip`, read(async (_db, orgId, c) => packingSlip(db, orgId, (await findOrder(db, orgId, ref(c))).id)));
   app.get(`${org}/orders/:idOrNumber/invoice`, async (c) => {
@@ -114,6 +128,14 @@ export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
     const given = body.expectedVersion ?? c.req.query("expectedVersion");
     return { idOrNumber: order.id, body, ...(given === undefined ? {} : { expectedVersion: kit.version(c, body) }) };
   }));
+  // A pre-order's remaining balance (src/orders/deferred-balance.ts): its schedules, and collecting one now.
+  app.get(`${org}/orders/:idOrNumber/payment-schedules`, read(async (_db, orgId, c) => paymentSchedulesOf(db, await findOrder(db, orgId, ref(c)))));
+  app.post(`${org}/orders/:idOrNumber/collect-balance`, write("cm.order.collect_balance", async (orgId, body, c) => {
+    assertKnownKeys(body, ["scheduleId"]);
+    const order = await findOrder(db, orgId, ref(c));
+    refuseImported(order);
+    return { idOrNumber: order.id, ...(body.scheduleId === undefined || body.scheduleId === null ? {} : { scheduleId: uuid(body.scheduleId, "scheduleId") }) };
+  }));
   app.post(`${org}/orders/:idOrNumber/close`, write("cm.order.close", async (orgId, _body, c) => ({ idOrNumber: (await findOrder(db, orgId, ref(c))).id })));
   app.post(`${org}/orders/:idOrNumber/open`, write("cm.order.open", async (orgId, _body, c) => ({ idOrNumber: (await findOrder(db, orgId, ref(c))).id })));
   app.post(`${org}/orders/:idOrNumber/status-links/revoke`, write("cm.order.revoke_status_links", async (orgId, _body, c) => ({ idOrNumber: (await findOrder(db, orgId, ref(c))).id })));
@@ -155,6 +177,15 @@ export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
     return { id: session(c), lineId: id(c, "lineId"), body };
   }));
   app.delete(`${org}/edit-sessions/:sessionId/discounts/:discountId`, write("cm.order_edit.remove_discount", async (_orgId, _body, c) => ({ id: session(c), discountId: id(c, "discountId") })));
+  app.post(`${org}/edit-sessions/:sessionId/shipping-lines`, write("cm.order_edit.add_shipping_line", async (_orgId, body, c) => {
+    addShippingLineInput(body);
+    return { id: session(c), body };
+  }));
+  app.patch(`${org}/edit-sessions/:sessionId/shipping-lines/:shippingLineId`, write("cm.order_edit.update_shipping_line", async (_orgId, body, c) => {
+    updateShippingLineInput(body);
+    return { id: session(c), shippingLineId: id(c, "shippingLineId"), body };
+  }));
+  app.delete(`${org}/edit-sessions/:sessionId/shipping-lines/:shippingLineId`, write("cm.order_edit.remove_shipping_line", async (_orgId, _body, c) => ({ id: session(c), shippingLineId: id(c, "shippingLineId") })));
   app.post(`${org}/edit-sessions/:sessionId/recalculate-tax`, write("cm.order_edit.recalculate_tax", async (_orgId, _body, c) => ({ id: session(c) })));
   app.post(`${org}/edit-sessions/:sessionId/discard`, write("cm.order_edit.discard", async (_orgId, _body, c) => ({ id: session(c) })));
   app.post(`${org}/edit-sessions/:sessionId/commit`, write("cm.order_edit.commit", async (orgId, body, c) => {
@@ -245,7 +276,10 @@ export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
   }));
 
   // ---- draft orders ----
-  app.get(`${org}/draft-orders`, read(async (_db, orgId) => listDrafts(db, orgId)));
+  app.get(`${org}/draft-orders`, read(async (_db, orgId, c) => {
+    const tag = c.req.query("tag")?.trim() || undefined;
+    return listDrafts(db, orgId, { tag });
+  }));
   app.get(`${org}/draft-orders/:draftId`, read(async (_db, orgId, c) => getDraft(db, orgId, id(c, "draftId"))));
   // The body may follow Shopify's DraftOrderInput (lineItems, shippingLine, appliedDiscount, purchasingEntity) or the engine's own shape; the planner stores the engine shape.
   const shopCurrency = async (orgId: string) => {

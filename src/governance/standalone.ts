@@ -7,7 +7,7 @@ import { govPolicy, shops } from "../db/schema.ts";
 import { logger } from "../ops/log.ts";
 import { actionDef, ACTIONS, currencyOfParams, isAction, isOwnerOnly } from "./actions.ts";
 import { paramsDigest } from "./canonical.ts";
-import { expireDue, findByKey, heldRequests, insertRequest, isRunnable, listRequests, openInBase, recordDecision, recordDenied, requireRequest, settleRequest } from "./ledger.ts";
+import { countRequests, expireDue, findByKey, heldRequests, insertRequest, isRunnable, listRequests, openInBase, recordDecision, recordDenied, requireRequest, settleRequest } from "./ledger.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { orgBound } from "./org-bound.ts";
 import { GovernanceError, isOwnerPerson, principalIdOf } from "./port.ts";
@@ -142,6 +142,9 @@ export function standaloneGovernance(db: Db, opts: { now?: () => Date } = {}): G
     async list(orgId, status) {
       await expireDue(db, orgId, "standalone", now());
       return listRequests(db, orgId, status);
+    },
+    async count(orgId, status) {
+      return countRequests(db, orgId, status, now());
     },
   });
 }

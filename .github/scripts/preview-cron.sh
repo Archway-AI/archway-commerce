@@ -41,7 +41,7 @@ failed=0
 last_status=000
 
 # The counts the log may show. Arrays (the sweep's `paid` and `unresolved` lists hold session ids) are shown as their length.
-COUNTS='if type == "object" then with_entries(select(.key | IN("released","closed","paid","unresolved","differences","announced","claimed","delivered","sent","skipped","failed","fannedOut","gone","removed","configured","examined","found","queued","sales","refunds")))
+COUNTS='if type == "object" then with_entries(select(.key | IN("released","closed","paid","unresolved","differences","announced","claimed","delivered","sent","skipped","failed","fannedOut","gone","removed","configured","examined","found","queued","sales","refunds","made","pruned","deferred")))
   | to_entries | map("\(.key)=\(if (.value | type) == "array" then (.value | length) elif (.value | type) == "number" then .value else "?" end)") | join(" ") else "unexpected body" end'
 
 # call <path>: prints the route, the status and the counts; the body is left in $tmp; returns 1 unless the status is 2xx.
@@ -105,6 +105,26 @@ fi
 if call /internal/cron/publish-scheduled; then
   if ! jq -e '(.announced | type == "number") and (.failed | type == "number" and . == 0)' "$tmp" >/dev/null 2>&1; then
     echo "::error::scheduled publishing could not announce an item, or answered in an unexpected shape" >&2
+    failed=1
+  fi
+else
+  failed=1
+fi
+# Scheduled store backups make one snapshot per shop whose schedule is due (the schedule row is the claim, so this caller makes none twice);
+# `failed` is the snapshots that could not be made. Fails closed on a body without the counts.
+if call /internal/cron/store-backups; then
+  if ! jq -e '(.made | type == "number") and (.failed | type == "number" and . == 0)' "$tmp" >/dev/null 2>&1; then
+    echo "::error::scheduled store backups could not make a snapshot, or answered in an unexpected shape" >&2
+    failed=1
+  fi
+else
+  failed=1
+fi
+# Bulk operations: the worker runs queued bulk queries and mutations. An operation that ends `failed` is the caller's (a lost scope, a bad line), not
+# the route's, so only the answer's shape decides; the route itself failing does.
+if call /internal/cron/bulk-operations; then
+  if ! jq -e '(.processed | type == "number") and (.failed | type == "number")' "$tmp" >/dev/null 2>&1; then
+    echo "::error::/internal/cron/bulk-operations answered in an unexpected shape" >&2
     failed=1
   fi
 else

@@ -2,6 +2,7 @@ import { useState, type CSSProperties, type ReactNode } from "react";
 import { BookOpen, Gift, Heart, ImageIcon, Lock, ShieldCheck, ShoppingBag, Sparkles, Star, Truck } from "lucide-react";
 import type { LegacyCheckoutTheme } from "../../../../../lib/settings-types.ts";
 import type { CheckoutBlock, Content, Slot } from "./checkout-blocks.ts";
+import type { MarketPreviewContext } from "./market-preview.ts";
 import { color, inkOn, STACKS, type Values } from "./theme-model.ts";
 
 export type PreviewPage = "Checkout" | "Thank you" | "Order status" | "Email";
@@ -82,9 +83,10 @@ function Discount({ field, secondary, border, accent }: { field: CSSProperties; 
   );
 }
 
-export function Preview({ v, shopName, blocks = [], savedBlocks = [], savedLogo = null, page = "Checkout", variants = {}, showError = false }: {
+export function Preview({ v, shopName, blocks = [], savedBlocks = [], savedLogo = null, page = "Checkout", variants = {}, showError = false, marketPreview = null }: {
   v: Record<keyof LegacyCheckoutTheme, string> & Partial<Values>; shopName: string; blocks?: CheckoutBlock[];
   showError?: boolean; savedBlocks?: CheckoutBlock[]; savedLogo?: string | null; page?: PreviewPage; variants?: Record<string, number>;
+  marketPreview?: MarketPreviewContext | null;
 }) {
   const approved = new Set<string>();
   for (const block of savedBlocks) {
@@ -176,7 +178,7 @@ export function Preview({ v, shopName, blocks = [], savedBlocks = [], savedLogo 
                 </div>
                 <div className="space-y-1.5">
                   <strong>Delivery</strong>
-                  <div style={field} className="px-2 py-1"><span className="block text-[10px]" style={{ color: muted }}>Country or region</span>United States</div>
+                  <div style={field} className="px-2 py-1"><span className="block text-[10px]" style={{ color: muted }}>Country or region</span>{marketPreview?.countryName ?? "United States"}</div>
                   <div className="grid grid-cols-2 gap-1.5">
                     <div style={field} className="p-1.5">First name</div><div style={field} className="p-1.5">Last name</div>
                   </div>
@@ -201,13 +203,18 @@ export function Preview({ v, shopName, blocks = [], savedBlocks = [], savedLogo 
               <strong>Order summary</strong>
               <div className="flex items-center gap-2">
                 <span className="grid size-8 place-items-center" style={field}><ShoppingBag size={15} aria-hidden /></span>
-                <span>Sample item</span><span className="ml-auto tabular-nums">$24.00</span>
+                <span>Sample item</span><span className="ml-auto tabular-nums">{marketPreview?.formattedPrice ?? "$24.00"}</span>
               </div>
               {page === "Checkout" && (
                 <Discount field={field} accent={accent} secondary={color(v.secondaryButtonColor ?? "", "#FFFFFF")}
                   border={color(v.secondaryButtonBorderColor ?? "", border)} />
               )}
-              <div className="flex justify-between border-t pt-3 font-semibold tabular-nums" style={{ borderColor: border }}><span>Total</span><span>$24.00</span></div>
+              <div className="space-y-0.5 border-t pt-3" style={{ borderColor: border }}>
+                <div className="flex justify-between font-semibold tabular-nums"><span>Total</span><span>{marketPreview?.formattedPrice ?? "$24.00"}</span></div>
+                {marketPreview?.taxNote && (
+                  <p className="text-[10px]" style={{ color: muted }}>{marketPreview.taxNote}</p>
+                )}
+              </div>
               {page === "Checkout" && slot("after_order_summary")}
             </div>
           </div>

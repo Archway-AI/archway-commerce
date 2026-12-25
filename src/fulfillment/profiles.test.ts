@@ -1,6 +1,7 @@
 // Shipping profiles (db/0831): the REST routes and their governed actions, a zone's profile, a variant's measurements and customs facts, the
 // static rates of a cart whose products sit in different profiles, tenant isolation under forced RLS, and db/0831's replay and constraints.
 import assert from "node:assert/strict";
+import type { ShippingOffer } from "../db/schema.ts";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
@@ -11,6 +12,7 @@ import { restrictedTestDatabase } from "../db/rls-test-support.ts";
 import { newCart, seedShop, testDatabase } from "../checkout/test-support.ts";
 import type { Shop } from "../checkout/test-support.ts";
 import { prepareCheckout } from "../checkout/start.ts";
+import { checkoutPage } from "../checkout/checkout-page.ts";
 import { orderWorld } from "../orders/test-support.ts";
 import type { Json, OrderWorld } from "../orders/test-support.ts";
 import { variantInput as rawVariantInput } from "../admin/input.ts";
@@ -224,6 +226,43 @@ describe("static rates for a cart across shipping profiles", () => {
     // Standard is the one name both offer: 1000 (general) + 700 (fragile).
     assert.deepEqual(options(await prepare([{ variant: shop.A, quantity: 1 }, { variant: mug, quantity: 2 }], US)), [["Standard", "1700"]]);
     await assert.rejects(prepare([{ variant: shop.A, quantity: 1 }, { variant: mug, quantity: 1 }], CA), /do not ship to CA/);
+  });
+
+  test("a mixed cart is two shipments, each with all of its rates; the page's picks are charged as one rate", async () => {
+    const start = async (shipmentRates?: Record<string, string>) => {
+      const cart = await newCart(shop, [{ variant: shop.A, quantity: 1 }, { variant: mug, quantity: 1 }], [], "ada@example.com", US);
+      return withOrg(shop.orgId, () => prepareCheckout(t.db, { paymentsShop: undefined }, cart.token, cart.key, { shipmentRates }));
+    };
+    const first = await start();
+    assert.equal(first.kind, "created");
+    const offer = (first as { checkout: { offer: ShippingOffer } }).checkout.offer;
+    assert.deepEqual(offer.shipments?.map((m) => [m.title, m.lineIds.length, m.options.map((o) => [o.title, o.amountMinor])]), [
+      ["Shipment 1 of 2", 1, [["Standard", "1000"], ["Express", "2500"]]],
+      ["Shipment 2 of 2", 1, [["Standard", "700"], ["Overnight", "4000"]]],
+    ]);
+    const [general, fragile] = offer.shipments!;
+    const picked = await start({ [general.groupKey]: general.options[1].id, [fragile.groupKey]: fragile.options[1].id });
+    const again = (picked as { checkout: { offer: ShippingOffer; shippingMinor: bigint } }).checkout;
+    assert.deepEqual(again.offer.options.map((o) => [o.title, o.amountMinor]), [["Express + Overnight", "6500"]]);
+    assert.deepEqual(again.offer.selectedShipmentRates, { [general.groupKey]: general.options[1].id, [fragile.groupKey]: fragile.options[1].id });
+    assert.equal(again.shippingMinor, 6500n);
+  });
+
+  test("a mixed cart keeps local pickup offered beside the shipments' one combined rate, and picks it on the page's list", async () => {
+    const pickup = (await t.pool.query("insert into base.cm__shipping_rates (org_id, id, zone_id, name, kind, amount_minor, position) values ($1, gen_random_uuid(), null, 'Pick up in store', 'pickup', 0, 0) returning id", [shop.orgId])).rows[0].id;
+    try {
+      const out = await prepare([{ variant: shop.A, quantity: 1 }, { variant: mug, quantity: 1 }], US);
+      const c = (out as { checkout: Parameters<typeof checkoutPage>[0]["checkout"] }).checkout;
+      assert.equal(c.offer?.shipments?.length, 2);
+      assert.deepEqual(c.offer?.options.map((o) => [o.title, o.kind, o.amountMinor]), [["Standard", "flat", "1700"], ["Pick up in store", "pickup", "0"]], "the combined rate is charged by default, pickup is offered beside it");
+      const html = checkoutPage({
+        checkout: c, clientSecret: "cs_test_secret", sessionId: "cs_test", publishableKey: "pk_test", storefrontUrl: "https://shop.example",
+        context: { shopName: "Test shop", policies: [], images: new Map(), legacy: new Map() }, countries: ["US"],
+      });
+      assert.match(html, /data-shipments="1"[\s\S]*id="shipping-options"/, "the page lists the session's options (the shipments' rate, or pickup) below the shipments");
+    } finally {
+      await t.pool.query("delete from base.cm__shipping_rates where org_id = $1 and id = $2", [shop.orgId, pickup]);
+    }
   });
 });
 

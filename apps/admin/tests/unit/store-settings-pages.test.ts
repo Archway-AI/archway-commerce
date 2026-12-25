@@ -5,9 +5,10 @@ import LanguagesPage from "../../src/app/(admin)/settings/languages/page.tsx";
 import SalesChannelsPage from "../../src/app/(admin)/settings/sales-channels/page.tsx";
 import PreferencesPage from "../../src/app/(admin)/settings/sales-channels/preferences/page.tsx";
 import CustomerPrivacyPage from "../../src/app/(admin)/settings/customer-privacy/page.tsx";
+import PlatformSettingsPage from "../../src/app/(admin)/settings/archway/[page]/page.tsx";
 
 const { read, session } = vi.hoisted(() => ({ read: vi.fn(), session: vi.fn() }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ refresh: vi.fn() }) }));
 vi.mock("../../src/lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: session }));
 
@@ -64,7 +65,9 @@ describe("store settings", () => {
   });
 
   it("shows the configured storefront address on the Online Store row", async () => {
-    read.mockResolvedValue({ ok: true, data: { primary: "store.example.com", domains: [] } });
+    read.mockImplementation(async (_session: unknown, path: string) => path.startsWith("/channels")
+      ? { ok: true, data: { channels: [{ id: null, handle: "online_store", name: "Online Store", kind: "online_store", enabled: true, autoPublish: true, builtIn: true, publishedProductCount: 3, feed: null }] } }
+      : { ok: true, data: { primary: "store.example.com", domains: [] } });
     const out = html(await SalesChannelsPage());
     expect(out).toContain("store.example.com");
     expect(out).toContain("Storefront at store.example.com");
@@ -96,11 +99,37 @@ describe("store settings", () => {
 
   it("distinguishes a missing policy and storefront address from a failed read", async () => {
     read.mockResolvedValueOnce({ ok: true, data: { policies: [] } });
+    read.mockResolvedValueOnce({ ok: true, data: {} });
     expect(html(await CustomerPrivacyPage())).toContain("No policy set");
-    read.mockResolvedValueOnce({ ok: true, data: { primary: null, shopDomain: "api.example.com", domains: [] } });
+    read.mockReset();
+    read.mockImplementation(async (_session: unknown, path: string) => path.startsWith("/channels")
+      ? { ok: true, data: { channels: [{ id: null, handle: "online_store", name: "Online Store", kind: "online_store", enabled: true, autoPublish: true, builtIn: true, publishedProductCount: 3, feed: null }] } }
+      : { ok: true, data: { primary: null, shopDomain: "api.example.com", domains: [] } });
     const out = html(await SalesChannelsPage());
     expect(out).toContain("Storefront domain: Not set");
     expect(out).not.toContain("api.example.com");
+  });
+
+  it("shows media storage readiness on the Media settings page", async () => {
+    const base = {
+      id: "media", group: "platform", title: "Media", hint: "", href: "/settings/archway/media",
+      settings: { "media.storage": "vercel_blob" }, secrets: {}, destinations: {}, destinationFields: {}, sections: [],
+    };
+    read.mockResolvedValueOnce({
+      ok: true,
+      data: { ...base, status: { usesDeploymentDefault: false, storage: "vercel_blob", problem: "Media storage vercel_blob is chosen but media.blobToken is not set (docs/media.md)." } },
+    });
+    const bad = html(await PlatformSettingsPage({ params: Promise.resolve({ page: "media" }) }));
+    expect(bad).toContain("Needs attention");
+    expect(bad).toContain("media.blobToken is not set");
+
+    read.mockResolvedValueOnce({
+      ok: true,
+      data: { ...base, status: { usesDeploymentDefault: false, storage: "vercel_blob", problem: null } },
+    });
+    const ok = html(await PlatformSettingsPage({ params: Promise.resolve({ page: "media" }) }));
+    expect(ok).toContain("Ready");
+    expect(ok).toContain("Uploads go to vercel_blob.");
   });
 
   for (const page of [LocationsPage, LanguagesPage, SalesChannelsPage, PreferencesPage, CustomerPrivacyPage]) {

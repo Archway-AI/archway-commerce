@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { eq } from "drizzle-orm";
 import pg from "pg";
 import { seedShop, testDatabase } from "../checkout/test-support.ts";
-import { govKeys, inventoryAdjustments, inventoryLevels, locations, media, products, shopDomains, shops, variants } from "../db/schema.ts";
+import { govKeys, inventoryAdjustments, inventoryLevels, locations, media, products, shopDomains, shops, taxonomyCategories, variants } from "../db/schema.ts";
 import { ADMIN_SESSION_HEADER } from "../governance/auth.ts";
 import { createKey, revokeKey } from "../governance/keys.ts";
 import { setLogSink } from "../ops/log.ts";
@@ -109,6 +109,7 @@ test("routed Admin product reads check the key once per request and bind one tra
     app.request(`/admin/v1/orgs/${org}/${path}`, { headers: { authorization: "Bearer " + key } });
   const row = (p: typeof tee) => ({
     id: p.id, handle: p.handle, title: p.title, vendor: "", productType: "", status: "active",
+    discountable: true,
     tags: [], categoryId: null, version: p.version, updatedAt: p.updatedAt.toISOString(),
   });
   const variant = (v: Pick<typeof A, "id" | "title">, priceMinor: string, onHand: number | null) => ({
@@ -149,4 +150,65 @@ test("routed Admin product reads check the key once per request and bind one tra
   assert.equal((await get("products")).status, 200);
   await revokeKey(db, orgId, staff.id);
   assert.equal((await get("products")).status, 401);
+});
+
+test("GET /products returns taxonomy category labels within two queries and supports sort=created_desc pagination", async (t) => {
+  t.after(setLogSink(() => {}));
+  const { db, drop } = await testDatabase("product_reads_sort_cat");
+  t.after(drop);
+  const { orgId } = await seedShop(db);
+  const [tee] = await db.select().from(products).where(eq(products.orgId, orgId));
+
+  await db.insert(taxonomyCategories).values([
+    { orgId, id: "me", name: "Media", parentId: null },
+    { orgId, id: "me-1", name: "Books", parentId: "me" },
+    { orgId, id: "me-1-1", name: "Children's Books", parentId: "me-1" },
+  ]);
+
+  const oldestAt = new Date("2026-01-01T00:00:00.000Z");
+  const tiedAt = new Date("2026-06-01T12:00:00.000Z");
+  const newestAt = new Date("2026-12-01T12:00:00.000Z");
+
+  await db.update(products).set({ createdAt: oldestAt, categoryId: "me-1-1" }).where(eq(products.id, tee.id));
+  const idA = "01900000-0000-7000-8000-000000000001";
+  const idB = "01900000-0000-7000-8000-000000000002";
+  const idNewest = "01900000-0000-7000-8000-000000000003";
+  await db.insert(products).values([
+    { orgId, id: idA, legacyId: 201n, handle: "tied-a", title: "Tied A", categoryId: "me", createdAt: tiedAt },
+    { orgId, id: idB, legacyId: 202n, handle: "tied-b", title: "Tied B", categoryId: null, createdAt: tiedAt },
+    { orgId, id: idNewest, legacyId: 203n, handle: "newest", title: "Newest", categoryId: "me-1", createdAt: newestAt },
+  ]);
+
+  const staff = await createKey(db, { orgId, kind: "person", role: "staff", display: "Staff" });
+  const app = await createShopApp(db, { env: {} });
+  const get = (path: string) =>
+    app.request(`/admin/v1/orgs/${orgId}/${path}`, { headers: { authorization: "Bearer " + staff.key } });
+
+  // Single-transaction 2-query invariant stays intact with taxonomy category join + full path.
+  const firstPage = await checkProductRead(() => get("products?sort=created_desc&first=2"), 2);
+  assert.deepEqual(firstPage.products.map((p: { handle: string }) => p.handle), ["newest", "tied-b"]);
+  assert.equal(firstPage.products[0].categoryId, "me-1");
+  assert.equal(firstPage.products[0].categoryName, "Books");
+  assert.equal(firstPage.products[0].categoryFullName, "Media > Books");
+  assert.equal(firstPage.products[1].categoryId, null);
+  assert.equal("categoryName" in firstPage.products[1], false);
+  assert.equal("categoryFullName" in firstPage.products[1], false);
+  assert.equal(firstPage.pageInfo.hasNextPage, true);
+  assert.equal(firstPage.pageInfo.nextCursor, idB);
+
+  // Keyset cursor walks tied createdAt timestamps cleanly in id-desc order without skipping or duplicating.
+  const secondPageRes = await get(`products?sort=created_desc&first=2&after=${firstPage.pageInfo.nextCursor}`);
+  assert.equal(secondPageRes.status, 200);
+  const secondPage = await secondPageRes.json();
+  assert.deepEqual(secondPage.products.map((p: { handle: string }) => p.handle), ["tied-a", "tee"]);
+  assert.equal(secondPage.products[0].categoryName, "Media");
+  assert.equal(secondPage.products[0].categoryFullName, "Media");
+  assert.equal(secondPage.products[1].categoryName, "Children's Books");
+  assert.equal(secondPage.products[1].categoryFullName, "Media > Books > Children's Books");
+  assert.deepEqual(secondPage.pageInfo, { hasNextPage: false, nextCursor: null });
+
+  // Ascending created order and invalid sort rejection.
+  const ascPage = await (await get("products?sort=created_asc&first=10")).json();
+  assert.deepEqual(ascPage.products.map((p: { handle: string }) => p.handle), ["tee", "tied-a", "tied-b", "newest"]);
+  assert.equal((await get("products?sort=invalid")).status, 400);
 });

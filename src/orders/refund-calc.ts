@@ -625,7 +625,7 @@ export type TenderGiftSale = {
 
 export type SuggestedTransaction = {
   kind: "REFUND";
-  gateway: "gift_card" | "stripe" | "replacement_gift_card";
+  gateway: "gift_card" | "store_credit" | "stripe" | "replacement_gift_card";
   parentTransactionId: string | null;
   giftCardId?: string;
   amountMinor: string;
@@ -637,7 +637,7 @@ export const transactionMinor = (tx: RefundTransactionInput, currency: string, i
   ? parseDecimalMinor(tx.amount, currency, `transactions[${index}].amount`, { allowZero: false })
   : BigInt(tx.amountMinor!);
 
-const GATEWAYS = new Set<string>(["gift_card", "stripe", "replacement_gift_card"]);
+const GATEWAYS = new Set<string>(["gift_card", "store_credit", "stripe", "replacement_gift_card"]);
 
 /**
  * Checks the transactions that name a tender (Shopify OrderTransactionInput `gateway`, `parentId`) against `plan`, the allocation the refund will
@@ -669,11 +669,12 @@ export function checkRequestedTenders(transactions: RefundTransactionInput[], pl
   });
 }
 
-/** Computes suggested refund transactions in exact tender allocation order: active gift cards -> Stripe -> replacement gift card. */
+/** Computes suggested refund transactions in exact tender allocation order: active gift cards -> store credit -> Stripe -> replacement gift card. */
 export function computeSuggestedTransactions(
   amountMinor: bigint,
   giftSales: TenderGiftSale[],
   stripe: { transactionId: string | null; availableMinor: bigint } | null,
+  storeCredit: { transactionId: string | null; availableMinor: bigint; usable: boolean } | null = null,
 ): SuggestedTransaction[] {
   if (amountMinor <= 0n) return [];
   let remaining = amountMinor;
@@ -688,7 +689,7 @@ export function computeSuggestedTransactions(
     }
     const take = remaining < sale.availableMinor ? remaining : sale.availableMinor;
     if (take <= 0n) continue;
-    remaining -= take;
+    remaining = subtractMinor(remaining, take);
     out.push({
       kind: "REFUND",
       gateway: "gift_card",
@@ -697,6 +698,20 @@ export function computeSuggestedTransactions(
       amountMinor: String(take),
       maximumRefundableMinor: String(sale.availableMinor),
     });
+  }
+
+  if (remaining > 0n && storeCredit?.usable && storeCredit.availableMinor > 0n) {
+    const take = remaining < storeCredit.availableMinor ? remaining : storeCredit.availableMinor;
+    if (take > 0n) {
+      remaining = subtractMinor(remaining, take);
+      out.push({
+        kind: "REFUND",
+        gateway: "store_credit",
+        parentTransactionId: storeCredit.transactionId,
+        amountMinor: String(take),
+        maximumRefundableMinor: String(storeCredit.availableMinor),
+      });
+    }
   }
 
   if (remaining > 0n) {

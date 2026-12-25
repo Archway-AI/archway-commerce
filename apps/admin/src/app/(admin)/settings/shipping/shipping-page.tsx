@@ -5,11 +5,16 @@ import type { SessionData } from "../../../../lib/session.ts";
 import { FulfillmentServicesCard } from "./fulfillment-services-card.tsx";
 import { loadFulfillmentServices } from "./fulfillment-services-data.ts";
 import { ManagedShippingCard } from "./managed-shipping-card.tsx";
+import { SavedPackagesCard } from "./saved-packages-card.tsx";
+import { ShippingProfilesCard } from "./shipping-profiles-card.tsx";
+import { loadSavedPackages, loadShippingProfiles } from "./shipping-profiles-data.ts";
 import { loadManagedShipping, loadShipping, locationsSummary } from "./shipping-data.ts";
 
 /** Shipping profiles and pickup options open their own detail pages. */
 export async function ShippingAndDelivery({ session }: { session: SessionData }) {
-  const [{ shipping, locations }, services, managed] = await Promise.all([loadShipping(session), loadFulfillmentServices(session), loadManagedShipping(session)]);
+  const [{ shipping, locations }, services, managed, profiles, packages] = await Promise.all([
+    loadShipping(session), loadFulfillmentServices(session), loadManagedShipping(session), loadShippingProfiles(session), loadSavedPackages(session),
+  ]);
   // Settings are a person's screens (settingsSession refuses agents); the engine has the last word on each write.
   const canWrite = session.principal.role === "owner" || session.principal.role === "staff";
   if (!shipping.ok) return <SettingsFrame title="Shipping and delivery"><LoadError what="The shipping settings" /></SettingsFrame>;
@@ -25,6 +30,8 @@ export async function ShippingAndDelivery({ session }: { session: SessionData })
           </SummaryList>
         </div>
       </SectionCard>
+      <ShippingProfilesCard profiles={profiles.ok ? profiles.data : null} canWrite={canWrite} />
+      <SavedPackagesCard packages={packages.ok ? packages.data : null} canWrite={canWrite} />
       <SectionCard title="Additional delivery methods">
         <SummaryList>
           <SummaryRow label="Pickup in store" value="Let customers collect their orders from you" aside={pickupOn ? "On" : "Off"} href="/settings/shipping/pickup" />

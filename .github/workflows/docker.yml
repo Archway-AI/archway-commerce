@@ -21,6 +21,7 @@ on:
       - apps/admin/src/app/api/health/**
       - src/auth/console-oidc.ts
       - src/governance/staff-roles.ts
+      - console-app.manifest.json
       - .github/workflows/docker.yml
   push:
     branches: [main, m1/v1]

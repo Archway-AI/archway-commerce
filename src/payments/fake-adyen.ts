@@ -23,7 +23,7 @@ type FakePayment = {
 export type FakeAdyenRequest = { method: string; path: string; url: string; headers: Record<string, string>; raw: string; idempotencyKey: string | null; apiKey: boolean;
   body: Record<string, unknown> | null };
 export type FakeFault = { status: number; body?: unknown } | { hangMs: number } | { malformed: true };
-export type FakeMitOutcome = { resultCode: "Authorised" | "Refused" | "ChallengeShopper" | "Pending"; refusalReasonCode?: string };
+export type FakeMitOutcome = { resultCode: string; refusalReasonCode?: string };
 export type NotificationInput = {
   eventCode: string; pspReference: string; originalReference?: string; merchantReference?: string; amount?: WireAmount;
   success?: boolean; eventDate?: string; additionalData?: Record<string, string>; merchantAccountCode?: string;
@@ -222,8 +222,9 @@ export class FakeAdyen {
     if (path === "/payments") {
       const amount = amountOf(body.amount);
       const method = body.paymentMethod as { storedPaymentMethodId?: string } | undefined;
-      if (!amount || typeof body.reference !== "string" || body.shopperInteraction !== "ContAuth" || body.recurringProcessingModel !== "Subscription" ||
-        typeof body.shopperReference !== "string" || !method?.storedPaymentMethodId) return bad("Not a stored-method ContAuth payment");
+      if (!amount || typeof body.reference !== "string" || typeof body.returnUrl !== "string" || !/^https?:\/\//.test(body.returnUrl)
+        || body.shopperInteraction !== "ContAuth" || body.recurringProcessingModel !== "Subscription"
+        || typeof body.shopperReference !== "string" || !method?.storedPaymentMethodId) return bad("Not a stored-method ContAuth payment");
       const token = this.tokens.get(`${body.shopperReference}/${method.storedPaymentMethodId}`);
       if (!token) return bad("Unknown stored payment method");
       const outcome = this.mitOutcomes.shift() ?? { resultCode: "Authorised" };

@@ -70,7 +70,7 @@ export function MetricsStrip({
           <DropdownMenuContent align="start" className="min-w-36">
             {ranges.map((r) => (
               <DropdownMenuItem key={r.key} asChild>
-                <Link href={hrefFor(r.key)}>{r.label}</Link>
+                <Link href={hrefFor(r.key)} prefetch={false}>{r.label}</Link>
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>

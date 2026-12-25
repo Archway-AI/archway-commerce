@@ -1,3 +1,4 @@
+import { TAX_CODE_PATTERN } from "../tax/product-tax-code.ts";
 import { MAX_RICH_TEXT_CHARS, MAX_STORED_RICH_TEXT_CHARS, sanitizeHtml } from "./sanitize.ts";
 import type { RichTextProfile } from "./sanitize.ts";
 
@@ -188,14 +189,22 @@ const descriptions = { description: optional(richText), descriptionHtml: optiona
 const seoReader: Read<{ title: string | null | undefined; description: string | null | undefined }> = (value, field) =>
   fields(object(value, field), { title: optional(nullable(text)), description: optional(nullable(text)) }, { prefix: field });
 
+/** A provider tax code (db/0883): surrounding spaces are dropped, an empty code clears it. */
+const taxCode: Read<string | null> = (value, field) => {
+  const code = text(value, field).trim();
+  if (!code) return null;
+  if (!TAX_CODE_PATTERN.test(code)) throw new UserError(400, `${field} must be 1 to 64 letters, digits, or . _ : - (like txcd_99999999 or P0000000)`, { field });
+  return code;
+};
+
 const productStatus = oneOf("active", "draft", "archived", "unlisted");
 
 export const productInput = (input: Input, opts?: FieldsOptions) => {
   const { seo, ...rest } = fields({ ...input, isGiftCard: input.isGiftCard ?? input.giftCard }, {
     ...content, ...descriptions, vendor: optional(text), productType: optional(text),
     tags: optional(list(nonempty)), status: optional((value, field) => productStatus(typeof value === "string" ? value.toLowerCase() : value, field)),
-    categoryId: optional(nullable(nonempty)), shopifyId: optional(nonempty), isGiftCard: optional(bool), isFinalSale: optional(bool),
-    publishDate: optional(nullable(publishDate)), seo: optional(seoReader),
+    categoryId: optional(nullable(nonempty)), shopifyId: optional(nonempty), isGiftCard: optional(bool), isFinalSale: optional(bool), discountable: optional(bool),
+    taxCode: optional(nullable(taxCode)), publishDate: optional(nullable(publishDate)), seo: optional(seoReader),
   }, { ...opts, allow: [...(opts?.allow ?? []), "giftCard"] });
   return { ...rest, seoTitle: seo?.title, seoDescription: seo?.description };
 };

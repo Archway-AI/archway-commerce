@@ -6,6 +6,7 @@ import type { Query } from "../admin/list-filters.ts";
 import { REDIRECT_HEADERS } from "../content/redirect-csv.ts";
 import { listRedirectPage } from "../content/redirects.ts";
 import type { Db } from "../db/client.ts";
+import { withOrg } from "../db/org-scope.ts";
 import { credentialOf } from "../governance/auth.ts";
 import { mayReadPersonalData } from "../governance/pii.ts";
 import { orderListFilters } from "../orders/queries.ts";
@@ -44,16 +45,18 @@ const exportsByResource: Record<string, (db: Db, orgId: string, q: Query) => Csv
 // Every private export is refused to a reader without the customer_pii scope above, so the orders filters may search personal data.
 const privateExports = new Set(["customers", "gift-cards", "orders"]);
 
-function csvStream(csv: Csv) {
+// The body is pulled and cancelled after the route handler has returned, outside the request's scope. Under forced tenant row-level security a
+// statement with no org bound sees no rows, so each pull and the cancel bind the org again.
+function csvStream(orgId: string, csv: Csv) {
   const encoder = new TextEncoder();
   return new ReadableStream<Uint8Array>({
     start(controller) { controller.enqueue(encoder.encode(csvLine(csv.headers))); },
-    async pull(controller) {
+    pull: (controller) => withOrg(orgId, async () => {
       const next = await csv.rows.next();
       if (next.done) controller.close();
       else controller.enqueue(encoder.encode(csvLine(next.value)));
-    },
-    async cancel() { await csv.rows.return(undefined); },
+    }),
+    cancel: () => withOrg(orgId, async () => { await csv.rows.return(undefined); }),
   });
 }
 
@@ -65,8 +68,8 @@ export function registerCsvExports(app: Hono, db: Db): void {
       }
       try {
         const orgId = uuid(c.req.param("orgId"), "orgId");
-        const csv = await build(db, orgId, (key) => c.req.query(key));
-        return new Response(csvStream(csv), { headers: {
+        const csv = await withOrg(orgId, () => build(db, orgId, (key) => c.req.query(key)));
+        return new Response(csvStream(orgId, csv), { headers: {
           "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="${resource}.csv"`, "cache-control": "private, no-store",
         } });
       } catch (error) {

@@ -1,15 +1,34 @@
 "use client";
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import Link from "next/link";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
+import { Check as CheckIcon, Copy, CopyPlus, Share2 } from "lucide-react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../components/governed-notice.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../components/page.tsx";
 import { ResourcePicker } from "../../../components/resource-picker.tsx";
+import { SaveBar } from "../../../components/save-bar.tsx";
 import { Card } from "../../../components/ui.tsx";
-import { ConfirmDialog } from "../../../components/ui/dialog.tsx";
+import {
+  ConfirmDialog,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "../../../components/ui/dialog.tsx";
+import { Button } from "../../../components/ui/button.tsx";
 import { Input } from "../../../components/ui/input.tsx";
 import { SimpleSelect } from "../../../components/ui/select.tsx";
-import { blankDiscount, buildDiscountPayload, discountStateFrom, type DiscountFormState } from "../../../lib/discount-form.ts";
+import {
+  blankDiscount,
+  buildDiscountPayload,
+  discountShareUrl,
+  discountStateFrom,
+  duplicateDiscountState,
+  type DiscountFormState,
+} from "../../../lib/discount-form.ts";
 import type { DiscountView } from "../../../lib/engine-types.ts";
 import type { DiscountType } from "./discount-info.ts";
 
@@ -56,16 +75,25 @@ export function DiscountForm({
   mode,
   type,
   discount,
+  duplicateFrom,
+  storefrontDomain,
   currency,
 }: {
   mode: "create" | "edit";
   /** Which of the four discount types this page makes or edits. */
   type: DiscountType;
   discount?: DiscountView | undefined;
+  duplicateFrom?: DiscountView | undefined;
+  storefrontDomain?: string | null | undefined;
   currency: string;
 }) {
   const router = useRouter();
-  const [s, setS] = useState<DiscountFormState>(() => (discount ? discountStateFrom(discount, currency) : blankDiscount(type)));
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const makeInitial = (): DiscountFormState =>
+    discount ? discountStateFrom(discount, currency) : duplicateFrom ? duplicateDiscountState(duplicateFrom, currency) : blankDiscount(type);
+  const [savedState, setSavedState] = useState<DiscountFormState>(makeInitial);
+  const [savedActive, setSavedActive] = useState(discount?.active ?? true);
+  const [s, setS] = useState<DiscountFormState>(savedState);
   const set = (patch: Partial<DiscountFormState>) => setS((p) => ({ ...p, ...patch }));
   const [active, setActive] = useState(discount?.active ?? true);
   const [version, setVersion] = useState(discount?.version ?? 1);
@@ -73,6 +101,19 @@ export function DiscountForm({
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const [conflict, setConflict] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [promoteOpen, setPromoteOpen] = useState(false);
+  const [redirectPath, setRedirectPath] = useState("");
+  const [copiedShare, setCopiedShare] = useState(false);
+
+  const dirty = Boolean(duplicateFrom) || active !== savedActive || JSON.stringify(s) !== JSON.stringify(savedState);
+  const shareUrl = discountShareUrl(storefrontDomain, s.code || discount?.code, redirectPath);
+
+  function handleDiscard() {
+    setS(savedState);
+    setActive(savedActive);
+    setFeedback(null);
+    setConflict(false);
+  }
 
   const isConflict = (res: { status: number; error: string | null }) => res.status === 409 || /version|changed since/i.test(res.error ?? "");
   const scopeOptions = [{ value: "products", label: "Specific products" }, { value: "collections", label: "Specific collections" }];
@@ -109,6 +150,8 @@ export function DiscountForm({
           setFeedback({ kind: "error", message: res.error ?? "Failed to update discount." });
         } else {
           setVersion(res.data.version);
+          setSavedState(s);
+          setSavedActive(active);
           setFeedback({ kind: "ok", message: "Discount saved." });
           router.refresh();
         }
@@ -145,7 +188,16 @@ export function DiscountForm({
 
   const isCode = s.method === "code";
   return (
-    <form onSubmit={handleSubmit} className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+    <div className="space-y-4">
+      <SaveBar
+        dirty={dirty}
+        saving={busy === "save"}
+        onSave={() => formRef.current?.requestSubmit()}
+        onDiscard={handleDiscard}
+        note="Unsaved discount"
+        action="cm.discount.save"
+      />
+      <form ref={formRef} onSubmit={handleSubmit} className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
       <ConfirmDialog
         open={confirmDelete}
         onOpenChange={setConfirmDelete}
@@ -156,6 +208,78 @@ export function DiscountForm({
         busy={busy === "delete"}
         onConfirm={() => void handleDelete()}
       />
+      <Dialog open={promoteOpen} onOpenChange={setPromoteOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Promote discount</DialogTitle>
+            <DialogDescription>Share a link that applies this discount automatically when shoppers visit your store.</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 px-4 py-4 text-[13px]">
+            {isCode ? (
+              shareUrl ? (
+                <>
+                  <label className="block text-xs font-medium text-fg">
+                    Optional landing path
+                    <input
+                      type="text"
+                      value={redirectPath}
+                      onChange={(e) => setRedirectPath(e.target.value)}
+                      placeholder="/collections/all"
+                      className={`${inputCls} mt-1 font-mono`}
+                    />
+                  </label>
+                  <div>
+                    <p className="mb-1 text-xs font-medium text-fg">Shareable link</p>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        readOnly
+                        aria-label="Shareable discount link"
+                        value={shareUrl}
+                        className={`${inputCls} font-mono text-xs`}
+                      />
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(shareUrl).catch(() => {});
+                          setCopiedShare(true);
+                          setTimeout(() => setCopiedShare(false), 1800);
+                        }}
+                      >
+                        {copiedShare ? <CheckIcon className="mr-1 size-3.5" aria-hidden /> : <Copy className="mr-1 size-3.5" aria-hidden />}
+                        {copiedShare ? "Copied" : "Copy"}
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <p className="text-xs text-muted">
+                  Configure a primary storefront domain in{" "}
+                  <Link href="/settings/domains" className="font-medium text-fg underline underline-offset-4">
+                    Settings &gt; Domains
+                  </Link>{" "}
+                  to generate a shareable discount URL.
+                </p>
+              )
+            ) : (
+              <p className="text-xs text-muted">
+                Automatic discounts apply directly in the shopper&apos;s cart without a code. You can also build a direct
+                buy link under{" "}
+                <Link href="/checkout-links/new" className="font-medium text-fg underline underline-offset-4">
+                  Checkout links
+                </Link>
+                .
+              </p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="secondary" onClick={() => setPromoteOpen(false)}>
+              Close
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <div className="space-y-4">
         <GovernedFeedback feedback={feedback} />
         {conflict && (
@@ -324,8 +448,34 @@ export function DiscountForm({
             <p className="font-medium text-fg">{isCode ? s.code.trim().toUpperCase() || "No discount code yet" : s.title.trim() || "No title yet"}</p>
             <div><p className="text-muted">Type</p><p className="text-fg">{typeName}</p><p className="text-xs text-muted">{{ product: "Product discount", order: "Order discount", bxgy: "Product discount", shipping: "Shipping discount" }[s.type]}</p></div>
             <div><p className="text-muted">Details</p><ul className="list-disc pl-4 text-fg">{details(s).map((d) => <li key={d}>{d}</li>)}</ul></div>
+            {mode === "edit" && discount && (
+              <div className="border-t border-line pt-2.5">
+                <p className="text-muted">Performance</p>
+                <p className="text-fg">Used {discount.usedCount} {discount.usedCount === 1 ? "time" : "times"}</p>
+                <Link href="/reports/sales-by-discount" className="mt-1 inline-block text-xs font-medium text-fg underline underline-offset-4">
+                  View sales by discount report
+                </Link>
+              </div>
+            )}
           </div>
         </Card>
+        {mode === "edit" && discount && (
+          <Card title="Actions">
+            <div className="flex flex-wrap gap-2">
+              <Link
+                href={`/discounts/new?type=${encodeURIComponent(s.type)}&from=${encodeURIComponent(discount.id)}`}
+                className={BUTTON_SECONDARY}
+              >
+                <CopyPlus className="mr-1.5 size-3.5" aria-hidden />
+                Duplicate
+              </Link>
+              <button type="button" onClick={() => setPromoteOpen(true)} className={BUTTON_SECONDARY}>
+                <Share2 className="mr-1.5 size-3.5" aria-hidden />
+                Promote
+              </button>
+            </div>
+          </Card>
+        )}
         {mode === "edit" && (
           <Card title="Status">
             <Check checked={active} onChange={setActive}>Active</Check>
@@ -343,5 +493,6 @@ export function DiscountForm({
         </div>
       </div>
     </form>
+    </div>
   );
 }

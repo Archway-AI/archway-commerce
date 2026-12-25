@@ -122,12 +122,61 @@ export function transferUpdateInput(input: Input) {
   return parsed;
 }
 
+const whole = (value: unknown, field: string): number => {
+  const n = int32(value, field);
+  if (n < 0) throw new WriteError(400, `${field} must be 0 or more`);
+  return n;
+};
+/**
+ * What one received line carries: `quantity` (accepted, or rejected under reason REJECTED) and, beside it, `damaged` and `qualityControl` units, which land
+ * in the level's unavailable buckets. All three default to 0 and together they must be at least 1.
+ */
+export const receiptCounts = { quantity: optional(whole), damaged: optional(whole), qualityControl: optional(whole) };
+export function receiptLine<T extends { quantity?: number; damaged?: number; qualityControl?: number }>(line: T, field = "lineItems") {
+  const out = { ...line, quantity: line.quantity ?? 0, damaged: line.damaged ?? 0, qualityControl: line.qualityControl ?? 0 };
+  if (out.quantity + out.damaged + out.qualityControl < 1) throw new WriteError(400, `${field} must receive at least 1 unit: quantity, damaged or qualityControl`);
+  return out;
+}
+
 export const transferReceiveInput = (input: Input) => {
   const parsed = fields(input, {
-    lineItems: optional(list((value, field) => fields(object(value, field), { transferLineItemId: uuid, quantity: positive, reason: optional(oneOf("ACCEPTED", "REJECTED")) }, { prefix: field }))),
+    lineItems: optional(list((value, field) => receiptLine(fields(object(value, field), { transferLineItemId: uuid, ...receiptCounts, reason: optional(oneOf("ACCEPTED", "REJECTED")) }, { prefix: field }), field))),
   }, { allow: ["expectedVersion"] });
   if (parsed.lineItems && new Set(parsed.lineItems.map((l) => l.transferLineItemId)).size !== parsed.lineItems.length) {
     throw new WriteError(400, "lineItems may name each transfer line once");
   }
   return parsed;
 };
+
+// InventoryShipmentCreateInput: {movementId -> the transfer in the path, lineItems [{inventoryItemId, quantity}], trackingInput {trackingNumber, company, trackingUrl, arrivesAt}}.
+// Here the tracking fields are flat and the lines are `lines`, shaped on the transfer routes of this API.
+const trackingText = (max: number) => (value: unknown, field: string): string => {
+  const v = readers.nonempty(value, field);
+  if (v.length > max) throw new WriteError(400, `${field} must be at most ${max} characters`);
+  return v;
+};
+export function shipmentCreateInput(input: Input) {
+  const parsed = fields(input, {
+    lines: list((value, field) => fields(object(value, field), { inventoryItemId: uuid, quantity: positive }, { prefix: field })),
+    trackingNumber: optional(trackingText(200)), trackingCompany: optional(trackingText(200)), trackingUrl: optional(trackingText(2000)), estimatedArrivalAt: optional(text),
+  });
+  if (!parsed.lines.length) throw new WriteError(400, "lines must not be empty");
+  if (parsed.lines.length > MAX_CHANGES) throw new WriteError(400, `lines may have at most ${MAX_CHANGES} entries`);
+  if (new Set(parsed.lines.map((l) => l.inventoryItemId)).size !== parsed.lines.length) throw new WriteError(400, "lines may name each inventory item once");
+  if (parsed.estimatedArrivalAt !== undefined && Number.isNaN(Date.parse(parsed.estimatedArrivalAt))) throw new WriteError(400, "estimatedArrivalAt must be a date and time");
+  return parsed;
+}
+
+/** Receiving a shipment: per shipment line, how many units arrived `accepted`, `rejected`, `damaged` or held for `qualityControl`. With no lines, everything outstanding is accepted. */
+export function shipmentReceiveInput(input: Input) {
+  const parsed = fields(input, {
+    lines: optional(list((value, field) => {
+      const l = fields(object(value, field), { shipmentLineId: uuid, accepted: optional(whole), rejected: optional(whole), damaged: optional(whole), qualityControl: optional(whole) }, { prefix: field });
+      const out = { shipmentLineId: l.shipmentLineId, accepted: l.accepted ?? 0, rejected: l.rejected ?? 0, damaged: l.damaged ?? 0, qualityControl: l.qualityControl ?? 0 };
+      if (out.accepted + out.rejected + out.damaged + out.qualityControl < 1) throw new WriteError(400, `${field} must receive at least 1 unit`);
+      return out;
+    })),
+  });
+  if (parsed.lines && new Set(parsed.lines.map((l) => l.shipmentLineId)).size !== parsed.lines.length) throw new WriteError(400, "lines may name each shipment line once");
+  return parsed;
+}

@@ -1,4 +1,4 @@
-// Organization, Users and permissions, Billing, Plan, Payouts, Partner billing, Approvals and the Archway Commerce pages.
+// Users and permissions, Billing, Plan, Payouts, Partner billing, Approvals and the Archway Commerce pages.
 // One save round trip on an Archway page with a plain setting (Hosting and URLs, Checkout URL), the add-user modal with its one-time key,
 // and structure checks elsewhere. Nothing here types a real secret. Each test restores what it changed, so the file passes when run again.
 import { expect, test, type Page } from "@playwright/test";
@@ -7,7 +7,7 @@ import { loadFixture, signIn } from "./helpers.ts";
 const bar = (page: Page) => page.getByRole("region", { name: "Unsaved changes" });
 const saved = (page: Page) => page.getByRole("status").filter({ hasText: /^Saved$/ });
 
-test.describe("Organization, users, billing and Archway Commerce", () => {
+test.describe("Users, billing, approvals and Archway Commerce", () => {
   const errors: string[] = [];
   test.beforeEach(async ({ page }) => {
     errors.length = 0;
@@ -44,7 +44,7 @@ test.describe("Organization, users, billing and Archway Commerce", () => {
     await expect(field()).toHaveValue(original);
   });
 
-  test("Archway Commerce pages: section cards, one save bar, honest not-available rows", async ({ page }) => {
+  test("Archway Commerce pages: section cards, one save bar, real agentic and backup controls", async ({ page }) => {
     await signIn(page, loadFixture().keys.owner);
     await page.goto("/settings/archway/hosting");
     await expect(page.locator("section:not(nav section) > div h2")).toHaveText(["Deployment health", "Addresses", "Headless storefront revalidation"]);
@@ -55,33 +55,36 @@ test.describe("Organization, users, billing and Archway Commerce", () => {
     // No per-card Save button: the secret fields only offer Add or Replace.
     await expect(page.getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
 
-    for (const [id, rows] of [["agentic", 3], ["data", 1]] as const) {
+    for (const [id, section] of [["agentic", "Test payment vault"], ["data", "Snapshot history"]] as const) {
       await page.goto(`/settings/archway/${id}`);
-      await expect(page.getByText("Not available yet", { exact: true })).toHaveCount(rows);
+      await expect(page.getByText("Not available yet", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("region", { name: section })).toBeVisible();
       await expect(page.locator("main ul.list-disc, #admin-main ul.list-disc")).toHaveCount(0);
-      await expect(page.getByRole("button", { name: /save/i })).toHaveCount(0);
     }
+    await page.goto("/settings/archway/data");
+    await expect(page.getByRole("button", { name: "Run backup now" })).toBeVisible();
+    await page.goto("/settings/archway/agentic");
+    await expect(page.getByRole("form", { name: "Register an agent platform" })).toBeVisible();
 
     await page.goto("/settings/archway/email");
     await expect(page.getByRole("link", { name: "Notifications", exact: true }).last()).toHaveAttribute("href", "/settings/notifications");
   });
 
-  test("Organization: details and the store row", async ({ page }) => {
+  test("Old Organization address leads to General", async ({ page }) => {
     await signIn(page, loadFixture().keys.owner);
     await page.goto("/settings/organization");
-    await expect(page.getByRole("heading", { name: "Organization", level: 1 })).toBeVisible();
-    await expect(page.locator("section:not(nav section) > div h2")).toHaveText(["Organization details", "Stores"]);
-    await expect(page.getByRole("region", { name: "Stores" }).getByRole("link")).toHaveAttribute("href", "/settings/general");
+    await expect(page).toHaveURL(/\/settings\/general$/);
+    await expect(page.getByRole("heading", { name: "General", level: 1 })).toBeVisible();
   });
 
   for (const [url, heading] of [
     ["/settings/plan", "Plan"], ["/settings/billing", "Billing"], ["/settings/payouts", "Payouts"], ["/settings/partner-billing", "Partner billing"],
   ] as const) {
-    test(`${heading}: one honest not-available row and no control`, async ({ page }) => {
+    test(`${heading}: real figures, no placeholder and no payment control`, async ({ page }) => {
       await signIn(page, loadFixture().keys.owner);
       await page.goto(url);
       await expect(page.getByRole("heading", { name: heading, level: 1 })).toBeVisible();
-      await expect(page.getByText("Not available yet", { exact: true })).toHaveCount(1);
+      await expect(page.getByText("Not available yet", { exact: true })).toHaveCount(0);
       const card = page.locator("section[aria-label]").first();
       await expect(card.locator("button, input, select, textarea, form")).toHaveCount(0);
     });
@@ -158,7 +161,7 @@ test.describe("Organization, users, billing and Archway Commerce", () => {
     for (const label of ["Organization", "Users and permissions", "Payouts", "Partner billing"]) {
       await expect(menu.getByRole("link", { name: label, exact: true })).toHaveCount(0);
     }
-    for (const url of ["/keys", "/settings/organization", "/settings/plan", "/settings/billing", "/settings/payouts", "/settings/partner-billing"]) {
+    for (const url of ["/keys", "/settings/plan", "/settings/billing", "/settings/payouts", "/settings/partner-billing"]) {
       await page.goto(url);
       await expect(page.getByRole("alert").filter({ hasText: "Owner access required" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Add users" })).toHaveCount(0);

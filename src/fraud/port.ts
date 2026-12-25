@@ -57,7 +57,7 @@ export interface FraudProviderPort {
   recordFulfillment(p: Write & { caseId: string; fulfillmentId: string; carrier: string | null; tracking: string | null }, o: CallOptions): Result<void>;
   recordReturn(p: Write & { caseId: string; refundId: string; amount: Amount }, o: CallOptions): Result<void>;
   recordCancellation(p: Write & { caseId: string }, o: CallOptions): Result<void>;
-  submitClaim?(p: Write & { caseId: string; disputeId: string; reason: string }, o: CallOptions): Result<{ claimId: string }>;
+  submitClaim?(p: Write & { caseId: string; disputeId: string; reason: string; amount?: Amount }, o: CallOptions): Result<{ claimId: string }>;
   retrieve(p: { caseId: string }, o: CallOptions): Result<FraudResult>;
 }
 

@@ -41,7 +41,6 @@ export default async function DraftDetailPage({ params }: { params: Promise<{ id
     <Page
       title={d.name}
       breadcrumb={[{ label: "Drafts", href: "/drafts" }]}
-      titleInContent
       badges={<PlainBadge label={completed ? "Completed" : "Open"} tone={completed ? "neutral" : "warning"} />}
       subtitle={longDateTime(d.created, timeZone)}
     >

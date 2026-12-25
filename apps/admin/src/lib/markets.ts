@@ -124,6 +124,16 @@ export function countryLabel(code: string): string {
   }
 }
 
+/** Strips trailing fractional zeros from Postgres numeric(18,10) rates while keeping at least 2 decimals when fractional. */
+export function formatExchangeRate(raw: string): string {
+  const trimmed = raw.trim();
+  if (!/^\d+\.\d+$/.test(trimmed)) return trimmed;
+  const [whole, frac] = trimmed.split(".") as [string, string];
+  const stripped = frac.replace(/0+$/, "");
+  if (!stripped) return whole;
+  return `${whole}.${stripped.length === 1 ? `${stripped}0` : stripped}`;
+}
+
 export function marketDeliveryImpact(countries: readonly string[], zones: readonly MarketZoneLike[]): DeliveryImpact {
   const normalized = [...new Set(countries.map((c) => c.trim().toUpperCase()).filter(Boolean))];
   if (normalized.length === 0) {
@@ -171,13 +181,17 @@ export function marketDeliveryImpact(countries: readonly string[], zones: readon
       summary: `All ${coveredCountries.length} ${coveredCountries.length === 1 ? "country" : "countries"} covered (${matchedZoneIds.size} ${matchedZoneIds.size === 1 ? "zone" : "zones"})`,
     };
   }
+  const MAX_INLINE_UNCOVERED = 5;
+  const missingPreview = uncoveredCountries.length <= MAX_INLINE_UNCOVERED
+    ? uncoveredCountries.join(", ")
+    : `${uncoveredCountries.slice(0, MAX_INLINE_UNCOVERED).join(", ")} (+${uncoveredCountries.length - MAX_INLINE_UNCOVERED} more)`;
   return {
     coveredCountries,
     uncoveredCountries,
     matchingZoneCount: matchedZoneIds.size,
     activeRateCount: matchedRateIds.size,
     tone: "warning",
-    summary: `${coveredCountries.length} of ${normalized.length} countries covered · missing shipping zone for ${uncoveredCountries.join(", ")}`,
+    summary: `${coveredCountries.length} of ${normalized.length} countries covered · missing shipping zone for ${missingPreview}`,
   };
 }
 
@@ -191,7 +205,7 @@ export function marketCheckoutImpact(
   const currencySummary = cur === base
     ? `${cur} (store currency)`
     : rate
-      ? `${cur} (1 ${base} = ${rate.rate} ${cur})`
+      ? `${cur} (1 ${base} = ${formatExchangeRate(rate.rate)} ${cur})`
       : `${cur} (exchange rate needed)`;
 
   const taxSummary = market.priceInclusions.taxPricingStrategy === "INCLUDES_TAXES_IN_PRICE"

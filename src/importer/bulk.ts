@@ -1,8 +1,9 @@
 import { inboundGid, parseGid } from "../format.ts";
 import { variantSourceId } from "./inventory-source.ts";
-import type { AddressDraft, CustomerDraft, Drafts, DiscountDraft, OrderDraft, ProductDraft, VariantDraft, SourceImage, MenuItemDraft, PlanDraft } from "./model.ts";
+import type { AddressDraft, CustomerDraft, Drafts, DiscountDraft, MetafieldDraft, OrderDraft, ProductDraft, VariantDraft, SourceImage, MenuItemDraft, PlanDraft } from "./model.ts";
 import { addExtra, parseMinor } from "./model.ts";
-import { minorAsNumber, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import { addUniqueWarning, normalizeImportedPhone } from "./phone.ts";
+import { minorAsNumber, numberAsMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
 
 type J = Record<string, any>;
 const str = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v.trim() : null);
@@ -26,6 +27,13 @@ const strings = (v: unknown): string[] => Array.isArray(v) ? v.filter((item): it
 const refOf = (node: J) => idOf(node.id) ?? str(node.id);
 type Kids = (node: J, type: string) => J[];
 const childrenOf = (node: J, kids: Kids, type: string, field: string) => [...kids(node, type), ...connection(node[field])];
+const readMetafields = (node: J, kids: Kids): MetafieldDraft[] =>
+  childrenOf(node, kids, "Metafield", "metafields").map((m) => ({
+    namespace: String(m.namespace),
+    key: String(m.key),
+    type: String(m.type ?? "single_line_text_field"),
+    value: String(m.value),
+  }));
 
 function address(a: J | null | undefined): AddressDraft | null {
   if (!a) return null;
@@ -35,6 +43,14 @@ function address(a: J | null | undefined): AddressDraft | null {
     address1, address2: str(a.address2), city: str(a.city), company: str(a.company), countryCode: countryCode.toUpperCase(), firstName: str(a.firstName), lastName: str(a.lastName),
     phone: str(a.phone), provinceCode: str(a.provinceCode ?? a.province_code), zip: str(a.zip),
   };
+}
+
+function customerAddress(a: J | null | undefined, warnings: string[]): AddressDraft | null {
+  const draft = address(a);
+  if (!draft) return null;
+  const { phone, dropped } = normalizeImportedPhone(draft.phone, draft.countryCode);
+  if (dropped) addUniqueWarning(warnings, "omitted invalid address phone number");
+  return { ...draft, phone };
 }
 
 
@@ -124,7 +140,7 @@ function product(n: J, kids: Kids, currency: string): ProductDraft {
     tags: Array.isArray(n.tags) ? n.tags.map(String) : [], status: productStatusOf(n.status),
     seoTitle: str(n.seo?.title), seoDescription: str(n.seo?.description), category, variants, media,
     isGiftCard: typeof n.isGiftCard === "boolean" ? n.isGiftCard : undefined,
-    metafields: childrenOf(n, kids, "Metafield", "metafields").map((m) => ({ namespace: String(m.namespace), key: String(m.key), type: String(m.type ?? "single_line_text_field"), value: String(m.value) })), warnings,
+    metafields: readMetafields(n, kids), warnings,
   };
 }
 
@@ -133,18 +149,23 @@ function customer(n: J, kids: Kids): CustomerDraft | null {
   const email = str(n.defaultEmailAddress?.emailAddress ?? n.email)?.toLowerCase();
   if (!email) return null;
   const warnings: string[] = [];
-  const list = [n.defaultAddress, ...connection(n.addresses), ...childrenOf(n, kids, "MailingAddress", "addressesV2")].map(address);
+  const list = [n.defaultAddress, ...connection(n.addresses), ...childrenOf(n, kids, "MailingAddress", "addressesV2")].map((entry) => customerAddress(entry, warnings));
   const addresses = list.filter((a, i): a is AddressDraft => a !== null && list.findIndex((b) => b && JSON.stringify(b) === JSON.stringify(a)) === i);
+  const defaultCountry = str(n.defaultAddress?.countryCodeV2 ?? n.defaultAddress?.countryCode ?? n.defaultAddress?.country_code)?.toUpperCase() ?? addresses[0]?.countryCode ?? null;
+  const { phone, dropped } = normalizeImportedPhone(str(n.defaultPhoneNumber?.phoneNumber ?? n.phone), defaultCountry);
+  if (dropped) addUniqueWarning(warnings, "omitted invalid customer phone number");
   const c = n.defaultEmailAddress ?? n.emailMarketingConsent ?? null;
   const state = c ? String(c.marketingState ?? "").toUpperCase() : "";
   const sms = n.defaultPhoneNumber?.smsMarketingConsent ?? n.smsMarketingConsent;
   const smsState = str(sms?.state ?? sms?.marketingState)?.toUpperCase();
+  const metafields = readMetafields(n, kids);
   return {
-    ref: idOf(n.id) ?? "unknown customer", sourceId: idOf(n.id), email, firstName: str(n.firstName), lastName: str(n.lastName), phone: str(n.defaultPhoneNumber?.phoneNumber ?? n.phone), addresses, warnings,
+    ref: idOf(n.id) ?? "unknown customer", sourceId: idOf(n.id), email, firstName: str(n.firstName), lastName: str(n.lastName), phone, addresses, warnings,
     tags: n.tags === undefined ? undefined : strings(n.tags), note: n.note === undefined ? undefined : str(n.note),
     taxExempt: typeof n.taxExempt === "boolean" ? n.taxExempt : undefined,
     smsConsent: smsState ? { marketingState: smsState, consentUpdatedAt: str(sms?.updatedAt ?? sms?.consentUpdatedAt) } : null,
     consent: state === "SUBSCRIBED" || state === "UNSUBSCRIBED" ? { marketingState: state, consentUpdatedAt: str(c.marketingUpdatedAt ?? c.consentUpdatedAt) } : null,
+    ...(metafields.length ? { metafields } : {}),
   };
 }
 
@@ -233,10 +254,13 @@ function order(n: J, kids: Kids): OrderDraft {
     valueType: String(typeOf(application.value ?? {}) ?? (application.value?.percentage !== undefined ? "PricingPercentageValue" : "MoneyV2")),
     value: String(application.value?.percentage ?? application.value?.amount ?? ""), targetType: str(application.targetType), allocationMethod: str(application.allocationMethod),
   }));
+  const rawOutstanding = m(n.totalOutstandingSet);
   const body: Record<string, unknown> = {
     sourceIdentifier: sourceId, name: str(n.name) ?? undefined, email, phone: str(n.phone), currency, processedAt: str(n.processedAt ?? n.createdAt),
     financialStatus: status, ...(typeof n.taxesIncluded === "boolean" ? { taxesIncluded: n.taxesIncluded } : {}), fulfillmentStatus: str(n.displayFulfillmentStatus) ?? undefined, cancelledAt: str(n.cancelledAt), closedAt: str(n.closedAt), note: str(n.note), tags: Array.isArray(n.tags) ? n.tags.map(String) : [],
-    lineItems, fulfillments, refunds, totalMinor: total, outstandingMinor: m(n.totalOutstandingSet),
+    lineItems, fulfillments, refunds, totalMinor: total,
+    // Shopify returns negative totalOutstandingSet when a paid order is edited downward before issuing a refund; clamp to 0 owed.
+    outstandingMinor: rawOutstanding === undefined ? undefined : minorAsNumber(positiveMinor(numberAsMinor(rawOutstanding))),
     currentTotalMinor: m(n.currentTotalPriceSet), presentmentCurrency, presentmentTotalMinor,
     // Shopify's subtotal (the line items after their own discounts), when the file has it: writes.ts keeps it when the order's figures constrain it.
     ...(m(n.subtotalPriceSet) !== undefined ? { subtotalMinor: m(n.subtotalPriceSet) } : {}), shippingMinor: m(n.totalShippingPriceSet, "0"), taxMinor: m(n.totalTaxSet, "0"), discountMinor: m(n.totalDiscountsSet, "0"),
@@ -247,7 +271,8 @@ function order(n: J, kids: Kids): OrderDraft {
   const nameDigits = /\d+/.exec(String(n.name ?? ""));
   if (typeof n.number === "number") body.number = n.number;
   else if (nameDigits) body.number = Number(nameDigits[0]);
-  return { ref: String(n.name ?? sourceId), body, warnings };
+  const metafields = readMetafields(n, kids);
+  return { ref: String(n.name ?? sourceId), body, ...(metafields.length ? { metafields } : {}), warnings };
 }
 
 /**

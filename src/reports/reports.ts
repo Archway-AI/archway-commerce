@@ -27,6 +27,7 @@ import type { SQL } from "drizzle-orm";
 import { sessionEventSql } from "../collect/bot-sql.ts";
 import { WriteError } from "../admin/input.ts";
 import type { Db } from "../db/client.ts";
+import { editPriceDifferenceShop, lineGross, orderChargedWithEdits, orderGrossWithEdits, unitsCost } from "../money/report-sql.ts";
 import { minorAsNumber, positiveMinor, shareMinor, subtractMinor, sumMinor, sumMinorSql } from "../money/money.ts";
 import { RETAINED_RETURN_FEES, STATED_REFUNDS } from "../orders/imported-refunds.ts";
 import { allocatedMinor, succeededRefunds } from "./refund-rounding.ts";
@@ -71,26 +72,29 @@ export function parseRange(query: (name: string) => string | undefined, defaultT
 export const nextDay = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 
 /** The bucket a timestamp falls in, as text: a date for day, week and month, "total" for one bucket. */
-const bucket = (r: Range, ts: SQL): SQL =>
+export const bucket = (r: Range, ts: SQL): SQL =>
   r.interval === "total" ? sql`'total'` : sql`(date_trunc(${sql.raw(`'${r.interval}'`)}, ${ts} at time zone ${r.timezone}))::date::text`;
 
-/** `ts` is on or after `from` and before the day after `to`, in the zone. */
-const within = (r: Range, ts: SQL): SQL => sql`(${r.from ? sql`(${ts} at time zone ${r.timezone}) >= ${r.from}::timestamp` : sql`true`}
-  and ${r.to ? sql`(${ts} at time zone ${r.timezone}) < ${nextDay(r.to)}::timestamp` : sql`true`})`;
+/** `ts` is on or after `from` and before the day after `to`, in the zone.
+ *  Combines a widened timestamptz index bound (±2 days) with the exact local-timestamp check so Postgres uses
+ *  B-tree indexes on `ts` while preserving exact local-midnight parity across ambiguous fall-back DST hours
+ *  (e.g. Atlantic/Azores, America/Havana where 00:00–00:59 repeats). */
+export const within = (r: Range, ts: SQL): SQL => sql`(${r.from ? sql`${ts} >= ((${r.from}::timestamp at time zone ${r.timezone}) - interval '2 days') and (${ts} at time zone ${r.timezone}) >= ${r.from}::timestamp` : sql`true`}
+  and ${r.to ? sql`${ts} < ((${nextDay(r.to)}::timestamp at time zone ${r.timezone}) + interval '2 days') and (${ts} at time zone ${r.timezone}) < ${nextDay(r.to)}::timestamp` : sql`true`})`;
 
-const SALE = sql`o.status <> 'cancelled' and o.financial_status <> 'voided'`;
+export const SALE = sql`o.status <> 'cancelled' and o.financial_status <> 'voided'`;
 // Manual edits enter the reports when their payment settles. An added line has no placed quantity.
 const saleQuantity = sql`coalesce(l.manual_paid_quantity, case when o.manual_payment and l.added_by_edit_id is not null then 0 else l.quantity end)`;
-const saleSize = sql`cross join lateral (select ${saleQuantity} as qty) sized`;
+export const saleSize = sql`cross join lateral (select ${saleQuantity} as qty) sized`;
 // netOf in orders/edit.ts allocates the original line discount to the sold units, rounded down.
-const saleDiscount = sql`case when sized.qty = l.quantity then l.discount_minor else div(l.discount_minor::numeric * sized.qty, l.quantity) end`;
+export const saleDiscount = sql`case when sized.qty = l.quantity then l.discount_minor else div(l.discount_minor::numeric * sized.qty, l.quantity) end`;
 // A gift card line sells a liability, not goods: Shopify leaves it out of every sales report, and counts the card when it is spent
 // (help.shopify.com/manual/reports-and-analytics/shopify-reports/report-types/order-sales). An imported line's own flag is what its source
 // said, true or false, and wins over the product its SKU names now; a line whose flag is null (sold here, or a source that did not say) is
 // judged by its product.
-const giftCardLine = sql`coalesce(l.is_gift_card, exists (select 1 from base.cm__products p where p.org_id = l.org_id and p.id = l.product_id and p.is_gift_card))`;
+export const giftCardLine = sql`coalesce(l.is_gift_card, exists (select 1 from base.cm__products p where p.org_id = l.org_id and p.id = l.product_id and p.is_gift_card))`;
 /** An order's sold lines in its own currency: gross, discount and units of every line, and apart what its gift card lines were sold for. Units leave gift cards out. */
-const orderSale = sql`cross join lateral (
+export const orderSale = sql`cross join lateral (
   select coalesce(sum(l.unit_price_minor * sized.qty), 0) as gross,
     coalesce(sum(${saleDiscount}), 0) as discount,
     coalesce(sum(sized.qty) filter (where not g.gift), 0) as units,
@@ -109,7 +113,7 @@ const allocated = (x: SQL, cum: SQL, shop: SQL, own: SQL): SQL => sql`(case when
   else ${allocatedMinor(x, cum, shop, own)} end)::bigint`;
 // An order's gift card lines in the shop's currency. They take the first share of the order's allocation (sales by product orders its lines that way),
 // so the goods take the rest to the minor unit. The report takes them off gross and discounts, and the ledger off what was charged.
-const giftColumns = sql`${allocated(sql`sums.gift_gross`, sql`sums.gift_gross`, sql`o.shop_subtotal_minor`, sql`o.subtotal_minor`)} as gift_gross,
+export const giftColumns = sql`${allocated(sql`sums.gift_gross`, sql`sums.gift_gross`, sql`o.shop_subtotal_minor`, sql`o.subtotal_minor`)} as gift_gross,
   ${allocated(sql`sums.gift_discount`, sql`sums.gift_discount`, sql`o.shop_discount_minor`, sql`o.discount_minor`)} as gift_discount`;
 /** A refund `f`'s lines: what its gift card lines gave back (amount and tax, own currency), and the quantity it returns of other lines. A refund that
  * names no lines (an amount only) has neither, so all of it stays a return. */
@@ -140,32 +144,61 @@ const keptFee = sql`cross join lateral (
   cross join lateral (select o.shopify_history -> ${STATED_REFUNDS} -> f.stripe_refund_id as stated,
     o.source is not null and jsonb_typeof(o.shopify_history -> ${RETAINED_RETURN_FEES}) = 'number' and (o.shopify_history ->> ${RETAINED_RETURN_FEES})::numeric > 0
       and f.amount_minor > 0 and fl.returned as kept) k`;
-/** Succeeded refunds of the shop's orders with their amounts in the shop currency; one allocation per order over all its refunds, in the order they were made. */
-const refundsInShop = (orgId: string): SQL => sql`(
-  select f.org_id, f.id, f.order_id, f.created_at,
-    case when k.kept then fl.subtotals else 0 end as fee_subtotals,
-    case when k.kept then fl.paid else 0 end as fee_paid,
-    case when k.kept then coalesce((k.stated ->> 'shipping')::bigint, 0) else 0 end as fee_shipping,
-    case when k.kept then coalesce((k.stated ->> 'tax')::bigint, 0) else 0 end as fee_tax,
-    ${allocated(sql`f.amount_minor`, sql`f.cum_amount`, sql`o.shop_total_minor`, sql`o.total_minor`)} as amount_minor,
-    ${allocated(sql`f.shipping_minor`, sql`f.cum_shipping`, sql`o.shop_total_minor`, sql`o.total_minor`)} as shipping_minor,
-    ${allocated(sql`f.tax_minor`, sql`f.cum_tax`, sql`o.shop_total_minor`, sql`o.total_minor`)} as tax_minor,
-    ${giftReturnedColumn} as gift_returned, rls.qty_returned
-  from ${succeededRefunds(orgId)} f
-  join base.cm__orders o on o.org_id = f.org_id and o.id = f.order_id
-  ${refundSale}
-  ${keptFee}
-  where ${SALE})`;
+/** Succeeded refunds of the shop's orders with their amounts in the shop currency; one allocation per order over all its refunds, in the order they were made. When `r` is given, only orders with a succeeded refund in `r` are partitioned and only refunds inside `r` join line/fee details. */
+export const refundsInShop = (orgId: string, r?: Range): SQL => {
+  const orderFilter = r && (r.from || r.to)
+    ? sql`select distinct r2.order_id from base.cm__refunds r2 where r2.org_id = ${orgId} and r2.status = 'succeeded' and ${within(r, sql`r2.created_at`)}`
+    : undefined;
+  return sql`(
+    with gift_products as (select id from base.cm__products where org_id = ${orgId} and is_gift_card),
+    scoped_refunds as (
+      select f.*
+      from ${succeededRefunds(orgId, orderFilter)} f
+      where ${r ? within(r, sql`f.created_at`) : sql`true`}
+    ),
+    rls as (
+      select rl.refund_id,
+        coalesce(sum(rl.amount_minor) filter (where g.gift), 0) as gift_amount,
+        coalesce(sum(rl.tax_minor) filter (where g.gift), 0) as gift_tax,
+        coalesce(sum(rl.quantity) filter (where not g.gift), 0) as qty_returned,
+        coalesce(sum(rl.subtotal_minor), 0) as subtotals,
+        coalesce(sum(rl.amount_minor), 0) as paid,
+        coalesce(bool_or(rl.restock_type = 'RETURN'), false) as returned
+      from scoped_refunds f
+      join base.cm__refund_lines rl on rl.org_id = f.org_id and rl.refund_id = f.id
+      left join base.cm__order_lines l on l.org_id = rl.org_id and l.id = rl.order_line_id
+      left join gift_products gp on gp.id = l.product_id
+      cross join lateral (select coalesce(l.is_gift_card, gp.id is not null) as gift) g
+      group by rl.refund_id
+    )
+    select f.org_id, f.id, f.order_id, f.created_at,
+      case when k.kept then coalesce(rls.subtotals, 0) else 0 end as fee_subtotals,
+      case when k.kept then coalesce(rls.paid, 0) else 0 end as fee_paid,
+      case when k.kept then coalesce((k.stated ->> 'shipping')::bigint, 0) else 0 end as fee_shipping,
+      case when k.kept then coalesce((k.stated ->> 'tax')::bigint, 0) else 0 end as fee_tax,
+      ${allocated(sql`f.amount_minor`, sql`f.cum_amount`, sql`o.shop_total_minor`, sql`o.total_minor`)} as amount_minor,
+      ${allocated(sql`f.shipping_minor`, sql`f.cum_shipping`, sql`o.shop_total_minor`, sql`o.total_minor`)} as shipping_minor,
+      ${allocated(sql`f.tax_minor`, sql`f.cum_tax`, sql`o.shop_total_minor`, sql`o.total_minor`)} as tax_minor,
+      ${allocated(sql`(coalesce(rls.gift_amount, 0) - coalesce(rls.gift_tax, 0))`, sql`(coalesce(rls.gift_amount, 0) - coalesce(rls.gift_tax, 0))`, sql`o.shop_total_minor`, sql`o.total_minor`)} as gift_returned,
+      coalesce(rls.qty_returned, 0) as qty_returned
+    from scoped_refunds f
+    join base.cm__orders o on o.org_id = f.org_id and o.id = f.order_id
+    left join rls on rls.refund_id = f.id
+    cross join lateral (select o.shopify_history -> ${STATED_REFUNDS} -> f.stripe_refund_id as stated,
+      o.source is not null and jsonb_typeof(o.shopify_history -> ${RETAINED_RETURN_FEES}) = 'number' and (o.shopify_history ->> ${RETAINED_RETURN_FEES})::numeric > 0
+        and f.amount_minor > 0 and coalesce(rls.returned, false) as kept) k
+    where ${SALE})`;
+};
 // What an order's edits added or took off (staged and one-step edits), in the shop currency, for the ledger. An order in the shop
 // currency reports its lines as they are now, so its sold side has the edits already. A market order's frozen shop amounts do not, so its edits
 // are added to its gross at the order's own rate (shop total over own total), rounded per edit as the briefing does (collect/metrics.ts).
 // A manual order reports its settled edits instead (manual_paid_edit_minor).
-const editedLines = sql`(case when o.manual_payment then 0 else (select coalesce(sum(case when o.shop_total_minor is null then e.price_difference_minor
+export const editedLines = sql`(case when o.manual_payment then 0 else (select coalesce(sum(case when o.shop_total_minor is null then e.price_difference_minor
     else round(e.price_difference_minor::numeric * o.shop_total_minor / nullif(o.total_minor, 0)) end), 0)::bigint
   from base.cm__order_edits e where e.org_id = o.org_id and e.order_id = o.id) end)`;
-const n = (v: unknown) => Number(v ?? 0);
-type Row = Record<string, unknown>;
-const rowsOf = async (db: Db, query: SQL) => (await db.execute<Row>(query)).rows;
+export const n = (v: unknown) => Number(v ?? 0);
+export type Row = Record<string, unknown>;
+export const rowsOf = async (db: Db, query: SQL) => (await db.execute<Row>(query)).rows;
 
 /** Shop currency and configured IANA timezone (defaults to UTC if unset). */
 export async function shopMeta(db: Db, orgId: string): Promise<{ currency: string | null; timezone: string }> {
@@ -217,50 +250,120 @@ function feesOf(x: Row) {
   return { items: minorAsNumber(items), shipping: minorAsNumber(shipping), tax: minorAsNumber(tax), total: minorAsNumber(sumMinor([items, shipping, tax])) };
 }
 
-async function querySalesBuckets(db: Db, orgId: string, r: Range) {
-  const sold = await rowsOf(db, sql`
-    with s as (
-      select ${bucket(r, sql`o.placed_at`)} as b, coalesce(o.shop_shipping_minor, o.shipping_minor) as shipping_minor, coalesce(o.shop_tax_minor, o.tax_minor) as tax_minor,
-        coalesce(o.shop_subtotal_minor + ${editedLines}, sums.gross) as gross, sums.units,
-        coalesce(o.shop_discount_minor, case when o.manual_payment then sums.discount else o.discount_minor end) as discount_minor, ${giftColumns}
-      from base.cm__orders o ${orderSale} where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)})
-    select b, count(*)::int as orders, sum(units)::int as units, sum(gross)::text as gross, sum(discount_minor)::text as discounts,
-      sum(shipping_minor)::text as shipping, sum(tax_minor)::text as taxes, sum(gift_gross)::text as gift_gross, sum(gift_discount)::text as gift_discount
-    from s group by b`);
+type OverallSalesSummary = {
+  currency: string | null;
+  feeReturns?: number;
+  totals: {
+    orders: number;
+    gross_sales: number;
+    discounts: number;
+    returns: number;
+    total_sales: number;
+  };
+};
 
-  const returned = await rowsOf(db, sql`
-    with x as (
-      select ${bucket(r, sql`f.created_at`)} as b, f.amount_minor, f.shipping_minor, f.tax_minor, f.gift_returned, f.qty_returned,
-        f.fee_subtotals, f.fee_paid, f.fee_shipping, f.fee_tax
-      from ${refundsInShop(orgId)} f
-      where ${within(r, sql`f.created_at`)})
-    select b, sum(amount_minor - shipping_minor - tax_minor)::text as returns,
-      sum(shipping_minor)::text as shipping, sum(tax_minor)::text as taxes, sum(qty_returned)::int as qty_returned, sum(gift_returned)::text as gift_returned,
-      sum(fee_subtotals)::text as fee_subtotals, sum(fee_paid)::text as fee_paid, sum(fee_shipping)::text as fee_shipping, sum(fee_tax)::text as fee_tax
-    from x group by b`);
+async function querySalesBuckets(db: Db, orgId: string, r: Range, opts?: { currency?: string | null }) {
+  const [sold, returned, meta] = await Promise.all([
+    rowsOf(db, sql`
+      with gift_products as (
+        select id from base.cm__products where org_id = ${orgId} and is_gift_card
+      ),
+      ord as (
+        select o.id, o.placed_at, o.manual_payment, o.manual_paid_edit_minor,
+          o.shop_total_minor, o.total_minor, o.shop_subtotal_minor, o.subtotal_minor,
+          o.shop_discount_minor, o.discount_minor, o.shop_shipping_minor, o.shipping_minor,
+          o.shop_tax_minor, o.tax_minor
+        from base.cm__orders o
+        where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)}
+      ),
+      line_sums as (
+        select l.order_id,
+          coalesce(sum(${lineGross}), 0) as gross,
+          coalesce(sum(${saleDiscount}), 0) as discount,
+          coalesce(sum(sized.qty) filter (where not g.gift), 0) as units,
+          coalesce(sum(${lineGross}) filter (where g.gift), 0) as gift_gross,
+          coalesce(sum(${saleDiscount}) filter (where g.gift), 0) as gift_discount
+        from ord o
+        join base.cm__order_lines l on l.org_id = ${orgId} and l.order_id = o.id ${saleSize}
+        left join gift_products gp on gp.id = l.product_id
+        cross join lateral (select coalesce(l.is_gift_card, gp.id is not null) as gift) g
+        group by l.order_id
+      ),
+      edit_sums as (
+        select e.order_id,
+          coalesce(sum(${editPriceDifferenceShop}), 0)::bigint as edit_diff
+        from ord o
+        join base.cm__order_edits e on e.org_id = ${orgId} and e.order_id = o.id
+        where not o.manual_payment
+        group by e.order_id
+      ),
+      s as (
+        select ${bucket(r, sql`o.placed_at`)} as b,
+          coalesce(o.shop_shipping_minor, o.shipping_minor) as shipping_minor,
+          coalesce(o.shop_tax_minor, o.tax_minor) as tax_minor,
+          ${orderGrossWithEdits} as gross,
+          coalesce(ls.units, 0) as units,
+          coalesce(o.shop_discount_minor, case when o.manual_payment then coalesce(ls.discount, 0) else o.discount_minor end) as discount_minor,
+          ${allocated(sql`coalesce(ls.gift_gross, 0)`, sql`coalesce(ls.gift_gross, 0)`, sql`o.shop_subtotal_minor`, sql`o.subtotal_minor`)} as gift_gross,
+          ${allocated(sql`coalesce(ls.gift_discount, 0)`, sql`coalesce(ls.gift_discount, 0)`, sql`o.shop_discount_minor`, sql`o.discount_minor`)} as gift_discount,
+          ${orderChargedWithEdits} as charged
+        from ord o
+        left join line_sums ls on ls.order_id = o.id
+        left join edit_sums es on es.order_id = o.id
+      )
+      select b, count(*)::int as orders, sum(units)::int as units, sum(gross)::text as gross, sum(discount_minor)::text as discounts,
+        sum(shipping_minor)::text as shipping, sum(tax_minor)::text as taxes,
+        sum(gift_gross)::text as gift_gross, sum(gift_discount)::text as gift_discount,
+        sum(charged)::text as charged
+      from s group by b`),
+    rowsOf(db, sql`
+      with x as (
+        select ${bucket(r, sql`f.created_at`)} as b, f.amount_minor, f.shipping_minor, f.tax_minor, f.gift_returned, f.qty_returned,
+          f.fee_subtotals, f.fee_paid, f.fee_shipping, f.fee_tax
+        from ${refundsInShop(orgId, r)} f)
+      select b, sum(amount_minor - shipping_minor - tax_minor)::text as returns,
+        sum(amount_minor)::text as refunded,
+        sum(shipping_minor)::text as shipping, sum(tax_minor)::text as taxes, sum(qty_returned)::int as qty_returned, sum(gift_returned)::text as gift_returned,
+        sum(fee_subtotals)::text as fee_subtotals, sum(fee_paid)::text as fee_paid, sum(fee_shipping)::text as fee_shipping, sum(fee_tax)::text as fee_tax
+      from x group by b`),
+    opts?.currency !== undefined ? Promise.resolve({ currency: opts.currency }) : shopMeta(db, orgId),
+  ]);
 
   const byBucket = new Map<string, SalesBucket>();
   const at = (b: string) => byBucket.get(b) ?? byBucket.set(b, zeroBucket()).get(b)!;
+  let ledgerChargedRaw = 0;
+  let ledgerGiftGross = 0;
+  let ledgerGiftDiscount = 0;
   for (const s of sold) {
     const row = at(String(s.b));
+    const giftGross = n(s.gift_gross);
+    const giftDiscount = n(s.gift_discount);
     row.orders = n(s.orders);
     row.units_sold += n(s.units);
-    row.gross_sales = n(s.gross) - n(s.gift_gross);
-    row.discounts = n(s.discounts) - n(s.gift_discount);
+    row.gross_sales = n(s.gross) - giftGross;
+    row.discounts = n(s.discounts) - giftDiscount;
     row.shipping += n(s.shipping);
     row.taxes += n(s.taxes);
+    ledgerChargedRaw += n(s.charged);
+    ledgerGiftGross += giftGross;
+    ledgerGiftDiscount += giftDiscount;
   }
   const fees = new Map<string, number>();
   let feeReturns = 0;
+  let ledgerRefundedRaw = 0;
+  let ledgerGiftReturned = 0;
   for (const x of returned) {
     const row = at(String(x.b));
     const fee = feesOf(x);
-    row.returns = n(x.returns) + fee.items - n(x.gift_returned);
+    const giftReturned = n(x.gift_returned);
+    row.returns = n(x.returns) + fee.items - giftReturned;
     row.units_sold -= n(x.qty_returned);
     row.shipping -= n(x.shipping) + fee.shipping;
     row.taxes -= n(x.taxes) + fee.tax;
     fees.set(String(x.b), fee.total);
     feeReturns += fee.items;
+    ledgerRefundedRaw += n(x.refunded);
+    ledgerGiftReturned += giftReturned;
   }
   // A report with a retained fee in its range shows return_fees, before total_sales, in every row; one without keeps its shape.
   const withFees = [...fees.values()].some((f) => f !== 0);
@@ -288,23 +391,13 @@ async function querySalesBuckets(db: Db, orgId: string, r: Range) {
   }
   const totals = shaped(sum, [...fees.values()].reduce((a, f) => a + f, 0));
 
-  // The order ledger, summed on its own: what customers were charged less what was refunded, over the same sales and returns.
-  // What gift card lines were sold for is a liability, not a sale, so it is taken off what was charged, and what refunds gave back on them off what was refunded.
-  const [ledger] = await rowsOf(db, sql`
-    select
-      (select coalesce(sum(coalesce(o.shop_total_minor, o.total_minor) + o.manual_paid_edit_minor + ${editedLines}), 0) from base.cm__orders o where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)})::text as charged,
-      (select coalesce(sum(g.gift_gross), 0) from base.cm__orders o ${orderSale} cross join lateral (select ${giftColumns}) g
-        where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)})::text as gift_gross,
-      (select coalesce(sum(g.gift_discount), 0) from base.cm__orders o ${orderSale} cross join lateral (select ${giftColumns}) g
-        where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)})::text as gift_discount,
-      (select coalesce(sum(f.amount_minor), 0) from ${refundsInShop(orgId)} f where ${within(r, sql`f.created_at`)})::text as refunded,
-      (select coalesce(sum(f.gift_returned), 0) from ${refundsInShop(orgId)} f where ${within(r, sql`f.created_at`)})::text as gift_returned`);
-  const charged = n(ledger.charged) - n(ledger.gift_gross) + n(ledger.gift_discount);
-  const refunded = n(ledger.refunded) - n(ledger.gift_returned);
+  // The order ledger, summed over the same sales and returns without rescanning orders or refunds:
+  // what customers were charged less gift card liabilities, less what was refunded excluding gift card refunds.
+  const charged = ledgerChargedRaw - ledgerGiftGross + ledgerGiftDiscount;
+  const refunded = ledgerRefundedRaw - ledgerGiftReturned;
   const ledgerTotal = charged - refunded;
-  const { currency } = await shopMeta(db, orgId);
   return {
-    currency,
+    currency: meta.currency,
     rows,
     totals,
     /** What the sales reversals hold of a retained fee: the returned lines' value beyond what they paid. */
@@ -336,8 +429,8 @@ export async function salesOverTime(db: Db, orgId: string, r: Range) {
 const SEMANTIC_SALE_COLUMNS = ["orders", "units_sold", "gross_sales", "discounts", "returns", "net_sales", "shipping", "taxes", "total_sales"] as const;
 
 /** Sales over time using the Archway semantic-layer metric names (`shipping`, `units_sold`). */
-export async function salesOverTimeSemantic(db: Db, orgId: string, r: Range) {
-  const core = await querySalesBuckets(db, orgId, r);
+export async function salesOverTimeSemantic(db: Db, orgId: string, r: Range, opts?: { currency?: string | null }) {
+  const core = await querySalesBuckets(db, orgId, r, opts);
   return {
     report: "sales_over_time" as const,
     money: "minor_units" as const,
@@ -369,11 +462,12 @@ export type VariantSalesRow = SalesByItemBase & { variant_id: string | null; var
  * Sales by product or by variant: what each sold in the period, and what came back through refund lines
  * in the period (dated by refund `created_at` so refunds count in the period they happen).
  */
-export async function salesByProduct<T extends "product" | "variant">(
+export async function salesByProduct<T extends "product" | "variant", S extends boolean = false>(
   db: Db,
   orgId: string,
   r: Range,
   by: T,
+  opts?: { overall?: OverallSalesSummary; skipReconciliation?: S; currency?: string | null },
 ): Promise<{
   report: T extends "product" ? "sales_by_product" : "sales_by_variant";
   money: "minor_units";
@@ -384,57 +478,68 @@ export async function salesByProduct<T extends "product" | "variant">(
   timezone: string;
   rows: (T extends "product" ? ProductSalesRow : VariantSalesRow)[];
   totals: { quantity_ordered: number; quantity_returned: number; units_sold: number; gross_sales: number; discounts: number; returns: number; net_sales: number };
-  reconciliation: { gross_sales: number; discounts: number; returns: number; return_fees_in_returns?: number; unattributed_returns: number; gross_sales_reconcile: boolean; discounts_reconcile: boolean };
+  reconciliation: S extends true ? null : { gross_sales: number; discounts: number; returns: number; return_fees_in_returns?: number; unattributed_returns: number; gross_sales_reconcile: boolean; discounts_reconcile: boolean };
 }> {
   const key = by === "product" ? sql`l.product_id` : sql`l.variant_id`;
-  const lines = await rowsOf(db, sql`
-    with ids as (select o.id from base.cm__orders o where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)}),
-    parts as (
-      select l.*, sized.qty as sale_qty, ${saleDiscount} as sale_discount, g.gift,
-        sum(l.unit_price_minor * sized.qty) over w as cum_gross, sum(${saleDiscount}) over w as cum_discount
-      from base.cm__order_lines l join base.cm__orders o on o.org_id = l.org_id and o.id = l.order_id ${saleSize}
-        cross join lateral (select ${giftCardLine} as gift) g
-      where l.org_id = ${orgId} and l.order_id in (select id from ids) window w as (partition by l.order_id order by g.gift desc, l.id)),
-    lines_sold as (
-      select ${key} as k, l.product_title, l.variant_title, l.sku, l.order_id, l.sale_qty as quantity,
-        ${allocated(sql`l.unit_price_minor * l.sale_qty`, sql`l.cum_gross`, sql`o.shop_subtotal_minor`, sql`o.subtotal_minor`)} as gross,
-        ${allocated(sql`l.sale_discount`, sql`l.cum_discount`, sql`o.shop_discount_minor`, sql`o.discount_minor`)} as discount_minor
-      from parts l join base.cm__orders o on o.org_id = l.org_id and o.id = l.order_id
-      where l.sale_qty > 0 and not l.gift),
-    sold as (
-      select k, max(product_title) as product_title, ${by === "variant" ? sql`max(variant_title)` : sql`null::text`} as variant_title,
-        ${by === "variant" ? sql`max(sku)` : sql`null::text`} as sku, count(distinct order_id)::int as orders, sum(quantity)::int as quantity_ordered,
-        sum(gross)::bigint as gross_sales, sum(discount_minor)::bigint as discounts
-      from lines_sold group by k),
-    refunded_orders as (
-      select distinct rl.order_id from base.cm__refund_lines rl join base.cm__refunds f on f.org_id = rl.org_id and f.id = rl.refund_id and f.status = 'succeeded'
-      where rl.org_id = ${orgId} and ${within(r, sql`f.created_at`)}),
-    taken as (
-      select rl.order_line_id, rl.order_id, rl.quantity, rl.amount_minor, f.created_at,
-        sum(rl.amount_minor) over (partition by rl.order_id order by f.created_at, f.id, rl.order_line_id) as cum
-      from base.cm__refund_lines rl join base.cm__refunds f on f.org_id = rl.org_id and f.id = rl.refund_id and f.status = 'succeeded'
-      where rl.org_id = ${orgId} and rl.order_id in (select order_id from refunded_orders)),
-    back as (
-      select ${key} as k, max(l.product_title) as product_title, ${by === "variant" ? sql`max(l.variant_title)` : sql`null::text`} as variant_title,
-        ${by === "variant" ? sql`max(l.sku)` : sql`null::text`} as sku, sum(t.quantity)::int as quantity_returned,
-        sum(${allocated(sql`t.amount_minor`, sql`t.cum`, sql`o.shop_total_minor`, sql`o.total_minor`)})::bigint as returns
-      from taken t
-      join base.cm__order_lines l on l.org_id = ${orgId} and l.id = t.order_line_id
-      join base.cm__orders o on o.org_id = ${orgId} and o.id = t.order_id
-      where ${SALE} and ${within(r, sql`t.created_at`)} and not ${giftCardLine}
-      group by ${key})
-    select coalesce(s.k, b.k)::text as id,
-      coalesce(s.product_title, b.product_title) as product_title,
-      coalesce(s.variant_title, b.variant_title) as variant_title,
-      coalesce(s.sku, b.sku) as sku,
-      coalesce(s.orders, 0)::int as orders,
-      coalesce(s.quantity_ordered, 0)::int as quantity_ordered,
-      coalesce(b.quantity_returned, 0)::int as quantity_returned,
-      coalesce(s.gross_sales, 0)::text as gross_sales,
-      coalesce(s.discounts, 0)::text as discounts,
-      coalesce(b.returns, 0)::text as returns
-    from sold s full outer join back b on coalesce(s.k::text, '__null__') = coalesce(b.k::text, '__null__')
-    order by coalesce(s.gross_sales, 0) desc, coalesce(s.k, b.k)`);
+  const [lines, overall] = await Promise.all([
+    rowsOf(db, sql`
+      with gift_products as (select id from base.cm__products where org_id = ${orgId} and is_gift_card),
+      ids as (select o.id from base.cm__orders o where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)}),
+      parts as (
+        select l.*, sized.qty as sale_qty, ${saleDiscount} as sale_discount, g.gift,
+          sum(${lineGross}) over w as cum_gross, sum(${saleDiscount}) over w as cum_discount
+        from base.cm__order_lines l
+        join base.cm__orders o on o.org_id = l.org_id and o.id = l.order_id ${saleSize}
+        left join gift_products gp on gp.id = l.product_id
+        cross join lateral (select coalesce(l.is_gift_card, gp.id is not null) as gift) g
+        where l.org_id = ${orgId} and l.order_id in (select id from ids) window w as (partition by l.order_id order by g.gift desc, l.id)),
+      lines_sold as (
+        select ${key} as k, l.product_title, l.variant_title, l.sku, l.order_id, l.sale_qty as quantity,
+          ${allocated(sql`l.unit_price_minor * l.sale_qty`, sql`l.cum_gross`, sql`o.shop_subtotal_minor`, sql`o.subtotal_minor`)} as gross,
+          ${allocated(sql`l.sale_discount`, sql`l.cum_discount`, sql`o.shop_discount_minor`, sql`o.discount_minor`)} as discount_minor
+        from parts l join base.cm__orders o on o.org_id = l.org_id and o.id = l.order_id
+        where l.sale_qty > 0 and not l.gift),
+      sold as (
+        select k, max(product_title) as product_title, ${by === "variant" ? sql`max(variant_title)` : sql`null::text`} as variant_title,
+          ${by === "variant" ? sql`max(sku)` : sql`null::text`} as sku, count(distinct order_id)::int as orders, sum(quantity)::int as quantity_ordered,
+          sum(gross)::bigint as gross_sales, sum(discount_minor)::bigint as discounts
+        from lines_sold group by k),
+      refunded_orders as (
+        select distinct rl.order_id from base.cm__refund_lines rl join base.cm__refunds f on f.org_id = rl.org_id and f.id = rl.refund_id and f.status = 'succeeded'
+        where rl.org_id = ${orgId} and ${within(r, sql`f.created_at`)}),
+      taken as (
+        select rl.order_line_id, rl.order_id, rl.quantity, rl.amount_minor, f.created_at,
+          sum(rl.amount_minor) over (partition by rl.order_id order by f.created_at, f.id, rl.order_line_id) as cum
+        from base.cm__refund_lines rl join base.cm__refunds f on f.org_id = rl.org_id and f.id = rl.refund_id and f.status = 'succeeded'
+        where rl.org_id = ${orgId} and rl.order_id in (select order_id from refunded_orders)),
+      back as (
+        select ${key} as k, max(l.product_title) as product_title, ${by === "variant" ? sql`max(l.variant_title)` : sql`null::text`} as variant_title,
+          ${by === "variant" ? sql`max(l.sku)` : sql`null::text`} as sku, sum(t.quantity)::int as quantity_returned,
+          sum(${allocated(sql`t.amount_minor`, sql`t.cum`, sql`o.shop_total_minor`, sql`o.total_minor`)})::bigint as returns
+        from taken t
+        join base.cm__order_lines l on l.org_id = ${orgId} and l.id = t.order_line_id
+        join base.cm__orders o on o.org_id = ${orgId} and o.id = t.order_id
+        left join gift_products gp on gp.id = l.product_id
+        where ${SALE} and ${within(r, sql`t.created_at`)} and not coalesce(l.is_gift_card, gp.id is not null)
+        group by ${key})
+      select coalesce(s.k, b.k)::text as id,
+        coalesce(s.product_title, b.product_title) as product_title,
+        coalesce(s.variant_title, b.variant_title) as variant_title,
+        coalesce(s.sku, b.sku) as sku,
+        coalesce(s.orders, 0)::int as orders,
+        coalesce(s.quantity_ordered, 0)::int as quantity_ordered,
+        coalesce(b.quantity_returned, 0)::int as quantity_returned,
+        coalesce(s.gross_sales, 0)::text as gross_sales,
+        coalesce(s.discounts, 0)::text as discounts,
+        coalesce(b.returns, 0)::text as returns
+      from sold s full outer join back b on coalesce(s.k::text, '__null__') = coalesce(b.k::text, '__null__')
+      order by coalesce(s.gross_sales, 0) desc, coalesce(s.k, b.k)`),
+    opts?.overall
+      ? Promise.resolve(opts.overall)
+      : opts?.skipReconciliation
+        ? Promise.resolve(null)
+        : querySalesBuckets(db, orgId, { ...r, interval: "total" }),
+  ]);
 
   const rows = lines.map((l) => {
     const ordered = n(l.quantity_ordered);
@@ -470,26 +575,26 @@ export async function salesByProduct<T extends "product" | "variant">(
     returns: sum("returns"),
     net_sales: sum("net_sales"),
   };
-  // Refunds are not always made line by line (an admin refund names an amount): what the lines do not show is `unattributed_returns`.
-  // A retained return fee's part of the sales reversals is not in any product row (a row counts what its lines paid): it is a line of its own.
-  const overall = await querySalesBuckets(db, orgId, { ...r, interval: "total" });
-  const kept = overall.feeReturns;
+  const overallTotals = overall?.totals ?? null;
+  const kept = overall?.feeReturns ?? 0;
   return {
     report: (by === "product" ? "sales_by_product" : "sales_by_variant") as T extends "product" ? "sales_by_product" : "sales_by_variant",
     money: "minor_units" as const,
-    currency: overall.currency,
+    currency: overall?.currency ?? opts?.currency ?? null,
     ...r,
     rows: rows as (T extends "product" ? ProductSalesRow : VariantSalesRow)[],
     totals,
-    reconciliation: {
-      gross_sales: overall.totals.gross_sales,
-      discounts: overall.totals.discounts,
-      returns: overall.totals.returns,
-      ...(kept === 0 ? {} : { return_fees_in_returns: kept }),
-      unattributed_returns: overall.totals.returns - kept - totals.returns,
-      gross_sales_reconcile: overall.totals.gross_sales === totals.gross_sales,
-      discounts_reconcile: overall.totals.discounts === totals.discounts,
-    },
+    reconciliation: (overallTotals
+      ? {
+          gross_sales: overallTotals.gross_sales,
+          discounts: overallTotals.discounts,
+          returns: overallTotals.returns,
+          ...(kept === 0 ? {} : { return_fees_in_returns: kept }),
+          unattributed_returns: overallTotals.returns - kept - totals.returns,
+          gross_sales_reconcile: overallTotals.gross_sales === totals.gross_sales,
+          discounts_reconcile: overallTotals.discounts === totals.discounts,
+        }
+      : null) as S extends true ? null : { gross_sales: number; discounts: number; returns: number; return_fees_in_returns?: number; unattributed_returns: number; gross_sales_reconcile: boolean; discounts_reconcile: boolean },
   };
 }
 
@@ -497,67 +602,168 @@ export async function salesByProduct<T extends "product" | "variant">(
  * Sales by discount: groups orders and refunds by applied `cm__order_discounts` (code, automatic, or draft/import).
  * Refunds on discounted orders count in the period the refund happens (`f.created_at`).
  */
-export async function salesByDiscount(db: Db, orgId: string, r: Range) {
-  const sold = await rowsOf(db, sql`
-    with ord as (
-      select o.id as order_id, coalesce(o.shop_shipping_minor, o.shipping_minor) as shipping_minor, coalesce(o.shop_tax_minor, o.tax_minor) as tax_minor,
-        coalesce(o.shop_subtotal_minor + ${editedLines}, sums.gross) as gross, sums.units,
-        o.shop_total_minor, o.total_minor, o.shop_discount_minor, o.discount_minor, ${giftColumns}
-      from base.cm__orders o ${orderSale}
-      where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)}
-    ),
-    -- Each applied discount in the shop's currency: one allocation per order over its discounts, so they add up to the order's shop discount.
-    -- The share of the order's gift card discount (already in the shop's currency) each discount carries, by the same running-sum rule over its
-    -- discounts: the shares add up to the order's gift card discount, which the totals take off.
-    od as (
-      select d.*, ${allocated(sql`d.amount_minor`, sql`d.cum_amount`, sql`o.shop_discount_minor`, sql`o.discount_minor`)} as shop_amount_minor,
-        (case when d.order_amount = 0 then 0 else ${allocatedMinor(sql`d.amount_minor`, sql`d.cum_amount`, sql`o.gift_discount`, sql`d.order_amount`)} end)::bigint as gift_share
-      from (select d.*, sum(d.amount_minor) over (partition by d.order_id order by d.id) as cum_amount, sum(d.amount_minor) over (partition by d.order_id) as order_amount
-        from base.cm__order_discounts d where d.org_id = ${orgId}) d
-      join ord o on o.order_id = d.order_id
-    )
-    select coalesce(od.discount_code_id::text, 'code:' || upper(od.code)) as k,
-      max(od.discount_code_id::text) as discount_id,
-      max(od.code) as code,
-      coalesce(max(dc.title), max(od.code)) as title,
-      max(od.kind) as kind,
-      coalesce(max(dc.method), 'manual') as method,
-      count(distinct od.order_id)::int as orders,
-      coalesce(sum(ord.units), 0)::int as units_sold,
-      coalesce(sum(ord.gross), 0)::text as gross_sales, coalesce(sum(ord.gift_gross), 0)::text as gift_gross,
-      coalesce(sum(od.shop_amount_minor), 0)::text as discounts, coalesce(sum(od.gift_share), 0)::text as gift_discount,
-      coalesce(sum(ord.shipping_minor), 0)::text as shipping,
-      coalesce(sum(ord.tax_minor), 0)::text as taxes
-    from od
-    join ord on ord.order_id = od.order_id
-    left join base.cm__discount_codes dc on dc.org_id = od.org_id and dc.id = od.discount_code_id
-    where od.org_id = ${orgId}
-    group by coalesce(od.discount_code_id::text, 'code:' || upper(od.code))`);
-
-  const returned = await rowsOf(db, sql`
-    with ref as (
-      select f.order_id, sum(f.amount_minor - f.shipping_minor - f.tax_minor) as returns,
-        sum(f.shipping_minor) as shipping, sum(f.tax_minor) as taxes,
-        coalesce(sum(f.qty_returned), 0) as qty_returned, sum(f.gift_returned) as gift_returned
-      from ${refundsInShop(orgId)} f
-      where ${within(r, sql`f.created_at`)}
-      group by f.order_id
-    )
-    select coalesce(od.discount_code_id::text, 'code:' || upper(od.code)) as k,
-      max(od.discount_code_id::text) as discount_id,
-      max(od.code) as code,
-      coalesce(max(dc.title), max(od.code)) as title,
-      max(od.kind) as kind,
-      coalesce(max(dc.method), 'manual') as method,
-      coalesce(sum(ref.returns), 0)::text as returns,
-      coalesce(sum(ref.shipping), 0)::text as shipping,
-      coalesce(sum(ref.taxes), 0)::text as taxes,
-      coalesce(sum(ref.qty_returned), 0)::int as qty_returned, coalesce(sum(ref.gift_returned), 0)::text as gift_returned
-    from base.cm__order_discounts od
-    join ref on ref.order_id = od.order_id
-    left join base.cm__discount_codes dc on dc.org_id = od.org_id and dc.id = od.discount_code_id
-    where od.org_id = ${orgId}
-    group by coalesce(od.discount_code_id::text, 'code:' || upper(od.code))`);
+export async function salesByDiscount(db: Db, orgId: string, r: Range, opts?: { overall?: OverallSalesSummary }) {
+  const [sold, returned, distinctRows, overall] = await Promise.all([
+    rowsOf(db, sql`
+      with gift_products as (select id from base.cm__products where org_id = ${orgId} and is_gift_card),
+      base_ord as (
+        select o.id as order_id, o.manual_payment,
+          coalesce(o.shop_shipping_minor, o.shipping_minor) as shipping_minor,
+          coalesce(o.shop_tax_minor, o.tax_minor) as tax_minor,
+          o.shop_total_minor, o.total_minor, o.shop_subtotal_minor, o.subtotal_minor,
+          o.shop_discount_minor, o.discount_minor
+        from base.cm__orders o
+        where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)}
+      ),
+      raw_od as (
+        select d.*, sum(d.amount_minor) over (partition by d.order_id order by d.id) as cum_amount,
+          sum(d.amount_minor) over (partition by d.order_id) as order_amount
+        from base.cm__order_discounts d
+        where d.org_id = ${orgId} and d.order_id in (select order_id from base_ord)
+      ),
+      disc_ord as (
+        select o.* from base_ord o where o.order_id in (select distinct order_id from raw_od)
+      ),
+      line_sums as (
+        select l.order_id,
+          coalesce(sum(${lineGross}), 0) as gross,
+          coalesce(sum(sized.qty) filter (where not g.gift), 0) as units,
+          coalesce(sum(${lineGross}) filter (where g.gift), 0) as gift_gross,
+          coalesce(sum(${saleDiscount}) filter (where g.gift), 0) as gift_discount
+        from disc_ord o
+        join base.cm__order_lines l on l.org_id = ${orgId} and l.order_id = o.order_id ${saleSize}
+        left join gift_products gp on gp.id = l.product_id
+        cross join lateral (select coalesce(l.is_gift_card, gp.id is not null) as gift) g
+        group by l.order_id
+      ),
+      edit_sums as (
+        select e.order_id,
+          coalesce(sum(${editPriceDifferenceShop}), 0)::bigint as edit_diff
+        from disc_ord o
+        join base.cm__order_edits e on e.org_id = ${orgId} and e.order_id = o.order_id
+        where not o.manual_payment
+        group by e.order_id
+      ),
+      ord as (
+        select o.order_id, o.shipping_minor, o.tax_minor,
+          ${orderGrossWithEdits} as gross,
+          coalesce(ls.units, 0) as units,
+          o.shop_total_minor, o.total_minor, o.shop_discount_minor, o.discount_minor,
+          ${allocated(sql`coalesce(ls.gift_gross, 0)`, sql`coalesce(ls.gift_gross, 0)`, sql`o.shop_subtotal_minor`, sql`o.subtotal_minor`)} as gift_gross,
+          ${allocated(sql`coalesce(ls.gift_discount, 0)`, sql`coalesce(ls.gift_discount, 0)`, sql`o.shop_discount_minor`, sql`o.discount_minor`)} as gift_discount
+        from disc_ord o
+        left join line_sums ls on ls.order_id = o.order_id
+        left join edit_sums es on es.order_id = o.order_id
+      ),
+      od as (
+        select d.*, ${allocated(sql`d.amount_minor`, sql`d.cum_amount`, sql`o.shop_discount_minor`, sql`o.discount_minor`)} as shop_amount_minor,
+          (case when d.order_amount = 0 then 0 else ${allocatedMinor(sql`d.amount_minor`, sql`d.cum_amount`, sql`o.gift_discount`, sql`d.order_amount`)} end)::bigint as gift_share
+        from raw_od d
+        join ord o on o.order_id = d.order_id
+      )
+      select coalesce(od.discount_code_id::text, 'code:' || upper(od.code)) as k,
+        max(od.discount_code_id::text) as discount_id,
+        max(od.code) as code,
+        coalesce(max(dc.title), max(od.code)) as title,
+        max(od.kind) as kind,
+        coalesce(max(dc.method), 'manual') as method,
+        count(distinct od.order_id)::int as orders,
+        coalesce(sum(ord.units), 0)::int as units_sold,
+        coalesce(sum(ord.gross), 0)::text as gross_sales, coalesce(sum(ord.gift_gross), 0)::text as gift_gross,
+        coalesce(sum(od.shop_amount_minor), 0)::text as discounts, coalesce(sum(od.gift_share), 0)::text as gift_discount,
+        coalesce(sum(ord.shipping_minor), 0)::text as shipping,
+        coalesce(sum(ord.tax_minor), 0)::text as taxes
+      from od
+      join ord on ord.order_id = od.order_id
+      left join base.cm__discount_codes dc on dc.org_id = od.org_id and dc.id = od.discount_code_id
+      group by coalesce(od.discount_code_id::text, 'code:' || upper(od.code))`),
+    rowsOf(db, sql`
+      with ref as (
+        select f.order_id, sum(f.amount_minor - f.shipping_minor - f.tax_minor) as returns,
+          sum(f.shipping_minor) as shipping, sum(f.tax_minor) as taxes,
+          coalesce(sum(f.qty_returned), 0) as qty_returned, sum(f.gift_returned) as gift_returned
+        from ${refundsInShop(orgId, r)} f
+        group by f.order_id
+      )
+      select coalesce(od.discount_code_id::text, 'code:' || upper(od.code)) as k,
+        max(od.discount_code_id::text) as discount_id,
+        max(od.code) as code,
+        coalesce(max(dc.title), max(od.code)) as title,
+        max(od.kind) as kind,
+        coalesce(max(dc.method), 'manual') as method,
+        coalesce(sum(ref.returns), 0)::text as returns,
+        coalesce(sum(ref.shipping), 0)::text as shipping,
+        coalesce(sum(ref.taxes), 0)::text as taxes,
+        coalesce(sum(ref.qty_returned), 0)::int as qty_returned, coalesce(sum(ref.gift_returned), 0)::text as gift_returned
+      from base.cm__order_discounts od
+      join ref on ref.order_id = od.order_id
+      left join base.cm__discount_codes dc on dc.org_id = od.org_id and dc.id = od.discount_code_id
+      where od.org_id = ${orgId}
+      group by coalesce(od.discount_code_id::text, 'code:' || upper(od.code))`),
+    rowsOf(db, sql`
+      with gift_products as (select id from base.cm__products where org_id = ${orgId} and is_gift_card),
+      ord as (
+        select o.id, o.manual_payment,
+          coalesce(o.shop_shipping_minor, o.shipping_minor) as shipping_minor,
+          coalesce(o.shop_tax_minor, o.tax_minor) as tax_minor,
+          o.shop_total_minor, o.total_minor, o.shop_subtotal_minor, o.subtotal_minor,
+          o.shop_discount_minor, o.discount_minor
+        from base.cm__orders o
+        where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)}
+          and exists (select 1 from base.cm__order_discounts od where od.org_id = ${orgId} and od.order_id = o.id)
+      ),
+      line_sums as (
+        select l.order_id,
+          coalesce(sum(${lineGross}), 0) as gross,
+          coalesce(sum(${saleDiscount}), 0) as discount,
+          coalesce(sum(sized.qty) filter (where not g.gift), 0) as units,
+          coalesce(sum(${lineGross}) filter (where g.gift), 0) as gift_gross,
+          coalesce(sum(${saleDiscount}) filter (where g.gift), 0) as gift_discount
+        from ord o
+        join base.cm__order_lines l on l.org_id = ${orgId} and l.order_id = o.id ${saleSize}
+        left join gift_products gp on gp.id = l.product_id
+        cross join lateral (select coalesce(l.is_gift_card, gp.id is not null) as gift) g
+        group by l.order_id
+      ),
+      edit_sums as (
+        select e.order_id,
+          coalesce(sum(${editPriceDifferenceShop}), 0)::bigint as edit_diff
+        from ord o
+        join base.cm__order_edits e on e.org_id = ${orgId} and e.order_id = o.id
+        where not o.manual_payment
+        group by e.order_id
+      ),
+      s as (
+        select o.id, o.shipping_minor, o.tax_minor,
+          ${orderGrossWithEdits} as gross,
+          coalesce(ls.units, 0) as units,
+          coalesce(o.shop_discount_minor, case when o.manual_payment then coalesce(ls.discount, 0) else o.discount_minor end) as discount_minor,
+          ${allocated(sql`coalesce(ls.gift_gross, 0)`, sql`coalesce(ls.gift_gross, 0)`, sql`o.shop_subtotal_minor`, sql`o.subtotal_minor`)} as gift_gross,
+          ${allocated(sql`coalesce(ls.gift_discount, 0)`, sql`coalesce(ls.gift_discount, 0)`, sql`o.shop_discount_minor`, sql`o.discount_minor`)} as gift_discount
+        from ord o
+        left join line_sums ls on ls.order_id = o.id
+        left join edit_sums es on es.order_id = o.id
+      ),
+      rf as (
+        select f.amount_minor - f.shipping_minor - f.tax_minor as returns, f.shipping_minor, f.tax_minor, f.gift_returned, f.qty_returned
+        from ${refundsInShop(orgId, r)} f
+        where exists (select 1 from base.cm__order_discounts od where od.org_id = ${orgId} and od.order_id = f.order_id)
+      )
+      select
+        (select count(*)::int from s) as orders,
+        (select coalesce(sum(units), 0)::int from s) - (select coalesce(sum(qty_returned), 0)::int from rf) as units_sold,
+        (select coalesce(sum(gross), 0)::text from s) as gross_sales,
+        (select coalesce(sum(discount_minor), 0)::text from s) as discounts,
+        (select coalesce(sum(gift_gross), 0)::text from s) as gift_gross,
+        (select coalesce(sum(gift_discount), 0)::text from s) as gift_discount,
+        (select coalesce(sum(returns), 0)::text from rf) as returns,
+        (select coalesce(sum(gift_returned), 0)::text from rf) as gift_returned,
+        ((select coalesce(sum(shipping_minor), 0) from s) - (select coalesce(sum(shipping_minor), 0) from rf))::text as shipping,
+        ((select coalesce(sum(tax_minor), 0) from s) - (select coalesce(sum(tax_minor), 0) from rf))::text as taxes`),
+    opts?.overall
+      ? Promise.resolve(opts.overall)
+      : salesOverTimeSemantic(db, orgId, { ...r, interval: "total" }),
+  ]);
 
   type DiscountRow = {
     discount_id: string | null;
@@ -619,37 +825,7 @@ export async function salesByDiscount(db: Db, orgId: string, r: Range) {
     })
     .sort((a, b) => b.discounts - a.discounts || b.orders - a.orders || a.code.localeCompare(b.code));
 
-  // Distinct discounted-order totals (never double-counts orders that stacked multiple discounts).
-  const [distinctTotals] = await rowsOf(db, sql`
-    with disc_orders as (
-      select distinct od.order_id from base.cm__order_discounts od where od.org_id = ${orgId}
-    ),
-    s as (
-      select o.id, coalesce(o.shop_shipping_minor, o.shipping_minor) as shipping_minor, coalesce(o.shop_tax_minor, o.tax_minor) as tax_minor,
-        coalesce(o.shop_subtotal_minor + ${editedLines}, sums.gross) as gross, sums.units,
-        coalesce(o.shop_discount_minor, case when o.manual_payment then sums.discount else o.discount_minor end) as discount_minor, ${giftColumns}
-      from base.cm__orders o join disc_orders d on d.order_id = o.id
-      ${orderSale}
-      where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)}
-    ),
-    rf as (
-      select f.amount_minor - f.shipping_minor - f.tax_minor as returns, f.shipping_minor, f.tax_minor, f.gift_returned, f.qty_returned
-      from ${refundsInShop(orgId)} f
-      join disc_orders d on d.order_id = f.order_id
-      where ${within(r, sql`f.created_at`)}
-    )
-    select
-      (select count(*)::int from s) as orders,
-      (select coalesce(sum(units), 0)::int from s) - (select coalesce(sum(qty_returned), 0)::int from rf) as units_sold,
-      (select coalesce(sum(gross), 0)::text from s) as gross_sales,
-      (select coalesce(sum(discount_minor), 0)::text from s) as discounts,
-      (select coalesce(sum(gift_gross), 0)::text from s) as gift_gross,
-      (select coalesce(sum(gift_discount), 0)::text from s) as gift_discount,
-      (select coalesce(sum(returns), 0)::text from rf) as returns,
-      (select coalesce(sum(gift_returned), 0)::text from rf) as gift_returned,
-      ((select coalesce(sum(shipping_minor), 0) from s) - (select coalesce(sum(shipping_minor), 0) from rf))::text as shipping,
-      ((select coalesce(sum(tax_minor), 0) from s) - (select coalesce(sum(tax_minor), 0) from rf))::text as taxes`);
-
+  const [distinctTotals] = distinctRows;
   const gross = n(distinctTotals.gross_sales) - n(distinctTotals.gift_gross);
   const discounts = n(distinctTotals.discounts) - n(distinctTotals.gift_discount);
   const returns = n(distinctTotals.returns) - n(distinctTotals.gift_returned);
@@ -667,7 +843,6 @@ export async function salesByDiscount(db: Db, orgId: string, r: Range) {
     taxes,
     total_sales: netSales + shipping + taxes,
   };
-  const overall = await salesOverTimeSemantic(db, orgId, { ...r, interval: "total" });
   return {
     report: "sales_by_discount" as const,
     money: "minor_units" as const,
@@ -758,58 +933,103 @@ export function classifyOrderChannel(p: RawOrderProvenance): { channel: string; 
   return { channel: "Online Store", channel_type: "storefront" };
 }
 
-const provenanceLateral = sql`cross join lateral (
+const provenanceLateral = sql`left join lateral (
   select
     max(a->>'value') filter (where lower(a->>'key') in ('agent_channel', 'agent_name')) as agent_channel,
     max(a->>'value') filter (where lower(a->>'key') = 'ucp_agent_profile') as ucp_profile,
     max(a->>'value') filter (where lower(a->>'key') in ('acp_agent', 'acp_agent_id')) as acp_agent,
     max(a->>'value') filter (where lower(a->>'key') in ('sales_channel', 'channel', 'source_name')) as sales_channel,
     max(a->>'value') filter (where lower(a->>'key') in ('provenance', 'order_provenance')) as provenance
-  from jsonb_array_elements(coalesce(o.attributes, '[]'::jsonb)) a
-) prov`;
+  from jsonb_array_elements(o.attributes) a
+) prov on o.attributes is not null and jsonb_typeof(o.attributes) = 'array' and jsonb_array_length(o.attributes) > 0`;
 
 /**
  * Sales by channel, including agent channels from order provenance (UCP, ACP, custom agent attributes),
  * Draft Orders, Subscriptions, Shopify Import, and Online Store. Reconciles 100% with sales over time.
  */
-export async function salesByChannel(db: Db, orgId: string, r: Range) {
-  const sold = await rowsOf(db, sql`
-    with s as (
-      select prov.agent_channel, prov.ucp_profile, prov.acp_agent, prov.sales_channel, prov.provenance,
-        (o.draft_order_id is not null) as has_draft,
-        (o.subscription_contract_id is not null) as has_sub,
-        o.source,
-        coalesce(o.shop_shipping_minor, o.shipping_minor) as shipping_minor, coalesce(o.shop_tax_minor, o.tax_minor) as tax_minor,
-        coalesce(o.shop_subtotal_minor + ${editedLines}, sums.gross) as gross, sums.units,
-        coalesce(o.shop_discount_minor, case when o.manual_payment then sums.discount else o.discount_minor end) as discount_minor, ${giftColumns}
-      from base.cm__orders o
-      ${provenanceLateral}
-      ${orderSale}
-      where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)}
-    )
-    select agent_channel, ucp_profile, acp_agent, sales_channel, provenance, has_draft, has_sub, source,
-      count(*)::int as orders, sum(units)::int as units, sum(gross)::text as gross,
-      sum(discount_minor)::text as discounts, sum(shipping_minor)::text as shipping, sum(tax_minor)::text as taxes, sum(gift_gross)::text as gift_gross, sum(gift_discount)::text as gift_discount
-    from s
-    group by agent_channel, ucp_profile, acp_agent, sales_channel, provenance, has_draft, has_sub, source`);
-
-  const returned = await rowsOf(db, sql`
-    with x as (
-      select prov.agent_channel, prov.ucp_profile, prov.acp_agent, prov.sales_channel, prov.provenance,
-        (o.draft_order_id is not null) as has_draft,
-        (o.subscription_contract_id is not null) as has_sub,
-        o.source,
-        f.amount_minor, f.shipping_minor, f.tax_minor, f.gift_returned, f.qty_returned
-      from ${refundsInShop(orgId)} f
-      join base.cm__orders o on o.org_id = f.org_id and o.id = f.order_id
-      ${provenanceLateral}
-      where ${within(r, sql`f.created_at`)}
-    )
-    select agent_channel, ucp_profile, acp_agent, sales_channel, provenance, has_draft, has_sub, source,
-      sum(amount_minor - shipping_minor - tax_minor)::text as returns,
-      sum(shipping_minor)::text as shipping, sum(tax_minor)::text as taxes, sum(qty_returned)::int as qty_returned, sum(gift_returned)::text as gift_returned
-    from x
-    group by agent_channel, ucp_profile, acp_agent, sales_channel, provenance, has_draft, has_sub, source`);
+export async function salesByChannel(
+  db: Db,
+  orgId: string,
+  r: Range,
+  opts?: { overall?: OverallSalesSummary; skipReconciliation?: boolean; currency?: string | null },
+) {
+  const [sold, returned, overall] = await Promise.all([
+    rowsOf(db, sql`
+      with gift_products as (select id from base.cm__products where org_id = ${orgId} and is_gift_card),
+      ord as (
+        select o.id, o.attributes, o.draft_order_id, o.subscription_contract_id, o.source, o.manual_payment,
+          o.shop_total_minor, o.total_minor, o.shop_subtotal_minor, o.subtotal_minor,
+          o.shop_discount_minor, o.discount_minor, o.shop_shipping_minor, o.shipping_minor,
+          o.shop_tax_minor, o.tax_minor
+        from base.cm__orders o
+        where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)}
+      ),
+      line_sums as (
+        select l.order_id,
+          coalesce(sum(${lineGross}), 0) as gross,
+          coalesce(sum(${saleDiscount}), 0) as discount,
+          coalesce(sum(sized.qty) filter (where not g.gift), 0) as units,
+          coalesce(sum(${lineGross}) filter (where g.gift), 0) as gift_gross,
+          coalesce(sum(${saleDiscount}) filter (where g.gift), 0) as gift_discount
+        from ord o
+        join base.cm__order_lines l on l.org_id = ${orgId} and l.order_id = o.id ${saleSize}
+        left join gift_products gp on gp.id = l.product_id
+        cross join lateral (select coalesce(l.is_gift_card, gp.id is not null) as gift) g
+        group by l.order_id
+      ),
+      edit_sums as (
+        select e.order_id,
+          coalesce(sum(${editPriceDifferenceShop}), 0)::bigint as edit_diff
+        from ord o
+        join base.cm__order_edits e on e.org_id = ${orgId} and e.order_id = o.id
+        where not o.manual_payment
+        group by e.order_id
+      ),
+      s as (
+        select prov.agent_channel, prov.ucp_profile, prov.acp_agent, prov.sales_channel, prov.provenance,
+          (o.draft_order_id is not null) as has_draft,
+          (o.subscription_contract_id is not null) as has_sub,
+          o.source,
+          coalesce(o.shop_shipping_minor, o.shipping_minor) as shipping_minor,
+          coalesce(o.shop_tax_minor, o.tax_minor) as tax_minor,
+          ${orderGrossWithEdits} as gross,
+          coalesce(ls.units, 0) as units,
+          coalesce(o.shop_discount_minor, case when o.manual_payment then coalesce(ls.discount, 0) else o.discount_minor end) as discount_minor,
+          ${allocated(sql`coalesce(ls.gift_gross, 0)`, sql`coalesce(ls.gift_gross, 0)`, sql`o.shop_subtotal_minor`, sql`o.subtotal_minor`)} as gift_gross,
+          ${allocated(sql`coalesce(ls.gift_discount, 0)`, sql`coalesce(ls.gift_discount, 0)`, sql`o.shop_discount_minor`, sql`o.discount_minor`)} as gift_discount
+        from ord o
+        left join line_sums ls on ls.order_id = o.id
+        left join edit_sums es on es.order_id = o.id
+        ${provenanceLateral}
+      )
+      select agent_channel, ucp_profile, acp_agent, sales_channel, provenance, has_draft, has_sub, source,
+        count(*)::int as orders, sum(units)::int as units, sum(gross)::text as gross,
+        sum(discount_minor)::text as discounts, sum(shipping_minor)::text as shipping, sum(tax_minor)::text as taxes,
+        sum(gift_gross)::text as gift_gross, sum(gift_discount)::text as gift_discount
+      from s
+      group by agent_channel, ucp_profile, acp_agent, sales_channel, provenance, has_draft, has_sub, source`),
+    rowsOf(db, sql`
+      with x as (
+        select prov.agent_channel, prov.ucp_profile, prov.acp_agent, prov.sales_channel, prov.provenance,
+          (o.draft_order_id is not null) as has_draft,
+          (o.subscription_contract_id is not null) as has_sub,
+          o.source,
+          f.amount_minor, f.shipping_minor, f.tax_minor, f.gift_returned, f.qty_returned
+        from ${refundsInShop(orgId, r)} f
+        join base.cm__orders o on o.org_id = f.org_id and o.id = f.order_id
+        ${provenanceLateral}
+      )
+      select agent_channel, ucp_profile, acp_agent, sales_channel, provenance, has_draft, has_sub, source,
+        sum(amount_minor - shipping_minor - tax_minor)::text as returns,
+        sum(shipping_minor)::text as shipping, sum(tax_minor)::text as taxes, sum(qty_returned)::int as qty_returned, sum(gift_returned)::text as gift_returned
+      from x
+      group by agent_channel, ucp_profile, acp_agent, sales_channel, provenance, has_draft, has_sub, source`),
+    opts?.overall
+      ? Promise.resolve(opts.overall)
+      : opts?.skipReconciliation
+        ? Promise.resolve(null)
+        : salesOverTimeSemantic(db, orgId, { ...r, interval: "total" }),
+  ]);
 
   type ChannelRow = {
     channel: string;
@@ -884,20 +1104,22 @@ export async function salesByChannel(db: Db, orgId: string, r: Range) {
     share: totals.total_sales > 0 ? Number((row.total_sales / totals.total_sales).toFixed(4)) : 0,
   }));
 
-  const overall = await salesOverTimeSemantic(db, orgId, { ...r, interval: "total" });
+  const overallTotals = overall?.totals ?? null;
   return {
     report: "sales_by_channel" as const,
     money: "minor_units" as const,
-    currency: overall.currency,
+    currency: overall?.currency ?? opts?.currency ?? null,
     ...r,
     columns: ["channel", "channel_type", "orders", "units_sold", "gross_sales", "discounts", "returns", "net_sales", "shipping", "taxes", "total_sales"],
     rows,
     totals,
-    reconciliation: {
-      total_sales: overall.totals.total_sales,
-      orders: overall.totals.orders,
-      reconciles: overall.totals.total_sales === totals.total_sales && overall.totals.orders === totals.orders,
-    },
+    reconciliation: overallTotals
+      ? {
+          total_sales: overallTotals.total_sales,
+          orders: overallTotals.orders,
+          reconciles: overallTotals.total_sales === totals.total_sales && overallTotals.orders === totals.orders,
+        }
+      : null,
   };
 }
 
@@ -962,22 +1184,60 @@ export async function averageOrderValue(db: Db, orgId: string, r: Range) {
  * (a customer's n-th sale, counted over all their sales, is what is looked at: n >= 2 makes them returning). A fraction between 0 and 1.
  */
 export async function returningCustomerRate(db: Db, orgId: string, r: Range) {
-  const rows = await rowsOf(db, sql`
-    with nth as (
-      select o.customer_id, o.placed_at, row_number() over (partition by o.customer_id order by o.placed_at, o.id) as n
-      from base.cm__orders o where o.org_id = ${orgId} and o.customer_id is not null and ${SALE}),
-    x as (select ${bucket(r, sql`placed_at`)} as b, customer_id, max(n) as n from nth where ${within(r, sql`placed_at`)} group by 1, 2)
-    select b, count(*)::int as customers, count(*) filter (where n >= 2)::int as returning_customers from x group by b order by b`);
-  const out = rows.map((x) => ({
+  // Single pass: probe prior orders ONLY for customers who ordered inside `r` via EXISTS on
+  // cm__orders_org_customer_placed_ix (org_id, customer_id, placed_at DESC), instead of scanning
+  // the org's entire historical order table before `from`.
+  const prior = r.from
+    ? sql`select pc.customer_id
+      from (select distinct customer_id from period_raw) pc
+      where exists (
+        select 1 from base.cm__orders o
+        where o.org_id = ${orgId}
+          and o.customer_id = pc.customer_id
+          and ${SALE}
+          and o.placed_at < ((${r.from}::timestamp at time zone ${r.timezone}) + interval '2 days')
+          and (o.placed_at at time zone ${r.timezone}) < ${r.from}::timestamp
+      )`
+    : sql`select null::uuid as customer_id where false`;
+  const combined = await rowsOf(db, sql`
+    with period_raw as (
+      select o.customer_id, o.placed_at, o.id, ${bucket(r, sql`o.placed_at`)} as b
+      from base.cm__orders o
+      where o.org_id = ${orgId} and o.customer_id is not null and ${SALE} and ${within(r, sql`o.placed_at`)}
+    ),
+    prior_custs as (${prior}),
+    cust_period as (
+      select p.b, p.customer_id,
+        row_number() over (partition by p.customer_id order by p.placed_at, p.id) as rn_in_period,
+        (pc.customer_id is not null) as had_prior
+      from period_raw p
+      left join prior_custs pc on pc.customer_id = p.customer_id
+    ),
+    by_bucket as (
+      select b, customer_id, bool_or(had_prior or rn_in_period >= 2) as is_ret
+      from cust_period
+      group by b, customer_id
+    ),
+    by_total as (
+      select customer_id, bool_or(had_prior or rn_in_period >= 2) as is_ret
+      from cust_period
+      group by customer_id
+    )
+    select false as is_total, b, count(*)::int as customers, count(*) filter (where is_ret)::int as returning_customers
+    from by_bucket
+    group by b
+    union all
+    select true as is_total, null::text as b, count(*)::int as customers, count(*) filter (where is_ret)::int as returning_customers
+    from by_total
+    order by is_total asc, b asc`);
+  const bucketRows = combined.filter((x) => !x.is_total);
+  const all = combined.find((x) => Boolean(x.is_total)) ?? { customers: 0, returning_customers: 0 };
+  const out = bucketRows.map((x) => ({
     date: String(x.b),
     customers: n(x.customers),
     returning_customers: n(x.returning_customers),
     returning_customer_rate: n(x.customers) ? Number((n(x.returning_customers) / n(x.customers)).toFixed(4)) : null,
   }));
-  const [all] = await rowsOf(db, sql`
-    with nth as (select o.customer_id, o.placed_at, row_number() over (partition by o.customer_id order by o.placed_at, o.id) as n from base.cm__orders o where o.org_id = ${orgId} and o.customer_id is not null and ${SALE}),
-    x as (select customer_id, max(n) as n from nth where ${within(r, sql`placed_at`)} group by 1)
-    select count(*)::int as customers, count(*) filter (where n >= 2)::int as returning_customers from x`);
   return {
     report: "returning_customer_rate", ...r, columns: ["date", "customers", "returning_customers", "returning_customer_rate"], rows: out,
     totals: { customers: n(all.customers), returning_customers: n(all.returning_customers), returning_customer_rate: n(all.customers) ? Number((n(all.returning_customers) / n(all.customers)).toFixed(4)) : null },
@@ -1071,7 +1331,7 @@ export async function lowStock(db: Db, orgId: string) {
   };
 }
 
-const qualifyingSale = sql`${SALE} and o.shopify_history ->> 'test' is distinct from 'true'`;
+export const qualifyingSale = sql`${SALE} and o.shopify_history ->> 'test' is distinct from 'true'`;
 
 const basisPoints = (part: bigint, whole: bigint) =>
   whole > 0n ? minorAsNumber(shareMinor(part, 10000n, whole)) : 0;
@@ -1193,5 +1453,195 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
       taxesIncluded: Boolean(x.taxes_included), ...liabilityTotals(x),
     })),
     totals: amounts.filter((x) => x.summary).map(liabilityTotals),
+  };
+}
+
+// ---- Analytics depth: conversion funnel, COGS profit and margin, inventory sell-through ----
+
+/** `part` as basis points of `whole`, half-up, or null when there is nothing to divide by (a zero stage is no rate, never 0 or Infinity). */
+export function rateBps(part: number, whole: number): number | null {
+  return whole > 0 ? Math.floor((part * 20000 + whole) / (whole * 2)) : null;
+}
+
+const FUNNEL_STAGES = [
+  { key: "sessions", label: "Sessions" },
+  { key: "added_to_cart", label: "Added to cart" },
+  { key: "reached_checkout", label: "Reached checkout" },
+  { key: "completed_orders", label: "Completed purchase" },
+] as const;
+
+type FunnelCounts = { sessions: number; added_to_cart: number; reached_checkout: number; completed_orders: number };
+
+function funnelRates(c: FunnelCounts) {
+  return {
+    add_to_cart_bps: rateBps(c.added_to_cart, c.sessions),
+    cart_to_checkout_bps: rateBps(c.reached_checkout, c.added_to_cart),
+    checkout_to_purchase_bps: rateBps(c.completed_orders, c.reached_checkout),
+    conversion_bps: rateBps(c.completed_orders, c.sessions),
+  };
+}
+
+/**
+ * Conversion funnel: sessions, sessions that added to cart, sessions that reached checkout (distinct bot-filtered browser session-days from
+ * `cm__events`, the same session rule as the sessions report), then completed orders (sales dated by `placed_at`, test orders left out).
+ * Stage rates are basis points of the previous stage and null when that stage is 0. Orders the pixel never saw (blocked browser) can make the last
+ * stage exceed the one before it; the rate then shows above 10000 rather than being clamped.
+ */
+export async function conversionFunnel(db: Db, orgId: string, r: Range) {
+  const seen = await rowsOf(db, sql`
+    with e as (
+      select ${bucket(r, sql`occurred_at`)} as b, ev.name,
+        (occurred_at at time zone ${r.timezone})::date::text || '|' || session_id as session_day
+      from base.cm__events ev
+      where ev.org_id = ${orgId} and ${within(r, sql`occurred_at`)} and ${sessionEventSql("ev")}
+    )
+    select b, count(distinct session_day)::int as sessions,
+      count(distinct session_day) filter (where name = 'product_added_to_cart')::int as added_to_cart,
+      count(distinct session_day) filter (where name = 'checkout_started')::int as reached_checkout
+    from e group by b`);
+  const placed = await rowsOf(db, sql`
+    select ${bucket(r, sql`o.placed_at`)} as b, count(*)::int as completed_orders
+    from base.cm__orders o where o.org_id = ${orgId} and ${qualifyingSale} and ${within(r, sql`o.placed_at`)} group by b`);
+  const byBucket = new Map<string, FunnelCounts>();
+  const at = (b: string) => byBucket.get(b) ?? byBucket.set(b, { sessions: 0, added_to_cart: 0, reached_checkout: 0, completed_orders: 0 }).get(b)!;
+  for (const x of seen) Object.assign(at(String(x.b)), { sessions: n(x.sessions), added_to_cart: n(x.added_to_cart), reached_checkout: n(x.reached_checkout) });
+  for (const x of placed) at(String(x.b)).completed_orders = n(x.completed_orders);
+  const rows = [...byBucket].sort(([a], [b]) => a.localeCompare(b)).map(([date, c]) => ({ date, ...c, ...funnelRates(c) }));
+  const totals: FunnelCounts = { sessions: 0, added_to_cart: 0, reached_checkout: 0, completed_orders: 0 };
+  for (const x of rows) for (const k of Object.keys(totals) as (keyof FunnelCounts)[]) totals[k] += x[k];
+  const stages = FUNNEL_STAGES.map((s, i) => {
+    const count = totals[s.key];
+    const previous = i === 0 ? null : totals[FUNNEL_STAGES[i - 1].key];
+    const stageRate = previous === null ? null : rateBps(count, previous);
+    return {
+      stage: s.key, label: s.label, count,
+      rate_from_previous_bps: stageRate,
+      drop_off_bps: stageRate === null ? null : Math.max(0, 10000 - stageRate),
+      rate_from_sessions_bps: rateBps(count, totals.sessions),
+    };
+  });
+  return {
+    report: "conversion_funnel" as const,
+    ...r,
+    columns: ["date", "sessions", "added_to_cart", "reached_checkout", "completed_orders", "add_to_cart_bps", "cart_to_checkout_bps", "checkout_to_purchase_bps", "conversion_bps"],
+    stages,
+    rows,
+    totals: { ...totals, ...funnelRates(totals) },
+  };
+}
+
+/**
+ * Profit by product: net sales (the sales-by-product figures, so it reconciles with the sales reports) against the cost of goods sold, which is
+ * the variant's `cost_minor` times the units sold on the period's sales (an order's own sale quantity; returned units are not netted back, since a
+ * returned item is not always restocked). A product with a unit sold on a variant that has no cost is `cost_recorded: false`: its COGS, gross profit
+ * and margin are null, never 0, so a missing cost cannot pass as a 100% margin. Totals count only products with a recorded cost in profit and margin.
+ * Cost is the variant's cost now (the catalog keeps no cost history).
+ */
+export async function profitByProduct(db: Db, orgId: string, r: Range) {
+  const sales = await salesByProduct(db, orgId, r, "product");
+  const costs = await rowsOf(db, sql`
+    select l.product_id::text as id,
+      coalesce(sum(sized.qty) filter (where v.cost_minor is not null), 0)::int as units_costed,
+      coalesce(sum(sized.qty) filter (where v.cost_minor is null), 0)::int as units_uncosted,
+      coalesce(sum(${unitsCost}) filter (where v.cost_minor is not null), 0)::text as cost
+    from base.cm__orders o
+    join base.cm__order_lines l on l.org_id = o.org_id and l.order_id = o.id ${saleSize}
+    left join base.cm__variants v on v.org_id = l.org_id and v.id = l.variant_id
+    cross join lateral (select ${giftCardLine} as gift) g
+    where o.org_id = ${orgId} and ${SALE} and ${within(r, sql`o.placed_at`)} and sized.qty > 0 and not g.gift
+    group by l.product_id`);
+  const costOf = new Map(costs.map((c) => [c.id === null ? "" : String(c.id), c]));
+  const rows = sales.rows.map((p) => {
+    const c = costOf.get(p.product_id ?? "");
+    const costed = n(c?.units_costed), uncosted = n(c?.units_uncosted);
+    const recorded = uncosted === 0;
+    const cost = costed > 0 ? n(c?.cost) : null;
+    const cogs = recorded ? (cost ?? 0) : null;
+    const profit = cogs === null ? null : p.net_sales - cogs;
+    return {
+      product_id: p.product_id, product_title: p.product_title, units_sold: p.units_sold, net_sales: p.net_sales,
+      units_costed: costed, units_uncosted: uncosted, cost_recorded: recorded, cost_minor: cost, cogs,
+      gross_profit: profit, gross_margin_bps: profit === null ? null : rateBps(profit, p.net_sales),
+    };
+  }).sort((a, b) => (b.gross_profit ?? Number.NEGATIVE_INFINITY) - (a.gross_profit ?? Number.NEGATIVE_INFINITY) || b.net_sales - a.net_sales);
+  const costedRows = rows.filter((x) => x.cost_recorded);
+  const sum = (xs: typeof rows, f: (x: (typeof rows)[number]) => number) => xs.reduce((t, x) => t + f(x), 0);
+  const costedNet = sum(costedRows, (x) => x.net_sales);
+  const cogs = sum(costedRows, (x) => x.cogs ?? 0);
+  const profit = costedNet - cogs;
+  const netSales = sum(rows, (x) => x.net_sales);
+  return {
+    report: "profit_by_product" as const,
+    money: "minor_units" as const,
+    currency: sales.currency,
+    from: r.from, to: r.to, interval: r.interval, timezone: r.timezone,
+    columns: ["product_title", "units_sold", "net_sales", "cost_recorded", "cogs", "gross_profit", "gross_margin_bps"],
+    rows,
+    totals: {
+      units_sold: sum(rows, (x) => x.units_sold), net_sales: netSales, costed_net_sales: costedNet,
+      uncosted_net_sales: netSales - costedNet, uncosted_products: rows.length - costedRows.length,
+      cogs, gross_profit: profit, gross_margin_bps: rateBps(profit, costedNet),
+    },
+    reconciliation: {
+      net_sales: sales.totals.net_sales,
+      sales_report_net_sales: sales.totals.gross_sales - sales.totals.discounts - sales.totals.returns,
+      reconciles: netSales === sales.totals.gross_sales - sales.totals.discounts - sales.totals.returns,
+    },
+  };
+}
+
+export const todayIn = (timezone: string) => new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+export const dayNumber = (day: string) => Math.round(Date.parse(`${day}T00:00:00Z`) / 86_400_000);
+
+/**
+ * Inventory sell-through per variant: units sold in the period (sales-by-variant units, net of returns), the stock available now across locations
+ * (`ending_inventory`, on hand less committed and reserved, never below 0), and the stock the period started with, taken as ending plus sold (the
+ * catalog keeps no stock history, so receipts inside the period are not separated out). sell_through = sold / (sold + ending); days remaining =
+ * ending stock at the period's sales pace, null when nothing sold. The window is `from`..`to`, default the 30 days ending today in the shop's zone.
+ */
+export async function inventorySellThrough(db: Db, orgId: string, range: Range) {
+  const to = range.to ?? todayIn(range.timezone);
+  const from = range.from ?? new Date((dayNumber(to) - 29) * 86_400_000).toISOString().slice(0, 10);
+  const r: Range = { ...range, from, to, interval: "total" };
+  const days = dayNumber(to) - dayNumber(from) + 1;
+  const sold = await salesByProduct(db, orgId, r, "variant");
+  const stock = await rowsOf(db, sql`
+    select v.id::text as variant_id, p.title as product_title, v.title as variant_title, v.sku,
+      sum(i.on_hand + i.damaged + i.quality_control + i.safety_stock + i.other_unavailable)::int as on_hand,
+      sum(greatest(i.on_hand - i.committed - i.reserved, 0))::int as available
+    from base.cm__inventory_levels i
+    join base.cm__variants v on v.org_id = i.org_id and v.id = i.variant_id
+    join base.cm__products p on p.org_id = v.org_id and p.id = v.product_id
+    where i.org_id = ${orgId}
+    group by v.id, p.title, v.title, v.sku, v.position order by p.title, v.position, v.id`);
+  const unitsOf = new Map(sold.rows.filter((x) => x.variant_id).map((x) => [x.variant_id as string, x.units_sold]));
+  const rows = stock.map((s) => {
+    const units = Math.max(0, unitsOf.get(String(s.variant_id)) ?? 0);
+    const ending = n(s.available);
+    const pace = units / days;
+    return {
+      variant_id: String(s.variant_id), product_title: String(s.product_title), variant_title: String(s.variant_title), sku: (s.sku as string | null) ?? null,
+      starting_inventory: ending + units, units_sold: units, ending_inventory: ending, on_hand: n(s.on_hand),
+      sell_through_bps: rateBps(units, units + ending),
+      avg_daily_units: Math.round(pace * 100) / 100,
+      days_of_inventory_remaining: units > 0 ? Math.round((ending / pace) * 10) / 10 : null,
+    };
+  });
+  const tracked = new Set(rows.map((x) => x.variant_id));
+  const untracked = sold.rows.filter((x) => !x.variant_id || !tracked.has(x.variant_id)).reduce((t, x) => t + Math.max(0, x.units_sold), 0);
+  const total = rows.reduce((t, x) => ({ units: t.units + x.units_sold, ending: t.ending + x.ending_inventory, on_hand: t.on_hand + x.on_hand }), { units: 0, ending: 0, on_hand: 0 });
+  const pace = total.units / days;
+  return {
+    report: "inventory_sell_through" as const,
+    from, to, days, timezone: range.timezone,
+    columns: ["product_title", "variant_title", "sku", "starting_inventory", "units_sold", "ending_inventory", "sell_through_bps", "avg_daily_units", "days_of_inventory_remaining"],
+    rows,
+    totals: {
+      starting_inventory: total.ending + total.units, units_sold: total.units, ending_inventory: total.ending, on_hand: total.on_hand,
+      sell_through_bps: rateBps(total.units, total.units + total.ending),
+      avg_daily_units: Math.round(pace * 100) / 100,
+      days_of_inventory_remaining: total.units > 0 ? Math.round((total.ending / pace) * 10) / 10 : null,
+      units_sold_without_stock_level: untracked,
+    },
   };
 }

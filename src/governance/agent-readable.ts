@@ -11,6 +11,7 @@ const ENGINE_SENTENCE = "a sentence the engine writes about the order's money, s
 const STRIPE_ID = "an id Stripe made for the payment: it opens nothing on its own";
 const SHOP_CONFIG = "the shop's own configuration or content, typed by the shop; it says nothing about a customer";
 const LABEL = "a label for filtering (Shopify's comma-separated tags), not prose about a person";
+const SHIPMENT_KEY = "a shipment's key (db/0893): a shipping profile's id or a fixed word the engine sets, not words a person typed";
 const PIXEL = "a custom pixel the shop's owner wrote: public, since the checkout serves it to every shopper's browser, and about no customer";
 
 export const AGENT_WEBHOOK_READABLE: Readonly<Record<string, Readonly<Record<string, string>>>> = {
@@ -32,6 +33,8 @@ export const AGENT_WEBHOOK_READABLE: Readonly<Record<string, Readonly<Record<str
 
 export const AGENT_READABLE: Readonly<Record<string, string>> = {
   // Classify these columns explicitly before agents read them.
+  // Which service reported a bounce or complaint (resend, ses, admin): the shop's own plumbing, nothing about a customer.
+  "email_suppressions.provider": SHOP_CONFIG,
   "collections.description_html": SHOP_CONFIG,
   "collections.image_alt": SHOP_CONFIG,
   "collections.rule_set": SHOP_CONFIG,
@@ -54,9 +57,14 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "checkout_links.slug": SHOP_CONFIG,
   "checkout_links.tags": LABEL,
   "checkout_links.title": SHOP_CONFIG,
+  // Search merchandising: the words a merchant groups as synonyms and the query a boost rule pins products for (db/0891). Shop configuration, no customer's.
+  "search_boosts.query_normalized": SHOP_CONFIG,
+  "search_synonyms.name": SHOP_CONFIG,
+  "search_synonyms.terms": SHOP_CONFIG,
   // consent_records is write-only. Keep customer_id, client_id and the rest of the consent record out of agent reads.
   "customer_consents.source": ENGINE,
   "customer_merges.summary": "the counts of what a merge moved and the names of the fields it took (orders, addresses, draft orders and so on): numbers and field names the engine writes, no value of a customer",
+  "customer_payment_methods.brand": "the card network brand reported by the payment provider (Visa, Mastercard, ...), not words a person typed",
   "customers.locale": "a BCP 47 language tag (the CHECK allows 2 to 35 letters, digits and hyphens): the language the shop writes to the customer in; no name, address or contact detail",
   // A fulfillment service (a 3PL or an app) the shop registered: its name and handle name the service, never a customer.
   // fulfillment_services.callback_url is hidden for a reader without customer_pii (pii.ts PERSONAL_UNDER, schema.ts personalProjections): like a webhook's address, it can carry a token.
@@ -97,8 +105,13 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "reconcile_findings.commerce_status": "a refund's or dispute's status word, a currency code, or the fixed words `reversal` and `correction`, as the Payments check wrote them from Stripe's and Commerce's own records (it keeps letters, underscores and spaces, up to 40, and no digit): no route lets a person type into it",
   "reconcile_findings.stripe_status": "a refund's or dispute's status word, or a currency code, as the Payments check read it from Stripe (it keeps letters, underscores and spaces, up to 40, and no digit): no route lets a person type into it",
   "reconcile_findings.subject_ref": STRIPE_ID + "; the CHECK allows only letters, digits and `_ : . -`, so no words. A checkout session's (`cs_`) is blanked by pii.ts as `stripeId`, and routes.ts leaves it out of the sentence for an agent",
+  "domains.verification_token": "the value of a public DNS TXT record (`_archway-verify.<host>`) that an owner publishes to prove they control a hostname: random, shows nothing of any customer, and gives no access",
   "domains.host": "a hostname of the shop, bound to it by the platform credential (cm.shop.domain_set) and shown by Settings > Domains: an address of the shop, not of a customer",
   "discount_codes.title": CATALOGUE,
+  // Digital downloads (db/0890): the merchant's own product file, named, typed and digested by the merchant's upload. The buyer's link and token are never in a read.
+  "digital_assets.filename": SHOP_CONFIG,
+  "digital_assets.content_type": SHOP_CONFIG,
+  "digital_assets.sha256": "the digest of the merchant's own product file bytes",
   "events.name": "the name of a standard pixel event (page_viewed and the like): /api/collect refuses any other name (collect/validate.ts isStandardEvent) and the server-side dispatcher writes names from the engine's own catalogue, so it is not words a person typed",
   "products.description": CATALOGUE,
   "products.description_html": CATALOGUE,
@@ -107,6 +120,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "products.seo_description": CATALOGUE,
   "products.seo_title": CATALOGUE,
   "products.tags": CATALOGUE,
+  "products.tax_code": "the product's provider tax category code (e.g. Stripe Tax txcd_99999999 or Avalara P0000000), constrained to 1..64 ASCII identifier characters by CHECK; catalogue configuration, never customer data",
   "products.title": CATALOGUE,
   "products.vendor": CATALOGUE,
   "variants.barcode": CATALOGUE,
@@ -114,10 +128,35 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "variants.title": CATALOGUE,
   "order_lines.product_title": "the product's title as sold: the shop's own name for it, from the catalogue, typed by the shop for a custom item, or imported from the shop's Shopify order",
   "order_lines.variant_title": "the variant's title as sold: the shop's own name for it, from the catalogue, typed by the shop for a custom item, or imported from the shop's Shopify order",
+  "order_lines.shipment_group_key": SHIPMENT_KEY,
+  "fulfillment_orders.shipment_group_key": SHIPMENT_KEY,
+  "carts.selected_delivery_options": "the rate picked per delivery group: a map of shipment keys to the shop's rate ids, not words a person typed",
+  "order_shipping_lines.group_key": SHIPMENT_KEY,
+  "order_shipping_lines.title": "the name of the rate the shipment was charged: the shop's own rate name, or a carrier service's",
+  "order_shipping_lines.rate_id": "the id of the rate the shipment was charged: one of the shop's rates, a carrier's, or a combined id the engine builds from them",
+  "order_shipping_lines.kind": ENGINE,
   "order_lines.sku": "the SKU as sold: the shop's own code, from the catalogue, typed by the shop for a custom item, or imported from the shop's Shopify order",
   "shops.brand_cover_url": SHOP_IMAGE,
   "shops.brand_logo_url": SHOP_IMAGE,
   "checkout_settings.email_marketing_preselect_countries": "the shop-wide list of eligible countries, validated against country codes in shop/preferences.ts. It holds no shopper location or consent choice",
+  "privacy_settings.banner_regions": SHOP_CONFIG,
+  "privacy_settings.banner_bg_hex": SHOP_CONFIG,
+  "privacy_settings.banner_text_hex": SHOP_CONFIG,
+  "privacy_settings.banner_button_hex": SHOP_CONFIG,
+  "privacy_settings.banner_heading": SHOP_CONFIG,
+  "privacy_settings.banner_body": SHOP_CONFIG,
+  "privacy_settings.banner_accept_label": SHOP_CONFIG,
+  "privacy_settings.banner_decline_label": SHOP_CONFIG,
+  "privacy_settings.banner_preferences_label": SHOP_CONFIG,
+  "privacy_settings.opt_out_regions": SHOP_CONFIG,
+  "privacy_settings.opt_out_heading": SHOP_CONFIG,
+  "privacy_settings.opt_out_body": SHOP_CONFIG,
+  "privacy_settings.opt_out_page_slug": SHOP_CONFIG,
+  "tax_overrides.region_code": SHOP_CONFIG,
+  "tax_overrides.label": SHOP_CONFIG,
+  "channels.handle": SHOP_CONFIG,
+  "channels.name": SHOP_CONFIG,
+  "channels.settings": SHOP_CONFIG,
   "shops.brand_short_description": SHOP,
   "shops.brand_slogan": SHOP,
   "shops.brand_square_logo_url": SHOP_IMAGE,
@@ -137,7 +176,6 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "gift_card_ledger.ref_type": ENGINE,
   "inventory_adjustments.ref_type": ENGINE,
   "order_risk_assessments.provider": ENGINE,
-  "orders.attention_reason": ENGINE_SENTENCE,
   "orders.cancel_reason": ENGINE,
   "balance_transactions.stripe_balance_transaction_id": STRIPE_ID,
   "balance_transactions.source_id": "the Stripe object tied to the balance transaction, such as a charge, refund or payout",
@@ -153,7 +191,6 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "return_settlements.stripe_payment_intent_id": STRIPE_ID,
   "discount_codes.countries": "the market country codes the shop chose for a free-shipping discount",
   "orders.agent_profile_url": "the public profile URL the shopping agent identified itself with (UCP or ACP), the agent's own and not the buyer's",
-  "orders.hold_reason": ENGINE_SENTENCE,
   "orders.display_name": "the order's number as the shop formats it",
   "draft_orders.shipping_title": "the shipping rate's name as the shop typed it on the draft",
   "orders.shipping_method": "the shipping rate's name: the shop's own, from its settings or typed by the shop on a draft",
@@ -178,9 +215,17 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "variants.shopify_id": "the id the variant had on Shopify, from the catalogue",
   // A discount code is the shop's: it is typed by the shop, published in its campaigns, and held on the discount, not on a customer.
   "discount_codes.code": "the discount code the shop made (judgment call: a code the shop kept secret is shown to an agent that may read discounts)",
+  "discount_redeem_codes.code": "a unique code the shop made or generated for a code discount (see discount_codes.code)",
   // Inside JSON columns, by path. A column named whole is readable at every path; these name only the paths that are.
   "draft_orders.lines[].title": "a line's title (DRAFT_LINE in pii.ts: a catalogue product's name, or the shop's own for a custom item)",
   "draft_orders.lines[].variantTitle": "a line's variant title (DRAFT_LINE in pii.ts)",
+  // One-click post-purchase offers (db/0882): the shop's block id, and what the engine and Stripe recorded about the accept.
+  "post_purchase_offers.block_id": SHOP_CONFIG,
+  "post_purchase_offers.idempotency_key": "an opaque accept deduplication key (8 to 128 ASCII letters, digits, hyphens or underscores, or a sha256 digest of the signed offer): holds no customer data",
+  "post_purchase_offers.status": ENGINE,
+  "post_purchase_offers.provider": ENGINE,
+  "post_purchase_offers.provider_payment_id": STRIPE_ID,
+  "post_purchase_offers.error_code": "a code from the engine's fixed list, or the payment provider's decline code: no words a person typed",
   "order_edits.changes[].op": ENGINE,
   "order_edits.changes[].title": "a change's line title (EDIT_CHANGE in pii.ts)",
   "order_risk_assessments.facts[].sentiment": ENGINE,
@@ -195,6 +240,10 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "apps.handle": SHOP_CONFIG,
   "apps.redirect_urls": SHOP_CONFIG,
   "apps.requested_scopes": SHOP_CONFIG,
+  "apps.source_ref": SHOP_CONFIG,
+  "apps.source_repo": SHOP_CONFIG,
+  "apps.source_spec": SHOP_CONFIG,
+  "apps.source_version": SHOP_CONFIG,
   "apps.title": SHOP_CONFIG,
   "blogs.handle": SHOP_CONFIG,
   "blogs.seo_description": SHOP_CONFIG,
@@ -215,6 +264,8 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "files.alt": SHOP_CONFIG,
   "files.mime_type": SHOP_CONFIG,
   "files.url": SHOP_CONFIG,
+  // A saved custom report: its name, description and author are hidden (pii.ts). Its spec holds only names the builder allowlists (dataset, dimensions, metrics, date preset) and filter values over catalogue and order labels.
+  "custom_reports.spec": "a declarative spec of allowlisted dataset, dimension and metric names, a date preset and filter values over catalogue and order labels (channel, country, product, vendor, status): the builder offers no customer field",
   "filter_settings.key": SHOP_CONFIG,
   "filter_settings.label": SHOP_CONFIG,
   "import_runs.counts": "the run's counts: runInput (importer/input.ts) accepts only numbers as its values, so it cannot hold words",
@@ -269,6 +320,9 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "menu_items.resource_id": SHOP_CONFIG,
   "menu_items.tags": SHOP_CONFIG,
   "menu_items.title": SHOP_CONFIG,
+  // A translation is the shop's own storefront copy in another language (db/0887): a product's or page's title or description, never a customer's words.
+  "translations.key": SHOP_CONFIG,
+  "translations.value": SHOP_CONFIG,
   "menu_items.url": SHOP_CONFIG,
   "metaobjects.handle": CATALOGUE,
   "metaobjects.fields": "a custom-data entry's fields (judgment call, whole column): entries are authored by the shop for its storefront and have no customer owner, but the shop defines their fields, so the paths are the shop's",
@@ -290,9 +344,14 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "fulfillments.provider_ref": "the carrier's reference for the shipment",
   "fulfillments.tracking_number": "the carrier's tracking number (judgment call, see above)",
   "fulfillments.tracking_url": "the carrier's tracking link (judgment call, see above)",
+  // A shipment of an inventory transfer (db/0896): the carrier's details for stock moving between the shop's own locations, about the stock and not about a person.
+  "inventory_shipments.tracking_number": "the carrier's tracking number for stock moving between the shop's own locations: about the stock, not a person",
+  "inventory_shipments.tracking_company": "the carrier's name for stock moving between the shop's own locations: about the stock, not a person",
+  "inventory_shipments.tracking_url": "the carrier's tracking link for stock moving between the shop's own locations: about the stock, not a person",
   // A shipping label (db/0833): the provider's and carrier's codes and ids, and the carrier's tracking, readable as a fulfilment's are (judgment call, see above).
   // Its file (label_url, which prints the customer's name and address), the provider's error (last_error) and the service name the caller gave (service_name,
   // free text) are hidden (pii.ts PERSONAL_UNDER labels and label).
+  "shipping_label_ledger.provider_reference": "the carrier's id for a purchase, a refund or an adjustment (a label id, a refund id, an adjustment id), or the governed request's id: it opens nothing without the shop's key",
   "shipping_labels.reference": "the label's idempotency reference, made by the engine from the target's id and a count (out:<id>:<n> or ret:<id>:<n>), not words",
   "shipping_labels.provider": "the label provider's name (shipengine, easypost or archway_shipping), from the shop's settings",
   "shipping_labels.provider_label_id": "the label provider's id for the label: it opens nothing without the shop's key",
@@ -351,6 +410,7 @@ export const CLASSIFIED_COLUMNS: Readonly<Record<string, string>> = {
   "money_commands.command_hash": "a sha256 digest of a money command's input (bytea): it cannot hold words a person wrote. Nothing reads it in step 1 of the order money ledger",
   "order_money_entries.command_hash": "a sha256 digest of the money command that wrote the entry (bytea): it cannot hold words a person wrote",
   "order_money_entries.currency": CURRENCY,
+  "order_payment_schedules.currency": CURRENCY,
   "delegated_payment_tokens.currency": "the delegated-payment adapter's three-character currency code",
   "functions.wasm_bytes": "executable function bytes. The install path validates the module and admin reads only show its hash and size",
   "payouts.currency": CURRENCY,
@@ -359,6 +419,7 @@ export const CLASSIFIED_COLUMNS: Readonly<Record<string, string>> = {
   "carts.buyer_country": BUYER_COUNTRY,
   "customer_addresses.country_code": "a customer's address country (char(2)): hidden for an agent without customer_pii by pii.ts, with the rest of the address",
   "carts.currency": CURRENCY,
+  "order_shipping_lines.currency": CURRENCY,
   "checkouts.currency": CURRENCY,
   "checkouts.shop_currency": CURRENCY,
   "discount_codes.currency": CURRENCY,
@@ -378,6 +439,8 @@ export const CLASSIFIED_COLUMNS: Readonly<Record<string, string>> = {
   "payment_transactions.provider_currency": CURRENCY,
   "purchase_orders.currency": CURRENCY,
   "store_credit_entries.currency": CURRENCY,
+  "store_credit_holds.currency": CURRENCY,
+  "post_purchase_offers.currency": CURRENCY,
   "reconcile_findings.currency": CURRENCY,
   "shops.currency": CURRENCY,
   "subscription_billing_attempts.currency": CURRENCY,

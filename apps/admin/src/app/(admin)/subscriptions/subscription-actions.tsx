@@ -3,9 +3,28 @@
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../components/governed-notice.tsx";
+import { Card } from "../../../components/ui.tsx";
 import { Button } from "../../../components/ui/button.tsx";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../../components/ui/dialog.tsx";
 import { SimpleSelect } from "../../../components/ui/select.tsx";
+import type { SellingPlanGroupView } from "../../../lib/engine-types.ts";
+import { formatDateShort } from "../../../lib/format.ts";
+import {
+  CATEGORY_LABEL,
+  MAX_AFTER_DAYS,
+  PLAN_CATEGORIES,
+  blankGroup,
+  blankPlan,
+  createBody,
+  editablePlan,
+  groupFormFrom,
+  isDeferredCategory,
+  planSummary,
+  updateBody,
+  type GroupForm,
+  type PlanCategory,
+  type PlanForm,
+} from "../../../lib/selling-plan-form.ts";
 
 export function SubscriptionContractActions({
   contractId,
@@ -107,48 +126,51 @@ export function SubscriptionContractActions({
   );
 }
 
-export function NewSellingPlanGroupForm() {
+const FIELD = "w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg";
+const LABEL = "mb-1 block text-xs font-medium text-fg";
+
+/** The group a save is for: its id, the version the page read, and the plan the form holds. Absent while creating a group. */
+export type SellingPlanGroupEdit = { id: string; version: number; planId: string; initial: GroupForm };
+
+/**
+ * One form for every selling plan category. A subscription asks for an interval, a discount and a trial; a pre-order or try-before-you-buy plan asks
+ * for the deposit taken at checkout, when the rest is charged and when the order ships. lib/selling-plan-form.ts turns what is typed into the body.
+ */
+export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: string; edit?: SellingPlanGroupEdit; onSaved?: () => void }) {
   const router = useRouter();
-  const [name, setName] = useState("");
-  const [appName, setAppName] = useState("");
-  const [planName, setPlanName] = useState("Monthly delivery");
-  const [interval, setInterval] = useState<"WEEK" | "MONTH" | "YEAR">("MONTH");
-  const [discountPercent, setDiscountPercent] = useState("10");
+  const [form, setForm] = useState<GroupForm>(() => edit?.initial ?? blankGroup());
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
+  const plan = form.plan;
+  const deferred = isDeferredCategory(plan.category);
+
+  const setPlan = (patch: Partial<PlanForm>) => setForm((f) => ({ ...f, plan: { ...f.plan, ...patch } }));
+  // Switching category starts that category's defaults over, and keeps a plan name the merchant typed themselves.
+  const chooseCategory = (category: PlanCategory) =>
+    setForm((f) => {
+      const typed = f.plan.name !== blankPlan(f.plan.category).name;
+      return { ...f, plan: { ...blankPlan(category), ...(typed ? { name: f.plan.name } : {}), option: f.plan.option, description: f.plan.description } };
+    });
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setFeedback(null);
+    const built = edit
+      ? updateBody(form, currency, { id: edit.id, version: edit.version, planId: edit.planId })
+      : createBody(form, currency);
+    if ("problem" in built) return setFeedback({ kind: "error", message: built.problem });
     setBusy(true);
-    const pct = Number(discountPercent);
-    const adjustment =
-      Number.isSafeInteger(pct) && pct > 0 && pct <= 100
-        ? { type: "percentage" as const, value: pct }
-        : { type: "none" as const };
     try {
-      const res = await callAdminApi("/selling-plan-groups", {
-        method: "POST",
-        body: {
-          name: name.trim(),
-          ...(appName.trim() ? { appName: appName.trim() } : {}),
-          options: ["Delivery frequency"],
-          plans: [
-            {
-              name: planName.trim() || "Monthly delivery",
-              options: [planName.trim() || "Monthly"],
-              billing: { interval, intervalCount: 1 },
-              adjustment,
-            },
-          ],
-        },
+      const res = await callAdminApi(edit ? `/selling-plan-groups/${edit.id}` : "/selling-plan-groups", {
+        method: edit ? "PATCH" : "POST",
+        body: built.body,
       });
       if (res.pending) setFeedback({ kind: "pending", ...res.pending });
-      else if (!res.ok) setFeedback({ kind: "error", message: res.error ?? "Failed to create selling plan group." });
+      else if (!res.ok) setFeedback({ kind: "error", message: res.error ?? `Failed to ${edit ? "save" : "create"} selling plan group.` });
       else {
-        setName("");
-        setAppName("");
-        setFeedback({ kind: "ok", message: "Selling plan group created." });
+        if (!edit) setForm(blankGroup(plan.category));
+        setFeedback({ kind: "ok", message: edit ? "Selling plan group saved." : "Selling plan group created." });
+        onSaved?.();
         router.refresh();
       }
     } finally {
@@ -159,85 +181,308 @@ export function NewSellingPlanGroupForm() {
   return (
     <form onSubmit={handleSubmit} className="space-y-3">
       <GovernedFeedback feedback={feedback} />
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <div>
-          <label htmlFor="spg-name" className="mb-1 block text-xs font-medium text-fg">
-            Group name
-          </label>
+          <label htmlFor={`spg-name-${edit?.id ?? "new"}`} className={LABEL}>Group name</label>
           <input
-            id="spg-name"
+            id={`spg-name-${edit?.id ?? "new"}`}
             type="text"
             required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
+            aria-label="Group name"
+            value={form.name}
+            onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
             placeholder="Subscribe & Save"
-            className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
+            className={FIELD}
           />
         </div>
         <div>
-          <label htmlFor="spg-app" className="mb-1 block text-xs font-medium text-fg">
+          <label htmlFor={`spg-app-${edit?.id ?? "new"}`} className={LABEL}>
             App name <span className="font-normal text-muted">(optional)</span>
           </label>
           <input
-            id="spg-app"
+            id={`spg-app-${edit?.id ?? "new"}`}
             type="text"
-            value={appName}
-            onChange={(e) => setAppName(e.target.value)}
+            aria-label="App name"
+            value={form.appName}
+            onChange={(e) => setForm((f) => ({ ...f, appName: e.target.value }))}
             placeholder="archway-subscriptions"
-            className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 font-mono text-sm text-fg"
+            className={`${FIELD} font-mono`}
           />
         </div>
         <div>
-          <label htmlFor="spg-plan" className="mb-1 block text-xs font-medium text-fg">
-            Initial plan
-          </label>
+          <label htmlFor={`spg-category-${edit?.id ?? "new"}`} className={LABEL}>Plan type</label>
+          <SimpleSelect
+            id={`spg-category-${edit?.id ?? "new"}`}
+            ariaLabel="Plan type"
+            value={plan.category}
+            onValueChange={(v) => chooseCategory(v as PlanCategory)}
+            options={PLAN_CATEGORIES.map((c) => ({ value: c, label: CATEGORY_LABEL[c] }))}
+          />
+        </div>
+        <div>
+          <label htmlFor={`spg-plan-${edit?.id ?? "new"}`} className={LABEL}>Plan name</label>
           <input
-            id="spg-plan"
+            id={`spg-plan-${edit?.id ?? "new"}`}
             type="text"
             required
-            value={planName}
-            onChange={(e) => setPlanName(e.target.value)}
-            className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
+            aria-label="Plan name"
+            value={plan.name}
+            onChange={(e) => setPlan({ name: e.target.value })}
+            className={FIELD}
           />
         </div>
         <div>
-          <label htmlFor="spg-interval" className="mb-1 block text-xs font-medium text-fg">
-            Interval
-          </label>
-          <SimpleSelect
-            id="spg-interval"
-            ariaLabel="Interval"
-            value={interval}
-            onValueChange={(v) => setInterval(v as "WEEK" | "MONTH" | "YEAR")}
-            options={[
-              { value: "WEEK", label: "Weekly" },
-              { value: "MONTH", label: "Monthly" },
-              { value: "YEAR", label: "Yearly" },
-            ]}
-          />
-        </div>
-        <div>
-          <label htmlFor="spg-discount" className="mb-1 block text-xs font-medium text-fg">
-            Discount %
+          <label htmlFor={`spg-option-${edit?.id ?? "new"}`} className={LABEL}>
+            Option shown to the customer <span className="font-normal text-muted">(optional)</span>
           </label>
           <input
-            id="spg-discount"
-            type="number"
-            min={0}
-            max={100}
-            value={discountPercent}
-            onChange={(e) => setDiscountPercent(e.target.value)}
-            className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 tabular-nums text-sm text-fg"
+            id={`spg-option-${edit?.id ?? "new"}`}
+            type="text"
+            aria-label="Option shown to the customer"
+            value={plan.option}
+            onChange={(e) => setPlan({ option: e.target.value })}
+            placeholder={plan.name}
+            className={FIELD}
           />
         </div>
+
+        {!deferred && (
+          <>
+            <div>
+              <label htmlFor={`spg-interval-${edit?.id ?? "new"}`} className={LABEL}>Interval</label>
+              <SimpleSelect
+                id={`spg-interval-${edit?.id ?? "new"}`}
+                ariaLabel="Interval"
+                value={plan.interval}
+                onValueChange={(v) => setPlan({ interval: v as PlanForm["interval"] })}
+                options={[
+                  { value: "WEEK", label: "Weekly" },
+                  { value: "MONTH", label: "Monthly" },
+                  { value: "YEAR", label: "Yearly" },
+                ]}
+              />
+            </div>
+            <div>
+              <label htmlFor={`spg-discount-${edit?.id ?? "new"}`} className={LABEL}>Discount %</label>
+              <input
+                id={`spg-discount-${edit?.id ?? "new"}`}
+                type="number"
+                min={0}
+                max={100}
+                aria-label="Discount %"
+                value={plan.discountPercent}
+                onChange={(e) => setPlan({ discountPercent: e.target.value })}
+                className={`${FIELD} tabular-nums`}
+              />
+            </div>
+            <div>
+              <label htmlFor={`spg-trial-${edit?.id ?? "new"}`} className={LABEL}>
+                Trial days <span className="font-normal text-muted">(optional)</span>
+              </label>
+              <input
+                id={`spg-trial-${edit?.id ?? "new"}`}
+                type="number"
+                min={0}
+                aria-label="Trial days"
+                value={plan.trialDays}
+                onChange={(e) => setPlan({ trialDays: e.target.value })}
+                className={`${FIELD} tabular-nums`}
+              />
+            </div>
+          </>
+        )}
+
+        {deferred && (
+          <>
+            <div>
+              <label htmlFor={`spg-balance-${edit?.id ?? "new"}`} className={LABEL}>Remaining balance</label>
+              <SimpleSelect
+                id={`spg-balance-${edit?.id ?? "new"}`}
+                ariaLabel="Remaining balance"
+                value={plan.remainder}
+                onValueChange={(v) => setPlan({ remainder: v as PlanForm["remainder"] })}
+                options={[
+                  { value: "NO_REMAINING_BALANCE", label: "No remaining balance" },
+                  { value: "EXACT_TIME", label: "Charged on a date" },
+                  { value: "TIME_AFTER_CHECKOUT", label: "Charged days after checkout" },
+                ]}
+              />
+            </div>
+            {plan.remainder === "EXACT_TIME" && (
+              <div>
+                <label htmlFor={`spg-balance-date-${edit?.id ?? "new"}`} className={LABEL}>Balance charged on</label>
+                <input
+                  id={`spg-balance-date-${edit?.id ?? "new"}`}
+                  type="date"
+                  required
+                  aria-label="Balance charged on"
+                  value={plan.remainderDate}
+                  onChange={(e) => setPlan({ remainderDate: e.target.value })}
+                  className={FIELD}
+                />
+              </div>
+            )}
+            {plan.remainder === "TIME_AFTER_CHECKOUT" && (
+              <div>
+                <label htmlFor={`spg-balance-days-${edit?.id ?? "new"}`} className={LABEL}>Days after checkout</label>
+                <input
+                  id={`spg-balance-days-${edit?.id ?? "new"}`}
+                  type="number"
+                  min={1}
+                  max={MAX_AFTER_DAYS}
+                  required
+                  aria-label="Days after checkout"
+                  value={plan.remainderDays}
+                  onChange={(e) => setPlan({ remainderDays: e.target.value })}
+                  className={`${FIELD} tabular-nums`}
+                />
+              </div>
+            )}
+            {plan.remainder === "NO_REMAINING_BALANCE" ? (
+              <p className="self-end text-xs text-muted sm:col-span-2">The customer pays the whole price at checkout.</p>
+            ) : (
+              <>
+                <div>
+                  <label htmlFor={`spg-deposit-kind-${edit?.id ?? "new"}`} className={LABEL}>Deposit</label>
+                  <SimpleSelect
+                    id={`spg-deposit-kind-${edit?.id ?? "new"}`}
+                    ariaLabel="Deposit"
+                    value={plan.depositKind}
+                    onValueChange={(v) => setPlan({ depositKind: v as PlanForm["depositKind"] })}
+                    options={[
+                      { value: "PERCENTAGE", label: "Percentage of the price" },
+                      { value: "PRICE", label: "Fixed amount per unit" },
+                    ]}
+                  />
+                </div>
+                {plan.depositKind === "PERCENTAGE" ? (
+                  <div>
+                    <label htmlFor={`spg-deposit-percent-${edit?.id ?? "new"}`} className={LABEL}>Deposit %</label>
+                    <input
+                      id={`spg-deposit-percent-${edit?.id ?? "new"}`}
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="0.01"
+                      aria-label="Deposit %"
+                      value={plan.depositPercent}
+                      onChange={(e) => setPlan({ depositPercent: e.target.value })}
+                      className={`${FIELD} tabular-nums`}
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label htmlFor={`spg-deposit-amount-${edit?.id ?? "new"}`} className={LABEL}>Deposit amount ({currency})</label>
+                    <input
+                      id={`spg-deposit-amount-${edit?.id ?? "new"}`}
+                      type="text"
+                      inputMode="decimal"
+                      aria-label="Deposit amount"
+                      value={plan.depositAmount}
+                      onChange={(e) => setPlan({ depositAmount: e.target.value })}
+                      className={`${FIELD} tabular-nums`}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+            <div>
+              <label htmlFor={`spg-fulfillment-${edit?.id ?? "new"}`} className={LABEL}>Fulfillment</label>
+              <SimpleSelect
+                id={`spg-fulfillment-${edit?.id ?? "new"}`}
+                ariaLabel="Fulfillment"
+                value={plan.fulfillment}
+                onValueChange={(v) => setPlan({ fulfillment: v as PlanForm["fulfillment"] })}
+                options={[
+                  { value: "ASAP", label: "As soon as possible" },
+                  { value: "EXACT_TIME", label: "On a date" },
+                  { value: "UNKNOWN", label: "Unknown" },
+                ]}
+              />
+            </div>
+            {plan.fulfillment === "EXACT_TIME" && (
+              <div>
+                <label htmlFor={`spg-fulfillment-date-${edit?.id ?? "new"}`} className={LABEL}>Ships on</label>
+                <input
+                  id={`spg-fulfillment-date-${edit?.id ?? "new"}`}
+                  type="date"
+                  required
+                  aria-label="Ships on"
+                  value={plan.fulfillmentDate}
+                  onChange={(e) => setPlan({ fulfillmentDate: e.target.value })}
+                  className={FIELD}
+                />
+              </div>
+            )}
+          </>
+        )}
       </div>
-      <button
-        type="submit" data-archway-action="cm.selling_plan_group.create"
-        disabled={busy}
-        className="rounded-[var(--radius-sm)] bg-primary px-3.5 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
-      >
-        {busy ? "Creating…" : "Create selling plan group"}
-      </button>
+      <div className="flex items-center gap-2">
+        <button
+          type="submit"
+          data-archway-action={edit ? "cm.selling_plan_group.update" : "cm.selling_plan_group.create"}
+          disabled={busy}
+          className="rounded-[var(--radius-sm)] bg-primary px-3.5 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
+        >
+          {busy ? (edit ? "Saving…" : "Creating…") : edit ? "Save selling plan group" : "Create selling plan group"}
+        </button>
+        {edit && onSaved && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onSaved}
+            className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
+          >
+            Cancel
+          </button>
+        )}
+      </div>
     </form>
+  );
+}
+
+/** A group in the plans tab: what its plans say, and the form that edits it. */
+export function SellingPlanGroupCard({ group, currency, timeZone }: { group: SellingPlanGroupView; currency: string; timeZone: string }) {
+  const [editing, setEditing] = useState(false);
+  const plan = editablePlan(group);
+  const day = (iso: string) => formatDateShort(iso, timeZone);
+
+  return (
+    <Card
+      title={group.name}
+      description={`${group.appName ? `${group.appName} · ` : ""}v${group.version}`}
+      actions={
+        plan ? (
+          <button
+            type="button"
+            onClick={() => setEditing((on) => !on)}
+            aria-expanded={editing}
+            className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover"
+          >
+            {editing ? "Close" : "Edit"}
+          </button>
+        ) : undefined
+      }
+    >
+      <ul className="space-y-1 text-xs text-muted">
+        {group.plans.map((p) => (
+          <li key={p.id}>
+            <span className="font-medium text-fg">{p.name}</span> — {planSummary(p, currency, day)}
+          </li>
+        ))}
+      </ul>
+      {!plan && group.plans.length > 1 && (
+        <p className="mt-2 text-xs text-muted">A group with several plans is changed through the API.</p>
+      )}
+      {editing && plan && (
+        <div className="mt-3 border-t border-line pt-3">
+          <SellingPlanGroupForm
+            currency={currency}
+            edit={{ id: group.id, version: group.version, planId: plan.id, initial: groupFormFrom(group, plan, currency) }}
+            onSaved={() => setEditing(false)}
+          />
+        </div>
+      )}
+    </Card>
   );
 }

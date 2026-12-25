@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { scanEnvClassification } from "./env-classification.ts";
 import { sourceFiles } from "./files.ts";
-import { ARCHWAY_SETTING_GROUPS, DEPLOYMENT_ENV, PAYMENT_SETTING_VALUES, SECRET_FIELDS, SETTING_FIELDS, SHOP_ENV, expandSettings, ignoredReason, liveRateTimeoutMs, publicSettingsFields, rateCarrierIds, settingsFromEnv, shopSettings, useSettingsSource } from "./settings.ts";
+import { ARCHWAY_SETTING_GROUPS, DEPLOYMENT_ENV, PAYMENT_SETTING_VALUES, SECRET_FIELDS, SETTING_FIELDS, SHOP_ENV, expandSettings, ignoredReason, isNonRecurringLineAttributeKeys, liveRateTimeoutMs, parseNonRecurringLineAttributeKeys, publicSettingsFields, rateCarrierIds, settingsFromEnv, shopSettings, useSettingsSource } from "./settings.ts";
 import { settingsPatch } from "./admin.ts";
 
 const A = "00000000-0000-4000-8000-0000000000a1";
@@ -109,6 +109,10 @@ test("every shop variable lands in exactly one settings field, and no other vari
   env.FRAUD_PRE_AUTH_REVIEW = "allow_and_hold";
   env.FRAUD_PRE_AUTH_FAIL_MODE = "closed";
   env.FRAUD_DECLINE_ACTION = "hold_only";
+  env.EMAIL_BACK_IN_STOCK_DELIVERY = "external";
+  env.SUBSCRIPTIONS_BILLING_AUTHORITY = "external";
+  env.SUBSCRIPTIONS_PORTAL_URL = "https://subs.example.com/portal";
+  env.SUBSCRIPTIONS_NON_RECURRING_LINE_ATTRIBUTES = "_checkout_binding,_one_time_code";
   const settings = settingsFromEnv({ ...env, DATABASE_URL: "postgres://x", CRON_SECRET: "cron" });
   const { landedCost, checkout: { expressButtonsEnabled, tippingEnabled, tippingCustomEnabled, tippingPresets, tippingMaxBps, ...checkout }, ...other } = settings;
   assert.equal(expressButtonsEnabled, true);
@@ -257,6 +261,83 @@ describe("no code outside src/shop reads an environment variable that varies by 
   const findings = scanEnvClassification(sourceFiles("src", "scripts"), SHOP_ENV, DEPLOYMENT_ENV);
   for (const rule of ["shop-env-bypass", "unclassified-env", "unused-env"] as const) {
     test(rule, () => assert.deepEqual(findings.filter(f => f.rule === rule), []));
+  }
+});
+
+test("subscriptions billing authority and non-recurring line attribute keys are validated across env, admin patch, and stored rows", () => {
+  assert.equal(settingsFromEnv({}).subscriptions.billingAuthority, undefined);
+  assert.equal(settingsFromEnv({ SUBSCRIPTIONS_BILLING_AUTHORITY: "commerce" }).subscriptions.billingAuthority, "commerce");
+  assert.equal(settingsFromEnv({ SUBSCRIPTIONS_BILLING_AUTHORITY: "external" }).subscriptions.billingAuthority, "external");
+  assert.equal(settingsFromEnv({ SUBSCRIPTIONS_BILLING_AUTHORITY: "bogus" }).subscriptions.billingAuthority, undefined);
+  assert.equal(ignoredReason("subscriptions.billingAuthority", "external"), null);
+  assert.equal(ignoredReason("subscriptions.billingAuthority", "bogus"), "invalid");
+  assert.deepEqual(
+    expandSettings(settingsPatch({ subscriptions: { billingAuthority: "external" } })).subscriptions.billingAuthority,
+    "external",
+  );
+  assert.throws(() => settingsPatch({ subscriptions: { billingAuthority: "bogus" } }), /Expected/);
+
+  assert.equal(settingsFromEnv({}).subscriptions.nonRecurringLineAttributeKeys, undefined);
+  assert.equal(
+    settingsFromEnv({ SUBSCRIPTIONS_NON_RECURRING_LINE_ATTRIBUTES: " _custom_binding , Gift Token , _custom_binding " }).subscriptions.nonRecurringLineAttributeKeys,
+    "_custom_binding,Gift Token",
+  );
+  assert.deepEqual(parseNonRecurringLineAttributeKeys("_a, Custom Key, _a"), ["_a", "Custom Key"]);
+  assert.equal(isNonRecurringLineAttributeKeys("_custom_binding,Gift Token"), true);
+  assert.equal(ignoredReason("subscriptions.nonRecurringLineAttributeKeys", "_a, Gift Token"), null);
+  assert.deepEqual(
+    settingsPatch({ subscriptions: { nonRecurringLineAttributeKeys: " _a , Gift Token , _a " } }),
+    { "subscriptions.nonRecurringLineAttributeKeys": "_a,Gift Token" },
+  );
+  assert.deepEqual(
+    expandSettings(settingsPatch({ subscriptions: { nonRecurringLineAttributeKeys: " _a , Gift Token , _a " } })).subscriptions.nonRecurringLineAttributeKeys,
+    "_a,Gift Token",
+  );
+  for (const bad of ["", "   ", "a,,b", "a\nb", "a\u0000b", "x".repeat(201), Array.from({ length: 51 }, (_, i) => `k${i}`).join(",")]) {
+    assert.equal(isNonRecurringLineAttributeKeys(bad), false, bad);
+    assert.equal(ignoredReason("subscriptions.nonRecurringLineAttributeKeys", bad), "invalid", bad);
+    assert.equal(settingsFromEnv({ SUBSCRIPTIONS_NON_RECURRING_LINE_ATTRIBUTES: bad }).subscriptions.nonRecurringLineAttributeKeys, undefined, bad);
+    assert.throws(() => settingsPatch({ subscriptions: { nonRecurringLineAttributeKeys: bad } }), /Expected/, bad);
+  }
+});
+
+test("email.backInStockDelivery and subscriptions.portalUrl are validated across env, admin patch, and stored rows", () => {
+  assert.equal(settingsFromEnv({}).email.backInStockDelivery, undefined);
+  assert.equal(settingsFromEnv({ EMAIL_BACK_IN_STOCK_DELIVERY: "commerce" }).email.backInStockDelivery, "commerce");
+  assert.equal(settingsFromEnv({ EMAIL_BACK_IN_STOCK_DELIVERY: "external" }).email.backInStockDelivery, "external");
+  assert.equal(settingsFromEnv({ EMAIL_BACK_IN_STOCK_DELIVERY: "campaigns" }).email.backInStockDelivery, undefined);
+  assert.equal(ignoredReason("email.backInStockDelivery", "commerce"), null);
+  assert.equal(ignoredReason("email.backInStockDelivery", "external"), null);
+  assert.equal(ignoredReason("email.backInStockDelivery", "campaigns"), "invalid");
+  assert.equal(expandSettings(settingsPatch({ email: { backInStockDelivery: "external" } })).email.backInStockDelivery, "external");
+  assert.throws(() => settingsPatch({ email: { backInStockDelivery: "campaigns" } }), /Expected/);
+  assert.ok(SETTING_FIELDS.has("email.backInStockDelivery"));
+  assert.ok(!SECRET_FIELDS.has("email.backInStockDelivery"));
+  assert.ok(SHOP_ENV.includes("EMAIL_BACK_IN_STOCK_DELIVERY"));
+
+  const validPortal = "https://subs.example.com/portal?shop=acme";
+  assert.equal(settingsFromEnv({}).subscriptions.portalUrl, undefined);
+  assert.equal(settingsFromEnv({ SUBSCRIPTIONS_PORTAL_URL: validPortal }).subscriptions.portalUrl, validPortal);
+  assert.equal(ignoredReason("subscriptions.portalUrl", validPortal), null);
+  assert.equal(expandSettings(settingsPatch({ subscriptions: { portalUrl: validPortal } })).subscriptions.portalUrl, validPortal);
+  assert.equal(settingsPatch({ subscriptions: { portalUrl: null } })["subscriptions.portalUrl"], null);
+  assert.ok(SETTING_FIELDS.has("subscriptions.portalUrl"));
+  assert.ok(!SECRET_FIELDS.has("subscriptions.portalUrl"));
+  assert.ok(SHOP_ENV.includes("SUBSCRIPTIONS_PORTAL_URL"));
+  for (const bad of [
+    "http://subs.example.com/portal",
+    "javascript:alert(1)",
+    "https://user:pass@subs.example.com/portal",
+    "https://subs.example.com/portal#frag",
+    "https://subs.example.com/portal\n",
+    " https://subs.example.com/portal",
+    "not-a-url",
+    "https://subs.example.com/" + "a".repeat(2048),
+  ]) {
+    assert.equal(ignoredReason("subscriptions.portalUrl", bad), "invalid", bad);
+    assert.equal(settingsFromEnv({ SUBSCRIPTIONS_PORTAL_URL: bad }).subscriptions.portalUrl, undefined, bad);
+    assert.equal(expandSettings({ "subscriptions.portalUrl": bad }).subscriptions.portalUrl, undefined, bad);
+    assert.throws(() => settingsPatch({ subscriptions: { portalUrl: bad } }), /Expected/, bad);
   }
 });
 

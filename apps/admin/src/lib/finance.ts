@@ -190,6 +190,7 @@ export function weekLabel(monday: string): string {
 }
 
 export type WeekGroup<T> = { key: string; label: string; items: T[] };
+export type DayGroup<T> = { day: string; items: T[] };
 
 /** Groups rows (already newest first) by the week of their date, keeping their order. */
 export function groupByWeek<T>(items: readonly T[], dateOf: (item: T) => string, timeZone: string): WeekGroup<T>[] {
@@ -201,6 +202,22 @@ export function groupByWeek<T>(items: readonly T[], dateOf: (item: T) => string,
     let g = groups.find((x) => x.key === key);
     if (!g) {
       g = { key, label: weekLabel(key), items: [] };
+      groups.push(g);
+    }
+    g.items.push(item);
+  }
+  return groups;
+}
+
+/** Groups rows within a week (already newest first) by calendar day in the shop timezone. */
+export function groupByLocalDay<T>(items: readonly T[], dateOf: (item: T) => string, timeZone: string): DayGroup<T>[] {
+  const groups: DayGroup<T>[] = [];
+  for (const item of items) {
+    const day = localDay(dateOf(item), timeZone);
+    if (!day) continue;
+    let g = groups.find((x) => x.day === day);
+    if (!g) {
+      g = { day, items: [] };
       groups.push(g);
     }
     g.items.push(item);

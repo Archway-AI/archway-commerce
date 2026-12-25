@@ -607,7 +607,7 @@ export async function applyEditPayment(tx: Tx, allocation: Allocation, paymentId
  * Writes one sale at its full amount and allocates what it settled to the edits whose balances were owed. Returns false when this payment was
  * already recorded. The caller holds the order lock.
  */
-async function recordPayment(tx: Tx, ctx: Pick<EventCtx, "eventId" | "now" | "route">, order: OrderRow, editId: string, amount: bigint, payment: { stripeObjectId: string; stripeSessionId?: string }, by: string | null, orderOwed: bigint): Promise<boolean> {
+export async function recordPayment(tx: Tx, ctx: Pick<EventCtx, "eventId" | "now" | "route">, order: OrderRow, editId: string, amount: bigint, payment: { stripeObjectId: string; stripeSessionId?: string }, by: string | null, orderOwed: bigint): Promise<boolean> {
   const applied = min(amount, orderOwed);
   const allocation = await editPaymentAllocation(tx, order, orderOwed, applied);
   const { inserted, transaction } = await recordStripeSale(tx, {

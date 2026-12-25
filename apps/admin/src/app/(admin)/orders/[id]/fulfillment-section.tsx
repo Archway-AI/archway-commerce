@@ -3,12 +3,36 @@ import type { FulfillmentOrderView, FulfillmentView, LocationOption, ShipmentEve
 import type { SessionData } from "../../../../lib/session.ts";
 import { FulfillmentOrderCards } from "./fulfillment-orders.tsx";
 
-/** The fulfilment cards of an order: one per location that ships part of it, with its holds, shipments and tracking. Loads its own data. */
-export async function FulfillmentSection({ session, orderId, orderNumber }: { session: SessionData; orderId: string; orderNumber: number }) {
-  const [fosRes, fulfillmentsRes, locationsRes] = await Promise.all([
-    engineOrgFetch<{ fulfillmentOrders: FulfillmentOrderView[] }>(session, `/orders/${encodeURIComponent(orderId)}/fulfillment-orders`),
-    engineOrgFetch<{ fulfillments: FulfillmentView[] }>(session, `/orders/${encodeURIComponent(orderId)}/fulfillments`),
-    engineOrgFetch<{ locations: LocationOption[] }>(session, "/locations"),
+/**
+ * The fulfilment cards of an order: one per location that ships part of it, with its holds, shipments and tracking.
+ * Reuses fulfillmentOrders, fulfillments, and locations already loaded by OrderDetailPage when passed (saving 3 redundant engine requests).
+ */
+export async function FulfillmentSection({
+  session,
+  orderId,
+  orderNumber,
+  initialFulfillmentOrders,
+  initialFulfillments,
+  initialLocations,
+}: {
+  session: SessionData;
+  orderId: string;
+  orderNumber: number;
+  initialFulfillmentOrders?: FulfillmentOrderView[] | undefined;
+  initialFulfillments?: FulfillmentView[] | undefined;
+  initialLocations?: LocationOption[] | undefined;
+}) {
+  const [fosRes, fulfillmentsRes, locationsRes, servicesRes] = await Promise.all([
+    initialFulfillmentOrders !== undefined
+      ? Promise.resolve({ ok: true as const, status: 200, data: { fulfillmentOrders: initialFulfillmentOrders } })
+      : engineOrgFetch<{ fulfillmentOrders: FulfillmentOrderView[] }>(session, `/orders/${encodeURIComponent(orderId)}/fulfillment-orders`),
+    initialFulfillments !== undefined
+      ? Promise.resolve({ ok: true as const, status: 200, data: { fulfillments: initialFulfillments } })
+      : engineOrgFetch<{ fulfillments: FulfillmentView[] }>(session, `/orders/${encodeURIComponent(orderId)}/fulfillments`),
+    initialLocations !== undefined
+      ? Promise.resolve({ ok: true as const, status: 200, data: { locations: initialLocations } })
+      : engineOrgFetch<{ locations: LocationOption[] }>(session, "/locations"),
+    engineOrgFetch<{ fulfillmentServices: { locationId: string | null }[] }>(session, "/fulfillment-services"),
   ]);
   if (!fosRes.ok) {
     return (
@@ -30,6 +54,7 @@ export async function FulfillmentSection({ session, orderId, orderNumber }: { se
       orderNumber={orderNumber}
       fulfillmentOrders={fosRes.data.fulfillmentOrders}
       fulfillments={withEvents}
+      serviceLocationIds={servicesRes.ok ? servicesRes.data.fulfillmentServices.map((x) => x.locationId).filter((id): id is string => !!id) : []}
       locations={locationsRes.ok ? locationsRes.data.locations.filter((l) => l.active && l.fulfillsOnlineOrders) : []}
     />
   );

@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { SHOTS_DIR } from "./helpers.ts";
+import { menuColumn, openSettings, SHOTS_DIR } from "./helpers.ts";
 
 type Fixture = {
   orgId: string;
@@ -96,17 +96,15 @@ test.describe("Archway Commerce Admin E2E", () => {
     expect(leaked).toBe(false);
 
     // Owners can manage access and review approvals from Settings.
-    await page.getByRole("link", { name: "Settings", exact: true }).first().click();
+    await openSettings(page);
     await expect(page.getByRole("link", { name: "Users and permissions" }).first()).toBeVisible();
-    await expect(page.getByRole("link", { name: "Settings" }).first()).toBeVisible();
     await expect(page.getByRole("link", { name: /^Approvals/ }).first()).toBeVisible();
 
     // Capture Home screenshots at 1440 and 390.
     await captureDesktopAndMobile(page, "home", "/");
 
-    // Sign out through the shell's user menu. Since 0e382f6d the admin passes the shell no theme, so the menu offers only "Sign out".
+    // Sign out through the account menu.
     await page.getByRole("button", { name: /Olive Owner/i }).click();
-    await expect(page.getByRole("menuitemradio")).toHaveCount(0);
     await page.getByRole("menuitem", { name: "Sign out" }).click();
     await expect(page).toHaveURL(/\/sign-in$/);
 
@@ -123,9 +121,9 @@ test.describe("Archway Commerce Admin E2E", () => {
     await signIn(page, fx.keys.owner);
 
     // Orders expands inline and Content lists four sub-items.
-    const nav = page.getByRole("navigation", { name: "Primary" });
+    const nav = menuColumn(page);
     await page.goto("/orders");
-    // Since 0e382f6d the sidebar opens a parent's sub-items whenever the parent or a child is current (admin-shell.tsx), so no chevron is clicked.
+    // The menu lists an entry's pages while the entry or one of its pages is open.
     await expect(nav.getByRole("link", { name: "Drafts" })).toBeVisible();
     await expect(nav.getByRole("link", { name: "Abandoned checkouts" })).toBeVisible();
     await page.goto("/content/menus");
@@ -209,6 +207,14 @@ test.describe("Archway Commerce Admin E2E", () => {
     await expect(picker.getByRole("link", { name: "Last 30 days" })).toHaveAttribute("aria-current", "true");
     // The seeded shop has orders, so the setup guide is hidden.
     await expect(page.getByTestId("setup-guide")).toHaveCount(0);
+
+    // Home stays within a 320 px phone viewport without horizontal overflow.
+    await page.setViewportSize({ width: 320, height: 640 });
+    const widths = await page.evaluate(() => ({
+      scroll: document.documentElement.scrollWidth,
+      viewport: window.innerWidth,
+    }));
+    expect(widths.scroll).toBeLessThanOrEqual(widths.viewport);
   });
 
   test("orders: list, detail, governed refund, and cancelSubscription checkbox only on subscription orders", async ({

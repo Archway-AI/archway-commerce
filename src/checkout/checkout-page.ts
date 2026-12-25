@@ -19,8 +19,10 @@ import type { BlockPage } from "./block-page.ts";
 import type { ThemeRender } from "./theme.ts";
 import type { PagePixels } from "../pixels/custom.ts";
 import { ASSET_PATH } from "./pages.ts";
-import { dueAtSignupMinor } from "../subscriptions/checkout.ts";
-import { subtractMinor } from "../money/money.ts";
+import { checkoutChargeOf, recurringParams, recurringShippingPlan, trialDaysOf, trialSignupTotals } from "../subscriptions/checkout.ts";
+import { multiplyMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import { deferredBalance } from "../subscriptions/deferred.ts";
+import type { DeferredTerms } from "../subscriptions/deferred.ts";
 import type { ActiveFraudProviderId } from "../fraud/port.ts";
 import { fraudDeviceSessionId } from "../fraud/device.ts";
 
@@ -316,6 +318,8 @@ export type CheckoutPageInput = {
   countries?: string[];
   /** The "Email me with news and offers" box, as the shopper left it. */
   acceptsMarketing?: boolean;
+  /** Whether the email marketing opt-in checkbox is shown at checkout (Settings > Customer privacy). Defaults to true. */
+  emailMarketingEnabled?: boolean;
   /** ARCHWAY_DEV_ASSUME_CONSENT off a live deployment (src/ops/deployment.ts): the tracker assumes consent while no consent signal exists. */
   assumeConsent?: boolean;
   /** privacy.defaultConsentMode; only opt_out is written on the page (data-consent-mode), so an opt_in shop's page is unchanged. */
@@ -371,26 +375,68 @@ const clientAttributes = (c: CheckoutClient | undefined) => c
 
 /** Whether the page has the Address Element: the setting is on and the page collects a delivery address. The page's policy follows this. */
 export const hasAddressElement = (c: Created, addressAutocomplete: boolean | undefined): boolean =>
-  addressAutocomplete === true && Boolean(c.shipping && c.landedCostMode !== "ddp" && !(c.giftCardMinor && c.deliveryAddress));
+  addressAutocomplete === true && Boolean(c.shipping && c.landedCostMode !== "ddp" && !((c.giftCardMinor || c.storeCreditMinor) && c.deliveryAddress));
 
 const usesFrozenDeliveryAddress = (landedCostMode: Created["landedCostMode"], provider: PaymentProviderId | undefined): boolean =>
   landedCostMode === "ddp" || (provider !== undefined && provider !== "stripe");
 
-export function checkoutPage({ checkout: c, clientSecret, sessionId, publishableKey, stripeAccount, fakeStripe, storefrontUrl, cartUrl, context, assumeConsent, consentMode, countries = [], acceptsMarketing, addressAutocomplete, theme, blocks, pixels = null, client, fraudDevice = null }: CheckoutPageInput): string {
+// startCheckout admits only one billing interval and trial. The renewal includes the recurring
+// Stripe items at their snapshot prices. The checkout coupon applies only to the first invoice.
+function subscriptionOffer(c: Created, policies: PageContext["policies"], storefrontUrl: string, discountMinor: bigint) {
+  if (c.mode !== "subscription") return null;
+  const plans = c.lines.filter(l => l.sellingPlan);
+  const plan = plans[0]?.sellingPlan;
+  if (!plan) throw new Error("Subscription checkout has no selling plan");
+  const { interval } = recurringParams(plan);
+  const count = plan.billingIntervalCount;
+  const cadence = count === 1 ? interval : `${count} ${interval}s`;
+  const shipping = recurringShippingPlan(c.lines) ? c.shippingMinor : 0n;
+  const amount = sumMinor([shipping, ...plans.map(l => multiplyMinor(BigInt(l.unitMinor), BigInt(l.quantity)))]);
+  const trial = trialDaysOf(c.lines);
+  const price = `${trial ? `${trial}-day free trial, then ` : ""}${formatMoney(amount, c.currency)} every ${cadence}`;
+  const details = [
+    "Renews automatically until you cancel.",
+    shipping > 0n ? `Includes ${formatMoney(shipping, c.currency)} shipping.` : "",
+    discountMinor > 0n ? `The ${formatMoney(discountMinor, c.currency)} item discount applies today only.` : "",
+  ].filter(Boolean).join(" ");
+  const policy = policies.some(p => p.handle === "subscription-policy")
+    ? ` <a href="${esc(storefrontUrl)}/policies/subscription-policy" target="_blank" rel="noopener noreferrer">Subscription policy</a>` : "";
+  const terms = `<strong>${esc(price)}${c.taxMode === "stripe_tax" ? " plus applicable tax" : ""}</strong> ${esc(details)}${policy}`;
+  return { terms, label: `Subscription · Every ${cadence}` };
+}
+
+/** When a pre-order's balance is due, as the page says it: the release date, or the days after the order. */
+function balanceDue(t: DeferredTerms): string {
+  if (t.remainingBalanceChargeTrigger === "EXACT_TIME") {
+    return `on ${new Date(t.remainingBalanceChargeExactTime!).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" })}`;
+  }
+  const days = t.remainingBalanceChargeAfterDays!;
+  return `${days} day${days === 1 ? "" : "s"} after your order`;
+}
+
+export function checkoutPage({ checkout: c, clientSecret, sessionId, publishableKey, stripeAccount, fakeStripe, storefrontUrl, cartUrl, context, assumeConsent, consentMode, countries = [], acceptsMarketing, emailMarketingEnabled = true, addressAutocomplete, theme, blocks, pixels = null, client, fraudDevice = null }: CheckoutPageInput): string {
   const withPixels = pixels && pixels.pixels.length ? pixels : null;
+  const trial = trialSignupTotals(c);
+  const discountMinor = trial?.discountMinor ?? c.discountMinor;
+  const offer = subscriptionOffer(c, context.policies, storefrontUrl, discountMinor);
   const lines: SummaryLine[] = c.lines.map((l) => {
     const image = context.images.get(l.variantId);
     return {
       title: l.productTitle, variantTitle: l.variantTitle, quantity: l.quantity,
-      lineMinor: BigInt(l.unitMinor) * BigInt(l.quantity), // before discount; the discount has its own row
+      lineMinor: checkoutChargeOf(l.sellingPlan, multiplyMinor(BigInt(l.unitMinor), BigInt(l.quantity))),
+      purchaseLabel: offer ? (l.sellingPlan ? offer.label : "One-time purchase") : l.deferredPlan ? l.deferredPlan.name : undefined,
       imageUrl: image?.url, imageAlt: image?.alt ?? l.productTitle, attributes: l.attributes,
     };
   });
-  const due = c.totalMinor - (c.giftCardMinor ?? 0n);
-  // Pay now: a trial charges what is payable at signup (dueAtSignupMinor; Stripe adds its tax when the page loads), any other checkout what is due.
-  const payNow = subtractMinor(dueAtSignupMinor(c) ?? c.totalMinor, c.giftCardMinor ?? 0n);
+  const tenderMinor = sumMinor([c.giftCardMinor ?? 0n, c.storeCreditMinor ?? 0n]);
+  // Pay now: a trial charges what is payable at signup (trialSignupTotals; Stripe adds its tax when the page loads), any other checkout what is due.
+  // A pre-order charges its deposit now and its balance later (src/subscriptions/deferred.ts): what is due is the total less that balance.
+  const balance = deferredBalance(c.lines);
+  const payNow = subtractMinor(subtractMinor(trial?.totalMinor ?? c.totalMinor, tenderMinor), balance?.remainingMinor ?? 0n);
+  const payLabel = trial ? (payNow > 0n ? "Start trial and pay" : "Start free trial") : offer ? "Subscribe and pay" : "Pay now";
+  const hasTender = tenderMinor > 0n;
   const providerAddress = usesFrozenDeliveryAddress(c.landedCostMode, client?.provider) && c.shipping && c.deliveryAddress ? c.deliveryAddress : null;
-  const collectAddress = c.shipping && !((c.giftCardMinor || providerAddress) && c.deliveryAddress);
+  const collectAddress = c.shipping && !((hasTender || providerAddress) && c.deliveryAddress);
   const addressElement = hasAddressElement(c, addressAutocomplete);
   const layout = theme?.layout;
   const compact = layout?.headerLayout === "inline" || layout?.colorScheme === "dark";
@@ -400,10 +446,14 @@ export function checkoutPage({ checkout: c, clientSecret, sessionId, publishable
   };
   const header = layout?.headerLayout === "inline" ? siteHeader(shell) : "";
   const summary = summaryHtml({
-    currency: c.currency, lines, subtotalMinor: c.subtotalMinor, discountMinor: c.discountMinor, discountCodes: c.discountCodes,
-    tipMinor: c.tipMinor, shippingMinor: c.shippingMinor, taxMinor: c.taxMinor ?? 0n, giftCardMinor: c.giftCardMinor, totalMinor: due,
+    currency: c.currency, lines, subtotalMinor: trial?.subtotalMinor ?? c.subtotalMinor, discountMinor, discountCodes: c.discountCodes,
+    tipMinor: c.tipMinor, shippingMinor: trial?.shippingMinor ?? c.shippingMinor, taxMinor: c.taxMinor ?? 0n, giftCardMinor: c.giftCardMinor,
+    storeCreditMinor: c.storeCreditMinor,
+    storeCredit: c.storeCreditAvailableMinor && c.storeCreditAvailableMinor > 0n ? { availableMinor: c.storeCreditAvailableMinor, applied: Boolean(c.useStoreCredit) } : undefined,
+    totalMinor: payNow,
     // Tax follows the delivery address on a page that asks for one: until the Session has it, the figure is an estimate.
-    checkout: { estimatedTax: Boolean(collectAddress), compact },
+    checkout: { estimatedTax: Boolean(collectAddress), compact, subscription: Boolean(offer),
+      ...(balance && balance.remainingMinor > 0n ? { deferred: { remainingMinor: balance.remainingMinor, due: balanceDue(balance.terms) } } : {}) },
   });
   const total = esc(formatMoney(payNow, c.currency));
   const policyLinks = context.policies.map((p) => ({
@@ -426,7 +476,7 @@ export function checkoutPage({ checkout: c, clientSecret, sessionId, publishable
     ? `<section class="step"><h2>Delivery</h2><p>${esc([providerAddress.address1, providerAddress.address2, providerAddress.city, providerAddress.provinceCode, providerAddress.zip, providerAddress.countryCode].filter(Boolean).join(", "))}</p></section>`
     : collectAddress ? `
 ${deliverySection(c, destination, addressElement, compact)}
-${c.giftCardMinor ? "" : c.mode === "subscription" ? subscriptionMethods(c) : `<section class="step" id="shipping-method" data-archway-slot="shipping-method" aria-labelledby="method-h"><h2 id="method-h">Shipping method</h2>
+${c.offer?.shipments?.length ? shipmentMethods(c) : hasTender ? "" : c.mode === "subscription" ? subscriptionMethods(c) : `<section class="step" id="shipping-method" data-archway-slot="shipping-method" aria-labelledby="method-h"><h2 id="method-h">Shipping method</h2>
 <fieldset class="methods"><legend class="sr-only">Shipping method</legend><div id="shipping-options"><p class="hint">Enter your delivery address to see shipping methods.</p></div></fieldset></section>`}` : "";
   const analytics = {
     ...checkoutAnalytics(c, context.legacy),
@@ -443,16 +493,16 @@ ${tipping.tippingPresets.map(bps => `<button class="button secondary" formnovali
 ${tipping.tippingCustomEnabled ? `<label class="field">Custom tip (${esc(c.currency)}, up to ${tipping.tippingMaxBps / 100}%)<input name="amount" inputmode="decimal" data-digits="${digits}" pattern="[0-9]+${digits ? `([.,][0-9]{1,${digits}})?` : ""}" maxlength="16" required><input type="hidden" name="minor"></label>
 <button class="button secondary" name="bps" value="custom">Apply tip</button>` : ""}</fieldset></form>` : "";
   const appearance = theme?.style ? ` data-stripe-appearance="${esc(JSON.stringify(theme.stripeAppearance))}"` : "";
-  const body = `<div class="layout${compact ? " compact" : ""}" id="checkout-root"${c.landedCostMode === "ddp" ? ` data-ddp="1"` : ""}${appearance}${marketing}${fakeStripe ? ` data-stripe-src="${ASSET_PATH}/fake-stripe.js"` : ""}${stripeAccount ? ` data-stripe-account="${esc(stripeAccount)}"` : ""} data-publishable-key="${esc(publishableKey)}" data-client-secret="${esc(clientSecret)}" data-session-id="${esc(sessionId)}"${clientAttributes(client)}${fraudDevice ? ` data-fraud-session="${esc(fraudDevice.sessionId)}"` : ""} data-gift-card="${c.giftCardMinor ? "1" : "0"}"${c.mode === "subscription" ? ` data-subscription="1"` : ""} data-shipping="${collectAddress ? "1" : "0"}" data-phone="${esc(c.shippingPhone)}" data-currency="${esc(c.currency)}" data-analytics="${esc(JSON.stringify(analytics))}"${assumeConsent ? ` data-assume-consent="1"` : ""}${consentMode === "opt_out" ? ` data-consent-mode="opt_out"` : ""}${addressElement ? ` data-address-autocomplete="1"` : ""}${withPixels ? ` data-pixels="${esc(JSON.stringify(withPixels))}"` : ""}>
+  const body = `<div class="layout${compact ? " compact" : ""}" id="checkout-root"${c.landedCostMode === "ddp" ? ` data-ddp="1"` : ""}${appearance}${marketing}${fakeStripe ? ` data-stripe-src="${ASSET_PATH}/fake-stripe.js"` : ""}${stripeAccount ? ` data-stripe-account="${esc(stripeAccount)}"` : ""} data-publishable-key="${esc(publishableKey)}" data-client-secret="${esc(clientSecret)}" data-session-id="${esc(sessionId)}"${c.successUrl ? ` data-success-url="${esc(c.successUrl)}"` : ""}${clientAttributes(client)}${fraudDevice ? ` data-fraud-session="${esc(fraudDevice.sessionId)}"` : ""} data-gift-card="${hasTender ? "1" : "0"}"${c.mode === "subscription" ? ` data-subscription="1"` : ""} data-shipping="${collectAddress ? "1" : "0"}" data-phone="${esc(c.shippingPhone)}" data-currency="${esc(c.currency)}" data-analytics="${esc(JSON.stringify(analytics))}"${assumeConsent ? ` data-assume-consent="1"` : ""}${consentMode === "opt_out" ? ` data-consent-mode="opt_out"` : ""}${addressElement ? ` data-address-autocomplete="1"` : ""}${withPixels ? ` data-pixels="${esc(JSON.stringify(withPixels))}"` : ""}>
 ${header}<main id="main" class="form-col">
 ${tipForm}<form id="checkout-form" novalidate aria-label="Checkout">
-${blocks?.html.before_express_checkout ?? ""}<section class="step" id="express" data-archway-slot="express-pay" aria-labelledby="express-h" hidden><h2 id="express-h"${compact ? "" : ` class="sr-only"`}>Express checkout</h2><div id="express-element" class="slot"></div><p class="or"><span>${compact ? "OR" : "or pay another way"}</span></p></section>
-${contactSection(c.buyerEmail, checked, c.formSettings?.emailMarketingLabel, compact)}${delivery}${duties}
+${blocks?.html.before_express_checkout ?? ""}<section class="step" id="express" data-archway-slot="express-pay" aria-labelledby="express-h" hidden><h2 id="express-h"${compact ? "" : ` class="sr-only"`}>Express checkout</h2>${offer ? `<p class="renewal">${offer.terms}</p>` : ""}<div id="express-element" class="slot"></div><p class="or"><span>${compact ? "OR" : "or pay another way"}</span></p></section>
+${contactSection(c.buyerEmail, checked, c.formSettings?.emailMarketingLabel, compact, emailMarketingEnabled)}${delivery}${duties}
 <section class="step" data-archway-slot="payment" aria-labelledby="payment-h"><h2 id="payment-h">Payment</h2><p class="hint">All transactions are secure and encrypted.</p><div id="payment-element" class="slot"></div></section>
 <p id="stripe-loading" class="hint" role="status">Loading secure payment form&hellip;</p>
 <div id="checkout-error" class="error" role="alert" aria-live="assertive" tabindex="-1"></div>
 <button type="button" id="stripe-retry" class="button retry" hidden>Try again</button>
-${blocks?.html.before_pay_button ?? ""}<button type="submit" id="pay" class="button primary" disabled${policyNotice ? ' aria-describedby="pay-policies"' : ""}><span class="label">Pay now</span><span class="spinner" aria-hidden="true"></span><span class="amount" data-total>${total}</span></button>${policyNotice}
+${blocks?.html.before_pay_button ?? ""}${offer ? `<p id="renewal-terms" class="renewal">${offer.terms}</p>` : ""}<button type="submit" id="pay" class="button primary" disabled${offer ? ` aria-describedby="renewal-terms${policyNotice ? " pay-policies" : ""}"` : policyNotice ? ' aria-describedby="pay-policies"' : ""}><span class="label">${payLabel}</span><span class="spinner" aria-hidden="true"></span><span class="amount" data-total>${total}</span></button>${policyNotice}
 <p id="pay-status" class="sr-only" role="status" aria-live="polite" tabindex="-1"></p>
 </form>${policies}
 <div id="pay-overlay" class="pay-overlay" hidden aria-hidden="true"><div class="pay-overlay-card"><span class="spinner-lg"></span><p id="pay-overlay-text">Processing payment&hellip;</p></div></div>
@@ -476,10 +526,9 @@ ${blocks?.html.before_pay_button ?? ""}<button type="submit" id="pay" class="but
 }
 
 /** Contact: the email, an ordinary field of this page. checkout.js hands it to the Checkout Session (actions.updateEmail) once it is valid. */
-function contactSection(email: string | null, acceptsMarketing: boolean, label = "Email me with news and offers", compact = false): string {
+function contactSection(email: string | null, acceptsMarketing: boolean, label = "Email me with news and offers", compact = false, showMarketing = true): string {
   return `<section class="step" data-archway-slot="contact" aria-labelledby="contact-h"><h2 id="contact-h">Contact</h2>
-<div class="field field-email"><label for="f-email">Email</label><input type="email" id="f-email" name="email"${compact ? ` placeholder=" "` : ""} autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false" required aria-required="true" value="${esc(email ?? "")}"><span class="field-error" id="e-email" role="alert"></span></div>
-<div class="check"><input type="checkbox" id="f-marketing" name="marketing"${acceptsMarketing ? " checked" : ""}><label for="f-marketing">${esc(label)}</label></div>
+<div class="field field-email"><label for="f-email">Email</label><input type="email" id="f-email" name="email"${compact ? ` placeholder=" "` : ""} autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false" required aria-required="true" value="${esc(email ?? "")}"><span class="field-error" id="e-email" role="alert"></span></div>${showMarketing ? `\n<div class="check"><input type="checkbox" id="f-marketing" name="marketing"${acceptsMarketing ? " checked" : ""}><label for="f-marketing">${esc(label)}</label></div>` : ""}
 </section>`;
 }
 
@@ -494,6 +543,26 @@ function subscriptionMethods(c: Created): string {
   const radios = options.map((o, i) => `<label class="method"><input type="radio" name="shipping-method" value="${esc(o.id)}"${i === 0 ? " checked" : ""}><span class="method-name">${esc(o.title)}</span><span class="method-price">${esc(formatMoney(BigInt(o.amountMinor), c.currency))}</span></label>`).join("");
   return `<section class="step" id="shipping-method" data-archway-slot="shipping-method" aria-labelledby="method-h"><h2 id="method-h">Shipping method</h2>
 <fieldset class="methods"><legend class="sr-only">Shipping method</legend><div id="shipping-options">${radios}</div></fieldset></section>`;
+}
+
+/**
+ * The rates of each shipment, picked on this page: a cart in two or more shipping profiles ships in a shipment each, and a cart with more rates
+ * than Stripe's form shows (SHIP-14) has its one shipment's rates listed here. The session was given the one rate the picks add up to, so
+ * checkout.js loads the link again with every pick (`shipping_rates`) when one changes.
+ */
+function shipmentMethods(c: Created): string {
+  const shipments = c.offer?.shipments ?? [];
+  const titles = new Map(c.lines.map((l) => [l.lineId, l.productTitle]));
+  const groups = shipments.map((m) => {
+    const items = shipments.length > 1 ? `<p class="hint">${esc(m.lineIds.map((id) => titles.get(id) ?? "").filter(Boolean).join(", "))}</p>` : "";
+    const radios = m.options.map((o) => `<label class="method"><input type="radio" name="shipment-${esc(m.groupKey)}" data-group="${esc(m.groupKey)}" value="${esc(o.id)}"${o.id === m.selectedRateId ? " checked" : ""}><span class="method-name">${esc(o.title)}</span><span class="method-price">${esc(formatMoney(BigInt(o.amountMinor), c.currency))}</span></label>`).join("");
+    return `<fieldset class="methods shipment"><legend${shipments.length > 1 ? "" : ` class="sr-only"`}>${esc(m.title)}</legend>${items}${radios}</fieldset>`;
+  }).join("");
+  // A split cart can still be picked up or delivered locally instead: the session holds those beside the shipments' one rate, and checkout.js
+  // lists the session's options here (renderMethods), as it does on a page with no shipments.
+  const instead = shipments.length > 1 && (c.offer?.options.length ?? 0) > 1
+    ? `<fieldset class="methods"><legend>Delivery</legend><div id="shipping-options"></div></fieldset>` : "";
+  return `<section class="step" id="shipping-method" data-archway-slot="shipping-method" data-shipments="1" aria-labelledby="method-h"><h2 id="method-h">Shipping method</h2>${groups}${instead}</section>`;
 }
 
 function deliveryCountries(c: Created, countries: string[]) {

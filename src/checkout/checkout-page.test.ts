@@ -84,6 +84,85 @@ describe("the checkout page for a fixed checkout", () => {
     assert.match(html, /data-shipping="1"/, "the delivery address is still collected");
   });
 
+  test("standard and express payment disclose automatic renewal, including recurring shipping", () => {
+    const checkout = fixture("subscription");
+    checkout.taxMode = "stripe_tax";
+    const html = render("subscription", checkout, { policies: [{ kind: "subscription_policy", handle: "subscription-policy", title: "Subscription policy" }] });
+    const regular = html.slice(html.indexOf('id="renewal-terms"'), html.indexOf('id="pay"'));
+    const wallet = html.slice(html.indexOf('id="express"'), html.indexOf('id="express-element"'));
+    for (const terms of [regular, wallet]) {
+      assert.match(terms, /CA\$25\.00 every week/);
+      assert.match(terms, /automatically until you cancel/);
+      assert.match(terms, /Includes CA\$5\.00 shipping/);
+      assert.match(terms, /plus applicable tax/);
+      assert.match(terms, /href="https:\/\/shop\.example\/policies\/subscription-policy"/);
+    }
+    assert.match(html, /id="pay"[^>]*aria-describedby="renewal-terms pay-policies"[^>]*><span class="label">Subscribe and pay</);
+    assert.match(html, /Subscription · Every week/);
+  });
+
+  test("a mixed cart renews only the plan quantities, without repeating signup discounts or one-time shipping", () => {
+    const c = fixture("subscription");
+    const line = c.lines[0]!;
+    Object.assign(line.sellingPlan!, { billingIntervalCount: 2, name: "<i>monthly</i>" });
+    line.quantity = 2;
+    line.requiresShipping = false;
+    line.discountMinor = "600";
+    c.lines.push({ ...line, lineId: "extra", quantity: 1, unitMinor: "1000", discountMinor: "0", productTitle: "Extra", sellingPlan: undefined, requiresShipping: true });
+    c.discountMinor = 600n;
+    c.subtotalMinor = 5000n;
+    c.totalMinor = 4900n;
+    const html = render("subscription", c);
+    const terms = html.slice(html.indexOf('id="renewal-terms"'), html.indexOf('id="pay"'));
+    assert.match(terms, /CA\$40\.00 every 2 weeks/);
+    assert.match(terms, /discount.*today only/i);
+    assert.doesNotMatch(terms, /Includes .* shipping|subscription-policy|<i>monthly/);
+    assert.match(html, /Subscription · Every 2 weeks/);
+    assert.match(html, /Extra<\/span>.*One-time purchase/);
+    assert.match(html, /class="amount" data-total>CA\$49\.00/);
+  });
+
+  test("only the item discount expires when the recurring shipping rate is also discounted", () => {
+    const c = fixture("subscription");
+    c.discountMinor = 400n;
+    c.lines[0]!.discountMinor = "400";
+    c.offer!.options[0]!.amountMinor = "300";
+    c.offer!.discounts.push({ discountCodeId: "shipping", code: "SHIP", title: "Shipping discount", amountMinor: "200" });
+    c.shippingMinor = 300n;
+    c.totalMinor = 1900n;
+    const html = render("subscription", c);
+    const terms = html.slice(html.indexOf('id="renewal-terms"'), html.indexOf('id="pay"'));
+    assert.match(html, /id="order-total" data-total>CA\$19\.00/);
+    assert.match(terms, /CA\$23\.00 every week/);
+    assert.match(terms, /Includes CA\$3\.00 shipping/);
+    assert.match(terms, /CA\$4\.00 item discount applies today only/);
+    assert.doesNotMatch(terms, /Checkout discounts apply today only/);
+  });
+
+  test("a free trial separates the later monthly price from all signup totals", () => {
+    const c = fixture("subscription");
+    Object.assign(c.lines[0]!.sellingPlan!, { billingInterval: "MONTH", trialDays: 7 });
+    c.currency = "GBP";
+    const html = render("subscription", c);
+    assert.match(html, /7-day free trial, then £25\.00 every month/);
+    assert.match(html, /class="label">Start free trial<\/span>.*class="amount" data-total>£0\.00/);
+    assert.match(html, /id="order-total" data-total>£0\.00/);
+    assert.match(html, /data-row="shipping">£0\.00/);
+    assert.match(html, /<dt>Subtotal[^<]*<\/dt><dd>£0\.00/);
+  });
+
+  test("a trial can still include a separate one-time payment today", () => {
+    const c = fixture("subscription");
+    Object.assign(c.lines[0]!.sellingPlan!, { billingInterval: "YEAR", trialDays: 1 });
+    c.lines.push({ ...fixture("payment").lines[0]!, lineId: "today", unitMinor: "1200" });
+    c.subtotalMinor = 3200n;
+    c.totalMinor = 3700n;
+    const html = render("subscription", c);
+    assert.match(html, /1-day free trial, then CA\$25\.00 every year/);
+    assert.match(html, /class="label">Start trial and pay<\/span>.*class="amount" data-total>CA\$12\.00/);
+    assert.match(html, /id="order-total" data-total>CA\$12\.00/);
+  });
+
   test("a payment-mode page names no subscription and keeps its method section", () => {
     const html = render("payment");
     assert.ok(!html.includes("data-subscription"));

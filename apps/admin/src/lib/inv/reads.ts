@@ -2,7 +2,7 @@
 // "not found" state instead of a developer message.
 import type { SessionData } from "../session.ts";
 import { invFetch } from "./engine.ts";
-import type { AdjustmentsResponse, InventoryItem, ItemsResponse, Location, ShopDetails, Transfer } from "./types.ts";
+import type { AdjustmentsResponse, InventoryItem, ItemsResponse, Location, ShopDetails, Transfer, WaitlistRow } from "./types.ts";
 
 /** The shop's locations; inactive ones only when asked (a transfer made before a location closed still names it). */
 export async function getLocations(session: SessionData, opts: { includeInactive?: boolean } = {}): Promise<Location[]> {
@@ -31,19 +31,17 @@ export async function getItems(session: SessionData, query: ItemsQuery = {}): Pr
   return res.ok ? res.data : { items: [], pageInfo: { nextCursor: null } };
 }
 
-/**
- * Items by id. The engine has no id filter on /inventory/items, so this pages through the items (250 at a time, at most 8 pages) until every id is found.
- * Fine for the shops this ships to first; an `inventoryItemId` filter on the engine route would replace it.
- */
+/** Items by id using the engine's batched `ids=` filter (up to 250 per call). */
 export async function getItemsByIds(session: SessionData, ids: readonly string[]): Promise<Map<string, InventoryItem>> {
-  const wanted = new Set(ids);
+  const unique = [...new Set(ids.filter(Boolean))];
   const found = new Map<string, InventoryItem>();
-  let after: string | undefined;
-  for (let page = 0; page < 8 && found.size < wanted.size; page += 1) {
-    const res = await getItems(session, { limit: 250, includeUnstocked: true, after });
-    for (const item of res.items) if (wanted.has(item.inventoryItemId)) found.set(item.inventoryItemId, item);
-    after = res.pageInfo.nextCursor ?? undefined;
-    if (!after) break;
+  for (let i = 0; i < unique.length; i += 250) {
+    const chunk = unique.slice(i, i + 250);
+    const params = new URLSearchParams({ ids: chunk.join(","), includeUnstocked: "true", limit: String(chunk.length) });
+    const res = await invFetch<ItemsResponse>(session, `/inventory/items?${params.toString()}`);
+    if (res.ok) {
+      for (const item of res.data.items) found.set(item.inventoryItemId, item);
+    }
   }
   return found;
 }
@@ -69,4 +67,10 @@ export async function getTransfers(session: SessionData, status?: string): Promi
 export async function getTransfer(session: SessionData, id: string): Promise<Transfer | null> {
   const res = await invFetch<{ inventoryTransfer: Transfer }>(session, `/inventory/transfers/${encodeURIComponent(id)}`);
   return res.ok ? res.data.inventoryTransfer : null;
+}
+
+/** Waitlist demand per variant, most waiting shoppers first (counts only: no addresses are asked for). */
+export async function getWaitlist(session: SessionData): Promise<WaitlistRow[]> {
+  const res = await invFetch<{ waitlist: WaitlistRow[] }>(session, "/inventory/waitlist?limit=200");
+  return res.ok ? res.data.waitlist : [];
 }

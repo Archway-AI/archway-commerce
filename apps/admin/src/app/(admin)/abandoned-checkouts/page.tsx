@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ShoppingBag } from "lucide-react";
 import { PlainBadge } from "../../../components/badges.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { Page } from "../../../components/page.tsx";
@@ -32,7 +31,7 @@ export default async function AbandonedCheckoutsPage({
   const now = new Date();
 
   const query = new URLSearchParams({ limit: "20" });
-  for (const k of ["recovery_status", "email_status", "checkout_status", "q", "cursor"] as const) {
+  for (const k of ["recovery_status", "email_status", "checkout_status", "archived", "blocked", "q", "cursor"] as const) {
     if (params[k]) query.set(k, params[k]);
   }
 
@@ -43,7 +42,15 @@ export default async function AbandonedCheckoutsPage({
   ]);
 
   const list = res.ok ? res.data.abandonedCheckouts : [];
-  const counts = res.ok ? res.data.counts : { all: 0, notRecovered: 0, recovered: 0 };
+  const counts = res.ok
+    ? {
+        all: res.data.counts.all,
+        notRecovered: res.data.counts.notRecovered,
+        recovered: res.data.counts.recovered,
+        blocked: res.data.counts.blocked ?? 0,
+        archived: res.data.counts.archived ?? 0,
+      }
+    : { all: 0, notRecovered: 0, recovered: 0, blocked: 0, archived: 0 };
 
   const rows: IndexRow[] = list.map((item) => {
     const recovery = recoveryStatusMeta(item.recoveryStatus, item.recoveredVia);
@@ -79,9 +86,16 @@ export default async function AbandonedCheckoutsPage({
         recoveryStatus: (
           <span className="inline-flex flex-wrap items-center gap-1.5 whitespace-nowrap">
             <PlainBadge label={recovery.label} tone={recovery.tone} />
+            {item.blocked && (
+              <span title={item.blockedReason ?? "Delivery or recovery blocked"}>
+                <PlainBadge label="Blocked" tone="critical" />
+              </span>
+            )}
+            {item.archived && <PlainBadge label="Archived" tone="neutral" />}
             {item.recoveredOrder && (
               <Link
                 href={`/orders/${item.recoveredOrder.number}`}
+                prefetch={false}
                 className="text-xs font-medium text-fg underline-offset-2 hover:underline"
               >
                 Order #{item.recoveredOrder.number}
@@ -109,7 +123,6 @@ export default async function AbandonedCheckoutsPage({
   return (
     <Page
       title="Abandoned checkouts"
-      icon={ShoppingBag}
       secondary={[
         {
           label: "Recovery email template",
@@ -118,9 +131,9 @@ export default async function AbandonedCheckoutsPage({
         },
       ]}
     >
-      <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-3" data-testid="abandoned-summary">
+      <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5" data-testid="abandoned-summary">
         <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-          <div className="text-xs text-muted">Total tracked checkouts</div>
+          <div className="text-xs text-muted">Total tracked</div>
           <div className="mt-1 text-lg font-semibold text-fg">{counts.all}</div>
         </div>
         <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
@@ -130,6 +143,14 @@ export default async function AbandonedCheckoutsPage({
         <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
           <div className="text-xs text-muted">Recovered</div>
           <div className="mt-1 text-lg font-semibold text-fg">{counts.recovered}</div>
+        </div>
+        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
+          <div className="text-xs text-muted">Blocked</div>
+          <div className="mt-1 text-lg font-semibold text-fg">{counts.blocked}</div>
+        </div>
+        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
+          <div className="text-xs text-muted">Archived</div>
+          <div className="mt-1 text-lg font-semibold text-fg">{counts.archived}</div>
         </div>
       </div>
 
@@ -150,6 +171,26 @@ export default async function AbandonedCheckoutsPage({
         tabs={[
           { key: "not_recovered", label: "Not recovered", query: "recovery_status=not_recovered" },
           { key: "recovered", label: "Recovered", query: "recovery_status=recovered" },
+          { key: "blocked", label: "Blocked", query: "blocked=true" },
+          { key: "archived", label: "Archived", query: "archived=true" },
+        ]}
+        bulkActions={[
+          {
+            label: "Archive checkouts",
+            action: "abandoned_checkouts.archive",
+            kind: "batch",
+            method: "POST",
+            path: "/abandoned-checkouts/bulk-archive",
+            body: { archived: true },
+          },
+          {
+            label: "Unarchive checkouts",
+            action: "abandoned_checkouts.unarchive",
+            kind: "batch",
+            method: "POST",
+            path: "/abandoned-checkouts/bulk-archive",
+            body: { archived: false },
+          },
         ]}
         filters={[
           {
@@ -180,6 +221,25 @@ export default async function AbandonedCheckoutsPage({
               { value: "open", label: "Open" },
               { value: "expired", label: "Expired" },
               { value: "completed", label: "Completed" },
+            ],
+          },
+          {
+            key: "blocked",
+            label: "Blocked",
+            type: "select",
+            options: [
+              { value: "true", label: "Blocked only" },
+              { value: "false", label: "Not blocked" },
+            ],
+          },
+          {
+            key: "archived",
+            label: "Archive state",
+            type: "select",
+            options: [
+              { value: "false", label: "Active" },
+              { value: "true", label: "Archived" },
+              { value: "all", label: "Active and archived" },
             ],
           },
         ]}

@@ -22,7 +22,7 @@ pnpm --filter @archway-ai/commerce-admin test
 | Check the clean export with gitleaks | 2 | `pnpm check:cleanroom --require-gitleaks` |
 | Fail closed on unknown CI scope or missing job results | 3 | `node --test .github/scripts/ci-scope.test.ts` |
 | Match committed Wasm bytes to Rust builds | 3 | `node --test src/pricing/engine.test.ts src/functions/host-wasm.test.ts` |
-| Use defined `@archwayai/ui` tokens and the hydration safe sidebar wrapper | 3 | `pnpm --filter @archway-ai/commerce-admin test` |
+| Use defined `@archwayai/ui` tokens and the shared menu: `<Page>` gives the title bar its title, and no page draws an `h1` or a menu | 3 | `pnpm --filter @archway-ai/commerce-admin test` |
 | Exceptions for `raw-request-origin` or `migration-safety` only | 2 | `pnpm check:guardrails` |
 
 ```

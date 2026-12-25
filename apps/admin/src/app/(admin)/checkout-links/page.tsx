@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { Link2 } from "lucide-react";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { BUTTON_PRIMARY, Page } from "../../../components/page.tsx";
 import { CopyButton } from "../../../components/shown-once.tsx";
@@ -59,7 +58,6 @@ export default async function CheckoutLinksPage({ searchParams }: { searchParams
   return (
     <Page
       title="Checkout links"
-      icon={Link2}
       subtitle="Share a link that fills a cart with set products, applies a discount and opens checkout."
       primary={<Link href="/checkout-links/new" data-archway-action="cm.checkout_link.create" className={BUTTON_PRIMARY}>Create checkout link</Link>}
     >

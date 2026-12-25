@@ -13,7 +13,7 @@ export function flat(sp: Record<string, string | string[] | undefined>): Record<
 
 export function RowLink({ href, children, strong = true }: { href: string; children: ReactNode; strong?: boolean }) {
   return (
-    <Link href={href} className={`${strong ? "font-semibold" : "font-medium"} text-fg hover:underline`}>
+    <Link href={href} prefetch={false} className={`${strong ? "font-semibold" : "font-medium"} text-fg hover:underline`}>
       {children}
     </Link>
   );

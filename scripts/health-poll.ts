@@ -1,4 +1,5 @@
 import { parseArgs } from "node:util";
+import { sendOpsAlert } from "../src/ops/alerts.ts";
 import { OPS_HEALTH_FIELDS, type OpsHealth } from "../src/ops/health-contract.ts";
 
 const ZERO_LIMIT_COUNTS = [
@@ -15,7 +16,7 @@ type HealthSnapshot = {
   thresholds: Pick<OpsHealth["thresholds"], "oldestUndeliveredOutboxAgeSeconds">;
   lastReconcileAt: OpsHealth["lastReconcileAt"];
 };
-type AlertLimits = { baseline: number; declineThreshold?: number };
+type AlertLimits = { baseline: number; declineThreshold?: number; allowUnreconciled?: boolean };
 
 const RECONCILE_MAX_AGE_MS = 36 * 60 * 60 * 1_000;
 
@@ -31,7 +32,7 @@ export function healthAlerts(health: HealthSnapshot, limits: AlertLimits, now: n
     alerts.push(`oldestUndeliveredOutboxAgeSeconds is ${age} (limit ${maxAge})`);
   }
   if (lastReconcileAt === null) {
-    alerts.push("lastReconcileAt is missing");
+    if (!limits.allowUnreconciled) alerts.push("lastReconcileAt is missing");
   } else if (now - Date.parse(lastReconcileAt) > RECONCILE_MAX_AGE_MS) {
     alerts.push("lastReconcileAt is older than 36 hours");
   }
@@ -71,21 +72,50 @@ function nonnegativeInteger(text: string): number {
 type PollResult = { exitCode: 0 | 1 | 2; lines: string[] };
 const failed = (message: string): PollResult => ({ exitCode: 2, lines: [message] });
 
-export async function pollHealth(args: string[], env: NodeJS.ProcessEnv, request = fetch): Promise<PollResult> {
+export async function pollHealth(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  request = fetch,
+  alertRequest?: typeof fetch,
+): Promise<PollResult> {
   let limits: AlertLimits;
+  let alertLabel: string | undefined;
   try {
     const { values } = parseArgs({
       args,
       options: {
         baseline: { type: "string", default: "0" },
         "decline-threshold": { type: "string" },
+        "allow-unreconciled": { type: "boolean", default: false },
+        "alert-label": { type: "string" },
       },
     });
     const decline = values["decline-threshold"];
-    limits = { baseline: nonnegativeInteger(values.baseline), declineThreshold: decline === undefined ? undefined : nonnegativeInteger(decline) };
+    alertLabel = values["alert-label"]?.trim() || undefined;
+    limits = {
+      baseline: nonnegativeInteger(values.baseline),
+      declineThreshold: decline === undefined ? undefined : nonnegativeInteger(decline),
+      allowUnreconciled: values["allow-unreconciled"],
+    };
   } catch {
     return failed("Use --baseline and --decline-threshold with nonnegative integers");
   }
+
+  const notifyIfFailed = async (result: PollResult): Promise<PollResult> => {
+    if (result.exitCode !== 0) {
+      await sendOpsAlert(
+        {
+          source: "health-poll",
+          severity: result.exitCode === 2 ? "critical" : "error",
+          title: result.exitCode === 2 ? "Health poller failed" : "Health rule breached",
+          lines: result.lines,
+        },
+        env,
+        { label: alertLabel, fetchImpl: alertRequest },
+      );
+    }
+    return result;
+  };
 
   const { HEALTH_URL, CRON_SECRET, VERCEL_AUTOMATION_BYPASS_SECRET_API } = env;
   if (!HEALTH_URL || !CRON_SECRET) return failed("Set HEALTH_URL and CRON_SECRET");
@@ -100,16 +130,16 @@ export async function pollHealth(args: string[], env: NodeJS.ProcessEnv, request
     if (VERCEL_AUTOMATION_BYPASS_SECRET_API) headers.set("x-vercel-protection-bypass", VERCEL_AUTOMATION_BYPASS_SECRET_API);
     response = await request(url, { headers, redirect: "manual", signal: AbortSignal.timeout(10_000) });
   } catch {
-    return failed("Health route did not answer");
+    return notifyIfFailed(failed("Health route did not answer"));
   }
-  if (!response.ok) return failed(`Health route answered HTTP ${response.status}`);
+  if (!response.ok) return notifyIfFailed(failed(`Health route answered HTTP ${response.status}`));
 
   const body: unknown = await response.json().catch(() => null);
-  if (!isObject(body)) return failed("Health route returned invalid health data");
+  if (!isObject(body)) return notifyIfFailed(failed("Health route returned invalid health data"));
   const field = invalidField(body, OPS_HEALTH_FIELDS);
-  if (field !== undefined) return failed(`Health route returned invalid field ${field}`);
+  if (field !== undefined) return notifyIfFailed(failed(`Health route returned invalid field ${field}`));
   const lines = healthAlerts(body as OpsHealth, limits, Date.now());
-  return { exitCode: lines.length > 0 ? 1 : 0, lines };
+  return notifyIfFailed({ exitCode: lines.length > 0 ? 1 : 0, lines });
 }
 
 if (import.meta.main) {

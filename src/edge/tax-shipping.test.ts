@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUIDv7 } from "node:crypto";
 import { after, before, beforeEach, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
+import { withOrg } from "../db/org-scope.ts";
 import { writeCart } from "../cart/cart.ts";
 import { checkInvariants, formatViolations } from "../checkout/invariants.ts";
 import { renderPayload } from "../events/shopify/render.ts";
@@ -184,13 +185,22 @@ describe("edge: shipping and tax", () => {
       assert.deepEqual((await quote([{ variant: shop.B, quantity: 1 }], address("CA"))).options, [["Canada Post", 700]]);
     });
 
-    test("SHIP-14 more than five rates: Stripe takes five options, the selected first, so the rest are dropped (GAP)", async () => {
+    test("SHIP-14 more than five rates: the page lists every rate, and Stripe is given the one picked there", async () => {
       const z = await zone("Canada", ["CA"]);
       for (let i = 0; i < 7; i++) await rate(z, `Rate ${i}`, BigInt(1000 - i * 10), { position: i });
       const c = await beginCheckout(app, shop, stripe, [{ variant: shop.B, quantity: 1 }]);
-      assert.equal(c.session.params.shipping_options?.length, 5);
-      assert.equal(c.session.params.shipping_options?.[0].shipping_rate_data?.display_name, "Rate 6", "the cheapest is selected, first");
-      assert.equal(c.checkout.shippingOptions?.options.length, 5);
+      const [shipment] = c.checkout.shippingOptions?.shipments ?? [];
+      assert.equal(shipment.options.length, 7, "every rate is offered on the page");
+      assert.equal(shipment.options.find((o) => o.id === shipment.selectedRateId)?.title, "Rate 6", "the cheapest is picked by default");
+      assert.deepEqual(c.session.params.shipping_options?.map((o) => [o.shipping_rate_data?.display_name, o.shipping_rate_data?.fixed_amount?.amount]), [["Rate 6", 940]]);
+      // The shopper picks the most expensive on the page: the link opens again with it, and Stripe charges it.
+      const first = shipment.options.find((o) => o.title === "Rate 0")!;
+      const res = await withOrg(shop.orgId, () => app.request(`/checkout/${c.cart.token}?key=${c.cart.key}&shipping_rates=${encodeURIComponent(`shipping:${encodeURIComponent(first.id)}`)}`));
+      assert.ok(res.status === 200 || res.status === 303, String(res.status));
+      assert.match(await res.text(), /data-shipments="1"/);
+      const [again] = await t.db.select().from(checkouts).where(and(eq(checkouts.orgId, shop.orgId), eq(checkouts.cartId, c.cart.id), eq(checkouts.status, "open")));
+      assert.deepEqual(stripe.sessions.get(again.stripeSessionId!)!.params.shipping_options?.map((o) => [o.shipping_rate_data?.display_name, o.shipping_rate_data?.fixed_amount?.amount]), [["Rate 0", 1000]]);
+      assert.equal(again.shippingMinor, 1000n);
     });
 
     test("SHIP-15 a free-shipping code needs a minimum subtotal when it has one, and takes the whole rate off", async () => {

@@ -1,25 +1,39 @@
-// Loads enabled Shopify Discount Functions for a shop, executes them against a cart's priced
-// snapshot (with full fault isolation), merges valid outputs through Shopify combination rules,
-// and persists execution logs to base.cm__function_runs.
+// Runs a shop's enabled Shopify Functions against a cart's priced snapshot, with full fault isolation:
+// delivery customizations (hide, rename, move delivery options), line and delivery discount functions (merged through Shopify's
+// combination rules) and, at checkout, payment customizations. Every run, failed or not, becomes a row of base.cm__function_runs.
 import { randomUUIDv7 } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { emailHash } from "../customer/privacy.ts";
+import { priceCart } from "../cart/pricing.ts";
 import type { CartPricing, PriceContext, PriceDiscount, PriceLine } from "../cart/pricing.ts";
 import type { CartRow, Line, PricingVariant } from "../cart/store.ts";
+import { CHECKOUT_PAYMENT_METHODS } from "../checkout/payment-methods.ts";
+import type { CheckoutPaymentMethod } from "../checkout/payment-methods.ts";
 import type { Db } from "../db/client.ts";
 import { customers, functionRuns, redactedEmails } from "../db/schema.ts";
 import type { FunctionDiscountClass, FunctionTarget } from "../db/schema.ts";
 import { gid } from "../format.ts";
+import { LOCAL_RATE_PREFIX } from "../fulfillment/local-delivery.ts";
 import { logger } from "../ops/log.ts";
 import type { VerifiedCustomer } from "../pricing/load.ts";
 import { executeFunction } from "./host.ts";
 import { buildFunctionInput } from "./input.ts";
-import type { FunctionInputContext, FunctionInputLine } from "./input.ts";
+import type { FunctionDeliveryGroup, FunctionInputContext, FunctionInputLine } from "./input.ts";
 import { FUNCTION_RUN_RETENTION_MS, limitsForCart } from "./limits.ts";
+import type { ExecutionLimits } from "./limits.ts";
 import { priceCartWithFunctions } from "./merge.ts";
 import type { ExecutedFunctionOutput, MergeLine } from "./merge.ts";
-import { validateDiscountFunctionOutput } from "./output.ts";
+import {
+  applyCustomizations,
+  validateDeliveryCustomizationOutput,
+  validateDeliveryDiscountOutput,
+  validateDiscountFunctionOutput,
+  validatePaymentCustomizationOutput,
+} from "./output.ts";
+import type { CustomizationOperation } from "./output.ts";
+import { DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET } from "./targets.ts";
 
+/** An enabled function inside its schedule window, as src/pricing/load.ts reads it. Any target. */
 export type EnabledDiscountFunction = {
   id: string;
   handle: string;
@@ -53,9 +67,11 @@ export type PendingFunctionRun = {
   buyerCustomerId?: string | null;
 };
 
+type FunctionCart = Pick<CartRow, "id" | "token" | "currency" | "buyerEmail" | "attributes" | "discountCodes"> & Partial<Pick<CartRow, "deliveryAddress">>;
+
 export type ApplyDiscountFunctionsParams = {
   orgId: string;
-  cart: Pick<CartRow, "id" | "token" | "currency" | "buyerEmail" | "attributes" | "discountCodes">;
+  cart: FunctionCart;
   entries: readonly { line: Line; variant: PricingVariant }[];
   priceLines: readonly PriceLine[];
   basePricing: CartPricing;
@@ -66,6 +82,8 @@ export type ApplyDiscountFunctionsParams = {
   functions: readonly EnabledDiscountFunction[];
   /** The shop's IANA time zone (`shops.iana_timezone`); defaults to UTC. */
   shopTimeZone?: string | null;
+  /** Execution limits over the cart's own (tests only: a short timeout). */
+  exec?: Partial<ExecutionLimits>;
 };
 
 export type ApplyDiscountFunctionsResult = {
@@ -74,6 +92,7 @@ export type ApplyDiscountFunctionsResult = {
 };
 
 const cartLineGid = (token: string, id: string) => `gid://shopify/CartLine/${id}?cart=${token}`;
+export const deliveryGroupGid = (token: string) => `gid://shopify/CartDeliveryGroup/${token}`;
 
 const stripNullBytes = (value: string) => value.replaceAll("\0", "");
 
@@ -85,34 +104,61 @@ function safeParseJson(raw: string): unknown | null {
   }
 }
 
+type Validated<T> = { ok: true; result: T; raw: Record<string, unknown> } | { ok: false; errorCode: string; message: string };
+
+type RunScope = { orgId: string; cartId: string; lineCount: number; exec?: Partial<ExecutionLimits> };
+
 /**
- * Executes enabled Wasm discount functions against the cart's base pricing and merges valid
- * outputs with built-in discounts. Function failures are captured as run logs and skipped so
- * they never fail cart reads, cart mutations, or checkout.
+ * Builds `fn`'s input, runs its Wasm, and validates its stdout. Every outcome is one run row; a failure (bad query, trap, limit,
+ * timeout, invalid output) gives `result: null`, so the caller goes on as if the function were not installed.
  */
-export async function applyDiscountFunctions(
-  params: ApplyDiscountFunctionsParams,
-): Promise<ApplyDiscountFunctionsResult> {
-  const {
-    orgId,
-    cart,
-    entries,
-    priceLines,
-    basePricing,
-    discounts,
-    priceContext,
-    verifiedCustomer,
-    functions,
-  } = params;
-
-  if (functions.length === 0) {
-    return { pricing: basePricing, runs: [] };
+async function runFunction<T>(
+  fn: EnabledDiscountFunction,
+  ctx: FunctionInputContext,
+  scope: RunScope,
+  validate: (stdout: string) => Validated<T>,
+): Promise<{ run: PendingFunctionRun; result: T | null }> {
+  const limits = limitsForCart(scope.lineCount, scope.exec);
+  const row = (fields: Partial<PendingFunctionRun> & Pick<PendingFunctionRun, "status">): PendingFunctionRun => ({
+    orgId: scope.orgId, functionId: fn.id, target: fn.target, errorCode: null, errorMessage: null, fuelUsed: 0n,
+    fuelLimit: BigInt(limits.instructionLimit), memoryBytes: 0n, durationMs: 0, inputJson: null, outputJson: null, logs: "", cartId: scope.cartId,
+    ...fields,
+  });
+  const built = buildFunctionInput(fn.inputQuery, ctx, fn.target);
+  if (!built.ok) {
+    return { run: row({ status: "failure", errorCode: "INPUT_QUERY_ERROR", errorMessage: stripNullBytes(built.message) }), result: null };
   }
+  let exec;
+  try {
+    exec = await executeFunction(fn.wasmBytes, built.json, { ...scope.exec, exportName: fn.exportName, lineCount: scope.lineCount, shopId: scope.orgId });
+  } catch (error) {
+    const message = stripNullBytes(error instanceof Error ? error.message : String(error));
+    return { run: row({ status: "failure", errorCode: "RUNTIME_TRAP", errorMessage: message, inputJson: built.data }), result: null };
+  }
+  const metrics = {
+    fuelUsed: BigInt(Math.max(0, Math.trunc(exec.instructions))),
+    fuelLimit: BigInt(Math.max(1, Math.trunc(exec.fuelLimit))),
+    memoryBytes: BigInt(Math.max(0, Math.trunc(exec.memoryBytes))),
+    durationMs: Math.max(0, Math.trunc(exec.durationMs)),
+    logs: stripNullBytes(exec.stderr),
+    inputJson: built.data,
+  };
+  if (exec.status !== "success") {
+    return { run: row({ status: "failure", errorCode: exec.errorCode, errorMessage: stripNullBytes(exec.message), ...metrics }), result: null };
+  }
+  const validated = validate(exec.output);
+  if (!validated.ok) {
+    const failed = row({ status: "failure", errorCode: validated.errorCode, errorMessage: stripNullBytes(validated.message), outputJson: safeParseJson(exec.output), ...metrics });
+    return { run: failed, result: null };
+  }
+  return { run: row({ status: "success", outputJson: validated.raw, ...metrics }), result: validated.result };
+}
 
-  const now = priceContext.now ?? new Date();
-
-  const inputLines: FunctionInputLine[] = entries.map((entry, i) => {
-    const priced = basePricing.lines[i];
+/** What every target's input shares: the cart's lines, cost, buyer and delivery group, priced as `pricing` prices them. */
+function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "discounts" | "priceLines" | "basePricing">, pricing: CartPricing) {
+  const { cart, entries, verifiedCustomer } = params;
+  const lines: FunctionInputLine[] = entries.map((entry, i) => {
+    const priced = pricing.lines[i];
     return {
       id: cartLineGid(cart.token, entry.line.id),
       quantity: entry.line.quantity,
@@ -137,7 +183,6 @@ export async function applyDiscountFunctions(
       },
     };
   });
-
   const buyerIdentity: FunctionInputContext["buyerIdentity"] = {
     email: verifiedCustomer?.email ?? cart.buyerEmail ?? null,
     isAuthenticated: Boolean(verifiedCustomer),
@@ -151,169 +196,164 @@ export async function applyDiscountFunctions(
         }
       : null,
   };
-
-  const withBuyer = (list: PendingFunctionRun[]) => {
-    for (const run of list) {
+  const ship = pricing.engine.shipping;
+  const address = cart.deliveryAddress ?? null;
+  const deliveryGroups: FunctionDeliveryGroup[] = ship.required && ship.options.length ? [{
+    id: deliveryGroupGid(cart.token),
+    address: address && {
+      address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null, provinceCode: address.provinceCode ?? null,
+      countryCode: address.countryCode, zip: address.zip ?? null, company: address.company ?? null, phone: address.phone ?? null,
+    },
+    options: ship.options.map((o) => ({
+      handle: o.id, title: o.title, costMinor: o.amountMinor,
+      methodType: o.kind === "pickup" ? "PICK_UP" : o.id.startsWith(LOCAL_RATE_PREFIX) ? "LOCAL" : "SHIPPING",
+    })),
+    selectedHandle: ship.selectedId,
+  }] : [];
+  const context = (fn: EnabledDiscountFunction): FunctionInputContext => ({
+    currency: cart.currency,
+    presentmentCurrencyRate: params.presentmentCurrencyRate,
+    subtotalMinor: pricing.subtotalMinor,
+    lines,
+    deliveryGroups,
+    attributes: cart.attributes,
+    buyerIdentity,
+    enteredDiscountCodes: pricing.discountCodes.flatMap((c) => (c.applicable ? [{ code: c.code, rejectable: true }] : [])),
+    shopTimeZone: params.shopTimeZone || "UTC",
+    discount: { discountClasses: fn.discountClasses, configuration: fn.configuration },
+    now: params.priceContext.now ?? new Date(),
+  });
+  const withBuyer = (runs: PendingFunctionRun[]) => {
+    for (const run of runs) {
       run.buyerEmail = buyerIdentity.email;
       run.buyerCustomerId = verifiedCustomer?.id ?? null;
     }
-    return list;
+    return runs;
   };
+  return { context, withBuyer };
+}
+
+type Shipping = NonNullable<PriceContext["shipping"]>;
+
+/** The shop's shipping without the rates named in `hidden`. A function can only take rates away, never add or reprice one. */
+function withoutRates(shipping: Shipping, hidden: ReadonlySet<string>): Shipping {
+  return {
+    ...shipping,
+    ...(shipping.zones ? { zones: shipping.zones.map((z) => ({ ...z, rates: z.rates.filter((r) => !hidden.has(r.id)) })) } : {}),
+    ...(shipping.pickup ? { pickup: shipping.pickup.filter((r) => !hidden.has(r.id)) } : {}),
+  };
+}
+
+/** Renames and moves the priced delivery options, and drops any hidden one that is not the selected one. Never changes a price. */
+function customizeOptions(pricing: CartPricing, ops: readonly CustomizationOperation[]): CartPricing {
+  if (ops.length === 0) return pricing;
+  const ship = pricing.engine.shipping;
+  const kept = ops.filter((op) => !(op.kind === "hide" && op.ref === ship.selectedId));
+  const options = applyCustomizations(ship.options, kept, (o) => o.id, (o, title) => ({ ...o, title }));
+  return { ...pricing, engine: { ...pricing.engine, shipping: { ...ship, options } } };
+}
+
+/**
+ * Runs the shop's delivery customizations, then its line and delivery discount functions, and prices the cart with every valid
+ * output through Shopify's combination rules. A function that fails is recorded and skipped: cart reads, cart writes and checkout
+ * never fail because of one.
+ */
+export async function applyDiscountFunctions(
+  params: ApplyDiscountFunctionsParams,
+): Promise<ApplyDiscountFunctionsResult> {
+  const { orgId, cart, entries, priceLines, discounts, functions } = params;
+  const pricingFunctions = functions.filter((fn) => fn.target !== PAYMENT_CUSTOMIZATION_TARGET);
+  if (pricingFunctions.length === 0) {
+    return { pricing: params.basePricing, runs: [] };
+  }
+  const now = params.priceContext.now ?? new Date();
+  const scope: RunScope = { orgId, cartId: cart.id, lineCount: entries.length, exec: params.exec };
   const runs: PendingFunctionRun[] = [];
+  let basePricing = params.basePricing;
+  let priceContext: PriceContext = { ...params.priceContext, now };
+  let input = cartInput(params, basePricing);
+
+  // 1. Delivery customizations see the shop's options. A hide takes the rate out before anything is priced, so the default option and
+  //    the totals are those of the options left; one that would leave no option at all is ignored, so a function cannot stop checkout.
+  const deliveryOps: CustomizationOperation[] = [];
+  const customizations = pricingFunctions.filter((fn) => fn.target === DELIVERY_CUSTOMIZATION_TARGET);
+  if (customizations.length && basePricing.engine.shipping.options.length) {
+    for (const fn of customizations) {
+      const { run, result } = await runFunction(fn, input.context(fn), scope, validateDeliveryCustomizationOutput);
+      runs.push(run);
+      if (result) deliveryOps.push(...result);
+    }
+    const offered = basePricing.engine.shipping.options.map((o) => o.id);
+    const hidden = new Set(deliveryOps.flatMap((op) => (op.kind === "hide" && offered.includes(op.ref) ? [op.ref] : [])));
+    if (hidden.size && priceContext.shipping && offered.some((id) => !hidden.has(id))) {
+      priceContext = { ...priceContext, shipping: withoutRates(priceContext.shipping, hidden) };
+      basePricing = priceCart(priceLines, discounts, cart.currency, priceContext);
+      input = cartInput(params, basePricing);
+    } else if (hidden.size) {
+      for (let i = deliveryOps.length - 1; i >= 0; i--) if (deliveryOps[i].kind === "hide") deliveryOps.splice(i, 1);
+    }
+  }
+
+  // 2. Discount functions, each against the cart as the customizations left it.
   const executedOutputs: ExecutedFunctionOutput[] = [];
-  const limits = limitsForCart(entries.length);
+  for (const fn of pricingFunctions) {
+    if (fn.target === LINES_DISCOUNT_TARGET) {
+      const { run, result } = await runFunction(fn, input.context(fn), scope, (out) => validateDiscountFunctionOutput(out, fn.discountClasses));
+      runs.push(run);
+      if (result) executedOutputs.push({ fn, output: result });
+    } else if (fn.target === DELIVERY_DISCOUNT_TARGET) {
+      // Nothing ships, so there is no delivery option to discount: Shopify does not run the function.
+      if (!basePricing.engine.shipping.options.length) continue;
+      const { run, result } = await runFunction(fn, input.context(fn), scope, validateDeliveryDiscountOutput);
+      runs.push(run);
+      if (result) executedOutputs.push({ fn, delivery: result, groupId: deliveryGroupGid(cart.token) });
+    }
+  }
 
-  for (const fn of functions) {
-    const inputCtx: FunctionInputContext = {
-      currency: cart.currency,
-      presentmentCurrencyRate: params.presentmentCurrencyRate,
-      subtotalMinor: basePricing.subtotalMinor,
-      lines: inputLines,
-      attributes: cart.attributes,
-      buyerIdentity,
-      enteredDiscountCodes: basePricing.discountCodes.flatMap((c) =>
-        c.applicable ? [{ code: c.code, rejectable: true }] : [],
-      ),
-      shopTimeZone: params.shopTimeZone || "UTC",
-      discount: {
-        discountClasses: fn.discountClasses,
-        configuration: fn.configuration,
-      },
-      now,
+  let pricing = basePricing;
+  if (executedOutputs.length) {
+    const mergeLines: MergeLine[] = priceLines.map((line, i) => ({ ...line, gid: cartLineGid(cart.token, entries[i].line.id) }));
+    pricing = priceCartWithFunctions(mergeLines, discounts, cart.currency, priceContext, executedOutputs);
+  }
+  // 3. Renames and moves apply to the options the shopper is shown, after pricing.
+  return { pricing: customizeOptions(pricing, deliveryOps), runs: input.withBuyer(runs) };
+}
+
+export type ApplyPaymentCustomizationsParams = Omit<ApplyDiscountFunctionsParams, "basePricing" | "priceLines" | "discounts"> & {
+  /** The checkout's pricing: `cart.cost.totalAmount` is its total. */
+  pricing: CartPricing;
+  methods?: readonly CheckoutPaymentMethod[];
+};
+
+/**
+ * Runs the shop's payment customizations against the checkout and returns its payment methods hidden, renamed and moved as they say,
+ * or null when the shop has none. Methods are only ever taken away or reordered, never added; a set of hides that would leave no method
+ * is ignored, so a broken function cannot leave the buyer with no way to pay.
+ */
+export async function applyPaymentCustomizations(
+  params: ApplyPaymentCustomizationsParams,
+): Promise<{ methods: CheckoutPaymentMethod[] | null; runs: PendingFunctionRun[] }> {
+  const customizations = params.functions.filter((fn) => fn.target === PAYMENT_CUSTOMIZATION_TARGET);
+  if (!customizations.length) return { methods: null, runs: [] };
+  const methods = params.methods ?? CHECKOUT_PAYMENT_METHODS;
+  const input = cartInput(params, params.pricing);
+  const scope: RunScope = { orgId: params.orgId, cartId: params.cart.id, lineCount: params.entries.length, exec: params.exec };
+  const runs: PendingFunctionRun[] = [];
+  const ops: CustomizationOperation[] = [];
+  for (const fn of customizations) {
+    const ctx: FunctionInputContext = {
+      ...input.context(fn),
+      totalMinor: params.pricing.engine.totalMinor,
+      paymentMethods: methods.map(({ id, name }) => ({ id, name })),
     };
-
-    const built = buildFunctionInput(fn.inputQuery, inputCtx);
-    if (!built.ok) {
-      runs.push({
-        orgId,
-        functionId: fn.id,
-        target: fn.target,
-        status: "failure",
-        errorCode: "INPUT_QUERY_ERROR",
-        errorMessage: stripNullBytes(built.message),
-        fuelUsed: 0n,
-        fuelLimit: BigInt(limits.instructionLimit),
-        memoryBytes: 0n,
-        durationMs: 0,
-        inputJson: null,
-        outputJson: null,
-        logs: "",
-        cartId: cart.id,
-      });
-      continue;
-    }
-
-    let exec;
-    try {
-      exec = await executeFunction(fn.wasmBytes, built.json, {
-        exportName: fn.exportName,
-        lineCount: entries.length,
-        shopId: orgId,
-      });
-    } catch (error) {
-      runs.push({
-        orgId,
-        functionId: fn.id,
-        target: fn.target,
-        status: "failure",
-        errorCode: "RUNTIME_TRAP",
-        errorMessage: stripNullBytes(error instanceof Error ? error.message : String(error)),
-        fuelUsed: 0n,
-        fuelLimit: BigInt(limits.instructionLimit),
-        memoryBytes: 0n,
-        durationMs: 0,
-        inputJson: built.data,
-        outputJson: null,
-        logs: "",
-        cartId: cart.id,
-      });
-      continue;
-    }
-
-    const fuelUsed = BigInt(Math.max(0, Math.trunc(exec.instructions)));
-    const fuelLimit = BigInt(Math.max(1, Math.trunc(exec.fuelLimit)));
-    const memoryBytes = BigInt(Math.max(0, Math.trunc(exec.memoryBytes)));
-    const durationMs = Math.max(0, Math.trunc(exec.durationMs));
-    const logs = stripNullBytes(exec.stderr);
-
-    if (exec.status !== "success") {
-      runs.push({
-        orgId,
-        functionId: fn.id,
-        target: fn.target,
-        status: "failure",
-        errorCode: exec.errorCode,
-        errorMessage: stripNullBytes(exec.message),
-        fuelUsed,
-        fuelLimit,
-        memoryBytes,
-        durationMs,
-        inputJson: built.data,
-        outputJson: null,
-        logs,
-        cartId: cart.id,
-      });
-      continue;
-    }
-
-    const validated = validateDiscountFunctionOutput(exec.output, fn.discountClasses);
-    if (!validated.ok) {
-      runs.push({
-        orgId,
-        functionId: fn.id,
-        target: fn.target,
-        status: "failure",
-        errorCode: validated.errorCode,
-        errorMessage: stripNullBytes(validated.message),
-        fuelUsed,
-        fuelLimit,
-        memoryBytes,
-        durationMs,
-        inputJson: built.data,
-        outputJson: safeParseJson(exec.output),
-        logs,
-        cartId: cart.id,
-      });
-      continue;
-    }
-
-    runs.push({
-      orgId,
-      functionId: fn.id,
-      target: fn.target,
-      status: "success",
-      errorCode: null,
-      errorMessage: null,
-      fuelUsed,
-      fuelLimit,
-      memoryBytes,
-      durationMs,
-      inputJson: built.data,
-      outputJson: validated.raw,
-      logs,
-      cartId: cart.id,
-    });
-    executedOutputs.push({ fn, output: validated.result });
+    const { run, result } = await runFunction(fn, ctx, scope, validatePaymentCustomizationOutput);
+    runs.push(run);
+    if (result) ops.push(...result);
   }
-
-  if (executedOutputs.length === 0) {
-    return { pricing: basePricing, runs: withBuyer(runs) };
-  }
-
-  const mergeLines: MergeLine[] = priceLines.map((line, i) => ({
-    ...line,
-    gid: inputLines[i].id,
-  }));
-
-  const pricing = priceCartWithFunctions(
-    mergeLines,
-    discounts,
-    cart.currency,
-    { ...priceContext, now },
-    executedOutputs,
-  );
-
-  return { pricing, runs: withBuyer(runs) };
+  const rename = (m: CheckoutPaymentMethod, name: string) => ({ ...m, name });
+  let customized = applyCustomizations(methods, ops, (m) => m.id, rename);
+  if (customized.length === 0) customized = applyCustomizations(methods, ops.filter((op) => op.kind !== "hide"), (m) => m.id, rename);
+  return { methods: customized, runs: input.withBuyer(runs) };
 }
 
 /** Batch-inserts function run logs outside any read-only or rolled-back transaction. */

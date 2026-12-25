@@ -21,10 +21,11 @@ vi.mock("../../src/lib/principal.ts", () => ({
 
 const variant = (id: string, onHand: number | null, committed: number | null, reserved: number | null, available: number | null) => ({ id, onHand, committed, reserved, available });
 let variants: ReturnType<typeof variant>[] = [];
+let productExtras: Record<string, unknown> = {};
 
 vi.mock("../../src/lib/reads.ts", () => ({
   loadProducts: vi.fn(async () => ({
-    items: [{ id: "p-1", handle: "tee", title: "Tee", status: "active", version: 1, variants }],
+    items: [{ id: "p-1", handle: "tee", title: "Tee", status: "active", version: 1, variants, ...productExtras }],
     nextCursor: null,
     error: null,
   })),
@@ -39,8 +40,9 @@ async function render() {
   return renderToStaticMarkup(createElement(TooltipProvider, null, element));
 }
 
-describe("products list inventory", () => {
+describe("products list inventory and category", () => {
   it("counts what is available, not what is on hand", async () => {
+    productExtras = {};
     variants = [variant("v1", 25, 2, 1, 22), variant("v2", 10, 10, 0, 0)];
     const html = await render();
     expect(html).toContain("22 in stock");
@@ -49,7 +51,24 @@ describe("products list inventory", () => {
   });
 
   it("shows an untracked product as not tracked", async () => {
+    productExtras = {};
     variants = [variant("v1", null, null, null, null)];
     expect(await render()).toContain("Inventory not tracked");
+  });
+
+  it("displays imported taxonomy category name with full path tooltip and falls back to categoryId", async () => {
+    variants = [];
+    productExtras = {
+      categoryId: "me-1-1",
+      categoryName: "Children's Books",
+      categoryFullName: "Media > Books > Children's Books",
+    };
+    const namedHtml = await render();
+    expect(namedHtml).toContain("Children&#x27;s Books");
+    expect(namedHtml).toContain('title="Media &gt; Books &gt; Children&#x27;s Books"');
+
+    productExtras = { categoryId: "me-1" };
+    const fallbackHtml = await render();
+    expect(fallbackHtml).toContain("me-1");
   });
 });

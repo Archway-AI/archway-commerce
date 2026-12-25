@@ -9,7 +9,8 @@ import { marketOfCountry, unpackMarkets, type Market } from "../markets/store.ts
 import { storefrontTokenShops } from "../db/preorg.ts";
 import * as cm from "../db/schema.ts";
 import { articleBlogJoin, editorialQuery, publicArticle, publicBlog, publicPage } from "./editorial-query.ts";
-import { productBatch, VARIANT_AVAILABLE, type ProductBatch } from "./batch.ts";
+import { productBatch, VARIANT_AVAILABLE, variantAvailable, type ProductBatch } from "./batch.ts";
+import { excludedFromChannel } from "../channels/visibility.ts";
 import { categoryIdOf } from "./taxonomy.ts";
 import { gid, toMinor } from "../format.ts";
 export { categoryIdOf } from "./taxonomy.ts";
@@ -92,6 +93,10 @@ export type ProductListQuery = {
   filters?: ProductFilter[] | null;
   sortKey?: string | null;
   reverse?: boolean | null;
+  /** Search merchandising (db/0891), set only by a search that a rule applies to. The synonym groups (normalized terms) a search word of the query falls in. */
+  expansion?: string[][] | null;
+  /** The product ids a boost rule pins, in order, to the top of a relevance-sorted search. They are listed whether or not they match the words, and are still visible and filtered. */
+  pins?: string[] | null;
 };
 export type ProductRef = { id: string; legacyId: string };
 export type SitemapType = "PRODUCT" | "COLLECTION" | "PAGE" | "BLOG" | "ARTICLE" | "METAOBJECT";
@@ -116,8 +121,9 @@ export const p = alias(cm.products, "p");
 // A collection or page is shown from its publish time on (no time means now). `liveFrom` is that rule for any table with a `published_at` column.
 export const liveFrom = (publishedAt: AnyColumn) => sql`(${publishedAt} is null or ${publishedAt} <= now())`;
 
-export const visible = (t: { status: AnyColumn; publishedAt: AnyColumn }, direct = false) =>
-  sql`${direct ? sql`${t.status} in ('active', 'unlisted')` : sql`${t.status} = 'active'`} and (${t.publishedAt} is null or ${t.publishedAt} <= now())`;
+export const visible = (t: { status: AnyColumn; publishedAt: AnyColumn; orgId?: AnyColumn; id?: AnyColumn }, direct = false) =>
+  sql`${direct ? sql`${t.status} in ('active', 'unlisted')` : sql`${t.status} = 'active'`} and (${t.publishedAt} is null or ${t.publishedAt} <= now())${
+    t.orgId && t.id ? sql` and not ${excludedFromChannel("online_store", { orgId: t.orgId, id: t.id })}` : sql``}`;
 
 export { VARIANT_AVAILABLE };
 
@@ -173,6 +179,59 @@ export function searchTokens(text: string | null | undefined): string[] {
   return [...new Set((text ?? "").toLowerCase().match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*/gu))].slice(0, MAX_SEARCH_WORDS);
 }
 
+/** The most alternatives one search word may be read as: the word itself, then the terms of its synonym groups. */
+const MAX_ALTERNATIVES = 60;
+
+/**
+ * The most word conditions one whole search may emit, across every clause and every synonym alternative. The query's own words (at most
+ * MAX_SEARCH_WORDS) always count first; synonym alternatives share what is left, and once it is spent a clause keeps only its plain words.
+ */
+export const MAX_TOTAL_WORD_CONDITIONS = 150;
+
+/**
+ * The search as clauses, every one of which a product must satisfy. A clause is its alternatives (any one is enough), each a list of words that all
+ * must match. With no synonym groups it is one clause of one word each, the search as it always was. A group matches where one of its terms is the
+ * run of words (the longest wins) at that place in the query; the clause is then every term of every group that holds that run, the run itself first.
+ */
+export function searchClauses(search: string | null | undefined, expansion?: string[][] | null): string[][][] {
+  const words = searchTokens(search);
+  if (!expansion?.length) return words.map((w) => [[w]]);
+  const groups = expansion.map((terms) => terms.map((t) => searchTokens(t)).filter((t) => t.length > 0));
+  const clauses: string[][][] = [];
+  let budget = MAX_TOTAL_WORD_CONDITIONS - words.length; // the plain words are always kept; extras spend what is left
+  for (let i = 0; i < words.length;) {
+    let span = 1;
+    const at = (term: string[], from: number) => term.every((w, k) => words[from + k] === w);
+    for (const g of groups) for (const term of g) if (term.length > span && i + term.length <= words.length && at(term, i)) span = term.length;
+    const run = words.slice(i, i + span);
+    const holding = groups.filter((g) => g.some((term) => term.length === span && at(term, i)));
+    const alternatives = new Map<string, string[]>([[run.join(" "), run]]);
+    for (const g of holding) for (const term of g) {
+      const key = term.join(" ");
+      if (alternatives.size < MAX_ALTERNATIVES && !alternatives.has(key) && term.length <= budget) {
+        alternatives.set(key, term);
+        budget -= term.length;
+      }
+    }
+    clauses.push([...alternatives.values()]);
+    i += span;
+  }
+  return clauses;
+}
+
+/**
+ * The conditions a product satisfies to be in a search (each ANDed by the caller): every clause of the words, or, for a product a boost rule pins,
+ * the pin alone, which is still held to the visibility and the filters of the list.
+ */
+export function searchConditions(q: Pick<ProductListQuery, "search" | "expansion" | "pins">): SQL[] {
+  const clauses = searchClauses(q.search, q.expansion).map((alternatives) =>
+    sql`(${sql.join(alternatives.map((words) => sql`(${sql.join(words.map((w) => sql`(${wordMatch(w)})`), sql` and `)})`), sql` or `)})`);
+  if (!clauses.length || !q.pins?.length) return clauses;
+  return [sql`(${sql.join(clauses, sql` and `)} or p.id = any (${pinArray(q.pins)}))`];
+}
+
+const pinArray = (ids: string[]) => sql`${`{${ids.join(",")}}`}::uuid[]`;
+
 const cmp = (a: string | number, b: string | number) => (a < b ? -1 : a > b ? 1 : 0);
 
 // ---- list order -----------------------------------------------------------------------------
@@ -202,7 +261,10 @@ export function listOrder(q: ProductListQuery): ListOrder {
   }
   // No sales data yet. Shopify then lists the newest product first (captured: conformance/events fixtures 003, 014, 015).
   if (key === "BEST_SELLING") key = "CREATED_DESC";
-  // The recorded relevance order for text queries is oldest product first; there is no text ranking yet.
+  // The recorded relevance order for text queries is oldest product first; there is no text ranking yet. A boost rule's products come first, in its order.
+  if (key === "RELEVANCE" && q.search && q.pins?.length) {
+    return { key: "RELEVANCE_PINNED", kind: "numeric", keys: [sql`coalesce(array_position(${pinArray(q.pins)}, p.id), ${q.pins.length + 1})::bigint`, sql`p.legacy_id`] };
+  }
   if (key === "RELEVANCE") key = q.search ? "ID" : "POSITION";
   const id = sql`p.legacy_id`;
   switch (key) {
@@ -328,7 +390,8 @@ export function filterGroups(orgId: string, filters: ProductFilter[] | null | un
   for (const f of filters ?? []) {
     if (f.available != null) {
       // Shopify: out of stock means a variant that cannot be bought, so a product with one sold-out size is listed too.
-      add("available", listedVariantExists(orgId, f.available ? VARIANT_AVAILABLE : sql`not ${VARIANT_AVAILABLE}`));
+      const available = variantAvailable(orgId);
+      add("available", listedVariantExists(orgId, f.available ? available : sql`not ${available}`));
     }
     if (f.price && !groups.has("price")) {
       const { min, max } = priceRange(filters, currency)!;
@@ -635,6 +698,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
   /** One window's part of the statement: its rows, and for a list sorted by price the list's products, which the statement prices (`s<n>`). */
   function windowQuery(n: number, q: ProductListQuery, req: ProductWindowRequest, currency: string): Part {
     const tokens = searchTokens(q.search);
+    const conditions = searchConditions(q);
     const groups = [...filterGroups(orgId, q.filters, currency).values()].map((frags) => sql`and (${sql.join(frags, sql` or `)})`);
     const order = listOrder(q);
     const reverse = !!q.reverse;
@@ -656,7 +720,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
           ${sql.join(keys.map((k, i) => sql`${k} as ${sql.raw(names[i])}`), sql`, `)}${filtered ? sql`, p.org_id, p.product_type, p.vendor, p.tags, p.category_id` : sql``}
         from base.cm__products p
         ${q.collection ? sql`join base.cm__collection_products cp on cp.org_id = p.org_id and cp.product_id = p.id and cp.collection_id = ${q.collection.id}` : sql``}
-        where p.org_id = ${orgId} and ${visible(p)} ${sql.join(tokens.map((t) => sql`and (${wordMatch(t)})`), sql` `)} ${where}`;
+        where p.org_id = ${orgId} and ${visible(p)} ${sql.join(conditions.map((c) => sql`and ${c}`), sql` `)} ${where}`;
     const out = (part: string, ord: SQL, from: SQL) => sql`select ${n}::int as n, ${part}::text as part, x.id, x.legacy_id::text as legacy_id, x.r, ${ord} as ord,
       null::bigint as total, null::bigint as a_lt, null::bigint as b_lt from ${from}`;
 

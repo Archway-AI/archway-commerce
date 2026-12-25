@@ -15,6 +15,7 @@ import type { DirectAddress } from "../checkout/core.ts";
 import { gid } from "../format.ts";
 import { servesShop } from "../ops/payments-shop.ts";
 import { livemodeFor } from "../checkout/config.ts";
+import { agentAllowance, OVER_ALLOWANCE_MESSAGE, overAllowance } from "../checkout/agent-allowance.ts";
 import { settleDelegatedPayment } from "./delegated-payment.ts";
 
 type Json = Record<string, any>;
@@ -640,6 +641,11 @@ export async function completeAcpCheckout(
 
   if (active.needsEscalation) {
     return { status: 200, body: presentOpen(deps, active, meta.apiVersion) };
+  }
+
+  // Settings > Agentic commerce > Agent allowances: an order over the cap is the buyer's to finish, never an agent's.
+  if (overAllowance(active.totalMinor, active.currency, await agentAllowance(deps.db, deps.orgId))) {
+    return { ...acpError(403, "invalid_request", "agent_allowance_exceeded", OVER_ALLOWANCE_MESSAGE), transient: true };
   }
 
   let extracted: { token: string; billingAddress: DirectAddress | null } | null = null;

@@ -136,6 +136,21 @@ test("the poller alerts on a valid null lastReconcileAt", async () => {
   assert.deepEqual(result, { exitCode: 1, lines: ["lastReconcileAt is missing"] });
 });
 
+test("--allow-unreconciled permits null lastReconcileAt while still alerting on stale lastReconcileAt and error counts", async () => {
+  const clean = await pollHealth(["--allow-unreconciled"], env, async () => Response.json({ ...health, lastReconcileAt: null }));
+  assert.deepEqual(clean, { exitCode: 0, lines: [] });
+
+  const stale = await pollHealth(["--allow-unreconciled"], env, async () => Response.json({ ...health, lastReconcileAt: "2020-01-01T00:00:00Z" }));
+  assert.deepEqual(stale, { exitCode: 1, lines: ["lastReconcileAt is older than 36 hours"] });
+
+  const breached = await pollHealth(["--allow-unreconciled"], env, async () => Response.json({
+    ...health,
+    lastReconcileAt: null,
+    counts: { ...health.counts, staleProviderEvents: 1 },
+  }));
+  assert.deepEqual(breached, { exitCode: 1, lines: ["staleProviderEvents is 1 (limit 0)"] });
+});
+
 test("the poller returns 1 and one line per breach", async () => {
   const result = await pollHealth(["--baseline", "2", "--decline-threshold", "5"], env, async () => Response.json({
     ...health,
@@ -172,4 +187,38 @@ test("the poller returns 2 for malformed flags and missing configuration", async
     assert.match(result.lines[0], /--baseline/);
   }
   assert.equal((await pollHealth([], {}, unexpectedRequest)).exitCode, 2);
+});
+
+test("the poller sends a redacted ops alert on breach or failure (not on 0) and keeps its exit code if alerting fails", async () => {
+  const alertPayloads: { url: string; body: string }[] = [];
+  const alertFetch: typeof fetch = async (input, init) => {
+    alertPayloads.push({ url: String(input), body: String(init?.body ?? "") });
+    return new Response("ok", { status: 200 });
+  };
+  const alertEnv = { ...env, ARCHWAY_OPS_ALERT_WEBHOOK_URL: "https://hooks.example.com/ops" };
+
+  const healthy = await pollHealth(["--alert-label", "commerce-prod"], alertEnv, async () => Response.json({ ...health, lastReconcileAt: new Date().toISOString() }), alertFetch);
+  assert.equal(healthy.exitCode, 0);
+  assert.equal(alertPayloads.length, 0, "no alert on healthy poll");
+
+  const breached = await pollHealth(
+    ["--alert-label", "commerce-prod"],
+    alertEnv,
+    async () => Response.json({ ...health, lastReconcileAt: new Date().toISOString(), counts: { ...health.counts, staleProviderEvents: 2 } }),
+    alertFetch,
+  );
+  assert.equal(breached.exitCode, 1);
+  assert.equal(alertPayloads.length, 1);
+  assert.equal(alertPayloads[0]?.url, "https://hooks.example.com/ops");
+  assert.match(alertPayloads[0]!.body, /commerce-prod/);
+  assert.match(alertPayloads[0]!.body, /staleProviderEvents is 2/);
+  assert.ok(!alertPayloads[0]!.body.includes(env.CRON_SECRET));
+
+  const failedAlert = await pollHealth(
+    [],
+    alertEnv,
+    async () => { throw new Error(env.CRON_SECRET); },
+    async () => { throw new Error("webhook down"); },
+  );
+  assert.equal(failedAlert.exitCode, 2);
 });

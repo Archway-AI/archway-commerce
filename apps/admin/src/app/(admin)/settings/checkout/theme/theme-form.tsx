@@ -1,15 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { Monitor, Redo2, Smartphone, Undo2 } from "lucide-react";
 import { CheckboxRow, Field, SaveNotice, SelectInput, TextInput, saveVersioned, useHeldVersions, useSettingsForm } from "../../../../../components/settings-kit.tsx";
 import { SectionCard } from "../../../../../components/settings-screen.tsx";
 import { SaveBar } from "../../../../../components/save-bar.tsx";
 import { Button } from "../../../../../components/ui/button.tsx";
+import type { ExchangeRateRecord, MarketRecord } from "../../../../../lib/markets.ts";
 import type { CheckoutThemeResponse } from "../../../../../lib/settings-types.ts";
 import { BlockEditor } from "./block-editor.tsx";
-import { previewPage, type BlocksResponse } from "./checkout-blocks.ts";
+import { previewPage, type BlocksResponse, type CheckoutBlock } from "./checkout-blocks.ts";
 import { Preview, type PreviewPage } from "./checkout-preview.tsx";
 import { ColorField } from "./color-field.tsx";
+import { buildMarketPreview, defaultPreviewMarketId, marketOptionLabel } from "./market-preview.ts";
+import { createHistory, pushHistory, redoHistory, undoHistory, type HistoryState } from "./theme-history.ts";
 import { asValues, contrastIssue, FONTS, themeBody, type ColorKey, type Values } from "./theme-model.ts";
 
 export { Preview };
@@ -127,29 +131,115 @@ function ThemeFields({ data, values: v, set, errors, show }: {
   );
 }
 
-export function ThemeForm({ data, placements, shopName = "Your store" }: {
-  data: CheckoutThemeResponse; placements: BlocksResponse | null; shopName?: string;
+export function ThemeForm({ data, placements, shopName = "Your store", initialPage = "Checkout", markets = [], exchangeRates = [], shopCurrency = "USD" }: {
+  data: CheckoutThemeResponse; placements: BlocksResponse | null; shopName?: string; initialPage?: PreviewPage;
+  markets?: MarketRecord[]; exchangeRates?: ExchangeRateRecord[]; shopCurrency?: string;
 }) {
-  const [page, show] = useState<PreviewPage>("Checkout");
+  const [page, show] = useState<PreviewPage>(initialPage);
+  const [device, setDevice] = useState<"desktop" | "mobile">("desktop");
+  const [marketId, setMarketId] = useState<string>(() => defaultPreviewMarketId(markets));
   const [section, select] = useState("theme");
   const [showError, setShowError] = useState(false);
   const [themeRevision, resetDraft] = useState(0);
   const [variants, setVariants] = useState<Record<string, number>>({});
   const { held, onVersion } = useHeldVersions({ theme: data.version, blocks: placements?.version ?? null });
-  const theme = useSettingsForm(asValues(data.theme), (current) =>
+  const initialThemeValues = asValues(data.theme);
+  const initialBlocks = placements?.blocks.toSorted((a, b) => a.order - b.order) ?? [];
+  const theme = useSettingsForm(initialThemeValues, (current) =>
     saveVersioned("/checkout-theme", "PUT", themeBody(current, held.theme, !("colorScheme" in data.defaultTheme)), "theme", onVersion));
-  const blocks = useSettingsForm({ blocks: placements?.blocks.toSorted((a, b) => a.order - b.order) ?? [] }, async (current) => {
+  const blocks = useSettingsForm({ blocks: initialBlocks }, async (current) => {
     if (held.blocks === null) return { kind: "error", message: "Reload checkout blocks before saving.", fields: {} };
     return saveVersioned("/checkout-blocks", "PUT", { blocks: current.blocks, expectedVersion: held.blocks }, "blocks", onVersion);
   });
+  const [themeHistory, setThemeHistory] = useState<HistoryState<Values>>(() => createHistory(initialThemeValues));
+  const [blocksHistory, setBlocksHistory] = useState<HistoryState<CheckoutBlock[]>>(() => createHistory(initialBlocks));
+
+  function setThemeField(key: keyof Values, value: string) {
+    const next = { ...theme.values, [key]: value };
+    theme.set(key, value);
+    setThemeHistory((h) => pushHistory(h, next));
+  }
+
+  function applyThemeSnapshot(snapshot: Values) {
+    for (const key of Object.keys(snapshot) as (keyof Values)[]) {
+      theme.set(key, snapshot[key]);
+    }
+  }
+
+  function setBlocksTracked(next: CheckoutBlock[]) {
+    blocks.set("blocks", next);
+    setBlocksHistory((h) => pushHistory(h, next));
+  }
+
+  const canUndo = section === "blocks" ? blocksHistory.past.length > 0 : themeHistory.past.length > 0;
+  const canRedo = section === "blocks" ? blocksHistory.future.length > 0 : themeHistory.future.length > 0;
+
+  function handleUndo() {
+    if (section === "blocks") {
+      setBlocksHistory((h) => {
+        const next = undoHistory(h);
+        if (next !== h) blocks.set("blocks", next.present);
+        return next;
+      });
+    } else {
+      setThemeHistory((h) => {
+        const next = undoHistory(h);
+        if (next !== h) applyThemeSnapshot(next.present);
+        return next;
+      });
+    }
+  }
+
+  function handleRedo() {
+    if (section === "blocks") {
+      setBlocksHistory((h) => {
+        const next = redoHistory(h);
+        if (next !== h) blocks.set("blocks", next.present);
+        return next;
+      });
+    } else {
+      setThemeHistory((h) => {
+        const next = redoHistory(h);
+        if (next !== h) applyThemeSnapshot(next.present);
+        return next;
+      });
+    }
+  }
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((key === "z" && e.shiftKey) || key === "y") {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
   const savingBlocks = blocks.dirty && (!theme.dirty || section === "blocks");
   const active = savingBlocks ? blocks : theme;
   const issue = contrastIssue(theme.values);
+  const selectedMarket =
+    markets.find((m) => m.id === marketId) ?? markets.find((m) => m.primary) ?? markets[0] ?? null;
+  const marketPreview = markets.length > 0 ? buildMarketPreview(selectedMarket, shopCurrency, exchangeRates) : null;
   return (
     <div className="@container/customize space-y-3">
       <SaveBar gutter="settings" dirty={active.dirty} saving={blocks.busy || theme.busy} onSave={active.submit} onDiscard={() => {
-        if (savingBlocks) setVariants({});
-        else resetDraft(themeRevision + 1);
+        if (savingBlocks) {
+          setVariants({});
+          setBlocksHistory(createHistory(blocks.base.blocks));
+        } else {
+          resetDraft(themeRevision + 1);
+          setThemeHistory(createHistory(theme.base));
+        }
         active.discard();
       }}
         note={savingBlocks ? "Blocks only" : "Theme only"} action={savingBlocks ? "cm.checkout.blocks_set" : "cm.checkout.theme_set"} />
@@ -172,33 +262,95 @@ export function ThemeForm({ data, placements, shopName = "Your store" }: {
             {placements && <div className="min-w-0 grow">
               <Choices label="Customize" value={section} onChange={select} choices={{ theme: theme.dirty ? "Theme •" : "Theme", blocks: blocks.dirty ? "Blocks •" : "Blocks" }} />
             </div>}
+            <div className="flex shrink-0 items-center gap-1" role="group" aria-label="History">
+              <button
+                type="button"
+                aria-label="Undo"
+                title="Undo"
+                disabled={!canUndo}
+                onClick={handleUndo}
+                className="inline-flex size-8 items-center justify-center rounded-[var(--radius-sm)] border border-line bg-surface text-fg hover:bg-hover disabled:opacity-40"
+              >
+                <Undo2 className="size-3.5" aria-hidden />
+              </button>
+              <button
+                type="button"
+                aria-label="Redo"
+                title="Redo"
+                disabled={!canRedo}
+                onClick={handleRedo}
+                className="inline-flex size-8 items-center justify-center rounded-[var(--radius-sm)] border border-line bg-surface text-fg hover:bg-hover disabled:opacity-40"
+              >
+                <Redo2 className="size-3.5" aria-hidden />
+              </button>
+            </div>
             <a href="#checkout-preview" className="text-xs font-medium underline @min-[45rem]/customize:hidden">Preview</a>
           </div>
           {section === "blocks" && placements ? (
-            <BlockEditor blocks={blocks.values.blocks} setBlocks={(next) => blocks.set("blocks", next)}
+            <BlockEditor blocks={blocks.values.blocks} setBlocks={setBlocksTracked}
               onPlacement={(slot) => show(previewPage(slot))} variants={variants} selectVariant={(id, index) => setVariants({ ...variants, [id]: index })} />
           ) : (
-            <ThemeFields key={themeRevision} data={data} values={theme.values} set={theme.set} errors={theme.fieldErrors} show={show} />
+            <ThemeFields key={themeRevision} data={data} values={theme.values} set={setThemeField} errors={theme.fieldErrors} show={show} />
           )}
         </div>
         <div id="checkout-preview" className="min-w-0 scroll-mt-20 space-y-2 @min-[45rem]/customize:sticky @min-[45rem]/customize:top-16">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor="preview-page" className="shrink-0 text-sm font-semibold">Live preview</label>
-            <div className="min-w-0 max-w-44">
-              <SelectInput id="preview-page" value={page} onChange={(value) => show(value as PreviewPage)}
-                options={["Checkout", "Thank you", "Order status", "Email"].map((value) => ({ value, label: value }))} />
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <div role="group" aria-label="Preview device" className="inline-flex rounded-[var(--radius-sm)] border border-line bg-surface p-0.5">
+                <button
+                  type="button"
+                  aria-label="Desktop preview"
+                  aria-pressed={device === "desktop"}
+                  onClick={() => setDevice("desktop")}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium ${device === "desktop" ? "bg-surface-strong text-fg" : "text-muted hover:text-fg"}`}
+                >
+                  <Monitor className="size-3.5" aria-hidden />
+                  <span className="hidden sm:inline">Desktop</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Mobile preview"
+                  aria-pressed={device === "mobile"}
+                  onClick={() => setDevice("mobile")}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium ${device === "mobile" ? "bg-surface-strong text-fg" : "text-muted hover:text-fg"}`}
+                >
+                  <Smartphone className="size-3.5" aria-hidden />
+                  <span className="hidden sm:inline">Mobile</span>
+                </button>
+              </div>
+              {markets.length > 0 && (
+                <div className="min-w-0 max-w-48">
+                  <label htmlFor="preview-market" className="sr-only">Preview market</label>
+                  <SelectInput
+                    id="preview-market"
+                    value={selectedMarket?.id ?? ""}
+                    onChange={setMarketId}
+                    options={markets.map((m) => ({ value: m.id, label: marketOptionLabel(m) }))}
+                  />
+                </div>
+              )}
+              <div className="min-w-0 max-w-44">
+                <SelectInput id="preview-page" value={page} onChange={(value) => show(value as PreviewPage)}
+                  options={["Checkout", "Thank you", "Order status", "Email"].map((value) => ({ value, label: value }))} />
+              </div>
             </div>
             <a href="#checkout-editor" className="text-xs font-medium underline @min-[45rem]/customize:hidden">Edit</a>
           </div>
           {issue && <p role="alert" className="banner banner-warn">{issue}</p>}
           <div className="@min-[45rem]/customize:max-h-[calc(100dvh-12rem)] @min-[45rem]/customize:overflow-y-auto">
-            <Preview v={theme.values} shopName={shopName} savedLogo={data.theme.logoUrl} page={page} showError={showError}
-              blocks={blocks.values.blocks} savedBlocks={placements?.blocks ?? []} variants={variants} />
+            <div className={device === "mobile" ? "mx-auto w-full max-w-[390px] rounded-[var(--radius-lg)] border-4 border-line-strong p-1 shadow-sm" : ""}>
+              <Preview v={theme.values} shopName={shopName} savedLogo={data.theme.logoUrl} page={page} showError={showError}
+                blocks={blocks.values.blocks} savedBlocks={placements?.blocks ?? []} variants={variants} marketPreview={marketPreview} />
+            </div>
           </div>
           {page === "Checkout" && (
             <CheckboxRow id="sample-error" checked={showError} onChange={setShowError} label="Show a sample error" />
           )}
-          <p className="text-xs text-muted">Sample order. No payments or discounts are applied.</p>
+          <p className="text-xs text-muted">
+            Sample order. No payments or discounts are applied.
+            {marketPreview?.summaryNote ? ` Previewing ${marketPreview.summaryNote}.` : ""}
+          </p>
         </div>
       </div>
     </div>

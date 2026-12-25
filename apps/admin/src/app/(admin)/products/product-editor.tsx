@@ -25,6 +25,7 @@ import { SimpleSelect } from "../../../components/ui/select.tsx";
 import { Switch } from "../../../components/ui/switch.tsx";
 import type { ProductMediaItem, ProductOptionDetail, VariantDetail } from "../../../lib/engine-types.ts";
 import { fractionDigitsForCurrency } from "../../../lib/format.ts";
+import { taxCodePayload, taxCodeProblem } from "../../../lib/inv/tax-code.ts";
 import { persistProductEdit } from "../../../lib/product-save.ts";
 import {
   applyBulkVariantEditToRows,
@@ -64,7 +65,7 @@ export type InitialProductValues = {
   id?: string | undefined;
   title?: string | undefined;
   handle?: string | undefined;
-  status?: "active" | "draft" | "archived" | undefined;
+  status?: "active" | "draft" | "archived" | "unlisted" | undefined;
   vendor?: string | undefined;
   productType?: string | undefined;
   tags?: string | undefined;
@@ -80,7 +81,7 @@ export type InitialProductValues = {
   options?: ProductOptionDetail[] | undefined;
 };
 
-type Status = "active" | "draft" | "archived";
+type Status = "active" | "draft" | "archived" | "unlisted";
 type Fields = {
   title: string;
   handle: string;
@@ -92,6 +93,7 @@ type Fields = {
   categoryId: string;
   seoTitle: string;
   seoDescription: string;
+  taxCode: string;
 };
 
 const splitTags = (s: string) => s.split(",").map((t) => t.trim()).filter(Boolean);
@@ -437,6 +439,7 @@ export function ProductEditor({
     categoryId: initial?.categoryId ?? "",
     seoTitle: initial?.seoTitle ?? "",
     seoDescription: initial?.seoDescription ?? "",
+    taxCode: "",
   };
 
   const initialMediaList: ProductMediaItem[] =
@@ -690,6 +693,8 @@ export function ProductEditor({
       descriptionHtml: f.descriptionHtml,
       ...(f.categoryId ? { categoryId: f.categoryId } : { categoryId: null }),
       seo: { title: f.seoTitle.trim() || null, description: f.seoDescription.trim() || null },
+      // Create only: an existing product's tax code is saved from the Tax and shipping card below the editor.
+      ...(mode === "create" ? { taxCode: taxCodePayload(f.taxCode) } : {}),
     };
   }
 
@@ -714,6 +719,11 @@ export function ProductEditor({
     if (!f.title.trim() || !f.handle.trim()) {
       setSeoOpen(true);
       setFeedback({ kind: "error", message: "Add a title and a URL handle." });
+      return;
+    }
+    const badTaxCode = mode === "create" ? taxCodeProblem(f.taxCode) : null;
+    if (badTaxCode) {
+      setFeedback({ kind: "error", message: `Tax code: ${badTaxCode}` });
       return;
     }
     const payload = payloadOf();
@@ -1423,6 +1433,7 @@ export function ProductEditor({
                 options={[
                   { value: "active", label: "Active" },
                   { value: "draft", label: "Draft" },
+                  { value: "unlisted", label: "Unlisted" },
                   { value: "archived", label: "Archived" },
                 ]}
               />
@@ -1470,6 +1481,21 @@ export function ProductEditor({
                     allowClear
                   />
                 </div>
+                {mode === "create" && (
+                  <div>
+                    <Label htmlFor="product-tax-code" className="text-[13px]">Tax code</Label>
+                    <Input
+                      id="product-tax-code"
+                      value={f.taxCode}
+                      onChange={(e) => set("taxCode", e.target.value)}
+                      maxLength={64}
+                      autoComplete="off"
+                      spellCheck={false}
+                      aria-invalid={taxCodeProblem(f.taxCode) ? true : undefined}
+                    />
+                    <p className="mt-1 text-xs text-muted">Leave empty to use the provider&apos;s default. Examples: Stripe Tax txcd_99999999, Avalara P0000000, Anrok product ID.</p>
+                  </div>
+                )}
                 <div>
                   <Label htmlFor="product-collections" className="text-[13px]">Collections</Label>
                   <MultiCombobox

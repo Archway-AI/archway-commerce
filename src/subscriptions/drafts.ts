@@ -24,7 +24,7 @@ import { withTx } from "../db/client.ts";
 import type { Db, Queryable, Tx } from "../db/client.ts";
 import * as cm from "../db/schema.ts";
 import { canonicalJson, paramsDigest } from "../governance/canonical.ts";
-import { contractAttributesOf } from "./custom-attributes.ts";
+import { contractAttributesOf, recurringLineAttributesOf } from "./custom-attributes.ts";
 import type { Attribute, ContractLine, ContractProposal, SubscriptionDraftLine as DraftLine } from "../db/schema.ts";
 import { minorAsNumber } from "../money/money.ts";
 import { supportsCheckoutCurrency } from "../money/currencies.ts";
@@ -36,6 +36,8 @@ import { requireMitMethod } from "./mit-consent.ts";
 import { checkMitEdit, requireStripeBilling, DEAD_AFTER_MS, NEXT_BILLING_MAX_MS, nextBillingProblem, planStagedChange, queueContractEvent, queueContractTransition, STRIPE_CANCEL_CALL, stripeRefused, stripeBillingId } from "./contracts.ts";
 import { assertStripeRoute, stripeConnection } from "../payments/events.ts";
 import { paymentsFor } from "../shop/payments.ts";
+import { productTaxCodes } from "../tax/product-tax-code.ts";
+import { currentShopSettings, parseNonRecurringLineAttributeKeys } from "../shop/settings.ts";
 import type { ContractRow } from "./contracts.ts";
 import { destinationProblems } from "./destination.ts";
 import { ownsSubscriptionTarget, requireDraftOwner, requireOwner } from "./ownership.ts";
@@ -168,7 +170,12 @@ async function applyLine(tx: Tx, orgId: string, contract: ContractRow, base: Dra
   if (input.sellingPlanName !== undefined) line.sellingPlanName = input.sellingPlanName;
   if (input.quantity !== undefined) line.quantity = input.quantity;
   if (input.unitMinor !== undefined) line.unitMinor = input.unitMinor;
-  if (input.attributes !== undefined) line.attributes = input.attributes;
+  if (input.attributes !== undefined) {
+    const extraExcluded = input.attributes.length
+      ? parseNonRecurringLineAttributeKeys((await currentShopSettings(tx, orgId)).subscriptions.nonRecurringLineAttributeKeys)
+      : [];
+    line.attributes = recurringLineAttributesOf(input.attributes, extraExcluded);
+  }
   return line;
 }
 
@@ -289,14 +296,19 @@ export async function editDraft(tx: Tx, orgId: string, draftId: string, edit: Dr
 // ---- commit --------------------------------------------------------------------------------------
 
 /** What Stripe bills each cycle for a contract's lines and delivery price: one item per line, and the delivery price as an item of its own. */
+/** Under Stripe Tax (`exclusiveTax`) a line's product carries its product's tax code (`taxCodes`, productTaxCodes), as at checkout (start.ts sessionParams). */
 type Item = { product: Stripe.ProductCreateParams; quantity: number; unitMinor: bigint };
-function itemsOf(lines: readonly ContractLine[], deliveryPriceMinor: bigint, shippingName: string, exclusiveTax: boolean): Item[] {
+function itemsOf(lines: readonly ContractLine[], deliveryPriceMinor: bigint, shippingName: string, exclusiveTax: boolean, taxCodes: ReadonlyMap<string, string>): Item[] {
   return [
-    ...lines.map((l) => ({ product: lineProductData(l), quantity: l.quantity, unitMinor: BigInt(l.unitMinor) })),
+    ...lines.map((l) => {
+      const taxCode = exclusiveTax ? taxCodes.get(l.productId) : undefined;
+      return { product: { ...lineProductData(l), ...(taxCode ? { tax_code: taxCode } : {}) }, quantity: l.quantity, unitMinor: BigInt(l.unitMinor) };
+    }),
     // The checkout's recurring shipping line is named after the shipping method, and taxed as shipping under Stripe Tax (start.ts sessionParams).
     ...(deliveryPriceMinor > 0n ? [{ product: { name: shippingName, ...(exclusiveTax ? { tax_code: SHIPPING_TAX_CODE } : {}) }, quantity: 1, unitMinor: deliveryPriceMinor }] : []),
   ];
 }
+const NO_CODES: ReadonlyMap<string, string> = new Map();
 const sameItems = (a: Item[], b: Item[]) => JSON.stringify(a, (_k, v) => typeof v === "bigint" ? v.toString() : v) === JSON.stringify(b, (_k, v) => typeof v === "bigint" ? v.toString() : v);
 
 /** An item the Stripe subscription holds: its price, and its product with the variant the product's metadata names (lineProductData; none for shipping). */
@@ -357,11 +369,11 @@ type Ask = (call: () => Promise<unknown>) => Promise<void>;
  * bills these items with a coupon that names products it no longer holds (one that discounts nothing); "" takes Stripe's coupon off; undefined
  * leaves it, for a subscription that holds none. Returns the coupon made, or null.
  */
-async function replaceStripeItems(stripe: StripePort, contract: ContractRow, live: readonly LiveItem[], lines: DraftLine[], deliveryPriceMinor: bigint, shippingName: string,
-  keyBase: string, discount: StripeCoupon | "" | undefined, alive: () => Promise<unknown>, ask: Ask): Promise<string | null> {
+async function replaceStripeItems(stripe: StripePort, contract: ContractRow, live: readonly LiveItem[], lines: DraftLine[], taxCodes: ReadonlyMap<string, string>,
+  deliveryPriceMinor: bigint, shippingName: string, keyBase: string, discount: StripeCoupon | "" | undefined, alive: () => Promise<unknown>, ask: Ask): Promise<string | null> {
   // Prices are tax-exclusive under Stripe Tax: the new items keep what the checkout gave the old ones.
   const exclusiveTax = live.some((i) => i.exclusiveTax);
-  const items = itemsOf(lines, deliveryPriceMinor, shippingName, exclusiveTax);
+  const items = itemsOf(lines, deliveryPriceMinor, shippingName, exclusiveTax, taxCodes);
   if (items.length > STRIPE_MAX_RECURRING_ITEMS || live.length > STRIPE_MAX_RECURRING_ITEMS) refuse(null, TOO_MANY, "TOO_MANY_LINES");
   // At once, not one after another: the contract stays locked until the commit ends.
   const products = (await Promise.all(items.map((item, i) => stripe.createProduct(item.product, `sub-draft-${keyBase}-product-${i}`, STRIPE_CLIENT_CALL)))).map((p) => p.id);
@@ -575,7 +587,7 @@ export async function commitDraft(db: Db, stripe: StripePort | undefined, orgId:
       const owed = owedBefore || open.stripeRestoreDueAt?.getTime() !== mark?.getTime() || (await tx.select({ id: d.id }).from(d)
         .where(and(eq(d.orgId, orgId), eq(d.contractId, c.id), ne(d.id, open.id), isNotNull(d.stripeRestoreDueAt)))).length > 0;
       // The discount the commit leaves on the contract, worked out before Stripe is asked anything (a refusal changes nothing), and its coupon.
-      const itemsChanged = owed || !sameItems(itemsOf(open.lines, open.deliveryPriceMinor, shippingName, false), itemsOf(c.lines, c.deliveryPriceMinor, previousName, false));
+      const itemsChanged = owed || !sameItems(itemsOf(open.lines, open.deliveryPriceMinor, shippingName, false, NO_CODES), itemsOf(c.lines, c.deliveryPriceMinor, previousName, false, NO_CODES));
       const linesChanged = itemsChanged || JSON.stringify(open.lines.map((l) => l.lineId)) !== JSON.stringify(contractLineIds(c));
       // None when the contract is cancelled: there is no next cycle to work a discount out for, and Stripe is not sent one.
       const discountPlan = cancelling ? null : await planDraftDiscounts(tx, orgId, open, c, linesChanged, owed, now);
@@ -589,7 +601,7 @@ export async function commitDraft(db: Db, stripe: StripePort | undefined, orgId:
         const coupon = discountPlan.stripe;
         const products = !itemsChanged && coupon ? productsOfLines(open.lines, open.deliveryPriceMinor, live) : null;
         couponId = products && coupon ? await attachCoupon(stripe, c, open.lines, products, run, coupon, alive, ask(c.id, false))
-          : await replaceStripeItems(stripe, c, live, open.lines, open.deliveryPriceMinor, shippingName, run, discountPlan.stripe, alive, ask(c.id, true));
+          : await replaceStripeItems(stripe, c, live, open.lines, await productTaxCodes(tx, orgId, open.lines.map((l) => l.productId)), open.deliveryPriceMinor, shippingName, run, discountPlan.stripe, alive, ask(c.id, true));
       } else if (discountPlan?.detach) {
         await ask(c.id, false)(() => stripe.updateSubscription(stripeBillingId(c), { discounts: "", proration_behavior: "none" }, `sub-draft-commit-${run}`, STRIPE_CLIENT_CALL));
         await alive();
@@ -692,7 +704,7 @@ async function restoreStripe(db: Db, stripe: StripePort, orgId: string, draftId:
       const lines = contractDraftLines(c);
       const items = await liveItems(stripe, stripeBillingId(c));
       await alive();
-      const couponId = await replaceStripeItems(stripe, c, items, lines, c.deliveryPriceMinor, await shippingTitle(tx, c) ?? "Shipping", keyBase, live ? couponOf(orgId, live, c.currency) : "", alive,
+      const couponId = await replaceStripeItems(stripe, c, items, lines, await productTaxCodes(tx, orgId, lines.map((l) => l.productId)), c.deliveryPriceMinor, await shippingTitle(tx, c) ?? "Shipping", keyBase, live ? couponOf(orgId, live, c.currency) : "", alive,
         (call) => call().then(() => {}));
       if (live && couponId) await tx.update(cm.subscriptionDiscounts).set({ stripeCouponId: couponId }).where(and(eq(cm.subscriptionDiscounts.orgId, orgId), eq(cm.subscriptionDiscounts.id, live.id)));
     } else {
@@ -927,7 +939,8 @@ export async function createContract(tx: Tx, stripe: StripePort | undefined, org
   await assertStripeRoute(tx, orgId, card, route);
   if (stripeTax) await refuseTaxedElsewhere(stripe, { ...card, stripeCustomerId: card.stripeCustomerId }, p.deliveryMethod, taxFields);
   // On a Stripe Tax shop each price is tax-exclusive and the shipping item carries Stripe's shipping tax code, as at checkout (start.ts sessionParams).
-  const items = itemsOf(draft.lines, draft.deliveryPriceMinor, shippingNameOf(p.deliveryMethod), stripeTax);
+  const taxCodes = stripeTax ? await productTaxCodes(tx, orgId, draft.lines.map((l) => l.productId)) : NO_CODES;
+  const items = itemsOf(draft.lines, draft.deliveryPriceMinor, shippingNameOf(p.deliveryMethod), stripeTax, taxCodes);
   if (items.length > STRIPE_MAX_RECURRING_ITEMS) return refuse(["draftId"], TOO_MANY, "TOO_MANY_LINES");
   const alive = () => tx.execute(sql`select 1`);
   // This commit's attempt, which no other commit of the draft has: a subscription an earlier commit made is never Stripe's answer to this one.

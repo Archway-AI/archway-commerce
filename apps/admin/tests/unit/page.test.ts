@@ -7,9 +7,10 @@ import { neighbours } from "../../src/lib/format.ts";
 const html = (props: Parameters<typeof Page>[0]) => renderToStaticMarkup(createElement(Page, props));
 
 describe("Page frame", () => {
-  it("renders the dark primary action with its analytics name", () => {
+  it("renders the filled primary action with its analytics name", () => {
     const out = html({ title: "Products", primary: { label: "Add product", action: "cm.catalog.create_product", href: "/products/new" } });
-    expect(out).toContain("<h1");
+    // The title bar has the h1, and every page has only one.
+    expect(out).not.toContain("<h1");
     expect(out).toMatch(/<a[^>]*data-archway-action="cm\.catalog\.create_product"[^>]*>Add product<\/a>/);
     expect(out).toContain("bg-primary");
   });
@@ -26,14 +27,13 @@ describe("Page frame", () => {
     expect(out).toContain('data-archway-menu-actions="cm.orders.cancel"');
   });
 
-  it("shows a breadcrumb back link and previous/next arrows, disabled at the ends", () => {
+  it("shows previous/next arrows, disabled at the ends", () => {
     const out = html({
       title: "#1001",
       breadcrumb: [{ label: "Orders", href: "/orders" }],
       prevHref: undefined,
       nextHref: "/orders/1000",
     });
-    expect(out).toContain('href="/orders"');
     expect(out).toMatch(/aria-label="Previous record"[^>]*aria-disabled="true"/);
     expect(out).toContain('href="/orders/1000"');
   });

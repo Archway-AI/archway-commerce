@@ -24,6 +24,7 @@ export function ListToolbar({
             <Link
               key={t.label}
               href={t.href}
+              prefetch={false}
               role="tab"
               aria-selected={t.active}
               className={`rounded-[var(--radius-sm)] px-2.5 py-1 text-sm font-medium ${t.active ? "bg-surface-strong text-fg" : "text-muted hover:bg-hover hover:text-fg"}`}

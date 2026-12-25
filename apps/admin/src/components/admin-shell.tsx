@@ -1,206 +1,109 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import {
-  BarChart3,
-  ChevronDown,
-  ChevronRight,
-  FileText,
-  Globe,
-  Home,
-  Inbox,
-  Landmark,
-  Megaphone,
-  Moon,
-  Percent,
-  Search,
-  Settings,
-  ShieldCheck,
-  Sun,
-  Tag,
-  Users,
-  X,
-  type LucideIcon,
-} from "lucide-react";
-import {
-  Header,
-  NavUser,
-  OrgSwitcher,
-  Sidebar,
-  SidebarContent,
-  SidebarFooter,
-  SidebarGroup,
-  SidebarHeader,
-  SidebarMenu,
-  SidebarMenuButton,
-  SidebarMenuItem,
-  SidebarMenuSub,
-  SidebarMenuSubButton,
-  SidebarMenuSubItem,
-  SidebarProvider,
-  SidebarTrigger,
-  findActiveEntry,
-  isCurrent,
-  isWithin,
-  useSidebar,
-  type LinkProps,
-  type ShellNavGroup,
-  type ShellNavItem,
-  type ShellProps,
-} from "@archwayai/ui/shell";
+import { usePathname, useSearchParams } from "next/navigation";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
+import { Search } from "lucide-react";
+import type { ConsoleFrameStore } from "@archwayai/console-kit/frame";
+import { AppFrame, type FrameIconName, type FrameNav, type FrameNavItem } from "@archwayai/ui/frame";
+import { findActiveEntry, isWithin } from "@archwayai/ui/helpers";
 import { THEME_STORAGE_KEY } from "@archwayai/ui/persistence";
-import { BrandMark, PRODUCT_LOCKUP } from "./brand-mark.tsx";
+import type { ShellProps } from "@archwayai/ui/shell";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog.tsx";
-import { SimpleTooltip, TooltipProvider } from "./ui/tooltip.tsx";
-import { SettingsReturnProvider } from "./settings-return.tsx";
-import { Badge } from "./ui/badge.tsx";
-import { resolveSubmenuExpanded, searchTriggerPlacement } from "../lib/shell-state.ts";
+import { TooltipProvider } from "./ui/tooltip.tsx";
+import { FrameSlotsProvider, type FramePageState } from "./frame-page.tsx";
+import { SettingsReturnProvider, useSettingsReturnHref } from "./settings-return.tsx";
+import { useConsoleFrame, type ConsoleFrameState } from "../lib/console-frame.ts";
+import { mergeCommandEntries, searchLiveRecords, type CommandEntry } from "../lib/command-search.ts";
+import { formatInt } from "../lib/format.ts";
+import { titleBarForPath, type AdminNavGroup, type AdminNavIconName, type AdminNavItem } from "../lib/nav.ts";
+import { usePhoneLayout } from "../lib/phone-layout.ts";
+import { markSettingsChoice } from "../lib/settings-focus.ts";
 
-const ICON_MAP: Record<string, LucideIcon> = {
-  home: Home,
-  inbox: Inbox,
-  tag: Tag,
-  users: Users,
-  megaphone: Megaphone,
-  percent: Percent,
-  "file-text": FileText,
-  globe: Globe,
-  landmark: Landmark,
-  "bar-chart-3": BarChart3,
-  settings: Settings,
-  "shield-check": ShieldCheck,
+/** Commerce-specific 16x16 glyphs matching @archwayai/ui/frame stroke geometry for nav items not in @archwayai/ui's built-in GLYPHS set. */
+const CUSTOM_NAV_GLYPHS: Readonly<Record<string, { name: "tag" | "document"; paths: ReactNode }>> = {
+  "/discounts": {
+    name: "tag",
+    paths: (
+      <>
+        <path d="M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7l5.3 5.3a1 1 0 0 1 0 1.4l-4.3 4.3a1 1 0 0 1-1.4 0L2.5 8.2z" />
+        <circle cx="5.75" cy="5.75" r="0.75" fill="currentColor" stroke="none" />
+      </>
+    ),
+  },
+  "/content": {
+    name: "document",
+    paths: <path d="M3.5 2.5h6l3 3v8h-9zM9.5 2.5v3h3M5.8 8.2h4.4M5.8 10.8h3" />,
+  },
 };
 
-function NavIcon({ name }: { name: string | undefined }) {
-  const Icon = (name && ICON_MAP[name]) || Home;
-  return <Icon className="size-4 shrink-0" aria-hidden="true" data-lucide-nav={name ?? "home"} />;
+function isCustomNavIcon(icon: AdminNavIconName): icon is "tag" | "document" {
+  return icon === "tag" || icon === "document";
+}
+
+function CustomNavGlyph({ name, paths }: { name: "tag" | "document"; paths: ReactNode }) {
+  return (
+    <svg
+      className="aui-frame-glyph"
+      data-icon={name}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {paths}
+    </svg>
+  );
 }
 
 // React 19: ref is a plain prop, so spreading props forwards it straight to next/link.
-function NextLink({ href, ...rest }: LinkProps) {
-  return <Link href={href} {...(rest as Omit<ComponentProps<typeof Link>, "href">)} />;
+// Every admin page is force-dynamic, so prefetch={false} prevents sidebar hover/mount from triggering
+// background SSR fetches across heavy analytics/marketing/order routes.
+function FrameLink({ href, onClick, children, className, ...rest }: ComponentProps<"a"> & { readonly href: string }) {
+  const isTopLevelNav =
+    typeof className === "string" &&
+    (className.includes("aui-frame__item") || className.includes("aui-frame-menu__row")) &&
+    !className.includes("aui-frame__item-page") &&
+    !className.includes("aui-frame-menu__page");
+  const customGlyph = isTopLevelNav ? CUSTOM_NAV_GLYPHS[href] : undefined;
+  return (
+    <Link
+      {...(rest as Omit<ComponentProps<typeof Link>, "href">)}
+      href={href}
+      className={className}
+      prefetch={false}
+      onClick={(event) => {
+        onClick?.(event);
+        if (isWithin("/settings", href.split("?")[0]!)) markSettingsChoice(event.currentTarget);
+      }}
+    >
+      {customGlyph ? <CustomNavGlyph name={customGlyph.name} paths={customGlyph.paths} /> : null}
+      {children}
+    </Link>
+  );
 }
 
-export type AdminShellClientProps = Omit<
-  ShellProps,
-  "LinkComponent" | "currentPath" | "product" | "breadcrumbs" | "mainId" | "utilities" | "children"
-> & {
+export type AdminShellClientProps = {
   hasSettings: boolean;
+  /** Session key when signed in through Console (`<orgId>:<keyId>`), or null for standalone sign-in. */
+  consoleSession: string | null;
+  /** Console store id bound to this session when signed in through Console. */
+  consoleStoreId?: string | undefined;
+  /** The signed-in person or key, and the store it works in. */
+  accountName: string;
+  storeName: string;
+  storeAction: { label: string; href: string };
+  nav: readonly AdminNavGroup[];
+  commands?: ShellProps["commands"];
+  signOutAction: string;
   openOrdersCount?: number | undefined;
   pendingApprovalsCount?: number | undefined;
   children: ReactNode;
 };
-
-// Leave data-rail unset until hydration so the pre-paint data-sidebar preference controls desktop width.
-// The mobile drawer always needs full labels and submenu controls.
-function useAdminSidebar() {
-  const { hydrated, viewport, rail, overlayOpen, setOpenMobile } = useSidebar();
-  return {
-    hydrated,
-    viewport: hydrated ? viewport : "desktop",
-    rail: hydrated && viewport !== "mobile" && rail,
-    overlayOpen: hydrated && overlayOpen,
-    setOpenMobile,
-  };
-}
-
-function SidebarNavRow({
-  item,
-  currentPath,
-  activeId,
-  badgeCount,
-  settingsRail,
-  manualExpanded,
-  onToggleSubmenu,
-}: {
-  item: ShellNavItem;
-  currentPath: string;
-  activeId: string | undefined;
-  badgeCount?: number | undefined;
-  settingsRail: boolean;
-  manualExpanded: Readonly<Record<string, boolean | undefined>>;
-  onToggleSubmenu: (id: string, currentlyExpanded: boolean) => void;
-}) {
-  const { rail, viewport, setOpenMobile } = useAdminSidebar();
-  const children = item.children ?? [];
-  const childActive = children.some((c) => c.id === activeId || isWithin(c.href, currentPath));
-  const parentExact = activeId === item.id || (item.href !== "/" && isWithin(item.href, currentPath));
-  const isActiveBranch = parentExact || childActive;
-  const expanded = resolveSubmenuExpanded({
-    itemId: item.id,
-    hasChildren: children.length > 0,
-    isActiveBranch,
-    manualState: manualExpanded,
-    rail,
-    settingsRail,
-  });
-  const rowActive = activeId === item.id || (rail && childActive);
-  const showDisclosure = !settingsRail && !rail && children.length > 0;
-  const subId = `nav-sub-${item.id}`;
-
-  const button = (
-    <SidebarMenuButton asChild isActive={rowActive} tooltip={settingsRail ? "" : item.label}>
-      <NextLink
-        href={item.href}
-        onClick={() => { if (viewport === "mobile") setOpenMobile(false); }}
-        aria-current={isCurrent(item.href, currentPath) ? "page" : undefined}
-        className={showDisclosure ? "pr-7" : undefined}
-      >
-        <NavIcon name={item.icon} />
-        <span className="archway-shell__label min-w-0 flex-1 truncate">{item.label}</span>
-        {!settingsRail && !rail && typeof badgeCount === "number" && badgeCount > 0 && (
-          <span className={`archway-shell__label ml-auto rounded-full bg-surface-strong px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-fg ${showDisclosure ? "mr-5" : ""}`}>
-            {badgeCount}
-          </span>
-        )}
-      </NextLink>
-    </SidebarMenuButton>
-  );
-
-  return (
-    <SidebarMenuItem>
-      <div className="relative flex items-center">
-        <div className="min-w-0 flex-1">
-          {settingsRail ? <SimpleTooltip label={item.label} side="right">{button}</SimpleTooltip> : button}
-        </div>
-        {showDisclosure && (
-          <button
-            type="button"
-            aria-label={`Toggle ${item.label} submenu`}
-            aria-expanded={expanded}
-            aria-controls={subId}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleSubmenu(item.id, expanded);
-            }}
-            className="absolute right-1 inline-flex size-6 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus cursor-pointer"
-          >
-            {expanded ? <ChevronDown className="size-3.5" aria-hidden /> : <ChevronRight className="size-3.5" aria-hidden />}
-          </button>
-        )}
-      </div>
-      {expanded && (
-        <SidebarMenuSub id={subId} data-testid={subId}>
-          {children.map((child) => (
-            <SidebarMenuSubItem key={child.id}>
-              <SidebarMenuSubButton asChild isActive={activeId === child.id || isWithin(child.href, currentPath)}>
-                <NextLink
-                  href={child.href}
-                  onClick={() => { if (viewport === "mobile") setOpenMobile(false); }}
-                  aria-current={isCurrent(child.href, currentPath) ? "page" : undefined}
-                >
-                  <span>{child.label}</span>
-                </NextLink>
-              </SidebarMenuSubButton>
-            </SidebarMenuSubItem>
-          ))}
-        </SidebarMenuSub>
-      )}
-    </SidebarMenuItem>
-  );
-}
 
 function CommandSearchDialog({
   open,
@@ -211,16 +114,37 @@ function CommandSearchDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  nav: ShellNavGroup[];
+  nav: readonly AdminNavGroup[];
   commands: NonNullable<ShellProps["commands"]>;
   returnFocusRef: React.RefObject<HTMLElement | null>;
 }) {
   const resultRefs = useRef<(HTMLAnchorElement | null)[]>([]);
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
+  const [liveState, setLiveState] = useState<{ query: string; items: CommandEntry[]; loading: boolean }>({
+    query: "",
+    items: [],
+    loading: false,
+  });
 
-  const entries = useMemo(() => {
-    const items: { id: string; label: string; href: string; group: string }[] = [];
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!open || trimmed.length < 2) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      setLiveState((prev) => ({ query: trimmed, items: prev.query === trimmed ? prev.items : [], loading: true }));
+      void searchLiveRecords(trimmed, controller.signal).then((items) => {
+        if (!controller.signal.aborted) setLiveState({ query: trimmed, items, loading: false });
+      });
+    }, 180);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, query]);
+
+  const staticEntries = useMemo(() => {
+    const items: CommandEntry[] = [];
     for (const g of nav) {
       for (const item of g.items) {
         items.push({ id: item.id, label: item.label, href: item.href, group: "Pages" });
@@ -232,10 +156,15 @@ function CommandSearchDialog({
     for (const cmd of commands) {
       items.push({ id: cmd.id, label: cmd.label, href: cmd.href, group: cmd.group ?? "Actions" });
     }
-    const q = query.trim().toLowerCase();
-    if (!q) return items.slice(0, 14);
-    return items.filter((e) => e.label.toLowerCase().includes(q) || e.href.toLowerCase().includes(q)).slice(0, 16);
-  }, [nav, commands, query]);
+    return items;
+  }, [nav, commands]);
+
+  const trimmed = query.trim();
+  const searchingLive = trimmed.length >= 2 && (liveState.loading || liveState.query !== trimmed);
+  const entries = useMemo(() => {
+    const liveItems = trimmed.length >= 2 && liveState.query === trimmed ? liveState.items : [];
+    return mergeCommandEntries(staticEntries, liveItems, query);
+  }, [staticEntries, liveState.query, liveState.items, trimmed, query]);
 
   const clampedIdx = entries.length === 0 ? -1 : Math.min(activeIdx, entries.length - 1);
 
@@ -247,6 +176,7 @@ function CommandSearchDialog({
         if (!next) {
           setQuery("");
           setActiveIdx(0);
+          setLiveState({ query: "", items: [], loading: false });
         }
       }}
     >
@@ -296,7 +226,7 @@ function CommandSearchDialog({
                 resultRefs.current[clampedIdx]!.click();
               }
             }}
-            placeholder="Search pages and actions..."
+            placeholder="Search orders, products, customers, and pages..."
             aria-label="Search store"
             aria-activedescendant={clampedIdx >= 0 ? `cmd-search-opt-${entries[clampedIdx]!.id}` : undefined}
             className="h-auto w-full bg-transparent text-sm text-fg placeholder:text-dim outline-none"
@@ -305,7 +235,9 @@ function CommandSearchDialog({
         </div>
         <div className="max-h-80 overflow-y-auto p-1.5">
           {entries.length === 0 ? (
-            <p className="px-3 py-6 text-center text-xs text-muted">No matching pages or actions.</p>
+            <p className="px-3 py-6 text-center text-xs text-muted">
+              {searchingLive ? "Searching orders, products, and customers..." : "No matching orders, products, customers, or pages."}
+            </p>
           ) : (
             <ul role="listbox" aria-label="Search results" className="space-y-0.5">
               {entries.map((entry, index) => {
@@ -322,13 +254,19 @@ function CommandSearchDialog({
                         active ? "bg-hover" : "hover:bg-hover"
                       }`}
                     >
-                      <span className="truncate">{entry.label}</span>
-                      <span className="text-[11px] text-muted">{entry.group}</span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate">{entry.label}</span>
+                        {entry.subtitle && <span className="block truncate text-[11px] text-muted">{entry.subtitle}</span>}
+                      </span>
+                      <span className="shrink-0 text-[11px] text-muted">{entry.group}</span>
                     </Link>
                   </li>
                 );
               })}
             </ul>
+          )}
+          {searchingLive && entries.length > 0 && (
+            <p className="px-2.5 pt-1.5 text-[11px] text-muted" aria-live="polite">Searching live records...</p>
           )}
         </div>
       </DialogContent>
@@ -336,25 +274,75 @@ function CommandSearchDialog({
   );
 }
 
+function subscribeTheme(notify: () => void) {
+  const observer = new MutationObserver(notify);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-ds-mode"] });
+  return () => observer.disconnect();
+}
+const isDark = () => document.documentElement.dataset.dsMode === "dark";
+
 function toggleTheme() {
-  const root = document.documentElement;
-  const mode = root.dataset.dsMode === "dark" ? "light" : "dark";
-  root.dataset.dsMode = mode;
+  const mode = isDark() ? "light" : "dark";
+  document.documentElement.dataset.dsMode = mode;
   try {
     localStorage.setItem(THEME_STORAGE_KEY, mode);
-    // NavUser subscribes to storage changes, which browsers only send to other tabs.
-    window.dispatchEvent(new StorageEvent("storage", { key: THEME_STORAGE_KEY, newValue: mode }));
   } catch {
     // Keep the in-page choice even when the browser blocks persistence.
   }
 }
 
+const PENDING_APPROVALS = "/approvals?status=pending";
+
+/** Ensures the top-bar avatar label and initials derive cleanly from the authenticated user's name. */
+export function resolveAccountDisplayName(name: string | null | undefined): string {
+  const trimmed = typeof name === "string" ? name.trim() : "";
+  return trimmed || "Account";
+}
+
+/** Formats a sidebar counter cleanly: exact integer up to 999, capped to "999+" above so large backlogs stay compact. */
+export function formatNavCount(count: number | undefined): number | string | undefined {
+  if (!count || count <= 0) return undefined;
+  return count > 999 ? "999+" : count;
+}
+
+function navCountBadge(count: number | undefined, singular: string, plural: string): number | undefined {
+  const formatted = formatNavCount(count);
+  if (formatted === undefined) return undefined;
+  if (typeof formatted === "number") return formatted;
+  const exact = formatInt(count);
+  const label = `${exact} ${count === 1 ? singular : plural}`;
+  return (<span title={label} aria-label={label}>{formatted}</span>) as unknown as number;
+}
+
+/** Matches the active Commerce store inside Console's frame list, preferring exact Console store id then host/name. */
+export function findActiveConsoleStore(
+  consoleFrame: ConsoleFrameState,
+  storeName: string,
+  consoleStoreId?: string | null,
+): ConsoleFrameStore | null {
+  if (typeof consoleFrame !== "object") return null;
+  if (consoleStoreId) {
+    return consoleFrame.stores.find((s) => s.id === consoleStoreId) ?? null;
+  }
+  const normalized = storeName.trim().toLowerCase();
+  const archwayStores = consoleFrame.stores.filter((s) => s.host === "archway");
+  const exact = archwayStores.find((s) => s.name.trim().toLowerCase() === normalized);
+  if (exact) return exact;
+  const commerceApp = consoleFrame.apps.find((a) => a.slug === "commerce");
+  const candidates = commerceApp
+    ? archwayStores.filter((s) => commerceApp.storeIds.includes(s.id))
+    : archwayStores;
+  return candidates.length === 1 ? candidates[0]! : null;
+}
+
 function AdminShellFrame({
   nav,
   commands = [],
-  principal,
-  orgs,
-  orgSwitcher,
+  consoleSession,
+  consoleStoreId,
+  accountName,
+  storeName,
+  storeAction,
   signOutAction,
   inSettings,
   openOrdersCount,
@@ -362,212 +350,133 @@ function AdminShellFrame({
   children,
 }: AdminShellClientProps & { inSettings: boolean }) {
   const pathname = usePathname() ?? "/";
-  const { hydrated, viewport, rail, overlayOpen, setOpenMobile } = useAdminSidebar();
+  const section = useSearchParams().get("section");
+  const phone = usePhoneLayout();
+  const dark = useSyncExternalStore(subscribeTheme, isDark, () => false);
+  const returnHref = useSettingsReturnHref();
+  const consoleFrame = useConsoleFrame(consoleSession);
+  const activeConsoleStore = findActiveConsoleStore(consoleFrame, storeName, consoleStoreId);
+  const isShadowStore = activeConsoleStore?.isShadow === true;
+  const [page, setPage] = useState<FramePageState | null>(null);
+  const [settingsColumn, setSettingsColumn] = useState<HTMLElement | null>(null);
+  const [settingsHref, setSettingsHref] = useState("/settings");
   const [searchOpen, setSearchOpen] = useState(false);
-  const [manualSubmenus, setManualSubmenus] = useState<Record<string, boolean | undefined>>({});
   const searchReturnFocusRef = useRef<HTMLElement | null>(null);
+  const signOutForm = useRef<HTMLFormElement>(null);
 
-  const toggleSubmenu = (id: string, currentlyExpanded: boolean) => {
-    setManualSubmenus((prev) => ({ ...prev, [id]: !currentlyExpanded }));
-  };
-
-  const openSearch = (trigger?: HTMLElement | null) => {
-    searchReturnFocusRef.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  const openSearch = useCallback(() => {
+    searchReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSearchOpen(true);
-  };
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setSearchOpen((prev) => {
-          if (!prev && document.activeElement instanceof HTMLElement) {
-            searchReturnFocusRef.current = document.activeElement;
-          }
-          return !prev;
-        });
+        if (searchOpen) setSearchOpen(false);
+        else openSearch();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [searchOpen, openSearch]);
 
-  const product = {
-    name: PRODUCT_LOCKUP,
-    mark: <BrandMark className="size-5 shrink-0" />,
-    homeHref: "/",
-  };
-  const settingsRail = inSettings && viewport !== "mobile";
-  const searchPlacement = searchTriggerPlacement({ viewport, rail, settingsRail });
-  const current = findActiveEntry(nav, pathname, { homeHref: product.homeHref });
-  const activeId = inSettings ? "settings" : current?.id;
-  const section = current?.label ?? (inSettings ? "Settings" : product.name);
-  const workspace = orgs.find((org) => org.active)?.name;
-  const breadcrumbs = workspace ? [{ label: workspace }, { label: section }] : [{ label: section }];
+  // A page gives its own title once it is here. Until then, and for the address before it, the title comes from the address.
+  const given = page?.pathname === pathname ? page : undefined;
+  const settingsIndex = pathname === "/settings" && !section;
+  const bar = settingsIndex && phone ? { title: "Settings", back: undefined } : given ?? titleBarForPath(pathname, nav);
 
-  const mainGroups = nav.filter((g) => g.group !== "Settings");
-  const settingsGroups = nav.filter((g) => g.group === "Settings");
+  const ordersBadge = navCountBadge(openOrdersCount, "open unfulfilled order", "open unfulfilled orders");
+  const approvalsBadge = navCountBadge(pendingApprovalsCount, "pending approval", "pending approvals");
+  const frameItem = (item: AdminNavItem): FrameNavItem => ({
+    id: item.id,
+    label: item.label,
+    href: item.href,
+    ...(isCustomNavIcon(item.icon) ? {} : { icon: item.icon as FrameIconName }),
+    ...(item.id === "orders" && ordersBadge !== undefined ? { count: ordersBadge } : {}),
+    ...(item.children ? { pages: item.children } : {}),
+  });
+  const settingsItems = nav.filter((g) => g.group === "Settings").flatMap((g) => g.items);
+  const settings = settingsItems.find((item) => item.id === "settings");
+  const approvals = pendingApprovalsCount > 0 || settingsItems.some((item) => item.id === "approvals");
+  const current = findActiveEntry([...nav], pathname, { homeHref: "/" });
+
+  const frameNav: FrameNav = inSettings
+    ? {
+        kind: "list",
+        label: "Settings",
+        // On a phone the settings list is a page of its own, so a settings page goes back to it first.
+        back: phone && !settingsIndex ? { label: "Back to Settings", href: settingsHref } : { label: "Back to admin", href: returnHref },
+        children: <div ref={setSettingsColumn} className="h-full" />,
+      }
+    : {
+        kind: "menu",
+        ...(current ? { currentId: current.id } : {}),
+        groups: [
+          { items: nav.filter((g) => g.group !== "Settings").flatMap((g) => g.items.map(frameItem)) },
+          ...(approvals
+            ? [{ items: [{ id: "approvals", label: "Approvals", href: pendingApprovalsCount > 0 ? PENDING_APPROVALS : "/approvals", icon: "check" as const, ...(approvalsBadge !== undefined ? { count: approvalsBadge } : {}) }] }]
+            : []),
+        ],
+        ...(settings ? { settings: { id: settings.id, label: "Store settings", href: settings.href } } : {}),
+      };
 
   return (
     <TooltipProvider>
-      <div
-        data-archway-shell=""
-        data-viewport={viewport}
-        data-rail={settingsRail ? "true" : hydrated ? String(rail) : undefined}
-        data-settings={inSettings || undefined}
-        data-overlay-open={String(overlayOpen)}
-        className="archway-shell"
-      >
-        <a href="#admin-main" className="archway-shell__skip">
-          Skip to main content
-        </a>
-        <Header product={product} breadcrumbs={breadcrumbs} LinkComponent={NextLink}>
-          {pendingApprovalsCount > 0 && (
-            <Link href="/approvals?status=pending" className="inline-flex items-center">
-              <Badge variant="warning" className="cursor-pointer hover:opacity-90">
-                {pendingApprovalsCount}<span className="max-sm:sr-only"> waiting approval</span>
-                <ShieldCheck className="size-3 sm:hidden" aria-hidden />
-              </Badge>
-            </Link>
-          )}
-          {searchPlacement === "header" && (
-            <button
-              type="button"
-              onClick={(e) => openSearch(e.currentTarget)}
-              aria-label="Search"
-              data-testid="header-search-trigger"
-              className="inline-flex h-8 items-center gap-2 rounded-[var(--radius-sm)] border border-line bg-surface px-2.5 text-xs text-muted hover:border-line-strong hover:text-fg cursor-pointer"
+      <FrameSlotsProvider setPage={setPage} settingsColumn={settingsColumn} setSettingsHref={setSettingsHref} isShadowStore={isShadowStore}>
+        <AppFrame
+          appSlug="commerce"
+          appName="Commerce"
+          console={consoleFrame}
+          nav={frameNav}
+          title={bar.title}
+          {...(bar.back ? { back: bar.back } : {})}
+          store={{ kind: "fixed", name: storeName, host: "archway" }}
+          search={{ label: "Search store", shortcut: "⌘K", onOpen: openSearch }}
+          {...(pendingApprovalsCount > 0 ? { approvals: { href: PENDING_APPROVALS, count: pendingApprovalsCount } } : {})}
+          account={{
+            name: resolveAccountDisplayName(accountName),
+            items: [
+              storeAction,
+              { label: dark ? "Use light mode" : "Use dark mode", onSelect: toggleTheme },
+              { label: "Sign out", onSelect: () => signOutForm.current?.requestSubmit() },
+            ],
+          }}
+          LinkComponent={FrameLink}
+          mainId="admin-main"
+        >
+          {isShadowStore && (
+            <div
+              role="status"
+              data-testid="shadow-store-banner"
+              className="mb-3 flex flex-wrap items-center gap-2 rounded-[var(--radius-md)] border border-warning/30 bg-[var(--ds-warning-soft)] px-3 py-2 text-xs text-warning"
             >
-              <Search className="size-3.5" aria-hidden />
-              <span className="hidden sm:inline">Search</span>
-              <kbd className="hidden rounded border border-line bg-bg px-1 py-0.25 font-mono text-[10px] sm:inline">⌘K</kbd>
-            </button>
-          )}
-          <button type="button" onClick={toggleTheme} className="archway-shell__icon-btn">
-            <span className="[[data-ds-mode=dark]_&]:hidden" title="Switch to dark mode">
-              <Moon className="size-4" aria-hidden />
-              <span className="sr-only">Switch to dark mode</span>
-            </span>
-            <span className="hidden [[data-ds-mode=dark]_&]:inline-flex" title="Switch to light mode">
-              <Sun className="size-4" aria-hidden />
-              <span className="sr-only">Switch to light mode</span>
-            </span>
-          </button>
-        </Header>
-
-        <Sidebar>
-          <SidebarHeader>
-            <NextLink
-              href={product.homeHref}
-              onClick={() => { if (viewport === "mobile") setOpenMobile(false); }}
-              className="archway-shell__row archway-shell__touch-row flex h-8 min-w-0 flex-1 items-center gap-2 rounded-(--ds-radius-sm) px-2 text-sm font-medium outline-hidden ring-(--ds-accent) hover:bg-(--ds-hover) focus-visible:ring-2"
-            >
-              <span className="archway-shell__brand-mark flex size-6 shrink-0 items-center justify-center">{product.mark}</span>
-              <span className="archway-shell__label min-w-0 truncate">{product.name}</span>
-            </NextLink>
-            {viewport === "mobile" ? (
-              <button
-                type="button"
-                aria-label="Close navigation"
-                onClick={() => setOpenMobile(false)}
-                className="archway-shell__icon-btn"
-              >
-                <X className="size-4" aria-hidden />
-              </button>
-            ) : settingsRail ? null : (
-              <SidebarTrigger />
-            )}
-          </SidebarHeader>
-
-          <OrgSwitcher orgs={orgs} LinkComponent={NextLink} add={orgSwitcher?.add} />
-
-          {/* Store search bar at the top of the sidebar when expanded (single Search trigger on screen). */}
-          {searchPlacement === "sidebar" && (
-            <div className="px-2 pb-1.5 pt-0.5">
-              <button
-                type="button"
-                onClick={(e) => openSearch(e.currentTarget)}
-                aria-label="Search"
-                data-testid="sidebar-search-trigger"
-                className="flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border border-line bg-bg px-2.5 text-xs text-muted hover:border-line-strong hover:text-fg cursor-pointer"
-              >
-                <Search className="size-3.5 shrink-0" aria-hidden />
-                <span className="flex-1 text-left">Search</span>
-                <kbd className="rounded border border-line px-1 font-mono text-[10px]">⌘K</kbd>
-              </button>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-warning/15 px-2 py-0.5 font-semibold tracking-tight text-warning">
+                <span className="size-1.5 rounded-full bg-[var(--ds-warning-dot)]" aria-hidden />
+                Shadow
+              </span>
+              <span className="font-medium">
+                Shadow store — live emails, shipments, and webhooks are fenced.
+              </span>
             </div>
           )}
-
-          <nav aria-label="Primary" className="flex min-h-0 flex-1 flex-col">
-            <SidebarContent>
-              {mainGroups.map((group) => (
-                <SidebarGroup key={group.group} className="py-1">
-                  <SidebarMenu>
-                    {group.items.map((item) => (
-                      <SidebarNavRow
-                        key={item.id}
-                        item={item}
-                        currentPath={pathname}
-                        settingsRail={settingsRail}
-                        activeId={activeId}
-                        badgeCount={item.id === "orders" ? openOrdersCount : undefined}
-                        manualExpanded={manualSubmenus}
-                        onToggleSubmenu={toggleSubmenu}
-                      />
-                    ))}
-                  </SidebarMenu>
-                </SidebarGroup>
-              ))}
-            </SidebarContent>
-
-            {/* Pin Settings just above the store and user footer. */}
-            {settingsGroups.length > 0 && (
-              <div className="border-t border-line px-2 py-1.5">
-                <SidebarMenu>
-                  {settingsGroups.flatMap((group) =>
-                    group.items.map((item) => (
-                      <SidebarNavRow
-                        key={item.id}
-                        item={item}
-                        currentPath={pathname}
-                        settingsRail={settingsRail}
-                        activeId={activeId}
-                        manualExpanded={manualSubmenus}
-                        onToggleSubmenu={toggleSubmenu}
-                      />
-                    )),
-                  )}
-                </SidebarMenu>
-              </div>
-            )}
-          </nav>
-
-          <SidebarFooter>
-            <NavUser principal={principal} signOutAction={signOutAction} />
-          </SidebarFooter>
-        </Sidebar>
-
-        {viewport === "tablet" && overlayOpen ? <div className="archway-shell__scrim" aria-hidden="true" /> : null}
-        <div className="archway-shell__content min-w-0">
-          <main id="admin-main" className={inSettings ? "w-full" : "w-full px-3 py-3 sm:px-4"}>
-            {children}
-          </main>
-        </div>
-
+          {children}
+        </AppFrame>
+        <form ref={signOutForm} method="post" action={signOutAction} hidden />
         <CommandSearchDialog open={searchOpen} onOpenChange={setSearchOpen} nav={nav} commands={commands} returnFocusRef={searchReturnFocusRef} />
-      </div>
+      </FrameSlotsProvider>
     </TooltipProvider>
   );
 }
 
+const SETTINGS_PAGES = ["/settings", "/users", "/keys", "/approvals"];
+
 export function AdminShell(props: AdminShellClientProps) {
   const pathname = usePathname() ?? "/";
-  const inSettings = props.hasSettings && ["/settings", "/users", "/keys", "/approvals"].some((base) => isWithin(base, pathname));
+  const inSettings = props.hasSettings && SETTINGS_PAGES.some((base) => isWithin(base, pathname));
   return (
-    <SidebarProvider currentPath={pathname} shortcut={!inSettings}>
-      <SettingsReturnProvider inSettings={inSettings}>
-        <AdminShellFrame {...props} inSettings={inSettings} />
-      </SettingsReturnProvider>
-    </SidebarProvider>
+    <SettingsReturnProvider inSettings={inSettings}>
+      <AdminShellFrame {...props} inSettings={inSettings} />
+    </SettingsReturnProvider>
   );
 }

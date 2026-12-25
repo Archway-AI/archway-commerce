@@ -48,6 +48,11 @@ export function CustomerAccountsForm({ settings, clients }: { settings: Customer
       <SectionCard title="Customer accounts" info="How customers sign in and where they see their orders">
         <SummaryList>
           <SummaryRow label="Authentication" value="Customers sign in with a one-time code sent to their email. They do not need a password." />
+          <SummaryRow
+            label="Order status page"
+            value="Customize branding and blocks shown on the customer order status page."
+            href="/settings/checkout/theme?page=order-status"
+          />
         </SummaryList>
       </SectionCard>
 

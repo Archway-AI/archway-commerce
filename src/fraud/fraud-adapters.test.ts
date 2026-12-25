@@ -318,7 +318,8 @@ test("Signifyd webhook: Base64 HMAC-SHA256 of the raw body under the team key; t
   assert.deepEqual(verifySignifydWebhook(fake.apiKey, junk.rawBody, junk.headers), { ok: false, reason: "malformed" });
   const notJson = "not json";
   assert.deepEqual(verifySignifydWebhook(fake.apiKey, notJson, { [SIGNIFYD_SIGNATURE_HEADER]: signifydSignature(fake.apiKey, notJson) }), { ok: false, reason: "malformed" });
-  assert.deepEqual(["ACCEPT", "HOLD", "PENDING", "REJECT", "accept", "SOMETHING_NEW", 7].map(signifydDecision), ["approve", "review", "review", "decline", "approve", "review", "review"]);
+  assert.deepEqual(["ACCEPT", "ALLOW", "HOLD", "PENDING", "CHALLENGE", "STEP_UP", "ALERT", "FLAG", "CREDIT", "REJECT", "DENY", "accept", "SOMETHING_NEW", 7].map(signifydDecision),
+    ["approve", "approve", "review", "review", "review", "review", "review", "review", "review", "decline", "decline", "approve", "review", "review"]);
 });
 
 test("Signifyd: pre-auth checkout then post-auth sale share one case; review → approve releases the gate; out-of-order webhooks are fenced", async () => {
@@ -398,9 +399,102 @@ test("Signifyd lifecycle events enforce order: fulfilment needs a sale, nothing 
   assert.deepEqual(await s.recordCancellation({ key: "c1", caseId: "chk_1" }, o), { ok: true, value: undefined });
   assert.deepEqual(await s.recordFulfillment({ key: "f2", caseId: "chk_1", fulfillmentId: "ful_2", carrier: null, tracking: null }, o), { ok: false, error: { kind: "provider", code: "conflict", unknown: true } });
   assert.deepEqual(fake.cases.get("chk_1")!.fulfillments, ["ful_1"]);
-  const sent = fake.requests.find(r => r.path === "/orders/events/sales")!.body as { purchase: { totalPrice: string; products: { itemPrice: string }[] } };
-  assert.equal(sent.purchase.totalPrice, "249.99");
-  assert.deepEqual(sent.purchase.products.map(p => p.itemPrice), ["25.00", "199.99"]);
+  const sent = fake.requests.find(r => r.path === "/orders/events/sales")!.body as {
+    purchase: { totalPrice: number; products: { itemPrice: number }[] };
+    userAccount: { username: string; email: string };
+    transactions: { amount: number; transactionId?: string; gatewayStatusCode?: string; verifications?: unknown }[];
+  };
+  assert.equal(sent.purchase.totalPrice, 249.99);
+  assert.deepEqual(sent.purchase.products.map(p => p.itemPrice), [25, 199.99]);
+  assert.equal(sent.userAccount.username, "buyer+pii@example.test");
+  assert.equal(sent.transactions[0].amount, 249.99);
+  assert.equal(sent.transactions[0].transactionId, "txn_1");
+  assert.equal(sent.transactions[0].gatewayStatusCode, "SUCCESS");
+
+  const checkoutReq = fake.requests.find(r => r.path === "/orders/events/checkouts")!.body as {
+    transactions: Record<string, unknown>[];
+  };
+  assert.equal(checkoutReq.transactions[0].amount, 249.99);
+  assert.equal("transactionId" in checkoutReq.transactions[0], false);
+  assert.equal("gatewayStatusCode" in checkoutReq.transactions[0], false);
+  assert.equal("verifications" in checkoutReq.transactions[0], false);
+
+  const fulfillmentReq = fake.requests.filter(r => r.path === "/orders/events/fulfillments" && (r.body as { fulfillmentStatus?: string })?.fulfillmentStatus === "COMPLETE").at(-2)!.body as {
+    fulfillmentStatus: string;
+    fulfillments: { shipmentId: string; shipmentStatus: string; carrier?: string; trackingNumbers: string[] }[];
+  };
+  assert.deepEqual(fulfillmentReq.fulfillments, [{ shipmentId: "ful_1", shipmentStatus: "IN_TRANSIT", carrier: "DHL", trackingNumbers: ["JD0001"] }]);
+
+  const returnReq = fake.requests.find(r => r.path === "/orders/events/returns/records")!.body as {
+    returnId: string; returnStatus: string; refund: { amount: number; currency: string; method: string };
+  };
+  assert.deepEqual(returnReq, {
+    orderId: "chk_1", returnId: "ref_1", returnStatus: "REFUNDED",
+    refund: { amount: 25, currency: "GBP", method: "ORIGINAL_PAYMENT_INSTRUMENT" },
+  });
+
+  const cancelReq = fake.requests.find(r => r.path === "/orders/events/fulfillments" && (r.body as { fulfillmentStatus?: string })?.fulfillmentStatus === "CANCELED")!.body as {
+    orderId: string; fulfillmentStatus: string; fulfillments: unknown[];
+  };
+  assert.deepEqual(cancelReq, { orderId: "chk_1", fulfillmentStatus: "CANCELED", fulfillments: [] });
+});
+
+test("Signifyd OpenAPI v3 wire contracts: decision path, chargebacks, v3 coverage, userAccount omission and v3 claim webhooks", async () => {
+  const { fake, port: s } = signifyd();
+  const anon = subject({ checkoutId: "chk_anon", key: "k_anon", buyer: { email: null, phone: null } });
+  const scored = await s.submitSale(anon, o);
+  assert.ok(scored.ok && scored.value.guarantee === "approved");
+  const saleReq = fake.requests.find(r => r.path === "/orders/events/sales")!.body as Record<string, unknown>;
+  assert.equal("userAccount" in saleReq, false);
+
+  const retrieved = await s.retrieve({ caseId: "chk_anon" }, o);
+  assert.ok(retrieved.ok && retrieved.value.decision === "approve" && retrieved.value.guarantee === "approved");
+  assert.equal(fake.requests.at(-1)!.path, "/orders/chk_anon/decision");
+
+  const claim = await s.submitClaim!({
+    key: "claim:dp_v3", caseId: "chk_anon", disputeId: "dp_v3", reason: "fraudulent", amount: { minor: 24999n, currency: "GBP" },
+  }, o);
+  assert.ok(claim.ok);
+  const claimReq = fake.requests.find(r => r.path === "/orders/events/chargebacks")!;
+  assert.deepEqual(claimReq.body, {
+    orderId: "chk_anon",
+    chargebackId: "dp_v3",
+    chargeback: { amount: { amount: 249.99, currencyCode: "GBP" }, reason: { processorReasonDescription: "fraudulent" } },
+  });
+
+  const v3Allow = fake.sign({
+    orderId: "chk_anon",
+    decision: { checkpointAction: "ALLOW", score: 110, checkpointActionReason: "SIGNIFYD_ACCEPT", createdAt: "2026-12-02T10:00:00.000Z" },
+    coverage: { fraudChargebacks: { amount: 249.99, currency: "GBP" } },
+  });
+  const parsedAllow = verifySignifydWebhook(fake.apiKey, v3Allow.rawBody, v3Allow.headers);
+  assert.ok(parsedAllow.ok && parsedAllow.fact.decision === "approve" && parsedAllow.fact.guarantee === "approved");
+
+  const v3Deny = fake.sign({
+    orderId: "chk_anon",
+    decision: { checkpointAction: "DENY", score: 950, checkpointActionReason: "SIGNIFYD_REJECT", createdAt: "2026-12-02T10:01:00.000Z" },
+    coverage: {},
+  });
+  const parsedDeny = verifySignifydWebhook(fake.apiKey, v3Deny.rawBody, v3Deny.headers);
+  assert.ok(parsedDeny.ok && parsedDeny.fact.decision === "decline" && parsedDeny.fact.guarantee === "declined");
+
+  for (const [status, disposition, expected] of [
+    ["PENDING", undefined, "submitted"],
+    ["NEED_MORE_INFO", undefined, "submitted"],
+    ["CANCELLED", undefined, "declined"],
+    ["CLOSED", "APPROVED", "won"],
+    ["CLOSED", "DECLINED", "lost"],
+  ] as const) {
+    const hook = fake.sign({
+      orderId: "chk_anon",
+      updatedAt: "2026-12-02T10:05:00.000Z",
+      chargebackCaseSummary: { claimSummary: { signifydClaimId: 9001, status, ...(disposition ? { disposition } : {}), updatedAt: "2026-12-02T10:05:00.000Z" } },
+    });
+    const verified = verifySignifydWebhook(fake.apiKey, hook.rawBody, hook.headers);
+    assert.ok(verified.ok, `${status}/${disposition}`);
+    assert.equal(verified.fact.claimId, "9001");
+    assert.equal(verified.fact.guarantee, expected);
+  }
 });
 
 test("Signifyd failures: timeouts are unknown and never retried, lost responses too, malformed bodies refused; no PII or key leaks", async () => {

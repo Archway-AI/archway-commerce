@@ -16,8 +16,9 @@ concurrency:
 
 jobs:
   publish:
-    # Forks and mirrors have no right to these packages.
-    if: ${{ github.repository == 'Archway-AI/archway-commerce' }}
+    # Forks and external mirrors have no right to these packages. Allow publishes only from
+    # repositories owned by the Archway-AI organization.
+    if: ${{ github.repository_owner == 'Archway-AI' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -26,9 +27,11 @@ jobs:
     strategy:
       matrix:
         include:
-          - image: ghcr.io/archway-ai/archway-commerce
+          - name: engine
+            suffix: ""
             dockerfile: Dockerfile
-          - image: ghcr.io/archway-ai/archway-commerce-admin
+          - name: admin
+            suffix: "-admin"
             dockerfile: apps/admin/Dockerfile
     steps:
       - uses: actions/checkout@v7
@@ -46,7 +49,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ matrix.image }}
+          images: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
           # auto adds latest for a semver tag that is not a prerelease, and for nothing else here.
           flavor: latest=auto
           tags: |

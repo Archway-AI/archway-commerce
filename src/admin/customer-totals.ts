@@ -1,9 +1,9 @@
 import { inArray, sql } from "drizzle-orm";
-import type { Db } from "../db/client.ts";
+import type { Queryable } from "../db/client.ts";
 
 type Totals = { ordersCount: number; totalSpentMinor: string | null };
 
-export async function customerTotals(db: Db, orgId: string, ids: string[]) {
+export async function customerTotals(db: Queryable, orgId: string, ids: string[]) {
   if (!ids.length) return new Map<string, Totals>();
   // MKT adds the frozen shop currency and total to the order. Reading those two
   // keys from the row also works on databases with only the import migrations.

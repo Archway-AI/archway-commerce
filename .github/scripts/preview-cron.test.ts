@@ -63,6 +63,8 @@ const good = (): Record<string, Reply> => ({
   "/internal/cron/sweep-tax": { body: '{"sales":0,"refunds":0,"failed":0}' },
   "/internal/cron/reconcile-stripe": { body: '{"shops":1,"skipped":0,"differences":0,"failed":0}' },
   "/internal/cron/publish-scheduled": { body: '{"announced":0,"failed":0}' },
+  "/internal/cron/store-backups": { body: '{"made":0,"failed":0,"pruned":0,"deferred":0}' },
+  "/internal/cron/bulk-operations": { body: '{"processed":0,"completed":0,"canceled":0,"failed":0}' },
   "/internal/outbox/deliver": { body: '{"claimed":0,"delivered":0,"failed":0}' },
   "/internal/email/deliver": { body: '{"claimed":0,"sent":0,"skipped":0,"failed":0}' },
   "/internal/serverevents/dispatch": { body: '{"configured":0,"examined":0,"sent":0,"skipped":0,"failed":0}' },
@@ -74,7 +76,7 @@ const good = (): Record<string, Reply> => ({
   "/internal/governance/deliver-outcomes": { body: '{"enabled":false,"claimed":0,"delivered":0,"retrying":0,"refused":0}' },
 });
 /** Every route the script calls, in its order (and every cron route of vercel.json: src/ops/cron-coverage.test.ts holds the two together). */
-const ROUTES = ["/internal/cron/replay-stripe-events", "/internal/cron/sync-tracking", "/internal/cron/sweep-checkouts", "/internal/cron/sweep-tax", "/internal/cron/reconcile-stripe", "/internal/cron/publish-scheduled", "/internal/outbox/deliver", "/internal/email/deliver", "/internal/serverevents/dispatch", "/internal/cron/deliver-modules", "/internal/webhooks/deliver", "/internal/abandoned/queue", "/internal/markets/refresh-rates", "/internal/governance/deliver-outcomes"];
+const ROUTES = ["/internal/cron/replay-stripe-events", "/internal/cron/sync-tracking", "/internal/cron/sweep-checkouts", "/internal/cron/sweep-tax", "/internal/cron/reconcile-stripe", "/internal/cron/publish-scheduled", "/internal/cron/store-backups", "/internal/cron/bulk-operations", "/internal/outbox/deliver", "/internal/email/deliver", "/internal/serverevents/dispatch", "/internal/cron/deliver-modules", "/internal/webhooks/deliver", "/internal/abandoned/queue", "/internal/markets/refresh-rates", "/internal/governance/deliver-outcomes"];
 const env = (extra: Record<string, string> = {}) => ({ PREVIEW_API_URL: preview, CRON_SECRET: CRON, VERCEL_AUTOMATION_BYPASS_SECRET_API: BYPASS, ...extra });
 
 describe("preview-cron.sh", () => {
@@ -153,6 +155,25 @@ describe("preview-cron.sh", () => {
     assert.equal((await run(env())).code, 0);
   });
 
+  test("fails when scheduled store backups could not make a snapshot, and fails closed on an answer without the counts", async () => {
+    for (const body of ['{"made":0,"failed":1,"pruned":0,"deferred":0}', "{}"]) {
+      replies = { ...good(), "/internal/cron/store-backups": { body } }; seen = [];
+      assert.equal((await run(env())).code, 1, body);
+      assert.equal(seen.length, ROUTES.length);
+    }
+    replies = { ...good(), "/internal/cron/store-backups": { body: '{"made":2,"failed":0,"pruned":1,"deferred":0}' } };
+    assert.equal((await run(env())).code, 0);
+  });
+
+  test("the bulk operation worker fails closed on an answer without its counts, and an operation that ended failed is not the route's failure", async () => {
+    for (const reply of [{ body: "{}" }, { body: '{"processed":"1","failed":0}' }, { status: 500, body: "{}" }]) {
+      replies = { ...good(), "/internal/cron/bulk-operations": reply }; seen = [];
+      assert.equal((await run(env())).code, 1, reply.body);
+      assert.equal(seen.length, ROUTES.length);
+    }
+    replies = { ...good(), "/internal/cron/bulk-operations": { body: '{"processed":2,"completed":1,"canceled":0,"failed":1}' } };
+    assert.equal((await run(env())).code, 0);
+  });
   test("fails when the sweep leaves a checkout unresolved", async () => {
     replies = { ...good(), "/internal/cron/sweep-checkouts": { body: JSON.stringify({ ...CLEAN, unresolved: 2 }) } };
     assert.equal((await run(env())).code, 1);

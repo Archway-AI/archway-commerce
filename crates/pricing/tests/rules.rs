@@ -448,3 +448,117 @@ fn a_negative_balance_and_the_same_card_twice_are_refused() {
     assert_eq!(run(&with_cards(req.clone(), &[("g", -1)]))["error"]["code"], "NEGATIVE_AMOUNT");
     assert_eq!(run(&with_cards(req, &[("g", 100), ("g", 100)]))["error"]["code"], "DUPLICATE_GIFT_CARD");
 }
+
+fn non_discountable_line(id: &str, quantity: i64, unit: i64) -> serde_json::Value {
+    let mut l = line(id, quantity, unit);
+    l["discountable"] = json!(false);
+    l
+}
+
+#[test]
+fn non_discountable_lines_are_excluded_from_all_built_in_discounts() {
+    // Order percentage code on only a non-discountable line: rejected as no entitled items.
+    let out = ok(&request(vec![non_discountable_line("addon", 1, 4000)], &["SAVE20"], vec![percent("SAVE20", 2000)]));
+    assert_eq!(minor(&out["discount_minor"]), 0);
+    assert_eq!(minor(&out["total_minor"]), 4000);
+    assert_eq!(out["discounts"][0]["applicable"], false);
+    assert_eq!(out["discounts"][0]["reason"], "DISCOUNT_NO_ENTITLED_LINE_ITEMS");
+
+    // Product automatic discount explicitly targeting the non-discountable product: still excluded.
+    let mut on_product = percent("ADDON50", 5000);
+    on_product["class"] = json!("product");
+    on_product["applies_to"] = json!("products");
+    on_product["product_ids"] = json!(["p-addon"]);
+    on_product["method"] = json!("automatic");
+    let out = ok(&request(vec![non_discountable_line("addon", 2, 2500)], &[], vec![on_product]));
+    assert_eq!(minor(&out["discount_minor"]), 0);
+    assert_eq!(out["lines"][0]["allocations"], json!([]));
+
+    // Mixed cart with order percentage code: discount falls ONLY on the discountable line.
+    let out = ok(&request(
+        vec![non_discountable_line("addon", 1, 4000), line("book", 1, 2000)],
+        &["SAVE20"],
+        vec![percent("SAVE20", 2000)],
+    ));
+    assert_eq!(minor(&out["discount_minor"]), 400);
+    assert_eq!(minor(&out["lines"][0]["total_minor"]), 4000);
+    assert_eq!(out["lines"][0]["allocations"], json!([]));
+    assert_eq!(minor(&out["lines"][1]["total_minor"]), 1600);
+
+    // Mixed cart with fixed-amount code larger than the discountable line: capped to the discountable line only.
+    let out = ok(&request(
+        vec![non_discountable_line("addon", 1, 4000), line("book", 1, 2000)],
+        &["OFF50"],
+        vec![fixed("OFF50", 5000, "USD")],
+    ));
+    assert_eq!(minor(&out["discount_minor"]), 2000);
+    assert_eq!(minor(&out["lines"][0]["total_minor"]), 4000);
+    assert_eq!(minor(&out["lines"][1]["total_minor"]), 0);
+
+    // Buy-X-Get-Y automatic discount: non-discountable line cannot qualify as buy or get unit.
+    let bogo = json!({
+        "id": "bogo", "method": "automatic", "title": "BOGO", "kind": "buy_x_get_y", "class": "product",
+        "buy_quantity": 1, "get_quantity": 1, "basis_points": 10_000, "combines_with": {}
+    });
+    let out = ok(&request(vec![non_discountable_line("addon", 2, 1000), line("book", 1, 2000)], &[], vec![bogo]));
+    assert_eq!(minor(&out["discount_minor"]), 0);
+
+    // Minimum subtotal counts only eligible discountable lines.
+    let mut min_code = percent("SAVE20", 2000);
+    min_code["minimum_subtotal_minor"] = json!("5000");
+    let out = ok(&request(
+        vec![non_discountable_line("addon", 1, 4000), line("book", 1, 2000)],
+        &["SAVE20"],
+        vec![min_code],
+    ));
+    assert_eq!(out["discounts"][0]["reason"], "DISCOUNT_PURCHASE_NOT_IN_RANGE");
+
+    // Unlike gift cards, a gift card tender MAY pay for a non-discountable regular product.
+    let out = ok(&with_cards(
+        request(vec![non_discountable_line("addon", 1, 4000)], &[], vec![]),
+        &[("g", 5000)],
+    ));
+    assert_eq!(minor(&out["gift_card_minor"]), 4000);
+    assert_eq!(minor(&out["payable_minor"]), 0);
+
+    // Free shipping threshold alignment between judge() and apply_discounts():
+    // a non-discountable physical product counts toward free-shipping subtotal/quantity minimums
+    // while its own item price remains undiscounted.
+    let fs = json!({
+        "id": "fs", "method": "code", "code": "SHIP50", "kind": "free_shipping", "class": "shipping",
+        "minimum_subtotal_minor": "5000", "minimum_quantity": 2,
+        "combines_with": { "product": true, "order": true, "shipping": false }
+    });
+    let mut fs_req = request(
+        vec![non_discountable_line("addon", 1, 4000), line("book", 1, 2000)],
+        &["SHIP50"],
+        vec![fs.clone()],
+    );
+    fs_req["shipping"] = json!({ "fallback_flat_minor": "900" });
+    let out = ok(&fs_req);
+    assert_eq!(out["discounts"][0]["applicable"], true);
+    assert_eq!(minor(&out["shipping_discount_minor"]), 900);
+    assert_eq!(minor(&out["shipping_minor"]), 0);
+    assert_eq!(minor(&out["discount_minor"]), 0);
+
+    // And when a combined order discount drops the post-discount cart total below the free-shipping threshold,
+    // apply_discounts() still rejects free shipping cleanly.
+    let mut order_off = percent("SAVE20", 2000);
+    order_off["combines_with"] = json!({ "product": true, "order": true, "shipping": true });
+    let mut fs_drop = json!({
+        "id": "fs", "method": "code", "code": "SHIP58", "kind": "free_shipping", "class": "shipping",
+        "minimum_subtotal_minor": "5800",
+        "combines_with": { "product": true, "order": true, "shipping": false }
+    });
+    let mut drop_req = request(
+        vec![non_discountable_line("addon", 1, 4000), line("book", 1, 2000)],
+        &["SAVE20", "SHIP58"],
+        vec![order_off, fs_drop.take()],
+    );
+    drop_req["shipping"] = json!({ "fallback_flat_minor": "900" });
+    let out = ok(&drop_req);
+    assert_eq!(minor(&out["discount_minor"]), 400); // 20% of 2000 only -> item_total 5600 < 5800
+    assert_eq!(out["discounts"][1]["applicable"], false);
+    assert_eq!(out["discounts"][1]["reason"], "DISCOUNT_PURCHASE_NOT_IN_RANGE");
+    assert_eq!(minor(&out["shipping_discount_minor"]), 0);
+}

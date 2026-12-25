@@ -1,11 +1,8 @@
-// Signifyd API v3 through FraudProviderPort (payments Wave 2 ADR §3.4). Native fetch, HTTP Basic with the team API key, an AbortSignal
-// deadline on every call, writes never retried. The webhook verifier checks `X-SIGNIFYD-SEC-HMAC-SHA256` (Base64 HMAC-SHA256 of the raw body
-// keyed by the team API key, V-S2 docs-confirmed) with timingSafeEqual on equal-length buffers, then keeps only the case id, decision,
-// guarantee, claim, score, closed reason codes and revision. The case id is the checkout id Commerce sent as Signifyd's `orderId`, stable
-// across the pre-auth checkout event and the post-auth sale.
-//
-// Vendor facts still open (V-S1): event paths other than checkouts and sales, the claims and decision-lookup paths, and the guarantee and
-// claim vocabularies. FakeSignifyd encodes the values below; a recorded sandbox trace must pin them before a shop is enabled.
+// Signifyd API v3 through FraudProviderPort (payments Wave 2 ADR §3.4), aligned to Signifyd API 3.0 OpenAPI. Native fetch, HTTP Basic with
+// the team API key, an AbortSignal deadline on every call, writes never retried. The webhook verifier checks `X-SIGNIFYD-SEC-HMAC-SHA256`
+// (Base64 HMAC-SHA256 of the raw body keyed by the team API key) with timingSafeEqual on equal-length buffers, then keeps only the case id,
+// decision, guarantee, claim, score, closed reason codes and revision. The case id is the checkout id Commerce sent as Signifyd's `orderId`,
+// stable across the pre-auth checkout event and the post-auth sale.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { CallOptions } from "../checkout/stripe.ts";
 import { currency } from "../money/currencies.ts";
@@ -23,22 +20,69 @@ export const SIGNIFYD_PATHS = {
   checkout: "/orders/events/checkouts",
   sale: "/orders/events/sales",
   fulfillment: "/orders/events/fulfillments",
-  return: "/orders/events/returns",
-  cancellation: "/orders/events/cancellations",
-  claim: "/claims",
-  decision: (caseId: string) => `/decisions/${encodeURIComponent(caseId)}`,
+  return: "/orders/events/returns/records",
+  cancellation: "/orders/events/fulfillments",
+  claim: "/orders/events/chargebacks",
+  decision: (orderId: string) => `/orders/${encodeURIComponent(orderId)}/decision`,
 } as const;
 
 export type SignifydOptions = { apiKey: string; environment: "sandbox" | "production"; transport?: Transport; env?: NodeJS.ProcessEnv };
 
-const ACTIONS: Record<string, FraudDecision> = { ACCEPT: "approve", HOLD: "review", PENDING: "review", REJECT: "decline" };
+const ACTIONS: Record<string, FraudDecision> = {
+  ACCEPT: "approve", ALLOW: "approve",
+  HOLD: "review", PENDING: "review", CHALLENGE: "review", STEP_UP: "review", ALERT: "review", FLAG: "review", CREDIT: "review",
+  REJECT: "decline", DENY: "decline",
+};
 const GUARANTEES: Record<string, GuaranteeDisposition> = {
   APPROVED: "approved", DECLINED: "declined", PENDING: "pending", SUBMITTED: "submitted", WON: "won", LOST: "lost",
 };
 
-/** `ACCEPT → approve`, `HOLD`/pending → `review`, `REJECT → decline`. Anything unknown is `review`, never `approve`. */
+/** Maps Signifyd v3 CheckpointAction to FraudDecision. Anything unknown is `review`, never `approve`. */
 export const signifydDecision = (action: unknown): FraudDecision => (typeof action === "string" && ACTIONS[action.toUpperCase()]) || "review";
 export const signifydGuarantee = (value: unknown): GuaranteeDisposition | null => (typeof value === "string" && GUARANTEES[value.toUpperCase()]) || null;
+
+function hasCoverageAmount(slot: unknown): boolean {
+  if (!slot || typeof slot !== "object" || Array.isArray(slot)) return false;
+  const amount = (slot as Record<string, unknown>).amount;
+  return typeof amount === "number" && Number.isFinite(amount) && amount > 0;
+}
+
+/** Extracts guarantee disposition from Signifyd v3 `coverage` or legacy `guarantee`. */
+export function signifydCoverage(coverage: unknown, legacyGuarantee: unknown, decision?: FraudDecision | null): GuaranteeDisposition | null {
+  const direct = signifydGuarantee(legacyGuarantee);
+  if (direct) return direct;
+  if (!coverage || typeof coverage !== "object" || Array.isArray(coverage)) return null;
+  const c = coverage as Record<string, unknown>;
+  if (hasCoverageAmount(c.allChargebacks) || hasCoverageAmount(c.fraudChargebacks) || hasCoverageAmount(c.inrChargebacks)) return "approved";
+  if (decision === "decline") return "declined";
+  if (decision === "review") return "pending";
+  return null;
+}
+
+function claimDisposition(status: unknown, disposition: unknown): GuaranteeDisposition | null {
+  const s = typeof status === "string" ? status.toUpperCase() : "";
+  const d = typeof disposition === "string" ? disposition.toUpperCase() : "";
+  if (s === "CLOSED") {
+    if (d === "APPROVED") return "won";
+    if (d === "DECLINED") return "lost";
+    return null;
+  }
+  if (s === "PENDING" || s === "NEED_MORE_INFO") return "submitted";
+  if (s === "CANCELLED") return "declined";
+  return signifydGuarantee(status);
+}
+
+function claimIdOf(value: unknown): string | null {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+  return null;
+}
+
+function priceNumber(minor: bigint, code: string): number {
+  const n = Number(fromMinor(minor, code));
+  if (!Number.isFinite(n)) throw new Error("Invalid price");
+  return n;
+}
 
 export function signifydAccountRef(apiKey: string): string {
   return "signifyd-key-sha256:" + createHash("sha256").update("archway:signifyd:account-ref:v1:").update(apiKey).digest("hex").slice(0, 24);
@@ -75,19 +119,25 @@ export function verifySignifydWebhook(
     const caseId = body.orderId;
     if (typeof caseId !== "string" || !caseId) return { ok: false, reason: "malformed" };
     const decision = body.decision === undefined || body.decision === null ? null : object(body.decision);
-    const claim = body.claim === undefined || body.claim === null ? null : object(body.claim);
+    const caseSummary = body.chargebackCaseSummary === undefined || body.chargebackCaseSummary === null ? null : object(body.chargebackCaseSummary);
+    const claimSummary = caseSummary?.claimSummary !== undefined && caseSummary.claimSummary !== null ? object(caseSummary.claimSummary) : null;
+    const legacyClaim = body.claim === undefined || body.claim === null ? null : object(body.claim);
+    const claim = claimSummary ?? legacyClaim;
     if (!decision && !claim) return { ok: false, reason: "malformed" };
-    const revision = claim ? ISO(claim.updatedAt) : ISO(decision!.createdAt);
+    const revision = claim ? ISO(claim.updatedAt ?? body.updatedAt ?? body.createdAt) : ISO(decision!.createdAt);
     const action = decision ? String(decision.checkpointAction ?? "") : "";
-    const claimId = claim ? (typeof claim.claimId === "string" && claim.claimId ? claim.claimId : null) : null;
+    const claimId = claim ? claimIdOf(claim.signifydClaimId ?? claim.claimId) : null;
     if (claim && !claimId) return { ok: false, reason: "malformed" };
-    const guarantee = claim ? signifydGuarantee(claim.status) : signifydGuarantee(body.guarantee);
+    const normalizedDecision = decision ? signifydDecision(decision.checkpointAction) : null;
+    const guarantee = claim
+      ? claimDisposition(claim.status, claim.disposition)
+      : signifydCoverage(body.coverage, body.guarantee, normalizedDecision);
     const eventId = typeof body.eventId === "string" && body.eventId
       ? body.eventId
-      : "sig:" + createHash("sha256").update(JSON.stringify([caseId, action, claimId, claim?.status ?? null, revision])).digest("hex");
+      : "sig:" + createHash("sha256").update(JSON.stringify([caseId, action, claimId, claim?.status ?? null, claim?.disposition ?? null, revision])).digest("hex");
     return { ok: true, fact: {
       provider: "signifyd", eventId, caseId,
-      decision: decision ? signifydDecision(decision.checkpointAction) : null,
+      decision: normalizedDecision,
       guarantee, claimId, providerRevision: revision,
       score: decision ? finiteScore(decision.score) : null,
       reasonCodes: decision ? closedReasonCodes([decision.checkpointActionReason]) : [],
@@ -120,23 +170,37 @@ export function signifydFraudProvider(options: SignifydOptions): FraudProviderPo
     if (!p.key || !p.checkoutId || p.amount.minor < 0n || !p.lines.length) return null;
     if (p.lines.some(l => !Number.isSafeInteger(l.quantity) || l.quantity <= 0 || l.unitMinor < 0n)) return null;
     const ship = address(p.shipping);
+    const username = p.buyer.email ?? p.buyer.phone;
+    const transaction: Json = preAuth
+      ? {
+          paymentMethod: "CREDIT_CARD",
+          gateway: p.paymentSignals.gateway,
+          amount: priceNumber(p.amount.minor, code),
+          currency: code,
+          checkoutPaymentDetails: { cardBin: p.paymentSignals.bin, cardLast4: p.paymentSignals.last4, billingAddress: address(p.billing) },
+        }
+      : {
+          transactionId: p.paymentSignals.providerPaymentId ?? p.checkoutId,
+          gateway: p.paymentSignals.gateway,
+          paymentMethod: "CREDIT_CARD",
+          gatewayStatusCode: "SUCCESS",
+          amount: priceNumber(p.amount.minor, code),
+          currency: code,
+          checkoutPaymentDetails: { cardBin: p.paymentSignals.bin, cardLast4: p.paymentSignals.last4, billingAddress: address(p.billing) },
+          verifications: { avsResponseCode: p.paymentSignals.avs, cvvResponseCode: p.paymentSignals.cvv },
+        };
     return {
       orderId: p.checkoutId,
       ...(preAuth ? { checkoutId: p.checkoutId } : {}),
       device: { clientIpAddress: p.buyerIp, sessionId: p.deviceSessionId },
       purchase: {
-        createdAt: p.createdAt, orderChannel: "WEB", totalPrice: fromMinor(p.amount.minor, code), currency: code,
+        createdAt: p.createdAt, orderChannel: "WEB", totalPrice: priceNumber(p.amount.minor, code), currency: code,
         confirmationEmail: p.buyer.email, confirmationPhone: p.buyer.phone,
-        products: p.lines.map(l => ({ itemName: l.title, itemId: l.sku, itemQuantity: l.quantity, itemPrice: fromMinor(l.unitMinor, code) })),
+        products: p.lines.map(l => ({ itemName: l.title, itemId: l.sku, itemQuantity: l.quantity, itemPrice: priceNumber(l.unitMinor, code) })),
         shipments: ship ? [{ destination: { fullName: p.shipping?.name ?? null, address: ship } }] : [],
       },
-      userAccount: { email: p.buyer.email, phone: p.buyer.phone },
-      transactions: [{
-        transactionId: p.paymentSignals.providerPaymentId, gateway: p.paymentSignals.gateway, paymentMethod: "CREDIT_CARD",
-        gatewayStatusCode: preAuth ? "PENDING" : "SUCCESS", amount: fromMinor(p.amount.minor, code), currency: code,
-        checkoutPaymentDetails: { cardBin: p.paymentSignals.bin, cardLast4: p.paymentSignals.last4, billingAddress: address(p.billing) },
-        verifications: { avsResponseCode: p.paymentSignals.avs, cvvResponseCode: p.paymentSignals.cvv },
-      }],
+      ...(username ? { userAccount: { username, email: p.buyer.email, phone: p.buyer.phone } } : {}),
+      transactions: [transaction],
     };
   }
 
@@ -144,9 +208,10 @@ export function signifydFraudProvider(options: SignifydOptions): FraudProviderPo
     if (value.orderId !== caseId) throw new Error("Case mismatch");
     const decision = object(value.decision);
     if (typeof decision.checkpointAction !== "string") throw new Error("Invalid decision");
+    const normalized = signifydDecision(decision.checkpointAction);
     return {
-      caseId, decision: signifydDecision(decision.checkpointAction), score: finiteScore(decision.score),
-      guarantee: signifydGuarantee(value.guarantee), reasonCodes: closedReasonCodes([decision.checkpointActionReason]),
+      caseId, decision: normalized, score: finiteScore(decision.score),
+      guarantee: signifydCoverage(value.coverage, value.guarantee, normalized), reasonCodes: closedReasonCodes([decision.checkpointActionReason]),
     };
   }
 
@@ -169,26 +234,55 @@ export function signifydFraudProvider(options: SignifydOptions): FraudProviderPo
     submitSale: (p, o) => evaluate(SIGNIFYD_PATHS.sale, p, false, o),
     async recordFulfillment(p, o) {
       if (!p.key || !p.caseId || !p.fulfillmentId) return invalid;
-      return event(SIGNIFYD_PATHS.fulfillment, { orderId: p.caseId, fulfillments: [{
-        fulfillmentId: p.fulfillmentId, shipmentStatus: "SHIPPED", carrier: p.carrier, trackingNumbers: p.tracking ? [p.tracking] : [],
-      }] }, o);
+      return event(SIGNIFYD_PATHS.fulfillment, {
+        orderId: p.caseId,
+        fulfillmentStatus: "COMPLETE",
+        fulfillments: [{
+          shipmentId: p.fulfillmentId,
+          shipmentStatus: "IN_TRANSIT",
+          ...(p.carrier ? { carrier: p.carrier } : {}),
+          trackingNumbers: p.tracking ? [p.tracking] : [],
+        }],
+      }, o);
     },
     async recordReturn(p, o) {
       let code: string;
       try { code = currency(p.amount.currency).code; } catch { return invalid; }
       if (!p.key || !p.caseId || !p.refundId || p.amount.minor <= 0n) return invalid;
-      return event(SIGNIFYD_PATHS.return, { orderId: p.caseId, returnId: p.refundId, refund: { amount: fromMinor(p.amount.minor, code), currency: code } }, o);
+      return event(SIGNIFYD_PATHS.return, {
+        orderId: p.caseId,
+        returnId: p.refundId,
+        returnStatus: "REFUNDED",
+        refund: { amount: priceNumber(p.amount.minor, code), currency: code, method: "ORIGINAL_PAYMENT_INSTRUMENT" },
+      }, o);
     },
     async recordCancellation(p, o) {
       if (!p.key || !p.caseId) return invalid;
-      return event(SIGNIFYD_PATHS.cancellation, { orderId: p.caseId }, o);
+      return event(SIGNIFYD_PATHS.cancellation, { orderId: p.caseId, fulfillmentStatus: "CANCELED", fulfillments: [] }, o);
     },
     async submitClaim(p, o) {
       if (!p.key || !p.caseId || !p.disputeId || !p.reason.trim()) return invalid;
-      const result = await post(SIGNIFYD_PATHS.claim, { orderId: p.caseId, chargebackRef: p.disputeId, reason: p.reason }, o);
+      let amountField: { amount: number; currencyCode: string } | undefined;
+      if (p.amount) {
+        let code: string;
+        try { code = currency(p.amount.currency).code; } catch { return invalid; }
+        if (p.amount.minor <= 0n) return invalid;
+        amountField = { amount: priceNumber(p.amount.minor, code), currencyCode: code };
+      }
+      const result = await post(SIGNIFYD_PATHS.claim, {
+        orderId: p.caseId,
+        chargebackId: p.disputeId,
+        chargeback: {
+          ...(amountField ? { amount: amountField } : {}),
+          reason: { processorReasonDescription: p.reason.trim() },
+        },
+      }, o);
       if (!result.ok) return result;
-      const claimId = result.value.claimId;
-      if (typeof claimId !== "string" || !claimId || result.value.orderId !== p.caseId) return malformed;
+      const summary = result.value.chargebackCaseSummary && typeof result.value.chargebackCaseSummary === "object"
+        ? (result.value.chargebackCaseSummary as Record<string, unknown>).claimSummary as Record<string, unknown> | undefined
+        : undefined;
+      const claimId = claimIdOf(summary?.signifydClaimId ?? summary?.claimId ?? result.value.claimId);
+      if (!claimId || result.value.orderId !== p.caseId) return malformed;
       return { ok: true, value: { claimId } };
     },
     async retrieve(p, o) {

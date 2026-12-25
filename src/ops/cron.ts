@@ -1,9 +1,11 @@
 // Routes for the scheduler. Each one needs `Authorization: Bearer $CRON_SECRET`. Vercel Cron sends it with GET; POST serves other schedulers (scripts/docker-cron.ts).
 import { sweepAuthorizations } from "../orders/authorization-expiry.ts";
+import { sweepPostPurchaseOffers } from "../checkout/post-purchase.ts";
 import { syncGatewayBatches } from "../payments/gateway-finance.ts";
 import { sweepLandedCost } from "../landed-cost/worker.ts";
 import { pollBraintreeTransactions, isBraintreeGateway } from "../payments/braintree-poller.ts";
 import { runDueMitCycles } from "../subscriptions/mit-scheduler.ts";
+import { runDuePaymentSchedules } from "../orders/deferred-balance.ts";
 import { settlementTax } from "../tax/operations.ts";
 import { Hono } from "hono";
 import type { CheckoutDeps } from "../checkout/config.ts";
@@ -24,12 +26,15 @@ import { shopCronDeadline } from "./shop-schedule.ts";
 import type { ShopCronBindings } from "./shop-schedule.ts";
 import type { EmailDeps } from "../email/config.ts";
 import { syncScheduledTracking, syncShopTracking } from "./tracking-sync-worker.ts";
+import { runDueBackups } from "./backups.ts";
+import type { BackupDeps } from "./backups.ts";
 
 export const TRACKING_CRON_PATH = "/internal/cron/sync-tracking";
 export const REPLAY_CRON_PATH = "/internal/cron/replay-stripe-events";
 export const RECONCILE_CRON_PATH = "/internal/cron/reconcile-stripe";
+export const BACKUPS_CRON_PATH = "/internal/cron/store-backups";
 
-export function cronRoutes(db: Db, deps: CheckoutDeps, secret: string | undefined = process.env.CRON_SECRET, email?: EmailDeps, env?: NodeJS.ProcessEnv) {
+export function cronRoutes(db: Db, deps: CheckoutDeps, secret: string | undefined = process.env.CRON_SECRET, email?: EmailDeps, env?: NodeJS.ProcessEnv, backups?: () => BackupDeps) {
   const app = new Hono<{ Bindings: ShopCronBindings }>();
 
   app.use("/internal/cron/*", async (c, next) => {
@@ -65,6 +70,10 @@ export function cronRoutes(db: Db, deps: CheckoutDeps, secret: string | undefine
     const recordFailure = (error: unknown) => { failures.push(error); };
     if (deps.paymentsShop) await sweepAuthorizations(db, deps.paymentsShop, { checkout: deps, stripe: deps.stripe, deadline }).catch(recordFailure);
     if (deps.paymentsShop) await sweepLandedCost(db, deps.paymentsShop, deadline).catch(recordFailure);
+    // One-click post-purchase accepts whose request died between the reserve and the settle: closed from what Stripe holds for them.
+    if (deps.paymentsShop) await sweepPostPurchaseOffers(db, deps.paymentsShop, deps).catch(recordFailure);
+    // Pre-order balances that are due: charged off session with the card the checkout saved, or left with a payment link (src/orders/deferred-balance.ts).
+    if (deps.paymentsShop && deps.stripe) await runDuePaymentSchedules(db, { stripe: deps.stripe, pay: deps }, deps.paymentsShop).catch(recordFailure);
     if (deps.paymentsShop && deps.registry) {
       const until = deadline ?? Date.now() + 50_000;
       const gateways = await deps.scheduledRegistry?.(db, deps.paymentsShop) ?? deps.registry(deps.paymentsShop);
@@ -112,6 +121,15 @@ export function cronRoutes(db: Db, deps: CheckoutDeps, secret: string | undefine
 
   // Tells the storefront that an item with a publish time has gone live, so it revalidates its caches (src/ops/publish-job.ts). `failed` above 0 is an alert.
   app.on(["GET", "POST"], "/internal/cron/publish-scheduled", async (c) => c.json(await announceScheduledPublishing(db, new Date(), deps.paymentsShop, c.env?.[shopCronDeadline])));
+
+  // Scheduled store backups (db/0897, src/ops/backups.ts): each shop whose schedule is on and due gets one snapshot, and expired snapshots are pruned.
+  // Called hourly; the schedule row is the claim, so a second or overlapping call in the same window makes nothing. `failed` above 0 is an alert;
+  // `deferred` counts the shops this call ran out of time for, which the next call starts with. 503 when this deployment has no backup storage wired in.
+  app.on(["GET", "POST"], BACKUPS_CRON_PATH, async (c) => {
+    if (!backups) return c.json({ error: "store backups are not configured on this deployment" }, 503);
+    const deadline = c.env?.[shopCronDeadline] ?? Date.now() + 50_000;
+    return c.json(await runDueBackups(db, backups(), { onlyOrgId: deps.paymentsShop, deadline }));
+  });
 
   return app;
 }

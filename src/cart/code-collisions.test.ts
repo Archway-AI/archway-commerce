@@ -4,9 +4,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import pg from "pg";
-import { sessionObject, stripeEvent } from "../checkout/test-support.ts";
+import { sessionObject, stripeEvent, usedCount as discountUsedCount } from "../checkout/test-support.ts";
 import { carts, checkouts, discountCodes, discountRedeemCodes, orderDiscounts, orders } from "../db/schema.ts";
 import { setLogSink } from "../ops/log.ts";
 import { deliver, world } from "../subscriptions/test-support.ts";
@@ -50,8 +50,11 @@ describe("two spellings of one code, and two codes of one discount, in one cart"
   };
   const send = async (type: string, checkout: typeof checkouts.$inferSelect) => assert.equal((await deliver(w.app, w.shop.orgId, stripeEvent(type,
     sessionObject({ checkoutId: checkout.id, orgId: w.shop.orgId, sessionId: checkout.stripeSessionId!, amountTotal: Number(checkout.totalMinor) })))).status, 200);
-  const usedCount = async (code: string) => (await w.t.db.select({ n: discountCodes.usedCount }).from(discountCodes).where(and(eq(discountCodes.orgId, w.shop.orgId), eq(discountCodes.code, code))))[0]?.n
-    ?? (await w.t.db.select({ n: discountRedeemCodes.usedCount }).from(discountRedeemCodes).where(and(eq(discountRedeemCodes.orgId, w.shop.orgId), eq(discountRedeemCodes.code, code))))[0]?.n;
+  const usedCount = async (code: string) => {
+    const [first] = await w.t.db.select({ id: discountCodes.id }).from(discountCodes).where(and(eq(discountCodes.orgId, w.shop.orgId), eq(discountCodes.code, code)));
+    if (first) return discountUsedCount(w.t.db, w.shop.orgId, code);
+    return (await w.t.db.select({ n: discountRedeemCodes.usedCount }).from(discountRedeemCodes).where(and(eq(discountRedeemCodes.orgId, w.shop.orgId), eq(discountRedeemCodes.code, code))))[0]?.n;
+  };
   const brokenInvariants = async () => {
     const sqlText = readFileSync(new URL("../../scripts/check-invariants.sql", import.meta.url), "utf8");
     return (await w.t.pool.query(sqlText)).rows.filter((r: Record<string, string>) => Object.values(r)[0]?.startsWith("discount_"));
@@ -67,9 +70,11 @@ describe("two spellings of one code, and two codes of one discount, in one cart"
     const recorded = await w.t.db.select().from(orderDiscounts).where(and(eq(orderDiscounts.orgId, w.shop.orgId), eq(orderDiscounts.orderId, order.id)));
     return { cart, checkout, order, recorded: recorded.map((d) => [d.code, d.amountMinor]) };
   };
-  /** The uses counted on all of a discount's codes: its first code and those added in bulk. */
+  /** The uses counted on all of a discount's codes: its first code (base + sharded, db/0878) and those added in bulk. */
   const usesOf = async (discountId: string) => {
-    const [first] = await w.t.db.select({ n: discountCodes.usedCount }).from(discountCodes).where(and(eq(discountCodes.orgId, w.shop.orgId), eq(discountCodes.id, discountId)));
+    const { rows: [first] } = await w.t.db.execute<{ n: number }>(sql`
+      select (d.used_count + coalesce((select sum(s.used_count)::int from base.cm__discount_code_use_shards s where s.org_id = d.org_id and s.discount_id = d.id), 0))::int as n
+      from base.cm__discount_codes d where d.org_id = ${w.shop.orgId} and d.id = ${discountId}`);
     const bulk = await w.t.db.select({ n: discountRedeemCodes.usedCount }).from(discountRedeemCodes).where(and(eq(discountRedeemCodes.orgId, w.shop.orgId), eq(discountRedeemCodes.discountId, discountId)));
     return first.n + bulk.reduce((sum, r) => sum + r.n, 0);
   };

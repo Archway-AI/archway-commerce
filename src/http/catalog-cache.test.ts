@@ -242,7 +242,11 @@ test("bulk publication and stock transactions touching shops in opposite order b
   const a = await seedShop(admin.db);
   const b = await seedShop(admin.db);
   const versions = async () => (await admin.pool.query(
-    "select version::int from base.cm__catalog_versions order by org_id",
+    `select (coalesce(v.version, 0) + coalesce(s.inv_v, 0))::int as version
+       from base.cm__shops sh
+       left join base.cm__catalog_versions v on v.org_id = sh.org_id and v.pending = '0'::xid8
+       left join (select org_id, sum(inventory_v)::bigint as inv_v from base.cm__catalog_version_shards group by org_id) s on s.org_id = sh.org_id
+      order by sh.org_id`,
   )).rows.map(row => row.version);
   const before = await versions();
   const first = await admin.pool.connect();
@@ -306,4 +310,75 @@ test("a late cache fill cannot overwrite a newly committed market price", async 
   lateFill();
   assert.deepEqual(await price("CA"), { amount: "16.25", currencyCode: "CAD" });
   assert.deepEqual(await price("US"), { amount: "10.0", currencyCode: "USD" });
+});
+
+test("db/0879 shards concurrent inventory commits and preserves per-snapshot writer signatures under forced RLS", async (t) => {
+  const { admin, app } = await restrictedTestDatabase(t, "catalog_inv_shards");
+  const shop = await seedShop(admin.db, { stockA: 1000, stockB: 1000 });
+  const hash = createHash("sha256").update("shards-token").digest("hex");
+  await admin.pool.query("update base.cm__shops set storefront_token_sha256 = $2 where org_id = $1", [shop.orgId, hash]);
+
+  // Seed two variants into distinct transactions so we can observe independent concurrent snapshots {A, C} vs {B, C}.
+  const tokenOf = async (client: { query: typeof admin.pool.query }) => (await client.query<{ catalog_version: string }>(
+    "select catalog_version from base.cm_preorg_storefront_token_catalog($1, null)", [hash],
+  )).rows[0].catalog_version;
+
+  const baseBefore = (await admin.pool.query<{ version: string; inv_v: string }>(
+    "select version::text, inventory_v::text as inv_v from base.cm__catalog_versions where org_id = $1 and pending = '0'::xid8",
+    [shop.orgId],
+  )).rows[0];
+
+  const txA = await app.pool.connect();
+  const txB = await app.pool.connect();
+  const snapAC = await admin.pool.connect();
+  const snapBC = await admin.pool.connect();
+  try {
+    // Start two concurrent restricted inventory updates on different variants (A and B).
+    await txA.query("begin");
+    await txA.query("select set_config('app.org_id', $1, true)", [shop.orgId]);
+    await txA.query("update base.cm__inventory_levels set reserved = reserved + 1 where org_id = $1 and variant_id = $2", [shop.orgId, shop.A.id]);
+
+    await txB.query("begin");
+    await txB.query("select set_config('app.org_id', $1, true)", [shop.orgId]);
+    await txB.query("update base.cm__inventory_levels set reserved = reserved + 1 where org_id = $1 and variant_id = $2", [shop.orgId, shop.B.id]);
+
+    // Commit txA first and open a REPEATABLE READ snapshot that sees A (not B).
+    await txA.query("commit");
+    await snapAC.query("begin isolation level repeatable read read only");
+    const verA = await tokenOf(snapAC);
+
+    // Commit txB; snapAC still sees verA, while a fresh snapshot sees both A and B.
+    await txB.query("commit");
+    assert.equal(await tokenOf(snapAC), verA);
+    await snapBC.query("begin isolation level repeatable read read only");
+    const verAB = await tokenOf(snapBC);
+    assert.notEqual(verAB, verA);
+    assert.equal(BigInt(verAB.split("/")[8]), BigInt(verA.split("/")[8]) + 1n);
+    assert.equal(verAB.split("/")[5], verA.split("/")[5], "catalog_v unchanged on inventory-only commits");
+    await snapAC.query("commit");
+    await snapBC.query("commit");
+
+    // 48 concurrent inventory-only commits spread across multiple shards without touching cm__catalog_versions.
+    await Promise.all(Array.from({ length: 48 }, (_, i) => withOrg(shop.orgId, () => app.pool.query(
+      "update base.cm__inventory_levels set reserved = reserved + 1 where org_id = $1 and variant_id = $2",
+      [shop.orgId, i % 2 === 0 ? shop.A.id : shop.B.id],
+    ))));
+    const baseAfter = (await admin.pool.query<{ version: string; inv_v: string }>(
+      "select version::text, inventory_v::text as inv_v from base.cm__catalog_versions where org_id = $1 and pending = '0'::xid8",
+      [shop.orgId],
+    )).rows[0];
+    assert.deepEqual(baseAfter, baseBefore, "inventory-only commits leave base.cm__catalog_versions untouched");
+
+    const { rows: [shardStats] } = await admin.pool.query<{ shards: number; total_v: string }>(
+      "select count(*)::int as shards, sum(inventory_v)::text as total_v from base.cm__catalog_version_shards where org_id = $1",
+      [shop.orgId],
+    );
+    assert.ok(shardStats.shards >= 8, `expected inventory commits across multiple shards, got ${shardStats.shards}`);
+    assert.ok(BigInt(shardStats.total_v) >= 50n, `expected at least 50 sharded inventory bumps, got ${shardStats.total_v}`);
+  } finally {
+    txA.release(true);
+    txB.release(true);
+    snapAC.release(true);
+    snapBC.release(true);
+  }
 });

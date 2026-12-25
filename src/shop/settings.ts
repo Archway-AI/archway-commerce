@@ -167,6 +167,15 @@ export type ShopSettings = Readonly<{
     /** The From header, e.g. `Mock Shop <orders@shop.example>`. */
     from?: string;
     resendApiKey?: string;
+    /** The Svix signing secret of the Resend webhook that reports bounces and complaints (whsec_...). */
+    resendWebhookSecret?: string;
+    /** The shared secret the SES/SNS forwarder sends in X-Archway-Email-Signature for bounce and complaint notices. */
+    sesWebhookSecret?: string;
+    /**
+     * Who sends back-in-stock restock emails: "commerce" (default: Commerce emails waitlisted shoppers) or "external" (Commerce still captures
+     * waitlist signups and emits `variants/in_stock` webhooks, while an external provider such as Archway Campaigns sends the notifications).
+     */
+    backInStockDelivery?: "commerce" | "external";
     smtpHost?: string;
     smtpPort?: string;
     smtpSecurity?: string;
@@ -228,6 +237,29 @@ export type ShopSettings = Readonly<{
      */
     defaultConsentMode?: string;
   }>;
+  agentic: Readonly<{
+    /** Settings > Agentic commerce: whether shopping agents may start and complete checkouts over ACP. "false" turns it off; unset or "true" leaves it on. */
+    acpEnabled?: "true" | "false";
+    /** The largest order total (shop minor units, a positive whole number as text) an agent may check out; unset: no cap. */
+    maxOrderMinor?: string;
+  }>;
+  subscriptions: Readonly<{
+    /**
+     * Which engine owns recurring subscription billing: "commerce" (default: built-in MIT scheduler runs) or "external" (an external engine such as
+     * Archway Subscriptions owns recurring billing, so Commerce's built-in MIT scheduler skips this shop to prevent dual-scheduler double-charges).
+     */
+    billingAuthority?: "commerce" | "external";
+    /**
+     * Optional HTTPS URL of an external subscription self-service portal (such as Archway Subscriptions). When set, `/account/subscriptions`
+     * links shoppers to that portal, renders existing contracts read-only, and rejects local pause/resume/skip mutations with 409.
+     */
+    portalUrl?: string;
+    /**
+     * Additional comma-separated line attribute keys excluded when copying checkout lines onto subscription contracts and renewal orders
+     * (in addition to default single-use `_ephemeral_*`, `_once_*`, `*_nonce`, and `_checkout`/`_fulfillment`/`_order`/`_session` `_binding`/`_token` keys).
+     */
+    nonRecurringLineAttributeKeys?: string;
+  }>;
   serverEvents: Readonly<{
     ga4MeasurementId?: string;
     ga4ApiSecret?: string;
@@ -279,7 +311,7 @@ export const MEDIA_FIELDS = [
 ] as const satisfies readonly (keyof ShopSettings["media"])[];
 
 /** Setting groups that are Archway Commerce's own, with no Shopify equivalent. The settings API lists them so an admin can tag them. */
-export const ARCHWAY_SETTING_GROUPS: readonly (keyof ShopSettings)[] = ["media", "payments", "tax", "braintree", "adyen", "nmi", "authorizenet", "paypal", "avalara", "anrok", "signifyd", "nofraud", "fraud", "shipping", "zonos", "landedCost"];
+export const ARCHWAY_SETTING_GROUPS: readonly (keyof ShopSettings)[] = ["media", "payments", "tax", "subscriptions", "braintree", "adyen", "nmi", "authorizenet", "paypal", "avalara", "anrok", "signifyd", "nofraud", "fraud", "shipping", "zonos", "landedCost"];
 
 const defaultTipPresets = Object.freeze([500, 1000, 1500]);
 const validBps = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 5000;
@@ -352,8 +384,41 @@ export const PAYMENT_SETTING_VALUES: Readonly<Record<string, readonly string[]>>
   "landedCost.allowProviderClassification": ["true", "false"],
   "anrok.environment": ["sandbox", "production"],
   "shipping.shipbobEnvironment": ["sandbox", "production"],
+  "email.backInStockDelivery": ["commerce", "external"],
+  "subscriptions.billingAuthority": ["commerce", "external"],
   ...FRAUD_SETTING_VALUES,
 };
+
+/** Max extra comma-separated line attribute keys in `subscriptions.nonRecurringLineAttributeKeys`. */
+export const MAX_NON_RECURRING_LINE_KEYS = 50;
+
+/** Parses `subscriptions.nonRecurringLineAttributeKeys` into trimmed unique keys (empty when unset). */
+export function parseNonRecurringLineAttributeKeys(value: string | undefined): string[] {
+  if (!value) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of value.split(",")) {
+    const key = part.trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out;
+}
+
+export function isNonRecurringLineAttributeKeys(value: string): boolean {
+  if (!value.trim() || value.length > 2000 || /[\u0000-\u001f\u007f]/.test(value)) return false;
+  const parts = value.split(",").map((part) => part.trim());
+  if (!parts.length || parts.length > MAX_NON_RECURRING_LINE_KEYS) return false;
+  return parts.every((key) => key.length >= 1 && key.length <= 200);
+}
+
+/** Valid external subscription portal URL: HTTPS without credentials, fragment, surrounding whitespace or control characters. */
+export function isSubscriptionPortalUrl(value: string): boolean {
+  if (!value || value !== value.trim() || value.length > 2048 || /[\u0000-\u001f\u007f]/.test(value)) return false;
+  const url = URL.parse(value);
+  return Boolean(url && url.protocol === "https:" && !url.username && !url.password && !url.hash);
+}
 export const isFraudPreAuthTimeoutMs = (value: string) => /^[1-9][0-9]{2,3}$/.test(value) && Number(value) >= 300 && Number(value) <= 3000;
 /**
  * An Adyen live endpoint prefix: one lowercase hostname label. The engine builds the live endpoint from adapter constants around it, so nothing a
@@ -397,7 +462,8 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv): ShopSettings {
     shipping: {},
     stripe: stripeSettingsFromEnv(env),
     email: {
-      provider: env.EMAIL_PROVIDER, from: env.EMAIL_FROM, resendApiKey: env.RESEND_API_KEY,
+      provider: env.EMAIL_PROVIDER, from: env.EMAIL_FROM, resendApiKey: env.RESEND_API_KEY, resendWebhookSecret: env.RESEND_WEBHOOK_SECRET, sesWebhookSecret: env.SES_WEBHOOK_SECRET,
+      backInStockDelivery: knownValue("email.backInStockDelivery", env.EMAIL_BACK_IN_STOCK_DELIVERY) as "commerce" | "external" | undefined,
       smtpHost: env.SMTP_HOST, smtpPort: env.SMTP_PORT, smtpSecurity: env.SMTP_SECURITY, smtpUser: env.SMTP_USER, smtpPassword: env.SMTP_PASSWORD,
     },
     urls: { publicUrl: env.ARCHWAY_PUBLIC_URL, storefrontUrl: env.ARCHWAY_STOREFRONT_URL, storefrontOrigin: env.STOREFRONT_ORIGIN, shopDomain: env.ARCHWAY_SHOP_DOMAIN, checkoutUrl: env.ARCHWAY_CHECKOUT_URL, cartUrl: env.ARCHWAY_CART_URL },
@@ -412,6 +478,14 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv): ShopSettings {
     },
     abandoned: { afterHours: env.ABANDONED_CHECKOUT_AFTER_HOURS },
     privacy: { defaultConsentMode: undefined },
+    agentic: { acpEnabled: undefined, maxOrderMinor: undefined },
+    subscriptions: {
+      billingAuthority: knownValue("subscriptions.billingAuthority", env.SUBSCRIPTIONS_BILLING_AUTHORITY) as "commerce" | "external" | undefined,
+      portalUrl: env.SUBSCRIPTIONS_PORTAL_URL !== undefined && isSubscriptionPortalUrl(env.SUBSCRIPTIONS_PORTAL_URL) ? env.SUBSCRIPTIONS_PORTAL_URL : undefined,
+      nonRecurringLineAttributeKeys: env.SUBSCRIPTIONS_NON_RECURRING_LINE_ATTRIBUTES !== undefined && isNonRecurringLineAttributeKeys(env.SUBSCRIPTIONS_NON_RECURRING_LINE_ATTRIBUTES)
+        ? parseNonRecurringLineAttributeKeys(env.SUBSCRIPTIONS_NON_RECURRING_LINE_ATTRIBUTES).join(",")
+        : undefined,
+    },
     serverEvents: {
       ga4MeasurementId: env.GA4_MEASUREMENT_ID, ga4ApiSecret: env.GA4_API_SECRET, metaPixelId: env.META_PIXEL_ID, metaCapiToken: env.META_CAPI_TOKEN,
       tiktokPixelCode: env.TIKTOK_PIXEL_CODE, tiktokEventsToken: env.TIKTOK_EVENTS_TOKEN, segmentWriteKey: env.SEGMENT_WRITE_KEY,
@@ -518,6 +592,36 @@ export function useSettingsSource(next: SettingsSource): () => void {
   return () => { source = previous; };
 }
 
+/** Reads a single plain shop setting without opening sealed shop secrets or DEKs. Safe inside transactions and background workers. */
+async function readPlainShopSetting(db: Queryable, orgId: string, name: string): Promise<string | undefined> {
+  const scope = scoped.getStore();
+  if (scope) {
+    const [group, field] = name.split(".") as [keyof ShopSettings, string];
+    const value = (shopSettings(orgId)[group] as Record<string, unknown>)[field];
+    return typeof value === "string" ? value : undefined;
+  }
+  if (source !== defaultSource) {
+    const [group, field] = name.split(".") as [keyof ShopSettings, string];
+    const value = (source(orgId)[group] as Record<string, unknown>)[field];
+    return typeof value === "string" ? value : undefined;
+  }
+  const { rows } = await withOrg(orgId, () => db.execute<{ value: unknown }>(
+    sql`select settings -> ${name} as value from base.cm__shop_settings where org_id = ${orgId}`,
+  ));
+  const value = rows[0]?.value;
+  return typeof value === "string" && ignoredReason(name, value) === null ? value : undefined;
+}
+
+/** Whether Commerce emails waitlisted shoppers on restock ("commerce", default) or an external app owns delivery ("external"). */
+export async function backInStockDeliveryMode(db: Queryable, orgId: string): Promise<"commerce" | "external"> {
+  return (await readPlainShopSetting(db, orgId, "email.backInStockDelivery")) === "external" ? "external" : "commerce";
+}
+
+/** Configured external subscription self-service portal URL (HTTPS), or null when Commerce hosts /account/subscriptions itself. */
+export async function subscriptionPortalUrl(db: Queryable, orgId: string): Promise<string | null> {
+  return (await readPlainShopSetting(db, orgId, "subscriptions.portalUrl")) ?? null;
+}
+
 type SealedSetting = Pick<typeof shopSecrets.$inferSelect, "name" | "keyId" | "ciphertext">;
 type SettingsInputs = {
   settings: unknown;
@@ -566,6 +670,10 @@ export function ignoredReason(name: string, value: unknown): "invalid" | "unknow
   if (name === "shipping.liveRateTimeoutMs" && !/^[1-9][0-9]{0,6}$/.test(value)) return "invalid";
   if (name === "webhooks.includeOrderStatusUrl" && value !== "true" && value !== "false") return "invalid";
   if (name === "privacy.defaultConsentMode" && value !== "opt_in" && value !== "opt_out") return "invalid";
+  if (name === "agentic.acpEnabled" && value !== "true" && value !== "false") return "invalid";
+  if (name === "agentic.maxOrderMinor" && !/^[1-9][0-9]{0,17}$/.test(value)) return "invalid";
+  if (name === "subscriptions.portalUrl" && !isSubscriptionPortalUrl(value)) return "invalid";
+  if (name === "subscriptions.nonRecurringLineAttributeKeys" && !isNonRecurringLineAttributeKeys(value)) return "invalid";
   if (Object.hasOwn(PAYMENT_SETTING_VALUES, name) && !PAYMENT_SETTING_VALUES[name].includes(value)) return "invalid";
   if (name === "braintree.fastlaneDomains" && !parseFastlaneDomains(value)) return "invalid";
   if (name === "authorizenet.signatureKey" && !isAuthorizeNetSignatureKey(value)) return "invalid";
@@ -769,7 +877,7 @@ export function shopSettingsFrom(db: Queryable, orgId: string, rows: ShopSetting
 
 export const SECRET_FIELDS: ReadonlySet<string> = new Set([
   ...SHIPPING_SECRETS.map(field => "shipping." + field),
-  "stripe.secretKey", "stripe.webhookSecret", "email.resendApiKey", "email.smtpPassword", "customer.secret",
+  "stripe.secretKey", "stripe.webhookSecret", "email.resendApiKey", "email.resendWebhookSecret", "email.sesWebhookSecret", "email.smtpPassword", "customer.secret",
   "webhooks.storefrontSecret", "webhooks.storefrontProtectionBypass", "webhooks.signingKey",
   "serverEvents.ga4ApiSecret", "serverEvents.metaCapiToken", "serverEvents.tiktokEventsToken", "serverEvents.segmentWriteKey",
   "media.blobToken", "media.s3SecretAccessKey", "media.cloudinaryApiSecret", "media.imgproxyKey", "media.imgproxySalt",
@@ -806,6 +914,7 @@ export function expandSettings(values: Record<string, unknown>): ShopSettings {
     else if (name === "landedCost.commitDeadlineHours") fields[field] = Number(value);
     else if (name === "landedCost.ddpCountries") fields[field] = Object.freeze((value as string).split(/, */));
     else if (name === "braintree.fastlaneDomains") fields[field] = Object.freeze(parseFastlaneDomains(value as string)!);
+    else if (name === "subscriptions.nonRecurringLineAttributeKeys") fields[field] = parseNonRecurringLineAttributeKeys(value as string).join(",");
     else fields[field] = value;
   }
   if (values["checkout.expressWallets"] != null && !settings.checkout.expressWallets) {
@@ -825,7 +934,7 @@ export function expandSettings(values: Record<string, unknown>): ShopSettings {
 /** Variables that decide how one shop behaves. Read only by this folder; everything else asks `shopSettings(orgId)`. */
 export const SHOP_ENV: readonly string[] = [
   "STRIPE_SECRET_KEY", "STRIPE_PUBLISHABLE_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_SETTLEMENT_CURRENCY", "STRIPE_PAYMENT_METHOD_CONFIGURATION",
-  "EMAIL_PROVIDER", "EMAIL_FROM", "RESEND_API_KEY", "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY", "SMTP_USER", "SMTP_PASSWORD",
+  "EMAIL_PROVIDER", "EMAIL_FROM", "RESEND_API_KEY", "RESEND_WEBHOOK_SECRET", "SES_WEBHOOK_SECRET", "EMAIL_BACK_IN_STOCK_DELIVERY", "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY", "SMTP_USER", "SMTP_PASSWORD",
   "ARCHWAY_PUBLIC_URL", "ARCHWAY_STOREFRONT_URL", "STOREFRONT_ORIGIN", "ARCHWAY_SHOP_DOMAIN", "ARCHWAY_CHECKOUT_URL", "ARCHWAY_CART_URL",
   "CHECKOUT_UI", "CHECKOUT_SHIPPING_COUNTRIES", "APPLE_PAY_DOMAIN_ASSOCIATION", "CHECKOUT_ADDRESS_AUTOCOMPLETE",
   "ARCHWAY_CUSTOMER_SECRET",
@@ -833,6 +942,7 @@ export const SHOP_ENV: readonly string[] = [
   "ABANDONED_CHECKOUT_AFTER_HOURS",
   "GA4_MEASUREMENT_ID", "GA4_API_SECRET", "META_PIXEL_ID", "META_CAPI_TOKEN", "TIKTOK_PIXEL_CODE", "TIKTOK_EVENTS_TOKEN", "SEGMENT_WRITE_KEY",
   "PAYMENTS_PRIMARY_PROVIDER", "PAYMENTS_CAPTURE_METHOD", "PAYMENTS_WALLET_PROVIDER", "TAX_PROVIDER",
+  "SUBSCRIPTIONS_BILLING_AUTHORITY", "SUBSCRIPTIONS_PORTAL_URL", "SUBSCRIPTIONS_NON_RECURRING_LINE_ATTRIBUTES",
   "AVALARA_ACCOUNT_ID", "AVALARA_LICENSE_KEY", "AVALARA_COMPANY_CODE", "AVALARA_ENVIRONMENT",
   "ZONOS_API_TOKEN", "ZONOS_ACCOUNT_NUMBER", "ZONOS_ENVIRONMENT",
   "ANROK_API_KEY", "ANROK_ENVIRONMENT",
@@ -878,6 +988,7 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   CLOUDINARY_MAP_PATH: "optional path to a demo catalog image mapping file for local seed and conformance scripts; no shop reads it",
   PGHOST: "migration tooling only (scripts/lib/database-url.ts): the host the PostgreSQL driver falls back to when a database URL names none, read so the pooled-host refusal sees the host the driver will use; no shop reads it",
   TEST_CONCURRENCY: "test runner only (scripts/test.ts): how many test files run at once; no shop reads it",
+  TEST_TIMING_OUT: "test runner only (scripts/test.ts, scripts/lib/test-timing-reporter.mjs): output path for per-file test duration JSON; no shop reads it",
   TEST_APP_ROLE: "test runs only (src/db/test-app-role.ts, set by scripts/test-restricted-role.ts): run app code in tests as a NOSUPERUSER NOBYPASSRLS role; no shop reads it",
   TEST_DB_UTF8: "test templates only (scripts/lib/test-templates.ts): build the test database template as UTF8 with an ICU locale; no shop reads it",
   TEST_MIGRATION_OVERRIDE: "test templates only (scripts/lib/test-templates.ts, set by scripts/money-mutate.ts): a migration file to apply instead of the tracked one while a mutation is tested; no shop reads it",
@@ -951,6 +1062,8 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   ARCHWAY_SHIPPING_WEBHOOK_SECRET: "platform signing key for the managed shipping webhook",
   ARCHWAY_SHIPPING_CARRIER_IDS: "the platform's negotiated carrier accounts, comma separated, for a shop on managed shipping that names none of its own",
   ARCHWAY_SHIPPING_MARKUP_BPS: "the platform's label markup in basis points, copied to a managed account when it is opened; charged only where the platform pays for the postage",
+  FULFILLMENT_FORCE_STUB: "deployment-wide shadow-soak fence forcing StubFulfillmentProvider and disabling live 3PL, rate, label and carrier tracking adapters when 1 or true",
+  WEBHOOKS_SHADOW_SINK_URL: "deployment-wide shadow-soak sink base URL that intercepts and rewrites all outbound subscriber webhook and storefront outbox deliveries",
   ARCHWAY_ALLOW_LIVE_PAYMENTS: "deployment-wide live payment permission, enabled only by 1",
   ARCHWAY_ALLOW_LIVE_STRIPE: "legacy Stripe-only permission when ARCHWAY_ALLOW_LIVE_PAYMENTS is unset",
   ARCHWAY_ACP_TEST_VAULT: "a deployment-level test switch: it turns on the stand-in card vault for ACP delegated payment in a test-mode deployment; off by default and never on with a live Stripe key, whichever shop",
@@ -965,8 +1078,10 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   ARCHWAY_MEDIA_S3_ENDPOINT: "the deployment's default media storage, for a shop that has not chosen its own in media settings (src/storage/config.ts)",
   ARCHWAY_MEDIA_S3_REGION: "the deployment's default media storage, for a shop that has not chosen its own in media settings (src/storage/config.ts)",
   ARCHWAY_MEDIA_S3_BUCKET: "the deployment's default media storage, for a shop that has not chosen its own in media settings (src/storage/config.ts)",
+  ARCHWAY_MEDIA_S3_PRIVATE_BUCKET: "optional separate S3 bucket for private objects (digital downloads, bulk operations, backups) when using deployment S3 media storage (src/storage/config.ts)",
   ARCHWAY_MEDIA_S3_FORCE_PATH_STYLE: "the deployment's default media storage, for a shop that has not chosen its own in media settings (src/storage/config.ts)",
   ARCHWAY_MEDIA_S3_PUBLIC_URL: "the deployment's default media storage, for a shop that has not chosen its own in media settings (src/storage/config.ts)",
+  ARCHWAY_MEDIA_S3_PROXY: "serve deployment S3 public media through GET /media/:orgId/:filename so the backing bucket can stay private (src/storage/config.ts)",
   ARCHWAY_MEDIA_S3_ACCESS_KEY_ID: "the deployment's default media storage, for a shop that has not chosen its own in media settings (src/storage/config.ts)",
   ARCHWAY_MEDIA_S3_SECRET_ACCESS_KEY: "the deployment's default media storage, for a shop that has not chosen its own in media settings (src/storage/config.ts)",
   ARCHWAY_MEDIA_CLOUDINARY_CLOUD_NAME: "the deployment's default media storage, for a shop that has not chosen its own in media settings (src/storage/config.ts)",
@@ -982,4 +1097,10 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   ARCHWAY_IMAGE_SNAP_WIDTHS: "the deployment's image delivery policy: every shop's transformed widths snap up to shared CDN cache buckets (src/storage/config.ts)",
   ARCHWAY_MEDIA_DIR: "the local disk directory of the local storage adapter on this machine (src/storage/config.ts)",
   ARCHWAY_MEDIA_ORIGINS: "optional: comma-separated https origins that serve the deployment's media files, so the printable packing slip may load images from them and from nowhere else (src/storage/config.ts, apps/admin/src/lib/csp.ts); the same for every shop",
+  PROD_API_URL: "external uptime monitor only (scripts/prod-health-check.ts): production engine origin whose /health and sealed /internal/ops/health are checked",
+  PROD_ADMIN_URL: "external uptime monitor only (scripts/prod-health-check.ts): optional production admin origin whose /api/health is checked",
+  PROD_EXTRA_HEALTH_URLS: "external uptime monitor only (scripts/prod-health-check.ts): optional comma-separated extra health endpoints checked alongside production commerce",
+  ARCHWAY_OPS_ALERT_WEBHOOK_URL: "optional deployment-wide public HTTPS incoming webhook URL receiving rate-limited zero-PII 5xx and health-poller alerts (src/ops/alerts.ts)",
+  ARCHWAY_OPS_SLACK_BOT_TOKEN: "optional deployment-wide Slack bot token (chat:write) used with ARCHWAY_OPS_SLACK_CHANNEL for zero-PII 5xx and health-poller alerts (src/ops/alerts.ts)",
+  ARCHWAY_OPS_SLACK_CHANNEL: "optional deployment-wide Slack channel id or name paired with ARCHWAY_OPS_SLACK_BOT_TOKEN for ops alerts (src/ops/alerts.ts)",
 };

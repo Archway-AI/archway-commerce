@@ -10,7 +10,7 @@ import { adminRoutes } from "../admin/routes.ts";
 import type Stripe from "stripe";
 import { eq } from "drizzle-orm";
 import { signPayload, type StripePort } from "../checkout/stripe.ts";
-import { disputes, outbox, paymentAccounts, paymentMerchantAccounts, providerEvents, shopSecrets, providerFinanceState, shopSettingsRows } from "../db/schema.ts";
+import { disputes, outbox, paymentAccounts, paymentMerchantAccounts, providerEvents, shopSecrets, providerFinanceState, shops, shopSettingsRows } from "../db/schema.ts";
 import { createShopApp } from "../server.ts";
 import { readPayments } from "../shop/payments-admin.ts";
 import { sealSecret } from "../shop/secrets.ts";
@@ -397,6 +397,7 @@ test("V-W4-CON4 verified Connect hosts serve exact Apple Pay bytes and reconcile
   await db.insert(paymentAccounts).values({ orgId, id, paymentProvider: "stripe", merchantRef, authMode: "connect_standard",
     live: false, accepting: true, chargesEnabled: true, payoutsEnabled: true, detailsSubmitted: true, capabilitiesSyncedAt: new Date() });
   await db.insert(paymentMerchantAccounts).values({ orgId, id: randomUUID(), paymentProvider: "stripe", providerAccountId: id, externalRef: merchantRef });
+  await db.update(shops).set({ stripeAccountId: merchantRef, defaultPaymentProvider: "stripe", defaultPaymentAccountId: id }).where(eq(shops.orgId, orgId));
   await change(other.orgId, "other.example", true);
   await change(orgId, host, false);
   assert.equal((await file(host)).status, 404);
@@ -461,7 +462,8 @@ test("V-W4-CON4 verified Connect hosts serve exact Apple Pay bytes and reconcile
   await run(false);
   assert.equal(calls.length, 4);
   assert.equal(domains.size, 2);
-  const summary = await readPayments(db, orgId, env);
+  assert.equal((await readPayments(db, orgId, env)).provider.usable, false);
+  const summary = await readPayments(db, orgId, { ...env, STRIPE_PLATFORM_TEST_PUBLISHABLE_KEY: "pk_test_platform" });
   assert.equal(summary.methods.find(m => m.id === "apple_pay")?.enabled, true);
   assert.equal(summary.provider.usable, true);
   assert.equal(summary.connect?.authMode, "connect_standard");

@@ -9,7 +9,7 @@ export type TaxQuoteInput = {
   currency: string;
   address: TaxAddress;
   addressSource: "shipping" | "billing";
-  lines: { reference: string; quantity: number; amountMinor: bigint }[];
+  lines: { reference: string; quantity: number; amountMinor: bigint; taxCode?: string | null }[];
   shippingMinor: bigint;
 };
 
@@ -28,7 +28,7 @@ export async function quoteStripeTax(stripe: StripePort, input: TaxQuoteInput, k
         city: input.address.city ?? undefined,
       },
     },
-    line_items: input.lines.map((l) => ({ reference: l.reference, quantity: l.quantity, amount: Number(l.amountMinor), tax_behavior: "exclusive" as const })),
+    line_items: input.lines.map((l) => ({ reference: l.reference, quantity: l.quantity, amount: Number(l.amountMinor), tax_behavior: "exclusive" as const, ...(l.taxCode ? { tax_code: l.taxCode } : {}) })),
     shipping_cost: { amount: Number(input.shippingMinor), tax_behavior: "exclusive" as const },
   };
   const quote = await stripe.calculateTax(params, key ?? `tax-agent-${createHash("sha256").update(JSON.stringify(params)).digest("hex")}`, STRIPE_CLIENT_CALL);

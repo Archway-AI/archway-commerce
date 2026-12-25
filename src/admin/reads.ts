@@ -5,7 +5,7 @@ import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle
 import type { Context, Hono } from "hono";
 import { withTx, type Queryable, type Tx } from "../db/client.ts";
 import { listAddresses } from "../customer/addresses.ts";
-import { collectionProducts, collections, locations, media, productOptions, productOptionValues, products, variantOptionValues, variants, inventoryLevels, customers, privacyRequests, shopPolicies } from "../db/schema.ts";
+import { collectionProducts, collections, customerAddresses, customerPaymentMethods, locations, media, productOptions, productOptionValues, products, taxonomyCategories, variantOptionValues, variants, inventoryLevels, customers, privacyRequests, shopPolicies } from "../db/schema.ts";
 import { POLICY_TYPES } from "../content/blog.ts";
 import { gid } from "../format.ts";
 import { credentialOf } from "../governance/auth.ts";
@@ -46,6 +46,8 @@ const stockFields = (s?: Stock) => ({ onHand: s?.onHand ?? null, committed: s?.c
 
 const COLLECTION_SORTS = ["title_asc", "title_desc", "products_desc", "products_asc", "updated_desc", "updated_asc"] as const;
 type CollectionSort = (typeof COLLECTION_SORTS)[number];
+const PRODUCT_SORTS = ["created_desc", "created_asc"] as const;
+type ProductSort = (typeof PRODUCT_SORTS)[number];
 
 /** The collections list: each with its product count and whether it is a manual or a smart (rule-based) collection. Paged like the others.
  *  Served by GET /collections when no `handle` is given (the importer's lookup by handle is the same route, in content/blog.ts). */
@@ -69,8 +71,14 @@ export async function listCollections(db: Queryable, orgId: string, c: Context) 
   const productsCountExpr = sql<number>`(select count(*)::int from ${collectionProducts} cp where cp.org_id = ${collections.orgId} and cp.collection_id = ${collections.id})`;
   const cursorProductsCount = sql`(select count(*)::int from ${collectionProducts} cp where cp.org_id = c.org_id and cp.collection_id = c.id)`;
 
+  const rawIds = c.req.query("ids");
+  const ids = rawIds ? rawIds.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+  if (ids && ids.length > 100) throw new WriteError(400, "Select at most 100 collections");
+  const selection = ids?.map((id) => uuid(id, "ids"));
+
   const where = [
     eq(collections.orgId, orgId),
+    selection ? inArray(collections.id, selection) : undefined,
     containsSearch(q, collections.title, collections.handle, collections.id),
     rawKind === "manual" ? isNull(collections.ruleSet) : rawKind === "smart" ? isNotNull(collections.ruleSet) : undefined,
     rawStatus === "published"
@@ -127,6 +135,8 @@ export async function listCollections(db: Queryable, orgId: string, c: Context) 
       sortOrder: collections.sortOrder,
       ruleSet: collections.ruleSet,
       publishedAt: collections.publishedAt,
+      seoTitle: collections.seoTitle,
+      seoDescription: collections.seoDescription,
       version: collections.version,
       updatedAt: collections.updatedAt,
       productsCount: productsCountExpr,
@@ -137,7 +147,12 @@ export async function listCollections(db: Queryable, orgId: string, c: Context) 
     .limit(limit + 1);
   const { items, pageInfo } = pageOf(rows, limit);
   return {
-    collections: items.map(({ ruleSet, ...r }) => ({ ...r, kind: ruleSet ? "smart" : "manual", ruleSet: ruleSet ?? null })),
+    collections: items.map(({ ruleSet, seoTitle, seoDescription, ...r }) => ({
+      ...r,
+      kind: ruleSet ? "smart" : "manual",
+      ruleSet: ruleSet ?? null,
+      ...(selection ? { seo: { title: seoTitle, description: seoDescription } } : {}),
+    })),
     pageInfo,
   };
 }
@@ -159,25 +174,66 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
       return { product: await readProductView(db, orgId, handle.toLowerCase()) };
     }
     const { limit, after: cursor } = pageArgs(c);
+    const rawSort = c.req.query("sort")?.trim();
+    if (rawSort && !(PRODUCT_SORTS as readonly string[]).includes(rawSort)) {
+      throw new WriteError(400, `sort must be one of ${PRODUCT_SORTS.join(", ")}`);
+    }
+    const sort = (rawSort || undefined) as ProductSort | undefined;
     const ids = c.req.query("ids")?.split(",");
     if (ids && ids.length > 100) throw new WriteError(400, "Select at most 100 products");
     const selection = ids?.map(id => uuid(id, "ids"));
+    const cursorWhere = (() => {
+      if (!cursor) return undefined;
+      switch (sort) {
+        case "created_desc":
+          return sql`(${products.createdAt}, ${products.id}) < (select p.created_at, p.id from ${products} p where p.org_id = ${orgId} and p.id = ${cursor})`;
+        case "created_asc":
+          return sql`(${products.createdAt}, ${products.id}) > (select p.created_at, p.id from ${products} p where p.org_id = ${orgId} and p.id = ${cursor})`;
+        default:
+          return gt(products.id, cursor);
+      }
+    })();
+    const orderBy = (() => {
+      switch (sort) {
+        case "created_desc": return [desc(products.createdAt), desc(products.id)];
+        case "created_asc": return [asc(products.createdAt), asc(products.id)];
+        default: return [asc(products.id)];
+      }
+    })();
     const image = db.select({ url: sql<string | null>`${stillUrl(sql`${media}`)}`.as("url") }).from(media)
       .where(and(eq(media.orgId, products.orgId), eq(media.productId, products.id), hasStill(sql`${media}`)))
       .orderBy(sql`(${media.kind} = 'image') desc`, asc(media.position), asc(media.id)).limit(1).as("image");
+    const categoryFullNameExpr = sql<string | null>`case when ${products.categoryId} is null then null else (
+      with recursive path(id, name, parent_id, depth) as (
+        select tc.id, tc.name, tc.parent_id, 1
+        from ${taxonomyCategories} tc
+        where tc.org_id = ${products.orgId} and tc.id = ${products.categoryId}
+        union all
+        select parent.id, parent.name, parent.parent_id, path.depth + 1
+        from ${taxonomyCategories} parent
+        join path on parent.org_id = ${products.orgId} and parent.id = path.parent_id
+        where path.depth < 12
+      )
+      select string_agg(name, ' > ' order by depth desc) from path
+    ) end`;
     const rows = await db.select({
       id: products.id, handle: products.handle, title: products.title, vendor: products.vendor, productType: products.productType,
-      status: products.status, tags: products.tags, categoryId: products.categoryId, version: products.version,
-      updatedAt: products.updatedAt, imageUrl: image.url,
-    }).from(products).leftJoinLateral(image, sql`true`)
-      .where(and(eq(products.orgId, orgId), selection ? inArray(products.id, selection) : undefined, cursor ? gt(products.id, cursor) : undefined, productFilters((key) => c.req.query(key))))
-      .orderBy(asc(products.id)).limit(limit + 1);
+      status: products.status, discountable: products.discountable, tags: products.tags, categoryId: products.categoryId,
+      categoryName: taxonomyCategories.name, categoryFullName: categoryFullNameExpr,
+      seoTitle: products.seoTitle, seoDescription: products.seoDescription,
+      version: products.version, updatedAt: products.updatedAt, imageUrl: image.url,
+    }).from(products)
+      .leftJoin(taxonomyCategories, and(eq(taxonomyCategories.orgId, products.orgId), eq(taxonomyCategories.id, products.categoryId)))
+      .leftJoinLateral(image, sql`true`)
+      .where(and(eq(products.orgId, orgId), selection ? inArray(products.id, selection) : undefined, cursorWhere, productFilters((key) => c.req.query(key))))
+      .orderBy(...orderBy).limit(limit + 1);
     const { items, pageInfo } = pageOf(rows, limit);
     if (!items.length) return { products: [], pageInfo };
     const vs = await db.select({
-      id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku,
+      id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, barcode: variants.barcode,
       priceMinor: variants.priceMinor, currency: variants.currency, version: variants.version,
-      compareAtMinor: variants.compareAtMinor, taxable: variants.taxable, inventoryPolicy: variants.inventoryPolicy,
+      compareAtMinor: variants.compareAtMinor, costMinor: variants.costMinor, taxable: variants.taxable,
+      inventoryTracked: variants.inventoryTracked, requiresShipping: variants.requiresShipping, inventoryPolicy: variants.inventoryPolicy,
       weightGrams: variants.weightGrams, hsCode: variants.hsCode,
       hasLevels: sql<boolean>`count(${inventoryLevels.variantId}) > 0`, ...stockTotals,
     }).from(variants)
@@ -188,12 +244,21 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
     const byProduct = Map.groupBy(vs, v => v.productId);
     return {
       products: items.map(p => ({
-        ...p,
+        id: p.id, handle: p.handle, title: p.title, vendor: p.vendor, productType: p.productType,
+        status: p.status, discountable: p.discountable, tags: p.tags, categoryId: p.categoryId,
+        ...(p.categoryName ? { categoryName: p.categoryName } : {}),
+        ...(p.categoryFullName ? { categoryFullName: p.categoryFullName } : {}),
+        version: p.version,
+        updatedAt: p.updatedAt, imageUrl: p.imageUrl,
+        ...(selection ? { seoTitle: p.seoTitle, seoDescription: p.seoDescription } : {}),
         variants: (byProduct.get(p.id) ?? []).map(v => ({
           id: v.id, title: v.title, sku: v.sku, currency: v.currency, version: v.version,
           ...(selection ? {
+            barcode: v.barcode,
             compareAtMinor: v.compareAtMinor === null ? null : String(v.compareAtMinor),
-            taxable: v.taxable, inventoryPolicy: v.inventoryPolicy, weightGrams: v.weightGrams, hsCode: v.hsCode,
+            costMinor: v.costMinor === null ? null : String(v.costMinor),
+            taxable: v.taxable, inventoryTracked: v.inventoryTracked, requiresShipping: v.requiresShipping,
+            inventoryPolicy: v.inventoryPolicy, weightGrams: v.weightGrams, hsCode: v.hsCode,
           } : {}),
           ...stockFields(v.hasLevels ? v : undefined), priceMinor: String(v.priceMinor),
         })),
@@ -309,7 +374,7 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
     return { inventory: items.map((r) => ({ variantId: r.id, productId: r.productId, productTitle: r.productTitle, variantTitle: r.title, title: r.title, sku: r.sku, tracked: r.tracked, onHand: r.onHand, committed: r.committed, reserved: r.reserved, available: availableOf(r)!, version: r.version })), pageInfo };
   }));
 
-  app.get(`${org}/customers`, read(async (db, orgId, c) => {
+  app.get(`${org}/customers`, readPage(async (db, orgId, c) => {
     // The importer's lookup: one customer by email (null when there is none).
     const email = c.req.query("email");
     const canReadPii = mayReadPersonalData(credentialOf(c));
@@ -319,10 +384,44 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
       return { customer: canReadPii ? await readCustomerByEmail(db, orgId, email) : null };
     }
     const { limit, after: cursor } = pageArgs(c);
-    const rows = await db.select().from(customers).where(and(eq(customers.orgId, orgId), cursor ? gt(customers.id, cursor) : undefined, customerFilters((key) => c.req.query(key), canReadPii))).orderBy(asc(customers.id)).limit(limit + 1);
-    const { items, pageInfo } = pageOf(rows, limit);
-    const totals = c.req.query("includeStats") === "true" ? await customerTotals(db, orgId, items.map((r) => r.id)) : null;
-    return { customers: items.map((r) => r.redactedAt ? { id: r.id, redacted: true, redactedAt: r.redactedAt } : { id: r.id, email: r.email, firstName: r.firstName, lastName: r.lastName, tags: r.tags, note: r.note, taxExempt: r.taxExempt, acceptsMarketing: r.acceptsMarketing, marketingConsentSource: r.marketingConsentSource, createdAt: r.createdAt, version: r.version, ...(totals && (totals.get(r.id) ?? { ordersCount: 0, totalSpentMinor: "0" })) }), pageInfo };
+    const rawIds = c.req.query("ids");
+    const ids = rawIds ? rawIds.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    if (ids && ids.length > 100) throw new WriteError(400, "Select at most 100 customers");
+    const selection = ids?.map((id) => uuid(id, "ids"));
+    const rows = await db.select().from(customers).where(and(
+      eq(customers.orgId, orgId),
+      selection ? inArray(customers.id, selection) : undefined,
+      cursor ? gt(customers.id, cursor) : undefined,
+      customerFilters((key) => c.req.query(key), canReadPii),
+    )).orderBy(asc(customers.id)).limit(selection ? selection.length : limit + 1);
+    const { items, pageInfo } = selection ? { items: rows, pageInfo: { nextCursor: null } } : pageOf(rows, limit);
+    const itemIds = items.filter((r) => !r.redactedAt).map((r) => r.id);
+    const totals = c.req.query("includeStats") === "true" ? await customerTotals(db, orgId, itemIds) : null;
+    let defaultAddresses: Map<string, { city: string | null; provinceCode: string | null; countryCode: string | null }> | null = null;
+    if (c.req.query("includeDefaultAddress") === "true" && canReadPii && itemIds.length > 0) {
+      const addrRows = await db.selectDistinctOn([customerAddresses.customerId], {
+        customerId: customerAddresses.customerId,
+        city: customerAddresses.city,
+        provinceCode: customerAddresses.zoneCode,
+        countryCode: customerAddresses.countryCode,
+      }).from(customerAddresses)
+        .where(and(eq(customerAddresses.orgId, orgId), inArray(customerAddresses.customerId, itemIds)))
+        .orderBy(customerAddresses.customerId, desc(customerAddresses.isDefault), asc(customerAddresses.createdAt), asc(customerAddresses.id));
+      defaultAddresses = new Map(addrRows.map(({ customerId, ...a }) => [customerId, a]));
+    }
+    const includePhone = Boolean(selection) || c.req.query("includePhone") === "true";
+    return {
+      customers: items.map((r) => r.redactedAt
+        ? { id: r.id, redacted: true, redactedAt: r.redactedAt }
+        : {
+            id: r.id, email: r.email, firstName: r.firstName, lastName: r.lastName,
+            ...(includePhone && canReadPii ? { phone: r.phone } : {}),
+            tags: r.tags, note: r.note, taxExempt: r.taxExempt, acceptsMarketing: r.acceptsMarketing, marketingConsentSource: r.marketingConsentSource, createdAt: r.createdAt, version: r.version,
+            ...(totals && (totals.get(r.id) ?? { ordersCount: 0, totalSpentMinor: "0" })),
+            ...(defaultAddresses ? { defaultAddress: defaultAddresses.get(r.id) ?? null } : {}),
+          }),
+      pageInfo,
+    };
   }));
 
   // One customer: what the list shows, plus phone, saved addresses (Shopify's `addresses` and `defaultAddress`), the state of email marketing in
@@ -338,12 +437,36 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
       city: a.city, provinceCode: a.zoneCode, countryCode: a.countryCode, zip: a.zip, phone: a.phone, isDefault: a.isDefault,
     }));
     const requests = await db.select().from(privacyRequests).where(and(eq(privacyRequests.orgId, orgId), eq(privacyRequests.customerId, id))).orderBy(desc(privacyRequests.requestedAt), desc(privacyRequests.id));
+    const cards = await db.select({
+      id: customerPaymentMethods.id,
+      paymentProvider: customerPaymentMethods.paymentProvider,
+      brand: customerPaymentMethods.brand,
+      last4: customerPaymentMethods.last4,
+      expMonth: customerPaymentMethods.expMonth,
+      expYear: customerPaymentMethods.expYear,
+      cardholderName: customerPaymentMethods.cardholderName,
+      revokedAt: customerPaymentMethods.revokedAt,
+      createdAt: customerPaymentMethods.createdAt,
+    }).from(customerPaymentMethods)
+      .where(and(eq(customerPaymentMethods.orgId, orgId), eq(customerPaymentMethods.customerId, id)))
+      .orderBy(desc(customerPaymentMethods.createdAt), desc(customerPaymentMethods.id));
     return {
       id: r.id, legacyResourceId: String(r.legacyId), admin_graphql_api_id: gid("Customer", r.legacyId), email: r.email, firstName: r.firstName, lastName: r.lastName, phone: r.phone, note: r.note, tags: r.tags,
       verifiedEmail: r.emailVerifiedAt !== null, acceptsMarketing: r.acceptsMarketing,
       locale: r.locale, smsMarketingConsent: smsConsentView(r), taxExemptions: r.taxExemptions, state: accountState(r), accountInvitedAt: r.accountInvitedAt, taxExempt: r.taxExempt,
       emailMarketingConsent: { marketingState: r.acceptsMarketing ? "SUBSCRIBED" : "NOT_SUBSCRIBED", consentUpdatedAt: r.marketingConsentAt, source: r.marketingConsentSource },
       defaultAddress: addresses.find((a) => a.isDefault) ?? null, addresses,
+      paymentMethods: cards.map((pm) => ({
+        id: pm.id,
+        provider: pm.paymentProvider ?? "stripe",
+        brand: pm.brand,
+        last4: pm.last4,
+        expMonth: pm.expMonth,
+        expYear: pm.expYear,
+        cardholderName: pm.cardholderName,
+        revokedAt: pm.revokedAt ? pm.revokedAt.toISOString() : null,
+        createdAt: pm.createdAt.toISOString(),
+      })),
       privacyRequests: requests.map((q) => ({ id: q.id, kind: q.kind, requestedBy: q.requestedBy, reason: q.reason, requestedAt: q.requestedAt, completedAt: q.completedAt })),
       createdAt: r.createdAt, updatedAt: r.updatedAt, version: r.version,
     };

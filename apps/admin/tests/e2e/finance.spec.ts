@@ -1,7 +1,7 @@
 // The Finance screens on the real engine, with "Stripe" played by FakeFinance (scripts/e2e-engine.mjs seeds one paid payout holding a
 // $45.00 charge and a $5.00 refund on order #1001, a scheduled payout, a pending charge on #1002, and a dispute on #1001 sent through the webhook).
 import { expect, test } from "@playwright/test";
-import { loadFixture, shoot, signIn } from "./helpers.ts";
+import { loadFixture, menuColumn, shoot, signIn } from "./helpers.ts";
 
 test.describe("Finance on real engine data", () => {
   test("summary: balance, next payout, recent payouts, period totals and open disputes", async ({ page }) => {
@@ -33,8 +33,8 @@ test.describe("Finance on real engine data", () => {
     await expect(page.getByText("No payments in this period.")).toBeVisible();
     await expect(page.getByRole("textbox", { name: "From" })).toHaveValue("2020-01-01");
 
-    // The sidebar: Finance with Payouts as its only child.
-    const nav = page.getByRole("navigation").first();
+    // The menu: Finance with Payouts as its only child.
+    const nav = menuColumn(page);
     await expect(nav.getByRole("link", { name: "Finance", exact: true })).toBeVisible();
     await expect(nav.getByRole("link", { name: "Payouts", exact: true })).toBeVisible();
     await expect(nav.getByRole("link", { name: "Transactions", exact: true })).toHaveCount(0);

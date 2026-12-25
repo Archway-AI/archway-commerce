@@ -120,7 +120,7 @@ export async function SiteList({ tab, searchParams }: { tab: SiteTab; searchPara
   const { prevHref, nextHref } = pageHrefs(path, params, nextCursor);
 
   return (
-    <Page title={TITLES[tab]} icon={FileText}>
+    <Page title={TITLES[tab]}>
       {NEW_TITLE[tab] && (
         <Card title={NEW_TITLE[tab]} className="mb-4">
           <ContentWriteForms tab={tab as "menus" | "redirects"} />

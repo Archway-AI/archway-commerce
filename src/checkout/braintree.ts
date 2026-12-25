@@ -13,6 +13,7 @@ import { providerAdapterUrl } from "./asset-names.ts";
 import type { CheckoutClient } from "./checkout-page.ts";
 import { fastlaneDomainsFor, type CheckoutDeps } from "./config.ts";
 import { ensureOrder, settlePayment } from "./orders.ts";
+import { customizedMethods } from "./payment-methods.ts";
 import { releaseCheckout } from "./release.ts";
 import { CheckoutRefused, type Created } from "./start.ts";
 import type { CommerceBraintree } from "../payments/braintree-adapter.ts";
@@ -85,10 +86,11 @@ function paymentPage(token: string, checkout: Created, live: boolean, saved: typ
     cspNonce: randomBytes(24).toString("base64"), amount: fromMinor(checkout.totalMinor, checkout.currency), revision: revisionOf(saved),
   };
   if (cards.blocked) client.methods = client.methods?.filter(method => method !== "card");
+  client.methods = customizedMethods(client.methods ?? [], checkout.paymentMethods);
   if (cards.challengeOrigin) client.threeDSecure = {
     required: true, challengeOrigin: cards.challengeOrigin, startPath: `/checkouts/cn/${encodeURIComponent(token)}/3ds-start`,
   };
-  if (fastlane && !cards.required && !cards.blocked) client.methods!.push("fastlane");
+  if (fastlane && !cards.required && !cards.blocked && client.methods.includes("card")) client.methods.push("fastlane");
   if (client.threeDSecure || client.methods?.includes("fastlane")) {
     const address = checkout.deliveryAddress;
     if (address) client.billingAddress = {

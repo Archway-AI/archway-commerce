@@ -11,7 +11,7 @@ import { matchesNeedle, slicePage } from "../../../lib/reads.ts";
 import { savedViewsFor } from "../../../lib/views.ts";
 import { requireServerSession } from "../../../lib/principal.ts";
 import { getShopTimezone } from "../../../lib/shop-timezone.ts";
-import { NewSellingPlanGroupForm } from "./subscription-actions.tsx";
+import { SellingPlanGroupCard, SellingPlanGroupForm } from "./subscription-actions.tsx";
 
 export const metadata: Metadata = { title: "Subscriptions" };
 export const dynamic = "force-dynamic";
@@ -28,13 +28,12 @@ export default async function SubscriptionsPage({
   const q = (params.q ?? "").trim();
   const statusFilter = params.status ?? "";
 
-  const [contractsRes, plansRes, timeZone] = await Promise.all([
+  const [contractsRes, plansRes, timeZone, views] = await Promise.all([
     engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, "/subscription-contracts"),
     engineOrgFetch<{ groups: SellingPlanGroupView[] }>(session, "/selling-plan-groups"),
     getShopTimezone(session),
+    savedViewsFor(session, "subscriptions"),
   ]);
-
-  const views = await savedViewsFor(session, "subscriptions");
   let contracts = contractsRes.ok ? contractsRes.data.contracts : [];
   if (q) contracts = contracts.filter((c) => matchesNeedle(q, c.id, c.customerId, c.stripeSubscriptionId));
   if (statusFilter) contracts = contracts.filter((c) => c.status === statusFilter);
@@ -67,6 +66,7 @@ export default async function SubscriptionsPage({
       <div className="mb-4 flex gap-1.5" role="tablist" aria-label="Subscription views">
         <Link
           href="/subscriptions"
+          prefetch={false}
           role="tab"
           aria-selected={tab === "contracts"}
           className={`rounded-[var(--radius-sm)] px-3 py-1.5 text-xs font-medium ${
@@ -77,6 +77,7 @@ export default async function SubscriptionsPage({
         </Link>
         <Link
           href="/subscriptions?tab=plans"
+          prefetch={false}
           role="tab"
           aria-selected={tab === "plans"}
           className={`rounded-[var(--radius-sm)] px-3 py-1.5 text-xs font-medium ${
@@ -113,35 +114,19 @@ export default async function SubscriptionsPage({
         />
       ) : (
         <div className="space-y-6">
-          <Card title="New selling plan group" description="Group selling plans for subscription products.">
-            <NewSellingPlanGroupForm />
+          <Card title="New selling plan group" description="Offer a product on a subscription, as a pre-order, or to try before buying.">
+            <SellingPlanGroupForm currency={session.principal.currency} />
           </Card>
 
           {groups.length === 0 ? (
             <EmptyState
               title="No selling plan groups"
-              description="Create a selling plan group above to offer recurring purchases."
+              description="Create a selling plan group above to offer recurring, pre-order or try-before-you-buy purchases."
             />
           ) : (
             <div className="grid gap-4 sm:grid-cols-2">
               {groups.map((g) => (
-                <Card
-                  key={g.id}
-                  title={g.name}
-                  description={`${g.appName ? `${g.appName} · ` : ""}v${g.version}`}
-                >
-                  <ul className="space-y-1 text-xs text-muted">
-                    {g.plans.map((p) => (
-                      <li key={p.id}>
-                        <span className="font-medium text-fg">{p.name}</span> — every {p.billing.intervalCount}{" "}
-                        {p.billing.interval.toLowerCase()}
-                        {p.adjustment.type === "percentage" && p.adjustment.value > 0
-                          ? ` (${p.adjustment.value}% off)`
-                          : ""}
-                      </li>
-                    ))}
-                  </ul>
-                </Card>
+                <SellingPlanGroupCard key={g.id} group={g} currency={session.principal.currency} timeZone={timeZone} />
               ))}
             </div>
           )}

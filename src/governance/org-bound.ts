@@ -13,6 +13,7 @@ export function orgBound(gov: Governance): Governance {
     report: (orgId, requestId, outcome) => withOrg(orgId, () => gov.report(orgId, requestId, outcome)),
     get: (orgId, requestId) => withOrg(orgId, () => gov.get(orgId, requestId)),
     list: (orgId, status) => withOrg(orgId, () => gov.list(orgId, status)),
+    ...(gov.count ? { count: (orgId: string, status?: Parameters<Governance["list"]>[1]) => withOrg(orgId, () => gov.count!(orgId, status)) } : {}),
     ...(deliverOutcomes ? { deliverOutcomes: (opts?: { orgId?: string; limit?: number }) => boundTo(opts?.orgId, () => deliverOutcomes.call(gov, opts)) } : {}),
   };
 }

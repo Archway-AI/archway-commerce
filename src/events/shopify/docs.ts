@@ -64,6 +64,8 @@ export function renderWebhookDoc(): string {
     "",
     "Archway, like Shopify, does not promise that webhooks arrive in the order the events happened, and an event can arrive twice. Order by `X-Shopify-Triggered-At` (or the resource's `updated_at`), and drop repeats by `X-Shopify-Webhook-Id` (one delivery) or `X-Shopify-Event-Id` (one event, if you subscribed twice).",
     "",
+    "`discounts/redeemcode_added` and `discounts/redeemcode_removed` are sent once per code, as Shopify does: a bulk add of 250 codes sends 250 events. Each body is `{ admin_graphql_api_id, redeem_code: { id, code }, updated_at }`. `admin_graphql_api_id` is the discount's id as `discounts/create` gives it. A code the add refused (taken, repeated, invalid) sends no event.",
+    "",
     "### Filters",
     "",
     "`filter` is evaluated against the payload that would be sent, at delivery time. A delivery the filter rejects is not sent and shows as `filtered` in the log. `field:value` is a case sensitive equality; a trailing `*` makes a prefix and `field:*` means the field is present; `<`, `<=`, `>`, `>=` compare numbers; `AND`, `OR`, `-` and parentheses combine. A field the payload does not have never matches, so `-missing:*` is true. An array matches when any element does. `tags` is the payload's one comma separated string.",

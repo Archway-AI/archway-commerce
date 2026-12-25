@@ -8,6 +8,7 @@ import { withTx, type Db, type Tx } from "../db/client.ts";
 import { fulfillmentHolds, landedCostQuotes, orderEdits, orderLines, orders, paymentAccounts, paymentTransactions, providerOperations as ops } from "../db/schema.ts";
 import { fraudGate } from "../fraud/store.ts";
 import { finishTender, heldTender } from "../giftcards/tender.ts";
+import { finishStoreCreditTender, heldStoreCreditTender } from "../customer/store-credit-tender.ts";
 import { prepareLandedCostCommit, validCaptureQuote } from "../landed-cost/service.ts";
 import { sumMinor } from "../money/money.ts";
 import { logger } from "../ops/log.ts";
@@ -95,7 +96,7 @@ async function validateCapture(tx: Tx, o: OrderRow, minor: bigint, gateway: Paym
     if (!changes.length || changes.some(c => c.toQuantity >= c.fromQuantity || !lines.some(l => l.id === c.lineId && l.editedQuantity === c.toQuantity)))
       conflict("Partial capture requires a documented order reduction");
   }
-  const gift = o.checkoutId ? await heldTender(tx, o.orgId, o.checkoutId) : 0n;
+  const gift = o.checkoutId ? sumMinor([await heldTender(tx, o.orgId, o.checkoutId), await heldStoreCreditTender(tx, o.orgId, o.checkoutId)]) : 0n;
   if (sumMinor([minor, gift]) !== currentTotal(o, edits)) conflict("Capture and held gift tender must cover the payable balance");
   return validCaptureQuote(tx, o, now);
 }
@@ -117,7 +118,10 @@ export async function confirmAuthorizationRelease(tx: Tx, orgId: string, orderId
   const op = await pending(tx, order);
   if (op) await mark(tx, op, op.operation === "order_void" ? "confirmed" : "refused", now);
   await recordTransaction(tx, order, "void", op?.operationKey ?? orderId, order.authorizedMinor, now);
-  if (order.checkoutId) await finishTender(tx, orgId, order.checkoutId);
+  if (order.checkoutId) {
+    await finishTender(tx, orgId, order.checkoutId);
+    if (order.storeCreditMinor > 0n) await finishStoreCreditTender(tx, orgId, order.checkoutId, undefined, now);
+  }
   if (order.landedCostQuoteId) await tx.update(landedCostQuotes).set({ expiresAt: now })
     .where(and(eq(landedCostQuotes.orgId, orgId), eq(landedCostQuotes.id, order.landedCostQuoteId)));
   await tx.update(orders).set({ financialStatus: "voided", attentionReason: withSegment(order.attentionReason, expiryPrefix,
@@ -150,7 +154,10 @@ export async function settleManualOperation(tx: Tx, order: OrderRow, paymentId: 
     return editFlag(tx, order, current => withSegment(current, "Capture failed", "Capture failed, review before retrying"), now);
   }
   await recordTransaction(tx, order, "capture", op.operationKey, amount.minor, now, chargeId);
-  const gift = order.checkoutId ? await finishTender(tx, orgId, order.checkoutId, id) : 0n;
+  const gift = order.checkoutId ? sumMinor([
+    await finishTender(tx, orgId, order.checkoutId, id),
+    order.storeCreditMinor > 0n ? await finishStoreCreditTender(tx, orgId, order.checkoutId, id, now) : 0n,
+  ]) : 0n;
   const capturedMinor = sumMinor([amount.minor, gift]);
   const attention = withSegment(withSegment(order.attentionReason, expiryPrefix, null), "DDP quote ", null);
   const [paid] = await tx.update(orders).set({ capturedMinor, financialStatus: "paid", updatedAt: now,
@@ -158,7 +165,7 @@ export async function settleManualOperation(tx: Tx, order: OrderRow, paymentId: 
     attentionReason: withSegment(attention, "Capture failed", null) }).where(keyOf(order)).returning();
   await mark(tx, op, "confirmed", now);
   await prepareLandedCostCommit(tx, paid);
-  await queueOrderPaid(tx, paid, { timing: "separate", paymentMinor: amount.minor });
+  await queueOrderPaid(tx, paid, { timing: "separate", paymentMinor: amount.minor, awaitsStripeRisk: paid.paymentProvider === "stripe" });
   return paid;
 }
 

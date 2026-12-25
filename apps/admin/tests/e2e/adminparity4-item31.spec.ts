@@ -1,9 +1,9 @@
-// ADMINPARITY4 Item 31 (P2): Settings rail — accessible Back & breadcrumb labels, preserved selected section & scroll
+// ADMINPARITY4 Item 31 (P2): Settings rail — accessible Back labels, preserved selected section & scroll
 // across group and child navigation, narrow index/detail, deep-link anchors, settings search with clear/empty/Escape, and return to origin.
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { loadFixture, SHOTS_DIR, signIn } from "./helpers.ts";
+import { loadFixture, openSettings, SHOTS_DIR, signIn } from "./helpers.ts";
 
 const WIDTHS = [[1440, 900], [1280, 900]] as const;
 
@@ -25,7 +25,7 @@ test.describe("ADMINPARITY4 Item 31: Settings rail, search, scroll, deep-links, 
     // Originate from Analytics so we can verify return-to-origin later
     await page.goto("/analytics");
     await expect(page.getByRole("heading", { name: "Analytics" })).toBeVisible();
-    await page.getByRole("link", { name: "Settings" }).click();
+    await openSettings(page);
     await expect(page).toHaveURL(/\/settings$/);
 
     const rail = page.getByRole("navigation", { name: "Settings", exact: true });
@@ -82,14 +82,14 @@ test.describe("ADMINPARITY4 Item 31: Settings rail, search, scroll, deep-links, 
     await page.goto("/settings#archway-commerce");
     await expect(page.locator("#archway-commerce")).toBeVisible();
 
-    // 4. Narrow viewport (640x900): detail shows accessible breadcrumb Back to Settings; clicking opens Settings index with selected item highlighted
+    // 4. Narrow viewport (640x900): the title bar goes back to Settings; clicking opens Settings index with selected item highlighted
     await page.setViewportSize({ width: 640, height: 900 });
     await page.goto("/settings/locations");
-    const breadcrumb = page.getByRole("navigation", { name: "Settings breadcrumb" });
-    await expect(breadcrumb).toBeVisible();
-    await expect(breadcrumb).toContainText("Locations");
+    const backToSettings = page.getByRole("banner").getByRole("link", { name: "Back to Settings", exact: true });
+    await expect(backToSettings).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Locations", level: 1 })).toBeVisible();
     await page.screenshot({ path: path.join(SHOTS_DIR, "item31-settings-narrow-detail-640.png") });
-    await breadcrumb.getByRole("link", { name: "Back to Settings" }).click();
+    await backToSettings.click();
     await expect(page).toHaveURL(/\/settings\?selected=locations/);
     await expect(rail.getByRole("link", { name: "Locations", exact: true })).toHaveAttribute("aria-current", "page");
     await page.screenshot({ path: path.join(SHOTS_DIR, "item31-settings-narrow-index-640.png") });
@@ -97,7 +97,7 @@ test.describe("ADMINPARITY4 Item 31: Settings rail, search, scroll, deep-links, 
     // 5. Return to origin: navigate from /orders into Settings and click Back to admin -> lands back on /orders
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/orders");
-    await page.getByRole("link", { name: "Settings" }).click();
+    await openSettings(page);
     await expect(page).toHaveURL(/\/settings$/);
     await expect(rail.getByRole("link", { name: "Back to admin", exact: true })).toHaveAttribute("href", "/orders");
     await rail.getByRole("link", { name: "Back to admin", exact: true }).click();

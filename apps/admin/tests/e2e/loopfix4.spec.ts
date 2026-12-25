@@ -72,7 +72,7 @@ const backOnOrder = (page: Page, orderId: string) => expect(page).toHaveURL(new 
 /** The Refund page has no dialog to close and reopen: the merchant goes back to the order and opens Refund again. The re-read is allowed to land first. */
 async function leaveAndReturn(page: Page, orderId: string) {
   await page.waitForLoadState("networkidle");
-  await page.getByRole("link", { name: /^Back to order #/ }).click();
+  await page.getByRole("banner").getByRole("link", { name: /^Order #/ }).click();
   await expect(page).toHaveURL(new RegExp(`/orders/${orderId}$`));
   await page.getByRole("link", { name: "Refund", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/orders/${orderId}/refund$`));

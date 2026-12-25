@@ -31,6 +31,8 @@ export type AdminGraphqlDeps = {
   runtime: GovRuntime;
   shared?: SharedToken;
   orderStatus?: AdminGraphqlCtx["orderStatus"];
+  /** Signs bulk operation and staged upload links. */
+  bulkSigning?: AdminGraphqlCtx["bulkSigning"];
   /** Shared leaky-bucket instance (persists across shop route refreshes in createShopApp). */
   throttle?: CostThrottle;
   cost?: CostThrottleOptions;
@@ -141,7 +143,7 @@ export function adminGraphqlRoutes(db: Db, deps: AdminGraphqlDeps): Hono {
       });
     }
 
-    const ctx = createAdminGraphqlCtx(db, orgId, credential, deps.runtime, c, deps.orderStatus);
+    const ctx = createAdminGraphqlCtx(db, orgId, credential, deps.runtime, c, deps.orderStatus, deps.bulkSigning);
     const result = await execute({
       schema,
       document,

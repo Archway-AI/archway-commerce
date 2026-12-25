@@ -9,6 +9,7 @@ import { and, inArray, sql } from "drizzle-orm";
 import { gid, iso, parseGid } from "../format.ts";
 import { tickBatch } from "../catalog/loaders.ts";
 import { catalog, listConnection, loadVariantNodes, policyNode } from "../catalog/resolvers.ts";
+import * as tr from "../translations/storefront.ts";
 import type { PageArgs } from "../catalog/resolvers.ts";
 import { definitionKey, displayName, readFiles, readMetafieldDefinitions, readMetafieldRows, readMetaobjects } from "./data.ts";
 import type { FileRow, MetafieldDefinition, MetaobjectDefinition, MetaobjectRow } from "./data.ts";
@@ -28,6 +29,7 @@ type State = {
   brand?: Promise<typeof shops.$inferSelect | undefined>;
 };
 const states = new WeakMap<Ctx, State>();
+const TRANSLATED_FIELD_TYPES = /^(single_line_text_field|multi_line_text_field)$/;
 function state(ctx: Ctx): State {
   let s = states.get(ctx);
   if (!s) {
@@ -62,7 +64,7 @@ function metaobjectNode(def: MetaobjectDefinition, row: MetaobjectRow) {
   return {
     __typename: "Metaobject", id: gid("Metaobject", row.legacyId), handle: row.handle, type: def.type, createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt),
     onlineStoreUrl: null, seo: null, legacyId: String(row.legacyId), displayName: displayName(def, row),
-    fields: def.fieldDefinitions.map((f) => ({ key: f.key, type: f.type, value: row.fields[f.key] ?? null })),
+    fields: def.fieldDefinitions.map((f) => ({ key: f.key, type: f.type, value: row.fields[f.key] ?? null, _owner: row.id })),
   };
 }
 
@@ -162,7 +164,7 @@ async function menuNode(ctx: Ctx, menu: Awaited<ReturnType<typeof readMenus>>[nu
   const build = (item: MenuItem): object => {
     const resourceGid = item.resourceId ? (targets.get(`${item.type}:${item.resourceId}`)?.gid ?? null) : null;
     return {
-      id: gid("MenuItem", item.legacyId), title: item.title, type: item.type, tags: item.tags, resourceId: resourceGid, url: menuItemUrl(item, targets, ctx.orgId),
+      id: gid("MenuItem", item.legacyId), title: tr.text(ctx, "menu_item", item.id, "title", item.title), type: item.type, tags: item.tags, resourceId: resourceGid, url: menuItemUrl(item, targets, ctx.orgId),
       items: item.items.map(build), _resource: () => menuResource(ctx, item, resourceGid),
     };
   };
@@ -232,7 +234,12 @@ export const contentResolvers: ResolverMap = {
   Article: metafieldResolvers("ARTICLE", (a) => a.id, typed("Article")),
   Blog: metafieldResolvers("BLOG", (b) => b.id, typed("Blog")),
   Metafield: ReferenceFields,
-  MetaobjectField: ReferenceFields,
+  MetaobjectField: {
+    ...ReferenceFields,
+    // Text fields answer the request's language (src/translations); references and other values are never translated.
+    value: (f: { key: string; type: string; value: string | null; _owner: string }, _a: unknown, ctx: Ctx) =>
+      TRANSLATED_FIELD_TYPES.test(f.type) ? tr.text(ctx, "metaobject", f._owner, f.key, f.value) : f.value,
+  },
   Metaobject: { field: (m: { fields: { key: string }[] }, a: { key: string }) => m.fields.find((f) => f.key === a.key) ?? null },
   MenuItem: { resource: (item: { _resource: () => Promise<unknown> }) => item._resource() },
 };

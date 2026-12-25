@@ -38,7 +38,7 @@ export function anrokTaxProvider({ environment, apiKey }: Credentials, options: 
           id: ephemeral ? undefined : doc.key, parentTransactionId: doc.parent,
           currencyCode: doc.currency, accountingDate: doc.date, customerAddress: { ...address, region: state },
           lineItems: doc.lines.map(l => ({
-            id: l.reference, productExternalId: l.reference, quantity: String(l.quantity),
+            id: l.reference, productExternalId: l.taxCode || l.reference, quantity: String(l.quantity),
             amount: amount(l.amountMinor), isTaxIncludedInAmount: doc.inclusive,
           })),
         },

@@ -339,4 +339,23 @@ describe("catalog webhook payloads are Shopify's REST resources", () => {
     assertMatchesSample("metaobjects/delete", deleted);
     assert.deepEqual(deleted, { id: gid("Metaobject", made.legacyId), type: "contract-swatch", handle: "forest", created_by_app_id: null });
   });
+
+  test("variants/in_stock carries Shopify's ProductVariant resource when stock crosses from zero to positive", async () => {
+    await probe.subscribe("variants/in_stock");
+    const tee = await makeTee("instock-tee");
+    await probe.collect();
+    // Variant 1 started at 0 stock; restock +6 at the default location.
+    const { location_id: locationId } = await s.one<{ location_id: string }>(`select location_id from base.cm__inventory_levels where variant_id = $1`, [tee.variantIds[0]]);
+    const vRow = await s.one<{ legacy_id: string; sku: string }>(`select legacy_id, sku from base.cm__variants where id = $1`, [tee.variantIds[1]]);
+    await s.ok("POST", "/inventory/adjustments", { reason: "correction", name: "available", changes: [{ delta: 6, inventoryItemId: tee.variantIds[1], locationId }] });
+    const body = only((await probe.collect()).filter((d) => d.topic === "variants/in_stock"), "variants/in_stock");
+    assertMatchesSample("variants/in_stock", body);
+    assert.equal(body.id, Number(vRow.legacy_id));
+    assert.equal(body.product_id, tee.legacyId);
+    assert.equal(body.admin_graphql_api_id, gid("ProductVariant", vRow.legacy_id));
+    assert.equal(body.sku, vRow.sku);
+    assert.equal(body.price, "29.99");
+    assert.equal(body.inventory_quantity, 6);
+    assert.equal(body.old_inventory_quantity, 0);
+  });
 });

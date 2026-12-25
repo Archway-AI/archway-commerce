@@ -2,6 +2,7 @@
 // governed executor's) and changes only what differs, so a rerun with the same file writes nothing.
 // Nothing here reaches Stripe, the mail queue or the stock ledger: an imported order is history, not a sale. An imported order, and a customer
 // the importer sends (source "import"), queue no outbox row unless the request sets liveEvents: true (quiet.ts).
+import { queueNotice } from "../email/notice-queue.ts";
 import { createHash, randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Tx } from "../db/client.ts";
@@ -13,7 +14,7 @@ import {
 import { allocateLegacyIds, lockProduct, requireVersion } from "../admin/catalog.ts";
 import { queueProduct } from "../admin/events.ts";
 import { storedSources } from "../catalog/media-view.ts";
-import { queueOrderCreated } from "../orders/common.ts";
+import { queueOrderCancelled, queueOrderCreated } from "../orders/common.ts";
 import { queueRefundCreated } from "../orders/refund-webhook.ts";
 import { WriteError } from "../admin/input.ts";
 import { allocateByWeight as allocate } from "../money/allocate.ts";
@@ -139,6 +140,8 @@ export async function updateCustomer(live: Tx, orgId: string, id: string, expect
   if (Object.keys(set).length) {
     const [row] = await tx.update(customers).set({ ...set, updatedAt: now, version: sql`${customers.version} + 1` }).where(and(eq(customers.orgId, orgId), eq(customers.id, id))).returning();
     await queueCustomerEvent(tx, orgId, "customers/update", customerPayload(row));
+    // The new address is told the account moved to it. An import is a bulk copy of another shop's data, so it mails nobody.
+    if (set.email && patch.source !== "import") await queueNotice(tx, orgId, "customers/email_changed", { id: String(row.legacyId) });
   }
   if (patch.addresses) await addAddresses(tx, orgId, id, patch.addresses, now);
   await applyConsent(tx, orgId, id, patch.emailMarketingConsent, now, patch.source);
@@ -281,12 +284,24 @@ function orderMoney(o: OrderImport) {
   const off = subtotal === null
     ? discountOffShipping(o.shippingLines, { shippingMinor: listedShipping, discountMinor: shopifyDiscount }) ?? 0n
     : subtractMinor(shopifyDiscount, subtractMinor(listedGoods, subtotal));
+  // Some historical exports report shippingMinor already net of the shipping discount while discountMinor still carries both merchandise and
+  // shipping discounts (for example a $0 subscriber-credit order with a free-shipping code). When the total discount exceeds the listed goods
+  // and the stated subtotal reconciles with shippingMinor as charged (and not with shippingMinor less the shipping discount), separate the
+  // shipping discount without deducting it from shipping a second time or counting it in the tax remainder.
+  const taxOptions = o.taxesIncluded === true ? [0n] : o.taxesIncluded === false ? [o.taxMinor ?? 0n] : [0n, o.taxMinor ?? 0n];
+  const grossShippingFits = subtotal !== null && off <= listedShipping
+    && taxOptions.some((t) => sumMinor([subtotal, subtractMinor(listedShipping, off), t]) === placed);
+  const netShippingFits = subtotal !== null && off > 0n
+    && taxOptions.some((t) => sumMinor([subtotal, listedShipping, t]) === placed);
+  const shippingAlreadyNet = shopifyDiscount > listedGoods && !grossShippingFits && netShippingFits;
   const priced = (included: boolean) => {
     const net = o.lineItems.map((l) => subtractMinor(multiplyMinor(l.priceMinor, BigInt(l.quantity)), included ? lineTax(l) : 0n));
     if (net.some((n) => n < 0n)) return null;
     // Keep the original discount allocation whenever it fits. Removing included tax can change that limit.
     const gross = sumMinor(net);
-    const shippingDiscount = shopifyDiscount > gross && off <= listedShipping ? off : 0n;
+    const shippingDiscount = shippingAlreadyNet
+      ? off
+      : shopifyDiscount > gross && off <= listedShipping ? off : 0n;
     const merchandiseDiscount = subtractMinor(shopifyDiscount, shippingDiscount);
     if (merchandiseDiscount > gross || (shippingDiscount > 0n && !o.linesHoldWholeDiscount && own > merchandiseDiscount)) return null;
     const shares = own === merchandiseDiscount ? o.lineItems.map((l) => l.discountMinor ?? 0n) : allocate(merchandiseDiscount, net);
@@ -297,14 +312,17 @@ function orderMoney(o: OrderImport) {
       return splitTaxInclusiveLine({ quantity: q, grossMinor: multiplyMinor(l.priceMinor, q), discountMinor: shares[i], taxMinor: stated });
     });
     const shippingTax = included ? sumMinor(shippingTaxes) : 0n;
-    return { lines, gross, discount: merchandiseDiscount, shippingDiscount, subtotal, shipping: subtractMinor(listedShipping, shippingDiscount, shippingTax),
+    const storedShipping = shippingAlreadyNet
+      ? subtractMinor(listedShipping, shippingTax)
+      : subtractMinor(listedShipping, shippingDiscount, shippingTax);
+    return { lines, gross, discount: merchandiseDiscount, shippingDiscount, subtotal, shipping: storedShipping,
       spreadFreight: shippingDiscount > 0n && o.linesHoldWholeDiscount && own === shopifyDiscount,
       ownDiscounts: own === merchandiseDiscount && (o.linesHoldWholeDiscount !== true || shippingDiscount > 0n) };
   };
   const beforeTax = (p: { gross: bigint; discount: bigint; shipping: bigint }) => sumMinor([subtractMinor(p.gross, p.discount), p.shipping]);
   const plain = priced(false);
   if (!plain) throw new WriteError(400, "discountMinor is more than the lines are worth");
-  const remainder = subtractMinor(listedRemainder, fees);
+  const remainder = subtractMinor(listedRemainder, fees, shippingAlreadyNet ? off : 0n);
   const shopifyTax = o.taxMinor ?? 0n;
   const taxesIncluded = o.taxesIncluded ?? (shopifyTax > 0n && remainder !== shopifyTax);
   // Archway's own export says an order was stored as listed (src/importer/export-orders.ts): its prices hold the tax, so none is taken out again.
@@ -368,7 +386,7 @@ function refundSplit(o: OrderImport, r: NonNullable<OrderImport["refunds"]>[numb
 }
 
 /** The address an order with no email is given: a stand-in for the guest, from the order's id in the source shop. */
-const guestEmail = (sourceIdentifier: string) => `shopify-guest-${createHash("sha256").update(sourceIdentifier).digest("hex").slice(0, 24)}@historical.invalid`;
+export const guestEmail = (sourceIdentifier: string) => `shopify-guest-${createHash("sha256").update(sourceIdentifier).digest("hex").slice(0, 24)}@historical.invalid`;
 
 /** Only complete buyer-currency evidence can explain a shop-currency excess. */
 function verifiedMarketsRefund(o: OrderImport, sales: NonNullable<OrderImport["transactions"]>, captured: bigint, refundTotal: bigint): boolean {
@@ -400,26 +418,20 @@ function verifiedMarketsRefund(o: OrderImport, sales: NonNullable<OrderImport["t
   return true;
 }
 
-export async function importOrder(live: Tx, orgId: string, o: OrderImport, now = new Date()) {
-  const tx = importTx(live, o.liveEvents);
-  if (o.email && await isRedactedEmail(tx, orgId, o.email)) throw new WriteError(409, "this order is from a person who was redacted at their request; it is not imported");
-
-  // The customer the order will name comes before the shop's counter row (the lock order, src/customer/holders.ts): a transaction that holds the counter row and waits for the row of a customer whose erasure
-  // is running holds up every other import, and the erasure may be waiting for a cart one of them holds. An address nobody holds yet takes no lock; its customer is made below, under the counter row.
-  await lockHolders(tx, orgId, { emails: [o.email ?? guestEmail(o.sourceIdentifier)] });
-  // The counter row next (src/db/shop-counters.ts): two imports of one order are serialized (the second finds the first's), and the number picked below stays free.
-  const next = await lockOrderNumberInTx(tx, orgId);
-  if (next === null) throw new WriteError(404, "Shop not found");
-  const seen = await readOrderBySource(tx, orgId, o.sourceIdentifier);
-  if (seen) return { ...seen, created: false };
-
+/**
+ * Pure computation of every stored row for a historical Shopify order import (money split, tax-inclusive line rows,
+ * refund allocations, fulfillment line allocation, and shopifyHistory snapshot). Shared between single-record
+ * `importOrder` and bulk `POST /import/canonical-ndjson` so both paths stay 100% bit-for-bit identical.
+ */
+export function planImportedOrder(orgId: string, orderId: string, o: OrderImport) {
   const stored = orderMoney(o);
-  const { lines: pricedLines, gross, discount, shipping, tax, shippingTax, taxesIncluded, taxInside, listedWithTax, total, fees } = stored;
+  const { lines: pricedLines, taxInside, listedWithTax, total, fees } = stored;
 
   const refundTotal = (o.refunds ?? []).reduce((sum, r) => sum + r.amountMinor, 0n);
   const paidClass = o.financialStatus === "PAID" || o.financialStatus === "PARTIALLY_REFUNDED" || o.financialStatus === "REFUNDED";
   const partial = o.financialStatus === "PARTIALLY_PAID";
-  const maxPaid = o.outstandingMinor !== undefined && o.outstandingMinor < o.totalMinor ? o.totalMinor - o.outstandingMinor : 0n;
+  const outstanding = o.outstandingMinor !== undefined ? positiveMinor(o.outstandingMinor) : undefined;
+  const maxPaid = outstanding !== undefined && outstanding < o.totalMinor ? subtractMinor(o.totalMinor, outstanding) : 0n;
   const paidTransactions = (o.transactions ?? []).filter((t) => t.currency === o.currency && ["SALE", "CAPTURE"].includes(t.kind) && ["SUCCESS", "SUCCEEDED"].includes(t.status));
   // What was captured is what the payments took (Shopify's SALE and CAPTURE transactions), never the order's total: an order Shopify calls paid can
   // still owe a cent. A file that lists no transactions (a CSV export) leaves the status to say it.
@@ -443,43 +455,10 @@ export async function importOrder(live: Tx, orgId: string, o: OrderImport, now =
   const refundedUnits = new Map<number, number>();
   for (const rl of refundPlan.flatMap((p) => p.split.lines)) refundedUnits.set(rl.lineIndex, (refundedUnits.get(rl.lineIndex) ?? 0) + rl.quantity);
   for (const [i, q] of refundedUnits) if (q > o.lineItems[i].quantity) throw new WriteError(400, `line ${i} is refunded ${q} times but was bought ${o.lineItems[i].quantity}`);
-  const financial = paidClass ? refunded === 0n || captured === 0n ? "paid" : refunded === captured ? "refunded" : "partially_refunded"
+  const financial: "paid" | "refunded" | "partially_refunded" | "voided" | "authorized" | "pending" =
+    paidClass ? refunded === 0n || captured === 0n ? "paid" : refunded === captured ? "refunded" : "partially_refunded"
     : o.financialStatus === "EXPIRED" || o.financialStatus === "VOIDED" ? "voided"
     : o.financialStatus === "AUTHORIZED" ? "authorized" : "pending";
-
-  const email = o.email ?? guestEmail(o.sourceIdentifier);
-  // The customer's row is held (shared) from here to the commit: an erasure of them holds it until it commits, so this order and the cart written for it either commit before the erasure reads
-  // (and are erased) or wait for it and find the address held by nobody, and make a new customer (src/customer/holders.ts).
-  let [customer] = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.email, email))).for("key share");
-  if (!customer) {
-    const a = o.billingAddress ?? o.shippingAddress;
-    // A live paid order (its ids come from a preallocated block, not under the counter row this import holds: src/db/shop-counters.ts) or a
-    // sign-in may make this address's customer at the same moment. createCustomer's insert yields to the row that won and refuses; the order
-    // then names that row, held as above.
-    const made = await createCustomer(tx, orgId, customerInput({ email, firstName: a?.firstName, lastName: a?.lastName, phone: o.phone }), o.processedAt)
-      .catch(async (error: unknown) => {
-        if (!isEmailTaken(error)) throw error;
-        [customer] = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.email, email))).for("key share");
-        if (!customer) throw error;
-        return null;
-      });
-    if (made) [customer] = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, made.id)));
-  }
-
-  // Number: Shopify's own when it is free, else the next one. The counter always ends above every number in use.
-  const wanted = o.number ?? Number(/\d+/.exec(o.name ?? "")?.[0]);
-  const [taken] = Number.isInteger(wanted) && wanted > 0
-    ? await tx.select({ id: orders.id }).from(orders).where(and(eq(orders.orgId, orgId), eq(orders.number, wanted))) : [{ id: "no number" }];
-  const number = taken ? next : wanted;
-  await bumpOrderNumberFloorInTx(tx, orgId, number + 1);
-
-  const [orderLegacyId] = await allocateLegacyIds(tx, orgId);
-  const cartId = randomUUIDv7(), checkoutId = randomUUIDv7(), orderId = randomUUIDv7();
-  await tx.insert(carts).values({ orgId, id: cartId, token: `shopify-import-${randomUUIDv7()}`, keySha256: "imported", currency: o.currency, buyerEmail: o.email ?? null, status: "completed", createdAt: o.processedAt, updatedAt: o.processedAt });
-  await tx.insert(checkouts).values({
-    orgId, id: checkoutId, cartId, cartVersion: 1, status: "completed", currency: o.currency, subtotalMinor: gross, discountMinor: discount, shippingMinor: shipping, taxMinor: tax,
-    totalMinor: total, taxesIncluded: taxInside, lines: [], expiresAt: o.processedAt, createdAt: o.processedAt, mode: "payment",
-  });
 
   // A line one refund gives back units of with two or more restock types is stored in parts, each of one or two rows at the line's prices: the
   // units its refunds cancelled, returned and refunded without restock, and the units no refund took. A refund row has one restock type
@@ -574,7 +553,7 @@ export async function importOrder(live: Tx, orgId: string, o: OrderImport, now =
     const give = (key: string, add: bigint, cap: (r: (typeof lineRows)[number]) => bigint) => {
       const given = (k: number) => named.get(`${key}:${part}:${k}`) ?? 0n;
       const parts = shareOverTakers(add, takers.map((k) => ({ units: units[k], quantity: BigInt(all[k].quantity), cap: cap(all[k]), room: positiveMinor(subtractMinor(cap(all[k]), given(k))) })));
-      takers.forEach((k, n) => named.set(`${key}:${part}:${k}`, sumMinor([given(k), parts[n]])));
+      takers.forEach((k, m) => named.set(`${key}:${part}:${k}`, sumMinor([given(k), parts[m]])));
       return parts;
     };
     const amounts = give("refund-amount", rl.amountMinor, rowWorth);
@@ -585,8 +564,8 @@ export async function importOrder(live: Tx, orgId: string, o: OrderImport, now =
       if (beyond > 0n) statedRowTax[n].set(all[takers[m]].id, beyond);
     });
     takers.forEach((k) => named.set(`refund-units:${part}:${k}`, sumMinor([named.get(`refund-units:${part}:${k}`) ?? 0n, units[k]])));
-    return takers.map((k, n) => ({
-      orgId, orderId, orderLineId: all[k].id, quantity: minorAsNumber(units[k]), amountMinor: amounts[n], subtotalMinor: subtotals[n], taxMinor: taxes[n],
+    return takers.map((k, m) => ({
+      orgId, orderId, orderLineId: all[k].id, quantity: minorAsNumber(units[k]), amountMinor: amounts[m], subtotalMinor: subtotals[m], taxMinor: taxes[m],
       // Shopify's restock choice is kept; no stock of ours moved (an imported order is history), so nothing was restocked here.
       restock: false, restockType: rl.restockType,
     }));
@@ -599,7 +578,7 @@ export async function importOrder(live: Tx, orgId: string, o: OrderImport, now =
     if (pair.length !== 2) continue;
     const back = pair.map((row) => refundRows.flat().filter((x) => x.orderLineId === row.id)
       .reduce((n, x) => sumMinor([n, x.amountMinor > x.subtotalMinor ? x.amountMinor : x.subtotalMinor]), 0n));
-    const unitsBack = pair.map((row) => refundRows.flat().filter((x) => x.orderLineId === row.id).reduce((n, x) => n + x.quantity, 0));
+    const unitsBackRow = pair.map((row) => refundRows.flat().filter((x) => x.orderLineId === row.id).reduce((n, x) => n + x.quantity, 0));
     for (const [k, j] of [[0, 1], [1, 0]]) {
       const over = positiveMinor(subtractMinor(back[k], rowWorth(pair[k])));
       const move = minMinor(minMinor(over, pair[k].discount), positiveMinor(subtractMinor(rowWorth(pair[j]), back[j])));
@@ -607,7 +586,7 @@ export async function importOrder(live: Tx, orgId: string, o: OrderImport, now =
       pair[j].discount = sumMinor([pair[j].discount, move]);
       // A row whose units are all back but whose refunds fell short of its worth would keep money no unit can be refunded for: it takes that much of
       // the other row's discount, so a preview of the other row's units left quotes what Shopify says remains (Codex IMPREV3 #1b).
-      const short = unitsBack[k] >= pair[k].quantity ? positiveMinor(subtractMinor(rowWorth(pair[k]), back[k])) : 0n;
+      const short = unitsBackRow[k] >= pair[k].quantity ? positiveMinor(subtractMinor(rowWorth(pair[k]), back[k])) : 0n;
       const take = minMinor(short, pair[j].discount);
       pair[k].discount = sumMinor([pair[k].discount, take]);
       pair[j].discount = subtractMinor(pair[j].discount, take);
@@ -626,7 +605,7 @@ export async function importOrder(live: Tx, orgId: string, o: OrderImport, now =
   const cancelledUnits = (i: number) => refundPlan.flatMap((p) => p.split.lines).filter((rl) => rl.lineIndex === i && rl.restockType === "CANCEL").reduce((n, rl) => n + rl.quantity, 0);
   const allDone = o.lineItems.every((l, i) => (fulfilledQty.get(i) ?? 0) >= l.quantity - cancelledUnits(i));
   const anyDone = [...fulfilledQty.values()].some((q) => q > 0);
-  const fulfillmentStatus = !anyDone ? "unfulfilled" : allDone ? "fulfilled" : "partial";
+  const fulfillmentStatus: "unfulfilled" | "partial" | "fulfilled" = !anyDone ? "unfulfilled" : allDone ? "fulfilled" : "partial";
   const snapshot = JSON.parse(JSON.stringify({
     presentmentCurrency: o.presentmentCurrency, presentmentTotalMinor: o.presentmentTotalMinor, currentTotalMinor: o.currentTotalMinor,
     ...(stored.shippingDiscount ? { [SHIPPING_DISCOUNT]: stored.shippingDiscount } : {}),
@@ -657,7 +636,7 @@ export async function importOrder(live: Tx, orgId: string, o: OrderImport, now =
     // separately when the ledger must reallocate just the merchandise share.
     lineItems: o.lineItems.map((line) => ({ taxLines: line.taxLines, sourceId: line.sourceId,
       ...(stored.spreadFreight ? { discountMinor: line.discountMinor, quantity: line.quantity } : {}) })),
-    financialStatus: o.financialStatus, cancelledAt: o.cancelledAt, closedAt: o.closedAt, outstandingMinor: o.outstandingMinor,
+    financialStatus: o.financialStatus, cancelledAt: o.cancelledAt, closedAt: o.closedAt, outstandingMinor: outstanding,
     fulfillments: o.fulfillments, refunds: o.refunds,
   }, (_key, value: unknown) => typeof value === "bigint" ? Number(value) : value));
 
@@ -669,6 +648,122 @@ export async function importOrder(live: Tx, orgId: string, o: OrderImport, now =
     const delta = subtractMinor(o.currentTotalMinor, initial);
     if (delta !== 0n) snapshot[CURRENT_TOTAL_DELTA] = minorAsNumber(delta);
   }
+
+  // Which stored rows each counted fulfilment ships, line by line. The fulfilments are taken in date order (the file's order on the same date), and
+  // a return comes back from a row that had shipped it by the refund's date: a shipment on the refund's day counts (Codex IMPREV6 #3, IMPREV7 #3).
+  // Each shipment first covers the returns of a row that no shipment covers yet, the earliest return first (those dated on or after the shipment,
+  // then any the file dates before every shipment); then units no refund took, so a later return can find them; then any room left. A row ships no
+  // unit its refunds cancelled (Shopify ships no cancelled unit; Codex IMPREV4 #4). What passes every row's room (none should) goes on the first row.
+  const shipRows = new Map<string, bigint>();
+  const counts = (f: NonNullable<OrderImport["fulfillments"]>[number]) => f.status !== "cancelled" && f.status !== "failure";
+  const shipOrder = (o.fulfillments ?? []).map((f, k) => ({ f, k, at: (f.createdAt ?? o.processedAt).getTime() })).filter(({ f }) => counts(f))
+    .sort((a, b) => a.at - b.at || a.k - b.k);
+  for (const i of new Set(lineRows.map((r) => r.position))) {
+    const all = lineRows.filter((r) => r.position === i);
+    const back = (row: (typeof lineRows)[number], type?: string) => BigInt(refundRows.flat().filter((x) => x.orderLineId === row.id && (type === undefined || x.restockType === type))
+      .reduce((n, x) => n + x.quantity, 0));
+    // Each row's returns, one date a unit, earliest first.
+    const returns = all.map((row) => refundPlan.flatMap((p, n) => refundRows[n].filter((x) => x.orderLineId === row.id && x.restockType === "RETURN")
+      .flatMap((x) => Array.from({ length: x.quantity }, () => p.at.getTime()))).sort((x, y) => x - y));
+    const cancelled = all.map((row) => back(row, "CANCEL"));
+    const kept = all.map((row) => subtractMinor(BigInt(row.quantity), back(row)));
+    const shipped = all.map(() => 0n);
+    for (const { f, k, at } of shipOrder) {
+      let left = BigInt(f.lineItems.filter((li) => li.lineIndex === i).reduce((n, li) => n + li.quantity, 0));
+      const room = (j: number) => subtractMinor(subtractMinor(BigInt(all[j].quantity), cancelled[j]), shipped[j]);
+      const nextReturn = (j: number) => shipped[j] < BigInt(returns[j].length) ? returns[j][minorAsNumber(shipped[j])] : null;
+      const pick = (): number => {
+        const open = all.map((_, j) => j).filter((j) => room(j) > 0n);
+        const due = open.filter((j) => nextReturn(j) !== null)
+          .sort((x, y) => Number(nextReturn(x)! < at) - Number(nextReturn(y)! < at) || nextReturn(x)! - nextReturn(y)! || x - y);
+        if (due.length) return due[0];
+        const free = open.find((j) => shipped[j] < sumMinor([BigInt(returns[j].length), kept[j]]));
+        return free ?? open[0] ?? 0;
+      };
+      while (left > 0n) {
+        const j = pick();
+        shipped[j] = sumMinor([shipped[j], 1n]);
+        shipRows.set(`${k}:${all[j].id}`, sumMinor([shipRows.get(`${k}:${all[j].id}`) ?? 0n, 1n]));
+        left = subtractMinor(left, 1n);
+      }
+    }
+  }
+  const shippedSoFar = new Map<string, bigint>();
+  const fulfillmentPlans = (o.fulfillments ?? []).map((f, k) => {
+    const fulfillmentId = randomUUIDv7();
+    const counted = counts(f) ? "fulfilled" : "uncounted";
+    const lines = [...new Set(f.lineItems.map((li) => li.lineIndex))].flatMap((i) => {
+      const all = lineRows.filter((r) => r.position === i);
+      // A counted fulfilment ships the rows planned for it (shipRows); one that does not count fills the rows by their units.
+      let left = BigInt(f.lineItems.filter((li) => li.lineIndex === i).reduce((n, li) => n + li.quantity, 0));
+      const rows = all.map((row) => {
+        if (counted === "fulfilled") return { orgId, fulfillmentId, orderId, orderLineId: row.id, quantity: minorAsNumber(shipRows.get(`${k}:${row.id}`) ?? 0n) };
+        const done = shippedSoFar.get(row.id) ?? 0n;
+        const units = minMinor(left, positiveMinor(subtractMinor(BigInt(row.quantity), done)));
+        left = subtractMinor(left, units);
+        shippedSoFar.set(row.id, sumMinor([done, units]));
+        return { orgId, fulfillmentId, orderId, orderLineId: row.id, quantity: minorAsNumber(units) };
+      });
+      if (counted !== "fulfilled" && left > 0n && rows.length) rows[0].quantity = minorAsNumber(sumMinor([BigInt(rows[0].quantity), left]));
+      return rows.filter((x) => x.quantity > 0); // a fulfilment line of no units is never written (cm__fulfillment_lines.quantity > 0)
+    });
+    return { fulfillmentId, f, lines };
+  });
+
+  return { stored, captured, refunded, financial, fulfillmentStatus, lineRows, refundPlan, refundRows, snapshot, fulfillmentPlans };
+}
+
+export async function importOrder(live: Tx, orgId: string, o: OrderImport, now = new Date()) {
+  const tx = importTx(live, o.liveEvents);
+  if (o.email && await isRedactedEmail(tx, orgId, o.email)) throw new WriteError(409, "this order is from a person who was redacted at their request; it is not imported");
+
+  // The customer the order will name comes before the shop's counter row (the lock order, src/customer/holders.ts): a transaction that holds the counter row and waits for the row of a customer whose erasure
+  // is running holds up every other import, and the erasure may be waiting for a cart one of them holds. An address nobody holds yet takes no lock; its customer is made below, under the counter row.
+  await lockHolders(tx, orgId, { emails: [o.email ?? guestEmail(o.sourceIdentifier)] });
+  // The counter row next (src/db/shop-counters.ts): two imports of one order are serialized (the second finds the first's), and the number picked below stays free.
+  const next = await lockOrderNumberInTx(tx, orgId);
+  if (next === null) throw new WriteError(404, "Shop not found");
+  const seen = await readOrderBySource(tx, orgId, o.sourceIdentifier);
+  if (seen) return { ...seen, created: false };
+
+  const orderId = randomUUIDv7();
+  const plan = planImportedOrder(orgId, orderId, o);
+  const { stored, captured, refunded, financial, fulfillmentStatus, lineRows, refundPlan, refundRows, snapshot, fulfillmentPlans } = plan;
+  const { gross, discount, shipping, tax, shippingTax, taxesIncluded, taxInside, total } = stored;
+
+  const email = o.email ?? guestEmail(o.sourceIdentifier);
+  // The customer's row is held (shared) from here to the commit: an erasure of them holds it until it commits, so this order and the cart written for it either commit before the erasure reads
+  // (and are erased) or wait for it and find the address held by nobody, and make a new customer (src/customer/holders.ts).
+  let [customer] = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.email, email))).for("key share");
+  if (!customer) {
+    const a = o.billingAddress ?? o.shippingAddress;
+    // A live paid order (its ids come from a preallocated block, not under the counter row this import holds: src/db/shop-counters.ts) or a
+    // sign-in may make this address's customer at the same moment. createCustomer's insert yields to the row that won and refuses; the order
+    // then names that row, held as above.
+    const made = await createCustomer(tx, orgId, customerInput({ email, firstName: a?.firstName, lastName: a?.lastName, phone: o.phone }), o.processedAt)
+      .catch(async (error: unknown) => {
+        if (!isEmailTaken(error)) throw error;
+        [customer] = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.email, email))).for("key share");
+        if (!customer) throw error;
+        return null;
+      });
+    if (made) [customer] = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, made.id)));
+  }
+
+  // Number: Shopify's own when it is free, else the next one. The counter always ends above every number in use.
+  const wanted = o.number ?? Number(/\d+/.exec(o.name ?? "")?.[0]);
+  const [taken] = Number.isInteger(wanted) && wanted > 0
+    ? await tx.select({ id: orders.id }).from(orders).where(and(eq(orders.orgId, orgId), eq(orders.number, wanted))) : [{ id: "no number" }];
+  const number = taken ? next : wanted;
+  await bumpOrderNumberFloorInTx(tx, orgId, number + 1);
+
+  const [orderLegacyId] = await allocateLegacyIds(tx, orgId);
+  const cartId = randomUUIDv7(), checkoutId = randomUUIDv7();
+  await tx.insert(carts).values({ orgId, id: cartId, token: `shopify-import-${randomUUIDv7()}`, keySha256: "imported", currency: o.currency, buyerEmail: o.email ?? null, status: "completed", createdAt: o.processedAt, updatedAt: o.processedAt });
+  await tx.insert(checkouts).values({
+    orgId, id: checkoutId, cartId, cartVersion: 1, status: "completed", currency: o.currency, subtotalMinor: gross, discountMinor: discount, shippingMinor: shipping, taxMinor: tax,
+    totalMinor: total, taxesIncluded: taxInside, lines: [], expiresAt: o.processedAt, createdAt: o.processedAt, mode: "payment",
+  });
 
   const [order] = await tx.insert(orders).values({
     orgId, id: orderId, legacyId: orderLegacyId, number, displayName: o.name ?? `#${wanted}`, checkoutId, customerId: customer.id, email: o.email ?? "", phone: blank(o.phone), currency: o.currency,
@@ -723,72 +818,14 @@ export async function importOrder(live: Tx, orgId: string, o: OrderImport, now =
     if (r.amountMinor > 0n) await tx.insert(paymentTransactions).values({ orgId, id: randomUUIDv7(), orderId, kind: "refund", status: "succeeded", amountMinor: r.amountMinor, currency: o.currency, stripeObjectId: stripeRefundId, providerEventId: event, createdAt: at });
     await queueRefundCreated(tx, order, { id: row.id, rows: [row], imported: true });
   }
-  // Which stored rows each counted fulfilment ships, line by line. The fulfilments are taken in date order (the file's order on the same date), and
-  // a return comes back from a row that had shipped it by the refund's date: a shipment on the refund's day counts (Codex IMPREV6 #3, IMPREV7 #3).
-  // Each shipment first covers the returns of a row that no shipment covers yet, the earliest return first (those dated on or after the shipment,
-  // then any the file dates before every shipment); then units no refund took, so a later return can find them; then any room left. A row ships no
-  // unit its refunds cancelled (Shopify ships no cancelled unit; Codex IMPREV4 #4). What passes every row's room (none should) goes on the first row.
-  const shipRows = new Map<string, bigint>();
-  const counts = (f: NonNullable<OrderImport["fulfillments"]>[number]) => f.status !== "cancelled" && f.status !== "failure";
-  const shipOrder = (o.fulfillments ?? []).map((f, k) => ({ f, k, at: (f.createdAt ?? o.processedAt).getTime() })).filter(({ f }) => counts(f))
-    .sort((a, b) => a.at - b.at || a.k - b.k);
-  for (const i of new Set(lineRows.map((r) => r.position))) {
-    const all = lineRows.filter((r) => r.position === i);
-    const back = (row: (typeof lineRows)[number], type?: string) => BigInt(refundRows.flat().filter((x) => x.orderLineId === row.id && (type === undefined || x.restockType === type))
-      .reduce((n, x) => n + x.quantity, 0));
-    // Each row's returns, one date a unit, earliest first.
-    const returns = all.map((row) => refundPlan.flatMap((p, n) => refundRows[n].filter((x) => x.orderLineId === row.id && x.restockType === "RETURN")
-      .flatMap((x) => Array.from({ length: x.quantity }, () => p.at.getTime()))).sort((x, y) => x - y));
-    const cancelled = all.map((row) => back(row, "CANCEL"));
-    const kept = all.map((row) => subtractMinor(BigInt(row.quantity), back(row)));
-    const shipped = all.map(() => 0n);
-    for (const { f, k, at } of shipOrder) {
-      let left = BigInt(f.lineItems.filter((li) => li.lineIndex === i).reduce((n, li) => n + li.quantity, 0));
-      const room = (j: number) => subtractMinor(subtractMinor(BigInt(all[j].quantity), cancelled[j]), shipped[j]);
-      const nextReturn = (j: number) => shipped[j] < BigInt(returns[j].length) ? returns[j][minorAsNumber(shipped[j])] : null;
-      const pick = (): number => {
-        const open = all.map((_, j) => j).filter((j) => room(j) > 0n);
-        const due = open.filter((j) => nextReturn(j) !== null)
-          .sort((x, y) => Number(nextReturn(x)! < at) - Number(nextReturn(y)! < at) || nextReturn(x)! - nextReturn(y)! || x - y);
-        if (due.length) return due[0];
-        const free = open.find((j) => shipped[j] < sumMinor([BigInt(returns[j].length), kept[j]]));
-        return free ?? open[0] ?? 0;
-      };
-      while (left > 0n) {
-        const j = pick();
-        shipped[j] = sumMinor([shipped[j], 1n]);
-        shipRows.set(`${k}:${all[j].id}`, sumMinor([shipRows.get(`${k}:${all[j].id}`) ?? 0n, 1n]));
-        left = subtractMinor(left, 1n);
-      }
-    }
-  }
-  const shippedSoFar = new Map<string, bigint>();
   const [location] = await tx.select({ id: locations.id }).from(locations).where(and(eq(locations.orgId, orgId), eq(locations.active, true))).orderBy(sql`${locations.isDefault} desc`, locations.id).limit(1);
-  for (const f of o.fulfillments ?? []) {
+  for (const { fulfillmentId, f, lines: shipped } of fulfillmentPlans) {
     if (!location) throw new WriteError(409, "The shop has no active location to attach fulfillments to");
-    const fulfillmentId = randomUUIDv7();
     await tx.insert(fulfillments).values({ orgId, id: fulfillmentId, orderId, locationId: location.id, stockVariantIds: [] /* shipped before Archway saw the order: no stock of ours to take (db/0514) */, status: f.status ?? "success", trackingCompany: blank(f.trackingCompany), trackingNumber: blank(f.trackingNumber), trackingUrl: blank(f.trackingUrl), createdAt: f.createdAt ?? o.processedAt });
-    const counted = counts(f) ? "fulfilled" : "uncounted";
-    const k = (o.fulfillments ?? []).indexOf(f);
-    const shipped = [...new Set(f.lineItems.map((li) => li.lineIndex))].flatMap((i) => {
-      const all = lineRows.filter((r) => r.position === i);
-      // A counted fulfilment ships the rows planned for it (shipRows); one that does not count fills the rows by their units.
-      let left = BigInt(f.lineItems.filter((li) => li.lineIndex === i).reduce((n, li) => n + li.quantity, 0));
-      const rows = all.map((row) => {
-        if (counted === "fulfilled") return { orgId, fulfillmentId, orderId, orderLineId: row.id, quantity: minorAsNumber(shipRows.get(`${k}:${row.id}`) ?? 0n) };
-        const done = shippedSoFar.get(row.id) ?? 0n;
-        const units = minMinor(left, positiveMinor(subtractMinor(BigInt(row.quantity), done)));
-        left = subtractMinor(left, units);
-        shippedSoFar.set(row.id, sumMinor([done, units]));
-        return { orgId, fulfillmentId, orderId, orderLineId: row.id, quantity: minorAsNumber(units) };
-      });
-      if (counted !== "fulfilled" && left > 0n && rows.length) rows[0].quantity = minorAsNumber(sumMinor([BigInt(rows[0].quantity), left]));
-      return rows.filter((x) => x.quantity > 0); // a fulfilment line of no units is never written (cm__fulfillment_lines.quantity > 0)
-    });
     if (shipped.length) await tx.insert(fulfillmentLines).values(shipped);
     await queue("fulfillments/create", { id: orderLegacyId.toString(), number, fulfillmentSourceId: f.sourceId, status: f.status ?? "success" });
   }
-  if (o.cancelledAt) await queue("orders/cancelled", { id: orderLegacyId.toString(), number });
+  if (o.cancelledAt) await queueOrderCancelled(tx, order, { id: orderLegacyId.toString(), number, imported: true });
   return { id: orderId, number, created: true };
 }
 

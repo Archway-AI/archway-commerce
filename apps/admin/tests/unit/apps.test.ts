@@ -9,6 +9,8 @@ import {
   developerOf,
   effectiveScopes,
   filterGroups,
+  formatAppSourceBadge,
+  formatOwnedResources,
   formatRelativeDate,
   groupScopes,
   parseTab,
@@ -257,6 +259,9 @@ describe("the admin proxy allow-list", () => {
     expect(ALLOWED_PREFIXES.has("scopes")).toBe(true);
     expect(proxyPathProblem(["apps"])).toBeNull();
     expect(proxyPathProblem(["apps", "abc", "install"])).toBeNull();
+    expect(proxyPathProblem(["apps", "inspect-source"])).toBeNull();
+    expect(proxyPathProblem(["apps", "install-source"])).toBeNull();
+    expect(proxyPathProblem(["apps", "abc", "upgrade-source"])).toBeNull();
     expect(proxyPathProblem(["scopes"])).toBeNull();
   });
   it("still refuses what is not listed, and paths that climb", () => {
@@ -268,5 +273,40 @@ describe("the admin proxy allow-list", () => {
     expect(proxyPathProblem(["apps", "a/b"])?.status).toBe(400);
     expect(proxyPathProblem([])?.status).toBe(400);
     expect(proxyPathProblem(undefined)?.status).toBe(400);
+  });
+});
+
+describe("GitHub source app helpers", () => {
+  it("formats GitHub repo badge, manifest URL badge, and owned extensions summary", () => {
+    expect(formatAppSourceBadge(null)).toBeNull();
+    expect(
+      formatAppSourceBadge({
+        kind: "github",
+        spec: "github:northwind/vip@v1.0.0",
+        repo: "northwind/vip",
+        ref: "v1.0.0",
+        pinnedSha: "abcdef1234567890abcdef1234567890abcdef12",
+        manifestSha256: "0".repeat(64),
+        version: "1.0.0",
+        syncedAt: "2026-12-24T00:00:00.000Z",
+      }),
+    ).toBe("northwind/vip @ abcdef1");
+    expect(
+      formatAppSourceBadge({
+        kind: "url",
+        spec: "https://app.example.com/archway-app.json",
+        repo: null,
+        ref: null,
+        pinnedSha: null,
+        manifestSha256: "0".repeat(64),
+        version: "2.1.0",
+        syncedAt: null,
+      }),
+    ).toBe("v2.1.0");
+    expect(formatOwnedResources({ functions: 0, pixels: 0, checkoutBlocks: 0, metafieldDefinitions: 0 })).toBeNull();
+    expect(formatOwnedResources({ functions: 1, pixels: 2, checkoutBlocks: 1, metafieldDefinitions: 3 })).toBe(
+      "1 function · 1 checkout block · 2 pixels · 3 metafields",
+    );
+    expect(breadcrumbsForPath("/settings/apps/install").at(-1)?.label).toBe("Install from GitHub");
   });
 });

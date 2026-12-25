@@ -23,7 +23,8 @@ import {
 import { subtractMinor, sumMinor } from "../money/money.ts";
 import { queueOrderCreated } from "../orders/common.ts";
 import { loadPlans } from "./plans.ts";
-import { contractAttributes } from "./custom-attributes.ts";
+import { contractAttributes, recurringLineAttributesOf } from "./custom-attributes.ts";
+import { currentShopSettings, parseNonRecurringLineAttributeKeys } from "../shop/settings.ts";
 import { assessOrder, lockChargeAssessment } from "../orders/risk.ts";
 import { routeColumns } from "../payments/events.ts";
 import { attachStripeSaleIntent } from "../orders/payment-intents.ts";
@@ -362,9 +363,13 @@ async function createRecurringOrder(tx: Tx, ctx: EventCtx, contract: ContractRow
   if (!originCheckout) {
     await tx.insert(carts).values({ orgId, id: cartId, token: `subscription-renewal-${orderId}`, keySha256: "subscription-renewal", currency, status: "completed", createdAt: now, updatedAt: now });
   }
+  const extraExcluded = contract.lines.some((l) => l.attributes?.length)
+    ? parseNonRecurringLineAttributeKeys((await currentShopSettings(tx, orgId)).subscriptions.nonRecurringLineAttributeKeys)
+    : [];
+  const renewalLineAttrs = (attributes: readonly { key: string; value: string }[]) => recurringLineAttributesOf(attributes, extraExcluded);
   const snapshot: SnapshotLine[] = contract.lines.map((l, i) => ({
     lineId: receipts[i]?.reference ?? `${orderId}:${i}`, ...(receipts[i] ? { taxMinor: receipts[i].taxMinor.toString() } : {}), variantId: l.variantId, productId: l.productId, productTitle: l.productTitle, variantTitle: l.variantTitle, sku: l.sku,
-    quantity: l.quantity, unitMinor: l.unitMinor, discountMinor: lineDiscounts[i].toString(), requiresShipping: l.requiresShipping, attributes: l.attributes, allocations: allocationOf(i),
+    quantity: l.quantity, unitMinor: l.unitMinor, discountMinor: lineDiscounts[i].toString(), requiresShipping: l.requiresShipping, attributes: renewalLineAttrs(l.attributes), allocations: allocationOf(i),
   }));
   const [bookkeeping] = await tx.insert(checkouts).values({
     ...routeColumns(contract), providerPaymentId: intent,
@@ -394,7 +399,7 @@ async function createRecurringOrder(tx: Tx, ctx: EventCtx, contract: ContractRow
     sellingPlanId: l.sellingPlanLegacyId ? BigInt(l.sellingPlanLegacyId) : plans.get(l.sellingPlanId)?.plan.legacyId,
     orgId, id: randomUUIDv7(), orderId, variantId: l.variantId, productId: l.productId, productTitle: l.productTitle, variantTitle: l.variantTitle, sku: l.sku,
     quantity: l.quantity, unitPriceMinor: BigInt(l.unitMinor), discountMinor: lineDiscounts[i], taxMinor: receipts[i]?.taxMinor ?? 0n,
-    taxReference: receipts[i]?.reference, taxRecoveryState: receipts[i] ? "known" as const : "review" as const, requiresShipping: l.requiresShipping, attributes: l.attributes,
+    taxReference: receipts[i]?.reference, taxRecoveryState: receipts[i] ? "known" as const : "review" as const, requiresShipping: l.requiresShipping, attributes: renewalLineAttrs(l.attributes),
     components: bundled.get(l.variantId) ?? [],
   })));
   // The code's row, as a checkout's order has one per discount. A cycle Stripe billed as the contract expects counts one of the code's cycles.
@@ -419,10 +424,10 @@ async function createRecurringOrder(tx: Tx, ctx: EventCtx, contract: ContractRow
     reasons.push(LOCAL_DELIVERY_LEFT);
     await tx.update(orders).set({ attentionReason: reasons.join("; ") }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)));
   }
-  await settlePayment(tx, ctx, orderId, intent ?? inv.id, paid, "succeeded", inv.currency ?? null);
+  const riskAssessed = await settlePayment(tx, ctx, orderId, intent ?? inv.id, paid, "succeeded", inv.currency ?? null);
   const [final] = await tx.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)));
   await queueOrderCreated(tx, final, { subscriptionContractId: Number(contract.legacyId) });
-  await assessOrder(tx, orgId, orderId, now);
+  if (!riskAssessed) await assessOrder(tx, orgId, orderId, now);
   await attempt(tx, ctx, contract, inv, { status: "success", orderId: order.id, amount: paid, cycle: contract.cyclesBilled });
 
   const periodEnd = inv.lines?.data?.[0]?.period?.end;

@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { RotateCcw } from "lucide-react";
 import { PlainBadge } from "../../../components/badges.tsx";
 import { relativeDate } from "../../../lib/relative.ts";
 import { Page } from "../../../components/page.tsx";
@@ -20,11 +19,11 @@ const STATUSES = ["requested", "open", "declined", "closed"] as const;
 
 export default async function ReturnsPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const session = await requireServerSession();
-  const timeZone = await getShopTimezone(session);
   const params = flat(await searchParams);
-  const [loaded, views] = await Promise.all([
+  const [loaded, views, timeZone] = await Promise.all([
     loadList<"returns", ReturnSummary>(session, "/returns", "returns", pagingQuery(params, { status: params.status ?? "" })),
     savedViewsFor(session, "returns"),
+    getShopTimezone(session),
   ]);
   const rows: IndexRow[] = loaded.items.map((r) => ({
     id: r.id,
@@ -42,7 +41,7 @@ export default async function ReturnsPage({ searchParams }: { searchParams: Prom
   const { prevHref, nextHref } = pageHrefs("/returns", params, loaded.nextCursor);
 
   return (
-    <Page title="Returns" icon={RotateCcw} secondary={[{ label: "Return rules", action: "cm.return_policy.set", href: "/settings/return-policy" }]}>
+    <Page title="Returns" secondary={[{ label: "Return rules", action: "cm.return_policy.set", href: "/settings/return-policy" }]}>
       <IndexTable
         resource="returns"
         staffId={session.principal.id}

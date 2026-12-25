@@ -79,7 +79,7 @@ export const paidCartPage = (message: string, storefrontUrl: string, brand: Bran
   page("Order already placed", `<main id="main" class="narrow"><div class="card"><h1>Your order is already placed</h1><p role="status">${esc(message)} Your order confirmation email has its details.</p>
 <p><a class="button" href="${esc(storefrontUrl)}">Continue shopping</a></p></div></main>`, { ...brand, homeUrl: storefrontUrl });
 
-export type SummaryLine = { title: string; variantTitle: string; quantity: number; lineMinor: bigint; imageUrl?: string | null; imageAlt?: string | null; attributes?: LineAttribute[] };
+export type SummaryLine = { title: string; variantTitle: string; quantity: number; lineMinor: bigint; purchaseLabel?: string; imageUrl?: string | null; imageAlt?: string | null; attributes?: LineAttribute[] };
 export type Summary = {
   currency: string;
   lines: SummaryLine[];
@@ -87,6 +87,8 @@ export type Summary = {
   discountMinor: bigint;
   discountCodes?: string[];
   giftCardMinor?: bigint;
+  storeCreditMinor?: bigint;
+  storeCredit?: { availableMinor: bigint; applied: boolean };
   shippingMinor: bigint;
   taxesIncluded?: boolean;
   tipMinor?: bigint;
@@ -96,7 +98,10 @@ export type Summary = {
    * The checkout page's own parts (the thank-you page has none of them): the item count beside Subtotal, "Estimated taxes" until the shopper's
    * address is known (checkout.js says "Taxes" once the Session has it), and the discount code box with a Remove button per applied code.
    */
-  checkout?: { estimatedTax: boolean; compact?: boolean };
+  checkout?: { estimatedTax: boolean; compact?: boolean; subscription?: boolean;
+    /** A pre-order's balance, charged later (src/subscriptions/deferred.ts): the total is then what is due today, and this row follows it. */
+    deferred?: { remainingMinor: bigint; due: string };
+  };
 };
 
 const itemCount = (lines: SummaryLine[]) => {
@@ -124,19 +129,24 @@ export function summaryHtml(s: Summary): string {
     const props = visibleLineAttributes(l.attributes).map((a) => `<span class="prop">${esc(a.key)}: ${esc(a.value)}</span>`).join("");
     const image = l.imageUrl ? `<img src="${esc(l.imageUrl)}" alt="${esc(l.imageAlt ?? "")}" width="64" height="64" loading="lazy">` : `<span class="noimg" aria-hidden="true"></span>`;
     return `<li class="line"><span class="thumb">${image}<span class="qty"><span class="sr-only">Quantity </span>${l.quantity}</span></span>
-<span class="what"><span class="name">${esc(l.title)}</span>${variant}${props}</span><span class="price">${m(l.lineMinor)}</span></li>`;
+<span class="what"><span class="name">${esc(l.title)}</span>${variant}${l.purchaseLabel ? `<span class="prop">${esc(l.purchaseLabel)}</span>` : ""}${props}</span><span class="price">${m(l.lineMinor)}</span></li>`;
   }).join("");
   const codes = s.discountCodes?.length ? ` <span class="code">${s.discountCodes.map(esc).join(", ")}</span>` : "";
   const onCheckout = s.checkout;
+  const storeCreditBox = onCheckout && s.storeCredit && s.storeCredit.availableMinor > 0n
+    ? `<div class="store-credit-box" id="store-credit-box"><button type="button" class="button secondary" id="store-credit-toggle" data-apply="${s.storeCredit.applied ? "0" : "1"}">${s.storeCredit.applied ? "Remove store credit" : `Apply store credit (${m(s.storeCredit.availableMinor)} available)`}</button><p class="field-error" id="e-store-credit" role="alert"></p></div>\n`
+    : "";
+  const hasTender = Boolean(s.giftCardMinor || s.storeCreditMinor);
   return `<ul class="lines" aria-label="Items in your order">${lines}</ul>
-${onCheckout ? discountForm(s.discountCodes ?? [], onCheckout.compact) : ""}<dl class="totals">
+${onCheckout ? discountForm(s.discountCodes ?? [], onCheckout.compact) : ""}${storeCreditBox}<dl class="totals">
 <div><dt>Subtotal${onCheckout ? ` &middot; ${itemCount(s.lines)}` : ""}</dt><dd>${m(s.subtotalMinor)}</dd></div>
 ${s.discountMinor > 0n ? `<div class="discount"><dt>Discount${codes}</dt><dd>&minus;${m(s.discountMinor)}</dd></div>` : ""}
 <div><dt>Shipping</dt><dd data-row="shipping">${m(s.shippingMinor)}</dd></div>
 <div><dt${onCheckout ? ` data-label="tax"` : ""}>${s.taxesIncluded ? "Included tax" : onCheckout?.estimatedTax ? "Estimated taxes" : "Taxes"}</dt><dd data-row="tax">${m(s.taxMinor)}</dd></div>
 ${s.giftCardMinor ? `<div><dt>Gift cards</dt><dd>&minus;${m(s.giftCardMinor)}</dd></div>` : ""}
-${s.tipMinor ? `<div><dt>Tip</dt><dd>${m(s.tipMinor)}</dd></div>` : ""}<div class="grand"><dt>${s.giftCardMinor ? "Amount due" : "Total"}</dt><dd><span class="cur">${esc(s.currency)}</span> <strong id="order-total" data-total>${m(s.totalMinor)}</strong></dd></div>
-</dl>`;
+${s.storeCreditMinor ? `<div><dt>Store credit</dt><dd>&minus;${m(s.storeCreditMinor)}</dd></div>\n` : ""}${s.tipMinor ? `<div><dt>Tip</dt><dd>${m(s.tipMinor)}</dd></div>` : ""}<div class="grand"><dt>${onCheckout?.subscription || onCheckout?.deferred ? "Due today" : hasTender ? "Amount due" : "Total"}</dt><dd><span class="cur">${esc(s.currency)}</span> <strong id="order-total" data-total>${m(s.totalMinor)}</strong></dd></div>
+${onCheckout?.deferred ? `<div class="remaining"><dt>Remaining balance due ${esc(onCheckout.deferred.due)}</dt><dd data-row="remaining">${m(onCheckout.deferred.remainingMinor)}</dd></div>
+` : ""}</dl>`;
 }
 
 /** The session expired unpaid or the payment failed before capture. */

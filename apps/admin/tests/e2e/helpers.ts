@@ -32,6 +32,16 @@ export async function signIn(page: Page, key: string) {
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
 }
 
+/** The shared menu: the left column from 768 px, the title's own menu on a phone. */
+export const onPhone = (page: Page) => (page.viewportSize()?.width ?? 1280) < 768;
+export const menuColumn = (page: Page) => page.getByRole("navigation", { name: "Commerce", exact: true });
+export async function openSettings(page: Page) {
+  if (onPhone(page)) {
+    await page.getByRole("button", { name: / menu$/ }).click();
+    await page.getByRole("menuitem", { name: "Store settings", exact: true }).click();
+  } else await menuColumn(page).getByRole("link", { name: "Store settings", exact: true }).click();
+}
+
 /** A screenshot at 1440 and at 390 px wide of one URL, into the shots folder. */
 export async function shoot(page: Page, name: string, url: string) {
   mkdirSync(SHOTS_DIR, { recursive: true });

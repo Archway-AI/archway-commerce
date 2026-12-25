@@ -10,14 +10,32 @@
 //
 // The three parts are split across erasure-checkout.test.ts (part 1), erasure-checkout-rounds.test.ts (part 2) and erasure-checkout-answers.test.ts (part 3).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { and, eq } from "drizzle-orm";
-import { beginCheckout, deliver, newCart } from "../checkout/test-support.ts";
+import { beginCheckout, deliver, newCart, testDatabase } from "../checkout/test-support.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { checkouts } from "../db/schema.ts";
 import { orderWorld, type OrderWorld } from "../orders/test-support.ts";
-import { draft } from "./erasure-test-support.ts";
-import { storefront, custId, deadlocks, timed, paidEvent, line, ordersOfSession, rounds } from "./erasure-checkout-test-support.ts";
+import { storefront, custId, deadlocks, deadlocksNow, timed, paidEvent, line, ordersOfSession, rounds, TOKEN } from "./erasure-checkout-test-support.ts";
+
+let sharedDbPromise: Promise<Awaited<ReturnType<typeof testDatabase>>> | undefined;
+const getSharedDb = () => (sharedDbPromise ??= testDatabase("b15rounds"));
+after(async () => {
+  if (sharedDbPromise) {
+    const db = await sharedDbPromise.catch(() => undefined);
+    await db?.drop();
+  }
+});
+
+async function makeWorkers(tag: string, count: number) {
+  const shared = await getSharedDb();
+  const worlds = await Promise.all(Array.from({ length: count }, (_, i) => orderWorld(`${tag}_${i}`, { shared })));
+  const sfs = await Promise.all(worlds.map((w) => storefront(w, `${TOKEN}-${w.shop.orgId}`)));
+  return {
+    workers: worlds.map((w, i) => ({ w, sf: sfs[i]! })),
+    done: () => Promise.all(worlds.map((w) => w.done())),
+  };
+}
 
 // ---- Part 2: rounds on an idle machine ------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -37,52 +55,67 @@ async function placeDuringRace(w: OrderWorld, email: string) {
 }
 
 test("the erasure of A against A's checkout, cart, customer write, draft and order-note writers, and a bystander's checkout, round after round", { timeout: 600_000 }, async () => {
-  const w = await orderWorld("b15t4");
+  const { workers, done } = await makeWorkers("b15t4", 3);
   try {
-    const sf = await storefront(w);
-    const before = await deadlocks(w);
+    const primary = workers[0]!.w;
+    const before = await deadlocksNow(primary);
     const outcomes: Record<string, number> = {};
     const bad: string[] = [];
-    for (let i = 0; i < rounds; i++) {
-      const A = `t4-a${i}@zqr-b15.test`, L = `t4-l${i}@yqr-b15.test`;
-      const ord = await w.place(line(w), { email: A }); const a = await custId(w, A);
-      await w.place(line(w), { email: L }); const l = await custId(w, L);
-      const d = (await w.ok("POST", "/draft-orders", { note: "d", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] }, 201)).draftOrder;
-      const dl = (await w.ok("POST", "/draft-orders", { customerId: l, note: "dl", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] }, 201)).draftOrder;
-      const cv = (await w.admin("GET", `/customers/${a}`)).json as any;
-      const res = await Promise.all([
-        timed(() => w.admin("POST", `/customers/${a}/privacy/redact`, { force: true, by: "mike", reason: "t4" })),
-        timed(() => placeDuringRace(w, A)),
-        timed(() => placeDuringRace(w, L)),
-        timed(() => sf.cartCreate(A)),
-        timed(() => w.admin("PATCH", `/customers/${a}`, { note: `n${i}`, expectedVersion: cv.version ?? cv.customer?.version })),
-        timed(() => w.admin("PATCH", `/draft-orders/${d.id}`, { expectedVersion: d.version, customerId: a })),
-        timed(() => w.admin("PATCH", `/draft-orders/${dl.id}`, { expectedVersion: dl.version, email: A })),
-        timed(() => w.admin("PATCH", `/orders/${ord.number}`, { note: `o${i}` })),
-        timed(() => w.admin("POST", "/draft-orders", { customerId: l, email: A, note: "mix", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] })),
-      ]);
-      const key = res.map((r) => r.status).join("/");
-      outcomes[key] = (outcomes[key] ?? 0) + 1;
-      for (const r of res) if (r.status >= 500) bad.push(`${key} ${JSON.stringify(r.json)}`);
-    }
-    assert.deepEqual({ answers500: bad, deadlocks: (await deadlocks(w)) - before }, { answers500: [], deadlocks: 0 }, `outcomes ${JSON.stringify(outcomes)}`);
-    assert.deepEqual(await w.violations(), []);
-  } finally { await w.done(); }
+    await Promise.all(workers.map(async ({ w, sf }, workerIdx) => {
+      for (let i = workerIdx; i < rounds; i += workers.length) {
+        const A = `t4-a${i}@zqr-b15.test`, L = `t4-l${i}@yqr-b15.test`;
+        const [ord, , dRes] = await Promise.all([
+          w.place(line(w), { email: A }),
+          w.place(line(w), { email: L }),
+          w.ok("POST", "/draft-orders", { note: "d", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] }, 201),
+        ]);
+        const d = dRes.draftOrder;
+        const [a, l] = await Promise.all([custId(w, A), custId(w, L)]);
+        const [dlRes, cvRes] = await Promise.all([
+          w.ok("POST", "/draft-orders", { customerId: l, note: "dl", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] }, 201),
+          w.admin("GET", `/customers/${a}`),
+        ]);
+        const dl = dlRes.draftOrder;
+        const cv = cvRes.json as any;
+        const res = await Promise.all([
+          timed(() => w.admin("POST", `/customers/${a}/privacy/redact`, { force: true, by: "mike", reason: "t4" })),
+          timed(() => placeDuringRace(w, A)),
+          timed(() => placeDuringRace(w, L)),
+          timed(() => sf.cartCreate(A)),
+          timed(() => w.admin("PATCH", `/customers/${a}`, { note: `n${i}`, expectedVersion: cv.version ?? cv.customer?.version })),
+          timed(() => w.admin("PATCH", `/draft-orders/${d.id}`, { expectedVersion: d.version, customerId: a })),
+          timed(() => w.admin("PATCH", `/draft-orders/${dl.id}`, { expectedVersion: dl.version, email: A })),
+          timed(() => w.admin("PATCH", `/orders/${ord.number}`, { note: `o${i}` })),
+          timed(() => w.admin("POST", "/draft-orders", { customerId: l, email: A, note: "mix", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] })),
+        ]);
+        const key = res.map((r) => r.status).join("/");
+        outcomes[key] = (outcomes[key] ?? 0) + 1;
+        for (const r of res) if (r.status >= 500) bad.push(`${key} ${JSON.stringify(r.json)}`);
+      }
+    }));
+    assert.deepEqual({ answers500: bad, deadlocks: (await deadlocks(primary)) - before }, { answers500: [], deadlocks: 0 }, `outcomes ${JSON.stringify(outcomes)}`);
+    assert.deepEqual(await primary.violations(), []);
+  } finally { await done(); }
 });
 
 test("the erasure of A against subsets of the writers of A, each subset for as many rounds", { timeout: 600_000 }, async () => {
-  const w = await orderWorld("b15t6");
+  const subsets = [["placeA"], ["placeA", "cartA"], ["placeA", "patchA", "assignA", "noteA"]];
+  const { workers, done } = await makeWorkers("b15t6", subsets.length);
   try {
-    const sf = await storefront(w);
-    const before = await deadlocks(w);
-    const subsets = [["placeA"], ["placeA", "cartA"], ["placeA", "patchA", "assignA", "noteA"]];
+    const primary = workers[0]!.w;
+    const before = await deadlocksNow(primary);
     const outcomes: Record<string, number> = {};
     const bad: string[] = [];
-    for (const subset of subsets) {
+    await Promise.all(subsets.map(async (subset, idx) => {
+      const { w, sf } = workers[idx]!;
       for (let i = 0; i < rounds; i++) {
         const A = `t6-${subset.length}-a${i}@zqr-b15.test`;
-        const ord = await w.place(line(w), { email: A }); const a = await custId(w, A);
-        const d = (await w.ok("POST", "/draft-orders", { note: "d", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] }, 201)).draftOrder;
+        const [ord, dRes] = await Promise.all([
+          w.place(line(w), { email: A }),
+          w.ok("POST", "/draft-orders", { note: "d", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] }, 201),
+        ]);
+        const d = dRes.draftOrder;
+        const a = await custId(w, A);
         const cv = (await w.admin("GET", `/customers/${a}`)).json as any;
         const all: Record<string, () => Promise<any>> = {
           placeA: () => placeDuringRace(w, A), cartA: () => sf.cartCreate(A),
@@ -95,94 +128,105 @@ test("the erasure of A against subsets of the writers of A, each subset for as m
         outcomes[key] = (outcomes[key] ?? 0) + 1;
         for (const r of res) if (r.status >= 500) bad.push(`${key} ${JSON.stringify(r.json)}`);
       }
-    }
-    assert.deepEqual({ answers500: bad, deadlocks: (await deadlocks(w)) - before }, { answers500: [], deadlocks: 0 }, JSON.stringify(outcomes));
-  } finally { await w.done(); }
+    }));
+    assert.deepEqual({ answers500: bad, deadlocks: (await deadlocks(primary)) - before }, { answers500: [], deadlocks: 0 }, JSON.stringify(outcomes));
+  } finally { await done(); }
 });
 
 test("the erasure of A against A's whole checkout (cart, session, Stripe's paid webhook), alone and with more writers: the order is made once and nothing is stamped with A", { timeout: 600_000 }, async () => {
-  const w = await orderWorld("b15t7");
+  const { workers, done } = await makeWorkers("b15t7", 3);
   try {
-    const sf = await storefront(w);
-    const before = await deadlocks(w);
+    const primary = workers[0]!.w;
+    const before = await deadlocksNow(primary);
     const tally: Record<string, number> = {};
     const bad: string[] = [];
-    for (let i = 0; i < 2 * rounds; i++) {
-      const A = `t7-a${i}@zqr-b15.test`, L = `t7-l${i}@yqr-b15.test`;
-      await w.place(line(w), { email: A }); const a = await custId(w, A);
-      await w.place(line(w), { email: L });
-      // Even rounds run A's whole checkout with the erasure and nothing else; odd rounds also run a second cart for A and a checkout of a bystander: `rounds` of each.
-      const solo = i % 2 === 0;
-      let sessionId = "";
-      let paidEvt: ReturnType<typeof paidEvent> | null = null;
-      const checkoutA = async () => {
-        const started = await beginCheckout(w.app, w.shop, w.stripe, line(w), [], A);
-        sessionId = started.sessionId;
-        paidEvt = paidEvent(w, started, A, `pi_b15_t7_${i}`);
-        return deliver(w.app, w.shop.orgId, paidEvt);
-      };
-      const [er, co] = await Promise.all([
-        timed(() => w.admin("POST", `/customers/${a}/privacy/redact`, { force: true, by: "mike", reason: "t7" })),
-        timed(checkoutA),
-        ...(solo ? [] : [timed(() => sf.cartCreate(A)), timed(() => w.place(line(w), { email: L }).then(() => ({ status: 200 })))]),
-      ]);
-      for (const r of [er, co]) if (r.status >= 500) bad.push(JSON.stringify(r));
-      // A busy erasure (409, IN_PROGRESS) is sent again; Stripe retries a webhook that failed.
-      let erased = er.status === 200;
-      if (!erased) { assert.equal(er.status, 409, JSON.stringify(er)); erased = (await w.admin("POST", `/customers/${a}/privacy/redact`, { force: true, by: "mike", reason: "t7 again" })).status === 200; }
-      assert.equal(erased, true, `round ${i}: A is erased`);
-      let paid = co.status === 200;
-      if (!paid) {
-        assert.equal(co.status, 409, `round ${i}: unexpected paid webhook status (${JSON.stringify(co)})`);
-        assert.ok(paidEvt, `round ${i}: paid event missing before webhook 409`);
-        const retry = await deliver(w.app, w.shop.orgId, paidEvt);
-        assert.equal(retry.status, 200, `round ${i}: retried paid webhook returned ${retry.status} (initial ${JSON.stringify(co)})`);
-        paid = true;
+    await Promise.all(workers.map(async ({ w, sf }, workerIdx) => {
+      for (let i = workerIdx; i < 2 * rounds; i += workers.length) {
+        const A = `t7-a${i}@zqr-b15.test`, L = `t7-l${i}@yqr-b15.test`;
+        await Promise.all([w.place(line(w), { email: A }), w.place(line(w), { email: L })]);
+        const a = await custId(w, A);
+        // Even rounds run A's whole checkout with the erasure and nothing else; odd rounds also run a second cart for A and a checkout of a bystander: `rounds` of each.
+        const solo = i % 2 === 0;
+        let sessionId = "";
+        let paidEvt: ReturnType<typeof paidEvent> | null = null;
+        const checkoutA = async () => {
+          const started = await beginCheckout(w.app, w.shop, w.stripe, line(w), [], A);
+          sessionId = started.sessionId;
+          paidEvt = paidEvent(w, started, A, `pi_b15_t7_${i}`);
+          return deliver(w.app, w.shop.orgId, paidEvt);
+        };
+        const [er, co] = await Promise.all([
+          timed(() => w.admin("POST", `/customers/${a}/privacy/redact`, { force: true, by: "mike", reason: "t7" })),
+          timed(checkoutA),
+          ...(solo ? [] : [timed(() => sf.cartCreate(A)), timed(() => w.place(line(w), { email: L }).then(() => ({ status: 200 })))]),
+        ]);
+        for (const r of [er, co]) if (r.status >= 500) bad.push(JSON.stringify(r));
+        // A busy erasure (409, IN_PROGRESS) is sent again; Stripe retries a webhook that failed.
+        let erased = er.status === 200;
+        if (!erased) { assert.equal(er.status, 409, JSON.stringify(er)); erased = (await w.admin("POST", `/customers/${a}/privacy/redact`, { force: true, by: "mike", reason: "t7 again" })).status === 200; }
+        assert.equal(erased, true, `round ${i}: A is erased`);
+        let paid = co.status === 200;
+        if (!paid) {
+          assert.equal(co.status, 409, `round ${i}: unexpected paid webhook status (${JSON.stringify(co)})`);
+          assert.ok(paidEvt, `round ${i}: paid event missing before webhook 409`);
+          const retry = await deliver(w.app, w.shop.orgId, paidEvt);
+          assert.equal(retry.status, 200, `round ${i}: retried paid webhook returned ${retry.status} (initial ${JSON.stringify(co)})`);
+          paid = true;
+        }
+        assert.equal(paid, true, `round ${i}: the paid webhook is answered 200 (${JSON.stringify(co)})`);
+        assert.equal(await ordersOfSession(w, sessionId), 1, `round ${i}: Stripe's paid event makes exactly one order`);
+        // One more repeat, as an operator does: it changes nothing that is left.
+        const own = `'%t7-a${i}@zqr%'`;
+        const stamped = (await w.t.pool.query(`
+          select 'cart:' || id k from base.cm__carts c where org_id = $1 and (email_holder_id = $2 or verified_customer_id = $2) and to_jsonb(c)::text ilike ${own}
+          union all select 'draft:' || id from base.cm__draft_orders d where org_id = $1 and email_holder_id = $2 and to_jsonb(d)::text ilike ${own}
+          union all select 'order:' || id from base.cm__orders o where org_id = $1 and customer_id = $2 and to_jsonb(o)::text ilike ${own}
+          union all select 'outbox:' || topic from base.cm__outbox where org_id = $1 and subject_customer_ids && array[$2]::uuid[] and payload::text ilike ${own}
+          union all select 'request:' || action from base.cm__gov_requests where org_id = $1 and subject_customer_ids && array[$2]::uuid[] and action not like 'cm.customers.redact' and params::text ilike ${own}`, [w.shop.orgId, a])).rows;
+        assert.deepEqual(stamped, [], `round ${i}: nothing stamped with or owned by the erased person carries their address`);
+        const key = `erasure=${er.status} webhook=${co.status} solo=${solo}`;
+        tally[key] = (tally[key] ?? 0) + 1;
       }
-      assert.equal(paid, true, `round ${i}: the paid webhook is answered 200 (${JSON.stringify(co)})`);
-      assert.equal(await ordersOfSession(w, sessionId), 1, `round ${i}: Stripe's paid event makes exactly one order`);
-      // One more repeat, as an operator does: it changes nothing that is left.
-      const own = `'%t7-a${i}@zqr%'`;
-      const stamped = (await w.t.pool.query(`
-        select 'cart:' || id k from base.cm__carts c where org_id = $1 and (email_holder_id = $2 or verified_customer_id = $2) and to_jsonb(c)::text ilike ${own}
-        union all select 'draft:' || id from base.cm__draft_orders d where org_id = $1 and email_holder_id = $2 and to_jsonb(d)::text ilike ${own}
-        union all select 'order:' || id from base.cm__orders o where org_id = $1 and customer_id = $2 and to_jsonb(o)::text ilike ${own}
-        union all select 'outbox:' || topic from base.cm__outbox where org_id = $1 and subject_customer_ids && array[$2]::uuid[] and payload::text ilike ${own}
-        union all select 'request:' || action from base.cm__gov_requests where org_id = $1 and subject_customer_ids && array[$2]::uuid[] and action not like 'cm.customers.redact' and params::text ilike ${own}`, [w.shop.orgId, a])).rows;
-      assert.deepEqual(stamped, [], `round ${i}: nothing stamped with or owned by the erased person carries their address`);
-      const key = `erasure=${er.status} webhook=${co.status} solo=${solo}`;
-      tally[key] = (tally[key] ?? 0) + 1;
-    }
-    assert.deepEqual({ answers500: bad, deadlocks: (await deadlocks(w)) - before }, { answers500: [], deadlocks: 0 }, JSON.stringify(tally));
-    assert.deepEqual(await w.violations(), []);
-  } finally { await w.done(); }
+    }));
+    assert.deepEqual({ answers500: bad, deadlocks: (await deadlocks(primary)) - before }, { answers500: [], deadlocks: 0 }, JSON.stringify(tally));
+    assert.deepEqual(await primary.violations(), []);
+  } finally { await done(); }
 });
 
 test("normal load, no erasure: every writer of one customer at once, no deadlock and no 500", { timeout: 600_000 }, async () => {
-  const w = await orderWorld("b15t3");
+  const { workers, done } = await makeWorkers("b15t3", 3);
   try {
-    const sf = await storefront(w);
-    const before = await deadlocks(w);
+    const primary = workers[0]!.w;
+    const before = await deadlocksNow(primary);
     const bad: string[] = [];
-    for (let i = 0; i < rounds; i++) {
-      const B = `t3-b${i}@yqr-b15.test`;
-      const ord = await w.place(line(w), { email: B }); const b = await custId(w, B);
-      const d = (await w.ok("POST", "/draft-orders", { note: "d", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] }, 201)).draftOrder;
-      const d2 = (await w.ok("POST", "/draft-orders", { email: B, note: "d2", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] }, 201)).draftOrder;
-      const cv = (await w.admin("GET", `/customers/${b}`)).json as any;
-      const res = await Promise.all([
-        timed(() => sf.cartCreate(B)),
-        timed(() => sf.cartCreate(B)),
-        timed(() => w.admin("POST", "/draft-orders", { email: B, note: "n", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] })),
-        timed(() => w.admin("PATCH", `/draft-orders/${d.id}`, { expectedVersion: d.version, customerId: b })),
-        timed(() => w.admin("PATCH", `/draft-orders/${d2.id}`, { expectedVersion: d2.version, email: B, note: "again" })),
-        timed(() => w.admin("PATCH", `/customers/${b}`, { note: `n${i}`, expectedVersion: cv.version ?? cv.customer?.version })),
-        timed(() => w.admin("PATCH", `/orders/${ord.number}`, { note: `o${i}` })),
-        timed(() => placeDuringRace(w, B)),
-        timed(() => w.admin("POST", `/draft-orders/${d2.id}/complete`, { paymentPending: true, expectedVersion: d2.version })),
-      ]);
-      for (const r of res) if (r.status >= 500) bad.push(JSON.stringify(r));
-    }
-    assert.deepEqual({ answers500: bad, deadlocks: (await deadlocks(w)) - before }, { answers500: [], deadlocks: 0 });
-  } finally { await w.done(); }
+    await Promise.all(workers.map(async ({ w, sf }, workerIdx) => {
+      for (let i = workerIdx; i < rounds; i += workers.length) {
+        const B = `t3-b${i}@yqr-b15.test`;
+        const [ord, dRes] = await Promise.all([
+          w.place(line(w), { email: B }),
+          w.ok("POST", "/draft-orders", { note: "d", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] }, 201),
+        ]);
+        const d = dRes.draftOrder;
+        const [b, d2Res] = await Promise.all([
+          custId(w, B),
+          w.ok("POST", "/draft-orders", { email: B, note: "d2", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] }, 201),
+        ]);
+        const d2 = d2Res.draftOrder;
+        const cv = (await w.admin("GET", `/customers/${b}`)).json as any;
+        const res = await Promise.all([
+          timed(() => sf.cartCreate(B)),
+          timed(() => sf.cartCreate(B)),
+          timed(() => w.admin("POST", "/draft-orders", { email: B, note: "n", lines: [{ title: "l", quantity: 1, priceMinor: 500 }] })),
+          timed(() => w.admin("PATCH", `/draft-orders/${d.id}`, { expectedVersion: d.version, customerId: b })),
+          timed(() => w.admin("PATCH", `/draft-orders/${d2.id}`, { expectedVersion: d2.version, email: B, note: "again" })),
+          timed(() => w.admin("PATCH", `/customers/${b}`, { note: `n${i}`, expectedVersion: cv.version ?? cv.customer?.version })),
+          timed(() => w.admin("PATCH", `/orders/${ord.number}`, { note: `o${i}` })),
+          timed(() => placeDuringRace(w, B)),
+          timed(() => w.admin("POST", `/draft-orders/${d2.id}/complete`, { paymentPending: true, expectedVersion: d2.version })),
+        ]);
+        for (const r of res) if (r.status >= 500) bad.push(JSON.stringify(r));
+      }
+    }));
+    assert.deepEqual({ answers500: bad, deadlocks: (await deadlocks(primary)) - before }, { answers500: [], deadlocks: 0 });
+  } finally { await done(); }
 });

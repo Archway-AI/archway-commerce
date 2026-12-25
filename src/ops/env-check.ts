@@ -2,6 +2,7 @@
 // without its two deployment-wide secrets, or with a value the operator set and got wrong, and names every problem at once. What a shop may store
 // in its own settings (docs/multi-shop.md) is logged at error level when absent, not refused: this check cannot see the database. A preview starts
 // and logs; a developer's machine is never checked. Messages carry names, never values.
+import { describeOpsAlertEnvWarning } from "./alerts.ts";
 import { isDeployedEnvironment, isLiveDeployment, isLoopbackHost } from "./deployment.ts";
 import { logger } from "./log.ts";
 import { isLiveStripeKey } from "../shop/payments.ts";
@@ -114,6 +115,8 @@ export function assertDeploymentEnv(env: NodeJS.ProcessEnv): void {
   if (!live && !isDeployedEnvironment(env)) return;
   const devOnly = DEV_ONLY.filter((name) => env[name]?.trim());
   if (isLiveDeployment(env) && devOnly.length) logger.error("config.dev_switch_on_live", new Error(`${devOnly.join(" and ")} set on a live deployment`), { reason: "a live deployment ignores it; remove it from the production environment" });
+  const alertWarning = describeOpsAlertEnvWarning(env);
+  if (alertWarning) logger.warn("config.ops_alerts_invalid", { reason: alertWarning });
   const absent = absentIn(env);
   // Shop selection by ARCHWAY_SHOP_ORG_ID is development-only. Storefront hooks are optional.
   const valueOf = (name: string) => env[name]?.trim();

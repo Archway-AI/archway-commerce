@@ -35,6 +35,10 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "discountRedeemCodeBulkCreation",
     // SUB-APP-OWNERSHIP2: selling plan groups, which a subscription app makes and owns (db/0807 app_id).
     "sellingPlanGroup", "sellingPlanGroups",
+    // T2 bulk operations (db/0894): an operation by id, and the caller's newest of a type.
+    "bulkOperation", "currentBulkOperation",
+    // T2 fulfillment: a 3PL reads its own service and the fulfillment orders assigned to it.
+    "fulfillmentService", "assignedFulfillmentOrders",
   ],
   Mutation: [
     "productCreate", "productUpdate", "productVariantsBulkUpdate",
@@ -57,6 +61,11 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "sellingPlanGroupAddProducts", "sellingPlanGroupRemoveProducts", "sellingPlanGroupAddProductVariants", "sellingPlanGroupRemoveProductVariants",
     // SHIPPING-S2B (db/0830): a 3PL registers a fulfillment service; a merchant submits a fulfillment order to it, which accepts or rejects it.
     "fulfillmentServiceCreate", "fulfillmentOrderSubmitFulfillmentRequest", "fulfillmentOrderAcceptFulfillmentRequest", "fulfillmentOrderRejectFulfillmentRequest",
+    // T2 bulk operations (db/0894): a bulk query or mutation, its cancel, and the staged upload a bulk mutation reads.
+    "bulkOperationRunQuery", "bulkOperationRunMutation", "bulkOperationCancel", "stagedUploadsCreate",
+    // T2 fulfillment: a service is changed and removed, a merchant asks it to cancel, and it answers or closes the fulfillment order as incomplete.
+    "fulfillmentServiceUpdate", "fulfillmentServiceDelete", "fulfillmentOrderSubmitCancellationRequest", "fulfillmentOrderAcceptCancellationRequest",
+    "fulfillmentOrderRejectCancellationRequest", "fulfillmentOrderClose",
   ],
   // Apps: the installation the access token belongs to, and the webhook subscriptions that installation made.
   AppInstallation: ["id", "accessScopes", "app", "launchUrl", "uninstallUrl", "createdAt"],
@@ -117,6 +126,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ],
   LineItem: [
     "id", "name", "title", "variantTitle", "sku", "quantity", "currentQuantity", "unfulfilledQuantity",
+    "nonFulfillableQuantity", "refundableQuantity",
     "requiresShipping", "taxable", "product", "variant",
     "originalUnitPriceSet", "originalTotalSet", "discountedUnitPriceSet", "discountedTotalSet",
     "totalDiscountSet", "customAttributes", "lineItemGroup",
@@ -217,6 +227,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "brand", "expiresSoon", "expiryMonth", "expiryYear", "firstDigits", "isRevocable", "lastDigits", "maskedNumber", "name", "source", "virtualLastDigits",
   ],
   Job: ["id", "done"],
+  BulkOperation: ["id", "status", "errorCode", "type", "query", "objectCount", "rootObjectCount", "fileSize", "url", "partialDataUrl", "createdAt", "completedAt"],
   // SUB-APP-OWNERSHIP2: what Archway's groups hold. No group description, position, summary or translations; a plan has one fixed pricing policy and
   // recurring billing and delivery that are the same; no metafields, inventory policy or translations.
   SellingPlanGroup: [
@@ -231,8 +242,8 @@ const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
   DiscountCustomerGetsValue: ["DiscountPercentage", "DiscountAmount"],
   SubscriptionDeliveryMethod: ["SubscriptionDeliveryMethodShipping"],
   CustomerPaymentInstrument: ["CustomerCreditCard"],
-  SellingPlanBillingPolicy: ["SellingPlanRecurringBillingPolicy"],
-  SellingPlanDeliveryPolicy: ["SellingPlanRecurringDeliveryPolicy"],
+  SellingPlanBillingPolicy: ["SellingPlanFixedBillingPolicy", "SellingPlanRecurringBillingPolicy"],
+  SellingPlanDeliveryPolicy: ["SellingPlanFixedDeliveryPolicy", "SellingPlanRecurringDeliveryPolicy"],
   SellingPlanPricingPolicy: ["SellingPlanFixedPricingPolicy"],
 };
 
@@ -337,7 +348,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   for (const enumName of [
     "ProductVariantsBulkUpdateUserErrorCode", "InventorySetQuantitiesUserErrorCode",
     "DiscountErrorCode", "MetafieldsSetUserErrorCode", "FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode",
-    "SubscriptionDraftErrorCode", "SellingPlanGroupUserErrorCode",
+    "SubscriptionDraftErrorCode", "SellingPlanGroupUserErrorCode", "BulkOperationUserErrorCode", "BulkMutationErrorCode",
   ]) {
     const e = kept.get(enumName) as IntrospectionEnumType | undefined;
     if (!e) throw new Error(`Expected enum ${enumName} in pruned schema`);

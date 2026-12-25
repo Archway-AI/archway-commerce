@@ -10,6 +10,7 @@ import { makeLimiter } from "../orders/rate-limit.ts";
 import { detailsDigest, detailsInput, detailsVersion, readDetails, requireRecipientDigest } from "./details.ts";
 import { dnsHostname } from "./executors.ts";
 import { registerPreferenceRoutes } from "./preferences.ts";
+import { registerPrivacySettingsRoutes } from "./privacy-settings.ts";
 
 export function registerTlsAsk(app: Hono, db: Db, env: NodeJS.ProcessEnv): void {
   const limiter = makeLimiter({ name: "tls-ask", max: 120, windowMs: 60_000 }, env);
@@ -49,6 +50,7 @@ export function registerShopRoutes(app: Hono, kit: AdminKit): void {
     requireRecipientDigest(patch, digest);
     return { body: rest, ...(version === undefined ? {} : { expectedVersion: version }), ...(digest === undefined ? {} : { expectedDigest: digest }) };
   }));
-  // Settings > Checkout and Settings > Customer accounts.
+  // Settings > Checkout, Customer accounts, and Customer privacy.
   registerPreferenceRoutes(app, kit);
+  registerPrivacySettingsRoutes(app, kit);
 }

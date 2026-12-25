@@ -65,7 +65,8 @@ export async function discountCodesConnection(ctx: AdminGraphqlCtx, discountId: 
   const page = sql`${seek(after, descending)} and ${seek(before, !descending)} and (${term}::text is null or strpos(code, ${term}::text) > 0) order by ${key} ${order} limit ${size + 1}`;
   const rows = (await ctx.db.execute<CodeRow>(sql`
     select id::text as id, code, used_count from (
-      (select id, code, used_count from base.cm__discount_codes where org_id = ${ctx.orgId} and id = ${discountId} and code is not null and ${page})
+      (select d.id, d.code, d.used_count + coalesce((select sum(s.used_count)::int from base.cm__discount_code_use_shards s where s.org_id = d.org_id and s.discount_id = d.id), 0) as used_count
+         from base.cm__discount_codes d where d.org_id = ${ctx.orgId} and d.id = ${discountId} and d.code is not null and ${page})
       union all
       (select id, code, used_count from base.cm__discount_redeem_codes where org_id = ${ctx.orgId} and discount_id = ${discountId} and ${page})
     ) c
@@ -86,7 +87,8 @@ export async function discountCodesConnection(ctx: AdminGraphqlCtx, discountId: 
 /** How many codes a discount has and how often they were used, its first code included. */
 export async function discountCodeTotals(ctx: AdminGraphqlCtx, discountId: string): Promise<{ codes: number; uses: number }> {
   const [row] = (await ctx.db.execute<{ codes: number; uses: number }>(sql`
-    select (d.code is not null)::int + coalesce(r.n, 0) as codes, d.used_count + coalesce(r.uses, 0) as uses
+    select (d.code is not null)::int + coalesce(r.n, 0) as codes,
+      d.used_count + coalesce((select sum(s.used_count)::int from base.cm__discount_code_use_shards s where s.org_id = d.org_id and s.discount_id = d.id), 0) + coalesce(r.uses, 0) as uses
     from base.cm__discount_codes d
     left join lateral (select count(*)::int as n, sum(used_count)::int as uses from base.cm__discount_redeem_codes x where x.org_id = d.org_id and x.discount_id = d.id) r on true
     where d.org_id = ${ctx.orgId} and d.id = ${discountId}`)).rows;

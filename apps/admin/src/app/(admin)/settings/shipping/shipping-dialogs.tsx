@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../../components/ui/dropdown-menu.tsx";
 import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 import type { ShippingRateView, ShippingZoneView } from "../../../../lib/engine-types.ts";
-import { inputToMinor, minorToInput } from "../../../../lib/format.ts";
+import { inputToMinor, minorToInput, formatMoney } from "../../../../lib/format.ts";
 import type { SettingsRetry } from "../../../../lib/settings-write.ts";
 import { validateRateInput, validateZoneInput, type ExistingZoneSummary } from "./shipping-validation.ts";
 import { NativeSelect } from "../../../../components/ui/native-select.tsx";
@@ -135,6 +135,13 @@ const KIND_LABELS: Record<Kind, string> = { flat: "Flat rate", weight: "Based on
  * Create or edit a shipping rate. A zone rate is flat, or applies within a weight or order price range; either can be free over an order total.
  * A pickup rate (no zone) only has a name and a price.
  */
+const TRANSIT_PRESETS = [
+  { key: "custom", label: "Custom (no transit preset)", suffix: "" },
+  { key: "economy", label: "Economy (5 to 8 business days)", suffix: "5 to 8 business days" },
+  { key: "standard", label: "Standard (3 to 4 business days)", suffix: "3 to 4 business days" },
+  { key: "express", label: "Express (1 to 2 business days)", suffix: "1 to 2 business days" },
+] as const;
+
 export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
   open: boolean; onOpenChange: (open: boolean) => void; currency: string; zoneId: string | null; rate?: ShippingRateView | undefined;
 }) {
@@ -143,6 +150,7 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
   const id = useId();
   const pickup = zoneId === null;
   const [name, setName] = useState(rate?.name ?? (pickup ? "Pickup in store" : "Standard"));
+  const [transit, setTransit] = useState<string>("custom");
   const [price, setPrice] = useState(rate ? minorToInput(rate.amountMinor, currency) : pickup ? "0.00" : "");
   const [kind, setKind] = useState<Kind>(rate && rate.kind !== "pickup" ? rate.kind : "flat");
   const [minWeight, setMinWeight] = useState(rate?.minWeightGrams?.toString() ?? "");
@@ -151,10 +159,27 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
   const [maxTotal, setMaxTotal] = useState(minorToInput(rate?.maxSubtotalMinor, currency));
   const [freeOver, setFreeOver] = useState(minorToInput(rate?.freeOverMinor, currency));
   const [active, setActive] = useState(rate?.active ?? true);
+  const [sampleOrder, setSampleOrder] = useState("75.00");
+  const [sampleWeight, setSampleWeight] = useState("500");
   const [problem, setProblem] = useState<string | null>(null);
 
   const money = (text: string) => (text.trim() === "" ? null : inputToMinor(text, currency));
   const whole = (text: string) => (text.trim() === "" ? null : Number(text));
+
+  const transitPreset = TRANSIT_PRESETS.find((t) => t.key === transit);
+  const previewPriceMinor = money(price) ?? 0;
+  const previewFreeOverMinor = money(freeOver);
+  const previewOrderMinor = money(sampleOrder) ?? 0;
+  const previewWeightGrams = whole(sampleWeight) ?? 0;
+  const previewMinW = whole(minWeight);
+  const previewMaxW = whole(maxWeight);
+  const previewMinP = money(minTotal);
+  const previewMaxP = money(maxTotal);
+  const qualifiesWeight = kind !== "weight" || ((previewMinW === null || previewWeightGrams >= previewMinW) && (previewMaxW === null || previewWeightGrams <= previewMaxW));
+  const qualifiesPrice = kind !== "price" || ((previewMinP === null || previewOrderMinor >= previewMinP) && (previewMaxP === null || previewOrderMinor <= previewMaxP));
+  const qualifies = pickup || (qualifiesWeight && qualifiesPrice);
+  const waivedByFreeOver = previewFreeOverMinor !== null && previewOrderMinor >= previewFreeOverMinor;
+  const effectiveMinor = waivedByFreeOver ? 0 : previewPriceMinor;
 
   function submit() {
     const amountMinor = money(price);
@@ -203,6 +228,26 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
       <Field label="Rate name" htmlFor={`${id}-name`} >
         <input id={`${id}-name`} className={inputClass} value={name} maxLength={255} onChange={(e) => setName(e.target.value)} />
       </Field>
+      {!pickup && (
+        <Field label="Transit time estimate" htmlFor={`${id}-transit`} hint="Choosing a preset updates the rate display name shown at checkout.">
+          <NativeSelect
+            id={`${id}-transit`}
+            className={inputClass}
+            value={transit}
+            onChange={(e) => {
+              const next = e.target.value;
+              setTransit(next);
+              const preset = TRANSIT_PRESETS.find((t) => t.key === next);
+              if (preset && preset.suffix) {
+                const stripped = name.replace(/\s*\([^)]*business days\)\s*$/i, "").trim() || "Standard";
+                setName(`${stripped} (${preset.suffix})`);
+              }
+            }}
+          >
+            {TRANSIT_PRESETS.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
+          </NativeSelect>
+        </Field>
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         {num("Price", price, setPrice, currency, "price")}
         {num("Free over order total", freeOver, setFreeOver, currency, "free")}
@@ -218,6 +263,37 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
           {kind === "price" && <div className="grid gap-3 sm:grid-cols-2">{num("Minimum order price", minTotal, setMinTotal, currency, "mint")}{num("Maximum order price", maxTotal, setMaxTotal, currency, "maxt")}</div>}
         </>
       )}
+      <div className="rounded-[var(--radius-md)] border border-line bg-bg p-3 text-xs" data-testid="shipping-rate-preview">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="font-semibold text-fg">Checkout preview</span>
+          <span className="text-muted">Live estimate</span>
+        </div>
+        <div className="mb-2 grid grid-cols-2 gap-2">
+          <label className="text-muted">
+            Sample order ({currency})
+            <input type="number" min="0" step="0.01" value={sampleOrder} onChange={(e) => setSampleOrder(e.target.value)} className="mt-0.5 w-full rounded border border-line-strong bg-surface px-2 py-1 text-xs tabular-nums text-fg" />
+          </label>
+          {kind === "weight" && (
+            <label className="text-muted">
+              Sample weight (g)
+              <input type="number" min="0" step="1" value={sampleWeight} onChange={(e) => setSampleWeight(e.target.value)} className="mt-0.5 w-full rounded border border-line-strong bg-surface px-2 py-1 text-xs tabular-nums text-fg" />
+            </label>
+          )}
+        </div>
+        {qualifies ? (
+          <div className="flex items-center justify-between rounded border border-line bg-surface px-2.5 py-2">
+            <div>
+              <p className="font-medium text-fg">{name.trim() || "Shipping rate"}</p>
+              {transitPreset?.suffix && <p className="text-[11px] text-muted">{transitPreset.suffix}</p>}
+            </div>
+            <span className="font-semibold tabular-nums text-fg">
+              {effectiveMinor === 0 ? "Free" : formatMoney(effectiveMinor, currency)}
+            </span>
+          </div>
+        ) : (
+          <p className="text-muted">This rate would not appear for the sample order above because it falls outside the configured {kind} limits.</p>
+        )}
+      </div>
       {rate ? (
         <label className="flex min-h-11 items-center gap-2 text-sm">
           <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} /> Offer this rate at checkout

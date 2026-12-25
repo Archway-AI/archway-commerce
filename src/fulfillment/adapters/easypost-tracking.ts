@@ -74,6 +74,37 @@ export function parseEasyPostWebhook(payload: unknown) {
   return webhook(normalizeNumber(string(tracker.tracking_code)), carrierKey(tracker.carrier), scans(tracker));
 }
 
+/** EasyPost's events that carry a carrier's change to a shipment's postage after it was bought. Assumed shapes; see parseEasyPostAdjustment. */
+const ADJUSTMENT_EVENTS: ReadonlySet<string> = new Set(["shipment.postage_adjusted", "shipment.invoice.created", "shipment.invoice.updated"]);
+const GRAMS_PER_OUNCE = 28.349523125;
+
+const grams = (ounces: unknown) => {
+  const value = typeof ounces === "number" ? ounces : Number(string(ounces));
+  return Number.isFinite(value) && value > 0 ? Math.round(value * GRAMS_PER_OUNCE) : null;
+};
+
+/**
+ * A carrier's reweigh or postage adjustment of a bought label, from a verified EasyPost event (managed or the shop's own key). The shipment is the label
+ * (EasyPost buys a label as a shipment, so its id is the label's), and the adjustment is under `result.postage_adjustment` (or `result.adjustment`): its id
+ * (the reference the ledger keeps one entry for), a signed decimal `amount` (a surcharge, or a credit when negative), `currency`, `reason`, and the
+ * `declared_weight` and `actual_weight` in ounces, as EasyPost weighs. Null for any other event, or one with no shipment, no amount or no way to tell it
+ * from a repeat (no adjustment id and no event id).
+ */
+export function parseEasyPostAdjustment(payload: unknown) {
+  const event = object(payload);
+  if (!ADJUSTMENT_EVENTS.has(string(event.description))) return null;
+  const shipment = object(event.result);
+  const adjustment = object(shipment.postage_adjustment ?? shipment.adjustment);
+  const providerLabelId = string(shipment.id);
+  const amount = typeof adjustment.amount === "number" ? String(adjustment.amount) : string(adjustment.amount);
+  const reference = string(adjustment.id) || (string(event.id) ? `ep:${string(event.id)}` : "");
+  if (!providerLabelId || !amount || !reference) return null;
+  return {
+    providerLabelId, reference, amount, currency: string(adjustment.currency).toUpperCase() || null, reason: string(adjustment.reason).slice(0, 500) || null,
+    declaredWeightGrams: grams(adjustment.declared_weight), actualWeightGrams: grams(adjustment.actual_weight),
+  };
+}
+
 /**
  * What a verified event says about a managed account: whose it is, its mode, and the refund it completed, if it is one. EasyPost buys a label as a
  * shipment, so a refund's shipment_id is the label's id. Null for an event that names no account or mode.

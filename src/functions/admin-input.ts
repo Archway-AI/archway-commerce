@@ -8,6 +8,7 @@ import type { FunctionApiType, FunctionDiscountClass, FunctionTarget } from "../
 import { validateFunctionModule } from "./host.ts";
 import { validateInputQuery } from "./input.ts";
 import { MAX_CONFIGURATION_BYTES, MAX_MODULE_BYTES } from "./limits.ts";
+import { FUNCTION_TARGETS, LINES_DISCOUNT_TARGET, isFunctionTarget } from "./targets.ts";
 
 export type FunctionCombinesWith = {
   productDiscounts: boolean;
@@ -29,11 +30,16 @@ export type InstallFunctionInput = {
   discountClasses: FunctionDiscountClass[];
   combinesWith: FunctionCombinesWith;
   configuration: unknown | null;
+  /** Shopify's schedule window; absent or null is open-ended. */
+  startsAt?: Date | null;
+  endsAt?: Date | null;
 };
 
-const DEFAULT_API_TYPE: FunctionApiType = "discounts";
 const DEFAULT_API_VERSION = "2026-10";
-const DEFAULT_TARGET: FunctionTarget = "cart.lines.discounts.generate.run";
+const DEFAULT_TARGET: FunctionTarget = LINES_DISCOUNT_TARGET;
+const TARGET_NAMES = Object.keys(FUNCTION_TARGETS).map((t) => `"${t}"`).join(", ");
+/** An ISO 8601 date-time with an explicit offset, as Shopify's DateTime scalar takes it. */
+const DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 const DEFAULT_EXPORT_NAME = "_start";
 
 const HANDLE_RE = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
@@ -53,6 +59,8 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "discountClasses",
   "combinesWith",
   "configuration",
+  "startsAt",
+  "endsAt",
 ]);
 
 const ALLOWED_COMBINES_WITH_KEYS = new Set([
@@ -62,7 +70,7 @@ const ALLOWED_COMBINES_WITH_KEYS = new Set([
 ]);
 
 /** Shopify DiscountAutomaticAppInput fields this slice does not implement: refused by name, so a client sees why instead of "unknown field". */
-const UNSUPPORTED_SHOPIFY_FIELDS = new Set(["startsAt", "endsAt", "metafields"]);
+const UNSUPPORTED_SHOPIFY_FIELDS = new Set(["metafields"]);
 
 const err = (field: string[], message: string, code = "INVALID"): UserErrorEntry => ({ field, message, code });
 
@@ -80,7 +88,7 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
 
   for (const key of Object.keys(raw)) {
     if (UNSUPPORTED_SHOPIFY_FIELDS.has(key)) {
-      errors.push(err([key], `${key} is not supported yet: a function runs from enable to disable. See docs/functions.md`, "NOT_SUPPORTED"));
+      errors.push(err([key], `${key} is not supported yet: pass configuration instead. See docs/functions.md`, "NOT_SUPPORTED"));
     } else if (!ALLOWED_TOP_LEVEL_KEYS.has(key)) {
       errors.push(err([key], `Unknown field "${key}"`));
     }
@@ -106,13 +114,21 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
     title = raw.title;
   }
 
-  let apiType: FunctionApiType = DEFAULT_API_TYPE;
-  if (raw.apiType !== undefined) {
-    if (raw.apiType !== "discounts") {
-      errors.push(err(["apiType"], 'apiType must be "discounts"'));
+  let target: FunctionTarget = DEFAULT_TARGET;
+  let targetValid = true;
+  if (raw.target !== undefined) {
+    if (!isFunctionTarget(raw.target)) {
+      targetValid = false;
+      errors.push(err(["target"], `target must be one of ${TARGET_NAMES}`));
     } else {
-      apiType = raw.apiType;
+      target = raw.target;
     }
+  }
+  const spec = FUNCTION_TARGETS[target];
+
+  const apiType: FunctionApiType = spec.apiType;
+  if (raw.apiType !== undefined && targetValid && raw.apiType !== spec.apiType) {
+    errors.push(err(["apiType"], `apiType must be "${spec.apiType}" for target "${target}"`));
   }
 
   let apiVersion = DEFAULT_API_VERSION;
@@ -123,15 +139,6 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
       errors.push(err(["apiVersion"], "apiVersion must be at most 32 characters"));
     } else {
       apiVersion = raw.apiVersion;
-    }
-  }
-
-  let target: FunctionTarget = DEFAULT_TARGET;
-  if (raw.target !== undefined) {
-    if (raw.target !== "cart.lines.discounts.generate.run") {
-      errors.push(err(["target"], 'target must be "cart.lines.discounts.generate.run"'));
-    } else {
-      target = raw.target;
     }
   }
 
@@ -150,7 +157,7 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
   if (typeof raw.inputQuery !== "string" || raw.inputQuery.includes("\0")) {
     errors.push(err(["inputQuery"], "inputQuery must be a string"));
   } else {
-    const queryCheck = validateInputQuery(raw.inputQuery);
+    const queryCheck = validateInputQuery(raw.inputQuery, target);
     if (!queryCheck.valid) {
       for (const message of queryCheck.errors) {
         errors.push(err(["inputQuery"], message));
@@ -202,17 +209,22 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
     }
   }
 
-  let discountClasses: FunctionDiscountClass[] = ["PRODUCT"];
-  if (raw.discountClasses !== undefined) {
+  let discountClasses: FunctionDiscountClass[] = [...spec.defaultClasses];
+  const classNames = spec.classes.map((c) => `"${c}"`).join(" or ");
+  if (raw.discountClasses !== undefined && spec.classes.length === 0) {
+    if (!Array.isArray(raw.discountClasses) || raw.discountClasses.length > 0) {
+      errors.push(err(["discountClasses"], `A ${target} function produces no discount: leave discountClasses out`));
+    }
+  } else if (raw.discountClasses !== undefined) {
     if (!Array.isArray(raw.discountClasses) || raw.discountClasses.length === 0) {
-      errors.push(err(["discountClasses"], 'discountClasses must be a non-empty array of "PRODUCT" or "ORDER"'));
+      errors.push(err(["discountClasses"], `discountClasses must be a non-empty array of ${classNames}`));
     } else {
       const seen = new Set<FunctionDiscountClass>();
       const deduped: FunctionDiscountClass[] = [];
       for (let i = 0; i < raw.discountClasses.length; i++) {
-        const item = raw.discountClasses[i];
-        if (item !== "PRODUCT" && item !== "ORDER") {
-          errors.push(err(["discountClasses", String(i)], 'discountClasses entries must be "PRODUCT" or "ORDER"'));
+        const item = raw.discountClasses[i] as FunctionDiscountClass;
+        if (!spec.classes.includes(item)) {
+          errors.push(err(["discountClasses", String(i)], `discountClasses entries must be ${classNames}`));
         } else if (!seen.has(item)) {
           seen.add(item);
           deduped.push(item);
@@ -276,6 +288,12 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
     }
   }
 
+  const startsAt = parseDateTime(raw.startsAt, "startsAt", errors);
+  const endsAt = parseDateTime(raw.endsAt, "endsAt", errors);
+  if (startsAt && endsAt && endsAt.getTime() <= startsAt.getTime()) {
+    errors.push(err(["endsAt"], "endsAt must be after startsAt"));
+  }
+
   if (errors.length > 0) {
     throw new WriteError(400, errors[0].message, errors);
   }
@@ -294,5 +312,17 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
     discountClasses,
     combinesWith,
     configuration,
+    startsAt,
+    endsAt,
   };
+}
+
+function parseDateTime(value: unknown, field: string, errors: UserErrorEntry[]): Date | null {
+  if (value === undefined || value === null) return null;
+  const date = typeof value === "string" && DATE_TIME_RE.test(value) ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) {
+    errors.push(err([field], `${field} must be an ISO 8601 date-time with a time zone, like 2026-12-24T00:00:00Z`));
+    return null;
+  }
+  return date;
 }

@@ -4,14 +4,18 @@
 // One row per cart (its latest non-recurring checkout), matching src/abandoned/queue.ts. Smooth first-try completed checkouts
 // with no reminder, no earlier expired attempt, and no payment recovery are excluded so the list holds incomplete and recovered checkouts.
 import type { Context, Hono } from "hono";
-import { sql, type SQL } from "drizzle-orm";
-import type { Queryable } from "../db/client.ts";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import type { Queryable, Tx } from "../db/client.ts";
+import { abandonedCheckoutOps, checkouts } from "../db/schema.ts";
+import type { Write } from "../content/executors.ts";
 import { credentialOf } from "../governance/auth.ts";
+import type { Params } from "../governance/port.ts";
 import { mayReadPersonalData } from "../governance/pii.ts";
+import type { Executors } from "../governance/run.ts";
 import type { SnapshotLine } from "../checkout/start.ts";
 import { ABANDONED_TOPIC } from "../abandoned/queue.ts";
 import type { AdminKit } from "./kit.ts";
-import { WriteError } from "./input.ts";
+import { object, readers, userError, uuid, WriteError } from "./input.ts";
 import { either, limitArg } from "./paging.ts";
 
 export type RecoveryStatus = "not_recovered" | "recovered";
@@ -50,6 +54,11 @@ export type AbandonedCheckoutSummary = {
   hasStripeSession: boolean;
   recoveredOrder: AbandonedCheckoutOrderRef | null;
   recoveredVia: RecoveredVia | null;
+  archived: boolean;
+  archivedAt: string | null;
+  blocked: boolean;
+  blockedReason: string | null;
+  staffNote: string | null;
 };
 
 export type AbandonedCheckoutLineView = {
@@ -115,6 +124,9 @@ type RawRow = {
   had_payment_recovery: boolean;
   had_earlier_expired: boolean;
   recovery_attempts: number;
+  ops_archived_at: Date | string | null;
+  ops_staff_note: string | null;
+  ops_blocked_reason: string | null;
   /** The list's sort key (bigint, as text): last activity in microseconds since the epoch. */
   activity_us: string;
   recovery_status: RecoveryStatus;
@@ -192,6 +204,11 @@ function mapSummary(r: RawRow, allowPii: boolean, classification: Classification
     hasStripeSession: Boolean(r.stripe_session_id),
     recoveredOrder,
     recoveredVia: classification.recoveredVia,
+    archived: r.ops_archived_at !== null && r.ops_archived_at !== undefined,
+    archivedAt: iso(r.ops_archived_at),
+    blocked: r.email_status === "failed" || Boolean(r.ops_blocked_reason && r.ops_blocked_reason.trim()),
+    blockedReason: canSeePii ? (r.ops_blocked_reason ?? (r.email_status === "failed" ? r.email_last_error ?? "Recovery email delivery failed" : null)) : null,
+    staffNote: allowPii ? (r.ops_staff_note ?? null) : null,
   };
 }
 
@@ -216,14 +233,67 @@ function mapDetail(r: RawRow, allowPii: boolean, classification: Classification)
 }
 
 /**
- * Every cart's latest non-recurring checkout with what the list shows and filters on, as the CTE `listed` (only the carts the list includes:
- * `recovery_status` is set). Each joined source is read once for the whole org and joined by key (hash joins), never once per cart.
- * Indexes that would make it cheaper still, which this read cannot add: cm__checkouts (org_id, cart_id); cm__gov_requests (org_id, action,
- * (params ->> 'ref')); cm__orders (org_id, lower(email)).
+ * Every candidate cart's latest non-recurring checkout with what the list shows and filters on, as the CTE `listed`
+ * (only the carts the list includes: `recovery_status` is set).
+ *
+ * Pre-filtering `candidate_carts` before joining orders/customers/sha256 is lossless: a completed cart whose checkouts
+ * are all completed with no close request, no abandoned outbox event, no recovery governance request, and no stripe
+ * recovery provider event can never receive a non-null `recovery_status` in `classified`.
  */
 function listedCte(orgId: string, checkoutId?: string) {
+  const candidates = checkoutId
+    ? sql`
+      select c.cart_id
+      from base.cm__checkouts c
+      where c.org_id = ${orgId} and c.id = ${checkoutId} and c.mode <> 'recurring'
+    `
+    : sql`
+      select k.id as cart_id
+      from base.cm__carts k
+      where k.org_id = ${orgId} and k.status <> 'completed'
+      union
+      select c.cart_id
+      from base.cm__checkouts c
+      where c.org_id = ${orgId} and (c.status <> 'completed' or c.close_requested_at is not null)
+      union
+      select (ob.payload ->> 'cartId')::uuid as cart_id
+      from base.cm__outbox ob
+      where ob.org_id = ${orgId}
+        and ob.topic = ${ABANDONED_TOPIC}
+        and (ob.payload ->> 'cartId') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      union
+      select c.cart_id
+      from base.cm__checkouts c
+      where c.org_id = ${orgId}
+        and c.id in (
+          select (gr.params ->> 'ref')::uuid
+          from base.cm__gov_requests gr
+          where gr.org_id = ${orgId}
+            and gr.action = 'cm.checkout.recover'
+            and (gr.params ->> 'ref') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        )
+      union
+      select c.cart_id
+      from base.cm__checkouts c
+      where c.org_id = ${orgId}
+        and c.stripe_session_id in (
+          select gr.params ->> 'ref'
+          from base.cm__gov_requests gr
+          where gr.org_id = ${orgId}
+            and gr.action = 'cm.checkout.recover'
+            and gr.params ->> 'ref' is not null
+        )
+      union
+      select c.cart_id
+      from base.cm__provider_events pe
+      join base.cm__checkouts c
+        on c.org_id = ${orgId}
+        and c.stripe_session_id = substring(pe.event_id from 13)
+      where pe.org_id = ${orgId} and pe.provider = 'stripe' and left(pe.event_id, 12) = 'evt_recover_'
+    `;
   return sql`
-    with latest as (
+    with candidate_carts as (${candidates}),
+    latest as (
       select distinct on (k.org_id, k.id)
         c.id as checkout_id,
         k.id as cart_id,
@@ -248,10 +318,10 @@ function listedCte(orgId: string, checkoutId?: string) {
         c.total_minor,
         c.stripe_session_id,
         c.lines
-      from base.cm__carts k
+      from candidate_carts cc_cand
+      join base.cm__carts k on k.org_id = ${orgId} and k.id = cc_cand.cart_id
       join base.cm__checkouts c on c.org_id = k.org_id and c.cart_id = k.id
-      where k.org_id = ${orgId}
-        and c.mode <> 'recurring'
+      where c.mode <> 'recurring'
         ${checkoutId ? sql`and c.id = ${checkoutId}` : sql``}
       order by k.org_id, k.id, c.created_at desc, c.id desc
     ),
@@ -264,22 +334,26 @@ function listedCte(orgId: string, checkoutId?: string) {
     closed_checkouts as (
       select prev.cart_id, count(*)::int as n
       from base.cm__checkouts prev
-      where prev.org_id = ${orgId} and (prev.status = 'expired' or prev.close_requested_at is not null)
+      where prev.org_id = ${orgId}
+        and prev.cart_id in (select cart_id from latest)
+        and (prev.status = 'expired' or prev.close_requested_at is not null)
       group by prev.cart_id
     ),
     cart_orders as (
       select distinct on (oc.cart_id) oc.cart_id, o.id, o.number, o.financial_status, o.status, o.created_at
-      from base.cm__orders o
-      join base.cm__checkouts oc on oc.org_id = o.org_id and oc.id = o.checkout_id
-      where o.org_id = ${orgId} and o.status <> 'cancelled'
-      order by oc.cart_id, o.created_at desc
+      from base.cm__checkouts oc
+      join base.cm__orders o on o.org_id = oc.org_id and o.checkout_id = oc.id
+      where oc.org_id = ${orgId}
+        and oc.cart_id in (select cart_id from latest)
+        and o.status <> 'cancelled'
+      order by oc.cart_id, o.created_at desc, o.id desc
     ),
     email_orders as (
       select distinct on (l.cart_id) l.cart_id, o.id, o.number, o.financial_status, o.status, o.created_at
       from latest l
       join base.cm__orders o on o.org_id = ${orgId} and o.status <> 'cancelled' and lower(o.email) = lower(l.buyer_email) and o.created_at >= l.created_at
       where l.buyer_email <> ''
-      order by l.cart_id, o.created_at desc
+      order by l.cart_id, o.created_at desc, o.id desc
     ),
     buyers as (
       select distinct on (lower(u.email)) lower(u.email) as email_lower, u.id, u.first_name, u.last_name, u.redacted_at
@@ -304,8 +378,12 @@ function listedCte(orgId: string, checkoutId?: string) {
         case when co.id is not null then co.created_at else eo.created_at end as recovered_order_created_at,
         (coalesce(by_id.executed, false) or coalesce(by_session.executed, false) or pe.event_id is not null) as had_payment_recovery,
         coalesce(cc.n, 0) - (case when l.checkout_status = 'expired' or l.close_requested_at is not null then 1 else 0 end) > 0 as had_earlier_expired,
-        coalesce(by_id.attempts, 0) + coalesce(by_session.attempts, 0) as recovery_attempts
+        coalesce(by_id.attempts, 0) + coalesce(by_session.attempts, 0) as recovery_attempts,
+        ops.archived_at as ops_archived_at,
+        ops.staff_note as ops_staff_note,
+        ops.blocked_reason as ops_blocked_reason
       from latest l
+      left join base.cm__abandoned_checkout_ops ops on ops.org_id = ${orgId} and ops.checkout_id = l.checkout_id
       left join buyers cust on l.buyer_email <> '' and cust.email_lower = lower(l.buyer_email)
       left join base.cm__redacted_emails re on re.org_id = ${orgId} and l.buyer_email <> ''
         and re.email_sha256 = encode(sha256(convert_to(lower(btrim(l.buyer_email)), 'UTF8')), 'hex')
@@ -376,7 +454,7 @@ function cursorOf(c: Context): { activityUs: string; checkoutId: string } | null
   return { activityUs: m[1]!, checkoutId: m[2]! };
 }
 
-type ListRow = RawRow & { count_all: number; count_not_recovered: number; count_recovered: number };
+type ListRow = RawRow & { count_all: number; count_not_recovered: number; count_recovered: number; count_blocked: number; count_archived: number };
 
 export async function listAbandonedCheckouts(db: Queryable, orgId: string, c: Context) {
   const after = cursorOf(c);
@@ -393,14 +471,25 @@ export async function listAbandonedCheckouts(db: Queryable, orgId: string, c: Co
   if (checkoutFilter && !CHECKOUT_STATUSES.has(checkoutFilter)) {
     throw new WriteError(400, "checkout_status must be open, expired or completed");
   }
+  const archivedFilter = c.req.query("archived")?.trim() || "false";
+  if (!["false", "true", "all"].includes(archivedFilter)) {
+    throw new WriteError(400, "archived must be true, false or all");
+  }
+  const blockedFilter = c.req.query("blocked")?.trim() || undefined;
+  if (blockedFilter && !["true", "false"].includes(blockedFilter)) {
+    throw new WriteError(400, "blocked must be true or false");
+  }
   const q = c.req.query("q")?.trim() || "";
   const allowPii = mayReadPersonalData(credentialOf(c));
+  const isBlockedExpr = sql`(l.email_status = 'failed' or nullif(btrim(coalesce(l.ops_blocked_reason, '')), '') is not null)`;
 
   const { rows } = await db.execute<ListRow>(sql`
     ${listedCte(orgId)},
     page as (
       select * from listed l
       where true
+        ${archivedFilter === "false" ? sql`and l.ops_archived_at is null` : archivedFilter === "true" ? sql`and l.ops_archived_at is not null` : sql``}
+        ${blockedFilter === "true" ? sql`and ${isBlockedExpr}` : blockedFilter === "false" ? sql`and not ${isBlockedExpr}` : sql``}
         ${recoveryFilter ? sql`and l.recovery_status = ${recoveryFilter}` : sql``}
         ${emailFilter ? sql`and l.email_status = ${emailFilter}` : sql``}
         ${checkoutFilter ? sql`and l.checkout_status = ${checkoutFilter}` : sql``}
@@ -411,9 +500,12 @@ export async function listAbandonedCheckouts(db: Queryable, orgId: string, c: Co
     )
     select counts.*, page.*
     from (
-      select count(*)::int as count_all,
-        (count(*) filter (where recovery_status = 'not_recovered'))::int as count_not_recovered,
-        (count(*) filter (where recovery_status = 'recovered'))::int as count_recovered
+      select
+        (count(*) filter (where ops_archived_at is null))::int as count_all,
+        (count(*) filter (where ops_archived_at is null and recovery_status = 'not_recovered'))::int as count_not_recovered,
+        (count(*) filter (where ops_archived_at is null and recovery_status = 'recovered'))::int as count_recovered,
+        (count(*) filter (where ops_archived_at is null and (email_status = 'failed' or nullif(btrim(coalesce(ops_blocked_reason, '')), '') is not null)))::int as count_blocked,
+        (count(*) filter (where ops_archived_at is not null))::int as count_archived
       from listed
     ) counts
     left join page on true
@@ -427,7 +519,13 @@ export async function listAbandonedCheckouts(db: Queryable, orgId: string, c: Co
   const counts = rows[0];
   return {
     abandonedCheckouts: items.map((r) => mapSummary(r, allowPii, classificationOf(r))),
-    counts: { all: counts?.count_all ?? 0, notRecovered: counts?.count_not_recovered ?? 0, recovered: counts?.count_recovered ?? 0 },
+    counts: {
+      all: counts?.count_all ?? 0,
+      notRecovered: counts?.count_not_recovered ?? 0,
+      recovered: counts?.count_recovered ?? 0,
+      blocked: counts?.count_blocked ?? 0,
+      archived: counts?.count_archived ?? 0,
+    },
     pageInfo: { hasNextPage: more, nextCursor: more && last ? `${last.activity_us}_${last.checkout_id}` : null },
   };
 }
@@ -440,8 +538,106 @@ export async function readAbandonedCheckout(db: Queryable, orgId: string, checko
   return { abandonedCheckout: mapDetail(row, allowPii, classificationOf(row)) };
 }
 
+const MAX_ARCHIVE_IDS = 100;
+
+export function bulkArchiveAbandonedInput(raw: unknown): { ids: string[]; archived: boolean } {
+  const body = object(raw, "body");
+  if (!Array.isArray(body.ids) || body.ids.length === 0 || body.ids.length > MAX_ARCHIVE_IDS) {
+    throw userError(400, ["ids"], `ids must be an array of 1 to ${MAX_ARCHIVE_IDS} UUIDs`, "INVALID");
+  }
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const [i, item] of body.ids.entries()) {
+    const parsed = uuid(item, `ids[${i}]`);
+    if (!seen.has(parsed)) {
+      seen.add(parsed);
+      ids.push(parsed);
+    }
+  }
+  const archived = readers.bool(body.archived, "archived");
+  return { ids, archived };
+}
+
+export function abandonedNoteInput(raw: unknown): { staffNote: string | null } {
+  const body = object(raw, "body");
+  if (body.staffNote === null) return { staffNote: null };
+  if (typeof body.staffNote !== "string") {
+    throw userError(400, ["staffNote"], "staffNote must be a string or null", "INVALID");
+  }
+  const trimmed = body.staffNote.trim();
+  if ([...trimmed].length > 2000) {
+    throw userError(400, ["staffNote"], "staffNote must be at most 2000 characters", "INVALID");
+  }
+  return { staffNote: trimmed || null };
+}
+
+export async function runBulkArchiveAbandoned(
+  tx: Tx,
+  orgId: string,
+  input: { ids: string[]; archived: boolean },
+  now = new Date(),
+): Promise<{ updated: number; archived: boolean; ids: string[] }> {
+  const existing = await tx
+    .select({ id: checkouts.id })
+    .from(checkouts)
+    .where(and(eq(checkouts.orgId, orgId), inArray(checkouts.id, input.ids)));
+  const foundIds = existing.map((r) => r.id);
+  const archivedAt = input.archived ? now : null;
+  for (const checkoutId of foundIds) {
+    await tx
+      .insert(abandonedCheckoutOps)
+      .values({ orgId, checkoutId, archivedAt, updatedAt: now })
+      .onConflictDoUpdate({
+        target: [abandonedCheckoutOps.orgId, abandonedCheckoutOps.checkoutId],
+        set: { archivedAt, updatedAt: now },
+      });
+  }
+  return { updated: foundIds.length, archived: input.archived, ids: foundIds };
+}
+
+export async function runUpdateAbandonedNote(
+  tx: Tx,
+  orgId: string,
+  checkoutId: string,
+  input: { staffNote: string | null },
+  now = new Date(),
+): Promise<{ checkoutId: string; staffNote: string | null; updatedAt: string }> {
+  const [found] = await tx
+    .select({ id: checkouts.id })
+    .from(checkouts)
+    .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId)));
+  if (!found) throw new WriteError(404, "Abandoned checkout not found");
+  await tx
+    .insert(abandonedCheckoutOps)
+    .values({ orgId, checkoutId, staffNote: input.staffNote, updatedAt: now })
+    .onConflictDoUpdate({
+      target: [abandonedCheckoutOps.orgId, abandonedCheckoutOps.checkoutId],
+      set: { staffNote: input.staffNote, updatedAt: now },
+    });
+  return { checkoutId, staffNote: input.staffNote, updatedAt: now.toISOString() };
+}
+
+export function abandonedCheckoutExecutors(write: Write): Executors {
+  return {
+    "cm.abandoned_checkout.bulk_archive": write(200, (tx, orgId, p: Params) =>
+      runBulkArchiveAbandoned(tx, orgId, bulkArchiveAbandonedInput(p.body)),
+    ),
+    "cm.abandoned_checkout.update_note": write(200, (tx, orgId, p: Params) =>
+      runUpdateAbandonedNote(tx, orgId, uuid(p.checkoutId, "checkoutId"), abandonedNoteInput(p.body)),
+    ),
+  };
+}
+
 export function registerAbandonedCheckoutRoutes(app: Hono, kit: AdminKit): void {
-  const { org, read, id } = kit;
+  const { org, read, write, id } = kit;
   app.get(`${org}/abandoned-checkouts`, read((db, orgId, c) => listAbandonedCheckouts(db, orgId, c)));
   app.get(`${org}/abandoned-checkouts/:checkoutId`, read((db, orgId, c) => readAbandonedCheckout(db, orgId, id(c, "checkoutId"), c)));
+  app.post(`${org}/abandoned-checkouts/bulk-archive`, write("cm.abandoned_checkout.bulk_archive", async (_orgId, body) => {
+    bulkArchiveAbandonedInput(body);
+    return { body };
+  }));
+  app.patch(`${org}/abandoned-checkouts/:checkoutId/note`, write("cm.abandoned_checkout.update_note", async (_orgId, body, c) => {
+    abandonedNoteInput(body);
+    return { checkoutId: id(c, "checkoutId"), body };
+  }));
 }

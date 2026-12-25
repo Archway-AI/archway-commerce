@@ -148,6 +148,32 @@ test("health follows the primary account even with a different Stripe configurat
   }
 });
 
+test("media health fails when selected provider credentials are missing or unusable", () => {
+  const mediaCheck = (config: Record<string, string>, env: NodeJS.ProcessEnv = { VERCEL_ENV: "production" }) =>
+    healthChecks(expandSettings(config), env).find(c => c.id === "media")!;
+
+  const missingBlob = mediaCheck({ "media.storage": "vercel_blob" });
+  assert.equal(missingBlob.ok, false);
+  assert.match(missingBlob.detail, /media\.blobToken is not set/);
+
+  const missingS3 = mediaCheck({ "media.storage": "s3", "media.s3Region": "auto" });
+  assert.equal(missingS3.ok, false);
+  assert.match(missingS3.detail, /media\.s3Bucket/);
+
+  const missingCloudinary = mediaCheck({ "media.storage": "cloudinary" });
+  assert.equal(missingCloudinary.ok, false);
+  assert.match(missingCloudinary.detail, /media\.cloudinaryCloudName/);
+
+  const localProd = mediaCheck({}, { VERCEL_ENV: "production" });
+  assert.equal(localProd.ok, false);
+  assert.match(localProd.detail, /local disk/);
+
+  const readyBlob = mediaCheck({ "media.storage": "vercel_blob", "media.blobToken": "vercel_blob_rw_stub" });
+  assert.equal(readyBlob.ok, true);
+  assert.equal(readyBlob.detail, "Uploads go to vercel_blob.");
+  assert.ok(!readyBlob.detail.includes("vercel_blob_rw_stub"));
+});
+
 test("webhooks use the shop URL and id, and tax readiness covers active and inactive engines", async () => {
   const shop = await newShop();
   const empty = await shop.status();
@@ -321,7 +347,8 @@ test("Collect.js and AcceptUI use saved credentials for read-only tests, with sa
       const payment = await (await shop.call("/payments")).json();
       assert.equal(payment.provider.id, provider);
       assert.equal(payment.methods[0].id, provider);
-      assert.equal(payment.methods[0].enabled, true);
+      assert.equal(payment.provider.usable, false);
+      assert.equal(payment.methods[0].enabled, false);
       assert.equal(saved.status.providers[provider].usable, true);
       respond = () => provider === "nmi" ? new Response("<nm_response/>") : Response.json({ messages: { resultCode: "Ok" } });
       const response = await shop.call(check, { provider });
@@ -403,7 +430,7 @@ test("Zonos DDP and fraud probes read saved credentials without creating orders 
     }
     assert.deepEqual(zonos.requests.map(r => r.operationName), ["Status"]);
     assert.equal(signifyd.requests[0].method, "GET");
-    assert.match(signifyd.requests[0].path, /^\/decisions\/[0-9a-f-]{36}$/);
+    assert.match(signifyd.requests[0].path, /^\/orders\/[0-9a-f-]{36}\/decision$/);
     assert.equal(nofraud.requests[0].method, "GET");
     assert.ok(nofraud.requests[0].path.startsWith("/api/v1/status_by_url/"));
     assert.equal(zonos.orders.size + signifyd.cases.size + nofraud.transactions.size, 0);

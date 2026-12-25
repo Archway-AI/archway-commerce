@@ -1,7 +1,7 @@
 // Custom data: metafield definitions and values, metaobject definitions and entries, and the files references can point at.
 // Reads serve the Storefront API; writes serve the admin API and run in the caller's transaction.
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Queryable, Tx } from "../db/client.ts";
 import * as cm from "../db/schema.ts";
@@ -14,14 +14,17 @@ import { array, bool, handle as readHandle, nullableStr, object, oneOf, optStr, 
 import { validateSectionFields } from "./sections/validation.ts";
 import { fileKindOf } from "../storage/port.ts";
 import { queueContentEvent, slugify } from "./common.ts";
-import { isReferenceType, normalizeValue, parseType, referencedGids, REFERENCE_TARGETS } from "./values.ts";
+import { isReferenceType, normalizeValue, parseReferenceGid, parseType, referencedGids, REFERENCE_TARGETS } from "./values.ts";
 import { checkValidationInput, regexBudget, validationProblem } from "./validations.ts";
 import { carriedOrderValue, orderValueStub } from "./order-metafield-values.ts";
 
 // Order values are not written through the generic admin routes: their params, buyer's text included, would be stored in governance history.
 // Checkout writes them, and so does Admin GraphQL metafieldsSet, whose request keeps only a stub of each value (governedMetafieldInputs, order-metafield-values.ts).
+// Customer metafields use the same stubbed transport on both Admin REST and GraphQL so customer values never enter governance history.
 const WRITABLE_OWNERS = ["PRODUCT", "PRODUCTVARIANT", "COLLECTION", "PAGE", "ARTICLE", "BLOG", "SHOP", "LOCATION"] as const;
-export const OWNER_TYPES = [...WRITABLE_OWNERS, "ORDER"] as const;
+const REST_SENSITIVE_OWNERS = [...WRITABLE_OWNERS, "CUSTOMER"] as const;
+export const PRIVATE_METAFIELD_OWNERS = ["ORDER", "CUSTOMER"] as const;
+export const OWNER_TYPES = [...WRITABLE_OWNERS, "ORDER", "CUSTOMER"] as const;
 export type MetafieldDefinition = typeof cm.metafieldDefinitions.$inferSelect;
 export type MetafieldRow = typeof cm.metafields.$inferSelect;
 export type MetaobjectDefinition = typeof cm.metaobjectDefinitions.$inferSelect;
@@ -122,9 +125,18 @@ function definitionCapabilities(body: Record<string, unknown>, at: string[]) {
 }
 
 function checkCopyCapability(owner: MetafieldOwnerType, type: string, input: Partial<ReturnType<typeof metafieldDefinitionInput>>) {
-  if (owner === "ORDER") {
-    if (input.storefrontAccess) throw userError(400, ["definition", "access", "storefront"], "Order metafields are private", "INVALID_INPUT_COMBINATION");
-    if (input.uniqueValues) throw userError(400, ["definition", "capabilities", "uniqueValues"], "Order metafield values can repeat across orders", "INVALID_CAPABILITY");
+  if (owner === "ORDER" || owner === "CUSTOMER") {
+    if (input.storefrontAccess) {
+      throw userError(
+        400,
+        ["definition", "access", "storefront"],
+        owner === "ORDER" ? "Order metafields are private" : "Customer metafields are private",
+        "INVALID_INPUT_COMBINATION",
+      );
+    }
+    if (owner === "ORDER" && input.uniqueValues) {
+      throw userError(400, ["definition", "capabilities", "uniqueValues"], "Order metafield values can repeat across orders", "INVALID_CAPABILITY");
+    }
   }
   if (input.cartToOrderCopyable && (owner !== "ORDER" || isReferenceType(type))) {
     throw userError(400, ["definition", "capabilities", "cartToOrderCopyable"], "Only non-reference order metafields can be copied from a cart", "INVALID_CAPABILITY");
@@ -161,42 +173,52 @@ export function metafieldInput(raw: unknown, at: string) {
   return { ownerType: oneOf(body.ownerType, `${at}.ownerType`, WRITABLE_OWNERS), ...metafieldFields(body, at), value: body.value };
 }
 export type MetafieldInput = ReturnType<typeof metafieldInput>;
-/** A metafield to set: one the admin routes write, or an order's (Admin GraphQL metafieldsSet). */
-export type MetafieldSetInput = Omit<MetafieldInput, "ownerType"> & { ownerType: MetafieldInput["ownerType"] | "ORDER" };
+/** A metafield to set: one the admin routes write, or a private order/customer metafield. */
+export type MetafieldSetInput = Omit<MetafieldInput, "ownerType"> & { ownerType: MetafieldInput["ownerType"] | "ORDER" | "CUSTOMER" };
+export type MetafieldDeleteInput = Omit<MetafieldInput, "ownerType" | "value" | "type"> & { ownerType: MetafieldInput["ownerType"] | "CUSTOMER" };
 /** The `metafields` array of a set or delete request (at most 25 identifiers). */
 export const metafieldInputs = (body: Record<string, unknown>) => (array(body.metafields, "metafields", 25) ?? []).map((m, i) => metafieldInput(m, `metafields[${i}]`));
 
+export function restDeleteMetafieldInputs(body: Record<string, unknown>): MetafieldDeleteInput[] {
+  return (array(body.metafields, "metafields", 25) ?? []).map((raw, i) => {
+    const at = `metafields[${i}]`;
+    const m = object(raw, at);
+    return { ownerType: oneOf(m.ownerType, `${at}.ownerType`, REST_SENSITIVE_OWNERS), ...metafieldFields(m, at) };
+  });
+}
+
 /**
- * The params of a cm.metafield.set request from Admin GraphQL metafieldsSet, which may name orders. Each entry is checked as the executor will check it. An order's
- * entry keeps no value, only its stub (orderValueStub); `orderValues` are the values to carry to the executor (withOrderMetafieldValues).
+ * The params of a cm.metafield.set request from Admin REST (which allows CUSTOMER with stubbing, and still refuses ORDER)
+ * or Admin GraphQL (which allows both ORDER and CUSTOMER with stubbing).
  */
-export function governedMetafieldParams(orgId: string, body: Record<string, unknown>) {
+export function governedMetafieldParams(orgId: string, body: Record<string, unknown>, opts: { allowOrder?: boolean } = { allowOrder: true }) {
   const orderValues: string[] = [];
   const metafields = (array(body.metafields, "metafields", 25) ?? []).map((raw, i) => {
     const at = `metafields[${i}]`;
     const m = object(raw, at);
-    if (m.ownerType !== "ORDER") return metafieldInput(m, at);
+    const isPrivate = m.ownerType === "CUSTOMER" || (opts.allowOrder !== false && m.ownerType === "ORDER");
+    if (!isPrivate) return metafieldInput(m, at);
     const value = str(m.value, `${at}.value`, { max: 5_000_000, empty: true });
     orderValues.push(value);
-    return { ownerType: "ORDER" as const, ...metafieldFields(m, at), ...orderValueStub(orgId, value) };
+    return { ownerType: m.ownerType as "ORDER" | "CUSTOMER", ...metafieldFields(m, at), ...orderValueStub(orgId, value) };
   });
   return { body: { metafields }, orderValues };
 }
 
 /**
- * The `metafields` of a stored cm.metafield.set request. An order's entry holds no value, only its stub: the value is the one the running call carries for that digest.
+ * The `metafields` of a stored cm.metafield.set request. An order or customer entry holds no value, only its stub: the value is the one the running call carries for that digest.
  * A request run by anyone else (approved later, or replayed by hand) has none and is refused before anything is written.
  */
 export function governedMetafieldInputs(orgId: string, body: Record<string, unknown>): MetafieldSetInput[] {
   return (array(body.metafields, "metafields", 25) ?? []).map((raw, i) => {
     const at = `metafields[${i}]`;
     const m = object(raw, at);
-    if (m.ownerType !== "ORDER") return metafieldInput(m, at);
+    if (m.ownerType !== "ORDER" && m.ownerType !== "CUSTOMER") return metafieldInput(m, at);
     const value = carriedOrderValue(orgId, m.valueDigest);
     if (value === undefined) {
-      throw userError(409, ["metafields", i, "value"], `${at}.value was not kept with the request (an order metafield's value is never stored): send the call again`, "INVALID");
+      throw userError(409, ["metafields", i, "value"], `${at}.value was not kept with the request (private metafield values are never stored): send the call again`, "INVALID");
     }
-    return { ownerType: "ORDER", ...metafieldFields(m, at), value };
+    return { ownerType: m.ownerType, ...metafieldFields(m, at), value };
   });
 }
 
@@ -288,7 +310,7 @@ export function fileInput(body: Record<string, unknown>) {
 // ---- references and owners --------------------------------------------------------------------------
 
 const OWNER_TABLES = {
-  PRODUCT: cm.products, PRODUCTVARIANT: cm.variants, COLLECTION: cm.collections, PAGE: cm.pages, ARTICLE: cm.articles, BLOG: cm.blogs, LOCATION: cm.locations, ORDER: cm.orders,
+  PRODUCT: cm.products, PRODUCTVARIANT: cm.variants, COLLECTION: cm.collections, PAGE: cm.pages, ARTICLE: cm.articles, BLOG: cm.blogs, LOCATION: cm.locations, ORDER: cm.orders, CUSTOMER: cm.customers,
 } as const;
 
 /** A metafield's owner must exist in this shop; the shop's own owner id is the org id. Returns the owning product id when the owner is a product or variant (its page must be refreshed). */
@@ -315,15 +337,16 @@ const FILE_KIND: Record<string, FileRow["kind"]> = { MediaImage: "image", Generi
 export async function assertReferencesExist(tx: Tx, orgId: string, gids: string[], at: string) {
   const byType = new Map<string, Set<string>>();
   for (const g of gids) {
-    const p = parseGid(g);
+    const p = parseReferenceGid(g);
     if (!p) throw new WriteError(400, `${at}: ${g} is not a gid`);
-    const type = p.type === "Page" ? "OnlineStorePage" : p.type;
-    byType.set(type, (byType.get(type) ?? new Set()).add(p.id));
+    byType.set(p.type, (byType.get(p.type) ?? new Set()).add(p.id));
   }
   const tables: Record<string, typeof cm.products> = {
     Product: cm.products, ProductVariant: cm.variants as never, Collection: cm.collections as never, OnlineStorePage: cm.pages as never, Article: cm.articles as never, Metaobject: cm.metaobjects as never,
   };
   for (const [type, ids] of byType) {
+    // Shopify Standard Product Taxonomy values are global external taxonomy identifiers validated by GID format, not tenant-owned rows.
+    if (type === "TaxonomyValue") continue;
     const list = [...ids];
     if (type in FILE_KIND) {
       const rows = await tx.select({ id: sql<string>`${cm.files.legacyId}::text` }).from(cm.files).where(and(eq(cm.files.orgId, orgId), eq(cm.files.kind, FILE_KIND[type]), inArray(sql`${cm.files.legacyId}::text`, list)));
@@ -341,8 +364,8 @@ function checkReferenceTargets(type: string, value: string, at: string) {
   const base = parseType(type)!.base;
   const allowed = REFERENCE_TARGETS[base];
   for (const g of referencedGids(type, value)) {
-    const p = parseGid(g);
-    if (!p || !allowed.includes(p.type === "Page" ? "OnlineStorePage" : p.type)) throw new WriteError(400, `${at}: ${g} is not a ${allowed.join(" or ")}`);
+    const p = parseReferenceGid(g);
+    if (!p || !allowed.includes(p.type)) throw new WriteError(400, `${at}: ${g} is not a ${allowed.join(" or ")}`);
   }
 }
 
@@ -438,7 +461,7 @@ export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Pa
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const [row] = await tx.insert(t).values({
     orgId, id: randomUUIDv7(), legacyId, ownerType: input.ownerType, namespace: input.namespace, key: input.key, name: input.name ?? input.key, description: input.description ?? null,
-    type: input.type, validations, storefrontAccess: input.storefrontAccess ?? (input.ownerType !== "ORDER"), uniqueValues: input.uniqueValues ?? false,
+    type: input.type, validations, storefrontAccess: input.storefrontAccess ?? (input.ownerType !== "ORDER" && input.ownerType !== "CUSTOMER"), uniqueValues: input.uniqueValues ?? false,
     cartToOrderCopyable: input.cartToOrderCopyable ?? false,
   }).returning();
   if (input.pin) await pinDefinition(tx, orgId, row);
@@ -562,7 +585,7 @@ export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetI
   return { metafields: written };
 }
 
-export async function deleteMetafields(tx: Tx, orgId: string, inputs: Omit<MetafieldInput, "value" | "type">[]) {
+export async function deleteMetafields(tx: Tx, orgId: string, inputs: MetafieldDeleteInput[]) {
   if (!inputs.length) throw new WriteError(400, "metafields must not be empty");
   if (inputs.length > 25) throw new WriteError(400, "At most 25 metafields per call");
   const t = cm.metafields;
@@ -603,7 +626,7 @@ async function queueOwnerEvents(tx: Tx, orgId: string, products: Set<string>, co
 export async function listMetafields(db: Queryable, orgId: string, canReadPii: boolean, filter: { ownerType?: string; ownerId?: string; namespace?: string }) {
   const t = cm.metafields;
   const rows = await db.select().from(t).where(and(
-    eq(t.orgId, orgId), canReadPii ? undefined : ne(t.ownerType, "ORDER"),
+    eq(t.orgId, orgId), canReadPii ? undefined : notInArray(t.ownerType, ["ORDER", "CUSTOMER"]),
     filter.ownerType ? eq(t.ownerType, oneOf(filter.ownerType, "ownerType", OWNER_TYPES)) : undefined,
     filter.ownerId ? eq(t.ownerId, filter.ownerId) : undefined, filter.namespace ? eq(t.namespace, filter.namespace) : undefined,
   )).orderBy(asc(t.legacyId)).limit(500);

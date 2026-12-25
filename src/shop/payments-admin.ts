@@ -7,16 +7,19 @@ import type { Db } from "../db/client.ts";
 import { paymentAccounts as accounts, shops } from "../db/schema.ts";
 import { connectDomainStatus } from "../payments/connect-domains.ts";
 import { paypalConnectEnabled, paypalPartnerConfig } from "../payments/paypal-connect-config.ts";
-import { connectEnabled } from "../payments/stripe-connect-config.ts";
+import { connectEnabled, connectPublishableKey } from "../payments/stripe-connect-config.ts";
 import { isolatedOrigin } from "../checkout/braintree-3ds.ts";
+import { checkoutDepsFor } from "../checkout/config.ts";
 import { checkoutOrigin } from "../checkout/origin.ts";
 import { environmentTag } from "../checkout/environment.ts";
+import { checkoutPaymentReadiness, paymentRoutesSql, paymentRulesSql, type CheckoutRuleTarget } from "../checkout/payment-readiness.ts";
+import type { CheckoutCandidate } from "../checkout/routing.ts";
 import type { Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
 import { isLivePaymentsAllowed } from "../payments/port.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
-import { isLiveStripeKey } from "./payments.ts";
-import { CAPTURE_METHODS, isAuthorizeNetSignatureKey, loadShopSettings, paypalBindings } from "./settings.ts";
+import { isLiveStripeKey, paymentsFromSettings } from "./payments.ts";
+import { CAPTURE_METHODS, isAdyenLivePrefix, isAuthorizeNetSignatureKey, isStripePublishableKey, loadShopSettings, paypalBindings } from "./settings.ts";
 import type { ShopSettings } from "./settings.ts";
 
 const set = (value: string | undefined) => Boolean(value?.trim());
@@ -59,7 +62,7 @@ export function providerReadiness(s: ShopSettings, env: NodeJS.ProcessEnv): Reco
   if ([a.merchantAccount, a.clientKey, a.apiKey, a.hmacKey].some(set) && !set(a.environment)) adyenProblems.push("Choose test or live.");
   // Never mix modes in one route: a client key of the other environment, or a live account without its endpoint prefix, is refused.
   if (set(a.clientKey) && set(a.environment) && !a.clientKey!.startsWith(adyenLive ? "live_" : "test_")) adyenProblems.push("The client key is for the other environment.");
-  if (adyenLive && !set(a.livePrefix)) adyenProblems.push("A live account needs its live endpoint prefix.");
+  if (adyenLive && !isAdyenLivePrefix(a.livePrefix ?? "")) adyenProblems.push("A live account needs its live endpoint prefix.");
   return {
     zonos: credentials("zonos", [s.zonos.accountNumber, s.zonos.apiToken]),
     signifyd: credentials("signifyd", [s.signifyd.apiKey]),
@@ -173,17 +176,83 @@ async function paypalSummary(db: Db, orgId: string, env: NodeJS.ProcessEnv, byok
   };
 }
 
-export async function readPayments(db: Parameters<Parameters<AdminKit["read"]>[0]>[0], orgId: string, env: NodeJS.ProcessEnv = process.env) {
-  const settings = await loadShopSettings(db, orgId);
+export type PaymentsRouteState = {
+  currency: string;
+  hasAccounts: boolean;
+  primaryProvider: string | null;
+  routes: readonly CheckoutCandidate[];
+  rules?: readonly CheckoutRuleTarget[];
+};
+
+type ConnectSummary = Awaited<ReturnType<typeof connectSummary>>;
+type PayPalSummary = Awaited<ReturnType<typeof paypalSummary>>;
+
+async function loadPaymentRouteState(db: Db, orgId: string, fallbackCurrency: string): Promise<PaymentsRouteState> {
+  const result = await db.execute<{
+    currency: string;
+    primaryProvider: string | null;
+    hasAccounts: boolean;
+    routes: CheckoutCandidate[];
+    rules: CheckoutRuleTarget[];
+  }>(sql`
+    select trim(s.currency) as currency,
+      s.default_payment_provider as "primaryProvider",
+      exists (select 1 from base.cm__payment_accounts where org_id = ${orgId}) as "hasAccounts",
+      ${paymentRoutesSql(sql`${orgId}`)} as routes,
+      ${paymentRulesSql(sql`${orgId}`)} as rules
+    from base.cm__shops s
+    where s.org_id = ${orgId}
+  `);
+  const row = result.rows[0];
+  return {
+    currency: row?.currency ?? fallbackCurrency,
+    hasAccounts: Boolean(row?.hasAccounts),
+    primaryProvider: row?.primaryProvider ?? null,
+    routes: Array.isArray(row?.routes) ? row.routes : [],
+    rules: Array.isArray(row?.rules) ? row.rules : [],
+  };
+}
+
+/**
+ * Pure builder for GET /payments: applies checkout's shared readiness rule (checkout/payment-readiness.ts)
+ * so "Accepting payments" matches what checkout accepts, and explains every gap in plain sentences without secrets.
+ */
+export function buildPaymentsView(input: {
+  orgId: string;
+  settings: ShopSettings;
+  env?: NodeJS.ProcessEnv;
+  routeState: PaymentsRouteState;
+  connect?: ConnectSummary;
+  paypalConnect?: PayPalSummary;
+}) {
+  const { orgId, settings, env = process.env, routeState, connect, paypalConnect } = input;
   const ready = providerReadiness(settings, env);
-  const paypalConnect = env.ARCHWAY_PAYPAL_PARTNER_ENABLED === "1" || paypalBindings(settings).some(row => row.authMode === "oauth_partner")
-    ? await paypalSummary(db, orgId, env, ready.paypal) : undefined;
   const primary = paypalConnect?.primary ? "paypal" : primaryProvider(settings);
   if (paypalConnect?.authMode === "oauth_partner") {
-    ready.paypal = { ...ready.paypal, configured: !paypalConnect.disconnected, live: paypalConnect.live,
-      usable: paypalConnect.usable, problems: paypalConnect.banner ? [paypalConnect.banner] : [] };
+    ready.paypal = {
+      ...ready.paypal,
+      configured: !paypalConnect.disconnected,
+      live: paypalConnect.live,
+      usable: paypalConnect.usable,
+      problems: paypalConnect.banner ? [paypalConnect.banner] : [],
+    };
   }
-  const connect = env.ARCHWAY_STRIPE_CONNECT_ENABLED === "1" ? await connectSummary(db, orgId, env, ready.stripe.configured) : undefined;
+  const payments = paymentsFromSettings(settings, env, [], orgId);
+  const baseDeps = checkoutDepsFor(env, settings, payments);
+  const deps = {
+    ...baseDeps,
+    ...(primary === "paypal" ? { paypalPrimary: true } : {}),
+    paymentsShop: orgId,
+  };
+  const checkout = checkoutPaymentReadiness({
+    orgId,
+    deps,
+    currency: routeState.currency,
+    hasAccounts: routeState.hasAccounts,
+    primaryProvider: routeState.primaryProvider,
+    routes: routeState.routes,
+    rules: routeState.rules,
+  });
   const method = settings.payments.captureMethod;
   const capture = {
     method,
@@ -200,6 +269,30 @@ export async function readPayments(db: Parameters<Parameters<AdminKit["read"]>[0
     const live = standard ? connect.live : ready.stripe.live;
     const association = settings.checkout.applePayDomainAssociation || (standard && env.STRIPE_CONNECT_APPLE_PAY_DOMAIN_ASSOCIATION);
     const livePaymentsAllowed = ready.stripe.livePaymentsAllowed;
+    const usable = connected && (!live || livePaymentsAllowed) && checkout.usable;
+    const problems: string[] = [];
+    if (connect?.banner && !usable) problems.push(connect.banner);
+    if (connected) {
+      if (live && !livePaymentsAllowed) problems.push("Live payments are off for this deployment.");
+      const hasPublishableKey = standard
+        ? isStripePublishableKey(connectPublishableKey(live, env))
+        : isStripePublishableKey(settings.stripe.publishableKey);
+      if (deps.checkoutUi === "elements" && !hasPublishableKey) {
+        problems.push(
+          standard
+            ? "A Stripe publishable key is required for embedded checkout."
+            : "Save your Stripe publishable key for embedded checkout.",
+        );
+      }
+      if (!checkout.routeOk && !connect?.banner) {
+        problems.push("This store does not have an active Stripe payment account for checkout.");
+      }
+      if (!usable && problems.length === 0) {
+        problems.push("Stripe is not ready to accept payments at checkout.");
+      }
+    } else if (!standard && isStripePublishableKey(settings.stripe.publishableKey)) {
+      problems.push("Save your Stripe secret key.");
+    }
     // A Braintree wallet beside Stripe's cards adds its two methods; without one the answer is the one this route has always given.
     const wallet = settings.payments.walletProvider === "braintree" ? walletMethods(ready.braintree.usable) : [];
     return {
@@ -210,7 +303,9 @@ export async function readPayments(db: Parameters<Parameters<AdminKit["read"]>[0
         /** null while no key is set. A live key only works where the deployment allows live payments. */
         mode: connected ? (live ? "live" : "test") : null,
         livePaymentsAllowed,
-        usable: connected && (!live || livePaymentsAllowed) && !connect?.banner,
+        usable,
+        /** What the merchant must fix, in plain words; never a credential or account number. */
+        problems: [...new Set(problems)],
       },
       methods: [
         {
@@ -236,17 +331,27 @@ export async function readPayments(db: Parameters<Parameters<AdminKit["read"]>[0
     };
   }
   const r = ready[primary];
+  const usable = r.usable && checkout.usable;
+  const problems = [...r.problems];
+  if (r.configured && r.usable && !usable) {
+    const hasBanner = primary === "paypal" && Boolean(paypalConnect?.banner);
+    if ((!checkout.routeOk || !checkout.configured) && !hasBanner) {
+      problems.push(`No active ${PAYMENT_NAMES[primary]} payment account is registered for checkout.`);
+    } else if (problems.length === 0) {
+      problems.push(`${PAYMENT_NAMES[primary]} is not ready to accept payments at checkout.`);
+    }
+  }
   const origin = checkoutOrigin(settings.urls);
   const valid = primary === "braintree" && isolatedOrigin({
     challengeOrigin: env.ARCHWAY_3DS_CHALLENGE_ORIGIN, checkoutOrigin: origin, tag: environmentTag(env, origin),
   }, r.live);
   const methods = primary === "paypal"
-    ? [{ id: "paypal", name: "PayPal, Venmo and Pay in 4", enabled: r.usable, detail: "PayPal shows eligible options for each buyer and order." }]
+    ? [{ id: "paypal", name: "PayPal, Venmo and Pay in 4", enabled: usable, detail: "PayPal shows eligible options for each buyer and order." }]
     : primary === "braintree"
-    ? [{ id: "braintree", name: "Cards through Braintree", enabled: r.usable,
-      detail: `3D Secure 2 policy is ${settings.braintree.threeDSecure ?? "off"}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Cards requiring 3D Secure 2 stay unavailable until V-W4-3DS1 verifies live sandbox linkage.` }, ...walletMethods(r.usable)]
-    : primary !== "adyen" ? [{ id: primary, name: "Cards through " + PAYMENT_NAMES[primary], enabled: r.usable, detail: "Cards requiring 3D Secure are unavailable." }]
-    : [{ id: "adyen", name: "Cards and local methods through Adyen", enabled: r.usable, detail: "Adyen shows the methods your Adyen account turns on for each market." }];
+    ? [{ id: "braintree", name: "Cards through Braintree", enabled: usable,
+      detail: `3D Secure 2 policy is ${settings.braintree.threeDSecure ?? "off"}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Cards requiring 3D Secure 2 stay unavailable until V-W4-3DS1 verifies live sandbox linkage.` }, ...walletMethods(usable)]
+    : primary !== "adyen" ? [{ id: primary, name: "Cards through " + PAYMENT_NAMES[primary], enabled: usable, detail: "Cards requiring 3D Secure are unavailable." }]
+    : [{ id: "adyen", name: "Cards and local methods through Adyen", enabled: usable, detail: "Adyen shows the methods your Adyen account turns on for each market." }];
   return {
     ...(connect && { connect }), ...(paypalConnect && { paypalConnect }),
     provider: {
@@ -255,13 +360,25 @@ export async function readPayments(db: Parameters<Parameters<AdminKit["read"]>[0
       connected: r.configured,
       mode: r.configured ? (r.live ? "live" : "test") : null,
       livePaymentsAllowed: r.livePaymentsAllowed,
-      usable: r.usable,
-      /** What the merchant must fix, in plain words; never a credential. */
-      problems: r.problems,
+      usable,
+      /** What the merchant must fix, in plain words; never a credential or account number. */
+      problems: [...new Set(problems)],
     },
     methods: [...methods, GIFT_CARDS, MANUAL],
     capture,
   };
+}
+
+export async function readPayments(db: Parameters<Parameters<AdminKit["read"]>[0]>[0], orgId: string, env: NodeJS.ProcessEnv = process.env) {
+  const settings = await loadShopSettings(db, orgId);
+  const ready = providerReadiness(settings, env);
+  const [routeState, paypalConnect, connect] = await Promise.all([
+    loadPaymentRouteState(db, orgId, settings.commerce.currency ?? "USD"),
+    env.ARCHWAY_PAYPAL_PARTNER_ENABLED === "1" || paypalBindings(settings).some(row => row.authMode === "oauth_partner")
+      ? paypalSummary(db, orgId, env, ready.paypal) : Promise.resolve(undefined),
+    env.ARCHWAY_STRIPE_CONNECT_ENABLED === "1" ? connectSummary(db, orgId, env, ready.stripe.configured) : Promise.resolve(undefined),
+  ]);
+  return buildPaymentsView({ orgId, settings, env, routeState, connect, paypalConnect });
 }
 
 export function registerPaymentsRoutes(app: Hono, kit: AdminKit): void {

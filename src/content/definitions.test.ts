@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { checkValidationInput, regexBudget, unsafeRegex, validationProblem } from "./validations.ts";
-import { normalizeValue } from "./values.ts";
+import { normalizeValue, parseType } from "./values.ts";
 import { mockShop } from "./test-support.ts";
 import type { MockShop } from "./test-support.ts";
 
@@ -315,6 +315,165 @@ describe("metaobject definitions", () => {
     assert.equal(rename.status, 400);
     const admin = await s.admin("PATCH", `/metaobject-definitions/${def.id}`, { expectedVersion: def.version, access: { admin: "MERCHANT_READ" } });
     assert.equal(admin.json.userErrors[0].code, "ADMIN_ACCESS_INPUT_NOT_ALLOWED");
+  });
+
+  test("Shopify standard taxonomy metaobject and metafield definitions accept product_taxonomy_value_reference and list.product_taxonomy_value_reference", async () => {
+    assert.equal(normalizeValue("product_taxonomy_value_reference", "gid://shopify/TaxonomyValue/1"), "gid://shopify/TaxonomyValue/1");
+    assert.equal(normalizeValue("product_taxonomy_value_reference", "gid://archway/TaxonomyValue/color-blue"), "gid://shopify/TaxonomyValue/color-blue");
+    assert.equal(
+      normalizeValue("list.product_taxonomy_value_reference", JSON.stringify(["gid://shopify/TaxonomyValue/1", "gid://shopify/TaxonomyValue/2"])),
+      JSON.stringify(["gid://shopify/TaxonomyValue/1", "gid://shopify/TaxonomyValue/2"]),
+    );
+    assert.throws(() => normalizeValue("product_taxonomy_value_reference", "gid://shopify/Product/1"));
+    assert.throws(() => normalizeValue("list.product_taxonomy_value_reference", JSON.stringify(["gid://shopify/Collection/2"])));
+
+    // Standard shopify--color-pattern metaobject definition + entry
+    const moDef = await s.ok("POST", "/metaobject-definitions", {
+      type: "shopify--color-pattern",
+      name: "Color",
+      displayNameKey: "label",
+      fieldDefinitions: [
+        { key: "label", name: "Label", type: "single_line_text_field", required: true },
+        { key: "color_taxonomy_reference", name: "Base color", type: "product_taxonomy_value_reference" },
+        { key: "related_taxonomy_references", name: "Related values", type: "list.product_taxonomy_value_reference" },
+      ],
+    }, 201);
+    assert.ok(moDef.id);
+
+    const badEntry = await s.admin("POST", "/metaobjects", {
+      type: "shopify--color-pattern",
+      handle: "bad-blue",
+      fields: { label: "Blue", color_taxonomy_reference: "gid://shopify/Product/42" },
+    });
+    assert.equal(badEntry.status, 400);
+
+    const entry = await s.ok("POST", "/metaobjects", {
+      type: "shopify--color-pattern",
+      handle: "cobalt-blue",
+      fields: {
+        label: "Cobalt Blue",
+        color_taxonomy_reference: "gid://shopify/TaxonomyValue/1",
+        related_taxonomy_references: JSON.stringify(["gid://shopify/TaxonomyValue/1", "gid://shopify/TaxonomyValue/28"]),
+      },
+    }, 201);
+    assert.ok(entry.id);
+
+    // Product metafield definitions for both scalar and list taxonomy value references
+    const scalarMfDef = await s.ok("POST", "/metafield-definitions", {
+      ownerType: "PRODUCT",
+      namespace: "shopify",
+      key: "primary_color",
+      name: "Primary color",
+      type: "product_taxonomy_value_reference",
+    }, 201);
+    const listMfDef = await s.ok("POST", "/metafield-definitions", {
+      ownerType: "PRODUCT",
+      namespace: "shopify",
+      key: "target_audiences",
+      name: "Target audiences",
+      type: "list.product_taxonomy_value_reference",
+    }, 201);
+    assert.ok(scalarMfDef.id && listMfDef.id);
+
+    const [prod] = await s.t_pool_rows("select id from base.cm__products order by legacy_id limit 1");
+    const putOk = await s.ok("PUT", "/metafields", {
+      metafields: [
+        { ownerType: "PRODUCT", ownerId: prod.id, namespace: "shopify", key: "primary_color", value: "gid://shopify/TaxonomyValue/1" },
+        { ownerType: "PRODUCT", ownerId: prod.id, namespace: "shopify", key: "target_audiences", value: JSON.stringify(["gid://shopify/TaxonomyValue/10", "gid://shopify/TaxonomyValue/11"]) },
+      ],
+    });
+    assert.equal(putOk.metafields.length, 2);
+
+    const putBad = await s.admin("PUT", "/metafields", {
+      metafields: [
+        { ownerType: "PRODUCT", ownerId: prod.id, namespace: "shopify", key: "primary_color", value: "gid://shopify/Product/99" },
+      ],
+    });
+    assert.equal(putBad.status, 400);
+  });
+
+  test("Shopify standard id field type works across metaobject and metafield definitions, validations, and values while rejecting list.id", async () => {
+    assert.deepEqual(parseType("id"), { list: false, base: "id" });
+    assert.equal(parseType("list.id"), null);
+    assert.equal(normalizeValue("id", "kb-fact-001"), "kb-fact-001");
+    assert.equal(normalizeValue("id", "ext_9901:v2"), "ext_9901:v2");
+    assert.throws(() => normalizeValue("id", ""));
+    assert.throws(() => normalizeValue("id", "   "));
+    assert.throws(() => normalizeValue("id", "line1\nline2"));
+    assert.throws(() => normalizeValue("list.id", JSON.stringify(["kb-fact-001"])));
+
+    // Supported validations on id match Shopify: min, max, regex (not choices or list.min).
+    assert.deepEqual(checkValidationInput("id", [{ name: "min", value: "3" }, { name: "max", value: "64" }, { name: "regex", value: "^[a-z0-9_-]+$" }]), [
+      { name: "min", value: "3" },
+      { name: "max", value: "64" },
+      { name: "regex", value: "^[a-z0-9_-]+$" },
+    ]);
+    assert.throws(() => checkValidationInput("id", [{ name: "choices", value: '["a","b"]' }]));
+    assert.equal(validationProblem("id", [{ name: "min", value: "4" }, { name: "regex", value: "^kb-" }], "kb-123"), null);
+    assert.match(validationProblem("id", [{ name: "min", value: "4" }], "kb") ?? "", /at least 4/);
+    assert.match(validationProblem("id", [{ name: "regex", value: "^kb-" }], "ext-123") ?? "", /does not match/);
+
+    // Standard shopify--knowledge-base-fact metaobject definition + entry.
+    const kbDef = await s.ok("POST", "/metaobject-definitions", {
+      type: "shopify--knowledge-base-fact",
+      name: "Knowledge base fact",
+      displayNameKey: "question",
+      fieldDefinitions: [
+        { key: "external_id", name: "External ID", type: "id", validations: [{ name: "max", value: "64" }] },
+        { key: "question", name: "Question", type: "single_line_text_field", required: true },
+        { key: "answer", name: "Answer", type: "multi_line_text_field", required: true },
+      ],
+    }, 201);
+    assert.ok(kbDef.id);
+
+    const badListDef = await s.admin("POST", "/metaobject-definitions", {
+      type: "custom_list_id_test",
+      name: "Invalid list id",
+      fieldDefinitions: [{ key: "external_ids", name: "External IDs", type: "list.id" }],
+    });
+    assert.equal(badListDef.status, 400);
+
+    const badKbEntry = await s.admin("POST", "/metaobjects", {
+      type: "shopify--knowledge-base-fact",
+      handle: "shipping-window-bad",
+      fields: { external_id: "bad\nid", question: "When do orders ship?", answer: "Within two business days." },
+    });
+    assert.equal(badKbEntry.status, 400);
+
+    const kbEntry = await s.ok("POST", "/metaobjects", {
+      type: "shopify--knowledge-base-fact",
+      handle: "shipping-window",
+      fields: { external_id: "kb-northwind-001", question: "When do orders ship?", answer: "Within two business days." },
+    }, 201);
+    assert.ok(kbEntry.id);
+
+    // Metafield definition of type id with uniqueValues capability + value write.
+    const idMfDef = await s.ok("POST", "/metafield-definitions", {
+      ownerType: "PRODUCT",
+      namespace: "erp",
+      key: "external_id",
+      name: "ERP external ID",
+      type: "id",
+      capabilities: { uniqueValues: { enabled: true } },
+    }, 201);
+    assert.ok(idMfDef.id);
+
+    const [prod] = await s.t_pool_rows("select id from base.cm__products order by legacy_id limit 1");
+    const putIdOk = await s.ok("PUT", "/metafields", {
+      metafields: [
+        { ownerType: "PRODUCT", ownerId: prod.id, namespace: "erp", key: "external_id", value: "nw-prod-1001" },
+      ],
+    });
+    assert.equal(putIdOk.metafields.length, 1);
+    assert.equal(putIdOk.metafields[0].type, "id");
+    assert.equal(putIdOk.metafields[0].value, "nw-prod-1001");
+
+    const putIdBlank = await s.admin("PUT", "/metafields", {
+      metafields: [
+        { ownerType: "PRODUCT", ownerId: prod.id, namespace: "erp", key: "external_id", value: "   " },
+      ],
+    });
+    assert.equal(putIdBlank.status, 400);
   });
 });
 

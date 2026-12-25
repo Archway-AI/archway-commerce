@@ -12,6 +12,8 @@ import type { Queryable, Tx } from "../db/client.ts";
 import * as cm from "../db/schema.ts";
 import type { AdjustmentType, IntervalUnit } from "../db/schema.ts";
 import { gid } from "../format.ts";
+import { categoryInput, termColumns, termsInput, termsOf, termsView } from "./deferred.ts";
+import type { DeferredTerms } from "./deferred.ts";
 import { NOT_GROUP_OWNER, requireOwner, requireShopApp } from "./ownership.ts";
 
 export type GroupRow = typeof cm.sellingPlanGroups.$inferSelect;
@@ -40,7 +42,8 @@ export function adjustedUnit(plan: Pick<PlanRow, "adjustmentType" | "adjustmentV
 export type PlanInput = {
   id?: string; name: string; description: string | null | undefined; options: string[]; position: number;
   trialDays: number;
-  billing: { interval: IntervalUnit; intervalCount: number }; adjustment: { type: AdjustmentType; value: number };
+  /** A subscription's interval; null on a pre-order or try-before-you-buy plan, which has `terms` instead (src/subscriptions/deferred.ts). */
+  billing: { interval: IntervalUnit; intervalCount: number } | null; terms: DeferredTerms | null; adjustment: { type: AdjustmentType; value: number };
 };
 /** `appId`: the app that owns the group (db/0807), null for the shop's; undefined leaves it as it is (on a create: the requesting app's, else the shop's). */
 export type GroupInput = {
@@ -49,12 +52,19 @@ export type GroupInput = {
 
 const uuidList = (value: unknown, field: string) => array(value, field, 250)?.map((v, i) => uuid(v, `${field}[${i}]`));
 
-const PLAN_KEYS = ["id", "name", "description", "options", "billing", "delivery", "adjustment", "trialDays"] as const;
+const PLAN_KEYS = ["id", "name", "category", "description", "options", "billing", "delivery", "adjustment", "trialDays"] as const;
 const GROUP_KEYS = ["name", "appName", "appId", "options", "plans", "productIds", "variantIds"] as const;
 
 function planInput(raw: unknown, at: string, position: number): PlanInput {
   const p = object(raw, at);
   assertKnownKeys(p, PLAN_KEYS, at);
+  const category = categoryInput(p.category, `${at}.category`);
+  const terms = category === "SUBSCRIPTION" ? null : termsInput(category, p.billing, p.delivery, at);
+  if (terms && p.trialDays !== undefined && p.trialDays !== 0) throw new WriteError(400, `${at}.trialDays is only for a SUBSCRIPTION plan`);
+  return { ...common(p, at, position), billing: terms ? null : subscriptionBilling(p, at), terms };
+}
+
+function subscriptionBilling(p: Record<string, unknown>, at: string): { interval: IntervalUnit; intervalCount: number } {
   const billing = object(p.billing, `${at}.billing`);
   assertKnownKeys(billing, ["interval", "intervalCount"], `${at}.billing`);
   const interval = oneOf(billing.interval, `${at}.billing.interval`, INTERVALS);
@@ -65,6 +75,10 @@ function planInput(raw: unknown, at: string, position: number): PlanInput {
     assertKnownKeys(delivery, ["interval", "intervalCount"], `${at}.delivery`);
     if (delivery.interval !== interval || (delivery.intervalCount ?? 1) !== intervalCount) throw new WriteError(400, `${at}.delivery must match billing: an order is made for each invoice`);
   }
+  return { interval, intervalCount };
+}
+
+function common(p: Record<string, unknown>, at: string, position: number) {
   const adjustment = p.adjustment === undefined || p.adjustment === null ? { type: "none" as const, value: 0 } : (() => {
     const a = object(p.adjustment, `${at}.adjustment`);
     assertKnownKeys(a, ["type", "value"], `${at}.adjustment`);
@@ -80,7 +94,6 @@ function planInput(raw: unknown, at: string, position: number): PlanInput {
     options: (array(p.options, `${at}.options`, MAX_OPTIONS) ?? []).map((o, i) => str(o, `${at}.options[${i}]`, { max: 255 })),
     position,
     trialDays: int(p.trialDays, `${at}.trialDays`, MAX_TRIAL_DAYS) ?? 0,
-    billing: { interval, intervalCount },
     adjustment,
   };
 }
@@ -149,12 +162,20 @@ const groupPayload = (g: Group) => ({
   })),
 });
 
+/** A plan's `billing` and `delivery`: a subscription's interval, or a deferred plan's terms. */
+function planPolicies(p: PlanRow) {
+  const terms = termsOf(p);
+  return terms ? termsView(terms) : {
+    billing: { interval: p.billingInterval, intervalCount: p.billingIntervalCount }, delivery: { interval: p.deliveryInterval, intervalCount: p.deliveryIntervalCount },
+  };
+}
+
 export const present = (g: Group) => ({
   ...summary(g.group), gid: gid("SellingPlanGroup", g.group.legacyId), name: g.group.name, appName: g.group.appName, appId: g.group.appId, options: g.group.optionNames,
   productIds: g.productIds, variantIds: g.variantIds,
   plans: g.plans.map((p) => ({
     id: p.id, legacyId: Number(p.legacyId), gid: gid("SellingPlan", p.legacyId), name: p.name, description: p.description, options: p.optionValues, position: p.position,
-    billing: { interval: p.billingInterval, intervalCount: p.billingIntervalCount }, delivery: { interval: p.deliveryInterval, intervalCount: p.deliveryIntervalCount },
+    category: p.category, ...planPolicies(p),
     adjustment: { type: p.adjustmentType, value: Number(p.adjustmentValue) }, trialDays: p.trialDays, version: p.version,
   })),
 });
@@ -172,7 +193,8 @@ async function checkOffered(tx: Tx, orgId: string, productIds: string[] | undefi
 
 const planValues = (orgId: string, groupId: string, p: PlanInput) => ({
   orgId, groupId, name: p.name, description: p.description ?? null, optionValues: p.options, position: p.position,
-  billingInterval: p.billing.interval, billingIntervalCount: p.billing.intervalCount, deliveryInterval: p.billing.interval, deliveryIntervalCount: p.billing.intervalCount,
+  billingInterval: p.billing?.interval ?? null, billingIntervalCount: p.billing?.intervalCount ?? null,
+  deliveryInterval: p.billing?.interval ?? null, deliveryIntervalCount: p.billing?.intervalCount ?? null, ...termColumns(p.terms),
   adjustmentType: p.adjustment.type, adjustmentValue: BigInt(p.adjustment.value), trialDays: p.trialDays,
 });
 

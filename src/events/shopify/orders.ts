@@ -7,16 +7,18 @@
 // draft lines) sends derivedLegacyId, the number Admin GraphQL gives as its legacyResourceId; `admin_graphql_api_id` is the gid GraphQL gives the
 // same record. A derived id can pass 2^53, and a JSON number past it loses its last digits (Number() here, JSON.parse at the receiver).
 // Money is Shopify's REST decimal string with two places ("10.00").
+import { shippingLinesOfOrder } from "../../orders/shipping-lines.ts";
 import { publicCartToken, shopperCheckoutId } from "../../cart/public-token.ts";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { derivedLegacyId, orderMoney } from "../../admin-graphql/gids.ts";
 import type { OrderMoney } from "../../admin-graphql/gids.ts";
 import {
-  checkouts, customerAddresses, customers, discountCodes, disputes, draftOrders, fulfillmentLines, fulfillments, orderDiscounts, orderEdits, orders, paymentTransactions,
+  checkouts, customerAddresses, customers, discountCodes, disputes, draftOrders, fulfillmentLines, fulfillments, landedCostQuotes, orderDiscounts, orderEdits, orders, paymentTransactions,
   products, refundLines, refunds, variants,
 } from "../../db/schema.ts";
 import type { OrderEditChange } from "../../db/schema.ts";
 import { fractionDigits, gid } from "../../format.ts";
+import { allocateByWeight } from "../../money/allocate.ts";
 import { negateMinor, positiveMinor, subtractMinor, sumMinor } from "../../money/money.ts";
 import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotals, orderSubtotals, refundedTax } from "../../orders/edit.ts";
 import { draftGrossAmounts } from "../../money/draft.ts";
@@ -42,9 +44,11 @@ type RefundRow = typeof refunds.$inferSelect;
 type TransactionRow = typeof paymentTransactions.$inferSelect;
 type DraftRow = typeof draftOrders.$inferSelect;
 type DisputeRow = typeof disputes.$inferSelect;
-type VariantInfo = { legacyId: bigint; weightGrams: number | null; taxable: boolean; inventoryTracked: boolean };
+type VariantInfo = { legacyId: bigint; weightGrams: number | null; taxable: boolean; inventoryTracked: boolean; hsCode: string | null; countryOfOrigin: string | null };
 type ProductInfo = { legacyId: bigint; vendor: string; isGiftCard: boolean };
 type Catalog = { variants: Map<string, VariantInfo>; products: Map<string, ProductInfo> };
+type LineDuty = { dutyMinor: bigint; importTaxMinor: bigint };
+type QuoteDutySnapshot = { lineDuties?: Record<string, { dutyMinor: string; importTaxMinor: string }> };
 
 // ---- formats ----------------------------------------------------------------------------------
 
@@ -99,7 +103,7 @@ async function catalogOf(ctx: OrgReads, variantIds: (string | null)[], productId
   const vIds = [...new Set(variantIds.filter((x): x is string => !!x))];
   const pIds = [...new Set(productIds.filter((x): x is string => !!x))];
   const [vs, ps] = await Promise.all([
-    vIds.length ? ctx.db.select({ id: variants.id, legacyId: variants.legacyId, weightGrams: variants.weightGrams, taxable: variants.taxable, inventoryTracked: variants.inventoryTracked })
+    vIds.length ? ctx.db.select({ id: variants.id, legacyId: variants.legacyId, weightGrams: variants.weightGrams, taxable: variants.taxable, inventoryTracked: variants.inventoryTracked, hsCode: variants.hsCode, countryOfOrigin: variants.countryOfOrigin })
       .from(variants).where(and(eq(variants.orgId, ctx.orgId), inArray(variants.id, vIds))) : [],
     pIds.length ? ctx.db.select({ id: products.id, legacyId: products.legacyId, vendor: products.vendor, isGiftCard: products.isGiftCard })
       .from(products).where(and(eq(products.orgId, ctx.orgId), inArray(products.id, pIds))) : [],
@@ -132,7 +136,7 @@ async function readOrderData(ctx: OrgReads, order: OrderRow) {
   const { db, orgId } = ctx;
   // Shopify starts at #1001. Synthetic orders can already use one-based numbers.
   const position = order.number > 1000 ? order.number - 1000 : Math.max(1, order.number);
-  const [states, discounts, fRows, fLines, rRows, rLines, txs, edits, owner, plans] = await Promise.all([
+  const [states, discounts, fRows, fLines, rRows, rLines, txs, edits, owner, plans, quoteRows, shipments] = await Promise.all([
     lineStates(db, orgId, order.id),
     db.select({ row: orderDiscounts, method: discountCodes.method, appliesTo: discountCodes.appliesTo, title: discountCodes.title }).from(orderDiscounts)
       .leftJoin(discountCodes, and(eq(discountCodes.orgId, orderDiscounts.orgId), eq(discountCodes.id, orderDiscounts.discountCodeId)))
@@ -145,17 +149,34 @@ async function readOrderData(ctx: OrgReads, order: OrderRow) {
     db.select({ priceDifferenceMinor: orderEdits.priceDifferenceMinor, taxDifferenceMinor: orderEdits.taxDifferenceMinor }).from(orderEdits).where(and(eq(orderEdits.orgId, orgId), eq(orderEdits.orderId, order.id))),
     customerOf(ctx, { id: order.customerId }),
     refundPlansOf(ctx, order.id),
+    order.landedCostMode === "ddp" && order.landedCostQuoteId && order.checkoutId
+      ? db.select({ lineSnapshot: landedCostQuotes.lineSnapshot }).from(landedCostQuotes).where(and(
+        eq(landedCostQuotes.orgId, orgId), eq(landedCostQuotes.id, order.landedCostQuoteId), eq(landedCostQuotes.checkoutId, order.checkoutId)))
+      : [],
+    shippingLinesOfOrder(db, orgId, order.id),
   ]);
   const catalog = await catalogOf(ctx, states.map((s) => s.line.variantId), states.map((s) => s.line.productId));
   const currency = lower(order.currency);
   const groups = refundGroups(rRows, rLines, plans, txs);
   const returns = await returnRefundsOf(ctx, order.id, rRows, plans);
   const lines = states.map((s) => s.line);
+  const snapshotDuties = (quoteRows[0]?.lineSnapshot as QuoteDutySnapshot | undefined)?.lineDuties ?? {};
+  const lineDuties = new Map<string, LineDuty>();
+  if (order.landedCostMode === "ddp") {
+    for (const s of states) {
+      const quoteLineId = s.line.requiresShipping ? s.line.taxReference ?? s.line.id : null;
+      const entry = quoteLineId ? snapshotDuties[quoteLineId] : undefined;
+      if (!entry) continue;
+      const dutyMinor = BigInt(entry.dutyMinor);
+      const importTaxMinor = BigInt(entry.importTaxMinor);
+      if (dutyMinor > 0n || importTaxMinor > 0n) lineDuties.set(s.line.id, { dutyMinor, importTaxMinor });
+    }
+  }
   const shopLinePrices = shopOrderLines(order, lines);
   return {
-    order, currency, money: orderMoneySet(order), states, shopLinePrices, shopFulfillments: shopFulfillmentMoney(shopLinePrices, lines, fRows, fLines),
+    order, currency, money: orderMoneySet(order), states, lineDuties, shopLinePrices, shopFulfillments: shopFulfillmentMoney(shopLinePrices, lines, fRows, fLines),
     discounts, fulfillments: fRows, fulfillmentLines: fLines, refunds: rRows, refundLines: rLines, transactions: txs, edits, owner, position, catalog,
-    refundGroups: groups, returnRefunds: returns, refundLedger: marketRefundLedger(order, groups, rLines, states, returns, txs),
+    refundGroups: groups, returnRefunds: returns, refundLedger: marketRefundLedger(order, groups, rLines, states, returns, txs), shipments,
   };
 }
 
@@ -176,9 +197,9 @@ function orderByUuid(ctx: RenderContext, id: string): Promise<OrderRow> {
 
 // ---- pieces -----------------------------------------------------------------------------------
 
-/** Archway keeps a tax amount, not its rate or jurisdiction: one line titled "Tax" (the name its checkout shows), rate null. */
-const taxLines = (minor: bigint, currency: string, set: MoneySet) => (minor > 0n
-  ? [{ price: price(minor, currency), rate: null, title: "Tax", price_set: set, channel_liable: false }]
+/** Archway keeps a tax amount, not its rate or jurisdiction: one line titled "Tax" (or "Import tax" for DDP), rate null. */
+const taxLines = (minor: bigint, currency: string, set: MoneySet, title = "Tax") => (minor > 0n
+  ? [{ price: price(minor, currency), rate: null, title, price_set: set, channel_liable: false }]
   : []);
 const properties = (attributes: { key: string; value: string }[] | null) => (attributes ?? []).map((a) => ({ name: a.key, value: a.value }));
 const variantTitleOf = (title: string | null) => (title && title !== "Default Title" ? title : null);
@@ -240,6 +261,17 @@ function lineItem(d: OrderData, s: LineState, quantity: number, lineApplication:
   const v = l.variantId ? d.catalog.variants.get(l.variantId) : undefined;
   const p = l.productId ? d.catalog.products.get(l.productId) : undefined;
   const cur = d.currency;
+  const duty = d.lineDuties.get(l.id);
+  const dutySet = duty ? d.money(duty.dutyMinor) : null;
+  const duties = duty && dutySet ? [{
+    id: derivedId(`duty:${l.id}`),
+    harmonized_system_code: v?.hsCode ?? null,
+    country_code_of_origin: v?.countryOfOrigin ?? null,
+    shop_money: dutySet.shop_money,
+    presentment_money: dutySet.presentment_money,
+    tax_lines: taxLines(duty.importTaxMinor, cur, d.money(duty.importTaxMinor), "Import tax"),
+    admin_graphql_api_id: gid("Duty", derivedLegacyId(`duty:${l.id}`)),
+  }] : [];
   return {
     id: derivedId(l.id), variant_id: v ? Number(v.legacyId) : null, title: l.productTitle, quantity, sku: l.sku, variant_title: variantTitleOf(l.variantTitle),
     vendor: p?.vendor || null, fulfillment_service: "manual", product_id: p ? Number(p.legacyId) : null, requires_shipping: l.requiresShipping,
@@ -250,7 +282,7 @@ function lineItem(d: OrderData, s: LineState, quantity: number, lineApplication:
     price_set: d.money(unitMinor, shopUnit ?? shop?.unit), total_discount_set: d.money(discountMinor, shop?.discount),
     discount_allocations: (discountMinor > 0n || (shop?.discount ?? 0n) > 0n) && lineApplication >= 0
       ? [{ amount: price(discountMinor, cur), discount_application_index: lineApplication, amount_set: d.money(discountMinor, shop?.discount) }] : [],
-    duties: [], // Archway charges no duties
+    duties,
     admin_graphql_api_id: gid("LineItem", l.id), tax_lines: taxLines(l.taxMinor, cur, d.money(l.taxMinor, shop?.tax)),
   };
 }
@@ -299,12 +331,44 @@ function transactionResource(d: OrderData, t: TransactionRow) {
  * amount the lines and shipping do not explain (a refund of an amount, or one capped below its lines), are order_adjustments of Shopify's kinds.
  * Its transactions are every tender it paid back, one each, in its latest state.
  */
+function refundDuties(
+  d: OrderData,
+  refundDuty: bigint,
+  shopDuty: bigint | undefined,
+  refundedLines: readonly { orderLineId: string; quantity: number }[],
+) {
+  if (refundDuty <= 0n) return [];
+  const lineTargets = refundedLines.flatMap((rl) => {
+    const state = d.states.find((s) => s.line.id === rl.orderLineId);
+    const entry = d.lineDuties.get(rl.orderLineId);
+    if (!state || !entry || entry.dutyMinor <= 0n || rl.quantity <= 0) return [];
+    const rest = Math.max(0, state.line.quantity - rl.quantity);
+    const weight = allocateByWeight(entry.dutyMinor, [BigInt(rl.quantity), BigInt(rest)])[0];
+    return weight > 0n ? [{ id: rl.orderLineId, weight }] : [];
+  });
+  const candidates = lineTargets.length ? lineTargets : d.states.flatMap((s) => {
+    const entry = d.lineDuties.get(s.line.id);
+    return entry && entry.dutyMinor > 0n ? [{ id: s.line.id, weight: entry.dutyMinor }] : [];
+  });
+  if (!candidates.length) {
+    return [{ duty_id: derivedId(`duty:${d.order.id}`), amount_set: d.money(refundDuty, shopDuty) }];
+  }
+  const weights = candidates.map((c) => c.weight);
+  const shares = allocateByWeight(refundDuty, weights);
+  const shopShares = shopDuty !== undefined ? allocateByWeight(shopDuty, weights) : null;
+  return candidates.flatMap((c, i) => (shares[i] > 0n || (shopShares?.[i] ?? 0n) > 0n
+    ? [{ duty_id: derivedId(`duty:${c.id}`), amount_set: d.money(shares[i], shopShares?.[i]) }]
+    : []));
+}
+
 function refundResource(d: OrderData, g: RefundGroup) {
   const cur = d.currency;
   const index = lineApplicationOf(d);
-  const { lines, shipping, adjustment: discrepancy } = d.refundLedger?.parts.get(g.key)
+  const { lines, duty, shipping, adjustment: discrepancy } = d.refundLedger?.parts.get(g.key)
     ?? refundParts(d.order, g, d.refundLines, d.states, d.returnRefunds);
   const market = d.refundLedger?.shop.refunds.get(g.key);
+  const refundDuty = duty.subtotal;
+  const refundDutyShop = market?.duty.subtotal;
   const refundLineItems = lines.flatMap((rl) => {
     const s = d.states.find((x) => x.line.id === rl.orderLineId);
     if (!s) return [];
@@ -332,7 +396,7 @@ function refundResource(d: OrderData, g: RefundGroup) {
   const at = g.rows.reduce((first, r) => (r.createdAt < first ? r.createdAt : first), g.anchor.createdAt);
   return {
     id: derivedId(g.anchor.id), order_id: Number(d.order.legacyId), created_at: iso(at), note: g.anchor.reason, user_id: null, processed_at: iso(at),
-    duties: [], total_duties_set: d.money(0n), // Archway charges no duties
+    duties: refundDuties(d, refundDuty, refundDutyShop, lines), total_duties_set: d.money(refundDuty, refundDutyShop),
     return: null,
     refund_shipping_lines: [], // a refunded shipping amount is the shipping_refund adjustment below, as Shopify's older refunds carry it
     restock: lines.some((rl) => rl.restockType !== "no_restock"), admin_graphql_api_id: gid("Refund", g.anchor.id),
@@ -356,7 +420,18 @@ function orderResource(d: OrderData, cartToken: string | null) {
   const linesMinor = shown.subtotalMinor === o.subtotalMinor ? o.shopSubtotalMinor : null;
   const discountMinor = shown.discountMinor === o.discountMinor ? o.shopDiscountMinor : null;
   const discounts = money(shown.discountMinor, discountMinor);
-  const tax = money(o.taxMinor, o.shopTaxMinor);
+  const totalTaxMinor = sumMinor([o.taxMinor, o.importTaxMinor]);
+  const tax = money(totalTaxMinor, o.importTaxMinor === 0n ? o.shopTaxMinor : null);
+  const liveRefunds = d.refunds.filter((r) => r.status !== "failed");
+  const currentDutyMinor = now?.dutyMinor ?? positiveMinor(subtractMinor(o.dutyMinor, ...liveRefunds.map((r) => r.dutyMinor)));
+  const currentCustomsFeeMinor = now?.customsFeeMinor ?? positiveMinor(subtractMinor(o.customsFeeMinor, ...liveRefunds.map((r) => r.customsFeeMinor)));
+  const originalDutiesSet = o.dutyMinor > 0n ? money(o.dutyMinor) : null;
+  const currentDutiesSet = o.dutyMinor > 0n ? money(currentDutyMinor) : null;
+  const originalAdditionalFeesSet = o.customsFeeMinor > 0n ? money(o.customsFeeMinor) : null;
+  const currentAdditionalFeesSet = o.customsFeeMinor > 0n ? money(currentCustomsFeeMinor) : null;
+  const orderTaxLines = o.importTaxMinor > 0n
+    ? taxLines(o.importTaxMinor, cur, money(o.importTaxMinor), "Import tax")
+    : taxLines(o.taxMinor, cur, tax);
   // A native order's current subtotal is currentOrderMoney's. An imported order's subtotals are Shopify's (importedSubtotals), Admin GraphQL's too,
   // or, when they are not known, both m1/v1's, computed as m1/v1 did (orderSubtotals).
   const { placed: subtotal, current: edited } = (o.source === null ? null : importedSubtotals(o, d.states.map((s) => s.line), d.refunds, d.refundLines))
@@ -376,7 +451,7 @@ function orderResource(d: OrderData, cartToken: string | null) {
   const zero = money(0n);
   const lineItems = d.states.map((s) => ({
     ...lineItem(d, s, s.line.quantity, lineApplication),
-    attributed_staffs: [], current_quantity: s.ordered, sales_line_item_group_id: orderLineGroupId(s.line) === null ? null : derivedId(s.line.id),
+    attributed_staffs: [], current_quantity: s.currentQuantity, sales_line_item_group_id: orderLineGroupId(s.line) === null ? null : derivedId(s.line.id),
     selling_plan_id: s.line.sellingPlanId === null ? null : Number(s.line.sellingPlanId),
   }));
   return {
@@ -388,9 +463,9 @@ function orderResource(d: OrderData, cartToken: string | null) {
     contact_email: o.email, created_at: iso(o.createdAt), currency: cur, current_shipping_price_set: currentShipping,
     current_subtotal_price: price(currentSubtotal.minor, cur),
     current_subtotal_price_set: money(currentSubtotal.minor, currentSubtotal.shopMinor),
-    current_total_additional_fees_set: null, current_total_discounts: price(now?.discountMinor ?? shown.discountMinor, cur), current_total_discounts_set: currentDiscounts,
-    current_total_duties_set: null, current_total_price: price(shownTotal, cur), current_total_price_set: money(shownTotal, shownTotal === o.totalMinor ? o.shopTotalMinor : null),
-    current_total_tax: price(currentTax, cur), current_total_tax_set: money(currentTax, now?.shop?.tax ?? (currentTax === o.taxMinor ? o.shopTaxMinor : null)),
+    current_total_additional_fees_set: currentAdditionalFeesSet, current_total_discounts: price(now?.discountMinor ?? shown.discountMinor, cur), current_total_discounts_set: currentDiscounts,
+    current_total_duties_set: currentDutiesSet, current_total_price: price(shownTotal, cur), current_total_price_set: money(shownTotal, shownTotal === o.totalMinor ? o.shopTotalMinor : null),
+    current_total_tax: price(currentTax, cur), current_total_tax_set: money(currentTax, now?.shop?.tax ?? (currentTax === o.taxMinor && o.importTaxMinor === 0n ? o.shopTaxMinor : null)),
     customer_locale: null, device_id: null, // no locale or point-of-sale device is recorded
     discount_codes: d.discounts.filter((x) => x.row.discountCodeId !== null && x.method !== "automatic").map(({ row }) => ({
       code: row.code, amount: price(row.amountMinor, cur), type: row.kind === "free_shipping" ? "shipping" : row.percentOff !== null ? "percentage" : "fixed_amount",
@@ -400,29 +475,48 @@ function orderResource(d: OrderData, cartToken: string | null) {
     landing_site: null, landing_site_ref: null, location_id: null, merchant_business_entity_id: null, merchant_of_record_app_id: null, // not recorded
     name: displayOrderName(o), note: o.note, note_attributes: properties(o.attributes), number: d.position, order_number: o.number,
     order_status_url: null, // The bearer credential for one order is added at send time and never enters the stored delivery body.
-    original_total_additional_fees_set: null, original_total_duties_set: null, payment_gateway_names: gateways, phone: o.phone,
+    original_total_additional_fees_set: originalAdditionalFeesSet, original_total_duties_set: originalDutiesSet, payment_gateway_names: gateways, phone: o.phone,
     po_number: null, presentment_currency: cur, processed_at: iso(o.placedAt), reference: null, referring_site: null, source_identifier: null,
     source_name: o.source !== null ? importedSourceName(o) : o.draftOrderId ? "shopify_draft_order" : o.subscriptionContractId && o.stripeInvoiceId ? "subscription_contract" : "web", source_url: null,
     subtotal_price: price(subtotal.minor, cur), subtotal_price_set: money(subtotal.minor, subtotal.shopMinor),
-    tags: o.tags.join(", "), tax_exempt: d.owner?.customer.taxExempt ?? false, tax_lines: taxLines(o.taxMinor, cur, tax),
+    tags: o.tags.join(", "), tax_exempt: d.owner?.customer.taxExempt ?? false, tax_lines: orderTaxLines,
     taxes_included: shownTaxesIncluded(o),
     test: false, token: null, // Archway's order-status access is a signed link, not an order token
     total_cash_rounding_payment_adjustment_set: zero, total_cash_rounding_refund_adjustment_set: zero, // Archway does no cash rounding
     total_discounts: price(shown.discountMinor, cur), total_discounts_set: discounts,
     total_line_items_price: price(shown.subtotalMinor, cur), total_line_items_price_set: money(shown.subtotalMinor, linesMinor),
     total_outstanding: price(current > o.capturedMinor ? current - o.capturedMinor : 0n, cur), total_price: price(shopifyTotalMinor(o), cur), total_price_set: money(shopifyTotalMinor(o), o.shopTotalMinor),
-    total_shipping_price_set: shipping, total_tax: price(o.taxMinor, cur), total_tax_set: tax,
-    total_tip_received: price(0n, cur), // Archway takes no tips
+    total_shipping_price_set: shipping, total_tax: price(totalTaxMinor, cur), total_tax_set: tax,
+    total_tip_received: price(o.tipMinor, cur),
     total_weight: d.states.reduce((n, s) => n + (s.line.variantId ? d.catalog.variants.get(s.line.variantId)?.weightGrams ?? 0 : 0) * s.ordered, 0),
     updated_at: iso(o.updatedAt), user_id: null, billing_address: restAddress(o.billingAddress), customer: customerResource(d.owner, cur),
     discount_applications: applications, fulfillments: d.fulfillments.map((f) => fulfillmentResource(d, f)),
     line_items: lineItems,
     payment_terms: null, // Archway sells on no payment terms
     refunds: d.refundGroups.filter((g) => g.rows.some((r) => r.status === "succeeded")).map((g) => refundResource(d, g)), shipping_address: restAddress(o.shippingAddress),
-    shipping_lines: shippingLine ? [shippingLine] : [],
+    shipping_lines: shippingLinesOf(d, shippingLine, shown.shippingMinor, charged),
     returns: [], // returns go out on their own topics
     line_item_groups: lineItems.flatMap(({ id, sales_line_item_group_id: groupId }) => groupId === null ? [] : [{ id: groupId, parent_line_item_id: id }]),
   };
+}
+
+/**
+ * The order's shipping lines: one per shipment of a split order (db/0893), else the order's one. A split order's shipments share the order's
+ * shipping as shown, and what was charged for it, in proportion to what each was charged, so they add up to the order's.
+ */
+function shippingLinesOf<L extends { id: number; code: string | null; title: string | null }>(d: OrderData, line: L | null, shownMinor: bigint, chargedMinor: bigint) {
+  if (!line) return [];
+  if (d.shipments.length < 2) return [line];
+  const weights = d.shipments.map((m) => m.priceMinor);
+  const prices = allocateByWeight(shownMinor, weights);
+  const charged = allocateByWeight(chargedMinor, weights);
+  return d.shipments.map((m, i) => {
+    const chargedSet = d.money(charged[i], null);
+    return {
+      ...line, id: derivedId(`shipping:${d.order.id}:${m.groupKey}`), code: m.title, title: m.title,
+      price: price(prices[i], d.currency), price_set: d.money(prices[i], null), discounted_price: price(charged[i], d.currency), discounted_price_set: chargedSet, current_discounted_price_set: chargedSet,
+    };
+  });
 }
 
 function orderEditResource(order: OrderRow, edit: typeof orderEdits.$inferSelect) {
@@ -459,7 +553,7 @@ async function draftResource(ctx: RenderContext, d: DraftRow) {
       id, variant_id: v ? Number(v.legacyId) : null, product_id: p ? Number(p.legacyId) : null, title: l.title, variant_title: variantTitleOf(l.variantTitle), sku: l.sku,
       vendor: p?.vendor || null, quantity: l.quantity, requires_shipping: l.requiresShipping, taxable: v?.taxable ?? true, gift_card: p?.isGiftCard ?? false,
       fulfillment_service: "manual", grams: v?.weightGrams ?? 0, tax_lines: [], applied_discount: null, // the draft's tax and discount are order-level
-      name: lineName(l.title, l.variantTitle), properties: [], custom: l.variantId === null, price: price(l.unitPriceMinor, cur), admin_graphql_api_id: gid("DraftOrderLineItem", id),
+      name: lineName(l.title, l.variantTitle), properties: properties(l.attributes ?? []), custom: l.variantId === null, price: price(l.unitPriceMinor, cur), admin_graphql_api_id: gid("DraftOrderLineItem", id),
     };
   });
   return {

@@ -1,15 +1,18 @@
-import { spawn } from "node:child_process";
-import { globSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
+import { globSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkShards, concurrency, DEFAULT_PATTERNS, parseShard, planShards, shardFiles, splitArgs, testWeight } from "./lib/test-run.ts";
+import {
+  checkShards, concurrency, DEFAULT_PATTERNS, orderByWeight, parseRunnerFlags, parseShard,
+  planShards, shardFiles, shouldUsePool, splitArgs, testWeight,
+} from "./lib/test-run.ts";
 import weights from "./lib/test-weights.json" with { type: "json" };
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const listFiles = (patterns: string[]) => globSync(patterns, { cwd: root }).sort();
+const listFiles = (patterns: string[]) => globSync(patterns, { cwd: root }).map(path => path.replaceAll("\\", "/")).sort();
 const weigh = (paths: string[]) => paths.map(path => ({
-  path, weight: testWeight(path.replaceAll("\\", "/"), statSync(resolve(root, path)).size, weights),
+  path, weight: testWeight(path, statSync(resolve(root, path)).size, weights),
 }));
 const args = process.argv.slice(2);
 // Use the exact same inputs as --shard. The files move whenever test weights
@@ -49,14 +52,20 @@ if (!url) {
 const { flags, patterns, shard } = splitArgs(args);
 const selectedPatterns = patterns.length ? patterns : DEFAULT_PATTERNS;
 const matchedFiles = listFiles(selectedPatterns);
-const files = shard ? shardFiles(weigh(matchedFiles), shard) : matchedFiles;
+const weightedFiles = weigh(matchedFiles);
+const files = shard ? shardFiles(weightedFiles, shard) : orderByWeight(weightedFiles);
 const shardLabel = shard ? ` (shard ${shard.index}/${shard.total})` : "";
 if (!files.length) {
   console.error(`No test files selected${shardLabel} for ${selectedPatterns.join(" ")}`);
   process.exit(2);
 }
-const parallel = concurrency(process.env);
-const nodeFlags = [...(flags.some((f) => f === "--test-concurrency" || f.startsWith("--test-concurrency=")) ? [] : [`--test-concurrency=${parallel}`]), ...flags];
+const defaultParallel = concurrency(process.env);
+const parsed = parseRunnerFlags(flags, defaultParallel);
+const nodeFlags = [...(flags.some((f) => f === "--test-concurrency" || f.startsWith("--test-concurrency=")) ? [] : [`--test-concurrency=${parsed.concurrency}`]), ...flags];
+const baseEnv: NodeJS.ProcessEnv = {
+  NODE_COMPILE_CACHE: fileURLToPath(new URL("node_modules/.cache/node-compile/", new URL("../", import.meta.url))),
+  ...process.env,
+};
 
 try {
   const { dropStaleTemplates } = await import("./lib/test-templates.ts");
@@ -66,10 +75,93 @@ try {
   console.error(`test: could not clean old template databases (${(error as Error).message}); carrying on`);
 }
 
-console.error(`test: ${files.length} files${shardLabel}, ${nodeFlags.join(" ")}, ${availableParallelism()} CPUs`);
-const child = spawn(process.execPath, ["--test", ...nodeFlags, "--", ...files], {
-  cwd: root, stdio: "inherit",
-  env: { NODE_COMPILE_CACHE: fileURLToPath(new URL("node_modules/.cache/node-compile/", new URL("../", import.meta.url))), ...process.env },
-});
-for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => child.kill(signal));
-child.on("exit", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));
+if (!shouldUsePool(files.length, parsed)) {
+  console.error(`test: ${files.length} files${shardLabel}, ${nodeFlags.join(" ")}, ${availableParallelism()} CPUs`);
+  const child = spawn(process.execPath, ["--test", ...nodeFlags, "--", ...files], {
+    cwd: root, stdio: "inherit", env: baseEnv,
+  });
+  for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => child.kill(signal));
+  child.on("exit", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));
+} else {
+  const timingOut = process.env.TEST_TIMING_OUT;
+  const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  delete childEnv.TEST_TIMING_OUT;
+  const poolLabel = [`--test-concurrency=${parsed.concurrency}`, "lpt", ...parsed.childFlags].join(" ");
+  console.error(`test: ${files.length} files${shardLabel}, ${poolLabel}, ${availableParallelism()} CPUs`);
+
+  const started = Date.now();
+  const durations = new Map<string, number>();
+  const active = new Set<ChildProcess>();
+  const failures: { file: string; code: number | null; signal: NodeJS.Signals | null }[] = [];
+  let nextIndex = 0;
+  let aborted = false;
+  let exitCode = 0;
+
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => {
+      aborted = true;
+      exitCode = 1;
+      for (const child of active) child.kill(signal);
+    });
+  }
+
+  const runFile = (file: string) => new Promise<void>((resolveDone) => {
+    const fileStarted = performance.now();
+    const child = spawn(process.execPath, ["--test", "--test-isolation=none", ...parsed.childFlags, "--", file], {
+      cwd: root, stdio: ["ignore", "pipe", "pipe"], env: childEnv,
+    });
+    active.add(child);
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let settled = false;
+    const finish = (code: number | null, signal: NodeJS.Signals | null, err?: Error) => {
+      if (settled) return;
+      settled = true;
+      active.delete(child);
+      durations.set(file, performance.now() - fileStarted);
+      if (outChunks.length) process.stdout.write(Buffer.concat(outChunks));
+      if (errChunks.length) process.stderr.write(Buffer.concat(errChunks));
+      if (err) process.stderr.write(`test: failed to spawn ${file}: ${err.message}\n`);
+      if (err || code !== 0 || signal) {
+        failures.push({ file, code, signal });
+        if (exitCode === 0) exitCode = code ?? 1;
+      }
+      resolveDone();
+    };
+    child.stdout.on("data", (chunk: Buffer) => outChunks.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+    child.on("error", (err) => finish(1, null, err));
+    child.on("close", (code, signal) => finish(code, signal));
+  });
+
+  const workerCount = Math.min(parsed.concurrency, files.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (!aborted) {
+      const index = nextIndex++;
+      if (index >= files.length) return;
+      await runFile(files[index]!);
+    }
+  }));
+
+  if (parsed.timingReporter || timingOut) {
+    const slowest = [...durations].sort((a, b) => b[1] - a[1]);
+    if (timingOut) {
+      writeFileSync(timingOut, JSON.stringify({ wallMs: Date.now() - started, files: Object.fromEntries(slowest) }, null, 1));
+    }
+    if (parsed.timingReporter) {
+      const report = `slowest files (ms):\n${slowest.slice(0, 15).map(([file, ms]) => `${String(Math.round(ms)).padStart(8)}  ${file}`).join("\n")}\n`;
+      if (parsed.timingDestination === "stdout") process.stdout.write(report);
+      else if (parsed.timingDestination === "stderr") process.stderr.write(report);
+      else writeFileSync(parsed.timingDestination, report);
+    }
+  }
+
+  if (failures.length) {
+    console.error(`test: ${failures.length} of ${files.length} file(s) failed:`);
+    for (const failure of failures) {
+      const detail = failure.signal ? `signal ${failure.signal}` : `exit ${failure.code}`;
+      console.error(`  - ${failure.file} (${detail})`);
+    }
+  }
+  process.exit(exitCode);
+}

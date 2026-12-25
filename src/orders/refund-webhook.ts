@@ -7,6 +7,8 @@ import { randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Tx } from "../db/client.ts";
 import { orders, outbox, paymentTransactions, refundPlans, refunds } from "../db/schema.ts";
+import { buildRefundSnapshot } from "../events/archway-v1.ts";
+import { lineStates } from "./state.ts";
 
 type OrderRow = typeof orders.$inferSelect;
 type RefundRow = typeof refunds.$inferSelect;
@@ -44,19 +46,24 @@ export async function queueRefundCreated(tx: Tx, order: OrderRow, refund: {
   const [{ total }] = await tx.select({ total: sql<string>`coalesce(sum(${refunds.amountMinor}), 0)` }).from(refunds)
     .where(and(eq(refunds.orgId, order.orgId), eq(refunds.orderId, order.id), ne(refunds.status, "failed")));
   const stripe = rows.filter((r) => !r.giftTransactionId && r.stripeRefundId);
+  const amountMinor = refund.amountMinor ?? rows.reduce((s, r) => s + r.amountMinor, 0n);
   const payload = {
     id: order.legacyId.toString(), number: order.number, currency: order.currency,
-    amountMinor: (refund.amountMinor ?? rows.reduce((s, r) => s + r.amountMinor, 0n)).toString(), refundedMinor: String(total),
+    amountMinor: amountMinor.toString(), refundedMinor: String(total),
     refundId: refund.id,
     // A refund paid back through one Stripe refund names it, as step 1's rows do (the server-side events key a refund by it).
     ...(stripe.length === 1 && rows.length === 1 ? { stripeRefundId: stripe[0].stripeRefundId } : {}),
     ...(refund.notify === false ? { notify: false } : {}),
     ...(refund.imported ? { imported: true } : {}),
   };
-  await tx.insert(outbox).values({ orgId: order.orgId, id: randomUUIDv7(), topic: "refunds/create", payload }).onConflictDoNothing();
+  const states = await lineStates(tx, order.orgId, order.id);
+  const snapshot = await buildRefundSnapshot(tx, order, refund.id, rows, amountMinor, states);
+  await tx.insert(outbox).values({ orgId: order.orgId, id: randomUUIDv7(), topic: "refunds/create", payload, snapshot }).onConflictDoNothing();
 }
 
 /** Queues refunds/create for a governed refund request, from the rows it has made so far. */
 export async function queueRequestRefundCreated(tx: Tx, order: OrderRow, requestId: string, notify?: boolean): Promise<void> {
-  await queueRefundCreated(tx, order, { id: requestId, rows: await requestRefundRows(tx, order.orgId, order.id, requestId), notify });
+  const [freshOrder] = await tx.select().from(orders).where(and(eq(orders.orgId, order.orgId), eq(orders.id, order.id)));
+  const current = freshOrder ?? order;
+  await queueRefundCreated(tx, current, { id: requestId, rows: await requestRefundRows(tx, current.orgId, current.id, requestId), notify });
 }

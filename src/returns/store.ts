@@ -22,6 +22,7 @@ import { UserError } from "../admin/input.ts";
 import { lockVariantUnderProduct, touchProduct } from "../admin/variants.ts";
 import { bundleParts } from "../bundles/stock.ts";
 import type { Queryable, Tx } from "../db/client.ts";
+import { notifyBackInStock } from "../inventory/waitlist-notify.ts";
 import {
   fulfillmentOrders, fulfillments, govRequests, inventoryAdjustments, inventoryLevels, locations,
   orderLines, orders, outbox, products, refunds, returnExchangeLines, returnLines, returnSettlements, returns, variants,
@@ -572,12 +573,58 @@ export function presentReturn(d: ReturnDetail, extra: Record<string, unknown> = 
   };
 }
 
-/** Newest first (by creation, which the id follows). `limit` is how many rows to fetch; `after` is the id of the last return the caller saw. */
+/** Newest first (by creation, which the id follows). `limit` is how many rows to fetch; `after` is the id of the last return the caller saw.
+ *  Batch-loads child tables across the whole page (6 queries total instead of 6*N sequential N+1 queries). */
 export async function listReturns(db: Queryable, orgId: string, opts: { orderId?: string; status?: ReturnStatus; limit: number; after?: string | undefined }) {
   const rows = await db.select().from(returns)
     .where(and(eq(returns.orgId, orgId), opts.after ? lt(returns.id, opts.after) : undefined, opts.orderId ? eq(returns.orderId, opts.orderId) : undefined, opts.status ? eq(returns.status, opts.status) : undefined))
     .orderBy(desc(returns.id)).limit(opts.limit);
-  return Promise.all(rows.map(async (ret) => presentReturn(await detail(db, orgId, ret))));
+  if (!rows.length) return [];
+  const returnIds = rows.map((r) => r.id);
+  const orderIds = [...new Set(rows.map((r) => r.orderId))];
+  const orderRows = await db.select().from(orders).where(and(eq(orders.orgId, orgId), inArray(orders.id, orderIds)));
+  const allLines = await db.select().from(returnLines).where(and(eq(returnLines.orgId, orgId), inArray(returnLines.returnId, returnIds))).orderBy(asc(returnLines.id));
+  const allExchangeLines = await db.select().from(returnExchangeLines).where(and(eq(returnExchangeLines.orgId, orgId), inArray(returnExchangeLines.returnId, returnIds))).orderBy(asc(returnExchangeLines.id));
+  const allSettlements = await db.select().from(returnSettlements).where(and(eq(returnSettlements.orgId, orgId), inArray(returnSettlements.returnId, returnIds))).orderBy(asc(returnSettlements.createdAt), asc(returnSettlements.id));
+  const orderLineIds = [...new Set(allLines.map((l) => l.orderLineId))];
+  const allOrderLines = orderLineIds.length
+    ? await db.select(orderLineColumns).from(orderLines).where(and(eq(orderLines.orgId, orgId), inArray(orderLines.id, orderLineIds)))
+    : [];
+  const foIds = [...new Set(allExchangeLines.flatMap((e) => (e.fulfillmentOrderId ? [e.fulfillmentOrderId] : [])))];
+  const allFos = foIds.length
+    ? await db.select().from(fulfillmentOrders).where(and(eq(fulfillmentOrders.orgId, orgId), inArray(fulfillmentOrders.id, foIds)))
+    : [];
+
+  const orderById = new Map(orderRows.map((o) => [o.id, o]));
+  const linesByReturn = Map.groupBy(allLines, (l) => l.returnId);
+  const exByReturn = Map.groupBy(allExchangeLines, (e) => e.returnId);
+  const settByReturn = Map.groupBy(allSettlements, (s) => s.returnId);
+  const orderLineById = new Map(allOrderLines.map((l) => [l.id, l]));
+  const foById = new Map(allFos.map((f) => [f.id, f]));
+
+  const presented = [];
+  for (const ret of rows) {
+    const order = orderById.get(ret.orderId)!;
+    const lines = linesByReturn.get(ret.id) ?? [];
+    const exchangeLines = exByReturn.get(ret.id) ?? [];
+    const settlements = settByReturn.get(ret.id) ?? [];
+    const items = lines.map((l) => orderLineById.get(l.orderLineId)).filter((x): x is OrderLineRow => Boolean(x));
+    await fillLegacyCredits(db, orgId, ret.orderId, items, lines);
+    const fos = new Map(exchangeLines.flatMap((e) => {
+      const f = e.fulfillmentOrderId ? foById.get(e.fulfillmentOrderId) : undefined;
+      return f ? [[f.id, f] as const] : [];
+    }));
+    presented.push(presentReturn({
+      ret,
+      order,
+      lines,
+      exchangeLines,
+      settlements,
+      orderLines: new Map(items.map((l) => [l.id, l])),
+      fulfillmentOrders: fos,
+    }));
+  }
+  return presented;
 }
 
 // ---- outbox -------------------------------------------------------------------------------------------------------
@@ -1104,6 +1151,7 @@ export async function restockReturn(tx: Tx, orgId: string, id: string, expected:
     .orderBy(sql`${locations.isDefault} desc`, locations.id).limit(1);
 
   const touched = new Set<string>();
+  const restocked: { variantId: string; locationId: string; delta: number }[] = [];
   for (const { line, variantId, units } of moves) {
     const variant = await lockVariantUnderProduct(tx, orgId, variantId);
     if (variant.inventoryTracked) {
@@ -1119,8 +1167,10 @@ export async function restockReturn(tx: Tx, orgId: string, id: string, expected:
         .where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, variantId), eq(inventoryLevels.locationId, place.id)));
       await tx.update(variants).set({ version: variant.version + 1 }).where(and(eq(variants.orgId, orgId), eq(variants.id, variantId)));
       touched.add(variant.productId);
+      restocked.push({ variantId, locationId: place.id, delta: units });
     }
   }
+  await notifyBackInStock(tx, orgId, restocked);
   for (const { line, item } of work) {
     await tx.update(returnLines).set({ restockedQuantity: line.restockedQuantity + item.quantity }).where(and(eq(returnLines.orgId, orgId), eq(returnLines.id, line.id)));
   }

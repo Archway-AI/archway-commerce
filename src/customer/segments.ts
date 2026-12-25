@@ -100,7 +100,7 @@ export function parseQueryAst(input: unknown): QueryAst {
 const emailState = sql<State>`case when ${customers.acceptsMarketing} then 'subscribed'
   when ${customers.marketingConsentAt} is not null then 'unsubscribed' else 'not_subscribed' end`;
 
-function orderStats(db: Queryable, orgId: string) {
+function orderStats(db: Queryable, orgId: string, customerIds?: readonly string[]) {
   // Non-cancelled order totals in the shop currency. If any conversion is
   // unavailable, spend is unknown, so neither threshold may match.
   const amount = sql`case when ${orders.currency} = ${shops.currency} then ${orders.totalMinor}
@@ -111,14 +111,29 @@ function orderStats(db: Queryable, orgId: string) {
     spent: sql`case when count(${amount}) = count(*) then sum(${amount}) end`.as("order_spend"),
     days: sql`floor(extract(epoch from (now() - max(${orders.placedAt}))) / 86400)`.as("days_ago"),
   }).from(orders).innerJoin(shops, eq(shops.orgId, orders.orgId))
-    .where(and(eq(orders.orgId, orgId), isNotNull(orders.customerId), ne(orders.status, "cancelled"), isNull(orders.cancelledAt)))
+    .where(and(
+      eq(orders.orgId, orgId),
+      customerIds ? inArray(orders.customerId, [...customerIds]) : isNotNull(orders.customerId),
+      ne(orders.status, "cancelled"),
+      isNull(orders.cancelledAt),
+    ))
     .groupBy(orders.customerId).as("stats");
 }
+
+function astUsesField(node: QueryAst | Predicate, fields: ReadonlySet<string>): boolean {
+  if ("combinator" in node) return node.predicates.some((child) => astUsesField(child, fields));
+  return fields.has(node.field);
+}
+
+const ORDER_FIELDS: ReadonlySet<string> = new Set(["orders_count", "amount_spent_minor", "last_order_days_ago"]);
+const ADDRESS_FIELDS: ReadonlySet<string> = new Set(["country_code"]);
 
 type Page = { first: number; offset: number; redacted: boolean };
 
 export async function evaluateSegment(db: Queryable, orgId: string, ast: unknown, { first, offset, redacted }: Page) {
   const query = parseQueryAst(ast);
+  const needsOrders = astUsesField(query, ORDER_FIELDS);
+  const needsAddress = astUsesField(query, ADDRESS_FIELDS);
   const stats = orderStats(db, orgId);
   const n = sql`coalesce(${stats.n}, 0)`;
   const spent = sql`case when ${stats.customerId} is null then 0 else ${stats.spent} end`;
@@ -154,16 +169,57 @@ export async function evaluateSegment(db: Queryable, orgId: string, ast: unknown
     }
   }
 
+  // Fast path: when no predicate references order metrics, skip aggregating the entire cm__orders table
+  // and compute ordersCount / totalSpentMinor only for the returned page's customer IDs.
+  if (!needsOrders) {
+    const baseQuery = db.select({ id: customers.id }).from(customers);
+    const joined = needsAddress
+      ? baseQuery.leftJoin(customerAddresses, and(eq(customerAddresses.orgId, customers.orgId), eq(customerAddresses.customerId, customers.id), eq(customerAddresses.isDefault, true)))
+      : baseQuery;
+    const matches = db.$with("matches").as(joined.where(and(eq(customers.orgId, orgId), isNull(customers.redactedAt), compile(query))));
+    const total = db.select({ n: count().as("total") }).from(matches).as("totals");
+    const page = db.select().from(matches).orderBy(asc(matches.id)).limit(first).offset(offset).as("page");
+    const rows = await db.with(matches).select({
+      total: total.n,
+      id: customers.id, tags: customers.tags, taxExempt: customers.taxExempt, acceptsMarketing: customers.acceptsMarketing,
+      marketingConsentSource: customers.marketingConsentSource, createdAt: customers.createdAt, version: customers.version,
+      email: redacted ? sql<null>`null` : customers.email,
+      firstName: redacted ? sql<null>`null` : customers.firstName,
+      lastName: redacted ? sql<null>`null` : customers.lastName,
+      note: redacted ? sql<null>`null` : customers.note,
+    }).from(total).leftJoin(page, sql`true`).leftJoin(customers, and(eq(customers.orgId, orgId), eq(customers.id, page.id))).orderBy(asc(page.id));
+    const pageIds = rows.map((r) => r.id).filter((id): id is string => Boolean(id));
+    const pageStats = pageIds.length
+      ? await db.select({
+          customerId: orders.customerId,
+          ordersCount: count(),
+          totalSpentMinor: sql<string | null>`(case when count(case when ${orders.currency} = ${shops.currency} then ${orders.totalMinor} when ${orders.shopCurrency} = ${shops.currency} then ${orders.shopTotalMinor} end) = count(*) then sum(case when ${orders.currency} = ${shops.currency} then ${orders.totalMinor} when ${orders.shopCurrency} = ${shops.currency} then ${orders.shopTotalMinor} end) end)::text`,
+        }).from(orders).innerJoin(shops, eq(shops.orgId, orders.orgId))
+          .where(and(eq(orders.orgId, orgId), inArray(orders.customerId, pageIds), ne(orders.status, "cancelled"), isNull(orders.cancelledAt)))
+          .groupBy(orders.customerId)
+      : [];
+    const byCustomer = new Map(pageStats.map((s) => [s.customerId!, { ordersCount: Number(s.ordersCount), totalSpentMinor: s.totalSpentMinor }]));
+    return {
+      total: rows[0].total,
+      customers: rows.flatMap(({ total: _, ...customer }) => customer.id
+        ? [{ ...customer, ...(byCustomer.get(customer.id) ?? { ordersCount: 0, totalSpentMinor: "0" }) }]
+        : []),
+    };
+  }
+
   // A single snapshot gives the correct total even for an empty page. Only
   // materialize ids and metrics, then fetch the customer fields for this page.
-  const matches = db.$with("matches").as(db.select({
+  const baseOrderQuery = db.select({
     id: customers.id,
     ordersCount: n.mapWith(Number).as("orders_count"),
     totalSpentMinor: sql<string | null>`(${spent})::text`.as("total_spent_minor"),
-  }).from(customers)
-    .leftJoin(stats, eq(stats.customerId, customers.id))
-    .leftJoin(customerAddresses, and(eq(customerAddresses.orgId, customers.orgId), eq(customerAddresses.customerId, customers.id), eq(customerAddresses.isDefault, true)))
-    .where(and(eq(customers.orgId, orgId), isNull(customers.redactedAt), compile(query))));
+  }).from(customers).leftJoin(stats, eq(stats.customerId, customers.id));
+  const matches = db.$with("matches").as(
+    (needsAddress
+      ? baseOrderQuery.leftJoin(customerAddresses, and(eq(customerAddresses.orgId, customers.orgId), eq(customerAddresses.customerId, customers.id), eq(customerAddresses.isDefault, true)))
+      : baseOrderQuery
+    ).where(and(eq(customers.orgId, orgId), isNull(customers.redactedAt), compile(query))),
+  );
   const total = db.select({ n: count().as("total") }).from(matches).as("totals");
   const page = db.select().from(matches).orderBy(asc(matches.id)).limit(first).offset(offset).as("page");
   const rows = await db.with(matches).select({

@@ -4,7 +4,7 @@ import { POST as signIn } from "../../src/app/api/auth/sign-in/route.ts";
 import { POST as inventory } from "../../src/app/api/inv/[...path]/route.ts";
 import { GET as slips } from "../../src/app/api/packing-slips/route.ts";
 import { register } from "../../src/instrumentation.ts";
-import { organizationNameFor } from "../../src/lib/engine.ts";
+import { verifyStaffKey } from "../../src/lib/engine.ts";
 import { catalogProxy } from "../../src/lib/inv/catalog-proxy.ts";
 import { sessionCookieOptions } from "../../src/lib/session.ts";
 
@@ -109,13 +109,10 @@ test("Vercel production refuses insecure cookies even outside a production build
   await expect(register()).rejects.toThrow(/ADMIN_COOKIE_INSECURE/);
 });
 
-test("a legacy session's identity lookup also checks its session and never follows a redirect", async () => {
+test("a staff key identity lookup checks its session and never follows a redirect", async () => {
   const upstream = vi.fn<typeof fetch>(async () => Response.json({}, { status: 401 }));
   vi.stubGlobal("fetch", upstream);
-  await organizationNameFor({
-    key: "test-key", sid: "session-id", exp: Date.now() + 60_000,
-    principal: { id: "owner", name: "Sam", orgId: "fixture-org", orgName: "Shop", role: "owner", kind: "person", currency: "USD" },
-  });
+  await verifyStaffKey("test-key", "fixture-org", "session-id");
   const init = upstream.mock.calls[0]![1]!;
   expect(new Headers(init.headers).get("x-archway-admin-session")).toBe("session-id");
   expect(init.redirect).toBe("error");

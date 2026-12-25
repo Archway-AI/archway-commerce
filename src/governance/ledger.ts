@@ -4,6 +4,7 @@ import { randomUUIDv7 } from "node:crypto";
 import { and, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db, Queryable, Tx } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
+import { withOrg } from "../db/org-scope.ts";
 import { govOutcomeOutbox, govReceipts, govRequests } from "../db/schema.ts";
 import { UserError } from "../admin/input.ts";
 import { lockCustomersOf, lockFailure } from "../customer/holders.ts";
@@ -60,8 +61,13 @@ export const requireRequest = async (q: Queryable, orgId: string, id: string, lo
   return found;
 };
 
-/** Expires local pending requests. Base owns decisions for requests it holds. */
+/** Expires local pending requests. Base owns decisions for requests it holds.
+ *  Checks cheaply with a read-only index probe first so GET /approvals does not open a write transaction when nothing is due. */
 export async function expireDue(db: Db, orgId: string, mode: Receipt["mode"], now: Date): Promise<void> {
+  const [stale] = await withOrg(orgId, () => db.select({ id: govRequests.id }).from(govRequests)
+    .where(and(eq(govRequests.orgId, orgId), eq(govRequests.status, "pending"), isNull(govRequests.baseRequestId), lte(govRequests.expiresAt, now)))
+    .limit(1));
+  if (!stale) return;
   await withTx(db, async (tx) => {
     const due = await tx.update(govRequests).set({ status: "expired", updatedAt: now })
       .where(and(eq(govRequests.orgId, orgId), eq(govRequests.status, "pending"), isNull(govRequests.baseRequestId), lte(govRequests.expiresAt, now))).returning();
@@ -266,6 +272,25 @@ export async function withCustomerLocks<T>(outcome: Outcome, attempt: (outcome: 
   return attempt(withoutBody(outcome), false);
 }
 
+/**
+ * Scrubs bearer query credentials (such as `?key=<hex>` on hosted checkout URLs) before writing to the append-only
+ * `cm__gov_receipts` audit table, while `cm__gov_requests.outcome` keeps the exact response for `Idempotency-Key` replay.
+ */
+function scrubReceiptDetail(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(scrubReceiptDetail);
+  if (!value || typeof value !== "object") return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+    if ((key === "checkoutUrl" || key === "checkout_url") && typeof v === "string") {
+      const parsed = URL.parse(v);
+      out[key] = parsed ? `${parsed.origin}${parsed.pathname}` : "[redacted]";
+    } else {
+      out[key] = scrubReceiptDetail(v);
+    }
+  }
+  return out;
+}
+
 /** Updates a request already locked by this transaction, with one receipt for the transition. */
 export async function settleLockedRequest(tx: Tx, mode: Receipt["mode"], current: GovRequest, outcome: Outcome): Promise<GovRequest> {
   if (current.status === "executed" || current.status === "failed") return current;
@@ -282,7 +307,7 @@ export async function settleLockedRequest(tx: Tx, mode: Receipt["mode"], current
   const [row] = await tx.update(govRequests).set({ status, outcome, updatedAt: sql`now()` }).where(key).returning();
   const request = toRequest(row);
   await appendReceipt(tx, receiptOf(mode, request, status, {
-    approverId: request.approverId, note: outcome.ok ? null : outcome.error, detail: outcome.ok ? (outcome.detail ?? null) : { error: outcome.error, ...(outcome.code ? { code: outcome.code } : {}) },
+    approverId: request.approverId, note: outcome.ok ? null : outcome.error, detail: outcome.ok ? scrubReceiptDetail(outcome.detail ?? null) : { error: outcome.error, ...(outcome.code ? { code: outcome.code } : {}) },
   }));
   if (request.level === 2 && outcome.ok) logger.info("governance.notify", { orgId: current.orgId, requestId: current.id, action: request.action, requester: request.requester.display });
   return request;
@@ -320,6 +345,20 @@ export async function listRequests(db: Db, orgId: string, status?: RequestStatus
     .where(and(eq(govRequests.orgId, orgId), status ? eq(govRequests.status, status) : inArray(govRequests.status, ["pending", "approved", "rejected", "executed", "failed", "expired", "outcome_unknown", "closed"])))
     .orderBy(desc(govRequests.createdAt), desc(govRequests.id)).limit(200);
   return rows.map(toRequest);
+}
+
+/** Read-only count of requests in a status (for pending, excludes locally-expired rows without opening a write transaction). */
+export async function countRequests(db: Db, orgId: string, status: RequestStatus | undefined, now: Date): Promise<number> {
+  const where = [eq(govRequests.orgId, orgId)];
+  if (status === "pending") {
+    where.push(eq(govRequests.status, "pending"), or(sql`${govRequests.baseRequestId} is not null`, sql`${govRequests.expiresAt} > ${now}`)!);
+  } else if (status) {
+    where.push(eq(govRequests.status, status));
+  } else {
+    where.push(inArray(govRequests.status, ["pending", "approved", "rejected", "executed", "failed", "expired", "outcome_unknown", "closed"]));
+  }
+  const [row] = await withOrg(orgId, () => db.select({ n: sql<number>`count(*)::int` }).from(govRequests).where(and(...where)));
+  return row?.n ?? 0;
 }
 
 function baseHolds(q: Queryable, orgId?: string) {

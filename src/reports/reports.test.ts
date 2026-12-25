@@ -130,10 +130,57 @@ describe("reports", () => {
     assert.deepEqual(report.totals, { orders: 3, total_sales: 9300, average_order_value: 3100 });
   });
 
-  test("returning customer rate: a@ ordered twice, b@ once", async () => {
+  test("returning customer rate: a@ ordered twice, b@ once, including prior-period and DST boundaries", async () => {
     const report = await get("returning-customer-rate");
     assert.deepEqual(report.rows.map((r: any) => [r.date, r.customers, r.returning_customers, r.returning_customer_rate]), [["2026-11-30", 1, 0, 0], ["2026-12-01", 2, 1, 0.5]]);
     assert.deepEqual(report.totals, { customers: 2, returning_customers: 1, returning_customer_rate: 0.5 });
+
+    // Filtered to 2026-12-01 only: a@'s 2026-11-30 order is in the prior period, so a@ is still returning on 2026-12-01.
+    const dayOnly = await get("returning-customer-rate?from=2026-12-01&to=2026-12-01");
+    assert.deepEqual(dayOnly.rows.map((r: any) => [r.date, r.customers, r.returning_customers, r.returning_customer_rate]), [["2026-12-01", 2, 1, 0.5]]);
+    assert.deepEqual(dayOnly.totals, { customers: 2, returning_customers: 1, returning_customer_rate: 0.5 });
+
+    // Exact sales-by-discount totals for SAVE10 (#1002: 20.00 gross - 2.00 discount = 18.00 net).
+    const byDiscount = await get("sales-by-discount?from=2026-11-01&to=2026-12-31");
+    assert.deepEqual(
+      byDiscount.rows.map((r: any) => [r.code, r.orders, r.gross_sales, r.discounts, r.net_sales]),
+      [["SAVE10", 1, 2000, 200, 1800]],
+    );
+
+    // Ambiguous local-midnight fall-back DST test (Atlantic/Azores: 2026-10-25 00:00–00:59 repeats;
+    // 2026-10-25T00:30:00Z is the first 00:30 on 2026-10-25 in Atlantic/Azores and MUST land on 2026-10-25,
+    // never on 2026-10-24, in both sales and returning-customer-rate).
+    await dated(1001, "2026-10-25T00:30:00Z");
+    try {
+      const azoresOn = await get("sales?from=2026-10-25&to=2026-10-25&timezone=Atlantic/Azores");
+      assert.equal(azoresOn.totals.orders, 1);
+      assert.equal(azoresOn.totals.gross_sales, 4000);
+      assert.equal(azoresOn.totals.total_sales, 4500);
+      assert.equal(azoresOn.reconciliation.reconciles, true);
+      assert.deepEqual(azoresOn.rows.map((r: any) => r.date), ["2026-10-25"]);
+
+      const azoresPrev = await get("sales?from=2026-10-24&to=2026-10-24&timezone=Atlantic/Azores");
+      assert.equal(azoresPrev.totals.orders, 0);
+      assert.equal(azoresPrev.totals.total_sales, 0);
+      assert.deepEqual(azoresPrev.rows, []);
+
+      const azoresRet = await get("returning-customer-rate?from=2026-10-25&to=2026-10-25&timezone=Atlantic/Azores");
+      assert.deepEqual(azoresRet.rows.map((r: any) => [r.date, r.customers, r.returning_customers]), [["2026-10-25", 1, 0]]);
+      const azoresLater = await get("returning-customer-rate?from=2026-12-01&to=2026-12-01&timezone=Atlantic/Azores");
+      assert.deepEqual(azoresLater.totals, { customers: 2, returning_customers: 1, returning_customer_rate: 0.5 });
+
+      // America/Los_Angeles fall-back DST day (2026-11-01): 2026-11-01T08:30:00Z is 2026-11-01 01:30 PDT.
+      await dated(1001, "2026-11-01T08:30:00Z");
+      const laOn = await get("sales?from=2026-11-01&to=2026-11-01&timezone=America/Los_Angeles");
+      assert.equal(laOn.totals.orders, 1);
+      assert.equal(laOn.totals.gross_sales, 4000);
+      assert.equal(laOn.totals.total_sales, 4500);
+      assert.equal(laOn.reconciliation.reconciles, true);
+      const laPrev = await get("sales?from=2026-10-31&to=2026-10-31&timezone=America/Los_Angeles");
+      assert.equal(laPrev.totals.orders, 0);
+    } finally {
+      await dated(1001, "2026-11-30T12:00:00Z");
+    }
   });
 
   test("inventory on hand and value: on hand times price, per variant and location", async () => {

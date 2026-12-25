@@ -2,10 +2,13 @@ import type { Metadata } from "next";
 import { RecordVersionProvider } from "../../../../components/record-version.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { ProductDetail } from "../../../../lib/engine-types.ts";
+import type { ProductView } from "../../../../lib/inv/catalog.ts";
 import { neighbours } from "../../../../lib/format.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { loadProducts } from "../../../../lib/reads.ts";
+import type { ProductChannelsResponse } from "../../../../lib/channels.ts";
 import { ProductInvCards } from "./product-inv-cards.tsx";
+import { PublishingCard } from "./publishing-card.tsx";
 import { ProductEditor, type CollectionChoice, type InitialProductValues, type LocationChoice, type TaxonomyCategory } from "../product-editor.tsx";
 
 export const metadata: Metadata = { title: "Product" };
@@ -13,18 +16,20 @@ export const dynamic = "force-dynamic";
 
 type Query = { title?: string; handle?: string; status?: string; vendor?: string; productType?: string; tags?: string; description?: string; version?: string };
 
-const asStatus = (s: string | undefined): "active" | "draft" | "archived" => (s === "draft" || s === "archived" || s === "active" ? s : "active");
+const asStatus = (s: string | undefined): "active" | "draft" | "archived" | "unlisted" =>
+  s === "draft" || s === "archived" || s === "unlisted" || s === "active" ? s : "active";
 
 export default async function EditProductPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Query> }) {
   const session = await requireServerSession();
   const { id } = await params;
   const sp = await searchParams;
-  const [taxRes, detailRes, list, colRes, locRes] = await Promise.all([
+  const [taxRes, detailRes, list, colRes, locRes, channelsRes] = await Promise.all([
     engineOrgFetch<{ categories: TaxonomyCategory[] }>(session, "/taxonomy/categories?limit=50"),
     engineOrgFetch<ProductDetail>(session, `/products/${encodeURIComponent(id)}`),
     loadProducts(session, {}),
     engineOrgFetch<{ collections: CollectionChoice[] }>(session, "/collections?first=100"),
     engineOrgFetch<{ locations: (LocationChoice & { active?: boolean; isDefault?: boolean })[] }>(session, "/locations"),
+    engineOrgFetch<ProductChannelsResponse>(session, `/products/${encodeURIComponent(id)}/channels`),
   ]);
   const locations = (locRes.ok ? locRes.data.locations : [])
     .filter((l) => l.active !== false)
@@ -86,8 +91,11 @@ export default async function EditProductPage({ params, searchParams }: { params
         prevHref={near.prev ? href(near.prev) : undefined}
         nextHref={near.next ? href(near.next) : undefined}
       />
-      <div className="mx-auto mt-4 w-full max-w-[1000px]">
-        <ProductInvCards productId={id} />
+      <div className="mx-auto mt-4 w-full max-w-[1000px] space-y-4">
+        {channelsRes.ok && detail ? (
+          <PublishingCard productId={id} channels={channelsRes.data.channels} canEdit={session.principal.role === "owner" || session.principal.role === "staff"} />
+        ) : null}
+        <ProductInvCards productId={id} initialProduct={detail as unknown as ProductView | null} />
       </div>
     </RecordVersionProvider>
   );

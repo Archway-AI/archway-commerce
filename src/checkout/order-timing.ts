@@ -9,9 +9,9 @@ import { logger } from "../ops/log.ts";
  * Bound the response even if a pool checkout or SELECT stalls. No transaction spans a sleep. */
 export async function awaitCommitDurationMs(db: Db, orgId: string, orderId: string): Promise<number | null> {
   let timer: NodeJS.Timeout;
-  const deadline = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 250); });
+  const deadline = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 380); });
   try {
-    for (const ms of [20, 40, 60, 80]) {
+    for (const ms of [20, 50, 100, 160]) {
       if (await Promise.race([delay(ms, true), deadline]) === null) break;
       const rows = await Promise.race([deadline, withOrg(orgId, () => db.select({ ms: orders.commitDurationMs }).from(orders)
         .where(and(eq(orders.orgId, orgId), eq(orders.id, orderId))))]);

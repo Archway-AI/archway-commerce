@@ -91,4 +91,12 @@ describe("mobile pagination layout", () => {
     const between = html.slice(tableEndIdx + "</table>".length, navIdx);
     expect(between).toContain("</div>");
   });
+
+  it("renders row checkboxes whenever selectionLinks are provided", () => {
+    const html = render({
+      selectionLinks: [{ label: "Print packing slips", action: "orders.packing_slips", href: "/orders/packing-slips", param: "orders", useLinkValue: true }],
+    });
+    expect(html).toContain('aria-label="Select all on page"');
+    expect(html).toContain('aria-label="Select #1001"');
+  });
 });

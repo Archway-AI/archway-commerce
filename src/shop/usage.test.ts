@@ -130,7 +130,7 @@ test("usage reports the labels the platform paid for, by currency, and leaves ou
   });
   const [a, b, c, late, wallet] = [await label(orgId, "archway_shipping"), await label(orgId, "archway_shipping"), await label(orgId, "archway_shipping"), await label(orgId, "archway_shipping"), await label(orgId, "archway_shipping")];
   await db.insert(shippingLabelLedger).values([
-    entry(a, 9007199254740993n, 31n), entry(b, 610n, 31n), entry(b, -610n, -31n, { entryType: "void_refund" }), entry(c, 700n, 35n, { currency: "CAD" }),
+    entry(a, 9007199254740993n, 31n), entry(a, 120n, 6n, { entryType: "carrier_adjustment", providerReference: "adj_1" }), entry(b, 610n, 31n), entry(b, -610n, -31n, { entryType: "void_refund" }), entry(c, 700n, 35n, { currency: "CAD" }),
     entry(late, 900n, 45n, { createdAt: new Date(to) }), entry(wallet, 800n, 0n, { billingMode: "merchant_wallet" }),
     entry(await label(own.orgId, "easypost"), 500n, 0n, { orgId: own.orgId, shippingAccountId: null, billingMode: "byok" }),
   ]);
@@ -139,8 +139,8 @@ test("usage reports the labels the platform paid for, by currency, and leaves ou
   assert.equal(res.status, 200, raw);
   const byOrg = Object.fromEntries((JSON.parse(raw).shops as { orgId: string; shippingLabels?: unknown }[]).map(shop => [shop.orgId, shop]));
   assert.deepEqual(byOrg[orgId].shippingLabels, {
-    purchasedCount: 3, voidedCount: 1, carrierCostMinor: { USD: "9007199254740993", CAD: "700" },
-    platformFeeMinor: { USD: "31", CAD: "35" }, billedMinor: { USD: "9007199254741024", CAD: "735" },
+    purchasedCount: 3, voidedCount: 1, adjustmentCount: 1, carrierCostMinor: { USD: "9007199254741113", CAD: "700" },
+    platformFeeMinor: { USD: "37", CAD: "35" }, billedMinor: { USD: "9007199254741150", CAD: "735" },
   });
   assert.equal("shippingLabels" in byOrg[own.orgId], false, "a shop with none keeps the shape it had");
   assert.doesNotMatch(raw, /user_private/);

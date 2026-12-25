@@ -15,6 +15,7 @@ import { ADMIN_TOKEN, GROUP_BODY, NEXT_PERIOD_END, deliver, invoiceObject, planC
 import type { Json, World } from "../subscriptions/test-support.ts";
 import { sessionObject, stripeEvent } from "../checkout/test-support.ts";
 import { checkInvariants } from "../checkout/invariants.ts";
+import { usedCount } from "../checkout/test-support.ts";
 
 const WEEK = 7 * 86400;
 
@@ -245,7 +246,7 @@ describe("Admin GraphQL: a discount code's commit checks the code and undoes Str
     assert.deepEqual((await apply(await openDraft(), "ONCE3")).userErrors, [used], "the contract's own earlier use");
 
     // Every code's used_count is its open or paid checkouts plus the contract discounts a commit made (db/0742): scripts/check-invariants.sql.
-    const counts = Object.fromEntries(await Promise.all(["LIM1", "PCT10", "ONCE", "ONCE2", "ONCE3"].map(async (c) => [c, (await codeRow(c)).usedCount])));
+    const counts = Object.fromEntries(await Promise.all(["LIM1", "PCT10", "ONCE", "ONCE2", "ONCE3"].map(async (c) => [c, await usedCount(w.t.db, w.shop.orgId, c)])));
     assert.deepEqual(counts, { LIM1: 1, PCT10: 1, ONCE: 1, ONCE2: 1, ONCE3: 1 });
     assert.deepEqual((await checkInvariants(w.t.pool)).filter((v) => v.invariant === "discount_uses_equal_live_checkouts"), []);
   });

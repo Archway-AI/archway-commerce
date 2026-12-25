@@ -7,6 +7,10 @@
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 -- As db/0623's, but it calls itself only for an object or an array: a number, boolean or null inside one holds no address, and the call for it returned nothing.
+-- Preserve later fast-path definitions such as 0877 on replay.
+DO $install_emails$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE oid = to_regprocedure('base.cm_json_emails(jsonb)') AND prosrc LIKE '%strpos(lower(p_doc::text)%') THEN
 CREATE OR REPLACE FUNCTION base.cm_json_emails(p_doc jsonb) RETURNS text[]
 LANGUAGE plpgsql IMMUTABLE COST 1000 AS $fn$
 DECLARE
@@ -31,6 +35,9 @@ BEGIN
   RETURN found;
 END
 $fn$;
+  END IF;
+END
+$install_emails$;
 -- 0811 introduces this signature. Preserve later definitions such as 0861 on replay.
 DO $install$
 BEGIN

@@ -23,11 +23,14 @@ import {
   type EngineRequest,
   type EngineResponse,
 } from "../pricing/engine.ts";
+import { minMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import {
   decimalToMinor,
   numberToDecimalString,
+  type DeliveryDiscountCandidate,
   type OrderDiscountCandidate,
   type ProductDiscountCandidate,
+  type ValidatedDeliveryDiscountResult,
   type ValidatedRunResult,
 } from "./output.ts";
 
@@ -39,10 +42,10 @@ export type FunctionDiscountMeta = {
   combinesWith: { product: boolean; order: boolean; shipping: boolean };
 };
 
-export type ExecutedFunctionOutput = {
-  fn: FunctionDiscountMeta;
-  output: ValidatedRunResult;
-};
+/** A valid output: a line discount function's (`output`), or a delivery discount function's (`delivery`) for the cart's delivery group `groupId`. */
+export type ExecutedFunctionOutput =
+  | { fn: FunctionDiscountMeta; output: ValidatedRunResult }
+  | { fn: FunctionDiscountMeta; delivery: ValidatedDeliveryDiscountResult; groupId: string };
 
 export type MergeLine = PriceLine & { gid: string };
 
@@ -185,6 +188,7 @@ function toEngineLine(line: MergeLine, extraTags?: readonly string[]): EngineLin
     weightGrams: line.weightGrams,
     scheduled: line.scheduled,
     giftCard: line.giftCard,
+    discountable: line.discountable,
   };
 }
 
@@ -411,7 +415,7 @@ function evaluateOrderCandidate(
     const excluded = new Set(cond.orderMinimumSubtotal.excludedCartLineIds);
     let condSubtotal = 0n;
     for (let i = 0; i < lines.length; i++) {
-      if (!excluded.has(lines[i].gid) && !lines[i].giftCard) condSubtotal += orderBase[i];
+      if (!excluded.has(lines[i].gid) && !lines[i].giftCard && lines[i].discountable !== false) condSubtotal += orderBase[i];
     }
     if (condSubtotal < minMinor) return null;
   }
@@ -420,7 +424,7 @@ function evaluateOrderCandidate(
   for (const target of candidate.targets) {
     const excluded = new Set(target.orderSubtotal.excludedCartLineIds);
     for (let i = 0; i < lines.length; i++) {
-      if (!excluded.has(lines[i].gid) && !lines[i].giftCard) included.add(i);
+      if (!excluded.has(lines[i].gid) && !lines[i].giftCard && lines[i].discountable !== false) included.add(i);
     }
   }
   const eligible = [...included].sort((a, b) => a - b);
@@ -499,7 +503,7 @@ type EvaluatedFunction = {
 };
 
 function evaluateFunctionOutput(
-  exec: ExecutedFunctionOutput,
+  exec: Extract<ExecutedFunctionOutput, { output: ValidatedRunResult }>,
   fnIndex: number,
   lines: readonly MergeLine[],
   baselineLines: readonly BaselineLine[],
@@ -507,9 +511,9 @@ function evaluateFunctionOutput(
   currency: string,
 ): EvaluatedFunction | null {
   const remaining = baselineLines.map((l) => l.subtotalMinor);
-  // A gift card is sold at face value (crates/pricing): its line is never a target, so a candidate that names only gift card lines is refused here
-  // and the next candidate is weighed, and a gift card line takes no share of a spread amount.
-  const targetable = new Map([...gidToIndex].filter(([, idx]) => !lines[idx].giftCard));
+  // A gift card or non-discountable line is never a target, so a candidate that names only ineligible lines is refused here
+  // and the next candidate is weighed, and an ineligible line takes no share of a spread amount.
+  const targetable = new Map([...gidToIndex].filter(([, idx]) => !lines[idx].giftCard && lines[idx].discountable !== false));
   const productCandidates: ResolvedFunctionCandidate[] = [];
   const orderCandidates: ResolvedFunctionCandidate[] = [];
   let productSaving = 0n;
@@ -604,6 +608,121 @@ function evaluateFunctionOutput(
   };
 }
 
+type ShippingOptionPrice = EngineResponse["shipping"]["options"][number];
+
+type ShippingCandidate = {
+  title: string;
+  kind: "percentage" | "fixed_amount";
+  value: DiscountValue;
+  /** Delivery option id -> what this candidate takes off its rate, never more than the rate. */
+  reductions: Map<string, bigint>;
+};
+
+type EvaluatedShipping = {
+  fn: FunctionDiscountMeta;
+  candidates: ShippingCandidate[];
+  /** What the function's chosen candidates take off each option together, never more than the rate. */
+  reductions: Map<string, bigint>;
+  potential: bigint;
+};
+
+const largestReduction = (reductions: ReadonlyMap<string, bigint>) =>
+  [...reductions.values()].reduce((best, r) => (r > best ? r : best), 0n);
+
+/** Adds `extra` to `into` per option, each option capped at its rate. Returns what was added. */
+function addReductions(into: Map<string, bigint>, extra: ReadonlyMap<string, bigint>, cost: ReadonlyMap<string, bigint>): Map<string, bigint> {
+  const added = new Map<string, bigint>();
+  for (const [id, r] of extra) {
+    const taken = into.get(id) ?? 0n;
+    const add = minMinor(r, positiveMinor(subtractMinor(cost.get(id) ?? 0n, taken)));
+    if (add <= 0n) continue;
+    into.set(id, sumMinor([taken, add]));
+    added.set(id, add);
+  }
+  return added;
+}
+
+/**
+ * Resolves a delivery discount function's candidates against the cart's priced delivery options (before any discount): a
+ * `deliveryOption` target names one option by handle, a `deliveryGroup` target every option of the cart's group. FIRST keeps the
+ * first candidate that takes something off, MAXIMUM the one that takes the most off one option, ALL every one.
+ */
+function evaluateShippingOutput(
+  exec: Extract<ExecutedFunctionOutput, { delivery: ValidatedDeliveryDiscountResult }>,
+  options: readonly ShippingOptionPrice[],
+  currency: string,
+): EvaluatedShipping | null {
+  const cost = new Map(options.map((o) => [o.id, o.amountMinor] as const));
+  const resolve = (candidate: DeliveryDiscountCandidate): ShippingCandidate | null => {
+    const ids = new Set<string>();
+    for (const target of candidate.targets) {
+      if ("deliveryOption" in target) {
+        if (cost.has(target.deliveryOption.handle)) ids.add(target.deliveryOption.handle);
+      } else if (target.deliveryGroup.id === exec.groupId) {
+        for (const o of options) ids.add(o.id);
+      }
+    }
+    let fixed = 0n;
+    if (candidate.value.kind === "fixedAmount") {
+      try {
+        fixed = decimalToMinor(candidate.value.amount, currency);
+      } catch {
+        return null;
+      }
+    }
+    const reductions = new Map<string, bigint>();
+    for (const id of ids) {
+      const rate = cost.get(id)!;
+      const off = candidate.value.kind === "percentage" ? exactPercentage(rate, candidate.value.value) : fixed;
+      const r = minMinor(rate, off);
+      if (r > 0n) reductions.set(id, r);
+    }
+    if (reductions.size === 0) return null;
+    const value: DiscountValue = candidate.value.kind === "percentage"
+      ? { kind: "percentage", basisPoints: candidate.value.basisPoints }
+      : { kind: "fixed_amount", amountMinor: fixed, currency };
+    return {
+      title: candidate.message ?? exec.fn.title,
+      kind: candidate.value.kind === "percentage" ? "percentage" : "fixed_amount",
+      value,
+      reductions,
+    };
+  };
+
+  const chosen: ShippingCandidate[] = [];
+  for (const op of exec.delivery.operations) {
+    const resolved = op.candidates.map(resolve).filter((c): c is ShippingCandidate => c !== null);
+    if (op.selectionStrategy === "ALL") chosen.push(...resolved);
+    else if (op.selectionStrategy === "FIRST" && resolved.length) chosen.push(resolved[0]);
+    else if (resolved.length) {
+      chosen.push(resolved.reduce((best, c) => (largestReduction(c.reductions) > largestReduction(best.reductions) ? c : best)));
+    }
+  }
+  const reductions = new Map<string, bigint>();
+  for (const candidate of chosen) addReductions(reductions, candidate.reductions, cost);
+  if (reductions.size === 0) return null;
+  return { fn: exec.fn, candidates: chosen, reductions, potential: largestReduction(reductions) };
+}
+
+/** The shop's shipping with each option's rate lowered by its reduction (never below zero); the engine then prices the lowered rates. */
+function reducedShipping(shipping: EngineRequest["shipping"], reductions: ReadonlyMap<string, bigint>): EngineRequest["shipping"] {
+  if (!shipping || reductions.size === 0) return shipping;
+  const lower = <R extends { id: string; amountMinor: bigint }>(rate: R): R => {
+    const r = reductions.get(rate.id);
+    return r ? { ...rate, amountMinor: positiveMinor(subtractMinor(rate.amountMinor, r)) } : rate;
+  };
+  const noZones = !shipping.zones?.length;
+  const standard = reductions.get("standard");
+  return {
+    ...shipping,
+    ...(shipping.zones ? { zones: shipping.zones.map((z) => ({ ...z, rates: z.rates.map(lower) })) } : {}),
+    ...(shipping.pickup ? { pickup: shipping.pickup.map(lower) } : {}),
+    ...(noZones && standard && shipping.fallbackFlatMinor !== undefined
+      ? { fallbackFlatMinor: positiveMinor(subtractMinor(shipping.fallbackFlatMinor, standard)) }
+      : {}),
+  };
+}
+
 type BuiltinEntry = {
   slot: "code" | "automatic";
   orderIndex: number;
@@ -619,7 +738,8 @@ type BuiltinEntry = {
 
 type PoolCandidate =
   | { kind: "builtin"; orderIndex: number; potential: bigint; classes: DiscountClass[]; combinesWith: CombinesFlags; entry: BuiltinEntry }
-  | { kind: "function"; orderIndex: number; potential: bigint; classes: DiscountClass[]; combinesWith: CombinesFlags; evaluated: EvaluatedFunction };
+  | { kind: "function"; orderIndex: number; potential: bigint; classes: DiscountClass[]; combinesWith: CombinesFlags; evaluated: EvaluatedFunction }
+  | { kind: "shipping"; orderIndex: number; potential: bigint; classes: DiscountClass[]; combinesWith: CombinesFlags; evaluated: EvaluatedShipping };
 
 /**
  * Prices a cart combining built-in discount codes/automatic discounts with validated Shopify
@@ -751,9 +871,16 @@ export function priceCartWithFunctions(
   }
 
   const evaluatedFunctions: { orderIndex: number; evaluated: EvaluatedFunction }[] = [];
+  const evaluatedShipping: { orderIndex: number; evaluated: EvaluatedShipping }[] = [];
   for (let i = 0; i < functionOutputs.length; i++) {
+    const executed = functionOutputs[i];
+    if ("delivery" in executed) {
+      const shipped = baseline.shipping.required ? evaluateShippingOutput(executed, baseline.shipping.options, currency) : null;
+      if (shipped) evaluatedShipping.push({ orderIndex: nextOrderIndex++, evaluated: shipped });
+      continue;
+    }
     const evaluated = evaluateFunctionOutput(
-      functionOutputs[i],
+      executed,
       i,
       lines,
       baseline.lines,
@@ -788,6 +915,9 @@ export function priceCartWithFunctions(
       combinesWith: evaluated.fn.combinesWith,
       evaluated,
     });
+  }
+  for (const { orderIndex, evaluated } of evaluatedShipping) {
+    pool.push({ kind: "shipping", orderIndex, potential: evaluated.potential, classes: ["shipping"], combinesWith: evaluated.fn.combinesWith, evaluated });
   }
 
   pool.sort((a, b) => {
@@ -971,6 +1101,14 @@ export function priceCartWithFunctions(
     }
   }
 
+  // Chosen delivery discount functions lower the rates the engine prices; each option's list price is put back on the answer below.
+  const optionCost = new Map(baseline.shipping.options.map((o) => [o.id, o.amountMinor] as const));
+  const shippingReductions = new Map<string, bigint>();
+  const shippingShares = chosenPool
+    .filter((c): c is Extract<PoolCandidate, { kind: "shipping" }> => c.kind === "shipping")
+    .sort((a, b) => a.orderIndex - b.orderIndex)
+    .map((c) => ({ evaluated: c.evaluated, share: addReductions(shippingReductions, c.evaluated.reductions, optionCost) }));
+
   const finalLines = lines.map((line, i) => toEngineLine(line, lineExtraTags[i]));
   const finalRequest: EngineRequest = {
     currency,
@@ -984,12 +1122,24 @@ export function priceCartWithFunctions(
     ],
     customer: context.customer,
     destination: context.destination,
-    shipping: context.shipping,
+    shipping: reducedShipping(context.shipping, shippingReductions),
     tax: context.tax,
     giftCards: context.giftCards,
   };
 
-  const response = priceRequest(finalRequest);
+  const priced = priceRequest(finalRequest);
+  // An option the engine priced free (a free-over threshold) took no reduction; every other lowered option shows its full rate again,
+  // and what was taken off the selected one is shipping discount.
+  const reducedBy = (o: ShippingOptionPrice) => (o.free ? 0n : shippingReductions.get(o.id) ?? 0n);
+  const selectedOption = priced.shipping.options.find((o) => o.id === priced.shipping.selectedId);
+  const response: EngineResponse = shippingReductions.size === 0 ? priced : {
+    ...priced,
+    shippingDiscountMinor: sumMinor([priced.shippingDiscountMinor, selectedOption ? reducedBy(selectedOption) : 0n]),
+    shipping: {
+      ...priced.shipping,
+      options: priced.shipping.options.map((o) => (reducedBy(o) > 0n ? { ...o, amountMinor: sumMinor([o.amountMinor, reducedBy(o)]) } : o)),
+    },
+  };
 
   // Consolidate synthetic function results and restore rejected built-ins in order.
   const finalBuiltinResult = new Map<BuiltinEntry, EngineDiscountResult>();
@@ -1095,6 +1245,29 @@ export function priceCartWithFunctions(
       amountMinor: totalAmount,
       shippingAmountMinor: 0n,
       value: group.candidate.value,
+    });
+  }
+
+  for (const { evaluated, share } of shippingShares) {
+    if (share.size === 0) continue;
+    const fnId = evaluated.fn.id;
+    const index = fnAppCounter.get(fnId) ?? 0;
+    fnAppCounter.set(fnId, index + 1);
+    const first = evaluated.candidates[0];
+    applications.push({
+      key: `function:${fnId}:${index}`,
+      id: null,
+      functionId: fnId,
+      method: "automatic",
+      code: null,
+      title: first.title,
+      kind: first.kind,
+      class: "shipping",
+      applicable: true,
+      reason: null,
+      amountMinor: 0n,
+      shippingAmountMinor: selectedOption && !selectedOption.free ? share.get(selectedOption.id) ?? 0n : 0n,
+      value: first.value,
     });
   }
 

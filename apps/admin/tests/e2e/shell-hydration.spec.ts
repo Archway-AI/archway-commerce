@@ -18,22 +18,22 @@ for (const path of ["/settings", "/"]) {
     // A document request exercises the server markup and first client render on this route.
     const response = await page.goto(path);
     expect(response?.status()).toBe(200);
-    expect(await response!.text()).toContain('aria-label="Breadcrumb"');
-    await expect(page.locator("[data-archway-shell]")).toHaveAttribute("data-viewport", "mobile");
-    await expect(page.getByTestId("header-search-trigger")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Search", exact: true })).toHaveCount(1);
-    await page.getByTestId("header-search-trigger").click();
+    // The title and the left column are in the server's own answer. A phone hides the column with CSS.
+    const html = await response!.text();
+    expect(html).toContain("<h1");
+    expect(html).toMatch(/class="aui-frame__(menu|list)"/);
+    const search = page.getByRole("button", { name: "Search store", exact: true });
+    await expect(search).toHaveCount(1);
+    await search.click();
     await expect(page.getByRole("dialog", { name: "Search store" })).toBeVisible();
     await page.keyboard.press("Escape");
-    await expect(page.getByTestId("header-search-trigger")).toBeFocused();
+    await expect(search).toBeFocused();
     expect(errors).toEqual([]);
 
-    const crumbs = page.locator('header nav[aria-label="Breadcrumb"]');
-    await expect(crumbs).toHaveCount(1);
-    await expect(crumbs).toBeHidden();
+    await expect(page.locator(".aui-frame__column")).toBeHidden();
     await page.setViewportSize({ width: 1440, height: 900 });
-    await expect(crumbs).toBeVisible();
-    await expect(page.getByRole("button", { name: "Search", exact: true })).toHaveCount(1);
+    await expect(page.locator(".aui-frame__column")).toBeVisible();
+    await expect(search).toHaveCount(1);
     expect(errors).toEqual([]);
   });
 }

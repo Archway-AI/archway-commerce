@@ -9,6 +9,7 @@ import type { Db } from "../db/client.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
 import { acpFeedProducts, feedRows, toAcpJsonl, toCsv, toJson } from "./feed.ts";
 import type { Platform } from "./feed.ts";
+import { PLATFORMS } from "./feed.ts";
 
 export function feedRoutes(db: Db, url: string | (() => string), limiter = makeLimiter): Hono {
   const app = new Hono();
@@ -18,7 +19,7 @@ export function feedRoutes(db: Db, url: string | (() => string), limiter = makeL
     const platform = c.req.param("platform");
     const ext = /^products\.(csv|json|jsonl)$/.exec(c.req.param("file"))?.[1];
     if (!ext) return c.json({ error: "not found" }, 404);
-    if (platform !== "google" && platform !== "meta" && platform !== "acp") return c.json({ error: "the platform is google, meta or acp" }, 404);
+    if (!PLATFORMS.includes(platform as Platform)) return c.json({ error: "the platform is google, meta, tiktok, pinterest or acp" }, 404);
     if (ext === "jsonl" && platform !== "acp") return c.json({ error: "jsonl is only served for the acp feed" }, 404);
     const token = c.req.header("X-Shopify-Storefront-Access-Token") ?? c.req.header("Shopify-Storefront-Private-Token") ?? c.req.query("token");
     const orgId = await resolveByStorefrontToken(db, token);

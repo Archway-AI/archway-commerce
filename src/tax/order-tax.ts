@@ -8,6 +8,7 @@ import type { TaxProviderId } from "./port.ts";
 import type { TaxLine, TaxQuote } from "./quote.ts";
 import { mergeByReference, storedLineGrossMinor, storedLineNetMinor, type StoredLine } from "../money/tax-inclusive.ts";
 import { sumMinor } from "../money/money.ts";
+import { productTaxCodes, taxCodeOf } from "./product-tax-code.ts";
 
 /** The order's tax now: as charged, plus what each edit did to it. */
 export async function currentOrderTax(db: Queryable, order: Pick<OrderRow, "orgId" | "id" | "taxMinor">): Promise<bigint> {
@@ -45,14 +46,19 @@ export function assertRecalculable(mode: TaxProviderId, order: Pick<OrderRow, "n
   }
 }
 
-type OrderTaxLine = TaxLine | (StoredLine & { reference: string; quantity: number });
+/** A line names its product (`productId`) so the product's tax code (db/0883) rides on the quote. */
+type OrderTaxLine = (TaxLine | (StoredLine & { reference: string; quantity: number })) & { productId?: string | null };
 
 export async function quoteOrderTax(db: Queryable, stripe: TaxClient | undefined, order: OrderRow, items: OrderTaxLine[], scope: string,
   shippingMinor = order.taxesIncluded ? sumMinor([order.shippingMinor, order.shippingTaxMinor ?? 0n]) : order.shippingMinor): Promise<TaxQuote> {
   const inclusive = order.taxesIncluded;
-  const lines = mergeByReference(items.map((line) => "amountMinor" in line ? line : {
-    reference: line.reference, quantity: line.quantity, amountMinor: inclusive ? storedLineGrossMinor(line) : storedLineNetMinor(line),
-  }), line => line.reference, ["quantity", "amountMinor"]);
+  const codes = await productTaxCodes(db, order.orgId, items.map((line) => line.productId));
+  const lines = mergeByReference(items.map(({ productId, ...line }): TaxLine => ({
+    ...("amountMinor" in line ? line : {
+      reference: line.reference, quantity: line.quantity, amountMinor: inclusive ? storedLineGrossMinor(line) : storedLineNetMinor(line),
+    }),
+    ...taxCodeOf(productId ? codes.get(productId) : null),
+  })), line => line.reference, ["quantity", "amountMinor"]);
   const facts = await factsOf(db, order);
   const { mode, account } = facts;
   assertRecalculable(mode, order);

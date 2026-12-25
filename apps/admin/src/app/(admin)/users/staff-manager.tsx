@@ -37,6 +37,7 @@ export function StaffManager({
   currentUserName,
   currentUserRole,
   storeName,
+  consoleUrl,
 }: {
   records: KeyRecord[];
   error?: string | undefined;
@@ -44,6 +45,7 @@ export function StaffManager({
   currentUserName: string;
   currentUserRole: Role;
   storeName: string;
+  consoleUrl?: string | undefined;
 }) {
   const router = useRouter();
   const [tab, setTab] = useState<Tab>("all");
@@ -59,9 +61,99 @@ export function StaffManager({
   const [editing, setEditing] = useState<KeyRecord | null>(null);
   const [editAccess, setEditAccess] = useState<{ choice: AccessChoice; scopes: Scope[] }>({ choice: "full_staff", scopes: [] });
   const [editFeedback, setEditFeedback] = useState<ActionFeedback | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [showSelectedOnly, setShowSelectedOnly] = useState(false);
+  const [bulkRevokeOpen, setBulkRevokeOpen] = useState(false);
+  const [bulkRoleOpen, setBulkRoleOpen] = useState(false);
+  const [bulkRolePreset, setBulkRolePreset] = useState<AccessChoice>("full_staff");
 
   const { people, agents, ownerCount, staffCount } = splitAccessRecords(records);
-  const shown = people.filter((k) => (tab === "all" ? true : tab === "active" ? k.status === "active" : k.status !== "active"));
+  const tabPeople = people.filter((k) => (tab === "all" ? true : tab === "active" ? k.status === "active" : k.status !== "active"));
+  const shown = showSelectedOnly && selectedIds.length > 0 ? tabPeople.filter((k) => selectedIds.includes(k.id)) : tabPeople;
+  const selectableShown = shown.filter((k) => k.status === "active" && k.principalId !== currentPrincipalId);
+  const selectedRecords = people.filter((k) => selectedIds.includes(k.id));
+  const selectedEditableStaff = selectedRecords.filter((k) => k.status === "active" && k.role === "staff");
+  const allSelectableChecked = selectableShown.length > 0 && selectableShown.every((k) => selectedIds.includes(k.id));
+
+  function toggleRow(id: string, checked: boolean) {
+    setSelectedIds((prev) => {
+      const next = checked ? Array.from(new Set([...prev, id])) : prev.filter((x) => x !== id);
+      if (next.length === 0) setShowSelectedOnly(false);
+      return next;
+    });
+  }
+
+  function toggleAllSelectable(checked: boolean) {
+    if (checked) {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...selectableShown.map((k) => k.id)])));
+    } else {
+      const vis = new Set(selectableShown.map((k) => k.id));
+      setSelectedIds((prev) => {
+        const next = prev.filter((id) => !vis.has(id));
+        if (next.length === 0) setShowSelectedOnly(false);
+        return next;
+      });
+    }
+  }
+
+  async function runBulkRevoke() {
+    setBulkRevokeOpen(false);
+    setFeedback(null);
+    setBusy("bulk-revoke");
+    let revoked = 0;
+    const failed: string[] = [];
+    try {
+      for (const k of selectedRecords) {
+        if (k.status !== "active" || k.principalId === currentPrincipalId) continue;
+        const res = await callAdminApi<{ revoked: number }>(`/keys/${k.id}/revoke`, { method: "POST", body: {} });
+        if (res.ok) revoked++;
+        else failed.push(k.display);
+      }
+      setSelectedIds([]);
+      setShowSelectedOnly(false);
+      if (failed.length > 0) {
+        setFeedback({ kind: "error", message: `Revoked ${revoked}; failed on ${failed.join(", ")}.` });
+      } else {
+        setFeedback({ kind: "ok", message: `Revoked access for ${revoked} ${revoked === 1 ? "member" : "members"}.` });
+      }
+      router.refresh();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function runBulkAssignRole(e: FormEvent) {
+    e.preventDefault();
+    if (bulkRolePreset === "custom") return;
+    setBulkRoleOpen(false);
+    setFeedback(null);
+    setBusy("bulk-role");
+    let updated = 0;
+    const failed: string[] = [];
+    try {
+      for (const k of selectedEditableStaff) {
+        const res = await callAdminApi<{ changed: boolean }>(`/keys/${k.id}/access`, {
+          method: "POST",
+          body: accessBody(bulkRolePreset, ROLE_PRESETS[bulkRolePreset].scopes),
+        });
+        if (res.ok) updated++;
+        else failed.push(k.display);
+      }
+      setSelectedIds([]);
+      setShowSelectedOnly(false);
+      if (failed.length > 0) {
+        setFeedback({ kind: "error", message: `Updated ${updated}; failed on ${failed.join(", ")}.` });
+      } else {
+        setFeedback({
+          kind: "ok",
+          message: `Assigned ${ROLE_PRESETS[bulkRolePreset].label} to ${updated} staff ${updated === 1 ? "member" : "members"}.`,
+        });
+      }
+      router.refresh();
+    } finally {
+      setBusy(null);
+    }
+  }
 
   function openInvite() {
     setInviteFeedback(null);
@@ -179,6 +271,45 @@ export function StaffManager({
         />
       )}
 
+      <ConfirmDialog
+        open={bulkRevokeOpen}
+        onOpenChange={setBulkRevokeOpen}
+        title={`Revoke access for ${selectedRecords.length} selected ${selectedRecords.length === 1 ? "member" : "members"}?`}
+        description={`Selected active credentials for ${storeName} will be revoked immediately. This cannot be undone.`}
+        confirmLabel="Revoke selected"
+        danger
+        busy={busy === "bulk-revoke"}
+        onConfirm={() => void runBulkRevoke()}
+      />
+
+      <Dialog open={bulkRoleOpen} onOpenChange={setBulkRoleOpen}>
+        <DialogContent aria-describedby={undefined}>
+          <DialogHeader>
+            <DialogTitle>Assign role to {selectedEditableStaff.length} staff {selectedEditableStaff.length === 1 ? "member" : "members"}</DialogTitle>
+          </DialogHeader>
+          <form onSubmit={runBulkAssignRole} noValidate>
+            <div className="space-y-3 px-4 py-4">
+              <span className={LABEL}>Role preset</span>
+              <SimpleSelect
+                ariaLabel="Role preset"
+                value={bulkRolePreset}
+                onValueChange={(v) => setBulkRolePreset(v as AccessChoice)}
+                options={(Object.keys(ROLE_PRESETS) as (keyof typeof ROLE_PRESETS)[]).map((k) => ({
+                  value: k,
+                  label: ROLE_PRESETS[k].label,
+                }))}
+              />
+            </div>
+            <DialogFooter>
+              <button type="button" onClick={() => setBulkRoleOpen(false)} className={BUTTON_SECONDARY}>Cancel</button>
+              <button type="submit" disabled={busy !== null} data-archway-action="cm.key.access_set" className={BUTTON_PRIMARY}>
+                {busy === "bulk-role" ? "Updating..." : "Assign role"}
+              </button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={adding} onOpenChange={(open) => { if (!open && !secret) closeInvite(); }}>
         <DialogContent
           showClose={!secret}
@@ -258,6 +389,16 @@ export function StaffManager({
 
       <GovernedFeedback feedback={feedback} />
 
+      {consoleUrl ? (
+        <p className="text-sm text-muted" data-testid="console-people-note">
+          People in your organization are managed in{" "}
+          <a href={consoleUrl} className="font-medium text-fg underline underline-offset-4">
+            Console
+          </a>
+          .
+        </p>
+      ) : null}
+
       <SectionCard
         title="Store access scope"
         description="Permissions apply only to the assigned store below."
@@ -279,10 +420,38 @@ export function StaffManager({
                 {TABS.map((t) => <TabsTrigger key={t.id} value={t.id}>{t.label}</TabsTrigger>)}
               </TabsList>
             </Tabs>
+            {selectedIds.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 rounded-[var(--radius-md)] border border-line bg-bg px-3 py-2 text-xs" data-testid="staff-bulk-bar">
+                <span className="font-semibold text-fg">{selectedIds.length} selected</span>
+                <button type="button" disabled={busy !== null} onClick={() => setShowSelectedOnly((v) => !v)} className={BUTTON_SECONDARY}>
+                  {showSelectedOnly ? "Show all staff" : "Show all selected"}
+                </button>
+                {selectedEditableStaff.length > 0 && (
+                  <button type="button" disabled={busy !== null} data-archway-action="cm.key.access_set" onClick={() => setBulkRoleOpen(true)} className={BUTTON_SECONDARY}>
+                    Assign role
+                  </button>
+                )}
+                <button type="button" disabled={busy !== null} data-archway-action="cm.key.revoke" onClick={() => setBulkRevokeOpen(true)} className={`${BUTTON_SECONDARY} text-danger`}>
+                  Revoke access
+                </button>
+                <button type="button" disabled={busy !== null} onClick={() => { setSelectedIds([]); setShowSelectedOnly(false); }} className="text-muted hover:text-fg">
+                  Clear
+                </button>
+              </div>
+            )}
             <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]" data-testid="staff-table-scroll">
             <table className="w-full min-w-[36rem] border-collapse text-left text-sm" data-testid="staff-table">
               <thead>
                 <tr className="border-b border-line text-xs text-muted">
+                  <th scope="col" className="w-8 pb-2 pr-2">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all active staff"
+                      checked={allSelectableChecked}
+                      disabled={selectableShown.length === 0 || busy !== null}
+                      onChange={(e) => toggleAllSelectable(e.target.checked)}
+                    />
+                  </th>
                   <th scope="col" className="pb-2 pr-3 font-medium">Member</th>
                   <th scope="col" className="pb-2 pr-3 font-medium">Status</th>
                   <th scope="col" className="pb-2 pr-3 font-medium">Role</th>
@@ -298,6 +467,15 @@ export function StaffManager({
                   const summary = accessSummary(k);
                   return (
                     <tr key={k.id} data-testid="staff-row">
+                      <td className="py-2.5 pr-2">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${k.display}`}
+                          checked={selectedIds.includes(k.id)}
+                          disabled={!canRevoke || busy !== null}
+                          onChange={(e) => toggleRow(k.id, e.target.checked)}
+                        />
+                      </td>
                       <td className="min-w-0 break-words py-2.5 pr-3 font-medium text-fg">
                         {k.display}
                         {isSelf ? <span className="ml-2 text-xs font-normal text-muted">(You)</span> : null}
