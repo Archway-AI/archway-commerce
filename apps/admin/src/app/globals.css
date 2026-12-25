@@ -113,7 +113,6 @@ h1[tabindex="-1"]:focus-visible {
     border-radius: var(--ds-radius-md);
     padding: 12px 14px;
     font-size: 0.875rem;
-    border-left: 3px solid currentColor;
   }
   .banner-info {
     background: color-mix(in oklab, var(--ds-info) 10%, var(--ds-background));
@@ -178,7 +177,8 @@ h1[tabindex="-1"]:focus-visible {
 @layer components {
   .cms-header, .cms-save, .cms-tools, .cms-format { @apply flex items-center gap-2; }
   .cms-header { @apply mb-5 flex-wrap justify-end; }
-  .cms-card, .cms-dialog { @apply rounded-lg border border-line bg-surface text-fg shadow-sm; }
+  .cms-card, .cms-dialog { @apply rounded-lg border border-line bg-surface text-fg; }
+  .cms-dialog { @apply shadow-sm; }
   .cms-panel, .cms-dialog { @apply space-y-4 p-4; }
   .cms h2 { @apply font-semibold; }
   .cms-button, .cms-primary, .cms-tools button, .cms-tools select { @apply inline-flex min-h-8 items-center justify-center whitespace-nowrap rounded-sm border border-line-strong bg-surface px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover; }

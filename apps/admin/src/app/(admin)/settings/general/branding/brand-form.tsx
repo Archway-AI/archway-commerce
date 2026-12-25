@@ -36,11 +36,11 @@ export function BrandForm({ brand }: { brand: Brand }) {
       <SectionCard title="What should you add?" description="Add the assets that identify your brand.">
         <div className="grid gap-4 text-sm sm:grid-cols-2">
           <div>
-            <p className="text-xs font-semibold uppercase text-muted">Essential</p>
+            <p className="text-xs font-semibold text-muted">Essential</p>
             <ul className="mt-1 list-disc space-y-0.5 pl-4 text-fg"><li>Default logo</li><li>Square logo</li></ul>
           </div>
           <div>
-            <p className="text-xs font-semibold uppercase text-muted">Additional</p>
+            <p className="text-xs font-semibold text-muted">Additional</p>
             <ul className="mt-1 list-disc space-y-0.5 pl-4 text-fg"><li>Cover image</li><li>Slogan</li><li>Short description</li></ul>
           </div>
         </div>

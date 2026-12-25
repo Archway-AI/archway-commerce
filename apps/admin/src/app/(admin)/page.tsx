@@ -89,7 +89,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
   };
 
   return (
-    <Page title="Home" subtitle={`${principal.orgName} · Signed in as ${principal.name} (${principal.role})`}
+    <Page title="Home" subtitle={`${principal.orgName} · Signed in as ${principal.name}`}
       primary={{ label: `Review approvals (${formatInt(approvals.length)})`, action: "cm.approval.review", href: "/approvals?status=pending" }}>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <nav aria-label="Date range" className="flex flex-wrap items-center gap-1.5">

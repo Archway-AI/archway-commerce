@@ -88,7 +88,7 @@ export function LocalDeliveryLocation({ view, currency }: { view: LocalDeliveryV
         </form>
 
         <div className="border-t border-line pt-4">
-          <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted">Delivery zones ({view.zones.length})</h3>
+          <h3 className="mb-2 text-xs font-semibold text-muted">Delivery zones ({view.zones.length})</h3>
           {view.zones.length === 0 ? (
             <p className="text-sm text-muted">No zones yet. Add one below.</p>
           ) : (
@@ -188,7 +188,7 @@ function NewZoneForm({ locationId, currency, call, busy }: { locationId: string;
 
   return (
     <form onSubmit={submit} className="space-y-3 border-t border-line pt-4" aria-label="Add a delivery zone">
-      <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Add a zone</h3>
+      <h3 className="text-xs font-semibold text-muted">Add a zone</h3>
       {error && <div role="alert" className="banner banner-err">{error}</div>}
       <div className="grid gap-3 sm:grid-cols-3">
         <Field id={`zn-${locationId}`} label="Zone name">

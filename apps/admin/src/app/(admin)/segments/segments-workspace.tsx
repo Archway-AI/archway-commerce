@@ -53,7 +53,7 @@ function Members({ queryAst, id, shopCurrency }: { queryAst: QueryAst | null; id
   return (
     <div className="mt-4 min-w-0 border-t border-line pt-4" data-testid="segment-preview-results">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wide text-muted" aria-live="polite">
+        <h3 className="text-xs font-semibold text-muted" aria-live="polite">
           Matching customers {result && typeof result !== "string" ? `(${result.total})` : ""}
         </h3>
         <Button type="button" variant="secondary" size="sm" onClick={() => refresh(0)} data-testid="preview-segment-btn">
