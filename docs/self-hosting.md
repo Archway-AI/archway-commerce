@@ -104,7 +104,7 @@ Live deployments require `ARCHWAY_SECRETS_KEY` and `CRON_SECRET` at startup. Kee
 
 ## Published images
 
-Each `v*` release tag publishes `linux/amd64` images to `ghcr.io/archway-ai/archway-commerce` and `ghcr.io/archway-ai/archway-commerce-admin`. Images carry the version without its `v`, such as `0.1.0-beta.5` or `1.2.3`, and `sha-<commit>`. `latest` follows non-prerelease tags and skips prereleases.
+Each `v*` release tag publishes `linux/amd64` images to `ghcr.io/archway-ai/archway-commerce` and `ghcr.io/archway-ai/archway-commerce-admin`. Images carry the version without its `v`, such as `0.1.0-beta.6` or `1.2.3`, and `sha-<commit>`. `latest` follows non-prerelease tags and skips prereleases.
 
 ### Run with prebuilt images (GHCR)
 
