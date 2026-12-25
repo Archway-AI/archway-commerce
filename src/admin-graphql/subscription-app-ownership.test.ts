@@ -410,6 +410,134 @@ describe("subscription contracts an app owns (db/0807)", () => {
     }
     assert.equal(await snapshot(), held);
   });
+
+  test("read_own_subscription_contracts limits reads to the calling app's own contracts, billing attempts, cycles and drafts", async () => {
+    const appR = await install("Reader with customers", ["read_own_subscription_contracts", "write_own_subscription_contracts", "read_customers", "read_customer_payment_methods"]);
+    // Give contract.mixed to appR so appR owns exactly 1 contract, appA owns >= 2 contracts (including contract.a with billing attempts), and the shop owns unowned contracts.
+    assert.equal((await assign(contract.mixed.id, appR.id)).status, 200);
+    const draftA = (await gql(UPDATE, { id: contract.a.gid }, appA.token)).subscriptionContractUpdate.draft.id as string;
+    const draftR = (await gql(UPDATE, { id: contract.mixed.gid }, appR.token)).subscriptionContractUpdate.draft.id as string;
+    const shopContracts = await w.t.db.select().from(subscriptionContracts).where(and(eq(subscriptionContracts.orgId, w.shop.orgId)));
+    const shopOwned = shopContracts.find((c) => c.appId === null)!;
+    const shopOwnedGid = `gid://shopify/SubscriptionContract/${shopOwned.legacyId}`;
+    const shopDraft = (await gql(UPDATE, { id: shopOwnedGid })).subscriptionContractUpdate.draft.id as string;
+
+    const ownerAll = await gql(`query($cust: ID!, $cA: ID!, $cR: ID!, $cShop: ID!, $dA: ID!, $dR: ID!, $dShop: ID!) {
+      contracts: subscriptionContracts(first: 50) { nodes { id } }
+      attempts: subscriptionBillingAttempts(first: 50) { nodes { id subscriptionContract { id } } }
+      cA: subscriptionContract(id: $cA) { id }
+      cR: subscriptionContract(id: $cR) { id }
+      cShop: subscriptionContract(id: $cShop) { id }
+      dA: subscriptionDraft(id: $dA) { id }
+      dR: subscriptionDraft(id: $dR) { id }
+      dShop: subscriptionDraft(id: $dShop) { id }
+      customer(id: $cust) {
+        subscriptionContracts(first: 50) { nodes { id } }
+        paymentMethods(first: 10) { nodes { subscriptionContracts(first: 50) { nodes { id } } } }
+      }
+    }`, { cust: ada.gid, cA: contract.a.gid, cR: contract.mixed.gid, cShop: shopOwnedGid, dA: draftA, dR: draftR, dShop: shopDraft });
+
+    assert.ok(ownerAll.contracts.nodes.length >= 4, "owner sees every contract in the shop");
+    assert.ok(ownerAll.attempts.nodes.length >= 1, "owner sees App A's billing attempts");
+    assert.ok(ownerAll.cA && ownerAll.cR && ownerAll.cShop && ownerAll.dA && ownerAll.dR && ownerAll.dShop, "owner reads all contracts and drafts");
+    const appAAttemptId = ownerAll.attempts.nodes.find((n: { subscriptionContract: { id: string } }) => n.subscriptionContract.id === contract.a.gid).id as string;
+
+    const READ_SUITE = `query($cust: ID!, $cA: ID!, $cAUuid: ID!, $cR: ID!, $cShop: ID!, $dA: ID!, $dR: ID!, $dShop: ID!, $attA: ID!, $strayCursor: String!) {
+      listSql: subscriptionContracts(first: 50) { nodes { id } }
+      listFiltered: subscriptionContracts(first: 50, query: "status:active OR status:paused") { nodes { id } }
+      listStatusSort: subscriptionContracts(first: 50, sortKey: STATUS) { nodes { id } }
+      listAfterStray: subscriptionContracts(first: 50, after: $strayCursor) { nodes { id } }
+      cA: subscriptionContract(id: $cA) { id }
+      cAUuid: subscriptionContract(id: $cAUuid) { id }
+      cR: subscriptionContract(id: $cR) { id }
+      cShop: subscriptionContract(id: $cShop) { id }
+      attempts: subscriptionBillingAttempts(first: 50) { nodes { id subscriptionContract { id } } }
+      attA: subscriptionBillingAttempt(id: $attA) { id subscriptionContract { id } }
+      cyclesA: subscriptionBillingCycles(contractId: $cA, first: 5) { nodes { cycleIndex } }
+      cycleA: subscriptionBillingCycle(billingCycleInput: { contractId: $cA, selector: { index: 1 } }) { cycleIndex }
+      cyclesR: subscriptionBillingCycles(contractId: $cR, first: 5) { nodes { cycleIndex } }
+      cycleR: subscriptionBillingCycle(billingCycleInput: { contractId: $cR, selector: { index: 1 } }) { cycleIndex }
+      dA: subscriptionDraft(id: $dA) { id }
+      dR: subscriptionDraft(id: $dR) { id }
+      dShop: subscriptionDraft(id: $dShop) { id }
+      customer(id: $cust) {
+        subscriptionContracts(first: 50) { nodes { id } }
+        paymentMethods(first: 10) { nodes { subscriptionContracts(first: 50) { nodes { id } } } }
+      }
+    }`;
+    const strayCursor = Buffer.from(JSON.stringify({ k: "SubscriptionContract", i: String((await rowOf(contract.a.id)).legacyId) })).toString("base64url");
+    const vars = {
+      cust: ada.gid, cA: contract.a.gid, cAUuid: `gid://shopify/SubscriptionContract/${contract.a.id}`, cR: contract.mixed.gid, cShop: shopOwnedGid,
+      dA: draftA, dR: draftR, dShop: shopDraft, attA: appAAttemptId, strayCursor,
+    };
+
+    // appR sees ONLY contract.mixed and draftR across every query path.
+    const r = await gql(READ_SUITE, vars, appR.token);
+    assert.deepEqual(r.listSql.nodes, [{ id: contract.mixed.gid }]);
+    assert.deepEqual(r.listFiltered.nodes, [{ id: contract.mixed.gid }]);
+    assert.deepEqual(r.listStatusSort.nodes, [{ id: contract.mixed.gid }]);
+    assert.deepEqual(r.listAfterStray.nodes, [{ id: contract.mixed.gid }], "cursor of another app's contract is ignored as out of scope");
+    assert.equal(r.cA, null);
+    assert.equal(r.cAUuid, null);
+    assert.deepEqual(r.cR, { id: contract.mixed.gid });
+    assert.equal(r.cShop, null);
+    assert.deepEqual(r.attempts.nodes, []);
+    assert.equal(r.attA, null);
+    assert.deepEqual(r.cyclesA.nodes, []);
+    assert.equal(r.cycleA, null);
+    assert.ok(r.cyclesR.nodes.length > 0);
+    assert.equal(r.cycleR.cycleIndex, 1);
+    assert.equal(r.dA, null);
+    assert.deepEqual(r.dR, { id: draftR });
+    assert.equal(r.dShop, null);
+    assert.deepEqual(r.customer.subscriptionContracts.nodes, [{ id: contract.mixed.gid }]);
+    for (const pm of r.customer.paymentMethods.nodes) {
+      assert.ok(pm.subscriptionContracts.nodes.every((n: { id: string }) => n.id === contract.mixed.gid));
+    }
+
+    // appA sees its own contracts, billing attempts, cycles and draftA, never contract.mixed / draftR / shopOwned / shopDraft.
+    const aRead = await gql(`query($cA: ID!, $cR: ID!, $cShop: ID!, $dA: ID!, $dR: ID!, $dShop: ID!, $attA: ID!) {
+      list: subscriptionContracts(first: 50) { nodes { id } }
+      cA: subscriptionContract(id: $cA) { id }
+      cR: subscriptionContract(id: $cR) { id }
+      cShop: subscriptionContract(id: $cShop) { id }
+      attempts: subscriptionBillingAttempts(first: 50) { nodes { id subscriptionContract { id } } }
+      attA: subscriptionBillingAttempt(id: $attA) { id subscriptionContract { id } }
+      dA: subscriptionDraft(id: $dA) { id }
+      dR: subscriptionDraft(id: $dR) { id }
+      dShop: subscriptionDraft(id: $dShop) { id }
+    }`, { cA: contract.a.gid, cR: contract.mixed.gid, cShop: shopOwnedGid, dA: draftA, dR: draftR, dShop: shopDraft, attA: appAAttemptId }, appA.token);
+    const aIds = new Set(aRead.list.nodes.map((n: { id: string }) => n.id));
+    assert.ok(aIds.has(contract.a.gid));
+    assert.ok(!aIds.has(contract.mixed.gid) && !aIds.has(shopOwnedGid));
+    assert.deepEqual(aRead.cA, { id: contract.a.gid });
+    assert.equal(aRead.cR, null);
+    assert.equal(aRead.cShop, null);
+    assert.ok(aRead.attempts.nodes.length >= 1 && aRead.attempts.nodes.every((n: { subscriptionContract: { id: string } }) => aIds.has(n.subscriptionContract.id)));
+    assert.deepEqual(aRead.attA, { id: appAAttemptId, subscriptionContract: { id: contract.a.gid } });
+    assert.deepEqual(aRead.dA, { id: draftA });
+    assert.equal(aRead.dR, null);
+    assert.equal(aRead.dShop, null);
+
+    // appB owns 0 contracts: sees empty connections and null everywhere.
+    const bRead = await gql(`query($cA: ID!, $dA: ID!, $attA: ID!) {
+      list: subscriptionContracts(first: 50) { nodes { id } }
+      attempts: subscriptionBillingAttempts(first: 50) { nodes { id } }
+      cA: subscriptionContract(id: $cA) { id }
+      dA: subscriptionDraft(id: $dA) { id }
+      attA: subscriptionBillingAttempt(id: $attA) { id }
+    }`, { cA: contract.a.gid, dA: draftA, attA: appAAttemptId }, appB.token);
+    assert.deepEqual(bRead, { list: { nodes: [] }, attempts: { nodes: [] }, cA: null, dA: null, attA: null });
+
+    // Reassigning contract.mixed away from appR revokes appR's read access to BOTH the contract and its open draftR immediately.
+    assert.equal((await assign(contract.mixed.id, null)).status, 200);
+    const afterReassign = await gql(`query($cR: ID!, $dR: ID!) {
+      list: subscriptionContracts(first: 50) { nodes { id } }
+      cR: subscriptionContract(id: $cR) { id }
+      dR: subscriptionDraft(id: $dR) { id }
+    }`, { cR: contract.mixed.gid, dR: draftR }, appR.token);
+    assert.deepEqual(afterReassign, { list: { nodes: [] }, cR: null, dR: null });
+  });
 });
 
 describe("an agent key that is not an app stays refused every person-only subscription action", () => {

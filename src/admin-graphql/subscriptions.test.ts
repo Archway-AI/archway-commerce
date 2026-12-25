@@ -9,9 +9,12 @@ import { stripeEvent } from "../checkout/test-support.ts";
 import { query } from "../customer/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { customers, orders, outbox, sellingPlans, subscriptionBillingAttempts, subscriptionContracts } from "../db/schema.ts";
+import { settleBackgroundEmails } from "../email/deliver.ts";
+import { settleWebhookDeliveries } from "../events/webhooks.ts";
 import { setLogSink } from "../ops/log.ts";
 import { ADMIN_TOKEN, GROUP_BODY, deliver, invoiceObject, planCart, startCheckout, subscriptionEvent, subscriptionSessionEvent, world } from "../subscriptions/test-support.ts";
 import type { Json, World } from "../subscriptions/test-support.ts";
+import { settleBackgroundDeliveries } from "../webhooks/outbox.ts";
 
 const T0 = Math.floor(Date.UTC(2026, 11, 1) / 1000);
 
@@ -30,12 +33,13 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
     return body.data;
   };
   const contractRow = async () => (await w.t.db.select().from(subscriptionContracts).where(eq(subscriptionContracts.orgId, w.shop.orgId)))[0];
+  const settle = () => Promise.all([settleBackgroundEmails(), settleBackgroundDeliveries(), settleWebhookDeliveries()]);
   /** Every row a read could touch, to prove the reads change none. */
   const snapshot = async () => JSON.stringify(await Promise.all([
-    w.t.db.select().from(subscriptionContracts).where(eq(subscriptionContracts.orgId, w.shop.orgId)),
-    w.t.db.select().from(subscriptionBillingAttempts).where(eq(subscriptionBillingAttempts.orgId, w.shop.orgId)),
+    w.t.db.select().from(subscriptionContracts).where(eq(subscriptionContracts.orgId, w.shop.orgId)).orderBy(asc(subscriptionContracts.id)),
+    w.t.db.select().from(subscriptionBillingAttempts).where(eq(subscriptionBillingAttempts.orgId, w.shop.orgId)).orderBy(asc(subscriptionBillingAttempts.id)),
     w.t.db.select().from(orders).where(eq(orders.orgId, w.shop.orgId)).orderBy(asc(orders.number)),
-    w.t.db.select().from(outbox).where(eq(outbox.orgId, w.shop.orgId)),
+    w.t.db.select().from(outbox).where(eq(outbox.orgId, w.shop.orgId)).orderBy(asc(outbox.id)),
   ]), (_k, v) => typeof v === "bigint" ? v.toString() : v);
 
   before(async () => {
@@ -53,8 +57,10 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
     const failed = stripeEvent("invoice.payment_failed", { ...declined, last_finalization_error: { code: "card_declined", message: "Your card was declined." } });
     assert.equal((await deliver(w.app, w.shop.orgId, failed)).status, 200);
     token = (await w.signIn("mia@example.com")).tokens.access_token;
+    await settle();
   });
   after(async () => {
+    await settle();
     restoreLog();
     await w.t.drop();
   });
@@ -136,15 +142,17 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
   });
 
   test("an app without read_all_orders does not see orders older than 60 days through a contract, as it does not see them directly", async () => {
-    const tokenFor = (scopes: string[]) => withTx(w.t.db, async (tx) => {
+    const appFor = (scopes: string[]) => withTx(w.t.db, async (tx) => {
       const app = await createApp(tx, w.shop.orgId, { title: `Window app ${scopes.length}`, kind: "custom", scopes }, "test");
-      return (await installApp(tx, w.shop.orgId, app.id, scopes, { display: "test", keyId: null }, { merge: false })).token!.token;
+      const token = (await installApp(tx, w.shop.orgId, app.id, scopes, { display: "test", keyId: null }, { merge: false })).token!.token;
+      return { id: app.id, token };
     });
-    const read = async (token: string) => {
+    const read = async (app: { id: string; token: string }) => {
       const c = await contractRow();
+      assert.equal((await w.admin(`/subscription-contracts/${c.id}/app`, { appId: app.id })).status, 200);
       const [origin] = await w.t.db.select().from(orders).where(eq(orders.orgId, w.shop.orgId)).orderBy(asc(orders.number));
       const res = await w.app.request("/admin/api/2026-10/graphql.json", {
-        method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": token },
+        method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": app.token },
         body: JSON.stringify({ query: `query($c: ID!, $o: ID!) { order(id: $o) { id } subscriptionContract(id: $c) {
           originOrder { id } orders(first: 5) { nodes { id } } billingAttempts(first: 5) { nodes { order { id } } } } }`,
         variables: { c: `gid://shopify/SubscriptionContract/${c.legacyId}`, o: `gid://shopify/Order/${origin.legacyId}` } }),
@@ -156,8 +164,8 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
     };
     await w.t.pool.query("update base.cm__orders set created_at = now() - interval '95 days' where org_id = $1", [w.shop.orgId]);
     const scopes = ["read_orders", "read_own_subscription_contracts"];
-    assert.deepEqual(await read(await tokenFor(scopes)), { order: null, originOrder: null, orders: 0, attemptOrders: 0 });
-    const all = await read(await tokenFor([...scopes, "read_all_orders"]));
+    assert.deepEqual(await read(await appFor(scopes)), { order: null, originOrder: null, orders: 0, attemptOrders: 0 });
+    const all = await read(await appFor([...scopes, "read_all_orders"]));
     assert.ok(all.order && all.originOrder, "read_all_orders still sees them");
     assert.equal(all.orders, 2);
     assert.equal(all.attemptOrders, 1);

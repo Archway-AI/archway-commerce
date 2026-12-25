@@ -334,8 +334,8 @@ for (const workers of [1, 2]) {
     await w.db.insert(outbox).values({ orgId: w.orgId, id: randomUUIDv7(), topic: TOPIC, payload: { id: count + 1 } });
 
     const drains = Promise.all(Array.from({ length: workers }, () => drainWebhooks(w.db, w.config)));
-    const until = performance.now() + 3_000;
-    while (!healthy.state.ok.length && performance.now() < until) await sleep(10);
+    const until = performance.now() + 5_000;
+    while ((!healthy.state.ok.length || slow.state.maxInFlight < 25) && performance.now() < until) await sleep(10);
     const early = healthy.state.ok.length;
     gate.resolve();
     const results = await drains;

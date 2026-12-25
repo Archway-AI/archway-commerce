@@ -17,7 +17,7 @@ import { runGoverned } from "./mutations.ts";
 import type { GenericUserError } from "./mutations.ts";
 import { emptyConnection, paginate } from "./paging.ts";
 import type { PageArgs } from "./paging.ts";
-import { attemptNode, contractNode, findContract, findShownAttempt } from "./subscriptions.ts";
+import { attemptNode, contractNode, findContract, findReadableContract, findShownAttempt } from "./subscriptions.ts";
 
 /** How far ahead cycles are listed: the next 100 unbilled ones (about two years of weekly billing). */
 const CYCLE_HORIZON = 100;
@@ -59,7 +59,7 @@ export const subscriptionBillingQueryResolvers: Record<string, (parent: unknown,
     contractId: string; billingCyclesIndexRangeSelector?: { startIndex: number; endIndex: number } | null;
     billingCyclesDateRangeSelector?: { startDate: string; endDate: string } | null;
   }, ctx) => {
-    const c = await findContract(ctx, args.contractId);
+    const c = await findReadableContract(ctx, args.contractId);
     if (!c) return emptyConnection();
     const byIndex = args.billingCyclesIndexRangeSelector;
     const byDate = args.billingCyclesDateRangeSelector;
@@ -71,7 +71,7 @@ export const subscriptionBillingQueryResolvers: Record<string, (parent: unknown,
     return paginate("SubscriptionBillingCycle", cycles, (x) => String(x.index), args, (x) => billingCycleNode(ctx, c, x));
   },
   subscriptionBillingCycle: async (_p, { billingCycleInput }: { billingCycleInput: { contractId: string; selector: Selector } }, ctx) => {
-    const c = await findContract(ctx, billingCycleInput.contractId);
+    const c = await findReadableContract(ctx, billingCycleInput.contractId);
     const x = c ? selected(c, billingCycleInput.selector) : undefined;
     return c && x ? billingCycleNode(ctx, c, x) : null;
   },

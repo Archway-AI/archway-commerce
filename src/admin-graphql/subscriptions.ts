@@ -48,6 +48,13 @@ function batched<V>(ctx: AdminGraphqlCtx, name: string, key: string, fetch: (key
   });
 }
 
+/** App id of the calling app credential, or null for a person/admin token. */
+const readerAppId = (ctx: AdminGraphqlCtx): string | null => ctx.credential.app?.appId ?? null;
+
+/** Whether the calling credential may read this subscription contract: a person/admin reads any, an app reads only its own. */
+export const canReadContract = (ctx: AdminGraphqlCtx, c: Pick<ContractRow, "appId">): boolean =>
+  !ctx.credential.app || c.appId === ctx.credential.app.appId;
+
 /** A contract of the shop by its id, by the primary key (org_id, id): the contracts asked for together are read in one query. */
 const contractById = async (ctx: AdminGraphqlCtx, id: string) => (await batched(ctx, "subscription-contract", id, async (ids) => {
   const t = subscriptionContracts;
@@ -116,16 +123,29 @@ export function shownAttemptList(attempts: readonly AttemptRow[], claims: readon
   return { list: shown.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id)), ownerOf };
 }
 
-/** The shop's attempts shown, or one contract's: a contract's list and a lookup by id load only that contract's rows. */
-const shownAttempts = (ctx: AdminGraphqlCtx, contractId: string | null) => once(ctx, `subscription-billing-attempts-shown:${contractId ?? "*"}`, async () => {
-  const a = subscriptionBillingAttempts, s = subscriptionCycleCharges, r = subscriptionCycleChargeAttempts;
-  const [attempts, claims, retries] = await Promise.all([
-    ctx.db.select().from(a).where(and(eq(a.orgId, ctx.orgId), contractId ? eq(a.contractId, contractId) : undefined)).orderBy(asc(a.createdAt), asc(a.id)),
-    ctx.db.select().from(s).where(and(eq(s.orgId, ctx.orgId), contractId ? eq(s.contractId, contractId) : undefined)),
-    ctx.db.select().from(r).where(and(eq(r.orgId, ctx.orgId), contractId ? eq(r.contractId, contractId) : undefined)),
-  ]);
-  return shownAttemptList(attempts, claims, retries);
-});
+/** The shop's attempts shown, or one contract's: a contract's list and a lookup by id load only that contract's rows. An app sees only its own contracts' attempts. */
+const shownAttempts = (ctx: AdminGraphqlCtx, contractId: string | null) => {
+  const appId = contractId ? null : readerAppId(ctx);
+  return once(ctx, `subscription-billing-attempts-shown:${appId ?? "all"}:${contractId ?? "*"}`, async () => {
+    const a = subscriptionBillingAttempts, s = subscriptionCycleCharges, r = subscriptionCycleChargeAttempts;
+    let contractScope: { a?: SQL; s?: SQL; r?: SQL } = {};
+    if (contractId) {
+      contractScope = { a: eq(a.contractId, contractId), s: eq(s.contractId, contractId), r: eq(r.contractId, contractId) };
+    } else if (appId) {
+      const own = await ctx.db.select({ id: subscriptionContracts.id }).from(subscriptionContracts)
+        .where(and(eq(subscriptionContracts.orgId, ctx.orgId), eq(subscriptionContracts.appId, appId)));
+      if (!own.length) return { list: [] as ShownAttempt[], ownerOf: new Map<string, string>() };
+      const ids = own.map((row) => row.id);
+      contractScope = { a: inArray(a.contractId, ids), s: inArray(s.contractId, ids), r: inArray(r.contractId, ids) };
+    }
+    const [attempts, claims, retries] = await Promise.all([
+      ctx.db.select().from(a).where(and(eq(a.orgId, ctx.orgId), contractScope.a)).orderBy(asc(a.createdAt), asc(a.id)),
+      ctx.db.select().from(s).where(and(eq(s.orgId, ctx.orgId), contractScope.s)),
+      ctx.db.select().from(r).where(and(eq(r.orgId, ctx.orgId), contractScope.r)),
+    ]);
+    return shownAttemptList(attempts, claims, retries);
+  });
+};
 
 /** The contract of an attempt shown or held under this id: an invoice event's attempt, a claim or a retry. */
 async function contractOfAttemptId(ctx: AdminGraphqlCtx, id: string): Promise<string | null> {
@@ -140,6 +160,17 @@ async function contractOfAttemptId(ctx: AdminGraphqlCtx, id: string): Promise<st
 export async function findShownAttempt(ctx: AdminGraphqlCtx, id: string): Promise<ShownAttempt | null> {
   const contractId = await contractOfAttemptId(ctx, id);
   if (!contractId) return null;
+  const { list, ownerOf } = await shownAttempts(ctx, contractId);
+  const shownId = ownerOf.get(id) ?? id;
+  return list.find((s) => s.id === shownId) ?? null;
+}
+
+/** Like findShownAttempt, but returns null when a calling app does not own the attempt's contract. */
+export async function findReadableShownAttempt(ctx: AdminGraphqlCtx, id: string): Promise<ShownAttempt | null> {
+  const contractId = await contractOfAttemptId(ctx, id);
+  if (!contractId) return null;
+  const c = await contractById(ctx, contractId);
+  if (!c || !canReadContract(ctx, c)) return null;
   const { list, ownerOf } = await shownAttempts(ctx, contractId);
   const shownId = ownerOf.get(id) ?? id;
   return list.find((s) => s.id === shownId) ?? null;
@@ -281,7 +312,7 @@ export function attemptNode(ctx: AdminGraphqlCtx, s: ShownAttempt) {
     order: async () => a?.orderId ? visibleOrderNode(ctx, a.orderId) : null,
     subscriptionContract: async () => {
       const c = await contractById(ctx, s.contractId);
-      return c ? contractNode(ctx, c) : null;
+      return c && canReadContract(ctx, c) ? contractNode(ctx, c) : null;
     },
   };
 }
@@ -380,7 +411,8 @@ const SQL_CONTRACT_SORTS: Record<string, PageSort> = {
  */
 export async function contractPage(ctx: AdminGraphqlCtx, args: SearchArgs, customerId?: string) {
   const t = subscriptionContracts;
-  const scope = and(eq(t.orgId, ctx.orgId), customerId ? eq(t.customerId, customerId) : undefined) as SQL;
+  const appId = readerAppId(ctx);
+  const scope = and(eq(t.orgId, ctx.orgId), customerId ? eq(t.customerId, customerId) : undefined, appId ? eq(t.appId, appId) : undefined) as SQL;
   const expr = parseSearchQuery(args.query);
   const sortKey = args.sortKey && CONTRACT_SORTS[args.sortKey] ? args.sortKey : "ID";
   const node = (c: ContractRow) => contractNode(ctx, c);
@@ -410,6 +442,12 @@ export async function findContract(ctx: AdminGraphqlCtx, id: string) {
   if (!parsed) return null;
   // A uuid is found as written, as before: the rows read are keyed by the lower-case id Postgres returns.
   return parsed.kind === "legacy" ? contractByLegacyId(ctx, parsed.legacyId) : contractById(ctx, parsed.id);
+}
+
+/** Like findContract, but returns null when a calling app does not own the contract. */
+export async function findReadableContract(ctx: AdminGraphqlCtx, id: string) {
+  const c = await findContract(ctx, id);
+  return c && canReadContract(ctx, c) ? c : null;
 }
 
 type PaymentMethodRow = typeof customerPaymentMethods.$inferSelect;
@@ -446,10 +484,14 @@ export function paymentMethodNode(ctx: AdminGraphqlCtx, m: PaymentMethodRow) {
     // Match only this saved method for a merchant-billed contract.
     subscriptionContracts: async (args: PageArgs) => {
       const t = subscriptionContracts;
-      const rows = await ctx.db.select().from(t).where(and(eq(t.orgId, ctx.orgId), eq(t.customerId, m.customerId), or(
-        and(eq(t.billingEngine, "archway_mit"), eq(t.customerPaymentMethodId, m.id)),
-        m.stripeCustomerId ? and(eq(t.billingEngine, "stripe_billing"), eq(t.stripeCustomerId, m.stripeCustomerId)) : undefined,
-      )))
+      const appId = readerAppId(ctx);
+      const rows = await ctx.db.select().from(t).where(and(
+        eq(t.orgId, ctx.orgId), eq(t.customerId, m.customerId), appId ? eq(t.appId, appId) : undefined,
+        or(
+          and(eq(t.billingEngine, "archway_mit"), eq(t.customerPaymentMethodId, m.id)),
+          m.stripeCustomerId ? and(eq(t.billingEngine, "stripe_billing"), eq(t.stripeCustomerId, m.stripeCustomerId)) : undefined,
+        ),
+      ))
         .orderBy(asc(t.legacyId));
       return paginate("SubscriptionContract", rows, (c) => String(c.legacyId), args, (c) => contractNode(ctx, c));
     },
@@ -474,7 +516,7 @@ export const customerSubscriptionResolvers: Record<string, (parent: unknown, arg
 export const subscriptionQueryResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
   subscriptionContracts: (_p, args: SearchArgs, ctx) => contractPage(ctx, args),
   subscriptionContract: async (_p, { id }: { id: string }, ctx) => {
-    const c = await findContract(ctx, id);
+    const c = await findReadableContract(ctx, id);
     return c ? contractNode(ctx, c) : null;
   },
   subscriptionBillingAttempts: async (_p, args: SearchArgs, ctx) => {
@@ -485,7 +527,7 @@ export const subscriptionQueryResolvers: Record<string, (parent: unknown, args: 
   subscriptionBillingAttempt: async (_p, { id }: { id: string }, ctx) => {
     const parsed = parseTypedGid(id, "SubscriptionBillingAttempt");
     if (parsed?.kind !== "uuid") return null;
-    const a = await findShownAttempt(ctx, parsed.id);
+    const a = await findReadableShownAttempt(ctx, parsed.id);
     return a ? attemptNode(ctx, a) : null;
   },
 };
