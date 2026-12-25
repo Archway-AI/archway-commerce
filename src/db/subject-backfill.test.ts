@@ -57,6 +57,7 @@ describe("the 0623 backfill", () => {
     const client = new pg.Client({ connectionString: w.t.url });
     await client.connect();
     try {
+      await client.query("analyze base.cm__outbox, base.cm__gov_requests");
       await client.query("set enable_seqscan = off");
       const plan = async (q: string) => (await client.query(`explain ${q}`)).rows.map((r) => r["QUERY PLAN"]).join("\n");
       const org = w.shop.orgId;
