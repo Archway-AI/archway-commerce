@@ -9,9 +9,12 @@ import { stripeEvent } from "../checkout/test-support.ts";
 import { query } from "../customer/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { customers, orders, outbox, sellingPlans, subscriptionBillingAttempts, subscriptionContracts } from "../db/schema.ts";
+import { settleBackgroundEmails } from "../email/deliver.ts";
+import { settleWebhookDeliveries } from "../events/webhooks.ts";
 import { setLogSink } from "../ops/log.ts";
 import { ADMIN_TOKEN, GROUP_BODY, deliver, invoiceObject, planCart, startCheckout, subscriptionEvent, subscriptionSessionEvent, world } from "../subscriptions/test-support.ts";
 import type { Json, World } from "../subscriptions/test-support.ts";
+import { settleBackgroundDeliveries } from "../webhooks/outbox.ts";
 
 const T0 = Math.floor(Date.UTC(2026, 11, 1) / 1000);
 
@@ -30,12 +33,13 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
     return body.data;
   };
   const contractRow = async () => (await w.t.db.select().from(subscriptionContracts).where(eq(subscriptionContracts.orgId, w.shop.orgId)))[0];
+  const settle = () => Promise.all([settleBackgroundEmails(), settleBackgroundDeliveries(), settleWebhookDeliveries()]);
   /** Every row a read could touch, to prove the reads change none. */
   const snapshot = async () => JSON.stringify(await Promise.all([
-    w.t.db.select().from(subscriptionContracts).where(eq(subscriptionContracts.orgId, w.shop.orgId)),
-    w.t.db.select().from(subscriptionBillingAttempts).where(eq(subscriptionBillingAttempts.orgId, w.shop.orgId)),
+    w.t.db.select().from(subscriptionContracts).where(eq(subscriptionContracts.orgId, w.shop.orgId)).orderBy(asc(subscriptionContracts.id)),
+    w.t.db.select().from(subscriptionBillingAttempts).where(eq(subscriptionBillingAttempts.orgId, w.shop.orgId)).orderBy(asc(subscriptionBillingAttempts.id)),
     w.t.db.select().from(orders).where(eq(orders.orgId, w.shop.orgId)).orderBy(asc(orders.number)),
-    w.t.db.select().from(outbox).where(eq(outbox.orgId, w.shop.orgId)),
+    w.t.db.select().from(outbox).where(eq(outbox.orgId, w.shop.orgId)).orderBy(asc(outbox.id)),
   ]), (_k, v) => typeof v === "bigint" ? v.toString() : v);
 
   before(async () => {
@@ -53,8 +57,10 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
     const failed = stripeEvent("invoice.payment_failed", { ...declined, last_finalization_error: { code: "card_declined", message: "Your card was declined." } });
     assert.equal((await deliver(w.app, w.shop.orgId, failed)).status, 200);
     token = (await w.signIn("mia@example.com")).tokens.access_token;
+    await settle();
   });
   after(async () => {
+    await settle();
     restoreLog();
     await w.t.drop();
   });
