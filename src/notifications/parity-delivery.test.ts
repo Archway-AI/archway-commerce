@@ -164,8 +164,11 @@ describe("notifications parity delivery", () => {
       assert.equal(low?.subject, `New order #${order.number} at Test shop`);
 
       const risky = await w.place([{ variant: w.shop.B, quantity: 1 }]);
+      await settleBackgroundEmails();
       await w.db.update(orders).set({ riskLevel: "HIGH" }).where(and(eq(orders.orgId, w.shop.orgId), eq(orders.id, risky.id)));
-      await w.db.update(outbox).set({ deliveredAt: null, attempts: 0, lastError: null }).where(and(eq(outbox.orgId, w.shop.orgId), eq(outbox.topic, "staff_notifications/new_order")));
+      await w.db.update(outbox)
+        .set({ deliveredAt: null, attempts: 0, nextAttemptAt: new Date(0), emailRecipient: "risk-staff@shop.test", lastError: null })
+        .where(and(eq(outbox.orgId, w.shop.orgId), eq(outbox.topic, "staff_notifications/new_order")));
       w.mailbox.sent.length = 0;
       await flush();
       const subjects = mailTo("risk-staff@shop.test").map((m) => m.subject);
