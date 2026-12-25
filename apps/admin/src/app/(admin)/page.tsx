@@ -8,6 +8,7 @@ import type { AnalyticsOverviewResponse, ApprovalsListResponse, MetricsResponse,
 import { formatDateTime, formatInt, formatMoney } from "../../lib/format.ts";
 import { HOME_RANGES, formatMetric, homeReportDays, pickMetric, resolveRange } from "../../lib/home-range.ts";
 import { formatCalendarDate } from "../../lib/analytics-helpers.ts";
+import { roleLabel } from "../../lib/nav.ts";
 import { requireServerSession } from "../../lib/principal.ts";
 import type { PaymentsView } from "../../lib/settings-types.ts";
 import { buildSetupGuide, hasSetupGuideSteps, resolveSetupGuideMode, setupGuideReads } from "../../lib/setup-guide.ts";
@@ -89,7 +90,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
   };
 
   return (
-    <Page title="Home" subtitle={`${principal.orgName} · Signed in as ${principal.name}`}
+    <Page title="Home" subtitle={`${principal.orgName} · Signed in as ${principal.name} (${roleLabel(principal.role)})`}
       primary={{ label: `Review approvals (${formatInt(approvals.length)})`, action: "cm.approval.review", href: "/approvals?status=pending" }}>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <nav aria-label="Date range" className="flex flex-wrap items-center gap-1.5">
