@@ -297,10 +297,13 @@ const lineIdOf = (lineGid: string) => {
   return parsed ? (parsed.kind === "uuid" ? parsed.id : String(parsed.legacyId)) : null;
 };
 
+const canReadDraft = (ctx: AdminGraphqlCtx, draft: DraftRow, contract: ContractRow): boolean =>
+  !ctx.credential.app || (draft.appId === ctx.credential.app.appId && (draft.proposal !== null || contract.appId === ctx.credential.app.appId));
+
 export const subscriptionDraftQueryResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
   subscriptionDraft: async (_p, { id }: { id: string }, ctx) => {
     const found = await readDraft(ctx, id);
-    return found ? draftNode(ctx, found.draft, found.contract) : null;
+    return found && canReadDraft(ctx, found.draft, found.contract) ? draftNode(ctx, found.draft, found.contract) : null;
   },
 };
 

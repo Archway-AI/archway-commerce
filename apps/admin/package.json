@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@archwayai/console-kit": "0.2.0",
-    "@archwayai/ui": "0.13.2",
+    "@archwayai/ui": "0.14.0",
     "@base-ui/react": "1.9.0",
     "@tailwindcss/postcss": "4.3.3",
     "@tiptap/extension-link": "^3.35.1",

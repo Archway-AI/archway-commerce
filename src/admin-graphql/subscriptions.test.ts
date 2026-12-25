@@ -136,15 +136,17 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
   });
 
   test("an app without read_all_orders does not see orders older than 60 days through a contract, as it does not see them directly", async () => {
-    const tokenFor = (scopes: string[]) => withTx(w.t.db, async (tx) => {
+    const appFor = (scopes: string[]) => withTx(w.t.db, async (tx) => {
       const app = await createApp(tx, w.shop.orgId, { title: `Window app ${scopes.length}`, kind: "custom", scopes }, "test");
-      return (await installApp(tx, w.shop.orgId, app.id, scopes, { display: "test", keyId: null }, { merge: false })).token!.token;
+      const token = (await installApp(tx, w.shop.orgId, app.id, scopes, { display: "test", keyId: null }, { merge: false })).token!.token;
+      return { id: app.id, token };
     });
-    const read = async (token: string) => {
+    const read = async (app: { id: string; token: string }) => {
       const c = await contractRow();
+      assert.equal((await w.admin(`/subscription-contracts/${c.id}/app`, { appId: app.id })).status, 200);
       const [origin] = await w.t.db.select().from(orders).where(eq(orders.orgId, w.shop.orgId)).orderBy(asc(orders.number));
       const res = await w.app.request("/admin/api/2026-10/graphql.json", {
-        method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": token },
+        method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": app.token },
         body: JSON.stringify({ query: `query($c: ID!, $o: ID!) { order(id: $o) { id } subscriptionContract(id: $c) {
           originOrder { id } orders(first: 5) { nodes { id } } billingAttempts(first: 5) { nodes { order { id } } } } }`,
         variables: { c: `gid://shopify/SubscriptionContract/${c.legacyId}`, o: `gid://shopify/Order/${origin.legacyId}` } }),
@@ -156,8 +158,8 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
     };
     await w.t.pool.query("update base.cm__orders set created_at = now() - interval '95 days' where org_id = $1", [w.shop.orgId]);
     const scopes = ["read_orders", "read_own_subscription_contracts"];
-    assert.deepEqual(await read(await tokenFor(scopes)), { order: null, originOrder: null, orders: 0, attemptOrders: 0 });
-    const all = await read(await tokenFor([...scopes, "read_all_orders"]));
+    assert.deepEqual(await read(await appFor(scopes)), { order: null, originOrder: null, orders: 0, attemptOrders: 0 });
+    const all = await read(await appFor([...scopes, "read_all_orders"]));
     assert.ok(all.order && all.originOrder, "read_all_orders still sees them");
     assert.equal(all.orders, 2);
     assert.equal(all.attemptOrders, 1);
