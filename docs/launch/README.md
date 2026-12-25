@@ -1,33 +1,30 @@
 # Live-money launch: one-page summary
 
-Full checklist: [live-money-checklist.md](live-money-checklist.md). Base `m1/v1` at `08c40b0`. Written 6 Dec 2026 from code and docs only. Nothing was run against Stripe, Vercel, Neon or Doppler.
+Full checklist: [live-money-checklist.md](live-money-checklist.md). Original baseline 6 Dec 2026 at `08c40b0`; updated **24 Dec 2026** through `db/0900`.
 
-**Where we are.** The engine runs only as a Vercel preview, in Stripe test mode. The server will not start with a live Stripe key unless `ARCHWAY_ALLOW_LIVE_STRIPE=1` (`src/checkout/config.ts:33`). There is no production Vercel deployment, no production database and no `prd` Doppler config. Nothing watches production.
+**Where we are.** Production self-hosted Compose (`deploy/production/docker-compose.production.yml`), managed PostgreSQL 18 with forced tenant RLS (`NOBYPASSRLS`), S3-compatible media storage with private-bucket isolation, per-shop encrypted credentials (`ARCHWAY_SECRETS_KEY`), dispute webhooks & evidence submission, Resend/SES bounce & complaint suppression, checkout policy links, and external/on-host health pollers (`scripts/prod-health-check.ts`, `scripts/health-poll.ts`, `src/ops/alerts.ts`) are all implemented. Live payments remain intentionally gated (`ARCHWAY_ALLOW_LIVE_PAYMENTS=0`) until an operator enables them on an approved live store.
 
-## The four blockers
+## Remaining live-money gates (per store)
 
-| | Blocker | Who | Section |
+| | Gate | Who | Section |
 | --- | --- | --- | --- |
-| B1 | No production deployment: Vercel project, domains and DNS, Neon database, `prd` secrets, five crons verified | Mike (consoles), us | 4, 5, 6, 8 |
-| B2 | Stripe live account, live keys, live webhook endpoint and secret, and the decision to set `ARCHWAY_ALLOW_LIVE_STRIPE` | Mike | 1 |
-| B3 | Tax: decide whether the store collects it; if yes, registrations, then prove the refund reversal live | Mike, us | 2 |
-| B4 | Monitoring: error tracking, a health poller on `/internal/ops/health`, webhook and outbox alerts (the reconcile is scheduled, daily; the poller must watch its two fields) | us, Mike | 7, 8 |
+| B2 | Stripe live account, live keys (`rk_live_` / `sk_live_`), live webhook endpoint & secret, and explicit decision to set `ARCHWAY_ALLOW_LIVE_PAYMENTS=1` | Store operator | 1 |
+| B3 | Tax: decide whether the store collects tax; if yes, verify jurisdictions and prove live Stripe Tax refund reversal on the smoke order | Store operator | 2 |
+| B4 | Alert destination: configure `ARCHWAY_OPS_ALERT_WEBHOOK_URL` or Slack alert credentials on the production pollers and confirm test alert receipt | Store operator | 7, 8 |
 
-Also required before real money: real legal pages (9), a PCI questionnaire answer (3), email domain records for Resend (4), and the smoke purchase and refund (12).
+Also required before taking real customer money on any store: real merchant legal pages (§9), PCI SAQ-A vs SAQ-A-EP confirmation (§3), Resend domain DNS records & bounce webhook registration (§4), and one live $1 smoke purchase + refund (§12).
 
-## Order of work
+## Resolved since the 6 Dec 2026 baseline
 
-1. Mike answers the decisions in section 14 (20 lines; most are one sentence).
-2. Mike: Stripe activation, payout bank, statement descriptor, live webhook, Apple Pay domain (section 1).
-3. Mike: production Vercel, domains, Neon, Doppler `prd`, Resend DNS (sections 4 to 6).
-4. Us: production start-up check, monitoring (the scheduled reconcile is built; wire its alert), dispute handling (section 15).
-5. Us and Mike: migrate production without `--seed`, restore drill, load the real catalog and policies.
-6. Both: the smoke purchase and refund (section 12). Roll back with the table in section 12 if any check fails.
+- **B1 (Production deployment & durable storage):** Shipped production Docker Compose stack, managed PostgreSQL 18 forced RLS activation scripts, S3 private/public media storage, and scheduled store backups (`db/0897`).
+- **Multi-shop payment & webhook isolation:** Per-shop encrypted credentials (`cm__shop_secrets`, `ARCHWAY_SECRETS_KEY`), multi-provider payments, Smart Multi-MID routing, and TAX-02 tax-inclusive pricing.
+- **Disputes, email bounces, tax codes & checkout policies:** Shipped dispute ingestion + evidence submission (`db/0864`), per-product tax codes (`db/0883`), Resend/SES suppression webhooks (`db/0884`), and checkout policy links next to Pay (§9.2).
+- **Monitoring & alerting:** Shipped `.github/workflows/prod-health-poll.yml`, on-host `scripts/health-poll.ts`, and zero-PII rate-limited alerting (`src/ops/alerts.ts`).
 
-## Engineering gaps found
+## Order of work for a new live store
 
-Single env-based Stripe key and webhook secret for every org (conflicts with the multi-shop rules); no `charge.dispute.*` handling; no Stripe Tax reversal call and no per-product tax code; no required-env start-up check; no outbox age measure; no email bounce handling. Details in section 15.
-
-## Not checked
-
-The storefront repository (`archway-shop`), the Neon migration plan file, `.github/scripts/preview-cron.sh`, live Stripe behaviour, and every command in the "Verify" columns.
+1. Complete the operator decisions in section 14 (payment methods, tax mode, SAQ scope, hostnames, alert recipient).
+2. Configure Stripe live account, payouts, statement descriptor, live webhook, and Apple Pay domain (§1).
+3. Verify Resend sending DNS records (SPF/DKIM/DMARC) and register the Resend bounce/complaint webhook (§4).
+4. Wire the live alert destination on the production health pollers and verify a test alert (§7).
+5. Load real catalog and merchant legal policies, then run the $1 smoke purchase + full refund (including Stripe Tax reversal if enabled) (§12).

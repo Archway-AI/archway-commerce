@@ -130,3 +130,56 @@ A subscription app makes and manages its selling plan groups with Shopify's oper
 - **Not in the subset.** `SellingPlanGroup.description`, `position`, `summary` and `translations`; `SellingPlan` metafields, inventory policy and translations.
 
 `cm.tags.bulk_update` needs the scope of the resource it tags. src/apps/mq7a-scopes-topics.test.ts pins the table against every governed action.
+
+## GitHub-repo apps (`archway.app.v1`)
+
+In addition to Shopify OAuth apps, a shop owner can install, upgrade, and uninstall apps directly from a GitHub repository or HTTPS manifest URL — with no centralized marketplace or partner review required (`db/0900_github_source_apps.sql`, `src/apps/manifest.ts`, `src/apps/source-resolver.ts`, `src/apps/source-install.ts`).
+
+### Supported source specifiers
+
+| Form | Example |
+| --- | --- |
+| GitHub shorthand | `Archway-AI/archway-growth-kit@main#examples/app-starters/function` |
+| Explicit `github:` prefix | `github:owner/repo@v1.0.0#apps/my-app` |
+| GitHub web URL (repo root or monorepo subpath) | `https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters/function` |
+| Direct manifest URL | `https://example.com/apps/my-app/archway.app.json` (HTTPS required outside dev) |
+
+GitHub sources resolve the requested branch or tag to its exact 40-character commit SHA before downloading `archway.app.json` and any referenced Wasm or pixel assets, preventing mid-install ref drift.
+
+### Manifest contract (`archway.app.json`)
+
+An app declares `schema: "archway.app.v1"`, `slug`, `name`, `version`, an optional `console` surface (`group`, `storeScope`, `studioUrl`, `redirectUris`, `allowedRoles`), and one or more host extension entries under `extensions`.
+
+Under `extensions.commerce`, an app can bundle:
+
+- **`oauth`**: `appUrl`, `redirectUrls`, `complianceUrls`, and Shopify-compatible `scopes`.
+- **`webhooks`**: `{ topic, path }` subscriptions registered for the app.
+- **`functions`**: WASI preview1 Wasm modules across all four supported targets (`cart.lines.discounts.generate.run`, `cart.delivery-options.discounts.generate.run`, `purchase.delivery-customization.run`, `purchase.payment-customization.run`), each pinned with a verified `sha256` digest, `inputQuery`, and optional `defaultConfiguration`.
+- **`checkoutBlocks`**: checkout UI block manifests registered for the shop.
+- **`pixels`**: sandboxed browser pixel source files, each verified against its declared `sha256` digest, `allowedDomains`, and `cookieNames`.
+- **`metafields`**: metafield definitions (`ownerType`, `key`, `type`, `name`, `storefrontAccess`).
+
+Cross-estate manifests can also declare optional or required capabilities for `subscriptions`, `convert`, `campaigns`, `reviews`, `helpdesk`, `connections`, `attribution`, `flows`, `action-ledger`, and `agent` (MCP URL + skills).
+
+### Install, upgrade, and uninstall routes
+
+All four routes live under `/admin/v1/orgs/:orgId` and require a real shop owner credential (`cmk_...` person key with role `owner`; read-only shared admin tokens are refused). Every mutation runs as a governed action with an `Idempotency-Key`.
+
+| Action | Route | Governed action | Notes |
+| --- | --- | --- | --- |
+| Dry-run inspect & diff | `POST /apps/inspect-source` | none (read) | Body: `{ source, appId? }`. Fetches manifest, resolves commit SHA, verifies artifact SHA-256 digests, and returns the install plan or capability diff against `appId`. |
+| Install from source | `POST /apps/install-source` | `cm.app.install_source` | Body: `{ source, expectedSha?, expectedManifestSha256?, enableFunctions?, connectPixels? }`. Pins exact SHA and installs all declared extensions atomically. Functions start disabled and pixels disconnected unless opted in. |
+| Upgrade pinned source | `POST /apps/:appId/upgrade-source` | `cm.app.upgrade_source` | Body: `{ ref?, source?, expectedSha?, expectedManifestSha256?, acknowledgeDiffHash?, enableFunctions?, connectPixels? }`. Preserves monorepo subpaths across ref updates and requires `acknowledgeDiffHash` when privileges expand. |
+| Uninstall & cascade | `POST /apps/:appId/uninstall` | `cm.app.uninstall` | Revokes all tokens and atomically removes every function, checkout block, custom pixel, and webhook subscription owned by the app. |
+
+### Scaffold and local shadow sync
+
+Use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli) and the public starters in [`Archway-AI/archway-growth-kit/examples/app-starters`](https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters):
+
+```sh
+# From a clone of Archway-AI/archway-growth-kit (or `npx @archwayai/app-cli` once published on npm)
+pnpm --filter @archwayai/app-cli exec archway-app init my-app --template function
+pnpm --filter @archwayai/app-cli exec archway-app validate ./my-app
+pnpm --filter @archwayai/app-cli exec archway-app plan ./my-app
+```
+

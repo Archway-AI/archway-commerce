@@ -1,0 +1,82 @@
+# Prebuilt GHCR Compose stack for Archway Commerce (see docs/self-hosting.md).
+# Set ARCHWAY_IMAGE_TAG in .env to pin a specific release tag (for example 0.1.0-beta.5) or digest.
+services:
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: commerce
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "commerce"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - postgres-data:/var/lib/postgresql
+
+  app:
+    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-0.1.0-beta.5}"
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: "4318"
+      DATABASE_URL: "postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/commerce"
+      ARCHWAY_PUBLIC_URL: "${ARCHWAY_PUBLIC_URL:-http://127.0.0.1:${COMMERCE_PORT:-4318}}"
+      ARCHWAY_ADMIN_TOKEN: "${ARCHWAY_ADMIN_TOKEN:-}"
+      ARCHWAY_ADMIN_TOKEN_ORG: "${ARCHWAY_ADMIN_TOKEN_ORG:-}"
+      ARCHWAY_SECRETS_KEY: "${ARCHWAY_SECRETS_KEY:-}"
+      ARCHWAY_CUSTOMER_SECRET: "${ARCHWAY_CUSTOMER_SECRET:-}"
+      ARCHWAY_MEDIA_STORAGE: "${ARCHWAY_MEDIA_STORAGE:-}"
+      ARCHWAY_MEDIA_S3_ENDPOINT: "${ARCHWAY_MEDIA_S3_ENDPOINT:-}"
+      ARCHWAY_MEDIA_S3_REGION: "${ARCHWAY_MEDIA_S3_REGION:-}"
+      ARCHWAY_MEDIA_S3_BUCKET: "${ARCHWAY_MEDIA_S3_BUCKET:-}"
+      ARCHWAY_MEDIA_S3_PRIVATE_BUCKET: "${ARCHWAY_MEDIA_S3_PRIVATE_BUCKET:-}"
+      ARCHWAY_MEDIA_S3_FORCE_PATH_STYLE: "${ARCHWAY_MEDIA_S3_FORCE_PATH_STYLE:-}"
+      ARCHWAY_MEDIA_S3_PUBLIC_URL: "${ARCHWAY_MEDIA_S3_PUBLIC_URL:-}"
+      ARCHWAY_MEDIA_S3_PROXY: "${ARCHWAY_MEDIA_S3_PROXY:-}"
+      ARCHWAY_MEDIA_S3_ACCESS_KEY_ID: "${ARCHWAY_MEDIA_S3_ACCESS_KEY_ID:-}"
+      ARCHWAY_MEDIA_S3_SECRET_ACCESS_KEY: "${ARCHWAY_MEDIA_S3_SECRET_ACCESS_KEY:-}"
+      CRON_SECRET: "${CRON_SECRET:-}"
+      EMAIL_PROVIDER: "${EMAIL_PROVIDER:-log}"
+      EMAIL_FROM: "${EMAIL_FROM:-}"
+    ports:
+      - "127.0.0.1:${COMMERCE_PORT:-4318}:4318"
+
+  admin:
+    image: "ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-0.1.0-beta.5}"
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      HOSTNAME: "0.0.0.0"
+      PORT: "3713"
+      COMMERCE_ENGINE_URL: "http://app:4318"
+      ADMIN_SESSION_SECRET: "${ADMIN_SESSION_SECRET:-}"
+      # Plain HTTP cookies. The admin app refuses to start with them unless ADMIN_BASE_URL is a loopback address.
+      # Set ADMIN_COOKIE_INSECURE=0 in .env once an HTTPS proxy serves the admin app.
+      ADMIN_COOKIE_INSECURE: "${ADMIN_COOKIE_INSECURE:-1}"
+      ADMIN_BASE_URL: "http://127.0.0.1:${ADMIN_PORT:-3713}"
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-3713}:3713"
+
+  cron:
+    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-0.1.0-beta.5}"
+    command: ["node", "scripts/docker-cron.ts"]
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      COMMERCE_API_URL: "http://app:4318"
+      CRON_SECRET: "${CRON_SECRET:-}"
+      CRON_TIMEOUT_MS: "${CRON_TIMEOUT_MS:-55000}"
+    healthcheck:
+      disable: true
+
+volumes:
+  postgres-data:
