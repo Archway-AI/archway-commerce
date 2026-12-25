@@ -25,12 +25,12 @@ The multi-provider addendum at `112b7c93` updates the payment and tax checks bel
 
 Secrets are named, never shown. Every command below that needs one runs under `doppler run`, which puts it in the command's environment.
 
-## The four blockers
+## The four launch gates
 
-1. **B1. There is no production deployment.** The API runs only as a Vercel preview. No production Vercel project, Neon database or Doppler config exists (`docs/RUNBOOK.md:426-428`, "there is no production deployment"). Section 4.
-2. **B2. Live payments require approval.** Configure and verify the live webhook endpoint and secret first. Set `ARCHWAY_ALLOW_LIVE_PAYMENTS=1` only on the approved deployment. Stripe also accepts `ARCHWAY_ALLOW_LIVE_STRIPE=1` when the shared switch is unset. See section 1 and the [payments release runbook](../payments-release-runbook.md) for other payment providers, tax, delivered duty paid (DDP) and fraud checks.
-3. **B3. Tax is off, and live tax refunds are unproven.** `shops.tax_mode` defaults to `none` (`src/db/schema.ts:85`). If the store must collect tax, registrations and a live refund reversal check come first. If it will not, that is a written decision. Section 2.
-4. **B4. Nothing watches production.** The health route and the scheduled preview poller cover stale webhooks, outbox backlog, and other health rules. Production needs a scheduled poller, an external uptime monitor, error tracking, and a named alert recipient. See section 7.
+1. **B1. Production deployment & durable storage (implemented; verify per host).** Production Compose (`deploy/production/docker-compose.production.yml`), PostgreSQL 18 forced RLS (`NOBYPASSRLS`), S3 media storage, and scheduled store backups (`db/0897`) are implemented. Confirm host rollout, DNS/TLS, and restore drill for your target store before go-live (sections 4–6).
+2. **B2. Live payments require approval (open until go-live).** Configure and verify the live webhook endpoint and secret first. Set `ARCHWAY_ALLOW_LIVE_PAYMENTS=1` only on the approved deployment. Stripe also accepts `ARCHWAY_ALLOW_LIVE_STRIPE=1` when the shared switch is unset. See section 1 and the [payments release runbook](../payments-release-runbook.md) for other payment providers, tax, delivered duty paid (DDP) and fraud checks.
+3. **B3. Tax mode and live tax refund reversal (open per store).** `shops.tax_mode` defaults to `none` (`src/db/schema.ts:85`). If the store must collect tax, registrations and a live refund reversal check come first. If it will not, that is a written decision. Section 2.
+4. **B4. Production monitoring & alert destination (pollers shipped; wire live recipient).** External uptime polling (`.github/workflows/prod-health-poll.yml`, `scripts/prod-health-check.ts`), on-host deep polling (`scripts/health-poll.ts`), and zero-PII rate-limited alerts (`src/ops/alerts.ts`) are implemented. Supply `ARCHWAY_OPS_ALERT_WEBHOOK_URL` or Slack alert credentials and confirm a test alert arrives (sections 7–8).
 
 Legal pages (section 9) and the live smoke purchase (section 12) are required too. They are not listed above because they cannot be finished before B1 and B2.
 

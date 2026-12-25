@@ -104,7 +104,24 @@ Live deployments require `ARCHWAY_SECRETS_KEY` and `CRON_SECRET` at startup. Kee
 
 ## Published images
 
-Each `v*` release tag publishes `linux/amd64` images to `ghcr.io/archway-ai/archway-commerce` and `ghcr.io/archway-ai/archway-commerce-admin`. Images carry the version without its `v`, such as `1.2.3`, and `sha-<commit>`. `latest` follows releases and skips prereleases. The Compose file builds from your checkout and does not pull these images.
+Each `v*` release tag publishes `linux/amd64` images to `ghcr.io/archway-ai/archway-commerce` and `ghcr.io/archway-ai/archway-commerce-admin`. Images carry the version without its `v`, such as `0.1.0-beta.5` or `1.2.3`, and `sha-<commit>`. `latest` follows non-prerelease tags and skips prereleases.
+
+### Run with prebuilt images (GHCR)
+
+To run the stack without building from source, use [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart-5-minutes). Optionally set `ARCHWAY_IMAGE_TAG` in `.env` to pin a specific release tag or digest.
+
+```sh
+docker compose -f docker-compose.prebuilt.yml up -d --wait db
+docker compose -f docker-compose.prebuilt.yml pull app admin
+docker compose -f docker-compose.prebuilt.yml run --rm app node scripts/db-migrate-remote.ts --expect-db commerce --expect-host db
+docker compose -f docker-compose.prebuilt.yml run --rm app node scripts/seed-mockshop.ts
+docker compose -f docker-compose.prebuilt.yml run --rm app node scripts/gov-keys.ts create \
+  --org 00000000-0000-4000-8000-000000000001 \
+  --kind person --role owner --display "Demo Owner"
+docker compose -f docker-compose.prebuilt.yml up -d --wait
+```
+
+The default [`docker-compose.yml`](../docker-compose.yml) builds from your local checkout and does not pull these images.
 
 ## Stop the stack
 
