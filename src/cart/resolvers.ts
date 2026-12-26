@@ -232,7 +232,7 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
     };
   });
   const deliveryAddresses = address ? [{
-    __typename: "CartSelectableAddress", id: deliveryAddressGid(credentials.token), selected: true, oneTimeUse: false,
+    __typename: "CartSelectableAddress", id: deliveryAddressGid(cart), selected: true, oneTimeUse: false,
     address: { __typename: "CartDeliveryAddress", ...cartDeliveryAddress(address) },
   }] : [];
 

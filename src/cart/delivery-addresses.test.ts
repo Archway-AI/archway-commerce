@@ -69,6 +69,11 @@ describe("Storefront cart delivery address mutations", () => {
     const replaced = await change("Replace", empty.id, [address({ countryCode: "US" })]);
     assert.deepEqual(replaced.userErrors, []);
     const [next] = replaced.cart.delivery.addresses;
+    assert.notEqual(next.id, entry.id);
+    const edit = await change("Update", empty.id, [{ id: entry.id, ...address({ city: "Stale" }) }]);
+    assert.equal(edit.userErrors[0].code, "INVALID_DELIVERY_ADDRESS_ID");
+    assert.equal((await change("Remove", empty.id, [entry.id])).userErrors[0].code, "INVALID_DELIVERY_ADDRESS_ID");
+    assert.deepEqual((await read(empty.id)).delivery.addresses, [next]);
     assert.equal(next.address.city, null);
     assert.equal(next.address.countryCode, "US");
     assert.equal(replaced.cart.deliveryGroups.nodes[0].deliveryAddress.countryCode, "US");
@@ -76,6 +81,10 @@ describe("Storefront cart delivery address mutations", () => {
     assert.deepEqual(removed.userErrors, []);
     assert.deepEqual(removed.cart.deliveryGroups.nodes, []);
     assert.deepEqual((await read(empty.id)).delivery.addresses, []);
+    const readded = await change("Add", empty.id, [address({ countryCode: "US" })]);
+    assert.notEqual(readded.cart.delivery.addresses[0].id, next.id);
+    const staleEdit = await change("Update", empty.id, [{ id: next.id, ...address({ city: "Stale" }) }]);
+    assert.equal(staleEdit.userErrors[0].code, "INVALID_DELIVERY_ADDRESS_ID");
     assert.equal((await change("Remove", empty.id, [next.id])).userErrors[0].code, "INVALID_DELIVERY_ADDRESS_ID");
   });
 

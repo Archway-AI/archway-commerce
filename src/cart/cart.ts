@@ -101,7 +101,7 @@ export const parseCartId = (gid: string): CartCredentials | null => {
 };
 const hashKey = (key: string) => createHash("sha256").update(key).digest("hex");
 export const cartGid = ({ token, key }: CartCredentials) => `gid://shopify/Cart/${token}?key=${key}`;
-export const deliveryAddressGid = (token: string) => `gid://shopify/CartSelectableAddress/${token}`;
+export const deliveryAddressGid = (cart: CartRow) => `gid://shopify/CartSelectableAddress/${cart.deliveryAddressId ?? cart.token}`;
 export const lineGid = (token: string, id: string) => `gid://shopify/CartLine/${id}?cart=${token}`;
 
 export function lineUuid(gid: string | null | undefined, token: string) {
@@ -177,12 +177,13 @@ function readAddress(input: unknown, field: string[]): DeliveryAddress | UserErr
   };
 }
 
-function setDestination(cart: CartRow, address: DeliveryAddress | null) {
+function setDestination(cart: CartRow, address: DeliveryAddress | null, update = false) {
   const previous = cart.deliveryAddress;
   if (!address || !previous || address.countryCode !== previous.countryCode || address.provinceCode !== previous.provinceCode ||
       address.zip !== previous.zip || address.city !== previous.city || address.address1 !== previous.address1 || address.address2 !== previous.address2) {
     cart.selectedDeliveryOptions = null;
   }
+  if (!update) cart.deliveryAddressId = address ? randomUUIDv7() : null;
   cart.deliveryAddress = address;
 }
 
@@ -227,7 +228,7 @@ function setSelectableAddress(cart: CartRow, entries: SelectableAddress[], field
       return userError([...path, key], error.message, code);
     }
   }
-  setDestination(cart, address);
+  setDestination(cart, address, update);
 }
 
 function applyBuyer(cart: CartRow, input: Buyer, field: string[]): UserError | undefined {
@@ -324,14 +325,14 @@ function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[
     case "addressesReplace":
       return setSelectableAddress(cart, change.addresses, ["addresses"]);
     case "addressesUpdate":
-      if (change.addresses.length && (!cart.deliveryAddress || inboundGid(change.addresses[0].id) !== deliveryAddressGid(cart.token))) {
+      if (change.addresses.length && (!cart.deliveryAddress || inboundGid(change.addresses[0].id) !== deliveryAddressGid(cart))) {
         return invalidAddressId(["addresses", "0", "id"]);
       }
       return setSelectableAddress(cart, change.addresses, ["addresses"], true);
     case "addressesRemove":
       if (!change.addressIds.length) return userError(["addressIds"], "Give a delivery address to remove.", "MINIMUM_NOT_MET");
       if (change.addressIds.length > 1) return tooManyAddresses(["addressIds"]);
-      if (!cart.deliveryAddress || inboundGid(change.addressIds[0]) !== deliveryAddressGid(cart.token)) return invalidAddressId(["addressIds", "0"]);
+      if (!cart.deliveryAddress || inboundGid(change.addressIds[0]) !== deliveryAddressGid(cart)) return invalidAddressId(["addressIds", "0"]);
       setDestination(cart, null);
       break;
     case "deliveryOptions":
@@ -660,7 +661,7 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
         orgId, id: randomUUIDv7(), token: credentials.token, keySha256: hash, currency: shopCurrency, marketId: null, version: 0,
         status: "open", createdAt: now, updatedAt: now, buyerEmail: null, buyerPhone: null, buyerCountry: ctx.country,
         verifiedCustomerId: null, verifiedSessionId: null, emailHolderId: null, emailWrittenAt: null,
-        note: null, attributes: [], cartMetafields: [], discountCodes: [], giftCardKeys: [], useStoreCredit: false, deliveryAddress: null, selectedDeliveryOptions: null,
+        note: null, attributes: [], cartMetafields: [], discountCodes: [], giftCardKeys: [], useStoreCredit: false, deliveryAddressId: null, deliveryAddress: null, selectedDeliveryOptions: null,
         successUrl: null, cancelUrl: null, expiresAt: null,
       };
     } else {

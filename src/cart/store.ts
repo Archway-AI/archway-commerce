@@ -304,9 +304,9 @@ const deleteLines = prepared<[orgId: string, cartId: string, ids: string[]], nev
 // the stamp trigger alone decides. Two statements, so each sets exactly the columns it always set.
 type CartUpdate = [orgId: string, id: string, buyerEmail: string | null, buyerPhone: string | null, buyerCountry: string | null, currency: string, marketId: string | null,
   verifiedCustomerId: string | null, verifiedSessionId: string | null, note: string | null, attributes: string, discountCodes: string[], giftCardKeys: string[], deliveryAddress: string | null,
-  selectedDeliveryOptions: string | null];
+  selectedDeliveryOptions: string | null, deliveryAddressId: string | null];
 const cartSet = sql`buyer_email = $3, buyer_phone = $4, buyer_country = $5, currency = $6, market_id = $7, verified_customer_id = $8, verified_session_id = $9,
-  note = $10, attributes = $11::jsonb, discount_codes = $12::text[], gift_card_ids = $13::uuid[], delivery_address = $14::jsonb, selected_delivery_options = $15::jsonb`;
+  note = $10, attributes = $11::jsonb, discount_codes = $12::text[], gift_card_ids = $13::uuid[], delivery_address = $14::jsonb, selected_delivery_options = $15::jsonb, delivery_address_id = $16::uuid`;
 const updateCart = prepared<CartUpdate, CartRow>("cart_save", sql`
   update base.cm__carts set ${cartSet}, version = version + 1, updated_at = clock_timestamp()
   where org_id = $1 and id = $2 returning ${cartResult.columns}`, cartResult);
@@ -326,6 +326,6 @@ export async function saveCart(tx: Tx, orgId: string, cart: CartRow, before: rea
 
   const [saved] = await (bound ? updateBoundCart : updateCart)(tx, orgId, cart.id, cart.buyerEmail, cart.buyerPhone, cart.buyerCountry, cart.currency, cart.marketId,
     cart.verifiedCustomerId, cart.verifiedSessionId, cart.note, JSON.stringify(cart.attributes), cart.discountCodes, cart.giftCardKeys,
-    cart.deliveryAddress === null ? null : JSON.stringify(cart.deliveryAddress), cart.selectedDeliveryOptions ? JSON.stringify(cart.selectedDeliveryOptions) : null);
+    cart.deliveryAddress === null ? null : JSON.stringify(cart.deliveryAddress), cart.selectedDeliveryOptions ? JSON.stringify(cart.selectedDeliveryOptions) : null, cart.deliveryAddressId);
   return saved;
 }
