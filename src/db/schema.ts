@@ -3945,6 +3945,7 @@ export const returnLines = base.table(
     returnId: uuid("return_id").notNull(),
     orderId: uuid("order_id").notNull(),
     orderLineId: uuid("order_line_id").notNull(),
+    fulfillmentId: uuid("fulfillment_id"),
     quantity: integer("quantity").notNull(),
     creditMinor: bigint("credit_minor", { mode: "bigint" }),
     creditTaxMinor: bigint("credit_tax_minor", { mode: "bigint" }),
@@ -3958,6 +3959,11 @@ export const returnLines = base.table(
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.returnId, t.orderLineId),
+    foreignKey({
+      name: "cm__return_lines_shipment_fk",
+      columns: [t.orgId, t.fulfillmentId, t.orderLineId],
+      foreignColumns: [fulfillmentLines.orgId, fulfillmentLines.fulfillmentId, fulfillmentLines.orderLineId],
+    }),
     foreignKey({ columns: [t.orgId, t.orderId, t.returnId], foreignColumns: [returns.orgId, returns.orderId, returns.id] }),
     foreignKey({ columns: [t.orgId, t.orderId, t.orderLineId], foreignColumns: [orderLines.orgId, orderLines.orderId, orderLines.id] }),
   ],

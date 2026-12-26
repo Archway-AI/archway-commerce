@@ -2,15 +2,17 @@
 // Account schema describes. Each function returns plain objects. GraphQL's default field resolver (src/customer/graphql.ts) reads a
 // field from the object by name, calls it when it is a function (with the field's arguments), and answers an empty value for a
 // required list or connection that the object leaves out.
-import { isUuid } from "../admin-graphql/gids.ts";
+import { GraphQLError } from "graphql";
+import { UserError } from "../admin/input.ts";
+import { isUuid, orderMoney } from "../admin-graphql/gids.ts";
 import { draftOrdersForAccount } from "./draft-orders.ts";
-import { subtractMinor } from "../money/money.ts";
+import { negateMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { displayOrderName } from "../orders/name.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
 import { lineStates } from "../orders/state.ts";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "../db/client.ts";
+import { withTx, type Db } from "../db/client.ts";
 import {
   customerAddresses, customers, fulfillmentLines, fulfillments, media, orderDiscounts, orderEdits, orderLines, orders, paymentTransactions, refunds, shops, variants,
 } from "../db/schema.ts";
@@ -25,10 +27,11 @@ import type { AddressRow } from "./addresses.ts";
 import { customerSubscriptionFields } from "../subscriptions/customer-api.ts";
 import { effectiveReturnShippingFeeMinor, evaluateOrderReturnEligibility, loadReturnPolicy } from "../returns/policy.ts";
 import { allReasonDefinitions, reasonDefinitionOf } from "../returns/reasons.ts";
-import { listReturns, presentReturn, returnDetail } from "../returns/store.ts";
+import { fenceRefusal } from "../orders/fence.ts";
+import { shipmentStock, calculateReturn, listReturns, parseRequestBody, presentReturn,
+  returnClaims, returnDetail, shippedReturnLines } from "../returns/store.ts";
 import type { ReturnReason } from "../db/schema.ts";
-import { products, returnLines, returns as returnsTable } from "../db/schema.ts";
-import { ne } from "drizzle-orm";
+import { products, returns as returnsTable } from "../db/schema.ts";
 import { hasStill, stillUrl } from "../catalog/media-view.ts";
 
 export type AccountCtx = {
@@ -304,6 +307,69 @@ function lineNode(order: OrderRow, entry: Awaited<ReturnType<typeof linesOf>>[nu
   };
 }
 
+type CalculateReturnInput = { orderId: string; returnLineItems: { lineItemId: string; quantity: number }[] };
+
+export async function calculateAccountReturn(ctx: AccountCtx, input: CalculateReturnInput) {
+  const id = parseGid(plainId(input.orderId));
+  if (id?.type !== "Order" || BigInt(id.id) > 9223372036854775807n) return null;
+  const { orgId, customerId } = ctx.principal;
+  try {
+    const result = await withTx(ctx.db, async (tx) => {
+      const [order] = await tx.select().from(orders).where(and(ownOrder(ctx), eq(orders.legacyId, BigInt(id.id))));
+      if (!order) return null;
+      const plan = parseRequestBody(order.id, { returnLineItems: input.returnLineItems }, { source: "customer_portal" });
+      plan.accountCustomerId = customerId;
+      return { order, quote: await calculateReturn(tx, order, plan, ctx.deps.now()) };
+    }, { orgId, accessMode: "read only", isolationLevel: "repeatable read" });
+    if (!result) return null;
+    const { order, quote } = result;
+    const bag = orderMoney(order);
+    const tax = negateMinor(sumMinor(quote.computedLines.map((line) => line.creditTaxMinor)));
+    const subtotal = subtractMinor(negateMinor(quote.returnValueMinor), tax);
+    // Existing orders retain allocated net prices but do not always retain which
+    // discounts targeted every line. Never infer that split from today's rules.
+    const beforeOrderDiscounts = (amount: bigint) => {
+      if (order.discountMinor !== 0n) {
+        throw new GraphQLError("The order does not record discount targets", { extensions: { code: "UNSUPPORTED_DISCOUNT_BREAKDOWN" } });
+      }
+      return bag(amount);
+    };
+    return {
+      __typename: "CalculatedReturn",
+      financialSummary: {
+        __typename: "ReturnFinancialSummary",
+        returnSubtotalSet: bag(subtotal),
+        returnSubtotalWithCartDiscountSet: bag(subtotal),
+        returnSubtotalBeforeTargetAllDiscountsSet: () => beforeOrderDiscounts(subtotal),
+        returnOrderLevelDiscountSubtotalSet: () => beforeOrderDiscounts(0n),
+        returnTotalTaxSet: bag(tax),
+        returnShippingFeeSubtotalSet: bag(quote.returnShippingFeeMinor),
+        restockingFeeSubtotalSet: bag(quote.totalRestockingFeeMinor),
+        returnTotalSet: bag(quote.netDifferenceMinor),
+      },
+      returnLineItems: async (args: PageArgs) => {
+        const [entries, discounts] = await Promise.all([linesOf(ctx, order), discountsOf(ctx, order)]);
+        const byId = new Map(entries.map((entry) => [entry.line.id, entry]));
+        return connection(quote.computedLines.map((line) => {
+          const net = subtractMinor(line.creditTaxMinor, line.creditMinor);
+          return {
+            __typename: "CalculatedReturnLineItem",
+            lineItem: lineNode(order, byId.get(line.orderLineId)!, discounts),
+            quantity: line.quantity,
+            subtotalBeforeTargetAllDiscountsSet: () => beforeOrderDiscounts(net),
+            subtotalSet: bag(net),
+            totalTaxSet: bag(negateMinor(line.creditTaxMinor)),
+          };
+        }), args, (node) => node.lineItem.id);
+      },
+    };
+  } catch (error) {
+    if (!(error instanceof UserError)) throw error;
+    if (error.status === 404) return null;
+    throw new GraphQLError(error.message, { extensions: { code: "BAD_REQUEST", field: error.field } });
+  }
+}
+
 /** The order as the Customer Account API's `Order`. Sub-objects are functions, so each is read only when a query asks for it. */
 export function orderNode(ctx: AccountCtx, order: OrderRow) {
   const { orgId } = ctx.principal;
@@ -379,18 +445,13 @@ export function orderNode(ctx: AccountCtx, order: OrderRow) {
     },
     return: ({ id }: { id: string }) => returnForAccount(ctx, id, order.id),
     returnInformation: async () => {
-      const [policy, entries, discounts, shipped, taken] = await Promise.all([
+      const [policy, entries, discounts, shipped, claims, barred] = await Promise.all([
         loadReturnPolicy(ctx.db, orgId),
         linesOf(ctx, order),
         discountsOf(ctx, order),
-        ctx.db.select({ at: fulfillments.createdAt }).from(fulfillments)
-          .where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.orderId, order.id), eq(fulfillments.status, "success")))
-          .orderBy(desc(fulfillments.createdAt)).limit(1),
-        ctx.db.select({ orderLineId: returnLines.orderLineId, quantity: sql<number>`sum(${returnLines.quantity})::int` })
-          .from(returnLines)
-          .innerJoin(returnsTable, and(eq(returnsTable.orgId, returnLines.orgId), eq(returnsTable.id, returnLines.returnId)))
-          .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, order.id), ne(returnsTable.status, "declined")))
-          .groupBy(returnLines.orderLineId),
+        shippedReturnLines(ctx.db, orgId, order.id),
+        returnClaims(ctx.db, orgId, order.id),
+        fenceRefusal(ctx.db, order, "return"),
       ]);
       const baseEntries = entries.filter((e) => e.line.addedByReturnId === null);
       const productIds = [...new Set(baseEntries.flatMap((e) => (e.line.productId ? [e.line.productId] : [])))];
@@ -398,20 +459,43 @@ export function orderNode(ctx: AccountCtx, order: OrderRow) {
         ? await ctx.db.select({ id: products.id, isFinalSale: products.isFinalSale, tags: products.tags }).from(products)
           .where(and(eq(products.orgId, orgId), inArray(products.id, productIds)))
         : [];
+      const now = ctx.deps.now();
+      const units = shipmentStock(shipped, claims, order, policy, now);
       const elig = evaluateOrderReturnEligibility({
         policy,
         order,
         lines: baseEntries.map((e) => e.line),
         productsById: new Map(prodRows.map((p) => [p.id, p])),
-        returnedByLineId: new Map(taken.map((t) => [t.orderLineId, t.quantity])),
-        latestFulfilledAt: shipped[0]?.at ?? null,
-        now: ctx.deps.now(),
+        returnedByLineId: new Map(Array.from(claims.claimed, ([id, claim]) => [id, claim.used])),
+        latestFulfilledAt: shipped.at(-1)?.createdAt ?? null,
+        now,
       });
       const entryById = new Map(baseEntries.map((e) => [e.line.id, e]));
+      const reasons = new Set<string>();
+      const availability = elig.lines.map((line) => {
+        const stock = units.get(line.orderLineId);
+        const claimed = Math.min(line.quantity, line.alreadyReturnedQuantity);
+        const cancelled = claims.claimed.get(line.orderLineId)?.cancelled ?? 0;
+        const unfulfilled = Math.max(0, line.quantity - (stock?.shipped ?? 0) - cancelled);
+        const left = line.quantity - claimed;
+        const available = !barred && line.returnable ? Math.min(left, stock?.eligible ?? 0) : 0;
+        const quantityDetails: { reasonCode: string; quantity: number }[] = [];
+        const add = (reasonCode: string, quantity: number) => {
+          if (quantity <= 0) return;
+          reasons.add(reasonCode);
+          quantityDetails.push({ reasonCode, quantity });
+        };
+        add("RETURNED", claimed);
+        const waiting = Math.min(left - available, unfulfilled);
+        add("UNFULFILLED", waiting);
+        add(barred ? "OTHER" : line.nonReturnableReason ?? "RETURN_WINDOW_EXPIRED", left - available - waiting);
+        const lineItem = lineNode(order, entryById.get(line.orderLineId)!, discounts);
+        return { lineItem, available, unavailable: line.quantity - available, quantityDetails };
+      });
       const shipFee = effectiveReturnShippingFeeMinor(policy);
       const fees: Record<string, unknown>[] = [];
       if (shipFee > 0n) {
-        fees.push({ __typename: "ReturnShippingFee", title: "Return shipping fee", amountSet: { shopMoney: m(shipFee), presentmentMoney: m(shipFee) } });
+        fees.push({ __typename: "ReturnShippingFee", title: "Return shipping fee", amountSet: orderMoney(order)(shipFee) });
       }
       return {
         __typename: "OrderReturnInformation",
@@ -422,22 +506,19 @@ export function orderNode(ctx: AccountCtx, order: OrderRow) {
         returnShippingMethodNote: shipFee === 0n ? "Free return shipping" : null,
         returnShippingMethods: [],
         returnableLineItems: (a: PageArgs) => connection(
-          elig.lines.filter((l) => l.returnable).map((l) => ({
-            __typename: "ReturnableLineItem", quantity: l.remainingQuantity, lineItem: lineNode(order, entryById.get(l.orderLineId)!, discounts),
+          availability.filter((line) => line.available > 0).map(({ available, lineItem }) => ({
+            __typename: "ReturnableLineItem", quantity: available, lineItem,
           })),
           a, (n) => n.lineItem.id,
         ),
         nonReturnableLineItems: (a: PageArgs) => connection(
-          elig.lines.filter((l) => !l.returnable).map((l) => ({
-            __typename: "NonReturnableLineItem",
-            quantity: l.quantity,
-            lineItem: lineNode(order, entryById.get(l.orderLineId)!, discounts),
-            quantityDetails: [{ __typename: "NonReturnableQuantityDetail", quantity: l.quantity, reason: l.nonReturnableReason ?? "OTHER" }],
+          availability.filter((line) => line.unavailable > 0).map(({ unavailable, lineItem, quantityDetails }) => ({
+            __typename: "NonReturnableLineItem", quantity: unavailable, lineItem, quantityDetails,
           })),
           a, (n) => n.lineItem.id,
         ),
-        nonReturnableSummary: elig.nonReturnableReasons.length
-          ? { __typename: "OrderNonReturnableSummary", nonReturnableReasons: elig.nonReturnableReasons, summaryMessage: elig.withinWindow ? null : `Return window of ${policy.returnWindowDays} days has expired` }
+        nonReturnableSummary: reasons.size
+          ? { __typename: "OrderNonReturnableSummary", nonReturnableReasons: [...reasons], summaryMessage: elig.withinWindow ? null : `Return window of ${policy.returnWindowDays} days has expired` }
           : null,
       };
     },

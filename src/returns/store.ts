@@ -159,7 +159,9 @@ export function resolveMoneySpec(spec: MoneySpec, currency: string, field: strin
   // More fraction digits than the currency has are refused, not rounded or cut off (trailing zeros are no fraction).
   const fraction = (parts[2] ?? "").replace(/0+$/, "");
   if (fraction.length > digits) throw new UserError(400, `${field} has more decimal places than ${currency} allows (${digits})`, { field });
-  return BigInt(parts[1]) * BigInt(10 ** digits) + (digits === 0 ? 0n : BigInt(fraction.padEnd(digits, "0")));
+  const amount = BigInt(parts[1]) * BigInt(10 ** digits) + (digits === 0 ? 0n : BigInt(fraction.padEnd(digits, "0")));
+  if (amount > 9_223_372_036_854_775_807n) throw new UserError(400, `${field} exceeds the supported amount`, { field });
+  return amount;
 }
 
 export type ExchangeAppliedDiscountPlan = {
@@ -189,6 +191,8 @@ export type RequestPlan = {
   note: string | null;
   requestedAt: string | null;
   source?: ReturnSource;
+  /** Set only by Customer Account GraphQL, never decoded from request data. */
+  accountCustomerId?: string;
   ignorePolicy?: boolean;
   returnShippingFee?: MoneySpec | null;
   lines: ReturnLinePlan[];
@@ -699,7 +703,7 @@ export function requireLineTax(line: OrderLineRow) {
   }
 }
 
-async function resolveVariantForExchange(tx: Tx, orgId: string, ref: string, field: string) {
+async function resolveVariantForExchange(tx: Queryable, orgId: string, ref: string, field: string) {
   const parsed = parseGid(ref);
   const where = parsed?.type === "ProductVariant"
     ? and(eq(variants.orgId, orgId), eq(variants.legacyId, BigInt(parsed.id)))
@@ -722,18 +726,58 @@ async function resolveVariantForExchange(tx: Tx, orgId: string, ref: string, fie
   return row;
 }
 
-// Existing returns identify the order line but not a particular shipment. Only a single
-// successful fulfillment of a line lets us attribute every earlier claim unambiguously.
 export async function shippedReturnLines(db: Queryable, orgId: string, orderId: string) {
-  const rows = await db.select({
+  return db.select({
     fulfillmentId: fulfillmentLines.fulfillmentId, orderLineId: fulfillmentLines.orderLineId,
     quantity: fulfillmentLines.quantity, createdAt: fulfillments.createdAt,
   }).from(fulfillmentLines)
     .innerJoin(fulfillments, and(eq(fulfillments.orgId, fulfillmentLines.orgId), eq(fulfillments.id, fulfillmentLines.fulfillmentId)))
     .where(and(eq(fulfillmentLines.orgId, orgId), eq(fulfillmentLines.orderId, orderId), eq(fulfillments.status, "success")))
     .orderBy(asc(fulfillments.createdAt), asc(fulfillments.id), asc(fulfillmentLines.orderLineId));
-  const byLine = new Map<string, typeof rows[number] | null>();
-  for (const row of rows) byLine.set(row.orderLineId, byLine.has(row.orderLineId) ? null : row);
+}
+
+type ShipmentLine = Awaited<ReturnType<typeof shippedReturnLines>>[number];
+
+// A shipment-specific claim needs an exact remaining quantity. A customer can
+// still use the line's aggregate when an earlier claim named no shipment.
+type ShipmentStock = {
+  shipped: number;
+  eligible: number;
+  unassigned: number;
+  remaining: Map<string, number>;
+};
+
+export function shipmentStock(
+  rows: ShipmentLine[], { claimed, priorReturns }: Awaited<ReturnType<typeof returnClaims>>,
+  order: OrderRow, policy: Awaited<ReturnType<typeof loadReturnPolicy>>, now: Date,
+) {
+  const byLine = new Map<string, ShipmentStock>();
+  for (const row of rows) {
+    const usage = claimed.get(row.orderLineId);
+    const line = byLine.get(row.orderLineId) ?? {
+      shipped: 0, eligible: 0, unassigned: usage ? usage.used - usage.cancelled : 0, remaining: new Map<string, number>(),
+    };
+    line.shipped += row.quantity;
+    line.remaining.set(row.fulfillmentId, row.quantity);
+    byLine.set(row.orderLineId, line);
+  }
+  for (const { line } of priorReturns) {
+    const stock = byLine.get(line.orderLineId);
+    const id = line.fulfillmentId;
+    if (!id || !stock?.remaining.has(id)) continue;
+    stock.remaining.set(id, Math.max(0, stock.remaining.get(id)! - line.quantity));
+    stock.unassigned -= line.quantity;
+  }
+  for (const row of rows) {
+    const stock = byLine.get(row.orderLineId)!;
+    const available = stock.remaining.get(row.fulfillmentId)!;
+    if (returnWindowStatus(order.placedAt, row.createdAt, policy, now).withinWindow) stock.eligible += available;
+    if (stock.unassigned > 0) {
+      const known = stock.remaining.size === 1 ? Math.max(0, available - stock.unassigned) : 0;
+      stock.remaining.set(row.fulfillmentId, known);
+    }
+  }
+  for (const stock of byLine.values()) stock.eligible = Math.max(0, stock.eligible - stock.unassigned);
   return byLine;
 }
 
@@ -742,12 +786,13 @@ export async function returnClaims(db: Queryable, orgId: string, orderId: string
   const priorRefunds = await directRefundsForReturn(db, orgId, orderId);
   const claims = [
     ...priorReturns.map(({ line, createdAt, exchange }) => ({ lineId: line.orderLineId, quantity: line.quantity, createdAt, type: exchange ? "exchange" : "return" })),
-    ...priorRefunds.map((row) => ({ ...row, type: "refund" })),
+    ...priorRefunds.map((row) => ({ ...row, type: row.restockType === "CANCEL" ? "cancel" : "refund" })),
   ].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-  const claimed = new Map<string, { used: number; ordinaryReturns: number }>();
+  const claimed = new Map<string, { used: number; ordinaryReturns: number; cancelled: number }>();
   // A direct refund can pay out an ordinary return that was already requested.
   for (const { lineId, quantity, type } of claims) {
-    const usage = claimed.get(lineId) ?? { used: 0, ordinaryReturns: 0 };
+    const usage = claimed.get(lineId) ?? { used: 0, ordinaryReturns: 0, cancelled: 0 };
+    if (type === "cancel") usage.cancelled += quantity;
     const overlap = type === "refund" ? Math.min(usage.ordinaryReturns, quantity) : 0;
     usage.used += quantity - overlap;
     usage.ordinaryReturns += type === "return" ? quantity : -overlap;
@@ -756,13 +801,12 @@ export async function returnClaims(db: Queryable, orgId: string, orderId: string
   return { priorReturns, claimed };
 }
 
-/**
- * Asks for a return (optionally with exchangeLineItems). The order must be paid (or part refunded) and not cancelled. Across the order's
- * returns that were not declined and refunds that still count, no line is claimed more than it was bought.
- * The order lock serializes refund and return claims.
- */
-export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by: string, now = new Date()) {
-  const order = await lockOrder(tx, orgId, plan.orderId);
+/** Shared calculation for a read-only preview and the locked request. Never reserve credit or repair legacy rows here. */
+export async function calculateReturn(tx: Queryable, order: OrderRow, plan: RequestPlan, now = new Date()) {
+  const orgId = order.orgId;
+  if (plan.accountCustomerId && order.customerId !== plan.accountCustomerId) {
+    throw new UserError(404, "Order not found", { field: "orderId", code: "NOT_FOUND" });
+  }
   // The fence (orders/fence.ts): no return on an edited or exchanged order, or one with two Stripe payments; no exchange anywhere.
   const fenced = await fenceRefusal(tx, order, plan.exchangeLineItems?.length ? "exchange" : "return");
   if (fenced) throw new UserError(409, fenced, plan.exchangeLineItems?.length ? { field: "exchangeLineItems" } : undefined);
@@ -773,7 +817,7 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
   const policy = await loadReturnPolicy(tx, orgId);
   const enforcePolicy = plan.source === "customer_portal" || !plan.ignorePolicy;
 
-  if (enforcePolicy) {
+  if (enforcePolicy && !plan.accountCustomerId && plan.lines.some((line) => !line.fulfillmentId)) {
     const [shipped] = await tx.select({ at: fulfillments.createdAt }).from(fulfillments)
       .where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.orderId, order.id), eq(fulfillments.status, "success")))
       .orderBy(desc(fulfillments.createdAt)).limit(1);
@@ -793,15 +837,13 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
 
   // The credit each line has left outside other returns, which this return reserves (protectReturnCredits); a return written before credits were kept gets its own now.
   const { available, legacy } = await reservedCredits(tx, orgId, order.id, lines);
-  for (const [id, credit] of legacy) {
-    await tx.update(returnLines).set({ creditMinor: credit.gross, creditTaxMinor: credit.tax })
-      .where(and(eq(returnLines.orgId, orgId), eq(returnLines.id, id)));
-  }
-  const credits = new Map<string, { gross: bigint; tax: bigint }>();
   // What the customer paid for each line (orders/paid-units.ts): a raise that is still owed is not returnable, and the units a cut took off a line a refund had paid back are free.
   const paid = await paidUnits(tx, order);
-  const { priorReturns, claimed } = await returnClaims(tx, orgId, order.id);
-  const shipments = plan.lines.some((line) => line.fulfillmentId) ? await shippedReturnLines(tx, orgId, order.id) : null;
+  const claims = await returnClaims(tx, orgId, order.id);
+  const { priorReturns, claimed } = claims;
+  const shipments = plan.accountCustomerId || plan.lines.some((line) => line.fulfillmentId) ? await shippedReturnLines(tx, orgId, order.id) : [];
+  const remaining = shipmentStock(shipments, claims, order, policy, now);
+  const dates = new Map(shipments.map((row) => [row.fulfillmentId, row.createdAt]));
 
   // Exchange items must have shipped. Native order-line requests can otherwise precede
   // shipment. Admin GraphQL additionally checks the specific fulfillment under this lock.
@@ -812,8 +854,8 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
   let returnValueMinor = 0n;
   let totalRestockingFeeMinor = 0n;
   const computedLines: {
-    orderLineId: string; quantity: number; reason: ReturnReason; customerNote: string | null;
-    restockingFeePercent: number; restockingFeeMinor: bigint;
+    orderLineId: string; fulfillmentId: string | null; quantity: number; reason: ReturnReason; customerNote: string | null;
+    restockingFeePercent: number; restockingFeeMinor: bigint; creditMinor: bigint; creditTaxMinor: bigint;
   }[] = [];
 
   for (let i = 0; i < plan.lines.length; i++) {
@@ -829,12 +871,23 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
     if (want.quantity > left) {
       throw new UserError(409, `only ${left} of "${line.productTitle}" can still be returned after refunds and other returns`, { field: `returnLineItems[${i}].quantity` });
     }
+    let fulfillmentId = want.fulfillmentId ?? null;
+    if (plan.accountCustomerId) {
+      const stock = remaining.get(line.id);
+      if (!stock || want.quantity > stock.eligible) {
+        throw new UserError(409, "The return quantity exceeds the eligible fulfilled quantity", { field: `returnLineItems[${i}].quantity` });
+      }
+      // An order-line request names no shipment. Record a source only if it is unambiguous.
+      if (stock.remaining.size === 1) fulfillmentId = stock.remaining.keys().next().value ?? null;
+    }
     if (want.fulfillmentId) {
-      const shipment = shipments?.get(line.id);
-      if (!shipment || shipment.fulfillmentId !== want.fulfillmentId) {
+      const available = remaining.get(line.id)?.remaining.get(want.fulfillmentId);
+      if (available === undefined) {
         throw new UserError(409, "The fulfillment line is no longer available for return", { field: `returnLineItems[${i}].fulfillmentLineItemId` });
       }
-      const available = Math.max(0, shipment.quantity - (claimed.get(line.id)?.used ?? 0));
+      if (enforcePolicy && !returnWindowStatus(order.placedAt, dates.get(want.fulfillmentId)!, policy, now).withinWindow) {
+        throw new UserError(409, "The return window for this shipment has ended", { field: `returnLineItems[${i}].fulfillmentLineItemId`, code: "RETURN_WINDOW_EXPIRED" });
+      }
       if (want.quantity > available) {
         throw new UserError(409, `Only ${available} fulfilled units remain available for return`, { field: `returnLineItems[${i}].quantity` });
       }
@@ -847,7 +900,6 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
       throw new UserError(409, `"${line.productTitle}" is final sale and cannot be returned`, { field: `returnLineItems[${i}].lineItemId`, code: "FINAL_SALE" });
     }
     const credit = reserveUnits(line, available.get(line.id)!, want.quantity);
-    credits.set(line.id, credit);
     // The return is valued once, here: what it reserves. Its fee, its offer and its refund read that value (returnLineCredit), whatever order the
     // returns of the line arrive in.
     const val = credit.gross;
@@ -857,6 +909,9 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
     totalRestockingFeeMinor += fee;
     computedLines.push({
       orderLineId: line.id,
+      fulfillmentId,
+      creditMinor: credit.gross,
+      creditTaxMinor: credit.tax,
       quantity: want.quantity,
       reason: want.reason,
       customerNote: want.customerNote,
@@ -924,6 +979,18 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
     ? returnValueMinor - totalRestockingFeeMinor - returnShippingFeeMinor
     : 0n;
   const netDifferenceMinor = exchangeTotalMinor - netReturnCreditMinor;
+  return { computedLines, computedExchanges, returnValueMinor, returnShippingFeeMinor, totalRestockingFeeMinor, exchangeTotalMinor, netDifferenceMinor, legacy };
+}
+
+/** The order lock serializes new return and refund claims. Recompute even after a preview or governance approval. */
+export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by: string, now = new Date()) {
+  const order = await lockOrder(tx, orgId, plan.orderId);
+  const { computedLines, computedExchanges, returnValueMinor, returnShippingFeeMinor, totalRestockingFeeMinor, exchangeTotalMinor, netDifferenceMinor, legacy } =
+    await calculateReturn(tx, order, plan, now);
+  for (const [id, credit] of legacy) {
+    await tx.update(returnLines).set({ creditMinor: credit.gross, creditTaxMinor: credit.tax })
+      .where(and(eq(returnLines.orgId, orgId), eq(returnLines.id, id)));
+  }
 
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const [{ next }] = await tx.select({ next: sql<number>`coalesce(max(${returns.number}), 0) + 1` }).from(returns).where(and(eq(returns.orgId, orgId), eq(returns.orderId, order.id)));
@@ -952,14 +1019,8 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
     id: randomUUIDv7(),
     returnId: ret.id,
     orderId: order.id,
-    orderLineId: l.orderLineId,
-    quantity: l.quantity,
-    reason: l.reason,
-    customerNote: l.customerNote,
+    ...l,
     restockingFeePercent: l.restockingFeePercent.toFixed(2),
-    restockingFeeMinor: l.restockingFeeMinor,
-    creditMinor: credits.get(l.orderLineId)!.gross,
-    creditTaxMinor: credits.get(l.orderLineId)!.tax,
   })));
 
   if (computedExchanges.length) {

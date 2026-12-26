@@ -16,7 +16,7 @@ import type { Db } from "../db/client.ts";
 import { parseGid } from "../format.ts";
 import { clientQueryError, safeGraphqlResult } from "../ops/http.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
-import { addressRowNode, customerNode, loadCustomer, loadOrder, orderDiscountsForAccount, orderLinesForAccount, orderNode, plainId, returnForAccount, returnNode, shopCurrency, once } from "./account.ts";
+import { calculateAccountReturn, addressRowNode, customerNode, loadCustomer, loadOrder, orderDiscountsForAccount, orderLinesForAccount, orderNode, plainId, returnForAccount, returnNode, shopCurrency, once } from "./account.ts";
 import { UserError } from "../admin/input.ts";
 import { withTx } from "../db/client.ts";
 import { draftOrderForAccount } from "./draft-orders.ts";
@@ -102,6 +102,7 @@ export const customerAccountResolvers: Record<string, Record<string, (parent: un
     },
     draftOrder: (_p, { id }: { id: string }, ctx) => draftOrderForAccount(ctx, id),
     return: (_p, { id }: { id: string }, ctx) => returnForAccount(ctx, id),
+    returnCalculate: (_p, { input }, ctx) => calculateAccountReturn(ctx, input),
     shop: async (_p, _a, ctx) => {
       const [shop] = await once(ctx, "shop-row", () => ctx.db.select().from(shops).where(eq(shops.orgId, ctx.principal.orgId)));
       return { __typename: "Shop", id: gid("Shop", 1), name: shop?.name ?? "", url: ctx.deps.storefrontUrl, myshopifyDomain: shop?.myshopifyDomain ?? new URL(ctx.deps.publicUrl).host, email: shop?.contactEmail ?? "", currency: await shopCurrency(ctx) };
@@ -171,13 +172,15 @@ export const customerAccountResolvers: Record<string, Record<string, (parent: un
           },
           { allowIgnorePolicy: false, source: "customer_portal" },
         );
+        plan.accountCustomerId = ctx.principal.customerId;
         const created = await withTx(ctx.db, (tx) => requestReturn(tx, ctx.principal.orgId, plan, "customer", now(ctx)), { orgId: ctx.principal.orgId });
         const [entries, discounts] = await Promise.all([orderLinesForAccount(ctx, row), orderDiscountsForAccount(ctx, row)]);
         return { return: returnNode(row, created.return, entries, discounts), userErrors: [] };
       } catch (err) {
         if (err instanceof UserError) {
           const code = err.code === "NOT_FOUND" ? "NOT_FOUND" : "INVALID";
-          return { return: null, userErrors: [{ code, field: err.field ?? [], message: err.message }] };
+          const field = err.field?.map((key) => key === "returnLineItems" ? "requestedLineItems" : key) ?? [];
+          return { return: null, userErrors: [{ code, field, message: err.message }] };
         }
         throw err;
       }

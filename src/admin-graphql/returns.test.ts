@@ -65,7 +65,7 @@ describe("Admin returns", () => {
     const order = await w.place([{ variant: w.shop.A, quantity }]);
     const [{ id: orderLineId }] = (await w.t.pool.query("select id from base.cm__order_lines where order_id=$1", [order.id])).rows;
     const send = (count: number) => w.ok("POST", `/orders/${order.id}/fulfillments`, { provider: "manual", lines: [{ orderLineId, quantity: count }] }, 201);
-    await send(ship);
+    const { fulfillment } = await send(ship);
     const orderId = gid("Order", order.legacyId);
     const { returnableFulfillments } = await gql(available, { orderId }, reader);
     const [shipment] = returnableFulfillments.nodes;
@@ -73,7 +73,7 @@ describe("Admin returns", () => {
     const [line] = shipment.returnableFulfillmentLineItems.nodes;
     assert.equal(line.quantity, ship);
     assert.equal(line.fulfillmentLineItem.quantity, ship);
-    return { order, orderId, send, shipment, item: { fulfillmentLineItemId: line.fulfillmentLineItem.id, quantity: 1 } };
+    return { order, orderId, orderLineId, send, shipment, fulfillment, item: { fulfillmentLineItemId: line.fulfillmentLineItem.id, quantity: 1 } };
   }
 
   test("returnable shipments follow the same location grants as direct fulfillment reads", async () => {
@@ -201,7 +201,7 @@ describe("Admin returns", () => {
 
   for (const [action, mutation] of [["returnRequest", request], ["returnCreate", create]] as const) {
     test(`${action} replays the original claim after a second shipment without accepting another claim`, async () => {
-      const { order, orderId, item, send } = await shipped(3, 2);
+      const { order, orderId, item, send } = await shipped(2, 1);
       const token = action === "returnRequest" ? returnsOnly : ADMIN_TOKEN;
       const key = `partial-${action}`;
       const input = { orderId, returnLineItems: [item] };
@@ -213,8 +213,10 @@ describe("Admin returns", () => {
       const changed = await submit({ orderId, returnLineItems: [{ ...item, quantity: 2 }] });
       assert.equal(changed.return, null);
       assert.match(changed.userErrors[0].message, /idempotency key/i);
-      assert.equal((await submit(input, `${key}-new`)).userErrors[0].code, "NOT_FOUND");
-      assert.equal((await gql(mutation, { input }, writer, key))[action].userErrors[0].code, "NOT_FOUND");
+      assert.match((await submit(input, `${key}-new`)).userErrors[0].message, /0 fulfilled units/);
+      const otherWriter = (await gql(mutation, { input }, writer, key))[action];
+      assert.equal(otherWriter.return, null);
+      assert.match(otherWriter.userErrors[0].message, /another requester/);
       const denied = await client(reader, key).request(mutation, { variables: { input } });
       assert.equal(denied.errors?.graphQLErrors?.[0].extensions?.code, "ACCESS_DENIED");
       const history = await gql(`query($orderId: ID!) { order(id: $orderId) { returns(first: 5) { nodes { id } } } }`, { orderId });
@@ -226,13 +228,109 @@ describe("Admin returns", () => {
     });
   }
 
-  test("a return cannot be attributed to a split shipment or a different successful fulfillment", async () => {
-    const { orderId, item, send } = await shipped(2, 1);
-    await send(1);
+  test("split shipments keep separate limits through concurrent claims, cancellation and return reads", async () => {
+    const { orderId, item, send, fulfillment } = await shipped(3, 1);
+    await send(2);
+    const remaining = async () => (await gql(available, { orderId })).returnableFulfillments.nodes
+      .map((node: Json) => node.returnableFulfillmentLineItems.nodes[0]);
+    const [first, second] = await remaining();
+    assert.equal(first.fulfillmentLineItem.id, item.fulfillmentLineItemId);
+    assert.notEqual(second.fulfillmentLineItem.id, item.fulfillmentLineItemId);
+    assert.equal(second.quantity, 2);
+    const combined = await gql(request, {
+      input: { orderId, returnLineItems: [item, { ...item, fulfillmentLineItemId: second.fulfillmentLineItem.id }] },
+    });
+    assert.match(combined.returnRequest.userErrors[0].message, /separate return/);
+    const submit = async () => (await gql(request, { input: { orderId, returnLineItems: [item] } })).returnRequest;
+    const attempts = await Promise.all([submit(), submit()]);
+    const accepted = attempts.filter((x) => x.return);
+    assert.equal(accepted.length, 1);
+    const lookup = `query($id: ID!) { node(id: $id) { ... on ReturnLineItem { fulfillmentLineItem { id } } } }`;
+    const id = accepted[0].return.returnLineItems.nodes[0].id;
+    assert.equal((await gql(lookup, { id }, reader)).node.fulfillmentLineItem.id, item.fulfillmentLineItemId);
+    assert.ok((await client(assigned).request(lookup, { variables: { id } })).errors);
+    const cancel = await w.admin("POST", `/fulfillments/${fulfillment.id}/cancel`, { expectedVersion: fulfillment.version });
+    assert.equal(cancel.status, 409);
+    assert.deepEqual(await remaining(), [second]);
+    const otherLine = { fulfillmentLineItemId: second.fulfillmentLineItem.id, quantity: 2 };
+    const other = (await gql(create, { input: { orderId, returnLineItems: [otherLine] } })).returnCreate;
+    assert.deepEqual(other.userErrors, []);
+    assert.deepEqual(await remaining(), []);
+    assert.deepEqual(await w.violations(), []);
+  });
+
+  test("an unshipped cancellation consumes order capacity without using the shipped unit", async () => {
+    const { order, orderId, orderLineId, item } = await shipped(2, 1);
+    await w.ok("POST", `/orders/${order.number}/refunds`, {
+      refundLineItems: [{ lineItemId: orderLineId, quantity: 1, restockType: "CANCEL" }],
+    }, 201);
+    const groups = (await gql(available, { orderId })).returnableFulfillments.nodes;
+    assert.equal(groups[0].returnableFulfillmentLineItems.nodes[0].quantity, 1);
+    const result = (await gql(request, { input: { orderId, returnLineItems: [item] } })).returnRequest;
+    assert.deepEqual(result.userErrors, []);
     assert.deepEqual((await gql(available, { orderId })).returnableFulfillments.nodes, []);
-    const response = (await gql(request, { input: { orderId, returnLineItems: [item] } })).returnRequest;
-    assert.equal(response.return, null);
-    assert.equal(response.userErrors[0].code, "NOT_FOUND");
+    assert.deepEqual(await w.violations(), []);
+  });
+
+  test("a recent shipment never renews an expired shipment and an unassigned claim hides split stock", async () => {
+    const { order, orderId, item, send } = await shipped(2, 1);
+    await w.t.pool.query("update base.cm__fulfillments set created_at=now()-interval '35 days' where order_id=$1", [order.id]);
+    await send(1);
+    const groups = (await gql(available, { orderId })).returnableFulfillments.nodes;
+    assert.equal(groups.length, 1);
+    const latest = groups[0].returnableFulfillmentLineItems.nodes[0].fulfillmentLineItem.id;
+    assert.notEqual(latest, item.fulfillmentLineItemId);
+    const submit = async (fulfillmentLineItemId: string) => (await gql(request, {
+      input: { orderId, returnLineItems: [{ fulfillmentLineItemId, quantity: 1 }] },
+    })).returnRequest;
+    assert.match((await submit(item.fulfillmentLineItemId)).userErrors[0].message, /return window/i);
+    assert.deepEqual((await submit(latest)).userErrors, []);
+    await w.t.pool.query("update base.cm__return_lines set fulfillment_id=null where order_id=$1", [order.id]);
+    await w.t.pool.query("update base.cm__fulfillments set created_at=now() where order_id=$1", [order.id]);
+    assert.deepEqual((await gql(available, { orderId })).returnableFulfillments.nodes, []);
+    assert.equal((await submit(latest)).return, null);
+  });
+
+  test("returnCalculate quotes fees and tax without reserving units and matches the committed request", async () => {
+    const { order, orderId, item } = await shipped(1, 1);
+    const input = {
+      orderId, returnLineItems: [{ ...item, restockingFee: { percentage: 12.5 } }],
+      returnShippingFee: { amount: { amount: "1.25", currencyCode: "CAD" } },
+    };
+    const quote = `query($input: CalculateReturnInput!) { returnCalculate(input: $input) {
+      id returnShippingFee { amountSet { shopMoney { amount currencyCode } } taxAmountSet { shopMoney { amount } } }
+      returnLineItems { fulfillmentLineItem { id } quantity subtotalSet { shopMoney { amount } }
+        totalTaxSet { shopMoney { amount } } restockingFee { percentage amountSet { shopMoney { amount } } } }
+    } }`;
+    assert.equal((await gql(quote, { input }, outsider)).returnCalculate, null);
+    assert.equal((await gql(quote, { input }, assigned)).returnCalculate, null);
+    const invalid = { ...input, returnLineItems: [{ ...item, quantity: 0 }] };
+    assert.equal((await gql(quote, { input: invalid }, assigned)).returnCalculate, null);
+    const overflow = { ...input, returnShippingFee: { amount: { amount: "92233720368547758.08", currencyCode: "CAD" } } };
+    assert.ok((await client(reader).request(quote, { variables: { input: overflow } })).errors);
+    const rejected = (await gql(request, { input: overflow })).returnRequest;
+    assert.match(rejected.userErrors[0].message, /exceeds the supported amount/);
+    const result = (await gql(quote, { input }, reader)).returnCalculate;
+    const [line] = result.returnLineItems;
+    assert.equal(line.fulfillmentLineItem.id, item.fulfillmentLineItemId);
+    assert.equal(line.quantity, 1);
+    assert.equal(line.subtotalSet.shopMoney.amount, "20.0");
+    assert.equal(line.totalTaxSet.shopMoney.amount, "0.0");
+    assert.equal(line.restockingFee.amountSet.shopMoney.amount, "2.5");
+    assert.deepEqual(result.returnShippingFee.amountSet.shopMoney, { amount: "1.25", currencyCode: "CAD" });
+    assert.equal(result.returnShippingFee.taxAmountSet.shopMoney.amount, "0.0");
+    assert.deepEqual((await gql(quote, { input }, reader)).returnCalculate, result);
+    assert.equal((await w.t.pool.query("select id from base.cm__returns where order_id=$1", [order.id])).rowCount, 0);
+    const commit = `mutation($input: ReturnRequestInput!) { returnRequest(input: $input) {
+      return { returnShippingFees { amountSet { shopMoney { amount currencyCode } } }
+        returnLineItems(first: 1) { nodes { ... on ReturnLineItem { restockingFee { percentage amountSet { shopMoney { amount } } } } } } }
+      userErrors { message }
+    } }`;
+    const actual = (await gql(commit, { input })).returnRequest;
+    assert.deepEqual(actual.userErrors, []);
+    assert.deepEqual(actual.return.returnShippingFees[0].amountSet, result.returnShippingFee.amountSet);
+    assert.deepEqual(actual.return.returnLineItems.nodes[0].restockingFee, line.restockingFee);
+    assert.ok((await client(reader).request(quote, { variables: { input } })).errors);
   });
 
   test("the shop's policy profile exposes its actual return window and enforces policy scope", async () => {

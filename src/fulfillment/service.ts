@@ -21,6 +21,7 @@ import type { Input, OrderRow } from "../orders/common.ts";
 import { move, perVariant, takeForFulfillment } from "../orders/stock.ts";
 import { heldRanked, readSnapshot, foLineStates, syncFulfillmentOrders } from "./orders.ts";
 import type { FoLineState, FoRow, Snapshot } from "./orders.ts";
+import { activeReturnLines } from "../orders/return-refund-balance.ts";
 import { ACTIVE_FULFILLMENT, lineStates, refreshFulfillmentState } from "../orders/state.ts";
 import { detectCarrier, resolveTracking } from "./carriers.ts";
 import { appendEvent, EMPTY_EVENT, MAILED_STATUSES } from "./events.ts";
@@ -390,7 +391,19 @@ export async function cancelFulfillment(tx: Tx, orgId: string, id: string, expec
   const lines = await tx.select({ orderLineId: fulfillmentLines.orderLineId, quantity: fulfillmentLines.quantity }).from(fulfillmentLines)
     .where(and(eq(fulfillmentLines.orgId, orgId), eq(fulfillmentLines.fulfillmentId, id)));
   const states = await lineStates(tx, orgId, order.id);
-  const returnable = new Map(states.map((state) => [state.line.id, state.returnable]));
+  // An identical unit in another shipment cannot stand in for a unit claimed on this one.
+  const reserved = new Map<string, number>();
+  for (const { line } of await activeReturnLines(tx, orgId, order.id)) {
+    if (line.fulfillmentId === id) {
+      throw new WriteError(409, "This fulfillment includes units already reserved or restocked by a return or refund");
+    }
+    reserved.set(line.orderLineId, (reserved.get(line.orderLineId) ?? 0) + line.quantity);
+  }
+  // An order-line request can span shipments. Leave enough units to cover it,
+  // without counting the same restocked units against the order twice.
+  const returnable = new Map(states.map((state) => [
+    state.line.id, Math.min(state.returnable, state.fulfilled - (reserved.get(state.line.id) ?? 0)),
+  ]));
   for (const line of lines) {
     if (line.quantity > (returnable.get(line.orderLineId) ?? 0)) {
       throw new WriteError(409, "This fulfillment includes units already reserved or restocked by a return or refund");

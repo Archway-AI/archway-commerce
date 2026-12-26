@@ -1,20 +1,22 @@
-import { and, asc, desc, eq, gte } from "drizzle-orm";
+import { and, asc, eq, gte } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { UserError } from "../admin/input.ts";
 import { ordersCutoff } from "../apps/guard.ts";
+import { withTx } from "../db/client.ts";
+import { subtractMinor } from "../money/money.ts";
 import { fulfillments, orderLines, orders, products, returnLines, returns, shops } from "../db/schema.ts";
 import { inboundGid, iso } from "../format.ts";
 import { shownBody } from "../governance/run.ts";
 import { fenceRefusal } from "../orders/fence.ts";
 import { orderLineColumns } from "../orders/state.ts";
-import { evaluateOrderReturnEligibility, loadReturnPolicy } from "../returns/policy.ts";
+import { evaluateOrderReturnEligibility, loadReturnPolicy, returnWindowStatus } from "../returns/policy.ts";
 import { allReasonDefinitions, reasonDefinitionOf, reasonOfDefinitionId } from "../returns/reasons.ts";
 import {
-  checkedRequestPlan, parseRequestBody, returnClaims, returnName, shippedReturnLines,
+  calculateReturn, checkedRequestPlan, parseRequestBody, shipmentStock, returnClaims, returnName, shippedReturnLines,
   type OrderRow, type ReturnLineRow, type ReturnRow,
 } from "../returns/store.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
-import { adminGid, derivedLegacyId, parseAdminGid, parseTypedGid } from "./gids.ts";
+import { adminGid, derivedLegacyId, orderMoney, parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
 import { emptyConnection, paginate, type Connection, type PageArgs } from "./paging.ts";
 import { findOrderByGid, loadFulfillmentNode, orderNode } from "./queries.ts";
@@ -49,11 +51,33 @@ async function visibleReturn(ctx: AdminGraphqlCtx, gid: string) {
   return row ?? null;
 }
 
-function lineNode(ret: ReturnRow, line: ReturnLineRow) {
+function visibleShipmentIds(ctx: AdminGraphqlCtx, order: OrderRow) {
+  const location = ctx.credential.app?.scopes.has("read_orders") ? undefined : shipmentLocationScope(ctx, fulfillments.locationId);
+  if (!location) return null;
+  return once(ctx, `visible-return-shipments:${order.id}`, async () => {
+    const visible = await ctx.db.select({ id: fulfillments.id }).from(fulfillments)
+      .where(and(eq(fulfillments.orgId, ctx.orgId), eq(fulfillments.orderId, order.id), location));
+    return new Set(visible.map((row) => row.id));
+  });
+}
+
+function lineNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow, line: ReturnLineRow) {
   return {
     __typename: "ReturnLineItem",
     id: adminGid("ReturnLineItem", line.id),
     createdAt: iso(ret.createdAt),
+    fulfillmentLineItem: async () => {
+      const visible = await visibleShipmentIds(ctx, order);
+      if (!line.fulfillmentId || (visible && !visible.has(line.fulfillmentId))) {
+        throw new GraphQLError("The original fulfillment line is unavailable", { extensions: { code: "NOT_FOUND" } });
+      }
+      return (await loadFulfillmentNode(ctx, order, line.fulfillmentId))?.fulfillmentLineByOrderLine(line.orderLineId);
+    },
+    restockingFee: Number(line.restockingFeePercent) > 0 ? {
+      id: adminGid("RestockingFee", line.id),
+      percentage: Number(line.restockingFeePercent),
+      amountSet: orderMoney(order)(line.restockingFeeMinor),
+    } : null,
     quantity: line.quantity,
     customerNote: line.customerNote,
     returnReasonNote: line.customerNote ?? "",
@@ -74,12 +98,16 @@ function returnNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow) {
     order: () => orderNode(ctx, order),
     status: ret.status.toUpperCase(),
     createdAt: iso(ret.createdAt),
+    returnShippingFees: ret.returnShippingFeeMinor > 0n ? [{
+      id: adminGid("ReturnShippingFee", ret.id),
+      amountSet: orderMoney(order)(ret.returnShippingFeeMinor),
+    }] : [],
     closedAt: ret.closedAt && iso(ret.closedAt),
     requestApprovedAt: ret.approvedAt && iso(ret.approvedAt),
     decline: ret.declineReason && { reason: ret.declineReason.toUpperCase(), note: ret.declineNote },
     totalQuantity: async () => (await lines()).reduce((sum, l) => sum + l.quantity, 0),
     returnLineItems: async (args: PageArgs & { processingStatus?: "PROCESSED" | "PROCESSABLE" | null }) => {
-      const rows = (await lines()).map((line) => lineNode(ret, line))
+      const rows = (await lines()).map((line) => lineNode(ctx, order, ret, line))
         .filter((line) => !args.processingStatus || (args.processingStatus === "PROCESSED" ? line.processedQuantity : line.processableQuantity) > 0);
       return paginate("ReturnLineItem", rows, (line) => line.id, args);
     },
@@ -111,41 +139,35 @@ type Shipment = { id: string; createdAt: Date; lines: { orderLineId: string; qua
 function returnable(ctx: AdminGraphqlCtx, order: OrderRow) {
   return once(ctx, `returnable:${order.id}`, async () => {
     if (await fenceRefusal(ctx.db, order, "return")) return [];
-    const location = ctx.credential.app?.scopes.has("read_orders") ? undefined : shipmentLocationScope(ctx, fulfillments.locationId);
-    const [shipments, policy, { claimed }, rows, visible] = await Promise.all([
+    const [shipments, policy, claims, rows, visibleIds] = await Promise.all([
       shippedReturnLines(ctx.db, ctx.orgId, order.id),
       loadReturnPolicy(ctx.db, ctx.orgId),
       returnClaims(ctx.db, ctx.orgId, order.id),
       ctx.db.select({ line: orderLineColumns, isFinalSale: products.isFinalSale, tags: products.tags })
         .from(orderLines).leftJoin(products, and(eq(products.orgId, orderLines.orgId), eq(products.id, orderLines.productId)))
         .where(and(eq(orderLines.orgId, ctx.orgId), eq(orderLines.orderId, order.id))),
-      location ? ctx.db.select({ id: fulfillments.id }).from(fulfillments)
-        .where(and(eq(fulfillments.orgId, ctx.orgId), eq(fulfillments.orderId, order.id), eq(fulfillments.status, "success"), location)) : null,
+      visibleShipmentIds(ctx, order),
     ]);
-    // Resolve split shipments across the whole order before restricting which locations this app can see.
-    const visibleIds = visible && new Set(visible.map(row => row.id));
+    const now = new Date();
+    const remaining = shipmentStock(shipments, claims, order, policy, now);
     const productsById = new Map<string, { isFinalSale: boolean; tags: string[] }>();
     const lines = [];
     for (const { line, isFinalSale, tags } of rows) {
-      const shipped = shipments.get(line.id);
-      if (!shipped || (visibleIds && !visibleIds.has(shipped.fulfillmentId))) continue;
       if (line.taxRecoveryState === "pending" || line.taxRecoveryState === "review") continue;
       if (line.productId && isFinalSale !== null) productsById.set(line.productId, { isFinalSale, tags: tags ?? [] });
-      lines.push({ ...line, editedQuantity: Math.min(line.editedQuantity ?? line.quantity, shipped.quantity) });
+      lines.push(line);
     }
-    const [latest] = await ctx.db.select({ at: fulfillments.createdAt }).from(fulfillments)
-      .where(and(eq(fulfillments.orgId, ctx.orgId), eq(fulfillments.orderId, order.id), eq(fulfillments.status, "success")))
-      .orderBy(desc(fulfillments.createdAt)).limit(1);
     const eligibility = evaluateOrderReturnEligibility({
-      order, policy, lines, productsById, latestFulfilledAt: latest?.at ?? null,
-      returnedByLineId: new Map(Array.from(claimed, ([id, claim]) => [id, claim.used])),
+      order, policy, lines, productsById, now, latestFulfilledAt: shipments.at(-1)?.createdAt ?? null,
+      returnedByLineId: new Map(Array.from(claims.claimed, ([id, claim]) => [id, claim.used])),
     });
     const allowed = new Map(eligibility.lines.filter((line) => line.returnable).map((line) => [line.orderLineId, line.remainingQuantity]));
     const groups = new Map<string, Shipment>();
-    for (const row of shipments.values()) {
-      if (!row) continue;
-      const quantity = allowed.get(row.orderLineId);
-      if (!quantity) continue;
+    for (const row of shipments) {
+      if (visibleIds && !visibleIds.has(row.fulfillmentId)) continue;
+      if (!returnWindowStatus(order.placedAt, row.createdAt, policy, now).withinWindow) continue;
+      const quantity = Math.min(allowed.get(row.orderLineId) ?? 0, remaining.get(row.orderLineId)!.remaining.get(row.fulfillmentId)!);
+      if (quantity <= 0) continue;
       let group = groups.get(row.fulfillmentId);
       if (!group) {
         group = { id: row.fulfillmentId, createdAt: row.createdAt, lines: [] };
@@ -196,7 +218,51 @@ function defaultProfile(ctx: AdminGraphqlCtx) {
   });
 }
 
+async function previewReturn(ctx: AdminGraphqlCtx, input: StartInput) {
+  try {
+    const { order, plan } = await returnPlan(ctx, null, input);
+    const estimate = await withTx(ctx.db, async (tx) => {
+      const [current] = await tx.select().from(orders)
+        .where(and(eq(orders.orgId, ctx.orgId), eq(orders.id, order.id)));
+      if (!current) return null;
+      return calculateReturn(tx, current, plan);
+    }, { orgId: ctx.orgId, accessMode: "read only", isolationLevel: "repeatable read" });
+    if (!estimate) return null;
+    const money = orderMoney(order);
+    const id = derivedLegacyId(JSON.stringify(plan));
+    return {
+      id: adminGid("CalculatedReturn", id),
+      returnLineItems: estimate.computedLines.map((line, index) => {
+        const key = derivedLegacyId(`${id}:${index}`);
+        return {
+          id: adminGid("CalculatedReturnLineItem", key),
+          quantity: line.quantity,
+          fulfillmentLineItem: async () => (await loadFulfillmentNode(ctx, order, line.fulfillmentId!))?.fulfillmentLineByOrderLine(line.orderLineId),
+          subtotalSet: money(subtractMinor(line.creditMinor, line.creditTaxMinor)),
+          totalTaxSet: money(line.creditTaxMinor),
+          restockingFee: line.restockingFeePercent > 0 ? {
+            id: adminGid("CalculatedRestockingFee", key),
+            percentage: line.restockingFeePercent,
+            amountSet: money(line.restockingFeeMinor),
+          } : null,
+        };
+      }),
+      returnShippingFee: estimate.returnShippingFeeMinor > 0n ? {
+        id: adminGid("CalculatedReturnShippingFee", id),
+        amountSet: money(estimate.returnShippingFeeMinor),
+        // The native shipping fee is a fixed deduction and carries no separate tax.
+        taxAmountSet: money(0n),
+      } : null,
+    };
+  } catch (error) {
+    if (!(error instanceof UserError)) throw error;
+    if (error.status === 404) return null;
+    throw new GraphQLError(error.message, { extensions: { code: "BAD_USER_INPUT", field: error.field } });
+  }
+}
+
 export const returnQueryResolvers = {
+  returnCalculate: (_: unknown, args: { input: StartInput }, ctx: AdminGraphqlCtx) => previewReturn(ctx, args.input),
   returnPolicyProfile: async (_: unknown, args: { id: string }, ctx: AdminGraphqlCtx) => {
     const profile = await defaultProfile(ctx);
     return profile?.id === inboundGid(args.id) ? profile : null;
@@ -238,11 +304,11 @@ export async function resolveReturnNode(ctx: AdminGraphqlCtx, rawId: string) {
       const lineId = parseTypedGid(rawId, "ReturnLineItem");
       if (lineId?.kind !== "uuid") return null;
       const since = ordersCutoff(ctx.credential);
-      const [row] = await ctx.db.select({ line: returnLines, ret: returns }).from(returnLines)
+      const [row] = await ctx.db.select({ line: returnLines, ret: returns, order: orders }).from(returnLines)
         .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
         .innerJoin(orders, and(eq(orders.orgId, returns.orgId), eq(orders.id, returns.orderId)))
         .where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.id, lineId.id), since ? gte(orders.createdAt, since) : undefined));
-      return row ? lineNode(row.ret, row.line) : null;
+      return row ? lineNode(ctx, row.order, row.ret, row.line) : null;
     }
     default: return null;
   }
@@ -264,28 +330,39 @@ type StartInput = {
 };
 type DecisionInput = { id: string; notifyCustomer?: boolean | null; declineReason?: string; declineNote?: string | null };
 
-async function returnPlan(ctx: AdminGraphqlCtx, action: Action, input: StartInput) {
+async function returnPlan(ctx: AdminGraphqlCtx, action: Action | null, input: StartInput) {
   const order = await findOrderByGid(ctx, input.orderId);
   if (!order) throw new UserError(404, "Order not found", { field: "orderId", code: "NOT_FOUND" });
   // Another shipment may have split the line since the original request. Recover only the
   // caller's shipment identities so governance can compare the freshly parsed input on retry.
-  const prior = await findPriorGovRequest(ctx, action);
+  const prior = action ? await findPriorGovRequest(ctx, action) : null;
   const recorded = prior ? checkedRequestPlan(prior.plan) : null;
   const shipments = recorded?.orderId === order.id
     ? recorded.lines
     : (await shippedReturnLines(ctx.db, ctx.orgId, order.id)).values();
+  // A write_returns app can submit a known ID. A preview is a read and follows location grants.
+  const visible = action ? null : await visibleShipmentIds(ctx, order);
   const byGid = new Map<string, { fulfillmentId: string; orderLineId: string }>();
   for (const row of shipments) {
-    if (!row?.fulfillmentId) continue;
+    if (!row?.fulfillmentId || (visible && !visible.has(row.fulfillmentId))) continue;
     const id = adminGid("FulfillmentLineItem", derivedLegacyId(`${row.fulfillmentId}:${row.orderLineId}`));
     if (byGid.has(id)) throw new UserError(409, "Ambiguous fulfillment line", { field: "returnLineItems" });
     byGid.set(id, { fulfillmentId: row.fulfillmentId, orderLineId: row.orderLineId });
   }
+  if (!input.returnLineItems?.length) throw new UserError(400, "Specify at least one return line", { field: "returnLineItems" });
+  const selected = new Map<string, string>();
   const returnLineItems = input.returnLineItems.map((line, i) => {
     const row = byGid.get(inboundGid(line.fulfillmentLineItemId));
     if (!row) throw new UserError(404, "Expected a unique successful fulfillment line on this order", {
       field: `returnLineItems[${i}].fulfillmentLineItemId`, code: "NOT_FOUND",
     });
+    const previous = selected.get(row.orderLineId);
+    if (previous && previous !== row.fulfillmentId) {
+      throw new UserError(400, "Submit a separate return for each shipment of the same order line", {
+        field: `returnLineItems[${i}].fulfillmentLineItemId`,
+      });
+    }
+    selected.set(row.orderLineId, row.fulfillmentId);
     const id = line.returnReasonDefinitionId;
     const reason = id == null ? "unknown" : reasonOfDefinitionId(id);
     if (!reason || (id != null && reasonDefinitionOf(reason)?.id !== inboundGid(id))) {
@@ -295,7 +372,7 @@ async function returnPlan(ctx: AdminGraphqlCtx, action: Action, input: StartInpu
   });
   const plan = parseRequestBody(order.id, { ...input, returnLineItems }, { source: "admin" });
   for (const [i, line] of plan.lines.entries()) line.fulfillmentId = returnLineItems[i].fulfillmentId;
-  return plan;
+  return { order, plan };
 }
 
 const codes = new Set(["INVALID", "NOT_FOUND", "INVALID_STATE", "PENDING_APPROVAL", "GOVERNANCE_DENIED"]);
@@ -318,7 +395,7 @@ async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartIn
   try {
     let params;
     if ("orderId" in input) {
-      params = { plan: await returnPlan(ctx, action, input) };
+      params = { plan: (await returnPlan(ctx, action, input)).plan };
     } else {
       if (input.notifyCustomer) throw new UserError(400, "Customer notification is unavailable", { field: "notifyCustomer" });
       const target = await visibleReturn(ctx, input.id);
