@@ -40,6 +40,17 @@ test("a frozen payment has no capacity and unallocated minor units never disappe
   });
 });
 
+test("compact refund requests preserve unknown fields for the engine to reject", () => {
+  for (const patch of [
+    { extraMinor: "1" },
+    { payments: [{ ...split.payments[0], extraMinor: "1" }] },
+    { credits: [{ ...split.credits[0], extraMinor: "1" }] },
+    { prior: [{ creditId: "front", amountMinor: "1", extraMinor: "1" }] },
+  ]) {
+    assert.throws(() => allocateRefund({ ...split, ...patch }), { name: "PricingError", code: "INVALID_REQUEST" });
+  }
+});
+
 test("ambiguous or invalid payment data fails closed before any allocation", () => {
   for (const patch of [
     { payments: [...split.payments, split.payments[0]] },

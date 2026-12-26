@@ -335,11 +335,11 @@ let instance: Exports | undefined;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-function callEngine(operation: "price" | "allocate_refund", request: EngineRequest | RefundRequest): unknown {
+function callEngine(operation: "price" | "allocate_refund", payload: unknown): unknown {
   const wasm = (instance ??= new WebAssembly.Instance(compiled, {}).exports as unknown as Exports);
   let answer: unknown;
   try {
-    const input = encoder.encode(JSON.stringify(toWire(request)));
+    const input = encoder.encode(JSON.stringify(payload));
     const ptr = wasm.alloc(input.length);
     new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
     const out = wasm[operation](ptr, input.length);
@@ -359,7 +359,7 @@ function callEngine(operation: "price" | "allocate_refund", request: EngineReque
 
 /** Runs the engine. Throws PricingError when the engine refuses the request. */
 export function priceRequest(request: EngineRequest): EngineResponse {
-  return response(callEngine("price", request)) as EngineResponse;
+  return response(callEngine("price", toWire(request))) as EngineResponse;
 }
 
 export type RefundRequest = {
@@ -377,9 +377,31 @@ export type RefundRequest = {
 
 type RefundPlan = { legs: { index: number; amountMinor: bigint }[]; restMinor: bigint };
 
+// Serde accepts the fields in crates/pricing/src/refund.rs declaration order.
+// Only compact fixed shapes. Prior reversals have optional fields and stay named.
+// Keep unknown fields intact for Rust's deny_unknown_fields checks.
+const requestFields = ["amountMinor", "preferredMinor", "payments", "credits", "prior"];
+const paymentFields = ["paymentIntent", "own", "roomMinor", "edits"];
+const creditFields = ["id", "sourceEditId", "amountMinor", "taxMinor"];
+function refundWire(request: RefundRequest) {
+  if (!exactly(request, requestFields) || !Array.isArray(request.payments) || !Array.isArray(request.credits)) return toWire(request);
+  return [
+    toWire(request.amountMinor), toWire(request.preferredMinor),
+    request.payments.map(p => exactly(p, paymentFields) ? [p.paymentIntent, p.own, toWire(p.roomMinor), toWire(p.edits)] : toWire(p)),
+    request.credits.map(c => exactly(c, creditFields) ? [c.id, c.sourceEditId, toWire(c.amountMinor), toWire(c.taxMinor)] : toWire(c)),
+    toWire(request.prior),
+  ];
+}
+
 /** The index identifies a payment in the supplied, ordered list. */
 export function allocateRefund(request: RefundRequest): RefundPlan {
-  return fromWire(callEngine("allocate_refund", request)) as RefundPlan;
+  const answer = callEngine("allocate_refund", refundWire(request)) as {
+    legs: { index: number; amount_minor: string }[]; rest_minor: string;
+  };
+  return {
+    legs: answer.legs.map(leg => ({ index: leg.index, amountMinor: BigInt(leg.amount_minor) })),
+    restMinor: BigInt(answer.rest_minor),
+  };
 }
 
 /** Unix seconds for a Date, the way the engine counts time. */
