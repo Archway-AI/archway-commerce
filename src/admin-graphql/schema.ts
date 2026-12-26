@@ -15,6 +15,9 @@ import { GovernanceError } from "../governance/port.ts";
 import { validateIdempotencyKey } from "../governance/http.ts";
 import { installScopeGuard } from "../apps/guard.ts";
 import { SHOP_OWN_TYPES, shouldRedactField } from "../governance/pii.ts";
+import { draftOrderMutationResolvers, draftOrderQueryResolvers } from "./draft-orders.ts";
+import { editorialMutationResolvers, editorialQueryResolvers } from "./editorial.ts";
+import { navigationMutationResolvers, navigationQueryResolvers } from "./navigation.ts";
 import { appMutationResolvers, appQueryResolvers } from "./apps.ts";
 import { bulkOperationMutationResolvers, bulkOperationQueryResolvers } from "./bulk-operations.ts";
 import { customerCollectionMutationResolvers } from "./customer-collection.ts";
@@ -42,6 +45,7 @@ export const adminFieldResolver = (source: any, args: any, ctx: AdminGraphqlCtx,
 };
 
 const personalProjections: Readonly<Record<string, readonly string[]>> = {
+  DraftOrder: ["email", "customer", "note2", "shippingAddress", "billingAddress"],
   Order: ["statusPageUrl", "metafield"],
   Customer: ["displayName", "defaultEmailAddress", "defaultPhoneNumber", "addressesV2"],
   MailingAddress: ["formatted", "name"],
@@ -111,6 +115,9 @@ function mutationContext(ctx: AdminGraphqlCtx, info: GraphQLResolveInfo): AdminG
 let schemaPromise: Promise<GraphQLSchema> | undefined;
 
 export const adminMutationResolvers = {
+  ...draftOrderMutationResolvers,
+  ...editorialMutationResolvers,
+  ...navigationMutationResolvers,
   ...mutationResolvers, ...appMutationResolvers, ...customerCollectionMutationResolvers,
   ...discountMetafieldMutationResolvers, ...fulfillmentHoldMutationResolvers, ...fulfillmentServiceMutationResolvers, ...subscriptionDraftMutationResolvers,
   ...metaobjectMutationResolvers, ...translationMutationResolvers, ...subscriptionLifecycleMutationResolvers, ...subscriptionBillingMutationResolvers, ...redeemCodeMutationResolvers, ...sellingPlanGroupMutationResolvers, ...bulkOperationMutationResolvers,
@@ -130,7 +137,7 @@ export function adminGraphqlSchema(): Promise<GraphQLSchema> {
         known[fieldName].resolve = resolve;
       }
     };
-    attach("QueryRoot", { ...queryResolvers, ...appQueryResolvers, ...fulfillmentServiceQueryResolvers, ...discountQueryResolvers, ...subscriptionQueryResolvers, ...subscriptionDraftQueryResolvers,
+    attach("QueryRoot", { ...queryResolvers, ...navigationQueryResolvers, ...editorialQueryResolvers, ...draftOrderQueryResolvers, ...appQueryResolvers, ...fulfillmentServiceQueryResolvers, ...discountQueryResolvers, ...subscriptionQueryResolvers, ...subscriptionDraftQueryResolvers,
       ...subscriptionBillingQueryResolvers, ...redeemCodeQueryResolvers, ...sellingPlanGroupQueryResolvers, ...metaobjectQueryResolvers, ...translationQueryResolvers, ...bulkOperationQueryResolvers });
     // Each root mutation starts with an empty per-request memo, so none answers from what an earlier one in the same request read before it wrote.
     attach("Mutation", Object.fromEntries(Object.entries(adminMutationResolvers).map(([name, resolve]) =>

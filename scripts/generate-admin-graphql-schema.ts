@@ -7,6 +7,8 @@
 //   node scripts/generate-admin-graphql-schema.ts --input /tmp/shopify-admin-2026-10-full.json
 //   node scripts/generate-admin-graphql-schema.ts                 # fetches shopify.dev proxy live
 //   node scripts/generate-admin-graphql-schema.ts --input ... --check
+import { editorialFields, editorialInputs } from "./editorial-contract.ts";
+import { draftOrderFields, draftOrderInputs } from "./draft-orders-contract.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { buildClientSchema, DEFAULT_DEPRECATION_REASON, getIntrospectionQuery, printSchema, validateSchema } from "graphql";
@@ -18,7 +20,13 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 
 /** Explicit field allowlists for root and domain types. Connection, Edge, Input, Enum, Scalar and small value types keep their fields. */
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
+  ...editorialFields,
+  ...draftOrderFields,
+  Menu: ["handle", "id", "items", "title"],
   QueryRoot: [
+    "article", "articleAuthors", "articleTags", "articles", "blog", "blogs", "blogsCount", "page", "pages", "pagesCount",
+    "draftOrder", "draftOrders", "draftOrdersCount", "menu", "menus", "urlRedirect", "urlRedirects", "urlRedirectsCount",
+    "productTags", "productTypes", "productVendors",
     "publicApiVersions", "shop", "products", "product", "productByHandle", "collections", "collection",
     "productVariant", "productVariants", "productVariantsCount", "productsCount", "collectionsCount",
     "orders", "order", "ordersCount", "customers", "customer", "customersCount", "locationsCount",
@@ -58,6 +66,9 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   TranslatableResource: ["resourceId", "translatableContent", "translations"],
   Translation: ["key", "locale", "outdated", "updatedAt", "value"],
   Mutation: [
+    "articleCreate", "articleUpdate", "articleDelete", "pageCreate", "pageUpdate", "pageDelete", "blogCreate", "blogUpdate", "blogDelete",
+    "draftOrderCreate", "draftOrderUpdate", "draftOrderDelete",
+    "menuCreate", "menuUpdate", "menuDelete", "urlRedirectCreate", "urlRedirectUpdate", "urlRedirectDelete",
     "metaobjectCreate", "metaobjectUpdate", "metaobjectUpsert", "metaobjectDelete",
     "metaobjectDefinitionCreate", "metaobjectDefinitionUpdate", "metaobjectDefinitionDelete",
     "translationsRegister", "translationsRemove",
@@ -315,6 +326,8 @@ function allowedFields(type: IntrospectionObjectType | IntrospectionInterfaceTyp
 // Exclude unsupported writes before following input references, so validation rejects
 // a mixed request as a whole instead of applying just the fields we understand.
 const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
+  ...editorialInputs,
+  ...draftOrderInputs,
   MetaobjectAccessInput: ["storefront"],
   MetaobjectCapabilityCreateInput: ["publishable"],
   MetaobjectCapabilityUpdateInput: ["publishable"],
@@ -398,6 +411,8 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
     });
   }
   for (const enumName of [
+    "ArticleCreateUserErrorCode", "ArticleUpdateUserErrorCode", "ArticleDeleteUserErrorCode", "PageCreateUserErrorCode", "PageUpdateUserErrorCode", "PageDeleteUserErrorCode", "BlogCreateUserErrorCode", "BlogUpdateUserErrorCode", "BlogDeleteUserErrorCode",
+    "MenuCreateUserErrorCode", "MenuUpdateUserErrorCode", "MenuDeleteUserErrorCode", "UrlRedirectErrorCode",
     "InventoryAdjustQuantitiesUserErrorCode", "InventoryMoveQuantitiesUserErrorCode",
     "ProductVariantsBulkUpdateUserErrorCode", "InventorySetQuantitiesUserErrorCode",
     "DiscountErrorCode", "MetafieldsSetUserErrorCode", "FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode",

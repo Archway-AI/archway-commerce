@@ -18,6 +18,11 @@ import { FULFILLMENT_ORDER_WRITE_SCOPES, satisfies } from "./scopes.ts";
 
 export const ACCESS_SCOPES_DOC = "https://shopify.dev/api/usage/access-scopes";
 
+const CONTENT = ["read_content", "read_online_store_pages"] as const;
+const WRITE_CONTENT = ["write_content", "write_online_store_pages"] as const;
+const DRAFT_ORDERS = ["read_draft_orders"] as const;
+const NAVIGATION = ["read_online_store_navigation"] as const;
+const WRITE_NAVIGATION = ["write_online_store_navigation"] as const;
 const PRODUCTS = ["read_products"] as const;
 const CUSTOMERS = ["read_customers"] as const;
 const DISCOUNTS = ["read_discounts"] as const;
@@ -38,6 +43,11 @@ const OPEN: readonly string[] = [];
 
 /** The scopes an object type needs, or [] for a type any token may read. Every object type of the schema is listed (guard.test.ts checks). */
 export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
+  Page: CONTENT, Blog: CONTENT, Article: CONTENT, ArticleAuthor: CONTENT,
+  ArticleCreateUserError: OPEN, ArticleUpdateUserError: OPEN, ArticleDeleteUserError: OPEN, PageCreateUserError: OPEN, PageUpdateUserError: OPEN, PageDeleteUserError: OPEN, BlogCreateUserError: OPEN, BlogUpdateUserError: OPEN, BlogDeleteUserError: OPEN,
+  Menu: NAVIGATION, MenuItem: NAVIGATION, UrlRedirect: NAVIGATION,
+  MenuCreateUserError: OPEN, MenuUpdateUserError: OPEN, MenuDeleteUserError: OPEN, UrlRedirectUserError: OPEN,
+  DraftOrder: DRAFT_ORDERS, DraftOrderLineItem: DRAFT_ORDERS, DraftOrderAppliedDiscount: DRAFT_ORDERS,
   // products
   ProductVariantBarcode: PRODUCTS,
   Product: PRODUCTS, ProductVariant: PRODUCTS, ProductOption: PRODUCTS, ProductOptionValue: PRODUCTS, ProductPriceRangeV2: PRODUCTS,
@@ -96,6 +106,10 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
 
 /** What each mutation needs. The three fulfillment scopes are alternatives, as Shopify's are. */
 export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
+  articleCreate: WRITE_CONTENT, articleUpdate: WRITE_CONTENT, articleDelete: WRITE_CONTENT, pageCreate: WRITE_CONTENT, pageUpdate: WRITE_CONTENT, pageDelete: WRITE_CONTENT, blogCreate: WRITE_CONTENT, blogUpdate: WRITE_CONTENT, blogDelete: WRITE_CONTENT,
+  menuCreate: WRITE_NAVIGATION, menuUpdate: WRITE_NAVIGATION, menuDelete: WRITE_NAVIGATION,
+  urlRedirectCreate: WRITE_NAVIGATION, urlRedirectUpdate: WRITE_NAVIGATION, urlRedirectDelete: WRITE_NAVIGATION,
+  draftOrderCreate: ["write_draft_orders"], draftOrderUpdate: ["write_draft_orders"], draftOrderDelete: ["write_draft_orders"],
   metaobjectCreate: ["write_metaobjects"], metaobjectUpdate: ["write_metaobjects"], metaobjectUpsert: ["write_metaobjects"],
   metaobjectDelete: ["write_metaobjects"], metaobjectDefinitionCreate: ["write_metaobject_definitions"],
   metaobjectDefinitionUpdate: ["write_metaobject_definitions"], metaobjectDefinitionDelete: ["write_metaobject_definitions"],
@@ -191,9 +205,15 @@ type GrantCtx = { credential?: { app?: { scopes: ReadonlySet<string> } } };
 /** The scopes a field of `typeName` needs before it runs ([] for none). The guard below checks it as the field resolves; a bulk operation checks its inner query with it before the query is stored. */
 export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown>): readonly string[] {
   if (typeName === "Mutation") return MUTATION_NEEDS[field.name] ?? ["__unlisted_mutation__"];
+  // The owner field already checked access to this connection. Rechecking its wrappers would require product access on content.
+  if ((typeName === "MetafieldConnection" && field.name === "nodes") || (typeName === "MetafieldEdge" && field.name === "node")) return OPEN;
   // A Count does not identify the underlying resource, so enforce its scope before counting.
   if (typeName === "QueryRoot") {
     switch (field.name) {
+      case "productTags": case "productTypes": case "productVendors": return PRODUCTS;
+      case "articleTags": case "blogsCount": case "pagesCount": return CONTENT;
+      case "urlRedirectsCount": return NAVIGATION;
+      case "draftOrdersCount": return DRAFT_ORDERS;
       case "productsCount": case "productVariantsCount": case "collectionsCount": return PRODUCTS;
       case "ordersCount": return ORDERS;
       case "customersCount": return CUSTOMERS;
@@ -207,6 +227,7 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
   // An order's metafield follows order access. The personal-data guard also requires customer access.
   // metafieldsSet's payload holds only what the caller just wrote, each owner of which METAFIELD_WRITERS already checked.
   const need = typeName === "Order" && field.name === "metafield" ? ORDERS
+    : TYPE_NEEDS[typeName] === CONTENT && (field.name === "metafield" || field.name === "metafields") ? CONTENT
     : typeName === "MetafieldsSetPayload" && field.name === "metafields" ? OPEN
     : TYPE_NEEDS[returned.name] ?? OPEN;
   return need.length && sameScopes(need, TYPE_NEEDS[typeName] ?? OPEN) ? OPEN : need;

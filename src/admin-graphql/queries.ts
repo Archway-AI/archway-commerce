@@ -1,6 +1,9 @@
 // Query resolvers and domain-to-Shopify node mappers for the Admin GraphQL API.
 // Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
+import { resolveDraftOrderNode } from "./draft-orders.ts";
+import { resolveEditorialNode } from "./editorial.ts";
+import { resolveNavigationNode } from "./navigation.ts";
 import { resolveMetaobjectNode, resolveMetaobjectDefinitionNode } from "./metaobjects.ts";
 import { resolveBulkOperationNode } from "./bulk-operations.ts";
 import { publicApiVersions } from "../http/api-version.ts";
@@ -1436,6 +1439,9 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     // Shop/1 was this node's id before it took the shop's own (shopIdOf); a client that kept it still reaches the shop its key belongs to.
     case "Shop": return parsed.id === String(shopIdOf(ctx.orgId)) || parsed.id === "1" ? await shopNode(ctx) : null;
     case "Product": { const p = await findProductByGid(ctx, rawId); return p ? productNode(ctx, p) : null; }
+    case "DraftOrderLineItem": case "DraftOrder": return resolveDraftOrderNode(ctx, rawId);
+    case "Blog": case "Page": case "Article": return resolveEditorialNode(ctx, rawId);
+    case "Menu": case "UrlRedirect": return resolveNavigationNode(ctx, rawId);
     case "Metaobject": return resolveMetaobjectNode(ctx, rawId);
     case "MetaobjectDefinition": return resolveMetaobjectDefinitionNode(ctx, rawId);
     case "ProductVariant": return variantById(ctx, rawId);
@@ -1548,7 +1554,18 @@ async function matchingCollections(ctx: AdminGraphqlCtx, args: SearchPageArgs) {
   return filterAndSortCollections(rows, args.query, args.sortKey);
 }
 
+async function productValues(ctx: AdminGraphqlCtx, kind: "productTags" | "productTypes" | "productVendors", args: PageArgs) {
+  const value = kind === "productTags" ? sql<string>`unnest(${products.tags})`
+    : kind === "productTypes" ? sql<string>`${products.productType}` : sql<string>`${products.vendor}`;
+  const values = ctx.db.selectDistinct({ value: value.as("value") }).from(products).where(eq(products.orgId, ctx.orgId)).as("values");
+  const rows = await ctx.db.select().from(values).where(sql`${values.value} <> ''`).orderBy(values.value);
+  return paginate(kind, rows, (row) => row.value, args, (row) => row.value);
+}
+
 export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
+  productTags: (_p, args, ctx) => productValues(ctx, "productTags", args),
+  productTypes: (_p, args, ctx) => productValues(ctx, "productTypes", args),
+  productVendors: (_p, args, ctx) => productValues(ctx, "productVendors", args),
   publicApiVersions,
   shop: (_p, _a, ctx) => shopNode(ctx),
 

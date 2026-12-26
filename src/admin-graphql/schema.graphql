@@ -56,6 +56,178 @@ type AppUninstallPayload {
   userErrors: [AppUninstallAppUninstallError!]!
 }
 
+type Article implements Node {
+  author: ArticleAuthor
+  blog: Blog!
+  body: HTML!
+  createdAt: DateTime!
+  defaultCursor: String!
+  handle: String!
+  id: ID!
+  image: Image
+  isPublished: Boolean!
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
+  publishedAt: DateTime
+  summary: HTML
+  tags: [String!]!
+  title: String!
+  translations(locale: String!, marketId: ID): [Translation!]!
+  updatedAt: DateTime
+}
+
+type ArticleAuthor {
+  name: String!
+}
+
+type ArticleAuthorConnection {
+  edges: [ArticleAuthorEdge!]!
+  nodes: [ArticleAuthor!]!
+  pageInfo: PageInfo!
+}
+
+type ArticleAuthorEdge {
+  cursor: String!
+  node: ArticleAuthor!
+}
+
+input ArticleBlogInput {
+  title: String!
+}
+
+type ArticleConnection {
+  edges: [ArticleEdge!]!
+  nodes: [Article!]!
+  pageInfo: PageInfo!
+}
+
+input ArticleCreateInput {
+  blogId: ID
+  handle: String
+  body: HTML
+  summary: HTML
+  isPublished: Boolean
+  publishDate: DateTime
+  tags: [String!]
+  image: ArticleImageInput
+  title: String!
+  author: AuthorInput!
+}
+
+type ArticleCreatePayload {
+  article: Article
+  userErrors: [ArticleCreateUserError!]!
+}
+
+type ArticleCreateUserError {
+  code: ArticleCreateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ArticleCreateUserErrorCode {
+  AMBIGUOUS_AUTHOR
+  AMBIGUOUS_BLOG
+  AUTHOR_FIELD_REQUIRED
+  AUTHOR_MUST_EXIST
+  INVALID_PUBLISH_DATE
+  BLOG_REFERENCE_REQUIRED
+  UPLOAD_FAILED
+  BLANK
+  NOT_FOUND
+  TOO_LONG
+  TOO_SHORT
+  TAKEN
+  INVALID
+  INVALID_VALUE
+  INVALID_TYPE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type ArticleDeletePayload {
+  deletedArticleId: ID
+  userErrors: [ArticleDeleteUserError!]!
+}
+
+type ArticleDeleteUserError {
+  code: ArticleDeleteUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ArticleDeleteUserErrorCode {
+  NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type ArticleEdge {
+  cursor: String!
+  node: Article!
+}
+
+input ArticleImageInput {
+  altText: String
+  url: String
+}
+
+enum ArticleSortKeys {
+  AUTHOR
+  BLOG_TITLE
+  ID
+  PUBLISHED_AT
+  TITLE
+  UPDATED_AT
+}
+
+enum ArticleTagSort {
+  ALPHABETICAL
+  POPULAR
+}
+
+input ArticleUpdateInput {
+  blogId: ID
+  handle: String
+  body: HTML
+  summary: HTML
+  isPublished: Boolean
+  publishDate: DateTime
+  tags: [String!]
+  image: ArticleImageInput
+  title: String
+  author: AuthorInput
+  redirectNewHandle: Boolean = false
+}
+
+type ArticleUpdatePayload {
+  article: Article
+  userErrors: [ArticleUpdateUserError!]!
+}
+
+type ArticleUpdateUserError {
+  code: ArticleUpdateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ArticleUpdateUserErrorCode {
+  AMBIGUOUS_AUTHOR
+  AMBIGUOUS_BLOG
+  AUTHOR_MUST_EXIST
+  INVALID_PUBLISH_DATE
+  UPLOAD_FAILED
+  BLANK
+  NOT_FOUND
+  TOO_LONG
+  TAKEN
+  INVALID
+  INVALID_VALUE
+  INVALID_TYPE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 type Attribute {
   key: String!
   value: String
@@ -64,6 +236,10 @@ type Attribute {
 input AttributeInput {
   key: String!
   value: String!
+}
+
+input AuthorInput {
+  name: String
 }
 
 input BarcodeInput {
@@ -102,6 +278,109 @@ enum BillingAttemptUserErrorCode {
   CONTRACT_PAUSED
   THROTTLED
   PROCESSING_FAILED
+}
+
+type Blog implements Node {
+  articles(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ArticleConnection!
+  articlesCount(limit: Int = 10000): Count
+  createdAt: DateTime!
+  handle: String!
+  id: ID!
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
+  tags: [String!]!
+  title: String!
+  updatedAt: DateTime
+}
+
+type BlogConnection {
+  edges: [BlogEdge!]!
+  nodes: [Blog!]!
+  pageInfo: PageInfo!
+}
+
+input BlogCreateInput {
+  handle: String
+  title: String!
+}
+
+type BlogCreatePayload {
+  blog: Blog
+  userErrors: [BlogCreateUserError!]!
+}
+
+type BlogCreateUserError {
+  code: BlogCreateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum BlogCreateUserErrorCode {
+  BLANK
+  INVALID
+  TOO_LONG
+  INCLUSION
+  INVALID_VALUE
+  INVALID_TYPE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type BlogDeletePayload {
+  deletedBlogId: ID
+  userErrors: [BlogDeleteUserError!]!
+}
+
+type BlogDeleteUserError {
+  code: BlogDeleteUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum BlogDeleteUserErrorCode {
+  NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type BlogEdge {
+  cursor: String!
+  node: Blog!
+}
+
+enum BlogSortKeys {
+  CREATED_AT
+  HANDLE
+  ID
+  TITLE
+}
+
+input BlogUpdateInput {
+  handle: String
+  title: String
+  redirectNewHandle: Boolean = false
+  redirectArticles: Boolean = false
+}
+
+type BlogUpdatePayload {
+  blog: Blog
+  userErrors: [BlogUpdateUserError!]!
+}
+
+type BlogUpdateUserError {
+  code: BlogUpdateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum BlogUpdateUserErrorCode {
+  NOT_FOUND
+  INVALID
+  BLANK
+  TOO_LONG
+  INCLUSION
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 enum BulkMutationErrorCode {
@@ -1877,6 +2156,158 @@ type Domain implements Node {
   url: URL!
 }
 
+type DraftOrder implements Node {
+  appliedDiscount: DraftOrderAppliedDiscount
+  billingAddress: MailingAddress
+  completedAt: DateTime
+  createdAt: DateTime!
+  currencyCode: CurrencyCode!
+  customer: Customer
+  defaultCursor: String!
+  email: String
+  id: ID!
+  legacyResourceId: UnsignedInt64!
+  lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): DraftOrderLineItemConnection!
+  lineItemsSubtotalPrice: MoneyBag!
+  name: String!
+  note2: String
+  order: Order
+  presentmentCurrencyCode: CurrencyCode!
+  shippingAddress: MailingAddress
+  shippingLine: ShippingLine
+  status: DraftOrderStatus!
+  subtotalPriceSet: MoneyBag!
+  tags: [String!]!
+  taxExempt: Boolean!
+  taxesIncluded: Boolean!
+  totalDiscountsSet: MoneyBag!
+  totalLineItemsPriceSet: MoneyBag!
+  totalPriceSet: MoneyBag!
+  totalQuantityOfLineItems: Int!
+  totalShippingPriceSet: MoneyBag!
+  totalTaxSet: MoneyBag!
+  updatedAt: DateTime!
+}
+
+type DraftOrderAppliedDiscount {
+  amountSet: MoneyBag!
+  value: Float!
+  valueType: DraftOrderAppliedDiscountType!
+}
+
+input DraftOrderAppliedDiscountInput {
+  amountWithCurrency: MoneyInput
+  value: Float!
+  valueType: DraftOrderAppliedDiscountType!
+}
+
+enum DraftOrderAppliedDiscountType {
+  FIXED_AMOUNT
+  PERCENTAGE
+}
+
+type DraftOrderConnection {
+  edges: [DraftOrderEdge!]!
+  nodes: [DraftOrder!]!
+  pageInfo: PageInfo!
+}
+
+type DraftOrderCreatePayload {
+  draftOrder: DraftOrder
+  userErrors: [UserError!]!
+}
+
+input DraftOrderDeleteInput {
+  id: ID!
+}
+
+type DraftOrderDeletePayload {
+  deletedId: ID
+  userErrors: [UserError!]!
+}
+
+type DraftOrderEdge {
+  cursor: String!
+  node: DraftOrder!
+}
+
+input DraftOrderInput {
+  appliedDiscount: DraftOrderAppliedDiscountInput
+  billingAddress: MailingAddressInput
+  email: String
+  lineItems: [DraftOrderLineItemInput!]
+  note: String
+  shippingAddress: MailingAddressInput
+  shippingLine: ShippingLineInput
+  tags: [String!]
+  taxExempt: Boolean
+  presentmentCurrencyCode: CurrencyCode
+  purchasingEntity: PurchasingEntityInput
+}
+
+type DraftOrderLineItem implements Node {
+  custom: Boolean!
+  customAttributes: [Attribute!]!
+  discountedTotalSet: MoneyBag!
+  id: ID!
+  name: String!
+  originalTotalSet: MoneyBag!
+  originalUnitPriceSet: MoneyBag!
+  originalUnitPriceWithCurrency: MoneyV2
+  product: Product
+  quantity: Int!
+  requiresShipping: Boolean!
+  sku: String
+  title: String!
+  totalDiscountSet: MoneyBag!
+  variant: ProductVariant
+  variantTitle: String
+}
+
+type DraftOrderLineItemConnection {
+  edges: [DraftOrderLineItemEdge!]!
+  nodes: [DraftOrderLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type DraftOrderLineItemEdge {
+  cursor: String!
+  node: DraftOrderLineItem!
+}
+
+input DraftOrderLineItemInput {
+  customAttributes: [AttributeInput!]
+  originalUnitPriceWithCurrency: MoneyInput
+  quantity: Int!
+  requiresShipping: Boolean
+  sku: String
+  title: String
+  variantId: ID
+  priceOverride: MoneyInput
+}
+
+enum DraftOrderSortKeys {
+  CREATED_AT
+  CUSTOMER_NAME
+  ID
+  NUMBER
+  RELEVANCE
+  STATUS
+  TOTAL_PRICE
+  UPDATED_AT
+}
+
+enum DraftOrderStatus {
+  COMPLETED
+  INVOICE_SENT
+  OPEN
+}
+
+type DraftOrderUpdatePayload {
+  draftOrder: DraftOrder
+  userErrors: [UserError!]!
+}
+
 type ExternalVideo implements Media & Node {
   alt: String
   createdAt: DateTime!
@@ -2888,6 +3319,130 @@ enum MediaWarningCode {
   MODEL_PREVIEW_IMAGE_FAIL
 }
 
+type Menu implements Node {
+  handle: String!
+  id: ID!
+  items(limit: Int): [MenuItem!]!
+  title: String!
+}
+
+type MenuConnection {
+  edges: [MenuEdge!]!
+  nodes: [Menu!]!
+  pageInfo: PageInfo!
+}
+
+type MenuCreatePayload {
+  menu: Menu
+  userErrors: [MenuCreateUserError!]!
+}
+
+type MenuCreateUserError {
+  code: MenuCreateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum MenuCreateUserErrorCode {
+  NOT_FOUND
+  NESTING_TOO_DEEP
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type MenuDeletePayload {
+  deletedMenuId: ID
+  userErrors: [MenuDeleteUserError!]!
+}
+
+type MenuDeleteUserError {
+  code: MenuDeleteUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum MenuDeleteUserErrorCode {
+  MENU_DOES_NOT_EXIST
+  UNABLE_TO_DELETE_DEFAULT_MENU
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type MenuEdge {
+  cursor: String!
+  node: Menu!
+}
+
+type MenuItem {
+  id: ID!
+  items: [MenuItem!]!
+  resourceId: ID
+  tags: [String!]!
+  title: String!
+  type: MenuItemType!
+  url: String
+}
+
+input MenuItemCreateInput {
+  title: String!
+  type: MenuItemType!
+  resourceId: ID
+  url: String
+  tags: [String!]
+  items: [MenuItemCreateInput!]
+}
+
+enum MenuItemType {
+  FRONTPAGE
+  COLLECTION
+  COLLECTIONS
+  PRODUCT
+  CATALOG
+  PAGE
+  BLOG
+  ARTICLE
+  SEARCH
+  SHOP_POLICY
+  HTTP
+  METAOBJECT
+  CUSTOMER_ACCOUNT_PAGE
+}
+
+input MenuItemUpdateInput {
+  title: String!
+  type: MenuItemType!
+  resourceId: ID
+  url: String
+  tags: [String!]
+  id: ID
+  items: [MenuItemUpdateInput!]
+}
+
+enum MenuSortKeys {
+  CREATED_AT
+  ID
+  TITLE
+  UPDATED_AT
+}
+
+type MenuUpdatePayload {
+  menu: Menu
+  userErrors: [MenuUpdateUserError!]!
+}
+
+type MenuUpdateUserError {
+  code: MenuUpdateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum MenuUpdateUserErrorCode {
+  NOT_FOUND
+  NESTING_TOO_DEEP
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 type Metafield implements Node {
   id: ID!
   key: String!
@@ -2896,6 +3451,12 @@ type Metafield implements Node {
   ownerType: MetafieldOwnerType!
   type: String!
   value: String!
+}
+
+type MetafieldConnection {
+  edges: [MetafieldEdge!]!
+  nodes: [Metafield!]!
+  pageInfo: PageInfo!
 }
 
 type MetafieldDefinitionType {
@@ -2910,6 +3471,11 @@ type MetafieldDefinitionValidation {
 input MetafieldDefinitionValidationInput {
   name: String!
   value: String!
+}
+
+type MetafieldEdge {
+  cursor: String!
+  node: Metafield!
 }
 
 input MetafieldInput {
@@ -3302,6 +3868,12 @@ type MoneyV2 {
 
 type Mutation {
   appUninstall: AppUninstallPayload
+  articleCreate(article: ArticleCreateInput!, blog: ArticleBlogInput): ArticleCreatePayload
+  articleDelete(id: ID!): ArticleDeletePayload
+  articleUpdate(id: ID!, article: ArticleUpdateInput!, blog: ArticleBlogInput): ArticleUpdatePayload
+  blogCreate(blog: BlogCreateInput!): BlogCreatePayload
+  blogDelete(id: ID!): BlogDeletePayload
+  blogUpdate(id: ID!, blog: BlogUpdateInput!): BlogUpdatePayload
   bulkOperationCancel(id: ID!): BulkOperationCancelPayload
   bulkOperationRunMutation(mutation: String!, stagedUploadPath: String!, clientIdentifier: String): BulkOperationRunMutationPayload
   bulkOperationRunQuery(query: String!, groupObjects: Boolean! = false): BulkOperationRunQueryPayload
@@ -3312,6 +3884,9 @@ type Mutation {
   discountCodeBasicCreate(basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicCreatePayload
   discountCodeRedeemCodeBulkDelete(discountId: ID!, search: String, savedSearchId: ID, ids: [ID!]): DiscountCodeRedeemCodeBulkDeletePayload
   discountRedeemCodeBulkAdd(discountId: ID!, codes: [DiscountRedeemCodeInput!]!): DiscountRedeemCodeBulkAddPayload
+  draftOrderCreate(input: DraftOrderInput!): DraftOrderCreatePayload
+  draftOrderDelete(input: DraftOrderDeleteInput!): DraftOrderDeletePayload
+  draftOrderUpdate(id: ID!, input: DraftOrderInput!): DraftOrderUpdatePayload
   fulfillmentCreate(fulfillment: FulfillmentInput!, message: String): FulfillmentCreatePayload
   fulfillmentOrderAcceptCancellationRequest(id: ID!, message: String): FulfillmentOrderAcceptCancellationRequestPayload
   fulfillmentOrderAcceptFulfillmentRequest(id: ID!, message: String, estimatedShippedAt: DateTime): FulfillmentOrderAcceptFulfillmentRequestPayload
@@ -3328,6 +3903,9 @@ type Mutation {
   inventoryAdjustQuantities(input: InventoryAdjustQuantitiesInput!): InventoryAdjustQuantitiesPayload
   inventoryMoveQuantities(input: InventoryMoveQuantitiesInput!): InventoryMoveQuantitiesPayload @deprecated
   inventorySetQuantities(input: InventorySetQuantitiesInput!): InventorySetQuantitiesPayload
+  menuCreate(title: String!, handle: String!, items: [MenuItemCreateInput!]!): MenuCreatePayload
+  menuDelete(id: ID!): MenuDeletePayload
+  menuUpdate(id: ID!, title: String!, handle: String, items: [MenuItemUpdateInput!]!): MenuUpdatePayload
   metafieldsSet(metafields: [MetafieldsSetInput!]!): MetafieldsSetPayload
   metaobjectCreate(metaobject: MetaobjectCreateInput!): MetaobjectCreatePayload
   metaobjectDefinitionCreate(definition: MetaobjectDefinitionCreateInput!): MetaobjectDefinitionCreatePayload
@@ -3339,6 +3917,9 @@ type Mutation {
   orderClose(input: OrderCloseInput!): OrderClosePayload
   orderOpen(input: OrderOpenInput!): OrderOpenPayload
   orderUpdate(input: OrderInput!): OrderUpdatePayload
+  pageCreate(page: PageCreateInput!): PageCreatePayload
+  pageDelete(id: ID!): PageDeletePayload
+  pageUpdate(id: ID!, page: PageUpdateInput!): PageUpdatePayload
   productCreate(product: ProductCreateInput, media: [CreateMediaInput!]): ProductCreatePayload
   productUpdate(product: ProductUpdateInput, media: [CreateMediaInput!], identifier: ProductUpdateIdentifiers): ProductUpdatePayload
   productVariantsBulkUpdate(variants: [ProductVariantsBulkInput!]!, productId: ID!, media: [CreateMediaInput!], allowPartialUpdates: Boolean = false): ProductVariantsBulkUpdatePayload
@@ -3372,6 +3953,9 @@ type Mutation {
   tagsRemove(id: ID!, tags: [String!]!): TagsRemovePayload
   translationsRegister(resourceId: ID!, translations: [TranslationInput!]!): TranslationsRegisterPayload
   translationsRemove(resourceId: ID!, translationKeys: [String!]!, locales: [String!]!, marketIds: [ID!]): TranslationsRemovePayload
+  urlRedirectCreate(urlRedirect: UrlRedirectInput!): UrlRedirectCreatePayload
+  urlRedirectDelete(id: ID!): UrlRedirectDeletePayload
+  urlRedirectUpdate(id: ID!, urlRedirect: UrlRedirectInput!): UrlRedirectUpdatePayload
   webhookSubscriptionCreate(topic: WebhookSubscriptionTopic!, webhookSubscription: WebhookSubscriptionInput!): WebhookSubscriptionCreatePayload
   webhookSubscriptionDelete(id: ID!): WebhookSubscriptionDeletePayload
   webhookSubscriptionUpdate(id: ID!, webhookSubscription: WebhookSubscriptionInput!): WebhookSubscriptionUpdatePayload
@@ -3632,11 +4216,133 @@ type OrderUpdatePayload {
   userErrors: [UserError!]!
 }
 
+type Page implements Node {
+  body: HTML!
+  bodySummary: String!
+  createdAt: DateTime!
+  defaultCursor: String!
+  handle: String!
+  id: ID!
+  isPublished: Boolean!
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
+  publishedAt: DateTime
+  templateSuffix: String
+  title: String!
+  translations(locale: String!, marketId: ID): [Translation!]!
+  updatedAt: DateTime!
+}
+
+type PageConnection {
+  edges: [PageEdge!]!
+  nodes: [Page!]!
+  pageInfo: PageInfo!
+}
+
+input PageCreateInput {
+  handle: String
+  body: String
+  isPublished: Boolean
+  publishDate: DateTime
+  templateSuffix: String
+  title: String!
+}
+
+type PageCreatePayload {
+  page: Page
+  userErrors: [PageCreateUserError!]!
+}
+
+type PageCreateUserError {
+  code: PageCreateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PageCreateUserErrorCode {
+  INVALID_PUBLISH_DATE
+  BLANK
+  TOO_LONG
+  TOO_SHORT
+  TOO_BIG
+  TAKEN
+  INVALID
+  INVALID_VALUE
+  INVALID_TYPE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type PageDeletePayload {
+  deletedPageId: ID
+  userErrors: [PageDeleteUserError!]!
+}
+
+type PageDeleteUserError {
+  code: PageDeleteUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PageDeleteUserErrorCode {
+  NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type PageEdge {
+  cursor: String!
+  node: Page!
+}
+
 type PageInfo {
   endCursor: String
   hasNextPage: Boolean!
   hasPreviousPage: Boolean!
   startCursor: String
+}
+
+enum PageSortKeys {
+  CREATED_AT
+  ID
+  PUBLISHED_AT
+  TITLE
+  UPDATED_AT
+}
+
+input PageUpdateInput {
+  handle: String
+  body: String
+  isPublished: Boolean
+  publishDate: DateTime
+  templateSuffix: String
+  title: String
+  redirectNewHandle: Boolean = false
+}
+
+type PageUpdatePayload {
+  page: Page
+  userErrors: [PageUpdateUserError!]!
+}
+
+type PageUpdateUserError {
+  code: PageUpdateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PageUpdateUserErrorCode {
+  INVALID_PUBLISH_DATE
+  NOT_FOUND
+  BLANK
+  TOO_LONG
+  TOO_BIG
+  TAKEN
+  INVALID
+  INVALID_VALUE
+  INVALID_TYPE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type Product implements Node {
@@ -3955,8 +4661,19 @@ enum ProductVariantsBulkUpdateUserErrorCode {
   GOVERNANCE_DENIED
 }
 
+input PurchasingEntityInput {
+  customerId: ID
+}
+
 type QueryRoot {
+  article(id: ID!): Article
+  articleAuthors(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ArticleAuthorConnection!
+  articleTags(sort: ArticleTagSort = ALPHABETICAL, limit: Int!): [String!]!
+  articles(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ArticleSortKeys = ID, query: String): ArticleConnection!
   assignedFulfillmentOrders(assignmentStatus: FulfillmentOrderAssignmentStatus, locationIds: [ID!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FulfillmentOrderSortKeys = ID): FulfillmentOrderConnection!
+  blog(id: ID!): Blog
+  blogs(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: BlogSortKeys = ID, query: String): BlogConnection!
+  blogsCount(query: String, limit: Int = 10000): Count
   bulkOperation(id: ID!): BulkOperation
   bulkOperations(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: BulkOperationsSortKeys = CREATED_AT, query: String): BulkOperationConnection!
   codeDiscountNode(id: ID!): DiscountCodeNode @deprecated
@@ -3970,6 +4687,9 @@ type QueryRoot {
   customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
   customersCount(query: String, limit: Int = 10000): Count
   discountRedeemCodeBulkCreation(id: ID!): DiscountRedeemCodeBulkCreation
+  draftOrder(id: ID!): DraftOrder
+  draftOrders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DraftOrderSortKeys = ID, query: String, savedSearchId: ID): DraftOrderConnection!
+  draftOrdersCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   fulfillment(id: ID!): Fulfillment
   fulfillmentOrder(id: ID!): FulfillmentOrder
   fulfillmentService(id: ID!): FulfillmentService
@@ -3979,6 +4699,8 @@ type QueryRoot {
   location(id: ID): Location
   locations(includeLegacy: Boolean = false, includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: LocationSortKeys = NAME, query: String): LocationConnection!
   locationsCount(query: String, limit: Int = 10000): Count
+  menu(id: ID!): Menu
+  menus(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: MenuSortKeys = ID, query: String): MenuConnection!
   metaobject(id: ID!): Metaobject
   metaobjectByHandle(handle: MetaobjectHandleInput!): Metaobject
   metaobjectDefinition(id: ID!): MetaobjectDefinition
@@ -3990,11 +4712,17 @@ type QueryRoot {
   order(id: ID!): Order
   orders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: OrderSortKeys = PROCESSED_AT, query: String, savedSearchId: ID): OrderConnection!
   ordersCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
+  page(id: ID!): Page
+  pages(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: PageSortKeys = ID, query: String, savedSearchId: ID): PageConnection!
+  pagesCount(limit: Int = 10000): Count
   product(id: ID!): Product
   productByHandle(handle: String!): Product @deprecated
+  productTags(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): StringConnection
+  productTypes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): StringConnection
   productVariant(id: ID!): ProductVariant
   productVariants(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductVariantSortKeys = ID, query: String, savedSearchId: ID): ProductVariantConnection!
   productVariantsCount(query: String, limit: Int = 10000): Count
+  productVendors(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): StringConnection
   products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductSortKeys = ID, query: String, savedSearchId: ID): ProductConnection!
   productsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   publicApiVersions: [ApiVersion!]!
@@ -4012,6 +4740,9 @@ type QueryRoot {
   subscriptionDraft(id: ID!): SubscriptionDraft @deprecated
   translatableResource(resourceId: ID!): TranslatableResource
   translatableResourcesByIds(resourceIds: [ID!]!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): TranslatableResourceConnection!
+  urlRedirect(id: ID!): UrlRedirect
+  urlRedirects(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: UrlRedirectSortKeys = ID, query: String, savedSearchId: ID): UrlRedirectConnection!
+  urlRedirectsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   webhookSubscription(id: ID!): WebhookSubscription
   webhookSubscriptions(uri: String, format: WebhookSubscriptionFormat, topics: [WebhookSubscriptionTopic!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: WebhookSubscriptionSortKeys = CREATED_AT, query: String): WebhookSubscriptionConnection!
 }
@@ -4580,6 +5311,11 @@ type ShippingLine {
   title: String!
 }
 
+input ShippingLineInput {
+  priceWithCurrency: MoneyInput
+  title: String
+}
+
 input ShippingRefundInput {
   amount: Money
   fullRefund: Boolean
@@ -4669,6 +5405,17 @@ type StagedUploadsCreatePayload {
 input StoreCreditRefundInput {
   amount: MoneyInput!
   expiresAt: DateTime
+}
+
+type StringConnection {
+  edges: [StringEdge!]!
+  nodes: [String!]!
+  pageInfo: PageInfo!
+}
+
+type StringEdge {
+  cursor: String!
+  node: String!
 }
 
 enum SubscriptionActor {
@@ -5606,6 +6353,66 @@ enum UnitPriceMeasurementMeasuredUnit {
 }
 
 scalar UnsignedInt64
+
+type UrlRedirect implements Node {
+  createdAt: DateTime!
+  id: ID!
+  path: String!
+  target: String!
+}
+
+type UrlRedirectConnection {
+  edges: [UrlRedirectEdge!]!
+  nodes: [UrlRedirect!]!
+  pageInfo: PageInfo!
+}
+
+type UrlRedirectCreatePayload {
+  urlRedirect: UrlRedirect
+  userErrors: [UrlRedirectUserError!]!
+}
+
+type UrlRedirectDeletePayload {
+  deletedUrlRedirectId: ID
+  userErrors: [UrlRedirectUserError!]!
+}
+
+type UrlRedirectEdge {
+  cursor: String!
+  node: UrlRedirect!
+}
+
+enum UrlRedirectErrorCode {
+  DOES_NOT_EXIST
+  CREATE_FAILED
+  UPDATE_FAILED
+  DELETE_FAILED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input UrlRedirectInput {
+  path: String
+  target: String
+}
+
+enum UrlRedirectSortKeys {
+  CREATED_AT
+  ID
+  PATH
+  RELEVANCE
+}
+
+type UrlRedirectUpdatePayload {
+  urlRedirect: UrlRedirect
+  userErrors: [UrlRedirectUserError!]!
+}
+
+type UrlRedirectUserError {
+  code: UrlRedirectErrorCode
+  field: [String!]
+  message: String!
+}
 
 type UserError {
   field: [String!]

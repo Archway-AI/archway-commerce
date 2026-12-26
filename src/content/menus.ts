@@ -38,12 +38,18 @@ function tree(rows: (typeof cm.menuItems.$inferSelect)[]): MenuItem[] {
 
 /** Menus (with their item trees) by handle or uuid; all of them with no filter. Two statements however many menus there are. */
 export async function readMenus(db: Queryable, orgId: string, by: { handle?: string; id?: string } = {}): Promise<Menu[]> {
-  const m = cm.menus, i = cm.menuItems;
+  const m = cm.menus;
   const menus = await db.select().from(m).where(and(eq(m.orgId, orgId), by.handle != null ? eq(m.handle, by.handle) : undefined, by.id != null ? eq(m.id, by.id) : undefined)).orderBy(asc(m.legacyId));
+  return menusWithItems(db, orgId, menus);
+}
+
+export async function menusWithItems(db: Queryable, orgId: string, menus: (typeof cm.menus.$inferSelect)[]): Promise<Menu[]> {
   if (!menus.length) return [];
+  const i = cm.menuItems;
   const rows = await db.select().from(i).where(and(eq(i.orgId, orgId), inArray(i.menuId, menus.map((x) => x.id)))).orderBy(asc(i.position), asc(i.legacyId));
+  const grouped = Map.groupBy(rows, (r) => r.menuId);
   return menus.map((menu) => {
-    const own = rows.filter((r) => r.menuId === menu.id);
+    const own = grouped.get(menu.id) ?? [];
     return { id: menu.id, legacyId: String(menu.legacyId), handle: menu.handle, title: menu.title, version: menu.version, updatedAt: menu.updatedAt, items: tree(own), itemCount: own.length };
   });
 }
@@ -125,7 +131,7 @@ export async function readAdminMenu(db: Queryable, orgId: string, id: string) {
 
 // ---- admin input ------------------------------------------------------------------------------------
 
-type ItemInput = { title: string; type: MenuItemType; resourceId?: string; url?: string; tags: string[]; items: ItemInput[] };
+type ItemInput = { itemGid?: string; title: string; type: MenuItemType; resourceId?: string; url?: string; tags: string[]; items: ItemInput[] };
 
 function itemInput(input: Record<string, unknown>, at: string, depth: number): ItemInput {
   if (depth > MAX_DEPTH) throw new WriteError(400, `${at}: menus nest at most ${MAX_DEPTH} levels`);
@@ -141,6 +147,7 @@ function itemInput(input: Record<string, unknown>, at: string, depth: number): I
   const tags = (array(input.tags, `${at}.tags`, 50) ?? []).map((t, i) => str(t, `${at}.tags[${i}]`, { max: 255 }));
   if (tags.length && type !== "COLLECTION") throw new WriteError(400, `${at}.tags apply to COLLECTION items only`);
   return {
+    itemGid: optStr(input.itemGid, `${at}.itemGid`),
     title: str(input.title, `${at}.title`, { max: 255 }), type, resourceId, url, tags,
     items: readItems(input.items, `${at}.items`, (i, p) => itemInput(i, p, depth + 1)) ?? [],
   };
@@ -176,23 +183,27 @@ async function resolveResource(tx: Tx, orgId: string, type: MenuItemType, resour
   return row.id;
 }
 
-async function writeItems(tx: Tx, orgId: string, menuId: string, items: ItemInput[], path: string) {
+async function writeItems(tx: Tx, orgId: string, menuId: string, items: ItemInput[], path: string, previous = new Map<string, string>()) {
   const flat: { id: string; parentId: string | null; position: number; item: ItemInput; at: string }[] = [];
   const walk = (list: ItemInput[], parentId: string | null, at: string) => list.forEach((item, position) => {
-    const id = randomUUIDv7();
     const here = `${at}[${position}]`;
+    const id = item.itemGid ? previous.get(item.itemGid) : randomUUIDv7();
+    if (!id) throw new WriteError(404, `${here}.id is repeated or does not belong to this menu`);
+    if (item.itemGid) previous.delete(item.itemGid);
     flat.push({ id, parentId, position, item, at: here });
     walk(item.items, id, `${here}.items`);
   });
   walk(items, null, path);
   if (!flat.length) return;
-  const legacy = await allocateLegacyIds(tx, orgId, flat.length);
+  const added = flat.filter((f) => !f.item.itemGid).length;
+  const legacy = added ? await allocateLegacyIds(tx, orgId, added) : [];
+  let next = 0;
   const resourceIds: (string | null)[] = [];
   for (const { item, at } of flat) {
     resourceIds.push(item.resourceId ? await resolveResource(tx, orgId, item.type, item.resourceId, `${at}.resourceId`) : null);
   }
   await tx.insert(cm.menuItems).values(flat.map((f, i) => ({
-    orgId, id: f.id, legacyId: legacy[i], menuId, parentId: f.parentId, position: f.position, title: f.item.title, type: f.item.type,
+    orgId, id: f.id, legacyId: f.item.itemGid ? BigInt(parseGid(f.item.itemGid)!.id) : legacy[next++], menuId, parentId: f.parentId, position: f.position, title: f.item.title, type: f.item.type,
     resourceId: resourceIds[i], url: f.item.url ?? null, tags: f.item.tags,
   })));
 }
@@ -217,8 +228,9 @@ export async function updateMenu(tx: Tx, orgId: string, id: string, expected: nu
   const [row] = await tx.update(cm.menus).set({ handle: input.handle, title: input.title, updatedAt: sql`now()`, version: current.version + 1 })
     .where(and(eq(cm.menus.orgId, orgId), eq(cm.menus.id, id))).returning();
   if (input.items) {
-    await tx.delete(cm.menuItems).where(and(eq(cm.menuItems.orgId, orgId), eq(cm.menuItems.menuId, id)));
-    await writeItems(tx, orgId, id, input.items, "items");
+    const previous = await tx.delete(cm.menuItems).where(and(eq(cm.menuItems.orgId, orgId), eq(cm.menuItems.menuId, id)))
+      .returning({ id: cm.menuItems.id, legacyId: cm.menuItems.legacyId });
+    await writeItems(tx, orgId, id, input.items, "items", new Map(previous.map((r) => [gid("MenuItem", r.legacyId), r.id])));
   }
   await event("menus/update", tx, orgId, row);
   return summary(row);
