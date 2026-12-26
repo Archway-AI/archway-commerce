@@ -5,7 +5,7 @@
 //   cancel      what has not been received goes back to the origin's on hand and leaves the destination's incoming (movement_canceled).
 // Stock in transit is therefore counted once, as incoming at the destination. Every move is a ledger row; each change queues `inventory_transfers/<verb>`.
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { userError, WriteError } from "../admin/input.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { inventoryShipments, inventoryTransferLines, inventoryTransfers, outbox, shops } from "../db/schema.ts";
@@ -59,6 +59,14 @@ async function refuseIfShipments(tx: Tx, orgId: string, id: string, what: string
   if (open) throw userError(409, ["id"], `This transfer has shipments; ${what} through them`, "INVALID_TRANSFER_STATUS");
 }
 
+// A shipment can be added without advancing the transfer version. Check this GraphQL precondition
+// under the same transfer lock as createShipment, including when a delayed approval runs the write.
+async function requireNoShipments(tx: Tx, orgId: string, transferId: string, code: "SHIPMENT_EXISTS" | "INVALID_STATE" | "TRANSFER_LOCATION_IMMUTABLE") {
+  const s = inventoryShipments;
+  const [shipment] = await tx.select({ id: s.id }).from(s).where(and(eq(s.orgId, orgId), eq(s.transferId, transferId))).limit(1);
+  if (shipment) throw userError(409, ["id"], "The transfer has shipments", code);
+}
+
 async function checkLines(tx: Tx, orgId: string, originId: string, destinationId: string, items: { inventoryItemId: string; quantity: number }[]) {
   await requireLocation(tx, orgId, originId, ["input", "originLocationId"]);
   await requireLocation(tx, orgId, destinationId, ["input", "destinationLocationId"]);
@@ -88,12 +96,22 @@ export async function updateTransfer(tx: Tx, orgId: string, id: string, expected
   if (input.lineItems) await refuseIfShipments(tx, orgId, id, "change its lines");
   const origin = input.originLocationId ?? t.originLocationId;
   const destination = input.destinationLocationId ?? t.destinationLocationId;
+  if (origin !== t.originLocationId || destination !== t.destinationLocationId) {
+    await requireNoShipments(tx, orgId, id, "TRANSFER_LOCATION_IMMUTABLE");
+  }
   if (origin === destination) throw userError(400, ["input", "destinationLocationId"], "The origin and destination must be different locations", "INVALID");
   const items = input.lineItems ?? (await linesOf(tx, orgId, id)).map((l) => ({ inventoryItemId: l.variantId, quantity: l.quantity }));
   await checkLines(tx, orgId, origin, destination, items);
   if (input.lineItems) {
-    await tx.delete(inventoryTransferLines).where(and(eq(inventoryTransferLines.orgId, orgId), eq(inventoryTransferLines.transferId, id)));
-    await tx.insert(inventoryTransferLines).values(input.lineItems.map((l) => ({ orgId, id: randomUUIDv7(), transferId: id, variantId: l.inventoryItemId, quantity: l.quantity })));
+    // Keep the identity of every retained draft line. A client may still hold its ID for a later removal.
+    const l = inventoryTransferLines;
+    await tx.delete(l).where(and(eq(l.orgId, orgId), eq(l.transferId, id), notInArray(l.variantId, input.lineItems.map(item => item.inventoryItemId))));
+    await tx.insert(l).values(input.lineItems.map(item => ({
+      orgId, id: randomUUIDv7(), transferId: id, variantId: item.inventoryItemId, quantity: item.quantity,
+    }))).onConflictDoUpdate({
+      target: [l.orgId, l.transferId, l.variantId], set: { quantity: sql`excluded.quantity` },
+      setWhere: sql`${l.quantity} <> excluded.quantity`,
+    });
   }
   const row = await bump(tx, orgId, t, {
     originLocationId: origin, destinationLocationId: destination, referenceName: input.referenceName === undefined ? undefined : input.referenceName,
@@ -176,9 +194,10 @@ export async function receiveTransfer(tx: Tx, orgId: string, id: string, expecte
 }
 
 /** A draft is just closed. A transfer on its way sends what has not been received back to the origin. */
-export async function cancelTransfer(tx: Tx, orgId: string, id: string, expected: number | undefined, actor?: string) {
+export async function cancelTransfer(tx: Tx, orgId: string, id: string, expected: number | undefined, actor?: string, withoutShipments = false) {
   const t = await lockTransfer(tx, orgId, id);
   if (expected !== undefined) requireVersion(expected, t.version);
+  if (withoutShipments) await requireNoShipments(tx, orgId, id, "SHIPMENT_EXISTS");
   if (t.status === "transferred" || t.status === "canceled") throw userError(409, ["id"], `A transfer that is ${t.status} cannot be canceled`, "INVALID_TRANSFER_STATUS");
   const lines = await linesOf(tx, orgId, id);
   const touched: string[] = [];
@@ -204,9 +223,10 @@ export async function cancelTransfer(tx: Tx, orgId: string, id: string, expected
   return { inventoryTransfer: transferView(row, await linesOf(tx, orgId, id)), userErrors: [] };
 }
 
-export async function deleteTransfer(tx: Tx, orgId: string, id: string, expected: number) {
+export async function deleteTransfer(tx: Tx, orgId: string, id: string, expected: number, withoutShipments = false) {
   const t = await lockTransfer(tx, orgId, id);
   requireVersion(expected, t.version);
+  if (withoutShipments) await requireNoShipments(tx, orgId, id, "INVALID_STATE");
   if (t.status !== "draft" && t.status !== "canceled") throw userError(409, ["id"], "Only a draft or canceled transfer can be deleted", "INVALID_TRANSFER_STATUS");
   const lines = await linesOf(tx, orgId, id);
   await tx.delete(inventoryTransfers).where(and(eq(inventoryTransfers.orgId, orgId), eq(inventoryTransfers.id, id)));

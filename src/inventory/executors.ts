@@ -9,7 +9,7 @@ import { adjustInput, moveInput, receiveIncomingInput, setQuantitiesInput, shipm
 import { adjustQuantities, receiveIncoming, setThreshold } from "./ops.ts";
 import { moveQuantities } from "./unavailable.ts";
 import { removeWaitlistEntry } from "./waitlist.ts";
-import { createShipment, receiveShipment, shipShipment } from "./shipments.ts";
+import { createShipment, draftedQuantities, receiveShipment, shipShipment } from "./shipments.ts";
 import { cancelTransfer, createTransfer, deleteTransfer, receiveTransfer, shipTransfer, updateTransfer } from "./transfers.ts";
 
 const body = (p: Params) => object(p.body ?? {}, "body");
@@ -25,12 +25,19 @@ export function inventoryExecutors(write: Write): Executors {
     "cm.inventory.receive_incoming": (ctx, params) => write(200, (tx, org, p) => receiveIncoming(tx, org, receiveIncomingInput(body(p)), ctx.requester.display))(ctx, params),
     "cm.inventory.set_threshold": write(200, (tx, org, p) => setThreshold(tx, org, text(p, "id"), thresholdInput(body(p)))),
     "cm.inventory.transfer_create": write(201, (tx, org, p) => createTransfer(tx, org, transferCreateInput(body(p)))),
-    "cm.inventory.transfer_update": write(200, (tx, org, p) => updateTransfer(tx, org, text(p, "id"), version(p), transferUpdateInput(body(p)))),
+    "cm.inventory.transfer_update": write(200, async (tx, org, p) => {
+      const input = transferUpdateInput(body(p));
+      const result = await updateTransfer(tx, org, text(p, "id"), version(p), input);
+      // A metadata edit can coexist with draft shipments. Retain the picked counts for GraphQL replays.
+      if (!p.graphqlDigest || input.lineItems) return result;
+      const picked = await draftedQuantities(tx, org, result.inventoryTransfer.id);
+      return { ...result, picked: Object.fromEntries(picked) };
+    }),
     "cm.inventory.transfer_ship": (ctx, params) => write(200, (tx, org, p) => shipTransfer(tx, org, text(p, "id"), maybeVersion(p), ctx.requester.display))(ctx, params),
     "cm.inventory.transfer_receive": (ctx, params) => write(200, (tx, org, p) => receiveTransfer(tx, org, text(p, "id"), maybeVersion(p), transferReceiveInput(body(p)), ctx.requester.display))(ctx, params),
-    "cm.inventory.transfer_cancel": (ctx, params) => write(200, (tx, org, p) => cancelTransfer(tx, org, text(p, "id"), maybeVersion(p), ctx.requester.display))(ctx, params),
-    "cm.inventory.transfer_delete": write(200, (tx, org, p) => deleteTransfer(tx, org, text(p, "id"), version(p))),
-    "cm.inventory_shipment.create": write(201, (tx, org, p) => createShipment(tx, org, text(p, "id"), shipmentCreateInput(body(p)))),
+    "cm.inventory.transfer_cancel": (ctx, params) => write(200, (tx, org, p) => cancelTransfer(tx, org, text(p, "id"), maybeVersion(p), ctx.requester.display, p.requireNoShipments === true))(ctx, params),
+    "cm.inventory.transfer_delete": write(200, (tx, org, p) => deleteTransfer(tx, org, text(p, "id"), version(p), p.requireNoShipments === true)),
+    "cm.inventory_shipment.create": write(201, (tx, org, p) => createShipment(tx, org, text(p, "id"), shipmentCreateInput(body(p)), maybeVersion(p))),
     "cm.inventory_shipment.ship": (ctx, params) => write(200, (tx, org, p) => shipShipment(tx, org, text(p, "id"), ctx.requester.display))(ctx, params),
     "cm.inventory_shipment.receive": (ctx, params) => write(200, (tx, org, p) => receiveShipment(tx, org, text(p, "id"), shipmentReceiveInput(body(p)), ctx.requester.display))(ctx, params),
     "cm.waitlist.remove": write(200, (tx, org, p) => removeWaitlistEntry(tx, org, text(p, "id"))),

@@ -8,6 +8,7 @@
 // been received, stays right. The transfer is TRANSFERRED once every one of its lines is received or rejected in full. Each change queues `inventory_shipments/<verb>`.
 import { randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
+import { requireVersion } from "../admin/catalog.ts";
 import { userError, WriteError } from "../admin/input.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { inventoryShipmentLines, inventoryShipments, inventoryTransferLines, inventoryTransfers, outbox } from "../db/schema.ts";
@@ -56,17 +57,22 @@ async function lockShipment(tx: Tx, orgId: string, id: string) {
 const OPEN_TRANSFER = ["draft", "in_transit", "in_progress"];
 const BAD_TRANSFER = () => userError(409, ["id"], "Only a transfer that is not finished or canceled has shipments", "INVALID_TRANSFER_STATUS");
 
-export async function createShipment(tx: Tx, orgId: string, transferId: string, input: ReturnType<typeof shipmentCreateInput>) {
-  const t = await lockTransfer(tx, orgId, transferId);
-  if (!OPEN_TRANSFER.includes(t.status)) throw BAD_TRANSFER();
-  const lines = await transferLines(tx, orgId, transferId);
-  const byVariant = new Map(lines.map((l) => [l.variantId, l]));
-  // What has left the origin already (the transfer's shippedQuantity: shipped as a whole, or by its shipments) and what its draft shipments will carry, by item.
+export async function draftedQuantities(tx: Tx, orgId: string, transferId: string) {
   const drafts = await tx.select({ variantId: inventoryShipmentLines.variantId, n: sql<number>`sum(${inventoryShipmentLines.quantity})::int` })
     .from(inventoryShipmentLines).innerJoin(inventoryShipments, and(eq(inventoryShipments.orgId, inventoryShipmentLines.orgId), eq(inventoryShipments.id, inventoryShipmentLines.shipmentId)))
     .where(and(eq(inventoryShipments.orgId, orgId), eq(inventoryShipments.transferId, transferId), eq(inventoryShipments.status, "DRAFT")))
     .groupBy(inventoryShipmentLines.variantId);
-  const drafted = new Map(drafts.map((c) => [c.variantId, c.n]));
+  return new Map(drafts.map((c) => [c.variantId, c.n]));
+}
+
+export async function createShipment(tx: Tx, orgId: string, transferId: string, input: ReturnType<typeof shipmentCreateInput>, expected?: number) {
+  const t = await lockTransfer(tx, orgId, transferId);
+  if (expected !== undefined) requireVersion(expected, t.version);
+  if (!OPEN_TRANSFER.includes(t.status)) throw BAD_TRANSFER();
+  const lines = await transferLines(tx, orgId, transferId);
+  const byVariant = new Map(lines.map((l) => [l.variantId, l]));
+  // What has left the origin already (the transfer's shippedQuantity: shipped as a whole, or by its shipments) and what its draft shipments will carry, by item.
+  const drafted = await draftedQuantities(tx, orgId, transferId);
   for (const [i, l] of input.lines.entries()) {
     const line = byVariant.get(l.inventoryItemId);
     if (!line) throw userError(404, ["input", "lines", i, "inventoryItemId"], "The transfer does not carry that inventory item", "TRANSFER_LINE_ITEM_NOT_FOUND");
