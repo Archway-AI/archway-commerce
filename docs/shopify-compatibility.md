@@ -26,4 +26,4 @@ Archway implements part of the [Admin](https://shopify.dev/docs/api/admin-graphq
 
 ## Upgrade notes
 
-Apply [migration 0904](../db/0904_cart_delivery_address_identity.sql) before running the new cart code. Update existing inventory clients for the [required idempotency directive and explicit balance](admin-graphql.md#upgrading-inventory-clients). Keep the previous version of the service available until clients have migrated. For client contract checks against a disposable test database run `pnpm conformance:admin-graphql`. The [Storefront fixture inventory](../conformance/COVERAGE.md) explains what replay tests cover.
+Apply [migration 0905](../db/0905_cart_delivery_address_identity.sql) before running the new cart code. Update existing inventory clients for the [required idempotency directive and explicit balance](admin-graphql.md#upgrading-inventory-clients). Keep the previous version of the service available until clients have migrated. For client contract checks against a disposable test database run `pnpm conformance:admin-graphql`. The [Storefront fixture inventory](../conformance/COVERAGE.md) explains what replay tests cover.
