@@ -1,5 +1,5 @@
-// The append-only adjustment ledger, as the new inventory operations use it: every change to a level is one ledger row and the level moves with it,
-// in the caller's transaction. `lockLevels` takes the rows first, in key order, so two operations that touch the same places cannot deadlock.
+// Physical movements are ledger rows. Like checkout holds, transfer holds change reserved units only,
+// backed by the transfer recorded in the same transaction. `lockLevels` takes the rows first in key order.
 // A bundle variant has no stock of its own (it is sold from its components), so nothing here accepts one.
 import { randomUUIDv7 } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -87,6 +87,8 @@ export async function lockLevels(tx: Tx, orgId: string, places: (Place & { creat
 
 export type Movement = {
   variantId: string; locationId: string; reason: InventoryReason;
+  /** Hold at the origin when ready, then release only the units shipped or canceled. */
+  transferHold?: number;
   onHand?: number; incoming?: number; refType?: string; refId?: string; note?: string | null;
   /** A change to one unavailable state (one per ledger row); `onHand` is the sellable pool's change and is independent of it. */
   bucket?: { name: BucketName; delta: number };
@@ -97,7 +99,7 @@ export type Movement = {
 };
 
 /**
- * One ledger row and the level's move with it. `levels` is what lockLevels returned: it is updated in place, so a second movement on the same
+ * A physical movement and its ledger row, or a change to a transfer hold. The locked levels update in place, so a second movement on the same
  * level in the same operation sees the first. Taking sellable stock under what is committed and reserved is a 409 unless the level oversells.
  */
 export async function move(tx: Tx, orgId: string, levels: Map<string, Level>, m: Movement) {
@@ -106,28 +108,35 @@ export async function move(tx: Tx, orgId: string, levels: Map<string, Level>, m:
   const onHand = m.onHand ?? 0;
   const incoming = m.incoming ?? 0;
   const bucket = m.bucket && m.bucket.delta !== 0 ? m.bucket : undefined;
-  if (onHand === 0 && incoming === 0 && !bucket) return level;
+  const hold = m.transferHold ?? 0;
+  if (onHand === 0 && incoming === 0 && !bucket && hold === 0) return level;
   const path = m.path ?? null;
-  if (!level.allowOversell && onHand < 0 && level.onHand + onHand < level.committed + level.reserved) {
+  if (hold > 0 && hold > quantityNamed(level, "available")) {
+    throw userError(409, path, "Not enough available inventory at the origin.", "INVALID_QUANTITY");
+  }
+  if (level.reserved + hold < 0) throw userError(409, path, "The origin reservation is missing.", "INVALID_ITEM");
+  if (!level.allowOversell && onHand < hold && level.onHand + onHand < level.committed + level.reserved + hold) {
     throw userError(409, path, `Only ${Math.max(0, level.onHand - level.committed - level.reserved)} available there: ${level.committed} committed and ${level.reserved} reserved of ${level.onHand} on hand`, "INVALID_QUANTITY_TOO_LOW");
   }
   if (level.incoming + incoming < 0) throw userError(409, path, `Only ${level.incoming} incoming there`, "INVALID_QUANTITY_TOO_LOW");
   const held = bucket ? level[BUCKETS[bucket.name].prop] : 0;
   if (bucket && held + bucket.delta < 0) throw userError(409, path, `Only ${held} ${BUCKETS[bucket.name].label} there`, "INVALID_QUANTITY_TOO_LOW");
-  await tx.insert(inventoryAdjustments).values({
+  if (onHand || incoming || bucket) await tx.insert(inventoryAdjustments).values({
     orgId, id: randomUUIDv7(), variantId: m.variantId, locationId: m.locationId, onHandDelta: onHand, incomingDelta: incoming,
     reason: m.reason, refType: m.refId ? m.refType : undefined, refId: m.refId, note: m.note ?? undefined,
     actor: m.actor ?? undefined, referenceUri: m.referenceUri ?? undefined, unavailableName: bucket?.name, unavailableDelta: bucket?.delta,
   });
   const [row] = await tx.update(inventoryLevels).set({
+    ...(hold ? { reserved: sql`${inventoryLevels.reserved} + ${hold}` } : {}),
     onHand: sql`${inventoryLevels.onHand} + ${onHand}`, incoming: sql`${inventoryLevels.incoming} + ${incoming}`, version: sql`${inventoryLevels.version} + 1`,
     ...(bucket ? { [BUCKETS[bucket.name].prop]: sql`${inventoryLevels[BUCKETS[bucket.name].prop]} + ${bucket.delta}` } : {}),
   }).where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, m.variantId), eq(inventoryLevels.locationId, m.locationId))).returning();
   levels.set(key, row);
-  if (onHand !== 0) {
+  const availableDelta = onHand - hold;
+  if (availableDelta !== 0) {
     let deltas = sellableDeltas.get(levels);
     if (!deltas) sellableDeltas.set(levels, deltas = new Map());
-    deltas.set(key, (deltas.get(key) ?? 0) + onHand);
+    deltas.set(key, (deltas.get(key) ?? 0) + availableDelta);
   }
   return row;
 }

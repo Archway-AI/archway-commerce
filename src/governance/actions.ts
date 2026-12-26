@@ -100,6 +100,7 @@ const coreActions = {
   "cm.inventory.set_threshold": { movesMoney: false },
   "cm.inventory.transfer_create": { movesMoney: false },
   "cm.inventory.transfer_update": { movesMoney: false },
+  "cm.inventory.transfer_ready": { movesMoney: false },
   "cm.inventory.transfer_ship": { movesMoney: false },
   "cm.inventory.transfer_receive": { movesMoney: false },
   "cm.inventory.transfer_cancel": { movesMoney: false },

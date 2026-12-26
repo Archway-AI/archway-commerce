@@ -338,6 +338,7 @@ const ACTION_NEEDS_EXCEPT: Readonly<Record<string, readonly string[] | null>> = 
   // A person says what tax a line's original sale holds (TAXCALC5): no app may.
   "cm.order.clear_line_tax_review": null,
   "cm.customers.redact": ["write_customer_data_erasure"], "cm.customers.data_request": null,
+  "cm.inventory.transfer_ready": ["write_inventory_transfers"],
   "cm.inventory.transfer_create": ["write_inventory_transfers"], "cm.inventory.transfer_update": ["write_inventory_transfers"],
   "cm.inventory.transfer_delete": ["write_inventory_transfers"], "cm.inventory.transfer_ship": ["write_inventory_transfers"],
   "cm.inventory.transfer_receive": ["write_inventory_transfers"], "cm.inventory.transfer_cancel": ["write_inventory_transfers"],

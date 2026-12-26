@@ -12,7 +12,7 @@ import { activateLevel, adjustQuantities, receiveIncoming, setThreshold } from "
 import { moveQuantities } from "./unavailable.ts";
 import { removeWaitlistEntry } from "./waitlist.ts";
 import { createShipment, deleteShipment, draftedQuantities, receiveShipment, shipShipment, updateShipment } from "./shipments.ts";
-import { cancelTransfer, createTransfer, deleteTransfer, receiveTransfer, shipTransfer, updateTransfer } from "./transfers.ts";
+import { cancelTransfer, createTransfer, deleteTransfer, markTransferReady, receiveTransfer, shipTransfer, updateTransfer } from "./transfers.ts";
 
 const body = (p: Params) => object(p.body ?? {}, "body");
 const text = (p: Params, name: string) => p[name] as string;
@@ -30,6 +30,12 @@ export function inventoryExecutors(write: Write): Executors {
     "cm.inventory.move": (ctx, params) => write(200, (tx, org, p) => moveQuantities(tx, org, moveInput(body(p)), ctx.requester.display))(ctx, params),
     "cm.inventory.receive_incoming": (ctx, params) => write(200, (tx, org, p) => receiveIncoming(tx, org, receiveIncomingInput(body(p)), ctx.requester.display))(ctx, params),
     "cm.inventory.set_threshold": write(200, (tx, org, p) => setThreshold(tx, org, text(p, "id"), thresholdInput(body(p)))),
+    "cm.inventory.transfer_ready": write(200, async (tx, org, p) => {
+      if (p.id === undefined) return createTransfer(tx, org, transferCreateInput(body(p)), true);
+      const result = await markTransferReady(tx, org, text(p, "id"), version(p));
+      const picked = await draftedQuantities(tx, org, result.inventoryTransfer.id);
+      return { ...result, picked: Object.fromEntries(picked) };
+    }),
     "cm.inventory.transfer_create": write(201, (tx, org, p) => createTransfer(tx, org, transferCreateInput(body(p)))),
     "cm.inventory.transfer_update": write(200, async (tx, org, p) => {
       const input = transferUpdateInput(body(p));

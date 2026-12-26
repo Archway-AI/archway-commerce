@@ -473,8 +473,16 @@ union all
 select 'reserved_equals_active_reservations', 'variant ' || l.variant_id || ' @ ' || l.location_id, format('reserved %s but active reservations sum to %s', l.reserved, r.held)
 from base.cm__inventory_levels l
 cross join lateral (
-  select coalesce(sum(x.quantity), 0) as held from base.cm__inventory_reservations x
-  where x.org_id = l.org_id and x.variant_id = l.variant_id and x.location_id = l.location_id and x.status = 'active'
+  select coalesce(sum(holds.quantity), 0) as held from (
+    select x.quantity from base.cm__inventory_reservations x
+    where x.org_id = l.org_id and x.variant_id = l.variant_id and x.location_id = l.location_id and x.status = 'active'
+    union all
+    select line.quantity - line.shipped_quantity
+    from base.cm__inventory_transfers t
+    join base.cm__inventory_transfer_lines line on (line.org_id, line.transfer_id) = (t.org_id, t.id)
+    where t.org_id = l.org_id and t.origin_location_id = l.location_id and line.variant_id = l.variant_id
+      and t.ready_at is not null and t.status in ('draft', 'in_transit', 'in_progress')
+  ) holds
 ) r
 where l.reserved <> r.held
 

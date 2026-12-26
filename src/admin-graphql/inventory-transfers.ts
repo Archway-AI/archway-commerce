@@ -47,6 +47,12 @@ export const transferQueryResolvers = {
 };
 
 export const transferMutationResolvers = {
+  inventoryTransferCreateAsReadyToShip: mutation("cm.inventory.transfer_ready", (ctx, { input }: { input: Create }) => create(ctx, input)),
+  inventoryTransferMarkAsReadyToShip: mutation("cm.inventory.transfer_ready", async (ctx, { id }: Id) => {
+    const row = await target(ctx, id);
+    if (row.status !== "draft" || row.readyAt) throw userError(409, ["id"], "Only a draft can be marked ready.", "INVALID_TRANSFER_STATUS");
+    return { id: row.id, expectedVersion: row.version };
+  }),
   inventoryTransferCreate: mutation("cm.inventory.transfer_create", (ctx, { input }: { input: Create }) => create(ctx, input)),
   inventoryTransferDuplicate: mutation("cm.inventory.transfer_create", (ctx, { id }: Id) => duplicate(ctx, id)),
   inventoryTransferEdit: mutation("cm.inventory.transfer_update", (ctx, { id, input }: Id & { input: Edit }) => edit(ctx, id, input)),
@@ -143,7 +149,7 @@ async function transferPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { saved
   const s = inventoryShipments;
   const l = inventoryTransferLines;
   const scope = eq(t.orgId, ctx.orgId);
-  const status = sql`case when ${t.status} = 'in_transit' then 'IN_PROGRESS' else upper(${t.status}) end`;
+  const status = sql`case when ${t.status} = 'draft' and ${t.readyAt} is not null then 'READY_TO_SHIP' when ${t.status} = 'in_transit' then 'IN_PROGRESS' else upper(${t.status}) end`;
   const created = sql`coalesce(uuid_extract_timestamp(${t.id}), ${t.dateCreated})`;
   const name = sql`concat('#T', ${t.number})`;
   const site = (id: SQLWrapper) => sql`(select lower(${locations.name}) from ${locations}
@@ -491,7 +497,7 @@ async function duplicate(ctx: AdminGraphqlCtx, id: string) {
 
 async function edit(ctx: AdminGraphqlCtx, id: string, input: Edit) {
   const row = await target(ctx, id);
-  if (row.status !== "draft") throw userError(409, ["id"], "Only draft transfers can be edited", "TRANSFER_LOCATION_IMMUTABLE");
+  if (row.status !== "draft" || row.readyAt) throw userError(409, ["id"], "Only draft transfers can be edited", "TRANSFER_LOCATION_IMMUTABLE");
   if (Object.keys(input).length === 0) throw userError(400, ["input"], "Specify a change to the transfer", "INVALID");
   const originLocationId = input.originId === undefined ? row.originLocationId : await siteId(ctx, input.originId, "originId");
   const destinationLocationId = input.destinationId === undefined ? row.destinationLocationId : await siteId(ctx, input.destinationId, "destinationId");
@@ -503,7 +509,7 @@ async function edit(ctx: AdminGraphqlCtx, id: string, input: Edit) {
 
 async function close(ctx: AdminGraphqlCtx, id: string, deleting: boolean) {
   const row = await target(ctx, id);
-  if (deleting ? row.status !== "draft" && row.status !== "canceled" : row.status === "canceled" || row.status === "transferred") {
+  if (deleting ? (row.status !== "draft" || row.readyAt) && row.status !== "canceled" : row.status === "canceled" || row.status === "transferred") {
     throw userError(409, ["id"], `Cannot ${deleting ? "delete" : "cancel"} a ${row.status} transfer`, "INVALID_TRANSFER_STATUS");
   }
   const s = inventoryShipments;
@@ -514,7 +520,7 @@ async function close(ctx: AdminGraphqlCtx, id: string, deleting: boolean) {
 
 async function changeItems(ctx: AdminGraphqlCtx, input: Id & ({ lineItems: Item[] } | { transferLineItemIds?: string[] | null })) {
   const row = await target(ctx, input.id, ["input", "id"]);
-  if (row.status !== "draft") throw userError(409, ["input", "id"], "Only a draft transfer can be changed", "INVALID_TRANSFER_STATUS");
+  if (row.status !== "draft" || row.readyAt) throw userError(409, ["input", "id"], "Only a draft transfer can be changed", "INVALID_TRANSFER_STATUS");
   const current = await transferItems(ctx, row.id);
   if (current.some(line => line.pickedForShipmentQuantity)) {
     throw userError(409, ["input", "id"], "This transfer already has draft shipments", "INVALID_TRANSFER_STATUS");

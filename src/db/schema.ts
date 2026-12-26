@@ -687,6 +687,7 @@ export const inventoryTransfers = base.table(
     id: uuid("id").notNull(),
     number: integer("number").notNull(),
     status: text("status").$type<TransferStatus>().notNull().default("draft"),
+    readyAt: ts("ready_at"),
     originLocationId: uuid("origin_location_id").notNull(),
     destinationLocationId: uuid("destination_location_id").notNull(),
     referenceName: text("reference_name"),

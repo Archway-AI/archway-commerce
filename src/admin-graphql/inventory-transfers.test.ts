@@ -4,13 +4,16 @@ import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { createApp, installApp } from "../apps/store.ts";
 import { checkInvariants, formatViolations } from "../checkout/invariants.ts";
-import { seedShop } from "../checkout/test-support.ts";
+import { releaseCheckout } from "../checkout/release.ts";
+import { prepareCheckout } from "../checkout/start.ts";
+import { newCart, seedShop } from "../checkout/test-support.ts";
+import { withOrg } from "../db/org-scope.ts";
 import { withTx } from "../db/client.ts";
 import { inventoryLevels, locations } from "../db/schema.ts";
 import { createKey } from "../governance/keys.ts";
 import { createShipment as createNativeShipment, shipShipment } from "../inventory/shipments.ts";
 import { shipmentCreateInput } from "../inventory/input.ts";
-import { cancelTransfer, deleteTransfer } from "../inventory/transfers.ts";
+import { cancelTransfer, deleteTransfer, shipTransfer } from "../inventory/transfers.ts";
 import { ADMIN_TOKEN, orderWorld, type Json, type OrderWorld } from "../orders/test-support.ts";
 import { adminGid, derivedLegacyId, parseAdminGid } from "./gids.ts";
 
@@ -491,6 +494,115 @@ describe("Admin inventory transfers and shipments", () => {
     const db = await w.t.pool.query("select count(*) from base.cm__inventory_adjustments where org_id=$1 and variant_id=$2 and location_id=$3", [w.shop.orgId, w.shop.A.id, site]);
     assert.equal(Number(db.rows[0].count), 1);
     assert.ok((await gql(activate, { ...args[i], key: randomUUID() }, other)).inventoryActivate.userErrors.length);
+  });
+
+  const createReady = `mutation($input:InventoryTransferCreateAsReadyToShipInput!, $key:String!) {
+    inventoryTransferCreateAsReadyToShip(input:$input) @idempotent(key:$key) { inventoryTransfer { ${transfer} } ${errorFields} }
+  }`;
+  const markReady = `mutation($id:ID!) {
+    inventoryTransferMarkAsReadyToShip(id:$id) { inventoryTransfer { ${transfer} } ${errorFields} }
+  }`;
+  const readTransfer = "query($id:ID!) { inventoryTransfer(id:$id) { id status } }";
+
+  async function stockAtOrigin() {
+    const l = inventoryLevels;
+    const [row] = await w.db.select({ onHand: l.onHand, reserved: l.reserved, committed: l.committed }).from(l)
+      .where(and(eq(l.orgId, w.shop.orgId), eq(l.variantId, w.shop.A.id), eq(l.locationId, w.shop.locationId)));
+    return row;
+  }
+
+  async function assertBalanced() {
+    const violations = await checkInvariants(w.t.pool);
+    assert.deepEqual(violations, [], formatViolations(violations));
+  }
+
+  test("ready stock is held once, split dispatch consumes only its share, and cancellation restores the rest", async () => {
+    const before = await stockAtOrigin();
+    const destination = await level(annex);
+    const { id } = await draft(5);
+    const key = randomUUID();
+    assert.equal((await gql(markReady, { id }, other)).inventoryTransferMarkAsReadyToShip.userErrors[0].code, "TRANSFER_NOT_FOUND");
+    const ready = (await gql(markReady, { id }, ADMIN_TOKEN, key)).inventoryTransferMarkAsReadyToShip;
+    assert.deepEqual(ready.userErrors, []);
+    assert.equal(ready.inventoryTransfer.status, "READY_TO_SHIP");
+    assert.deepEqual((await gql(markReady, { id }, ADMIN_TOKEN, key)).inventoryTransferMarkAsReadyToShip, ready);
+    assert.equal((await gql(markReady, { id })).inventoryTransferMarkAsReadyToShip.userErrors[0].code, "INVALID_TRANSFER_STATUS");
+    assert.equal((await gql(readTransfer, { id })).inventoryTransfer.status, "READY_TO_SHIP");
+    const list = await gql('{ inventoryTransfers(first:10, query:"status:READY_TO_SHIP") { nodes { id status } } }', {});
+    assert.deepEqual(list.inventoryTransfers.nodes, [{ id, status: "READY_TO_SHIP" }]);
+    const drop = `mutation($id:ID!) { inventoryTransferDelete(id:$id) { deletedId ${errorFields} } }`;
+    assert.ok((await gql(drop, { id })).inventoryTransferDelete.userErrors.length);
+    assert.deepEqual(await stockAtOrigin(), { ...before, reserved: before.reserved + 5 });
+    assert.deepEqual(await level(annex), destination);
+    await assertBalanced();
+    const packed = await gql(createShipment, { key: randomUUID(), input: { movementId: id, lineItems: [line(small, 2)] } });
+    const box = packed.inventoryShipmentCreate.inventoryShipment.id;
+    const sent = (await gql(dispatch, { id: box })).inventoryShipmentMarkInTransit;
+    assert.deepEqual(sent.userErrors, []);
+    assert.deepEqual(await stockAtOrigin(), { ...before, onHand: before.onHand - 2, reserved: before.reserved + 3 });
+    assert.deepEqual(await level(annex), { ...destination, incoming: destination.incoming + 2 });
+    await assertBalanced();
+    await withTx(w.db, tx => cancelTransfer(tx, w.shop.orgId, parseAdminGid(id)!.id, undefined));
+    assert.deepEqual(await stockAtOrigin(), before);
+    assert.deepEqual(await level(annex), destination);
+    await assertBalanced();
+  });
+
+  test("competing direct creates never reserve more than available and receipts replay after cancellation", async () => {
+    const before = await stockAtOrigin();
+    const units = before.onHand - before.reserved - before.committed;
+    assert.ok(units > 0);
+    const attempts = [randomUUID(), randomUUID()].map(key => ({ input: input(units), key }));
+    const reader = await appToken("Ready reader", ["read_inventory_transfers"]);
+    assert.equal((await post(createReady, attempts[0], reader)).errors[0].extensions.code, "ACCESS_DENIED");
+    const missing = await post(createReady.replace(" @idempotent(key:$key)", "").replace(", $key:String!", ""), { input: input(1) });
+    assert.equal(missing.errors[0].extensions.code, "BAD_USER_INPUT");
+    const results = await Promise.all(attempts.map(async args => (await gql(createReady, args)).inventoryTransferCreateAsReadyToShip));
+    assert.equal(results.filter(r => r.inventoryTransfer).length, 1);
+    const i = results.findIndex(r => r.inventoryTransfer);
+    const { id, status } = results[i].inventoryTransfer;
+    assert.equal(status, "READY_TO_SHIP");
+    assert.ok(results[1 - i].userErrors.length);
+    assert.deepEqual(await stockAtOrigin(), { ...before, reserved: before.reserved + units });
+    await assertBalanced();
+    const closed = (await gql(cancel, { id })).inventoryTransferCancel;
+    assert.deepEqual(closed.userErrors, []);
+    assert.deepEqual((await gql(createReady, attempts[i])).inventoryTransferCreateAsReadyToShip, results[i]);
+    assert.equal((await gql(readTransfer, { id })).inventoryTransfer.status, "CANCELED");
+    assert.deepEqual(await stockAtOrigin(), before);
+    await assertBalanced();
+  });
+
+  test("a whole transfer consumes only its reservation alongside an open checkout", async () => {
+    const before = await stockAtOrigin();
+    const cart = await newCart(w.shop, [{ variant: w.shop.A, quantity: 1 }], [], "buyer@example.com");
+    const order = await withOrg(w.shop.orgId, () => prepareCheckout(w.db, { paymentsShop: undefined }, cart.token, cart.key));
+    assert.equal(order.kind, "created");
+    const response = await gql(createReady, { input: input(3), key: randomUUID() });
+    const id = parseAdminGid(response.inventoryTransferCreateAsReadyToShip.inventoryTransfer.id)!.id;
+    assert.equal((await stockAtOrigin()).reserved, before.reserved + 4);
+    await assertBalanced();
+    await withTx(w.db, tx => shipTransfer(tx, w.shop.orgId, id, undefined));
+    assert.deepEqual(await stockAtOrigin(), { ...before, reserved: before.reserved + 1, onHand: before.onHand - 3 });
+    await assertBalanced();
+    await withTx(w.db, tx => cancelTransfer(tx, w.shop.orgId, id, undefined));
+    assert.deepEqual(await stockAtOrigin(), { ...before, reserved: before.reserved + 1 });
+    assert.ok(await withTx(w.db, tx => releaseCheckout(tx, w.shop.orgId, order.checkout.checkoutId)));
+    assert.deepEqual(await stockAtOrigin(), before);
+    await assertBalanced();
+  });
+
+  test("a merchant's shipping approval rule also gates a reservation without changing stock", async () => {
+    const app = await appToken("Reserve", ["write_inventory_transfers"]);
+    const { id } = await draft(2);
+    const before = await stockAtOrigin();
+    await w.t.pool.query("update base.cm__gov_policy set rules = $2 where org_id = $1",
+      [w.shop.orgId, { "cm.inventory.transfer_ship": { level: 1 } }]);
+    const mutation = `mutation($id:ID!) { inventoryTransferMarkAsReadyToShip(id:$id) { inventoryTransfer { status } ${errorFields} } }`;
+    const result = (await gql(mutation, { id }, app)).inventoryTransferMarkAsReadyToShip;
+    assert.equal(result.userErrors[0].code, "PENDING_APPROVAL");
+    assert.equal((await gql(readTransfer, { id })).inventoryTransfer.status, "DRAFT");
+    assert.deepEqual(await stockAtOrigin(), before);
   });
 
   test("invalid inputs fail closed and pending transfers leave no inventory change", async () => {

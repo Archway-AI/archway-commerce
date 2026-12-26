@@ -173,7 +173,7 @@ export async function shipShipment(tx: Tx, orgId: string, id: string, actor?: st
   const transferLine = new Map((await transferLines(tx, orgId, t.id)).map((l) => [l.variantId, l]));
   for (const [i, l] of lines.entries()) {
     const ref = { refType: "shipment_line", refId: l.id, reason: "movement_created" as const, note: `transfer #T${t.number} shipment`, actor };
-    await move(tx, orgId, levels, { ...ref, variantId: l.variantId, locationId: t.originLocationId, onHand: -l.quantity, path: ["lines", i, "quantity"] });
+    await move(tx, orgId, levels, { ...ref, variantId: l.variantId, locationId: t.originLocationId, onHand: -l.quantity, transferHold: t.readyAt ? -l.quantity : 0, path: ["lines", i, "quantity"] });
     await move(tx, orgId, levels, { ...ref, variantId: l.variantId, locationId: t.destinationLocationId, incoming: l.quantity });
     const line = transferLine.get(l.variantId)!;
     await tx.update(inventoryTransferLines).set({ shippedQuantity: line.shippedQuantity + l.quantity })

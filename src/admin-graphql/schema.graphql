@@ -4538,6 +4538,52 @@ type InventoryTransferConnection {
   pageInfo: PageInfo!
 }
 
+input InventoryTransferCreateAsReadyToShipInput {
+  originLocationId: ID
+  destinationLocationId: ID
+  lineItems: [InventoryTransferLineItemInput!]! = []
+  dateCreated: DateTime
+  note: String
+  tags: [String!]
+  referenceName: String
+}
+
+type InventoryTransferCreateAsReadyToShipPayload {
+  inventoryTransfer: InventoryTransfer
+  userErrors: [InventoryTransferCreateAsReadyToShipUserError!]!
+}
+
+type InventoryTransferCreateAsReadyToShipUserError {
+  code: InventoryTransferCreateAsReadyToShipUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryTransferCreateAsReadyToShipUserErrorCode {
+  BUNDLED_ITEM
+  DUPLICATE_ITEM
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  INVALID_METAFIELDS
+  INVALID_QUANTITY
+  INVALID_TAG
+  INVALID_TRANSFER_STATUS
+  ITEM_NOT_FOUND
+  ITEMS_EMPTY
+  LOCATION_NOT_ACTIVE
+  LOCATION_NOT_FOUND
+  LOCATION_REQUIRED
+  TAG_EXCEEDS_MAX_LENGTH
+  TRANSFER_NOT_FOUND
+  TRANSFER_ORIGIN_CANNOT_BE_THE_SAME_AS_DESTINATION
+  UNTRACKED_ITEM
+  INVENTORY_STATE_NOT_ACTIVE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
 input InventoryTransferCreateInput {
   originLocationId: ID
   destinationLocationId: ID
@@ -4694,6 +4740,30 @@ type InventoryTransferLineItemUpdate {
   deltaQuantity: Int
   inventoryItemId: ID
   newQuantity: Int
+}
+
+type InventoryTransferMarkAsReadyToShipPayload {
+  inventoryTransfer: InventoryTransfer
+  userErrors: [InventoryTransferMarkAsReadyToShipUserError!]!
+}
+
+type InventoryTransferMarkAsReadyToShipUserError {
+  code: InventoryTransferMarkAsReadyToShipUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryTransferMarkAsReadyToShipUserErrorCode {
+  INVALID_ITEM
+  INVALID_TRANSFER_STATUS
+  ITEMS_EMPTY
+  LOCATION_NOT_ACTIVE
+  LOCATION_NOT_FOUND
+  LOCATION_REQUIRED
+  TRANSFER_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
 }
 
 input InventoryTransferRemoveItemsInput {
@@ -6583,9 +6653,11 @@ type Mutation {
   inventoryShipmentUpdateItemQuantities(id: ID!, items: [InventoryShipmentUpdateItemQuantitiesInput!] = []): InventoryShipmentUpdateItemQuantitiesPayload
   inventoryTransferCancel(id: ID!): InventoryTransferCancelPayload
   inventoryTransferCreate(input: InventoryTransferCreateInput!): InventoryTransferCreatePayload
+  inventoryTransferCreateAsReadyToShip(input: InventoryTransferCreateAsReadyToShipInput!): InventoryTransferCreateAsReadyToShipPayload
   inventoryTransferDelete(id: ID!): InventoryTransferDeletePayload
   inventoryTransferDuplicate(id: ID!): InventoryTransferDuplicatePayload
   inventoryTransferEdit(id: ID!, input: InventoryTransferEditInput!): InventoryTransferEditPayload
+  inventoryTransferMarkAsReadyToShip(id: ID!): InventoryTransferMarkAsReadyToShipPayload
   inventoryTransferRemoveItems(input: InventoryTransferRemoveItemsInput!): InventoryTransferRemoveItemsPayload
   inventoryTransferSetItems(input: InventoryTransferSetItemsInput!): InventoryTransferSetItemsPayload
   locationActivate(locationId: ID!): LocationActivatePayload

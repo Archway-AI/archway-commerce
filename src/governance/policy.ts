@@ -68,6 +68,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.inventory.set_threshold": { level: 2 },
   "cm.inventory.transfer_create": { level: 2 },
   "cm.inventory.transfer_update": { level: 2 },
+  "cm.inventory.transfer_ready": { level: 2 },
   "cm.inventory.transfer_ship": { level: 2 },
   "cm.inventory.transfer_receive": { level: 2 },
   "cm.inventory.transfer_cancel": { level: 2 },
@@ -561,6 +562,9 @@ export function affectedActions(action: string, params: Params): ActionName[] {
     if (body?.associate?.length || body?.dissociate?.length) effects.push("cm.shipping_profile.set_products");
     if (body?.zones?.length) effects.push("cm.shipping_zone.create", "cm.shipping_rate.create");
     return effects;
+  }
+  if (action === "cm.inventory.transfer_ready") {
+    return [params.id ? "cm.inventory.transfer_update" : "cm.inventory.transfer_create", "cm.inventory.transfer_ship"];
   }
   if (action === "cm.inventory.toggle_activation") return ["cm.inventory.activate", "cm.inventory.adjust"];
   if (action === "cm.inventory.activate") return ["cm.inventory.adjust"];

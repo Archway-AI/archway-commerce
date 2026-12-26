@@ -40,6 +40,7 @@ describe("inventory operations", () => {
       "cm.inventory.transfer_cancel",
       "cm.inventory.transfer_create",
       "cm.inventory.transfer_delete",
+      "cm.inventory.transfer_ready",
       "cm.inventory.transfer_receive",
       "cm.inventory.transfer_ship",
       "cm.inventory.transfer_update",

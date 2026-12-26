@@ -83,6 +83,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.variant.bulk_delete": "GraphQL replay in admin-graphql/variant-operations.test.ts",
   "cm.variant.bulk_reorder": "GraphQL replay in admin-graphql/variant-operations.test.ts",
   "cm.product_options.edit": "GraphQL replay in admin-graphql/product-options.test.ts",
+  "cm.inventory.transfer_ready": "Competing reservations and GraphQL replay in admin-graphql/inventory-transfers.test.ts",
   "cm.inventory.toggle_activation": "GraphQL replay in admin-graphql/inventory-activation.test.ts",
   "cm.shipping_profile.configure": "GraphQL replay in admin-graphql/delivery-profiles.test.ts",
   "cm.collection.duplicate": "GraphQL replay in admin-graphql/catalog-lifecycle.test.ts",

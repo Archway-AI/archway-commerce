@@ -197,6 +197,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   collectionCreate: ["write_products"], collectionUpdate: ["write_products"],
   discountAutomaticBasicCreate: ["write_discounts"], discountAutomaticBasicUpdate: ["write_discounts"],
   discountAutomaticActivate: ["write_discounts"], discountAutomaticDeactivate: ["write_discounts"], discountAutomaticDelete: ["write_discounts"],
+  inventoryTransferCreateAsReadyToShip: ["write_inventory_transfers"], inventoryTransferMarkAsReadyToShip: ["write_inventory_transfers"],
   inventoryTransferCreate: ["write_inventory_transfers"], inventoryTransferEdit: ["write_inventory_transfers"],
   inventoryTransferDuplicate: ["write_inventory_transfers"], inventoryTransferCancel: ["write_inventory_transfers"],
   inventoryTransferDelete: ["write_inventory_transfers"], inventoryTransferRemoveItems: ["write_inventory_transfers"],
