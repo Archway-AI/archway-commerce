@@ -22,6 +22,7 @@
 
 use crate::model::*;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -78,7 +79,7 @@ struct Cand<'a> {
     state: State,
     blocks_rival: bool,
     shipping_amount: i128,
-    matched_lines: Option<Vec<usize>>,
+    matched_lines: Option<Cow<'a, [usize]>>,
 }
 
 impl<'a> Cand<'a> {
@@ -195,12 +196,18 @@ fn buy_x_get_y(def: &Discount, lines: &[L], buy: &[usize]) -> Vec<(usize, i128, 
 }
 
 /// Shares `amount` across `lines` in proportion to what each still costs. Cumulative rounding keeps the shares exact.
-fn allocate(lines: &mut [L], eligible: &[usize], amount: i128, cand: usize) {
-    let whole: i128 = eligible.iter().map(|&i| lines[i].total).sum();
+fn allocate(lines: &mut [L], eligible: &[usize], amount: i128, whole: i128, cand: usize) {
+    // amount and running are bounded by whole. When whole fits in 32 bits,
+    // the product fits in 64 and Wasm can divide it in one instruction.
+    let narrow = whole <= u32::MAX as i128;
     let (mut running, mut allocated) = (0i128, 0i128);
     for &i in eligible {
         running += lines[i].total;
-        let upto = amount * running / whole;
+        let upto = if narrow {
+            (amount as u64 * running as u64 / whole as u64) as i128
+        } else {
+            amount * running / whole
+        };
         let share = upto - allocated;
         if share > 0 {
             lines[i].allocs.push((cand, share));
@@ -363,7 +370,6 @@ fn try_apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) ->
             cands[i].state = State::Applied { amount: 0 };
             continue;
         }
-        let remaining: i128 = eligible.iter().map(|&k| lines[k].total).sum();
         let amount = match def.kind {
             Kind::BuyXGetY => {
                 let taken = buy_x_get_y(def, lines, eligible);
@@ -386,9 +392,10 @@ fn try_apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) ->
                 } else {
                     def.amount_minor.map_or(0, |m| m.0 as i128)
                 };
+                let remaining: i128 = eligible.iter().map(|&k| lines[k].total).sum();
                 let amount = wanted.min(remaining);
                 if remaining > 0 && amount > 0 {
-                    allocate(lines, eligible, amount, i);
+                    allocate(lines, eligible, amount, remaining, i);
                 }
                 amount
             }
@@ -407,7 +414,7 @@ pub fn price(req: &Request) -> R<Response> {
     }
 
     // 1. Lines.
-    let mut lines: Vec<L> = vec![];
+    let mut lines = Vec::with_capacity(req.lines.len());
     let mut subtotal: i128 = 0;
     for src in &req.lines {
         if src.unit_minor.0 < 0 || src.quantity < 0 || src.weight_grams < 0 {
@@ -461,8 +468,10 @@ pub fn price(req: &Request) -> R<Response> {
         .and_then(|rates| rates.quotes(subtotal).map(|q| q.amount).min())
         .unwrap_or(0);
 
+    // Cart-wide offers share their original pool. Stage minimums still use current balances.
+    let cart_wide = OnceCell::new();
     for cand in &mut cands {
-        cand.state = judge(cand, req, &lines, subtotal, cheapest_before)?;
+        cand.state = judge(cand, req, &lines, subtotal, cheapest_before, &cart_wide)?;
     }
 
     // 3. Rank once. Conflicts are provisional until all selected discounts pass their stage minimums.
@@ -599,8 +608,7 @@ pub fn price(req: &Request) -> R<Response> {
         cards.push(GiftCardResult { id: card.id.clone(), applied_minor: to_minor(applied, "A gift card payment")?, balance_after_minor: to_minor(balance - applied, "A gift card balance")? });
     }
     let discounts = cands.iter().map(|c| present(c)).collect::<Vec<_>>();
-    let discount_ids: Vec<String> = cands.iter().map(|c| c.def.map(|d| d.id.clone()).unwrap_or_default()).collect();
-    let mut out_lines = vec![];
+    let mut out_lines = Vec::with_capacity(lines.len());
     for l in &lines {
         out_lines.push(LineResult {
             id: l.src.id.clone(),
@@ -614,7 +622,7 @@ pub fn price(req: &Request) -> R<Response> {
             allocations: l
                 .allocs
                 .iter()
-                .map(|&(i, a)| Ok(Allocation { discount_id: discount_ids[i].clone(), amount_minor: to_minor(a, "A discount")? }))
+                .map(|&(i, a)| Ok(Allocation { discount_id: cands[i].def.expect("applied").id.clone(), amount_minor: to_minor(a, "A discount")? }))
                 .collect::<R<Vec<_>>>()?,
         });
     }
@@ -687,8 +695,26 @@ fn covers_destination(def: &Discount, destination: Option<&Destination>) -> bool
     !country.is_empty() && countries.iter().any(|c| c.to_uppercase() == country)
 }
 
+struct EligibleLines {
+    indices: Vec<usize>,
+    subtotal: i128,
+    quantity: i128,
+}
+
+impl EligibleLines {
+    fn new(def: &Discount, lines: &[L]) -> Self {
+        let indices = buy_set(def, lines);
+        let subtotal = indices.iter().map(|&i| lines[i].subtotal).sum();
+        let quantity = indices.iter().map(|&i| lines[i].qty).sum();
+        Self { indices, subtotal, quantity }
+    }
+}
+
 /// Whether one discount could apply to these lines on its own, and what it would save.
-fn judge(cand: &mut Cand, req: &Request, lines: &[L], subtotal: i128, cheapest_shipping: i128) -> R<State> {
+fn judge<'a>(
+    cand: &mut Cand<'a>, req: &Request, lines: &[L], subtotal: i128,
+    cheapest_shipping: i128, cart_wide: &'a OnceCell<EligibleLines>,
+) -> R<State> {
     let reject = |reason| Ok(State::Rejected(reason));
     let Some(def) = cand.def else { return reject(NOT_FOUND) };
     if !def.active || !in_window(req.now, def.starts_at, def.ends_at) || !covers_destination(def, req.destination.as_ref()) {
@@ -730,9 +756,13 @@ fn judge(cand: &mut Cand, req: &Request, lines: &[L], subtotal: i128, cheapest_s
         return Ok(State::Eligible { potential });
     }
 
-    let eligible = buy_set(def, lines);
-    let eligible_subtotal: i128 = eligible.iter().map(|&i| lines[i].subtotal).sum();
-    let eligible_quantity: i128 = eligible.iter().map(|&i| lines[i].qty).sum();
+    let (eligible, eligible_subtotal, eligible_quantity) = if def.applies_to == Scope::All {
+        let pool = cart_wide.get_or_init(|| EligibleLines::new(def, lines));
+        (Cow::Borrowed(pool.indices.as_slice()), pool.subtotal, pool.quantity)
+    } else {
+        let pool = EligibleLines::new(def, lines);
+        (Cow::Owned(pool.indices), pool.subtotal, pool.quantity)
+    };
     if eligible_subtotal < min_subtotal {
         return reject(NOT_IN_RANGE);
     }
@@ -759,8 +789,8 @@ fn judge(cand: &mut Cand, req: &Request, lines: &[L], subtotal: i128, cheapest_s
     if potential == 0 {
         return reject(NO_ENTITLED_LINES);
     }
-    // Only the matched line indices survive a retry. Bound their storage by the offer's input size.
-    if eligible.len() <= def.product_ids.len() + def.collection_ids.len() {
+    // Borrow cart-wide indices across retries. Bound each private list by its offer input size.
+    if def.applies_to == Scope::All || eligible.len() <= def.product_ids.len() + def.collection_ids.len() {
         cand.matched_lines = Some(eligible);
     }
     Ok(State::Eligible { potential })

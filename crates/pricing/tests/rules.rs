@@ -17,6 +17,33 @@ fn totals_reconcile_to_exact_minor_units_with_rounded_allocations() {
 }
 
 #[test]
+fn cumulative_shares_are_exact_at_the_allocation_width_boundary() {
+    for whole in [i64::from(u32::MAX), 1 << 32, (1 << 32) + 1, i64::MAX] {
+        let first = whole / 2;
+        let lines = vec![line("a", 1, first), line("b", 1, whole - first)];
+        let out = ok(&request(lines, &["SAVE"], vec![fixed("SAVE", whole - 1, "USD")]));
+        // The first cumulative share rounds down, leaving the last cent on the first line.
+        assert_eq!(minor(&out["lines"][0]["total_minor"]), 1);
+        assert_eq!(minor(&out["lines"][1]["total_minor"]), 0);
+        assert_eq!(minor(&out["discount_minor"]), whole - 1);
+    }
+}
+
+#[test]
+fn cart_wide_offers_share_only_discountable_lines_and_recheck_their_stage_minimums() {
+    let mut product = percent("PRODUCT", 2500);
+    product["class"] = json!("product");
+    let mut order = fixed("ORDER", 150, "USD");
+    order["minimum_subtotal_minor"] = json!("800");
+    let lines = vec![gift_card_line("card", 1, 1000), non_discountable_line("other", 1, 2000), line("tee", 1, 1000)];
+    let out = ok(&request(lines, &["PRODUCT", "ORDER", "SAVE"], vec![product, order, percent("SAVE", 1000)]));
+    assert_eq!(out["discounts"][1]["reason"], "DISCOUNT_PURCHASE_NOT_IN_RANGE");
+    assert_eq!(minor(&out["discounts"][2]["amount_minor"]), 75);
+    assert_eq!(minor(&out["lines"][2]["total_minor"]), 675);
+    assert_eq!(minor(&out["total_minor"]), 3675);
+}
+
+#[test]
 fn stacked_discounts_never_pass_the_subtotal() {
     let out = ok(&request(legacy_lines(), &["SAVE10", "BIG"], vec![percent("SAVE10", 1000), fixed("BIG", 10_000, "USD")]));
     assert_eq!(minor(&out["total_minor"]), 0);
