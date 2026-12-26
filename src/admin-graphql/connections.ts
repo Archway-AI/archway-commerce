@@ -55,8 +55,8 @@ function orderFilter(ctx: AdminGraphqlCtx, query?: string | null, customerId?: s
       case "tag": return tagMatches(orders.tags, value, prefix);
       case "email": return personalFilter(ctx.canReadPii, textMatches(orders.email, value, prefix, !prefix));
       case "sku": return matchingSku(value, prefix, !prefix);
-      case "customer_id": return matchingCustomer(idMatches(customers.legacyId, customers.id, value, "Customer"));
-      case "id": return idMatches(orders.legacyId, orders.id, value, "Order");
+      case "customer_id": return matchingCustomer(idMatches(customers.legacyId, customers.id, value, "Customer", op));
+      case "id": return idMatches(orders.legacyId, orders.id, value, "Order", op);
       case "created_at": return dateMatches(orders.createdAt, op, value);
       case "processed_at": return dateMatches(orders.placedAt, op, value);
       case "updated_at": return dateMatches(orders.updatedAt, op, value);
@@ -118,7 +118,7 @@ function productFilter(ctx: AdminGraphqlCtx, query?: string | null) {
       case "tag": return tagMatches(products.tags, value, prefix);
       case "sku": return matchingVariant(variants.sku, value, prefix, !prefix);
       case "barcode": return matchingVariant(variants.barcode, value, prefix, !prefix);
-      case "id": return idMatches(products.legacyId, products.id, value, "Product");
+      case "id": return idMatches(products.legacyId, products.id, value, "Product", op);
       case "gift_card": return boolMatches(products.isGiftCard, value);
       case "inventory_total": return numberMatches(inventoryTotal, op, value);
       case "created_at": return dateMatches(products.createdAt, op, value);
@@ -155,7 +155,7 @@ function customerFilter(ctx: AdminGraphqlCtx, query?: string | null) {
       case "email_marketing_state": return textMatches(
         sql`case when ${customers.acceptsMarketing} then 'subscribed' else 'not_subscribed' end`, value, prefix, true,
       );
-      case "id": return idMatches(customers.legacyId, customers.id, value, "Customer");
+      case "id": return idMatches(customers.legacyId, customers.id, value, "Customer", op);
       case "created_at": return dateMatches(customers.createdAt, op, value);
       case "updated_at": return dateMatches(customers.updatedAt, op, value);
     }
@@ -191,8 +191,9 @@ function variantFilter(ctx: AdminGraphqlCtx, query?: string | null) {
   const parent = (predicate: SQLWrapper) => sql`exists (select 1 from ${products} where ${parentProduct} and ${predicate})`;
   const search = searchInSql(query, (field, op, value, prefix) => {
     switch (field) {
-      case "id": return idMatches(variants.legacyId, variants.id, value, "ProductVariant");
-      case "product_id": return parent(idMatches(products.legacyId, products.id, value, "Product"));
+      case "id": return idMatches(variants.legacyId, variants.id, value, "ProductVariant", op);
+      case "product_id": return parent(idMatches(products.legacyId, products.id, value, "Product", op));
+      case "created_at": case "updated_at": return unsupported("Variant timestamps are unavailable.");
       case "title": return textMatches(variants.title, value, prefix);
       case "product_title": return parent(textMatches(products.title, value, prefix));
       case "product_type": return parent(textMatches(products.productType, value, prefix, !prefix));

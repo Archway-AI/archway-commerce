@@ -43,10 +43,11 @@ export function tagMatches(column: SQLWrapper, value: string, prefix: boolean): 
   )`;
 }
 
-export function idMatches(legacyId: SQLWrapper, id: SQLWrapper, raw: string, type: string): SQL {
+export function idMatches(legacyId: SQLWrapper, id: SQLWrapper, raw: string, type: string, op: CompareOp = "="): SQL {
   const suffix = searchId(raw, type);
   const number = legacyIdFromString(suffix);
-  if (number !== null) return sql`${legacyId} = ${number.toString()}`;
+  if (number !== null) return sql`${legacyId} ${sql.raw(op)} ${number.toString()}`;
+  if (op !== "=") return sql`false`;
   return isUuid(suffix) ? sql`${id} = ${suffix}` : sql`false`;
 }
 

@@ -3,11 +3,19 @@ schema {
   mutation: Mutation
 }
 
+directive @idempotent(key: String!) on FIELD
+
 scalar ARN
 
 type AccessScope {
   description: String!
   handle: String!
+}
+
+type ApiVersion {
+  displayName: String!
+  handle: String!
+  supported: Boolean!
 }
 
 type App implements Node {
@@ -2298,6 +2306,48 @@ input IncomingRequestLineItemInput {
   message: String
 }
 
+input InventoryAdjustQuantitiesInput {
+  reason: String!
+  name: String!
+  referenceDocumentUri: String
+  changes: [InventoryChangeInput!]!
+}
+
+type InventoryAdjustQuantitiesPayload {
+  inventoryAdjustmentGroup: InventoryAdjustmentGroup
+  userErrors: [InventoryAdjustQuantitiesUserError!]!
+}
+
+type InventoryAdjustQuantitiesUserError {
+  code: InventoryAdjustQuantitiesUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryAdjustQuantitiesUserErrorCode {
+  INTERNAL_LEDGER_DOCUMENT
+  INVALID_AVAILABLE_DOCUMENT
+  INVALID_INVENTORY_ITEM
+  INVALID_LEDGER_DOCUMENT
+  INVALID_LOCATION
+  INVALID_QUANTITY_DOCUMENT
+  INVALID_QUANTITY_NAME
+  INVALID_QUANTITY_TOO_LOW
+  INVALID_QUANTITY_TOO_HIGH
+  INVALID_REASON
+  INVALID_REFERENCE_DOCUMENT
+  SERVICE_UNAVAILABLE
+  CHANGE_FROM_QUANTITY_STALE
+  ADJUST_QUANTITIES_FAILED
+  MAX_ONE_LEDGER_DOCUMENT
+  NON_MUTABLE_INVENTORY_ITEM
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 type InventoryAdjustmentGroup implements Node {
   changes(inventoryItemIds: [ID!], locationIds: [ID!], quantityNames: [String!]): [InventoryChange!]!
   createdAt: DateTime!
@@ -2319,6 +2369,14 @@ type InventoryChange {
   location: Location
   name: String!
   quantityAfterChange: Int
+}
+
+input InventoryChangeInput {
+  delta: Int!
+  changeFromQuantity: Int
+  inventoryItemId: ID!
+  locationId: ID!
+  ledgerDocumentUri: String
 }
 
 type InventoryItem implements Node {
@@ -2392,6 +2450,63 @@ type InventoryLevelEdge {
 input InventoryLevelInput {
   availableQuantity: Int!
   locationId: ID!
+}
+
+input InventoryMoveQuantitiesInput {
+  reason: String!
+  referenceDocumentUri: String!
+  changes: [InventoryMoveQuantityChange!]!
+}
+
+type InventoryMoveQuantitiesPayload {
+  inventoryAdjustmentGroup: InventoryAdjustmentGroup
+  userErrors: [InventoryMoveQuantitiesUserError!]!
+}
+
+type InventoryMoveQuantitiesUserError {
+  code: InventoryMoveQuantitiesUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryMoveQuantitiesUserErrorCode {
+  INTERNAL_LEDGER_DOCUMENT
+  INVALID_AVAILABLE_DOCUMENT
+  INVALID_INVENTORY_ITEM
+  INVALID_LEDGER_DOCUMENT
+  INVALID_LOCATION
+  INVALID_QUANTITY_DOCUMENT
+  INVALID_QUANTITY_NAME
+  INVALID_QUANTITY_NEGATIVE
+  INVALID_QUANTITY_TOO_HIGH
+  INVALID_REASON
+  INVALID_REFERENCE_DOCUMENT
+  SERVICE_UNAVAILABLE
+  CHANGE_FROM_QUANTITY_STALE
+  MOVE_QUANTITIES_FAILED
+  DIFFERENT_LOCATIONS
+  SAME_QUANTITY_NAME
+  MAXIMUM_LEDGER_DOCUMENT_URIS
+  NON_MUTABLE_INVENTORY_ITEM
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input InventoryMoveQuantityChange {
+  inventoryItemId: ID!
+  quantity: Int!
+  from: InventoryMoveQuantityTerminalInput!
+  to: InventoryMoveQuantityTerminalInput!
+}
+
+input InventoryMoveQuantityTerminalInput {
+  locationId: ID!
+  name: String!
+  ledgerDocumentUri: String
+  changeFromQuantity: Int
 }
 
 type InventoryQuantity implements Node {
@@ -3210,6 +3325,8 @@ type Mutation {
   fulfillmentServiceCreate(name: String!, callbackUrl: URL, trackingSupport: Boolean = false, inventoryManagement: Boolean = false, requiresShippingMethod: Boolean = true): FulfillmentServiceCreatePayload
   fulfillmentServiceDelete(id: ID!, destinationLocationId: ID, inventoryAction: FulfillmentServiceDeleteInventoryAction = TRANSFER): FulfillmentServiceDeletePayload
   fulfillmentServiceUpdate(id: ID!, name: String, callbackUrl: URL, trackingSupport: Boolean, inventoryManagement: Boolean, requiresShippingMethod: Boolean = true): FulfillmentServiceUpdatePayload
+  inventoryAdjustQuantities(input: InventoryAdjustQuantitiesInput!): InventoryAdjustQuantitiesPayload
+  inventoryMoveQuantities(input: InventoryMoveQuantitiesInput!): InventoryMoveQuantitiesPayload @deprecated
   inventorySetQuantities(input: InventorySetQuantitiesInput!): InventorySetQuantitiesPayload
   metafieldsSet(metafields: [MetafieldsSetInput!]!): MetafieldsSetPayload
   metaobjectCreate(metaobject: MetaobjectCreateInput!): MetaobjectCreatePayload
@@ -3219,6 +3336,8 @@ type Mutation {
   metaobjectDelete(id: ID!): MetaobjectDeletePayload
   metaobjectUpdate(id: ID!, metaobject: MetaobjectUpdateInput!): MetaobjectUpdatePayload
   metaobjectUpsert(handle: MetaobjectHandleInput!, metaobject: MetaobjectUpsertInput, values: JSON): MetaobjectUpsertPayload
+  orderClose(input: OrderCloseInput!): OrderClosePayload
+  orderOpen(input: OrderOpenInput!): OrderOpenPayload
   orderUpdate(input: OrderInput!): OrderUpdatePayload
   productCreate(product: ProductCreateInput, media: [CreateMediaInput!]): ProductCreatePayload
   productUpdate(product: ProductUpdateInput, media: [CreateMediaInput!], identifier: ProductUpdateIdentifiers): ProductUpdatePayload
@@ -3365,6 +3484,15 @@ enum OrderCancelReason {
   OTHER
 }
 
+input OrderCloseInput {
+  id: ID!
+}
+
+type OrderClosePayload {
+  order: Order
+  userErrors: [UserError!]!
+}
+
 type OrderConnection {
   edges: [OrderEdge!]!
   nodes: [Order!]!
@@ -3412,6 +3540,15 @@ input OrderInput {
   metafields: [MetafieldInput!]
   localizedFields: [LocalizedFieldInput!]
   poNumber: String
+}
+
+input OrderOpenInput {
+  id: ID!
+}
+
+type OrderOpenPayload {
+  order: Order
+  userErrors: [UserError!]!
 }
 
 enum OrderRiskLevel {
@@ -3857,6 +3994,7 @@ type QueryRoot {
   productVariantsCount(query: String, limit: Int = 10000): Count
   products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductSortKeys = ID, query: String, savedSearchId: ID): ProductConnection!
   productsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
+  publicApiVersions: [ApiVersion!]!
   sellingPlanGroup(id: ID!): SellingPlanGroup
   sellingPlanGroups(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SellingPlanGroupSortKeys = ID, query: String): SellingPlanGroupConnection!
   shop: Shop!

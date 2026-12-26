@@ -21,6 +21,13 @@ const MAX_CHANGES = 250;
 const adjustment = { reason: oneOf(...ADJUST_REASONS), name: oneOf(...QUANTITY_NAMES), referenceDocumentUri: optional(text) };
 const inventoryAt = { inventoryItemId: uuid, locationId: uuid };
 
+const expected = (value: unknown, field: string) => {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < -2_147_483_648 || value > 2_147_483_647) {
+    throw new WriteError(400, `${field} must be a signed 32-bit integer`);
+  }
+  return value;
+};
+
 const signed = (value: unknown, field: string): number => {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value === 0 || Math.abs(value) > 2_147_483_647) {
     throw new WriteError(400, `${field} must be a whole number other than 0`);
@@ -48,7 +55,7 @@ function validateChanges(changes: { inventoryItemId: string; locationId: string 
 export function adjustInput(input: Input) {
   const parsed = fields(input, {
     ...adjustment,
-    changes: list((value, field) => fields(object(value, field), { ...inventoryAt, delta: signed, ledgerDocumentUri: optional(text) }, { prefix: field })),
+    changes: list((value, field) => fields(object(value, field), { ...inventoryAt, delta: signed, changeFromQuantity: optional(nullable(expected)), ledgerDocumentUri: optional(text) }, { prefix: field })),
   });
   validateChanges(parsed.changes, "changes");
   return parsed;
@@ -56,12 +63,6 @@ export function adjustInput(input: Input) {
 
 /** InventorySetQuantitiesInput as stored by governance, with local UUIDs in place of gids. */
 export function setQuantitiesInput(input: Input) {
-  const expected = (value: unknown, field: string) => {
-    if (typeof value !== "number" || !Number.isInteger(value) || value < -2_147_483_648 || value > 2_147_483_647) {
-      throw new WriteError(400, `${field} must be a signed 32-bit integer`);
-    }
-    return value;
-  };
   const parsed = fields(input, {
     ...adjustment,
     quantities: list((value, field) => fields(object(value, field), { ...inventoryAt, quantity: int32, changeFromQuantity: optional(nullable(expected)) }, { prefix: field })),
@@ -76,7 +77,7 @@ export function setQuantitiesInput(input: Input) {
  */
 export function moveInput(input: Input) {
   const terminal = (value: unknown, field: string) =>
-    fields(object(value, field), { locationId: uuid, inventoryItemId: uuid, name: text, ledgerDocumentUri: optional(text) });
+    fields(object(value, field), { locationId: uuid, inventoryItemId: uuid, name: text, changeFromQuantity: optional(nullable(expected)), ledgerDocumentUri: optional(text) });
   const parsed = fields(input, {
     reason: oneOf(...ADJUST_REASONS), referenceDocumentUri: optional(text),
     changes: list((value, field) => fields(object(value, field), { quantity: positive, from: terminal, to: terminal })),

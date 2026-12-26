@@ -239,7 +239,7 @@ try {
 
   await check("mutation inventorySetQuantities", async () => {
     const r = await client.request(`mutation($input: InventorySetQuantitiesInput!) {
-      inventorySetQuantities(input: $input) {
+      inventorySetQuantities(input: $input) @idempotent(key: "${randomUUID()}") {
         inventoryAdjustmentGroup { reason changes { delta quantityAfterChange } }
         userErrors { field message code }
       }
@@ -248,7 +248,7 @@ try {
         input: {
           reason: "correction",
           name: "on_hand",
-          quantities: [{ inventoryItemId: itemAGid, locationId: locationGid, quantity: 25 }],
+          quantities: [{ inventoryItemId: itemAGid, locationId: locationGid, quantity: 25, changeFromQuantity: null }],
         },
       },
     });

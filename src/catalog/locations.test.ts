@@ -46,6 +46,7 @@ describe("Storefront pickup", () => {
 
   test("only active, public pickup stores appear through locations and node, with definition-gated metadata", async () => {
     const { data, errors } = await s.gql(`query($ids: [ID!]!) {
+      publicApiVersions { handle supported }
       locations(first: 10, sortKey: CITY) { nodes {
         id name address { city address1 country countryCode provinceCode formatted latitude longitude phone }
         metafields(identifiers: [{namespace: "ucp", key: "public"}, {namespace: "storefront", key: "pickup_time"}]) {
@@ -55,6 +56,7 @@ describe("Storefront pickup", () => {
       nodes(ids: $ids) { ... on Location { id } }
     }`, { ids: [`gid://archway/Location/${ottawa}`, gid("Location", privateId), gid("Location", foreignId), gid("Location", 42)] });
     assert.equal(errors, undefined, JSON.stringify(errors));
+    assert.deepEqual(data.publicApiVersions, [{ handle: "2026-10", supported: true }]);
     assert.deepEqual(data.nodes, [{ id: gid("Location", ottawa) }, null, null, null]);
     assert.deepEqual(data.locations.nodes.map((l: { name: string }) => l.name), ["West", "East"]);
     assert.deepEqual(data.locations.nodes[0].metafields, [null, { value: time, parentResource: { name: "West" } }]);

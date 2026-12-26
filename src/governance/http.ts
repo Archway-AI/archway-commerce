@@ -52,6 +52,10 @@ const IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,200}$/;
 export function idempotencyKeyOf(c: Context): string {
   const given = c.req.header("idempotency-key");
   if (given === undefined) return randomUUIDv7();
+  return validateIdempotencyKey(given);
+}
+
+export function validateIdempotencyKey(given: string): string {
   if (!IDEMPOTENCY_KEY.test(given)) throw new GovernanceError(400, "bad_idempotency_key", "Idempotency-Key must be 1 to 200 printable characters");
   if (given.startsWith("module-event:")) throw new GovernanceError(400, "bad_idempotency_key", "Idempotency-Key begins with a reserved prefix");
   return given;

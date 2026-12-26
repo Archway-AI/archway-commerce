@@ -7,6 +7,8 @@ import type { Context } from "hono";
  */
 export const API_VERSION = "2026-10";
 
+export const publicApiVersions = () => [{ handle: API_VERSION, displayName: API_VERSION, supported: true }];
+
 /** The 404 for a request whose `:version` path segment is not `API_VERSION`; undefined when it is. */
 export function unsupportedVersion(c: Context): Response | undefined {
   const version = c.req.param("version");

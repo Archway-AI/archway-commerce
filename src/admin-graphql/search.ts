@@ -2,7 +2,7 @@
 // Supports: bare terms, "quoted terms", prefix wildcards (foo*), field:value, field:"quoted",
 // comparisons (>, >=, <, <=), negation (-field:value, NOT expr), implicit/explicit AND, OR, and parentheses.
 import { GraphQLError } from "graphql";
-import { parseAdminGid } from "./gids.ts";
+import { legacyIdFromString, parseAdminGid } from "./gids.ts";
 
 export type CompareOp = "=" | ">" | ">=" | "<" | "<=";
 
@@ -260,7 +260,18 @@ export function searchId(raw: string, type: string): string {
   return parsed?.type === type ? parsed.id : "";
 }
 
-export function matchId(legacyId: bigint | string | null | undefined, uuid: string, raw: string, type: string): boolean {
+export function matchId(legacyId: bigint | string | null | undefined, uuid: string, raw: string, type: string, op: CompareOp = "="): boolean {
   const suffix = searchId(raw, type);
+  if (op !== "=") {
+    const target = legacyIdFromString(suffix);
+    if (target === null || legacyId == null) return false;
+    const actual = BigInt(legacyId);
+    switch (op) {
+      case ">": return actual > target;
+      case ">=": return actual >= target;
+      case "<": return actual < target;
+      case "<=": return actual <= target;
+    }
+  }
   return (legacyId != null && String(legacyId) === suffix) || uuid.toLowerCase() === suffix.toLowerCase();
 }

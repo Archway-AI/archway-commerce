@@ -29,6 +29,18 @@ export async function moveQuantities(tx: Tx, orgId: string, input: ReturnType<ty
     await requireLocation(tx, orgId, c.from.locationId, path(i, "from", "locationId"));
   }
   const levels = await lockLevels(tx, orgId, input.changes.map((c) => ({ variantId: c.from.inventoryItemId, locationId: c.from.locationId })), byVariant);
+  // Compare both sides against the locked opening balances, before moving any units.
+  for (const [i, change] of input.changes.entries()) {
+    for (const side of ["from", "to"] as const) {
+      const end = change[side];
+      if (end.changeFromQuantity == null) continue;
+      const level = levels.get(`${end.inventoryItemId}|${end.locationId}`)!;
+      const current = quantityNamed(level, end.name as "available" | BucketName);
+      if (current !== end.changeFromQuantity) {
+        throw userError(409, path(i, side, "changeFromQuantity"), `Current quantity is ${current}, not ${end.changeFromQuantity}`, "CHANGE_FROM_QUANTITY_STALE");
+      }
+    }
+  }
   const changes = [];
   for (const [i, c] of input.changes.entries()) {
     for (const [side, sign] of [["from", -1], ["to", 1]] as const) {

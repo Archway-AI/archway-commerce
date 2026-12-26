@@ -2,6 +2,7 @@
 // fields that are not listed here fall through to graphql's default resolver (property of the same name, else null).
 import { randomBytes } from "node:crypto";
 import { GraphQLError } from "graphql";
+import { publicApiVersions } from "../http/api-version.ts";
 import { locationGid, locationIdOf } from "../ucp/location.ts";
 import { availability, orderedStores, pickupById, type LocationArgs, type PickupStore } from "./locations.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
@@ -769,6 +770,7 @@ async function lookupNode(ctx: Ctx, id: string): Promise<unknown> {
 const withType = (type: string, value: object | null) => (value ? { __typename: type, ...value } : null);
 
 const QueryRoot = {
+  publicApiVersions,
   shop: () => ({}),
   locations: (_r: unknown, a: LocationArgs, ctx: Ctx) => locationConnection(ctx, a),
   paymentSettings: (_r: unknown, _a: unknown, ctx: Ctx) => paymentSettings(ctx),

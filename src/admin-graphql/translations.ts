@@ -20,7 +20,7 @@ async function shopLocales(ctx: AdminGraphqlCtx, published?: boolean | null) {
       if (locale) locales.set(locale, market.enabled || !!locales.get(locale));
     }
   }
-  return [...locales].filter(([, live]) => !published || live).map(([locale, live]) => ({
+  return [...locales].sort(([a], [b]) => a.localeCompare(b)).filter(([, live]) => !published || live).map(([locale, live]) => ({
     locale, name: languageNames.of(locale) ?? locale, primary: locale === primary, published: live,
   }));
 }

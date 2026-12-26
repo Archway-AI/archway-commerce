@@ -3,6 +3,7 @@
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
 import { resolveMetaobjectNode, resolveMetaobjectDefinitionNode } from "./metaobjects.ts";
 import { resolveBulkOperationNode } from "./bulk-operations.ts";
+import { publicApiVersions } from "../http/api-version.ts";
 import { shopIdOf } from "../shop/domain.ts";
 import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { ordersCutoff } from "../apps/guard.ts";
@@ -555,10 +556,10 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
         rows = rows.filter((m) => evalSearch(
           expr,
           m,
-          (item, field, _op, value, prefix) => {
+          (item, field, op, value, prefix) => {
             if (field === "media_type") return matchText(MEDIA_CONTENT_TYPE[item.kind], value, prefix, true);
             if (field === "status") return matchText("ready", value, prefix, true);
-            if (field === "id") return matchId(item.legacyId, item.id, value, MEDIA_TYPENAME[item.kind]);
+            if (field === "id") return matchId(item.legacyId, item.id, value, MEDIA_TYPENAME[item.kind], op);
             return false;
           },
           (item, value, prefix) => matchText(item.alt, value, prefix) || matchText(item.url, value, prefix),
@@ -679,7 +680,7 @@ function filterAndSortCollections(rows: CollectionRow[], query?: string | null, 
       (item, field, op, value, prefix) => {
         if (field === "title") return matchText(item.title, value, prefix);
         if (field === "handle") return matchText(item.handle, value, prefix, true);
-        if (field === "id") return matchId(item.legacyId, item.id, value, "Collection");
+        if (field === "id") return matchId(item.legacyId, item.id, value, "Collection", op);
         if (field === "collection_type") return matchText(item.ruleSet ? "smart" : "custom", value, prefix, true);
         if (field === "updated_at") return matchDate(item.updatedAt, op, value);
         return false;
@@ -1520,12 +1521,12 @@ async function matchingLocations(ctx: AdminGraphqlCtx, args: { query?: string | 
     rows = rows.filter((l) => evalSearch(
       expr,
       l,
-      (item, field, _op, value, prefix) => {
+      (item, field, op, value, prefix) => {
         if (field === "name") return matchText(item.name, value, prefix);
         if (field === "active") return matchBool(item.active, value);
         if (field === "city") return matchText(item.address?.city ?? null, value, prefix);
         if (field === "country") return matchText(item.address?.countryCode ?? item.address?.country ?? null, value, prefix, true);
-        if (field === "id") return matchId(derivedLegacyId(item.id), item.id, value, "Location");
+        if (field === "id") return matchId(derivedLegacyId(item.id), item.id, value, "Location", op);
         return false;
       },
       (item, value, prefix) => matchText(item.name, value, prefix),
@@ -1548,6 +1549,7 @@ async function matchingCollections(ctx: AdminGraphqlCtx, args: SearchPageArgs) {
 }
 
 export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
+  publicApiVersions,
   shop: (_p, _a, ctx) => shopNode(ctx),
 
   product: async (_p, { id }: { id: string }, ctx) => {
@@ -1576,7 +1578,7 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
   customersCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "customers", args),
   ordersCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "orders", args),
   collectionsCount: async (_p, args: CountArgs, ctx) => countResult((await matchingCollections(ctx, args)).length, args),
-  locationsCount: async (_p, args: CountArgs, ctx) => countResult((await matchingLocations(ctx, args)).length, args),
+  locationsCount: async (_p, args: CountArgs, ctx) => countResult((await matchingLocations(ctx, { ...args, includeInactive: true })).length, args),
 
   productByHandle: async (_p, { handle }: { handle: string }, ctx) => {
     const [p] = await ctx.db.select().from(products)
@@ -1622,11 +1624,11 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
       ? rows.filter((v) => evalSearch(
         expr,
         v,
-        (item, field, _op, value, prefix) => {
+        (item, field, op, value, prefix) => {
           if (field === "sku") return matchText(item.sku, value, prefix, !prefix);
           if (field === "tracked") return matchBool(item.inventoryTracked, value);
           if (field === "requires_shipping") return matchBool(item.requiresShipping, value);
-          if (field === "id") return matchId(item.legacyId, item.id, value, "InventoryItem");
+          if (field === "id") return matchId(item.legacyId, item.id, value, "InventoryItem", op);
           return false;
         },
         (item, value, prefix) => matchText(item.sku, value, prefix) || matchText(item.title, value, prefix),

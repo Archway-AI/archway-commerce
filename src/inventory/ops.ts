@@ -37,12 +37,12 @@ export async function adjustQuantities(tx: Tx, orgId: string, input: ReturnType<
   const errors: UserErrorEntry[] = [];
   const quantityOf = (level: Level) => quantityNamed(level, input.name);
   const planned = entries.map((c, i) => {
-    if ("delta" in c) return c;
     const level = levels.get(`${c.inventoryItemId}|${c.locationId}`);
     const current = level ? quantityOf(level) : 0;
     if (c.changeFromQuantity != null && current !== c.changeFromQuantity) {
       errors.push({ field: path(i, "changeFromQuantity"), message: `Current quantity is ${current}, not ${c.changeFromQuantity}`, code: "CHANGE_FROM_QUANTITY_STALE" });
     }
+    if ("delta" in c) return c;
     const delta = c.quantity - current;
     if (Math.abs(delta) > 2_147_483_647) {
       errors.push({ field: path(i, "quantity"), message: "The quantity change exceeds the supported range", code: "INVALID_QUANTITY_TOO_HIGH" });

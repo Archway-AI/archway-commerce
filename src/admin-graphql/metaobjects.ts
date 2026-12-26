@@ -102,8 +102,7 @@ async function listEntries(ctx: AdminGraphqlCtx, args: SearchPageArgs & { type: 
   const scope = and(eq(entries.orgId, ctx.orgId), eq(entries.definitionId, def.id))!;
   const filter = searchInSql(args.query, (field, op, value, prefix) => {
     switch (field) {
-      case "id": return op === "=" ? idMatches(entries.legacyId, entries.id, value, "Metaobject")
-        : /^\d+$/.test(value) ? sql`${entries.legacyId} ${sql.raw(op)} ${value}::numeric` : undefined;
+      case "id": return idMatches(entries.legacyId, entries.id, value, "Metaobject", op);
       case "created_at": return dateMatches(entries.createdAt, op, value);
       case "updated_at": return dateMatches(entries.updatedAt, op, value);
       case "display_name": return textMatches(name, value, prefix);

@@ -47,7 +47,7 @@ const INVENTORY_SET_CODES = new Set([
   "INVALID_INVENTORY_ITEM", "INVALID_LOCATION", "INVALID_QUANTITY_NEGATIVE", "INVALID_REASON",
   "INVALID_REFERENCE_DOCUMENT", "INVALID_QUANTITY_TOO_HIGH", "INVALID_QUANTITY_TOO_LOW",
   "CHANGE_FROM_QUANTITY_STALE", "INVALID_NAME", "NO_DUPLICATE_INVENTORY_ITEM_ID_GROUP_ID_PAIR",
-  "NON_MUTABLE_INVENTORY_ITEM", "PENDING_APPROVAL", "GOVERNANCE_DENIED",
+  "NON_MUTABLE_INVENTORY_ITEM", "PENDING_APPROVAL", "GOVERNANCE_DENIED", "IDEMPOTENCY_KEY_PARAMETER_MISMATCH",
 ]);
 
 function clampCode(code: string, allowed: ReadonlySet<string>, fallback: string): string {
@@ -56,6 +56,9 @@ function clampCode(code: string, allowed: ReadonlySet<string>, fallback: string)
 
 export function mapWriteError(error: unknown, defaultField: string[] | null, allowed?: ReadonlySet<string>, fallback = "INVALID"): GenericUserError[] | null {
   if (error instanceof GovernanceError) {
+    if (error.code === "idempotency_conflict" && allowed?.has("IDEMPOTENCY_KEY_PARAMETER_MISMATCH")) {
+      return [{ field: defaultField, message: error.message, code: "IDEMPOTENCY_KEY_PARAMETER_MISMATCH" }];
+    }
     const code = error.code === "bad_approval_header" || error.code === "bad_idempotency_key"
       ? (allowed ? clampCode("INVALID_INPUT", allowed, fallback) : "INVALID")
       : (allowed ? clampCode("GOVERNANCE_DENIED", allowed, fallback) : "GOVERNANCE_DENIED");
@@ -92,13 +95,19 @@ export function mapWriteError(error: unknown, defaultField: string[] | null, all
   return null;
 }
 
+function requestKey(ctx: AdminGraphqlCtx, suffix?: string): string | undefined {
+  if (ctx.inventoryKey !== undefined) return ctx.inventoryKey;
+  if (ctx.hono.req.header("idempotency-key") === undefined) return undefined;
+  const key = idempotencyKeyOf(ctx.hono);
+  return suffix ? `${key}:${suffix}` : key;
+}
+
 /** Looks up a prior governed request for this caller and Idempotency-Key so retries do not drift on mutable version/handle/delta snapshots. */
 export async function findPriorGovRequest(ctx: AdminGraphqlCtx, action: ActionName, keySuffix?: string): Promise<Params | null> {
-  const headerKey = ctx.hono.req.header("idempotency-key");
-  if (headerKey === undefined) return null;
-  let key: string;
+  let key: string | undefined;
   try {
-    key = keySuffix ? `${idempotencyKeyOf(ctx.hono)}:${keySuffix}` : idempotencyKeyOf(ctx.hono);
+    key = requestKey(ctx, keySuffix);
+    if (key === undefined) return null;
   } catch {
     return null;
   }
@@ -141,10 +150,7 @@ export async function runGoverned(
   }
   try {
     const actor = { ...actorFor(ctx.runtime, ctx.hono), orgId: ctx.orgId };
-    const headerKey = ctx.hono.req.header("idempotency-key");
-    const idempotencyKey = headerKey !== undefined
-      ? (opts.keySuffix ? `${idempotencyKeyOf(ctx.hono)}:${opts.keySuffix}` : idempotencyKeyOf(ctx.hono))
-      : randomUUIDv7();
+    const idempotencyKey = requestKey(ctx, opts.keySuffix) ?? randomUUIDv7();
     const out = await governed(ctx.runtime, { action, params, actor, idempotencyKey });
     ctx.hono.header("x-governance-request", out.request.id);
 
@@ -250,6 +256,141 @@ function mergeTags(current: readonly string[], incoming: readonly string[], mode
 }
 
 // ---- Mutation resolvers ---------------------------------------------------------------------
+
+type StockLocation = { locationId: string; ledgerDocumentUri?: string | null; changeFromQuantity?: number | null };
+type InventoryDeltaInput = {
+  name: string; reason: string; referenceDocumentUri?: string | null;
+  changes: (StockLocation & { inventoryItemId: string; delta: number })[];
+};
+type InventoryMoveInput = {
+  reason: string; referenceDocumentUri: string;
+  changes: { inventoryItemId: string; quantity: number; from: StockLocation & { name: string }; to: StockLocation & { name: string } }[];
+};
+
+async function changeStock(ctx: AdminGraphqlCtx, input: InventoryDeltaInput | InventoryMoveInput) {
+  const moving = !("name" in input);
+  const fallbackCode = moving ? "MOVE_QUANTITIES_FAILED" : "ADJUST_QUANTITIES_FAILED";
+  const fail = (path: string[], code: string, message: string) => ({
+    inventoryAdjustmentGroup: null, userErrors: [{ field: ["input", ...path], code, message }],
+  });
+  const { changes, reason, referenceDocumentUri } = input;
+  if (!changes.length || changes.length > 250) return fail(["changes"], fallbackCode, "Supply between 1 and 250 changes.");
+  if (!(ADJUST_REASONS as readonly string[]).includes(reason)) return fail(["reason"], "INVALID_REASON", "Invalid inventory reason.");
+  if ("name" in input && !(QUANTITY_NAMES as readonly string[]).includes(input.name)) {
+    return fail(["name"], "INVALID_QUANTITY_NAME", "Invalid inventory quantity name.");
+  }
+
+  const variantsById = new Map<string, typeof variants.$inferSelect>();
+  const locsById = new Map<string, typeof locations.$inferSelect>();
+  const entries = [];
+  for (const [i, change] of changes.entries()) {
+    const path = ["changes", String(i)];
+    const missingBalance = (...side: string[]) =>
+      fail([...path, ...side, "changeFromQuantity"], fallbackCode, "Supply the current quantity or explicit null.");
+    if ("from" in change) {
+      if (change.from.changeFromQuantity === undefined) return missingBalance("from");
+      if (change.to.changeFromQuantity === undefined) return missingBalance("to");
+    } else if (change.changeFromQuantity === undefined) {
+      return missingBalance();
+    }
+    const item = await findInventoryItemByGid(ctx, change.inventoryItemId);
+    if (!item) return fail([...path, "inventoryItemId"], "INVALID_INVENTORY_ITEM", "Inventory item not found.");
+    variantsById.set(item.id, item);
+    const source = "from" in change ? change.from : change;
+    const loc = await findLocationByGid(ctx, source.locationId);
+    if (!loc?.active) {
+      if ("from" in change) path.push("from");
+      return fail([...path, "locationId"], "INVALID_LOCATION", "Location not found or inactive.");
+    }
+    locsById.set(loc.id, loc);
+    const position = (end: StockLocation) => ({
+      locationId: loc.id, inventoryItemId: item.id, changeFromQuantity: end.changeFromQuantity ?? null,
+      ...(end.ledgerDocumentUri != null ? { ledgerDocumentUri: end.ledgerDocumentUri } : {}),
+    });
+    if ("delta" in change) {
+      entries.push({ ...position(change), delta: change.delta });
+      continue;
+    }
+    const destination = await findLocationByGid(ctx, change.to.locationId);
+    if (!destination?.active) return fail([...path, "to", "locationId"], "INVALID_LOCATION", "Destination location not found or inactive.");
+    if (destination.id !== loc.id) return fail([...path, "to", "locationId"], "DIFFERENT_LOCATIONS", "Use a transfer to move stock between locations.");
+    if (change.quantity <= 0) return fail([...path, "quantity"], "INVALID_QUANTITY_NEGATIVE", "Move a positive quantity.");
+    entries.push({
+      quantity: change.quantity,
+      from: { ...position(change.from), name: change.from.name },
+      to: { ...position(change.to), name: change.to.name },
+    });
+  }
+
+  const body = { reason, ...(referenceDocumentUri != null ? { referenceDocumentUri } : {}), changes: entries };
+  const allowedCodes = new Set([
+    "INVALID_REASON", "INVALID_LOCATION", "INVALID_INVENTORY_ITEM", "INVALID_QUANTITY_NAME", "INVALID_QUANTITY_TOO_HIGH",
+    "INVALID_REFERENCE_DOCUMENT", "CHANGE_FROM_QUANTITY_STALE", "NON_MUTABLE_INVENTORY_ITEM",
+    "PENDING_APPROVAL", "GOVERNANCE_DENIED", "IDEMPOTENCY_KEY_PARAMETER_MISMATCH",
+    ...(moving ? ["DIFFERENT_LOCATIONS", "SAME_QUANTITY_NAME", "INVALID_QUANTITY_NEGATIVE"] : ["INVALID_QUANTITY_TOO_LOW"]),
+  ]);
+  const ran = await runGoverned(ctx, moving ? "cm.inventory.move" : "cm.inventory.adjust",
+    "name" in input ? { inventoryDelta: true, body: { ...body, name: input.name } } : { body },
+    { field: ["input", "changes"], allowedCodes, fallbackCode });
+  return inventoryResult(ctx, ran, variantsById, locsById);
+}
+
+function inventoryResult(
+  ctx: AdminGraphqlCtx, ran: Awaited<ReturnType<typeof runGoverned>>,
+  variantsById: Map<string, typeof variants.$inferSelect>, locsById: Map<string, typeof locations.$inferSelect>,
+) {
+  if (!ran.ok) return { inventoryAdjustmentGroup: null, userErrors: ran.userErrors };
+
+  const resultBody = shownBody(ran.result) as {
+    inventoryAdjustmentGroup: {
+      reason: string;
+      referenceDocumentUri: string | null;
+      changes: { name: string; delta: number; inventoryItemId: string; locationId: string; quantityAfterChange: number; ledgerDocumentUri: string | null }[];
+    } | null;
+  };
+  const group = resultBody.inventoryAdjustmentGroup;
+  if (!group) return { inventoryAdjustmentGroup: null, userErrors: [] };
+  ctx.memo.clear();
+
+  return {
+    inventoryAdjustmentGroup: {
+      __typename: "InventoryAdjustmentGroup",
+      id: adminGid("InventoryAdjustmentGroup", ran.request.id),
+      createdAt: iso(ran.request.createdAt),
+      reason: group.reason,
+      referenceDocumentUri: group.referenceDocumentUri,
+      changes: (filter?: { inventoryItemIds?: string[] | null; locationIds?: string[] | null; quantityNames?: string[] | null }) =>
+        group.changes
+          .filter((ch) => {
+            if (filter?.quantityNames?.length && !filter.quantityNames.includes(ch.name)) return false;
+            const v = variantsById.get(ch.inventoryItemId);
+            if (filter?.inventoryItemIds?.length && (!v || !filter.inventoryItemIds.includes(adminGid("InventoryItem", v.legacyId)))) return false;
+            const l = locsById.get(ch.locationId);
+            if (filter?.locationIds?.length && (!l || !filter.locationIds.includes(adminGid("Location", l.id)))) return false;
+            return true;
+          })
+          .map((ch) => ({
+            delta: ch.delta,
+            name: ch.name,
+            quantityAfterChange: ch.quantityAfterChange,
+            ledgerDocumentUri: ch.ledgerDocumentUri,
+            item: variantsById.get(ch.inventoryItemId) ? inventoryItemNode(ctx, variantsById.get(ch.inventoryItemId)!) : null,
+            location: locsById.get(ch.locationId) ? locationNode(ctx, locsById.get(ch.locationId)!) : null,
+          })),
+    },
+    userErrors: [],
+  };
+}
+
+async function changeOrderStatus(ctx: AdminGraphqlCtx, id: string, action: "cm.order.close" | "cm.order.open") {
+  const order = await findOrderByGid(ctx, id);
+  if (!order) return { order: null, userErrors: [{ field: ["input", "id"], message: "Order not found", code: "NOT_FOUND" }] };
+  const ran = await runGoverned(ctx, action, { idOrNumber: order.id }, { field: ["input"] });
+  if (!ran.ok) return { order: null, userErrors: ran.userErrors };
+  ctx.memo.clear();
+  const fresh = await findOrderByGid(ctx, id);
+  return { order: fresh ? orderNode(ctx, fresh) : null, userErrors: [] };
+}
 
 export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
   productCreate: async (_p, args: { product?: Record<string, unknown> | null; media?: { originalSource: string; alt?: string | null; mediaContentType: string }[] | null }, ctx) => {
@@ -506,6 +647,8 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     };
   },
 
+  inventoryAdjustQuantities: (_p, { input }: { input: InventoryDeltaInput }, ctx) => changeStock(ctx, input),
+  inventoryMoveQuantities: (_p, { input }: { input: InventoryMoveInput }, ctx) => changeStock(ctx, input),
   inventorySetQuantities: async (
     _p,
     { input }: {
@@ -528,8 +671,8 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     if (!(ADJUST_REASONS as readonly string[]).includes(reason)) {
       errors.push({ field: ["input", "reason"], message: `reason must be one of ${ADJUST_REASONS.join(", ")}`, code: "INVALID_REASON" });
     }
-    if (!input.quantities.length) {
-      errors.push({ field: ["input", "quantities"], message: "quantities must not be empty", code: "INVALID_INVENTORY_ITEM" });
+    if (!input.quantities.length || input.quantities.length > 250) {
+      errors.push({ field: ["input", "quantities"], message: "Supply between 1 and 250 quantities.", code: "INVALID_INVENTORY_ITEM" });
     }
     if (errors.length) return { inventoryAdjustmentGroup: null, userErrors: errors };
 
@@ -544,6 +687,10 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
 
     for (const [i, q] of input.quantities.entries()) {
       const base = ["input", "quantities", String(i)];
+      if (q.changeFromQuantity === undefined) {
+        errors.push({ field: [...base, "changeFromQuantity"], message: "Supply the current quantity or explicit null.", code: "COMPARE_QUANTITY_REQUIRED" });
+        continue;
+      }
       if (q.quantity < 0) {
         errors.push({ field: [...base, "quantity"], message: "Quantity cannot be negative", code: "INVALID_QUANTITY_NEGATIVE" });
         continue;
@@ -571,7 +718,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     if (errors.length) return { inventoryAdjustmentGroup: null, userErrors: errors };
 
     const priorMatches = Boolean(
-      priorInvBody
+      priorInvBody && !priorInv?.inventoryDelta
       && priorInvBody.reason === reason
       && priorInvBody.name === name
       && Array.isArray(priorInvBody.changes)
@@ -587,51 +734,14 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       allowedCodes: INVENTORY_SET_CODES,
       fallbackCode: "INVALID_INVENTORY_ITEM",
     });
-    if (!ran.ok) return { inventoryAdjustmentGroup: null, userErrors: ran.userErrors };
-
-    const resultBody = shownBody(ran.result) as {
-      inventoryAdjustmentGroup: {
-        reason: string;
-        referenceDocumentUri: string | null;
-        changes: { name: string; delta: number; inventoryItemId: string; locationId: string; quantityAfterChange: number; ledgerDocumentUri: string | null }[];
-      } | null;
-    };
-    const group = resultBody.inventoryAdjustmentGroup;
-    if (!group) return { inventoryAdjustmentGroup: null, userErrors: [] };
-    ctx.memo.clear();
-
-    return {
-      inventoryAdjustmentGroup: {
-        __typename: "InventoryAdjustmentGroup",
-        id: adminGid("InventoryAdjustmentGroup", ran.request.id),
-        createdAt: iso(new Date()),
-        reason: group.reason,
-        referenceDocumentUri: group.referenceDocumentUri,
-        changes: (filter?: { inventoryItemIds?: string[] | null; locationIds?: string[] | null; quantityNames?: string[] | null }) =>
-          group.changes
-            .filter((ch) => {
-              if (filter?.quantityNames?.length && !filter.quantityNames.includes(ch.name)) return false;
-              const v = variantsById.get(ch.inventoryItemId);
-              if (filter?.inventoryItemIds?.length && (!v || !filter.inventoryItemIds.includes(adminGid("InventoryItem", v.legacyId)))) return false;
-              const l = locsById.get(ch.locationId);
-              if (filter?.locationIds?.length && (!l || !filter.locationIds.includes(adminGid("Location", l.id)))) return false;
-              return true;
-            })
-            .map((ch) => ({
-              delta: ch.delta,
-              name: ch.name,
-              quantityAfterChange: ch.quantityAfterChange,
-              ledgerDocumentUri: ch.ledgerDocumentUri,
-              item: variantsById.get(ch.inventoryItemId) ? inventoryItemNode(ctx, variantsById.get(ch.inventoryItemId)!) : null,
-              location: locsById.get(ch.locationId) ? locationNode(ctx, locsById.get(ch.locationId)!) : null,
-            })),
-      },
-      userErrors: [],
-    };
+    return inventoryResult(ctx, ran, variantsById, locsById);
   },
 
   tagsAdd: (_p, args: { id: string; tags: string[] }, ctx) => mutateTags(ctx, args.id, args.tags, "add"),
   tagsRemove: (_p, args: { id: string; tags: string[] }, ctx) => mutateTags(ctx, args.id, args.tags, "remove"),
+
+  orderClose: (_p, { input }: { input: { id: string } }, ctx) => changeOrderStatus(ctx, input.id, "cm.order.close"),
+  orderOpen: (_p, { input }: { input: { id: string } }, ctx) => changeOrderStatus(ctx, input.id, "cm.order.open"),
 
   orderUpdate: async (_p, { input }: { input: { id: string; note?: string | null; tags?: string[] | null; shippingAddress?: Record<string, unknown> | null } & Record<string, unknown> }, ctx) => {
     const order = await findOrderByGid(ctx, input.id);

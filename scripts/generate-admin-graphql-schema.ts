@@ -19,7 +19,7 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 /** Explicit field allowlists for root and domain types. Connection, Edge, Input, Enum, Scalar and small value types keep their fields. */
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   QueryRoot: [
-    "shop", "products", "product", "productByHandle", "collections", "collection",
+    "publicApiVersions", "shop", "products", "product", "productByHandle", "collections", "collection",
     "productVariant", "productVariants", "productVariantsCount", "productsCount", "collectionsCount",
     "orders", "order", "ordersCount", "customers", "customer", "customersCount", "locationsCount",
     "metaobject", "metaobjectByHandle", "metaobjects", "metaobjectDefinition", "metaobjectDefinitionByType", "metaobjectDefinitions",
@@ -62,8 +62,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "metaobjectDefinitionCreate", "metaobjectDefinitionUpdate", "metaobjectDefinitionDelete",
     "translationsRegister", "translationsRemove",
     "productCreate", "productUpdate", "productVariantsBulkUpdate",
-    "inventorySetQuantities", "tagsAdd", "tagsRemove",
-    "orderUpdate", "refundCreate", "fulfillmentCreate",
+    "inventorySetQuantities", "inventoryAdjustQuantities", "inventoryMoveQuantities", "tagsAdd", "tagsRemove",
+    "orderOpen", "orderClose", "orderUpdate", "refundCreate", "fulfillmentCreate",
     "customerCreate", "customerUpdate", "collectionCreate", "collectionUpdate",
     "discountCodeBasicCreate", "metafieldsSet", "fulfillmentOrderHold", "fulfillmentOrderReleaseHold",
     "webhookSubscriptionCreate", "webhookSubscriptionUpdate", "webhookSubscriptionDelete", "appUninstall",
@@ -398,6 +398,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
     });
   }
   for (const enumName of [
+    "InventoryAdjustQuantitiesUserErrorCode", "InventoryMoveQuantitiesUserErrorCode",
     "ProductVariantsBulkUpdateUserErrorCode", "InventorySetQuantitiesUserErrorCode",
     "DiscountErrorCode", "MetafieldsSetUserErrorCode", "FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode",
     "MetaobjectUserErrorCode", "TranslationErrorCode", "SubscriptionContractStatusUpdateErrorCode",
@@ -458,9 +459,9 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
     }
   }
 
-  // Keep only standard GraphQL directives whose arg types are present in the pruned schema.
+  // Keep standard directives and the inventory request key directive.
   const directives = full.__schema.directives.filter((d) =>
-    ["include", "skip", "deprecated", "specifiedBy", "oneOf"].includes(d.name)
+    ["include", "skip", "deprecated", "specifiedBy", "oneOf", "idempotent"].includes(d.name)
     && d.args.every((a) => kept.has(namedOf(a.type))),
   );
 

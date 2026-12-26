@@ -1,8 +1,8 @@
 // Builds the executable Admin GraphQL schema once per process from the generated Shopify 2026-10 subset.
 import { readFileSync } from "node:fs";
 import { MAX_LIST_VALUES, countListValues } from "../http/query-budget.ts";
-import { buildSchema, GraphQLString, isListType, isNonNullType, isObjectType, isScalarType } from "graphql";
-import type { GraphQLOutputType, GraphQLSchema } from "graphql";
+import { buildSchema, getDirectiveValues, GraphQLError, GraphQLString, isListType, isNonNullType, isObjectType, isScalarType } from "graphql";
+import type { GraphQLOutputType, GraphQLResolveInfo, GraphQLSchema } from "graphql";
 
 const ADMIN_SCHEMA_SDL_URL = new URL("./schema.graphql", import.meta.url);
 
@@ -11,6 +11,8 @@ export function loadAdminGraphqlSchema(): GraphQLSchema {
   return buildSchema(readFileSync(ADMIN_SCHEMA_SDL_URL, "utf8"));
 }
 import type { AdminGraphqlCtx } from "./context.ts";
+import { GovernanceError } from "../governance/port.ts";
+import { validateIdempotencyKey } from "../governance/http.ts";
 import { installScopeGuard } from "../apps/guard.ts";
 import { SHOP_OWN_TYPES, shouldRedactField } from "../governance/pii.ts";
 import { appMutationResolvers, appQueryResolvers } from "./apps.ts";
@@ -78,6 +80,34 @@ function installPersonalDataGuard(schema: GraphQLSchema): void {
   }
 }
 
+function invalidKey(message: string): never {
+  throw new GraphQLError(message, { extensions: { code: "BAD_USER_INPUT" } });
+}
+
+function mutationContext(ctx: AdminGraphqlCtx, info: GraphQLResolveInfo): AdminGraphqlCtx {
+  const directive = info.schema.getDirective("idempotent")!;
+  const keys = new Set(info.fieldNodes.map((node) => getDirectiveValues(directive, node, info.variableValues)?.key));
+  const [key] = keys;
+  const required = info.fieldName === "inventoryAdjustQuantities" || info.fieldName === "inventoryMoveQuantities" || info.fieldName === "inventorySetQuantities";
+  if (keys.size !== 1) invalidKey("Merged fields must have the same idempotency key.");
+  if (key == null) {
+    if (required) invalidKey(`${info.fieldName} requires @idempotent(key: ...).`);
+    return ctx;
+  }
+  if (!required) {
+    invalidKey(`@idempotent is unsupported on ${info.fieldName}.`);
+  }
+  const header = ctx.hono.req.header("idempotency-key");
+  if (header !== undefined && header !== key) invalidKey("Conflicting idempotency keys.");
+  if (typeof key !== "string") invalidKey("Invalid idempotency key.");
+  try {
+    return { ...ctx, inventoryKey: validateIdempotencyKey(key) };
+  } catch (error) {
+    if (error instanceof GovernanceError) invalidKey(error.message);
+    throw error;
+  }
+}
+
 let schemaPromise: Promise<GraphQLSchema> | undefined;
 
 export const adminMutationResolvers = {
@@ -90,21 +120,24 @@ export const adminMutationResolvers = {
 export function adminGraphqlSchema(): Promise<GraphQLSchema> {
   return schemaPromise ??= Promise.resolve().then(() => {
     const schema = loadAdminGraphqlSchema();
-    const attach = (typeName: string, map: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown>) => {
+    type Resolve = (parent: unknown, args: any, ctx: AdminGraphqlCtx, info: GraphQLResolveInfo) => unknown;
+    const attach = (typeName: string, map: Record<string, Resolve>) => {
       const type = schema.getType(typeName);
       if (!isObjectType(type)) throw new Error(`Admin GraphQL schema is missing object type ${typeName}`);
       const known = type.getFields();
       for (const [fieldName, resolve] of Object.entries(map)) {
         if (!known[fieldName]) throw new Error(`Admin GraphQL schema is missing ${typeName}.${fieldName}`);
-        known[fieldName].resolve = resolve as never;
+        known[fieldName].resolve = resolve;
       }
     };
     attach("QueryRoot", { ...queryResolvers, ...appQueryResolvers, ...fulfillmentServiceQueryResolvers, ...discountQueryResolvers, ...subscriptionQueryResolvers, ...subscriptionDraftQueryResolvers,
       ...subscriptionBillingQueryResolvers, ...redeemCodeQueryResolvers, ...sellingPlanGroupQueryResolvers, ...metaobjectQueryResolvers, ...translationQueryResolvers, ...bulkOperationQueryResolvers });
     // Each root mutation starts with an empty per-request memo, so none answers from what an earlier one in the same request read before it wrote.
-    type Resolve = (parent: unknown, args: any, ctx: AdminGraphqlCtx, ...rest: unknown[]) => unknown;
     attach("Mutation", Object.fromEntries(Object.entries(adminMutationResolvers).map(([name, resolve]) =>
-      [name, (...args: Parameters<Resolve>) => { args[2].memo.clear(); return (resolve as Resolve)(...args); }])));
+      [name, (parent: unknown, args: unknown, ctx: AdminGraphqlCtx, info: GraphQLResolveInfo) => {
+        ctx.memo.clear();
+        return (resolve as Resolve)(parent, args, mutationContext(ctx, info), info);
+      }])));
     attach("Customer", customerSubscriptionResolvers);
     // Image.url(transform:) through the shop's image transform, as in the Storefront API. Admin's Image has no transformedSrc.
     const { url, src, originalSrc } = imageUrlResolvers<AdminGraphqlCtx>((ctx) => shopImageTransform(ctx.db, ctx.orgId));

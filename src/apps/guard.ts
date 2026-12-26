@@ -82,7 +82,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   MoneyV2: OPEN, MoneyBag: OPEN, Count: OPEN, PageInfo: OPEN,
   App: OPEN, AppInstallation: OPEN, AccessScope: OPEN,
   WebhookSubscription: OPEN, WebhookHttpEndpoint: OPEN, WebhookEventBridgeEndpoint: OPEN, WebhookPubSubEndpoint: OPEN,
-  QueryRoot: OPEN, Mutation: OPEN, Job: OPEN,
+  ApiVersion: OPEN, QueryRoot: OPEN, Mutation: OPEN, Job: OPEN,
   // Bulk operations (db/0894) and their staged uploads: open, because what an operation reads or writes is checked field by field against the
   // caller's scopes when it is submitted (src/bulk-operations/inner.ts), and the worker runs it with no more than those scopes.
   Metaobject: METAOBJECTS, MetaobjectField: METAOBJECTS, MetaobjectCapabilityData: METAOBJECTS, MetaobjectCapabilityDataPublishable: METAOBJECTS,
@@ -101,8 +101,8 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   metaobjectDefinitionUpdate: ["write_metaobject_definitions"], metaobjectDefinitionDelete: ["write_metaobject_definitions"],
   translationsRegister: ["write_translations"], translationsRemove: ["write_translations"],
   productCreate: ["write_products"], productUpdate: ["write_products"], productVariantsBulkUpdate: ["write_products"],
-  inventorySetQuantities: ["write_inventory"],
-  orderUpdate: ["write_orders"], refundCreate: ["write_orders"],
+  inventorySetQuantities: ["write_inventory"], inventoryAdjustQuantities: ["write_inventory"], inventoryMoveQuantities: ["write_inventory"],
+  orderOpen: ["write_orders"], orderClose: ["write_orders"], orderUpdate: ["write_orders"], refundCreate: ["write_orders"],
   customerCreate: ["write_customers"], customerUpdate: ["write_customers"],
   collectionCreate: ["write_products"], collectionUpdate: ["write_products"],
   discountCodeBasicCreate: ["write_discounts"],

@@ -160,11 +160,14 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
     test("variants, barcodes, counts, and search work through the 2026-10 client", async () => {
       const client = shopifyClient(baseUrl, ownerKey.key);
       const first = await client.request(`query {
+        publicApiVersions { handle supported }
         productVariants(first: 1, query: "sku:TEE-*", sortKey: SKU) {
           nodes { id sku barcodes(first: 1) { nodes { value } } product { id } }
           pageInfo { hasNextPage endCursor }
         }
         productVariantsCount(query: "sku:TEE-*", limit: 1) { count precision }
+        ranged: productVariantsCount(query: "sku:TEE-* AND id:>11") { count precision }
+        higher: productVariants(query: "sku:TEE-* AND id:>11", first: 2) { nodes { sku } }
         exact: productVariantsCount(query: "barcode:1234567890", limit: 1) { count precision }
         productsCount(query: "sku:TEE-A", limit: null) { count precision }
         collectionsCount(query: "handle:featured") { count }
@@ -174,6 +177,7 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       }`);
       assert.equal(first.errors, undefined, JSON.stringify(first.errors));
       const data = first.data;
+      assert.deepEqual(data.publicApiVersions, [{ handle: "2026-10", supported: true }]);
       const [a] = data.productVariants.nodes;
       assert.equal(a.sku, "TEE-A");
       assert.deepEqual(a.barcodes.nodes, [{ value: "1234567890" }]);
@@ -181,6 +185,8 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       assert.deepEqual(data.productVariantsCount, { count: 1, precision: "AT_LEAST" });
       assert.deepEqual(data.exact, { count: 1, precision: "EXACT" });
       assert.deepEqual(data.productsCount, data.exact);
+      assert.deepEqual(data.ranged, data.exact);
+      assert.deepEqual(data.higher.nodes, [{ sku: "TEE-B" }]);
       assert.equal(data.collectionsCount.count, 1);
       assert.ok(data.ordersCount.count && data.customersCount.count && data.locationsCount.count);
       const second = await client.request(`query ($id: ID!, $wrong: ID!, $after: String!) {
@@ -522,7 +528,7 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
 
       // 4. inventorySetQuantities -> cm.inventory.adjust (including changeFromQuantity stale guard)
       const staleInv = await ownerClient.request(`mutation($input: InventorySetQuantitiesInput!) {
-        inventorySetQuantities(input: $input) {
+        inventorySetQuantities(input: $input) @idempotent(key: "${randomUUID()}") {
           inventoryAdjustmentGroup { id }
           userErrors { field message code }
         }
@@ -538,7 +544,7 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       assert.equal(staleInv.data.inventorySetQuantities.userErrors[0].code, "CHANGE_FROM_QUANTITY_STALE");
 
       const setInv = await ownerClient.request(`mutation($input: InventorySetQuantitiesInput!) {
-        inventorySetQuantities(input: $input) {
+        inventorySetQuantities(input: $input) @idempotent(key: "${randomUUID()}") {
           inventoryAdjustmentGroup {
             id reason referenceDocumentUri
             changes { delta name quantityAfterChange item { id } location { id } }
@@ -559,6 +565,53 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       assert.deepEqual(setInv.data.inventorySetQuantities.userErrors, []);
       assert.equal(setInv.data.inventorySetQuantities.inventoryAdjustmentGroup.changes[0].delta, 5);
       assert.equal(setInv.data.inventorySetQuantities.inventoryAdjustmentGroup.changes[0].quantityAfterChange, 30);
+
+      const adjustment = `mutation($key: String!, $input: InventoryAdjustQuantitiesInput!) {
+        inventoryAdjustQuantities(input: $input) @idempotent(key: $key) {
+          inventoryAdjustmentGroup { id createdAt changes { delta name quantityAfterChange } }
+          userErrors { code field message }
+        }
+      }`;
+      const noKey = await ownerClient.request(`mutation($input: InventoryAdjustQuantitiesInput!) {
+        inventoryAdjustQuantities(input: $input) { userErrors { message } }
+      }`, { variables: { input: { name: "on_hand", reason: "correction",
+        changes: [{ inventoryItemId: inventoryItemAGid, locationId: locationGid, delta: 2, changeFromQuantity: 30 }] } } });
+      assert.match(JSON.stringify(noKey.errors), /requires @idempotent/);
+      const adjust = (key: string, delta: number, changeFromQuantity?: number) => ownerClient.request(adjustment, {
+        variables: { key, input: { name: "on_hand", reason: "correction",
+          changes: [{ inventoryItemId: inventoryItemAGid, locationId: locationGid, delta, changeFromQuantity }] } },
+      });
+      const key = randomUUID();
+      const missingBalance = await adjust(key, 2);
+      assert.deepEqual(missingBalance.data.inventoryAdjustQuantities.userErrors[0].field, ["input", "changes", "0", "changeFromQuantity"]);
+      const increased = await adjust(key, 2, 30);
+      assert.equal(increased.errors, undefined, JSON.stringify(increased.errors));
+      const result = increased.data.inventoryAdjustQuantities;
+      assert.deepEqual(result.userErrors, []);
+      assert.equal(result.inventoryAdjustmentGroup.changes[0].quantityAfterChange, 32);
+      assert.deepEqual((await adjust(key, 2, 30)).data.inventoryAdjustQuantities, result);
+      assert.equal((await adjust(key, 3, 30)).data.inventoryAdjustQuantities.userErrors[0].code, "IDEMPOTENCY_KEY_PARAMETER_MISMATCH");
+      assert.equal((await adjust(randomUUID(), -2, 30)).data.inventoryAdjustQuantities.userErrors[0].code, "CHANGE_FROM_QUANTITY_STALE");
+
+      const move = (key: string, expectedDamaged: number) => ownerClient.request(`mutation($input: InventoryMoveQuantitiesInput!, $key: String!) {
+        inventoryMoveQuantities(input: $input) @idempotent(key: $key) {
+          inventoryAdjustmentGroup { id changes { name delta quantityAfterChange } }
+          userErrors { code field message }
+        }
+      }`, { variables: { key, input: {
+        reason: "damaged", referenceDocumentUri: "gid://archway/Count/2", changes: [{
+          inventoryItemId: inventoryItemAGid, quantity: 2,
+          from: { name: "available", locationId: locationGid, changeFromQuantity: null },
+          to: { name: "damaged", locationId: locationGid, changeFromQuantity: expectedDamaged, ledgerDocumentUri: "gid://archway/Count/3" },
+        }],
+      } } });
+      const stale = (await move(randomUUID(), 1)).data.inventoryMoveQuantities;
+      assert.equal(stale.userErrors[0].code, "CHANGE_FROM_QUANTITY_STALE");
+      const moveKey = randomUUID();
+      const moved = (await move(moveKey, 0)).data.inventoryMoveQuantities;
+      assert.deepEqual(moved.userErrors, []);
+      assert.deepEqual(moved.inventoryAdjustmentGroup.changes.map((c: Json) => [c.name, c.delta]), [["available", -2], ["damaged", 2]]);
+      assert.deepEqual((await move(moveKey, 0)).data.inventoryMoveQuantities, moved);
 
       // 5. tagsAdd & tagsRemove on Product, Order, and Customer -> cm.product.update, cm.order.update, cm.customer.update
       for (const targetId of [productGid, orderGid, customerGid]) {
@@ -611,6 +664,14 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       assert.deepEqual(mixed.data.orderUpdate.userErrors, [{ field: ["input", "poNumber"], code: "INVALID" }]);
       const unchanged = await ownerClient.request(`query($id: ID!) { order(id: $id) { note } }`, { variables: { id: orderGid } });
       assert.equal(unchanged.data.order.note, "Pack with care");
+
+      const statuses = await ownerClient.request(`mutation($id: ID!) {
+        orderClose(input: {id: $id}) { order { closed } userErrors { code } }
+        orderOpen(input: {id: $id}) { order { closed } userErrors { code } }
+      }`, { variables: { id: orderGid } });
+      assert.equal(statuses.errors, undefined, JSON.stringify(statuses.errors));
+      assert.deepEqual(statuses.data.orderClose, { order: { closed: true }, userErrors: [] });
+      assert.deepEqual(statuses.data.orderOpen, { order: { closed: false }, userErrors: [] });
 
       // 7. fulfillmentCreate (two-step Shopify FulfillmentOrder flow) -> cm.fulfillment.create
       const foRes = await ownerClient.request(`query($id: ID!) {
@@ -1051,7 +1112,7 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
         headers: { "content-type": "application/json", "x-shopify-access-token": ownerKey.key },
         body: JSON.stringify({
           query: `mutation($input: InventorySetQuantitiesInput!) {
-            inventorySetQuantities(input: $input) { inventoryAdjustmentGroup { id } userErrors { field code } }
+            inventorySetQuantities(input: $input) @idempotent(key: "${randomUUID()}") { inventoryAdjustmentGroup { id } userErrors { field code } }
           }`,
           variables: { input: { reason: "correction", name: "on_hand", quantities: [{
             inventoryItemId: inventoryItemAGid, locationId: locationGid, quantity: stock.on_hand + 4, changeFromQuantity: stock.on_hand - 1,
