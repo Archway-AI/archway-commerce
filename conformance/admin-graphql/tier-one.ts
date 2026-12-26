@@ -168,7 +168,7 @@ export async function tierOneChecks(check: Check, { owner, writer, reader, forei
 
   await check("mutation discountCodeBasicCreate", async () => {
     const basicCodeDiscount = {
-      title: "Tier One discount", code: "TIERONE", startsAt: "2026-01-01T00:00:00Z",
+      title: "Tier One discount", code: "TIERONE", tags: ["Launch"], startsAt: "2026-01-01T00:00:00Z",
       customerGets: { value: { percentage: 0.2 }, items: { all: true } },
     };
     const variables = { basicCodeDiscount };
@@ -178,7 +178,7 @@ export async function tierOneChecks(check: Check, { owner, writer, reader, forei
     assert.equal(pending.data.discountCodeBasicCreate.userErrors[0].code, "PENDING_APPROVAL");
     const payload = await run("discountCodeBasicCreate", {
       variables,
-      invalid: { variables: { basicCodeDiscount: { ...basicCodeDiscount, tags: ["unsupported"] } }, field: ["basicCodeDiscount", "tags"] },
+      invalid: { variables: { basicCodeDiscount: { ...basicCodeDiscount, tags: ["invalid,tag"] } }, field: ["basicCodeDiscount", "tags"] },
       foreign: {
         variables: { basicCodeDiscount: {
           ...basicCodeDiscount, customerGets: {
@@ -196,6 +196,7 @@ export async function tierOneChecks(check: Check, { owner, writer, reader, forei
         codeDiscount {
           ... on DiscountCodeBasic {
             title
+            tags
             codes(first: 1) { nodes { code } }
             customerGets { value { ... on DiscountPercentage { percentage } } }
           }
@@ -206,6 +207,7 @@ export async function tierOneChecks(check: Check, { owner, writer, reader, forei
       id,
       codeDiscount: {
         title: basicCodeDiscount.title,
+        tags: basicCodeDiscount.tags,
         codes: { nodes: [{ code: "TIERONE" }] },
         customerGets: { value: { percentage: 0.2 } },
       },

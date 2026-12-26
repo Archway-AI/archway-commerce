@@ -1411,6 +1411,7 @@
     "shopPolicyUpdate": ["write_legal_policies"],
     "stagedUploadsCreate": [],
     "subscriptionBillingAttemptCreate": ["write_own_subscription_contracts"],
+    "subscriptionBillingCycleScheduleEdit": ["write_own_subscription_contracts"],
     "subscriptionBillingCycleSkip": ["write_own_subscription_contracts"],
     "subscriptionBillingCycleUnskip": ["write_own_subscription_contracts"],
     "subscriptionContractActivate": ["write_own_subscription_contracts"],

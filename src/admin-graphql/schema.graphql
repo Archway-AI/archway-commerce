@@ -6978,6 +6978,7 @@ type Mutation {
   shopPolicyUpdate(shopPolicy: ShopPolicyInput!): ShopPolicyUpdatePayload
   stagedUploadsCreate(input: [StagedUploadInput!]!): StagedUploadsCreatePayload
   subscriptionBillingAttemptCreate(subscriptionContractId: ID!, subscriptionBillingAttemptInput: SubscriptionBillingAttemptInput!): SubscriptionBillingAttemptCreatePayload
+  subscriptionBillingCycleScheduleEdit(billingCycleInput: SubscriptionBillingCycleInput!, input: SubscriptionBillingCycleScheduleEditInput!): SubscriptionBillingCycleScheduleEditPayload
   subscriptionBillingCycleSkip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleSkipPayload
   subscriptionBillingCycleUnskip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleUnskipPayload
   subscriptionContractActivate(actor: SubscriptionActor, subscriptionContractId: ID!): SubscriptionContractActivatePayload
@@ -9873,9 +9874,41 @@ type SubscriptionBillingCycleEdge {
   node: SubscriptionBillingCycle!
 }
 
+enum SubscriptionBillingCycleErrorCode {
+  INVALID
+  CYCLE_NOT_FOUND
+  NO_CYCLE_EDITS
+  INVALID_CYCLE_INDEX
+  INVALID_DATE
+  EMPTY_BILLING_CYCLE_EDIT_SCHEDULE_INPUT
+  BILLING_DATE_SET_ON_SKIPPED
+  OUT_OF_BOUNDS
+  UPCOMING_CYCLE_LIMIT_EXCEEDED
+  CYCLE_INDEX_OUT_OF_RANGE
+  CYCLE_START_DATE_OUT_OF_RANGE
+  INCOMPLETE_BILLING_ATTEMPTS
+}
+
 input SubscriptionBillingCycleInput {
   contractId: ID!
   selector: SubscriptionBillingCycleSelector!
+}
+
+input SubscriptionBillingCycleScheduleEditInput {
+  skip: Boolean
+  billingDate: DateTime
+  reason: SubscriptionBillingCycleScheduleEditInputScheduleEditReason!
+}
+
+enum SubscriptionBillingCycleScheduleEditInputScheduleEditReason {
+  BUYER_INITIATED
+  MERCHANT_INITIATED
+  DEV_INITIATED
+}
+
+type SubscriptionBillingCycleScheduleEditPayload {
+  billingCycle: SubscriptionBillingCycle
+  userErrors: [SubscriptionBillingCycleUserError!]!
 }
 
 input SubscriptionBillingCycleSelector {
@@ -9911,6 +9944,12 @@ type SubscriptionBillingCycleUnskipUserError {
 
 enum SubscriptionBillingCycleUnskipUserErrorCode {
   INVALID
+}
+
+type SubscriptionBillingCycleUserError {
+  code: SubscriptionBillingCycleErrorCode
+  field: [String!]
+  message: String!
 }
 
 input SubscriptionBillingCyclesDateRangeSelector {

@@ -145,7 +145,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "subscriptionContractUpdate", "subscriptionDraftUpdate", "subscriptionDraftLineAdd", "subscriptionDraftLineUpdate", "subscriptionDraftLineRemove",
     "subscriptionDraftDiscountCodeApply", "subscriptionDraftDiscountRemove", "subscriptionDraftCommit",
     // CORE-SUB-1 phase 3: billing. CORE-SUB-2: unskip.
-    "subscriptionContractSetNextBillingDate", "subscriptionBillingCycleSkip", "subscriptionBillingCycleUnskip", "subscriptionBillingAttemptCreate",
+    "subscriptionContractSetNextBillingDate", "subscriptionBillingCycleScheduleEdit", "subscriptionBillingCycleSkip", "subscriptionBillingCycleUnskip", "subscriptionBillingAttemptCreate",
     // CORE-SUB-2: a new contract, through a draft or in one call.
     "subscriptionContractFail", "subscriptionContractPause", "subscriptionContractActivate", "subscriptionContractCancel",
     "subscriptionContractCreate", "subscriptionContractAtomicCreate",

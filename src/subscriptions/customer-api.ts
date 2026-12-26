@@ -200,7 +200,7 @@ const statusUpdate = (action: ActionName) => async (_p: unknown, { subscriptionC
 
 type CycleInput = { contractId: string; selector: { index?: number | null; date?: string | null } };
 
-function selectSkippedCycle(c: ContractRow, { index, date }: CycleInput["selector"]): { next: Cycle } | { error: string } {
+export function selectSkippedCycle(c: ContractRow, { index, date }: CycleInput["selector"]): { next: Cycle } | { error: string } {
   if ((index == null) === (date == null)) return { error: "Choose a billing cycle by index or date" };
   const at = date == null ? NaN : new Date(date).getTime();
   const skipped = cyclesOf(c, 0);

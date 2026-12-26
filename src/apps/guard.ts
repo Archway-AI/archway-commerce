@@ -262,6 +262,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   subscriptionDraftDiscountRemove: ["write_own_subscription_contracts"], subscriptionDraftCommit: ["write_own_subscription_contracts"],
   // Billing (CORE-SUB-1 phase 3).
   subscriptionContractSetNextBillingDate: ["write_own_subscription_contracts"], subscriptionBillingCycleSkip: ["write_own_subscription_contracts"],
+  subscriptionBillingCycleScheduleEdit: ["write_own_subscription_contracts"],
   subscriptionBillingCycleUnskip: ["write_own_subscription_contracts"], subscriptionBillingAttemptCreate: ["write_own_subscription_contracts"],
   subscriptionContractFail: ["write_own_subscription_contracts"],
   subscriptionContractPause: ["write_own_subscription_contracts"], subscriptionContractActivate: ["write_own_subscription_contracts"],
