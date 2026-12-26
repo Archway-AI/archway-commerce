@@ -36,7 +36,8 @@ import { ONE_GROUP } from "../cart/delivery-groups.ts";
 import type { CartPricing } from "../cart/pricing.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
 import type { DiscountRow } from "../pricing/load.ts";
-import { applyCartMarket, countriesInMarket, countriesOfMarket, packedMarkets, packedRates, rateMemo, unpackMarkets, type PackedMarkets, type PackedRates } from "../markets/store.ts";
+import { shippingDestinations } from "./shipping-countries.ts";
+import { applyCartMarket, packedMarkets, packedRates, rateMemo, unpackMarkets, type PackedMarkets, type PackedRates } from "../markets/store.ts";
 import type { Presentment } from "../markets/store.ts";
 import { applyPaymentCustomizations, recordFunctionRuns } from "../functions/apply.ts";
 import type { CheckoutPaymentMethod } from "./payment-methods.ts";
@@ -673,20 +674,14 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     const sorted = [...ship.options].sort((a, b) => Number(b.id === preferredId) - Number(a.id === preferredId));
     const options = sorted.slice(0, shipments && !pricing.deliveryGroups ? 1 : STRIPE_SHIPPING_OPTIONS);
     const zone = (pricing.resolvedShipping ?? inputs.shipping)?.zones?.find((z) => z.rates.some((r) => options.some((o) => o.id === r.id)));
-    // Stripe's form offers only countries that buy in the market this checkout priced in: an address in another market's country was not priced
-    // for, and the order would be held (orders.ts). The list is the zone's countries; for the rest of the world and a shop with no zones, the
-    // configured list, else the shop's own country. A shop's country in another market gives way to the checkout's market's own countries, so the
-    // sale still goes through and ships where its market is. Nothing left: refused here, before any payment.
-    const zoneCountries = zone && !zone.countries.includes("*") ? zone.countries : null;
-    const listed = zoneCountries ?? (shippingCountries?.length ? shippingCountries : null);
     const marketId = frozenTerms(cart.marketId, inputs.presentment, inputs.taxInclusive).marketId;
-    shipTo = await countriesInMarket(tx, orgId, marketId, listed ?? [inputs.shopCountry], markets);
-    if (!listed && !shipTo.length && marketId) shipTo = await countriesOfMarket(tx, orgId, marketId, markets);
+    const destinations = await shippingDestinations(tx, orgId, { zone, shippingCountries, shopCountry: inputs.shopCountry, marketId }, markets);
+    shipTo = destinations.shipTo;
     if (opts.express && !shipTo.includes(inputs.destination.country)) throw new CheckoutRefused("shipping_option_changed", "Shipping is unavailable.");
     if (!shipTo.length) throw new CheckoutRefused("unavailable", `We do not ship to ${inputs.destination.country}.`);
     offer = {
       destination: { country: inputs.destination.country, region: inputs.destination.region ?? null },
-      countries: zoneCountries ? shipTo : [],
+      countries: destinations.zoneCountries,
       regions: zone?.regions ?? [],
       options: options.map((o) => ({ id: o.id, title: o.title, kind: o.kind, amountMinor: o.discountedMinor.toString(), listMinor: o.amountMinor.toString() })),
       ...(shipments ? { shipments, selectedShipmentRates: Object.fromEntries(shipments.map((m) => [m.groupKey, m.selectedRateId])) } : {}),

@@ -1,5 +1,6 @@
 // What each subscription action does when governance lets it run (src/governance/executors.ts spreads this into buildExecutors).
 // Contract actions select the stored billing engine before requiring a provider client.
+import { selectDelivery } from "./customer-delivery.ts";
 import { object, WriteError } from "../admin/input.ts";
 import type { Write } from "../content/executors.ts";
 import type { CheckoutDeps } from "../checkout/config.ts";
@@ -45,6 +46,7 @@ async function atLine<T>(i: number, run: () => Promise<T>): Promise<T> {
 
 export function subscriptionExecutors(write: Write, stripe: StripePort | undefined, tag?: EnvironmentTag, checkout?: Pick<CheckoutDeps, "registry" | "tax">): Executors {
   const executors: Executors = {
+    "cm.subscription.select_delivery": write(200, selectDelivery),
     "cm.selling_plan_group.create": write(201, (tx, org, p, _requestId, requester) => createGroup(tx, org, groupInput(body(p), true), groupWriter(requester))),
     "cm.selling_plan_group.update": write(200, (tx, org, p, _requestId, requester) => updateGroup(tx, org, text(p, "id"), version(p), groupInput(body(p)), groupWriter(requester))),
     "cm.selling_plan_group.delete": write(200, (tx, org, p, _requestId, requester) => deleteGroup(tx, org, text(p, "id"), version(p), appOf(requester))),
@@ -70,6 +72,7 @@ export function subscriptionExecutors(write: Write, stripe: StripePort | undefin
     }),
   };
   const contractAction = (action: ContractAction): Executors[keyof Executors] => async ({ db, orgId, requestId, requester }, p) => {
+    if (action === "fail") personOrApp(requester);
     return {
       status: 200,
       body: await changeContract(db, stripe, orgId, action, {
@@ -82,6 +85,7 @@ export function subscriptionExecutors(write: Write, stripe: StripePort | undefin
     };
   };
   executors["cm.subscription.cancel"] = contractAction("cancel");
+  executors["cm.subscription.fail"] = contractAction("fail");
   executors["cm.subscription.pause"] = contractAction("pause");
   executors["cm.subscription.resume"] = contractAction("resume");
   executors["cm.subscription.skip"] = contractAction("skip");

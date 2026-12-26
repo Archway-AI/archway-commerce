@@ -33,7 +33,7 @@ export const personOnly = (what: string, run: Executor): Executor => async (ctx,
  */
 export const SUBSCRIPTION_PERSON_ONLY: ReadonlySet<string> = new Set([
   "cm.subscription.draft_open", "cm.subscription.draft_edit", "cm.subscription.draft_commit", "cm.subscription.set_next_billing_date", "cm.subscription.unskip",
-  "cm.subscription.create", "cm.subscription.atomic_create", "cm.subscription.billing_attempt_create",
+  "cm.subscription.fail", "cm.subscription.create", "cm.subscription.atomic_create", "cm.subscription.billing_attempt_create",
 ]);
 export const SUBSCRIPTION_PERSON_ONLY_REASON = "Only a person can run this subscription action";
 
@@ -43,12 +43,18 @@ export function subscriptionCustomerId(actor: Actor): string | undefined {
   return /^customer:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(actor.id)?.[1];
 }
 
-export const refusesSubscriptionActor = (action: string, actor: Actor): boolean =>
-  SUBSCRIPTION_PERSON_ONLY.has(action) && actor.kind !== "person" && !actor.app &&
-  !(action === "cm.subscription.unskip" && subscriptionCustomerId(actor));
+export const subscriptionRefusalReason = (action: string) => action === "cm.subscription.select_delivery"
+  ? "Only the signed-in customer can select a delivery method"
+  : SUBSCRIPTION_PERSON_ONLY_REASON;
+
+export function refusesSubscriptionActor(action: string, actor: Actor): boolean {
+  if (action === "cm.subscription.select_delivery") return !subscriptionCustomerId(actor);
+  return SUBSCRIPTION_PERSON_ONLY.has(action) && actor.kind !== "person" && !actor.app &&
+    !(action === "cm.subscription.unskip" && subscriptionCustomerId(actor));
+}
 
 export function requireSubscriptionPerson(action: string, actor: Actor): void {
-  if (refusesSubscriptionActor(action, actor)) throw new GovernanceError(403, "person_only", SUBSCRIPTION_PERSON_ONLY_REASON);
+  if (refusesSubscriptionActor(action, actor)) throw new GovernanceError(403, "person_only", subscriptionRefusalReason(action));
 }
 
 /** Which app owns a subscription contract (contracts.ts assignContractApp) is the shop owner's to say: no staff person, agent key or app. */
@@ -67,10 +73,10 @@ export function requireContractAppAssigner(action: string, actor: Actor): void {
  */
 export function requireSubscriptionRunner(action: string, by: Actor, requester: Actor): void {
   requireSubscriptionPerson(action, by);
-  if (action === "cm.subscription.unskip" && subscriptionCustomerId(by) && by.id !== requester.id) {
-    throw new GovernanceError(403, "person_only", SUBSCRIPTION_PERSON_ONLY_REASON);
+  if (subscriptionCustomerId(by) && (action === "cm.subscription.unskip" || action === "cm.subscription.select_delivery") && by.id !== requester.id) {
+    throw new GovernanceError(403, "person_only", subscriptionRefusalReason(action));
   }
   if (by.app && action.startsWith("cm.subscription.") && by.app.appId !== requester.app?.appId) {
-    throw new GovernanceError(403, "person_only", SUBSCRIPTION_PERSON_ONLY_REASON);
+    throw new GovernanceError(403, "person_only", subscriptionRefusalReason(action));
   }
 }

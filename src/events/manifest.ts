@@ -292,6 +292,11 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.selling_plan_group.update": E("Update a selling plan group.", "PATCH", "/selling-plan-groups/{groupId}", update("SellingPlanGroupInput fields to change")),
   "cm.selling_plan_group.delete": E("Delete a selling plan group.", "DELETE", "/selling-plan-groups/{groupId}", remove),
   "cm.subscription.cancel": E("Cancel a subscription contract; no later renewal is charged.", "POST", "/subscription-contracts/{contractId}/cancel", obj({ contractId: uuid, by: str() })),
+  "cm.subscription.fail": E("Mark a local subscription contract as failed (subscriptionContractFail).", "POST", "/admin/api/2026-10/graphql.json", obj({ contractId: uuid, by: str() })),
+  "cm.subscription.select_delivery": E("Select a quoted delivery option for the signed-in customer's subscription.", "POST", "/{shopId}/account/customer/api/2026-10/graphql", obj({
+    contractId: uuid, customerId: uuid, by: str(), quoteDigest: str(), expiresAt: int(),
+    address: { type: ["object", "null"], description: "New address, or null to keep the subscription address", "x-personal": true },
+  })),
   "cm.subscription.pause": E("Pause a subscription contract.", "POST", "/subscription-contracts/{contractId}/pause", obj({ contractId: uuid, by: str() })),
   "cm.subscription.resume": E("Resume a paused subscription contract.", "POST", "/subscription-contracts/{contractId}/resume", obj({ contractId: uuid, by: str() })),
   "cm.subscription.skip": E("Skip a subscription contract's next renewal.", "POST", "/subscription-contracts/{contractId}/skip", obj({ contractId: uuid, by: str() })),
@@ -475,8 +480,9 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.purchase_order.delete": E("Delete a draft purchase order.", "DELETE", "/purchase-orders/{purchaseOrderId}", remove),
 };
 
-/** An entry's full HTTP path: platform and app API routes as written, every other route under its shop. */
-export const actionPath = (path: string) => (path.startsWith("/admin/") ? path : `/admin/v1/orgs/{orgId}${path}`);
+/** Admin and Customer Account endpoints already include their full paths. */
+export const actionPath = (path: string) => path.startsWith("/admin/") || path.startsWith("/{shopId}/account/")
+  ? path : `/admin/v1/orgs/{orgId}${path}`;
 
 const ruleOf = (name: ActionName): Rule => DEFAULT_RULES[name];
 
@@ -586,6 +592,7 @@ export const PERSON_ONLY: ReadonlySet<string> = new Set([
   "cm.email.send_test", "cm.media.test_connection", "cm.payments.test_connection",
   // A subscription contract's draft, a new contract, next billing date, unskip and a billing attempt: a person's, refused for an agent before submit.
   ...SUBSCRIPTION_PERSON_ONLY,
+  "cm.subscription.select_delivery",
   // Which app owns a subscription contract: an owner's choice.
   ASSIGN_CONTRACT_APP,
 ]);

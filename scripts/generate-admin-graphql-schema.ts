@@ -135,7 +135,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     // CORE-SUB-1 phase 3: billing. CORE-SUB-2: unskip.
     "subscriptionContractSetNextBillingDate", "subscriptionBillingCycleSkip", "subscriptionBillingCycleUnskip", "subscriptionBillingAttemptCreate",
     // CORE-SUB-2: a new contract, through a draft or in one call.
-    "subscriptionContractPause", "subscriptionContractActivate", "subscriptionContractCancel",
+    "subscriptionContractFail", "subscriptionContractPause", "subscriptionContractActivate", "subscriptionContractCancel",
     "subscriptionContractCreate", "subscriptionContractAtomicCreate",
     // BULKCODE1: a code discount's extra codes, added and deleted in bulk.
     "discountRedeemCodeBulkAdd", "discountCodeRedeemCodeBulkDelete",

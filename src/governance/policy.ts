@@ -14,7 +14,7 @@ import type { ActionName } from "./actions.ts";
 import type { Actor, Decision, Level, Params } from "./port.ts";
 import { moduleActions } from "../modules/registry.ts";
 import { isOwnerPerson } from "./port.ts";
-import { EVIDENCE_ACTION, isAuthorizationWrite, isRoutingWrite, ASSIGN_CONTRACT_APP_REASON, refusesContractAppAssigner, refusesSubscriptionActor, SUBSCRIPTION_PERSON_ONLY_REASON } from "./person-only.ts";
+import { EVIDENCE_ACTION, isAuthorizationWrite, isRoutingWrite, ASSIGN_CONTRACT_APP_REASON, refusesContractAppAssigner, refusesSubscriptionActor, subscriptionRefusalReason } from "./person-only.ts";
 
 export type OverRule = { above: number; level: Level } | { atOrAboveMajor: number; level: Level };
 export type Rule = { level: Level; over?: OverRule; twoPeople?: boolean };
@@ -290,6 +290,8 @@ export const DEFAULT_RULES: Rules = {
   "cm.selling_plan_group.update": { level: 1 },
   "cm.selling_plan_group.delete": { level: 1 },
   "cm.subscription.cancel": { level: 2 },
+  "cm.subscription.fail": { level: 2 },
+  "cm.subscription.select_delivery": { level: 2 },
   "cm.subscription.pause": { level: 2 },
   "cm.subscription.resume": { level: 2 },
   "cm.subscription.skip": { level: 2 },
@@ -574,7 +576,7 @@ export function evaluate(rules: Rules, action: string, params: Params, actor: Ac
   if (action === "cm.order.clear_line_tax_review" && (actor.kind !== "person" || actor.app)) {
     return { decision: "deny", reason: "Only a person can clear a line's tax review", level: 1, movesMoney, code: "person_only" };
   }
-  if (refusesSubscriptionActor(action, actor)) return { decision: "deny", reason: SUBSCRIPTION_PERSON_ONLY_REASON, level: 1, movesMoney, code: "person_only" };
+  if (refusesSubscriptionActor(action, actor)) return { decision: "deny", reason: subscriptionRefusalReason(action), level: 1, movesMoney, code: "person_only" };
   if (refusesContractAppAssigner(action, actor)) return { decision: "deny", reason: ASSIGN_CONTRACT_APP_REASON, level: 2, movesMoney, code: "owner_only" };
   // The run reads Stripe, which is rate-limited, and the row it leaves says an owner started it: only an owner starts one (the daily cron is not an actor).
   if (action === "cm.reconcile.run" && !isOwnerPerson(actor)) {

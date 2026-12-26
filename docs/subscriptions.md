@@ -43,6 +43,20 @@ before its payment settles, because settling can fulfil it automatically.
 (`requestedRecurringShipping`), never the cart. A session without the key asked for no recurring shipping: a session made by the earlier code, which
 charged its shipping once, renews with the lines alone and no hold. So a deploy needs no quiet window.
 
+## Buyer delivery changes
+
+A signed-in buyer can use [subscriptionContractFetchDeliveryOptions](https://shopify.dev/docs/api/customer/2026-10/mutations/subscriptionContractFetchDeliveryOptions) for an active or paused merchant-billed contract. Supply a shipping address or keep the current destination. The same market, shipping zone and destination country rules apply at checkout and again when the buyer selects a quote. Commerce prices the contract lines through the Rust cart engine. It returns the lowest eligible standard shipping rate and a token valid for 15 minutes.
+
+Send the token, contract ID and the same address choice to [subscriptionContractSelectDeliveryMethod](https://shopify.dev/docs/api/customer/2026-10/mutations/subscriptionContractSelectDeliveryMethod). Commerce checks the customer, contract version, address and current quote while holding the contract lock. A successful selection updates the recurring shipping charge, advances the billing revision and queues one contract update. Fetch a new quote if the selection expires or the rate changes.
+
+This flow supports shop-currency shipping with one delivery group. It cannot switch away from the original checkout rate ID, change an unresolved charge, or quote pickup, local delivery, carrier-calculated rates, discounted renewals with subtotal-based shipping rules or Stripe Billing contracts.
+
+## Stopping renewals after a failure
+
+Use [subscriptionContractFail](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/subscriptionContractFail) for a merchant-billed contract. An app needs `write_own_subscription_contracts` and must own the contract. The optional actor records who initiated the change. Authorization comes from the authenticated caller.
+
+Failure clears the next renewal date and preserves the recorded payment outcome. A contract that already failed emits no duplicate events. An unresolved charge or an approval for a superseded contract revision prevents the transition. Commerce cannot stop a Stripe Billing schedule through this mutation.
+
 ## Trials
 
 **Rule.** A selling plan's `trialDays` is Stripe's `trial_period_days`. The trial starts with no charge and no money event. The first charge is

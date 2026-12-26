@@ -9,6 +9,7 @@ import type { RateOptions } from "../fulfillment/shop-ports.ts";
 import { fakeStripeOrigin, type FakeStripeOrigin } from "./fake-stripe-lock.ts";
 import { environmentTag } from "./environment.ts";
 import { checkoutOrigin } from "./origin.ts";
+import { configuredShippingCountries } from "./shipping-countries.ts";
 import type { EnvironmentTag } from "./environment.ts";
 import { isLivePaymentsAllowed } from "../payments/port.ts";
 import { paymentsFor, paymentsFromSettings, assertStripeKeyAllowed } from "../shop/payments.ts";
@@ -169,7 +170,7 @@ export function checkoutDepsFor(env: NodeJS.ProcessEnv, settings: ReturnType<typ
     consentMode: settings.privacy.defaultConsentMode === "opt_out" ? "opt_out" : "opt_in",
     settlementCurrency: settings.stripe.settlementCurrency?.trim().toUpperCase() || undefined,
     paymentMethodConfiguration: !payments.stripeAccount && isPaymentMethodConfiguration(settings.stripe.paymentMethodConfiguration) ? settings.stripe.paymentMethodConfiguration : undefined,
-    shippingCountries: checkout.shippingCountries?.split(",").map((c) => c.trim().toUpperCase()).filter(Boolean),
+    shippingCountries: configuredShippingCountries(checkout.shippingCountries),
     addressAutocomplete: checkout.addressAutocomplete === "true",
   };
 }

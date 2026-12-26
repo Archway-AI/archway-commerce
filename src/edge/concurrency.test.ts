@@ -107,6 +107,8 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.draft_order.update": "same ledger path as draft_order.create",
   "cm.draft_order.delete": "same ledger path as draft_order.create",
   "cm.subscription.cancel": "needs a live Stripe subscription; replay proven in subscriptions/subscriptions.test.ts",
+  "cm.subscription.fail": "Admin GraphQL only, requires an eligible local subscription",
+  "cm.subscription.select_delivery": "Customer Account API only, requires a current delivery option for a signed-in buyer",
   "cm.subscription.pause": "needs a live Stripe subscription; replay proven in subscriptions/subscriptions.test.ts",
   "cm.subscription.resume": "needs a live Stripe subscription",
   "cm.subscription.skip": "needs a live Stripe subscription",

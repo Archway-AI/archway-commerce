@@ -25,8 +25,10 @@ test("each entry carries the level, moves_money and a params schema that is an o
     else if (name === "cm.session.console_exchange") assert.equal(a.http.path, "/admin/v1/session/console-exchange");
     // Platform apps (GR-19) are the platform credential's, under /admin/v1/platform/.
     else if (name.startsWith("cm.platform_app.")) assert.match(a.http.path, /^\/admin\/v1\/platform\/(?:apps|shops\/\{orgId\}\/apps)(?:\/|$)/, a.name);
-    // An app's own webhook subscriptions and a subscription contract's draft (CORE-SUB-1) are asked for through the Admin GraphQL API only.
+    else if (name === "cm.subscription.select_delivery") assert.equal(a.http.path, "/{shopId}/account/customer/api/2026-10/graphql");
+    // Actions exposed through Admin GraphQL only.
     else if (name === "cm.app.webhook_subscribe" || name === "cm.app.webhook_unsubscribe" || name === "cm.app.webhook_update"
+      || name === "cm.order_edit.update_discount" || name === "cm.subscription.fail"
       || name === "cm.subscription.draft_open" || name === "cm.subscription.draft_edit" || name === "cm.subscription.draft_commit"
       || name === "cm.subscription.set_next_billing_date" || name === "cm.subscription.unskip"
       || name === "cm.subscription.create" || name === "cm.subscription.atomic_create"
@@ -78,8 +80,10 @@ test("the stub connector set has every port", () => {
   assert.equal(c.analytics.length, 4);
 });
 
-// The app API's entries name the version they were written for (2026-10); the server routes /admin/api/:version.
-const normRoute = (path: string) => path.replace(/\{[^}]+\}/g, ":_").replace(/:[A-Za-z0-9_]+(\{[^}]*\})?/g, ":_").replace(/^\/admin\/api\/[^/]+\//, "/admin/api/:_/");
+// Match named placeholders and Hono parameters, including the shop ID's numeric constraint.
+const normRoute = (path: string) => path
+  .replace(/:\w+(?:\{(?:[^{}]|\{[^{}]*\})*\})?|\{\w+\}/g, ":_")
+  .replace(/^\/(admin|:_\/account\/customer)\/api\/[^/]+\//, "/$1/api/:_/");
 
 /** Mutating routes under /admin/v1/orgs/:orgId that are not governed actions, each with the reason. */
 const NON_ACTION_ADMIN_WRITES: ReadonlySet<string> = new Set([

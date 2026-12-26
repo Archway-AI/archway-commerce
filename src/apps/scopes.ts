@@ -329,6 +329,7 @@ const ACTION_NEEDS_EXCEPT: Readonly<Record<string, readonly string[] | null>> = 
   "cm.app.create": null, "cm.app.install_source": null, "cm.app.upgrade_source": null, "cm.app.update": null, "cm.app.install": null, "cm.app.rotate_secret": null,
   "cm.order.edit": ["write_order_edits"], "cm.order.import": null, "cm.gift_card.import": null,
   // Which app owns a contract is the shop owner's to say: no app may move a contract to itself or away from another.
+  "cm.subscription.select_delivery": null,
   "cm.subscription.assign_app": null,
   // Only staff can change checkout settings. Apps may recover a checkout.
   "cm.checkout.settings_update": null,

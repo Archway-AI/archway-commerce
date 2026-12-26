@@ -39,7 +39,7 @@ export function contractShipping(c: ContractRow, origin?: Pick<typeof cm.orders.
   };
 }
 
-export type ContractAction = "cancel" | "pause" | "resume" | "skip";
+export type ContractAction = "cancel" | "pause" | "resume" | "skip" | "fail";
 
 export function addInterval(from: Date, unit: IntervalUnit, count: number): Date {
   const d = new Date(from.getTime());
@@ -200,11 +200,12 @@ function check(action: ContractAction, c: ContractRow | undefined, customerId: s
   if (!c || (customerId && c.customerId !== customerId)) throw new WriteError(404, "Subscription contract not found");
   // Admin GraphQL sets a status. Repeating the current live status is a no-op, but even a second cancel
   // is refused once terminated. A retry with the original key replays the earlier governance result.
-  if (statusUpdate) {
+  if (statusUpdate || action === "fail") {
     if (c.status === "cancelled" || c.status === "expired") {
       throw new UserError(409, "A terminated subscription contract cannot change status", { code: "CONTRACT_TERMINATED" });
     }
-    if ((action === "pause" && c.status === "paused") || (action === "resume" && c.status === "active")) return { done: true };
+    if ((action === "pause" && c.status === "paused") || (action === "resume" && c.status === "active") ||
+      (action === "fail" && c.status === "failed")) return { done: true };
   }
   if (action === "cancel") {
     if (c.status === "cancelled" || c.status === "expired") return { done: true };
@@ -476,7 +477,10 @@ async function changeMit(tx: Tx, c: ContractRow, action: ContractAction | "expir
     if (c.status === "cancelled") throw new WriteError(409, "This subscription is cancelled");
   } else if (check(action, c, input.customerId, input.statusUpdate).done) return summarize(c);
   if ((input.expectedVersion !== undefined && c.version !== input.expectedVersion)
-    || (input.expectedBillingRevision !== undefined && c.billingRevision !== input.expectedBillingRevision)) throw busy();
+    || (input.expectedBillingRevision !== undefined && c.billingRevision !== input.expectedBillingRevision)) {
+    if (action === "fail") throw new WriteError(409, "The subscription has changed since it was selected for failure");
+    throw busy();
+  }
   if (action === "cancel") return summarize(await cancelContractRow(tx, c.orgId, c, now));
   await checkMitEdit(tx, c, action !== "skip");
   if (action === "skip") {
@@ -493,9 +497,10 @@ async function changeMit(tx: Tx, c: ContractRow, action: ContractAction | "expir
   }
   if (action === "resume") await requireMitMethod(tx, c.orgId, c, now);
   const t = cm.subscriptionContracts;
+  const status = { expire: "expired", fail: "failed", pause: "paused", resume: "active" } as const;
   const [row] = await tx.update(t).set({
-    status: action === "expire" ? "expired" : action === "pause" ? "paused" : "active",
-    nextBillingAt: action === "expire" ? null : c.nextBillingAt, pausedAt: action === "pause" ? now : null,
+    status: status[action],
+    nextBillingAt: action === "expire" || action === "fail" ? null : c.nextBillingAt, pausedAt: action === "pause" ? now : null,
     version: c.version + 1, updatedAt: now,
   }).where(and(eq(t.orgId, c.orgId), eq(t.id, c.id))).returning();
   await queueContractEvent(tx, c.orgId, "subscription_contracts/update", row);
@@ -520,10 +525,16 @@ export function changeContract(db: Db, stripe: StripePort | undefined, orgId: st
 async function changeContractOnce(db: Db, stripe: StripePort | undefined, orgId: string, action: ContractAction, input: ChangeInput, now = new Date()) {
   const local = await withTx(db, async (tx) => {
     const t = cm.subscriptionContracts;
-    const [c] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, input.contractId), eq(t.billingEngine, "archway_mit"))).for("update");
-    if (c) return changeMit(tx, c, action, input, now);
+    const [c] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, input.contractId),
+      action === "fail" ? undefined : eq(t.billingEngine, "archway_mit"))).for("update");
+    if (c?.billingEngine === "archway_mit") return changeMit(tx, c, action, input, now);
+    if (action === "fail" && c) {
+      requireOwner(input.app, c);
+      if (check(action, c, input.customerId).done) return summarize(c);
+    }
   }, { orgId });
   if (local) return local;
+  if (action === "fail") throw new WriteError(409, "Only merchant-billed subscriptions can be marked failed");
   requireStripeBilling(stripe);
   if (action === "skip") return skipContract(db, stripe, orgId, input, now);
   if (action !== "cancel") return pauseOrResume(db, stripe, orgId, action, input, now);

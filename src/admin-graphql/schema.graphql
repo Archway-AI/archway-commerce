@@ -6290,6 +6290,7 @@ type Mutation {
   subscriptionContractAtomicCreate(input: SubscriptionContractAtomicCreateInput!): SubscriptionContractAtomicCreatePayload
   subscriptionContractCancel(actor: SubscriptionActor, subscriptionContractId: ID!): SubscriptionContractCancelPayload
   subscriptionContractCreate(input: SubscriptionContractCreateInput!): SubscriptionContractCreatePayload @deprecated
+  subscriptionContractFail(actor: SubscriptionActor, subscriptionContractId: ID!): SubscriptionContractFailPayload
   subscriptionContractPause(actor: SubscriptionActor, subscriptionContractId: ID!): SubscriptionContractPausePayload
   subscriptionContractSetNextBillingDate(contractId: ID!, date: DateTime!): SubscriptionContractSetNextBillingDatePayload
   subscriptionContractUpdate(actor: SubscriptionActor, contractId: ID!): SubscriptionContractUpdatePayload @deprecated
@@ -8783,6 +8784,11 @@ type SubscriptionContractEdge {
 
 enum SubscriptionContractErrorCode {
   INVALID
+}
+
+type SubscriptionContractFailPayload {
+  contract: SubscriptionContract
+  userErrors: [SubscriptionContractStatusUpdateUserError!]!
 }
 
 enum SubscriptionContractLastBillingErrorType {

@@ -346,6 +346,8 @@ const coreActions = {
   "cm.selling_plan_group.update": { movesMoney: false },
   "cm.selling_plan_group.delete": { movesMoney: false },
   "cm.subscription.cancel": { movesMoney: false },
+  "cm.subscription.fail": { movesMoney: false },
+  "cm.subscription.select_delivery": { movesMoney: false },
   "cm.subscription.pause": { movesMoney: false },
   "cm.subscription.resume": { movesMoney: false },
   "cm.subscription.skip": { movesMoney: false, resumable: true },
