@@ -2006,6 +2006,11 @@ enum DiscountBuyerSelection {
 
 union DiscountCode = DiscountCodeBasic
 
+type DiscountCodeActivatePayload {
+  codeDiscountNode: DiscountCodeNode
+  userErrors: [DiscountUserError!]!
+}
+
 type DiscountCodeBasic {
   appliesOncePerCustomer: Boolean!
   asyncUsageCount: Int!
@@ -2039,6 +2044,21 @@ input DiscountCodeBasicInput {
   minimumRequirement: DiscountMinimumRequirementInput
   customerGets: DiscountCustomerGetsInput
   recurringCycleLimit: Int
+}
+
+type DiscountCodeBasicUpdatePayload {
+  codeDiscountNode: DiscountCodeNode
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountCodeDeactivatePayload {
+  codeDiscountNode: DiscountCodeNode
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountCodeDeletePayload {
+  deletedCodeDiscountId: ID
+  userErrors: [DiscountUserError!]!
 }
 
 type DiscountCodeNode implements Node {
@@ -4727,7 +4747,11 @@ type Mutation {
   customerReplaceTaxExemptions(customerId: ID!, taxExemptions: [TaxExemption!]!): CustomerReplaceTaxExemptionsPayload
   customerUpdate(input: CustomerInput!): CustomerUpdatePayload
   customerUpdateDefaultAddress(customerId: ID!, addressId: ID!): CustomerUpdateDefaultAddressPayload
+  discountCodeActivate(id: ID!): DiscountCodeActivatePayload
   discountCodeBasicCreate(basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicCreatePayload
+  discountCodeBasicUpdate(id: ID!, basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicUpdatePayload
+  discountCodeDeactivate(id: ID!): DiscountCodeDeactivatePayload
+  discountCodeDelete(id: ID!): DiscountCodeDeletePayload
   discountCodeRedeemCodeBulkDelete(discountId: ID!, search: String, savedSearchId: ID, ids: [ID!]): DiscountCodeRedeemCodeBulkDeletePayload
   discountRedeemCodeBulkAdd(discountId: ID!, codes: [DiscountRedeemCodeInput!]!): DiscountRedeemCodeBulkAddPayload
   draftOrderCreate(input: DraftOrderInput!): DraftOrderCreatePayload
@@ -4778,6 +4802,7 @@ type Mutation {
   metaobjectUpdate(id: ID!, metaobject: MetaobjectUpdateInput!): MetaobjectUpdatePayload
   metaobjectUpsert(handle: MetaobjectHandleInput!, metaobject: MetaobjectUpsertInput, values: JSON): MetaobjectUpsertPayload
   orderClose(input: OrderCloseInput!): OrderClosePayload
+  orderCreateManualPayment(id: ID!, amount: MoneyInput, paymentMethodName: String, processedAt: DateTime): OrderCreateManualPaymentPayload
   orderEditAddCustomItem(id: ID!, title: String!, locationId: ID, price: MoneyInput!, quantity: Int!, taxable: Boolean, requiresShipping: Boolean): OrderEditAddCustomItemPayload
   orderEditAddLineItemDiscount(id: ID!, lineItemId: ID!, discount: OrderEditAppliedDiscountInput!): OrderEditAddLineItemDiscountPayload
   orderEditAddShippingLine(id: ID!, shippingLine: OrderEditAddShippingLineInput!): OrderEditAddShippingLinePayload
@@ -4789,6 +4814,7 @@ type Mutation {
   orderEditSetQuantity(id: ID!, lineItemId: ID!, quantity: Int!, restock: Boolean): OrderEditSetQuantityPayload
   orderEditUpdateDiscount(id: ID!, discount: OrderEditAppliedDiscountInput!, discountApplicationId: ID!): OrderEditUpdateDiscountPayload
   orderEditUpdateShippingLine(id: ID!, shippingLine: OrderEditUpdateShippingLineInput!, shippingLineId: ID!): OrderEditUpdateShippingLinePayload
+  orderMarkAsPaid(input: OrderMarkAsPaidInput!): OrderMarkAsPaidPayload
   orderOpen(input: OrderOpenInput!): OrderOpenPayload
   orderUpdate(input: OrderInput!): OrderUpdatePayload
   pageCreate(page: PageCreateInput!): PageCreatePayload
@@ -4862,6 +4888,7 @@ input OptionValueCreateInput {
 
 type Order implements Node {
   billingAddress: MailingAddress
+  canMarkAsPaid: Boolean!
   cancelReason: OrderCancelReason
   cancelledAt: DateTime
   cartToken: String
@@ -4965,6 +4992,30 @@ type OrderConnection {
   edges: [OrderEdge!]!
   nodes: [Order!]!
   pageInfo: PageInfo!
+}
+
+type OrderCreateManualPaymentOrderCreateManualPaymentError {
+  code: OrderCreateManualPaymentOrderCreateManualPaymentErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum OrderCreateManualPaymentOrderCreateManualPaymentErrorCode {
+  ORDER_NOT_FOUND
+  AMOUNT_NOT_POSITIVE
+  GATEWAY_NOT_FOUND
+  AMOUNT_EXCEEDS_BALANCE
+  ORDER_IS_TEMPORARILY_UNAVAILABLE
+  PROCESSED_AT_INVALID
+  CURRENCY_MISMATCH
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type OrderCreateManualPaymentPayload {
+  order: Order
+  userErrors: [OrderCreateManualPaymentOrderCreateManualPaymentError!]!
 }
 
 enum OrderDisplayFinancialStatus {
@@ -5164,6 +5215,15 @@ input OrderInput {
   metafields: [MetafieldInput!]
   localizedFields: [LocalizedFieldInput!]
   poNumber: String
+}
+
+input OrderMarkAsPaidInput {
+  id: ID!
+}
+
+type OrderMarkAsPaidPayload {
+  order: Order
+  userErrors: [UserError!]!
 }
 
 input OrderOpenInput {
@@ -7240,7 +7300,14 @@ enum SubscriptionContractsSortKeys {
   UPDATED_AT
 }
 
-union SubscriptionDeliveryMethod = SubscriptionDeliveryMethodShipping
+type SubscriptionCyclePriceAdjustment {
+  adjustmentType: SellingPlanPricingPolicyAdjustmentType!
+  adjustmentValue: SellingPlanPricingPolicyAdjustmentValue!
+  afterCycle: Int!
+  computedPrice: MoneyV2!
+}
+
+union SubscriptionDeliveryMethod = SubscriptionDeliveryMethodLocalDelivery | SubscriptionDeliveryMethodPickup | SubscriptionDeliveryMethodShipping
 
 input SubscriptionDeliveryMethodInput {
   shipping: SubscriptionDeliveryMethodShippingInput
@@ -7248,9 +7315,19 @@ input SubscriptionDeliveryMethodInput {
   pickup: SubscriptionDeliveryMethodPickupInput
 }
 
+type SubscriptionDeliveryMethodLocalDelivery {
+  address: MailingAddress!
+  localDeliveryOption: SubscriptionDeliveryMethodLocalDeliveryOption!
+}
+
 input SubscriptionDeliveryMethodLocalDeliveryInput {
   address: MailingAddressInput
   localDeliveryOption: SubscriptionDeliveryMethodLocalDeliveryOptionInput
+}
+
+type SubscriptionDeliveryMethodLocalDeliveryOption {
+  presentmentTitle: String
+  title: String
 }
 
 input SubscriptionDeliveryMethodLocalDeliveryOptionInput {
@@ -7262,8 +7339,17 @@ input SubscriptionDeliveryMethodLocalDeliveryOptionInput {
   instructions: String
 }
 
+type SubscriptionDeliveryMethodPickup {
+  pickupOption: SubscriptionDeliveryMethodPickupOption!
+}
+
 input SubscriptionDeliveryMethodPickupInput {
   pickupOption: SubscriptionDeliveryMethodPickupOptionInput
+}
+
+type SubscriptionDeliveryMethodPickupOption {
+  presentmentTitle: String
+  title: String
 }
 
 input SubscriptionDeliveryMethodPickupOptionInput {
@@ -7493,6 +7579,7 @@ type SubscriptionLine {
   discountAllocations: [SubscriptionDiscountAllocation!]!
   id: ID!
   lineDiscountedPrice: MoneyV2!
+  pricingPolicy: SubscriptionPricingPolicy
   productId: ID
   quantity: Int!
   requiresShipping: Boolean!
@@ -7569,6 +7656,11 @@ input SubscriptionManualDiscountFixedAmountInput {
 input SubscriptionManualDiscountValueInput {
   percentage: Int
   fixedAmount: SubscriptionManualDiscountFixedAmountInput
+}
+
+type SubscriptionPricingPolicy {
+  basePrice: MoneyV2!
+  cycleDiscounts: [SubscriptionCyclePriceAdjustment!]!
 }
 
 input SubscriptionPricingPolicyCycleDiscountsInput {

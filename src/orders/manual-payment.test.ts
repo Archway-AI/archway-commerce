@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { createKey } from "../governance/keys.ts";
-import { ADMIN_TOKEN, orderWorld, type OrderWorld } from "./test-support.ts";
+import { ADMIN_TOKEN, orderWorld, type Json, type OrderWorld } from "./test-support.ts";
 
 describe("manual order payments", () => {
   let w: OrderWorld;
@@ -14,6 +15,70 @@ describe("manual order payments", () => {
     }, 201)).draftOrder;
     return w.ok("POST", `/draft-orders/${d.id}/complete`, { expectedVersion: d.version, paymentPending }, 201);
   }
+
+  const fields = `displayFinancialStatus canMarkAsPaid transactions(first:10) { kind status gateway amountSet { shopMoney { amount } } }`;
+  const markDocument = `mutation($id:ID!) {
+    payment:orderMarkAsPaid(input:{id:$id}) { order { ${fields} } userErrors { field message code } }
+  }`;
+  const createDocument = `mutation($id:ID!, $amount:MoneyInput, $method:String, $time:DateTime) {
+    payment:orderCreateManualPayment(id:$id,amount:$amount,paymentMethodName:$method,processedAt:$time) {
+      order { ${fields} } userErrors { field message code }
+    }
+  }`;
+  async function graphql(query: string, variables: object, key: string = randomUUID(), token = ADMIN_TOKEN) {
+    const response = await w.app.request("/admin/api/2026-10/graphql.json", {
+      method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": token, "idempotency-key": key },
+      body: JSON.stringify({ query, variables }),
+    });
+    const result = await response.json() as Json;
+    assert.equal(result.errors, undefined, JSON.stringify(result.errors));
+    return result.data.payment;
+  }
+
+  test("Admin records one manual sale per pending order, with no checkout or second sale on retry", async () => {
+    const sessions = w.stripe.sessions.size;
+    for (const doc of [markDocument, createDocument]) {
+      const { order } = await draft(true);
+      const id = "gid://shopify/Order/" + order.id;
+      assert.equal((await graphql("query($id:ID!) { payment:order(id:$id) { canMarkAsPaid } }", { id })).canMarkAsPaid, true);
+      const amount = { amount: "19.50", currencyCode: "CAD" };
+      const args = doc === markDocument ? { id } : { id, amount, method: "manual" };
+      const key = randomUUID();
+      const result = await graphql(doc, args, key);
+      assert.deepEqual(result.userErrors, []);
+      assert.equal(result.order.canMarkAsPaid, false);
+      assert.equal(result.order.displayFinancialStatus, "PAID");
+      assert.deepEqual(result.order.transactions.map((tx: Json) =>
+        [tx.kind, tx.status, tx.gateway, Number(tx.amountSet.shopMoney.amount)]), [["SALE", "SUCCESS", "manual", 19.5]]);
+      assert.deepEqual(await graphql(doc, args, key), result);
+      assert.ok((await graphql(markDocument, { id })).userErrors.length);
+      assert.equal((await w.events("orders/paid")).filter(e => e.order_number === order.number).length, 1);
+    }
+    assert.equal(w.stripe.sessions.size, sessions);
+    assert.deepEqual(await w.violations(), []);
+  });
+
+  test("Admin refuses incompatible terms and holds the full balance for approval", async () => {
+    const { order } = await draft(true);
+    const id = "gid://shopify/Order/" + order.id;
+    for (const [args, code] of [
+      [{ amount: { amount: "18", currencyCode: "CAD" } }, "INVALID"],
+      [{ amount: { amount: "20", currencyCode: "CAD" } }, "AMOUNT_EXCEEDS_BALANCE"],
+      [{ amount: { amount: "0", currencyCode: "CAD" } }, "AMOUNT_NOT_POSITIVE"],
+      [{ amount: { amount: "19.50", currencyCode: "USD" } }, "CURRENCY_MISMATCH"],
+      [{ method: "stripe" }, "GATEWAY_NOT_FOUND"],
+      [{ time: "2025-01-01T00:00:00Z" }, "PROCESSED_AT_INVALID"],
+    ] as const) {
+      const rejected = await graphql(createDocument, { id, ...args });
+      assert.equal(rejected.order, null);
+      assert.equal(rejected.userErrors[0].code, code);
+    }
+    const staff = await createKey(w.db, { orgId: w.shop.orgId, kind: "person", role: "staff", display: "Operator" });
+    const agent = await createKey(w.db, { orgId: w.shop.orgId, kind: "agent", display: "Assistant", onBehalfOf: staff.id });
+    const waiting = await graphql(createDocument, { id }, randomUUID(), agent.key);
+    assert.equal(waiting.userErrors[0].code, "PENDING_APPROVAL");
+    assert.equal((await w.events("orders/paid")).filter(e => e.order_number === order.number).length, 0);
+  });
 
   test("two confirmations of a pending manual order record exactly one payment and one paid event", async () => {
     const sessions = w.stripe.sessions.size;

@@ -9,11 +9,12 @@ import { governedMetafieldParams } from "../content/data.ts";
 import { withOrderMetafieldValues } from "../content/order-metafield-values.ts";
 import type { setMetafields } from "../content/data.ts";
 import { money } from "../format.ts";
+import { paramsDigest } from "../governance/canonical.ts";
 import { metafieldNode } from "./catalog-metafield-query.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { adminGid, parseAdminGid, parseMoneyToMinor, parseTypedGid } from "./gids.ts";
 import type { GenericUserError } from "./mutations.ts";
-import { mapWriteError, runGoverned } from "./mutations.ts";
+import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
 import { discountCodesConnection, discountCodeTotals } from "./redeem-codes.ts";
 import { findCollectionByGid, findOrderByGid, findProductByGid, findVariantByGid, loadShopRow } from "./queries.ts";
 
@@ -39,8 +40,8 @@ type DiscountInput = {
     } & Fields) | null;
     items?: ({
       all?: boolean | null;
-      products?: ({ productsToAdd?: string[] | null } & Fields) | null;
-      collections?: ({ add?: string[] | null } & Fields) | null;
+      products?: ({ productsToAdd?: string[] | null; productsToRemove?: string[] | null } & Fields) | null;
+      collections?: ({ add?: string[] | null; remove?: string[] | null } & Fields) | null;
     } & Fields) | null;
   } & Fields) | null;
   minimumRequirement?: {
@@ -72,9 +73,8 @@ function unsupportedFields(input: Fields | null | undefined, fields: readonly st
 }
 
 async function discountTargets(ctx: AdminGraphqlCtx, gids: string[] | null | undefined, lookup: typeof findProductByGid | typeof findCollectionByGid, path: string[]) {
-  if (!gids?.length) throw new UserError(400, "Select at least one discount target", { field: path });
   const ids: string[] = [];
-  for (const [index, gid] of gids.entries()) {
+  for (const [index, gid] of (gids ?? []).entries()) {
     const row = await lookup(ctx, gid);
     if (!row) throw new UserError(404, "Discount target not found", { field: [...path, String(index)] });
     ids.push(row.id);
@@ -82,26 +82,37 @@ async function discountTargets(ctx: AdminGraphqlCtx, gids: string[] | null | und
   return ids;
 }
 
-async function discountItems(ctx: AdminGraphqlCtx, items: NonNullable<DiscountInput["customerGets"]>["items"]): Promise<Fields> {
+async function discountItems(ctx: AdminGraphqlCtx, items: NonNullable<DiscountInput["customerGets"]>["items"], current?: DiscountView): Promise<Fields> {
   if (items == null) return {};
   const path = [...basicPath, "customerGets", "items"];
-  unsupportedFields(items.products, ["productsToAdd"], [...path, "products"]);
-  unsupportedFields(items.collections, ["add"], [...path, "collections"]);
+  unsupportedFields(items.products, current ? ["productsToAdd", "productsToRemove"] : ["productsToAdd"], [...path, "products"]);
+  unsupportedFields(items.collections, current ? ["add", "remove"] : ["add"], [...path, "collections"]);
   if ([items.all === true, items.products != null, items.collections != null].filter(Boolean).length !== 1) {
     throw new UserError(400, "Choose all items, products, or collections", { field: path });
   }
-  if (items.products) {
-    const productIds = await discountTargets(ctx, items.products.productsToAdd, findProductByGid, [...path, "products", "productsToAdd"]);
-    return { appliesTo: "products", productIds };
+  if (items.all) return current ? { appliesTo: "all", productIds: [], collectionIds: [] } : { appliesTo: "all" };
+  const target = items.products ? "products" : "collections";
+  if (current && current.appliesTo !== "all" && current.appliesTo !== target) {
+    throw new UserError(400, "Products and collections cannot be targeted together", { field: path });
   }
-  if (items.collections) {
-    const collectionIds = await discountTargets(ctx, items.collections.add, findCollectionByGid, [...path, "collections", "add"]);
-    return { appliesTo: "collections", collectionIds };
+  // Shopify sends a delta. The native update replaces a set, so bind this calculation to the version we read.
+  const ids = new Set(current?.appliesTo === target ? (items.products ? current.productIds : current.collectionIds) : []);
+  const find = items.products ? findProductByGid : findCollectionByGid;
+  const add = items.products ? items.products.productsToAdd : items.collections?.add;
+  const remove = items.products ? items.products.productsToRemove : items.collections?.remove;
+  const addPath = [...path, target, items.products ? "productsToAdd" : "add"];
+  const removePath = [...path, target, items.products ? "productsToRemove" : "remove"];
+  if (!add?.length && !remove?.length) throw new UserError(400, "Select at least one discount target", { field: addPath });
+  const added = new Set(await discountTargets(ctx, add, find, addPath));
+  for (const id of await discountTargets(ctx, remove, find, removePath)) {
+    if (added.has(id) || !ids.delete(id)) throw new UserError(400, "Choose a current target to remove without adding it back", { field: removePath });
   }
-  return { appliesTo: "all" };
+  for (const id of added) ids.add(id);
+  if (!ids.size) throw new UserError(400, "Keep at least one target or explicitly select all items", { field: path });
+  return items.products ? { appliesTo: target, productIds: [...ids] } : { appliesTo: target, collectionIds: [...ids] };
 }
 
-async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput): Promise<Fields> {
+async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, current?: DiscountView): Promise<Fields> {
   unsupportedFields(input, [
     "title", "code", "startsAt", "endsAt", "appliesOncePerCustomer", "usageLimit", "context", "combinesWith", "customerGets", "minimumRequirement",
     "recurringCycleLimit",
@@ -115,7 +126,7 @@ async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput): Promise
   unsupportedFields(value, ["percentage", "discountAmount"], valuePath);
   const currency = async () => (await loadShopRow(ctx))?.currency.trim() ?? "USD";
   const body: Fields = {
-    method: "code",
+    method: current ? undefined : "code",
     code: input.code,
     title: input.title,
     startsAt: input.startsAt ?? undefined,
@@ -129,7 +140,31 @@ async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput): Promise
       shipping: combinesWith.shippingDiscounts ?? undefined,
     } : undefined,
   };
-  if (input.code == null) throw new UserError(400, "code is required", { field: [...basicPath, "code"], code: "BLANK" });
+  if (current) {
+    for (const key of ["code", "startsAt", "appliesOncePerCustomer", "context", "customerGets", "combinesWith"] as const) {
+      if (input[key] === null) throw new UserError(400, `${key} cannot be null`, { field: [...basicPath, key] });
+    }
+    if (input.code !== undefined && input.code?.trim().toUpperCase() !== current.code) {
+      throw new UserError(400, "A code cannot be renamed", { field: [...basicPath, "code"] });
+    }
+    if (context) {
+      if (context.all !== "ALL") throw new UserError(400, "Select all customers", { field: [...basicPath, "context"] });
+      body.customerIds = [];
+    }
+    if (customerGets && (customerGets.items === null || (!customerGets.items && value === undefined))) {
+      throw new UserError(400, "Provide discount items or a value", { field: [...basicPath, "customerGets"] });
+    }
+    if (combinesWith && Object.values(combinesWith).includes(null)) {
+      throw new UserError(400, "Use true or false for each discount class", { field: [...basicPath, "combinesWith"] });
+    }
+    if (minimumRequirement !== undefined) {
+      if (minimumRequirement && !minimumRequirement.quantity && !minimumRequirement.subtotal) {
+        throw new UserError(400, "Specify a minimum quantity or subtotal", { field: [...basicPath, "minimumRequirement"] });
+      }
+      body.minQuantity = 0;
+      body.minSubtotalMinor = "0";
+    }
+  } else if (input.code == null) throw new UserError(400, "code is required", { field: [...basicPath, "code"], code: "BLANK" });
   if (input.usageLimit === 0) throw new UserError(400, "usageLimit must be above zero", { field: [...basicPath, "usageLimit"] });
   if (value?.percentage != null && value.discountAmount != null) {
     throw new UserError(400, "Choose a percentage or a fixed amount", { field: valuePath });
@@ -151,8 +186,11 @@ async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput): Promise
     body.kind = "fixed_amount";
     body.currency = currencyCode;
     body.amountOffMinor = amount.toString();
-  } else {
+  } else if (!current || value !== undefined) {
     throw new UserError(400, "A discount value is required", { field: valuePath, code: "BLANK" });
+  }
+  if (current && body.kind && current.kind !== body.kind) {
+    throw new UserError(400, "A discount cannot change between percentage and fixed amount", { field: valuePath });
   }
 
   if (minimumRequirement?.quantity && minimumRequirement.subtotal) {
@@ -175,7 +213,11 @@ async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput): Promise
     body.minSubtotalMinor = amount.toString();
     body.currency = currencyCode;
   }
-  Object.assign(body, await discountItems(ctx, customerGets?.items));
+  if (current?.currency && body.currency && current.currency.trim() !== body.currency) {
+    throw new UserError(400, "Discount currency differs from the shop currency", { field: basicPath });
+  }
+  Object.assign(body, await discountItems(ctx, customerGets?.items, current));
+  if (current && !Object.values(body).some((v) => v !== undefined)) throw new UserError(400, "Provide a discount change", { field: basicPath });
   discountInput(body);
   return body;
 }
@@ -225,6 +267,7 @@ const discountAliases: Record<string, string[]> = {
 
 function discountErrors(errors: GenericUserError[]) {
   return errors.map((error) => {
+    if (error.field?.[0] === "id") return error;
     if (error.field?.length && error.field[0] !== "basicCodeDiscount") {
       return { ...error, field: [...basicPath, ...(discountAliases[error.field[0]] ?? error.field)] };
     }
@@ -277,7 +320,61 @@ function metafieldErrors(errors: GenericUserError[]) {
   });
 }
 
+const isBasicCode = (row: DiscountView) => row.method === "code" && (row.kind === "fixed_amount" || row.kind === "percentage");
+
+type DiscountOperation = "activate" | "deactivate" | "delete" | "update";
+type DiscountArgs = { id: string; basicCodeDiscount?: DiscountInput };
+
+async function discountPlan(ctx: AdminGraphqlCtx, operation: DiscountOperation, args: DiscountArgs) {
+  const parsed = parseTypedGid(args.id, "DiscountCodeNode");
+  if (parsed?.kind !== "uuid") throw new UserError(400, "Expected a DiscountCodeNode ID", { field: "id" });
+  const row = await getDiscount(ctx.db, ctx.orgId, parsed.id);
+  if (!isBasicCode(row)) throw new UserError(404, "Basic code discount not found", { field: "id" });
+  const target = { id: row.id, expectedVersion: row.version };
+  if (operation === "delete") return target;
+  if (operation === "update") return { ...target, body: await discountBody(ctx, args.basicCodeDiscount!, row) };
+  const active = operation === "activate";
+  if (active) {
+    const now = new Date().toISOString();
+    if (row.startsAt! > now || (row.endsAt && row.endsAt <= now)) {
+      throw new UserError(400, "Update the scheduled dates before activating this discount", { field: "id" });
+    }
+  }
+  return { ...target, body: { active } };
+}
+
+function discountMutation(operation: DiscountOperation) {
+  const deleting = operation === "delete";
+  const action = deleting ? "cm.discount.delete" : "cm.discount.update";
+  const field = operation === "update" ? basicPath : ["id"];
+  const failure = (errors: GenericUserError[]) => ({
+    [deleting ? "deletedCodeDiscountId" : "codeDiscountNode"]: null, userErrors: discountErrors(errors),
+  });
+  return async (_parent: unknown, args: DiscountArgs, ctx: AdminGraphqlCtx) => {
+    try {
+      // Activation, deactivation and patching share an action. Bind the mutation as well as the input
+      // before replaying its original snapshot, even when the discount has since been deleted.
+      const graphqlDigest = paramsDigest({ operation, args });
+      const prior = await findPriorGovRequest(ctx, action);
+      const params = prior?.graphqlDigest === graphqlDigest ? prior : { graphqlDigest, ...await discountPlan(ctx, operation, args) };
+      const done = await runGoverned(ctx, action, params, { field, allowedCodes: DISCOUNT_CODES });
+      if (!done.ok) return failure(done.userErrors);
+      if (deleting) return { deletedCodeDiscountId: adminGid("DiscountCodeNode", (done.result.body as { id: string }).id), userErrors: [] };
+      return { codeDiscountNode: basicDiscountNode(done.result.body as DiscountView), userErrors: [] };
+    } catch (error) {
+      const errors = mapWriteError(error, error instanceof WriteError && error.status === 404 ? ["id"] : field, DISCOUNT_CODES);
+      if (!errors) throw error;
+      return failure(errors);
+    }
+  };
+}
+
 export const discountMetafieldMutationResolvers = {
+  discountCodeActivate: discountMutation("activate"),
+  discountCodeDeactivate: discountMutation("deactivate"),
+  discountCodeDelete: discountMutation("delete"),
+  discountCodeBasicUpdate: discountMutation("update"),
+
   async discountCodeBasicCreate(_parent: unknown, { basicCodeDiscount }: { basicCodeDiscount: DiscountInput }, ctx: AdminGraphqlCtx) {
     try {
       const body = await discountBody(ctx, basicCodeDiscount);
@@ -311,7 +408,7 @@ export const discountMetafieldMutationResolvers = {
 
 /** The DiscountCodeNode of a code discount the schema can show (DiscountCodeBasic: percentage or fixed amount), or null. */
 export function discountNodeOf(row: DiscountView) {
-  return row.method === "code" && (row.kind === "fixed_amount" || row.kind === "percentage") ? basicDiscountNode(row) : null;
+  return isBasicCode(row) ? basicDiscountNode(row) : null;
 }
 
 export const discountQueryResolvers = {

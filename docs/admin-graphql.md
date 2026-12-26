@@ -62,6 +62,13 @@ Use `availableLocales` for supported base languages and `shopLocales` for config
 
 | Workflow | Supported behavior | Limits |
 | --- | --- | --- |
+| Order edits | Begin an edit, stage items, change quantities, apply or replace a line discount, and add, update or remove shipping. Review the calculated order and commit with `write_order_edits`. | Native shop-currency orders only. Each editor can access only its own sessions. No location override or per-item tax exemption. Update only shipping lines added in this edit. |
+| Manual payments | Use `orderMarkAsPaid` or `orderCreateManualPayment` to record the full amount received on a pending manual order. Check `canMarkAsPaid` and read the resulting sale. | Requires `write_orders`. No partial payments, backdating, arbitrary gateway names or card captures. |
+| Refunds | `refundCreate` verifies transaction parents, gateway and currency against the actual payment allocation. The mutation, order and node reads group all legs of that request. | Send the calculated amounts per payment. Over-refunding and replacement gift cards are unavailable here. A key from an older release that discarded payment or restock details may conflict. Verify its receipt before considering another request. |
+| Returns | Use `read_returns` for reasons, returnable lines and returns. Request or create returns, approve or decline requests and close eligible returns with `write_returns`. The default policy uses `read_legal_policies`. | Returnable shipment details need order or matching fulfillment access. A line split between shipments cannot start a claim. Processing, exchanges, refunds, reverse shipping, notifications and cancellation or reopening are separate workflows. |
+| Fulfillment | List fulfillment orders and move or reschedule them. Record carrier events, view event history, update tracking and cancel a fulfillment. | Routing requires a merchant-managed or third-party write grant. Assigned access follows the app’s active service locations. Carrier events require `write_fulfillments`. Tracking supports one package. Archway can also schedule an open fulfillment order. |
+| Code discounts | Create or update a basic discount and activate, deactivate or delete it with `write_discounts`. | The code and value type are fixed. Set a current date range before activating. |
+| Contract details | Read a subscription line’s recurring unit price, variant image and the shipping, local delivery or pickup option on the contract. | Fixed recurring prices have no scheduled adjustments. Live images require product read access. Delivery details require a visible origin when one is recorded. |
 | Product discovery | Page through distinct `productTags`, `productTypes` and `productVendors`. Look up collections by ID, handle or unique metafield. Delete a collection by ID. | Custom IDs require an explicit namespace and an existing merchant definition with unique values enabled. |
 | Identifiers | Look up variants, customers and locations by ID or custom ID. Customers also support email or phone. Supply exactly one identifier. | Contact searches require personal data access. Ambiguous matches return null. `orderByIdentifier` uses the order ID and the caller's order history window. |
 | Content | List, create, edit and delete blogs, articles and pages. Read authors, tags, counts and merchant metafields. | Admin reads can include drafts. Storefront publication rules still apply. Unpublish a live page before rescheduling it. |
@@ -109,6 +116,14 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | `translationsRegister`, `translationsRemove` | `cm.translation.upsert`, `cm.translation.delete` | 2 | No |
 | `tagsAdd`, `tagsRemove` | `cm.order.update`, `cm.product.update`, or `cm.customer.update` | 2 | No |
 | `orderUpdate` | `cm.order.update` | 2 | No |
+| Order edit staging | `cm.order_edit.begin` and staged line, discount and shipping actions | 2 | No |
+| `orderEditCommit` | `cm.order_edit.commit` | 1 | Yes |
+| `orderMarkAsPaid`, `orderCreateManualPayment` | `cm.order.mark_as_paid` | 1 | Yes |
+| `returnRequest`, `returnClose` | `cm.return.request`, `cm.return.close` | 2 | No |
+| `returnCreate`, `returnApproveRequest`, `returnDeclineRequest` | `cm.return.create`, `cm.return.approve`, `cm.return.decline` | 1 | No |
+| `fulfillmentOrderMove`, `fulfillmentOrderReschedule` | `cm.fulfillment_order.move`, `cm.fulfillment_order.reschedule` | 2 | No |
+| `fulfillmentTrackingInfoUpdate`, `fulfillmentCancel`, `fulfillmentEventCreate` | `cm.fulfillment.update`, `cm.fulfillment.cancel`, `cm.fulfillment_event.create` | 2 | No |
+| `discountCodeBasicUpdate`, `discountCodeActivate`, `discountCodeDeactivate`, `discountCodeDelete` | `cm.discount.update`, `cm.discount.delete` | 1 | No |
 | `refundCreate` | `cm.payment.refund` | 2 (level 1 at 50.00 or more) | Yes |
 | `fulfillmentCreate` | `cm.fulfillment.create` | 2 | No |
 | `customerCreate` | `cm.customer.create` | 2 | No |
@@ -119,6 +134,14 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | `metafieldsSet` | `cm.metafield.set` | 2 | No |
 | `fulfillmentOrderHold` | `cm.fulfillment_order.hold` | 2 | No |
 | `fulfillmentOrderReleaseHold` | `cm.fulfillment_order.release_hold` | 2 | No |
+
+### Previewing order edits
+
+Use the `Order` ID for `orderEditBegin`. The result contains both a `CalculatedOrder` and an `OrderEditSession`. Subsequent operations accept either ID. Use the calculated line ID for quantity changes. Read new items from `addedLineItems` and changes to pre-existing items from `lineItems`. Read discount IDs from `addedDiscountApplications` for `orderEditUpdateDiscount` or `orderEditRemoveDiscount`.
+
+A positive `totalOutstandingSet` means the customer owes money. A negative amount means the order has a credit. Commit leaves settlement for a separate action. The commit request binds the signed balance and versions of both the order and the session. Resolve pending taxes before requesting approval. If the terms change while the request is under review, refresh the preview and request a new approval.
+
+Use a different idempotency key for each logical change and keep that key unchanged when retrying. An edit with a return or an item refund can be restricted by the existing order rules. A manual payment records money already received outside checkout. It does not contact a card provider to charge the customer.
 
 ### Upgrading inventory clients
 

@@ -23,6 +23,7 @@ import type { Params } from "../governance/port.ts";
 import { governed, shownBody } from "../governance/run.ts";
 import type { ExecResult, Governed } from "../governance/run.ts";
 import { ADJUST_REASONS, QUANTITY_NAMES } from "../inventory/input.ts";
+import { manualAmount } from "../orders/manual-payment.ts";
 import { RefundError, checkRefund, parseStoredRefundParams, refuseReplacementCard, suggestRefund, unrefundedShipping } from "../orders/refund.ts";
 import type { RefundLineItemInput } from "../orders/refund.ts";
 import { lineStates } from "../orders/state.ts";
@@ -380,6 +381,50 @@ function inventoryResult(
     },
     userErrors: [],
   };
+}
+
+type ManualPayment = {
+  id: string;
+  amount?: { amount: string; currencyCode: string } | null;
+  processedAt?: string | null;
+  paymentMethodName?: string | null;
+};
+
+const manualPaymentCodes = new Set(["INVALID", "GOVERNANCE_DENIED", "PENDING_APPROVAL"]);
+
+// Both operations settle the same pending balance. No card is charged or captured by this action.
+async function recordManualPayment(ctx: AdminGraphqlCtx, input: ManualPayment, markPaid: boolean) {
+  const field = markPaid ? ["input", "id"] : ["id"];
+  const invalid = (name: string, code: string, message: string) => ({ order: null, userErrors: [{ field: [name], code, message }] });
+  const order = await findOrderByGid(ctx, input.id);
+  if (!order) return { order: null, userErrors: [{ field, code: "ORDER_NOT_FOUND", message: "Order not found" }] };
+  if (input.processedAt != null) return invalid("processedAt", "PROCESSED_AT_INVALID", "Manual payments are recorded at settlement time");
+  if (input.paymentMethodName != null && input.paymentMethodName !== "manual") {
+    return invalid("paymentMethodName", "GATEWAY_NOT_FOUND", "Only the manual payment method is available");
+  }
+  try {
+    const prior = await findPriorGovRequest(ctx, "cm.order.mark_as_paid");
+    const amount = prior?.id === order.id && typeof prior.amountMinor === "string"
+      ? BigInt(prior.amountMinor) : await manualAmount(ctx.db, order);
+    if (input.amount) {
+      if (input.amount.currencyCode !== order.currency) return invalid("amount", "CURRENCY_MISMATCH", "Use the order currency");
+      const asked = parseMoneyToMinor(input.amount.amount, order.currency);
+      if (asked === null || asked <= 0n) return invalid("amount", "AMOUNT_NOT_POSITIVE", "Use a positive amount in the order currency");
+      if (asked > amount) return invalid("amount", "AMOUNT_EXCEEDS_BALANCE", "Amount exceeds the unpaid balance");
+      if (asked < amount) return invalid("amount", "INVALID", "Partial manual payments are unavailable");
+    }
+    const ran = await runGoverned(ctx, "cm.order.mark_as_paid", { id: order.id, amountMinor: amount.toString() }, {
+      field, allowedCodes: manualPaymentCodes,
+    });
+    if (!ran.ok) return { order: null, userErrors: ran.userErrors.map(e => e.field?.[0] === "id" ? { ...e, field } : e) };
+    ctx.memo.clear();
+    const fresh = await findOrderByGid(ctx, input.id);
+    return { order: fresh && orderNode(ctx, fresh), userErrors: [] };
+  } catch (error) {
+    const errors = mapWriteError(error, field, manualPaymentCodes);
+    if (!errors) throw error;
+    return { order: null, userErrors: errors.map(e => ({ ...e, field })) };
+  }
 }
 
 async function changeOrderStatus(ctx: AdminGraphqlCtx, id: string, action: "cm.order.close" | "cm.order.open") {
@@ -740,6 +785,8 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
   tagsAdd: (_p, args: { id: string; tags: string[] }, ctx) => mutateTags(ctx, args.id, args.tags, "add"),
   tagsRemove: (_p, args: { id: string; tags: string[] }, ctx) => mutateTags(ctx, args.id, args.tags, "remove"),
 
+  orderMarkAsPaid: (_p, { input }: { input: { id: string } }, ctx) => recordManualPayment(ctx, input, true),
+  orderCreateManualPayment: (_p, args: ManualPayment, ctx) => recordManualPayment(ctx, args, false),
   orderClose: (_p, { input }: { input: { id: string } }, ctx) => changeOrderStatus(ctx, input.id, "cm.order.close"),
   orderOpen: (_p, { input }: { input: { id: string } }, ctx) => changeOrderStatus(ctx, input.id, "cm.order.open"),
 

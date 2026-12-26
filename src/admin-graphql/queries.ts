@@ -31,7 +31,8 @@ import { decimal, iso, money, truncate } from "../format.ts";
 import { multiplyMinor, negateMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { placedLineNet, placedLineNetUnit, shopFulfillmentMoney, shopOrderLines, shopPaymentMoney } from "../money/shopify.ts";
 import type { ShopLineMoney } from "../money/shopify.ts";
-import { currentOrderMoney, displayCurrentTotal, importedSubtotal, importedSubtotals, orderSubtotals } from "../orders/edit.ts";
+import { manualPaymentRefusal } from "../orders/manual-payment.ts";
+import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotal, importedSubtotals, orderSubtotals } from "../orders/edit.ts";
 import { linePrice, ownLineDiscounts, pricesHoldTax, shopperPrices, shownTaxesIncluded, refundExcess, shopifyCharges, shopifyFulfillment, shopifyTotalMinor, shopifyTransactionAmount, spreadLineDiscount } from "../orders/imported-refunds.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
 import { displayOrderName } from "../orders/name.ts";
@@ -1092,6 +1093,7 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
     presentmentCurrencyCode: o.currency.trim(),
     // db/0287: the latest risk assessment's level; Shopify answers LOW for an order with no assessment.
     riskLevel: o.riskLevel ?? "LOW",
+    canMarkAsPaid: async () => !manualPaymentRefusal(o) && currentTotal(o, await loadEdits()) > 0n,
     displayFinancialStatus: o.financialStatus.toUpperCase(),
     displayFulfillmentStatus: fulfillmentStatus,
     cancelledAt: o.cancelledAt ? iso(o.cancelledAt) : null,

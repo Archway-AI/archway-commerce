@@ -9,11 +9,17 @@ import { idempotencyKeyOf } from "../governance/http.ts";
 import { orderRefMatch } from "./holds.ts";
 import { currentTotal } from "./edit.ts";
 
-export async function manualAmount(db: Db | Tx, order: typeof orders.$inferSelect) {
-  if (!order.manualPayment) throw userError(409, ["id"], "Only manual-payment orders can be marked as paid.", "INVALID");
+export function manualPaymentRefusal(order: typeof orders.$inferSelect) {
+  if (!order.manualPayment) return "Only manual-payment orders can be marked as paid.";
   if (order.status === "cancelled" || order.financialStatus !== "pending" || order.capturedMinor !== 0n || order.holdReason) {
-    throw userError(409, ["id"], "The order cannot accept a manual payment in its current state.", "INVALID");
+    return "The order cannot accept a manual payment in its current state.";
   }
+  return null;
+}
+
+export async function manualAmount(db: Db | Tx, order: typeof orders.$inferSelect) {
+  const refusal = manualPaymentRefusal(order);
+  if (refusal) throw userError(409, ["id"], refusal, "INVALID");
   const edits = await db.select({ priceDifferenceMinor: orderEdits.priceDifferenceMinor }).from(orderEdits)
     .where(and(eq(orderEdits.orgId, order.orgId), eq(orderEdits.orderId, order.id)));
   const outstanding = currentTotal(order, edits);

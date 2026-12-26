@@ -101,9 +101,10 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "translationsRegister", "translationsRemove",
     "productCreate", "productUpdate", "productVariantsBulkUpdate",
     "inventorySetQuantities", "inventoryAdjustQuantities", "inventoryMoveQuantities", "tagsAdd", "tagsRemove",
-    "orderOpen", "orderClose", "orderUpdate", "refundCreate", "fulfillmentCreate",
+    "orderOpen", "orderClose", "orderUpdate", "orderMarkAsPaid", "orderCreateManualPayment", "refundCreate", "fulfillmentCreate",
     "customerCreate", "customerUpdate", "collectionCreate", "collectionUpdate",
-    "discountCodeBasicCreate", "metafieldsSet", "fulfillmentOrderHold", "fulfillmentOrderReleaseHold",
+    "discountCodeBasicCreate", "discountCodeBasicUpdate", "discountCodeActivate", "discountCodeDeactivate", "discountCodeDelete",
+    "metafieldsSet", "fulfillmentOrderHold", "fulfillmentOrderReleaseHold",
     "webhookSubscriptionCreate", "webhookSubscriptionUpdate", "webhookSubscriptionDelete", "appUninstall",
     // CORE-SUB-1 phase 2: a contract is changed through a draft, which changes nothing until it is committed.
     "subscriptionContractUpdate", "subscriptionDraftUpdate", "subscriptionDraftLineAdd", "subscriptionDraftLineUpdate", "subscriptionDraftLineRemove",
@@ -176,7 +177,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   CollectionRuleSet: ["appliedDisjunctively", "rules"],
   CollectionRule: ["column", "relation", "condition"],
   Order: [
-    ...returnFields.Order,
+    ...returnFields.Order, "canMarkAsPaid",
     "id", "legacyResourceId", "name", "email", "phone", "note", "tags", "currencyCode", "cartToken", "checkoutToken", "metafield",
     // Include order amounts in both the market and shop currencies, plus order risk.
     "presentmentCurrencyCode", "riskLevel",
@@ -260,7 +261,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   DiscountRedeemCodeBulkCreationCode: ["code", "discountRedeemCode", "errors"],
   DiscountCombinesWith: ["orderDiscounts", "productDiscounts", "shippingDiscounts"],
   Metafield: ["id", "namespace", "key", "type", "value", "ownerType", "legacyResourceId"],
-  // CORE-SUB-1: what Archway's contracts hold. No app, calculations, grouped lines or per-line pricing policies.
+  // Contracts retain the agreed unit price. There are no scheduled price changes on native lines.
   SubscriptionContract: [
     "app",
     "id", "status", "nextBillingDate", "currencyCode", "createdAt", "updatedAt", "note", "customAttributes", "revisionId",
@@ -270,12 +271,18 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ],
   SubscriptionLine: [
     "id", "title", "variantTitle", "sku", "quantity", "requiresShipping", "taxable", "currentPrice", "lineDiscountedPrice",
-    "customAttributes", "discountAllocations", "productId", "variantId", "sellingPlanId", "sellingPlanName", "variantImage",
+    "customAttributes", "discountAllocations", "productId", "variantId", "sellingPlanId", "sellingPlanName", "variantImage", "pricingPolicy",
   ],
+  SubscriptionPricingPolicy: ["basePrice", "cycleDiscounts"],
+  SubscriptionCyclePriceAdjustment: ["adjustmentType", "adjustmentValue", "afterCycle", "computedPrice"],
   SubscriptionBillingPolicy: ["interval", "intervalCount", "minCycles", "maxCycles", "anchors"],
   SubscriptionDeliveryPolicy: ["interval", "intervalCount", "anchors"],
   SubscriptionDeliveryMethodShipping: ["address", "shippingOption"],
   SubscriptionDeliveryMethodShippingOption: ["code", "description", "presentmentTitle", "title"],
+  SubscriptionDeliveryMethodPickup: ["pickupOption"],
+  SubscriptionDeliveryMethodPickupOption: ["title", "presentmentTitle"],
+  SubscriptionDeliveryMethodLocalDelivery: ["address", "localDeliveryOption"],
+  SubscriptionDeliveryMethodLocalDeliveryOption: ["title", "presentmentTitle"],
   // CORE-SUB-1 phase 2: a draft shows what the contract shows, plus the lines it adds and removes. No billing cycles and no delivery options.
   SubscriptionDraft: [
     "id", "status", "currencyCode", "note", "customAttributes", "nextBillingDate", "billingPolicy", "deliveryPolicy", "deliveryPrice", "deliveryMethod",
@@ -307,7 +314,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
 const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
   DiscountCode: ["DiscountCodeBasic"],
   DiscountCustomerGetsValue: ["DiscountPercentage", "DiscountAmount"],
-  SubscriptionDeliveryMethod: ["SubscriptionDeliveryMethodShipping"],
+  SubscriptionDeliveryMethod: ["SubscriptionDeliveryMethodShipping", "SubscriptionDeliveryMethodPickup", "SubscriptionDeliveryMethodLocalDelivery"],
   CustomerPaymentInstrument: ["CustomerCreditCard"],
   SellingPlanBillingPolicy: ["SellingPlanFixedBillingPolicy", "SellingPlanRecurringBillingPolicy"],
   SellingPlanDeliveryPolicy: ["SellingPlanFixedDeliveryPolicy", "SellingPlanRecurringDeliveryPolicy"],
@@ -466,6 +473,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
     "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",
     "MetafieldDefinitionPinUserErrorCode", "MetafieldDefinitionUnpinUserErrorCode",
     "LocationAddUserErrorCode", "LocationEditUserErrorCode", "LocationActivateUserErrorCode", "LocationDeactivateUserErrorCode",
+    "OrderCreateManualPaymentOrderCreateManualPaymentErrorCode",
     "OrderEditAddShippingLineUserErrorCode", "OrderEditRemoveShippingLineUserErrorCode", "OrderEditUpdateShippingLineUserErrorCode",
     "OrderEditRemoveDiscountUserErrorCode", "OrderEditUpdateDiscountUserErrorCode",
     "ReturnErrorCode", "FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode", "FulfillmentOrderRescheduleUserErrorCode",
@@ -485,7 +493,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
       }
     }
   }
-  for (const enumName of ["FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode", "FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode", "FulfillmentOrderRescheduleUserErrorCode"]) {
+  for (const enumName of ["OrderCreateManualPaymentOrderCreateManualPaymentErrorCode", "FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode", "FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode", "FulfillmentOrderRescheduleUserErrorCode"]) {
     const e = kept.get(enumName) as IntrospectionEnumType;
     (e.enumValues as IntrospectionEnumType["enumValues"][number][]).push({
       name: "INVALID", description: "Archway refused an invalid or unsupported input.", isDeprecated: false, deprecationReason: null,
