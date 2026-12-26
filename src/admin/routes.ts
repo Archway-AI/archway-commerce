@@ -119,6 +119,7 @@ import { registerCustomPixelRoutes } from "../pixels/store.ts";
 import { eventsConfigFromEnv } from "../events/webhooks.ts";
 import type { EventsConfig } from "../events/webhooks.ts";
 import { registerModuleRoutes } from "../modules/runtime.ts";
+import { registerConfigRoutes } from "../config/routes.ts";
 
 /**
  * `outbox` is where a committed write's webhooks go right away; without it they wait for the cron route.
@@ -429,6 +430,7 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   registerShippingProfileRoutes(app, kit);
   registerPackageRoutes(app, kit);
   registerCustomPixelRoutes(app, kit);
+  registerConfigRoutes(app, kit);
 
   return app;
 }

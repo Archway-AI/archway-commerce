@@ -5,6 +5,7 @@
 // The sentences are a closed list written in this file, so a stored sentence is not personal data: `isFixedSentence` is how a reader tells one from the raw text of an older row.
 import { pgError } from "../checkout/db-errors.ts";
 import { GovernanceError } from "./port.ts";
+import { isConfigAdapterError } from "../config/config-adapter-kit.ts";
 
 export type Failure = { code: string; error: string };
 
@@ -48,6 +49,7 @@ const classOf = (error: unknown): string => (error && typeof error === "object" 
 
 /** The code and the fixed sentence for a failure. */
 export function failureOf(error: unknown): Failure {
+  if (isConfigAdapterError(error)) return { code: error.code, error: BY_STATUS[error.statusCode] ?? S.refused };
   if (error instanceof GovernanceError) return { code: /^[a-z][a-z0-9_]{2,39}$/.test(error.code) ? error.code : "denied", error: S.governance };
   const pg = pgError(error);
   if (pg?.code === "23505") return { code: "INVALID", error: S.duplicate }; // the 409 a direct caller gets for a duplicate (admin/routes.ts refusal)
