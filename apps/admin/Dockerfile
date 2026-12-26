@@ -31,6 +31,7 @@ WORKDIR /app/apps/admin
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1
 COPY --from=dependencies /app/node_modules /app/node_modules
 COPY --from=dependencies /app/apps/admin/node_modules ./node_modules
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md ./
 COPY apps/admin/package.json apps/admin/next.config.ts apps/admin/tsconfig.json ./
 # next.config.ts imports these when the server starts.
 COPY apps/admin/src/lib/csp.ts apps/admin/src/lib/dev-origins.ts apps/admin/src/lib/request-body.ts ./src/lib/

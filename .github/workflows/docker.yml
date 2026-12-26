@@ -6,9 +6,14 @@ on:
     paths: &docker-inputs
       - Dockerfile
       - apps/admin/Dockerfile
+      - LICENSE
+      - NOTICE
+      - THIRD_PARTY_NOTICES.md
       - docker-compose.yml
       - .dockerignore
       - scripts/docker-cron.ts
+      - scripts/gov-keys.ts
+      - scripts/seed-mockshop.ts
       - vercel.json
       - package.json
       - pnpm-lock.yaml
@@ -63,8 +68,14 @@ jobs:
 
       - name: Migrate the database
         run: |
+          for service in app admin; do
+            docker compose run --rm --no-deps -T "$service" sh -ec 'test -s LICENSE && test -s NOTICE && test -s THIRD_PARTY_NOTICES.md'
+          done
           docker compose up -d --wait --wait-timeout 120 db
           docker compose run --rm --no-deps app node scripts/db-migrate-remote.ts --expect-db commerce --expect-host db
+
+      - name: Seed the quickstart shop
+        run: docker compose run --rm --no-deps app node scripts/seed-mockshop.ts
 
       - name: Start the stack
         run: docker compose up -d --wait --wait-timeout 180
@@ -75,9 +86,29 @@ jobs:
           test "$(curl -fsS http://127.0.0.1:3713/api/health)" = '{"ok":true}'
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3713/sign-in)" = 200
 
+      - name: Sign in with a new demo owner key
+        run: |
+          set -o pipefail
+          docker compose run --rm --no-deps -T app node scripts/gov-keys.ts create \
+            --org "$ARCHWAY_ADMIN_TOKEN_ORG" --kind person --role owner --display "Demo Owner" |
+            awk '$1 == "key" { print $2 }' |
+            jq -Rs '{key: rtrimstr("\n")}' |
+            curl -fsS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:3713' \
+              --data-binary @- http://127.0.0.1:3713/api/auth/sign-in | grep -qx 200
+
       - name: Check the scheduler
         run: |
-          docker compose exec -T cron node scripts/docker-cron.ts --once
+          # The demo has no webhook signing key or storefront receiver. Check the
+          # complete schedule and require both missing integrations to report 503.
+          status=0
+          docker compose exec -T cron node scripts/docker-cron.ts --once > "$RUNNER_TEMP/routes.jsonl" 2>&1 || status=$?
+          test "$status" = 1
+          jq -es --slurpfile config vercel.json '
+            (map(.route) | sort) == ($config[0].crons | map(.path) | sort) and
+            all(.[]; if .route == "/internal/webhooks/deliver" or .route == "/internal/outbox/deliver"
+              then .status == 503 and .ok == false
+              else .ok == true and .status >= 200 and .status < 300 end)
+          ' "$RUNNER_TEMP/routes.jsonl"
 
           # The container's own log only holds calls the minute timer made.
           for _ in $(seq 45); do
