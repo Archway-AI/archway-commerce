@@ -63,6 +63,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   DraftOrder: DRAFT_ORDERS, DraftOrderLineItem: DRAFT_ORDERS, DraftOrderAppliedDiscount: DRAFT_ORDERS,
   // products
   ProductVariantBarcode: PRODUCTS,
+  ProductDeleteOperation: PRODUCTS, ProductDuplicateOperation: PRODUCTS,
   Product: PRODUCTS, ProductVariant: PRODUCTS, ProductOption: PRODUCTS, ProductOptionValue: PRODUCTS, ProductPriceRangeV2: PRODUCTS,
   Collection: PRODUCTS, CollectionRuleSet: PRODUCTS, CollectionRule: PRODUCTS,
   Metafield: PRODUCTS,
@@ -176,6 +177,10 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   metaobjectDelete: ["write_metaobjects"], metaobjectDefinitionCreate: ["write_metaobject_definitions"],
   metaobjectDefinitionUpdate: ["write_metaobject_definitions"], metaobjectDefinitionDelete: ["write_metaobject_definitions"],
   translationsRegister: ["write_translations"], translationsRemove: ["write_translations"],
+  shippingPackageDelete: ["write_shipping"], shippingPackageMakeDefault: ["write_shipping"], shippingPackageUpdate: ["write_shipping"],
+  productDelete: ["write_products"], productDuplicate: ["write_products"], collectionDuplicate: ["write_products"], collectionReorderProducts: ["write_products"],
+  productReorderMedia: ["write_products"], productVariantAppendMedia: ["write_products"], productVariantDetachMedia: ["write_products"],
+  productVariantsBulkCreate: ["write_products"], productVariantsBulkDelete: ["write_products"], productVariantsBulkReorder: ["write_products"],
   productCreate: ["write_products"], productUpdate: ["write_products"], productVariantsBulkUpdate: ["write_products"],
   inventoryActivate: ["write_inventory"], inventoryItemUpdate: ["write_inventory"],
   inventorySetQuantities: ["write_inventory"], inventoryAdjustQuantities: ["write_inventory"], inventoryMoveQuantities: ["write_inventory"],

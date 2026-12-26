@@ -5,6 +5,7 @@ import type { AdminKit } from "../admin/kit.ts";
 import type { Write } from "../content/executors.ts";
 import type { Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
+import { collectionDuplicateInput, duplicateCollection } from "./collection-duplicate.ts";
 import { readCollection } from "./collection-read.ts";
 import { reorderInput, reorderProducts } from "./collection-reorder.ts";
 import { searchProducts } from "./product-search.ts";
@@ -22,6 +23,7 @@ export function registerCollectionAdminRoutes(app: Hono, kit: AdminKit): void {
 export function collectionAdminExecutors(write: Write): Executors {
   const body = (p: Params) => object(p.body ?? {}, "body");
   return {
+    "cm.collection.duplicate": write(201, (tx, org, p) => duplicateCollection(tx, org, p.id as string, p.expectedVersion as number, collectionDuplicateInput(body(p)))),
     "cm.collection.reorder_products": write(200, (tx, org, p) => reorderProducts(tx, org, p.id as string, p.expectedVersion as number, reorderInput(body(p)))),
   };
 }

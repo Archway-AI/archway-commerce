@@ -18,6 +18,10 @@ import { SHOP_OWN_TYPES, shouldRedactField } from "../governance/pii.ts";
 import { automaticMutationResolvers, automaticQueryResolvers } from "./automatic-discounts.ts";
 import { purchaseQueryResolvers } from "./purchase-orders.ts";
 import { offerMutationResolvers } from "./offers.ts";
+import { catalogLifecycleMutationResolvers, catalogLifecycleQueryResolvers } from "./catalog-lifecycle.ts";
+import { shippingPackageMutationResolvers } from "./shipping-packages.ts";
+import { productMediaMutationResolvers } from "./product-media.ts";
+import { variantMutationResolvers } from "./variant-operations.ts";
 import { publicationQueryResolvers, publicationMutationResolvers } from "./publications.ts";
 import { marketMutationResolvers, marketQueryResolvers } from "./markets.ts";
 import { transferMutationResolvers, transferQueryResolvers } from "./inventory-transfers.ts";
@@ -150,6 +154,7 @@ export const adminQueryResolvers = {
   ...automaticQueryResolvers,
   ...purchaseQueryResolvers,
   ...publicationQueryResolvers,
+  ...catalogLifecycleQueryResolvers,
   ...marketQueryResolvers,
   ...transferQueryResolvers,
   ...orderEditQueryResolvers,
@@ -173,6 +178,10 @@ export const adminMutationResolvers = {
   ...automaticMutationResolvers,
   ...offerMutationResolvers,
   ...publicationMutationResolvers,
+  ...catalogLifecycleMutationResolvers,
+  ...variantMutationResolvers,
+  ...productMediaMutationResolvers,
+  ...shippingPackageMutationResolvers,
   ...marketMutationResolvers,
   ...transferMutationResolvers,
   ...orderEditMutationResolvers,

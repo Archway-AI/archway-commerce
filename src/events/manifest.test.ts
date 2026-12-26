@@ -28,6 +28,8 @@ test("each entry carries the level, moves_money and a params schema that is an o
     else if (name === "cm.subscription.select_delivery") assert.equal(a.http.path, "/{shopId}/account/customer/api/2026-10/graphql");
     // Actions exposed through Admin GraphQL only.
     else if (name === "cm.app.webhook_subscribe" || name === "cm.app.webhook_unsubscribe" || name === "cm.app.webhook_update"
+      || name === "cm.product_media.reorder" || name === "cm.variant.append_media" || name === "cm.variant.detach_media"
+      || name === "cm.variant.bulk_create" || name === "cm.variant.bulk_delete" || name === "cm.variant.bulk_reorder" || name === "cm.collection.duplicate"
       || name === "cm.order_edit.update_discount" || name === "cm.subscription.fail"
       || name === "cm.subscription.draft_open" || name === "cm.subscription.draft_edit" || name === "cm.subscription.draft_commit"
       || name === "cm.subscription.set_next_billing_date" || name === "cm.subscription.unskip"

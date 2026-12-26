@@ -46,6 +46,13 @@ export const DEFAULT_RULES: Rules = {
   "cm.product.update": { level: 2 },
   "cm.product.delete": { level: 1 },
   "cm.product.duplicate": { level: 2 },
+  "cm.product_media.reorder": { level: 2 },
+  "cm.variant.append_media": { level: 2 },
+  "cm.variant.detach_media": { level: 2 },
+  "cm.variant.bulk_create": { level: 2 },
+  "cm.variant.bulk_delete": { level: 1 },
+  "cm.variant.bulk_reorder": { level: 2 },
+  "cm.collection.duplicate": { level: 2 },
   "cm.variant.create": { level: 2 },
   "cm.variant.update": { level: 2 },
   "cm.price.set": { level: 2, over: { above: 10, level: 1 } },
@@ -521,6 +528,23 @@ export const delegatorMayApprove = (rule: Rule): boolean => !rule.twoPeople;
 export function affectedActions(action: string, params: Params): ActionName[] {
   if (action === "cm.inventory_shipment.create_in_transit") return ["cm.inventory_shipment.create", "cm.inventory_shipment.ship"];
   if (action === "cm.inventory.item_update") return ["cm.variant.update"];
+  if (action === "cm.collection.duplicate") {
+    const copy = (params.body as { copyPublications?: unknown } | undefined)?.copyPublications;
+    return copy === false ? ["cm.collection.create"] : ["cm.collection.create", "cm.channel.publish"];
+  }
+  if (action === "cm.product.duplicate") {
+    const effects: ActionName[] = ["cm.product.create", "cm.variant.create"];
+    if ((params.body as { includeTranslations?: unknown } | undefined)?.includeTranslations === true) effects.push("cm.translation.upsert");
+    return effects;
+  }
+  if (action === "cm.product_media.reorder") return ["cm.product_media.set"];
+  if (action === "cm.variant.append_media" || action === "cm.variant.detach_media") return ["cm.product_media.set", "cm.variant.update"];
+  if (action === "cm.variant.bulk_create") {
+    const replace = (params.body as { replaceId?: unknown } | undefined)?.replaceId;
+    return replace == null ? ["cm.variant.create"] : ["cm.variant.create", "cm.product.delete"];
+  }
+  if (action === "cm.variant.bulk_delete") return ["cm.variant.update", "cm.product.delete"];
+  if (action === "cm.variant.bulk_reorder") return ["cm.variant.update"];
   if (action === "cm.inventory.activate") return ["cm.inventory.adjust"];
   if (action === "cm.product.bulk_edit" && measureOf(action, params) !== null) return ["cm.price.set"];
   if (action === "cm.shop.secret_set") return params.destinationSettings === undefined ? [] : ["cm.shop.settings_update"];

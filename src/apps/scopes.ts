@@ -86,7 +86,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "resource_feedbacks", support: "recorded", note: "Resource feedback." },
   { resource: "returns", support: "api", note: "Returns, their eligible fulfillment lines and return reasons." },
   { resource: "script_tags", support: "recorded", note: "Script tags." },
-  { resource: "shipping", support: "webhooks", note: "Shipping zones and rates." },
+  { resource: "shipping", support: "api", note: "Custom package updates and shipping zone and rate events." },
   { resource: "shopify_payments_dispute_evidences", support: "recorded", note: "Payments dispute evidence." },
   { resource: "shopify_payments_dispute_file_uploads", support: "recorded", note: "Payments dispute file uploads." },
   { resource: "store_credit_account_transactions", support: "recorded", note: "Store credit transactions." },
@@ -388,6 +388,12 @@ export function actionNeedsAll(action: string, params: Record<string, unknown> =
       groups.set(need.join(" "), need);
     }
     return [...groups.values()];
+  }
+  if (action === "cm.collection.duplicate" && (params.body as { copyPublications?: unknown } | undefined)?.copyPublications !== false) {
+    return [["write_products"], ["write_publications"]];
+  }
+  if (action === "cm.product.duplicate" && (params.body as { includeTranslations?: unknown } | undefined)?.includeTranslations === true) {
+    return [["write_products"], ["write_translations"]];
   }
   const need = actionNeeds(action, params);
   return need === null ? null : [need];

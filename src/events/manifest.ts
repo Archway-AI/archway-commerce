@@ -21,6 +21,7 @@ const version: Schema = { type: "integer", minimum: 0, description: "The version
 
 const create = (what: string) => obj({ body: body(what) });
 const update = (what: string) => obj({ id: uuid, expectedVersion: version, body: body(what) });
+const variantBatch = (what: string) => obj({ productId: uuid, expectedVersion: version, variantVersions: arr(obj({ id: uuid, version })), body: body(what) });
 const remove = obj({ id: uuid, expectedVersion: version });
 
 type RouteRef = { method: "POST" | "PUT" | "PATCH" | "DELETE"; path: string };
@@ -45,6 +46,13 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.product.update": E("Update a product. `publishDate` reschedules it; null puts it on sale now.", "PATCH", "/products/{productId}", update("ProductInput fields to change")),
   "cm.product.duplicate": E("Duplicate a product under a new title (productDuplicate): options, variants without stock, metafields, images when includeImages. The copy is a draft unless newStatus says otherwise.", "POST", "/products/{productId}/duplicate", obj({ id: uuid, body: body("{ newTitle, includeImages?, newStatus?: ACTIVE | ARCHIVED | DRAFT }") }, ["id", "body"])),
   "cm.product.delete": E("Delete a product.", "DELETE", "/products/{productId}", remove),
+  "cm.product_media.reorder": E("Reorder existing media on one product.", "POST", "/admin/api/2026-10/graphql.json", obj({ id: uuid, expectedVersion: version, media: arr(obj({ id: uuid, kind: str() })), body: body("media moves with zero-based positions") })),
+  "cm.variant.append_media": E("Attach one existing product media item to each selected variant.", "POST", "/admin/api/2026-10/graphql.json", variantBatch("pairs of variantId and mediaId")),
+  "cm.variant.detach_media": E("Remove media links from variants without deleting the files.", "POST", "/admin/api/2026-10/graphql.json", variantBatch("pairs of variantId and mediaId")),
+  "cm.variant.bulk_create": E("Create product variants in one transaction.", "POST", "/admin/api/2026-10/graphql.json", variantBatch("variants and an optional standalone variant to replace")),
+  "cm.variant.bulk_delete": E("Remove variants from one product.", "POST", "/admin/api/2026-10/graphql.json", variantBatch("variant ids")),
+  "cm.variant.bulk_reorder": E("Reorder the variants of one product.", "POST", "/admin/api/2026-10/graphql.json", variantBatch("variant ids and one-based positions")),
+  "cm.collection.duplicate": E("Copy a collection, optionally with its publications.", "POST", "/admin/api/2026-10/graphql.json", obj({ collectionId: str(), id: uuid, expectedVersion: version, body: body("newTitle and copyPublications") })),
   "cm.variant.create": E("Add a variant to a product (ProductVariantsBulkInput).", "POST", "/products/{productId}/variants", obj({ productId: uuid, body: body("ProductVariantsBulkInput") })),
   "cm.variant.update": E("Update a variant other than its price.", "PATCH", "/variants/{variantId}", update("variant fields to change")),
   "cm.price.set": E("Change a variant's price. Level depends on the size of the change.", "PATCH", "/variants/{variantId}", obj({ id: uuid, expectedVersion: version, body: body("variant fields, priceMinor among them"), fromMinor: int("the old price in minor units"), toMinor: int("the new price in minor units") })),

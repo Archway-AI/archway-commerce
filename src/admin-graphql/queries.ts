@@ -243,7 +243,7 @@ export async function shopNode(ctx: AdminGraphqlCtx) {
 
 // ---- Media ----------------------------------------------------------------------------------
 
-const MEDIA_TYPENAME = { image: "MediaImage", video: "Video", external_video: "ExternalVideo", model_3d: "Model3d" } as const;
+export const MEDIA_TYPENAME = { image: "MediaImage", video: "Video", external_video: "ExternalVideo", model_3d: "Model3d" } as const;
 const MEDIA_CONTENT_TYPE = { image: "IMAGE", video: "VIDEO", external_video: "EXTERNAL_VIDEO", model_3d: "MODEL_3D" } as const;
 
 function imageObject(m: { imageLegacyId?: bigint | null; legacyId?: bigint | null; url: string; alt: string | null; width: number | null; height: number | null }, createdAt?: Date) {
@@ -535,7 +535,15 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
         .orderBy(asc(productOptions.position));
       const sliced = first != null ? opts.slice(0, Math.max(0, first)) : opts;
       if (!sliced.length) return [];
-      const vals = await ctx.db.select().from(productOptionValues)
+      const vals = await ctx.db.select({
+        id: productOptionValues.id, legacyId: productOptionValues.legacyId,
+        optionId: productOptionValues.optionId, name: productOptionValues.name,
+        hasVariants: sql<boolean>`exists (
+          select 1 from ${variantOptionValues}
+          where ${variantOptionValues.orgId} = ${ctx.orgId}
+            and ${variantOptionValues.optionValueId} = ${productOptionValues.id}
+        )`,
+      }).from(productOptionValues)
         .where(and(eq(productOptionValues.orgId, ctx.orgId), inArray(productOptionValues.optionId, sliced.map((o) => o.id))))
         .orderBy(asc(productOptionValues.position));
       return sliced.map((o) => {
@@ -550,7 +558,7 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
             __typename: "ProductOptionValue",
             id: adminGid("ProductOptionValue", v.legacyId),
             name: v.name,
-            hasVariants: true,
+            hasVariants: v.hasVariants,
           })),
         };
       });

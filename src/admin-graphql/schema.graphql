@@ -718,6 +718,37 @@ type CollectionDeletePayload {
   userErrors: [UserError!]!
 }
 
+input CollectionDuplicateInput {
+  collectionId: ID!
+  newTitle: String!
+  copyPublications: Boolean = true
+}
+
+type CollectionDuplicatePayload {
+  collection: Collection
+  job: Job
+  userErrors: [CollectionDuplicateUserError!]!
+}
+
+type CollectionDuplicateUserError {
+  code: CollectionDuplicateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum CollectionDuplicateUserErrorCode {
+  COLLECTION_NOT_FOUND
+  BLANK
+  TOO_LONG
+  TAKEN
+  INVALID
+  TOO_MANY_SUB_COLLECTION_INCLUSION_COLLECTIONS
+  TOO_MANY_SUB_COLLECTION_EXCLUSION_COLLECTIONS
+  TOO_MANY_CONDITION_BACKED_SOURCES
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 type CollectionEdge {
   cursor: String!
   node: Collection!
@@ -736,6 +767,26 @@ input CollectionIdentifierInput {
 input CollectionInclusionProductSelectionInput {
   productId: ID!
   variantIds: [ID!]
+}
+
+type CollectionReorderProductsPayload {
+  job: Job
+  userErrors: [CollectionReorderProductsUserError!]!
+}
+
+type CollectionReorderProductsUserError {
+  code: CollectionReorderProductsUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum CollectionReorderProductsUserErrorCode {
+  TOO_MANY_ATTEMPTS_TO_REORDER_PRODUCTS
+  COLLECTION_NOT_FOUND
+  MANUALLY_SORTED_COLLECTION
+  INVALID_MOVE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type CollectionRule {
@@ -1807,6 +1858,14 @@ type CurrencySetting {
   currencyName: String!
   manualRate: Decimal
   rateUpdatedAt: DateTime
+}
+
+input CustomShippingPackageInput {
+  weight: WeightInput
+  dimensions: ObjectDimensionsInput
+  default: Boolean = false
+  name: String
+  type: ShippingPackageType
 }
 
 type Customer implements Node {
@@ -4472,6 +4531,15 @@ type Job {
   id: ID!
 }
 
+enum LengthUnit {
+  MILLIMETERS
+  CENTIMETERS
+  METERS
+  INCHES
+  FEET
+  YARDS
+}
+
 type LineItem implements Node {
   currentQuantity: Int!
   customAttributes: [Attribute!]!
@@ -5238,6 +5306,39 @@ enum MediaStatus {
   PROCESSING
   READY
   FAILED
+}
+
+type MediaUserError {
+  code: MediaUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum MediaUserErrorCode {
+  INVALID
+  BLANK
+  VIDEO_VALIDATION_ERROR
+  MODEL3D_VALIDATION_ERROR
+  VIDEO_THROTTLE_EXCEEDED
+  MODEL3D_THROTTLE_EXCEEDED
+  PRODUCT_MEDIA_LIMIT_EXCEEDED
+  SHOP_MEDIA_LIMIT_EXCEEDED
+  PRODUCT_DOES_NOT_EXIST
+  MEDIA_DOES_NOT_EXIST
+  MEDIA_DOES_NOT_EXIST_ON_PRODUCT
+  TOO_MANY_MEDIA_PER_INPUT_PAIR
+  MAXIMUM_VARIANT_MEDIA_PAIRS_EXCEEDED
+  INVALID_MEDIA_TYPE
+  PRODUCT_VARIANT_SPECIFIED_MULTIPLE_TIMES
+  PRODUCT_VARIANT_DOES_NOT_EXIST_ON_PRODUCT
+  NON_READY_MEDIA
+  PRODUCT_VARIANT_ALREADY_HAS_MEDIA
+  MEDIA_IS_NOT_ATTACHED_TO_VARIANT
+  MEDIA_CANNOT_BE_MODIFIED
+  PRODUCT_SUSPENDED
+  MISSING_ARGUMENTS
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type MediaWarning {
@@ -6129,6 +6230,11 @@ type MoneyV2 {
   currencyCode: CurrencyCode!
 }
 
+input MoveInput {
+  id: ID!
+  newPosition: UnsignedInt64!
+}
+
 type Mutation {
   appUninstall: AppUninstallPayload
   articleCreate(article: ArticleCreateInput!, blog: ArticleBlogInput): ArticleCreatePayload
@@ -6142,6 +6248,8 @@ type Mutation {
   bulkOperationRunQuery(query: String!, groupObjects: Boolean! = false): BulkOperationRunQueryPayload
   collectionCreate(collection: CollectionCreateInput): CollectionCreatePayload
   collectionDelete(input: CollectionDeleteInput!): CollectionDeletePayload
+  collectionDuplicate(input: CollectionDuplicateInput!): CollectionDuplicatePayload
+  collectionReorderProducts(id: ID!, moves: [MoveInput!]!): CollectionReorderProductsPayload
   collectionUpdate(collection: CollectionUpdateInput): CollectionUpdatePayload
   customerAddTaxExemptions(customerId: ID!, taxExemptions: [TaxExemption!]!): CustomerAddTaxExemptionsPayload
   customerAddressCreate(customerId: ID!, address: MailingAddressInput!, setAsDefault: Boolean): CustomerAddressCreatePayload
@@ -6261,7 +6369,15 @@ type Mutation {
   pageDelete(id: ID!): PageDeletePayload
   pageUpdate(id: ID!, page: PageUpdateInput!): PageUpdatePayload
   productCreate(product: ProductCreateInput, media: [CreateMediaInput!]): ProductCreatePayload
+  productDelete(input: ProductDeleteInput!, synchronous: Boolean = true): ProductDeletePayload
+  productDuplicate(productId: ID!, newTitle: String!, newStatus: ProductStatus, includeImages: Boolean = false, includeTranslations: Boolean = false, synchronous: Boolean = true): ProductDuplicatePayload
+  productReorderMedia(id: ID!, moves: [MoveInput!]!): ProductReorderMediaPayload
   productUpdate(product: ProductUpdateInput, media: [CreateMediaInput!], identifier: ProductUpdateIdentifiers): ProductUpdatePayload
+  productVariantAppendMedia(productId: ID!, variantMedia: [ProductVariantAppendMediaInput!]!): ProductVariantAppendMediaPayload
+  productVariantDetachMedia(productId: ID!, variantMedia: [ProductVariantDetachMediaInput!]!): ProductVariantDetachMediaPayload
+  productVariantsBulkCreate(variants: [ProductVariantsBulkInput!]!, productId: ID!, media: [CreateMediaInput!], strategy: ProductVariantsBulkCreateStrategy = DEFAULT): ProductVariantsBulkCreatePayload
+  productVariantsBulkDelete(variantsIds: [ID!]!, productId: ID!): ProductVariantsBulkDeletePayload
+  productVariantsBulkReorder(productId: ID!, positions: [ProductVariantPositionInput!]!): ProductVariantsBulkReorderPayload
   productVariantsBulkUpdate(variants: [ProductVariantsBulkInput!]!, productId: ID!, media: [CreateMediaInput!], allowPartialUpdates: Boolean = false): ProductVariantsBulkUpdatePayload
   publishablePublish(id: ID!, input: [PublicationInput!]!): PublishablePublishPayload
   publishableUnpublish(id: ID!, input: [PublicationInput!]!): PublishableUnpublishPayload
@@ -6281,6 +6397,9 @@ type Mutation {
   sellingPlanGroupRemoveProductVariants(id: ID!, productVariantIds: [ID!]!): SellingPlanGroupRemoveProductVariantsPayload
   sellingPlanGroupRemoveProducts(id: ID!, productIds: [ID!]!): SellingPlanGroupRemoveProductsPayload
   sellingPlanGroupUpdate(id: ID!, input: SellingPlanGroupInput!): SellingPlanGroupUpdatePayload
+  shippingPackageDelete(id: ID!): ShippingPackageDeletePayload
+  shippingPackageMakeDefault(id: ID!): ShippingPackageMakeDefaultPayload
+  shippingPackageUpdate(id: ID!, shippingPackage: CustomShippingPackageInput!): ShippingPackageUpdatePayload
   shopPolicyUpdate(shopPolicy: ShopPolicyInput!): ShopPolicyUpdatePayload
   stagedUploadsCreate(input: [StagedUploadInput!]!): StagedUploadsCreatePayload
   subscriptionBillingAttemptCreate(subscriptionContractId: ID!, subscriptionBillingAttemptInput: SubscriptionBillingAttemptInput!): SubscriptionBillingAttemptCreatePayload
@@ -6315,6 +6434,13 @@ type Mutation {
 
 interface Node {
   id: ID!
+}
+
+input ObjectDimensionsInput {
+  length: Float!
+  width: Float!
+  height: Float!
+  unit: LengthUnit!
 }
 
 input OptionCreateInput {
@@ -6976,9 +7102,44 @@ type ProductCreatePayload {
   userErrors: [UserError!]!
 }
 
+input ProductDeleteInput {
+  id: ID!
+}
+
+type ProductDeleteOperation implements Node {
+  deletedProductId: ID
+  id: ID!
+  product: Product
+  status: ProductOperationStatus!
+  userErrors: [UserError!]!
+}
+
+type ProductDeletePayload {
+  deletedProductId: ID
+  productDeleteOperation: ProductDeleteOperation
+  shop: Shop!
+  userErrors: [UserError!]!
+}
+
 input ProductDiscountsWithTagsOnSameCartLineInput {
   add: [String!]
   remove: [String!]
+}
+
+type ProductDuplicateOperation implements Node {
+  id: ID!
+  newProduct: Product
+  product: Product
+  status: ProductOperationStatus!
+  userErrors: [UserError!]!
+}
+
+type ProductDuplicatePayload {
+  imageJob: Job
+  newProduct: Product
+  productDuplicateOperation: ProductDuplicateOperation
+  shop: Shop!
+  userErrors: [UserError!]!
 }
 
 type ProductEdge {
@@ -6990,6 +7151,12 @@ enum ProductMediaSortKeys {
   CREATED_AT
   ID
   POSITION
+}
+
+enum ProductOperationStatus {
+  CREATED
+  ACTIVE
+  COMPLETE
 }
 
 type ProductOption implements Node {
@@ -7009,6 +7176,12 @@ type ProductOptionValue implements Node {
 type ProductPriceRangeV2 {
   maxVariantPrice: MoneyV2!
   minVariantPrice: MoneyV2!
+}
+
+type ProductReorderMediaPayload {
+  job: Job
+  mediaUserErrors: [MediaUserError!]!
+  userErrors: [UserError!]! @deprecated
 }
 
 enum ProductSortKeys {
@@ -7089,6 +7262,17 @@ type ProductVariant implements Node {
   updatedAt: DateTime!
 }
 
+input ProductVariantAppendMediaInput {
+  variantId: ID!
+  mediaIds: [ID!]!
+}
+
+type ProductVariantAppendMediaPayload {
+  product: Product
+  productVariants: [ProductVariant!]
+  userErrors: [MediaUserError!]!
+}
+
 type ProductVariantBarcode {
   value: String!
 }
@@ -7110,6 +7294,17 @@ type ProductVariantConnection {
   pageInfo: PageInfo!
 }
 
+input ProductVariantDetachMediaInput {
+  variantId: ID!
+  mediaIds: [ID!]!
+}
+
+type ProductVariantDetachMediaPayload {
+  product: Product
+  productVariants: [ProductVariant!]
+  userErrors: [MediaUserError!]!
+}
+
 type ProductVariantEdge {
   cursor: String!
   node: ProductVariant!
@@ -7123,6 +7318,11 @@ input ProductVariantIdentifierInput {
 enum ProductVariantInventoryPolicy {
   DENY
   CONTINUE
+}
+
+input ProductVariantPositionInput {
+  id: ID!
+  position: Int!
 }
 
 enum ProductVariantSortKeys {
@@ -7139,6 +7339,81 @@ enum ProductVariantSortKeys {
   RELEVANCE
   SKU
   TITLE
+}
+
+type ProductVariantsBulkCreatePayload {
+  product: Product
+  productVariants: [ProductVariant!]
+  userErrors: [ProductVariantsBulkCreateUserError!]!
+}
+
+enum ProductVariantsBulkCreateStrategy {
+  DEFAULT
+  REMOVE_STANDALONE_VARIANT
+  PRESERVE_STANDALONE_VARIANT
+}
+
+type ProductVariantsBulkCreateUserError {
+  code: ProductVariantsBulkCreateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ProductVariantsBulkCreateUserErrorCode {
+  INVALID_INPUT
+  PRODUCT_DOES_NOT_EXIST
+  NO_KEY_ON_CREATE
+  VARIANT_ALREADY_EXISTS
+  PRODUCT_SUSPENDED
+  GREATER_THAN_OR_EQUAL_TO
+  LOCAL_CURRENCY_GIFT_CARD_PRICE_MUST_BE_ZERO
+  NEED_TO_ADD_OPTION_VALUES
+  OPTION_VALUES_FOR_NUMBER_OF_UNKNOWN_OPTIONS
+  TOO_MANY_INVENTORY_LOCATIONS
+  SUBSCRIPTION_VIOLATION
+  VARIANT_ALREADY_EXISTS_CHANGE_OPTION_VALUE
+  TRACKED_VARIANT_LOCATION_NOT_FOUND
+  MUST_BE_FOR_THIS_PRODUCT
+  NOT_DEFINED_FOR_SHOP
+  INVALID
+  NEGATIVE_PRICE_VALUE
+  UNSUPPORTED_COMBINED_LISTING_PARENT_OPERATION
+  CANNOT_SET_NAME_FOR_LINKED_OPTION_VALUE
+  INVENTORY_QUANTITIES_LIMIT_EXCEEDED
+  INCOMPATIBLE_BARCODE_FIELDS
+  BLANK_BARCODE_VALUE
+  TOO_MANY_BARCODES
+  BARCODE_VALUE_TOO_LONG
+  DUPLICATE_BARCODE_VALUE
+  INVALID_BARCODE_TYPE
+  INVALID_BARCODE_SEPARATORS
+  INVALID_BARCODE_LENGTH
+  INVALID_BARCODE_PREFIX
+  INVALID_BARCODE_CHARACTERS
+  BARCODE_CHECKSUM_VALIDATION_FAILED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type ProductVariantsBulkDeletePayload {
+  product: Product
+  userErrors: [ProductVariantsBulkDeleteUserError!]!
+}
+
+type ProductVariantsBulkDeleteUserError {
+  code: ProductVariantsBulkDeleteUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ProductVariantsBulkDeleteUserErrorCode {
+  PRODUCT_DOES_NOT_EXIST
+  PRODUCT_SUSPENDED
+  CANNOT_DELETE_LAST_VARIANT
+  AT_LEAST_ONE_VARIANT_DOES_NOT_BELONG_TO_THE_PRODUCT
+  UNSUPPORTED_COMBINED_LISTING_PARENT_OPERATION
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 input ProductVariantsBulkInput {
@@ -7160,6 +7435,27 @@ input ProductVariantsBulkInput {
   showUnitPrice: Boolean
   requiresComponents: Boolean
   published: Boolean
+}
+
+type ProductVariantsBulkReorderPayload {
+  product: Product
+  userErrors: [ProductVariantsBulkReorderUserError!]!
+}
+
+type ProductVariantsBulkReorderUserError {
+  code: ProductVariantsBulkReorderUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ProductVariantsBulkReorderUserErrorCode {
+  PRODUCT_DOES_NOT_EXIST
+  MISSING_VARIANT
+  INVALID_POSITION
+  DUPLICATED_VARIANT_ID
+  GENERIC_ERROR
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type ProductVariantsBulkUpdatePayload {
@@ -7326,6 +7622,7 @@ type QueryRoot {
   inventoryShipments(first: Int, after: String, last: Int, before: String, sortKey: InventoryShipmentSortKeys = ID, query: String): InventoryShipmentConnection
   inventoryTransfer(id: ID!): InventoryTransfer
   inventoryTransfers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: TransferSortKeys = ID, query: String, savedSearchId: ID): InventoryTransferConnection!
+  job(id: ID!): Job
   location(id: ID): Location
   locationByIdentifier(identifier: LocationIdentifierInput!): Location
   locations(includeLegacy: Boolean = false, includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: LocationSortKeys = NAME, query: String): LocationConnection!
@@ -8318,6 +8615,26 @@ type ShippingLine {
 input ShippingLineInput {
   priceWithCurrency: MoneyInput
   title: String
+}
+
+type ShippingPackageDeletePayload {
+  deletedId: ID
+  userErrors: [UserError!]!
+}
+
+type ShippingPackageMakeDefaultPayload {
+  userErrors: [UserError!]!
+}
+
+enum ShippingPackageType {
+  BOX
+  FLAT_RATE
+  ENVELOPE
+  SOFT_PACK
+}
+
+type ShippingPackageUpdatePayload {
+  userErrors: [UserError!]!
 }
 
 input ShippingRefundInput {
