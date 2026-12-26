@@ -17,8 +17,8 @@ const version = (p: Params) => p.expectedVersion as number;
 
 export function marketExecutors(write: Write, rates?: RatesPort): Executors {
   const executors: Executors = {
-    "cm.market.create": write(201, (tx, org, p) => createMarket(tx, org, parseMarketInput(body(p), true))),
-    "cm.market.update": write(200, (tx, org, p) => updateMarket(tx, org, text(p, "id"), version(p), parseMarketInput(body(p), false))),
+    "cm.market.create": write(201, (tx, org, p) => createMarket(tx, org, parseMarketInput(body(p), true), !!p.graphqlDigest)),
+    "cm.market.update": write(200, (tx, org, p) => updateMarket(tx, org, text(p, "id"), version(p), parseMarketInput(body(p), false), !!p.graphqlDigest)),
     "cm.market.delete": write(200, (tx, org, p) => deleteMarket(tx, org, text(p, "id"), version(p))),
     "cm.market.set_prices": write(200, async (tx, org, p) => {
       const input = body(p);

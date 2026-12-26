@@ -16,8 +16,8 @@ import { CHECKOUT_CURRENCIES } from "../money/currencies.ts";
 import { decimal, fractionDigits, gid, parseGid } from "../format.ts";
 import { ROUNDINGS, formatRate, parseRate } from "./convert.ts";
 import type { Rounding } from "./convert.ts";
-import { readMarket } from "./store.ts";
-import type { Market } from "./store.ts";
+import { currentRate, readMarket } from "./store.ts";
+import type { Market, Rate } from "./store.ts";
 
 type Input = Record<string, unknown>;
 const field = (path: string): string[] => path.split(/[.[\]]+/).filter(Boolean);
@@ -199,11 +199,13 @@ export async function storeRate(tx: Tx, orgId: string, base: string, quote: stri
 
 async function claimCountries(tx: Tx, orgId: string, marketId: string, countries: string[], path = "regions") {
   if (!countries.length) return;
-  const taken = await tx.select({ country: marketCountries.country, marketId: marketCountries.marketId }).from(marketCountries)
-    .where(and(eq(marketCountries.orgId, orgId), inArray(marketCountries.country, countries)));
-  const other = taken.find((t) => t.marketId !== marketId);
-  if (other) throw new UserError(409, `${other.country.trim()} is already in another market`, { field: field(`${path}[${countries.indexOf(other.country.trim())}].countryCode`), code: "TAKEN" });
-  await tx.insert(marketCountries).values(countries.map((country) => ({ orgId, country, marketId }))).onConflictDoNothing();
+  const claimed = await tx.insert(marketCountries).values(countries.map(country => ({ orgId, country, marketId })))
+    .onConflictDoNothing().returning({ country: marketCountries.country });
+  if (claimed.length !== countries.length) {
+    const saved = new Set(claimed.map(row => row.country.trim()));
+    const index = countries.findIndex(country => !saved.has(country));
+    throw new UserError(409, `${countries[index]} is already in another market`, { field: field(`${path}[${index}].countryCode`), code: "TAKEN" });
+  }
 }
 
 /** A market with a currency other than the shop's needs a rate: the one given with it, or one already stored. */
@@ -215,7 +217,22 @@ async function requireRate(tx: Tx, orgId: string, shop: string, currency: string
   if (!have) throw new UserError(400, `No exchange rate from ${shop} to ${currency} is stored; send exchangeRate with the market`, { field: ["exchangeRate"], code: "MISSING_EXCHANGE_RATE" });
 }
 
-export async function createMarket(tx: Tx, orgId: string, input: MarketPatch) {
+export function presentMarketRate(rate: Rate | null) {
+  return rate && {
+    manualRate: rate.source === "manual" ? formatRate(parseRate(rate.rate)) : null,
+    rateUpdatedAt: rate.fetchedAt.toISOString(),
+  };
+}
+
+// Persist the rate with a GraphQL write so later rate changes or deletion cannot change the replayed response.
+async function marketReceipt(tx: Tx, orgId: string, market: Market, base: string, createdAt: Date, snapshot: boolean) {
+  const view = presentMarket(market);
+  if (!snapshot) return { market: view, userErrors: [] };
+  const rate = market.currency === base ? null : await currentRate(tx, orgId, base, market.currency);
+  return { market: { ...view, createdAt: createdAt.toISOString(), rate: presentMarketRate(rate) }, userErrors: [] };
+}
+
+export async function createMarket(tx: Tx, orgId: string, input: MarketPatch, snapshot = false) {
   const shop = await shopCurrencyOf(tx, orgId);
   const currency = input.currency!;
   const primary = input.primary === true;
@@ -230,17 +247,17 @@ export async function createMarket(tx: Tx, orgId: string, input: MarketPatch) {
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const id = randomUUIDv7();
   const languages = input.languages ?? ["EN"];
-  await tx.insert(markets).values({
+  const [{ createdAt }] = await tx.insert(markets).values({
     orgId, id, legacyId, handle, name: input.name!, isPrimary: primary, enabled: input.enabled ?? true, currency, languages, defaultLanguage: input.defaultLanguage ?? languages[0],
     priceAdjustmentBp: input.priceAdjustmentBp ?? 0, rounding: input.rounding ?? "none", taxInclusive: input.taxInclusive ?? false,
-  });
+  }).returning({ createdAt: markets.createdAt });
   await claimCountries(tx, orgId, id, input.countries ?? []);
   const market = (await readMarket(tx, orgId, id))!;
   await queue(tx, orgId, "markets/create", marketPayload(market));
-  return { market: presentMarket(market), userErrors: [] };
+  return marketReceipt(tx, orgId, market, shop, createdAt, snapshot);
 }
 
-export async function updateMarket(tx: Tx, orgId: string, id: string, expectedVersion: number, input: MarketPatch) {
+export async function updateMarket(tx: Tx, orgId: string, id: string, expectedVersion: number, input: MarketPatch, snapshot = false) {
   const [row] = await tx.select().from(markets).where(and(eq(markets.orgId, orgId), eq(markets.id, id))).for("update");
   if (!row) throw new UserError(404, "Market not found");
   if (row.version !== expectedVersion) throw new UserError(409, `Market is at version ${row.version}, not ${expectedVersion}`, { code: "STALE" });
@@ -271,7 +288,7 @@ export async function updateMarket(tx: Tx, orgId: string, id: string, expectedVe
   }
   const market = (await readMarket(tx, orgId, id))!;
   await queue(tx, orgId, "markets/update", marketPayload(market));
-  return { market: presentMarket(market), userErrors: [] };
+  return marketReceipt(tx, orgId, market, shop, row.createdAt, snapshot);
 }
 
 export async function deleteMarket(tx: Tx, orgId: string, id: string, expectedVersion: number) {
