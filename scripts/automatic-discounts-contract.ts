@@ -6,10 +6,10 @@ export const automaticFields = {
     "discountAutomaticBasicCreate", "discountAutomaticBasicUpdate",
     "discountAutomaticActivate", "discountAutomaticDeactivate", "discountAutomaticDelete",
   ],
-  DiscountNode: ["id", "discount"],
-  DiscountAutomaticNode: ["id", "automaticDiscount"],
+  DiscountNode: ["id", "discount", "createdAt"],
+  DiscountAutomaticNode: ["id", "automaticDiscount", "createdAt"],
   DiscountAutomaticBasic: [
-    "tags", "title", "startsAt", "endsAt", "status", "asyncUsageCount", "combinesWith",
+    "tags", "title", "createdAt", "updatedAt", "startsAt", "endsAt", "status", "asyncUsageCount", "combinesWith",
     "customerGets", "minimumRequirement", "discountClasses",
   ],
   AllDiscountItems: ["allItems"],

@@ -168,7 +168,7 @@ async function menuNode(ctx: Ctx, menu: Awaited<ReturnType<typeof readMenus>>[nu
       items: item.items.map(build), _resource: () => menuResource(ctx, item, resourceGid),
     };
   };
-  return { id: gid("Menu", menu.legacyId), handle: menu.handle, title: menu.title, items: menu.items.map(build), itemsCount: menu.items.length };
+  return { id: gid("Menu", menu.legacyId), handle: menu.handle, title: tr.text(ctx, "menu", menu.id, "title", menu.title), items: menu.items.map(build), itemsCount: menu.items.length };
 }
 
 async function menuResource(ctx: Ctx, item: MenuItem, resourceGid: string | null) {

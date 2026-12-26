@@ -2,7 +2,7 @@ import { userError } from "../admin/input.ts";
 import type { inventoryLevels } from "../db/schema.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { shownBody } from "../governance/run.ts";
-import { activationPlan, checkUpdateCount, removableLocations } from "../inventory/activation.ts";
+import { activationPlan, checkUpdateCount, deactivationAlerts } from "../inventory/activation.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { adminGid, parseInventoryLevelGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
@@ -12,10 +12,10 @@ type Update = { locationId: string; activate: boolean };
 type Args = { inventoryLevelId: string } | { inventoryItemId: string; inventoryItemUpdates: Update[] };
 type Level = typeof inventoryLevels.$inferSelect;
 
-export async function canDeactivateLevel(ctx: AdminGraphqlCtx, level: Level) {
-  const eligible = await once(ctx, `removable-levels:${level.variantId}`, () =>
-    removableLocations(ctx.db, ctx.orgId, level.variantId));
-  return eligible.has(level.locationId);
+export async function deactivationAlert(ctx: AdminGraphqlCtx, level: Level) {
+  const reasons = await once(ctx, `deactivation-alerts:${level.variantId}`, () =>
+    deactivationAlerts(ctx.db, ctx.orgId, level.variantId));
+  return reasons.has(level.locationId) ? reasons.get(level.locationId) : "This location does not stock the item.";
 }
 
 const action = "cm.inventory.toggle_activation";

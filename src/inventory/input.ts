@@ -22,7 +22,7 @@ export function activationInput(input: Input) {
 }
 
 export function inventoryItemInput(input: Input) {
-  assertKnownKeys(input, ["sku", "inventoryTracked", "requiresShipping", "weightGrams", "costMinor", "countryOfOrigin", "hsCode"]);
+  assertKnownKeys(input, ["sku", "inventoryTracked", "requiresShipping", "weightGrams", "costMinor", "countryOfOrigin", "hsCode", "provinceOfOrigin", "countryHsCodes"]);
   if (Object.values(input).every(value => value === undefined)) throw new WriteError(400, "Specify an inventory item property");
   return variantInput(input);
 }

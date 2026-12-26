@@ -9,7 +9,7 @@ import { requireVersion, summary } from "../admin/catalog.ts";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { articleBlogJoin, publicArticle, publicBlog, publicPage } from "../catalog/editorial-query.ts";
 import { gid, parseGid } from "../format.ts";
-import { WriteError } from "../admin/input.ts";
+import { UserError, WriteError } from "../admin/input.ts";
 import { handle as readHandle, items as readItems, object, oneOf, optStr, str, array } from "./input.ts";
 import { queueContentEvent, storefrontOrigin } from "./common.ts";
 import { isLinkUrl } from "./values.ts";
@@ -212,21 +212,30 @@ async function writeItems(tx: Tx, orgId: string, menuId: string, items: ItemInpu
 const event = (topic: string, tx: Tx, orgId: string, menu: { legacyId: bigint; handle: string; title: string }) =>
   queueContentEvent(tx, orgId, topic, { id: Number(menu.legacyId), handle: menu.handle, title: menu.title, admin_graphql_api_id: gid("Menu", menu.legacyId) });
 
-export async function createMenu(tx: Tx, orgId: string, input: ReturnType<typeof menuInput>) {
+type MenuWrite = ReturnType<typeof menuInput> & { createdAt?: Date; isDefault?: boolean };
+
+export async function createMenu(tx: Tx, orgId: string, input: MenuWrite) {
   if (!input.handle) throw new WriteError(400, "handle is required");
   if (!input.title) throw new WriteError(400, "title is required");
   const [legacyId] = await allocateLegacyIds(tx, orgId);
-  const [row] = await tx.insert(cm.menus).values({ orgId, id: randomUUIDv7(), legacyId, handle: input.handle, title: input.title }).returning();
+  const [row] = await tx.insert(cm.menus).values({ orgId, id: randomUUIDv7(), legacyId, handle: input.handle, title: input.title, createdAt: input.createdAt, isDefault: input.isDefault }).returning();
   await writeItems(tx, orgId, row.id, input.items ?? [], "items");
   await event("menus/create", tx, orgId, row);
   return summary(row);
 }
 
-export async function updateMenu(tx: Tx, orgId: string, id: string, expected: number, input: ReturnType<typeof menuInput>) {
+export async function updateMenu(tx: Tx, orgId: string, id: string, expected: number, input: MenuWrite) {
   const [current] = await tx.select().from(cm.menus).where(and(eq(cm.menus.orgId, orgId), eq(cm.menus.id, id))).for("no key update");
   if (!current) throw new WriteError(404, "Menu not found");
   requireVersion(expected, current.version);
-  const [row] = await tx.update(cm.menus).set({ handle: input.handle, title: input.title, updatedAt: sql`now()`, version: current.version + 1 })
+  if (current.isDefault && input.handle !== undefined && current.handle !== input.handle) {
+    throw new UserError(400, "A default menu's handle cannot be changed", { field: "handle" });
+  }
+  const [row] = await tx.update(cm.menus).set({
+    handle: input.handle, title: input.title, updatedAt: sql`now()`, version: current.version + 1,
+    createdAt: input.createdAt ?? sql`coalesce(${cm.menus.createdAt}, ${cm.menus.updatedAt})`,
+    isDefault: current.isDefault || input.isDefault,
+  })
     .where(and(eq(cm.menus.orgId, orgId), eq(cm.menus.id, id))).returning();
   if (input.items) {
     const previous = await tx.delete(cm.menuItems).where(and(eq(cm.menuItems.orgId, orgId), eq(cm.menuItems.menuId, id)))
@@ -241,6 +250,7 @@ export async function deleteMenu(tx: Tx, orgId: string, id: string, expected: nu
   const [current] = await tx.select().from(cm.menus).where(and(eq(cm.menus.orgId, orgId), eq(cm.menus.id, id))).for("no key update");
   if (!current) throw new WriteError(404, "Menu not found");
   requireVersion(expected, current.version);
+  if (current.isDefault) throw new UserError(400, "A default menu cannot be deleted", { field: "id", code: "UNABLE_TO_DELETE_DEFAULT_MENU" });
   await tx.delete(cm.menus).where(and(eq(cm.menus.orgId, orgId), eq(cm.menus.id, id)));
   await event("menus/delete", tx, orgId, current);
   return summary(current);

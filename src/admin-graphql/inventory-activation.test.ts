@@ -74,6 +74,14 @@ describe("inventory activation through Admin GraphQL", () => {
       { id, canDeactivate: true, isActive: true, quantities: [{ quantity: 0 }, { quantity: 0 }] },
       { id: inventoryLevelGid(w.shop.locationId, 12), canDeactivate: false, isActive: true, quantities: [{ quantity: 1000 }, { quantity: 1000 }] },
     ]);
+    const info = `query($id:ID!){result:inventoryLevel(id:$id){ createdAt updatedAt canDeactivate deactivationAlert }}`;
+    const initial = await run(info, { id });
+    assert.equal(initial.deactivationAlert, null);
+    assert.equal(initial.canDeactivate, true);
+    assert.deepEqual(await run(info, { id }), initial);
+    const stocked = await run(info, { id: inventoryLevelGid(w.shop.locationId, 12) });
+    assert.match(stocked.deactivationAlert, /stock/);
+    assert.equal(stocked.canDeactivate, false);
     assert.deepEqual(await run(toggle, args, key), first);
     assert.deepEqual(await run(toggle, args), first);
     assert.equal((await w.events("inventory_levels/update")).length, before + 1);

@@ -108,6 +108,7 @@ export async function duplicateProduct(tx: Tx, orgId: string, id: string, input:
       compareAtMinor: v.compareAtMinor, currency: v.currency, mediaId: v.mediaId ? mediaIds.get(v.mediaId) ?? null : null, taxable: v.taxable, requiresShipping: v.requiresShipping,
       weightGrams: v.weightGrams, inventoryPolicy: v.inventoryPolicy, inventoryTracked: v.inventoryTracked,
       lengthMm: v.lengthMm, widthMm: v.widthMm, heightMm: v.heightMm, hsCode: v.hsCode, countryOfOrigin: v.countryOfOrigin,
+      provinceOfOrigin: v.provinceOfOrigin, countryHsCodes: v.countryHsCodes,
     })));
   }
   if (input.copyInventory && variantIds.length) {

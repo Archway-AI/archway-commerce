@@ -238,6 +238,7 @@ export function adminGraphqlSchema(): Promise<GraphQLSchema> {
       }
     };
     attach("QueryRoot", adminQueryResolvers);
+    attach("Job", { query: job => (job as { done: boolean }).done ? {} : null });
     // Each root mutation starts with an empty per-request memo, so none answers from what an earlier one in the same request read before it wrote.
     attach("Mutation", Object.fromEntries(Object.entries(adminMutationResolvers).map(([name, resolve]) =>
       [name, (parent: unknown, args: unknown, ctx: AdminGraphqlCtx, info: GraphQLResolveInfo) => {

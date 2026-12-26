@@ -139,11 +139,12 @@ async function landedCostSnapshot(tx: Tx, c: QuoteCheckout, accountId: string, s
   const ddp = !settings.ddpCountries || settings.ddpCountries.includes(country);
   if (!ddp && settings.nonDdpPolicy === "refuse") throw unavailable();
   const lines = c.lines as SnapshotLine[];
-  const customs = await tx.select({ id: variants.id, hsCode: variants.hsCode, countryOfOrigin: variants.countryOfOrigin, weightGrams: variants.weightGrams })
+  const customs = await tx.select({ id: variants.id, hsCode: variants.hsCode, countryHsCodes: variants.countryHsCodes, countryOfOrigin: variants.countryOfOrigin, weightGrams: variants.weightGrams })
     .from(variants).where(and(eq(variants.orgId, orgId), inArray(variants.id, lines.map(l => l.variantId))));
+  const byVariant = new Map(customs.map(v => [v.id, v]));
   c.lines = lines.map(l => {
-    const data = customs.find(v => v.id === l.variantId);
-    return { ...l, hsCode: data?.hsCode, countryOfOrigin: data?.countryOfOrigin, weightGrams: data?.weightGrams };
+    const data = byVariant.get(l.variantId);
+    return { ...l, hsCode: data?.countryHsCodes[country.toUpperCase()] ?? data?.hsCode, countryOfOrigin: data?.countryOfOrigin, weightGrams: data?.weightGrams };
   });
   c.giftDeliveryAddress = address;
   if (!planned && c.shippingOptions) c.shippingOptions.options = c.shippingOptions.options.slice(0, 1);

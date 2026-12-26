@@ -1,7 +1,6 @@
 // A code discount's codes in the Admin GraphQL API (db/0738): discountRedeemCodeBulkAdd, discountCodeRedeemCodeBulkDelete,
 // Query.discountRedeemCodeBulkCreation, and the discount's own `codes` connection, paged in SQL over its first code and its bulk-added ones.
 // The two mutations are governed actions (cm.discount.redeem_codes_add, cm.discount.redeem_codes_delete): one request, one transaction, per call.
-import { randomUUIDv7 } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { getDiscount } from "../admin/pricing.ts";
@@ -10,6 +9,7 @@ import type { BulkCreationRow } from "../admin/redeem-codes.ts";
 import { WriteError } from "../admin/input.ts";
 import { discountCodes, discountRedeemCodes } from "../db/schema.ts";
 import type { BulkCodeResult } from "../db/schema.ts";
+import { completedJob } from "./catalog-lifecycle.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { countResult, type CountArgs } from "./connections.ts";
 import { idMatches, numberMatches, searchInSql, textMatches } from "./sql-search.ts";
@@ -185,8 +185,8 @@ export const redeemCodeMutationResolvers = {
       }
       const done = await runGoverned(ctx, "cm.discount.redeem_codes_delete", { id, ids }, { field: ["ids"], allowedCodes: DISCOUNT_CODES });
       if (!done.ok) return { job: null, userErrors: done.userErrors };
-      // The delete ran inside the call: the job is done when it is returned.
-      return { job: { id: adminGid("Job", randomUUIDv7()), done: true, query: {} }, userErrors: [] };
+      ctx.memo.clear();
+      return { job: completedJob(done.request.id), userErrors: [] };
     } catch (error) {
       const errors = mapWriteError(error, ["ids"], DISCOUNT_CODES);
       if (!errors) throw error;

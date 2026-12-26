@@ -46,8 +46,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ...editorialFields,
   ...segmentMemberFields,
   ...draftOrderFields,
-  Menu: ["handle", "id", "items", "title"],
-  ShopPolicy: ["id", "body", "title", "url", "type"],
+  Menu: ["createdAt", "handle", "id", "isDefault", "items", "title", "translations"],
+  ShopPolicy: ["id", "body", "createdAt", "title", "translations", "updatedAt", "url", "type"],
   QueryRoot: [
     ...automaticFields.QueryRoot,
     ...purchaseFields.QueryRoot,
@@ -103,7 +103,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   MetaobjectCapabilities: ["publishable"],
   ShopLocale: ["locale", "name", "primary", "published"],
   TranslatableResource: ["resourceId", "translatableContent", "translations"],
-  Translation: ["key", "locale", "outdated", "updatedAt", "value"],
+  Translation: ["key", "locale", "market", "outdated", "updatedAt", "value"],
   Mutation: [
     ...automaticFields.Mutation,
     ...publicationFields.Mutation,
@@ -168,7 +168,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   App: ["id", "apiKey", "title", "handle", "developerName", "embedded", "requestedAccessScopes", "installation"],
   AccessScope: ["handle", "description"],
   WebhookSubscription: [
-    "id", "legacyResourceId", "topic", "format", "includeFields", "metafieldNamespaces", "endpoint", "callbackUrl", "uri", "filter", "name", "createdAt", "updatedAt",
+    "id", "legacyResourceId", "apiVersion", "topic", "format", "includeFields", "metafieldNamespaces", "metafields", "endpoint", "callbackUrl", "uri", "filter", "name", "createdAt", "updatedAt",
   ],
   WebhookEventBridgeEndpoint: ["arn"],
   WebhookPubSubEndpoint: ["pubSubProject", "pubSubTopic"],
@@ -290,20 +290,21 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   InventoryItem: [
     "id", "legacyResourceId", "sku", "tracked", "requiresShipping", "createdAt", "updatedAt",
     "variants", "inventoryLevels", "inventoryLevel", "measurement", "unitCost", "countryCodeOfOrigin", "harmonizedSystemCode", "locationsCount",
+    "countryHarmonizedSystemCodes", "provinceCodeOfOrigin", "duplicateSkuCount", "trackedEditable", "inventoryHistoryUrl",
   ],
-  InventoryLevel: ["id", "isActive", "createdAt", "updatedAt", "location", "item", "quantities", "canDeactivate"],
+  InventoryLevel: ["id", "isActive", "createdAt", "updatedAt", "location", "item", "quantities", "canDeactivate", "deactivationAlert"],
   InventoryAdjustmentGroup: ["id", "createdAt", "reason", "referenceDocumentUri", "changes"],
   InventoryChange: ["delta", "item", "ledgerDocumentUri", "location", "name", "quantityAfterChange"],
   ...locationFields,
   LocationAddress: ["address1", "address2", "city", "country", "countryCode", "phone", "province", "provinceCode", "zip", "formatted"],
-  DiscountCodeNode: ["id", "codeDiscount"],
+  DiscountCodeNode: ["id", "codeDiscount", "createdAt"],
   DiscountCodeBasic: [
-    "tags", "title", "startsAt", "endsAt", "status", "usageLimit", "appliesOncePerCustomer", "asyncUsageCount",
+    "createdAt", "updatedAt", "tags", "title", "startsAt", "endsAt", "status", "usageLimit", "appliesOncePerCustomer", "asyncUsageCount",
     "codes", "codesCount", "combinesWith", "customerGets", "discountClasses", "minimumRequirement",
     // CORE-SUB-2 item 3: the cycles a code discounts on a subscription contract.
     "recurringCycleLimit",
   ],
-  DiscountCustomerGets: ["value", "items"],
+  DiscountCustomerGets: ["value", "items", "appliesOnOneTimePurchase", "appliesOnSubscription"],
   DiscountPercentage: ["percentage"],
   DiscountAmount: ["amount", "appliesOnEachItem"],
   DiscountRedeemCode: ["id", "code", "asyncUsageCount"],
@@ -349,7 +350,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   CustomerCreditCard: [
     "brand", "expiresSoon", "expiryMonth", "expiryYear", "firstDigits", "isRevocable", "lastDigits", "maskedNumber", "name", "source", "virtualLastDigits",
   ],
-  Job: ["id", "done"],
+  Job: ["id", "done", "query"],
   BulkOperation: ["id", "status", "errorCode", "type", "query", "objectCount", "rootObjectCount", "fileSize", "url", "partialDataUrl", "createdAt", "completedAt"],
   // SUB-APP-OWNERSHIP2: what Archway's groups hold. No group description, position, summary or translations; a plan has one fixed pricing policy and
   // recurring billing and delivery that are the same; no metafields, inventory policy or translations.

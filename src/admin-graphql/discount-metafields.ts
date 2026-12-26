@@ -21,6 +21,14 @@ import { checkInputSize, paginateInSql, type PageArgs } from "./paging.ts";
 import { collectionNode, productNode, findCollectionByGid, findOrderByGid, findProductByGid, findVariantByGid, loadShopRow } from "./queries.ts";
 
 export type DiscountView = Awaited<ReturnType<typeof getDiscount>>;
+
+// Older receipts predate discount timestamps. Preserve their snapshot even when the discount has since been edited or deleted.
+export function discountReceipt(done: { result: { body: unknown }; request: { firstRunAt: Date | null; createdAt: Date } }): DiscountView {
+  const receipt = done.result.body as DiscountView;
+  if (receipt.createdAt && receipt.updatedAt) return receipt;
+  const at = (done.request.firstRunAt ?? done.request.createdAt).toISOString();
+  return { ...receipt, createdAt: receipt.createdAt ?? at, updatedAt: receipt.updatedAt ?? at };
+}
 export type DiscountInput = {
   tags?: string[] | null;
   title?: string | null;
@@ -297,6 +305,8 @@ export function getTargets(d: DiscountView): Targets {
 export function discountDetails(d: DiscountView) {
   const prefix = d.method === "automatic" ? "DiscountAutomatic" : "DiscountCode";
   const now = new Date().toISOString();
+  // Cart pricing applies to both regular and selling-plan lines. Later contract renewals have their own cycle limit.
+  const purchases = { appliesOnOneTimePurchase: true, appliesOnSubscription: true };
   const common = {
     minimumRequirement() {
       // This nullable Shopify union can represent one condition. Leave unrelated selections usable.
@@ -310,6 +320,8 @@ export function discountDetails(d: DiscountView) {
     discountClasses: [d.class.toUpperCase()],
     title: d.title ?? d.code,
     tags: d.tags,
+    createdAt: d.createdAt,
+    updatedAt: d.updatedAt,
     startsAt: d.startsAt,
     endsAt: d.endsAt,
     status: !d.active || (d.endsAt !== null && d.endsAt <= now) ? "EXPIRED" : d.startsAt! > now ? "SCHEDULED" : "ACTIVE",
@@ -321,7 +333,7 @@ export function discountDetails(d: DiscountView) {
   };
   if (d.kind === "free_shipping") {
     return {
-      ...common, __typename: prefix + "FreeShipping",
+      ...common, ...purchases, __typename: prefix + "FreeShipping",
       destinationSelection: d.countries.length
         ? { __typename: "DiscountCountries", countries: d.countries }
         : { __typename: "DiscountCountryAll", allCountries: true },
@@ -335,11 +347,14 @@ export function discountDetails(d: DiscountView) {
   if (d.kind === "buy_x_get_y") {
     return {
       ...common, __typename: prefix + "Bxgy",
+      usesPerOrderLimit: null,
       customerBuys: {
+        isOneTimePurchase: true, isSubscription: true,
         items: targetItems(d, "Buys"),
         value: { __typename: "DiscountQuantity", quantity: String(d.buyQuantity) },
       },
       customerGets: {
+        ...purchases,
         items: targetItems({ id: d.id, ...getTargets(d) }, "Gets"),
         value: {
           __typename: "DiscountOnQuantity",
@@ -352,6 +367,7 @@ export function discountDetails(d: DiscountView) {
   return {
     ...common, __typename: prefix + "Basic",
     customerGets: {
+      ...purchases,
       items: targetItems(d),
       value: d.kind === "percentage"
         ? { __typename: "DiscountPercentage", percentage: Number(d.percentOff) / 100 }
@@ -367,6 +383,7 @@ function codeNode(d: DiscountView) {
   return {
     __typename: "DiscountCodeNode",
     id: adminGid("DiscountCodeNode", d.id),
+    createdAt: d.createdAt,
     codeDiscount: {
       ...discountDetails(d),
       usageLimit: d.usageLimit,
@@ -485,7 +502,7 @@ function discountMutation(operation: DiscountOperation) {
       const done = await runGoverned(ctx, action, params, { field, allowedCodes: DISCOUNT_CODES });
       if (!done.ok) return failure(done.userErrors);
       if (deleting) return { deletedCodeDiscountId: adminGid("DiscountCodeNode", (done.result.body as { id: string }).id), userErrors: [] };
-      return { codeDiscountNode: codeNode(done.result.body as DiscountView), userErrors: [] };
+      return { codeDiscountNode: codeNode(discountReceipt(done)), userErrors: [] };
     } catch (error) {
       const errors = mapWriteError(error, error instanceof WriteError && error.status === 404 ? ["id"] : field, DISCOUNT_CODES);
       if (!errors) throw error;
@@ -505,7 +522,7 @@ export const discountMetafieldMutationResolvers = {
       const body = await discountBody(ctx, basicCodeDiscount);
       const done = await runGoverned(ctx, "cm.discount.create", { body }, { field: codePath, allowedCodes: DISCOUNT_CODES });
       return done.ok
-        ? { codeDiscountNode: codeNode(done.result.body as DiscountView), userErrors: [] }
+        ? { codeDiscountNode: codeNode(discountReceipt(done)), userErrors: [] }
         : { codeDiscountNode: null, userErrors: discountErrors(done.userErrors) };
     } catch (error) {
       const errors = mapWriteError(error, codePath, DISCOUNT_CODES);

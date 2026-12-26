@@ -166,7 +166,7 @@ test("bulk JSONL keeps Shopify's smart collection rule, content and purchase-opt
     { id: "gid://shopify/Product/2", handle: "shirt", __parentId: "gid://shopify/Collection/1" },
     { id: "gid://shopify/Blog/3", handle: "store", title: "Store", articles: { nodes: [{ id: "gid://shopify/Article/4", handle: "news", title: "News", isPublished: true, body: "<p>News</p>" }] } },
     { id: "gid://shopify/Page/5", handle: "contact", title: "Contact", body: "<p>Call us</p>", isPublished: false },
-    { id: "gid://shopify/Menu/6", handle: "main-menu", title: "Main menu", items: [{ title: "Store", type: "BLOG", resourceId: "gid://shopify/Blog/3", url: "/blogs/store", items: [{ title: "News", type: "ARTICLE", url: "/blogs/store/news" }] }] },
+    { id: "gid://shopify/Menu/6", handle: "main-menu", createdAt: "2024-02-29T12:30:00Z", isDefault: true, title: "Main menu", items: [{ title: "Store", type: "BLOG", resourceId: "gid://shopify/Blog/3", url: "/blogs/store", items: [{ title: "News", type: "ARTICLE", url: "/blogs/store/news" }] }] },
     { id: "gid://shopify/MetaobjectDefinition/7", name: "Maker", type: "maker", access: { storefront: "PUBLIC_READ" }, fieldDefinitions: [{ key: "name", name: "Name", type: { name: "single_line_text_field" }, required: true }] },
     { id: "gid://shopify/Metaobject/8", type: "maker", handle: "jo", fields: [{ key: "name", value: "Jo" }], capabilities: { publishable: { status: "DRAFT" } } },
     { id: "gid://shopify/SellingPlanGroup/9", merchantCode: "coffee", name: "Subscription", options: ["Frequency"] },
@@ -183,7 +183,10 @@ test("bulk JSONL keeps Shopify's smart collection rule, content and purchase-opt
   assert.deepEqual(collection?.data.productRefs, ["shirt"]);
   assert.equal(collection?.data.ruleSet?.rules[0].condition, "summer");
   assert.equal(drafts.extra.find((draft) => draft.kind === "article")?.data.blogRef, "store");
-  assert.equal(drafts.extra.find((draft) => draft.kind === "menu")?.data.items[0].items[0].title, "News");
+  const menu = drafts.extra.find((draft) => draft.kind === "menu")?.data;
+  assert.equal(menu?.items[0].items[0].title, "News");
+  assert.equal(menu?.createdAt, "2024-02-29T12:30:00Z");
+  assert.equal(menu?.isDefault, true);
   assert.deepEqual(drafts.extra.find((draft) => draft.kind === "metaobject")?.data.fields, { name: "Jo" });
   assert.equal(drafts.extra.find((draft) => draft.kind === "sellingPlanGroup")?.data.sellingPlans[0].adjustmentValue, 10);
   assert.deepEqual(drafts.extra.find((draft) => draft.kind === "inventory")?.data, {

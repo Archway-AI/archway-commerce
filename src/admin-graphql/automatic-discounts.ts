@@ -6,7 +6,7 @@ import { discountCodes as discounts, discountRedeemCodes as codes } from "../db/
 import { paramsDigest } from "../governance/canonical.ts";
 import { countResult, type CountArgs, type SearchPageArgs } from "./connections.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { automaticPath, discountDetails, isBasic, DISCOUNT_CODES, discountBody, discountErrors, discountNodeOf, type DiscountInput, type DiscountView } from "./discount-metafields.ts";
+import { automaticPath, discountDetails, discountReceipt, isBasic, DISCOUNT_CODES, discountBody, discountErrors, discountNodeOf, type DiscountInput, type DiscountView } from "./discount-metafields.ts";
 import { adminGid, isUuid, parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
 import { ADMIN_DEFAULT_PAGE_SIZE, checkBound, connection, cursorKey } from "./paging.ts";
@@ -19,6 +19,7 @@ export function automaticNode(d: DiscountView) {
   return {
     __typename: automatic,
     id: adminGid(automatic, d.id),
+    createdAt: d.createdAt,
     automaticDiscount: { ...discountDetails(d), asyncUsageCount: d.usedCount },
   };
 }
@@ -26,7 +27,7 @@ export function automaticNode(d: DiscountView) {
 function discountNode(d: DiscountView) {
   // Shopify returns the method-specific GID even on a generic DiscountNode.
   const node = d.method === "code" ? discountNodeOf(d)! : automaticNode(d);
-  return { __typename: "DiscountNode", id: node.id, discount: "codeDiscount" in node ? node.codeDiscount : node.automaticDiscount };
+  return { __typename: "DiscountNode", id: node.id, createdAt: node.createdAt, discount: "codeDiscount" in node ? node.codeDiscount : node.automaticDiscount };
 }
 
 async function lookup(ctx: AdminGraphqlCtx, rawId: string) {
@@ -91,7 +92,7 @@ function mutation(operation: Operation) {
       const done = await runGoverned(ctx, action, params, { field, allowedCodes: DISCOUNT_CODES });
       if (!done.ok) return failure(done.userErrors);
       if (deleting) return { deletedAutomaticDiscountId: adminGid(automatic, (done.result.body as { id: string }).id), userErrors: [] };
-      return { automaticDiscountNode: automaticNode(done.result.body as DiscountView), userErrors: [] };
+      return { automaticDiscountNode: automaticNode(discountReceipt(done)), userErrors: [] };
     } catch (error) {
       const errors = mapWriteError(error, error instanceof WriteError && error.status === 404 ? ["id"] : field, DISCOUNT_CODES);
       if (!errors) throw error;
@@ -126,12 +127,13 @@ function secondaryCode(value: string, prefix: boolean, exact = false) {
 export function discountFilter(ctx: AdminGraphqlCtx, args: CountArgs) {
   if (args.savedSearchId != null) unsupported("Saved discount searches are unsupported.");
   const search = searchInSql(args.query, (field, op, value, prefix) => {
-    if (field === "starts_at" || field === "ends_at") {
+    if (field === "starts_at" || field === "ends_at" || field === "created_at" || field === "updated_at") {
       const date = value === "now" ? new Date().toISOString() : value;
       if (prefix) unsupported("Date prefixes are unsupported.");
-      return dateMatches(field === "starts_at" ? discounts.startsAt : discounts.endsAt, op, date) ?? unsupported("Invalid discount date.");
+      const dates = { starts_at: discounts.startsAt, ends_at: discounts.endsAt, created_at: discounts.createdAt, updated_at: discounts.updatedAt };
+      return dateMatches(dates[field], op, date) ?? unsupported("Invalid discount date.");
     }
-    if (op !== "=") unsupported("Discount comparisons require a start or end date.");
+    if (op !== "=") unsupported("Discount comparisons require a date.");
     if (prefix && field !== "title" && field !== "code") unsupported("Only title and code filters support prefixes.");
     const values = value.toLowerCase().split(",");
     switch (field) {
@@ -159,6 +161,7 @@ async function page(ctx: AdminGraphqlCtx, args: SearchPageArgs & CountArgs) {
   checkBound("last", args.last);
   const sort = args.sortKey ?? "ID";
   const column = sort === "ID" ? null : sort === "TITLE" ? title : sort === "STARTS_AT" ? discounts.startsAt
+    : sort === "CREATED_AT" ? discounts.createdAt : sort === "UPDATED_AT" ? discounts.updatedAt
     : sort === "ENDS_AT" ? sql`coalesce(${discounts.endsAt}, 'infinity'::timestamptz)` : unsupported("Unsupported discount sort key.");
   const kind = `DiscountNode:${sort}`;
   const columns = column ? [column, discounts.id] : [discounts.id];

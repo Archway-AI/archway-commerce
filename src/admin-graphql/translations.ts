@@ -1,12 +1,13 @@
 import { eq } from "drizzle-orm";
 import { GraphQLError, isEnumType } from "graphql";
-import { articles, collections, pages, products, shopPolicies } from "../db/schema.ts";
+import { articles, collections, menus, pages, products, shopPolicies } from "../db/schema.ts";
 import { readMarkets } from "../markets/store.ts";
 import { loadStorefrontSchema } from "../schema.ts";
 import { canonicalLocale, primaryLocale, readSources, translationsByResource, type TranslatableResourceType } from "../translations/store.ts";
 import { adminGid, legacyIdFromString, parseAdminGid } from "./gids.ts";
 import { checkInputSize, connection, paginate, paginateInSql, type PageArgs } from "./paging.ts";
 import { runGoverned } from "./mutations.ts";
+import { resolveMarketNode } from "./markets.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 
 type Resolvers = Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown>;
@@ -46,7 +47,7 @@ async function shopLocales(ctx: AdminGraphqlCtx, published?: boolean | null) {
 // Only public resource types with stable numeric GIDs. Metaobjects can be private to a different app.
 const resourceTypes = new Map<string, TranslatableResourceType>([
   ["Product", "product"], ["ProductVariant", "product_variant"], ["Collection", "collection"], ["Page", "page"],
-  ["Article", "article"], ["ShopPolicy", "shop_policy"], ["MenuItem", "menu_item"],
+  ["Article", "article"], ["ShopPolicy", "shop_policy"], ["Menu", "menu"], ["MenuItem", "menu_item"],
 ]);
 
 function resourceKey(id: string) {
@@ -61,6 +62,11 @@ async function marketOf(ctx: AdminGraphqlCtx, id?: string | null) {
   const parsed = parseAdminGid(id);
   if (parsed?.type !== "Market" || parsed.query.size) return undefined;
   return (await marketsOf(ctx)).find((m) => String(m.legacyId) === parsed.id)?.id;
+}
+
+function translationNode(ctx: AdminGraphqlCtx, row: { marketId: string | null }) {
+  const id = row.marketId;
+  return { ...row, market: () => id && once(ctx, "translation-market:" + id, () => resolveMarketNode(ctx, adminGid("Market", id))) };
 }
 
 async function resourceNodes(ctx: AdminGraphqlCtx, ids: string[]) {
@@ -89,7 +95,8 @@ async function resourceNodes(ctx: AdminGraphqlCtx, ids: string[]) {
             byLocale.set(language, rows);
           }
           const entries = (await rows).get(source.resourceId) ?? [];
-          return entries.filter((row) => row.marketId === market && (outdated == null || row.outdated === outdated));
+          return entries.filter((row) => row.marketId === market && (outdated == null || row.outdated === outdated))
+            .map((row) => translationNode(ctx, row));
         },
       };
     });
@@ -98,12 +105,25 @@ async function resourceNodes(ctx: AdminGraphqlCtx, ids: string[]) {
   return [...keys.keys()].flatMap((id) => found.get(id) ?? []);
 }
 
+export function contentTranslations(ctx: AdminGraphqlCtx) {
+  const ids: string[] = [];
+  let resources: Promise<Map<string, Awaited<ReturnType<typeof resourceNodes>>[number]>> | undefined;
+  return (id: string) => {
+    ids.push(id);
+    return async (args: { locale: string; marketId?: string }) => {
+      resources ??= resourceNodes(ctx, ids).then((nodes) => new Map(nodes.map((node) => [node.resourceId, node])));
+      return (await resources).get(id)?.translations(args) ?? [];
+    };
+  };
+}
+
 const listSources = {
   PRODUCT: ["Product", products],
   COLLECTION: ["Collection", collections],
   PAGE: ["Page", pages],
   ARTICLE: ["Article", articles],
   SHOP_POLICY: ["ShopPolicy", shopPolicies],
+  MENU: ["Menu", menus],
 } as const;
 
 async function translatableResources(ctx: AdminGraphqlCtx, args: PageArgs & { resourceType: string }) {
@@ -143,9 +163,9 @@ async function write(ctx: AdminGraphqlCtx, id: string, action: "cm.translation.u
     resourceId: source.resourceId, resourceType: source.resourceType, body, ...(action === "cm.translation.delete" ? { includeRemoved: true } : {}),
   }, { field: ["resourceId"], allowedCodes: codes });
   if (!ran.ok) return { translations: null, userErrors: ran.userErrors };
-  const result = ran.result.body as { translations: { key: string }[] };
+  const result = ran.result.body as { translations: { key: string; marketId: string | null }[] };
   const wanted = new Set(keys);
-  return { translations: result.translations.filter((t) => wanted.has(t.key)), userErrors: [] };
+  return { translations: result.translations.filter((t) => wanted.has(t.key)).map((row) => translationNode(ctx, row)), userErrors: [] };
 }
 
 type Translation = { key: string; locale: string; value: string; translatableContentDigest: string; marketId?: string | null };

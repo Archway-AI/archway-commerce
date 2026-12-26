@@ -235,6 +235,24 @@ const countryCode: Read<string> = (value, field) => {
   if (!/^[A-Z]{2}$/.test(code)) throw new UserError(400, `${field} must be a two-letter ISO country code`, { field });
   return code;
 };
+const provinceCode: Read<string> = (value, field) => {
+  const code = text(value, field).trim().toUpperCase();
+  if (!/^[A-Z0-9]{1,3}$/.test(code)) throw new UserError(400, "Invalid origin subdivision code", { field });
+  return code;
+};
+
+const countryHsCodes: Read<Record<string, string>> = (value, field) => {
+  const byCountry: Record<string, string> = {};
+  for (const [name, raw] of Object.entries(object(value, field))) {
+    const code = countryCode(name, field);
+    if (byCountry[code] || typeof raw !== "string" || !/^[0-9]{6,13}$/.test(raw)) {
+      throw new UserError(400, "Use a single 6 to 13 digit customs code per country", { field });
+    }
+    byCountry[code] = raw;
+  }
+  return byCountry;
+};
+
 export const VARIANT_SIDES = ["lengthMm", "widthMm", "heightMm"] as const;
 
 export function variantInput(input: Input, opts?: FieldsOptions) {
@@ -251,6 +269,7 @@ export function variantInput(input: Input, opts?: FieldsOptions) {
     // db/0831: the variant's own measurements and customs facts, for live carrier rates and declarations (src/fulfillment/live-rates.ts).
     lengthMm: optional(nullable(sideMm)), widthMm: optional(nullable(sideMm)), heightMm: optional(nullable(sideMm)),
     hsCode: optional(nullable(hsCode)), countryOfOrigin: optional(nullable(countryCode)),
+    provinceOfOrigin: optional(nullable(provinceCode)), countryHsCodes: optional(countryHsCodes),
   }, opts);
   // A parcel is measured on all three sides or on none (rate-port.ts validateParcel): a write that names one side names all three, each set or
   // each null, so a variant never holds a partial measurement.

@@ -1,4 +1,4 @@
-import { and, count, eq } from "drizzle-orm";
+import { and, count, eq, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { UserError, WriteError } from "../admin/input.ts";
 import { flatten, menuInput, menuItemUrl, menusWithItems, menuTargets, type MenuItem } from "../content/menus.ts";
@@ -9,6 +9,7 @@ import { paramsDigest } from "../governance/canonical.ts";
 import { shownBody } from "../governance/run.ts";
 import { countResult, type CountArgs, type SearchPageArgs } from "./connections.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
+import { contentTranslations } from "./translations.ts";
 import { parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
 import { paginateInSql, type PageSort } from "./paging.ts";
@@ -46,11 +47,14 @@ async function readTrees(ctx: AdminGraphqlCtx, rows: MenuRow[]) {
 
 function menuMapper(ctx: AdminGraphqlCtx) {
   const rows: MenuRow[] = [];
+  const translated = contentTranslations(ctx);
   let trees: ReturnType<typeof readTrees> | undefined;
   return (row: MenuRow) => {
     rows.push(row);
+    const id = gid("Menu", row.legacyId);
     return {
-      __typename: "Menu", id: gid("Menu", row.legacyId), handle: row.handle, title: row.title,
+      __typename: "Menu", id, handle: row.handle, title: row.title,
+      createdAt: iso(row.createdAt ?? row.updatedAt), isDefault: row.isDefault, translations: translated(id),
       items: async ({ limit }: { limit?: number | null }) => {
         if (limit != null && limit < 0) unsupported("Menu item limit must be non-negative.");
         trees ??= readTrees(ctx, rows);
@@ -96,18 +100,20 @@ export const navigationQueryResolvers = {
   urlRedirect: (_: unknown, { id }: { id: string }, ctx: AdminGraphqlCtx) => resolveNavigationNode(ctx, id, "UrlRedirect"),
   menus: (_: unknown, args: SearchPageArgs, ctx: AdminGraphqlCtx) => {
     const scope = eq(menus.orgId, ctx.orgId);
+    const created = sql`coalesce(${menus.createdAt}, ${menus.updatedAt})`;
     const filter = searchInSql(args.query, (field, op, value, prefix) => {
       switch (field) {
         case "id": return idMatches(menus.legacyId, menus.id, value, "Menu", op);
         case "title": return textMatches(menus.title, value, prefix);
         case "handle": return textMatches(menus.handle, value, prefix, true);
         case "updated_at": return dateMatches(menus.updatedAt, op, value);
+        case "created_at": return dateMatches(created, op, value);
       }
     }, (value, prefix) => anyTextMatches([menus.title, menus.handle], value, prefix));
     const sort: PageSort = { columns: [menus.legacyId] };
     if (args.sortKey === "TITLE") sort.columns.unshift(menus.title);
     if (args.sortKey === "UPDATED_AT") sort.columns.unshift(menus.updatedAt);
-    if (args.sortKey === "CREATED_AT") unsupported("Menus do not store a creation date.");
+    if (args.sortKey === "CREATED_AT") sort.columns.unshift(created);
     return paginateInSql(ctx.db, menus, "Menu", scope, and(scope, filter), sort, args, menuMapper(ctx));
   },
   urlRedirects: (_: unknown, args: SearchPageArgs & CountArgs, ctx: AdminGraphqlCtx) => {
@@ -166,7 +172,7 @@ function write(action: Action) {
   const deleting = action.endsWith(".delete");
   const key = deleting ? "deleted" + kind + "Id" : menu ? "menu" : "urlRedirect";
   const field = deleting ? ["id"] : menu ? [] : ["urlRedirect"];
-  const codes = new Set(["GOVERNANCE_DENIED", "PENDING_APPROVAL", "NESTING_TOO_DEEP", "NOT_FOUND"]);
+  const codes = new Set(["GOVERNANCE_DENIED", "PENDING_APPROVAL", "NESTING_TOO_DEEP", "NOT_FOUND", "UNABLE_TO_DELETE_DEFAULT_MENU"]);
   const failed = action.endsWith(".create") ? "CREATE_FAILED" : deleting ? "DELETE_FAILED" : "UPDATE_FAILED";
   function failure(errors: { field: string[] | null; message: string; code?: string }[]) {
     return { [key]: null, userErrors: errors.map((e) => {

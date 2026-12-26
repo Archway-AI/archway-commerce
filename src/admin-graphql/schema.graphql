@@ -1734,6 +1734,22 @@ enum CountryCode {
   ZZ
 }
 
+type CountryHarmonizedSystemCode {
+  countryCode: CountryCode!
+  harmonizedSystemCode: String!
+}
+
+type CountryHarmonizedSystemCodeConnection {
+  edges: [CountryHarmonizedSystemCodeEdge!]!
+  nodes: [CountryHarmonizedSystemCode!]!
+  pageInfo: PageInfo!
+}
+
+type CountryHarmonizedSystemCodeEdge {
+  cursor: String!
+  node: CountryHarmonizedSystemCode!
+}
+
 input CountryHarmonizedSystemCodeInput {
   harmonizedSystemCode: String!
   countryCode: CountryCode
@@ -2466,6 +2482,7 @@ type DiscountAutomaticActivatePayload {
 type DiscountAutomaticBasic {
   asyncUsageCount: Int!
   combinesWith: DiscountCombinesWith!
+  createdAt: DateTime!
   customerGets: DiscountCustomerGets!
   discountClasses: [DiscountClass!]!
   endsAt: DateTime
@@ -2474,6 +2491,7 @@ type DiscountAutomaticBasic {
   status: DiscountStatus!
   tags: [String!]!
   title: String!
+  updatedAt: DateTime!
 }
 
 type DiscountAutomaticBasicCreatePayload {
@@ -2505,6 +2523,7 @@ type DiscountAutomaticBulkDeletePayload {
 type DiscountAutomaticBxgy {
   asyncUsageCount: Int!
   combinesWith: DiscountCombinesWith!
+  createdAt: DateTime!
   customerBuys: DiscountCustomerBuys!
   customerGets: DiscountCustomerGets!
   discountClasses: [DiscountClass!]!
@@ -2513,6 +2532,8 @@ type DiscountAutomaticBxgy {
   status: DiscountStatus!
   tags: [String!]!
   title: String!
+  updatedAt: DateTime!
+  usesPerOrderLimit: Int
 }
 
 type DiscountAutomaticBxgyCreatePayload {
@@ -2547,8 +2568,11 @@ type DiscountAutomaticDeletePayload {
 }
 
 type DiscountAutomaticFreeShipping {
+  appliesOnOneTimePurchase: Boolean!
+  appliesOnSubscription: Boolean!
   asyncUsageCount: Int!
   combinesWith: DiscountCombinesWith!
+  createdAt: DateTime!
   destinationSelection: DiscountShippingDestinationSelection!
   discountClasses: [DiscountClass!]!
   endsAt: DateTime
@@ -2558,6 +2582,7 @@ type DiscountAutomaticFreeShipping {
   status: DiscountStatus!
   tags: [String!]!
   title: String!
+  updatedAt: DateTime!
 }
 
 type DiscountAutomaticFreeShippingCreatePayload {
@@ -2584,6 +2609,7 @@ type DiscountAutomaticFreeShippingUpdatePayload {
 
 type DiscountAutomaticNode implements Node {
   automaticDiscount: DiscountAutomatic!
+  createdAt: DateTime!
   id: ID!
 }
 
@@ -2620,6 +2646,7 @@ type DiscountCodeBasic {
   codes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountCodeSortKeys = ID, query: String, savedSearchId: ID): DiscountRedeemCodeConnection!
   codesCount: Count
   combinesWith: DiscountCombinesWith!
+  createdAt: DateTime!
   customerGets: DiscountCustomerGets!
   discountClasses: [DiscountClass!]!
   endsAt: DateTime
@@ -2629,6 +2656,7 @@ type DiscountCodeBasic {
   status: DiscountStatus!
   tags: [String!]!
   title: String!
+  updatedAt: DateTime!
   usageLimit: Int
 }
 
@@ -2678,6 +2706,7 @@ type DiscountCodeBxgy {
   codes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountCodeSortKeys = ID, query: String, savedSearchId: ID): DiscountRedeemCodeConnection!
   codesCount: Count
   combinesWith: DiscountCombinesWith!
+  createdAt: DateTime!
   customerBuys: DiscountCustomerBuys!
   customerGets: DiscountCustomerGets!
   discountClasses: [DiscountClass!]!
@@ -2686,7 +2715,9 @@ type DiscountCodeBxgy {
   status: DiscountStatus!
   tags: [String!]!
   title: String!
+  updatedAt: DateTime!
   usageLimit: Int
+  usesPerOrderLimit: Int
 }
 
 type DiscountCodeBxgyCreatePayload {
@@ -2724,20 +2755,25 @@ type DiscountCodeDeletePayload {
 }
 
 type DiscountCodeFreeShipping {
+  appliesOnOneTimePurchase: Boolean!
+  appliesOnSubscription: Boolean!
   appliesOncePerCustomer: Boolean!
   asyncUsageCount: Int!
   codes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountCodeSortKeys = ID, query: String, savedSearchId: ID): DiscountRedeemCodeConnection!
   codesCount: Count
   combinesWith: DiscountCombinesWith!
+  createdAt: DateTime!
   destinationSelection: DiscountShippingDestinationSelection!
   discountClasses: [DiscountClass!]!
   endsAt: DateTime
   maximumShippingPrice: MoneyV2
   minimumRequirement: DiscountMinimumRequirement
+  recurringCycleLimit: Int
   startsAt: DateTime!
   status: DiscountStatus!
   tags: [String!]!
   title: String!
+  updatedAt: DateTime!
   usageLimit: Int
 }
 
@@ -2768,6 +2804,7 @@ type DiscountCodeFreeShippingUpdatePayload {
 
 type DiscountCodeNode implements Node {
   codeDiscount: DiscountCode!
+  createdAt: DateTime!
   id: ID!
 }
 
@@ -2826,6 +2863,8 @@ type DiscountCountryAll {
 }
 
 type DiscountCustomerBuys {
+  isOneTimePurchase: Boolean!
+  isSubscription: Boolean!
   items: DiscountItems!
   value: DiscountCustomerBuysValue!
 }
@@ -2842,6 +2881,8 @@ input DiscountCustomerBuysValueInput {
 }
 
 type DiscountCustomerGets {
+  appliesOnOneTimePurchase: Boolean!
+  appliesOnSubscription: Boolean!
   items: DiscountItems!
   value: DiscountCustomerGetsValue!
 }
@@ -2959,6 +3000,7 @@ input DiscountMinimumSubtotalInput {
 }
 
 type DiscountNode implements Node {
+  createdAt: DateTime!
   discount: Discount!
   id: ID!
 }
@@ -3327,6 +3369,11 @@ interface DraftOrderWarning {
   errorCode: String!
   field: String!
   message: String!
+}
+
+type EditableProperty {
+  locked: Boolean!
+  reason: FormattedString
 }
 
 input EmailInput {
@@ -4079,17 +4126,22 @@ type InventoryDeactivatePayload {
 
 type InventoryItem implements Node {
   countryCodeOfOrigin: CountryCode
+  countryHarmonizedSystemCodes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): CountryHarmonizedSystemCodeConnection!
   createdAt: DateTime!
+  duplicateSkuCount: Int!
   harmonizedSystemCode: String
   id: ID!
+  inventoryHistoryUrl: URL
   inventoryLevel(locationId: ID!, includeInactive: Boolean = false): InventoryLevel
   inventoryLevels(includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryLevelConnection!
   legacyResourceId: UnsignedInt64!
   locationsCount: Count
   measurement: InventoryItemMeasurement!
+  provinceCodeOfOrigin: String
   requiresShipping: Boolean!
   sku: String
   tracked: Boolean!
+  trackedEditable: EditableProperty!
   unitCost: MoneyV2
   updatedAt: DateTime!
   variants(first: Int, after: String, last: Int, before: String): ProductVariantConnection
@@ -4136,6 +4188,7 @@ type InventoryItemUpdatePayload {
 type InventoryLevel implements Node {
   canDeactivate: Boolean!
   createdAt: DateTime!
+  deactivationAlert: String
   id: ID!
   isActive: Boolean!
   item: InventoryItem!
@@ -5063,6 +5116,7 @@ scalar JSON
 type Job {
   done: Boolean!
   id: ID!
+  query: QueryRoot
 }
 
 enum LengthUnit {
@@ -5892,10 +5946,13 @@ enum MediaWarningCode {
 }
 
 type Menu implements Node {
+  createdAt: DateTime!
   handle: String!
   id: ID!
+  isDefault: Boolean!
   items(limit: Int): [MenuItem!]!
   title: String!
+  translations(locale: String!, marketId: ID): [Translation!]!
 }
 
 type MenuConnection {
@@ -9606,9 +9663,12 @@ type ShopLocale {
 
 type ShopPolicy implements Node {
   body: HTML!
+  createdAt: DateTime!
   id: ID!
   title: String!
+  translations(locale: String!, marketId: ID): [Translation!]!
   type: ShopPolicyType!
+  updatedAt: DateTime!
   url: URL!
 }
 
@@ -10663,6 +10723,7 @@ enum TranslatableResourceType {
 type Translation {
   key: String!
   locale: String!
+  market: Market
   outdated: Boolean!
   updatedAt: DateTime
   value: String
@@ -10868,6 +10929,7 @@ type WebhookPubSubEndpoint {
 }
 
 type WebhookSubscription implements Node {
+  apiVersion: ApiVersion!
   callbackUrl: URL! @deprecated
   createdAt: DateTime!
   endpoint: WebhookSubscriptionEndpoint! @deprecated
@@ -10877,6 +10939,7 @@ type WebhookSubscription implements Node {
   includeFields: [String!]!
   legacyResourceId: UnsignedInt64!
   metafieldNamespaces: [String!]!
+  metafields: [WebhookSubscriptionMetafieldIdentifier!]!
   name: String
   topic: WebhookSubscriptionTopic!
   updatedAt: DateTime!
@@ -10919,6 +10982,11 @@ input WebhookSubscriptionInput {
   metafields: [HasMetafieldsMetafieldIdentifierInput!]
   name: String
   uri: String
+}
+
+type WebhookSubscriptionMetafieldIdentifier {
+  key: String!
+  namespace: String!
 }
 
 enum WebhookSubscriptionSortKeys {

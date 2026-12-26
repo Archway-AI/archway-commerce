@@ -458,14 +458,58 @@ describe("Admin inventory transfers and shipments", () => {
       unitCost: { amount: "7.25", currencyCode: "CAD" }, measurement: { weight: { value: 500, unit: "GRAMS" } },
     });
     assert.deepEqual((await gql(edit, args, write, key)).inventoryItemUpdate, result);
-    const rejected = await gql(edit, { id: large, input: { provinceCodeOfOrigin: "ON", sku: "PARTIAL" } });
+    const codes = [{ countryCode: "US", harmonizedSystemCode: "6109100010" }, { countryCode: "GB", harmonizedSystemCode: "6109100020" }];
+    const customs = await gql(edit, { id: large, input: {
+      provinceCodeOfOrigin: "ON", countryHarmonizedSystemCodes: [...codes, { countryCode: null, harmonizedSystemCode: "610990" }],
+    } });
+    assert.deepEqual(customs.inventoryItemUpdate.userErrors, []);
+    const details = `query($id:ID!, $after:String) {
+      inventoryItem(id:$id) { provinceCodeOfOrigin harmonizedSystemCode duplicateSkuCount trackedEditable { locked reason }
+        countryHarmonizedSystemCodes(first:1,after:$after) { nodes { countryCode harmonizedSystemCode } pageInfo { endCursor hasNextPage } }
+      }
+    }`;
+    const savedCustoms = (await gql(details, { id: large }, read)).inventoryItem;
+    const history = `query($id:ID!) { inventoryItem(id:$id) {
+      inventoryHistoryUrl
+      stocked: inventoryLevels(first:10,query:"inventory_item_id:12 AND created_at:>2000-01-01"){nodes{id}}
+      other: inventoryLevels(first:10,query:"inventory_item_id:11"){nodes{id}}
+      future: inventoryLevels(first:10,query:"updated_at:>2099-01-01"){nodes{id}}
+    }}`;
+    const previous = process.env.ARCHWAY_ADMIN_ORIGIN;
+    try {
+      process.env.ARCHWAY_ADMIN_ORIGIN = "https://admin.example.com";
+      const saved = (await gql(history, { id: large }, read)).inventoryItem;
+      assert.equal(saved.inventoryHistoryUrl, "https://admin.example.com/inventory/items/" + w.shop.B.id);
+      assert.ok(saved.stocked.nodes.length);
+      assert.deepEqual(saved.other.nodes, []);
+      assert.deepEqual(saved.future.nodes, []);
+      process.env.ARCHWAY_ADMIN_ORIGIN = "https://admin.example.com/path";
+      assert.equal((await gql(history, { id: large }, read)).inventoryItem.inventoryHistoryUrl, null);
+    } finally {
+      if (previous === undefined) delete process.env.ARCHWAY_ADMIN_ORIGIN;
+      else process.env.ARCHWAY_ADMIN_ORIGIN = previous;
+    }
+    assert.equal(savedCustoms.provinceCodeOfOrigin, "ON");
+    assert.equal(savedCustoms.harmonizedSystemCode, "610990");
+    assert.equal(savedCustoms.duplicateSkuCount, 0);
+    assert.deepEqual(savedCustoms.trackedEditable, { locked: false, reason: null });
+    const page = savedCustoms.countryHarmonizedSystemCodes;
+    assert.deepEqual(page.nodes, [codes[1]]);
+    assert.equal(page.pageInfo.hasNextPage, true);
+    const next = (await gql(details, { id: large, after: page.pageInfo.endCursor }, read)).inventoryItem;
+    assert.deepEqual(next.countryHarmonizedSystemCodes.nodes, [codes[0]]);
+    const rejected = await gql(edit, { id: large, input: { countryHarmonizedSystemCodes: [codes[0], codes[0]], sku: "PARTIAL" } });
     assert.ok(rejected.inventoryItemUpdate.userErrors.length);
     const view = `query($id:ID!) { inventoryItem(id:$id) { sku variants(first:1) { nodes { id } } locationsCount { count } } }`;
     const saved = (await gql(view, { id: large })).inventoryItem;
     assert.equal(saved.sku, "TEE-L");
     assert.deepEqual(saved.variants.nodes, [{ id: adminGid("ProductVariant", 12) }]);
     assert.ok(saved.locationsCount.count > 0);
-    const clear = (await gql(edit, { id: large, input: { cost: null, measurement: { weight: null } } })).inventoryItemUpdate;
+    const clear = (await gql(edit, { id: large, input: { cost: null, measurement: { weight: null }, provinceCodeOfOrigin: null, countryHarmonizedSystemCodes: [] } })).inventoryItemUpdate;
+    const reset = (await gql(details, { id: large })).inventoryItem;
+    assert.deepEqual(reset.countryHarmonizedSystemCodes.nodes, []);
+    assert.equal(reset.provinceCodeOfOrigin, null);
+    assert.equal(reset.harmonizedSystemCode, "610990");
     assert.equal(clear.inventoryItem.unitCost, null);
     assert.equal(clear.inventoryItem.measurement.weight, null);
   });

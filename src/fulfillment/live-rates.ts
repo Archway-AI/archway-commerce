@@ -41,6 +41,7 @@ export type PackLine = {
   widthMm?: number | null;
   heightMm?: number | null;
   hsCode?: string | null;
+  countryHsCodes?: Record<string, string>;
   countryOfOrigin?: string | null;
 };
 export type PackageSize = { lengthMm: number; widthMm: number; heightMm: number; emptyWeightGrams: number };
@@ -74,16 +75,19 @@ export function buildCheckoutParcels(lines: readonly PackLine[], defaultPackage:
   const packed: Packed = { parcels: [parcel] };
   const from = route?.origin.countryCode?.toUpperCase(), to = route?.destination.countryCode?.toUpperCase();
   if (from && to && from !== to) {
-    packed.customs = physical.map((line) => ({
-      description: (line.title.trim() || "Merchandise").slice(0, 100),
-      quantity: line.quantity,
-      weightGrams: Math.max(1, wholeGrams(line.weightGrams)),
-      // The unit as priced before discounts, in the cart's currency.
-      valueMinor: typeof line.unitMinor === "bigint" ? minorAsNumber(line.unitMinor) : line.unitMinor,
-      currency,
-      ...(line.hsCode ? { hsCode: line.hsCode } : {}),
-      ...(line.countryOfOrigin ? { countryOfOrigin: line.countryOfOrigin } : {}),
-    }));
+    packed.customs = physical.map((line) => {
+      const hsCode = line.countryHsCodes?.[to] ?? line.hsCode;
+      return {
+        description: (line.title.trim() || "Merchandise").slice(0, 100),
+        quantity: line.quantity,
+        weightGrams: Math.max(1, wholeGrams(line.weightGrams)),
+        // The unit as priced before discounts, in the cart's currency.
+        valueMinor: typeof line.unitMinor === "bigint" ? minorAsNumber(line.unitMinor) : line.unitMinor,
+        currency,
+        ...(hsCode ? { hsCode } : {}),
+        ...(line.countryOfOrigin ? { countryOfOrigin: line.countryOfOrigin } : {}),
+      };
+    });
   }
   return packed;
 }
@@ -130,12 +134,12 @@ export type CheckoutVariant = { id: string; title: string; product: { title: str
  * and the measurements and customs facts of the cart's variants.
  */
 async function readLiveFacts(db: Queryable, orgId: string, variantIds: string[]) {
-  const [row] = (await db.execute<{ origin: Record<string, string | null> | null; shop: Record<string, string | null> | null; pkg: PackageSize | null; dims: { id: string; lengthMm: number | null; widthMm: number | null; heightMm: number | null; hsCode: string | null; countryOfOrigin: string | null }[] | null }>(sql`select
+  const [row] = (await db.execute<{ origin: Record<string, string | null> | null; shop: Record<string, string | null> | null; pkg: PackageSize | null; dims: { id: string; lengthMm: number | null; widthMm: number | null; heightMm: number | null; hsCode: string | null; countryHsCodes: Record<string, string>; countryOfOrigin: string | null }[] | null }>(sql`select
     (select address from base.cm__locations where org_id = ${orgId} and active order by is_default desc, id limit 1) as origin,
     (select address from base.cm__shops where org_id = ${orgId}) as shop,
     (select json_build_object('lengthMm', length_mm, 'widthMm', width_mm, 'heightMm', height_mm, 'emptyWeightGrams', empty_weight_grams)
       from base.cm__packages where org_id = ${orgId} and is_default) as pkg,
-    (select json_agg(json_build_object('id', id, 'lengthMm', length_mm, 'widthMm', width_mm, 'heightMm', height_mm, 'hsCode', hs_code, 'countryOfOrigin', country_of_origin))
+    (select json_agg(json_build_object('id', id, 'lengthMm', length_mm, 'widthMm', width_mm, 'heightMm', height_mm, 'hsCode', hs_code, 'countryHsCodes', country_hs_codes, 'countryOfOrigin', country_of_origin))
       from base.cm__variants where org_id = ${orgId} and id = any(${sql.param(variantIds)}::uuid[])) as dims`)).rows;
   return row;
 }
@@ -170,7 +174,7 @@ export async function liveCheckoutShipping(
     const d = dims.get(l.variantId);
     return {
       title: [v.product.title, v.title === "Default Title" ? "" : v.title].filter(Boolean).join(" - "), quantity: l.quantity, unitMinor: l.unitMinor ?? BigInt(v.priceMinor),
-      requiresShipping: true, weightGrams: v.weightGrams, lengthMm: d?.lengthMm, widthMm: d?.widthMm, heightMm: d?.heightMm, hsCode: d?.hsCode, countryOfOrigin: d?.countryOfOrigin,
+      requiresShipping: true, weightGrams: v.weightGrams, lengthMm: d?.lengthMm, widthMm: d?.widthMm, heightMm: d?.heightMm, hsCode: d?.hsCode, countryHsCodes: d?.countryHsCodes, countryOfOrigin: d?.countryOfOrigin,
     };
   });
   const packed = buildCheckoutParcels(packLines, facts?.pkg ?? null, customsCurrency, { origin, destination });

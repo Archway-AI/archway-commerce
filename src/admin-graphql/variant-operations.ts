@@ -1,5 +1,6 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { assertKnownKeys, userError, variantInput } from "../admin/input.ts";
+import { customsCodes } from "./inventory-properties.ts";
 import { memberVersions, variantMembers } from "../admin/remove-unreferenced.ts";
 import { checkBatchSize, productMediaRows, reorderedMembers } from "../admin/variant-batches.ts";
 import { productOptions, productOptionValues, variants } from "../db/schema.ts";
@@ -18,7 +19,8 @@ type NewVariant = {
   barcodes?: { value: string; type?: string }[]; inventoryPolicy?: "DENY" | "CONTINUE";
   inventoryItem?: {
     sku?: string; tracked?: boolean; requiresShipping?: boolean; cost?: unknown;
-    harmonizedSystemCode?: string; countryCodeOfOrigin?: string;
+    harmonizedSystemCode?: string; countryCodeOfOrigin?: string; provinceCodeOfOrigin?: string;
+    countryHarmonizedSystemCodes?: { countryCode?: string | null; harmonizedSystemCode: string }[];
     measurement?: { weight?: { value: number; unit: string } };
   };
 };
@@ -94,7 +96,7 @@ async function createBody(ctx: AdminGraphqlCtx, productId: string, rows: Member[
     combinations.add(combination);
 
     const inv = item.inventoryItem ?? {};
-    assertKnownKeys(inv, ["sku", "tracked", "requiresShipping", "cost", "measurement", "countryCodeOfOrigin", "harmonizedSystemCode"], prefix + ".inventoryItem");
+    assertKnownKeys(inv, ["sku", "tracked", "requiresShipping", "cost", "measurement", "countryCodeOfOrigin", "harmonizedSystemCode", "countryHarmonizedSystemCodes", "provinceCodeOfOrigin"], prefix + ".inventoryItem");
     if (inv.measurement) assertKnownKeys(inv.measurement, ["weight"], prefix + ".inventoryItem.measurement");
     const weight = inv.measurement?.weight;
     if (weight && weight.value < 0) throw userError(400, [...path, "inventoryItem", "measurement", "weight"], "Weight cannot be negative", "INVALID_INPUT");
@@ -111,7 +113,8 @@ async function createBody(ctx: AdminGraphqlCtx, productId: string, rows: Member[
       sku: inv.sku, inventoryTracked: inv.tracked ?? undefined, requiresShipping: inv.requiresShipping ?? undefined,
       weightGrams: weight && weightToGrams(weight.value, weight.unit),
       costMinor: inv.cost == null ? undefined : minor(inv.cost, currency, [...path, "inventoryItem", "cost"]),
-      countryOfOrigin: inv.countryCodeOfOrigin ?? undefined, hsCode: inv.harmonizedSystemCode ?? undefined,
+      countryOfOrigin: inv.countryCodeOfOrigin ?? undefined, provinceOfOrigin: inv.provinceCodeOfOrigin ?? undefined,
+      ...customsCodes(inv, [...path, "inventoryItem"]),
     };
     variantInput(patch, { prefix });
     return { ...patch, mediaKind: asset?.kind };

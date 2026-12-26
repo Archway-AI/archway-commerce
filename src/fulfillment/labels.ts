@@ -217,7 +217,7 @@ async function shipmentOf(db: Queryable, orgId: string, order: typeof orders.$in
       : sql`select ol.product_title, ol.variant_title, coalesce(ol.edited_quantity, ol.quantity) as quantity, ol.unit_price_minor, ol.requires_shipping, ol.variant_id
           from base.cm__order_lines ol where ol.org_id = ${orgId} and ol.order_id = ${order.id}`;
   const pkgFilter = target.packageId ? sql`id = ${target.packageId}` : sql`is_default`;
-  type Line = { title: string; variantTitle: string; quantity: number; unitMinor: string; requiresShipping: boolean; weightGrams: number | null; lengthMm: number | null; widthMm: number | null; heightMm: number | null; hsCode: string | null; countryOfOrigin: string | null };
+  type Line = { title: string; variantTitle: string; quantity: number; unitMinor: string; requiresShipping: boolean; weightGrams: number | null; lengthMm: number | null; widthMm: number | null; heightMm: number | null; hsCode: string | null; countryHsCodes: Record<string, string>; countryOfOrigin: string | null };
   const [facts] = (await db.execute<{ origin: Record<string, string | null> | null; shop: Record<string, string | null> | null; pkg: PackageSize | null; lines: Line[] | null }>(sql`select
     (select address from base.cm__locations where org_id = ${orgId} and active order by is_default desc, id limit 1) as origin,
     (select address from base.cm__shops where org_id = ${orgId}) as shop,
@@ -225,7 +225,7 @@ async function shipmentOf(db: Queryable, orgId: string, order: typeof orders.$in
       from base.cm__packages where org_id = ${orgId} and ${pkgFilter}) as pkg,
     (select json_agg(json_build_object('title', l.product_title, 'variantTitle', l.variant_title, 'quantity', l.quantity, 'unitMinor', l.unit_price_minor::text,
         'requiresShipping', l.requires_shipping, 'weightGrams', v.weight_grams, 'lengthMm', v.length_mm, 'widthMm', v.width_mm, 'heightMm', v.height_mm,
-        'hsCode', v.hs_code, 'countryOfOrigin', v.country_of_origin))
+        'hsCode', v.hs_code, 'countryHsCodes', v.country_hs_codes, 'countryOfOrigin', v.country_of_origin))
       from (${lines}) l left join base.cm__variants v on v.org_id = ${orgId} and v.id = l.variant_id) as lines`)).rows;
   if (target.packageId && !facts?.pkg) throw new UserError(404, "package not found", { field: "packageId", code: "NOT_FOUND" });
   const shopOrigin = mailingAddress(facts?.origin ?? facts?.shop ?? null);
@@ -235,7 +235,7 @@ async function shipmentOf(db: Queryable, orgId: string, order: typeof orders.$in
   const route = target.direction === "return" ? { origin: buyer, destination: shopOrigin } : { origin: shopOrigin, destination: buyer };
   const packLines: PackLine[] = (facts?.lines ?? []).map((l) => ({
     title: [l.title, l.variantTitle === "Default Title" ? "" : l.variantTitle].filter(Boolean).join(" - "), quantity: l.quantity, unitMinor: BigInt(l.unitMinor),
-    requiresShipping: l.requiresShipping, weightGrams: l.weightGrams, lengthMm: l.lengthMm, widthMm: l.widthMm, heightMm: l.heightMm, hsCode: l.hsCode, countryOfOrigin: l.countryOfOrigin,
+    requiresShipping: l.requiresShipping, weightGrams: l.weightGrams, lengthMm: l.lengthMm, widthMm: l.widthMm, heightMm: l.heightMm, hsCode: l.hsCode, countryHsCodes: l.countryHsCodes, countryOfOrigin: l.countryOfOrigin,
   }));
   const packed = buildCheckoutParcels(packLines, facts?.pkg ?? null, order.currency, route);
   const parcel = target.parcel ?? packed?.parcels[0];

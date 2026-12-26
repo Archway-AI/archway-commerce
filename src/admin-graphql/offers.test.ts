@@ -25,7 +25,8 @@ const bxgy = `customerBuys { ${items} value { ... on DiscountQuantity { quantity
 function operations(method: "Code" | "Automatic", kind: "FreeShipping" | "Bxgy", arg: string) {
   const type = `Discount${method}${kind}`;
   const name = method.toLowerCase() + "Discount";
-  const node = `node: ${name}Node { id discount: ${name} { __typename ... on ${type} {
+  const node = `node: ${name}Node { id createdAt discount: ${name} { __typename ... on ${type} {
+    createdAt updatedAt ${kind === "FreeShipping" ? "appliesOnOneTimePurchase appliesOnSubscription" : "usesPerOrderLimit customerBuys { isSubscription isOneTimePurchase } customerGets { appliesOnSubscription appliesOnOneTimePurchase }"}
     title discountClasses status ${method === "Code" ? "codes(first: 1) { nodes { code } }" : ""}
     ${kind === "Bxgy" ? bxgy : shipping}
   } } } userErrors { code field message }`;
@@ -68,6 +69,19 @@ describe("Free shipping and buy-X-get-Y through Admin GraphQL", () => {
     const { result, errors } = await call(query, variables, ADMIN_TOKEN, key);
     assert.equal(errors, undefined, JSON.stringify(errors));
     assert.deepEqual(result.userErrors ?? [], []);
+    if (result.node) {
+      const { createdAt, discount } = result.node;
+      assert.equal(discount.createdAt, createdAt);
+      assert.ok(discount.updatedAt >= createdAt);
+      if (discount.customerBuys) {
+        assert.equal(discount.usesPerOrderLimit, null);
+        assert.equal(discount.customerBuys.isSubscription, true);
+        assert.equal(discount.customerBuys.isOneTimePurchase, true);
+      }
+      const target = discount.customerGets ?? discount;
+      assert.equal(target.appliesOnSubscription, true);
+      assert.equal(target.appliesOnOneTimePurchase, true);
+    }
     return result;
   }
 

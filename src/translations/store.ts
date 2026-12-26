@@ -56,6 +56,7 @@ const RESOURCES: Readonly<Record<TranslatableResourceType, Resource>> = {
     dynamic: `(select jsonb_object_agg(fd ->> 'key', r.fields -> (fd ->> 'key')) from base.cm__metaobject_definitions d
       cross join jsonb_array_elements(d.field_definitions) fd
       where d.org_id = r.org_id and d.id = r.definition_id and fd ->> 'type' in ('single_line_text_field', 'multi_line_text_field'))` },
+  menu: { table: "cm__menus", id: "r.id", label: "r.title", fields: [line("title", "title")] },
   menu_item: { table: "cm__menu_items", id: "r.id", label: "r.title", fields: [line("title", "title")] },
 };
 

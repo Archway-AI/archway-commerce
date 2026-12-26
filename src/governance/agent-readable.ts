@@ -74,6 +74,8 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "packages.kind": "one of box, envelope or soft_package (the database's CHECK names them), not words a person typed",
   // A variant's customs facts (db/0831): the catalogue's Harmonized System code and country of manufacture, held to digits and two letters by CHECKs.
   "variants.hs_code": CATALOGUE,
+  "variants.country_hs_codes": CATALOGUE,
+  "variants.province_of_origin": CATALOGUE,
   "variants.country_of_origin": CATALOGUE,
   "fulfillment_services.handle": SHOP_CONFIG,
   "fulfillment_services.name": SHOP_CONFIG,
@@ -108,6 +110,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "domains.verification_token": "the value of a public DNS TXT record (`_archway-verify.<host>`) that an owner publishes to prove they control a hostname: random, shows nothing of any customer, and gives no access",
   "domains.host": "a hostname of the shop, bound to it by the platform credential (cm.shop.domain_set) and shown by Settings > Domains: an address of the shop, not of a customer",
   "discount_codes.title": CATALOGUE,
+  "discount_codes.tags": LABEL,
   // Digital downloads (db/0890): the merchant's own product file, named, typed and digested by the merchant's upload. The buyer's link and token are never in a read.
   "digital_assets.filename": SHOP_CONFIG,
   "digital_assets.content_type": SHOP_CONFIG,
@@ -345,6 +348,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "fulfillments.tracking_number": "the carrier's tracking number (judgment call, see above)",
   "fulfillments.tracking_url": "the carrier's tracking link (judgment call, see above)",
   // A shipment of an inventory transfer (db/0896): the carrier's details for stock moving between the shop's own locations, about the stock and not about a person.
+  "inventory_shipments.barcode": "a stock transfer barcode identifying inventory in transit between shop locations",
   "inventory_shipments.tracking_number": "the carrier's tracking number for stock moving between the shop's own locations: about the stock, not a person",
   "inventory_shipments.tracking_company": "the carrier's name for stock moving between the shop's own locations: about the stock, not a person",
   "inventory_shipments.tracking_url": "the carrier's tracking link for stock moving between the shop's own locations: about the stock, not a person",

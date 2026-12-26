@@ -9,7 +9,7 @@ import { scopeDef } from "../apps/scopes.ts";
 import { appInstallations, apps, platformApps, webhookSubscriptions } from "../db/schema.ts";
 import { resolveTopic, SHOPIFY_ENUM } from "../events/shopify/topics.ts";
 import { topicEnum } from "../events/catalogue.ts";
-import { findSubscription, findVisibleSubscription, refuseDestinationChange, SubscriptionInvalid, subscriptionView, visibleTo } from "../events/webhooks.ts";
+import { WEBHOOK_API_VERSION, findSubscription, findVisibleSubscription, refuseDestinationChange, SubscriptionInvalid, subscriptionView, visibleTo } from "../events/webhooks.ts";
 import { personalFilter } from "../governance/pii.ts";
 import { countResult, type CountArgs } from "./connections.ts";
 import { evalSearch, matchDate, matchId, matchText, parseSearchQuery } from "./search.ts";
@@ -70,6 +70,8 @@ type Row = typeof webhookSubscriptions.$inferSelect;
 const subscriptionNode = (r: Row) => {
   const view = subscriptionView(r, true);
   return {
+    apiVersion: { handle: WEBHOOK_API_VERSION, displayName: WEBHOOK_API_VERSION, supported: true },
+    metafields: r.metafields,
     id: view.id, legacyResourceId: String(r.legacyId), topic: view.topic, format: view.format, includeFields: view.includeFields, metafieldNamespaces: view.metafieldNamespaces,
     endpoint: view.endpoint, callbackUrl: r.callbackUrl, uri: r.callbackUrl, filter: r.filter, name: r.name, createdAt: view.createdAt, updatedAt: view.updatedAt,
     // Not a field of Shopify's schema, so GraphQL never shows it; the REST routes (webhooks-rest.ts) read it from the node.
@@ -90,7 +92,7 @@ async function visibleSubscriptions(ctx: AdminGraphqlCtx): Promise<Row[]> {
 /** An app reads its own subscriptions whole (it made them, and each is visible only to it); a staff or agent key sees the address and filter only with the right to read personal data. */
 export const mayReadDestination = (ctx: AdminGraphqlCtx): boolean => ctx.canReadPii || ctx.credential.app !== undefined;
 
-type SubscriptionInputArgs = { uri?: string | null; format?: string | null; includeFields?: string[] | null; metafieldNamespaces?: string[] | null; filter?: string | null; name?: string | null };
+type SubscriptionInputArgs = { uri?: string | null; format?: string | null; includeFields?: string[] | null; metafieldNamespaces?: string[] | null; metafields?: { namespace?: string | null; key: string }[] | null; filter?: string | null; name?: string | null };
 
 export const appQueryResolvers: Record<string, Resolver> = {
   currentAppInstallation: (_p, _a, ctx) => installationNode(ctx),
@@ -133,7 +135,7 @@ export const appMutationResolvers: Record<string, Resolver> = {
       topic: args.topic,
       webhookSubscription: {
         callbackUrl: input.uri ?? undefined, format: input.format ?? undefined,
-        includeFields: input.includeFields ?? undefined, metafieldNamespaces: input.metafieldNamespaces ?? undefined,
+        includeFields: input.includeFields ?? undefined, metafieldNamespaces: input.metafieldNamespaces ?? undefined, metafields: input.metafields ?? undefined,
         filter: input.filter ?? undefined, name: input.name ?? undefined,
       },
     };
@@ -159,6 +161,7 @@ export const appMutationResolvers: Record<string, Resolver> = {
     if (input.uri !== undefined) sent.callbackUrl = input.uri;
     if (input.includeFields !== undefined) sent.includeFields = input.includeFields;
     if (input.metafieldNamespaces !== undefined) sent.metafieldNamespaces = input.metafieldNamespaces;
+    if (input.metafields !== undefined) sent.metafields = input.metafields;
     if (input.filter !== undefined) sent.filter = input.filter;
     if (input.name !== undefined) sent.name = input.name;
     if (input.format !== undefined && input.format !== null) sent.format = input.format;

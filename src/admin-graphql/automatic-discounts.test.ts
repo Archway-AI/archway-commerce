@@ -68,6 +68,23 @@ describe("Automatic discounts and shared discount queries", () => {
     return (await installApp(tx, w.shop.orgId, app.id, scopes, { display: "test", keyId: null }, { merge: false })).token!.token;
   });
 
+  test("automatic receipts and generic nodes agree on creation and revision dates", async () => {
+    const fields = "createdAt updatedAt customerGets { appliesOnOneTimePurchase appliesOnSubscription }";
+    const created = (await ok(`mutation($input:DiscountAutomaticBasicInput!) {
+      result:discountAutomaticBasicCreate(automaticBasicDiscount:$input) {
+        automaticDiscountNode { id createdAt automaticDiscount { ... on DiscountAutomaticBasic { ${fields} } } }
+        ${errors}
+      }
+    }`, { input: { ...base, title: "Dates", startsAt: "2090-01-01T00:00:00Z" } })).result.automaticDiscountNode;
+    assert.equal(created.createdAt, created.automaticDiscount.createdAt);
+    assert.equal(created.createdAt, created.automaticDiscount.updatedAt);
+    const generic = (await ok(`query($id:ID!) { result:discountNode(id:$id) {
+      id createdAt discount { ... on DiscountAutomaticBasic { ${fields} } }
+    } }`, { id: created.id })).result;
+    assert.deepEqual(generic, { id: created.id, createdAt: created.createdAt, discount: created.automaticDiscount });
+    await ok(remove, { id: created.id });
+  });
+
   const make = async (changes: Json) => (await ok(create, { input: { ...base, ...changes } })).result.automaticDiscountNode.id as string;
   const native = (id: string) => getDiscount(w.t.db, w.shop.orgId, id.split("/").at(-1)!);
   const savings = async () => {
@@ -259,7 +276,11 @@ describe("Automatic discounts and shared discount queries", () => {
     assert.deepEqual(nodes.result, [{ id, __typename: "DiscountAutomaticNode" }, { id: codeId, __typename: "DiscountCodeNode" }]);
     assert.deepEqual((await ok(page, { q: "tag:VIP" })).result.nodes, []);
     assert.equal((await ok(count, { q: "tag_not:VIP" })).result.count, (await ok(count, {})).result.count);
-    for (const args of [{ key: "CREATED_AT" }, { q: "unsupported:VIP" }, { q: "starts_at:nope" }, { key: "ID", after: first.pageInfo.endCursor }]) {
+    const chronological = (await ok(page, { q, key: "CREATED_AT", first: 1 })).result;
+    assert.equal(chronological.nodes[0].id, id);
+    assert.equal((await ok(page, { q, key: "CREATED_AT", after: chronological.pageInfo.endCursor })).result.nodes[0].id, codeId);
+    assert.equal((await ok(count, { q: "title:week* created_at:>2000-01-01 updated_at:<2100-01-01" })).result.count, 2);
+    for (const args of [{ key: "RELEVANCE" }, { q: "unsupported:VIP" }, { q: "starts_at:nope" }, { key: "ID", after: first.pageInfo.endCursor }]) {
       assert.equal((await call(page, args)).errors?.[0].extensions.code, "BAD_USER_INPUT");
     }
   });

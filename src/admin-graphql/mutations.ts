@@ -22,6 +22,7 @@ import { GovernanceError } from "../governance/port.ts";
 import type { Params } from "../governance/port.ts";
 import { governed, shownBody } from "../governance/run.ts";
 import type { ExecResult, Governed } from "../governance/run.ts";
+import { customsCodes } from "./inventory-properties.ts";
 import { activationInput, inventoryItemInput, ADJUST_REASONS, QUANTITY_NAMES } from "../inventory/input.ts";
 import { manualAmount } from "../orders/manual-payment.ts";
 import { RefundError, checkRefund, parseStoredRefundParams, refuseReplacementCard, suggestRefund, unrefundedShipping } from "../orders/refund.ts";
@@ -438,13 +439,14 @@ async function changeOrderStatus(ctx: AdminGraphqlCtx, id: string, action: "cm.o
 }
 
 function inventoryPatch(input: Record<string, unknown>, currency: string): Params {
-  const patch: Params = {};
+  const patch: Params = customsCodes(input, ["input"]);
   for (const [key, value] of Object.entries(input)) {
     switch (key) {
       case "tracked": patch.inventoryTracked = value; break;
       case "sku": case "requiresShipping": patch[key] = value; break;
       case "countryCodeOfOrigin": patch.countryOfOrigin = value; break;
-      case "harmonizedSystemCode": patch.hsCode = value; break;
+      case "provinceCodeOfOrigin": patch.provinceOfOrigin = value; break;
+      case "harmonizedSystemCode": case "countryHarmonizedSystemCodes": break;
       case "measurement": {
         const weight = (value as { weight?: { value: number; unit: string } | null } | null)?.weight;
         if (weight === undefined) throw userError(400, ["input", key], "Specify a weight or clear it with weight: null", "INVALID");

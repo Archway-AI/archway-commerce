@@ -3,8 +3,9 @@ import { WriteError } from "../admin/input.ts";
 import { POLICY_TYPES, policyInput } from "../content/blog.ts";
 import { storefrontOrigin } from "../content/common.ts";
 import { shopPolicies } from "../db/schema.ts";
-import { gid } from "../format.ts";
+import { gid, iso } from "../format.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
+import { contentTranslations } from "./translations.ts";
 import { parseTypedGid } from "./gids.ts";
 import { mapWriteError, runGoverned } from "./mutations.ts";
 
@@ -12,16 +13,19 @@ type PolicyType = keyof typeof POLICY_TYPES;
 type Row = typeof shopPolicies.$inferSelect;
 const types = new Map(Object.entries(POLICY_TYPES).map(([name, policy]) => [policy.kind, name]));
 
-function policyNode(ctx: AdminGraphqlCtx, row: Row) {
+function policyNode(ctx: AdminGraphqlCtx, row: Row, translated = contentTranslations(ctx)) {
+  const id = gid("ShopPolicy", row.legacyId);
   return {
-    __typename: "ShopPolicy", id: gid("ShopPolicy", row.legacyId), body: row.bodyHtml, title: row.title, type: types.get(row.kind),
+    __typename: "ShopPolicy", id, body: row.bodyHtml, title: row.title, type: types.get(row.kind),
+    createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt), translations: translated(id),
     url: () => new URL("/policies/" + row.handle, storefrontOrigin(ctx.orgId)).href,
   };
 }
 
 export async function policiesForShop(ctx: AdminGraphqlCtx) {
   const rows = await ctx.db.select().from(shopPolicies).where(eq(shopPolicies.orgId, ctx.orgId)).orderBy(asc(shopPolicies.legacyId));
-  return rows.map((row) => policyNode(ctx, row));
+  const translated = contentTranslations(ctx);
+  return rows.map((row) => policyNode(ctx, row, translated));
 }
 
 export async function resolveShopPolicyNode(ctx: AdminGraphqlCtx, rawId: string) {

@@ -117,7 +117,7 @@ test("Shopify record imports preview, update by source ID and converge without a
       { kind: "blog", ref: "migration-blog", sourceId: "gid://shopify/Blog/1899", data: { handle: "migration-blog", title: "Migration Blog" } },
       { kind: "article", ref: "migration-article", sourceId: "1899", data: { blogRef: "gid://shopify/Blog/1899", handle: "migration-article",
         title: "Migration Article", body: "<p>Content</p>", summary: "Summary", isPublished: true, publishedAt: "2025-01-01T00:00:00Z", tags: ["news"], author: "Author", image: null } },
-      { kind: "menu", ref: "migration-menu", sourceId: "gid://shopify/Menu/1899", data: { handle: "migration-menu", title: "Migration Menu",
+      { kind: "menu", ref: "migration-menu", sourceId: "gid://shopify/Menu/1899", data: { handle: "migration-menu", title: "Migration Menu", isDefault: true, createdAt: "2024-02-29T12:30:00Z",
         items: [{ type: "ARTICLE", title: "Article", resourceId: "gid://shopify/Article/1899", url: null, tags: [], items: [] }] } },
       { kind: "inventory", ref: "migration-stock", sourceId: null, data: { productHandle: "migration-tee", variantRef: "gid://shopify/ProductVariant/1899",
         sku: "MIGRATION-TEE", options: [], location: "Imported Warehouse", locationId: "gid://shopify/Location/1899", onHand: 7 } },
@@ -151,6 +151,9 @@ test("Shopify record imports preview, update by source ID and converge without a
     const imported = await runImport(drafts, { ...options, dryRun: false });
     assert.deepEqual(imported.errors, []);
     assert.ok(imported.items.every(({ action, kind }) => action === (kind === "productMetafield" ? "update" : "create")), JSON.stringify(imported.items));
+    const importedMenu = await shop.one<{ is_default: boolean; created_at: Date }>("select is_default, created_at from base.cm__menus where org_id=$1 and handle='migration-menu'", [shop.orgId]);
+    assert.equal(importedMenu.is_default, true);
+    assert.equal(importedMenu.created_at.toISOString(), "2024-02-29T12:30:00.000Z");
     assert.equal((await shop.one("select published from base.cm__pages where org_id=$1 and handle='migration-page'", [shop.orgId])).published, false);
     assert.equal((await shop.one("select balance_minor from base.cm__gift_cards where org_id=$1 and last_characters='P1L0'", [shop.orgId])).balance_minor, "400");
     assert.equal((await shop.one("select on_hand from base.cm__inventory_levels l join base.cm__locations p on (p.org_id,p.id)=(l.org_id,l.location_id) where l.org_id=$1 and p.name='Imported Warehouse'", [shop.orgId])).on_hand, 7);

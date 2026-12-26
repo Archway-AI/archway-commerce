@@ -113,6 +113,7 @@ export async function insertVariant(tx: Tx, orgId: string, productId: string, pa
     weightGrams: patch.weightGrams, inventoryPolicy: patch.inventoryPolicy, costMinor: patch.costMinor,
     mediaId: patch.mediaId ?? null,
     lengthMm: patch.lengthMm, widthMm: patch.widthMm, heightMm: patch.heightMm, hsCode: patch.hsCode, countryOfOrigin: patch.countryOfOrigin,
+    provinceOfOrigin: patch.provinceOfOrigin, countryHsCodes: patch.countryHsCodes,
   }).returning();
   await tx.insert(variantOptionValues).values(picks.map((p) => ({ orgId, variantId: row.id, optionId: p.optionId, optionValueId: p.valueId })));
   return row;

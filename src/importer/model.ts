@@ -59,7 +59,7 @@ type ExtraData = {
     blogRef: string; handle: string; title: string; body: string; summary: string; isPublished: boolean; publishedAt: string | null;
     tags: string[]; author: string; image: SourceImage | null;
   };
-  menu: { handle: string; title: string; items: MenuItemDraft[] };
+  menu: { handle: string; title: string; items: MenuItemDraft[]; isDefault?: boolean; createdAt?: string };
   redirect: { path: string; target: string };
   inventory: {
     productHandle: string | null; variantRef: string | null; sku: string | null;

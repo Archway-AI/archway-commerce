@@ -5,7 +5,7 @@ import { paramsDigest } from "../governance/canonical.ts";
 import { automaticNode } from "./automatic-discounts.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import {
-  DISCOUNT_CODES, discountErrors, discountItems, discountNodeOf, discountTerms, getTargets, percentOff,
+  DISCOUNT_CODES, discountErrors, discountItems, discountNodeOf, discountReceipt, discountTerms, getTargets, percentOff,
   type DiscountInput, type DiscountView, type ItemInput, type Targets,
 } from "./discount-metafields.ts";
 import { parseMoneyToMinor, parseTypedGid } from "./gids.ts";
@@ -172,7 +172,7 @@ function mutation(key: Offer) {
       const params = prior?.graphqlDigest === graphqlDigest ? prior : { graphqlDigest, ...await plan(ctx, key, args) };
       const done = await runGoverned(ctx, action, params, { field, allowedCodes: DISCOUNT_CODES });
       if (!done.ok) return failure(done.userErrors);
-      const saved = done.result.body as DiscountView;
+      const saved = discountReceipt(done);
       return { [result]: automatic ? automaticNode(saved) : discountNodeOf(saved), userErrors: [] };
     } catch (error) {
       const errors = mapWriteError(error, error instanceof WriteError && error.status === 404 ? ["id"] : field, DISCOUNT_CODES);

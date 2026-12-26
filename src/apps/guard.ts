@@ -128,6 +128,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   InventoryShipmentSetTrackingUserError: OPEN, InventoryShipmentSetBarcodeUserError: OPEN,
   InventoryShipmentCreateInTransitUserError: OPEN,
   InventoryShipmentCreateUserError: OPEN, InventoryShipmentMarkInTransitUserError: OPEN, InventoryShipmentReceiveUserError: OPEN,
+  EditableProperty: INVENTORY_ITEM, CountryHarmonizedSystemCode: INVENTORY_ITEM,
   InventoryItem: INVENTORY_ITEM, InventoryItemMeasurement: INVENTORY_ITEM, InventoryLevel: INVENTORY_ITEM, InventoryQuantity: INVENTORY,
   InventoryAdjustmentGroup: INVENTORY, InventoryChange: INVENTORY,
   Location: LOCATIONS, LocationAddress: LOCATIONS,
@@ -154,7 +155,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   Shop: OPEN, Domain: OPEN, ShopAddress: OPEN, CurrencyFormats: OPEN, MailingAddress: OPEN, Image: OPEN, SEO: OPEN, Attribute: OPEN, SelectedOption: OPEN, Weight: OPEN,
   MoneyV2: OPEN, MoneyBag: OPEN, Count: OPEN, PageInfo: OPEN,
   App: OPEN, AppInstallation: OPEN, AccessScope: OPEN,
-  WebhookSubscription: OPEN, WebhookHttpEndpoint: OPEN, WebhookEventBridgeEndpoint: OPEN, WebhookPubSubEndpoint: OPEN,
+  WebhookSubscription: OPEN, WebhookSubscriptionMetafieldIdentifier: OPEN, WebhookHttpEndpoint: OPEN, WebhookEventBridgeEndpoint: OPEN, WebhookPubSubEndpoint: OPEN,
   ApiVersion: OPEN, QueryRoot: OPEN, Mutation: OPEN, Job: OPEN,
   // Bulk operations (db/0894) and their staged uploads: open, because what an operation reads or writes is checked field by field against the
   // caller's scopes when it is submitted (src/bulk-operations/inner.ts), and the worker runs it with no more than those scopes.

@@ -60,6 +60,36 @@ describe("Admin code discount lifecycle", () => {
     return cart.pricing.discountMinor;
   };
 
+  test("discount dates follow edits, not usage, and replay keeps the receipt's own dates", async () => {
+    const input = {
+      code: "DATED", title: "Dated", startsAt: "2020-01-01T00:00:00Z",
+      customerGets: { value: { percentage: 0.2 } },
+    };
+    const receipt = `codeDiscountNode { id createdAt codeDiscount { ... on DiscountCodeBasic {
+      createdAt updatedAt customerGets { appliesOnSubscription appliesOnOneTimePurchase }
+    } } }`;
+    const add = `mutation($input: DiscountCodeBasicInput!) { result: discountCodeBasicCreate(basicCodeDiscount:$input) { ${receipt} ${errors} } }`;
+    const edit = `mutation($id:ID!) { result: discountCodeBasicUpdate(id:$id,basicCodeDiscount:{title:"Revised"}) { ${receipt} ${errors} } }`;
+    const key = crypto.randomUUID();
+    const first = (await ok(add, { input }, key)).result.codeDiscountNode;
+    const { id, createdAt } = first;
+    assert.ok(Date.parse(createdAt) > Date.parse(input.startsAt));
+    assert.equal(first.codeDiscount.createdAt, createdAt);
+    assert.equal(first.codeDiscount.updatedAt, createdAt);
+    assert.deepEqual(first.codeDiscount.customerGets, { appliesOnSubscription: true, appliesOnOneTimePurchase: true });
+    await w.t.db.update(discountCodes).set({ usedCount: 2 }).where(eq(discountCodes.id, id.split("/").at(-1)!));
+    assert.equal((await read(id)).updatedAt, createdAt);
+    const revised = (await ok(edit, { id })).result.codeDiscountNode;
+    assert.equal(revised.createdAt, createdAt);
+    assert.ok(revised.codeDiscount.updatedAt > createdAt);
+    assert.deepEqual((await ok(add, { input }, key)).result.codeDiscountNode, first);
+    const page = await call(`{ result:discountNodes(first:5,query:"code:DATED",sortKey:UPDATED_AT) {
+      nodes { id createdAt discount { ... on DiscountCodeBasic { createdAt updatedAt } } }
+    } }`, {});
+    assert.equal(page.errors, undefined);
+    assert.deepEqual(page.result.nodes, [{ id, createdAt, discount: { createdAt, updatedAt: revised.codeDiscount.updatedAt } }]);
+  });
+
   test("partial edits, pausing, resuming and deletion change actual cart prices and replay their original receipts", async () => {
     const id = await make("MAY", { usageLimit: 8 });
     assert.equal(await savings("MAY"), 500n);

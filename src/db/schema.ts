@@ -211,6 +211,8 @@ export const shopPolicies = base.table(
     title: text("title").notNull(),
     handle: text("handle").notNull(),
     bodyHtml: text("body_html").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
     version: integer("version").notNull().default(1),
   },
   (t) => [
@@ -400,6 +402,10 @@ export const variants = base.table(
     heightMm: integer("height_mm"),
     /** db/0831: the Harmonized System code for a customs declaration (4 to 12 digits, dotted groups allowed), or null. */
     hsCode: text("hs_code"),
+    countryHsCodes: jsonb("country_hs_codes").$type<Record<string, string>>().notNull().default(sql`'{}'::jsonb`),
+    provinceOfOrigin: text("province_of_origin"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
     /** db/0831: the ISO 3166 alpha-2 country the variant was made in, upper case, or null. */
     countryOfOrigin: text("country_of_origin"),
     /** db/0284: cost per item in minor units (Shopify InventoryItem.unitCost); null when not entered. */
@@ -604,6 +610,8 @@ export const locations = base.table(
 export const inventoryLevels = base.table(
   "cm__inventory_levels",
   {
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
     orgId: uuid("org_id").notNull(),
     variantId: uuid("variant_id").notNull(),
     locationId: uuid("location_id").notNull(),
@@ -903,6 +911,8 @@ export const discountCodes = base.table(
     code: text("code"),
     title: text("title"),
     tags: text("tags").array().notNull().default(sql`'{}'`),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
     method: text("method").$type<"code" | "automatic">().notNull().default("code"),
     kind: text("kind").$type<DiscountKind>().notNull(),
     class: text("class").$type<"product" | "order" | "shipping">().notNull().default("order"),
@@ -2674,6 +2684,8 @@ export const menus = base.table(
     legacyId: bigint("legacy_id", { mode: "bigint" }).notNull(),
     handle: text("handle").notNull(),
     title: text("title").notNull(),
+    createdAt: ts("created_at").defaultNow(),
+    isDefault: boolean("is_default").notNull().default(false),
     updatedAt: ts("updated_at").notNull().defaultNow(),
     version: integer("version").notNull().default(1),
   },
@@ -4211,6 +4223,7 @@ export const emailSuppressions = base.table(
 // ---- Doors for apps and agents (db/0017_doors.sql) ----------------------------------------------
 
 /** An app's subscription to one outbox topic. The signing secret is derived from a server key and the row's id, so none is stored. */
+export type WebhookMetafield = { namespace: string; key: string };
 export const webhookSubscriptions = base.table(
   "cm__webhook_subscriptions",
   {
@@ -4222,6 +4235,7 @@ export const webhookSubscriptions = base.table(
     format: text("format").$type<"JSON">().notNull().default("JSON"),
     includeFields: text("include_fields").array().notNull().default(sql`'{}'`),
     metafieldNamespaces: text("metafield_namespaces").array().notNull().default(sql`'{}'`),
+    metafields: jsonb("metafield_identifiers").$type<WebhookMetafield[]>().notNull().default(sql`'[]'::jsonb`),
     createdAt: ts("created_at").notNull().defaultNow(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
     /** db/0025: since when every delivery has failed; null while the last one succeeded. */
@@ -6016,7 +6030,7 @@ export const postPurchaseOffers = base.table(
   ],
 );
 
-export const TRANSLATABLE_RESOURCE_TYPES = ["product", "product_variant", "collection", "page", "article", "shop_policy", "metaobject", "menu_item"] as const;
+export const TRANSLATABLE_RESOURCE_TYPES = ["product", "product_variant", "collection", "page", "article", "shop_policy", "metaobject", "menu", "menu_item"] as const;
 export type TranslatableResourceType = (typeof TRANSLATABLE_RESOURCE_TYPES)[number];
 
 export const translations = base.table(

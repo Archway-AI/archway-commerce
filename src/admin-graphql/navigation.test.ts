@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { eq } from "drizzle-orm";
 import { createApp, installApp } from "../apps/store.ts";
 import { seedShop } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
-import { products } from "../db/schema.ts";
+import { markets, menus, products, shopPolicies } from "../db/schema.ts";
 import { gid } from "../format.ts";
 import { createKey } from "../governance/keys.ts";
 import { setLogSink } from "../ops/log.ts";
 import { ADMIN_TOKEN, world, type Json, type World } from "../subscriptions/test-support.ts";
 
 const errors = "userErrors { field message code }";
-const tree = "id title handle items { id title type url resourceId items { id title items { id title } } }";
+const tree = "id title handle createdAt isDefault items { id title type url resourceId items { id title items { id title } } }";
 const createMenu = `mutation($items: [MenuItemCreateInput!]!) {
   menuCreate(handle: "navigation", title: "Main", items: $items) { menu { ${tree} } ${errors} }
 }`;
@@ -72,6 +73,8 @@ describe("Admin navigation and catalog values", () => {
     assert.deepEqual(result.userErrors, []);
     assert.deepEqual((await gql(createMenu, args, navigation, "nav-create")).menuCreate, result);
     const { id, items } = result.menu;
+    assert.equal(result.menu.isDefault, false);
+    assert.ok(Number.isFinite(Date.parse(result.menu.createdAt)));
     assert.equal(items[1].resourceId, product.resourceId);
     assert.equal(items[1].items[0].items[0].title, "Home");
     const moved = { ...link, id: items[1].items[0].id };
@@ -80,6 +83,7 @@ describe("Admin navigation and catalog values", () => {
     assert.deepEqual(edited.userErrors, []);
     assert.equal(edited.menu.items[0].id, moved.id);
     assert.equal(edited.menu.handle, "navigation");
+    assert.equal(edited.menu.createdAt, result.menu.createdAt);
     assert.ok((await gql(updateMenu, { id, items: [moved, moved] })).menuUpdate.userErrors.length);
     assert.ok((await gql(updateMenu, { id, items: [{ ...moved, id: gid("MenuItem", 999999) }] })).menuUpdate.userErrors.length);
     for (const bad of [
@@ -106,6 +110,59 @@ describe("Admin navigation and catalog values", () => {
     const denied = (await gql(remove, { id })).menuDelete;
     assert.equal(denied.userErrors[0].code, "PENDING_APPROVAL", JSON.stringify(denied));
     assert.equal((await gql(remove, { id }, ADMIN_TOKEN)).menuDelete.deletedMenuId, id);
+  });
+
+  test("default menus retain identity, protect the handle and translate their title by market", async () => {
+    const orgId = w.shop.orgId;
+    const id = gid("Menu", 812);
+    await w.t.db.insert(menus).values([
+      { orgId, id: randomUUID(), legacyId: 812n, handle: "primary", title: "Main", isDefault: true, createdAt: new Date("2020-01-01Z") },
+      { orgId, id: randomUUID(), legacyId: 811n, handle: "secondary", title: "Other", createdAt: null, updatedAt: new Date("2021-01-01Z") },
+    ]);
+    await w.t.db.insert(markets).values({
+      orgId, id: randomUUID(), legacyId: 1n, handle: "ca", name: "Canada", isPrimary: true,
+      currency: "CAD", languages: ["EN", "FR"], defaultLanguage: "EN",
+    });
+    const change = 'mutation($id: ID!) { menuUpdate(id: $id, handle: "changed", title: "Edited", items: []) { userErrors { field } } }';
+    assert.deepEqual((await gql(change, { id }, ADMIN_TOKEN)).menuUpdate.userErrors, [{ field: ["handle"] }]);
+    const remove = 'mutation($id: ID!) { menuDelete(id: $id) { userErrors { code } } }';
+    assert.equal((await gql(remove, { id }, ADMIN_TOKEN)).menuDelete.userErrors[0].code, "UNABLE_TO_DELETE_DEFAULT_MENU");
+    const list = '{ translatableResources(first: 2, resourceType: MENU) { nodes { resourceId translatableContent { key digest } } } }';
+    const nodes = (await gql(list, {}, ADMIN_TOKEN)).translatableResources.nodes;
+    const title = nodes.find((r: Json) => r.resourceId === id).translatableContent[0];
+    assert.equal(title.key, "title");
+    const register = `mutation($id: ID!, $input: [TranslationInput!]!) {
+      translationsRegister(resourceId: $id, translations: $input) { translations { market { id } } userErrors { message } }
+    }`;
+    const entry = { locale: "fr", key: "title", value: "Accueil", translatableContentDigest: title.digest };
+    const global = (await gql(register, { id, input: [entry] }, ADMIN_TOKEN)).translationsRegister;
+    assert.deepEqual(global.userErrors, []);
+    assert.deepEqual(global.translations, [{ market: null }]);
+    const french = await w.storefront('query @inContext(language: FR) { menu(handle: "primary") { title } }');
+    assert.equal(french.json.errors, undefined);
+    assert.equal(french.json.data.menu.title, entry.value);
+    const scoped = { ...entry, value: "Départ", marketId: gid("Market", 1) };
+    const saved = (await gql(register, { id, input: [scoped] }, ADMIN_TOKEN)).translationsRegister;
+    assert.deepEqual(saved.translations, [{ market: { id: scoped.marketId } }]);
+    const query = `{ menus(first: 2, sortKey: CREATED_AT, query: "created_at:<2022-01-01") {
+      nodes { id isDefault createdAt translations(locale: "fr") { value outdated }
+        local: translations(locale: "fr", marketId: "gid://shopify/Market/1") { value market { id } }
+      }
+    } }`;
+    assert.equal((await post(query, {}, navigation)).errors[0].extensions.code, "ACCESS_DENIED");
+    const found = (await gql(query, {}, ADMIN_TOKEN)).menus.nodes;
+    assert.deepEqual(found, [
+      { id, isDefault: true, createdAt: "2020-01-01T00:00:00Z", translations: [{ value: "Accueil", outdated: false }],
+        local: [{ value: "Départ", market: { id: scoped.marketId } }] },
+      { id: gid("Menu", 811), isDefault: false, createdAt: "2021-01-01T00:00:00Z", translations: [], local: [] },
+    ]);
+    assert.deepEqual((await gql(query, {}, outsider)).menus.nodes, []);
+    for (const node of found) {
+      const saved = (await gql(updateMenu, { id: node.id, items: [] }, ADMIN_TOKEN)).menuUpdate;
+      assert.deepEqual(saved.userErrors, []);
+      assert.equal(saved.menu.createdAt, node.createdAt);
+    }
+    assert.equal((await gql(query, {}, ADMIN_TOKEN)).menus.nodes[0].translations[0].outdated, true);
   });
 
   test("redirect queries, pagination, partial update, loop refusal and delete replay", async () => {
@@ -143,7 +200,7 @@ describe("Admin navigation and catalog values", () => {
   test("shop policies use scoped merchant writes, sanitize rich text and expose the saved node", async () => {
     const update = `mutation($body: String!) {
       shopPolicyUpdate(shopPolicy: { type: SHIPPING_POLICY, body: $body }) {
-        shopPolicy { id type title body url } ${errors}
+        shopPolicy { id type title body url createdAt updatedAt } ${errors}
       }
     }`;
     const variables = { body: "<p>Ships Friday</p><script>forbidden()</script>" };
@@ -152,12 +209,31 @@ describe("Admin navigation and catalog values", () => {
     assert.deepEqual(saved.userErrors, []);
     const { id, body, url } = saved.shopPolicy;
     assert.equal(body, "<p>Ships Friday</p>");
+    assert.ok(Number.isFinite(Date.parse(saved.shopPolicy.createdAt)));
+    assert.equal(saved.shopPolicy.createdAt, saved.shopPolicy.updatedAt);
     assert.match(url, /\/policies\/shipping-policy$/);
     const query = "query($id: ID!) { node(id: $id) { ... on ShopPolicy { body } } shop { shopPolicies { id } } }";
     const read = await gql(query, { id }, ADMIN_TOKEN);
     assert.equal(read.node.body, body);
     assert.ok(read.shop.shopPolicies.some((p: Json) => p.id === id));
     assert.equal((await gql(query, { id }, outsider)).node, null);
+    const source = 'query($id: ID!) { translatableResource(resourceId: $id) { translatableContent { key digest } } }';
+    const fields = (await gql(source, { id }, ADMIN_TOKEN)).translatableResource.translatableContent;
+    const register = `mutation($id: ID!, $input: [TranslationInput!]!) {
+      translationsRegister(resourceId: $id, translations: $input) { userErrors { message } }
+    }`;
+    const input = [{ locale: "fr", key: "body", value: "<p>Vendredi</p>", translatableContentDigest: fields.find((f: Json) => f.key === "body").digest }];
+    assert.deepEqual((await gql(register, { id, input }, ADMIN_TOKEN)).translationsRegister.userErrors, []);
+    const localized = '{ shop { shopPolicies { id translations(locale: "fr") { value outdated } } } }';
+    const translation = async () => (await gql(localized, {}, ADMIN_TOKEN)).shop.shopPolicies.find((p: Json) => p.id === id).translations;
+    assert.deepEqual(await translation(), [{ value: "<p>Vendredi</p>", outdated: false }]);
+    await w.t.db.update(shopPolicies).set({ createdAt: new Date("2020-01-01Z"), updatedAt: new Date("2020-01-02Z") }).where(eq(shopPolicies.orgId, w.shop.orgId));
+    const unchanged = (await gql(update, { body }, ADMIN_TOKEN)).shopPolicyUpdate.shopPolicy;
+    assert.equal(unchanged.updatedAt, "2020-01-02T00:00:00Z");
+    const changed = (await gql(update, { body: "Ships Sunday" }, ADMIN_TOKEN)).shopPolicyUpdate.shopPolicy;
+    assert.equal(changed.createdAt, unchanged.createdAt);
+    assert.ok(Date.parse(changed.updatedAt) > Date.parse(unchanged.updatedAt));
+    assert.deepEqual(await translation(), [{ value: "<p>Vendredi</p>", outdated: true }]);
     assert.equal((await gql(update, { body: "" }, ADMIN_TOKEN)).shopPolicyUpdate.shopPolicy, null);
   });
 

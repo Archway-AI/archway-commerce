@@ -1,8 +1,8 @@
 const common = ["tags", "title", "startsAt", "endsAt", "combinesWith"];
 const code = ["appliesOncePerCustomer", "usageLimit"];
-const output = [...common, "status", "asyncUsageCount", "discountClasses"];
+const output = [...common, "createdAt", "updatedAt", "status", "asyncUsageCount", "discountClasses"];
 const codeOutput = [...output, ...code, "codes", "codesCount"];
-const shipping = ["minimumRequirement", "destinationSelection", "maximumShippingPrice"];
+const shipping = ["appliesOnOneTimePurchase", "appliesOnSubscription", "minimumRequirement", "destinationSelection", "maximumShippingPrice"];
 const bxgy = ["customerBuys", "customerGets"];
 
 export const offerFields = {
@@ -12,13 +12,13 @@ export const offerFields = {
     "discountCodeBxgyCreate", "discountCodeBxgyUpdate",
     "discountAutomaticBxgyCreate", "discountAutomaticBxgyUpdate",
   ],
-  DiscountCodeFreeShipping: [...codeOutput, ...shipping],
+  DiscountCodeFreeShipping: [...codeOutput, ...shipping, "recurringCycleLimit"],
   DiscountAutomaticFreeShipping: [...output, ...shipping],
   DiscountCountries: ["countries"],
   DiscountCountryAll: ["allCountries"],
-  DiscountCodeBxgy: [...codeOutput, ...bxgy],
-  DiscountAutomaticBxgy: [...output, ...bxgy],
-  DiscountCustomerBuys: ["items", "value"],
+  DiscountCodeBxgy: [...codeOutput, ...bxgy, "usesPerOrderLimit"],
+  DiscountAutomaticBxgy: [...output, ...bxgy, "usesPerOrderLimit"],
+  DiscountCustomerBuys: ["items", "value", "isOneTimePurchase", "isSubscription"],
   DiscountQuantity: ["quantity"],
   DiscountOnQuantity: ["quantity", "effect"],
 } as const;

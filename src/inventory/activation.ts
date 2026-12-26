@@ -72,18 +72,21 @@ async function trackedItem(db: Queryable, orgId: string, variantId: string) {
   return item;
 }
 
-export async function removableLocations(db: Queryable, orgId: string, variantId: string) {
+export async function deactivationAlerts(db: Queryable, orgId: string, variantId: string) {
   const item = await trackedItem(db, orgId, variantId);
-  const eligible = new Set<string>();
-  if (item.bundle || !item.tracked) return eligible;
   const rows = await state(db, orgId, variantId, []);
   const active = rows.filter(row => row.active && row.level);
-  if (active.length > 1) {
-    for (const row of active) {
-      if (!row.managed && row.level && !removalBlock(row.level, row)) eligible.add(row.id);
-    }
+  const alerts = new Map<string, string | null>();
+  for (const row of rows) {
+    if (!row.level) continue;
+    let reason = removalBlock(row.level, row)?.[1] ?? null;
+    if (item.bundle || !item.tracked) reason = "Only individually tracked items can change locations.";
+    else if (!row.active) reason = "The location is inactive.";
+    else if (row.managed) reason = "This location belongs to a fulfillment service.";
+    else if (!reason && active.length <= 1) reason = "Keep at least one active location.";
+    alerts.set(row.id, reason);
   }
-  return eligible;
+  return alerts;
 }
 
 export async function activationPlan(db: Queryable, orgId: string, inventoryItemId: string, updates: Update[]) {

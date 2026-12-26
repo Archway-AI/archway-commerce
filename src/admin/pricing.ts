@@ -32,6 +32,7 @@ async function queue(tx: Tx, orgId: string, topic: string, payload: Record<strin
 
 export const discountView = (d: DiscountRow) => ({
   id: d.id, version: d.version, method: d.method, code: d.code, title: d.title, tags: d.tags, kind: d.kind, class: d.class,
+  createdAt: d.createdAt.toISOString(), updatedAt: d.updatedAt.toISOString(),
   combinesWith: { product: d.combinesWithProduct, order: d.combinesWithOrder, shipping: d.combinesWithShipping },
   percentOff: d.percentOff, amountOffMinor: str(d.amountOffMinor), currency: d.currency,
   minSubtotalMinor: d.minSubtotalMinor.toString(), minQuantity: d.minQuantity,
@@ -61,7 +62,7 @@ async function withCurrency<T extends { minSubtotalMinor: bigint; currency: stri
 }
 
 /** Checks a whole discount, as it will be stored. The database's CHECKs say the same; this says it in words. */
-type DiscountValues = Omit<DiscountRow, "orgId" | "id" | "version" | "usedCount">;
+type DiscountValues = Omit<DiscountRow, "orgId" | "id" | "version" | "usedCount" | "createdAt" | "updatedAt">;
 function validateValues(d: DiscountValues) {
   if (d.method === "code") {
     if (!d.code) throw new WriteError(400, "code is required for a discount code");
@@ -192,7 +193,7 @@ export async function updateDiscount(tx: Tx, orgId: string, id: string, expected
   } as DiscountRow;
   const stored = await withCurrency(tx, orgId, next);
   await validateDiscounts(tx, orgId, [stored]);
-  const { orgId: _o, id: _i, version: _v, usedCount: _u, ...values } = stored;
+  const { orgId: _o, id: _i, version: _v, usedCount: _u, createdAt: _created, updatedAt: _updated, ...values } = stored;
   const [row] = await tx.update(discountCodes).set({
     ...values,
     ...(settingCap && shardExtra > 0 ? { usedCount: firstUsed } : {}),

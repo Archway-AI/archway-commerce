@@ -7,7 +7,7 @@ import { ruleSetOf, setCollectionRules } from "../catalog/collection-rules.ts";
 import {
   createMetaobject, createMetaobjectDefinition, metaobjectDefinitionInput, metaobjectInput, updateMetaobject, updateMetaobjectDefinition,
 } from "../content/data.ts";
-import { array, handle, int, str } from "../content/input.ts";
+import { array, bool, handle, int, str } from "../content/input.ts";
 import { parseReferenceGid } from "../content/values.ts";
 import { createMenu, menuInput, readMenus, updateMenu, type MenuItem } from "../content/menus.ts";
 import * as cm from "../db/schema.ts";
@@ -156,11 +156,16 @@ export const importMenu: Handler = async (c, body) => {
   const t = cm.menus;
   const handleKey = handle(body.handle);
   const items = await convertMenuItems(c, body.items);
-  const patch = menuInput({ ...body, items });
+  const createdAt = body.createdAt == null ? undefined : new Date(str(body.createdAt, "createdAt"));
+  if (createdAt && !Number.isFinite(createdAt.getTime())) throw new WriteError(400, "Invalid menu createdAt");
+  const isDefault = bool(body.isDefault, "isDefault");
+  const patch = { ...menuInput({ ...body, items }), createdAt, isDefault };
   required(patch.title, "title");
   const existing = await findRecord(c, (where) => c.db.select().from(t).where(and(eq(t.orgId, c.orgId), where)).limit(1), t.id, eq(t.handle, handleKey));
   const [menu] = existing ? await readMenus(c.db, c.orgId, { id: existing.id }) : [];
-  const changed = !existing || menu.title !== patch.title || menu.handle !== patch.handle || !isDeepStrictEqual(menuShape(menu.items), importedMenuShape(items));
+  const changed = !existing || (isDefault === true && !existing.isDefault)
+    || (createdAt !== undefined && existing.createdAt?.getTime() !== createdAt.getTime())
+    || menu.title !== patch.title || menu.handle !== patch.handle || !isDeepStrictEqual(menuShape(menu.items), importedMenuShape(items));
   return saveRecord(c, existing, changed, (tx) => existing ? updateMenu(tx, c.orgId, existing.id, existing.version, patch) : createMenu(tx, c.orgId, patch));
 };
 

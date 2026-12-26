@@ -13,7 +13,7 @@ import { resolveShipmentEvent, shipmentEvents } from "./shipments.ts";
 import { shipmentLocationScope } from "./shipment-scopes.ts";
 import { resolveDraftOrderNode } from "./draft-orders.ts";
 import { resolveEditorialNode } from "./editorial.ts";
-import { canDeactivateLevel } from "./inventory-activation.ts";
+import { deactivationAlert } from "./inventory-activation.ts";
 import { resolveDeliveryNode } from "./delivery-profiles.ts";
 import { inventoryProperties, levelQuantity } from "./inventory-properties.ts";
 import { policiesForShop, resolveShopPolicyNode } from "./shop-policies.ts";
@@ -330,22 +330,37 @@ export function locationNode(ctx: AdminGraphqlCtx, loc: LocationRow) {
         .innerJoin(variants, and(eq(variants.orgId, inventoryLevels.orgId), eq(variants.id, inventoryLevels.variantId)))
         .where(and(eq(inventoryLevels.orgId, ctx.orgId), eq(inventoryLevels.locationId, loc.id)))
         .orderBy(asc(variants.legacyId));
-      return paginate("InventoryLevel", rows, (r) => `${r.level.locationId}:${r.variant.legacyId}`, args, (r) =>
+      const expr = parseSearchQuery(args.query);
+      const visible = rows.filter(({ level, variant }) => matchesLevel(expr, level, variant));
+      return paginate("InventoryLevel", visible, (r) => `${r.level.locationId}:${r.variant.legacyId}`, args, (r) =>
         inventoryLevelNode(ctx, r.level, r.variant, loc),
       );
     },
   };
 }
 
+function matchesLevel(expr: ReturnType<typeof parseSearchQuery>, level: InventoryLevelRow, variant: VariantRow) {
+  return evalSearch(expr, level, (row, field, op, value) => {
+    switch (field) {
+      case "id": return matchId(derivedLegacyId(row.locationId), row.locationId, value, "InventoryLevel", op);
+      case "inventory_item_id": return matchId(variant.legacyId, variant.id, value, "InventoryItem", op);
+      case "created_at": return matchDate(row.createdAt, op, value);
+      case "updated_at": return matchDate(row.updatedAt, op, value);
+      default: return false;
+    }
+  }, (_, value, prefix) => matchText(variant.sku, value, prefix));
+}
+
 export function inventoryLevelNode(ctx: AdminGraphqlCtx, level: InventoryLevelRow, variant: VariantRow, loc: LocationRow) {
-  const nowIso = iso(new Date());
+  const alert = () => deactivationAlert(ctx, level);
   return {
     __typename: "InventoryLevel",
     id: inventoryLevelGid(level.locationId, variant.legacyId),
-    createdAt: nowIso,
-    updatedAt: nowIso,
+    createdAt: iso(level.createdAt),
+    updatedAt: iso(level.updatedAt),
     isActive: loc.active,
-    canDeactivate: () => loc.active && variant.inventoryTracked && canDeactivateLevel(ctx, level),
+    canDeactivate: async () => (await alert()) === null,
+    deactivationAlert: alert,
     location: () => locationNode(ctx, loc),
     item: () => inventoryItemNode(ctx, variant),
     quantities: ({ names }: { names: string[] }) =>
@@ -357,7 +372,7 @@ export function inventoryLevelNode(ctx: AdminGraphqlCtx, level: InventoryLevelRo
           id: adminGid("InventoryQuantity", derivedLegacyId(`${level.locationId}:${variant.id}:${k}`)),
           name: k,
           quantity,
-          updatedAt: null,
+          updatedAt: iso(level.updatedAt),
         };
       }),
   };
@@ -384,8 +399,25 @@ export function inventoryItemNode(ctx: AdminGraphqlCtx, v: VariantRow) {
     sku: v.sku,
     tracked: v.inventoryTracked,
     requiresShipping: v.requiresShipping,
-    createdAt: async () => iso((await loadProduct())?.createdAt ?? new Date(0)),
-    updatedAt: async () => iso((await loadProduct())?.updatedAt ?? new Date(0)),
+    createdAt: iso(v.createdAt),
+    updatedAt: iso(v.updatedAt),
+    trackedEditable: { locked: false, reason: null },
+    inventoryHistoryUrl: () => {
+      const origin = process.env.ARCHWAY_ADMIN_ORIGIN;
+      const parsed = origin && URL.parse(origin);
+      return parsed && parsed.protocol === "https:" && parsed.origin === origin
+        ? new URL(`/inventory/items/${v.id}`, parsed).href : null;
+    },
+    duplicateSkuCount: async () => {
+      if (!v.sku) return 0;
+      const duplicates = await once(ctx, "duplicate-sku-counts", async () => {
+        const rows = await ctx.db.select({ sku: variants.sku, count: sql<number>`(count(*) - 1)::int` })
+          .from(variants).where(and(eq(variants.orgId, ctx.orgId), sql`${variants.sku} is not null`))
+          .groupBy(variants.sku).having(sql`count(*) > 1`);
+        return new Map(rows.map(row => [row.sku, row.count]));
+      });
+      return duplicates.get(v.sku) ?? 0;
+    },
     measurement: {
       __typename: "InventoryItemMeasurement",
       id: adminGid("InventoryItemMeasurement", v.legacyId),
@@ -393,6 +425,13 @@ export function inventoryItemNode(ctx: AdminGraphqlCtx, v: VariantRow) {
     },
     countryCodeOfOrigin: v.countryOfOrigin?.trim() ?? null,
     harmonizedSystemCode: v.hsCode,
+    provinceCodeOfOrigin: v.provinceOfOrigin,
+    countryHarmonizedSystemCodes: (args: PageArgs) => {
+      const rows = Object.keys(v.countryHsCodes).sort().map(countryCode => ({
+        countryCode, harmonizedSystemCode: v.countryHsCodes[countryCode],
+      }));
+      return paginate("CountryHarmonizedSystemCode", rows, row => row.countryCode, args);
+    },
     unitCost: v.costMinor == null ? null : money(v.costMinor, v.currency.trim()),
     locationsCount: async () => countResult((await loadLevels()).length, {}),
     variants: async (args: PageArgs) => {
@@ -401,7 +440,9 @@ export function inventoryItemNode(ctx: AdminGraphqlCtx, v: VariantRow) {
     },
     inventoryLevels: async (args: PageArgs & { includeInactive?: boolean | null; query?: string | null }) => {
       const rows = await loadLevels(args.includeInactive);
-      return paginate("InventoryLevel", rows, (r) => `${r.level.locationId}:${v.legacyId}`, args, (r) =>
+      const expr = parseSearchQuery(args.query);
+      const visible = rows.filter(({ level }) => matchesLevel(expr, level, v));
+      return paginate("InventoryLevel", visible, (r) => `${r.level.locationId}:${v.legacyId}`, args, (r) =>
         inventoryLevelNode(ctx, r.level, v, r.loc),
       );
     },
@@ -1677,6 +1718,8 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
           if (field === "sku") return matchText(item.sku, value, prefix, !prefix);
           if (field === "tracked") return matchBool(item.inventoryTracked, value);
           if (field === "requires_shipping") return matchBool(item.requiresShipping, value);
+          if (field === "created_at") return matchDate(item.createdAt, op, value);
+          if (field === "updated_at") return matchDate(item.updatedAt, op, value);
           if (field === "id") return matchId(item.legacyId, item.id, value, "InventoryItem", op);
           return false;
         },

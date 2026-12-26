@@ -1,7 +1,33 @@
+import { userError } from "../admin/input.ts";
 import { eq, sql } from "drizzle-orm";
 import { inventoryAdjustments as changes, inventoryLevels as levels, inventoryReservations } from "../db/schema.ts";
 import { BUCKET_NAMES, BUCKETS, quantityNamed } from "../inventory/ledger.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
+
+export function customsCodes(input: { harmonizedSystemCode?: unknown; countryHarmonizedSystemCodes?: unknown }, path: string[]) {
+  let hsCode = input.harmonizedSystemCode;
+  const entries = input.countryHarmonizedSystemCodes;
+  const countryHsCodes: Record<string, string> = {};
+  if (Array.isArray(entries)) {
+    for (const [index, { countryCode, harmonizedSystemCode }] of entries.entries()) {
+      const field = [...path, "countryHarmonizedSystemCodes", index];
+      if (countryCode == null) {
+        if (hsCode !== undefined) throw userError(400, field, "Specify only one global customs code", "INVALID");
+        hsCode = harmonizedSystemCode;
+      } else {
+        if (Object.hasOwn(countryHsCodes, countryCode)) throw userError(400, field, "Specify each country once", "INVALID");
+        if (!/^[A-Z]{2}$/.test(countryCode) || !/^[0-9]{6,13}$/.test(harmonizedSystemCode)) {
+          throw userError(400, field, "Specify a country and a 6 to 13 digit customs code", "INVALID");
+        }
+        countryHsCodes[countryCode] = harmonizedSystemCode;
+      }
+    }
+  }
+  if (hsCode != null && (typeof hsCode !== "string" || !/^[0-9]{6,12}$/.test(hsCode))) {
+    throw userError(400, [...path, "harmonizedSystemCode"], "Specify a 6 to 12 digit global customs code", "INVALID");
+  }
+  return { ...(hsCode === undefined ? {} : { hsCode }), ...(entries === undefined ? {} : { countryHsCodes }) };
+}
 
 const components = ["available", "committed", "reserved", ...BUCKET_NAMES];
 const quantities = ["on_hand", ...components, "incoming"];
