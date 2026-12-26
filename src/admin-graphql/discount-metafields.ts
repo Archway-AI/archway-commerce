@@ -6,6 +6,7 @@ import { assertKnownKeys, fieldPath, UserError, WriteError } from "../admin/inpu
 import type { Fields } from "../admin/input.ts";
 import { discountInput } from "../admin/pricing-input.ts";
 import { getDiscount } from "../admin/pricing.ts";
+import { normalizeValue } from "../content/values.ts";
 import { governedMetafieldParams } from "../content/data.ts";
 import { withOrderMetafieldValues } from "../content/order-metafield-values.ts";
 import type { setMetafields } from "../content/data.ts";
@@ -436,9 +437,6 @@ async function metafieldBody(ctx: AdminGraphqlCtx, inputs: MetafieldInput[]) {
   const metafields = [];
   for (const [index, input] of inputs.entries()) {
     const path = [...metafieldsPath, String(index)];
-    if (Object.hasOwn(input, "compareDigest")) {
-      throw new UserError(400, "compareDigest is unsupported", { field: [...path, "compareDigest"], code: "INVALID_COMPARE_DIGEST" });
-    }
     if (input.namespace == null) {
       throw new UserError(400, "An explicit namespace is required", { field: [...path, "namespace"], code: "BLANK" });
     }
@@ -448,7 +446,7 @@ async function metafieldBody(ctx: AdminGraphqlCtx, inputs: MetafieldInput[]) {
     const [ownerType, lookup] = entry;
     const row = await lookup(ctx, input.ownerId);
     if (!row) throw new UserError(404, "Metafield owner not found", { field: [...path, "ownerId"] });
-    metafields.push({ ownerType, ownerId: row.id, namespace: input.namespace, key: input.key, value: input.value, type: input.type ?? undefined });
+    metafields.push({ ownerType, ownerId: row.id, namespace: input.namespace, key: input.key, value: input.value, type: input.type ?? undefined, compareDigest: input.compareDigest });
   }
   return governedMetafieldParams(ctx.orgId, { metafields });
 }
@@ -539,7 +537,12 @@ export const discountMetafieldMutationResolvers = {
       if (!done.ok) return { metafields: null, userErrors: metafieldErrors(done.userErrors) };
       // A run shows an order's value once (done.result.once); a replay of the same request has only the stored result, which keeps none: the caller sent it again.
       const result = (done.result.once ?? done.result.body) as Awaited<ReturnType<typeof setMetafields>>;
-      return { metafields: result.metafields.map((m, i) => metafieldNode(m.value === null ? { ...m, value: metafields[i].value } : m)), userErrors: [] };
+      const observedAt = done.request.firstRunAt ?? done.request.createdAt;
+      const nodes = result.metafields.map((m, i) => metafieldNode({
+        ...m, orgId: ctx.orgId, value: m.value ?? normalizeValue(m.type, metafields[i].value),
+        createdAt: m.createdAt ?? observedAt, updatedAt: m.updatedAt ?? observedAt,
+      }));
+      return { metafields: nodes, userErrors: [] };
     } catch (error) {
       const errors = mapWriteError(error, metafieldsPath, METAFIELD_CODES);
       if (!errors) throw error;

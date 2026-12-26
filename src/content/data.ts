@@ -1,6 +1,7 @@
 // Custom data: metafield definitions and values, metaobject definitions and entries, and the files references can point at.
 // Reads serve the Storefront API; writes serve the admin API and run in the caller's transaction.
 import { randomUUIDv7 } from "node:crypto";
+import { keyedDigest } from "../shop/secrets.ts";
 import { and, asc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Queryable, Tx } from "../db/client.ts";
@@ -174,7 +175,23 @@ export function metafieldInput(raw: unknown, at: string) {
 }
 export type MetafieldInput = ReturnType<typeof metafieldInput>;
 /** A metafield to set: one the admin routes write, or a private order/customer metafield. */
-export type MetafieldSetInput = Omit<MetafieldInput, "ownerType"> & { ownerType: MetafieldInput["ownerType"] | "ORDER" | "CUSTOMER" };
+export type MetafieldSetInput = Omit<MetafieldInput, "ownerType"> & {
+  ownerType: MetafieldInput["ownerType"] | "ORDER" | "CUSTOMER";
+  compareDigest?: string | null;
+};
+
+export function metafieldDigest(orgId: string, row: { id: string; type: string; value: string }) {
+  return keyedDigest(orgId, "metafield-compare", [row.id, row.type, row.value]);
+}
+
+function precondition(m: Record<string, unknown>, index: number) {
+  const digest = m.compareDigest;
+  if (digest === undefined) return {};
+  if (digest !== null && (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) {
+    throw userError(400, ["metafields", index, "compareDigest"], "Invalid compare digest", "INVALID_COMPARE_DIGEST");
+  }
+  return { compareDigest: digest };
+}
 export type MetafieldDeleteInput = Omit<MetafieldInput, "ownerType" | "value" | "type"> & { ownerType: MetafieldInput["ownerType"] | "CUSTOMER" };
 /** The `metafields` array of a set or delete request (at most 25 identifiers). */
 export const metafieldInputs = (body: Record<string, unknown>) => (array(body.metafields, "metafields", 25) ?? []).map((m, i) => metafieldInput(m, `metafields[${i}]`));
@@ -197,10 +214,10 @@ export function governedMetafieldParams(orgId: string, body: Record<string, unkn
     const at = `metafields[${i}]`;
     const m = object(raw, at);
     const isPrivate = m.ownerType === "CUSTOMER" || (opts.allowOrder !== false && m.ownerType === "ORDER");
-    if (!isPrivate) return metafieldInput(m, at);
+    if (!isPrivate) return { ...metafieldInput(m, at), ...precondition(m, i) };
     const value = str(m.value, `${at}.value`, { max: 5_000_000, empty: true });
     orderValues.push(value);
-    return { ownerType: m.ownerType as "ORDER" | "CUSTOMER", ...metafieldFields(m, at), ...orderValueStub(orgId, value) };
+    return { ownerType: m.ownerType as "ORDER" | "CUSTOMER", ...metafieldFields(m, at), ...precondition(m, i), ...orderValueStub(orgId, value) };
   });
   return { body: { metafields }, orderValues };
 }
@@ -213,12 +230,12 @@ export function governedMetafieldInputs(orgId: string, body: Record<string, unkn
   return (array(body.metafields, "metafields", 25) ?? []).map((raw, i) => {
     const at = `metafields[${i}]`;
     const m = object(raw, at);
-    if (m.ownerType !== "ORDER" && m.ownerType !== "CUSTOMER") return metafieldInput(m, at);
+    if (m.ownerType !== "ORDER" && m.ownerType !== "CUSTOMER") return { ...metafieldInput(m, at), ...precondition(m, i) };
     const value = carriedOrderValue(orgId, m.valueDigest);
     if (value === undefined) {
       throw userError(409, ["metafields", i, "value"], `${at}.value was not kept with the request (private metafield values are never stored): send the call again`, "INVALID");
     }
-    return { ownerType: m.ownerType, ...metafieldFields(m, at), value };
+    return { ownerType: m.ownerType, ...metafieldFields(m, at), ...precondition(m, i), value };
   });
 }
 
@@ -562,7 +579,7 @@ export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetI
   const defs = await readMetafieldDefinitions(tx, orgId);
   const budget = regexBudget(); // one time limit for every pattern match of the call
   const seen = new Set<string>();
-  const written: { id: string; legacyId: number; ownerType: string; ownerId: string; namespace: string; key: string; type: string; value: string; version: number }[] = [];
+  const written: { id: string; legacyId: number; ownerType: string; ownerId: string; namespace: string; key: string; type: string; value: string; version: number; createdAt: string; updatedAt: string }[] = [];
   const productIds = new Set<string>();
   const collectionIds = new Set<string>();
   const pageIds = new Set<string>();
@@ -594,12 +611,23 @@ export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetI
     if (input.ownerType === "COLLECTION") collectionIds.add(input.ownerId);
     if (input.ownerType === "PAGE") pageIds.add(input.ownerId);
     const [legacyId] = await allocateLegacyIds(tx, orgId);
-    const [row] = await tx.insert(cm.metafields).values({ orgId, id: randomUUIDv7(), legacyId, ownerType: input.ownerType, ownerId: input.ownerId, namespace: input.namespace, key: input.key, type, value })
-      .onConflictDoUpdate({
-        target: [cm.metafields.orgId, cm.metafields.ownerType, cm.metafields.ownerId, cm.metafields.namespace, cm.metafields.key],
-        set: { type, value, updatedAt: sql`now()`, version: sql`${cm.metafields.version} + 1` },
-      }).returning();
-    written.push({ id: row.id, legacyId: Number(row.legacyId), ownerType: row.ownerType, ownerId: row.ownerId, namespace: row.namespace, key: row.key, type: row.type, value: row.value, version: row.version });
+    const stale = () => userError(409, ["metafields", i, "compareDigest"], "The metafield changed. Read it again before writing.", "STALE_OBJECT");
+    const m = cm.metafields;
+    if (input.compareDigest != null) {
+      const [prior] = await tx.select({ id: m.id, type: m.type, value: m.value }).from(m).where(and(
+        eq(m.orgId, orgId), eq(m.ownerType, input.ownerType), eq(m.ownerId, input.ownerId), eq(m.namespace, input.namespace), eq(m.key, input.key),
+      )).for("update");
+      if (!prior || metafieldDigest(orgId, prior) !== input.compareDigest) throw stale();
+    }
+    const insert = tx.insert(m).values({ orgId, id: randomUUIDv7(), legacyId, ownerType: input.ownerType, ownerId: input.ownerId, namespace: input.namespace, key: input.key, type, value });
+    const target = [m.orgId, m.ownerType, m.ownerId, m.namespace, m.key];
+    // Null requires an absent row. An omitted digest allows the usual unconditional upsert.
+    const [row] = await (input.compareDigest === null ? insert.onConflictDoNothing({ target }) : insert.onConflictDoUpdate({
+      target, set: { type, value, updatedAt: sql`clock_timestamp()`, version: sql`${m.version} + 1` },
+    })).returning();
+    if (!row) throw stale();
+    written.push({ id: row.id, legacyId: Number(row.legacyId), ownerType: row.ownerType, ownerId: row.ownerId, namespace: row.namespace,
+      key: row.key, type: row.type, value: row.value, version: row.version, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() });
   }
   await queueOwnerEvents(tx, orgId, productIds, collectionIds, pageIds);
   return { metafields: written };

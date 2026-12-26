@@ -311,7 +311,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   DiscountRedeemCodeBulkCreation: ["id", "createdAt", "done", "codesCount", "importedCount", "failedCount", "codes", "discountCode"],
   DiscountRedeemCodeBulkCreationCode: ["code", "discountRedeemCode", "errors"],
   DiscountCombinesWith: ["orderDiscounts", "productDiscounts", "shippingDiscounts"],
-  Metafield: ["id", "namespace", "key", "type", "value", "ownerType", "legacyResourceId"],
+  Metafield: ["id", "namespace", "key", "type", "value", "ownerType", "legacyResourceId", "compareDigest", "createdAt", "updatedAt", "sizeInBytes", "jsonValue"],
   // Contracts retain the agreed unit price. There are no scheduled price changes on native lines.
   SubscriptionContract: [
     "app",

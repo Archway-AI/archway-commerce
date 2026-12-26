@@ -198,6 +198,21 @@ export function referencedGids(type: string, value: string): string[] {
   try { const items = JSON.parse(value); return Array.isArray(items) ? items.filter((x): x is string => typeof x === "string") : []; } catch { return []; }
 }
 
+// Preserve number tokens across the GraphQL JSON scalar and the HTTP serializer.
+const { rawJSON } = JSON as JSON & { rawJSON(value: string): object };
+export function jsonValue(type: string, value: string | null) {
+  if (value === null || value === "[redacted]") return value;
+  if (type === "boolean") return value === "true";
+  if (type === "number_decimal" || type === "number_integer") return rawJSON(value.replace(/^(-?)0+(?=\d)/, "$1"));
+  if (type.startsWith("list.") || ["json", "rich_text_field", "money", "weight", "dimension", "volume", "rating", "link"].includes(type)) {
+    const parsed = JSON.parse(value, (_key, item, context?: { source?: string }) =>
+      typeof item === "number" && context?.source && String(item) !== context.source ? rawJSON(context.source) : item);
+    // JSON null is a valid scalar payload even for a non-null GraphQL field.
+    return parsed === null ? rawJSON("null") : parsed;
+  }
+  return value;
+}
+
 /** Every value a filter could match on: a list type's items, any other type's whole value. */
 export function filterValues(type: string, value: string): string[] {
   const parsed = parseType(type);

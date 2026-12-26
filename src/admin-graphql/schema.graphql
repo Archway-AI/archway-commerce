@@ -6073,12 +6073,17 @@ enum MenuUpdateUserErrorCode {
 }
 
 type Metafield implements Node {
+  compareDigest: String!
+  createdAt: DateTime!
   id: ID!
+  jsonValue: JSON!
   key: String!
   legacyResourceId: UnsignedInt64!
   namespace: String!
   ownerType: MetafieldOwnerType!
+  sizeInBytes: Int!
   type: String!
+  updatedAt: DateTime!
   value: String!
 }
 

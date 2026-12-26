@@ -21,6 +21,10 @@ Add `--nested` to check each matching operation through its reachable input and 
 
 A clear result means the active fields were present in the schema. To check behavior, send the selection to the local endpoint, verify scopes, persist a change and read it back. Test payment and fulfillment integrations separately.
 
+## Conditional metafield writes
+
+For a product, variant, collection or order, read `metafield(namespace: "custom", key: "color") { compareDigest }` with the other fields you need. Send the returned string in the corresponding `metafieldsSet` input to update only that value. Send an explicit `null` to create only when absent. Omit the input to write unconditionally. A stale value rolls back the full batch. Read the latest value and make a new decision before retrying. Digests are opaque and local to the shop. A key change or a restart without a persistent key can require a fresh read.
+
 ## Storefront and checkout
 
 - [Pickup locations](local-pickup.md) expose availability and pickup estimates for stores that opt in. Choosing a delivery option and reserving stock are separate steps.

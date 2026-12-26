@@ -2,6 +2,7 @@
 // types are never resolved by handle, type, global ID, or connection.
 import { and, count, eq, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
+import { jsonValue } from "../content/values.ts";
 import { UserError } from "../admin/input.ts";
 import { displayName, readMetaobjects } from "../content/data.ts";
 import type { MetaobjectDefinition, MetaobjectRow } from "../content/data.ts";
@@ -58,17 +59,6 @@ function definitionNode(ctx: AdminGraphqlCtx, def: MetaobjectDefinition, entries
       return row.n;
     }),
   };
-}
-
-function jsonValue(type: string, value: string | null) {
-  if (value === null) return null;
-  if (type === "boolean") return value === "true";
-  if (type === "number_integer") return Number.isSafeInteger(Number(value)) ? Number(value) : value;
-  if (type === "number_decimal") return Number.isFinite(Number(value)) ? Number(value) : value;
-  if (type.startsWith("list.") || ["json", "rich_text_field", "money", "weight", "dimension", "volume", "rating", "link"].includes(type)) {
-    return JSON.parse(value);
-  }
-  return value;
 }
 
 function entryNode(def: MetaobjectDefinition, row: MetaobjectRow) {
