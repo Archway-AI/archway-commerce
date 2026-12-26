@@ -242,6 +242,8 @@ async function plan(ctx: AdminGraphqlCtx, action: Action, args: WriteArgs) {
   const body: Record<string, unknown> = { ...rest };
   if (!market) body.status = rest.status ?? "DRAFT";
   if (!market || settings) body.currencySettings = { ...settings, baseCurrency: currency };
+  // Shopify's switch cannot distinguish Archway's enabled rounding modes. Keep the existing price points.
+  if (settings?.roundingEnabled && market && market.rounding !== "none") body.rounding = market.rounding;
   if (conditions !== undefined) {
     if (!conditions) throw new UserError(400, "Expected market conditions.", { field: "conditions" });
     body.regions = market ? changedRegions(market, conditions as Changes) : regions(conditions as Conditions, "conditions");

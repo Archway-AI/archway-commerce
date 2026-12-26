@@ -108,11 +108,66 @@ describe("Admin regional markets", () => {
     assert.equal((await ok(resolved, { code: "DE" })).currencyCode, "USD");
   });
 
+  test("a draft cannot change a rate used by another market, even on delayed approval", async () => {
+    const currencySettings = { baseCurrency: "CHF", baseCurrencyManualRate: "0.90" };
+    const settings = (rate: string) => ({ currencySettings: { ...currencySettings, baseCurrencyManualRate: rate } });
+    const live = await ok(create, { input: { name: "Switzerland", status: "ACTIVE", conditions: countries("CH"), currencySettings } });
+    const writer = await tokenWith("write_markets");
+    const delayed = await call(update, { id: live.market.id, input: settings("0.91") }, writer);
+    assert.equal(delayed.result.userErrors[0].code, "PENDING_APPROVAL");
+    assert.ok(delayed.request);
+    const before = (await w.events("exchange_rates/update")).length;
+    const input = { name: "Liechtenstein", conditions: countries("LI") };
+    const conflict = (await call(create, { input: { ...input, ...settings("0.80") } })).result;
+    assert.equal(conflict.market, null);
+    assert.deepEqual(conflict.userErrors[0].field, ["input", "currencySettings", "baseCurrencyManualRate"]);
+    const shared = await ok(create, { input: { ...input, ...settings("0.9000") } });
+    const id = shared.market.id;
+    assert.equal(shared.market.currencySettings.baseCurrency.manualRate, "0.9");
+    await ok(update, { id, input: settings("0.90") });
+    assert.equal((await call(update, { id, input: settings("0.82") })).result.userErrors[0].code, "INVALID");
+    await w.ok("POST", `/approvals/${delayed.request}/approve`, {});
+    const [request] = await w.db.select().from(govRequests).where(eq(govRequests.id, delayed.request));
+    assert.equal(request.status, "failed");
+    assert.equal((await w.events("exchange_rates/update")).length, before);
+    const cart = () => cartIn(w, "CH", [{ variant: w.shop.A, quantity: 1 }]);
+    assert.equal((await cart()).pricing.subtotalMinor, 1800n);
+    await w.ok("PUT", "/exchange-rates", { quoteCurrency: "CHF", rate: "0.95", source: "manual" });
+    assert.equal((await cart()).pricing.subtotalMinor, 1900n);
+    assert.equal((await ok(read, { id })).currencySettings.baseCurrency.manualRate, "0.95");
+  });
+
+  test("concurrent markets cannot introduce conflicting rates for one currency", async () => {
+    const before = (await w.events("exchange_rates/update")).length;
+    const answers = await Promise.all(["DK", "GL"].map((country, i) => call(create, { input: {
+      name: country, conditions: countries(country), currencySettings: { baseCurrency: "DKK", baseCurrencyManualRate: i ? "7.0" : "6.9" },
+    } })));
+    assert.equal(answers.filter(r => r.result.market).length, 1);
+    assert.equal(answers.filter(r => r.result.userErrors[0]?.code === "INVALID").length, 1);
+    assert.equal((await w.events("exchange_rates/update")).length, before + 1);
+  });
+
+  test("saving the rounding switch preserves whole-unit and .95 price points", async () => {
+    const id = w.gb.id;
+    const quote = async () => (await cartIn(w, "GB", [{ variant: w.shop.A, quantity: 1 }])).pricing.subtotalMinor;
+    for (const rounding of ["WHOLE_UNIT", "ENDS_95"]) {
+      const current = (await w.ok("GET", `/markets/${w.gb.uuid}`, undefined)).market;
+      if (current.rounding !== rounding) await w.ok("PATCH", `/markets/${w.gb.uuid}`, { expectedVersion: current.version, rounding });
+      const before = await quote();
+      const { roundingEnabled } = (await ok(read, { id })).currencySettings;
+      assert.equal(roundingEnabled, true);
+      await ok(update, { id, input: { currencySettings: { roundingEnabled } } });
+      assert.equal(await quote(), before);
+    }
+    await ok(update, { id, input: { currencySettings: { roundingEnabled: false } } });
+    assert.equal(await quote(), 1580n);
+  });
+
   test("a replay after deletion preserves the region snapshot and emits each event only once", async () => {
     const key = crypto.randomUUID();
     const input = {
-      name: "Baltics", conditions: countries("EE", "LV"),
-      currencySettings: { baseCurrency: "EUR", baseCurrencyManualRate: "0.89" },
+      name: "Nordics", conditions: countries("SE", "NO"),
+      currencySettings: { baseCurrency: "SEK", baseCurrencyManualRate: "10.89" },
     };
     const made = await ok(create, { input }, key);
     const id = made.market.id;
@@ -120,10 +175,10 @@ describe("Admin regional markets", () => {
     assert.equal(changed.result.userErrors[0].code, "INVALID");
     const changeKey = crypto.randomUUID();
     const change = { id, input: {
-      conditions: { conditionsToDelete: countries("LV") }, currencySettings: { baseCurrencyManualRate: "0.91" },
+      conditions: { conditionsToDelete: countries("NO") }, currencySettings: { baseCurrencyManualRate: "10.91" },
     } };
     const updated = await ok(update, change, changeKey);
-    assert.equal(updated.market.currencySettings.baseCurrency.manualRate, "0.91");
+    assert.equal(updated.market.currencySettings.baseCurrency.manualRate, "10.91");
     assert.equal(updated.market.createdAt, made.market.createdAt);
     assert.deepEqual(await ok(read, { id }), updated.market);
     assert.deepEqual(await ok(create, { input }, key), made);

@@ -2,7 +2,7 @@ import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { UserError, WriteError } from "../admin/input.ts";
 import { discountView, getDiscount, shardUsesOf } from "../admin/pricing.ts";
-import { discountCodes as discounts } from "../db/schema.ts";
+import { discountCodes as discounts, discountRedeemCodes as codes } from "../db/schema.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { countResult, type CountArgs, type SearchPageArgs } from "./connections.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
@@ -118,6 +118,11 @@ function scope(ctx: AdminGraphqlCtx) {
 
 const title = sql`coalesce(${discounts.title}, ${discounts.code})`;
 
+function secondaryCode(value: string, prefix: boolean, exact = false) {
+  return sql`exists (select 1 from ${codes} where ${codes.orgId} = ${discounts.orgId}
+    and ${codes.discountId} = ${discounts.id} and ${textMatches(codes.code, value, prefix, exact)})`;
+}
+
 function filter(ctx: AdminGraphqlCtx, args: CountArgs) {
   if (args.savedSearchId != null) unsupported("Saved discount searches are unsupported.");
   const search = searchInSql(args.query, (field, op, value, prefix) => {
@@ -131,7 +136,7 @@ function filter(ctx: AdminGraphqlCtx, args: CountArgs) {
     const values = value.toLowerCase().split(",");
     switch (field) {
       case "title": return textMatches(title, value, prefix);
-      case "code": return textMatches(discounts.code, value, prefix, true);
+      case "code": return sql`(${textMatches(discounts.code, value, prefix, true)} or ${secondaryCode(value, prefix, true)})`;
       case "method": return inArray(sql`${discounts.method}`, values);
       case "type": case "discount_type": {
         if (field === "type" && values.some((v) => v === "all" || v === "all_with_app")) return sql`true`;
@@ -143,7 +148,7 @@ function filter(ctx: AdminGraphqlCtx, args: CountArgs) {
         when ${discounts.startsAt} > now() then 'scheduled' else 'active' end`, values);
       default: return unsupported(`Unsupported discount filter: ${field}.`);
     }
-  }, (value, prefix) => anyTextMatches([title, discounts.code], value, prefix));
+  }, (value, prefix) => sql`(${anyTextMatches([title, discounts.code], value, prefix)} or ${secondaryCode(value, prefix)})`);
   return and(scope(ctx), search);
 }
 

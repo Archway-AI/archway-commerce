@@ -7,7 +7,7 @@
 // price {amount, currencyCode} / compareAtPrice. `rounding` and `exchangeRate` are Archway's own: Shopify's rounding is a switch, and its
 // rates come from its own feed. Duties (`dutiesPricingStrategy`) are not modelled: an import duty is collected by the carrier, not by the shop.
 import { randomUUIDv7 } from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { UserError, WriteError, object } from "../admin/input.ts";
 import type { Tx } from "../db/client.ts";
@@ -208,13 +208,25 @@ async function claimCountries(tx: Tx, orgId: string, marketId: string, countries
   }
 }
 
-/** A market with a currency other than the shop's needs a rate: the one given with it, or one already stored. */
-async function requireRate(tx: Tx, orgId: string, shop: string, currency: string, given: MarketPatch["exchangeRate"]) {
+// A quote belongs to the shop. Serialize market assignments even when the quote has no row yet,
+// so concurrent market writes cannot both decide they are the only user of the same currency.
+async function requireRate(tx: Tx, orgId: string, shop: string, currency: string, given: MarketPatch["exchangeRate"], marketId?: string) {
   if (currency === shop) return;
-  if (given) { await storeRate(tx, orgId, shop, currency, given.rate, given.source); return; }
-  const [have] = await tx.select({ id: exchangeRates.id }).from(exchangeRates)
-    .where(and(eq(exchangeRates.orgId, orgId), eq(exchangeRates.baseCurrency, shop), eq(exchangeRates.quoteCurrency, currency))).limit(1);
-  if (!have) throw new UserError(400, `No exchange rate from ${shop} to ${currency} is stored; send exchangeRate with the market`, { field: ["exchangeRate"], code: "MISSING_EXCHANGE_RATE" });
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`cm-market-rate:${orgId}:${shop}:${currency}`}, 0))`);
+  const current = await currentRate(tx, orgId, shop, currency);
+  if (!given) {
+    if (!current) throw new UserError(400, `No exchange rate from ${shop} to ${currency} is stored; send exchangeRate with the market`, { field: ["exchangeRate"], code: "MISSING_EXCHANGE_RATE" });
+    return;
+  }
+  if (current?.source === given.source && parseRate(current.rate) === parseRate(given.rate)) return;
+  const [other] = await tx.select({ id: markets.id }).from(markets).where(and(
+    eq(markets.orgId, orgId), eq(markets.currency, currency), marketId ? ne(markets.id, marketId) : undefined,
+  )).limit(1);
+  if (other) {
+    throw new UserError(409, `Other markets use ${currency}. Change its rate through the shop's exchange rates.`, { field: ["exchangeRate"], code: "INVALID" });
+  }
+  const stored = await storeRate(tx, orgId, shop, currency, given.rate, given.source);
+  if (!stored) throw new UserError(409, "The exchange rate changed concurrently. Retry the edit.", { field: ["exchangeRate"], code: "STALE" });
 }
 
 export function presentMarketRate(rate: Rate | null) {
@@ -273,8 +285,8 @@ export async function updateMarket(tx: Tx, orgId: string, id: string, expectedVe
     // A fixed price is a bare integer in the market's currency: a new currency would relabel it (CAD 15.00 would become GBP 15.00).
     const [{ n }] = await tx.select({ n: sql<number>`count(*)::int` }).from(marketPrices).where(and(eq(marketPrices.orgId, orgId), eq(marketPrices.marketId, id)));
     if (n > 0) throw new UserError(409, "This market has fixed prices in its current currency; remove them before changing the currency", { field: ["currencySettings", "baseCurrency"], code: "FIXED_PRICES_EXIST" });
-    await requireRate(tx, orgId, shop, currency, input.exchangeRate);
-  } else if (input.exchangeRate && currency !== shop) await storeRate(tx, orgId, shop, currency, input.exchangeRate.rate, input.exchangeRate.source);
+  }
+  if (currency !== row.currency.trim() || input.exchangeRate) await requireRate(tx, orgId, shop, currency, input.exchangeRate, id);
   const languages = input.languages ?? row.languages;
   await tx.update(markets).set({
     name: input.name ?? row.name, handle: input.handle ?? row.handle, enabled: input.enabled ?? row.enabled, currency,
