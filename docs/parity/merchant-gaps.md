@@ -1,4 +1,4 @@
-# Merchant-side parity gaps (refreshed 24 Dec 2026)
+# Merchant-side parity gaps (updated 26 Dec 2026)
 
 Question: what would a Shopify merchant miss on day one running a store on Archway, in the back of house? Storefront API parity is tracked separately under `conformance/COVERAGE.md`.
 
@@ -30,11 +30,11 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Orders | Risk analysis / fraud flag | done | `src/orders/risk.ts`, `src/fraud/signifyd-adapter.ts`, `src/fraud/nofraud-adapter.ts`, `apps/admin/src/app/(admin)/orders/[id]/risk-card.tsx` | | |
 | Orders | Manual payment capture (authorize then capture) | done | `src/orders/capture.ts`, `src/orders/authorization-expiry.ts`, `db/0863_manual_payment_capture.sql`, `apps/admin/src/app/(admin)/orders/[id]/authorization-panel.tsx` | | |
 | Orders | Mark as paid (manual / bank transfer) | done | `src/orders/manual-payment.ts`, `src/orders/manual-payment-executors.ts` | | |
-| Orders | Refund (amount, lines, restock, notify) | done | `src/orders/api.ts`, `src/orders/refund.ts`, `src/orders/refund-calc.ts`, `db/0710_refund_lines.sql` | | |
+| Orders | Refund (amount, lines, restock, notify) | partial | `src/orders/fence.ts` restricts item refunds after edits, exchanges or multiple Stripe sales. `src/orders/api.ts`, `src/orders/refund.ts`, `src/orders/refund-calc.ts`, `db/0710_refund_lines.sql` | | |
 | Orders | Cancel with reason, restock, refund choice | done | `src/orders/admin.ts`, `src/orders/cancel.ts` | | |
 | Orders | Order edit (add, remove, change quantity) | done | `src/orders/edit.ts`, `apps/admin/src/app/(admin)/orders/[id]/edit/page.tsx` | | |
 | Orders | Collect the difference after an edit | done | `src/orders/edit-balance.ts`, `src/orders/edit-collection.test.ts`, `apps/admin/src/app/(admin)/orders/[id]/edit-balance.tsx` | | |
-| Orders | Returns and exchanges | done | `src/returns/admin.ts`, `src/returns/exchange.ts`, `src/returns/exchanges.test.ts`, `src/customer/returns-portal.ts` | | |
+| Orders | Returns and exchanges | partial | `src/orders/fence.ts` blocks exchanges and restricts returns to eligible orders. `src/returns/admin.ts`, `src/returns/exchange.ts`, `src/returns/exchanges.test.ts`, `src/customer/returns-portal.ts` | | |
 | Orders | Draft orders | done | `src/orders/drafts.ts`, `apps/admin/src/app/(admin)/drafts/` | | |
 | Orders | Send invoice for a draft order by email | done | `src/orders/drafts.ts`, `src/notifications/catalogue.ts` (`draft_order_invoice`) | | |
 | Orders | Fulfilment orders and multi-location moves | done | `src/fulfillment/orders.ts`, `src/fulfillment/move.ts`, `src/fulfillment/holds.ts`, `src/fulfillment/services.ts` | | |
@@ -104,7 +104,7 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Markets | Multi-currency Markets, rounding rules, fixed-price overrides | done | `src/markets/**`, `apps/admin/src/app/(admin)/markets/` | | |
 | Out | B2B, POS, Shopify Flow | out | Intentionally out of scope | | |
 
-**88 baseline rows** · 84 done, 2 partial, 0 missing, 2 out of scope.
+**88 baseline rows** · 82 done, 4 partial, 0 missing, 2 out of scope.
 
 ## Post-0870 Parity & Extensibility Additions (`db/0871`–`db/0900`)
 
@@ -128,9 +128,10 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Operations | Scheduled store backups & high-scale Admin/hot-path indexes | done | `db/0876`–`db/0881`, `db/0897_store_backups.sql`, `db/0898`, `db/0899` |
 | Apps | Zero-marketplace GitHub-repo apps (`archway.app.v1`) with SHA-pinned upgrades & atomic cascade uninstall | done | `db/0900_github_source_apps.sql`, `src/apps/manifest.ts`, `src/apps/source-install.ts`, `docs/apps.md` |
 
-## Remaining concrete gaps (24 Dec 2026)
+## Remaining concrete gaps (26 Dec 2026)
 
 1. **Live vendor checks.** Stripe, Stripe Tax and Braintree have prior sandbox evidence. Run `scripts/verify-vendor-sandboxes.ts` with approved sandbox credentials for the remaining BYOK adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Signifyd, NoFraud, Zonos, ShipEngine, EasyPost, ShipBob and ShipStation). For [Archway Shipping](../archway-shipping.md), confirm the referral account response and signed webhook routing. Merchants must fund wallets directly through EasyPost until a funding screen or API is available.
 2. **Payment activation.** Obtain staging sign-off for [Wave 4 V-W4-*](../payments-wave4-connect-capture-3ds-adr.md) and verify the applicable live seller, wallet and dispute flows in the [Wave 5 checklist](../payments-wave5-express-paypal-polish-adr.md) before rollout.
 3. **Future notification triggers.** Order links, payment reminders, gift card receipts, email change and marketing confirmations, customer contact and the saved payment method update request are sent now (`TRIGGERED_TOPICS` in `src/email/topics.ts`, `src/email/triggers.ts`). The entries still `topic: null` in `src/notifications/catalogue.ts` are password reset (sign-in is a passwordless code), saved payment method add and restore requests, and fulfillment requests (no email route to a 3PL). Pickup and local delivery already use `fulfillments/update` in `src/email/deliver.ts`, covered by `src/notifications/parity-delivery.test.ts`.
 4. **Store setup.** Base currency and country remain locked after setup by design. Merchants can edit the store name in `src/shop/details.ts`.
+5. **Item refunds and returns.** Item-level actions require funded quantities per sale after an edit or exchange. Amount refunds remain available. Exchanges are currently blocked for all orders.

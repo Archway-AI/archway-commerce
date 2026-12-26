@@ -26,7 +26,7 @@ Send an existing Archway staff key, owner key, agent key, or shop-bound `ARCHWAY
 
 ## Supported queries
 
-Every list query supports Relay cursor pagination (`first`, `after`, `last`, `before`, `reverse`, default `50`, max `250`), Shopify GIDs, and Shopify `query:` search syntax (bare terms, `"quoted strings"`, prefix `val*`, `field:value`, `>`, `>=`, `<`, `<=`, `-` / `NOT`, `AND`, `OR`, and parentheses).
+Resource connections use Relay cursor pagination (`first`, `after`, `last`, `before`, `reverse`, default `50`, max `250`), Shopify GIDs, and Shopify `query:` search syntax (bare terms, `"quoted strings"`, prefix `val*`, `field:value`, `>`, `>=`, `<`, `<=`, `-` / `NOT`, `AND`, `OR`, and parentheses).
 
 Query `order(id: $id) { statusPageUrl }` with the order's Shopify GID to get a fresh status link on demand. The field follows the order's read scope and personal data permissions. It returns `null` when the shop has no usable `customer.secret` or the caller lacks access to personal data. The field takes no arguments and works independently of webhook opt-in.
 
@@ -34,6 +34,10 @@ The URL is a bearer credential for one order. Its holder can view the order and 
 
 | Root query | Key nested fields | Supported `query:` filters |
 | --- | --- | --- |
+| `publicApiVersions` | Supported version handles | none |
+| `productVariant`, `productVariants` | `sku`, `barcodes(first: 1) { nodes { value } }`, `price`, `product` | `id`, `product_id`, `title`, `product_title`, `product_type`, `vendor`, `tag`, `sku`, `barcode`, `inventory_quantity`, `taxable` |
+| `bulkOperations` | Jobs visible to this caller, including expired results | `id`, `created_at`, `operation_type`, `status` |
+| `fulfillment`, `fulfillmentOrder`, `refund` | Existing order projections, with the same order history window and field permissions | ID only |
 | `shop` | `primaryDomain`, `currencyFormats`, `billingAddress` | none |
 | `products`, `product`, `productByHandle` | `variants`, `media`, `featuredMedia`, `collections`, `options`, `seo`, `priceRangeV2`, `totalInventory`, `metafield` on products and variants | `title`, `handle`, `status`, `vendor`, `product_type`, `tag`, `sku`, `barcode`, `id`, `gift_card`, `inventory_total`, `created_at`, `updated_at`, `published_at` |
 | `collections`, `collection` | `products`, `productsCount`, `image`, `seo`, `ruleSet`, `metafield` | `title`, `handle`, `id`, `collection_type`, `updated_at` |
@@ -41,19 +45,33 @@ The URL is a bearer credential for one order. Its holder can view the order and 
 | `customers`, `customer` | `defaultEmailAddress`, `defaultPhoneNumber`, `defaultAddress`, `addresses`, `addressesV2`, `orders`, `numberOfOrders`, `amountSpent` | `email`, `first_name`, `last_name`, `phone`, `tag`, `tags`, `tax_exempt`, `accepts_marketing`, `email_marketing_state`, `id`, `created_at`, `updated_at` |
 | `inventoryItems`, `inventoryItem`, `inventoryLevel` | `inventoryLevels`, `inventoryLevel`, `quantities`, `location`, `variant`, `measurement` | `sku`, `tracked`, `requires_shipping`, `id` |
 | `locations`, `location` | `address`, `inventoryLevels` | `name`, `active`, `id`, `city`, `country` |
-| `codeDiscountNode` | `codeDiscount` with basic code details and value | none |
+| `codeDiscountNode`, `codeDiscountNodeByCode` | `codeDiscount` with basic code details and value | none |
 | `node`, `nodes` | Polymorphic lookup across all supported node GID types | none |
+
+### Counts, content and translations
+
+Use `productsCount`, `productVariantsCount`, `ordersCount`, `customersCount`, `collectionsCount` and `locationsCount` with the resource's supported filters. A count above the default limit of 10,000 reports `AT_LEAST`. Pass `limit: null` for an uncapped count. Locations include inactive rows by default for counting. Variant timestamp filters and saved searches are unavailable.
+
+Read merchant content with `metaobject`, `metaobjectByHandle`, `metaobjects`, `metaobjectDefinition`, `metaobjectDefinitionByType` and `metaobjectDefinitions`. The API excludes app-reserved types. Built-in section definitions are read-only.
+
+Use `shopLocales` to find store languages. Fetch source text and digests via `translatableResource` or `translatableResourcesByIds` for products, variants, collections, pages, articles, shop policies and menu items. Send the current source digest on registration. Each register or remove call accepts a single locale and at most one market. Omit the market for global changes.
 
 ## Supported mutations and governance
 
-Every mutation delegates to an existing governed action in `src/governance/actions.ts`. There is no second write path. All mutations support `Idempotency-Key` and `X-Archway-Approval: required`.
+Every mutation delegates to an existing governed action in `src/governance/actions.ts`. There is no second write path. Use `X-Archway-Approval: required` to request approval. For inventory writes use the directive below. Other governed mutations can use the `Idempotency-Key` header.
 
 | GraphQL mutation | Governed action | Default level | Money moving |
 | --- | --- | --- | --- |
 | `productCreate` | `cm.product.create` (plus `cm.product_media.set` and `cm.collection.update` when `media` or `collectionsToJoin` are given) | 2 | No |
 | `productUpdate` | `cm.product.update` (plus `cm.product_media.set` and `cm.collection.update` when given) | 2 | No |
 | `productVariantsBulkUpdate` | `cm.price.set` (when price changes) or `cm.variant.update` | 2 (level 1 when price changes by more than 10%) | No |
-| `inventorySetQuantities` | `cm.inventory.adjust` | 2 | No |
+| `inventorySetQuantities`, `inventoryAdjustQuantities` | `cm.inventory.adjust` | 2 | No |
+| `inventoryMoveQuantities` | `cm.inventory.move` | 2 | No |
+| `orderClose`, `orderOpen` | `cm.order.close`, `cm.order.open` | 2 | No |
+| `subscriptionContractPause`, `subscriptionContractActivate`, `subscriptionContractCancel` | `cm.subscription.pause`, `cm.subscription.resume`, `cm.subscription.cancel` | 2 | No |
+| `metaobjectCreate`, `metaobjectUpdate`, `metaobjectUpsert`, `metaobjectDelete` | `cm.metaobject.*` | 2, delete 1 | No |
+| `metaobjectDefinitionCreate`, `metaobjectDefinitionUpdate`, `metaobjectDefinitionDelete` | `cm.metaobject_definition.*` | 2, delete 1 | No |
+| `translationsRegister`, `translationsRemove` | `cm.translation.upsert`, `cm.translation.delete` | 2 | No |
 | `tagsAdd`, `tagsRemove` | `cm.order.update`, `cm.product.update`, or `cm.customer.update` | 2 | No |
 | `orderUpdate` | `cm.order.update` | 2 | No |
 | `refundCreate` | `cm.payment.refund` | 2 (level 1 at 50.00 or more) | Yes |
@@ -66,6 +84,21 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | `metafieldsSet` | `cm.metafield.set` | 2 | No |
 | `fulfillmentOrderHold` | `cm.fulfillment_order.hold` | 2 | No |
 | `fulfillmentOrderReleaseHold` | `cm.fulfillment_order.release_hold` | 2 | No |
+
+### Upgrading inventory clients
+
+**Breaking change for earlier Archway clients.** [Set](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/inventorySetQuantities), [adjust](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/inventoryAdjustQuantities) and [move](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/inventoryMoveQuantities) each require `@idempotent(key: $key)`. Generate a unique key for each logical mutation and reuse it with the same input on retry. If you also send an HTTP idempotency key it must agree with the directive.
+
+```graphql
+mutation CorrectStock($key: String!, $input: InventoryAdjustQuantitiesInput!) {
+  inventoryAdjustQuantities(input: $input) @idempotent(key: $key) {
+    inventoryAdjustmentGroup { id changes { name delta quantityAfterChange } }
+    userErrors { field code message }
+  }
+}
+```
+
+Send one to 250 changes. Each quantity and both ends of each move must include `changeFromQuantity`. Supply the balance last read to detect a concurrent write. A stale balance returns `CHANGE_FROM_QUANTITY_STALE`. Use explicit `null` only when intentionally skipping the comparison. Moves reclassify inventory at one location. Use a transfer for a different location.
 
 ### Tier-1 mutation inputs
 
@@ -120,7 +153,7 @@ Every executed Admin GraphQL response includes Shopify's `extensions.cost` objec
 2. **`productCreate` default variant**: `productCreate` runs `cm.product.create` only and does not create an implicit default variant unless variants are created separately.
 3. **UUID-backed GIDs**: Entities with Postgres `legacy_id` columns (`Product`, `ProductVariant`, `Collection`, `Order`, `Customer`, `InventoryItem`, `Fulfillment`, `FulfillmentOrder`, `MediaImage`) use numeric Shopify GIDs. Entities stored with UUID keys only (`Location`, `LineItem`, `OrderTransaction`, `Refund`, `FulfillmentOrderLineItem`) use `gid://shopify/<Type>/<uuid>` and emit a deterministic `legacyResourceId` where `UnsignedInt64!` is required.
 4. **Untouched orders and `FulfillmentOrder`**: Before the first fulfillment is created on an order, `order.fulfillmentOrders` exposes an open `FulfillmentOrder` with `gid://shopify/FulfillmentOrder/<orderLegacyId>`. Passing it to `fulfillmentCreate` resolves to that order and creates the persisted fulfillment order inside `cm.fulfillment.create`.
-5. **`orderUpdate` fields**: Supports `note` and `tags`, matching `cm.order.update`. Other `OrderInput` fields are not persisted yet.
+5. **`orderUpdate` fields**: Supports `note`, `tags` and `shippingAddress`. An unsupported field rejects the entire update, including any supported fields sent alongside it.
 6. **`productVariantsBulkUpdate` per-variant governance**: Input validation runs across all variants first, then each variant executes through its own governed action (`cm.price.set` or `cm.variant.update`). If one variant pauses for approval (`PENDING_APPROVAL`), earlier variants in the same list stay committed and the paused variant is reported in `userErrors` and `extensions.governance`.
 7. **In-memory leaky bucket**: The cost throttle bucket is tracked per `(orgId, actorId)` in process memory, matching `src/orders/rate-limit.ts`'s local fallback behavior.
 8. **Access tokens and scopes**: the endpoint accepts an app's access token as well as an Archway key. A token's scopes decide each field with Shopify's `ACCESS_DENIED` error. The departures and the scope list are in [apps.md](apps.md).

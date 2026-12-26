@@ -1,0 +1,29 @@
+# Shopify compatibility for app and storefront developers
+
+Archway implements part of the [Admin](https://shopify.dev/docs/api/admin-graphql/2026-10), [Storefront](https://shopify.dev/docs/api/storefront/2026-10) and [Customer Account](https://shopify.dev/docs/api/customer/2026-10) APIs. Pin clients to `2026-10`. The Admin and Storefront queries `publicApiVersions { handle supported }` report the version the server accepts. A later release candidate does not establish support.
+
+## Check an integration
+
+1. Validate the documents the client actually sends against the [Admin](../src/admin-graphql/schema.graphql), [Storefront](../src/storefront.schema.graphql) or [Customer Account](../src/customer/customer-account.schema.graphql) schema. Exclude deprecated operations, arguments and fields from new integrations.
+2. Run them against a test shop with the [intended scopes](apps.md). The storefront and account schemas describe more fields than the engine executes. Check the result data, top-level errors, warnings and mutation user errors, including on a second shop.
+3. Read the result back with the same principal. Replay writes with the original key and test conflicts. Check [governance](admin-graphql.md#supported-mutations-and-governance) for requests awaiting approval before treating any change as complete.
+
+## Storefront and checkout
+
+- [Pickup locations](local-pickup.md) expose availability and pickup estimates for stores that opt in. Choosing a delivery option and reserving stock are separate steps.
+- The four `cartDeliveryAddresses` mutations support one selected destination. Replacing it invalidates the previous address ID. Read the cart again after replacing a destination or changing fields that affect rates. Existing carts retain their previous address IDs until replacement.
+- `cartClone` creates new credentials and revalidates merchandise, quantities, selling plans and stock through cart creation. It leaves the source alone. Custom text, gift cards, discount codes, cart and line attributes, metafields, buyer details and delivery choices stay behind. A cart with a line-specific discount exclusion cannot be cloned.
+- `cartRemovePersonalData` clears those buyer details, codes and free-text fields, unlinks the verified session, deselects store credit and reprices an open cart. Checking-out carts and checkout sessions with redirects or expiration are ineligible. This action only changes the cart. It does not erase customer accounts or historical orders.
+- Use Archway hosted checkout for payment. Integrated Shop Pay sessions and the full Storefront payment and completion sequence are unavailable.
+
+## Accounts, orders and apps
+
+- The signed-in customer can read eligible draft orders, returns and their order links. A matching email alone does not authorize access to an assigned draft. The draft projection suppresses addresses and notes that could have belonged to an earlier customer.
+- Customers can unskip eligible subscription cycles. Apps with the required scopes can pause, activate or cancel their own contracts. Payment recovery and ownership checks still apply. Subscription delivery option changes, payment method updates and arbitrary cycle rescheduling need separate support.
+- The [Admin reference](admin-graphql.md) covers inventory client changes, product and variant search, counts, merchant metaobjects, translations, bulk operation visibility, discount codes, fulfillment and refund reads. An order can be closed and reopened. Updates accept a limited set of fields.
+- [Order restrictions](../src/orders/fence.ts) prevent exchanges. An edited or exchanged order or an order with multiple Stripe sales cannot be returned or refunded by item. An amount refund remains possible subject to the payment balance and approval policy.
+- For merchant workflows see the [merchant tracker](parity/merchant-gaps.md). For operating limits see [self-hosting](self-hosting.md) and the [payment adapter verification record](payments-release-runbook.md#adapter-verification-status). Shopify POS, its app marketplace, Liquid theme execution and Shopify-operated financial services are outside the headless engine.
+
+## Upgrade notes
+
+Apply [migration 0904](../db/0904_cart_delivery_address_identity.sql) before running the new cart code. Update existing inventory clients for the [required idempotency directive and explicit balance](admin-graphql.md#upgrading-inventory-clients). Keep the previous version of the service available until clients have migrated. For client contract checks against a disposable test database run `pnpm conformance:admin-graphql`. The [Storefront fixture inventory](../conformance/COVERAGE.md) explains what replay tests cover.
