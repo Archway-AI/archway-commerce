@@ -97,6 +97,28 @@ fn codes_repeat_in_any_case_once_and_unknown_codes_are_reported() {
 }
 
 #[test]
+fn code_order_and_first_definition_survive_interleaved_automatic_offers() {
+    let mut automatic = fixed("WINTER", 5, "USD");
+    automatic["method"] = json!("automatic");
+    automatic["id"] = json!("auto");
+    let mut duplicate = fixed("WINTER", 999, "USD");
+    duplicate["id"] = json!("duplicate");
+    duplicate["code"] = json!("wINter");
+    let offers = vec![automatic, fixed("WINTER", 12, "USD"), duplicate, fixed("ÉTÉ", 23, "USD")];
+    let out = ok(&request(legacy_lines(), &["été", "missing", "Winter", "ÉTÉ", "WINTER"], offers));
+    let results = out["discounts"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0]["code"], "été");
+    assert_eq!(minor(&results[0]["amount_minor"]), 23);
+    assert_eq!(results[1]["reason"], "DISCOUNT_NOT_FOUND");
+    assert_eq!(results[2]["code"], "Winter");
+    assert_eq!(results[2]["id"], "d-WINTER");
+    assert_eq!(minor(&results[2]["amount_minor"]), 12);
+    assert_eq!(results[3]["id"], "auto");
+    assert_eq!(minor(&out["discount_minor"]), 40);
+}
+
+#[test]
 fn a_fixed_amount_in_another_currency_is_not_honoured() {
     let out = ok(&request(legacy_lines(), &["CAD5"], vec![fixed("CAD5", 500, "CAD")]));
     assert_eq!(out["discounts"][0]["reason"], "DISCOUNT_CODE_NOT_HONOURED");

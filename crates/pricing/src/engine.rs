@@ -23,7 +23,7 @@
 use crate::model::*;
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -75,7 +75,7 @@ enum State {
 
 struct Cand<'a> {
     def: Option<&'a Discount>,
-    requested: Option<String>,
+    requested: Option<&'a str>,
     state: State,
     blocks_rival: bool,
     shipping_amount: i128,
@@ -83,12 +83,35 @@ struct Cand<'a> {
 }
 
 impl<'a> Cand<'a> {
-    fn new(def: Option<&'a Discount>, requested: Option<String>) -> Self {
+    fn new(def: Option<&'a Discount>, requested: Option<&'a str>) -> Self {
         Self {
             def, requested, state: State::Rejected(NOT_FOUND), blocks_rival: false,
             shipping_amount: 0, matched_lines: None,
         }
     }
+}
+
+fn discount_candidates(req: &Request) -> Vec<Cand<'_>> {
+    let mut cands = Vec::new();
+    let mut pending = HashMap::new();
+    for code in &req.codes {
+        if let Entry::Vacant(slot) = pending.entry(code.to_lowercase()) {
+            slot.insert(cands.len());
+            cands.push(Cand::new(None, Some(code)));
+        }
+    }
+    // Keep the first definition for each requested code and append automatic offers in definition order.
+    for def in &req.discounts {
+        if def.method == Method::Automatic {
+            cands.push(Cand::new(Some(def), None));
+        } else if !pending.is_empty()
+            && let Some(code) = &def.code
+            && let Some(i) = pending.remove(&code.to_lowercase())
+        {
+            cands[i].def = Some(def);
+        }
+    }
+    cands
 }
 
 fn half_up(numerator: i128, denominator: i128) -> i128 {
@@ -454,19 +477,7 @@ pub fn price(req: &Request) -> R<Response> {
     }
 
     // 2. Candidates, each judged alone.
-    let mut cands: Vec<Cand> = vec![];
-    let mut seen = BTreeSet::new();
-    for code in &req.codes {
-        let key = code.to_lowercase();
-        if !seen.insert(key.clone()) {
-            continue;
-        }
-        let def = req.discounts.iter().find(|d| d.method == Method::Code && d.code.as_ref().is_some_and(|c| c.to_lowercase() == key));
-        cands.push(Cand::new(def, Some(code.clone())));
-    }
-    for def in req.discounts.iter().filter(|d| d.method == Method::Automatic) {
-        cands.push(Cand::new(Some(def), None));
-    }
+    let mut cands = discount_candidates(req);
 
     let any_ships = lines.iter().any(|l| l.src.requires_shipping);
     // Discounts change the subtotal, but the destination and shipping weight stay fixed.
@@ -669,8 +680,8 @@ fn present(c: &Cand) -> DiscountResult {
     match c.def {
         None => DiscountResult {
             id: None,
-            code: c.requested.clone(),
-            title: c.requested.clone().unwrap_or_default(),
+            code: c.requested.map(str::to_owned),
+            title: c.requested.unwrap_or_default().to_owned(),
             method: None,
             kind: None,
             class: None,
@@ -683,7 +694,7 @@ fn present(c: &Cand) -> DiscountResult {
         },
         Some(d) => DiscountResult {
             id: Some(d.id.clone()),
-            code: c.requested.clone(),
+            code: c.requested.map(str::to_owned),
             title: if d.title.is_empty() { d.code.clone().unwrap_or_default() } else { d.title.clone() },
             method: Some(d.method),
             kind: Some(d.kind),
