@@ -97,3 +97,37 @@ test("large entitlement lists preserve cart order, exclusions, and one allocatio
     assert.ok(result.lines.every((line) => line.allocations.length <= 1));
   }
 });
+
+test("overlapping buy/get offers recheck minimums after free units leave the qualifying pool", () => {
+  for (const count of [4, 20, 100]) {
+    const lines = Array.from({ length: count }, (_, i) => ({
+      id: String(i), quantity: 1, unitMinor: 100n, collectionIds: ["other", "sale", "sale"],
+    }));
+    const price = (collectionIds: string[]) => {
+      const scope = {
+        method: "automatic", appliesTo: "collections", collectionIds, combinesWith: { product: true, order: true },
+      } as const;
+      const offer = {
+        ...scope, kind: "buy_x_get_y", class: "product", buyQuantity: 3, getQuantity: 1, minimumQuantity: count,
+      } as const;
+      return priceRequest({
+        currency: "USD", now: 1, lines,
+        discounts: [
+          { ...offer, id: "a", basisPoints: 10000 },
+          { ...offer, id: "b", basisPoints: 5000 },
+          { ...offer, id: "c", basisPoints: 2500 },
+          { ...scope, id: "d", kind: "percentage", class: "order", basisPoints: 1000, minimumQuantity: count * 3 / 4 },
+        ],
+      });
+    };
+    const result = price([...Array.from({ length: count - 1 }, (_, i) => "unused-" + i), "sale"]);
+    assert.deepEqual(result, price(["sale"]));
+    assert.deepEqual(result.discounts.map((d) => [d.id, d.reason, d.amountMinor]), [
+      ["a", null, BigInt(count / 4) * 100n],
+      ["b", "DISCOUNT_QUANTITY_NOT_IN_RANGE", 0n],
+      ["c", "DISCOUNT_QUANTITY_NOT_IN_RANGE", 0n],
+      ["d", null, BigInt(count * 3 / 4) * 10n],
+    ]);
+    assert.deepEqual(result.lines.map((line) => line.totalMinor), lines.map((_, i) => i < count / 4 ? 0n : 90n));
+  }
+});

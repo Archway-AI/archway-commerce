@@ -75,6 +75,13 @@ struct Cand<'a> {
     requested: Option<String>,
     state: State,
     shipping_amount: i128,
+    matched_lines: Option<Vec<usize>>,
+}
+
+impl<'a> Cand<'a> {
+    fn new(def: Option<&'a Discount>, requested: Option<String>) -> Self {
+        Self { def, requested, state: State::Rejected(NOT_FOUND), shipping_amount: 0, matched_lines: None }
+    }
 }
 
 fn half_up(numerator: i128, denominator: i128) -> i128 {
@@ -89,8 +96,9 @@ fn matching_lines(scope: Scope, products: &[String], collections: &[String], lin
         Scope::Products => products,
         Scope::Collections => collections,
     };
-    // A linear scan costs less for small carts and short lists on the Wasm checkout path.
-    let index = (lines.len() >= 32 && targets.len() >= 64)
+    // Longer lists cost more to index when a small cart matches the first few IDs.
+    let min_lines = if targets.len() >= 64 { 32 } else { 16 };
+    let index = (lines.len() >= min_lines && targets.len() >= 16)
         .then(|| targets.iter().collect::<HashSet<_>>());
     let includes = |id: &String| match &index {
         Some(ids) => ids.contains(id),
@@ -288,8 +296,11 @@ fn apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) -> Res
             base.clear();
             base.extend(lines.iter().map(|l| l.total));
         }
-        let eligible = qualifying_set(def, lines);
-        if let Some(reason) = minimum_failure(def, lines, &eligible, &base) {
+        let eligible = match cands[i].matched_lines.as_deref() {
+            Some(indices) => indices,
+            None => &qualifying_set(def, lines),
+        };
+        if let Some(reason) = minimum_failure(def, lines, eligible, &base) {
             return Err((i, reason));
         }
         if def.kind == Kind::FreeShipping {
@@ -299,7 +310,7 @@ fn apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) -> Res
         let remaining: i128 = eligible.iter().map(|&k| lines[k].total).sum();
         let amount = match def.kind {
             Kind::BuyXGetY => {
-                let taken = buy_x_get_y(def, lines, &eligible);
+                let taken = buy_x_get_y(def, lines, eligible);
                 let amount: i128 = taken.iter().map(|t| t.1).sum();
                 for (k, share, units) in taken {
                     let line = &mut lines[k];
@@ -321,7 +332,7 @@ fn apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) -> Res
                 };
                 let amount = wanted.min(remaining);
                 if remaining > 0 && amount > 0 {
-                    allocate(lines, &eligible, amount, i);
+                    allocate(lines, eligible, amount, i);
                 }
                 amount
             }
@@ -376,13 +387,10 @@ pub fn price(req: &Request) -> R<Response> {
             continue;
         }
         let def = req.discounts.iter().find(|d| d.method == Method::Code && d.code.as_ref().is_some_and(|c| c.to_lowercase() == key));
-        cands.push(match def {
-            Some(def) => Cand { def: Some(def), requested: Some(code.clone()), state: State::Rejected(""), shipping_amount: 0 },
-            None => Cand { def: None, requested: Some(code.clone()), state: State::Rejected(NOT_FOUND), shipping_amount: 0 },
-        });
+        cands.push(Cand::new(def, Some(code.clone())));
     }
     for def in req.discounts.iter().filter(|d| d.method == Method::Automatic) {
-        cands.push(Cand { def: Some(def), requested: None, state: State::Rejected(""), shipping_amount: 0 });
+        cands.push(Cand::new(Some(def), None));
     }
 
     let weight: i128 = lines.iter().filter(|l| l.src.requires_shipping).map(|l| l.qty * l.src.weight_grams as i128).sum();
@@ -396,8 +404,7 @@ pub fn price(req: &Request) -> R<Response> {
         .unwrap_or(0);
 
     for cand in &mut cands {
-        let Some(def) = cand.def else { continue };
-        cand.state = judge(def, req, &lines, subtotal, cheapest_before)?;
+        cand.state = judge(cand, req, &lines, subtotal, cheapest_before)?;
     }
 
     // 3. Rank once. Conflicts are provisional until all selected discounts pass their stage minimums.
@@ -632,8 +639,9 @@ fn covers_destination(def: &Discount, destination: Option<&Destination>) -> bool
 }
 
 /// Whether one discount could apply to these lines on its own, and what it would save.
-fn judge(def: &Discount, req: &Request, lines: &[L], subtotal: i128, cheapest_shipping: i128) -> R<State> {
+fn judge(cand: &mut Cand, req: &Request, lines: &[L], subtotal: i128, cheapest_shipping: i128) -> R<State> {
     let reject = |reason| Ok(State::Rejected(reason));
+    let Some(def) = cand.def else { return reject(NOT_FOUND) };
     if !def.active || !in_window(req.now, def.starts_at, def.ends_at) || !covers_destination(def, req.destination.as_ref()) {
         return reject(INACTIVE);
     }
@@ -701,6 +709,10 @@ fn judge(def: &Discount, req: &Request, lines: &[L], subtotal: i128, cheapest_sh
     };
     if potential == 0 {
         return reject(NO_ENTITLED_LINES);
+    }
+    // Only the matched line indices survive a retry. Bound their storage by the offer's input size.
+    if eligible.len() <= def.product_ids.len() + def.collection_ids.len() {
+        cand.matched_lines = Some(eligible);
     }
     Ok(State::Eligible { potential })
 }
