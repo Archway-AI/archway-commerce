@@ -230,7 +230,8 @@ export async function mergeIn(tx: Tx, orgId: string, input: ReturnType<typeof me
   await tx.update(outbox).set({ deliveredAt: now, lastError: "customer merged" })
     .where(and(eq(outbox.orgId, orgId), eq(outbox.topic, "customer_invites/create"), isNull(outbox.deliveredAt), sql`payload ->> 'customer_id' = ${removed.legacyId.toString()}`));
   await tx.delete(customerInvites).where(and(scope(customerInvites), eq(customerInvites.customerId, removedId)));
-  await tx.execute(sql`update base.cm__discount_codes set customer_ids = (select coalesce(array_agg(distinct x), '{}') from unnest(array_replace(customer_ids, ${removedId}::uuid, ${keptId}::uuid)) x)
+  await tx.execute(sql`update base.cm__discount_codes set version = version + 1,
+    customer_ids = (select coalesce(array_agg(distinct x), '{}') from unnest(array_replace(customer_ids, ${removedId}::uuid, ${keptId}::uuid)) x)
     where org_id = ${orgId} and ${removedId}::uuid = any(customer_ids)`);
   moved.storeCredit = await moveCreditIn(tx, orgId, removedId, keptId, now);
 

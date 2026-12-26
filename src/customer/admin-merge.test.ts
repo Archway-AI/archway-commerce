@@ -26,6 +26,20 @@ describe("customer merge", () => {
   const merge = (one: string, two: string, overrideFields?: unknown, key?: string) =>
     d.api("POST", "/customers/merge", { customerOneId: one, customerTwoId: two, ...(overrideFields ? { overrideFields } : {}) }, key ? { "idempotency-key": key } : undefined);
 
+  test("merging an eligible customer updates discount eligibility and advances its edit date", async () => {
+    const a = await d.customer(), b = await d.customer();
+    const made = await d.api("POST", "/discounts", { code: "MERGE10", kind: "percentage", percentOff: 10, customerIds: [a.id] });
+    assert.equal(made.status, 201, made.text);
+    const result = await merge(a.id, b.id);
+    assert.equal(result.status, 200, result.text);
+    const current = await d.api("GET", `/discounts/${made.body.id}`);
+    assert.equal(current.status, 200, current.text);
+    assert.deepEqual(current.body.customerIds, [b.id]);
+    assert.equal(current.body.createdAt, made.body.createdAt);
+    assert.equal(current.body.version, made.body.version + 1);
+    assert.ok(current.body.updatedAt > made.body.updatedAt);
+  });
+
   test("orders, addresses, consent history and tags move to the kept customer; the other is deleted and the events are queued", async () => {
     const a = await d.customer({ firstName: "Ada", tags: ["vip"] });
     const b = await d.customer({ lastName: "Lovelace", tags: ["wholesale"], phone: "+14155550140" });

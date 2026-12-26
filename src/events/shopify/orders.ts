@@ -7,6 +7,7 @@
 // draft lines) sends derivedLegacyId, the number Admin GraphQL gives as its legacyResourceId; `admin_graphql_api_id` is the gid GraphQL gives the
 // same record. A derived id can pass 2^53, and a JSON number past it loses its last digits (Number() here, JSON.parse at the receiver).
 // Money is Shopify's REST decimal string with two places ("10.00").
+import type { LandedCostLineSnapshot } from "../../landed-cost/port.ts";
 import { shippingLinesOfOrder } from "../../orders/shipping-lines.ts";
 import { publicCartToken, shopperCheckoutId } from "../../cart/public-token.ts";
 import { and, asc, eq, inArray } from "drizzle-orm";
@@ -47,8 +48,8 @@ type DisputeRow = typeof disputes.$inferSelect;
 type VariantInfo = { legacyId: bigint; weightGrams: number | null; taxable: boolean; inventoryTracked: boolean; hsCode: string | null; countryOfOrigin: string | null };
 type ProductInfo = { legacyId: bigint; vendor: string; isGiftCard: boolean };
 type Catalog = { variants: Map<string, VariantInfo>; products: Map<string, ProductInfo> };
-type LineDuty = { dutyMinor: bigint; importTaxMinor: bigint };
-type QuoteDutySnapshot = { lineDuties?: Record<string, { dutyMinor: string; importTaxMinor: string }> };
+type LineDuty = { dutyMinor: bigint; importTaxMinor: bigint; customs?: LandedCostLineSnapshot };
+type QuoteDutySnapshot = { lines?: LandedCostLineSnapshot[]; lineDuties?: Record<string, { dutyMinor: string; importTaxMinor: string }> };
 
 // ---- formats ----------------------------------------------------------------------------------
 
@@ -160,16 +161,18 @@ async function readOrderData(ctx: OrgReads, order: OrderRow) {
   const groups = refundGroups(rRows, rLines, plans, txs);
   const returns = await returnRefundsOf(ctx, order.id, rRows, plans);
   const lines = states.map((s) => s.line);
-  const snapshotDuties = (quoteRows[0]?.lineSnapshot as QuoteDutySnapshot | undefined)?.lineDuties ?? {};
+  const snapshot = quoteRows[0]?.lineSnapshot as QuoteDutySnapshot | undefined;
   const lineDuties = new Map<string, LineDuty>();
   if (order.landedCostMode === "ddp") {
+    const customs = new Map(snapshot?.lines?.map(line => [line.lineId, line]));
     for (const s of states) {
       const quoteLineId = s.line.requiresShipping ? s.line.taxReference ?? s.line.id : null;
-      const entry = quoteLineId ? snapshotDuties[quoteLineId] : undefined;
+      if (!quoteLineId) continue;
+      const entry = snapshot?.lineDuties?.[quoteLineId];
       if (!entry) continue;
       const dutyMinor = BigInt(entry.dutyMinor);
       const importTaxMinor = BigInt(entry.importTaxMinor);
-      if (dutyMinor > 0n || importTaxMinor > 0n) lineDuties.set(s.line.id, { dutyMinor, importTaxMinor });
+      if (dutyMinor > 0n || importTaxMinor > 0n) lineDuties.set(s.line.id, { dutyMinor, importTaxMinor, customs: customs.get(quoteLineId) });
     }
   }
   const shopLinePrices = shopOrderLines(order, lines);
@@ -265,8 +268,8 @@ function lineItem(d: OrderData, s: LineState, quantity: number, lineApplication:
   const dutySet = duty ? d.money(duty.dutyMinor) : null;
   const duties = duty && dutySet ? [{
     id: derivedId(`duty:${l.id}`),
-    harmonized_system_code: v?.hsCode ?? null,
-    country_code_of_origin: v?.countryOfOrigin ?? null,
+    harmonized_system_code: duty.customs ? duty.customs.hsCode : v?.hsCode ?? null,
+    country_code_of_origin: duty.customs ? duty.customs.countryOfOrigin : v?.countryOfOrigin ?? null,
     shop_money: dutySet.shop_money,
     presentment_money: dutySet.presentment_money,
     tax_lines: taxLines(duty.importTaxMinor, cur, d.money(duty.importTaxMinor), "Import tax"),

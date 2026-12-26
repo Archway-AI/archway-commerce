@@ -94,28 +94,34 @@ export const mayReadDestination = (ctx: AdminGraphqlCtx): boolean => ctx.canRead
 
 type SubscriptionInputArgs = { uri?: string | null; format?: string | null; includeFields?: string[] | null; metafieldNamespaces?: string[] | null; metafields?: { namespace?: string | null; key: string }[] | null; filter?: string | null; name?: string | null };
 
+async function matchingSubscriptions(ctx: AdminGraphqlCtx, query?: string | null) {
+  const expression = parseSearchQuery(query);
+  const canSeeAddress = mayReadDestination(ctx);
+  const rows = await visibleSubscriptions(ctx);
+  return rows.filter((row) => evalSearch(expression, row, (r, field, op, value, prefix) => {
+    switch (field) {
+      case "topic": return matchText(r.topic, value, prefix, true) || matchText(topicEnum(r.topic), value, prefix, true);
+      case "endpoint": return canSeeAddress && matchText(r.callbackUrl, value, prefix, true);
+      case "id": return matchId(r.legacyId, r.id, value, "WebhookSubscription", op);
+      case "created_at": return matchDate(r.createdAt, op, value);
+      case "updated_at": return matchDate(r.updatedAt, op, value);
+      default: return false;
+    }
+  }, (r, value, prefix) => matchText(r.topic, value, prefix) || (canSeeAddress && matchText(r.callbackUrl, value, prefix))));
+}
+
 export const appQueryResolvers: Record<string, Resolver> = {
   currentAppInstallation: (_p, _a, ctx) => installationNode(ctx),
 
   webhookSubscriptionsCount: async (_p, args: CountArgs, ctx) => {
-    const expression = parseSearchQuery(args.query);
-    const canSeeAddress = mayReadDestination(ctx);
-    const rows = await visibleSubscriptions(ctx);
-    const matches = rows.filter((row) => evalSearch(expression, row, (r, field, op, value, prefix) => {
-      switch (field) {
-        case "topic": return matchText(r.topic, value, prefix, true) || matchText(topicEnum(r.topic), value, prefix, true);
-        case "endpoint": return canSeeAddress && matchText(r.callbackUrl, value, prefix, true);
-        case "id": return matchId(r.legacyId, r.id, value, "WebhookSubscription", op);
-        case "created_at": return matchDate(r.createdAt, op, value);
-        case "updated_at": return matchDate(r.updatedAt, op, value);
-        default: return false;
-      }
-    }, (r, value, prefix) => matchText(r.topic, value, prefix) || (canSeeAddress && matchText(r.callbackUrl, value, prefix))));
+    const matches = await matchingSubscriptions(ctx, args.query);
     return countResult(matches.length, args);
   },
 
-  webhookSubscriptions: async (_p, args: PageArgs & { topics?: string[] | null; uri?: string | null; format?: string | null }, ctx) => {
-    let rows = await visibleSubscriptions(ctx);
+  webhookSubscriptions: async (_p, args: PageArgs & { query?: string | null; sortKey?: "CREATED_AT" | "ID" | null; topics?: string[] | null; uri?: string | null; format?: string | null }, ctx) => {
+    let rows = await matchingSubscriptions(ctx, args.query);
+    if (args.format) rows = rows.filter(r => r.format === args.format);
+    if (args.sortKey !== "ID") rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
     if (args.topics?.length) { const want = new Set<string | undefined>(args.topics.map((t) => resolveTopic(t))); rows = rows.filter((r) => want.has(r.topic)); }
     // A search by address is a read of the address: for a reader who may not see it, it matches nothing (the same rule as the email filters, personalFilter in governance/pii.ts).
     if (args.uri) { const uri = personalFilter(mayReadDestination(ctx), args.uri); rows = rows.filter((r) => uri !== undefined && r.callbackUrl === uri); }

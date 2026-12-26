@@ -1,3 +1,4 @@
+import { storefrontCountryCodes } from "../storefront-schema.ts";
 import { TAX_CODE_PATTERN } from "../tax/product-tax-code.ts";
 import { MAX_RICH_TEXT_CHARS, MAX_STORED_RICH_TEXT_CHARS, sanitizeHtml } from "./sanitize.ts";
 import type { RichTextProfile } from "./sanitize.ts";
@@ -245,7 +246,7 @@ const countryHsCodes: Read<Record<string, string>> = (value, field) => {
   const byCountry: Record<string, string> = {};
   for (const [name, raw] of Object.entries(object(value, field))) {
     const code = countryCode(name, field);
-    if (byCountry[code] || typeof raw !== "string" || !/^[0-9]{6,13}$/.test(raw)) {
+    if (!storefrontCountryCodes().has(code) || byCountry[code] || typeof raw !== "string" || !/^[0-9]{6,13}$/.test(raw)) {
       throw new UserError(400, "Use a single 6 to 13 digit customs code per country", { field });
     }
     byCountry[code] = raw;

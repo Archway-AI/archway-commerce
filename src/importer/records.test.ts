@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ADMIN_TOKEN, mockShop } from "../content/test-support.ts";
+import { digestOf } from "../translations/store.ts";
 import { appApi } from "./api.ts";
 import { readBulkJsonl } from "./bulk.ts";
 import { emptyDrafts, type ExtraDraft } from "./model.ts";
@@ -72,6 +73,35 @@ test("Shopify selling plan percentages import whole values and refuse fractions 
     ]);
     const plans = await shop.pool.query("select name, adjustment_value from base.cm__selling_plans where org_id = $1", [shop.orgId]);
     assert.deepEqual(plans.rows, [{ name: "Whole plan", adjustment_value: "10" }]);
+  } finally {
+    await shop.dropAll();
+  }
+});
+
+test("a menu metadata backfill preserves nested item IDs and translations", async () => {
+  const shop = await mockShop("import_menu_metadata");
+  try {
+    const input = { kind: "menu", ref: "migration-menu", sourceId: "gid://shopify/Menu/1899", data: {
+      handle: "migration-menu", title: "Migration Menu",
+      items: [{ type: "HTTP", title: "Home", url: "https://example.com/",
+        items: [{ type: "HTTP", title: "About", url: "https://example.com/about" }] }],
+    } };
+    const path = "/imports/records";
+    assert.equal((await shop.ok("POST", path, input)).action, "create");
+    const item = await shop.one(`select i.id, i.legacy_id
+      from base.cm__menu_items i join base.cm__menus m on (m.org_id,m.id)=(i.org_id,i.menu_id)
+      where m.org_id=$1 and m.handle='migration-menu' and i.parent_id is not null`, [shop.orgId]);
+    await shop.t_pool_rows(`insert into base.cm__markets (org_id,id,legacy_id,handle,name,currency,is_primary,languages)
+      values ($1,gen_random_uuid(),1910,'ca','Canada','CAD',true,'{EN,FR}')`, [shop.orgId]);
+    await shop.ok("PUT", `/translations/menu_item/${item.id}`, {
+      locale: "fr", translations: [{ key: "title", value: "À propos", translatableContentDigest: digestOf("About") }],
+    });
+    const updated = { ...input, data: { ...input.data, isDefault: true, createdAt: "2024-02-29T12:30:00Z" } };
+    assert.equal((await shop.ok("POST", path, updated)).action, "update");
+    const result = await shop.gql('query @inContext(language: FR) { menu(handle: "migration-menu") { items { items { id title } } } }');
+    assert.equal(result.errors, undefined);
+    assert.deepEqual(result.data.menu.items[0].items, [{ id: `gid://shopify/MenuItem/${item.legacy_id}`, title: "À propos" }]);
+    assert.equal((await shop.ok("POST", path, updated)).action, "unchanged");
   } finally {
     await shop.dropAll();
   }

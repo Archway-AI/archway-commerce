@@ -162,11 +162,15 @@ export const importMenu: Handler = async (c, body) => {
   const patch = { ...menuInput({ ...body, items }), createdAt, isDefault };
   required(patch.title, "title");
   const existing = await findRecord(c, (where) => c.db.select().from(t).where(and(eq(t.orgId, c.orgId), where)).limit(1), t.id, eq(t.handle, handleKey));
-  const [menu] = existing ? await readMenus(c.db, c.orgId, { id: existing.id }) : [];
-  const changed = !existing || (isDefault === true && !existing.isDefault)
+  if (!existing) return saveRecord(c, existing, true, (tx) => createMenu(tx, c.orgId, patch));
+  const [menu] = await readMenus(c.db, c.orgId, { id: existing.id });
+  const itemsChanged = !isDeepStrictEqual(menuShape(menu.items), importedMenuShape(items));
+  const changed = itemsChanged || (isDefault === true && !existing.isDefault)
     || (createdAt !== undefined && existing.createdAt?.getTime() !== createdAt.getTime())
-    || menu.title !== patch.title || menu.handle !== patch.handle || !isDeepStrictEqual(menuShape(menu.items), importedMenuShape(items));
-  return saveRecord(c, existing, changed, (tx) => existing ? updateMenu(tx, c.orgId, existing.id, existing.version, patch) : createMenu(tx, c.orgId, patch));
+    || menu.title !== patch.title || menu.handle !== patch.handle;
+  // Imported items have no local IDs. Replacing an unchanged tree would detach its translations.
+  if (!itemsChanged) patch.items = undefined;
+  return saveRecord(c, existing, changed, (tx) => updateMenu(tx, c.orgId, existing.id, existing.version, patch));
 };
 
 export const importMetaobjectDefinition: Handler = async (c, body) => {

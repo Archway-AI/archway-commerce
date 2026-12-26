@@ -61,6 +61,14 @@ describe("inventory activation through Admin GraphQL", () => {
     return output.result;
   }
 
+  test("a level ID includes both the item and the stocking location", async () => {
+    const id = inventoryLevelGid(w.shop.locationId, 11);
+    const levels = await run(`query($id:ID!, $query:String!) {
+      result: location(id:$id) { inventoryLevels(first:10,query:$query) { nodes { id } } }
+    }`, { id: location(w.shop.locationId), query: 'id:"' + id + '"' });
+    assert.deepEqual(levels.inventoryLevels.nodes, [{ id }]);
+  });
+
   test("toggles atomically, returns activated levels in request order and never resets existing stock", async () => {
     const a = await site(), b = await site();
     const args = { item: large, updates: [change(a), change(w.shop.locationId)] };

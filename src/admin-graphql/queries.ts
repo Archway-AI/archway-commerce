@@ -342,7 +342,11 @@ export function locationNode(ctx: AdminGraphqlCtx, loc: LocationRow) {
 function matchesLevel(expr: ReturnType<typeof parseSearchQuery>, level: InventoryLevelRow, variant: VariantRow) {
   return evalSearch(expr, level, (row, field, op, value) => {
     switch (field) {
-      case "id": return matchId(derivedLegacyId(row.locationId), row.locationId, value, "InventoryLevel", op);
+      case "id": {
+        if (!value.startsWith("gid://")) return matchId(derivedLegacyId(row.locationId), row.locationId, value, "InventoryLevel", op);
+        const key = parseInventoryLevelGid(value);
+        return op === "=" && key?.locationId === row.locationId && key.itemLegacyId === variant.legacyId;
+      }
       case "inventory_item_id": return matchId(variant.legacyId, variant.id, value, "InventoryItem", op);
       case "created_at": return matchDate(row.createdAt, op, value);
       case "updated_at": return matchDate(row.updatedAt, op, value);

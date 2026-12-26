@@ -51,6 +51,16 @@ describe("WebhookSubscription nested fields", () => {
     }`, { id });
     assert.deepEqual(read.webhookSubscription, rename.webhookSubscription);
     assert.deepEqual(read.webhookSubscriptions.nodes, [read.webhookSubscription]);
+    const filters = await request(`{
+      missing: webhookSubscriptions(first:1, query:"topic:orders/create") { nodes { id } }
+      count: webhookSubscriptionsCount(query:"topic:orders/create") { count }
+      wrongFormat: webhookSubscriptions(first:1, format:XML) { nodes { id } }
+      matching: webhookSubscriptions(first:1, format:JSON, query:"topic:products/create", sortKey:ID) { nodes { id } }
+    }`, {});
+    assert.deepEqual(filters.missing.nodes, []);
+    assert.equal(filters.count.count, 0);
+    assert.deepEqual(filters.wrongFormat.nodes, []);
+    assert.deepEqual(filters.matching.nodes, [{ id }]);
     const made = await shop.ok("POST", "/products", { title: "Selected", handle: "selected-wh" }, 201);
     await shop.ok("PUT", "/metafields", { metafields: [
       ...pairs, { namespace: "custom", key: "size" }, { namespace: "public", key: "color" }, { namespace: "extra", key: "material" },

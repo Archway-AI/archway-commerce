@@ -10,6 +10,7 @@ import { newCart, seedShop } from "../checkout/test-support.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { withTx } from "../db/client.ts";
 import { inventoryLevels, locations } from "../db/schema.ts";
+import { inventoryItemInput } from "../inventory/input.ts";
 import { createKey } from "../governance/keys.ts";
 import { createShipment as createNativeShipment, shipShipment } from "../inventory/shipments.ts";
 import { shipmentCreateInput } from "../inventory/input.ts";
@@ -458,6 +459,7 @@ describe("Admin inventory transfers and shipments", () => {
       unitCost: { amount: "7.25", currencyCode: "CAD" }, measurement: { weight: { value: 500, unit: "GRAMS" } },
     });
     assert.deepEqual((await gql(edit, args, write, key)).inventoryItemUpdate, result);
+    assert.throws(() => inventoryItemInput({ countryHsCodes: { QQ: "610910" } }));
     const codes = [{ countryCode: "US", harmonizedSystemCode: "6109100010" }, { countryCode: "GB", harmonizedSystemCode: "6109100020" }];
     const customs = await gql(edit, { id: large, input: {
       provinceCodeOfOrigin: "ON", countryHarmonizedSystemCodes: [...codes, { countryCode: null, harmonizedSystemCode: "610990" }],
