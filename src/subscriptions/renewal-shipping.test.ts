@@ -325,7 +325,7 @@ describe("a renewal's shipping", () => {
             headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": randomUUIDv7() },
             body: JSON.stringify({ query: "mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } userErrors { field message } } }", variables: { input: {
               orderId: adminGid("Order", order.legacyId), refundLineItems: [{ lineItemId: `gid://shopify/LineItem/${teeLine.id}`, quantity: 1 }], shipping: { fullRefund: true },
-              transactions: [{ orderId: adminGid("Order", order.legacyId), amount: named.stated, kind: "REFUND", gateway: "shopify_payments" }] } } }) });
+              transactions: [{ orderId: adminGid("Order", order.legacyId), amount: named.stated, kind: "REFUND", gateway: "stripe" }] } } }) });
           const json = await res.json() as { data?: { refundCreate?: { userErrors: unknown[] } }; errors?: unknown };
           if (json.errors || json.data?.refundCreate?.userErrors.length) refusal = JSON.stringify(json);
         }
