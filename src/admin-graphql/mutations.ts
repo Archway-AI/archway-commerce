@@ -2,7 +2,7 @@
 // Every mutation delegates to an EXISTING governed action (no second write path).
 // Pending approvals return Shopify-shaped userErrors with code PENDING_APPROVAL plus extensions.governance and x-governance-request.
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { WriteError } from "../admin/input.ts";
 import { ordersCutoff } from "../apps/guard.ts";
 import { actionNeedsAll, satisfies } from "../apps/scopes.ts";
@@ -12,7 +12,7 @@ import { pgError } from "../checkout/db-errors.ts";
 import { canonicalJson } from "../governance/canonical.ts";
 import {
   collections, customers, fulfillmentOrders, govRequests,
-  locations, orders, paymentTransactions, products, refundLines, refunds, variants,
+  locations, orders, products, variants,
 } from "../db/schema.ts";
 import { iso } from "../format.ts";
 import type { ActionName } from "../governance/actions.ts";
@@ -27,11 +27,11 @@ import { RefundError, checkRefund, parseStoredRefundParams, refuseReplacementCar
 import type { RefundLineItemInput } from "../orders/refund.ts";
 import { lineStates } from "../orders/state.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { adminGid, isMarketOrder, parseAdminGid, parseMoneyToMinor, parseTypedGid, slugifyHandle, weightToGrams } from "./gids.ts";
+import { adminGid, parseAdminGid, parseMoneyToMinor, parseTypedGid, slugifyHandle, weightToGrams } from "./gids.ts";
 import {
   customerNode, findCollectionByGid, findCustomerByGid, findInventoryItemByGid, findLocationByGid,
   findOrderByGid, findProductByGid, inventoryItemNode, loadFulfillmentNode, loadShopRow, locationNode,
-  marketRefundNode, orderNode, productNode, refundNode, shopNode, variantNode,
+  findRefundNode, orderNode, productNode, shopNode, variantNode,
 } from "./queries.ts";
 import { minorAsNumber, sumMinor } from "../money/money.ts";
 
@@ -948,24 +948,11 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
 
     ctx.memo.clear();
     const [freshOrder] = await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), eq(orders.id, order.id)));
-    if (freshOrder && isMarketOrder(freshOrder)) {
-      return { order: orderNode(ctx, freshOrder), refund: await marketRefundNode(ctx, freshOrder, ran.request.id), userErrors: [] };
-    }
-    const [byReq] = await ctx.db.select().from(refunds).where(and(eq(refunds.orgId, ctx.orgId), eq(refunds.id, ran.request.id)));
-    const refundRow = byReq ?? (await ctx.db.select().from(refunds)
-      .where(and(eq(refunds.orgId, ctx.orgId), eq(refunds.orderId, order.id)))
-      .orderBy(desc(refunds.createdAt), desc(refunds.id)).limit(1))[0];
-
-    let refundGraphNode = null;
-    if (freshOrder && refundRow) {
-      const [rLines, states, txRows] = await Promise.all([
-        ctx.db.select().from(refundLines).where(and(eq(refundLines.orgId, ctx.orgId), eq(refundLines.refundId, refundRow.id))),
-        lineStates(ctx.db, ctx.orgId, freshOrder.id),
-        ctx.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, freshOrder.id))),
-      ]);
-      refundGraphNode = refundNode(ctx, refundRow, freshOrder, rLines, new Map(states.map((s) => [s.line.id, s])), txRows);
-    }
-    return { order: freshOrder ? orderNode(ctx, freshOrder) : null, refund: refundGraphNode, userErrors: [] };
+    return {
+      order: freshOrder ? orderNode(ctx, freshOrder) : null,
+      refund: freshOrder ? await findRefundNode(ctx, freshOrder, ran.request.id) : null,
+      userErrors: [],
+    };
   },
 
   fulfillmentCreate: async (

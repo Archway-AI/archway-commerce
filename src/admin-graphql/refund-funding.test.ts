@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
-import { deliver, stripeEvent } from "../checkout/test-support.ts";
+import { and, eq } from "drizzle-orm";
+import { writeCart } from "../cart/cart.ts";
+import { issueTokens } from "../customer/store.ts";
+import { availableStoreCreditMinor } from "../customer/store-credit-tender.ts";
+import { carts, checkouts, customerAccountClients, orders } from "../db/schema.ts";
+import { codeHash, issueGiftCard } from "../giftcards/store.ts";
+import { deliver, sessionObject, stripeEvent } from "../checkout/test-support.ts";
 import { ADMIN_TOKEN, orderWorld, type OrderWorld } from "../orders/test-support.ts";
 
 let world: OrderWorld;
@@ -11,17 +17,43 @@ before(async () => {
 });
 after(async () => { await world?.done(); });
 
+type Refund = {
+  id: string;
+  totalRefundedSet: { shopMoney: { amount: string } };
+  transactions: { nodes: { gateway: string; amountSet: { shopMoney: { amount: string } } }[] };
+  refundLineItems: { nodes: { restockType: string }[] };
+};
+const fields = `id totalRefundedSet { shopMoney { amount } }
+  transactions(first: 10) { nodes { gateway amountSet { shopMoney { amount } } } }
+  refundLineItems(first: 10) { nodes { restockType } }`;
+
+async function readBack(orderId: string, expected: Refund) {
+  const response = await world.app.request("/admin/api/2026-10/graphql.json", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN },
+    body: JSON.stringify({ query: `query($orderId:ID!,$id:ID!) {
+      refund(id:$id) { ${fields} }
+      order(id:$orderId) { refunds { ${fields} } }
+    }`, variables: { orderId, id: expected.id } }),
+  });
+  const body = await response.json() as { errors?: unknown[]; data: { refund: Refund; order: { refunds: Refund[] } } };
+  assert.equal(body.errors, undefined, JSON.stringify(body.errors));
+  assert.deepEqual(body.data.refund, expected);
+  assert.deepEqual(body.data.order.refunds.find((r) => r.id === expected.id), expected);
+  return body.data.order.refunds;
+}
+
 async function refund(input: object, key: string = randomUUID()) {
   const response = await world.app.request("/admin/api/2026-10/graphql.json", {
     method: "POST",
     headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": key },
     body: JSON.stringify({ query: `mutation($input: RefundInput!) {
-      refundCreate(input:$input) { refund { id } userErrors { field message } }
+      refundCreate(input:$input) { refund { ${fields} } userErrors { field message } }
     }`, variables: { input } }),
   });
   const body = await response.json() as {
     errors?: unknown[];
-    data: { refundCreate: { refund: { id: string } | null; userErrors: {field: string[]; message: string}[] } };
+    data: { refundCreate: { refund: Refund | null; userErrors: {field: string[]; message: string}[] } };
   };
   assert.equal(body.errors, undefined, JSON.stringify(body.errors));
   return body.data.refundCreate;
@@ -82,6 +114,9 @@ test("the quote, approved parents and two provider effects agree after a paid ed
   const made = await refund(request, key);
   assert.deepEqual(made.userErrors, []);
   assert.ok(made.refund);
+  assert.equal(made.refund.totalRefundedSet.shopMoney.amount, "15.0");
+  assert.deepEqual(made.refund.transactions.nodes.map(t => t.amountSet.shopMoney.amount).sort(), ["10.0", "5.0"]);
+  assert.deepEqual(await readBack(orderId, made.refund), [made.refund]);
   assert.deepEqual(await refund(request, key), made);
   assert.deepEqual(world.stripe.refundCalls.slice(calls).map(c => [c.params.payment_intent, c.params.amount]),
     [[intent, 1000], [order.stripePaymentIntentId, 500]]);
@@ -108,7 +143,80 @@ test("CANCEL releases exactly one committed unit and a retry cannot restock it t
   const made = await refund(input, key);
   assert.deepEqual(made.userErrors, []);
   assert.ok(made.refund);
+  assert.deepEqual(made.refund.refundLineItems.nodes, [{ restockType: "CANCEL" }]);
+  assert.deepEqual(await readBack(orderId, made.refund), [made.refund]);
   assert.equal(await committed(), before - 1);
   assert.deepEqual(await refund(input, key), made);
   assert.equal(await committed(), before - 1);
+});
+
+test("gift-only replay finds its own refund after another tender is refunded", async () => {
+  const { shop, app, stripe } = world;
+  const code = "PAYBACKTEST00001";
+  await world.db.transaction((tx) => issueGiftCard(tx, shop.orgId, {
+    initialMinor: 500, currency: "CAD", codeSha256: codeHash(code), lastCharacters: "0001", expiresAt: null, note: null,
+  }, "test", randomUUID()));
+  const { cart } = await writeCart(shop.ctx, {
+    kind: "create", input: { lines: [{ merchandiseId: shop.B.gid, quantity: 1 }], giftCardCodes: [code] },
+  });
+  assert.ok(cart);
+  const started = await app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
+  assert.ok([200, 303].includes(started.status));
+  const session = stripe.last();
+  const event = stripeEvent("checkout.session.completed", sessionObject({
+    checkoutId: session.key, orgId: shop.orgId, sessionId: session.id, amountTotal: 1000, paymentIntent: "pi_refund_gift",
+  }));
+  assert.equal((await deliver(app, shop.orgId, event)).status, 200);
+  const [order] = (await world.t.pool.query(
+    "select legacy_id from base.cm__orders where org_id=$1 and stripe_payment_intent_id=$2", [shop.orgId, "pi_refund_gift"],
+  )).rows;
+  const orderId = `gid://shopify/Order/${order.legacy_id}`;
+  const tx = (gateway: string, amount: string) => ({ orderId, amount, gateway, kind: "REFUND" });
+  const key = randomUUID();
+  const firstInput = { orderId, transactions: [tx("gift_card", "2.00")] };
+  const first = await refund(firstInput, key);
+  assert.ok(first.refund, JSON.stringify(first.userErrors));
+  const second = await refund({ orderId, transactions: [tx("gift_card", "3.00"), tx("stripe", "1.00")] });
+  assert.ok(second.refund, JSON.stringify(second.userErrors));
+  assert.deepEqual(await refund(firstInput, key), first);
+  assert.equal(second.refund.totalRefundedSet.shopMoney.amount, "4.0");
+  assert.deepEqual(second.refund.transactions.nodes.map(t => t.gateway).sort(), ["gift_card", "stripe"]);
+  assert.deepEqual(await readBack(orderId, first.refund), [first.refund, second.refund]);
+  await readBack(orderId, second.refund);
+  assert.deepEqual(await world.violations(), []);
+});
+
+test("store credit replay returns the requested credit and preserves the balance", async () => {
+  const { db, shop, app, stripe } = world;
+  const orgId = shop.orgId;
+  const email = "credit-refund@example.test";
+  const { id } = await world.ok("POST", "/customers", { email }, 201);
+  const clientId = randomUUID();
+  await db.insert(customerAccountClients).values({ orgId, id: randomUUID(), clientId, redirectUris: ["https://example.test/callback"] });
+  const { accessToken } = await db.transaction((tx) => issueTokens(tx, orgId, id, clientId, new Date(), "openid email customer-account-api:full"));
+  await world.ok("POST", `/customers/${id}/store-credit/credit`, { creditAmount: { amount: "15.00", currencyCode: "CAD" } });
+  const { cart } = await writeCart({ ...shop.ctx, country: "CA" }, { kind: "create", input: {
+    lines: [{ merchandiseId: shop.B.gid, quantity: 1 }],
+    buyerIdentity: { email, countryCode: "CA", customerAccessToken: accessToken,
+      deliveryAddressPreferences: [{ deliveryAddress: { country: "CA", address1: "12 Old St", city: "Ottawa", province: "ON", zip: "K1A 0B1" } }] },
+  } });
+  assert.ok(cart);
+  await db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, orgId), eq(carts.id, cart.cart.id)));
+  const result = await app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
+  assert.equal(result.status, 303);
+  const [order] = await db.select({ legacyId: orders.legacyId }).from(orders)
+    .innerJoin(checkouts, and(eq(checkouts.orgId, orders.orgId), eq(checkouts.id, orders.checkoutId)))
+    .where(and(eq(orders.orgId, orgId), eq(checkouts.cartId, cart.cart.id)));
+  const orderId = `gid://shopify/Order/${order.legacyId}`;
+  const input = (amount: string) => ({ orderId, transactions: [{ orderId, amount, gateway: "store_credit", kind: "REFUND" }] });
+  const key = randomUUID();
+  const before = stripe.refundCalls.length;
+  const first = await refund(input("2.00"), key);
+  assert.ok(first.refund, JSON.stringify(first.userErrors));
+  const second = await refund(input("3.00"));
+  assert.ok(second.refund, JSON.stringify(second.userErrors));
+  assert.deepEqual(await refund(input("2.00"), key), first);
+  assert.deepEqual(await readBack(orderId, first.refund), [first.refund, second.refund]);
+  assert.equal(await availableStoreCreditMinor(db, orgId, id, "CAD"), 500n);
+  assert.equal(stripe.refundCalls.length, before);
 });
