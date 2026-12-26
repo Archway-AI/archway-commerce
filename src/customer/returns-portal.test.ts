@@ -394,6 +394,33 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     assert.equal(gqlOrder.returnInformation.returnableLineItems.nodes[0].quantity, 1, "1 of 2 remaining");
     assert.equal(gqlOrder.returns.nodes[0].name, `#${order.number}-R1`);
 
+    const anotherOrder = await placeOrder("member@example.com", { b: 1 });
+    const returnId = createdJson.return.admin_graphql_api_id;
+    const lookup = async (token: string, id: string) => {
+      const result = await query(cApp, token, `query ($id: ID!, $own: ID!, $other: ID!) {
+        return(id: $id) { id status returnLineItemsCount { count } }
+        customer { return(id: $id) { id } }
+        order(id: $own) { return(id: $id) { id } }
+        other: order(id: $other) { return(id: $id) { id } }
+      }`, { id, own: `gid://shopify/Order/${order.legacyId}`, other: `gid://shopify/Order/${anotherOrder.order.legacyId}` });
+      assert.deepEqual(result.json.errors, undefined);
+      return result.json.data;
+    };
+    const found = await lookup(tokens.access_token, encodeURIComponent(returnId));
+    assert.deepEqual(found.return, { id: returnId, status: "REQUESTED", returnLineItemsCount: { count: 1 } });
+    assert.equal(found.customer.return.id, returnId);
+    assert.equal(found.order.return.id, returnId);
+    assert.equal(found.other.return, null);
+    for (const id of ["gid://shopify/Return/9999999999999999999", `gid://shopify/Order/${order.legacyId}`]) {
+      assert.equal((await lookup(tokens.access_token, id)).return, null);
+    }
+    const otherShop = await seedShop(dbCtx.db);
+    for (const viewer of [await signIn(cApp, client, "other@example.com"), await signIn(cApp, await newClient(dbCtx.db, otherShop.orgId), "member@example.com")]) {
+      const denied = await lookup(viewer.tokens.access_token, returnId);
+      assert.equal(denied.return, null);
+      assert.equal(denied.customer.return, null);
+    }
+
     // Customer Account GraphQL: Mutation.orderRequestReturn for the second unit
     const gqlMut = await query(cApp, tokens.access_token, `
       mutation ($orderId: ID!, $items: [RequestedLineItemInput!]!) {

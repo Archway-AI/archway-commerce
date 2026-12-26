@@ -1,5 +1,5 @@
 // Subscription contracts in the Customer Account API: `Customer.subscriptionContracts`, `Customer.subscriptionContract(id)`, and the mutations a customer
-// uses on their own subscription (cancel, pause, activate, skip a billing cycle). The customer comes from the access token and from nothing in the query.
+// uses on their own subscription (cancel, pause, activate, skip or restore a billing cycle). The customer comes from the access token and from nothing in the query.
 // A mutation is a governed action (cm.subscription.*): it is asked of governance as an agent acting for the customer, run once, and the contract is read again.
 import { contractAttributes, contractAttributesOf } from "./custom-attributes.ts";
 import { WriteError } from "../admin/input.ts";
@@ -10,7 +10,7 @@ import type { ActionName } from "../governance/actions.ts";
 import { governed } from "../governance/run.ts";
 import { gid, iso, money, parseGid } from "../format.ts";
 import { logger } from "../ops/log.ts";
-import { addInterval, readContracts } from "./contracts.ts";
+import { addInterval, contractShipping, readContracts } from "./contracts.ts";
 import type { ContractRow } from "./contracts.ts";
 
 const count = (n: number) => ({ count: n, precision: "EXACT" });
@@ -82,7 +82,15 @@ export function contractNode(ctx: AccountCtx, c: ContractRow) {
     ...view,
     // Its own attributes, or, on a contract made before db/0789, its origin order's: what the Admin API shows and each renewal order carries.
     customAttributes: () => contractAttributes(ctx.db, c),
-    appEligibleForCustomerActions: true, app: null, deliveryMethod: null, paymentInstrument: null, priceBreakdownEstimate: null,
+    appEligibleForCustomerActions: true, app: null, paymentInstrument: null, priceBreakdownEstimate: null,
+    deliveryMethod: async () => {
+      const origin = c.originOrderId ? await loadOrderById(ctx, c.originOrderId) : null;
+      const { address, title } = contractShipping(c, origin);
+      return address ? {
+        __typename: "SubscriptionDeliveryMethodShipping", address,
+        shippingOption: { title, presentmentTitle: title, description: null },
+      } : null;
+    },
     lines: (args: PageArgs) => connection(lines, args, (n) => n.id),
     discounts: (args: PageArgs) => connection([], args, () => ""),
     orders: (args: PageArgs) => orderConnection(ctx, args, c.id),
@@ -135,20 +143,22 @@ type UserError = { code: string; field: string[]; message: string };
 const NOT_FOUND: UserError = { code: "SUBSCRIPTION_CONTRACT_DOES_NOT_EXIST", field: ["subscriptionContractId"], message: "Subscription contract does not exist" };
 
 /** Runs one governed action for the signed-in customer on one of their contracts. Returns the contract as it is after, or what went wrong. */
-async function act(ctx: AccountCtx, action: ActionName, contractId: string, skip?: { contract: ContractRow; billingDate: Date }): Promise<{ contract: ContractRow } | { error: UserError }> {
+async function act(ctx: AccountCtx, action: ActionName, contractId: string, cycle?: { contract: ContractRow; billingDate: Date }): Promise<{ contract: ContractRow } | { error: UserError }> {
   const legacy = contractLegacyId(contractId);
   const { orgId, customerId } = ctx.principal;
-  const seen = skip?.contract ?? (legacy === null ? undefined : (await readContracts(ctx.db, orgId, { customerId, legacyId: legacy }))[0]);
+  const seen = cycle?.contract ?? (legacy === null ? undefined : (await readContracts(ctx.db, orgId, { customerId, legacyId: legacy }))[0]);
   if (!seen) return { error: NOT_FOUND };
   const rt = ctx.deps.runtime;
   if (!rt) return { error: { code: "INVALID", field: [], message: "Subscriptions cannot be changed on this server" } };
   const who = `customer:${customerId}`;
+  const at = cycle?.billingDate.toISOString();
+  const billing = action === "cm.subscription.unskip" ? { skippedAt: at } : at ? { expectedCycleAt: at } : {};
   try {
     const result = await governed(rt, {
-      action, params: { contractId: seen.id, customerId, by: who, ...(skip ? { expectedCycleAt: skip.billingDate.toISOString() } : {}) },
+      action, params: { contractId: seen.id, customerId, by: who, ...billing },
       actor: { kind: "agent", id: who, display: `Customer ${customerId}`, role: "agent", orgId, onBehalfOf: who },
       // One request per contract state: a double click replays the answer, a change after it is a new request.
-      idempotencyKey: `${action}:${seen.id}:v${seen.version}`,
+      idempotencyKey: `${action}:${seen.id}:v${seen.version}${action === "cm.subscription.unskip" ? `:${at}` : ""}`,
     });
     if (result.kind !== "executed") return { error: { code: "INVALID", field: [], message: "This change is waiting for approval" } };
   } catch (error) {
@@ -163,7 +173,7 @@ async function act(ctx: AccountCtx, action: ActionName, contractId: string, skip
     ctx.memo.delete("subscription-contracts");
   }
   const [after] = await readContracts(ctx.db, orgId, { customerId, id: seen.id });
-  return { contract: after };
+  return after ? { contract: after } : { error: NOT_FOUND };
 }
 
 const statusUpdate = (action: ActionName) => async (_p: unknown, { subscriptionContractId }: { subscriptionContractId: string }, ctx: AccountCtx) => {
@@ -171,21 +181,41 @@ const statusUpdate = (action: ActionName) => async (_p: unknown, { subscriptionC
   return "error" in done ? { contract: null, userErrors: [done.error] } : { contract: contractNode(ctx, done.contract), userErrors: [] };
 };
 
+type CycleInput = { contractId: string; selector: { index?: number | null; date?: string | null } };
+
+function selectSkippedCycle(c: ContractRow, { index, date }: CycleInput["selector"]): { next: Cycle } | { error: string } {
+  if ((index == null) === (date == null)) return { error: "Choose a billing cycle by index or date" };
+  const at = date == null ? NaN : new Date(date).getTime();
+  const skipped = cyclesOf(c, 0);
+  const next = skipped.find((x) => index != null ? x.index === index
+    : x.at.getTime() <= at && at < addInterval(x.at, c.billingInterval, c.billingIntervalCount).getTime());
+  if (!next) return { error: "No upcoming skipped billing cycle matches this selector" };
+  if (next !== skipped.at(-1)) return { error: "A later billing cycle is skipped: unskip it first" };
+  return { next };
+}
+
+const changeCycle = (action: "cm.subscription.skip" | "cm.subscription.unskip") =>
+  async (_p: unknown, { billingCycleInput }: { billingCycleInput: CycleInput }, ctx: AccountCtx) => {
+    const invalid = (message: string, field = "selector") => ({
+      billingCycle: null, userErrors: [{ code: "INVALID", field: ["billingCycleInput", field], message }],
+    });
+    const { contractId, selector } = billingCycleInput;
+    const legacy = contractLegacyId(contractId);
+    const seen = legacy === null ? undefined : (await loadContracts(ctx)).find((c) => c.legacyId === legacy);
+    if (!seen) return invalid(NOT_FOUND.message, "contractId");
+    const skip = action === "cm.subscription.skip";
+    const chosen = skip ? selectNextCycle(seen, selector) : selectSkippedCycle(seen, selector);
+    if ("error" in chosen) return invalid(chosen.error);
+    const { next } = chosen;
+    const done = await act(ctx, action, contractId, { contract: seen, billingDate: next.at });
+    if ("error" in done) return invalid(done.error.message, done.error.code === NOT_FOUND.code ? "contractId" : "selector");
+    return { billingCycle: cycleNode(done.contract, { ...next, skipped: skip }), userErrors: [] };
+  };
+
 export const subscriptionMutations = {
   subscriptionContractCancel: statusUpdate("cm.subscription.cancel"),
   subscriptionContractPause: statusUpdate("cm.subscription.pause"),
   subscriptionContractActivate: statusUpdate("cm.subscription.resume"),
-  /** Only the next billing cycle can be skipped: by its index or by a date inside it. */
-  subscriptionBillingCycleSkip: async (_p: unknown, { billingCycleInput }: { billingCycleInput: { contractId: string; selector: { index?: number | null; date?: string | null } } }, ctx: AccountCtx) => {
-    const invalid = (message: string) => ({ billingCycle: null, userErrors: [{ code: "INVALID", field: ["billingCycleInput", "selector"], message }] });
-    const legacy = contractLegacyId(billingCycleInput.contractId);
-    const seen = legacy === null ? undefined : (await loadContracts(ctx)).find((c) => c.legacyId === legacy);
-    if (!seen) return { billingCycle: null, userErrors: [{ ...NOT_FOUND, field: ["billingCycleInput", "contractId"] }] };
-    const chosen = selectNextCycle(seen, billingCycleInput.selector);
-    if ("error" in chosen) return invalid(chosen.error);
-    const { next } = chosen;
-    const done = await act(ctx, "cm.subscription.skip", billingCycleInput.contractId, { contract: seen, billingDate: next.at });
-    if ("error" in done) return { billingCycle: null, userErrors: [{ code: "INVALID", field: done.error.field, message: done.error.message }] };
-    return { billingCycle: cycleNode(done.contract, { ...next, skipped: true }), userErrors: [] };
-  },
+  subscriptionBillingCycleSkip: changeCycle("cm.subscription.skip"),
+  subscriptionBillingCycleUnskip: changeCycle("cm.subscription.unskip"),
 };

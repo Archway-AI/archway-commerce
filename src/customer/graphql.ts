@@ -16,9 +16,10 @@ import type { Db } from "../db/client.ts";
 import { parseGid } from "../format.ts";
 import { clientQueryError, safeGraphqlResult } from "../ops/http.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
-import { addressRowNode, customerNode, loadCustomer, loadOrder, orderDiscountsForAccount, orderLinesForAccount, orderNode, returnNode, shopCurrency, once } from "./account.ts";
+import { addressRowNode, customerNode, loadCustomer, loadOrder, orderDiscountsForAccount, orderLinesForAccount, orderNode, plainId, returnForAccount, returnNode, shopCurrency, once } from "./account.ts";
 import { UserError } from "../admin/input.ts";
 import { withTx } from "../db/client.ts";
+import { draftOrderForAccount } from "./draft-orders.ts";
 import { reasonOfDefinitionId } from "../returns/reasons.ts";
 import { parseRequestBody, requestReturn } from "../returns/store.ts";
 import type { AccountCtx } from "./account.ts";
@@ -66,12 +67,6 @@ export const fieldResolver = (source: any, args: any, ctx: AccountCtx, info: any
 
 const userErrors = (errors: { code: string; field: string[]; message: string }[]) => errors.map((e) => ({ code: e.code, field: e.field, message: e.message }));
 
-/** An id as a storefront may hand it back: Next.js route parameters keep their percent-encoding, so `gid%3A%2F%2F...` is read as `gid://...`. */
-const plainId = (id: string): string => {
-  if (id.startsWith("gid://")) return id;
-  try { return decodeURIComponent(id); } catch { return id; }
-};
-
 const addressIdOf = (id: string): bigint | null => {
   const parsed = parseGid(plainId(id));
   return parsed?.type === "CustomerAddress" ? BigInt(parsed.id) : null;
@@ -105,6 +100,8 @@ const resolvers: Record<string, Record<string, (parent: unknown, args: any, ctx:
       const row = await loadOrder(ctx, BigInt(parsed.id));
       return row ? orderNode(ctx, row) : null;
     },
+    draftOrder: (_p, { id }: { id: string }, ctx) => draftOrderForAccount(ctx, id),
+    return: (_p, { id }: { id: string }, ctx) => returnForAccount(ctx, id),
     shop: async (_p, _a, ctx) => {
       const [shop] = await once(ctx, "shop-row", () => ctx.db.select().from(shops).where(eq(shops.orgId, ctx.principal.orgId)));
       return { __typename: "Shop", id: gid("Shop", 1), name: shop?.name ?? "", url: ctx.deps.storefrontUrl, myshopifyDomain: shop?.myshopifyDomain ?? new URL(ctx.deps.publicUrl).host, email: shop?.contactEmail ?? "", currency: await shopCurrency(ctx) };
@@ -185,7 +182,7 @@ const resolvers: Record<string, Record<string, (parent: unknown, args: any, ctx:
         throw err;
       }
     },
-    // Subscriptions: a customer cancels, pauses, resumes or skips their own (each one a governed action).
+    // Subscriptions: a customer cancels, pauses, resumes, skips or restores a cycle on their own subscription (each one a governed action).
     ...subscriptionMutations,
   },
   // Image.url(transform:) and transformedSrc(...) through the shop's image transform, as in the Storefront API.

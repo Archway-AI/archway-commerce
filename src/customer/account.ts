@@ -2,6 +2,8 @@
 // Account schema describes. Each function returns plain objects. GraphQL's default field resolver (src/customer/graphql.ts) reads a
 // field from the object by name, calls it when it is a function (with the field's arguments), and answers an empty value for a
 // required list or connection that the object leaves out.
+import { isUuid } from "../admin-graphql/gids.ts";
+import { draftOrdersForAccount } from "./draft-orders.ts";
 import { subtractMinor } from "../money/money.ts";
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { displayOrderName } from "../orders/name.ts";
@@ -23,7 +25,7 @@ import type { AddressRow } from "./addresses.ts";
 import { customerSubscriptionFields } from "../subscriptions/customer-api.ts";
 import { effectiveReturnShippingFeeMinor, evaluateOrderReturnEligibility, loadReturnPolicy } from "../returns/policy.ts";
 import { allReasonDefinitions, reasonDefinitionOf } from "../returns/reasons.ts";
-import { listReturns } from "../returns/store.ts";
+import { listReturns, presentReturn, returnDetail } from "../returns/store.ts";
 import type { ReturnReason } from "../db/schema.ts";
 import { products, returnLines, returns as returnsTable } from "../db/schema.ts";
 import { ne } from "drizzle-orm";
@@ -44,12 +46,18 @@ export const once = <T>(ctx: AccountCtx, key: string, load: () => Promise<T>): P
   return hit;
 };
 
+/** An id as a storefront may hand it back: Next.js route parameters keep their percent-encoding, so `gid%3A%2F%2F...` is read as `gid://...`. */
+export const plainId = (id: string): string => {
+  if (id.startsWith("gid://")) return id;
+  try { return decodeURIComponent(id); } catch { return id; }
+};
+
 // ---- pagination -----------------------------------------------------------------------------------------
 
 export type PageArgs = { first?: number | null; last?: number | null; after?: string | null; before?: string | null; reverse?: boolean | null };
 
 const encode = (key: string) => Buffer.from(JSON.stringify({ i: key })).toString("base64url");
-const decode = (cursor: string | null | undefined): string | null => {
+export const decode = (cursor: string | null | undefined): string | null => {
   if (!cursor) return null;
   try {
     const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
@@ -124,7 +132,7 @@ export const addressRowNode = (row: AddressRow) => addressNode({
 });
 
 /** An order's shipping or billing address, in Shopify's MailingAddress shape. */
-function orderAddressNode(orderLegacyId: bigint, kind: string, a: MailingAddress | null, phone: string | null) {
+export function orderAddressNode(orderLegacyId: bigint, kind: string, a: MailingAddress | null, phone: string | null) {
   if (!a?.address1 && !a?.name) return null;
   return addressNode({
     id: `gid://shopify/${kind}/${orderLegacyId}`, firstName: a.firstName, lastName: a.lastName, company: a.company, address1: a.address1, address2: a.address2,
@@ -369,11 +377,7 @@ export function orderNode(ctx: AccountCtx, order: OrderRow) {
       const [rows, entries, discounts] = await Promise.all([listReturns(ctx.db, orgId, { orderId: order.id, limit: 100 }), linesOf(ctx, order), discountsOf(ctx, order)]);
       return connection(rows.map((r) => returnNode(order, r, entries, discounts)), args, (n) => n.id);
     },
-    return: async ({ id }: { id: string }) => {
-      const [rows, entries, discounts] = await Promise.all([listReturns(ctx.db, orgId, { orderId: order.id, limit: 100 }), linesOf(ctx, order), discountsOf(ctx, order)]);
-      const hit = rows.find((r) => r.admin_graphql_api_id === id || r.id === id);
-      return hit ? returnNode(order, hit, entries, discounts) : null;
-    },
+    return: ({ id }: { id: string }) => returnForAccount(ctx, id, order.id),
     returnInformation: async () => {
       const [policy, entries, discounts, shipped, taken] = await Promise.all([
         loadReturnPolicy(ctx.db, orgId),
@@ -438,6 +442,27 @@ export function orderNode(ctx: AccountCtx, order: OrderRow) {
       };
     },
   };
+}
+
+/** A return belongs to the signed-in customer through its order. Order.return also accepts the original internal id. */
+export async function returnForAccount(ctx: AccountCtx, id: string, orderId?: string) {
+  const plain = plainId(id);
+  const parsed = parseGid(plain);
+  const legacy = parsed?.type === "Return" && parsed.id.length <= 19 ? BigInt(parsed.id) : null;
+  const key = legacy !== null && legacy <= 9223372036854775807n ? eq(returnsTable.legacyId, legacy)
+    : orderId && isUuid(plain) ? eq(returnsTable.id, plain) : null;
+  if (!key) return null;
+  return once(ctx, `return:${orderId ?? ""}:${plain}`, async () => {
+    const [hit] = await ctx.db.select({ id: returnsTable.id }).from(returnsTable)
+      .innerJoin(orders, and(eq(orders.orgId, returnsTable.orgId), eq(orders.id, returnsTable.orderId)))
+      .where(and(ownOrder(ctx), orderId ? eq(orders.id, orderId) : undefined, key)).limit(1);
+    if (!hit) return null;
+    const detail = await returnDetail(ctx.db, ctx.principal.orgId, hit.id);
+    const { order } = detail;
+    if (order.customerId !== ctx.principal.customerId) return null;
+    const [entries, discounts] = await Promise.all([linesOf(ctx, order), discountsOf(ctx, order)]);
+    return returnNode(order, presentReturn(detail), entries, discounts);
+  });
 }
 
 export function returnNode(
@@ -533,7 +558,9 @@ export function customerNode(ctx: AccountCtx, c: CustomerRow) {
       const all = [...(await addressNodes())].sort((x, y) => Number(y.row.isDefault) - Number(x.row.isDefault));
       return connection(all.filter((a) => !(args.skipDefault && a.row.isDefault)).map((a) => a.node), args, (n) => n.id);
     },
+    draftOrders: (args: PageArgs & { sortKey?: string | null; query?: string | null }) => draftOrdersForAccount(ctx, args),
     orders: (args: PageArgs & { sortKey?: string | null; query?: string | null }) => orderConnection(ctx, args),
+    return: ({ id }: { id: string }) => returnForAccount(ctx, id),
     // Subscription contracts (src/subscriptions): the customer's own, as Shopify's Customer fields.
     ...customerSubscriptionFields(ctx),
   };

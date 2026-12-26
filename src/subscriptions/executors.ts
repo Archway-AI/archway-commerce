@@ -9,6 +9,7 @@ import { withTx } from "../db/client.ts";
 import type { Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
 import type { Actor } from "../governance/port.ts";
+import { subscriptionCustomerId } from "../governance/person-only.ts";
 import { isOwnerPerson } from "../governance/port.ts";
 import { assignContractApp, changeContract, setNextBillingDate, unskipContract } from "./contracts.ts";
 import { billCycle } from "./cycle-charges.ts";
@@ -25,7 +26,7 @@ const version = (p: Params) => p.expectedVersion as number;
 const appOf = (requester: Actor) => requester.app?.appId;
 const groupWriter = (requester: Actor) => ({ app: appOf(requester), owner: isOwnerPerson(requester) });
 
-// The actions only the Admin GraphQL API reaches (drafts, a new contract, the next billing date, unskip, a billing attempt) are a person's or an app's:
+// The actions only the Admin GraphQL API reaches (drafts, a new contract, the next billing date, a billing attempt) are a person's or an app's:
 // they have no route the operator agent's tools could call (events/manifest.ts PERSON_ONLY), so an agent key that is not an app is refused here too.
 const personOrApp = (requester: Actor) => {
   if (requester.kind !== "person" && !requester.app) throw new WriteError(403, "Only a person can run this subscription action");
@@ -73,6 +74,7 @@ export function subscriptionExecutors(write: Write, stripe: StripePort | undefin
       status: 200,
       body: await changeContract(db, stripe, orgId, action, {
         contractId: text(p, "contractId"), customerId: (p.customerId ?? null) as string | null, by: text(p, "by"), requestId,
+        statusUpdate: p.statusUpdate === true,
         expectedVersion: typeof p.expectedVersion === "number" ? p.expectedVersion : undefined,
         expectedBillingRevision: typeof p.expectedBillingRevision === "number" ? p.expectedBillingRevision : undefined,
         expectedCycleAt: typeof p.expectedCycleAt === "string" ? p.expectedCycleAt : undefined, app: appOf(requester),
@@ -88,8 +90,11 @@ export function subscriptionExecutors(write: Write, stripe: StripePort | undefin
     return { status: 200, body: await setNextBillingDate(db, stripe, orgId, { contractId: text(p, "contractId"), date: text(p, "date"), requestId, app: appOf(requester) }) };
   };
   executors["cm.subscription.unskip"] = async ({ db, orgId, requestId, requester }, p) => {
-    personOrApp(requester);
-    return { status: 200, body: await unskipContract(db, stripe, orgId, { contractId: text(p, "contractId"), skippedAt: text(p, "skippedAt"), requestId, app: appOf(requester) }) };
+    const customerId = subscriptionCustomerId(requester);
+    if (!customerId || requester.orgId !== orgId) personOrApp(requester);
+    return { status: 200, body: await unskipContract(db, stripe, orgId, {
+      contractId: text(p, "contractId"), skippedAt: text(p, "skippedAt"), requestId, app: appOf(requester), customerId,
+    }) };
   };
   // Refused for an agent key, or an app that does not own the contract, before anything is claimed or asked of Stripe.
   executors["cm.subscription.billing_attempt_create"] = async ({ db, orgId, requester }, p) => {
