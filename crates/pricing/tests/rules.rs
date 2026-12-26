@@ -160,6 +160,46 @@ fn both_sides_must_allow_the_combination() {
 }
 
 #[test]
+fn adding_a_discount_does_not_erase_an_earlier_class_conflict() {
+    let mut first = fixed("FIRST", 300, "USD");
+    first["class"] = json!("product");
+    let mut second = fixed("SECOND", 200, "USD");
+    let mut last = fixed("LAST", 100, "USD");
+    for first_refuses in [true, false] {
+        first["combines_with"]["order"] = json!(!first_refuses);
+        second["class"] = if first_refuses { json!("product") } else { json!("order") };
+        last["combines_with"]["product"] = json!(first_refuses);
+        let out = ok(&request(vec![line("a", 1, 1000)], &["FIRST", "SECOND", "LAST"],
+            vec![first.clone(), second.clone(), last.clone()]));
+        assert_eq!(out["discounts"][2]["reason"], "DISCOUNT_CODE_NOT_HONOURED");
+        assert_eq!(minor(&out["discount_minor"]), 500);
+    }
+}
+
+#[test]
+fn failed_order_minimums_keep_earlier_discounts_and_reopen_blocked_codes() {
+    let mut product = percent("PRODUCT", 2000);
+    product["class"] = json!("product");
+    let mut a = fixed("A", 150, "USD");
+    let mut b = fixed("B", 125, "USD");
+    a["minimum_subtotal_minor"] = json!("900");
+    b["minimum_subtotal_minor"] = json!("850");
+    let mut fallback = fixed("FALLBACK", 100, "USD");
+    for combines in [true, false] {
+        // When FALLBACK cannot stack with orders it only becomes available once both A and B fail.
+        fallback["combines_with"]["order"] = json!(combines);
+        let out = ok(&request(vec![line("a", 1, 1000)], &["A", "B", "PRODUCT", "FALLBACK"],
+            vec![a.clone(), b.clone(), product.clone(), fallback.clone()]));
+        let discounts = &out["discounts"];
+        assert_eq!(discounts[0]["reason"], "DISCOUNT_PURCHASE_NOT_IN_RANGE");
+        assert_eq!(discounts[1]["reason"], "DISCOUNT_PURCHASE_NOT_IN_RANGE");
+        assert_eq!(minor(&discounts[2]["amount_minor"]), 200);
+        assert_eq!(minor(&discounts[3]["amount_minor"]), 100);
+        assert_eq!(minor(&out["total_minor"]), 700);
+    }
+}
+
+#[test]
 fn usage_limits_windows_and_customers() {
     let mut d = percent("LIM", 1000);
     d["usage_limit"] = json!(5);

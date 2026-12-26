@@ -4,7 +4,7 @@
 //!  1. Line prices: a scheduled sale price replaces the list price while its window is open (it never raises a price).
 //!  2. Every candidate discount is judged on its own against the undiscounted lines. A rejected one keeps its reason.
 //!  3. Selection: the eligible candidates, best saving first, join the set when they can combine with every member
-//!     (both discounts must allow the other's class). A failed stage minimum removes that candidate and reopens selection.
+//!     (both discounts must allow the other's class). A failed stage minimum reopens selection if a rival could now compete.
 //!  4. Application: buy X get Y, then other product discounts, order, and shipping. Minimums use each stage's opening
 //!     balance. Each discount takes at most what the earlier ones left, so
 //!     the discounts together can never pass the subtotal and no line goes negative.
@@ -67,6 +67,7 @@ struct L<'a> {
 
 enum State {
     Rejected(&'static str),
+    FailedMinimum(&'static str),
     Eligible { potential: i128 },
     Applied { amount: i128 },
 }
@@ -75,13 +76,17 @@ struct Cand<'a> {
     def: Option<&'a Discount>,
     requested: Option<String>,
     state: State,
+    blocks_rival: bool,
     shipping_amount: i128,
     matched_lines: Option<Vec<usize>>,
 }
 
 impl<'a> Cand<'a> {
     fn new(def: Option<&'a Discount>, requested: Option<String>) -> Self {
-        Self { def, requested, state: State::Rejected(NOT_FOUND), shipping_amount: 0, matched_lines: None }
+        Self {
+            def, requested, state: State::Rejected(NOT_FOUND), blocks_rival: false,
+            shipping_amount: 0, matched_lines: None,
+        }
     }
 }
 
@@ -301,8 +306,38 @@ fn in_window(now: i64, starts: Option<i64>, ends: Option<i64>) -> bool {
     starts.is_none_or(|s| now >= s) && ends.is_none_or(|e| now < e)
 }
 
-/// Return the first failed minimum so its rivals can compete before later stages are priced.
-fn apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) -> Result<(), (usize, &'static str)> {
+/// A conflict needs just one earlier discount that refuses this class or belongs to a class
+/// the candidate refuses. While that discount stays, the rival cannot join even if others fail.
+fn select_discounts(cands: &mut [Cand], ranked: &[usize], chosen: &mut Vec<usize>) {
+    chosen.clear();
+    const CLASSES: [Class; 3] = [Class::Product, Class::Order, Class::Shipping];
+    let mut member_by_class = [None::<usize>; CLASSES.len()];
+    let mut blocker_for_class = [None; CLASSES.len()];
+    for &i in ranked {
+        let d = cands[i].def.expect("eligible");
+        let conflict = blocker_for_class[d.class as usize].or_else(|| {
+            CLASSES.into_iter()
+                .filter(|&class| !d.combines_with.with(class))
+                .find_map(|class| member_by_class[class as usize])
+        });
+        if let Some(j) = conflict {
+            cands[j].blocks_rival = true;
+            cands[i].state = State::Rejected(NOT_HONOURED);
+            continue;
+        }
+        cands[i].blocks_rival = false;
+        chosen.push(i);
+        member_by_class[d.class as usize] = Some(i);
+        for class in CLASSES {
+            if !d.combines_with.with(class) {
+                blocker_for_class[class as usize] = Some(i);
+            }
+        }
+    }
+}
+
+/// A failed minimum changes no balances. Only retry when removing the discount could admit a rival.
+fn try_apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) -> bool {
     let mut stage = None;
     let mut base = Vec::new();
     for &i in chosen {
@@ -318,7 +353,11 @@ fn apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) -> Res
             None => &qualifying_set(def, lines),
         };
         if let Some(reason) = minimum_failure(def, lines, eligible, &base) {
-            return Err((i, reason));
+            cands[i].state = State::FailedMinimum(reason);
+            if cands[i].blocks_rival {
+                return false;
+            }
+            continue;
         }
         if def.kind == Kind::FreeShipping {
             cands[i].state = State::Applied { amount: 0 };
@@ -359,7 +398,7 @@ fn apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) -> Res
         cands[i].state = if amount == 0 { State::Rejected(NO_ENTITLED_LINES) } else { State::Applied { amount } };
     }
 
-    Ok(())
+    true
 }
 
 pub fn price(req: &Request) -> R<Response> {
@@ -441,18 +480,7 @@ pub fn price(req: &Request) -> R<Response> {
     });
     let mut chosen: Vec<usize> = vec![];
     loop {
-        chosen.clear();
-        for &i in &ranked {
-            let d = cands[i].def.expect("eligible");
-            if chosen.iter().all(|&j| {
-                let e = cands[j].def.expect("chosen");
-                e.combines_with.with(d.class) && d.combines_with.with(e.class)
-            }) {
-                chosen.push(i);
-            } else {
-                cands[i].state = State::Rejected(NOT_HONOURED);
-            }
-        }
+        select_discounts(&mut cands, &ranked, &mut chosen);
 
         // 4. Use stable product ordering so overlapping scopes always leave the same order base.
         chosen.sort_by_key(|&i| {
@@ -460,9 +488,10 @@ pub fn price(req: &Request) -> R<Response> {
             let key = if d.class == Class::Order && !stable_order { "" } else { d.id.as_str() };
             (d.class, d.kind != Kind::BuyXGetY, key, i)
         });
-        let Err((failed, reason)) = apply_discounts(&mut lines, &mut cands, &chosen) else { break };
-        cands[failed].state = State::Rejected(reason);
-        ranked.retain(|&i| i != failed);
+        if try_apply_discounts(&mut lines, &mut cands, &chosen) {
+            break;
+        }
+        ranked.retain(|&i| !matches!(cands[i].state, State::FailedMinimum(_)));
         for line in &mut lines {
             line.total = line.subtotal;
             line.product_discounted = 0;
@@ -614,7 +643,7 @@ pub fn price(req: &Request) -> R<Response> {
 fn present(c: &Cand) -> DiscountResult {
     let (applicable, reason, amount) = match c.state {
         State::Applied { amount } => (true, None, amount),
-        State::Rejected(reason) => (false, Some(reason), 0),
+        State::Rejected(reason) | State::FailedMinimum(reason) => (false, Some(reason), 0),
         State::Eligible { .. } => (false, Some(NO_ENTITLED_LINES), 0),
     };
     let amount_minor = Minor(amount.min(MAX) as i64);
