@@ -59,15 +59,24 @@ export function parseChannelCreate(raw: unknown) {
 
 export function parseChannelUpdate(raw: unknown) {
   const input = object(raw, "body");
-  assertKnownKeys(input, ["name", "enabled", "autoPublish"]);
+  assertKnownKeys(input, ["name", "enabled", "autoPublish", "accountName", "accountId"]);
+  const account: Record<string, string> = {};
+  for (const field of ["accountName", "accountId"]) {
+    if (input[field] === undefined) continue;
+    const value = nonempty(input[field], field).trim();
+    if (!value || value.length > 255) throw new UserError(400, "Give 1 to 255 characters.", { field });
+    account[field] = value;
+  }
   const patch = {
     name: input.name === undefined ? undefined : nonempty(input.name, "name").trim(),
     enabled: optional(bool)(input.enabled, "enabled"),
     autoPublish: optional(bool)(input.autoPublish, "autoPublish"),
   };
   if (patch.name !== undefined && patch.name.length > 120) throw new UserError(400, "name must be at most 120 characters", { field: "name" });
-  if (patch.name === undefined && patch.enabled === undefined && patch.autoPublish === undefined) throw new UserError(400, "Send name, enabled or autoPublish");
-  return patch;
+  if (!Object.keys(account).length && patch.name === undefined && patch.enabled === undefined && patch.autoPublish === undefined) {
+    throw new UserError(400, "Send name, enabled, autoPublish or account details.");
+  }
+  return { ...patch, account };
 }
 
 function uuidList(raw: unknown, field: string): string[] {
@@ -223,8 +232,9 @@ export async function updateChannel(tx: Tx, orgId: string, ref: string, patch: R
   if (row.kind === "online_store" && patch.autoPublish === false) {
     throw new UserError(400, ONLINE_STORE_GUARD, { field: "autoPublish" });
   }
-  const set = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
-  await tx.update(channels).set({ ...set, updatedAt: new Date() }).where(and(eq(channels.orgId, orgId), eq(channels.id, row.id)));
+  const { account, ...values } = patch;
+  const set = Object.fromEntries(Object.entries(values).filter(([, v]) => v !== undefined));
+  await tx.update(channels).set({ ...set, ...(Object.keys(account).length && { settings: { ...row.settings, ...account } }), updatedAt: new Date() }).where(and(eq(channels.orgId, orgId), eq(channels.id, row.id)));
   return { channel: await readChannel(tx, orgId, row.id), userErrors: [] };
 }
 

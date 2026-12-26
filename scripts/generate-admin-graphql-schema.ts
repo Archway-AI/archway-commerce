@@ -537,7 +537,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   }
   const transferErrorCodes = transferFields.Mutation.map((name) => name[0].toUpperCase() + name.slice(1) + "UserErrorCode");
   for (const enumName of [
-    ...transferErrorCodes, "MarketUserErrorCode",
+    ...transferErrorCodes, "MarketUserErrorCode", "ChannelUpdateUserErrorCode", "PublicationUserErrorCode",
     "ArticleCreateUserErrorCode", "ArticleUpdateUserErrorCode", "ArticleDeleteUserErrorCode", "PageCreateUserErrorCode", "PageUpdateUserErrorCode", "PageDeleteUserErrorCode", "BlogCreateUserErrorCode", "BlogUpdateUserErrorCode", "BlogDeleteUserErrorCode",
     "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",
     "MetafieldDefinitionPinUserErrorCode", "MetafieldDefinitionUnpinUserErrorCode",

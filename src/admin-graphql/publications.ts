@@ -1,19 +1,20 @@
-import { and, eq, not } from "drizzle-orm";
+import { and, eq, inArray, not, or } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { UserError } from "../admin/input.ts";
 import { liveFrom } from "../catalog/port.ts";
-import { channelDirectory, parseProductChannels, publicationStates } from "../channels/channels.ts";
+import { channelDirectory, parseChannelUpdate, parseProductChannels, publicationStates } from "../channels/channels.ts";
 import { excludedFromChannel } from "../channels/visibility.ts";
 import { collections, products } from "../db/schema.ts";
 import { paramsDigest } from "../governance/canonical.ts";
+import { catalogSnapshot } from "./catalog-lifecycle.ts";
 import { countResult, productPage, resourceCount, type CountArgs, type SearchPageArgs } from "./connections.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
-import { adminGid, derivedLegacyId, parseAdminGid } from "./gids.ts";
+import { adminGid, derivedLegacyId, parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
 import { paginate, paginateInSql, type PageArgs } from "./paging.ts";
 import { collectionNode, findCollectionByGid, findProductByGid, productNode, shopNode } from "./queries.ts";
 
-type Channel = { handle: string; name: string; id: string | null; autoPublish: boolean };
+type Channel = { handle: string; name: string; id: string | null; autoPublish: boolean; settings?: Record<string, unknown> };
 type Catalog = { catalogType?: string | null };
 type Id = { id: string };
 type Destination = { publicationId?: string | null; publishDate?: string | null };
@@ -74,6 +75,8 @@ function sharedFields(ctx: AdminGraphqlCtx, channel: Channel) {
 function channelNode(ctx: AdminGraphqlCtx, channel: Channel) {
   return {
     __typename: "Channel", id: adminGid("Channel", key(ctx, channel)), handle: channel.handle, name: channel.name,
+    accountId: typeof channel.settings?.accountId === "string" ? channel.settings.accountId : null,
+    accountName: typeof channel.settings?.accountName === "string" ? channel.settings.accountName : null,
     productsCount: (args: CountArgs) => resourceCount(ctx, "products", args, published(channel)),
     ...sharedFields(ctx, channel),
   };
@@ -205,7 +208,85 @@ function mutation(publish: boolean) {
   };
 }
 
+type AccountChange = Id & { input: { accountName?: string | null; accountId?: string | null } };
+type PublicationChange = Id & { input: { publishablesToAdd?: string[] | null; publishablesToRemove?: string[] | null } };
+const ACCOUNT_CODES = new Set(["PENDING_APPROVAL", "GOVERNANCE_DENIED", "INVALID", "NOT_FOUND"]);
+const PUBLICATION_CODES = new Set([
+  "PENDING_APPROVAL", "GOVERNANCE_DENIED", "INVALID", "PUBLICATION_NOT_FOUND",
+  "INVALID_PUBLISHABLE_ID", "UNSUPPORTED_PUBLISHABLE_TYPE", "PUBLICATION_UPDATE_LIMIT_EXCEEDED",
+]);
+
+async function planProducts(ctx: AdminGraphqlCtx, { input }: PublicationChange) {
+  const add = input.publishablesToAdd ?? [];
+  const remove = input.publishablesToRemove ?? [];
+  const ids = [...add, ...remove];
+  if (!ids.length || ids.length > 50) throw new UserError(400, "Give 1 to 50 products in total.", {
+    field: ["input"], code: ids.length ? "PUBLICATION_UPDATE_LIMIT_EXCEEDED" : "INVALID",
+  });
+  const keys = ids.map((id, index) => {
+    const key = parseTypedGid(id, "Product");
+    if (!key) throw new UserError(400, "Give a product ID.", {
+      field: ["input", index < add.length ? "publishablesToAdd" : "publishablesToRemove", String(index < add.length ? index : index - add.length)],
+      code: "UNSUPPORTED_PUBLISHABLE_TYPE",
+    });
+    return key;
+  });
+  const rows = await ctx.db.select({ id: products.id, legacy: products.legacyId }).from(products).where(and(
+    eq(products.orgId, ctx.orgId), or(
+      inArray(products.id, keys.flatMap(k => k.kind === "uuid" ? [k.id] : [])),
+      inArray(products.legacyId, keys.flatMap(k => k.kind === "legacy" ? [k.legacyId] : [])),
+    ),
+  ));
+  if (rows.length !== ids.length) {
+    throw new UserError(400, "Give distinct products from this shop.", { field: ["input"], code: "INVALID_PUBLISHABLE_ID" });
+  }
+  const byLegacy = new Map(rows.map(row => [row.legacy, row.id]));
+  const resolved = keys.map(k => k.kind === "uuid" ? k.id : byLegacy.get(k.legacyId)!);
+  return { resourceType: "product", publish: resolved.slice(0, add.length), unpublish: resolved.slice(add.length) };
+}
+
 export const publicationMutationResolvers = {
+  async channelUpdate(_: unknown, args: AccountChange, ctx: AdminGraphqlCtx) {
+    const action = "cm.channel.update";
+    const field = ["input"];
+    try {
+      const params = await catalogSnapshot(ctx, action, args, async () => {
+        const found = await destination(ctx, "Channel", args.id);
+        if (!found) throw new UserError(404, "Channel not found.", { field: ["id"], code: "NOT_FOUND" });
+        const { account } = parseChannelUpdate(args.input);
+        return { id: found.id ?? found.handle, body: account };
+      });
+      const result = await runGoverned(ctx, action, params, { field, allowedCodes: ACCOUNT_CODES });
+      if (!result.ok) return { channel: null, userErrors: result.userErrors };
+      ctx.memo.clear();
+      return { channel: await channel(ctx, args.id), userErrors: [] };
+    } catch (error) {
+      const userErrors = mapWriteError(error, field, ACCOUNT_CODES);
+      if (!userErrors) throw error;
+      return { channel: null, userErrors };
+    }
+  },
+
+  async publicationUpdate(_: unknown, args: PublicationChange, ctx: AdminGraphqlCtx) {
+    const action = "cm.channel.publish";
+    const field = ["input"];
+    try {
+      const params = await catalogSnapshot(ctx, action, args, async () => {
+        const found = await destination(ctx, "Publication", args.id);
+        if (!found) throw new UserError(404, "Publication not found.", { field: ["id"], code: "PUBLICATION_NOT_FOUND" });
+        return { id: found.id ?? found.handle, body: await planProducts(ctx, args) };
+      });
+      const result = await runGoverned(ctx, action, params, { field, allowedCodes: PUBLICATION_CODES });
+      if (!result.ok) return { publication: null, userErrors: result.userErrors };
+      ctx.memo.clear();
+      return { publication: await publication(ctx, args.id), userErrors: [] };
+    } catch (error) {
+      const userErrors = mapWriteError(error, field, PUBLICATION_CODES);
+      if (!userErrors) throw error;
+      return { publication: null, userErrors };
+    }
+  },
+
   publishablePublish: mutation(true),
   publishableUnpublish: mutation(false),
 };

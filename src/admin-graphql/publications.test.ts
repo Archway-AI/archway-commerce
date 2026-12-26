@@ -227,6 +227,61 @@ describe("channel publication through Admin GraphQL", () => {
     await ok(publish, args);
   });
 
+  test("channel account changes require approval, keep the channel identity, and survive native edits", async () => {
+    const query = `mutation($id:ID!, $input:ChannelUpdateInput!) {
+      result:channelUpdate(id:$id,input:$input) { channel { id handle name accountId accountName } userErrors { code message } }
+    }`;
+    const read = '{ channelByHandle(handle:"google") { id handle name accountId accountName } }';
+    const old = (await ok(read)).channelByHandle;
+    const args = { id: old.id, input: { accountId: "shop-23", accountName: "Canvas Outlet" } };
+    const reader = await appToken("read_channels");
+    assert.equal((await call(query, args, reader)).errors[0].extensions.code, "ACCESS_DENIED");
+    const writer = await appToken("write_channels");
+    const key = randomUUID();
+    const pending = await call(query, args, writer, key);
+    assert.equal(pending.data.result.userErrors[0].code, "PENDING_APPROVAL");
+    assert.deepEqual((await ok(read)).channelByHandle, old);
+    await s.ok("POST", `/approvals/${pending.request}/approve`, {});
+    const changed = await ok(query, args, writer, key);
+    assert.deepEqual(changed.result.channel, { ...old, ...args.input });
+    await s.ok("PATCH", "/channels/google", { name: "Google sales" });
+    await ok(query, { id: old.id, input: { accountName: "North" } });
+    assert.deepEqual((await ok(read)).channelByHandle, { ...old, ...args.input, accountName: "North", name: "Google sales" });
+    assert.equal((await call(query, { ...args, id: web })).data.result.userErrors[0].code, "NOT_FOUND");
+    assert.equal((await call(query, { ...args, input: { accountName: "  " } })).data.result.userErrors[0].code, "INVALID");
+  });
+
+  test("publication updates resolve a product batch in this shop, reject partial changes, and replay once", async () => {
+    const query = `mutation($id:ID!, $input:PublicationUpdateInput!) {
+      result:publicationUpdate(id:$id,input:$input) { publication { id includedProducts(first:10) { nodes { id } } } userErrors { code message } }
+    }`;
+    const second = await s.ok("POST", "/products", { title: "Canvas Cap", handle: "canvas-cap", status: "active" }, 201);
+    const cap = adminGid("Product", second.legacyId);
+    const read = 'query($id:ID!){publication(id:$id) { includedProducts(first:10,query:"handle:canvas-bag OR handle:canvas-cap") { nodes { id } } }}';
+    const ids = async () => (await ok(read, { id: web })).publication.includedProducts.nodes.map((row: Json) => row.id);
+    const changes = { id: web, input: { publishablesToAdd: [cap], publishablesToRemove: [product] } };
+    const reader = await appToken("read_publications");
+    assert.equal((await call(query, changes, reader)).errors[0].extensions.code, "ACCESS_DENIED");
+    await ok(query, { id: web, input: { publishablesToRemove: [cap] } });
+    const initial = await ids();
+    assert.deepEqual(initial, [product]);
+    for (const publishablesToAdd of [[product], [adminGid("Channel", 42)], [adminGid("Product", 99999999)], Array(50).fill(cap)]) {
+      const result = (await call(query, { id: web, input: { ...changes.input, publishablesToAdd } })).data.result;
+      assert.ok(result.userErrors.length);
+      assert.deepEqual(await ids(), initial);
+    }
+    const countEvents = async () => (await s.topics()).filter(t => t === "product_publications/update").length;
+    const before = await countEvents();
+    const key = randomUUID();
+    const applied = (await ok(query, changes, ADMIN_TOKEN, key)).result;
+    assert.equal(applied.publication.id, web);
+    const next = await ids();
+    assert.deepEqual(next, [cap]);
+    assert.deepEqual((await ok(query, changes, ADMIN_TOKEN, key)).result, applied);
+    assert.equal(await countEvents(), before + 2);
+    await ok(query, { id: web, input: { publishablesToAdd: [product] } });
+  });
+
   test("channel aliases grant publication access without leaking product details or permitting writes", async () => {
     const token = await appToken("read_channels");
     await ok(list, {}, token);

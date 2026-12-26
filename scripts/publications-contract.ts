@@ -5,12 +5,14 @@ export const publicationFields = {
     "publication", "publications", "publicationsCount", "publishedProductsCount",
     "channel", "channels", "channelByHandle",
   ],
-  Mutation: ["publishablePublish", "publishableUnpublish"],
+  Mutation: ["channelUpdate", "publicationUpdate", "publishablePublish", "publishableUnpublish"],
   Publishable: ["publishedOnPublication", "resourcePublicationsCount", "availablePublicationsCount", "unpublishedPublications"],
-  Channel: [...shared, "handle", "name", "productsCount"],
+  Channel: [...shared, "handle", "name", "accountId", "accountName", "productsCount"],
   Publication: [...shared, "channels", "autoPublish", "includedProducts", "includedProductsCount"],
 } as const;
 
 export const publicationInputs: Record<string, readonly string[]> = {
+  ChannelUpdateInput: ["accountId", "accountName"],
+  PublicationUpdateInput: ["publishablesToAdd", "publishablesToRemove"],
   PublicationInput: ["publicationId", "publishDate"],
 };

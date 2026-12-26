@@ -606,6 +606,8 @@ enum CatalogType {
 }
 
 type Channel implements Node {
+  accountId: String
+  accountName: String
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): CollectionConnection!
   handle: String!
   hasCollection(id: ID!): Boolean!
@@ -625,6 +627,29 @@ type ChannelConnection {
 type ChannelEdge {
   cursor: String!
   node: Channel!
+}
+
+input ChannelUpdateInput {
+  accountId: String
+  accountName: String
+}
+
+type ChannelUpdatePayload {
+  channel: Channel
+  userErrors: [ChannelUpdateUserError!]!
+}
+
+type ChannelUpdateUserError {
+  code: ChannelUpdateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ChannelUpdateUserErrorCode {
+  INVALID
+  NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type Collection implements Node & Publishable {
@@ -6574,6 +6599,7 @@ type Mutation {
   bulkOperationCancel(id: ID!): BulkOperationCancelPayload
   bulkOperationRunMutation(mutation: String!, stagedUploadPath: String!, clientIdentifier: String): BulkOperationRunMutationPayload
   bulkOperationRunQuery(query: String!, groupObjects: Boolean! = false): BulkOperationRunQueryPayload
+  channelUpdate(id: ID!, input: ChannelUpdateInput!): ChannelUpdatePayload
   collectionCreate(collection: CollectionCreateInput): CollectionCreatePayload
   collectionDelete(input: CollectionDeleteInput!): CollectionDeletePayload
   collectionDuplicate(input: CollectionDuplicateInput!): CollectionDuplicatePayload
@@ -6718,6 +6744,7 @@ type Mutation {
   productVariantsBulkDelete(variantsIds: [ID!]!, productId: ID!): ProductVariantsBulkDeletePayload
   productVariantsBulkReorder(productId: ID!, positions: [ProductVariantPositionInput!]!): ProductVariantsBulkReorderPayload
   productVariantsBulkUpdate(variants: [ProductVariantsBulkInput!]!, productId: ID!, media: [CreateMediaInput!], allowPartialUpdates: Boolean = false): ProductVariantsBulkUpdatePayload
+  publicationUpdate(id: ID!, input: PublicationUpdateInput!): PublicationUpdatePayload
   publishablePublish(id: ID!, input: [PublicationInput!]!): PublishablePublishPayload
   publishableUnpublish(id: ID!, input: [PublicationInput!]!): PublishableUnpublishPayload
   refundCreate(input: RefundInput!): RefundCreatePayload
@@ -8062,6 +8089,49 @@ type PublicationEdge {
 input PublicationInput {
   publicationId: ID
   publishDate: DateTime
+}
+
+input PublicationUpdateInput {
+  publishablesToAdd: [ID!] = []
+  publishablesToRemove: [ID!] = []
+}
+
+type PublicationUpdatePayload {
+  publication: Publication
+  userErrors: [PublicationUserError!]!
+}
+
+type PublicationUserError {
+  code: PublicationUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PublicationUserErrorCode {
+  UNSUPPORTED_PUBLICATION_ACTION
+  PUBLICATION_NOT_FOUND
+  PUBLICATION_LOCKED
+  UNSUPPORTED_PUBLISHABLE_TYPE
+  INVALID_PUBLISHABLE_ID
+  MARKET_NOT_FOUND
+  CATALOG_NOT_FOUND
+  CANNOT_MODIFY_APP_CATALOG_PUBLICATION
+  CANNOT_MODIFY_MARKET_CATALOG_PUBLICATION
+  CANNOT_MODIFY_APP_CATALOG
+  CANNOT_MODIFY_MARKET_CATALOG
+  INVALID
+  TAKEN
+  TOO_LONG
+  TOO_SHORT
+  BLANK
+  PRODUCT_TYPE_INCOMPATIBLE_WITH_CATALOG_TYPE
+  PUBLICATION_UPDATE_LIMIT_EXCEEDED
+  CANNOT_COMBINE_PRODUCTS_AND_VARIANTS
+  VARIANTS_BELONG_TO_MULTIPLE_PRODUCTS
+  PRODUCT_LOCK_ERROR
+  VARIANT_PUBLISHING_UNSUPPORTED_PRODUCT_TYPE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 interface Publishable {

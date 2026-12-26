@@ -207,6 +207,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   inventoryShipmentSetTracking: ["write_inventory_shipments"], inventoryShipmentSetBarcode: ["write_inventory_shipments"],
   inventoryShipmentCreateInTransit: ["write_inventory_shipments"],
   inventoryShipmentMarkInTransit: ["write_inventory_shipments"], inventoryShipmentReceive: ["write_inventory_shipments_received_items"],
+  channelUpdate: ["write_channels"], publicationUpdate: ["write_publications"],
   publishablePublish: ["write_publications"], publishableUnpublish: ["write_publications"],
   marketCreate: ["write_markets"], marketUpdate: ["write_markets"], marketDelete: ["write_markets"],
   discountCodeFreeShippingCreate: ["write_discounts"], discountCodeFreeShippingUpdate: ["write_discounts"],
