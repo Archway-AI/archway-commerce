@@ -84,7 +84,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "publications", support: "recorded", note: "Publications and sales channels." },
   { resource: "reports", support: "recorded", note: "Reports and ShopifyQL." },
   { resource: "resource_feedbacks", support: "recorded", note: "Resource feedback." },
-  { resource: "returns", support: "webhooks", note: "Returns." },
+  { resource: "returns", support: "api", note: "Returns, their eligible fulfillment lines and return reasons." },
   { resource: "script_tags", support: "recorded", note: "Script tags." },
   { resource: "shipping", support: "webhooks", note: "Shipping zones and rates." },
   { resource: "shopify_payments_dispute_evidences", support: "recorded", note: "Payments dispute evidence." },
@@ -257,6 +257,7 @@ export function topicNeeds(topic: string): readonly string[] | null {
  */
 const PRODUCTS = ["write_products"];
 const CONTENT = ["write_content", "write_online_store_pages"];
+export const MERCHANT_ROUTING_SCOPES = ["write_merchant_managed_fulfillment_orders", "write_third_party_fulfillment_orders"] as const;
 export const FULFILLMENT_ORDER_WRITE_SCOPES = [
   "write_assigned_fulfillment_orders", "write_merchant_managed_fulfillment_orders", "write_third_party_fulfillment_orders",
 ] as const;
@@ -339,6 +340,9 @@ const ACTION_NEEDS_EXCEPT: Readonly<Record<string, readonly string[] | null>> = 
   "cm.inventory.transfer_delete": ["write_inventory_transfers"], "cm.inventory.transfer_ship": ["write_inventory_transfers"],
   "cm.inventory.transfer_receive": ["write_inventory_transfers"], "cm.inventory.transfer_cancel": ["write_inventory_transfers"],
   "cm.inventory_shipment.receive": ["write_inventory_shipments_received_items", "write_inventory_shipments", "write_inventory_transfers"],
+  "cm.fulfillment_order.move": MERCHANT_ROUTING_SCOPES,
+  "cm.fulfillment_order.reschedule": MERCHANT_ROUTING_SCOPES,
+  "cm.fulfillment_event.create": ["write_fulfillments"],
   "cm.fulfillment_order.hold": FULFILLMENT_ORDER_WRITE_SCOPES,
   "cm.fulfillment_order.release_hold": FULFILLMENT_ORDER_WRITE_SCOPES,
   // A merchant (or an app acting for one) submits a fulfilment request; the fulfilment service's app accepts or rejects it, as Shopify scopes them.

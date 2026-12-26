@@ -1,6 +1,9 @@
 // Query resolvers and domain-to-Shopify node mappers for the Admin GraphQL API.
 // Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
+import { resolveReturnNode, returnOrderResolvers } from "./returns.ts";
+import { resolveShipmentEvent, shipmentEvents } from "./shipments.ts";
+import { shipmentLocationScope } from "./shipment-scopes.ts";
 import { resolveDraftOrderNode } from "./draft-orders.ts";
 import { resolveEditorialNode } from "./editorial.ts";
 import { inventoryProperties, levelQuantity } from "./inventory-properties.ts";
@@ -827,9 +830,26 @@ function fulfillmentNode(
   const tracking = f.trackingCompany || f.trackingNumber || f.trackingUrl
     ? [{ company: f.trackingCompany, number: f.trackingNumber, url: f.trackingUrl }]
     : [];
+  const projectLine = (l: (typeof fLines)[number]) => {
+    const entry = lineMap.get(l.orderLineId);
+    const unit = entry ? linePrice(order, entry.line).unitMinor : 0n;
+    const total = unit * BigInt(l.quantity);
+    const share = fulfillmentMoney.get(`${f.id}:${l.orderLineId}`);
+    const originalTotalSet = m(total, share?.total);
+    return {
+      __typename: "FulfillmentLineItem",
+      id: adminGid("FulfillmentLineItem", derivedLegacyId(`${f.id}:${l.orderLineId}`)),
+      quantity: l.quantity,
+      createdAt: iso(f.createdAt),
+      originalTotalSet,
+      discountedTotalSet: originalTotalSet,
+      lineItem: entry ? lineItemNode(ctx, order, entry, m, shopPrices.get(entry.line.id)) : null,
+    };
+  };
   const totalQuantity = fLines.reduce((sum, l) => sum + l.quantity, 0);
   return {
     __typename: "Fulfillment",
+    events: (args: PageArgs & { sortKey?: string | null }) => shipmentEvents(ctx, f.id, args),
     id: adminGid("Fulfillment", f.legacyId ?? f.id),
     legacyResourceId: f.legacyId != null ? String(f.legacyId) : derivedLegacyId(f.id),
     name: `${displayOrderName(order)}.${indexOnOrder + 1}`,
@@ -844,22 +864,11 @@ function fulfillmentNode(
       const loc = (await loadLocationMap(ctx)).get(f.locationId);
       return loc ? locationNode(ctx, loc) : null;
     },
-    fulfillmentLineItems: (args: PageArgs) => paginate("FulfillmentLineItem", fLines, (l) => `${f.id}:${l.orderLineId}`, args, (l) => {
-      const entry = lineMap.get(l.orderLineId);
-      const unit = entry ? linePrice(order, entry.line).unitMinor : 0n;
-      const total = unit * BigInt(l.quantity);
-      const share = fulfillmentMoney.get(`${f.id}:${l.orderLineId}`);
-      const originalTotalSet = m(total, share?.total);
-      return {
-        __typename: "FulfillmentLineItem",
-        id: adminGid("FulfillmentLineItem", derivedLegacyId(`${f.id}:${l.orderLineId}`)),
-        quantity: l.quantity,
-        createdAt: iso(f.createdAt),
-        originalTotalSet,
-        discountedTotalSet: originalTotalSet,
-        lineItem: entry ? lineItemNode(ctx, order, entry, m, shopPrices.get(entry.line.id)) : null,
-      };
-    }),
+    fulfillmentLineByOrderLine: (id: string) => {
+      const line = fLines.find((line) => line.orderLineId === id);
+      return line ? projectLine(line) : null;
+    },
+    fulfillmentLineItems: (args: PageArgs) => paginate("FulfillmentLineItem", fLines, (l) => `${f.id}:${l.orderLineId}`, args, projectLine),
   };
 }
 
@@ -1083,6 +1092,7 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
 
   return {
     __typename: "Order",
+    ...returnOrderResolvers(ctx, o),
     id: adminGid("Order", o.legacyId),
     legacyResourceId: String(o.legacyId),
     name: displayOrderName(o),
@@ -1173,13 +1183,14 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
       return sliced.map(node);
     },
     fulfillmentOrders: async (args: PageArgs) => {
+      const location = shipmentLocationScope(ctx, fulfillmentOrders.locationId);
       const fos = await ctx.db.select().from(fulfillmentOrders)
-        .where(and(eq(fulfillmentOrders.orgId, ctx.orgId), eq(fulfillmentOrders.orderId, o.id)))
+        .where(and(eq(fulfillmentOrders.orgId, ctx.orgId), eq(fulfillmentOrders.orderId, o.id), location))
         .orderBy(asc(fulfillmentOrders.createdAt), asc(fulfillmentOrders.id));
       const items: FulfillmentOrderProjection[] = fos.map((fo) => ({
         ...fo, storedId: fo.id, id: adminGid("FulfillmentOrder", fo.legacyId),
       }));
-      if (!items.length && o.status !== "cancelled") {
+      if (!items.length && !location && o.status !== "cancelled") {
         items.push({
           id: adminGid("FulfillmentOrder", o.legacyId), status: o.fulfillmentStatus === "fulfilled" ? "closed" : "open",
           locationId: await defaultLocationId(ctx.db, ctx.orgId).catch(() => null), createdAt: o.createdAt, updatedAt: o.updatedAt,
@@ -1200,6 +1211,7 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
 }
 
 type FulfillmentOrderProjection = {
+  fulfillAt?: Date | null;
   id: string;
   storedId?: string;
   status: string;
@@ -1227,6 +1239,7 @@ export function fulfillmentOrderNode(ctx: AdminGraphqlCtx, order: OrderRow, fo: 
   return {
     __typename: "FulfillmentOrder",
     id: fo.id,
+    fulfillAt: fo.fulfillAt?.toISOString() ?? null,
     status: fo.status.toUpperCase(),
     requestStatus: (fo.requestStatus ?? "unsubmitted").toUpperCase(),
     createdAt: iso(fo.createdAt),
@@ -1456,12 +1469,18 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "InventoryLevel": { return resolveInventoryLevelById(ctx, rawId); }
     case "Location": { const l = await findLocationByGid(ctx, rawId); return l ? locationNode(ctx, l) : null; }
     // Shopify's FulfillmentService is not a Node (read it with QueryRoot.fulfillmentService), so node(id) answers a fulfilment order only.
+    case "Return":
+    case "ReturnLineItem":
+    case "ReturnPolicyProfile":
+    case "ReturnableFulfillment": return resolveReturnNode(ctx, rawId);
+    case "FulfillmentEvent": return resolveShipmentEvent(ctx, rawId);
     case "FulfillmentOrder": return findFulfillmentOrderNode(ctx, rawId);
     case "Fulfillment": {
       const typed = parseTypedGid(rawId, "Fulfillment");
       if (!typed) return null;
       const cond = typed.kind === "legacy" ? eq(fulfillments.legacyId, typed.legacyId) : eq(fulfillments.id, typed.id);
-      const [f] = await ctx.db.select().from(fulfillments).where(and(eq(fulfillments.orgId, ctx.orgId), cond));
+      const location = ctx.credential.app?.scopes.has("read_orders") ? undefined : shipmentLocationScope(ctx, fulfillments.locationId);
+      const [f] = await ctx.db.select().from(fulfillments).where(and(eq(fulfillments.orgId, ctx.orgId), cond, location));
       if (!f) return null;
       const [o] = await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), eq(orders.id, f.orderId)));
       if (!o || (ordersCutoff(ctx.credential) && o.createdAt < ordersCutoff(ctx.credential)!)) return null;

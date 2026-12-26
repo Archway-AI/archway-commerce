@@ -8,6 +8,8 @@
 //   node scripts/generate-admin-graphql-schema.ts                 # fetches shopify.dev proxy live
 //   node scripts/generate-admin-graphql-schema.ts --input ... --check
 import { metafieldDefinitionFields, metafieldDefinitionInputs } from "./metafield-definitions-contract.ts";
+import { returnFields, returnInputs } from "./returns-contract.ts";
+import { shipmentFields, shipmentInputs } from "./shipments-contract.ts";
 import { locationFields, locationInputs } from "./locations-contract.ts";
 import { giftCardFields, giftCardInputs } from "./gift-cards-contract.ts";
 import { editorialFields, editorialInputs } from "./editorial-contract.ts";
@@ -23,6 +25,7 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 
 /** Explicit field allowlists for root and domain types. Connection, Edge, Input, Enum, Scalar and small value types keep their fields. */
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
+  ...returnFields,
   ...metafieldDefinitionFields,
   ...giftCardFields,
   ...editorialFields,
@@ -30,6 +33,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Menu: ["handle", "id", "items", "title"],
   ShopPolicy: ["id", "body", "title", "url", "type"],
   QueryRoot: [
+    ...returnFields.QueryRoot, ...shipmentFields.QueryRoot,
     "inventoryProperties",
     "webhookSubscriptionsCount", "discountCodesCount", "translatableResources", "availableLocales",
     "segment", "segments", "segmentsCount",
@@ -78,6 +82,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   TranslatableResource: ["resourceId", "translatableContent", "translations"],
   Translation: ["key", "locale", "outdated", "updatedAt", "value"],
   Mutation: [
+    ...returnFields.Mutation, ...shipmentFields.Mutation,
     "shopPolicyUpdate",
     "segmentCreate", "segmentDelete", "segmentUpdate",
     "giftCardUpdate", "giftCardDeactivate", "collectionDelete",
@@ -169,6 +174,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   CollectionRuleSet: ["appliedDisjunctively", "rules"],
   CollectionRule: ["column", "relation", "condition"],
   Order: [
+    ...returnFields.Order,
     "id", "legacyResourceId", "name", "email", "phone", "note", "tags", "currencyCode", "cartToken", "checkoutToken", "metafield",
     // Include order amounts in both the market and shop currencies, plus order risk.
     "presentmentCurrencyCode", "riskLevel",
@@ -193,11 +199,12 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "createdAt", "processedAt", "order", "parentTransaction", "test",
   ],
   Fulfillment: [
+    ...shipmentFields.Fulfillment,
     "id", "legacyResourceId", "name", "status", "displayStatus", "createdAt", "updatedAt",
     "trackingInfo", "fulfillmentLineItems", "location", "order", "totalQuantity",
   ],
   FulfillmentLineItem: ["id", "lineItem", "quantity", "createdAt", "originalTotalSet", "discountedTotalSet"],
-  FulfillmentOrder: ["id", "status", "requestStatus", "assignedLocation", "lineItems", "order", "createdAt", "updatedAt", "fulfillmentHolds"],
+  FulfillmentOrder: [...shipmentFields.FulfillmentOrder, "id", "status", "requestStatus", "assignedLocation", "lineItems", "order", "createdAt", "updatedAt", "fulfillmentHolds"],
   // SHIPPING-S2B: a third-party fulfillment service and its own location. No permitsSkuSharing or inventory callbacks.
   FulfillmentService: ["id", "serviceName", "handle", "callbackUrl", "trackingSupport", "inventoryManagement", "fulfillmentOrdersOptIn", "requiresShippingMethod", "type", "location", "createdAt"],
   FulfillmentHold: ["id", "handle", "reason", "reasonNotes", "displayReason"],
@@ -309,6 +316,7 @@ const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
 
 /** Concrete types that must be kept whenever their interface (Media) is reachable. */
 const EXTRA_INTERFACE_IMPLEMENTORS: Record<string, readonly string[]> = {
+  ReturnLineItemType: ["ReturnLineItem"],
   Media: ["MediaImage", "Video", "ExternalVideo", "Model3d"],
 };
 
@@ -359,6 +367,8 @@ const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
   ...metafieldDefinitionInputs,
   OrderIdentifierInput: ["id"],
   ...locationInputs,
+  ...returnInputs,
+  ...shipmentInputs,
   ...giftCardInputs,
   ...editorialInputs,
   ...draftOrderInputs,
@@ -453,6 +463,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
     "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",
     "MetafieldDefinitionPinUserErrorCode", "MetafieldDefinitionUnpinUserErrorCode",
     "LocationAddUserErrorCode", "LocationEditUserErrorCode", "LocationActivateUserErrorCode", "LocationDeactivateUserErrorCode",
+    "ReturnErrorCode", "FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode", "FulfillmentOrderRescheduleUserErrorCode",
     "ShopPolicyErrorCode", "GiftCardDeactivateUserErrorCode",
     "MenuCreateUserErrorCode", "MenuUpdateUserErrorCode", "MenuDeleteUserErrorCode", "UrlRedirectErrorCode",
     "InventoryAdjustQuantitiesUserErrorCode", "InventoryMoveQuantitiesUserErrorCode",
@@ -469,7 +480,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
       }
     }
   }
-  for (const enumName of ["FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode"]) {
+  for (const enumName of ["FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode", "FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode", "FulfillmentOrderRescheduleUserErrorCode"]) {
     const e = kept.get(enumName) as IntrospectionEnumType;
     (e.enumValues as IntrospectionEnumType["enumValues"][number][]).push({
       name: "INVALID", description: "Archway refused an invalid or unsupported input.", isDeprecated: false, deprecationReason: null,

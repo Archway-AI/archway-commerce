@@ -15,6 +15,8 @@ import { GovernanceError } from "../governance/port.ts";
 import { validateIdempotencyKey } from "../governance/http.ts";
 import { installScopeGuard } from "../apps/guard.ts";
 import { SHOP_OWN_TYPES, shouldRedactField } from "../governance/pii.ts";
+import { returnMutationResolvers, returnQueryResolvers } from "./returns.ts";
+import { shipmentMutationResolvers, shipmentQueryResolvers } from "./shipments.ts";
 import { draftOrderMutationResolvers, draftOrderQueryResolvers } from "./draft-orders.ts";
 import { editorialMutationResolvers, editorialQueryResolvers } from "./editorial.ts";
 import { identifierQueryResolvers } from "./identifiers.ts";
@@ -59,6 +61,9 @@ const personalProjections: Readonly<Record<string, readonly string[]>> = {
   // The name on a saved card is the cardholder's.
   CustomerCreditCard: ["name"],
   // Words a caller typed about one order's buyer, and Stripe's words about why their renewal payment failed.
+  ReturnLineItem: ["customerNote", "returnReasonNote"],
+  ReturnDecline: ["note"],
+  FulfillmentEvent: ["message", "address1", "city", "province", "country", "zip", "latitude", "longitude"],
   FulfillmentHold: ["handle", "reasonNotes"],
   SubscriptionBillingAttempt: ["errorMessage"],
   // Where a subscription's events go and what they are filtered on: an address can carry a token, a filter can name a customer. Hidden by type and field, wherever a query reaches them.
@@ -130,6 +135,8 @@ export const adminQueryResolvers = {
   ...metafieldDefinitionQueryResolvers,
   ...navigationQueryResolvers,
   ...editorialQueryResolvers,
+  ...returnQueryResolvers,
+  ...shipmentQueryResolvers,
   ...draftOrderQueryResolvers,
   ...appQueryResolvers,
   ...fulfillmentServiceQueryResolvers,
@@ -145,6 +152,8 @@ export const adminQueryResolvers = {
 };
 
 export const adminMutationResolvers = {
+  ...returnMutationResolvers,
+  ...shipmentMutationResolvers,
   ...draftOrderMutationResolvers,
   ...customerDetailMutationResolvers,
   ...editorialMutationResolvers,

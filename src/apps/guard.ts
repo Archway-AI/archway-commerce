@@ -14,7 +14,7 @@
 import { GraphQLError, getNamedType, isObjectType } from "graphql";
 import type { GraphQLField, GraphQLSchema } from "graphql";
 import { parseAdminGid } from "../admin-graphql/gids.ts";
-import { FULFILLMENT_ORDER_WRITE_SCOPES, satisfies } from "./scopes.ts";
+import { FULFILLMENT_ORDER_WRITE_SCOPES, MERCHANT_ROUTING_SCOPES, satisfies } from "./scopes.ts";
 
 export const ACCESS_SCOPES_DOC = "https://shopify.dev/api/usage/access-scopes";
 
@@ -26,6 +26,7 @@ const WRITE_NAVIGATION = ["write_online_store_navigation"] as const;
 const PRODUCTS = ["read_products"] as const;
 const CUSTOMERS = ["read_customers"] as const;
 const DISCOUNTS = ["read_discounts"] as const;
+const RETURNS = ["read_returns"] as const;
 const ORDERS = ["read_orders"] as const;
 const FULFILLMENT_ORDERS = ["read_assigned_fulfillment_orders", "read_merchant_managed_fulfillment_orders", "read_third_party_fulfillment_orders"] as const;
 /** A fulfillment is read with read_orders, and is what fulfillmentCreate returns to an app that holds only a fulfillment order scope. */
@@ -68,6 +69,11 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   Customer: CUSTOMERS, CustomerEmailAddress: CUSTOMERS, CustomerPhoneNumber: CUSTOMERS, CustomerEmailMarketingConsentState: CUSTOMERS,
   // orders
   Order: ORDERS, LineItem: ORDERS, LineItemGroup: ORDERS, OrderTransaction: ORDERS, Refund: ORDERS, RefundLineItem: ORDERS, RefundShippingLine: ORDERS, ShippingLine: ORDERS, OrderAdjustment: ORDERS,
+  ReturnPolicyProfile: ["read_legal_policies"], ReturnPoliciesReturnRules: ["read_legal_policies"],
+  Return: RETURNS, ReturnLineItem: RETURNS, ReturnLineItemType: RETURNS, ReturnDecline: RETURNS, ReturnReasonDefinition: RETURNS,
+  ReturnableFulfillment: RETURNS, ReturnableFulfillmentLineItem: RETURNS, ReturnUserError: OPEN,
+  FulfillmentEvent: ["read_fulfillments", ...FULFILLMENTS],
+  FulfillmentOrderMoveFulfillmentOrderMoveUserError: OPEN, FulfillmentOrderRescheduleUserError: OPEN,
   Fulfillment: FULFILLMENTS, FulfillmentLineItem: FULFILLMENTS, FulfillmentTrackingInfo: FULFILLMENTS,
   FulfillmentOrder: FULFILLMENT_ORDERS, FulfillmentOrderLineItem: FULFILLMENT_ORDERS, FulfillmentOrderAssignedLocation: FULFILLMENT_ORDERS,
   FulfillmentHold: FULFILLMENT_ORDERS,
@@ -140,6 +146,11 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   collectionCreate: ["write_products"], collectionUpdate: ["write_products"],
   discountCodeBasicCreate: ["write_discounts"],
   discountRedeemCodeBulkAdd: ["write_discounts"], discountCodeRedeemCodeBulkDelete: ["write_discounts"],
+  returnRequest: ["write_returns"], returnCreate: ["write_returns"], returnClose: ["write_returns"],
+  returnApproveRequest: ["write_returns"], returnDeclineRequest: ["write_returns"],
+  fulfillmentOrderMove: MERCHANT_ROUTING_SCOPES, fulfillmentOrderReschedule: MERCHANT_ROUTING_SCOPES,
+  fulfillmentCancel: FULFILLMENT_ORDER_WRITE_SCOPES, fulfillmentTrackingInfoUpdate: FULFILLMENT_ORDER_WRITE_SCOPES,
+  fulfillmentEventCreate: ["write_fulfillments"],
   fulfillmentCreate: FULFILLMENT_ORDER_WRITE_SCOPES,
   fulfillmentOrderHold: FULFILLMENT_ORDER_WRITE_SCOPES,
   fulfillmentOrderReleaseHold: FULFILLMENT_ORDER_WRITE_SCOPES,

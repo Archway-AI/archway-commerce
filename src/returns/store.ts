@@ -24,7 +24,7 @@ import { bundleParts } from "../bundles/stock.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import { notifyBackInStock } from "../inventory/waitlist-notify.ts";
 import {
-  fulfillmentOrders, fulfillments, govRequests, inventoryAdjustments, inventoryLevels, locations,
+  fulfillmentLines, fulfillmentOrders, fulfillments, govRequests, inventoryAdjustments, inventoryLevels, locations,
   orderLines, orders, outbox, products, refunds, returnExchangeLines, returnLines, returnSettlements, returns, variants,
 } from "../db/schema.ts";
 import type { DeclineReason, ReturnReason, ReturnSource, ReturnStatus } from "../db/schema.ts";
@@ -175,6 +175,8 @@ export type ExchangeLinePlan = {
 };
 
 export type ReturnLinePlan = {
+  /** Set by Admin GraphQL after resolving the fulfillment line against the order. */
+  fulfillmentId?: string;
   orderLineId: string;
   quantity: number;
   reason: ReturnReason;
@@ -308,13 +310,14 @@ export function parseRequestBody(orderId: string, body: unknown, opts: { allowIg
 /** A stored plan read back: what parseRequestBody would have made of it. */
 export const checkedRequestPlan = (raw: unknown): RequestPlan => {
   const plan = object(raw, "plan");
-  return parseRequestBody(
+  const fee = plan.returnShippingFee as MoneySpec | null | undefined;
+  const checked = parseRequestBody(
     uuidOf(plan.orderId, "orderId"),
     {
       note: plan.note,
       requestedAt: plan.requestedAt,
       ignorePolicy: plan.ignorePolicy,
-      returnShippingFee: plan.returnShippingFee,
+      returnShippingFee: fee?.amountDecimal !== undefined ? { amount: fee.amountDecimal, currencyCode: fee.currencyCode } : fee,
       returnLineItems: (Array.isArray(plan.lines) ? plan.lines : []).map((l: Record<string, unknown>) => ({
         lineItemId: l.orderLineId,
         quantity: l.quantity,
@@ -344,6 +347,13 @@ export const checkedRequestPlan = (raw: unknown): RequestPlan => {
     },
     { allowIgnorePolicy: true, source: plan.source === "customer_portal" ? "customer_portal" : "admin" },
   );
+  if (Array.isArray(plan.lines)) {
+    for (const [index, line] of checked.lines.entries()) {
+      const shipment = plan.lines[index].fulfillmentId;
+      if (shipment !== undefined) line.fulfillmentId = uuidOf(shipment, `returnLineItems[${index}].fulfillmentLineItemId`);
+    }
+  }
+  return checked;
 };
 
 export type ItemQuantity = { returnLineItemId: string; quantity: number };
@@ -712,6 +722,40 @@ async function resolveVariantForExchange(tx: Tx, orgId: string, ref: string, fie
   return row;
 }
 
+// Existing returns identify the order line but not a particular shipment. Only a single
+// successful fulfillment of a line lets us attribute every earlier claim unambiguously.
+export async function shippedReturnLines(db: Queryable, orgId: string, orderId: string) {
+  const rows = await db.select({
+    fulfillmentId: fulfillmentLines.fulfillmentId, orderLineId: fulfillmentLines.orderLineId,
+    quantity: fulfillmentLines.quantity, createdAt: fulfillments.createdAt,
+  }).from(fulfillmentLines)
+    .innerJoin(fulfillments, and(eq(fulfillments.orgId, fulfillmentLines.orgId), eq(fulfillments.id, fulfillmentLines.fulfillmentId)))
+    .where(and(eq(fulfillmentLines.orgId, orgId), eq(fulfillmentLines.orderId, orderId), eq(fulfillments.status, "success")))
+    .orderBy(asc(fulfillments.createdAt), asc(fulfillments.id), asc(fulfillmentLines.orderLineId));
+  const byLine = new Map<string, typeof rows[number] | null>();
+  for (const row of rows) byLine.set(row.orderLineId, byLine.has(row.orderLineId) ? null : row);
+  return byLine;
+}
+
+export async function returnClaims(db: Queryable, orgId: string, orderId: string) {
+  const priorReturns = await activeReturnLines(db, orgId, orderId);
+  const priorRefunds = await directRefundsForReturn(db, orgId, orderId);
+  const claims = [
+    ...priorReturns.map(({ line, createdAt, exchange }) => ({ lineId: line.orderLineId, quantity: line.quantity, createdAt, type: exchange ? "exchange" : "return" })),
+    ...priorRefunds.map((row) => ({ ...row, type: "refund" })),
+  ].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+  const claimed = new Map<string, { used: number; ordinaryReturns: number }>();
+  // A direct refund can pay out an ordinary return that was already requested.
+  for (const { lineId, quantity, type } of claims) {
+    const usage = claimed.get(lineId) ?? { used: 0, ordinaryReturns: 0 };
+    const overlap = type === "refund" ? Math.min(usage.ordinaryReturns, quantity) : 0;
+    usage.used += quantity - overlap;
+    usage.ordinaryReturns += type === "return" ? quantity : -overlap;
+    claimed.set(lineId, usage);
+  }
+  return { priorReturns, claimed };
+}
+
 /**
  * Asks for a return (optionally with exchangeLineItems). The order must be paid (or part refunded) and not cancelled. Across the order's
  * returns that were not declined and refunds that still count, no line is claimed more than it was bought.
@@ -754,26 +798,13 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
       .where(and(eq(returnLines.orgId, orgId), eq(returnLines.id, id)));
   }
   const credits = new Map<string, { gross: bigint; tax: bigint }>();
-  const priorReturns = await activeReturnLines(tx, orgId, order.id);
-  const priorRefunds = await directRefundsForReturn(tx, orgId, order.id);
   // What the customer paid for each line (orders/paid-units.ts): a raise that is still owed is not returnable, and the units a cut took off a line a refund had paid back are free.
   const paid = await paidUnits(tx, order);
-  const claims = [
-    ...priorReturns.map(({ line, createdAt, exchange }) => ({ lineId: line.orderLineId, quantity: line.quantity, createdAt, type: exchange ? "exchange" : "return" })),
-    ...priorRefunds.map((row) => ({ ...row, type: "refund" })),
-  ].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-  const claimed = new Map<string, { used: number; ordinaryReturns: number }>();
-  // A direct refund can pay out an ordinary return that was already requested.
-  for (const { lineId, quantity, type } of claims) {
-    const usage = claimed.get(lineId) ?? { used: 0, ordinaryReturns: 0 };
-    const overlap = type === "refund" ? Math.min(usage.ordinaryReturns, quantity) : 0;
-    usage.used += quantity - overlap;
-    usage.ordinaryReturns += type === "return" ? quantity : -overlap;
-    claimed.set(lineId, usage);
-  }
+  const { priorReturns, claimed } = await returnClaims(tx, orgId, order.id);
+  const shipments = plan.lines.some((line) => line.fulfillmentId) ? await shippedReturnLines(tx, orgId, order.id) : null;
 
-  // An exchange item comes back only once it shipped: before that it is not the customer's (it may not even be paid for). Other lines keep the
-  // bought-quantity rule for now (returning only fulfilled units, as Shopify does, is a follow-up: many callers return before shipping).
+  // Exchange items must have shipped. Native order-line requests can otherwise precede
+  // shipment. Admin GraphQL additionally checks the specific fulfillment under this lock.
   const shipped = new Map((await lineStates(tx, orgId, order.id)).map((s) => [s.line.id, s.fulfilled]));
   const returnedBefore = new Map<string, number>();
   for (const { line } of priorReturns) returnedBefore.set(line.orderLineId, (returnedBefore.get(line.orderLineId) ?? 0) + line.quantity);
@@ -797,6 +828,16 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
     const left = paidLine.refundableUnits;
     if (want.quantity > left) {
       throw new UserError(409, `only ${left} of "${line.productTitle}" can still be returned after refunds and other returns`, { field: `returnLineItems[${i}].quantity` });
+    }
+    if (want.fulfillmentId) {
+      const shipment = shipments?.get(line.id);
+      if (!shipment || shipment.fulfillmentId !== want.fulfillmentId) {
+        throw new UserError(409, "The fulfillment line is no longer available for return", { field: `returnLineItems[${i}].fulfillmentLineItemId` });
+      }
+      const available = Math.max(0, shipment.quantity - (claimed.get(line.id)?.used ?? 0));
+      if (want.quantity > available) {
+        throw new UserError(409, `Only ${available} fulfilled units remain available for return`, { field: `returnLineItems[${i}].quantity` });
+      }
     }
     const shippedLeft = Math.max(0, (shipped.get(line.id) ?? 0) - (returnedBefore.get(line.id) ?? 0));
     if (line.addedByReturnId && want.quantity > shippedLeft) {

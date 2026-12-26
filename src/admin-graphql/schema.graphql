@@ -2389,6 +2389,7 @@ scalar FormattedString
 type Fulfillment implements Node {
   createdAt: DateTime!
   displayStatus: FulfillmentDisplayStatus
+  events(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FulfillmentEventSortKeys = HAPPENED_AT): FulfillmentEventConnection!
   fulfillmentLineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): FulfillmentLineItemConnection!
   id: ID!
   legacyResourceId: UnsignedInt64!
@@ -2399,6 +2400,11 @@ type Fulfillment implements Node {
   totalQuantity: Int!
   trackingInfo(first: Int): [FulfillmentTrackingInfo!]!
   updatedAt: DateTime!
+}
+
+type FulfillmentCancelPayload {
+  fulfillment: Fulfillment
+  userErrors: [UserError!]!
 }
 
 type FulfillmentCreatePayload {
@@ -2425,6 +2431,73 @@ enum FulfillmentDisplayStatus {
   READY_FOR_PICKUP
   PICKED_UP
   SUBMITTED
+}
+
+type FulfillmentEvent implements Node {
+  address1: String
+  city: String
+  country: String
+  createdAt: DateTime!
+  estimatedDeliveryAt: DateTime
+  happenedAt: DateTime!
+  id: ID!
+  latitude: Float
+  longitude: Float
+  message: String
+  province: String
+  status: FulfillmentEventStatus!
+  zip: String
+}
+
+type FulfillmentEventConnection {
+  edges: [FulfillmentEventEdge!]!
+  nodes: [FulfillmentEvent!]!
+  pageInfo: PageInfo!
+}
+
+type FulfillmentEventCreatePayload {
+  fulfillmentEvent: FulfillmentEvent
+  userErrors: [UserError!]!
+}
+
+type FulfillmentEventEdge {
+  cursor: String!
+  node: FulfillmentEvent!
+}
+
+input FulfillmentEventInput {
+  address1: String
+  city: String
+  country: String
+  estimatedDeliveryAt: DateTime
+  happenedAt: DateTime
+  fulfillmentId: ID!
+  latitude: Float
+  longitude: Float
+  message: String
+  province: String
+  status: FulfillmentEventStatus!
+  zip: String
+}
+
+enum FulfillmentEventSortKeys {
+  CREATED_AT
+  HAPPENED_AT
+  ID
+}
+
+enum FulfillmentEventStatus {
+  LABEL_PURCHASED
+  LABEL_PRINTED
+  READY_FOR_PICKUP
+  CONFIRMED
+  IN_TRANSIT
+  OUT_FOR_DELIVERY
+  ATTEMPTED_DELIVERY
+  DELAYED
+  DELIVERED
+  FAILURE
+  CARRIER_PICKED_UP
 }
 
 type FulfillmentHold implements Node {
@@ -2476,6 +2549,7 @@ type FulfillmentLineItemEdge {
 type FulfillmentOrder implements Node {
   assignedLocation: FulfillmentOrderAssignedLocation!
   createdAt: DateTime!
+  fulfillAt: DateTime
   fulfillmentHolds: [FulfillmentHold!]!
   id: ID!
   lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): FulfillmentOrderLineItemConnection!
@@ -2598,6 +2672,26 @@ input FulfillmentOrderLineItemsInput {
   fulfillmentOrderLineItems: [FulfillmentOrderLineItemInput!]
 }
 
+type FulfillmentOrderMoveFulfillmentOrderMoveUserError {
+  code: FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode {
+  CANNOT_MOVE_FULFILLMENT_ORDER_WITH_REPORTED_PROGRESS
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type FulfillmentOrderMovePayload {
+  movedFulfillmentOrder: FulfillmentOrder
+  originalFulfillmentOrder: FulfillmentOrder
+  remainingFulfillmentOrder: FulfillmentOrder
+  userErrors: [FulfillmentOrderMoveFulfillmentOrderMoveUserError!]!
+}
+
 type FulfillmentOrderRejectCancellationRequestPayload {
   fulfillmentOrder: FulfillmentOrder
   userErrors: [UserError!]!
@@ -2653,6 +2747,24 @@ enum FulfillmentOrderRequestStatus {
   CANCELLATION_ACCEPTED
   CANCELLATION_REJECTED
   CLOSED
+}
+
+type FulfillmentOrderReschedulePayload {
+  fulfillmentOrder: FulfillmentOrder
+  userErrors: [FulfillmentOrderRescheduleUserError!]!
+}
+
+type FulfillmentOrderRescheduleUserError {
+  code: FulfillmentOrderRescheduleUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum FulfillmentOrderRescheduleUserErrorCode {
+  FULFILLMENT_ORDER_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
 }
 
 enum FulfillmentOrderSortKeys {
@@ -2745,6 +2857,11 @@ type FulfillmentTrackingInfo {
   company: String
   number: String
   url: URL
+}
+
+type FulfillmentTrackingInfoUpdatePayload {
+  fulfillment: Fulfillment
+  userErrors: [UserError!]!
 }
 
 input FulfillmentTrackingInput {
@@ -4546,19 +4663,24 @@ type Mutation {
   draftOrderCreate(input: DraftOrderInput!): DraftOrderCreatePayload
   draftOrderDelete(input: DraftOrderDeleteInput!): DraftOrderDeletePayload
   draftOrderUpdate(id: ID!, input: DraftOrderInput!): DraftOrderUpdatePayload
+  fulfillmentCancel(id: ID!): FulfillmentCancelPayload
   fulfillmentCreate(fulfillment: FulfillmentInput!, message: String): FulfillmentCreatePayload
+  fulfillmentEventCreate(fulfillmentEvent: FulfillmentEventInput!): FulfillmentEventCreatePayload
   fulfillmentOrderAcceptCancellationRequest(id: ID!, message: String): FulfillmentOrderAcceptCancellationRequestPayload
   fulfillmentOrderAcceptFulfillmentRequest(id: ID!, message: String, estimatedShippedAt: DateTime): FulfillmentOrderAcceptFulfillmentRequestPayload
   fulfillmentOrderClose(id: ID!, message: String): FulfillmentOrderClosePayload
   fulfillmentOrderHold(id: ID!, fulfillmentHold: FulfillmentOrderHoldInput!): FulfillmentOrderHoldPayload
+  fulfillmentOrderMove(id: ID!, newLocationId: ID!, fulfillmentOrderLineItems: [FulfillmentOrderLineItemInput!]): FulfillmentOrderMovePayload
   fulfillmentOrderRejectCancellationRequest(id: ID!, message: String): FulfillmentOrderRejectCancellationRequestPayload
   fulfillmentOrderRejectFulfillmentRequest(id: ID!, reason: FulfillmentOrderRejectionReason, message: String, lineItems: [IncomingRequestLineItemInput!]): FulfillmentOrderRejectFulfillmentRequestPayload
   fulfillmentOrderReleaseHold(id: ID!, holdIds: [ID!], externalId: String): FulfillmentOrderReleaseHoldPayload
+  fulfillmentOrderReschedule(id: ID!, fulfillAt: DateTime!): FulfillmentOrderReschedulePayload
   fulfillmentOrderSubmitCancellationRequest(id: ID!, message: String): FulfillmentOrderSubmitCancellationRequestPayload
   fulfillmentOrderSubmitFulfillmentRequest(id: ID!, message: String, notifyCustomer: Boolean, fulfillmentOrderLineItems: [FulfillmentOrderLineItemInput!]): FulfillmentOrderSubmitFulfillmentRequestPayload
   fulfillmentServiceCreate(name: String!, callbackUrl: URL, trackingSupport: Boolean = false, inventoryManagement: Boolean = false, requiresShippingMethod: Boolean = true): FulfillmentServiceCreatePayload
   fulfillmentServiceDelete(id: ID!, destinationLocationId: ID, inventoryAction: FulfillmentServiceDeleteInventoryAction = TRANSFER): FulfillmentServiceDeletePayload
   fulfillmentServiceUpdate(id: ID!, name: String, callbackUrl: URL, trackingSupport: Boolean, inventoryManagement: Boolean, requiresShippingMethod: Boolean = true): FulfillmentServiceUpdatePayload
+  fulfillmentTrackingInfoUpdate(fulfillmentId: ID!, trackingInfoInput: FulfillmentTrackingInput!, notifyCustomer: Boolean): FulfillmentTrackingInfoUpdatePayload
   giftCardDeactivate(id: ID!): GiftCardDeactivatePayload
   giftCardUpdate(id: ID!, input: GiftCardUpdateInput!): GiftCardUpdatePayload
   inventoryAdjustQuantities(input: InventoryAdjustQuantitiesInput!): InventoryAdjustQuantitiesPayload
@@ -4595,6 +4717,11 @@ type Mutation {
   productUpdate(product: ProductUpdateInput, media: [CreateMediaInput!], identifier: ProductUpdateIdentifiers): ProductUpdatePayload
   productVariantsBulkUpdate(variants: [ProductVariantsBulkInput!]!, productId: ID!, media: [CreateMediaInput!], allowPartialUpdates: Boolean = false): ProductVariantsBulkUpdatePayload
   refundCreate(input: RefundInput!): RefundCreatePayload
+  returnApproveRequest(input: ReturnApproveRequestInput!): ReturnApproveRequestPayload
+  returnClose(id: ID!): ReturnClosePayload
+  returnCreate(returnInput: ReturnInput!): ReturnCreatePayload
+  returnDeclineRequest(input: ReturnDeclineRequestInput!): ReturnDeclineRequestPayload
+  returnRequest(input: ReturnRequestInput!): ReturnRequestPayload
   segmentCreate(name: String!, query: String!): SegmentCreatePayload
   segmentDelete(id: ID!): SegmentDeletePayload
   segmentUpdate(id: ID!, name: String, query: String): SegmentUpdatePayload
@@ -4683,6 +4810,7 @@ type Order implements Node {
   presentmentCurrencyCode: CurrencyCode!
   processedAt: DateTime!
   refunds(first: Int): [Refund!]!
+  returns(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): ReturnConnection!
   riskLevel: OrderRiskLevel! @deprecated
   shippingAddress: MailingAddress
   statusPageUrl: URL
@@ -5380,6 +5508,7 @@ type QueryRoot {
   draftOrdersCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   fulfillment(id: ID!): Fulfillment
   fulfillmentOrder(id: ID!): FulfillmentOrder
+  fulfillmentOrders(includeClosed: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FulfillmentOrderSortKeys = ID, query: String): FulfillmentOrderConnection!
   fulfillmentService(id: ID!): FulfillmentService
   giftCard(id: ID!): GiftCard
   giftCards(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: GiftCardSortKeys = ID, query: String, savedSearchId: ID): GiftCardConnection!
@@ -5425,6 +5554,12 @@ type QueryRoot {
   productsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   publicApiVersions: [ApiVersion!]!
   refund(id: ID!): Refund
+  return(id: ID!): Return
+  returnPolicyProfile(id: ID!): ReturnPolicyProfile
+  returnPolicyProfiles(default: Boolean, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnPolicyProfileConnection!
+  returnReasonDefinitions(ids: [ID!], handles: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ReturnReasonDefinitionSortKeys = ID, query: String): ReturnReasonDefinitionConnection!
+  returnableFulfillment(id: ID!): ReturnableFulfillment
+  returnableFulfillments(orderId: ID!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnableFulfillmentConnection!
   segment(id: ID!): Segment
   segments(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SegmentSortKeys = CREATION_DATE, query: String): SegmentConnection!
   segmentsCount(limit: Int = 10000): Count
@@ -5550,6 +5685,284 @@ type RefundShippingLineConnection {
 type RefundShippingLineEdge {
   cursor: String!
   node: RefundShippingLine!
+}
+
+input RestockingFeeInput {
+  percentage: Float!
+}
+
+type Return implements Node {
+  closedAt: DateTime
+  createdAt: DateTime!
+  decline: ReturnDecline
+  id: ID!
+  name: String!
+  order: Order!
+  requestApprovedAt: DateTime
+  returnLineItems(processingStatus: ReturnProcessingStatusFilterInput, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnLineItemTypeConnection!
+  status: ReturnStatus!
+  totalQuantity: Int!
+}
+
+input ReturnApproveRequestInput {
+  id: ID!
+  notifyCustomer: Boolean = false
+}
+
+type ReturnApproveRequestPayload {
+  return: Return
+  userErrors: [ReturnUserError!]!
+}
+
+type ReturnClosePayload {
+  return: Return
+  userErrors: [ReturnUserError!]!
+}
+
+type ReturnConnection {
+  edges: [ReturnEdge!]!
+  nodes: [Return!]!
+  pageInfo: PageInfo!
+}
+
+type ReturnCreatePayload {
+  return: Return
+  userErrors: [ReturnUserError!]!
+}
+
+type ReturnDecline {
+  note: String
+  reason: ReturnDeclineReason!
+}
+
+enum ReturnDeclineReason {
+  RETURN_PERIOD_ENDED
+  FINAL_SALE
+  OTHER
+}
+
+input ReturnDeclineRequestInput {
+  id: ID!
+  declineReason: ReturnDeclineReason!
+  notifyCustomer: Boolean = false
+  declineNote: String
+}
+
+type ReturnDeclineRequestPayload {
+  return: Return
+  userErrors: [ReturnUserError!]!
+}
+
+type ReturnEdge {
+  cursor: String!
+  node: Return!
+}
+
+enum ReturnErrorCode {
+  INTERNAL_ERROR
+  TOO_MANY_ARGUMENTS
+  BLANK
+  EQUAL_TO
+  GREATER_THAN
+  GREATER_THAN_OR_EQUAL_TO
+  INCLUSION
+  INVALID
+  LESS_THAN
+  LESS_THAN_OR_EQUAL_TO
+  NOT_A_NUMBER
+  PRESENT
+  TAKEN
+  TOO_BIG
+  TOO_LONG
+  TOO_SHORT
+  WRONG_LENGTH
+  ALREADY_EXISTS
+  CREATION_FAILED
+  FEATURE_NOT_ENABLED
+  INCOMPATIBLE_WITH_STANDARD_POLICY
+  INVALID_STATE
+  MISSING_PERMISSION
+  NOTIFICATION_FAILED
+  NOT_EDITABLE
+  NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input ReturnInput {
+  requestedAt: DateTime
+  orderId: ID!
+  returnLineItems: [ReturnLineItemInput!]!
+  returnShippingFee: ReturnShippingFeeInput
+}
+
+type ReturnLineItem implements Node & ReturnLineItemType {
+  createdAt: DateTime!
+  customerNote: String
+  id: ID!
+  processableQuantity: Int!
+  processedQuantity: Int!
+  quantity: Int!
+  returnReasonDefinition: ReturnReasonDefinition
+  returnReasonNote: String!
+  unprocessedQuantity: Int!
+}
+
+input ReturnLineItemInput {
+  quantity: Int!
+  returnReasonDefinitionId: ID
+  returnReasonNote: String = ""
+  fulfillmentLineItemId: ID!
+  restockingFee: RestockingFeeInput
+}
+
+interface ReturnLineItemType implements Node {
+  createdAt: DateTime!
+  customerNote: String
+  id: ID!
+  processableQuantity: Int!
+  processedQuantity: Int!
+  quantity: Int!
+  returnReasonDefinition: ReturnReasonDefinition
+  returnReasonNote: String!
+  unprocessedQuantity: Int!
+}
+
+type ReturnLineItemTypeConnection {
+  edges: [ReturnLineItemTypeEdge!]!
+  nodes: [ReturnLineItemType!]!
+  pageInfo: PageInfo!
+}
+
+type ReturnLineItemTypeEdge {
+  cursor: String!
+  node: ReturnLineItemType!
+}
+
+type ReturnPoliciesReturnRules {
+  canAcceptReturns: Boolean!
+  extendWindowToBusinessDay: Boolean
+  returnWindowDays: Int
+}
+
+type ReturnPolicyProfile implements Node {
+  createdAt: DateTime!
+  default: Boolean!
+  id: ID!
+  name: String
+  returnRules: ReturnPoliciesReturnRules
+  updatedAt: DateTime
+}
+
+type ReturnPolicyProfileConnection {
+  edges: [ReturnPolicyProfileEdge!]!
+  nodes: [ReturnPolicyProfile!]!
+  pageInfo: PageInfo!
+}
+
+type ReturnPolicyProfileEdge {
+  cursor: String!
+  node: ReturnPolicyProfile!
+}
+
+enum ReturnProcessingStatusFilterInput {
+  PROCESSED
+  PROCESSABLE
+}
+
+type ReturnReasonDefinition implements Node {
+  deleted: Boolean!
+  handle: String!
+  id: ID!
+  name: String!
+}
+
+type ReturnReasonDefinitionConnection {
+  edges: [ReturnReasonDefinitionEdge!]!
+  nodes: [ReturnReasonDefinition!]!
+  pageInfo: PageInfo!
+}
+
+type ReturnReasonDefinitionEdge {
+  cursor: String!
+  node: ReturnReasonDefinition!
+}
+
+enum ReturnReasonDefinitionSortKeys {
+  HANDLE
+  ID
+  NAME
+}
+
+input ReturnRequestInput {
+  orderId: ID!
+  returnLineItems: [ReturnRequestLineItemInput!]!
+  returnShippingFee: ReturnShippingFeeInput
+}
+
+input ReturnRequestLineItemInput {
+  fulfillmentLineItemId: ID!
+  quantity: Int!
+  restockingFee: RestockingFeeInput
+  returnReasonDefinitionId: ID
+  customerNote: String
+}
+
+type ReturnRequestPayload {
+  return: Return
+  userErrors: [ReturnUserError!]!
+}
+
+input ReturnShippingFeeInput {
+  amount: MoneyInput!
+}
+
+enum ReturnStatus {
+  CANCELED
+  CLOSED
+  OPEN
+  REQUESTED
+  DECLINED
+}
+
+type ReturnUserError {
+  code: ReturnErrorCode
+  field: [String!]
+  message: String!
+}
+
+type ReturnableFulfillment implements Node {
+  createdAt: DateTime!
+  fulfillment: Fulfillment!
+  id: ID!
+  returnableFulfillmentLineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnableFulfillmentLineItemConnection!
+}
+
+type ReturnableFulfillmentConnection {
+  edges: [ReturnableFulfillmentEdge!]!
+  nodes: [ReturnableFulfillment!]!
+  pageInfo: PageInfo!
+}
+
+type ReturnableFulfillmentEdge {
+  cursor: String!
+  node: ReturnableFulfillment!
+}
+
+type ReturnableFulfillmentLineItem {
+  fulfillmentLineItem: FulfillmentLineItem!
+  quantity: Int!
+}
+
+type ReturnableFulfillmentLineItemConnection {
+  edges: [ReturnableFulfillmentLineItemEdge!]!
+  nodes: [ReturnableFulfillmentLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type ReturnableFulfillmentLineItemEdge {
+  cursor: String!
+  node: ReturnableFulfillmentLineItem!
 }
 
 type SEO {
