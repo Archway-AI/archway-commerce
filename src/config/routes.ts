@@ -6,6 +6,7 @@ import type { Context, Hono } from "hono";
 import { uuid } from "../admin/input.ts";
 import type { AdminKit } from "../admin/kit.ts";
 import { credentialOf } from "../governance/auth.ts";
+import { delegateGovernedRoute } from "../governance/http.ts";
 import { storeExecutionResult } from "../governance/ledger.ts";
 import type { Actor, Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
@@ -370,74 +371,79 @@ export function registerConfigRoutes(app: Hono, kit: AdminKit): void {
     },
   );
 
-  app.post(`${org}/config/apply`, async (c) => {
-    try {
-      const text = await readBounded(c.req.raw.clone(), MAX_ADMIN_BODY_BYTES);
-      if (text === null) {
-        throw new WriteError(
-          413,
-          `the request body is too large (the limit is ${MAX_ADMIN_BODY_BYTES} bytes)`,
-        );
-      }
-      const rawHeaderIdemp = c.req.header("idempotency-key");
-      if (rawHeaderIdemp !== undefined) {
-        assertNoAdapterSecrets({ idempotencyKey: rawHeaderIdemp });
-      }
-      let isDryRun = false;
-      if (text.trim()) {
-        try {
-          const parsedRaw: unknown = JSON.parse(text);
-          if (isPlainObject(parsedRaw)) {
-            if (typeof parsedRaw.idempotency_key === "string") {
-              assertNoAdapterSecrets({ idempotencyKey: parsedRaw.idempotency_key });
-            }
-            if (parsedRaw.dry_run === true) {
-              isDryRun = true;
-            }
-          }
-        } catch (parseErr) {
-          if (parseErr instanceof ConfigAdapterError) {
-            throw parseErr;
-          }
-          // Malformed JSON is handled by governedApply / readBody below.
+  app.post(
+    `${org}/config/apply`,
+    delegateGovernedRoute(async (c) => {
+      try {
+        const text = await readBounded(c.req.raw.clone(), MAX_ADMIN_BODY_BYTES);
+        if (text === null) {
+          throw new WriteError(
+            413,
+            `the request body is too large (the limit is ${MAX_ADMIN_BODY_BYTES} bytes)`,
+          );
         }
-      }
+        const rawHeaderIdemp = c.req.header("idempotency-key");
+        if (rawHeaderIdemp !== undefined) {
+          assertNoAdapterSecrets({ idempotencyKey: rawHeaderIdemp });
+        }
+        let isDryRun = false;
+        if (text.trim()) {
+          try {
+            const parsedRaw: unknown = JSON.parse(text);
+            if (isPlainObject(parsedRaw)) {
+              if (typeof parsedRaw.idempotency_key === "string") {
+                assertNoAdapterSecrets({ idempotencyKey: parsedRaw.idempotency_key });
+              }
+              if (parsedRaw.dry_run === true) {
+                isDryRun = true;
+              }
+            }
+          } catch (parseErr) {
+            if (parseErr instanceof ConfigAdapterError) {
+              throw parseErr;
+            }
+            // Malformed JSON is handled by governedApply / readBody below.
+          }
+        }
 
-      if (isDryRun) {
-        const orgId = uuid(c.req.param("orgId"), "orgId");
-        const { actor } = credentialOf(c);
-        requireStaffScopes(actor, "cm.config.apply", {});
-        const rawBody = await readBody(c);
-        const parsed = parseApplyEnvelope(c, rawBody);
-        const outcome = await applyCommerceConfigV1(db, orgId, parsed.config, {
-          dryRun: true,
-          prune: parsed.prune,
-          ...(parsed.expectedRevision !== undefined
-            ? { expectedRevision: parsed.expectedRevision }
-            : {}),
-          ...(parsed.planHash !== undefined ? { planHash: parsed.planHash } : {}),
-          ...(parsed.idempotencyKey !== undefined ? { idempotencyKey: parsed.idempotencyKey } : {}),
-          actorId: actor.id,
-          actorKind: actor.kind === "person" ? "person" : "agent",
-          destructiveAuthorization: {
-            authorized: canActorApplyDestructive(actor) && parsed.authorizeDestructive,
-          },
-        });
-        return c.json(
-          {
-            ok: true,
-            receipt: outcome.receipt,
-            config: outcome.effectiveConfig,
-          },
-          200,
-        );
-      }
+        if (isDryRun) {
+          const orgId = uuid(c.req.param("orgId"), "orgId");
+          const { actor } = credentialOf(c);
+          requireStaffScopes(actor, "cm.config.apply", {});
+          const rawBody = await readBody(c);
+          const parsed = parseApplyEnvelope(c, rawBody);
+          const outcome = await applyCommerceConfigV1(db, orgId, parsed.config, {
+            dryRun: true,
+            prune: parsed.prune,
+            ...(parsed.expectedRevision !== undefined
+              ? { expectedRevision: parsed.expectedRevision }
+              : {}),
+            ...(parsed.planHash !== undefined ? { planHash: parsed.planHash } : {}),
+            ...(parsed.idempotencyKey !== undefined
+              ? { idempotencyKey: parsed.idempotencyKey }
+              : {}),
+            actorId: actor.id,
+            actorKind: actor.kind === "person" ? "person" : "agent",
+            destructiveAuthorization: {
+              authorized: canActorApplyDestructive(actor) && parsed.authorizeDestructive,
+            },
+          });
+          return c.json(
+            {
+              ok: true,
+              receipt: outcome.receipt,
+              config: outcome.effectiveConfig,
+            },
+            200,
+          );
+        }
 
-      return await governedApply(c);
-    } catch (error) {
-      const refused = respondError(c, error);
-      if (refused) return refused;
-      throw error;
-    }
-  });
+        return await governedApply(c);
+      } catch (error) {
+        const refused = respondError(c, error);
+        if (refused) return refused;
+        throw error;
+      }
+    }, governedApply),
+  );
 }

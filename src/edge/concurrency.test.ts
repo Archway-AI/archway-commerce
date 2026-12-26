@@ -453,6 +453,7 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.checkout.create_session", family: "orders", req: () => ({ method: "POST", path: "/checkout-sessions", body: { lines: [{ variantId: s.variant.id, quantity: 1 }] } }) },
     { action: "cm.order.comment_add", family: "orders", req: () => ({ method: "POST", path: `/orders/${s.orderC}/comments`, body: { message: uniq("comment") } }) },
     { action: "cm.staff_preference.set", family: "admin", req: () => ({ method: "PUT", path: `/preferences/${uniq("views").replace(/-/g, ".")}`, body: { value: [{ name: "x" }] } }) },
+    { action: "cm.config.apply", family: "admin", req: () => ({ method: "POST", path: "/config/apply", body: { config: { schema: "archway.commerce.config.v1", schema_version: "1", resources: { brand: { slogan: uniq("Slogan") } } } } }) },
     { action: "cm.key.mint", family: "admin", shownOnce: ["key"], req: () => ({ method: "POST", path: "/keys", body: { kind: "person", role: "staff", display: uniq("Idem key") } }) },
     // returns
     { action: "cm.return.request", family: "returns", req: () => ({ method: "POST", path: `/orders/${s.orderB}/returns`, body: { returnLineItems: [{ lineItemId: s.orderLine, quantity: 1, returnReason: "UNWANTED" }] } }), after: (r) => { s.ret = r.return; } },
