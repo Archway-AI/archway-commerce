@@ -1,3 +1,6 @@
+import { and, eq } from "drizzle-orm";
+import { storedCodeAs } from "../cart/store.ts";
+import { discountCodes, discountRedeemCodes } from "../db/schema.ts";
 import { assertKnownKeys, fieldPath, UserError, WriteError } from "../admin/input.ts";
 import type { Fields } from "../admin/input.ts";
 import { discountInput } from "../admin/pricing-input.ts";
@@ -312,14 +315,26 @@ export function discountNodeOf(row: DiscountView) {
 }
 
 export const discountQueryResolvers = {
+  async codeDiscountNodeByCode(_parent: unknown, { code }: { code: string }, ctx: AdminGraphqlCtx) {
+    const entered = storedCodeAs(code.trim());
+    if (!entered) return null;
+    const [row] = await ctx.db.select({ id: discountCodes.id }).from(discountCodes)
+      .where(and(eq(discountCodes.orgId, ctx.orgId), eq(discountCodes.code, entered)))
+      .unionAll(ctx.db.select({ id: discountRedeemCodes.discountId }).from(discountRedeemCodes)
+        .where(and(eq(discountRedeemCodes.orgId, ctx.orgId), eq(discountRedeemCodes.code, entered))));
+    return row ? lookupDiscount(ctx, row.id) : null;
+  },
   async codeDiscountNode(_parent: unknown, { id }: { id: string }, ctx: AdminGraphqlCtx) {
     const parsed = parseTypedGid(id, "DiscountCodeNode");
-    if (parsed?.kind !== "uuid") return null;
-    try {
-      return discountNodeOf(await getDiscount(ctx.db, ctx.orgId, parsed.id));
-    } catch (error) {
-      if (error instanceof WriteError && error.status === 404) return null;
-      throw error;
-    }
+    return parsed?.kind === "uuid" ? lookupDiscount(ctx, parsed.id) : null;
   },
 };
+
+async function lookupDiscount(ctx: AdminGraphqlCtx, id: string) {
+  try {
+    return discountNodeOf(await getDiscount(ctx.db, ctx.orgId, id));
+  } catch (error) {
+    if (error instanceof WriteError && error.status === 404) return null;
+    throw error;
+  }
+}

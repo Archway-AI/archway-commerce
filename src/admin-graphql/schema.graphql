@@ -3960,6 +3960,7 @@ type QueryRoot {
   bulkOperation(id: ID!): BulkOperation
   bulkOperations(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: BulkOperationsSortKeys = CREATED_AT, query: String): BulkOperationConnection!
   codeDiscountNode(id: ID!): DiscountCodeNode @deprecated
+  codeDiscountNodeByCode(code: String!): DiscountCodeNode
   collection(id: ID!): Collection
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String, savedSearchId: ID): CollectionConnection!
   collectionsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
@@ -3969,6 +3970,8 @@ type QueryRoot {
   customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
   customersCount(query: String, limit: Int = 10000): Count
   discountRedeemCodeBulkCreation(id: ID!): DiscountRedeemCodeBulkCreation
+  fulfillment(id: ID!): Fulfillment
+  fulfillmentOrder(id: ID!): FulfillmentOrder
   fulfillmentService(id: ID!): FulfillmentService
   inventoryItem(id: ID!): InventoryItem
   inventoryItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryItemConnection!
@@ -3995,6 +3998,7 @@ type QueryRoot {
   products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductSortKeys = ID, query: String, savedSearchId: ID): ProductConnection!
   productsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   publicApiVersions: [ApiVersion!]!
+  refund(id: ID!): Refund
   sellingPlanGroup(id: ID!): SellingPlanGroup
   sellingPlanGroups(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SellingPlanGroupSortKeys = ID, query: String): SellingPlanGroupConnection!
   shop: Shop!

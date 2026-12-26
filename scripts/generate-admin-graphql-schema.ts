@@ -26,7 +26,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "shopLocales", "translatableResourcesByIds", "translatableResource",
     "inventoryItems", "inventoryItem", "inventoryLevel",
     "locations", "location", "node", "nodes",
-    "codeDiscountNode",
+    "codeDiscountNode", "codeDiscountNodeByCode", "fulfillment", "fulfillmentOrder", "refund",
     "currentAppInstallation", "webhookSubscriptions", "webhookSubscription",
     // CORE-SUB-1: subscription contracts and their billing attempts.
     "subscriptionContracts", "subscriptionContract", "subscriptionBillingAttempts", "subscriptionBillingAttempt",

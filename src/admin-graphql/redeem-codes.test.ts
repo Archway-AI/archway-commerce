@@ -83,6 +83,12 @@ describe("Admin GraphQL: bulk discount codes", () => {
     const out = data.discountRedeemCodeBulkAdd;
     assert.deepEqual(out.userErrors, []);
     assert.match(out.bulkCreation.id, /^gid:\/\/shopify\/DiscountRedeemCodeBulkCreation\/[0-9a-f-]{36}$/);
+    const byCode = await gql(`{
+      first: codeDiscountNodeByCode(code: "spring") { id }
+      additional: codeDiscountNodeByCode(code: "Spring-001") { id }
+      absent: codeDiscountNodeByCode(code: "NotIssued") { id }
+    }`);
+    assert.deepEqual(byCode, { first: { id: discountGid }, additional: { id: discountGid }, absent: null });
     assert.deepEqual({ ...out.bulkCreation, id: undefined }, {
       id: undefined, done: true, codesCount: 7, importedCount: 2, failedCount: 5,
       codes: { nodes: [

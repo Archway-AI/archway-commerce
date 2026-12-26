@@ -437,7 +437,14 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       const resolved = await refund();
       assert.equal(resolved.errors, undefined, JSON.stringify(resolved.errors));
       assert.deepEqual(resolved.data.refundCreate.userErrors, []);
-      assert.ok(resolved.data.refundCreate.refund.id);
+      const refundId = resolved.data.refundCreate.refund.id;
+      assert.ok(refundId);
+      const read = await shopifyClient(baseUrl, ownerKey.key).request(`query($id: ID!) {
+        refund(id: $id) { id order { id } }
+        fulfillment(id: $id) { id }
+      }`, { variables: { id: refundId } });
+      assert.equal(read.errors, undefined, JSON.stringify(read.errors));
+      assert.deepEqual(read.data, { refund: { id: refundId, order: { id } }, fulfillment: null });
       assert.equal(stripe.refundCalls.filter((call) => call.params.payment_intent === paymentIntent).length, 1);
     });
 
@@ -708,6 +715,16 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       assert.equal(fulRes.data.fulfillmentCreate.fulfillment.status, "SUCCESS");
       assert.equal(fulRes.data.fulfillmentCreate.fulfillment.totalQuantity, 4);
       assert.equal(fulRes.data.fulfillmentCreate.fulfillment.trackingInfo[0].company, "UPS");
+      const fulfillmentId = fulRes.data.fulfillmentCreate.fulfillment.id;
+      const read = await ownerClient.request(`query($id: ID!, $order: ID!) {
+        fulfillment(id: $id) { id status }
+        fulfillmentOrder(id: $order) { id }
+        refund(id: $id) { id }
+      }`, { variables: { id: fulfillmentId, order: fo.id } });
+      assert.equal(read.errors, undefined, JSON.stringify(read.errors));
+      assert.deepEqual(read.data, {
+        fulfillment: { id: fulfillmentId, status: "SUCCESS" }, fulfillmentOrder: { id: fo.id }, refund: null,
+      });
 
       // 8. refundCreate -> cm.payment.refund (money-moving: keeps level 2 under 50.00 and level 1 at >= 50.00!)
       // Order total is 2 * 10.00 + 1 * 25.00 + flat shipping (5.00? let's check order total). Wait: seedShop has A=2500, B=4000 -> 2*2500 + 4000 = 9000 ($90.00)!

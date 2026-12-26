@@ -1429,9 +1429,9 @@ export async function findLocationByGid(ctx: AdminGraphqlCtx, rawId: string): Pr
 
 // ---- Node resolution ------------------------------------------------------------------------
 
-export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string): Promise<Json | null> {
+export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expectedType?: string): Promise<Json | null> {
   const parsed = parseAdminGid(rawId);
-  if (!parsed) return null;
+  if (!parsed || (expectedType && !parseTypedGid(rawId, expectedType))) return null;
   switch (parsed.type) {
     // Shop/1 was this node's id before it took the shop's own (shopIdOf); a client that kept it still reaches the shop its key belongs to.
     case "Shop": return parsed.id === String(shopIdOf(ctx.orgId)) || parsed.id === "1" ? await shopNode(ctx) : null;
@@ -1654,6 +1654,9 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
     return paginate("Location", rows, (l) => l.id, args, (l) => locationNode(ctx, l));
   },
 
+  fulfillment: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id, "Fulfillment"),
+  fulfillmentOrder: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id, "FulfillmentOrder"),
+  refund: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id, "Refund"),
   node: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id),
   nodes: async (_p, { ids }: { ids: string[] }, ctx) => {
     checkInputSize("ids", ids.length);
