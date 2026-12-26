@@ -10,15 +10,16 @@ import { orderLineColumns } from "../orders/state.ts";
 import { evaluateOrderReturnEligibility, loadReturnPolicy } from "../returns/policy.ts";
 import { allReasonDefinitions, reasonDefinitionOf, reasonOfDefinitionId } from "../returns/reasons.ts";
 import {
-  parseRequestBody, returnClaims, returnName, shippedReturnLines,
+  checkedRequestPlan, parseRequestBody, returnClaims, returnName, shippedReturnLines,
   type OrderRow, type ReturnLineRow, type ReturnRow,
 } from "../returns/store.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { adminGid, derivedLegacyId, parseAdminGid, parseTypedGid } from "./gids.ts";
-import { mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
+import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
 import { emptyConnection, paginate, type Connection, type PageArgs } from "./paging.ts";
 import { findOrderByGid, loadFulfillmentNode, orderNode } from "./queries.ts";
 import { evalSearch, matchDate, matchId, matchText, parseSearchQuery } from "./search.ts";
+import { shipmentLocationScope } from "./shipment-scopes.ts";
 
 type SearchPage = PageArgs & { query?: string | null };
 type ReasonArgs = SearchPage & { ids?: string[] | null; handles?: string[] | null; sortKey?: "ID" | "HANDLE" | "NAME" | null };
@@ -110,19 +111,25 @@ type Shipment = { id: string; createdAt: Date; lines: { orderLineId: string; qua
 function returnable(ctx: AdminGraphqlCtx, order: OrderRow) {
   return once(ctx, `returnable:${order.id}`, async () => {
     if (await fenceRefusal(ctx.db, order, "return")) return [];
-    const [shipments, policy, { claimed }, rows] = await Promise.all([
+    const location = ctx.credential.app?.scopes.has("read_orders") ? undefined : shipmentLocationScope(ctx, fulfillments.locationId);
+    const [shipments, policy, { claimed }, rows, visible] = await Promise.all([
       shippedReturnLines(ctx.db, ctx.orgId, order.id),
       loadReturnPolicy(ctx.db, ctx.orgId),
       returnClaims(ctx.db, ctx.orgId, order.id),
       ctx.db.select({ line: orderLineColumns, isFinalSale: products.isFinalSale, tags: products.tags })
         .from(orderLines).leftJoin(products, and(eq(products.orgId, orderLines.orgId), eq(products.id, orderLines.productId)))
         .where(and(eq(orderLines.orgId, ctx.orgId), eq(orderLines.orderId, order.id))),
+      location ? ctx.db.select({ id: fulfillments.id }).from(fulfillments)
+        .where(and(eq(fulfillments.orgId, ctx.orgId), eq(fulfillments.orderId, order.id), eq(fulfillments.status, "success"), location)) : null,
     ]);
+    // Resolve split shipments across the whole order before restricting which locations this app can see.
+    const visibleIds = visible && new Set(visible.map(row => row.id));
     const productsById = new Map<string, { isFinalSale: boolean; tags: string[] }>();
     const lines = [];
     for (const { line, isFinalSale, tags } of rows) {
       const shipped = shipments.get(line.id);
-      if (!shipped || line.taxRecoveryState === "pending" || line.taxRecoveryState === "review") continue;
+      if (!shipped || (visibleIds && !visibleIds.has(shipped.fulfillmentId))) continue;
+      if (line.taxRecoveryState === "pending" || line.taxRecoveryState === "review") continue;
       if (line.productId && isFinalSale !== null) productsById.set(line.productId, { isFinalSale, tags: tags ?? [] });
       lines.push({ ...line, editedQuantity: Math.min(line.editedQuantity ?? line.quantity, shipped.quantity) });
     }
@@ -257,16 +264,22 @@ type StartInput = {
 };
 type DecisionInput = { id: string; notifyCustomer?: boolean | null; declineReason?: string; declineNote?: string | null };
 
-async function returnPlan(ctx: AdminGraphqlCtx, input: StartInput) {
+async function returnPlan(ctx: AdminGraphqlCtx, action: Action, input: StartInput) {
   const order = await findOrderByGid(ctx, input.orderId);
   if (!order) throw new UserError(404, "Order not found", { field: "orderId", code: "NOT_FOUND" });
-  const shipments = await shippedReturnLines(ctx.db, ctx.orgId, order.id);
+  // Another shipment may have split the line since the original request. Recover only the
+  // caller's shipment identities so governance can compare the freshly parsed input on retry.
+  const prior = await findPriorGovRequest(ctx, action);
+  const recorded = prior ? checkedRequestPlan(prior.plan) : null;
+  const shipments = recorded?.orderId === order.id
+    ? recorded.lines
+    : (await shippedReturnLines(ctx.db, ctx.orgId, order.id)).values();
   const byGid = new Map<string, { fulfillmentId: string; orderLineId: string }>();
-  for (const row of shipments.values()) {
-    if (!row) continue;
+  for (const row of shipments) {
+    if (!row?.fulfillmentId) continue;
     const id = adminGid("FulfillmentLineItem", derivedLegacyId(`${row.fulfillmentId}:${row.orderLineId}`));
     if (byGid.has(id)) throw new UserError(409, "Ambiguous fulfillment line", { field: "returnLineItems" });
-    byGid.set(id, row);
+    byGid.set(id, { fulfillmentId: row.fulfillmentId, orderLineId: row.orderLineId });
   }
   const returnLineItems = input.returnLineItems.map((line, i) => {
     const row = byGid.get(inboundGid(line.fulfillmentLineItemId));
@@ -305,7 +318,7 @@ async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartIn
   try {
     let params;
     if ("orderId" in input) {
-      params = { plan: await returnPlan(ctx, input) };
+      params = { plan: await returnPlan(ctx, action, input) };
     } else {
       if (input.notifyCustomer) throw new UserError(400, "Customer notification is unavailable", { field: "notifyCustomer" });
       const target = await visibleReturn(ctx, input.id);

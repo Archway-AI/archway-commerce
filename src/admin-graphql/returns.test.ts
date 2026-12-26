@@ -23,6 +23,9 @@ describe("Admin returns", () => {
   let w: OrderWorld;
   let reader: string;
   let writer: string;
+  let assigned: string;
+  let merchant: string;
+  let returnsOnly: string;
   let outsider: string;
 
   before(async () => {
@@ -35,6 +38,9 @@ describe("Admin returns", () => {
     });
     reader = await install("Return viewer", ["read_returns", "read_orders"]);
     writer = await install("Returns desk", ["write_returns", "read_orders"]);
+    assigned = await install("Warehouse returns", ["read_returns", "read_assigned_fulfillment_orders"]);
+    merchant = await install("Shop returns", ["read_returns", "read_merchant_managed_fulfillment_orders"]);
+    returnsOnly = await install("Returns intake", ["write_returns"]);
     const other = await seedShop(w.db);
     outsider = (await createKey(w.db, { orgId: other.orgId, kind: "person", role: "owner", display: "Other shop" })).key;
   });
@@ -69,6 +75,29 @@ describe("Admin returns", () => {
     assert.equal(line.fulfillmentLineItem.quantity, ship);
     return { order, orderId, send, shipment, item: { fulfillmentLineItemId: line.fulfillmentLineItem.id, quantity: 1 } };
   }
+
+  test("returnable shipments follow the same location grants as direct fulfillment reads", async () => {
+    const { orderId, shipment, item } = await shipped(1, 1);
+    const ids = { orderId, id: shipment.id, fulfillment: shipment.fulfillment.id };
+    const query = `query($orderId: ID!, $id: ID!, $fulfillment: ID!) {
+      fulfillment(id: $fulfillment) { id }
+      returnableFulfillment(id: $id) { fulfillment { id trackingInfo { number } } }
+      node(id: $id) { id }
+      returnableFulfillments(orderId: $orderId, first: 5) {
+        nodes { returnableFulfillmentLineItems(first: 5) { nodes { fulfillmentLineItem { id } } } }
+      }
+    }`;
+    assert.deepEqual(await gql(query, ids, assigned), {
+      fulfillment: null, returnableFulfillment: null, node: null, returnableFulfillments: { nodes: [] },
+    });
+    assert.deepEqual(await gql(query, ids, merchant), await gql(query, ids, reader));
+    const lookup = `query($id: ID!) { returnableFulfillment(id: $id) { id } }`;
+    assert.equal((await gql(lookup, { id: shipment.id }, returnsOnly)).returnableFulfillment, null);
+    const input = { orderId, returnLineItems: [item] };
+    const result = (await gql(request, { input }, returnsOnly)).returnRequest;
+    assert.deepEqual(result.userErrors, []);
+    assert.equal((await gql(read, { id: result.return.id }, returnsOnly)).return.status, "REQUESTED");
+  });
 
   test("a return request reserves shipped units exactly once, obeys permissions and moves through approval and closure", async () => {
     const { orderId, shipment, item } = await shipped(3, 2);
@@ -169,6 +198,33 @@ describe("Admin returns", () => {
     assert.equal((await start(first.item, writer)).returnRequest.userErrors[0].code, "NOT_FOUND");
     assert.equal((await gql(read, { id })).return.id, id);
   });
+
+  for (const [action, mutation] of [["returnRequest", request], ["returnCreate", create]] as const) {
+    test(`${action} replays the original claim after a second shipment without accepting another claim`, async () => {
+      const { order, orderId, item, send } = await shipped(3, 2);
+      const token = action === "returnRequest" ? returnsOnly : ADMIN_TOKEN;
+      const key = `partial-${action}`;
+      const input = { orderId, returnLineItems: [item] };
+      const submit = async (body = input, idempotencyKey = key) => (await gql(mutation, { input: body }, token, idempotencyKey))[action];
+      const original = await submit();
+      assert.deepEqual(original.userErrors, []);
+      await send(1);
+      assert.deepEqual(await submit(), original);
+      const changed = await submit({ orderId, returnLineItems: [{ ...item, quantity: 2 }] });
+      assert.equal(changed.return, null);
+      assert.match(changed.userErrors[0].message, /idempotency key/i);
+      assert.equal((await submit(input, `${key}-new`)).userErrors[0].code, "NOT_FOUND");
+      assert.equal((await gql(mutation, { input }, writer, key))[action].userErrors[0].code, "NOT_FOUND");
+      const denied = await client(reader, key).request(mutation, { variables: { input } });
+      assert.equal(denied.errors?.graphQLErrors?.[0].extensions?.code, "ACCESS_DENIED");
+      const history = await gql(`query($orderId: ID!) { order(id: $orderId) { returns(first: 5) { nodes { id } } } }`, { orderId });
+      assert.deepEqual(history.order.returns.nodes, [{ id: original.return.id }]);
+      if (action === "returnRequest") {
+        await w.t.pool.query("update base.cm__orders set created_at=now()-interval '61 days' where id=$1", [order.id]);
+        assert.equal((await submit()).userErrors[0].code, "NOT_FOUND");
+      }
+    });
+  }
 
   test("a return cannot be attributed to a split shipment or a different successful fulfillment", async () => {
     const { orderId, item, send } = await shipped(2, 1);
