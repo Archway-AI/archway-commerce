@@ -6,7 +6,7 @@ import { draftGrossAmounts } from "../money/draft.ts";
 import { multiplyMinor, shareMinorRounded, subtractMinor } from "../money/money.ts";
 import { allocateDiscount, type DraftRow } from "../orders/drafts.ts";
 import {
-  connection, customerNode, decode, loadCustomer, loadOrderById, once, orderAddressNode, orderNode, plainId,
+  connection, customerNode, decode, loadCustomer, loadOrderById, once, orderNode, plainId,
   type AccountCtx, type PageArgs,
 } from "./account.ts";
 
@@ -111,9 +111,12 @@ function draftNode(ctx: AccountCtx, d: DraftRow) {
     createdAt: iso(d.createdAt), updatedAt: iso(d.updatedAt), currencyCode: d.currency, customer, purchasingEntity: customer,
     email: async () => d.email === (await loadCustomer(ctx))?.email ? d.email : null,
     contactExists: true, requiresShipping: d.lines.some((l) => l.requiresShipping),
-    shippingAddress: orderAddressNode(d.legacyId, "MailingAddress", d.shippingAddress, null),
-    billingAddress: orderAddressNode(d.legacyId, "BillingAddress", d.billingAddress, null),
-    order: async () => { const o = await completed(); return o ? orderNode(ctx, o) : null; },
+    // Reassignment can retain another buyer's addresses and note. Completion can copy them to the order.
+    shippingAddress: null, billingAddress: null,
+    order: async () => {
+      const order = await completed();
+      return order ? { ...orderNode(ctx, order), shippingAddress: null, billingAddress: null, note: null } : null;
+    },
     invoiceUrl: async () => d.paymentUrl && (await completed())?.financialStatus === "pending" ? d.paymentUrl : null,
     taxExempt: async () => d.taxExempt || !!(await loadCustomer(ctx))?.taxExempt, taxesIncluded: d.taxesIncluded,
     totalPrice: m(d.totalMinor), totalTax: m(d.taxMinor), amountDueNow: m(d.totalMinor), amountDueLater: m(0n),

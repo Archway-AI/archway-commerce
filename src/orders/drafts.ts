@@ -349,13 +349,14 @@ async function basisOf(q: Tx | Db, orgId: string, d: DraftRow | null, input: Dra
   const currency = d?.currency ?? shop.currency;
   const lines = input.lines ? await snapshot(q, orgId, currency, input.lines) : d?.lines ?? [];
   const taxExempt = input.taxExempt ?? d?.taxExempt ?? false;
+  const retainAddress = d && d.customerId === customerId;
   const market = d ? null : await marketOfCountry(q, orgId, input.shippingAddress?.countryCode ?? input.billingAddress?.countryCode);
   return {
     taxesIncluded: d?.taxesIncluded ?? market?.taxInclusive ?? shop.pricesIncludeTax,
     currency, customer, customerId, mail, lines, discountMinor: input.discountMinor ?? d?.discountMinor ?? 0n,
     shippingMinor: input.shipping === undefined ? (d ? draftGrossAmounts(d).shippingMinor : 0n) : input.shipping?.priceMinor ?? 0n,
-    shippingAddress: input.shippingAddress === undefined ? d?.shippingAddress ?? null : input.shippingAddress,
-    billingAddress: input.billingAddress === undefined ? d?.billingAddress ?? null : input.billingAddress,
+    shippingAddress: input.shippingAddress === undefined && retainAddress ? d.shippingAddress : input.shippingAddress ?? null,
+    billingAddress: input.billingAddress === undefined && retainAddress ? d.billingAddress : input.billingAddress ?? null,
     taxExempt, exempt: taxExempt || customer?.taxExempt === true,
     taxCodes: await productTaxCodes(q, orgId, lines.map((l) => l.productId)),
   };
@@ -495,7 +496,7 @@ export async function updateDraft(tx: Tx, orgId: string, id: string, expectedVer
     email: basis.mail, customerId: basis.customerId, ...totals, ...assigned, taxExempt: basis.taxExempt, taxCalculationId: tax.calculationId,
     shippingTitle: input.shipping === undefined ? d.shippingTitle : input.shipping?.title ?? null,
     shippingAddress: basis.shippingAddress, billingAddress: basis.billingAddress,
-    note: input.note === undefined ? d.note : input.note, tags: input.tags ?? d.tags, updatedAt: now, version: sql`${draftOrders.version} + 1`,
+    note: input.note === undefined && d.customerId === basis.customerId ? d.note : input.note ?? null, tags: input.tags ?? d.tags, updatedAt: now, version: sql`${draftOrders.version} + 1`,
   }).where(and(eq(draftOrders.orgId, orgId), eq(draftOrders.id, id))).returning();
   await queueEvent(tx, orgId, "draft_orders/update", draftPayload(row));
   return row;
