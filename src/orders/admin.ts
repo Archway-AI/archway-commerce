@@ -45,7 +45,7 @@ import { editInput } from "./edit.ts";
 import { listPostPurchaseOffers } from "../checkout/post-purchase.ts";
 import { outstanding } from "./edit-balance.ts";
 import { paymentSchedulesOf } from "./deferred-balance.ts";
-import { addCustomInput, addDiscountInput, addShippingLineInput, addVariantInput, assertTaxCalculated, beginInput, calculate, commitInput, getSession, sessionView, setQuantityInput, updateShippingLineInput } from "./edit-session.ts";
+import { addCustomInput, addDiscountInput, addShippingLineInput, addVariantInput, beginInput, commitInput, editCommitTerms, getSession, sessionView, setQuantityInput, updateShippingLineInput } from "./edit-session.ts";
 import { assessmentView, latestAssessment } from "./risk.ts";
 import { getOrderFulfillmentEligibility } from "./fulfillment-eligibility.ts";
 import { orderEditSessions, orderEdits, orderRiskAssessments, orders, shops } from "../db/schema.ts";
@@ -190,18 +190,8 @@ export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
   app.post(`${org}/edit-sessions/:sessionId/discard`, write("cm.order_edit.discard", async (_orgId, _body, c) => ({ id: session(c) })));
   app.post(`${org}/edit-sessions/:sessionId/commit`, write("cm.order_edit.commit", async (orgId, body, c) => {
     commitInput(body);
-    // The size of what is settled, which governance measures: read now from the same calculation the commit runs again.
-    const found = await getSession(db, orgId, session(c));
-    const calc = found.session.status === "open" ? await calculate(db, found.order, found.session, new Date()) : null;
-    // An approver is never shown a balance that leaves its tax out: while the tax is pending the request is refused here, before it is asked about.
-    if (calc) assertTaxCalculated(calc);
-    const balance = calc ? calc.balanceMinor : 0n;
-    // The terms the approver sees, bound to the request: the signed balance and the versions of the order and the edit. The executor runs only if
-    // they still hold under the lock; otherwise a person must approve the changed terms (src/orders/edit-session.ts, assertApprovedTerms).
-    return {
-      id: session(c), body, balanceMinor: Number(balance < 0n ? -balance : balance),
-      approved: { balanceMinor: balance.toString(), orderVersion: found.order.version, sessionVersion: found.session.version },
-    };
+    const { order, session: edit } = await getSession(db, orgId, session(c));
+    return { id: edit.id, body, ...await editCommitTerms(db, order, edit) };
   }));
   app.post(`${org}/order-edits/:editId/payment-link`, write("cm.order_edit.send_payment_link", async (orgId, body, c) => {
     obj(body, "body");

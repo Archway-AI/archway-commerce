@@ -26,6 +26,7 @@ const WRITE_NAVIGATION = ["write_online_store_navigation"] as const;
 const PRODUCTS = ["read_products"] as const;
 const CUSTOMERS = ["read_customers"] as const;
 const DISCOUNTS = ["read_discounts"] as const;
+const ORDER_EDITS = ["read_order_edits"] as const;
 const RETURNS = ["read_returns"] as const;
 const ORDERS = ["read_orders"] as const;
 const FULFILLMENT_ORDERS = ["read_assigned_fulfillment_orders", "read_merchant_managed_fulfillment_orders", "read_third_party_fulfillment_orders"] as const;
@@ -70,6 +71,10 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   // orders
   Order: ORDERS, LineItem: ORDERS, LineItemGroup: ORDERS, OrderTransaction: ORDERS, Refund: ORDERS, RefundLineItem: ORDERS, RefundShippingLine: ORDERS, ShippingLine: ORDERS, OrderAdjustment: ORDERS,
   ReturnPolicyProfile: ["read_legal_policies"], ReturnPoliciesReturnRules: ["read_legal_policies"],
+  CalculatedOrder: ORDER_EDITS, CalculatedLineItem: ORDER_EDITS, CalculatedShippingLine: ORDER_EDITS,
+  CalculatedManualDiscountApplication: ORDER_EDITS, OrderEditSession: ORDER_EDITS, CalculatedDiscountApplication: ORDER_EDITS, OrderStagedChangeAddLineItemDiscount: ORDER_EDITS,
+  OrderEditAddShippingLineUserError: OPEN, OrderEditRemoveShippingLineUserError: OPEN, OrderEditUpdateShippingLineUserError: OPEN,
+  OrderEditUpdateDiscountUserError: OPEN, OrderEditRemoveDiscountUserError: OPEN,
   Return: RETURNS, ReturnLineItem: RETURNS, ReturnLineItemType: RETURNS, ReturnDecline: RETURNS, ReturnReasonDefinition: RETURNS,
   ReturnableFulfillment: RETURNS, ReturnableFulfillmentLineItem: RETURNS, ReturnUserError: OPEN,
   FulfillmentEvent: ["read_fulfillments", ...FULFILLMENTS],
@@ -146,6 +151,10 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   collectionCreate: ["write_products"], collectionUpdate: ["write_products"],
   discountCodeBasicCreate: ["write_discounts"],
   discountRedeemCodeBulkAdd: ["write_discounts"], discountCodeRedeemCodeBulkDelete: ["write_discounts"],
+  orderEditBegin: ["write_order_edits"], orderEditCommit: ["write_order_edits"], orderEditSetQuantity: ["write_order_edits"],
+  orderEditAddCustomItem: ["write_order_edits"], orderEditAddVariant: ["write_order_edits"],
+  orderEditAddLineItemDiscount: ["write_order_edits"], orderEditRemoveDiscount: ["write_order_edits"], orderEditUpdateDiscount: ["write_order_edits"],
+  orderEditAddShippingLine: ["write_order_edits"], orderEditUpdateShippingLine: ["write_order_edits"], orderEditRemoveShippingLine: ["write_order_edits"],
   returnRequest: ["write_returns"], returnCreate: ["write_returns"], returnClose: ["write_returns"],
   returnApproveRequest: ["write_returns"], returnDeclineRequest: ["write_returns"],
   fulfillmentOrderMove: MERCHANT_ROUTING_SCOPES, fulfillmentOrderReschedule: MERCHANT_ROUTING_SCOPES,

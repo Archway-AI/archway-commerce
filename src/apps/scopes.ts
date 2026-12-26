@@ -69,7 +69,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "metaobjects", support: "api", note: "Metaobjects." },
   { resource: "mobile_platform_applications", support: "recorded", note: "Mobile platform applications." },
   { resource: "online_store_navigation", support: "api", note: "Menus and URL redirects." },
-  { resource: "order_edits", support: "recorded", note: "Order edits." },
+  { resource: "order_edits", support: "api", note: "Edit sessions, calculated orders and governed commits." },
   { resource: "orders", support: "api", note: "Orders, their transactions, refunds and fulfillments, for the last 60 days; older orders also need read_all_orders." },
   { resource: "own_subscription_contracts", support: "api", note: "Subscription contracts: an app changes only the contracts and drafts it owns (app_id); reads are the shop's." },
   { resource: "payment_customizations", support: "recorded", note: "Payment customization functions." },

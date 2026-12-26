@@ -475,8 +475,6 @@
    "bigint: sum - e.amount": 1
   },
   "src/orders/admin.ts": {
-   "to-number: Number(balance < 0n ? -balance : balance)": 1,
-   "negate: -balance": 1,
    "to-number: Number(owed > 0n ? owed : 0n)": 1,
    "to-number: Number(d.totalMinor)": 1
   },

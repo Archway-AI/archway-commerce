@@ -210,6 +210,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.order_edit.add_custom_item": { level: 2 },
   "cm.order_edit.set_quantity": { level: 2 },
   "cm.order_edit.add_discount": { level: 2 },
+  "cm.order_edit.update_discount": { level: 2 },
   "cm.order_edit.remove_discount": { level: 2 },
   "cm.order_edit.add_shipping_line": { level: 2 },
   "cm.order_edit.update_shipping_line": { level: 2 },

@@ -15,6 +15,7 @@ import { GovernanceError } from "../governance/port.ts";
 import { validateIdempotencyKey } from "../governance/http.ts";
 import { installScopeGuard } from "../apps/guard.ts";
 import { SHOP_OWN_TYPES, shouldRedactField } from "../governance/pii.ts";
+import { orderEditMutationResolvers, orderEditQueryResolvers } from "./order-edits.ts";
 import { returnMutationResolvers, returnQueryResolvers } from "./returns.ts";
 import { shipmentMutationResolvers, shipmentQueryResolvers } from "./shipments.ts";
 import { draftOrderMutationResolvers, draftOrderQueryResolvers } from "./draft-orders.ts";
@@ -135,6 +136,7 @@ export const adminQueryResolvers = {
   ...metafieldDefinitionQueryResolvers,
   ...navigationQueryResolvers,
   ...editorialQueryResolvers,
+  ...orderEditQueryResolvers,
   ...returnQueryResolvers,
   ...shipmentQueryResolvers,
   ...draftOrderQueryResolvers,
@@ -152,6 +154,7 @@ export const adminQueryResolvers = {
 };
 
 export const adminMutationResolvers = {
+  ...orderEditMutationResolvers,
   ...returnMutationResolvers,
   ...shipmentMutationResolvers,
   ...draftOrderMutationResolvers,

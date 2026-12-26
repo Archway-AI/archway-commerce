@@ -2341,7 +2341,7 @@ export type StagedLine = {
   title: string; variantTitle: string; sku: string | null; unitPriceMinor: string; quantity: number; requiresShipping: boolean; restock: boolean;
 };
 /** A discount staged on one line (orderEditAddLineItemDiscount): a percentage in basis points, or a fixed amount for the whole line. */
-export type StagedDiscount = { id: string; lineId: string; description: string; kind: "percent" | "fixed"; basisPoints?: number; amountMinor?: string };
+export type StagedDiscount = { id: string; carried?: boolean; lineId: string; description: string; kind: "percent" | "fixed"; basisPoints?: number; amountMinor?: string };
 
 export type StagedShippingLine = {
   id: string;

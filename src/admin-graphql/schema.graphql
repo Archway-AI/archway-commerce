@@ -481,6 +481,76 @@ enum BulkOperationsSortKeys {
   CREATED_AT
 }
 
+interface CalculatedDiscountApplication {
+  description: String
+  id: ID!
+}
+
+type CalculatedDiscountApplicationConnection {
+  edges: [CalculatedDiscountApplicationEdge!]!
+  nodes: [CalculatedDiscountApplication!]!
+  pageInfo: PageInfo!
+}
+
+type CalculatedDiscountApplicationEdge {
+  cursor: String!
+  node: CalculatedDiscountApplication!
+}
+
+type CalculatedLineItem {
+  hasStagedLineItemDiscount: Boolean!
+  id: ID!
+  originalUnitPriceSet: MoneyBag!
+  quantity: Int!
+  restocking: Boolean!
+  sku: String
+  title: String!
+  variant: ProductVariant
+  variantTitle: String
+}
+
+type CalculatedLineItemConnection {
+  edges: [CalculatedLineItemEdge!]!
+  nodes: [CalculatedLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type CalculatedLineItemEdge {
+  cursor: String!
+  node: CalculatedLineItem!
+}
+
+type CalculatedManualDiscountApplication implements CalculatedDiscountApplication {
+  description: String
+  id: ID!
+}
+
+type CalculatedOrder implements Node {
+  addedDiscountApplications(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): CalculatedDiscountApplicationConnection!
+  addedLineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): CalculatedLineItemConnection!
+  id: ID!
+  lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): CalculatedLineItemConnection!
+  originalOrder: Order!
+  shippingLines: [CalculatedShippingLine!]!
+  subtotalLineItemsQuantity: Int!
+  subtotalPriceSet: MoneyBag
+  totalOutstandingSet: MoneyBag!
+  totalPriceSet: MoneyBag!
+}
+
+type CalculatedShippingLine {
+  id: ID
+  price: MoneyBag!
+  stagedStatus: CalculatedShippingLineStagedStatus!
+  title: String!
+}
+
+enum CalculatedShippingLineStagedStatus {
+  NONE
+  ADDED
+  REMOVED
+}
+
 type Collection implements Node {
   description(truncateAt: Int): String!
   descriptionHtml: HTML!
@@ -4708,6 +4778,17 @@ type Mutation {
   metaobjectUpdate(id: ID!, metaobject: MetaobjectUpdateInput!): MetaobjectUpdatePayload
   metaobjectUpsert(handle: MetaobjectHandleInput!, metaobject: MetaobjectUpsertInput, values: JSON): MetaobjectUpsertPayload
   orderClose(input: OrderCloseInput!): OrderClosePayload
+  orderEditAddCustomItem(id: ID!, title: String!, locationId: ID, price: MoneyInput!, quantity: Int!, taxable: Boolean, requiresShipping: Boolean): OrderEditAddCustomItemPayload
+  orderEditAddLineItemDiscount(id: ID!, lineItemId: ID!, discount: OrderEditAppliedDiscountInput!): OrderEditAddLineItemDiscountPayload
+  orderEditAddShippingLine(id: ID!, shippingLine: OrderEditAddShippingLineInput!): OrderEditAddShippingLinePayload
+  orderEditAddVariant(id: ID!, variantId: ID!, locationId: ID, quantity: Int!, allowDuplicates: Boolean = false): OrderEditAddVariantPayload
+  orderEditBegin(id: ID!): OrderEditBeginPayload
+  orderEditCommit(id: ID!, notifyCustomer: Boolean, staffNote: String): OrderEditCommitPayload
+  orderEditRemoveDiscount(id: ID!, discountApplicationId: ID!): OrderEditRemoveDiscountPayload
+  orderEditRemoveShippingLine(id: ID!, shippingLineId: ID!): OrderEditRemoveShippingLinePayload
+  orderEditSetQuantity(id: ID!, lineItemId: ID!, quantity: Int!, restock: Boolean): OrderEditSetQuantityPayload
+  orderEditUpdateDiscount(id: ID!, discount: OrderEditAppliedDiscountInput!, discountApplicationId: ID!): OrderEditUpdateDiscountPayload
+  orderEditUpdateShippingLine(id: ID!, shippingLine: OrderEditUpdateShippingLineInput!, shippingLineId: ID!): OrderEditUpdateShippingLinePayload
   orderOpen(input: OrderOpenInput!): OrderOpenPayload
   orderUpdate(input: OrderInput!): OrderUpdatePayload
   pageCreate(page: PageCreateInput!): PageCreatePayload
@@ -4916,6 +4997,158 @@ type OrderEdge {
   node: Order!
 }
 
+type OrderEditAddCustomItemPayload {
+  calculatedLineItem: CalculatedLineItem
+  calculatedOrder: CalculatedOrder
+  orderEditSession: OrderEditSession
+  userErrors: [UserError!]!
+}
+
+type OrderEditAddLineItemDiscountPayload {
+  addedDiscountStagedChange: OrderStagedChangeAddLineItemDiscount
+  calculatedLineItem: CalculatedLineItem
+  calculatedOrder: CalculatedOrder
+  orderEditSession: OrderEditSession
+  userErrors: [UserError!]!
+}
+
+input OrderEditAddShippingLineInput {
+  price: MoneyInput!
+  title: String!
+}
+
+type OrderEditAddShippingLinePayload {
+  calculatedOrder: CalculatedOrder
+  calculatedShippingLine: CalculatedShippingLine
+  orderEditSession: OrderEditSession
+  userErrors: [OrderEditAddShippingLineUserError!]!
+}
+
+type OrderEditAddShippingLineUserError {
+  code: OrderEditAddShippingLineUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum OrderEditAddShippingLineUserErrorCode {
+  INVALID
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type OrderEditAddVariantPayload {
+  calculatedLineItem: CalculatedLineItem
+  calculatedOrder: CalculatedOrder
+  orderEditSession: OrderEditSession
+  userErrors: [UserError!]!
+}
+
+input OrderEditAppliedDiscountInput {
+  description: String
+  fixedValue: MoneyInput
+  percentValue: Float
+}
+
+type OrderEditBeginPayload {
+  calculatedOrder: CalculatedOrder
+  orderEditSession: OrderEditSession
+  userErrors: [UserError!]!
+}
+
+type OrderEditCommitPayload {
+  order: Order
+  successMessages: [String!]
+  userErrors: [UserError!]!
+}
+
+type OrderEditRemoveDiscountPayload {
+  calculatedOrder: CalculatedOrder
+  orderEditSession: OrderEditSession
+  userErrors: [OrderEditRemoveDiscountUserError!]!
+}
+
+type OrderEditRemoveDiscountUserError {
+  code: OrderEditRemoveDiscountUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum OrderEditRemoveDiscountUserErrorCode {
+  INVALID
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type OrderEditRemoveShippingLinePayload {
+  calculatedOrder: CalculatedOrder
+  orderEditSession: OrderEditSession
+  userErrors: [OrderEditRemoveShippingLineUserError!]!
+}
+
+type OrderEditRemoveShippingLineUserError {
+  code: OrderEditRemoveShippingLineUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum OrderEditRemoveShippingLineUserErrorCode {
+  INVALID
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type OrderEditSession implements Node {
+  id: ID!
+}
+
+type OrderEditSetQuantityPayload {
+  calculatedLineItem: CalculatedLineItem
+  calculatedOrder: CalculatedOrder
+  orderEditSession: OrderEditSession
+  userErrors: [UserError!]!
+}
+
+type OrderEditUpdateDiscountPayload {
+  calculatedOrder: CalculatedOrder
+  orderEditSession: OrderEditSession
+  userErrors: [OrderEditUpdateDiscountUserError!]!
+}
+
+type OrderEditUpdateDiscountUserError {
+  code: OrderEditUpdateDiscountUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum OrderEditUpdateDiscountUserErrorCode {
+  INVALID
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input OrderEditUpdateShippingLineInput {
+  price: MoneyInput
+  title: String
+}
+
+type OrderEditUpdateShippingLinePayload {
+  calculatedOrder: CalculatedOrder
+  orderEditSession: OrderEditSession
+  userErrors: [OrderEditUpdateShippingLineUserError!]!
+}
+
+type OrderEditUpdateShippingLineUserError {
+  code: OrderEditUpdateShippingLineUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum OrderEditUpdateShippingLineUserErrorCode {
+  INVALID
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 input OrderIdentifierInput {
   id: ID
 }
@@ -4963,6 +5196,11 @@ enum OrderSortKeys {
   TOTAL_ITEMS_QUANTITY
   TOTAL_PRICE
   UPDATED_AT
+}
+
+type OrderStagedChangeAddLineItemDiscount {
+  description: String!
+  id: ID!
 }
 
 type OrderTransaction implements Node {
@@ -5536,6 +5774,7 @@ type QueryRoot {
   nodes(ids: [ID!]!): [Node]!
   order(id: ID!): Order
   orderByIdentifier(identifier: OrderIdentifierInput!): Order
+  orderEditSession(id: ID!): OrderEditSession
   orders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: OrderSortKeys = PROCESSED_AT, query: String, savedSearchId: ID): OrderConnection!
   ordersCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   page(id: ID!): Page

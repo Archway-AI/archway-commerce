@@ -263,6 +263,7 @@ const coreActions = {
   "cm.order_edit.add_custom_item": { movesMoney: false },
   "cm.order_edit.set_quantity": { movesMoney: false },
   "cm.order_edit.add_discount": { movesMoney: false },
+  "cm.order_edit.update_discount": { movesMoney: false },
   "cm.order_edit.remove_discount": { movesMoney: false },
   "cm.order_edit.add_shipping_line": { movesMoney: false },
   "cm.order_edit.update_shipping_line": { movesMoney: false },

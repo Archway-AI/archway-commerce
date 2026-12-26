@@ -2,20 +2,22 @@
 // link (and a payment for it lands through the webhook), a decrease is refunded through the existing refund; stock and the ledgers balance throughout.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { chargeObject, deliver, stripeEvent } from "../checkout/test-support.ts";
+import { withTx } from "../db/client.ts";
 import { orderEdits, orderLines, orders, govRequests } from "../db/schema.ts";
 import { ACTIONS } from "../governance/actions.ts";
 import type { ActionName } from "../governance/actions.ts";
 import { buildExecutors } from "../governance/executors.ts";
 import { createKey } from "../governance/keys.ts";
 import { DEFAULT_RULES } from "../governance/policy.ts";
-import { moneyInput } from "./edit-session.ts";
+import { governed } from "../governance/run.ts";
+import { getSession, moneyInput, removeDiscount, updateDiscount, updateDiscountInput } from "./edit-session.ts";
 import { ADMIN_TOKEN, orderWorld } from "./test-support.ts";
 import type { Json, OrderWorld } from "./test-support.ts";
 
 const EDIT_ACTIONS = [
-  "cm.order_edit.begin", "cm.order_edit.add_variant", "cm.order_edit.add_custom_item", "cm.order_edit.set_quantity", "cm.order_edit.add_discount", "cm.order_edit.remove_discount",
+  "cm.order_edit.begin", "cm.order_edit.add_variant", "cm.order_edit.add_custom_item", "cm.order_edit.set_quantity", "cm.order_edit.add_discount", "cm.order_edit.update_discount", "cm.order_edit.remove_discount",
   "cm.order_edit.discard", "cm.order_edit.commit", "cm.order_edit.send_payment_link", "cm.order_edit.mark_paid", "cm.order.assess_risk", "cm.shop.set_risk_policy",
 ] as const;
 
@@ -31,7 +33,7 @@ describe("order edit actions are governed", () => {
       assert.equal(ACTIONS[n].movesMoney, true, n);
       assert.equal(DEFAULT_RULES[n].level, 1, n);
     }
-    for (const n of ["cm.order_edit.begin", "cm.order_edit.add_variant", "cm.order_edit.set_quantity", "cm.order_edit.add_discount", "cm.order_edit.discard"] as const) {
+    for (const n of ["cm.order_edit.begin", "cm.order_edit.add_variant", "cm.order_edit.set_quantity", "cm.order_edit.add_discount", "cm.order_edit.update_discount", "cm.order_edit.discard"] as const) {
       assert.equal(ACTIONS[n].movesMoney, false, n);
       assert.equal(DEFAULT_RULES[n].level, 2, n);
     }
@@ -228,6 +230,85 @@ describe("staged order edits", () => {
     // 4 units at 1000 with 1000 off is 3000; 2 units carry half the discount (500): 1500. The net falls by 1500.
     assert.equal(one.edit.priceDifferenceMinor, "-1500");
     assert.deepEqual(await w.violations(), []);
+  });
+
+  test("a governed discount update keeps its application and line, requotes once and replays without rewriting", async () => {
+    const order = await w.place([{ variant: w.shop.B, quantity: 2 }]);
+    const lineId = await lineOf(order.id, w.shop.B.id);
+    const { id } = await begin(order);
+    const { addedDiscountId: discountId } = await w.ok("POST", `${edit(id)}/line-items/${lineId}/discounts`, { description: "Promo", percentValue: 20 }, 201);
+    const orgId = w.shop.orgId;
+    const read = async () => (await getSession(w.db, orgId, id)).session;
+    const before = await read();
+    const actor = { kind: "person", id: "admin-token", role: "owner", display: "Owner", orgId } as const;
+    const apply = (discount: Json, idempotencyKey = crypto.randomUUID()) => governed(w.runtime, {
+      action: "cm.order_edit.update_discount", params: { id, discountId, body: { discount } }, actor, idempotencyKey,
+    });
+    await assert.rejects(apply({ fixedValue: { amount: "3.50", currencyCode: "USD" } }), { status: 400 });
+    await assert.rejects(apply({ fixedValue: { amount: "3.50" }, percentValue: 20 }), { status: 400, field: ["discount"] });
+    await assert.rejects(apply({ fixedValue: { amount: "0.00", currencyCode: "CAD" } }), { status: 400, field: ["discount", "fixedValue", "amount"] });
+    await assert.rejects(apply({ percentValue: 0.001 }), { status: 400, field: ["discount", "percentValue"] });
+    await assert.rejects(apply({ description: "No amount" }), { status: 400, field: ["discount"] });
+    assert.deepEqual(await read(), before);
+
+    const key = crypto.randomUUID();
+    const fixed = { description: null, fixedValue: { amount: "3.50", currencyCode: "CAD" } };
+    const first = await apply(fixed, key);
+    assert.equal(first.kind, "executed");
+    assert.equal(first.result.status, 200);
+    const body = first.result.body as Json;
+    assert.equal(body.updatedDiscountId, discountId);
+    assert.equal(body.calculatedOrder.totals.differenceMinor, "-350");
+    assert.equal((await apply(fixed, key)).request.id, first.request.id);
+    const saved = await read();
+    assert.equal(saved.version, before.version + 1);
+    assert.deepEqual(saved.discounts, [{ id: discountId, lineId, kind: "fixed", amountMinor: "350", description: "Promo" }]);
+    assert.equal((await detail(order)).order.currentTotalMinor, order.totalMinor.toString());
+
+    await apply({ description: "New rate", percentValue: 12.5 });
+    assert.deepEqual((await read()).discounts, [{ id: discountId, lineId, kind: "percent", basisPoints: 1250, description: "New rate" }]);
+    const done = await w.ok("POST", edit(id) + "/commit", {}, 201);
+    assert.equal(done.totals.differenceMinor, "-250");
+    await assert.rejects(apply({ percentValue: 10 }), { status: 409, field: ["id"] });
+
+    const next = await begin(order);
+    const carried = next.lines[0].discount;
+    assert.equal(carried.carried, true);
+    const replace = (application: string) => withTx(w.db, (tx) =>
+      updateDiscount(tx, orgId, next.id, application, updateDiscountInput({ percentValue: 10 }), new Date()));
+    await assert.rejects(replace(discountId), { status: 404, field: ["discountApplicationId"] });
+    const changed = await replace(carried.id);
+    assert.deepEqual(changed.session.discounts, [
+      { id: carried.id, lineId, kind: "percent", basisPoints: 1000, description: carried.description },
+    ], "updating a discount from the prior edit makes it a staged change on this edit");
+    assert.deepEqual(await w.violations(), []);
+  });
+
+  test("an update waiting for removal under the edit lock cannot revive the discount", async () => {
+    const order = await w.place([{ variant: w.shop.B, quantity: 1 }]);
+    const { id } = await begin(order);
+    const lineId = await lineOf(order.id, w.shop.B.id);
+    const { addedDiscountId: discountId } = await w.ok("POST", `${edit(id)}/line-items/${lineId}/discounts`, { description: "Promo", percentValue: 20 }, 201);
+    const orgId = w.shop.orgId;
+    const before = (await getSession(w.db, orgId, id)).session;
+    let pending!: Promise<void>;
+    await withTx(w.db, async (tx) => {
+      await removeDiscount(tx, orgId, id, discountId, new Date());
+      pending = assert.rejects(
+        withTx(w.db, (other) => updateDiscount(other, orgId, id, discountId, updateDiscountInput({ percentValue: 15 }), new Date())),
+        { status: 404, field: ["discountApplicationId"] },
+      );
+      // Commit only once PostgreSQL confirms that the second writer is waiting on this transaction.
+      const deadline = Date.now() + 3000;
+      while (!(await tx.execute(sql`select 1 from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`)).rowCount) {
+        assert.ok(Date.now() < deadline, "discount update did not wait for removal");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    });
+    await pending;
+    const after = (await getSession(w.db, orgId, id)).session;
+    assert.equal(after.version, before.version + 1);
+    assert.deepEqual(after.discounts, []);
   });
 
   test("refusals name the field in Shopify's userErrors shape", async () => {

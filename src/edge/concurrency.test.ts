@@ -76,6 +76,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.order_edit.add_custom_item": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.set_quantity": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.add_discount": "staged order edit; same ledger path, no replay case written",
+  "cm.order_edit.update_discount": "replay and concurrent removal covered in orders/edit-session.test.ts",
   "cm.order_edit.remove_discount": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.add_shipping_line": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.update_shipping_line": "staged order edit; same ledger path, no replay case written",

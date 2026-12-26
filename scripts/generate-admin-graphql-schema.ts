@@ -8,6 +8,7 @@
 //   node scripts/generate-admin-graphql-schema.ts                 # fetches shopify.dev proxy live
 //   node scripts/generate-admin-graphql-schema.ts --input ... --check
 import { metafieldDefinitionFields, metafieldDefinitionInputs } from "./metafield-definitions-contract.ts";
+import { orderEditFields } from "./order-edits-contract.ts";
 import { returnFields, returnInputs } from "./returns-contract.ts";
 import { shipmentFields, shipmentInputs } from "./shipments-contract.ts";
 import { locationFields, locationInputs } from "./locations-contract.ts";
@@ -25,6 +26,7 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 
 /** Explicit field allowlists for root and domain types. Connection, Edge, Input, Enum, Scalar and small value types keep their fields. */
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
+  ...orderEditFields,
   ...returnFields,
   ...metafieldDefinitionFields,
   ...giftCardFields,
@@ -33,7 +35,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Menu: ["handle", "id", "items", "title"],
   ShopPolicy: ["id", "body", "title", "url", "type"],
   QueryRoot: [
-    ...returnFields.QueryRoot, ...shipmentFields.QueryRoot,
+    ...orderEditFields.QueryRoot, ...returnFields.QueryRoot, ...shipmentFields.QueryRoot,
     "inventoryProperties",
     "webhookSubscriptionsCount", "discountCodesCount", "translatableResources", "availableLocales",
     "segment", "segments", "segmentsCount",
@@ -82,7 +84,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   TranslatableResource: ["resourceId", "translatableContent", "translations"],
   Translation: ["key", "locale", "outdated", "updatedAt", "value"],
   Mutation: [
-    ...returnFields.Mutation, ...shipmentFields.Mutation,
+    ...orderEditFields.Mutation, ...returnFields.Mutation, ...shipmentFields.Mutation,
     "shopPolicyUpdate",
     "segmentCreate", "segmentDelete", "segmentUpdate",
     "giftCardUpdate", "giftCardDeactivate", "collectionDelete",
@@ -316,6 +318,7 @@ const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
 
 /** Concrete types that must be kept whenever their interface (Media) is reachable. */
 const EXTRA_INTERFACE_IMPLEMENTORS: Record<string, readonly string[]> = {
+  CalculatedDiscountApplication: ["CalculatedManualDiscountApplication"],
   ReturnLineItemType: ["ReturnLineItem"],
   Media: ["MediaImage", "Video", "ExternalVideo", "Model3d"],
 };
@@ -463,6 +466,8 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
     "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",
     "MetafieldDefinitionPinUserErrorCode", "MetafieldDefinitionUnpinUserErrorCode",
     "LocationAddUserErrorCode", "LocationEditUserErrorCode", "LocationActivateUserErrorCode", "LocationDeactivateUserErrorCode",
+    "OrderEditAddShippingLineUserErrorCode", "OrderEditRemoveShippingLineUserErrorCode", "OrderEditUpdateShippingLineUserErrorCode",
+    "OrderEditRemoveDiscountUserErrorCode", "OrderEditUpdateDiscountUserErrorCode",
     "ReturnErrorCode", "FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode", "FulfillmentOrderRescheduleUserErrorCode",
     "ShopPolicyErrorCode", "GiftCardDeactivateUserErrorCode",
     "MenuCreateUserErrorCode", "MenuUpdateUserErrorCode", "MenuDeleteUserErrorCode", "UrlRedirectErrorCode",
