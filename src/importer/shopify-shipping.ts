@@ -26,7 +26,8 @@ export type Delivery = {
 /** A custom (non-default) Shopify delivery profile as a Commerce shipping profile to review: its name, its products by handle, and its zones. */
 export type ImportedShippingProfile = { name: string; productHandles: string[]; zones: ProfileZone[] };
 
-// Bound the nested connections. A partial set of conditions must never become a broader offer.
+// With 100 products and 10 zones, 14 methods keeps the request under 1,000 points.
+// Refuse truncated zones so partial conditions never become a broader offer.
 export const DELIVERY = `query ProfileDelivery($cursor: String) {
   deliveryProfiles(first: 1, after: $cursor) {
     nodes { default name
@@ -34,7 +35,7 @@ export const DELIVERY = `query ProfileDelivery($cursor: String) {
       profileLocationGroups { locationGroupZones(first: 10) {
       nodes {
         zone { name countries { code { countryCode restOfWorld } provinces { code } } }
-        methodDefinitions(first: 15) {
+        methodDefinitions(first: 14) {
           nodes {
             name active
             rateProvider { __typename ... on DeliveryRateDefinition { price { amount currencyCode } } }

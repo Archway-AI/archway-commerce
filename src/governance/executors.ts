@@ -9,6 +9,7 @@ import type { Tx } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
 import { createCollection, createPage, deleteCollection, deleteProduct, setMembership, updateCollection, updatePage, updateProduct } from "../admin/catalog.ts";
 import { assertKnownKeys, WriteError, uuid, collectionInput, object, pageInput, productCreateInput, productInput, stockInput, variantInput } from "../admin/input.ts";
+import { editProductOptions } from "../admin/option-edits.ts";
 import { changeVariantMedia, reorderProductMedia } from "../admin/product-media.ts";
 import { bulkCreateVariants, bulkDeleteVariants, bulkReorderVariants } from "../admin/variant-batches.ts";
 import { createVariant, setStock, updateVariant } from "../admin/variants.ts";
@@ -161,6 +162,7 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     "cm.product.create": write(201, (tx, org, p) => createProductWithVariants(tx, org, productCreateInput(body(p)))),
     "cm.product.update": write(200, (tx, org, p) => updateProduct(tx, org, text(p, "id"), version(p), productInput(body(p), versioned))),
     "cm.product.delete": write(200, (tx, org, p) => deleteProduct(tx, org, text(p, "id"), version(p), p.variantVersions)),
+    "cm.product_options.edit": write(200, editProductOptions),
     "cm.product_media.reorder": write(200, reorderProductMedia),
     "cm.variant.append_media": write(200, changeVariantMedia(true)),
     "cm.variant.detach_media": write(200, changeVariantMedia(false)),

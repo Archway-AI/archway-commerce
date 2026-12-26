@@ -19,6 +19,10 @@ import { automaticMutationResolvers, automaticQueryResolvers } from "./automatic
 import { purchaseQueryResolvers } from "./purchase-orders.ts";
 import { offerMutationResolvers } from "./offers.ts";
 import { catalogLifecycleMutationResolvers, catalogLifecycleQueryResolvers } from "./catalog-lifecycle.ts";
+import { optionMutationResolvers } from "./product-options.ts";
+import { deliveryProfileQueryResolvers } from "./delivery-profiles.ts";
+import { deliveryProfileMutationResolvers } from "./delivery-profile-mutations.ts";
+import { inventoryActivationMutationResolvers } from "./inventory-activation.ts";
 import { shippingPackageMutationResolvers } from "./shipping-packages.ts";
 import { productMediaMutationResolvers } from "./product-media.ts";
 import { variantMutationResolvers } from "./variant-operations.ts";
@@ -153,6 +157,7 @@ export const adminQueryResolvers = {
   ...editorialQueryResolvers,
   ...automaticQueryResolvers,
   ...purchaseQueryResolvers,
+  ...deliveryProfileQueryResolvers,
   ...publicationQueryResolvers,
   ...catalogLifecycleQueryResolvers,
   ...marketQueryResolvers,
@@ -181,6 +186,9 @@ export const adminMutationResolvers = {
   ...catalogLifecycleMutationResolvers,
   ...variantMutationResolvers,
   ...productMediaMutationResolvers,
+  ...optionMutationResolvers,
+  ...deliveryProfileMutationResolvers,
+  ...inventoryActivationMutationResolvers,
   ...shippingPackageMutationResolvers,
   ...marketMutationResolvers,
   ...transferMutationResolvers,

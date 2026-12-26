@@ -23,6 +23,7 @@ const WRITE_CONTENT = ["write_content", "write_online_store_pages"] as const;
 const DRAFT_ORDERS = ["read_draft_orders"] as const;
 const NAVIGATION = ["read_online_store_navigation"] as const;
 const WRITE_NAVIGATION = ["write_online_store_navigation"] as const;
+const SHIPPING = ["read_shipping"] as const;
 const PRODUCTS = ["read_products"] as const;
 const CUSTOMERS = ["read_customers"] as const;
 const PUBLICATIONS = ["read_publications"] as const;
@@ -63,6 +64,10 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   DraftOrder: DRAFT_ORDERS, DraftOrderLineItem: DRAFT_ORDERS, DraftOrderAppliedDiscount: DRAFT_ORDERS,
   // products
   ProductVariantBarcode: PRODUCTS,
+  DeliveryProfile: SHIPPING, DeliveryProfileItem: SHIPPING, DeliveryProfileLocationGroup: SHIPPING,
+  DeliveryLocationGroup: SHIPPING, DeliveryLocationGroupZone: SHIPPING, DeliveryZone: SHIPPING,
+  DeliveryCountry: SHIPPING, DeliveryCountryCodeOrRestOfWorld: SHIPPING, DeliveryProvince: SHIPPING,
+  DeliveryMethodDefinition: SHIPPING, DeliveryMethodDefinitionCounts: SHIPPING, DeliveryCondition: SHIPPING, DeliveryRateDefinition: SHIPPING,
   ProductDeleteOperation: PRODUCTS, ProductDuplicateOperation: PRODUCTS,
   Product: PRODUCTS, ProductVariant: PRODUCTS, ProductOption: PRODUCTS, ProductOptionValue: PRODUCTS, ProductPriceRangeV2: PRODUCTS,
   Collection: PRODUCTS, CollectionRuleSet: PRODUCTS, CollectionRule: PRODUCTS,
@@ -177,6 +182,9 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   metaobjectDelete: ["write_metaobjects"], metaobjectDefinitionCreate: ["write_metaobject_definitions"],
   metaobjectDefinitionUpdate: ["write_metaobject_definitions"], metaobjectDefinitionDelete: ["write_metaobject_definitions"],
   translationsRegister: ["write_translations"], translationsRemove: ["write_translations"],
+  deliveryProfileCreate: ["write_shipping"], deliveryProfileUpdate: ["write_shipping"], deliveryProfileRemove: ["write_shipping"],
+  productOptionsCreate: ["write_products"], productOptionUpdate: ["write_products"], productOptionsDelete: ["write_products"], productOptionsReorder: ["write_products"],
+  inventoryBulkToggleActivation: ["write_inventory"], inventoryDeactivate: ["write_inventory"],
   shippingPackageDelete: ["write_shipping"], shippingPackageMakeDefault: ["write_shipping"], shippingPackageUpdate: ["write_shipping"],
   productDelete: ["write_products"], productDuplicate: ["write_products"], collectionDuplicate: ["write_products"], collectionReorderProducts: ["write_products"],
   productReorderMedia: ["write_products"], productVariantAppendMedia: ["write_products"], productVariantDetachMedia: ["write_products"],

@@ -2136,6 +2136,214 @@ scalar DateTime
 
 scalar Decimal
 
+type DeliveryCondition {
+  conditionCriteria: DeliveryConditionCriteria!
+  field: DeliveryConditionField!
+  operator: DeliveryConditionOperator!
+}
+
+union DeliveryConditionCriteria = MoneyV2 | Weight
+
+enum DeliveryConditionField {
+  TOTAL_WEIGHT
+  TOTAL_PRICE
+}
+
+enum DeliveryConditionOperator {
+  GREATER_THAN_OR_EQUAL_TO
+  LESS_THAN_OR_EQUAL_TO
+}
+
+type DeliveryCountry {
+  code: DeliveryCountryCodeOrRestOfWorld!
+  provinces: [DeliveryProvince!]!
+}
+
+type DeliveryCountryCodeOrRestOfWorld {
+  countryCode: CountryCode
+  restOfWorld: Boolean!
+}
+
+input DeliveryCountryInput {
+  code: CountryCode
+  restOfWorld: Boolean
+  provinces: [DeliveryProvinceInput!]
+  includeAllProvinces: Boolean
+}
+
+type DeliveryLocationGroup implements Node {
+  id: ID!
+}
+
+type DeliveryLocationGroupZone {
+  methodDefinitionCounts: DeliveryMethodDefinitionCounts!
+  methodDefinitions(eligible: Boolean, type: DeliveryMethodDefinitionType, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: MethodDefinitionSortKeys = ID): DeliveryMethodDefinitionConnection!
+  zone: DeliveryZone!
+}
+
+type DeliveryLocationGroupZoneConnection {
+  edges: [DeliveryLocationGroupZoneEdge!]!
+  nodes: [DeliveryLocationGroupZone!]!
+  pageInfo: PageInfo!
+}
+
+type DeliveryLocationGroupZoneEdge {
+  cursor: String!
+  node: DeliveryLocationGroupZone!
+}
+
+input DeliveryLocationGroupZoneInput {
+  name: String
+  countries: [DeliveryCountryInput!]
+  methodDefinitionsToCreate: [DeliveryMethodDefinitionInput!]
+}
+
+type DeliveryMethodDefinition implements Node {
+  active: Boolean!
+  id: ID!
+  methodConditions: [DeliveryCondition!]!
+  name: String!
+  rateProvider: DeliveryRateProvider!
+}
+
+type DeliveryMethodDefinitionConnection {
+  edges: [DeliveryMethodDefinitionEdge!]!
+  nodes: [DeliveryMethodDefinition!]!
+  pageInfo: PageInfo!
+}
+
+type DeliveryMethodDefinitionCounts {
+  participantDefinitionsCount: Int!
+  rateDefinitionsCount: Int!
+}
+
+type DeliveryMethodDefinitionEdge {
+  cursor: String!
+  node: DeliveryMethodDefinition!
+}
+
+input DeliveryMethodDefinitionInput {
+  name: String
+  active: Boolean
+  rateDefinition: DeliveryRateDefinitionInput
+  weightConditionsToCreate: [DeliveryWeightConditionInput!]
+  priceConditionsToCreate: [DeliveryPriceConditionInput!]
+}
+
+enum DeliveryMethodDefinitionType {
+  MERCHANT
+  PARTICIPANT
+}
+
+input DeliveryPriceConditionInput {
+  criteria: MoneyInput
+  operator: DeliveryConditionOperator
+}
+
+type DeliveryProfile implements Node {
+  activeMethodDefinitionsCount: Int!
+  createdAt: DateTime!
+  default: Boolean!
+  id: ID!
+  name: String!
+  productVariantsCount: Count
+  profileItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): DeliveryProfileItemConnection!
+  profileLocationGroups(locationGroupId: ID): [DeliveryProfileLocationGroup!]!
+  version: Int!
+  zoneCountryCount: Int!
+}
+
+type DeliveryProfileConnection {
+  edges: [DeliveryProfileEdge!]!
+  nodes: [DeliveryProfile!]!
+  pageInfo: PageInfo!
+}
+
+type DeliveryProfileCreatePayload {
+  profile: DeliveryProfile
+  userErrors: [UserError!]!
+}
+
+type DeliveryProfileEdge {
+  cursor: String!
+  node: DeliveryProfile!
+}
+
+input DeliveryProfileInput {
+  name: String
+  locationGroupsToCreate: [DeliveryProfileLocationGroupInput!]
+  locationGroupsToUpdate: [DeliveryProfileLocationGroupInput!]
+  variantsToAssociate: [ID!]
+  variantsToDissociate: [ID!]
+}
+
+type DeliveryProfileItem implements Node {
+  id: ID!
+  product: Product!
+  variants(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ProductVariantConnection!
+}
+
+type DeliveryProfileItemConnection {
+  edges: [DeliveryProfileItemEdge!]!
+  nodes: [DeliveryProfileItem!]!
+  pageInfo: PageInfo!
+}
+
+type DeliveryProfileItemEdge {
+  cursor: String!
+  node: DeliveryProfileItem!
+}
+
+type DeliveryProfileLocationGroup {
+  locationGroup: DeliveryLocationGroup!
+  locationGroupZones(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): DeliveryLocationGroupZoneConnection!
+}
+
+input DeliveryProfileLocationGroupInput {
+  id: ID
+  zonesToCreate: [DeliveryLocationGroupZoneInput!]
+}
+
+type DeliveryProfileRemovePayload {
+  job: Job
+  userErrors: [UserError!]!
+}
+
+type DeliveryProfileUpdatePayload {
+  profile: DeliveryProfile
+  userErrors: [UserError!]!
+}
+
+type DeliveryProvince {
+  code: String!
+}
+
+input DeliveryProvinceInput {
+  code: String!
+}
+
+type DeliveryRateDefinition implements Node {
+  id: ID!
+  price: MoneyV2!
+}
+
+input DeliveryRateDefinitionInput {
+  price: MoneyInput!
+}
+
+union DeliveryRateProvider = DeliveryRateDefinition
+
+input DeliveryWeightConditionInput {
+  criteria: WeightInput
+  operator: DeliveryConditionOperator
+}
+
+type DeliveryZone implements Node {
+  countries: [DeliveryCountry!]!
+  id: ID!
+  name: String!
+}
+
 union Discount = DiscountAutomaticBasic | DiscountAutomaticBxgy | DiscountAutomaticFreeShipping | DiscountCodeBasic | DiscountCodeBxgy | DiscountCodeFreeShipping
 
 type DiscountAmount {
@@ -3596,6 +3804,41 @@ input InventoryAdjustmentInput {
   changeFromQuantity: Int
 }
 
+input InventoryBulkToggleActivationInput {
+  locationId: ID!
+  activate: Boolean!
+}
+
+type InventoryBulkToggleActivationPayload {
+  inventoryItem: InventoryItem
+  inventoryLevels: [InventoryLevel!]
+  userErrors: [InventoryBulkToggleActivationUserError!]!
+}
+
+type InventoryBulkToggleActivationUserError {
+  code: InventoryBulkToggleActivationUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryBulkToggleActivationUserErrorCode {
+  GENERIC_ERROR
+  CANNOT_DEACTIVATE_FROM_ONLY_LOCATION
+  COMMITTED_AND_INCOMING_INVENTORY_AT_LOCATION @deprecated
+  INCOMING_INVENTORY_AT_LOCATION
+  COMMITTED_INVENTORY_AT_LOCATION
+  RESERVED_INVENTORY_AT_LOCATION
+  FAILED_TO_UNSTOCK_FROM_LOCATION
+  INVENTORY_MANAGED_BY_3RD_PARTY
+  INVENTORY_MANAGED_BY_SHOPIFY
+  FAILED_TO_STOCK_AT_LOCATION
+  MISSING_SKU
+  LOCATION_NOT_FOUND
+  INVENTORY_ITEM_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 type InventoryChange {
   delta: Int!
   item: InventoryItem
@@ -3611,6 +3854,10 @@ input InventoryChangeInput {
   inventoryItemId: ID!
   locationId: ID!
   ledgerDocumentUri: String
+}
+
+type InventoryDeactivatePayload {
+  userErrors: [UserError!]!
 }
 
 type InventoryItem implements Node {
@@ -4589,6 +4836,11 @@ input LinkedMetafieldCreateInput {
   namespace: String!
   key: String!
   values: [String!]
+}
+
+input LinkedMetafieldUpdateInput {
+  namespace: String!
+  key: String!
 }
 
 type Locale {
@@ -6193,6 +6445,12 @@ enum MetaobjectUserErrorCode {
   GOVERNANCE_DENIED
 }
 
+enum MethodDefinitionSortKeys {
+  CREATED_AT
+  ID
+  RATE_PROVIDER_TYPE
+}
+
 type Model3d implements Media & Node {
   alt: String
   createdAt: DateTime!
@@ -6260,6 +6518,9 @@ type Mutation {
   customerReplaceTaxExemptions(customerId: ID!, taxExemptions: [TaxExemption!]!): CustomerReplaceTaxExemptionsPayload
   customerUpdate(input: CustomerInput!): CustomerUpdatePayload
   customerUpdateDefaultAddress(customerId: ID!, addressId: ID!): CustomerUpdateDefaultAddressPayload
+  deliveryProfileCreate(profile: DeliveryProfileInput!): DeliveryProfileCreatePayload
+  deliveryProfileRemove(id: ID!): DeliveryProfileRemovePayload
+  deliveryProfileUpdate(id: ID!, profile: DeliveryProfileInput!): DeliveryProfileUpdatePayload
   discountAutomaticActivate(id: ID!): DiscountAutomaticActivatePayload
   discountAutomaticBasicCreate(automaticBasicDiscount: DiscountAutomaticBasicInput!): DiscountAutomaticBasicCreatePayload
   discountAutomaticBasicUpdate(id: ID!, automaticBasicDiscount: DiscountAutomaticBasicInput!): DiscountAutomaticBasicUpdatePayload
@@ -6305,6 +6566,8 @@ type Mutation {
   giftCardUpdate(id: ID!, input: GiftCardUpdateInput!): GiftCardUpdatePayload
   inventoryActivate(inventoryItemId: ID!, locationId: ID!, available: Int, onHand: Int): InventoryActivatePayload
   inventoryAdjustQuantities(input: InventoryAdjustQuantitiesInput!): InventoryAdjustQuantitiesPayload
+  inventoryBulkToggleActivation(inventoryItemId: ID!, inventoryItemUpdates: [InventoryBulkToggleActivationInput!]!): InventoryBulkToggleActivationPayload
+  inventoryDeactivate(inventoryLevelId: ID!): InventoryDeactivatePayload
   inventoryItemUpdate(id: ID!, input: InventoryItemInput!): InventoryItemUpdatePayload
   inventoryMoveQuantities(input: InventoryMoveQuantitiesInput!): InventoryMoveQuantitiesPayload @deprecated
   inventorySetQuantities(input: InventorySetQuantitiesInput!): InventorySetQuantitiesPayload
@@ -6371,6 +6634,10 @@ type Mutation {
   productCreate(product: ProductCreateInput, media: [CreateMediaInput!]): ProductCreatePayload
   productDelete(input: ProductDeleteInput!, synchronous: Boolean = true): ProductDeletePayload
   productDuplicate(productId: ID!, newTitle: String!, newStatus: ProductStatus, includeImages: Boolean = false, includeTranslations: Boolean = false, synchronous: Boolean = true): ProductDuplicatePayload
+  productOptionUpdate(option: OptionUpdateInput!, productId: ID!, optionValuesToAdd: [OptionValueCreateInput!], optionValuesToUpdate: [OptionValueUpdateInput!], optionValuesToDelete: [ID!], variantStrategy: ProductOptionUpdateVariantStrategy): ProductOptionUpdatePayload
+  productOptionsCreate(productId: ID!, options: [OptionCreateInput!]!, variantStrategy: ProductOptionCreateVariantStrategy = LEAVE_AS_IS): ProductOptionsCreatePayload
+  productOptionsDelete(productId: ID!, options: [ID!]!, strategy: ProductOptionDeleteStrategy = DEFAULT): ProductOptionsDeletePayload
+  productOptionsReorder(productId: ID!, options: [OptionReorderInput!]!): ProductOptionsReorderPayload
   productReorderMedia(id: ID!, moves: [MoveInput!]!): ProductReorderMediaPayload
   productUpdate(product: ProductUpdateInput, media: [CreateMediaInput!], identifier: ProductUpdateIdentifiers): ProductUpdatePayload
   productVariantAppendMedia(productId: ID!, variantMedia: [ProductVariantAppendMediaInput!]!): ProductVariantAppendMediaPayload
@@ -6450,7 +6717,31 @@ input OptionCreateInput {
   linkedMetafield: LinkedMetafieldCreateInput
 }
 
+input OptionReorderInput {
+  id: ID
+  name: String
+  values: [OptionValueReorderInput!]
+}
+
+input OptionUpdateInput {
+  id: ID!
+  name: String
+  position: Int
+  linkedMetafield: LinkedMetafieldUpdateInput
+}
+
 input OptionValueCreateInput {
+  name: String
+  linkedMetafieldValue: String
+}
+
+input OptionValueReorderInput {
+  id: ID
+  name: String
+}
+
+input OptionValueUpdateInput {
+  id: ID!
   name: String
   linkedMetafieldValue: String
 }
@@ -7167,10 +7458,169 @@ type ProductOption implements Node {
   values: [String!]!
 }
 
+enum ProductOptionCreateVariantStrategy {
+  LEAVE_AS_IS
+  CREATE
+}
+
+enum ProductOptionDeleteStrategy {
+  DEFAULT
+  POSITION
+  NON_DESTRUCTIVE
+}
+
+type ProductOptionUpdatePayload {
+  product: Product
+  userErrors: [ProductOptionUpdateUserError!]!
+}
+
+type ProductOptionUpdateUserError {
+  code: ProductOptionUpdateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ProductOptionUpdateUserErrorCode {
+  PRODUCT_DOES_NOT_EXIST
+  PRODUCT_SUSPENDED
+  OPTION_DOES_NOT_EXIST
+  OPTION_ALREADY_EXISTS
+  INVALID_POSITION
+  INVALID_NAME
+  OPTION_VALUES_OVER_LIMIT
+  OPTION_VALUE_DOES_NOT_EXIST
+  OPTION_VALUE_ALREADY_EXISTS
+  OPTION_VALUE_HAS_VARIANTS
+  CANNOT_DELETE_ALL_OPTION_VALUES_IN_OPTION
+  CANNOT_LEAVE_OPTIONS_WITHOUT_VARIANTS
+  NO_KEY_ON_CREATE
+  KEY_MISSING_IN_INPUT
+  DUPLICATED_OPTION_VALUE
+  OPTION_NAME_TOO_LONG
+  OPTION_VALUE_NAME_TOO_LONG
+  OPTION_VALUE_CONFLICTING_OPERATION
+  CANNOT_CREATE_VARIANTS_ABOVE_LIMIT
+  CANNOT_COMBINE_LINKED_AND_NONLINKED_OPTION_VALUES
+  INVALID_METAFIELD_VALUE_FOR_LINKED_OPTION
+  DUPLICATE_LINKED_OPTION
+  OPTION_LINKED_METAFIELD_ALREADY_TAKEN
+  LINKED_OPTION_UPDATE_MISSING_VALUES
+  LINKED_OPTIONS_NOT_SUPPORTED_FOR_SHOP
+  LINKED_METAFIELD_DEFINITION_NOT_FOUND
+  CANNOT_MAKE_CHANGES_IF_VARIANT_IS_MISSING_REQUIRED_SKU
+  UNSUPPORTED_COMBINED_LISTING_PARENT_OPERATION
+  CANNOT_DELETE_VARIANT_WITHOUT_PERMISSION
+  TOO_MANY_VARIANTS_CREATED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+enum ProductOptionUpdateVariantStrategy {
+  LEAVE_AS_IS
+  MANAGE
+}
+
 type ProductOptionValue implements Node {
   hasVariants: Boolean!
   id: ID!
   name: String!
+}
+
+type ProductOptionsCreatePayload {
+  product: Product
+  userErrors: [ProductOptionsCreateUserError!]!
+}
+
+type ProductOptionsCreateUserError {
+  code: ProductOptionsCreateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ProductOptionsCreateUserErrorCode {
+  OPTION_ALREADY_EXISTS
+  OPTIONS_OVER_LIMIT
+  OPTION_VALUES_OVER_LIMIT
+  INVALID_NAME
+  PRODUCT_SUSPENDED
+  NEW_OPTION_WITHOUT_VALUE_FOR_EXISTING_VARIANTS
+  DUPLICATED_OPTION_NAME
+  DUPLICATED_OPTION_VALUE
+  OPTION_NAME_MISSING
+  OPTION_VALUES_MISSING
+  OPTION_VALUE_NAME_TOO_LONG
+  OPTION_NAME_TOO_LONG
+  POSITION_OUT_OF_BOUNDS
+  OPTION_POSITION_MISSING
+  PRODUCT_DOES_NOT_EXIST
+  LINKED_METAFIELD_DEFINITION_NOT_FOUND
+  INVALID_METAFIELD_VALUE_FOR_LINKED_OPTION
+  MISSING_METAFIELD_VALUES_FOR_LINKED_OPTION
+  CANNOT_COMBINE_LINKED_METAFIELD_AND_OPTION_VALUES
+  DUPLICATE_LINKED_OPTION
+  OPTION_LINKED_METAFIELD_ALREADY_TAKEN
+  LINKED_OPTIONS_NOT_SUPPORTED_FOR_SHOP
+  CANNOT_MAKE_CHANGES_IF_VARIANT_IS_MISSING_REQUIRED_SKU
+  UNSUPPORTED_COMBINED_LISTING_PARENT_OPERATION
+  LINKED_METAFIELD_VALUE_WITHOUT_LINKED_OPTION
+  TOO_MANY_VARIANTS_CREATED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type ProductOptionsDeletePayload {
+  deletedOptionsIds: [ID!]
+  product: Product
+  userErrors: [ProductOptionsDeleteUserError!]!
+}
+
+type ProductOptionsDeleteUserError {
+  code: ProductOptionsDeleteUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ProductOptionsDeleteUserErrorCode {
+  PRODUCT_DOES_NOT_EXIST
+  PRODUCT_SUSPENDED
+  OPTION_DOES_NOT_EXIST
+  OPTIONS_DO_NOT_BELONG_TO_THE_SAME_PRODUCT
+  CANNOT_DELETE_OPTION_WITH_MULTIPLE_VALUES
+  CANNOT_USE_NON_DESTRUCTIVE_STRATEGY
+  CANNOT_MAKE_CHANGES_IF_VARIANT_IS_MISSING_REQUIRED_SKU
+  UNSUPPORTED_COMBINED_LISTING_PARENT_OPERATION
+  CANNOT_DELETE_VARIANT_WITHOUT_PERMISSION
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type ProductOptionsReorderPayload {
+  product: Product
+  userErrors: [ProductOptionsReorderUserError!]!
+}
+
+type ProductOptionsReorderUserError {
+  code: ProductOptionsReorderUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ProductOptionsReorderUserErrorCode {
+  OPTION_NAME_DOES_NOT_EXIST
+  OPTION_VALUE_DOES_NOT_EXIST
+  OPTION_ID_DOES_NOT_EXIST
+  OPTION_VALUE_ID_DOES_NOT_EXIST
+  DUPLICATED_OPTION_NAME
+  DUPLICATED_OPTION_VALUE
+  MISSING_OPTION_NAME
+  MISSING_OPTION_VALUE
+  PRODUCT_DOES_NOT_EXIST
+  PRODUCT_SUSPENDED
+  NO_KEY_ON_REORDER
+  MIXING_ID_AND_NAME_KEYS_IS_NOT_ALLOWED
+  CANNOT_MAKE_CHANGES_IF_VARIANT_IS_MISSING_REQUIRED_SKU
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type ProductPriceRangeV2 {
@@ -7597,6 +8047,8 @@ type QueryRoot {
   customerByIdentifier(identifier: CustomerIdentifierInput!): Customer
   customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
   customersCount(query: String, limit: Int = 10000): Count
+  deliveryProfile(id: ID!): DeliveryProfile
+  deliveryProfiles(merchantOwnedOnly: Boolean, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): DeliveryProfileConnection!
   discountCodesCount(query: String, limit: Int = 10000): Count
   discountNode(id: ID!): DiscountNode
   discountNodes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountSortKeys = ID, query: String, savedSearchId: ID): DiscountNodeConnection!

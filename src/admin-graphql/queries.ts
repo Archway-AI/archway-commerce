@@ -13,6 +13,8 @@ import { resolveShipmentEvent, shipmentEvents } from "./shipments.ts";
 import { shipmentLocationScope } from "./shipment-scopes.ts";
 import { resolveDraftOrderNode } from "./draft-orders.ts";
 import { resolveEditorialNode } from "./editorial.ts";
+import { canDeactivateLevel } from "./inventory-activation.ts";
+import { resolveDeliveryNode } from "./delivery-profiles.ts";
 import { inventoryProperties, levelQuantity } from "./inventory-properties.ts";
 import { policiesForShop, resolveShopPolicyNode } from "./shop-policies.ts";
 import { locationDetails } from "./locations.ts";
@@ -343,7 +345,7 @@ export function inventoryLevelNode(ctx: AdminGraphqlCtx, level: InventoryLevelRo
     createdAt: nowIso,
     updatedAt: nowIso,
     isActive: loc.active,
-    canDeactivate: loc.active && level.committed === 0 && level.reserved === 0 && level.incoming === 0,
+    canDeactivate: () => loc.active && variant.inventoryTracked && canDeactivateLevel(ctx, level),
     location: () => locationNode(ctx, loc),
     item: () => inventoryItemNode(ctx, variant),
     quantities: ({ names }: { names: string[] }) =>
@@ -546,13 +548,13 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
       }).from(productOptionValues)
         .where(and(eq(productOptionValues.orgId, ctx.orgId), inArray(productOptionValues.optionId, sliced.map((o) => o.id))))
         .orderBy(asc(productOptionValues.position));
-      return sliced.map((o) => {
+      return sliced.map((o, index) => {
         const ovs = vals.filter((v) => v.optionId === o.id);
         return {
           __typename: "ProductOption",
           id: adminGid("ProductOption", o.legacyId),
           name: o.name,
-          position: o.position,
+          position: index + 1,
           values: ovs.map((v) => v.name),
           optionValues: ovs.map((v) => ({
             __typename: "ProductOptionValue",
@@ -1452,6 +1454,12 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
   switch (parsed.type) {
     // Shop/1 was this node's id before it took the shop's own (shopIdOf); a client that kept it still reaches the shop its key belongs to.
     case "Shop": return parsed.id === String(shopIdOf(ctx.orgId)) || parsed.id === "1" ? await shopNode(ctx) : null;
+    case "DeliveryProfile":
+    case "DeliveryProfileItem":
+    case "DeliveryZone":
+    case "DeliveryLocationGroup":
+    case "DeliveryRateDefinition":
+    case "DeliveryMethodDefinition": return resolveDeliveryNode(ctx, parsed.type, rawId);
     case "Product": { const p = await findProductByGid(ctx, rawId); return p ? productNode(ctx, p) : null; }
     case "DiscountCodeNode": return discountQueryResolvers.codeDiscountNode(null, { id: rawId }, ctx);
     case "DiscountNode": return resolveDiscountNode(ctx, rawId);

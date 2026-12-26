@@ -36,6 +36,7 @@ describe("inventory operations", () => {
       "cm.inventory.move",
       "cm.inventory.receive_incoming",
       "cm.inventory.set_threshold",
+      "cm.inventory.toggle_activation",
       "cm.inventory.transfer_cancel",
       "cm.inventory.transfer_create",
       "cm.inventory.transfer_delete",

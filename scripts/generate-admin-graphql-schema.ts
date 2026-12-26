@@ -63,6 +63,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "draftOrder", "draftOrders", "draftOrdersCount", "menu", "menus", "urlRedirect", "urlRedirects", "urlRedirectsCount",
     "productTags", "productTypes", "productVendors",
     "publicApiVersions", "shop", "products", "product", "productByHandle", "collections", "collection",
+    "deliveryProfile", "deliveryProfiles",
     "job", "productVariant", "productVariants", "productVariantsCount", "productsCount", "collectionsCount",
     "orders", "order", "ordersCount", "customers", "customer", "customersCount", "locationsCount",
     "metaobject", "metaobjectByHandle", "metaobjects", "metaobjectDefinition", "metaobjectDefinitionByType", "metaobjectDefinitions",
@@ -121,6 +122,9 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "metaobjectCreate", "metaobjectUpdate", "metaobjectUpsert", "metaobjectDelete",
     "metaobjectDefinitionCreate", "metaobjectDefinitionUpdate", "metaobjectDefinitionDelete",
     "translationsRegister", "translationsRemove",
+    "deliveryProfileCreate", "deliveryProfileUpdate", "deliveryProfileRemove",
+    "productOptionsCreate", "productOptionUpdate", "productOptionsDelete", "productOptionsReorder",
+    "inventoryBulkToggleActivation", "inventoryDeactivate",
     "shippingPackageDelete", "shippingPackageMakeDefault", "shippingPackageUpdate",
     "productCreate", "productUpdate", "productDelete", "productDuplicate", "collectionDuplicate", "collectionReorderProducts",
     "productReorderMedia", "productVariantAppendMedia", "productVariantDetachMedia",
@@ -181,6 +185,18 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "seo", "options", "variants", "variantsCount", "media", "featuredMedia", "collections",
     "totalInventory", "hasOnlyDefaultVariant", "tracksInventory", "priceRangeV2", "metafield",
   ],
+  DeliveryProfile: [
+    "id", "name", "default", "createdAt", "version", "productVariantsCount", "profileItems",
+    "profileLocationGroups", "zoneCountryCount", "activeMethodDefinitionsCount",
+  ],
+  DeliveryProfileLocationGroup: ["locationGroup", "locationGroupZones"],
+  DeliveryLocationGroup: ["id"],
+  DeliveryZone: ["id", "name", "countries"],
+  DeliveryCountry: ["code", "provinces"],
+  DeliveryProvince: ["code"],
+  DeliveryMethodDefinition: ["id", "name", "active", "rateProvider", "methodConditions"],
+  DeliveryRateDefinition: ["id", "price"],
+  DeliveryCondition: ["field", "operator", "conditionCriteria"],
   ProductOption: ["id", "name", "position", "values", "optionValues"],
   ProductOptionValue: ["id", "name", "hasVariants"],
   ProductVariantBarcode: ["value"],
@@ -340,6 +356,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
 };
 
 const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
+  DeliveryRateProvider: ["DeliveryRateDefinition"],
   DiscountItems: ["AllDiscountItems", "DiscountCollections", "DiscountProducts"],
   Discount: [
     "DiscountCodeBasic", "DiscountAutomaticBasic", "DiscountCodeFreeShipping", "DiscountAutomaticFreeShipping",
@@ -415,6 +432,11 @@ function selectedFields(type: IntrospectionObjectType | IntrospectionInterfaceTy
 // a mixed request as a whole instead of applying just the fields we understand.
 const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
   ...metafieldDefinitionInputs,
+  DeliveryProfileInput: ["name", "variantsToAssociate", "variantsToDissociate", "locationGroupsToCreate", "locationGroupsToUpdate"],
+  DeliveryProfileLocationGroupInput: ["id", "zonesToCreate"],
+  DeliveryLocationGroupZoneInput: ["name", "countries", "methodDefinitionsToCreate"],
+  DeliveryMethodDefinitionInput: ["name", "active", "rateDefinition", "weightConditionsToCreate", "priceConditionsToCreate"],
+  DeliveryRateDefinitionInput: ["price"],
   OrderIdentifierInput: ["id"],
   ...locationInputs,
   ...automaticInputs,
@@ -527,6 +549,8 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
     "ShopPolicyErrorCode", "GiftCardDeactivateUserErrorCode",
     "MenuCreateUserErrorCode", "MenuUpdateUserErrorCode", "MenuDeleteUserErrorCode", "UrlRedirectErrorCode",
     "InventoryAdjustQuantitiesUserErrorCode", "InventoryMoveQuantitiesUserErrorCode",
+    "InventoryBulkToggleActivationUserErrorCode", "ProductOptionUpdateUserErrorCode", "ProductOptionsCreateUserErrorCode",
+    "ProductOptionsDeleteUserErrorCode", "ProductOptionsReorderUserErrorCode",
     "MediaUserErrorCode", "ProductVariantsBulkCreateUserErrorCode", "ProductVariantsBulkDeleteUserErrorCode", "ProductVariantsBulkReorderUserErrorCode",
     "CollectionDuplicateUserErrorCode", "CollectionReorderProductsUserErrorCode", "ProductVariantsBulkUpdateUserErrorCode", "InventorySetQuantitiesUserErrorCode",
     "DiscountErrorCode", "MetafieldsSetUserErrorCode", "FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode",

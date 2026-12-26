@@ -173,7 +173,7 @@ const e = (description: string, emittedBy: string[], payload: Schema, status: To
 
 const coreCatalogue = {
   "products/create": e("A product was created, became active, or went on sale at its scheduled publish time.", ["cm.product.create", "cm.product.duplicate", "cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit"], resource("product")),
-  "products/update": e("A product, its variants, stock, metafields or collection membership changed.", ["cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit", "cm.tags.bulk_update", "cm.product_options.set", "cm.variant.create", "cm.variant.update", "cm.product_media.reorder", "cm.variant.append_media", "cm.variant.detach_media", "cm.variant.bulk_create", "cm.variant.bulk_delete", "cm.variant.bulk_reorder", "cm.inventory.item_update", "cm.price.set", "cm.inventory.set", "cm.collection.update", "cm.metafield.set", "cm.metafield.delete"], resource("product")),
+  "products/update": e("A product, its variants, stock, metafields or collection membership changed.", ["cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit", "cm.tags.bulk_update", "cm.product_options.set", "cm.product_options.edit", "cm.variant.create", "cm.variant.update", "cm.product_media.reorder", "cm.variant.append_media", "cm.variant.detach_media", "cm.variant.bulk_create", "cm.variant.bulk_delete", "cm.variant.bulk_reorder", "cm.inventory.item_update", "cm.price.set", "cm.inventory.set", "cm.collection.update", "cm.metafield.set", "cm.metafield.delete"], resource("product")),
   "products/delete": e("A product was deleted, or left the active catalogue.", ["cm.product.delete", "cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit"], resource("product")),
   "collections/create": e("A collection was created.", ["cm.collection.create", "cm.collection.duplicate"], resource("collection")),
   "collections/update": e("A collection, its rules or its membership changed, or it went live at its scheduled publish time.", ["cm.collection.update", "cm.collection.set_rules", "cm.collection.reorder_products", "cm.collection.resync", "cm.metafield.set", "cm.metafield.delete"], resource("collection")),
@@ -295,10 +295,10 @@ const coreCatalogue = {
   "discounts/delete": e("A discount was deleted.", ["cm.discount.delete"], discount),
   "discounts/redeemcode_added": e("A code was added to a code discount (Shopify's discountRedeemCodeBulkAdd): one event per stored code; a refused code has none.", ["cm.discount.redeem_codes_add"], redeemCode),
   "discounts/redeemcode_removed": e("A code was removed from a code discount: one event per deleted code.", ["cm.discount.redeem_codes_delete"], redeemCode),
-  "shipping_zones/create": e("A shipping zone was created.", ["cm.shipping_zone.create"], zone()),
+  "shipping_zones/create": e("A shipping zone was created.", ["cm.shipping_zone.create", "cm.shipping_profile.configure"], zone()),
   "shipping_zones/update": e("A shipping zone changed.", ["cm.shipping_zone.update"], zone({ active: bool() })),
   "shipping_zones/delete": e("A shipping zone was deleted.", ["cm.shipping_zone.delete"], obj({ id: str(), name: str() })),
-  "shipping_rates/create": e("A shipping rate was created.", ["cm.shipping_rate.create"], rate()),
+  "shipping_rates/create": e("A shipping rate was created.", ["cm.shipping_rate.create", "cm.shipping_profile.configure"], rate()),
   "shipping_rates/update": e("A shipping rate changed.", ["cm.shipping_rate.update"], rate({ active: bool() })),
   "shipping_rates/delete": e("A shipping rate was deleted.", ["cm.shipping_rate.delete"], obj({ id: str(), zoneId: str(), name: str() })),
   "scheduled_prices/create": e("A scheduled price was created.", ["cm.scheduled_price.create"], scheduled),
@@ -449,7 +449,7 @@ const coreCatalogue = {
   "bundles/create": e("A fixed bundle was created.", ["cm.bundle.create"], bundle),
   "bundles/update": e("A bundle's components or price changed.", ["cm.bundle.update"], bundle),
   "bundles/delete": e("A bundle was deleted.", ["cm.bundle.delete"], bundle),
-  "inventory_levels/update": e("Stock at a location changed (one row per level, its final state).", ["cm.inventory.activate", "cm.inventory.adjust", "cm.inventory.move", "cm.location.deactivate", "cm.inventory.receive_incoming", "cm.inventory.transfer_ship", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit", "cm.inventory_shipment.receive", "cm.purchase_order.order", "cm.purchase_order.receive", "cm.purchase_order.close"], inventoryLevel),
+  "inventory_levels/update": e("Stock at a location changed (one row per level, its final state).", ["cm.inventory.activate", "cm.inventory.toggle_activation", "cm.inventory.adjust", "cm.inventory.move", "cm.location.deactivate", "cm.inventory.receive_incoming", "cm.inventory.transfer_ship", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit", "cm.inventory_shipment.receive", "cm.purchase_order.order", "cm.purchase_order.receive", "cm.purchase_order.close"], inventoryLevel),
   "variants/in_stock": e(
     "A product variant came back into stock (online sellable inventory crossed from zero or below to above zero).",
     ["cm.inventory.activate", "cm.inventory.adjust", "cm.inventory.move", "cm.inventory.receive_incoming", "cm.inventory.set", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.receive", "cm.purchase_order.receive", "cm.location.deactivate", "cm.order.cancel", "cm.orders.void", "cm.order.edit", "cm.order_edit.commit", "cm.return.restock"],

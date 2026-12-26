@@ -25,6 +25,7 @@ const SCOPE = {
   "cm.variant.bulk_reorder": "product.productId",
   "cm.product_media.set": "product.id",
   "cm.variant.create": "product.productId",
+  "cm.product_options.edit": "product.productId",
   "cm.product_options.set": "product.productId",
   "cm.product.bulk_status": "product.bulk",
   "cm.tags.bulk_update": "product.bulk",

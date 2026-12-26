@@ -7,6 +7,7 @@ import type { Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
 import type { Write } from "../content/executors.ts";
 import { activationInput, inventoryItemInput, adjustInput, moveInput, receiveIncomingInput, setQuantitiesInput, shipmentCreateInput, shipmentReceiveInput, shipmentUpdateInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
+import { toggleActivation } from "./activation.ts";
 import { activateLevel, adjustQuantities, receiveIncoming, setThreshold } from "./ops.ts";
 import { moveQuantities } from "./unavailable.ts";
 import { removeWaitlistEntry } from "./waitlist.ts";
@@ -20,6 +21,7 @@ const maybeVersion = (p: Params) => (typeof p.expectedVersion === "number" ? p.e
 
 export function inventoryExecutors(write: Write): Executors {
   return {
+    "cm.inventory.toggle_activation": write(200, (tx, org, p) => toggleActivation(tx, org, body(p))),
     "cm.inventory.activate": (ctx, params) => write(201, (tx, org, p) =>
       activateLevel(tx, org, activationInput(body(p)), ctx.requester.display))(ctx, params),
     "cm.inventory.item_update": write(200, (tx, org, p) => updateVariant(tx, org, text(p, "id"), version(p), inventoryItemInput(body(p)))),

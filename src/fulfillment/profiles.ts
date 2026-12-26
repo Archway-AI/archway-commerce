@@ -19,6 +19,7 @@ import { randomUUIDv7 } from "node:crypto";
 import { and, asc, count, eq, inArray, notInArray, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { UserError } from "../admin/input.ts";
+import { configureDeliveryProfile, removeDeliveryProfile } from "./delivery-configuration.ts";
 import type { AdminKit } from "../admin/kit.ts";
 import type { Write } from "../content/executors.ts";
 import type { Db, Tx } from "../db/client.ts";
@@ -185,7 +186,8 @@ export function shippingProfileExecutors(write: Write): Executors {
   return {
     "cm.shipping_profile.create": write(201, (tx, orgId, p) => createProfile(tx, orgId, profileInput(p.body, true), new Date())),
     "cm.shipping_profile.update": write(200, (tx, orgId, p) => updateProfile(tx, orgId, text(p, "id"), expected(p), profileInput(p.body, false), new Date())),
-    "cm.shipping_profile.delete": write(200, (tx, orgId, p) => deleteProfile(tx, orgId, text(p, "id"), expected(p))),
+    "cm.shipping_profile.delete": write(200, removeDeliveryProfile),
+    "cm.shipping_profile.configure": write(200, configureDeliveryProfile),
     "cm.shipping_profile.set_products": write(200, (tx, orgId, p) => setProfileProducts(tx, orgId, text(p, "id"), productsInput(p.body))),
   };
 }

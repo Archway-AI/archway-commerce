@@ -134,7 +134,8 @@ export async function paginateInSql<T extends ConnectionTable, N>(
   const size = args.first ?? args.last ?? ADMIN_DEFAULT_PAGE_SIZE;
   const order = descending !== fromEnd ? desc : asc;
   const page = projection ? db.select({ ...getTableColumns(source), ...projection }).from(source) : db.select().from(source);
-  page.where(and(filter, seek(after, descending), seek(before, !descending)));
+  // A page with no additional filter must use the same scope as its cursor lookup.
+  page.where(and(filter ?? scope, seek(after, descending), seek(before, !descending)));
   page.orderBy(...sort.columns.map(order));
   page.limit(size + 1);
   let items = await page as T["$inferSelect"][];

@@ -57,6 +57,9 @@ export const DEFAULT_RULES: Rules = {
   "cm.variant.update": { level: 2 },
   "cm.price.set": { level: 2, over: { above: 10, level: 1 } },
   "cm.inventory.set": { level: 2 },
+  "cm.product_options.edit": { level: 2 },
+  "cm.inventory.toggle_activation": { level: 1 },
+  "cm.shipping_profile.configure": { level: 1 },
   "cm.inventory.activate": { level: 2 },
   "cm.inventory.item_update": { level: 2 },
   "cm.inventory.adjust": { level: 2 },
@@ -545,6 +548,21 @@ export function affectedActions(action: string, params: Params): ActionName[] {
   }
   if (action === "cm.variant.bulk_delete") return ["cm.variant.update", "cm.product.delete"];
   if (action === "cm.variant.bulk_reorder") return ["cm.variant.update"];
+  if (action === "cm.product_options.edit") {
+    const operation = (params.body as { operation?: unknown } | undefined)?.operation;
+    const effects: ActionName[] = ["cm.product_options.set", "cm.variant.update"];
+    if (operation === "create") effects.push("cm.variant.create");
+    if (operation === "delete") effects.push("cm.product.delete");
+    return effects;
+  }
+  if (action === "cm.shipping_profile.configure") {
+    const effects: ActionName[] = [params.id ? "cm.shipping_profile.update" : "cm.shipping_profile.create"];
+    const body = params.body as { associate?: unknown[]; dissociate?: unknown[]; zones?: unknown[] } | undefined;
+    if (body?.associate?.length || body?.dissociate?.length) effects.push("cm.shipping_profile.set_products");
+    if (body?.zones?.length) effects.push("cm.shipping_zone.create", "cm.shipping_rate.create");
+    return effects;
+  }
+  if (action === "cm.inventory.toggle_activation") return ["cm.inventory.activate", "cm.inventory.adjust"];
   if (action === "cm.inventory.activate") return ["cm.inventory.adjust"];
   if (action === "cm.product.bulk_edit" && measureOf(action, params) !== null) return ["cm.price.set"];
   if (action === "cm.shop.secret_set") return params.destinationSettings === undefined ? [] : ["cm.shop.settings_update"];

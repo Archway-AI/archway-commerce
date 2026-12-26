@@ -71,11 +71,13 @@ export const completedJob = (id: string) => ({ id: adminGid("Job", id), done: tr
 export const catalogLifecycleQueryResolvers = {
   async job(_parent: unknown, { id }: { id: string }, ctx: AdminGraphqlCtx) {
     const key = parseTypedGid(id, "Job");
-    if (key?.kind !== "uuid" || (ctx.credential.app && !satisfies(ctx.credential.app.scopes, ["read_products"]))) return null;
-    const [row] = await ctx.db.select({ id: govRequests.id }).from(govRequests).where(and(
+    if (key?.kind !== "uuid") return null;
+    const [row] = await ctx.db.select({ id: govRequests.id, action: govRequests.action }).from(govRequests).where(and(
       eq(govRequests.orgId, ctx.orgId), eq(govRequests.id, key.id), eq(govRequests.requesterId, ctx.credential.actor.id),
-      inArray(govRequests.action, ["cm.collection.reorder_products", "cm.product_media.reorder"]), eq(govRequests.status, "executed"),
+      inArray(govRequests.action, ["cm.collection.reorder_products", "cm.product_media.reorder", "cm.shipping_profile.delete"]), eq(govRequests.status, "executed"),
     ));
+    const scope = row?.action === "cm.shipping_profile.delete" ? "read_shipping" : "read_products";
+    if (ctx.credential.app && !satisfies(ctx.credential.app.scopes, [scope])) return null;
     return row ? completedJob(row.id) : null;
   },
 };
