@@ -5,9 +5,10 @@ import { randomUUIDv7 } from "node:crypto";
 import { and, eq, getTableColumns, isNull, ne, or, sql } from "drizzle-orm";
 import type { Queryable, Tx } from "../db/client.ts";
 import { insertShape, prepared, projection } from "../db/prepared.ts";
-import { disputes, orderEdits, orders, paymentTransactions, refunds, type ReturnTaxCredit } from "../db/schema.ts";
+import { disputes, editTaxTransfers, orderEdits, orders, paymentTransactions, refunds, type ReturnTaxCredit } from "../db/schema.ts";
 import { assertStripeRoute } from "../payments/events.ts";
 import type { Route } from "../payments/port.ts";
+import { allocateRefund, type RefundRequest } from "../pricing/engine.ts";
 import { balanceAtTotal } from "./edit-balance.ts";
 import type { OrderRow } from "./common.ts";
 import { negateMinor, subtractMinor, sumMinor } from "../money/money.ts";
@@ -178,44 +179,52 @@ export const totalRoom = (legs: RefundLeg[]): bigint => legs.reduce((sum, l) => 
 export async function allocateOrderRefund(q: Queryable, order: OrderRow, amount: bigint, returned?: ReturnTaxCredit[]) {
   const legs = await refundLegs(q, order);
   if (legs.length < 2) return allocateLegs(legs, amount);
-  const edits = await q.select().from(orderEdits).where(and(eq(orderEdits.orgId, order.orgId), eq(orderEdits.orderId, order.id))).orderBy(orderEdits.createdAt, orderEdits.id);
+  const edits = returned ? [] : await q.select({
+    id: orderEdits.id, priceDifferenceMinor: orderEdits.priceDifferenceMinor, balanceMinor: orderEdits.balanceMinor, changes: orderEdits.changes,
+  }).from(orderEdits).where(and(eq(orderEdits.orgId, order.orgId), eq(orderEdits.orderId, order.id))).orderBy(orderEdits.createdAt, orderEdits.id);
   const current = sumMinor([order.totalMinor, ...edits.map(edit => edit.priceDifferenceMinor)]);
-  let creditLeft = returned ? amount : negateMinor(await balanceAtTotal(q, order, current));
-  if (creditLeft <= 0n) return allocateLegs(legs, amount);
-  const prior = await q.select({ legs: refunds.taxReversalLegs }).from(refunds)
-    .where(and(eq(refunds.orgId, order.orgId), eq(refunds.orderId, order.id), ne(refunds.status, "failed")));
-  const applied = new Map<string, bigint>();
-  for (const r of prior) for (const part of r.legs ?? []) {
-    if (part.creditId) applied.set(part.creditId, sumMinor([applied.get(part.creditId) ?? 0n, BigInt(part.amountMinor)]));
-  }
-  const sales = await q.select({ intent: paymentTransactions.providerPaymentId, allocations: paymentTransactions.editAllocations }).from(paymentTransactions)
-    .where(and(eq(paymentTransactions.orgId, order.orgId), eq(paymentTransactions.orderId, order.id), eq(paymentTransactions.kind, "sale"), eq(paymentTransactions.status, "succeeded")));
-  const preferred = new Map<string, bigint>();
+  const budget = returned ? amount : negateMinor(await balanceAtTotal(q, order, current));
   const credits = returned ?? edits.flatMap(edit => {
     if (edit.priceDifferenceMinor >= 0n || (edit.balanceMinor !== null && edit.balanceMinor >= 0n)) return [];
     return edit.changes.flatMap((change, index) => change.taxCredit ? [{ ...change.taxCredit, id: `${edit.id}/${index}` }] : []);
   });
-  for (const credit of credits) {
-    const remainingCredit = subtractMinor(sumMinor([BigInt(credit.amountMinor), BigInt(credit.taxMinor)]), returned ? 0n : applied.get(credit.id) ?? 0n);
-    let wanted = remainingCredit < creditLeft ? remainingCredit : creditLeft;
-    for (const leg of legs) {
-      if (wanted <= 0n) break;
-      const allocated = credit.sourceEditId ? sales.find(s => s.intent === leg.paymentIntent)?.allocations?.[credit.sourceEditId] : null;
-      if (credit.sourceEditId ? !allocated : !leg.own) continue;
-      const earlier = preferred.get(leg.paymentIntent) ?? 0n;
-      let room = subtractMinor(leg.roomMinor, earlier);
-      if (allocated && BigInt(allocated) < room) room = BigInt(allocated);
-      const share = room < wanted ? room : wanted;
-      preferred.set(leg.paymentIntent, sumMinor([earlier, share]));
-      wanted = subtractMinor(wanted, share);
-      creditLeft = subtractMinor(creditLeft, share);
+
+  const prior: RefundRequest["prior"] = [];
+  const shares = new Map<string, [string, string][]>();
+  if (budget > 0n && credits.length) {
+    const reversals = await q.select({ legs: refunds.taxReversalLegs }).from(refunds)
+      .where(and(eq(refunds.orgId, order.orgId), eq(refunds.orderId, order.id), ne(refunds.status, "failed")));
+    // Return credits already carry their remaining balance. Edit credits are gross
+    // amounts, so subtract the same reversals and transfers as the tax plan.
+    for (const row of reversals) for (const leg of row.legs ?? []) {
+      prior.push({
+        paymentIntent: leg.paymentIntent, sourceEditId: leg.sourceEditId, amountMinor: leg.amountMinor,
+        creditId: returned || leg.correctionId ? undefined : leg.creditId,
+      });
+    }
+    if (!returned) {
+      const transfers = await q.select({ creditId: editTaxTransfers.creditId, grossMinor: editTaxTransfers.grossMinor })
+        .from(editTaxTransfers).where(and(eq(editTaxTransfers.orgId, order.orgId), eq(editTaxTransfers.orderId, order.id)));
+      for (const t of transfers) prior.push({ creditId: t.creditId, amountMinor: String(t.grossMinor) });
+    }
+    if (credits.some(c => c.sourceEditId)) {
+      const sales = await q.select({ intent: paymentTransactions.providerPaymentId, allocations: paymentTransactions.editAllocations }).from(paymentTransactions)
+        .where(and(eq(paymentTransactions.orgId, order.orgId), eq(paymentTransactions.orderId, order.id),
+          eq(paymentTransactions.provider, "stripe"), eq(paymentTransactions.kind, "sale"), eq(paymentTransactions.status, "succeeded")));
+      for (const sale of sales) {
+        if (sale.intent && sale.allocations) shares.set(sale.intent, Object.entries(sale.allocations));
+      }
     }
   }
-  // Keep a single Stripe refund per intent even when it returns both a line credit and additional money.
-  const first = legs.map(l => ({ ...l, roomMinor: preferred.get(l.paymentIntent) ?? 0n }));
-  const preferredRefund = allocateLegs(first, amount);
-  const byIntent = new Map(preferredRefund.legs.map(l => [l.paymentIntent, l.amountMinor]));
-  const rest = allocateLegs(legs.map(l => ({ ...l, roomMinor: subtractMinor(l.roomMinor, byIntent.get(l.paymentIntent) ?? 0n) })), preferredRefund.rest);
-  for (const leg of rest.legs) byIntent.set(leg.paymentIntent, sumMinor([byIntent.get(leg.paymentIntent) ?? 0n, leg.amountMinor]));
-  return { rest: rest.rest, legs: Array.from(byIntent, ([intent, amountMinor]) => ({ ...legs.find(l => l.paymentIntent === intent)!, amountMinor })) };
+
+  const plan = allocateRefund({
+    amountMinor: amount, preferredMinor: budget > 0n ? budget : 0n,
+    payments: legs.map(leg => ({ ...leg, edits: shares.get(leg.paymentIntent) ?? [] })),
+    credits: credits.map(({ id, sourceEditId, amountMinor, taxMinor }) => ({ id, sourceEditId, amountMinor, taxMinor })),
+    prior,
+  });
+  return {
+    rest: plan.restMinor,
+    legs: plan.legs.map(({ index, amountMinor }) => ({ ...legs[index], amountMinor })),
+  };
 }

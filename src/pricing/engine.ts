@@ -1,7 +1,7 @@
 // The pricing engine, as TypeScript sees it: crates/pricing built to Wasm (engine.wasm, committed beside this file; rebuild it with
 // scripts/build-pricing-wasm.sh, and src/pricing/engine.test.ts fails when the two disagree).
 //
-// The Wasm module has no imports and three functions. The caller writes a JSON request into the module's memory (`alloc`), calls `price`,
+// The caller writes a JSON request into Wasm memory (`alloc`), calls `price` or `allocate_refund`,
 // and reads back a 4-byte little-endian length and that many bytes of JSON (`dealloc` frees both). Money crosses as decimal strings;
 // this file turns bigint into those strings and back, and snake_case into camelCase and back, so the rest of the code sees plain
 // camelCase objects with bigint money. Every field that ends in `Minor` is money.
@@ -327,6 +327,7 @@ type Exports = {
   alloc(len: number): number;
   dealloc(ptr: number, len: number): void;
   price(ptr: number, len: number): number;
+  allocate_refund(ptr: number, len: number): number;
 };
 
 const compiled = new WebAssembly.Module(readFileSync(new URL("./engine.wasm", import.meta.url)));
@@ -334,15 +335,14 @@ let instance: Exports | undefined;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** Runs the engine. Throws PricingError when the engine refuses the request. */
-export function priceRequest(request: EngineRequest): EngineResponse {
+function callEngine(operation: "price" | "allocate_refund", request: EngineRequest | RefundRequest): unknown {
   const wasm = (instance ??= new WebAssembly.Instance(compiled, {}).exports as unknown as Exports);
   let answer: unknown;
   try {
     const input = encoder.encode(JSON.stringify(toWire(request)));
     const ptr = wasm.alloc(input.length);
     new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
-    const out = wasm.price(ptr, input.length);
+    const out = wasm[operation](ptr, input.length);
     // The memory may have grown during the call: read through a fresh view.
     const length = new DataView(wasm.memory.buffer).getUint32(out, true);
     answer = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, out + 4, length)));
@@ -354,7 +354,32 @@ export function priceRequest(request: EngineRequest): EngineResponse {
   }
   const refused = (answer as { error?: { code: string; message: string } }).error;
   if (refused) throw new PricingError(refused.code, refused.message);
-  return response(answer) as EngineResponse;
+  return answer;
+}
+
+/** Runs the engine. Throws PricingError when the engine refuses the request. */
+export function priceRequest(request: EngineRequest): EngineResponse {
+  return response(callEngine("price", request)) as EngineResponse;
+}
+
+export type RefundRequest = {
+  amountMinor: bigint;
+  preferredMinor: bigint;
+  payments: {
+    paymentIntent: string;
+    own: boolean;
+    roomMinor: bigint;
+    edits: [editId: string, amountMinor: string][];
+  }[];
+  credits: { id: string; sourceEditId: string | null; amountMinor: string; taxMinor: string }[];
+  prior: { creditId?: string; paymentIntent?: string | null; sourceEditId?: string | null; amountMinor: string }[];
+};
+
+type RefundPlan = { legs: { index: number; amountMinor: bigint }[]; restMinor: bigint };
+
+/** The index identifies a payment in the supplied, ordered list. */
+export function allocateRefund(request: RefundRequest): RefundPlan {
+  return fromWire(callEngine("allocate_refund", request)) as RefundPlan;
 }
 
 /** Unix seconds for a Date, the way the engine counts time. */
