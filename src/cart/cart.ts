@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUIDv7 } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { isPhone } from "../checkout/consent.ts";
 import type { Ctx } from "../context.ts";
+import { validateAddress } from "../customer/addresses.ts";
 import { verifiedCustomerSession } from "../customer/store.ts";
 import { type Tx, withTx } from "../db/client.ts";
 import { carts, checkouts } from "../db/schema.ts";
@@ -44,6 +45,13 @@ type LineInput = {
 type AddLine = LineInput & { merchandiseId: string; parent?: object | null };
 type UpdateLine = LineInput & { id?: string | null; viewKey?: string | null };
 
+type SelectableAddress = {
+  address?: { deliveryAddress?: Partial<DeliveryAddress> | null; copyFromCustomerAddressId?: string | null } | null;
+  selected?: boolean | null;
+  oneTimeUse?: boolean | null;
+  validationStrategy?: "COUNTRY_CODE_ONLY" | "STRICT" | null;
+};
+
 export type CreateInput = {
   lines?: AddLine[] | null;
   buyerIdentity?: Buyer | null;
@@ -51,7 +59,7 @@ export type CreateInput = {
   attributes?: Attribute[] | null;
   discountCodes?: string[] | null;
   giftCardCodes?: string[] | null;
-  delivery?: object | null;
+  delivery?: { addresses?: SelectableAddress[] | null } | null;
   metafields?: CartMetafieldInput[] | null;
   sourceName?: string | null;
 };
@@ -67,6 +75,10 @@ export type CartChange =
   | { kind: "note"; note: string }
   | { kind: "attributes"; attributes: Attribute[] }
   | { kind: "giftCards"; change: GiftCardChange }
+  | { kind: "addressesAdd"; addresses: SelectableAddress[] }
+  | { kind: "addressesReplace"; addresses: SelectableAddress[] }
+  | { kind: "addressesUpdate"; addresses: (SelectableAddress & { id: string })[] }
+  | { kind: "addressesRemove"; addressIds: string[] }
   | { kind: "deliveryOptions"; selectedDeliveryOptions: { deliveryGroupId: string; deliveryOptionHandle: string }[] };
 
 type CartCredentials = { token: string; key: string };
@@ -89,6 +101,7 @@ export const parseCartId = (gid: string): CartCredentials | null => {
 };
 const hashKey = (key: string) => createHash("sha256").update(key).digest("hex");
 export const cartGid = ({ token, key }: CartCredentials) => `gid://shopify/Cart/${token}?key=${key}`;
+export const deliveryAddressGid = (token: string) => `gid://shopify/CartSelectableAddress/${token}`;
 export const lineGid = (token: string, id: string) => `gid://shopify/CartLine/${id}?cart=${token}`;
 
 export function lineUuid(gid: string | null | undefined, token: string) {
@@ -144,13 +157,14 @@ function toCountryCode(value: string): string | null {
   return countryCodes.get(trimmed.toLowerCase()) ?? null;
 }
 
-/** A delivery address from either place the Storefront API takes one: buyerIdentity.deliveryAddressPreferences or cart.delivery.addresses (both MailingAddressInput). */
+/** Normalize country names and region codes for both cart address input forms. */
 function readAddress(input: unknown, field: string[]): DeliveryAddress | UserError {
   const raw = (input ?? {}) as Record<string, unknown>;
-  const countryCode = typeof raw.country === "string" ? toCountryCode(raw.country) : null;
+  const country = raw.countryCode ?? raw.country;
+  const countryCode = typeof country === "string" ? toCountryCode(country) : null;
   if (!countryCode) return userError(field, "The delivery address needs a country.", "ADDRESS_FIELD_IS_REQUIRED");
   const text = (value: unknown) => (typeof value === "string" && value ? value.slice(0, 255) : null);
-  const province = text(raw.province);
+  const province = text(raw.provinceCode ?? raw.province);
   // The checkout page's phone rule (consent.ts isPhone), as at every other door.
   const phone = typeof raw.phone === "string" ? raw.phone.trim() : "";
   if (phone && !isPhone(phone)) return userError([...field, "phone"], "The phone number is not a phone number (at least 7 digits).");
@@ -163,15 +177,57 @@ function readAddress(input: unknown, field: string[]): DeliveryAddress | UserErr
   };
 }
 
-function setAddresses(cart: CartRow, entries: unknown[], pick: (entry: unknown) => unknown, field: string[]): UserError | undefined {
-  if (entries.length > 1) return userError(field, "Only one delivery address is supported.", "TOO_MANY_DELIVERY_ADDRESSES");
+function setDestination(cart: CartRow, address: DeliveryAddress | null) {
+  const previous = cart.deliveryAddress;
+  if (!address || !previous || address.countryCode !== previous.countryCode || address.provinceCode !== previous.provinceCode ||
+      address.zip !== previous.zip || address.city !== previous.city || address.address1 !== previous.address1 || address.address2 !== previous.address2) {
+    cart.selectedDeliveryOptions = null;
+  }
+  cart.deliveryAddress = address;
+}
+
+const tooManyAddresses = (field: string[]) => userError(field, "Only one delivery address is supported.", "TOO_MANY_DELIVERY_ADDRESSES");
+const invalidAddressId = (field: string[]) => userError(field, "Invalid delivery address ID.", "INVALID_DELIVERY_ADDRESS_ID");
+
+function setSelectableAddress(cart: CartRow, entries: SelectableAddress[], field: string[], update = false): UserError | undefined {
+  if (entries.length > 1) return tooManyAddresses(field);
   if (!entries.length) {
-    cart.deliveryAddress = null;
+    if (update) return userError(field, "Give a delivery address to update.", "MINIMUM_NOT_MET");
+    setDestination(cart, null);
     return;
   }
-  const address = readAddress(pick(entries[0]), [...field, "0"]);
+  const entry = entries[0];
+  const at = [...field, "0"];
+  // The cart persists one selected destination. Never silently turn a saved, unselected
+  // or one-time address into a normal checkout destination.
+  if (entry.selected === false) return userError([...at, "selected"], "This cart requires the delivery address to be selected.");
+  if (entry.oneTimeUse) return userError([...at, "oneTimeUse"], "One-time delivery addresses are unavailable.");
+  if (entry.address?.copyFromCustomerAddressId != null) {
+    return userError([...at, "address", "copyFromCustomerAddressId"], "Enter the delivery address directly.", "INVALID_DELIVERY_ADDRESS_ID");
+  }
+  const path = [...at, "address", "deliveryAddress"];
+  const merged = { ...(update ? cart.deliveryAddress : null), ...entry.address?.deliveryAddress };
+  for (const [key, value] of Object.entries(merged)) {
+    if (value && value.length > 255) return userError([...path, key], "Address fields cannot exceed 255 characters.", "ADDRESS_FIELD_IS_TOO_LONG");
+  }
+  if (!merged.countryCode) return userError([...path, "countryCode"], "The delivery address needs a country.", "ADDRESS_FIELD_IS_REQUIRED");
+  const address = readAddress(merged, path);
   if ("message" in address) return address;
-  cart.deliveryAddress = address;
+  if (entry.validationStrategy === "STRICT") {
+    const [error] = validateAddress({
+      address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null,
+      company: address.company ?? null, countryCode: address.countryCode, firstName: address.firstName ?? null,
+      lastName: address.lastName ?? null, phoneNumber: address.phone ?? null, zip: address.zip ?? null, zoneCode: address.provinceCode ?? null,
+    }, { requireZone: true });
+    if (error) {
+      const name = error.field[1];
+      const key = name === "zoneCode" ? "provinceCode" : name === "phoneNumber" ? "phone" : name;
+      const code = error.code.endsWith("_MISSING") ? "ADDRESS_FIELD_IS_REQUIRED"
+        : error.code === "CONTAINS_HTML_TAGS" ? "ADDRESS_FIELD_CONTAINS_HTML_TAGS" : "ADDRESS_FIELD_DOES_NOT_MATCH_EXPECTED_PATTERN";
+      return userError([...path, key], error.message, code);
+    }
+  }
+  setDestination(cart, address);
 }
 
 function applyBuyer(cart: CartRow, input: Buyer, field: string[]): UserError | undefined {
@@ -183,8 +239,11 @@ function applyBuyer(cart: CartRow, input: Buyer, field: string[]): UserError | u
   }
   if (input.deliveryAddressPreferences != null) {
     if (!Array.isArray(input.deliveryAddressPreferences)) return userError([...field, "deliveryAddressPreferences"], "Invalid delivery address preferences.");
-    const error = setAddresses(cart, input.deliveryAddressPreferences, (entry) => (entry as { deliveryAddress?: unknown }).deliveryAddress, [...field, "deliveryAddressPreferences"]);
-    if (error) return error;
+    if (input.deliveryAddressPreferences.length > 1) return tooManyAddresses([...field, "deliveryAddressPreferences"]);
+    const entry = input.deliveryAddressPreferences[0] as { deliveryAddress?: unknown } | undefined;
+    const address = entry ? readAddress(entry.deliveryAddress, [...field, "deliveryAddressPreferences", "0"]) : null;
+    if (address && "message" in address) return address;
+    setDestination(cart, address);
   }
   // Emails are stored lowercase: the table refuses anything else.
   if (input.email !== undefined) {
@@ -218,9 +277,9 @@ function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[
       }
       const buyerError = input.buyerIdentity && applyBuyer(cart, input.buyerIdentity, ["input", "buyerIdentity"]);
       if (buyerError) return buyerError;
-      const addresses = (input.delivery as { addresses?: unknown[] } | null | undefined)?.addresses;
+      const addresses = input.delivery?.addresses;
       if (addresses) {
-        const error = setAddresses(cart, addresses, (entry) => ((entry as { address?: { deliveryAddress?: unknown } }).address ?? {}).deliveryAddress, ["input", "delivery", "addresses"]);
+        const error = setSelectableAddress(cart, addresses, ["input", "delivery", "addresses"]);
         if (error) return error;
       }
       cart.note = input.note ?? null;
@@ -257,6 +316,23 @@ function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[
       break;
     case "giftCards":
       // Decided in writeCart, which can read the cards.
+      break;
+    case "addressesAdd":
+      if (!change.addresses.length) return userError(["addresses"], "Give a delivery address to add.", "MINIMUM_NOT_MET");
+      if (cart.deliveryAddress) return tooManyAddresses(["addresses"]);
+      return setSelectableAddress(cart, change.addresses, ["addresses"]);
+    case "addressesReplace":
+      return setSelectableAddress(cart, change.addresses, ["addresses"]);
+    case "addressesUpdate":
+      if (change.addresses.length && (!cart.deliveryAddress || inboundGid(change.addresses[0].id) !== deliveryAddressGid(cart.token))) {
+        return invalidAddressId(["addresses", "0", "id"]);
+      }
+      return setSelectableAddress(cart, change.addresses, ["addresses"], true);
+    case "addressesRemove":
+      if (!change.addressIds.length) return userError(["addressIds"], "Give a delivery address to remove.", "MINIMUM_NOT_MET");
+      if (change.addressIds.length > 1) return tooManyAddresses(["addressIds"]);
+      if (!cart.deliveryAddress || inboundGid(change.addressIds[0]) !== deliveryAddressGid(cart.token)) return invalidAddressId(["addressIds", "0"]);
+      setDestination(cart, null);
       break;
     case "deliveryOptions":
       // Decided in writeCart, against the groups the cart is priced into.

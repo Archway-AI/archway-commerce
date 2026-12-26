@@ -9,7 +9,7 @@ import { sumMinor } from "../money/money.ts";
 import { checkoutChargeOf } from "../subscriptions/checkout.ts";
 import { checkoutChargeOf as depositOf, presentTerms, termsOf } from "../subscriptions/deferred.ts";
 import { allocationNode } from "../subscriptions/storefront.ts";
-import { cartGid, lineGid, readCart, writeCart, writeCartMetafields } from "./cart.ts";
+import { cartGid, deliveryAddressGid, lineGid, readCart, writeCart, writeCartMetafields } from "./cart.ts";
 import { cartDeliveryGroups, pickedShippingMinor } from "./delivery-groups.ts";
 import { cartMetafieldName, validateCartMetafields, type CartMetafieldInput } from "./metafields.ts";
 import type { CartChange, CartSnapshot, CreateInput } from "./cart.ts";
@@ -232,7 +232,7 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
     };
   });
   const deliveryAddresses = address ? [{
-    __typename: "CartSelectableAddress", id: `gid://shopify/CartSelectableAddress/${credentials.token}`, selected: true, oneTimeUse: false,
+    __typename: "CartSelectableAddress", id: deliveryAddressGid(credentials.token), selected: true, oneTimeUse: false,
     address: { __typename: "CartDeliveryAddress", ...cartDeliveryAddress(address) },
   }] : [];
 
@@ -299,20 +299,21 @@ type PageArgs = { first?: number | null; last?: number | null; after?: string | 
 const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
 const countryName = (code: string) => { try { return regionNames.of(code) ?? code; } catch { return code; } };
 
-/** A stored delivery address as Shopify's MailingAddress. Only fields the buyer gave are filled; the rest are null. */
-const mailingAddress = (address: DeliveryAddress) => ({
-  address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null, company: address.company ?? null,
-  firstName: address.firstName ?? null, lastName: address.lastName ?? null, phone: address.phone ?? null, zip: address.zip ?? null,
-  country: countryName(address.countryCode), countryCode: address.countryCode, countryCodeV2: address.countryCode,
-  province: address.provinceCode ?? null, provinceCode: address.provinceCode ?? null,
-  name: [address.firstName, address.lastName].filter(Boolean).join(" ") || null, formatted: [], formattedArea: null, latitude: null, longitude: null,
-});
+function cartDeliveryAddress(address: DeliveryAddress) {
+  const name = [address.firstName, address.lastName].filter(Boolean).join(" ") || null;
+  const country = countryName(address.countryCode);
+  const locality = [address.city, [address.provinceCode, address.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+  return {
+    ...address, name, latitude: null, longitude: null,
+    formattedArea: [address.city, address.provinceCode, country].filter(Boolean).join(", "),
+    formatted: (args: { withCompany?: boolean | null; withName?: boolean | null }) => [
+      args.withName ? name : null, args.withCompany === false ? null : address.company, address.address1, address.address2, locality, country,
+    ].filter(Boolean),
+  };
+}
 
-const cartDeliveryAddress = (address: DeliveryAddress) => ({
-  address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null, company: address.company ?? null,
-  countryCode: address.countryCode, firstName: address.firstName ?? null, lastName: address.lastName ?? null, phone: address.phone ?? null,
-  provinceCode: address.provinceCode ?? null, zip: address.zip ?? null,
-  name: [address.firstName, address.lastName].filter(Boolean).join(" ") || null, formatted: [], formattedArea: null, latitude: null, longitude: null,
+const mailingAddress = (address: DeliveryAddress) => ({
+  ...cartDeliveryAddress(address), country: countryName(address.countryCode), countryCodeV2: address.countryCode, province: address.provinceCode ?? null,
 });
 
 function connection<T extends { id: string }>(items: T[], args: PageArgs, what: string) {
@@ -431,6 +432,14 @@ export const cartResolvers = {
       mutate({ kind: "note", note }, ctx, cartId),
     cartAttributesUpdate: (_parent, { cartId, attributes }: Args<"attributes">, ctx) =>
       mutate({ kind: "attributes", attributes }, ctx, cartId),
+    cartDeliveryAddressesAdd: (_parent, { cartId, addresses }: Args<"addressesAdd">, ctx) =>
+      mutate({ kind: "addressesAdd", addresses }, ctx, cartId),
+    cartDeliveryAddressesReplace: (_parent, { cartId, addresses }: Args<"addressesReplace">, ctx) =>
+      mutate({ kind: "addressesReplace", addresses }, ctx, cartId),
+    cartDeliveryAddressesUpdate: (_parent, { cartId, addresses }: Args<"addressesUpdate">, ctx) =>
+      mutate({ kind: "addressesUpdate", addresses }, ctx, cartId),
+    cartDeliveryAddressesRemove: (_parent, { cartId, addressIds }: Args<"addressesRemove">, ctx) =>
+      mutate({ kind: "addressesRemove", addressIds }, ctx, cartId),
     cartSelectedDeliveryOptionsUpdate: (_parent, { cartId, selectedDeliveryOptions }: Args<"deliveryOptions">, ctx) =>
       mutate({ kind: "deliveryOptions", selectedDeliveryOptions }, ctx, cartId),
   },
