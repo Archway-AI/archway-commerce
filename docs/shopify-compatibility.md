@@ -16,7 +16,10 @@ Use one or more Shopify GraphQL introspection JSON files for the version you tar
 node scripts/compare-shopify-operations.ts --admin admin.json --storefront storefront.json --customer customer-account.json
 ```
 
-The report compares active queries and mutations against the handlers registered before the server adds permission and cost checks. A match requires the same return type, active arguments, argument types and defaults. `changed` lists signature differences. `missing` lists operations without a local handler. `outsideTarget` includes deprecated and local-only handlers. Compare the nested fields and run your actual workflows separately. A matching signature alone cannot verify permissions, persistence or provider behavior.
+The report compares active queries and mutations against the handlers registered before the server adds permission and cost checks. A match requires the same return type, active arguments, argument types and defaults. `changed` lists signature differences. `missing` lists operations without a local handler. `outsideTarget` includes deprecated and local-only handlers.
+Add `--nested` to check each matching operation through its reachable input and output types. The command follows object fields, arguments, input defaults, enum values and abstract types. `nested.gaps` gives one affected path per operation. A missing field can hide another gap farther down the same path, so repeat the comparison after fixing it.
+
+A clear result means the active fields were present in the schema. To check behavior, send the selection to the local endpoint, verify scopes, persist a change and read it back. Test payment and fulfillment integrations separately.
 
 ## Storefront and checkout
 
