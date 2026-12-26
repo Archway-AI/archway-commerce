@@ -219,6 +219,32 @@ fn the_most_specific_zone_wins_and_regions_are_matched() {
 }
 
 #[test]
+fn the_same_regional_zone_prices_rival_offers_and_the_discounted_cart() {
+    let ship = json!({ "id": "ship", "method": "code", "code": "SHIP", "kind": "free_shipping", "class": "shipping" });
+    let mut r = request(vec![line("a", 1, 1100)], &["SAVE", "SHIP"], vec![fixed("SAVE", 200, "USD"), ship]);
+    let mut small = rate("small", "price", 700);
+    small["max_subtotal_minor"] = json!("999");
+    let mut large = rate("large", "price", 100);
+    large["min_subtotal_minor"] = json!("1000");
+    r["destination"] = json!({ "country": "us", "region": "US-ca" });
+    r["shipping"] = json!({ "zones": [
+        zone("country", &["US"], &[], vec![rate("default", "flat", 950)]),
+        zone("west", &["US"], &["or", "ca"], vec![small, large]),
+    ]});
+
+    let out = ok(&r);
+    assert_eq!(minor(&out["discount_minor"]), 200, "the order discount beats waiving a 100 rate");
+    assert_eq!(out["shipping"]["selected_id"], "small");
+    assert_eq!(minor(&out["shipping_minor"]), 700, "the discounted subtotal is 900");
+
+    r["shipping"]["zones"][1]["rates"][1]["amount_minor"] = json!("300");
+    let out = ok(&r);
+    assert_eq!(minor(&out["discount_minor"]), 0, "waiving a 300 rate beats the order discount");
+    assert_eq!(out["shipping"]["selected_id"], "large");
+    assert_eq!(minor(&out["shipping_discount_minor"]), 300);
+}
+
+#[test]
 fn a_destination_no_zone_covers_has_no_rates() {
     let cfg = json!({ "zones": [zone("us", &["US"], &[], vec![rate("n", "flat", 900)])] });
     let out = shipped(vec![line("a", 1, 1000)], cfg, "DE", None);

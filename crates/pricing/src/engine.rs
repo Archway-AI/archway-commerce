@@ -21,6 +21,7 @@
 //! (the biggest is two i64 values multiplied, which is under 2^127).
 
 use crate::model::*;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -204,31 +205,20 @@ fn allocate(lines: &mut [L], eligible: &[usize], amount: i128, cand: usize) {
     }
 }
 
-fn region_key(country: &str, region: &str) -> String {
-    let (country, region) = (country.to_uppercase(), region.to_uppercase());
-    if region.contains('-') { region } else { format!("{country}-{region}") }
+fn matches_region(country: &str, destination: &str, code: &str) -> bool {
+    let expected = if code.contains('-') {
+        destination
+    } else if let Some(local) = destination.strip_prefix(country).and_then(|s| s.strip_prefix('-')) {
+        local
+    } else {
+        return false;
+    };
+    if code.is_ascii() { code.eq_ignore_ascii_case(expected) } else { code.to_uppercase() == expected }
 }
 
-struct Option_ {
-    rate: Rate,
-    amount: i128,
-    free: bool,
-}
-
-fn shipping_options(config: &ShippingConfig, destination: Option<&Destination>, weight: i128, basis: i128) -> Vec<Option_> {
-    let fits = |rate: &Rate| {
-        rate.min_weight_grams.is_none_or(|m| weight >= m as i128)
-            && rate.max_weight_grams.is_none_or(|m| weight <= m as i128)
-            && rate.min_subtotal_minor.is_none_or(|m| basis >= m.0 as i128)
-            && rate.max_subtotal_minor.is_none_or(|m| basis <= m.0 as i128)
-    };
-    let priced = |rate: &Rate| {
-        let free = rate.free_over_minor.is_some_and(|t| basis >= t.0 as i128);
-        Option_ { rate: rate.clone(), amount: if free { 0 } else { rate.amount_minor.0 as i128 }, free }
-    };
-    let mut out: Vec<Option_> = vec![];
+fn delivery_rates<'a>(config: &'a ShippingConfig, destination: Option<&Destination>) -> Cow<'a, [Rate]> {
     if config.zones.is_empty() {
-        let rate = Rate {
+        return Cow::Owned(vec![Rate {
             id: "standard".into(),
             name: "Standard shipping".into(),
             kind: RateKind::Flat,
@@ -239,11 +229,14 @@ fn shipping_options(config: &ShippingConfig, destination: Option<&Destination>, 
             min_subtotal_minor: None,
             max_subtotal_minor: None,
             free_over_minor: None,
-        };
-        out.push(priced(&rate));
-    } else if let Some(dest) = destination {
+        }]);
+    }
+    if let Some(dest) = destination {
         let country = dest.country.to_uppercase();
-        let region = dest.region.as_deref().filter(|r| !r.is_empty()).map(|r| region_key(&country, r));
+        let region = dest.region.as_deref().filter(|r| !r.is_empty()).map(|r| {
+            let region = r.to_uppercase();
+            if region.contains('-') { region } else { format!("{country}-{region}") }
+        });
         // The most specific zone wins: a listed region, then a listed country, then the rest of the world.
         let mut best: Option<(u8, &Zone)> = None;
         for zone in &config.zones {
@@ -251,7 +244,7 @@ fn shipping_options(config: &ShippingConfig, destination: Option<&Destination>, 
             let rest = zone.countries.iter().any(|c| c == "*");
             let score = if zone.regions.is_empty() {
                 if by_country { 2 } else if rest { 1 } else { continue }
-            } else if by_country && region.as_ref().is_some_and(|r| zone.regions.iter().any(|z| region_key(&country, z) == *r)) {
+            } else if by_country && region.as_ref().is_some_and(|r| zone.regions.iter().any(|z| matches_region(&country, r, z))) {
                 3
             } else {
                 continue;
@@ -265,15 +258,39 @@ fn shipping_options(config: &ShippingConfig, destination: Option<&Destination>, 
             }
         }
         if let Some((_, zone)) = best {
-            let mut rates: Vec<&Rate> = zone.rates.iter().filter(|r| r.kind != RateKind::Pickup && fits(r)).collect();
-            rates.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
-            out.extend(rates.into_iter().map(priced));
+            return Cow::Borrowed(&zone.rates);
         }
     }
-    let mut pickup: Vec<&Rate> = config.pickup.iter().filter(|r| fits(r)).collect();
-    pickup.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
-    out.extend(pickup.into_iter().map(priced));
-    out
+    Cow::Borrowed(&[])
+}
+
+struct ShippingRates<'a> {
+    delivery: Cow<'a, [Rate]>,
+    pickup: &'a [Rate],
+    weight: i128,
+}
+
+struct QuotedRate<'a> {
+    rate: &'a Rate,
+    pickup: bool,
+    amount: i128,
+    free: bool,
+}
+
+impl ShippingRates<'_> {
+    fn quotes(&self, basis: i128) -> impl Iterator<Item = QuotedRate<'_>> {
+        let delivery = self.delivery.iter().filter(|r| r.kind != RateKind::Pickup).map(|r| (false, r));
+        let pickup = self.pickup.iter().map(|r| (true, r));
+        delivery.chain(pickup).filter(move |(_, rate)| {
+            rate.min_weight_grams.is_none_or(|m| self.weight >= m as i128)
+                && rate.max_weight_grams.is_none_or(|m| self.weight <= m as i128)
+                && rate.min_subtotal_minor.is_none_or(|m| basis >= m.0 as i128)
+                && rate.max_subtotal_minor.is_none_or(|m| basis <= m.0 as i128)
+        }).map(move |(pickup, rate)| {
+            let free = rate.free_over_minor.is_some_and(|t| basis >= t.0 as i128);
+            QuotedRate { rate, pickup, amount: if free { 0 } else { rate.amount_minor.0 as i128 }, free }
+        })
+    }
 }
 
 fn to_minor(value: i128, what: &str) -> R<Minor> {
@@ -393,14 +410,16 @@ pub fn price(req: &Request) -> R<Response> {
         cands.push(Cand::new(Some(def), None));
     }
 
-    let weight: i128 = lines.iter().filter(|l| l.src.requires_shipping).map(|l| l.qty * l.src.weight_grams as i128).sum();
     let any_ships = lines.iter().any(|l| l.src.requires_shipping);
-    let cheapest_before = req
-        .shipping
-        .as_ref()
-        .filter(|_| any_ships)
-        .map(|cfg| shipping_options(cfg, req.destination.as_ref(), weight, subtotal))
-        .and_then(|opts| opts.iter().map(|o| o.amount).min())
+    // Discounts change the subtotal, but the destination and shipping weight stay fixed.
+    let rates = req.shipping.as_ref().filter(|_| any_ships).map(|cfg| ShippingRates {
+        delivery: delivery_rates(cfg, req.destination.as_ref()),
+        pickup: &cfg.pickup,
+        weight: lines.iter().filter(|l| l.src.requires_shipping).map(|l| l.qty * l.src.weight_grams as i128).sum(),
+    });
+    let cheapest_before = rates.as_ref()
+        .filter(|_| cands.iter().any(|c| c.def.is_some_and(|d| d.kind == Kind::FreeShipping)))
+        .and_then(|rates| rates.quotes(subtotal).map(|q| q.amount).min())
         .unwrap_or(0);
 
     for cand in &mut cands {
@@ -464,18 +483,19 @@ pub fn price(req: &Request) -> R<Response> {
     let mut shipping = ShippingResult { required: any_ships, covered: true, selected_id: None, options: vec![] };
     let mut shipping_minor: i128 = 0;
     let mut shipping_discount: i128 = 0;
-    if let (Some(cfg), true) = (req.shipping.as_ref(), any_ships) {
-        let priced = shipping_options(cfg, req.destination.as_ref(), weight, item_total);
+    if let Some(rates) = &rates {
+        let mut priced: Vec<_> = rates.quotes(item_total).collect();
+        priced.sort_by_key(|q| (q.pickup, q.rate.position, &q.rate.id));
         shipping.covered = !priced.is_empty();
         // The default option is the cheapest one that ships; local pickup is the default only when nothing else is offered, so a free pickup
         // rate does not make every order free of shipping until the shopper changes it.
-        let mut best: Option<(bool, i128, i64, String)> = None;
+        let mut best: Option<(bool, i128, i64, &str)> = None;
         for opt in &priced {
             let free_by = applied_free.iter().copied().find(|&i| {
                 cands[i].def.and_then(|d| d.max_shipping_minor).is_none_or(|m| opt.amount <= m.0 as i128)
             });
             let discounted = if free_by.is_some() { 0 } else { opt.amount };
-            let key = (opt.rate.kind == RateKind::Pickup, discounted, opt.rate.position, opt.rate.id.clone());
+            let key = (opt.rate.kind == RateKind::Pickup, discounted, opt.rate.position, opt.rate.id.as_str());
             if best.as_ref().is_none_or(|b| key < *b) {
                 best = Some(key);
             }
@@ -492,7 +512,7 @@ pub fn price(req: &Request) -> R<Response> {
             let chosen_opt = priced.iter().find(|o| o.rate.id == id).expect("the best option is one of the options");
             shipping_minor = discounted;
             shipping_discount = chosen_opt.amount - discounted;
-            shipping.selected_id = Some(id);
+            shipping.selected_id = Some(id.to_owned());
             if shipping_discount > 0
                 && let Some(i) = applied_free.iter().copied().find(|&i| {
                     cands[i].def.and_then(|d| d.max_shipping_minor).is_none_or(|m| chosen_opt.amount <= m.0 as i128)
