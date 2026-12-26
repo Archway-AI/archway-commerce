@@ -71,7 +71,10 @@ try {
   await t.db.insert(collections).values({ orgId: shop.orgId, id: colId, legacyId: 9201n, handle: "contract-col", title: "Contract Collection" });
   await t.db.insert(collectionProducts).values({ orgId: shop.orgId, collectionId: colId, productId: prod.id, position: 0 });
 
+  // Hold only the cost clock still during a request. A slow database must not refill its bucket between reserve and finish.
+  let costClock = 0;
   const app = await createApp(t.db, fakeDeps(stripe), {
+    adminGraphql: { cost: { now: () => costClock } },
     admin: adminDepsFromEnv({}), outbox: outboxDepsFromEnv({}), email: emailDepsFromEnv({}),
     events: { key: "contract-webhook-key-not-a-secret", allowInsecure: false, shopDomain: "contract-store.myshopify.com", inline: false },
   });
@@ -389,6 +392,7 @@ try {
   });
 
   await check("cost extension tracks requested/actual/bucket", async () => {
+    costClock += 20_000; // 100 points per second restores a full 2,000-point bucket.
     const r = await client.request("{ products(first: 20) { nodes { id title } } }");
     assert.equal(r.errors, undefined);
     const cost = r.extensions?.cost;
@@ -396,7 +400,8 @@ try {
     assert.ok(cost.actualQueryCost != null && cost.actualQueryCost < cost.requestedQueryCost, `expected actual < requested, got ${JSON.stringify(cost)}`);
     assert.equal(cost.throttleStatus?.maximumAvailable, 2000);
     assert.equal(cost.throttleStatus?.restoreRate, 100);
-    assert.ok((cost.throttleStatus?.currentlyAvailable ?? 2000) < 2000);
+    assert.ok(cost.actualQueryCost > 0);
+    assert.equal(cost.throttleStatus?.currentlyAvailable, 2000 - cost.actualQueryCost);
   });
 
   await check("invalid token rejected with 401", async () => {
