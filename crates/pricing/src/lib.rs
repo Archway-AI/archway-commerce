@@ -1,11 +1,11 @@
 //! Archway Commerce pricing engine.
 //!
 //! Pure functions over plain data: no clock, no I/O, no floating point. Money is an integer count of minor units.
-//! Both operations take JSON bytes in and return JSON bytes through the Wasm ABI:
+//! All operations take JSON bytes in and return JSON bytes through the Wasm ABI:
 //!
 //! * `alloc(len) -> ptr`: reserves `len` bytes in the module's memory for the caller to write a request into.
-//! * `dealloc(ptr, len)`: gives a buffer back, whether the caller made it with `alloc` or received it from either operation.
-//! * `price(ptr, len) -> ptr` and `allocate_refund(ptr, len) -> ptr`: reads the UTF-8 JSON request at `ptr` (and frees it), and returns a buffer that holds
+//! * `dealloc(ptr, len)`: gives a buffer back, whether the caller made it with `alloc` or received it from an operation.
+//! * `price`, `price_cart` and `allocate_refund` read the UTF-8 JSON request at `(ptr, len)`, free it and return a pointer to a buffer that holds
 //!   a 4-byte little-endian length followed by that many bytes of UTF-8 JSON. Free it with `dealloc(ptr, 4 + length)`.
 //!
 //! The answer is `{"error":{"code":..,"message":..}}` when the request is refused, and the response otherwise. `price` never traps on bad input.
@@ -18,14 +18,63 @@ use model::{ErrorBody, Output, Request};
 
 /// JSON request in, JSON response out.
 pub fn run(input: &[u8]) -> Vec<u8> {
-    let out = match serde_json::from_slice::<Request>(input) {
+    serde_json::to_vec(&price_output(input)).expect("a response is always serializable")
+}
+
+fn price_output(input: &[u8]) -> Output {
+    match serde_json::from_slice::<Request>(input) {
         Err(e) => Output::Err { error: ErrorBody { code: "INVALID_REQUEST", message: e.to_string() } },
         Ok(request) => match engine::price(&request) {
             Ok(response) => Output::Ok(Box::new(response)),
             Err(f) => Output::Err { error: ErrorBody { code: f.code, message: f.message } },
         },
+    }
+}
+
+// Serialize a borrowed iterator as a JSON array without allocating another vector for each row.
+struct Rows<I>(I);
+
+impl<I> serde::Serialize for Rows<I>
+where
+    I: Iterator + Clone,
+    I::Item: serde::Serialize,
+{
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.clone())
+    }
+}
+
+// Keep the named price ABI for external callers. The paired TypeScript client in src/pricing/engine.ts
+// reads these fields in order, so repeated rows only carry their values.
+fn cart(input: &[u8]) -> Vec<u8> {
+    let output = price_output(input);
+    let Output::Ok(result) = &output else {
+        return serde_json::to_vec(&output).expect("serializable error");
     };
-    serde_json::to_vec(&out).expect("a response is always serializable")
+    let model::Response {
+        engine_version, currency, subtotal_minor, discount_minor, shipping_minor, shipping_discount_minor,
+        subtotal_net_minor, shipping_net_minor, tax_minor, total_minor, gift_card_minor, payable_minor,
+        gift_cards, lines, discounts, shipping, tax,
+    } = result.as_ref();
+    let totals = (
+        subtotal_minor, discount_minor, shipping_minor, shipping_discount_minor, subtotal_net_minor,
+        shipping_net_minor, tax_minor, total_minor, gift_card_minor, payable_minor,
+    );
+    let lines = Rows(lines.iter().map(|line| {
+        let model::LineResult {
+            id, quantity, unit_minor, list_minor, compare_at_minor, sale_applied, subtotal_minor, total_minor, allocations,
+        } = line;
+        let allocations = Rows(allocations.iter().map(|model::Allocation { discount_id, amount_minor }| (discount_id, amount_minor)));
+        (id, quantity, unit_minor, list_minor, compare_at_minor, sale_applied, subtotal_minor, total_minor, allocations)
+    }));
+    let discounts = Rows(discounts.iter().map(|d| {
+        let model::DiscountResult {
+            id, code, title, method, kind, class, applicable, reason, amount_minor, shipping_amount_minor, basis_points, value_amount_minor,
+        } = d;
+        (id, code, title, method, kind, class, applicable, reason, amount_minor, shipping_amount_minor, basis_points, value_amount_minor)
+    }));
+    serde_json::to_vec(&(engine_version, currency, totals, gift_cards, lines, discounts, shipping, tax))
+        .expect("serializable cart")
 }
 
 #[unsafe(no_mangle)]
@@ -45,6 +94,13 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn price(ptr: *mut u8, len: usize) -> *mut u8 {
     unsafe { respond(ptr, len, run) }
+}
+
+/// # Safety
+/// The input buffer follows the same ownership contract as `price`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn price_cart(ptr: *mut u8, len: usize) -> *mut u8 {
+    unsafe { respond(ptr, len, cart) }
 }
 
 /// # Safety

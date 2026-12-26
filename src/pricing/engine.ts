@@ -1,7 +1,7 @@
 // The pricing engine, as TypeScript sees it: crates/pricing built to Wasm (engine.wasm, committed beside this file; rebuild it with
 // scripts/build-pricing-wasm.sh, and src/pricing/engine.test.ts fails when the two disagree).
 //
-// The caller writes a JSON request into Wasm memory (`alloc`), calls `price` or `allocate_refund`,
+// The caller writes a JSON request into Wasm memory (`alloc`), calls `price_cart` or `allocate_refund`,
 // and reads back a 4-byte little-endian length and that many bytes of JSON (`dealloc` frees both). Money crosses as decimal strings;
 // this file turns bigint into those strings and back, and snake_case into camelCase and back, so the rest of the code sees plain
 // camelCase objects with bigint money. Every field that ends in `Minor` is money.
@@ -182,10 +182,8 @@ export class PricingError extends RangeError {
 }
 
 // ---- wire codec --------------------------------------------------------------------------------------------------------------------------
-// The request is encoded field by field in the caller's own key order, so the bytes are what a plain recursive snake_case copy gives; keys are
-// renamed through a table instead of a regular expression per key. The response is decoded by one function per crate struct
-// (crates/pricing/src/model.rs), which reads the fields the crate writes, in the order it writes them. An object whose keys are not exactly
-// those (a crate change, an error body) is decoded the generic way, field by field, so an unknown field still arrives in camelCase.
+// Named JSON keeps caller key order and the public price ABI. The cart and refund paths can also
+// send complete structs as ordered arrays. Money uses decimal strings in both formats.
 
 const snake = (key: string) => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 const camel = (key: string) => key.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -210,7 +208,18 @@ function put(target: Record<string, unknown>, key: string, value: unknown) {
   else target[key] = value;
 }
 
-function toWire(value: unknown): unknown {
+// Serde accepts Line fields in declaration order (crates/pricing/src/model.rs).
+// Leave partial or extended lines named to preserve defaults and unknown fields.
+const lineFields = [
+  "id", "quantity", "unitMinor", "compareAtMinor", "productId", "collectionIds", "requiresShipping",
+  "weightGrams", "scheduled", "giftCard", "discountable",
+];
+
+function cartLineWire(line: unknown) {
+  return exactly(line, lineFields) ? lineFields.map(key => toWire(line[key])) : toWire(line);
+}
+
+function toWire(value: unknown, compactLines = false): unknown {
   if (typeof value === "bigint") return value.toString();
   if (Array.isArray(value)) {
     const out = new Array(value.length);
@@ -221,7 +230,9 @@ function toWire(value: unknown): unknown {
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value)) {
       const v = (value as Record<string, unknown>)[key];
-      if (v !== undefined) put(out, snakeOf(key), toWire(v));
+      if (v === undefined) continue;
+      const cartLines = compactLines && key === "lines" && Array.isArray(v);
+      put(out, snakeOf(key), cartLines ? v.map(cartLineWire) : toWire(v));
     }
     return out;
   }
@@ -256,77 +267,14 @@ function exactly(value: unknown, fields: readonly string[]): value is Wire {
   for (const f of fields) if ((value as Wire)[f] === undefined) return false;
   return true;
 }
-/** A field that is not money: an object or array in it is decoded the generic way. */
-const plain = (value: unknown, key: string) => (value && typeof value === "object" ? fromWire(value, key) : value);
-const minor = (value: unknown, key: string) => (typeof value === "string" ? BigInt(value) : fromWire(value, key));
-const list = <T>(value: unknown, key: string, item: (v: unknown) => T) => {
-  if (!Array.isArray(value)) return plain(value, key);
-  const out = new Array<T>(value.length);
-  for (let i = 0; i < value.length; i++) out[i] = item(value[i]);
-  return out;
-};
-/** A decoder for one crate struct that leaves some fields out: each of `shapes` is its fields in the crate's order; anything else goes the generic way. */
-const shaped = <T>(key: string, shapes: readonly (readonly string[])[], typed: (w: Wire) => T) => (value: unknown): T | unknown => {
-  for (const fields of shapes) if (exactly(value, fields)) return typed(value);
-  return fromWire(value, key);
-};
-/** A decoder for one crate struct: `fields` in the crate's order; anything else goes the generic way. */
-const struct = <T>(fields: readonly string[], key: string, typed: (w: Wire) => T) => shaped(key, [fields], typed);
 
-const allocation = struct(["discount_id", "amount_minor"], "allocations", (w) => ({
-  discountId: plain(w.discount_id, "discountId"), amountMinor: minor(w.amount_minor, "amountMinor"),
-}));
-const lineResult = struct(["id", "quantity", "unit_minor", "list_minor", "compare_at_minor", "sale_applied", "subtotal_minor", "total_minor", "allocations"], "lines", (w) => ({
-  id: plain(w.id, "id"), quantity: plain(w.quantity, "quantity"), unitMinor: minor(w.unit_minor, "unitMinor"), listMinor: minor(w.list_minor, "listMinor"),
-  compareAtMinor: minor(w.compare_at_minor, "compareAtMinor"), saleApplied: plain(w.sale_applied, "saleApplied"), subtotalMinor: minor(w.subtotal_minor, "subtotalMinor"),
-  totalMinor: minor(w.total_minor, "totalMinor"), allocations: list(w.allocations, "allocations", allocation),
-}));
-const discountResult = struct(["id", "code", "title", "method", "kind", "class", "applicable", "reason", "amount_minor", "shipping_amount_minor", "basis_points", "value_amount_minor"], "discounts", (w) => ({
-  id: plain(w.id, "id"), code: plain(w.code, "code"), title: plain(w.title, "title"), method: plain(w.method, "method"), kind: plain(w.kind, "kind"),
-  class: plain(w.class, "class"), applicable: plain(w.applicable, "applicable"), reason: plain(w.reason, "reason"), amountMinor: minor(w.amount_minor, "amountMinor"),
-  shippingAmountMinor: minor(w.shipping_amount_minor, "shippingAmountMinor"), basisPoints: plain(w.basis_points, "basisPoints"),
-  valueAmountMinor: minor(w.value_amount_minor, "valueAmountMinor"),
-}));
-const giftCardResult = struct(["id", "applied_minor", "balance_after_minor"], "giftCards", (w) => ({
-  id: plain(w.id, "id"), appliedMinor: minor(w.applied_minor, "appliedMinor"), balanceAfterMinor: minor(w.balance_after_minor, "balanceAfterMinor"),
-}));
-const shippingOption = struct(["id", "title", "kind", "amount_minor", "discounted_minor", "free"], "options", (w) => ({
-  id: plain(w.id, "id"), title: plain(w.title, "title"), kind: plain(w.kind, "kind"), amountMinor: minor(w.amount_minor, "amountMinor"),
-  discountedMinor: minor(w.discounted_minor, "discountedMinor"), free: plain(w.free, "free"),
-}));
-const shippingResult = struct(["required", "covered", "selected_id", "options"], "shipping", (w) => ({
-  required: plain(w.required, "required"), covered: plain(w.covered, "covered"), selectedId: plain(w.selected_id, "selectedId"),
-  options: list(w.options, "options", shippingOption),
-}));
-const taxLine = struct(["title", "amount_minor", "basis_points"], "lines", (w) => ({
-  title: plain(w.title, "title"), amountMinor: minor(w.amount_minor, "amountMinor"), basisPoints: plain(w.basis_points, "basisPoints"),
-}));
-// Tax-inclusive answers carry `inclusive` on the tax and the two net amounts on the response; the crate leaves them out otherwise.
-const taxResult = shaped("tax", [["mode", "pending", "lines"], ["mode", "pending", "inclusive", "lines"]], (w) => ({
-  mode: plain(w.mode, "mode"), pending: plain(w.pending, "pending"), ...("inclusive" in w ? { inclusive: plain(w.inclusive, "inclusive") } : {}),
-  lines: list(w.lines, "lines", taxLine),
-}));
-const RESPONSE_HEAD = ["engine_version", "currency", "subtotal_minor", "discount_minor", "shipping_minor", "shipping_discount_minor"];
-const RESPONSE_TAIL = ["tax_minor", "total_minor", "gift_card_minor", "payable_minor", "gift_cards", "lines", "discounts", "shipping", "tax"];
-const response = shaped("", [[...RESPONSE_HEAD, ...RESPONSE_TAIL], [...RESPONSE_HEAD, "subtotal_net_minor", "shipping_net_minor", ...RESPONSE_TAIL]], (w) => ({
-  engineVersion: plain(w.engine_version, "engineVersion"), currency: plain(w.currency, "currency"), subtotalMinor: minor(w.subtotal_minor, "subtotalMinor"),
-  discountMinor: minor(w.discount_minor, "discountMinor"), shippingMinor: minor(w.shipping_minor, "shippingMinor"),
-  shippingDiscountMinor: minor(w.shipping_discount_minor, "shippingDiscountMinor"),
-  ...("subtotal_net_minor" in w ? { subtotalNetMinor: minor(w.subtotal_net_minor, "subtotalNetMinor"), shippingNetMinor: minor(w.shipping_net_minor, "shippingNetMinor") } : {}),
-  taxMinor: minor(w.tax_minor, "taxMinor"), totalMinor: minor(w.total_minor, "totalMinor"),
-  giftCardMinor: minor(w.gift_card_minor, "giftCardMinor"), payableMinor: minor(w.payable_minor, "payableMinor"),
-  giftCards: list(w.gift_cards, "giftCards", giftCardResult), lines: list(w.lines, "lines", lineResult), discounts: list(w.discounts, "discounts", discountResult),
-  shipping: shippingResult(w.shipping), tax: taxResult(w.tax),
-}));
-
-/** The codec priceRequest uses, exported for src/pricing/wire.test.ts, which holds it to the code it replaced. */
-export const wire = { encode: toWire, decode: (answer: unknown) => response(answer) };
+export const wire = { encode: (value: unknown) => toWire(value), decode: (answer: unknown) => fromWire(answer) };
 
 type Exports = {
   memory: WebAssembly.Memory;
   alloc(len: number): number;
   dealloc(ptr: number, len: number): void;
-  price(ptr: number, len: number): number;
+  price_cart(ptr: number, len: number): number;
   allocate_refund(ptr: number, len: number): number;
 };
 
@@ -335,7 +283,7 @@ let instance: Exports | undefined;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-function callEngine(operation: "price" | "allocate_refund", payload: unknown): unknown {
+function callEngine(operation: "price_cart" | "allocate_refund", payload: unknown): unknown {
   const wasm = (instance ??= new WebAssembly.Instance(compiled, {}).exports as unknown as Exports);
   let answer: unknown;
   try {
@@ -357,9 +305,57 @@ function callEngine(operation: "price" | "allocate_refund", payload: unknown): u
   return answer;
 }
 
+// Paired with cart() in crates/pricing/src/lib.rs.
+type CartLine = [
+  id: string, quantity: number, unit: string, list: string, compare: string | null, saleApplied: boolean,
+  subtotal: string, total: string, allocations: [discountId: string, amount: string][],
+];
+type CartDiscount = [
+  id: string | null, code: string | null, title: string, method: EngineDiscountResult["method"],
+  kind: DiscountKind | null, discountClass: DiscountClass | null, applicable: boolean, reason: DiscountRejection | null,
+  amount: string, shippingAmount: string, basisPoints: number | null, valueAmount: string | null,
+];
+type CartTotals = [
+  subtotal: string, discount: string, shipping: string, shippingDiscount: string, net: string | null,
+  shippingNet: string | null, tax: string, total: string, giftCard: string, payable: string,
+];
+type CartAnswer = [
+  engineVersion: string, currency: string, totals: CartTotals, giftCards: unknown[], lines: CartLine[],
+  discounts: CartDiscount[], shipping: unknown, tax: unknown,
+];
+
+function cartAnswer(request: EngineRequest): CartAnswer {
+  try {
+    return callEngine("price_cart", toWire(request, true)) as CartAnswer;
+  } catch (error) {
+    if (!(error instanceof PricingError) || error.code !== "INVALID_REQUEST") throw error;
+    // Serde includes a byte offset in parse errors. Diagnose malformed inputs against the public JSON layout.
+    return callEngine("price_cart", toWire(request)) as CartAnswer;
+  }
+}
+
 /** Runs the engine. Throws PricingError when the engine refuses the request. */
 export function priceRequest(request: EngineRequest): EngineResponse {
-  return response(callEngine("price", toWire(request))) as EngineResponse;
+  const [engineVersion, currency, totals, giftCards, lines, discounts, shipping, tax] = cartAnswer(request);
+  const [subtotal, discount, delivery, deliveryDiscount, net, deliveryNet, taxDue, total, giftCard, payable] = totals;
+  return {
+    engineVersion, currency, subtotalMinor: BigInt(subtotal), discountMinor: BigInt(discount), shippingMinor: BigInt(delivery),
+    shippingDiscountMinor: BigInt(deliveryDiscount),
+    ...(net === null || deliveryNet === null ? {} : { subtotalNetMinor: BigInt(net), shippingNetMinor: BigInt(deliveryNet) }),
+    taxMinor: BigInt(taxDue), totalMinor: BigInt(total), giftCardMinor: BigInt(giftCard), payableMinor: BigInt(payable),
+    giftCards: fromWire(giftCards) as EngineResponse["giftCards"],
+    lines: lines.map(([id, quantity, unit, list, compare, saleApplied, subtotal, total, allocations]) => ({
+      id, quantity, unitMinor: BigInt(unit), listMinor: BigInt(list), compareAtMinor: compare === null ? null : BigInt(compare),
+      saleApplied, subtotalMinor: BigInt(subtotal), totalMinor: BigInt(total),
+      allocations: allocations.map(([discountId, amount]) => ({ discountId, amountMinor: BigInt(amount) })),
+    })),
+    discounts: discounts.map(([id, code, title, method, kind, discountClass, applicable, reason, amount, shippingAmount, basisPoints, valueAmount]) => ({
+      id, code, title, method, kind, class: discountClass, applicable, reason, amountMinor: BigInt(amount),
+      shippingAmountMinor: BigInt(shippingAmount), basisPoints, valueAmountMinor: valueAmount === null ? null : BigInt(valueAmount),
+    })),
+    shipping: fromWire(shipping) as EngineResponse["shipping"],
+    tax: fromWire(tax) as EngineResponse["tax"],
+  };
 }
 
 export type RefundRequest = {

@@ -34,6 +34,30 @@ test("money crosses as bigint, and a request the engine refuses is a PricingErro
   assert.throws(() => priceRequest({ currency: "USD", now: 0, lines: [{ id: "a", quantity: 2_147_483_647, unitMinor: 9_000_000_000_000_000_000n }] }), (e: unknown) => e instanceof PricingError && e.code === "OVERFLOW");
 });
 
+test("complete cart lines and named lines agree across sales, offer eligibility and shipping", () => {
+  const line = {
+    id: "a", quantity: 2, unitMinor: 1499n, compareAtMinor: 1799n, productId: "shirt",
+    collectionIds: ["summer"], requiresShipping: true, weightGrams: 300, giftCard: false,
+    discountable: true, scheduled: [{ priceMinor: 999n, startsAt: 10, endsAt: null }],
+  };
+  const request: EngineRequest = {
+    currency: "USD", now: 11, lines: [line, { ...line, id: "b", discountable: false }],
+    discounts: [{
+      id: "sale", method: "automatic", kind: "percentage", class: "product",
+      basisPoints: 1000, appliesTo: "collections", collectionIds: ["summer"],
+    }],
+    destination: { country: "US" },
+    shipping: { zones: [{ id: "us", countries: ["US"], rates: [
+      { id: "heavy", name: "Heavy", kind: "weight", minWeightGrams: 1200, amountMinor: 550n },
+    ] }] },
+  };
+  const result = priceRequest(request);
+  const named = request.lines.map(({ giftCard, ...rest }) => rest);
+  assert.deepEqual(result, priceRequest({ ...request, lines: named }));
+  assert.deepEqual(result.lines.map(l => l.totalMinor), [1798n, 1998n]);
+  assert.equal(result.shippingMinor, 550n);
+});
+
 test("many calls in a row leave the module healthy", () => {
   for (let i = 0; i < 3000; i++) {
     const out = priceRequest({ currency: "USD", now: 1_700_000_000, lines: [{ id: "a", quantity: 1 + (i % 5), unitMinor: 199n }], shipping: { fallbackFlatMinor: 500n } });
