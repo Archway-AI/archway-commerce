@@ -21,7 +21,7 @@
 //! (the biggest is two i64 values multiplied, which is under 2^127).
 
 use crate::model::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashSet};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -81,42 +81,29 @@ fn half_up(numerator: i128, denominator: i128) -> i128 {
     (numerator + denominator / 2) / denominator
 }
 
-/// Index cart positions instead of scanning a long entitlement list once per line. A line can
-/// match several collections, but enters the allocation just once, in its original position.
+/// Keep cart order and match a line once, even when it belongs to several eligible collections.
+/// Index the offer, not the cart: collection membership can be large and often the first ID matches.
 fn matching_lines(scope: Scope, products: &[String], collections: &[String], lines: &[L]) -> Vec<usize> {
-    let eligible = lines.iter().enumerate().filter(|(_, line)| !line.src.gift_card && line.src.discountable);
-    let targets = if scope == Scope::Products { products } else { collections };
-    // Short lists cost less to scan than to index, especially on the Wasm checkout path.
-    if scope == Scope::All || lines.len() < 32 || targets.len() < 64 {
-        return eligible.filter(|(_, line)| match scope {
+    let targets = match scope {
+        Scope::All => &[][..],
+        Scope::Products => products,
+        Scope::Collections => collections,
+    };
+    // A linear scan costs less for small carts and short lists on the Wasm checkout path.
+    let index = (lines.len() >= 32 && targets.len() >= 64)
+        .then(|| targets.iter().collect::<HashSet<_>>());
+    let includes = |id: &String| match &index {
+        Some(ids) => ids.contains(id),
+        None => targets.contains(id),
+    };
+    let eligible = |line: &Line| {
+        !line.gift_card && line.discountable && match scope {
             Scope::All => true,
-            Scope::Products => products.contains(&line.src.product_id),
-            Scope::Collections => line.src.collection_ids.iter().any(|id| collections.contains(id)),
-        }).map(|(i, _)| i).collect();
-    }
-
-    let mut positions: HashMap<&str, Vec<usize>> = HashMap::with_capacity(lines.len());
-    for (i, line) in eligible {
-        if scope == Scope::Products {
-            positions.entry(&line.src.product_id).or_default().push(i);
-        } else {
-            for id in &line.src.collection_ids {
-                positions.entry(id).or_default().push(i);
-            }
+            Scope::Products => includes(&line.product_id),
+            Scope::Collections => line.collection_ids.iter().any(includes),
         }
-    }
-    let mut found = vec![false; lines.len()];
-    for id in targets {
-        if let Some(indices) = positions.remove(id.as_str()) {
-            for i in indices {
-                found[i] = true;
-            }
-            if positions.is_empty() {
-                break;
-            }
-        }
-    }
-    (0..lines.len()).filter(|&i| found[i]).collect()
+    };
+    (0..lines.len()).filter(|&i| eligible(lines[i].src)).collect()
 }
 
 fn buy_set(def: &Discount, lines: &[L]) -> Vec<usize> {
