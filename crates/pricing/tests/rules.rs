@@ -44,6 +44,20 @@ fn cart_wide_offers_share_only_discountable_lines_and_recheck_their_stage_minimu
 }
 
 #[test]
+fn a_scoped_offer_spends_the_cart_balance_but_does_not_lower_same_stage_minimums() {
+    let mut scoped = fixed("B", 300, "USD");
+    scoped["applies_to"] = json!("products");
+    scoped["product_ids"] = json!(["p-a"]);
+    let mut last = percent("C", 9000);
+    last["minimum_subtotal_minor"] = json!("1000");
+    last["minimum_quantity"] = json!(2);
+    let lines = vec![line("a", 1, 400), line("b", 1, 600), gift_card_line("gift", 1, 500)];
+    let out = ok(&request(lines, &["A", "B", "C"], vec![percent("A", 1000), scoped, last]));
+    assert_eq!(minor(&out["discounts"][2]["amount_minor"]), 600);
+    assert_eq!(minor(&out["total_minor"]), 500);
+}
+
+#[test]
 fn stacked_discounts_never_pass_the_subtotal() {
     let out = ok(&request(legacy_lines(), &["SAVE10", "BIG"], vec![percent("SAVE10", 1000), fixed("BIG", 10_000, "USD")]));
     assert_eq!(minor(&out["total_minor"]), 0);
@@ -317,6 +331,27 @@ fn a_destination_no_zone_covers_has_no_rates() {
     let out = shipped(vec![line("a", 1, 1000)], cfg, "DE", None);
     assert_eq!(out["shipping"]["covered"], false);
     assert_eq!(minor(&out["shipping_minor"]), 0);
+}
+
+#[test]
+fn shipping_counts_gift_cards_and_excluded_lines_and_credits_the_first_covering_offer() {
+    let ship = |id: &str, quantity: i64, cap: i64| json!({
+        "id": id, "class": "shipping", "kind": "free_shipping", "method": "automatic",
+        "minimum_subtotal_minor": "700", "minimum_quantity": quantity, "max_shipping_minor": cap.to_string(),
+        "combines_with": { "order": true, "shipping": true }
+    });
+    let lines = vec![line("a", 1, 1000), gift_card_line("gift", 1, 300), non_discountable_line("other", 1, 400)];
+    let offers = vec![percent("FREE", 10000), ship("a", 3, 900), ship("b", 2, 500), ship("c", 2, 700)];
+    let mut r = request(lines, &["FREE"], offers);
+    r["destination"] = json!({ "country": "US" });
+    let rates = vec![rate("a", "flat", 500), rate("b", "flat", 700), rate("c", "flat", 800)];
+    r["shipping"] = json!({ "zones": [zone("us", &["US"], &[], rates)] });
+    let out = ok(&r);
+    let rates = out["shipping"]["options"].as_array().unwrap();
+    assert_eq!(rates.iter().map(|q| minor(&q["discounted_minor"])).collect::<Vec<_>>(), [0, 0, 800]);
+    assert_eq!(out["discounts"][1]["reason"], "DISCOUNT_QUANTITY_NOT_IN_RANGE");
+    assert_eq!(minor(&out["discounts"][2]["shipping_amount_minor"]), 500);
+    assert_eq!(minor(&out["discounts"][3]["shipping_amount_minor"]), 0);
 }
 
 #[test]
@@ -654,4 +689,30 @@ fn non_discountable_lines_are_excluded_from_all_built_in_discounts() {
     assert_eq!(out["discounts"][1]["applicable"], false);
     assert_eq!(out["discounts"][1]["reason"], "DISCOUNT_PURCHASE_NOT_IN_RANGE");
     assert_eq!(minor(&out["shipping_discount_minor"]), 0);
+}
+
+#[test]
+fn compact_cart_frames_errors_and_responses_larger_or_smaller_than_the_request() {
+    let mut req = request(vec![line("a", 1, 500)], &[], vec![]);
+    let small = serde_json::to_vec(&req).unwrap();
+    req["extra"] = json!("x".repeat(4096));
+    let large = serde_json::to_vec(&req).unwrap();
+    let call = |input: &[u8]| {
+        // Supply exactly the allocation the ABI takes ownership of, then free only the response.
+        let ptr = pricing::alloc(input.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(input.as_ptr(), ptr, input.len());
+            let response = pricing::price_cart(ptr, input.len());
+            let size = response.cast::<u32>().read_unaligned().to_le() as usize;
+            let body = std::slice::from_raw_parts(response.add(4), size).to_vec();
+            pricing::dealloc(response, 4 + size);
+            body
+        }
+    };
+    let body = call(&small);
+    assert!(body.len() > small.len() && body.len() < large.len());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()[1], "USD");
+    let error: serde_json::Value = serde_json::from_slice(&call(&[])).unwrap();
+    assert_eq!(error["error"]["code"], "INVALID_REQUEST");
+    assert_eq!(call(&large), body);
 }

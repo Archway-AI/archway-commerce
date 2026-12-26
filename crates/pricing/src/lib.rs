@@ -46,10 +46,9 @@ where
 
 // Keep the named price ABI for external callers. The paired TypeScript client in src/pricing/engine.ts
 // reads these fields in order, so repeated rows only carry their values.
-fn cart(input: &[u8]) -> Vec<u8> {
-    let output = price_output(input);
-    let Output::Ok(result) = &output else {
-        return serde_json::to_vec(&output).expect("serializable error");
+fn write_cart(output: &Output, buffer: &mut Vec<u8>) {
+    let Output::Ok(result) = output else {
+        return serde_json::to_writer(buffer, output).expect("serializable error");
     };
     let model::Response {
         engine_version, currency, subtotal_minor, discount_minor, shipping_minor, shipping_discount_minor,
@@ -73,7 +72,7 @@ fn cart(input: &[u8]) -> Vec<u8> {
         } = d;
         (id, code, title, method, kind, class, applicable, reason, amount_minor, shipping_amount_minor, basis_points, value_amount_minor)
     }));
-    serde_json::to_vec(&(engine_version, currency, totals, gift_cards, lines, discounts, shipping, tax))
+    serde_json::to_writer(buffer, &(engine_version, currency, totals, gift_cards, lines, discounts, shipping, tax))
         .expect("serializable cart")
 }
 
@@ -83,10 +82,16 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
 }
 
 /// # Safety
+/// The pointer and length must identify an unconsumed allocation from `alloc` or an operation.
+unsafe fn take_buffer(ptr: *mut u8, len: usize) -> Box<[u8]> {
+    unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len.max(1))) }
+}
+
+/// # Safety
 /// `ptr` and `len` must describe a buffer made by `alloc` (with the same `len`) or returned by either operation (with `4 + length`), freed once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
-    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len.max(1))) });
+    drop(unsafe { take_buffer(ptr, len) });
 }
 
 /// # Safety
@@ -100,7 +105,15 @@ pub unsafe extern "C" fn price(ptr: *mut u8, len: usize) -> *mut u8 {
 /// The input buffer follows the same ownership contract as `price`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn price_cart(ptr: *mut u8, len: usize) -> *mut u8 {
-    unsafe { respond(ptr, len, cart) }
+    // The result owns its data, so the request buffer can hold the framed response.
+    let mut buffer = unsafe { take_buffer(ptr, len) }.into_vec();
+    let output = price_output(&buffer[..len]);
+    buffer.clear();
+    buffer.extend_from_slice(&[0; 4]);
+    write_cart(&output, &mut buffer);
+    let size = (buffer.len() - 4) as u32;
+    buffer[..4].copy_from_slice(&size.to_le_bytes());
+    Box::into_raw(buffer.into_boxed_slice()) as *mut u8
 }
 
 /// # Safety
