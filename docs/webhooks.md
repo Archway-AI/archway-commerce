@@ -4,16 +4,16 @@
 
 A Shopify app's webhook handler works unchanged against Archway: the same headers, the same signature, the same JSON resource, the same topic names. This page says what is the same, what differs, and which of Shopify's topics Archway sends.
 
-Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 91 of them (66 with Shopify's REST resource as the body); the other 143 are listed below with the reason each is not sent.
+Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 92 of them (66 with Shopify's REST resource as the body); the other 142 are listed below with the reason each is not sent.
 
 ## Subscribing
 
 - Admin GraphQL: `webhookSubscriptionCreate`, `webhookSubscriptionUpdate`, `webhookSubscriptionDelete`, `webhookSubscriptions`, `webhookSubscription`.
 - REST: `/admin/api/2026-10/webhooks.json` (list, create), `/webhooks/count.json`, `/webhooks/{id}.json` (read, change with PUT, remove). Only the webhook routes of the REST Admin API exist.
 - Admin: Settings > Notifications > Webhooks: create, send a test notification, read the signing secret, see each delivery with its status and response code, retry one.
-- Fields: `uri` (https only), `format` (`JSON`; `XML` is refused), `includeFields`, `metafieldNamespaces`, `filter` and `name`. An app sees and changes only its own subscriptions.
+- Fields: `uri` (https only), `format` (`JSON`; `XML` is refused), `includeFields`, `metafieldNamespaces`, `metafields` (GraphQL), `filter` and `name`. An app sees and changes only its own subscriptions.
 - `uri` kinds: an https address is the only kind Archway delivers to. `pubsub://project:topic` (Google Pub/Sub) and `arn:aws:events:` (Amazon EventBridge) addresses are refused with a message that names the kind.
-- `includeFields` keeps only the named fields of the payload (dotted paths walk into objects and through arrays). `metafieldNamespaces` adds a `metafields` array with the resource's metafields in those namespaces.
+- `includeFields` keeps only the named fields of the payload (dotted paths walk into objects and through arrays). `metafieldNamespaces` adds a `metafields` array with the resource's metafields in those namespaces. GraphQL subscriptions can also select individual namespace and key pairs with `metafields`. The delivery combines both selections without duplicates.
 - `filter` is Shopify's search syntax, evaluated against the payload at delivery time (see "Filters"). A filter that is not valid syntax is refused when the subscription is made. When `includeFields` is set, every field the filter names must be in it. `metaobjects/*` topics need a `type:` term.
 
 ## What a delivery looks like
@@ -299,14 +299,14 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 | `INVENTORY_TRANSFERS_CANCEL` | `inventory_transfers/cancel` | yes | Archway | same name |
 | `INVENTORY_TRANSFERS_COMPLETE` | `inventory_transfers/complete` | no | | Archway's stock transfers report their own states (`inventory_transfers/create`, `ship`, `receive`, `cancel`) and not Shopify's line-item level topics. |
 | `INVENTORY_TRANSFERS_UPDATED` | `inventory_transfers/updated` | no | | Archway's stock transfers report their own states (`inventory_transfers/create`, `ship`, `receive`, `cancel`) and not Shopify's line-item level topics. |
-| `INVENTORY_SHIPMENTS_DELETE` | `inventory_shipments/delete` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
+| `INVENTORY_SHIPMENTS_DELETE` | `inventory_shipments/delete` | yes | Archway | same name |
 | `INVENTORY_SHIPMENTS_CREATE` | `inventory_shipments/create` | yes | Archway | same name |
-| `INVENTORY_SHIPMENTS_MARK_IN_TRANSIT` | `inventory_shipments/mark_in_transit` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
-| `INVENTORY_SHIPMENTS_UPDATE_TRACKING` | `inventory_shipments/update_tracking` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
-| `INVENTORY_SHIPMENTS_ADD_ITEMS` | `inventory_shipments/add_items` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
-| `INVENTORY_SHIPMENTS_UPDATE_ITEM_QUANTITIES` | `inventory_shipments/update_item_quantities` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
-| `INVENTORY_SHIPMENTS_REMOVE_ITEMS` | `inventory_shipments/remove_items` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
-| `INVENTORY_SHIPMENTS_RECEIVE_ITEMS` | `inventory_shipments/receive_items` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
+| `INVENTORY_SHIPMENTS_MARK_IN_TRANSIT` | `inventory_shipments/mark_in_transit` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `delete`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
+| `INVENTORY_SHIPMENTS_UPDATE_TRACKING` | `inventory_shipments/update_tracking` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `delete`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
+| `INVENTORY_SHIPMENTS_ADD_ITEMS` | `inventory_shipments/add_items` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `delete`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
+| `INVENTORY_SHIPMENTS_UPDATE_ITEM_QUANTITIES` | `inventory_shipments/update_item_quantities` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `delete`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
+| `INVENTORY_SHIPMENTS_REMOVE_ITEMS` | `inventory_shipments/remove_items` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `delete`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
+| `INVENTORY_SHIPMENTS_RECEIVE_ITEMS` | `inventory_shipments/receive_items` | no | | Archway's transfer shipments report their own states (`inventory_shipments/create`, `delete`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`). |
 | `CUSTOMER_ACCOUNT_SETTINGS_UPDATE` | `customer_account_settings/update` | no | | Archway has no WhatsApp consent, a purchasing-summary feed, customer merge or account-settings object. |
 | `CUSTOMER_JOINED_SEGMENT` | `customer.joined_segment` | no | | Archway has no customer segments or groups that report membership changes. |
 | `CUSTOMER_LEFT_SEGMENT` | `customer.left_segment` | no | | Archway has no customer segments or groups that report membership changes. |

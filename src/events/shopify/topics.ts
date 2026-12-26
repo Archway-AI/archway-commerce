@@ -293,7 +293,7 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^FULFILLMENT_(ORDERS|HOLDS|EVENTS)_/, NO_FEATURE("fulfillment-service request flow (requests, holds, moves, merges, splits, delivery events); Archway fulfils through `fulfillments/*`")],
   [/^(REVERSE_|PAYMENT_TERMS|PAYMENT_SCHEDULES|TENDER_TRANSACTIONS|ORDERS_RISK_ASSESSMENT|ORDERS_SHOPIFY_PROTECT|ORDERS_LINK_REQUESTED|ORDERS_DELETE|REQUESTED_ORDER_EDIT|PROFILES_)/, NO_FEATURE("reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles")],
   [/^(SUBSCRIPTION_BILLING_CYCLE_EDITS|SUBSCRIPTION_CONTRACT_CALCULATIONS)/, NO_FEATURE("billing-cycle edits or contract calculations")],
-  [/^(INVENTORY_SHIPMENTS_)/, "Archway's transfer shipments report their own states (`inventory_shipments/create`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`)."],
+  [/^(INVENTORY_SHIPMENTS_)/, "Archway's transfer shipments report their own states (`inventory_shipments/create`, `delete`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`)."],
   [/^(INVENTORY_TRANSFERS_)/, "Archway's stock transfers report their own states (`inventory_transfers/create`, `ship`, `receive`, `cancel`) and not Shopify's line-item level topics."],
 ];
 const FALLBACK = "Not emitted yet: Archway has the feature but nothing queues this event.";

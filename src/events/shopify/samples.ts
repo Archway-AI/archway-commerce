@@ -219,7 +219,12 @@ export const SAMPLES: Record<string, unknown> = {
   "collections/delete": { id: ID, published_scope: "web", admin_graphql_api_id: gid("Collection") },
   "inventory_levels/update": { inventory_item_id: ID, location_id: ID, available: 10, updated_at: AT, admin_graphql_api_id: `${gid("InventoryLevel")}?inventory_item_id=${ID}` },
   "inventory_transfers/cancel": { id: gid("InventoryTransfer"), happened_at: AT, origin: { id: gid("Location") }, destination: { id: gid("Location", 1000000002) }, status: "CANCELED" },
-  "inventory_shipments/create": { id: gid("InventoryShipment"), happened_at: AT, transfer: { id: gid("InventoryTransfer") }, status: "DRAFT" },
+  "inventory_shipments/create": {
+    id: gid("InventoryShipment"), inventory_transfer_id: gid("InventoryTransfer"), status: "DRAFT", happened_at: AT,
+    tracking: { arrives_at: LATER, tracking_number: "12345", tracking_url: "https://carrier.example.com/12345", company: "Example" },
+    line_items: [{ id: gid("InventoryShipmentLineItem"), quantity: 2 }],
+  },
+  "inventory_shipments/delete": { id: gid("InventoryShipment"), inventory_transfer_id: gid("InventoryTransfer"), happened_at: AT },
   "locations/create": LOCATION,
   "locations/update": LOCATION,
   "locations/deactivate": { ...LOCATION, active: false },
