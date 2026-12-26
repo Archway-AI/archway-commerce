@@ -33,6 +33,7 @@ for (const currencyAtSubmission of [undefined, "CAD"]) {
     const receipt = { refund: { id: "original-refund" } };
     const row = {
       id: requestId, action: "cm.payment.refund", params, paramsSha256: paramsDigest(params),
+      requester: { id: "operator", orgId, kind: "person", role: "staff", display: "Operator" },
       status: "executed", outcome: { ok: true, detail: { status: 201, body: receipt } },
     };
     // Only the database reads are replaced. The handler, request hash, ledger and HTTP response are REF's.
