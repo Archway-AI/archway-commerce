@@ -44,10 +44,10 @@ Governed actions an app triggers record the app installation as the actor and, f
 
 ## Supported scopes
 
-The registry has all 183 handles of shopify.dev (6 Dec 2026). Each is one of three kinds of support:
+The registry lists 184 handles from the access scope index and the [2026-10 purchase order reference](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/inventoryPurchaseOrders). Each has one of three support levels.
 
-- **api** covers 49 handles. These include the read and write pairs for `products`, `orders`, `order_edits`, `returns`, `customers`, `inventory`, `locations`, `discounts`, `fulfillments`, `content`, `draft_orders`, `gift_cards`, `legal_policies`, `online_store_navigation`, `online_store_pages`, the three `*_fulfillment_orders` families, `locales`, `metaobject_definitions`, `metaobjects`, `translations`, `own_subscription_contracts` and `purchase_options`, plus `read_all_orders`. A write grant includes read access. The available mutations still depend on the [Admin subset](admin-graphql.md).
-- **webhooks** covers 10 handles for `inventory_shipments`, `inventory_shipments_received_items`, `inventory_transfers`, `markets` (`markets/*` and `exchange_rates/update`) and `shipping`. They open the webhook topics of the resource. No GraphQL field checks them yet.
+- **api** covers 56 handles. These include the read and write pairs for `products`, `orders`, `order_edits`, `returns`, `customers`, `inventory`, `inventory_transfers`, `inventory_shipments`, `inventory_shipments_received_items`, `locations`, `discounts`, `fulfillments`, `content`, `draft_orders`, `gift_cards`, `legal_policies`, `online_store_navigation`, `online_store_pages`, the three `*_fulfillment_orders` families, `locales`, `metaobject_definitions`, `metaobjects`, `translations`, `own_subscription_contracts` and `purchase_options`, plus `read_all_orders` and `read_inventory_purchase_orders`. A write grant includes read access. The available mutations still depend on the [Admin subset](admin-graphql.md).
+- **webhooks** covers 4 handles for `markets` (`markets/*` and `exchange_rates/update`) and `shipping`. They open the webhook topics of the resource. No GraphQL field checks them yet.
 - **recorded** covers 124 handles, including two retired `price_rules` scopes that new requests cannot use. Developers can declare the remaining handles and merchants can grant them. They appear in `accessScopes` and grant no Admin GraphQL access. Storefront (`unauthenticated_*`) and Customer Account (`customer_*`) scopes belong to this group. Those APIs use their own credentials.
 
 `GET /admin/v1/orgs/:orgId/scopes` lists every handle with its support. The admin shows the same list.

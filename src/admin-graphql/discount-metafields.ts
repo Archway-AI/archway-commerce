@@ -1,6 +1,7 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
+import { GraphQLError } from "graphql";
 import { storedCodeAs } from "../cart/store.ts";
-import { discountCodes, discountRedeemCodes } from "../db/schema.ts";
+import { collections, discountCodes, discountRedeemCodes, products } from "../db/schema.ts";
 import { assertKnownKeys, fieldPath, UserError, WriteError } from "../admin/input.ts";
 import type { Fields } from "../admin/input.ts";
 import { discountInput } from "../admin/pricing-input.ts";
@@ -16,10 +17,11 @@ import { adminGid, parseAdminGid, parseMoneyToMinor, parseTypedGid } from "./gid
 import type { GenericUserError } from "./mutations.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
 import { discountCodesConnection, discountCodeTotals } from "./redeem-codes.ts";
-import { findCollectionByGid, findOrderByGid, findProductByGid, findVariantByGid, loadShopRow } from "./queries.ts";
+import { checkInputSize, paginateInSql, type PageArgs } from "./paging.ts";
+import { collectionNode, productNode, findCollectionByGid, findOrderByGid, findProductByGid, findVariantByGid, loadShopRow } from "./queries.ts";
 
-type DiscountView = Awaited<ReturnType<typeof getDiscount>>;
-type DiscountInput = {
+export type DiscountView = Awaited<ReturnType<typeof getDiscount>>;
+export type DiscountInput = {
   title?: string | null;
   code?: string | null;
   startsAt?: string | null;
@@ -59,9 +61,10 @@ type MetafieldInput = {
   compareDigest?: string | null;
 };
 
-const basicPath = ["basicCodeDiscount"];
+const codePath = ["basicCodeDiscount"];
+export const automaticPath = ["automaticBasicDiscount"];
 const metafieldsPath = ["metafields"];
-const DISCOUNT_CODES = new Set(["BLANK", "INVALID", "CONFLICT", "PENDING_APPROVAL", "GOVERNANCE_DENIED"]);
+export const DISCOUNT_CODES = new Set(["BLANK", "INVALID", "CONFLICT", "PENDING_APPROVAL", "GOVERNANCE_DENIED"]);
 const METAFIELD_CODES = new Set([
   "CAPABILITY_VIOLATION", "STALE_OBJECT", "INVALID_COMPARE_DIGEST", "INVALID_TYPE", "INVALID_VALUE",
   "APP_NOT_AUTHORIZED", "INCLUSION", "TAKEN", "PRESENT", "BLANK", "TOO_LONG", "TOO_SHORT",
@@ -72,17 +75,27 @@ function unsupportedFields(input: Fields | null | undefined, fields: readonly st
   if (input != null) assertKnownKeys(input, fields, path.join("."));
 }
 
-async function discountTargets(ctx: AdminGraphqlCtx, gids: string[] | null | undefined, lookup: typeof findProductByGid | typeof findCollectionByGid, path: string[]) {
-  const ids: string[] = [];
-  for (const [index, gid] of (gids ?? []).entries()) {
-    const row = await lookup(ctx, gid);
-    if (!row) throw new UserError(404, "Discount target not found", { field: [...path, String(index)] });
-    ids.push(row.id);
-  }
-  return ids;
+async function discountTargets(ctx: AdminGraphqlCtx, gids: string[] | null | undefined, type: "Product" | "Collection", path: string[]) {
+  if (!gids?.length) return [];
+  checkInputSize(path.join("."), gids.length);
+  const table = type === "Product" ? products : collections;
+  const parsed = gids.map((gid) => parseTypedGid(gid, type));
+  // Resolve the entire delta in one shop-scoped read, retaining the original input indexes for errors.
+  const rows = await ctx.db.select({ id: table.id, legacyId: table.legacyId }).from(table)
+    .where(and(eq(table.orgId, ctx.orgId), or(
+      inArray(table.id, parsed.flatMap((item) => item?.kind === "uuid" ? [item.id] : [])),
+      inArray(table.legacyId, parsed.flatMap((item) => item?.kind === "legacy" ? [item.legacyId] : [])),
+    )));
+  const byId = new Map(rows.map((row) => [row.id, row.id]));
+  const byLegacy = new Map(rows.map((row) => [row.legacyId, row.id]));
+  return parsed.map((item, index) => {
+    const id = item?.kind === "uuid" ? byId.get(item.id) : item && byLegacy.get(item.legacyId);
+    if (!id) throw new UserError(404, "Discount target not found", { field: [...path, String(index)] });
+    return id;
+  });
 }
 
-async function discountItems(ctx: AdminGraphqlCtx, items: NonNullable<DiscountInput["customerGets"]>["items"], current?: DiscountView): Promise<Fields> {
+async function discountItems(ctx: AdminGraphqlCtx, items: NonNullable<DiscountInput["customerGets"]>["items"], basicPath: string[], current?: DiscountView): Promise<Fields> {
   if (items == null) return {};
   const path = [...basicPath, "customerGets", "items"];
   unsupportedFields(items.products, current ? ["productsToAdd", "productsToRemove"] : ["productsToAdd"], [...path, "products"]);
@@ -97,14 +110,14 @@ async function discountItems(ctx: AdminGraphqlCtx, items: NonNullable<DiscountIn
   }
   // Shopify sends a delta. The native update replaces a set, so bind this calculation to the version we read.
   const ids = new Set(current?.appliesTo === target ? (items.products ? current.productIds : current.collectionIds) : []);
-  const find = items.products ? findProductByGid : findCollectionByGid;
+  const type = items.products ? "Product" : "Collection";
   const add = items.products ? items.products.productsToAdd : items.collections?.add;
   const remove = items.products ? items.products.productsToRemove : items.collections?.remove;
   const addPath = [...path, target, items.products ? "productsToAdd" : "add"];
   const removePath = [...path, target, items.products ? "productsToRemove" : "remove"];
   if (!add?.length && !remove?.length) throw new UserError(400, "Select at least one discount target", { field: addPath });
-  const added = new Set(await discountTargets(ctx, add, find, addPath));
-  for (const id of await discountTargets(ctx, remove, find, removePath)) {
+  const added = new Set(await discountTargets(ctx, add, type, addPath));
+  for (const id of await discountTargets(ctx, remove, type, removePath)) {
     if (added.has(id) || !ids.delete(id)) throw new UserError(400, "Choose a current target to remove without adding it back", { field: removePath });
   }
   for (const id of added) ids.add(id);
@@ -112,7 +125,12 @@ async function discountItems(ctx: AdminGraphqlCtx, items: NonNullable<DiscountIn
   return items.products ? { appliesTo: target, productIds: [...ids] } : { appliesTo: target, collectionIds: [...ids] };
 }
 
-async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, current?: DiscountView): Promise<Fields> {
+const hasBothMinimums = (d: DiscountView) => d.minQuantity > 0 && d.minSubtotalMinor !== "0";
+const BOTH_MINIMUMS = "This discount has both a minimum quantity and a minimum subtotal. Use the native discounts API to read or change them together.";
+
+export async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, current?: DiscountView, method: DiscountView["method"] = "code"): Promise<Fields> {
+  const automatic = method === "automatic";
+  const basicPath = automatic ? automaticPath : codePath;
   unsupportedFields(input, [
     "title", "code", "startsAt", "endsAt", "appliesOncePerCustomer", "usageLimit", "context", "combinesWith", "customerGets", "minimumRequirement",
     "recurringCycleLimit",
@@ -126,7 +144,7 @@ async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, current?
   unsupportedFields(value, ["percentage", "discountAmount"], valuePath);
   const currency = async () => (await loadShopRow(ctx))?.currency.trim() ?? "USD";
   const body: Fields = {
-    method: current ? undefined : "code",
+    method: current ? undefined : method,
     code: input.code,
     title: input.title,
     startsAt: input.startsAt ?? undefined,
@@ -140,6 +158,20 @@ async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, current?
       shipping: combinesWith.shippingDiscounts ?? undefined,
     } : undefined,
   };
+  if (automatic) {
+    if ((!current || input.title !== undefined) && !input.title?.trim()) {
+      throw new UserError(400, "title is required", { field: [...basicPath, "title"], code: "BLANK" });
+    }
+    if (!current && !input.startsAt) throw new UserError(400, "startsAt is required", { field: [...basicPath, "startsAt"], code: "BLANK" });
+    if (!current && !customerGets?.items) throw new UserError(400, "Select the items to discount", { field: [...basicPath, "customerGets", "items"], code: "BLANK" });
+  }
+  if (context && context.all !== "ALL") throw new UserError(400, "Select all customers", { field: [...basicPath, "context"] });
+  if (combinesWith && Object.values(combinesWith).includes(null)) {
+    throw new UserError(400, "Use true or false for each discount class", { field: [...basicPath, "combinesWith"] });
+  }
+  if (minimumRequirement && !minimumRequirement.quantity && !minimumRequirement.subtotal) {
+    throw new UserError(400, "Specify a minimum quantity or subtotal", { field: [...basicPath, "minimumRequirement"] });
+  }
   if (current) {
     for (const key of ["code", "startsAt", "appliesOncePerCustomer", "context", "customerGets", "combinesWith"] as const) {
       if (input[key] === null) throw new UserError(400, `${key} cannot be null`, { field: [...basicPath, key] });
@@ -147,24 +179,16 @@ async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, current?
     if (input.code !== undefined && input.code?.trim().toUpperCase() !== current.code) {
       throw new UserError(400, "A code cannot be renamed", { field: [...basicPath, "code"] });
     }
-    if (context) {
-      if (context.all !== "ALL") throw new UserError(400, "Select all customers", { field: [...basicPath, "context"] });
-      body.customerIds = [];
-    }
+    if (context) body.customerIds = [];
     if (customerGets && (customerGets.items === null || (!customerGets.items && value === undefined))) {
       throw new UserError(400, "Provide discount items or a value", { field: [...basicPath, "customerGets"] });
     }
-    if (combinesWith && Object.values(combinesWith).includes(null)) {
-      throw new UserError(400, "Use true or false for each discount class", { field: [...basicPath, "combinesWith"] });
-    }
     if (minimumRequirement !== undefined) {
-      if (minimumRequirement && !minimumRequirement.quantity && !minimumRequirement.subtotal) {
-        throw new UserError(400, "Specify a minimum quantity or subtotal", { field: [...basicPath, "minimumRequirement"] });
-      }
+      if (hasBothMinimums(current)) throw new UserError(400, BOTH_MINIMUMS, { field: [...basicPath, "minimumRequirement"] });
       body.minQuantity = 0;
       body.minSubtotalMinor = "0";
     }
-  } else if (input.code == null) throw new UserError(400, "code is required", { field: [...basicPath, "code"], code: "BLANK" });
+  } else if (!automatic && input.code == null) throw new UserError(400, "code is required", { field: [...basicPath, "code"], code: "BLANK" });
   if (input.usageLimit === 0) throw new UserError(400, "usageLimit must be above zero", { field: [...basicPath, "usageLimit"] });
   if (value?.percentage != null && value.discountAmount != null) {
     throw new UserError(400, "Choose a percentage or a fixed amount", { field: valuePath });
@@ -216,14 +240,70 @@ async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, current?
   if (current?.currency && body.currency && current.currency.trim() !== body.currency) {
     throw new UserError(400, "Discount currency differs from the shop currency", { field: basicPath });
   }
-  Object.assign(body, await discountItems(ctx, customerGets?.items, current));
+  Object.assign(body, await discountItems(ctx, customerGets?.items, basicPath, current));
+  // Automatic discounts on a subset are product discounts. Keep existing code discount request bodies stable for replay.
+  if (automatic && body.appliesTo) body.class = body.appliesTo === "all" ? "order" : "product";
   if (current && !Object.values(body).some((v) => v !== undefined)) throw new UserError(400, "Provide a discount change", { field: basicPath });
   discountInput(body);
   return body;
 }
 
-function basicDiscountNode(d: DiscountView) {
+function targetItems(d: DiscountView) {
+  if (d.appliesTo === "products") {
+    return {
+      __typename: "DiscountProducts",
+      products: (args: PageArgs, ctx: AdminGraphqlCtx) => {
+        const scope = and(eq(products.orgId, ctx.orgId), inArray(products.id, d.productIds))!;
+        return paginateInSql(ctx.db, products, `DiscountProducts:${d.id}`, scope, scope,
+          { columns: [products.legacyId] }, args, (p) => productNode(ctx, p));
+      },
+    };
+  }
+  if (d.appliesTo === "collections") {
+    return {
+      __typename: "DiscountCollections",
+      collections: (args: PageArgs, ctx: AdminGraphqlCtx) => {
+        const scope = and(eq(collections.orgId, ctx.orgId), inArray(collections.id, d.collectionIds))!;
+        return paginateInSql(ctx.db, collections, `DiscountCollections:${d.id}`, scope, scope,
+          { columns: [collections.legacyId] }, args, (c) => collectionNode(ctx, c));
+      },
+    };
+  }
+  return { __typename: "AllDiscountItems", allItems: true };
+}
+
+export function basicDiscount(d: DiscountView) {
   const now = new Date().toISOString();
+  return {
+    minimumRequirement() {
+      // This nullable Shopify union can represent one condition. Leave unrelated selections usable.
+      if (hasBothMinimums(d)) throw new GraphQLError(BOTH_MINIMUMS, { extensions: { code: "UNSUPPORTED_DISCOUNT_MINIMUM_REQUIREMENT" } });
+      if (d.minQuantity > 0) return { __typename: "DiscountMinimumQuantity", greaterThanOrEqualToQuantity: String(d.minQuantity) };
+      if (d.minSubtotalMinor !== "0" && d.currency) {
+        return { __typename: "DiscountMinimumSubtotal", greaterThanOrEqualToSubtotal: money(d.minSubtotalMinor, d.currency.trim()) };
+      }
+      return null;
+    },
+    discountClasses: [d.class.toUpperCase()],
+    title: d.title ?? d.code,
+    startsAt: d.startsAt,
+    endsAt: d.endsAt,
+    status: !d.active || (d.endsAt !== null && d.endsAt <= now) ? "EXPIRED" : d.startsAt! > now ? "SCHEDULED" : "ACTIVE",
+    combinesWith: {
+      productDiscounts: d.combinesWith.product,
+      orderDiscounts: d.combinesWith.order,
+      shippingDiscounts: d.combinesWith.shipping,
+    },
+    customerGets: {
+      items: targetItems(d),
+      value: d.kind === "percentage"
+        ? { __typename: "DiscountPercentage", percentage: Number(d.percentOff) / 100 }
+        : { __typename: "DiscountAmount", amount: money(d.amountOffMinor!, d.currency!.trim()), appliesOnEachItem: false },
+    },
+  };
+}
+
+function basicDiscountNode(d: DiscountView) {
   // The discount's first code and the codes added to it (db/0738), counted and paged in SQL.
   let totals: ReturnType<typeof discountCodeTotals> | undefined;
   const totalsOf = (ctx: AdminGraphqlCtx) => totals ??= discountCodeTotals(ctx, d.id);
@@ -232,26 +312,13 @@ function basicDiscountNode(d: DiscountView) {
     id: adminGid("DiscountCodeNode", d.id),
     codeDiscount: {
       __typename: "DiscountCodeBasic",
-      title: d.title ?? d.code,
-      startsAt: d.startsAt,
-      endsAt: d.endsAt,
-      status: !d.active || (d.endsAt !== null && d.endsAt <= now) ? "EXPIRED" : d.startsAt! > now ? "SCHEDULED" : "ACTIVE",
+      ...basicDiscount(d),
       usageLimit: d.usageLimit,
       recurringCycleLimit: d.recurringCycleLimit,
       appliesOncePerCustomer: d.oncePerCustomer,
       asyncUsageCount: async (_args: unknown, ctx: AdminGraphqlCtx) => (await totalsOf(ctx)).uses,
       codes: (args: Parameters<typeof discountCodesConnection>[2], ctx: AdminGraphqlCtx) => discountCodesConnection(ctx, d.id, args),
       codesCount: async (_args: unknown, ctx: AdminGraphqlCtx) => ({ count: (await totalsOf(ctx)).codes, precision: "EXACT" }),
-      combinesWith: {
-        productDiscounts: d.combinesWith.product,
-        orderDiscounts: d.combinesWith.order,
-        shippingDiscounts: d.combinesWith.shipping,
-      },
-      customerGets: {
-        value: d.kind === "percentage"
-          ? { __typename: "DiscountPercentage", percentage: Number(d.percentOff) / 100 }
-          : { __typename: "DiscountAmount", amount: money(d.amountOffMinor!, d.currency!.trim()), appliesOnEachItem: false },
-      },
     },
   };
 }
@@ -265,16 +332,16 @@ const discountAliases: Record<string, string[]> = {
   collectionIds: ["customerGets", "items", "collections", "add"],
 };
 
-function discountErrors(errors: GenericUserError[]) {
+export function discountErrors(errors: GenericUserError[], path = codePath) {
   return errors.map((error) => {
     if (error.field?.[0] === "id") return error;
-    if (error.field?.length && error.field[0] !== "basicCodeDiscount") {
-      return { ...error, field: [...basicPath, ...(discountAliases[error.field[0]] ?? error.field)] };
+    if (error.field?.length && error.field[0] !== path[0]) {
+      return { ...error, field: [...path, ...(discountAliases[error.field[0]] ?? error.field)] };
     }
     const name = error.message.split(" ")[0];
     const duplicate = error.code === "CONFLICT" && error.message.includes("unique value already exists");
     const field = duplicate ? ["code"] : discountAliases[name];
-    return field && error.field?.length === 1 ? { ...error, field: [...basicPath, ...field] } : error;
+    return field && error.field?.length === 1 ? { ...error, field: [...path, ...field] } : error;
   });
 }
 
@@ -346,7 +413,7 @@ async function discountPlan(ctx: AdminGraphqlCtx, operation: DiscountOperation, 
 function discountMutation(operation: DiscountOperation) {
   const deleting = operation === "delete";
   const action = deleting ? "cm.discount.delete" : "cm.discount.update";
-  const field = operation === "update" ? basicPath : ["id"];
+  const field = operation === "update" ? codePath : ["id"];
   const failure = (errors: GenericUserError[]) => ({
     [deleting ? "deletedCodeDiscountId" : "codeDiscountNode"]: null, userErrors: discountErrors(errors),
   });
@@ -378,12 +445,12 @@ export const discountMetafieldMutationResolvers = {
   async discountCodeBasicCreate(_parent: unknown, { basicCodeDiscount }: { basicCodeDiscount: DiscountInput }, ctx: AdminGraphqlCtx) {
     try {
       const body = await discountBody(ctx, basicCodeDiscount);
-      const done = await runGoverned(ctx, "cm.discount.create", { body }, { field: basicPath, allowedCodes: DISCOUNT_CODES });
+      const done = await runGoverned(ctx, "cm.discount.create", { body }, { field: codePath, allowedCodes: DISCOUNT_CODES });
       return done.ok
         ? { codeDiscountNode: basicDiscountNode(done.result.body as DiscountView), userErrors: [] }
         : { codeDiscountNode: null, userErrors: discountErrors(done.userErrors) };
     } catch (error) {
-      const errors = mapWriteError(error, basicPath, DISCOUNT_CODES);
+      const errors = mapWriteError(error, codePath, DISCOUNT_CODES);
       if (!errors) throw error;
       return { codeDiscountNode: null, userErrors: discountErrors(errors) };
     }

@@ -15,6 +15,9 @@ import { GovernanceError } from "../governance/port.ts";
 import { validateIdempotencyKey } from "../governance/http.ts";
 import { installScopeGuard } from "../apps/guard.ts";
 import { SHOP_OWN_TYPES, shouldRedactField } from "../governance/pii.ts";
+import { automaticMutationResolvers, automaticQueryResolvers } from "./automatic-discounts.ts";
+import { purchaseQueryResolvers } from "./purchase-orders.ts";
+import { transferMutationResolvers, transferQueryResolvers } from "./inventory-transfers.ts";
 import { orderEditMutationResolvers, orderEditQueryResolvers } from "./order-edits.ts";
 import { returnMutationResolvers, returnQueryResolvers } from "./returns.ts";
 import { shipmentMutationResolvers, shipmentQueryResolvers } from "./shipments.ts";
@@ -101,12 +104,16 @@ function invalidKey(message: string): never {
   throw new GraphQLError(message, { extensions: { code: "BAD_USER_INPUT" } });
 }
 
+const requiresKey = new Set([
+  "inventoryAdjustQuantities", "inventoryMoveQuantities", "inventorySetQuantities", "locationActivate", "locationDeactivate",
+  "inventoryTransferCreate", "inventoryTransferDuplicate", "inventoryTransferSetItems", "inventoryShipmentCreate", "inventoryShipmentReceive",
+]);
+
 function mutationContext(ctx: AdminGraphqlCtx, info: GraphQLResolveInfo): AdminGraphqlCtx {
   const directive = info.schema.getDirective("idempotent")!;
   const keys = new Set(info.fieldNodes.map((node) => getDirectiveValues(directive, node, info.variableValues)?.key));
   const [key] = keys;
-  const required = info.fieldName === "inventoryAdjustQuantities" || info.fieldName === "inventoryMoveQuantities" || info.fieldName === "inventorySetQuantities"
-    || info.fieldName === "locationActivate" || info.fieldName === "locationDeactivate";
+  const required = requiresKey.has(info.fieldName);
   if (keys.size !== 1) invalidKey("Merged fields must have the same idempotency key.");
   if (key == null) {
     if (required) invalidKey(`${info.fieldName} requires @idempotent(key: ...).`);
@@ -136,6 +143,9 @@ export const adminQueryResolvers = {
   ...metafieldDefinitionQueryResolvers,
   ...navigationQueryResolvers,
   ...editorialQueryResolvers,
+  ...automaticQueryResolvers,
+  ...purchaseQueryResolvers,
+  ...transferQueryResolvers,
   ...orderEditQueryResolvers,
   ...returnQueryResolvers,
   ...shipmentQueryResolvers,
@@ -154,6 +164,8 @@ export const adminQueryResolvers = {
 };
 
 export const adminMutationResolvers = {
+  ...automaticMutationResolvers,
+  ...transferMutationResolvers,
   ...orderEditMutationResolvers,
   ...returnMutationResolvers,
   ...shipmentMutationResolvers,

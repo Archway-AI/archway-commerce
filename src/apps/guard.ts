@@ -77,6 +77,8 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   OrderEditAddShippingLineUserError: OPEN, OrderEditRemoveShippingLineUserError: OPEN, OrderEditUpdateShippingLineUserError: OPEN,
   OrderEditUpdateDiscountUserError: OPEN, OrderEditRemoveDiscountUserError: OPEN,
   Return: RETURNS, ReturnLineItem: RETURNS, ReturnLineItemType: RETURNS, ReturnDecline: RETURNS, ReturnReasonDefinition: RETURNS,
+  CalculatedReturn: RETURNS, CalculatedReturnLineItem: RETURNS, CalculatedRestockingFee: RETURNS,
+  CalculatedReturnShippingFee: RETURNS, ReturnShippingFee: RETURNS, RestockingFee: RETURNS,
   ReturnableFulfillment: RETURNS, ReturnableFulfillmentLineItem: RETURNS, ReturnUserError: OPEN,
   FulfillmentEvent: ["read_fulfillments", ...FULFILLMENTS],
   FulfillmentOrderMoveFulfillmentOrderMoveUserError: OPEN, FulfillmentOrderRescheduleUserError: OPEN,
@@ -85,10 +87,23 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   FulfillmentHold: FULFILLMENT_ORDERS,
   // A fulfilment service (db/0830): Shopify's read_fulfillments.
   FulfillmentService: ["read_fulfillments"],
+  AllDiscountItems: DISCOUNTS, DiscountCollections: DISCOUNTS, DiscountProducts: DISCOUNTS,
+  DiscountNode: DISCOUNTS, DiscountAutomaticNode: DISCOUNTS, DiscountAutomaticBasic: DISCOUNTS,
+  DiscountMinimumQuantity: DISCOUNTS, DiscountMinimumSubtotal: DISCOUNTS,
   DiscountCodeNode: DISCOUNTS, DiscountCodeBasic: DISCOUNTS, DiscountRedeemCode: DISCOUNTS, DiscountCombinesWith: DISCOUNTS,
   DiscountCustomerGets: DISCOUNTS, DiscountPercentage: DISCOUNTS, DiscountAmount: DISCOUNTS,
   DiscountRedeemCodeBulkCreation: DISCOUNTS, DiscountRedeemCodeBulkCreationCode: DISCOUNTS, DiscountUserError: OPEN,
   // inventory and locations
+  InventoryPurchaseOrder: ["read_inventory_purchase_orders"], InventoryPurchaseOrderLineItem: ["read_inventory_purchase_orders"],
+  InventorySupplierSnapshot: ["read_inventory_purchase_orders"],
+  InventoryTransferLineItemUpdate: ["read_inventory_transfers"],
+  InventoryTransfer: ["read_inventory_transfers"], InventoryTransferLineItem: ["read_inventory_transfers"],
+  LocationSnapshot: ["read_inventory_transfers"], InventoryShipmentTracking: ["read_inventory_shipments"],
+  InventoryShipment: ["read_inventory_shipments"], InventoryShipmentLineItem: ["read_inventory_shipments"],
+  InventoryTransferCreateUserError: OPEN, InventoryTransferDuplicateUserError: OPEN, InventoryTransferEditUserError: OPEN,
+  InventoryTransferSetItemsUserError: OPEN, InventoryTransferRemoveItemsUserError: OPEN,
+  InventoryTransferCancelUserError: OPEN, InventoryTransferDeleteUserError: OPEN,
+  InventoryShipmentCreateUserError: OPEN, InventoryShipmentMarkInTransitUserError: OPEN, InventoryShipmentReceiveUserError: OPEN,
   InventoryItem: INVENTORY_ITEM, InventoryItemMeasurement: INVENTORY_ITEM, InventoryLevel: INVENTORY_ITEM, InventoryQuantity: INVENTORY,
   InventoryAdjustmentGroup: INVENTORY, InventoryChange: INVENTORY,
   Location: LOCATIONS, LocationAddress: LOCATIONS,
@@ -153,6 +168,13 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   orderOpen: ["write_orders"], orderClose: ["write_orders"], orderUpdate: ["write_orders"], orderMarkAsPaid: ["write_orders"], orderCreateManualPayment: ["write_orders"], refundCreate: ["write_orders"],
   customerCreate: ["write_customers"], customerUpdate: ["write_customers"],
   collectionCreate: ["write_products"], collectionUpdate: ["write_products"],
+  discountAutomaticBasicCreate: ["write_discounts"], discountAutomaticBasicUpdate: ["write_discounts"],
+  discountAutomaticActivate: ["write_discounts"], discountAutomaticDeactivate: ["write_discounts"], discountAutomaticDelete: ["write_discounts"],
+  inventoryTransferCreate: ["write_inventory_transfers"], inventoryTransferEdit: ["write_inventory_transfers"],
+  inventoryTransferDuplicate: ["write_inventory_transfers"], inventoryTransferCancel: ["write_inventory_transfers"],
+  inventoryTransferDelete: ["write_inventory_transfers"], inventoryTransferRemoveItems: ["write_inventory_transfers"],
+  inventoryTransferSetItems: ["write_inventory_transfers"], inventoryShipmentCreate: ["write_inventory_shipments"],
+  inventoryShipmentMarkInTransit: ["write_inventory_shipments"], inventoryShipmentReceive: ["write_inventory_shipments_received_items"],
   discountCodeBasicCreate: ["write_discounts"], discountCodeBasicUpdate: ["write_discounts"],
   discountCodeActivate: ["write_discounts"], discountCodeDeactivate: ["write_discounts"], discountCodeDelete: ["write_discounts"],
   discountRedeemCodeBulkAdd: ["write_discounts"], discountCodeRedeemCodeBulkDelete: ["write_discounts"],
@@ -249,12 +271,14 @@ type GrantCtx = { credential?: { app?: { scopes: ReadonlySet<string> } } };
 /** The scopes a field of `typeName` needs before it runs ([] for none). The guard below checks it as the field resolves; a bulk operation checks its inner query with it before the query is stored. */
 export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown>): readonly string[] {
   if (typeName === "Mutation") return MUTATION_NEEDS[field.name] ?? ["__unlisted_mutation__"];
+  // A location snapshot belongs to the purchasing document. Its nested location has its own grants.
+  if (typeName === "InventoryPurchaseOrder" && field.name === "destination") return ["read_inventory_purchase_orders"];
   // The owner field already checked access to this connection. Rechecking its wrappers would require product access on content.
   if ((typeName === "MetafieldConnection" && field.name === "nodes") || (typeName === "MetafieldEdge" && field.name === "node")) return OPEN;
   // A Count does not identify the underlying resource, so enforce its scope before counting.
   if (typeName === "QueryRoot") {
     switch (field.name) {
-      case "discountCodesCount": return DISCOUNTS;
+      case "discountNodesCount": case "discountCodesCount": return DISCOUNTS;
       case "segmentsCount": return CUSTOMERS;
       case "locationByIdentifier": return ["read_locations"];
       case "giftCardsCount": return ["read_gift_cards"];

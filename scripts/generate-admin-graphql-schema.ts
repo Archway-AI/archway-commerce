@@ -8,6 +8,9 @@
 //   node scripts/generate-admin-graphql-schema.ts                 # fetches shopify.dev proxy live
 //   node scripts/generate-admin-graphql-schema.ts --input ... --check
 import { metafieldDefinitionFields, metafieldDefinitionInputs } from "./metafield-definitions-contract.ts";
+import { automaticFields, automaticInputs } from "./automatic-discounts-contract.ts";
+import { purchaseFields } from "./purchase-orders-contract.ts";
+import { transferFields, transferInputs } from "./inventory-transfers-contract.ts";
 import { orderEditFields } from "./order-edits-contract.ts";
 import { returnFields, returnInputs } from "./returns-contract.ts";
 import { shipmentFields, shipmentInputs } from "./shipments-contract.ts";
@@ -26,6 +29,9 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 
 /** Explicit field allowlists for root and domain types. Connection, Edge, Input, Enum, Scalar and small value types keep their fields. */
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
+  ...automaticFields,
+  ...purchaseFields,
+  ...transferFields,
   ...orderEditFields,
   ...returnFields,
   ...metafieldDefinitionFields,
@@ -35,6 +41,9 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Menu: ["handle", "id", "items", "title"],
   ShopPolicy: ["id", "body", "title", "url", "type"],
   QueryRoot: [
+    ...automaticFields.QueryRoot,
+    ...purchaseFields.QueryRoot,
+    ...transferFields.QueryRoot,
     ...orderEditFields.QueryRoot, ...returnFields.QueryRoot, ...shipmentFields.QueryRoot,
     "inventoryProperties",
     "webhookSubscriptionsCount", "discountCodesCount", "translatableResources", "availableLocales",
@@ -84,6 +93,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   TranslatableResource: ["resourceId", "translatableContent", "translations"],
   Translation: ["key", "locale", "outdated", "updatedAt", "value"],
   Mutation: [
+    ...automaticFields.Mutation,
+    ...transferFields.Mutation,
     ...orderEditFields.Mutation, ...returnFields.Mutation, ...shipmentFields.Mutation,
     "shopPolicyUpdate",
     "segmentCreate", "segmentDelete", "segmentUpdate",
@@ -249,11 +260,11 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   DiscountCodeNode: ["id", "codeDiscount"],
   DiscountCodeBasic: [
     "title", "startsAt", "endsAt", "status", "usageLimit", "appliesOncePerCustomer", "asyncUsageCount",
-    "codes", "codesCount", "combinesWith", "customerGets",
+    "codes", "codesCount", "combinesWith", "customerGets", "discountClasses", "minimumRequirement",
     // CORE-SUB-2 item 3: the cycles a code discounts on a subscription contract.
     "recurringCycleLimit",
   ],
-  DiscountCustomerGets: ["value"],
+  DiscountCustomerGets: ["value", "items"],
   DiscountPercentage: ["percentage"],
   DiscountAmount: ["amount", "appliesOnEachItem"],
   DiscountRedeemCode: ["id", "code", "asyncUsageCount"],
@@ -312,6 +323,10 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
 };
 
 const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
+  DiscountItems: ["AllDiscountItems", "DiscountCollections", "DiscountProducts"],
+  Discount: ["DiscountCodeBasic", "DiscountAutomaticBasic"],
+  DiscountAutomatic: ["DiscountAutomaticBasic"],
+  DiscountMinimumRequirement: ["DiscountMinimumQuantity", "DiscountMinimumSubtotal"],
   DiscountCode: ["DiscountCodeBasic"],
   DiscountCustomerGetsValue: ["DiscountPercentage", "DiscountAmount"],
   SubscriptionDeliveryMethod: ["SubscriptionDeliveryMethodShipping", "SubscriptionDeliveryMethodPickup", "SubscriptionDeliveryMethodLocalDelivery"],
@@ -377,6 +392,8 @@ const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
   ...metafieldDefinitionInputs,
   OrderIdentifierInput: ["id"],
   ...locationInputs,
+  ...automaticInputs,
+  ...transferInputs,
   ...returnInputs,
   ...shipmentInputs,
   ...giftCardInputs,
@@ -468,7 +485,9 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
       deprecationReason: null,
     });
   }
+  const transferErrorCodes = transferFields.Mutation.map((name) => name[0].toUpperCase() + name.slice(1) + "UserErrorCode");
   for (const enumName of [
+    ...transferErrorCodes,
     "ArticleCreateUserErrorCode", "ArticleUpdateUserErrorCode", "ArticleDeleteUserErrorCode", "PageCreateUserErrorCode", "PageUpdateUserErrorCode", "PageDeleteUserErrorCode", "BlogCreateUserErrorCode", "BlogUpdateUserErrorCode", "BlogDeleteUserErrorCode",
     "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",
     "MetafieldDefinitionPinUserErrorCode", "MetafieldDefinitionUnpinUserErrorCode",
@@ -493,7 +512,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
       }
     }
   }
-  for (const enumName of ["OrderCreateManualPaymentOrderCreateManualPaymentErrorCode", "FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode", "FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode", "FulfillmentOrderRescheduleUserErrorCode"]) {
+  for (const enumName of [...transferErrorCodes, "OrderCreateManualPaymentOrderCreateManualPaymentErrorCode", "FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode", "FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode", "FulfillmentOrderRescheduleUserErrorCode"]) {
     const e = kept.get(enumName) as IntrospectionEnumType;
     (e.enumValues as IntrospectionEnumType["enumValues"][number][]).push({
       name: "INVALID", description: "Archway refused an invalid or unsupported input.", isDeprecated: false, deprecationReason: null,

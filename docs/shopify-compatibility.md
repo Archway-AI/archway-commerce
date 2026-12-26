@@ -28,6 +28,7 @@ The report compares active queries and mutations against the handlers registered
 
 ## Accounts, orders and apps
 
+- [Customer Account return previews](https://shopify.dev/docs/api/customer/2026-10/queries/returnCalculate) apply shop policy to fulfilled units of the signed-in customer’s order. Credits and taxes are negative, fees are positive and fees cannot turn a return into a charge. The preview makes no reservation. Submission checks available units again. On discounted orders, fields requiring the original split by discount target report an error when the order lacks that breakdown.
 - The signed-in customer can read eligible draft orders, returns and their order links. A matching email alone does not authorize access to an assigned draft. The draft projection suppresses addresses and notes that could have belonged to an earlier customer.
 - Customers can unskip eligible subscription cycles. Apps with the required scopes can pause, activate or cancel their own contracts. Payment recovery and ownership checks still apply. Subscription delivery option changes, payment method updates and arbitrary cycle rescheduling need separate support.
 - Merchants can edit drafts, manage menus and redirects, publish pages and articles, work with gift card metadata, and move inventory during location deactivation. See [Admin workflows and limits](admin-graphql.md#merchant-workflows) before porting an app.
@@ -37,4 +38,4 @@ The report compares active queries and mutations against the handlers registered
 
 ## Upgrade notes
 
-Apply [migration 0905](../db/0905_cart_delivery_address_identity.sql) before running the new cart code. Update existing inventory clients for the [required idempotency directive and explicit balance](admin-graphql.md#upgrading-inventory-clients). Keep the previous version of the service available until clients have migrated. For client contract checks against a disposable test database run `pnpm conformance:admin-graphql`. The [Storefront fixture inventory](../conformance/COVERAGE.md) explains what replay tests cover.
+Apply [migration 0906](../db/0906_return_fulfillment_lines.sql) before running the new return code. Earlier rows keep a null shipment reference. Apply [migration 0905](../db/0905_cart_delivery_address_identity.sql) before running the new cart code. Update existing inventory clients for the [required idempotency directive and explicit balance](admin-graphql.md#upgrading-inventory-clients). Keep the previous version of the service available until clients have migrated. For client contract checks against a disposable test database run `pnpm conformance:admin-graphql`. The [Storefront fixture inventory](../conformance/COVERAGE.md) explains what replay tests cover.

@@ -1,6 +1,10 @@
 // Query resolvers and domain-to-Shopify node mappers for the Admin GraphQL API.
 // Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
+import { discountQueryResolvers } from "./discount-metafields.ts";
+import { resolveAutomaticNode, resolveDiscountNode } from "./automatic-discounts.ts";
+import { resolvePurchaseNode } from "./purchase-orders.ts";
+import { resolveTransferNode } from "./inventory-transfers.ts";
 import { resolveOrderEditNode } from "./order-edits.ts";
 import { resolveReturnNode, returnOrderResolvers } from "./returns.ts";
 import { resolveShipmentEvent, shipmentEvents } from "./shipments.ts";
@@ -1432,6 +1436,12 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     // Shop/1 was this node's id before it took the shop's own (shopIdOf); a client that kept it still reaches the shop its key belongs to.
     case "Shop": return parsed.id === String(shopIdOf(ctx.orgId)) || parsed.id === "1" ? await shopNode(ctx) : null;
     case "Product": { const p = await findProductByGid(ctx, rawId); return p ? productNode(ctx, p) : null; }
+    case "DiscountCodeNode": return discountQueryResolvers.codeDiscountNode(null, { id: rawId }, ctx);
+    case "DiscountNode": return resolveDiscountNode(ctx, rawId);
+    case "DiscountAutomaticNode": return resolveAutomaticNode(ctx, rawId);
+    case "InventoryPurchaseOrder": case "InventoryPurchaseOrderLineItem": return resolvePurchaseNode(ctx, rawId);
+    case "InventoryTransfer": case "InventoryTransferLineItem":
+    case "InventoryShipment": case "InventoryShipmentLineItem": return resolveTransferNode(ctx, rawId);
     case "CalculatedOrder": case "OrderEditSession": return resolveOrderEditNode(ctx, rawId);
     case "DraftOrderLineItem": case "DraftOrder": return resolveDraftOrderNode(ctx, rawId);
     case "Blog": case "Page": case "Article": return resolveEditorialNode(ctx, rawId);

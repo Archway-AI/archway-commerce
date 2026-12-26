@@ -12,6 +12,10 @@ type AccessScope {
   handle: String!
 }
 
+type AllDiscountItems {
+  allItems: Boolean!
+}
+
 type ApiVersion {
   displayName: String!
   handle: String!
@@ -481,6 +485,18 @@ enum BulkOperationsSortKeys {
   CREATED_AT
 }
 
+input CalculateReturnInput {
+  orderId: ID!
+  returnLineItems: [CalculateReturnLineItemInput!] = []
+  returnShippingFee: ReturnShippingFeeInput
+}
+
+input CalculateReturnLineItemInput {
+  fulfillmentLineItemId: ID!
+  restockingFee: RestockingFeeInput
+  quantity: Int!
+}
+
 interface CalculatedDiscountApplication {
   description: String
   id: ID!
@@ -536,6 +552,33 @@ type CalculatedOrder implements Node {
   subtotalPriceSet: MoneyBag
   totalOutstandingSet: MoneyBag!
   totalPriceSet: MoneyBag!
+}
+
+type CalculatedRestockingFee {
+  amountSet: MoneyBag!
+  id: ID!
+  percentage: Float!
+}
+
+type CalculatedReturn {
+  id: ID!
+  returnLineItems: [CalculatedReturnLineItem!]!
+  returnShippingFee: CalculatedReturnShippingFee
+}
+
+type CalculatedReturnLineItem {
+  fulfillmentLineItem: FulfillmentLineItem!
+  id: ID
+  quantity: Int!
+  restockingFee: CalculatedRestockingFee
+  subtotalSet: MoneyBag!
+  totalTaxSet: MoneyBag!
+}
+
+type CalculatedReturnShippingFee {
+  amountSet: MoneyBag!
+  id: ID!
+  taxAmountSet: MoneyBag!
 }
 
 type CalculatedShippingLine {
@@ -1990,6 +2033,8 @@ scalar DateTime
 
 scalar Decimal
 
+union Discount = DiscountAutomaticBasic | DiscountCodeBasic
+
 type DiscountAmount {
   amount: MoneyV2!
   appliesOnEachItem: Boolean!
@@ -2000,8 +2045,68 @@ input DiscountAmountInput {
   appliesOnEachItem: Boolean
 }
 
+union DiscountAutomatic = DiscountAutomaticBasic
+
+type DiscountAutomaticActivatePayload {
+  automaticDiscountNode: DiscountAutomaticNode
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountAutomaticBasic {
+  asyncUsageCount: Int!
+  combinesWith: DiscountCombinesWith!
+  customerGets: DiscountCustomerGets!
+  discountClasses: [DiscountClass!]!
+  endsAt: DateTime
+  minimumRequirement: DiscountMinimumRequirement
+  startsAt: DateTime!
+  status: DiscountStatus!
+  title: String!
+}
+
+type DiscountAutomaticBasicCreatePayload {
+  automaticDiscountNode: DiscountAutomaticNode
+  userErrors: [DiscountUserError!]!
+}
+
+input DiscountAutomaticBasicInput {
+  combinesWith: DiscountCombinesWithInput
+  title: String
+  startsAt: DateTime
+  endsAt: DateTime
+  context: DiscountContextInput
+  minimumRequirement: DiscountMinimumRequirementInput
+  customerGets: DiscountCustomerGetsInput
+}
+
+type DiscountAutomaticBasicUpdatePayload {
+  automaticDiscountNode: DiscountAutomaticNode
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountAutomaticDeactivatePayload {
+  automaticDiscountNode: DiscountAutomaticNode
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountAutomaticDeletePayload {
+  deletedAutomaticDiscountId: ID
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountAutomaticNode implements Node {
+  automaticDiscount: DiscountAutomatic!
+  id: ID!
+}
+
 enum DiscountBuyerSelection {
   ALL
+}
+
+enum DiscountClass {
+  PRODUCT
+  ORDER
+  SHIPPING
 }
 
 union DiscountCode = DiscountCodeBasic
@@ -2018,7 +2123,9 @@ type DiscountCodeBasic {
   codesCount: Count
   combinesWith: DiscountCombinesWith!
   customerGets: DiscountCustomerGets!
+  discountClasses: [DiscountClass!]!
   endsAt: DateTime
+  minimumRequirement: DiscountMinimumRequirement
   recurringCycleLimit: Int
   startsAt: DateTime!
   status: DiscountStatus!
@@ -2078,6 +2185,10 @@ enum DiscountCodeSortKeys {
   RELEVANCE
 }
 
+type DiscountCollections {
+  collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): CollectionConnection!
+}
+
 input DiscountCollectionsInput {
   add: [ID!]
   remove: [ID!]
@@ -2104,6 +2215,7 @@ input DiscountContextInput {
 }
 
 type DiscountCustomerGets {
+  items: DiscountItems!
   value: DiscountCustomerGetsValue!
 }
 
@@ -2181,6 +2293,8 @@ enum DiscountErrorCode {
   GOVERNANCE_DENIED
 }
 
+union DiscountItems = AllDiscountItems | DiscountCollections | DiscountProducts
+
 input DiscountItemsInput {
   products: DiscountProductsInput
   collections: DiscountCollectionsInput
@@ -2192,17 +2306,43 @@ input DiscountMarketsInput {
   remove: [ID!]
 }
 
+type DiscountMinimumQuantity {
+  greaterThanOrEqualToQuantity: UnsignedInt64!
+}
+
 input DiscountMinimumQuantityInput {
   greaterThanOrEqualToQuantity: UnsignedInt64
 }
+
+union DiscountMinimumRequirement = DiscountMinimumQuantity | DiscountMinimumSubtotal
 
 input DiscountMinimumRequirementInput {
   quantity: DiscountMinimumQuantityInput
   subtotal: DiscountMinimumSubtotalInput
 }
 
+type DiscountMinimumSubtotal {
+  greaterThanOrEqualToSubtotal: MoneyV2!
+}
+
 input DiscountMinimumSubtotalInput {
   greaterThanOrEqualToSubtotal: Decimal
+}
+
+type DiscountNode implements Node {
+  discount: Discount!
+  id: ID!
+}
+
+type DiscountNodeConnection {
+  edges: [DiscountNodeEdge!]!
+  nodes: [DiscountNode!]!
+  pageInfo: PageInfo!
+}
+
+type DiscountNodeEdge {
+  cursor: String!
+  node: DiscountNode!
 }
 
 input DiscountOnQuantityInput {
@@ -2212,6 +2352,10 @@ input DiscountOnQuantityInput {
 
 type DiscountPercentage {
   percentage: Float!
+}
+
+type DiscountProducts {
+  products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ProductConnection!
 }
 
 input DiscountProductsInput {
@@ -2273,6 +2417,16 @@ type DiscountRedeemCodeEdge {
 
 input DiscountRedeemCodeInput {
   code: String!
+}
+
+enum DiscountSortKeys {
+  CREATED_AT
+  ENDS_AT
+  ID
+  RELEVANCE
+  STARTS_AT
+  TITLE
+  UPDATED_AT
 }
 
 enum DiscountStatus {
@@ -3286,6 +3440,57 @@ type InventoryProperties {
   quantityNames: [InventoryQuantityName!]!
 }
 
+type InventoryPurchaseOrder implements Node {
+  createdAt: DateTime!
+  currency: CurrencyCode!
+  destination: LocationSnapshot
+  id: ID!
+  lineItems(lineItemId: ID, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: PurchaseOrderLineItemSortKeys = ID, query: String): InventoryPurchaseOrderLineItemConnection!
+  name: String!
+  orderedAt: DateTime
+  origin: InventorySupplierSnapshot
+  status: InventoryPurchaseOrderStatus!
+}
+
+type InventoryPurchaseOrderConnection {
+  edges: [InventoryPurchaseOrderEdge!]!
+  nodes: [InventoryPurchaseOrder!]!
+  pageInfo: PageInfo!
+}
+
+type InventoryPurchaseOrderEdge {
+  cursor: String!
+  node: InventoryPurchaseOrder!
+}
+
+type InventoryPurchaseOrderLineItem implements Node {
+  createdAt: DateTime!
+  id: ID!
+  inventoryItem: InventoryItem
+  purchaseOrder: InventoryPurchaseOrder
+  subtotal: MoneyV2
+  title: String
+  totalQuantity: Int!
+  unitCost: MoneyV2
+  variantTitle: String
+}
+
+type InventoryPurchaseOrderLineItemConnection {
+  edges: [InventoryPurchaseOrderLineItemEdge!]!
+  nodes: [InventoryPurchaseOrderLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type InventoryPurchaseOrderLineItemEdge {
+  cursor: String!
+  node: InventoryPurchaseOrderLineItem!
+}
+
+enum InventoryPurchaseOrderStatus {
+  DRAFT
+  ORDERED
+}
+
 type InventoryQuantity implements Node {
   id: ID!
   name: String!
@@ -3345,6 +3550,480 @@ enum InventorySetQuantitiesUserErrorCode {
   IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
   PENDING_APPROVAL
   GOVERNANCE_DENIED
+}
+
+type InventoryShipment implements Node {
+  createdAt: DateTime!
+  dateCreated: DateTime
+  dateReceived: DateTime
+  dateShipped: DateTime
+  id: ID!
+  lineItemTotalQuantity: Int!
+  lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ShipmentLineItemSortKeys = ID, query: String): InventoryShipmentLineItemConnection
+  lineItemsCount(query: String, limit: Int = 10000): Count
+  name: String!
+  status: InventoryShipmentStatus!
+  totalAcceptedQuantity: Int!
+  totalCanceledQuantity: Int!
+  totalReceivedQuantity: Int!
+  totalRejectedQuantity: Int!
+  tracking: InventoryShipmentTracking
+}
+
+type InventoryShipmentConnection {
+  edges: [InventoryShipmentEdge!]!
+  nodes: [InventoryShipment!]!
+  pageInfo: PageInfo!
+}
+
+input InventoryShipmentCreateInput {
+  movementId: ID!
+  trackingInput: InventoryShipmentTrackingInput
+  lineItems: [InventoryShipmentLineItemInput!]!
+}
+
+type InventoryShipmentCreatePayload {
+  inventoryShipment: InventoryShipment
+  userErrors: [InventoryShipmentCreateUserError!]!
+}
+
+type InventoryShipmentCreateUserError {
+  code: InventoryShipmentCreateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryShipmentCreateUserErrorCode {
+  BARCODE_DUPLICATE
+  BARCODE_TOO_LONG
+  BUNDLED_ITEM
+  DUPLICATE_ITEM
+  EMPTY_SHIPMENT_INPUT
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  INVALID_ITEM
+  INVALID_QUANTITY
+  INVALID_SHIPMENT_INPUT
+  INVALID_TRANSFER_STATUS
+  INVALID_URL
+  ITEM_NOT_FOUND
+  LOCATION_NOT_ACTIVE
+  SHIPMENT_NOT_FOUND
+  TRANSFER_NOT_FOUND
+  UNTRACKED_ITEM
+  IDEMPOTENCY_RECORD_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type InventoryShipmentEdge {
+  cursor: String!
+  node: InventoryShipment!
+}
+
+type InventoryShipmentLineItem implements Node {
+  acceptedQuantity: Int!
+  canceledQuantity: Int!
+  createdAt: DateTime!
+  id: ID!
+  inventoryItem: InventoryItem
+  quantity: Int!
+  rejectedQuantity: Int!
+  unreceivedQuantity: Int!
+}
+
+type InventoryShipmentLineItemConnection {
+  edges: [InventoryShipmentLineItemEdge!]!
+  nodes: [InventoryShipmentLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type InventoryShipmentLineItemEdge {
+  cursor: String!
+  node: InventoryShipmentLineItem!
+}
+
+input InventoryShipmentLineItemInput {
+  inventoryItemId: ID!
+  quantity: Int!
+}
+
+type InventoryShipmentMarkInTransitPayload {
+  inventoryShipment: InventoryShipment
+  userErrors: [InventoryShipmentMarkInTransitUserError!]!
+}
+
+type InventoryShipmentMarkInTransitUserError {
+  code: InventoryShipmentMarkInTransitUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryShipmentMarkInTransitUserErrorCode {
+  INVALID_QUANTITY
+  INVALID_SHIPMENT_STATUS
+  ITEM_NOT_FOUND
+  ITEMS_EMPTY
+  LOCATION_NOT_ACTIVE
+  SHIPMENT_NOT_FOUND
+  UNTRACKED_ITEM
+  ACTIVATION_FAILED
+  INVENTORY_STATE_NOT_ACTIVE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+input InventoryShipmentReceiveItemInput {
+  shipmentLineItemId: ID!
+  quantity: Int!
+  reason: InventoryShipmentReceiveLineItemReason!
+}
+
+enum InventoryShipmentReceiveLineItemReason {
+  ACCEPTED
+  REJECTED
+  CANCELED
+}
+
+type InventoryShipmentReceivePayload {
+  inventoryShipment: InventoryShipment
+  userErrors: [InventoryShipmentReceiveUserError!]!
+}
+
+type InventoryShipmentReceiveUserError {
+  code: InventoryShipmentReceiveUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryShipmentReceiveUserErrorCode {
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  INVALID_QUANTITY
+  INVALID_SHIPMENT_INPUT
+  INVALID_SHIPMENT_STATUS
+  ITEM_NOT_FOUND
+  LOCATION_NOT_ACTIVE
+  SHIPMENT_NOT_FOUND
+  LOCATION_NOT_FOUND
+  INTERNAL_ERROR
+  INVENTORY_STATE_NOT_ACTIVE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+enum InventoryShipmentSortKeys {
+  CREATED_AT
+  ID
+  STATUS
+}
+
+enum InventoryShipmentStatus {
+  DRAFT
+  IN_TRANSIT
+  PARTIALLY_RECEIVED
+  RECEIVED
+  OTHER
+}
+
+type InventoryShipmentTracking {
+  arrivesAt: DateTime
+  company: String
+  trackingNumber: String
+  trackingUrl: URL
+}
+
+input InventoryShipmentTrackingInput {
+  trackingNumber: String
+  company: String
+  trackingUrl: URL
+  arrivesAt: DateTime
+}
+
+type InventorySupplierSnapshot {
+  supplierName: String
+}
+
+type InventoryTransfer implements Node {
+  createdAt: DateTime!
+  dateCreated: DateTime
+  destination: LocationSnapshot
+  id: ID!
+  lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryTransferLineItemConnection!
+  lineItemsCount(query: String, limit: Int = 10000): Count
+  name: String!
+  note: String
+  origin: LocationSnapshot
+  receivedQuantity: Int!
+  referenceName: String
+  shipments(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): InventoryShipmentConnection!
+  status: InventoryTransferStatus!
+  tags: [String!]!
+  totalQuantity: Int!
+}
+
+type InventoryTransferCancelPayload {
+  inventoryTransfer: InventoryTransfer
+  userErrors: [InventoryTransferCancelUserError!]!
+}
+
+type InventoryTransferCancelUserError {
+  code: InventoryTransferCancelUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryTransferCancelUserErrorCode {
+  INVALID_TRANSFER_STATUS
+  SHIPMENT_EXISTS
+  TRANSFER_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type InventoryTransferConnection {
+  edges: [InventoryTransferEdge!]!
+  nodes: [InventoryTransfer!]!
+  pageInfo: PageInfo!
+}
+
+input InventoryTransferCreateInput {
+  originLocationId: ID
+  destinationLocationId: ID
+  lineItems: [InventoryTransferLineItemInput!]! = []
+  dateCreated: DateTime
+  note: String
+  tags: [String!]
+  referenceName: String
+}
+
+type InventoryTransferCreatePayload {
+  inventoryTransfer: InventoryTransfer
+  userErrors: [InventoryTransferCreateUserError!]!
+}
+
+type InventoryTransferCreateUserError {
+  code: InventoryTransferCreateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryTransferCreateUserErrorCode {
+  BUNDLED_ITEM
+  DUPLICATE_ITEM
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  INVALID_METAFIELDS
+  INVALID_QUANTITY
+  INVALID_TAG
+  ITEM_NOT_FOUND
+  LOCATION_NOT_ACTIVE
+  LOCATION_NOT_FOUND
+  TAG_EXCEEDS_MAX_LENGTH
+  TRANSFER_NOT_FOUND
+  TRANSFER_ORIGIN_CANNOT_BE_THE_SAME_AS_DESTINATION
+  UNTRACKED_ITEM
+  INVENTORY_STATE_NOT_ACTIVE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type InventoryTransferDeletePayload {
+  deletedId: ID
+  userErrors: [InventoryTransferDeleteUserError!]!
+}
+
+type InventoryTransferDeleteUserError {
+  code: InventoryTransferDeleteUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryTransferDeleteUserErrorCode {
+  INVALID_STATE
+  INVALID_TRANSFER_STATUS
+  TRANSFER_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type InventoryTransferDuplicatePayload {
+  inventoryTransfer: InventoryTransfer
+  userErrors: [InventoryTransferDuplicateUserError!]!
+}
+
+type InventoryTransferDuplicateUserError {
+  code: InventoryTransferDuplicateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryTransferDuplicateUserErrorCode {
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  TRANSFER_NOT_FOUND
+  INVALID_QUANTITY
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type InventoryTransferEdge {
+  cursor: String!
+  node: InventoryTransfer!
+}
+
+input InventoryTransferEditInput {
+  originId: ID
+  destinationId: ID
+  note: String
+  tags: [String!]
+  referenceName: String
+}
+
+type InventoryTransferEditPayload {
+  inventoryTransfer: InventoryTransfer
+  userErrors: [InventoryTransferEditUserError!]!
+}
+
+type InventoryTransferEditUserError {
+  code: InventoryTransferEditUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryTransferEditUserErrorCode {
+  INVALID_METAFIELDS
+  INVALID_TAG
+  LOCATION_NOT_ACTIVE
+  LOCATION_NOT_FOUND
+  TAG_EXCEEDS_MAX_LENGTH
+  TRANSFER_LOCATION_IMMUTABLE
+  TRANSFER_NOT_FOUND
+  TRANSFER_ORIGIN_CANNOT_BE_THE_SAME_AS_DESTINATION
+  INTERNAL_ERROR
+  INVENTORY_STATE_NOT_ACTIVE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type InventoryTransferLineItem implements Node {
+  createdAt: DateTime!
+  id: ID!
+  inventoryItem: InventoryItem
+  pickedForShipmentQuantity: Int!
+  processableQuantity: Int!
+  shippableQuantity: Int!
+  shippedQuantity: Int!
+  totalQuantity: Int!
+}
+
+type InventoryTransferLineItemConnection {
+  edges: [InventoryTransferLineItemEdge!]!
+  nodes: [InventoryTransferLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type InventoryTransferLineItemEdge {
+  cursor: String!
+  node: InventoryTransferLineItem!
+}
+
+input InventoryTransferLineItemInput {
+  inventoryItemId: ID!
+  quantity: Int!
+}
+
+type InventoryTransferLineItemUpdate {
+  deltaQuantity: Int
+  inventoryItemId: ID
+  newQuantity: Int
+}
+
+input InventoryTransferRemoveItemsInput {
+  id: ID!
+  transferLineItemIds: [ID!]
+}
+
+type InventoryTransferRemoveItemsPayload {
+  inventoryTransfer: InventoryTransfer
+  removedQuantities: [InventoryTransferLineItemUpdate!]
+  userErrors: [InventoryTransferRemoveItemsUserError!]!
+}
+
+type InventoryTransferRemoveItemsUserError {
+  code: InventoryTransferRemoveItemsUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryTransferRemoveItemsUserErrorCode {
+  ALL_QUANTITY_SHIPPED
+  CANT_REMOVE_ALL_ITEMS_FROM_READY_TO_SHIP_TRANSFER
+  INVALID_TRANSFER_STATUS
+  ITEM_NOT_FOUND
+  ITEM_PRESENT_ON_DRAFT_SHIPMENT_WITH_ZERO_QUANTITY
+  LOCATION_NOT_FOUND
+  TRANSFER_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+input InventoryTransferSetItemsInput {
+  id: ID!
+  lineItems: [InventoryTransferLineItemInput!]!
+}
+
+type InventoryTransferSetItemsPayload {
+  inventoryTransfer: InventoryTransfer
+  updatedLineItems: [InventoryTransferLineItemUpdate!]
+  userErrors: [InventoryTransferSetItemsUserError!]!
+}
+
+type InventoryTransferSetItemsUserError {
+  code: InventoryTransferSetItemsUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryTransferSetItemsUserErrorCode {
+  BUNDLED_ITEM
+  DUPLICATE_ITEM
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  INVALID_QUANTITY
+  INVALID_TRANSFER_STATUS
+  ITEM_NOT_FOUND
+  LOCATION_NOT_ACTIVE
+  TRANSFER_NOT_FOUND
+  UNTRACKED_ITEM
+  LOCATION_NOT_FOUND
+  INVENTORY_STATE_NOT_ACTIVE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+enum InventoryTransferStatus {
+  DRAFT
+  READY_TO_SHIP
+  IN_PROGRESS
+  TRANSFERRED
+  CANCELED
+  OTHER
 }
 
 scalar JSON
@@ -3675,6 +4354,10 @@ enum LocationEditUserErrorCode {
 input LocationIdentifierInput {
   id: ID
   customId: UniqueMetafieldValueInput
+}
+
+type LocationSnapshot {
+  location: Location
 }
 
 enum LocationSortKeys {
@@ -4747,6 +5430,11 @@ type Mutation {
   customerReplaceTaxExemptions(customerId: ID!, taxExemptions: [TaxExemption!]!): CustomerReplaceTaxExemptionsPayload
   customerUpdate(input: CustomerInput!): CustomerUpdatePayload
   customerUpdateDefaultAddress(customerId: ID!, addressId: ID!): CustomerUpdateDefaultAddressPayload
+  discountAutomaticActivate(id: ID!): DiscountAutomaticActivatePayload
+  discountAutomaticBasicCreate(automaticBasicDiscount: DiscountAutomaticBasicInput!): DiscountAutomaticBasicCreatePayload
+  discountAutomaticBasicUpdate(id: ID!, automaticBasicDiscount: DiscountAutomaticBasicInput!): DiscountAutomaticBasicUpdatePayload
+  discountAutomaticDeactivate(id: ID!): DiscountAutomaticDeactivatePayload
+  discountAutomaticDelete(id: ID!): DiscountAutomaticDeletePayload
   discountCodeActivate(id: ID!): DiscountCodeActivatePayload
   discountCodeBasicCreate(basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicCreatePayload
   discountCodeBasicUpdate(id: ID!, basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicUpdatePayload
@@ -4780,6 +5468,16 @@ type Mutation {
   inventoryAdjustQuantities(input: InventoryAdjustQuantitiesInput!): InventoryAdjustQuantitiesPayload
   inventoryMoveQuantities(input: InventoryMoveQuantitiesInput!): InventoryMoveQuantitiesPayload @deprecated
   inventorySetQuantities(input: InventorySetQuantitiesInput!): InventorySetQuantitiesPayload
+  inventoryShipmentCreate(input: InventoryShipmentCreateInput!): InventoryShipmentCreatePayload
+  inventoryShipmentMarkInTransit(id: ID!, dateShipped: DateTime): InventoryShipmentMarkInTransitPayload
+  inventoryShipmentReceive(id: ID!, lineItems: [InventoryShipmentReceiveItemInput!], dateReceived: DateTime, bulkReceiveAction: InventoryShipmentReceiveLineItemReason): InventoryShipmentReceivePayload
+  inventoryTransferCancel(id: ID!): InventoryTransferCancelPayload
+  inventoryTransferCreate(input: InventoryTransferCreateInput!): InventoryTransferCreatePayload
+  inventoryTransferDelete(id: ID!): InventoryTransferDeletePayload
+  inventoryTransferDuplicate(id: ID!): InventoryTransferDuplicatePayload
+  inventoryTransferEdit(id: ID!, input: InventoryTransferEditInput!): InventoryTransferEditPayload
+  inventoryTransferRemoveItems(input: InventoryTransferRemoveItemsInput!): InventoryTransferRemoveItemsPayload
+  inventoryTransferSetItems(input: InventoryTransferSetItemsInput!): InventoryTransferSetItemsPayload
   locationActivate(locationId: ID!): LocationActivatePayload
   locationAdd(input: LocationAddInput!): LocationAddPayload
   locationDeactivate(locationId: ID!, destinationLocationId: ID): LocationDeactivatePayload
@@ -5771,6 +6469,11 @@ enum ProductVariantsBulkUpdateUserErrorCode {
   GOVERNANCE_DENIED
 }
 
+enum PurchaseOrderLineItemSortKeys {
+  CREATED_AT
+  ID
+}
+
 input PurchasingEntityInput {
   customerId: ID
 }
@@ -5800,6 +6503,9 @@ type QueryRoot {
   customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
   customersCount(query: String, limit: Int = 10000): Count
   discountCodesCount(query: String, limit: Int = 10000): Count
+  discountNode(id: ID!): DiscountNode
+  discountNodes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountSortKeys = ID, query: String, savedSearchId: ID): DiscountNodeConnection!
+  discountNodesCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   discountRedeemCodeBulkCreation(id: ID!): DiscountRedeemCodeBulkCreation
   draftOrder(id: ID!): DraftOrder
   draftOrders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DraftOrderSortKeys = ID, query: String, savedSearchId: ID): DraftOrderConnection!
@@ -5815,6 +6521,12 @@ type QueryRoot {
   inventoryItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryItemConnection!
   inventoryLevel(id: ID!): InventoryLevel
   inventoryProperties: InventoryProperties!
+  inventoryPurchaseOrder(id: ID!): InventoryPurchaseOrder
+  inventoryPurchaseOrders(first: Int, after: String, last: Int, before: String, query: String): InventoryPurchaseOrderConnection!
+  inventoryShipment(id: ID!): InventoryShipment
+  inventoryShipments(first: Int, after: String, last: Int, before: String, sortKey: InventoryShipmentSortKeys = ID, query: String): InventoryShipmentConnection
+  inventoryTransfer(id: ID!): InventoryTransfer
+  inventoryTransfers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: TransferSortKeys = ID, query: String, savedSearchId: ID): InventoryTransferConnection!
   location(id: ID): Location
   locationByIdentifier(identifier: LocationIdentifierInput!): Location
   locations(includeLegacy: Boolean = false, includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: LocationSortKeys = NAME, query: String): LocationConnection!
@@ -5854,6 +6566,7 @@ type QueryRoot {
   publicApiVersions: [ApiVersion!]!
   refund(id: ID!): Refund
   return(id: ID!): Return
+  returnCalculate(input: CalculateReturnInput!): CalculatedReturn
   returnPolicyProfile(id: ID!): ReturnPolicyProfile
   returnPolicyProfiles(default: Boolean, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnPolicyProfileConnection!
   returnReasonDefinitions(ids: [ID!], handles: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ReturnReasonDefinitionSortKeys = ID, query: String): ReturnReasonDefinitionConnection!
@@ -5986,6 +6699,12 @@ type RefundShippingLineEdge {
   node: RefundShippingLine!
 }
 
+type RestockingFee {
+  amountSet: MoneyBag!
+  id: ID!
+  percentage: Float!
+}
+
 input RestockingFeeInput {
   percentage: Float!
 }
@@ -5999,6 +6718,7 @@ type Return implements Node {
   order: Order!
   requestApprovedAt: DateTime
   returnLineItems(processingStatus: ReturnProcessingStatusFilterInput, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnLineItemTypeConnection!
+  returnShippingFees: [ReturnShippingFee!]!
   status: ReturnStatus!
   totalQuantity: Int!
 }
@@ -6098,10 +6818,12 @@ input ReturnInput {
 type ReturnLineItem implements Node & ReturnLineItemType {
   createdAt: DateTime!
   customerNote: String
+  fulfillmentLineItem: FulfillmentLineItem!
   id: ID!
   processableQuantity: Int!
   processedQuantity: Int!
   quantity: Int!
+  restockingFee: RestockingFee
   returnReasonDefinition: ReturnReasonDefinition
   returnReasonNote: String!
   unprocessedQuantity: Int!
@@ -6210,6 +6932,11 @@ input ReturnRequestLineItemInput {
 type ReturnRequestPayload {
   return: Return
   userErrors: [ReturnUserError!]!
+}
+
+type ReturnShippingFee {
+  amountSet: MoneyBag!
+  id: ID!
 }
 
 input ReturnShippingFeeInput {
@@ -6761,6 +7488,11 @@ enum SellingPlanRemainingBalanceChargeTrigger {
 enum SellingPlanReserve {
   ON_FULFILLMENT
   ON_SALE
+}
+
+enum ShipmentLineItemSortKeys {
+  CREATED_AT
+  ID
 }
 
 type ShippingLine {
@@ -7760,6 +8492,17 @@ enum TaxExemption {
   US_WI_RESELLER_EXEMPTION
   US_WY_RESELLER_EXEMPTION
   US_DC_RESELLER_EXEMPTION
+}
+
+enum TransferSortKeys {
+  CREATED_AT
+  DESTINATION_NAME
+  EXPECTED_SHIPMENT_ARRIVAL
+  ID
+  NAME
+  ORIGIN_NAME
+  SOURCE_NAME
+  STATUS
 }
 
 type TranslatableContent {

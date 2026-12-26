@@ -65,8 +65,11 @@ Use `availableLocales` for supported base languages and `shopLocales` for config
 | Order edits | Begin an edit, stage items, change quantities, apply or replace a line discount, and add, update or remove shipping. Review the calculated order and commit with `write_order_edits`. | Native shop-currency orders only. Each editor can access only its own sessions. No location override or per-item tax exemption. Update only shipping lines added in this edit. |
 | Manual payments | Use `orderMarkAsPaid` or `orderCreateManualPayment` to record the full amount received on a pending manual order. Check `canMarkAsPaid` and read the resulting sale. | Requires `write_orders`. No partial payments, backdating, arbitrary gateway names or card captures. |
 | Refunds | `refundCreate` verifies transaction parents, gateway and currency against the actual payment allocation. The mutation, order and node reads group all legs of that request. | Send the calculated amounts per payment. Over-refunding and replacement gift cards are unavailable here. A key from an older release that discarded payment or restock details may conflict. Verify its receipt before considering another request. |
-| Returns | Use `read_returns` for reasons, returnable lines and returns. Request or create returns, approve or decline requests and close eligible returns with `write_returns`. The default policy uses `read_legal_policies`. | Returnable shipment details need order or matching fulfillment access. A line split between shipments cannot start a claim. Processing, exchanges, refunds, reverse shipping, notifications and cancellation or reopening are separate workflows. |
+| Returns | Use `read_returns` for reasons, eligible units, `returnCalculate` previews and returns. Request or create returns, approve or decline requests and close eligible returns with `write_returns`. The default policy uses `read_legal_policies`. | Returnable shipment details need order or matching fulfillment access. Choose a fulfillment line and submit separate requests for different shipments of the same order line. If earlier claims lack a shipment ID, the API withholds ambiguous units. Historical lines without a known shipment return a field error when you select `fulfillmentLineItem`. Processing, exchanges, refunds, reverse shipping, notifications and cancellation or reopening are separate workflows. |
 | Fulfillment | List fulfillment orders and move or reschedule them. Record carrier events, view event history, update tracking and cancel a fulfillment. | Routing requires a merchant-managed or third-party write grant. Assigned access follows the app’s active service locations. Carrier events require `write_fulfillments`. Tracking supports one package. Archway can also schedule an open fulfillment order. |
+| Purchase orders | Read open orders, supplier names, destinations and line costs with `read_inventory_purchase_orders`. | Drafts show as `DRAFT`. Ordered and received purchases show as `ORDERED` until closure. Native purchase order writes remain separate. |
+| Inventory transfers | Read transfers and shipments with their respective scopes. Create, duplicate, edit and cancel transfers. Update draft quantities. Create shipments, dispatch and receive them. | Read location and inventory item details with their own grants. Location snapshots link to current locations. Route changes stop once a shipment exists. Receiving supports acceptance and rejection. No ready-to-ship reservation, shipment editing or custom shipment dates. |
+| Automatic discounts | With `write_discounts`, create, update, activate, deactivate and delete basic automatic discounts. With `read_discounts`, search both methods via `discountNodes`, inspect a `discountNode` or use `discountNodesCount`. | Basic fixed and percentage offers only. Product and collection reads require catalog access. No segment targeting, relevance sorting, tags or automatic recurring limits. A native discount with both minimums retains them. Selecting or replacing its single GraphQL minimum gives an error. |
 | Code discounts | Create or update a basic discount and activate, deactivate or delete it with `write_discounts`. | The code and value type are fixed. Set a current date range before activating. |
 | Contract details | Read a subscription line’s recurring unit price, variant image and the shipping, local delivery or pickup option on the contract. | Fixed recurring prices have no scheduled adjustments. Live images require product read access. Delivery details require a visible origin when one is recorded. |
 | Product discovery | Page through distinct `productTags`, `productTypes` and `productVendors`. Look up collections by ID, handle or unique metafield. Delete a collection by ID. | Custom IDs require an explicit namespace and an existing merchant definition with unique values enabled. |
@@ -109,6 +112,11 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | `productVariantsBulkUpdate` | `cm.price.set` (when price changes) or `cm.variant.update` | 2 (level 1 when price changes by more than 10%) | No |
 | `inventorySetQuantities`, `inventoryAdjustQuantities` | `cm.inventory.adjust` | 2 | No |
 | `inventoryMoveQuantities` | `cm.inventory.move` | 2 | No |
+| `inventoryTransferCreate`, `inventoryTransferDuplicate` | `cm.inventory.transfer_create` | 2 | No |
+| `inventoryTransferEdit`, `inventoryTransferSetItems`, `inventoryTransferRemoveItems` | `cm.inventory.transfer_update` | 2 | No |
+| `inventoryTransferCancel` | `cm.inventory.transfer_cancel` | 2 | No |
+| `inventoryTransferDelete` | `cm.inventory.transfer_delete` | 1 | No |
+| `inventoryShipmentCreate`, `inventoryShipmentMarkInTransit`, `inventoryShipmentReceive` | `cm.inventory_shipment.create`, `cm.inventory_shipment.ship`, `cm.inventory_shipment.receive` | 2 | No |
 | `orderClose`, `orderOpen` | `cm.order.close`, `cm.order.open` | 2 | No |
 | `subscriptionContractPause`, `subscriptionContractActivate`, `subscriptionContractCancel` | `cm.subscription.pause`, `cm.subscription.resume`, `cm.subscription.cancel` | 2 | No |
 | `metaobjectCreate`, `metaobjectUpdate`, `metaobjectUpsert`, `metaobjectDelete` | `cm.metaobject.*` | 2, delete 1 | No |
@@ -123,14 +131,14 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | `returnCreate`, `returnApproveRequest`, `returnDeclineRequest` | `cm.return.create`, `cm.return.approve`, `cm.return.decline` | 1 | No |
 | `fulfillmentOrderMove`, `fulfillmentOrderReschedule` | `cm.fulfillment_order.move`, `cm.fulfillment_order.reschedule` | 2 | No |
 | `fulfillmentTrackingInfoUpdate`, `fulfillmentCancel`, `fulfillmentEventCreate` | `cm.fulfillment.update`, `cm.fulfillment.cancel`, `cm.fulfillment_event.create` | 2 | No |
-| `discountCodeBasicUpdate`, `discountCodeActivate`, `discountCodeDeactivate`, `discountCodeDelete` | `cm.discount.update`, `cm.discount.delete` | 1 | No |
+| `discountAutomaticBasicUpdate`, `discountAutomaticActivate`, `discountAutomaticDeactivate`, `discountAutomaticDelete`, `discountCodeBasicUpdate`, `discountCodeActivate`, `discountCodeDeactivate`, `discountCodeDelete` | `cm.discount.update`, `cm.discount.delete` | 1 | No |
 | `refundCreate` | `cm.payment.refund` | 2 (level 1 at 50.00 or more) | Yes |
 | `fulfillmentCreate` | `cm.fulfillment.create` | 2 | No |
 | `customerCreate` | `cm.customer.create` | 2 | No |
 | `customerUpdate` | `cm.customer.update` | 2 | No |
 | `collectionCreate` | `cm.collection.create` | 2 | No |
 | `collectionUpdate` | `cm.collection.update` | 2 | No |
-| `discountCodeBasicCreate` | `cm.discount.create` | 1 | No |
+| `discountCodeBasicCreate`, `discountAutomaticBasicCreate` | `cm.discount.create` | 1 | No |
 | `metafieldsSet` | `cm.metafield.set` | 2 | No |
 | `fulfillmentOrderHold` | `cm.fulfillment_order.hold` | 2 | No |
 | `fulfillmentOrderReleaseHold` | `cm.fulfillment_order.release_hold` | 2 | No |
@@ -142,6 +150,12 @@ Use the `Order` ID for `orderEditBegin`. The result contains both a `CalculatedO
 A positive `totalOutstandingSet` means the customer owes money. A negative amount means the order has a credit. Commit leaves settlement for a separate action. The commit request binds the signed balance and versions of both the order and the session. Resolve pending taxes before requesting approval. If the terms change while the request is under review, refresh the preview and request a new approval.
 
 Use a different idempotency key for each logical change and keep that key unchanged when retrying. An edit with a return or an item refund can be restricted by the existing order rules. A manual payment records money already received outside checkout. It does not contact a card provider to charge the customer.
+
+### Receiving inventory
+
+Use `write_inventory_transfers` for transfer changes, `write_inventory_shipments` to create and dispatch shipments, and `write_inventory_shipments_received_items` to receive stock. Select shipment fields only with shipment read access. Include `@idempotent(key: $key)` on `inventoryTransferCreate`, `inventoryTransferDuplicate`, `inventoryTransferSetItems`, `inventoryShipmentCreate` and [`inventoryShipmentReceive`](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/inventoryShipmentReceive).
+
+Retries return the recorded item quantities. Related locations, catalog items and shipment links are live reads. A later route change invalidates a pending shipment creation. An app cannot reuse another caller’s idempotency key to retrieve a stored result.
 
 ### Upgrading inventory clients
 

@@ -1,4 +1,4 @@
-// Shopify's access scopes, as data: every scope handle on shopify.dev/docs/api/usage/access-scopes (6 Dec 2026), what Archway does with it,
+// Shopify access scopes from shopify.dev/docs/api/usage/access-scopes and the 2026-10 Admin reference, what Archway does with each,
 // and which scopes it implies. One registry, three uses: a merchant or developer asks for scopes (`parseScopes` refuses an unknown handle with
 // Shopify's `invalid_scope`), the Admin GraphQL guard reads an installation's grants (`expand`, `satisfies`), and the admin shows each one
 // with its support state.
@@ -46,7 +46,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "customers", support: "api", note: "Customers and their addresses." },
   { resource: "delivery_customizations", support: "recorded", note: "Delivery customization functions." },
   { resource: "delivery_promises", support: "recorded", note: "Delivery promises." },
-  { resource: "discounts", support: "api", note: "Basic discount codes and discount webhooks." },
+  { resource: "discounts", support: "api", note: "Basic automatic and code discounts, redeem codes and discount webhooks." },
   { resource: "draft_orders", support: "api", note: "Draft orders." },
   { resource: "files", support: "recorded", note: "Files." },
   { resource: "fulfillment_constraint_rules", support: "recorded", note: "Fulfillment constraint rules." },
@@ -54,9 +54,9 @@ const FAMILIES: readonly Family[] = [
   { resource: "gift_card_transactions", support: "recorded", note: "Gift card credits and debits." },
   { resource: "gift_cards", support: "api", note: "Gift cards." },
   { resource: "inventory", support: "api", note: "Inventory items, levels and quantity changes." },
-  { resource: "inventory_shipments", support: "webhooks", note: "Inventory shipments: the inventory_shipments/* webhook topics." },
-  { resource: "inventory_shipments_received_items", support: "webhooks", note: "Received items on inventory shipments: the inventory_shipments/receive webhook topic." },
-  { resource: "inventory_transfers", support: "webhooks", note: "Inventory transfers." },
+  { resource: "inventory_shipments", support: "api", note: "Read inventory shipments, create them and mark them in transit." },
+  { resource: "inventory_shipments_received_items", support: "api", note: "Receive items on inventory shipments." },
+  { resource: "inventory_transfers", support: "api", note: "Inventory transfers." },
   { resource: "legal_policies", support: "api", note: "Shop policies." },
   { resource: "locales", support: "api", note: "Shop locale reads." },
   { resource: "locations", support: "api", note: "Locations." },
@@ -105,6 +105,7 @@ const SINGLES: readonly { handle: string; support: Support; implies?: readonly s
   { handle: "read_marketplace_fulfillment_orders", support: "recorded", note: "Fulfillment orders of a marketplace." },
   { handle: "read_customer_payment_methods", support: "recorded", note: "Customer payment methods." },
   { handle: "read_financial_kyc_information", support: "recorded", note: "Financial KYC information." },
+  { handle: "read_inventory_purchase_orders", support: "api", note: "Purchase orders, suppliers and line costs." },
   { handle: "read_merchant_approval_signals", support: "recorded", note: "Merchant approval signals." },
   { handle: "read_online_store_pages", support: "api", implies: ["read_content"], note: "Pages, blogs and articles (an alternative to read_content)." },
   { handle: "write_online_store_pages", support: "api", implies: ["write_content", "read_online_store_pages"], note: "Pages, blogs and articles (an alternative to write_content)." },
