@@ -18,7 +18,7 @@ import type { MenuItem } from "./menus.ts";
 import { readRedirects } from "./redirects.ts";
 import { parseType, referencedGids } from "./values.ts";
 
-type Owner = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP";
+type Owner = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP" | "LOCATION";
 
 // ---- per-request state -------------------------------------------------------------------------
 
@@ -227,6 +227,7 @@ const QueryRoot = {
 export const contentResolvers: ResolverMap = {
   QueryRoot,
   Shop: { ...metafieldResolvers("SHOP", (_p, ctx) => ctx.orgId, () => ({ __typename: "Shop" })), brand: (_s, _a, ctx) => brand(ctx) },
+  Location: metafieldResolvers("LOCATION", (store) => store.id, same),
   Product: metafieldResolvers("PRODUCT", (p) => p.id, typed("Product")),
   ProductVariant: metafieldResolvers("PRODUCTVARIANT", (v) => v.id, same),
   Collection: metafieldResolvers("COLLECTION", (c) => c.id, typed("Collection")),

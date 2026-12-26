@@ -1,6 +1,9 @@
 // Catalog and content resolvers for the Storefront schema. Parents are the port's domain objects;
 // fields that are not listed here fall through to graphql's default resolver (property of the same name, else null).
 import { randomBytes } from "node:crypto";
+import { GraphQLError } from "graphql";
+import { locationGid, locationIdOf } from "../ucp/location.ts";
+import { availability, orderedStores, pickupById, type LocationArgs, type PickupStore } from "./locations.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
 import { decodeCursor, encodeCursor, gid, htmlToText, iso, money, parseGid, truncate } from "../format.ts";
 import { computeFilters, readFilterSettings } from "./facets.ts";
@@ -145,6 +148,25 @@ export function toConnection<T>(nodes: T[], cursors: string[], pageInfo: object,
 export function listConnection<T extends { legacyId: string }, N = T>(kind: string, all: T[], args: PageArgs, map: (x: T) => N = (x) => x as unknown as N, extra: object = {}) {
   const s = slice(all.map((value) => ({ kind, legacyId: value.legacyId, value })), args);
   return toConnection(s.items.map((i) => map(i.value)), s.cursors, s.pageInfo, { totalCount: all.length, ...extra });
+}
+
+// Locations have UUIDs, so their cursors must survive a round trip without the legacy numeric ID conversion.
+async function locationConnection(ctx: Ctx, args: LocationArgs, variant?: Variant) {
+  if (variant && !variant.requiresShipping) return emptyConnection();
+  const stores = await orderedStores(ctx, variant ? { ...args, sortKey: args.near ? "DISTANCE" : "CITY" } : args);
+  const kind = variant ? `StoreAvailability/${variant.legacyId}` : "Location";
+  const cursor = (store: PickupStore) => Buffer.from(`${kind}/${store.id}`).toString("base64url");
+  function index(value?: string | null) {
+    if (value == null) return null;
+    const pos = stores.findIndex(store => cursor(store) === value);
+    if (pos < 0) throw new GraphQLError("Invalid pickup location cursor.", { extensions: { code: "BAD_REQUEST" } });
+    return pos;
+  }
+  const range = pageRange(stores.length, index(args.after), index(args.before), args);
+  const page = stores.slice(range.from, range.to);
+  const cursors = page.map(cursor);
+  const info = pageInfo(cursors, range);
+  return variant ? toConnection(await availability(ctx, variant, page), cursors, info) : toConnection(page, cursors, info);
 }
 
 // ---- value mappers --------------------------------------------------------------------------
@@ -371,7 +393,7 @@ const VariantResolvers = {
     return listConnection("ProductVariantComponent", items, a);
   },
   sellingPlanAllocations: async (v: VariantNode, a: PageArgs, ctx: Ctx) => variantSellingPlanAllocations(ctx, v, a, await shownPrices(ctx, v)),
-  storeAvailability: emptyList,
+  storeAvailability: (v: VariantNode, a: LocationArgs, ctx: Ctx) => locationConnection(ctx, a, v),
   quantityPriceBreaks: emptyList,
   quantityRule: () => ({ minimum: 1, maximum: null, increment: 1 }),
   // A weight that was set is in grams. One that was not is 0 in the shop's own unit (pounds in the US, kilograms elsewhere), as Shopify's default.
@@ -724,6 +746,8 @@ const SitemapResolvers = {
 const firstOf = async <T>(list: Promise<T[]>) => (await list)[0] ?? null;
 
 async function lookupNode(ctx: Ctx, id: string): Promise<unknown> {
+  const locationId = locationIdOf(id);
+  if (locationId) return pickupById(ctx, locationId);
   const g = parseGid(id);
   if (!g) return null;
   const port = catalog(ctx);
@@ -746,6 +770,7 @@ const withType = (type: string, value: object | null) => (value ? { __typename: 
 
 const QueryRoot = {
   shop: () => ({}),
+  locations: (_r: unknown, a: LocationArgs, ctx: Ctx) => locationConnection(ctx, a),
   paymentSettings: (_r: unknown, _a: unknown, ctx: Ctx) => paymentSettings(ctx),
   localization: (_r: unknown, _a: unknown, ctx: Ctx) => localization(ctx),
 
@@ -858,6 +883,7 @@ const QueryRoot = {
 export const catalogResolvers: ResolverMap = {
   QueryRoot,
   Shop: ShopResolvers,
+  Location: { id: (store: PickupStore) => locationGid(store.id) },
   Product: ProductResolvers,
   ProductVariant: VariantResolvers,
   ProductOption: OptionResolvers,
