@@ -96,21 +96,21 @@ enum BillingAttemptUserErrorCode {
   PROCESSING_FAILED
 }
 
+enum BulkMutationErrorCode {
+  OPERATION_IN_PROGRESS
+  INVALID_MUTATION
+  INVALID_STAGED_UPLOAD_FILE
+  NO_SUCH_FILE
+  INTERNAL_FILE_SERVER_ERROR
+  LIMIT_REACHED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 type BulkMutationUserError {
   code: BulkMutationErrorCode
   field: [String!]
   message: String!
-}
-
-enum BulkMutationErrorCode {
-  INTERNAL_FILE_SERVER_ERROR
-  INVALID_MUTATION
-  INVALID_STAGED_UPLOAD_FILE
-  LIMIT_REACHED
-  NO_SUCH_FILE
-  OPERATION_IN_PROGRESS
-  PENDING_APPROVAL
-  GOVERNANCE_DENIED
 }
 
 type BulkOperation implements Node {
@@ -131,6 +131,17 @@ type BulkOperation implements Node {
 type BulkOperationCancelPayload {
   bulkOperation: BulkOperation
   userErrors: [UserError!]!
+}
+
+type BulkOperationConnection {
+  edges: [BulkOperationEdge!]!
+  nodes: [BulkOperation!]!
+  pageInfo: PageInfo!
+}
+
+type BulkOperationEdge {
+  cursor: String!
+  node: BulkOperation!
 }
 
 enum BulkOperationErrorCode {
@@ -160,8 +171,8 @@ enum BulkOperationStatus {
 }
 
 enum BulkOperationType {
-  MUTATION
   QUERY
+  MUTATION
 }
 
 type BulkOperationUserError {
@@ -171,11 +182,16 @@ type BulkOperationUserError {
 }
 
 enum BulkOperationUserErrorCode {
+  OPERATION_IN_PROGRESS
   INVALID
   LIMIT_REACHED
-  OPERATION_IN_PROGRESS
   PENDING_APPROVAL
   GOVERNANCE_DENIED
+}
+
+enum BulkOperationsSortKeys {
+  COMPLETED_AT
+  CREATED_AT
 }
 
 type Collection implements Node {
@@ -2431,6 +2447,8 @@ enum InventorySetQuantitiesUserErrorCode {
   GOVERNANCE_DENIED
 }
 
+scalar JSON
+
 type Job {
   done: Boolean!
   id: ID!
@@ -2485,6 +2503,26 @@ input LinkedMetafieldCreateInput {
   namespace: String!
   key: String!
   values: [String!]
+}
+
+enum LocalizableContentType {
+  JSON_STRING
+  JSON
+  LINK
+  LIST_LINK
+  LIST_MULTI_LINE_TEXT_FIELD
+  LIST_SINGLE_LINE_TEXT_FIELD
+  LIST_URL
+  MULTI_LINE_TEXT_FIELD
+  RICH_TEXT_FIELD
+  SINGLE_LINE_TEXT_FIELD
+  STRING
+  URL
+  FILE_REFERENCE
+  LIST_FILE_REFERENCE
+  HTML
+  URI
+  INLINE_RICH_TEXT
 }
 
 input LocalizedFieldInput {
@@ -2745,6 +2783,20 @@ type Metafield implements Node {
   value: String!
 }
 
+type MetafieldDefinitionType {
+  name: String!
+}
+
+type MetafieldDefinitionValidation {
+  name: String!
+  value: String
+}
+
+input MetafieldDefinitionValidationInput {
+  name: String!
+  value: String!
+}
+
 input MetafieldInput {
   id: ID
   namespace: String
@@ -2823,6 +2875,279 @@ enum MetafieldsSetUserErrorCode {
   GOVERNANCE_DENIED
 }
 
+type Metaobject implements Node {
+  capabilities: MetaobjectCapabilityData!
+  createdAt: DateTime!
+  displayName: String!
+  field(key: String!): MetaobjectField
+  fields: [MetaobjectField!]!
+  handle: String!
+  id: ID!
+  type: String!
+  updatedAt: DateTime!
+  values: JSON!
+}
+
+type MetaobjectAccess {
+  storefront: MetaobjectStorefrontAccess!
+}
+
+input MetaobjectAccessInput {
+  storefront: MetaobjectStorefrontAccess
+}
+
+type MetaobjectCapabilities {
+  publishable: MetaobjectCapabilitiesPublishable!
+}
+
+type MetaobjectCapabilitiesPublishable {
+  enabled: Boolean!
+}
+
+input MetaobjectCapabilityCreateInput {
+  publishable: MetaobjectCapabilityPublishableInput
+}
+
+type MetaobjectCapabilityData {
+  publishable: MetaobjectCapabilityDataPublishable
+}
+
+input MetaobjectCapabilityDataInput {
+  publishable: MetaobjectCapabilityDataPublishableInput
+}
+
+type MetaobjectCapabilityDataPublishable {
+  status: MetaobjectStatus!
+}
+
+input MetaobjectCapabilityDataPublishableInput {
+  status: MetaobjectStatus!
+}
+
+input MetaobjectCapabilityPublishableInput {
+  enabled: Boolean!
+}
+
+input MetaobjectCapabilityUpdateInput {
+  publishable: MetaobjectCapabilityPublishableInput
+}
+
+type MetaobjectConnection {
+  edges: [MetaobjectEdge!]!
+  nodes: [Metaobject!]!
+  pageInfo: PageInfo!
+}
+
+input MetaobjectCreateInput {
+  type: String!
+  handle: String
+  fields: [MetaobjectFieldInput!]
+  capabilities: MetaobjectCapabilityDataInput
+  values: JSON
+}
+
+type MetaobjectCreatePayload {
+  metaobject: Metaobject
+  userErrors: [MetaobjectUserError!]!
+}
+
+type MetaobjectDefinition implements Node {
+  access: MetaobjectAccess!
+  capabilities: MetaobjectCapabilities!
+  createdAt: DateTime!
+  description: String
+  displayNameKey: String
+  fieldDefinitions: [MetaobjectFieldDefinition!]!
+  id: ID!
+  metaobjectsCount: Int!
+  name: String!
+  type: String!
+  updatedAt: DateTime!
+}
+
+type MetaobjectDefinitionConnection {
+  edges: [MetaobjectDefinitionEdge!]!
+  nodes: [MetaobjectDefinition!]!
+  pageInfo: PageInfo!
+}
+
+input MetaobjectDefinitionCreateInput {
+  name: String
+  description: String
+  type: String!
+  fieldDefinitions: [MetaobjectFieldDefinitionCreateInput!]
+  access: MetaobjectAccessInput
+  displayNameKey: String
+  capabilities: MetaobjectCapabilityCreateInput
+}
+
+type MetaobjectDefinitionCreatePayload {
+  metaobjectDefinition: MetaobjectDefinition
+  userErrors: [MetaobjectUserError!]!
+}
+
+type MetaobjectDefinitionDeletePayload {
+  deletedId: ID
+  userErrors: [MetaobjectUserError!]!
+}
+
+type MetaobjectDefinitionEdge {
+  cursor: String!
+  node: MetaobjectDefinition!
+}
+
+input MetaobjectDefinitionUpdateInput {
+  name: String
+  description: String
+  fieldDefinitions: [MetaobjectFieldDefinitionOperationInput!]
+  access: MetaobjectAccessInput
+  displayNameKey: String
+  capabilities: MetaobjectCapabilityUpdateInput
+}
+
+type MetaobjectDefinitionUpdatePayload {
+  metaobjectDefinition: MetaobjectDefinition
+  userErrors: [MetaobjectUserError!]!
+}
+
+type MetaobjectDeletePayload {
+  deletedId: ID
+  userErrors: [MetaobjectUserError!]!
+}
+
+type MetaobjectEdge {
+  cursor: String!
+  node: Metaobject!
+}
+
+type MetaobjectField {
+  jsonValue: JSON
+  key: String!
+  type: String!
+  value: String
+}
+
+type MetaobjectFieldDefinition {
+  description: String
+  key: String!
+  name: String!
+  required: Boolean!
+  type: MetafieldDefinitionType!
+  validations: [MetafieldDefinitionValidation!]!
+}
+
+input MetaobjectFieldDefinitionCreateInput {
+  key: String!
+  type: String!
+  name: String
+  description: String
+  required: Boolean = false
+  validations: [MetafieldDefinitionValidationInput!]
+}
+
+input MetaobjectFieldDefinitionOperationInput {
+  create: MetaobjectFieldDefinitionCreateInput
+  update: MetaobjectFieldDefinitionUpdateInput
+}
+
+input MetaobjectFieldDefinitionUpdateInput {
+  key: String!
+  name: String
+  description: String
+  required: Boolean
+  validations: [MetafieldDefinitionValidationInput!]
+}
+
+input MetaobjectFieldInput {
+  key: String!
+  value: String!
+}
+
+input MetaobjectHandleInput {
+  type: String!
+  handle: String!
+}
+
+enum MetaobjectStatus {
+  DRAFT
+  ACTIVE
+}
+
+enum MetaobjectStorefrontAccess {
+  NONE
+  PUBLIC_READ
+}
+
+input MetaobjectUpdateInput {
+  handle: String
+  fields: [MetaobjectFieldInput!]
+  capabilities: MetaobjectCapabilityDataInput
+  values: JSON
+}
+
+type MetaobjectUpdatePayload {
+  metaobject: Metaobject
+  userErrors: [MetaobjectUserError!]!
+}
+
+input MetaobjectUpsertInput {
+  handle: String
+  fields: [MetaobjectFieldInput!]
+  capabilities: MetaobjectCapabilityDataInput
+}
+
+type MetaobjectUpsertPayload {
+  metaobject: Metaobject
+  userErrors: [MetaobjectUserError!]!
+}
+
+type MetaobjectUserError {
+  code: MetaobjectUserErrorCode
+  elementIndex: Int
+  elementKey: String
+  field: [String!]
+  message: String!
+}
+
+enum MetaobjectUserErrorCode {
+  INVALID
+  INCLUSION
+  TAKEN
+  TOO_LONG
+  TOO_SHORT
+  PRESENT
+  BLANK
+  INVALID_TYPE
+  INVALID_VALUE
+  INVALID_OPTION
+  DUPLICATE_FIELD_INPUT
+  UNDEFINED_OBJECT_TYPE
+  UNDEFINED_OBJECT_FIELD
+  OBJECT_FIELD_TAKEN
+  OBJECT_FIELD_REQUIRED
+  RECORD_NOT_FOUND
+  INTERNAL_ERROR
+  MAX_DEFINITIONS_EXCEEDED
+  MAX_OBJECTS_EXCEEDED
+  INPUT_LIMIT_EXCEEDED
+  IMMUTABLE
+  NOT_AUTHORIZED
+  RESERVED_NAME
+  DISPLAY_NAME_CONFLICT
+  ADMIN_ACCESS_INPUT_NOT_ALLOWED
+  APP_CONFIG_MANAGED
+  STANDARD_METAOBJECT_DEFINITION_DEPENDENT_ON_APP
+  CAPABILITY_NOT_ENABLED
+  URL_HANDLE_TAKEN
+  URL_HANDLE_INVALID
+  URL_HANDLE_BLANK
+  FIELD_TYPE_INVALID
+  MISSING_REQUIRED_KEYS
+  REFERENCE_EXISTS_ERROR
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 type Model3d implements Media & Node {
   alt: String
   createdAt: DateTime!
@@ -2887,6 +3212,13 @@ type Mutation {
   fulfillmentServiceUpdate(id: ID!, name: String, callbackUrl: URL, trackingSupport: Boolean, inventoryManagement: Boolean, requiresShippingMethod: Boolean = true): FulfillmentServiceUpdatePayload
   inventorySetQuantities(input: InventorySetQuantitiesInput!): InventorySetQuantitiesPayload
   metafieldsSet(metafields: [MetafieldsSetInput!]!): MetafieldsSetPayload
+  metaobjectCreate(metaobject: MetaobjectCreateInput!): MetaobjectCreatePayload
+  metaobjectDefinitionCreate(definition: MetaobjectDefinitionCreateInput!): MetaobjectDefinitionCreatePayload
+  metaobjectDefinitionDelete(id: ID!): MetaobjectDefinitionDeletePayload
+  metaobjectDefinitionUpdate(id: ID!, definition: MetaobjectDefinitionUpdateInput!): MetaobjectDefinitionUpdatePayload
+  metaobjectDelete(id: ID!): MetaobjectDeletePayload
+  metaobjectUpdate(id: ID!, metaobject: MetaobjectUpdateInput!): MetaobjectUpdatePayload
+  metaobjectUpsert(handle: MetaobjectHandleInput!, metaobject: MetaobjectUpsertInput, values: JSON): MetaobjectUpsertPayload
   orderUpdate(input: OrderInput!): OrderUpdatePayload
   productCreate(product: ProductCreateInput, media: [CreateMediaInput!]): ProductCreatePayload
   productUpdate(product: ProductUpdateInput, media: [CreateMediaInput!], identifier: ProductUpdateIdentifiers): ProductUpdatePayload
@@ -2903,8 +3235,11 @@ type Mutation {
   subscriptionBillingAttemptCreate(subscriptionContractId: ID!, subscriptionBillingAttemptInput: SubscriptionBillingAttemptInput!): SubscriptionBillingAttemptCreatePayload
   subscriptionBillingCycleSkip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleSkipPayload
   subscriptionBillingCycleUnskip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleUnskipPayload
+  subscriptionContractActivate(actor: SubscriptionActor, subscriptionContractId: ID!): SubscriptionContractActivatePayload
   subscriptionContractAtomicCreate(input: SubscriptionContractAtomicCreateInput!): SubscriptionContractAtomicCreatePayload
+  subscriptionContractCancel(actor: SubscriptionActor, subscriptionContractId: ID!): SubscriptionContractCancelPayload
   subscriptionContractCreate(input: SubscriptionContractCreateInput!): SubscriptionContractCreatePayload @deprecated
+  subscriptionContractPause(actor: SubscriptionActor, subscriptionContractId: ID!): SubscriptionContractPausePayload
   subscriptionContractSetNextBillingDate(contractId: ID!, date: DateTime!): SubscriptionContractSetNextBillingDatePayload
   subscriptionContractUpdate(actor: SubscriptionActor, contractId: ID!): SubscriptionContractUpdatePayload @deprecated
   subscriptionDraftCommit(draftId: ID!): SubscriptionDraftCommitPayload @deprecated
@@ -2916,6 +3251,8 @@ type Mutation {
   subscriptionDraftUpdate(draftId: ID!, input: SubscriptionDraftInput!): SubscriptionDraftUpdatePayload @deprecated
   tagsAdd(id: ID!, tags: [String!]!): TagsAddPayload
   tagsRemove(id: ID!, tags: [String!]!): TagsRemovePayload
+  translationsRegister(resourceId: ID!, translations: [TranslationInput!]!): TranslationsRegisterPayload
+  translationsRemove(resourceId: ID!, translationKeys: [String!]!, locales: [String!]!, marketIds: [ID!]): TranslationsRemovePayload
   webhookSubscriptionCreate(topic: WebhookSubscriptionTopic!, webhookSubscription: WebhookSubscriptionInput!): WebhookSubscriptionCreatePayload
   webhookSubscriptionDelete(id: ID!): WebhookSubscriptionDeletePayload
   webhookSubscriptionUpdate(id: ID!, webhookSubscription: WebhookSubscriptionInput!): WebhookSubscriptionUpdatePayload
@@ -3182,6 +3519,8 @@ type Product implements Node {
   priceRangeV2: ProductPriceRangeV2!
   productType: String!
   publishedAt: DateTime
+  sellingPlanGroups(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SellingPlanGroupConnection!
+  sellingPlanGroupsCount: Count
   seo: SEO!
   status: ProductStatus!
   tags: [String!]!
@@ -3331,6 +3670,7 @@ type ProductUpdatePayload {
 type ProductVariant implements Node {
   availableForSale: Boolean!
   barcode: String @deprecated
+  barcodes(first: Int, after: String, last: Int, before: String): ProductVariantBarcodeConnection!
   compareAtPrice: Money
   createdAt: DateTime!
   displayName: String!
@@ -3346,10 +3686,27 @@ type ProductVariant implements Node {
   price: Money!
   product: Product!
   selectedOptions: [SelectedOption!]!
+  sellingPlanGroups(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SellingPlanGroupConnection!
+  sellingPlanGroupsCount: Count
   sku: String
   taxable: Boolean!
   title: String!
   updatedAt: DateTime!
+}
+
+type ProductVariantBarcode {
+  value: String!
+}
+
+type ProductVariantBarcodeConnection {
+  edges: [ProductVariantBarcodeEdge!]!
+  nodes: [ProductVariantBarcode!]!
+  pageInfo: PageInfo!
+}
+
+type ProductVariantBarcodeEdge {
+  cursor: String!
+  node: ProductVariantBarcode!
 }
 
 type ProductVariantConnection {
@@ -3464,13 +3821,16 @@ enum ProductVariantsBulkUpdateUserErrorCode {
 type QueryRoot {
   assignedFulfillmentOrders(assignmentStatus: FulfillmentOrderAssignmentStatus, locationIds: [ID!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FulfillmentOrderSortKeys = ID): FulfillmentOrderConnection!
   bulkOperation(id: ID!): BulkOperation
+  bulkOperations(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: BulkOperationsSortKeys = CREATED_AT, query: String): BulkOperationConnection!
   codeDiscountNode(id: ID!): DiscountCodeNode @deprecated
   collection(id: ID!): Collection
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String, savedSearchId: ID): CollectionConnection!
+  collectionsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   currentAppInstallation: AppInstallation!
-  currentBulkOperation(type: BulkOperationType = QUERY): BulkOperation
+  currentBulkOperation(type: BulkOperationType = QUERY): BulkOperation @deprecated
   customer(id: ID!): Customer
   customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
+  customersCount(query: String, limit: Int = 10000): Count
   discountRedeemCodeBulkCreation(id: ID!): DiscountRedeemCodeBulkCreation
   fulfillmentService(id: ID!): FulfillmentService
   inventoryItem(id: ID!): InventoryItem
@@ -3478,16 +3838,29 @@ type QueryRoot {
   inventoryLevel(id: ID!): InventoryLevel
   location(id: ID): Location
   locations(includeLegacy: Boolean = false, includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: LocationSortKeys = NAME, query: String): LocationConnection!
+  locationsCount(query: String, limit: Int = 10000): Count
+  metaobject(id: ID!): Metaobject
+  metaobjectByHandle(handle: MetaobjectHandleInput!): Metaobject
+  metaobjectDefinition(id: ID!): MetaobjectDefinition
+  metaobjectDefinitionByType(type: String!): MetaobjectDefinition
+  metaobjectDefinitions(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetaobjectDefinitionConnection!
+  metaobjects(type: String!, sortKey: String, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): MetaobjectConnection!
   node(id: ID!): Node
   nodes(ids: [ID!]!): [Node]!
   order(id: ID!): Order
   orders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: OrderSortKeys = PROCESSED_AT, query: String, savedSearchId: ID): OrderConnection!
+  ordersCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   product(id: ID!): Product
   productByHandle(handle: String!): Product @deprecated
+  productVariant(id: ID!): ProductVariant
+  productVariants(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductVariantSortKeys = ID, query: String, savedSearchId: ID): ProductVariantConnection!
+  productVariantsCount(query: String, limit: Int = 10000): Count
   products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductSortKeys = ID, query: String, savedSearchId: ID): ProductConnection!
+  productsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   sellingPlanGroup(id: ID!): SellingPlanGroup
   sellingPlanGroups(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SellingPlanGroupSortKeys = ID, query: String): SellingPlanGroupConnection!
   shop: Shop!
+  shopLocales(published: Boolean = false): [ShopLocale!]!
   subscriptionBillingAttempt(id: ID!): SubscriptionBillingAttempt
   subscriptionBillingAttempts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SubscriptionBillingAttemptsSortKeys = CREATED_AT, query: String): SubscriptionBillingAttemptConnection!
   subscriptionBillingCycle(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycle
@@ -3495,6 +3868,8 @@ type QueryRoot {
   subscriptionContract(id: ID!): SubscriptionContract
   subscriptionContracts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SubscriptionContractsSortKeys = CREATED_AT, query: String): SubscriptionContractConnection!
   subscriptionDraft(id: ID!): SubscriptionDraft @deprecated
+  translatableResource(resourceId: ID!): TranslatableResource
+  translatableResourcesByIds(resourceIds: [ID!]!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): TranslatableResourceConnection!
   webhookSubscription(id: ID!): WebhookSubscription
   webhookSubscriptions(uri: String, format: WebhookSubscriptionFormat, topics: [WebhookSubscriptionTopic!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: WebhookSubscriptionSortKeys = CREATED_AT, query: String): WebhookSubscriptionConnection!
 }
@@ -3710,7 +4085,6 @@ type SellingPlanEdge {
 
 type SellingPlanFixedBillingPolicy {
   checkoutCharge: SellingPlanCheckoutCharge!
-  createdAt: DateTime!
   remainingBalanceChargeExactTime: DateTime
   remainingBalanceChargeTimeAfterCheckout: String
   remainingBalanceChargeTrigger: SellingPlanRemainingBalanceChargeTrigger!
@@ -3750,7 +4124,7 @@ enum SellingPlanFixedDeliveryPolicyPreAnchorBehavior {
   NEXT
 }
 
-type SellingPlanFixedPricingPolicy {
+type SellingPlanFixedPricingPolicy implements SellingPlanPricingPolicyBase {
   adjustmentType: SellingPlanPricingPolicyAdjustmentType!
   adjustmentValue: SellingPlanPricingPolicyAdjustmentValue!
   createdAt: DateTime!
@@ -3784,6 +4158,7 @@ type SellingPlanGroup implements Node {
   products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ProductConnection!
   productsCount: Count
   sellingPlans(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SellingPlanConnection!
+  summary: String
 }
 
 type SellingPlanGroupAddProductVariantsPayload {
@@ -3958,7 +4333,7 @@ input SellingPlanInventoryPolicyInput {
   reserve: SellingPlanReserve
 }
 
-union SellingPlanPricingPolicy = SellingPlanFixedPricingPolicy
+union SellingPlanPricingPolicy = SellingPlanFixedPricingPolicy | SellingPlanRecurringPricingPolicy
 
 enum SellingPlanPricingPolicyAdjustmentType {
   PERCENTAGE
@@ -3967,6 +4342,11 @@ enum SellingPlanPricingPolicyAdjustmentType {
 }
 
 union SellingPlanPricingPolicyAdjustmentValue = MoneyV2 | SellingPlanPricingPolicyPercentageValue
+
+interface SellingPlanPricingPolicyBase {
+  adjustmentType: SellingPlanPricingPolicyAdjustmentType!
+  adjustmentValue: SellingPlanPricingPolicyAdjustmentValue!
+}
 
 input SellingPlanPricingPolicyInput {
   recurring: SellingPlanRecurringPricingPolicyInput
@@ -4025,6 +4405,13 @@ enum SellingPlanRecurringDeliveryPolicyIntent {
 enum SellingPlanRecurringDeliveryPolicyPreAnchorBehavior {
   ASAP
   NEXT
+}
+
+type SellingPlanRecurringPricingPolicy implements SellingPlanPricingPolicyBase {
+  adjustmentType: SellingPlanPricingPolicyAdjustmentType!
+  adjustmentValue: SellingPlanPricingPolicyAdjustmentValue!
+  afterCycle: Int
+  createdAt: DateTime!
 }
 
 input SellingPlanRecurringPricingPolicyInput {
@@ -4087,6 +4474,13 @@ type ShopAddress {
   zip: String
 }
 
+type ShopLocale {
+  locale: String!
+  name: String!
+  primary: Boolean!
+  published: Boolean!
+}
+
 type StagedMediaUploadTarget {
   parameters: [StagedUploadParameter!]!
   resourceUrl: URL
@@ -4099,11 +4493,11 @@ enum StagedUploadHttpMethodType {
 }
 
 input StagedUploadInput {
-  fileSize: UnsignedInt64
-  filename: String!
-  httpMethod: StagedUploadHttpMethodType = PUT
-  mimeType: String!
   resource: StagedUploadTargetGenerateUploadResource!
+  filename: String!
+  mimeType: String!
+  httpMethod: StagedUploadHttpMethodType = PUT
+  fileSize: UnsignedInt64
 }
 
 type StagedUploadParameter {
@@ -4112,16 +4506,17 @@ type StagedUploadParameter {
 }
 
 enum StagedUploadTargetGenerateUploadResource {
-  BULK_MUTATION_VARIABLES
   COLLECTION_IMAGE
   FILE
   IMAGE
   MODEL_3D
-  PRODUCT_IMAGE
-  RETURN_LABEL
-  SHOP_IMAGE
-  URL_REDIRECT_IMPORT
+  PRODUCT_IMAGE @deprecated
+  SHOP_IMAGE @deprecated
   VIDEO
+  BULK_MUTATION_VARIABLES
+  RETURN_LABEL
+  URL_REDIRECT_IMPORT
+  DISPUTE_FILE_UPLOAD
 }
 
 type StagedUploadsCreatePayload {
@@ -4376,6 +4771,7 @@ input SubscriptionBillingPolicyInput {
 }
 
 type SubscriptionContract implements Node {
+  app: App
   billingAttempts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionBillingAttemptConnection!
   billingPolicy: SubscriptionBillingPolicy!
   createdAt: DateTime!
@@ -4402,6 +4798,11 @@ type SubscriptionContract implements Node {
   updatedAt: DateTime!
 }
 
+type SubscriptionContractActivatePayload {
+  contract: SubscriptionContract
+  userErrors: [SubscriptionContractStatusUpdateUserError!]!
+}
+
 input SubscriptionContractAtomicCreateInput {
   actor: SubscriptionActor
   customerId: ID!
@@ -4415,6 +4816,11 @@ input SubscriptionContractAtomicCreateInput {
 type SubscriptionContractAtomicCreatePayload {
   contract: SubscriptionContract
   userErrors: [SubscriptionDraftUserError!]!
+}
+
+type SubscriptionContractCancelPayload {
+  contract: SubscriptionContract
+  userErrors: [SubscriptionContractStatusUpdateUserError!]!
 }
 
 type SubscriptionContractConnection {
@@ -4457,9 +4863,27 @@ enum SubscriptionContractLastPaymentStatus {
   FAILED
 }
 
+type SubscriptionContractPausePayload {
+  contract: SubscriptionContract
+  userErrors: [SubscriptionContractStatusUpdateUserError!]!
+}
+
 type SubscriptionContractSetNextBillingDatePayload {
   contract: SubscriptionContract
   userErrors: [SubscriptionContractUserError!]!
+}
+
+enum SubscriptionContractStatusUpdateErrorCode {
+  INVALID
+  CONTRACT_TERMINATED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type SubscriptionContractStatusUpdateUserError {
+  code: SubscriptionContractStatusUpdateErrorCode
+  field: [String!]
+  message: String!
 }
 
 enum SubscriptionContractSubscriptionStatus {
@@ -4588,7 +5012,7 @@ type SubscriptionDiscountFixedAmountValue {
 }
 
 type SubscriptionDiscountPercentageValue {
-  percentage: Int!
+  percentage: Int! @deprecated
 }
 
 enum SubscriptionDiscountRejectionReason {
@@ -4916,6 +5340,86 @@ enum TaxExemption {
   US_WI_RESELLER_EXEMPTION
   US_WY_RESELLER_EXEMPTION
   US_DC_RESELLER_EXEMPTION
+}
+
+type TranslatableContent {
+  digest: String
+  key: String!
+  locale: String!
+  type: LocalizableContentType!
+  value: String
+}
+
+type TranslatableResource {
+  resourceId: ID!
+  translatableContent(marketId: ID): [TranslatableContent!]!
+  translations(locale: String!, outdated: Boolean, marketId: ID): [Translation!]!
+}
+
+type TranslatableResourceConnection {
+  edges: [TranslatableResourceEdge!]!
+  nodes: [TranslatableResource!]!
+  pageInfo: PageInfo!
+}
+
+type TranslatableResourceEdge {
+  cursor: String!
+  node: TranslatableResource!
+}
+
+type Translation {
+  key: String!
+  locale: String!
+  outdated: Boolean!
+  updatedAt: DateTime
+  value: String
+}
+
+enum TranslationErrorCode {
+  BLANK
+  INVALID
+  RESOURCE_NOT_FOUND
+  RESOURCE_NOT_TRANSLATABLE
+  TOO_MANY_KEYS_FOR_RESOURCE
+  INVALID_KEY_FOR_MODEL
+  FAILS_RESOURCE_VALIDATION
+  INVALID_TRANSLATABLE_CONTENT
+  INVALID_MARKET_LOCALIZABLE_CONTENT
+  INVALID_LOCALE_FOR_SHOP
+  INVALID_CODE
+  INVALID_FORMAT
+  MARKET_CUSTOM_CONTENT_NOT_ALLOWED
+  MARKET_DOES_NOT_EXIST
+  MARKET_LOCALE_CREATION_FAILED
+  RESOURCE_NOT_MARKET_CUSTOMIZABLE
+  INVALID_LOCALE_FOR_MARKET @deprecated
+  INVALID_VALUE_FOR_HANDLE_TRANSLATION
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input TranslationInput {
+  locale: String!
+  key: String!
+  value: String!
+  translatableContentDigest: String!
+  marketId: ID
+}
+
+type TranslationUserError {
+  code: TranslationErrorCode
+  field: [String!]
+  message: String!
+}
+
+type TranslationsRegisterPayload {
+  translations: [Translation!]
+  userErrors: [TranslationUserError!]!
+}
+
+type TranslationsRemovePayload {
+  translations: [Translation!]
+  userErrors: [TranslationUserError!]!
 }
 
 scalar URL

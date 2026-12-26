@@ -3,6 +3,7 @@
 // apps read: the customer, the origin order, the delivery method, the renewal orders and the billing attempts.
 import { and, asc, eq, gte, inArray, isNotNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
+import { contractApp } from "./apps.ts";
 import { ordersCutoff } from "../apps/guard.ts";
 import { customerPaymentMethods, customers, orders, products, sellingPlans, subscriptionBillingAttempts, subscriptionContracts, subscriptionCycleChargeAttempts, subscriptionCycleCharges, variants } from "../db/schema.ts";
 import { iso, money } from "../format.ts";
@@ -256,6 +257,7 @@ export function contractNode(ctx: AdminGraphqlCtx, c: ContractRow) {
   const { lineNodes: _lines, ...view } = contractView(c);
   return {
     ...view,
+    app: () => contractApp(ctx, c.appId),
     // The Admin API counts a policy's interval with an Int where the Customer Account API uses a Count.
     billingPolicy: { interval: c.billingInterval, intervalCount: c.billingIntervalCount, minCycles: null, maxCycles: null, anchors: [] },
     deliveryPolicy: { interval: c.deliveryInterval, intervalCount: c.deliveryIntervalCount, anchors: [] },

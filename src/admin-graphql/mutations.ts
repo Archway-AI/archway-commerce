@@ -638,6 +638,12 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     if (!order) {
       return { order: null, userErrors: [{ field: ["input", "id"], message: "Order not found", code: "NOT_FOUND" }] };
     }
+    const unsupported = Object.keys(input).filter((key) => !["id", "note", "tags", "shippingAddress"].includes(key));
+    if (unsupported.length) {
+      return { order: null, userErrors: unsupported.map((key) => ({
+        field: ["input", key], message: `orderUpdate does not support ${key}.`, code: "INVALID",
+      })) };
+    }
     const body: Record<string, unknown> = {};
     if (input.note !== undefined) body.note = input.note;
     if (input.tags !== undefined && input.tags !== null) body.tags = input.tags;

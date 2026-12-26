@@ -19,6 +19,7 @@ import { customerCollectionMutationResolvers } from "./customer-collection.ts";
 import { discountMetafieldMutationResolvers, discountQueryResolvers } from "./discount-metafields.ts";
 import { fulfillmentHoldMutationResolvers } from "./fulfillment-holds.ts";
 import { fulfillmentServiceMutationResolvers, fulfillmentServiceQueryResolvers } from "./fulfillment-services.ts";
+import { metaobjectMutationResolvers, metaobjectQueryResolvers } from "./metaobjects.ts";
 import { mutationResolvers } from "./mutations.ts";
 import { emptyConnection } from "./paging.ts";
 import { queryResolvers } from "./queries.ts";
@@ -26,7 +27,9 @@ import { redeemCodeMutationResolvers, redeemCodeQueryResolvers } from "./redeem-
 import { sellingPlanGroupMutationResolvers, sellingPlanGroupQueryResolvers } from "./selling-plan-groups.ts";
 import { subscriptionBillingMutationResolvers, subscriptionBillingQueryResolvers } from "./subscription-billing.ts";
 import { subscriptionDraftMutationResolvers, subscriptionDraftQueryResolvers } from "./subscription-drafts.ts";
+import { subscriptionLifecycleMutationResolvers } from "./subscription-lifecycle.ts";
 import { customerSubscriptionResolvers, subscriptionQueryResolvers } from "./subscriptions.ts";
+import { translationMutationResolvers, translationQueryResolvers } from "./translations.ts";
 import { imageUrlResolvers, shopImageTransform } from "../storage/image-resolvers.ts";
 
 /** Default field resolver supporting function-valued fields (lazy async loaders on domain nodes). */
@@ -80,7 +83,7 @@ let schemaPromise: Promise<GraphQLSchema> | undefined;
 export const adminMutationResolvers = {
   ...mutationResolvers, ...appMutationResolvers, ...customerCollectionMutationResolvers,
   ...discountMetafieldMutationResolvers, ...fulfillmentHoldMutationResolvers, ...fulfillmentServiceMutationResolvers, ...subscriptionDraftMutationResolvers,
-  ...subscriptionBillingMutationResolvers, ...redeemCodeMutationResolvers, ...sellingPlanGroupMutationResolvers, ...bulkOperationMutationResolvers,
+  ...metaobjectMutationResolvers, ...translationMutationResolvers, ...subscriptionLifecycleMutationResolvers, ...subscriptionBillingMutationResolvers, ...redeemCodeMutationResolvers, ...sellingPlanGroupMutationResolvers, ...bulkOperationMutationResolvers,
 };
 
 /** The executable Admin GraphQL schema, built once per process. */
@@ -97,7 +100,7 @@ export function adminGraphqlSchema(): Promise<GraphQLSchema> {
       }
     };
     attach("QueryRoot", { ...queryResolvers, ...appQueryResolvers, ...fulfillmentServiceQueryResolvers, ...discountQueryResolvers, ...subscriptionQueryResolvers, ...subscriptionDraftQueryResolvers,
-      ...subscriptionBillingQueryResolvers, ...redeemCodeQueryResolvers, ...sellingPlanGroupQueryResolvers, ...bulkOperationQueryResolvers });
+      ...subscriptionBillingQueryResolvers, ...redeemCodeQueryResolvers, ...sellingPlanGroupQueryResolvers, ...metaobjectQueryResolvers, ...translationQueryResolvers, ...bulkOperationQueryResolvers });
     // Each root mutation starts with an empty per-request memo, so none answers from what an earlier one in the same request read before it wrote.
     type Resolve = (parent: unknown, args: any, ctx: AdminGraphqlCtx, ...rest: unknown[]) => unknown;
     attach("Mutation", Object.fromEntries(Object.entries(adminMutationResolvers).map(([name, resolve]) =>

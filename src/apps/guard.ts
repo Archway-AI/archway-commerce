@@ -28,6 +28,8 @@ const FULFILLMENTS = [...ORDERS, ...FULFILLMENT_ORDERS] as const;
 const INVENTORY = ["read_inventory"] as const;
 const INVENTORY_ITEM = ["read_inventory", "read_products"] as const;
 const LOCATIONS = ["read_locations", "read_inventory"] as const;
+const METAOBJECTS = ["read_metaobjects"] as const;
+const DEFINITIONS = ["read_metaobject_definitions"] as const;
 const SUBSCRIPTIONS = ["read_own_subscription_contracts"] as const;
 const PAYMENT_METHODS = ["read_customer_payment_methods"] as const;
 /** Shopify's selling plan group reads: read_products, or read_purchase_options for an app that reads only purchase options. */
@@ -37,6 +39,7 @@ const OPEN: readonly string[] = [];
 /** The scopes an object type needs, or [] for a type any token may read. Every object type of the schema is listed (guard.test.ts checks). */
 export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   // products
+  ProductVariantBarcode: PRODUCTS,
   Product: PRODUCTS, ProductVariant: PRODUCTS, ProductOption: PRODUCTS, ProductOptionValue: PRODUCTS, ProductPriceRangeV2: PRODUCTS,
   Collection: PRODUCTS, CollectionRuleSet: PRODUCTS, CollectionRule: PRODUCTS,
   Metafield: PRODUCTS,
@@ -59,6 +62,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   InventoryAdjustmentGroup: INVENTORY, InventoryChange: INVENTORY,
   Location: LOCATIONS, LocationAddress: LOCATIONS,
   // subscription contracts (CORE-SUB-1)
+  SubscriptionContractStatusUpdateUserError: OPEN,
   SubscriptionContract: SUBSCRIPTIONS, SubscriptionLine: SUBSCRIPTIONS, SubscriptionBillingAttempt: SUBSCRIPTIONS, SubscriptionDraft: SUBSCRIPTIONS, SubscriptionBillingCycle: SUBSCRIPTIONS,
   SubscriptionBillingPolicy: SUBSCRIPTIONS, SubscriptionDeliveryPolicy: SUBSCRIPTIONS, SellingPlanAnchor: SUBSCRIPTIONS,
   SubscriptionDeliveryMethodShipping: SUBSCRIPTIONS, SubscriptionDeliveryMethodShippingOption: SUBSCRIPTIONS,
@@ -67,6 +71,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   // selling plan groups (SUB-APP-OWNERSHIP2). A group's products and variants are read with read_products, as anywhere else.
   SellingPlanGroup: PURCHASE_OPTIONS, SellingPlan: PURCHASE_OPTIONS, SellingPlanRecurringBillingPolicy: PURCHASE_OPTIONS,
   SellingPlanRecurringDeliveryPolicy: PURCHASE_OPTIONS, SellingPlanFixedPricingPolicy: PURCHASE_OPTIONS, SellingPlanPricingPolicyPercentageValue: PURCHASE_OPTIONS,
+  SellingPlanRecurringPricingPolicy: PURCHASE_OPTIONS,
   SellingPlanFixedBillingPolicy: PURCHASE_OPTIONS, SellingPlanFixedDeliveryPolicy: PURCHASE_OPTIONS, SellingPlanCheckoutCharge: PURCHASE_OPTIONS,
   SellingPlanCheckoutChargePercentageValue: PURCHASE_OPTIONS,
   SellingPlanGroupUserError: OPEN,
@@ -80,11 +85,21 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   QueryRoot: OPEN, Mutation: OPEN, Job: OPEN,
   // Bulk operations (db/0894) and their staged uploads: open, because what an operation reads or writes is checked field by field against the
   // caller's scopes when it is submitted (src/bulk-operations/inner.ts), and the worker runs it with no more than those scopes.
+  Metaobject: METAOBJECTS, MetaobjectField: METAOBJECTS, MetaobjectCapabilityData: METAOBJECTS, MetaobjectCapabilityDataPublishable: METAOBJECTS,
+  MetaobjectDefinition: DEFINITIONS, MetaobjectFieldDefinition: DEFINITIONS, MetaobjectAccess: DEFINITIONS, MetaobjectCapabilities: DEFINITIONS,
+  MetaobjectCapabilitiesPublishable: DEFINITIONS, MetafieldDefinitionType: DEFINITIONS, MetafieldDefinitionValidation: DEFINITIONS,
+  ShopLocale: ["read_locales"],
+  Translation: ["read_translations"], TranslatableContent: ["read_translations"], TranslatableResource: ["read_translations"],
+  TranslationUserError: OPEN,
   BulkOperation: OPEN, StagedMediaUploadTarget: OPEN, StagedUploadParameter: OPEN,
 };
 
 /** What each mutation needs. The three fulfillment scopes are alternatives, as Shopify's are. */
 export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
+  metaobjectCreate: ["write_metaobjects"], metaobjectUpdate: ["write_metaobjects"], metaobjectUpsert: ["write_metaobjects"],
+  metaobjectDelete: ["write_metaobjects"], metaobjectDefinitionCreate: ["write_metaobject_definitions"],
+  metaobjectDefinitionUpdate: ["write_metaobject_definitions"], metaobjectDefinitionDelete: ["write_metaobject_definitions"],
+  translationsRegister: ["write_translations"], translationsRemove: ["write_translations"],
   productCreate: ["write_products"], productUpdate: ["write_products"], productVariantsBulkUpdate: ["write_products"],
   inventorySetQuantities: ["write_inventory"],
   orderUpdate: ["write_orders"], refundCreate: ["write_orders"],
@@ -118,6 +133,8 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   // Billing (CORE-SUB-1 phase 3).
   subscriptionContractSetNextBillingDate: ["write_own_subscription_contracts"], subscriptionBillingCycleSkip: ["write_own_subscription_contracts"],
   subscriptionBillingCycleUnskip: ["write_own_subscription_contracts"], subscriptionBillingAttemptCreate: ["write_own_subscription_contracts"],
+  subscriptionContractPause: ["write_own_subscription_contracts"], subscriptionContractActivate: ["write_own_subscription_contracts"],
+  subscriptionContractCancel: ["write_own_subscription_contracts"],
   subscriptionContractCreate: ["write_own_subscription_contracts"],
   subscriptionContractAtomicCreate: ["write_own_subscription_contracts"],
   // Selling plan groups (SUB-APP-OWNERSHIP2): an app changes only the groups it owns (src/subscriptions/ownership.ts), checked before submission and again as each action runs.
@@ -174,6 +191,15 @@ type GrantCtx = { credential?: { app?: { scopes: ReadonlySet<string> } } };
 /** The scopes a field of `typeName` needs before it runs ([] for none). The guard below checks it as the field resolves; a bulk operation checks its inner query with it before the query is stored. */
 export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown>): readonly string[] {
   if (typeName === "Mutation") return MUTATION_NEEDS[field.name] ?? ["__unlisted_mutation__"];
+  // A Count does not identify the underlying resource, so enforce its scope before counting.
+  if (typeName === "QueryRoot") {
+    switch (field.name) {
+      case "productsCount": case "productVariantsCount": case "collectionsCount": return PRODUCTS;
+      case "ordersCount": return ORDERS;
+      case "customersCount": return CUSTOMERS;
+      case "locationsCount": return LOCATIONS;
+    }
+  }
   // A payload's fields are checked like any other field: the mutation was allowed, what it returns is read with the reader's scopes.
   let returned = getNamedType(field.type);
   // A connection needs what its nodes need.

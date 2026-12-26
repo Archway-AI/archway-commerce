@@ -157,6 +157,45 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
   });
 
   describe("real @shopify/admin-api-client contract queries", () => {
+    test("variants, barcodes, counts, and search work through the 2026-10 client", async () => {
+      const client = shopifyClient(baseUrl, ownerKey.key);
+      const first = await client.request(`query {
+        productVariants(first: 1, query: "sku:TEE-*", sortKey: SKU) {
+          nodes { id sku barcodes(first: 1) { nodes { value } } product { id } }
+          pageInfo { hasNextPage endCursor }
+        }
+        productVariantsCount(query: "sku:TEE-*", limit: 1) { count precision }
+        exact: productVariantsCount(query: "barcode:1234567890", limit: 1) { count precision }
+        productsCount(query: "sku:TEE-A", limit: null) { count precision }
+        collectionsCount(query: "handle:featured") { count }
+        ordersCount { count }
+        customersCount { count }
+        locationsCount { count }
+      }`);
+      assert.equal(first.errors, undefined, JSON.stringify(first.errors));
+      const data = first.data;
+      const [a] = data.productVariants.nodes;
+      assert.equal(a.sku, "TEE-A");
+      assert.deepEqual(a.barcodes.nodes, [{ value: "1234567890" }]);
+      assert.equal(data.productVariants.pageInfo.hasNextPage, true);
+      assert.deepEqual(data.productVariantsCount, { count: 1, precision: "AT_LEAST" });
+      assert.deepEqual(data.exact, { count: 1, precision: "EXACT" });
+      assert.deepEqual(data.productsCount, data.exact);
+      assert.equal(data.collectionsCount.count, 1);
+      assert.ok(data.ordersCount.count && data.customersCount.count && data.locationsCount.count);
+      const second = await client.request(`query ($id: ID!, $wrong: ID!, $after: String!) {
+        productVariant(id: $id) { id sku sellingPlanGroups(first: 2) { nodes { id } } sellingPlanGroupsCount { count } }
+        wrong: productVariant(id: $wrong) { id }
+        productVariants(first: 1, after: $after, query: "sku:TEE-*", sortKey: SKU) { nodes { sku } pageInfo { hasNextPage } }
+      }`, { variables: { id: a.id, wrong: a.product.id, after: data.productVariants.pageInfo.endCursor } });
+      assert.equal(second.errors, undefined, JSON.stringify(second.errors));
+      assert.equal(second.data.productVariant.sku, "TEE-A");
+      assert.equal(second.data.productVariant.sellingPlanGroupsCount.count, second.data.productVariant.sellingPlanGroups.nodes.length);
+      assert.equal(second.data.wrong, null);
+      assert.deepEqual(second.data.productVariants.nodes, [{ sku: "TEE-B" }]);
+      assert.equal(second.data.productVariants.pageInfo.hasNextPage, false);
+    });
+
     test("shop, products, product, collections, orders, order, customers, customer, inventoryItems, inventoryLevels, locations, node", async () => {
       const client = shopifyClient(baseUrl, ownerKey.key);
 
@@ -565,6 +604,13 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       assert.deepEqual(ordUpd.data.orderUpdate.userErrors, []);
       assert.equal(ordUpd.data.orderUpdate.order.note, "Pack with care");
       assert.deepEqual(ordUpd.data.orderUpdate.order.tags, ["priority", "gift"]);
+
+      const mixed = await ownerClient.request(`mutation($input: OrderInput!) {
+        orderUpdate(input: $input) { order { id } userErrors { field code } }
+      }`, { variables: { input: { id: orderGid, note: "Partial update", poNumber: "PO-01" } } });
+      assert.deepEqual(mixed.data.orderUpdate.userErrors, [{ field: ["input", "poNumber"], code: "INVALID" }]);
+      const unchanged = await ownerClient.request(`query($id: ID!) { order(id: $id) { note } }`, { variables: { id: orderGid } });
+      assert.equal(unchanged.data.order.note, "Pack with care");
 
       // 7. fulfillmentCreate (two-step Shopify FulfillmentOrder flow) -> cm.fulfillment.create
       const foRes = await ownerClient.request(`query($id: ID!) {

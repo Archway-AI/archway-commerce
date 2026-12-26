@@ -20,7 +20,10 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   QueryRoot: [
     "shop", "products", "product", "productByHandle", "collections", "collection",
-    "orders", "order", "customers", "customer",
+    "productVariant", "productVariants", "productVariantsCount", "productsCount", "collectionsCount",
+    "orders", "order", "ordersCount", "customers", "customer", "customersCount", "locationsCount",
+    "metaobject", "metaobjectByHandle", "metaobjects", "metaobjectDefinition", "metaobjectDefinitionByType", "metaobjectDefinitions",
+    "shopLocales", "translatableResourcesByIds", "translatableResource",
     "inventoryItems", "inventoryItem", "inventoryLevel",
     "locations", "location", "node", "nodes",
     "codeDiscountNode",
@@ -36,11 +39,28 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     // SUB-APP-OWNERSHIP2: selling plan groups, which a subscription app makes and owns (db/0807 app_id).
     "sellingPlanGroup", "sellingPlanGroups",
     // T2 bulk operations (db/0894): an operation by id, and the caller's newest of a type.
-    "bulkOperation", "currentBulkOperation",
+    "bulkOperation", "bulkOperations", "currentBulkOperation",
     // T2 fulfillment: a 3PL reads its own service and the fulfillment orders assigned to it.
     "fulfillmentService", "assignedFulfillmentOrders",
   ],
+  Metaobject: ["id", "type", "handle", "createdAt", "updatedAt", "displayName", "field", "fields", "values", "capabilities"],
+  MetaobjectField: ["key", "type", "value", "jsonValue"],
+  MetaobjectCapabilityData: ["publishable"],
+  MetaobjectDefinition: [
+    "id", "name", "type", "description", "displayNameKey", "createdAt", "updatedAt", "fieldDefinitions", "capabilities", "access", "metaobjectsCount",
+  ],
+  MetaobjectFieldDefinition: ["key", "name", "description", "required", "type", "validations"],
+  MetafieldDefinitionType: ["name"],
+  MetafieldDefinitionValidation: ["name", "value"],
+  MetaobjectAccess: ["storefront"],
+  MetaobjectCapabilities: ["publishable"],
+  ShopLocale: ["locale", "name", "primary", "published"],
+  TranslatableResource: ["resourceId", "translatableContent", "translations"],
+  Translation: ["key", "locale", "outdated", "updatedAt", "value"],
   Mutation: [
+    "metaobjectCreate", "metaobjectUpdate", "metaobjectUpsert", "metaobjectDelete",
+    "metaobjectDefinitionCreate", "metaobjectDefinitionUpdate", "metaobjectDefinitionDelete",
+    "translationsRegister", "translationsRemove",
     "productCreate", "productUpdate", "productVariantsBulkUpdate",
     "inventorySetQuantities", "tagsAdd", "tagsRemove",
     "orderUpdate", "refundCreate", "fulfillmentCreate",
@@ -53,6 +73,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     // CORE-SUB-1 phase 3: billing. CORE-SUB-2: unskip.
     "subscriptionContractSetNextBillingDate", "subscriptionBillingCycleSkip", "subscriptionBillingCycleUnskip", "subscriptionBillingAttemptCreate",
     // CORE-SUB-2: a new contract, through a draft or in one call.
+    "subscriptionContractPause", "subscriptionContractActivate", "subscriptionContractCancel",
     "subscriptionContractCreate", "subscriptionContractAtomicCreate",
     // BULKCODE1: a code discount's extra codes, added and deleted in bulk.
     "discountRedeemCodeBulkAdd", "discountCodeRedeemCodeBulkDelete",
@@ -87,6 +108,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "formatted", "phone", "province", "provinceCode", "zip",
   ],
   Product: [
+    "sellingPlanGroups", "sellingPlanGroupsCount",
     "id", "legacyResourceId", "handle", "title", "description", "descriptionHtml",
     "vendor", "productType", "tags", "status", "isGiftCard", "createdAt", "updatedAt", "publishedAt",
     "seo", "options", "variants", "variantsCount", "media", "featuredMedia", "collections",
@@ -94,7 +116,9 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ],
   ProductOption: ["id", "name", "position", "values", "optionValues"],
   ProductOptionValue: ["id", "name", "hasVariants"],
+  ProductVariantBarcode: ["value"],
   ProductVariant: [
+    "barcodes", "sellingPlanGroups", "sellingPlanGroupsCount",
     "id", "legacyResourceId", "title", "displayName", "sku", "barcode", "price", "compareAtPrice",
     "position", "taxable", "inventoryPolicy", "inventoryQuantity", "availableForSale",
     "selectedOptions", "inventoryItem", "image", "media", "product", "createdAt", "updatedAt", "metafield",
@@ -197,6 +221,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Metafield: ["id", "namespace", "key", "type", "value", "ownerType", "legacyResourceId"],
   // CORE-SUB-1: what Archway's contracts hold. No app, calculations, grouped lines or per-line pricing policies.
   SubscriptionContract: [
+    "app",
     "id", "status", "nextBillingDate", "currencyCode", "createdAt", "updatedAt", "note", "customAttributes", "revisionId",
     "billingPolicy", "deliveryPolicy", "deliveryPrice", "deliveryMethod", "lastPaymentStatus", "lastBillingAttemptErrorType",
     "lineCount", "linesCount", "lines", "discounts", "customer", "originOrder", "orders", "billingAttempts",
@@ -231,6 +256,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   // SUB-APP-OWNERSHIP2: what Archway's groups hold. No group description, position, summary or translations; a plan has one fixed pricing policy and
   // recurring billing and delivery that are the same; no metafields, inventory policy or translations.
   SellingPlanGroup: [
+    "summary",
     "id", "appId", "name", "merchantCode", "options", "createdAt", "sellingPlans",
     "products", "productsCount", "productVariants", "productVariantsCount", "appliesToProduct", "appliesToProductVariant", "appliesToProductVariants",
   ],
@@ -244,7 +270,9 @@ const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
   CustomerPaymentInstrument: ["CustomerCreditCard"],
   SellingPlanBillingPolicy: ["SellingPlanFixedBillingPolicy", "SellingPlanRecurringBillingPolicy"],
   SellingPlanDeliveryPolicy: ["SellingPlanFixedDeliveryPolicy", "SellingPlanRecurringDeliveryPolicy"],
-  SellingPlanPricingPolicy: ["SellingPlanFixedPricingPolicy"],
+  // Clients commonly select the base interface and both concrete fragments in one document.
+  // Stored plans currently emit fixed adjustments only. Recurring adjustments still fail on input.
+  SellingPlanPricingPolicy: ["SellingPlanFixedPricingPolicy", "SellingPlanRecurringPricingPolicy"],
 };
 
 /** Concrete types that must be kept whenever their interface (Media) is reachable. */
@@ -284,6 +312,28 @@ function allowedFields(type: IntrospectionObjectType | IntrospectionInterfaceTyp
   return type.fields;
 }
 
+// Exclude unsupported writes before following input references, so validation rejects
+// a mixed request as a whole instead of applying just the fields we understand.
+const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
+  MetaobjectAccessInput: ["storefront"],
+  MetaobjectCapabilityCreateInput: ["publishable"],
+  MetaobjectCapabilityUpdateInput: ["publishable"],
+  MetaobjectCapabilityDataInput: ["publishable"],
+  MetaobjectFieldDefinitionCreateInput: ["key", "type", "name", "description", "required", "validations"],
+  MetaobjectFieldDefinitionUpdateInput: ["key", "name", "description", "required", "validations"],
+  MetaobjectFieldDefinitionOperationInput: ["create", "update"],
+  MetaobjectDefinitionUpdateInput: ["name", "description", "fieldDefinitions", "access", "displayNameKey", "capabilities"],
+  MetaobjectUpdateInput: ["handle", "fields", "capabilities", "values"],
+};
+
+function supportedInputs(type: Extract<IntrospectionType, { kind: "INPUT_OBJECT" }>) {
+  const fields = INPUT_ALLOWLIST[type.name];
+  if (!fields) return type.inputFields;
+  const inputs = type.inputFields.filter((field) => fields.includes(field.name));
+  if (inputs.length !== fields.length) throw new Error(`Missing supported inputs on ${type.name}`);
+  return inputs;
+}
+
 export function pruneIntrospection(full: IntrospectionQuery): { data: IntrospectionQuery } {
   const byName = new Map<string, IntrospectionType>();
   for (const t of full.__schema.types) byName.set(t.name, t);
@@ -308,9 +358,10 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
         enqueue(namedOf(f.type));
         for (const a of f.args) enqueue(namedOf(a.type));
       }
+      if (name === "SellingPlanFixedPricingPolicy") enqueue("SellingPlanPricingPolicyBase");
       for (const impl of EXTRA_INTERFACE_IMPLEMENTORS[name] ?? []) enqueue(impl);
     } else if (t.kind === "INPUT_OBJECT") {
-      for (const f of t.inputFields) enqueue(namedOf(f.type));
+      for (const f of supportedInputs(t)) enqueue(namedOf(f.type));
     } else if (t.kind === "UNION") {
       for (const p of t.possibleTypes) {
         if (UNION_ALLOWLIST[name]?.includes(p.name) ?? true) enqueue(p.name);
@@ -330,6 +381,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
     if ((t.kind === "OBJECT" || t.kind === "INTERFACE") && (copy.kind === "OBJECT" || copy.kind === "INTERFACE")) {
       Object.assign(copy, { fields: structuredClone(allowedFields(t) as IntrospectionField[]) });
     }
+    if (copy.kind === "INPUT_OBJECT") Object.assign(copy, { inputFields: supportedInputs(copy) });
     kept.set(copy.name, copy);
   }
 
@@ -348,6 +400,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   for (const enumName of [
     "ProductVariantsBulkUpdateUserErrorCode", "InventorySetQuantitiesUserErrorCode",
     "DiscountErrorCode", "MetafieldsSetUserErrorCode", "FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode",
+    "MetaobjectUserErrorCode", "TranslationErrorCode", "SubscriptionContractStatusUpdateErrorCode",
     "SubscriptionDraftErrorCode", "SellingPlanGroupUserErrorCode", "BulkOperationUserErrorCode", "BulkMutationErrorCode",
   ]) {
     const e = kept.get(enumName) as IntrospectionEnumType | undefined;

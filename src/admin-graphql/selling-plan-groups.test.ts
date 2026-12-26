@@ -41,12 +41,12 @@ describe("selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)", ()
   let productGid: string;
 
   const ERRORS = "userErrors { field message code }";
-  const GROUP_FIELDS = `id appId name merchantCode options createdAt productsCount { count } productVariantsCount { count }
+  const GROUP_FIELDS = `id appId name summary merchantCode options createdAt productsCount { count } productVariantsCount { count }
     products(first: 5) { nodes { id } } productVariants(first: 5) { nodes { id } }
     sellingPlans(first: 5) { nodes { id name description options position category
       billingPolicy { ... on SellingPlanRecurringBillingPolicy { interval intervalCount } }
       deliveryPolicy { ... on SellingPlanRecurringDeliveryPolicy { interval intervalCount } }
-      pricingPolicies { ... on SellingPlanFixedPricingPolicy { adjustmentType adjustmentValue {
+      pricingPolicies { ... on SellingPlanRecurringPricingPolicy { afterCycle } ... on SellingPlanPricingPolicyBase { adjustmentType adjustmentValue {
         ... on SellingPlanPricingPolicyPercentageValue { percentage } ... on MoneyV2 { amount currencyCode } } } } } }`;
   const CREATE = `mutation($input: SellingPlanGroupInput!, $resources: SellingPlanGroupResourceInput) {
     sellingPlanGroupCreate(input: $input, resources: $resources) { sellingPlanGroup { ${GROUP_FIELDS} } ${ERRORS} } }`;
@@ -131,6 +131,7 @@ describe("selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)", ()
     assert.deepEqual([g.appId, g.name, g.merchantCode, g.options, g.productsCount.count, g.products.nodes.map((n: Json) => n.id)],
       ["my-sub-app", "A box", "A box", ["Delivery every"], 1, [productGid]]);
     const [p] = g.sellingPlans.nodes;
+    assert.equal(g.summary, p.name);
     assert.match(p.id, /^gid:\/\/shopify\/SellingPlan\/\d+$/);
     assert.deepEqual([p.name, p.options, p.category, p.billingPolicy, p.deliveryPolicy, p.pricingPolicies],
       ["A box weekly", ["1 week"], "SUBSCRIPTION", { interval: "WEEK", intervalCount: 1 }, { interval: "WEEK", intervalCount: 1 },

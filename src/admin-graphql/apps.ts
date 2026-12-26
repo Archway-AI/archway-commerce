@@ -4,13 +4,14 @@
 // cm.app.uninstall for an app, cm.webhook.subscribe, cm.webhook.update and cm.webhook.unsubscribe for anyone else.
 import { and, asc, eq } from "drizzle-orm";
 import { GraphQLError } from "graphql";
-import { appGid, installationGid } from "../apps/store.ts";
+import { appGid, asPlatformApp, installationGid } from "../apps/store.ts";
 import { scopeDef } from "../apps/scopes.ts";
-import { appInstallations, apps, webhookSubscriptions } from "../db/schema.ts";
+import { appInstallations, apps, platformApps, webhookSubscriptions } from "../db/schema.ts";
 import { resolveTopic, SHOPIFY_ENUM } from "../events/shopify/topics.ts";
 import { topicEnum } from "../events/catalogue.ts";
 import { findSubscription, findVisibleSubscription, refuseDestinationChange, SubscriptionInvalid, subscriptionView, visibleTo } from "../events/webhooks.ts";
 import { personalFilter } from "../governance/pii.ts";
+import { once } from "./context.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { runGoverned } from "./mutations.ts";
 import { paginate } from "./paging.ts";
@@ -39,6 +40,27 @@ async function installationNode(ctx: AdminGraphqlCtx) {
     requestedAccessScopes: scopeNodes(row.a.requestedScopes), installation,
   };
   return installation;
+}
+
+/** The owning app is visible through the contract. Only an installation's own token
+ * can follow the installation link or see its grant. */
+export function contractApp(ctx: AdminGraphqlCtx, id: string | null) {
+  if (!id) return null;
+  return once(ctx, `contract-app:${id}`, async () => {
+    if (ctx.credential.app) {
+      if (ctx.credential.app.appId !== id) return null;
+      return (await installationNode(ctx))?.app ?? null;
+    }
+    const [row] = await ctx.db.select({ app: apps, platform: platformApps }).from(apps)
+      .leftJoin(platformApps, eq(platformApps.id, apps.platformAppId))
+      .where(and(eq(apps.orgId, ctx.orgId), eq(apps.id, id)));
+    if (!row || (row.app.platformAppId && !row.platform)) return null;
+    const app = row.platform ? asPlatformApp(row.app, row.platform) : row.app;
+    return {
+      id: appGid(app), apiKey: app.clientId, title: app.title, handle: app.handle,
+      developerName: app.developerName, embedded: false, requestedAccessScopes: scopeNodes(app.requestedScopes), installation: null,
+    };
+  });
 }
 
 type Row = typeof webhookSubscriptions.$inferSelect;

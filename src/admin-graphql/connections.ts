@@ -1,5 +1,6 @@
 import { and, eq, gte, isNull, or, sql } from "drizzle-orm";
 import type { SQL, SQLWrapper } from "drizzle-orm";
+import { GraphQLError } from "graphql";
 import { ordersCutoff } from "../apps/guard.ts";
 import { customers, inventoryLevels, orderLines, orders, products, variants } from "../db/schema.ts";
 import { personalFilter } from "../governance/pii.ts";
@@ -33,7 +34,7 @@ const orderSort: Record<string, PageSort> = {
   ID: { columns: [orders.legacyId] },
 };
 
-export async function orderPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (order: typeof orders.$inferSelect) => N, customerId?: string) {
+function orderFilter(ctx: AdminGraphqlCtx, query?: string | null, customerId?: string) {
   const name = sql`coalesce(${orders.displayName}, '#' || ${orders.number})`;
   const matchingSku = (value: string, prefix: boolean, exact: boolean) => sql`exists (
     select 1 from ${orderLines}
@@ -45,7 +46,7 @@ export async function orderPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, m
     where ${customers.orgId} = ${orders.orgId} and ${customers.id} = ${orders.customerId} and ${predicate}
   )`;
 
-  const search = searchInSql(args.query, (field, op, value, prefix) => {
+  const search = searchInSql(query, (field, op, value, prefix) => {
     switch (field) {
       case "name": return or(textMatches(name, value, prefix), textMatches(sql`${orders.number}::text`, value, prefix, true));
       case "status": return value.toLowerCase() === "any" ? sql`true` : textMatches(orders.status, value, prefix, true);
@@ -73,6 +74,11 @@ export async function orderPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, m
   const since = ordersCutoff(ctx.credential);
   const scope = and(eq(orders.orgId, ctx.orgId), since ? gte(orders.createdAt, since) : undefined) as SQL;
   const filter = and(scope, customerId === undefined ? undefined : eq(orders.customerId, customerId), search);
+  return { scope, filter };
+}
+
+export async function orderPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (order: typeof orders.$inferSelect) => N, customerId?: string) {
+  const { scope, filter } = orderFilter(ctx, args.query, customerId);
   // TOTAL_PRICE is the total each order shows (totalPriceSet): an imported order's holds the fees its returns kept. A shop with none keeps the stored total.
   const sort = args.sortKey === "TOTAL_PRICE" && await keptReturnFees(ctx.db, ctx.orgId) ? { columns: [shopifyTotalSql(orders), orders.number] } as PageSort
     : orderSort[args.sortKey ?? ""] ?? { columns: [atMillisecond(orders.createdAt), orders.number], descending: true };
@@ -96,13 +102,13 @@ const productSort: Record<string, SQLWrapper> = {
   INVENTORY_TOTAL: inventoryTotal,
 };
 
-export function productPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (product: typeof products.$inferSelect) => N) {
+function productFilter(ctx: AdminGraphqlCtx, query?: string | null) {
   const matchingVariant = (column: SQLWrapper, value: string, prefix: boolean, exact: boolean) => sql`exists (
     select 1 from ${variants}
     where ${variants.orgId} = ${products.orgId} and ${variants.productId} = ${products.id}
       and ${textMatches(column, value, prefix, exact)}
   )`;
-  const search = searchInSql(args.query, (field, op, value, prefix) => {
+  const search = searchInSql(query, (field, op, value, prefix) => {
     switch (field) {
       case "title": return textMatches(products.title, value, prefix);
       case "handle": return textMatches(products.handle, value, prefix, true);
@@ -125,14 +131,19 @@ export function productPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: 
     matchingVariant(variants.sku, value, prefix, false),
   ));
 
-  const column = productSort[args.sortKey ?? ""];
-  const sort: PageSort = { columns: column ? [column, products.legacyId] : [products.legacyId] };
-  return paginateInSql(ctx.db, products, "Product", eq(products.orgId, ctx.orgId), and(eq(products.orgId, ctx.orgId), search), sort, args, map);
+  return and(eq(products.orgId, ctx.orgId), search);
 }
 
-export function customerPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (customer: typeof customers.$inferSelect) => N) {
+export function productPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (product: typeof products.$inferSelect) => N) {
+  const filter = productFilter(ctx, args.query);
+  const column = productSort[args.sortKey ?? ""];
+  const sort: PageSort = { columns: column ? [column, products.legacyId] : [products.legacyId] };
+  return paginateInSql(ctx.db, products, "Product", eq(products.orgId, ctx.orgId), filter, sort, args, map);
+}
+
+function customerFilter(ctx: AdminGraphqlCtx, query?: string | null) {
   const pii = (predicate: SQLWrapper | undefined) => personalFilter(ctx.canReadPii, sql`${customers.redactedAt} is null and (${predicate})`);
-  const search = searchInSql(args.query, (field, op, value, prefix) => {
+  const search = searchInSql(query, (field, op, value, prefix) => {
     switch (field) {
       case "email": return pii(textMatches(customers.email, value, prefix, !prefix));
       case "first_name": return pii(textMatches(customers.firstName, value, prefix));
@@ -153,6 +164,11 @@ export function customerPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map:
     pii(anyTextMatches([customers.email, customers.firstName, customers.lastName, customers.phone], value, prefix)),
   ));
 
+  return and(eq(customers.orgId, ctx.orgId), search);
+}
+
+export function customerPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (customer: typeof customers.$inferSelect) => N) {
+  const filter = customerFilter(ctx, args.query);
   const name = alphabetical(sql`case when ${isNull(customers.redactedAt)} then concat(${customers.firstName}, ' ', ${customers.lastName}) else '' end`);
   const sortBy: Record<string, SQLWrapper | undefined> = {
     CREATED_AT: atMillisecond(customers.createdAt),
@@ -161,5 +177,85 @@ export function customerPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map:
   };
   const column = sortBy[args.sortKey ?? ""];
   const sort: PageSort = { columns: column ? [column, customers.legacyId] : [customers.legacyId] };
-  return paginateInSql(ctx.db, customers, "Customer", eq(customers.orgId, ctx.orgId), and(eq(customers.orgId, ctx.orgId), search), sort, args, map);
+  return paginateInSql(ctx.db, customers, "Customer", eq(customers.orgId, ctx.orgId), filter, sort, args, map);
+}
+
+const variantInventory = sql`(
+  select coalesce(sum(${inventoryLevels.onHand} - ${inventoryLevels.committed} - ${inventoryLevels.reserved}), 0)
+  from ${inventoryLevels}
+  where ${inventoryLevels.orgId} = ${variants.orgId} and ${inventoryLevels.variantId} = ${variants.id}
+)`;
+const parentProduct = sql`${products.orgId} = ${variants.orgId} and ${products.id} = ${variants.productId}`;
+
+function variantFilter(ctx: AdminGraphqlCtx, query?: string | null) {
+  const parent = (predicate: SQLWrapper) => sql`exists (select 1 from ${products} where ${parentProduct} and ${predicate})`;
+  const search = searchInSql(query, (field, op, value, prefix) => {
+    switch (field) {
+      case "id": return idMatches(variants.legacyId, variants.id, value, "ProductVariant");
+      case "product_id": return parent(idMatches(products.legacyId, products.id, value, "Product"));
+      case "title": return textMatches(variants.title, value, prefix);
+      case "product_title": return parent(textMatches(products.title, value, prefix));
+      case "product_type": return parent(textMatches(products.productType, value, prefix, !prefix));
+      case "vendor": return parent(textMatches(products.vendor, value, prefix, !prefix));
+      case "tag": return parent(tagMatches(products.tags, value, prefix));
+      case "sku": return textMatches(variants.sku, value, prefix, !prefix);
+      case "barcode": return textMatches(variants.barcode, value, prefix, !prefix);
+      case "inventory_quantity": return numberMatches(variantInventory, op, value);
+      case "taxable": return boolMatches(variants.taxable, value);
+    }
+  }, (value, prefix) => or(
+    anyTextMatches([variants.title, variants.sku, variants.barcode], value, prefix),
+    parent(textMatches(products.title, value, prefix)),
+  ));
+  return and(eq(variants.orgId, ctx.orgId), search);
+}
+
+const variantSort: Record<string, SQLWrapper> = {
+  FULL_TITLE: alphabetical(sql`(select concat_ws(' ', ${products.title}, ${variants.title}) from ${products} where ${parentProduct})`),
+  INVENTORY_POLICY: variants.inventoryPolicy,
+  INVENTORY_QUANTITY: variantInventory,
+  NAME: alphabetical(variants.title),
+  POSITION: variants.position,
+  SKU: alphabetical(sql`coalesce(${variants.sku}, '')`),
+  TITLE: alphabetical(variants.title),
+};
+
+function unsupported(message: string): never {
+  throw new GraphQLError(message, { extensions: { code: "BAD_USER_INPUT" } });
+}
+
+export function variantPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { savedSearchId?: string | null }) {
+  if (args.savedSearchId != null) unsupported("Saved searches are unavailable for variants.");
+  const column = variantSort[args.sortKey ?? ""];
+  if (args.sortKey && args.sortKey !== "ID" && !column) unsupported(`Unsupported variant sort key: ${args.sortKey}.`);
+  const sort: PageSort = { columns: column ? [column, variants.legacyId] : [variants.legacyId] };
+  return paginateInSql(ctx.db, variants, "ProductVariant", eq(variants.orgId, ctx.orgId), variantFilter(ctx, args.query), sort, args, (v) => v);
+}
+
+export type CountArgs = { query?: string | null; limit?: number | null; savedSearchId?: string | null };
+
+function countLimit({ limit = 10_000, savedSearchId }: CountArgs) {
+  if (savedSearchId != null) unsupported("Saved searches are unavailable for counts.");
+  if (limit != null && limit < 0) unsupported("Count limit must be non-negative.");
+  return limit;
+}
+
+export function countResult(count: number, args: CountArgs) {
+  const limit = countLimit(args);
+  return limit != null && count > limit ? { count: limit, precision: "AT_LEAST" } : { count, precision: "EXACT" };
+}
+
+/** Count the same rows as the corresponding connection. Stop after one extra row
+ * so a page exactly at the requested limit can still return an exact count. */
+export async function resourceCount(ctx: AdminGraphqlCtx, resource: "products" | "variants" | "customers" | "orders", args: CountArgs) {
+  const table = { products, variants, customers, orders }[resource];
+  const filter = resource === "orders" ? orderFilter(ctx, args.query).filter
+    : resource === "products" ? productFilter(ctx, args.query)
+    : resource === "variants" ? variantFilter(ctx, args.query)
+    : customerFilter(ctx, args.query);
+  const limit = countLimit(args);
+  const rows = ctx.db.select({ id: table.id }).from(table).where(filter);
+  if (limit != null) rows.limit(limit + 1);
+  const [result] = await ctx.db.select({ n: sql<number>`count(*)`.mapWith(Number) }).from(rows.as("matching"));
+  return countResult(result.n, args);
 }

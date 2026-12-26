@@ -1,5 +1,5 @@
 // Shopify-style cursor connections for the Admin GraphQL API (first/after/last/before/reverse).
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, sql } from "drizzle-orm";
 import type { SQL, SQLWrapper } from "drizzle-orm";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 import { GraphQLError } from "graphql";
@@ -104,6 +104,8 @@ export type PageSort = {
 
 export async function paginateInSql<T extends ConnectionTable, N>(
   db: Db, table: T, kind: string, scope: SQL, filter: SQL | undefined, sort: PageSort, args: PageArgs, map: (row: T["$inferSelect"]) => N,
+  // A list can replace large or private values with lighter expressions of the same type.
+  projection?: { [K in keyof T["$inferSelect"]]?: SQL<T["$inferSelect"][K]> },
 ): Promise<Connection<N>> {
   checkBound("first", args.first);
   checkBound("last", args.last);
@@ -130,7 +132,7 @@ export async function paginateInSql<T extends ConnectionTable, N>(
   const fromEnd = args.first == null && args.last != null;
   const size = args.first ?? args.last ?? ADMIN_DEFAULT_PAGE_SIZE;
   const order = descending !== fromEnd ? desc : asc;
-  const page = db.select().from(source);
+  const page = projection ? db.select({ ...getTableColumns(source), ...projection }).from(source) : db.select().from(source);
   page.where(and(filter, seek(after, descending), seek(before, !descending)));
   page.orderBy(...sort.columns.map(order));
   page.limit(size + 1);

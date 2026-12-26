@@ -141,6 +141,16 @@ async function productIdOf(ctx: AdminGraphqlCtx, raw: string | null | undefined)
   return (await findProductByGid(ctx, raw))?.id ?? "00000000-0000-0000-0000-000000000000";
 }
 
+export function planGroupFields(ctx: AdminGraphqlCtx, productId: string, variantId?: string) {
+  const matching = async () => (await loadGroups(ctx)).filter((g) =>
+    g.productIds.includes(productId) || (variantId !== undefined && g.variantIds.includes(variantId)));
+  return {
+    sellingPlanGroups: async (args: PageArgs) =>
+      paginate("SellingPlanGroup", await matching(), (g) => String(g.group.legacyId), args, (g) => groupNode(ctx, g)),
+    sellingPlanGroupsCount: async () => ({ count: (await matching()).length, precision: "EXACT" }),
+  };
+}
+
 export function groupNode(ctx: AdminGraphqlCtx, g: Group) {
   const variantNodes = async (list: VariantRow[]) => {
     const owners = new Map((await loadProducts(ctx, [...new Set(list.map((v) => v.productId))])).map((p) => [p.id, p]));
@@ -152,6 +162,7 @@ export function groupNode(ctx: AdminGraphqlCtx, g: Group) {
     appId: g.group.appName,
     name: g.group.name,
     merchantCode: g.group.name,
+    summary: g.plans.map((plan) => plan.name).join(", ") || null,
     options: g.group.optionNames,
     createdAt: iso(g.group.createdAt),
     sellingPlans: (args: PageArgs) => paginate("SellingPlan", g.plans, (p) => String(p.legacyId), args, (p) => planNode(ctx, g, p)),

@@ -1,6 +1,7 @@
 // Query resolvers and domain-to-Shopify node mappers for the Admin GraphQL API.
 // Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
+import { resolveMetaobjectNode, resolveMetaobjectDefinitionNode } from "./metaobjects.ts";
 import { resolveBulkOperationNode } from "./bulk-operations.ts";
 import { shopIdOf } from "../shop/domain.ts";
 import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
@@ -26,8 +27,9 @@ import { defaultLocationId, lineStates, orderedQuantity } from "../orders/state.
 import type { LineState } from "../orders/state.ts";
 import { shopSettings } from "../shop/settings.ts";
 import { catalogMetafield } from "./catalog-metafield-query.ts";
-import { customerPage, orderPage, productPage } from "./connections.ts";
-import type { SearchPageArgs } from "./connections.ts";
+import { countResult, customerPage, orderPage, productPage, resourceCount, variantPage } from "./connections.ts";
+import { planGroupFields } from "./selling-plan-groups.ts";
+import type { CountArgs, SearchPageArgs } from "./connections.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { once } from "./context.ts";
 import { adminGid, derivedLegacyId, inventoryLevelGid, isMarketOrder, narrowDerivedId, moneyBag, orderMoney, parseAdminGid, parseInventoryLevelGid, parseTypedGid } from "./gids.ts";
@@ -427,6 +429,8 @@ export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: Produc
   };
   return {
     __typename: "ProductVariant",
+    ...planGroupFields(ctx, product.id, v.id),
+    barcodes: (args: PageArgs) => paginate("ProductVariantBarcode", v.barcode ? [v.barcode] : [], () => String(v.legacyId), args, (value) => ({ value })),
     metafield: catalogMetafield("PRODUCTVARIANT", v.id),
     id: adminGid("ProductVariant", v.legacyId),
     legacyResourceId: String(v.legacyId),
@@ -489,6 +493,7 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
 
   return {
     __typename: "Product",
+    ...planGroupFields(ctx, p.id),
     metafield: catalogMetafield("PRODUCT", p.id),
     id: adminGid("Product", p.legacyId),
     legacyResourceId: String(p.legacyId),
@@ -1430,12 +1435,9 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string): Prom
     // Shop/1 was this node's id before it took the shop's own (shopIdOf); a client that kept it still reaches the shop its key belongs to.
     case "Shop": return parsed.id === String(shopIdOf(ctx.orgId)) || parsed.id === "1" ? await shopNode(ctx) : null;
     case "Product": { const p = await findProductByGid(ctx, rawId); return p ? productNode(ctx, p) : null; }
-    case "ProductVariant": {
-      const v = await findVariantByGid(ctx, rawId);
-      if (!v) return null;
-      const p = await loadProductById(ctx, v.productId);
-      return p ? variantNode(ctx, v, p) : null;
-    }
+    case "Metaobject": return resolveMetaobjectNode(ctx, rawId);
+    case "MetaobjectDefinition": return resolveMetaobjectDefinitionNode(ctx, rawId);
+    case "ProductVariant": return variantById(ctx, rawId);
     case "Collection": { const c = await findCollectionByGid(ctx, rawId); return c ? collectionNode(ctx, c) : null; }
     case "Order": { const o = await findOrderByGid(ctx, rawId); return o ? orderNode(ctx, o) : null; }
     case "Customer": { const c = await findCustomerByGid(ctx, rawId); return c ? customerNode(ctx, c) : null; }
@@ -1510,6 +1512,41 @@ async function resolveInventoryLevelById(ctx: AdminGraphqlCtx, rawId: string) {
 
 // ---- QueryRoot resolvers --------------------------------------------------------------------
 
+async function matchingLocations(ctx: AdminGraphqlCtx, args: { query?: string | null; includeInactive?: boolean | null; sortKey?: string | null }) {
+  const all = await loadAllLocations(ctx);
+  let rows = args.includeInactive ? [...all] : all.filter((l) => l.active);
+  const expr = parseSearchQuery(args.query);
+  if (expr) {
+    rows = rows.filter((l) => evalSearch(
+      expr,
+      l,
+      (item, field, _op, value, prefix) => {
+        if (field === "name") return matchText(item.name, value, prefix);
+        if (field === "active") return matchBool(item.active, value);
+        if (field === "city") return matchText(item.address?.city ?? null, value, prefix);
+        if (field === "country") return matchText(item.address?.countryCode ?? item.address?.country ?? null, value, prefix, true);
+        if (field === "id") return matchId(derivedLegacyId(item.id), item.id, value, "Location");
+        return false;
+      },
+      (item, value, prefix) => matchText(item.name, value, prefix),
+    ));
+  }
+  if (args.sortKey === "NAME") rows.sort((a, b) => a.name.localeCompare(b.name));
+  return rows;
+}
+
+async function variantById(ctx: AdminGraphqlCtx, id: string) {
+  const v = await findVariantByGid(ctx, id);
+  if (!v) return null;
+  const product = await loadProductById(ctx, v.productId);
+  return product ? variantNode(ctx, v, product) : null;
+}
+
+async function matchingCollections(ctx: AdminGraphqlCtx, args: SearchPageArgs) {
+  const rows = await ctx.db.select().from(collections).where(eq(collections.orgId, ctx.orgId));
+  return filterAndSortCollections(rows, args.query, args.sortKey);
+}
+
 export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
   shop: (_p, _a, ctx) => shopNode(ctx),
 
@@ -1517,6 +1554,29 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
     const p = await findProductByGid(ctx, id);
     return p ? productNode(ctx, p) : null;
   },
+
+  productVariant: (_p, { id }: { id: string }, ctx) => variantById(ctx, id),
+  productVariants: async (_p, args: SearchPageArgs, ctx) => {
+    const page = await variantPage(ctx, args);
+    if (!page.nodes.length) return page;
+    const ids = [...new Set(page.nodes.map((v) => v.productId))];
+    const [parents, totals] = await Promise.all([
+      ctx.db.select().from(products).where(and(eq(products.orgId, ctx.orgId), inArray(products.id, ids))),
+      loadVariantInventoryTotals(ctx, page.nodes.map((v) => v.id)),
+    ]);
+    const byId = new Map(parents.map((p) => [p.id, p]));
+    const edges = page.edges.map(({ cursor, node: v }) => ({
+      cursor, node: variantNode(ctx, v, byId.get(v.productId)!, totals.get(v.id) ?? 0),
+    }));
+    return { edges, nodes: edges.map((edge) => edge.node), pageInfo: page.pageInfo };
+  },
+
+  productsCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "products", args),
+  productVariantsCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "variants", args),
+  customersCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "customers", args),
+  ordersCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "orders", args),
+  collectionsCount: async (_p, args: CountArgs, ctx) => countResult((await matchingCollections(ctx, args)).length, args),
+  locationsCount: async (_p, args: CountArgs, ctx) => countResult((await matchingLocations(ctx, args)).length, args),
 
   productByHandle: async (_p, { handle }: { handle: string }, ctx) => {
     const [p] = await ctx.db.select().from(products)
@@ -1532,8 +1592,7 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
   },
 
   collections: async (_p, args: PageArgs & { query?: string | null; sortKey?: string | null }, ctx) => {
-    const rows = await ctx.db.select().from(collections).where(eq(collections.orgId, ctx.orgId)).orderBy(asc(collections.legacyId));
-    const filtered = filterAndSortCollections(rows, args.query, args.sortKey);
+    const filtered = await matchingCollections(ctx, args);
     return paginate("Collection", filtered, (c) => String(c.legacyId), args, (c) => collectionNode(ctx, c));
   },
 
@@ -1589,25 +1648,7 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
   },
 
   locations: async (_p, args: PageArgs & { includeInactive?: boolean | null; query?: string | null; sortKey?: string | null }, ctx) => {
-    const all = await loadAllLocations(ctx);
-    let rows = args.includeInactive ? [...all] : all.filter((l) => l.active);
-    const expr = parseSearchQuery(args.query);
-    if (expr) {
-      rows = rows.filter((l) => evalSearch(
-        expr,
-        l,
-        (item, field, _op, value, prefix) => {
-          if (field === "name") return matchText(item.name, value, prefix);
-          if (field === "active") return matchBool(item.active, value);
-          if (field === "city") return matchText(item.address?.city ?? null, value, prefix);
-          if (field === "country") return matchText(item.address?.countryCode ?? item.address?.country ?? null, value, prefix, true);
-          if (field === "id") return matchId(derivedLegacyId(item.id), item.id, value, "Location");
-          return false;
-        },
-        (item, value, prefix) => matchText(item.name, value, prefix),
-      ));
-    }
-    if (args.sortKey === "NAME") rows.sort((a, b) => a.name.localeCompare(b.name));
+    const rows = await matchingLocations(ctx, args);
     return paginate("Location", rows, (l) => l.id, args, (l) => locationNode(ctx, l));
   },
 

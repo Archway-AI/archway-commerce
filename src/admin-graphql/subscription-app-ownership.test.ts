@@ -425,9 +425,9 @@ describe("subscription contracts an app owns (db/0807)", () => {
     const ownerAll = await gql(`query($cust: ID!, $cA: ID!, $cR: ID!, $cShop: ID!, $dA: ID!, $dR: ID!, $dShop: ID!) {
       contracts: subscriptionContracts(first: 50) { nodes { id } }
       attempts: subscriptionBillingAttempts(first: 50) { nodes { id subscriptionContract { id } } }
-      cA: subscriptionContract(id: $cA) { id }
+      cA: subscriptionContract(id: $cA) { id app { id title installation { id } } }
       cR: subscriptionContract(id: $cR) { id }
-      cShop: subscriptionContract(id: $cShop) { id }
+      cShop: subscriptionContract(id: $cShop) { id app { id } }
       dA: subscriptionDraft(id: $dA) { id }
       dR: subscriptionDraft(id: $dR) { id }
       dShop: subscriptionDraft(id: $dShop) { id }
@@ -437,6 +437,9 @@ describe("subscription contracts an app owns (db/0807)", () => {
       }
     }`, { cust: ada.gid, cA: contract.a.gid, cR: contract.mixed.gid, cShop: shopOwnedGid, dA: draftA, dR: draftR, dShop: shopDraft });
 
+    assert.equal(ownerAll.cA.app.title, "Archway Subscriptions");
+    assert.equal(ownerAll.cA.app.installation, null);
+    assert.equal(ownerAll.cShop.app, null);
     assert.ok(ownerAll.contracts.nodes.length >= 4, "owner sees every contract in the shop");
     assert.ok(ownerAll.attempts.nodes.length >= 1, "owner sees App A's billing attempts");
     assert.ok(ownerAll.cA && ownerAll.cR && ownerAll.cShop && ownerAll.dA && ownerAll.dR && ownerAll.dShop, "owner reads all contracts and drafts");
