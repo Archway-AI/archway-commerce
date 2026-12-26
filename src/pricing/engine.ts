@@ -216,7 +216,8 @@ const lineFields = [
 ];
 
 function cartLineWire(line: unknown) {
-  return exactly(line, lineFields) ? lineFields.map(key => toWire(line[key])) : toWire(line);
+  if (!line || Object.getPrototypeOf(line) !== Object.prototype || !exactly(line, lineFields)) return toWire(line);
+  return lineFields.map(key => toWire(line[key]));
 }
 
 function toWire(value: unknown, compactLines = false): unknown {

@@ -14,15 +14,17 @@ One call takes a request (cart lines, discounts, the customer, the destination, 
 
 ## The Wasm module
 
-`src/pricing/engine.wasm` is the crate built for `wasm32-unknown-unknown`, committed next to its wrapper `src/pricing/engine.ts`. It has no imports and three exports:
+`src/pricing/engine.wasm` is the crate built for `wasm32-unknown-unknown`, committed next to its wrapper `src/pricing/engine.ts`. The module has no imports. Its exported functions use the same length-prefixed response format.
 
 | Export | Meaning |
 |---|---|
 | `alloc(len) -> ptr` | Reserve `len` bytes in the module's memory. |
 | `price(ptr, len) -> ptr` | Read a JSON request at `ptr`. Returns a pointer to a 4-byte little-endian length followed by that many bytes of JSON. |
+| `price_cart(ptr, len) -> ptr` | Price a cart with the same rules. The paired TypeScript caller uses ordered fields for complete lines and decodes compact totals, allocations and discounts. |
+| `allocate_refund(ptr, len) -> ptr` | Allocate a refund across the available funding sources. |
 | `dealloc(ptr, len)` | Free a block. Free the answer with `len + 4`. |
 
-The answer is the response, or `{"error":{"code","message"}}`. It never traps on bad input. Codes: `INVALID_REQUEST`, `NEGATIVE_AMOUNT`, `INVALID_PERCENTAGE`, `OVERFLOW`, `TAX_MISMATCH`.
+External callers can keep using the named JSON `price` interface. The TypeScript client sends partial or extended cart lines as named objects to preserve defaults and validation. On `INVALID_REQUEST`, it resubmits named JSON so the diagnostic points to the original byte offset. The engine is pure and this retry performs no writes. Release or roll back the wrapper and the Wasm binary together.
 
 Rebuild with `scripts/build-pricing-wasm.sh` after any change under `crates/pricing/src`. The build is reproducible (pinned toolchain, `Cargo.lock`, `--locked`, path remapping), and `src/pricing/engine.test.ts` fails when the committed file differs from a fresh build.
 

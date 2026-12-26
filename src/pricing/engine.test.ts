@@ -54,6 +54,9 @@ test("complete cart lines and named lines agree across sales, offer eligibility 
   const result = priceRequest(request);
   const named = request.lines.map(({ giftCard, ...rest }) => rest);
   assert.deepEqual(result, priceRequest({ ...request, lines: named }));
+  const { discountable, ...own } = line;
+  const inherited = Object.assign(Object.create({ discountable: false }), own);
+  assert.deepEqual(priceRequest({ ...request, lines: [inherited] }), priceRequest({ ...request, lines: [own] }));
   assert.deepEqual(result.lines.map(l => l.totalMinor), [1798n, 1998n]);
   assert.equal(result.shippingMinor, 550n);
 });
