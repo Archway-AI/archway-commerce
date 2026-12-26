@@ -15,13 +15,13 @@
 //!  7. Gift cards: a payment, not a discount. They pay the total (items, shipping and tax) in the order entered, each up to its own
 //!     balance, and the total itself does not change. What is left to pay is never below zero, and never below the price of the
 //!     gift card lines: a gift card does not pay for a gift card (Shopify's rule). No discount applies to a gift card line either
-//!     (`matches`), so a card is always bought at its face value, in money.
+//!     (`matching_lines`), so a card is always bought at its face value, in money.
 //!
 //! All sums use i128. Every input is held to the i64 range and the subtotal is checked once, so no product below can overflow
 //! (the biggest is two i64 values multiplied, which is under 2^127).
 
 use crate::model::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -81,19 +81,46 @@ fn half_up(numerator: i128, denominator: i128) -> i128 {
     (numerator + denominator / 2) / denominator
 }
 
-fn matches(scope: Scope, products: &[String], collections: &[String], line: &Line) -> bool {
-    if line.gift_card || !line.discountable {
-        return false;
+/// Index cart positions instead of scanning a long entitlement list once per line. A line can
+/// match several collections, but enters the allocation just once, in its original position.
+fn matching_lines(scope: Scope, products: &[String], collections: &[String], lines: &[L]) -> Vec<usize> {
+    let eligible = lines.iter().enumerate().filter(|(_, line)| !line.src.gift_card && line.src.discountable);
+    let targets = if scope == Scope::Products { products } else { collections };
+    // Short lists cost less to scan than to index, especially on the Wasm checkout path.
+    if scope == Scope::All || lines.len() < 32 || targets.len() < 64 {
+        return eligible.filter(|(_, line)| match scope {
+            Scope::All => true,
+            Scope::Products => products.contains(&line.src.product_id),
+            Scope::Collections => line.src.collection_ids.iter().any(|id| collections.contains(id)),
+        }).map(|(i, _)| i).collect();
     }
-    match scope {
-        Scope::All => true,
-        Scope::Products => products.iter().any(|p| *p == line.product_id),
-        Scope::Collections => line.collection_ids.iter().any(|c| collections.contains(c)),
+
+    let mut positions: HashMap<&str, Vec<usize>> = HashMap::with_capacity(lines.len());
+    for (i, line) in eligible {
+        if scope == Scope::Products {
+            positions.entry(&line.src.product_id).or_default().push(i);
+        } else {
+            for id in &line.src.collection_ids {
+                positions.entry(id).or_default().push(i);
+            }
+        }
     }
+    let mut found = vec![false; lines.len()];
+    for id in targets {
+        if let Some(indices) = positions.remove(id.as_str()) {
+            for i in indices {
+                found[i] = true;
+            }
+            if positions.is_empty() {
+                break;
+            }
+        }
+    }
+    (0..lines.len()).filter(|&i| found[i]).collect()
 }
 
 fn buy_set(def: &Discount, lines: &[L]) -> Vec<usize> {
-    (0..lines.len()).filter(|&i| matches(def.applies_to, &def.product_ids, &def.collection_ids, lines[i].src)).collect()
+    matching_lines(def.applies_to, &def.product_ids, &def.collection_ids, lines)
 }
 
 /// Lines that count toward a discount's minimum subtotal and quantity requirements.
@@ -104,13 +131,6 @@ fn qualifying_set(def: &Discount, lines: &[L]) -> Vec<usize> {
     } else {
         buy_set(def, lines)
     }
-}
-
-fn get_set(def: &Discount, lines: &[L]) -> Vec<usize> {
-    if def.get_applies_to == Scope::All {
-        return buy_set(def, lines);
-    }
-    (0..lines.len()).filter(|&i| matches(def.get_applies_to, &def.get_product_ids, &def.get_collection_ids, lines[i].src)).collect()
 }
 
 fn minimum_failure(def: &Discount, lines: &[L], eligible: &[usize], base: &[i128]) -> Option<&'static str> {
@@ -142,18 +162,20 @@ fn minimum_failure(def: &Discount, lines: &[L], eligible: &[usize], base: &[i128
 }
 
 /// Buy X get Y: the free units come off the cheapest eligible "get" units first. Returns the amount taken off each line.
-fn buy_x_get_y(def: &Discount, lines: &[L]) -> Vec<(usize, i128, i128)> {
+fn buy_x_get_y(def: &Discount, lines: &[L], buy: &[usize]) -> Vec<(usize, i128, i128)> {
     let (x, y) = (def.buy_quantity as i128, def.get_quantity as i128);
     if x < 1 || y < 1 {
         return vec![];
     }
-    let buy = buy_set(def, lines);
-    let get = get_set(def, lines);
+    let mut order = if def.get_applies_to == Scope::All {
+        buy.to_vec()
+    } else {
+        matching_lines(def.get_applies_to, &def.get_product_ids, &def.get_collection_ids, lines)
+    };
     let bought: i128 = buy.iter().map(|&i| lines[i].qty - lines[i].product_discounted).sum();
-    let available: i128 = get.iter().map(|&i| lines[i].qty).sum();
-    let free_units = if buy == get { bought / (x + y) * y } else { (bought / x * y).min(available) };
-    let mut order = get.clone();
-    order.sort_by_key(|&i| (lines[i].unit, i));
+    // A distinct get pool can only supply its available units. The loop runs out of lines at that cap.
+    let free_units = if buy == order { bought / (x + y) * y } else { bought / x * y };
+    order.sort_unstable_by_key(|&i| (lines[i].unit, i));
     let mut remaining = free_units;
     let mut taken = vec![];
     for i in order {
@@ -290,7 +312,7 @@ fn apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize]) -> Res
         let remaining: i128 = eligible.iter().map(|&k| lines[k].total).sum();
         let amount = match def.kind {
             Kind::BuyXGetY => {
-                let taken = buy_x_get_y(def, lines);
+                let taken = buy_x_get_y(def, lines, &eligible);
                 let amount: i128 = taken.iter().map(|t| t.1).sum();
                 for (k, share, units) in taken {
                     let line = &mut lines[k];
@@ -686,7 +708,7 @@ fn judge(def: &Discount, req: &Request, lines: &[L], subtotal: i128, cheapest_sh
             if def.buy_quantity >= 1 && eligible_quantity < def.buy_quantity as i128 {
                 return reject(QUANTITY_NOT_IN_RANGE);
             }
-            buy_x_get_y(def, lines).iter().map(|t| t.1).sum()
+            buy_x_get_y(def, lines, &eligible).iter().map(|t| t.1).sum()
         }
         Kind::FreeShipping => 0,
     };

@@ -51,8 +51,8 @@ fn arb_discount(n: usize) -> impl Strategy<Value = Value> {
     )
         .prop_map(move |(kind, bp, amount, (scope, products, collections), combines, (min_sub, min_qty), (buy, get), automatic, max_ship, (cur_ok, used))| {
             let (kind_name, class) = match kind {
-                0 => ("percentage", if n % 2 == 0 { "order" } else { "product" }),
-                1 => ("fixed_amount", if n % 2 == 0 { "order" } else { "product" }),
+                0 => ("percentage", if n.is_multiple_of(2) { "order" } else { "product" }),
+                1 => ("fixed_amount", if n.is_multiple_of(2) { "order" } else { "product" }),
                 2 => ("buy_x_get_y", "product"),
                 _ => ("free_shipping", "shipping"),
             };

@@ -72,3 +72,28 @@ test("a tax-inclusive market charges the gross, reports the tax inside it with t
   assert.throws(() => priceRequest({ ...request, tax: { mode: "stripe", inclusive: true, stripe: { amountMinor: 700n, shippingAmountMinor: 600n } } }),
     (e: unknown) => e instanceof PricingError && e.code === "TAX_EXCEEDS_GROSS");
 });
+
+test("large entitlement lists preserve cart order, exclusions, and one allocation per eligible line", () => {
+  const lines = Array.from({ length: 100 }, (_, i) => ({
+    id: String(i), quantity: 1, unitMinor: BigInt(101 + i % 5),
+    productId: i % 2 ? "a" : "b", collectionIds: i % 2 ? ["c", "d", "c"] : ["d"],
+    giftCard: i === 9, discountable: i !== 11,
+  }));
+  const padding = Array.from({ length: 250 }, (_, i) => "unused-" + i);
+  for (const kind of ["percentage", "buy_x_get_y"] as const) {
+    const price = (extra: string[]) => priceRequest({
+      currency: "USD", now: 1, lines,
+      discounts: [{
+        id: "offer", method: "automatic", class: "product", kind, basisPoints: 3333,
+        appliesTo: "collections", collectionIds: [...extra, "d", "c", "d"],
+        buyQuantity: 3, getQuantity: 1, getAppliesTo: "products", getProductIds: [...extra, "a", "a"],
+      }],
+    });
+    const result = price(padding);
+    assert.deepEqual(result, price([]));
+    assert.ok(result.discountMinor > 0n);
+    assert.deepEqual(result.lines[9].allocations, []);
+    assert.deepEqual(result.lines[11].allocations, []);
+    assert.ok(result.lines.every((line) => line.allocations.length <= 1));
+  }
+});
