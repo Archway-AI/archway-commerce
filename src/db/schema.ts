@@ -902,6 +902,7 @@ export const discountCodes = base.table(
     id: uuid("id").notNull(),
     code: text("code"),
     title: text("title"),
+    tags: text("tags").array().notNull().default(sql`'{}'`),
     method: text("method").$type<"code" | "automatic">().notNull().default("code"),
     kind: text("kind").$type<DiscountKind>().notNull(),
     class: text("class").$type<"product" | "order" | "shipping">().notNull().default("order"),

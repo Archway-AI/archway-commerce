@@ -10,7 +10,7 @@ import { automaticPath, discountDetails, isBasic, DISCOUNT_CODES, discountBody, 
 import { adminGid, isUuid, parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
 import { ADMIN_DEFAULT_PAGE_SIZE, checkBound, connection, cursorKey } from "./paging.ts";
-import { anyTextMatches, dateMatches, searchInSql, textMatches } from "./sql-search.ts";
+import { anyTextMatches, dateMatches, searchInSql, tagMatches, textMatches } from "./sql-search.ts";
 
 const automatic = "DiscountAutomaticNode";
 const code = "DiscountCodeNode";
@@ -123,7 +123,7 @@ function secondaryCode(value: string, prefix: boolean, exact = false) {
     and ${codes.discountId} = ${discounts.id} and ${textMatches(codes.code, value, prefix, exact)})`;
 }
 
-function filter(ctx: AdminGraphqlCtx, args: CountArgs) {
+export function discountFilter(ctx: AdminGraphqlCtx, args: CountArgs) {
   if (args.savedSearchId != null) unsupported("Saved discount searches are unsupported.");
   const search = searchInSql(args.query, (field, op, value, prefix) => {
     if (field === "starts_at" || field === "ends_at") {
@@ -135,6 +135,8 @@ function filter(ctx: AdminGraphqlCtx, args: CountArgs) {
     if (prefix && field !== "title" && field !== "code") unsupported("Only title and code filters support prefixes.");
     const values = value.toLowerCase().split(",");
     switch (field) {
+      case "tag": return tagMatches(discounts.tags, value, false);
+      case "tag_not": return sql`not ${tagMatches(discounts.tags, value, false)}`;
       case "title": return textMatches(title, value, prefix);
       case "code": return sql`(${textMatches(discounts.code, value, prefix, true)} or ${secondaryCode(value, prefix, true)})`;
       case "method": return inArray(sql`${discounts.method}`, values);
@@ -172,7 +174,7 @@ async function page(ctx: AdminGraphqlCtx, args: SearchPageArgs & CountArgs) {
   const size = args.first ?? args.last ?? ADMIN_DEFAULT_PAGE_SIZE;
   const order = reverse === fromEnd ? asc : desc;
   const rows = await ctx.db.select().from(discounts)
-    .where(and(filter(ctx, args), seek(args.after, reverse), seek(args.before, !reverse)))
+    .where(and(discountFilter(ctx, args), seek(args.after, reverse), seek(args.before, !reverse)))
     .orderBy(...columns.map(order)).limit(size + 1);
   let items = rows.slice(0, size);
   if (fromEnd) items.reverse();
@@ -191,7 +193,7 @@ export const automaticQueryResolvers = {
   discountNode: (_p: unknown, args: { id: string }, ctx: AdminGraphqlCtx) => resolveDiscountNode(ctx, args.id),
   discountNodes: (_p: unknown, args: SearchPageArgs & CountArgs, ctx: AdminGraphqlCtx) => page(ctx, args),
   async discountNodesCount(_p: unknown, args: CountArgs, ctx: AdminGraphqlCtx) {
-    const matching = ctx.db.select({ id: discounts.id }).from(discounts).where(filter(ctx, args));
+    const matching = ctx.db.select({ id: discounts.id }).from(discounts).where(discountFilter(ctx, args));
     const { limit = 10_000 } = args;
     if (limit != null) {
       if (limit < 0) unsupported("Count limit must be non-negative.");

@@ -20,6 +20,7 @@ import { shipmentFields, shipmentInputs } from "./shipments-contract.ts";
 import { locationFields, locationInputs } from "./locations-contract.ts";
 import { giftCardFields, giftCardInputs } from "./gift-cards-contract.ts";
 import { editorialFields, editorialInputs } from "./editorial-contract.ts";
+import { segmentMemberFields, segmentMemberInputs } from "./segment-members-contract.ts";
 import { draftOrderFields, draftOrderInputs } from "./draft-orders-contract.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -43,6 +44,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ...metafieldDefinitionFields,
   ...giftCardFields,
   ...editorialFields,
+  ...segmentMemberFields,
   ...draftOrderFields,
   Menu: ["handle", "id", "items", "title"],
   ShopPolicy: ["id", "body", "title", "url", "type"],
@@ -55,12 +57,13 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     ...orderEditFields.QueryRoot, ...returnFields.QueryRoot, ...shipmentFields.QueryRoot,
     "inventoryProperties",
     "webhookSubscriptionsCount", "discountCodesCount", "translatableResources", "availableLocales",
+    ...segmentMemberFields.QueryRoot,
     "segment", "segments", "segmentsCount",
     "giftCard", "giftCards", "giftCardsCount",
     "locationByIdentifier", "collectionByIdentifier", "orderByIdentifier", "customerByIdentifier", "productVariantByIdentifier",
     "metafieldDefinition", "metafieldDefinitions", "metafieldDefinitionTypes",
     "article", "articleAuthors", "articleTags", "articles", "blog", "blogs", "blogsCount", "page", "pages", "pagesCount",
-    "draftOrder", "draftOrders", "draftOrdersCount", "menu", "menus", "urlRedirect", "urlRedirects", "urlRedirectsCount",
+    "draftOrderAvailableDeliveryOptions", "draftOrder", "draftOrders", "draftOrdersCount", "menu", "menus", "urlRedirect", "urlRedirects", "urlRedirectsCount",
     "productTags", "productTypes", "productVendors",
     "publicApiVersions", "shop", "products", "product", "productByHandle", "collections", "collection",
     "deliveryProfile", "deliveryProfiles",
@@ -117,6 +120,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "metafieldDefinitionUpdate", "metafieldDefinitionDelete", "metafieldDefinitionPin", "metafieldDefinitionUnpin",
     "metafieldsDelete",
     "articleCreate", "articleUpdate", "articleDelete", "pageCreate", "pageUpdate", "pageDelete", "blogCreate", "blogUpdate", "blogDelete",
+    "draftOrderBulkAddTags", "draftOrderBulkRemoveTags", "draftOrderBulkDelete",
+    "draftOrderCalculate", "draftOrderCreateFromOrder", "draftOrderDuplicate", "draftOrderInvoicePreview",
     "draftOrderCreate", "draftOrderUpdate", "draftOrderDelete",
     "menuCreate", "menuUpdate", "menuDelete", "urlRedirectCreate", "urlRedirectUpdate", "urlRedirectDelete",
     "metaobjectCreate", "metaobjectUpdate", "metaobjectUpsert", "metaobjectDelete",
@@ -148,6 +153,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "discountRedeemCodeBulkAdd", "discountCodeRedeemCodeBulkDelete",
     // SUB-APP-OWNERSHIP2: an app's selling plan groups and the products and variants they are offered on.
     "sellingPlanGroupCreate", "sellingPlanGroupUpdate", "sellingPlanGroupDelete",
+    "productJoinSellingPlanGroups", "productLeaveSellingPlanGroups", "productVariantJoinSellingPlanGroups", "productVariantLeaveSellingPlanGroups",
     "sellingPlanGroupAddProducts", "sellingPlanGroupRemoveProducts", "sellingPlanGroupAddProductVariants", "sellingPlanGroupRemoveProductVariants",
     // SHIPPING-S2B (db/0830): a 3PL registers a fulfillment service; a merchant submits a fulfillment order to it, which accepts or rejects it.
     "fulfillmentServiceCreate", "fulfillmentOrderSubmitFulfillmentRequest", "fulfillmentOrderAcceptFulfillmentRequest", "fulfillmentOrderRejectFulfillmentRequest",
@@ -292,7 +298,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   LocationAddress: ["address1", "address2", "city", "country", "countryCode", "phone", "province", "provinceCode", "zip", "formatted"],
   DiscountCodeNode: ["id", "codeDiscount"],
   DiscountCodeBasic: [
-    "title", "startsAt", "endsAt", "status", "usageLimit", "appliesOncePerCustomer", "asyncUsageCount",
+    "tags", "title", "startsAt", "endsAt", "status", "usageLimit", "appliesOncePerCustomer", "asyncUsageCount",
     "codes", "codesCount", "combinesWith", "customerGets", "discountClasses", "minimumRequirement",
     // CORE-SUB-2 item 3: the cycles a code discounts on a subscription contract.
     "recurringCycleLimit",
@@ -381,6 +387,7 @@ const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
 /** Concrete types that must be kept whenever their interface (Media) is reachable. */
 const EXTRA_INTERFACE_IMPLEMENTORS: Record<string, readonly string[]> = {
   Publishable: ["Product", "Collection"],
+  SegmentFilter: ["SegmentAssociationFilter", "SegmentEnumFilter", "SegmentFloatFilter", "SegmentIntegerFilter"],
   MarketRegion: ["MarketRegionCountry"],
   CalculatedDiscountApplication: ["CalculatedManualDiscountApplication"],
   ReturnLineItemType: ["ReturnLineItem"],
@@ -448,6 +455,7 @@ const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
   ...shipmentInputs,
   ...giftCardInputs,
   ...editorialInputs,
+  ...segmentMemberInputs,
   ...draftOrderInputs,
   MetaobjectAccessInput: ["storefront"],
   MetaobjectCapabilityCreateInput: ["publishable"],

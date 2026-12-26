@@ -291,8 +291,8 @@ const coreCatalogue = {
     latitude: { type: ["number", "null"] }, longitude: { type: ["number", "null"] }, source: str("manual, or the carrier's key"), created_at: str(), updated_at: str(),
   }, ["id", "fulfillmentId", "order_id", "status", "happened_at"])),
   "discounts/create": e("A discount was created.", ["cm.discount.create"], discount),
-  "discounts/update": e("A discount changed.", ["cm.discount.update"], discount),
-  "discounts/delete": e("A discount was deleted.", ["cm.discount.delete"], discount),
+  "discounts/update": e("A discount changed.", ["cm.discount.update", "cm.discount.bulk"], discount),
+  "discounts/delete": e("A discount was deleted.", ["cm.discount.delete", "cm.discount.bulk"], discount),
   "discounts/redeemcode_added": e("A code was added to a code discount (Shopify's discountRedeemCodeBulkAdd): one event per stored code; a refused code has none.", ["cm.discount.redeem_codes_add"], redeemCode),
   "discounts/redeemcode_removed": e("A code was removed from a code discount: one event per deleted code.", ["cm.discount.redeem_codes_delete"], redeemCode),
   "shipping_zones/create": e("A shipping zone was created.", ["cm.shipping_zone.create", "cm.shipping_profile.configure"], zone()),
@@ -402,8 +402,8 @@ const coreCatalogue = {
   "orders/fulfilled": e("Every line of an order is fulfilled.", ["cm.fulfillment.create", "cm.fulfillment.cancel"], order()),
   "orders/partially_fulfilled": e("Some of an order's lines are fulfilled.", ["cm.fulfillment.create", "cm.fulfillment.cancel"], order()),
   "draft_orders/create": e("A draft order was created.", ["cm.draft_order.create"], draftOrder),
-  "draft_orders/update": e("A draft order changed or was completed.", ["cm.draft_order.update", "cm.draft_order.complete", "cm.tags.bulk_update"], draftOrder),
-  "draft_orders/delete": e("A draft order was deleted.", ["cm.draft_order.delete"], draftOrder),
+  "draft_orders/update": e("A draft order changed or was completed.", ["cm.draft_order.update", "cm.draft_order.bulk", "cm.draft_order.complete", "cm.tags.bulk_update"], draftOrder),
+  "draft_orders/delete": e("A draft order was deleted.", ["cm.draft_order.delete", "cm.draft_order.bulk"], draftOrder),
   // Gift cards, returns and abandoned checkouts (lane R).
   "gift_cards/create": e("A gift card was issued or imported.", ["cm.gift_card.issue", "cm.gift_card.import"], giftCard),
   // A late high-risk Stripe charge that holds a paid order disables the cards it issued (gift_cards/disable): a webhook, so no governed action
@@ -485,7 +485,7 @@ const coreCatalogue = {
   "purchase_orders/delete": e("A draft purchase order was deleted.", ["cm.purchase_order.delete"], purchaseOrder),
   // Subscriptions (lane S).
   "selling_plan_groups/create": e("A selling plan group was created.", ["cm.selling_plan_group.create"], sellingPlanGroup),
-  "selling_plan_groups/update": e("A selling plan group changed.", ["cm.selling_plan_group.update"], sellingPlanGroup),
+  "selling_plan_groups/update": e("A selling plan group changed.", ["cm.selling_plan_group.update", "cm.selling_plan_group.set_membership"], sellingPlanGroup),
   "selling_plan_groups/delete": e("A selling plan group was deleted.", ["cm.selling_plan_group.delete"], sellingPlanGroup),
   "subscription_contracts/create": e("A subscription contract started (from a paid subscription checkout, or made through the Admin API on a customer's saved card).", ["cm.subscription.draft_commit", "cm.subscription.atomic_create"], contract),
   "subscription_contracts/cancel": e("A subscription contract was cancelled (by staff, by the customer, with its order, or at Stripe). `subscription_contracts/update` is queued too.", ["cm.subscription.cancel", "cm.order.cancel"], contract),

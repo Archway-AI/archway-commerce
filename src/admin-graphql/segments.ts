@@ -1,10 +1,11 @@
 // Customer segment queries are filter expressions. No text supplied by clients is executable SQL.
-import { and, count, eq, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { UserError, WriteError } from "../admin/input.ts";
-import { parseQueryAst, type QueryAst } from "../customer/segments.ts";
-import { customerSegments as segments } from "../db/schema.ts";
-import { gid, iso } from "../format.ts";
+import { ordersCutoff } from "../apps/guard.ts";
+import { parseQueryAst, segmentAudience, segmentMemberships, type QueryAst } from "../customer/segments.ts";
+import { customers, customerSegments as segments, orders } from "../db/schema.ts";
+import { gid, iso, money } from "../format.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import type { Params } from "../governance/port.ts";
 import { shownBody } from "../governance/run.ts";
@@ -12,15 +13,19 @@ import { CurrencyError } from "../money/currencies.ts";
 import { fromMinor, toMinor } from "../money/money.ts";
 import { countResult, type CountArgs, type SearchPageArgs } from "./connections.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { parseTypedGid } from "./gids.ts";
+import { legacyIdFromString, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
-import { paginateInSql, type PageSort } from "./paging.ts";
-import { loadShopRow } from "./queries.ts";
+import { ADMIN_DEFAULT_PAGE_SIZE, checkBound, checkInputSize, connection, cursorKey, paginateInSql, type PageArgs, type PageSort } from "./paging.ts";
+import { customerNode, findCustomerByGid, loadShopRow } from "./queries.ts";
+import { availableFilters, valueSuggestions, type SuggestionArgs } from "./segments-discovery.ts";
 import { dateMatches, idMatches, searchInSql, textMatches } from "./sql-search.ts";
 
 function invalid(message: string): never {
   throw new UserError(400, message, { field: "query" });
 }
+
+const operators = { gte: ">=", gt: ">", eq: "=", ne: "!=", lt: "<", lte: "<=" };
+const comparisons = new Map(Object.entries(operators).map(([op, token]) => [token, op]));
 
 // Limit the grammar to predicates with an exact native representation. The native parser
 // checks the final tree, including its subscription states, integer ranges and group sizes.
@@ -28,7 +33,7 @@ function parseQuery(source: string, currency: string): QueryAst {
   if (source.length > 8192) invalid("The segment query is too long.");
   const tokens: string[] = [];
   const input = source.trim();
-  const token = /\s*([a-z_][a-z_0-9]*|\d+(?:\.\d+)?\b|'[^'\\\x00-\x1f]*'|>=|<=|[()=<>])/iy;
+  const token = /\s*([a-z_][a-z_0-9]*|\d+(?:\.\d+)?\b|'[^'\\\x00-\x1f]*'|>=|<=|!=|[()=<>])/iy;
   while (token.lastIndex < input.length) {
     const match = token.exec(input);
     if (!match) invalid("Unsupported segment syntax.");
@@ -66,21 +71,26 @@ function parseQuery(source: string, currency: string): QueryAst {
       return { field: field === "email_subscription_status" ? "email_marketing_state" : "sms_marketing_state",
         op: "eq", value: literal().toLowerCase() };
     }
-    const operator = tokens[at++];
-    const number = tokens[at++];
-    if (field === "number_of_orders") {
-      if (!/^\d{1,16}$/.test(number)) invalid("Expected an integer order count.");
-      const n = Number(number);
-      if (!Number.isSafeInteger(n)) invalid("The order count is too large.");
-      if (operator === "=") return { field: "orders_count", op: "eq", value: n };
-      if (operator === ">" || operator === ">=") return { field: "orders_count", op: "gte", value: n + (operator === ">" ? 1 : 0) };
-      if (operator === "<" || operator === "<=") return { field: "orders_count", op: "lte", value: n - (operator === "<" ? 1 : 0) };
+    if (field !== "number_of_orders" && field !== "amount_spent") invalid("Unsupported segment filter.");
+    const numeric = (op: string) => {
+      const value = tokens[at++];
+      if (field === "number_of_orders") {
+        if (!/^\d{1,16}$/.test(value)) invalid("Expected an integer order count.");
+        const n = Number(value);
+        if (!Number.isSafeInteger(n)) invalid("The order count is too large.");
+        if (op === "gt" && n < Number.MAX_SAFE_INTEGER) return { field: "orders_count", op: "gte", value: n + 1 };
+        if (op === "lt" && n > 0) return { field: "orders_count", op: "lte", value: n - 1 };
+        return { field: "orders_count", op, value: n };
+      }
+      if (!/^\d{1,19}(\.\d{1,3})?$/.test(value)) invalid("Expected a decimal amount.");
+      return { field: "amount_spent_minor", op, value: String(toMinor(value, currency)) };
+    };
+    if (take("BETWEEN")) {
+      const lower = numeric("gte");
+      if (!take("AND")) invalid("Expected AND between numeric bounds.");
+      return { combinator: "all", predicates: [lower, numeric("lte")] };
     }
-    if (field === "amount_spent" && (operator === ">=" || operator === "<=")) {
-      if (!/^\d{1,19}(\.\d{1,2})?$/.test(number)) invalid("Expected a decimal amount.");
-      return { field: "amount_spent_minor", op: operator === ">=" ? "gte" : "lte", value: String(toMinor(number, currency)) };
-    }
-    invalid("Unsupported segment filter or operator.");
+    return numeric(comparisons.get(tokens[at++]) ?? invalid("Unsupported segment operator."));
   }
 
   function conjunction(depth: number): object {
@@ -120,8 +130,8 @@ function queryText(raw: unknown, currency: string) {
         if (node.op === "in") break;
         return `email_subscription_status = '${node.value.toUpperCase()}'`;
       case "sms_marketing_state": return `sms_subscription_status = '${node.value.toUpperCase()}'`;
-      case "orders_count": return `number_of_orders ${{ gte: ">=", eq: "=", lte: "<=" }[node.op]} ${node.value}`;
-      case "amount_spent_minor": return `amount_spent ${node.op === "gte" ? ">=" : "<="} ${fromMinor(BigInt(node.value), currency)}`;
+      case "orders_count": return `number_of_orders ${operators[node.op]} ${node.value}`;
+      case "amount_spent_minor": return `amount_spent ${operators[node.op]} ${fromMinor(BigInt(node.value), currency)}`;
     }
     throw new GraphQLError("This native segment has no supported Shopify filter expression.", { extensions: { code: "UNSUPPORTED_SEGMENT_QUERY" } });
   }
@@ -187,7 +197,141 @@ function list(ctx: AdminGraphqlCtx, args: SearchPageArgs) {
   return paginateInSql(ctx.db, segments, "Segment", scope, and(scope, filter), sort, args, (row) => segmentNode(ctx, row));
 }
 
+function badInput(message: string): never {
+  throw new GraphQLError(message, { extensions: { code: "BAD_USER_INPUT" } });
+}
+
+type MembersArgs = SearchPageArgs & { segmentId?: string | null; queryId?: string | null; timezone?: string | null };
+
+async function members(ctx: AdminGraphqlCtx, args: MembersArgs) {
+  requirePersonalAccess(ctx);
+  checkBound("first", args.first);
+  checkBound("last", args.last);
+  if (args.queryId != null) badInput("Asynchronous segment queries aren't supported.");
+  if (args.timezone != null) {
+    try { new Intl.DateTimeFormat("en", { timeZone: args.timezone }); }
+    catch { badInput("Invalid segment timezone."); }
+  }
+  const currency = await currencyOf(ctx);
+  const queries: QueryAst[] = [];
+  if (args.segmentId != null) {
+    const segment = await find(ctx, args.segmentId);
+    if (!segment) badInput("Segment not found.");
+    queries.push(parseQueryAst(segment.queryAst));
+  }
+  if (args.query != null) {
+    try { queries.push(parseQuery(args.query, currency)); }
+    catch (error) {
+      if (error instanceof UserError) badInput(error.message);
+      throw error;
+    }
+  }
+  const since = ordersCutoff(ctx.credential);
+  const audience = ctx.db.$with("audience").as(segmentAudience(ctx.db, ctx.orgId, queries, since));
+  const sort = () => {
+    switch (args.sortKey ?? "created_at") {
+      case "created_at": return sql`${audience.createdAt}`;
+      case "first_order_date": return sql`coalesce(${audience.firstOrder}, '-infinity'::timestamptz)`;
+      case "last_order_date": return sql`coalesce(${audience.lastOrder}, '-infinity'::timestamptz)`;
+      case "number_of_orders": return sql`${audience.ordersCount}::bigint`;
+      case "amount_spent": return sql`coalesce(${audience.spentMinor}::numeric, -1)`;
+      default: return badInput("Unsupported member sort key.");
+    }
+  };
+  const key = sort();
+  const kind = "CustomerSegmentMember";
+  const seek = (raw: string | null | undefined, less: boolean) => {
+    if (raw == null) return undefined;
+    const id = legacyIdFromString(cursorKey(kind, raw));
+    if (id == null) badInput("Invalid segment member cursor.");
+    return sql`(${key}, ${audience.legacyId}) ${less ? sql`<` : sql`>`}
+      (select ${key}, ${audience.legacyId} from ${audience} where ${audience.legacyId} = ${id})`;
+  };
+  const fromEnd = args.first == null && args.last != null;
+  const size = args.first ?? args.last ?? ADMIN_DEFAULT_PAGE_SIZE;
+  const direction = Boolean(args.reverse) !== fromEnd ? desc : asc;
+  const rows = await ctx.db.with(audience).select({
+    customer: customers, ordersCount: audience.ordersCount, spentMinor: audience.spentMinor,
+  }).from(audience).innerJoin(customers, and(eq(customers.orgId, ctx.orgId), eq(customers.id, audience.id)))
+    .where(and(seek(args.after, Boolean(args.reverse)), seek(args.before, !args.reverse)))
+    .orderBy(direction(key), direction(audience.legacyId)).limit(size + 1);
+  const more = rows.length > size;
+  if (more) rows.pop();
+  if (fromEnd) rows.reverse();
+  const trim = args.last == null ? 0 : Math.max(0, rows.length - args.last);
+  const page = rows.slice(trim);
+
+  // One batched lookup if the client asks for lastOrderId. The cutoff and exclusions match the segment evaluator.
+  const lastOrders = async () => {
+    const list = await ctx.db.selectDistinctOn([orders.customerId], { customerId: orders.customerId, legacyId: orders.legacyId })
+      .from(orders).where(and(eq(orders.orgId, ctx.orgId), inArray(orders.customerId, page.map(row => row.customer.id)),
+        ne(orders.status, "cancelled"), isNull(orders.cancelledAt), since ? gte(orders.createdAt, since) : undefined))
+      .orderBy(orders.customerId, desc(orders.placedAt), desc(orders.legacyId));
+    return new Map(list.map(order => [order.customerId, gid("Order", order.legacyId)]));
+  };
+  let latest: ReturnType<typeof lastOrders> | undefined;
+  const result = connection(kind, page, row => String(row.customer.legacyId), ({ customer, ordersCount, spentMinor }) => ({
+    ...customerNode(ctx, customer), __typename: kind, id: gid(kind, customer.legacyId),
+    numberOfOrders: ordersCount, amountSpent: spentMinor == null ? null : money(spentMinor, currency),
+    lastOrderId: async () => (await (latest ??= lastOrders())).get(customer.id) ?? null,
+  }), Boolean(args.before) || (!fromEnd && more), Boolean(args.after) || (fromEnd && more) || trim > 0);
+
+  const totals = async () => {
+    const [row] = await ctx.db.with(audience).select({
+      n: count(),
+      orders: sql<string>`coalesce(sum(${audience.ordersCount}::numeric), 0)`,
+      total: sql<string | null>`case when count(*) = count(${audience.spentMinor}) then coalesce(sum(${audience.spentMinor}::numeric), 0) end`,
+    }).from(audience);
+    return row;
+  };
+  let summary: ReturnType<typeof totals> | undefined;
+  return {
+    ...result, totalCount: async () => (await (summary ??= totals())).n,
+    statistics: { attributeStatistics: async ({ attributeName }: { attributeName: string }) => {
+      if (attributeName !== "amount_spent" && attributeName !== "number_of_orders") badInput("Unsupported segment statistic.");
+      const row = await (summary ??= totals());
+      if (attributeName === "amount_spent" && row.total == null) badInput("Shop currency conversion is unavailable.");
+      const sum = attributeName === "amount_spent" ? Number(fromMinor(BigInt(row.total!), currency)) : Number(row.orders);
+      return { sum, average: row.n === 0 ? 0 : sum / row.n };
+    } },
+  };
+}
+
+type MembershipArgs = { segmentIds: string[]; customerId: string };
+
+async function membership(ctx: AdminGraphqlCtx, args: MembershipArgs) {
+  requirePersonalAccess(ctx);
+  checkInputSize("segmentIds", args.segmentIds.length);
+  const customer = await findCustomerByGid(ctx, args.customerId);
+  if (!customer || customer.redactedAt != null) badInput("Customer not found.");
+  const ids = args.segmentIds.map(id => parseTypedGid(id, "Segment") ?? badInput("Invalid segment ID."));
+  if (!ids.length) return { memberships: [] };
+  const found = await ctx.db.select().from(segments).where(and(eq(segments.orgId, ctx.orgId), or(
+    inArray(segments.id, ids.flatMap(ref => ref.kind === "uuid" ? [ref.id] : [])),
+    inArray(segments.legacyId, ids.flatMap(ref => ref.kind === "legacy" ? [ref.legacyId] : [])),
+  )));
+  const byId = new Map(found.flatMap(row => [[row.id, row] as const, [String(row.legacyId), row] as const]));
+  const requested = ids.map(ref => byId.get(ref.kind === "uuid" ? ref.id : String(ref.legacyId)) ?? badInput("Segment not found."));
+  const flags = await segmentMemberships(ctx.db, ctx.orgId, customer.id, requested.map(row => parseQueryAst(row.queryAst)), ordersCutoff(ctx.credential));
+  if (!flags) badInput("Customer not found.");
+  return { memberships: requested.map((row, index) => ({ segmentId: gid("Segment", row.legacyId), isMember: flags[index] })) };
+}
+
 export const segmentQueryResolvers = {
+  customerSegmentMembers: (_p: unknown, args: MembersArgs, ctx: AdminGraphqlCtx) => members(ctx, args),
+  customerSegmentMembership: (_p: unknown, args: MembershipArgs, ctx: AdminGraphqlCtx) => membership(ctx, args),
+  segmentFilters: (_p: unknown, args: PageArgs, ctx: AdminGraphqlCtx) => {
+    requirePersonalAccess(ctx);
+    return availableFilters(args);
+  },
+  segmentFilterSuggestions: (_p: unknown, args: PageArgs & { search: string }, ctx: AdminGraphqlCtx) => {
+    requirePersonalAccess(ctx);
+    return availableFilters(args);
+  },
+  segmentValueSuggestions: (_p: unknown, args: SuggestionArgs, ctx: AdminGraphqlCtx) => {
+    requirePersonalAccess(ctx);
+    return valueSuggestions(ctx, args);
+  },
   segment: (_p: unknown, { id }: { id: string }, ctx: AdminGraphqlCtx) => resolveSegmentNode(ctx, id),
   segments: (_p: unknown, args: SearchPageArgs, ctx: AdminGraphqlCtx) => list(ctx, args),
   segmentsCount: async (_p: unknown, args: CountArgs, ctx: AdminGraphqlCtx) => {

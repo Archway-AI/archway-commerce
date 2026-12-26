@@ -6,7 +6,7 @@ import type { Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
 import { object } from "./input.ts";
 import {
-  createDiscount, createRate, createScheduledPrice, createZone, deleteDiscount, deleteRate, deleteScheduledPrice, deleteZone, setTaxMode,
+  bulkDiscounts, createDiscount, createRate, createScheduledPrice, createZone, deleteDiscount, deleteRate, deleteScheduledPrice, deleteZone, setTaxMode,
   updateDiscount, updateRate, updateScheduledPrice, updateZone,
 } from "./pricing.ts";
 import { discountInput, rateInput, scheduledPriceInput, taxModeInput, zoneInput } from "./pricing-input.ts";
@@ -20,6 +20,7 @@ export function pricingExecutors(write: Write): Executors {
   const versioned = { allow: ["expectedVersion"] as const };
   return {
     "cm.discount.create": write(201, (tx, org, p) => createDiscount(tx, org, discountInput(body(p)))),
+    "cm.discount.bulk": write(200, (tx, org, p) => bulkDiscounts(tx, org, body(p))),
     "cm.discount.update": write(200, (tx, org, p) => updateDiscount(tx, org, text(p, "id"), version(p), discountInput(body(p), versioned))),
     "cm.discount.delete": write(200, (tx, org, p) => deleteDiscount(tx, org, text(p, "id"), version(p))),
     "cm.discount.redeem_codes_add": write(201, (tx, org, p) => addRedeemCodes(tx, org, text(p, "id"), codesInput(p.codes))),

@@ -14,7 +14,7 @@
 import { GraphQLError, getNamedType, isObjectType } from "graphql";
 import type { GraphQLField, GraphQLSchema } from "graphql";
 import { parseAdminGid } from "../admin-graphql/gids.ts";
-import { FULFILLMENT_ORDER_WRITE_SCOPES, MERCHANT_ROUTING_SCOPES, satisfies } from "./scopes.ts";
+import { FULFILLMENT_ORDER_WRITE_SCOPES, MERCHANT_ROUTING_SCOPES, PLAN_MEMBERSHIP_SCOPES, satisfies } from "./scopes.ts";
 
 export const ACCESS_SCOPES_DOC = "https://shopify.dev/api/usage/access-scopes";
 
@@ -55,12 +55,17 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   LocationAddUserError: OPEN, LocationEditUserError: OPEN, LocationActivateUserError: OPEN, LocationDeactivateUserError: OPEN,
   ShopPolicy: ["read_legal_policies"], ShopPolicyUserError: OPEN,
   InventoryProperties: INVENTORY, InventoryQuantityName: INVENTORY,
-  Segment: CUSTOMERS, Locale: ["read_locales"],
+  CustomerSegmentMember: CUSTOMERS, CustomerSegmentMemberConnection: CUSTOMERS, SegmentMembershipResponse: CUSTOMERS,
+  SegmentMembership: CUSTOMERS, SegmentStatistics: CUSTOMERS, SegmentAttributeStatistics: CUSTOMERS, SegmentValue: CUSTOMERS,
+  SegmentFilter: CUSTOMERS, SegmentAssociationFilter: CUSTOMERS, SegmentEnumFilter: CUSTOMERS,
+  SegmentFloatFilter: CUSTOMERS, SegmentIntegerFilter: CUSTOMERS, Segment: CUSTOMERS, Locale: ["read_locales"],
   GiftCard: ["read_gift_cards"], GiftCardDeactivateUserError: OPEN,
   Page: CONTENT, Blog: CONTENT, Article: CONTENT, ArticleAuthor: CONTENT,
   ArticleCreateUserError: OPEN, ArticleUpdateUserError: OPEN, ArticleDeleteUserError: OPEN, PageCreateUserError: OPEN, PageUpdateUserError: OPEN, PageDeleteUserError: OPEN, BlogCreateUserError: OPEN, BlogUpdateUserError: OPEN, BlogDeleteUserError: OPEN,
   Menu: NAVIGATION, MenuItem: NAVIGATION, UrlRedirect: NAVIGATION,
   MenuCreateUserError: OPEN, MenuUpdateUserError: OPEN, MenuDeleteUserError: OPEN, UrlRedirectUserError: OPEN,
+  CalculatedDraftOrder: DRAFT_ORDERS, CalculatedDraftOrderLineItem: DRAFT_ORDERS,
+  PickupInStoreLocation: DRAFT_ORDERS, DraftOrderAvailableDeliveryOptions: DRAFT_ORDERS, DraftOrderShippingRate: DRAFT_ORDERS, ShippingRate: DRAFT_ORDERS,
   DraftOrder: DRAFT_ORDERS, DraftOrderLineItem: DRAFT_ORDERS, DraftOrderAppliedDiscount: DRAFT_ORDERS,
   // products
   ProductVariantBarcode: PRODUCTS,
@@ -177,6 +182,9 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   collectionDelete: ["write_products"], giftCardUpdate: ["write_gift_cards"], giftCardDeactivate: ["write_gift_cards"],
   menuCreate: WRITE_NAVIGATION, menuUpdate: WRITE_NAVIGATION, menuDelete: WRITE_NAVIGATION,
   urlRedirectCreate: WRITE_NAVIGATION, urlRedirectUpdate: WRITE_NAVIGATION, urlRedirectDelete: WRITE_NAVIGATION,
+  draftOrderBulkAddTags: ["write_draft_orders"], draftOrderBulkRemoveTags: ["write_draft_orders"], draftOrderBulkDelete: ["write_draft_orders"],
+  draftOrderCreateFromOrder: ["write_draft_orders"],
+  draftOrderCalculate: ["write_draft_orders"], draftOrderInvoicePreview: ["write_draft_orders"], draftOrderDuplicate: ["write_draft_orders"],
   draftOrderCreate: ["write_draft_orders"], draftOrderUpdate: ["write_draft_orders"], draftOrderDelete: ["write_draft_orders"],
   metaobjectCreate: ["write_metaobjects"], metaobjectUpdate: ["write_metaobjects"], metaobjectUpsert: ["write_metaobjects"],
   metaobjectDelete: ["write_metaobjects"], metaobjectDefinitionCreate: ["write_metaobject_definitions"],
@@ -195,6 +203,9 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   orderOpen: ["write_orders"], orderClose: ["write_orders"], orderUpdate: ["write_orders"], orderMarkAsPaid: ["write_orders"], orderCreateManualPayment: ["write_orders"], refundCreate: ["write_orders"],
   customerCreate: ["write_customers"], customerUpdate: ["write_customers"],
   collectionCreate: ["write_products"], collectionUpdate: ["write_products"],
+  discountAutomaticBulkDelete: ["write_discounts"], discountCodeBulkActivate: ["write_discounts"],
+  discountCodeBulkDeactivate: ["write_discounts"], discountCodeBulkDelete: ["write_discounts"],
+  discountBulkTagsAdd: ["write_discounts"], discountBulkTagsRemove: ["write_discounts"],
   discountAutomaticBasicCreate: ["write_discounts"], discountAutomaticBasicUpdate: ["write_discounts"],
   discountAutomaticActivate: ["write_discounts"], discountAutomaticDeactivate: ["write_discounts"], discountAutomaticDelete: ["write_discounts"],
   inventoryTransferCreateAsReadyToShip: ["write_inventory_transfers"], inventoryTransferMarkAsReadyToShip: ["write_inventory_transfers"],
@@ -259,6 +270,8 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   subscriptionContractAtomicCreate: ["write_own_subscription_contracts"],
   // Selling plan groups (SUB-APP-OWNERSHIP2): an app changes only the groups it owns (src/subscriptions/ownership.ts), checked before submission and again as each action runs.
   sellingPlanGroupCreate: ["write_purchase_options"], sellingPlanGroupUpdate: ["write_purchase_options"], sellingPlanGroupDelete: ["write_purchase_options"],
+  productJoinSellingPlanGroups: ["write_products"], productLeaveSellingPlanGroups: ["write_products"],
+  productVariantJoinSellingPlanGroups: ["write_products"], productVariantLeaveSellingPlanGroups: ["write_products"],
   sellingPlanGroupAddProducts: ["write_purchase_options"], sellingPlanGroupRemoveProducts: ["write_purchase_options"],
   sellingPlanGroupAddProductVariants: ["write_purchase_options"], sellingPlanGroupRemoveProductVariants: ["write_purchase_options"],
   // Bulk operations: the inner query or mutation is held to the caller's scopes at submission, so the outer mutations need none of their own.
@@ -321,8 +334,13 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
   // A Count does not identify the underlying resource, so enforce its scope before counting.
   if (typeName === "QueryRoot") {
     switch (field.name) {
-      case "discountNodesCount": case "discountCodesCount": return DISCOUNTS;
+      case "discountTags": case "discountNodesCount": case "discountCodesCount": return DISCOUNTS;
       case "publicationsCount": case "publishedProductsCount": return PUBLICATIONS;
+      case "customerSegmentMembers":
+      case "customerSegmentMembership":
+      case "segmentFilters":
+      case "segmentFilterSuggestions":
+      case "segmentValueSuggestions":
       case "segmentsCount": return CUSTOMERS;
       case "locationByIdentifier": return ["read_locations"];
       case "giftCardsCount": return ["read_gift_cards"];
@@ -359,6 +377,7 @@ export function installScopeGuard(schema: GraphQLSchema, defaultResolver: Resolv
       const inner: Resolver = (field.resolve as Resolver | undefined) ?? defaultResolver;
       const need = fieldNeed(type.name, field);
       const byId = type.name === "QueryRoot" && (field.name === "node" || field.name === "nodes");
+      const planMembership = type.name === "Mutation" && /^product(Variant)?(Join|Leave)SellingPlanGroups$/.test(field.name);
       const tagged = type.name === "Mutation" && (field.name === "tagsAdd" || field.name === "tagsRemove");
       const metafieldWrite = type.name === "Mutation" && field.name === "metafieldsSet";
       if (!need.length && !byId && !tagged && !metafieldWrite) continue;
@@ -366,6 +385,10 @@ export function installScopeGuard(schema: GraphQLSchema, defaultResolver: Resolv
         const scopes = ctx?.credential?.app?.scopes;
         if (!scopes) return inner(source, args, ctx, info);
         if (need.length && !satisfies(scopes, need)) throw accessDenied(field.name, need);
+        if (type.name === "Mutation" && field.name === "draftOrderCreateFromOrder" && !satisfies(scopes, ["write_orders"])) {
+          throw accessDenied(field.name, ["write_orders"]);
+        }
+        if (planMembership && !satisfies(scopes, PLAN_MEMBERSHIP_SCOPES)) throw accessDenied(field.name, PLAN_MEMBERSHIP_SCOPES);
         if (tagged) {
           const type = typeof args.id === "string" ? parseAdminGid(args.id)?.type : undefined;
           const writes = type ? TAGGABLE[type] : undefined;

@@ -517,6 +517,54 @@ type CalculatedDiscountApplicationEdge {
   node: CalculatedDiscountApplication!
 }
 
+type CalculatedDraftOrder {
+  allVariantPricesOverridden: Boolean!
+  amountDueLaterSet: MoneyBag!
+  amountDueNowSet: MoneyBag!
+  anyVariantPricesOverridden: Boolean!
+  appliedDiscount: DraftOrderAppliedDiscount
+  availableShippingRates: [ShippingRate!]!
+  billingAddressMatchesShippingAddress: Boolean!
+  currencyCode: CurrencyCode!
+  customer: Customer
+  lineItems: [CalculatedDraftOrderLineItem!]!
+  lineItemsSubtotalPrice: MoneyBag!
+  presentmentCurrencyCode: CurrencyCode!
+  shippingLine: ShippingLine
+  subtotalPriceSet: MoneyBag!
+  taxesIncluded: Boolean!
+  totalDiscountsSet: MoneyBag!
+  totalLineItemsPriceSet: MoneyBag!
+  totalPriceSet: MoneyBag!
+  totalQuantityOfLineItems: Int!
+  totalShippingPriceSet: MoneyBag!
+  totalTaxSet: MoneyBag!
+  warnings: [DraftOrderWarning!]!
+}
+
+type CalculatedDraftOrderLineItem {
+  custom: Boolean!
+  customAttributes: [Attribute!]!
+  discountedTotal: MoneyV2!
+  discountedTotalSet: MoneyBag!
+  name: String!
+  originalTotal: MoneyV2!
+  originalTotalSet: MoneyBag!
+  originalUnitPrice: MoneyV2!
+  originalUnitPriceSet: MoneyBag!
+  originalUnitPriceWithCurrency: MoneyV2
+  priceOverride: MoneyV2
+  product: Product
+  quantity: Int!
+  requiresShipping: Boolean!
+  sku: String
+  title: String!
+  totalDiscount: MoneyV2!
+  totalDiscountSet: MoneyBag!
+  variant: ProductVariant
+  variantTitle: String
+}
+
 type CalculatedLineItem {
   hasStagedLineItemDiscount: Boolean!
   id: ID!
@@ -2114,6 +2162,33 @@ type CustomerReplaceTaxExemptionsPayload {
   userErrors: [UserError!]!
 }
 
+type CustomerSegmentMember {
+  amountSpent: MoneyV2
+  createdAt: DateTime!
+  defaultAddress: MailingAddress
+  defaultEmailAddress: CustomerEmailAddress
+  defaultPhoneNumber: CustomerPhoneNumber
+  displayName: String!
+  firstName: String
+  id: ID!
+  lastName: String
+  lastOrderId: ID
+  note: String
+  numberOfOrders: UnsignedInt64
+}
+
+type CustomerSegmentMemberConnection {
+  edges: [CustomerSegmentMemberEdge!]!
+  pageInfo: PageInfo!
+  statistics: SegmentStatistics!
+  totalCount: Int!
+}
+
+type CustomerSegmentMemberEdge {
+  cursor: String!
+  node: CustomerSegmentMember!
+}
+
 input CustomerSmsMarketingConsentInput {
   marketingOptInLevel: CustomerMarketingOptInLevel
   marketingState: CustomerSmsMarketingState!
@@ -2397,6 +2472,7 @@ type DiscountAutomaticBasic {
   minimumRequirement: DiscountMinimumRequirement
   startsAt: DateTime!
   status: DiscountStatus!
+  tags: [String!]!
   title: String!
 }
 
@@ -2411,12 +2487,18 @@ input DiscountAutomaticBasicInput {
   startsAt: DateTime
   endsAt: DateTime
   context: DiscountContextInput
+  tags: [String!]
   minimumRequirement: DiscountMinimumRequirementInput
   customerGets: DiscountCustomerGetsInput
 }
 
 type DiscountAutomaticBasicUpdatePayload {
   automaticDiscountNode: DiscountAutomaticNode
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountAutomaticBulkDeletePayload {
+  job: Job
   userErrors: [DiscountUserError!]!
 }
 
@@ -2429,6 +2511,7 @@ type DiscountAutomaticBxgy {
   endsAt: DateTime
   startsAt: DateTime!
   status: DiscountStatus!
+  tags: [String!]!
   title: String!
 }
 
@@ -2443,6 +2526,7 @@ input DiscountAutomaticBxgyInput {
   startsAt: DateTime
   endsAt: DateTime
   context: DiscountContextInput
+  tags: [String!]
   customerBuys: DiscountCustomerBuysInput
   customerGets: DiscountCustomerGetsInput
 }
@@ -2472,6 +2556,7 @@ type DiscountAutomaticFreeShipping {
   minimumRequirement: DiscountMinimumRequirement
   startsAt: DateTime!
   status: DiscountStatus!
+  tags: [String!]!
   title: String!
 }
 
@@ -2486,6 +2571,7 @@ input DiscountAutomaticFreeShippingInput {
   endsAt: DateTime
   context: DiscountContextInput
   combinesWith: DiscountCombinesWithInput
+  tags: [String!]
   minimumRequirement: DiscountMinimumRequirementInput
   destination: DiscountShippingDestinationSelectionInput
   maximumShippingPrice: Decimal
@@ -2499,6 +2585,16 @@ type DiscountAutomaticFreeShippingUpdatePayload {
 type DiscountAutomaticNode implements Node {
   automaticDiscount: DiscountAutomatic!
   id: ID!
+}
+
+type DiscountBulkTagsAddPayload {
+  job: Job
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountBulkTagsRemovePayload {
+  job: Job
+  userErrors: [DiscountUserError!]!
 }
 
 enum DiscountBuyerSelection {
@@ -2531,6 +2627,7 @@ type DiscountCodeBasic {
   recurringCycleLimit: Int
   startsAt: DateTime!
   status: DiscountStatus!
+  tags: [String!]!
   title: String!
   usageLimit: Int
 }
@@ -2560,6 +2657,21 @@ type DiscountCodeBasicUpdatePayload {
   userErrors: [DiscountUserError!]!
 }
 
+type DiscountCodeBulkActivatePayload {
+  job: Job
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountCodeBulkDeactivatePayload {
+  job: Job
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountCodeBulkDeletePayload {
+  job: Job
+  userErrors: [DiscountUserError!]!
+}
+
 type DiscountCodeBxgy {
   appliesOncePerCustomer: Boolean!
   asyncUsageCount: Int!
@@ -2572,6 +2684,7 @@ type DiscountCodeBxgy {
   endsAt: DateTime
   startsAt: DateTime!
   status: DiscountStatus!
+  tags: [String!]!
   title: String!
   usageLimit: Int
 }
@@ -2590,6 +2703,7 @@ input DiscountCodeBxgyInput {
   code: String
   usageLimit: Int
   context: DiscountContextInput
+  tags: [String!]
   customerBuys: DiscountCustomerBuysInput
   customerGets: DiscountCustomerGetsInput
 }
@@ -2622,6 +2736,7 @@ type DiscountCodeFreeShipping {
   minimumRequirement: DiscountMinimumRequirement
   startsAt: DateTime!
   status: DiscountStatus!
+  tags: [String!]!
   title: String!
   usageLimit: Int
 }
@@ -2640,6 +2755,7 @@ input DiscountCodeFreeShippingInput {
   code: String
   usageLimit: Int
   context: DiscountContextInput
+  tags: [String!]
   minimumRequirement: DiscountMinimumRequirementInput
   destination: DiscountShippingDestinationSelectionInput
   maximumShippingPrice: Decimal
@@ -2964,6 +3080,11 @@ enum DiscountStatus {
   SCHEDULED
 }
 
+enum DiscountTagSortKeys {
+  ID
+  TITLE
+}
+
 enum DiscountTargetType {
   LINE_ITEM
   SHIPPING_LINE
@@ -2993,6 +3114,7 @@ type Domain implements Node {
 type DraftOrder implements Node {
   appliedDiscount: DraftOrderAppliedDiscount
   billingAddress: MailingAddress
+  billingAddressMatchesShippingAddress: Boolean!
   completedAt: DateTime
   createdAt: DateTime!
   currencyCode: CurrencyCode!
@@ -3040,10 +3162,50 @@ enum DraftOrderAppliedDiscountType {
   PERCENTAGE
 }
 
+type DraftOrderAvailableDeliveryOptions {
+  availableLocalDeliveryRates: [DraftOrderShippingRate!]!
+  availableLocalPickupOptions: [PickupInStoreLocation!]!
+  availableShippingRates: [DraftOrderShippingRate!]!
+  pageInfo: PageInfo!
+}
+
+input DraftOrderAvailableDeliveryOptionsInput {
+  appliedDiscount: DraftOrderAppliedDiscountInput
+  lineItems: [DraftOrderLineItemInput!]
+  shippingAddress: MailingAddressInput
+  marketRegionCountryCode: CountryCode
+  purchasingEntity: PurchasingEntityInput
+}
+
+type DraftOrderBulkAddTagsPayload {
+  job: Job
+  userErrors: [UserError!]!
+}
+
+type DraftOrderBulkDeletePayload {
+  job: Job
+  userErrors: [UserError!]!
+}
+
+type DraftOrderBulkRemoveTagsPayload {
+  job: Job
+  userErrors: [UserError!]!
+}
+
+type DraftOrderCalculatePayload {
+  calculatedDraftOrder: CalculatedDraftOrder
+  userErrors: [UserError!]!
+}
+
 type DraftOrderConnection {
   edges: [DraftOrderEdge!]!
   nodes: [DraftOrder!]!
   pageInfo: PageInfo!
+}
+
+type DraftOrderCreateFromOrderPayload {
+  draftOrder: DraftOrder
+  userErrors: [UserError!]!
 }
 
 type DraftOrderCreatePayload {
@@ -3057,6 +3219,11 @@ input DraftOrderDeleteInput {
 
 type DraftOrderDeletePayload {
   deletedId: ID
+  userErrors: [UserError!]!
+}
+
+type DraftOrderDuplicatePayload {
+  draftOrder: DraftOrder
   userErrors: [UserError!]!
 }
 
@@ -3077,6 +3244,12 @@ input DraftOrderInput {
   taxExempt: Boolean
   presentmentCurrencyCode: CurrencyCode
   purchasingEntity: PurchasingEntityInput
+}
+
+type DraftOrderInvoicePreviewPayload {
+  previewHtml: HTML
+  previewSubject: HTML
+  userErrors: [UserError!]!
 }
 
 type DraftOrderLineItem implements Node {
@@ -3120,6 +3293,14 @@ input DraftOrderLineItemInput {
   priceOverride: MoneyInput
 }
 
+type DraftOrderShippingRate {
+  code: String!
+  handle: String!
+  price: MoneyV2!
+  source: String!
+  title: String!
+}
+
 enum DraftOrderSortKeys {
   CREATED_AT
   CUSTOMER_NAME
@@ -3140,6 +3321,17 @@ enum DraftOrderStatus {
 type DraftOrderUpdatePayload {
   draftOrder: DraftOrder
   userErrors: [UserError!]!
+}
+
+interface DraftOrderWarning {
+  errorCode: String!
+  field: String!
+  message: String!
+}
+
+input EmailInput {
+  subject: String
+  customMessage: String
 }
 
 type ExternalVideo implements Media & Node {
@@ -6620,15 +6812,21 @@ type Mutation {
   discountAutomaticActivate(id: ID!): DiscountAutomaticActivatePayload
   discountAutomaticBasicCreate(automaticBasicDiscount: DiscountAutomaticBasicInput!): DiscountAutomaticBasicCreatePayload
   discountAutomaticBasicUpdate(id: ID!, automaticBasicDiscount: DiscountAutomaticBasicInput!): DiscountAutomaticBasicUpdatePayload
+  discountAutomaticBulkDelete(search: String, savedSearchId: ID, ids: [ID!]): DiscountAutomaticBulkDeletePayload
   discountAutomaticBxgyCreate(automaticBxgyDiscount: DiscountAutomaticBxgyInput!): DiscountAutomaticBxgyCreatePayload
   discountAutomaticBxgyUpdate(id: ID!, automaticBxgyDiscount: DiscountAutomaticBxgyInput!): DiscountAutomaticBxgyUpdatePayload
   discountAutomaticDeactivate(id: ID!): DiscountAutomaticDeactivatePayload
   discountAutomaticDelete(id: ID!): DiscountAutomaticDeletePayload
   discountAutomaticFreeShippingCreate(freeShippingAutomaticDiscount: DiscountAutomaticFreeShippingInput!): DiscountAutomaticFreeShippingCreatePayload
   discountAutomaticFreeShippingUpdate(id: ID!, freeShippingAutomaticDiscount: DiscountAutomaticFreeShippingInput!): DiscountAutomaticFreeShippingUpdatePayload
+  discountBulkTagsAdd(search: String, savedSearchId: ID, ids: [ID!], tags: [String!]!): DiscountBulkTagsAddPayload
+  discountBulkTagsRemove(search: String, savedSearchId: ID, ids: [ID!], tags: [String!]!): DiscountBulkTagsRemovePayload
   discountCodeActivate(id: ID!): DiscountCodeActivatePayload
   discountCodeBasicCreate(basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicCreatePayload
   discountCodeBasicUpdate(id: ID!, basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicUpdatePayload
+  discountCodeBulkActivate(search: String, savedSearchId: ID, ids: [ID!]): DiscountCodeBulkActivatePayload
+  discountCodeBulkDeactivate(search: String, savedSearchId: ID, ids: [ID!]): DiscountCodeBulkDeactivatePayload
+  discountCodeBulkDelete(search: String, savedSearchId: ID, ids: [ID!]): DiscountCodeBulkDeletePayload
   discountCodeBxgyCreate(bxgyCodeDiscount: DiscountCodeBxgyInput!): DiscountCodeBxgyCreatePayload
   discountCodeBxgyUpdate(id: ID!, bxgyCodeDiscount: DiscountCodeBxgyInput!): DiscountCodeBxgyUpdatePayload
   discountCodeDeactivate(id: ID!): DiscountCodeDeactivatePayload
@@ -6637,8 +6835,15 @@ type Mutation {
   discountCodeFreeShippingUpdate(id: ID!, freeShippingCodeDiscount: DiscountCodeFreeShippingInput!): DiscountCodeFreeShippingUpdatePayload
   discountCodeRedeemCodeBulkDelete(discountId: ID!, search: String, savedSearchId: ID, ids: [ID!]): DiscountCodeRedeemCodeBulkDeletePayload
   discountRedeemCodeBulkAdd(discountId: ID!, codes: [DiscountRedeemCodeInput!]!): DiscountRedeemCodeBulkAddPayload
+  draftOrderBulkAddTags(search: String, savedSearchId: ID, ids: [ID!], tags: [String!]!): DraftOrderBulkAddTagsPayload
+  draftOrderBulkDelete(search: String, savedSearchId: ID, ids: [ID!]): DraftOrderBulkDeletePayload
+  draftOrderBulkRemoveTags(search: String, savedSearchId: ID, ids: [ID!], tags: [String!]!): DraftOrderBulkRemoveTagsPayload
+  draftOrderCalculate(input: DraftOrderInput!): DraftOrderCalculatePayload
   draftOrderCreate(input: DraftOrderInput!): DraftOrderCreatePayload
+  draftOrderCreateFromOrder(orderId: ID!): DraftOrderCreateFromOrderPayload
   draftOrderDelete(input: DraftOrderDeleteInput!): DraftOrderDeletePayload
+  draftOrderDuplicate(id: ID): DraftOrderDuplicatePayload
+  draftOrderInvoicePreview(id: ID!, email: EmailInput): DraftOrderInvoicePreviewPayload
   draftOrderUpdate(id: ID!, input: DraftOrderInput!): DraftOrderUpdatePayload
   fulfillmentCancel(id: ID!): FulfillmentCancelPayload
   fulfillmentCreate(fulfillment: FulfillmentInput!, message: String): FulfillmentCreatePayload
@@ -6732,6 +6937,8 @@ type Mutation {
   productCreate(product: ProductCreateInput, media: [CreateMediaInput!]): ProductCreatePayload
   productDelete(input: ProductDeleteInput!, synchronous: Boolean = true): ProductDeletePayload
   productDuplicate(productId: ID!, newTitle: String!, newStatus: ProductStatus, includeImages: Boolean = false, includeTranslations: Boolean = false, synchronous: Boolean = true): ProductDuplicatePayload
+  productJoinSellingPlanGroups(id: ID!, sellingPlanGroupIds: [ID!]!): ProductJoinSellingPlanGroupsPayload
+  productLeaveSellingPlanGroups(id: ID!, sellingPlanGroupIds: [ID!]!): ProductLeaveSellingPlanGroupsPayload
   productOptionUpdate(option: OptionUpdateInput!, productId: ID!, optionValuesToAdd: [OptionValueCreateInput!], optionValuesToUpdate: [OptionValueUpdateInput!], optionValuesToDelete: [ID!], variantStrategy: ProductOptionUpdateVariantStrategy): ProductOptionUpdatePayload
   productOptionsCreate(productId: ID!, options: [OptionCreateInput!]!, variantStrategy: ProductOptionCreateVariantStrategy = LEAVE_AS_IS): ProductOptionsCreatePayload
   productOptionsDelete(productId: ID!, options: [ID!]!, strategy: ProductOptionDeleteStrategy = DEFAULT): ProductOptionsDeletePayload
@@ -6740,6 +6947,8 @@ type Mutation {
   productUpdate(product: ProductUpdateInput, media: [CreateMediaInput!], identifier: ProductUpdateIdentifiers): ProductUpdatePayload
   productVariantAppendMedia(productId: ID!, variantMedia: [ProductVariantAppendMediaInput!]!): ProductVariantAppendMediaPayload
   productVariantDetachMedia(productId: ID!, variantMedia: [ProductVariantDetachMediaInput!]!): ProductVariantDetachMediaPayload
+  productVariantJoinSellingPlanGroups(id: ID!, sellingPlanGroupIds: [ID!]!): ProductVariantJoinSellingPlanGroupsPayload
+  productVariantLeaveSellingPlanGroups(id: ID!, sellingPlanGroupIds: [ID!]!): ProductVariantLeaveSellingPlanGroupsPayload
   productVariantsBulkCreate(variants: [ProductVariantsBulkInput!]!, productId: ID!, media: [CreateMediaInput!], strategy: ProductVariantsBulkCreateStrategy = DEFAULT): ProductVariantsBulkCreatePayload
   productVariantsBulkDelete(variantsIds: [ID!]!, productId: ID!): ProductVariantsBulkDeletePayload
   productVariantsBulkReorder(productId: ID!, positions: [ProductVariantPositionInput!]!): ProductVariantsBulkReorderPayload
@@ -7409,6 +7618,13 @@ enum PageUpdateUserErrorCode {
   GOVERNANCE_DENIED
 }
 
+type PickupInStoreLocation {
+  code: String!
+  handle: String!
+  source: String!
+  title: String!
+}
+
 type Product implements Node & Publishable {
   availablePublicationsCount: Count
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String): CollectionConnection!
@@ -7535,6 +7751,16 @@ type ProductDuplicatePayload {
 type ProductEdge {
   cursor: String!
   node: Product!
+}
+
+type ProductJoinSellingPlanGroupsPayload {
+  product: Product
+  userErrors: [SellingPlanGroupUserError!]!
+}
+
+type ProductLeaveSellingPlanGroupsPayload {
+  product: Product
+  userErrors: [SellingPlanGroupUserError!]!
 }
 
 enum ProductMediaSortKeys {
@@ -7869,6 +8095,16 @@ enum ProductVariantInventoryPolicy {
   CONTINUE
 }
 
+type ProductVariantJoinSellingPlanGroupsPayload {
+  productVariant: ProductVariant
+  userErrors: [SellingPlanGroupUserError!]!
+}
+
+type ProductVariantLeaveSellingPlanGroupsPayload {
+  productVariant: ProductVariant
+  userErrors: [SellingPlanGroupUserError!]!
+}
+
 input ProductVariantPositionInput {
   id: ID!
   position: Int!
@@ -8187,6 +8423,8 @@ type QueryRoot {
   currentBulkOperation(type: BulkOperationType = QUERY): BulkOperation @deprecated
   customer(id: ID!): Customer
   customerByIdentifier(identifier: CustomerIdentifierInput!): Customer
+  customerSegmentMembers(segmentId: ID, query: String, queryId: ID, timezone: String, reverse: Boolean = false, sortKey: String, first: Int, after: String, last: Int, before: String): CustomerSegmentMemberConnection!
+  customerSegmentMembership(segmentIds: [ID!]!, customerId: ID!): SegmentMembershipResponse!
   customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
   customersCount(query: String, limit: Int = 10000): Count
   deliveryProfile(id: ID!): DeliveryProfile
@@ -8196,7 +8434,9 @@ type QueryRoot {
   discountNodes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountSortKeys = ID, query: String, savedSearchId: ID): DiscountNodeConnection!
   discountNodesCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   discountRedeemCodeBulkCreation(id: ID!): DiscountRedeemCodeBulkCreation
+  discountTags(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountTagSortKeys = ID, query: String): StringConnection!
   draftOrder(id: ID!): DraftOrder
+  draftOrderAvailableDeliveryOptions(input: DraftOrderAvailableDeliveryOptionsInput!, search: String, localPickupFrom: Int, localPickupCount: Int, sessionToken: String): DraftOrderAvailableDeliveryOptions!
   draftOrders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DraftOrderSortKeys = ID, query: String, savedSearchId: ID): DraftOrderConnection!
   draftOrdersCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   fulfillment(id: ID!): Fulfillment
@@ -8270,6 +8510,9 @@ type QueryRoot {
   returnableFulfillment(id: ID!): ReturnableFulfillment
   returnableFulfillments(orderId: ID!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnableFulfillmentConnection!
   segment(id: ID!): Segment
+  segmentFilterSuggestions(search: String!, first: Int!, after: String): SegmentFilterConnection!
+  segmentFilters(first: Int, after: String, last: Int, before: String): SegmentFilterConnection!
+  segmentValueSuggestions(search: String!, filterQueryName: String, functionParameterQueryName: String, first: Int, after: String, last: Int, before: String): SegmentValueConnection!
   segments(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SegmentSortKeys = CREATION_DATE, query: String): SegmentConnection!
   segmentsCount(limit: Int = 10000): Count
   sellingPlanGroup(id: ID!): SellingPlanGroup
@@ -8716,6 +8959,17 @@ type Segment implements Node {
   query: String!
 }
 
+type SegmentAssociationFilter implements SegmentFilter {
+  localizedName: String!
+  multiValue: Boolean!
+  queryName: String!
+}
+
+type SegmentAttributeStatistics {
+  average: Float!
+  sum: Float!
+}
+
 type SegmentConnection {
   edges: [SegmentEdge!]!
   nodes: [Segment!]!
@@ -8737,6 +8991,54 @@ type SegmentEdge {
   node: Segment!
 }
 
+type SegmentEnumFilter implements SegmentFilter {
+  localizedName: String!
+  multiValue: Boolean!
+  queryName: String!
+}
+
+interface SegmentFilter {
+  localizedName: String!
+  multiValue: Boolean!
+  queryName: String!
+}
+
+type SegmentFilterConnection {
+  edges: [SegmentFilterEdge!]!
+  nodes: [SegmentFilter!]!
+  pageInfo: PageInfo!
+}
+
+type SegmentFilterEdge {
+  cursor: String!
+  node: SegmentFilter!
+}
+
+type SegmentFloatFilter implements SegmentFilter {
+  localizedName: String!
+  maxRange: Float
+  minRange: Float
+  multiValue: Boolean!
+  queryName: String!
+}
+
+type SegmentIntegerFilter implements SegmentFilter {
+  localizedName: String!
+  maxRange: Float
+  minRange: Float
+  multiValue: Boolean!
+  queryName: String!
+}
+
+type SegmentMembership {
+  isMember: Boolean!
+  segmentId: ID!
+}
+
+type SegmentMembershipResponse {
+  memberships: [SegmentMembership!]!
+}
+
 enum SegmentSortKeys {
   CREATION_DATE
   ID
@@ -8744,9 +9046,29 @@ enum SegmentSortKeys {
   RELEVANCE
 }
 
+type SegmentStatistics {
+  attributeStatistics(attributeName: String!): SegmentAttributeStatistics!
+}
+
 type SegmentUpdatePayload {
   segment: Segment
   userErrors: [UserError!]!
+}
+
+type SegmentValue {
+  localizedValue: String!
+  queryName: String!
+}
+
+type SegmentValueConnection {
+  edges: [SegmentValueEdge!]!
+  nodes: [SegmentValue!]!
+  pageInfo: PageInfo!
+}
+
+type SegmentValueEdge {
+  cursor: String!
+  node: SegmentValue!
 }
 
 type SelectedOption {
@@ -9229,6 +9551,12 @@ enum ShippingPackageType {
 
 type ShippingPackageUpdatePayload {
   userErrors: [UserError!]!
+}
+
+type ShippingRate {
+  handle: String!
+  price: MoneyV2!
+  title: String!
 }
 
 input ShippingRefundInput {

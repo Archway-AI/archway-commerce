@@ -22,6 +22,7 @@ import { collectionNode, productNode, findCollectionByGid, findOrderByGid, findP
 
 export type DiscountView = Awaited<ReturnType<typeof getDiscount>>;
 export type DiscountInput = {
+  tags?: string[] | null;
   title?: string | null;
   code?: string | null;
   startsAt?: string | null;
@@ -147,6 +148,7 @@ export async function discountTerms(ctx: AdminGraphqlCtx, input: DiscountInput, 
     method: current ? undefined : method,
     code: input.code,
     title: input.title,
+    tags: input.tags ?? undefined,
     startsAt: input.startsAt ?? undefined,
     endsAt: input.endsAt,
     usageLimit: input.usageLimit,
@@ -214,7 +216,7 @@ export async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, c
   const basicPath = automatic ? automaticPath : codePath;
   unsupportedFields(input, [
     "title", "code", "startsAt", "endsAt", "appliesOncePerCustomer", "usageLimit", "context", "combinesWith", "customerGets", "minimumRequirement",
-    "recurringCycleLimit",
+    "recurringCycleLimit", "tags",
   ], basicPath);
   const body = await discountTerms(ctx, input, method, basicPath, current);
   const { customerGets } = input;
@@ -307,6 +309,7 @@ export function discountDetails(d: DiscountView) {
     },
     discountClasses: [d.class.toUpperCase()],
     title: d.title ?? d.code,
+    tags: d.tags,
     startsAt: d.startsAt,
     endsAt: d.endsAt,
     status: !d.active || (d.endsAt !== null && d.endsAt <= now) ? "EXPIRED" : d.startsAt! > now ? "SCHEDULED" : "ACTIVE",

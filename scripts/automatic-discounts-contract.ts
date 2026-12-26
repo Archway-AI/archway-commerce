@@ -1,13 +1,15 @@
 export const automaticFields = {
-  QueryRoot: ["discountNode", "discountNodes", "discountNodesCount"],
+  QueryRoot: ["discountTags", "discountNode", "discountNodes", "discountNodesCount"],
   Mutation: [
+    "discountAutomaticBulkDelete", "discountCodeBulkActivate", "discountCodeBulkDeactivate", "discountCodeBulkDelete",
+    "discountBulkTagsAdd", "discountBulkTagsRemove",
     "discountAutomaticBasicCreate", "discountAutomaticBasicUpdate",
     "discountAutomaticActivate", "discountAutomaticDeactivate", "discountAutomaticDelete",
   ],
   DiscountNode: ["id", "discount"],
   DiscountAutomaticNode: ["id", "automaticDiscount"],
   DiscountAutomaticBasic: [
-    "title", "startsAt", "endsAt", "status", "asyncUsageCount", "combinesWith",
+    "tags", "title", "startsAt", "endsAt", "status", "asyncUsageCount", "combinesWith",
     "customerGets", "minimumRequirement", "discountClasses",
   ],
   AllDiscountItems: ["allItems"],
@@ -19,5 +21,5 @@ export const automaticFields = {
 
 export const automaticInputs: Record<string, readonly string[]> = {
   // Recurring contracts currently redeem codes only.
-  DiscountAutomaticBasicInput: ["title", "startsAt", "endsAt", "context", "combinesWith", "customerGets", "minimumRequirement"],
+  DiscountAutomaticBasicInput: ["tags", "title", "startsAt", "endsAt", "context", "combinesWith", "customerGets", "minimumRequirement"],
 };

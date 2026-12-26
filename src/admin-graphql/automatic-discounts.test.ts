@@ -165,7 +165,7 @@ describe("Automatic discounts and shared discount queries", () => {
     } } } });
     assert.deepEqual(mixed.result.userErrors[0].field, ["automaticBasicDiscount", "customerGets", "items", "products", "productsToAdd", "1"]);
     assert.equal(mixed.request, null);
-    const unsupported = await call(create, { input: { ...base, tags: ["test"] } });
+    const unsupported = await call(create, { input: { ...base, tags: [null] } });
     assert.ok(unsupported.errors?.length);
     assert.equal(unsupported.request, null);
     const other = await seedShop(w.t.db);
@@ -257,7 +257,9 @@ describe("Automatic discounts and shared discount queries", () => {
     assert.equal((await ok(read, { id })).result.discount.asyncUsageCount, 4);
     const nodes = await ok("query($ids:[ID!]!) { result:nodes(ids:$ids) { id __typename } }", { ids: [id, codeId] });
     assert.deepEqual(nodes.result, [{ id, __typename: "DiscountAutomaticNode" }, { id: codeId, __typename: "DiscountCodeNode" }]);
-    for (const args of [{ key: "CREATED_AT" }, { q: "tag:VIP" }, { q: "starts_at:nope" }, { key: "ID", after: first.pageInfo.endCursor }]) {
+    assert.deepEqual((await ok(page, { q: "tag:VIP" })).result.nodes, []);
+    assert.equal((await ok(count, { q: "tag_not:VIP" })).result.count, (await ok(count, {})).result.count);
+    for (const args of [{ key: "CREATED_AT" }, { q: "unsupported:VIP" }, { q: "starts_at:nope" }, { key: "ID", after: first.pageInfo.endCursor }]) {
       assert.equal((await call(page, args)).errors?.[0].extensions.code, "BAD_USER_INPUT");
     }
   });

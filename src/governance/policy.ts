@@ -68,6 +68,9 @@ export const DEFAULT_RULES: Rules = {
   "cm.inventory.set_threshold": { level: 2 },
   "cm.inventory.transfer_create": { level: 2 },
   "cm.inventory.transfer_update": { level: 2 },
+  "cm.draft_order.bulk": { level: 1 },
+  "cm.discount.bulk": { level: 1 },
+  "cm.selling_plan_group.set_membership": { level: 1 },
   "cm.inventory.transfer_ready": { level: 2 },
   "cm.inventory.transfer_ship": { level: 2 },
   "cm.inventory.transfer_receive": { level: 2 },
@@ -531,6 +534,11 @@ export const delegatorMayApprove = (rule: Rule): boolean => !rule.twoPeople;
  */
 export function affectedActions(action: string, params: Params): ActionName[] {
   if (action === "cm.inventory_shipment.create_in_transit") return ["cm.inventory_shipment.create", "cm.inventory_shipment.ship"];
+  if (action === "cm.selling_plan_group.set_membership") return ["cm.selling_plan_group.update", (params.body as { kind?: unknown })?.kind === "variant" ? "cm.variant.update" : "cm.product.update"];
+  if (action === "cm.draft_order.bulk") {
+    return (params.body as { operation?: unknown })?.operation === "delete" ? ["cm.draft_order.delete"] : ["cm.tags.bulk_update", "cm.draft_order.update"];
+  }
+  if (action === "cm.discount.bulk") return [(params.body as { operation?: unknown })?.operation === "delete" ? "cm.discount.delete" : "cm.discount.update"];
   if (action === "cm.inventory.item_update") return ["cm.variant.update"];
   if (action === "cm.collection.duplicate") {
     const copy = (params.body as { copyPublications?: unknown } | undefined)?.copyPublications;

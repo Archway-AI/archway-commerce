@@ -110,6 +110,91 @@ describe("Admin saved customer segments", () => {
     assert.equal(response.data.segment, null);
   });
 
+  test("member pages, scoped statistics and membership evaluate active customers using the native rules", async () => {
+    const orgId = w.shop.orgId;
+    const people = await w.t.db.insert(customers).values([0, 1, 2].map(i => ({
+      orgId, id: randomUUID(), legacyId: BigInt(2171 + i), email: `member-${i}@example.test`,
+      tags: ["VIP Desk", ...(i === 2 ? ["VIP Redacted"] : [])], redactedAt: i === 2 ? new Date() : null,
+    }))).returning();
+    await w.t.pool.query(`insert into base.cm__orders (org_id, id, legacy_id, number, customer_id, currency, subtotal_minor, total_minor,
+      stripe_amount_total_minor, financial_status, stripe_checkout_session_id, placed_at)
+      values ($1, gen_random_uuid(), 3521, 3521, $2, 'CAD', 2035, 2035, 2035, 'paid', 'test_segment_order', now())`, [orgId, people[0].id]);
+    const filter = "customer_tags CONTAINS 'VIP Desk'";
+    const make = async (name: string, query: string) => (await gql(create, { name, query })).result.segment.id;
+    const vip = await make("VIP Desk", filter);
+    const firstPurchase = await make("First purchase", "amount_spent >= 20.35 AND number_of_orders = 1");
+    const query = `query($id:ID,$after:String,$q:String){customerSegmentMembers(segmentId:$id,query:$q,sortKey:"amount_spent",reverse:true,first:1,after:$after){
+      totalCount pageInfo { hasNextPage hasPreviousPage endCursor }
+      edges { node { id defaultEmailAddress{emailAddress} numberOfOrders lastOrderId amountSpent{amount currencyCode} } }
+      statistics { spend:attributeStatistics(attributeName:"amount_spent"){average sum}
+        orders:attributeStatistics(attributeName:"number_of_orders"){average sum} }
+    }}`;
+    const first = (await gql(query, { id: vip })).customerSegmentMembers;
+    assert.equal(first.totalCount, 2);
+    assert.equal(first.pageInfo.hasNextPage, true);
+    assert.deepEqual(first.statistics, { spend: { sum: 20.35, average: 10.175 }, orders: { sum: 1, average: 0.5 } });
+    assert.deepEqual(first.edges[0].node, {
+      id: "gid://shopify/CustomerSegmentMember/2171", defaultEmailAddress: { emailAddress: "member-0@example.test" },
+      numberOfOrders: "1", lastOrderId: "gid://shopify/Order/3521", amountSpent: { amount: "20.35", currencyCode: "CAD" },
+    });
+    const next = (await gql(query, { q: filter, after: first.pageInfo.endCursor })).customerSegmentMembers;
+    assert.equal(next.totalCount, 2);
+    assert.equal(next.pageInfo.hasNextPage, false);
+    assert.equal(next.pageInfo.hasPreviousPage, true);
+    assert.equal(next.edges[0].node.id, "gid://shopify/CustomerSegmentMember/2172");
+    assert.equal(next.edges[0].node.lastOrderId, null);
+    assert.equal(next.edges[0].node.numberOfOrders, "0");
+    assert.equal((await gql(query, { id: firstPurchase })).customerSegmentMembers.totalCount, 1);
+    for (const q of ["amount_spent = 20.35", "amount_spent BETWEEN 20 AND 20.35", "amount_spent > 20 AND amount_spent < 21", "number_of_orders != 0"]) {
+      assert.equal((await gql(query, { id: vip, q })).customerSegmentMembers.totalCount, 1, q);
+    }
+    for (const sortKey of ["first_order_date", "last_order_date", "number_of_orders", "created_at"]) {
+      const reverse = await gql(`query($id:ID!,$sortKey:String!){customerSegmentMembers(segmentId:$id,last:1,sortKey:$sortKey){
+        edges{node{id}} pageInfo{hasPreviousPage}
+      }}`, { id: vip, sortKey });
+      assert.equal(reverse.customerSegmentMembers.pageInfo.hasPreviousPage, true);
+      if (sortKey !== "created_at") assert.equal(reverse.customerSegmentMembers.edges[0].node.id, first.edges[0].node.id);
+    }
+    const matches = `query($customerId:ID!,$segmentIds:[ID!]!){customerSegmentMembership(customerId:$customerId,segmentIds:$segmentIds){memberships{segmentId isMember}}}`;
+    const segmentIds = [firstPurchase, vip, firstPurchase];
+    assert.deepEqual((await gql(matches, { customerId: "gid://shopify/Customer/2172", segmentIds })).customerSegmentMembership.memberships,
+      segmentIds.map((segmentId, index) => ({ segmentId, isMember: index === 1 })));
+    for (const customerId of ["gid://shopify/Customer/2173", "gid://shopify/Order/2171"]) {
+      assert.equal((await post(matches, { customerId, segmentIds })).errors[0].extensions.code, "BAD_USER_INPUT");
+    }
+    await w.t.pool.query("update base.cm__orders set currency='USD' where org_id=$1 and legacy_id=3521", [orgId]);
+    assert.equal((await post(query, { id: vip })).errors[0].extensions.code, "BAD_USER_INPUT");
+    assert.equal((await gql(query, { id: firstPurchase })).customerSegmentMembers.totalCount, 0);
+    for (const bad of [{ q: "amount_spent >= NaN" }, { id: "gid://shopify/Order/1" }, { q: filter, after: "bogus" }]) {
+      assert.equal((await post(query, bad)).errors[0].extensions.code, "BAD_USER_INPUT");
+    }
+  });
+
+  test("segment discovery only advertises executable filters and suggestions from the current shop", async () => {
+    const foreign = await seedShop(w.t.db);
+    await w.t.db.insert(customers).values([w.shop.orgId, foreign.orgId, w.shop.orgId].map((orgId, i) => ({
+      orgId, id: randomUUID(), legacyId: BigInt(2500 + i), email: `suggestion-${i}@example.test`, redactedAt: i === 2 ? new Date() : null,
+      tags: i === 0 ? ["Counter Gold", "Counter Platinum"] : ["Counter Hidden"],
+    })));
+    const discovery = await gql(`{
+      segmentFilters(first:10){nodes{queryName}}
+      segmentFilterSuggestions(search:"Customer tags", first:1){nodes{__typename queryName multiValue localizedName}}
+      segmentValueSuggestions(filterQueryName:"customer_tags", search:"counter",first:1){nodes{queryName localizedValue} pageInfo{endCursor hasNextPage}}
+    }`, {});
+    assert.deepEqual(discovery.segmentFilters.nodes.map((f: Json) => f.queryName).sort(),
+      ["amount_spent", "customer_tags", "email_subscription_status", "number_of_orders", "sms_subscription_status"]);
+    assert.deepEqual(discovery.segmentFilterSuggestions.nodes, [{
+      __typename: "SegmentAssociationFilter", queryName: "customer_tags", multiValue: true, localizedName: "Customer tags",
+    }]);
+    const values = discovery.segmentValueSuggestions;
+    assert.deepEqual(values.nodes, [{ localizedValue: "Counter Gold", queryName: "Counter Gold" }]);
+    assert.equal(values.pageInfo.hasNextPage, true);
+    const next = await gql(`query($after:String!){segmentValueSuggestions(filterQueryName:"customer_tags",search:"counter",after:$after){nodes{queryName}}}`,
+      { after: values.pageInfo.endCursor });
+    assert.deepEqual(next.segmentValueSuggestions.nodes, [{ queryName: "Counter Platinum" }]);
+    assert.equal((await post('{segmentFilterSuggestions(search:" ",first:1){nodes{queryName}}}', {})).errors[0].extensions.code, "BAD_REQUEST");
+  });
+
   test("both customer permissions and personal access are required across nodes, lists, counts and writes", async () => {
     const orgId = w.shop.orgId;
     const owner = await createKey(w.t.db, { orgId, kind: "person", role: "owner", display: "Install" });
@@ -127,7 +212,28 @@ describe("Admin saved customer segments", () => {
     assert.deepEqual(made.userErrors, []);
     const { id } = made.segment;
     assert.equal((await gql(read, { id }, reader)).node.query, input.query);
+    const audience = `{customerSegmentMembers(segmentId:"${id}",first:1){totalCount edges{node{id}}}}`;
+    assert.equal(typeof (await gql(audience, {}, reader)).customerSegmentMembers.totalCount, "number");
+    const [oldCustomer] = await w.t.db.insert(customers).values({
+      orgId, id: randomUUID(), legacyId: 5518n, email: "window@example.test", tags: ["Old buyer"],
+    }).returning();
+    await w.t.pool.query(`insert into base.cm__orders (org_id, id, legacy_id, number, customer_id, currency, subtotal_minor, total_minor,
+      stripe_amount_total_minor, financial_status, stripe_checkout_session_id, placed_at, created_at)
+      values ($1, gen_random_uuid(), 5518, 5518, $2, 'CAD', 1200, 1200, 1200, 'paid', 'test_old_order', now()-interval '90 days', now()-interval '90 days')`,
+      [orgId, oldCustomer.id]);
+    const limited = `{customerSegmentMembers(query:"customer_tags CONTAINS 'Old buyer'", first:1){
+      edges{node{lastOrderId numberOfOrders amountSpent{amount}}}
+    }}`;
+    assert.deepEqual((await gql(limited, {}, reader)).customerSegmentMembers.edges[0].node,
+      { lastOrderId: null, numberOfOrders: "0", amountSpent: { amount: "0.0" } });
+    assert.equal((await gql(limited, {})).customerSegmentMembers.edges[0].node.lastOrderId, "gid://shopify/Order/5518");
     for (const token of [agent, products]) {
+      for (const query of [audience, "{segmentFilters(first:1){nodes{queryName}}}",
+        '{segmentFilterSuggestions(first:1,search:"email"){nodes{queryName}}}',
+        '{segmentValueSuggestions(filterQueryName:"customer_tags",search:"team"){nodes{queryName}}}',
+        `{customerSegmentMembership(segmentIds:["${id}"],customerId:"gid://shopify/Customer/955"){memberships{isMember}}}`]) {
+        assert.equal((await post(query, {}, token)).errors[0].extensions.code, "ACCESS_DENIED", query);
+      }
       for (const query of [`{node(id:"${id}"){ ...on Segment{name} }}`, `{segment(id:"${id}"){query}}`, "{segments(first:1){nodes{name}}}", "{segmentsCount{count}}"]) {
         assert.equal((await post(query, {}, token)).errors[0].extensions.code, "ACCESS_DENIED", query);
       }
@@ -137,6 +243,7 @@ describe("Admin saved customer segments", () => {
     }
     const foreign = await seedShop(w.t.db);
     const outsider = (await createKey(w.t.db, { orgId: foreign.orgId, kind: "person", role: "owner", display: "Other shop" })).key;
+    assert.equal((await post(audience, {}, outsider)).errors[0].extensions.code, "BAD_USER_INPUT");
     const result = await gql(read, { id }, outsider);
     assert.deepEqual(result, { node: null, segment: null, segments: { nodes: [] }, segmentsCount: { count: 0, precision: "EXACT" } });
     assert.equal((await gql(remove, { id }, outsider)).result.userErrors[0].code, "NOT_FOUND");

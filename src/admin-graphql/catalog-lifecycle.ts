@@ -74,9 +74,10 @@ export const catalogLifecycleQueryResolvers = {
     if (key?.kind !== "uuid") return null;
     const [row] = await ctx.db.select({ id: govRequests.id, action: govRequests.action }).from(govRequests).where(and(
       eq(govRequests.orgId, ctx.orgId), eq(govRequests.id, key.id), eq(govRequests.requesterId, ctx.credential.actor.id),
-      inArray(govRequests.action, ["cm.collection.reorder_products", "cm.product_media.reorder", "cm.shipping_profile.delete"]), eq(govRequests.status, "executed"),
+      inArray(govRequests.action, ["cm.draft_order.bulk", "cm.discount.bulk", "cm.collection.reorder_products", "cm.product_media.reorder", "cm.shipping_profile.delete"]), eq(govRequests.status, "executed"),
     ));
-    const scope = row?.action === "cm.shipping_profile.delete" ? "read_shipping" : "read_products";
+    const scope = row?.action === "cm.draft_order.bulk" ? "read_draft_orders"
+      : row?.action === "cm.discount.bulk" ? "read_discounts" : row?.action === "cm.shipping_profile.delete" ? "read_shipping" : "read_products";
     if (ctx.credential.app && !satisfies(ctx.credential.app.scopes, [scope])) return null;
     return row ? completedJob(row.id) : null;
   },

@@ -18,7 +18,7 @@ import type { ContractAction } from "./contracts.ts";
 import { abandonSubscription, commitDraft, createContract, editDraft, openDraft, openNewDraft } from "./drafts.ts";
 import type { MadeSubscription } from "./drafts.ts";
 import type { DraftCommit, DraftEdit, LineInput, NewContract } from "./drafts.ts";
-import { createGroup, deleteGroup, groupInput, updateGroup } from "./plans.ts";
+import { changeMembership, createGroup, deleteGroup, groupInput, updateGroup } from "./plans.ts";
 
 const body = (p: Params) => object(p.body ?? {}, "body");
 const text = (p: Params, name: string) => p[name] as string;
@@ -48,6 +48,7 @@ export function subscriptionExecutors(write: Write, stripe: StripePort | undefin
   const executors: Executors = {
     "cm.subscription.select_delivery": write(200, selectDelivery),
     "cm.selling_plan_group.create": write(201, (tx, org, p, _requestId, requester) => createGroup(tx, org, groupInput(body(p), true), groupWriter(requester))),
+    "cm.selling_plan_group.set_membership": write(200, (tx, org, p, _requestId, requester) => changeMembership(tx, org, body(p), appOf(requester))),
     "cm.selling_plan_group.update": write(200, (tx, org, p, _requestId, requester) => updateGroup(tx, org, text(p, "id"), version(p), groupInput(body(p)), groupWriter(requester))),
     "cm.selling_plan_group.delete": write(200, (tx, org, p, _requestId, requester) => deleteGroup(tx, org, text(p, "id"), version(p), appOf(requester))),
     // A draft is a row of its own: opening and editing one change nothing else (drafts.ts).

@@ -6,7 +6,7 @@ import { createApp, installApp } from "../apps/store.ts";
 import { writeCart } from "../cart/cart.ts";
 import { seedShop } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
-import { govRequests, products } from "../db/schema.ts";
+import { discountCodes, govRequests, products } from "../db/schema.ts";
 import { seedKey, testKey } from "../governance/test-support.ts";
 import { setLogSink } from "../ops/log.ts";
 import { ADMIN_TOKEN, world, type World, type Json } from "../subscriptions/test-support.ts";
@@ -14,7 +14,7 @@ import { adminGid } from "./gids.ts";
 
 const errors = "userErrors { code field message }";
 const node = `codeDiscountNode { id codeDiscount { ... on DiscountCodeBasic {
-  title status usageLimit appliesOncePerCustomer endsAt
+  title tags status usageLimit appliesOncePerCustomer endsAt
   customerGets { value { ... on DiscountPercentage { percentage } ... on DiscountAmount { amount { amount currencyCode } } } }
 } } }`;
 const create = `mutation($input: DiscountCodeBasicInput!) { result: discountCodeBasicCreate(basicCodeDiscount:$input) { ${node} ${errors} } }`;
@@ -123,7 +123,7 @@ describe("Admin code discount lifecycle", () => {
     const id = await make("NOOP");
     const before = await read(id);
     for (const input of [
-      {}, { code: "RENAMED" }, { tags: ["summer"] }, { usageLimit: 0 }, { startsAt: null }, { context: {} },
+      {}, { code: "RENAMED" }, { tags: ["summer,invalid"] }, { usageLimit: 0 }, { startsAt: null }, { context: {} },
       { customerGets: { value: { discountAmount: { amount: "2" } } } },
       { customerGets: { items: { products: { productVariantsToAdd: [w.shop.B.gid] } } } },
       { customerGets: { appliesOnOneTimePurchase: false } }, { minimumRequirement: {} }, { combinesWith: { productDiscounts: null } },
@@ -165,12 +165,129 @@ describe("Admin code discount lifecycle", () => {
     assert.equal(await savings("SCHEDULE"), 500n);
   });
 
+  const tokenWith = (scopes: string[]) => withTx(w.t.db, async (tx) => {
+    const app = await createApp(tx, w.shop.orgId, { title: `Lifecycle ${scopes.join(" ")}`, kind: "custom", scopes }, "test");
+    return (await installApp(tx, w.shop.orgId, app.id, scopes, { display: "test", keyId: null }, { merge: false })).token!.token;
+  });
+
+  const bulk = (operation: string, tags = false) => `mutation($ids:[ID!],$search:String,$saved:ID${tags ? ",$tags:[String!]!" : ""}) {
+    result: ${operation}(ids:$ids,search:$search,savedSearchId:$saved${tags ? ",tags:$tags" : ""}) { job { id done } ${errors} }
+  }`;
+  const pauseMany = bulk("discountCodeBulkDeactivate");
+  const resumeMany = bulk("discountCodeBulkActivate");
+  const deleteMany = bulk("discountCodeBulkDelete");
+  const deleteAutomatic = bulk("discountAutomaticBulkDelete");
+  const job = "query($id:ID!) { result: job(id:$id) { id done } }";
+  const tags = "query($q:String,$after:String) { result:discountTags(first:1,sortKey:TITLE,query:$q,after:$after) { nodes pageInfo { endCursor hasNextPage } } }";
+  const automatic = async (title: string) => {
+    const response = await w.admin("/discounts", { method: "automatic", kind: "percentage", title, percentOff: "7.50", active: false });
+    assert.equal(response.status, 201);
+    return adminGid("DiscountAutomaticNode", (await response.json() as Json).id);
+  };
+
+  test("code batches affect storefront pricing, freeze search results, and replay even after deletion", async () => {
+    const ids = [await make("JUNE"), await make("JULY")];
+    assert.equal(await savings("JUNE"), 500n);
+    const key = crypto.randomUUID();
+    const paused = await ok(pauseMany, { ids }, key);
+    assert.equal(paused.result.job.done, true);
+    assert.deepEqual((await call(job, { id: paused.result.job.id })).result, paused.result.job);
+    assert.equal(await savings("JUNE"), 0n);
+    assert.deepEqual((await ok(pauseMany, { ids }, key)).result.job, paused.result.job);
+    assert.equal((await read(ids[0])).version, 2);
+    const resumed = await ok(resumeMany, { search: "code:JUNE" });
+    assert.ok(resumed.result.job.done);
+    assert.equal(await savings("JUNE"), 500n);
+    assert.equal(await savings("JULY"), 0n);
+    const search = { search: "code:JULY" };
+    const deleting = crypto.randomUUID();
+    const deleted = await ok(deleteMany, search, deleting);
+    const replacement = await make("JULY");
+    assert.deepEqual((await ok(deleteMany, search, deleting)).result.job, deleted.result.job);
+    assert.equal((await read(replacement)).code, "JULY");
+    assert.equal((await call(activate, { id: ids[1] })).result.codeDiscountNode, null);
+    assert.equal((await call(deleteMany, { ids: [replacement] }, ADMIN_TOKEN, deleting)).result.job, null);
+    assert.equal((await read(replacement)).code, "JULY");
+  });
+
+  test("mixed-method tags support filtering and pagination, no-op edits do not increment versions", async () => {
+    const ids = [await make("AUGUST", { tags: ["Autumn"] }), await automatic("Fall sale")];
+    const add = bulk("discountBulkTagsAdd", true);
+    await ok(add, { ids, tags: ["Autumn", "autumn", "Sale"] });
+    await ok(add, { ids, tags: ["AUTUMN"] });
+    assert.equal((await read(ids[0])).version, 2);
+    const details = await call("query($id:ID!) { result:discountNode(id:$id) { discount { ... on DiscountCodeBasic { tags } ... on DiscountAutomaticBasic { tags } } } }", { id: ids[1] });
+    assert.deepEqual(details.result.discount.tags, ["Autumn", "Sale"]);
+    const first = (await call(tags, {})).result;
+    assert.deepEqual(first.nodes, ["Autumn"]);
+    assert.ok(first.pageInfo.hasNextPage);
+    const defaultOrder = (await call("query { result:discountTags(first:2) { nodes pageInfo { endCursor } } }", {})).result;
+    assert.deepEqual([...defaultOrder.nodes].sort(), ["Autumn", "Sale"]);
+    const last = (await call("query($end:String!) { result:discountTags(last:1,before:$end) { nodes } }", { end: defaultOrder.pageInfo.endCursor })).result;
+    assert.deepEqual(last.nodes, defaultOrder.nodes.slice(0, 1));
+    assert.deepEqual((await call(tags, { after: first.pageInfo.endCursor })).result.nodes, ["Sale"]);
+    const count = "query { result: discountNodesCount(query:\"tag:Autumn\") { count } }";
+    assert.equal((await call(count, {})).result.count, 2);
+    await ok(bulk("discountBulkTagsRemove", true), { search: "tag:Autumn", tags: ["autumn"] });
+    assert.equal((await call(count, {})).result.count, 0);
+    assert.deepEqual((await call(tags, { q: "aut*" })).result.nodes, []);
+    await ok(deleteAutomatic, { ids: [ids[1]] });
+    assert.equal((await call("query($id:ID!) { result:discountNode(id:$id) { id } }", { id: ids[1] })).result, null);
+    assert.ok((await read(ids[0])).active);
+  });
+
+  test("invalid selections and foreign or mismatched IDs leave the entire batch unchanged", async () => {
+    const id = await make("SAFE");
+    const other = await automatic("Other method");
+    const before = await read(id);
+    for (const args of [{}, { ids: [] }, { ids: [id, other] }, { ids: [id, adminGid("DiscountCodeNode", crypto.randomUUID())] },
+      { ids: [id], search: "code:SAFE" }, { search: " " }, { search: "code:SAFE OR" }, { search: "tag:" }, { search: "bad:filter" }, { saved: "unavailable" }]) {
+      const refused = await call(deleteMany, args);
+      assert.equal(refused.result.job, null);
+      assert.ok(refused.result.userErrors.length);
+      assert.equal(refused.request, null);
+    }
+    const shop = await seedShop(w.t.db);
+    const token = testKey("discount-bulk-other");
+    await seedKey(w.t.db, shop.orgId, token);
+    assert.equal((await call(deleteMany, { ids: [id] }, token)).result.job, null);
+    assert.deepEqual((await call(tags, {}, token)).result.nodes, []);
+    assert.deepEqual(await read(id), before);
+  });
+
+  test("activation validates missing product references before changing any selected row", async () => {
+    const ids = [await make("VALID"), await make("ORPHAN")];
+    await ok(pauseMany, { ids });
+    const orphan = await read(ids[1]);
+    await w.t.db.update(discountCodes).set({ appliesTo: "products", productIds: [crypto.randomUUID()] }).where(eq(discountCodes.id, orphan.id));
+    const answer = await call(resumeMany, { ids });
+    assert.equal(answer.result.job, null);
+    assert.match(answer.result.userErrors[0].message, /not in this shop/);
+    assert.equal((await read(ids[0])).active, false);
+    assert.equal((await read(ids[1])).active, false);
+  });
+
+  test("approval cannot partially apply a batch after a single version changes", async () => {
+    const ids = [await make("STALEA"), await make("STALEB")];
+    const pending = await call(pauseMany, { ids }, await tokenWith(["write_discounts"]));
+    assert.equal(pending.result.userErrors[0].code, "PENDING_APPROVAL");
+    assert.ok(pending.request);
+    await ok(update, { id: ids[1], input: { title: "Keep active" } });
+    assert.equal((await w.admin(`/approvals/${pending.request}/approve`)).status, 200);
+    const [ledger] = await w.t.db.select().from(govRequests).where(eq(govRequests.id, pending.request));
+    assert.equal(ledger.status, "failed");
+    assert.equal((await read(ids[0])).version, 1);
+    assert.equal((await read(ids[1])).active, true);
+    const reader = await tokenWith(["read_discounts"]);
+    assert.equal((await call(pauseMany, { ids }, reader)).errors?.[0].extensions.code, "ACCESS_DENIED");
+    const receipt = await ok(pauseMany, { ids });
+    assert.equal((await call(job, { id: receipt.result.job.id }, reader)).result, null);
+    const products = await tokenWith(["read_products"]);
+    assert.equal((await call(tags, {}, products)).errors?.[0].extensions.code, "ACCESS_DENIED");
+  });
+
   test("app scopes and approval keep an old proposal from overwriting a newer merchant decision", async () => {
     const id = await make("VERSION");
-    const tokenWith = (scopes: string[]) => withTx(w.t.db, async (tx) => {
-      const app = await createApp(tx, w.shop.orgId, { title: `Lifecycle ${scopes.join(" ")}`, kind: "custom", scopes }, "test");
-      return (await installApp(tx, w.shop.orgId, app.id, scopes, { display: "test", keyId: null }, { merge: false })).token!.token;
-    });
     const reader = await tokenWith(["read_discounts"]);
     for (const op of [activate, deactivate, update, remove]) {
       const denied = await call(op, { id, input: { title: "Rejected" } }, reader);

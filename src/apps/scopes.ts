@@ -374,6 +374,8 @@ function metafieldWriteScopes(ownerType: unknown, allowContent: boolean) {
   return Object.hasOwn(METAFIELD_OWNER_NEEDS, ownerType) ? METAFIELD_OWNER_NEEDS[ownerType] : null;
 }
 
+export const PLAN_MEMBERSHIP_SCOPES = ["write_purchase_options", "write_own_subscription_contracts"] as const;
+
 /**
  * What an app needs to run `action` with `params`, as groups that must all be met; any one scope of a group meets it. `null` when an app may never run it.
  * A metafieldsSet batch needs the scope of every kind of owner it writes: an order's and a product's together need write_orders and write_products.
@@ -390,6 +392,8 @@ export function actionNeedsAll(action: string, params: Record<string, unknown> =
     }
     return [...groups.values()];
   }
+  if (action === "cm.draft_order.create" && params.sourceOrderId !== undefined) return [["write_draft_orders"], ["write_orders"]];
+  if (action === "cm.selling_plan_group.set_membership") return [["write_products"], PLAN_MEMBERSHIP_SCOPES];
   if (action === "cm.collection.duplicate" && (params.body as { copyPublications?: unknown } | undefined)?.copyPublications !== false) {
     return [["write_products"], ["write_publications"]];
   }

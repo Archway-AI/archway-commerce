@@ -1,4 +1,4 @@
-const common = ["title", "startsAt", "endsAt", "combinesWith"];
+const common = ["tags", "title", "startsAt", "endsAt", "combinesWith"];
 const code = ["appliesOncePerCustomer", "usageLimit"];
 const output = [...common, "status", "asyncUsageCount", "discountClasses"];
 const codeOutput = [...output, ...code, "codes", "codesCount"];

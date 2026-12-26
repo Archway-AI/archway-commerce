@@ -7,13 +7,17 @@ import { numberAsMinor } from "../money/money.ts";
 import { isCountryCode } from "./zones.ts";
 
 type State = typeof customers.$inferSelect.smsMarketingState;
+const numericComparisons = { eq, ne, gt, gte, lt, lte };
+type Comparison = keyof typeof numericComparisons;
+const comparison = (op: unknown): op is Comparison => typeof op === "string" && Object.hasOwn(numericComparisons, op);
+
 type Predicate =
   | { field: "email_marketing_state" | "sms_marketing_state"; op: "eq"; value: State }
   | { field: "email_marketing_state"; op: "in"; value: State[] }
   | { field: "tag"; op: "has" | "not_has"; value: string }
   | { field: "tax_exempt"; op: "eq"; value: boolean }
-  | { field: "orders_count"; op: "gte" | "lte" | "eq"; value: number }
-  | { field: "amount_spent_minor"; op: "gte" | "lte"; value: string | number }
+  | { field: "orders_count"; op: Comparison; value: number }
+  | { field: "amount_spent_minor"; op: Comparison; value: string | number }
   | { field: "last_order_days_ago"; op: "gte" | "lte"; value: number }
   | { field: "country_code" | "created_after" | "created_before"; op: "eq"; value: string }
   | { field: "search"; op: "contains"; value: string };
@@ -52,10 +56,10 @@ function predicate(node: Record<string, unknown>): Predicate {
       if (op === "eq" && typeof value === "boolean") return { field, op, value };
       break;
     case "orders_count":
-      if ((op === "gte" || op === "lte" || op === "eq") && integer(value)) return { field, op, value };
+      if (comparison(op) && integer(value)) return { field, op, value };
       break;
     case "amount_spent_minor":
-      if ((op === "gte" || op === "lte") && (integer(value) || (typeof value === "string" && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n))) return { field, op, value };
+      if (comparison(op) && (integer(value) || (typeof value === "string" && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n))) return { field, op, value };
       break;
     case "last_order_days_ago":
       if ((op === "gte" || op === "lte") && integer(value)) return { field, op, value };
@@ -100,7 +104,7 @@ export function parseQueryAst(input: unknown): QueryAst {
 const emailState = sql<State>`case when ${customers.acceptsMarketing} then 'subscribed'
   when ${customers.marketingConsentAt} is not null then 'unsubscribed' else 'not_subscribed' end`;
 
-function orderStats(db: Queryable, orgId: string, customerIds?: readonly string[]) {
+function orderStats(db: Queryable, orgId: string, customerIds?: readonly string[], since?: Date | null) {
   // Non-cancelled order totals in the shop currency. If any conversion is
   // unavailable, spend is unknown, so neither threshold may match.
   const amount = sql`case when ${orders.currency} = ${shops.currency} then ${orders.totalMinor}
@@ -109,10 +113,13 @@ function orderStats(db: Queryable, orgId: string, customerIds?: readonly string[
     customerId: orders.customerId,
     n: count().as("order_count"),
     spent: sql`case when count(${amount}) = count(*) then sum(${amount}) end`.as("order_spend"),
+    firstOrder: sql`min(${orders.placedAt})`.as("first_order"),
+    lastOrder: sql`max(${orders.placedAt})`.as("last_order"),
     days: sql`floor(extract(epoch from (now() - max(${orders.placedAt}))) / 86400)`.as("days_ago"),
   }).from(orders).innerJoin(shops, eq(shops.orgId, orders.orgId))
     .where(and(
       eq(orders.orgId, orgId),
+      since ? gte(orders.createdAt, since) : undefined,
       customerIds ? inArray(orders.customerId, [...customerIds]) : isNotNull(orders.customerId),
       ne(orders.status, "cancelled"),
       isNull(orders.cancelledAt),
@@ -130,11 +137,7 @@ const ADDRESS_FIELDS: ReadonlySet<string> = new Set(["country_code"]);
 
 type Page = { first: number; offset: number; redacted: boolean };
 
-export async function evaluateSegment(db: Queryable, orgId: string, ast: unknown, { first, offset, redacted }: Page) {
-  const query = parseQueryAst(ast);
-  const needsOrders = astUsesField(query, ORDER_FIELDS);
-  const needsAddress = astUsesField(query, ADDRESS_FIELDS);
-  const stats = orderStats(db, orgId);
+function segmentExpressions(stats: ReturnType<typeof orderStats>, redacted: boolean) {
   const n = sql`coalesce(${stats.n}, 0)`;
   const spent = sql`case when ${stats.customerId} is null then 0 else ${stats.spent} end`;
 
@@ -152,10 +155,10 @@ export async function evaluateSegment(db: Queryable, orgId: string, ast: unknown
         return op === "has" ? tag : not(tag);
       }
       case "tax_exempt": return eq(customers.taxExempt, value);
-      case "orders_count": return op === "eq" ? eq(n, value) : op === "gte" ? gte(n, value) : lte(n, value);
+      case "orders_count": return numericComparisons[op](n, value);
       case "amount_spent_minor": {
         const minor = typeof value === "number" ? numberAsMinor(value) : BigInt(value);
-        return op === "gte" ? gte(spent, minor) : lte(spent, minor);
+        return numericComparisons[op](spent, minor);
       }
       case "last_order_days_ago": return op === "gte" ? gte(stats.days, value) : lte(stats.days, value);
       case "country_code": return redacted ? sql`false` : eq(customerAddresses.countryCode, value);
@@ -169,12 +172,50 @@ export async function evaluateSegment(db: Queryable, orgId: string, ast: unknown
     }
   }
 
+  return { compile, n, spent };
+}
+
+const defaultAddress = and(eq(customerAddresses.orgId, customers.orgId), eq(customerAddresses.customerId, customers.id), eq(customerAddresses.isDefault, true));
+
+/** One evaluation of the customer's order history and default address for the entire batch. */
+export async function segmentMemberships(db: Queryable, orgId: string, customerId: string, queries: QueryAst[], since: Date | null) {
+  const stats = orderStats(db, orgId, [customerId], since);
+  const { compile } = segmentExpressions(stats, false);
+  const tests = queries.map(query => sql`coalesce(${compile(query)}, false)`);
+  const base = db.select({ flags: sql<boolean[]>`array[${sql.join(tests, sql`, `)}]::boolean[]` }).from(customers);
+  if (queries.some(query => astUsesField(query, ORDER_FIELDS))) base.leftJoin(stats, eq(stats.customerId, customers.id));
+  if (queries.some(query => astUsesField(query, ADDRESS_FIELDS))) base.leftJoin(customerAddresses, defaultAddress);
+  const [row] = await base.where(and(eq(customers.orgId, orgId), eq(customers.id, customerId), isNull(customers.redactedAt)));
+  return row?.flags;
+}
+
+/** Only identifiers and numeric projections cross the audience boundary. Fetch personal data for the page alone. */
+export function segmentAudience(db: Queryable, orgId: string, queries: QueryAst[], since: Date | null) {
+  const stats = orderStats(db, orgId, undefined, since);
+  const { compile, n, spent } = segmentExpressions(stats, false);
+  const rows = db.select({
+    id: customers.id, legacyId: customers.legacyId, createdAt: customers.createdAt,
+    ordersCount: sql<string>`${n}::text`.as("orders_count"),
+    spentMinor: sql<string | null>`(${spent})::text`.as("spent_minor"),
+    firstOrder: stats.firstOrder, lastOrder: stats.lastOrder,
+  }).from(customers).leftJoin(stats, eq(stats.customerId, customers.id));
+  if (queries.some(query => astUsesField(query, ADDRESS_FIELDS))) rows.leftJoin(customerAddresses, defaultAddress);
+  return rows.where(and(eq(customers.orgId, orgId), isNull(customers.redactedAt), ...queries.map(compile)));
+}
+
+export async function evaluateSegment(db: Queryable, orgId: string, ast: unknown, { first, offset, redacted }: Page) {
+  const query = parseQueryAst(ast);
+  const needsOrders = astUsesField(query, ORDER_FIELDS);
+  const needsAddress = astUsesField(query, ADDRESS_FIELDS);
+  const stats = orderStats(db, orgId);
+  const { compile, n, spent } = segmentExpressions(stats, redacted);
+
   // Fast path: when no predicate references order metrics, skip aggregating the entire cm__orders table
   // and compute ordersCount / totalSpentMinor only for the returned page's customer IDs.
   if (!needsOrders) {
     const baseQuery = db.select({ id: customers.id }).from(customers);
     const joined = needsAddress
-      ? baseQuery.leftJoin(customerAddresses, and(eq(customerAddresses.orgId, customers.orgId), eq(customerAddresses.customerId, customers.id), eq(customerAddresses.isDefault, true)))
+      ? baseQuery.leftJoin(customerAddresses, defaultAddress)
       : baseQuery;
     const matches = db.$with("matches").as(joined.where(and(eq(customers.orgId, orgId), isNull(customers.redactedAt), compile(query))));
     const total = db.select({ n: count().as("total") }).from(matches).as("totals");
@@ -216,7 +257,7 @@ export async function evaluateSegment(db: Queryable, orgId: string, ast: unknown
   }).from(customers).leftJoin(stats, eq(stats.customerId, customers.id));
   const matches = db.$with("matches").as(
     (needsAddress
-      ? baseOrderQuery.leftJoin(customerAddresses, and(eq(customerAddresses.orgId, customers.orgId), eq(customerAddresses.customerId, customers.id), eq(customerAddresses.isDefault, true)))
+      ? baseOrderQuery.leftJoin(customerAddresses, defaultAddress)
       : baseOrderQuery
     ).where(and(eq(customers.orgId, orgId), isNull(customers.redactedAt), compile(query))),
   );
