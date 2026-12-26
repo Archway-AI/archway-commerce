@@ -270,6 +270,8 @@ export function metaobjectDefinitionInput(body: Record<string, unknown>) {
 }
 
 export function metaobjectInput(body: Record<string, unknown>) {
+  const values = body.values == null ? undefined : object(body.values, "values");
+  if (values && body.fields !== undefined) throw userError(400, ["metaobject", "values"], "Use either fields or values", "INVALID");
   let fields: Record<string, unknown> | undefined;
   if (Array.isArray(body.fields)) {
     fields = Object.create(null) as Record<string, unknown>;
@@ -291,6 +293,7 @@ export function metaobjectInput(body: Record<string, unknown>) {
   }
   return {
     type: optStr(body.type, "type", { max: 64 }), handle: body.handle === undefined ? undefined : readHandle(body.handle),
+    ...(values && { values }), ...(body.capabilities !== undefined && { usesPublishable: true }),
     fields: fields ? Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, v === null ? null : (typeof v === "string" ? v : (() => { throw new WriteError(400, `fields.${k} must be text (lists are JSON text)`); })())])) : undefined,
     status,
   };
@@ -715,9 +718,30 @@ async function checkFields(tx: Tx, orgId: string, def: MetaobjectDefinition, fie
   return out;
 }
 
-/** A definition without the publishable capability has no drafts. */
-function assertStatusAllowed(def: MetaobjectDefinition, status: string | undefined) {
-  if (!def.publishable && status === "draft") throw userError(400, ["metaobject", "status"], `${def.name} entries cannot be drafts: the definition is not publishable`, "CAPABILITY_NOT_ENABLED");
+/** Resolve typed JSON against the locked definition. `values` replaces the entire entry, while `fields` patches it. */
+async function entryFields(tx: Tx, orgId: string, def: MetaobjectDefinition, input: ReturnType<typeof metaobjectInput>, current?: MetaobjectRow) {
+  if (!def.publishable && input.usesPublishable) {
+    throw userError(400, ["metaobject", "capabilities", "publishable"], `${def.name} is not publishable`, "CAPABILITY_NOT_ENABLED");
+  }
+  if (!def.publishable && input.status === "draft") throw userError(400, ["metaobject", "status"], `${def.name} entries cannot be drafts: the definition is not publishable`, "CAPABILITY_NOT_ENABLED");
+  if (!input.values) {
+    if (current && !input.fields) return current.fields;
+    return checkFields(tx, orgId, def, input.fields ?? {}, current?.fields ?? {});
+  }
+  const fields: Record<string, string | null> = Object.create(null);
+  for (const [key, value] of Object.entries(input.values)) {
+    const type = def.fieldDefinitions.find((f) => f.key === key)?.type;
+    const path = ["metaobject", "values", key];
+    if (!type) throw userError(400, path, "The definition has no such field", "UNDEFINED_OBJECT_FIELD");
+    if (value === null) fields[key] = null;
+    else if (type === "json" || type.startsWith("list.") || ["money", "weight", "dimension", "volume", "rating", "link", "rich_text_field"].includes(type)) {
+      fields[key] = JSON.stringify(value);
+    } else if (typeof value === "string") fields[key] = value;
+    else if ((type === "boolean" && typeof value === "boolean") || (type === "number_integer" && Number.isSafeInteger(value))
+      || (type === "number_decimal" && typeof value === "number" && Number.isFinite(value))) fields[key] = String(value);
+    else throw userError(400, path, `Invalid value for ${type}`, "INVALID_VALUE");
+  }
+  return checkFields(tx, orgId, def, fields, {});
 }
 
 export const displayName = (def: MetaobjectDefinition, row: MetaobjectRow) => (def.displayNameKey ? row.fields[def.displayNameKey] : undefined) ?? row.handle;
@@ -742,8 +766,7 @@ async function definitionByType(tx: Tx, orgId: string, type: string) {
 export async function createMetaobject(tx: Tx, orgId: string, input: ReturnType<typeof metaobjectInput>) {
   if (!input.type) throw new WriteError(400, "type is required");
   const def = await definitionByType(tx, orgId, input.type);
-  assertStatusAllowed(def, input.status);
-  const fields = await checkFields(tx, orgId, def, input.fields ?? {}, {});
+  const fields = await entryFields(tx, orgId, def, input);
   const handle = input.handle ?? slugify(displayName(def, { fields, handle: "" } as MetaobjectRow) || def.type);
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const [row] = await tx.insert(cm.metaobjects).values({ orgId, id: randomUUIDv7(), legacyId, definitionId: def.id, handle, fields, status: input.status ?? "active" }).returning();
@@ -762,8 +785,7 @@ export async function updateMetaobject(tx: Tx, orgId: string, id: string, expect
   if (!current || !def) throw new WriteError(404, "Metaobject not found");
   requireVersion(expected, current.version);
   if (input.type && input.type !== def.type) throw new WriteError(400, "type cannot change");
-  assertStatusAllowed(def, input.status);
-  const fields = input.fields ? await checkFields(tx, orgId, def, input.fields, current.fields) : undefined;
+  const fields = await entryFields(tx, orgId, def, input, current);
   const [row] = await tx.update(o).set({ fields, handle: input.handle, status: input.status, updatedAt: sql`now()`, version: current.version + 1 }).where(and(eq(o.orgId, orgId), eq(o.id, id))).returning();
   await objectEvent("metaobjects/update", tx, orgId, def, row);
   if (input.handle && input.handle !== current.handle) await objectEvent("metaobjects/update", tx, orgId, def, current); // the old handle's cache tag

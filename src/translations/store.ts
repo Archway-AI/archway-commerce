@@ -85,9 +85,9 @@ export const isResourceType = (value: unknown): value is TranslatableResourceTyp
   typeof value === "string" && (TRANSLATABLE_RESOURCE_TYPES as readonly string[]).includes(value);
 
 export type ContentField = { key: string; value: string; digest: string; type: ContentType };
-type SourceResource = { resourceType: TranslatableResourceType; resourceId: string; label: string; content: ContentField[] };
+type SourceResource = { legacyId?: string; resourceType: TranslatableResourceType; resourceId: string; label: string; content: ContentField[] };
 
-type SourceRow = { id: string; label: string | null; fields?: Record<string, unknown> | null } & Record<string, unknown>;
+type SourceRow = { legacyId?: string; id: string; label: string | null; fields?: Record<string, unknown> | null } & Record<string, unknown>;
 
 function contentOf(spec: Resource, row: SourceRow): ContentField[] {
   const out: ContentField[] = [];
@@ -104,20 +104,23 @@ function contentOf(spec: Resource, row: SourceRow): ContentField[] {
 }
 
 /** The source rows of one resource type: those with `ids`, or one page in id order after `after`. */
-async function readSources(db: Queryable, orgId: string, type: TranslatableResourceType, by: { ids: string[] } | { after: string | null; limit: number }): Promise<SourceResource[]> {
+export async function readSources(db: Queryable, orgId: string, type: TranslatableResourceType, by: { ids: string[] } | { legacyIds: string[] } | { after: string | null; limit: number }): Promise<SourceResource[]> {
   const spec = RESOURCES[type];
   const cols = spec.fields.map((f) => `r.${f.column} as "f_${f.key}"`).concat(spec.dynamic ? [`${spec.dynamic} as fields`] : []);
+  if ("legacyIds" in by) cols.push('r.legacy_id::text as "legacyId"');
   const select = sql.raw(`select ${spec.id} as id, ${spec.label} as label${cols.length ? ", " + cols.join(", ") : ""} from base.${spec.table} r`);
   const id = sql.raw(spec.id);
   let where: SQL;
   if ("ids" in by) {
     if (!by.ids.length) return [];
     where = sql`r.org_id = ${orgId} and ${id} = any(${sql.param(by.ids)}::uuid[]) order by 1`;
+  } else if ("legacyIds" in by) {
+    where = sql`r.org_id = ${orgId} and r.legacy_id = any(${sql.param(by.legacyIds)}::bigint[])`;
   } else {
     where = sql`r.org_id = ${orgId} ${by.after ? sql`and ${id} > ${by.after}::uuid` : sql``} order by 1 limit ${by.limit}`;
   }
   const result = await db.execute<SourceRow>(sql`${select} where ${where}`);
-  return result.rows.map((row) => ({ resourceType: type, resourceId: row.id, label: row.label ?? "", content: contentOf(spec, row) }));
+  return result.rows.map((row) => ({ ...(row.legacyId ? { legacyId: row.legacyId } : {}), resourceType: type, resourceId: row.id, label: row.label ?? "", content: contentOf(spec, row) }));
 }
 
 /** Shopify's translatableResource(resourceId).translatableContent: every translatable field with its source text and digest. Null when there is no such resource. */
@@ -145,17 +148,22 @@ async function readTranslations(db: Queryable, orgId: string, type: Translatable
   )).orderBy(translations.resourceId, translations.locale, translations.key, translations.marketId);
 }
 
-type TranslatableResourceView = SourceResource & { translations: TranslationView[] };
+/** One locale read for the entire page, including translations whose source digest is stale. */
+export async function translationsByResource(db: Queryable, orgId: string, type: TranslatableResourceType, sources: SourceResource[], locale: string | null) {
+  const rows = await readTranslations(db, orgId, type, sources.map((s) => s.resourceId), locale);
+  const byId = Map.groupBy(rows, (r) => r.resourceId);
+  return new Map(sources.map((source) => {
+    const current = new Map(source.content.map((c) => [c.key, c.digest]));
+    return [source.resourceId, (byId.get(source.resourceId) ?? []).map((r) => view(r, current))] as const;
+  }));
+}
 
 /** The resources of one type with their source fields and their translations in `locale` (every locale when null), in id order, `limit` at a time. */
 export async function listTranslatable(db: Queryable, orgId: string, q: { locale: string | null; resourceType: TranslatableResourceType; limit: number; after: string | null }) {
   const sources = await readSources(db, orgId, q.resourceType, { after: q.after, limit: q.limit + 1 });
   const page = sources.slice(0, q.limit);
-  const rows = await readTranslations(db, orgId, q.resourceType, page.map((s) => s.resourceId), q.locale);
-  const resources: TranslatableResourceView[] = page.map((s) => {
-    const current = new Map(s.content.map((c) => [c.key, c.digest]));
-    return { ...s, translations: rows.filter((r) => r.resourceId === s.resourceId).map((r) => view(r, current)) };
-  });
+  const translations = await translationsByResource(db, orgId, q.resourceType, page, q.locale);
+  const resources = page.map((s) => ({ ...s, translations: translations.get(s.resourceId) ?? [] }));
   return { locale: q.locale, resourceType: q.resourceType, resources, pageInfo: { hasNextPage: sources.length > q.limit, endCursor: page.at(-1)?.resourceId ?? null } };
 }
 
@@ -291,13 +299,21 @@ export async function registerTranslations(tx: Tx, orgId: string, resourceType: 
 }
 
 /** translationsRemove for one resource, locale and market (cm.translation.delete). Keys with no translation are skipped. */
-export async function removeTranslations(tx: Tx, orgId: string, resourceType: TranslatableResourceType, resourceId: string, input: RemoveInput) {
+export async function removeTranslations(tx: Tx, orgId: string, resourceType: TranslatableResourceType, resourceId: string, input: RemoveInput, includeRemoved = false) {
   if (!UUID.test(resourceId)) throw new UserError(404, "Resource not found", { field: "resourceId", code: "RESOURCE_NOT_FOUND" });
-  const removed = await tx.delete(translations).where(and(
+  const source = includeRemoved ? await requireResource(tx, orgId, resourceType, resourceId) : null;
+  const removal = tx.delete(translations).where(and(
     eq(translations.orgId, orgId), eq(translations.resourceType, resourceType), eq(translations.resourceId, resourceId.toLowerCase()),
     eq(translations.locale, input.locale), sameMarket(input.marketId), inArray(translations.key, input.keys),
-  )).returning({ key: translations.key });
-  return { resourceType, resourceId: resourceId.toLowerCase(), locale: input.locale, marketId: input.marketId, removedKeys: removed.map((r) => r.key).sort() };
+  ));
+  const target = { resourceType, resourceId: resourceId.toLowerCase(), locale: input.locale, marketId: input.marketId };
+  if (!source) {
+    const removed = await removal.returning({ key: translations.key });
+    return { ...target, removedKeys: removed.map((r) => r.key).sort() };
+  }
+  const current = new Map(source.content.map((c) => [c.key, c.digest]));
+  const removed = (await removal.returning()).sort((a, b) => a.key.localeCompare(b.key));
+  return { ...target, removedKeys: removed.map((r) => r.key), translations: removed.map((r) => view(r, current)) };
 }
 
 // ---- reads for the Storefront API ----------------------------------------------------------------
