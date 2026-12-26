@@ -88,6 +88,11 @@ describe("Admin GraphQL: bulk discount codes", () => {
       additional: codeDiscountNodeByCode(code: "Spring-001") { id }
       absent: codeDiscountNodeByCode(code: "NotIssued") { id }
     }`);
+    const counted = await gql(`{
+      allSpring: discountCodesCount(query: "spring") { count precision }
+      capped: discountCodesCount(query: "spring-00 AND times_used:0", limit: 1) { count precision }
+    }`);
+    assert.deepEqual(counted, { allSpring: { count: 3, precision: "EXACT" }, capped: { count: 1, precision: "AT_LEAST" } });
     assert.deepEqual(byCode, { first: { id: discountGid }, additional: { id: discountGid }, absent: null });
     assert.deepEqual({ ...out.bulkCreation, id: undefined }, {
       id: undefined, done: true, codesCount: 7, importedCount: 2, failedCount: 5,

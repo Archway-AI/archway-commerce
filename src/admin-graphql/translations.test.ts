@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { eq } from "drizzle-orm";
 import { seedShop, FakeStripe, fakeDeps, testDatabase } from "../checkout/test-support.ts";
-import { markets, products, translations } from "../db/schema.ts";
+import { articles, blogs, collections, markets, pages, products, shopPolicies, translations } from "../db/schema.ts";
+import { parseMarketInput } from "../markets/admin.ts";
 import { API_VERSION } from "../http/api-version.ts";
 import { setLogSink } from "../ops/log.ts";
 import { createKey } from "../governance/keys.ts";
@@ -98,6 +99,18 @@ test("Admin GraphQL reads and changes shop translations using the same digests a
   const params = { id: productId, input: [entry] };
   const reader = await install(["read_translations"]);
   const writer = await install(["write_translations"]);
+  const localeReader = await install(["read_locales"]);
+  const languages = "{ availableLocales { isoCode name } }";
+  assert.equal((await gql(languages, {}, reader)).errors[0].extensions.code, "ACCESS_DENIED");
+  const available = await gql(languages, {}, localeReader);
+  assert.equal(available.errors, undefined);
+  const supported = available.data.availableLocales as { isoCode: string; name: string }[];
+  assert.ok(supported.some((l) => l.isoCode === "de" && l.name === "German"));
+  assert.equal(new Set(supported.map((l) => l.isoCode)).size, supported.length);
+  for (const { isoCode } of supported) {
+    const market = parseMarketInput({ webPresence: { defaultLocale: isoCode } }, false);
+    assert.equal(market.defaultLanguage?.toLowerCase(), isoCode);
+  }
   assert.equal((await gql(register, params, reader)).errors[0].extensions.code, "ACCESS_DENIED");
   assert.equal((await gql(`{ shopLocales { locale } }`, {}, reader)).errors[0].extensions.code, "ACCESS_DENIED");
   assert.equal((await gql(read, { id: "gid://shopify/Product/999" }, reader)).data.translatableResource, null);
@@ -119,11 +132,57 @@ test("Admin GraphQL reads and changes shop translations using the same digests a
   const translated = (await gql(read, { id: productId }, reader)).data.translatableResource;
   assert.deepEqual(translated.translations, [{ key: "title", value: "Maillot", outdated: false }]);
   assert.deepEqual(translated.local, [{ key: "title", value: "Chandail" }]);
+  await db.insert(products).values({ orgId, id: randomUUID(), title: "Socks", handle: "socks", legacyId: 200n });
+  const resources = `query($type: TranslatableResourceType!, $first: Int, $last: Int, $after: String, $before: String, $reverse: Boolean) {
+    translatableResources(resourceType: $type, first: $first, last: $last, after: $after, before: $before, reverse: $reverse) {
+      nodes { resourceId translatableContent { key value digest locale type }
+        translations(locale: "fr") { key value outdated }
+        local: translations(locale: "fr", marketId: "gid://shopify/Market/1", outdated: false) { key value }
+      }
+      pageInfo { startCursor endCursor hasNextPage hasPreviousPage }
+    }
+  }`;
+  const resourcePage = async (args: Json) => {
+    const response = await gql(resources, { type: "PRODUCT", ...args }, reader);
+    assert.deepEqual(response.errors, undefined);
+    return response.data.translatableResources;
+  };
+  assert.equal((await gql(resources, { type: "PRODUCT", first: 1 }, localeReader)).errors[0].extensions.code, "ACCESS_DENIED");
+  assert.equal((await gql(resources, { type: "METAOBJECT", first: 1 }, reader)).errors[0].extensions.code, "BAD_USER_INPUT");
+  const initial = await resourcePage({ first: 1 });
+  assert.deepEqual(initial.nodes, [{ ...product, ...translated }]);
+  assert.equal(initial.pageInfo.hasNextPage, true);
+  const second = await resourcePage({ first: 1, after: initial.pageInfo.endCursor });
+  assert.equal(second.pageInfo.hasNextPage, false);
+  assert.equal(second.pageInfo.hasPreviousPage, true);
+  assert.equal(second.nodes[0].resourceId, "gid://shopify/Product/200");
+  assert.deepEqual(second.nodes[0].translations, []);
+  assert.deepEqual((await resourcePage({ last: 1, before: second.pageInfo.startCursor })).nodes, initial.nodes);
+  assert.deepEqual((await resourcePage({ first: 1, reverse: true })).nodes, second.nodes);
+  assert.equal((await gql(resources, { type: "PAGE", first: 1, after: initial.pageInfo.endCursor }, reader)).errors[0].extensions.code, "BAD_USER_INPUT");
+
+  const blogId = randomUUID();
+  await db.insert(blogs).values({ orgId, id: blogId, handle: "news", title: "News", legacyId: 300n });
+  await db.insert(articles).values({ orgId, id: randomUUID(), blogId, handle: "launch", title: "Launch", legacyId: 301n });
+  await db.insert(pages).values({ orgId, id: randomUUID(), handle: "about", title: "About", legacyId: 302n });
+  await db.insert(collections).values({ orgId, id: randomUUID(), handle: "winter", title: "Winter", legacyId: 303n });
+  await db.insert(shopPolicies).values({ orgId, kind: "shipping", handle: "shipping", title: "Shipping", bodyHtml: "Free", legacyId: 304n });
+  for (const [type, gid, expected] of [
+    ["ARTICLE", "Article/301", "Launch"], ["PAGE", "Page/302", "About"],
+    ["COLLECTION", "Collection/303", "Winter"], ["SHOP_POLICY", "ShopPolicy/304", "Shipping"],
+  ]) {
+    const { nodes } = await resourcePage({ type, first: 2 });
+    assert.deepEqual(nodes.map((node: Json) => node.resourceId), ["gid://shopify/" + gid]);
+    assert.equal(nodes[0].translatableContent.find((f: Json) => f.key === "title").digest, digestOf(expected));
+  }
   await db.update(products).set({ title: "Cotton tee" }).where(eq(products.orgId, orgId));
   assert.equal((await gql(register, params, writer)).data.translationsRegister.userErrors[0].code, "INVALID_TRANSLATABLE_CONTENT");
   const stale = (await gql(read, { id: productId }, reader)).data.translatableResource;
   assert.equal(stale.translations[0].outdated, true);
   assert.deepEqual(stale.local, []);
+  const outdated = (await resourcePage({ first: 1 })).nodes[0];
+  assert.deepEqual(outdated.translations, stale.translations);
+  assert.deepEqual(outdated.local, []);
   const key = randomUUID();
   const deleted = await gql(remove, { id: productId }, writer, key);
   assert.deepEqual(deleted.data.translationsRemove, { translations: [{ locale: "fr", key: "title", value: "Maillot", outdated: true }], userErrors: [] });

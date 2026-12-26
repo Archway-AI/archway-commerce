@@ -3,7 +3,13 @@
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
 import { resolveDraftOrderNode } from "./draft-orders.ts";
 import { resolveEditorialNode } from "./editorial.ts";
+import { inventoryProperties, levelQuantity } from "./inventory-properties.ts";
+import { policiesForShop, resolveShopPolicyNode } from "./shop-policies.ts";
+import { locationDetails } from "./locations.ts";
 import { resolveNavigationNode } from "./navigation.ts";
+import { resolveMetafieldDefinitionNode } from "./metafield-definitions.ts";
+import { resolveGiftCardNode } from "./gift-cards.ts";
+import { resolveSegmentNode } from "./segments.ts";
 import { resolveMetaobjectNode, resolveMetaobjectDefinitionNode } from "./metaobjects.ts";
 import { resolveBulkOperationNode } from "./bulk-operations.ts";
 import { publicApiVersions } from "../http/api-version.ts";
@@ -129,7 +135,7 @@ export function mailingAddressNode(a: MailingAddress | null, idSuffix: string) {
   };
 }
 
-function addressRowNode(a: AddressRow) {
+export function addressRowNode(a: AddressRow) {
   const name = [a.firstName, a.lastName].filter(Boolean).join(" ") || null;
   return {
     __typename: "MailingAddress",
@@ -178,6 +184,7 @@ export async function shopNode(ctx: AdminGraphqlCtx) {
 
   return {
     __typename: "Shop",
+    shopPolicies: () => policiesForShop(ctx),
     // The shop's own stable id, the one its webhooks carry (shop/domain.ts shopIdOf).
     id: adminGid("Shop", shopIdOf(ctx.orgId)),
     name: shop?.name ?? "",
@@ -283,6 +290,7 @@ export function locationNode(ctx: AdminGraphqlCtx, loc: LocationRow) {
   const countryCode = (addr.countryCode ?? addr.country ?? null)?.toUpperCase() ?? null;
   return {
     __typename: "Location",
+    ...locationDetails(ctx, loc),
     id: adminGid("Location", loc.id),
     legacyResourceId: derivedLegacyId(loc.id),
     name: loc.name,
@@ -317,10 +325,7 @@ export function locationNode(ctx: AdminGraphqlCtx, loc: LocationRow) {
   };
 }
 
-const KNOWN_ZERO_STATES = new Set(["damaged", "quality_control", "safety_stock"]);
-
 export function inventoryLevelNode(ctx: AdminGraphqlCtx, level: InventoryLevelRow, variant: VariantRow, loc: LocationRow) {
-  const available = level.onHand - level.committed - level.reserved;
   const nowIso = iso(new Date());
   return {
     __typename: "InventoryLevel",
@@ -333,13 +338,7 @@ export function inventoryLevelNode(ctx: AdminGraphqlCtx, level: InventoryLevelRo
     quantities: ({ names }: { names: string[] }) =>
       names.map((name) => {
         const k = name.toLowerCase();
-        const quantity = k === "available" ? available
-          : k === "on_hand" ? level.onHand
-          : k === "committed" ? level.committed
-          : k === "reserved" ? level.reserved
-          : k === "incoming" ? level.incoming
-          : KNOWN_ZERO_STATES.has(k) ? 0
-          : 0;
+        const quantity = levelQuantity(level, k);
         return {
           __typename: "InventoryQuantity",
           id: adminGid("InventoryQuantity", derivedLegacyId(`${level.locationId}:${variant.id}:${k}`)),
@@ -1334,6 +1333,7 @@ export function customerNode(ctx: AdminGraphqlCtx, c: CustomerRow) {
     note: c.note,
     tags: c.tags,
     taxExempt: c.taxExempt,
+    taxExemptions: ctx.canReadPii && hasPersonalData ? c.taxExemptions : [],
     verifiedEmail: c.emailVerifiedAt !== null,
     state: c.redactedAt ? "DISABLED" : "ENABLED",
     createdAt: iso(c.createdAt),
@@ -1442,6 +1442,10 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "DraftOrderLineItem": case "DraftOrder": return resolveDraftOrderNode(ctx, rawId);
     case "Blog": case "Page": case "Article": return resolveEditorialNode(ctx, rawId);
     case "Menu": case "UrlRedirect": return resolveNavigationNode(ctx, rawId);
+    case "MetafieldDefinition": return resolveMetafieldDefinitionNode(ctx, rawId);
+    case "GiftCard": return resolveGiftCardNode(ctx, rawId);
+    case "Segment": return resolveSegmentNode(ctx, rawId);
+    case "ShopPolicy": return resolveShopPolicyNode(ctx, rawId);
     case "Metaobject": return resolveMetaobjectNode(ctx, rawId);
     case "MetaobjectDefinition": return resolveMetaobjectDefinitionNode(ctx, rawId);
     case "ProductVariant": return variantById(ctx, rawId);
@@ -1563,6 +1567,7 @@ async function productValues(ctx: AdminGraphqlCtx, kind: "productTags" | "produc
 }
 
 export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
+  inventoryProperties: (_p, _args, ctx) => inventoryProperties(ctx),
   productTags: (_p, args, ctx) => productValues(ctx, "productTags", args),
   productTypes: (_p, args, ctx) => productValues(ctx, "productTypes", args),
   productVendors: (_p, args, ctx) => productValues(ctx, "productVendors", args),

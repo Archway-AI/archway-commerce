@@ -34,6 +34,17 @@ describe("owners of webhook subscriptions", () => {
     const mine = await rest("POST", "/webhooks.json", { webhook: { topic: "products/update", address: "https://app.example.com/p", format: "json" } }, appToken);
     assert.equal(mine.status, 201, JSON.stringify(mine.json));
     ownId = mine.json.webhook.id;
+    // Both installations use the same topic and URL. Each count must include only the caller's subscription.
+    for (const token of [appToken, ADMIN_TOKEN]) {
+      const response = await s.app.request("/admin/api/2026-10/graphql.json", {
+        method: "POST", headers: { "x-shopify-access-token": token, "content-type": "application/json" },
+        body: JSON.stringify({ query: `{
+          matching: webhookSubscriptionsCount(query: "topic:products/update") { count precision }
+          other: webhookSubscriptionsCount(query: "topic:orders/create") { count }
+        }` }),
+      });
+      assert.deepEqual((await response.json() as Json).data, { matching: { count: 1, precision: "EXACT" }, other: { count: 0 } });
+    }
     const again = await rest("POST", "/webhooks.json", { webhook: { topic: "products/update", address: "https://app.example.com/p", format: "json" } }, appToken);
     assert.equal(again.status, 422, "its own repeat is still refused");
     assert.deepEqual(again.json.errors.address, ["for this topic has already been taken"], "Shopify's words, without the field name in front");

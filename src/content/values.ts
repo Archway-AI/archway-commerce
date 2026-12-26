@@ -19,6 +19,7 @@ const LISTABLE = new Set([
   "product_taxonomy_value_reference",
 ]);
 const SCALARS = new Set([...LISTABLE, "multi_line_text_field", "rich_text_field", "boolean", "json", "money", "id"]);
+export const METAFIELD_TYPES = [...SCALARS, ...Array.from(LISTABLE, (type) => `list.${type}`)];
 
 /** What a reference type may point at, as Shopify gid types. */
 export const REFERENCE_TARGETS: Record<string, string[]> = {

@@ -20,7 +20,8 @@ describe("generated Admin GraphQL schema", () => {
     for (const required of ["shop", "products", "product", "collections", "orders", "order", "customers", "customer", "inventoryItems", "locations", "node"]) {
       assert.ok(q.includes(required), `missing query ${required}`);
     }
-    assert.equal(q.includes("draftOrders"), false, "unsupported root query must be pruned");
+    assert.ok(q.includes("draftOrders"), "draft orders are available to authorized callers");
+    assert.equal(q.includes("themes"), false, "unsupported root query must be pruned");
 
     const m = Object.keys(schema.getMutationType()!.getFields());
     for (const required of [

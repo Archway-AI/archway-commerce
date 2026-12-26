@@ -11,6 +11,8 @@ import { resolveTopic, SHOPIFY_ENUM } from "../events/shopify/topics.ts";
 import { topicEnum } from "../events/catalogue.ts";
 import { findSubscription, findVisibleSubscription, refuseDestinationChange, SubscriptionInvalid, subscriptionView, visibleTo } from "../events/webhooks.ts";
 import { personalFilter } from "../governance/pii.ts";
+import { countResult, type CountArgs } from "./connections.ts";
+import { evalSearch, matchDate, matchId, matchText, parseSearchQuery } from "./search.ts";
 import { once } from "./context.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { runGoverned } from "./mutations.ts";
@@ -92,6 +94,23 @@ type SubscriptionInputArgs = { uri?: string | null; format?: string | null; incl
 
 export const appQueryResolvers: Record<string, Resolver> = {
   currentAppInstallation: (_p, _a, ctx) => installationNode(ctx),
+
+  webhookSubscriptionsCount: async (_p, args: CountArgs, ctx) => {
+    const expression = parseSearchQuery(args.query);
+    const canSeeAddress = mayReadDestination(ctx);
+    const rows = await visibleSubscriptions(ctx);
+    const matches = rows.filter((row) => evalSearch(expression, row, (r, field, op, value, prefix) => {
+      switch (field) {
+        case "topic": return matchText(r.topic, value, prefix, true) || matchText(topicEnum(r.topic), value, prefix, true);
+        case "endpoint": return canSeeAddress && matchText(r.callbackUrl, value, prefix, true);
+        case "id": return matchId(r.legacyId, r.id, value, "WebhookSubscription", op);
+        case "created_at": return matchDate(r.createdAt, op, value);
+        case "updated_at": return matchDate(r.updatedAt, op, value);
+        default: return false;
+      }
+    }, (r, value, prefix) => matchText(r.topic, value, prefix) || (canSeeAddress && matchText(r.callbackUrl, value, prefix))));
+    return countResult(matches.length, args);
+  },
 
   webhookSubscriptions: async (_p, args: PageArgs & { topics?: string[] | null; uri?: string | null; format?: string | null }, ctx) => {
     let rows = await visibleSubscriptions(ctx);

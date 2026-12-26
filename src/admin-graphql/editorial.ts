@@ -1,21 +1,21 @@
 // Admin content reads include drafts. The storefront applies its own publication policy.
-import { and, eq, not, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, eq, not, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { pageInput, required, UserError } from "../admin/input.ts";
 import { articleBlogJoin, publicPage } from "../catalog/editorial-query.ts";
 import { articleInput, articlePatch, blogInput, blogPatch, redirectOptions, updateFields } from "../content/editorial.ts";
-import { articles, blogs, metafields, pages } from "../db/schema.ts";
+import { articles, blogs, pages } from "../db/schema.ts";
 import { gid, iso } from "../format.ts";
 import type { ActionName } from "../governance/actions.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import type { Params } from "../governance/port.ts";
 import { shownBody } from "../governance/run.ts";
-import { metafieldNode } from "./catalog-metafield-query.ts";
+import { merchantMetafields } from "./merchant-metafields.ts";
 import { countResult, type CountArgs, type SearchPageArgs } from "./connections.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
-import { checkInputSize, encodeAdminCursor, paginate, paginateInSql, type PageArgs, type PageSort } from "./paging.ts";
+import { encodeAdminCursor, paginate, paginateInSql, type PageArgs, type PageSort } from "./paging.ts";
 import { anyTextMatches, dateMatches, idMatches, searchInSql, tagMatches, textMatches } from "./sql-search.ts";
 import { translationQueryResolvers } from "./translations.ts";
 
@@ -38,28 +38,10 @@ function byId(ctx: AdminGraphqlCtx, kind: Kind, id: string) {
 function fields(ctx: AdminGraphqlCtx, kind: Kind, row: Row) {
   const id = gid(kind, row.legacyId);
   const ownerType = { Article: "ARTICLE", Blog: "BLOG", Page: "PAGE" } as const;
-  // No app owner mapping exists for these resources. Exclude app-reserved namespaces even in direct lookups.
-  const scope = and(eq(metafields.orgId, ctx.orgId), eq(metafields.ownerType, ownerType[kind]), eq(metafields.ownerId, row.id),
-    sql`${metafields.namespace} not like 'app--%' and ${metafields.namespace} not like '$app%'`)!;
   return {
     __typename: kind, id, title: row.title, handle: row.handle, createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt),
     defaultCursor: encodeAdminCursor(kind, String(row.legacyId)),
-    metafield: async ({ namespace, key }: { namespace?: string | null; key: string }) => {
-      if (!namespace) return null;
-      const [field] = await ctx.db.select().from(metafields).where(and(scope, eq(metafields.namespace, namespace), eq(metafields.key, key)));
-      return field ? metafieldNode(field) : null;
-    },
-    metafields: (args: PageArgs & { namespace?: string | null; keys?: string[] | null }) => {
-      if (args.keys != null) checkInputSize("keys", args.keys.length);
-      const keys = args.keys?.map((value) => {
-        const at = value.indexOf(".");
-        if (at < 1) invalid("Metafield keys must be qualified by namespace.");
-        return and(eq(metafields.namespace, value.slice(0, at)), eq(metafields.key, value.slice(at + 1)));
-      });
-      const filter = and(scope, args.namespace == null ? undefined : eq(metafields.namespace, args.namespace),
-        keys ? or(...keys) ?? sql`false` : undefined);
-      return paginateInSql(ctx.db, metafields, "Metafield", scope, filter, { columns: [metafields.legacyId] }, args, metafieldNode);
-    },
+    ...merchantMetafields(ctx, ownerType[kind], row.id),
     translations: async (args: { locale: string; marketId?: string | null }) => {
       const resource = await translationQueryResolvers.translatableResource(null, { resourceId: id }, ctx) as
         { translations: (input: typeof args) => Promise<unknown[]> } | null;
@@ -240,7 +222,7 @@ function prepare(kind: Kind, operation: Operation, body: Params, args: Input): A
       return "cm.page.create";
     }
     if (page.published === false) return "cm.content.unpublish";
-    if (page.published === true || page.publishDate !== undefined) return "cm.content.publish";
+    if (page.published === true || page.publishDate != null) return "cm.content.publish";
     return "cm.page.update";
   }
   if (kind === "Article") {
@@ -283,6 +265,9 @@ async function target(ctx: AdminGraphqlCtx, kind: Kind, id: string, action: Acti
   // take a live page offline under the less restrictive publish policy.
   if (action === "cm.content.publish" && row.live && typeof body.publishDate === "string" && new Date(body.publishDate) > new Date()) {
     throw new UserError(400, "Unpublish the live page before scheduling it", { field: "publishDate", code: "INVALID_PUBLISH_DATE" });
+  }
+  if (action === "cm.content.publish" && !row.live && body.isPublished === true && body.publishDate === undefined) {
+    body.publishDate = null;
   }
   return { id: row.id, expectedVersion: row.expectedVersion };
 }
@@ -336,7 +321,6 @@ function mutation(kind: Kind, operation: Operation): Resolver {
       if (!ran.ok) return failed(ran.userErrors);
       const saved = shownBody(ran.result) as { id: string; legacyId: number };
       if (deleting) return { [result]: gid(kind, saved.legacyId), userErrors: [] };
-      if (kind === "Blog") ctx.memo.delete(`editorial-blog:${saved.id}`);
       return { [result]: await readNode(ctx, kind, gid(kind, saved.id)), userErrors: [] };
     } catch (error) {
       const errors = mapWriteError(error, field, allowedCodes, fallbackCode);

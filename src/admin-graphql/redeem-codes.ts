@@ -11,6 +11,8 @@ import { WriteError } from "../admin/input.ts";
 import { discountCodes, discountRedeemCodes } from "../db/schema.ts";
 import type { BulkCodeResult } from "../db/schema.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
+import { countResult, type CountArgs } from "./connections.ts";
+import { idMatches, numberMatches, searchInSql, textMatches } from "./sql-search.ts";
 import { discountNodeOf } from "./discount-metafields.ts";
 import { adminGid, parseTypedGid } from "./gids.ts";
 import type { GenericUserError } from "./mutations.ts";
@@ -194,6 +196,33 @@ export const redeemCodeMutationResolvers = {
 };
 
 export const redeemCodeQueryResolvers = {
+  discountCodesCount: async (_parent: unknown, args: CountArgs, ctx: AdminGraphqlCtx) => {
+    const { limit = 10_000 } = args;
+    if (limit != null && limit < 0) throw new GraphQLError("Count limit must be non-negative.", { extensions: { code: "BAD_USER_INPUT" } });
+    const code = sql`c.code`;
+    const filter = searchInSql(args.query, (field, op, value, prefix) => {
+      switch (field) {
+        case "id": return idMatches(sql`null::bigint`, sql`c.id`, value, REDEEM_CODE, op);
+        case "times_used": return numberMatches(sql`c.uses`, op, value);
+        case "code": return textMatches(code, value, prefix, true);
+        default: throw new GraphQLError("Unsupported discount code filter: " + field, { extensions: { code: "BAD_USER_INPUT" } });
+      }
+    }, (value, prefix) => textMatches(code, value, prefix));
+    // The first code belongs to the discount itself. Additional codes have independent counters.
+    const [row] = (await ctx.db.execute<{ total: number }>(sql`
+      select count(*)::int as total from (
+        select 1 from (
+          select d.id, d.code, d.used_count + coalesce((
+            select sum(s.used_count) from base.cm__discount_code_use_shards s
+            where s.org_id = d.org_id and s.discount_id = d.id
+          ), 0) as uses
+          from base.cm__discount_codes d where d.org_id = ${ctx.orgId} and d.code is not null
+          union all
+          select id, code, used_count from base.cm__discount_redeem_codes where org_id = ${ctx.orgId}
+        ) c where ${filter ?? sql`true`} limit ${limit == null ? null : limit + 1}
+      ) matches`)).rows;
+    return countResult(row.total, args);
+  },
   async discountRedeemCodeBulkCreation(_parent: unknown, { id }: { id: string }, ctx: AdminGraphqlCtx) {
     const parsed = parseTypedGid(id, "DiscountRedeemCodeBulkCreation");
     if (parsed?.kind !== "uuid") return null;

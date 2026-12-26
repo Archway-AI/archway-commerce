@@ -52,12 +52,12 @@ const FAMILIES: readonly Family[] = [
   { resource: "fulfillment_constraint_rules", support: "recorded", note: "Fulfillment constraint rules." },
   { resource: "fulfillments", support: "api", note: "Fulfillment services: an app registers, changes and removes a fulfillment service and its location (fulfillmentServiceCreate)." },
   { resource: "gift_card_transactions", support: "recorded", note: "Gift card credits and debits." },
-  { resource: "gift_cards", support: "webhooks", note: "Gift cards." },
+  { resource: "gift_cards", support: "api", note: "Gift cards." },
   { resource: "inventory", support: "api", note: "Inventory items, levels and quantity changes." },
   { resource: "inventory_shipments", support: "webhooks", note: "Inventory shipments: the inventory_shipments/* webhook topics." },
   { resource: "inventory_shipments_received_items", support: "webhooks", note: "Received items on inventory shipments: the inventory_shipments/receive webhook topic." },
   { resource: "inventory_transfers", support: "webhooks", note: "Inventory transfers." },
-  { resource: "legal_policies", support: "recorded", note: "Shop policies." },
+  { resource: "legal_policies", support: "api", note: "Shop policies." },
   { resource: "locales", support: "api", note: "Shop locale reads." },
   { resource: "locations", support: "api", note: "Locations." },
   { resource: "marketing_events", support: "recorded", note: "Marketing events and activities." },
@@ -357,17 +357,25 @@ const METAFIELD_OWNER_NEEDS: Readonly<Record<string, readonly string[]>> = {
   PRODUCT: PRODUCTS, PRODUCTVARIANT: PRODUCTS, COLLECTION: PRODUCTS, ORDER: ["write_orders"], CUSTOMER: ["write_customers"],
 };
 
+const CONTENT_OWNERS: ReadonlySet<string> = new Set(["PAGE", "BLOG", "ARTICLE"]);
+
+function metafieldWriteScopes(ownerType: unknown, allowContent: boolean) {
+  if (typeof ownerType !== "string") return null;
+  if (allowContent && CONTENT_OWNERS.has(ownerType)) return CONTENT;
+  return Object.hasOwn(METAFIELD_OWNER_NEEDS, ownerType) ? METAFIELD_OWNER_NEEDS[ownerType] : null;
+}
+
 /**
  * What an app needs to run `action` with `params`, as groups that must all be met; any one scope of a group meets it. `null` when an app may never run it.
  * A metafieldsSet batch needs the scope of every kind of owner it writes: an order's and a product's together need write_orders and write_products.
  */
 export function actionNeedsAll(action: string, params: Record<string, unknown> = {}): readonly (readonly string[])[] | null {
-  if (action === "cm.metafield.set") {
+  if (action === "cm.metafield.set" || action === "cm.metafield.delete") {
     const inputs = (params.body as { metafields?: unknown } | undefined)?.metafields;
     if (!Array.isArray(inputs) || !inputs.length) return null;
     const groups = new Map<string, readonly string[]>();
     for (const input of inputs) {
-      const need = typeof input?.ownerType === "string" && Object.hasOwn(METAFIELD_OWNER_NEEDS, input.ownerType) ? METAFIELD_OWNER_NEEDS[input.ownerType] : undefined;
+      const need = metafieldWriteScopes(input?.ownerType, action === "cm.metafield.delete");
       if (!need) return null;
       groups.set(need.join(" "), need);
     }
@@ -380,9 +388,12 @@ export function actionNeedsAll(action: string, params: Record<string, unknown> =
 /** What an app needs to run `action` with `params`; `null` when an app may never run it, or (a mixed metafieldsSet batch) when one scope cannot say it: see actionNeedsAll. */
 export function actionNeeds(action: string, params: Record<string, unknown> = {}): readonly string[] | null {
   if (action === "cm.order.cancel" && (params.body as { cancelSubscription?: unknown } | undefined)?.cancelSubscription === true) return null;
-  if (action === "cm.metafield.set") {
+  if (action === "cm.metafield.set" || action === "cm.metafield.delete") {
     const groups = actionNeedsAll(action, params);
     return groups?.length === 1 ? groups[0] : null;
+  }
+  if (action.startsWith("cm.metafield_definition.") && ["create", "update", "pin", "unpin", "delete"].includes(action.split(".")[2]!)) {
+    return metafieldWriteScopes((params.body as { ownerType?: unknown } | undefined)?.ownerType, true);
   }
   if (action in ACTION_NEEDS_EXCEPT) return ACTION_NEEDS_EXCEPT[action]!;
   if (action === "cm.tags.bulk_update") {

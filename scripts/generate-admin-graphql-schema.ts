@@ -7,6 +7,9 @@
 //   node scripts/generate-admin-graphql-schema.ts --input /tmp/shopify-admin-2026-10-full.json
 //   node scripts/generate-admin-graphql-schema.ts                 # fetches shopify.dev proxy live
 //   node scripts/generate-admin-graphql-schema.ts --input ... --check
+import { metafieldDefinitionFields, metafieldDefinitionInputs } from "./metafield-definitions-contract.ts";
+import { locationFields, locationInputs } from "./locations-contract.ts";
+import { giftCardFields, giftCardInputs } from "./gift-cards-contract.ts";
 import { editorialFields, editorialInputs } from "./editorial-contract.ts";
 import { draftOrderFields, draftOrderInputs } from "./draft-orders-contract.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -20,10 +23,19 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 
 /** Explicit field allowlists for root and domain types. Connection, Edge, Input, Enum, Scalar and small value types keep their fields. */
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
+  ...metafieldDefinitionFields,
+  ...giftCardFields,
   ...editorialFields,
   ...draftOrderFields,
   Menu: ["handle", "id", "items", "title"],
+  ShopPolicy: ["id", "body", "title", "url", "type"],
   QueryRoot: [
+    "inventoryProperties",
+    "webhookSubscriptionsCount", "discountCodesCount", "translatableResources", "availableLocales",
+    "segment", "segments", "segmentsCount",
+    "giftCard", "giftCards", "giftCardsCount",
+    "locationByIdentifier", "collectionByIdentifier", "orderByIdentifier", "customerByIdentifier", "productVariantByIdentifier",
+    "metafieldDefinition", "metafieldDefinitions", "metafieldDefinitionTypes",
     "article", "articleAuthors", "articleTags", "articles", "blog", "blogs", "blogsCount", "page", "pages", "pagesCount",
     "draftOrder", "draftOrders", "draftOrdersCount", "menu", "menus", "urlRedirect", "urlRedirects", "urlRedirectsCount",
     "productTags", "productTypes", "productVendors",
@@ -66,6 +78,14 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   TranslatableResource: ["resourceId", "translatableContent", "translations"],
   Translation: ["key", "locale", "outdated", "updatedAt", "value"],
   Mutation: [
+    "shopPolicyUpdate",
+    "segmentCreate", "segmentDelete", "segmentUpdate",
+    "giftCardUpdate", "giftCardDeactivate", "collectionDelete",
+    "locationAdd", "locationEdit", "locationActivate", "locationDeactivate",
+    "customerAddressCreate", "customerAddressUpdate", "customerAddressDelete", "customerUpdateDefaultAddress",
+    "customerAddTaxExemptions", "customerRemoveTaxExemptions", "customerReplaceTaxExemptions", "metafieldDefinitionCreate",
+    "metafieldDefinitionUpdate", "metafieldDefinitionDelete", "metafieldDefinitionPin", "metafieldDefinitionUnpin",
+    "metafieldsDelete",
     "articleCreate", "articleUpdate", "articleDelete", "pageCreate", "pageUpdate", "pageDelete", "blogCreate", "blogUpdate", "blogDelete",
     "draftOrderCreate", "draftOrderUpdate", "draftOrderDelete",
     "menuCreate", "menuUpdate", "menuDelete", "urlRedirectCreate", "urlRedirectUpdate", "urlRedirectDelete",
@@ -109,6 +129,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   WebhookEventBridgeEndpoint: ["arn"],
   WebhookPubSubEndpoint: ["pubSubProject", "pubSubTopic"],
   Shop: [
+    "shopPolicies",
     "id", "name", "email", "contactEmail", "myshopifyDomain", "primaryDomain", "url",
     "currencyCode", "currencyFormats", "ianaTimezone", "billingAddress", "description",
     "createdAt", "updatedAt",
@@ -193,7 +214,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Customer: [
     "id", "legacyResourceId", "firstName", "lastName", "displayName",
     "defaultEmailAddress", "defaultPhoneNumber", "email", "phone", "note", "tags",
-    "taxExempt", "verifiedEmail", "state", "createdAt", "updatedAt",
+    "taxExempt", "taxExemptions", "verifiedEmail", "state", "createdAt", "updatedAt",
     "defaultAddress", "addresses", "addressesV2", "orders", "numberOfOrders", "amountSpent",
     "emailMarketingConsent",
     // CORE-SUB-1: the customer's saved cards and subscription contracts.
@@ -213,7 +234,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   InventoryLevel: ["id", "createdAt", "updatedAt", "location", "item", "quantities", "canDeactivate"],
   InventoryAdjustmentGroup: ["id", "createdAt", "reason", "referenceDocumentUri", "changes"],
   InventoryChange: ["delta", "item", "ledgerDocumentUri", "location", "name", "quantityAfterChange"],
-  Location: ["id", "legacyResourceId", "name", "isActive", "fulfillsOnlineOrders", "address", "inventoryLevels"],
+  ...locationFields,
   LocationAddress: ["address1", "address2", "city", "country", "countryCode", "phone", "province", "provinceCode", "zip", "formatted"],
   DiscountCodeNode: ["id", "codeDiscount"],
   DiscountCodeBasic: [
@@ -326,6 +347,10 @@ function allowedFields(type: IntrospectionObjectType | IntrospectionInterfaceTyp
 // Exclude unsupported writes before following input references, so validation rejects
 // a mixed request as a whole instead of applying just the fields we understand.
 const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
+  ...metafieldDefinitionInputs,
+  OrderIdentifierInput: ["id"],
+  ...locationInputs,
+  ...giftCardInputs,
   ...editorialInputs,
   ...draftOrderInputs,
   MetaobjectAccessInput: ["storefront"],
@@ -395,6 +420,9 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
       Object.assign(copy, { fields: structuredClone(allowedFields(t) as IntrospectionField[]) });
     }
     if (copy.kind === "INPUT_OBJECT") Object.assign(copy, { inputFields: supportedInputs(copy) });
+    if (copy.kind === "ENUM" && copy.name === "TranslatableResourceType") {
+      Object.assign(copy, { enumValues: copy.enumValues.filter((v) => !v.isDeprecated) });
+    }
     kept.set(copy.name, copy);
   }
 
@@ -412,6 +440,10 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   }
   for (const enumName of [
     "ArticleCreateUserErrorCode", "ArticleUpdateUserErrorCode", "ArticleDeleteUserErrorCode", "PageCreateUserErrorCode", "PageUpdateUserErrorCode", "PageDeleteUserErrorCode", "BlogCreateUserErrorCode", "BlogUpdateUserErrorCode", "BlogDeleteUserErrorCode",
+    "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",
+    "MetafieldDefinitionPinUserErrorCode", "MetafieldDefinitionUnpinUserErrorCode",
+    "LocationAddUserErrorCode", "LocationEditUserErrorCode", "LocationActivateUserErrorCode", "LocationDeactivateUserErrorCode",
+    "ShopPolicyErrorCode", "GiftCardDeactivateUserErrorCode",
     "MenuCreateUserErrorCode", "MenuUpdateUserErrorCode", "MenuDeleteUserErrorCode", "UrlRedirectErrorCode",
     "InventoryAdjustQuantitiesUserErrorCode", "InventoryMoveQuantitiesUserErrorCode",
     "ProductVariantsBulkUpdateUserErrorCode", "InventorySetQuantitiesUserErrorCode",

@@ -29,6 +29,8 @@ export type Write = <Result>(
 const body = (p: Params) => object(p.body ?? {}, "body");
 const text = (p: Params, name: string) => p[name] as string;
 const version = (p: Params) => p.expectedVersion as number;
+// GraphQL supplies the owner whose scope was checked. Older native requests have no owner in their parameters.
+const definitionOwner = (p: Params) => body(p).ownerType as string | undefined;
 
 /** Standalone metafield writes also announce a change to their location. Inline location writes queue their own event. */
 async function notifyLocations(tx: Tx, orgId: string, fields: { ownerType: string; ownerId: string }[]) {
@@ -65,10 +67,10 @@ export function contentExecutors(write: Write): Executors {
     "cm.redirect.delete": write(200, (tx, org, p) => deleteRedirect(tx, org, text(p, "id"), version(p))),
 
     "cm.metafield_definition.create": write(201, (tx, org, p) => createMetafieldDefinition(tx, org, metafieldDefinitionInput(body(p)))),
-    "cm.metafield_definition.update": write(200, (tx, org, p) => updateMetafieldDefinition(tx, org, text(p, "id"), version(p), metafieldDefinitionInput(body(p)))),
-    "cm.metafield_definition.delete": write(200, (tx, org, p) => deleteMetafieldDefinition(tx, org, text(p, "id"), version(p), p.deleteValues === true)),
-    "cm.metafield_definition.pin": write(200, (tx, org, p) => setDefinitionPinned(tx, org, text(p, "id"), version(p), true)),
-    "cm.metafield_definition.unpin": write(200, (tx, org, p) => setDefinitionPinned(tx, org, text(p, "id"), version(p), false)),
+    "cm.metafield_definition.update": write(200, (tx, org, p) => updateMetafieldDefinition(tx, org, text(p, "id"), version(p), metafieldDefinitionInput(body(p)), definitionOwner(p))),
+    "cm.metafield_definition.delete": write(200, (tx, org, p) => deleteMetafieldDefinition(tx, org, text(p, "id"), version(p), p.deleteValues === true, definitionOwner(p))),
+    "cm.metafield_definition.pin": write(200, (tx, org, p) => setDefinitionPinned(tx, org, text(p, "id"), version(p), true, definitionOwner(p))),
+    "cm.metafield_definition.unpin": write(200, (tx, org, p) => setDefinitionPinned(tx, org, text(p, "id"), version(p), false, definitionOwner(p))),
     "cm.metafield.set": write(200, async (tx, org, p) => {
       const result = await setMetafields(tx, org, governedMetafieldInputs(org, body(p)));
       await notifyLocations(tx, org, result.metafields);
@@ -85,8 +87,8 @@ export function contentExecutors(write: Write): Executors {
         once: result,
       };
     }),
-    "cm.metafield.delete": write(200, async (tx, org, p) => {
-      const result = await deleteMetafields(tx, org, restDeleteMetafieldInputs(body(p)));
+    "cm.metafield.delete": write(200, async (tx, org, p, _requestId, actor) => {
+      const result = await deleteMetafields(tx, org, restDeleteMetafieldInputs(body(p)), !!actor.app || p.graphqlDigest !== undefined);
       await notifyLocations(tx, org, result.deleted);
       return result;
     }),

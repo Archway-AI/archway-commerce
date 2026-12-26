@@ -82,6 +82,12 @@ describe("Admin navigation and catalog values", () => {
     assert.equal(edited.menu.handle, "navigation");
     assert.ok((await gql(updateMenu, { id, items: [moved, moved] })).menuUpdate.userErrors.length);
     assert.ok((await gql(updateMenu, { id, items: [{ ...moved, id: gid("MenuItem", 999999) }] })).menuUpdate.userErrors.length);
+    for (const bad of [
+      { ...product, resourceId: "gid://shopify/Product/99999999999999999999" },
+      { ...product, type: "SHOP_POLICY" },
+    ]) {
+      assert.ok((await gql(updateMenu, { id, items: [bad] })).menuUpdate.userErrors.length);
+    }
     const deep = { ...home, items: [{ ...home, items: [{ ...home, items: [home] }] }] };
     assert.equal((await gql(updateMenu, { id, items: [deep] })).menuUpdate.userErrors[0].code, "NESTING_TOO_DEEP");
     const current = await gql(`query($id: ID!) {
@@ -132,6 +138,27 @@ describe("Admin navigation and catalog values", () => {
     assert.equal(deleted.urlRedirectDelete.deletedUrlRedirectId, id);
     assert.deepEqual(await gql(remove, { id }, navigation, "nav-delete"), deleted);
     assert.equal((await gql(remove, { id })).urlRedirectDelete.userErrors[0].code, "DOES_NOT_EXIST");
+  });
+
+  test("shop policies use scoped merchant writes, sanitize rich text and expose the saved node", async () => {
+    const update = `mutation($body: String!) {
+      shopPolicyUpdate(shopPolicy: { type: SHIPPING_POLICY, body: $body }) {
+        shopPolicy { id type title body url } ${errors}
+      }
+    }`;
+    const variables = { body: "<p>Ships Friday</p><script>forbidden()</script>" };
+    assert.equal((await post(update, variables, navigation)).errors[0].extensions.code, "ACCESS_DENIED");
+    const saved = (await gql(update, variables, ADMIN_TOKEN, "nav-policy")).shopPolicyUpdate;
+    assert.deepEqual(saved.userErrors, []);
+    const { id, body, url } = saved.shopPolicy;
+    assert.equal(body, "<p>Ships Friday</p>");
+    assert.match(url, /\/policies\/shipping-policy$/);
+    const query = "query($id: ID!) { node(id: $id) { ... on ShopPolicy { body } } shop { shopPolicies { id } } }";
+    const read = await gql(query, { id }, ADMIN_TOKEN);
+    assert.equal(read.node.body, body);
+    assert.ok(read.shop.shopPolicies.some((p: Json) => p.id === id));
+    assert.equal((await gql(query, { id }, outsider)).node, null);
+    assert.equal((await gql(update, { body: "" }, ADMIN_TOKEN)).shopPolicyUpdate.shopPolicy, null);
   });
 
   test("catalog values are distinct, scoped and cursor-paged", async () => {

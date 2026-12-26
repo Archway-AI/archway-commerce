@@ -1,7 +1,11 @@
+import { eq } from "drizzle-orm";
+import { GraphQLError, isEnumType } from "graphql";
+import { articles, collections, pages, products, shopPolicies } from "../db/schema.ts";
 import { readMarkets } from "../markets/store.ts";
+import { loadStorefrontSchema } from "../schema.ts";
 import { canonicalLocale, primaryLocale, readSources, translationsByResource, type TranslatableResourceType } from "../translations/store.ts";
 import { adminGid, legacyIdFromString, parseAdminGid } from "./gids.ts";
-import { checkInputSize, paginate, type PageArgs } from "./paging.ts";
+import { checkInputSize, connection, paginate, paginateInSql, type PageArgs } from "./paging.ts";
 import { runGoverned } from "./mutations.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 
@@ -9,6 +13,20 @@ type Resolvers = Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCt
 
 const marketsOf = (ctx: AdminGraphqlCtx) => once(ctx, "translation-markets", () => readMarkets(ctx.db, ctx.orgId));
 const languageNames = new Intl.DisplayNames(["en"], { type: "language" });
+let available: { isoCode: string; name: string }[] | undefined;
+
+function availableLocales() {
+  if (available) return available;
+  const languages = loadStorefrontSchema().getType("LanguageCode");
+  if (!isEnumType(languages)) throw new Error("Storefront schema is missing LanguageCode");
+  // Markets store base language codes. A regional tag would lose its region on write.
+  available = languages.getValues().flatMap(({ name, deprecationReason }) => {
+    const isoCode = canonicalLocale(name);
+    if (deprecationReason != null || isoCode !== name.toLowerCase()) return [];
+    return [{ isoCode, name: languageNames.of(isoCode) ?? isoCode }];
+  });
+  return available;
+}
 
 async function shopLocales(ctx: AdminGraphqlCtx, published?: boolean | null) {
   const markets = await marketsOf(ctx);
@@ -80,8 +98,30 @@ async function resourceNodes(ctx: AdminGraphqlCtx, ids: string[]) {
   return [...keys.keys()].flatMap((id) => found.get(id) ?? []);
 }
 
+const listSources = {
+  PRODUCT: ["Product", products],
+  COLLECTION: ["Collection", collections],
+  PAGE: ["Page", pages],
+  ARTICLE: ["Article", articles],
+  SHOP_POLICY: ["ShopPolicy", shopPolicies],
+} as const;
+
+async function translatableResources(ctx: AdminGraphqlCtx, args: PageArgs & { resourceType: string }) {
+  const source = listSources[args.resourceType as keyof typeof listSources];
+  if (!source) throw new GraphQLError(`Translations for ${args.resourceType} are unavailable.`, { extensions: { code: "BAD_USER_INPUT" } });
+  const [name, table] = source;
+  const kind = `TranslatableResource:${args.resourceType}`;
+  const scope = eq(table.orgId, ctx.orgId);
+  const page = await paginateInSql(ctx.db, table, kind, scope, scope, { columns: [table.legacyId] }, args, (row) => adminGid(name, row.legacyId));
+  const nodes = await resourceNodes(ctx, page.nodes);
+  return connection(kind, nodes, (node) => parseAdminGid(node.resourceId)!.id, (node) => node,
+    page.pageInfo.hasNextPage, page.pageInfo.hasPreviousPage);
+}
+
 export const translationQueryResolvers: Resolvers = {
+  availableLocales,
   shopLocales: (_p, { published }, ctx) => shopLocales(ctx, published),
+  translatableResources: (_p, args, ctx) => translatableResources(ctx, args),
   translatableResource: async (_p, { resourceId }, ctx) => (await resourceNodes(ctx, [resourceId]))[0] ?? null,
   translatableResourcesByIds: async (_p, args: PageArgs & { resourceIds: string[] }, ctx) =>
     paginate("TranslatableResource", await resourceNodes(ctx, args.resourceIds), (r) => r.resourceId, args),

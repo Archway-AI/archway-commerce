@@ -1003,16 +1003,16 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       assert.deepEqual(body.errors[0].path, ["query", "shop", "noSuchField"]);
       assert.deepEqual(body.errors[0].extensions, { code: "undefinedField", typeName: "Shop", fieldName: "noSuchField" });
 
-      // Pruned root query (draftOrders) also returns Shopify's undefinedField shape.
+      // Pruned root query (themes) also returns Shopify's undefinedField shape.
       const pruned = await app.request(`/admin/api/${API_VERSION}/graphql.json`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-shopify-access-token": ownerKey.key },
-        body: JSON.stringify({ query: "{ draftOrders(first: 1) { nodes { id } } }" }),
+        body: JSON.stringify({ query: "{ themes(first: 1) { nodes { id } } }" }),
       });
       const prunedBody = await pruned.json() as Json;
       assert.equal(prunedBody.errors[0].extensions.code, "undefinedField");
       assert.equal(prunedBody.errors[0].extensions.typeName, "QueryRoot");
-      assert.equal(prunedBody.errors[0].extensions.fieldName, "draftOrders");
+      assert.equal(prunedBody.errors[0].extensions.fieldName, "themes");
     });
 
     test("level 0 policy denies writes with GOVERNANCE_DENIED and X-Archway-Approval forces approval", async () => {

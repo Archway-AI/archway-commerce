@@ -558,6 +558,16 @@ input CollectionCreateSubCollectionsSourceInput {
   collectionIds: [ID!]!
 }
 
+input CollectionDeleteInput {
+  id: ID!
+}
+
+type CollectionDeletePayload {
+  deletedCollectionId: ID
+  shop: Shop!
+  userErrors: [UserError!]!
+}
+
 type CollectionEdge {
   cursor: String!
   node: Collection!
@@ -565,6 +575,12 @@ type CollectionEdge {
 
 input CollectionExclusionProductSelectionInput {
   productId: ID!
+}
+
+input CollectionIdentifierInput {
+  id: ID
+  customId: UniqueMetafieldValueInput
+  handle: String
 }
 
 input CollectionInclusionProductSelectionInput {
@@ -1660,8 +1676,29 @@ type Customer implements Node {
   subscriptionContracts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionContractConnection!
   tags: [String!]!
   taxExempt: Boolean!
+  taxExemptions: [TaxExemption!]!
   updatedAt: DateTime!
   verifiedEmail: Boolean!
+}
+
+type CustomerAddTaxExemptionsPayload {
+  customer: Customer
+  userErrors: [UserError!]!
+}
+
+type CustomerAddressCreatePayload {
+  address: MailingAddress
+  userErrors: [UserError!]!
+}
+
+type CustomerAddressDeletePayload {
+  deletedAddressId: ID
+  userErrors: [UserError!]!
+}
+
+type CustomerAddressUpdatePayload {
+  address: MailingAddress
+  userErrors: [UserError!]!
 }
 
 type CustomerConnection {
@@ -1728,6 +1765,13 @@ enum CustomerEmailMarketingState {
   UNSUBSCRIBED
   REDACTED
   INVALID
+}
+
+input CustomerIdentifierInput {
+  id: ID
+  customId: UniqueMetafieldValueInput
+  emailAddress: String
+  phoneNumber: String
 }
 
 input CustomerInput {
@@ -1819,6 +1863,16 @@ type CustomerPhoneNumber {
   phoneNumber: String!
 }
 
+type CustomerRemoveTaxExemptionsPayload {
+  customer: Customer
+  userErrors: [UserError!]!
+}
+
+type CustomerReplaceTaxExemptionsPayload {
+  customer: Customer
+  userErrors: [UserError!]!
+}
+
 input CustomerSmsMarketingConsentInput {
   marketingOptInLevel: CustomerMarketingOptInLevel
   marketingState: CustomerSmsMarketingState!
@@ -1850,10 +1904,17 @@ enum CustomerState {
   INVITED
 }
 
+type CustomerUpdateDefaultAddressPayload {
+  customer: Customer
+  userErrors: [UserError!]!
+}
+
 type CustomerUpdatePayload {
   customer: Customer
   userErrors: [UserError!]!
 }
+
+scalar Date
 
 scalar DateTime
 
@@ -2694,6 +2755,80 @@ input FulfillmentTrackingInput {
   urls: [URL!]
 }
 
+type GiftCard implements Node {
+  balance: MoneyV2!
+  createdAt: DateTime!
+  crossCurrencyRedemptionStrategy: GiftCardCrossCurrencyRedemptionStrategy!
+  deactivatedAt: DateTime
+  enabled: Boolean!
+  expiresOn: Date
+  id: ID!
+  initialValue: MoneyV2!
+  isRedeemable: Boolean!
+  lastCharacters: String!
+  maskedCode: String!
+  note: String
+  order: Order
+  updatedAt: DateTime!
+}
+
+type GiftCardConnection {
+  edges: [GiftCardEdge!]!
+  nodes: [GiftCard!]!
+  pageInfo: PageInfo!
+}
+
+enum GiftCardCrossCurrencyRedemptionStrategy {
+  NONE
+  MARKET_FX
+  SPOT_FX
+}
+
+type GiftCardDeactivatePayload {
+  giftCard: GiftCard
+  userErrors: [GiftCardDeactivateUserError!]!
+}
+
+type GiftCardDeactivateUserError {
+  code: GiftCardDeactivateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum GiftCardDeactivateUserErrorCode {
+  GIFT_CARD_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type GiftCardEdge {
+  cursor: String!
+  node: GiftCard!
+}
+
+enum GiftCardSortKeys {
+  AMOUNT_SPENT
+  BALANCE
+  CODE
+  CREATED_AT
+  CUSTOMER_NAME
+  DISABLED_AT
+  EXPIRES_ON
+  ID
+  INITIAL_VALUE
+  UPDATED_AT
+}
+
+input GiftCardUpdateInput {
+  note: String
+  expiresOn: Date
+}
+
+type GiftCardUpdatePayload {
+  giftCard: GiftCard
+  userErrors: [UserError!]!
+}
+
 scalar HTML
 
 input HasMetafieldsMetafieldIdentifierInput {
@@ -2940,6 +3075,10 @@ input InventoryMoveQuantityTerminalInput {
   changeFromQuantity: Int
 }
 
+type InventoryProperties {
+  quantityNames: [InventoryQuantityName!]!
+}
+
 type InventoryQuantity implements Node {
   id: ID!
   name: String!
@@ -2952,6 +3091,14 @@ input InventoryQuantityInput {
   locationId: ID!
   quantity: Int!
   changeFromQuantity: Int
+}
+
+type InventoryQuantityName {
+  belongsTo: [String!]!
+  comprises: [String!]!
+  displayName: String
+  isInUse: Boolean!
+  name: String!
 }
 
 input InventorySetQuantitiesInput {
@@ -3051,6 +3198,11 @@ input LinkedMetafieldCreateInput {
   values: [String!]
 }
 
+type Locale {
+  isoCode: String!
+  name: String!
+}
+
 enum LocalizableContentType {
   JSON_STRING
   JSON
@@ -3122,8 +3274,83 @@ type Location implements Node {
   id: ID!
   inventoryLevels(includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryLevelConnection!
   isActive: Boolean!
+  isFulfillmentService: Boolean!
   legacyResourceId: UnsignedInt64!
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
   name: String!
+}
+
+type LocationActivatePayload {
+  location: Location
+  locationActivateUserErrors: [LocationActivateUserError!]!
+}
+
+type LocationActivateUserError {
+  code: LocationActivateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum LocationActivateUserErrorCode {
+  GENERIC_ERROR
+  LOCATION_LIMIT
+  HAS_ONGOING_RELOCATION
+  LOCATION_NOT_FOUND
+  HAS_NON_UNIQUE_NAME
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input LocationAddAddressInput {
+  address1: String
+  address2: String
+  city: String
+  phone: String
+  zip: String
+  countryCode: CountryCode!
+  provinceCode: String
+}
+
+input LocationAddInput {
+  name: String!
+  address: LocationAddAddressInput!
+  fulfillsOnlineOrders: Boolean = true
+  metafields: [MetafieldInput!]
+}
+
+type LocationAddPayload {
+  location: Location
+  userErrors: [LocationAddUserError!]!
+}
+
+type LocationAddUserError {
+  code: LocationAddUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum LocationAddUserErrorCode {
+  INVALID
+  TOO_LONG
+  TAKEN
+  BLANK
+  INVALID_US_ZIPCODE
+  GENERIC_ERROR
+  INVALID_TYPE
+  INVALID_VALUE
+  APP_NOT_AUTHORIZED
+  UNSTRUCTURED_RESERVED_NAMESPACE
+  DISALLOWED_OWNER_TYPE
+  INCLUSION
+  PRESENT
+  TOO_SHORT
+  CAPABILITY_VIOLATION
+  INTERNAL_ERROR
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type LocationAddress {
@@ -3145,9 +3372,102 @@ type LocationConnection {
   pageInfo: PageInfo!
 }
 
+type LocationDeactivatePayload {
+  location: Location
+  locationDeactivateUserErrors: [LocationDeactivateUserError!]!
+}
+
+type LocationDeactivateUserError {
+  code: LocationDeactivateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum LocationDeactivateUserErrorCode {
+  LOCATION_NOT_FOUND
+  PERMANENTLY_BLOCKED_FROM_DEACTIVATION_ERROR
+  TEMPORARILY_BLOCKED_FROM_DEACTIVATION_ERROR
+  HAS_ACTIVE_RETAIL_SUBSCRIPTIONS
+  DESTINATION_LOCATION_IS_THE_SAME_LOCATION
+  DESTINATION_LOCATION_NOT_FOUND_OR_INACTIVE
+  DESTINATION_LOCATION_NOT_SHOPIFY_MANAGED
+  HAS_ACTIVE_INVENTORY_ERROR
+  HAS_FULFILLMENT_ORDERS_ERROR
+  HAS_INCOMING_FROM_EXTERNAL_DOCUMENT_SOURCES
+  HAS_INCOMING_MOVEMENTS_ERROR
+  HAS_OPEN_PURCHASE_ORDERS_ERROR
+  HAS_ACTIVE_TRANSFERS_ERROR
+  FAILED_TO_RELOCATE_ACTIVE_INVENTORIES
+  FAILED_TO_RELOCATE_OPEN_PURCHASE_ORDERS
+  FAILED_TO_RELOCATE_INCOMING_MOVEMENTS
+  FAILED_TO_RELOCATE_INCOMING_TRANSFERS
+  CANNOT_DISABLE_ONLINE_ORDER_FULFILLMENT
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 type LocationEdge {
   cursor: String!
   node: Location!
+}
+
+input LocationEditAddressInput {
+  address1: String
+  address2: String
+  city: String
+  phone: String
+  zip: String
+  countryCode: CountryCode
+  provinceCode: String
+}
+
+input LocationEditInput {
+  name: String
+  address: LocationEditAddressInput
+  fulfillsOnlineOrders: Boolean
+  metafields: [MetafieldInput!]
+}
+
+type LocationEditPayload {
+  location: Location
+  userErrors: [LocationEditUserError!]!
+}
+
+type LocationEditUserError {
+  code: LocationEditUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum LocationEditUserErrorCode {
+  TOO_LONG
+  BLANK
+  NOT_FOUND
+  INVALID
+  TAKEN
+  INVALID_US_ZIPCODE
+  GENERIC_ERROR
+  CANNOT_DISABLE_ONLINE_ORDER_FULFILLMENT
+  CANNOT_MODIFY_ONLINE_ORDER_FULFILLMENT_FOR_FS_LOCATION
+  INVALID_TYPE
+  INVALID_VALUE
+  APP_NOT_AUTHORIZED
+  UNSTRUCTURED_RESERVED_NAMESPACE
+  DISALLOWED_OWNER_TYPE
+  INCLUSION
+  PRESENT
+  TOO_SHORT
+  CAPABILITY_VIOLATION
+  INTERNAL_ERROR
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input LocationIdentifierInput {
+  id: ID
+  customId: UniqueMetafieldValueInput
 }
 
 enum LocationSortKeys {
@@ -3453,14 +3773,312 @@ type Metafield implements Node {
   value: String!
 }
 
+type MetafieldAccess {
+  admin: MetafieldAdminAccess
+  storefront: MetafieldStorefrontAccess
+}
+
+input MetafieldAccessInput {
+  storefront: MetafieldStorefrontAccessInput
+}
+
+input MetafieldAccessUpdateInput {
+  storefront: MetafieldStorefrontAccessInput
+}
+
+enum MetafieldAdminAccess {
+  PRIVATE
+  PUBLIC_READ
+  PUBLIC_READ_WRITE
+  MERCHANT_READ
+  MERCHANT_READ_WRITE
+}
+
+type MetafieldCapabilities {
+  cartToOrderCopyable: MetafieldCapabilityCartToOrderCopyable!
+  uniqueValues: MetafieldCapabilityUniqueValues!
+}
+
+type MetafieldCapabilityCartToOrderCopyable {
+  eligible: Boolean!
+  enabled: Boolean!
+}
+
+input MetafieldCapabilityCartToOrderCopyableInput {
+  enabled: Boolean!
+}
+
+input MetafieldCapabilityCreateInput {
+  uniqueValues: MetafieldCapabilityUniqueValuesInput
+  cartToOrderCopyable: MetafieldCapabilityCartToOrderCopyableInput
+}
+
+type MetafieldCapabilityUniqueValues {
+  eligible: Boolean!
+  enabled: Boolean!
+}
+
+input MetafieldCapabilityUniqueValuesInput {
+  enabled: Boolean!
+}
+
+input MetafieldCapabilityUpdateInput {
+  uniqueValues: MetafieldCapabilityUniqueValuesInput
+  cartToOrderCopyable: MetafieldCapabilityCartToOrderCopyableInput
+}
+
 type MetafieldConnection {
   edges: [MetafieldEdge!]!
   nodes: [Metafield!]!
   pageInfo: PageInfo!
 }
 
+type MetafieldDefinition implements Node {
+  access: MetafieldAccess!
+  capabilities: MetafieldCapabilities!
+  description: String
+  id: ID!
+  key: String!
+  metafields(validationStatus: MetafieldValidationStatus = ANY, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
+  metafieldsCount(validationStatus: MetafieldValidationStatus): Int!
+  name: String!
+  namespace: String!
+  ownerType: MetafieldOwnerType!
+  pinnedPosition: Int
+  type: MetafieldDefinitionType!
+  validations: [MetafieldDefinitionValidation!]!
+}
+
+type MetafieldDefinitionConnection {
+  edges: [MetafieldDefinitionEdge!]!
+  nodes: [MetafieldDefinition!]!
+  pageInfo: PageInfo!
+}
+
+enum MetafieldDefinitionConstraintStatus {
+  CONSTRAINED_AND_UNCONSTRAINED
+  CONSTRAINED_ONLY
+  UNCONSTRAINED_ONLY
+}
+
+input MetafieldDefinitionConstraintSubtypeIdentifier {
+  key: String!
+  value: String!
+}
+
+type MetafieldDefinitionCreatePayload {
+  createdDefinition: MetafieldDefinition
+  userErrors: [MetafieldDefinitionCreateUserError!]!
+}
+
+type MetafieldDefinitionCreateUserError {
+  code: MetafieldDefinitionCreateUserErrorCode
+  elementIndex: Int
+  elementKey: String
+  field: [String!]
+  message: String!
+}
+
+enum MetafieldDefinitionCreateUserErrorCode {
+  INVALID
+  INCLUSION
+  PRESENT
+  TAKEN
+  TOO_LONG
+  TOO_SHORT
+  BLANK
+  CAPABILITY_REQUIRED_BUT_DISABLED
+  RESOURCE_TYPE_LIMIT_EXCEEDED
+  RESOURCE_TYPE_LIMIT_EXCEEDED_BY_APP
+  LIMIT_EXCEEDED
+  INVALID_OPTION
+  DUPLICATE_OPTION
+  RESERVED_NAMESPACE_KEY
+  PINNED_LIMIT_REACHED
+  UNSTRUCTURED_ALREADY_EXISTS
+  UNSUPPORTED_PINNING
+  INVALID_CHARACTER
+  TYPE_NOT_ALLOWED_FOR_CONDITIONS
+  OWNER_TYPE_LIMIT_EXCEEDED_FOR_AUTOMATED_COLLECTIONS
+  OWNER_TYPE_LIMIT_EXCEEDED_FOR_USE_AS_ADMIN_FILTERS
+  INVALID_CONSTRAINTS
+  INVALID_INPUT_COMBINATION
+  INVALID_CAPABILITY
+  ADMIN_ACCESS_INPUT_NOT_ALLOWED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type MetafieldDefinitionDeletePayload {
+  deletedDefinition: MetafieldDefinitionIdentifier
+  deletedDefinitionId: ID
+  userErrors: [MetafieldDefinitionDeleteUserError!]!
+}
+
+type MetafieldDefinitionDeleteUserError {
+  code: MetafieldDefinitionDeleteUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum MetafieldDefinitionDeleteUserErrorCode {
+  PRESENT
+  NOT_FOUND
+  INTERNAL_ERROR
+  ID_TYPE_DELETION_ERROR
+  REFERENCE_TYPE_DELETION_ERROR
+  RESERVED_NAMESPACE_ORPHANED_METAFIELDS
+  METAFIELD_DEFINITION_IN_USE
+  APP_CONFIG_MANAGED
+  STANDARD_METAFIELD_DEFINITION_DEPENDENT_ON_APP
+  DISALLOWED_OWNER_TYPE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type MetafieldDefinitionEdge {
+  cursor: String!
+  node: MetafieldDefinition!
+}
+
+type MetafieldDefinitionIdentifier {
+  key: String!
+  namespace: String!
+  ownerType: MetafieldOwnerType!
+}
+
+input MetafieldDefinitionIdentifierInput {
+  ownerType: MetafieldOwnerType!
+  namespace: String
+  key: String!
+}
+
+input MetafieldDefinitionInput {
+  namespace: String
+  key: String!
+  name: String!
+  description: String
+  ownerType: MetafieldOwnerType!
+  type: String!
+  validations: [MetafieldDefinitionValidationInput!]
+  pin: Boolean = false
+  access: MetafieldAccessInput
+  capabilities: MetafieldCapabilityCreateInput
+}
+
+type MetafieldDefinitionPinPayload {
+  pinnedDefinition: MetafieldDefinition
+  userErrors: [MetafieldDefinitionPinUserError!]!
+}
+
+type MetafieldDefinitionPinUserError {
+  code: MetafieldDefinitionPinUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum MetafieldDefinitionPinUserErrorCode {
+  NOT_FOUND
+  PINNED_LIMIT_REACHED
+  ALREADY_PINNED
+  INTERNAL_ERROR
+  UNSUPPORTED_PINNING
+  DISALLOWED_OWNER_TYPE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+enum MetafieldDefinitionPinnedStatus {
+  ANY
+  PINNED
+  UNPINNED
+}
+
+enum MetafieldDefinitionSortKeys {
+  CREATED_AT
+  ID
+  NAME
+  PINNED_POSITION
+  RELEVANCE
+}
+
 type MetafieldDefinitionType {
   name: String!
+}
+
+type MetafieldDefinitionUnpinPayload {
+  unpinnedDefinition: MetafieldDefinition
+  userErrors: [MetafieldDefinitionUnpinUserError!]!
+}
+
+type MetafieldDefinitionUnpinUserError {
+  code: MetafieldDefinitionUnpinUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum MetafieldDefinitionUnpinUserErrorCode {
+  NOT_FOUND
+  NOT_PINNED
+  INTERNAL_ERROR
+  APP_CONFIG_MANAGED
+  DISALLOWED_OWNER_TYPE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input MetafieldDefinitionUpdateInput {
+  namespace: String
+  key: String!
+  name: String
+  description: String
+  ownerType: MetafieldOwnerType!
+  validations: [MetafieldDefinitionValidationInput!]
+  pin: Boolean
+  access: MetafieldAccessUpdateInput
+  capabilities: MetafieldCapabilityUpdateInput
+}
+
+type MetafieldDefinitionUpdatePayload {
+  updatedDefinition: MetafieldDefinition
+  userErrors: [MetafieldDefinitionUpdateUserError!]!
+}
+
+type MetafieldDefinitionUpdateUserError {
+  code: MetafieldDefinitionUpdateUserErrorCode
+  elementIndex: Int
+  elementKey: String
+  field: [String!]
+  message: String!
+}
+
+enum MetafieldDefinitionUpdateUserErrorCode {
+  PRESENT
+  TOO_LONG
+  BLANK
+  INVALID
+  NOT_FOUND
+  INVALID_INPUT
+  CAPABILITY_REQUIRED_BUT_DISABLED
+  PINNED_LIMIT_REACHED
+  INTERNAL_ERROR
+  UNSUPPORTED_PINNING
+  INVALID_OPTION
+  DUPLICATE_OPTION
+  TYPE_NOT_ALLOWED_FOR_CONDITIONS
+  METAFIELD_DEFINITION_IN_USE
+  OWNER_TYPE_LIMIT_EXCEEDED_FOR_AUTOMATED_COLLECTIONS
+  OWNER_TYPE_LIMIT_EXCEEDED_FOR_USE_AS_ADMIN_FILTERS
+  METAOBJECT_DEFINITION_CHANGED
+  DISALLOWED_OWNER_TYPE
+  INVALID_INPUT_COMBINATION
+  INVALID_CONSTRAINTS
+  INVALID_CAPABILITY
+  CAPABILITY_CANNOT_BE_DISABLED
+  ADMIN_ACCESS_INPUT_NOT_ALLOWED
+  APP_CONFIG_MANAGED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type MetafieldDefinitionValidation {
@@ -3476,6 +4094,18 @@ input MetafieldDefinitionValidationInput {
 type MetafieldEdge {
   cursor: String!
   node: Metafield!
+}
+
+type MetafieldIdentifier {
+  key: String!
+  namespace: String!
+  ownerId: ID!
+}
+
+input MetafieldIdentifierInput {
+  ownerId: ID!
+  namespace: String!
+  key: String!
 }
 
 input MetafieldInput {
@@ -3513,6 +4143,27 @@ enum MetafieldOwnerType {
   ORDER
   LOCATION
   SHOP
+}
+
+enum MetafieldStorefrontAccess {
+  PUBLIC_READ
+  NONE
+}
+
+enum MetafieldStorefrontAccessInput {
+  PUBLIC_READ
+  NONE
+}
+
+enum MetafieldValidationStatus {
+  ANY
+  VALID
+  INVALID
+}
+
+type MetafieldsDeletePayload {
+  deletedMetafields: [MetafieldIdentifier]
+  userErrors: [UserError!]!
 }
 
 input MetafieldsSetInput {
@@ -3878,9 +4529,17 @@ type Mutation {
   bulkOperationRunMutation(mutation: String!, stagedUploadPath: String!, clientIdentifier: String): BulkOperationRunMutationPayload
   bulkOperationRunQuery(query: String!, groupObjects: Boolean! = false): BulkOperationRunQueryPayload
   collectionCreate(collection: CollectionCreateInput): CollectionCreatePayload
+  collectionDelete(input: CollectionDeleteInput!): CollectionDeletePayload
   collectionUpdate(collection: CollectionUpdateInput): CollectionUpdatePayload
+  customerAddTaxExemptions(customerId: ID!, taxExemptions: [TaxExemption!]!): CustomerAddTaxExemptionsPayload
+  customerAddressCreate(customerId: ID!, address: MailingAddressInput!, setAsDefault: Boolean): CustomerAddressCreatePayload
+  customerAddressDelete(customerId: ID!, addressId: ID!): CustomerAddressDeletePayload
+  customerAddressUpdate(customerId: ID!, addressId: ID!, address: MailingAddressInput!, setAsDefault: Boolean): CustomerAddressUpdatePayload
   customerCreate(input: CustomerInput!): CustomerCreatePayload
+  customerRemoveTaxExemptions(customerId: ID!, taxExemptions: [TaxExemption!]!): CustomerRemoveTaxExemptionsPayload
+  customerReplaceTaxExemptions(customerId: ID!, taxExemptions: [TaxExemption!]!): CustomerReplaceTaxExemptionsPayload
   customerUpdate(input: CustomerInput!): CustomerUpdatePayload
+  customerUpdateDefaultAddress(customerId: ID!, addressId: ID!): CustomerUpdateDefaultAddressPayload
   discountCodeBasicCreate(basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicCreatePayload
   discountCodeRedeemCodeBulkDelete(discountId: ID!, search: String, savedSearchId: ID, ids: [ID!]): DiscountCodeRedeemCodeBulkDeletePayload
   discountRedeemCodeBulkAdd(discountId: ID!, codes: [DiscountRedeemCodeInput!]!): DiscountRedeemCodeBulkAddPayload
@@ -3900,12 +4559,24 @@ type Mutation {
   fulfillmentServiceCreate(name: String!, callbackUrl: URL, trackingSupport: Boolean = false, inventoryManagement: Boolean = false, requiresShippingMethod: Boolean = true): FulfillmentServiceCreatePayload
   fulfillmentServiceDelete(id: ID!, destinationLocationId: ID, inventoryAction: FulfillmentServiceDeleteInventoryAction = TRANSFER): FulfillmentServiceDeletePayload
   fulfillmentServiceUpdate(id: ID!, name: String, callbackUrl: URL, trackingSupport: Boolean, inventoryManagement: Boolean, requiresShippingMethod: Boolean = true): FulfillmentServiceUpdatePayload
+  giftCardDeactivate(id: ID!): GiftCardDeactivatePayload
+  giftCardUpdate(id: ID!, input: GiftCardUpdateInput!): GiftCardUpdatePayload
   inventoryAdjustQuantities(input: InventoryAdjustQuantitiesInput!): InventoryAdjustQuantitiesPayload
   inventoryMoveQuantities(input: InventoryMoveQuantitiesInput!): InventoryMoveQuantitiesPayload @deprecated
   inventorySetQuantities(input: InventorySetQuantitiesInput!): InventorySetQuantitiesPayload
+  locationActivate(locationId: ID!): LocationActivatePayload
+  locationAdd(input: LocationAddInput!): LocationAddPayload
+  locationDeactivate(locationId: ID!, destinationLocationId: ID): LocationDeactivatePayload
+  locationEdit(id: ID!, input: LocationEditInput!): LocationEditPayload
   menuCreate(title: String!, handle: String!, items: [MenuItemCreateInput!]!): MenuCreatePayload
   menuDelete(id: ID!): MenuDeletePayload
   menuUpdate(id: ID!, title: String!, handle: String, items: [MenuItemUpdateInput!]!): MenuUpdatePayload
+  metafieldDefinitionCreate(definition: MetafieldDefinitionInput!): MetafieldDefinitionCreatePayload
+  metafieldDefinitionDelete(id: ID, identifier: MetafieldDefinitionIdentifierInput, deleteAllAssociatedMetafields: Boolean = false): MetafieldDefinitionDeletePayload
+  metafieldDefinitionPin(definitionId: ID, identifier: MetafieldDefinitionIdentifierInput): MetafieldDefinitionPinPayload
+  metafieldDefinitionUnpin(definitionId: ID, identifier: MetafieldDefinitionIdentifierInput): MetafieldDefinitionUnpinPayload
+  metafieldDefinitionUpdate(definition: MetafieldDefinitionUpdateInput!): MetafieldDefinitionUpdatePayload
+  metafieldsDelete(metafields: [MetafieldIdentifierInput!]!): MetafieldsDeletePayload
   metafieldsSet(metafields: [MetafieldsSetInput!]!): MetafieldsSetPayload
   metaobjectCreate(metaobject: MetaobjectCreateInput!): MetaobjectCreatePayload
   metaobjectDefinitionCreate(definition: MetaobjectDefinitionCreateInput!): MetaobjectDefinitionCreatePayload
@@ -3924,6 +4595,9 @@ type Mutation {
   productUpdate(product: ProductUpdateInput, media: [CreateMediaInput!], identifier: ProductUpdateIdentifiers): ProductUpdatePayload
   productVariantsBulkUpdate(variants: [ProductVariantsBulkInput!]!, productId: ID!, media: [CreateMediaInput!], allowPartialUpdates: Boolean = false): ProductVariantsBulkUpdatePayload
   refundCreate(input: RefundInput!): RefundCreatePayload
+  segmentCreate(name: String!, query: String!): SegmentCreatePayload
+  segmentDelete(id: ID!): SegmentDeletePayload
+  segmentUpdate(id: ID!, name: String, query: String): SegmentUpdatePayload
   sellingPlanGroupAddProductVariants(id: ID!, productVariantIds: [ID!]!): SellingPlanGroupAddProductVariantsPayload
   sellingPlanGroupAddProducts(id: ID!, productIds: [ID!]!): SellingPlanGroupAddProductsPayload
   sellingPlanGroupCreate(input: SellingPlanGroupInput!, resources: SellingPlanGroupResourceInput): SellingPlanGroupCreatePayload
@@ -3931,6 +4605,7 @@ type Mutation {
   sellingPlanGroupRemoveProductVariants(id: ID!, productVariantIds: [ID!]!): SellingPlanGroupRemoveProductVariantsPayload
   sellingPlanGroupRemoveProducts(id: ID!, productIds: [ID!]!): SellingPlanGroupRemoveProductsPayload
   sellingPlanGroupUpdate(id: ID!, input: SellingPlanGroupInput!): SellingPlanGroupUpdatePayload
+  shopPolicyUpdate(shopPolicy: ShopPolicyInput!): ShopPolicyUpdatePayload
   stagedUploadsCreate(input: [StagedUploadInput!]!): StagedUploadsCreatePayload
   subscriptionBillingAttemptCreate(subscriptionContractId: ID!, subscriptionBillingAttemptInput: SubscriptionBillingAttemptInput!): SubscriptionBillingAttemptCreatePayload
   subscriptionBillingCycleSkip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleSkipPayload
@@ -4111,6 +4786,10 @@ enum OrderDisplayFulfillmentStatus {
 type OrderEdge {
   cursor: String!
   node: Order!
+}
+
+input OrderIdentifierInput {
+  id: ID
 }
 
 input OrderInput {
@@ -4563,6 +5242,11 @@ type ProductVariantEdge {
   node: ProductVariant!
 }
 
+input ProductVariantIdentifierInput {
+  id: ID
+  customId: UniqueMetafieldValueInput
+}
+
 enum ProductVariantInventoryPolicy {
   DENY
   CONTINUE
@@ -4671,6 +5355,7 @@ type QueryRoot {
   articleTags(sort: ArticleTagSort = ALPHABETICAL, limit: Int!): [String!]!
   articles(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ArticleSortKeys = ID, query: String): ArticleConnection!
   assignedFulfillmentOrders(assignmentStatus: FulfillmentOrderAssignmentStatus, locationIds: [ID!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FulfillmentOrderSortKeys = ID): FulfillmentOrderConnection!
+  availableLocales: [Locale!]!
   blog(id: ID!): Blog
   blogs(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: BlogSortKeys = ID, query: String): BlogConnection!
   blogsCount(query: String, limit: Int = 10000): Count
@@ -4679,13 +5364,16 @@ type QueryRoot {
   codeDiscountNode(id: ID!): DiscountCodeNode @deprecated
   codeDiscountNodeByCode(code: String!): DiscountCodeNode
   collection(id: ID!): Collection
+  collectionByIdentifier(identifier: CollectionIdentifierInput!): Collection
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String, savedSearchId: ID): CollectionConnection!
   collectionsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   currentAppInstallation: AppInstallation!
   currentBulkOperation(type: BulkOperationType = QUERY): BulkOperation @deprecated
   customer(id: ID!): Customer
+  customerByIdentifier(identifier: CustomerIdentifierInput!): Customer
   customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
   customersCount(query: String, limit: Int = 10000): Count
+  discountCodesCount(query: String, limit: Int = 10000): Count
   discountRedeemCodeBulkCreation(id: ID!): DiscountRedeemCodeBulkCreation
   draftOrder(id: ID!): DraftOrder
   draftOrders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DraftOrderSortKeys = ID, query: String, savedSearchId: ID): DraftOrderConnection!
@@ -4693,14 +5381,22 @@ type QueryRoot {
   fulfillment(id: ID!): Fulfillment
   fulfillmentOrder(id: ID!): FulfillmentOrder
   fulfillmentService(id: ID!): FulfillmentService
+  giftCard(id: ID!): GiftCard
+  giftCards(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: GiftCardSortKeys = ID, query: String, savedSearchId: ID): GiftCardConnection!
+  giftCardsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   inventoryItem(id: ID!): InventoryItem
   inventoryItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryItemConnection!
   inventoryLevel(id: ID!): InventoryLevel
+  inventoryProperties: InventoryProperties!
   location(id: ID): Location
+  locationByIdentifier(identifier: LocationIdentifierInput!): Location
   locations(includeLegacy: Boolean = false, includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: LocationSortKeys = NAME, query: String): LocationConnection!
   locationsCount(query: String, limit: Int = 10000): Count
   menu(id: ID!): Menu
   menus(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: MenuSortKeys = ID, query: String): MenuConnection!
+  metafieldDefinition(identifier: MetafieldDefinitionIdentifierInput): MetafieldDefinition
+  metafieldDefinitionTypes: [MetafieldDefinitionType!]!
+  metafieldDefinitions(key: String, namespace: String, ownerType: MetafieldOwnerType!, pinnedStatus: MetafieldDefinitionPinnedStatus = ANY, constraintSubtype: MetafieldDefinitionConstraintSubtypeIdentifier, constraintStatus: MetafieldDefinitionConstraintStatus, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: MetafieldDefinitionSortKeys = ID, query: String): MetafieldDefinitionConnection!
   metaobject(id: ID!): Metaobject
   metaobjectByHandle(handle: MetaobjectHandleInput!): Metaobject
   metaobjectDefinition(id: ID!): MetaobjectDefinition
@@ -4710,6 +5406,7 @@ type QueryRoot {
   node(id: ID!): Node
   nodes(ids: [ID!]!): [Node]!
   order(id: ID!): Order
+  orderByIdentifier(identifier: OrderIdentifierInput!): Order
   orders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: OrderSortKeys = PROCESSED_AT, query: String, savedSearchId: ID): OrderConnection!
   ordersCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   page(id: ID!): Page
@@ -4720,6 +5417,7 @@ type QueryRoot {
   productTags(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): StringConnection
   productTypes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): StringConnection
   productVariant(id: ID!): ProductVariant
+  productVariantByIdentifier(identifier: ProductVariantIdentifierInput!): ProductVariant
   productVariants(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductVariantSortKeys = ID, query: String, savedSearchId: ID): ProductVariantConnection!
   productVariantsCount(query: String, limit: Int = 10000): Count
   productVendors(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): StringConnection
@@ -4727,6 +5425,9 @@ type QueryRoot {
   productsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   publicApiVersions: [ApiVersion!]!
   refund(id: ID!): Refund
+  segment(id: ID!): Segment
+  segments(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SegmentSortKeys = CREATION_DATE, query: String): SegmentConnection!
+  segmentsCount(limit: Int = 10000): Count
   sellingPlanGroup(id: ID!): SellingPlanGroup
   sellingPlanGroups(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SellingPlanGroupSortKeys = ID, query: String): SellingPlanGroupConnection!
   shop: Shop!
@@ -4739,12 +5440,14 @@ type QueryRoot {
   subscriptionContracts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SubscriptionContractsSortKeys = CREATED_AT, query: String): SubscriptionContractConnection!
   subscriptionDraft(id: ID!): SubscriptionDraft @deprecated
   translatableResource(resourceId: ID!): TranslatableResource
+  translatableResources(resourceType: TranslatableResourceType!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): TranslatableResourceConnection!
   translatableResourcesByIds(resourceIds: [ID!]!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): TranslatableResourceConnection!
   urlRedirect(id: ID!): UrlRedirect
   urlRedirects(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: UrlRedirectSortKeys = ID, query: String, savedSearchId: ID): UrlRedirectConnection!
   urlRedirectsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   webhookSubscription(id: ID!): WebhookSubscription
   webhookSubscriptions(uri: String, format: WebhookSubscriptionFormat, topics: [WebhookSubscriptionTopic!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: WebhookSubscriptionSortKeys = CREATED_AT, query: String): WebhookSubscriptionConnection!
+  webhookSubscriptionsCount(query: String, limit: Int = 10000): Count
 }
 
 type Refund implements Node {
@@ -4857,6 +5560,48 @@ type SEO {
 input SEOInput {
   title: String
   description: String
+}
+
+type Segment implements Node {
+  createdAt: DateTime!
+  creationDate: DateTime!
+  id: ID!
+  lastEditDate: DateTime!
+  name: String!
+  query: String!
+}
+
+type SegmentConnection {
+  edges: [SegmentEdge!]!
+  nodes: [Segment!]!
+  pageInfo: PageInfo!
+}
+
+type SegmentCreatePayload {
+  segment: Segment
+  userErrors: [UserError!]!
+}
+
+type SegmentDeletePayload {
+  deletedSegmentId: ID
+  userErrors: [UserError!]!
+}
+
+type SegmentEdge {
+  cursor: String!
+  node: Segment!
+}
+
+enum SegmentSortKeys {
+  CREATION_DATE
+  ID
+  LAST_EDIT_DATE
+  RELEVANCE
+}
+
+type SegmentUpdatePayload {
+  segment: Segment
+  userErrors: [UserError!]!
 }
 
 type SelectedOption {
@@ -5334,6 +6079,7 @@ type Shop implements Node {
   myshopifyDomain: String!
   name: String!
   primaryDomain: Domain!
+  shopPolicies: [ShopPolicy!]!
   updatedAt: DateTime!
   url: URL!
 }
@@ -5357,6 +6103,47 @@ type ShopLocale {
   name: String!
   primary: Boolean!
   published: Boolean!
+}
+
+type ShopPolicy implements Node {
+  body: HTML!
+  id: ID!
+  title: String!
+  type: ShopPolicyType!
+  url: URL!
+}
+
+enum ShopPolicyErrorCode {
+  TOO_BIG
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input ShopPolicyInput {
+  type: ShopPolicyType!
+  body: String!
+}
+
+enum ShopPolicyType {
+  REFUND_POLICY
+  SHIPPING_POLICY
+  PRIVACY_POLICY
+  TERMS_OF_SERVICE
+  TERMS_OF_SALE
+  LEGAL_NOTICE
+  SUBSCRIPTION_POLICY
+  CONTACT_INFORMATION
+}
+
+type ShopPolicyUpdatePayload {
+  shopPolicy: ShopPolicy
+  userErrors: [ShopPolicyUserError!]!
+}
+
+type ShopPolicyUserError {
+  code: ShopPolicyErrorCode
+  field: [String!]
+  message: String!
 }
 
 type StagedMediaUploadTarget {
@@ -6254,6 +7041,38 @@ type TranslatableResourceConnection {
 type TranslatableResourceEdge {
   cursor: String!
   node: TranslatableResource!
+}
+
+enum TranslatableResourceType {
+  ARTICLE
+  ARTICLE_IMAGE
+  BLOG
+  COLLECTION
+  COLLECTION_IMAGE
+  DELIVERY_METHOD_DEFINITION
+  EMAIL_TEMPLATE
+  FILTER
+  LINK
+  MEDIA_IMAGE
+  MENU
+  METAOBJECT
+  ONLINE_STORE_THEME
+  ONLINE_STORE_THEME_APP_EMBED
+  ONLINE_STORE_THEME_JSON_TEMPLATE
+  ONLINE_STORE_THEME_LOCALE_CONTENT
+  ONLINE_STORE_THEME_SECTION_GROUP
+  ONLINE_STORE_THEME_SETTINGS_CATEGORY
+  ONLINE_STORE_THEME_SETTINGS_DATA_SECTIONS
+  PACKING_SLIP_TEMPLATE
+  PAGE
+  PAYMENT_GATEWAY
+  PRODUCT
+  PRODUCT_OPTION
+  PRODUCT_OPTION_VALUE
+  SELLING_PLAN
+  SELLING_PLAN_GROUP
+  SHOP
+  SHOP_POLICY
 }
 
 type Translation {

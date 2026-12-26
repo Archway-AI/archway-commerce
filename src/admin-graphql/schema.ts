@@ -17,9 +17,16 @@ import { installScopeGuard } from "../apps/guard.ts";
 import { SHOP_OWN_TYPES, shouldRedactField } from "../governance/pii.ts";
 import { draftOrderMutationResolvers, draftOrderQueryResolvers } from "./draft-orders.ts";
 import { editorialMutationResolvers, editorialQueryResolvers } from "./editorial.ts";
+import { identifierQueryResolvers } from "./identifiers.ts";
+import { shopPolicyMutationResolvers } from "./shop-policies.ts";
+import { locationMutationResolvers } from "./locations.ts";
 import { navigationMutationResolvers, navigationQueryResolvers } from "./navigation.ts";
+import { metafieldDefinitionMutationResolvers, metafieldDefinitionQueryResolvers } from "./metafield-definitions.ts";
+import { giftCardMutationResolvers, giftCardQueryResolvers } from "./gift-cards.ts";
+import { segmentMutationResolvers, segmentQueryResolvers } from "./segments.ts";
 import { appMutationResolvers, appQueryResolvers } from "./apps.ts";
 import { bulkOperationMutationResolvers, bulkOperationQueryResolvers } from "./bulk-operations.ts";
+import { customerDetailMutationResolvers } from "./customer-details.ts";
 import { customerCollectionMutationResolvers } from "./customer-collection.ts";
 import { discountMetafieldMutationResolvers, discountQueryResolvers } from "./discount-metafields.ts";
 import { fulfillmentHoldMutationResolvers } from "./fulfillment-holds.ts";
@@ -92,7 +99,8 @@ function mutationContext(ctx: AdminGraphqlCtx, info: GraphQLResolveInfo): AdminG
   const directive = info.schema.getDirective("idempotent")!;
   const keys = new Set(info.fieldNodes.map((node) => getDirectiveValues(directive, node, info.variableValues)?.key));
   const [key] = keys;
-  const required = info.fieldName === "inventoryAdjustQuantities" || info.fieldName === "inventoryMoveQuantities" || info.fieldName === "inventorySetQuantities";
+  const required = info.fieldName === "inventoryAdjustQuantities" || info.fieldName === "inventoryMoveQuantities" || info.fieldName === "inventorySetQuantities"
+    || info.fieldName === "locationActivate" || info.fieldName === "locationDeactivate";
   if (keys.size !== 1) invalidKey("Merged fields must have the same idempotency key.");
   if (key == null) {
     if (required) invalidKey(`${info.fieldName} requires @idempotent(key: ...).`);
@@ -105,7 +113,7 @@ function mutationContext(ctx: AdminGraphqlCtx, info: GraphQLResolveInfo): AdminG
   if (header !== undefined && header !== key) invalidKey("Conflicting idempotency keys.");
   if (typeof key !== "string") invalidKey("Invalid idempotency key.");
   try {
-    return { ...ctx, inventoryKey: validateIdempotencyKey(key) };
+    return { ...ctx, directiveKey: validateIdempotencyKey(key) };
   } catch (error) {
     if (error instanceof GovernanceError) invalidKey(error.message);
     throw error;
@@ -116,8 +124,14 @@ let schemaPromise: Promise<GraphQLSchema> | undefined;
 
 export const adminMutationResolvers = {
   ...draftOrderMutationResolvers,
+  ...customerDetailMutationResolvers,
   ...editorialMutationResolvers,
+  ...shopPolicyMutationResolvers,
+  ...locationMutationResolvers,
   ...navigationMutationResolvers,
+  ...metafieldDefinitionMutationResolvers,
+  ...giftCardMutationResolvers,
+  ...segmentMutationResolvers,
   ...mutationResolvers, ...appMutationResolvers, ...customerCollectionMutationResolvers,
   ...discountMetafieldMutationResolvers, ...fulfillmentHoldMutationResolvers, ...fulfillmentServiceMutationResolvers, ...subscriptionDraftMutationResolvers,
   ...metaobjectMutationResolvers, ...translationMutationResolvers, ...subscriptionLifecycleMutationResolvers, ...subscriptionBillingMutationResolvers, ...redeemCodeMutationResolvers, ...sellingPlanGroupMutationResolvers, ...bulkOperationMutationResolvers,
@@ -137,7 +151,7 @@ export function adminGraphqlSchema(): Promise<GraphQLSchema> {
         known[fieldName].resolve = resolve;
       }
     };
-    attach("QueryRoot", { ...queryResolvers, ...navigationQueryResolvers, ...editorialQueryResolvers, ...draftOrderQueryResolvers, ...appQueryResolvers, ...fulfillmentServiceQueryResolvers, ...discountQueryResolvers, ...subscriptionQueryResolvers, ...subscriptionDraftQueryResolvers,
+    attach("QueryRoot", { ...queryResolvers, ...segmentQueryResolvers, ...giftCardQueryResolvers, ...identifierQueryResolvers, ...metafieldDefinitionQueryResolvers, ...navigationQueryResolvers, ...editorialQueryResolvers, ...draftOrderQueryResolvers, ...appQueryResolvers, ...fulfillmentServiceQueryResolvers, ...discountQueryResolvers, ...subscriptionQueryResolvers, ...subscriptionDraftQueryResolvers,
       ...subscriptionBillingQueryResolvers, ...redeemCodeQueryResolvers, ...sellingPlanGroupQueryResolvers, ...metaobjectQueryResolvers, ...translationQueryResolvers, ...bulkOperationQueryResolvers });
     // Each root mutation starts with an empty per-request memo, so none answers from what an earlier one in the same request read before it wrote.
     attach("Mutation", Object.fromEntries(Object.entries(adminMutationResolvers).map(([name, resolve]) =>

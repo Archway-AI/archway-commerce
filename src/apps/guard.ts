@@ -43,6 +43,15 @@ const OPEN: readonly string[] = [];
 
 /** The scopes an object type needs, or [] for a type any token may read. Every object type of the schema is listed (guard.test.ts checks). */
 export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
+  MetafieldDefinition: OPEN, MetafieldIdentifier: OPEN, MetafieldDefinitionIdentifier: OPEN, MetafieldAccess: OPEN,
+  MetafieldCapabilities: OPEN, MetafieldCapabilityCartToOrderCopyable: OPEN, MetafieldCapabilityUniqueValues: OPEN,
+  MetafieldDefinitionCreateUserError: OPEN, MetafieldDefinitionDeleteUserError: OPEN, MetafieldDefinitionPinUserError: OPEN,
+  MetafieldDefinitionUnpinUserError: OPEN, MetafieldDefinitionUpdateUserError: OPEN,
+  LocationAddUserError: OPEN, LocationEditUserError: OPEN, LocationActivateUserError: OPEN, LocationDeactivateUserError: OPEN,
+  ShopPolicy: ["read_legal_policies"], ShopPolicyUserError: OPEN,
+  InventoryProperties: INVENTORY, InventoryQuantityName: INVENTORY,
+  Segment: CUSTOMERS, Locale: ["read_locales"],
+  GiftCard: ["read_gift_cards"], GiftCardDeactivateUserError: OPEN,
   Page: CONTENT, Blog: CONTENT, Article: CONTENT, ArticleAuthor: CONTENT,
   ArticleCreateUserError: OPEN, ArticleUpdateUserError: OPEN, ArticleDeleteUserError: OPEN, PageCreateUserError: OPEN, PageUpdateUserError: OPEN, PageDeleteUserError: OPEN, BlogCreateUserError: OPEN, BlogUpdateUserError: OPEN, BlogDeleteUserError: OPEN,
   Menu: NAVIGATION, MenuItem: NAVIGATION, UrlRedirect: NAVIGATION,
@@ -97,7 +106,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   // caller's scopes when it is submitted (src/bulk-operations/inner.ts), and the worker runs it with no more than those scopes.
   Metaobject: METAOBJECTS, MetaobjectField: METAOBJECTS, MetaobjectCapabilityData: METAOBJECTS, MetaobjectCapabilityDataPublishable: METAOBJECTS,
   MetaobjectDefinition: DEFINITIONS, MetaobjectFieldDefinition: DEFINITIONS, MetaobjectAccess: DEFINITIONS, MetaobjectCapabilities: DEFINITIONS,
-  MetaobjectCapabilitiesPublishable: DEFINITIONS, MetafieldDefinitionType: DEFINITIONS, MetafieldDefinitionValidation: DEFINITIONS,
+  MetaobjectCapabilitiesPublishable: DEFINITIONS, MetafieldDefinitionType: OPEN, MetafieldDefinitionValidation: OPEN,
   ShopLocale: ["read_locales"],
   Translation: ["read_translations"], TranslatableContent: ["read_translations"], TranslatableResource: ["read_translations"],
   TranslationUserError: OPEN,
@@ -107,6 +116,16 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
 /** What each mutation needs. The three fulfillment scopes are alternatives, as Shopify's are. */
 export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   articleCreate: WRITE_CONTENT, articleUpdate: WRITE_CONTENT, articleDelete: WRITE_CONTENT, pageCreate: WRITE_CONTENT, pageUpdate: WRITE_CONTENT, pageDelete: WRITE_CONTENT, blogCreate: WRITE_CONTENT, blogUpdate: WRITE_CONTENT, blogDelete: WRITE_CONTENT,
+  customerAddressCreate: ["write_customers"], customerAddressUpdate: ["write_customers"], customerAddressDelete: ["write_customers"],
+  customerUpdateDefaultAddress: ["write_customers"], customerAddTaxExemptions: ["write_customers"], customerRemoveTaxExemptions: ["write_customers"],
+  customerReplaceTaxExemptions: ["write_customers"],
+  // Definitions and value deletes authorize each owner in the resolver.
+  metafieldDefinitionCreate: OPEN, metafieldDefinitionUpdate: OPEN, metafieldDefinitionDelete: OPEN,
+  metafieldDefinitionPin: OPEN, metafieldDefinitionUnpin: OPEN, metafieldsDelete: OPEN,
+  locationAdd: ["write_locations"], locationEdit: ["write_locations"], locationActivate: ["write_locations"], locationDeactivate: ["write_locations"],
+  shopPolicyUpdate: ["write_legal_policies"],
+  segmentCreate: ["write_customers"], segmentDelete: ["write_customers"], segmentUpdate: ["write_customers"],
+  collectionDelete: ["write_products"], giftCardUpdate: ["write_gift_cards"], giftCardDeactivate: ["write_gift_cards"],
   menuCreate: WRITE_NAVIGATION, menuUpdate: WRITE_NAVIGATION, menuDelete: WRITE_NAVIGATION,
   urlRedirectCreate: WRITE_NAVIGATION, urlRedirectUpdate: WRITE_NAVIGATION, urlRedirectDelete: WRITE_NAVIGATION,
   draftOrderCreate: ["write_draft_orders"], draftOrderUpdate: ["write_draft_orders"], draftOrderDelete: ["write_draft_orders"],
@@ -210,6 +229,10 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
   // A Count does not identify the underlying resource, so enforce its scope before counting.
   if (typeName === "QueryRoot") {
     switch (field.name) {
+      case "discountCodesCount": return DISCOUNTS;
+      case "segmentsCount": return CUSTOMERS;
+      case "locationByIdentifier": return ["read_locations"];
+      case "giftCardsCount": return ["read_gift_cards"];
       case "productTags": case "productTypes": case "productVendors": return PRODUCTS;
       case "articleTags": case "blogsCount": case "pagesCount": return CONTENT;
       case "urlRedirectsCount": return NAVIGATION;
@@ -227,6 +250,8 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
   // An order's metafield follows order access. The personal-data guard also requires customer access.
   // metafieldsSet's payload holds only what the caller just wrote, each owner of which METAFIELD_WRITERS already checked.
   const need = typeName === "Order" && field.name === "metafield" ? ORDERS
+    : typeName === "MetafieldDefinition" && field.name === "metafields" ? OPEN
+    : typeName === "Location" && (field.name === "metafield" || field.name === "metafields") ? ["read_locations"]
     : TYPE_NEEDS[typeName] === CONTENT && (field.name === "metafield" || field.name === "metafields") ? CONTENT
     : typeName === "MetafieldsSetPayload" && field.name === "metafields" ? OPEN
     : TYPE_NEEDS[returned.name] ?? OPEN;

@@ -96,7 +96,7 @@ export function mapWriteError(error: unknown, defaultField: string[] | null, all
 }
 
 function requestKey(ctx: AdminGraphqlCtx, suffix?: string): string | undefined {
-  if (ctx.inventoryKey !== undefined) return ctx.inventoryKey;
+  if (ctx.directiveKey !== undefined) return ctx.directiveKey;
   if (ctx.hono.req.header("idempotency-key") === undefined) return undefined;
   const key = idempotencyKeyOf(ctx.hono);
   return suffix ? `${key}:${suffix}` : key;

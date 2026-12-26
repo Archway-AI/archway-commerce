@@ -392,13 +392,15 @@ async function lockPinOrder(tx: Tx, orgId: string, ownerType: MetafieldOwnerType
 }
 
 /** Reads one definition for a change: takes the pin-order lock of its owner type first (the owner type never changes), then locks the row. */
-async function lockDefinition(tx: Tx, orgId: string, id: string) {
+async function lockDefinition(tx: Tx, orgId: string, id: string, expectedOwner?: string) {
   const t = cm.metafieldDefinitions;
   const [owner] = await tx.select({ ownerType: t.ownerType }).from(t).where(and(eq(t.orgId, orgId), eq(t.id, id)));
   if (!owner) throw new WriteError(404, "Metafield definition not found");
   await lockPinOrder(tx, orgId, owner.ownerType);
   const [current] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, id))).for("no key update");
-  if (!current) throw new WriteError(404, "Metafield definition not found");
+  if (!current || (expectedOwner !== undefined && (current.ownerType !== expectedOwner || current.appId !== null))) {
+    throw new WriteError(404, "Metafield definition not found");
+  }
   return current;
 }
 
@@ -473,9 +475,9 @@ export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Pa
   return summary(made);
 }
 
-export async function updateMetafieldDefinition(tx: Tx, orgId: string, id: string, expected: number, input: ReturnType<typeof metafieldDefinitionInput>) {
+export async function updateMetafieldDefinition(tx: Tx, orgId: string, id: string, expected: number, input: ReturnType<typeof metafieldDefinitionInput>, expectedOwner?: string) {
   const t = cm.metafieldDefinitions;
-  const current = await lockDefinition(tx, orgId, id);
+  const current = await lockDefinition(tx, orgId, id, expectedOwner);
   requireVersion(expected, current.version);
   // Shopify's update input names the definition by owner type, namespace and key, and its type never changes: repeating them is fine, changing them is not.
   const same = (a: string | undefined, b: string) => a === undefined || a === b;
@@ -497,9 +499,9 @@ export async function updateMetafieldDefinition(tx: Tx, orgId: string, id: strin
 }
 
 /** Shopify's metafieldDefinitionPin and metafieldDefinitionUnpin. The definition moves to the end of the pinned list, or leaves it and the rest close up. */
-export async function setDefinitionPinned(tx: Tx, orgId: string, id: string, expected: number, pinned: boolean) {
+export async function setDefinitionPinned(tx: Tx, orgId: string, id: string, expected: number, pinned: boolean, expectedOwner?: string) {
   const t = cm.metafieldDefinitions;
-  const current = await lockDefinition(tx, orgId, id);
+  const current = await lockDefinition(tx, orgId, id, expectedOwner);
   requireVersion(expected, current.version);
   if (pinned) await pinDefinition(tx, orgId, current); else await unpinDefinition(tx, orgId, current);
   const [row] = await tx.update(t).set({ updatedAt: sql`now()`, version: current.version + 1 }).where(and(eq(t.orgId, orgId), eq(t.id, id))).returning();
@@ -508,15 +510,19 @@ export async function setDefinitionPinned(tx: Tx, orgId: string, id: string, exp
 }
 
 /** Deleting a definition hides its values from the storefront; the values stay unless `deleteValues` is set. */
-export async function deleteMetafieldDefinition(tx: Tx, orgId: string, id: string, expected: number, deleteValues: boolean) {
+export async function deleteMetafieldDefinition(tx: Tx, orgId: string, id: string, expected: number, deleteValues: boolean, expectedOwner?: string) {
   const t = cm.metafieldDefinitions;
-  const current = await lockDefinition(tx, orgId, id);
+  const current = await lockDefinition(tx, orgId, id, expectedOwner);
   requireVersion(expected, current.version);
   if (deleteValues) {
     // A write of one of these values holds this lock, so it cannot land after the delete.
     await lockValueKey(tx, orgId, current.ownerType, current.namespace, current.key);
     await tx.delete(cm.metafields).where(and(eq(cm.metafields.orgId, orgId), eq(cm.metafields.ownerType, current.ownerType), eq(cm.metafields.namespace, current.namespace), eq(cm.metafields.key, current.key)));
-    await tx.delete(cm.filterSettings).where(and(eq(cm.filterSettings.orgId, orgId), inArray(cm.filterSettings.key, [`metafield:${current.namespace}.${current.key}`, `variant_metafield:${current.namespace}.${current.key}`])));
+    if (current.ownerType === "PRODUCT" || current.ownerType === "PRODUCTVARIANT") {
+      const prefix = current.ownerType === "PRODUCT" ? "metafield" : "variant_metafield";
+      const key = `${prefix}:${current.namespace}.${current.key}`;
+      await tx.delete(cm.filterSettings).where(and(eq(cm.filterSettings.orgId, orgId), eq(cm.filterSettings.key, key)));
+    }
   }
   await tx.delete(t).where(and(eq(t.orgId, orgId), eq(t.id, id)));
   if (current.pinnedPosition !== null) await compactPins(tx, orgId, current.ownerType);
@@ -533,16 +539,26 @@ async function assertValueUnique(tx: Tx, orgId: string, def: MetafieldDefinition
   if (taken) throw userError(400, ["metafields", index, "value"], `metafields[${index}].value is already used: ${def.namespace}.${def.key} must be unique`, "TAKEN");
 }
 
+function requireMerchantField(namespace: string, definition?: MetafieldDefinition) {
+  if (namespace.startsWith("app--") || namespace.startsWith("$app") || definition?.appId) {
+    throw new WriteError(403, "App-owned metafields cannot be changed here");
+  }
+}
+
+async function lockMetafieldKeys(tx: Tx, orgId: string, inputs: Pick<MetafieldSetInput, "ownerType" | "namespace" | "key">[]) {
+  // Lock every key written, in a fixed order, before the definitions are read: a change to a key's unique-values setting then sees these values or waits for them.
+  const keys = [...new Set(inputs.map((i) => `${i.ownerType}\u0000${i.namespace}\u0000${i.key}`))].sort();
+  for (const k of keys) { const [ownerType, namespace, key] = k.split("\u0000") as [string, string, string]; await lockValueKey(tx, orgId, ownerType, namespace, key); }
+}
+
 /**
  * Sets many metafields (Shopify's metafieldsSet). A definition fixes the type and its validations apply, an order's as any other owner's; without one the call names the type.
  * Returns what was written. An order's value sends no webhook: orders/updated carries the order, not its metafields, and the value is the buyer's words.
  */
-export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetInput[]) {
+export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetInput[], merchantOnly = false) {
   if (!inputs.length) throw new WriteError(400, "metafields must not be empty");
   if (inputs.length > 25) throw new WriteError(400, "At most 25 metafields per call");
-  // Lock every key written, in a fixed order, before the definitions are read: a change to a key's unique-values setting then sees these values or waits for them.
-  const keys = [...new Set(inputs.map((i) => `${i.ownerType}\u0000${i.namespace}\u0000${i.key}`))].sort();
-  for (const k of keys) { const [ownerType, namespace, key] = k.split("\u0000") as [string, string, string]; await lockValueKey(tx, orgId, ownerType, namespace, key); }
+  await lockMetafieldKeys(tx, orgId, inputs);
   const defs = await readMetafieldDefinitions(tx, orgId);
   const budget = regexBudget(); // one time limit for every pattern match of the call
   const seen = new Set<string>();
@@ -556,6 +572,7 @@ export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetI
     if (seen.has(dedupe)) throw new WriteError(400, `${at}: the same metafield appears twice`);
     seen.add(dedupe);
     const def = defs.get(definitionKey(input.ownerType, input.namespace, input.key));
+    if (merchantOnly) requireMerchantField(input.namespace, def);
     const type = def?.type ?? input.type;
     if (!type) throw new WriteError(400, `${at}.type is required when no definition exists for ${input.namespace}.${input.key}`);
     if (def && input.type && input.type !== def.type) throw new WriteError(400, `${at}.type must be ${def.type} (the definition's type)`);
@@ -588,9 +605,17 @@ export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetI
   return { metafields: written };
 }
 
-export async function deleteMetafields(tx: Tx, orgId: string, inputs: MetafieldDeleteInput[]) {
+export async function deleteMetafields(tx: Tx, orgId: string, inputs: MetafieldDeleteInput[], merchantOnly = false) {
   if (!inputs.length) throw new WriteError(400, "metafields must not be empty");
   if (inputs.length > 25) throw new WriteError(400, "At most 25 metafields per call");
+  if (merchantOnly) {
+    // Approval can outlive a definition. Bind the check and deletion to the same keys as a concurrent definition change.
+    await lockMetafieldKeys(tx, orgId, inputs);
+    const defs = await readMetafieldDefinitions(tx, orgId);
+    for (const input of inputs) {
+      requireMerchantField(input.namespace, defs.get(definitionKey(input.ownerType, input.namespace, input.key)));
+    }
+  }
   const t = cm.metafields;
   const deleted: { ownerType: string; ownerId: string; namespace: string; key: string }[] = [];
   const productIds = new Set<string>(), collectionIds = new Set<string>(), pageIds = new Set<string>();

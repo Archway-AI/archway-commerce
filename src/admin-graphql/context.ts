@@ -31,8 +31,8 @@ export type AdminGraphqlCtx = {
   memo: Map<string, Promise<unknown>>;
   /** Governance request metadata collected during mutations for response headers and `extensions.governance`. */
   governanceEvents: GovernanceExtensionEntry[];
-  /** Set only on the current inventory mutation, never shared across aliases. */
-  inventoryKey?: string;
+  /** Set only on the current idempotent mutation, never shared across aliases. */
+  directiveKey?: string;
 };
 
 export function createAdminGraphqlCtx(

@@ -167,8 +167,10 @@ export function menuInput(body: Record<string, unknown>) {
 
 /** A resource gid (or policy kind) to what the item stores: the resource's uuid as text, or the policy kind. Throws 400 when it does not exist. */
 async function resolveResource(tx: Tx, orgId: string, type: MenuItemType, resourceId: string, at: string): Promise<string> {
+  const g = parseGid(resourceId);
+  if (g && (g.id.length > 19 || BigInt(g.id) > 9223372036854775807n)) throw new WriteError(400, `${at} is out of range`);
   if (type === "SHOP_POLICY") {
-    const g = parseGid(resourceId);
+    if (g && g.type !== "ShopPolicy") throw new WriteError(400, `${at} must be a ShopPolicy gid`);
     const [row] = await tx.select({ kind: cm.shopPolicies.kind }).from(cm.shopPolicies)
       .where(and(eq(cm.shopPolicies.orgId, orgId), g ? sql`${cm.shopPolicies.legacyId} = ${g.id}` : eq(cm.shopPolicies.kind, resourceId as never)));
     if (!row) throw new WriteError(400, `${at}: no such shop policy`);
@@ -176,7 +178,6 @@ async function resolveResource(tx: Tx, orgId: string, type: MenuItemType, resour
   }
   const gidType = ({ PRODUCT: "Product", COLLECTION: "Collection", PAGE: "OnlineStorePage", BLOG: "Blog", ARTICLE: "Article", METAOBJECT: "Metaobject" } as Record<string, string>)[type];
   const table = ({ PRODUCT: cm.products, COLLECTION: cm.collections, PAGE: cm.pages, BLOG: cm.blogs, ARTICLE: cm.articles, METAOBJECT: cm.metaobjects } as unknown as Record<string, typeof cm.products>)[type];
-  const g = parseGid(resourceId);
   if (!g || (g.type !== gidType && !(type === "PAGE" && g.type === "Page"))) throw new WriteError(400, `${at} must be a ${gidType} gid`);
   const [row] = await tx.select({ id: table.id }).from(table).where(and(eq(table.orgId, orgId), sql`${table.legacyId} = ${g.id}`));
   if (!row) throw new WriteError(400, `${at}: no such ${gidType}`);
