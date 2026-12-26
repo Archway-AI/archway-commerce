@@ -733,6 +733,8 @@ export const inventoryShipments = base.table(
     orgId: uuid("org_id").notNull().references(() => orgs.id),
     id: uuid("id").notNull(),
     transferId: uuid("transfer_id").notNull(),
+    version: integer("version").notNull().default(1),
+    barcode: text("barcode"),
     status: text("status").$type<InventoryShipmentStatus>().notNull().default("DRAFT"),
     trackingNumber: text("tracking_number"),
     trackingCompany: text("tracking_company"),
@@ -746,6 +748,7 @@ export const inventoryShipments = base.table(
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
     foreignKey({ columns: [t.orgId, t.transferId], foreignColumns: [inventoryTransfers.orgId, inventoryTransfers.id] }).onDelete("cascade"),
+    uniqueIndex("cm__inventory_shipments_barcode_ux").on(t.orgId, t.barcode).where(sql`${t.barcode} is not null`),
     index("cm__inventory_shipments_transfer_ix").on(t.orgId, t.transferId, t.createdAt),
   ],
 );

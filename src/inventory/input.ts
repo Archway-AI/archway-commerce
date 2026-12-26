@@ -4,7 +4,7 @@
 //   InventoryTransferCreateInput   {originLocationId, destinationLocationId, lineItems: [InventoryTransferLineItemInput {inventoryItemId, quantity}], referenceName, note, tags, dateCreated}
 //   InventoryShipmentReceiveInput  {lineItems: [{shipmentLineItemId -> transferLineItemId, quantity, reason: ACCEPTED | REJECTED}]}
 // `inventoryItemId` is the variant's id (one inventory item per variant). Differences from Shopify are listed in REPORT.md.
-import { object, readers, uuid, WriteError } from "../admin/input.ts";
+import { object, readers, userError, uuid, WriteError } from "../admin/input.ts";
 
 const { fields, optional, nullable, list, oneOf, text, int32 } = readers;
 type Input = Record<string, unknown>;
@@ -156,14 +156,49 @@ const trackingText = (max: number) => (value: unknown, field: string): string =>
   if (v.length > max) throw new WriteError(400, `${field} must be at most ${max} characters`);
   return v;
 };
+const shipmentLines = list((value, field) => fields(object(value, field), { inventoryItemId: uuid, quantity: positive }, { prefix: field }));
+const barcode = (value: unknown, field: string) => {
+  const code = readers.nonempty(value, field);
+  if (code.length > 255) throw userError(400, [field], "A shipment barcode may have at most 255 characters", "BARCODE_TOO_LONG");
+  return code;
+};
+
+export function shipmentUpdateInput(input: Input) {
+  if ("lines" in input) {
+    const { lines } = fields(input, { lines: shipmentLines });
+    checkShipmentLines(lines);
+    return { kind: "items" as const, lines };
+  }
+  if ("barcode" in input) {
+    return { kind: "barcode" as const, ...fields(input, { barcode: nullable(barcode) }) };
+  }
+  const tracking = fields(input, {
+    trackingNumber: optional(nullable(trackingText(200))), trackingCompany: optional(nullable(trackingText(200))),
+    trackingUrl: optional(nullable(trackingText(2000))), estimatedArrivalAt: optional(nullable(text)),
+  });
+  if (Object.values(tracking).every(value => value === undefined)) throw new WriteError(400, "Specify tracking information");
+  if (tracking.estimatedArrivalAt != null && Number.isNaN(Date.parse(tracking.estimatedArrivalAt))) {
+    throw new WriteError(400, "estimatedArrivalAt must be a date and time");
+  }
+  const url = tracking.trackingUrl;
+  if (url != null && (!URL.canParse(url) || !["http:", "https:"].includes(new URL(url).protocol))) {
+    throw userError(400, ["tracking", "trackingUrl"], "Use an HTTP or HTTPS tracking URL", "INVALID_URL");
+  }
+  return { kind: "tracking" as const, tracking };
+}
+
+function checkShipmentLines(lines: ReturnType<typeof shipmentLines>) {
+  if (!lines.length) throw new WriteError(400, "lines must not be empty");
+  if (lines.length > MAX_CHANGES) throw new WriteError(400, `lines may have at most ${MAX_CHANGES} entries`);
+  if (new Set(lines.map(l => l.inventoryItemId)).size !== lines.length) throw new WriteError(400, "lines may name each inventory item once");
+}
+
 export function shipmentCreateInput(input: Input) {
   const parsed = fields(input, {
-    lines: list((value, field) => fields(object(value, field), { inventoryItemId: uuid, quantity: positive }, { prefix: field })),
+    lines: shipmentLines, barcode: optional(barcode),
     trackingNumber: optional(trackingText(200)), trackingCompany: optional(trackingText(200)), trackingUrl: optional(trackingText(2000)), estimatedArrivalAt: optional(text),
   });
-  if (!parsed.lines.length) throw new WriteError(400, "lines must not be empty");
-  if (parsed.lines.length > MAX_CHANGES) throw new WriteError(400, `lines may have at most ${MAX_CHANGES} entries`);
-  if (new Set(parsed.lines.map((l) => l.inventoryItemId)).size !== parsed.lines.length) throw new WriteError(400, "lines may name each inventory item once");
+  checkShipmentLines(parsed.lines);
   if (parsed.estimatedArrivalAt !== undefined && Number.isNaN(Date.parse(parsed.estimatedArrivalAt))) throw new WriteError(400, "estimatedArrivalAt must be a date and time");
   return parsed;
 }

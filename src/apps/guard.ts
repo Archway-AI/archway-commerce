@@ -25,6 +25,7 @@ const NAVIGATION = ["read_online_store_navigation"] as const;
 const WRITE_NAVIGATION = ["write_online_store_navigation"] as const;
 const PRODUCTS = ["read_products"] as const;
 const CUSTOMERS = ["read_customers"] as const;
+const MARKETS = ["read_markets"] as const;
 const DISCOUNTS = ["read_discounts"] as const;
 const ORDER_EDITS = ["read_order_edits"] as const;
 const RETURNS = ["read_returns"] as const;
@@ -88,6 +89,12 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   // A fulfilment service (db/0830): Shopify's read_fulfillments.
   FulfillmentService: ["read_fulfillments"],
   AllDiscountItems: DISCOUNTS, DiscountCollections: DISCOUNTS, DiscountProducts: DISCOUNTS,
+  Market: MARKETS, MarketRegion: MARKETS, MarketRegionCountry: MARKETS, MarketConditions: MARKETS,
+  RegionsCondition: MARKETS, MarketCurrencySettings: MARKETS, MarketPriceInclusions: MARKETS, CurrencySetting: MARKETS,
+  MarketsResolvedValues: MARKETS, ResolvedPriceInclusivity: MARKETS, MarketUserError: OPEN,
+  DiscountCodeFreeShipping: DISCOUNTS, DiscountAutomaticFreeShipping: DISCOUNTS,
+  DiscountCodeBxgy: DISCOUNTS, DiscountAutomaticBxgy: DISCOUNTS, DiscountCustomerBuys: DISCOUNTS,
+  DiscountCountryAll: DISCOUNTS, DiscountCountries: DISCOUNTS, DiscountQuantity: DISCOUNTS, DiscountOnQuantity: DISCOUNTS,
   DiscountNode: DISCOUNTS, DiscountAutomaticNode: DISCOUNTS, DiscountAutomaticBasic: DISCOUNTS,
   DiscountMinimumQuantity: DISCOUNTS, DiscountMinimumSubtotal: DISCOUNTS,
   DiscountCodeNode: DISCOUNTS, DiscountCodeBasic: DISCOUNTS, DiscountRedeemCode: DISCOUNTS, DiscountCombinesWith: DISCOUNTS,
@@ -103,6 +110,10 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   InventoryTransferCreateUserError: OPEN, InventoryTransferDuplicateUserError: OPEN, InventoryTransferEditUserError: OPEN,
   InventoryTransferSetItemsUserError: OPEN, InventoryTransferRemoveItemsUserError: OPEN,
   InventoryTransferCancelUserError: OPEN, InventoryTransferDeleteUserError: OPEN,
+  InventoryShipmentAddItemsUserError: OPEN, InventoryShipmentRemoveItemsUserError: OPEN,
+  InventoryShipmentUpdateItemQuantitiesUserError: OPEN, InventoryShipmentDeleteUserError: OPEN,
+  InventoryShipmentSetTrackingUserError: OPEN, InventoryShipmentSetBarcodeUserError: OPEN,
+  InventoryShipmentCreateInTransitUserError: OPEN,
   InventoryShipmentCreateUserError: OPEN, InventoryShipmentMarkInTransitUserError: OPEN, InventoryShipmentReceiveUserError: OPEN,
   InventoryItem: INVENTORY_ITEM, InventoryItemMeasurement: INVENTORY_ITEM, InventoryLevel: INVENTORY_ITEM, InventoryQuantity: INVENTORY,
   InventoryAdjustmentGroup: INVENTORY, InventoryChange: INVENTORY,
@@ -174,7 +185,16 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   inventoryTransferDuplicate: ["write_inventory_transfers"], inventoryTransferCancel: ["write_inventory_transfers"],
   inventoryTransferDelete: ["write_inventory_transfers"], inventoryTransferRemoveItems: ["write_inventory_transfers"],
   inventoryTransferSetItems: ["write_inventory_transfers"], inventoryShipmentCreate: ["write_inventory_shipments"],
+  inventoryShipmentAddItems: ["write_inventory_shipments"], inventoryShipmentRemoveItems: ["write_inventory_shipments"],
+  inventoryShipmentUpdateItemQuantities: ["write_inventory_shipments"], inventoryShipmentDelete: ["write_inventory_shipments"],
+  inventoryShipmentSetTracking: ["write_inventory_shipments"], inventoryShipmentSetBarcode: ["write_inventory_shipments"],
+  inventoryShipmentCreateInTransit: ["write_inventory_shipments"],
   inventoryShipmentMarkInTransit: ["write_inventory_shipments"], inventoryShipmentReceive: ["write_inventory_shipments_received_items"],
+  marketCreate: ["write_markets"], marketUpdate: ["write_markets"], marketDelete: ["write_markets"],
+  discountCodeFreeShippingCreate: ["write_discounts"], discountCodeFreeShippingUpdate: ["write_discounts"],
+  discountAutomaticFreeShippingCreate: ["write_discounts"], discountAutomaticFreeShippingUpdate: ["write_discounts"],
+  discountCodeBxgyCreate: ["write_discounts"], discountCodeBxgyUpdate: ["write_discounts"],
+  discountAutomaticBxgyCreate: ["write_discounts"], discountAutomaticBxgyUpdate: ["write_discounts"],
   discountCodeBasicCreate: ["write_discounts"], discountCodeBasicUpdate: ["write_discounts"],
   discountCodeActivate: ["write_discounts"], discountCodeDeactivate: ["write_discounts"], discountCodeDelete: ["write_discounts"],
   discountRedeemCodeBulkAdd: ["write_discounts"], discountCodeRedeemCodeBulkDelete: ["write_discounts"],

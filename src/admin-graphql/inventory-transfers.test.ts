@@ -8,7 +8,7 @@ import { seedShop } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { inventoryLevels, locations } from "../db/schema.ts";
 import { createKey } from "../governance/keys.ts";
-import { createShipment as createNativeShipment } from "../inventory/shipments.ts";
+import { createShipment as createNativeShipment, shipShipment } from "../inventory/shipments.ts";
 import { shipmentCreateInput } from "../inventory/input.ts";
 import { cancelTransfer, deleteTransfer } from "../inventory/transfers.ts";
 import { ADMIN_TOKEN, orderWorld, type Json, type OrderWorld } from "../orders/test-support.ts";
@@ -50,7 +50,7 @@ describe("Admin inventory transfers and shipments", () => {
     await w.db.insert(locations).values({ orgId: w.shop.orgId, id: annex, name: "Annex" });
     const otherShop = await seedShop(w.db);
     other = (await createKey(w.db, { orgId: otherShop.orgId, kind: "person", role: "owner", display: "Another shop" })).key;
-    await w.t.pool.query("insert into base.cm__gov_policy (org_id, rules) values ($1, $2)", [w.shop.orgId, { "cm.inventory.transfer_delete": { level: 2 } }]);
+    await w.t.pool.query("insert into base.cm__gov_policy (org_id, rules) values ($1, $2)", [w.shop.orgId, { "cm.inventory.transfer_delete": { level: 2 }, "cm.inventory_shipment.delete": { level: 2 } }]);
   });
   after(async () => { await w.done(); });
 
@@ -336,6 +336,95 @@ describe("Admin inventory transfers and shipments", () => {
     const current = await gql("query($id:ID!){ inventoryTransfer(id:$id){shipments(first:1){nodes{id}}} }", { id });
     assert.deepEqual(current.inventoryTransfer.shipments.nodes, []);
     assert.deepEqual(await level(w.shop.locationId), before);
+  });
+
+  test("repacking preserves line identities, enforces shared capacity and returns the original receipt on retries", async () => {
+    const request = { ...input(), lineItems: [line(small, 4), line(large, 3)] };
+    const movementId = (await gql(create, { input: request, key: randomUUID() })).inventoryTransferCreate.inventoryTransfer.id;
+    const pack = async (barcode: string) => (await gql(createShipment, {
+      input: { movementId, barcode, lineItems: [line(small, 1)] }, key: randomUUID(),
+    })).inventoryShipmentCreate;
+    const box = (await pack("BOX-1")).inventoryShipment;
+    const second = (await pack("BOX-2")).inventoryShipment;
+    const id = box.id;
+    const smallLine = box.lineItems.nodes[0].id;
+    const add = `mutation($id:ID!, $key:String!){
+      inventoryShipmentAddItems(id:$id, lineItems:[{inventoryItemId:"${large}",quantity:2}]) @idempotent(key:$key) {
+        addedItems { id quantity } inventoryShipment { ${shipment} } ${errorFields}
+      }
+    }`;
+    const args = { id, key: randomUUID() };
+    const reader = await appToken("Shipment reader", ["read_inventory_shipments"]);
+    assert.ok((await post(add, args, reader)).errors);
+    assert.equal((await gql(add, args, other)).inventoryShipmentAddItems.userErrors[0].code, "SHIPMENT_NOT_FOUND");
+    const result = (await gql(add, args)).inventoryShipmentAddItems;
+    assert.deepEqual(result.userErrors, []);
+    await assert.rejects(withTx(w.db, tx => shipShipment(tx, w.shop.orgId, parseAdminGid(id)!.id, "queued", 1)), /Version conflict/);
+    assert.equal(result.addedItems.length, 1);
+    assert.equal(result.addedItems[0].quantity, 2);
+    const largeLine = result.addedItems[0].id;
+    assert.equal((await gql(add, { id, key: randomUUID() })).inventoryShipmentAddItems.userErrors[0].code, "DUPLICATE_ITEM");
+    const update = `mutation($id:ID!, $line:ID!, $n:Int!){
+      inventoryShipmentUpdateItemQuantities(id:$id,items:[{shipmentLineItemId:$line,quantity:$n}]) {
+        shipment { lineItemTotalQuantity } updatedLineItems { id quantity } ${errorFields}
+      }
+    }`;
+    const changed = (await gql(update, { id, line: largeLine, n: 1 })).inventoryShipmentUpdateItemQuantities;
+    assert.deepEqual(changed.updatedLineItems, [{ id: largeLine, quantity: 1 }]);
+    assert.equal(changed.shipment.lineItemTotalQuantity, 2);
+    const rivals = await Promise.all([box, second].map(b => gql(update, { id: b.id, line: b.lineItems.nodes[0].id, n: 3 })));
+    assert.equal(rivals.filter(r => r.inventoryShipmentUpdateItemQuantities.userErrors.length === 0).length, 1);
+    const remove = `mutation($id:ID!, $line:ID!) {
+      inventoryShipmentRemoveItems(id:$id,lineItems:[$line]) { inventoryShipment { ${shipment} } ${errorFields} }
+    }`;
+    const invalid = (await gql(remove, { id, line: second.lineItems.nodes[0].id })).inventoryShipmentRemoveItems;
+    assert.equal(invalid.userErrors[0].code, "ITEM_NOT_FOUND");
+    const removed = (await gql(remove, { id, line: largeLine })).inventoryShipmentRemoveItems;
+    assert.deepEqual(removed.inventoryShipment.lineItems.nodes.map((l: Json) => l.id), [smallLine]);
+    assert.deepEqual((await gql(add, args)).inventoryShipmentAddItems, result);
+    const del = `mutation($id:ID!) { inventoryShipmentDelete(id:$id) { id ${errorFields} } }`;
+    const deletionKey = randomUUID();
+    assert.equal((await gql(del, { id }, ADMIN_TOKEN, deletionKey)).inventoryShipmentDelete.id, id);
+    assert.equal((await gql(del, { id }, ADMIN_TOKEN, deletionKey)).inventoryShipmentDelete.id, id);
+    assert.equal((await gql("query($id:ID!){inventoryShipment(id:$id){id}}", { id })).inventoryShipment, null);
+    assert.deepEqual((await pack("BOX-1")).userErrors, []);
+  });
+
+  test("immediate dispatch debits once, rolls back a failed draft and keeps tracking patches separate from item edits", async () => {
+    const movementId = (await draft(3)).id;
+    const send = createShipment.replace("inventoryShipmentCreate", "inventoryShipmentCreateInTransit").replace("id name", "id barcode name");
+    const args = { input: { movementId, barcode: "TRUCK-1", lineItems: [line(small, 2)], trackingInput: { company: "Road" } }, key: randomUUID() };
+    const before = await level(w.shop.locationId);
+    const result = (await gql(send, args)).inventoryShipmentCreateInTransit;
+    assert.deepEqual(result.userErrors, []);
+    const box = result.inventoryShipment;
+    const id = box.id;
+    assert.equal(box.status, "IN_TRANSIT");
+    assert.equal(box.barcode, "TRUCK-1");
+    assert.deepEqual((await gql(send, args)).inventoryShipmentCreateInTransit, result);
+    assert.equal((await level(w.shop.locationId)).onHand, before.onHand - 2);
+    const edit = `mutation($id:ID!) {
+      inventoryShipmentSetTracking(id:$id,tracking:{trackingNumber:"RD-1"}) { inventoryShipment { tracking { company trackingNumber } } ${errorFields} }
+    }`;
+    const tracking = (await gql(edit, { id })).inventoryShipmentSetTracking;
+    assert.deepEqual(tracking.inventoryShipment.tracking, { company: "Road", trackingNumber: "RD-1" });
+    const set = `mutation($id:ID!, $barcode:String!){
+      inventoryShipmentSetBarcode(id:$id,barcode:$barcode) { inventoryShipment { barcode } ${errorFields} }
+    }`;
+    const duplicate = { movementId, barcode: "TRUCK-1", lineItems: [line(small, 1)] };
+    assert.equal((await gql(createShipment, { input: duplicate, key: randomUUID() })).inventoryShipmentCreate.userErrors[0].code, "BARCODE_DUPLICATE");
+    const otherBox = (await gql(createShipment, { input: { ...duplicate, barcode: "TRUCK-3" }, key: randomUUID() })).inventoryShipmentCreate.inventoryShipment;
+    assert.ok(otherBox.id);
+    assert.equal((await gql(set, { id, barcode: "TRUCK-3" })).inventoryShipmentSetBarcode.userErrors[0].code, "BARCODE_DUPLICATE");
+    assert.equal((await gql(set, { id, barcode: "TRUCK-2" })).inventoryShipmentSetBarcode.inventoryShipment.barcode, "TRUCK-2");
+    const del = `mutation($id:ID!) { inventoryShipmentDelete(id:$id) { id ${errorFields} } }`;
+    assert.equal((await gql(del, { id })).inventoryShipmentDelete.userErrors[0].code, "INVALID_SHIPMENT_STATUS");
+    const big = (await draft(1000)).id;
+    const failed = await gql(send, { input: { movementId: big, lineItems: [line(small, 1000)] }, key: randomUUID() });
+    assert.ok(failed.inventoryShipmentCreateInTransit.userErrors.length);
+    const live = await gql("query($id:ID!){inventoryTransfer(id:$id){shipments(first:1){nodes{id}}}}", { id: big });
+    assert.deepEqual(live.inventoryTransfer.shipments.nodes, []);
+    assert.equal((await level(w.shop.locationId)).onHand, before.onHand - 2);
   });
 
   test("invalid inputs fail closed and pending transfers leave no inventory change", async () => {

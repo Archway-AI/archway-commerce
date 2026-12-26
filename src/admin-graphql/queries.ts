@@ -4,6 +4,7 @@ import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
 import { discountQueryResolvers } from "./discount-metafields.ts";
 import { resolveAutomaticNode, resolveDiscountNode } from "./automatic-discounts.ts";
 import { resolvePurchaseNode } from "./purchase-orders.ts";
+import { resolveMarketNode } from "./markets.ts";
 import { resolveTransferNode } from "./inventory-transfers.ts";
 import { resolveOrderEditNode } from "./order-edits.ts";
 import { resolveReturnNode, returnOrderResolvers } from "./returns.ts";
@@ -1440,6 +1441,7 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "DiscountNode": return resolveDiscountNode(ctx, rawId);
     case "DiscountAutomaticNode": return resolveAutomaticNode(ctx, rawId);
     case "InventoryPurchaseOrder": case "InventoryPurchaseOrderLineItem": return resolvePurchaseNode(ctx, rawId);
+    case "Market": case "MarketRegionCountry": return resolveMarketNode(ctx, rawId);
     case "InventoryTransfer": case "InventoryTransferLineItem":
     case "InventoryShipment": case "InventoryShipmentLineItem": return resolveTransferNode(ctx, rawId);
     case "CalculatedOrder": case "OrderEditSession": return resolveOrderEditNode(ctx, rawId);

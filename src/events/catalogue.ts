@@ -129,7 +129,7 @@ const shipmentLine = obj({
   id: str(), inventoryItemId: str(), quantity: int(), acceptedQuantity: int(), rejectedQuantity: int(), damagedQuantity: int(), qualityControlQuantity: int(),
 }, ["id", "inventoryItemId", "quantity"]);
 const shipment = obj({
-  id: str(), transferId: str(), status: str(), trackingNumber: nullableStr(), trackingCompany: nullableStr(), trackingUrl: nullableStr(), estimatedArrivalAt: nullableStr(),
+  id: str(), transferId: str(), version: int(), barcode: nullableStr(), status: str(), trackingNumber: nullableStr(), trackingCompany: nullableStr(), trackingUrl: nullableStr(), estimatedArrivalAt: nullableStr(),
   shippedAt: nullableStr(), receivedAt: nullableStr(), createdAt: str(), totalQuantity: int(), receivedQuantity: int(), lines: arr(shipmentLine),
 }, ["id", "transferId", "status", "lines"]);
 const purchaseOrder = obj({
@@ -449,7 +449,7 @@ const coreCatalogue = {
   "bundles/create": e("A fixed bundle was created.", ["cm.bundle.create"], bundle),
   "bundles/update": e("A bundle's components or price changed.", ["cm.bundle.update"], bundle),
   "bundles/delete": e("A bundle was deleted.", ["cm.bundle.delete"], bundle),
-  "inventory_levels/update": e("Stock at a location changed (one row per level, its final state).", ["cm.inventory.adjust", "cm.inventory.move", "cm.location.deactivate", "cm.inventory.receive_incoming", "cm.inventory.transfer_ship", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.ship", "cm.inventory_shipment.receive", "cm.purchase_order.order", "cm.purchase_order.receive", "cm.purchase_order.close"], inventoryLevel),
+  "inventory_levels/update": e("Stock at a location changed (one row per level, its final state).", ["cm.inventory.adjust", "cm.inventory.move", "cm.location.deactivate", "cm.inventory.receive_incoming", "cm.inventory.transfer_ship", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit", "cm.inventory_shipment.receive", "cm.purchase_order.order", "cm.purchase_order.receive", "cm.purchase_order.close"], inventoryLevel),
   "variants/in_stock": e(
     "A product variant came back into stock (online sellable inventory crossed from zero or below to above zero).",
     ["cm.inventory.adjust", "cm.inventory.move", "cm.inventory.receive_incoming", "cm.inventory.set", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.receive", "cm.purchase_order.receive", "cm.location.deactivate", "cm.order.cancel", "cm.orders.void", "cm.order.edit", "cm.order_edit.commit", "cm.return.restock"],
@@ -467,12 +467,13 @@ const coreCatalogue = {
   "inventory_levels/low_stock": e("Available stock fell to or under the level's low-stock threshold. A database trigger queues it, so every path that moves stock is covered.", [], obj({
     admin_graphql_api_id: str(), inventory_item_id: str(), variant_id: int(), location_id: str(), sku: nullableStr(), available: int(), threshold: int(),
   })),
-  "inventory_shipments/create": e("A shipment of part of a transfer was created.", ["cm.inventory_shipment.create"], shipment),
-  "inventory_shipments/update": e("A shipment shipped.", ["cm.inventory_shipment.ship"], shipment),
+  "inventory_shipments/create": e("A shipment of part of a transfer was created.", ["cm.inventory_shipment.create", "cm.inventory_shipment.create_in_transit"], shipment),
+  "inventory_shipments/delete": e("A draft shipment was deleted.", ["cm.inventory_shipment.delete"], shipment),
+  "inventory_shipments/update": e("A shipment changed or shipped.", ["cm.inventory_shipment.update", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit"], shipment),
   "inventory_shipments/receive": e("A shipment's lines were received.", ["cm.inventory_shipment.receive"], shipment),
   "inventory_transfers/create": e("A stock transfer was created.", ["cm.inventory.transfer_create"], transfer),
   "inventory_transfers/update": e("A draft transfer changed.", ["cm.inventory.transfer_update"], transfer),
-  "inventory_transfers/ship": e("A transfer shipped.", ["cm.inventory.transfer_ship", "cm.inventory_shipment.ship"], transfer),
+  "inventory_transfers/ship": e("A transfer shipped.", ["cm.inventory.transfer_ship", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit"], transfer),
   "inventory_transfers/receive": e("A transfer's lines were received.", ["cm.inventory.transfer_receive", "cm.inventory_shipment.receive"], transfer),
   "inventory_transfers/cancel": e("A transfer was cancelled.", ["cm.inventory.transfer_cancel"], transfer),
   "inventory_transfers/delete": e("A draft transfer was deleted.", ["cm.inventory.transfer_delete"], transfer),

@@ -3,7 +3,7 @@
 import type { Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
 import { uuid, WriteError } from "../admin/input.ts";
-import { adjustInput, moveInput, receiveIncomingInput, shipmentCreateInput, shipmentReceiveInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
+import { adjustInput, moveInput, receiveIncomingInput, shipmentCreateInput, shipmentReceiveInput, shipmentUpdateInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
 import { readItems } from "./items.ts";
 import { readAdjustments, readLevels } from "./ops.ts";
 import { readShipments } from "./shipments.ts";
@@ -75,7 +75,20 @@ export function registerInventoryRoutes(app: Hono, kit: AdminKit): void {
     shipmentCreateInput(body);
     return { id: id(c, "transferId"), body };
   }));
-  app.post(`${org}/inventory/shipments/:shipmentId/ship`, write("cm.inventory_shipment.ship", async (_o, _body, c) => ({ id: id(c, "shipmentId") })));
+  app.post(`${org}/inventory/transfers/:transferId/shipments/in-transit`, write("cm.inventory_shipment.create_in_transit", async (_o, input, c) => {
+    const { expectedVersion, ...body } = input;
+    shipmentCreateInput(body);
+    return { id: id(c, "transferId"), expectedVersion: version(c, input), body };
+  }));
+  app.patch(`${org}/inventory/shipments/:shipmentId`, write("cm.inventory_shipment.update", async (_o, input, c) => {
+    const { expectedVersion, ...body } = input;
+    shipmentUpdateInput(body);
+    return { id: id(c, "shipmentId"), expectedVersion: version(c, input), body };
+  }));
+  app.delete(`${org}/inventory/shipments/:shipmentId`, write("cm.inventory_shipment.delete", async (_o, body, c) => ({
+    id: id(c, "shipmentId"), expectedVersion: version(c, body),
+  })));
+  app.post(`${org}/inventory/shipments/:shipmentId/ship`, write("cm.inventory_shipment.ship", async (_o, body, c) => ({ id: id(c, "shipmentId"), ...optionalVersion(body, c) })));
   app.post(`${org}/inventory/shipments/:shipmentId/receive`, write("cm.inventory_shipment.receive", async (_o, body, c) => {
     shipmentReceiveInput(body);
     return { id: id(c, "shipmentId"), body };

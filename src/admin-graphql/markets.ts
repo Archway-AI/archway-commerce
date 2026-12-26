@@ -1,0 +1,300 @@
+import { and, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
+import { GraphQLError } from "graphql";
+import { UserError } from "../admin/input.ts";
+import { marketCountries, markets } from "../db/schema.ts";
+import { paramsDigest } from "../governance/canonical.ts";
+import { shownBody } from "../governance/run.ts";
+import { parseMarketInput, parseRegions, presentMarket, presentMarketRate } from "../markets/admin.ts";
+import { currentRate, loadPresentment, marketOfCountry, readMarkets, type Market } from "../markets/store.ts";
+import type { SearchPageArgs } from "./connections.ts";
+import { once, type AdminGraphqlCtx } from "./context.ts";
+import { adminGid, derivedLegacyId, parseTypedGid } from "./gids.ts";
+import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
+import { paginate, paginateInSql, type PageArgs } from "./paging.ts";
+import { loadShopRow } from "./queries.ts";
+import { dateMatches, idMatches, searchInSql, textMatches } from "./sql-search.ts";
+
+type View = ReturnType<typeof presentMarket> & {
+  createdAt: string;
+  rate?: ReturnType<typeof presentMarketRate>;
+};
+const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
+const currencyNames = new Intl.DisplayNames(["en"], { type: "currency" });
+
+function regionNode(ctx: AdminGraphqlCtx, code: string) {
+  const id = adminGid("MarketRegionCountry", derivedLegacyId(`${ctx.orgId}:${code}`));
+  return { __typename: "MarketRegionCountry", id, code, name: regionNames.of(code) };
+}
+
+async function shop(ctx: AdminGraphqlCtx) {
+  const row = await loadShopRow(ctx);
+  if (!row) throw new Error("Shop not found");
+  return row;
+}
+
+function exchangeRate(ctx: AdminGraphqlCtx, currency: string) {
+  return once(ctx, `market:rate:${currency}`, async () => {
+    const base = (await shop(ctx)).currency.trim();
+    return base === currency ? null : presentMarketRate(await currentRate(ctx.db, ctx.orgId, base, currency));
+  });
+}
+
+function marketNode(ctx: AdminGraphqlCtx, market: View) {
+  const currency = market.currencySettings.baseCurrency;
+  const rate = () => market.rate === undefined ? exchangeRate(ctx, currency) : market.rate;
+  const regional = market.primary || market.regions.length > 0;
+  return {
+    __typename: "Market",
+    id: market.id, createdAt: market.createdAt, name: market.name, handle: market.handle, status: market.status,
+    type: regional ? "REGION" : "NONE",
+    conditions: {
+      conditionTypes: regional ? ["REGION"] : [],
+      regionsCondition: regional ? {
+        applicationLevel: market.primary ? "ALL" : "SPECIFIED",
+        regions: (args: PageArgs) => paginate(`MarketRegion:${market.uuid}`, market.regions,
+          r => r.countryCode, args, r => regionNode(ctx, r.countryCode)),
+      } : null,
+    },
+    currencySettings: {
+      localCurrencies: false,
+      roundingEnabled: market.currencySettings.roundingEnabled,
+      baseCurrency: {
+        currencyCode: currency,
+        currencyName: () => currencyNames.of(currency),
+        manualRate: async () => (await rate())?.manualRate ?? null,
+        rateUpdatedAt: async () => (await rate())?.rateUpdatedAt ?? null,
+      },
+    },
+    priceInclusions: { inclusiveTaxPricingStrategy: market.priceInclusions.taxPricingStrategy },
+  };
+}
+
+function readNode(ctx: AdminGraphqlCtx, row: typeof markets.$inferSelect, countries: string[]) {
+  const market = presentMarket({ ...row, countries });
+  return marketNode(ctx, { ...market, createdAt: row.createdAt.toISOString() });
+}
+
+async function lookup(ctx: AdminGraphqlCtx, raw: string) {
+  const gid = parseTypedGid(raw, "Market");
+  if (!gid) return null;
+  const target = gid.kind === "uuid" ? eq(markets.id, gid.id) : eq(markets.legacyId, gid.legacyId);
+  const [result] = await ctx.db.select({
+    row: markets,
+    countries: sql<string[]>`array(select trim(${marketCountries.country}) from ${marketCountries}
+      where ${marketCountries.orgId} = ${markets.orgId} and ${marketCountries.marketId} = ${markets.id}
+      order by ${marketCountries.country})`,
+  }).from(markets).where(and(eq(markets.orgId, ctx.orgId), target));
+  return result ? { ...result.row, countries: result.countries } : null;
+}
+
+async function byId(ctx: AdminGraphqlCtx, raw: string) {
+  const market = await lookup(ctx, raw);
+  return market && readNode(ctx, market, market.countries);
+}
+
+function countryRows(ctx: AdminGraphqlCtx) {
+  return once(ctx, "market:countries", () => ctx.db.select().from(marketCountries)
+    .where(eq(marketCountries.orgId, ctx.orgId)).orderBy(marketCountries.country));
+}
+
+export async function resolveMarketNode(ctx: AdminGraphqlCtx, raw: string) {
+  const region = parseTypedGid(raw, "MarketRegionCountry");
+  if (region?.kind !== "legacy") return byId(ctx, raw);
+  const regions = await once(ctx, "market:regions", async () => {
+    const rows = await countryRows(ctx);
+    return new Map(rows.map(row => {
+      const node = regionNode(ctx, row.country.trim());
+      return [node.id, node];
+    }));
+  });
+  return regions.get(adminGid("MarketRegionCountry", region.legacyId)) ?? null;
+}
+
+const marketType = sql`case when ${markets.isPrimary} or exists (
+  select 1 from ${marketCountries} where ${marketCountries.orgId} = ${markets.orgId} and ${marketCountries.marketId} = ${markets.id}
+) then 'REGION' else 'NONE' end`;
+const status = sql`case when ${markets.enabled} then 'ACTIVE' else 'DRAFT' end`;
+const byName = sql`${markets.name} collate "und-x-icu"`;
+const sorts: Record<string, SQLWrapper> = {
+  CREATED_AT: markets.createdAt, UPDATED_AT: markets.updatedAt, NAME: byName, STATUS: status,
+  MARKET_CONDITION_TYPES: marketType, MARKET_TYPE: marketType,
+};
+
+async function marketPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { type?: string | null }) {
+  const scope = eq(markets.orgId, ctx.orgId);
+  const search = searchInSql(args.query, (field, op, value, prefix) => {
+    if (field === "id") return idMatches(markets.legacyId, markets.id, value, "Market", op);
+    if (field === "created_at") return dateMatches(markets.createdAt, op, value === "now" ? new Date().toISOString() : value);
+    if (op !== "=") throw new GraphQLError("Market comparisons require an ID or creation date.", { extensions: { code: "BAD_USER_INPUT" } });
+    const values = value.toUpperCase().split(",");
+    switch (field) {
+      case "name": return textMatches(markets.name, value, prefix);
+      case "status": return inArray(status, values);
+      case "market_type": return inArray(marketType, values);
+      case "market_condition_types": return values.includes("REGION") ? eq(marketType, "REGION") : sql`false`;
+      case "wildcard_company_location_with_country_code": return sql`false`;
+      default: throw new GraphQLError(`Unsupported market filter: ${field}`, { extensions: { code: "BAD_USER_INPUT" } });
+    }
+  }, (value, prefix) => textMatches(markets.name, value, prefix));
+  const filter = and(scope, args.type ? eq(marketType, args.type) : undefined, search);
+  const columns: [SQLWrapper, ...SQLWrapper[]] = args.sortKey === "ID"
+    ? [markets.legacyId] : [sorts[args.sortKey ?? "NAME"], markets.legacyId];
+  const countries = await once(ctx, "market:groups", async () => {
+    const groups = new Map<string, string[]>();
+    for (const row of await countryRows(ctx)) {
+      const group = groups.get(row.marketId) ?? [];
+      group.push(row.country.trim());
+      groups.set(row.marketId, group);
+    }
+    return groups;
+  });
+  return paginateInSql(ctx.db, markets, "Market", scope, filter, { columns }, args,
+    row => readNode(ctx, row, countries.get(row.id) ?? []));
+}
+
+export const marketQueryResolvers = {
+  market: (_: unknown, { id }: { id: string }, ctx: AdminGraphqlCtx) => byId(ctx, id),
+  markets: (_: unknown, args: Parameters<typeof marketPage>[1], ctx: AdminGraphqlCtx) => marketPage(ctx, args),
+  marketsResolvedValues: async (_: unknown, { buyerSignal }: { buyerSignal: { countryCode: string } }, ctx: AdminGraphqlCtx) => {
+    const list = await once(ctx, "markets", () => readMarkets(ctx.db, ctx.orgId));
+    const market = await marketOfCountry(ctx.db, ctx.orgId, buyerSignal.countryCode, list);
+    const store = await shop(ctx);
+    const currency = store.currency.trim();
+    const pricing = market && await once(ctx, `market:pricing:${market.id}`, () => loadPresentment(ctx.db, ctx.orgId, market, currency));
+    return {
+      currencyCode: pricing?.currency ?? currency,
+      priceInclusivity: { taxesIncluded: market?.isPrimary ? market.taxInclusive : pricing?.taxInclusive ?? store.pricesIncludeTax },
+    };
+  },
+};
+
+type Conditions = { regionsCondition?: { regions?: { countryCode: string }[] | null; applicationLevel?: string | null } | null };
+type Changes = { conditionsToAdd?: Conditions | null; conditionsToDelete?: Conditions | null };
+type MarketInput = {
+  name?: string | null;
+  handle?: string | null;
+  status?: string | null;
+  conditions?: Conditions | Changes | null;
+  priceInclusions?: { taxPricingStrategy?: string | null } | null;
+  currencySettings?: {
+    baseCurrency?: string | null;
+    baseCurrencyManualRate?: string | null;
+    roundingEnabled?: boolean | null;
+    localCurrencies?: boolean | null;
+  } | null;
+};
+type WriteArgs = { id?: string; input?: MarketInput };
+type Action = "cm.market.create" | "cm.market.update" | "cm.market.delete";
+
+function regions(input: Conditions, path: string) {
+  const condition = input.regionsCondition;
+  if (condition?.applicationLevel === "ALL") {
+    throw new UserError(400, "Only the primary market provides fallback coverage.", { field: path, code: "WILDCARD_NOT_SUPPORTED" });
+  }
+  if (!condition?.regions?.length) {
+    throw new UserError(400, "Specify at least one country.", { field: path, code: "SPECIFIED_CONDITIONS_CANNOT_BE_EMPTY" });
+  }
+  return parseRegions(condition.regions, `${path}.regionsCondition.regions`);
+}
+
+function changedRegions(market: Market, input: Changes) {
+  if (!input.conditionsToAdd && !input.conditionsToDelete) {
+    throw new UserError(400, "Specify which countries to add or remove.", { field: "conditions", code: "CONDITIONS_NOT_FOUND" });
+  }
+  const add = input.conditionsToAdd ? regions(input.conditionsToAdd, "conditions.conditionsToAdd") : [];
+  const remove = input.conditionsToDelete ? regions(input.conditionsToDelete, "conditions.conditionsToDelete") : [];
+  const next = new Set(market.countries);
+  for (const code of remove) {
+    if (!next.delete(code)) throw new UserError(400, `${code} is not in this market.`, { field: "conditions.conditionsToDelete", code: "REGION_NOT_FOUND" });
+  }
+  for (const code of add) {
+    if (market.countries.includes(code)) throw new UserError(400, `${code} is already in this market.`, { field: "conditions.conditionsToAdd", code: "TAKEN" });
+    next.add(code);
+  }
+  if (!next.size) throw new UserError(400, "A regional market needs at least one country.", { field: "conditions.conditionsToDelete", code: "CANNOT_DELETE_ONLY_REGION" });
+  return [...next].sort();
+}
+
+async function plan(ctx: AdminGraphqlCtx, action: Action, args: WriteArgs) {
+  const market = args.id ? await lookup(ctx, args.id) : null;
+  if (action !== "cm.market.create" && !market) throw new UserError(404, "Market not found.", { field: "id", code: "MARKET_NOT_FOUND" });
+  const target = market ? { id: market.id, expectedVersion: market.version } : {};
+  if (action === "cm.market.delete") {
+    if (market?.isPrimary) throw new UserError(400, "The primary market cannot be deleted.", { field: "id", code: "CANNOT_DELETE_PRIMARY_MARKET" });
+    return target;
+  }
+
+  const { conditions, currencySettings: settings, ...rest } = args.input!;
+  if (settings === null || settings?.baseCurrency === null) {
+    throw new UserError(400, "Supply a base currency or omit the setting.", { field: "currencySettings.baseCurrency" });
+  }
+  if (market?.isPrimary && rest.status === "DRAFT") {
+    throw new UserError(400, "The primary market must remain active.", { field: "status", code: "CANNOT_DISABLE_PRIMARY_MARKET" });
+  }
+  if (settings?.localCurrencies) {
+    throw new UserError(400, "Markets support a single currency.", { field: "currencySettings.localCurrencies", code: "MULTIPLE_CURRENCIES_NOT_SUPPORTED" });
+  }
+  const base = (await shop(ctx)).currency.trim();
+  const currency = settings?.baseCurrency ?? market?.currency ?? base;
+  if (settings?.baseCurrencyManualRate === null || (settings?.baseCurrencyManualRate !== undefined && base === currency)) {
+    throw new UserError(400, "Provide a positive rate for a foreign currency.", { field: "currencySettings.baseCurrencyManualRate" });
+  }
+  const body: Record<string, unknown> = { ...rest };
+  if (!market) body.status = rest.status ?? "DRAFT";
+  if (!market || settings) body.currencySettings = { ...settings, baseCurrency: currency };
+  if (conditions !== undefined) {
+    if (!conditions) throw new UserError(400, "Expected market conditions.", { field: "conditions" });
+    body.regions = market ? changedRegions(market, conditions as Changes) : regions(conditions as Conditions, "conditions");
+  }
+  const patch = parseMarketInput(body, !market);
+  if (!Object.keys(patch).length) throw new UserError(400, "Supply at least one change.", { field: "input" });
+  return { ...target, body };
+}
+
+const codes = new Set([
+  "INVALID", "BLANK", "TAKEN", "MARKET_NOT_FOUND", "UNSUPPORTED_CURRENCY", "MULTIPLE_CURRENCIES_NOT_SUPPORTED",
+  "CANNOT_DELETE_PRIMARY_MARKET", "CANNOT_DISABLE_PRIMARY_MARKET", "CANNOT_DELETE_ONLY_REGION", "REGION_NOT_FOUND",
+  "WILDCARD_NOT_SUPPORTED", "SPECIFIED_CONDITIONS_CANNOT_BE_EMPTY", "CONDITIONS_NOT_FOUND",
+  "PENDING_APPROVAL", "GOVERNANCE_DENIED", "STALE", "NOT_FOUND", "MISSING_EXCHANGE_RATE",
+]);
+
+function failure(errors: GenericUserError[]) {
+  const aliases: Record<string, string> = {
+    STALE: "MARKET_UPDATE_CONCURRENT_MODIFICATION", NOT_FOUND: "MARKET_NOT_FOUND", MISSING_EXCHANGE_RATE: "UNSUPPORTED_CURRENCY",
+  };
+  return { userErrors: errors.map(error => {
+    let field = error.field;
+    if (field?.[0] === "regions") field = ["conditions"];
+    if (field?.[0] === "exchangeRate") field = ["currencySettings", "baseCurrencyManualRate"];
+    if (field && field[0] !== "id" && field[0] !== "input") field = ["input", ...field];
+    return { ...error, field, code: aliases[error.code] ?? error.code };
+  }) };
+}
+
+function mutation(action: Action) {
+  const field = [action === "cm.market.delete" ? "id" : "input"];
+  return async (_: unknown, args: WriteArgs, ctx: AdminGraphqlCtx) => {
+    try {
+      const graphqlDigest = paramsDigest({ action, args });
+      const prior = await findPriorGovRequest(ctx, action);
+      if (prior && prior.graphqlDigest !== graphqlDigest) throw new UserError(409, "The idempotency key was used with different parameters.", { field });
+      const params = prior ?? { graphqlDigest, ...await plan(ctx, action, args) };
+      const result = await runGoverned(ctx, action, params, { field, allowedCodes: codes });
+      if (!result.ok) return failure(result.userErrors);
+      ctx.memo.clear();
+      const receipt = shownBody(result.result) as { deletedId: string } | { market: View };
+      if ("deletedId" in receipt) return { deletedId: receipt.deletedId, userErrors: [] };
+      return { market: marketNode(ctx, receipt.market), userErrors: [] };
+    } catch (error) {
+      const errors = mapWriteError(error, field, codes);
+      if (!errors) throw error;
+      return failure(errors);
+    }
+  };
+}
+
+export const marketMutationResolvers = {
+  marketCreate: mutation("cm.market.create"),
+  marketUpdate: mutation("cm.market.update"),
+  marketDelete: mutation("cm.market.delete"),
+};

@@ -10,6 +10,8 @@
 import { metafieldDefinitionFields, metafieldDefinitionInputs } from "./metafield-definitions-contract.ts";
 import { automaticFields, automaticInputs } from "./automatic-discounts-contract.ts";
 import { purchaseFields } from "./purchase-orders-contract.ts";
+import { marketFields, marketInputs } from "./markets-contract.ts";
+import { offerFields, offerInputs } from "./offers-contract.ts";
 import { transferFields, transferInputs } from "./inventory-transfers-contract.ts";
 import { orderEditFields } from "./order-edits-contract.ts";
 import { returnFields, returnInputs } from "./returns-contract.ts";
@@ -31,6 +33,8 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ...automaticFields,
   ...purchaseFields,
+  ...marketFields,
+  ...offerFields,
   ...transferFields,
   ...orderEditFields,
   ...returnFields,
@@ -43,6 +47,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   QueryRoot: [
     ...automaticFields.QueryRoot,
     ...purchaseFields.QueryRoot,
+    ...marketFields.QueryRoot,
     ...transferFields.QueryRoot,
     ...orderEditFields.QueryRoot, ...returnFields.QueryRoot, ...shipmentFields.QueryRoot,
     "inventoryProperties",
@@ -94,6 +99,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Translation: ["key", "locale", "outdated", "updatedAt", "value"],
   Mutation: [
     ...automaticFields.Mutation,
+    ...marketFields.Mutation,
+    ...offerFields.Mutation,
     ...transferFields.Mutation,
     ...orderEditFields.Mutation, ...returnFields.Mutation, ...shipmentFields.Mutation,
     "shopPolicyUpdate",
@@ -324,11 +331,17 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
 
 const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
   DiscountItems: ["AllDiscountItems", "DiscountCollections", "DiscountProducts"],
-  Discount: ["DiscountCodeBasic", "DiscountAutomaticBasic"],
-  DiscountAutomatic: ["DiscountAutomaticBasic"],
+  Discount: [
+    "DiscountCodeBasic", "DiscountAutomaticBasic", "DiscountCodeFreeShipping", "DiscountAutomaticFreeShipping",
+    "DiscountCodeBxgy", "DiscountAutomaticBxgy",
+  ],
+  DiscountShippingDestinationSelection: ["DiscountCountryAll", "DiscountCountries"],
+  DiscountCustomerBuysValue: ["DiscountQuantity"],
+  DiscountEffect: ["DiscountPercentage"],
+  DiscountAutomatic: ["DiscountAutomaticBasic", "DiscountAutomaticFreeShipping", "DiscountAutomaticBxgy"],
   DiscountMinimumRequirement: ["DiscountMinimumQuantity", "DiscountMinimumSubtotal"],
-  DiscountCode: ["DiscountCodeBasic"],
-  DiscountCustomerGetsValue: ["DiscountPercentage", "DiscountAmount"],
+  DiscountCode: ["DiscountCodeBasic", "DiscountCodeFreeShipping", "DiscountCodeBxgy"],
+  DiscountCustomerGetsValue: ["DiscountPercentage", "DiscountAmount", "DiscountOnQuantity"],
   SubscriptionDeliveryMethod: ["SubscriptionDeliveryMethodShipping", "SubscriptionDeliveryMethodPickup", "SubscriptionDeliveryMethodLocalDelivery"],
   CustomerPaymentInstrument: ["CustomerCreditCard"],
   SellingPlanBillingPolicy: ["SellingPlanFixedBillingPolicy", "SellingPlanRecurringBillingPolicy"],
@@ -340,6 +353,7 @@ const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
 
 /** Concrete types that must be kept whenever their interface (Media) is reachable. */
 const EXTRA_INTERFACE_IMPLEMENTORS: Record<string, readonly string[]> = {
+  MarketRegion: ["MarketRegionCountry"],
   CalculatedDiscountApplication: ["CalculatedManualDiscountApplication"],
   ReturnLineItemType: ["ReturnLineItem"],
   Media: ["MediaImage", "Video", "ExternalVideo", "Model3d"],
@@ -393,6 +407,8 @@ const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
   OrderIdentifierInput: ["id"],
   ...locationInputs,
   ...automaticInputs,
+  ...marketInputs,
+  ...offerInputs,
   ...transferInputs,
   ...returnInputs,
   ...shipmentInputs,
@@ -487,7 +503,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   }
   const transferErrorCodes = transferFields.Mutation.map((name) => name[0].toUpperCase() + name.slice(1) + "UserErrorCode");
   for (const enumName of [
-    ...transferErrorCodes,
+    ...transferErrorCodes, "MarketUserErrorCode",
     "ArticleCreateUserErrorCode", "ArticleUpdateUserErrorCode", "ArticleDeleteUserErrorCode", "PageCreateUserErrorCode", "PageUpdateUserErrorCode", "PageDeleteUserErrorCode", "BlogCreateUserErrorCode", "BlogUpdateUserErrorCode", "BlogDeleteUserErrorCode",
     "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",
     "MetafieldDefinitionPinUserErrorCode", "MetafieldDefinitionUnpinUserErrorCode",

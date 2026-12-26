@@ -5,11 +5,11 @@ import { object } from "../admin/input.ts";
 import type { Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
 import type { Write } from "../content/executors.ts";
-import { adjustInput, moveInput, receiveIncomingInput, setQuantitiesInput, shipmentCreateInput, shipmentReceiveInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
+import { adjustInput, moveInput, receiveIncomingInput, setQuantitiesInput, shipmentCreateInput, shipmentReceiveInput, shipmentUpdateInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
 import { adjustQuantities, receiveIncoming, setThreshold } from "./ops.ts";
 import { moveQuantities } from "./unavailable.ts";
 import { removeWaitlistEntry } from "./waitlist.ts";
-import { createShipment, draftedQuantities, receiveShipment, shipShipment } from "./shipments.ts";
+import { createShipment, deleteShipment, draftedQuantities, receiveShipment, shipShipment, updateShipment } from "./shipments.ts";
 import { cancelTransfer, createTransfer, deleteTransfer, receiveTransfer, shipTransfer, updateTransfer } from "./transfers.ts";
 
 const body = (p: Params) => object(p.body ?? {}, "body");
@@ -37,8 +37,14 @@ export function inventoryExecutors(write: Write): Executors {
     "cm.inventory.transfer_receive": (ctx, params) => write(200, (tx, org, p) => receiveTransfer(tx, org, text(p, "id"), maybeVersion(p), transferReceiveInput(body(p)), ctx.requester.display))(ctx, params),
     "cm.inventory.transfer_cancel": (ctx, params) => write(200, (tx, org, p) => cancelTransfer(tx, org, text(p, "id"), maybeVersion(p), ctx.requester.display, p.requireNoShipments === true))(ctx, params),
     "cm.inventory.transfer_delete": write(200, (tx, org, p) => deleteTransfer(tx, org, text(p, "id"), version(p), p.requireNoShipments === true)),
+    "cm.inventory_shipment.update": write(200, (tx, org, p) => updateShipment(tx, org, text(p, "id"), version(p), shipmentUpdateInput(body(p)))),
+    "cm.inventory_shipment.delete": write(200, (tx, org, p) => deleteShipment(tx, org, text(p, "id"), version(p))),
+    "cm.inventory_shipment.create_in_transit": (ctx, params) => write(201, async (tx, org, p) => {
+      const created = await createShipment(tx, org, text(p, "id"), shipmentCreateInput(body(p)), version(p));
+      return shipShipment(tx, org, created.inventoryShipment.id, ctx.requester.display);
+    })(ctx, params),
     "cm.inventory_shipment.create": write(201, (tx, org, p) => createShipment(tx, org, text(p, "id"), shipmentCreateInput(body(p)), maybeVersion(p))),
-    "cm.inventory_shipment.ship": (ctx, params) => write(200, (tx, org, p) => shipShipment(tx, org, text(p, "id"), ctx.requester.display))(ctx, params),
+    "cm.inventory_shipment.ship": (ctx, params) => write(200, (tx, org, p) => shipShipment(tx, org, text(p, "id"), ctx.requester.display, maybeVersion(p)))(ctx, params),
     "cm.inventory_shipment.receive": (ctx, params) => write(200, (tx, org, p) => receiveShipment(tx, org, text(p, "id"), shipmentReceiveInput(body(p)), ctx.requester.display))(ctx, params),
     "cm.waitlist.remove": write(200, (tx, org, p) => removeWaitlistEntry(tx, org, text(p, "id"))),
   };

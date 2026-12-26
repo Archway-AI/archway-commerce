@@ -485,6 +485,10 @@ enum BulkOperationsSortKeys {
   CREATED_AT
 }
 
+input BuyerSignalInput {
+  countryCode: CountryCode!
+}
+
 input CalculateReturnInput {
   orderId: ID!
   returnLineItems: [CalculateReturnLineItemInput!] = []
@@ -1765,6 +1769,13 @@ type CurrencyFormats {
   moneyWithCurrencyInEmailsFormat: String!
 }
 
+type CurrencySetting {
+  currencyCode: CurrencyCode!
+  currencyName: String!
+  manualRate: Decimal
+  rateUpdatedAt: DateTime
+}
+
 type Customer implements Node {
   addresses(first: Int): [MailingAddress!]! @deprecated
   addressesV2(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MailingAddressConnection!
@@ -2033,7 +2044,7 @@ scalar DateTime
 
 scalar Decimal
 
-union Discount = DiscountAutomaticBasic | DiscountCodeBasic
+union Discount = DiscountAutomaticBasic | DiscountAutomaticBxgy | DiscountAutomaticFreeShipping | DiscountCodeBasic | DiscountCodeBxgy | DiscountCodeFreeShipping
 
 type DiscountAmount {
   amount: MoneyV2!
@@ -2045,7 +2056,7 @@ input DiscountAmountInput {
   appliesOnEachItem: Boolean
 }
 
-union DiscountAutomatic = DiscountAutomaticBasic
+union DiscountAutomatic = DiscountAutomaticBasic | DiscountAutomaticBxgy | DiscountAutomaticFreeShipping
 
 type DiscountAutomaticActivatePayload {
   automaticDiscountNode: DiscountAutomaticNode
@@ -2084,6 +2095,38 @@ type DiscountAutomaticBasicUpdatePayload {
   userErrors: [DiscountUserError!]!
 }
 
+type DiscountAutomaticBxgy {
+  asyncUsageCount: Int!
+  combinesWith: DiscountCombinesWith!
+  customerBuys: DiscountCustomerBuys!
+  customerGets: DiscountCustomerGets!
+  discountClasses: [DiscountClass!]!
+  endsAt: DateTime
+  startsAt: DateTime!
+  status: DiscountStatus!
+  title: String!
+}
+
+type DiscountAutomaticBxgyCreatePayload {
+  automaticDiscountNode: DiscountAutomaticNode
+  userErrors: [DiscountUserError!]!
+}
+
+input DiscountAutomaticBxgyInput {
+  combinesWith: DiscountCombinesWithInput
+  title: String
+  startsAt: DateTime
+  endsAt: DateTime
+  context: DiscountContextInput
+  customerBuys: DiscountCustomerBuysInput
+  customerGets: DiscountCustomerGetsInput
+}
+
+type DiscountAutomaticBxgyUpdatePayload {
+  automaticDiscountNode: DiscountAutomaticNode
+  userErrors: [DiscountUserError!]!
+}
+
 type DiscountAutomaticDeactivatePayload {
   automaticDiscountNode: DiscountAutomaticNode
   userErrors: [DiscountUserError!]!
@@ -2091,6 +2134,40 @@ type DiscountAutomaticDeactivatePayload {
 
 type DiscountAutomaticDeletePayload {
   deletedAutomaticDiscountId: ID
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountAutomaticFreeShipping {
+  asyncUsageCount: Int!
+  combinesWith: DiscountCombinesWith!
+  destinationSelection: DiscountShippingDestinationSelection!
+  discountClasses: [DiscountClass!]!
+  endsAt: DateTime
+  maximumShippingPrice: MoneyV2
+  minimumRequirement: DiscountMinimumRequirement
+  startsAt: DateTime!
+  status: DiscountStatus!
+  title: String!
+}
+
+type DiscountAutomaticFreeShippingCreatePayload {
+  automaticDiscountNode: DiscountAutomaticNode
+  userErrors: [DiscountUserError!]!
+}
+
+input DiscountAutomaticFreeShippingInput {
+  title: String
+  startsAt: DateTime
+  endsAt: DateTime
+  context: DiscountContextInput
+  combinesWith: DiscountCombinesWithInput
+  minimumRequirement: DiscountMinimumRequirementInput
+  destination: DiscountShippingDestinationSelectionInput
+  maximumShippingPrice: Decimal
+}
+
+type DiscountAutomaticFreeShippingUpdatePayload {
+  automaticDiscountNode: DiscountAutomaticNode
   userErrors: [DiscountUserError!]!
 }
 
@@ -2109,7 +2186,7 @@ enum DiscountClass {
   SHIPPING
 }
 
-union DiscountCode = DiscountCodeBasic
+union DiscountCode = DiscountCodeBasic | DiscountCodeBxgy | DiscountCodeFreeShipping
 
 type DiscountCodeActivatePayload {
   codeDiscountNode: DiscountCodeNode
@@ -2158,6 +2235,45 @@ type DiscountCodeBasicUpdatePayload {
   userErrors: [DiscountUserError!]!
 }
 
+type DiscountCodeBxgy {
+  appliesOncePerCustomer: Boolean!
+  asyncUsageCount: Int!
+  codes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountCodeSortKeys = ID, query: String, savedSearchId: ID): DiscountRedeemCodeConnection!
+  codesCount: Count
+  combinesWith: DiscountCombinesWith!
+  customerBuys: DiscountCustomerBuys!
+  customerGets: DiscountCustomerGets!
+  discountClasses: [DiscountClass!]!
+  endsAt: DateTime
+  startsAt: DateTime!
+  status: DiscountStatus!
+  title: String!
+  usageLimit: Int
+}
+
+type DiscountCodeBxgyCreatePayload {
+  codeDiscountNode: DiscountCodeNode
+  userErrors: [DiscountUserError!]!
+}
+
+input DiscountCodeBxgyInput {
+  combinesWith: DiscountCombinesWithInput
+  title: String
+  startsAt: DateTime
+  endsAt: DateTime
+  appliesOncePerCustomer: Boolean
+  code: String
+  usageLimit: Int
+  context: DiscountContextInput
+  customerBuys: DiscountCustomerBuysInput
+  customerGets: DiscountCustomerGetsInput
+}
+
+type DiscountCodeBxgyUpdatePayload {
+  codeDiscountNode: DiscountCodeNode
+  userErrors: [DiscountUserError!]!
+}
+
 type DiscountCodeDeactivatePayload {
   codeDiscountNode: DiscountCodeNode
   userErrors: [DiscountUserError!]!
@@ -2165,6 +2281,47 @@ type DiscountCodeDeactivatePayload {
 
 type DiscountCodeDeletePayload {
   deletedCodeDiscountId: ID
+  userErrors: [DiscountUserError!]!
+}
+
+type DiscountCodeFreeShipping {
+  appliesOncePerCustomer: Boolean!
+  asyncUsageCount: Int!
+  codes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountCodeSortKeys = ID, query: String, savedSearchId: ID): DiscountRedeemCodeConnection!
+  codesCount: Count
+  combinesWith: DiscountCombinesWith!
+  destinationSelection: DiscountShippingDestinationSelection!
+  discountClasses: [DiscountClass!]!
+  endsAt: DateTime
+  maximumShippingPrice: MoneyV2
+  minimumRequirement: DiscountMinimumRequirement
+  startsAt: DateTime!
+  status: DiscountStatus!
+  title: String!
+  usageLimit: Int
+}
+
+type DiscountCodeFreeShippingCreatePayload {
+  codeDiscountNode: DiscountCodeNode
+  userErrors: [DiscountUserError!]!
+}
+
+input DiscountCodeFreeShippingInput {
+  combinesWith: DiscountCombinesWithInput
+  title: String
+  startsAt: DateTime
+  endsAt: DateTime
+  appliesOncePerCustomer: Boolean
+  code: String
+  usageLimit: Int
+  context: DiscountContextInput
+  minimumRequirement: DiscountMinimumRequirementInput
+  destination: DiscountShippingDestinationSelectionInput
+  maximumShippingPrice: Decimal
+}
+
+type DiscountCodeFreeShippingUpdatePayload {
+  codeDiscountNode: DiscountCodeNode
   userErrors: [DiscountUserError!]!
 }
 
@@ -2214,6 +2371,35 @@ input DiscountContextInput {
   markets: DiscountMarketsInput
 }
 
+type DiscountCountries {
+  countries: [CountryCode!]!
+}
+
+input DiscountCountriesInput {
+  add: [CountryCode!]
+  remove: [CountryCode!]
+}
+
+type DiscountCountryAll {
+  allCountries: Boolean!
+}
+
+type DiscountCustomerBuys {
+  items: DiscountItems!
+  value: DiscountCustomerBuysValue!
+}
+
+input DiscountCustomerBuysInput {
+  value: DiscountCustomerBuysValueInput
+  items: DiscountItemsInput
+}
+
+union DiscountCustomerBuysValue = DiscountQuantity
+
+input DiscountCustomerBuysValueInput {
+  quantity: UnsignedInt64
+}
+
 type DiscountCustomerGets {
   items: DiscountItems!
   value: DiscountCustomerGetsValue!
@@ -2226,7 +2412,7 @@ input DiscountCustomerGetsInput {
   appliesOnSubscription: Boolean
 }
 
-union DiscountCustomerGetsValue = DiscountAmount | DiscountPercentage
+union DiscountCustomerGetsValue = DiscountAmount | DiscountOnQuantity | DiscountPercentage
 
 input DiscountCustomerGetsValueInput {
   discountOnQuantity: DiscountOnQuantityInput
@@ -2243,6 +2429,8 @@ input DiscountCustomersInput {
   add: [ID!]
   remove: [ID!]
 }
+
+union DiscountEffect = DiscountPercentage
 
 input DiscountEffectInput {
   percentage: Float
@@ -2345,6 +2533,11 @@ type DiscountNodeEdge {
   node: DiscountNode!
 }
 
+type DiscountOnQuantity {
+  effect: DiscountEffect!
+  quantity: DiscountQuantity!
+}
+
 input DiscountOnQuantityInput {
   quantity: UnsignedInt64
   effect: DiscountEffectInput
@@ -2363,6 +2556,10 @@ input DiscountProductsInput {
   productsToRemove: [ID!]
   productVariantsToAdd: [ID!]
   productVariantsToRemove: [ID!]
+}
+
+type DiscountQuantity {
+  quantity: UnsignedInt64!
 }
 
 type DiscountRedeemCode {
@@ -2417,6 +2614,13 @@ type DiscountRedeemCodeEdge {
 
 input DiscountRedeemCodeInput {
   code: String!
+}
+
+union DiscountShippingDestinationSelection = DiscountCountries | DiscountCountryAll
+
+input DiscountShippingDestinationSelectionInput {
+  all: Boolean = false
+  countries: DiscountCountriesInput
 }
 
 enum DiscountSortKeys {
@@ -3228,6 +3432,12 @@ input ImageTransformInput {
   preferredContentType: ImageContentType
 }
 
+enum InclusiveTaxPricingStrategy {
+  ADD_TAXES_AT_CHECKOUT
+  INCLUDES_TAXES_IN_PRICE
+  INCLUDES_TAXES_IN_PRICE_BASED_ON_COUNTRY
+}
+
 input IncomingRequestLineItemInput {
   fulfillmentOrderLineItemId: ID!
   message: String
@@ -3553,6 +3763,7 @@ enum InventorySetQuantitiesUserErrorCode {
 }
 
 type InventoryShipment implements Node {
+  barcode: String
   createdAt: DateTime!
   dateCreated: DateTime
   dateReceived: DateTime
@@ -3570,16 +3781,85 @@ type InventoryShipment implements Node {
   tracking: InventoryShipmentTracking
 }
 
+type InventoryShipmentAddItemsPayload {
+  addedItems: [InventoryShipmentLineItem!]
+  inventoryShipment: InventoryShipment
+  userErrors: [InventoryShipmentAddItemsUserError!]!
+}
+
+type InventoryShipmentAddItemsUserError {
+  code: InventoryShipmentAddItemsUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryShipmentAddItemsUserErrorCode {
+  BUNDLED_ITEM
+  DUPLICATE_ITEM
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  INVALID_QUANTITY
+  INVALID_SHIPMENT_STATUS
+  ITEM_NOT_FOUND
+  LOCATION_NOT_ACTIVE
+  SHIPMENT_NOT_FOUND
+  UNTRACKED_ITEM
+  LOCATION_NOT_FOUND
+  ACTIVATION_FAILED
+  INVENTORY_STATE_NOT_ACTIVE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
 type InventoryShipmentConnection {
   edges: [InventoryShipmentEdge!]!
   nodes: [InventoryShipment!]!
   pageInfo: PageInfo!
 }
 
+type InventoryShipmentCreateInTransitPayload {
+  inventoryShipment: InventoryShipment
+  userErrors: [InventoryShipmentCreateInTransitUserError!]!
+}
+
+type InventoryShipmentCreateInTransitUserError {
+  code: InventoryShipmentCreateInTransitUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryShipmentCreateInTransitUserErrorCode {
+  BARCODE_DUPLICATE
+  BARCODE_TOO_LONG
+  DUPLICATE_ITEM
+  EMPTY_SHIPMENT_INPUT
+  IDEMPOTENCY_CONCURRENT_REQUEST
+  IDEMPOTENCY_KEY_PARAMETER_MISMATCH
+  IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED
+  INVALID_ITEM
+  INVALID_QUANTITY
+  INVALID_SHIPMENT_INPUT
+  INVALID_TRANSFER_STATUS
+  INVALID_URL
+  ITEM_NOT_FOUND
+  ITEMS_EMPTY
+  LOCATION_NOT_ACTIVE
+  SHIPMENT_NOT_FOUND
+  TRANSFER_NOT_FOUND
+  UNTRACKED_ITEM
+  INVENTORY_STATE_NOT_ACTIVE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
 input InventoryShipmentCreateInput {
   movementId: ID!
   trackingInput: InventoryShipmentTrackingInput
   lineItems: [InventoryShipmentLineItemInput!]!
+  barcode: String
 }
 
 type InventoryShipmentCreatePayload {
@@ -3613,6 +3893,25 @@ enum InventoryShipmentCreateUserErrorCode {
   TRANSFER_NOT_FOUND
   UNTRACKED_ITEM
   IDEMPOTENCY_RECORD_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type InventoryShipmentDeletePayload {
+  id: ID
+  userErrors: [InventoryShipmentDeleteUserError!]!
+}
+
+type InventoryShipmentDeleteUserError {
+  code: InventoryShipmentDeleteUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryShipmentDeleteUserErrorCode {
+  INVALID_SHIPMENT_STATUS
+  SHIPMENT_NOT_FOUND
   PENDING_APPROVAL
   GOVERNANCE_DENIED
   INVALID
@@ -3717,6 +4016,69 @@ enum InventoryShipmentReceiveUserErrorCode {
   INVALID
 }
 
+type InventoryShipmentRemoveItemsPayload {
+  inventoryShipment: InventoryShipment
+  userErrors: [InventoryShipmentRemoveItemsUserError!]!
+}
+
+type InventoryShipmentRemoveItemsUserError {
+  code: InventoryShipmentRemoveItemsUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryShipmentRemoveItemsUserErrorCode {
+  LOCATION_NOT_FOUND
+  INTERNAL_ERROR
+  INVALID_QUANTITY
+  INVALID_SHIPMENT_STATUS
+  ITEM_NOT_FOUND
+  LOCATION_NOT_ACTIVE
+  SHIPMENT_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type InventoryShipmentSetBarcodePayload {
+  inventoryShipment: InventoryShipment
+  userErrors: [InventoryShipmentSetBarcodeUserError!]!
+}
+
+type InventoryShipmentSetBarcodeUserError {
+  code: InventoryShipmentSetBarcodeUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryShipmentSetBarcodeUserErrorCode {
+  BARCODE_DUPLICATE
+  BARCODE_TOO_LONG
+  SHIPMENT_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
+type InventoryShipmentSetTrackingPayload {
+  inventoryShipment: InventoryShipment
+  userErrors: [InventoryShipmentSetTrackingUserError!]!
+}
+
+type InventoryShipmentSetTrackingUserError {
+  code: InventoryShipmentSetTrackingUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryShipmentSetTrackingUserErrorCode {
+  INVALID_URL
+  SHIPMENT_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
+}
+
 enum InventoryShipmentSortKeys {
   CREATED_AT
   ID
@@ -3743,6 +4105,35 @@ input InventoryShipmentTrackingInput {
   company: String
   trackingUrl: URL
   arrivesAt: DateTime
+}
+
+input InventoryShipmentUpdateItemQuantitiesInput {
+  shipmentLineItemId: ID!
+  quantity: Int!
+}
+
+type InventoryShipmentUpdateItemQuantitiesPayload {
+  shipment: InventoryShipment
+  updatedLineItems: [InventoryShipmentLineItem!]
+  userErrors: [InventoryShipmentUpdateItemQuantitiesUserError!]!
+}
+
+type InventoryShipmentUpdateItemQuantitiesUserError {
+  code: InventoryShipmentUpdateItemQuantitiesUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum InventoryShipmentUpdateItemQuantitiesUserErrorCode {
+  LOCATION_NOT_FOUND
+  INVALID_QUANTITY
+  INVALID_SHIPMENT_STATUS
+  ITEM_NOT_FOUND
+  LOCATION_NOT_ACTIVE
+  SHIPMENT_NOT_FOUND
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+  INVALID
 }
 
 type InventorySupplierSnapshot {
@@ -4407,6 +4798,289 @@ input MailingAddressInput {
   phone: String
   provinceCode: String
   zip: String
+}
+
+type Market implements Node {
+  conditions: MarketConditions
+  createdAt: DateTime!
+  currencySettings: MarketCurrencySettings
+  handle: String!
+  id: ID!
+  name: String!
+  priceInclusions: MarketPriceInclusions
+  status: MarketStatus!
+  type: MarketType!
+}
+
+enum MarketConditionApplicationType {
+  SPECIFIED
+  ALL
+}
+
+enum MarketConditionType {
+  REGION
+  LOCATION
+  COMPANY_LOCATION
+  CHANNEL
+}
+
+type MarketConditions {
+  conditionTypes: [MarketConditionType!]!
+  regionsCondition: RegionsCondition
+}
+
+input MarketConditionsInput {
+  regionsCondition: MarketConditionsRegionsInput
+}
+
+input MarketConditionsRegionInput {
+  countryCode: CountryCode!
+}
+
+input MarketConditionsRegionsInput {
+  regions: [MarketConditionsRegionInput!]
+  applicationLevel: MarketConditionApplicationType
+}
+
+input MarketConditionsUpdateInput {
+  conditionsToAdd: MarketConditionsInput
+  conditionsToDelete: MarketConditionsInput
+}
+
+type MarketConnection {
+  edges: [MarketEdge!]!
+  nodes: [Market!]!
+  pageInfo: PageInfo!
+}
+
+input MarketCreateInput {
+  name: String!
+  handle: String
+  conditions: MarketConditionsInput
+  status: MarketStatus
+  currencySettings: MarketCurrencySettingsUpdateInput
+  priceInclusions: MarketPriceInclusionsInput
+}
+
+type MarketCreatePayload {
+  market: Market
+  userErrors: [MarketUserError!]!
+}
+
+type MarketCurrencySettings {
+  baseCurrency: CurrencySetting!
+  localCurrencies: Boolean!
+  roundingEnabled: Boolean!
+}
+
+input MarketCurrencySettingsUpdateInput {
+  baseCurrency: CurrencyCode
+  baseCurrencyManualRate: Decimal
+  localCurrencies: Boolean
+  roundingEnabled: Boolean
+}
+
+type MarketDeletePayload {
+  deletedId: ID
+  userErrors: [MarketUserError!]!
+}
+
+type MarketEdge {
+  cursor: String!
+  node: Market!
+}
+
+type MarketPriceInclusions {
+  inclusiveTaxPricingStrategy: InclusiveTaxPricingStrategy!
+}
+
+input MarketPriceInclusionsInput {
+  taxPricingStrategy: InclusiveTaxPricingStrategy
+}
+
+interface MarketRegion {
+  id: ID!
+  name: String!
+}
+
+type MarketRegionConnection {
+  edges: [MarketRegionEdge!]!
+  nodes: [MarketRegion!]!
+  pageInfo: PageInfo!
+}
+
+type MarketRegionCountry implements MarketRegion & Node {
+  code: CountryCode!
+  id: ID!
+  name: String!
+}
+
+type MarketRegionEdge {
+  cursor: String!
+  node: MarketRegion!
+}
+
+enum MarketStatus {
+  ACTIVE
+  DRAFT
+}
+
+enum MarketType {
+  NONE
+  REGION
+  LOCATION
+  COMPANY_LOCATION
+  CHANNEL
+}
+
+input MarketUpdateInput {
+  name: String
+  handle: String
+  conditions: MarketConditionsUpdateInput
+  status: MarketStatus
+  currencySettings: MarketCurrencySettingsUpdateInput
+  priceInclusions: MarketPriceInclusionsInput
+}
+
+type MarketUpdatePayload {
+  market: Market
+  userErrors: [MarketUserError!]!
+}
+
+type MarketUserError {
+  code: MarketUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum MarketUserErrorCode {
+  INVALID
+  TAKEN
+  TOO_LONG
+  TOO_SHORT
+  BLANK
+  INCLUSION
+  MARKET_NOT_FOUND
+  REGION_NOT_FOUND
+  PROVINCE_DOES_NOT_EXIST
+  SUBDIVISION_DOES_NOT_EXIST
+  WEB_PRESENCE_NOT_FOUND
+  CANNOT_ADD_REGIONS_TO_PRIMARY_MARKET @deprecated
+  CANNOT_DELETE_ONLY_REGION
+  REQUIRES_EXACTLY_ONE_OPTION @deprecated
+  CANNOT_DELETE_PRIMARY_MARKET
+  CANNOT_DELETE_SUBDIVISION_MARKET
+  EXCEEDS_MAX_MULTI_CONTEXT_MARKETS
+  DOMAIN_NOT_FOUND
+  SUBFOLDER_SUFFIX_MUST_CONTAIN_ONLY_LETTERS @deprecated
+  SUBFOLDER_SUFFIX_MUST_BE_AT_LEAST_2_LETTERS
+  SUBFOLDER_SUFFIX_CANNOT_BE_SCRIPT_CODE
+  NO_LANGUAGES
+  NO_LOCAL_CURRENCIES_ON_SINGLE_COUNTRY_MARKET @deprecated
+  NO_ROUNDING_ON_LEGACY_MARKET @deprecated
+  DUPLICATE_LANGUAGES
+  DUPLICATE_REGION_MARKET
+  DUPLICATE_UNIQUE_MARKET
+  REGION_SPECIFIC_LANGUAGE
+  CANNOT_HAVE_SUBFOLDER_AND_DOMAIN
+  CANNOT_ADD_WEB_PRESENCE_TO_PRIMARY_MARKET @deprecated
+  MARKET_REACHED_WEB_PRESENCE_LIMIT
+  MARKET_NOT_COMPATIBLE_WITH_CONDITION_TYPES @deprecated
+  MISSING_COUNTRY_CODE
+  MISSING_PROVINCE_CODE
+  MISSING_SUBDIVISION_CODE
+  CANNOT_HAVE_MULTIPLE_SUBFOLDERS_PER_MARKET
+  CANNOT_HAVE_BOTH_SUBFOLDER_AND_DOMAIN_WEB_PRESENCES
+  REQUIRES_DOMAIN_OR_SUBFOLDER
+  PRIMARY_MARKET_MUST_USE_PRIMARY_DOMAIN @deprecated
+  CANNOT_DELETE_PRIMARY_MARKET_WEB_PRESENCE @deprecated
+  SHOP_REACHED_MARKETS_LIMIT @deprecated
+  CANNOT_DISABLE_PRIMARY_MARKET
+  UNPUBLISHED_LANGUAGE
+  DISABLED_LANGUAGE
+  CANNOT_SET_DEFAULT_LOCALE_TO_NULL
+  UNSUPPORTED_COUNTRY_REGION
+  CANNOT_ADD_CUSTOMER_DOMAIN
+  MARKET_MANAGER_NOT_COMPATIBLE_WITH_CONDITION_TYPES
+  GENERIC_ERROR
+  MARKET_UPDATE_CONCURRENT_MODIFICATION
+  INVALID_STATUS_AND_ENABLED_COMBINATION
+  INVALID_PROVINCE_FORMAT
+  INVALID_SUBDIVISION_FORMAT
+  CONDITIONS_NOT_FOUND
+  SPECIFIED_CONDITIONS_CANNOT_BE_EMPTY
+  CUSTOMIZATIONS_NOT_FOUND
+  DISCOUNT_NOT_MARKET_CONTEXTUAL
+  DISCOUNT_EXCEEDS_MARKET_LIMIT
+  DISCOUNT_NOT_COMPATIBLE_WITH_B2B_MARKET
+  WILDCARD_NOT_SUPPORTED
+  SPECIFIED_NOT_VALID_FOR_INPUT
+  WEB_PRESENCE_NOT_COMPATIBLE_WITH_CONDITION_TYPES
+  CATALOG_NOT_COMPATIBLE_WITH_CONDITION_TYPES
+  CATALOG_TYPE_NOT_SUPPORTED
+  INCLUSIVE_PRICING_NOT_COMPATIBLE_WITH_CONDITION_TYPES
+  INCOMPATIBLE_CONDITIONS
+  SHIPPING_NOT_COMPATIBLE_WITH_CONDITION_TYPES
+  MANAGED_MARKET
+  MULTIPLE_CURRENCIES_NOT_SUPPORTED
+  UNSUPPORTED_CURRENCY
+  ADAPTIVE_PRICING_REQUIRES_LOCAL_CURRENCIES
+  SHOP_MUST_HAVE_PRIMARY_DOMAIN_WEB_PRESENCE
+  MUST_HAVE_AT_LEAST_ONE_ACTIVE_REGION_MARKET
+  USER_LACKS_PERMISSION
+  CONTAINS_REGIONS_THAT_CANNOT_BE_MANAGED
+  UNIFIED_MARKETS_NOT_ENABLED @deprecated
+  WEB_PRESENCE_REACHED_MARKETS_LIMIT
+  WEB_PRESENCE_RETAIL_LOCATION @deprecated
+  CATALOG_CONDITION_TYPES_MUST_BE_THE_SAME
+  MARKET_CANT_HAVE_DIRECT_CONNECTION_CATALOG
+  NOT_ENTITLED_TO_ACTIVATE_MARKET
+  B2B_MARKET_MUST_BE_MERCHANT_MANAGED
+  POS_LOCATION_MARKET_MUST_BE_MERCHANT_MANAGED
+  MANAGED_MARKETS_CATALOG_NOT_ALLOWED
+  MANAGED_MARKETS_RESOURCE_NOT_ALLOWED
+  RETAIL_LOCATION_CURRENCY_MUST_BE_LOCAL
+  MANAGED_MARKET_CURRENCY_MUST_MATCH_COUNTRY
+  CATALOGS_WITH_VOLUME_PRICING_OR_QUANTITY_RULES_NOT_SUPPORTED
+  MIXED_COUNTRY_LOCATIONS_NOT_ALLOWED
+  MIXED_COUNTRY_SUBDIVISIONS_NOT_ALLOWED
+  SUBDIVISION_MARKET_REQUIRES_COUNTRY_COVERAGE
+  LOCATION_MATCH_ALL_REQUIRES_ONE_SPECIFIC_REGION
+  LOCATION_REGION_COUNTRY_MISMATCH
+  UNPERMITTED_ENTITLEMENTS_MARKET_CATALOGS
+  CANNOT_ACTIVATE_MARKET_B2B_CATALOG_LIMIT_REACHED
+  B2B_CATALOG_LIMIT_REACHED
+  INVALID_CHANNEL_IDS
+  INVALID_COUNTRY_AND_SUBDIVISION_CONDITIONS
+  SUBDIVISION_MUST_BELONG_TO_COUNTRY
+  CANNOT_ADD_ALL_SUBDIVISIONS_FOR_A_COUNTRY_TO_A_MARKET
+  INVALID_RESPONDER_FOR_PROVINCE_DRIVEN_MARKET @deprecated
+  INVALID_CUSTOMIZATION_FOR_SUBDIVISION_CONDITION
+  INCOMPATIBLE_CONFIGURATION
+  CHANNEL_MARKET_MUST_HAVE_SINGLE_CHANNEL_DRIVER
+  CHANNEL_NOT_VALID_FOR_CHANNEL_MARKET
+  CHANNEL_DRIVER_MUST_HAVE_CHANNEL_SPECIFICATION
+  REGION_NOT_SUPPORTED_FOR_CHANNEL
+  ADAPTIVE_PRICING_REQUIRES_MANAGED_MARKETS
+  ADAPTIVE_PRICING_REQUIRED_SETUP_ERROR
+  GLOBAL_E_PRICING_STRATEGY_NOT_PERMITTED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type MarketsResolvedValues {
+  currencyCode: CurrencyCode!
+  priceInclusivity: ResolvedPriceInclusivity!
+}
+
+enum MarketsSortKeys {
+  CREATED_AT
+  ID
+  MARKET_CONDITION_TYPES
+  MARKET_TYPE
+  NAME
+  STATUS
+  UPDATED_AT
 }
 
 interface Media {
@@ -5433,13 +6107,21 @@ type Mutation {
   discountAutomaticActivate(id: ID!): DiscountAutomaticActivatePayload
   discountAutomaticBasicCreate(automaticBasicDiscount: DiscountAutomaticBasicInput!): DiscountAutomaticBasicCreatePayload
   discountAutomaticBasicUpdate(id: ID!, automaticBasicDiscount: DiscountAutomaticBasicInput!): DiscountAutomaticBasicUpdatePayload
+  discountAutomaticBxgyCreate(automaticBxgyDiscount: DiscountAutomaticBxgyInput!): DiscountAutomaticBxgyCreatePayload
+  discountAutomaticBxgyUpdate(id: ID!, automaticBxgyDiscount: DiscountAutomaticBxgyInput!): DiscountAutomaticBxgyUpdatePayload
   discountAutomaticDeactivate(id: ID!): DiscountAutomaticDeactivatePayload
   discountAutomaticDelete(id: ID!): DiscountAutomaticDeletePayload
+  discountAutomaticFreeShippingCreate(freeShippingAutomaticDiscount: DiscountAutomaticFreeShippingInput!): DiscountAutomaticFreeShippingCreatePayload
+  discountAutomaticFreeShippingUpdate(id: ID!, freeShippingAutomaticDiscount: DiscountAutomaticFreeShippingInput!): DiscountAutomaticFreeShippingUpdatePayload
   discountCodeActivate(id: ID!): DiscountCodeActivatePayload
   discountCodeBasicCreate(basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicCreatePayload
   discountCodeBasicUpdate(id: ID!, basicCodeDiscount: DiscountCodeBasicInput!): DiscountCodeBasicUpdatePayload
+  discountCodeBxgyCreate(bxgyCodeDiscount: DiscountCodeBxgyInput!): DiscountCodeBxgyCreatePayload
+  discountCodeBxgyUpdate(id: ID!, bxgyCodeDiscount: DiscountCodeBxgyInput!): DiscountCodeBxgyUpdatePayload
   discountCodeDeactivate(id: ID!): DiscountCodeDeactivatePayload
   discountCodeDelete(id: ID!): DiscountCodeDeletePayload
+  discountCodeFreeShippingCreate(freeShippingCodeDiscount: DiscountCodeFreeShippingInput!): DiscountCodeFreeShippingCreatePayload
+  discountCodeFreeShippingUpdate(id: ID!, freeShippingCodeDiscount: DiscountCodeFreeShippingInput!): DiscountCodeFreeShippingUpdatePayload
   discountCodeRedeemCodeBulkDelete(discountId: ID!, search: String, savedSearchId: ID, ids: [ID!]): DiscountCodeRedeemCodeBulkDeletePayload
   discountRedeemCodeBulkAdd(discountId: ID!, codes: [DiscountRedeemCodeInput!]!): DiscountRedeemCodeBulkAddPayload
   draftOrderCreate(input: DraftOrderInput!): DraftOrderCreatePayload
@@ -5468,9 +6150,16 @@ type Mutation {
   inventoryAdjustQuantities(input: InventoryAdjustQuantitiesInput!): InventoryAdjustQuantitiesPayload
   inventoryMoveQuantities(input: InventoryMoveQuantitiesInput!): InventoryMoveQuantitiesPayload @deprecated
   inventorySetQuantities(input: InventorySetQuantitiesInput!): InventorySetQuantitiesPayload
+  inventoryShipmentAddItems(id: ID!, lineItems: [InventoryShipmentLineItemInput!]!): InventoryShipmentAddItemsPayload
   inventoryShipmentCreate(input: InventoryShipmentCreateInput!): InventoryShipmentCreatePayload
+  inventoryShipmentCreateInTransit(input: InventoryShipmentCreateInput!): InventoryShipmentCreateInTransitPayload
+  inventoryShipmentDelete(id: ID!): InventoryShipmentDeletePayload
   inventoryShipmentMarkInTransit(id: ID!, dateShipped: DateTime): InventoryShipmentMarkInTransitPayload
   inventoryShipmentReceive(id: ID!, lineItems: [InventoryShipmentReceiveItemInput!], dateReceived: DateTime, bulkReceiveAction: InventoryShipmentReceiveLineItemReason): InventoryShipmentReceivePayload
+  inventoryShipmentRemoveItems(id: ID!, lineItems: [ID!]!): InventoryShipmentRemoveItemsPayload
+  inventoryShipmentSetBarcode(id: ID!, barcode: String!): InventoryShipmentSetBarcodePayload
+  inventoryShipmentSetTracking(id: ID!, tracking: InventoryShipmentTrackingInput!): InventoryShipmentSetTrackingPayload
+  inventoryShipmentUpdateItemQuantities(id: ID!, items: [InventoryShipmentUpdateItemQuantitiesInput!] = []): InventoryShipmentUpdateItemQuantitiesPayload
   inventoryTransferCancel(id: ID!): InventoryTransferCancelPayload
   inventoryTransferCreate(input: InventoryTransferCreateInput!): InventoryTransferCreatePayload
   inventoryTransferDelete(id: ID!): InventoryTransferDeletePayload
@@ -5482,6 +6171,9 @@ type Mutation {
   locationAdd(input: LocationAddInput!): LocationAddPayload
   locationDeactivate(locationId: ID!, destinationLocationId: ID): LocationDeactivatePayload
   locationEdit(id: ID!, input: LocationEditInput!): LocationEditPayload
+  marketCreate(input: MarketCreateInput!): MarketCreatePayload
+  marketDelete(id: ID!): MarketDeletePayload
+  marketUpdate(id: ID!, input: MarketUpdateInput!): MarketUpdatePayload
   menuCreate(title: String!, handle: String!, items: [MenuItemCreateInput!]!): MenuCreatePayload
   menuDelete(id: ID!): MenuDeletePayload
   menuUpdate(id: ID!, title: String!, handle: String, items: [MenuItemUpdateInput!]!): MenuUpdatePayload
@@ -6531,6 +7223,9 @@ type QueryRoot {
   locationByIdentifier(identifier: LocationIdentifierInput!): Location
   locations(includeLegacy: Boolean = false, includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: LocationSortKeys = NAME, query: String): LocationConnection!
   locationsCount(query: String, limit: Int = 10000): Count
+  market(id: ID!): Market
+  markets(type: MarketType = null, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: MarketsSortKeys = NAME, query: String): MarketConnection!
+  marketsResolvedValues(buyerSignal: BuyerSignalInput!): MarketsResolvedValues!
   menu(id: ID!): Menu
   menus(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: MenuSortKeys = ID, query: String): MenuConnection!
   metafieldDefinition(identifier: MetafieldDefinitionIdentifierInput): MetafieldDefinition
@@ -6697,6 +7392,15 @@ type RefundShippingLineConnection {
 type RefundShippingLineEdge {
   cursor: String!
   node: RefundShippingLine!
+}
+
+type RegionsCondition {
+  applicationLevel: MarketConditionApplicationType
+  regions(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketRegionConnection!
+}
+
+type ResolvedPriceInclusivity {
+  taxesIncluded: Boolean!
 }
 
 type RestockingFee {

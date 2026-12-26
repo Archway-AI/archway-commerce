@@ -17,6 +17,8 @@ import { installScopeGuard } from "../apps/guard.ts";
 import { SHOP_OWN_TYPES, shouldRedactField } from "../governance/pii.ts";
 import { automaticMutationResolvers, automaticQueryResolvers } from "./automatic-discounts.ts";
 import { purchaseQueryResolvers } from "./purchase-orders.ts";
+import { offerMutationResolvers } from "./offers.ts";
+import { marketMutationResolvers, marketQueryResolvers } from "./markets.ts";
 import { transferMutationResolvers, transferQueryResolvers } from "./inventory-transfers.ts";
 import { orderEditMutationResolvers, orderEditQueryResolvers } from "./order-edits.ts";
 import { returnMutationResolvers, returnQueryResolvers } from "./returns.ts";
@@ -107,6 +109,7 @@ function invalidKey(message: string): never {
 const requiresKey = new Set([
   "inventoryAdjustQuantities", "inventoryMoveQuantities", "inventorySetQuantities", "locationActivate", "locationDeactivate",
   "inventoryTransferCreate", "inventoryTransferDuplicate", "inventoryTransferSetItems", "inventoryShipmentCreate", "inventoryShipmentReceive",
+  "inventoryShipmentCreateInTransit", "inventoryShipmentAddItems",
 ]);
 
 function mutationContext(ctx: AdminGraphqlCtx, info: GraphQLResolveInfo): AdminGraphqlCtx {
@@ -145,6 +148,7 @@ export const adminQueryResolvers = {
   ...editorialQueryResolvers,
   ...automaticQueryResolvers,
   ...purchaseQueryResolvers,
+  ...marketQueryResolvers,
   ...transferQueryResolvers,
   ...orderEditQueryResolvers,
   ...returnQueryResolvers,
@@ -165,6 +169,8 @@ export const adminQueryResolvers = {
 
 export const adminMutationResolvers = {
   ...automaticMutationResolvers,
+  ...offerMutationResolvers,
+  ...marketMutationResolvers,
   ...transferMutationResolvers,
   ...orderEditMutationResolvers,
   ...returnMutationResolvers,

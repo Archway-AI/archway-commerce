@@ -7,22 +7,23 @@
 // A shipment's receipts feed the transfer's own counters (damaged and quality control count as received), so cancelTransfer, which sends back what has not
 // been received, stays right. The transfer is TRANSFERRED once every one of its lines is received or rejected in full. Each change queues `inventory_shipments/<verb>`.
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { requireVersion } from "../admin/catalog.ts";
 import { userError, WriteError } from "../admin/input.ts";
+import { pgError } from "../checkout/db-errors.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { inventoryShipmentLines, inventoryShipments, inventoryTransferLines, inventoryTransfers, outbox } from "../db/schema.ts";
 import { lockLevels, move, queueLevelEvents, requireLocation, requireStocked } from "./ledger.ts";
 import { moveUnavailableReceived } from "./receipt.ts";
 import { bump, linesOf as transferLines, lockTransfer, queue as queueTransfer } from "./transfers.ts";
-import type { shipmentCreateInput, shipmentReceiveInput } from "./input.ts";
+import type { shipmentCreateInput, shipmentReceiveInput, shipmentUpdateInput } from "./input.ts";
 
 type Shipment = typeof inventoryShipments.$inferSelect;
 type Line = typeof inventoryShipmentLines.$inferSelect;
 
 export function shipmentView(s: Shipment, lines: Line[]) {
   return {
-    id: s.id, transferId: s.transferId, status: s.status, trackingNumber: s.trackingNumber, trackingCompany: s.trackingCompany, trackingUrl: s.trackingUrl,
+    id: s.id, transferId: s.transferId, version: s.version, barcode: s.barcode, status: s.status, trackingNumber: s.trackingNumber, trackingCompany: s.trackingCompany, trackingUrl: s.trackingUrl,
     estimatedArrivalAt: s.estimatedArrivalAt?.toISOString() ?? null, shippedAt: s.shippedAt?.toISOString() ?? null, receivedAt: s.receivedAt?.toISOString() ?? null,
     createdAt: s.createdAt.toISOString(), totalQuantity: lines.reduce((n, l) => n + l.quantity, 0),
     receivedQuantity: lines.reduce((n, l) => n + l.acceptedQuantity + l.rejectedQuantity + l.damagedQuantity + l.qualityControlQuantity, 0),
@@ -65,32 +66,102 @@ export async function draftedQuantities(tx: Tx, orgId: string, transferId: strin
   return new Map(drafts.map((c) => [c.variantId, c.n]));
 }
 
-export async function createShipment(tx: Tx, orgId: string, transferId: string, input: ReturnType<typeof shipmentCreateInput>, expected?: number) {
-  const t = await lockTransfer(tx, orgId, transferId);
-  if (expected !== undefined) requireVersion(expected, t.version);
-  if (!OPEN_TRANSFER.includes(t.status)) throw BAD_TRANSFER();
+function barcodeFailure(error: unknown): never {
+  const cause = pgError(error);
+  if (cause?.code === "23505" && cause.constraint === "cm__inventory_shipments_barcode_ux") {
+    throw userError(409, ["barcode"], "Another shipment uses this barcode", "BARCODE_DUPLICATE");
+  }
+  throw error;
+}
+
+// The transfer lock serializes changes to the space shared by all its shipments.
+async function checkCapacity(tx: Tx, orgId: string, transferId: string, requested: ReturnType<typeof shipmentCreateInput>["lines"], replaced: Line[]) {
   const lines = await transferLines(tx, orgId, transferId);
   const byVariant = new Map(lines.map((l) => [l.variantId, l]));
   // What has left the origin already (the transfer's shippedQuantity: shipped as a whole, or by its shipments) and what its draft shipments will carry, by item.
   const drafted = await draftedQuantities(tx, orgId, transferId);
-  for (const [i, l] of input.lines.entries()) {
+  for (const line of replaced) drafted.set(line.variantId, (drafted.get(line.variantId) ?? 0) - line.quantity);
+  for (const [i, l] of requested.entries()) {
     const line = byVariant.get(l.inventoryItemId);
     if (!line) throw userError(404, ["input", "lines", i, "inventoryItemId"], "The transfer does not carry that inventory item", "TRANSFER_LINE_ITEM_NOT_FOUND");
     const room = line.quantity - line.shippedQuantity - (drafted.get(l.inventoryItemId) ?? 0);
     if (l.quantity > room) throw userError(409, ["input", "lines", i, "quantity"], `Only ${Math.max(0, room)} units of the transfer are not on a shipment yet`, "INVALID_QUANTITY_TOO_HIGH");
   }
+}
+
+export async function updateShipment(tx: Tx, orgId: string, id: string, expected: number, input: ReturnType<typeof shipmentUpdateInput>) {
+  const { transfer, shipment } = await lockShipment(tx, orgId, id);
+  requireVersion(expected, shipment.version);
+  const current = await linesOf(tx, orgId, id);
+  const patch: Partial<typeof inventoryShipments.$inferInsert> = {};
+  let lines = current;
+  switch (input.kind) {
+    case "items": {
+      if (shipment.status !== "DRAFT") throw userError(409, ["id"], "Only draft shipments can be repacked", "INVALID_SHIPMENT_STATUS");
+      if (!OPEN_TRANSFER.includes(transfer.status)) throw BAD_TRANSFER();
+      await requireStocked(tx, orgId, input.lines.map(line => line.inventoryItemId), ["lineItems"]);
+      await checkCapacity(tx, orgId, transfer.id, input.lines, current);
+      const existing = new Map(current.map(line => [line.variantId, line]));
+      const added = [];
+      for (const { inventoryItemId, quantity } of input.lines) {
+        const line = existing.get(inventoryItemId);
+        if (!line) {
+          added.push({ orgId, shipmentId: id, id: randomUUIDv7(), variantId: inventoryItemId, quantity });
+        } else if (quantity !== line.quantity) {
+          await tx.update(inventoryShipmentLines).set({ quantity })
+            .where(and(eq(inventoryShipmentLines.orgId, orgId), eq(inventoryShipmentLines.id, line.id)));
+        }
+        existing.delete(inventoryItemId);
+      }
+      if (added.length) await tx.insert(inventoryShipmentLines).values(added);
+      if (existing.size) await tx.delete(inventoryShipmentLines).where(and(eq(inventoryShipmentLines.orgId, orgId),
+        eq(inventoryShipmentLines.shipmentId, id), inArray(inventoryShipmentLines.variantId, [...existing.keys()])));
+      lines = await linesOf(tx, orgId, id);
+      break;
+    }
+    case "barcode":
+      patch.barcode = input.barcode;
+      break;
+    case "tracking": {
+      const { estimatedArrivalAt, ...tracking } = input.tracking;
+      Object.assign(patch, tracking);
+      if (estimatedArrivalAt !== undefined) patch.estimatedArrivalAt = estimatedArrivalAt === null ? null : new Date(estimatedArrivalAt);
+      break;
+    }
+  }
+  const [row] = await tx.update(inventoryShipments).set({ ...patch, updatedAt: new Date(), version: shipment.version + 1 })
+    .where(and(eq(inventoryShipments.orgId, orgId), eq(inventoryShipments.id, id))).returning().catch(barcodeFailure);
+  await queue(tx, orgId, "update", row, lines);
+  return { inventoryShipment: shipmentView(row, lines), userErrors: [] };
+}
+
+export async function deleteShipment(tx: Tx, orgId: string, id: string, expected: number) {
+  const { shipment } = await lockShipment(tx, orgId, id);
+  requireVersion(expected, shipment.version);
+  if (shipment.status !== "DRAFT") throw userError(409, ["id"], "Only a draft shipment can be deleted", "INVALID_SHIPMENT_STATUS");
+  await queue(tx, orgId, "delete", shipment, await linesOf(tx, orgId, id));
+  await tx.delete(inventoryShipments).where(and(eq(inventoryShipments.orgId, orgId), eq(inventoryShipments.id, id)));
+  return { deletedInventoryShipmentId: id, userErrors: [] };
+}
+
+export async function createShipment(tx: Tx, orgId: string, transferId: string, input: ReturnType<typeof shipmentCreateInput>, expected?: number) {
+  const t = await lockTransfer(tx, orgId, transferId);
+  if (expected !== undefined) requireVersion(expected, t.version);
+  if (!OPEN_TRANSFER.includes(t.status)) throw BAD_TRANSFER();
+  await checkCapacity(tx, orgId, transferId, input.lines, []);
   const [s] = await tx.insert(inventoryShipments).values({
-    orgId, id: randomUUIDv7(), transferId, trackingNumber: input.trackingNumber ?? null, trackingCompany: input.trackingCompany ?? null, trackingUrl: input.trackingUrl ?? null,
+    orgId, id: randomUUIDv7(), transferId, barcode: input.barcode, trackingNumber: input.trackingNumber ?? null, trackingCompany: input.trackingCompany ?? null, trackingUrl: input.trackingUrl ?? null,
     estimatedArrivalAt: input.estimatedArrivalAt ? new Date(input.estimatedArrivalAt) : null,
-  }).returning();
+  }).returning().catch(barcodeFailure);
   const rows = await tx.insert(inventoryShipmentLines).values(input.lines.map((l) => ({ orgId, id: randomUUIDv7(), shipmentId: s.id, variantId: l.inventoryItemId, quantity: l.quantity }))).returning();
   await queue(tx, orgId, "create", s, rows);
   return { inventoryShipment: shipmentView(s, rows), userErrors: [] };
 }
 
 /** DRAFT to IN_TRANSIT: the shipment's stock leaves the origin now and is counted as the destination's incoming. */
-export async function shipShipment(tx: Tx, orgId: string, id: string, actor?: string) {
+export async function shipShipment(tx: Tx, orgId: string, id: string, actor?: string, expected?: number) {
   const { transfer: t, shipment: s } = await lockShipment(tx, orgId, id);
+  if (expected !== undefined) requireVersion(expected, s.version);
   if (s.status !== "DRAFT") throw userError(409, ["id"], "Only a draft shipment can be shipped", "INVALID_SHIPMENT_STATUS");
   if (!OPEN_TRANSFER.includes(t.status)) throw BAD_TRANSFER();
   const lines = await linesOf(tx, orgId, id);
@@ -109,7 +180,7 @@ export async function shipShipment(tx: Tx, orgId: string, id: string, actor?: st
       .where(and(eq(inventoryTransferLines.orgId, orgId), eq(inventoryTransferLines.id, line.id)));
   }
   const now = new Date();
-  const [row] = await tx.update(inventoryShipments).set({ status: "IN_TRANSIT", shippedAt: now, updatedAt: now }).where(and(eq(inventoryShipments.orgId, orgId), eq(inventoryShipments.id, id))).returning();
+  const [row] = await tx.update(inventoryShipments).set({ version: s.version + 1, status: "IN_TRANSIT", shippedAt: now, updatedAt: now }).where(and(eq(inventoryShipments.orgId, orgId), eq(inventoryShipments.id, id))).returning();
   if (t.status === "draft") {
     const moved = await bump(tx, orgId, t, { status: "in_transit", shippedAt: now });
     await queueTransfer(tx, orgId, "ship", moved, await transferLines(tx, orgId, t.id));
@@ -161,7 +232,7 @@ export async function receiveShipment(tx: Tx, orgId: string, id: string, input: 
   const after = [...byId.values()].sort((a, b) => a.variantId.localeCompare(b.variantId));
   const done = after.every((l) => l.quantity === settled(l));
   const now = new Date();
-  const [row] = await tx.update(inventoryShipments).set({ status: done ? "RECEIVED" : "PARTIALLY_RECEIVED", receivedAt: done ? now : null, updatedAt: now })
+  const [row] = await tx.update(inventoryShipments).set({ version: s.version + 1, status: done ? "RECEIVED" : "PARTIALLY_RECEIVED", receivedAt: done ? now : null, updatedAt: now })
     .where(and(eq(inventoryShipments.orgId, orgId), eq(inventoryShipments.id, id))).returning();
   const finished = [...transferLine.values()].every((l) => l.receivedQuantity + l.rejectedQuantity === l.quantity);
   const moved = await bump(tx, orgId, t, { status: finished ? "transferred" : "in_progress", completedAt: finished ? now : null });

@@ -8,7 +8,7 @@ import type { ActionName } from "../governance/actions.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import type { Params } from "../governance/port.ts";
 import { shownBody } from "../governance/run.ts";
-import { shipmentCreateInput, shipmentReceiveInput, transferCreateInput, transferUpdateInput } from "../inventory/input.ts";
+import { shipmentCreateInput, shipmentReceiveInput, shipmentUpdateInput, transferCreateInput, transferUpdateInput } from "../inventory/input.ts";
 import { shipmentView } from "../inventory/shipments.ts";
 import { transferView } from "../inventory/transfers.ts";
 import { countResult, type CountArgs, type SearchPageArgs } from "./connections.ts";
@@ -31,7 +31,7 @@ type Metadata = { tags?: string[] | null; note?: string | null; referenceName?: 
 type Create = Metadata & { originLocationId?: string | null; destinationLocationId?: string | null; lineItems: Item[]; dateCreated?: string | null };
 type Edit = Metadata & { originId?: string | null; destinationId?: string | null };
 type Tracking = { trackingNumber?: string | null; company?: string | null; trackingUrl?: string | null; arrivesAt?: string | null };
-type ShipmentInput = { movementId: string; lineItems: Item[]; trackingInput?: Tracking | null };
+type ShipmentInput = { movementId: string; barcode?: string | null; lineItems: Item[]; trackingInput?: Tracking | null };
 type Reason = "ACCEPTED" | "REJECTED" | "CANCELED";
 type Receipt = Id & {
   lineItems?: { shipmentLineItemId: string; quantity: number; reason: Reason }[] | null;
@@ -55,6 +55,15 @@ export const transferMutationResolvers = {
   inventoryTransferSetItems: mutation("cm.inventory.transfer_update", (ctx, { input }: { input: Id & { lineItems: Item[] } }) => changeItems(ctx, input)),
   inventoryTransferRemoveItems: mutation("cm.inventory.transfer_update", (ctx, { input }: { input: Id & { transferLineItemIds?: string[] | null } }) => changeItems(ctx, input)),
   inventoryShipmentCreate: mutation("cm.inventory_shipment.create", (ctx, { input }: { input: ShipmentInput }) => draftShipment(ctx, input)),
+  inventoryShipmentCreateInTransit: mutation("cm.inventory_shipment.create_in_transit", (ctx, { input }: { input: ShipmentInput }) => draftShipment(ctx, input)),
+  inventoryShipmentDelete: mutation("cm.inventory_shipment.delete", (ctx, { id }: Id) => editableShipment(ctx, id, true)),
+  inventoryShipmentAddItems: mutation("cm.inventory_shipment.update", (ctx, args: Id & { lineItems: Item[] }) => repack(ctx, args)),
+  inventoryShipmentRemoveItems: mutation("cm.inventory_shipment.update", (ctx, { id, lineItems }: Id & { lineItems: string[] }) => repack(ctx, { id, lineItemIds: lineItems })),
+  inventoryShipmentUpdateItemQuantities: mutation("cm.inventory_shipment.update", (ctx, { id, items }: Id & { items?: QuantityChange[] | null }) => repack(ctx, { id, items: items ?? [] })),
+  inventoryShipmentSetBarcode: mutation("cm.inventory_shipment.update", (ctx, { id, barcode }: Id & { barcode: string }) => editShipment(ctx, id, { barcode })),
+  inventoryShipmentSetTracking: mutation("cm.inventory_shipment.update", (ctx, { id, tracking }: Id & { tracking: Tracking }) => editShipment(ctx, id, {
+    trackingNumber: tracking.trackingNumber, trackingCompany: tracking.company, trackingUrl: tracking.trackingUrl, estimatedArrivalAt: tracking.arrivesAt,
+  })),
   inventoryShipmentMarkInTransit: mutation("cm.inventory_shipment.ship", (ctx, args: Id & { dateShipped?: string | null }) => ship(ctx, args)),
   inventoryShipmentReceive: mutation("cm.inventory_shipment.receive", (ctx, args: Receipt) => receive(ctx, args)),
 };
@@ -319,7 +328,7 @@ function shipmentNode(ctx: AdminGraphqlCtx, source: Shipment | ShipmentReceipt) 
     async () => (await items()).reduce((sum, line) => sum + line[key], 0);
   return {
     __typename: "InventoryShipment", id: adminGid("InventoryShipment", row.id), name: `#S${row.id}`,
-    status: row.status === "CANCELED" ? "OTHER" : row.status, createdAt: row.createdAt, dateCreated: row.createdAt,
+    barcode: row.barcode, status: row.status === "CANCELED" ? "OTHER" : row.status, createdAt: row.createdAt, dateCreated: row.createdAt,
     dateShipped: row.shippedAt,
     // The row stores completion time. Shopify asks for the initial receipt, including a partial receipt.
     dateReceived: async () => {
@@ -358,11 +367,18 @@ function mutation<A extends Params>(action: ActionName, plan: (ctx: AdminGraphql
       const result = await runGoverned(ctx, action, params, { field, allowedCodes });
       if (!result.ok) return { userErrors: result.userErrors };
       ctx.memo.clear();
-      const body = shownBody(result.result) as { deletedInventoryTransferId?: string; inventoryTransfer?: TransferReceipt; inventoryShipment?: ShipmentReceipt; picked?: Record<string, number> };
+      const body = shownBody(result.result) as { deletedInventoryShipmentId?: string; deletedInventoryTransferId?: string; inventoryTransfer?: TransferReceipt; inventoryShipment?: ShipmentReceipt; picked?: Record<string, number> };
       if (body.deletedInventoryTransferId) return { deletedId: adminGid("InventoryTransfer", body.deletedInventoryTransferId), userErrors: [] };
+      if (body.deletedInventoryShipmentId) return { id: adminGid("InventoryShipment", body.deletedInventoryShipmentId), userErrors: [] };
       if (body.inventoryShipment) {
-        const inventoryShipment = shipmentNode(ctx, body.inventoryShipment);
-        return { inventoryShipment, userErrors: [] };
+        const receipt = body.inventoryShipment;
+        const inventoryShipment = shipmentNode(ctx, receipt);
+        const changed = () => {
+          const ids = new Set(params.changedItems as string[]);
+          return receiptItems(ctx, receipt.lines.filter(line => ids.has(line.inventoryItemId)), (line, variant) =>
+            shipmentLine(ctx, line, variant, false, new Date(receipt.createdAt)));
+        };
+        return { inventoryShipment, shipment: inventoryShipment, addedItems: changed, updatedLineItems: changed, userErrors: [] };
       }
       if (!body.inventoryTransfer) throw new Error(`No transfer in ${operation} result`);
       const inventoryTransfer = transferNode(ctx, body.inventoryTransfer, body.picked);
@@ -531,18 +547,69 @@ async function draftShipment(ctx: AdminGraphqlCtx, input: ShipmentInput) {
   return {
     id: row.id, expectedVersion: row.version,
     body: shipmentCreateInput({
-      lines, trackingNumber: tracking?.trackingNumber ?? undefined, trackingCompany: tracking?.company ?? undefined,
+      lines, barcode: input.barcode ?? undefined, trackingNumber: tracking?.trackingNumber ?? undefined, trackingCompany: tracking?.company ?? undefined,
       trackingUrl: url ?? undefined, estimatedArrivalAt: tracking?.arrivesAt ?? undefined,
     }),
   };
 }
 
+async function editableShipment(ctx: AdminGraphqlCtx, raw: string, draftOnly: boolean) {
+  const row = await shipmentRow(ctx, raw);
+  if (!row) throw userError(404, ["id"], "Shipment not found", "SHIPMENT_NOT_FOUND");
+  if (draftOnly && row.status !== "DRAFT") throw userError(409, ["id"], "This requires a draft shipment", "INVALID_SHIPMENT_STATUS");
+  return { id: row.id, expectedVersion: row.version };
+}
+
+async function editShipment(ctx: AdminGraphqlCtx, raw: string, body: Params) {
+  shipmentUpdateInput(body);
+  return { ...await editableShipment(ctx, raw, false), body };
+}
+
+type QuantityChange = { shipmentLineItemId: string; quantity: number };
+type Repack = Id & ({ lineItems: Item[] } | { lineItemIds: string[] } | { items: QuantityChange[] });
+
+async function repack(ctx: AdminGraphqlCtx, args: Repack) {
+  const target = await editableShipment(ctx, args.id, true);
+  const current = await shipmentItems(ctx, target.id);
+  const lines = new Map(current.map(line => [line.variant.id, line.quantity]));
+  const changedItems: string[] = [];
+  if ("lineItems" in args) {
+    const items = await resolveItems(ctx, args.lineItems);
+    for (const [i, { variant, quantity }] of items.entries()) {
+      if (lines.has(variant.id)) throw userError(400, ["lineItems", i, "inventoryItemId"], "Item already on this shipment", "DUPLICATE_ITEM");
+      lines.set(variant.id, quantity);
+      changedItems.push(variant.id);
+    }
+  } else {
+    const removing = "lineItemIds" in args;
+    const field = removing ? "lineItems" : "items";
+    const changes = removing ? args.lineItemIds.map(shipmentLineItemId => ({ shipmentLineItemId, quantity: 0 })) : args.items;
+    checkInputSize(field, changes.length);
+    if (!changes.length) throw userError(400, [field], "Specify at least one shipment line", "INVALID_QUANTITY");
+    const byId = new Map(current.map(line => [parseAdminGid(line.id)!.id, line.variant.id]));
+    for (const [i, { shipmentLineItemId, quantity }] of changes.entries()) {
+      const id = uuid(shipmentLineItemId, "InventoryShipmentLineItem");
+      const variant = id && byId.get(id);
+      if (!variant) throw userError(404, [field, i], "Unknown or repeated shipment line", "ITEM_NOT_FOUND");
+      byId.delete(id);
+      if (removing) lines.delete(variant);
+      else {
+        if (quantity < 1) throw userError(400, [field, i, "quantity"], "Quantity must be positive", "INVALID_QUANTITY");
+        lines.set(variant, quantity);
+        changedItems.push(variant);
+      }
+    }
+  }
+  if (!lines.size) throw userError(400, ["lineItems"], "Delete the draft to remove its last item", "INVALID_QUANTITY");
+  const body = { lines: Array.from(lines, ([inventoryItemId, quantity]) => ({ inventoryItemId, quantity })) };
+  checkLineTotal(body.lines);
+  shipmentUpdateInput(body);
+  return { ...target, body, changedItems };
+}
+
 async function ship(ctx: AdminGraphqlCtx, args: Id & { dateShipped?: string | null }) {
   if (args.dateShipped != null) throw userError(400, ["dateShipped"], "Shipment times are recorded on dispatch", "INVALID");
-  const row = await shipmentRow(ctx, args.id);
-  if (!row) throw userError(404, ["id"], "Shipment not found", "SHIPMENT_NOT_FOUND");
-  if (row.status !== "DRAFT") throw userError(409, ["id"], "Only draft shipments can ship", "INVALID_SHIPMENT_STATUS");
-  return { id: row.id };
+  return editableShipment(ctx, args.id, true);
 }
 
 async function receive(ctx: AdminGraphqlCtx, args: Receipt) {

@@ -6,7 +6,7 @@ import { discountCodes as discounts } from "../db/schema.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { countResult, type CountArgs, type SearchPageArgs } from "./connections.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { automaticPath, basicDiscount, DISCOUNT_CODES, discountBody, discountErrors, discountNodeOf, type DiscountInput, type DiscountView } from "./discount-metafields.ts";
+import { automaticPath, discountDetails, isBasic, DISCOUNT_CODES, discountBody, discountErrors, discountNodeOf, type DiscountInput, type DiscountView } from "./discount-metafields.ts";
 import { adminGid, isUuid, parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
 import { ADMIN_DEFAULT_PAGE_SIZE, checkBound, connection, cursorKey } from "./paging.ts";
@@ -14,13 +14,12 @@ import { anyTextMatches, dateMatches, searchInSql, textMatches } from "./sql-sea
 
 const automatic = "DiscountAutomaticNode";
 const code = "DiscountCodeNode";
-const isBasic = (d: DiscountView) => d.kind === "percentage" || d.kind === "fixed_amount";
 
-function automaticNode(d: DiscountView) {
+export function automaticNode(d: DiscountView) {
   return {
     __typename: automatic,
     id: adminGid(automatic, d.id),
-    automaticDiscount: { __typename: "DiscountAutomaticBasic", ...basicDiscount(d), asyncUsageCount: d.usedCount },
+    automaticDiscount: { ...discountDetails(d), asyncUsageCount: d.usedCount },
   };
 }
 
@@ -36,7 +35,7 @@ async function lookup(ctx: AdminGraphqlCtx, rawId: string) {
   try {
     const d = await getDiscount(ctx.db, ctx.orgId, gid.id);
     if (gid.type !== "DiscountNode" && gid.type !== (d.method === "code" ? code : automatic)) return null;
-    return isBasic(d) ? d : null;
+    return d;
   } catch (error) {
     if (error instanceof WriteError && error.status === 404) return null;
     throw error;
@@ -61,7 +60,7 @@ async function plan(ctx: AdminGraphqlCtx, operation: Operation, args: Args) {
   const parsed = parseTypedGid(args.id, automatic);
   if (parsed?.kind !== "uuid") throw new UserError(400, "Expected a DiscountAutomaticNode ID", { field: "id" });
   const d = await getDiscount(ctx.db, ctx.orgId, parsed.id);
-  if (d.method !== "automatic" || !isBasic(d)) throw new UserError(404, "Basic automatic discount not found", { field: "id" });
+  if (d.method !== "automatic" || (operation === "update" && !isBasic(d))) throw new UserError(404, "Automatic discount not found", { field: "id" });
   const target = { id: d.id, expectedVersion: d.version };
   if (operation === "delete") return target;
   if (operation === "update") return { ...target, body: await discountBody(ctx, args.automaticBasicDiscount!, d, "automatic") };
@@ -114,7 +113,7 @@ function unsupported(message: string): never {
 }
 
 function scope(ctx: AdminGraphqlCtx) {
-  return and(eq(discounts.orgId, ctx.orgId), inArray(discounts.kind, ["percentage", "fixed_amount"]));
+  return eq(discounts.orgId, ctx.orgId);
 }
 
 const title = sql`coalesce(${discounts.title}, ${discounts.code})`;
@@ -134,7 +133,11 @@ function filter(ctx: AdminGraphqlCtx, args: CountArgs) {
       case "title": return textMatches(title, value, prefix);
       case "code": return textMatches(discounts.code, value, prefix, true);
       case "method": return inArray(sql`${discounts.method}`, values);
-      case "type": case "discount_type": return inArray(sql`${discounts.kind}`, values);
+      case "type": case "discount_type": {
+        if (field === "type" && values.some((v) => v === "all" || v === "all_with_app")) return sql`true`;
+        const buyGet = field === "type" ? "bxgy" : "bogo";
+        return inArray(sql`${discounts.kind}`, values.map((v) => v === buyGet ? "buy_x_get_y" : v));
+      }
       case "discount_class": return inArray(sql`${discounts.class}`, values);
       case "status": return inArray(sql`case when not ${discounts.active} or ${discounts.endsAt} <= now() then 'expired'
         when ${discounts.startsAt} > now() then 'scheduled' else 'active' end`, values);

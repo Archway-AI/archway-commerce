@@ -215,7 +215,7 @@ export async function cancelTransfer(tx: Tx, orgId: string, id: string, expected
     }
     touched.push(...places.map((p) => `${p.variantId}|${p.locationId}`));
   }
-  await tx.update(inventoryShipments).set({ status: "CANCELED", updatedAt: new Date() })
+  await tx.update(inventoryShipments).set({ status: "CANCELED", version: sql`${inventoryShipments.version} + 1`, updatedAt: new Date() })
     .where(and(eq(inventoryShipments.orgId, orgId), eq(inventoryShipments.transferId, id), sql`${inventoryShipments.status} in ('DRAFT', 'IN_TRANSIT', 'PARTIALLY_RECEIVED')`));
   const row = await bump(tx, orgId, t, { status: "canceled", completedAt: new Date() });
   await queueLevelEvents(tx, orgId, levels, touched);

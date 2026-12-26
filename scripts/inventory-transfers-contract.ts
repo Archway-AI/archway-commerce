@@ -3,6 +3,8 @@ export const transferFields = {
   Mutation: [
     "inventoryTransferCreate", "inventoryTransferDuplicate", "inventoryTransferEdit", "inventoryTransferSetItems",
     "inventoryTransferRemoveItems", "inventoryTransferCancel", "inventoryTransferDelete",
+    "inventoryShipmentAddItems", "inventoryShipmentRemoveItems", "inventoryShipmentUpdateItemQuantities",
+    "inventoryShipmentDelete", "inventoryShipmentSetTracking", "inventoryShipmentSetBarcode", "inventoryShipmentCreateInTransit",
     "inventoryShipmentCreate", "inventoryShipmentMarkInTransit", "inventoryShipmentReceive",
   ],
   InventoryTransfer: [
@@ -16,7 +18,7 @@ export const transferFields = {
     "shippableQuantity", "processableQuantity",
   ],
   InventoryShipment: [
-    "id", "name", "status", "createdAt", "dateCreated", "dateShipped", "dateReceived", "tracking", "lineItems",
+    "id", "name", "status", "createdAt", "dateCreated", "dateShipped", "dateReceived", "barcode", "tracking", "lineItems",
     "lineItemsCount", "lineItemTotalQuantity", "totalAcceptedQuantity", "totalRejectedQuantity", "totalCanceledQuantity",
     "totalReceivedQuantity",
   ],
@@ -28,5 +30,5 @@ export const transferFields = {
 export const transferInputs: Record<string, readonly string[]> = {
   InventoryTransferCreateInput: ["originLocationId", "destinationLocationId", "lineItems", "dateCreated", "note", "tags", "referenceName"],
   InventoryTransferEditInput: ["originId", "destinationId", "note", "tags", "referenceName"],
-  InventoryShipmentCreateInput: ["movementId", "lineItems", "trackingInput"],
+  InventoryShipmentCreateInput: ["movementId", "lineItems", "barcode", "trackingInput"],
 };

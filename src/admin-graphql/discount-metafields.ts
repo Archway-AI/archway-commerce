@@ -95,9 +95,12 @@ async function discountTargets(ctx: AdminGraphqlCtx, gids: string[] | null | und
   });
 }
 
-async function discountItems(ctx: AdminGraphqlCtx, items: NonNullable<DiscountInput["customerGets"]>["items"], basicPath: string[], current?: DiscountView): Promise<Fields> {
-  if (items == null) return {};
-  const path = [...basicPath, "customerGets", "items"];
+export type Targets = Pick<DiscountView, "appliesTo" | "productIds" | "collectionIds">;
+export type ItemInput = NonNullable<DiscountInput["customerGets"]>["items"];
+
+type TargetPatch = Pick<Targets, "appliesTo"> & Partial<Pick<Targets, "productIds" | "collectionIds">>;
+
+export async function discountItems(ctx: AdminGraphqlCtx, items: NonNullable<ItemInput>, path: string[], current?: Targets): Promise<TargetPatch> {
   unsupportedFields(items.products, current ? ["productsToAdd", "productsToRemove"] : ["productsToAdd"], [...path, "products"]);
   unsupportedFields(items.collections, current ? ["add", "remove"] : ["add"], [...path, "collections"]);
   if ([items.all === true, items.products != null, items.collections != null].filter(Boolean).length !== 1) {
@@ -128,21 +131,18 @@ async function discountItems(ctx: AdminGraphqlCtx, items: NonNullable<DiscountIn
 const hasBothMinimums = (d: DiscountView) => d.minQuantity > 0 && d.minSubtotalMinor !== "0";
 const BOTH_MINIMUMS = "This discount has both a minimum quantity and a minimum subtotal. Use the native discounts API to read or change them together.";
 
-export async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, current?: DiscountView, method: DiscountView["method"] = "code"): Promise<Fields> {
+export function percentOff(value: number, field: string[]) {
+  if (!/^(?:0(?:\.\d{1,4})?|1)$/.test(String(value)) || value === 0) {
+    throw new UserError(400, "percentage must be above zero and at most one, with at most four decimal places", { field });
+  }
+  return (value * 100).toFixed(2);
+}
+
+export async function discountTerms(ctx: AdminGraphqlCtx, input: DiscountInput, method: DiscountView["method"], path: string[], current?: DiscountView) {
   const automatic = method === "automatic";
-  const basicPath = automatic ? automaticPath : codePath;
-  unsupportedFields(input, [
-    "title", "code", "startsAt", "endsAt", "appliesOncePerCustomer", "usageLimit", "context", "combinesWith", "customerGets", "minimumRequirement",
-    "recurringCycleLimit",
-  ], basicPath);
-  const { combinesWith, context, customerGets, minimumRequirement } = input;
-  unsupportedFields(context, ["all"], [...basicPath, "context"]);
-  unsupportedFields(combinesWith, ["orderDiscounts", "productDiscounts", "shippingDiscounts"], [...basicPath, "combinesWith"]);
-  unsupportedFields(customerGets, ["value", "items"], [...basicPath, "customerGets"]);
-  const value = customerGets?.value;
-  const valuePath = [...basicPath, "customerGets", "value"];
-  unsupportedFields(value, ["percentage", "discountAmount"], valuePath);
-  const currency = async () => (await loadShopRow(ctx))?.currency.trim() ?? "USD";
+  const { combinesWith, context, minimumRequirement } = input;
+  unsupportedFields(context, ["all"], [...path, "context"]);
+  unsupportedFields(combinesWith, ["orderDiscounts", "productDiscounts", "shippingDiscounts"], [...path, "combinesWith"]);
   const body: Fields = {
     method: current ? undefined : method,
     code: input.code,
@@ -160,51 +160,84 @@ export async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, c
   };
   if (automatic) {
     if ((!current || input.title !== undefined) && !input.title?.trim()) {
-      throw new UserError(400, "title is required", { field: [...basicPath, "title"], code: "BLANK" });
+      throw new UserError(400, "title is required", { field: [...path, "title"], code: "BLANK" });
     }
-    if (!current && !input.startsAt) throw new UserError(400, "startsAt is required", { field: [...basicPath, "startsAt"], code: "BLANK" });
-    if (!current && !customerGets?.items) throw new UserError(400, "Select the items to discount", { field: [...basicPath, "customerGets", "items"], code: "BLANK" });
+    if (!current && !input.startsAt) throw new UserError(400, "startsAt is required", { field: [...path, "startsAt"], code: "BLANK" });
   }
-  if (context && context.all !== "ALL") throw new UserError(400, "Select all customers", { field: [...basicPath, "context"] });
+  if (context && context.all !== "ALL") throw new UserError(400, "Select all customers", { field: [...path, "context"] });
   if (combinesWith && Object.values(combinesWith).includes(null)) {
-    throw new UserError(400, "Use true or false for each discount class", { field: [...basicPath, "combinesWith"] });
+    throw new UserError(400, "Use true or false for each discount class", { field: [...path, "combinesWith"] });
   }
   if (minimumRequirement && !minimumRequirement.quantity && !minimumRequirement.subtotal) {
-    throw new UserError(400, "Specify a minimum quantity or subtotal", { field: [...basicPath, "minimumRequirement"] });
+    throw new UserError(400, "Specify a minimum quantity or subtotal", { field: [...path, "minimumRequirement"] });
   }
   if (current) {
     for (const key of ["code", "startsAt", "appliesOncePerCustomer", "context", "customerGets", "combinesWith"] as const) {
-      if (input[key] === null) throw new UserError(400, `${key} cannot be null`, { field: [...basicPath, key] });
+      if (input[key] === null) throw new UserError(400, `${key} cannot be null`, { field: [...path, key] });
     }
     if (input.code !== undefined && input.code?.trim().toUpperCase() !== current.code) {
-      throw new UserError(400, "A code cannot be renamed", { field: [...basicPath, "code"] });
+      throw new UserError(400, "A code cannot be renamed", { field: [...path, "code"] });
     }
     if (context) body.customerIds = [];
-    if (customerGets && (customerGets.items === null || (!customerGets.items && value === undefined))) {
-      throw new UserError(400, "Provide discount items or a value", { field: [...basicPath, "customerGets"] });
-    }
     if (minimumRequirement !== undefined) {
-      if (hasBothMinimums(current)) throw new UserError(400, BOTH_MINIMUMS, { field: [...basicPath, "minimumRequirement"] });
+      if (hasBothMinimums(current)) throw new UserError(400, BOTH_MINIMUMS, { field: [...path, "minimumRequirement"] });
       body.minQuantity = 0;
       body.minSubtotalMinor = "0";
     }
-  } else if (!automatic && input.code == null) throw new UserError(400, "code is required", { field: [...basicPath, "code"], code: "BLANK" });
-  if (input.usageLimit === 0) throw new UserError(400, "usageLimit must be above zero", { field: [...basicPath, "usageLimit"] });
+  } else if (!automatic && input.code == null) throw new UserError(400, "code is required", { field: [...path, "code"], code: "BLANK" });
+  if (input.usageLimit === 0) throw new UserError(400, "usageLimit must be above zero", { field: [...path, "usageLimit"] });
+  if (minimumRequirement?.quantity && minimumRequirement.subtotal) {
+    throw new UserError(400, "Choose a minimum quantity or subtotal", { field: [...path, "minimumRequirement"] });
+  }
+  if (minimumRequirement?.quantity) {
+    const qty = minimumRequirement.quantity.greaterThanOrEqualToQuantity;
+    const field = [...path, "minimumRequirement", "quantity", "greaterThanOrEqualToQuantity"];
+    if ((typeof qty !== "number" && typeof qty !== "string") || !/^\d+$/.test(String(qty))) {
+      throw new UserError(400, "A minimum quantity is required", { field });
+    }
+    body.minQuantity = Number(qty);
+  }
+  if (minimumRequirement?.subtotal) {
+    const currencyCode = (await loadShopRow(ctx))?.currency.trim() ?? "USD";
+    const amount = parseMoneyToMinor(minimumRequirement.subtotal.greaterThanOrEqualToSubtotal, currencyCode);
+    if (amount == null || amount < 0n) {
+      throw new UserError(400, "A nonnegative minimum subtotal is required", { field: [...path, "minimumRequirement", "subtotal", "greaterThanOrEqualToSubtotal"] });
+    }
+    body.minSubtotalMinor = amount.toString();
+    body.currency = currencyCode;
+  }
+  return body;
+}
+
+export async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, current?: DiscountView, method: DiscountView["method"] = "code"): Promise<Fields> {
+  const automatic = method === "automatic";
+  const basicPath = automatic ? automaticPath : codePath;
+  unsupportedFields(input, [
+    "title", "code", "startsAt", "endsAt", "appliesOncePerCustomer", "usageLimit", "context", "combinesWith", "customerGets", "minimumRequirement",
+    "recurringCycleLimit",
+  ], basicPath);
+  const body = await discountTerms(ctx, input, method, basicPath, current);
+  const { customerGets } = input;
+  if (automatic && !current && !customerGets?.items) throw new UserError(400, "Select the items to discount", { field: [...basicPath, "customerGets", "items"], code: "BLANK" });
+  unsupportedFields(customerGets, ["value", "items"], [...basicPath, "customerGets"]);
+  const value = customerGets?.value;
+  const valuePath = [...basicPath, "customerGets", "value"];
+  unsupportedFields(value, ["percentage", "discountAmount"], valuePath);
+  if (current && customerGets && (customerGets.items === null || (!customerGets.items && value === undefined))) {
+    throw new UserError(400, "Provide discount items or a value", { field: [...basicPath, "customerGets"] });
+  }
   if (value?.percentage != null && value.discountAmount != null) {
     throw new UserError(400, "Choose a percentage or a fixed amount", { field: valuePath });
   }
   if (value?.percentage != null) {
-    if (!/^(?:0(?:\.\d{1,4})?|1)$/.test(String(value.percentage)) || value.percentage === 0) {
-      throw new UserError(400, "percentage must be above zero and at most one, with at most four decimal places", { field: [...valuePath, "percentage"] });
-    }
     body.kind = "percentage";
-    body.percentOff = (value.percentage * 100).toFixed(2);
+    body.percentOff = percentOff(value.percentage, [...valuePath, "percentage"]);
   } else if (value?.discountAmount) {
     const path = [...valuePath, "discountAmount"];
     if (value.discountAmount.appliesOnEachItem === true) {
       throw new UserError(400, "Fixed amounts per item are unsupported", { field: [...path, "appliesOnEachItem"] });
     }
-    const currencyCode = await currency();
+    const currencyCode = (await loadShopRow(ctx))?.currency.trim() ?? "USD";
     const amount = parseMoneyToMinor(value.discountAmount.amount, currencyCode);
     if (amount == null || amount <= 0n) throw new UserError(400, "amount must be above zero", { field: [...path, "amount"] });
     body.kind = "fixed_amount";
@@ -217,30 +250,10 @@ export async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, c
     throw new UserError(400, "A discount cannot change between percentage and fixed amount", { field: valuePath });
   }
 
-  if (minimumRequirement?.quantity && minimumRequirement.subtotal) {
-    throw new UserError(400, "Choose a minimum quantity or subtotal", { field: [...basicPath, "minimumRequirement"] });
-  }
-  if (minimumRequirement?.quantity) {
-    const qty = minimumRequirement.quantity.greaterThanOrEqualToQuantity;
-    const path = [...basicPath, "minimumRequirement", "quantity", "greaterThanOrEqualToQuantity"];
-    if ((typeof qty !== "number" && typeof qty !== "string") || !/^\d+$/.test(String(qty))) {
-      throw new UserError(400, "A minimum quantity is required", { field: path });
-    }
-    body.minQuantity = Number(qty);
-  }
-  if (minimumRequirement?.subtotal) {
-    const currencyCode = typeof body.currency === "string" ? body.currency : await currency();
-    const amount = parseMoneyToMinor(minimumRequirement.subtotal.greaterThanOrEqualToSubtotal, currencyCode);
-    if (amount == null || amount < 0n) {
-      throw new UserError(400, "A nonnegative minimum subtotal is required", { field: [...basicPath, "minimumRequirement", "subtotal", "greaterThanOrEqualToSubtotal"] });
-    }
-    body.minSubtotalMinor = amount.toString();
-    body.currency = currencyCode;
-  }
   if (current?.currency && body.currency && current.currency.trim() !== body.currency) {
     throw new UserError(400, "Discount currency differs from the shop currency", { field: basicPath });
   }
-  Object.assign(body, await discountItems(ctx, customerGets?.items, basicPath, current));
+  if (customerGets?.items) Object.assign(body, await discountItems(ctx, customerGets.items, [...basicPath, "customerGets", "items"], current));
   // Automatic discounts on a subset are product discounts. Keep existing code discount request bodies stable for replay.
   if (automatic && body.appliesTo) body.class = body.appliesTo === "all" ? "order" : "product";
   if (current && !Object.values(body).some((v) => v !== undefined)) throw new UserError(400, "Provide a discount change", { field: basicPath });
@@ -248,13 +261,13 @@ export async function discountBody(ctx: AdminGraphqlCtx, input: DiscountInput, c
   return body;
 }
 
-function targetItems(d: DiscountView) {
+function targetItems(d: Targets & { id: string }, side = "") {
   if (d.appliesTo === "products") {
     return {
       __typename: "DiscountProducts",
       products: (args: PageArgs, ctx: AdminGraphqlCtx) => {
         const scope = and(eq(products.orgId, ctx.orgId), inArray(products.id, d.productIds))!;
-        return paginateInSql(ctx.db, products, `DiscountProducts:${d.id}`, scope, scope,
+        return paginateInSql(ctx.db, products, `DiscountProducts${side}:${d.id}`, scope, scope,
           { columns: [products.legacyId] }, args, (p) => productNode(ctx, p));
       },
     };
@@ -264,7 +277,7 @@ function targetItems(d: DiscountView) {
       __typename: "DiscountCollections",
       collections: (args: PageArgs, ctx: AdminGraphqlCtx) => {
         const scope = and(eq(collections.orgId, ctx.orgId), inArray(collections.id, d.collectionIds))!;
-        return paginateInSql(ctx.db, collections, `DiscountCollections:${d.id}`, scope, scope,
+        return paginateInSql(ctx.db, collections, `DiscountCollections${side}:${d.id}`, scope, scope,
           { columns: [collections.legacyId] }, args, (c) => collectionNode(ctx, c));
       },
     };
@@ -272,9 +285,17 @@ function targetItems(d: DiscountView) {
   return { __typename: "AllDiscountItems", allItems: true };
 }
 
-export function basicDiscount(d: DiscountView) {
+// Native “all” on the reward side means the same pool as the qualifying items.
+export function getTargets(d: DiscountView): Targets {
+  return d.getAppliesTo === "all"
+    ? { appliesTo: d.appliesTo, productIds: d.productIds, collectionIds: d.collectionIds }
+    : { appliesTo: d.getAppliesTo, productIds: d.getProductIds, collectionIds: d.getCollectionIds };
+}
+
+export function discountDetails(d: DiscountView) {
+  const prefix = d.method === "automatic" ? "DiscountAutomatic" : "DiscountCode";
   const now = new Date().toISOString();
-  return {
+  const common = {
     minimumRequirement() {
       // This nullable Shopify union can represent one condition. Leave unrelated selections usable.
       if (hasBothMinimums(d)) throw new GraphQLError(BOTH_MINIMUMS, { extensions: { code: "UNSUPPORTED_DISCOUNT_MINIMUM_REQUIREMENT" } });
@@ -294,6 +315,39 @@ export function basicDiscount(d: DiscountView) {
       orderDiscounts: d.combinesWith.order,
       shippingDiscounts: d.combinesWith.shipping,
     },
+  };
+  if (d.kind === "free_shipping") {
+    return {
+      ...common, __typename: prefix + "FreeShipping",
+      destinationSelection: d.countries.length
+        ? { __typename: "DiscountCountries", countries: d.countries }
+        : { __typename: "DiscountCountryAll", allCountries: true },
+      async maximumShippingPrice(_args: unknown, ctx: AdminGraphqlCtx) {
+        if (d.maxShippingMinor == null) return null;
+        const currency = d.currency?.trim() ?? (await loadShopRow(ctx))!.currency.trim();
+        return money(d.maxShippingMinor, currency);
+      },
+    };
+  }
+  if (d.kind === "buy_x_get_y") {
+    return {
+      ...common, __typename: prefix + "Bxgy",
+      customerBuys: {
+        items: targetItems(d, "Buys"),
+        value: { __typename: "DiscountQuantity", quantity: String(d.buyQuantity) },
+      },
+      customerGets: {
+        items: targetItems({ id: d.id, ...getTargets(d) }, "Gets"),
+        value: {
+          __typename: "DiscountOnQuantity",
+          quantity: { quantity: String(d.getQuantity) },
+          effect: { __typename: "DiscountPercentage", percentage: Number(d.percentOff) / 100 },
+        },
+      },
+    };
+  }
+  return {
+    ...common, __typename: prefix + "Basic",
     customerGets: {
       items: targetItems(d),
       value: d.kind === "percentage"
@@ -303,7 +357,7 @@ export function basicDiscount(d: DiscountView) {
   };
 }
 
-function basicDiscountNode(d: DiscountView) {
+function codeNode(d: DiscountView) {
   // The discount's first code and the codes added to it (db/0738), counted and paged in SQL.
   let totals: ReturnType<typeof discountCodeTotals> | undefined;
   const totalsOf = (ctx: AdminGraphqlCtx) => totals ??= discountCodeTotals(ctx, d.id);
@@ -311,8 +365,7 @@ function basicDiscountNode(d: DiscountView) {
     __typename: "DiscountCodeNode",
     id: adminGid("DiscountCodeNode", d.id),
     codeDiscount: {
-      __typename: "DiscountCodeBasic",
-      ...basicDiscount(d),
+      ...discountDetails(d),
       usageLimit: d.usageLimit,
       recurringCycleLimit: d.recurringCycleLimit,
       appliesOncePerCustomer: d.oncePerCustomer,
@@ -326,6 +379,8 @@ function basicDiscountNode(d: DiscountView) {
 const discountAliases: Record<string, string[]> = {
   code: ["code"], title: ["title"], startsAt: ["startsAt"], endsAt: ["endsAt"], usageLimit: ["usageLimit"], recurringCycleLimit: ["recurringCycleLimit"],
   percentOff: ["customerGets", "value", "percentage"], amountOffMinor: ["customerGets", "value", "discountAmount", "amount"],
+  maxShippingMinor: ["maximumShippingPrice"], countries: ["destination", "countries"],
+  buyQuantity: ["customerBuys", "value", "quantity"], getQuantity: ["customerGets", "value", "discountOnQuantity", "quantity"],
   minQuantity: ["minimumRequirement", "quantity", "greaterThanOrEqualToQuantity"],
   minSubtotalMinor: ["minimumRequirement", "subtotal", "greaterThanOrEqualToSubtotal"],
   productIds: ["customerGets", "items", "products", "productsToAdd"],
@@ -387,7 +442,7 @@ function metafieldErrors(errors: GenericUserError[]) {
   });
 }
 
-const isBasicCode = (row: DiscountView) => row.method === "code" && (row.kind === "fixed_amount" || row.kind === "percentage");
+export const isBasic = (row: DiscountView) => row.kind === "fixed_amount" || row.kind === "percentage";
 
 type DiscountOperation = "activate" | "deactivate" | "delete" | "update";
 type DiscountArgs = { id: string; basicCodeDiscount?: DiscountInput };
@@ -396,7 +451,7 @@ async function discountPlan(ctx: AdminGraphqlCtx, operation: DiscountOperation, 
   const parsed = parseTypedGid(args.id, "DiscountCodeNode");
   if (parsed?.kind !== "uuid") throw new UserError(400, "Expected a DiscountCodeNode ID", { field: "id" });
   const row = await getDiscount(ctx.db, ctx.orgId, parsed.id);
-  if (!isBasicCode(row)) throw new UserError(404, "Basic code discount not found", { field: "id" });
+  if (row.method !== "code" || (operation === "update" && !isBasic(row))) throw new UserError(404, "Code discount not found", { field: "id" });
   const target = { id: row.id, expectedVersion: row.version };
   if (operation === "delete") return target;
   if (operation === "update") return { ...target, body: await discountBody(ctx, args.basicCodeDiscount!, row) };
@@ -427,7 +482,7 @@ function discountMutation(operation: DiscountOperation) {
       const done = await runGoverned(ctx, action, params, { field, allowedCodes: DISCOUNT_CODES });
       if (!done.ok) return failure(done.userErrors);
       if (deleting) return { deletedCodeDiscountId: adminGid("DiscountCodeNode", (done.result.body as { id: string }).id), userErrors: [] };
-      return { codeDiscountNode: basicDiscountNode(done.result.body as DiscountView), userErrors: [] };
+      return { codeDiscountNode: codeNode(done.result.body as DiscountView), userErrors: [] };
     } catch (error) {
       const errors = mapWriteError(error, error instanceof WriteError && error.status === 404 ? ["id"] : field, DISCOUNT_CODES);
       if (!errors) throw error;
@@ -447,7 +502,7 @@ export const discountMetafieldMutationResolvers = {
       const body = await discountBody(ctx, basicCodeDiscount);
       const done = await runGoverned(ctx, "cm.discount.create", { body }, { field: codePath, allowedCodes: DISCOUNT_CODES });
       return done.ok
-        ? { codeDiscountNode: basicDiscountNode(done.result.body as DiscountView), userErrors: [] }
+        ? { codeDiscountNode: codeNode(done.result.body as DiscountView), userErrors: [] }
         : { codeDiscountNode: null, userErrors: discountErrors(done.userErrors) };
     } catch (error) {
       const errors = mapWriteError(error, codePath, DISCOUNT_CODES);
@@ -473,9 +528,8 @@ export const discountMetafieldMutationResolvers = {
   },
 };
 
-/** The DiscountCodeNode of a code discount the schema can show (DiscountCodeBasic: percentage or fixed amount), or null. */
 export function discountNodeOf(row: DiscountView) {
-  return isBasicCode(row) ? basicDiscountNode(row) : null;
+  return row.method === "code" ? codeNode(row) : null;
 }
 
 export const discountQueryResolvers = {

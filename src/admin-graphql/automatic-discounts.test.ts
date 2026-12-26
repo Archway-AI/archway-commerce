@@ -174,7 +174,12 @@ describe("Automatic discounts and shared discount queries", () => {
     const shipping = await w.admin("/discounts", { method: "automatic", title: "Shipping", kind: "free_shipping", active: false });
     assert.equal(shipping.status, 201);
     const free = adminGid("DiscountAutomaticNode", (await shipping.json() as Json).id);
-    for (const [target, token] of [[id, otherToken], [adminGid("DiscountCodeNode", before.id), ADMIN_TOKEN], [free, ADMIN_TOKEN]]) {
+    assert.equal((await ok(read, { id: free })).result.discount.__typename, "DiscountAutomaticFreeShipping");
+    const wrongKind = await call(update, { id: free, input: { title: "Change" } });
+    assert.deepEqual(wrongKind.result.userErrors[0].field, ["id"]);
+    assert.equal(wrongKind.request, null);
+    await ok(remove, { id: free });
+    for (const [target, token] of [[id, otherToken], [adminGid("DiscountCodeNode", before.id), ADMIN_TOKEN]]) {
       assert.equal((await call(read, { id: target }, token)).result, null);
       for (const op of [activate, deactivate, update, remove]) {
         const denied = await call(op, { id: target, input: { title: "Change" } }, token);

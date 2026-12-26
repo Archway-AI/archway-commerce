@@ -330,6 +330,8 @@ describe("concurrency, retries and bad requests", () => {
     await ok("POST", `/inventory/transfers/${s.transferB.id}/ship`, {});
     s.transferS = (await ok("POST", "/inventory/transfers", { originLocationId: w.shop.locationId, destinationLocationId: s.annex, lineItems: [{ inventoryItemId: s.variant.id, quantity: 10 }] }, 201)).inventoryTransfer;
     const shipmentOf = async (quantity: number) => (await ok("POST", `/inventory/transfers/${s.transferS.id}/shipments`, { lines: [{ inventoryItemId: s.variant.id, quantity }] }, 201)).inventoryShipment;
+    s.shipmentEdit = await shipmentOf(1);
+    s.shipmentDelete = await shipmentOf(1);
     s.shipmentShip = await shipmentOf(2);
     s.shipmentReceive = await shipmentOf(2);
     await ok("POST", `/inventory/shipments/${s.shipmentReceive.id}/ship`, {});
@@ -427,6 +429,12 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.inventory.receive_incoming", family: "inventory", req: () => ({ method: "POST", path: "/inventory/incoming/receive", body: { inventoryItemId: s.variant.id, locationId: s.annex, quantity: 2 } }) },
     { action: "cm.inventory.set_threshold", family: "inventory", req: () => ({ method: "PUT", path: `/variants/${s.variant.id}/low-stock-threshold`, body: { locationId: w.shop.locationId, lowStockThreshold: 3 + seq++ } }) },
     { action: "cm.inventory.transfer_create", family: "inventory", req: () => ({ method: "POST", path: "/inventory/transfers", body: { originLocationId: w.shop.locationId, destinationLocationId: s.annex, lineItems: [{ inventoryItemId: s.variant.id, quantity: 1 }] } }) },
+    { action: "cm.inventory_shipment.update", family: "inventory", req: () => ({ method: "PATCH", path: `/inventory/shipments/${s.shipmentEdit.id}`, body: { expectedVersion: 1, trackingNumber: uniq("TRK") } }) },
+    { action: "cm.inventory_shipment.delete", family: "inventory", req: () => ({ method: "DELETE", path: `/inventory/shipments/${s.shipmentDelete.id}`, body: { expectedVersion: 1 } }) },
+    { action: "cm.inventory_shipment.create_in_transit", family: "inventory", req: async () => {
+      const shipmentTransfer = await ok("POST", "/inventory/transfers", { originLocationId: w.shop.locationId, destinationLocationId: s.annex, lineItems: [{ inventoryItemId: s.variant.id, quantity: 1 }] }, 201);
+      return { method: "POST", path: `/inventory/transfers/${shipmentTransfer.inventoryTransfer.id}/shipments/in-transit`, body: { expectedVersion: 1, lines: [{ inventoryItemId: s.variant.id, quantity: 1 }] } };
+    } },
     { action: "cm.inventory_shipment.create", family: "inventory", req: () => ({ method: "POST", path: `/inventory/transfers/${s.transferS.id}/shipments`, body: { lines: [{ inventoryItemId: s.variant.id, quantity: 1 }], trackingNumber: uniq("TRK") } }) },
     { action: "cm.inventory_shipment.ship", family: "inventory", req: () => ({ method: "POST", path: `/inventory/shipments/${s.shipmentShip.id}/ship`, body: {} }) },
     { action: "cm.inventory_shipment.receive", family: "inventory", req: () => ({ method: "POST", path: `/inventory/shipments/${s.shipmentReceive.id}/receive`, body: { lines: [{ shipmentLineId: s.shipmentReceive.lines[0].id, accepted: 1, damaged: 1 }] } }) },
