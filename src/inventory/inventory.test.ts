@@ -29,7 +29,20 @@ describe("inventory operations", () => {
   test("every inventory action is registered, moves no money and has an executor", () => {
     const executors = buildExecutors({});
     const names = Object.keys(ACTIONS).filter((n) => n.startsWith("cm.inventory.") && n !== "cm.inventory.set");
-    assert.equal(names.length, 10);
+    assert.deepEqual(names.sort(), [
+      "cm.inventory.activate",
+      "cm.inventory.adjust",
+      "cm.inventory.item_update",
+      "cm.inventory.move",
+      "cm.inventory.receive_incoming",
+      "cm.inventory.set_threshold",
+      "cm.inventory.transfer_cancel",
+      "cm.inventory.transfer_create",
+      "cm.inventory.transfer_delete",
+      "cm.inventory.transfer_receive",
+      "cm.inventory.transfer_ship",
+      "cm.inventory.transfer_update",
+    ]);
     for (const name of names as (keyof typeof ACTIONS)[]) {
       assert.equal(ACTIONS[name].movesMoney, false, name);
       assert.ok(DEFAULT_RULES[name], name);
