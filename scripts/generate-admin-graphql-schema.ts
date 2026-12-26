@@ -1,6 +1,6 @@
 // Generates src/admin-graphql/schema.graphql (or an introspection JSON when --output ends with .json) from Shopify's published 2026-10 Admin GraphQL introspection JSON.
 // Prunes QueryRoot, Mutation and domain object types to the subset Archway implements, keeping every field's exact
-// Shopify arguments, types, nullability, input objects and enums. Also applies the documented Archway governance
+// active Shopify arguments, types, nullability, input objects and enums. Also applies the documented Archway governance
 // extensions (UserError.code and PENDING_APPROVAL / GOVERNANCE_DENIED enum codes).
 //
 // Usage:
@@ -325,6 +325,15 @@ function namedOf(ref: IntrospectionTypeRef): string {
 }
 
 function allowedFields(type: IntrospectionObjectType | IntrospectionInterfaceType): readonly IntrospectionField[] {
+  // An offline snapshot can include deprecated inputs that regular introspection omits.
+  // Filter before walking references so their legacy input types stay unreachable.
+  return selectedFields(type).map((field) => ({
+    ...field,
+    args: field.args.filter((arg) => !arg.isDeprecated),
+  }));
+}
+
+function selectedFields(type: IntrospectionObjectType | IntrospectionInterfaceType): readonly IntrospectionField[] {
   const allow = FIELD_ALLOWLIST[type.name];
   if (allow) {
     const allowed = new Set(allow);
@@ -366,8 +375,9 @@ const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
 
 function supportedInputs(type: Extract<IntrospectionType, { kind: "INPUT_OBJECT" }>) {
   const fields = INPUT_ALLOWLIST[type.name];
-  if (!fields) return type.inputFields;
-  const inputs = type.inputFields.filter((field) => fields.includes(field.name));
+  const active = type.inputFields.filter((field) => !field.isDeprecated);
+  if (!fields) return active;
+  const inputs = active.filter((field) => fields.includes(field.name));
   if (inputs.length !== fields.length) throw new Error(`Missing supported inputs on ${type.name}`);
   return inputs;
 }
@@ -552,7 +562,7 @@ export function introspectionToSdl(query: IntrospectionQuery): string {
 }
 
 async function fetchFullIntrospection(): Promise<IntrospectionQuery> {
-  const query = getIntrospectionQuery({ inputValueDeprecation: false, specifiedByUrl: false, schemaDescription: false });
+  const query = getIntrospectionQuery({ inputValueDeprecation: true, specifiedByUrl: false, schemaDescription: false });
   const res = await fetch(PROXY_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },

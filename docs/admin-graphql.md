@@ -4,14 +4,16 @@ Archway serves a subset of Shopify's Admin GraphQL API at `POST /admin/api/2026-
 
 ## Schema generation
 
-The zero-description SDL contract at `src/admin-graphql/schema.graphql` is generated from Shopify's `2026-10` Admin GraphQL type graph by `scripts/generate-admin-graphql-schema.ts` with all descriptions and deprecation reasons stripped. Do not edit the SDL by hand. The full upstream introspection snapshot lives in the private companion repository `archway-commerce-oracle` (`admin-graphql/admin.schema.json`).
+The zero-description SDL contract at `src/admin-graphql/schema.graphql` is generated from Shopify's `2026-10` Admin GraphQL type graph by `scripts/generate-admin-graphql-schema.ts` with all descriptions and deprecation reasons stripped. Do not edit the SDL by hand. Use a full versioned Admin API introspection response as input. A snapshot already pruned to an earlier Archway release lacks the new fields. Keep upstream JSON outside the public repository.
 
-To regenerate or verify determinism against an introspection snapshot:
+The generator excludes deprecated arguments and input fields before collecting their types. Snapshots with or without those deprecated inputs should produce the same SDL. Regenerate and check the contract with these commands.
 
 ```sh
-node scripts/generate-admin-graphql-schema.ts --input /path/to/archway-commerce-oracle/admin-graphql/admin.schema.json
-node scripts/generate-admin-graphql-schema.ts --input /path/to/archway-commerce-oracle/admin-graphql/admin.schema.json --check
+node scripts/generate-admin-graphql-schema.ts --input /path/to/shopify-admin-2026-10-full.json
+node scripts/generate-admin-graphql-schema.ts --input /path/to/shopify-admin-2026-10-full.json --check
 ```
+
+Omit `--input` to fetch the versioned graph from Shopify’s public developer proxy. Use `--check` to compare it with the committed SDL without writing files.
 
 Unsupported root fields and unsupported fields on supported types are pruned out of `schema.graphql`. Querying any unsupported field fails GraphQL validation with Shopify's `undefinedField` error shape (`message`, `locations`, `path`, `extensions: { code: "undefinedField", typeName, fieldName }`).
 

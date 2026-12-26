@@ -462,6 +462,27 @@ describe("oss hygiene guard: repository state", () => {
     assert.deepEqual(findSdlProse(sdl), []);
   });
 
+  test("Admin schema generation ignores deprecated arguments and input fields before following their types", () => {
+    const snapshot = introspectionFromSchema(loadAdminGraphqlSchema());
+    const original = introspectionToSdl(pruneIntrospection(snapshot).data);
+    const mutation = snapshot.__schema.types.find((type) => type.name === "Mutation");
+    const product = snapshot.__schema.types.find((type) => type.name === "ProductCreateInput");
+    assert.ok(mutation?.kind === "OBJECT" && product?.kind === "INPUT_OBJECT");
+    const create = mutation.fields.find((field) => field.name === "productCreate")!;
+    const legacy = { ...product, name: "LegacyProductInput" };
+    Object.assign(snapshot.__schema, { types: [...snapshot.__schema.types, legacy] });
+    const oldInput = {
+      name: "input",
+      type: { kind: "INPUT_OBJECT", name: legacy.name },
+      defaultValue: null,
+      isDeprecated: true,
+      deprecationReason: "Use product",
+    };
+    Object.assign(create, { args: [...create.args, oldInput] });
+    Object.assign(product, { inputFields: [...product.inputFields, { ...oldInput, name: "legacy" }] });
+    assert.equal(introspectionToSdl(pruneIntrospection(snapshot).data), original);
+  });
+
   test("generate-admin-graphql-schema strips all descriptions and deprecation reasons from upstream and governance extensions", () => {
     const seeded = structuredClone(introspectionFromSchema(loadAdminGraphqlSchema()));
 
