@@ -122,6 +122,28 @@ function mutationContext(ctx: AdminGraphqlCtx, info: GraphQLResolveInfo): AdminG
 
 let schemaPromise: Promise<GraphQLSchema> | undefined;
 
+export const adminQueryResolvers = {
+  ...queryResolvers,
+  ...segmentQueryResolvers,
+  ...giftCardQueryResolvers,
+  ...identifierQueryResolvers,
+  ...metafieldDefinitionQueryResolvers,
+  ...navigationQueryResolvers,
+  ...editorialQueryResolvers,
+  ...draftOrderQueryResolvers,
+  ...appQueryResolvers,
+  ...fulfillmentServiceQueryResolvers,
+  ...discountQueryResolvers,
+  ...subscriptionQueryResolvers,
+  ...subscriptionDraftQueryResolvers,
+  ...subscriptionBillingQueryResolvers,
+  ...redeemCodeQueryResolvers,
+  ...sellingPlanGroupQueryResolvers,
+  ...metaobjectQueryResolvers,
+  ...translationQueryResolvers,
+  ...bulkOperationQueryResolvers,
+};
+
 export const adminMutationResolvers = {
   ...draftOrderMutationResolvers,
   ...customerDetailMutationResolvers,
@@ -132,9 +154,20 @@ export const adminMutationResolvers = {
   ...metafieldDefinitionMutationResolvers,
   ...giftCardMutationResolvers,
   ...segmentMutationResolvers,
-  ...mutationResolvers, ...appMutationResolvers, ...customerCollectionMutationResolvers,
-  ...discountMetafieldMutationResolvers, ...fulfillmentHoldMutationResolvers, ...fulfillmentServiceMutationResolvers, ...subscriptionDraftMutationResolvers,
-  ...metaobjectMutationResolvers, ...translationMutationResolvers, ...subscriptionLifecycleMutationResolvers, ...subscriptionBillingMutationResolvers, ...redeemCodeMutationResolvers, ...sellingPlanGroupMutationResolvers, ...bulkOperationMutationResolvers,
+  ...mutationResolvers,
+  ...appMutationResolvers,
+  ...customerCollectionMutationResolvers,
+  ...discountMetafieldMutationResolvers,
+  ...fulfillmentHoldMutationResolvers,
+  ...fulfillmentServiceMutationResolvers,
+  ...subscriptionDraftMutationResolvers,
+  ...metaobjectMutationResolvers,
+  ...translationMutationResolvers,
+  ...subscriptionLifecycleMutationResolvers,
+  ...subscriptionBillingMutationResolvers,
+  ...redeemCodeMutationResolvers,
+  ...sellingPlanGroupMutationResolvers,
+  ...bulkOperationMutationResolvers,
 };
 
 /** The executable Admin GraphQL schema, built once per process. */
@@ -151,8 +184,7 @@ export function adminGraphqlSchema(): Promise<GraphQLSchema> {
         known[fieldName].resolve = resolve;
       }
     };
-    attach("QueryRoot", { ...queryResolvers, ...segmentQueryResolvers, ...giftCardQueryResolvers, ...identifierQueryResolvers, ...metafieldDefinitionQueryResolvers, ...navigationQueryResolvers, ...editorialQueryResolvers, ...draftOrderQueryResolvers, ...appQueryResolvers, ...fulfillmentServiceQueryResolvers, ...discountQueryResolvers, ...subscriptionQueryResolvers, ...subscriptionDraftQueryResolvers,
-      ...subscriptionBillingQueryResolvers, ...redeemCodeQueryResolvers, ...sellingPlanGroupQueryResolvers, ...metaobjectQueryResolvers, ...translationQueryResolvers, ...bulkOperationQueryResolvers });
+    attach("QueryRoot", adminQueryResolvers);
     // Each root mutation starts with an empty per-request memo, so none answers from what an earlier one in the same request read before it wrote.
     attach("Mutation", Object.fromEntries(Object.entries(adminMutationResolvers).map(([name, resolve]) =>
       [name, (parent: unknown, args: unknown, ctx: AdminGraphqlCtx, info: GraphQLResolveInfo) => {

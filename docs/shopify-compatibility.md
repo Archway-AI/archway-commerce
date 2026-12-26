@@ -8,6 +8,16 @@ Archway implements part of the [Admin](https://shopify.dev/docs/api/admin-graphq
 2. Run them against a test shop with the [intended scopes](apps.md). The storefront and account schemas describe more fields than the engine executes. Check the result data, top-level errors, warnings and mutation user errors, including on a second shop.
 3. Read the result back with the same principal. Replay writes with the original key and test conflicts. Check [governance](admin-graphql.md#supported-mutations-and-governance) for requests awaiting approval before treating any change as complete.
 
+## Compare API versions offline
+
+Use one or more Shopify GraphQL introspection JSON files for the version you target. Include deprecated fields and input values with their deprecation metadata so the comparison can exclude them.
+
+```sh
+node scripts/compare-shopify-operations.ts --admin admin.json --storefront storefront.json --customer customer-account.json
+```
+
+The report compares active queries and mutations against the handlers registered before the server adds permission and cost checks. A match requires the same return type, active arguments, argument types and defaults. `changed` lists signature differences. `missing` lists operations without a local handler. `outsideTarget` includes deprecated and local-only handlers. Compare the nested fields and run your actual workflows separately. A matching signature alone cannot verify permissions, persistence or provider behavior.
+
 ## Storefront and checkout
 
 - [Pickup locations](local-pickup.md) expose availability and pickup estimates for stores that opt in. Choosing a delivery option and reserving stock are separate steps.
@@ -20,6 +30,7 @@ Archway implements part of the [Admin](https://shopify.dev/docs/api/admin-graphq
 
 - The signed-in customer can read eligible draft orders, returns and their order links. A matching email alone does not authorize access to an assigned draft. The draft projection suppresses addresses and notes that could have belonged to an earlier customer.
 - Customers can unskip eligible subscription cycles. Apps with the required scopes can pause, activate or cancel their own contracts. Payment recovery and ownership checks still apply. Subscription delivery option changes, payment method updates and arbitrary cycle rescheduling need separate support.
+- Merchants can edit drafts, manage menus and redirects, publish pages and articles, work with gift card metadata, and move inventory during location deactivation. See [Admin workflows and limits](admin-graphql.md#merchant-workflows) before porting an app.
 - The [Admin reference](admin-graphql.md) covers inventory client changes, product and variant search, counts, merchant metaobjects, translations, bulk operation visibility, discount codes, fulfillment and refund reads. An order can be closed and reopened. Updates accept a limited set of fields.
 - [Order restrictions](../src/orders/fence.ts) prevent exchanges. An edited or exchanged order or an order with multiple Stripe sales cannot be returned or refunded by item. An amount refund remains possible subject to the payment balance and approval policy.
 - For merchant workflows see the [merchant tracker](parity/merchant-gaps.md). For operating limits see [self-hosting](self-hosting.md) and the [payment adapter verification record](payments-release-runbook.md#adapter-verification-status). Shopify POS, its app marketplace, Liquid theme execution and Shopify-operated financial services are outside the headless engine.

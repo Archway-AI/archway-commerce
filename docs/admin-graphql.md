@@ -54,11 +54,44 @@ Use `productsCount`, `productVariantsCount`, `ordersCount`, `customersCount`, `c
 
 Read merchant content with `metaobject`, `metaobjectByHandle`, `metaobjects`, `metaobjectDefinition`, `metaobjectDefinitionByType` and `metaobjectDefinitions`. The API excludes app-reserved types. Built-in section definitions are read-only.
 
-Use `shopLocales` to find store languages. Fetch source text and digests via `translatableResource` or `translatableResourcesByIds` for products, variants, collections, pages, articles, shop policies and menu items. Send the current source digest on registration. Each register or remove call accepts a single locale and at most one market. Omit the market for global changes.
+Use `availableLocales` for supported base languages and `shopLocales` for configured store languages. List translation sources with `translatableResources` for products, collections, articles, pages and shop policies. Fetch source text and digests via `translatableResource` or `translatableResourcesByIds` for products, variants, collections, pages, articles, shop policies and menu items. Send the current source digest on registration. Each register or remove call accepts a single locale and at most one market. Omit the market for global changes.
+
+### Merchant workflows
+
+| Workflow | Supported behavior | Limits |
+| --- | --- | --- |
+| Product discovery | Page through distinct `productTags`, `productTypes` and `productVendors`. Look up collections by ID, handle or unique metafield. Delete a collection by ID. | Custom IDs require an explicit namespace and an existing merchant definition with unique values enabled. |
+| Identifiers | Look up variants, customers and locations by ID or custom ID. Customers also support email or phone. Supply exactly one identifier. | Contact searches require personal data access. Ambiguous matches return null. `orderByIdentifier` uses the order ID and the caller's order history window. |
+| Content | List, create, edit and delete blogs, articles and pages. Read authors, tags, counts and merchant metafields. | Admin reads can include drafts. Storefront publication rules still apply. Unpublish a live page before rescheduling it. |
+| Store policies | Use `shop.shopPolicies` and `shopPolicyUpdate` with legal policy scopes. | The editor sanitizes rich text. Saving an empty body clears the policy. |
+| Menus and redirects | Read and write three-level menus and URL redirects with `read_online_store_navigation` or its write grant. Pass the complete item tree and retain existing item IDs on update. | Omitted items are removed. An ID from a different menu or a repeated ID rejects the update. Redirect loops are refused. |
+| Draft orders | Read, count, create, update and delete drafts, including lines and fixed discounts in the shop currency. | Completion, invoicing, automatic discounts and B2B purchasing are outside this adapter. |
+| Gift cards | Read masked cards and balances, update expiry or note and request deactivation. | No code issuance, credit or debit through this API. Personal data permissions apply to notes and note searches. |
+| Customers | Create, edit, delete or select a default address. Add, remove or replace regional tax exemptions. | Recording regional exemptions leaves the checkout `taxExempt` flag unchanged. |
+| Segments | Read, count, create, update and delete customer segments. Combine supported predicates with `AND`, `OR` and parentheses. | Personal data access is required. The supported predicates cover tags, order count, spending and email or SMS subscription status. |
+| Metafields | Read definitions, supported types and values. Create, edit, pin, unpin or delete merchant definitions. Delete values with `metafieldsDelete`. | App-owned definitions and direct deletion of order values are excluded. Removing a definition retains values unless explicitly requested. |
+| Inventory | Discover supported quantity names with `inventoryProperties`. Physical `on_hand` includes committed, reserved, damaged, quality control, safety stock and other unavailable units as well as available units. | Incoming stock remains separate. Usage flags reflect tracked levels and retained ledger and reservation history. |
+| Locations | Add and edit merchant locations. Activate or deactivate with a unique `@idempotent(key: $key)` per logical change. | Service-managed locations, deletion and local pickup setup are outside these mutations. |
+
+`webhookSubscriptionsCount` observes the same installation boundary as the subscription list. `discountCodesCount` includes the first and bulk-added codes, accepts code text and usage filters, and does not support creation-date filters.
+
+For example, after creating a merchant collection definition with unique values, look up its owner with this query.
+
+```graphql
+query ByWarehouseReference($value: String!) {
+  collectionByIdentifier(identifier: {
+    customId: {namespace: "warehouse", key: "reference", value: $value}
+  }) {
+    id
+    handle
+    title
+  }
+}
+```
 
 ## Supported mutations and governance
 
-Every mutation delegates to an existing governed action in `src/governance/actions.ts`. There is no second write path. Use `X-Archway-Approval: required` to request approval. For inventory writes use the directive below. Other governed mutations can use the `Idempotency-Key` header.
+Every mutation delegates to an existing governed action in `src/governance/actions.ts`. There is no second write path. Use `X-Archway-Approval: required` to request approval. For inventory writes and location activation and deactivation use the directive below. Other governed mutations can use the `Idempotency-Key` header.
 
 | GraphQL mutation | Governed action | Default level | Money moving |
 | --- | --- | --- | --- |

@@ -88,7 +88,7 @@ async function setConsent(ctx: AccountCtx, state: "subscribed" | "unsubscribed")
   return { emailAddress: await emailAddress(ctx), userErrors: [] };
 }
 
-const resolvers: Record<string, Record<string, (parent: unknown, args: any, ctx: AccountCtx) => unknown>> = {
+export const customerAccountResolvers: Record<string, Record<string, (parent: unknown, args: any, ctx: AccountCtx) => unknown>> = {
   QueryRoot: {
     customer: async (_p, _a, ctx) => {
       const customer = await loadCustomer(ctx);
@@ -204,7 +204,7 @@ export function customerAccountSchema(): Promise<GraphQLSchema> {
     const schema = extendSchema(loadCustomerAccountSchema(), parse(`
       extend enum UserErrorsCustomerAddressUserErrorsCode { ZONE_CODE_NOT_VALID }
     `));
-    for (const [typeName, fields] of Object.entries(resolvers)) {
+    for (const [typeName, fields] of Object.entries(customerAccountResolvers)) {
       const type = schema.getType(typeName);
       if (!isObjectType(type)) throw new Error(`Resolver map names ${typeName}, which is not an object type in the Customer Account schema`);
       for (const [fieldName, resolve] of Object.entries(fields)) {

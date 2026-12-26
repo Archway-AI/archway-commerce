@@ -47,9 +47,13 @@ export function storefrontCountryCodes(): ReadonlySet<string> {
   return cachedCountryCodes;
 }
 
+export function storefrontResolvers(): ResolverMap {
+  return mergeResolvers(catalogResolvers, cartResolvers, contentResolvers, imageResolvers);
+}
+
 export async function buildSchema(): Promise<GraphQLSchema> {
   const schema = loadStorefrontSchema();
-  attachResolvers(schema, mergeResolvers(catalogResolvers, cartResolvers, contentResolvers, imageResolvers));
+  attachResolvers(schema, storefrontResolvers());
   countListValues(schema, MAX_LIST_VALUES.storefront);
   limitRootLookups(schema);
   return schema;
