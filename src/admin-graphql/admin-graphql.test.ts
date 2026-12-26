@@ -361,7 +361,7 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
         inventoryItems(first: 10, query: "sku:TEE-A") {
           nodes {
             id sku tracked requiresShipping
-            variant { id sku }
+            variants(first: 1) { nodes { id sku } }
             inventoryLevel(locationId: $locId) {
               id canDeactivate
               location { id name }
@@ -379,6 +379,7 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       assert.equal(invRes.data.collection.handle, "featured");
       assert.equal(invRes.data.inventoryItem.sku, "TEE-A");
       assert.equal(invRes.data.inventoryItems.nodes.length, 1);
+      assert.equal(invRes.data.inventoryItems.nodes[0].variants.nodes[0].sku, "TEE-A");
       const level = invRes.data.inventoryItems.nodes[0].inventoryLevel;
       assert.ok(level.id.startsWith("gid://shopify/InventoryLevel/"));
       const qMap = Object.fromEntries(level.quantities.map((q: Json) => [q.name, q.quantity]));

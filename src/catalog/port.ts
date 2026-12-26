@@ -121,6 +121,8 @@ export const p = alias(cm.products, "p");
 // A collection or page is shown from its publish time on (no time means now). `liveFrom` is that rule for any table with a `published_at` column.
 export const liveFrom = (publishedAt: AnyColumn) => sql`(${publishedAt} is null or ${publishedAt} <= now())`;
 
+const visibleCollection = sql`${liveFrom(cm.collections.publishedAt)} and not ${excludedFromChannel("online_store", cm.collections, false, "collection")}`;
+
 export const visible = (t: { status: AnyColumn; publishedAt: AnyColumn; orgId?: AnyColumn; id?: AnyColumn }, direct = false) =>
   sql`${direct ? sql`${t.status} in ('active', 'unlisted')` : sql`${t.status} = 'active'`} and (${t.publishedAt} is null or ${t.publishedAt} <= now())${
     t.orgId && t.id ? sql` and not ${excludedFromChannel("online_store", { orgId: t.orgId, id: t.id })}` : sql``}`;
@@ -789,7 +791,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     const c = cm.collections, cp = cm.collectionProducts;
     const rows = await db.select(getTableColumns(c)).from(c)
       .innerJoin(cp, and(eq(cp.orgId, c.orgId), eq(cp.collectionId, c.id)))
-      .where(and(eq(c.orgId, orgId), eq(cp.productId, productId), liveFrom(c.publishedAt)))
+      .where(and(eq(c.orgId, orgId), eq(cp.productId, productId), visibleCollection))
       .orderBy(asc(c.legacyId));
     return rows.map(toCollection);
   }
@@ -803,7 +805,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
   async function collections(by: { handle?: string; legacyId?: string } = {}): Promise<Collection[]> {
     const c = cm.collections;
     const rows = await db.select().from(c)
-      .where(and(eq(c.orgId, orgId), liveFrom(c.publishedAt), by.handle != null ? eq(c.handle, by.handle) : undefined, by.legacyId != null ? legacyIs(c.legacyId, by.legacyId) : undefined))
+      .where(and(eq(c.orgId, orgId), visibleCollection, by.handle != null ? eq(c.handle, by.handle) : undefined, by.legacyId != null ? legacyIs(c.legacyId, by.legacyId) : undefined))
       .orderBy(asc(c.legacyId));
     return rows.map(toCollection);
   }
@@ -888,7 +890,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     const [row] = await db.select({
       origin: sql<unknown>`${shopSettingsRows.settings}->'urls.storefrontOrigin'`,
       PRODUCT: db.$count(products, and(eq(products.orgId, orgId), visible(products))),
-      COLLECTION: db.$count(collections, and(eq(collections.orgId, orgId), liveFrom(collections.publishedAt))),
+      COLLECTION: db.$count(collections, and(eq(collections.orgId, orgId), visibleCollection)),
       PAGE: db.$count(pages, and(eq(pages.orgId, orgId), publicPage)),
       BLOG: db.$count(blogs, and(eq(blogs.orgId, orgId), publicBlog)),
       ARTICLE: db.$count(sql`${articles} join ${blogs} on ${articleBlogJoin}`, and(eq(articles.orgId, orgId), publicArticle)),

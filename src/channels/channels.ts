@@ -172,27 +172,32 @@ export async function readPublications(db: Queryable, orgId: string, ref: string
   };
 }
 
+// Built-ins have a stable handle before the first publication write materializes a row.
+export async function channelDirectory(db: Queryable, orgId: string) {
+  const rows = await readChannelRows(db, orgId);
+  const byHandle = new Map(rows.map(row => [row.handle, row]));
+  return [
+    ...BUILT_IN_CHANNELS.map(b => byHandle.get(b.handle) ?? { ...b, id: null, enabled: true, autoPublish: true }),
+    ...rows.filter(row => !builtIn(row.handle)),
+  ];
+}
+
 /** Where a product is published, across every channel (the Product editor's Publishing card). */
 export async function readProductChannels(db: Queryable, orgId: string, productId: string) {
   const [product] = await db.select({ id: products.id }).from(products).where(and(eq(products.orgId, orgId), eq(products.id, productId)));
   if (!product) throw new UserError(404, "Product not found", { field: ["id"] });
-  const rows = await readChannelRows(db, orgId);
-  const pubs = await db.select().from(channelPublications)
-    .where(and(eq(channelPublications.orgId, orgId), eq(channelPublications.resourceType, "product"), eq(channelPublications.resourceId, productId)));
-  const byChannel = new Map(pubs.map((r) => [r.channelId, r]));
-  const byHandle = new Map(rows.map((r) => [r.handle, r]));
-  const list = [
-    ...BUILT_IN_CHANNELS.map((b) => ({ ...b, row: byHandle.get(b.handle) ?? null })),
-    ...rows.filter((r) => !builtIn(r.handle)).map((r) => ({ handle: r.handle, name: r.name, kind: r.kind, row: r })),
-  ];
-  return {
-    productId,
-    channels: list.map(({ row, handle, name, kind }) => {
-      const pub = row ? byChannel.get(row.id) : undefined;
-      const published = pub ? pub.published : !(row && !row.autoPublish);
-      return { id: row?.id ?? null, handle, name, kind, enabled: row?.enabled ?? true, autoPublish: row?.autoPublish ?? true, published };
-    }),
-  };
+  const states = await publicationStates(db, orgId, "product", [productId], await channelDirectory(db, orgId));
+  return { productId, channels: states(productId) };
+}
+
+export async function publicationStates(db: Queryable, orgId: string, type: PublicationInput["resourceType"], ids: string[],
+  directory: Awaited<ReturnType<typeof channelDirectory>>) {
+  const rows = await db.select().from(channelPublications)
+    .where(and(eq(channelPublications.orgId, orgId), eq(channelPublications.resourceType, type), inArray(channelPublications.resourceId, ids)));
+  const overrides = new Map(rows.map(row => [row.resourceId + ":" + row.channelId, row.published]));
+  return (resourceId: string) => directory.map(({ id, handle, name, kind, enabled, autoPublish }) => ({
+    id, handle, name, kind, enabled, autoPublish, published: overrides.get(resourceId + ":" + id) ?? autoPublish,
+  }));
 }
 
 // ---- writes ---------------------------------------------------------------------------------
@@ -261,14 +266,24 @@ const publicationPayload = (type: string, legacyId: string, channel: string, pub
 
 /** The Product editor's matrix: sets one product's publication on several channels at once. */
 export async function setProductChannels(tx: Tx, orgId: string, productId: string, entries: { channel: string; published: boolean }[]) {
-  const legacy = await requireResources(tx, orgId, "product", [productId]);
-  const latest = new Map(entries.map((e) => [e.channel, e.published]));
-  for (const [ref, published] of latest) {
-    const channel = await ensureChannel(tx, orgId, ref);
-    const now = new Date();
-    await tx.insert(channelPublications).values({ orgId, channelId: channel.id, resourceType: "product", resourceId: productId, published, publishedAt: published ? now : null })
-      .onConflictDoUpdate({ target: [channelPublications.orgId, channelPublications.channelId, channelPublications.resourceType, channelPublications.resourceId], set: { published, publishedAt: published ? now : null } });
-    await queueEvent(tx, orgId, "product_publications/update", publicationPayload("product", legacy.get(productId)!, channel.handle, published, "Product"));
-  }
+  await setResourceChannels(tx, orgId, "product", productId, entries);
   return { ...(await readProductChannels(tx, orgId, productId)), userErrors: [] };
+}
+
+export async function setResourceChannels(tx: Tx, orgId: string, type: PublicationInput["resourceType"], resourceId: string,
+  entries: { channel: string; published: boolean }[]) {
+  const legacy = await requireResources(tx, orgId, type, [resourceId]);
+  const latest = new Map(entries.map(e => [e.channel, e.published]));
+  const topic = type === "product" ? "product_publications/update" : "collection_publications/update";
+  const kind = type === "product" ? "Product" : "Collection";
+  // Lock in the same order when two requests name overlapping sets of channels.
+  for (const ref of [...latest.keys()].sort()) {
+    const published = latest.get(ref)!;
+    const channel = await ensureChannel(tx, orgId, ref);
+    const publishedAt = published ? new Date() : null;
+    await tx.insert(channelPublications).values({ orgId, channelId: channel.id, resourceType: type, resourceId, published, publishedAt })
+      .onConflictDoUpdate({ target: [channelPublications.orgId, channelPublications.channelId, channelPublications.resourceType, channelPublications.resourceId], set: { published, publishedAt } });
+    await queueEvent(tx, orgId, topic, publicationPayload(type, legacy.get(resourceId)!, channel.handle, published, kind));
+  }
+  return { resourceType: type, resourceId, userErrors: [] };
 }

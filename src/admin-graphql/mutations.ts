@@ -3,13 +3,13 @@
 // Pending approvals return Shopify-shaped userErrors with code PENDING_APPROVAL plus extensions.governance and x-governance-request.
 import { randomUUIDv7 } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
-import { WriteError } from "../admin/input.ts";
+import { userError, WriteError } from "../admin/input.ts";
 import { ordersCutoff } from "../apps/guard.ts";
 import { actionNeedsAll, satisfies } from "../apps/scopes.ts";
 import { NOT_CONTRACT_OWNER, NOT_GROUP_OWNER, ownsSellingPlanGroup, ownsSubscriptionTarget } from "../subscriptions/ownership.ts";
 import { categoryIdOf } from "../catalog/taxonomy.ts";
 import { pgError } from "../checkout/db-errors.ts";
-import { canonicalJson } from "../governance/canonical.ts";
+import { canonicalJson, paramsDigest } from "../governance/canonical.ts";
 import {
   collections, customers, fulfillmentOrders, govRequests,
   locations, orders, products, variants,
@@ -22,7 +22,7 @@ import { GovernanceError } from "../governance/port.ts";
 import type { Params } from "../governance/port.ts";
 import { governed, shownBody } from "../governance/run.ts";
 import type { ExecResult, Governed } from "../governance/run.ts";
-import { ADJUST_REASONS, QUANTITY_NAMES } from "../inventory/input.ts";
+import { activationInput, inventoryItemInput, ADJUST_REASONS, QUANTITY_NAMES } from "../inventory/input.ts";
 import { manualAmount } from "../orders/manual-payment.ts";
 import { RefundError, checkRefund, parseStoredRefundParams, refuseReplacementCard, suggestRefund, unrefundedShipping } from "../orders/refund.ts";
 import type { RefundLineItemInput } from "../orders/refund.ts";
@@ -31,7 +31,7 @@ import type { AdminGraphqlCtx } from "./context.ts";
 import { adminGid, parseAdminGid, parseMoneyToMinor, parseTypedGid, slugifyHandle, weightToGrams } from "./gids.ts";
 import {
   customerNode, findCollectionByGid, findCustomerByGid, findInventoryItemByGid, findLocationByGid,
-  findOrderByGid, findProductByGid, inventoryItemNode, loadFulfillmentNode, loadShopRow, locationNode,
+  findOrderByGid, findProductByGid, inventoryItemNode, inventoryLevelNode, loadFulfillmentNode, loadShopRow, locationNode,
   findRefundNode, orderNode, productNode, shopNode, variantNode,
 } from "./queries.ts";
 import { minorAsNumber, sumMinor } from "../money/money.ts";
@@ -437,6 +437,34 @@ async function changeOrderStatus(ctx: AdminGraphqlCtx, id: string, action: "cm.o
   return { order: fresh ? orderNode(ctx, fresh) : null, userErrors: [] };
 }
 
+function inventoryPatch(input: Record<string, unknown>, currency: string): Params {
+  const patch: Params = {};
+  for (const [key, value] of Object.entries(input)) {
+    switch (key) {
+      case "tracked": patch.inventoryTracked = value; break;
+      case "sku": case "requiresShipping": patch[key] = value; break;
+      case "countryCodeOfOrigin": patch.countryOfOrigin = value; break;
+      case "harmonizedSystemCode": patch.hsCode = value; break;
+      case "measurement": {
+        const weight = (value as { weight?: { value: number; unit: string } | null } | null)?.weight;
+        if (weight === undefined) throw userError(400, ["input", key], "Specify a weight or clear it with weight: null", "INVALID");
+        patch.weightGrams = weight === null ? null : weightToGrams(weight.value, weight.unit);
+        break;
+      }
+      case "cost": {
+        const cost = parseMoneyToMinor(value, currency);
+        if (value !== null && (cost === null || cost < 0n || cost > BigInt(Number.MAX_SAFE_INTEGER))) {
+          throw userError(400, ["input", key], "Cost must be a nonnegative amount in the shop currency", "INVALID");
+        }
+        patch.costMinor = cost === null ? null : minorAsNumber(cost);
+        break;
+      }
+      default: throw userError(400, ["input", key], "This inventory property is unsupported", "INVALID");
+    }
+  }
+  return patch;
+}
+
 export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
   productCreate: async (_p, args: { product?: Record<string, unknown> | null; media?: { originalSource: string; alt?: string | null; mediaContentType: string }[] | null }, ctx) => {
     const shop = await shopNode(ctx);
@@ -692,6 +720,47 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     };
   },
 
+  inventoryActivate: async (_p, args: { inventoryItemId: string; locationId: string; available?: number | null; onHand?: number | null }, ctx) => {
+    try {
+      if (args.available != null && args.onHand != null && args.available !== args.onHand) {
+        throw userError(400, ["available"], "Available and on hand must agree at a new location", "INVALID");
+      }
+      const item = await findInventoryItemByGid(ctx, args.inventoryItemId);
+      if (!item) throw userError(404, ["inventoryItemId"], "Inventory item not found", "NOT_FOUND");
+      const location = await findLocationByGid(ctx, args.locationId);
+      if (!location) throw userError(404, ["locationId"], "Location not found", "NOT_FOUND");
+      const body = activationInput({ inventoryItemId: item.id, locationId: location.id, quantity: args.onHand ?? args.available ?? 0 });
+      const ran = await runGoverned(ctx, "cm.inventory.activate", { body, graphqlDigest: paramsDigest(args) }, { field: ["locationId"] });
+      if (!ran.ok) return { userErrors: ran.userErrors };
+      ctx.memo.clear();
+      const { inventoryLevel } = shownBody(ran.result) as { inventoryLevel: Parameters<typeof inventoryLevelNode>[1] };
+      return { inventoryLevel: inventoryLevelNode(ctx, inventoryLevel, item, location), userErrors: [] };
+    } catch (error) {
+      const userErrors = mapWriteError(error, ["locationId"]);
+      if (!userErrors) throw error;
+      return { userErrors };
+    }
+  },
+  inventoryItemUpdate: async (_p, { id, input }: { id: string; input: Record<string, unknown> }, ctx) => {
+    try {
+      const item = await findInventoryItemByGid(ctx, id);
+      if (!item) throw userError(404, ["id"], "Inventory item not found", "NOT_FOUND");
+      const body = inventoryPatch(input, item.currency.trim());
+      inventoryItemInput(body);
+      const graphqlDigest = paramsDigest({ id, input });
+      const prior = await findPriorGovRequest(ctx, "cm.inventory.item_update");
+      const params = prior?.graphqlDigest === graphqlDigest ? prior : { id: item.id, expectedVersion: item.version, body, graphqlDigest };
+      const ran = await runGoverned(ctx, "cm.inventory.item_update", params, { field: ["input"] });
+      if (!ran.ok) return { userErrors: ran.userErrors };
+      ctx.memo.clear();
+      const updated = await findInventoryItemByGid(ctx, id);
+      return { inventoryItem: updated ? inventoryItemNode(ctx, updated) : null, userErrors: [] };
+    } catch (error) {
+      const userErrors = mapWriteError(error, ["input"]);
+      if (!userErrors) throw error;
+      return { userErrors };
+    }
+  },
   inventoryAdjustQuantities: (_p, { input }: { input: InventoryDeltaInput }, ctx) => changeStock(ctx, input),
   inventoryMoveQuantities: (_p, { input }: { input: InventoryMoveInput }, ctx) => changeStock(ctx, input),
   inventorySetQuantities: async (

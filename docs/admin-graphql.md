@@ -45,9 +45,9 @@ The URL is a bearer credential for one order. Its holder can view the order and 
 | `collections`, `collection` | `products`, `productsCount`, `image`, `seo`, `ruleSet`, `metafield` | `title`, `handle`, `id`, `collection_type`, `updated_at` |
 | `orders`, `order` | `lineItems`, `transactions`, `fulfillments`, `fulfillmentOrders`, `refunds`, `customer`, addresses, money sets | `name`, `status`, `financial_status`, `fulfillment_status`, `tag`, `email`, `sku`, `customer_id`, `id`, `created_at`, `processed_at`, `updated_at` |
 | `customers`, `customer` | `defaultEmailAddress`, `defaultPhoneNumber`, `defaultAddress`, `addresses`, `addressesV2`, `orders`, `numberOfOrders`, `amountSpent` | `email`, `first_name`, `last_name`, `phone`, `tag`, `tags`, `tax_exempt`, `accepts_marketing`, `email_marketing_state`, `id`, `created_at`, `updated_at` |
-| `inventoryItems`, `inventoryItem`, `inventoryLevel` | `inventoryLevels`, `inventoryLevel`, `quantities`, `location`, `variant`, `measurement` | `sku`, `tracked`, `requires_shipping`, `id` |
+| `inventoryItems`, `inventoryItem`, `inventoryLevel` | `inventoryLevels`, `inventoryLevel`, `quantities`, `location`, `variants`, `measurement`, `unitCost` | `sku`, `tracked`, `requires_shipping`, `id` |
 | `locations`, `location` | `address`, `inventoryLevels` | `name`, `active`, `id`, `city`, `country` |
-| `codeDiscountNode`, `codeDiscountNodeByCode` | `codeDiscount` with basic code details and value | none |
+| `codeDiscountNode`, `codeDiscountNodeByCode` | `codeDiscount` with basic, free shipping or buy X get Y details | none |
 | `node`, `nodes` | Polymorphic lookup across all supported node GID types | none |
 
 ### Counts, content and translations
@@ -68,9 +68,11 @@ Use `availableLocales` for supported base languages and `shopLocales` for config
 | Returns | Use `read_returns` for reasons, eligible units, `returnCalculate` previews and returns. Request or create returns, approve or decline requests and close eligible returns with `write_returns`. The default policy uses `read_legal_policies`. | Returnable shipment details need order or matching fulfillment access. Choose a fulfillment line and submit separate requests for different shipments of the same order line. If earlier claims lack a shipment ID, the API withholds ambiguous units. Historical lines without a known shipment return a field error when you select `fulfillmentLineItem`. Processing, exchanges, refunds, reverse shipping, notifications and cancellation or reopening are separate workflows. |
 | Fulfillment | List fulfillment orders and move or reschedule them. Record carrier events, view event history, update tracking and cancel a fulfillment. | Routing requires a merchant-managed or third-party write grant. Assigned access follows the app’s active service locations. Carrier events require `write_fulfillments`. Tracking supports one package. Archway can also schedule an open fulfillment order. |
 | Purchase orders | Read open orders, supplier names, destinations and line costs with `read_inventory_purchase_orders`. | Drafts show as `DRAFT`. Ordered and received purchases show as `ORDERED` until closure. Native purchase order writes remain separate. |
-| Inventory transfers | Read transfers and shipments with their respective scopes. Create, duplicate, edit and cancel transfers. Update draft quantities. Create shipments, dispatch and receive them. | Read location and inventory item details with their own grants. Location snapshots link to current locations. Route changes stop once a shipment exists. Receiving supports acceptance and rejection. No ready-to-ship reservation, shipment editing or custom shipment dates. |
-| Automatic discounts | With `write_discounts`, create, update, activate, deactivate and delete basic automatic discounts. With `read_discounts`, search both methods via `discountNodes`, inspect a `discountNode` or use `discountNodesCount`. | Basic fixed and percentage offers only. Product and collection reads require catalog access. No segment targeting, relevance sorting, tags or automatic recurring limits. A native discount with both minimums retains them. Selecting or replacing its single GraphQL minimum gives an error. |
-| Code discounts | Create or update a basic discount and activate, deactivate or delete it with `write_discounts`. | The code and value type are fixed. Set a current date range before activating. |
+| Markets | Use `read_markets` to page markets, read country conditions and resolve currency and tax settings. Use `write_markets` to create, update and delete markets. | One currency per market and a single market per country. New markets default to draft status and the shop currency. Currency pairs share a rate across the shop. Change a shared rate through the exchange rate API. |
+| Sales channels | Read channels, publications, publication membership and counts with `read_publications`. Use `publishablePublish` or `publishableUnpublish` with `write_publications` for a product or collection. | One publication per channel. Use up to 50 immediate destinations. Catalog bindings, scheduled publication and remote channel sync are unavailable. Included products reflect assignment. Published products also require an enabled channel, active status and a publication time that has arrived. |
+| Inventory transfers | Read transfers and shipments with their respective scopes. Create, duplicate, edit and cancel transfers. Pack or repack draft shipments, dispatch them, update tracking and barcodes, and receive units. | Locations and inventory items require their own grants. Location snapshots link to current locations. Route changes stop once a shipment exists. Receiving supports acceptance and rejection. Ready-to-ship reservations and custom shipment dates are unavailable. |
+| Automatic discounts | With `write_discounts`, create, update, activate, deactivate and delete basic, free shipping and buy X get Y discounts. Use `read_discounts` to search and count both discount methods. Code search includes secondary redeem codes. | Product and collection details require catalog access. The engine does not support segment targeting, per-order reward caps, discount tags or separate recurring line controls. |
+| Code discounts | Create and update basic, free shipping and buy X get Y codes. Activate, deactivate or delete them with `write_discounts`. | The code and type are fixed. Free shipping requires a destination selection and can cap the shipping price. Buy X get Y requires a quantity and a percentage reward. Both sides must use the same items or disjoint product lists. |
 | Contract details | Read a subscription line’s recurring unit price, variant image and the shipping, local delivery or pickup option on the contract. | Fixed recurring prices have no scheduled adjustments. Live images require product read access. Delivery details require a visible origin when one is recorded. |
 | Product discovery | Page through distinct `productTags`, `productTypes` and `productVendors`. Look up collections by ID, handle or unique metafield. Delete a collection by ID. | Custom IDs require an explicit namespace and an existing merchant definition with unique values enabled. |
 | Identifiers | Look up variants, customers and locations by ID or custom ID. Customers also support email or phone. Supply exactly one identifier. | Contact searches require personal data access. Ambiguous matches return null. `orderByIdentifier` uses the order ID and the caller's order history window. |
@@ -110,12 +112,18 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | `productCreate` | `cm.product.create` (plus `cm.product_media.set` and `cm.collection.update` when `media` or `collectionsToJoin` are given) | 2 | No |
 | `productUpdate` | `cm.product.update` (plus `cm.product_media.set` and `cm.collection.update` when given) | 2 | No |
 | `productVariantsBulkUpdate` | `cm.price.set` (when price changes) or `cm.variant.update` | 2 (level 1 when price changes by more than 10%) | No |
+| `inventoryActivate`, `inventoryItemUpdate` | `cm.inventory.activate`, `cm.inventory.item_update` | 2 | No |
 | `inventorySetQuantities`, `inventoryAdjustQuantities` | `cm.inventory.adjust` | 2 | No |
 | `inventoryMoveQuantities` | `cm.inventory.move` | 2 | No |
 | `inventoryTransferCreate`, `inventoryTransferDuplicate` | `cm.inventory.transfer_create` | 2 | No |
 | `inventoryTransferEdit`, `inventoryTransferSetItems`, `inventoryTransferRemoveItems` | `cm.inventory.transfer_update` | 2 | No |
 | `inventoryTransferCancel` | `cm.inventory.transfer_cancel` | 2 | No |
 | `inventoryTransferDelete` | `cm.inventory.transfer_delete` | 1 | No |
+| `inventoryShipmentAddItems`, `inventoryShipmentRemoveItems`, `inventoryShipmentUpdateItemQuantities`, `inventoryShipmentSetTracking`, `inventoryShipmentSetBarcode` | `cm.inventory_shipment.update` | 2 | No |
+| `inventoryShipmentDelete` | `cm.inventory_shipment.delete` | 1 | No |
+| `inventoryShipmentCreateInTransit` | `cm.inventory_shipment.create_in_transit` | 2 | No |
+| `publishablePublish`, `publishableUnpublish` | `cm.channel.publish` | 1 | No |
+| `marketCreate`, `marketUpdate`, `marketDelete` | `cm.market.create`, `cm.market.update`, `cm.market.delete` | 1 | No |
 | `inventoryShipmentCreate`, `inventoryShipmentMarkInTransit`, `inventoryShipmentReceive` | `cm.inventory_shipment.create`, `cm.inventory_shipment.ship`, `cm.inventory_shipment.receive` | 2 | No |
 | `orderClose`, `orderOpen` | `cm.order.close`, `cm.order.open` | 2 | No |
 | `subscriptionContractPause`, `subscriptionContractActivate`, `subscriptionContractCancel` | `cm.subscription.pause`, `cm.subscription.resume`, `cm.subscription.cancel` | 2 | No |
@@ -138,7 +146,8 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | `customerUpdate` | `cm.customer.update` | 2 | No |
 | `collectionCreate` | `cm.collection.create` | 2 | No |
 | `collectionUpdate` | `cm.collection.update` | 2 | No |
-| `discountCodeBasicCreate`, `discountAutomaticBasicCreate` | `cm.discount.create` | 1 | No |
+| Free shipping and buy X get Y updates, automatic or code | `cm.discount.update` | 1 | No |
+| Basic, free shipping and buy X get Y creation, automatic or code | `cm.discount.create` | 1 | No |
 | `metafieldsSet` | `cm.metafield.set` | 2 | No |
 | `fulfillmentOrderHold` | `cm.fulfillment_order.hold` | 2 | No |
 | `fulfillmentOrderReleaseHold` | `cm.fulfillment_order.release_hold` | 2 | No |
@@ -151,9 +160,17 @@ A positive `totalOutstandingSet` means the customer owes money. A negative amoun
 
 Use a different idempotency key for each logical change and keep that key unchanged when retrying. An edit with a return or an item refund can be restricted by the existing order rules. A manual payment records money already received outside checkout. It does not contact a card provider to charge the customer.
 
+### Stocking an inventory item
+
+Use `write_inventory` for [inventoryActivate](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/inventoryActivate). Include `@idempotent(key: $key)` and specify the initial available or on-hand quantity. Both quantities must agree if supplied together. Only a tracked item at a new, active location can be stocked this way. Use quantity adjustments for an existing level.
+
+Use `inventoryItemUpdate` for SKU, tracking, shipping, weight, cost, country of origin and harmonized system code. Weight is stored in whole grams and cost in the shop currency. Read `unitCost` with inventory access. Use `variants(first: 1) { nodes { id sku } }` for the linked variant.
+
 ### Receiving inventory
 
-Use `write_inventory_transfers` for transfer changes, `write_inventory_shipments` to create and dispatch shipments, and `write_inventory_shipments_received_items` to receive stock. Select shipment fields only with shipment read access. Include `@idempotent(key: $key)` on `inventoryTransferCreate`, `inventoryTransferDuplicate`, `inventoryTransferSetItems`, `inventoryShipmentCreate` and [`inventoryShipmentReceive`](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/inventoryShipmentReceive).
+Use `write_inventory_transfers` for transfer changes, `write_inventory_shipments` to create, edit, delete and dispatch shipments, and `write_inventory_shipments_received_items` to receive stock. Select shipment fields only with shipment read access. Include `@idempotent(key: $key)` on `inventoryTransferCreate`, `inventoryTransferDuplicate`, `inventoryTransferSetItems`, `inventoryShipmentCreate`, `inventoryShipmentCreateInTransit`, `inventoryShipmentAddItems` and [`inventoryShipmentReceive`](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/inventoryShipmentReceive).
+
+A draft consumes capacity on its transfer. Remove or change items by shipment line ID. Delete the draft to remove the last line. Repacking changes the version, so an earlier dispatch approval cannot ship different quantities. Immediate dispatch checks creation and shipping policies and moves stock in the same transaction. Barcodes are unique per shop and searchable with `barcode:BOX-1`.
 
 Retries return the recorded item quantities. Related locations, catalog items and shipment links are live reads. A later route change invalidates a pending shipment creation. An app cannot reuse another caller’s idempotency key to retrieve a stored result.
 

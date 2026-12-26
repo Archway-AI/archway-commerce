@@ -424,6 +424,14 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.tax.set_mode", family: "pricing", req: () => ({ method: "PUT", path: "/tax", body: { mode: "none" } }) },
     // inventory
     { action: "cm.inventory.set", family: "inventory", req: async () => ({ method: "PUT", path: `/variants/${s.variant.id}/stock`, body: { onHand: 30 + (++seq), reason: "received", expectedVersion: await version("cm__variants", s.variant.id) } }) },
+    { action: "cm.inventory.activate", family: "inventory", req: async () => {
+      const item = await w.product("Stock start", uniq("stock-start"), { priceMinor: 1000, stock: 0 });
+      return { method: "POST", path: "/inventory/activate", body: { inventoryItemId: item.variants[0].id, locationId: s.annex, quantity: 3 } };
+    } },
+    { action: "cm.inventory.item_update", family: "inventory", req: async () => {
+      const item = await w.product("Inventory SKU", uniq("stock-sku"), { priceMinor: 1000, stock: 0 });
+      return { method: "PATCH", path: `/inventory/items/${item.variants[0].id}`, body: { expectedVersion: 1, sku: "ABC" } };
+    } },
     { action: "cm.inventory.adjust", family: "inventory", req: () => ({ method: "POST", path: "/inventory/adjustments", body: { reason: "correction", name: "available", changes: [{ delta: -1, inventoryItemId: s.variant.id, locationId: w.shop.locationId }] } }) },
     { action: "cm.inventory.move", family: "inventory", req: () => ({ method: "POST", path: "/inventory/moves", body: { reason: "damaged", changes: [{ quantity: 1, from: { locationId: w.shop.locationId, inventoryItemId: s.variant.id, name: "available" }, to: { locationId: w.shop.locationId, inventoryItemId: s.variant.id, name: "damaged" } }] } }) },
     { action: "cm.inventory.receive_incoming", family: "inventory", req: () => ({ method: "POST", path: "/inventory/incoming/receive", body: { inventoryItemId: s.variant.id, locationId: s.annex, quantity: 2 } }) },

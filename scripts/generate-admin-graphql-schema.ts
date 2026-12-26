@@ -10,6 +10,7 @@
 import { metafieldDefinitionFields, metafieldDefinitionInputs } from "./metafield-definitions-contract.ts";
 import { automaticFields, automaticInputs } from "./automatic-discounts-contract.ts";
 import { purchaseFields } from "./purchase-orders-contract.ts";
+import { publicationFields, publicationInputs } from "./publications-contract.ts";
 import { marketFields, marketInputs } from "./markets-contract.ts";
 import { offerFields, offerInputs } from "./offers-contract.ts";
 import { transferFields, transferInputs } from "./inventory-transfers-contract.ts";
@@ -33,6 +34,7 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ...automaticFields,
   ...purchaseFields,
+  ...publicationFields,
   ...marketFields,
   ...offerFields,
   ...transferFields,
@@ -47,6 +49,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   QueryRoot: [
     ...automaticFields.QueryRoot,
     ...purchaseFields.QueryRoot,
+    ...publicationFields.QueryRoot,
     ...marketFields.QueryRoot,
     ...transferFields.QueryRoot,
     ...orderEditFields.QueryRoot, ...returnFields.QueryRoot, ...shipmentFields.QueryRoot,
@@ -99,6 +102,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Translation: ["key", "locale", "outdated", "updatedAt", "value"],
   Mutation: [
     ...automaticFields.Mutation,
+    ...publicationFields.Mutation,
     ...marketFields.Mutation,
     ...offerFields.Mutation,
     ...transferFields.Mutation,
@@ -118,6 +122,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "metaobjectDefinitionCreate", "metaobjectDefinitionUpdate", "metaobjectDefinitionDelete",
     "translationsRegister", "translationsRemove",
     "productCreate", "productUpdate", "productVariantsBulkUpdate",
+    "inventoryItemUpdate", "inventoryActivate",
     "inventorySetQuantities", "inventoryAdjustQuantities", "inventoryMoveQuantities", "tagsAdd", "tagsRemove",
     "orderOpen", "orderClose", "orderUpdate", "orderMarkAsPaid", "orderCreateManualPayment", "refundCreate", "fulfillmentCreate",
     "customerCreate", "customerUpdate", "collectionCreate", "collectionUpdate",
@@ -166,6 +171,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "formatted", "phone", "province", "provinceCode", "zip",
   ],
   Product: [
+    ...publicationFields.Publishable,
     "sellingPlanGroups", "sellingPlanGroupsCount",
     "id", "legacyResourceId", "handle", "title", "description", "descriptionHtml",
     "vendor", "productType", "tags", "status", "isGiftCard", "createdAt", "updatedAt", "publishedAt",
@@ -189,6 +195,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Image: ["id", "url", "originalSrc", "src", "altText", "width", "height", "createdAt"],
   MediaPreviewImage: ["image", "status"],
   Collection: [
+    ...publicationFields.Publishable,
     "id", "legacyResourceId", "handle", "title", "description", "descriptionHtml",
     "sortOrder", "updatedAt", "image", "seo", "ruleSet", "products", "productsCount", "metafield",
   ],
@@ -257,9 +264,9 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ],
   InventoryItem: [
     "id", "legacyResourceId", "sku", "tracked", "requiresShipping", "createdAt", "updatedAt",
-    "variant", "inventoryLevels", "inventoryLevel", "measurement",
+    "variants", "inventoryLevels", "inventoryLevel", "measurement", "unitCost", "countryCodeOfOrigin", "harmonizedSystemCode", "locationsCount",
   ],
-  InventoryLevel: ["id", "createdAt", "updatedAt", "location", "item", "quantities", "canDeactivate"],
+  InventoryLevel: ["id", "isActive", "createdAt", "updatedAt", "location", "item", "quantities", "canDeactivate"],
   InventoryAdjustmentGroup: ["id", "createdAt", "reason", "referenceDocumentUri", "changes"],
   InventoryChange: ["delta", "item", "ledgerDocumentUri", "location", "name", "quantityAfterChange"],
   ...locationFields,
@@ -353,6 +360,7 @@ const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
 
 /** Concrete types that must be kept whenever their interface (Media) is reachable. */
 const EXTRA_INTERFACE_IMPLEMENTORS: Record<string, readonly string[]> = {
+  Publishable: ["Product", "Collection"],
   MarketRegion: ["MarketRegionCountry"],
   CalculatedDiscountApplication: ["CalculatedManualDiscountApplication"],
   ReturnLineItemType: ["ReturnLineItem"],
@@ -407,6 +415,7 @@ const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
   OrderIdentifierInput: ["id"],
   ...locationInputs,
   ...automaticInputs,
+  ...publicationInputs,
   ...marketInputs,
   ...offerInputs,
   ...transferInputs,

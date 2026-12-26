@@ -173,7 +173,7 @@ const e = (description: string, emittedBy: string[], payload: Schema, status: To
 
 const coreCatalogue = {
   "products/create": e("A product was created, became active, or went on sale at its scheduled publish time.", ["cm.product.create", "cm.product.duplicate", "cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit"], resource("product")),
-  "products/update": e("A product, its variants, stock, metafields or collection membership changed.", ["cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit", "cm.tags.bulk_update", "cm.product_options.set", "cm.variant.create", "cm.variant.update", "cm.price.set", "cm.inventory.set", "cm.collection.update", "cm.metafield.set", "cm.metafield.delete"], resource("product")),
+  "products/update": e("A product, its variants, stock, metafields or collection membership changed.", ["cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit", "cm.tags.bulk_update", "cm.product_options.set", "cm.variant.create", "cm.variant.update", "cm.inventory.item_update", "cm.price.set", "cm.inventory.set", "cm.collection.update", "cm.metafield.set", "cm.metafield.delete"], resource("product")),
   "products/delete": e("A product was deleted, or left the active catalogue.", ["cm.product.delete", "cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit"], resource("product")),
   "collections/create": e("A collection was created.", ["cm.collection.create"], resource("collection")),
   "collections/update": e("A collection, its rules or its membership changed, or it went live at its scheduled publish time.", ["cm.collection.update", "cm.collection.set_rules", "cm.collection.reorder_products", "cm.collection.resync", "cm.metafield.set", "cm.metafield.delete"], resource("collection")),
@@ -449,10 +449,10 @@ const coreCatalogue = {
   "bundles/create": e("A fixed bundle was created.", ["cm.bundle.create"], bundle),
   "bundles/update": e("A bundle's components or price changed.", ["cm.bundle.update"], bundle),
   "bundles/delete": e("A bundle was deleted.", ["cm.bundle.delete"], bundle),
-  "inventory_levels/update": e("Stock at a location changed (one row per level, its final state).", ["cm.inventory.adjust", "cm.inventory.move", "cm.location.deactivate", "cm.inventory.receive_incoming", "cm.inventory.transfer_ship", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit", "cm.inventory_shipment.receive", "cm.purchase_order.order", "cm.purchase_order.receive", "cm.purchase_order.close"], inventoryLevel),
+  "inventory_levels/update": e("Stock at a location changed (one row per level, its final state).", ["cm.inventory.activate", "cm.inventory.adjust", "cm.inventory.move", "cm.location.deactivate", "cm.inventory.receive_incoming", "cm.inventory.transfer_ship", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit", "cm.inventory_shipment.receive", "cm.purchase_order.order", "cm.purchase_order.receive", "cm.purchase_order.close"], inventoryLevel),
   "variants/in_stock": e(
     "A product variant came back into stock (online sellable inventory crossed from zero or below to above zero).",
-    ["cm.inventory.adjust", "cm.inventory.move", "cm.inventory.receive_incoming", "cm.inventory.set", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.receive", "cm.purchase_order.receive", "cm.location.deactivate", "cm.order.cancel", "cm.orders.void", "cm.order.edit", "cm.order_edit.commit", "cm.return.restock"],
+    ["cm.inventory.activate", "cm.inventory.adjust", "cm.inventory.move", "cm.inventory.receive_incoming", "cm.inventory.set", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.receive", "cm.purchase_order.receive", "cm.location.deactivate", "cm.order.cancel", "cm.orders.void", "cm.order.edit", "cm.order_edit.commit", "cm.return.restock"],
     obj({
       id: int("the variant's numeric id"),
       product_id: int("the parent product's numeric id"),

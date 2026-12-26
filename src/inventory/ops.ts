@@ -7,9 +7,24 @@ import type { Db, Tx } from "../db/client.ts";
 import { inventoryAdjustments, inventoryLevels, locations, variants } from "../db/schema.ts";
 import { BUCKETS, lockLevels, move, queueLevelEvents, quantityNamed, requireLocation, requireStocked, totalOnHand, unavailableView } from "./ledger.ts";
 import type { BucketName } from "./ledger.ts";
-import type { adjustInput, receiveIncomingInput, setQuantitiesInput, thresholdInput } from "./input.ts";
+import type { activationInput, adjustInput, receiveIncomingInput, setQuantitiesInput, thresholdInput } from "./input.ts";
 
 type Level = typeof inventoryLevels.$inferSelect;
+
+export async function activateLevel(tx: Tx, orgId: string, input: ReturnType<typeof activationInput>, actor: string) {
+  const { inventoryItemId: variantId, locationId, quantity } = input;
+  const stocked = await requireStocked(tx, orgId, [variantId], ["inventoryItemId"]);
+  await requireLocation(tx, orgId, locationId, ["locationId"]);
+  const [created] = await tx.insert(inventoryLevels).values({
+    orgId, variantId, locationId, allowOversell: stocked.get(variantId)!.inventoryPolicy === "continue",
+  }).onConflictDoNothing().returning();
+  if (!created) throw userError(409, ["locationId"], "This location already stocks the inventory item", "ALREADY_ACTIVE");
+  const key = `${variantId}|${locationId}`;
+  const levels = new Map([[key, created]]);
+  const inventoryLevel = await move(tx, orgId, levels, { variantId, locationId, actor, onHand: quantity, reason: "correction" });
+  await queueLevelEvents(tx, orgId, levels, [key]);
+  return { inventoryLevel, userErrors: [] };
+}
 
 /** `onHand` is Shopify's: the sellable pool plus the unavailable states, which `unavailable` itemises. `available` is the pool less what is committed and reserved. */
 export const levelView = (l: Level) => ({

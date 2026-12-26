@@ -598,7 +598,37 @@ enum CalculatedShippingLineStagedStatus {
   REMOVED
 }
 
-type Collection implements Node {
+enum CatalogType {
+  NONE
+  APP
+  COMPANY_LOCATION
+  MARKET
+}
+
+type Channel implements Node {
+  collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): CollectionConnection!
+  handle: String!
+  hasCollection(id: ID!): Boolean!
+  id: ID!
+  name: String!
+  products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ProductConnection!
+  productsCount(query: String, limit: Int = 10000): Count
+  supportsFuturePublishing: Boolean!
+}
+
+type ChannelConnection {
+  edges: [ChannelEdge!]!
+  nodes: [Channel!]!
+  pageInfo: PageInfo!
+}
+
+type ChannelEdge {
+  cursor: String!
+  node: Channel!
+}
+
+type Collection implements Node & Publishable {
+  availablePublicationsCount: Count
   description(truncateAt: Int): String!
   descriptionHtml: HTML!
   handle: String!
@@ -608,10 +638,13 @@ type Collection implements Node {
   metafield(namespace: String, key: String!): Metafield
   products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductCollectionSortKeys = COLLECTION_DEFAULT): ProductConnection!
   productsCount: Count
+  publishedOnPublication(publicationId: ID!): Boolean!
+  resourcePublicationsCount(onlyPublished: Boolean = true): Count
   ruleSet: CollectionRuleSet @deprecated
   seo: SEO!
   sortOrder: CollectionSortOrder!
   title: String!
+  unpublishedPublications(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): PublicationConnection!
   updatedAt: DateTime!
 }
 
@@ -3443,6 +3476,11 @@ input IncomingRequestLineItemInput {
   message: String
 }
 
+type InventoryActivatePayload {
+  inventoryLevel: InventoryLevel
+  userErrors: [UserError!]!
+}
+
 input InventoryAdjustQuantitiesInput {
   reason: String!
   name: String!
@@ -3517,17 +3555,21 @@ input InventoryChangeInput {
 }
 
 type InventoryItem implements Node {
+  countryCodeOfOrigin: CountryCode
   createdAt: DateTime!
+  harmonizedSystemCode: String
   id: ID!
   inventoryLevel(locationId: ID!, includeInactive: Boolean = false): InventoryLevel
   inventoryLevels(includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryLevelConnection!
   legacyResourceId: UnsignedInt64!
+  locationsCount: Count
   measurement: InventoryItemMeasurement!
   requiresShipping: Boolean!
   sku: String
   tracked: Boolean!
+  unitCost: MoneyV2
   updatedAt: DateTime!
-  variant: ProductVariant! @deprecated
+  variants(first: Int, after: String, last: Int, before: String): ProductVariantConnection
 }
 
 type InventoryItemConnection {
@@ -3563,10 +3605,16 @@ input InventoryItemMeasurementInput {
   shippingPackageId: ID
 }
 
+type InventoryItemUpdatePayload {
+  inventoryItem: InventoryItem
+  userErrors: [UserError!]!
+}
+
 type InventoryLevel implements Node {
   canDeactivate: Boolean!
   createdAt: DateTime!
   id: ID!
+  isActive: Boolean!
   item: InventoryItem!
   location: Location!
   quantities(names: [String!]!): [InventoryQuantity!]!
@@ -6147,7 +6195,9 @@ type Mutation {
   fulfillmentTrackingInfoUpdate(fulfillmentId: ID!, trackingInfoInput: FulfillmentTrackingInput!, notifyCustomer: Boolean): FulfillmentTrackingInfoUpdatePayload
   giftCardDeactivate(id: ID!): GiftCardDeactivatePayload
   giftCardUpdate(id: ID!, input: GiftCardUpdateInput!): GiftCardUpdatePayload
+  inventoryActivate(inventoryItemId: ID!, locationId: ID!, available: Int, onHand: Int): InventoryActivatePayload
   inventoryAdjustQuantities(input: InventoryAdjustQuantitiesInput!): InventoryAdjustQuantitiesPayload
+  inventoryItemUpdate(id: ID!, input: InventoryItemInput!): InventoryItemUpdatePayload
   inventoryMoveQuantities(input: InventoryMoveQuantitiesInput!): InventoryMoveQuantitiesPayload @deprecated
   inventorySetQuantities(input: InventorySetQuantitiesInput!): InventorySetQuantitiesPayload
   inventoryShipmentAddItems(id: ID!, lineItems: [InventoryShipmentLineItemInput!]!): InventoryShipmentAddItemsPayload
@@ -6213,6 +6263,8 @@ type Mutation {
   productCreate(product: ProductCreateInput, media: [CreateMediaInput!]): ProductCreatePayload
   productUpdate(product: ProductUpdateInput, media: [CreateMediaInput!], identifier: ProductUpdateIdentifiers): ProductUpdatePayload
   productVariantsBulkUpdate(variants: [ProductVariantsBulkInput!]!, productId: ID!, media: [CreateMediaInput!], allowPartialUpdates: Boolean = false): ProductVariantsBulkUpdatePayload
+  publishablePublish(id: ID!, input: [PublicationInput!]!): PublishablePublishPayload
+  publishableUnpublish(id: ID!, input: [PublicationInput!]!): PublishableUnpublishPayload
   refundCreate(input: RefundInput!): RefundCreatePayload
   returnApproveRequest(input: ReturnApproveRequestInput!): ReturnApproveRequestPayload
   returnClose(id: ID!): ReturnClosePayload
@@ -6840,7 +6892,8 @@ enum PageUpdateUserErrorCode {
   GOVERNANCE_DENIED
 }
 
-type Product implements Node {
+type Product implements Node & Publishable {
+  availablePublicationsCount: Count
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String): CollectionConnection!
   createdAt: DateTime!
   description(truncateAt: Int): String!
@@ -6857,6 +6910,8 @@ type Product implements Node {
   priceRangeV2: ProductPriceRangeV2!
   productType: String!
   publishedAt: DateTime
+  publishedOnPublication(publicationId: ID!): Boolean!
+  resourcePublicationsCount(onlyPublished: Boolean = true): Count
   sellingPlanGroups(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SellingPlanGroupConnection!
   sellingPlanGroupsCount: Count
   seo: SEO!
@@ -6865,6 +6920,7 @@ type Product implements Node {
   title: String!
   totalInventory: Int!
   tracksInventory: Boolean!
+  unpublishedPublications(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): PublicationConnection!
   updatedAt: DateTime!
   variants(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductVariantSortKeys = POSITION): ProductVariantConnection!
   variantsCount: Count
@@ -7161,6 +7217,53 @@ enum ProductVariantsBulkUpdateUserErrorCode {
   GOVERNANCE_DENIED
 }
 
+type Publication implements Node {
+  autoPublish: Boolean!
+  channels(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ChannelConnection
+  collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): CollectionConnection!
+  hasCollection(id: ID!): Boolean!
+  id: ID!
+  includedProducts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductSortKeys = ID, query: String, savedSearchId: ID): ProductConnection!
+  includedProductsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
+  products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductSortKeys = ID, query: String, savedSearchId: ID): ProductConnection!
+  supportsFuturePublishing: Boolean!
+}
+
+type PublicationConnection {
+  edges: [PublicationEdge!]!
+  nodes: [Publication!]!
+  pageInfo: PageInfo!
+}
+
+type PublicationEdge {
+  cursor: String!
+  node: Publication!
+}
+
+input PublicationInput {
+  publicationId: ID
+  publishDate: DateTime
+}
+
+interface Publishable {
+  availablePublicationsCount: Count
+  publishedOnPublication(publicationId: ID!): Boolean!
+  resourcePublicationsCount(onlyPublished: Boolean = true): Count
+  unpublishedPublications(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): PublicationConnection!
+}
+
+type PublishablePublishPayload {
+  publishable: Publishable
+  shop: Shop!
+  userErrors: [UserError!]!
+}
+
+type PublishableUnpublishPayload {
+  publishable: Publishable
+  shop: Shop!
+  userErrors: [UserError!]!
+}
+
 enum PurchaseOrderLineItemSortKeys {
   CREATED_AT
   ID
@@ -7182,6 +7285,9 @@ type QueryRoot {
   blogsCount(query: String, limit: Int = 10000): Count
   bulkOperation(id: ID!): BulkOperation
   bulkOperations(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: BulkOperationsSortKeys = CREATED_AT, query: String): BulkOperationConnection!
+  channel(id: ID!): Channel
+  channelByHandle(handle: String!): Channel
+  channels(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ChannelConnection!
   codeDiscountNode(id: ID!): DiscountCodeNode @deprecated
   codeDiscountNodeByCode(code: String!): DiscountCodeNode
   collection(id: ID!): Collection
@@ -7259,6 +7365,10 @@ type QueryRoot {
   products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductSortKeys = ID, query: String, savedSearchId: ID): ProductConnection!
   productsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   publicApiVersions: [ApiVersion!]!
+  publication(id: ID!): Publication
+  publications(catalogType: CatalogType, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): PublicationConnection!
+  publicationsCount(catalogType: CatalogType, limit: Int = 10000): Count
+  publishedProductsCount(publicationId: ID!, limit: Int = 10000): Count
   refund(id: ID!): Refund
   return(id: ID!): Return
   returnCalculate(input: CalculateReturnInput!): CalculatedReturn

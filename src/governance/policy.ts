@@ -50,6 +50,8 @@ export const DEFAULT_RULES: Rules = {
   "cm.variant.update": { level: 2 },
   "cm.price.set": { level: 2, over: { above: 10, level: 1 } },
   "cm.inventory.set": { level: 2 },
+  "cm.inventory.activate": { level: 2 },
+  "cm.inventory.item_update": { level: 2 },
   "cm.inventory.adjust": { level: 2 },
   "cm.inventory.move": { level: 2 },
   "cm.inventory.receive_incoming": { level: 2 },
@@ -515,6 +517,9 @@ export const delegatorMayApprove = (rule: Rule): boolean => !rule.twoPeople;
  * parameters say is what runs (subscriptions/drafts.ts sameCommit).
  */
 export function affectedActions(action: string, params: Params): ActionName[] {
+  if (action === "cm.inventory_shipment.create_in_transit") return ["cm.inventory_shipment.create", "cm.inventory_shipment.ship"];
+  if (action === "cm.inventory.item_update") return ["cm.variant.update"];
+  if (action === "cm.inventory.activate") return ["cm.inventory.adjust"];
   if (action === "cm.product.bulk_edit" && measureOf(action, params) !== null) return ["cm.price.set"];
   if (action === "cm.shop.secret_set") return params.destinationSettings === undefined ? [] : ["cm.shop.settings_update"];
   if (action !== "cm.subscription.draft_commit") return [];

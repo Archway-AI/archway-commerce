@@ -4,6 +4,7 @@ import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
 import { discountQueryResolvers } from "./discount-metafields.ts";
 import { resolveAutomaticNode, resolveDiscountNode } from "./automatic-discounts.ts";
 import { resolvePurchaseNode } from "./purchase-orders.ts";
+import { publishableFields, resolvePublicationNode } from "./publications.ts";
 import { resolveMarketNode } from "./markets.ts";
 import { resolveTransferNode } from "./inventory-transfers.ts";
 import { resolveOrderEditNode } from "./order-edits.ts";
@@ -341,7 +342,8 @@ export function inventoryLevelNode(ctx: AdminGraphqlCtx, level: InventoryLevelRo
     id: inventoryLevelGid(level.locationId, variant.legacyId),
     createdAt: nowIso,
     updatedAt: nowIso,
-    canDeactivate: level.committed === 0 && level.reserved === 0,
+    isActive: loc.active,
+    canDeactivate: loc.active && level.committed === 0 && level.reserved === 0 && level.incoming === 0,
     location: () => locationNode(ctx, loc),
     item: () => inventoryItemNode(ctx, variant),
     quantities: ({ names }: { names: string[] }) =>
@@ -387,9 +389,13 @@ export function inventoryItemNode(ctx: AdminGraphqlCtx, v: VariantRow) {
       id: adminGid("InventoryItemMeasurement", v.legacyId),
       weight: v.weightGrams != null ? { value: v.weightGrams, unit: "GRAMS" } : null,
     },
-    variant: async () => {
+    countryCodeOfOrigin: v.countryOfOrigin?.trim() ?? null,
+    harmonizedSystemCode: v.hsCode,
+    unitCost: v.costMinor == null ? null : money(v.costMinor, v.currency.trim()),
+    locationsCount: async () => countResult((await loadLevels()).length, {}),
+    variants: async (args: PageArgs) => {
       const product = await loadProduct();
-      return product ? variantNode(ctx, v, product) : null;
+      return product ? paginate("ProductVariant", [v], row => String(row.legacyId), args, row => variantNode(ctx, row, product)) : null;
     },
     inventoryLevels: async (args: PageArgs & { includeInactive?: boolean | null; query?: string | null }) => {
       const rows = await loadLevels(args.includeInactive);
@@ -505,6 +511,7 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
 
   return {
     __typename: "Product",
+    ...publishableFields(ctx, "product", p.id),
     ...planGroupFields(ctx, p.id),
     metafield: catalogMetafield("PRODUCT", p.id),
     id: adminGid("Product", p.legacyId),
@@ -639,6 +646,7 @@ export function collectionNode(ctx: AdminGraphqlCtx, c: CollectionRow) {
 
   return {
     __typename: "Collection",
+    ...publishableFields(ctx, "collection", c.id),
     metafield: catalogMetafield("COLLECTION", c.id),
     id: adminGid("Collection", c.legacyId),
     legacyResourceId: String(c.legacyId),
@@ -1441,6 +1449,7 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "DiscountNode": return resolveDiscountNode(ctx, rawId);
     case "DiscountAutomaticNode": return resolveAutomaticNode(ctx, rawId);
     case "InventoryPurchaseOrder": case "InventoryPurchaseOrderLineItem": return resolvePurchaseNode(ctx, rawId);
+    case "Channel": case "Publication": return resolvePublicationNode(ctx, rawId);
     case "Market": case "MarketRegionCountry": return resolveMarketNode(ctx, rawId);
     case "InventoryTransfer": case "InventoryTransferLineItem":
     case "InventoryShipment": case "InventoryShipmentLineItem": return resolveTransferNode(ctx, rawId);

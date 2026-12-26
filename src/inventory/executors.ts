@@ -1,12 +1,13 @@
 // What each inventory action does when governance lets it run. Each reads its plain-JSON parameters and validates them again with the parsers the
 // planners in routes.ts used, so a stored request cannot carry what the route would have refused. A stock change records who made it (the
 // governance requester's display) in the ledger, the way src/orders/timeline.ts records a comment's author.
+import { updateVariant } from "../admin/variants.ts";
 import { object } from "../admin/input.ts";
 import type { Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
 import type { Write } from "../content/executors.ts";
-import { adjustInput, moveInput, receiveIncomingInput, setQuantitiesInput, shipmentCreateInput, shipmentReceiveInput, shipmentUpdateInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
-import { adjustQuantities, receiveIncoming, setThreshold } from "./ops.ts";
+import { activationInput, inventoryItemInput, adjustInput, moveInput, receiveIncomingInput, setQuantitiesInput, shipmentCreateInput, shipmentReceiveInput, shipmentUpdateInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
+import { activateLevel, adjustQuantities, receiveIncoming, setThreshold } from "./ops.ts";
 import { moveQuantities } from "./unavailable.ts";
 import { removeWaitlistEntry } from "./waitlist.ts";
 import { createShipment, deleteShipment, draftedQuantities, receiveShipment, shipShipment, updateShipment } from "./shipments.ts";
@@ -19,6 +20,9 @@ const maybeVersion = (p: Params) => (typeof p.expectedVersion === "number" ? p.e
 
 export function inventoryExecutors(write: Write): Executors {
   return {
+    "cm.inventory.activate": (ctx, params) => write(201, (tx, org, p) =>
+      activateLevel(tx, org, activationInput(body(p)), ctx.requester.display))(ctx, params),
+    "cm.inventory.item_update": write(200, (tx, org, p) => updateVariant(tx, org, text(p, "id"), version(p), inventoryItemInput(body(p)))),
     "cm.inventory.adjust": (ctx, params) => write(200, (tx, org, p) => adjustQuantities(tx, org,
       p.setQuantities === undefined ? adjustInput(body(p)) : setQuantitiesInput(object(p.setQuantities, "setQuantities")), ctx.requester.display))(ctx, params),
     "cm.inventory.move": (ctx, params) => write(200, (tx, org, p) => moveQuantities(tx, org, moveInput(body(p)), ctx.requester.display))(ctx, params),
@@ -44,7 +48,9 @@ export function inventoryExecutors(write: Write): Executors {
       return shipShipment(tx, org, created.inventoryShipment.id, ctx.requester.display);
     })(ctx, params),
     "cm.inventory_shipment.create": write(201, (tx, org, p) => createShipment(tx, org, text(p, "id"), shipmentCreateInput(body(p)), maybeVersion(p))),
-    "cm.inventory_shipment.ship": (ctx, params) => write(200, (tx, org, p) => shipShipment(tx, org, text(p, "id"), ctx.requester.display, maybeVersion(p)))(ctx, params),
+    // Older approvals predate shipment edits. They can only dispatch an untouched draft.
+    "cm.inventory_shipment.ship": (ctx, params) => write(200, (tx, org, p) => shipShipment(tx, org, text(p, "id"),
+      ctx.requester.display, maybeVersion(p) ?? (typeof p.plannedVersion === "number" ? p.plannedVersion : 1)))(ctx, params),
     "cm.inventory_shipment.receive": (ctx, params) => write(200, (tx, org, p) => receiveShipment(tx, org, text(p, "id"), shipmentReceiveInput(body(p)), ctx.requester.display))(ctx, params),
     "cm.waitlist.remove": write(200, (tx, org, p) => removeWaitlistEntry(tx, org, text(p, "id"))),
   };

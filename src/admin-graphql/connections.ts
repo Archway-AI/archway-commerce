@@ -134,8 +134,8 @@ function productFilter(ctx: AdminGraphqlCtx, query?: string | null) {
   return and(eq(products.orgId, ctx.orgId), search);
 }
 
-export function productPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (product: typeof products.$inferSelect) => N) {
-  const filter = productFilter(ctx, args.query);
+export function productPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (product: typeof products.$inferSelect) => N, publication?: SQL) {
+  const filter = and(productFilter(ctx, args.query), publication);
   const column = productSort[args.sortKey ?? ""];
   const sort: PageSort = { columns: column ? [column, products.legacyId] : [products.legacyId] };
   return paginateInSql(ctx.db, products, "Product", eq(products.orgId, ctx.orgId), filter, sort, args, map);
@@ -248,10 +248,10 @@ export function countResult(count: number, args: CountArgs) {
 
 /** Count the same rows as the corresponding connection. Stop after one extra row
  * so a page exactly at the requested limit can still return an exact count. */
-export async function resourceCount(ctx: AdminGraphqlCtx, resource: "products" | "variants" | "customers" | "orders", args: CountArgs) {
+export async function resourceCount(ctx: AdminGraphqlCtx, resource: "products" | "variants" | "customers" | "orders", args: CountArgs, publication?: SQL) {
   const table = { products, variants, customers, orders }[resource];
   const filter = resource === "orders" ? orderFilter(ctx, args.query).filter
-    : resource === "products" ? productFilter(ctx, args.query)
+    : resource === "products" ? and(productFilter(ctx, args.query), publication)
     : resource === "variants" ? variantFilter(ctx, args.query)
     : customerFilter(ctx, args.query);
   const limit = countLimit(args);

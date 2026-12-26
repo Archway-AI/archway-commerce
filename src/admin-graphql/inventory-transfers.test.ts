@@ -374,6 +374,9 @@ describe("Admin inventory transfers and shipments", () => {
     assert.equal(changed.shipment.lineItemTotalQuantity, 2);
     const rivals = await Promise.all([box, second].map(b => gql(update, { id: b.id, line: b.lineItems.nodes[0].id, n: 3 })));
     assert.equal(rivals.filter(r => r.inventoryShipmentUpdateItemQuantities.userErrors.length === 0).length, 1);
+    const rejected = rivals.flatMap(r => r.inventoryShipmentUpdateItemQuantities.userErrors);
+    assert.equal(rejected[0].code, "INVALID_QUANTITY");
+    assert.deepEqual(rejected[0].field, ["items", "0", "quantity"]);
     const remove = `mutation($id:ID!, $line:ID!) {
       inventoryShipmentRemoveItems(id:$id,lineItems:[$line]) { inventoryShipment { ${shipment} } ${errorFields} }
     }`;
@@ -417,6 +420,9 @@ describe("Admin inventory transfers and shipments", () => {
     assert.ok(otherBox.id);
     assert.equal((await gql(set, { id, barcode: "TRUCK-3" })).inventoryShipmentSetBarcode.userErrors[0].code, "BARCODE_DUPLICATE");
     assert.equal((await gql(set, { id, barcode: "TRUCK-2" })).inventoryShipmentSetBarcode.inventoryShipment.barcode, "TRUCK-2");
+    const lookup = `query($q:String!) { inventoryShipments(first:5,query:$q){ nodes { id } } }`;
+    assert.deepEqual((await gql(lookup, { q: "barcode:TRUCK-1" })).inventoryShipments.nodes, []);
+    assert.deepEqual((await gql(lookup, { q: "barcode:TRUCK-2" })).inventoryShipments.nodes, [{ id }]);
     const del = `mutation($id:ID!) { inventoryShipmentDelete(id:$id) { id ${errorFields} } }`;
     assert.equal((await gql(del, { id })).inventoryShipmentDelete.userErrors[0].code, "INVALID_SHIPMENT_STATUS");
     const big = (await draft(1000)).id;
@@ -425,6 +431,66 @@ describe("Admin inventory transfers and shipments", () => {
     const live = await gql("query($id:ID!){inventoryTransfer(id:$id){shipments(first:1){nodes{id}}}}", { id: big });
     assert.deepEqual(live.inventoryTransfer.shipments.nodes, []);
     assert.equal((await level(w.shop.locationId)).onHand, before.onHand - 2);
+  });
+
+  test("an inventory-scoped update round-trips cost, customs, weight and SKU without granting product edits", async () => {
+    const edit = `mutation($id:ID!, $input:InventoryItemInput!) {
+      inventoryItemUpdate(id:$id,input:$input) {
+        inventoryItem { id sku tracked requiresShipping countryCodeOfOrigin harmonizedSystemCode
+          unitCost { amount currencyCode } measurement { weight { value unit } } }
+        userErrors { message field }
+      }
+    }`;
+    const input = { cost: "7.25", countryCodeOfOrigin: "CA", sku: "TEE-L", requiresShipping: true, tracked: true,
+      harmonizedSystemCode: "610910", measurement: { weight: { value: 0.5, unit: "KILOGRAMS" } } };
+    const args = { input, id: large };
+    const read = await appToken("Inventory read", ["read_inventory"]);
+    const write = await appToken("Inventory write", ["write_inventory"]);
+    assert.ok((await post(edit, args, read)).errors);
+    const key = randomUUID();
+    const result = (await gql(edit, args, write, key)).inventoryItemUpdate;
+    assert.deepEqual(result.userErrors, []);
+    assert.deepEqual(result.inventoryItem, {
+      id: large, sku: "TEE-L", tracked: true, requiresShipping: true, countryCodeOfOrigin: "CA", harmonizedSystemCode: "610910",
+      unitCost: { amount: "7.25", currencyCode: "CAD" }, measurement: { weight: { value: 500, unit: "GRAMS" } },
+    });
+    assert.deepEqual((await gql(edit, args, write, key)).inventoryItemUpdate, result);
+    const rejected = await gql(edit, { id: large, input: { provinceCodeOfOrigin: "ON", sku: "PARTIAL" } });
+    assert.ok(rejected.inventoryItemUpdate.userErrors.length);
+    const view = `query($id:ID!) { inventoryItem(id:$id) { sku variants(first:1) { nodes { id } } locationsCount { count } } }`;
+    const saved = (await gql(view, { id: large })).inventoryItem;
+    assert.equal(saved.sku, "TEE-L");
+    assert.deepEqual(saved.variants.nodes, [{ id: adminGid("ProductVariant", 12) }]);
+    assert.ok(saved.locationsCount.count > 0);
+    const clear = (await gql(edit, { id: large, input: { cost: null, measurement: { weight: null } } })).inventoryItemUpdate;
+    assert.equal(clear.inventoryItem.unitCost, null);
+    assert.equal(clear.inventoryItem.measurement.weight, null);
+  });
+
+  test("initial stocking races create one ledger entry and never overwrite an existing count", async () => {
+    const site = randomUUIDv7();
+    await w.db.insert(locations).values({ orgId: w.shop.orgId, id: site, name: "Pop up" });
+    const activate = `mutation($item:ID!, $location:ID!, $n:Int!, $key:String!) {
+      inventoryActivate(inventoryItemId:$item,locationId:$location,onHand:$n) @idempotent(key:$key) {
+        inventoryLevel { id isActive quantities(names:["available","on_hand"]){ quantity } }
+        userErrors { message field }
+      }
+    }`;
+    const location = adminGid("Location", site);
+    const args = [7, 11].map(n => ({ item: small, location, n, key: randomUUID() }));
+    const writer = await appToken("Stock writer", ["write_inventory"]);
+    const outcomes = await Promise.all(args.map(v => gql(activate, v, writer)));
+    const results = outcomes.map(r => r.inventoryActivate);
+    assert.equal(results.filter(r => r.inventoryLevel).length, 1, JSON.stringify(results));
+    const i = results.findIndex(r => r.inventoryLevel);
+    const winner = results[i];
+    assert.equal(winner.inventoryLevel.isActive, true);
+    assert.deepEqual(winner.inventoryLevel.quantities, [{ quantity: args[i].n }, { quantity: args[i].n }]);
+    assert.deepEqual((await gql(activate, args[i], writer)).inventoryActivate, winner);
+    assert.equal((await level(site)).onHand, args[i].n);
+    const db = await w.t.pool.query("select count(*) from base.cm__inventory_adjustments where org_id=$1 and variant_id=$2 and location_id=$3", [w.shop.orgId, w.shop.A.id, site]);
+    assert.equal(Number(db.rows[0].count), 1);
+    assert.ok((await gql(activate, { ...args[i], key: randomUUID() }, other)).inventoryActivate.userErrors.length);
   });
 
   test("invalid inputs fail closed and pending transfers leave no inventory change", async () => {

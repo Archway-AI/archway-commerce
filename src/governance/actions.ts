@@ -82,6 +82,8 @@ const coreActions = {
   "cm.variant.update": { movesMoney: false },
   "cm.price.set": { movesMoney: false, measure: priceChangePercent, measureUnit: "percent", measured: PRICE_CHANGE_UNIT },
   "cm.inventory.set": { movesMoney: false },
+  "cm.inventory.activate": { movesMoney: false },
+  "cm.inventory.item_update": { movesMoney: false },
   "cm.inventory.adjust": { movesMoney: false },
   "cm.inventory.move": { movesMoney: false },
   "cm.inventory.receive_incoming": { movesMoney: false },

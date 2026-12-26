@@ -18,6 +18,7 @@ import { SHOP_OWN_TYPES, shouldRedactField } from "../governance/pii.ts";
 import { automaticMutationResolvers, automaticQueryResolvers } from "./automatic-discounts.ts";
 import { purchaseQueryResolvers } from "./purchase-orders.ts";
 import { offerMutationResolvers } from "./offers.ts";
+import { publicationQueryResolvers, publicationMutationResolvers } from "./publications.ts";
 import { marketMutationResolvers, marketQueryResolvers } from "./markets.ts";
 import { transferMutationResolvers, transferQueryResolvers } from "./inventory-transfers.ts";
 import { orderEditMutationResolvers, orderEditQueryResolvers } from "./order-edits.ts";
@@ -107,7 +108,7 @@ function invalidKey(message: string): never {
 }
 
 const requiresKey = new Set([
-  "inventoryAdjustQuantities", "inventoryMoveQuantities", "inventorySetQuantities", "locationActivate", "locationDeactivate",
+  "inventoryActivate", "inventoryAdjustQuantities", "inventoryMoveQuantities", "inventorySetQuantities", "locationActivate", "locationDeactivate",
   "inventoryTransferCreate", "inventoryTransferDuplicate", "inventoryTransferSetItems", "inventoryShipmentCreate", "inventoryShipmentReceive",
   "inventoryShipmentCreateInTransit", "inventoryShipmentAddItems",
 ]);
@@ -148,6 +149,7 @@ export const adminQueryResolvers = {
   ...editorialQueryResolvers,
   ...automaticQueryResolvers,
   ...purchaseQueryResolvers,
+  ...publicationQueryResolvers,
   ...marketQueryResolvers,
   ...transferQueryResolvers,
   ...orderEditQueryResolvers,
@@ -170,6 +172,7 @@ export const adminQueryResolvers = {
 export const adminMutationResolvers = {
   ...automaticMutationResolvers,
   ...offerMutationResolvers,
+  ...publicationMutationResolvers,
   ...marketMutationResolvers,
   ...transferMutationResolvers,
   ...orderEditMutationResolvers,

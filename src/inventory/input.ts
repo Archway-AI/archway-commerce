@@ -4,7 +4,7 @@
 //   InventoryTransferCreateInput   {originLocationId, destinationLocationId, lineItems: [InventoryTransferLineItemInput {inventoryItemId, quantity}], referenceName, note, tags, dateCreated}
 //   InventoryShipmentReceiveInput  {lineItems: [{shipmentLineItemId -> transferLineItemId, quantity, reason: ACCEPTED | REJECTED}]}
 // `inventoryItemId` is the variant's id (one inventory item per variant). Differences from Shopify are listed in REPORT.md.
-import { object, readers, userError, uuid, WriteError } from "../admin/input.ts";
+import { assertKnownKeys, object, readers, userError, uuid, variantInput, WriteError } from "../admin/input.ts";
 
 const { fields, optional, nullable, list, oneOf, text, int32 } = readers;
 type Input = Record<string, unknown>;
@@ -16,6 +16,16 @@ export const ADJUST_REASONS = [
 ] as const;
 /** What an adjustment can name: the sellable pool (`available`, `on_hand`), stock on its way, or one of the four unavailable states (docs/inventory-states.md). */
 export const QUANTITY_NAMES = ["available", "on_hand", "incoming", "damaged", "quality_control", "safety_stock", "other_unavailable"] as const;
+
+export function activationInput(input: Input) {
+  return fields(input, { inventoryItemId: uuid, locationId: uuid, quantity: int32 });
+}
+
+export function inventoryItemInput(input: Input) {
+  assertKnownKeys(input, ["sku", "inventoryTracked", "requiresShipping", "weightGrams", "costMinor", "countryOfOrigin", "hsCode"]);
+  if (Object.values(input).every(value => value === undefined)) throw new WriteError(400, "Specify an inventory item property");
+  return variantInput(input);
+}
 
 const MAX_CHANGES = 250;
 const adjustment = { reason: oneOf(...ADJUST_REASONS), name: oneOf(...QUANTITY_NAMES), referenceDocumentUri: optional(text) };

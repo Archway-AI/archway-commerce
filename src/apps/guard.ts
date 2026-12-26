@@ -25,6 +25,7 @@ const NAVIGATION = ["read_online_store_navigation"] as const;
 const WRITE_NAVIGATION = ["write_online_store_navigation"] as const;
 const PRODUCTS = ["read_products"] as const;
 const CUSTOMERS = ["read_customers"] as const;
+const PUBLICATIONS = ["read_publications"] as const;
 const MARKETS = ["read_markets"] as const;
 const DISCOUNTS = ["read_discounts"] as const;
 const ORDER_EDITS = ["read_order_edits"] as const;
@@ -89,6 +90,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   // A fulfilment service (db/0830): Shopify's read_fulfillments.
   FulfillmentService: ["read_fulfillments"],
   AllDiscountItems: DISCOUNTS, DiscountCollections: DISCOUNTS, DiscountProducts: DISCOUNTS,
+  Publication: PUBLICATIONS, Channel: PUBLICATIONS, Publishable: PRODUCTS,
   Market: MARKETS, MarketRegion: MARKETS, MarketRegionCountry: MARKETS, MarketConditions: MARKETS,
   RegionsCondition: MARKETS, MarketCurrencySettings: MARKETS, MarketPriceInclusions: MARKETS, CurrencySetting: MARKETS,
   MarketsResolvedValues: MARKETS, ResolvedPriceInclusivity: MARKETS, MarketUserError: OPEN,
@@ -175,6 +177,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   metaobjectDefinitionUpdate: ["write_metaobject_definitions"], metaobjectDefinitionDelete: ["write_metaobject_definitions"],
   translationsRegister: ["write_translations"], translationsRemove: ["write_translations"],
   productCreate: ["write_products"], productUpdate: ["write_products"], productVariantsBulkUpdate: ["write_products"],
+  inventoryActivate: ["write_inventory"], inventoryItemUpdate: ["write_inventory"],
   inventorySetQuantities: ["write_inventory"], inventoryAdjustQuantities: ["write_inventory"], inventoryMoveQuantities: ["write_inventory"],
   orderOpen: ["write_orders"], orderClose: ["write_orders"], orderUpdate: ["write_orders"], orderMarkAsPaid: ["write_orders"], orderCreateManualPayment: ["write_orders"], refundCreate: ["write_orders"],
   customerCreate: ["write_customers"], customerUpdate: ["write_customers"],
@@ -190,6 +193,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   inventoryShipmentSetTracking: ["write_inventory_shipments"], inventoryShipmentSetBarcode: ["write_inventory_shipments"],
   inventoryShipmentCreateInTransit: ["write_inventory_shipments"],
   inventoryShipmentMarkInTransit: ["write_inventory_shipments"], inventoryShipmentReceive: ["write_inventory_shipments_received_items"],
+  publishablePublish: ["write_publications"], publishableUnpublish: ["write_publications"],
   marketCreate: ["write_markets"], marketUpdate: ["write_markets"], marketDelete: ["write_markets"],
   discountCodeFreeShippingCreate: ["write_discounts"], discountCodeFreeShippingUpdate: ["write_discounts"],
   discountAutomaticFreeShippingCreate: ["write_discounts"], discountAutomaticFreeShippingUpdate: ["write_discounts"],
@@ -295,10 +299,14 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
   if (typeName === "InventoryPurchaseOrder" && field.name === "destination") return ["read_inventory_purchase_orders"];
   // The owner field already checked access to this connection. Rechecking its wrappers would require product access on content.
   if ((typeName === "MetafieldConnection" && field.name === "nodes") || (typeName === "MetafieldEdge" && field.name === "node")) return OPEN;
+  if ((typeName === "Product" || typeName === "Collection" || typeName === "Publishable") &&
+      ["publishedOnPublication", "availablePublicationsCount", "resourcePublicationsCount", "unpublishedPublications"].includes(field.name)) return PUBLICATIONS;
+  if (typeName === "InventoryItem" && field.name === "unitCost") return INVENTORY;
   // A Count does not identify the underlying resource, so enforce its scope before counting.
   if (typeName === "QueryRoot") {
     switch (field.name) {
       case "discountNodesCount": case "discountCodesCount": return DISCOUNTS;
+      case "publicationsCount": case "publishedProductsCount": return PUBLICATIONS;
       case "segmentsCount": return CUSTOMERS;
       case "locationByIdentifier": return ["read_locations"];
       case "giftCardsCount": return ["read_gift_cards"];

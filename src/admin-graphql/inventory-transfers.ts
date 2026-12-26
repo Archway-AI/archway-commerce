@@ -14,7 +14,7 @@ import { transferView } from "../inventory/transfers.ts";
 import { countResult, type CountArgs, type SearchPageArgs } from "./connections.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { adminGid, derivedLegacyId, isUuid, narrowDerivedId, parseAdminGid, parseTypedGid } from "./gids.ts";
-import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
+import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
 import { checkInputSize, paginate, paginateInSql, type PageArgs, type PageSort } from "./paging.ts";
 import { findLocationByGid, inventoryItemNode, locationNode } from "./queries.ts";
 import { evalSearch, matchId, matchText, parseSearchQuery, searchId, type CompareOp } from "./search.ts";
@@ -192,6 +192,7 @@ async function shipmentPage(ctx: AdminGraphqlCtx, args: SearchPageArgs, transfer
       case "id": return idMatches(sql`null::bigint`, s.id, value, "InventoryShipment", op);
       case "created_at": return dateMatches(s.createdAt, op, value);
       case "status": return textMatches(status, value, prefix, true);
+      case "barcode": return textMatches(s.barcode, value, prefix, true);
       case "tracking_number": return textMatches(s.trackingNumber, value, prefix, true);
       case "destination_id": return sql`exists (select 1 from ${t} where ${t.orgId} = ${s.orgId} and ${t.id} = ${s.transferId}
         and ${atLocation(t.destinationLocationId, value, op)})`;
@@ -348,6 +349,27 @@ function shipmentNode(ctx: AdminGraphqlCtx, source: Shipment | ShipmentReceipt) 
   };
 }
 
+function shipmentErrors(operation: string, errors: GenericUserError[], params?: Params) {
+  return errors.map(error => {
+    const field = error.field;
+    if (!field || field[0] !== "input") return error;
+    const adding = operation === "inventoryShipmentAddItems";
+    if (adding && field[1] === "lineItems") return { ...error, field: field.slice(1) };
+    if (field[1] !== "lines" || !params) return error;
+    const { lines } = params.body as { lines: Item[] };
+    const original = Number(field[2]);
+    const quantity = field[3] === "quantity";
+    const code = quantity ? "INVALID_QUANTITY" : "ITEM_NOT_FOUND";
+    if (operation === "inventoryShipmentUpdateItemQuantities" || adding) {
+      const index = (params.changedItems as string[]).indexOf(lines[original]?.inventoryItemId);
+      const key = adding ? "lineItems" : "items";
+      const property = quantity ? "quantity" : adding ? "inventoryItemId" : "shipmentLineItemId";
+      return { ...error, code, field: index < 0 ? [key] : [key, String(index), property] };
+    }
+    return error;
+  });
+}
+
 function mutation<A extends Params>(action: ActionName, plan: (ctx: AdminGraphqlCtx, args: A) => Promise<Params>) {
   return async (_: unknown, args: A, ctx: AdminGraphqlCtx, info: GraphQLResolveInfo) => {
     const operation = info.fieldName;
@@ -365,7 +387,7 @@ function mutation<A extends Params>(action: ActionName, plan: (ctx: AdminGraphql
       }
       const params = prior ?? { ...await plan(ctx, args), graphqlDigest };
       const result = await runGoverned(ctx, action, params, { field, allowedCodes });
-      if (!result.ok) return { userErrors: result.userErrors };
+      if (!result.ok) return { userErrors: shipmentErrors(operation, result.userErrors, params) };
       ctx.memo.clear();
       const body = shownBody(result.result) as { deletedInventoryShipmentId?: string; deletedInventoryTransferId?: string; inventoryTransfer?: TransferReceipt; inventoryShipment?: ShipmentReceipt; picked?: Record<string, number> };
       if (body.deletedInventoryTransferId) return { deletedId: adminGid("InventoryTransfer", body.deletedInventoryTransferId), userErrors: [] };
@@ -386,7 +408,7 @@ function mutation<A extends Params>(action: ActionName, plan: (ctx: AdminGraphql
     } catch (error) {
       const userErrors = mapWriteError(error, field, allowedCodes);
       if (!userErrors) throw error;
-      return { userErrors };
+      return { userErrors: shipmentErrors(operation, userErrors) };
     }
   };
 }
