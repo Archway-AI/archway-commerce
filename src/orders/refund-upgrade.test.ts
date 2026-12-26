@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { Hono } from "hono";
 import { orderApiRoutes } from "../orders/api.ts";
 import { buildRefundParams, checkRefund, parseStoredRefundParams } from "../orders/refund.ts";
-import { calculateRefundMath, computeSuggestedTransactions, parseDecimalMinor } from "../orders/refund-calc.ts";
+import { calculateRefundMath, checkRequestedTenders, computeSuggestedTransactions, parseDecimalMinor } from "../orders/refund-calc.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { standaloneGovernance } from "../governance/standalone.ts";
 import { govRequests, orders, orderLines, refunds, refundLines } from "../db/schema.ts";
@@ -14,6 +14,17 @@ import { govRequests, orders, orderLines, refunds, refundLines } from "../db/sch
 const orgId = "00000000-0000-4000-8000-000000000001";
 const lineId = "00000000-0000-4000-8000-000000000002";
 const requestId = "00000000-0000-4000-8000-000000000003";
+
+test("a gateway-only refund leaves the matching parent for an equally sized named leg", () => {
+  const plan = [lineId, requestId].map(parentTransactionId => ({
+    kind: "REFUND" as const, gateway: "stripe" as const, amountMinor: "500", maximumRefundableMinor: "500", parentTransactionId,
+  }));
+  const loose = { gateway: "stripe", amount: "5.00" };
+  const named = { ...loose, parentId: lineId };
+  checkRequestedTenders([loose, named], plan, "CAD");
+  checkRequestedTenders([named, loose], plan, "CAD");
+  assert.throws(() => checkRequestedTenders([named, named], plan, "CAD"), /transactions\[1\]/);
+});
 
 for (const currencyAtSubmission of [undefined, "CAD"]) {
   test(`refund replay returns the original receipt from a ${currencyAtSubmission ? "current" : "pre-REF"} ledger row`, async () => {
@@ -154,13 +165,16 @@ test("shipping-only refund returns the shipping tax actually charged at checkout
   assert.equal(r.calculatedTotalMinor, 1000n);
 });
 
-test("JPY, GBP and split tender amounts retain their smallest units", () => {
+test("JPY, GBP and split tender amounts retain their smallest units", async () => {
   assert.equal(parseDecimalMinor("50", "JPY", "amount", { allowZero: false }), 50n);
   assert.equal(parseDecimalMinor("49.99", "GBP", "amount", { allowZero: false }), 4999n);
-  const txs = computeSuggestedTransactions(1100n, [
+  const txs = await computeSuggestedTransactions(1100n, [
     { transactionId: "g1", giftCardId: "a", availableMinor: 600n, usable: false },
     { transactionId: "g2", giftCardId: "b", availableMinor: 500n, usable: true },
-  ], { transactionId: "c", availableMinor: 400n });
+  ], async (remaining) => {
+    assert.equal(remaining, 600n);
+    return [{ transactionId: "c", gateway: "stripe", amountMinor: 400n, roomMinor: 400n }];
+  });
   assert.deepEqual(txs.map(t => [t.gateway, t.amountMinor]), [
     ["gift_card", "500"], ["stripe", "400"], ["replacement_gift_card", "200"],
   ]);

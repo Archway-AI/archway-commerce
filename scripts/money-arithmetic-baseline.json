@@ -56,9 +56,7 @@
   },
   "src/admin-graphql/mutations.ts": {
    "to-number: Number(minor)": 2,
-   "to-number: Number(row.priceMinor)": 1,
-   "bigint: amountMinor += minor": 1,
-   "to-number: Number(amountMinor)": 2
+   "to-number: Number(row.priceMinor)": 1
   },
   "src/admin-graphql/queries.ts": {
    "bigint: unit * BigInt(ordered)": 1,
@@ -604,7 +602,6 @@
    "bigint: s + l.subtotalMinor": 1,
    "bigint: subtotalMinor + shippingMinor + totalTaxMinor": 1,
    "bigint: subtotalMinor + shippingMinor": 1,
-   "bigint: remaining -= toStripe": 1,
    "bigint: s + u.availableMinor": 1,
    "bigint: s + a": 1,
    "bigint: totalAmount - remShip": 1,

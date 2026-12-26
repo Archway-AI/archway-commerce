@@ -23,7 +23,7 @@ import type { Params } from "../governance/port.ts";
 import { governed, shownBody } from "../governance/run.ts";
 import type { ExecResult, Governed } from "../governance/run.ts";
 import { ADJUST_REASONS, QUANTITY_NAMES } from "../inventory/input.ts";
-import { RefundError, checkRefund, parseRefundBody, refuseReplacementCard, suggestRefund, unrefundedShipping } from "../orders/refund.ts";
+import { RefundError, checkRefund, parseStoredRefundParams, refuseReplacementCard, suggestRefund, unrefundedShipping } from "../orders/refund.ts";
 import type { RefundLineItemInput } from "../orders/refund.ts";
 import { lineStates } from "../orders/state.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
@@ -781,6 +781,12 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
         orderId: string;
         note?: string | null;
         currency?: string | null;
+        notify?: boolean | null;
+        processedAt?: string | null;
+        discrepancyReason?: string | null;
+        refundMethods?: unknown[] | null;
+        refundDuties?: unknown[] | null;
+        allowOverRefunding?: boolean | null;
         shipping?: { amount?: unknown; fullRefund?: boolean | null } | null;
         refundLineItems?: { lineItemId: string; quantity: number; restockType?: string | null; locationId?: string | null }[] | null;
         transactions?: { amount: unknown; gateway: string; kind: string; orderId: string; parentId?: string | null }[] | null;
@@ -793,7 +799,16 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       return { order: null, refund: null, userErrors: [{ field: ["input", "orderId"], message: "Order not found", code: "NOT_FOUND" }] };
     }
     const currency = order.currency.trim();
-    const lineItems: { lineItemId: string; quantity: number }[] = [];
+    if (input.currency != null && input.currency !== currency) {
+      return { order: null, refund: null, userErrors: [{ field: ["input", "currency"], message: "Refund currency must match the order", code: "INVALID" }] };
+    }
+    const unsupported = (["processedAt", "discrepancyReason", "refundMethods", "refundDuties", "allowOverRefunding"] as const)
+      .find((key) => Array.isArray(input[key]) ? input[key].length > 0 : input[key] != null && input[key] !== false);
+    if (unsupported) {
+      return { order: null, refund: null, userErrors: [{ field: ["input", unsupported], message: "Unsupported refund option", code: "INVALID" }] };
+    }
+    const transactions = [];
+    const lineItems: RefundLineItemInput[] = [];
     let amountMinor = 0n;
 
     const statesById = input.refundLineItems?.length
@@ -810,7 +825,15 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
         if (!Number.isSafeInteger(rl.quantity) || rl.quantity < 1 || rl.quantity > state.ordered) {
           return { order: null, refund: null, userErrors: [{ field: ["input", "refundLineItems", String(i), "quantity"], message: `Quantity must be between 1 and ${state.ordered}`, code: "INVALID" }] };
         }
-        lineItems.push({ lineItemId: state.line.id, quantity: rl.quantity });
+        const restockType = rl.restockType ?? "NO_RESTOCK";
+        if (restockType !== "CANCEL" && restockType !== "RETURN" && restockType !== "NO_RESTOCK") {
+          return { order: null, refund: null, userErrors: [{ field: ["input", "refundLineItems", String(i), "restockType"], message: "Unsupported restock type", code: "INVALID" }] };
+        }
+        const location = rl.locationId == null ? null : await findLocationByGid(ctx, rl.locationId);
+        if (rl.locationId != null && !location) {
+          return { order: null, refund: null, userErrors: [{ field: ["input", "refundLineItems", String(i), "locationId"], message: "Location not found", code: "NOT_FOUND" }] };
+        }
+        lineItems.push({ lineItemId: state.line.id, quantity: rl.quantity, restockType, locationId: location?.id ?? null });
       }
     }
 
@@ -847,12 +870,21 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
 
     if (input.transactions?.length) {
       for (const [i, tx] of input.transactions.entries()) {
-        if (tx.kind !== "REFUND") continue;
+        if (tx.kind !== "REFUND") {
+          return { order: null, refund: null, userErrors: [{ field: ["input", "transactions", String(i), "kind"], message: "Only REFUND transactions are allowed", code: "INVALID" }] };
+        }
         const minor = parseMoneyToMinor(tx.amount, currency);
         if (minor === null || minor <= 0n) {
           return { order: null, refund: null, userErrors: [{ field: ["input", "transactions", String(i), "amount"], message: "Refund transaction amount must be positive", code: "INVALID" }] };
         }
-        amountMinor += minor;
+        if (minor > BigInt(Number.MAX_SAFE_INTEGER)) {
+          return { order: null, refund: null, userErrors: [{ field: ["input", "transactions", String(i), "amount"], message: "Refund transaction amount is too large", code: "INVALID" }] };
+        }
+        transactions.push({
+          orderId: tx.orderId, gateway: tx.gateway, kind: tx.kind, amountMinor: minorAsNumber(minor),
+          ...(tx.parentId == null ? {} : { parentId: tx.parentId }),
+        });
+        amountMinor = sumMinor([amountMinor, minor]);
       }
     } else if (typeof prior?.params.amountMinor === "number") {
       // A replay asks for the first call's amount: the planner reads a state the first call changed.
@@ -864,7 +896,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       if (shippingMinor !== null && shippingMinor > await unrefundedShipping(ctx.db, order)) amountMinor = shippingMinor;
       else try {
         const { suggestedRefund } = await suggestRefund(ctx.db, ctx.orgId, order.id, {
-          refundLineItems: lineItems.map((l) => ({ ...l, restockType: "NO_RESTOCK" as const, locationId: null })),
+          refundLineItems: lineItems,
           ...(shippingMinor !== null ? { shipping: { amountMinor: minorAsNumber(shippingMinor) } } : {}),
         });
         amountMinor = BigInt(suggestedRefund.amountMinor);
@@ -885,9 +917,11 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     const reason = input.note?.trim() || "Refund via Admin GraphQL";
     const params: Params = {
       idOrNumber: order.id,
-      amountMinor: Number(amountMinor),
+      amountMinor: minorAsNumber(amountMinor),
       reason,
       ...(lineItems.length ? { lineItems } : {}),
+      ...(transactions.length ? { transactions } : {}),
+      ...(input.notify == null ? {} : { notify: input.notify }),
       ...(shippingMinor !== null ? { shippingMinor: minorAsNumber(shippingMinor) } : {}),
       // Where the request came by: the executor refuses a refund that would make a replacement gift card here, because this answer has no place for its code (refuseReplacementCard).
       surface: "graphql",
@@ -896,12 +930,14 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     // Match src/orders/api.ts: validate refundable balance before creating a governance request (except on idempotency replay).
     try {
       if (!prior) {
-        const asked = { idOrNumber: order.id, ...parseRefundBody({ amountMinor: Number(amountMinor), reason, ...(lineItems.length ? { refundLineItems: lineItems } : {}) }),
-          ...(shippingMinor !== null ? { shippingMinor: minorAsNumber(shippingMinor) } : {}) };
+        const asked = parseStoredRefundParams(params);
         await checkRefund(ctx.db, ctx.orgId, asked);
         await refuseReplacementCard(ctx.db, ctx.orgId, asked, ctx.canReadPii, true);
       }
     } catch (error) {
+      if (error instanceof RefundError && error.userErrors?.length) {
+        return { order: null, refund: null, userErrors: error.userErrors.map((e) => ({ ...e, field: ["input", ...(e.field ?? [])] })) };
+      }
       const mapped = mapWriteError(error, ["input"]);
       if (mapped) return { order: null, refund: null, userErrors: mapped };
       throw error;

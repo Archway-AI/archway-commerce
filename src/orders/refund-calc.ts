@@ -625,7 +625,7 @@ export type TenderGiftSale = {
 
 export type SuggestedTransaction = {
   kind: "REFUND";
-  gateway: "gift_card" | "store_credit" | "stripe" | "replacement_gift_card";
+  gateway: "gift_card" | "store_credit" | "stripe" | "paypal" | "replacement_gift_card";
   parentTransactionId: string | null;
   giftCardId?: string;
   amountMinor: string;
@@ -637,7 +637,7 @@ export const transactionMinor = (tx: RefundTransactionInput, currency: string, i
   ? parseDecimalMinor(tx.amount, currency, `transactions[${index}].amount`, { allowZero: false })
   : BigInt(tx.amountMinor!);
 
-const GATEWAYS = new Set<string>(["gift_card", "store_credit", "stripe", "replacement_gift_card"]);
+const GATEWAYS = new Set<string>(["gift_card", "store_credit", "stripe", "paypal", "replacement_gift_card"]);
 
 /**
  * Checks the transactions that name a tender (Shopify OrderTransactionInput `gateway`, `parentId`) against `plan`, the allocation the refund will
@@ -648,7 +648,10 @@ const GATEWAYS = new Set<string>(["gift_card", "store_credit", "stripe", "replac
 export function checkRequestedTenders(transactions: RefundTransactionInput[], plan: SuggestedTransaction[], currency: string): void {
   const taken = new Set<number>();
   const offered = plan.map((p) => `${p.amountMinor} to ${p.gateway}${p.parentTransactionId ? ` (parentId ${p.parentTransactionId})` : ""}`).join(", ") || "nothing";
-  transactions.forEach((tx, i) => {
+  // Reserve named payments before gateway-only requests can take an equal-valued leg.
+  const indexed = transactions.map((tx, i) => ({ tx, i }));
+  indexed.sort((a, b) => Number(b.tx.parentId !== undefined) - Number(a.tx.parentId !== undefined));
+  indexed.forEach(({ tx, i }) => {
     if (tx.gateway === undefined && tx.parentId === undefined) return;
     const prefix = `transactions[${i}]`;
     if (tx.gateway !== undefined && !GATEWAYS.has(tx.gateway)) {
@@ -669,13 +672,13 @@ export function checkRequestedTenders(transactions: RefundTransactionInput[], pl
   });
 }
 
-/** Computes suggested refund transactions in exact tender allocation order: active gift cards -> store credit -> Stripe -> replacement gift card. */
-export function computeSuggestedTransactions(
+/** Computes suggested refund transactions in exact tender allocation order: active gift cards -> store credit -> payment legs -> replacement gift card. */
+export async function computeSuggestedTransactions(
   amountMinor: bigint,
   giftSales: TenderGiftSale[],
-  stripe: { transactionId: string | null; availableMinor: bigint } | null,
+  allocatePayments: (amount: bigint) => Promise<readonly { transactionId: string | null; gateway: "stripe" | "paypal"; amountMinor: bigint; roomMinor: bigint }[]>,
   storeCredit: { transactionId: string | null; availableMinor: bigint; usable: boolean } | null = null,
-): SuggestedTransaction[] {
+): Promise<SuggestedTransaction[]> {
   if (amountMinor <= 0n) return [];
   let remaining = amountMinor;
   const out: SuggestedTransaction[] = [];
@@ -715,17 +718,15 @@ export function computeSuggestedTransactions(
   }
 
   if (remaining > 0n) {
-    const stripeAvailable = stripe?.availableMinor ?? 0n;
-    const toStripe = remaining < stripeAvailable ? remaining : stripeAvailable > 0n ? stripeAvailable : 0n;
-    if (toStripe > 0n) {
+    for (const leg of await allocatePayments(remaining)) {
       out.push({
         kind: "REFUND",
-        gateway: "stripe",
-        parentTransactionId: stripe?.transactionId ?? null,
-        amountMinor: String(toStripe),
-        maximumRefundableMinor: String(stripeAvailable),
+        gateway: leg.gateway,
+        parentTransactionId: leg.transactionId,
+        amountMinor: String(leg.amountMinor),
+        maximumRefundableMinor: String(leg.roomMinor),
       });
-      remaining -= toStripe;
+      remaining = subtractMinor(remaining, leg.amountMinor);
     }
     if (remaining > 0n && unusable.length > 0) {
       const unusableMax = unusable.reduce((s, u) => s + u.availableMinor, 0n);

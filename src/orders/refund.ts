@@ -513,13 +513,6 @@ async function tenderPlan(db: Queryable, orgId: string, order: OrderRow, sales: 
     ? await db.select({ giftCardId: paymentTransactions.giftCardId, amountMinor: paymentTransactions.amountMinor }).from(paymentTransactions)
       .where(and(eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id), eq(paymentTransactions.provider, "gift_card"), eq(paymentTransactions.kind, "refund")))
     : [];
-  const [stripeSale] = await db.select({ id: paymentTransactions.id }).from(paymentTransactions)
-    .where(and(
-      eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id),
-      eq(paymentTransactions.provider, order.paymentProvider ?? "stripe"), inArray(paymentTransactions.kind, ["sale", "capture"]),
-      eq(paymentTransactions.status, "succeeded"),
-    )).orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id)).limit(1);
-
   const now = new Date();
   const cardById = new Map(cardRows.map((c) => [c.id, c]));
   const tenderGiftSales: TenderGiftSale[] = [];
@@ -532,13 +525,25 @@ async function tenderPlan(db: Queryable, orgId: string, order: OrderRow, sales: 
     const usable = Boolean(card && card.status === "active" && (!card.expiresAt || card.expiresAt > now));
     tenderGiftSales.push({ transactionId: sale.id, giftCardId: sale.giftCardId, availableMinor: available, usable });
   }
-  const stripeAvailable = totalRoom(await refundLegs(db, order));
   const storeCredit = await storeCreditRefundable(db, orgId, order);
-  return computeSuggestedTransactions(
-    amount, tenderGiftSales,
-    (order.providerPaymentId ?? order.stripePaymentIntentId) ? { transactionId: stripeSale?.id ?? null, availableMinor: stripeAvailable } : null,
-    storeCredit,
-  );
+  return computeSuggestedTransactions(amount, tenderGiftSales, async (remaining) => {
+    const { legs } = await allocateOrderRefund(db, order, remaining);
+    if (!legs.length) return [];
+    const gateway = order.paymentProvider === "paypal" ? "paypal" : "stripe";
+    const payments = await db.select({
+      id: paymentTransactions.id, intent: paymentTransactions.providerPaymentId,
+    }).from(paymentTransactions).where(and(
+      eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id),
+      eq(paymentTransactions.provider, gateway), inArray(paymentTransactions.kind, ["sale", "capture"]),
+      eq(paymentTransactions.status, "succeeded"),
+      inArray(paymentTransactions.providerPaymentId, legs.map((leg) => leg.paymentIntent)),
+    ));
+    const parents = new Map(payments.map((payment) => [payment.intent, payment.id]));
+    return legs.map((leg) => ({
+      gateway, transactionId: parents.get(leg.paymentIntent) ?? null,
+      amountMinor: leg.amountMinor, roomMinor: leg.roomMinor,
+    }));
+  }, storeCredit);
 }
 
 /**
