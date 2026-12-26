@@ -3,10 +3,11 @@ import { createHash, randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { eq } from "drizzle-orm";
 import { fakeDeps, FakeStripe, seedShop, testDatabase, type Shop } from "../checkout/test-support.ts";
-import { shippingRates, shippingZones, shops } from "../db/schema.ts";
+import { carts, shippingRates, shippingZones, shops } from "../db/schema.ts";
+import { parseCartId } from "./cart.ts";
 import { createApp } from "../server.ts";
 
-describe("Storefront cart delivery address mutations", () => {
+describe("Storefront cart delivery and personal data", () => {
   let db: Awaited<ReturnType<typeof testDatabase>>;
   let shop: Shop;
   let app: Awaited<ReturnType<typeof createApp>>;
@@ -53,6 +54,58 @@ describe("Storefront cart delivery address mutations", () => {
     app = await createApp(db.db, fakeDeps(new FakeStripe()));
   });
   after(async () => { await db?.drop(); });
+
+  test("clone copies merchandise into a new cart and clearing personal data persists on the original", async () => {
+    const selection = `id note attributes { value } metafield(namespace: "gift", key: "message") { value }
+      buyerIdentity { email phone countryCode } delivery { addresses { id } } discountCodes { code }
+      lines(first: 5) { nodes { quantity attributes { value } merchandise { ... on ProductVariant { id } } } }`;
+    const attrs = [{ key: "message", value: "for Avery" }];
+    const { cartCreate: original } = await call(`mutation($input: CartInput!) {
+      cartCreate(input: $input) { cart { ${selection} } userErrors { message } }
+    }`, { input: {
+      lines: [{ merchandiseId: shop.B.gid, quantity: 2, attributes: attrs }], note: "Avery", attributes: attrs,
+      buyerIdentity: { email: "avery@example.com", countryCode: "CA" }, delivery: { addresses: [ca] },
+      discountCodes: ["AVERY"], metafields: [{ key: "gift.message", type: "single_line_text_field", value: "for Avery" }],
+    } });
+    assert.deepEqual(original.userErrors, []);
+    assert.equal(original.cart.metafield.value, "for Avery");
+    const id = original.cart.id;
+    const clone = `mutation($id: ID!) { cartClone(cartId: $id) { cart { ${selection} } userErrors { message } } }`;
+    const clear = `mutation($id: ID!) { cartRemovePersonalData(cartId: $id) { cart { ${selection} } userErrors { message } } }`;
+    const query = `query($id: ID!) { cart(id: $id) { ${selection} } }`;
+    const clean = {
+      note: "", attributes: [], metafield: null, buyerIdentity: { email: null, phone: null, countryCode: null },
+      delivery: { addresses: [] }, discountCodes: [],
+      lines: { nodes: [{ quantity: 2, attributes: [], merchandise: { id: shop.B.gid } }] },
+    };
+    assert.equal((await call(clone, { id }, "other-delivery-shop")).cartClone.cart, null);
+    assert.equal((await call(clear, { id: id + "x" })).cartRemovePersonalData.cart, null);
+    const { cartClone } = await call(clone, { id });
+    assert.deepEqual(cartClone.userErrors, []);
+    assert.notEqual(cartClone.cart.id, id);
+    assert.deepEqual(cartClone.cart, { ...clean, id: cartClone.cart.id });
+    assert.deepEqual((await call(query, { id })).cart, original.cart);
+    const { cartRemovePersonalData } = await call(clear, { id });
+    assert.deepEqual(cartRemovePersonalData.userErrors, []);
+    assert.deepEqual(cartRemovePersonalData.cart, { ...clean, id });
+    assert.deepEqual((await call(query, { id })).cart, { ...clean, id });
+    const [saved] = await db.db.select().from(carts).where(eq(carts.token, parseCartId(id)!.token));
+    assert.equal(saved.note, null);
+    assert.equal(saved.emailHolderId, null);
+    assert.equal(saved.deliveryAddressId, null);
+    assert.deepEqual(saved.giftCardKeys, []);
+    assert.equal(saved.useStoreCredit, false);
+  });
+
+  test("personal data cannot be cleared while a checkout holds the cart", async () => {
+    const { id } = await create([ca]);
+    await db.db.update(carts).set({ status: "checking_out" }).where(eq(carts.token, parseCartId(id)!.token));
+    const { cartRemovePersonalData } = await call(`mutation($id: ID!) {
+      cartRemovePersonalData(cartId: $id) { cart { id } userErrors { field } }
+    }`, { id });
+    assert.deepEqual(cartRemovePersonalData, { cart: null, userErrors: [{ field: ["cartId"] }] });
+    assert.equal((await read(id)).delivery.addresses[0].address.city, "Ottawa");
+  });
 
   test("create, add, partial update, replace and remove persist the selected destination", async () => {
     const empty = await create();

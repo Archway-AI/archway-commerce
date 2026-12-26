@@ -8,7 +8,7 @@ import { type Tx, withTx } from "../db/client.ts";
 import { carts, checkouts } from "../db/schema.ts";
 import type { Attribute, CartMetafield, DeliveryAddress } from "../db/schema.ts";
 import { applyDiscountFunctions, recordFunctionRuns } from "../functions/apply.ts";
-import { inboundGid } from "../format.ts";
+import { gid, inboundGid } from "../format.ts";
 import { applyGiftCards, giftCardRemovedMessage } from "../giftcards/cart.ts";
 import type { GiftCardChange } from "../giftcards/cart.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
@@ -72,6 +72,7 @@ export type CartChange =
   | { kind: "discount"; discountCodes: string[] }
   | { kind: "editDiscount"; code: string; remove: boolean }
   | { kind: "buyer"; buyerIdentity: Buyer }
+  | { kind: "removePersonalData" }
   | { kind: "note"; note: string }
   | { kind: "attributes"; attributes: Attribute[] }
   | { kind: "giftCards"; change: GiftCardChange }
@@ -310,6 +311,28 @@ function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[
       cart.discountCodes = change.kind === "discount" ? normalizeDiscounts(codes) : codes;
       break;
     }
+    case "removePersonalData":
+      if (cart.status !== "open" || cart.successUrl || cart.cancelUrl || cart.expiresAt) {
+        return userError(["cartId"], "Personal data can only be removed from an open Storefront cart.");
+      }
+      cart.buyerEmail = null;
+      cart.buyerPhone = null;
+      cart.buyerCountry = null;
+      cart.verifiedCustomerId = null;
+      cart.verifiedSessionId = null;
+      cart.emailHolderId = null;
+      cart.emailWrittenAt = null;
+      cart.note = null;
+      cart.attributes = [];
+      cart.cartMetafields = [];
+      cart.discountCodes = [];
+      cart.giftCardKeys = [];
+      cart.useStoreCredit = false;
+      setDestination(cart, null);
+      for (const [id, line] of lines) {
+        if (line.attributes.length) lines.set(id, { ...line, attributes: [] });
+      }
+      break;
     case "buyer":
       return applyBuyer(cart, change.buyerIdentity, ["buyerIdentity"]);
     case "note":
@@ -597,6 +620,32 @@ export async function readCart(ctx: Ctx, gid: string): Promise<CartSnapshot | nu
   return { ...snapshot, pricing };
 }
 
+/** Copy only catalog references and quantities. Free text, codes and buyer credentials never cross carts. */
+export async function cloneCart(ctx: Ctx, source: string): Promise<CartWritten> {
+  const key = parseCartId(source);
+  const input = key && await withTx(ctx.db, async tx => {
+    const cart = await loadCart(tx, ctx.orgId, key.token, hashKey(key.key), false);
+    if (!cart || cart.status === "completed" || (cart.expiresAt && cart.expiresAt <= new Date())) return null;
+    const { lines, variants } = await loadCartItems(tx, ctx.orgId, cart.id, []);
+    const merchandise = new Map(variants.map(v => [v.id, gid("ProductVariant", v.legacyId)]));
+    const plans = await loadPlans(tx, ctx.orgId, planIdsOf(lines));
+    const items: AddLine[] = [];
+    for (const line of lines) {
+      const merchandiseId = merchandise.get(line.variantId);
+      const plan = line.sellingPlanId && plans.get(line.sellingPlanId)?.plan;
+      if (!merchandiseId || (line.sellingPlanId && !plan) || line.discountable === false) {
+        return userError(["cartId"], "The cart contains an item that cannot be cloned.");
+      }
+      items.push({ merchandiseId, quantity: line.quantity, sellingPlanId: plan ? gid("SellingPlan", plan.legacyId) : null });
+    }
+    return { lines: items };
+  }, { isolationLevel: "repeatable read", accessMode: "read only", orgId: ctx.orgId });
+  if (!input || "message" in input) {
+    return { cart: null, warnings: [], userErrors: [input ?? userError(["cartId"], "The specified cart does not exist.")] };
+  }
+  return writeCart(ctx, { kind: "create", input });
+}
+
 const discountWarningMessages: Record<DiscountRejectionReason, string> = {
   DISCOUNT_NOT_FOUND: "Enter a valid discount code",
   DISCOUNT_CURRENTLY_INACTIVE: "This discount code is currently inactive.",
@@ -775,7 +824,8 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     if (change.kind === "create") {
       await tx.insert(carts).values({ orgId, id: cart.id, token: cart.token, keySha256: hash, currency: cart.currency, marketId: cart.marketId, cartMetafields: cart.cartMetafields, version: 0 });
     }
-    const saved = unchanged ? cart : await saveCart(tx, orgId, cart, before, lines, tokenChange?.intent.kind === "bind");
+    const mode = change.kind === "removePersonalData" ? "clear" : tokenChange?.intent.kind === "bind" ? "bind" : "normal";
+    const saved = unchanged ? cart : await saveCart(tx, orgId, cart, before, lines, mode);
     return { kind: "saved" as const, cart: { ...snapshot, cart: saved, credentials }, warnings, priced };
   }, { orgId: ctx.orgId }).catch((error: unknown) => {
     // A row this write needs is held by another request (an erasure of the buyer, say) and the wait ran out, or the two deadlocked, or the address changed hands while the write took its rows: nothing was

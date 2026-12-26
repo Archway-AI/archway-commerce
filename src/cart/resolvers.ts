@@ -9,7 +9,7 @@ import { sumMinor } from "../money/money.ts";
 import { checkoutChargeOf } from "../subscriptions/checkout.ts";
 import { checkoutChargeOf as depositOf, presentTerms, termsOf } from "../subscriptions/deferred.ts";
 import { allocationNode } from "../subscriptions/storefront.ts";
-import { cartGid, deliveryAddressGid, lineGid, readCart, writeCart, writeCartMetafields } from "./cart.ts";
+import { cartGid, cloneCart, deliveryAddressGid, lineGid, readCart, writeCart, writeCartMetafields } from "./cart.ts";
 import { cartDeliveryGroups, pickedShippingMinor } from "./delivery-groups.ts";
 import { cartMetafieldName, validateCartMetafields, type CartMetafieldInput } from "./metafields.ts";
 import type { CartChange, CartSnapshot, CreateInput } from "./cart.ts";
@@ -412,6 +412,12 @@ export const cartResolvers = {
     cartMetafieldDelete: (_parent, { input }: { input: { ownerId: string; key: string } }, ctx) => deleteCartMetafield(ctx, input),
     cartCreate: (_parent, { input }: { input?: CreateInput | null }, ctx) =>
       mutate({ kind: "create", input: input ?? {} }, ctx),
+    async cartClone(_parent, { cartId }: { cartId: string }, ctx) {
+      const payload = await cloneCart(ctx, cartId);
+      return { ...payload, cart: payload.cart && presentCart(payload.cart, ctx) };
+    },
+    cartRemovePersonalData: (_parent, { cartId }: { cartId: string }, ctx) =>
+      mutate({ kind: "removePersonalData" }, ctx, cartId),
     cartLinesAdd: (_parent, { cartId, lines }: Args<"add">, ctx) =>
       mutate({ kind: "add", lines }, ctx, cartId),
     cartLinesUpdate: (_parent, { cartId, lines }: Args<"update">, ctx) =>

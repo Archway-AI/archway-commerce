@@ -300,8 +300,7 @@ const upsertLines = prepared<[orgId: string, cartId: string, lines: string], nev
 
 const deleteLines = prepared<[orgId: string, cartId: string, ids: string[]], never>("cart_delete_lines", sql`
   delete from base.cm__cart_lines where org_id = $1 and cart_id = $2 and id = any($3::uuid[])`);
-// The cart's buyer fields as the write left them. `bound` stamps the address with its holder now (emailHolderId, emailWrittenAt); otherwise
-// the stamp trigger alone decides. Two statements, so each sets exactly the columns it always set.
+// A new verified binding stamps the current address holder. Ordinary changes rely on the stamp trigger.
 type CartUpdate = [orgId: string, id: string, buyerEmail: string | null, buyerPhone: string | null, buyerCountry: string | null, currency: string, marketId: string | null,
   verifiedCustomerId: string | null, verifiedSessionId: string | null, note: string | null, attributes: string, discountCodes: string[], giftCardKeys: string[], deliveryAddress: string | null,
   selectedDeliveryOptions: string | null, deliveryAddressId: string | null];
@@ -315,8 +314,11 @@ const updateBoundCart = prepared<CartUpdate, CartRow>("cart_save_bound", sql`
     version = version + 1, updated_at = clock_timestamp()
   where org_id = $1 and id = $2 returning ${cartResult.columns}`, cartResult);
 
-/** `bound`: a customer was bound to the cart by this write. Its address is stamped with who holds it now (the stamp trigger moves it only when the address changes, and a cart that already carried the address would keep the earlier holder's). */
-export async function saveCart(tx: Tx, orgId: string, cart: CartRow, before: readonly Line[], after: ReadonlyMap<string, Line>, bound = false) {
+const clearPersonalData = prepared<CartUpdate, CartRow>("cart_save_clear", sql`
+  update base.cm__carts set ${cartSet}, cart_metafields = '[]'::jsonb, use_store_credit = false,
+    version = version + 1, updated_at = clock_timestamp()
+  where org_id = $1 and id = $2 returning ${cartResult.columns}`, cartResult);
+export async function saveCart(tx: Tx, orgId: string, cart: CartRow, before: readonly Line[], after: ReadonlyMap<string, Line>, mode: "normal" | "bind" | "clear") {
   const prior = new Set(before);
   const removed = before.filter(line => !after.has(line.id)).map(line => line.id);
   const changed = [...after.values()].filter(line => !prior.has(line));
@@ -324,7 +326,8 @@ export async function saveCart(tx: Tx, orgId: string, cart: CartRow, before: rea
   if (removed.length) await deleteLines(tx, orgId, cart.id, removed);
   if (changed.length) await upsertLines(tx, orgId, cart.id, JSON.stringify(changed));
 
-  const [saved] = await (bound ? updateBoundCart : updateCart)(tx, orgId, cart.id, cart.buyerEmail, cart.buyerPhone, cart.buyerCountry, cart.currency, cart.marketId,
+  const save = mode === "clear" ? clearPersonalData : mode === "bind" ? updateBoundCart : updateCart;
+  const [saved] = await save(tx, orgId, cart.id, cart.buyerEmail, cart.buyerPhone, cart.buyerCountry, cart.currency, cart.marketId,
     cart.verifiedCustomerId, cart.verifiedSessionId, cart.note, JSON.stringify(cart.attributes), cart.discountCodes, cart.giftCardKeys,
     cart.deliveryAddress === null ? null : JSON.stringify(cart.deliveryAddress), cart.selectedDeliveryOptions ? JSON.stringify(cart.selectedDeliveryOptions) : null, cart.deliveryAddressId);
   return saved;

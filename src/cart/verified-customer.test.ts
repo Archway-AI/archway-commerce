@@ -297,6 +297,27 @@ describe("H5F: customer-only discounts require a verified signed-in customer ses
     assert.deepEqual(updateCheckout.discountCodes, []);
   });
 
+  test("removing personal data detaches the account and reprices without its discounts", async () => {
+    const created = (await gql(CART_CREATE, { input: {
+      lines: [{ merchandiseId: shop.B.gid, quantity: 1 }], discountCodes: ["VIPCODE"],
+      buyerIdentity: { customerAccessToken: adaTokens.access_token },
+    } })).cartCreate;
+    assert.equal(created.cart.cost.totalAmount.amount, "7.0");
+    const id = created.cart.id;
+    const cleared = (await gql(`mutation($id: ID!) {
+      cartRemovePersonalData(cartId: $id) {
+        cart { buyerIdentity { email customer { id } } cost { totalAmount { amount } } } userErrors { message }
+      }
+    }`, { id })).cartRemovePersonalData;
+    assert.deepEqual(cleared.userErrors, []);
+    assert.deepEqual(cleared.cart.buyerIdentity, { email: null, customer: null });
+    assert.equal(cleared.cart.cost.totalAmount.amount, "10.0");
+    const { row } = await cartRowByGid(shop.orgId, id);
+    assert.equal(row.verifiedCustomerId, null);
+    assert.equal(row.verifiedSessionId, null);
+    assert.equal(row.emailHolderId, null);
+  });
+
   test("clearing customerAccessToken with null or empty string clears verifiedCustomerId and removes customer-only discounts in cart and checkout", async () => {
     for (const clearValue of [null, ""]) {
       const created = (await gql(CART_CREATE, {
