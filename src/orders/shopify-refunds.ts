@@ -111,7 +111,8 @@ export function refundParts(
   // (returnRefundClaims) to what this refund paid back. Each credit is split into subtotal and tax as its order line is, the subtotal taking the
   // rounding; its quantity is the units the credit covers, at least one and at most what was returned. A fee kept back (a restocking fee) is
   // the credit falling short of the line's value, as on a partial line refund.
-  const ret = recorded.length ? undefined : returnRefunds.find((r) => refundRequestIds(g).includes(r.requestId));
+  const requests = refundRequestIds(g);
+  const ret = recorded.length ? undefined : returnRefunds.find((r) => requests.includes(r.requestId));
   if (ret) {
     lines = [...shareCredit(ret.lines, amount, ret.requestedMinor)].flatMap(([orderLineId, credit]) => {
       const s = states.find((x) => x.line.id === orderLineId);
@@ -158,16 +159,38 @@ export function marketRefundLedger(
   return { parts: new Map(entries.map((entry) => [entry.key, entry])), shop: shopRefundMoney(order, entries)! };
 }
 
-export function refundTransactions(group: RefundGroup, txs: TransactionRow[]) {
-  // A Stripe refund books a transaction each time its status moves; the refund shows each tender once, as it is now.
+function matchesTender(row: RefundRow, tx: TransactionRow) {
+  return tx.kind === "refund" && (
+    (row.giftTransactionId !== null && tx.id === row.giftTransactionId) ||
+    (row.stripeRefundId !== null && tx.provider !== "gift_card" && tx.provider !== "store_credit" && tx.stripeObjectId === row.stripeRefundId) ||
+    tx.providerEventId === row.id
+  );
+}
+
+export function refundTransactions(group: Pick<RefundGroup, "rows">, txs: TransactionRow[]) {
+  // A provider may report an older event time on a later status change. Prefer the ledger's write order.
   const latest = new Map<string, TransactionRow>();
   for (const t of txs) {
-    if (t.kind !== "refund") continue;
-    if (group.rows.some((r) => (r.giftTransactionId !== null && t.id === r.giftTransactionId) || (r.stripeRefundId !== null && t.provider !== "gift_card" && t.provider !== "store_credit" && t.stripeObjectId === r.stripeRefundId)
-      || t.providerEventId === r.id)) {
-      latest.delete(t.stripeObjectId ?? t.id);
-      latest.set(t.stripeObjectId ?? t.id, t);
-    }
+    if (t.kind !== "refund" || !group.rows.some(row => matchesTender(row, t))) continue;
+    const key = t.stripeObjectId ?? t.id;
+    const previous = latest.get(key);
+    if (previous?.writeSeq != null && t.writeSeq != null && previous.writeSeq > t.writeSeq) continue;
+    latest.delete(key);
+    latest.set(key, t);
   }
   return [...latest.values()];
+}
+
+/** Reconstruct the legs visible at a return transition. Refund status is mutable, transaction history is append-only. */
+export function refundHistoryAt(rows: RefundRow[], transactions: TransactionRow[], seq: bigint | null, time: Date) {
+  const visible = (row: RefundRow | TransactionRow) =>
+    seq !== null && row.writeSeq !== null ? row.writeSeq < seq : row.createdAt <= time;
+  const txRows = transactions.filter(visible);
+  const historical = rows.filter(visible).map(row => {
+    const [leg] = refundTransactions({ rows: [row] }, txRows);
+    if (leg) return { ...row, status: leg.status };
+    // A provider may have taken the request before booking its first transaction.
+    return transactions.some(t => matchesTender(row, t)) ? { ...row, status: "pending" as const } : row;
+  });
+  return { rows: historical, txRows };
 }

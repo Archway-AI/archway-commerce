@@ -2627,7 +2627,7 @@ export const govRequests = base.table(
     /** db/0623: the one customer the request is about by its own references (else null). */
     subjectOwnerId: uuid("subject_owner_id"),
     baseRequestId: text("base_request_id"),
-    /** db/0731: a Base refund request's place among the order's refunds and edits, from their sequence (cm__refunds.write_seq), taken under the order's lock. Null on every other request. */
+    /** db/0731: a Base refund request or return receipt's place among the order's refunds and edits, from their sequence (cm__refunds.write_seq), taken under the order's lock. Null on every other request. */
     writeSeq: bigint("write_seq", { mode: "bigint" }),
     /** db/0732: where Base was asked for a refund among the order's money writes: a number from the same sequence, taken under the order's lock before Base is called. */
     askedSeq: bigint("asked_seq", { mode: "bigint" }),

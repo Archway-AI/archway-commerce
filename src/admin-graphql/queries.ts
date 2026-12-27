@@ -43,7 +43,7 @@ import { fileNode, sourceFilename } from "./file-nodes.ts";
 import { fileTypes } from "../content/file-batches.ts";
 import { ordersCutoff } from "../apps/guard.ts";
 import {
-  files, checkouts, collectionProducts, collections, customerAddresses, customers, fulfillmentHolds, fulfillmentLines, fulfillmentOrders, fulfillments,
+  files, govRequests, checkouts, collectionProducts, collections, customerAddresses, customers, fulfillmentHolds, fulfillmentLines, fulfillmentOrders, fulfillments,
   inventoryLevels, locations, media, orderDiscounts, orderEdits, orderLines, orders, paymentAccounts, paymentTransactions, providerOperations,
   productOptions, productOptionValues, products, refundLines, refunds, shops, variantOptionValues, variants,
 } from "../db/schema.ts";
@@ -61,7 +61,7 @@ import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotal,
 import { linePrice, ownLineDiscounts, pricesHoldTax, shopperPrices, shownTaxesIncluded, refundExcess, shopifyCharges, shopifyFulfillment, shopifyTotalMinor, shopifyTransactionAmount, spreadLineDiscount } from "../orders/imported-refunds.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
 import { displayOrderName } from "../orders/name.ts";
-import { marketRefundLedger, refundGroups, refundParts, refundPlansOf, refundRequestIds, refundTransactions, returnRefundsOf } from "../orders/shopify-refunds.ts";
+import { marketRefundLedger, refundGroups, refundHistoryAt, refundParts, refundPlansOf, refundRequestIds, refundTransactions, returnRefundsOf } from "../orders/shopify-refunds.ts";
 import type { RefundGroup } from "../orders/shopify-refunds.ts";
 import { defaultLocationId, lineStates, orderedQuantity } from "../orders/state.ts";
 import type { LineState } from "../orders/state.ts";
@@ -1167,17 +1167,21 @@ function loadRefundRows(ctx: AdminGraphqlCtx, order: OrderRow) {
   });
 }
 
+type ReturnMoneyReceipt = { requestId: string; asOf: Date };
+
 // One governed payment request can book several provider refunds and gift or store credits.
 // The mutation, the order and direct node reads must all project the same group.
-async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow, asOf?: Date) {
-  return once(ctx, `refund-groups:${order.id}:${asOf?.getTime() ?? "current"}`, async () => {
-    const [{ rows: allRows, lines }, transactions, states, plans] = await Promise.all([
+async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow, receipt?: ReturnMoneyReceipt) {
+  return once(ctx, `refund-groups:${order.id}:${receipt?.requestId ?? "current"}`, async () => {
+    const [{ rows: allRows, lines }, transactions, states, plans, [transition]] = await Promise.all([
       loadRefundRows(ctx, order), loadOrderTransactions(ctx, order),
       loadOrderStates(ctx, order), refundPlansOf(ctx, order.id),
+      receipt ? ctx.db.select({ seq: govRequests.writeSeq }).from(govRequests)
+        .where(and(eq(govRequests.orgId, ctx.orgId), eq(govRequests.id, receipt.requestId))) : [],
     ]);
-    // Keep later refunds and tender legs out of the receipt without hiding them on a live order read.
-    const rows = asOf ? allRows.filter(row => row.createdAt <= asOf) : allRows;
-    const txRows = asOf ? transactions.filter(row => row.createdAt <= asOf) : transactions;
+    const { rows, txRows } = receipt
+      ? refundHistoryAt(allRows, transactions, transition?.seq ?? null, receipt.asOf)
+      : { rows: allRows, txRows: transactions };
     const groups = refundGroups(rows, lines, plans, txRows);
     const { links, allocations: returns } = await returnRefundsOf(ctx, order.id, rows, plans);
     const lineMap = new Map(states.map((s) => [s.line.id, s]));
@@ -1200,14 +1204,14 @@ async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow, asOf?: Da
   });
 }
 
-export function returnRefundResolvers(ctx: AdminGraphqlCtx, order: OrderRow, returnId: string, asOf?: Date) {
+export function returnRefundResolvers(ctx: AdminGraphqlCtx, order: OrderRow, returnId: string, receipt?: ReturnMoneyReceipt) {
   return {
     refunds: async (args: PageArgs) => {
-      const { byReturn, node } = await loadRefundGroups(ctx, order, asOf);
+      const { byReturn, node } = await loadRefundGroups(ctx, order, receipt);
       return paginate("Refund", byReturn.get(returnId) ?? [], group => group.anchor.id, args, node);
     },
     transactions: async (args: PageArgs) => {
-      const { byReturn, txRows, shop } = await loadRefundGroups(ctx, order, asOf);
+      const { byReturn, txRows, shop } = await loadRefundGroups(ctx, order, receipt);
       const ids = new Set((byReturn.get(returnId) ?? []).flatMap(group => refundTransactions(group, txRows).map(t => t.id)));
       return paginate("OrderTransaction", txRows.filter(t => ids.has(t.id)), t => t.id, args,
         t => transactionNode(ctx, t, order, shop?.transactions.get(t.id)));

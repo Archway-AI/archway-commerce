@@ -1247,8 +1247,8 @@ async function checkCancelable(tx: Tx, order: OrderRow, ret: ReturnRow) {
 }
 
 export async function transitionReturn(tx: Tx, orgId: string, id: string, action: ReturnTransition, expectedVersion: number, app?: Actor["app"]) {
-  const peek = action === "cm.return.cancel" ? await loadReturn(tx, orgId, id) : null;
-  const lockedOrder = peek ? await lockOrder(tx, orgId, peek.orderId) : null;
+  const peek = await loadReturn(tx, orgId, id);
+  const lockedOrder = await lockOrder(tx, orgId, peek.orderId);
   const ret = await loadReturn(tx, orgId, id, true);
   checkReturnTransition(ret, action);
   sameVersion(ret, expectedVersion);
@@ -1258,12 +1258,9 @@ export async function transitionReturn(tx: Tx, orgId: string, id: string, action
     const scopes = expand(grant.scopes);
     if (!satisfies(scopes, ["write_returns"])) throw new UserError(403, "The app no longer has return write access.");
     const cutoff = ordersCutoff({ app: { scopes } });
-    if (cutoff) {
-      const [order] = lockedOrder ? [lockedOrder] : await tx.select({ createdAt: orders.createdAt }).from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, ret.orderId)));
-      if (!order || order.createdAt < cutoff) throw new UserError(403, "The order is outside the app's access window.");
-    }
+    if (cutoff && lockedOrder.createdAt < cutoff) throw new UserError(403, "The order is outside the app's access window.");
   }
-  if (lockedOrder) {
+  if (action === "cm.return.cancel") {
     await checkCancelable(tx, lockedOrder, ret);
     return moved(tx, orgId, ret, "returns/cancel", { status: "canceled", closedAt: null });
   }

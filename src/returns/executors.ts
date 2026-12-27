@@ -2,6 +2,8 @@
 // Each executor validates its stored plain-JSON parameters with the same parsers the planners in admin.ts used.
 // Return actions do not move money, except exchange settlement (`cm.return.settle_exchange`), which runs only when Stripe is configured and enforces the payments-shop guard.
 // A refund is its own request, `cm.payment.refund`, which names the return in its parameters.
+import { and, eq, sql } from "drizzle-orm";
+import { govRequests } from "../db/schema.ts";
 import { WriteError } from "../admin/input.ts";
 import type { StripePort } from "../checkout/stripe.ts";
 import type { EmailDeps } from "../email/config.ts";
@@ -37,7 +39,13 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
     (ctx, p) => write(status, (tx, orgId, params, requestId) => run(tx, orgId, params, requestId, ctx.requester.display))(ctx, p);
 
   const transition = (action: ReturnTransition): Executor => (ctx, p) =>
-    write(200, (tx, org) => transitionReturn(tx, org, text(p, "id"), action, version(p), ctx.requester.app))(ctx, p);
+    write(200, async (tx, org, _params, requestId) => {
+      const result = await transitionReturn(tx, org, text(p, "id"), action, version(p), ctx.requester.app);
+      // Record the receipt's place while the order lock still excludes refund and payment writes.
+      await tx.update(govRequests).set({ writeSeq: sql`nextval('base.cm__money_write_seq')` })
+        .where(and(eq(govRequests.orgId, org), eq(govRequests.id, requestId), eq(govRequests.action, action)));
+      return result;
+    })(ctx, p);
 
   const executors: Executors = {
     "cm.return.request": asRequester(201, (tx, org, p, _requestId, by) => requestReturn(tx, org, checkedRequestPlan(p.plan), by)),

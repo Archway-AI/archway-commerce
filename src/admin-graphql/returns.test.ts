@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { createAdminApiClient } from "@shopify/admin-api-client";
 import { createApp, installApp } from "../apps/store.ts";
-import { seedShop } from "../checkout/test-support.ts";
+import { randomUUID } from "node:crypto";
+import { writeCart } from "../cart/cart.ts";
+import { codeHash, issueGiftCard } from "../giftcards/store.ts";
+import { deliver, seedShop, sessionObject, stripeEvent } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { gid } from "../format.ts";
 import { createKey } from "../governance/keys.ts";
@@ -147,6 +150,64 @@ describe("Admin returns", () => {
     assert.ok(closed.return.closedAt);
     const history = await gql(`query($orderId: ID!) { order(id: $orderId) { returns(first: 3, query: "status:closed") { nodes { id } } } }`, { orderId });
     assert.deepEqual(history.order.returns.nodes, [{ id }]);
+  });
+
+  test("a closed return keeps the split credit on replay after a delayed card failure", async () => {
+    const { shop, app, stripe } = w;
+    const code = "RETURNREPLAY0001";
+    await w.db.transaction(tx => issueGiftCard(tx, shop.orgId, {
+      initialMinor: 300, currency: "CAD", codeSha256: codeHash(code), lastCharacters: "0001", expiresAt: null, note: null,
+    }, "test", randomUUID()));
+    const { cart } = await writeCart(shop.ctx, {
+      kind: "create", input: { lines: [{ merchandiseId: shop.B.gid, quantity: 1 }], giftCardCodes: [code] },
+    });
+    assert.ok(cart);
+    const started = await app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
+    assert.ok([200, 303].includes(started.status));
+    const session = stripe.last();
+    const paymentIntent = "pi_return_replay";
+    const event = stripeEvent("checkout.session.completed", sessionObject({
+      checkoutId: session.key, orgId: shop.orgId, sessionId: session.id, amountTotal: 1200, paymentIntent,
+    }));
+    assert.equal((await deliver(app, shop.orgId, event)).status, 200);
+    const [order] = (await w.t.pool.query(
+      "select id from base.cm__orders where org_id=$1 and stripe_payment_intent_id=$2", [shop.orgId, paymentIntent],
+    )).rows;
+    const [line] = (await w.t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [shop.orgId, order.id])).rows;
+    await w.ok("POST", `/orders/${order.id}/fulfillments`, {}, 201);
+    const { return: ret } = await w.ok("POST", `/orders/${order.id}/returns/create`, {
+      returnLineItems: [{ lineItemId: line.id, quantity: 1 }],
+    }, 201);
+    await w.ok("POST", `/returns/${ret.id}/receive`, {
+      expectedVersion: ret.version, returnLineItems: [{ returnLineItemId: ret.returnLineItems[0].id, quantity: 1 }],
+    });
+    stripe.refundStatus = "pending";
+    let cardId: string;
+    try {
+      const result = await w.ok("POST", `/returns/${ret.id}/refund`, {}, 201);
+      cardId = result.refund.id;
+    } finally {
+      stripe.refundStatus = "succeeded";
+    }
+    const money = `refunds(first: 5) { nodes { totalRefundedSet { shopMoney { amount } }
+      transactions(first: 5) { nodes { id status } } } } transactions(first: 5) { nodes { id status } }`;
+    const variables = { id: ret.admin_graphql_api_id };
+    const close = async () => (await gql(`mutation($id: ID!) {
+      returnClose(id: $id) { return { ${money} } }
+    }`, variables, ADMIN_TOKEN, "close-partial-failure")).returnClose.return;
+    const initial = await close();
+    assert.equal(initial.refunds.nodes[0].totalRefundedSet.shopMoney.amount, "10.0");
+    assert.deepEqual(initial.transactions.nodes.map((t: Json) => t.status).sort(), ["PENDING", "SUCCESS"]);
+    const failed = stripeEvent("refund.failed", {
+      id: cardId, payment_intent: paymentIntent, status: "failed", amount: 700, currency: "cad",
+    });
+    // A provider clock can predate the closure. The order's write sequence determines visibility.
+    failed.created = Math.floor(Date.now() / 1000) - 60;
+    assert.equal((await deliver(app, shop.orgId, failed)).status, 200);
+    const current = (await gql(`query($id: ID!) { return(id: $id) { ${money} } }`, variables)).return;
+    assert.equal(current.refunds.nodes[0].totalRefundedSet.shopMoney.amount, "3.0");
+    assert.deepEqual(current.transactions.nodes.map((t: Json) => t.status).sort(), ["FAILURE", "SUCCESS"]);
+    assert.deepEqual(await close(), initial);
   });
 
   test("refund connections follow only the credited return and its transactions, with independent grants and cursors", async () => {
