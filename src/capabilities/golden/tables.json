@@ -2655,6 +2655,7 @@
     "FulfillmentOrderRescheduleUserError": [],
     "FulfillmentService": ["read_fulfillments"],
     "FulfillmentTrackingInfo": ["read_orders","read_assigned_fulfillment_orders","read_merchant_managed_fulfillment_orders","read_third_party_fulfillment_orders"],
+    "FunctionsAppBridge": [],
     "FunctionsErrorHistory": [],
     "GenericFile": ["read_files"],
     "GiftCard": ["read_gift_cards"],
