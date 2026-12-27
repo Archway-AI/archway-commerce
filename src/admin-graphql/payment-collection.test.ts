@@ -132,7 +132,7 @@ describe("Admin payment reminders", () => {
     assert.deepEqual(await call(remind, scheduleId), success);
   });
 
-  test("backoff cannot extend a failed reminder past its last eligible delivery", async () => {
+  test("backoff cannot extend a failed reminder past its last eligible delivery", async t => {
     const { order, scheduleId } = await invoice("backoff@example.test");
     await drain();
     const orgId = w.shop.orgId;
@@ -150,6 +150,13 @@ describe("Admin payment reminders", () => {
     const result = await deliverEmails(w.db, w.email, { now: new Date(Date.now() - 120_000) });
     assert.equal(result.failed, 1);
     assert.equal(w.mailbox.failNext, false);
+    // A slow worker still sees the old row as eligible locally. The database deadline has passed.
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() - 120_000 });
+    try {
+      assert.equal((await deliverEmails(w.db, w.email)).claimed, 0);
+    } finally {
+      t.mock.timers.reset();
+    }
     assert.deepEqual(await call(remind, scheduleId), success);
   });
 

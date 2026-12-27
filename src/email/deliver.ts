@@ -676,13 +676,15 @@ export function deliverEmails(db: Db, rawDeps: EmailDeps, opts: EmailDeliverOpti
 async function deliverEmailsOnce(db: Db, rawDeps: EmailDeps, opts: EmailDeliverOptions): Promise<EmailDeliverResult> {
   const deps = requireReady(rawDeps);
   const now = opts.now ?? new Date();
-  const cutoff = new Date(now.getTime() - MAX_AGE_MS);
+  // The age limit and retry deadline must use the same instant, including when
+  // a worker's clock is behind the database and the last retry falls on the cutoff.
+  const dueAt = opts.now ? dbNow(opts.now) : sql`statement_timestamp()`;
+  const cutoff = sql`${dueAt} - ${MAX_AGE_MS} * interval '1 millisecond'`;
 
   // The payload's id as a number, or null when it is not one: a single malformed row must not make Postgres refuse the whole claim.
   // Project the parsed id as a scalar. Under forced RLS, comparing orders.legacy_id directly
   // with the JSON expression can scan every order instead of using the (org_id, legacy_id) key.
   const orderId = sql`(select case when ${outbox}.payload ->> 'id' ~ '^[0-9]{1,18}$' then (${outbox}.payload ->> 'id')::bigint end)`;
-  const dueAt = dbNow(opts.now);
   // CLAIM_PREDICATE is spelled as the partial indexes of db/0867 spell theirs, with literals, so the planner proves it under any plan.
   const eligible = sql`${CLAIM_PREDICATE} and next_attempt_at <= ${dueAt}
     and (topic <> 'gift_cards/create' or email_envelope is not null)
@@ -715,7 +717,7 @@ async function deliverEmailsOnce(db: Db, rawDeps: EmailDeps, opts: EmailDeliverO
         order by created_at limit ${limit} for update skip locked
       ) f
     ), batch as (select org_id, id from picked union all select org_id, id from notices union all select org_id, id from triggered limit ${limit})
-    update ${outbox} o set attempts = o.attempts + 1, next_attempt_at = ${new Date(now.getTime() + LEASE_MS)}
+    update ${outbox} o set attempts = o.attempts + 1, next_attempt_at = ${dbNow(opts.now)} + ${LEASE_MS} * interval '1 millisecond'
     from batch where o.org_id = batch.org_id and o.id = batch.id
     returning o.org_id, o.id, o.topic, o.payload, o.attempts, o.email_recipient, o.email_envelope`);
 
