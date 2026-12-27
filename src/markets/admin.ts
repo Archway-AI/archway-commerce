@@ -18,7 +18,7 @@ import { decimal, fractionDigits, gid, parseGid } from "../format.ts";
 import { ROUNDINGS, formatRate, parseRate } from "./convert.ts";
 import type { Rounding } from "./convert.ts";
 import { countriesOfMarket, currentRate, readMarket } from "./store.ts";
-import { restoreBackupRegion } from "./backup.ts";
+import { trackBackupRegion } from "./backup.ts";
 import type { Market, Rate } from "./store.ts";
 
 type Input = Record<string, unknown>;
@@ -263,11 +263,13 @@ export async function createMarket(tx: Tx, orgId: string, input: MarketPatch, sn
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const id = randomUUIDv7();
   const languages = input.languages ?? ["EN"];
+  const reconcile = input.enabled !== false && input.countries?.length ? await trackBackupRegion(tx, orgId) : null;
   const [{ createdAt }] = await tx.insert(markets).values({
     orgId, id, legacyId, handle, name: input.name!, isPrimary: primary, enabled: input.enabled ?? true, currency, languages, defaultLanguage: input.defaultLanguage ?? languages[0],
     priceAdjustmentBp: input.priceAdjustmentBp ?? 0, rounding: input.rounding ?? "none", taxInclusive: input.taxInclusive ?? false,
   }).returning({ createdAt: markets.createdAt });
   await claimCountries(tx, orgId, id, input.countries ?? []);
+  await reconcile?.();
   const market = (await readMarket(tx, orgId, id))!;
   await queue(tx, orgId, "markets/create", marketPayload(market));
   return marketReceipt(tx, orgId, market, shop, createdAt, snapshot);
@@ -292,23 +294,22 @@ export async function updateMarket(tx: Tx, orgId: string, id: string, expectedVe
   }
   if (currency !== row.currency.trim() || input.exchangeRate) await requireRate(tx, orgId, shop, currency, input.exchangeRate, id);
   const languages = input.languages ?? row.languages;
+  const reconcile = input.countries || input.enabled !== undefined ? await trackBackupRegion(tx, orgId) : null;
   await tx.update(markets).set({
     name: input.name ?? row.name, handle: input.handle ?? row.handle, enabled: input.enabled ?? row.enabled, currency,
     languages, defaultLanguage: input.defaultLanguage ?? row.defaultLanguage,
     priceAdjustmentBp: input.priceAdjustmentBp ?? row.priceAdjustmentBp, rounding: input.rounding ?? row.rounding, taxInclusive: input.taxInclusive ?? row.taxInclusive,
     updatedAt: new Date(), version: sql`${markets.version} + 1`,
   }).where(and(eq(markets.orgId, orgId), eq(markets.id, id)));
-  if (input.countries || input.enabled === false) {
+  if (input.countries) {
     const current = await countriesOfMarket(tx, orgId, id);
     const removed = current.filter(country => !input.countries?.includes(country));
-    if (input.countries) {
-      if (removed.length) await tx.delete(marketCountries).where(and(
-        eq(marketCountries.orgId, orgId), eq(marketCountries.marketId, id), inArray(marketCountries.country, removed),
-      ));
-      await claimCountries(tx, orgId, id, input.countries, current);
-    }
-    if (row.enabled) await restoreBackupRegion(tx, orgId, input.enabled === false ? current : removed);
+    if (removed.length) await tx.delete(marketCountries).where(and(
+      eq(marketCountries.orgId, orgId), eq(marketCountries.marketId, id), inArray(marketCountries.country, removed),
+    ));
+    await claimCountries(tx, orgId, id, input.countries, current);
   }
+  await reconcile?.();
   const market = (await readMarket(tx, orgId, id))!;
   await queue(tx, orgId, "markets/update", marketPayload(market));
   return marketReceipt(tx, orgId, market, shop, row.createdAt, snapshot);
@@ -322,9 +323,10 @@ export async function deleteMarket(tx: Tx, orgId: string, id: string, expectedVe
   const used = async (table: typeof orders | typeof carts | typeof checkouts) => (await tx.select({ n: sql<number>`count(*)::int` }).from(table).where(and(eq(table.orgId, orgId), eq(table.marketId, id))))[0].n > 0;
   if ((await used(orders)) || (await used(checkouts)) || (await used(carts))) throw new UserError(409, "Orders, checkouts or carts were made in this market; disable it instead", { code: "INVALID" });
   const market = (await readMarket(tx, orgId, id))!;
+  const reconcile = row.enabled ? await trackBackupRegion(tx, orgId) : null;
   await tx.delete(metafields).where(and(eq(metafields.orgId, orgId), eq(metafields.ownerType, "MARKET"), eq(metafields.ownerId, id)));
   await tx.delete(markets).where(and(eq(markets.orgId, orgId), eq(markets.id, id)));
-  if (row.enabled) await restoreBackupRegion(tx, orgId, market.countries);
+  await reconcile?.();
   await queue(tx, orgId, "markets/delete", marketPayload(market));
   return { deletedId: gid("Market", row.legacyId), userErrors: [] };
 }

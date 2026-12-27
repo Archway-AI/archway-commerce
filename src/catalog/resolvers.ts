@@ -557,7 +557,10 @@ const ShopResolvers = {
   moneyFormat: async (_s: unknown, _a: unknown, ctx: Ctx) => (await catalog(ctx).shop()).moneyFormat,
   primaryDomain: (_s: unknown, _a: unknown, ctx: Ctx) => { const u = new URL(ORIGIN(ctx)); return { host: u.host, url: ORIGIN(ctx), sslEnabled: u.protocol === "https:" }; },
   paymentSettings: (_s: unknown, _a: unknown, ctx: Ctx) => paymentSettings(ctx),
-  shipsToCountries: async (_s: unknown, _a: unknown, ctx: Ctx) => [...new Set([(await catalog(ctx).shop()).country, ...(await readMarkets(ctx.db, ctx.orgId)).filter((m) => m.enabled).flatMap((m) => m.countries)])],
+  shipsToCountries: async (_s: unknown, _a: unknown, ctx: Ctx) => {
+    const countries = (await readMarkets(ctx.db, ctx.orgId)).filter(m => m.enabled).flatMap(m => m.countries);
+    return countries.length ? countries : [(await catalog(ctx).shop()).country];
+  },
   socialLoginProviders: () => [],
   ...Object.fromEntries(Object.keys(POLICY_FIELDS).map((f) => [f, policyField(f)])),
 };

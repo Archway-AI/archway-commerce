@@ -45,7 +45,7 @@ import { assessOrder } from "./risk.ts";
 import { syncFulfillmentOrders } from "../fulfillment/orders.ts";
 import { requireStripeChargeCurrency } from "./payment-currency.ts";
 import { move, perVariant, stockLocation } from "./stock.ts";
-import { marketOfCountry } from "../markets/store.ts";
+import { assignedMarket, readMarkets } from "../markets/store.ts";
 import { draftGrossAmounts } from "../money/draft.ts";
 import { placeTaxIncluded } from "../money/tax-inclusive.ts";
 import { minorAsNumber, multiplyMinor, shareMinor, subtractMinor, sumMinor } from "../money/money.ts";
@@ -367,7 +367,10 @@ async function basisOf(q: Tx | Db, orgId: string, d: DraftRow | null, input: Dra
   const lines = input.lines ? await snapshot(q, orgId, currency, input.lines) : d?.lines ?? [];
   const taxExempt = input.taxExempt ?? d?.taxExempt ?? false;
   const retainAddress = d && d.customerId === customerId;
-  const market = d ? null : await marketOfCountry(q, orgId, input.shippingAddress?.countryCode ?? input.billingAddress?.countryCode);
+  // Draft prices use the destination or the primary market, independent of the storefront browsing region.
+  const active = d ? [] : (await readMarkets(q, orgId)).filter(m => m.enabled);
+  const market = assignedMarket(active, input.shippingAddress?.countryCode ?? input.billingAddress?.countryCode)
+    ?? active.find(m => m.isPrimary);
   return {
     taxesIncluded: d?.taxesIncluded ?? market?.taxInclusive ?? shop.pricesIncludeTax,
     currency, customer, customerId, mail, lines, discountMinor: input.discountMinor ?? d?.discountMinor ?? 0n,

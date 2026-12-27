@@ -54,7 +54,7 @@ export const toMarket = (row: MarketRow, countries: string[], backup?: string): 
   id: row.id, legacyId: row.legacyId, handle: row.handle, name: row.name, isPrimary: row.isPrimary, enabled: row.enabled, currency: row.currency.trim(),
   languages: row.languages, defaultLanguage: row.defaultLanguage, priceAdjustmentBp: row.priceAdjustmentBp, rounding: row.rounding, taxInclusive: row.taxInclusive,
   countries, version: row.version,
-  ...(backup && row.enabled && countries.includes(backup) && { backupCountry: backup }),
+  ...(backup && countries.includes(backup) && { backupCountry: backup }),
 });
 
 const sortMarkets = (list: Market[]) =>
@@ -122,7 +122,14 @@ export async function marketOfCountry(q: Queryable, orgId: string, country: stri
 }
 
 export function fallbackMarket(enabled: Market[]) {
-  return enabled.find(m => m.backupCountry) ?? enabled.find(m => m.isPrimary && m.countries.length) ?? enabled.find(m => m.countries.length) ?? enabled.find(m => m.isPrimary) ?? null;
+  // Name changes must never move an implicit backup to a different country.
+  const chosen = enabled.find(m => m.backupCountry) ?? enabled.find(m => m.isPrimary && m.countries.length);
+  if (chosen) return chosen;
+  let oldest: Market | null = null;
+  for (const market of enabled) {
+    if (market.countries.length && (!oldest || market.legacyId < oldest.legacyId)) oldest = market;
+  }
+  return oldest;
 }
 
 export function assignedMarket(enabled: Market[], country: string | null | undefined) {
@@ -132,7 +139,10 @@ export function assignedMarket(enabled: Market[], country: string | null | undef
 
 export function unmatchedCountry(list: Market[], country: string | null | undefined) {
   const enabled = list.filter(m => m.enabled);
-  return list.some(m => m.countries.length) && !assignedMarket(enabled, country);
+  if (enabled.some(m => m.countries.length)) return !assignedMarket(enabled, country);
+  // A first draft market cannot make the shop stop selling at home.
+  const inactive = assignedMarket(list, country);
+  return !!inactive && inactive.backupCountry !== country?.trim().toUpperCase();
 }
 
 /** The countries market `marketId` lists. */
@@ -143,8 +153,10 @@ export async function countriesOfMarket(q: Queryable, orgId: string, marketId: s
 /** A backup country changes browsing prices only. Stores without assignments keep their shipping configuration. */
 export async function countriesInMarket(q: Queryable, orgId: string, marketId: string | null, countries: string[], loaded?: Market[]): Promise<string[]> {
   const list = loaded ?? await readMarkets(q, orgId);
-  if (!marketId && !list.some(m => m.countries.length)) return countries;
   const enabled = list.filter(m => m.enabled);
+  if (!marketId && !enabled.some(m => m.countries.length)) {
+    return countries.filter(country => !unmatchedCountry(list, country));
+  }
   return countries.filter(country => assignedMarket(enabled, country)?.id === marketId);
 }
 

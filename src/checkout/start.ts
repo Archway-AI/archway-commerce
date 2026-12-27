@@ -495,6 +495,8 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   // The shop's markets and each rate, read once for this checkout: the cart's market, its prices and Stripe's countries all come from them.
   const markets = unpackMarkets(policy.markets);
   const rates = rateMemo(policy.currency, policy.rates);
+  // Buy links and reorders have no country hint. Resolve their checkout locally without persisting a buyer choice.
+  if (!cart.deliveryAddress?.countryCode && !cart.buyerCountry) cart.buyerCountry = policy.country;
   if (unmatchedCountry(markets, cart.deliveryAddress?.countryCode || cart.buyerCountry)) {
     throw new CheckoutRefused("unavailable", "Choose a country served by this shop to check out.");
   }

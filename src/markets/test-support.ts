@@ -36,7 +36,7 @@ export async function marketWorld(tag: string, opts: { shippingCountries?: strin
 export type MarketWorld = Awaited<ReturnType<typeof marketWorld>>;
 
 /** A cart opened by a shopper in `country` (the way `@inContext(country: ...)` does), through the real cart code. */
-export async function cartIn(w: OrderWorld, country: string, lines: { variant: { gid: string }; quantity: number }[], codes: string[] = [], address?: Record<string, string>) {
+export async function cartIn(w: OrderWorld, country: string | null, lines: { variant: { gid: string }; quantity: number }[], codes: string[] = [], address?: Record<string, string>) {
   const ctx = { ...w.shop.ctx, country };
   const { cart, userErrors } = await writeCart(ctx, {
     kind: "create", input: { lines: lines.map((l) => ({ merchandiseId: l.variant.gid, quantity: l.quantity })), discountCodes: codes, buyerIdentity: { email: "ada@example.com", ...(address ? { deliveryAddressPreferences: [{ deliveryAddress: { country, ...address } }] } : {}) } },

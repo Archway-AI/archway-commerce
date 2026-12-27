@@ -6,8 +6,8 @@ import { createApp, installApp } from "../apps/store.ts";
 import { fakeDeps, FakeStripe } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { govRequests, outbox, shops } from "../db/schema.ts";
-import { cartIn, marketWorld, type MarketWorld } from "../markets/test-support.ts";
-import { ADMIN_TOKEN, type Json } from "../orders/test-support.ts";
+import { cartIn, marketWorld, startCheckout } from "../markets/test-support.ts";
+import { ADMIN_TOKEN, orderWorld, type Json, type OrderWorld } from "../orders/test-support.ts";
 import { createApp as server } from "../server.ts";
 
 const region = "id name createdAt ... on MarketRegionCountry { code currency { currencyCode } }";
@@ -16,7 +16,7 @@ const change = `mutation($code:CountryCode!) { backupRegionUpdate(region:{countr
   backupRegion { ${region} } userErrors { field code message }
 } }`;
 
-async function call(w: MarketWorld, query: string, variables: Json = {}, token = ADMIN_TOKEN, key: string = crypto.randomUUID()) {
+async function call(w: OrderWorld, query: string, variables: Json = {}, token = ADMIN_TOKEN, key: string = crypto.randomUUID()) {
   const response = await w.app.request("/admin/api/2026-10/graphql.json", {
     method: "POST", headers: { "x-shopify-access-token": token, "content-type": "application/json", "idempotency-key": key },
     body: JSON.stringify({ query, variables }),
@@ -26,7 +26,7 @@ async function call(w: MarketWorld, query: string, variables: Json = {}, token =
   return { ...body, request: response.headers.get("x-governance-request") } as Json;
 }
 
-const events = (w: MarketWorld) => w.db.select().from(outbox)
+const events = (w: OrderWorld) => w.db.select().from(outbox)
   .where(and(eq(outbox.orgId, w.shop.orgId), eq(outbox.topic, "markets_backup_region/update")));
 
 test("the backup country prices unmatched visits without expanding checkout destinations", async t => {
@@ -139,4 +139,62 @@ test("versioned changes share one winner and removing that country restores the 
   await w.ok("PATCH", `/markets/${target.uuid}`, { expectedVersion: market.version, regions: [{ countryCode: "DE" }] });
   assert.equal((await call(w, read)).data.backupRegion.code, "US");
   assert.deepEqual((await events(w)).map(r => (r.payload as Json).code), [saved.countryCode, "US"]);
+});
+
+test("an unhinted cart checks out at home and a browsing backup cannot change Admin draft taxes", async t => {
+  const w = await marketWorld("regionhome");
+  t.after(() => w.done());
+  assert.deepEqual((await call(w, change, { code: "GB" })).data.backupRegionUpdate.userErrors, []);
+  const calculate = `mutation($input:DraftOrderInput!) {
+    draftOrderCalculate(input:$input) { calculatedDraftOrder { taxesIncluded } userErrors { message } }
+  }`;
+  for (const countryCode of [undefined, "FR", "US", "GB"]) {
+    const input = { lineItems: [{ variantId: w.shop.A.gid, quantity: 1 }], ...(countryCode && { shippingAddress: { countryCode } }) };
+    const result = (await call(w, calculate, { input })).data.draftOrderCalculate;
+    assert.deepEqual(result.userErrors, []);
+    assert.equal(result.calculatedDraftOrder.taxesIncluded, countryCode === "GB", countryCode ?? "no destination");
+  }
+  const visitor = await cartIn(w, null, [{ variant: w.shop.A, quantity: 1 }]);
+  assert.equal(visitor.cart.currency, "GBP");
+  const { checkout } = await startCheckout(w, visitor);
+  assert.equal(checkout.marketId, w.us.uuid);
+  assert.equal(checkout.currency, "USD");
+});
+
+test("a shop with only a draft market can still take home orders and refuses a disabled destination", async t => {
+  const w = await orderWorld("regiondraft");
+  t.after(() => w.done());
+  const market = (await w.ok("POST", "/markets", {
+    name: "Foreign", enabled: false, regions: [{ countryCode: "GB" }], currencySettings: { baseCurrency: "CAD" },
+  }, 201)).market;
+  await w.ok("POST", "/markets", {
+    name: "Home draft", enabled: false, regions: [{ countryCode: "CA" }], currencySettings: { baseCurrency: "CAD" },
+  }, 201);
+  const home = await call(w, change, { code: "CA" });
+  assert.deepEqual(home.data.backupRegionUpdate.userErrors, []);
+  assert.equal((await events(w)).length, 0);
+  const lines = [{ variant: w.shop.A, quantity: 1 }];
+  assert.equal((await startCheckout(w, await cartIn(w, "CA", lines))).checkout.currency, "CAD");
+  const abroad = await cartIn(w, "GB", lines);
+  const refused = await w.app.request(`/checkout/${abroad.credentials.token}?key=${abroad.credentials.key}`);
+  assert.match(await refused.text(), /Choose a country served/);
+  await w.ok("PATCH", `/markets/${market.uuid}`, { expectedVersion: market.version, enabled: true });
+  assert.equal((await call(w, read)).data.backupRegion.code, "GB");
+  const storefrontToken = "region-draft-test";
+  await w.db.update(shops).set({ storefrontTokenSha256: createHash("sha256").update(storefrontToken).digest("hex") }).where(eq(shops.orgId, w.shop.orgId));
+  const storefront = await server(w.db, fakeDeps(new FakeStripe()));
+  const response = await storefront.request("/api/2026-10/graphql.json", {
+    method: "POST", headers: { "content-type": "application/json", "x-shopify-storefront-access-token": storefrontToken },
+    body: JSON.stringify({ query: "{ shop { shipsToCountries } localization { availableCountries { isoCode } } }" }),
+  });
+  const body = await response.json() as Json;
+  assert.deepEqual(body.data.shop.shipsToCountries, ["GB"]);
+  assert.deepEqual(body.data.localization.availableCountries, [{ isoCode: "GB" }]);
+  const before = await w.ok("GET", "/backup-region", undefined);
+  await w.ok("PUT", "/backup-region", { expectedVersion: before.version, countryCode: "GB" });
+  await w.ok("POST", "/markets", { name: "Aardvark", regions: [{ countryCode: "IE" }], currencySettings: { baseCurrency: "CAD" } }, 201);
+  assert.equal((await call(w, read)).data.backupRegion.code, "GB");
+  await w.ok("PATCH", `/markets/${market.uuid}`, { expectedVersion: market.version + 1, enabled: false });
+  assert.equal((await call(w, read)).data.backupRegion.code, "IE");
+  assert.deepEqual((await events(w)).map(r => (r.payload as Json).code), ["GB", "IE"]);
 });

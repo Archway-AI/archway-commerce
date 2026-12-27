@@ -53,27 +53,31 @@ export async function setBackupRegion(tx: Tx, orgId: string, plan: BackupPlan) {
     return { countryCode: code, version: shop.backupRegionVersion };
   }
   if (!/^[A-Z]{2}$/.test(code) || assignedMarket(list, code)?.id !== plan.id) throw unavailable();
-  if (effectiveBackup(list, shop.country.trim()) === code) return { countryCode: code, version: shop.backupRegionVersion };
+  const previous = effectiveBackup(list, shop.country.trim());
+  if ((shop.backupRegion?.trim() ?? shop.country.trim()) === code) return { countryCode: code, version: shop.backupRegionVersion };
   const [changed] = await tx.update(shops).set({
     backupRegion: code, backupRegionVersion: sql`${shops.backupRegionVersion} + 1`,
   }).where(eq(shops.orgId, orgId)).returning({ version: shops.backupRegionVersion });
-  await notify(tx, orgId, code);
+  if (code !== previous) await notify(tx, orgId, code);
   return { countryCode: code, version: changed.version };
 }
 
-// Called under the market lock after its countries move, it becomes inactive, or it is deleted.
-export async function restoreBackupRegion(tx: Tx, orgId: string, removed: string[]) {
-  if (!removed.length) return;
-  const [shop] = await tx.select({ country: shops.country, backupRegion: shops.backupRegion, backupRegionVersion: shops.backupRegionVersion }).from(shops).where(eq(shops.orgId, orgId)).for("no key update");
-  const previous = shop.backupRegion?.trim() ?? shop.country.trim();
-  if (!removed.includes(previous)) return;
-  const list = await readMarkets(tx, orgId);
+// Serialize changes to active assignments with settings writes. Even an implicit backup can move.
+export async function trackBackupRegion(tx: Tx, orgId: string) {
+  const [shop] = await tx.select({ country: shops.country, backupRegion: shops.backupRegion }).from(shops)
+    .where(eq(shops.orgId, orgId)).for("no key update");
   const home = shop.country.trim();
-  const code = assignedMarket(list.filter(m => m.enabled), home) ? home : effectiveBackup(list, home);
-  if (code === previous && !shop.backupRegion) return;
-  await tx.update(shops).set({
-    backupRegion: code === shop.country.trim() ? null : code,
-    backupRegionVersion: sql`${shops.backupRegionVersion} + 1`,
-  }).where(eq(shops.orgId, orgId));
-  if (code !== previous) await notify(tx, orgId, code);
+  const previous = effectiveBackup(await readMarkets(tx, orgId), home);
+  return async () => {
+    const list = await readMarkets(tx, orgId);
+    const active = list.filter(m => m.enabled);
+    const lostSelection = shop.backupRegion && !assignedMarket(active, shop.backupRegion);
+    const code = lostSelection && assignedMarket(active, home) ? home : effectiveBackup(list, home);
+    if (code === previous && !lostSelection) return;
+    await tx.update(shops).set({
+      backupRegion: lostSelection ? null : shop.backupRegion,
+      backupRegionVersion: sql`${shops.backupRegionVersion} + 1`,
+    }).where(eq(shops.orgId, orgId));
+    if (code !== previous) await notify(tx, orgId, code);
+  };
 }

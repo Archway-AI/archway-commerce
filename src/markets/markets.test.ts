@@ -97,7 +97,7 @@ describe("markets: what the cart shows", () => {
     assert.equal(fixed.pricing.engine.shippingMinor, 680n, "the flat rate USD 5.00 is CAD 6.80");
   });
 
-  test("a country in no market buys in the primary market", async () => {
+  test("a country in no market previews the default region’s prices", async () => {
     const cart = await cartIn(w, "FR", [{ variant: w.shop.A, quantity: 1 }]);
     assert.equal(cart.cart.currency, "USD");
     assert.equal(cart.pricing.subtotalMinor, 2000n);
