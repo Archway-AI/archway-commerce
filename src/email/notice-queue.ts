@@ -44,7 +44,8 @@ export async function reminderBalance(db: Queryable, order: typeof orders.$infer
     .orderBy(desc(orderPaymentSchedules.createdAt)).limit(1);
   if (!schedule || !schedule.dueAt || schedule.id !== scheduleId || schedule.paymentIntentId || schedule.currency !== order.currency ||
       schedule.amountMinor <= 0n || (schedule.status !== "pending" && schedule.status !== "overdue")) return null;
-  const { activeBalanceLink } = await import("../orders/deferred-balance.ts");
+  const { activeBalanceLink, balanceSessionProcessing } = await import("../orders/deferred-balance.ts");
+  if (balanceSessionProcessing(schedule)) return null;
   return {
     amount: schedule.amountMinor, dueAt: schedule.dueAt.toISOString(),
     revision: schedule.updatedAt.toISOString(), paymentUrl: activeBalanceLink(schedule, now),

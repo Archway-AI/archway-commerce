@@ -7,7 +7,7 @@ import { deliver, sessionObject, stripeEvent } from "../checkout/test-support.ts
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { checkouts, orderPaymentSchedules, orders, products } from "../db/schema.ts";
-import { deliverEmails, settleBackgroundEmails } from "../email/deliver.ts";
+import { deliverEmails, MAX_ATTEMPTS, settleBackgroundEmails } from "../email/deliver.ts";
 import { queueNotice } from "../email/notice-queue.ts";
 import { createKey } from "../governance/keys.ts";
 import { ADMIN_TOKEN, orderWorld, type Json, type OrderWorld } from "../orders/test-support.ts";
@@ -113,6 +113,20 @@ describe("Admin payment reminders", () => {
     await w.t.pool.query(`update base.cm__outbox set delivered_at=now()-interval '24 hours'
       where org_id=$1 and topic=$2 and payload->>'payment_schedule_id'=$3`, old);
     assert.deepEqual(await call(remind, next), success);
+  });
+
+  test("only a live final attempt blocks a fresh reminder after failed delivery", async () => {
+    const { scheduleId } = await invoice("retry@example.test");
+    assert.deepEqual(await call(remind, scheduleId), success);
+    await drain();
+    const args = [w.shop.orgId, topic, scheduleId.split("/").at(-1), MAX_ATTEMPTS];
+    const update = `update base.cm__outbox set attempts=$4, delivered_at=null, created_at=now()-interval '25 hours',
+      last_error='delivery failed', next_attempt_at=now()+$5::interval
+      where org_id=$1 and topic=$2 and payload->>'payment_schedule_id'=$3`;
+    assert.equal((await w.t.pool.query(update, [...args, "1 minute"])).rowCount, 1);
+    assert.equal((await call(remind, scheduleId)).userErrors[0].code, failure);
+    await w.t.pool.query(update, [...args, "-1 minute"]);
+    assert.deepEqual(await call(remind, scheduleId), success);
   });
 
   test("wrong ID types, another tenant, read-only tokens and stale approvals cannot enqueue a reminder", async () => {
@@ -252,6 +266,18 @@ describe("Admin payment reminders", () => {
     assert.notEqual(replacement.paymentUrl, paymentUrl);
     assert.equal((await deliver(w.app, orgId, expired())).status, 200);
     assert.ok((await queueDelayed())?.html.includes(replacement.paymentUrl));
+    const [second] = await w.db.select().from(orderPaymentSchedules).where(eq(orderPaymentSchedules.id, schedule.id));
+    const pending = {
+      id: second.paymentSessionId!, client_reference_id: null, metadata: link.params.metadata,
+      payment_status: "unpaid", payment_intent: "pi_async_buyer",
+    };
+    assert.equal((await deliver(w.app, orgId, stripeEvent("checkout.session.completed", pending))).status, 200);
+    assert.equal(await queueDelayed(), undefined);
+    assert.equal((await collect()).outcome, "processing");
+    assert.equal((await deliver(w.app, orgId, stripeEvent("checkout.session.async_payment_failed", pending))).status, 200);
+    const [failed] = await w.db.select().from(orderPaymentSchedules).where(eq(orderPaymentSchedules.id, schedule.id));
+    assert.equal(failed.paymentSessionId, null);
+    assert.ok((await queueDelayed())?.html.includes("/orders/status/"));
     w.stripe.paymentIntentStatus = "processing";
     assert.equal((await collect()).outcome, "processing");
     assert.equal((await call(remind, scheduleId)).userErrors[0].code, failure);

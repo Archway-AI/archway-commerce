@@ -729,7 +729,9 @@ async function deliverEmailsOnce(db: Db, rawDeps: EmailDeps, opts: EmailDeliverO
       if (sent) result.sent++; else result.skipped++;
     } catch (error) {
       const reason = row.topic === "gift_cards/create" ? "Gift card email delivery failed" : `${(error as Error).name}: ${(error as Error).message}`.slice(0, 500);
-      const retry = row.topic === "checkouts/payment_failed" ? {} : { nextAttemptAt: new Date(now.getTime() + backoffMs(row.attempts)) };
+      const retry = row.topic === "checkouts/payment_failed" ? {} : {
+        nextAttemptAt: row.topic === "orders/payment_reminder" && row.attempts >= MAX_ATTEMPTS ? now : new Date(now.getTime() + backoffMs(row.attempts)),
+      };
       await db.update(outbox).set({ ...retry, lastError: reason }).where(key);
       result.failed++;
     }

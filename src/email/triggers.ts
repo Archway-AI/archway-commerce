@@ -20,7 +20,7 @@ import type { Params } from "../governance/port.ts";
 import type { Tx } from "../db/client.ts";
 import { customerPaymentMethods, customers, orders, outbox } from "../db/schema.ts";
 import type { EmailDeps } from "./config.ts";
-import { deliverEmailsInBackground, MAX_AGE_MS } from "./deliver.ts";
+import { deliverEmailsInBackground, MAX_AGE_MS, MAX_ATTEMPTS } from "./deliver.ts";
 import { queueNotice, reminderBalance } from "./notice-queue.ts";
 
 const MAX_SUBJECT = 200;
@@ -88,10 +88,12 @@ export const emailTriggerExecutors = (write: Write, email?: EmailDeps): Executor
         eq(outbox.orgId, orgId), eq(outbox.topic, "orders/payment_reminder"),
         sql`${outbox.payload}->>'order_id' = ${String(order.legacyId)}`,
         sql`${outbox.createdAt} > statement_timestamp() - ${MAX_AGE_MS} * interval '1 millisecond' - interval '24 hours'`,
-        sql`((${outbox.deliveredAt} is null and ${outbox.createdAt} > statement_timestamp() - ${MAX_AGE_MS} * interval '1 millisecond')
+        sql`((${outbox.deliveredAt} is null
+          and (${outbox.attempts} < ${MAX_ATTEMPTS} or ${outbox.nextAttemptAt} > statement_timestamp())
+          and ${outbox.createdAt} > statement_timestamp() - ${MAX_AGE_MS} * interval '1 millisecond')
           or (${outbox.lastError} is null and ${outbox.deliveredAt} > statement_timestamp() - interval '24 hours'))`,
       )).limit(1);
-      if (recent) throw new UserError(409, "You cannot send more than 1 payment reminders for the same order in a 24hour period");
+      if (recent) throw new UserError(409, "Only one payment reminder per order is allowed in 24 hours.");
       const queued = await queueNotice(tx, orgId, "orders/payment_reminder", {
         id: String(order.legacyId), order_id: String(order.legacyId), ...(scheduleId && { payment_schedule_id: scheduleId }),
       });

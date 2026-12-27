@@ -99,6 +99,11 @@ export const scheduleIdOf = (orgId: string, o: { metadata?: Record<string, strin
   return m?.org_id === orgId && m[SCHEDULE_KEY] ? m[SCHEDULE_KEY]! : null;
 };
 
+// A completed, unpaid Checkout Session has no reusable URL, but still owns the payment.
+export function balanceSessionProcessing(s: ScheduleRow) {
+  return Boolean(s.paymentSessionId && !s.paymentUrl && (s.status === "pending" || s.status === "overdue"));
+}
+
 export function activeBalanceLink(s: ScheduleRow, now: Date) {
   return s.paymentSessionId && s.paymentSessionExpiresAt && s.paymentSessionExpiresAt > now &&
     !s.paymentIntentId && (s.status === "pending" || s.status === "overdue") ? s.paymentUrl : null;
@@ -209,6 +214,8 @@ export async function collectOrderBalance(db: Db, deps: BalanceDeps, orgId: stri
     const view = scheduleView(s);
     return { outcome, schedule: view, order: orderBrief(o), paymentUrl: view.paymentUrl };
   };
+
+  if (balanceSessionProcessing(schedule)) return result("processing", schedule, order);
 
   // An earlier off-session PaymentIntent may still be processing, or may have settled/failed while its webhook was delayed or after Stripe pruned
   // its 24-hour idempotency key. Reconcile that intent with Stripe before creating a second charge or a payment link.
@@ -408,11 +415,13 @@ export async function settleBalanceWebhook(tx: Tx, ctx: EventCtx, type: string, 
   const paid = type === "checkout.session.async_payment_succeeded" || (type === "checkout.session.completed" && session.payment_status === "paid");
   if (schedule.status === "paid") return true;
   if (!paid) {
-    // An older session's late event cannot retire the replacement. An unpaid completion can still settle asynchronously.
-    if (schedule.paymentSessionId === session.id && schedule.paymentUrl) {
+    // A completed but unpaid session is still settling. Keep its ID to
+    // match later events and prevent a duplicate collection or reminder.
+    const terminal = type === "checkout.session.expired" || type === "checkout.session.async_payment_failed";
+    if (schedule.paymentSessionId === session.id && (schedule.paymentUrl || terminal)) {
       await tx.update(orderPaymentSchedules).set({
         paymentUrl: null, paymentSessionExpiresAt: null, updatedAt: ctx.now,
-        ...(type === "checkout.session.expired" && { paymentSessionId: null }),
+        ...(terminal && { paymentSessionId: null }),
       }).where(and(eq(orderPaymentSchedules.orgId, ctx.orgId), eq(orderPaymentSchedules.id, id)));
     }
     return true;
