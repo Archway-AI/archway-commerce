@@ -3,12 +3,13 @@
 // `includeImages` is true. It does not get the original's collection membership, combined-listing parent or bundle parts, and no gift card record (those belong to orders).
 // Everything runs in the caller's transaction; the shop row's legacy-id allocation serialises it with other catalog writes, so the handle it picks stays free.
 import { randomUUIDv7 } from "node:crypto";
-import { and, eq, inArray, like, notExists, or, sql } from "drizzle-orm";
+import { and, eq, inArray, like, notExists, or, sql, type SQL } from "drizzle-orm";
 import type { Tx } from "../db/client.ts";
 import { inventoryAdjustments, inventoryLevels, media, metafieldDefinitions, metafields, productOptions, productOptionValues, products, translations, variantOptionValues, variants } from "../db/schema.ts";
 import { duplicatePublications } from "../catalog/duplicate-publications.ts";
 import { setResourceChannels } from "../channels/channels.ts";
 import { syncProducts } from "../catalog/smart-collections.ts";
+import { lockMetafieldKeys } from "../content/data.ts";
 import { allocateLegacyIds, lockProduct, productSearch, requireVersion } from "./catalog.ts";
 import { queueProduct } from "./events.ts";
 import { expectedVersion, userError } from "./input.ts";
@@ -39,12 +40,23 @@ export function duplicateInput(body: Record<string, unknown>) {
   };
 }
 
-/** A unique value identifies its original owner, so a duplicate must omit it. */
-export function copyableMetafields(tx: Tx) {
-  return notExists(tx.select({ id: metafieldDefinitions.id }).from(metafieldDefinitions).where(and(
+/** Lock the source keys before allocating IDs. A definition or its values can change while we wait. */
+export async function copyableMetafields(tx: Tx, orgId: string, owners: SQL) {
+  const scope = and(eq(metafields.orgId, orgId), owners);
+  const candidates = await tx.select({
+    id: metafields.id, ownerType: metafields.ownerType, namespace: metafields.namespace, key: metafields.key,
+  }).from(metafields).where(scope);
+  if (!candidates.length) return [];
+  await lockMetafieldKeys(tx, orgId, candidates);
+
+  const unique = tx.select({ id: metafieldDefinitions.id }).from(metafieldDefinitions).where(and(
     eq(metafieldDefinitions.orgId, metafields.orgId), eq(metafieldDefinitions.ownerType, metafields.ownerType),
     eq(metafieldDefinitions.namespace, metafields.namespace), eq(metafieldDefinitions.key, metafields.key), eq(metafieldDefinitions.uniqueValues, true),
-  )));
+  ));
+  // Newly inserted rows may have keys outside the locked set.
+  const ids = candidates.map(row => row.id);
+  return tx.select().from(metafields).where(and(scope, sql`${metafields.id} = any(${sql.param(ids)}::uuid[])`, notExists(unique)))
+    .orderBy(metafields.legacyId);
 }
 
 /** A handle from a title: lowercase letters and digits joined by hyphens, with accents dropped. */
@@ -62,10 +74,10 @@ export async function duplicateProduct(tx: Tx, orgId: string, id: string, input:
   const values = optionIds.length ? await tx.select().from(productOptionValues).where(and(eq(productOptionValues.orgId, orgId), inArray(productOptionValues.optionId, optionIds))).orderBy(productOptionValues.position) : [];
   const links = variantIds.length && optionIds.length
     ? await tx.select().from(variantOptionValues).where(and(eq(variantOptionValues.orgId, orgId), inArray(variantOptionValues.variantId, variantIds), inArray(variantOptionValues.optionId, optionIds))) : [];
-  const fields = await tx.select().from(metafields).where(and(eq(metafields.orgId, orgId), copyableMetafields(tx), or(
+  const fields = await copyableMetafields(tx, orgId, or(
     and(eq(metafields.ownerType, "PRODUCT"), eq(metafields.ownerId, id)),
     variantIds.length ? and(eq(metafields.ownerType, "PRODUCTVARIANT"), inArray(metafields.ownerId, variantIds)) : undefined,
-  ))).orderBy(metafields.legacyId);
+  )!);
 
   const legacy = await allocateLegacyIds(tx, orgId, 1 + options.length + values.length + ownVariants.length + pictures.length + fields.length);
   const nextLegacy = () => legacy.shift()!;

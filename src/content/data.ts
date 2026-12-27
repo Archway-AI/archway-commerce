@@ -772,7 +772,7 @@ function authorizeValue(writer: MetafieldWriter, field: MetafieldDeleteInput | M
   if (writer) requireMerchantField(field.namespace, def);
 }
 
-async function lockMetafieldKeys(tx: Tx, orgId: string, inputs: Pick<MetafieldSetInput, "ownerType" | "namespace" | "key">[]) {
+export async function lockMetafieldKeys(tx: Tx, orgId: string, inputs: Pick<MetafieldSetInput, "ownerType" | "namespace" | "key">[]) {
   // Lock every key written, in a fixed order, before the definitions are read: a change to a key's unique-values setting then sees these values or waits for them.
   const keys = [...new Set(inputs.map((i) => `${i.ownerType}\u0000${i.namespace}\u0000${i.key}`))].sort();
   for (const k of keys) { const [ownerType, namespace, key] = k.split("\u0000") as [string, string, string]; await lockValueKey(tx, orgId, ownerType, namespace, key); }

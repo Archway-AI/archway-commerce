@@ -25,9 +25,7 @@ export async function duplicateCollection(tx: Tx, orgId: string, id: string, exp
   const entries = input.copyPublications
     ? (await duplicatePublications(tx, orgId, "collection", id, input.publicationDigest)).entries
     : (await channelDirectory(tx, orgId)).map(row => ({ channel: row.handle, published: false }));
-  const fields = await tx.select().from(metafields).where(and(
-    eq(metafields.orgId, orgId), eq(metafields.ownerType, "COLLECTION"), eq(metafields.ownerId, id), copyableMetafields(tx),
-  )).orderBy(metafields.legacyId);
+  const fields = await copyableMetafields(tx, orgId, and(eq(metafields.ownerType, "COLLECTION"), eq(metafields.ownerId, id))!);
   const [legacyId, ...ids] = await allocateLegacyIds(tx, orgId, 1 + fields.length + (source.imageUrl ? 1 : 0));
   const base = slugify(input.newTitle);
   const taken = new Set((await tx.select({ handle: collections.handle }).from(collections).where(and(
