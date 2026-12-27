@@ -109,8 +109,8 @@ function normalize(value: unknown): unknown {
       assert.equal(raw, key.endsWith("Minor") ? 0n : key === "landedCostGuaranteed" ? false : null);
       return undefined;
     }
-    // Staging telemetry is written only after the creating transaction commits.
-    if (key === "commitDurationMs") {
+    // Paid checkout never creates manual terms. Staging telemetry arrives only after commit.
+    if (key === "manualPaymentTerms" || key === "commitDurationMs") {
       assert.equal(raw, null);
       return undefined;
     }
