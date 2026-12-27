@@ -613,13 +613,17 @@ describe("upgrading the integration database", () => {
         "cm__edit_tax_transfers", "cm__money_commands", "cm__money_flags",
         "cm__order_edit_tax_payments", "cm__order_money_entries",
       ];
-      assert.deepEqual(policyGaps(await inventory(client)), missing.map(name => `${name}: needs one forced RLS policy`));
+      assert.deepEqual(policyGaps(await inventory(client), { allowLegacyExpression: true }), missing.map(name => `${name}: needs one forced RLS policy`));
 
       await migrate(client, through("0803"));
       const upgraded = await inventory(client);
-      assert.deepEqual(policyGaps(upgraded), []);
+      assert.deepEqual(policyGaps(upgraded, { allowLegacyExpression: true }), []);
       await client.query(readFileSync(new URL("0803_legacy_money_rls.sql", REAL), "utf8"));
       assert.deepEqual(await inventory(client), upgraded);
+
+      // Upgrading through 0944 replaces all pre-0944 raw current_setting policies with (SELECT base.archway_org_id()).
+      await migrate(client, through("0944"));
+      assert.deepEqual(policyGaps(await inventory(client)), []);
     } finally { await client.end(); }
   });
 

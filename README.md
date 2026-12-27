@@ -8,7 +8,7 @@ Looking for managed hosting? **Archway Cloud** (managed Commerce + Console + Gro
 
 ## Release status
 
-- **Open-source engine & admin (`v0.1.0-beta.x`, `db/0900`):** Public beta under Apache-2.0. Self-hosted Docker Compose and production deployments run on PostgreSQL 18 with forced tenant row-level security (`NOBYPASSRLS` runtime role; see [tenant row-level security](docs/self-hosting.md#deployment-settings) and [migrations](docs/migrations.md)).
+- **Open-source engine & admin (`v0.1.0-beta.x`, `db/0944`):** Public beta under Apache-2.0. Self-hosted Docker Compose and production deployments run on PostgreSQL 18 with forced tenant row-level security (`NOSUPERUSER NOBYPASSRLS` runtime role, `ARCHWAY_REQUIRE_TENANT_RLS=1`; see [database architecture](docs/database.md), [self-hosting](docs/self-hosting.md#deployment-settings), and [migrations](docs/migrations.md)).
 - **Order money ledger:** The new money ledger (`db/0723`) has a schema and dual-writer; live orders continue reading the established money records while primary-read cutover is completed separately.
 - **Payment, tax, fraud & shipping adapters:** Stripe, Stripe Tax, and core Braintree flows passed live vendor sandbox checks. The other 12 BYOK adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Signifyd, NoFraud, Zonos, ShipEngine, EasyPost, ShipBob, ShipStation) passed contract/fake-server tests and remain BYOK preview until verified with merchant sandbox credentials. See [Adapter verification status](docs/payments-release-runbook.md#adapter-verification-status).
 
@@ -25,7 +25,7 @@ Looking for managed hosting? **Archway Cloud** (managed Commerce + Console + Gro
 
 - **Engine (`app`):** Node.js HTTP server serving Storefront GraphQL, Admin GraphQL, Admin REST, hosted checkout, webhooks, and sandboxed Wasm functions.
 - **Merchant Admin (`admin`):** Next.js app talking to the engine's Admin REST API.
-- **Database (`db`):** PostgreSQL 18 storing catalog, carts, orders, inventory, governance audit logs, outbox/webhook queues, and encrypted shop settings.
+- **Database (`db` & `db-init`):** PostgreSQL 18 storing catalog, carts, orders, inventory, governance audit logs, outbox/webhook queues, and encrypted shop settings. `db-init` runs as the owner role to apply migrations, force tenant RLS (`base.archway_org_id()`), provision the least-privilege `commerce_app` (`NOSUPERUSER NOBYPASSRLS`) role, and revoke `PUBLIC` access before `app` boots with `ARCHWAY_REQUIRE_TENANT_RLS=1`.
 - **Scheduler (`cron`):** Runs the engine's background jobs (checkout sweep, webhooks, email delivery, bulk operations, scheduled publishing, backups, reconciliation).
 
 ## Quickstart (5 minutes)
@@ -34,31 +34,31 @@ Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, a
 
 > **Tip (faster start with prebuilt GHCR images):** Once pulling from `ghcr.io/archway-ai/archway-commerce`, you can replace `docker compose` below with `docker compose -f docker-compose.prebuilt.yml` and skip the `build` step. See [self-hosting with prebuilt images](docs/self-hosting.md#run-with-prebuilt-images-ghcr).
 
-1. Generate local demo credentials in a private `.env` file.
+1. Generate local demo credentials in a private `.env` file (with separate owner `POSTGRES_PASSWORD` and least-privilege runtime `POSTGRES_APP_PASSWORD`).
 
    ```sh
    (
      umask 077
      set -C
-     printf 'POSTGRES_PASSWORD=%s\nARCHWAY_ADMIN_TOKEN=%s\nCRON_SECRET=%s\nADMIN_SESSION_SECRET=%s\nARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001\n' \
-       "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+     printf 'POSTGRES_PASSWORD=%s\nPOSTGRES_APP_PASSWORD=%s\nARCHWAY_ADMIN_TOKEN=%s\nCRON_SECRET=%s\nADMIN_SESSION_SECRET=%s\nARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001\n' \
+       "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
    )
    ```
 
-2. Start PostgreSQL, build the engine and admin images, apply migrations, seed the demo shop, and start all four services.
+2. Build the images, run the least-privilege database bootstrap (`db-init`), seed the demo shop as the `commerce_app` runtime role, and start all services.
 
    ```sh
-   docker compose up -d --wait db
    docker compose build
-   docker compose run --rm app node scripts/db-migrate-remote.ts --expect-db commerce --expect-host db
-   docker compose run --rm app node scripts/seed-mockshop.ts
+   docker compose up -d --wait db
+   docker compose run --rm --no-deps db-init
+   docker compose run --rm --no-deps app node scripts/seed-mockshop.ts
    docker compose up -d --wait
    ```
 
 3. Mint an interactive owner key for the demo shop (the key is printed once — copy the `cmk_...` line):
 
    ```sh
-   docker compose run --rm app node scripts/gov-keys.ts create \
+   docker compose run --rm --no-deps app node scripts/gov-keys.ts create \
      --org 00000000-0000-4000-8000-000000000001 \
      --kind person --role owner --display "Demo Owner"
    ```
@@ -113,6 +113,8 @@ See [docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1) for the full mani
 ## Documentation
 
 - [Self-host with Docker Compose](docs/self-hosting.md)
+- [Database architecture, RLS & canonical schema snapshot](docs/database.md)
+- [Database migrations](docs/migrations.md)
 - [Apps, OAuth & GitHub-repo apps (`archway.app.v1`)](docs/apps.md)
 - [Sandboxed Wasm Functions](docs/functions.md)
 - [Merchant parity tracker](docs/parity/merchant-gaps.md)

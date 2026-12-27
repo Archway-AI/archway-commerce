@@ -18,6 +18,7 @@ GRANT EXECUTE ON FUNCTION
   base.cm_preorg_stripe_connect_account(text, boolean),
   base.cm_preorg_paypal_merchant(text, boolean),
   base.cm_preorg_shipping_account_org(text, text, text),
+  base.archway_org_id(),
   base.cm_ledger_total_minor(bigint, bigint, bigint, bigint, bigint, bigint, bigint, bigint),
   base.cm_reconcile_shop_order(),
   base.cm_gov_outcome_claim(uuid, timestamptz, timestamptz, bigint, uuid),
@@ -78,4 +79,19 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__order_payment_schedules T
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__inventory_shipments, base.cm__inventory_shipment_lines TO :"app_role";
 -- Store backups (db/0897).
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__backup_snapshots, base.cm__backup_schedules TO :"app_role";
+-- Config apply receipts (db/0901), saved searches (db/0914), and taxonomy attributes (db/0941).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__config_apply_receipts, base.cm__saved_searches, base.cm__taxonomy_attributes TO :"app_role";
+-- Subscription cycle batches (db/0924): immutable selection; only refused_keys may be updated.
+REVOKE ALL ON TABLE base.cm__subscription_cycle_batches FROM :"app_role";
+GRANT SELECT, INSERT, UPDATE (refused_keys) ON TABLE base.cm__subscription_cycle_batches TO :"app_role";
+-- Return dispositions and reverse deliveries (db/0928, db/0929): append-only dispositions and lines; bounded tracking updates on headers.
+REVOKE ALL ON TABLE base.cm__return_dispositions, base.cm__reverse_delivery_lines FROM :"app_role";
+GRANT SELECT, INSERT ON TABLE base.cm__return_dispositions, base.cm__reverse_delivery_lines TO :"app_role";
+REVOKE ALL ON TABLE base.cm__reverse_deliveries FROM :"app_role";
+GRANT SELECT, INSERT, UPDATE (tracking_number, tracking_url, tracking_company, label_url, label_created_at, label_updated_at, updated_at, version) ON TABLE base.cm__reverse_deliveries TO :"app_role";
+-- Function registrations (db/0933, db/0934, db/0936, db/0937): cart transforms are replaced; customizations and validations are soft-deleted.
+REVOKE ALL ON TABLE base.cm__cart_transforms FROM :"app_role";
+GRANT SELECT, INSERT, DELETE ON TABLE base.cm__cart_transforms TO :"app_role";
+REVOKE ALL ON TABLE base.cm__payment_customizations, base.cm__cart_validations, base.cm__delivery_customizations FROM :"app_role";
+GRANT SELECT, INSERT, UPDATE ON TABLE base.cm__payment_customizations, base.cm__cart_validations, base.cm__delivery_customizations TO :"app_role";
 COMMIT;

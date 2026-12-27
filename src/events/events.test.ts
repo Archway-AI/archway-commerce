@@ -38,7 +38,7 @@ describe("the catalogue and the code that emits", () => {
     const resources = new Set(TOPICS.map((t) => t.split("/")[0]));
     const literal = /["'`]([a-z_]+)\/([a-z_]+)["'`]/g;
     const template = /`([a-z_]+)\/\$\{/g;
-    const migrations = readdirSync(new URL("../../db/", import.meta.url)).filter((n) => n.endsWith(".sql"))
+    const migrations = readdirSync(new URL("../../db/", import.meta.url)).filter((n) => /^\d{4}_.*\.sql$/.test(n))
       .map((n) => ({ path: n, text: readFileSync(new URL(`../../db/${n}`, import.meta.url), "utf8") }));
     const found = new Set<string>();
     const queuedByTemplate = new Set<string>();

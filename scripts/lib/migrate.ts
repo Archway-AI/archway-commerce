@@ -40,7 +40,7 @@ const CHAIN_ADVICE = {
 };
 
 export function migrationFiles(dir: URL): string[] {
-  const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  const files = readdirSync(dir).filter((f) => f.endsWith(".sql") && f !== "schema.sql").sort();
   const odd = files.filter((f) => !NAME.test(f));
   if (odd.length) throw new MigrationError(`Migration files must be named NNNN_name.sql: ${odd.join(", ")}`);
   return files;

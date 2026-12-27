@@ -1,6 +1,6 @@
 # Database migrations
 
-Core SQL lives in `db/NNNN_name.sql`. [Module SQL](modules.md) lives in a numbered folder for each module and runs after core SQL. Give each migration a unique four-digit number above the highest number on the target branch, in the same folder. Gaps are fine. Put later schema and data changes in a new file, including changes to objects defined in `db/0001_core.sql`. Mirror every column change in `src/db/schema.ts`.
+Core SQL lives in `db/NNNN_name.sql`. [Module SQL](modules.md) lives in a numbered folder for each module and runs after core SQL. Give each migration a unique four-digit number above the highest number on the target branch, in the same folder. Gaps are fine. Put later schema and data changes in a new file, including changes to objects defined in `db/0001_core.sql`. Mirror every column change in `src/db/schema.ts`, and regenerate the canonical snapshot `db/schema.sql` with `pnpm db:schema:dump` (verified by `pnpm db:schema:check` and `src/db/schema.test.ts`; see [Database Architecture](database.md)).
 
 Make every new migration safe to run again after later migrations. Guard replacements and data backfills so a replay preserves the current definitions and data. Never edit or renumber a file after a hosted database applied it: the ledger keys each file by its name and checks its SHA-256. Ship a change in a new, higher-numbered file.
 

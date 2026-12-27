@@ -1,6 +1,7 @@
 // Drift gate: loads db/*.sql into a fresh database and compares the migrated catalog with the Drizzle models in
 // schema.ts. The SQL is authoritative, so any difference fails the test. Needs DATABASE_URL (the server's admin
 // login); the test creates `<database>_drift_<pid>` beside it and drops it afterwards.
+import { firstDiffSummary, generateCanonicalSchema, SCHEMA_SNAPSHOT_PATH } from "../../scripts/db-schema-snapshot.ts";
 import { runMigrationFile } from "./migration-sql.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -22,7 +23,7 @@ const withDatabase = (name: string) => {
 };
 const driftName = `${new URL(url).pathname.slice(1)}_drift_${process.pid}`;
 const MIGRATIONS = new URL("../../db/", import.meta.url);
-const files = readdirSync(MIGRATIONS).filter((f) => f.endsWith(".sql")).sort();
+const files = readdirSync(MIGRATIONS).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort();
 
 // ---- the migrated catalog -----------------------------------------------------------------
 
@@ -234,6 +235,10 @@ describe("Drizzle models match the migrated catalog", () => {
       }
       if (file === "0835_payment_routing_and_accounts.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0862_stripe_connect_standard.sql", MIGRATIONS), "utf8"));
+      }
+      // 0857 drops and recreates tenant_org with the pre-0944 raw current_setting expression; 0944 restores base.archway_org_id().
+      if (file === "0857_payment_routing_rules.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0944_rls_org_helper_and_table_comments.sql", MIGRATIONS), "utf8"));
       }
       if (file === "0736_billing_attempt_decline.sql") {
         const legacy = await fresh.query(`select conname from pg_constraint
@@ -456,5 +461,24 @@ describe("Drizzle models match the migrated catalog", () => {
 
   test("foreign keys: columns, target, ON DELETE action", () => {
     for (const [name, model] of modelled) assert.deepEqual(model.foreignKeys, catalog.get(name)?.foreignKeys, `${name} foreign keys`);
+  });
+
+  test("every core base.cm__* table carries a non-empty COMMENT ON TABLE", async () => {
+    const { rows } = await fresh.query<{ relname: string }>(`
+      select c.relname
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'base'
+        and c.relkind in ('r', 'p')
+        and starts_with(c.relname, 'cm__')
+        and coalesce(btrim(obj_description(c.oid, 'pg_class')), '') = ''
+      order by c.relname`);
+    assert.deepEqual(rows.map((r) => r.relname), [], "missing COMMENT ON TABLE on base.cm__* table(s)");
+  });
+
+  test("db/schema.sql matches fresh migrated and RLS-activated PostgreSQL 18 with zero drift", async () => {
+    const committed = readFileSync(SCHEMA_SNAPSHOT_PATH, "utf8");
+    const generated = await generateCanonicalSchema(url);
+    assert.equal(committed === generated, true, `db/schema.sql drifted from migrated PG18 (${firstDiffSummary(committed, generated)}). Run \`pnpm db:schema:dump\`.`);
   });
 });

@@ -16,6 +16,7 @@ import { exceptions, platformTables, inventory, policyGaps } from "./tenant-rls-
 
 const activation = new URL("../../db/activation/tenant_rls.sql", import.meta.url);
 const rollback = new URL("../../db/activation/rollback_tenant_rls.sql", import.meta.url);
+const helperMigration = () => readFileSync(new URL("../../db/0944_rls_org_helper_and_table_comments.sql", import.meta.url), "utf8");
 
 test("every Commerce tenant table has the forced tenant policy", async (t) => {
   const db = await testDatabase("rls_catalog");
@@ -45,10 +46,12 @@ test("checkout blocks inherit the forced policy when installed after tenant acti
   await db.pool.query(migration);
   const upgraded = await inventory(db.pool);
   assert.ok(upgraded.some(({ name }) => name === "cm__checkout_blocks"));
-  assert.deepEqual(policyGaps(upgraded), []);
+  assert.deepEqual(policyGaps(upgraded, { allowLegacyExpression: true }), []);
 
   await db.pool.query(migration);
   assert.deepEqual(await inventory(db.pool), upgraded);
+  await db.pool.query(helperMigration());
+  assert.deepEqual(policyGaps(await inventory(db.pool)), []);
 });
 
 test("checkout links inherit the forced policy when installed after tenant activation, and replay changes nothing", async (t) => {
@@ -59,10 +62,12 @@ test("checkout links inherit the forced policy when installed after tenant activ
   await db.pool.query(migration);
   const upgraded = await inventory(db.pool);
   assert.ok(upgraded.some(({ name }) => name === "cm__checkout_links"));
-  assert.deepEqual(policyGaps(upgraded), []);
+  assert.deepEqual(policyGaps(upgraded, { allowLegacyExpression: true }), []);
 
   await db.pool.query(migration);
   assert.deepEqual(await inventory(db.pool), upgraded);
+  await db.pool.query(helperMigration());
+  assert.deepEqual(policyGaps(await inventory(db.pool)), []);
 });
 
 // Use the same account IDs and remote IDs in both shops to exercise tenant scoping.
@@ -132,6 +137,9 @@ for (const install of ["fresh", "upgrade"]) {
       const inactive = await inventory(admin.pool);
       assert.ok(inactive.every(table => !table.enabled && !table.forced && !table.policies.length));
       await runActivation(admin.url, "tenant_rls.sql");
+    } else {
+      assert.deepEqual(policyGaps(await inventory(admin.pool), { allowLegacyExpression: true }), []);
+      await admin.pool.query(helperMigration());
     }
     assert.deepEqual(await inventory(admin.pool), fresh);
     await grantAppRole(admin.pool, role);
@@ -226,6 +234,9 @@ for (const install of ["fresh", "upgrade"]) {
       const inactive = await inventory(admin.pool);
       assert.ok(inactive.filter(table => names.includes(table.name as never)).every(table => !table.enabled && !table.forced && !table.policies.length));
       await runActivation(admin.url, "tenant_rls.sql");
+    } else {
+      assert.deepEqual(policyGaps(await inventory(admin.pool), { allowLegacyExpression: true }), []);
+      await admin.pool.query(helperMigration());
     }
     assert.deepEqual(await inventory(admin.pool), fresh);
     await grantAppRole(admin.pool, role);
@@ -263,8 +274,11 @@ test("the platform app catalogue gets its forced platform policies from 0846 whe
   assert.deepEqual(policyGaps(await inventory(db.pool)), ["cm__platform_apps: needs forced RLS with the platform policies"]);
   const migration = readFileSync(new URL("../../db/0846_platform_apps.sql", import.meta.url), "utf8");
   await db.pool.query(migration);
-  assert.deepEqual(await inventory(db.pool), activated);
+  const preHelper = await inventory(db.pool);
+  assert.deepEqual(policyGaps(preHelper, { allowLegacyExpression: true }), []);
   await db.pool.query(migration);
+  assert.deepEqual(await inventory(db.pool), preHelper);
+  await db.pool.query(helperMigration());
   assert.deepEqual(await inventory(db.pool), activated);
 });
 
@@ -321,10 +335,11 @@ test("legacy upgrades repair seven missing policies only after tenant activation
 
   await db.pool.query(migration);
   const upgraded = await inventory(db.pool);
-  assert.deepEqual(policyGaps(upgraded), []);
-  assert.deepEqual(upgraded, fresh);
+  assert.deepEqual(policyGaps(upgraded, { allowLegacyExpression: true }), []);
   await db.pool.query(migration);
   assert.deepEqual(await inventory(db.pool), upgraded);
+  await db.pool.query(helperMigration());
+  assert.deepEqual(await inventory(db.pool), fresh);
 });
 
 test("0803 leaves inactive tenant tables unchanged", async (t) => {
@@ -620,7 +635,9 @@ test("routing rules and fallbacks force tenant isolation even before RLS activat
   await grantAppRole(admin.pool, role);
   const routing = (await inventory(admin.pool)).filter(row => row.name.startsWith("cm__payment_routing_"));
   assert.equal(routing.length, 2);
-  assert.deepEqual(policyGaps(routing), []);
+  assert.deepEqual(policyGaps(routing, { allowLegacyExpression: true }), []);
+  await admin.pool.query(helperMigration());
+  assert.deepEqual(policyGaps((await inventory(admin.pool)).filter(row => row.name.startsWith("cm__payment_routing_"))), []);
   const id = randomUUID();
   const fallback = randomUUID();
   const rows = paymentRows(orgId, id);
@@ -659,7 +676,7 @@ test("0865 forces PayPal state isolation before activation and preserves it on r
   const states = async () => (await inventory(admin.pool)).filter(row => row.name === "cm__paypal_connect_states");
   const policies = await states();
   assert.equal(policies.length, 1);
-  assert.deepEqual(policyGaps(policies), []);
+  assert.deepEqual(policyGaps(policies, { allowLegacyExpression: true }), []);
   const { orgId } = await seedShop(admin.db);
   const { orgId: other } = await seedShop(admin.db);
   const insert = sql`insert into base.cm__paypal_connect_states
@@ -738,7 +755,7 @@ test("0870 forces managed shipping isolation before activation, preserves it on 
   const shipping = async () => (await inventory(admin.pool)).filter(row => row.name === "cm__shipping_accounts" || row.name === "cm__shipping_label_ledger");
   const policies = await shipping();
   assert.equal(policies.length, 2);
-  assert.deepEqual(policyGaps(policies), []);
+  assert.deepEqual(policyGaps(policies, { allowLegacyExpression: true }), []);
   const { orgId } = await seedShop(admin.db);
   const { orgId: other } = await seedShop(admin.db);
 
@@ -787,5 +804,124 @@ test("0870 forces managed shipping isolation before activation, preserves it on 
     const read = sql.raw(`select distinct org_id from base.${table}`);
     assert.deepEqual((await roleDb.db.execute(read)).rows, []);
     assert.deepEqual((await withTx(roleDb.db, tx => tx.execute(read), { orgId })).rows, [{ org_id: orgId }]);
+  }
+});
+
+test("base.archway_org_id() helper enforces PG18 catalog posture, InitPlan, malformed UUID 22P02, and single-backend savepoint pooling under NOBYPASSRLS", async (t) => {
+  const admin = await testDatabase("rls_archway_org_id");
+  const { role, roleDb } = await makeAppRole(t, admin, { grantAll: true, max: 1 });
+  await assertRestricted(roleDb.pool, role);
+
+  // 1. Catalog verification: STABLE, SECURITY INVOKER, PARALLEL RESTRICTED, search_path=pg_catalog, COMMENT ON FUNCTION.
+  const { rows: [fn] } = await admin.pool.query<{
+    provolatile: string;
+    prosecdef: boolean;
+    proparallel: string;
+    proconfig: string[];
+    comment: string | null;
+  }>(`
+    select p.provolatile, p.prosecdef, p.proparallel, p.proconfig, obj_description(p.oid, 'pg_proc') as comment
+    from pg_catalog.pg_proc p
+    where p.oid = 'base.archway_org_id()'::regprocedure`);
+  assert.deepEqual(
+    { provolatile: fn.provolatile, prosecdef: fn.prosecdef, proparallel: fn.proparallel, proconfig: fn.proconfig },
+    { provolatile: "s", prosecdef: false, proparallel: "r", proconfig: ["search_path=pg_catalog"] },
+  );
+  assert.ok(fn.comment && fn.comment.length > 10, "base.archway_org_id() must carry a COMMENT ON FUNCTION");
+
+  // 2. Every base.cm__* table (including installed loyalty module tables) carries a non-empty COMMENT ON TABLE.
+  const { rows: undocumented } = await admin.pool.query<{ relname: string }>(`
+    select c.relname
+    from pg_catalog.pg_class c
+    join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = 'base'
+      and c.relkind in ('r', 'p')
+      and starts_with(c.relname, 'cm__')
+      and coalesce(btrim(obj_description(c.oid, 'pg_class')), '') = ''
+    order by c.relname`);
+  assert.deepEqual(undocumented.map((r) => r.relname), []);
+
+  // 3. Re-running db/activation/tenant_rls.sql preserves canonical (SELECT base.archway_org_id()) policies (never downgrades to raw current_setting).
+  await runActivation(admin.url, "tenant_rls.sql");
+  const postReactivation = await inventory(admin.pool);
+  assert.deepEqual(policyGaps(postReactivation), []);
+  for (const table of postReactivation) {
+    for (const p of table.policies) {
+      assert.doesNotMatch(p.using ?? "", /current_setting/i, `${table.name}.${p.name} USING downgraded to raw current_setting`);
+      assert.doesNotMatch(p.check ?? "", /current_setting/i, `${table.name}.${p.name} WITH CHECK downgraded to raw current_setting`);
+    }
+  }
+
+  // 4. Two-org isolation, missing scope denial, malformed UUID 22P02, InitPlan, and single-backend commit/rollback/savepoint pooling.
+  const a = await seedShop(admin.db);
+  const b = await seedShop(admin.db);
+  const client = await roleDb.pool.connect();
+  try {
+    const { rows: [pidRow] } = await client.query<{ pid: number }>("select pg_backend_pid() as pid");
+    const backendPid = pidRow.pid;
+
+    // Missing scope: 0 rows read, insert rejected with 42501.
+    assert.deepEqual((await client.query("select org_id from base.cm__products")).rows, []);
+    await assert.rejects(
+      client.query("insert into base.cm__products (org_id, id, legacy_id, handle, title) values ($1, gen_random_uuid(), 9901, 'unscoped', 'Unscoped')", [a.orgId]),
+      isPolicyViolation,
+    );
+
+    // Malformed UUID in app.org_id raises 22P02 on policy evaluation and on direct helper call.
+    await client.query("begin");
+    await client.query("select set_config('app.org_id', 'not-a-valid-uuid', true)");
+    await assert.rejects(client.query("select base.archway_org_id()"), { code: "22P02" });
+    await client.query("rollback");
+
+    await client.query("begin");
+    await client.query("select set_config('app.org_id', 'not-a-valid-uuid', true)");
+    await assert.rejects(client.query("select org_id from base.cm__products"), { code: "22P02" });
+    await client.query("rollback");
+
+    // EXPLAIN (VERBOSE) under the restricted role confirms InitPlan evaluation of base.archway_org_id().
+    await client.query("begin");
+    await client.query("select set_config('app.org_id', $1, true)", [a.orgId]);
+    const explain = (await client.query<{ "QUERY PLAN": string }>("explain (verbose) select id from base.cm__products")).rows
+      .map((r) => r["QUERY PLAN"]).join("\n");
+    assert.match(explain, /InitPlan/i, `expected InitPlan in EXPLAIN output:\n${explain}`);
+    assert.match(explain, /archway_org_id/i, `expected archway_org_id in EXPLAIN output:\n${explain}`);
+    await client.query("commit");
+
+    // Single-backend savepoint semantics: ROLLBACK TO SAVEPOINT restores outer org; RELEASE SAVEPOINT retains inner org; COMMIT clears scope.
+    await client.query("begin");
+    assert.equal((await client.query<{ pid: number }>("select pg_backend_pid() as pid")).rows[0].pid, backendPid);
+    await client.query("select set_config('app.org_id', $1, true)", [a.orgId]);
+    assert.deepEqual((await client.query("select org_id from base.cm__products")).rows, [{ org_id: a.orgId }]);
+
+    await client.query("savepoint sp_rollback");
+    await client.query("select set_config('app.org_id', $1, true)", [b.orgId]);
+    assert.deepEqual((await client.query("select org_id from base.cm__products")).rows, [{ org_id: b.orgId }]);
+    await client.query("rollback to savepoint sp_rollback");
+    await client.query("release savepoint sp_rollback");
+    assert.equal((await client.query<{ org: string }>("select base.archway_org_id()::text as org")).rows[0].org, a.orgId);
+    assert.deepEqual((await client.query("select org_id from base.cm__products")).rows, [{ org_id: a.orgId }]);
+
+    await client.query("savepoint sp_release");
+    await client.query("select set_config('app.org_id', $1, true)", [b.orgId]);
+    await client.query("release savepoint sp_release");
+    assert.equal((await client.query<{ org: string }>("select base.archway_org_id()::text as org")).rows[0].org, b.orgId);
+    assert.deepEqual((await client.query("select org_id from base.cm__products")).rows, [{ org_id: b.orgId }]);
+    await client.query("commit");
+
+    // After COMMIT on the exact same pooled backend, app.org_id is empty and sees 0 rows.
+    assert.equal((await client.query<{ pid: number }>("select pg_backend_pid() as pid")).rows[0].pid, backendPid);
+    assert.equal((await client.query<{ org: string | null }>("select base.archway_org_id() as org")).rows[0].org, null);
+    assert.deepEqual((await client.query("select org_id from base.cm__products")).rows, []);
+
+    // After ROLLBACK on the exact same pooled backend, app.org_id is also cleared.
+    await client.query("begin");
+    await client.query("select set_config('app.org_id', $1, true)", [a.orgId]);
+    assert.deepEqual((await client.query("select org_id from base.cm__products")).rows, [{ org_id: a.orgId }]);
+    await client.query("rollback");
+    assert.equal((await client.query<{ pid: number }>("select pg_backend_pid() as pid")).rows[0].pid, backendPid);
+    assert.equal((await client.query<{ org: string | null }>("select base.archway_org_id() as org")).rows[0].org, null);
+    assert.deepEqual((await client.query("select org_id from base.cm__products")).rows, []);
+  } finally {
+    client.release();
   }
 });

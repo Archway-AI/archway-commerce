@@ -30,6 +30,21 @@ BEGIN
     END IF;
   END LOOP;
 
+  -- Ensure the PostgreSQL 18 InitPlan RLS helper exists even when activating a pre-0944 fixture.
+  IF to_regprocedure('base.archway_org_id()') IS NULL THEN
+    CREATE FUNCTION base.archway_org_id()
+    RETURNS uuid
+    LANGUAGE sql
+    STABLE
+    SECURITY INVOKER
+    PARALLEL RESTRICTED
+    SET search_path = pg_catalog
+    AS $fn$
+      SELECT nullif(pg_catalog.current_setting('app.org_id', true), '')::uuid;
+    $fn$;
+    GRANT EXECUTE ON FUNCTION base.archway_org_id() TO PUBLIC;
+  END IF;
+
   FOREACH name IN ARRAY tenant_tables LOOP
     EXECUTE format('LOCK TABLE ONLY base.%I IN ACCESS EXCLUSIVE MODE NOWAIT', name);
   END LOOP;
@@ -40,13 +55,13 @@ BEGIN
     EXECUTE format('DROP POLICY IF EXISTS tenant_org ON base.%I', name);
     EXECUTE format($policy$
       CREATE POLICY tenant_org ON base.%I
-        USING (org_id = (SELECT nullif(current_setting('app.org_id', true), '')::uuid))
-        WITH CHECK (org_id = (SELECT nullif(current_setting('app.org_id', true), '')::uuid))
+        USING (org_id = (SELECT base.archway_org_id()))
+        WITH CHECK (org_id = (SELECT base.archway_org_id()))
     $policy$, name);
   END LOOP;
 
   -- The platform app catalogue (db/0846) has no org_id, so the loop above never selects it: every session reads it, only a session bound to the
-  -- platform org inserts or updates it, and nothing deletes it. The policies are those 0846 creates when it runs after activation.
+  -- platform org inserts or updates it, and nothing deletes it.
   IF to_regclass('base.cm__platform_apps') IS NOT NULL THEN
     LOCK TABLE ONLY base.cm__platform_apps IN ACCESS EXCLUSIVE MODE NOWAIT;
     ALTER TABLE ONLY base.cm__platform_apps ENABLE ROW LEVEL SECURITY;
@@ -56,9 +71,9 @@ BEGIN
     DROP POLICY IF EXISTS platform_apps_update ON base.cm__platform_apps;
     CREATE POLICY platform_apps_read ON base.cm__platform_apps FOR SELECT USING (true);
     CREATE POLICY platform_apps_write ON base.cm__platform_apps FOR INSERT
-      WITH CHECK ((SELECT nullif(current_setting('app.org_id', true), '')::uuid) = '00000000-0000-8000-8000-000000000001'::uuid);
+      WITH CHECK ((SELECT base.archway_org_id()) = '00000000-0000-8000-8000-000000000001'::uuid);
     CREATE POLICY platform_apps_update ON base.cm__platform_apps FOR UPDATE USING (true)
-      WITH CHECK ((SELECT nullif(current_setting('app.org_id', true), '')::uuid) = '00000000-0000-8000-8000-000000000001'::uuid);
+      WITH CHECK ((SELECT base.archway_org_id()) = '00000000-0000-8000-8000-000000000001'::uuid);
   END IF;
 END;
 $activation$;

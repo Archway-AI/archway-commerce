@@ -1,21 +1,25 @@
 # Self-host Archway Commerce
 
-Use Docker Engine with BuildKit and Docker Compose v2 to run Archway Commerce on one host. The stack has four services.
+Use Docker Engine with BuildKit and Docker Compose v2 to run Archway Commerce on one host. The stack has five services (four long-running plus the one-shot `db-init` bootstrapper).
 
 | Service | Purpose | Address on the host |
 | --- | --- | --- |
 | `db` | PostgreSQL 18 with a persistent volume | None |
-| `app` | Commerce engine | `http://127.0.0.1:4318` |
+| `db-init` | One-shot migrator & least-privilege bootstrapper (runs as `postgres`, forces tenant RLS, provisions `commerce_app`, revokes `PUBLIC`) | None |
+| `app` | Commerce engine (connects as `NOSUPERUSER NOBYPASSRLS` `commerce_app` with `ARCHWAY_REQUIRE_TENANT_RLS=1`) | `http://127.0.0.1:4318` |
 | `admin` | Merchant admin app | `http://127.0.0.1:3713` |
 | `cron` | Scheduler for the engine's jobs. It uses the engine image. | None |
 
 ## Run the demo
 
-Follow the [quickstart](../README.md#quickstart) in a fresh checkout. It sets up `.env`, migrates and seeds the database, starts all four services, and signs in to the admin app.
+Follow the [quickstart](../README.md#quickstart-5-minutes) in a fresh checkout. It sets up `.env`, bootstraps least-privilege PostgreSQL 18 with forced RLS, seeds the demo shop, starts all services, and signs in to the admin app. See [Database Architecture](database.md) for the complete role and privilege manifest.
 
 | Compose setting | Purpose |
 | --- | --- |
-| `POSTGRES_PASSWORD` | Database password. The quickstart uses hex so the value can go in the database URL without escaping. |
+| `POSTGRES_PASSWORD` | Owner/migrator database password used by `db` and `db-init`. Use hex so the value can go in the database URL without escaping. |
+| `POSTGRES_APP_USER` | Least-privilege `NOSUPERUSER NOBYPASSRLS` runtime database login provisioned by `db-init`. Defaults to `commerce_app`. |
+| `POSTGRES_APP_PASSWORD` | Separate database password for `POSTGRES_APP_USER` used by `app`. Never reuse `POSTGRES_PASSWORD`. |
+| `ARCHWAY_REQUIRE_TENANT_RLS` | Startup posture check refusing superuser or `BYPASSRLS` logins and unforced tenant tables. Defaults to `1`. |
 | `ARCHWAY_ADMIN_TOKEN` | Shared bearer token for Admin REST reads. Keep it private. |
 | `ARCHWAY_ADMIN_TOKEN_ORG` | Shop UUID that scopes the shared token. The quickstart uses the seeded demo shop UUID. |
 | `CRON_SECRET` | Bearer secret that the scheduler sends to the engine. Use printable characters without spaces or commas. |
@@ -27,18 +31,18 @@ The [engine](../Dockerfile) and [admin](../apps/admin/Dockerfile) images use `no
 
 ### Add the new services to an existing `.env`
 
-An `.env` from the earlier two-service quickstart still runs the database and engine. The scheduler exits and restarts until `CRON_SECRET` is set, and the admin app refuses sign-ins until `ADMIN_SESSION_SECRET` is set. Add both once, then build the images, apply new migrations, and start the stack.
+An `.env` from an earlier quickstart needs `POSTGRES_APP_PASSWORD`, `CRON_SECRET`, and `ADMIN_SESSION_SECRET`. Add any missing values once, rebuild, run `db-init` (which applies new migrations, activates forced tenant RLS, and provisions `commerce_app`), and start the stack.
 
 ```sh
-printf 'CRON_SECRET=%s\nADMIN_SESSION_SECRET=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" >> .env
+printf 'POSTGRES_APP_PASSWORD=%s\nCRON_SECRET=%s\nADMIN_SESSION_SECRET=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" >> .env
 docker compose build
-docker compose run --rm app node scripts/db-migrate-remote.ts --expect-db commerce --expect-host db
+docker compose run --rm --no-deps db-init
 docker compose up -d --wait
 ```
 
 ## Migrate and seed
 
-Run the quickstart's migration command with the new image before starting an upgraded engine. The runner records each core and module migration. The migration role needs permission to apply the SQL and needs `BYPASSRLS` or superuser privileges for migrations that touch rows protected by forced row-level security. The quickstart uses the PostgreSQL image's `postgres` superuser for the demo. See the [migration runner details](migrations.md#apply-migrations).
+`db-init` runs [`scripts/db-bootstrap-runtime.ts`](../scripts/db-bootstrap-runtime.ts) automatically before `app` starts (and on every upgrade). It connects as the owner role (`postgres`) to apply core and installed module migrations through the SHA-256 ledger, forces tenant row-level security (`db/activation/tenant_rls.sql`), provisions or reconciles the `NOSUPERUSER NOBYPASSRLS` runtime login (`commerce_app`), grants runtime privileges (`db/activation/grant_app_role.sql`), and revokes `PUBLIC` access (`db/activation/revoke_public_lookups.sql`). The `app` container never receives `POSTGRES_PASSWORD` and boots with `ARCHWAY_REQUIRE_TENANT_RLS=1`. See the [migration runner details](migrations.md#apply-migrations) and [Database Architecture](database.md).
 
 Run the seed only on a demo database. Rerunning it can overwrite demo catalog edits. For an offline seed, pass `MOCKSHOP_SNAPSHOT` as an environment variable to the seed container and mount a saved snapshot file at that path. The [test guide](testing.md#template-databases) describes the same snapshot setting.
 
@@ -111,11 +115,11 @@ Each `v*` release tag publishes `linux/amd64` images to `ghcr.io/archway-ai/arch
 To run the stack without building from source, use [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart-5-minutes). Optionally set `ARCHWAY_IMAGE_TAG` in `.env` to pin a specific release tag or digest.
 
 ```sh
-docker compose -f docker-compose.prebuilt.yml up -d --wait db
 docker compose -f docker-compose.prebuilt.yml pull app admin
-docker compose -f docker-compose.prebuilt.yml run --rm app node scripts/db-migrate-remote.ts --expect-db commerce --expect-host db
-docker compose -f docker-compose.prebuilt.yml run --rm app node scripts/seed-mockshop.ts
-docker compose -f docker-compose.prebuilt.yml run --rm app node scripts/gov-keys.ts create \
+docker compose -f docker-compose.prebuilt.yml up -d --wait db
+docker compose -f docker-compose.prebuilt.yml run --rm --no-deps db-init
+docker compose -f docker-compose.prebuilt.yml run --rm --no-deps app node scripts/seed-mockshop.ts
+docker compose -f docker-compose.prebuilt.yml run --rm --no-deps app node scripts/gov-keys.ts create \
   --org 00000000-0000-4000-8000-000000000001 \
   --kind person --role owner --display "Demo Owner"
 docker compose -f docker-compose.prebuilt.yml up -d --wait

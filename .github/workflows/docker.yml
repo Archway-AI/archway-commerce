@@ -10,10 +10,15 @@ on:
       - NOTICE
       - THIRD_PARTY_NOTICES.md
       - docker-compose.yml
+      - docker-compose.prebuilt.yml
       - .dockerignore
+      - db/activation/**
+      - scripts/db-bootstrap-runtime.ts
       - scripts/docker-cron.ts
       - scripts/gov-keys.ts
       - scripts/seed-mockshop.ts
+      - src/db/app-role-grant.ts
+      - src/db/org-scope.ts
       - vercel.json
       - package.json
       - pnpm-lock.yaml
@@ -51,40 +56,59 @@ jobs:
 
       - name: Generate credentials for this run
         run: |
-          for name in POSTGRES_PASSWORD ARCHWAY_ADMIN_TOKEN CRON_SECRET ADMIN_SESSION_SECRET; do
+          for name in POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ARCHWAY_ADMIN_TOKEN CRON_SECRET ADMIN_SESSION_SECRET; do
             value=$(openssl rand -hex 32)
             echo "::add-mask::$value"
             echo "$name=$value" >> "$GITHUB_ENV"
           done
           echo "ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001" >> "$GITHUB_ENV"
 
-      - name: Validate the Compose file
-        run: docker compose config --quiet
+      - name: Validate the Compose files
+        run: |
+          docker compose config --quiet
+          docker compose -f docker-compose.prebuilt.yml config --quiet
 
       - name: Build the engine and admin images
         env:
           DOCKER_BUILDKIT: "1"
         run: docker compose build app admin
 
-      - name: Migrate the database
+      - name: Bootstrap database with least-privilege runtime role and forced RLS
         run: |
           for service in app admin; do
             docker compose run --rm --no-deps -T "$service" sh -ec 'test -s LICENSE && test -s NOTICE && test -s THIRD_PARTY_NOTICES.md'
           done
           docker compose up -d --wait --wait-timeout 120 db
-          docker compose run --rm --no-deps app node scripts/db-migrate-remote.ts --expect-db commerce --expect-host db
+          docker compose run --rm --no-deps -T db-init
+          # Confirm the runtime login is NOSUPERUSER NOBYPASSRLS, forced RLS is active, and PUBLIC cannot call pre-org lookups.
+          posture=$(docker compose exec -T db psql -XAt -U postgres -d commerce -c "
+            select r.rolsuper, r.rolbypassrls,
+                   (select c.relrowsecurity and c.relforcerowsecurity from pg_class c where c.oid = 'base.cm__orders'::regclass),
+                   has_function_privilege('public', 'base.cm_preorg_domain(text)', 'EXECUTE'),
+                   has_table_privilege('commerce_app', 'base.cm__schema_migrations', 'INSERT')
+            from pg_roles r where r.rolname = 'commerce_app'")
+          echo "runtime posture: $posture"
+          test "$posture" = "f|f|t|f|f"
 
-      - name: Seed the quickstart shop
-        run: docker compose run --rm --no-deps app node scripts/seed-mockshop.ts
+      - name: Seed the quickstart shop as the least-privilege runtime role
+        run: docker compose run --rm --no-deps -T app node scripts/seed-mockshop.ts
 
       - name: Start the stack
         run: docker compose up -d --wait --wait-timeout 180
 
-      - name: Check the engine and the admin app
+      - name: Check the engine, tenant isolation, and the admin app
         run: |
           test "$(curl -fsS http://127.0.0.1:4318/health)" = '{"ok":true}'
           test "$(curl -fsS http://127.0.0.1:3713/api/health)" = '{"ok":true}'
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3713/sign-in)" = 200
+          # Tenant-scoped read through the engine running as commerce_app (ARCHWAY_REQUIRE_TENANT_RLS=1).
+          curl -fsS -H "Authorization: Bearer $ARCHWAY_ADMIN_TOKEN" \
+            "http://127.0.0.1:4318/admin/v1/orgs/$ARCHWAY_ADMIN_TOKEN_ORG/products?limit=1" | jq -e '.products | length == 1'
+          # Negative check directly as commerce_app without app.org_id: 0 rows visible and insert rejected (42501).
+          unscoped=$(docker compose exec -T -e PGPASSWORD="$POSTGRES_APP_PASSWORD" db psql -XAt -U commerce_app -d commerce -c "select count(*) from base.cm__products")
+          test "$unscoped" = "0"
+          ! docker compose exec -T -e PGPASSWORD="$POSTGRES_APP_PASSWORD" db psql -XAt -v ON_ERROR_STOP=1 -U commerce_app -d commerce -c \
+            "insert into base.cm__products (org_id, id, legacy_id, handle, title) values ('$ARCHWAY_ADMIN_TOKEN_ORG', gen_random_uuid(), 999999, 'rls-probe', 'Probe')"
 
       - name: Sign in with a new demo owner key
         run: |
