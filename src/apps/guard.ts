@@ -88,7 +88,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   Customer: CUSTOMERS, CustomerEmailAddress: CUSTOMERS, CustomerPhoneNumber: CUSTOMERS, CustomerEmailMarketingConsentState: CUSTOMERS,
   // orders
   AbandonedCheckout: ORDERS, AbandonedCheckoutLineItem: ORDERS, AbandonedCheckoutLineItemComponent: ORDERS,
-  Order: ORDERS, LineItem: ORDERS, LineItemGroup: ORDERS, OrderTransaction: ORDERS, Refund: ORDERS, RefundLineItem: ORDERS, RefundShippingLine: ORDERS, ShippingLine: ORDERS, OrderAdjustment: ORDERS,
+  Order: ORDERS, LineItem: ORDERS, LineItemGroup: ORDERS, OrderTransaction: ORDERS, TenderTransaction: ORDERS, Refund: ORDERS, RefundLineItem: ORDERS, RefundShippingLine: ORDERS, ShippingLine: ORDERS, OrderAdjustment: ORDERS,
   ReturnPolicyProfile: ["read_legal_policies"], ReturnPoliciesReturnRules: ["read_legal_policies"],
   CalculatedOrder: ORDER_EDITS, CalculatedLineItem: ORDER_EDITS, CalculatedShippingLine: ORDER_EDITS,
   CalculatedManualDiscountApplication: ORDER_EDITS, OrderEditSession: ORDER_EDITS, CalculatedDiscountApplication: ORDER_EDITS, OrderStagedChangeAddLineItemDiscount: ORDER_EDITS,
@@ -164,6 +164,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   SellingPlanGroupUserError: OPEN,
   // customer payment methods (CORE-SUB-1)
   PaymentTerms: ["read_payment_terms"], PaymentSchedule: ["read_payment_terms"], PaymentTermsTemplate: OPEN,
+  PaymentReminderSendUserError: OPEN,
   PaymentTermsCreateUserError: OPEN, PaymentTermsUpdateUserError: OPEN, PaymentTermsDeleteUserError: OPEN,
   WebPixel: ["read_pixels"], ErrorsWebPixelUserError: OPEN,
   CustomerPaymentMethod: PAYMENT_METHODS, CustomerCreditCard: PAYMENT_METHODS, PaymentMandateResource: PAYMENT_METHODS,
@@ -247,6 +248,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   publishablePublish: ["write_publications"], publishableUnpublish: ["write_publications"],
   priceListFixedPricesByProductUpdate: ["write_products"],
   priceListFixedPricesAdd: ["write_products"], priceListFixedPricesDelete: ["write_products"], priceListFixedPricesUpdate: ["write_products"],
+  paymentReminderSend: ["write_orders"],
   paymentTermsCreate: ["write_payment_terms"], paymentTermsUpdate: ["write_payment_terms"], paymentTermsDelete: ["write_payment_terms"],
   webPixelCreate: ["write_pixels"], webPixelUpdate: ["write_pixels"], webPixelDelete: ["write_pixels"],
   backupRegionUpdate: ["write_markets"],

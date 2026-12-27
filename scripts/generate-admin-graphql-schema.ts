@@ -60,7 +60,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ShopPolicy: ["id", "body", "createdAt", "title", "translations", "updatedAt", "url", "type"],
   QueryRoot: [
     ...abandonedFields.QueryRoot,
-    "customerPaymentMethod", "webPixel", "paymentTermsTemplates",
+    "customerPaymentMethod", "webPixel", "paymentTermsTemplates", "tenderTransactions",
     "files",
     "automaticDiscountSavedSearches", "codeDiscountSavedSearches", "collectionSavedSearches", "discountRedeemCodeSavedSearches",
     "draftOrderSavedSearches", "fileSavedSearches", "orderSavedSearches", "productSavedSearches", "urlRedirectSavedSearches",
@@ -123,7 +123,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Translation: ["key", "locale", "market", "outdated", "updatedAt", "value"],
   Mutation: [
     "orderCapture", "transactionVoid",
-    "paymentTermsCreate", "paymentTermsUpdate", "paymentTermsDelete",
+    "paymentTermsCreate", "paymentTermsUpdate", "paymentTermsDelete", "paymentReminderSend",
     "webPixelCreate", "webPixelUpdate", "webPixelDelete",
     "customerEmailMarketingConsentUpdate", "customerSmsMarketingConsentUpdate", "customerPaymentMethodSendUpdateEmail",
     "fileCreate", "fileUpdate", "fileDelete",
@@ -281,6 +281,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "totalDiscountSet", "customAttributes", "lineItemGroup",
   ],
   LineItemGroup: ["id", "title", "quantity", "productId", "variantId", "variantSku", "customAttributes"],
+  TenderTransaction: ["amount", "createdAt", "id", "order", "paymentMethod", "processedAt", "remoteReference", "test"],
   OrderTransaction: [
     "authorizationExpiresAt", "manualPaymentGateway", "manuallyCapturable", "multiCapturable", "totalUnsettledSet", "paymentId",
     "id", "kind", "status", "gateway", "formattedGateway", "amountSet",
@@ -321,6 +322,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   PaymentTermsTemplate: ["id", "name", "translatedName", "description", "paymentTermsType", "dueInDays"],
   PaymentTerms: ["id", "paymentTermsName", "translatedName", "paymentTermsType", "dueInDays", "due", "overdue", "order", "draftOrder", "paymentSchedules"],
   PaymentSchedule: ["id", "paymentTerms", "createdAt", "issuedAt", "dueAt", "completedAt", "due", "balanceDue", "totalBalance"],
+  PaymentReminderSendPayload: ["success", "userErrors"],
+  PaymentReminderSendUserError: ["code", "field", "message"],
   PaymentTermsCreatePayload: ["paymentTerms", "userErrors"],
   PaymentTermsUpdatePayload: ["paymentTerms", "userErrors"],
   PaymentTermsDeletePayload: ["deletedId", "userErrors"],
@@ -607,7 +610,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   }
   const transferErrorCodes = transferFields.Mutation.map((name) => name[0].toUpperCase() + name.slice(1) + "UserErrorCode");
   for (const enumName of [
-    "PaymentTermsCreateUserErrorCode", "PaymentTermsUpdateUserErrorCode", "PaymentTermsDeleteUserErrorCode",
+    "PaymentTermsCreateUserErrorCode", "PaymentTermsUpdateUserErrorCode", "PaymentTermsDeleteUserErrorCode", "PaymentReminderSendUserErrorCode",
     "SubscriptionBillingCycleBulkUserErrorCode",
     "ErrorsWebPixelUserErrorCode", "CustomerEmailMarketingConsentUpdateUserErrorCode", "CustomerSmsMarketingConsentErrorCode",
     ...transferErrorCodes, "MarketUserErrorCode", "PriceListPriceUserErrorCode", "PriceListFixedPricesByProductBulkUpdateUserErrorCode", "ChannelUpdateUserErrorCode", "PublicationUserErrorCode",

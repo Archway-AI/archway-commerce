@@ -76,7 +76,7 @@ import {
 import { customerVars, httpLink, orderCustomer, renderTriggeredNotification } from "../notifications/deliver-hook.ts";
 import { displayOrderName } from "../orders/name.ts";
 import { minorAsNumber } from "../money/money.ts";
-import { outstandingOf, paymentLinkOf } from "./notice-queue.ts";
+import { paymentLinkOf, reminderBalance } from "./notice-queue.ts";
 import type { DeliveredRender, Delivery, LocalFulfillmentHandle } from "../notifications/deliver-hook.ts";
 import { deliveryMethodOf } from "../fulfillment/orders.ts";
 import { deliveryInstructions } from "../fulfillment/local-delivery.ts";
@@ -369,12 +369,14 @@ async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed): Promise<
         if (!statusUrl) throw new Skip("no status link is available (the customer secret is unset)");
         return finish(order.email, await renderTriggeredNotification(db, orgId, "order_link", { name, order_status_url: statusUrl }, { ...at, customer }, { ...opts, currency: order.currency }));
       }
-      const outstanding = outstandingOf(order);
-      if (outstanding <= 0n) throw new Skip("the order has no payment outstanding");
-      const url = httpLink(await paymentLinkOf(db, orgId, order.id)) || statusUrl || "";
+      const scheduleId = payload.payment_schedule_id === undefined ? undefined : text(payload.payment_schedule_id);
+      const balance = await reminderBalance(db, order, scheduleId);
+      if (!balance) throw new Skip("the order has no payment outstanding");
+      const url = httpLink(balance.paymentUrl ?? await paymentLinkOf(db, orgId, order.id)) || statusUrl || "";
       return finish(order.email, await renderTriggeredNotification(db, orgId, "payment_reminder", {
         name, order: { name, order_number: order.number, currency: order.currency },
-        outstanding_amount: minorAsNumber(outstanding), invoice: { url, due_date: "", overdue: false },
+        outstanding_amount: minorAsNumber(balance.amount),
+        invoice: { url, due_date: balance.dueAt?.slice(0, 10) ?? "", overdue: !!balance.dueAt && Date.parse(balance.dueAt) < Date.now() },
       }, { ...at, customer }, { ...opts, currency: order.currency }));
     }
     case "gift_cards/receipt": {

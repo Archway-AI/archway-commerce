@@ -7628,6 +7628,7 @@ type Mutation {
   pageCreate(page: PageCreateInput!): PageCreatePayload
   pageDelete(id: ID!): PageDeletePayload
   pageUpdate(id: ID!, page: PageUpdateInput!): PageUpdatePayload
+  paymentReminderSend(paymentScheduleId: ID!): PaymentReminderSendPayload
   paymentTermsCreate(referenceId: ID!, paymentTermsAttributes: PaymentTermsCreateInput!): PaymentTermsCreatePayload
   paymentTermsDelete(input: PaymentTermsDeleteInput!): PaymentTermsDeletePayload
   paymentTermsUpdate(input: PaymentTermsUpdateInput!): PaymentTermsUpdatePayload
@@ -8372,6 +8373,23 @@ type PaymentMandateResourceConnection {
 type PaymentMandateResourceEdge {
   cursor: String!
   node: PaymentMandateResource!
+}
+
+type PaymentReminderSendPayload {
+  success: Boolean
+  userErrors: [PaymentReminderSendUserError!]!
+}
+
+type PaymentReminderSendUserError {
+  code: PaymentReminderSendUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PaymentReminderSendUserErrorCode {
+  PAYMENT_REMINDER_SEND_UNSUCCESSFUL
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type PaymentSchedule implements Node {
@@ -9681,6 +9699,7 @@ type QueryRoot {
   subscriptionContract(id: ID!): SubscriptionContract
   subscriptionContracts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SubscriptionContractsSortKeys = CREATED_AT, query: String): SubscriptionContractConnection!
   subscriptionDraft(id: ID!): SubscriptionDraft @deprecated
+  tenderTransactions(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): TenderTransactionConnection!
   translatableResource(resourceId: ID!): TranslatableResource
   translatableResources(resourceType: TranslatableResourceType!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): TranslatableResourceConnection!
   translatableResourcesByIds(resourceIds: [ID!]!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): TranslatableResourceConnection!
@@ -11900,6 +11919,28 @@ enum TaxExemption {
   US_WI_RESELLER_EXEMPTION
   US_WY_RESELLER_EXEMPTION
   US_DC_RESELLER_EXEMPTION
+}
+
+type TenderTransaction implements Node {
+  amount: MoneyV2!
+  createdAt: DateTime!
+  id: ID!
+  order: Order
+  paymentMethod: String
+  processedAt: DateTime
+  remoteReference: String
+  test: Boolean!
+}
+
+type TenderTransactionConnection {
+  edges: [TenderTransactionEdge!]!
+  nodes: [TenderTransaction!]!
+  pageInfo: PageInfo!
+}
+
+type TenderTransactionEdge {
+  cursor: String!
+  node: TenderTransaction!
 }
 
 type TransactionVoidPayload {

@@ -104,16 +104,19 @@ export async function paymentTermsNode(ctx: AdminGraphqlCtx, type: string, rawId
   }
   const key = parseTypedGid(rawId, type);
   if (key?.kind !== "uuid" || !canReadOrder(ctx)) return null;
-  let order = await manualOrder(ctx, key.id);
-  if (!order) {
-    const [row] = await ctx.db.select({ orderId: orderPaymentSchedules.orderId }).from(orderPaymentSchedules)
-      .where(and(eq(orderPaymentSchedules.orgId, ctx.orgId), eq(orderPaymentSchedules.id, key.id)));
-    if (row) order = await findOrderByGid(ctx, adminGid("Order", row.orderId));
-  }
+  const order = await findPaymentScheduleOrder(ctx, key.id);
   if (!order) return null;
   const nodes = await orderPaymentTerms(ctx, order);
   if (nodes?.terms.id !== adminGid("PaymentTerms", key.id)) return null;
   return type === "PaymentTerms" ? nodes.terms : nodes.schedule;
+}
+
+export async function findPaymentScheduleOrder(ctx: AdminGraphqlCtx, scheduleId: string) {
+  const manual = await manualOrder(ctx, scheduleId);
+  if (manual) return manual;
+  const [row] = await ctx.db.select({ orderId: orderPaymentSchedules.orderId }).from(orderPaymentSchedules)
+    .where(and(eq(orderPaymentSchedules.orgId, ctx.orgId), eq(orderPaymentSchedules.id, scheduleId)));
+  return row ? findOrderByGid(ctx, adminGid("Order", row.orderId)) : null;
 }
 
 const failureCodes = {

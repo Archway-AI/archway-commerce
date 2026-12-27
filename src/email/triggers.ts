@@ -11,6 +11,9 @@ import { and, desc, eq, isNull } from "drizzle-orm";
 import type { Hono } from "hono";
 import { UserError, assertKnownKeys } from "../admin/input.ts";
 import type { AdminKit } from "../admin/kit.ts";
+import { ordersCutoff } from "../apps/guard.ts";
+import { installationGrant } from "../apps/installation-grant.ts";
+import { expand, satisfies } from "../apps/scopes.ts";
 import type { Write } from "../content/executors.ts";
 import type { Executor, Executors } from "../governance/run.ts";
 import type { Params } from "../governance/port.ts";
@@ -18,7 +21,7 @@ import type { Tx } from "../db/client.ts";
 import { customerPaymentMethods, customers, orders } from "../db/schema.ts";
 import type { EmailDeps } from "./config.ts";
 import { deliverEmailsInBackground } from "./deliver.ts";
-import { outstandingOf, queueNotice } from "./notice-queue.ts";
+import { queueNotice, reminderBalance } from "./notice-queue.ts";
 
 const MAX_SUBJECT = 200;
 const MAX_MESSAGE = 5000;
@@ -61,11 +64,28 @@ export const emailTriggerExecutors = (write: Write, email?: EmailDeps): Executor
       const queued = await queueNotice(tx, orgId, "orders/link_sent", { id: String(order.legacyId), order_id: String(order.legacyId) });
       return { queued: true, notificationId: queued };
     })),
-    "cm.order.send_payment_reminder": kicked(write(200, async (tx, orgId, p: Params) => {
-      const order = await orderOf(tx, orgId, String(p.id));
+    "cm.order.send_payment_reminder": kicked(write(200, async (tx, orgId, p: Params, _requestId, requester) => {
+      let cutoff: Date | null = null;
+      if (requester.app) {
+        const grant = await installationGrant(tx, orgId, requester.app.appId, true);
+        if (!grant || grant.id !== requester.app.installationId) throw new UserError(403, "The requesting app is no longer installed.");
+        const scopes = expand(grant.scopes);
+        if (!satisfies(scopes, ["write_orders"])) throw new UserError(403, "The app no longer has order write access.");
+        cutoff = ordersCutoff({ app: { scopes } });
+      }
+      const [order] = await tx.select().from(orders)
+        .where(and(eq(orders.orgId, orgId), eq(orders.id, String(p.id)))).for("update");
+      if (!order || (cutoff && order.createdAt < cutoff)) throw new UserError(404, "Order not found");
       if (!order.email) throw new UserError(409, "The order has no email address");
-      if (outstandingOf(order) <= 0n) throw new UserError(409, "The order has no payment outstanding");
-      const queued = await queueNotice(tx, orgId, "orders/payment_reminder", { id: String(order.legacyId), order_id: String(order.legacyId) });
+      const scheduleId = p.scheduleId === undefined ? undefined : String(p.scheduleId);
+      const balance = await reminderBalance(tx, order, scheduleId);
+      if (!balance) throw new UserError(409, "The order has no payment outstanding");
+      if (scheduleId !== undefined && (order.version !== p.expectedVersion || balance.revision !== p.expectedRevision)) {
+        throw new UserError(409, "The order or payment schedule changed. Reload the order.");
+      }
+      const queued = await queueNotice(tx, orgId, "orders/payment_reminder", {
+        id: String(order.legacyId), order_id: String(order.legacyId), ...(scheduleId && { payment_schedule_id: scheduleId }),
+      });
       return { queued: true, notificationId: queued };
     })),
     "cm.customer.contact": kicked(write(200, async (tx, orgId, p: Params, _requestId, requester) => {

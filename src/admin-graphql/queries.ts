@@ -2,6 +2,7 @@
 // Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
 import { paymentGatewayNames } from "../orders/payment-details.ts";
+import { tenderNode } from "./tender.ts";
 import { orderPaymentTerms, paymentTermsNode } from "./payment-terms.ts";
 import { webPixelNode } from "./web-pixels.ts";
 import { savedMethodNode } from "./saved-methods.ts";
@@ -1688,6 +1689,7 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "ProductVariant": return variantById(ctx, rawId);
     case "Collection": { const c = await findCollectionByGid(ctx, rawId); return c ? collectionNode(ctx, c) : null; }
     case "Order": { const o = await findOrderByGid(ctx, rawId); return o ? orderNode(ctx, o) : null; }
+    case "TenderTransaction": return tenderNode(ctx, rawId);
     case "OrderTransaction": {
       const t = await findOrderTransactionByGid(ctx, rawId);
       if (!t) return null;
