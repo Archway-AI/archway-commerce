@@ -436,7 +436,7 @@ describe("Shopify-compatible Wasm discount functions end-to-end", () => {
       assert.equal("wasmBytes" in fn, false);
       assert.equal("wasmBase64" in fn, false);
 
-      // Verify governance recorded L2 execution by the agent.
+      // Verify the governed install made by the owner.
       const govRows = await t.db
         .select()
         .from(govRequests)
@@ -449,6 +449,8 @@ describe("Shopify-compatible Wasm discount functions end-to-end", () => {
       assert.equal(listed.status, 200);
       assert.equal(listed.json.functions.length, 1);
       assert.equal("wasmBytes" in listed.json.functions[0], false);
+      assert.equal(listed.json.functions[0].description, null);
+      assert.equal(listed.json.functions[0].ui, null);
 
       const fetched = await adminCall("GET", `/functions/${fn.id}`, staffKey);
       assert.equal(fetched.status, 200);

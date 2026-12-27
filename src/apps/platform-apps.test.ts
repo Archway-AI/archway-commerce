@@ -11,6 +11,7 @@ import { withTx } from "../db/client.ts";
 import { assertRestricted, grantAppRole, restrictedConnection } from "../db/rls-test-support.ts";
 import { deliverWebhooks, settleWebhookDeliveries } from "../events/webhooks.ts";
 import type { EventsConfig } from "../events/webhooks.ts";
+import { staticOutputWasm } from "../functions/test-support.ts";
 import { setLogSink } from "../ops/log.ts";
 import { createShopApp } from "../server.ts";
 import { clientSecretOf, platformClientSecretOf } from "./secrets.ts";
@@ -379,6 +380,44 @@ describe("platform apps (GR-19): one registration, many shops, one shared secret
     assert.equal(gql.status, 200);
     const uninstalled = ((await gql.json()) as Json).data.appUninstall;
     assert.deepEqual(uninstalled, { app: { apiKey: platformApp.clientId }, userErrors: [] }, JSON.stringify(uninstalled));
+  });
+
+  test("existing Function links follow the installed grant when the catalogue changes", async () => {
+    const handle = "rule-editor";
+    const appUrl = "https://rules.example/app";
+    const made = await platform("POST", "/apps", { handle, title: "Rule editor", appUrl, scopes: ["write_validations"] });
+    assert.equal(made.status, 201);
+    const install = await platform("POST", `/shops/${shopC.orgId}/apps/${handle}/install`, {});
+    assert.equal(install.status, 200);
+    const { appId } = install.json;
+    const deploy = await owner(shopC, "POST", "/functions", {
+      appId, handle: "minimum", title: "Minimum spend", target: "cart.validations.generate.run",
+      inputQuery: "query { cart { lines { id } } }",
+      wasmBase64: Buffer.from(staticOutputWasm('{"operations":[]}')).toString("base64"),
+      ui: { paths: { create: "/new", details: "/edit/:id" } },
+    });
+    assert.equal(deploy.status, 201);
+    const result = await app.request("/admin/api/2026-10/graphql.json", {
+      method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": install.json.accessToken },
+      body: JSON.stringify({ query: 'mutation { validationCreate(validation:{functionHandle:"minimum"}){ validation{id} userErrors{message} } }' }),
+    });
+    const created = ((await result.json()) as Json).data.validationCreate;
+    assert.deepEqual(created.userErrors, []);
+    const read = async () => (await owner(shopC, "GET", "/apps/" + appId)).json.app.functionSettings;
+    const original = await read();
+    assert.equal(original[0].owners[0].detailsUrl, appUrl + "/edit/" + created.validation.id.split("/").at(-1));
+    const change = async (input: Json) => {
+      const path = "/apps/" + handle;
+      const expectedVersion = (await platform("GET", path)).json.app.version;
+      assert.equal((await platform("PATCH", path, { expectedVersion, ...input })).status, 200);
+    };
+    await change({ appUrl: "https://replacement.example/" });
+    assert.deepEqual(await read(), [], "a changed destination needs a synchronized installation");
+    await change({ appUrl, scopes: ["read_products"] });
+    const pendingConsent = await read();
+    assert.equal((await platform("POST", "/apps/" + handle + "/disable")).status, 200);
+    const disabled = await read();
+    assert.deepEqual({ pendingConsent, disabled }, { pendingConsent: original, disabled: original });
   });
 
   test("shop installs and OAuth consent honor the current platform registration after uninstall", async () => {

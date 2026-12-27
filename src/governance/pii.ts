@@ -225,7 +225,7 @@ const NOTIFICATION_PRIVATE = new Set(["subject", "body", "changedBy", "updatedBy
  * (notifications/copy.ts), whose object keeps its keys with each value null, and the checkout theme's email notes (checkout/theme.ts). */
 const SHOP_MAIL_WORDS = new Set(["emailHeaderNote", "emailFooterNote", "emailMarketingLabel", "smsMarketingLabel"]);
 const blankCopy = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).map((k) => [k, null])) : null);
-const FUNCTION_PRIVATE = new Set(["title", "apiVersion", "exportName", "inputQuery", "configuration"]);
+const FUNCTION_PRIVATE = new Set(["title", "description", "ui", "apiVersion", "exportName", "inputQuery", "configuration"]);
 
 /** `value` with every personal field set to null, at any depth. */
 export function redactPersonal(value: unknown, holder = ""): unknown {

@@ -41,7 +41,7 @@ export async function functionSettings(db: Db, app: AppRow, installationId: stri
   // exactly one target, so only one registration table can contribute rows.
   const rows = await withOrg(app.orgId, () => db.select({
     id: fn.id, title: fn.title, apiType: fn.apiType, description: fn.description, ui: fn.ui,
-    target: fn.target, scopes: live.grantedScopes, platformScopes: platformApps.requestedScopes,
+    target: fn.target, scopes: live.grantedScopes,
     delivery: { id: deliveryCustomizations.id, title: deliveryCustomizations.title },
     payment: { id: paymentCustomizations.id, title: paymentCustomizations.title },
     validation: { id: cartValidations.id, title: cartValidations.title },
@@ -55,7 +55,8 @@ export async function functionSettings(db: Db, app: AppRow, installationId: stri
     .leftJoin(cartValidations, registration(cartValidations))
     .leftJoin(cartTransforms, registration(cartTransforms))
     .where(and(
-      eq(fn.orgId, app.orgId), eq(fn.appId, app.id), isNull(platformApps.disabledAt),
+      eq(fn.orgId, app.orgId), eq(fn.appId, app.id),
+      // A catalogue disable blocks new installs. Keep existing grants, but never link to a stale destination.
       or(isNull(apps.platformAppId), eq(platformApps.appUrl, apps.appUrl)),
       or(eq(fn.deliveryInstallationId, live.id), eq(fn.paymentInstallationId, live.id),
         eq(fn.validationInstallationId, live.id), eq(fn.target, CART_TRANSFORM_TARGET)),
@@ -65,7 +66,7 @@ export async function functionSettings(db: Db, app: AppRow, installationId: stri
   const hasTransform = rows.some(row => row.transformId);
   for (const row of rows) {
     const scope = deploymentScope(row.target);
-    if (!scope || !row.scopes.includes(scope) || (row.platformScopes && !row.platformScopes.includes(scope))) continue;
+    if (!scope || !row.scopes.includes(scope)) continue;
     let ui;
     try {
       ui = functionUi(row.ui);

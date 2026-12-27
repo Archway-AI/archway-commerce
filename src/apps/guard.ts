@@ -118,7 +118,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   PaymentCustomization: ["read_payment_customizations"], PaymentCustomizationError: OPEN,
   DeliveryCustomization: ["read_delivery_customizations"], DeliveryCustomizationError: OPEN,
   Validation: ["read_validations"], ValidationUserError: OPEN,
-  ShopifyFunction: OPEN, FunctionsErrorHistory: OPEN,
+  ShopifyFunction: OPEN, FunctionsAppBridge: OPEN, FunctionsErrorHistory: OPEN,
   Catalog: PRODUCTS, MarketCatalog: PRODUCTS, PriceList: PRODUCTS, PriceListAdjustment: PRODUCTS,
   PriceListParent: PRODUCTS, PriceListAdjustmentSettings: PRODUCTS, PriceListPrice: PRODUCTS, PriceListPriceUserError: OPEN, PriceListFixedPricesByProductBulkUpdateUserError: OPEN,
   ProductContextualPricing: PRODUCTS, ProductVariantContextualPricing: PRODUCTS, QuantityRule: PRODUCTS,
