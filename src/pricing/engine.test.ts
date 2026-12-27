@@ -158,3 +158,35 @@ test("overlapping buy/get offers recheck minimums after free units leave the qua
     assert.deepEqual(result.lines.map((line) => line.totalMinor), lines.map((_, i) => i < count / 4 ? 0n : 90n));
   }
 });
+
+test("collection offers share membership while buy/get units, rounding and exclusions stay per offer", () => {
+  for (const count of [15, 16, 100]) {
+    const lines = Array.from({ length: count }, (_, i) => ({
+      id: String(i), quantity: 2, unitMinor: BigInt(101 + i),
+      collectionIds: i % 2 ? ["buy", "both", "buy"] : ["both", "get", "get"],
+      giftCard: i === 0, discountable: i !== 1,
+    }));
+    const scope = {
+      method: "automatic", class: "product", appliesTo: "collections",
+      combinesWith: { product: true, order: true },
+    } as const;
+    const price = (padding: string[]) => priceRequest({
+      currency: "USD", now: 1, lines,
+      discounts: [
+        { ...scope, id: "a", kind: "buy_x_get_y", basisPoints: 10000, collectionIds: [...padding, "buy", "buy"],
+          buyQuantity: 2, getQuantity: 1, getAppliesTo: "collections", getCollectionIds: [...padding, "get", "get"] },
+        { ...scope, id: "b", kind: "percentage", basisPoints: 3333, collectionIds: [...padding, "buy", "both", "get"] },
+        { ...scope, id: "c", kind: "percentage", basisPoints: 1250, collectionIds: [...padding, "get"] },
+        { ...scope, id: "d", kind: "percentage", basisPoints: 2500, collectionIds: ["missing"] },
+        { ...scope, id: "e", kind: "percentage", basisPoints: 100, collectionIds: [...Array<string>(20).fill("unused"), "buy"] },
+      ],
+    });
+    const result = price([]);
+    assert.deepEqual(result, price(Array<string>(20).fill("unused")));
+    assert.deepEqual(result.lines[0].allocations, []);
+    assert.deepEqual(result.lines[1].allocations, []);
+    assert.equal(result.lines[2].totalMinor, 0n);
+    assert.equal(result.discounts[3].reason, "DISCOUNT_NO_ENTITLED_LINE_ITEMS");
+    assert.ok(result.discounts[4].applicable);
+  }
+});
