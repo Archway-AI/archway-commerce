@@ -2395,6 +2395,9 @@
     "webhook_subscriptions/delete": null
   },
   "typeNeeds": {
+    "AbandonedCheckout": ["read_orders"],
+    "AbandonedCheckoutLineItem": ["read_orders"],
+    "AbandonedCheckoutLineItemComponent": ["read_orders"],
     "AccessScope": [],
     "AllDiscountItems": ["read_discounts"],
     "ApiVersion": [],
@@ -2558,6 +2561,7 @@
     "MarketsResolvedValues": ["read_markets"],
     "MediaError": ["read_products"],
     "MediaImage": ["read_products"],
+    "MediaImageOriginalSource": [],
     "MediaPreviewImage": ["read_products"],
     "MediaWarning": ["read_products"],
     "Menu": ["read_online_store_navigation"],
@@ -2590,6 +2594,7 @@
     "MetaobjectDefinition": ["read_metaobject_definitions"],
     "MetaobjectField": ["read_metaobjects"],
     "MetaobjectFieldDefinition": ["read_metaobject_definitions"],
+    "MetaobjectThumbnail": [],
     "Model3d": ["read_products"],
     "Model3dSource": ["read_products"],
     "MoneyBag": [],
@@ -2613,6 +2618,7 @@
     "PageUpdateUserError": [],
     "PickupInStoreLocation": ["read_draft_orders"],
     "Product": ["read_products"],
+    "ProductCompareAtPriceRange": ["read_products"],
     "ProductDeleteOperation": ["read_products"],
     "ProductDuplicateOperation": ["read_products"],
     "ProductOption": ["read_products"],
