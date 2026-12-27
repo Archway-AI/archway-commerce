@@ -80,6 +80,18 @@ export function metafieldDrafts(rows: readonly MetafieldRow[], definitions: read
   return out;
 }
 
+const identity = (row: { namespace: string; key: string }) => `${row.namespace.trim()}.${row.key.trim()}`;
+
+/** Reapply only pending edits after a server refresh. Null means the row was removed, "" means its value was cleared. */
+export function restoreHiddenEdits(fresh: MetafieldDraft[], edits: ReadonlyMap<string, string | null>): MetafieldDraft[] {
+  if (!edits.size) return fresh;
+  return fresh.flatMap((draft) => {
+    const value = edits.get(identity(draft));
+    if (value === undefined || draft.appOwned) return [draft];
+    return value === null ? [] : [{ ...draft, value }];
+  });
+}
+
 /** Scope both sides of the diff. A saved row omitted from drafts alone would become a delete. */
 export function scopeProductMetafields(
   definitions: readonly MetafieldDefinition[] | null,
@@ -87,16 +99,27 @@ export function scopeProductMetafields(
   saved: readonly MetafieldRow[],
   drafts: readonly MetafieldDraft[],
 ) {
-  if (!definitions) return { saved: [], visible: [], hidden: drafts, conflict: false };
-  const identity = (row: { namespace: string; key: string }) => `${row.namespace.trim()}.${row.key.trim()}`;
-  const excluded = new Set(definitions
+  const excluded = new Set((definitions ?? [])
     .filter((d) => d.categoryIds?.length && (!categoryId || !d.categoryIds.includes(categoryId)))
     .map(identity));
-  const visible = drafts.filter((d) => d.isNew || !excluded.has(identity(d)));
+  const hiddenRow = (row: { namespace: string; key: string }) => !definitions || excluded.has(identity(row));
+  const hidden = drafts.filter((d) => !definitions || (!d.isNew && hiddenRow(d)));
+  const visible = definitions ? drafts.filter((d) => d.isNew || !hiddenRow(d)) : [];
+
+  // Use raw values to avoid turning untouched whitespace into an edit on refresh.
+  const before = new Map(saved.filter(hiddenRow).map((r) => [identity(r), r.value]));
+  const hiddenEdits = new Map<string, string | null>();
+  for (const draft of hidden) {
+    const key = identity(draft);
+    if (!draft.appOwned && draft.value !== (before.get(key) ?? "")) hiddenEdits.set(key, draft.value);
+    before.delete(key);
+  }
+  for (const removed of before.keys()) hiddenEdits.set(removed, null);
   return {
-    saved: saved.filter((r) => !excluded.has(identity(r))),
+    saved: saved.filter((r) => !hiddenRow(r)),
     visible,
-    hidden: drafts.filter((d) => !d.isNew && excluded.has(identity(d))),
+    hidden,
+    hiddenEdits,
     conflict: visible.some((d) => d.isNew && d.value !== "" && excluded.has(identity(d))),
   };
 }
