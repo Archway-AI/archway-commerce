@@ -23,6 +23,7 @@ export const holdsScope = (held: readonly Scope[], need: Scope): boolean =>
 const FROM_APP_SCOPE: Readonly<Record<string, Scope>> = {
   write_cart_transforms: "write_apps",
   write_payment_customizations: "write_apps",
+  write_validations: "write_apps",
   write_products: "write_products", write_purchase_options: "write_products", write_publications: "write_products",
   write_inventory: "write_inventory", write_inventory_transfers: "write_inventory",
   write_inventory_shipments: "write_inventory", write_inventory_shipments_received_items: "write_inventory",

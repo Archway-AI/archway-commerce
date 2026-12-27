@@ -10,7 +10,7 @@ import { verifiedCustomerSession } from "../customer/store.ts";
 import { type Tx, withTx } from "../db/client.ts";
 import { carts, checkouts } from "../db/schema.ts";
 import type { Attribute, CartMetafield, DeliveryAddress } from "../db/schema.ts";
-import { applyDiscountFunctions, recordFunctionRuns } from "../functions/apply.ts";
+import { applyCartValidations, applyDiscountFunctions, type CartValidationError, recordFunctionRuns } from "../functions/apply.ts";
 import { gid, inboundGid } from "../format.ts";
 import { applyGiftCards, giftCardRemovedMessage } from "../giftcards/cart.ts";
 import type { GiftCardChange } from "../giftcards/cart.ts";
@@ -23,7 +23,7 @@ import { applyCartMarket, rateMemo, shopMarkets, unmatchedCountry, unpackMarkets
 import type { RateMemo } from "../markets/store.ts";
 import { mergeCartMetafields, parseCartMetafields, type CartMetafieldInput } from "./metafields.ts";
 import { functionInputs, transformSnapshot } from "./transforms.ts";
-import { CART_TRANSFORM_TARGET } from "../functions/targets.ts";
+import { CART_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
 import { priceCart } from "./pricing.ts";
 import type { DiscountRejectionReason, PriceContext, PriceLine } from "./pricing.ts";
 import { lockFailure, lockHolders } from "../customer/holders.ts";
@@ -730,7 +730,7 @@ const discountWarningMessages: Record<DiscountRejectionReason, string> = {
   DISCOUNT_CUSTOMER_USAGE_LIMIT_REACHED: "This customer has already used this discount code.",
 };
 
-export type CartWritten = { cart: CartSnapshot | null; userErrors: UserError[]; warnings: Warning[]; discountRejection?: DiscountRejectionReason };
+export type CartWritten = { cart: CartSnapshot | null; userErrors: UserError[]; warnings: Warning[]; validationErrors?: CartValidationError[]; discountRejection?: DiscountRejectionReason };
 
 type OfferGuard = { checkoutId: string; cartVersion: number; unitMinor: string; currency: string };
 
@@ -952,7 +952,9 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     }
     const unchanged = change.kind === "editDiscount" && cart.discountCodes.length === previousCodeCount;
     const addedCode = change.kind === "editDiscount" && !change.remove && !unchanged ? change.code : null;
-    const priced = addedCode || change.kind === "payment" ? await applySnapshotDiscountFunctions(orgId, snapshot) : null;
+    // A guest may refuse a proposed cart, but can never prevent the buyer from clearing personal data.
+    const validate = change.kind !== "removePersonalData" && inputs.functions.some(fn => fn.target === VALIDATION_TARGET);
+    const priced = validate || addedCode || change.kind === "payment" ? await applySnapshotDiscountFunctions(orgId, snapshot) : null;
     if (change.kind === "payment") {
       if (!shown.length) return fail(userError(["payment"], "Your cart is empty.", "INVALID_PAYMENT_EMPTY_CART"));
       if (change.payment.amount.currencyCode !== cart.currency) {
@@ -970,6 +972,20 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
       }
     }
 
+    if (validate && priced) {
+      const { errors, runs } = await applyCartValidations({
+        ...functionInputs(orgId, snapshot), pricing: priced.pricing, step: "CART_INTERACTION",
+        language: ctx.language, country: ctx.country,
+      });
+      priced.runs.push(...runs);
+      if (errors.length) {
+        return {
+          kind: "invalid" as const,
+          validationErrors: errors,
+          runs: [...snapshot.transformRuns, ...priced.runs],
+        };
+      }
+    }
     if (change.kind === "create") {
       await tx.insert(carts).values({ orgId, id: cart.id, token: cart.token, keySha256: hash, currency: cart.currency, marketId: cart.marketId, cartMetafields: cart.cartMetafields, version: 0 });
     }
@@ -986,8 +1002,14 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
   if (written === "paid") return writeCart(ctx, { kind: "create", input: { lines: change.kind === "add" ? change.lines : [] } });
   if (written === "missing") return change.kind === "add" ? replaceMissing() : missingCart();
   if (!("kind" in written)) return written;
-  if (written.kind === "refused") {
-    await recordFunctionRuns(ctx.db, written.runs);
+  if (written.kind === "refused" || written.kind === "invalid") {
+    await recordFunctionRuns(ctx.db, written.runs, { metadataOnly: true });
+    if (written.kind === "invalid") {
+      const { validationErrors } = written;
+      // The Storefront API uses path segments, while checkout extensions use the original JSON path.
+      const userErrors = validationErrors.map(({ message, target }) => userError(target.match(/[\w-]+/g) ?? ["cart"], message, "VALIDATION_CUSTOM"));
+      return { cart: null, userErrors, warnings: [], validationErrors };
+    }
     return { cart: null, discountRejection: written.reason, userErrors: [], warnings: [] };
   }
 

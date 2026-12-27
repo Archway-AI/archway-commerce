@@ -8,6 +8,7 @@ import { articles, collections, metafields, pages, products, variants, type Meta
 import { transformMetafieldById } from "./cart-transforms.ts";
 import type { functionField } from "./function-metafields.ts";
 import { paymentMetafieldById } from "./payment-customizations.ts";
+import { validationMetafieldById } from "./validations.ts";
 import { merchantMetafieldScope, metafieldNode } from "./catalog-metafield-query.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { articleNode, pageNode } from "./editorial.ts";
@@ -28,7 +29,7 @@ function requireReader(ctx: AdminGraphqlCtx, field: string, type: string) {
 
 export async function metafieldOwner(parent: unknown, _args: unknown, ctx: AdminGraphqlCtx) {
   const row = parent as ReturnType<typeof metafieldNode>;
-  if (row.ownerType === "CARTTRANSFORM" || row.ownerType === "PAYMENT_CUSTOMIZATION") {
+  if (row.ownerType === "CARTTRANSFORM" || row.ownerType === "PAYMENT_CUSTOMIZATION" || row.ownerType === "VALIDATION") {
     return (parent as ReturnType<typeof functionField>).functionOwner(ctx);
   }
   if (row.orgId !== ctx.orgId || !Object.hasOwn(ownerNames, row.ownerType)) return null;
@@ -56,7 +57,7 @@ export async function resolveMetafieldNode(ctx: AdminGraphqlCtx, rawId: string) 
     id.kind === "uuid" ? eq(metafields.id, id.id) : eq(metafields.legacyId, id.legacyId)));
   if (!row) {
     if (id.kind !== "legacy") return null;
-    return await transformMetafieldById(ctx, id.legacyId) ?? paymentMetafieldById(ctx, id.legacyId);
+    return await transformMetafieldById(ctx, id.legacyId) ?? await paymentMetafieldById(ctx, id.legacyId) ?? validationMetafieldById(ctx, id.legacyId);
   }
   const node = metafieldNode(row);
   if (row.ownerType === "MARKET") {

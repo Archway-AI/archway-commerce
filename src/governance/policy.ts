@@ -448,6 +448,9 @@ export const DEFAULT_RULES: Rules = {
   "cm.payment_customization.update": { level: 2 },
   "cm.payment_customization.delete": { level: 2 },
   "cm.payment_customization.activate": { level: 2 },
+  "cm.validation.create": { level: 2 },
+  "cm.validation.update": { level: 2 },
+  "cm.validation.delete": { level: 2 },
   // Notification templates. A template renders a customer's email, name, address and status link into their mail, so it is a read surface
   // (lesson 20): changing or reverting one is a person's (person-only: agent keys are refused, staff ask an owner).
   "cm.notification.update": { level: 1 },

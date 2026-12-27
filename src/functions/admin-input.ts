@@ -8,7 +8,7 @@ import type { FunctionApiType, FunctionDiscountClass, FunctionTarget } from "../
 import { validateFunctionModule } from "./host.ts";
 import { validateInputQuery } from "./input.ts";
 import { MAX_CONFIGURATION_BYTES, MAX_MODULE_BYTES } from "./limits.ts";
-import { CART_TRANSFORM_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, FUNCTION_TARGETS, LINES_DISCOUNT_TARGET, isFunctionTarget } from "./targets.ts";
+import { CART_TRANSFORM_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET, FUNCTION_TARGETS, LINES_DISCOUNT_TARGET, isFunctionTarget } from "./targets.ts";
 
 export type FunctionCombinesWith = {
   productDiscounts: boolean;
@@ -145,11 +145,11 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
   }
 
   let appId: string | undefined;
-  if (target === CART_TRANSFORM_TARGET || target === PAYMENT_METHODS_TRANSFORM_TARGET) {
+  if (target === CART_TRANSFORM_TARGET || target === PAYMENT_METHODS_TRANSFORM_TARGET || target === VALIDATION_TARGET) {
     appId = uuid(raw.appId, "appId");
     if (apiVersion !== DEFAULT_API_VERSION) errors.push(err(["apiVersion"], "App-bound functions require API version 2026-10"));
   } else if (raw.appId !== undefined) {
-    errors.push(err(["appId"], "Only a cart transform or payment method transform may specify an appId"));
+    errors.push(err(["appId"], "Only cart transforms, validations and payment method transforms may specify an appId"));
   }
 
   let exportName = DEFAULT_EXPORT_NAME;

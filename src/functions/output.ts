@@ -491,6 +491,62 @@ function validateOutput<T>(stdout: string, parse: (root: { operations: unknown[]
   }
 }
 
+// ---- cart.validations.generate.run (CartValidationsGenerateRunResult) ----
+
+export type CartValidationError = { message: string; target: string };
+
+const VALIDATION_OP_KEYS = new Set(["validationAdd"]);
+const VALIDATION_ADD_KEYS = new Set(["errors"]);
+const VALIDATION_ERROR_KEYS = new Set(["message", "target"]);
+
+// Shopify 2026-10 accepts checkout field targets, not arbitrary JSONPath expressions.
+const VALIDATION_ADDRESS_FIELDS = [
+  "address1", "address2", "city", "company", "countryCode", "firstName", "lastName", "phone", "provinceCode", "zip",
+];
+const LOCALIZED_FIELD_KEYS = [
+  "SHIPPING_CREDENTIAL_BR", "SHIPPING_CREDENTIAL_CL", "SHIPPING_CREDENTIAL_CN", "SHIPPING_CREDENTIAL_CO",
+  "SHIPPING_CREDENTIAL_CR", "SHIPPING_CREDENTIAL_EC", "SHIPPING_CREDENTIAL_ES", "SHIPPING_CREDENTIAL_GT",
+  "SHIPPING_CREDENTIAL_ID", "SHIPPING_CREDENTIAL_KR", "SHIPPING_CREDENTIAL_MX", "SHIPPING_CREDENTIAL_MY",
+  "SHIPPING_CREDENTIAL_PE", "SHIPPING_CREDENTIAL_PT", "SHIPPING_CREDENTIAL_PY", "SHIPPING_CREDENTIAL_TR",
+  "SHIPPING_CREDENTIAL_TW", "SHIPPING_CREDENTIAL_TYPE_CO", "TAX_CREDENTIAL_BR", "TAX_CREDENTIAL_CL",
+  "TAX_CREDENTIAL_CO", "TAX_CREDENTIAL_CR", "TAX_CREDENTIAL_EC", "TAX_CREDENTIAL_ES", "TAX_CREDENTIAL_GT",
+  "TAX_CREDENTIAL_ID", "TAX_CREDENTIAL_IT", "TAX_CREDENTIAL_MX", "TAX_CREDENTIAL_MY", "TAX_CREDENTIAL_PE",
+  "TAX_CREDENTIAL_PT", "TAX_CREDENTIAL_PY", "TAX_CREDENTIAL_TR", "TAX_CREDENTIAL_TYPE_CO",
+  "TAX_CREDENTIAL_TYPE_MX", "TAX_CREDENTIAL_USE_MX", "TAX_EMAIL_IT",
+];
+const VALIDATION_TARGETS = new Set([
+  "$.cart", "$.cart.buyerIdentity.email", "$.cart.buyerIdentity.phone", "$.cart.poNumber",
+  ...VALIDATION_ADDRESS_FIELDS.map((key) => `$.cart.billingAddress.${key}`),
+  ...VALIDATION_ADDRESS_FIELDS.map((key) => `$.cart.deliveryGroups[0].deliveryAddress.${key}`),
+  ...LOCALIZED_FIELD_KEYS.map((key) => `$.cart.localizedField.${key}`),
+]);
+
+export function validateCartValidationOutput(stdout: string): Validated<CartValidationError[]> {
+  return validateOutput(stdout, (root) => {
+    const errors: CartValidationError[] = [];
+    for (const [index, raw] of root.operations.entries()) {
+      const path = `output.operations[${index}]`;
+      const operation = expectObject(raw, path);
+      assertAllowedKeys(operation, VALIDATION_OP_KEYS, path);
+      const add = expectObject(operation.validationAdd, `${path}.validationAdd`);
+      assertAllowedKeys(add, VALIDATION_ADD_KEYS, `${path}.validationAdd`);
+      const list = add.errors;
+      if (!Array.isArray(list)) fail(`${path}.validationAdd.errors must be an array`);
+      for (const [i, entry] of list.entries()) {
+        const field = `${path}.validationAdd.errors[${i}]`;
+        const error = expectObject(entry, field);
+        assertAllowedKeys(error, VALIDATION_ERROR_KEYS, field);
+        const message = nonEmptyString(error.message, `${field}.message`);
+        if (!message.isWellFormed() || message.includes("\0")) fail(`${field}.message contains invalid characters`);
+        const target = nonEmptyString(error.target, `${field}.target`);
+        if (!VALIDATION_TARGETS.has(target)) fail(`${field}.target is not a supported checkout field`);
+        errors.push({ message, target });
+      }
+    }
+    return errors;
+  });
+}
+
 // ---- cart.delivery-options.discounts.generate.run (CartDeliveryOptionsDiscountsGenerateRunResult) ----
 
 export type DeliveryDiscountTarget = { deliveryOption: { handle: string } } | { deliveryGroup: { id: string } };

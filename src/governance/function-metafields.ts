@@ -56,7 +56,9 @@ export async function functionMetafieldInputs(
     }
   });
   if (merged.size > 250) throw invalidField("A registration can have at most 250 metafields.", path);
-  return [...merged.values()];
+  // The saved timestamps belong to the store, never to a request or its idempotency parameters.
+  return [...merged.values()].map(({ namespace, key, type, value, legacyId }) =>
+    ({ namespace, key, type, value, ...(legacyId === undefined ? {} : { legacyId }) }));
 }
 
 export async function checkFunctionReferences(tx: Tx, orgId: string, fields: TransformMetafield[], path = ["metafields"]) {

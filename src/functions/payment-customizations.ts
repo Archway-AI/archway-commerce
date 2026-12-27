@@ -2,12 +2,10 @@
 // installing app can manage them. Keep registration IDs on retired rows for run history.
 import { randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm";
-import { allocateLegacyIds } from "../admin/catalog.ts";
 import { userError } from "../admin/input.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import { appInstallations, outbox, paymentCustomizations, shopFunctions, type TransformMetafield } from "../db/schema.ts";
-import { MAX_CONFIGURATION_BYTES } from "./limits.ts";
-import { assertPaymentCapacity, invalidatePaymentDeployments } from "./store.ts";
+import { assertPaymentCapacity, assignRegistrationMetafields, preserveFieldDates, invalidateDeployments } from "./store.ts";
 import { PAYMENT_METHODS_TRANSFORM_TARGET } from "./targets.ts";
 
 export type PaymentOwner = { appId: string; installationId: string };
@@ -86,30 +84,9 @@ function titleOf(title?: string) {
   return title.trim();
 }
 
-async function assignMetafields(tx: Tx, orgId: string, input: TransformMetafield[], current: TransformMetafield[] = []) {
-  const invalid = () => userError(400, ["metafields"], "Invalid payment customization metafields.", "INVALID_METAFIELDS");
-  if (input.length > 250) throw invalid();
-  const known = new Map(current.map(field => [`${field.namespace}.${field.key}`, field.legacyId]));
-  const seen = new Set<string>();
-  const fields = input.map(({ key, namespace, type, value, legacyId }) => {
-    const ref = `${namespace}.${key}`;
-    const retained = known.get(ref);
-    if (!key || !namespace || !type || typeof value !== "string" || Buffer.byteLength(value) > MAX_CONFIGURATION_BYTES
-      || seen.has(ref) || (legacyId !== undefined && legacyId !== retained)) throw invalid();
-    seen.add(ref);
-    return { key, namespace, type, value, legacyId: retained };
-  });
-  const missing = fields.filter(field => !field.legacyId);
-  if (missing.length) {
-    const ids = await allocateLegacyIds(tx, orgId, missing.length);
-    missing.forEach((field, i) => { field.legacyId = String(ids[i]); });
-  }
-  return fields;
-}
-
 async function checkFunction(tx: Tx, orgId: string, owner: PaymentOwner, input: PaymentCustomizationWrite, current?: PaymentCustomizationRow) {
   if (!input.functionHandle && !current) throw userError(400, ["functionHandle"], "Supply a function handle.", "MISSING_FUNCTION_IDENTIFIER");
-  const [fn] = await tx.select({ id: shopFunctions.id, handle: shopFunctions.handle, version: shopFunctions.version }).from(shopFunctions)
+  const [fn] = await tx.select({ writtenAt: sql`now()`.mapWith(shopFunctions.createdAt), id: shopFunctions.id, handle: shopFunctions.handle, version: shopFunctions.version }).from(shopFunctions)
     .where(and(deployment(orgId, owner), current ? eq(shopFunctions.id, current.functionId) : eq(shopFunctions.handle, input.functionHandle!)))
     .for("share");
   if (!fn) throw userError(404, ["functionHandle"], "Payment function not found.", "FUNCTION_NOT_FOUND");
@@ -119,7 +96,7 @@ async function checkFunction(tx: Tx, orgId: string, owner: PaymentOwner, input: 
   if (input.functionVersion !== undefined && input.functionVersion !== fn.version) {
     throw userError(409, ["functionHandle"], "The deployed payment function changed.", "INVALID");
   }
-  return fn.id;
+  return fn;
 }
 
 export async function createPaymentCustomization(tx: Tx, orgId: string, owner: PaymentOwner, input: PaymentCustomizationWrite) {
@@ -127,10 +104,10 @@ export async function createPaymentCustomization(tx: Tx, orgId: string, owner: P
   const title = titleOf(input.title);
   const enabled = input.enabled ?? false;
   if (enabled) await assertPaymentCapacity(tx, orgId, 1);
-  const functionId = await checkFunction(tx, orgId, owner, input);
-  const metafields = await assignMetafields(tx, orgId, input.metafields ?? []);
+  const fn = await checkFunction(tx, orgId, owner, input);
+  const metafields = await assignRegistrationMetafields(tx, orgId, "payment customization", input.metafields ?? [], fn.writtenAt);
   const [row] = await tx.insert(paymentCustomizations).values({
-    orgId, id: randomUUIDv7(), appId: owner.appId, installationId: owner.installationId, functionId, title, enabled, metafields,
+    orgId, id: randomUUIDv7(), appId: owner.appId, installationId: owner.installationId, functionId: fn.id, title, enabled, metafields,
   }).returning();
   await notify(tx, [row], "create");
   return row;
@@ -149,10 +126,11 @@ const touch = () => ({ updatedAt: sql`now()`, version: sql`${paymentCustomizatio
 export async function updatePaymentCustomization(tx: Tx, orgId: string, owner: PaymentOwner, id: string, input: PaymentCustomizationWrite) {
   const current = await lockRow(tx, orgId, owner, id, input.version);
   if (input.enabled && !current.enabled) await assertPaymentCapacity(tx, orgId, 1);
-  await checkFunction(tx, orgId, owner, input, current);
+  const fn = await checkFunction(tx, orgId, owner, input, current);
   const [row] = await tx.update(paymentCustomizations).set({
     ...touch(), title: input.title === undefined ? undefined : titleOf(input.title), enabled: input.enabled,
-    metafields: input.metafields === undefined ? undefined : await assignMetafields(tx, orgId, input.metafields, current.metafields),
+    metafields: input.metafields === undefined ? preserveFieldDates(paymentCustomizations)
+      : await assignRegistrationMetafields(tx, orgId, "payment customization", input.metafields, fn.writtenAt, current),
   }).where(and(owned(orgId, owner), eq(paymentCustomizations.id, id))).returning();
   await notify(tx, [row], "update");
   return row;
@@ -181,7 +159,7 @@ export async function activatePaymentCustomizations(
   if (rows.length !== ids.length) throw notFound();
   if (rows.some(row => row.version !== versions[row.id])) throw changed();
   if (enabled) await assertPaymentCapacity(tx, orgId, rows.filter(row => !row.enabled).length);
-  const updates = await tx.update(paymentCustomizations).set({ ...touch(), enabled })
+  const updates = await tx.update(paymentCustomizations).set({ ...touch(), enabled, metafields: preserveFieldDates(paymentCustomizations) })
     .where(and(selected, eq(paymentCustomizations.enabled, !enabled))).returning();
   await notify(tx, updates, "activate");
   return { ids: [...ids] };
@@ -190,9 +168,9 @@ export async function activatePaymentCustomizations(
 // Called after the installation has been locked. A narrower grant cannot leave
 // an old approval ready to activate when the scope is restored.
 export async function retirePaymentCustomizations(tx: Tx, orgId: string, owner: PaymentOwner, uninstall: boolean) {
-  if (!uninstall) await invalidatePaymentDeployments(tx, orgId, owner.appId, owner.installationId);
+  if (!uninstall) await invalidateDeployments(tx, orgId, owner.appId, owner.installationId, PAYMENT_METHODS_TRANSFORM_TARGET);
   const rows = await tx.update(paymentCustomizations).set({
-    ...touch(), enabled: false, deletedAt: uninstall ? sql`now()` : undefined,
+    ...touch(), enabled: false, deletedAt: uninstall ? sql`now()` : undefined, metafields: preserveFieldDates(paymentCustomizations),
   }).where(owned(orgId, owner)).returning();
   await notify(tx, rows, uninstall ? "delete" : "update");
 }

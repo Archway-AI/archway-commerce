@@ -37,7 +37,7 @@ export type ExclusionReason =
 /** Tenant tables of src/db/schema.ts that are exported. Each becomes `<name>.ndjson`. */
 export const EXPORT_TABLES = [
   "cm__abandoned_checkout_ops", "cm__agent_checkouts", "cm__agent_payment_attempts", "cm__app_installations", "cm__apps", "cm__articles", "cm__balance_transactions",
-  "cm__back_in_stock_subscriptions", "cm__blogs", "cm__bundle_components", "cm__cart_lines", "cm__cart_transforms", "cm__carts", "cm__channel_publications", "cm__channels", "cm__checkout_blocks", "cm__checkout_links", "cm__checkout_settings",
+  "cm__back_in_stock_subscriptions", "cm__blogs", "cm__bundle_components", "cm__cart_lines", "cm__cart_transforms", "cm__cart_validations", "cm__carts", "cm__channel_publications", "cm__channels", "cm__checkout_blocks", "cm__checkout_links", "cm__checkout_settings",
   "cm__checkouts", "cm__collection_products", "cm__collections", "cm__consent_records", "cm__custom_pixels", "cm__custom_reports", "cm__customer_account_clients",
   "cm__customer_account_settings", "cm__customer_addresses", "cm__customer_comments", "cm__customer_consents", "cm__customer_emails",
   "cm__customer_invites", "cm__customer_merges", "cm__customer_payment_methods", "cm__customer_segments", "cm__customers", "cm__digital_assets", "cm__digital_download_grants", "cm__discount_code_use_shards", "cm__discount_codes",

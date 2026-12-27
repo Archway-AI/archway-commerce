@@ -19,7 +19,7 @@ import { type CartRow, loadCart } from "./store.ts";
 
 type Credentials = NonNullable<ReturnType<typeof parseCartId>>;
 type Issue = {
-  code: "BUYER_IDENTITY_EMAIL_REQUIRED" | "BUYER_IDENTITY_EMAIL_IS_INVALID" | "PAYMENTS_METHOD_REQUIRED" |
+  code: "VALIDATION_CUSTOM" | "BUYER_IDENTITY_EMAIL_REQUIRED" | "BUYER_IDENTITY_EMAIL_IS_INVALID" | "PAYMENTS_METHOD_REQUIRED" |
     "REDIRECT_TO_CHECKOUT_REQUIRED" | "MERCHANDISE_OUT_OF_STOCK" | "MERCHANDISE_NOT_APPLICABLE" | "ERROR";
   message: string;
 };
@@ -41,14 +41,15 @@ function issue(cart: CartRow): Issue | undefined {
   }
 }
 
-function refusal(error: unknown): Issue {
-  if (lockFailure(error) || pgError(error)?.code === "57014") return { code: "ERROR", message: "The cart is busy. Try again shortly." };
+function refusals(error: unknown): Issue[] {
+  if (lockFailure(error) || pgError(error)?.code === "57014") return [{ code: "ERROR", message: "The cart is busy. Try again shortly." }];
   if (!(error instanceof CheckoutRefused)) throw error;
+  if (error.validationErrors?.length) return error.validationErrors.map(({ message }) => ({ code: "VALIDATION_CUSTOM", message }));
   const code = error.reason === "out_of_stock" ? "MERCHANDISE_OUT_OF_STOCK"
     : error.reason === "empty_cart" ? "MERCHANDISE_NOT_APPLICABLE"
     : error.reason === "payments_unavailable" || error.reason === "login_required" ? "REDIRECT_TO_CHECKOUT_REQUIRED"
     : "ERROR";
-  return { code, message: error.message };
+  return [{ code, message: error.message }];
 }
 
 async function lockedCart(tx: Tx, orgId: string, { token, key }: Credentials) {
@@ -70,20 +71,24 @@ export async function prepareCompletion(ctx: Ctx, cartId: string) {
   const snapshot = await readCart(ctx, cartId);
   if (!snapshot) return missing;
   const { cart, credentials } = snapshot;
-  let problem = issue(cart);
+  const problem = issue(cart);
+  let errors = problem ? [problem] : [];
   if (!problem) {
+    const pendingRuns: PendingFunctionRun[] = [];
     try {
       // Exercise the same reservation rules without leaving an open checkout, using a code or holding stock.
       await previewCart(ctx.db, ctx.orgId, async tx => {
         const locked = await lockedCart(tx, ctx.orgId, credentials);
         if (!locked || locked.version !== cart.version || issue(locked)) throw new CheckoutRefused("in_progress", "Review the cart.");
-        await prepareStorefrontFree(tx, ctx.orgId, credentials.token, credentials.key, locked.currency);
+        await prepareStorefrontFree(tx, ctx, credentials.token, credentials.key, locked.currency, pendingRuns, "CHECKOUT_INTERACTION");
       });
     } catch (error) {
-      problem = refusal(error);
+      errors = refusals(error);
+    } finally {
+      await recordFunctionRuns(ctx.db, pendingRuns, { metadataOnly: true });
     }
   }
-  const result = problem ? { __typename: "CartStatusNotReady", cart: snapshot, errors: [problem] }
+  const result = errors.length ? { __typename: "CartStatusNotReady", cart: snapshot, errors }
     : { __typename: "CartStatusReady", cart: snapshot };
   return { result, userErrors: [] };
 }
@@ -99,8 +104,8 @@ export async function submitCompletion(ctx: Ctx, cartId: string, attemptToken: s
   // A caller-chosen retry token is not a receipt key. The same cart owner can recover the capability on retry.
   const attemptId = createHmac("sha256", key).update(JSON.stringify(["completion", ctx.orgId, token, attemptToken])).digest("hex");
   const hash = digest(attemptId);
-  const failed = (error: Issue) => ({
-    result: { __typename: "SubmitFailed", checkoutUrl: checkoutLink(base, token, key), errors: [error] }, userErrors: [],
+  const failed = (errors: Issue[]) => ({
+    result: { __typename: "SubmitFailed", checkoutUrl: checkoutLink(base, token, key), errors }, userErrors: [],
   });
   const pendingRuns: PendingFunctionRun[] = [];
   try {
@@ -111,14 +116,14 @@ export async function submitCompletion(ctx: Ctx, cartId: string, attemptToken: s
         return cart.completionAttemptSha256 === hash ? { result: { __typename: "SubmitAlreadyAccepted", attemptId }, userErrors: [] } : missing;
       }
       const problem = issue(cart);
-      if (problem) return failed(problem);
-      const checkout = await prepareStorefrontFree(tx, ctx.orgId, token, key, cart.currency, pendingRuns);
+      if (problem) return failed([problem]);
+      const checkout = await prepareStorefrontFree(tx, ctx, token, key, cart.currency, pendingRuns, "CHECKOUT_COMPLETION");
       await placeFreeOrderInTx(tx, checkout);
       await tx.update(carts).set({ completionAttemptSha256: hash }).where(and(eq(carts.orgId, ctx.orgId), eq(carts.id, cart.id)));
       return { result: { __typename: "SubmitSuccess", attemptId, redirectUrl: thanksLink(base, freeSessionId(checkout.checkoutId)) }, userErrors: [] };
     }, { orgId: ctx.orgId });
   } catch (error) {
-    return failed(refusal(error));
+    return failed(refusals(error));
   } finally {
     await recordFunctionRuns(ctx.db, pendingRuns);
   }

@@ -19,7 +19,7 @@ import type { VerifiedCustomer } from "../pricing/load.ts";
 import type { PlanRow } from "../subscriptions/plans.ts";
 import { executeFunction } from "./host.ts";
 import { buildFunctionInput } from "./input.ts";
-import type { FunctionDeliveryGroup, FunctionInputContext, FunctionInputLine } from "./input.ts";
+import type { BuyerJourneyStep, FunctionDeliveryGroup, FunctionInputContext, FunctionInputLine } from "./input.ts";
 import { FUNCTION_RUN_RETENTION_MS, limitsForCart } from "./limits.ts";
 import type { ExecutionLimits } from "./limits.ts";
 import { priceCartWithFunctions } from "./merge.ts";
@@ -28,16 +28,17 @@ import {
   applyCustomizations,
   resolveCartTransforms,
   validateCartTransformOutput,
+  validateCartValidationOutput,
   validateDeliveryCustomizationOutput,
   validateDeliveryDiscountOutput,
   validateDiscountFunctionOutput,
   validatePaymentCustomizationOutput,
   validatePaymentMethodsTransformOutput,
 } from "./output.ts";
-import type { CartTransformOperation, CustomizationOperation } from "./output.ts";
-import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET } from "./targets.ts";
+import type { CartTransformOperation, CartValidationError, CustomizationOperation } from "./output.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "./targets.ts";
 
-export type { CartTransformOperation };
+export type { BuyerJourneyStep, CartTransformOperation, CartValidationError };
 
 /** An enabled function inside its schedule window, as src/pricing/load.ts reads it. Any target. */
 export type EnabledDiscountFunction = {
@@ -53,11 +54,13 @@ export type EnabledDiscountFunction = {
   configuration: unknown | null;
   cartTransform?: FunctionInputContext["cartTransform"];
   paymentCustomization?: FunctionInputContext["paymentCustomization"];
+  validation?: FunctionInputContext["validation"];
 };
 
 export type PendingFunctionRun = {
   orgId: string;
   paymentCustomizationId?: string;
+  validationId?: string;
   functionId: string;
   target: string;
   status: "success" | "failure";
@@ -77,7 +80,7 @@ export type PendingFunctionRun = {
 };
 
 type FunctionCart = Pick<CartRow, "id" | "token" | "currency" | "buyerEmail" | "attributes" | "discountCodes"> &
-  Partial<Pick<CartRow, "buyerPhone" | "deliveryAddress" | "billingAddress">>;
+  Partial<Pick<CartRow, "buyerPhone" | "deliveryAddress" | "billingAddress" | "cartMetafields">>;
 type FunctionPlan = { plan: Pick<PlanRow, "legacyId" | "name" | "description" | "category"> };
 
 export type ApplyDiscountFunctionsParams = {
@@ -140,6 +143,7 @@ async function runFunction<T>(
     orgId: scope.orgId, functionId: fn.id, target: fn.target, errorCode: null, errorMessage: null, fuelUsed: 0n,
     fuelLimit: BigInt(limits.instructionLimit), memoryBytes: 0n, durationMs: 0, inputJson: null, outputJson: null, logs: "", cartId: scope.cartId,
     ...(fn.paymentCustomization ? { paymentCustomizationId: fn.paymentCustomization.id } : {}),
+    ...(fn.validation ? { validationId: fn.validation.id } : {}),
     ...fields,
   });
   const built = buildFunctionInput(fn.inputQuery, ctx, fn.target);
@@ -230,11 +234,12 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
   };
   const ship = pricing.engine.shipping;
   const address = cart.deliveryAddress ?? null;
-  const deliveryGroups: FunctionDeliveryGroup[] = ship.required && ship.options.length ? [{
+  const deliveryGroups: FunctionDeliveryGroup[] = ship.required ? [{
     id: deliveryGroupGid(cart.token),
     address: address && {
       address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null, provinceCode: address.provinceCode ?? null,
       countryCode: address.countryCode, zip: address.zip ?? null, company: address.company ?? null, phone: address.phone ?? null,
+      firstName: address.firstName ?? null, lastName: address.lastName ?? null,
     },
     options: ship.options.map((o) => ({
       handle: o.id, title: o.title, costMinor: o.amountMinor,
@@ -247,7 +252,7 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
     presentmentCurrencyRate: params.presentmentCurrencyRate,
     subtotalMinor: pricing.subtotalMinor,
     lines,
-    deliveryGroups,
+    deliveryGroups: ship.options.length || fn.target === VALIDATION_TARGET ? deliveryGroups : [],
     billingAddress: cart.billingAddress,
     attributes: cart.attributes,
     buyerIdentity,
@@ -255,6 +260,7 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
     shopTimeZone: params.shopTimeZone || "UTC",
     cartTransform: fn.cartTransform,
     paymentCustomization: fn.paymentCustomization,
+    validation: fn.validation,
     discount: { discountClasses: fn.discountClasses, configuration: fn.configuration },
     now: params.priceContext.now ?? new Date(),
   });
@@ -327,7 +333,7 @@ export async function applyDiscountFunctions(
   params: ApplyDiscountFunctionsParams,
 ): Promise<ApplyDiscountFunctionsResult> {
   const { orgId, cart, entries, priceLines, discounts, functions } = params;
-  const pricingFunctions = functions.filter((fn) => fn.target !== PAYMENT_CUSTOMIZATION_TARGET
+  const pricingFunctions = functions.filter((fn) => fn.target !== VALIDATION_TARGET && fn.target !== PAYMENT_CUSTOMIZATION_TARGET
     && fn.target !== PAYMENT_METHODS_TRANSFORM_TARGET && fn.target !== CART_TRANSFORM_TARGET);
   if (pricingFunctions.length === 0) {
     return { pricing: params.basePricing, runs: [] };
@@ -452,10 +458,56 @@ export async function applyPaymentCustomizations(
   return { methods: customized, runs: input.withBuyer(runs) };
 }
 
+export type ApplyCartValidationsParams = Omit<ApplyPaymentCustomizationsParams, "methods" | "appMethods"> & {
+  step: BuyerJourneyStep;
+  language?: string | null;
+  country?: string | null;
+};
+
+/** A successful run may reject the cart. A failed run only blocks when the registration opted in. */
+export async function applyCartValidations(
+  params: ApplyCartValidationsParams,
+): Promise<{ errors: CartValidationError[]; runs: PendingFunctionRun[] }> {
+  const { orgId, cart, entries, pricing, functions, step } = params;
+  const validations = functions.filter((fn) => fn.target === VALIDATION_TARGET && fn.validation);
+  if (!validations.length) return { errors: [], runs: [] };
+
+  const input = cartInput(params, pricing);
+  const scope: RunScope = { orgId, cartId: cart.id, lineCount: entries.length, exec: params.exec };
+  const errors: CartValidationError[] = [];
+  const runs: PendingFunctionRun[] = [];
+  for (const fn of validations) {
+    const ctx = input.context(fn);
+    const { run, result } = await runFunction(fn, {
+      ...ctx,
+      step,
+      language: params.language,
+      country: params.country,
+      cartMetafields: cart.cartMetafields,
+      buyerIdentity: {
+        ...ctx.buyerIdentity,
+        email: cart.buyerEmail ?? ctx.buyerIdentity.email,
+        phone: cart.buyerPhone ?? ctx.buyerIdentity.phone,
+      },
+      subtotalMinor: pricing.lineLevelSubtotalMinor,
+      totalMinor: params.checkoutTotalMinor ?? pricing.engine.totalMinor,
+      taxMinor: pricing.engine.tax.pending ? null : pricing.engine.taxMinor,
+    }, scope, validateCartValidationOutput);
+    runs.push(run);
+    if (result !== null) errors.push(...result);
+    else if (fn.validation?.blockOnFailure) {
+      // Runtime diagnostics belong to the run history, never the buyer's error.
+      errors.push({ target: "$.cart", message: "We couldn't validate your cart. Please try again." });
+    }
+  }
+  return { errors, runs: input.withBuyer(runs) };
+}
+
 /** Batch-inserts function run logs outside any read-only or rolled-back transaction. */
 export async function recordFunctionRuns(
   db: Db,
   runs: readonly PendingFunctionRun[],
+  options: { metadataOnly?: boolean } = {},
 ): Promise<void> {
   if (runs.length === 0) return;
   try {
@@ -480,13 +532,16 @@ export async function recordFunctionRuns(
       return gone;
     };
     const gone: boolean[] = [];
-    for (const run of runs) gone.push(await isErased(run));
+    // A rejected proposal or rolled-back preview has no durable link to the proposed buyer.
+    // Retain execution metrics without payloads an eventual erasure could no longer locate.
+    for (const run of runs) gone.push(options.metadataOnly || await isErased(run));
     await db.insert(functionRuns).values(
       runs.map((run, i) => gone[i] ? { ...run, errorMessage: null, inputJson: null, outputJson: null, logs: "" } : run).map((run) => ({
         id: randomUUIDv7(),
         orgId: run.orgId,
         functionId: run.functionId,
         paymentCustomizationId: run.paymentCustomizationId ?? null,
+        validationId: run.validationId ?? null,
         target: run.target,
         status: run.status,
         errorCode: run.errorCode,

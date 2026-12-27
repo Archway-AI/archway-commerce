@@ -20,6 +20,9 @@ function deployedFunctions(ctx: AdminGraphqlCtx) {
     )).where(and(
       eq(shopFunctions.orgId, ctx.orgId), eq(shopFunctions.appId, grant.appId),
       or(isNull(shopFunctions.paymentInstallationId), eq(shopFunctions.paymentInstallationId, grant.installationId)),
+      grant.scopes.has("read_validations")
+        ? or(isNull(shopFunctions.validationInstallationId), eq(shopFunctions.validationInstallationId, grant.installationId))
+        : isNull(shopFunctions.validationInstallationId),
     )).orderBy(asc(shopFunctions.createdAt), asc(shopFunctions.id));
     return rows.map(row => ({
       ...row, appKey: grant.clientId, description: null, useCreationUi: false,

@@ -533,6 +533,9 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.payment_customization.update": E("Edit an app payment customization.", "POST", "/admin/api/2026-10/graphql.json", update("PaymentCustomizationInput")),
   "cm.payment_customization.delete": E("Remove an app payment customization.", "POST", "/admin/api/2026-10/graphql.json", remove),
   "cm.payment_customization.activate": E("Enable or disable payment customizations together.", "POST", "/admin/api/2026-10/graphql.json", obj({ ids: arr(uuid), enabled: bool(), versions: body("Current versions by ID") })),
+  "cm.validation.create": E("Register a cart and checkout validation.", "POST", "/admin/api/2026-10/graphql.json", create("ValidationCreateInput")),
+  "cm.validation.update": E("Edit a cart and checkout validation.", "POST", "/admin/api/2026-10/graphql.json", update("ValidationUpdateInput")),
+  "cm.validation.delete": E("Remove a cart and checkout validation.", "POST", "/admin/api/2026-10/graphql.json", remove),
   // Notification templates.
   "cm.notification.update": E("Update a notification template's Liquid subject, enabled state or structured copy (heading, introText, ctaLabel, footerText: plain text shown in place of the default wording; introText may name {{ name }}, {{ customer.first_name }} and {{ shop.name }}). Editing the email body is not available yet: a body is refused (CUSTOM_BODY_DISABLED) and the default body is sent.", "PATCH", "/notifications/{handle}", obj({ handle: str(), expectedVersion: version, body: body("{ subject?, enabled?, heading?, introText?, ctaLabel?, footerText?, expectedVersion? }") }, ["handle", "body"])),
   "cm.notification.revert": E("Revert a customized notification template back to its default Liquid template.", "POST", "/notifications/{handle}/revert", obj({ handle: str(), expectedVersion: version }, ["handle"])),

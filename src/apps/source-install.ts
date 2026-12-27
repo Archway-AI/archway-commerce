@@ -1,7 +1,7 @@
 // Transactional inspect, SHA-pinned install, and capability-diff upgrade for `archway.app.v1`
 // GitHub-repo & HTTPS source apps in Archway Commerce.
 import { randomUUIDv7 } from "node:crypto";
-import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { UserError, WriteError } from "../admin/input.ts";
 import type { CheckoutBlock } from "../checkout/blocks.ts";
@@ -18,8 +18,8 @@ import {
 } from "../db/schema.ts";
 import { createSubscription, deleteSubscription, type EventsConfig } from "../events/webhooks.ts";
 import { gid } from "../format.ts";
-import { assertPaymentCapacity, functionEvent, lockFunctionActivation, setFunctionEnabled } from "../functions/store.ts";
-import { CART_TRANSFORM_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET } from "../functions/targets.ts";
+import { assertPaymentCapacity, functionEvent, lockFunctionActivation, ordinaryFunction, setFunctionEnabled } from "../functions/store.ts";
+import { CART_TRANSFORM_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
 import { PIXEL_LIMIT } from "../pixels/custom.ts";
 import { readCheckoutBlocks, saveCheckoutBlocks } from "../shop/checkout-blocks.ts";
 import { cancelShopRedact, syncCompliance, type ComplianceUrls } from "./compliance.ts";
@@ -145,6 +145,9 @@ async function reconcileAppFunctions(
   if (desired.some(fn => fn.target === CART_TRANSFORM_TARGET)) {
     throw new UserError(422, "Cart transforms require a standalone deployment and cartTransformCreate.", { field: "functions", code: "INVALID" });
   }
+  if (desired.some(fn => fn.target === VALIDATION_TARGET)) {
+    throw new UserError(422, "Cart validations require an explicit deployment and validationCreate.", { field: "functions", code: "INVALID" });
+  }
   if (desired.some(fn => fn.target === PAYMENT_METHODS_TRANSFORM_TARGET)) {
     throw new UserError(422, "App payment customizations require an explicit deployment and paymentCustomizationCreate.", { field: "functions", code: "INVALID" });
   }
@@ -170,7 +173,7 @@ async function reconcileAppFunctions(
     })
     .from(shopFunctions)
     // Explicit deployments share the owner but are outside the source manifest.
-    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId), ne(shopFunctions.target, CART_TRANSFORM_TARGET), isNull(shopFunctions.paymentInstallationId)))
+    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId), ordinaryFunction()))
     .for("no key update");
 
   const ownedByHandle = new Map(existingOwned.map((r) => [r.handle, r]));
@@ -262,7 +265,7 @@ async function reconcileAppFunctions(
       .select({ id: shopFunctions.id })
       .from(shopFunctions)
       .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.handle, fn.handle),
-        or(and(ne(shopFunctions.target, CART_TRANSFORM_TARGET), isNull(shopFunctions.paymentInstallationId)), eq(shopFunctions.appId, appId))));
+        or(ordinaryFunction(), eq(shopFunctions.appId, appId))));
     if (collision) {
       throw new WriteError(409, `Function handle "${fn.handle}" is already used by another function in this shop`, [
         { field: ["functions"], message: `Function handle "${fn.handle}" is already taken`, code: "TAKEN" },

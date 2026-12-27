@@ -7803,6 +7803,9 @@ type Mutation {
   urlRedirectCreate(urlRedirect: UrlRedirectInput!): UrlRedirectCreatePayload
   urlRedirectDelete(id: ID!): UrlRedirectDeletePayload
   urlRedirectUpdate(id: ID!, urlRedirect: UrlRedirectInput!): UrlRedirectUpdatePayload
+  validationCreate(validation: ValidationCreateInput!): ValidationCreatePayload
+  validationDelete(id: ID!): ValidationDeletePayload
+  validationUpdate(validation: ValidationUpdateInput!, id: ID!): ValidationUpdatePayload
   webPixelCreate(webPixel: WebPixelInput!): WebPixelCreatePayload
   webPixelDelete(id: ID!): WebPixelDeletePayload
   webPixelUpdate(id: ID!, webPixel: WebPixelInput!): WebPixelUpdatePayload
@@ -9926,6 +9929,8 @@ type QueryRoot {
   urlRedirectSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   urlRedirects(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: UrlRedirectSortKeys = ID, query: String, savedSearchId: ID): UrlRedirectConnection!
   urlRedirectsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
+  validation(id: ID!): Validation
+  validations(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ValidationSortKeys = ID): ValidationConnection!
   webPixel(id: ID): WebPixel
   webPresences(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketWebPresenceConnection
   webhookSubscription(id: ID!): WebhookSubscription
@@ -12736,6 +12741,98 @@ type UserError {
   field: [String!]
   message: String!
   code: String
+}
+
+type Validation implements HasMetafields & Node {
+  blockOnFailure: Boolean!
+  createdAt: DateTime!
+  enabled: Boolean!
+  errorHistory: FunctionsErrorHistory
+  id: ID!
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
+  shopifyFunction: ShopifyFunction!
+  title: String!
+}
+
+type ValidationConnection {
+  edges: [ValidationEdge!]!
+  nodes: [Validation!]!
+  pageInfo: PageInfo!
+}
+
+input ValidationCreateInput {
+  functionHandle: String
+  enable: Boolean = false
+  blockOnFailure: Boolean = false
+  metafields: [MetafieldInput!] = []
+  title: String
+}
+
+type ValidationCreatePayload {
+  userErrors: [ValidationUserError!]!
+  validation: Validation
+}
+
+type ValidationDeletePayload {
+  deletedId: ID
+  userErrors: [ValidationUserError!]!
+}
+
+type ValidationEdge {
+  cursor: String!
+  node: Validation!
+}
+
+enum ValidationSortKeys {
+  CREATED_AT
+  ID
+}
+
+input ValidationUpdateInput {
+  enable: Boolean = false
+  blockOnFailure: Boolean = false
+  metafields: [MetafieldInput!] = []
+  title: String
+}
+
+type ValidationUpdatePayload {
+  userErrors: [ValidationUserError!]!
+  validation: Validation
+}
+
+type ValidationUserError {
+  code: ValidationUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ValidationUserErrorCode {
+  NOT_FOUND
+  FUNCTION_NOT_FOUND
+  CUSTOM_APP_FUNCTION_NOT_ELIGIBLE
+  FUNCTION_DOES_NOT_IMPLEMENT
+  PUBLIC_APP_NOT_ALLOWED
+  FUNCTION_PENDING_DELETION
+  MAX_VALIDATIONS_ACTIVATED
+  MISSING_FUNCTION_IDENTIFIER
+  MULTIPLE_FUNCTION_IDENTIFIERS
+  INVALID_TYPE
+  INVALID_VALUE
+  APP_NOT_AUTHORIZED
+  UNSTRUCTURED_RESERVED_NAMESPACE
+  DISALLOWED_OWNER_TYPE
+  INCLUSION
+  TAKEN
+  PRESENT
+  BLANK
+  TOO_LONG
+  TOO_SHORT
+  INVALID
+  CAPABILITY_VIOLATION
+  INTERNAL_ERROR
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 input VariantOptionValueInput {

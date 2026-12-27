@@ -87,6 +87,17 @@ function makeContext(overrides: Partial<FunctionInputContext> = {}): FunctionInp
 }
 
 describe("Discount Function GraphQL input query validation and execution", () => {
+  test("repeated queries use current inputs and stay scoped to the function target", () => {
+    const query = "query { buyerJourney { step } }";
+    for (const step of ["CART_INTERACTION", "CHECKOUT_COMPLETION"] as const) {
+      const result = buildFunctionInput(query, makeContext({ step }), "cart.validations.generate.run");
+      assert.ok(result.ok);
+      assert.deepEqual(result.data, { buyerJourney: { step } });
+    }
+    assert.equal(buildFunctionInput(query, makeContext()).ok, false);
+    assert.equal(buildFunctionInput("query { missing }", makeContext(), "cart.validations.generate.run").ok, false);
+  });
+
   test("executes the official Shopify discount template query", () => {
     const query = `
       query CartInput {

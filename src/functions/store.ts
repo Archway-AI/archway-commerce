@@ -3,16 +3,16 @@
 // and queues an outbox event under topic "functions/update".
 import { randomUUIDv7 } from "node:crypto";
 import { and, asc, count, desc, eq, isNull, ne, sql } from "drizzle-orm";
-import { requireVersion } from "../admin/catalog.ts";
+import { allocateLegacyIds, requireVersion } from "../admin/catalog.ts";
 import { userError, WriteError } from "../admin/input.ts";
 import type { Db, Queryable, Tx } from "../db/client.ts";
-import { appInstallations, functionRuns, outbox, shopFunctions } from "../db/schema.ts";
+import { appInstallations, type cartValidations, functionRuns, outbox, type paymentCustomizations, shopFunctions, type TransformMetafield } from "../db/schema.ts";
 import type { InstallFunctionInput } from "./admin-input.ts";
-import { MAX_ENABLED_DISCOUNT_FUNCTIONS } from "./limits.ts";
-import { CART_TRANSFORM_TARGET, FUNCTION_TARGETS, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET } from "./targets.ts";
+import { MAX_CONFIGURATION_BYTES, MAX_ENABLED_DISCOUNT_FUNCTIONS } from "./limits.ts";
+import { CART_TRANSFORM_TARGET, FUNCTION_TARGETS, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "./targets.ts";
 
 type FunctionRow = typeof shopFunctions.$inferSelect;
-type FunctionPublicRow = Omit<FunctionRow, "wasmBytes" | "paymentInstallationId">;
+type FunctionPublicRow = Omit<FunctionRow, "wasmBytes" | "paymentInstallationId" | "validationInstallationId">;
 type FunctionRunRow = typeof functionRuns.$inferSelect;
 
 const FUNCTION_PUBLIC_COLUMNS = {
@@ -114,19 +114,70 @@ async function queueFunctionUpdate(tx: Tx, orgId: string, row: FunctionPublicRow
   });
 }
 
+// A registration-only write changes updated_at. Preserve the original fallback for older fields
+// before that happens, including bulk activation and scope changes.
+export function preserveFieldDates(table: typeof cartValidations | typeof paymentCustomizations) {
+  return sql`case when jsonb_path_exists(${table.metafields}, '$[*] ? (!exists(@.createdAt) || !exists(@.updatedAt))')
+    then (select jsonb_agg(jsonb_build_object('createdAt', ${table.createdAt}, 'updatedAt', ${table.updatedAt}) || field order by position)
+      from jsonb_array_elements(${table.metafields}) with ordinality as fields(field, position))
+    else ${table.metafields} end`;
+}
+
+export async function assignRegistrationMetafields(
+  tx: Tx, orgId: string, kind: "validation" | "payment customization", input: TransformMetafield[],
+  writtenAt: Date, current?: { metafields: TransformMetafield[]; createdAt: Date; updatedAt: Date },
+) {
+  const invalid = () => userError(400, ["metafields"], `Invalid ${kind} metafields.`,
+    kind === "validation" ? "INVALID_VALUE" : "INVALID_METAFIELDS");
+  if (input.length > 250) throw invalid();
+  const now = writtenAt.toISOString();
+  const known = new Map(current?.metafields.map(field => [`${field.namespace}.${field.key}`, field]));
+  const seen = new Set<string>();
+  const fields = input.map(({ key, namespace, type, value, legacyId }) => {
+    const ref = `${namespace}.${key}`;
+    const retained = known.get(ref);
+    if (!key || !namespace || !type || typeof value !== "string" || Buffer.byteLength(value) > MAX_CONFIGURATION_BYTES
+      || seen.has(ref) || (legacyId !== undefined && legacyId !== retained?.legacyId)) throw invalid();
+    seen.add(ref);
+    // Ignore dates supplied by callers. Only a value or type change advances a retained field's clock.
+    const changed = !retained || retained.value !== value || retained.type !== type;
+    const createdAt = retained ? retained.createdAt ?? current!.createdAt.toISOString() : now;
+    const updatedAt = changed ? now : retained.updatedAt ?? current!.updatedAt.toISOString();
+    return { key, namespace, type, value, legacyId: retained?.legacyId, createdAt, updatedAt };
+  });
+  const missing = fields.filter(field => !field.legacyId);
+  if (missing.length) {
+    const ids = await allocateLegacyIds(tx, orgId, missing.length);
+    missing.forEach((field, i) => { field.legacyId = String(ids[i]); });
+  }
+  return fields;
+}
+
 // A held create pins the module version because it has no registration to pin yet.
 // Its approval must expire when this installation loses its write grant.
-export async function invalidatePaymentDeployments(tx: Tx, orgId: string, appId: string, installationId: string) {
+export async function invalidateDeployments(
+  tx: Tx, orgId: string, appId: string, installationId: string, target: typeof PAYMENT_METHODS_TRANSFORM_TARGET | typeof VALIDATION_TARGET,
+) {
+  const installation = target === VALIDATION_TARGET ? shopFunctions.validationInstallationId : shopFunctions.paymentInstallationId;
   const modules = await tx.update(shopFunctions)
     .set({ updatedAt: sql`now()`, version: sql`${shopFunctions.version} + 1` })
     .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId),
-      eq(shopFunctions.paymentInstallationId, installationId), eq(shopFunctions.target, PAYMENT_METHODS_TRANSFORM_TARGET)))
+      eq(installation, installationId), eq(shopFunctions.target, target)))
     .returning(FUNCTION_PUBLIC_COLUMNS);
   for (const fn of modules) await queueFunctionUpdate(tx, orgId, fn, installationId);
 }
 
+function deploymentScope(target: FunctionRow["target"]) {
+  switch (target) {
+    case CART_TRANSFORM_TARGET: return "write_cart_transforms";
+    case PAYMENT_METHODS_TRANSFORM_TARGET: return "write_payment_customizations";
+    case VALIDATION_TARGET: return "write_validations";
+  }
+}
+
 export async function deploymentInstallation(db: Queryable, orgId: string, appId: string, target: FunctionRow["target"], lock = false) {
-  const scope = target === PAYMENT_METHODS_TRANSFORM_TARGET ? "write_payment_customizations" : "write_cart_transforms";
+  const scope = deploymentScope(target);
+  if (!scope) throw userError(400, ["appId"], "This target does not support app deployments.", "INVALID");
   const query = db.select({ id: appInstallations.id, scopes: appInstallations.grantedScopes }).from(appInstallations).where(and(
     eq(appInstallations.orgId, orgId), eq(appInstallations.appId, appId), isNull(appInstallations.uninstalledAt),
   ));
@@ -137,21 +188,28 @@ export async function deploymentInstallation(db: Queryable, orgId: string, appId
   return installation.id;
 }
 
+// Merchant modules and manifest-managed source functions share the shop handle index.
+export function ordinaryFunction() {
+  return and(ne(shopFunctions.target, CART_TRANSFORM_TARGET), isNull(shopFunctions.paymentInstallationId), isNull(shopFunctions.validationInstallationId));
+}
+
 export async function installFunction(tx: Tx, orgId: string, input: InstallFunctionInput, installationId?: string) {
   let paymentInstallationId: string | null = null;
-  if (input.target === CART_TRANSFORM_TARGET || input.target === PAYMENT_METHODS_TRANSFORM_TARGET) {
+  let validationInstallationId: string | null = null;
+  if (deploymentScope(input.target)) {
     if (!input.appId) throw userError(400, ["appId"], "This function requires an app.", "INVALID");
     const live = await deploymentInstallation(tx, orgId, input.appId, input.target, true);
     if (input.target === PAYMENT_METHODS_TRANSFORM_TARGET) paymentInstallationId = live;
+    if (input.target === VALIDATION_TARGET) validationInstallationId = live;
     if (installationId !== undefined && installationId !== live) throw userError(409, ["appId"], "The app installation changed.", "CONFLICT");
   } else if (input.appId !== undefined) {
-    throw userError(400, ["appId"], "Only a cart transform or payment method transform may specify an appId.", "INVALID");
+    throw userError(400, ["appId"], "Only cart transforms, validations and payment method transforms may specify an appId.", "INVALID");
   }
   const [existing] = await tx
     .select({ id: shopFunctions.id })
     .from(shopFunctions)
     .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.handle, input.handle),
-      input.appId ? eq(shopFunctions.appId, input.appId) : and(ne(shopFunctions.target, CART_TRANSFORM_TARGET), isNull(shopFunctions.paymentInstallationId))));
+      input.appId ? eq(shopFunctions.appId, input.appId) : ordinaryFunction()));
   if (existing) {
     throw new WriteError(409, "A function with that handle already exists", [
       { field: ["handle"], message: "A function with that handle already exists", code: "TAKEN" },
@@ -165,6 +223,7 @@ export async function installFunction(tx: Tx, orgId: string, input: InstallFunct
       id: randomUUIDv7(),
       appId: input.appId ?? null,
       paymentInstallationId,
+      validationInstallationId,
       handle: input.handle,
       title: input.title,
       apiType: input.apiType,
@@ -187,7 +246,7 @@ export async function installFunction(tx: Tx, orgId: string, input: InstallFunct
     })
     .returning(FUNCTION_PUBLIC_COLUMNS);
 
-  await queueFunctionUpdate(tx, orgId, row, paymentInstallationId);
+  await queueFunctionUpdate(tx, orgId, row, paymentInstallationId ?? validationInstallationId);
   return functionView(row);
 }
 
@@ -226,6 +285,9 @@ export async function setFunctionEnabled(
   if (current.target === CART_TRANSFORM_TARGET) {
     throw userError(409, ["id"], "Use cartTransformCreate or cartTransformDelete to manage a cart transform.", "INVALID");
   }
+  if (current.target === VALIDATION_TARGET) {
+    throw userError(409, ["id"], "Use validationCreate and validationUpdate to manage this validation function.", "INVALID");
+  }
   if (current.target === PAYMENT_METHODS_TRANSFORM_TARGET) {
     throw userError(409, ["id"], "Use paymentCustomizationCreate and paymentCustomizationActivation to manage this payment function.", "INVALID");
   }
@@ -250,7 +312,7 @@ export async function setTransformEnabled(tx: Tx, orgId: string, appId: string, 
 
 async function changeEnabled(tx: Tx, orgId: string, id: string, enabled: boolean, appId?: string) {
   const key = and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.id, id),
-    appId ? and(eq(shopFunctions.appId, appId), eq(shopFunctions.target, CART_TRANSFORM_TARGET)) : and(ne(shopFunctions.target, CART_TRANSFORM_TARGET), isNull(shopFunctions.paymentInstallationId)));
+    appId ? and(eq(shopFunctions.appId, appId), eq(shopFunctions.target, CART_TRANSFORM_TARGET)) : ordinaryFunction());
   const [row] = await tx
     .update(shopFunctions)
     .set({

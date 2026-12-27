@@ -11,7 +11,12 @@ type Registration = {
   id: string; orgId: string; appId: string; installationId: string;
   createdAt: Date; updatedAt?: Date; metafields: TransformMetafield[];
 };
-type OwnerType = "CARTTRANSFORM" | "PAYMENT_CUSTOMIZATION";
+const ownerScopes = {
+  CARTTRANSFORM: "read_cart_transforms",
+  PAYMENT_CUSTOMIZATION: "read_payment_customizations",
+  VALIDATION: "read_validations",
+} as const;
+type OwnerType = keyof typeof ownerScopes;
 type MetafieldArgs = PageArgs & { namespace?: string | null; keys?: string[] | null };
 
 export function functionField(row: Registration, ownerType: OwnerType, value: TransformMetafield, owner: () => unknown) {
@@ -19,12 +24,12 @@ export function functionField(row: Registration, ownerType: OwnerType, value: Tr
   return {
     ...metafieldNode({
       ...value, id: value.legacyId, legacyId: BigInt(value.legacyId), ownerType, ownerId: row.id,
-      orgId: row.orgId, createdAt: row.createdAt, updatedAt: row.updatedAt ?? row.createdAt,
+      orgId: row.orgId, createdAt: value.createdAt ?? row.createdAt, updatedAt: value.updatedAt ?? row.updatedAt ?? row.createdAt,
     }),
     // Resolve the same snapshot on a replay, even if this registration has since been removed.
     functionOwner(ctx: AdminGraphqlCtx) {
       const app = ctx.credential.app;
-      const grant = ownerType === "CARTTRANSFORM" ? "read_cart_transforms" : "read_payment_customizations";
+      const grant = ownerScopes[ownerType];
       if (!app || !satisfies(app.scopes, [grant]) || row.orgId !== ctx.orgId ||
           row.installationId !== app.installationId || row.appId !== app.appId) return null;
       return owner();

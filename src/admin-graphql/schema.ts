@@ -30,6 +30,7 @@ import { variantMutationResolvers } from "./variant-operations.ts";
 import { publicationQueryResolvers, publicationMutationResolvers } from "./publications.ts";
 import { cartTransformQueryResolvers, cartTransformMutationResolvers } from "./cart-transforms.ts";
 import { paymentCustomizationQueryResolvers, paymentCustomizationMutationResolvers } from "./payment-customizations.ts";
+import { validationQueryResolvers, validationMutationResolvers } from "./validations.ts";
 import { shopifyFunctionQueryResolvers } from "./shopify-functions.ts";
 import { marketCatalogQueryResolvers } from "./market-catalogs.ts";
 import { fixedPriceMutationResolvers } from "./fixed-prices.ts";
@@ -187,6 +188,7 @@ export const adminQueryResolvers = {
   ...publicationQueryResolvers,
   ...cartTransformQueryResolvers,
   ...paymentCustomizationQueryResolvers,
+  ...validationQueryResolvers,
   ...shopifyFunctionQueryResolvers,
   ...catalogLifecycleQueryResolvers,
   ...marketQueryResolvers,
@@ -221,6 +223,7 @@ export const adminMutationResolvers = {
   ...publicationMutationResolvers,
   ...cartTransformMutationResolvers,
   ...paymentCustomizationMutationResolvers,
+  ...validationMutationResolvers,
   ...catalogLifecycleMutationResolvers,
   ...variantMutationResolvers,
   ...productMediaMutationResolvers,

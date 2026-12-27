@@ -137,6 +137,9 @@ async function cartFor(db: Db, orgId: string, body: Record<string, unknown>, cou
     if (!variantLegacyId(merchandiseId)) throw new InvalidCart();
     result = await writeCart(ctx, { kind: "create", input: { buyerIdentity, lines: [{ merchandiseId, quantity }], discountCodes: code ? [code] : [] } });
   }
+  if (result.validationErrors?.length) {
+    throw new CheckoutRefused("cart_validation_failed", result.validationErrors[0].message, result.validationErrors);
+  }
   if (result.warnings.some(w => w.code.startsWith("MERCHANDISE_"))) throw new CheckoutRefused("out_of_stock", "Unavailable");
   if (!result.cart || result.userErrors.length || result.warnings.length || !result.cart.entries.length) throw new InvalidCart();
   return result.cart;
@@ -229,7 +232,7 @@ export function expressCheckout(
       const { token, key } = cart.credentials;
       const express = { ...selection, cartVersion: cart.cart.version };
       const outcome = await createSession(db, deps, { token, key, express, requestOrigin: requestPublicOrigin(c.req.raw) });
-      if (outcome.kind === "refused") throw new CheckoutRefused(outcome.reason === "invalid_link" ? "not_found" : outcome.reason, outcome.message);
+      if (outcome.kind === "refused") throw new CheckoutRefused(outcome.reason === "invalid_link" ? "not_found" : outcome.reason, outcome.message, outcome.validationErrors);
       if (outcome.kind === "not_configured") throw new CheckoutRefused("payments_unavailable", "Unavailable");
       const checkout = outcome.checkout;
       if (!checkout) throw new InvalidCart();
@@ -261,6 +264,9 @@ export function expressCheckout(
       });
     } catch (e) {
       if (e instanceof CheckoutRefused) {
+        if (e.reason === "cart_validation_failed") {
+          return c.json({ error: { code: "VALIDATION_CUSTOM", message: e.message, errors: e.validationErrors } }, 409);
+        }
         if (e.reason === "wallet_unavailable") return error(c, 409, "WALLET_UNAVAILABLE", e.message);
         if (e.reason === "invalid_tip") return error(c, 400, "INVALID_TIP", e.message);
         if (e.reason === "out_of_stock") return error(c, 409, "OUT_OF_STOCK", "Insufficient inventory.");

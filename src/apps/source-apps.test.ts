@@ -10,7 +10,8 @@ import type { MockShop } from "../content/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { createCartTransform, getCartTransform } from "../functions/cart-transforms.ts";
 import { createPaymentCustomization, deletePaymentCustomization } from "../functions/payment-customizations.ts";
-import { CART_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET } from "../functions/targets.ts";
+import { createValidation, getValidation } from "../functions/validations.ts";
+import { CART_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
 import { staticOutputWasm } from "../functions/test-support.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
 import { createKey } from "../governance/keys.ts";
@@ -229,7 +230,7 @@ function createFakeGithubFetch(): typeof fetch {
   addSource("payments-app", "2.0.0", paymentGrant, ["rule", PAYMENT_CUSTOMIZATION_TARGET], ["swap", LINES_DISCOUNT_TARGET]);
   addSource("payments-app", "3.0.0", paymentGrant, ["swap", PAYMENT_CUSTOMIZATION_TARGET], ["rule", LINES_DISCOUNT_TARGET]);
   addSource("payments-app", "4.0.0", paymentGrant, ["swap", LINES_DISCOUNT_TARGET], ["rule", PAYMENT_CUSTOMIZATION_TARGET]);
-  const grant = ["write_cart_transforms"];
+  const grant = ["write_cart_transforms", "write_validations"];
   addSource("pack-app", "1.0.0", grant);
   addSource("pack-app", "1.1.0", grant);
   addSource("pack-app", "1.2.0", grant, ["pack", LINES_DISCOUNT_TARGET]);
@@ -501,7 +502,7 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     assert.equal(dup.status, 409);
   });
 
-  test("source upgrades preserve standalone transforms and release registrations on scope reduction", async () => {
+  test("source upgrades preserve standalone transforms and validations and retire them on scope reduction", async () => {
     const rejected = await s.admin("POST", "/apps/inspect-source", { source: "northwind/pack-app@1.4.0" });
     assert.equal(rejected.status, 422);
     assert.match(rejected.json.error, /standalone deployment.*cartTransformCreate/);
@@ -519,6 +520,14 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     const active = await withTx(s.db, tx => createCartTransform(tx, s.orgId, owner, {
       functionId: fn.id, functionVersion: fn.version, functionHandle: fn.handle, blockOnFailure: false, metafields: [],
     }));
+    const guard = await s.ok("POST", "/functions", {
+      appId: owner.appId, target: VALIDATION_TARGET, handle: "check-pack", title: "Validate pack",
+      inputQuery: "query { cart { lines { id quantity } } }",
+      wasmBase64: Buffer.from(staticOutputWasm('{"operations":[]}')).toString("base64"),
+    }, 201);
+    const validation = await withTx(s.db, tx => createValidation(tx, s.orgId, owner, {
+      functionHandle: guard.handle, functionId: guard.id, functionVersion: guard.version, enabled: true,
+    }));
     const upgrade = async (version: string) => {
       const source = "northwind/pack-app@" + version;
       const info = await s.ok("POST", "/apps/inspect-source", { source, appId: owner.appId });
@@ -531,6 +540,7 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     })).functions.filter(row => row.cartTransform).map(row => row.cartTransform!.id);
     assert.equal((await upgrade("1.1.0")).status, 200);
     assert.deepEqual(await getCartTransform(s.db, s.orgId, owner, active.id), active);
+    assert.deepEqual(await getValidation(s.db, s.orgId, owner, validation.id), validation);
     const collision = await upgrade("1.2.0");
     assert.equal(collision.status, 409);
     assert.equal(collision.json.userErrors[0].code, "TAKEN");
@@ -548,6 +558,9 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     assert.deepEqual(await registrations(), []);
     assert.equal((await upgrade("1.1.0")).status, 200);
     assert.equal(await getCartTransform(s.db, s.orgId, owner, active.id), null);
+    const retired = await getValidation(s.db, s.orgId, owner, validation.id);
+    assert.equal(retired?.enabled, false);
+    assert.equal(retired?.version, validation.version + 1);
     assert.deepEqual(await registrations(), []);
   });
 

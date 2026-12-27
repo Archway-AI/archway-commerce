@@ -102,3 +102,96 @@ export const staticOutputWasm = (stdoutText: string, stderrText = ""): Uint8Arra
     sec(11, [dataSegments.length, ...dataSegments.flat()]),
   ]);
 };
+
+// Opcodes.
+const I32 = (n: number) => [0x41, ...sleb(n)];
+const GET = (i: number) => [0x20, i];
+const SET = (i: number) => [0x21, i];
+const TEE = (i: number) => [0x22, i];
+const STORE = [0x36, 0x02, 0x00];
+const LOAD = [0x28, 0x02, 0x00];
+const LOAD8 = [0x2d, 0x00, 0x00];
+const ADD = [0x6a], SUB = [0x6b], MUL = [0x6c], EQ = [0x46], NE = [0x47], GT_U = [0x4b], GE_U = [0x4f], LT_U = [0x49];
+const BLOCK = [0x02, 0x40], LOOP = [0x03, 0x40], IF = [0x04, 0x40], IF_I32 = [0x04, 0x7f], ELSE = [0x05], END = [0x0b];
+const BR = (d: number) => [0x0c, d], BR_IF = (d: number) => [0x0d, d];
+const CALL = (f: number) => [0x10, f], DROP = [0x1a];
+
+const IN = 65_536;
+const IN_CAP = 131_072;
+const NEEDLE = 1_024;
+const OUT = 4_096;
+
+/**
+ * A WASI guest that reads all of stdin, then writes `then` to stdout when stdin holds `needle` (and, with `atLeast`, the whole number
+ * written right after the needle is at least `atLeast`), else `otherwise`. Locals: 0 total, 1 n, 2 i, 3 j, 4 found, 5 value.
+ */
+export function branchWasm(opts: { needle: string; atLeast?: number; then: unknown; otherwise: unknown }): Buffer {
+  const needle = [...Buffer.from(opts.needle)];
+  const a = [...Buffer.from(JSON.stringify(opts.then))];
+  const b = [...Buffer.from(JSON.stringify(opts.otherwise))];
+  const bAt = OUT + a.length + 16;
+  const L = needle.length;
+  const read = [
+    ...LOOP,
+    ...I32(8), ...I32(0), ...STORE, // nread = 0
+    ...I32(0), ...I32(IN), ...GET(0), ...ADD, ...STORE, // iov.buf
+    ...I32(4), ...I32(IN_CAP), ...GET(0), ...SUB, ...STORE, // iov.len
+    ...I32(0), ...I32(0), ...I32(1), ...I32(8), ...CALL(0), ...DROP, // fd_read(0, iov, 1, &nread)
+    ...I32(8), ...LOAD, ...TEE(1), ...GET(0), ...ADD, ...SET(0),
+    ...GET(1), ...BR_IF(0),
+    ...END,
+  ];
+  const search = [
+    ...BLOCK, // done
+    ...LOOP, // outer
+    ...GET(2), ...I32(L), ...ADD, ...GET(0), ...GT_U, ...BR_IF(1),
+    ...I32(0), ...SET(3),
+    ...BLOCK, // mismatch
+    ...LOOP, // inner
+    ...GET(3), ...I32(L), ...EQ, ...IF, ...I32(1), ...SET(4), ...BR(4), ...END,
+    ...I32(IN), ...GET(2), ...ADD, ...GET(3), ...ADD, ...LOAD8,
+    ...I32(NEEDLE), ...GET(3), ...ADD, ...LOAD8,
+    ...NE, ...BR_IF(1),
+    ...GET(3), ...I32(1), ...ADD, ...SET(3),
+    ...BR(0),
+    ...END, ...END,
+    ...GET(2), ...I32(1), ...ADD, ...SET(2),
+    ...BR(0),
+    ...END, ...END,
+  ];
+  // value = the digits after the needle, read as a whole number; found = value >= atLeast.
+  const threshold = opts.atLeast === undefined ? [] : [
+    ...GET(4), ...IF,
+    ...GET(2), ...I32(L), ...ADD, ...SET(2),
+    ...BLOCK, ...LOOP,
+    ...GET(2), ...GET(0), ...GE_U, ...BR_IF(1),
+    ...I32(IN), ...GET(2), ...ADD, ...LOAD8, ...I32(48), ...SUB, ...TEE(3),
+    ...I32(10), ...LT_U, ...I32(0), ...EQ, ...BR_IF(1),
+    ...GET(5), ...I32(10), ...MUL, ...GET(3), ...ADD, ...SET(5),
+    ...GET(2), ...I32(1), ...ADD, ...SET(2),
+    ...BR(0),
+    ...END, ...END,
+    ...GET(5), ...I32(opts.atLeast), ...GE_U, ...SET(4),
+    ...END,
+  ];
+  const write = [
+    ...I32(0), ...GET(4), ...IF_I32, ...I32(OUT), ...ELSE, ...I32(bAt), ...END, ...STORE,
+    ...I32(4), ...GET(4), ...IF_I32, ...I32(a.length), ...ELSE, ...I32(b.length), ...END, ...STORE,
+    ...I32(1), ...I32(0), ...I32(1), ...I32(8), ...CALL(1), ...DROP,
+  ];
+  const body = [1, 6, 0x7f, ...read, ...search, ...threshold, ...write, ...END];
+  const data = [
+    [0x00, ...I32(NEEDLE), ...END, ...uleb(needle.length), ...needle],
+    [0x00, ...I32(OUT), ...END, ...uleb(a.length), ...a],
+    [0x00, ...I32(bAt), ...END, ...uleb(b.length), ...b],
+  ];
+  return Buffer.from(wasmModule([
+    sec(1, [2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+    sec(2, [2, ...str("wasi_snapshot_preview1"), ...str("fd_read"), 0x00, 0, ...str("wasi_snapshot_preview1"), ...str("fd_write"), 0x00, 0]),
+    sec(3, [1, 1]),
+    sec(5, [1, 0x00, 4]),
+    sec(7, [2, ...str("memory"), 0x02, 0, ...str("_start"), 0x00, 2]),
+    sec(10, [1, ...uleb(body.length), ...body]),
+    sec(11, [data.length, ...data.flat()]),
+  ]));
+}

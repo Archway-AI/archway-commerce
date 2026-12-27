@@ -531,6 +531,10 @@ const coreCatalogue = {
   "customer_payment_methods/update": e("A saved card was updated.", [], paymentMethod),
   "customer_payment_methods/revoke": e("A saved card was revoked.", [], paymentMethod),
   // Functions.
+  "validations/update": e("Archway-specific (no Shopify topic): this installation's cart and checkout validation changed.",
+    ["cm.validation.create", "cm.validation.update", "cm.validation.delete", "cm.app.install", "cm.app.upgrade_source", "cm.app.uninstall"],
+    obj({ id: str(), function_id: str(), enabled: bool(), block_on_failure: bool(), version: int(), operation: str("create, update or delete") },
+      ["id", "function_id", "enabled", "block_on_failure", "version", "operation"])),
   "payment_customizations/update": e("Archway-specific (no Shopify topic): a payment customization registration changed.",
     ["cm.payment_customization.create", "cm.payment_customization.update", "cm.payment_customization.delete", "cm.payment_customization.activate",
       "cm.app.install", "cm.app.upgrade_source", "cm.app.uninstall"],

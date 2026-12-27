@@ -79,6 +79,7 @@ import { bundleExecutors } from "../bundles/executors.ts";
 import { functionExecutors } from "../functions/executors.ts";
 import { cartTransformExecutors } from "./cart-transforms.ts";
 import { paymentCustomizationExecutors } from "./payment-customizations.ts";
+import { validationExecutors } from "./validations.ts";
 import { locationExecutors } from "../locations/executors.ts";
 import { collectionAdminExecutors } from "../catalog/collection-admin.ts";
 import { duplicateExecutors } from "../admin/duplicate-routes.ts";
@@ -293,6 +294,7 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     ...functionExecutors(write),
     ...cartTransformExecutors(write),
     ...paymentCustomizationExecutors(write),
+    ...validationExecutors(write),
     ...appExecutors(write, deps.events ?? eventsConfigFromEnv({})),
     ...platformAppExecutors(deps.events ?? eventsConfigFromEnv({})),
 

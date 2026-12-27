@@ -5,6 +5,7 @@
 //   2. otherwise price the cart, snapshot it into cm__checkouts, count the discount uses, hold the stock;
 //   3. create the Stripe Checkout Session (idempotency key = checkout id) and store its id.
 // A Stripe failure releases everything step 2 took.
+import type { Ctx } from "../context.ts";
 import { CheckoutRefused } from "./refusal.ts";
 import { prepareLandedCost, previewLandedCost } from "../landed-cost/service.ts";
 import { checkoutStockLocks } from "./stock-lock.ts";
@@ -18,7 +19,7 @@ import { giftCardRemovedMessage } from "../giftcards/cart.ts";
 import { GiftCardCodeChanged, holdTender } from "../giftcards/tender.ts";
 import { availableStoreCreditMinor, holdStoreCreditTender } from "../customer/store-credit-tender.ts";
 import { priceCart } from "../cart/pricing.ts";
-import { transformSnapshot } from "../cart/transforms.ts";
+import { functionInputs, transformSnapshot } from "../cart/transforms.ts";
 import { presentInputs } from "../markets/apply.ts";
 import { acceptsFreePayment, applySnapshotDiscountFunctions, priceSnapshot, shopTaxMode } from "../cart/cart.ts";
 import { countCodeUse, discountUseShard, loadCart, loadCheckoutItems, loadDiscounts } from "../cart/store.ts";
@@ -42,7 +43,7 @@ import type { DiscountRow } from "../pricing/load.ts";
 import { shippingDestinations } from "./shipping-countries.ts";
 import { applyCartMarket, unmatchedCountry, packedMarkets, packedRates, rateMemo, unpackMarkets, type PackedMarkets, type PackedRates } from "../markets/store.ts";
 import type { Presentment } from "../markets/store.ts";
-import { applyPaymentCustomizations, recordFunctionRuns } from "../functions/apply.ts";
+import { applyCartValidations, applyPaymentCustomizations, recordFunctionRuns } from "../functions/apply.ts";
 import { providerMethods, type CheckoutPaymentMethod, type CheckoutPaymentSelection } from "./payment-methods.ts";
 import type { PendingFunctionRun } from "../functions/apply.ts";
 import { deferredBalance, lineChargedNow, presentTerms, scheduleKey, termsOf } from "../subscriptions/deferred.ts";
@@ -248,7 +249,14 @@ export type PrepareOptions = {
   agentProfileUrl?: string | null;
 };
 /** What prepare is given beside the caller's options: live rates quoted before its transaction opened, if any (src/checkout/live-quote.ts). */
-type PrepareInputs = PrepareOptions & Pick<CheckoutDeps, "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode"> & { tipping?: TipSettings; preview?: boolean; storefrontFreeCurrency?: string; liveQuote?: LiveQuote | null; canCapture?: (route: Route, currency: string) => boolean };
+type StorefrontStep = "CHECKOUT_INTERACTION" | "CHECKOUT_COMPLETION";
+type PrepareInputs = PrepareOptions & Pick<CheckoutDeps, "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode"> & {
+  tipping?: TipSettings;
+  preview?: boolean;
+  storefrontFree?: Pick<Ctx, "language" | "country"> & { currency: string; step: StorefrontStep };
+  liveQuote?: LiveQuote | null;
+  canCapture?: (route: Route, currency: string) => boolean;
+};
 export type Superseded = { route: CheckoutRoute; kind: "superseded"; orgId: string; checkoutId: string; stripeSessionId: string | null; createdAt: Date };
 
 /** What a checkout keeps of its market: enough to make the order's shop-currency amounts, whatever the rate does afterwards. */
@@ -300,20 +308,29 @@ type Preview = { kind: "preview"; finish: (db: Db) => Promise<Created> };
 export async function previewCheckout(db: Db, deps: CheckoutDeps, orgId: string,
   read: (tx: Tx) => Promise<{ credentials: { token: string; key: string }; cart: { version: number } }>,
   selection: Omit<NonNullable<PrepareOptions["express"]>, "cartVersion">, liveQuote: LiveQuote | null) {
-  const preview = await previewCart(db, orgId, async tx => {
-    const { credentials, cart } = await read(tx);
-    const express = { ...selection, cartVersion: cart.version };
-    const result = await prepare(tx, credentials.token, sha256(credentials.key), new Date(), orgId, deps.settlementCurrency,
-      { preview: true, express, liveQuote, paypalWallets: deps.paypalWallets }, undefined, deps.shippingCountries, deps.tax).catch(mapRefusal);
-    if (result.kind !== "preview") throw new CheckoutRefused("unavailable", "Review the cart before paying.");
-    return result;
-  });
-  return withOrg(orgId, () => preview.finish(db));
+  const pendingRuns: PendingFunctionRun[] = [];
+  try {
+    const preview = await previewCart(db, orgId, async tx => {
+      const { credentials, cart } = await read(tx);
+      const express = { ...selection, cartVersion: cart.version };
+      const result = await prepare(tx, credentials.token, sha256(credentials.key), new Date(), orgId, deps.settlementCurrency,
+        { preview: true, express, liveQuote, paypalWallets: deps.paypalWallets }, pendingRuns, deps.shippingCountries, deps.tax).catch(mapRefusal);
+      if (result.kind !== "preview") throw new CheckoutRefused("unavailable", "Review the cart before paying.");
+      return result;
+    });
+    return await withOrg(orgId, () => preview.finish(db));
+  } finally {
+    await recordFunctionRuns(db, pendingRuns, { metadataOnly: true });
+  }
 }
 
 /** No gateway, carrier or supersession. The caller owns the transaction and has locked the buyer and cart. */
-export async function prepareStorefrontFree(tx: Tx, orgId: string, token: string, key: string, currency: string, pendingRuns?: PendingFunctionRun[]) {
-  const result = await prepare(tx, token, sha256(key), new Date(), orgId, undefined, { storefrontFreeCurrency: currency }, pendingRuns).catch(mapRefusal);
+export async function prepareStorefrontFree(
+  tx: Tx, ctx: Pick<Ctx, "orgId" | "language" | "country">, token: string, key: string, currency: string,
+  pendingRuns: PendingFunctionRun[], step: StorefrontStep,
+) {
+  const storefrontFree = { currency, step, language: ctx.language, country: ctx.country };
+  const result = await prepare(tx, token, sha256(key), new Date(), ctx.orgId, undefined, { storefrontFree }, pendingRuns).catch(mapRefusal);
   if (result.kind !== "created") throw new CheckoutRefused("in_progress", "Review the cart before submitting it again.");
   return result;
 }
@@ -591,7 +608,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   }
   // Re-check the locked checkout's own pricing inputs. A saved free method never authorizes
   // a charge, a future balance, a gift card, store credit, a shipment or a provider quote.
-  if (opts.storefrontFreeCurrency && (cart.currency !== opts.storefrontFreeCurrency || policy.agent ||
+  if (opts.storefrontFree && (cart.currency !== opts.storefrontFree.currency || policy.agent ||
       cart.freePaymentVersion !== cart.version || !acceptsFreePayment(baseSnapshot, pricing.totalMinor))) {
     throw new CheckoutRefused("payments_unavailable", "Review the total and continue in checkout.");
   }
@@ -798,11 +815,28 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   }
   // Only the final route can tell an app which instruments and placements it can customize.
   // A preview uses the requested provider but does not persist the checkout or run logs.
+  // Express and agent checkouts may choose a different rate from the one saved on the cart.
+  const selectedId = offer?.options[0]?.id;
+  const checkoutPricing = selectedId && selectedId !== ship.selectedId
+    ? { ...pricing, engine: { ...pricing.engine, shipping: { ...ship, selectedId } } }
+    : pricing;
+  async function validateCheckout(checkoutTotalMinor: bigint) {
+    if (!inputs.functions.some(fn => fn.validation)) return;
+    // Previews can be retried. Recheck the locked, repriced cart at the final handoff
+    // before starting a payment, even when the buyer skipped the interactive flow.
+    const { errors, runs } = await applyCartValidations({
+      ...functionInputs(orgId, baseSnapshot), pricing: checkoutPricing, checkoutTotalMinor,
+      step: opts.storefrontFree?.step ?? (opts.preview ? "CHECKOUT_INTERACTION" : "CHECKOUT_COMPLETION"),
+      language: opts.storefrontFree?.language, country: opts.storefrontFree?.country,
+    });
+    pendingRuns?.push(...runs);
+    if (errors.length) throw new CheckoutRefused("cart_validation_failed", errors[0].message, errors);
+  }
   async function customizePayments(priced: Created, provider: Route["paymentProvider"]) {
     if (!inputs.functions.length) return;
     const registered = inputs.functions.some(fn => fn.paymentCustomization);
     const customized = await applyPaymentCustomizations({
-      orgId, cart, entries, pricing, priceContext: baseSnapshot.priceContext, functions: inputs.functions, verifiedCustomer: inputs.verifiedCustomer,
+      orgId, cart, entries, pricing: checkoutPricing, priceContext: baseSnapshot.priceContext, functions: inputs.functions, verifiedCustomer: inputs.verifiedCustomer,
       presentmentCurrencyRate: inputs.presentment?.rateText ?? "1.0", shopTimeZone: inputs.shopTimeZone,
       checkoutTotalMinor: priced.totalMinor,
       appMethods: registered ? providerMethods(provider, priced.currency, priced.shopCountry, captureMethod, opts.paypalWallets, opts.express?.wallets) : undefined,
@@ -822,6 +856,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       candidate, inputs.shopCountry, await previewLocations(tx, orgId, stockDemand(snapshot, byId))) : null;
     return { kind: "preview", finish: async db => {
       const { priced } = await price(db, quote ? await quote(db) : { landedCostMode: null });
+      await validateCheckout(priced.totalMinor);
       if (opts.express) await customizePayments(priced, opts.express.provider);
       return { ...priced, deliveryAddress: cart.deliveryAddress };
     } };
@@ -832,8 +867,9 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   }
   const landed = candidate ? await prepareLandedCost(tx, orgId, checkoutId, candidate, inputs.shopCountry, cart.deliveryAddress) : { landedCostMode: null };
   const { priced, taxProvider, taxMode, totalMinor, taxRoute, ddp } = await price(tx, landed);
+  await validateCheckout(totalMinor);
   // Validate the final price before consulting any live gateway or merchant route.
-  const storefrontFree = opts.storefrontFreeCurrency !== undefined;
+  const storefrontFree = opts.storefrontFree !== undefined;
   if (storefrontFree && (totalMinor !== 0n || shipping || taxMode !== "none")) {
     throw new CheckoutRefused("payments_unavailable", "Continue in checkout.");
   }
@@ -932,7 +968,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!country || !shipTo.includes(country)) throw new CheckoutRefused("unavailable", "Choose a delivery address in this checkout’s shipping zone.");
     shipTo = [country];
   } else {
-    if (opts.storefrontFreeCurrency) {
+    if (opts.storefrontFree) {
       // ensureOrder runs in this transaction. Take its counter lock before reserve takes discount and inventory locks.
       await lockOrderNumberInTx(tx, orgId);
     }
