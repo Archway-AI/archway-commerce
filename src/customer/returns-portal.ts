@@ -7,7 +7,8 @@
 // Shows the shop's per-org return policy (window days, final-sale items, restocking fee, return shipping),
 // Shopify's 10 ReturnReason options, refund vs. exchange variant selection, and creates a REQUESTED return
 // that merchants approve or decline in admin and that emits returns/request through the outbox.
-import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { claimsReturnedUnits } from "../returns/claims.ts";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { UserError } from "../admin/input.ts";
@@ -113,13 +114,13 @@ export async function loadPortalContext(db: Db, orgId: string, order: PortalOrde
     db.select({ orderLineId: returnLines.orderLineId, quantity: sql<number>`sum(${returnLines.quantity})::int` })
       .from(returnLines)
       .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
-      .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, order.id), ne(returns.status, "declined")))
+      .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, order.id), claimsReturnedUnits))
       .groupBy(returnLines.orderLineId),
     listReturns(db, orgId, { orderId: order.id, limit: 50 }),
     db.select({ name: shops.name }).from(shops).where(eq(shops.orgId, orgId)),
   ]);
 
-  // A declined or closed return's label is no longer the customer's to use, even before the shop voids it.
+  // A declined, canceled or closed return's label is no longer the customer's to use, even before the shop voids it.
   const labels = await activeReturnLabels(db, orgId, existingReturns.filter((r) => (RETURN_LABEL_STATUSES as readonly string[]).includes(r.status.toLowerCase())).map((r) => r.id));
   const productIds = [...new Set(lines.flatMap((l) => (l.productId ? [l.productId] : [])))];
   const productRows = productIds.length

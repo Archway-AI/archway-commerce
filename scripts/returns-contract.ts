@@ -5,13 +5,13 @@ const lineFields = [
 
 export const returnFields = {
   QueryRoot: ["return", "returnCalculate", "returnPolicyProfile", "returnPolicyProfiles", "returnReasonDefinitions", "returnableFulfillment", "returnableFulfillments"],
-  Mutation: ["returnRequest", "returnCreate", "returnApproveRequest", "returnDeclineRequest", "returnClose", "returnReopen"],
+  Mutation: ["returnRequest", "returnCreate", "returnApproveRequest", "returnDeclineRequest", "returnCancel", "returnClose", "returnReopen"],
   Order: ["returns"],
   ReturnPolicyProfile: ["id", "name", "default", "createdAt", "updatedAt", "returnRules"],
   ReturnPoliciesReturnRules: ["canAcceptReturns", "returnWindowDays", "extendWindowToBusinessDay"],
   Return: [
     "id", "order", "name", "createdAt", "closedAt", "requestApprovedAt", "status", "totalQuantity",
-    "decline", "returnLineItems", "returnShippingFees",
+    "decline", "returnLineItems", "returnShippingFees", "refunds", "transactions",
   ],
   ReturnLineItem: [...lineFields, "fulfillmentLineItem", "restockingFee"],
   ReturnShippingFee: ["id", "amountSet"],

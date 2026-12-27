@@ -301,7 +301,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   FulfillmentOrderLineItem: ["id", "totalQuantity", "remainingQuantity", "lineItem", "variant", "sku", "productTitle", "variantTitle"],
   Refund: [
     "id", "legacyResourceId", "note", "createdAt", "updatedAt", "totalRefundedSet", "refundLineItems",
-    "refundShippingLines", "orderAdjustments", "transactions", "order",
+    "refundShippingLines", "orderAdjustments", "transactions", "order", "return",
   ],
   RefundLineItem: ["id", "lineItem", "quantity", "restockType", "subtotalSet", "totalTaxSet"],
   RefundShippingLine: ["id", "createdAt", "shippingLine", "subtotalAmountSet", "taxAmountSet"],

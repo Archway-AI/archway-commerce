@@ -278,17 +278,18 @@ const readReturn = async (ctx: RenderContext, payload: Payload) => {
   return { ret, order };
 };
 
-const returnHead = (ret: typeof returns.$inferSelect, order: typeof orders.$inferSelect) => ({
-  id: Number(ret.legacyId), admin_graphql_api_id: gid("Return", ret.legacyId), status: ret.status,
+// A later transition can commit before delivery. The topic fixes the status at the time of the event.
+const returnHead = (ret: typeof returns.$inferSelect, order: typeof orders.$inferSelect, status: "requested" | "open" | "declined") => ({
+  id: Number(ret.legacyId), admin_graphql_api_id: gid("Return", ret.legacyId), status,
   order: { id: Number(order.legacyId), admin_graphql_api_id: gid("Order", order.legacyId) },
 });
 
 /** returns/request and returns/approve: the return with its lines, in Shopify's REST shape. */
-const returnWhole: Renderer = async (ctx, payload) => {
+const returnWhole = (status: "requested" | "open"): Renderer => async (ctx, payload) => {
   const { ret, order } = await readReturn(ctx, payload);
   const lines = await ctx.db.select().from(returnLines).where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id));
   return {
-    ...returnHead(ret, order),
+    ...returnHead(ret, order, status),
     total_return_line_items: lines.reduce((sum, l) => sum + l.quantity, 0),
     name: returnName(order, ret),
     return_line_items: lines.map((l) => ({
@@ -303,14 +304,14 @@ const returnWhole: Renderer = async (ctx, payload) => {
 
 const returnDeclined: Renderer = async (ctx, payload) => {
   const { ret, order } = await readReturn(ctx, payload);
-  return { ...returnHead(ret, order), decline: { reason: ret.declineReason, note: ret.declineNote } };
+  return { ...returnHead(ret, order, "declined"), decline: { reason: ret.declineReason, note: ret.declineNote } };
 };
 
-const returnTransition: Renderer = async (ctx, payload) => ({
+const returnTransition = (status: "canceled" | "closed" | "open"): Renderer => async (_ctx, payload) => ({
   id: payload.id,
   admin_graphql_api_id: payload.admin_graphql_api_id,
   order_id: payload.order_id,
-  status: ctx.topic === "returns/reopen" ? "open" : "closed",
+  status,
 });
 
 // ---- selling plan groups --------------------------------------------------------------------------
@@ -450,11 +451,12 @@ registerRenderers({
   "discounts/delete": discountDeleted,
   "discounts/redeemcode_added": redeemCodeChanged,
   "discounts/redeemcode_removed": redeemCodeChanged,
-  "returns/request": returnWhole,
-  "returns/approve": returnWhole,
+  "returns/request": returnWhole("requested"),
+  "returns/approve": returnWhole("open"),
   "returns/decline": returnDeclined,
-  "returns/close": returnTransition,
-  "returns/reopen": returnTransition,
+  "returns/cancel": returnTransition("canceled"),
+  "returns/close": returnTransition("closed"),
+  "returns/reopen": returnTransition("open"),
   "selling_plan_groups/create": sellingPlanGroup,
   "selling_plan_groups/update": sellingPlanGroup,
   "selling_plan_groups/delete": sellingPlanGroupDeleted,

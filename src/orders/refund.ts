@@ -19,6 +19,7 @@
 // Re-running a request whose plan exists skips step 1 and returns the stored answer once step 3 is done.
 import { createHash, randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { claimsReturnedUnits } from "../returns/claims.ts";
 import { withTx } from "../db/client.ts";
 import type { Db, Tx, Queryable } from "../db/client.ts";
 import type { CheckoutDeps } from "../checkout/config.ts";
@@ -755,7 +756,7 @@ export async function refundLinesProblem(db: Queryable, order: OrderRow, items: 
   const lines = ids.length ? await db.select().from(orderLines).where(and(eq(orderLines.orgId, order.orgId), eq(orderLines.orderId, order.id), inArray(orderLines.id, ids))) : [];
   const returned = await db.select({ lineId: returnLines.orderLineId, units: sql<number>`sum(${returnLines.quantity})::int` }).from(returnLines)
     .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
-    .where(and(eq(returnLines.orgId, order.orgId), eq(returnLines.orderId, order.id), ne(returns.status, "declined"))).groupBy(returnLines.orderLineId);
+    .where(and(eq(returnLines.orgId, order.orgId), eq(returnLines.orderId, order.id), claimsReturnedUnits)).groupBy(returnLines.orderLineId);
   const storedLines = sql`coalesce(${govRequests.params} -> 'refundLineItems', ${govRequests.params} -> 'lineItems')`;
   const earlier = await db.select({ id: govRequests.id, items: sql<unknown>`${storedLines}` }).from(govRequests)
     .where(and(refundRequestsOn(order), requestId ? ne(govRequests.id, requestId) : undefined, sql`jsonb_typeof(${storedLines}) = 'array'`));

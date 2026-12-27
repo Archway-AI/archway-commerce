@@ -3,9 +3,18 @@ import { renderToStaticMarkup as html } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { RESOURCE_SCOPES } from "../../../../src/governance/staff-roles.ts";
 import type { KeyRecord } from "../../src/lib/engine-types.ts";
-import { ACCESS_CHOICES, RESOURCE_ROWS, SENSITIVE_ROWS, accessBody, accessSummary, choiceOf, customRefusal, toggleScope } from "../../src/lib/staff-roles.ts";
+import { ACCESS_CHOICES, RESOURCE_ROWS, SENSITIVE_ROWS, accessBody, accessSummary, canWrite, choiceOf, customRefusal, toggleScope } from "../../src/lib/staff-roles.ts";
 
 vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ refresh: () => {} }) }));
+
+it("distinguishes staff return and shipping grants while retaining legacy and owner access", () => {
+  expect(canWrite("staff", ["read_orders"], "write_orders")).toBe(false);
+  expect(canWrite("staff", ["read_orders", "write_fulfillments"], "write_orders")).toBe(false);
+  expect(canWrite("staff", ["write_orders"], "write_orders")).toBe(true);
+  expect(canWrite("staff", ["write_orders"], "write_fulfillments")).toBe(false);
+  expect(canWrite("staff", ["finance"], "write_orders")).toBe(true);
+  expect(canWrite("owner", ["read_orders"], "write_orders")).toBe(true);
+});
 
 const base = { principalId: "p", kind: "person" as const, onBehalfOf: null, status: "active" as const, keyPrefix: "cmk_", expiresAt: null, revokedAt: null, createdAt: "2026-01-01T00:00:00Z" };
 const rec = (over: Partial<KeyRecord> & Pick<KeyRecord, "id" | "role" | "display">): KeyRecord => ({ ...base, scopes: [], ...over });

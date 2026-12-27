@@ -209,6 +209,38 @@ test.describe("ADMINPARITY3 item 24: Returns", () => {
     await shots(page, "24-returns-list");
   });
 
+  test("a closed return can reopen, but cancellation is confirmed and final", async ({ page, request }) => {
+    const fx = loadFixture();
+    const order = await paidFulfilledOrder(request, fx, 1);
+    await signIn(page, fx.keys.owner);
+    await page.goto(`/orders/${order.id}/return`);
+    await page.getByRole("checkbox").first().click();
+    await page.getByRole("button", { name: "Create return" }).click();
+    await expect(page).toHaveURL(/\/returns\//);
+    await page.getByRole("button", { name: "Close return" }).click();
+    const reopen = page.getByRole("button", { name: "Reopen return" });
+    await reopen.click();
+    const cancel = page.getByTestId("page-actions").getByRole("button", { name: "Cancel return" });
+    await cancel.click();
+    const dialog = page.getByRole("dialog", { name: /Cancel return/ });
+    await dialog.getByRole("button", { name: "Keep return open" }).click();
+    await expect(cancel).toBeFocused();
+    await cancel.click();
+    await dialog.getByRole("button", { name: "Cancel return" }).click();
+    const timeline = page.getByRole("region", { name: "Timeline" });
+    await expect(timeline).toContainText("Return canceled");
+    await page.reload();
+    await expect(timeline).toContainText("Return approved");
+    await expect(timeline).toContainText("Return canceled");
+    await expect(page.getByRole("region", { name: "Summary" })).toContainText("No refund or payment is due");
+    await expect(reopen).toHaveCount(0);
+    await expect(cancel).toHaveCount(0);
+    await page.goto("/returns?status=canceled");
+    const row = page.getByRole("row").filter({ hasText: `#${order.number}-R` });
+    await expect(row).toContainText("Canceled");
+    await expect(row).toContainText("No balance");
+  });
+
   test("decline with a reason ends the request", async ({ page, request }) => {
     const fx = loadFixture();
     const order = await paidFulfilledOrder(request, fx, 1);

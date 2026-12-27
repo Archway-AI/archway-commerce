@@ -8,6 +8,7 @@ import { pageHrefs } from "../../../lib/index-query.ts";
 import { RowLink, flat } from "../../../lib/list-page.tsx";
 import { formatNetBalance, returnStatusWord } from "../../../lib/returns.ts";
 import { requireServerSession } from "../../../lib/principal.ts";
+import { canWrite } from "../../../lib/staff-roles.ts";
 import { getShopTimezone } from "../../../lib/shop-timezone.ts";
 import { loadList, pagingQuery } from "../../../lib/reads.ts";
 import { savedViewsFor } from "../../../lib/views.ts";
@@ -15,7 +16,7 @@ import { savedViewsFor } from "../../../lib/views.ts";
 export const metadata: Metadata = { title: "Returns" };
 export const dynamic = "force-dynamic";
 
-const STATUSES = ["requested", "open", "declined", "closed"] as const;
+const STATUSES = ["requested", "open", "declined", "closed", "canceled"] as const;
 
 export default async function ReturnsPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const session = await requireServerSession();
@@ -58,10 +59,10 @@ export default async function ReturnsPage({ searchParams }: { searchParams: Prom
         filters={[{ key: "status", label: "Status", type: "select", options: STATUSES.map((s) => ({ value: s, label: s[0]!.toUpperCase() + s.slice(1) })) }]}
         params={params}
         views={views}
-        bulkActions={[
+        bulkActions={canWrite(session.principal.role, session.principal.scopes, "write_orders") ? [
           { label: "Approve returns", action: "cm.return.approve", method: "POST", path: "/returns/{id}/approve" },
           { label: "Decline returns", action: "cm.return.decline", method: "POST", path: "/returns/{id}/decline", body: { declineReason: "OTHER" }, tone: "danger", confirm: "Decline {n} return(s)?" },
-        ]}
+        ] : []}
         prevHref={prevHref}
         nextHref={nextHref}
         empty={{ icon: "returns", text: "Return requests from customers will show here. Start a return from an order." }}

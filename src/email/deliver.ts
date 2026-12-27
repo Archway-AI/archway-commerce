@@ -246,6 +246,10 @@ async function composeReturn(db: Db, row: Claimed, at: Delivery): Promise<Messag
   const orgId = row.org_id;
   const event = row.payload as ReturnType<typeof returnPayload>;
   const { order, shopName } = await loadOrder(db, orgId, big(event.order_id));
+  const [canceled] = await db.select({ id: returns.id }).from(returns).where(and(
+    eq(returns.orgId, orgId), eq(returns.orderId, order.id), eq(returns.legacyId, big(event.id)), eq(returns.status, "canceled"),
+  ));
+  if (canceled) throw new Skip("Return was canceled");
   const titles = await db.select({ id: orderLines.id, title: orderLines.productTitle }).from(orderLines)
     .where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
   const byId = new Map(titles.map(item => [item.id, item.title]));

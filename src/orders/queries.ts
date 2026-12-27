@@ -459,6 +459,9 @@ export async function getOrder(db: Queryable, orgId: string, ref: string, { incl
           : `Approved by staff`,
       });
     }
+    if (ret.status === "CANCELED") {
+      timeline.push({ at: ret.updatedAt, kind: "return", title: `Return ${ret.name} canceled`, detail: "No items restocked or refunded" });
+    }
     if (ret.declinedAt) {
       // The note staff wrote is free text about the customer, kept in its own field (`note`), which the personal-data guard hides.
       timeline.push({ at: ret.declinedAt, kind: "return", title: `Return ${ret.name} declined`, detail: ret.decline?.reason ?? "OTHER", note: ret.decline?.note ?? null });

@@ -1,8 +1,17 @@
 // A staff key's access as the staff screen shows and edits it: the engine's own presets and scopes (src/governance/staff-roles.ts), grouped by resource.
-import { ROLE_PRESETS, type PermissionMode, type RolePresetName, type Scope } from "../../../../src/governance/staff-roles.ts";
+import { isResourceScope, isScope, ROLE_PRESETS, type PermissionMode, type ResourceScope, type RolePresetName, type Scope } from "../../../../src/governance/staff-roles.ts";
 import type { KeyRecord } from "./engine-types.ts";
+import type { Role } from "./session.ts";
 
 export { ROLE_PRESETS, type PermissionMode, type RolePresetName, type Scope };
+
+/** Staff without resource scopes retain legacy access. The engine checks the current grants on every write. */
+export function canWrite(role: Role, scopes: readonly string[] | undefined, needed: ResourceScope, settingsPage = false): boolean {
+  if (role === "owner") return true;
+  if (role === "agent") return !settingsPage;
+  const scoped = scopes?.some((scope) => isScope(scope) && isResourceScope(scope));
+  return !scoped || (scopes ?? []).includes(needed);
+}
 
 export type AccessChoice = RolePresetName | "custom";
 export const ACCESS_CHOICES: readonly { value: AccessChoice; label: string }[] = [

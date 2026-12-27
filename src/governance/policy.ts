@@ -269,6 +269,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.return.decline": { level: 1 },
   "cm.return.receive": { level: 2 },
   "cm.return.restock": { level: 2 },
+  "cm.return.cancel": { level: 2 },
   "cm.return.close": { level: 2 },
   "cm.return.reopen": { level: 2 },
   "cm.return.settle_exchange": { level: 2, over: { above: 4999, level: 1 } },

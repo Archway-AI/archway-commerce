@@ -22,7 +22,7 @@ import { buyInput } from "../fulfillment/labels.ts";
 import { listReturns, loadReturn, noteOf, parseDeclineBody, parseItems, parseRequestBody, presentReturn, refundableOf, returnDetail, returnName } from "./store.ts";
 import type { ReturnDetail } from "./store.ts";
 
-const STATUSES: readonly ReturnStatus[] = ["requested", "open", "declined", "closed"];
+const STATUSES: readonly ReturnStatus[] = ["requested", "open", "declined", "closed", "canceled"];
 
 export function registerReturnRoutes(app: Hono, kit: AdminKit): void {
   const { db, org, write, writeFor, read, id, version } = kit;
@@ -91,6 +91,11 @@ export function registerReturnRoutes(app: Hono, kit: AdminKit): void {
     const ret = await returnIn(orgId, returnId, ["open"], "closed");
     return { id: returnId, expectedVersion: ret.version };
   }, { action: "cm.return.close", matches: (stored, _body, c) => stored.id === c.req.param("returnId") }));
+  app.post(`${org}/returns/:returnId/cancel`, write("cm.return.cancel", async (orgId, _body, c) => {
+    const returnId = id(c, "returnId");
+    const ret = await returnIn(orgId, returnId, ["open"], "canceled");
+    return { id: returnId, expectedVersion: ret.version };
+  }, { action: "cm.return.cancel", matches: (stored, _body, c) => stored.id === c.req.param("returnId") }));
   app.post(`${org}/returns/:returnId/reopen`, write("cm.return.reopen", async (orgId, _body, c) => {
     const returnId = id(c, "returnId");
     const ret = await returnIn(orgId, returnId, ["closed"], "reopened");

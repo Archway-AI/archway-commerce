@@ -3,11 +3,12 @@
 // Item refunds and returns pay a unit's value out of what the customer paid. That sum is only proven for an order whose units were all paid in
 // one sale, by one payment, and never changed. So, until the ledger tracks funded units:
 //   - an order with a committed edit, an exchange, or more than one Stripe sale payment: no refund by item, no return (a refund by amount stays);
-//   - an order with a live refund by item, or a return that was not declined: no edit, staged or direct;
+//   - an order with a live refund by item, or a return that still claims units: no edit, staged or direct;
 //   - an exchange is refused everywhere.
 // Callers hold the order lock and ask `fenceRefusal` with the order they locked, at request time and again at execution. A caller throws its own
 // error type with the message it gets back: the rule and the words live here only.
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { claimsReturnedUnits } from "../returns/claims.ts";
 import type { Queryable } from "../db/client.ts";
 import { providerOperations, orderEdits, returnExchangeLines, returns } from "../db/schema.ts";
 import { editPayments } from "./payment-intents.ts";
@@ -45,8 +46,8 @@ export async function fenceFacts(q: Queryable, order: Pick<OrderRow, "orgId" | "
   const [edit] = await q.select({ one: sql<number>`1` }).from(orderEdits).where(and(eq(orderEdits.orgId, order.orgId), eq(orderEdits.orderId, order.id))).limit(1);
   const [exchange] = await q.select({ one: sql<number>`1` }).from(returnExchangeLines)
     .innerJoin(returns, and(eq(returns.orgId, returnExchangeLines.orgId), eq(returns.id, returnExchangeLines.returnId)))
-    .where(and(eq(returnExchangeLines.orgId, order.orgId), eq(returnExchangeLines.orderId, order.id), ne(returns.status, "declined"))).limit(1);
-  const [live] = await q.select({ one: sql<number>`1` }).from(returns).where(and(eq(returns.orgId, order.orgId), eq(returns.orderId, order.id), ne(returns.status, "declined"))).limit(1);
+    .where(and(eq(returnExchangeLines.orgId, order.orgId), eq(returnExchangeLines.orderId, order.id), claimsReturnedUnits)).limit(1);
+  const [live] = await q.select({ one: sql<number>`1` }).from(returns).where(and(eq(returns.orgId, order.orgId), eq(returns.orderId, order.id), claimsReturnedUnits)).limit(1);
   const payments = await editPayments(q, order);
   const itemRefunds = (await liveDirectRefundLines(q, order.orgId, order.id)).length + (await failedSplitRefundLines(q, order.orgId, order.id)).length;
   return {

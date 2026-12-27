@@ -111,6 +111,31 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     }
   });
 
+  test("a canceled return releases the item on the signed buyer status page", async () => {
+    const { order, lineB } = await placeOrder("canceled-return@example.com", { b: 1 });
+    assert.equal((await adminCall("POST", `/orders/${order.number}/fulfillments`, { notifyCustomer: false })).status, 201);
+    const created = await adminCall("POST", `/orders/${order.number}/returns/create`, {
+      returnLineItems: [{ lineItemId: lineB, quantity: 1 }],
+    });
+    assert.equal(created.status, 201);
+    const link = new URL(orderStatusLink(cApp.deps.publicUrl, SECRET, order, cApp.deps.now()));
+    const formPath = `${link.pathname}/return${link.search}`;
+    const before = await (await cApp.app.request(formPath)).text();
+    assert.doesNotMatch(before, /name="select_0"/);
+    const canceled = await adminCall("POST", `/returns/${created.json.return.id}/cancel`, {});
+    assert.equal(canceled.status, 200, JSON.stringify(canceled.json));
+    const status = await (await cApp.app.request(link.pathname + link.search)).text();
+    assert.match(status, /Return canceled/);
+    const after = await (await cApp.app.request(formPath)).text();
+    assert.match(after, /name="select_0"/);
+    const submitted = await cApp.app.request(formPath, {
+      method: "POST", headers: FORM_HEADERS,
+      body: form({ lineCount: "1", select_0: "1", lineItemId_0: lineB!, quantity_0: "1", reason_0: "UNWANTED", resolution_0: "refund" }),
+    });
+    assert.equal(submitted.status, 201);
+    assert.match(await submitted.text(), new RegExp(`#${order.number}-R2`));
+  });
+
   test("guest portal, plain return (order number + email): HTML lookup, policy display, submit return request, admin approve & decline, status page visibility", async () => {
     // Configure shop return policy so shopper sees custom window and shipping fee.
     const pol = await adminCall("PUT", "/return-policy", { returnWindowDays: 21, restockingFeePercent: 5, freeReturnShipping: false, returnShippingFeeMinor: 400, allowExchanges: true });

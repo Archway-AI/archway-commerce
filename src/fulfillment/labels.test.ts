@@ -299,6 +299,8 @@ describe("shipping labels through the admin API", () => {
         const bought = await w.ok("POST", `/returns/${ret.id}/shipping-label`, body, 201);
         assert.equal(bought.label.direction, "return");
         assert.equal(bought.label.returnId, ret.id);
+        await refused("POST", `/returns/${ret.id}/cancel`, {}, 409, "INVALID_STATE");
+        assert.equal((await row(bought.label.id)).status, "purchased");
         assert.equal(bought.label.reference, `ret:${ret.id}:1`);
         await w.ok("POST", `/returns/${ret.id}/shipping-label`, body, 201);
         const events = await w.events("shipping_labels/return_purchased");
@@ -439,6 +441,7 @@ describe("shipping labels through the admin API", () => {
     const returnBody = { rateId: returnRate.rateId, shipmentId: returnRate.shipmentId };
     account.state.nextPurchase = "down";
     await refused("POST", `/returns/${ret.id}/shipping-label`, returnBody, 502, "LABEL_PROVIDER_ERROR");
+    await refused("POST", `/returns/${ret.id}/cancel`, {}, 409, "INVALID_STATE");
     await w.ok("POST", `/returns/${ret.id}/close`, {});
     const [owed] = (await w.t.pool.query("select * from base.cm__shipping_labels where return_id = $1", [ret.id])).rows;
     assert.equal(owed.status, "pending");

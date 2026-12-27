@@ -16,7 +16,7 @@ import { parseSettleMode, settleExchangeCharge } from "./exchange.ts";
 import { parseReturnPolicyInput, saveReturnPolicy } from "./policy.ts";
 import {
   approveReturn, checkedRequestPlan, createOpenReturn, declineReturn,
-  parseDeclineBody, parseItems, receiveReturn, requestReturn, restockReturn, transitionReturn,
+  parseDeclineBody, parseItems, receiveReturn, requestReturn, restockReturn, transitionReturn, type ReturnTransition,
 } from "./store.ts";
 
 const text = (p: Params, name: string) => p[name] as string;
@@ -36,7 +36,7 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
   const asRequester = (status: 200 | 201, run: (tx: Tx, orgId: string, p: Params, requestId: string, by: string) => Promise<unknown>): Executor =>
     (ctx, p) => write(status, (tx, orgId, params, requestId) => run(tx, orgId, params, requestId, ctx.requester.display))(ctx, p);
 
-  const transition = (action: "cm.return.close" | "cm.return.reopen"): Executor => (ctx, p) =>
+  const transition = (action: ReturnTransition): Executor => (ctx, p) =>
     write(200, (tx, org) => transitionReturn(tx, org, text(p, "id"), action, version(p), ctx.requester.app))(ctx, p);
 
   const executors: Executors = {
@@ -51,6 +51,7 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
     },
     "cm.return.restock": write(200, (tx, org, p, requestId) => restockReturn(tx, org, text(p, "id"), version(p), parseItems(p.returnLineItems), (p.locationId ?? null) as string | null, requestId)),
     "cm.return.close": transition("cm.return.close"),
+    "cm.return.cancel": transition("cm.return.cancel"),
     "cm.return.reopen": transition("cm.return.reopen"),
     "cm.return_policy.set": write(200, (tx, org, p) => saveReturnPolicy(tx, org, parseReturnPolicyInput(p.patch), p.expectedVersion === undefined ? undefined : version(p))),
   };

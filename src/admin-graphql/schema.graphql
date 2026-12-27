@@ -7661,6 +7661,7 @@ type Mutation {
   publishableUnpublish(id: ID!, input: [PublicationInput!]!): PublishableUnpublishPayload
   refundCreate(input: RefundInput!): RefundCreatePayload
   returnApproveRequest(input: ReturnApproveRequestInput!): ReturnApproveRequestPayload
+  returnCancel(id: ID!): ReturnCancelPayload
   returnClose(id: ID!): ReturnClosePayload
   returnCreate(returnInput: ReturnInput!): ReturnCreatePayload
   returnDeclineRequest(input: ReturnDeclineRequestInput!): ReturnDeclineRequestPayload
@@ -9773,9 +9774,16 @@ type Refund implements Node {
   orderAdjustments(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): OrderAdjustmentConnection!
   refundLineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): RefundLineItemConnection!
   refundShippingLines(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): RefundShippingLineConnection!
+  return: Return
   totalRefundedSet: MoneyBag!
   transactions(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): OrderTransactionConnection!
   updatedAt: DateTime!
+}
+
+type RefundConnection {
+  edges: [RefundEdge!]!
+  nodes: [Refund!]!
+  pageInfo: PageInfo!
 }
 
 type RefundCreatePayload {
@@ -9792,6 +9800,11 @@ input RefundDutyInput {
 enum RefundDutyRefundType {
   PROPORTIONAL
   FULL
+}
+
+type RefundEdge {
+  cursor: String!
+  node: Refund!
 }
 
 input RefundInput {
@@ -9893,11 +9906,13 @@ type Return implements Node {
   id: ID!
   name: String!
   order: Order!
+  refunds(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): RefundConnection!
   requestApprovedAt: DateTime
   returnLineItems(processingStatus: ReturnProcessingStatusFilterInput, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnLineItemTypeConnection!
   returnShippingFees: [ReturnShippingFee!]!
   status: ReturnStatus!
   totalQuantity: Int!
+  transactions(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): OrderTransactionConnection!
 }
 
 input ReturnApproveRequestInput {
@@ -9906,6 +9921,11 @@ input ReturnApproveRequestInput {
 }
 
 type ReturnApproveRequestPayload {
+  return: Return
+  userErrors: [ReturnUserError!]!
+}
+
+type ReturnCancelPayload {
   return: Return
   userErrors: [ReturnUserError!]!
 }

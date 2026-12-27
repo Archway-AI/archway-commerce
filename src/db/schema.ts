@@ -3955,7 +3955,7 @@ export const ucpCartOrigins = base.table(
 
 // ---- Returns, gift cards (db/0011_returns_giftcards.sql) -------------------------------------------
 
-export type ReturnStatus = "requested" | "open" | "declined" | "closed";
+export type ReturnStatus = "requested" | "open" | "declined" | "closed" | "canceled";
 export type ReturnReason = "color" | "defective" | "not_as_described" | "other" | "size_too_large" | "size_too_small" | "style" | "unknown" | "unwanted" | "wrong_item";
 export type DeclineReason = "final_sale" | "return_period_ended" | "other";
 export type ReturnSource = "admin" | "customer_portal";

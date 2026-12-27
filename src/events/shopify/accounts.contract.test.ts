@@ -14,7 +14,8 @@ import { sellingPlans } from "../../db/schema.ts";
 import { GROUP_BODY, planCart, startCheckout, subscriptionEvent, subscriptionSessionEvent, world } from "../../subscriptions/test-support.ts";
 import type { World } from "../../subscriptions/test-support.ts";
 import { renderPayload } from "./render.ts";
-import { settleWebhookDeliveries } from "../webhooks.ts";
+import { orderWorld } from "../../orders/test-support.ts";
+import { deliverWebhooks, retryDelayMs, settleWebhookDeliveries } from "../webhooks.ts";
 import type { EventsConfig } from "../webhooks.ts";
 import { assertMatchesSample, SAMPLES, webhookProbe } from "./contract-support.ts";
 import type { Delivered } from "./contract-support.ts";
@@ -271,6 +272,55 @@ describe("shop/redact", () => {
     assertMatchesSample("shop/redact", JSON.parse(JSON.stringify(body)));
     assert.deepEqual(body, { shop_id: shopIdOf(s.orgId), shop_domain: domain });
   });
+});
+
+test("a delayed cancellation and its retry preserve one return's original transitions", async t => {
+  const w = await orderWorld("return-events", { events: config });
+  t.after(() => w.done());
+  for (const topic of ["returns/request", "returns/approve", "returns/cancel"]) {
+    await w.ok("POST", "/webhooks", { topic, webhookSubscription: { callbackUrl: "https://probe.example.com/returns", format: "JSON" } }, 201);
+  }
+  const order = await w.place([{ variant: w.shop.A, quantity: 1 }]);
+  await w.ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+  const [line] = (await w.t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [w.shop.orgId, order.id])).rows;
+  const open = async () => (await w.ok("POST", `/orders/${order.number}/returns/create`, {
+    returnLineItems: [{ lineItemId: line.id, quantity: 1, customerNote: "changed my mind" }],
+  }, 201)).return;
+  const first = await open();
+  await w.ok("POST", `/returns/${first.id}/cancel`, {});
+
+  const sent: Delivered[] = [];
+  const collect = (now: Date, cancelStatus: number) => deliverWebhooks(w.db, config, {
+    now,
+    fetch: async (url, init) => {
+      const headers = init!.headers as Record<string, string>;
+      const topic = headers["x-shopify-topic"];
+      const raw = String(init!.body);
+      sent.push({ topic, headers, body: JSON.parse(raw), raw, url: String(url) });
+      return new Response("", { status: topic === "returns/cancel" ? cancelStatus : 200 });
+    },
+  });
+  const start = Date.now() + 1000;
+  assert.equal((await collect(new Date(start), 503)).failed, 1);
+  assert.equal(sent.length, 3);
+  assert.equal(sent.find(d => d.topic === "returns/request")?.body.status, "requested");
+  assert.equal(sent.find(d => d.topic === "returns/approve")?.body.status, "open");
+  const canceled = sent.find(d => d.topic === "returns/cancel")!;
+  assertMatchesSample("returns/cancel", canceled.body);
+  assert.deepEqual(canceled.body, {
+    id: Number(first.legacyResourceId), admin_graphql_api_id: first.admin_graphql_api_id, order_id: Number(order.legacyId), status: "canceled",
+  });
+
+  const replacement = await open();
+  assert.notEqual(replacement.id, first.id);
+  await collect(new Date(start + retryDelayMs(1) + 5000), 200);
+  const attempts = sent.filter(d => d.topic === "returns/cancel");
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].raw, canceled.raw);
+  for (const name of ["x-shopify-webhook-id", "x-shopify-event-id", "x-shopify-triggered-at"]) {
+    assert.ok(canceled.headers[name]);
+    assert.equal(attempts[1].headers[name], canceled.headers[name]);
+  }
 });
 
 describe("discounts, returns and selling plan groups", () => {

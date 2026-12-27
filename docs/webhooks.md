@@ -4,7 +4,7 @@
 
 A Shopify app's webhook handler works unchanged against Archway: the same headers, the same signature, the same JSON resource, the same topic names. This page says what is the same, what differs, and which of Shopify's topics Archway sends.
 
-Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 95 of them (69 with Shopify's REST resource as the body); the other 139 are listed below with the reason each is not sent.
+Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 96 of them (70 with Shopify's REST resource as the body); the other 138 are listed below with the reason each is not sent.
 
 ## Subscribing
 
@@ -249,7 +249,7 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 | `SUBSCRIPTION_BILLING_ATTEMPTS_SUCCESS` | `subscription_billing_attempts/success` | yes | Shopify | same name |
 | `SUBSCRIPTION_BILLING_ATTEMPTS_FAILURE` | `subscription_billing_attempts/failure` | yes | Shopify | same name |
 | `SUBSCRIPTION_BILLING_ATTEMPTS_CHALLENGED` | `subscription_billing_attempts/challenged` | yes | Shopify | same name |
-| `RETURNS_CANCEL` | `returns/cancel` | no | | Not emitted yet: Archway has the feature but nothing queues this event. |
+| `RETURNS_CANCEL` | `returns/cancel` | yes | Shopify | same name |
 | `RETURNS_CLOSE` | `returns/close` | yes | Shopify | same name |
 | `RETURNS_REOPEN` | `returns/reopen` | yes | Shopify | same name |
 | `RETURNS_REQUEST` | `returns/request` | yes | Shopify | same name |

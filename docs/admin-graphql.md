@@ -147,7 +147,7 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | Order edit staging | `cm.order_edit.begin` and staged line, discount and shipping actions | 2 | No |
 | `orderEditCommit` | `cm.order_edit.commit` | 1 | Yes |
 | `orderMarkAsPaid`, `orderCreateManualPayment` | `cm.order.mark_as_paid` | 1 | Yes |
-| `returnRequest`, `returnClose`, `returnReopen` | `cm.return.request`, `cm.return.close`, `cm.return.reopen` | 2 | No |
+| `returnRequest`, `returnCancel`, `returnClose`, `returnReopen` | `cm.return.request`, `cm.return.cancel`, `cm.return.close`, `cm.return.reopen` | 2 | No |
 | `returnCreate`, `returnApproveRequest`, `returnDeclineRequest` | `cm.return.create`, `cm.return.approve`, `cm.return.decline` | 1 | No |
 | `fulfillmentOrderMove`, `fulfillmentOrderReschedule` | `cm.fulfillment_order.move`, `cm.fulfillment_order.reschedule` | 2 | No |
 | `fulfillmentTrackingInfoUpdate`, `fulfillmentCancel`, `fulfillmentEventCreate` | `cm.fulfillment.update`, `cm.fulfillment.cancel`, `cm.fulfillment_event.create` | 2 | No |
@@ -163,6 +163,16 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | `metafieldsSet` | `cm.metafield.set` | 2 | No |
 | `fulfillmentOrderHold` | `cm.fulfillment_order.hold` | 2 | No |
 | `fulfillmentOrderReleaseHold` | `cm.fulfillment_order.release_hold` | 2 | No |
+
+### Following a return's refunds
+
+Use [Return.refunds and Return.transactions](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Return) to page through the refunds and tender transactions linked to one return. Follow [Refund.return](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Refund) in the other direction. An order refund issued independently has a null return. Apps need access to both returns and orders to traverse these links. For settlement, check the transaction status.
+
+### Canceling an unprocessed return
+
+Use [returnCancel](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/returnCancel) with a return ID and `write_returns`. Only an open return can be canceled. Receipt, restock, a refund, an outstanding label purchase, a purchased label or a canceled fulfillment can prevent cancellation. A successful cancellation restores the original shipment's returnable quantity. It preserves the approval time and publishes `returns/cancel` once. It does not move inventory or issue a refund.
+
+Retry the same request with its original key. To accept the goods after cancellation, create a new return. A canceled return cannot be reopened. The deprecated notification argument and marketplace-only grants are unsupported.
 
 ### Reopening a return
 

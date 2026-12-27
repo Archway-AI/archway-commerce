@@ -1,8 +1,9 @@
 // Returns and exchanges: a customer's request to send goods back (optionally swapping for exchange variants), and what happens to it.
-// States follow Shopify's Return (REQUESTED, OPEN, DECLINED, CLOSED):
+// States follow Shopify's Return (REQUESTED, OPEN, DECLINED, CLOSED, CANCELED):
 //
 //   requested --approve--> open --close--> closed          requested --decline--> declined
 //                          open <--reopen-- closed
+//                          open --cancel--> canceled
 //
 // An open return takes goods in (`receive`) and puts them back on the shelf (`restock`).
 // When a return includes exchangeLineItems, approving reserves (commits) the exchange variant's stock, creates the exchange order line(s)
@@ -12,12 +13,12 @@
 //
 // Lock order: when exchange lines are approved, the order row comes first (matching editOrder & createFulfillment), then the return row,
 // then products/variants/stock levels in sorted variant order.
-// Refund reservations also lock the order row before the return row and any stock levels.
+// Return cancellations and refund reservations also lock the order row before the return row and any stock levels.
 // A return line reserves its credit when it is asked for (creditMinor, creditTaxMinor): an order edit may not take those units or that money off
 // the line while the return stands (protectReturnCredits).
 import { displayOrderName } from "../orders/name.ts";
 import { createHash, randomUUIDv7 } from "node:crypto";
-import { and, asc, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { UserError } from "../admin/input.ts";
 import { ordersCutoff } from "../apps/guard.ts";
@@ -30,7 +31,7 @@ import type { Queryable, Tx } from "../db/client.ts";
 import { notifyBackInStock } from "../inventory/waitlist-notify.ts";
 import {
   fulfillmentLines, fulfillmentOrders, fulfillments, govRequests, inventoryAdjustments, inventoryLevels, locations,
-  orderLines, orders, outbox, products, refunds, returnExchangeLines, returnLines, returnSettlements, returns, variants,
+  orderLines, orders, outbox, products, refunds, returnExchangeLines, returnLines, returnSettlements, returns, shippingLabels, variants,
 } from "../db/schema.ts";
 import type { DeclineReason, ReturnReason, ReturnSource, ReturnStatus } from "../db/schema.ts";
 import { inboundGid, decimal, fractionDigits, gid, iso, parseGid } from "../format.ts";
@@ -42,6 +43,7 @@ import { refundedOnLine, settleFirst } from "../orders/paid-units.ts";
 import { paidLineOf, paidUnits } from "../orders/paid-units-loader.ts";
 import { defaultLocationId, ensureFulfillmentOrder, lineStates, orderLineColumns, refreshFulfillmentState } from "../orders/state.ts";
 import { fenceRefusal } from "../orders/fence.ts";
+import { claimsReturnedUnits } from "./claims.ts";
 import { exchangeBudgets, lineValue as placedTaxLineValue } from "./exchange-budget.ts";
 import { computeRestockingFee, effectiveReturnShippingFeeMinor, isProductFinalSale, loadReturnPolicy, returnWindowStatus } from "./policy.ts";
 import { lineNetAt } from "../orders/edit.ts";
@@ -69,7 +71,7 @@ function lineTaxAt(line: Parameters<typeof lineValue>[0], k: number): bigint {
 }
 
 export const RETURN_TOPICS = [
-  "returns/request", "returns/approve", "returns/decline", "returns/receive", "returns/restock", "returns/close", "returns/reopen", "returns/process",
+  "returns/request", "returns/approve", "returns/decline", "returns/receive", "returns/restock", "returns/close", "returns/reopen", "returns/cancel", "returns/process",
 ] as const;
 export type ReturnTopic = (typeof RETURN_TOPICS)[number];
 
@@ -400,7 +402,7 @@ async function reservedCredits(db: Queryable, orgId: string, orderId: string, li
   const legacy = new Map<string, { gross: bigint; tax: bigint }>();
   const reservations = await db.select({ line: returnLines }).from(returnLines)
     .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
-    .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId), inArray(returnLines.orderLineId, [...available.keys()]), ne(returns.status, "declined")))
+    .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId), inArray(returnLines.orderLineId, [...available.keys()]), claimsReturnedUnits))
     .orderBy(returns.createdAt, returns.id);
   for (const { line } of reservations) {
     const left = available.get(line.orderLineId)!;
@@ -737,7 +739,7 @@ export async function shippedReturnLines(db: Queryable, orgId: string, orderId: 
     quantity: fulfillmentLines.quantity, createdAt: fulfillments.createdAt,
   }).from(fulfillmentLines)
     .innerJoin(fulfillments, and(eq(fulfillments.orgId, fulfillmentLines.orgId), eq(fulfillments.id, fulfillmentLines.fulfillmentId)))
-    .where(and(eq(fulfillmentLines.orgId, orgId), eq(fulfillmentLines.orderId, orderId), eq(fulfillments.status, "success")))
+    .where(and(eq(fulfillmentLines.orgId, orgId), eq(fulfillmentLines.orderId, orderId), eq(fulfillments.status, "success"), isNull(fulfillments.cancelledAt)))
     .orderBy(asc(fulfillments.createdAt), asc(fulfillments.id), asc(fulfillmentLines.orderLineId));
 }
 
@@ -793,17 +795,19 @@ export async function returnClaims(db: Queryable, orgId: string, orderId: string
     ...priorReturns.map(({ line, createdAt, exchange }) => ({ lineId: line.orderLineId, quantity: line.quantity, createdAt, type: exchange ? "exchange" : "return" })),
     ...priorRefunds.map((row) => ({ ...row, type: row.restockType === "CANCEL" ? "cancel" : "refund" })),
   ].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+  const refundedUnitsByLine = new Map<string, number>();
   const claimed = new Map<string, { used: number; ordinaryReturns: number; cancelled: number }>();
   // A direct refund can pay out an ordinary return that was already requested.
   for (const { lineId, quantity, type } of claims) {
     const usage = claimed.get(lineId) ?? { used: 0, ordinaryReturns: 0, cancelled: 0 };
     if (type === "cancel") usage.cancelled += quantity;
     const overlap = type === "refund" ? Math.min(usage.ordinaryReturns, quantity) : 0;
+    if (overlap) refundedUnitsByLine.set(lineId, (refundedUnitsByLine.get(lineId) ?? 0) + overlap);
     usage.used += quantity - overlap;
     usage.ordinaryReturns += type === "return" ? quantity : -overlap;
     claimed.set(lineId, usage);
   }
-  return { priorReturns, claimed };
+  return { priorReturns, claimed, refundedUnitsByLine };
 }
 
 /** Shared calculation for a read-only preview and the locked request. Never reserve credit or repair legacy rows here. */
@@ -1185,14 +1189,66 @@ export async function declineReturn(tx: Tx, orgId: string, id: string, decline: 
   return moved(tx, orgId, ret, "returns/decline", { status: "declined", declineReason: decline.reason, declineNote: decline.note, declinedAt: new Date() });
 }
 
-type Transition = "cm.return.close" | "cm.return.reopen";
+export type ReturnTransition = "cm.return.close" | "cm.return.reopen" | "cm.return.cancel";
 
-export function checkReturnTransition(ret: ReturnRow, action: Transition) {
+export function checkReturnTransition(ret: ReturnRow, action: ReturnTransition) {
   if (action === "cm.return.close") need(ret, "open", "closed");
-  else if (ret.status !== "closed") throw new UserError(409, "Only a closed return can be reopened.", { field: "id", code: "INVALID_STATE" });
+  if (action === "cm.return.cancel" && ret.status !== "open") {
+    throw new UserError(409, "Only an open return can be canceled.", { field: "id", code: "INVALID_STATE" });
+  }
+  if (action === "cm.return.reopen" && ret.status !== "closed") {
+    throw new UserError(409, "Only a closed return can be reopened.", { field: "id", code: "INVALID_STATE" });
+  }
 }
 
-export async function transitionReturn(tx: Tx, orgId: string, id: string, action: Transition, expectedVersion: number, app?: Actor["app"]) {
+// The order lock serializes new refunds and shipment changes. The return lock
+// also excludes receipt and the purchase of a return label, including retries.
+async function checkCancelable(tx: Tx, order: OrderRow, ret: ReturnRow) {
+  const { orgId } = order;
+  const refuse = (message: string): never => { throw new UserError(409, message, { field: "id", code: "INVALID_STATE" }); };
+  if (order.status === "cancelled" || order.cancelledAt) refuse("The order has been canceled.");
+  const { priorReturns, refundedUnitsByLine } = await returnClaims(tx, orgId, order.id);
+  const lines = priorReturns.filter(({ line }) => line.returnId === ret.id);
+  if (!lines.length || lines.some(({ line }) => line.receivedQuantity || line.restockedQuantity)) {
+    refuse("Only an unprocessed return can be canceled.");
+  }
+  if (ret.exchangeTotalMinor || lines.some(({ exchange }) => exchange)) refuse("A return with exchange items cannot be canceled.");
+
+  // Direct line refunds apply to pre-existing ordinary returns, oldest first.
+  // An earlier refund of a different unit does not block this return.
+  for (const { line, exchange } of priorReturns) {
+    const refunded = refundedUnitsByLine.get(line.orderLineId) ?? 0;
+    if (exchange || !refunded) continue;
+    if (line.returnId === ret.id) refuse("This return has already been refunded.");
+    refundedUnitsByLine.set(line.orderLineId, Math.max(0, refunded - line.quantity));
+  }
+  const claims = await returnRefundClaims(tx, orgId, order.id);
+  if (claims.some((claim) => claim.returnId === ret.id)) refuse("This return already has a refund request.");
+  if (order.financialStatus === "refunded" || (order.capturedMinor > 0n && await refundableOrderBalance(tx, order) <= 0n)) {
+    refuse("The order has already been fully refunded or reserved for refund.");
+  }
+  const [settlement] = await tx.select({ id: returnSettlements.id }).from(returnSettlements)
+    .where(and(eq(returnSettlements.orgId, orgId), eq(returnSettlements.returnId, ret.id))).limit(1);
+  if (settlement) refuse("A return with an exchange settlement cannot be canceled.");
+  const [label] = await tx.select({ id: shippingLabels.id }).from(shippingLabels)
+    .where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.returnId, ret.id), notInArray(shippingLabels.status, ["failed", "voided"]))).limit(1);
+  if (label) refuse("A return with an active or pending shipping label cannot be canceled.");
+
+  // Staff requests may identify just the order line. A named shipment must
+  // still cover the units itself, even if the same item shipped again.
+  const needed = new Map(lines.map(({ line }) => [line.orderLineId, { fulfillmentId: line.fulfillmentId, quantity: line.quantity }]));
+  for (const shipment of await shippedReturnLines(tx, orgId, order.id)) {
+    const item = needed.get(shipment.orderLineId);
+    if (!item || (item.fulfillmentId && shipment.fulfillmentId !== item.fulfillmentId)) continue;
+    item.quantity -= shipment.quantity;
+    if (item.quantity <= 0) needed.delete(shipment.orderLineId);
+  }
+  if (needed.size) refuse("The returned items must still have an active fulfillment.");
+}
+
+export async function transitionReturn(tx: Tx, orgId: string, id: string, action: ReturnTransition, expectedVersion: number, app?: Actor["app"]) {
+  const peek = action === "cm.return.cancel" ? await loadReturn(tx, orgId, id) : null;
+  const lockedOrder = peek ? await lockOrder(tx, orgId, peek.orderId) : null;
   const ret = await loadReturn(tx, orgId, id, true);
   checkReturnTransition(ret, action);
   sameVersion(ret, expectedVersion);
@@ -1203,9 +1259,13 @@ export async function transitionReturn(tx: Tx, orgId: string, id: string, action
     if (!satisfies(scopes, ["write_returns"])) throw new UserError(403, "The app no longer has return write access.");
     const cutoff = ordersCutoff({ app: { scopes } });
     if (cutoff) {
-      const [order] = await tx.select({ createdAt: orders.createdAt }).from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, ret.orderId)));
+      const [order] = lockedOrder ? [lockedOrder] : await tx.select({ createdAt: orders.createdAt }).from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, ret.orderId)));
       if (!order || order.createdAt < cutoff) throw new UserError(403, "The order is outside the app's access window.");
     }
+  }
+  if (lockedOrder) {
+    await checkCancelable(tx, lockedOrder, ret);
+    return moved(tx, orgId, ret, "returns/cancel", { status: "canceled", closedAt: null });
   }
   return action === "cm.return.close"
     ? moved(tx, orgId, ret, "returns/close", { status: "closed", closedAt: new Date() })

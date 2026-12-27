@@ -1,5 +1,6 @@
 import type { ReturnPolicyView, ReturnView } from "./engine-types.ts";
 import { formatMoney } from "./format.ts";
+import { LABEL_STATUS, type LabelView } from "./shipping-labels.ts";
 
 // Pure helpers for the returns and exchanges screens: labels, the money maths shown before a return is made, and the order timeline events.
 
@@ -39,16 +40,29 @@ export function returnStatusMeta(status: ReturnView["status"]): { label: string;
       return { label: "Declined", tone: "critical" };
     case "CLOSED":
       return { label: "Returned", tone: "neutral" };
+    case "CANCELED":
+      return { label: "Return canceled", tone: "neutral" };
   }
 }
 
-/** The short status word used in lists: Requested, Open, Declined, Closed. */
+/** Hide known conflicts. The engine also checks fulfillment, payments and any labels the viewer cannot see. */
+export function canCancelReturn(ret: ReturnView, labels: readonly LabelView[]): boolean {
+  return ret.status === "OPEN" && !ret.isExchange
+    && ret.returnLineItems.length > 0
+    && ret.returnLineItems.every((item) => item.processedQuantity === 0 && item.restockedQuantity === 0)
+    && !labels.some((label) => LABEL_STATUS[label.status].active)
+    && ret.settlements.length === 0
+    && BigInt(ret.refund?.requestedMinor ?? "0") === 0n;
+}
+
+/** The short status word used in lists. */
 export function returnStatusWord(status: ReturnView["status"]): string {
   return status[0]! + status.slice(1).toLowerCase();
 }
 
 /** Net balance of a return in one phrase: "Collect $5.00", "Refund $5.00" or "Even". */
-export function formatNetBalance(ret: Pick<ReturnView, "financialSummary">): string {
+export function formatNetBalance(ret: Pick<ReturnView, "financialSummary" | "status">): string {
+  if (ret.status === "CANCELED") return "No balance";
   const net = BigInt(ret.financialSummary.netDifferenceMinor);
   const cur = ret.financialSummary.currency;
   if (net === 0n) return "Even";
@@ -134,6 +148,7 @@ export function returnTimelineEvents(returns: readonly ReturnView[]): ReturnEven
       });
     }
     if (ret.closedAt) events.push({ at: ret.closedAt, label: `${kind} ${ret.name} closed`, detail: "Completed" });
+    if (ret.status === "CANCELED") events.push({ at: ret.updatedAt, label: `${kind} ${ret.name} canceled`, detail: "Items remain fulfilled" });
   }
   return events;
 }

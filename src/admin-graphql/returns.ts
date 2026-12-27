@@ -19,7 +19,7 @@ import { once, type AdminGraphqlCtx } from "./context.ts";
 import { adminGid, derivedLegacyId, orderMoney, parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
 import { emptyConnection, paginate, type Connection, type PageArgs } from "./paging.ts";
-import { findOrderByGid, loadFulfillmentNode, orderNode } from "./queries.ts";
+import { findOrderByGid, loadFulfillmentNode, orderNode, returnRefundResolvers } from "./queries.ts";
 import { evalSearch, matchDate, matchId, matchText, parseSearchQuery } from "./search.ts";
 import { shipmentLocationScope } from "./shipment-scopes.ts";
 
@@ -99,6 +99,7 @@ function returnNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow) {
     .where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id)));
   return {
     __typename: "Return",
+    ...returnRefundResolvers(ctx, order, ret.id),
     id: adminGid("Return", ret.legacyId),
     name: returnName(order, ret),
     order: () => orderNode(ctx, order),
@@ -122,18 +123,29 @@ function returnNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow) {
   };
 }
 
+function orderReturns(ctx: ReturnContext, order: OrderRow) {
+  return once(ctx, `order-returns:${order.id}`, async () => {
+    const current = await ctx.db.select().from(returns)
+      .where(and(eq(returns.orgId, ctx.orgId), eq(returns.orderId, order.id))).orderBy(asc(returns.createdAt), asc(returns.id));
+    const saved = ctx.returnReceipt?.row;
+    return saved && saved.orderId === order.id ? current.map(row => row.id === saved.id ? saved : row) : current;
+  });
+}
+
+export async function linkedReturnNode(ctx: ReturnContext, order: OrderRow, id: string): Promise<unknown> {
+  const since = ordersCutoff(ctx.credential);
+  if (since && order.createdAt < since) return null;
+  const row = (await orderReturns(ctx, order)).find(item => item.id === id);
+  return row ? returnNode(ctx, order, row) : null;
+}
+
 export function returnOrderResolvers(ctx: ReturnContext, order: OrderRow) {
   return {
     returns: async (args: SearchPage): Promise<Connection<unknown>> => {
       const since = ordersCutoff(ctx.credential);
       if (since && order.createdAt < since) return emptyConnection();
       const query = parseSearchQuery(args.query);
-      const rows = await once(ctx, `order-returns:${order.id}`, async () => {
-        const current = await ctx.db.select().from(returns)
-          .where(and(eq(returns.orgId, ctx.orgId), eq(returns.orderId, order.id))).orderBy(asc(returns.createdAt), asc(returns.id));
-        const saved = ctx.returnReceipt?.row;
-        return saved && saved.orderId === order.id ? current.map(row => row.id === saved.id ? saved : row) : current;
-      });
+      const rows = await orderReturns(ctx, order);
       const filtered = rows.filter((row) => evalSearch(query, row, (item, field, op, value, prefix) => {
         if (field === "id") return matchId(item.legacyId, item.id, value, "Return", op);
         if (field === "created_at") return matchDate(item.createdAt, op, value);
@@ -388,10 +400,10 @@ async function returnPlan(ctx: AdminGraphqlCtx, action: Action | null, input: St
 }
 
 const codes = new Set(["INVALID", "NOT_FOUND", "INVALID_STATE", "PENDING_APPROVAL", "GOVERNANCE_DENIED"]);
-type Action = "cm.return.request" | "cm.return.create" | "cm.return.approve" | "cm.return.decline" | "cm.return.close" | "cm.return.reopen";
+type Action = "cm.return.request" | "cm.return.create" | "cm.return.approve" | "cm.return.decline" | "cm.return.cancel" | "cm.return.close" | "cm.return.reopen";
 
 async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartInput | DecisionInput) {
-  const transition = action === "cm.return.close" || action === "cm.return.reopen";
+  const transition = action === "cm.return.cancel" || action === "cm.return.close" || action === "cm.return.reopen";
   const field = [transition ? "id" : action === "cm.return.create" ? "returnInput" : "input"];
   const refused = (errors: GenericUserError[]) => ({
     return: null,
@@ -434,7 +446,7 @@ async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartIn
     if (!transition) return { return: returnNode(ctx, target.order, target.ret), userErrors: [] };
     const row: ReturnRow = {
       ...target.ret,
-      status: action === "cm.return.reopen" ? "open" : "closed",
+      status: action === "cm.return.cancel" ? "canceled" : action === "cm.return.reopen" ? "open" : "closed",
       closedAt: saved.closedAt ? new Date(saved.closedAt) : null,
     };
     const received = new Map(saved.returnLineItems.map(line => [line.id, line.processedQuantity]));
@@ -452,6 +464,7 @@ export const returnMutationResolvers = {
   returnCreate: (_: unknown, args: { returnInput: StartInput }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.create", args.returnInput),
   returnApproveRequest: (_: unknown, args: { input: DecisionInput }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.approve", args.input),
   returnDeclineRequest: (_: unknown, args: { input: DecisionInput }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.decline", args.input),
+  returnCancel: (_: unknown, args: { id: string }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.cancel", args),
   returnClose: (_: unknown, args: { id: string }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.close", args),
   returnReopen: (_: unknown, args: { id: string }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.reopen", args),
 };

@@ -160,7 +160,7 @@ async function readOrderData(ctx: OrgReads, order: OrderRow) {
   const catalog = await catalogOf(ctx, states.map((s) => s.line.variantId), states.map((s) => s.line.productId));
   const currency = lower(order.currency);
   const groups = refundGroups(rRows, rLines, plans, txs);
-  const returns = await returnRefundsOf(ctx, order.id, rRows, plans);
+  const { allocations: returns } = await returnRefundsOf(ctx, order.id, rRows, plans);
   const lines = states.map((s) => s.line);
   const snapshot = quoteRows[0]?.lineSnapshot as QuoteDutySnapshot | undefined;
   const lineDuties = new Map<string, LineDuty>();

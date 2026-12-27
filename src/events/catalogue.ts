@@ -426,6 +426,7 @@ const coreCatalogue = {
   "returns/decline": e("A return was declined.", ["cm.return.decline"], returnShape),
   "returns/receive": e("Returned goods arrived.", ["cm.return.receive"], returnShape),
   "returns/restock": e("Returned goods were put back on hand.", ["cm.return.restock"], returnShape),
+  "returns/cancel": e("An unprocessed return was canceled.", ["cm.return.cancel"], returnShape),
   "returns/close": e("A return was closed.", ["cm.return.close"], returnShape),
   "returns/reopen": e("A closed return was reopened.", ["cm.return.reopen"], returnShape),
   "returns/process": e("An exchange balance was paid through Stripe: the return is processed (Shopify's topic for a processed return).", ["cm.return.settle_exchange"], returnShape),

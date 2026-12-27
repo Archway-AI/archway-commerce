@@ -5,6 +5,7 @@ import { orderLines, returnLines, returnSettlements, returns } from "../db/schem
 import type { returnRefundClaims } from "../orders/return-refund-balance.ts";
 import { lineValue } from "../orders/paid-units.ts";
 import { orderedQuantity } from "../orders/state.ts";
+import { claimsReturnedUnits } from "./claims.ts";
 import { computeRestockingFee } from "./policy.ts";
 import type { OrderLineRow } from "./store.ts";
 
@@ -36,7 +37,7 @@ export async function exchangeBudgets(db: Queryable, orgId: string, orderId: str
     id: returns.id, exchangeTotal: returns.exchangeTotalMinor, shippingFee: returns.returnShippingFeeMinor,
     exchange: sql<boolean>`(${returns.exchangeTotalMinor} > 0 or exists
       (select 1 from ${orderLines} x where x.org_id = ${returns.orgId} and x.added_by_return_id = ${returns.id}))`,
-  }).from(returns).where(and(eq(returns.orgId, orgId), eq(returns.orderId, orderId), sql`${returns.status} <> 'declined'`)).orderBy(asc(returns.createdAt), asc(returns.id));
+  }).from(returns).where(and(eq(returns.orgId, orgId), eq(returns.orderId, orderId), claimsReturnedUnits)).orderBy(asc(returns.createdAt), asc(returns.id));
   const room = new Map<string, Map<string, bigint>>();
   const left = new Map<string, bigint>();
   if (!rets.length) return { room, left };

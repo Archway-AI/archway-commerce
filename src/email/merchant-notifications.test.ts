@@ -127,6 +127,28 @@ describe("merchant notifications", () => {
     await w.t.pool.query("update base.cm__shops set staff_notification_addresses='{}' where org_id=$1", [w.shop.orgId]);
   });
 
+  test("delayed approval and request messages are suppressed after cancellation", async () => {
+    const order = await w.place([{ variant: w.shop.B, quantity: 1 }]);
+    await w.ok("POST", `/orders/${order.number}/fulfillments`, { notifyCustomer: false }, 201);
+    const [line] = (await w.t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [w.shop.orgId, order.id])).rows;
+    const { return: ret } = await w.ok("POST", `/orders/${order.number}/returns`, {
+      returnLineItems: [{ lineItemId: line.id, quantity: 1, returnReason: "OTHER" }],
+    }, 201);
+    await w.ok("POST", `/returns/${ret.id}/approve`, {});
+    await w.ok("POST", `/returns/${ret.id}/cancel`, {});
+    await flush();
+    const before = w.mailbox.sent.length;
+    // Redeliver both already queued messages after the cancellation has committed.
+    const notices = await w.t.pool.query(`insert into base.cm__outbox (org_id, id, topic, payload)
+      select org_id, gen_random_uuid(), topic, payload from base.cm__outbox
+      where org_id=$1 and topic in ('returns/request','returns/approve') and payload->>'order_id'=$2`,
+    [w.shop.orgId, String(order.legacyId)]);
+    assert.equal(notices.rowCount, 2);
+    const result = await deliverEmails(w.db, w.email);
+    assert.equal(result.skipped, 2);
+    assert.equal(w.mailbox.sent.length, before);
+  });
+
   test("a manual draft payment triggers a receipt and the draft goes to staff", async () => {
     const to = "drafts@example.test";
     const email = "manual@example.test";

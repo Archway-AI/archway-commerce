@@ -295,6 +295,7 @@ export const SAMPLES: Record<string, unknown> = {
     return_line_items: [{ id: "example-return-line", line_item_id: "example-order-line", quantity: 1, return_reason: "OTHER", customer_note: null, processed_quantity: 1, restocked_quantity: 0 }],
   },
   "returns/decline": { ...RETURN, status: "declined", order: ORDER_REF, decline: { reason: "other", note: "Example decline note" } },
+  "returns/cancel": { ...RETURN, order_id: ID, status: "canceled" },
   "returns/close": { ...RETURN, order_id: ID, status: "closed" },
   "returns/reopen": { ...RETURN, order_id: ID, status: "open" },
 

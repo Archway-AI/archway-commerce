@@ -1,8 +1,8 @@
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { isMarketOrder, shopRefundMoney } from "../money/shopify.ts";
 import type { RefundMoneyPart } from "../money/shopify.ts";
 import type { Queryable } from "../db/client.ts";
-import { govRequests, refundPlans, returnLines } from "../db/schema.ts";
+import { govRequests, refundPlans, returnLines, returns } from "../db/schema.ts";
 import type { orders, paymentTransactions, refundLines, refunds } from "../db/schema.ts";
 import { minorAsNumber, multiplyMinor, positiveMinor, shareMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { refundExcess, statedBeyondPaid } from "./imported-refunds.ts";
@@ -24,24 +24,31 @@ export function refundPlansOf({ db, orgId }: { db: Queryable; orgId: string }, o
  * when it was asked, and the return's line quantities. A refund made some other way has none.
  */
 type ReturnRefund = { requestId: string; requestedMinor: bigint; lines: Record<string, string>; returnedQuantity: Map<string, number> };
-export async function returnRefundsOf(ctx: { db: Queryable; orgId: string }, orderId: string, rows: RefundRow[], plans: { requestId: string }[]): Promise<ReturnRefund[]> {
+export async function returnRefundsOf(ctx: { db: Queryable; orgId: string }, orderId: string, rows: RefundRow[], plans: { requestId: string }[]): Promise<{
+  links: Map<string, string>; allocations: ReturnRefund[];
+}> {
+  const links = new Map<string, string>();
   const ids = [...new Set([...plans.map((p) => p.requestId), ...rows.flatMap((r) => (r.baseRefundRequestId ? [r.baseRefundRequestId] : []))])];
-  if (!ids.length) return [];
-  const requests = await ctx.db.select({ id: govRequests.id, params: govRequests.params, lines: govRequests.returnLineAmounts }).from(govRequests)
-    .where(and(eq(govRequests.orgId, ctx.orgId), inArray(govRequests.id, ids), eq(govRequests.action, "cm.payment.refund"), isNotNull(govRequests.returnLineAmounts)));
+  if (!ids.length) return { links, allocations: [] };
+  const requests = await ctx.db.select({ id: govRequests.id, returnId: returns.id, params: govRequests.params, lines: govRequests.returnLineAmounts }).from(govRequests)
+    .innerJoin(returns, and(eq(returns.orgId, govRequests.orgId), eq(returns.orderId, orderId),
+      sql`${returns.id}::text = ${govRequests.params} ->> 'returnId'`))
+    .where(and(eq(govRequests.orgId, ctx.orgId), inArray(govRequests.id, ids), eq(govRequests.action, "cm.payment.refund")));
   const found = requests.flatMap((r) => {
-    const params = r.params as { returnId?: unknown; amountMinor?: unknown };
-    return typeof params.returnId === "string" && typeof params.amountMinor === "number" && r.lines && Object.keys(r.lines).length
-      ? [{ id: r.id, returnId: params.returnId, requestedMinor: BigInt(params.amountMinor), lines: r.lines }] : [];
+    links.set(r.id, r.returnId);
+    const params = r.params as { amountMinor?: unknown };
+    return typeof params.amountMinor === "number" && r.lines && Object.keys(r.lines).length
+      ? [{ id: r.id, returnId: r.returnId, requestedMinor: BigInt(params.amountMinor), lines: r.lines }] : [];
   });
-  if (!found.length) return [];
+  if (!found.length) return { links, allocations: [] };
   const returned = await ctx.db.select({ returnId: returnLines.returnId, orderLineId: returnLines.orderLineId, quantity: returnLines.quantity }).from(returnLines)
     .where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.orderId, orderId), inArray(returnLines.returnId, found.map((f) => f.returnId))));
-  return found.map((f) => {
+  const allocations = found.map((f) => {
     const returnedQuantity = new Map<string, number>();
     for (const l of returned) if (l.returnId === f.returnId) returnedQuantity.set(l.orderLineId, (returnedQuantity.get(l.orderLineId) ?? 0) + l.quantity);
     return { requestId: f.id, requestedMinor: f.requestedMinor, lines: f.lines, returnedQuantity };
   });
+  return { links, allocations };
 }
 
 /**
@@ -51,6 +58,11 @@ export async function returnRefundsOf(ctx: { db: Queryable; orgId: string }, ord
  * credit), and the refund's id is derived from it as from any refund row.
  */
 export type RefundGroup = { key: string; anchor: RefundRow; rows: RefundRow[] };
+/** Both a governed plan and a Base leg may identify the request. Never infer a return from the order or amount. */
+export function refundRequestIds(group: RefundGroup) {
+  return [group.key, ...group.rows.flatMap(row => row.baseRefundRequestId ? [row.baseRefundRequestId] : [])];
+}
+
 export function refundGroups(
   rows: RefundRow[], lines: { refundId: string }[], plans: { requestId: string; result: Record<string, unknown> }[], txs: TransactionRow[],
 ): RefundGroup[] {
@@ -99,7 +111,7 @@ export function refundParts(
   // (returnRefundClaims) to what this refund paid back. Each credit is split into subtotal and tax as its order line is, the subtotal taking the
   // rounding; its quantity is the units the credit covers, at least one and at most what was returned. A fee kept back (a restocking fee) is
   // the credit falling short of the line's value, as on a partial line refund.
-  const ret = recorded.length ? undefined : returnRefunds.find((r) => r.requestId === g.key || g.rows.some((x) => x.baseRefundRequestId === r.requestId));
+  const ret = recorded.length ? undefined : returnRefunds.find((r) => refundRequestIds(g).includes(r.requestId));
   if (ret) {
     lines = [...shareCredit(ret.lines, amount, ret.requestedMinor)].flatMap(([orderLineId, credit]) => {
       const s = states.find((x) => x.line.id === orderLineId);

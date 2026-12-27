@@ -616,6 +616,10 @@ before(async () => {
     const fid = part?.fulfillment?.id ?? part?.id;
     if (fid) await tryCall("PATCH", `/fulfillments/${fid}`, { trackingNumber: "TRK-2", expectedVersion: part?.fulfillment?.version ?? part?.version ?? 1 });
     await tryCall("POST", `/orders/${o2.number}/fulfillments`, { lineItems: lines.map((l) => ({ lineItemId: l.id, quantity: l === first ? l.quantity - 1 : l.quantity })).filter((l) => l.quantity > 0) });
+    const opened = await ok("open return", call(owner, "POST", `/orders/${o2.number}/returns/create`, {
+      returnLineItems: [{ lineItemId: first.id, quantity: 1, returnReason: "OTHER", customerNote: "no longer needed" }],
+    }));
+    await ok("cancel return", call(owner, "POST", `/returns/${opened.return.id}/cancel`, {}));
   }
   {
     const rid = asked.return?.id ?? asked.id;

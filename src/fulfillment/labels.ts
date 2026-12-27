@@ -336,9 +336,10 @@ async function move(tx: Tx, row: LabelRow, to: ShippingLabelStatus, patch: Patch
   return moved ?? null;
 }
 
-/** Locks what serializes the target's purchases: the return for a return label, else the order. Claim and finalize take it first, in that order. */
+/** Match cancellation's order → return lock order before claiming or finalizing postage. */
 async function lockTarget(tx: Tx, orgId: string, t: { orderId: string; returnId?: string | null }) {
-  if (!t.returnId) return lockOrder(tx, orgId, t.orderId);
+  const order = await lockOrder(tx, orgId, t.orderId);
+  if (!t.returnId) return order;
   await loadReturn(tx, orgId, t.returnId, true);
   return null;
 }

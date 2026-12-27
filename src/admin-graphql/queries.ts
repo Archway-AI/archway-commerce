@@ -19,7 +19,7 @@ import { resolveMarketNode } from "./markets.ts";
 import { domainPresence } from "./market-web-presences.ts";
 import { resolveTransferNode } from "./inventory-transfers.ts";
 import { resolveOrderEditNode } from "./order-edits.ts";
-import { resolveReturnNode, returnOrderResolvers } from "./returns.ts";
+import { linkedReturnNode, resolveReturnNode, returnOrderResolvers } from "./returns.ts";
 import { resolveShipmentEvent, shipmentEvents } from "./shipments.ts";
 import { shipmentLocationScope } from "./shipment-scopes.ts";
 import { resolveDraftOrderNode } from "./draft-orders.ts";
@@ -61,7 +61,7 @@ import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotal,
 import { linePrice, ownLineDiscounts, pricesHoldTax, shopperPrices, shownTaxesIncluded, refundExcess, shopifyCharges, shopifyFulfillment, shopifyTotalMinor, shopifyTransactionAmount, spreadLineDiscount } from "../orders/imported-refunds.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
 import { displayOrderName } from "../orders/name.ts";
-import { marketRefundLedger, refundGroups, refundParts, refundPlansOf, refundTransactions, returnRefundsOf } from "../orders/shopify-refunds.ts";
+import { marketRefundLedger, refundGroups, refundParts, refundPlansOf, refundRequestIds, refundTransactions, returnRefundsOf } from "../orders/shopify-refunds.ts";
 import type { RefundGroup } from "../orders/shopify-refunds.ts";
 import { defaultLocationId, lineStates, orderedQuantity } from "../orders/state.ts";
 import type { LineState } from "../orders/state.ts";
@@ -1080,6 +1080,7 @@ function fulfillmentNode(
 function refundNode(
   ctx: AdminGraphqlCtx,
   group: RefundGroup,
+  returnId: string | undefined,
   order: OrderRow,
   parts: ReturnType<typeof refundParts>,
   lineMap: Map<string, LineState>,
@@ -1096,6 +1097,7 @@ function refundNode(
   };
   return {
     __typename: "Refund",
+    return: () => returnId ? linkedReturnNode(ctx, order, returnId) : null,
     id: adminGid("Refund", r.id),
     legacyResourceId: derivedLegacyId(r.id),
     note: r.reason,
@@ -1174,15 +1176,40 @@ async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow) {
       loadOrderStates(ctx, order), refundPlansOf(ctx, order.id),
     ]);
     const groups = refundGroups(rows, lines, plans, txRows);
-    const returns = await returnRefundsOf(ctx, order.id, rows, plans);
+    const { links, allocations: returns } = await returnRefundsOf(ctx, order.id, rows, plans);
     const lineMap = new Map(states.map((s) => [s.line.id, s]));
     const shopPrices = await loadShopLineMoney(ctx, order);
     const ledger = marketRefundLedger(order, groups, lines, states, returns, txRows);
-    return { groups, shop: ledger?.shop, node: (group: RefundGroup) => {
+    const byReturn = new Map<string, RefundGroup[]>();
+    const linked = new Map<string, string>();
+    for (const group of groups) {
+      const id = refundRequestIds(group).map(requestId => links.get(requestId)).find(Boolean);
+      if (!id) continue;
+      linked.set(group.key, id);
+      const refunds = byReturn.get(id) ?? [];
+      refunds.push(group);
+      byReturn.set(id, refunds);
+    }
+    return { groups, byReturn, txRows, shop: ledger?.shop, node: (group: RefundGroup) => {
       const parts = ledger?.parts.get(group.key) ?? refundParts(order, group, lines, states, returns);
-      return refundNode(ctx, group, order, parts, lineMap, txRows, shopPrices, ledger?.shop);
+      return refundNode(ctx, group, linked.get(group.key), order, parts, lineMap, txRows, shopPrices, ledger?.shop);
     } };
   });
+}
+
+export function returnRefundResolvers(ctx: AdminGraphqlCtx, order: OrderRow, returnId: string) {
+  return {
+    refunds: async (args: PageArgs) => {
+      const { byReturn, node } = await loadRefundGroups(ctx, order);
+      return paginate("Refund", byReturn.get(returnId) ?? [], group => group.anchor.id, args, node);
+    },
+    transactions: async (args: PageArgs) => {
+      const { byReturn, txRows, shop } = await loadRefundGroups(ctx, order);
+      const ids = new Set((byReturn.get(returnId) ?? []).flatMap(group => refundTransactions(group, txRows).map(t => t.id)));
+      return paginate("OrderTransaction", txRows.filter(t => ids.has(t.id)), t => t.id, args,
+        t => transactionNode(ctx, t, order, shop?.transactions.get(t.id)));
+    },
+  };
 }
 
 export async function findRefundNode(ctx: AdminGraphqlCtx, order: OrderRow, id: string) {

@@ -495,6 +495,12 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.staff_preference.set", family: "admin", req: () => ({ method: "PUT", path: `/preferences/${uniq("views").replace(/-/g, ".")}`, body: { value: [{ name: "x" }] } }) },
     { action: "cm.key.mint", family: "admin", shownOnce: ["key"], req: () => ({ method: "POST", path: "/keys", body: { kind: "person", role: "staff", display: uniq("Idem key") } }) },
     // returns
+    { action: "cm.return.cancel", family: "returns", req: async () => {
+      const { return: opened } = await ok("POST", `/orders/${s.orderB}/returns/create`, {
+        returnLineItems: [{ lineItemId: s.orderLine, quantity: 1, returnReason: "UNWANTED" }],
+      }, 201);
+      return { method: "POST", path: `/returns/${opened.id}/cancel`, body: {} };
+    } },
     { action: "cm.return.request", family: "returns", req: () => ({ method: "POST", path: `/orders/${s.orderB}/returns`, body: { returnLineItems: [{ lineItemId: s.orderLine, quantity: 1, returnReason: "UNWANTED" }] } }), after: (r) => { s.ret = r.return; } },
     { action: "cm.return.approve", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/approve`, body: {} }), after: (r) => { s.ret = r.return; } },
     { action: "cm.return.receive", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/receive`, body: { expectedVersion: s.ret.version, returnLineItems: [{ returnLineItemId: s.ret.returnLineItems[0].id, quantity: 1 }] } }), after: (r) => { s.ret = r.return; } },

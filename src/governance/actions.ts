@@ -322,6 +322,7 @@ const coreActions = {
   "cm.return.decline": { movesMoney: false },
   "cm.return.receive": { movesMoney: false },
   "cm.return.restock": { movesMoney: false },
+  "cm.return.cancel": { movesMoney: false },
   "cm.return.close": { movesMoney: false },
   "cm.return.reopen": { movesMoney: false },
   "cm.return.settle_exchange": { movesMoney: true, measure: (p) => num(p.amountMinor), measured: "the exchange balance charged in minor units", resumable: true },

@@ -586,7 +586,7 @@ export type ReturnView = {
   id: string;
   legacyResourceId: string;
   name: string;
-  status: "REQUESTED" | "OPEN" | "DECLINED" | "CLOSED";
+  status: "REQUESTED" | "OPEN" | "DECLINED" | "CLOSED" | "CANCELED";
   source: "admin" | "customer_portal";
   order: { id: string; legacyResourceId: string; name: string; number: number; email?: string; currency?: string };
   returnLineItems: ReturnLineItemView[];
