@@ -533,9 +533,14 @@ export async function setProductPrices(tx: Tx, orgId: string, marketId: string, 
   const change = await planProductPrices(tx, orgId, body, currency, true);
   if (variantDigest !== change.variantDigest) throw new UserError(409, "Product variants changed. Request this update again.");
   if (change.remove.length) {
+    // A recently imported catalog may still have single-row estimates. Form the
+    // target IDs once so a nested loop cannot rescan all variants for every price.
     const targets = tx.select({ id: variants.id }).from(variants)
       .where(and(eq(variants.orgId, orgId), inArray(variants.productId, change.remove)));
-    await tx.delete(marketPrices).where(and(eq(marketPrices.orgId, orgId), eq(marketPrices.marketId, marketId), inArray(marketPrices.variantId, targets)));
+    await tx.delete(marketPrices).where(and(
+      eq(marketPrices.orgId, orgId), eq(marketPrices.marketId, marketId),
+      sql`${marketPrices.variantId} = any(array(${targets}))`,
+    ));
   }
   const now = new Date();
   if (change.add.length) {
