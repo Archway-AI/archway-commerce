@@ -11,7 +11,7 @@ import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { displayOrderName } from "../orders/name.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
 import { lineStates } from "../orders/state.ts";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { withTx, type Db } from "../db/client.ts";
 import {
   customerAddresses, customers, fulfillmentLines, fulfillments, media, orderDiscounts, orderEdits, orderLines, orders, paymentTransactions, refunds, shops, variants,
@@ -23,6 +23,7 @@ import { orderIdKey, orderStatusLink } from "./crypto.ts";
 import type { Principal } from "./store.ts";
 import type { MailingAddress } from "../orders/address.ts";
 import { listAddresses } from "./addresses.ts";
+import { emailState, type EmailMarketingState } from "./consent.ts";
 import type { AddressRow } from "./addresses.ts";
 import { customerMetafieldFields } from "./account-metafields.ts";
 import { customerSubscriptionFields } from "../subscriptions/customer-api.ts";
@@ -615,24 +616,24 @@ export { linesOf as orderLinesForAccount, discountsOf as orderDiscountsForAccoun
 
 // ---- the customer -------------------------------------------------------------------------------------------
 
-type CustomerRow = typeof customers.$inferSelect;
+type CustomerRow = typeof customers.$inferSelect & { emailState: EmailMarketingState };
 
 export async function loadCustomer(ctx: AccountCtx): Promise<CustomerRow | undefined> {
   const { orgId, customerId } = ctx.principal;
-  return once(ctx, "customer", async () => (await ctx.db.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, customerId))))[0]);
+  return once(ctx, "customer", async () => (await ctx.db.select({ ...getTableColumns(customers), emailState }).from(customers)
+    .where(and(eq(customers.orgId, orgId), eq(customers.id, customerId))))[0]);
 }
 
 const AVATAR = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Ccircle cx='20' cy='20' r='20' fill='%23ccc'/%3E%3C/svg%3E";
 
 export function customerNode(ctx: AccountCtx, c: CustomerRow) {
   const { orgId, customerId } = ctx.principal;
-  const marketingState = c.acceptsMarketing ? "SUBSCRIBED" : c.marketingConsentAt ? "UNSUBSCRIBED" : "NOT_SUBSCRIBED";
   const addressNodes = async () => (await once(ctx, "addresses", () => listAddresses(ctx.db, orgId, customerId))).map((row) => ({ row, node: addressRowNode(row) }));
   return {
     __typename: "Customer", id: gid("Customer", c.legacyId), firstName: c.firstName, lastName: c.lastName,
     displayName: [c.firstName, c.lastName].filter(Boolean).join(" ") || c.email, imageUrl: AVATAR,
     createdAt: iso(c.createdAt), creationDate: iso(c.createdAt), tags: c.tags, marketCurrencyCode: () => shopCurrency(ctx),
-    emailAddress: { emailAddress: c.email, marketingState },
+    emailAddress: { emailAddress: c.email, marketingState: c.emailState.toUpperCase() },
     phoneNumber: c.phone ? { phoneNumber: c.phone, marketingState: "NOT_SUBSCRIBED" } : null,
     defaultAddress: async () => (await addressNodes()).find((a) => a.row.isDefault)?.node ?? null,
     addresses: async (args: PageArgs & { skipDefault?: boolean | null }) => {

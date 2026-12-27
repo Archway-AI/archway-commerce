@@ -4,6 +4,7 @@ import { hasTag } from "../admin/list-filters.ts";
 import type { Queryable } from "../db/client.ts";
 import { customerAddresses, customers, metafieldDefinitions, metafields, orders, shops } from "../db/schema.ts";
 import { numberAsMinor } from "../money/money.ts";
+import { emailState } from "./consent.ts";
 import { isCountryCode } from "./zones.ts";
 
 type State = typeof customers.$inferSelect.smsMarketingState;
@@ -160,11 +161,6 @@ export function parseQueryAst(input: unknown): QueryAst {
   }
   return group(input, 1);
 }
-
-// Email currently records opt-in and opt-out decisions only. A customer without a
-// decision is not_subscribed. Pending can match only once email supports it.
-const emailState = sql<State>`case when ${customers.acceptsMarketing} then 'subscribed'
-  when ${customers.marketingConsentAt} is not null then 'unsubscribed' else 'not_subscribed' end`;
 
 function calendarDate(value: string, zone: SQL): SQL {
   const today = sql`(now() at time zone ${zone})::date`;

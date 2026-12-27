@@ -12,6 +12,22 @@ import { queueNotice } from "../email/notice-queue.ts";
 import { customerPayload, queueCustomerEvent } from "./events.ts";
 
 export type ConsentState = "subscribed" | "unsubscribed";
+export type EmailMarketingState = ConsentState | "not_subscribed" | "pending" | "redacted";
+
+// A merge can rehome newer history without changing the active decision.
+// The customer timestamp identifies the current email consent.
+export const emailState = sql<EmailMarketingState>`case
+  when ${customers.redactedAt} is not null then 'redacted'
+  when ${customers.acceptsMarketing} then 'subscribed'
+  when ${customers.marketingConsentAt} is null then 'not_subscribed'
+  when (select decision.state from ${customerConsents} as decision
+        where decision.org_id = ${customers}.org_id
+          and decision.customer_id = ${customers}.id
+          and decision.channel = 'email'
+          and decision.consented_at = ${customers}.marketing_consent_at
+        order by decision.id desc limit 1) = 'pending' then 'pending'
+  else 'unsubscribed' end`;
+
 /** Where a decision was taken. A closed list, so a report by source stays meaningful. */
 export const CONSENT_SOURCES = ["account", "checkout", "admin", "import", "storefront_form"] as const;
 export type ConsentSource = (typeof CONSENT_SOURCES)[number];

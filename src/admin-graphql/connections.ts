@@ -2,6 +2,7 @@ import { and, eq, gte, isNull, or, sql } from "drizzle-orm";
 import type { SQL, SQLWrapper } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { ordersCutoff } from "../apps/guard.ts";
+import { emailState } from "../customer/consent.ts";
 import { customers, inventoryLevels, orderLines, orders, products, variants } from "../db/schema.ts";
 import { personalFilter } from "../governance/pii.ts";
 import { keptReturnFees, shopifyTotalSql } from "../orders/imported-refunds.ts";
@@ -152,9 +153,7 @@ function customerFilter(ctx: AdminGraphqlCtx, query?: string | null) {
       case "tag": case "tags": return tagMatches(customers.tags, value, prefix);
       case "tax_exempt": return boolMatches(customers.taxExempt, value);
       case "accepts_marketing": return boolMatches(customers.acceptsMarketing, value);
-      case "email_marketing_state": return textMatches(
-        sql`case when ${customers.acceptsMarketing} then 'subscribed' else 'not_subscribed' end`, value, prefix, true,
-      );
+      case "email_marketing_state": return prefix ? textMatches(emailState, value, true) : eq(emailState, value.toLowerCase());
       case "id": return idMatches(customers.legacyId, customers.id, value, "Customer", op);
       case "created_at": return dateMatches(customers.createdAt, op, value);
       case "updated_at": return dateMatches(customers.updatedAt, op, value);

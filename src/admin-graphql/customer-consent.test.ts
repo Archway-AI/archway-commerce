@@ -5,6 +5,7 @@ import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { createApp, installApp } from "../apps/store.ts";
 import { seedShop } from "../checkout/test-support.ts";
+import { newClient, query as accountQuery, signIn } from "../customer/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { runMigrationFile } from "../db/migration-sql.ts";
 import { customerConsents, customers, govRequests, outbox } from "../db/schema.ts";
@@ -97,6 +98,65 @@ describe("Customer consent through the 2026-10 Admin API", () => {
     assert.equal((await buyer.current()).acceptsMarketing, false);
     assert.equal((await buyer.history()).length, 3);
     assert.equal(await countEvents(), before + 3);
+  });
+
+  test("search, segment previews and the signed-in account agree on the active email decision", async () => {
+    const buyer = await seed(607, "+14165550127");
+    const person = await buyer.current();
+    const client = await newClient(w.db, w.shop.orgId);
+    const { tokens } = await signIn(w.c, client, person.email);
+    const state = async () => {
+      const result = await accountQuery(w.c, tokens.access_token, "{ customer { emailAddress { marketingState } } }");
+      assert.equal(result.json.errors, undefined);
+      return result.json.data.customer.emailAddress.marketingState;
+    };
+    const check = async (expected: string) => {
+      assert.equal(await state(), expected);
+      for (const candidate of ["PENDING", "UNSUBSCRIBED", "NOT_SUBSCRIBED", "SUBSCRIBED"]) {
+        const search = await run("query($q:String!){ result: customers(first:20, query:$q) { nodes { id } } }", {
+          q: `email_marketing_state:${candidate}`,
+        });
+        assert.equal(search.nodes.some((row: Json) => row.id === buyer.id), expected === candidate, candidate);
+        const preview = await w.ok("POST", "/customer-segments/preview", {
+          queryAst: { combinator: "all", predicates: [{ field: "email_marketing_state", op: "eq", value: candidate.toLowerCase() }] },
+        });
+        assert.equal(preview.customers.some((row: Json) => row.id === person.id), expected === candidate, candidate);
+      }
+    };
+    await check("NOT_SUBSCRIBED");
+    assert.deepEqual((await run(update("Email"), email(buyer.id, "PENDING", { consentUpdatedAt: time }))).userErrors, []);
+    assert.deepEqual((await run(update("Sms"), sms(buyer.id, "UNSUBSCRIBED", { consentUpdatedAt: time }))).userErrors, []);
+    // A merge can bring more recent history without moving the active decision.
+    await w.db.insert(customerConsents).values({
+      orgId: person.orgId, customerId: person.id, id: randomUUID(), channel: "email", source: "admin",
+      state: "unsubscribed", consentedAt: new Date("2025-10-01T00:00:00Z"),
+    });
+    await check("PENDING");
+    const optOut = await accountQuery(w.c, tokens.access_token, "mutation { customerEmailMarketingUnsubscribe { userErrors { message } } }");
+    assert.deepEqual(optOut.json.data.customerEmailMarketingUnsubscribe.userErrors, []);
+    await check("UNSUBSCRIBED");
+    await w.db.update(customers).set({ redactedAt: new Date() }).where(buyer.where);
+    const afterErase = await run('{ result: customers(first:20, query:"email_marketing_state:UNSUBSCRIBED") { nodes { id } } }', {});
+    assert.equal(afterErase.nodes.some((row: Json) => row.id === buyer.id), false);
+  });
+
+  test("the same opt-in level on a replacement number does not carry over the old source location or time", async () => {
+    const buyer = await seed(608, "+14165550128");
+    const location = (await call("{ location { id } }", {})).data.location;
+    const input = sms(buyer.id, "SUBSCRIBED", { marketingOptInLevel: "SINGLE_OPT_IN", consentUpdatedAt: time, sourceLocationId: location.id });
+    assert.deepEqual((await run(update("Sms"), input)).userErrors, []);
+    const person = await buyer.current();
+    const at = "2025-10-02T12:30:00.000Z";
+    await w.ok("PATCH", `/customers/${person.id}`, {
+      phone: "+14165550129", expectedVersion: person.version, source: "admin",
+      smsMarketingConsent: { marketingState: "SUBSCRIBED", marketingOptInLevel: "SINGLE_OPT_IN", consentUpdatedAt: at },
+    });
+    const final = await run(read, { id: buyer.id });
+    assert.equal(final.defaultPhoneNumber.phoneNumber, "+14165550129");
+    assert.deepEqual(final.defaultPhoneNumber.smsMarketingConsent, {
+      state: "SUBSCRIBED", optInLevel: "SINGLE_OPT_IN", updatedAt: at, collectedFrom: "OTHER", sourceLocation: null,
+    });
+    assert.equal((await buyer.history()).length, 2);
   });
 
   test("SMS state, opt-in, source location and consent time round trip independently of email", async () => {
