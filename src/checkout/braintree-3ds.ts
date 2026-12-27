@@ -147,20 +147,21 @@ export function challengeDocument(origin: string, token: string, secret: string)
 export async function verifyInstrument(gateway: CommerceBraintree, row: Checkout, policy: CardPolicy, origin: string,
   secret: string | undefined, nonce: string, body: Record<string, unknown>) {
   const unrestrictedCards = !policy.required && !policy.blocked && !policy.checkIssuer;
-  if (unrestrictedCards && !row.paymentMethods) return { method: body.method === "venmo" ? "venmo" as const : undefined };
+  const methods = row.paymentSelection?.paymentMethods;
+  if (unrestrictedCards && !methods) return { method: body.method === "venmo" ? "venmo" as const : undefined };
   const instrument = await gateway.findNonce(nonce);
-  if (row.paymentMethods) {
+  if (methods) {
     // A submitted wallet label is optional and untrusted. Bind the grant to the provider's nonce type.
     const wallet = instrument?.type === "ApplePayCard" ? "apple_pay" :
       instrument?.type === "AndroidPayCard" || instrument?.type === "GooglePayCard" ? "google_pay" : undefined;
     if (wallet) {
-      if (unrestrictedCards && !body.method && row.paymentMethods.some(method =>
+      if (unrestrictedCards && !body.method && methods.some(method =>
         method.key === wallet && method.placements?.includes("ACCELERATED_CHECKOUT"))) return {};
       return;
     }
     const method = instrument?.type === "PayPalAccount" ? "paypal" : instrument?.type === "VenmoAccount" ? "venmo"
       : instrument?.type === "CreditCard" ? "card" : undefined;
-    if (!method || !braintreeMethods(row.currency, policy.shopCountry, policy.blocked, row.paymentMethods).includes(method)) return;
+    if (!method || !braintreeMethods(row.currency, policy.shopCountry, policy.blocked, methods).includes(method)) return;
     if (unrestrictedCards && method === "card" && !body.method) return {};
   }
   if (instrument?.type === "VenmoAccount" && (!body.method || body.method === "venmo")) return { method: "venmo" as const };

@@ -220,7 +220,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const wallets = deps.paypalWallets;
         const offered = (["paypal", "venmo"] as const).filter(method =>
           (method !== "venmo" || checkout.currency === "USD") && (!wallets?.length || wallets.includes(method)));
-        const funding = customizedMethods(offered, checkout.paymentMethods, true, "ACCELERATED_CHECKOUT")
+        const funding = customizedMethods(offered, checkout.paymentSelection?.paymentMethods, true, "ACCELERATED_CHECKOUT")
           .flatMap(method => method === "paypal" ? ["paypal", "paylater"] : ["venmo"]);
         return c.json({ provider: "paypal", revision, live, clientId, merchantId, currency: checkout.currency, funding,
           intent: checkout.captureMethod === "automatic" ? "capture" : "authorize" });
@@ -270,7 +270,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       const origin = c.req.header("Origin")!;
       const cards = await cardPolicy(db, deps, checkout, gateway, origin).catch(() => undefined);
       if (!cards) return c.json({ error: "Inactive checkout" }, 409);
-      const methods = braintreeMethods(checkout.currency, cards.shopCountry, cards.blocked, checkout.paymentMethods);
+      const methods = braintreeMethods(checkout.currency, cards.shopCountry, cards.blocked, checkout.paymentSelection?.paymentMethods);
       if ((start || cards.required) && origin !== deps.checkoutOrigin && hostOrgId !== checkout.orgId) return c.json({ error: "Forbidden" }, 403);
       if (start) {
         if (typeof body.nonce !== "string" || !body.nonce.trim() ||

@@ -130,7 +130,7 @@ export async function walletCheckout(db: Db, deps: CheckoutDeps, token: string, 
   if (!row?.providerSessionId || !row.totalMinor || row.mode !== "payment" || row.taxMode !== "none" || (row.captureMethod === "automatic" && row.giftCardMinor !== 0n)) throw unavailable();
   const checkout: Created = {
     landedCostMode: row.landedCostMode, landedCostMinor: landedMinor(row),
-    kind: "created", ...(row.paymentMethods && { paymentMethods: row.paymentMethods }), giftCardMinor: row.giftCardMinor, captureMethod: row.captureMethod, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
+    kind: "created", ...row.paymentSelection, giftCardMinor: row.giftCardMinor, captureMethod: row.captureMethod, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
     tipMinor: row.tipMinor, subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
     discountCodes: row.discountCodes, shipping: Boolean(row.shippingOptions), offer: row.shippingOptions, shipTo: [],
     taxMode: row.taxMode, mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE",

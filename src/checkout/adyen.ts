@@ -130,14 +130,14 @@ export async function resumeAdyen(db: Db, deps: Pick<CheckoutDeps, "paymentsShop
   if (!route || !row.totalMinor || row.mode !== "payment") throw gone();
   const checkout: Created = {
     landedCostMode: row.landedCostMode, landedCostMinor: landedMinor(row),
-    kind: "created", ...(row.paymentMethods && { paymentMethods: row.paymentMethods }), adyenRoute: route, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
+    kind: "created", ...row.paymentSelection, adyenRoute: route, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
     tipMinor: row.tipMinor, subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
     discountCodes: row.discountCodes, shipping: Boolean(row.shippingOptions), offer: row.shippingOptions, shipTo: [], taxMode: row.taxMode,
     mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE", giftCardMinor: row.giftCardMinor,
     deliveryAddress: row.giftDeliveryAddress, attributes: row.attributes, lines: row.lines as Created["lines"], expiresAt: row.expiresAt,
   };
   const settings = await currentShopSettings(db, row.orgId);
-  return { kind: "payment" as const, client: adyenClient(token, route, row.checkoutHandle, config, row.captureMethod, settings.checkout, row.paymentMethods ?? undefined), clientSecret: "", sessionId: row.providerSessionId!, checkout };
+  return { kind: "payment" as const, client: adyenClient(token, route, row.checkoutHandle, config, row.captureMethod, settings.checkout, row.paymentSelection?.paymentMethods), clientSecret: "", sessionId: row.providerSessionId!, checkout };
 }
 
 export type AdyenReturn = { redirectResult: string } | { sessionResult: string };

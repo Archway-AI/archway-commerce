@@ -491,7 +491,9 @@ describe("3. ContAuth network-token MIT renewal through P2C", () => {
     assert.equal(w.fake.requests.at(-1)!.body!.returnUrl, "https://shop.example.test/checkout/adyen/return");
 
     const session = await w.gateway.createSession(adyenCheckoutPurchase({
-      ...row, totalMinor: 10_000n, paymentMethods: [{ key: "card", id: "card", name: "Card" }, { key: "paypal", id: "paypal", name: "PayPal" }],
+      ...row, totalMinor: 10_000n, paymentSelection: { paymentCatalog: "provider",
+        paymentMethods: [{ key: "card", id: "card", name: "Card" }, { key: "paypal", id: "paypal", name: "PayPal" }],
+      },
     }, "http://localhost/return"), CALL);
     assert.ok(session.ok);
     assert.deepEqual(w.fake.requests.at(-1)!.body!.blockedPaymentMethods, ["applepay", "googlepay"]);

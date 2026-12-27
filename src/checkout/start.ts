@@ -43,7 +43,7 @@ import { shippingDestinations } from "./shipping-countries.ts";
 import { applyCartMarket, unmatchedCountry, packedMarkets, packedRates, rateMemo, unpackMarkets, type PackedMarkets, type PackedRates } from "../markets/store.ts";
 import type { Presentment } from "../markets/store.ts";
 import { applyPaymentCustomizations, recordFunctionRuns } from "../functions/apply.ts";
-import { providerMethods, type CheckoutPaymentMethod } from "./payment-methods.ts";
+import { providerMethods, type CheckoutPaymentMethod, type CheckoutPaymentSelection } from "./payment-methods.ts";
 import type { PendingFunctionRun } from "../functions/apply.ts";
 import { deferredBalance, lineChargedNow, presentTerms, scheduleKey, termsOf } from "../subscriptions/deferred.ts";
 import type { LineDeferredPlan } from "../subscriptions/deferred.ts";
@@ -178,6 +178,7 @@ export type Created = {
    * absent when the shop has none. Each provider's page offers its own methods in this order (src/checkout/payment-methods.ts).
    */
   paymentMethods?: CheckoutPaymentMethod[];
+  paymentCatalog?: CheckoutPaymentSelection["paymentCatalog"];
   /** The countries Stripe's address form allows (prepare). Empty when nothing ships. */
   shipTo: string[];
   taxMode: "none" | "stripe_tax";
@@ -424,7 +425,7 @@ async function signedIn(tx: Tx, orgId: string, cart: { verifiedCustomerId: strin
 
 const checkoutInsert = insertShape(checkouts, [
   "captureMethod",
-  "paymentProvider", "providerAccountId", "merchantAccountId", "taxProvider", "taxAccountId", "giftDeliveryAddress", "checkoutHandle", "paymentMethods",
+  "paymentProvider", "providerAccountId", "merchantAccountId", "taxProvider", "taxAccountId", "giftDeliveryAddress", "checkoutHandle", "paymentSelection",
   "fraudProvider", "fraudAccountId",
   "orgId", "id", "cartId", "cartVersion", "status", "currency", "subtotalMinor", "discountMinor", "shippingMinor", "taxMinor", "totalMinor", "tipMinor",
   "discountCodes", "note", "attributes", "lines", "expiresAt", "shippingOptions", "taxExemptCustomerId", "taxMode", "mode",
@@ -813,6 +814,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       ? method.key === "card" : method.key === wallet && method.placements?.includes("ACCELERATED_CHECKOUT"))) {
       throw new CheckoutRefused("wallet_unavailable", "This wallet is unavailable for this checkout.");
     }
+    priced.paymentCatalog = registered ? "provider" : "merchant";
     priced.paymentMethods = customized.methods;
   }
   if (opts.preview) {
@@ -920,7 +922,9 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (captureMethod !== "automatic" && (!selected || !opts.canCapture?.(selected, cart.currency))) captureMethod = "automatic";
   }
   await customizePayments(priced, provider);
-  const frozen = { paymentMethods: priced.paymentMethods ?? null, tipMinor, totalMinor, ...route, ...taxRoute, taxMode, giftDeliveryAddress: (ddp || braintreeRoute || adyenRoute || paypalRoute || hostedCardRoute) && shipping ? cart.deliveryAddress : undefined };
+  const paymentSelection = priced.paymentMethods && priced.paymentCatalog
+    ? { paymentMethods: priced.paymentMethods, paymentCatalog: priced.paymentCatalog } : null;
+  const frozen = { paymentSelection, tipMinor, totalMinor, ...route, ...taxRoute, taxMode, giftDeliveryAddress: (ddp || braintreeRoute || adyenRoute || paypalRoute || hostedCardRoute) && shipping ? cart.deliveryAddress : undefined };
   if (candidate) {
     await tx.update(checkouts).set(frozen).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId)));
     if (ddp && offer) offer.options = offer.options.slice(0, 1);

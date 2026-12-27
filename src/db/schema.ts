@@ -1,4 +1,4 @@
-import type { CheckoutPaymentMethod } from "../checkout/payment-methods.ts";
+import type { CheckoutPaymentSelection } from "../checkout/payment-methods.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
 // Drizzle models for the Archway Commerce tables in db/0001_core.sql (module `cm`, schema `base`).
 // The SQL migrations are authoritative; these models mirror them for typed queries, the way base-layer's
@@ -1379,7 +1379,7 @@ export const checkouts = base.table(
     providerAccountId: uuid("provider_account_id"),
     merchantAccountId: uuid("merchant_account_id"),
     checkoutHandle: text("checkout_handle"),
-    paymentMethods: jsonb("payment_methods").$type<CheckoutPaymentMethod[]>(),
+    paymentSelection: jsonb("payment_methods").$type<CheckoutPaymentSelection>(),
     providerSessionId: text("provider_session_id"),
     providerPaymentId: text("provider_payment_id"),
     taxProvider: text("tax_provider").$type<"none" | "stripe_tax" | "avalara" | "taxjar" | "anrok" | "built_in_rates">(),

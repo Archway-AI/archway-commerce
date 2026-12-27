@@ -10,6 +10,13 @@ export type PaymentPlacement = "ACCELERATED_CHECKOUT" | "PAYMENT_METHOD";
 /** Shopify's PaymentCustomizationPaymentMethod: `id` is what a function names in its operations. */
 export type CheckoutPaymentMethod = { key: PaymentMethodKey; id: string; name: string; placements?: readonly PaymentPlacement[] };
 
+/** A merchant module sees a provider-independent catalog. Its absent keys cannot disable
+ * provider-only options such as Stripe Link. Preserve that distinction across a redirect. */
+export type CheckoutPaymentSelection = {
+  paymentCatalog: "merchant" | "provider";
+  paymentMethods: CheckoutPaymentMethod[];
+};
+
 const method = (key: PaymentMethodKey, name: string, ...placements: PaymentPlacement[]): CheckoutPaymentMethod =>
   ({ key, id: `gid://shopify/PaymentCustomizationPaymentMethod/${key}`, name, placements });
 
