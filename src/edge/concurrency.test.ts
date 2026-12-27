@@ -39,6 +39,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.loyalty.reverse": "a refunded or cancelled order takes its points back once, in modules/loyalty-policy.test.ts",
   "cm.loyalty.redeem": "an approved redemption is replayed in modules/modules.test.ts",
   "cm.app.create": "replay proven in apps/apps.test.ts (a retried write with the same idempotency key)",
+  "cm.web_pixel.configure": "requires an installed app token and its source extension. Same-key races run in admin-graphql/web-pixels.test.ts",
   "cm.app.install_source": "resolves remote manifests outside the tx; same-key replay without re-exposing one-time secrets is proven in apps/source-apps.test.ts",
   "cm.app.upgrade_source": "resolves remote manifests outside the tx; same-key replay without re-exposing one-time secrets is proven in apps/source-apps.test.ts",
   "cm.app.update": "replay proven in apps/apps.test.ts",

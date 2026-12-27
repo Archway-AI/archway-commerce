@@ -56,7 +56,9 @@ export function customerDepthExecutors(write: Write, email?: EmailDeps): Executo
     },
     "cm.customer.sms_consent_update": write(200, async (tx, org, p) => {
       const body = p.body as Record<string, unknown>;
-      const r = await recordSmsConsentIn(tx, org, text(p, "customerId"), smsConsentInput(body.smsMarketingConsent), (body.source ?? "admin") as ConsentSource, new Date());
+      const now = new Date();
+      const target = p.graphqlDigest ? { expectedVersion: p.expectedVersion as number, sourceLocationId: p.sourceLocationId as string | null } : undefined;
+      const r = await recordSmsConsentIn(tx, org, text(p, "customerId"), smsConsentInput(body.smsMarketingConsent, now), (body.source ?? "admin") as ConsentSource, now, target);
       return { customer: { id: r.customer.id, version: r.customer.version, smsMarketingConsent: smsConsentView(r.customer) } };
     }),
     "cm.customer.tax_exemptions_add": write(200, async (tx, org, p) => ({

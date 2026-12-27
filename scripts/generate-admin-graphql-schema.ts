@@ -11,6 +11,7 @@ import { metafieldDefinitionFields, metafieldDefinitionInputs } from "./metafiel
 import { automaticFields, automaticInputs } from "./automatic-discounts-contract.ts";
 import { purchaseFields } from "./purchase-orders-contract.ts";
 import { publicationFields, publicationInputs } from "./publications-contract.ts";
+import { customerConsentFields } from "./customer-consent-contract.ts";
 import { abandonedFields } from "./abandoned-checkouts-contract.ts";
 import { marketCatalogFields } from "./market-catalogs-contract.ts";
 import { fixedPriceFields } from "./fixed-prices-contract.ts";
@@ -57,6 +58,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ShopPolicy: ["id", "body", "createdAt", "title", "translations", "updatedAt", "url", "type"],
   QueryRoot: [
     ...abandonedFields.QueryRoot,
+    "customerPaymentMethod", "webPixel",
     "files",
     "automaticDiscountSavedSearches", "codeDiscountSavedSearches", "collectionSavedSearches", "discountRedeemCodeSavedSearches",
     "draftOrderSavedSearches", "fileSavedSearches", "orderSavedSearches", "productSavedSearches", "urlRedirectSavedSearches",
@@ -118,6 +120,9 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   TranslatableResource: ["resourceId", "translatableContent", "translations"],
   Translation: ["key", "locale", "market", "outdated", "updatedAt", "value"],
   Mutation: [
+    "orderCapture", "transactionVoid",
+    "webPixelCreate", "webPixelUpdate", "webPixelDelete",
+    "customerEmailMarketingConsentUpdate", "customerSmsMarketingConsentUpdate", "customerPaymentMethodSendUpdateEmail",
     "fileCreate", "fileUpdate", "fileDelete",
     "urlRedirectBulkDeleteAll", "urlRedirectBulkDeleteByIds", "urlRedirectBulkDeleteBySavedSearch", "urlRedirectBulkDeleteBySearch",
     "savedSearchCreate", "savedSearchUpdate", "savedSearchDelete",
@@ -251,7 +256,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   CollectionRule: ["column", "relation", "condition"],
   Order: [
     "metafields",
-    ...returnFields.Order, "canMarkAsPaid",
+    ...returnFields.Order, "canMarkAsPaid", "capturable", "totalCapturableSet",
     "id", "legacyResourceId", "name", "email", "phone", "note", "tags", "currencyCode", "cartToken", "checkoutToken", "metafield",
     // Include order amounts in both the market and shop currencies, plus order risk.
     "presentmentCurrencyCode", "riskLevel",
@@ -272,6 +277,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ],
   LineItemGroup: ["id", "title", "quantity", "productId", "variantId", "variantSku", "customAttributes"],
   OrderTransaction: [
+    "authorizationExpiresAt", "manualPaymentGateway", "manuallyCapturable", "multiCapturable", "totalUnsettledSet", "paymentId",
     "id", "kind", "status", "gateway", "formattedGateway", "amountSet",
     "createdAt", "processedAt", "order", "parentTransaction", "test",
   ],
@@ -305,10 +311,16 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     // CORE-SUB-1: the customer's saved cards and subscription contracts.
     "paymentMethods", "subscriptionContracts",
   ],
-  CustomerEmailAddress: ["emailAddress", "marketingState", "marketingUpdatedAt", "validFormat"],
-  CustomerPhoneNumber: ["phoneNumber"],
+  ...customerConsentFields,
   CustomerEmailMarketingConsentState: ["marketingState", "consentUpdatedAt"],
+  WebPixel: ["id", "settings"],
+  WebPixelInput: ["settings"],
+  WebPixelCreatePayload: ["webPixel", "userErrors"],
+  WebPixelUpdatePayload: ["webPixel", "userErrors"],
+  WebPixelDeletePayload: ["deletedWebPixelId", "userErrors"],
+  ErrorsWebPixelUserError: ["code", "field", "message"],
   MailingAddress: [
+    "formattedArea", "createdAt", "coordinatesValidated",
     "id", "firstName", "lastName", "name", "company", "address1", "address2",
     "city", "province", "provinceCode", "country", "countryCodeV2", "zip", "phone", "formatted",
   ],
@@ -371,7 +383,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "nextActionUrl", "respectInventoryPolicy", "subscriptionContract", "paymentGroupId", "paymentSessionId",
   ],
   // CORE-SUB-1: a customer's saved card, from Stripe's payment method events. No mandates; no billing address.
-  CustomerPaymentMethod: ["id", "createdAt", "customer", "instrument", "revokedAt", "revokedReason", "subscriptionContracts"],
+  CustomerPaymentMethod: ["id", "createdAt", "customer", "instrument", "revokedAt", "revokedReason", "subscriptionContracts", "mandates"],
+  PaymentMandateResource: ["id", "createdAt", "resourceId", "resourceType"],
   CustomerCreditCard: [
     "brand", "expiresSoon", "expiryMonth", "expiryYear", "firstDigits", "isRevocable", "lastDigits", "maskedNumber", "name", "source", "virtualLastDigits",
   ],
@@ -574,6 +587,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   }
   const transferErrorCodes = transferFields.Mutation.map((name) => name[0].toUpperCase() + name.slice(1) + "UserErrorCode");
   for (const enumName of [
+    "ErrorsWebPixelUserErrorCode", "CustomerEmailMarketingConsentUpdateUserErrorCode", "CustomerSmsMarketingConsentErrorCode",
     ...transferErrorCodes, "MarketUserErrorCode", "PriceListPriceUserErrorCode", "PriceListFixedPricesByProductBulkUpdateUserErrorCode", "ChannelUpdateUserErrorCode", "PublicationUserErrorCode",
     "ArticleCreateUserErrorCode", "ArticleUpdateUserErrorCode", "ArticleDeleteUserErrorCode", "PageCreateUserErrorCode", "PageUpdateUserErrorCode", "PageDeleteUserErrorCode", "BlogCreateUserErrorCode", "BlogUpdateUserErrorCode", "BlogDeleteUserErrorCode",
     "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",

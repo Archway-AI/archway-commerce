@@ -4,7 +4,7 @@
 
 A Shopify app's webhook handler works unchanged against Archway: the same headers, the same signature, the same JSON resource, the same topic names. This page says what is the same, what differs, and which of Shopify's topics Archway sends.
 
-Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 93 of them (67 with Shopify's REST resource as the body); the other 141 are listed below with the reason each is not sent.
+Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 94 of them (68 with Shopify's REST resource as the body); the other 140 are listed below with the reason each is not sent.
 
 ## Subscribing
 
@@ -144,11 +144,11 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 | `CUSTOMERS_ENABLE` | `customers/enable` | yes | Shopify | same name |
 | `CUSTOMERS_UPDATE` | `customers/update` | yes | Shopify | same name |
 | `CUSTOMERS_PURCHASING_SUMMARY` | `customers/purchasing_summary` | no | | Archway has no WhatsApp consent, a purchasing-summary feed, customer merge or account-settings object. |
-| `CUSTOMERS_MARKETING_CONSENT_UPDATE` | `customers_marketing_consent/update` | no | | Shopify sends this for SMS marketing consent. Archway records email consent only (`customers_email_marketing_consent/update`) and has no SMS channel. |
+| `CUSTOMERS_MARKETING_CONSENT_UPDATE` | `customers_marketing_consent/update` | yes | Shopify | `customers/sms_marketing_consent_update` (A customer's SMS marketing consent changed) |
 | `CUSTOMERS_WHATS_APP_MARKETING_CONSENT_UPDATE` | `customers_whats_app_marketing_consent/update` | no | | Archway has no WhatsApp consent, a purchasing-summary feed, customer merge or account-settings object. |
 | `CUSTOMER_TAGS_ADDED` | `customer.tags_added` | no | | Not emitted yet: Archway has the feature but nothing queues this event. |
 | `CUSTOMER_TAGS_REMOVED` | `customer.tags_removed` | no | | Not emitted yet: Archway has the feature but nothing queues this event. |
-| `CUSTOMERS_EMAIL_MARKETING_CONSENT_UPDATE` | `customers_email_marketing_consent/update` | yes | Shopify | `customers/marketing_consent_update` (A customer's email or SMS marketing consent changed (marketing_consent) |
+| `CUSTOMERS_EMAIL_MARKETING_CONSENT_UPDATE` | `customers_email_marketing_consent/update` | yes | Shopify | `customers/marketing_consent_update` (A customer's email marketing consent changed) |
 | `DISPUTES_CREATE` | `disputes/create` | yes | Shopify | same name |
 | `DISPUTES_UPDATE` | `disputes/update` | yes | Shopify | same name |
 | `DRAFT_ORDERS_CREATE` | `draft_orders/create` | yes | Shopify | same name |

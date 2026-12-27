@@ -8,7 +8,7 @@ Admin GraphQL does not exist in this base, so the Shopify mutations are REST rou
 |---|---|---|---|
 | Create, edit | `POST /customers`, `PATCH /customers/:id` | `cm.customer.create`, `cm.customer.update` | `customers/create`, `customers/update` |
 | Address book | `POST/PATCH/DELETE /customers/:id/addresses[/:addressId]`, `PUT .../default-address` | `cm.customer.address_*` (2) | `customer_addresses/create\|update\|delete` |
-| SMS consent | `PUT /customers/:id/sms-marketing-consent` | `cm.customer.sms_consent_update` (2) | `customers/marketing_consent_update` (`marketing_consent.channel` = `sms`) |
+| SMS consent | `PUT /customers/:id/sms-marketing-consent` | `cm.customer.sms_consent_update` (2) | `customers/sms_marketing_consent_update` (`customers_marketing_consent/update` on Shopify webhooks) |
 | Tax exemptions | `POST/DELETE /customers/:id/tax-exemptions`, `GET /tax-exemptions` | `cm.customer.tax_exemptions_add\|remove` (2) | `customers/update` |
 | Invite | `POST /customers/:id/send-invite` | `cm.customer.send_invite` (1) | `customer_invites/create`, `customers/update` |
 | Merge | `POST /customers/merge`, `GET /customers/merge-preview`, `GET /customer-merge-requests/:jobId` | `cm.customer.merge` (1, approval) | `customers/merge`, `customers/delete`, `customers/update` |

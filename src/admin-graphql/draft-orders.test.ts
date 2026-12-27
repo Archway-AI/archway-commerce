@@ -425,6 +425,7 @@ describe("Admin GraphQL draft orders", () => {
     const edited = (await gql(preview, { id, email: { subject: "Your invoice", customMessage: "<script> & $&" } })).result;
     assert.equal(edited.previewSubject, "Your invoice");
     assert.match(edited.previewHtml, /&lt;script&gt; &amp; \$&amp;/);
+    assert.deepEqual((await gql(preview, { id, email: { body: "override" } })).result.userErrors[0]?.field, ["email", "body"]);
     assert.equal((await gql(preview, { id, email: { subject: "a\nb" } })).result.previewHtml, null);
     assert.equal(await db.$count(outbox), before);
     const key = "copy-draft";

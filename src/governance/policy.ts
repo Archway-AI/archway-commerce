@@ -404,6 +404,7 @@ export const DEFAULT_RULES: Rules = {
   // Server-to-server checkout sessions create a live-priced cart (no custom discount override) and hosted checkout URL.
   "cm.checkout.create_session": { level: 2 },
   "cm.checkout.theme_set": { level: 1 },
+  "cm.web_pixel.configure": { level: 2 },
   "cm.pixel.create": { level: 1 },
   "cm.pixel.update": { level: 1 },
   "cm.pixel.connect": { level: 1 },

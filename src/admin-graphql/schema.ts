@@ -50,6 +50,10 @@ import { expandSavedQuery, savedSearchMutationResolvers, savedSearchQueryResolve
 import { segmentMutationResolvers, segmentQueryResolvers } from "./segments.ts";
 import { appMutationResolvers, appQueryResolvers } from "./apps.ts";
 import { bulkOperationMutationResolvers, bulkOperationQueryResolvers } from "./bulk-operations.ts";
+import { webPixelMutationResolvers, webPixelQueryResolvers } from "./web-pixels.ts";
+import { savedMethodMutationResolvers, savedMethodQueryResolvers } from "./saved-methods.ts";
+import { orderPaymentMutationResolvers } from "./order-payments.ts";
+import { customerConsentMutationResolvers } from "./customer-consent.ts";
 import { customerDetailMutationResolvers } from "./customer-details.ts";
 import { customerCollectionMutationResolvers } from "./customer-collection.ts";
 import { discountMetafieldMutationResolvers, discountQueryResolvers } from "./discount-metafields.ts";
@@ -80,7 +84,7 @@ const personalProjections: Readonly<Record<string, readonly string[]>> = {
   DraftOrder: ["email", "customer", "note2", "shippingAddress", "billingAddress"],
   Order: ["statusPageUrl", "metafield", "metafields"],
   Customer: ["metafield", "metafields", "displayName", "defaultEmailAddress", "defaultPhoneNumber", "addressesV2"],
-  MailingAddress: ["formatted", "name"],
+  MailingAddress: ["formatted", "formattedArea", "name", "createdAt"],
   // The name on a saved card is the cardholder's.
   CustomerCreditCard: ["name"],
   // Words a caller typed about one order's buyer, and Stripe's words about why their renewal payment failed.
@@ -184,6 +188,8 @@ export const adminQueryResolvers = {
   ...fulfillmentServiceQueryResolvers,
   ...discountQueryResolvers,
   ...subscriptionQueryResolvers,
+  ...webPixelQueryResolvers,
+  ...savedMethodQueryResolvers,
   ...subscriptionDraftQueryResolvers,
   ...subscriptionBillingQueryResolvers,
   ...redeemCodeQueryResolvers,
@@ -212,6 +218,10 @@ export const adminMutationResolvers = {
   ...returnMutationResolvers,
   ...shipmentMutationResolvers,
   ...draftOrderMutationResolvers,
+  ...orderPaymentMutationResolvers,
+  ...webPixelMutationResolvers,
+  ...savedMethodMutationResolvers,
+  ...customerConsentMutationResolvers,
   ...customerDetailMutationResolvers,
   ...editorialMutationResolvers,
   ...shopPolicyMutationResolvers,

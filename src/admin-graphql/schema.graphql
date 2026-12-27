@@ -2157,6 +2157,11 @@ type CustomerConnection {
   pageInfo: PageInfo!
 }
 
+enum CustomerConsentCollectedFrom {
+  SHOPIFY
+  OTHER
+}
+
 type CustomerCreatePayload {
   customer: Customer
   userErrors: [UserError!]!
@@ -2183,8 +2188,10 @@ type CustomerEdge {
 
 type CustomerEmailAddress {
   emailAddress: String!
+  marketingOptInLevel: CustomerMarketingOptInLevel
   marketingState: CustomerEmailAddressMarketingState!
   marketingUpdatedAt: DateTime
+  sourceLocation: Location
   validFormat: Boolean!
 }
 
@@ -2206,6 +2213,31 @@ input CustomerEmailMarketingConsentInput {
 type CustomerEmailMarketingConsentState {
   consentUpdatedAt: DateTime
   marketingState: CustomerEmailMarketingState!
+}
+
+input CustomerEmailMarketingConsentUpdateInput {
+  customerId: ID!
+  emailMarketingConsent: CustomerEmailMarketingConsentInput!
+}
+
+type CustomerEmailMarketingConsentUpdatePayload {
+  customer: Customer
+  userErrors: [CustomerEmailMarketingConsentUpdateUserError!]!
+}
+
+type CustomerEmailMarketingConsentUpdateUserError {
+  code: CustomerEmailMarketingConsentUpdateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum CustomerEmailMarketingConsentUpdateUserErrorCode {
+  INVALID
+  INCLUSION
+  INTERNAL_ERROR
+  MISSING_ARGUMENT
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 enum CustomerEmailMarketingState {
@@ -2270,6 +2302,7 @@ type CustomerPaymentMethod implements Node {
   customer: Customer
   id: ID!
   instrument: CustomerPaymentInstrument
+  mandates(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): PaymentMandateResourceConnection!
   revokedAt: DateTime
   revokedReason: CustomerPaymentMethodRevocationReason
   subscriptionContracts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SubscriptionContractConnection!
@@ -2309,8 +2342,14 @@ enum CustomerPaymentMethodRevocationReason {
   CVV_ATTEMPTS_LIMIT_EXCEEDED
 }
 
+type CustomerPaymentMethodSendUpdateEmailPayload {
+  customer: Customer
+  userErrors: [UserError!]!
+}
+
 type CustomerPhoneNumber {
   phoneNumber: String!
+  smsMarketingConsent: CustomerSmsMarketingConsent!
 }
 
 type CustomerRemoveTaxExemptionsPayload {
@@ -2350,11 +2389,44 @@ type CustomerSegmentMemberEdge {
   node: CustomerSegmentMember!
 }
 
+type CustomerSmsMarketingConsent {
+  collectedFrom: CustomerConsentCollectedFrom
+  optInLevel: CustomerMarketingOptInLevel
+  sourceLocation: Location
+  state: CustomerMarketingConsentState!
+  updatedAt: DateTime
+}
+
+type CustomerSmsMarketingConsentError {
+  code: CustomerSmsMarketingConsentErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum CustomerSmsMarketingConsentErrorCode {
+  INVALID
+  INCLUSION
+  INTERNAL_ERROR
+  MISSING_ARGUMENT
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
 input CustomerSmsMarketingConsentInput {
   marketingOptInLevel: CustomerMarketingOptInLevel
   marketingState: CustomerSmsMarketingState!
   consentUpdatedAt: DateTime
   sourceLocationId: ID
+}
+
+input CustomerSmsMarketingConsentUpdateInput {
+  customerId: ID!
+  smsMarketingConsent: CustomerSmsMarketingConsentInput!
+}
+
+type CustomerSmsMarketingConsentUpdatePayload {
+  customer: Customer
+  userErrors: [CustomerSmsMarketingConsentError!]!
 }
 
 enum CustomerSmsMarketingState {
@@ -3531,7 +3603,32 @@ type EditableProperty {
 
 input EmailInput {
   subject: String
+  to: String
+  from: String
+  body: String
+  bcc: [String!]
   customMessage: String
+}
+
+type ErrorsWebPixelUserError {
+  code: ErrorsWebPixelUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum ErrorsWebPixelUserErrorCode {
+  BLANK
+  TAKEN
+  NOT_FOUND
+  INVALID_SETTINGS
+  UNABLE_TO_DELETE @deprecated
+  NO_EXTENSION
+  INVALID_CONFIGURATION_JSON
+  INVALID_SETTINGS_DEFINITION
+  UNEXPECTED_ERROR
+  INVALID_RUNTIME_CONTEXT
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type ExternalVideo implements File & Media & Node {
@@ -5820,10 +5917,13 @@ type MailingAddress implements Node {
   address2: String
   city: String
   company: String
+  coordinatesValidated: Boolean!
   country: String
   countryCodeV2: CountryCode
+  createdAt: DateTime
   firstName: String
   formatted(withName: Boolean = false, withCompany: Boolean = true): [String!]!
+  formattedArea: String
   id: ID!
   lastName: String
   name: String
@@ -5855,6 +5955,14 @@ input MailingAddressInput {
   phone: String
   provinceCode: String
   zip: String
+}
+
+enum MandateResourceType {
+  CREDENTIAL_ON_FILE
+  CHECKOUT
+  DRAFT_ORDER
+  ORDER
+  SUBSCRIPTIONS
 }
 
 type Market implements HasMetafields & Node {
@@ -7381,8 +7489,11 @@ type Mutation {
   customerAddressDelete(customerId: ID!, addressId: ID!): CustomerAddressDeletePayload
   customerAddressUpdate(customerId: ID!, addressId: ID!, address: MailingAddressInput!, setAsDefault: Boolean): CustomerAddressUpdatePayload
   customerCreate(input: CustomerInput!): CustomerCreatePayload
+  customerEmailMarketingConsentUpdate(input: CustomerEmailMarketingConsentUpdateInput!): CustomerEmailMarketingConsentUpdatePayload
+  customerPaymentMethodSendUpdateEmail(customerPaymentMethodId: ID!, email: EmailInput): CustomerPaymentMethodSendUpdateEmailPayload
   customerRemoveTaxExemptions(customerId: ID!, taxExemptions: [TaxExemption!]!): CustomerRemoveTaxExemptionsPayload
   customerReplaceTaxExemptions(customerId: ID!, taxExemptions: [TaxExemption!]!): CustomerReplaceTaxExemptionsPayload
+  customerSmsMarketingConsentUpdate(input: CustomerSmsMarketingConsentUpdateInput!): CustomerSmsMarketingConsentUpdatePayload
   customerUpdate(input: CustomerInput!): CustomerUpdatePayload
   customerUpdateDefaultAddress(customerId: ID!, addressId: ID!): CustomerUpdateDefaultAddressPayload
   deliveryProfileCreate(profile: DeliveryProfileInput!): DeliveryProfileCreatePayload
@@ -7497,6 +7608,7 @@ type Mutation {
   metaobjectDelete(id: ID!): MetaobjectDeletePayload
   metaobjectUpdate(id: ID!, metaobject: MetaobjectUpdateInput!): MetaobjectUpdatePayload
   metaobjectUpsert(handle: MetaobjectHandleInput!, metaobject: MetaobjectUpsertInput, values: JSON): MetaobjectUpsertPayload
+  orderCapture(input: OrderCaptureInput!): OrderCapturePayload
   orderClose(input: OrderCloseInput!): OrderClosePayload
   orderCreateManualPayment(id: ID!, amount: MoneyInput, paymentMethodName: String, processedAt: DateTime): OrderCreateManualPaymentPayload
   orderEditAddCustomItem(id: ID!, title: String!, locationId: ID, price: MoneyInput!, quantity: Int!, taxable: Boolean, requiresShipping: Boolean): OrderEditAddCustomItemPayload
@@ -7587,6 +7699,7 @@ type Mutation {
   subscriptionDraftUpdate(draftId: ID!, input: SubscriptionDraftInput!): SubscriptionDraftUpdatePayload @deprecated
   tagsAdd(id: ID!, tags: [String!]!): TagsAddPayload
   tagsRemove(id: ID!, tags: [String!]!): TagsRemovePayload
+  transactionVoid(parentTransactionId: ID!): TransactionVoidPayload
   translationsRegister(resourceId: ID!, translations: [TranslationInput!]!): TranslationsRegisterPayload
   translationsRemove(resourceId: ID!, translationKeys: [String!]!, locales: [String!]!, marketIds: [ID!]): TranslationsRemovePayload
   urlRedirectBulkDeleteAll: UrlRedirectBulkDeleteAllPayload
@@ -7596,6 +7709,9 @@ type Mutation {
   urlRedirectCreate(urlRedirect: UrlRedirectInput!): UrlRedirectCreatePayload
   urlRedirectDelete(id: ID!): UrlRedirectDeletePayload
   urlRedirectUpdate(id: ID!, urlRedirect: UrlRedirectInput!): UrlRedirectUpdatePayload
+  webPixelCreate(webPixel: WebPixelInput!): WebPixelCreatePayload
+  webPixelDelete(id: ID!): WebPixelDeletePayload
+  webPixelUpdate(id: ID!, webPixel: WebPixelInput!): WebPixelUpdatePayload
   webhookSubscriptionCreate(topic: WebhookSubscriptionTopic!, webhookSubscription: WebhookSubscriptionInput!): WebhookSubscriptionCreatePayload
   webhookSubscriptionDelete(id: ID!): WebhookSubscriptionDeletePayload
   webhookSubscriptionUpdate(id: ID!, webhookSubscription: WebhookSubscriptionInput!): WebhookSubscriptionUpdatePayload
@@ -7653,6 +7769,7 @@ type Order implements HasMetafields & Node {
   canMarkAsPaid: Boolean!
   cancelReason: OrderCancelReason
   cancelledAt: DateTime
+  capturable: Boolean!
   cartToken: String
   checkoutToken: String
   closed: Boolean!
@@ -7688,6 +7805,7 @@ type Order implements HasMetafields & Node {
   subtotalPriceSet: MoneyBag
   tags: [String!]!
   taxesIncluded: Boolean!
+  totalCapturableSet: MoneyBag!
   totalDiscountsSet: MoneyBag
   totalPriceSet: MoneyBag!
   totalRefundedSet: MoneyBag!
@@ -7740,6 +7858,19 @@ enum OrderCancelReason {
   INVENTORY
   STAFF
   OTHER
+}
+
+input OrderCaptureInput {
+  id: ID!
+  parentTransactionId: ID!
+  amount: Money!
+  currency: CurrencyCode
+  finalCapture: Boolean
+}
+
+type OrderCapturePayload {
+  transaction: OrderTransaction
+  userErrors: [UserError!]!
 }
 
 input OrderCloseInput {
@@ -8028,16 +8159,22 @@ type OrderStagedChangeAddLineItemDiscount {
 
 type OrderTransaction implements Node {
   amountSet: MoneyBag!
+  authorizationExpiresAt: DateTime
   createdAt: DateTime!
   formattedGateway: String
   gateway: String
   id: ID!
   kind: OrderTransactionKind!
+  manualPaymentGateway: Boolean!
+  manuallyCapturable: Boolean!
+  multiCapturable: Boolean!
   order: Order
   parentTransaction: OrderTransaction
+  paymentId: String
   processedAt: DateTime
   status: OrderTransactionStatus!
   test: Boolean!
+  totalUnsettledSet: MoneyBag
 }
 
 type OrderTransactionConnection {
@@ -8211,6 +8348,24 @@ enum PageUpdateUserErrorCode {
   INVALID_TYPE
   PENDING_APPROVAL
   GOVERNANCE_DENIED
+}
+
+type PaymentMandateResource {
+  createdAt: DateTime!
+  id: ID!
+  resourceId: ID
+  resourceType: MandateResourceType
+}
+
+type PaymentMandateResourceConnection {
+  edges: [PaymentMandateResourceEdge!]!
+  nodes: [PaymentMandateResource!]!
+  pageInfo: PageInfo!
+}
+
+type PaymentMandateResourceEdge {
+  cursor: String!
+  node: PaymentMandateResource!
 }
 
 type PickupInStoreLocation {
@@ -9273,6 +9428,7 @@ type QueryRoot {
   currentBulkOperation(type: BulkOperationType = QUERY): BulkOperation @deprecated
   customer(id: ID!): Customer
   customerByIdentifier(identifier: CustomerIdentifierInput!): Customer
+  customerPaymentMethod(id: ID!, showRevoked: Boolean = false): CustomerPaymentMethod
   customerSegmentMembers(segmentId: ID, query: String, queryId: ID, timezone: String, reverse: Boolean = false, sortKey: String, first: Int, after: String, last: Int, before: String): CustomerSegmentMemberConnection!
   customerSegmentMembership(segmentIds: [ID!]!, customerId: ID!): SegmentMembershipResponse!
   customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
@@ -9397,6 +9553,7 @@ type QueryRoot {
   urlRedirectSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   urlRedirects(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: UrlRedirectSortKeys = ID, query: String, savedSearchId: ID): UrlRedirectConnection!
   urlRedirectsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
+  webPixel(id: ID): WebPixel
   webPresences(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketWebPresenceConnection
   webhookSubscription(id: ID!): WebhookSubscription
   webhookSubscriptions(uri: String, format: WebhookSubscriptionFormat, topics: [WebhookSubscriptionTopic!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: WebhookSubscriptionSortKeys = CREATED_AT, query: String): WebhookSubscriptionConnection!
@@ -11577,6 +11734,24 @@ enum TaxExemption {
   US_DC_RESELLER_EXEMPTION
 }
 
+type TransactionVoidPayload {
+  transaction: OrderTransaction
+  userErrors: [TransactionVoidUserError!]!
+}
+
+type TransactionVoidUserError {
+  code: TransactionVoidUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum TransactionVoidUserErrorCode {
+  TRANSACTION_NOT_FOUND
+  AUTH_NOT_SUCCESSFUL
+  AUTH_NOT_VOIDABLE
+  GENERIC_ERROR
+}
+
 enum TransferSortKeys {
   CREATED_AT
   DESTINATION_NAME
@@ -11893,6 +12068,30 @@ type VideoSource {
   mimeType: String!
   url: String!
   width: Int!
+}
+
+type WebPixel implements Node {
+  id: ID!
+  settings: JSON!
+}
+
+type WebPixelCreatePayload {
+  userErrors: [ErrorsWebPixelUserError!]!
+  webPixel: WebPixel
+}
+
+type WebPixelDeletePayload {
+  deletedWebPixelId: ID
+  userErrors: [ErrorsWebPixelUserError!]!
+}
+
+input WebPixelInput {
+  settings: JSON!
+}
+
+type WebPixelUpdatePayload {
+  userErrors: [ErrorsWebPixelUserError!]!
+  webPixel: WebPixel
 }
 
 type WebhookEventBridgeEndpoint {

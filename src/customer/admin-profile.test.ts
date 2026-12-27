@@ -88,6 +88,27 @@ describe("create and edit a customer", () => {
     assert.deepEqual((await d.rows("select state, source from base.cm__customer_consents where customer_id = $1 order by consented_at, id", [c.id])).map((x) => `${x.state}:${x.source}`), ["subscribed:admin", "unsubscribed:admin"]);
   });
 
+  test("an address change ends consent unless the replacement has a fresh decision", async () => {
+    const c = await d.customer({ emailMarketingConsent: { marketingState: "SUBSCRIBED" }, source: "admin" });
+    const path = `/customers/${c.id}`;
+    const next = await d.api("PATCH", path, { email: d.email(), expectedVersion: c.version });
+    assert.equal(next.status, 200, next.text);
+    assert.equal((await d.api("GET", path)).body.emailMarketingConsent.marketingState, "NOT_SUBSCRIBED");
+    const granted = await d.api("PATCH", path, {
+      email: d.email(), expectedVersion: next.body.version, source: "admin", emailMarketingConsent: { marketingState: "SUBSCRIBED" },
+    });
+    assert.equal(granted.status, 200, granted.text);
+    assert.equal((await d.api("GET", path)).body.emailMarketingConsent.marketingState, "SUBSCRIBED");
+    const imported = await d.api("PATCH", path, {
+      email: d.email(), expectedVersion: granted.body.version, source: "import",
+      emailMarketingConsent: { marketingState: "SUBSCRIBED", consentUpdatedAt: "2025-01-01T00:00:00Z" },
+    });
+    assert.equal(imported.status, 200, imported.text);
+    assert.equal((await d.api("GET", path)).body.emailMarketingConsent.marketingState, "NOT_SUBSCRIBED");
+    const history = await d.rows("select state from base.cm__customer_consents where customer_id = $1 order by consented_at, id", [c.id]);
+    assert.deepEqual(history.map(r => r.state), ["subscribed", "unsubscribed", "subscribed", "unsubscribed"]);
+  });
+
   test("another shop's customer is not found, and cannot be edited", async () => {
     const mine = await d.customer({ email: "mine@example.com" });
     const theirs = await d.customer({ email: "mine@example.com" }, d.apiB);

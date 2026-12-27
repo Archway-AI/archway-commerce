@@ -274,7 +274,7 @@ export async function mergeIn(tx: Tx, orgId: string, input: ReturnType<typeof me
   }).where(and(scope(customers), eq(customers.id, keptId))).returning();
   await queueCustomerEvent(tx, orgId, "customers/update", customerPayload(row));
   if (stopWins) {
-    await queueCustomerEvent(tx, orgId, "customers/marketing_consent_update", {
+    await queueCustomerEvent(tx, orgId, "customers/sms_marketing_consent_update", {
       ...customerPayload(row), marketing_consent: { channel: "sms", state: "unsubscribed", source: removed.smsConsentSource, consented_at: removed.smsConsentAt!.toISOString(), opt_in_level: removed.smsOptInLevel },
     });
   }

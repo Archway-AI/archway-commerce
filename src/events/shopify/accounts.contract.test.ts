@@ -3,7 +3,7 @@
 // checks real values: the ids are the numbers the database holds, the names and addresses are the ones that were written.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { mockShop } from "../../content/test-support.ts";
+import { ADMIN_TOKEN, mockShop } from "../../content/test-support.ts";
 import type { MockShop } from "../../content/test-support.ts";
 import { FakeStripe } from "../../checkout/test-support.ts";
 import { customerApp, newClient, signIn } from "../../customer/test-support.ts";
@@ -22,7 +22,7 @@ import type { Delivered } from "./contract-support.ts";
 type Json = any;
 const config: EventsConfig = { key: "test-webhook-key-not-a-secret", allowInsecure: false, shopDomain: "mock.example", inline: false };
 
-const CUSTOMER_EXTRA = { extra: { tags: "Shopify's customer payload carries tags; the sample leaves it out", email_marketing_consent: "same: the email consent decision", sms_marketing_consent: "same: Archway has no SMS channel, so null" } };
+const CUSTOMER_EXTRA = { extra: { tags: "Shopify's customer payload carries tags; the sample leaves it out", email_marketing_consent: "same: the email consent decision", sms_marketing_consent: "same: the SMS consent decision" } };
 
 describe("accounts webhooks carry Shopify's REST resources", () => {
   let s: MockShop;
@@ -37,7 +37,7 @@ describe("accounts webhooks carry Shopify's REST resources", () => {
   before(async () => {
     s = await mockShop("acct", { events: config });
     probe = webhookProbe(s, config);
-    await probe.subscribe("customers/create", "customers/update", "customers/enable", "customers_email_marketing_consent/update", "shop/update", "customers/data_request", "customers/redact");
+    await probe.subscribe("customers/create", "customers/update", "customers/enable", "customers_email_marketing_consent/update", "customers_marketing_consent/update", "shop/update", "customers/data_request", "customers/redact");
   });
   after(async () => { await settleWebhookDeliveries(); await s.dropAll(); });
 
@@ -100,6 +100,44 @@ describe("accounts webhooks carry Shopify's REST resources", () => {
     assert.deepEqual([body.first_name, body.last_name, body.note, body.phone], ["Augusta", "King", null, null]);
     assert.equal(body.addresses.length, 2);
     assert.equal(body.default_address.address1, "1 Main St");
+  });
+
+  test("email and SMS marketing decisions reach separate Shopify subscribers", async () => {
+    const phone = "+16135550122";
+    const email = "consent@example.test";
+    await s.ok("POST", "/customers", { email, phone }, 201);
+    const row = await customerRow(email);
+    await probe.collect();
+    const response = await s.app.request("/admin/api/2026-10/graphql.json", {
+      method: "POST",
+      headers: { "x-shopify-access-token": ADMIN_TOKEN, "content-type": "application/json", "idempotency-key": "consent-hook" },
+      body: JSON.stringify({ query: `mutation {
+        customerEmailMarketingConsentUpdate(input: {
+          customerId:"gid://shopify/Customer/${row.legacy_id}",
+          emailMarketingConsent:{ marketingState:PENDING marketingOptInLevel:SINGLE_OPT_IN }
+        }) { userErrors { message } }
+      }` }),
+    });
+    const result = await response.json() as Json;
+    assert.equal(result.errors, undefined);
+    assert.deepEqual(result.data.customerEmailMarketingConsentUpdate.userErrors, []);
+    const emailOnly = await probe.collect();
+    const decision = byTopic(emailOnly, "customers_email_marketing_consent/update");
+    assert.equal(decision.email_marketing_consent.state, "pending");
+    assert.equal(decision.email_marketing_consent.opt_in_level, "single_opt_in");
+    assert.equal(emailOnly.some(d => d.topic === "customers_marketing_consent/update"), false);
+    await s.ok("PUT", `/customers/${row.id}/sms-marketing-consent`, {
+      smsMarketingConsent: { marketingState: "SUBSCRIBED", marketingOptInLevel: "CONFIRMED_OPT_IN", consentUpdatedAt: "2025-01-02T03:00:00Z" },
+    });
+    const smsOnly = await probe.collect();
+    const sms = byTopic(smsOnly, "customers_marketing_consent/update");
+    assertMatchesSample("customers_marketing_consent/update", sms);
+    assert.deepEqual(sms, {
+      id: Number(row.legacy_id), phone, sms_marketing_consent: {
+        state: "subscribed", opt_in_level: "confirmed_opt_in", consent_collected_from: "other", consent_updated_at: "2025-01-02T03:00:00.000Z",
+      },
+    });
+    assert.equal(smsOnly.some(d => d.topic === "customers_email_marketing_consent/update"), false);
   });
 
   test("customers/enable: a guest with an order signs in; the account is enabled and verified", async () => {

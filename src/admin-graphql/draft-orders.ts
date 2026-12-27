@@ -560,6 +560,11 @@ async function invoicePreview(_parent: unknown, { id, email }: PreviewArgs, ctx:
     if ((await draftViewWithTax(ctx.db, draft)).tax.status === "pending") {
       throw new UserError(409, "Tax is pending. Save the draft before previewing the invoice.", { field: "id" });
     }
+    for (const [key, value] of Object.entries(email ?? {})) {
+      if (value != null && key !== "subject" && key !== "customMessage") {
+        throw new UserError(400, "Invoice previews support only subject and customMessage.", { field: `email.${key}` });
+      }
+    }
     if (email?.subject != null && (!email.subject.trim() || /[\r\n]/.test(email.subject) || email.subject.length > 255)) {
       throw new UserError(400, "Use a single subject line up to 255 characters.", { field: "email.subject" });
     }

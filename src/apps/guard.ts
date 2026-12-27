@@ -83,6 +83,8 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   MediaImageOriginalSource: OPEN, MetaobjectThumbnail: OPEN, MediaImage: PRODUCTS, Video: PRODUCTS, ExternalVideo: PRODUCTS, Model3d: PRODUCTS, Model3dSource: PRODUCTS, VideoSource: PRODUCTS,
   MediaPreviewImage: PRODUCTS, MediaError: PRODUCTS, MediaWarning: PRODUCTS,
   // customers
+  CustomerSmsMarketingConsent: CUSTOMERS,
+  CustomerEmailMarketingConsentUpdateUserError: OPEN, CustomerSmsMarketingConsentError: OPEN,
   Customer: CUSTOMERS, CustomerEmailAddress: CUSTOMERS, CustomerPhoneNumber: CUSTOMERS, CustomerEmailMarketingConsentState: CUSTOMERS,
   // orders
   AbandonedCheckout: ORDERS, AbandonedCheckoutLineItem: ORDERS, AbandonedCheckoutLineItemComponent: ORDERS,
@@ -90,6 +92,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   ReturnPolicyProfile: ["read_legal_policies"], ReturnPoliciesReturnRules: ["read_legal_policies"],
   CalculatedOrder: ORDER_EDITS, CalculatedLineItem: ORDER_EDITS, CalculatedShippingLine: ORDER_EDITS,
   CalculatedManualDiscountApplication: ORDER_EDITS, OrderEditSession: ORDER_EDITS, CalculatedDiscountApplication: ORDER_EDITS, OrderStagedChangeAddLineItemDiscount: ORDER_EDITS,
+  TransactionVoidUserError: OPEN,
   OrderCreateManualPaymentOrderCreateManualPaymentError: OPEN,
   OrderEditAddShippingLineUserError: OPEN, OrderEditRemoveShippingLineUserError: OPEN, OrderEditUpdateShippingLineUserError: OPEN,
   OrderEditUpdateDiscountUserError: OPEN, OrderEditRemoveDiscountUserError: OPEN,
@@ -159,7 +162,8 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   SellingPlanCheckoutChargePercentageValue: PURCHASE_OPTIONS,
   SellingPlanGroupUserError: OPEN,
   // customer payment methods (CORE-SUB-1)
-  CustomerPaymentMethod: PAYMENT_METHODS, CustomerCreditCard: PAYMENT_METHODS,
+  WebPixel: ["read_pixels"], ErrorsWebPixelUserError: OPEN,
+  CustomerPaymentMethod: PAYMENT_METHODS, CustomerCreditCard: PAYMENT_METHODS, PaymentMandateResource: PAYMENT_METHODS,
   // anything a token may read
   Shop: OPEN, Domain: OPEN, ShopAddress: OPEN, CurrencyFormats: OPEN, MailingAddress: OPEN, Image: OPEN, SEO: OPEN, Attribute: OPEN, SelectedOption: OPEN, Weight: OPEN,
   MoneyV2: OPEN, MoneyBag: OPEN, Count: OPEN, PageInfo: OPEN,
@@ -215,7 +219,10 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   productCreate: ["write_products"], productUpdate: ["write_products"], productVariantsBulkUpdate: ["write_products"],
   inventoryActivate: ["write_inventory"], inventoryItemUpdate: ["write_inventory"],
   inventorySetQuantities: ["write_inventory"], inventoryAdjustQuantities: ["write_inventory"], inventoryMoveQuantities: ["write_inventory"],
+  orderCapture: ["write_orders"], transactionVoid: ["write_orders"],
   orderOpen: ["write_orders"], orderClose: ["write_orders"], orderUpdate: ["write_orders"], orderMarkAsPaid: ["write_orders"], orderCreateManualPayment: ["write_orders"], refundCreate: ["write_orders"],
+  customerEmailMarketingConsentUpdate: ["write_customers"], customerSmsMarketingConsentUpdate: ["write_customers"],
+  customerPaymentMethodSendUpdateEmail: ["write_customers"],
   customerCreate: ["write_customers"], customerUpdate: ["write_customers"],
   collectionCreate: ["write_products"], collectionUpdate: ["write_products"],
   discountAutomaticBulkDelete: ["write_discounts"], discountCodeBulkActivate: ["write_discounts"],
@@ -237,6 +244,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   publishablePublish: ["write_publications"], publishableUnpublish: ["write_publications"],
   priceListFixedPricesByProductUpdate: ["write_products"],
   priceListFixedPricesAdd: ["write_products"], priceListFixedPricesDelete: ["write_products"], priceListFixedPricesUpdate: ["write_products"],
+  webPixelCreate: ["write_pixels"], webPixelUpdate: ["write_pixels"], webPixelDelete: ["write_pixels"],
   backupRegionUpdate: ["write_markets"],
   marketCreate: ["write_markets"], marketUpdate: ["write_markets"], marketDelete: ["write_markets"],
   discountCodeFreeShippingCreate: ["write_discounts"], discountCodeFreeShippingUpdate: ["write_discounts"],
@@ -332,6 +340,7 @@ export function metafieldReadScopes(owner: string) {
 const needOfGid = (id: unknown): readonly string[] => {
   const parsed = typeof id === "string" ? parseAdminGid(id) : null;
   if (!parsed) return OPEN;
+  if (parsed.type === "MailingAddress") return CUSTOMERS;
   if (["MediaImage", "Video"].includes(parsed.type)) return ["read_files", "read_products"];
   return parsed.type in TYPE_NEEDS ? TYPE_NEEDS[parsed.type] : OPEN;
 };

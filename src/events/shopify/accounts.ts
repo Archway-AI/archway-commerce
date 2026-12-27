@@ -4,6 +4,7 @@
 // at every level, numeric ids as numbers, timestamps as ISO strings. A key Archway has no data for is null, [] or the neutral default, with the reason.
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { derivedLegacyId, parseAdminGid } from "../../admin-graphql/gids.ts";
+import { consentAt } from "../../customer/consent.ts";
 import type { Db } from "../../db/client.ts";
 import {
   customerAddresses, customers, discountCodes, giftCards, locations, orders, products, returnLines, returns, sellingPlanGroupProducts, sellingPlanGroups, sellingPlanGroupVariants,
@@ -70,8 +71,23 @@ async function readCustomer(db: Db, orgId: string, legacyId: bigint): Promise<Cu
   return customer;
 }
 
-/** Shopify's email consent states. Archway has a decision with its time, or none yet. */
-const consentState = (c: Customer) => c.redactedAt ? "redacted" : c.marketingConsentAt === null ? "not_subscribed" : c.acceptsMarketing ? "subscribed" : "unsubscribed";
+async function emailDecision(ctx: RenderContext, c: Customer) {
+  if (c.redactedAt || !c.marketingConsentAt) {
+    return { state: c.redactedAt ? "redacted" : "not_subscribed", opt_in_level: null, consent_updated_at: null };
+  }
+  const current = await consentAt(ctx.db, ctx.orgId, c.id, "email", c.marketingConsentAt);
+  const state = c.acceptsMarketing ? "subscribed" : current?.state === "pending" ? "pending" : "unsubscribed";
+  return { state, opt_in_level: current?.optInLevel?.toLowerCase() ?? null, consent_updated_at: c.marketingConsentAt.toISOString() };
+}
+
+function smsDecision(c: Customer) {
+  return {
+    state: c.redactedAt ? "redacted" : c.smsMarketingState,
+    opt_in_level: c.redactedAt ? null : c.smsOptInLevel?.toLowerCase() ?? null,
+    consent_updated_at: c.redactedAt ? null : c.smsConsentAt?.toISOString() ?? null,
+    consent_collected_from: "other",
+  };
+}
 
 /** The customer in the shape of Shopify's `customers/*` REST payload. */
 async function customerResource(ctx: RenderContext, payload: Payload) {
@@ -86,7 +102,7 @@ async function customerResource(ctx: RenderContext, payload: Payload) {
     note: c.note, verified_email: c.emailVerifiedAt !== null,
     // Archway has no multipass sign-in.
     multipass_identifier: null,
-    tax_exempt: c.taxExempt, email: c.redactedAt ? null : c.email, phone: c.phone, currency: await shopCurrency(ctx.db, ctx.orgId),
+    tax_exempt: c.taxExempt, email: c.redactedAt ? null : c.email, phone: c.redactedAt ? null : c.phone, currency: await shopCurrency(ctx.db, ctx.orgId),
     addresses: rendered,
     // Archway records a tax-exempt flag, not Shopify's per-region exemption codes.
     tax_exemptions: [],
@@ -94,24 +110,26 @@ async function customerResource(ctx: RenderContext, payload: Payload) {
     default_address: rendered.find((a) => a.default) ?? null,
     // Not in the sample, but Shopify's customer payloads carry them and handlers read them.
     tags: c.tags.join(", "),
-    email_marketing_consent: { state: consentState(c), opt_in_level: null, consent_updated_at: c.marketingConsentAt?.toISOString() ?? null },
-    // Archway has no SMS channel.
-    sms_marketing_consent: null,
+    email_marketing_consent: await emailDecision(ctx, c),
+    sms_marketing_consent: c.smsConsentAt ? smsDecision(c) : null,
   };
 }
 
-/**
- * customers_email_marketing_consent/update (the catalogue's customers/marketing_consent_update): the customer's email consent as it stands now.
- * Shopify's states are not_subscribed, subscribed, unsubscribed and redacted; Archway has a decision with its time or none yet.
- */
 async function emailConsent(ctx: RenderContext, payload: Payload) {
+  // Before the topics split, queued SMS events also used this key.
+  if ((payload.marketing_consent as Payload | undefined)?.channel === "sms") {
+    throw new ResourceGone("An SMS change cannot be delivered to an email consent subscription.");
+  }
   const c = await readCustomer(ctx.db, ctx.orgId, numericId(payload.id, "customer"));
-  const state = consentState(c);
   return {
     customer_id: Number(c.legacyId), email_address: c.redactedAt ? null : c.email,
-    // Archway records one kind of opt-in and does not name its level.
-    email_marketing_consent: { state, opt_in_level: null, consent_updated_at: c.marketingConsentAt?.toISOString() ?? null },
+    email_marketing_consent: await emailDecision(ctx, c),
   };
+}
+
+async function smsConsent(ctx: RenderContext, payload: Payload) {
+  const c = await readCustomer(ctx.db, ctx.orgId, numericId(payload.id, "customer"));
+  return { id: Number(c.legacyId), phone: c.redactedAt ? null : c.phone, sms_marketing_consent: smsDecision(c) };
 }
 
 // ---- the shop -------------------------------------------------------------------------------------
@@ -418,6 +436,7 @@ registerRenderers({
   "customers/update": customerResource,
   "customers/enable": customerResource,
   "customers/marketing_consent_update": emailConsent,
+  "customers/sms_marketing_consent_update": smsConsent,
   "customers/data_request": dataRequest,
   "customers/redact": redact,
   "shop/update": (ctx) => shopResource(ctx),

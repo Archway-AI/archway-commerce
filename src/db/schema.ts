@@ -2960,6 +2960,7 @@ export const customerConsents = base.table(
     consentedAt: ts("consented_at").notNull().defaultNow(),
     // db/0609_sms_consent.sql
     optInLevel: text("opt_in_level"),
+    sourceLocationId: uuid("source_location_id"),
   },
   (t) => [primaryKey({ columns: [t.orgId, t.id] }), customerFk(t)],
 );
@@ -4612,6 +4613,8 @@ export const customPixels = base.table(
     version: integer("version").notNull().default(1),
     createdAt: ts("created_at").notNull().defaultNow(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
+    webPixelId: uuid("web_pixel_id"),
+    webPixelSettings: jsonb("web_pixel_settings"),
     /** db/0900: the app that installed this custom pixel (null: merchant-owned). */
     appId: uuid("app_id"),
   },

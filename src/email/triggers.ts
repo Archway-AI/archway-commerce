@@ -77,8 +77,10 @@ export const emailTriggerExecutors = (write: Write, email?: EmailDeps): Executor
     "cm.customer.request_payment_method_update": kicked(write(200, async (tx, orgId, p: Params) => {
       const customer = await customerOf(tx, orgId, String(p.customerId));
       const [method] = await tx.select({ id: customerPaymentMethods.id }).from(customerPaymentMethods)
-        .where(and(eq(customerPaymentMethods.orgId, orgId), eq(customerPaymentMethods.customerId, customer.id), isNull(customerPaymentMethods.revokedAt)))
-        .orderBy(desc(customerPaymentMethods.createdAt)).limit(1);
+        .where(and(eq(customerPaymentMethods.orgId, orgId), eq(customerPaymentMethods.customerId, customer.id),
+          isNull(customerPaymentMethods.revokedAt),
+          p.paymentMethodId == null ? undefined : eq(customerPaymentMethods.id, String(p.paymentMethodId))))
+        .orderBy(desc(customerPaymentMethods.createdAt), desc(customerPaymentMethods.id)).limit(1).for("share");
       if (!method) throw new UserError(409, "The customer has no saved payment method to update");
       const queued = await queueNotice(tx, orgId, "customer_payment_methods/update_requested", { id: String(customer.legacyId), payment_method_id: method.id });
       return { queued: true, notificationId: queued };

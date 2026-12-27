@@ -13,7 +13,7 @@ export const accountState = (c: Pick<Customer, "emailVerifiedAt" | "accountInvit
   c.emailVerifiedAt ? "ENABLED" : c.accountInvitedAt ? "INVITED" : "DISABLED";
 
 export const CUSTOMER_TOPICS = [
-  "customers/create", "customers/update", "customers/enable", "customers/marketing_consent_update",
+  "customers/create", "customers/update", "customers/enable", "customers/marketing_consent_update", "customers/sms_marketing_consent_update",
   "customers/data_request", "customers/redact", "customers/merge", "customers/delete", "customers/comment_added", "store_credit/credit", "store_credit/debit",
   "customer_addresses/create", "customer_addresses/update", "customer_addresses/delete",
   "customer_sessions/create", "customer_sessions/delete", "customer_invites/create",

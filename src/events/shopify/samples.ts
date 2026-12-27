@@ -308,6 +308,9 @@ export const SAMPLES: Record<string, unknown> = {
   "customers_email_marketing_consent/update": {
     customer_id: ID, email_address: EMAIL, email_marketing_consent: { state: "subscribed", opt_in_level: null, consent_updated_at: null },
   },
+  "customers_marketing_consent/update": {
+    id: ID, phone: PHONE, sms_marketing_consent: { state: "subscribed", opt_in_level: "single_opt_in", consent_updated_at: AT, consent_collected_from: "other" },
+  },
   "customers/data_request": { shop_id: ID, shop_domain: SHOP_DOMAIN, customer: COMPLIANCE_CUSTOMER, orders_requested: [ID], data_request: { id: ID } },
   "customers/redact": { shop_id: ID, shop_domain: SHOP_DOMAIN, customer: COMPLIANCE_CUSTOMER, orders_to_redact: [ID] },
   "shop/redact": { shop_id: ID, shop_domain: SHOP_DOMAIN },

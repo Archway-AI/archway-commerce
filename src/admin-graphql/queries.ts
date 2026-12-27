@@ -1,6 +1,9 @@
 // Query resolvers and domain-to-Shopify node mappers for the Admin GraphQL API.
 // Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
+import { webPixelNode } from "./web-pixels.ts";
+import { savedMethodNode } from "./saved-methods.ts";
+import { customerConsentFields } from "./customer-consent.ts";
 import { discountQueryResolvers } from "./discount-metafields.ts";
 import { resolveAutomaticNode, resolveDiscountNode } from "./automatic-discounts.ts";
 import { resolvePurchaseNode } from "./purchase-orders.ts";
@@ -31,13 +34,13 @@ import { resolveMetaobjectNode, resolveMetaobjectDefinitionNode } from "./metaob
 import { resolveBulkOperationNode } from "./bulk-operations.ts";
 import { publicApiVersions } from "../http/api-version.ts";
 import { shopIdOf } from "../shop/domain.ts";
-import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, like, ne, sql } from "drizzle-orm";
 import { fileNode, sourceFilename } from "./file-nodes.ts";
 import { fileTypes } from "../content/file-batches.ts";
 import { ordersCutoff } from "../apps/guard.ts";
 import {
   files, checkouts, collectionProducts, collections, customerAddresses, customers, fulfillmentHolds, fulfillmentLines, fulfillmentOrders, fulfillments,
-  inventoryLevels, locations, media, orderDiscounts, orderEdits, orderLines, orders, paymentTransactions,
+  inventoryLevels, locations, media, orderDiscounts, orderEdits, orderLines, orders, paymentAccounts, paymentTransactions, providerOperations,
   productOptions, productOptionValues, products, refundLines, refunds, shops, variantOptionValues, variants,
 } from "../db/schema.ts";
 import { foLineStates, readSnapshot } from "../fulfillment/orders.ts";
@@ -46,6 +49,8 @@ import { decimal, iso, money, truncate } from "../format.ts";
 import { multiplyMinor, negateMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { placedLineNet, placedLineNetUnit, shopFulfillmentMoney, shopOrderLines, shopPaymentMoney } from "../money/shopify.ts";
 import type { ShopLineMoney } from "../money/shopify.ts";
+import { cancelReservation } from "../orders/common.ts";
+import { fraudGate } from "../fraud/store.ts";
 import { manualPaymentRefusal } from "../orders/manual-payment.ts";
 import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotal, importedSubtotals, orderSubtotals } from "../orders/edit.ts";
 import { linePrice, ownLineDiscounts, pricesHoldTax, shopperPrices, shownTaxesIncluded, refundExcess, shopifyCharges, shopifyFulfillment, shopifyTotalMinor, shopifyTransactionAmount, spreadLineDiscount } from "../orders/imported-refunds.ts";
@@ -67,7 +72,8 @@ import { once } from "./context.ts";
 import { adminGid, derivedLegacyId, inventoryLevelGid, isMarketOrder, narrowDerivedId, moneyBag, orderMoney, parseAdminGid, parseInventoryLevelGid, parseTypedGid } from "./gids.ts";
 import { orderStatusLink } from "../customer/crypto.ts";
 import type { OrderMoney } from "./gids.ts";
-import type { MailingAddress } from "../orders/address.ts";
+import { isEnumType, type GraphQLResolveInfo } from "graphql";
+import { countryName, type MailingAddress } from "../orders/address.ts";
 import { catalogMembership, catalogTranslations, combinedListingRole, listingVariants, onlineStock, parentProductScope } from "./catalog-details.ts";
 import { emptyConnection, encodeAdminCursor, paginate, checkInputSize } from "./paging.ts";
 import type { PageArgs } from "./paging.ts";
@@ -117,12 +123,12 @@ async function loadLocationMap(ctx: AdminGraphqlCtx): Promise<Map<string, Locati
 // ---- address formatting ---------------------------------------------------------------------
 
 function formatAddressLines(addr: {
-  firstName?: string | null; lastName?: string | null; company?: string | null;
+  name?: string | null; firstName?: string | null; lastName?: string | null; company?: string | null;
   address1?: string | null; address2?: string | null; city?: string | null;
   province?: string | null; provinceCode?: string | null; zip?: string | null; country?: string | null; countryCode?: string | null;
 }, opts?: { withName?: boolean | null; withCompany?: boolean | null }): string[] {
   const lines: string[] = [];
-  const name = [addr.firstName, addr.lastName].filter(Boolean).join(" ").trim();
+  const name = addr.name ?? [addr.firstName, addr.lastName].filter(Boolean).join(" ").trim();
   if (opts?.withName && name) lines.push(name);
   if (opts?.withCompany !== false && addr.company) lines.push(addr.company);
   if (addr.address1) lines.push(addr.address1);
@@ -134,12 +140,14 @@ function formatAddressLines(addr: {
   return lines;
 }
 
-/** An order's address as Admin GraphQL's MailingAddress. */
-export function mailingAddressNode(a: MailingAddress | null, idSuffix: string) {
-  if (!a) return null;
+function addressProjection(a: MailingAddress, id: string | bigint, createdAt: Date | null) {
+  const country = a.country ?? countryName(a.countryCode);
   return {
     __typename: "MailingAddress",
-    id: adminGid("MailingAddress", idSuffix),
+    id: adminGid("MailingAddress", id),
+    createdAt: createdAt ? iso(createdAt) : null,
+    // Neither a customer address nor a checkout snapshot stores validated coordinates.
+    coordinatesValidated: false,
     firstName: a.firstName,
     lastName: a.lastName,
     name: a.name,
@@ -149,38 +157,41 @@ export function mailingAddressNode(a: MailingAddress | null, idSuffix: string) {
     city: a.city,
     province: a.province,
     provinceCode: a.provinceCode,
-    country: a.country ?? a.countryCode,
-    countryCodeV2: a.countryCode,
+    country,
+    // db/0519 preserved imported codes like CAN. Only emit values the API enum accepts.
+    countryCodeV2: (_args: unknown, _ctx: AdminGraphqlCtx, info: GraphQLResolveInfo) =>
+      a.countryCode && isEnumType(info.returnType) && info.returnType.getValue(a.countryCode) ? a.countryCode : null,
     zip: a.zip,
     phone: a.phone,
+    formattedArea: [a.city, a.province ?? a.provinceCode, country].filter(Boolean).join(", ") || null,
     formatted: (args?: { withName?: boolean | null; withCompany?: boolean | null }) => formatAddressLines(a, args),
   };
 }
 
+/** Snapshot addresses have no independent creation time, even if copied from the customer's address book. */
+export function mailingAddressNode(a: MailingAddress | null, idSuffix: string) {
+  return a ? addressProjection(a, idSuffix, null) : null;
+}
+
 export function addressRowNode(a: AddressRow) {
-  const name = [a.firstName, a.lastName].filter(Boolean).join(" ") || null;
-  return {
-    __typename: "MailingAddress",
-    id: adminGid("MailingAddress", a.legacyId),
-    firstName: a.firstName,
-    lastName: a.lastName,
-    name,
-    company: a.company,
-    address1: a.address1,
-    address2: a.address2,
-    city: a.city,
-    province: a.zoneCode,
-    provinceCode: a.zoneCode,
-    country: a.countryCode.trim(),
-    countryCodeV2: a.countryCode.trim(),
-    zip: a.zip,
-    phone: a.phone,
-    formatted: (args?: { withName?: boolean | null; withCompany?: boolean | null }) =>
-      formatAddressLines({
-        firstName: a.firstName, lastName: a.lastName, company: a.company, address1: a.address1, address2: a.address2,
-        city: a.city, provinceCode: a.zoneCode, zip: a.zip, countryCode: a.countryCode.trim(),
-      }, args),
-  };
+  const countryCode = a.countryCode.trim();
+  return addressProjection({
+    firstName: a.firstName, lastName: a.lastName, name: [a.firstName, a.lastName].filter(Boolean).join(" ") || null,
+    company: a.company, address1: a.address1, address2: a.address2, city: a.city, province: a.zoneCode, provinceCode: a.zoneCode,
+    country: countryName(countryCode), countryCode, zip: a.zip, phone: a.phone,
+  }, a.legacyId, a.createdAt);
+}
+
+async function savedAddressNode(ctx: AdminGraphqlCtx, rawId: string) {
+  if (!ctx.canReadPii || (ctx.credential.app && !ctx.credential.app.scopes.has("read_customers"))) return null;
+  const key = parseTypedGid(rawId, "MailingAddress");
+  if (!key) return null;
+  const a = customerAddresses;
+  const [row] = await ctx.db.select({ address: a }).from(a)
+    .innerJoin(customers, and(eq(customers.orgId, a.orgId), eq(customers.id, a.customerId)))
+    .where(and(eq(a.orgId, ctx.orgId), isNull(customers.redactedAt),
+      key.kind === "legacy" ? eq(a.legacyId, key.legacyId) : eq(a.id, key.id)));
+  return row ? addressRowNode(row.address) : null;
 }
 
 function isoCountryCode(raw: string | null | undefined, fallback = "US"): string {
@@ -922,7 +933,46 @@ function lineItemNode(ctx: AdminGraphqlCtx, order: OrderRow, state: LineState, m
   };
 }
 
+export function matchesAuthorization(t: TransactionRow, o: OrderRow) {
+  return t.kind === "authorization" && t.status === "succeeded" && t.orderId === o.id &&
+    !!o.providerPaymentId && !!o.providerAccountId && !!o.merchantAccountId && o.captureMethod !== "automatic" &&
+    t.providerPaymentId === o.providerPaymentId && t.providerAccountId === o.providerAccountId &&
+    t.merchantAccountId === o.merchantAccountId && t.provider === o.paymentProvider &&
+    t.amountMinor === o.authorizedMinor && t.currency === o.currency;
+}
+
+// The order owns one authorization. A pending provider operation stops a second capture,
+// but the original amount remains unsettled until the gateway confirms the outcome.
+export function authorizationView(ctx: AdminGraphqlCtx, o: OrderRow) {
+  return once(ctx, `order-authorization:${o.id}`, async () => {
+    const now = new Date();
+    if (o.financialStatus !== "authorized" || o.status === "cancelled" || o.capturedMinor || o.refundedMinor ||
+        !o.providerAccountId || !o.merchantAccountId || !o.paymentProvider) return null;
+    const parent = (await loadOrderTransactions(ctx, o)).find(t => matchesAuthorization(t, o));
+    if (!parent) return null;
+    const op = providerOperations;
+    const [pending] = await ctx.db.select({ key: op.operationKey }).from(op).where(and(
+      eq(op.orgId, ctx.orgId), eq(op.paymentProvider, o.paymentProvider),
+      eq(op.providerAccountId, o.providerAccountId), eq(op.merchantAccountId, o.merchantAccountId),
+      like(op.operationKey, `order:${o.id}:%`), inArray(op.state, ["sent", "unknown"]),
+    )).limit(1);
+    const resolvable = !pending && !cancelReservation(o, now);
+    let capturable = resolvable && !!o.authorizationExpiresAt && o.authorizationExpiresAt > now && (!o.holdReason || !!o.holdResolution);
+    if (capturable) {
+      const [hold] = await ctx.db.select({ id: fulfillmentHolds.id }).from(fulfillmentHolds).where(and(
+        eq(fulfillmentHolds.orgId, ctx.orgId), eq(fulfillmentHolds.orderId, o.id), isNull(fulfillmentHolds.releasedAt),
+        o.landedCostMode === "ddp" ? ne(fulfillmentHolds.handle, "landed_cost:zonos") : undefined,
+      )).limit(1);
+      capturable = !hold && (await fraudGate(ctx.db, o)).status !== "active";
+    }
+    return { id: parent.id, resolvable, capturable, unsettled: capturable || !!pending };
+  });
+}
+
 function transactionNode(ctx: AdminGraphqlCtx, t: TransactionRow, order: OrderRow, shopMinor?: bigint) {
+  const authorization = matchesAuthorization(t, order);
+  // A void releases the parent's authorization but moves no money. The ledger keeps the released amount.
+  const amountSet = t.kind === "void" ? orderMoney(order)(0n) : orderMoney(order)(shopifyTransactionAmount(order, t), shopMinor);
   return {
     __typename: "OrderTransaction",
     id: adminGid("OrderTransaction", t.id),
@@ -930,12 +980,35 @@ function transactionNode(ctx: AdminGraphqlCtx, t: TransactionRow, order: OrderRo
     status: TX_STATUS[t.status] ?? "SUCCESS",
     gateway: t.provider,
     formattedGateway: t.provider,
-    amountSet: orderMoney(order)(shopifyTransactionAmount(order, t), shopMinor),
+    amountSet,
     createdAt: iso(t.createdAt),
     processedAt: iso(t.createdAt),
     order: () => orderNode(ctx, order),
-    parentTransaction: null,
-    test: false,
+    parentTransaction: async (): Promise<unknown> => {
+      if (t.kind !== "capture" && t.kind !== "void" && t.kind !== "refund") return null;
+      const rows = await loadOrderTransactions(ctx, order);
+      const matches = rows.filter(p => p.status === "succeeded" && p.provider === t.provider &&
+        p.providerAccountId === t.providerAccountId && p.merchantAccountId === t.merchantAccountId &&
+        (t.kind === "refund" ? p.kind === "capture" || p.kind === "sale" || p.kind === "manual" : p.kind === "authorization") &&
+        (t.providerPaymentId ? p.providerPaymentId === t.providerPaymentId : t.giftCardId && p.giftCardId === t.giftCardId));
+      if (matches.length !== 1) return null;
+      return transactionNode(ctx, matches[0], order, shopPaymentMoney(order, rows).get(matches[0].id));
+    },
+    authorizationExpiresAt: authorization && order.authorizationExpiresAt ? iso(order.authorizationExpiresAt) : null,
+    manualPaymentGateway: t.kind === "manual" || t.provider === "manual",
+    manuallyCapturable: async () => authorization && !!(await authorizationView(ctx, order))?.capturable,
+    multiCapturable: false,
+    totalUnsettledSet: async () => authorization && (await authorizationView(ctx, order))?.unsettled ? amountSet : null,
+    paymentId: t.providerPaymentId,
+    test: () => {
+      const accountId = t.providerAccountId;
+      if (!accountId) return false;
+      return once(ctx, `payment-account-test:${accountId}`, async () => {
+        const [account] = await ctx.db.select({ live: paymentAccounts.live }).from(paymentAccounts)
+          .where(and(eq(paymentAccounts.orgId, ctx.orgId), eq(paymentAccounts.id, accountId)));
+        return account?.live === false;
+      });
+    },
   };
 }
 
@@ -1048,6 +1121,20 @@ function refundNode(
       return paginate("OrderTransaction", matched, (t) => t.id, args, (t) => transactionNode(ctx, t, order, shop?.transactions.get(t.id)));
     },
   };
+}
+
+export async function findOrderTransactionByGid(ctx: AdminGraphqlCtx, rawId: string) {
+  const id = parseTypedGid(rawId, "OrderTransaction");
+  if (id?.kind !== "uuid") return null;
+  const [row] = await ctx.db.select().from(paymentTransactions)
+    .where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.id, id.id)));
+  return row ?? null;
+}
+
+export async function loadSettlementTransaction(ctx: AdminGraphqlCtx, order: OrderRow, eventId: string) {
+  const rows = await loadOrderTransactions(ctx, order);
+  const found = rows.find(t => t.providerEventId === eventId && t.status === "succeeded");
+  return found && transactionNode(ctx, found, order, shopPaymentMoney(order, rows).get(found.id));
 }
 
 function loadOrderTransactions(ctx: AdminGraphqlCtx, order: OrderRow) {
@@ -1280,9 +1367,18 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
       const shopPrices = await loadShopLineMoney(ctx, o);
       return paginate("LineItem", states, (s) => s.line.id, args, (s) => lineItemNode(ctx, o, s, m, shopPrices.get(s.line.id)));
     },
-    transactions: async ({ first }: { first?: number | null }) => {
+    capturable: async () => !!(await authorizationView(ctx, o))?.capturable,
+    totalCapturableSet: async () => m((await authorizationView(ctx, o))?.capturable ? o.authorizedMinor : 0n),
+    transactions: async ({ first, capturable, manuallyResolvable }: {
+      first?: number | null; capturable?: boolean | null; manuallyResolvable?: boolean | null;
+    }) => {
       const rows = await loadOrderTransactions(ctx, o);
-      const sliced = first != null ? rows.slice(0, Math.max(0, first)) : rows;
+      const filtered = capturable != null || manuallyResolvable != null;
+      const active = filtered ? await authorizationView(ctx, o) : null;
+      const matches = !filtered ? rows : rows.filter(t =>
+        (capturable == null || (active?.id === t.id && active.capturable) === capturable) &&
+        (manuallyResolvable == null || (active?.id === t.id && active.resolvable) === manuallyResolvable));
+      const sliced = first != null ? matches.slice(0, Math.max(0, first)) : matches;
       const shop = isMarketOrder(o) && sliced.some((t) => t.kind === "refund") ? (await loadRefundGroups(ctx, o)).shop : null;
       const payments = shopPaymentMoney(o, rows);
       return sliced.map((t) => transactionNode(ctx, t, o, shop?.transactions.get(t.id) ?? payments.get(t.id)));
@@ -1436,15 +1532,7 @@ export function customerNode(ctx: AdminGraphqlCtx, c: CustomerRow) {
     displayName: hasPersonalData ? ([c.firstName, c.lastName].filter(Boolean).join(" ") || c.email) : "",
     email: hasPersonalData ? c.email : null,
     phone: hasPersonalData ? c.phone : null,
-    defaultEmailAddress: hasPersonalData
-      ? {
-        emailAddress: c.email,
-        marketingState: c.acceptsMarketing ? "SUBSCRIBED" : "NOT_SUBSCRIBED",
-        marketingUpdatedAt: c.marketingConsentAt ? iso(c.marketingConsentAt) : null,
-        validFormat: true,
-      }
-      : null,
-    defaultPhoneNumber: hasPersonalData && c.phone ? { phoneNumber: c.phone } : null,
+    ...customerConsentFields(ctx, c),
     emailMarketingConsent: {
       marketingState,
       consentUpdatedAt: c.marketingConsentAt ? iso(c.marketingConsentAt) : null,
@@ -1594,6 +1682,20 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "ProductVariant": return variantById(ctx, rawId);
     case "Collection": { const c = await findCollectionByGid(ctx, rawId); return c ? collectionNode(ctx, c) : null; }
     case "Order": { const o = await findOrderByGid(ctx, rawId); return o ? orderNode(ctx, o) : null; }
+    case "OrderTransaction": {
+      const t = await findOrderTransactionByGid(ctx, rawId);
+      if (!t) return null;
+      const order = await findOrderByGid(ctx, adminGid("Order", t.orderId));
+      if (!order) return null;
+      if (!isMarketOrder(order)) return transactionNode(ctx, t, order);
+      const amount = t.kind === "refund"
+        ? (await loadRefundGroups(ctx, order)).shop?.transactions.get(t.id)
+        : shopPaymentMoney(order, await loadOrderTransactions(ctx, order)).get(t.id);
+      return transactionNode(ctx, t, order, amount);
+    }
+    case "WebPixel": return webPixelNode(ctx, rawId);
+    case "CustomerPaymentMethod": return savedMethodNode(ctx, rawId);
+    case "MailingAddress": return savedAddressNode(ctx, rawId);
     case "Customer": { const c = await findCustomerByGid(ctx, rawId); return c ? customerNode(ctx, c) : null; }
     case "InventoryItem": { const v = await findInventoryItemByGid(ctx, rawId); return v ? inventoryItemNode(ctx, v) : null; }
     case "InventoryLevel": { return resolveInventoryLevelById(ctx, rawId); }

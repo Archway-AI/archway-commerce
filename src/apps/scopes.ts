@@ -76,7 +76,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "payment_mandate", support: "recorded", note: "Payment mandates." },
   { resource: "payment_sessions", support: "recorded", note: "Payments app sessions." },
   { resource: "payment_terms", support: "recorded", note: "Payment terms." },
-  { resource: "pixels", support: "recorded", note: "Web and server pixels." },
+  { resource: "pixels", support: "api", note: "Settings of this app’s installed web pixel." },
   { resource: "price_rules", support: "recorded", note: "Price rules." },
   { resource: "privacy_settings", support: "recorded", note: "Privacy settings and the cookie banner." },
   { resource: "products", support: "api", note: "Products, variants and collections." },
@@ -104,13 +104,13 @@ const SINGLES: readonly { handle: string; support: Support; implies?: readonly s
   { handle: "read_market_metafields", support: "api", note: "Read merchant market metafields and definitions." },
   { handle: "write_market_metafields", support: "recorded", implies: ["read_market_metafields"], note: "App-owned market namespaces. Merchant-owned writes require write_markets." },
   { handle: "read_marketplace_fulfillment_orders", support: "recorded", note: "Fulfillment orders of a marketplace." },
-  { handle: "read_customer_payment_methods", support: "recorded", note: "Customer payment methods." },
+  { handle: "read_customer_payment_methods", support: "api", note: "Customer payment methods." },
   { handle: "read_financial_kyc_information", support: "recorded", note: "Financial KYC information." },
   { handle: "read_inventory_purchase_orders", support: "api", note: "Purchase orders, suppliers and line costs." },
   { handle: "read_merchant_approval_signals", support: "recorded", note: "Merchant approval signals." },
   { handle: "read_online_store_pages", support: "api", implies: ["read_content"], note: "Pages, blogs and articles (an alternative to read_content)." },
   { handle: "write_online_store_pages", support: "api", implies: ["write_content", "read_online_store_pages"], note: "Pages, blogs and articles (an alternative to write_content)." },
-  { handle: "read_customer_events", support: "recorded", note: "Customer events for pixels." },
+  { handle: "read_customer_events", support: "api", note: "Required to configure an installed web pixel." },
   { handle: "read_product_listings", support: "recorded", note: "Product listings of a sales channel." },
   { handle: "read_channels", support: "api", implies: ["read_publications"], note: "Publications and sales channels (an alias of read_publications)." },
   { handle: "write_channels", support: "api", implies: ["write_publications", "read_channels"], note: "Publications and sales channels (an alias of write_publications)." },
@@ -318,6 +318,7 @@ const AREA_NEEDS: AreaNeeds = {
   orders: null, finance: null,
   // Custom pixels are an owner's: no app may add or change code that runs on the checkout.
   pixel: null,
+  web_pixel: ["write_pixels"],
   // Named checkout links can carry a 100%-off code: a person's only. Follow-up: a Shopify-scope answer.
   checkout_link: null,
   saved_search: null, metafield: null, metafield_definition: null,
@@ -393,6 +394,7 @@ export const PLAN_MEMBERSHIP_SCOPES = ["write_purchase_options", "write_own_subs
  * A metafieldsSet batch needs the scope of every kind of owner it writes: an order's and a product's together need write_orders and write_products.
  */
 export function actionNeedsAll(action: string, params: Record<string, unknown> = {}): readonly (readonly string[])[] | null {
+  if (action === "cm.web_pixel.configure" && params.operation !== "delete") return [["write_pixels"], ["read_customer_events"]];
   if (action === "cm.metafield.set" || action === "cm.metafield.delete") {
     const inputs = (params.body as { metafields?: unknown } | undefined)?.metafields;
     if (!Array.isArray(inputs) || !inputs.length) return null;

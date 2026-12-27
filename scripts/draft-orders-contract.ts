@@ -42,7 +42,7 @@ export const draftOrderInputs: Record<string, readonly string[]> = {
   ],
   DraftOrderAppliedDiscountInput: ["value", "valueType", "amountWithCurrency"],
   DraftOrderAvailableDeliveryOptionsInput: ["lineItems", "shippingAddress", "purchasingEntity", "appliedDiscount", "marketRegionCountryCode"],
-  EmailInput: ["subject", "customMessage"],
+  EmailInput: ["subject", "customMessage", "to", "from", "bcc", "body"],
   ShippingLineInput: ["title", "priceWithCurrency"],
   PurchasingEntityInput: ["customerId"],
 };

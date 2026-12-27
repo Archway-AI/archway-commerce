@@ -214,7 +214,7 @@ const toronto = { ...address, address1: "2 King St W", city: "Toronto", province
 const deliverySelection = `deliveryMethod {
   __typename
   ... on SubscriptionDeliveryMethodLocalDelivery {
-    address { address1 city country countryCodeV2 zip formatted }
+    address { address1 city country countryCodeV2 zip formatted formattedArea createdAt coordinatesValidated }
     localDeliveryOption { title presentmentTitle }
   }
   ... on SubscriptionDeliveryMethodPickup { pickupOption { title presentmentTitle } }
@@ -248,13 +248,17 @@ test("a local delivery contract moves within its zone and keeps local delivery; 
   assert.equal(local.__typename, "SubscriptionDeliveryMethodLocalDelivery");
   assert.deepEqual(local.localDeliveryOption, { title: "Downtown", presentmentTitle: "Downtown" });
   assert.deepEqual([local.address.address1, local.address.zip], [toronto.address1, toronto.zip]);
+  assert.deepEqual([local.address.formattedArea, local.address.createdAt, local.address.coordinatesValidated], ["Toronto, ON, Canada", null, false]);
   const owner = await createKey(db, { orgId, kind: "person", role: "owner", display: "Owner" });
   const agent = await createKey(db, { orgId, kind: "agent", display: "Limited", onBehalfOf: owner.id });
   const restricted = await s.gql(document, { id: s.id }, { "x-shopify-access-token": agent.key });
   assert.deepEqual(restricted.subscriptionContract.deliveryMethod, {
     __typename: "SubscriptionDeliveryMethodLocalDelivery",
     localDeliveryOption: { title: null, presentmentTitle: null },
-    address: { address1: null, city: null, country: null, countryCodeV2: null, zip: null, formatted: [] },
+    address: {
+      address1: null, city: null, country: null, countryCodeV2: null, zip: null, formatted: [],
+      formattedArea: null, createdAt: null, coordinatesValidated: false,
+    },
   });
   const inZone = await s.renew();
   assert.deepEqual([inZone.holdReason, inZone.shippingAddress?.zip, inZone.shippingMethod], [null, toronto.zip, { ...method, amountMinor: "500" }]);

@@ -11,6 +11,7 @@
 // Every write is owner-only (actions.ts `ownerOnly`): an owner, or an agent key whose request an owner approves. A PUT never deletes a pixel that it
 // leaves out (as the store profile, src/store-profile): delete is its own action. Each change is one version of the pixel and one `shop/update` event,
 // which names the pixel and never carries its code. Every value is parsed again when a held request runs, and again where a sandbox page is built.
+import { installedPixel, pixelSettings, type PixelSettings } from "./app-settings.ts";
 import { randomUUID, randomUUIDv7 } from "node:crypto";
 import vm from "node:vm";
 import { and, asc, eq, sql } from "drizzle-orm";
@@ -72,9 +73,17 @@ export async function connectedPixels(db: Queryable, orgId: string): Promise<Pix
 }
 
 /** One pixel's sandbox page may be served: it is connected and passes today's rules. */
-export async function servablePixel(db: Queryable, orgId: string, id: string): Promise<PixelView | null> {
-  const pixel = await readPixel(db, orgId, id);
-  return pixel && pixel.status === "connected" && passesToday(pixel) ? pixel : null;
+export async function servablePixel(db: Queryable, orgId: string, id: string): Promise<(PixelView & { settings?: PixelSettings }) | null> {
+  const [row] = await db.select().from(customPixels).where(and(eq(customPixels.orgId, orgId), eq(customPixels.id, id)));
+  if (!row || row.status !== "connected") return null;
+  const pixel = viewOf(row);
+  if (!passesToday(pixel)) return null;
+  if (!row.appId || !row.webPixelId || row.kind !== "custom") return pixel;
+  try {
+    return { ...pixel, settings: pixelSettings(row.webPixelSettings) };
+  } catch {
+    return null;
+  }
 }
 
 /** What the checkout and thank-you pages write into data-pixels: null when the shop has no connected pixel, so such a page is unchanged. */
@@ -262,6 +271,27 @@ export const customPixelExecutors = (write: Write): Executors => {
   const owner = (run: (tx: Tx, orgId: string, p: Params) => Promise<unknown>) =>
     (tx: Tx, orgId: string, p: Params, _requestId: string, requester: Actor) => { requireOwnerRequester(requester); return run(tx, orgId, p); };
   return {
+    "cm.web_pixel.configure": write(200, async (tx, orgId, p, _requestId, requester) => {
+      const appId = requester.app?.appId;
+      if (!appId || appId !== p.appId || requester.orgId !== orgId) throw new UserError(403, "Use the owning app.");
+      const operation = p.operation;
+      if (operation !== "create" && operation !== "update" && operation !== "delete") throw new UserError(400, "Invalid pixel action.");
+      await lockShop(tx, orgId);
+      const current = await installedPixel(tx, orgId, appId, true);
+      if (!current || current.id !== p.id || current.version !== p.expectedVersion ||
+          current.webPixelId !== p.webPixelId || (operation === "create") !== (current.webPixelId === null)) {
+        throw new UserError(409, "The installed pixel changed. Reload it and try again.", { field: "id", code: "NOT_FOUND" });
+      }
+      const settings = operation === "delete" ? null : pixelSettings(p.settings);
+      const id = current.webPixelId ?? randomUUIDv7();
+      const [row] = await tx.update(customPixels).set({
+        webPixelId: settings ? id : null, webPixelSettings: settings,
+        ...(operation === "delete" ? { status: "disconnected" as const } : {}),
+        version: current.version + 1, updatedAt: new Date(),
+      }).where(and(eq(customPixels.orgId, orgId), eq(customPixels.appId, appId), eq(customPixels.id, current.id))).returning();
+      await announce(tx, orgId, row);
+      return { id, settings };
+    }),
     "cm.pixel.create": write(201, owner((tx, orgId, p) => {
       const { status, ...rest } = body(p);
       if (status !== undefined) throw new UserError(400, "A new pixel starts disconnected: connect it once it is saved", { field: "status" });

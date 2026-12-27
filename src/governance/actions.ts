@@ -464,6 +464,7 @@ const coreActions = {
   "cm.checkout.create_session": { movesMoney: false },
   "cm.checkout.theme_set": { movesMoney: false },
   // Custom pixels and the GTM pixel: code that runs on the checkout, in a sandbox. Only an owner adds, changes, connects or removes one.
+  "cm.web_pixel.configure": { movesMoney: false },
   "cm.pixel.create": { movesMoney: false, ownerOnly: true },
   "cm.pixel.update": { movesMoney: false, ownerOnly: true },
   "cm.pixel.connect": { movesMoney: false, ownerOnly: true },

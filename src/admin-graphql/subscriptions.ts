@@ -1,11 +1,11 @@
 // Subscription contracts and their billing attempts in the Admin GraphQL API (CORE-SUB-1). The contract's own fields come from the projection the
 // Customer Account API uses (src/subscriptions/customer-api.ts contractView), so both APIs show the same data; this file adds what only staff and
 // apps read: the customer, the origin order, the delivery method, the renewal orders and the billing attempts.
-import { and, asc, eq, gte, inArray, isNotNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { contractApp } from "./apps.ts";
 import { ordersCutoff } from "../apps/guard.ts";
-import { customerPaymentMethods, customers, media, orders, products, sellingPlans, subscriptionBillingAttempts, subscriptionContracts, subscriptionCycleChargeAttempts, subscriptionCycleCharges, variants } from "../db/schema.ts";
+import { customerPaymentMethods, customers, media, orders, paymentConsents, products, sellingPlans, subscriptionBillingAttempts, subscriptionContracts, subscriptionCycleChargeAttempts, subscriptionCycleCharges, variants } from "../db/schema.ts";
 import { iso, money } from "../format.ts";
 import { shippingKindOf } from "../fulfillment/local-delivery.ts";
 import { attemptErrorCode } from "../subscriptions/billing-errors.ts";
@@ -254,7 +254,7 @@ async function deliveryMethod(ctx: AdminGraphqlCtx, c: ContractRow) {
   // Both address fields are required. Keep the opaque id but withhold the whole
   // address (including country) and free-form delivery title without PII access.
   const id = derivedLegacyId(`subscription-ship:${c.id}`);
-  const destination = ctx.canReadPii ? mailingAddressNode(address, id) : { id: adminGid("MailingAddress", id) };
+  const destination = ctx.canReadPii ? mailingAddressNode(address, id) : { id: adminGid("MailingAddress", id), coordinatesValidated: false };
   if (kind === "local_delivery") return { __typename: "SubscriptionDeliveryMethodLocalDelivery", address: destination, localDeliveryOption: option };
   return {
     __typename: "SubscriptionDeliveryMethodShipping",
@@ -515,7 +515,20 @@ export function paymentMethodNode(ctx: AdminGraphqlCtx, m: PaymentMethodRow) {
       const [row] = await ctx.db.select().from(customers).where(and(eq(customers.orgId, ctx.orgId), eq(customers.id, m.customerId)));
       return row ? customerNode(ctx, row) : null;
     },
-    // Match only this saved method for a merchant-billed contract.
+    mandates: async (args: PageArgs) => {
+      if (!m.consentId || !m.mitEligible || m.revokedAt) return emptyConnection();
+      const t = paymentConsents;
+      const rows = await ctx.db.select({ acceptedAt: t.acceptedAt }).from(t).where(and(
+        eq(t.orgId, ctx.orgId), eq(t.id, m.consentId), eq(t.customerId, m.customerId),
+        eq(t.scope, "mit"), isNull(t.revokedAt),
+      ));
+      // Archway's stored-card consent is general. It does not grant an order-specific mandate.
+      return paginate("PaymentMandateResource", rows, () => m.id, args, row => ({
+        id: adminGid("CustomerPaymentMethod", m.id), createdAt: iso(row.acceptedAt),
+        resourceType: "CREDENTIAL_ON_FILE", resourceId: null,
+      }));
+    },
+    // A customer may have several cards with the same provider.
     subscriptionContracts: async (args: PageArgs) => {
       const t = subscriptionContracts;
       const appId = readerAppId(ctx);
@@ -523,7 +536,8 @@ export function paymentMethodNode(ctx: AdminGraphqlCtx, m: PaymentMethodRow) {
         eq(t.orgId, ctx.orgId), eq(t.customerId, m.customerId), appId ? eq(t.appId, appId) : undefined,
         or(
           and(eq(t.billingEngine, "archway_mit"), eq(t.customerPaymentMethodId, m.id)),
-          m.stripeCustomerId ? and(eq(t.billingEngine, "stripe_billing"), eq(t.stripeCustomerId, m.stripeCustomerId)) : undefined,
+          m.stripeCustomerId && m.stripePaymentMethodId ? and(eq(t.billingEngine, "stripe_billing"),
+            eq(t.stripeCustomerId, m.stripeCustomerId), eq(t.stripePaymentMethodId, m.stripePaymentMethodId)) : undefined,
         ),
       ))
         .orderBy(asc(t.legacyId));

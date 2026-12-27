@@ -54,12 +54,16 @@ function normalizeTags(raw: string[]): string[] {
 // ---- customers ---------------------------------------------------------------------------------
 
 /** Imported consent never overrides a decision taken later: it applies when there is none yet, or when the file's own date is newer than the one on record. A staff member's own decision (source `admin`) always applies. */
-async function applyConsent(tx: Tx, orgId: string, customerId: string, consent: CustomerPatch["emailMarketingConsent"], now: Date, source: "admin" | "import" = "import") {
+async function applyConsent(
+  tx: Tx, orgId: string, customerId: string, consent: CustomerPatch["emailMarketingConsent"], now: Date,
+  source: "admin" | "import" = "import", previousAt?: Date | null,
+) {
   if (!consent || (consent.marketingState !== "SUBSCRIBED" && consent.marketingState !== "UNSUBSCRIBED")) return false;
   const [c] = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, customerId)));
   const at = consent.consentUpdatedAt ?? null;
-  if (source === "import" && c.marketingConsentAt && !(at && at > c.marketingConsentAt)) return false;
-  if (source === "admin" && at && c.marketingConsentAt && at < c.marketingConsentAt) {
+  const lastDecision = previousAt ?? c.marketingConsentAt;
+  if (source === "import" && lastDecision && !(at && at > lastDecision)) return false;
+  if (source === "admin" && at && lastDecision && at < lastDecision) {
     throw new WriteError(400, "consentUpdatedAt is older than the email consent already on record", [{ field: ["emailMarketingConsent", "consentUpdatedAt"], message: "consentUpdatedAt is older than the email consent already on record", code: "INVALID" }]);
   }
   const state = consent.marketingState === "SUBSCRIBED" ? "subscribed" : "unsubscribed";
@@ -123,6 +127,11 @@ export async function updateCustomer(live: Tx, orgId: string, id: string, expect
     const [taken] = await tx.select({ id: customers.id }).from(customers).where(and(eq(customers.orgId, orgId), eq(customers.email, patch.email)));
     if (taken) throw emailTaken();
     set.email = patch.email;
+    // An active opt-in and its collection details belong to the old address.
+    // Keep its time for the stale-write check on a replacement decision.
+    set.acceptsMarketing = false;
+    set.marketingConsentAt = null;
+    set.marketingConsentSource = null;
   }
   if (patch.taxExemptions !== undefined && patch.taxExemptions.join() !== current.taxExemptions.join()) set.taxExemptions = patch.taxExemptions;
   if (patch.locale !== undefined && !same(blank(patch.locale), current.locale)) set.locale = blank(patch.locale);
@@ -144,7 +153,10 @@ export async function updateCustomer(live: Tx, orgId: string, id: string, expect
     if (set.email && patch.source !== "import") await queueNotice(tx, orgId, "customers/email_changed", { id: String(row.legacyId) });
   }
   if (patch.addresses) await addAddresses(tx, orgId, id, patch.addresses, now);
-  await applyConsent(tx, orgId, id, patch.emailMarketingConsent, now, patch.source);
+  const decided = await applyConsent(tx, orgId, id, patch.emailMarketingConsent, now, patch.source, current.marketingConsentAt);
+  if (set.email && !decided && (current.acceptsMarketing || current.marketingConsentAt)) {
+    await recordConsentIn(tx, orgId, id, "unsubscribed", patch.source ?? "admin", now);
+  }
   if (hasSmsDecision) await recordSmsConsentIn(tx, orgId, id, smsConsent, patch.source ?? "admin", now);
   const [final] = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, id)));
   return customerSummary(final);

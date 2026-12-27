@@ -30,7 +30,7 @@ describe("SMS marketing consent", () => {
     assert.deepEqual([got.smsMarketingConsent.marketingState, got.smsMarketingConsent.marketingOptInLevel, got.smsMarketingConsent.source, got.smsMarketingConsent.consentUpdatedAt], ["SUBSCRIBED", "SINGLE_OPT_IN", "admin", "2026-12-01T10:00:00.000Z"]);
     assert.equal(got.emailMarketingConsent.marketingState, "NOT_SUBSCRIBED", "email consent is a separate decision");
     assert.deepEqual(await d.rows("select channel, state, source, opt_in_level from base.cm__customer_consents where customer_id = $1", [c.id]), [{ channel: "sms", state: "subscribed", source: "admin", opt_in_level: "SINGLE_OPT_IN" }]);
-    const events = (await d.outboxTopics(d.orgA, "customers/marketing_consent_update")).filter((e) => e.payload.marketing_consent?.channel === "sms");
+    const events = (await d.outboxTopics(d.orgA, "customers/sms_marketing_consent_update")).filter((e) => e.payload.marketing_consent?.channel === "sms");
     assert.equal(events.length, 1);
     assert.equal(events[0].payload.sms_marketing_consent.state, "SUBSCRIBED");
   });
