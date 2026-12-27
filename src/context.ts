@@ -11,6 +11,8 @@ export type Ctx = {
   country: string | null;
   language: string | null;
   customerNow?: () => Date;
+  /** Only the trusted receipt origin and shop scope reach Storefront resolvers. */
+  completion?: { checkoutOrigin: string; paymentsShop?: string };
 };
 
 // Resolver maps are plain objects: type name -> field name -> resolver.

@@ -303,9 +303,10 @@ const deleteLines = prepared<[orgId: string, cartId: string, ids: string[]], nev
 // A new verified binding stamps the current address holder. Ordinary changes rely on the stamp trigger.
 type CartUpdate = [orgId: string, id: string, buyerEmail: string | null, buyerPhone: string | null, buyerCountry: string | null, currency: string, marketId: string | null,
   verifiedCustomerId: string | null, verifiedSessionId: string | null, note: string | null, attributes: string, discountCodes: string[], giftCardKeys: string[], deliveryAddress: string | null,
-  selectedDeliveryOptions: string | null, deliveryAddressId: string | null, billingAddress: string | null];
+  selectedDeliveryOptions: string | null, deliveryAddressId: string | null, billingAddress: string | null, freePayment: boolean];
 const cartSet = sql`buyer_email = $3, buyer_phone = $4, buyer_country = $5, currency = $6, market_id = $7, verified_customer_id = $8, verified_session_id = $9,
-  note = $10, attributes = $11::jsonb, discount_codes = $12::text[], gift_card_ids = $13::uuid[], delivery_address = $14::jsonb, selected_delivery_options = $15::jsonb, delivery_address_id = $16::uuid, billing_address = $17::jsonb`;
+  note = $10, attributes = $11::jsonb, discount_codes = $12::text[], gift_card_ids = $13::uuid[], delivery_address = $14::jsonb, selected_delivery_options = $15::jsonb, delivery_address_id = $16::uuid, billing_address = $17::jsonb,
+  free_payment_version = case when $18::boolean then version + 1 end`;
 const updateCart = prepared<CartUpdate, CartRow>("cart_save", sql`
   update base.cm__carts set ${cartSet}, version = version + 1, updated_at = clock_timestamp()
   where org_id = $1 and id = $2 returning ${cartResult.columns}`, cartResult);
@@ -318,7 +319,7 @@ const clearPersonalData = prepared<CartUpdate, CartRow>("cart_save_clear", sql`
   update base.cm__carts set ${cartSet}, cart_metafields = '[]'::jsonb, use_store_credit = false,
     version = version + 1, updated_at = clock_timestamp()
   where org_id = $1 and id = $2 returning ${cartResult.columns}`, cartResult);
-export async function saveCart(tx: Tx, orgId: string, cart: CartRow, before: readonly Line[], after: ReadonlyMap<string, Line>, mode: "normal" | "bind" | "clear") {
+export async function saveCart(tx: Tx, orgId: string, cart: CartRow, before: readonly Line[], after: ReadonlyMap<string, Line>, mode: "normal" | "bind" | "clear" | "payment") {
   const prior = new Set(before);
   const removed = before.filter(line => !after.has(line.id)).map(line => line.id);
   const changed = [...after.values()].filter(line => !prior.has(line));
@@ -330,6 +331,6 @@ export async function saveCart(tx: Tx, orgId: string, cart: CartRow, before: rea
   const [saved] = await save(tx, orgId, cart.id, cart.buyerEmail, cart.buyerPhone, cart.buyerCountry, cart.currency, cart.marketId,
     cart.verifiedCustomerId, cart.verifiedSessionId, cart.note, JSON.stringify(cart.attributes), cart.discountCodes, cart.giftCardKeys,
     cart.deliveryAddress === null ? null : JSON.stringify(cart.deliveryAddress), cart.selectedDeliveryOptions ? JSON.stringify(cart.selectedDeliveryOptions) : null, cart.deliveryAddressId,
-    cart.billingAddress ? JSON.stringify(cart.billingAddress) : null);
+    cart.billingAddress ? JSON.stringify(cart.billingAddress) : null, mode === "payment");
   return saved;
 }

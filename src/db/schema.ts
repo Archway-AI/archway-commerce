@@ -1299,6 +1299,8 @@ export const exchangeRates = base.table(
 export const carts = base.table(
   "cm__carts",
   {
+    completionAttemptSha256: text("completion_attempt_sha256"),
+    freePaymentVersion: integer("free_payment_version"),
     orgId: uuid("org_id").notNull().references(() => orgs.id),
     id: uuid("id").notNull(),
     token: text("token").notNull(),
@@ -1341,6 +1343,7 @@ export const carts = base.table(
     foreignKey({ columns: [t.orgId, t.marketId], foreignColumns: [markets.orgId, markets.id] }),
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.token),
+    uniqueIndex("cm__carts_completion_attempt").on(t.orgId, t.completionAttemptSha256).where(sql`(completion_attempt_sha256 IS NOT NULL)`),
   ],
 );
 

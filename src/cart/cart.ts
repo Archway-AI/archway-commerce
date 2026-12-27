@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUIDv7 } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
+import { servesShop } from "../ops/payments-shop.ts";
 import { isPhone } from "../checkout/consent.ts";
 import type { Ctx } from "../context.ts";
 import { mailingAddress } from "../orders/address.ts";
@@ -29,6 +30,14 @@ import { loadCart, loadDiscounts, loadCartItems, loadNewCartItems, saveCart } fr
 import type { CartRow, Line, PricingVariant, Variant } from "./store.ts";
 
 type BillingInput = Partial<Omit<MailingAddress, "name" | "countryCode" | "provinceCode">>;
+
+type CartPayment = {
+  amount: { amount: string | number; currencyCode: string };
+  freePaymentMethod?: { billingAddress: BillingInput } | null;
+  directPaymentMethod?: object | null;
+  walletPaymentMethod?: object | null;
+  sourceIdentifier?: string | null;
+};
 
 type Buyer = {
   email?: string | null;
@@ -76,6 +85,7 @@ export type CartChange =
   | { kind: "discount"; discountCodes: string[] }
   | { kind: "editDiscount"; code: string; remove: boolean }
   | { kind: "buyer"; buyerIdentity: Buyer }
+  | { kind: "payment"; payment: CartPayment }
   | { kind: "billing"; billingAddress?: BillingInput | null }
   | { kind: "removePersonalData" }
   | { kind: "note"; note: string }
@@ -374,6 +384,25 @@ function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[
         if (line.attributes.length) lines.set(id, { ...line, attributes: [] });
       }
       break;
+    case "payment": {
+      const payment = change.payment;
+      if (!payment.freePaymentMethod || payment.directPaymentMethod || payment.walletPaymentMethod || payment.sourceIdentifier != null) {
+        return userError(["payment"], "Use checkout for this payment method.", "PAYMENT_METHOD_NOT_SUPPORTED");
+      }
+      const amount = payment.amount.amount;
+      if (amount !== 0 && (typeof amount !== "string" || !/^0+(?:\.0+)?$/.test(amount))) {
+        return userError(["payment", "amount", "amount"], "A free payment must have a zero amount.", "INVALID_PAYMENT");
+      }
+      const { billingAddress } = payment.freePaymentMethod;
+      for (const field of ["address1", "city"] as const) {
+        if (!billingAddress[field]?.trim()) {
+          return userError(["payment", "freePaymentMethod", "billingAddress", field], "Enter your billing address.", "ADDRESS_FIELD_IS_REQUIRED");
+        }
+      }
+      const error = setBilling(cart, billingAddress);
+      if (error) return { ...error, field: ["payment", "freePaymentMethod", ...error.field] };
+      break;
+    }
     case "billing":
       return setBilling(cart, change.billingAddress);
     case "buyer":
@@ -570,6 +599,13 @@ export function priceSnapshot<V extends PricingVariant>(
   return { cart, entries, pricing, inputs, priceLines, priceContext, discounts: presentedDiscounts };
 }
 
+/** The storefront may complete a one-time, digital, zero-total purchase without a payment provider. */
+export function acceptsFreePayment({ cart, entries, inputs }: ReturnType<typeof priceSnapshot>, totalMinor: bigint) {
+  return cart.status === "open" && totalMinor === 0n && inputs.taxMode === "none" &&
+    !cart.useStoreCredit && !cart.giftCardKeys.length && !inputs.giftCards.length &&
+    entries.length > 0 && entries.every(({ line, variant }) => !line.sellingPlanId && !variant.isGiftCard && !variant.requiresShipping);
+}
+
 export type CartSnapshot = ReturnType<typeof priceSnapshot<Variant>> & { credentials: CartCredentials };
 
 /**
@@ -710,6 +746,7 @@ type OfferGuard = { checkoutId: string; cartVersion: number; unitMinor: string; 
 export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offer?: OfferGuard): Promise<CartWritten> {
   const fail = (error: UserError) => ({ cart: null, userErrors: [error], warnings: [] });
   const missingCart = () => fail(userError(["cartId"], "The specified cart does not exist."));
+  if (change.kind === "payment" && (!ctx.completion || !servesShop(ctx.completion.paymentsShop, ctx.orgId))) return missingCart();
   // Shopify: adding to a cart that does not exist makes a new cart with the lines, and says so in userErrors. A storefront holding a stale
   // cart id then switches to the cart in the answer.
   const replaceMissing = async (): Promise<CartWritten> => {
@@ -754,7 +791,7 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
         status: "open", createdAt: now, updatedAt: now, buyerEmail: null, buyerPhone: null, buyerCountry: ctx.country,
         verifiedCustomerId: null, verifiedSessionId: null, emailHolderId: null, emailWrittenAt: null,
         note: null, attributes: [], cartMetafields: [], discountCodes: [], giftCardKeys: [], useStoreCredit: false, billingAddress: null, deliveryAddressId: null, deliveryAddress: null, selectedDeliveryOptions: null,
-        successUrl: null, cancelUrl: null, expiresAt: null,
+        successUrl: null, cancelUrl: null, expiresAt: null, freePaymentVersion: null, completionAttemptSha256: null,
       };
     } else {
       if (!cart) return "missing" as const;
@@ -864,7 +901,16 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     }
     const unchanged = change.kind === "editDiscount" && cart.discountCodes.length === previousCodeCount;
     const addedCode = change.kind === "editDiscount" && !change.remove && !unchanged ? change.code : null;
-    const priced = addedCode ? await applySnapshotDiscountFunctions(orgId, snapshot) : null;
+    const priced = addedCode || change.kind === "payment" ? await applySnapshotDiscountFunctions(orgId, snapshot) : null;
+    if (change.kind === "payment") {
+      if (!shown.length) return fail(userError(["payment"], "Your cart is empty.", "INVALID_PAYMENT_EMPTY_CART"));
+      if (change.payment.amount.currencyCode !== cart.currency) {
+        return fail(userError(["payment", "amount", "currencyCode"], "Use the cart currency.", "INVALID_PAYMENT"));
+      }
+      if (warnings.length || !priced || !acceptsFreePayment(snapshot, priced.pricing.totalMinor)) {
+        return fail(userError(["payment"], "Review the cart and continue in checkout.", "PAYMENT_METHOD_NOT_APPLICABLE"));
+      }
+    }
     if (priced && addedCode) {
       const applied = priced.pricing.discountCodes.find(d => d.code.toLowerCase() === addedCode.toLowerCase());
       if (!applied?.applicable) {
@@ -876,7 +922,8 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     if (change.kind === "create") {
       await tx.insert(carts).values({ orgId, id: cart.id, token: cart.token, keySha256: hash, currency: cart.currency, marketId: cart.marketId, cartMetafields: cart.cartMetafields, version: 0 });
     }
-    const mode = change.kind === "removePersonalData" ? "clear" : tokenChange?.intent.kind === "bind" ? "bind" : "normal";
+    const mode = change.kind === "removePersonalData" ? "clear" : change.kind === "payment" ? "payment"
+      : tokenChange?.intent.kind === "bind" ? "bind" : "normal";
     const saved = unchanged ? cart : await saveCart(tx, orgId, cart, before, lines, mode);
     return { kind: "saved" as const, cart: { ...snapshot, cart: saved, credentials }, warnings, priced };
   }, { orgId: ctx.orgId }).catch((error: unknown) => {

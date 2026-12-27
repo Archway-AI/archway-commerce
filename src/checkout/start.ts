@@ -17,7 +17,7 @@ import type Stripe from "stripe";
 import { giftCardRemovedMessage } from "../giftcards/cart.ts";
 import { GiftCardCodeChanged, holdTender } from "../giftcards/tender.ts";
 import { availableStoreCreditMinor, holdStoreCreditTender } from "../customer/store-credit-tender.ts";
-import { applySnapshotDiscountFunctions, priceSnapshot, shopTaxMode } from "../cart/cart.ts";
+import { acceptsFreePayment, applySnapshotDiscountFunctions, priceSnapshot, shopTaxMode } from "../cart/cart.ts";
 import { countCodeUse, discountUseShard, loadCart, loadCheckoutItems, loadDiscounts } from "../cart/store.ts";
 import { insertShape, prepared } from "../db/prepared.ts";
 import { packRow, unpackRow } from "../db/packed-rows.ts";
@@ -71,6 +71,7 @@ import { decimal } from "../format.ts";
 import { supportsCheckoutCurrency } from "../money/currencies.ts";
 import { minorAsNumber, multiplyMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { netOfQuotedTax } from "../money/tax-inclusive.ts";
+import { lockOrderNumberInTx } from "../db/shop-counters.ts";
 import { placeFreeOrder, requireFreeOrderDetails } from "./free.ts";
 
 /** Stripe allows a session to last 30 minutes to 24 hours; the extra minute covers the request's own latency. */
@@ -242,7 +243,7 @@ export type PrepareOptions = {
   agentProfileUrl?: string | null;
 };
 /** What prepare is given beside the caller's options: live rates quoted before its transaction opened, if any (src/checkout/live-quote.ts). */
-type PrepareInputs = PrepareOptions & Pick<CheckoutDeps, "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode"> & { tipping?: TipSettings; preview?: boolean; liveQuote?: LiveQuote | null; canCapture?: (route: Route, currency: string) => boolean };
+type PrepareInputs = PrepareOptions & Pick<CheckoutDeps, "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode"> & { tipping?: TipSettings; preview?: boolean; storefrontFreeCurrency?: string; liveQuote?: LiveQuote | null; canCapture?: (route: Route, currency: string) => boolean };
 export type Superseded = { route: CheckoutRoute; kind: "superseded"; orgId: string; checkoutId: string; stripeSessionId: string | null; createdAt: Date };
 
 /** What a checkout keeps of its market: enough to make the order's shop-currency amounts, whatever the rate does afterwards. */
@@ -303,6 +304,13 @@ export async function previewCheckout(db: Db, deps: CheckoutDeps, orgId: string,
     return result;
   });
   return withOrg(orgId, () => preview.finish(db));
+}
+
+/** No gateway, carrier or supersession. The caller owns the transaction and has locked the buyer and cart. */
+export async function prepareStorefrontFree(tx: Tx, orgId: string, token: string, key: string, currency: string) {
+  const result = await prepare(tx, token, sha256(key), new Date(), orgId, undefined, { storefrontFreeCurrency: currency }).catch(mapRefusal);
+  if (result.kind !== "created") throw new CheckoutRefused("in_progress", "Review the cart before submitting it again.");
+  return result;
 }
 
 export async function prepareCheckout(
@@ -580,6 +588,12 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     });
     pendingRuns?.push(...customized.runs);
     paymentMethods = customized.methods;
+  }
+  // Re-check the locked checkout's own pricing inputs. A saved free method never authorizes
+  // a charge, a future balance, a gift card, store credit, a shipment or a provider quote.
+  if (opts.storefrontFreeCurrency && (cart.currency !== opts.storefrontFreeCurrency || policy.agent ||
+      cart.freePaymentVersion !== cart.version || !acceptsFreePayment(baseSnapshot, pricing.totalMinor))) {
+    throw new CheckoutRefused("payments_unavailable", "Review the total and continue in checkout.");
   }
   // A subscription is paid by its invoices, and a gift card pays one payment: the two do not mix (Shopify refuses gift cards for subscriptions too).
   // Refuse before anything is held, counted or sent to Stripe.
@@ -886,6 +900,11 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   } else {
     const selected = stripeRoute ?? braintreeRoute ?? adyenRoute ?? paypalRoute ?? hostedCardRoute;
     if (captureMethod !== "automatic" && (!selected || !opts.canCapture?.(selected, cart.currency))) captureMethod = "automatic";
+    if (opts.storefrontFreeCurrency) {
+      if (totalMinor !== 0n || shipping || taxMode !== "none") throw new CheckoutRefused("payments_unavailable", "Continue in checkout.");
+      // ensureOrder runs in this transaction. Take its counter lock before reserve takes discount and inventory locks.
+      await lockOrderNumberInTx(tx, orgId);
+    }
     await insertCheckout(tx, ...checkoutInsert.bind({ ...initial, ...frozen, captureMethod }));
     await reserve();
   }

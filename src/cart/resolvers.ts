@@ -10,6 +10,7 @@ import { checkoutChargeOf } from "../subscriptions/checkout.ts";
 import { checkoutChargeOf as depositOf, presentTerms, termsOf } from "../subscriptions/deferred.ts";
 import { allocationNode } from "../subscriptions/storefront.ts";
 import { cartGid, cloneCart, deliveryAddressGid, lineGid, readCart, writeCart, writeCartMetafields } from "./cart.ts";
+import { completionAttempt, prepareCompletion, submitCompletion } from "./completion.ts";
 import { cartDeliveryGroups, pickedShippingMinor } from "./delivery-groups.ts";
 import { cartMetafieldName, validateCartMetafields, type CartMetafieldInput } from "./metafields.ts";
 import type { CartChange, CartSnapshot, CreateInput } from "./cart.ts";
@@ -402,12 +403,20 @@ type Args<K extends CartChange["kind"]> = Omit<Extract<CartChange, { kind: K }>,
 
 export const cartResolvers = {
   QueryRoot: {
+    cartCompletionAttempt: (_parent, { attemptId }: { attemptId: string }, ctx) => completionAttempt(ctx, attemptId),
     async cart(_parent, { id }: { id: string }, ctx) {
       const cart = await readCart(ctx, id);
       return cart && presentCart(cart, ctx);
     },
   },
   Mutation: {
+    cartPaymentUpdate: (_parent, { cartId, payment }: Args<"payment">, ctx) => mutate({ kind: "payment", payment }, ctx, cartId),
+    async cartPrepareForCompletion(_parent, { cartId }: { cartId: string }, ctx) {
+      const { result, userErrors } = await prepareCompletion(ctx, cartId);
+      return { result: result && { ...result, cart: presentCart(result.cart, ctx) }, userErrors };
+    },
+    cartSubmitForCompletion: (_parent, { cartId, attemptToken }: { cartId: string; attemptToken: string }, ctx) =>
+      submitCompletion(ctx, cartId, attemptToken),
     cartMetafieldsSet: (_parent, { metafields }: { metafields: SetInput[] }, ctx) => setCartMetafields(ctx, metafields),
     cartMetafieldDelete: (_parent, { input }: { input: { ownerId: string; key: string } }, ctx) => deleteCartMetafield(ctx, input),
     cartCreate: (_parent, { input }: { input?: CreateInput | null }, ctx) =>
