@@ -28,7 +28,7 @@ import type { Actor } from "../governance/port.ts";
 import { bundleParts } from "../bundles/stock.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import {
-  fulfillmentLines, fulfillmentOrders, fulfillments, govRequests, returnDispositions,
+  fulfillmentLines, fulfillmentOrders, fulfillments, govRequests, returnDispositions, reverseDeliveries,
   orderLines, orders, outbox, products, refunds, returnExchangeLines, returnLines, returnSettlements, returns, shippingLabels, variants,
 } from "../db/schema.ts";
 import type { DeclineReason, ReturnReason, ReturnSource, ReturnStatus } from "../db/schema.ts";
@@ -1214,6 +1214,9 @@ async function checkCancelable(tx: Tx, order: OrderRow, ret: ReturnRow) {
   const [disposition] = await tx.select({ id: returnDispositions.id }).from(returnDispositions)
     .where(and(eq(returnDispositions.orgId, orgId), inArray(returnDispositions.returnLineItemId, lines.map(({ line }) => line.id)))).limit(1);
   if (disposition) refuse("A return with disposed items cannot be canceled.");
+  const [delivery] = await tx.select({ id: reverseDeliveries.id }).from(reverseDeliveries)
+    .where(and(eq(reverseDeliveries.orgId, orgId), eq(reverseDeliveries.returnId, ret.id))).limit(1);
+  if (delivery) refuse("A return with a reverse delivery cannot be canceled.");
   if (ret.exchangeTotalMinor || lines.some(({ exchange }) => exchange)) refuse("A return with exchange items cannot be canceled.");
 
   // Direct line refunds apply to pre-existing ordinary returns, oldest first.

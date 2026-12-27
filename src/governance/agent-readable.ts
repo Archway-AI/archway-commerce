@@ -22,6 +22,10 @@ export const AGENT_WEBHOOK_READABLE: Readonly<Record<string, Readonly<Record<str
   "fulfillment_orders/fulfillment_request_rejected": {
     "outbox.payload.reason": "Shopify's FulfillmentOrderRejectionReason, checked against its fixed list (services.ts REJECTION_REASONS)",
   },
+  "reverse_deliveries/attach_deliverable": {
+    "outbox.payload.return.admin_graphql_api_id": "the return's Shopify resource ID",
+    "outbox.payload.shipping_deliverable.tracking.carrier_name": "the carrier inferred from the parcel number",
+  },
   "reverse_fulfillment_orders/dispose": {
     "outbox.payload.dispositions[].type": "the fixed disposition enum from the warehouse receipt",
   },

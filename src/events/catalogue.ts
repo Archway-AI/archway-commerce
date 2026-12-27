@@ -421,11 +421,19 @@ const coreCatalogue = {
     billing_mode: str("byok, merchant_wallet or platform_consolidated"), provider_reference: nullableStr("the carrier's id for the adjustment"),
     reason: personal(nullableStr("the carrier's or the person's words for the adjustment")), declared_weight_grams: { type: ["integer", "null"] }, actual_weight_grams: { type: ["integer", "null"] },
   }, ["id", "label_id", "order_id", "currency", "carrier_cost", "platform_fee", "billed", "billing_mode"])),
+  "reverse_deliveries/attach_deliverable": e("Shipping information was attached to a reverse delivery.", ["cm.return.delivery_create", "cm.return.delivery_update"], obj({
+    id: int(), admin_graphql_api_id: str(), return: obj({ id: int(), admin_graphql_api_id: str() }),
+    order_id: str(), return_id: str(), delivery_id: str(), delivery_version: int(), notify_customer: bool(),
+    shipping_deliverable: obj({
+      tracking: { ...obj({ carrier_name: nullableStr(), tracking_number: personal(nullableStr()), tracking_url: personal(nullableStr()) }), type: ["object", "null"] },
+      label: { ...obj({ public_file_url: personal(str()), created_at: str() }), type: ["object", "null"] },
+    }),
+  })),
   "reverse_fulfillment_orders/dispose": e("Returned goods received a disposition at the warehouse.", ["cm.return.dispose", "cm.return.process", "cm.return.restock", "cm.payment.refund"], obj({
     id: int(), admin_graphql_api_id: str(), dispositions: arr(obj({
-      reverse_fulfillment_order_line_item_id: str(), location_id: nullableStr(), quantity: { type: "integer", minimum: 1 },
+      reverse_fulfillment_order_line_item_id: str(), reverse_delivery_line_item_id: nullableStr(), location_id: nullableStr(), quantity: { type: "integer", minimum: 1 },
       type: { type: "string", enum: ["restocked", "not_restocked", "missing", "processing_required"] },
-    })),
+    }, ["reverse_fulfillment_order_line_item_id", "location_id", "quantity", "type"])),
   })),
   "returns/request": e("A return was requested.", ["cm.return.request", "cm.return.create"], returnShape),
   "returns/approve": e("A return was approved.", ["cm.return.approve", "cm.return.create"], returnShape),

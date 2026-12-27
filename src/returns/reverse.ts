@@ -4,7 +4,7 @@ import { UserError } from "../admin/input.ts";
 import { lockVariantUnderProduct, touchProduct } from "../admin/variants.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import {
-  inventoryAdjustments, inventoryLevels, locations, returnDispositions, returnLines, returns, variants,
+  inventoryAdjustments, inventoryLevels, locations, returnDispositions, returnLines, returns, reverseDeliveries, reverseDeliveryLines, variants,
   type ReturnDispositionType,
 } from "../db/schema.ts";
 import { queueReverseDisposition } from "../events/reverse-disposition.ts";
@@ -18,7 +18,7 @@ import {
 } from "./store.ts";
 
 export type DispositionInput = ItemQuantity & { dispositionType: ReturnDispositionType; locationId: string | null };
-export type Disposition = DispositionInput & { id: string; createdAt: string };
+export type Disposition = DispositionInput & { id: string; createdAt: string; deliveryLineId: string | null };
 
 export class DispositionError extends UserError {
   readonly index: number;
@@ -33,8 +33,8 @@ export class DispositionError extends UserError {
 }
 
 function presentDisposition(row: typeof returnDispositions.$inferSelect): Disposition {
-  const { id, returnLineItemId, quantity, dispositionType, locationId, createdAt } = row;
-  return { id, returnLineItemId, quantity, dispositionType, locationId, createdAt: createdAt.toISOString() };
+  const { id, returnLineItemId, deliveryLineId, quantity, dispositionType, locationId, createdAt } = row;
+  return { id, returnLineItemId, deliveryLineId, quantity, dispositionType, locationId, createdAt: createdAt.toISOString() };
 }
 
 export async function dispositionsOf(db: Queryable, orgId: string, returnId: string) {
@@ -108,6 +108,20 @@ async function applyDispositions(
   const byId = new Map(lines.map(line => [line.id, line]));
   const states = new Map((await lineStates(tx, orgId, order.id)).map(s => [s.line.id, s]));
   const previous = await dispositionsOf(tx, orgId, id);
+  // The input names a reverse order line. Fill its oldest outstanding package
+  // first, splitting the disposition at package boundaries so each record has a
+  // single immutable quantity and id, including for subsequent node lookups.
+  const packed = await tx.select({ id: reverseDeliveryLines.id, line: reverseDeliveryLines.returnLineItemId, left: reverseDeliveryLines.quantity })
+    .from(reverseDeliveries)
+    .innerJoin(reverseDeliveryLines, and(eq(reverseDeliveryLines.orgId, reverseDeliveries.orgId), eq(reverseDeliveryLines.deliveryId, reverseDeliveries.id)))
+    .where(and(eq(reverseDeliveries.orgId, orgId), eq(reverseDeliveries.returnId, id)))
+    .orderBy(asc(reverseDeliveries.createdAt), asc(reverseDeliveries.id));
+  const byPackage = new Map(packed.map(p => [p.id, p]));
+  for (const d of previous) {
+    const item = d.deliveryLineId && byPackage.get(d.deliveryLineId);
+    if (item) item.left -= d.quantity;
+  }
+  const packages = Map.groupBy(packed.filter(p => p.left > 0), p => p.line);
   // The counter includes earlier staff restocks for which no precise
   // disposition time or location was recorded. Count those units only once.
   const remaining = new Map(lines.map(line => [line.id, line.quantity - line.restockedQuantity]));
@@ -156,7 +170,22 @@ async function applyDispositions(
       const key = `${line.id}:${locationId}`;
       restocks.set(key, { line, locationId, quantity: (restocks.get(key)?.quantity ?? 0) + quantity });
     }
-    if (line.fulfillmentId) records.push({ orgId, id: randomUUIDv7(), requestId, position, returnLineItemId, quantity, dispositionType, locationId });
+    if (line.fulfillmentId) {
+      const append = (deliveryLineId: string | null, units: number) => records.push({
+        orgId, id: randomUUIDv7(), requestId, position: records.length, returnLineItemId, deliveryLineId,
+        quantity: units, dispositionType, locationId,
+      });
+      let unassigned = quantity;
+      for (const item of packages.get(returnLineItemId) ?? []) {
+        if (!unassigned) break;
+        if (!item.left) continue;
+        const assigned = Math.min(item.left, unassigned);
+        append(item.id, assigned);
+        unassigned -= assigned;
+        item.left -= assigned;
+      }
+      if (unassigned) append(null, unassigned);
+    }
   }
   if (restocks.size) await restock(tx, orgId, states, requestId, [...restocks.values()]);
   const added = records.length ? await tx.insert(returnDispositions).values(records).returning() : [];

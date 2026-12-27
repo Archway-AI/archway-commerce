@@ -403,6 +403,7 @@ const EMPTY_TABLES: Readonly<Record<string, string>> = {
 // and on an entry whose table is now read.
 const NOT_ON_V1 = "measured: no admin v1 GET route or webhook body showed a canary from it. This crawl reads admin v1 only; whether Admin GraphQL, the Shopify REST routes or a buyer-facing route shows its rows is judged by their own tests (agent-read-leaks.test.ts, the schema guard), not here";
 const UNREAD_TABLES: Readonly<Record<string, string>> = {
+  reverse_deliveries: "Admin GraphQL reads the shipping metadata. Webhooks use their outbox snapshot, which this crawl checks separately.",
   return_dispositions: "Only the checked disposition enum is text. Admin GraphQL reads the rows and the warehouse webhook reads a separate outbox snapshot.",
   subscription_cycle_batches: "Only Admin GraphQL exposes a job id and completion state to its requester. Tested in admin-graphql/bulk-cycles.test.ts.",
   saved_searches: "Admin GraphQL only. Resource-specific scope, shop isolation and protected order searches are tested in admin-graphql/saved-searches.test.ts.",
@@ -626,7 +627,8 @@ before(async () => {
   }
   {
     await ok("ship to buyer", call(owner, "POST", `/orders/${warehouse.number}/fulfillments`, {}));
-    const { dispose } = await openReverseFulfillment(app, owner, `gid://shopify/Order/${warehouse.legacyId}`, 1);
+    const { dispose, ship } = await openReverseFulfillment(app, owner, `gid://shopify/Order/${warehouse.legacyId}`, 1);
+    await ship({ number: "1Z999AA10123456784", url: "https://returns.example.com/tracking/1Z999AA10123456784" }, "https://returns.example.com/label.pdf");
     await dispose({ dispositionType: "MISSING", quantity: 1 });
   }
   {

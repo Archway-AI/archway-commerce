@@ -10,6 +10,7 @@ function dispositionPayload(reverseFulfillmentOrderId: string, dispositions: rea
     admin_graphql_api_id: adminGid("ReverseFulfillmentOrder", reverseFulfillmentOrderId),
     dispositions: dispositions.map(d => ({
       reverse_fulfillment_order_line_item_id: d.returnLineItemId,
+      reverse_delivery_line_item_id: d.deliveryLineId,
       location_id: d.locationId,
       type: d.dispositionType.toLowerCase(),
       quantity: d.quantity,

@@ -31,14 +31,16 @@ import { withReadOnlyOrgTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { boundTo, orgInScope } from "../db/org-scope.ts";
 import { dbNow } from "../db/clock.ts";
-import { backInStockSubscriptions, customerPaymentMethods, orderEdits, products, variants, returns, shippingLabels, carts, checkouts, redactedEmails, customerInvites, customers, draftOrders, fulfillmentLines, fulfillments, giftCards, locations, orderDiscounts, orderGiftCards, orderLines, orders, outbox, shops } from "../db/schema.ts";
+import { backInStockSubscriptions, customerPaymentMethods, orderEdits, products, variants, returns, reverseDeliveries, shippingLabels, carts, checkouts, redactedEmails, customerInvites, customers, draftOrders, fulfillmentLines, fulfillments, giftCards, locations, orderDiscounts, orderGiftCards, orderLines, orders, outbox, shops } from "../db/schema.ts";
 import { hasBearer } from "../http/bearer.ts";
 import { logger } from "../ops/log.ts";
 import { isUuid } from "../admin-graphql/gids.ts";
+import type { ReverseDeliveryPayload } from "../events/reverse-delivery.ts";
 import { emailHash } from "../customer/privacy.ts";
 import { currentTotal } from "../orders/edit.ts";
 import { balanceAtTotal } from "../orders/edit-balance.ts";
 import { toMinor } from "../money/money.ts";
+import { outstandingPackages } from "../returns/packages.ts";
 import { returnName, type returnPayload } from "../returns/store.ts";
 import { orderStatusLink, sha256 } from "../customer/crypto.ts";
 import { composeAbandoned } from "../abandoned/compose.ts";
@@ -93,7 +95,7 @@ export const MAX_ATTEMPTS = 12;
 /** Most rows one claim takes. */
 const BATCH = 25;
 /**
- * What makes a row claimable at all, as literal SQL: the predicate of db/0867's cm__outbox_email_claim_ix and cm__outbox_email_org_claim_ix.
+ * What makes a row claimable at all, as literal SQL: the predicate of db/0930's cm__outbox_email_claim_ix and cm__outbox_email_org_claim_ix.
  * A bound parameter here (attempts < $1) would keep a generic plan from proving it, and the claim would fall back to scanning every pending row.
  */
 export const CLAIM_PREDICATE = sql.raw(`delivered_at is null and attempts < ${MAX_ATTEMPTS} and topic in (${EMAIL_TOPICS.map((t) => `'${t}'`).join(", ")})`
@@ -283,6 +285,26 @@ async function composeMessages(db: Db, deps: EmailDeps, row: Claimed, now: Date)
     case "returns/approve":
     case "returns/decline":
       return composeReturn(db, row, at);
+    case "reverse_deliveries/attach_deliverable": {
+      const event = payload as ReverseDeliveryPayload;
+      if (!event.notify_customer) throw new Skip("delivery instructions disabled");
+      // Don't send a superseded label after a later correction, even on retry.
+      const [record] = await db.select({ order: orders, number: returns.number }).from(reverseDeliveries)
+        .innerJoin(returns, and(eq(returns.orgId, reverseDeliveries.orgId), eq(returns.id, reverseDeliveries.returnId)))
+        .innerJoin(orders, and(eq(orders.orgId, returns.orgId), eq(orders.id, returns.orderId)))
+        .where(and(eq(reverseDeliveries.orgId, orgId), eq(reverseDeliveries.id, event.delivery_id),
+          eq(reverseDeliveries.version, event.delivery_version), eq(returns.id, event.return_id), eq(returns.status, "open"),
+          eq(orders.id, event.order_id)));
+      if (!record?.order.email || record.order.cancelledAt) throw new Skip("delivery or recipient unavailable");
+      const lines = await outstandingPackages(db, orgId, record.order.id, event.delivery_id);
+      if (!lines.length) throw new Skip("shipment already inspected");
+      const { label, tracking } = event.shipping_deliverable;
+      return [finish(record.order.email, await renderReturnEventNotification(db, orgId, {
+        handle: "return_label_created", number: record.order.number, displayName: record.order.displayName,
+        returnName: returnName(record.order, record), lines, labelUrl: label?.public_file_url,
+        trackingNumber: tracking?.tracking_number, trackingCompany: tracking?.carrier_name, trackingUrl: tracking?.tracking_url,
+      }, { ...at, customer: await orderCustomer(db, orgId, record.order) }))];
+    }
     case "shipping_labels/return_purchased": {
       const [record] = await db.select({ label: shippingLabels, order: orders, number: returns.number }).from(shippingLabels)
         .innerJoin(orders, and(eq(orders.orgId, shippingLabels.orgId), eq(orders.id, shippingLabels.orderId)))

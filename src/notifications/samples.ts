@@ -210,7 +210,7 @@ export function sampleContextFor(handle: NotificationHandle, shopInfo: SampleSho
     recipient: { name: "Jordan Lee", email: "jordan.lee@example.com" },
   };
 
-  const returnLabel = { url: `${shopUrl}/returns/labels/sample-1001-r1`, tracking_company: "Canada Post", tracking_number: "7023 4567 8901 2345" };
+  const returnLabel = { tracking_url: `${shopUrl}/returns/track/sample-1001-r1`, url: `${shopUrl}/returns/labels/sample-1001-r1`, tracking_company: "Canada Post", tracking_number: "7023 4567 8901 2345" };
 
   const dispute = { id: "dp_sample_1001", kind: "chargeback", amount: "205.23", currency, reason: "fraudulent", evidence_due_by: "2026-12-27" };
 

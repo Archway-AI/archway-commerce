@@ -4058,6 +4058,7 @@ export const returnDispositions = base.table(
     orgId: uuid("org_id").notNull(),
     id: uuid("id").notNull(),
     returnLineItemId: uuid("return_line_item_id").notNull(),
+    deliveryLineId: uuid("delivery_line_id"),
     requestId: uuid("request_id").notNull(),
     position: integer("position").notNull(),
     quantity: integer("quantity").notNull(),
@@ -4069,9 +4070,60 @@ export const returnDispositions = base.table(
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.requestId, t.position),
     index("cm__return_dispositions_line_ix").on(t.orgId, t.returnLineItemId),
+    foreignKey({ name: "cm__return_dispositions_delivery_line_fk", columns: [t.orgId, t.deliveryLineId, t.returnLineItemId],
+      foreignColumns: [reverseDeliveryLines.orgId, reverseDeliveryLines.id, reverseDeliveryLines.returnLineItemId] }),
     foreignKey({ columns: [t.orgId, t.returnLineItemId], foreignColumns: [returnLines.orgId, returnLines.id] }),
     foreignKey({ columns: [t.orgId, t.requestId], foreignColumns: [govRequests.orgId, govRequests.id] }),
     foreignKey({ columns: [t.orgId, t.locationId], foreignColumns: [locations.orgId, locations.id] }),
+  ],
+);
+
+export const reverseDeliveries = base.table(
+  "cm__reverse_deliveries",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    returnId: uuid("return_id").notNull(),
+    reverseFulfillmentOrderId: uuid("reverse_fulfillment_order_id").notNull(),
+    requestId: uuid("request_id").notNull(),
+    trackingNumber: text("tracking_number"),
+    trackingUrl: text("tracking_url"),
+    trackingCompany: text("tracking_company"),
+    labelUrl: text("label_url"),
+    labelCreatedAt: ts("label_created_at"),
+    labelUpdatedAt: ts("label_updated_at"),
+    createdAt: ts("created_at").notNull().default(sql`statement_timestamp()`),
+    updatedAt: ts("updated_at").notNull().default(sql`statement_timestamp()`),
+    version: integer("version").notNull().default(1),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.requestId),
+    index("cm__reverse_deliveries_return_ix").on(t.orgId, t.returnId, t.createdAt, t.id),
+    foreignKey({ columns: [t.orgId, t.returnId], foreignColumns: [returns.orgId, returns.id] }),
+    foreignKey({ columns: [t.orgId, t.reverseFulfillmentOrderId], foreignColumns: [returnLines.orgId, returnLines.id] }),
+    foreignKey({ columns: [t.orgId, t.requestId], foreignColumns: [govRequests.orgId, govRequests.id] }),
+  ],
+);
+
+export const reverseDeliveryLines = base.table(
+  "cm__reverse_delivery_lines",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    deliveryId: uuid("delivery_id").notNull(),
+    returnLineItemId: uuid("return_line_item_id").notNull(),
+    position: integer("position").notNull(),
+    quantity: integer("quantity").notNull(),
+    createdAt: ts("created_at").notNull().default(sql`statement_timestamp()`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.id, t.returnLineItemId),
+    unique().on(t.orgId, t.deliveryId, t.position),
+    unique().on(t.orgId, t.deliveryId, t.returnLineItemId),
+    foreignKey({ columns: [t.orgId, t.deliveryId], foreignColumns: [reverseDeliveries.orgId, reverseDeliveries.id] }),
+    foreignKey({ columns: [t.orgId, t.returnLineItemId], foreignColumns: [returnLines.orgId, returnLines.id] }),
   ],
 );
 

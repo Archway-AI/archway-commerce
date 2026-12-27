@@ -271,6 +271,8 @@ export const DEFAULT_RULES: Rules = {
   "cm.return.restock": { level: 2 },
   "cm.return.process": { level: 2 },
   "cm.return.dispose": { level: 2 },
+  "cm.return.delivery_create": { level: 2 },
+  "cm.return.delivery_update": { level: 2 },
   "cm.return.cancel": { level: 2 },
   "cm.return.close": { level: 2 },
   "cm.return.reopen": { level: 2 },

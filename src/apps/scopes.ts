@@ -227,7 +227,8 @@ const TOPIC_NEEDS: Record<string, readonly string[] | null> = {
   fulfillment_orders: ["read_assigned_fulfillment_orders", "read_merchant_managed_fulfillment_orders", "read_third_party_fulfillment_orders"],
   orders: ["read_orders"], refunds: ["read_orders"], fulfillments: ["read_orders", "read_assigned_fulfillment_orders", "read_merchant_managed_fulfillment_orders", "read_third_party_fulfillment_orders"],
   checkouts: ["read_orders"],
-  draft_orders: ["read_draft_orders"], gift_cards: ["read_gift_cards"], returns: ["read_returns"], reverse_fulfillment_orders: ["read_returns"], discounts: ["read_discounts"],
+  draft_orders: ["read_draft_orders"], gift_cards: ["read_gift_cards"], returns: ["read_returns"], discounts: ["read_discounts"],
+  reverse_fulfillment_orders: ["read_returns"], reverse_deliveries: ["read_returns"],
   customer_segments: ["read_customers"], marketing: ["read_customers"], customers: ["read_customers"], customer_addresses: ["read_customers"],
   inventory_levels: ["read_inventory"], inventory_transfers: ["read_inventory_transfers"],
   inventory_shipments: ["read_inventory_shipments", "read_inventory_shipments_received_items"],
@@ -240,7 +241,7 @@ const TOPIC_NEEDS: Record<string, readonly string[] | null> = {
   bulk_operations: [],
 };
 /** Topics whose payload carries a customer's personal data (email, address, phone). Subscribing needs read_customers as well, since Archway does not strip fields per scope. */
-const PERSONAL_DATA_TOPICS = new Set(["orders", "checkouts", "fulfillments", "fulfillment_orders", "draft_orders", "refunds", "returns"]);
+const PERSONAL_DATA_TOPICS = new Set(["orders", "checkouts", "fulfillments", "fulfillment_orders", "draft_orders", "refunds", "returns", "reverse_deliveries"]);
 export const topicAlso = (topic: string): readonly string[] => (PERSONAL_DATA_TOPICS.has(topic.split("/")[0]) ? ["read_customers"] : []);
 export function topicNeeds(topic: string): readonly string[] | null {
   // The compliance webhooks are an app's configuration (apps.compliance_urls), not subscriptions it makes.

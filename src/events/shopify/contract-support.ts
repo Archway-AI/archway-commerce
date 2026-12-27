@@ -113,7 +113,7 @@ export async function openReverseFulfillment(app: OrderWorld["app"], token: stri
   }`, { id: orderId });
   const fulfillmentLineItemId = available.returnableFulfillments.nodes[0].returnableFulfillmentLineItems.nodes[0].fulfillmentLineItem.id;
   const { returnCreate } = await graphql(`mutation($input: ReturnInput!) {
-    returnCreate(returnInput: $input) { return { reverseFulfillmentOrders(first: 1) { nodes { id lineItems(first: 1) { nodes { id } } } } } userErrors { message } }
+    returnCreate(returnInput: $input) { return { id reverseFulfillmentOrders(first: 1) { nodes { id lineItems(first: 1) { nodes { id } } } } } userErrors { message } }
   }`, { input: { orderId, returnLineItems: [{ fulfillmentLineItemId, quantity, returnReasonNote: "Keep this note private" }] } });
   assert.deepEqual(returnCreate.userErrors, []);
   const [reverse] = returnCreate.return.reverseFulfillmentOrders.nodes;
@@ -124,5 +124,15 @@ export async function openReverseFulfillment(app: OrderWorld["app"], token: stri
     }`, { inputs: [{ reverseFulfillmentOrderLineItemId: lineId, ...input }] });
     assert.deepEqual(reverseFulfillmentOrderDispose.userErrors, []);
   };
-  return { reverseId: reverse.id as string, lineId: lineId as string, dispose };
+  const ship = async (tracking: { number: string; url: string }, labelUrl?: string) => {
+    const { reverseDeliveryCreateWithShipping } = await graphql(`mutation($id: ID!, $tracking: ReverseDeliveryTrackingInput!, $label: ReverseDeliveryLabelInput) {
+      reverseDeliveryCreateWithShipping(reverseFulfillmentOrderId: $id, reverseDeliveryLineItems: [], trackingInput: $tracking, labelInput: $label, notifyCustomer: false) {
+        reverseDelivery { id deliverable { ... on ReverseDeliveryShippingDeliverable { tracking { carrierName } } } }
+        userErrors { message }
+      }
+    }`, { id: reverse.id, tracking, label: labelUrl ? { fileUrl: labelUrl } : null });
+    assert.deepEqual(reverseDeliveryCreateWithShipping.userErrors, []);
+    return reverseDeliveryCreateWithShipping.reverseDelivery;
+  };
+  return { returnId: returnCreate.return.id as string, reverseId: reverse.id as string, lineId: lineId as string, dispose, ship, graphql };
 }

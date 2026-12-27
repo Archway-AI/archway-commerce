@@ -5,6 +5,7 @@ import { govRequests } from "../db/schema.ts";
 import type { Actor } from "../governance/port.ts";
 import { lockOrder } from "../orders/common.ts";
 import { fenceRefusal } from "../orders/fence.ts";
+import { deliveriesOf } from "./delivery.ts";
 import { disposeReturn, dispositionsOf, DispositionError, type DispositionInput } from "./reverse.ts";
 import {
   checkReturnAccess, loadReturn, parseItems, queueReturnEvent, receiveReturn, returnDetail,
@@ -78,6 +79,7 @@ export async function processReturn(tx: Tx, orgId: string, plan: ProcessPlan, re
   return {
     id: saved.id, updatedAt: saved.updatedAt, money: refund ? undefined : moneySnapshot(order),
     returnLineItems: saved.returnLineItems.map(({ id, processedQuantity, restockedQuantity }) => ({ id, processedQuantity, restockedQuantity })),
+    deliveries: await deliveriesOf(tx, orgId, plan.id),
     dispositions: receipt?.dispositions ?? await dispositionsOf(tx, orgId, plan.id),
   };
 }

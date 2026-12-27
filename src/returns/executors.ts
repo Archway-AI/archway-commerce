@@ -4,6 +4,7 @@
 // A refund is its own request, `cm.payment.refund`, which names the return in its parameters.
 import { lockOrder } from "../orders/common.ts";
 import { moneySnapshot, processReturn, stampReturnReceipt, type ProcessPlan } from "./process.ts";
+import { deliveriesOf, writeDelivery, type DeliveryPlan } from "./delivery.ts";
 import { disposeReturn, dispositionsOf, restockReturn, type DispositionInput } from "./reverse.ts";
 import { WriteError } from "../admin/input.ts";
 import type { StripePort } from "../checkout/stripe.ts";
@@ -18,7 +19,7 @@ import type { CompletePayment } from "../orders/drafts.ts";
 import { parseSettleMode, settleExchangeCharge } from "./exchange.ts";
 import { parseReturnPolicyInput, saveReturnPolicy } from "./policy.ts";
 import {
-  approveReturn, checkedRequestPlan, createOpenReturn, declineReturn,
+  approveReturn, checkedRequestPlan, createOpenReturn, declineReturn, loadReturn,
   parseDeclineBody, parseItems, receiveReturn, requestReturn, transitionReturn, type ReturnTransition,
 } from "./store.ts";
 
@@ -35,22 +36,46 @@ export type ReturnExecutorDeps = {
 const defaultPay: CompletePayment = { publicUrl: "http://127.0.0.1:4318", storefrontUrl: "http://127.0.0.1:3000", tag: { env: "local", host: "127.0.0.1:4318" } };
 
 export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, email?: EmailDeps): Executors {
-  /** A write that records who asked: the governance request's requester. */
-  const asRequester = (status: 200 | 201, run: (tx: Tx, orgId: string, p: Params, requestId: string, by: string) => Promise<unknown>): Executor =>
-    (ctx, p) => write(status, (tx, orgId, params, requestId) => run(tx, orgId, params, requestId, ctx.requester.display))(ctx, p);
+  // Snapshot the order when the return starts or is decided, before later
+  // inspections and refunds can change a replay's nested order history.
+  const initial = (status: 200 | 201, run: (tx: Tx, orgId: string, p: Params, by: string) => ReturnType<typeof requestReturn>) =>
+    write(status, async (tx, org, p, requestId, requester) => {
+      if (status === 200) await lockOrder(tx, org, (await loadReturn(tx, org, text(p, "id"))).orderId);
+      const result = await run(tx, org, p, requester.display);
+      await stampReturnReceipt(tx, org, requestId);
+      return { ...result, money: moneySnapshot(await lockOrder(tx, org, result.return.order.id)) };
+    });
 
   const transition = (action: ReturnTransition): Executor => (ctx, p) =>
     write(200, async (tx, org, _params, requestId) => {
       const result = await transitionReturn(tx, org, text(p, "id"), action, version(p), ctx.requester.app);
       await stampReturnReceipt(tx, org, requestId);
-      return { ...result, money: moneySnapshot(await lockOrder(tx, org, result.return.order.id)), dispositions: await dispositionsOf(tx, org, result.return.id) };
+      return {
+        ...result, money: moneySnapshot(await lockOrder(tx, org, result.return.order.id)),
+        dispositions: await dispositionsOf(tx, org, result.return.id),
+        deliveries: await deliveriesOf(tx, org, result.return.id),
+      };
     })(ctx, p);
 
+  const delivery = (operation: "create" | "update"): Executor => async (ctx, p) => {
+    const result = await write(200, async (tx, org, params, requestId) => {
+      const plan = params as DeliveryPlan;
+      if ((operation === "create") !== (plan.deliveryId === null)) throw new WriteError(400, "Invalid reverse delivery operation.");
+      const saved = await writeDelivery(tx, org, plan, requestId, ctx.requester.app);
+      await stampReturnReceipt(tx, org, requestId);
+      return { ...saved, money: moneySnapshot(await lockOrder(tx, org, saved.return.order.id)) };
+    })(ctx, p);
+    if (email && p.notifyCustomer === true) void deliverEmailsInBackground(ctx.db, email);
+    return result;
+  };
+
   const executors: Executors = {
-    "cm.return.request": asRequester(201, (tx, org, p, _requestId, by) => requestReturn(tx, org, checkedRequestPlan(p.plan), by)),
-    "cm.return.create": asRequester(201, (tx, org, p, _requestId, by) => createOpenReturn(tx, org, checkedRequestPlan(p.plan), by)),
-    "cm.return.approve": write(200, (tx, org, p) => approveReturn(tx, org, text(p, "id"))),
-    "cm.return.decline": write(200, (tx, org, p) => declineReturn(tx, org, text(p, "id"), parseDeclineBody({ declineReason: p.declineReason, declineNote: p.declineNote }))),
+    "cm.return.delivery_create": delivery("create"),
+    "cm.return.delivery_update": delivery("update"),
+    "cm.return.request": initial(201, (tx, org, p, by) => requestReturn(tx, org, checkedRequestPlan(p.plan), by)),
+    "cm.return.create": initial(201, (tx, org, p, by) => createOpenReturn(tx, org, checkedRequestPlan(p.plan), by)),
+    "cm.return.approve": initial(200, (tx, org, p) => approveReturn(tx, org, text(p, "id"))),
+    "cm.return.decline": initial(200, (tx, org, p) => declineReturn(tx, org, text(p, "id"), parseDeclineBody({ declineReason: p.declineReason, declineNote: p.declineNote }))),
     "cm.return.receive": async (ctx, p) => {
       const result = await write(200, (tx, org) => receiveReturn(tx, org, text(p, "id"), version(p), parseItems(p.returnLineItems)))(ctx, p);
       if (email) void deliverEmailsInBackground(ctx.db, email);

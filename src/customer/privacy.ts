@@ -30,7 +30,7 @@ import { ATTEMPT_ABANDON_MS } from "../checkout/attempts.ts";
 import {
   agentCheckouts, agentIdempotency, agentPaymentAttempts, delegatedPaymentTokens, functionRuns, refundPlans, returnExchangeLines,
   authCodes, cartLines, carts, checkouts, customerAddresses, customerConsents, customerInvites, customerComments, customerMerges, customerPaymentMethods, customerTokens, customers, draftOrders, events, fulfillmentEvents, fulfillmentHolds, fulfillmentOrders, fulfillments,
-  importJobs, importRuns, loginCodes, metafields, orderComments, orderEditSessions, orderEdits, reconcileFindings, orderGiftCards, orderLines, orders, outbox, privacyRequests, providerEvents, redactedEmails, refunds, returnLines, returns, giftCards, govOutcomeOutbox, govReceipts, govRequests, serverEventDeliveries, shippingLabels, subscriptionContracts, subscriptionDrafts,
+  importJobs, importRuns, loginCodes, metafields, orderComments, orderEditSessions, orderEdits, reconcileFindings, orderGiftCards, orderLines, orders, outbox, privacyRequests, providerEvents, redactedEmails, refunds, returnLines, returns, reverseDeliveries, giftCards, govOutcomeOutbox, govReceipts, govRequests, serverEventDeliveries, shippingLabels, subscriptionContracts, subscriptionDrafts,
 } from "../db/schema.ts";
 import { DISPATCHED_TOPICS } from "../email/topics.ts";
 import { inboundGid, gid, iso } from "../format.ts";
@@ -182,7 +182,7 @@ export function scrubPayload(value: unknown): unknown {
 }
 
 /** The topics whose payload is the person's own record: it is replaced by its id. */
-const STUBBED_TOPICS = /^(customers\/(create|update|enable|marketing_consent_update)|customer_addresses\/)/;
+const STUBBED_TOPICS = /^(customers\/(create|update|enable|marketing_consent_update)|customer_addresses\/|reverse_deliveries\/attach_deliverable$)/;
 /**
  * Topics an email goes out to the person for: what has not gone is cancelled once they are erased. Read from the deliverer's own list, so a new email is covered.
  * Left out: notices to staff, the merchant's dispute notice, and a gift card, whose recipient may be someone other than the buyer it is about.
@@ -786,6 +786,14 @@ async function eraseCustomer(tx: Tx, orgId: string, customerId: string, actor: A
     await tx.update(orderComments).set({ message: "[redacted]" }).where(and(eq(orderComments.orgId, orgId), anyOf(orderComments.orderId, orderIds)));
     await tx.update(returns).set({ note: null, declineNote: null }).where(and(eq(returns.orgId, orgId), anyOf(returns.orderId, orderIds)));
     await tx.update(returnLines).set({ customerNote: null }).where(and(eq(returnLines.orgId, orgId), anyOf(returnLines.orderId, orderIds)));
+    if (returnRows.length) {
+      await tx.update(reverseDeliveries).set({
+        trackingNumber: null, trackingUrl: null, trackingCompany: null, labelUrl: null, labelCreatedAt: null, labelUpdatedAt: null,
+      }).where(and(eq(reverseDeliveries.orgId, orgId), anyOf(reverseDeliveries.returnId, returnRows.map(r => r.id))));
+    }
+    // A refund plan also stores the return receipt used on retry. Keep its financial evidence.
+    await tx.update(refundPlans).set({ result: sql`${refundPlans.result} #- '{processedReturn,deliveries}'` })
+      .where(and(eq(refundPlans.orgId, orgId), anyOf(refundPlans.orderId, orderIds), sql`${refundPlans.result} #> '{processedReturn,deliveries}' is not null`));
     // Why staff dismissed a money finding about one of these orders (a dismissed finding always has a reason).
     await tx.update(reconcileFindings).set({ dismissedReason: "[redacted]" }).where(and(eq(reconcileFindings.orgId, orgId), anyOf(reconcileFindings.orderId, orderIds), isNotNull(reconcileFindings.dismissedReason)));
     // Staff's words for an exchange's discount ("goodwill for Ada") are free text about this customer too.

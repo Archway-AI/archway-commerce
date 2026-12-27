@@ -11,7 +11,7 @@ import { DEFAULT_RULES } from "../governance/policy.ts";
 import type { Rule } from "../governance/policy.ts";
 import { moduleActions, moduleReads } from "../modules/registry.ts";
 import type { Schema } from "./schema.ts";
-import { arr, bool, int, obj, str } from "./schema.ts";
+import { arr, bool, int, nullableStr, obj, str } from "./schema.ts";
 import { GRANTABLE_SCOPES, PERMISSION_MODES, SCOPES } from "../governance/keys.ts";
 import { ASSIGN_CONTRACT_APP, SUBSCRIPTION_PERSON_ONLY } from "../governance/person-only.ts";
 
@@ -32,6 +32,13 @@ const processReturn = obj({
   id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: { type: "integer", minimum: 1 } })),
   dispositions: returnDispositions, note: { type: ["string", "null"] }, notifyCustomer: { type: "boolean" },
 });
+
+const deliveryParams = {
+  id: uuid, expectedVersion: version, reverseFulfillmentOrderId: uuid,
+  items: arr(obj({ returnLineItemId: uuid, quantity: { type: "integer", minimum: 1 } })),
+  tracking: { ...obj({ number: nullableStr(), url: nullableStr() }), type: ["object", "null"] },
+  labelUrl: nullableStr(), notifyCustomer: bool(),
+} satisfies Record<string, Schema>;
 
 type RouteRef = { method: "POST" | "PUT" | "PATCH" | "DELETE"; path: string };
 type Entry = { summary: string; method: RouteRef["method"]; path: string; also?: readonly RouteRef[]; params: Schema };
@@ -455,6 +462,10 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.return.dispose": E("Record dispositions against reverse fulfillment lines.", "POST", "/admin/api/2026-10/graphql.json", obj({
     id: uuid, expectedVersion: version, dispositions: returnDispositions,
   })),
+  "cm.return.delivery_create": E("Create a reverse delivery for the selected returns or all lines on a reverse fulfillment order.", "POST", "/admin/api/2026-10/graphql.json",
+    obj({ ...deliveryParams, deliveryId: { type: "null" } })),
+  "cm.return.delivery_update": E("Update a return shipment’s tracking information or shipping label.", "POST", "/admin/api/2026-10/graphql.json",
+    obj({ ...deliveryParams, deliveryId: uuid })),
   "cm.return.cancel": E("Cancel an open return before processing.", "POST", "/returns/{returnId}/cancel", obj({ id: uuid, expectedVersion: version })),
   "cm.return.close": E("Close a return.", "POST", "/returns/{returnId}/close", obj({ id: uuid, expectedVersion: version })),
   "cm.return.reopen": E("Reopen a closed return.", "POST", "/returns/{returnId}/reopen", obj({ id: uuid, expectedVersion: version })),

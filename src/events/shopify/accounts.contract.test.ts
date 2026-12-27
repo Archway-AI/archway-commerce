@@ -4,6 +4,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { adminGid, derivedLegacyId } from "../../admin-graphql/gids.ts";
+import { topicAlso, topicNeeds } from "../../apps/scopes.ts";
+import { redactWebhookPayload } from "../../governance/pii.ts";
 import { EVENT_CATALOGUE } from "../catalogue.ts";
 import { problems } from "../schema.ts";
 import { ADMIN_TOKEN, mockShop } from "../../content/test-support.ts";
@@ -16,7 +18,7 @@ import { deliver as deliverStripe } from "../../checkout/test-support.ts";
 import { sellingPlans } from "../../db/schema.ts";
 import { GROUP_BODY, planCart, startCheckout, subscriptionEvent, subscriptionSessionEvent, world } from "../../subscriptions/test-support.ts";
 import type { World } from "../../subscriptions/test-support.ts";
-import { renderPayload } from "./render.ts";
+import { renderPayload, ResourceGone } from "./render.ts";
 import { ADMIN_TOKEN as ORDER_ADMIN_TOKEN, orderWorld, type OrderWorld } from "../../orders/test-support.ts";
 import { deliverWebhooks, retryDelayMs, settleWebhookDeliveries } from "../webhooks.ts";
 import type { EventsConfig } from "../webhooks.ts";
@@ -291,6 +293,72 @@ function returnDeliveries(w: OrderWorld, retryTopic: string) {
   });
   return { sent, collect };
 }
+
+test("return shipment retries preserve the first label and tracking snapshot without exposing notification details", async t => {
+  const w = await orderWorld("return-shipping", { events: config });
+  t.after(() => w.done());
+  const topic = "reverse_deliveries/attach_deliverable";
+  assert.deepEqual(topicNeeds(topic), ["read_returns"]);
+  assert.deepEqual(topicAlso(topic), ["read_customers"]);
+  await w.ok("POST", "/webhooks", { topic, webhookSubscription: { callbackUrl: "https://probe.example.com/return-shipping", format: "JSON" } }, 201);
+  const order = await w.place([{ variant: w.shop.A, quantity: 1 }]);
+  await w.ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+  const { returnId, ship, graphql } = await openReverseFulfillment(w.app, ORDER_ADMIN_TOKEN, adminGid("Order", order.legacyId), 1);
+  const { sent, collect } = returnDeliveries(w, topic);
+  const tracking = { number: "1Z999AA10123456784", url: "https://returns.example.com/parcel/first" };
+  const delivery = await ship(tracking);
+  const start = Date.now() + 1000;
+  assert.equal((await collect(new Date(start), 503)).failed, 1);
+  assert.equal(sent.length, 1);
+  const [first] = sent;
+  assert.equal(first.topic, topic);
+  assertMatchesSample(topic, first.body);
+  const uuid = delivery.id.split("/").at(-1);
+  assert.deepEqual(first.body, {
+    id: Number(derivedLegacyId(uuid)), admin_graphql_api_id: delivery.id,
+    return: { id: Number(returnId.split("/").at(-1)), admin_graphql_api_id: returnId },
+    shipping_deliverable: {
+      tracking: { carrier_name: delivery.deliverable.tracking.carrierName, tracking_number: tracking.number, tracking_url: tracking.url },
+      label: { public_file_url: null, created_at: null },
+    },
+  });
+  const url = "https://returns.example.com/label.pdf";
+  const { reverseDeliveryShippingUpdate: updated } = await graphql(`mutation($id: ID!, $url: URL!) {
+    reverseDeliveryShippingUpdate(reverseDeliveryId: $id, labelInput: {fileUrl: $url}, notifyCustomer: false) {
+      reverseDelivery { deliverable { ... on ReverseDeliveryShippingDeliverable { label { createdAt } } } }
+      userErrors { message }
+    }
+  }`, { id: delivery.id, url });
+  assert.deepEqual(updated.userErrors, []);
+  const snapshots = await w.events(topic);
+  assert.equal(snapshots.length, 2);
+  for (const row of snapshots) {
+    assert.deepEqual(problems(EVENT_CATALOGUE[topic].payload, row), []);
+    assert.equal(row.order_id, order.id);
+    assert.equal(row.delivery_id, uuid);
+    assert.equal(row.notify_customer, false);
+  }
+  assert.equal(snapshots[1].delivery_version, snapshots[0].delivery_version + 1);
+  await collect(new Date(start + retryDelayMs(1) + 5000), 200);
+  assert.equal(sent.length, 3);
+  const same = sent.filter(d => d.headers["x-shopify-event-id"] === first.headers["x-shopify-event-id"]);
+  assert.equal(same.length, 2);
+  assert.equal(same[1].raw, first.raw);
+  const next = sent.find(d => d.headers["x-shopify-event-id"] !== first.headers["x-shopify-event-id"])!;
+  const created_at = updated.reverseDelivery.deliverable.label.createdAt;
+  assert.deepEqual(next.body, {
+    ...first.body,
+    shipping_deliverable: { tracking: first.body.shipping_deliverable.tracking, label: { public_file_url: url, created_at } },
+  });
+  await assert.rejects(renderPayload({
+    db: w.db, orgId: w.shop.orgId, topic, shopDomain: "mock.example", metafieldNamespaces: [], at: new Date(),
+  }, { id: first.body.id, redacted: true }), ResourceGone);
+  const masked = redactWebhookPayload(topic, next.body, true) as Json;
+  assert.deepEqual(masked.shipping_deliverable, {
+    tracking: { carrier_name: delivery.deliverable.tracking.carrierName, tracking_number: null, tracking_url: null },
+    label: { public_file_url: null, created_at },
+  });
+});
 
 test("a reverse fulfillment delivery retries the original disposition after a second partial write", async t => {
   const w = await orderWorld("dispositions", { events: config });

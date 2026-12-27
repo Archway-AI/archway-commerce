@@ -94,6 +94,8 @@ const personalProjections: Readonly<Record<string, readonly string[]>> = {
   CustomerCreditCard: ["name"],
   // Words a caller typed about one order's buyer, and Stripe's words about why their renewal payment failed.
   ReturnLineItem: ["customerNote", "returnReasonNote"],
+  ReverseDeliveryShippingDeliverable: ["tracking", "label"],
+  ReverseDeliveryLabelV2: ["publicFileUrl"],
   ReturnDecline: ["note"],
   FulfillmentEvent: ["message", "address1", "city", "province", "country", "zip", "latitude", "longitude"],
   FulfillmentHold: ["handle", "reasonNotes"],

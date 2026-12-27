@@ -246,6 +246,8 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.return.create": "same ledger path as return.request + return.approve; proven in returns/exchanges.test.ts",
   "cm.return.process": "GraphQL-only processing and same-key retry in admin-graphql/return-process.test.ts",
   "cm.return.dispose": "GraphQL-only inventory dispositions and same-key retry in admin-graphql/return-process.test.ts",
+  "cm.return.delivery_create": "GraphQL-only shipment creation and same-key retry in admin-graphql/delivery.test.ts",
+  "cm.return.delivery_update": "GraphQL-only shipment metadata updates and same-key retry in admin-graphql/delivery.test.ts",
   "cm.return.settle_exchange": "money action needing a Stripe port (like cm.payment.refund); replay proven in returns/exchanges.test.ts",
   "cm.return_policy.set": "settings write; same ledger path as cm.brand.set",
   "cm.location.update": "same ledger path as location.create",

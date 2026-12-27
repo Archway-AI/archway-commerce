@@ -19,6 +19,7 @@
 // Re-running a request whose plan exists skips step 1 and returns the stored answer once step 3 is done.
 import { createHash, randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { outstandingPackages } from "../returns/packages.ts";
 import { claimsReturnedUnits } from "../returns/claims.ts";
 import { withTx } from "../db/client.ts";
 import type { Db, Tx, Queryable } from "../db/client.ts";
@@ -279,6 +280,12 @@ async function evaluateRefund(
     priorByLine.set(row.lineId, { qty: prior.qty + row.quantity, paid: sumMinor(prior.paid, row.amount) });
     alreadyRefundedLineSubtotalsMinor = sumMinor(alreadyRefundedLineSubtotalsMinor, row.amount);
   }
+  const packedByLine = new Map<string, number>();
+  if (requestedLines.some(item => item.restockType === "RETURN")) {
+    for (const item of await outstandingPackages(db, orgId, order.id)) {
+      packedByLine.set(item.orderLineId, (packedByLine.get(item.orderLineId) ?? 0) + item.quantity);
+    }
+  }
   const exchangedByLine = new Map<string, number>();
   if (requestedLines.length) {
     for (const { line } of await activeReturnLines(db, orgId, order.id, true)) {
@@ -367,7 +374,8 @@ async function evaluateRefund(
       }
       resolvedLocationId = item.locationId ?? firstCommittedLoc;
     } else if (item.restockType === "RETURN") {
-      const returnableQty = state.returnable;
+      // Units already on a reverse delivery must be inspected through that return.
+      const returnableQty = Math.max(0, state.returnable - (packedByLine.get(item.lineItemId) ?? 0));
       if (item.quantity > returnableQty) {
         throw refundError(409, `only ${returnableQty} fulfilled unit(s) of "${state.line.productTitle}" can be RETURN-restocked, not ${item.quantity}`, `${prefix}.quantity`);
       }

@@ -1776,6 +1776,8 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "InventoryLevel": { return resolveInventoryLevelById(ctx, rawId); }
     case "Location": { const l = await findLocationByGid(ctx, rawId); return l ? locationNode(ctx, l) : null; }
     // Shopify's FulfillmentService is not a Node (read it with QueryRoot.fulfillmentService), so node(id) answers a fulfilment order only.
+    case "ReverseDelivery":
+    case "ReverseDeliveryLineItem":
     case "ReverseFulfillmentOrder":
     case "ReverseFulfillmentOrderLineItem":
     case "ReverseFulfillmentOrderDisposition": return resolveReverseNode(ctx, parsed.type, parsed.id);

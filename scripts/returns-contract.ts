@@ -4,8 +4,14 @@ const lineFields = [
 ];
 
 export const returnFields = {
-  QueryRoot: ["return", "returnCalculate", "returnPolicyProfile", "returnPolicyProfiles", "returnReasonDefinitions", "returnableFulfillment", "returnableFulfillments", "reverseFulfillmentOrder"],
-  Mutation: ["returnRequest", "returnCreate", "returnApproveRequest", "returnDeclineRequest", "returnCancel", "returnClose", "returnReopen", "returnProcess", "reverseFulfillmentOrderDispose"],
+  QueryRoot: [
+    "return", "returnCalculate", "returnPolicyProfile", "returnPolicyProfiles", "returnReasonDefinitions",
+    "returnableFulfillment", "returnableFulfillments", "reverseFulfillmentOrder", "reverseDelivery",
+  ],
+  Mutation: [
+    "returnRequest", "returnCreate", "returnApproveRequest", "returnDeclineRequest", "returnCancel", "returnClose", "returnReopen",
+    "returnProcess", "reverseFulfillmentOrderDispose", "reverseDeliveryCreateWithShipping", "reverseDeliveryShippingUpdate",
+  ],
   Order: ["returns"],
   ReturnPolicyProfile: ["id", "name", "default", "createdAt", "updatedAt", "returnRules"],
   ReturnPoliciesReturnRules: ["canAcceptReturns", "returnWindowDays", "extendWindowToBusinessDay"],
@@ -13,7 +19,12 @@ export const returnFields = {
     "id", "order", "name", "createdAt", "closedAt", "requestApprovedAt", "status", "totalQuantity",
     "decline", "returnLineItems", "returnShippingFees", "refunds", "transactions", "reverseFulfillmentOrders",
   ],
-  ReverseFulfillmentOrder: ["createdAt", "id", "lineItems", "order", "status", "thirdPartyConfirmation"],
+  ReverseFulfillmentOrder: ["createdAt", "id", "lineItems", "order", "reverseDeliveries", "status", "thirdPartyConfirmation"],
+  ReverseDelivery: ["createdAt", "deliverable", "id", "reverseDeliveryLineItems", "reverseFulfillmentOrder"],
+  ReverseDeliveryLineItem: ["createdAt", "dispositions", "id", "quantity", "reverseFulfillmentOrderLineItem"],
+  ReverseDeliveryShippingDeliverable: ["label", "tracking"],
+  ReverseDeliveryLabelV2: ["createdAt", "publicFileUrl", "updatedAt"],
+  ReverseDeliveryTrackingV2: ["carrierName", "number", "url"],
   ReverseFulfillmentOrderLineItem: ["createdAt", "dispositions", "fulfillmentLineItem", "id", "totalQuantity"],
   ReverseFulfillmentOrderDisposition: ["createdAt", "id", "location", "quantity", "type"],
   ReturnLineItem: [...lineFields, "fulfillmentLineItem", "restockingFee"],
@@ -41,6 +52,9 @@ export const returnInputs: Record<string, readonly string[]> = {
   ReturnProcessRefundInput: ["allowOverRefunding", "orderTransactions", "refundMethods"],
   ReturnRefundOrderTransactionInput: ["transactionAmount", "parentId"],
   ReverseFulfillmentOrderDisposeInput: ["reverseFulfillmentOrderLineItemId", "quantity", "locationId", "dispositionType"],
+  ReverseDeliveryLineItemInput: ["reverseFulfillmentOrderLineItemId", "quantity"],
+  ReverseDeliveryLabelInput: ["fileUrl"],
+  ReverseDeliveryTrackingInput: ["number", "url"],
   CalculateReturnInput: ["orderId", "returnLineItems", "returnShippingFee"],
   ReturnRequestInput: ["orderId", "returnLineItems", "returnShippingFee"],
   ReturnInput: ["orderId", "returnLineItems", "returnShippingFee", "requestedAt"],

@@ -16,6 +16,7 @@ import { decimal, gid } from "../../format.ts";
 import { returnName } from "../../returns/store.ts";
 import { loadShopSettings } from "../../shop/settings.ts";
 import { shopIdOf } from "../../shop/domain.ts";
+import type { ReverseDeliveryPayload } from "../reverse-delivery.ts";
 import type { ReverseDispositionPayload } from "../reverse-disposition.ts";
 import { ResourceGone, registerRenderers } from "./render.ts";
 import type { RenderContext, Renderer } from "./render.ts";
@@ -308,6 +309,18 @@ const returnDeclined: Renderer = async (ctx, payload) => {
   return { ...returnHead(ret, order, "declined"), decline: { reason: ret.declineReason, note: ret.declineNote } };
 };
 
+const reverseDelivery: Renderer = async (_ctx, payload) => {
+  if (payload.redacted || !payload.shipping_deliverable) throw new ResourceGone("Return shipment details were removed.");
+  const { id, admin_graphql_api_id, return: ret, shipping_deliverable } = payload as ReverseDeliveryPayload;
+  return {
+    id, admin_graphql_api_id, return: ret,
+    shipping_deliverable: {
+      tracking: shipping_deliverable.tracking ?? { carrier_name: null, tracking_number: null, tracking_url: null },
+      label: shipping_deliverable.label ?? { public_file_url: null, created_at: null },
+    },
+  };
+};
+
 const reverseDisposition: Renderer = async (_ctx, payload) => {
   const { id, admin_graphql_api_id, dispositions } = payload as ReverseDispositionPayload;
   const ref = (type: string, uuid: string) => ({ id: exactDerivedId(uuid), admin_graphql_api_id: gid(type, uuid) });
@@ -315,7 +328,7 @@ const reverseDisposition: Renderer = async (_ctx, payload) => {
     id, admin_graphql_api_id,
     dispositions: dispositions.map(d => ({
       reverse_fulfillment_order_line_item: ref("ReverseFulfillmentOrderLineItem", d.reverse_fulfillment_order_line_item_id),
-      reverse_delivery_line_item: null,
+      reverse_delivery_line_item: d.reverse_delivery_line_item_id ? ref("ReverseDeliveryLineItem", d.reverse_delivery_line_item_id) : null,
       type: d.type,
       location: d.location_id ? ref("Location", d.location_id) : null,
       quantity: d.quantity,
@@ -468,6 +481,7 @@ registerRenderers({
   "discounts/delete": discountDeleted,
   "discounts/redeemcode_added": redeemCodeChanged,
   "discounts/redeemcode_removed": redeemCodeChanged,
+  "reverse_deliveries/attach_deliverable": reverseDelivery,
   "reverse_fulfillment_orders/dispose": reverseDisposition,
   "returns/request": returnWhole("requested"),
   "returns/approve": returnWhole("open"),

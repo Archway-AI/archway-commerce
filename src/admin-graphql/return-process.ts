@@ -171,7 +171,7 @@ export async function returnProcess(_: unknown, { input }: { input: ProcessInput
     const received = new Map(saved.returnLineItems.map(line => [line.id, line.processedQuantity]));
     const restocked = new Map(saved.returnLineItems.map(line => [line.id, line.restockedQuantity]));
     const returnReceipt = {
-      row, money: saved.money, received, restocked, dispositions: saved.dispositions, requestId: ran.request.id,
+      row, money: saved.money, received, restocked, deliveries: saved.deliveries, dispositions: saved.dispositions, requestId: ran.request.id,
       asOf: ran.request.firstRunAt ?? new Date(saved.updatedAt),
     };
     return { return: returnNode({ ...ctx, memo: new Map(), returnReceipt }, order, row), userErrors: [] };

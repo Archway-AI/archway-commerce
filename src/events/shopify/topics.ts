@@ -284,7 +284,6 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^(CUSTOMER_GROUPS|SEGMENTS|CUSTOMER_JOINED_SEGMENT|CUSTOMER_LEFT_SEGMENT)_?/, NO_FEATURE("customer segments or groups that report membership changes")],
   [/^(SHIPPING_ADDRESSES|CUSTOMERS_WHATS_APP|CUSTOMER_ACCOUNT_SETTINGS|CUSTOMERS_PURCHASING_SUMMARY|CUSTOMERS_MERGE)/, NO_FEATURE("WhatsApp consent, a purchasing-summary feed, customer merge or account-settings object")],
   [/^FULFILLMENT_(ORDERS|HOLDS|EVENTS)_/, NO_FEATURE("fulfillment-service request flow (requests, holds, moves, merges, splits, delivery events); Archway fulfils through `fulfillments/*`")],
-  [/^REVERSE_DELIVERIES_/, NO_FEATURE("reverse delivery tracking and labels")],
   [/^(PAYMENT_TERMS|PAYMENT_SCHEDULES|TENDER_TRANSACTIONS|ORDERS_RISK_ASSESSMENT|ORDERS_SHOPIFY_PROTECT|ORDERS_LINK_REQUESTED|ORDERS_DELETE|REQUESTED_ORDER_EDIT|PROFILES_)/, NO_FEATURE("payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles")],
   [/^(SUBSCRIPTION_BILLING_CYCLE_EDITS|SUBSCRIPTION_CONTRACT_CALCULATIONS)/, NO_FEATURE("billing-cycle edits or contract calculations")],
   [/^(INVENTORY_SHIPMENTS_)/, "Archway's transfer shipments report their own states (`inventory_shipments/create`, `delete`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`)."],

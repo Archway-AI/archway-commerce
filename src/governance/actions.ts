@@ -324,6 +324,8 @@ const coreActions = {
   "cm.return.restock": { movesMoney: false },
   "cm.return.process": { movesMoney: false },
   "cm.return.dispose": { movesMoney: false },
+  "cm.return.delivery_create": { movesMoney: false },
+  "cm.return.delivery_update": { movesMoney: false },
   "cm.return.cancel": { movesMoney: false },
   "cm.return.close": { movesMoney: false },
   "cm.return.reopen": { movesMoney: false },

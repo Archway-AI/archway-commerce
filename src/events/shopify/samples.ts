@@ -283,6 +283,13 @@ export const SAMPLES: Record<string, unknown> = {
   "fulfillment_orders/cancellation_request_rejected": { fulfillment_order: fulfillmentOrder("open", { request_status: "cancellation_rejected" }), message: "Example message" },
   "fulfillment_orders/fulfillment_service_failed_to_complete": { fulfillment_order: fulfillmentOrder("incomplete", { request_status: "closed" }), message: "Example message" },
 
+  "reverse_deliveries/attach_deliverable": {
+    id: ID, admin_graphql_api_id: gid("ReverseDelivery"), return: RETURN,
+    shipping_deliverable: {
+      tracking: { carrier_name: "USPS", tracking_number: "9400111899220000000000", tracking_url: "https://example.com/tracking/return" },
+      label: { public_file_url: "https://example.com/labels/return.pdf", created_at: AT },
+    },
+  },
   "reverse_fulfillment_orders/dispose": {
     id: ID, admin_graphql_api_id: gid("ReverseFulfillmentOrder"),
     dispositions: [{

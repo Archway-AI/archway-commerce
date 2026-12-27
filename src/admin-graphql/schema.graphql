@@ -7668,6 +7668,8 @@ type Mutation {
   returnProcess(input: ReturnProcessInput!): ReturnProcessPayload
   returnReopen(id: ID!): ReturnReopenPayload
   returnRequest(input: ReturnRequestInput!): ReturnRequestPayload
+  reverseDeliveryCreateWithShipping(reverseFulfillmentOrderId: ID!, reverseDeliveryLineItems: [ReverseDeliveryLineItemInput!]!, trackingInput: ReverseDeliveryTrackingInput = null, labelInput: ReverseDeliveryLabelInput = null, notifyCustomer: Boolean = true): ReverseDeliveryCreateWithShippingPayload
+  reverseDeliveryShippingUpdate(reverseDeliveryId: ID!, trackingInput: ReverseDeliveryTrackingInput = null, labelInput: ReverseDeliveryLabelInput = null, notifyCustomer: Boolean = true): ReverseDeliveryShippingUpdatePayload
   reverseFulfillmentOrderDispose(dispositionInputs: [ReverseFulfillmentOrderDisposeInput!]!): ReverseFulfillmentOrderDisposePayload
   savedSearchCreate(input: SavedSearchCreateInput!): SavedSearchCreatePayload
   savedSearchDelete(input: SavedSearchDeleteInput!): SavedSearchDeletePayload
@@ -9735,6 +9737,7 @@ type QueryRoot {
   returnReasonDefinitions(ids: [ID!], handles: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ReturnReasonDefinitionSortKeys = ID, query: String): ReturnReasonDefinitionConnection!
   returnableFulfillment(id: ID!): ReturnableFulfillment
   returnableFulfillments(orderId: ID!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnableFulfillmentConnection!
+  reverseDelivery(id: ID!): ReverseDelivery
   reverseFulfillmentOrder(id: ID!): ReverseFulfillmentOrder
   segment(id: ID!): Segment
   segmentFilterSuggestions(search: String!, first: Int!, after: String): SegmentFilterConnection!
@@ -10245,11 +10248,93 @@ type ReturnableFulfillmentLineItemEdge {
   node: ReturnableFulfillmentLineItem!
 }
 
+type ReverseDelivery implements Node {
+  createdAt: DateTime!
+  deliverable: ReverseDeliveryDeliverable
+  id: ID!
+  reverseDeliveryLineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReverseDeliveryLineItemConnection!
+  reverseFulfillmentOrder: ReverseFulfillmentOrder!
+}
+
+type ReverseDeliveryConnection {
+  edges: [ReverseDeliveryEdge!]!
+  nodes: [ReverseDelivery!]!
+  pageInfo: PageInfo!
+}
+
+type ReverseDeliveryCreateWithShippingPayload {
+  reverseDelivery: ReverseDelivery
+  userErrors: [ReturnUserError!]!
+}
+
+union ReverseDeliveryDeliverable = ReverseDeliveryShippingDeliverable
+
+type ReverseDeliveryEdge {
+  cursor: String!
+  node: ReverseDelivery!
+}
+
+input ReverseDeliveryLabelInput {
+  fileUrl: URL!
+}
+
+type ReverseDeliveryLabelV2 {
+  createdAt: DateTime!
+  publicFileUrl: URL
+  updatedAt: DateTime!
+}
+
+type ReverseDeliveryLineItem implements Node {
+  createdAt: DateTime!
+  dispositions: [ReverseFulfillmentOrderDisposition!]!
+  id: ID!
+  quantity: Int!
+  reverseFulfillmentOrderLineItem: ReverseFulfillmentOrderLineItem!
+}
+
+type ReverseDeliveryLineItemConnection {
+  edges: [ReverseDeliveryLineItemEdge!]!
+  nodes: [ReverseDeliveryLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type ReverseDeliveryLineItemEdge {
+  cursor: String!
+  node: ReverseDeliveryLineItem!
+}
+
+input ReverseDeliveryLineItemInput {
+  reverseFulfillmentOrderLineItemId: ID!
+  quantity: Int!
+}
+
+type ReverseDeliveryShippingDeliverable {
+  label: ReverseDeliveryLabelV2
+  tracking: ReverseDeliveryTrackingV2
+}
+
+type ReverseDeliveryShippingUpdatePayload {
+  reverseDelivery: ReverseDelivery
+  userErrors: [ReturnUserError!]!
+}
+
+input ReverseDeliveryTrackingInput {
+  number: String
+  url: URL
+}
+
+type ReverseDeliveryTrackingV2 {
+  carrierName: String
+  number: String
+  url: URL
+}
+
 type ReverseFulfillmentOrder implements Node {
   createdAt: DateTime!
   id: ID!
   lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReverseFulfillmentOrderLineItemConnection!
   order: Order
+  reverseDeliveries(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReverseDeliveryConnection!
   status: ReverseFulfillmentOrderStatus!
   thirdPartyConfirmation: ReverseFulfillmentOrderThirdPartyConfirmation
 }

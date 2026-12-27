@@ -533,7 +533,7 @@ type ReturnEventMail = {
   lines: { title: string; quantity: number; reason?: string | null }[];
   addItems?: { title: string; quantity: number }[];
   declineReason?: string | null; declineNote?: string | null;
-  labelUrl?: string | null; trackingNumber?: string | null; trackingCompany?: string | null;
+  labelUrl?: string | null; trackingNumber?: string | null; trackingCompany?: string | null; trackingUrl?: string | null;
 };
 
 export async function renderReturnEventNotification(db: Db, orgId: string, m: ReturnEventMail, at: Delivery = {}): Promise<DeliveredRender> {
@@ -547,7 +547,7 @@ export async function renderReturnEventNotification(db: Db, orgId: string, m: Re
     order: { name, order_number: m.number },
     return: { ...items, decline_reason: m.declineReason ?? "", decline_note: m.declineNote ?? "" },
     exchange: { ...items, add_items: m.addItems?.map(({ title, quantity }) => ({ title, quantity })) ?? [] },
-    return_label: { url: httpLink(m.labelUrl), tracking_number: m.trackingNumber ?? "", tracking_company: m.trackingCompany ?? "" },
+    return_label: { url: httpLink(m.labelUrl), tracking_url: httpLink(m.trackingUrl), tracking_number: m.trackingNumber ?? "", tracking_company: m.trackingCompany ?? "" },
   }, at);
 }
 

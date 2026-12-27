@@ -108,7 +108,8 @@ const PERSONAL_UNDER: Readonly<Record<string, ReadonlySet<string>>> = {
   // A fulfilment service's callback URL can carry a token in its query (`?key=...`), as a webhook subscription's can: hidden on every REST read and write answer.
   fulfillmentServices: new Set(["callbackUrl"]), fulfillmentService: new Set(["callbackUrl"]),
   // A shipping label's file prints the customer's name and address; a provider's error can quote them; its service name is free text the caller gave.
-  labels: new Set(["labelUrl", "lastError", "serviceName"]), label: new Set(["labelUrl", "lastError", "serviceName"]),
+  labels: new Set(["labelUrl", "lastError", "serviceName"]), label: new Set(["labelUrl", "fileUrl", "public_file_url", "lastError", "serviceName"]),
+  tracking: new Set(["number", "url", "tracking_number", "tracking_url"]),
   // A balance's decline can quote the card holder, and its hosted payment link is the buyer's own page to pay on (db/0895).
   schedules: new Set(["lastError", "paymentUrl"]), schedule: new Set(["lastError", "paymentUrl"]),
 };
@@ -171,6 +172,7 @@ export function redactGovernedParams(action: string, params: unknown): unknown {
       return Object.fromEntries(Object.entries(value).map(([key, v]) => {
         // A personal field hides whatever it holds, a number or a list of numbers as much as a string: the name pass comes first.
         if (isPersonalParam(key)) return [key, null];
+        if ((action === "cm.return.delivery_create" || action === "cm.return.delivery_update") && (key === "tracking" || key === "labelUrl")) return [key, null];
         const sub = schema?.properties?.[key] ?? (typeof schema?.additionalProperties === "object" ? schema.additionalProperties : undefined);
         return [key, walk(v, sub, [...path, key])];
       }));
