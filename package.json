@@ -10,6 +10,8 @@
     "archway": "node packages/cli/src/cli.ts",
     "build:checkout": "node scripts/build-checkout.ts",
     "db:reset": "sh scripts/db-reset.sh",
+    "db:schema:dump": "node scripts/db-schema-snapshot.ts --write",
+    "db:schema:check": "node scripts/db-schema-snapshot.ts --check",
     "seed": "node scripts/seed-mockshop.ts",
     "dev": "node --watch src/server.ts",
     "conformance": "node conformance/run.ts",

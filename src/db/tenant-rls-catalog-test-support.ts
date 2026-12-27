@@ -16,12 +16,23 @@ export const platformTables: Record<string, string> = {
   cm__platform_apps: "Platform app catalogue (GR-19, db/0846): holds no secret and no shop's data; written only by the platform credential",
 };
 
-const PLATFORM_ORG_CHECK = /^\(\( SELECT \(NULLIF\(current_setting\('app\.org_id'::text, true\), ''::text\)\)::uuid AS "nullif"\) = '00000000-0000-8000-8000-000000000001'::uuid\)$/i;
+const PLATFORM_ORG_CHECK = /^\(\( SELECT base\.archway_org_id\(\) AS archway_org_id\) = '00000000-0000-8000-8000-000000000001'::uuid\)$/i;
+const LEGACY_PLATFORM_ORG_CHECK = /^\(\( SELECT \(NULLIF\(current_setting\('app\.org_id'::text, true\), ''::text\)\)::uuid AS "nullif"\) = '00000000-0000-8000-8000-000000000001'::uuid\)$/i;
+
+const TENANT_ORG_CHECK = /^\(org_id = \( SELECT base\.archway_org_id\(\) AS archway_org_id\)\)$/i;
+const LEGACY_TENANT_ORG_CHECK = /^\(org_id = \( SELECT \(NULLIF\(current_setting\('app\.org_id'::text, true\), ''::text\)\)::uuid AS "nullif"\)\)$/i;
+
+export type PolicyGapOptions = {
+  /** Allow pre-0944 raw `current_setting('app.org_id', true)` expressions when testing frozen historical migrations before 0944 runs. */
+  allowLegacyExpression?: boolean;
+};
 
 /** The forced policies a platform table carries: a read for everyone, an insert and an update for the platform org only, and no delete. */
-function platformPolicyGaps(name: string, policies: Table["policies"]): string[] {
+function platformPolicyGaps(name: string, policies: Table["policies"], opts: PolicyGapOptions = {}): string[] {
+  const matchesPlatform = (expr: string) =>
+    PLATFORM_ORG_CHECK.test(expr) || (opts.allowLegacyExpression === true && LEGACY_PLATFORM_ORG_CHECK.test(expr));
   const shape = policies.map(({ name, command, permissive, roles, using, check }) => ({
-    name, command, permissive, roles: roles.join(), using, check: check !== null && PLATFORM_ORG_CHECK.test(check) ? "platform org" : check,
+    name, command, permissive, roles: roles.join(), using, check: check !== null && matchesPlatform(check) ? "platform org" : check,
   }));
   const expected = [
     { name: "platform_apps_read", command: "r", permissive: true, roles: "0", using: "true", check: null },
@@ -57,7 +68,7 @@ export async function inventory(db: pg.Pool | pg.Client): Promise<Table[]> {
   return rows;
 }
 
-export function policyGaps(tables: Table[]) {
+export function policyGaps(tables: Table[], opts: PolicyGapOptions = {}) {
   return tables.flatMap(({ name, orgColumns, enabled, forced, policies }) => {
     if (Object.hasOwn(exceptions, name)) {
       return enabled || forced || policies.length ? [`${name}: unexpected policy`] : [];
@@ -65,14 +76,16 @@ export function policyGaps(tables: Table[]) {
     if (Object.hasOwn(platformTables, name)) {
       if (orgColumns.length) return [`${name}: a platform table has no org column`];
       if (!enabled || !forced) return [`${name}: needs forced RLS with the platform policies`];
-      return platformPolicyGaps(name, policies);
+      return platformPolicyGaps(name, policies, opts);
     }
     if (!orgColumns.includes("org_id:uuid")) return [`${name}: expected an org_id uuid column or an exception`];
     if (!enabled || !forced || policies.length !== 1) return [`${name}: needs one forced RLS policy`];
     const [policy] = policies;
-    const matchesOrg = /^\(org_id = \( SELECT \(NULLIF\(current_setting\('app\.org_id'::text, true\), ''::text\)\)::uuid AS "nullif"\)\)$/i;
+    const using = policy.using ?? "";
+    const matchesOrg = TENANT_ORG_CHECK.test(using)
+      || (opts.allowLegacyExpression === true && LEGACY_TENANT_ORG_CHECK.test(using));
     if (policy.name !== "tenant_org" || policy.command !== "*" || !policy.permissive || policy.roles.join() !== "0"
-      || !matchesOrg.test(policy.using ?? "") || policy.check !== policy.using) {
+      || !matchesOrg || policy.check !== policy.using) {
       return [`${name}: wrong tenant policy`];
     }
     return [];

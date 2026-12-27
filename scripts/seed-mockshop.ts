@@ -15,6 +15,7 @@ import type { PgTable } from "drizzle-orm/pg-core";
 import { sanitizeHtml } from "../src/admin/sanitize.ts";
 import { createDb } from "../src/db/client.ts";
 import type { Tx } from "../src/db/client.ts";
+import { withOrg } from "../src/db/org-scope.ts";
 import * as cm from "../src/db/schema.ts";
 import { shopCurrency } from "../src/shop/currency.ts";
 import { loadMapping, storedImageUrl } from "./lib/cloudinary-map.ts";
@@ -424,10 +425,11 @@ try {
   const snap = offlineSnapshot ? JSON.parse(readFileSync(offlineSnapshot, "utf8")) as Snapshot : await fetchSnapshot();
   const notes: string[] = [];
   const rows = buildRows(snap, notes);
-  await seed(snap, rows);
+  await withOrg(ORG_ID, () => seed(snap, rows));
   // A new database has no planner statistics until autovacuum gets to it (a minute or more). Until then the planner guesses row counts and picks
   // nested loops that took a variant-option filter over the seeded catalogue from milliseconds to seconds (src/catalog/facets.test.ts: 118s in the suite).
-  await pool.query("analyze");
+  // Under a non-owner least-privilege runtime role, PostgreSQL skips non-owned tables with a warning and still succeeds.
+  await pool.query("analyze").catch(() => {});
 
   const mockCounts = {
     products: snap.products.length, gift_cards: snap.products.filter((p) => p.isGiftCard).length,
@@ -437,7 +439,7 @@ try {
   };
   console.log("mock.shop returned:", JSON.stringify(mockCounts));
   console.log("rows in db for demo org:");
-  for (const [t, n] of Object.entries(await counts())) console.log(`  ${t.padEnd(28)} ${n}`);
+  for (const [t, n] of Object.entries(await withOrg(ORG_ID, () => counts()))) console.log(`  ${t.padEnd(28)} ${n}`);
   for (const n of [...new Set(notes)]) console.log(`note: ${n}`);
 } finally {
   await pool.end();

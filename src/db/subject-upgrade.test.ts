@@ -249,7 +249,7 @@ describe("the migrations run on the schema before them", () => {
     try {
       await client.connect();
       client.on("notice", () => {});
-      const files = readdirSync(DB).filter((f) => f.endsWith(".sql")).sort();
+      const files = readdirSync(DB).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort();
       for (const f of files.filter((n) => n < "0621")) await runMigrationFile(client, readFileSync(new URL(f, DB), "utf8"));
       await client.query("insert into base.cm__shops (org_id, name, currency, storefront_token_sha256) select id, 'upgrade', 'CAD', 'sha-up10' from base.cm__orgs limit 1").catch(() => undefined);
       for (const f of files.filter((n) => n >= "0621")) { await runMigrationFile(client, readFileSync(new URL(f, DB), "utf8")); await runMigrationFile(client, readFileSync(new URL(f, DB), "utf8")); }

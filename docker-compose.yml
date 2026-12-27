@@ -14,6 +14,23 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql
 
+  # One-shot migrator & least-privilege bootstrapper. Runs as the database owner to apply migrations,
+  # force tenant RLS, provision the NOSUPERUSER NOBYPASSRLS runtime login, and revoke PUBLIC access.
+  db-init:
+    build: .
+    image: archway-commerce:local
+    restart: "no"
+    command: ["node", "scripts/db-bootstrap-runtime.ts", "--expect-db", "commerce", "--expect-host", "db"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL_UNPOOLED: "postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/commerce"
+      ARCHWAY_DB_APP_USER: "${POSTGRES_APP_USER:-commerce_app}"
+      ARCHWAY_DB_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env}"
+    healthcheck:
+      disable: true
+
   app:
     build: .
     image: archway-commerce:local
@@ -21,9 +38,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
     environment:
       PORT: "4318"
-      DATABASE_URL: "postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/commerce"
+      DATABASE_URL: "postgresql://${POSTGRES_APP_USER:-commerce_app}:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env}@db:5432/commerce"
+      ARCHWAY_REQUIRE_TENANT_RLS: "${ARCHWAY_REQUIRE_TENANT_RLS:-1}"
       ARCHWAY_PUBLIC_URL: "${ARCHWAY_PUBLIC_URL:-http://127.0.0.1:${COMMERCE_PORT:-4318}}"
       ARCHWAY_ADMIN_TOKEN: "${ARCHWAY_ADMIN_TOKEN:-}"
       ARCHWAY_ADMIN_TOKEN_ORG: "${ARCHWAY_ADMIN_TOKEN_ORG:-}"
