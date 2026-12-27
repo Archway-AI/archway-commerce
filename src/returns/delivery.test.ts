@@ -196,6 +196,43 @@ describe("reverse delivery packages", () => {
     assert.equal((await w.events(topic)).length, before + 1);
   });
 
+  for (const fullyShipped of [false, true]) {
+    test(`a native receipt preserves the last packaged unit on a ${fullyShipped ? "fully" : "partially"} shipped order`, async () => {
+      const { orgId, A } = w.shop;
+      const order = await w.place([{ variant: A, quantity: 2 }]);
+      const [row] = (await w.t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [orgId, order.id])).rows;
+      await w.ok("POST", `/orders/${order.id}/fulfillments`, { lines: [{ orderLineId: row.id, quantity: fullyShipped ? 2 : 1 }] }, 201);
+      const [{ fulfillmentId, orderLineId }] = await shippedReturnLines(w.db, orgId, order.id);
+      const ask = async (shipment: string | null) => {
+        const { return: ret } = await withTx(w.db, tx => createOpenReturn(tx, orgId, {
+          orderId: order.id, requestedAt: null, note: null,
+          lines: [{ orderLineId, ...(shipment ? { fulfillmentId: shipment } : {}), quantity: 1, reason: "unwanted", customerNote: null }],
+        }, "Owner"));
+        return { id: ret.id, expectedVersion: ret.version, reverseFulfillmentOrderId: ret.returnLineItems[0].id };
+      };
+      const shipped = await ask(fulfillmentId);
+      const native = await ask(null);
+      if (fullyShipped) await w.ok("POST", `/orders/${order.number}/refunds`, {
+        refundLineItems: [{ lineItemId: orderLineId, quantity: 1, restockType: "RETURN" }],
+      }, 201);
+      const plan: DeliveryPlan = { ...shipped, deliveryId: null, items: [], tracking: { number: "RETURN", url: null }, labelUrl: null, notifyCustomer: false };
+      const box = await write(plan);
+      const receive = () => withTx(w.db, tx => receiveReturn(tx, orgId, native.id, native.expectedVersion,
+        [{ returnLineItemId: native.reverseFulfillmentOrderId, quantity: 1 }], false));
+      if (fullyShipped) {
+        await assert.rejects(receive(), { code: "INVALID_STATE" });
+      } else {
+        await receive();
+        const blocked = await w.admin("POST", `/orders/${order.number}/refunds`, {
+          refundLineItems: [{ lineItemId: orderLineId, quantity: 1, restockType: "CANCEL" }],
+        });
+        assert.equal(blocked.status, 409);
+      }
+      const seen = await dispose(plan, { returnLineItemId: plan.reverseFulfillmentOrderId, quantity: 1 }, box.return.version);
+      assert.equal(seen.dispositions[0].deliveryLineId, box.delivery.lines[0].id);
+    });
+  }
+
   test("receipts before a parcel stay unbound, later receipts stop labels without releasing the inspection reservation", async () => {
     const { plan, first } = await opened(3, true);
     const one = { ...first, quantity: 1 };

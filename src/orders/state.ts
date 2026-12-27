@@ -87,7 +87,7 @@ export async function lineStatesWithReturns(db: Queryable, orgId: string, orderI
   // A direct refund must not return missing or discarded goods to inventory. Count
   // staff restocks (including legacy ones) once, even on a split disposition.
   const disposed = await db.select({
-    id: returnLines.id, received: returnLines.receivedQuantity, orderLineId: returnLines.orderLineId,
+    id: returnLines.id, fulfillmentId: returnLines.fulfillmentId, received: returnLines.receivedQuantity, orderLineId: returnLines.orderLineId,
     quantity: sql<number>`(${returnLines.restockedQuantity} + coalesce(sum(${returnDispositions.quantity}), 0))::int`,
   }).from(returnLines).leftJoin(returnDispositions, and(
     eq(returnDispositions.orgId, returnLines.orgId), eq(returnDispositions.returnLineItemId, returnLines.id),

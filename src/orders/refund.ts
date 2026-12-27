@@ -210,7 +210,7 @@ async function evaluateRefund(
     eq(paymentTransactions.provider, "store_credit"), eq(paymentTransactions.kind, "sale"),
     eq(paymentTransactions.status, "succeeded"),
   )).orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id));
-  const capacity = spec.refundLineItems?.some(item => item.restockType === "RETURN")
+  const capacity = spec.refundLineItems?.some(item => item.restockType === "RETURN" || item.restockType === "CANCEL")
     ? await returnCapacity(db, orgId, order.id) : null;
   const states = capacity?.states ?? await lineStates(db, orgId, order.id);
   const paid = await paidUnits(db, order);
@@ -355,8 +355,9 @@ async function evaluateRefund(
       if (order.status === "cancelled") {
         throw refundError(409, `order #${order.number} is cancelled: cannot CANCEL-restock`, `${prefix}.restockType`);
       }
-      if (item.quantity > state.remaining) {
-        throw refundError(409, `only ${state.remaining} unfulfilled unit(s) of "${state.line.productTitle}" can be CANCEL-restocked, not ${item.quantity}`, `${prefix}.quantity`);
+      const unshipped = capacity?.unshipped.get(item.lineItemId) ?? 0;
+      if (item.quantity > unshipped) {
+        throw refundError(409, `only ${unshipped} unfulfilled unit(s) of "${state.line.productTitle}" can be CANCEL-restocked, not ${item.quantity}`, `${prefix}.quantity`);
       }
       let firstCommittedLoc: string | null = null;
       for (const vid of stockVariants) {

@@ -44,11 +44,20 @@ export async function returnCapacity(db: Queryable, orgId: string, orderId: stri
   // lineStates already subtracted inspections. Only subtract the uninspected
   // prefix from the order-wide capacity. Its own return can still inspect it.
   const free = new Map(states.map(state => [state.line.id, state.returnable]));
+  const unshipped = new Map(states.map(state => [state.line.id, state.remaining]));
   const reserved = new Map<string, number>();
   for (const line of disposed) {
-    const pending = offsets.get(line.id)! - line.quantity;
+    let pending = offsets.get(line.id)! - line.quantity;
+    // A native return can be received before shipping. Charge those units
+    // to unshipped stock first so they cannot strand a shipment's parcel.
+    if (!line.fulfillmentId) {
+      const remaining = unshipped.get(line.orderLineId) ?? 0;
+      const early = Math.min(remaining, pending);
+      unshipped.set(line.orderLineId, remaining - early);
+      pending -= early;
+    }
     reserved.set(line.id, pending);
     free.set(line.orderLineId, (free.get(line.orderLineId) ?? 0) - pending);
   }
-  return { states, packed, offsets, free, reserved };
+  return { states, packed, offsets, free, reserved, unshipped };
 }
