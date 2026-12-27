@@ -6,7 +6,7 @@ import { EmptyNote, SectionCard, SettingsFrame, primaryButton } from "../../../.
 import { DefinitionFilters, filterDefinitions, type DefinitionQuery } from "../../definition-filters.tsx";
 import { DefinitionRowActions } from "../../definition-actions.tsx";
 import { canWrite } from "../../../../../../lib/staff-roles.ts";
-import { ownerBySlug, typeLabel, usedIn, type MetafieldDefinitionView } from "../../../../../../lib/custom-data.ts";
+import { isAppMetafield, ownerBySlug, typeLabel, usedIn, type MetafieldDefinitionView } from "../../../../../../lib/custom-data.ts";
 import { engineOrgFetch } from "../../../../../../lib/engine.ts";
 
 export const metadata: Metadata = { title: "Metafield definitions" };
@@ -60,7 +60,7 @@ export default async function MetafieldDefinitionsPage({ params, searchParams }:
                     </td>
                     <td className="hidden py-2.5 pr-3 text-muted sm:table-cell">{typeLabel(d.type)}</td>
                     <td className="py-2.5 pr-3 text-muted">{usedIn(owner, d.metafieldsCount)}</td>
-                    <td className="py-2.5 text-right">{editable && <DefinitionRowActions id={d.id} version={d.version} name={d.name} pinned={d.pinnedPosition !== null} canPin={owner.type !== "SHOP"} />}</td>
+                    <td className="py-2.5 text-right">{editable && !isAppMetafield(d) && <DefinitionRowActions id={d.id} version={d.version} name={d.name} pinned={d.pinnedPosition !== null} canPin={owner.type !== "SHOP"} />}</td>
                   </tr>
                 ))}
               </tbody>

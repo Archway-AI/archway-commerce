@@ -106,6 +106,16 @@ async function importTaxonomy(client: Client, orgId: string, categories: Categor
         );
         countWrites(counts.attributes, rows.length, written);
       }
+      // Direct TaxonomyValue lookups have no attribute ID. A partial snapshot must
+      // never leave the same choice under two attributes, including retained ones.
+      if (counts.attributes.added || counts.attributes.changed) {
+        const duplicate = await client.query<{ id: string }>(
+          `select choice->>'id' as id from base.cm__taxonomy_attributes a
+           cross join lateral jsonb_array_elements(a."values") choice
+           where a.org_id = $1 group by choice->>'id' having count(*) > 1 limit 1`, [orgId],
+        );
+        if (duplicate.rowCount) throw new Error(`Duplicate taxonomy value ${duplicate.rows[0].id} across attributes`);
+      }
     }
     for (let i = 0; i < categories.length; i += batch) {
       const rows = categories.slice(i, i + batch);

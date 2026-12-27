@@ -78,6 +78,15 @@ test("full snapshots use the restricted role, preserve links on text edits and r
       'select "values" from base.cm__taxonomy_attributes where org_id=$1 and id=$2', [a, "101"],
     )).rows[0].values;
     assert.deepEqual(await choices(), projected.attributes[0].values, "category failure rolls back earlier value writes");
+    const moved = structuredClone(projected);
+    moved.attributes[0].id = "102";
+    moved.attributes[0].values[0].name = "Sky blue";
+    for (const link of moved.categories[1].attributes) link.id = "102";
+    await assert.rejects(full(a, moved, true), /Duplicate taxonomy value 901/);
+    assert.deepEqual(await choices(), projected.attributes[0].values);
+    assert.equal((await admin.pool.query(
+      "select 1 from base.cm__taxonomy_attributes where org_id=$1 and id='102'", [a],
+    )).rowCount, 0, "a moved choice with an omitted source rolls back");
     const updated = structuredClone(projected);
     updated.attributes[0].values[0].name = "Red";
     updated.categories[1].attributes = [];

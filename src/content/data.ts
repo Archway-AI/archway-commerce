@@ -474,6 +474,7 @@ async function lockDefinition(tx: Tx, orgId: string, id: string, expectedOwner?:
   if (!current || (expectedOwner !== undefined && (current.ownerType !== expectedOwner || current.appId !== null))) {
     throw new WriteError(404, "Metafield definition not found");
   }
+  requireMerchantField(current.namespace, current);
   return current;
 }
 
@@ -587,7 +588,7 @@ export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Pa
   if (!input.namespace) throw userError(400, [...at, "namespace"], "namespace is required", "BLANK");
   if (!input.key) throw userError(400, [...at, "key"], "key is required", "BLANK");
   if (!input.type) throw userError(400, [...at, "type"], "type is required", "BLANK");
-  if (input.constraints) requireMerchantField(input.namespace);
+  requireMerchantField(input.namespace);
   checkDefinitionCapabilities(input.ownerType, input.type, input);
   await lockPinOrder(tx, orgId, input.ownerType); // the same order as every other change: pin order first, then value keys
   const t = cm.metafieldDefinitions;
@@ -614,7 +615,6 @@ export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Pa
 export async function updateMetafieldDefinition(tx: Tx, orgId: string, id: string, expected: number, input: ReturnType<typeof metafieldDefinitionInput>, expectedOwner?: string) {
   const t = cm.metafieldDefinitions;
   const current = await lockDefinition(tx, orgId, id, expectedOwner);
-  if (input.constraints) requireMerchantField(current.namespace, current);
   requireVersion(expected, current.version);
   // Shopify's update input names the definition by owner type, namespace and key, and its type never changes: repeating them is fine, changing them is not.
   const same = (a: string | undefined, b: string) => a === undefined || a === b;

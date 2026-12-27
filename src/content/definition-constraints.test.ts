@@ -93,6 +93,14 @@ describe("Product category constraints through the merchant API", () => {
     }).returning();
     const edit = await s.admin("PATCH", path + "/" + owned.id, { expectedVersion: owned.version, constraintsUpdates });
     assert.equal(edit.status, 403);
+    assert.equal((await s.admin("POST", path, reserved)).status, 403);
+    const target = path + "/" + owned.id;
+    const body = { expectedVersion: owned.version };
+    assert.equal((await s.admin("PATCH", target, { ...body, name: "Rename" })).status, 403);
+    assert.equal((await s.admin("POST", target + "/pin", body)).status, 403);
+    assert.equal((await s.admin("POST", target + "/unpin", body)).status, 403);
+    assert.equal((await s.admin("DELETE", target, body)).status, 403);
+    assert.equal((await s.ok("GET", target)).version, owned.version);
   });
 
   test("rejects the wrong constraint input for each operation", async () => {
