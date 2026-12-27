@@ -354,6 +354,7 @@ export async function prepareCheckout(
   const inputs: PrepareInputs = { ...opts, liveQuote, tipping, canCapture: (route, currency) => canCapturePayment(db, deps, route, currency), stripeAccount: deps.stripeAccount, stripeLiveAllowed: deps.stripeLiveAllowed, stripeLivemode: deps.stripeLivemode };
   try {
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const runStart = pendingRuns.length;
       const step = await withTx(db, (tx) => prepare(tx, token, keyHash, now(), deps.paymentsShop, deps.settlementCurrency, inputs, pendingRuns, deps.shippingCountries, deps.tax)).catch(mapRefusal);
       if (step.kind === "preview") throw new Error("Unexpected checkout preview");
       if (step.kind === "gift_card_removed") throw new CheckoutRefused("unavailable", giftCardRemovedMessage);
@@ -371,6 +372,13 @@ export async function prepareCheckout(
         const paid = await endOpenCheckout(db, { stripe: deps.stripe }, step, now());
         if (paid) return { kind: "paid", orgId: step.orgId, sessionId: paid };
         continue;
+      }
+      // Reserving the cart advanced its revision once. Only runs from this
+      // committed attempt may follow that change. A subsequent clear still wins.
+      for (const run of pendingRuns.slice(runStart)) {
+        if (run.cartBuyer?.version !== undefined) {
+          run.cartBuyer = { ...run.cartBuyer, version: run.cartBuyer.version + 1 };
+        }
       }
       return { kind: "created", checkout: step };
     }
