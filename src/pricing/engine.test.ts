@@ -224,3 +224,34 @@ test("shared collection matches preserve separate buy and get scopes and later m
     assert.deepEqual(result.lines[1].allocations, []);
   }
 });
+
+test("personalized lines share collection eligibility without sharing balances or losing rejection reasons", () => {
+  const scope = {
+    method: "automatic", class: "product", kind: "percentage", basisPoints: 375,
+    appliesTo: "collections", combinesWith: { product: true },
+  } as const;
+  for (const split of [false, true]) {
+    const lines = Array.from({ length: 24 }, (_, i) => ({
+      id: String(i), quantity: 2, unitMinor: BigInt(101 + i), giftCard: i === 0, discountable: i !== 1,
+      collectionIds: i < 2 ? ["excluded"] : split && i === 23 ? ["other"] : ["new", "sale", "new"],
+    }));
+    const price = (padding: string[]) => priceRequest({
+      currency: "USD", now: 1, lines,
+      discounts: [
+        { ...scope, id: "a", collectionIds: ["sale", ...padding] },
+        { ...scope, id: "b", collectionIds: ["new", ...padding] },
+        { ...scope, id: "c", collectionIds: ["excluded", ...padding], minimumQuantity: 1 },
+        { ...scope, id: "d", collectionIds: ["other", ...padding] },
+        { ...scope, id: "bundle", kind: "buy_x_get_y", basisPoints: 10000, buyQuantity: 2, getQuantity: 1,
+          collectionIds: ["new", ...padding], getAppliesTo: "collections", getCollectionIds: ["sale", ...padding] },
+      ],
+    });
+    const result = price([]);
+    assert.deepEqual(result, price(Array<string>(250).fill("unused")));
+    assert.equal(result.discounts[2].reason, "DISCOUNT_QUANTITY_NOT_IN_RANGE");
+    assert.equal(result.discounts[3].applicable, split);
+    assert.equal(result.discounts[4].applicable, true);
+    assert.deepEqual(result.lines[0].allocations, []);
+    assert.deepEqual(result.lines[1].allocations, []);
+  }
+});

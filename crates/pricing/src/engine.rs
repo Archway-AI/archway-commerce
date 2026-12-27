@@ -123,7 +123,14 @@ fn half_up(numerator: i128, denominator: i128) -> i128 {
 /// Repeated collection scopes can share one mapping from collection IDs to eligible lines.
 struct DiscountPools<'a, Id> {
     cart_wide: OnceCell<EligibleLines>,
-    collections: Option<HashMap<&'a Id, Vec<usize>>>,
+    collections: CollectionIndex<'a, Id>,
+}
+
+enum CollectionIndex<'a, Id> {
+    Scan,
+    Common(&'a Id),
+    Uniform(HashSet<&'a Id>),
+    ById(HashMap<&'a Id, Vec<usize>>),
 }
 
 impl<'a, Id: Eq + Hash> DiscountPools<'a, Id> {
@@ -131,7 +138,10 @@ impl<'a, Id: Eq + Hash> DiscountPools<'a, Id> {
     const MAX_TARGETS: usize = 250;
 
     fn new(lines: &[L<'a, Id>], cands: &[Cand<'a, Id>]) -> Self {
-        let mut pools = Self { cart_wide: OnceCell::new(), collections: None };
+        Self { cart_wide: OnceCell::new(), collections: Self::index_collections(lines, cands) }
+    }
+
+    fn index_collections(lines: &[L<'a, Id>], cands: &[Cand<'a, Id>]) -> CollectionIndex<'a, Id> {
         let scopes = cands.iter().filter_map(|c| c.def)
             .filter(|d| d.active && d.kind != Kind::FreeShipping)
             .flat_map(|d| {
@@ -143,12 +153,24 @@ impl<'a, Id: Eq + Hash> DiscountPools<'a, Id> {
             .filter(|ids| !ids.is_empty() && ids.len() <= Self::MAX_TARGETS);
         // A few small scans cost less than building the reverse index.
         if lines.len() < 16 || scopes.clone().take(Self::MIN_SCOPES).count() < Self::MIN_SCOPES {
-            return pools;
+            return CollectionIndex::Scan;
         }
         // Test just one candidate. Once a line has an ID shared by every indexed
         // scope (including buy and get), its remaining IDs cannot add any matches.
         let common = scopes.clone().next().and_then(|ids| ids.first())
             .filter(|&id| scopes.clone().all(|ids| ids.contains(id)));
+        // If every discountable line belongs to that collection, each of these
+        // scopes can borrow the cart-wide pool. Keep the original scope for ranking.
+        let mut memberships = lines.iter().filter(|line| !line.src.gift_card && line.src.discountable)
+            .map(|line| &line.src.collection_ids);
+        if let Some(id) = common && memberships.clone().all(|ids| ids.contains(id)) {
+            return CollectionIndex::Common(id);
+        }
+        // Personalization and variants can split one product across several lines.
+        // Match each offer once when all eligible lines have identical memberships.
+        if let Some(first) = memberships.next() && first.len() <= Self::MAX_TARGETS && memberships.all(|ids| ids == first) {
+            return CollectionIndex::Uniform(first.iter().collect());
+        }
         // Size the lookup by the smaller input. Preselect offer IDs only when that
         // saves space over indexing every collection present in the cart.
         let targets: usize = scopes.clone().map(Vec::len).sum();
@@ -179,13 +201,26 @@ impl<'a, Id: Eq + Hash> DiscountPools<'a, Id> {
                 }
             }
         }
-        pools.collections = Some(collections);
-        pools
+        CollectionIndex::ById(collections)
+    }
+
+    fn covers_cart(&self, scope: Scope, ids: &[Id]) -> bool {
+        match (&self.collections, scope) {
+            (_, Scope::All) => true,
+            (CollectionIndex::Common(id), Scope::Collections) => ids.contains(id),
+            (CollectionIndex::Uniform(memberships), Scope::Collections) => ids.iter().any(|id| memberships.contains(id)),
+            _ => false,
+        }
     }
 
     /// Overlapping targets and duplicate IDs must not duplicate allocations or change rounding order.
     fn collection_lines(&self, ids: &[Id], line_count: usize) -> Option<Vec<usize>> {
-        let collections = self.collections.as_ref()?;
+        let collections = match &self.collections {
+            CollectionIndex::ById(index) => index,
+            // A matching uniform scope has already taken the cart-wide path.
+            CollectionIndex::Uniform(_) => return Some(Vec::new()),
+            _ => return None,
+        };
         if ids.len() > Self::MAX_TARGETS {
             return None;
         }
@@ -207,6 +242,7 @@ impl<'a, Id: Eq + Hash> DiscountPools<'a, Id> {
 fn matching_lines<Id: Eq + Hash>(
     scope: Scope, products: &[Id], collections: &[Id], lines: &[L<'_, Id>], pools: &DiscountPools<'_, Id>,
 ) -> Vec<usize> {
+    let scope = if pools.covers_cart(scope, collections) { Scope::All } else { scope };
     if scope == Scope::Collections && let Some(indices) = pools.collection_lines(collections, lines.len()) {
         return indices;
     }
@@ -467,6 +503,8 @@ fn try_apply_discounts<Id: Eq + Hash>(
             None if def.kind == Kind::FreeShipping => &[],
             None => &buy_set(def, lines, pools),
         };
+        // Only a cart-wide match borrows its indices. Reuse that decision across retries.
+        let cart_wide = matches!(cands[i].matched_lines, Some(Cow::Borrowed(_)));
         let (value, units) = match def.kind {
             // Every gift can change which full-price units qualify for the next offer.
             Kind::BuyXGetY => eligible.iter().fold((0, 0), |(value, units), &k| {
@@ -476,8 +514,7 @@ fn try_apply_discounts<Id: Eq + Hash>(
             }),
             // Shipping thresholds include gift cards and non-discountable merchandise.
             Kind::FreeShipping => *shipping_totals.get_or_insert_with(|| stage_totals(lines, 0..lines.len(), &base)),
-            _ if def.applies_to == Scope::All =>
-                *cart_totals.get_or_insert_with(|| stage_totals(lines, eligible.iter().copied(), &base)),
+            _ if cart_wide => *cart_totals.get_or_insert_with(|| stage_totals(lines, eligible.iter().copied(), &base)),
             _ => stage_totals(lines, eligible.iter().copied(), &base),
         };
         if let Some(reason) = minimum_failure(def, value, units) {
@@ -513,7 +550,7 @@ fn try_apply_discounts<Id: Eq + Hash>(
                     def.amount_minor.map_or(0, |m| m.0 as i128)
                 };
                 // Every allocation in this stage draws from a subset of the cart-wide pool.
-                let remaining = if def.applies_to == Scope::All {
+                let remaining = if cart_wide {
                     value - spent
                 } else {
                     eligible.iter().map(|&k| lines[k].total).sum()
@@ -872,7 +909,8 @@ fn judge<'a, Id: Eq + Hash>(
         return Ok(State::Eligible { potential });
     }
 
-    let (eligible, eligible_subtotal, eligible_quantity) = if def.applies_to == Scope::All {
+    let cart_wide = pools.covers_cart(def.applies_to, &def.collection_ids);
+    let (eligible, eligible_subtotal, eligible_quantity) = if cart_wide {
         let pool = pools.cart_wide.get_or_init(|| EligibleLines::new(def, lines, pools));
         (Cow::Borrowed(pool.indices.as_slice()), pool.subtotal, pool.quantity)
     } else {
@@ -906,7 +944,7 @@ fn judge<'a, Id: Eq + Hash>(
         return reject(NO_ENTITLED_LINES);
     }
     // Borrow cart-wide indices across retries. Bound each private list by its offer input size.
-    if def.applies_to == Scope::All || eligible.len() <= def.product_ids.len() + def.collection_ids.len() {
+    if cart_wide || eligible.len() <= def.product_ids.len() + def.collection_ids.len() {
         cand.matched_lines = Some(eligible);
     }
     Ok(State::Eligible { potential })
