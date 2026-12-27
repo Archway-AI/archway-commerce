@@ -14,6 +14,7 @@ import { resolvePurchaseNode } from "./purchase-orders.ts";
 import { publishableFields, resolvePublicationNode } from "./publications.ts";
 import { resolveCartTransformNode } from "./cart-transforms.ts";
 import { resolvePaymentCustomizationNode } from "./payment-customizations.ts";
+import { resolveDeliveryCustomizationNode } from "./delivery-customizations.ts";
 import { resolveValidationNode } from "./validations.ts";
 import { resolveMarketCatalogNode } from "./market-catalogs.ts";
 import { productPricing, variantPricing } from "./contextual-pricing.ts";
@@ -1736,6 +1737,7 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "Channel": case "Publication": return resolvePublicationNode(ctx, rawId);
     case "CartTransform": return resolveCartTransformNode(ctx, rawId);
     case "PaymentCustomization": return resolvePaymentCustomizationNode(ctx, rawId);
+    case "DeliveryCustomization": return resolveDeliveryCustomizationNode(ctx, rawId);
     case "Validation": return resolveValidationNode(ctx, rawId);
     case "MarketCatalog": case "PriceList": return resolveMarketCatalogNode(ctx, rawId);
     case "MarketRelationship": return resolveMarketRelationshipNode(ctx, rawId);

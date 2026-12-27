@@ -637,11 +637,14 @@ type CustomizationShape = {
   ref: string;
   title: string;
   placements?: true;
-  offeredPaymentIds?: ReadonlySet<string>;
+  offered?: ReadonlySet<string>;
 };
 
 const PAYMENT_OPERATIONS = new Map<string, CustomizationOperation["kind"]>([
   ["paymentMethodHide", "hide"], ["paymentMethodRename", "rename"], ["paymentMethodMove", "move"],
+]);
+const DELIVERY_OPERATIONS = new Map<string, CustomizationOperation["kind"]>([
+  ["deliveryOptionHide", "hide"], ["deliveryOptionRename", "rename"], ["deliveryOptionMove", "move"],
 ]);
 const CUSTOMIZATION_KEYS = new Set(["hide", "rename", "move"]);
 
@@ -655,13 +658,15 @@ function parseCustomizationOutput(stdout: string, shape: CustomizationShape): Va
       const obj = expectObject(raw, path);
       let key: string;
       let kind: CustomizationOperation["kind"];
-      if (shape.offeredPaymentIds) {
+      if (shape.offered) {
         const keys = Object.keys(obj);
-        if (keys.length !== 1) fail(`${path} must specify exactly one payment operation`);
+        const payment = shape.ref === "paymentMethodId";
+        const api = payment ? "payment" : "delivery";
+        if (keys.length !== 1) fail(`${path} must specify exactly one ${api} operation`);
         key = keys[0];
-        const paymentKind = PAYMENT_OPERATIONS.get(key);
-        if (!paymentKind) fail(`${path} contains unsupported payment operation "${key}"`);
-        kind = paymentKind;
+        const operation = (payment ? PAYMENT_OPERATIONS : DELIVERY_OPERATIONS).get(key);
+        if (!operation) fail(`${path} contains unsupported ${api} operation "${key}"`);
+        kind = operation;
       } else {
         assertAllowedKeys(obj, CUSTOMIZATION_KEYS, path);
         const keys = Object.keys(obj).filter((k) => obj[k] != null);
@@ -673,11 +678,11 @@ function parseCustomizationOutput(stdout: string, shape: CustomizationShape): Va
       const op = expectObject(obj[key], opPath);
       assertAllowedKeys(op, kind === "hide" ? hideKeys : new Set([shape.ref, kind === "rename" ? shape.title : "index"]), opPath);
       const ref = nonEmptyString(op[shape.ref], `${opPath}.${shape.ref}`);
-      if (shape.offeredPaymentIds && !shape.offeredPaymentIds.has(ref)) fail(`${opPath}.paymentMethodId is not offered`);
+      if (shape.offered && !shape.offered.has(ref)) fail(`${opPath}.${shape.ref} is not offered`);
       if (kind === "hide") {
         if (op.placements == null) return { kind, ref };
         const values = parseNonEmptyStringArray(op.placements, `${opPath}.placements`);
-        if (!shape.offeredPaymentIds) return { kind, ref };
+        if (!shape.offered) return { kind, ref };
         const placements = values.map((value): PaymentPlacement => {
           if (value !== "PAYMENT_METHOD" && value !== "ACCELERATED_CHECKOUT") fail(`${opPath}.placements contains an unknown placement`);
           return value;
@@ -686,13 +691,13 @@ function parseCustomizationOutput(stdout: string, shape: CustomizationShape): Va
       }
       if (kind === "rename") {
         const title = nonEmptyString(op[shape.title], `${opPath}.${shape.title}`);
-        if (shape.ref === "paymentMethodId" && (!title.isWellFormed() || title.includes("\0"))) fail(`${opPath}.name contains invalid characters`);
+        if (!title.isWellFormed() || title.includes("\0")) fail(`${opPath}.${shape.title} contains invalid characters`);
         if (title.length > MAX_TITLE_LENGTH) fail(`${opPath}.${shape.title} exceeds maximum length of ${MAX_TITLE_LENGTH} characters`);
         return { kind, ref, title };
       }
       const index = op.index;
       if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) fail(`${opPath}.index must be a non-negative integer`);
-      if (shape.offeredPaymentIds && index > 2147483647) fail(`${opPath}.index exceeds GraphQL Int range`);
+      if (shape.offered && index > 2147483647) fail(`${opPath}.index exceeds GraphQL Int range`);
       return { kind, ref, index };
     }));
 }
@@ -701,9 +706,12 @@ function parseCustomizationOutput(stdout: string, shape: CustomizationShape): Va
 export const validateDeliveryCustomizationOutput = (stdout: string) =>
   parseCustomizationOutput(stdout, { ref: "deliveryOptionHandle", title: "title" });
 
+export const validateDeliveryOptionsTransformOutput = (stdout: string, offered: ReadonlySet<string>) =>
+  parseCustomizationOutput(stdout, { ref: "deliveryOptionHandle", title: "title", offered });
+
 /** Only accept operations that the checkout can enforce. Terms and order review require distinct durable workflows. */
 export const validatePaymentMethodsTransformOutput = (stdout: string, offeredPaymentIds: ReadonlySet<string>) =>
-  parseCustomizationOutput(stdout, { ref: "paymentMethodId", title: "name", placements: true, offeredPaymentIds });
+  parseCustomizationOutput(stdout, { ref: "paymentMethodId", title: "name", placements: true, offered: offeredPaymentIds });
 
 /** `{ operations: [{ hide: { paymentMethodId, placements? } } | { rename: { paymentMethodId, name } } | { move: { paymentMethodId, index } }] }` */
 export const validatePaymentCustomizationOutput = (stdout: string) =>

@@ -9,6 +9,11 @@ import type { CartPricing } from "./pricing.ts";
 /** The selection key of a cart that ships in one group. */
 export const ONE_GROUP = "shipping";
 
+/** Price an explicit checkout choice without mutating the buyer's saved selections. */
+export function withShippingOption(picks: DeliverySelection | null, id?: string | null): DeliverySelection | null {
+  return id && id !== picks?.[ONE_GROUP] ? { ...picks, [ONE_GROUP]: id } : picks;
+}
+
 export type CartGroup = {
   id: string;
   key: string;
@@ -43,7 +48,9 @@ type PickError = { code: "INVALID_DELIVERY_GROUP" | "INVALID_DELIVERY_OPTION"; f
 
 /** The selection after `picks`, checked against the groups the cart has now; the first pick naming no group or no option of its group is refused. */
 export function applyPicks(groups: CartGroup[], current: DeliverySelection | null, picks: readonly Pick[]): { selection: DeliverySelection } | { error: PickError } {
+  // A whole-order method and split shipment picks are mutually exclusive.
   const next: DeliverySelection = { ...current };
+  if (picks.length && !groups.some(g => g.key === ONE_GROUP)) delete next[ONE_GROUP];
   for (const [i, pick] of picks.entries()) {
     const group = groups.find((g) => g.id === pick.deliveryGroupId);
     if (!group) return { error: { code: "INVALID_DELIVERY_GROUP", field: ["selectedDeliveryOptions", String(i), "deliveryGroupId"], message: "The delivery group does not exist." } };

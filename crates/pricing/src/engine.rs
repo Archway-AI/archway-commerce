@@ -446,6 +446,8 @@ fn delivery_rates<'a>(config: &'a ShippingConfig, destination: Option<&Destinati
 struct ShippingRates<'a> {
     delivery: Cow<'a, [Rate]>,
     pickup: &'a [Rate],
+    hidden_ids: &'a BTreeSet<String>,
+    selected_id: Option<&'a str>,
     weight: i128,
 }
 
@@ -457,11 +459,18 @@ struct QuotedRate<'a> {
 }
 
 impl ShippingRates<'_> {
+    fn preferred_amount(&self, basis: i128) -> Option<i128> {
+        self.quotes(basis)
+            .min_by_key(|q| (Some(q.rate.id.as_str()) != self.selected_id, q.pickup, q.amount))
+            .map(|q| q.amount)
+    }
+
     fn quotes(&self, basis: i128) -> impl Iterator<Item = QuotedRate<'_>> {
         let delivery = self.delivery.iter().filter(|r| r.kind != RateKind::Pickup).map(|r| (false, r));
         let pickup = self.pickup.iter().map(|r| (true, r));
         delivery.chain(pickup).filter(move |(_, rate)| {
-            rate.min_weight_grams.is_none_or(|m| self.weight >= m as i128)
+            !self.hidden_ids.contains(&rate.id)
+                && rate.min_weight_grams.is_none_or(|m| self.weight >= m as i128)
                 && rate.max_weight_grams.is_none_or(|m| self.weight <= m as i128)
                 && rate.min_subtotal_minor.is_none_or(|m| basis >= m.0 as i128)
                 && rate.max_subtotal_minor.is_none_or(|m| basis <= m.0 as i128)
@@ -513,11 +522,13 @@ fn select_discounts<Id>(cands: &mut [Cand<'_, Id>], ranked: &[usize], chosen: &m
 /// A failed minimum changes no balances. Only retry when removing the discount could admit a rival.
 fn try_apply_discounts<Id: Eq + Hash>(
     lines: &mut [L<'_, Id>], cands: &mut [Cand<'_, Id>], chosen: &[usize], pools: &DiscountPools<'_, Id>,
+    rates: Option<&ShippingRates<'_>>,
 ) -> bool {
     let mut stage = None;
     let mut base = Vec::new();
     let mut cart_totals = None;
     let mut shipping_totals = None;
+    let mut shipping_amount = None;
     let mut spent = 0;
     for &i in chosen {
         let def = cands[i].def.expect("chosen");
@@ -549,7 +560,15 @@ fn try_apply_discounts<Id: Eq + Hash>(
             _ if cart_wide => *cart_totals.get_or_insert_with(|| stage_totals(lines, eligible.iter().copied(), &base)),
             _ => stage_totals(lines, eligible.iter().copied(), &base),
         };
-        if let Some(reason) = minimum_failure(def, value, units) {
+        // A compatible item or order discount can change which rate qualifies.
+        // Resolve once for this stage and let a failed offer release a competing discount.
+        let failure = minimum_failure(def, value, units).or_else(|| {
+            if def.kind != Kind::FreeShipping { return None; }
+            let amount = (*shipping_amount.get_or_insert_with(|| rates?.preferred_amount(value)))?;
+            (amount == 0 || def.max_shipping_minor.is_some_and(|cap| amount > cap.0 as i128))
+                .then_some(NO_ENTITLED_SHIPPING)
+        });
+        if let Some(reason) = failure {
             cands[i].state = State::FailedMinimum(reason);
             if cands[i].blocks_rival {
                 return false;
@@ -647,20 +666,22 @@ pub(crate) fn price_request<Id: Eq + Hash>(req: &Request<Id>) -> R<Response> {
 
     let any_ships = lines.iter().any(|l| l.src.requires_shipping);
     // Discounts change the subtotal, but the destination and shipping weight stay fixed.
+    let selected_id = req.shipping.as_ref().and_then(|cfg| cfg.selected_id.as_deref());
     let rates = req.shipping.as_ref().filter(|_| any_ships).map(|cfg| ShippingRates {
+        selected_id,
         delivery: delivery_rates(cfg, req.destination.as_ref()),
         pickup: &cfg.pickup,
+        hidden_ids: &cfg.hidden_ids,
         weight: lines.iter().filter(|l| l.src.requires_shipping).map(|l| l.qty * l.src.weight_grams as i128).sum(),
     });
-    let cheapest_before = rates.as_ref()
+    let shipping_before = rates.as_ref()
         .filter(|_| cands.iter().any(|c| c.def.is_some_and(|d| d.kind == Kind::FreeShipping)))
-        .and_then(|rates| rates.quotes(subtotal).map(|q| q.amount).min())
-        .unwrap_or(0);
+        .and_then(|rates| rates.preferred_amount(subtotal)).unwrap_or(0);
 
     // Cart-wide offers share their original pool. Stage minimums still use current balances.
     let pools = DiscountPools::new(&lines, &cands);
     for cand in &mut cands {
-        cand.state = judge(cand, req, &lines, subtotal, any_ships.then_some(quantity), cheapest_before, &pools)?;
+        cand.state = judge(cand, req, &lines, subtotal, any_ships.then_some(quantity), shipping_before, &pools)?;
     }
 
     // 3. Rank once. Conflicts are provisional until all selected discounts pass their stage minimums.
@@ -686,7 +707,7 @@ pub(crate) fn price_request<Id: Eq + Hash>(req: &Request<Id>) -> R<Response> {
             let key = if d.class == Class::Order && !stable_order { "" } else { d.id.as_str() };
             (d.class, d.kind != Kind::BuyXGetY, key, i)
         });
-        if try_apply_discounts(&mut lines, &mut cands, &chosen, &pools) {
+        if try_apply_discounts(&mut lines, &mut cands, &chosen, &pools, rates.as_ref()) {
             break;
         }
         ranked.retain(|&i| !matches!(cands[i].state, State::FailedMinimum(_)));
@@ -719,10 +740,11 @@ pub(crate) fn price_request<Id: Eq + Hash>(req: &Request<Id>) -> R<Response> {
         shipping.covered = !priced.is_empty();
         // The default option is the cheapest one that ships; local pickup is the default only when nothing else is offered, so a free pickup
         // rate does not make every order free of shipping until the shopper changes it.
-        let mut best: Option<(bool, i128, i64, &str)> = None;
+        let mut best: Option<(bool, bool, i128, i64, &str)> = None;
         for opt in &priced {
             let discounted = if highest_cap.is_some_and(|cap| opt.amount <= cap) { 0 } else { opt.amount };
-            let key = (opt.rate.kind == RateKind::Pickup, discounted, opt.rate.position, opt.rate.id.as_str());
+            let id = opt.rate.id.as_str();
+            let key = (Some(id) != selected_id, opt.rate.kind == RateKind::Pickup, discounted, opt.rate.position, id);
             if best.as_ref().is_none_or(|b| key < *b) {
                 best = Some(key);
             }
@@ -735,7 +757,7 @@ pub(crate) fn price_request<Id: Eq + Hash>(req: &Request<Id>) -> R<Response> {
                 free: opt.free,
             });
         }
-        if let Some((_, discounted, _, id)) = best {
+        if let Some((_, _, discounted, _, id)) = best {
             let chosen_opt = priced.iter().find(|o| o.rate.id == id).expect("the best option is one of the options");
             shipping_minor = discounted;
             shipping_discount = chosen_opt.amount - discounted;
@@ -900,7 +922,7 @@ impl EligibleLines {
 /// Whether one discount could apply to these lines on its own, and what it would save.
 fn judge<'a, Id: Eq + Hash>(
     cand: &mut Cand<'a, Id>, req: &Request<Id>, lines: &[L<'_, Id>], subtotal: i128,
-    shipping_quantity: Option<i128>, cheapest_shipping: i128, pools: &'a DiscountPools<'_, Id>,
+    shipping_quantity: Option<i128>, shipping_before: i128, pools: &'a DiscountPools<'_, Id>,
 ) -> R<State> {
     let reject = |reason| Ok(State::Rejected(reason));
     let Some(def) = cand.def else { return reject(NOT_FOUND) };
@@ -937,7 +959,8 @@ fn judge<'a, Id: Eq + Hash>(
         if quantity < def.minimum_quantity as i128 {
             return reject(QUANTITY_NOT_IN_RANGE);
         }
-        let potential = def.max_shipping_minor.map_or(cheapest_shipping, |m| cheapest_shipping.min(m.0 as i128));
+        // The ceiling excludes an expensive service entirely. It is not a partial credit.
+        let potential = if def.max_shipping_minor.is_some_and(|m| shipping_before > m.0 as i128) { 0 } else { shipping_before };
         return Ok(State::Eligible { potential });
     }
 

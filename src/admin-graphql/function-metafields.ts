@@ -14,6 +14,7 @@ type Registration = {
 const ownerScopes = {
   CARTTRANSFORM: "read_cart_transforms",
   PAYMENT_CUSTOMIZATION: "read_payment_customizations",
+  DELIVERY_CUSTOMIZATION: "read_delivery_customizations",
   VALIDATION: "read_validations",
 } as const;
 type OwnerType = keyof typeof ownerScopes;

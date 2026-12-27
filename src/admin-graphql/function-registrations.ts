@@ -6,7 +6,7 @@ import { once, type AdminGraphqlCtx } from "./context.ts";
 import { mapWriteError, runGoverned } from "./mutations.ts";
 import { shopifyFunctionFor } from "./shopify-functions.ts";
 import { iso } from "../format.ts";
-import type { PaymentCustomizationRow } from "../functions/payment-customizations.ts";
+import type { CustomizationRow } from "../functions/customization-store.ts";
 import type { ValidationRow } from "../functions/validations.ts";
 import { functionFailures, type FunctionReceipt, type RegistrationKind } from "../governance/function-history.ts";
 import { functionMetafields } from "./function-metafields.ts";
@@ -20,7 +20,7 @@ export function registrationOwner(ctx: AdminGraphqlCtx) {
 
 // Pin a mutable target once. Retries use its recorded versions even when the registration has since been deleted.
 export async function submitRegistration(
-  ctx: AdminGraphqlCtx, action: Extract<ActionName, `cm.payment_customization.${string}` | `cm.validation.${string}`>,
+  ctx: AdminGraphqlCtx, action: Extract<ActionName, `cm.${"payment_customization" | "delivery_customization" | "validation"}.${string}`>,
   args: Params, field: string[], allowedCodes: ReadonlySet<string>, prepare: (owner: ReturnType<typeof registrationOwner>) => Promise<Params>,
 ) {
   const owner = registrationOwner(ctx);
@@ -34,7 +34,12 @@ export async function submitRegistration(
   }
 }
 
-type Registration = PaymentCustomizationRow | ValidationRow;
+type Registration = CustomizationRow | ValidationRow;
+const ownerTypes = {
+  PaymentCustomization: "PAYMENT_CUSTOMIZATION",
+  DeliveryCustomization: "DELIVERY_CUSTOMIZATION",
+  Validation: "VALIDATION",
+} as const;
 
 async function errorHistory(ctx: AdminGraphqlCtx, kind: RegistrationKind, row: Registration | FunctionReceipt<Registration>) {
   const first = "firstFailureAt" in row ? row.firstFailureAt
@@ -53,6 +58,6 @@ export function registrationFields(ctx: AdminGraphqlCtx, kind: RegistrationKind,
     title: row.title,
     shopifyFunction: () => shopifyFunctionFor(ctx, row.functionId),
     errorHistory: () => errorHistory(ctx, kind, row),
-    ...functionMetafields(ctx, row, kind === "Validation" ? "VALIDATION" : "PAYMENT_CUSTOMIZATION", owner),
+    ...functionMetafields(ctx, row, ownerTypes[kind], owner),
   };
 }

@@ -40,7 +40,7 @@ export const EXPORT_TABLES = [
   "cm__back_in_stock_subscriptions", "cm__blogs", "cm__bundle_components", "cm__cart_lines", "cm__cart_transforms", "cm__cart_validations", "cm__carts", "cm__channel_publications", "cm__channels", "cm__checkout_blocks", "cm__checkout_links", "cm__checkout_settings",
   "cm__checkouts", "cm__collection_products", "cm__collections", "cm__consent_records", "cm__custom_pixels", "cm__custom_reports", "cm__customer_account_clients",
   "cm__customer_account_settings", "cm__customer_addresses", "cm__customer_comments", "cm__customer_consents", "cm__customer_emails",
-  "cm__customer_invites", "cm__customer_merges", "cm__customer_payment_methods", "cm__customer_segments", "cm__customers", "cm__digital_assets", "cm__digital_download_grants", "cm__discount_code_use_shards", "cm__discount_codes",
+  "cm__customer_invites", "cm__customer_merges", "cm__customer_payment_methods", "cm__customer_segments", "cm__customers", "cm__delivery_customizations", "cm__digital_assets", "cm__digital_download_grants", "cm__discount_code_use_shards", "cm__discount_codes",
   "cm__discount_redeem_code_bulk_creations", "cm__discount_redeem_codes", "cm__disputes", "cm__domains", "cm__draft_orders",
   "cm__edit_tax_transfers", "cm__email_suppressions", "cm__events", "cm__exchange_rates", "cm__files", "cm__filter_settings", "cm__finance_state", "cm__fraud_accounts", "cm__fraud_evaluations",
   "cm__fulfillment_events", "cm__fulfillment_holds", "cm__fulfillment_lines", "cm__fulfillment_order_lines", "cm__fulfillment_order_moves",

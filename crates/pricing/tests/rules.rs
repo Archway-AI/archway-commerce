@@ -299,6 +299,22 @@ fn shipped(lines: Vec<serde_json::Value>, config: serde_json::Value, country: &s
 }
 
 #[test]
+fn hidden_rates_cannot_reappear_as_fallback_pickup_or_a_less_specific_zone() {
+    let price = |cfg| shipped(vec![line("a", 1, 1000)], cfg, "CA", None);
+    let all = price(json!({ "fallback_flat_minor": "500", "pickup": [rate("store", "pickup", 0)],
+        "hidden_ids": ["standard", "store"], "selected_id": "store" }));
+    assert_eq!(all["shipping"]["covered"], false);
+    assert_eq!(all["shipping"]["options"], json!([]));
+    let zones = json!([
+        zone("domestic", &["CA"], &[], vec![rate("local", "flat", 500)]),
+        zone("world", &["*"], &[], vec![rate("other", "flat", 950)])
+    ]);
+    let out = price(json!({ "zones": zones, "selected_id": "local", "hidden_ids": ["local"] }));
+    assert_eq!(out["shipping"]["covered"], false);
+    assert_eq!(out["shipping"]["selected_id"], json!(null));
+}
+
+#[test]
 fn without_zones_one_flat_rate_covers_every_destination() {
     let out = shipped(vec![line("a", 1, 1000)], json!({ "fallback_flat_minor": "500" }), "FR", None);
     assert_eq!(minor(&out["shipping_minor"]), 500);
@@ -432,6 +448,74 @@ fn local_pickup_is_offered_without_a_zone_and_nothing_ships_when_nothing_needs_i
     let out = shipped(vec![digital], cfg, "US", None);
     assert_eq!(out["shipping"]["required"], false);
     assert_eq!(minor(&out["shipping_minor"]), 0);
+}
+
+#[test]
+fn an_explicit_rate_controls_shipping_discounts_and_gift_card_tender_only_while_offered() {
+    let d = json!({ "id": "fs", "method": "code", "code": "FREE", "kind": "free_shipping", "class": "shipping",
+        "max_shipping_minor": "500", "combines_with": { "product": true, "order": true } });
+    let mut r = request(vec![line("a", 1, 3000)], &["FREE"], vec![d]);
+    r["destination"] = json!({ "country": "CA" });
+    r["shipping"] = json!({
+        "selected_id": "overnight",
+        "zones": [zone("z", &["CA"], &[], vec![rate("ground", "flat", 500), rate("overnight", "flat", 1500)])],
+        "pickup": [rate("store", "pickup", 0)]
+    });
+    r["gift_cards"] = json!([{ "id": "gift", "balance_minor": "4000" }]);
+    let chosen = ok(&r);
+    assert_eq!(chosen["shipping"]["selected_id"], "overnight");
+    assert_eq!(minor(&chosen["shipping_minor"]), 1500);
+    assert_eq!(minor(&chosen["shipping_discount_minor"]), 0);
+    assert_eq!(minor(&chosen["payable_minor"]), 500);
+    r["shipping"]["selected_id"] = json!("store");
+    assert_eq!(ok(&r)["shipping"]["selected_id"], "store");
+    r["shipping"]["selected_id"] = json!("overnight");
+    r["shipping"]["zones"][0]["rates"][1]["min_subtotal_minor"] = json!("4000");
+    let changed = ok(&r);
+    assert_eq!(changed["shipping"]["selected_id"], "ground");
+    assert_eq!(minor(&changed["shipping_discount_minor"]), 500);
+    assert_eq!(minor(&changed["payable_minor"]), 0);
+    r["destination"] = json!(null);
+    assert_eq!(ok(&r)["shipping"]["selected_id"], "store");
+    r["shipping"]["pickup"] = json!([]);
+    assert_eq!(ok(&r)["shipping"]["covered"], false);
+}
+
+#[test]
+fn capped_shipping_must_not_displace_a_coupon_when_the_selected_rate_is_too_expensive() {
+    let ship = json!({ "id": "fs", "method": "code", "code": "SHIP", "kind": "free_shipping",
+        "class": "shipping", "max_shipping_minor": "1000", "combines_with": {} });
+    let mut r = request(vec![line("a", 1, 10000)], &["SHIP", "SAVE"], vec![ship, fixed("SAVE", 700, "USD")]);
+    r["destination"] = json!({ "country": "US" });
+    r["shipping"] = json!({ "selected_id": "rush",
+        "zones": [zone("us", &["US"], &[], vec![rate("ground", "flat", 400), rate("rush", "flat", 2000)])] });
+    let out = ok(&r);
+    assert_eq!(minor(&out["discount_minor"]), 700);
+    assert_eq!(out["discounts"][0]["applicable"], false);
+    assert_eq!(minor(&out["total_minor"]), 11300);
+    r["discounts"][0]["max_shipping_minor"] = json!("2000");
+    let covered = ok(&r);
+    assert_eq!(minor(&covered["discount_minor"]), 0);
+    assert_eq!(minor(&covered["shipping_discount_minor"]), 2000);
+    assert_eq!(minor(&covered["total_minor"]), 10000);
+}
+
+#[test]
+fn shipping_eligibility_is_checked_after_the_order_discount_changes_the_rate() {
+    let ship = json!({ "id": "fs", "method": "automatic", "kind": "free_shipping",
+        "class": "shipping", "max_shipping_minor": "500", "combines_with": { "order": true } });
+    let mut r = request(vec![line("a", 1, 10000)], &["SAVE"], vec![ship, fixed("SAVE", 700, "USD")]);
+    r["destination"] = json!({ "country": "US" });
+    let mut ground = rate("ground", "flat", 400);
+    ground["free_over_minor"] = json!("9500");
+    r["shipping"] = json!({ "selected_id": "ground", "zones": [zone("us", &["US"], &[], vec![ground])] });
+    let out = ok(&r);
+    assert_eq!(minor(&out["shipping_discount_minor"]), 400);
+    assert_eq!(minor(&out["total_minor"]), 9300);
+    r["shipping"]["zones"][0]["rates"][0]["amount_minor"] = json!("600");
+    let expensive = ok(&r);
+    assert_eq!(expensive["discounts"][1]["applicable"], false);
+    assert_eq!(minor(&expensive["total_minor"]), 9900);
 }
 
 #[test]

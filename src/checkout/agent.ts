@@ -7,6 +7,8 @@ import { insertShape, prepared, projection } from "../db/prepared.ts";
 import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { cartGid, lineGid, readCart, shopTaxMode, writeCart } from "../cart/cart.ts";
 import type { CartSnapshot } from "../cart/cart.ts";
+import { ONE_GROUP, withShippingOption } from "../cart/delivery-groups.ts";
+import { priceCart } from "../cart/pricing.ts";
 import { isPhone } from "./consent.ts";
 import type { Ctx } from "../context.ts";
 import { withTx } from "../db/client.ts";
@@ -553,9 +555,7 @@ async function buildOpenView(
   warnings: { code: string; message: string; target: string }[] = [],
 ): Promise<OpenAgentCheckout> {
   const ship = snapshot.pricing.engine.shipping;
-  const options = ship.required && ship.covered ? ship.options : [];
-  const chosen = options.find((o) => o.id === row.selectedShippingOptionId) ?? options.find((o) => o.id === ship.selectedId) ?? options[0];
-  const tax = await quoteOpenTax(deps, snapshot, chosen?.discountedMinor ?? 0n, ship.required);
+  const tax = await quoteOpenTax(deps, snapshot, snapshot.pricing.engine.shippingMinor, ship.required);
   const phoneRequired = ship.required && (await readCheckoutSettings(deps.db, deps.orgId)).shippingPhone === "REQUIRED";
   return computeOpenView(deps, row, cartKey, snapshot, links, warnings, tax, phoneRequired);
 }
@@ -601,10 +601,7 @@ function computeOpenView(
   const shippingOptions: AgentShippingOption[] = shippingRequired && ship.covered
     ? ship.options.map((o) => ({ id: o.id, title: o.title, kind: o.kind, amountMinor: o.discountedMinor, listMinor: o.amountMinor }))
     : [];
-  const selectedShippingOption = shippingOptions.find((o) => o.id === row.selectedShippingOptionId)
-    ?? shippingOptions.find((o) => o.id === ship.selectedId)
-    ?? shippingOptions[0]
-    ?? null;
+  const selectedShippingOption = shippingOptions.find((o) => o.id === ship.selectedId) ?? null;
 
   const subtotalMinor = snapshot.pricing.subtotalMinor;
   const itemsDiscountMinor = snapshot.pricing.lines.reduce((sum, l) => sum + (l.subtotalMinor - l.totalMinor), 0n);
@@ -749,7 +746,7 @@ export async function loadAgentCheckout(deps: AgentCheckoutDeps, rawId: string, 
   const [cart] = await deps.db.select({ token: carts.token }).from(carts)
     .where(and(eq(carts.orgId, deps.orgId), eq(carts.id, row.cartId)));
   if (!cart) return null;
-  const snapshot = await readCart(deps.ctx, cartGid({ token: cart.token, key: parsed.key }));
+  const snapshot = await readCart(deps.ctx, cartGid({ token: cart.token, key: parsed.key }), row.selectedShippingOptionId);
   if (!snapshot) return null;
   const view = await buildOpenView(deps, row, parsed.key, snapshot, links);
   return opts.record ? recordQuote(deps, view) : view;
@@ -817,6 +814,33 @@ async function resolveLinesOrFail(db: Db, orgId: string, lines: AgentLineInput[]
   return out;
 }
 
+async function quoteAgentMutation(
+  deps: AgentCheckoutDeps,
+  row: typeof agentCheckouts.$inferSelect,
+  snapshot: CartSnapshot,
+  warnings: OpenAgentCheckout["warnings"],
+  record: "always" | "if_unchanged" = "always",
+): Promise<AgentMutationResult> {
+  // A cart write prices the saved picks. A rate-only update starts with the preceding agent quote.
+  // Reprice either one before tax, including when clearing the agent choice restores a saved pick.
+  const deliverySelection = withShippingOption(snapshot.cart.selectedDeliveryOptions, row.selectedShippingOptionId);
+  if (snapshot.priceContext.deliverySelection?.[ONE_GROUP] !== deliverySelection?.[ONE_GROUP]) {
+    if (snapshot.inputs.functions.length) {
+      // Start with the original lines so transforms run once on the new selection.
+      const loaded = await readCart(deps.ctx, cartGid(snapshot.credentials), row.selectedShippingOptionId);
+      if (!loaded) return { kind: "cart_not_found" };
+      snapshot = loaded;
+    } else {
+      const priceContext = { ...snapshot.priceContext, deliverySelection };
+      const pricing = priceCart(snapshot.priceLines, snapshot.discounts, snapshot.cart.currency, priceContext);
+      snapshot = { ...snapshot, priceContext, pricing };
+    }
+  }
+  const links = await loadShopLinks(deps.db, deps.orgId, deps.storefrontUrl);
+  const view = await buildOpenView(deps, row, snapshot.credentials.key, snapshot, links, warnings);
+  return { kind: "ok", view: await recordQuote(deps, view, record) };
+}
+
 export async function createAgentCheckout(deps: AgentCheckoutDeps, input: CreateAgentCheckoutInput): Promise<AgentMutationResult> {
   const badPhone = phoneInputErrors(input);
   if (badPhone) return badPhone;
@@ -824,7 +848,7 @@ export async function createAgentCheckout(deps: AgentCheckoutDeps, input: Create
   let warnings: { code: string; message: string; target: string }[] = [];
 
   if (input.cartId) {
-    const loaded = await readCart(deps.ctx, input.cartId);
+    const loaded = await readCart(deps.ctx, input.cartId, input.selectedShippingOptionId);
     if (!loaded) return { kind: "cart_not_found" };
     snapshot = loaded;
     // Apply optional buyer/address/discounts/note supplied alongside cart_id on create_checkout.
@@ -905,8 +929,7 @@ export async function createAgentCheckout(deps: AgentCheckoutDeps, input: Create
     updatedAt: now,
   }));
 
-  const links = await loadShopLinks(deps.db, deps.orgId, deps.storefrontUrl);
-  return { kind: "ok", view: await recordQuote(deps, await buildOpenView(deps, row, snapshot.credentials.key, snapshot, links, warnings)) };
+  return quoteAgentMutation(deps, row, snapshot, warnings);
 }
 
 export type UpdateAgentCheckoutInput = {
@@ -1010,10 +1033,7 @@ export async function updateAgentCheckout(
     return row;
   }).catch((error) => { if (error === refused) return null; throw error; });
   if (!saved) return { kind: "user_errors", errors: userErrors };
-  const updated = saved;
-
-  const links = await loadShopLinks(deps.db, deps.orgId, deps.storefrontUrl);
-  return { kind: "ok", view: await recordQuote(deps, await buildOpenView(deps, updated, current.cartKey, last, links, warnings), opts.record ?? "always") };
+  return quoteAgentMutation(deps, saved, last, warnings, opts.record);
 }
 
 export type CancelAgentOutcome =

@@ -1,7 +1,7 @@
 // Cart pricing: the cart's lines, discount codes and shop settings go to the Rust engine (crates/pricing, via src/pricing/engine.ts) and
 // the answer comes back in the shape the cart and checkout code reads. The rules (sale prices, discounts, combination classes, shipping
 // zones and rates, tax) live in the engine and nowhere else.
-import { resolveDeliveryGroups } from "../fulfillment/multi-profile.ts";
+import { PROFILES_ZONE_ID, resolveDeliveryGroups } from "../fulfillment/multi-profile.ts";
 import type { DeliverySelection } from "../db/schema.ts";
 import { priceRequest } from "../pricing/engine.ts";
 import type { DiscountRejection, EngineDiscount, EngineRequest, EngineResponse } from "../pricing/engine.ts";
@@ -48,6 +48,8 @@ export type PriceContext = Pick<EngineRequest, "customer" | "destination" | "shi
   giftCards?: EngineRequest["giftCards"];
   /** The rate picked per delivery group (src/fulfillment/multi-profile.ts); a group with none takes its cheapest. */
   deliverySelection?: DeliverySelection | null;
+  /** Delivery customizations remove handles before each shipment and any combined rate are priced. */
+  hiddenDeliveryOptionIds?: ReadonlySet<string>;
   /** The merchandise to rate for each transformed bundle, grouped independently of discount targets. */
   shippingParts?: ReadonlyMap<string, PriceLine[]>;
   now?: Date;
@@ -120,7 +122,12 @@ export function priceCart(lines: readonly PriceLine[], discounts: readonly Price
   // when it ships in two or more (db/0893). Untouched for a shop with none.
   const parts = context.shippingParts;
   const shippingLines = parts?.size ? engineLines.flatMap(line => parts.get(line.id) ?? [line]) : engineLines;
-  const { shipping, groups } = resolveDeliveryGroups({ lines: shippingLines, destination: context.destination, currency, now }, context.shipping, context.deliverySelection);
+  const selectedId = context.deliverySelection?.shipping;
+  const hidden = context.hiddenDeliveryOptionIds;
+  const requested = context.shipping && (selectedId || hidden?.size)
+    ? { ...context.shipping, ...(selectedId && { selectedId }), ...(hidden?.size && { hiddenIds: [...hidden] }) }
+    : context.shipping;
+  const { shipping, groups } = resolveDeliveryGroups({ lines: shippingLines, destination: context.destination, currency, now }, requested, context.deliverySelection);
   const response = priceRequest({
     currency,
     now,
@@ -185,7 +192,7 @@ export function priceCart(lines: readonly PriceLine[], discounts: readonly Price
     /** The shipping the engine priced, when shipping profiles changed it from the context's: the zone of a chosen rate is looked up here. */
     ...(shipping !== context.shipping ? { resolvedShipping: shipping } : {}),
     /** The cart's shipments when it ships in two or more, each with all of its rates and the one charged. */
-    ...(groups ? { deliveryGroups: groups } : {}),
+    ...(groups && response.shipping.options.some((o) => o.id.startsWith(`${PROFILES_ZONE_ID}:`)) ? { deliveryGroups: groups } : {}),
   };
 }
 

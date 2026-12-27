@@ -1084,6 +1084,20 @@ test("free_shipping code combines with function when mutually allowed and confli
   assert.equal(stacked.discountCodes[0].applicable, true);
   assert.equal(stacked.applications[0].shippingAmountMinor, 1_500n);
 
+  // A $40 basket ships free until the function reduces the subtotal below $30.
+  // The shipping code must then be evaluated against the newly chargeable $15.
+  const threshold = priceCartWithFunctions(
+    [LINE_A], [{ code: "FREESHIP", definition: { ...freeShip, maxShippingMinor: 1500n } }], "USD",
+    { ...ctx, shipping: { selectedId: "std", zones: [{ id: "us", countries: ["US"], rates: [
+      { id: "std", name: "Standard", kind: "flat", amountMinor: 1500n, freeOverMinor: 3000n },
+    ] }] } },
+    [fnCombining],
+  );
+  assertInvariants(threshold);
+  assert.equal(threshold.discountMinor, 2000n);
+  assert.equal(threshold.engine.shippingDiscountMinor, 1500n);
+  assert.equal(threshold.engine.totalMinor, 2000n);
+
   // If function disallows shipping, $20 product function beats $15 free shipping
   const fnNoShip: ExecutedFunctionOutput = {
     ...fnCombining,

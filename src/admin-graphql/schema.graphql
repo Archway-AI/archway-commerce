@@ -2567,6 +2567,82 @@ input DeliveryCountryInput {
   includeAllProvinces: Boolean
 }
 
+type DeliveryCustomization implements HasMetafields & Node {
+  createdAt: DateTime!
+  enabled: Boolean!
+  errorHistory: FunctionsErrorHistory
+  functionId: String!
+  id: ID!
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
+  shopifyFunction: ShopifyFunction!
+  title: String!
+}
+
+type DeliveryCustomizationActivationPayload {
+  ids: [String!]
+  userErrors: [DeliveryCustomizationError!]!
+}
+
+type DeliveryCustomizationConnection {
+  edges: [DeliveryCustomizationEdge!]!
+  nodes: [DeliveryCustomization!]!
+  pageInfo: PageInfo!
+}
+
+type DeliveryCustomizationCreatePayload {
+  deliveryCustomization: DeliveryCustomization
+  userErrors: [DeliveryCustomizationError!]!
+}
+
+type DeliveryCustomizationDeletePayload {
+  deletedId: ID
+  userErrors: [DeliveryCustomizationError!]!
+}
+
+type DeliveryCustomizationEdge {
+  cursor: String!
+  node: DeliveryCustomization!
+}
+
+type DeliveryCustomizationError {
+  code: DeliveryCustomizationErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum DeliveryCustomizationErrorCode {
+  INVALID
+  FUNCTION_NOT_FOUND
+  DELIVERY_CUSTOMIZATION_NOT_FOUND
+  DELIVERY_CUSTOMIZATION_FUNCTION_NOT_ELIGIBLE
+  UNAUTHORIZED_APP_SCOPE
+  MAXIMUM_ACTIVE_DELIVERY_CUSTOMIZATIONS
+  MAXIMUM_DELIVERY_CUSTOMIZATIONS
+  CUSTOM_APP_FUNCTION_NOT_ELIGIBLE
+  FUNCTION_DOES_NOT_IMPLEMENT
+  FUNCTION_PENDING_DELETION
+  FUNCTION_ID_CANNOT_BE_CHANGED
+  REQUIRED_INPUT_FIELD
+  INVALID_METAFIELDS
+  MISSING_FUNCTION_IDENTIFIER
+  MULTIPLE_FUNCTION_IDENTIFIERS
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input DeliveryCustomizationInput {
+  functionHandle: String
+  title: String
+  enabled: Boolean
+  metafields: [MetafieldInput!] = []
+}
+
+type DeliveryCustomizationUpdatePayload {
+  deliveryCustomization: DeliveryCustomization
+  userErrors: [DeliveryCustomizationError!]!
+}
+
 type DeliveryLocationGroup implements Node {
   id: ID!
 }
@@ -7573,6 +7649,10 @@ type Mutation {
   customerSmsMarketingConsentUpdate(input: CustomerSmsMarketingConsentUpdateInput!): CustomerSmsMarketingConsentUpdatePayload
   customerUpdate(input: CustomerInput!): CustomerUpdatePayload
   customerUpdateDefaultAddress(customerId: ID!, addressId: ID!): CustomerUpdateDefaultAddressPayload
+  deliveryCustomizationActivation(ids: [ID!]!, enabled: Boolean!): DeliveryCustomizationActivationPayload
+  deliveryCustomizationCreate(deliveryCustomization: DeliveryCustomizationInput!): DeliveryCustomizationCreatePayload
+  deliveryCustomizationDelete(id: ID!): DeliveryCustomizationDeletePayload
+  deliveryCustomizationUpdate(id: ID!, deliveryCustomization: DeliveryCustomizationInput!): DeliveryCustomizationUpdatePayload
   deliveryProfileCreate(profile: DeliveryProfileInput!): DeliveryProfileCreatePayload
   deliveryProfileRemove(id: ID!): DeliveryProfileRemovePayload
   deliveryProfileUpdate(id: ID!, profile: DeliveryProfileInput!): DeliveryProfileUpdatePayload
@@ -9801,6 +9881,8 @@ type QueryRoot {
   customerSegmentMembership(segmentIds: [ID!]!, customerId: ID!): SegmentMembershipResponse!
   customers(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CustomerSortKeys = ID, query: String): CustomerConnection!
   customersCount(query: String, limit: Int = 10000): Count
+  deliveryCustomization(id: ID!): DeliveryCustomization
+  deliveryCustomizations(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): DeliveryCustomizationConnection!
   deliveryProfile(id: ID!): DeliveryProfile
   deliveryProfiles(merchantOwnedOnly: Boolean, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): DeliveryProfileConnection!
   discountCodesCount(query: String, limit: Int = 10000): Count

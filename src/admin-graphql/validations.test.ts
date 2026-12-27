@@ -141,20 +141,24 @@ describe("App-owned cart and checkout validations through the Admin API", () => 
     assert.deepEqual((await ok(token, list)).validations.nodes, [{ id: second.id }]);
   });
 
-  for (const kind of ["validation", "paymentCustomization"] as const) {
+  for (const kind of ["validation", "paymentCustomization", "deliveryCustomization"] as const) {
     test(`${kind} metafields track individual insert and update times across edits and replay`, async () => {
       const validation = kind === "validation";
-      const app = await installed("Field dates " + kind, validation ? "write_validations" : "write_payment_customizations");
+      const delivery = kind === "deliveryCustomization";
+      const scope = delivery ? "write_delivery_customizations" : "write_payment_customizations";
+      const customizationInput = delivery ? "DeliveryCustomizationInput" : "PaymentCustomizationInput";
+      const app = await installed("Field dates " + kind, validation ? "write_validations" : scope);
       const fn = validation ? await deploy(app.id, "field-dates") : await s.ok("POST", "/functions", {
-        appId: app.id, target: "cart.payment-methods.transform.run", handle: "field-dates", title: "Fields",
+        appId: app.id, target: delivery ? "cart.delivery-options.transform.run" : "cart.payment-methods.transform.run",
+        handle: "field-dates", title: "Fields",
         inputQuery: "query { cart { lines { id } } }",
         wasmBase64: Buffer.from(staticOutputWasm('{"operations":[]}')).toString("base64"),
       }, 201);
       const selection = "id createdAt metafields(first:3) {nodes {id key value createdAt updatedAt}}";
-      const add = `mutation($input:${validation ? "ValidationCreateInput" : "PaymentCustomizationInput"}!) {
+      const add = `mutation($input:${validation ? "ValidationCreateInput" : customizationInput}!) {
         result:${kind}Create(${kind}:$input) { item:${kind} {${selection}} ${errors} }
       }`;
-      const edit = `mutation($id:ID!, $input:${validation ? "ValidationUpdateInput" : "PaymentCustomizationInput"}!) {
+      const edit = `mutation($id:ID!, $input:${validation ? "ValidationUpdateInput" : customizationInput}!) {
         result:${kind}Update(id:$id, ${kind}:$input) { item:${kind} {${selection}} ${errors} }
       }`;
       const first = (await ok(app.token, add, { input: { functionHandle: fn.handle, title: "First", metafields: [config] } })).result.item;

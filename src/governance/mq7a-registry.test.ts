@@ -166,6 +166,7 @@ const MERGE_FIX_ACTIONS: Record<string, string[]> = {
   fnh2: ["cm.function.disable", "cm.function.enable", "cm.function.install"],
   cartTransforms: ["cm.cart_transform.create", "cm.cart_transform.delete"],
   paymentCustomizations: ["cm.payment_customization.create", "cm.payment_customization.update", "cm.payment_customization.delete", "cm.payment_customization.activate"],
+  deliveryCustomizations: ["cm.delivery_customization.create", "cm.delivery_customization.update", "cm.delivery_customization.delete", "cm.delivery_customization.activate"],
   validations: ["cm.validation.create", "cm.validation.update", "cm.validation.delete"],
   // The example loyalty module registers its own actions and topics.
   mod2: ["cm.loyalty.earn", "cm.loyalty.redeem", "cm.loyalty.reverse"],
@@ -176,6 +177,7 @@ const MERGE_FIX_TOPICS: Record<string, string[]> = {
   ret2: ["returns/process"],
   fnh2: ["functions/update"],
   paymentCustomizations: ["payment_customizations/update"],
+  deliveryCustomizations: ["delivery_customizations/update"],
   validations: ["validations/update"],
   mod2: ["loyalty/earned", "loyalty/redeemed", "loyalty/reversed"],
   ntf2: ["notifications/revert", "notifications/update"],
@@ -266,14 +268,14 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     // T2 fulfillment, carrier adjustments & inbound shipments (db/0896) add 8 actions.
     // BACKUPS1 (db/0897) adds the two owner-only store backup actions (create a snapshot, set the schedule).
     // ARCHWAY-APP-V1 (db/0900) adds cm.app.install_source and cm.app.upgrade_source (level 1, owner-only).
-    assert.equal(actions.length, 413);
+    assert.equal(actions.length, 417);
     assert.deepEqual(names(DEFAULT_RULES), actions);
     assert.deepEqual(names(ACTION_ENTRIES), actions);
     assert.deepEqual(executors, actions);
     assert.deepEqual(actions, [...M1V1_ACTIONS, ...MQ6_ACTIONS, ...Object.values(ADMIN_ACTIONS).flat(), ...Object.values(BUSINESS_DOMAINS).flatMap((l) => l.actions), ...Object.values(MERGE_FIX_ACTIONS).flat(), ...TAXCALC_ACTIONS, ...BASE0B_ACTIONS, ...BASE0F_ACTIONS, ...RECON1_ACTIONS, ...CORESUB1_ACTIONS, ...CORESUB3_ACTIONS, ...SUBAPP1_ACTIONS, ...BULKCODE1_ACTIONS, ...THEME_ACTIONS, ...PIXEL_ACTIONS, ...CHECKOUT_LINKS_ACTIONS, ...SEARCH_ACTIONS, ...S2B_ACTIONS, ...S3B1_ACTIONS, ...S3B2_ACTIONS, ...PLATFORM_APP_ACTIONS, "cm.app.install_source", "cm.app.upgrade_source", "cm.giftcard.reissue_code", "cm.shop.domain_remove", "cm.session.console_exchange", ...C24C_ACTIONS, ...D2_ACTIONS, ...MANAGED_SHIPPING_ACTIONS, "cm.privacy.settings_update", "cm.translation.upsert", "cm.translation.delete", "cm.abandoned_checkout.bulk_archive", "cm.abandoned_checkout.update_note", "cm.subscription.billing_cycle_batch", "cm.order.payment_terms", "cm.web_pixel.configure", "cm.market.backup_region_update", "cm.market.set_catalog", "cm.channel.create", "cm.channel.update", "cm.channel.publish", "cm.tax.create_override", "cm.tax.update_override", "cm.tax.delete_override", "cm.order_edit.update_discount", "cm.order_edit.add_shipping_line", "cm.order_edit.update_shipping_line", "cm.order_edit.remove_shipping_line", "cm.fraud.override_evaluation", "cm.landed_cost.waive_gate", "cm.landed_cost.recommit", "cm.orders.capture", "cm.orders.void", "cm.payments.stripe_connect.complete", "cm.payments.stripe_connect.disconnect", "cm.payments.stripe_connect.verify", "cm.finance.dispute_evidence.submit", "cm.payments.stripe_connect.start", "cm.payments.paypal_connect.start", "cm.payments.paypal_connect.complete", "cm.payments.paypal_connect.verify", "cm.payments.paypal_connect.disconnect", "cm.payments.create_routing_rule", "cm.payments.retire_routing_rule", "cm.checkout.create_session", "cm.order.send_status_link", "cm.order.send_payment_reminder", "cm.customer.contact", "cm.customer.request_payment_method_update", "cm.email.suppression_remove", ...DIGITAL_ACTIONS, "cm.waitlist.remove", ...BULK_OPERATION_ACTIONS, ...INVENTORY_SHIPMENT_ACTIONS, ...BACKUP_ACTIONS, ...CATALOG_BATCH_ACTIONS, ...PROFILE_AND_OPTION_ACTIONS, ...MERCHANT_BATCH_ACTIONS].sort());
   });
 
-  test("policy levels: 174 actions at level 1 and 239 at level 2, and the merged article actions keep both lanes' levels", () => {
+  test("policy levels: 174 actions at level 1 and 243 at level 2, and the merged article actions keep both lanes' levels", () => {
     const byLevel: Record<string, number> = {};
     for (const rule of Object.values(DEFAULT_RULES)) byLevel[rule.level] = (byLevel[rule.level] ?? 0) + 1;
     // #35 had 91 at level 1; m1/v1 #63 adds cm.giftcard.reissue_code at level 1; TAXCALC adds cm.order.clear_line_tax_review at level 1 and cm.order_edit.recalculate_tax at level 2.
@@ -293,7 +295,7 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     // Pre-order balance collection (db/0895) is level 2; carrier adjustment (db/0896) is level 1 and the 7 fulfillment/shipment actions are level 2.
     // The two store backup actions (db/0897) are level 1, owner-only, as the custom pixel actions are.
     // ARCHWAY-APP-V1 (db/0900): cm.app.install_source and cm.app.upgrade_source are level 1.
-    assert.deepEqual(byLevel, { 1: 174, 2: 239 });
+    assert.deepEqual(byLevel, { 1: 174, 2: 243 });
     assert.equal(DEFAULT_RULES["cm.finance.dispute_evidence.submit"].level, 1);
     assert.equal(DEFAULT_RULES["cm.payments.stripe_connect.verify"].level, 1);
     assert.equal(DEFAULT_RULES["cm.fraud.override_evaluation"].level, 1);
@@ -479,9 +481,9 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     assert.deepEqual(missing, []);
   });
 
-  test("229 outbox topics, all emitted, each naming only registered actions; none of m1/v1's is lost", () => {
+  test("230 outbox topics, all emitted, each naming only registered actions; none of m1/v1's is lost", () => {
     const topics = names(EVENT_CATALOGUE);
-    assert.equal(topics.length, 229);
+    assert.equal(topics.length, 230);
     assert.deepEqual(topics, [...M1V1_TOPICS, ...MQ6_TOPICS, ...NOTIFICATION_TRIGGER_TOPICS, ...Object.values(ADMIN_TOPICS).flat(), ...Object.values(BUSINESS_DOMAINS).flatMap((l) => l.topics), ...Object.values(MERGE_FIX_TOPICS).flat(), ...TAXCALC_TOPICS, ...BASE0B_TOPICS, ...BASE0F_TOPICS, ...CORESUB1_TOPICS, ...S2B_TOPICS, "shipping_labels/return_purchased", "shipping_labels/carrier_adjustment", "subscription_contracts/expire", "subscription_billing_cycles/skip", "subscription_billing_cycles/unskip", "marketing/sms_opt_in", "shop/domain_remove", ...C24C_TOPICS, ...D2_TOPICS, "product_publications/update", "collection_publications/update", "back_in_stock/notify", "variants/in_stock", ...REDEEM_CODE_TOPICS, "bulk_operations/finish", ...INVENTORY_SHIPMENT_TOPICS, "markets_backup_region/update", "customers/sms_marketing_consent_update"].sort());
     for (const [topic, def] of Object.entries(EVENT_CATALOGUE)) {
       assert.equal(def.status, "emitted", topic);

@@ -256,6 +256,12 @@ pub struct ShippingConfig {
     /// Used when no zone is configured: one flat rate for every destination.
     #[serde(default)]
     pub fallback_flat_minor: Minor,
+    /// Prefer this rate only if it is still offered at the final subtotal.
+    #[serde(default)]
+    pub selected_id: Option<String>,
+    /// Applied after zone matching, including synthetic flat rates and pickup.
+    #[serde(default)]
+    pub hidden_ids: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

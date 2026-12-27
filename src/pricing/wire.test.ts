@@ -154,6 +154,33 @@ test("priceRequest gives the reference's answer: money as bigint, key for key", 
   }
 });
 
+test("both Wasm entry points price the eligible selected rate after hides, caps and gift cards", () => {
+  const rates = [
+    { id: "ground", name: "Ground", kind: "flat" as const, amountMinor: 500n },
+    { id: "rush", name: "Rush", kind: "flat" as const, amountMinor: 1500n },
+  ];
+  for (const [id, hiddenIds, selected, payable] of [
+    ["rush", [], "rush", 2200n],
+    ["rush", ["rush"], "ground", 700n],
+    ["ground", ["ground"], "rush", 2200n],
+    ["stale", [], "ground", 700n],
+    ["rush", ["rush", "ground"], null, 700n],
+  ] as const) {
+    const request: EngineRequest = {
+      currency: "USD", now: 10, lines: [{ id: "a", quantity: 1, unitMinor: 1000n, requiresShipping: true }],
+      shipping: { selectedId: id, hiddenIds, zones: [{ id: "us", countries: ["US"], rates }] },
+      destination: { country: "US" }, giftCards: [{ id: "gc", balanceMinor: 300n }],
+      discounts: [{ id: "free", method: "automatic", class: "shipping", kind: "free_shipping", maxShippingMinor: 700n }],
+    };
+    const result = priceRequest(request);
+    assert.deepEqual(result, oldFromWire(answerFor(JSON.stringify(oldToWire(request)))));
+    assert.equal(result.shipping.selectedId, selected);
+    assert.equal(result.shipping.covered, selected !== null);
+    assert.equal(result.shipping.options.length, rates.length - hiddenIds.length);
+    assert.equal(result.payableMinor, payable);
+  }
+});
+
 test("stored discounts agree with named Rust inputs on eligibility, allocations and malformed fields", () => {
   const offer: Required<EngineDiscount> = {
     id: "sale", title: "Été", method: "code", code: "SUMMER", kind: "fixed_amount", class: "product",

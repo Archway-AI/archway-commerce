@@ -120,7 +120,7 @@ export const LIVE_ZONE_ID = "live";
 /** Live quotes as a zone of flat rates the engine prices like any other, covering the destination's country only. */
 export function liveZone(quotes: readonly RateQuote[], country: string): EngineZone {
   const rates: EngineRate[] = quotes.slice(0, MAX_LIVE_OPTIONS).map((q, i) => ({
-    id: `live:${q.provider}:${q.rateId}`, name: `${q.carrierName} ${q.serviceName}`.trim().slice(0, 120), kind: "flat", amountMinor: BigInt(q.amountMinor), position: i,
+    id: `live:${q.provider}:${q.rateId}`, carrierName: q.carrierName, name: `${q.carrierName} ${q.serviceName}`.trim().slice(0, 120), kind: "flat", amountMinor: BigInt(q.amountMinor), position: i,
   }));
   return { id: LIVE_ZONE_ID, name: "Live carrier rates", position: 0, countries: [country.toUpperCase()], regions: [], rates };
 }

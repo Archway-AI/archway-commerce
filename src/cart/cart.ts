@@ -23,11 +23,11 @@ import { applyCartMarket, rateMemo, shopMarkets, unmatchedCountry, unpackMarkets
 import type { RateMemo } from "../markets/store.ts";
 import { mergeCartMetafields, parseCartMetafields, type CartMetafieldInput } from "./metafields.ts";
 import { functionInputs, transformSnapshot } from "./transforms.ts";
-import { CART_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
 import { priceCart } from "./pricing.ts";
 import type { DiscountRejectionReason, PriceContext, PriceLine } from "./pricing.ts";
 import { lockFailure, lockHolders } from "../customer/holders.ts";
-import { applyPicks, cartDeliveryGroups } from "./delivery-groups.ts";
+import { applyPicks, cartDeliveryGroups, withShippingOption } from "./delivery-groups.ts";
 import { loadCart, loadDiscounts, loadCartItems, loadNewCartItems, saveCart } from "./store.ts";
 import type { CartRow, Line, PricingVariant, Variant } from "./store.ts";
 
@@ -617,11 +617,11 @@ export type CartSnapshot = ReturnType<typeof priceSnapshot<Variant>> & { credent
 export const shopTaxMode = (inputs: Pick<PricingInputs, "taxMode" | "taxExemptCustomerId">): "none" | "stripe_tax" =>
   inputs.taxExemptCustomerId ? "stripe_tax" : inputs.taxMode;
 
-export function applySnapshotDiscountFunctions(orgId: string, snapshot: ReturnType<typeof priceSnapshot>) {
-  return applyDiscountFunctions(functionInputs(orgId, snapshot));
+export function applySnapshotDiscountFunctions(orgId: string, snapshot: ReturnType<typeof priceSnapshot>, locale?: Pick<Ctx, "language" | "country">) {
+  return applyDiscountFunctions({ ...functionInputs(orgId, snapshot), language: locale?.language, country: locale?.country });
 }
 
-async function cartSnapshot(tx: Tx, ctx: Ctx, cart: CartRow, credentials: CartCredentials, now: Date, sessionNow: Date): Promise<CartSnapshot> {
+async function cartSnapshot(tx: Tx, ctx: Ctx, cart: CartRow, credentials: CartCredentials, now: Date, sessionNow: Date, selectedShippingOptionId?: string | null): Promise<CartSnapshot> {
   // Priced in the market that serves the country now, not the one the cart was made in (it may have been disabled since). Saved by the next write.
   // The shop's markets and rates are read once: the market is chosen on them and the same ones price the cart.
   const [shop] = await shopMarkets(tx, ctx.orgId);
@@ -632,7 +632,11 @@ async function cartSnapshot(tx: Tx, ctx: Ctx, cart: CartRow, credentials: CartCr
   const discounts = await loadDiscounts(tx, ctx.orgId, cart.discountCodes);
   const inputs = await loadPricingInputs(tx, ctx.orgId, cart, now, variants.map(v => v.id), sessionNow, { markets, rates });
   const plans = await loadPlans(tx, ctx.orgId, planIdsOf(lines));
-  return { credentials, ...priceSnapshot(cart, lines, new Map(variants.map(v => [v.id, v])), discounts, inputs, now, plans) };
+  // Checkout selections affect the price and Function inputs, while the cart retains its own saved picks.
+  const selection = withShippingOption(cart.selectedDeliveryOptions, selectedShippingOptionId);
+  const pricedCart = selection === cart.selectedDeliveryOptions ? cart : { ...cart, selectedDeliveryOptions: selection };
+  const snapshot = priceSnapshot(pricedCart, lines, new Map(variants.map(v => [v.id, v])), discounts, inputs, now, plans);
+  return { ...snapshot, cart, credentials };
 }
 
 type SetFields = { kind: "set"; fields: CartMetafield[] };
@@ -672,7 +676,7 @@ export async function writeCartMetafields(ctx: Ctx, gid: string, change: SetFiel
   });
 }
 
-export async function readCart(ctx: Ctx, gid: string): Promise<CartSnapshot | null> {
+export async function readCart(ctx: Ctx, gid: string, selectedShippingOptionId?: string | null): Promise<CartSnapshot | null> {
   const credentials = parseCartId(gid);
   if (!credentials) return null;
   const now = new Date();
@@ -681,11 +685,11 @@ export async function readCart(ctx: Ctx, gid: string): Promise<CartSnapshot | nu
     const cart = await loadCart(tx, ctx.orgId, credentials.token, hashKey(credentials.key), false);
     // A paid or expired cart is gone as far as the storefront is concerned, as with Shopify: its cookie then points at nothing and a new cart starts.
     if (!cart || cart.status === "completed" || (cart.expiresAt && cart.expiresAt <= now)) return null;
-    return cartSnapshot(tx, ctx, cart, credentials, now, sessionNow);
+    return cartSnapshot(tx, ctx, cart, credentials, now, sessionNow, selectedShippingOptionId);
   }, { isolationLevel: "repeatable read", accessMode: "read only", orgId: ctx.orgId });
   if (!snapshot || snapshot.inputs.functions.length === 0) return snapshot;
   const transformed = await transformSnapshot(ctx.db, ctx.orgId, snapshot);
-  const { pricing, runs } = await applySnapshotDiscountFunctions(ctx.orgId, transformed);
+  const { pricing, runs } = await applySnapshotDiscountFunctions(ctx.orgId, transformed, ctx);
   await recordFunctionRuns(ctx.db, [...transformed.transformRuns, ...runs]);
   return { ...transformed, credentials, pricing };
 }
@@ -933,8 +937,20 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     if (inputs.revokedGiftCardKeys.size) {
       warnings.push({ code: "PAYMENTS_GIFT_CARDS_UNAVAILABLE", message: giftCardRemovedMessage, target: cartGid(credentials) });
     }
+    const checkRate = change.kind === "deliveryOptions" && inputs.functions.some(fn =>
+      fn.target === DELIVERY_OPTIONS_TRANSFORM_TARGET || fn.target === DELIVERY_CUSTOMIZATION_TARGET);
     if (change.kind === "deliveryOptions") {
-      const picked = applyPicks(cartDeliveryGroups(cart.token, snapshot.pricing, cart.selectedDeliveryOptions), cart.selectedDeliveryOptions, change.selectedDeliveryOptions);
+      const pick = (pricing: typeof snapshot.pricing) => applyPicks(
+        cartDeliveryGroups(cart.token, pricing, cart.selectedDeliveryOptions), cart.selectedDeliveryOptions, change.selectedDeliveryOptions);
+      let picked = pick(snapshot.pricing);
+      if ("error" in picked && checkRate) {
+        // Hiding a shipment can replace split profiles with one whole-order pickup group.
+        // Retry against the buyer's view before validating the proposed cart below.
+        const shown = await applySnapshotDiscountFunctions(orgId, snapshot, ctx);
+        snapshot.transformRuns.push(...shown.runs);
+        picked = pick(shown.pricing);
+        if ("error" in picked) return { kind: "invalidRate" as const, error: picked.error, runs: snapshot.transformRuns };
+      }
       if ("error" in picked) return fail(picked.error);
       cart.selectedDeliveryOptions = picked.selection;
       snapshot.priceContext.deliverySelection = picked.selection;
@@ -954,7 +970,17 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     const addedCode = change.kind === "editDiscount" && !change.remove && !unchanged ? change.code : null;
     // A guest may refuse a proposed cart, but can never prevent the buyer from clearing personal data.
     const validate = change.kind !== "removePersonalData" && inputs.functions.some(fn => fn.target === VALIDATION_TARGET);
-    const priced = validate || addedCode || change.kind === "payment" ? await applySnapshotDiscountFunctions(orgId, snapshot) : null;
+    const priced = validate || checkRate || addedCode || change.kind === "payment"
+      ? await applySnapshotDiscountFunctions(orgId, snapshot, ctx) : null;
+    // A syntactically valid rate can be hidden by a merchant rule on the proposed cart.
+    // Check the final, transformed options before persisting any part of this selection.
+    if (checkRate && priced) {
+      const groups = cartDeliveryGroups(cart.token, priced.pricing, cart.selectedDeliveryOptions);
+      const picked = applyPicks(groups, cart.selectedDeliveryOptions, change.selectedDeliveryOptions);
+      if ("error" in picked) {
+        return { kind: "invalidRate" as const, error: picked.error, runs: [...snapshot.transformRuns, ...priced.runs] };
+      }
+    }
     if (change.kind === "payment") {
       if (!shown.length) return fail(userError(["payment"], "Your cart is empty.", "INVALID_PAYMENT_EMPTY_CART"));
       if (change.payment.amount.currencyCode !== cart.currency) {
@@ -1002,8 +1028,9 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
   if (written === "paid") return writeCart(ctx, { kind: "create", input: { lines: change.kind === "add" ? change.lines : [] } });
   if (written === "missing") return change.kind === "add" ? replaceMissing() : missingCart();
   if (!("kind" in written)) return written;
-  if (written.kind === "refused" || written.kind === "invalid") {
+  if (written.kind === "refused" || written.kind === "invalid" || written.kind === "invalidRate") {
     await recordFunctionRuns(ctx.db, written.runs, { metadataOnly: true });
+    if (written.kind === "invalidRate") return fail(written.error);
     if (written.kind === "invalid") {
       const { validationErrors } = written;
       // The Storefront API uses path segments, while checkout extensions use the original JSON path.
@@ -1015,7 +1042,7 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
 
   let snapshot = written.cart;
   if (written.priced || snapshot.inputs.functions.length > 0) {
-    const { pricing, runs } = written.priced ?? await applySnapshotDiscountFunctions(ctx.orgId, snapshot);
+    const { pricing, runs } = written.priced ?? await applySnapshotDiscountFunctions(ctx.orgId, snapshot, ctx);
     await recordFunctionRuns(ctx.db, [...snapshot.transformRuns, ...runs]);
     snapshot = { ...snapshot, pricing };
   }

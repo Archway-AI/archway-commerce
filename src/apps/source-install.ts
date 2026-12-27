@@ -18,8 +18,8 @@ import {
 } from "../db/schema.ts";
 import { createSubscription, deleteSubscription, type EventsConfig } from "../events/webhooks.ts";
 import { gid } from "../format.ts";
-import { assertPaymentCapacity, functionEvent, lockFunctionActivation, ordinaryFunction, setFunctionEnabled } from "../functions/store.ts";
-import { CART_TRANSFORM_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
+import { assertCustomizationCapacity, functionEvent, lockFunctionActivation, ordinaryFunction, setFunctionEnabled } from "../functions/store.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
 import { PIXEL_LIMIT } from "../pixels/custom.ts";
 import { readCheckoutBlocks, saveCheckoutBlocks } from "../shop/checkout-blocks.ts";
 import { cancelShopRedact, syncCompliance, type ComplianceUrls } from "./compliance.ts";
@@ -148,13 +148,16 @@ async function reconcileAppFunctions(
   if (desired.some(fn => fn.target === VALIDATION_TARGET)) {
     throw new UserError(422, "Cart validations require an explicit deployment and validationCreate.", { field: "functions", code: "INVALID" });
   }
+  if (desired.some(fn => fn.target === DELIVERY_OPTIONS_TRANSFORM_TARGET)) {
+    throw new UserError(422, "App delivery customizations require an explicit deployment and deliveryCustomizationCreate.", { field: "functions", code: "INVALID" });
+  }
   if (desired.some(fn => fn.target === PAYMENT_METHODS_TRANSFORM_TARGET)) {
     throw new UserError(422, "App payment customizations require an explicit deployment and paymentCustomizationCreate.", { field: "functions", code: "INVALID" });
   }
   const desiredHandles = new Set(desired.map((f) => f.handle));
 
   // Lock in the same order as /functions/enable when an upgrade can add active rules.
-  if (opts.enableFunctions || desired.some(fn => fn.target === PAYMENT_CUSTOMIZATION_TARGET)) {
+  if (opts.enableFunctions || desired.some(fn => fn.target === PAYMENT_CUSTOMIZATION_TARGET || fn.target === DELIVERY_CUSTOMIZATION_TARGET)) {
     await lockFunctionActivation(tx, orgId);
   }
   const existingOwned = await tx
@@ -193,20 +196,20 @@ async function reconcileAppFunctions(
     }
   }
 
-  // At the shop limit a swap must work in either manifest order. Release outgoing
-  // payment slots first, then check the incoming ones under the same shop lock.
-  const releasesSlot = (fn: typeof desired[number]) => {
-    const old = ownedByHandle.get(fn.handle);
-    return old?.enabled && old.target === PAYMENT_CUSTOMIZATION_TARGET && fn.target !== PAYMENT_CUSTOMIZATION_TARGET;
-  };
-  const ordered = [...desired.filter(releasesSlot), ...desired.filter(fn => !releasesSlot(fn))];
+  // A pair of enabled handles can trade payment and delivery slots at both limits.
+  // Check the net change per target under the shop lock, then apply every inherited
+  // activation before any optional enable that does its own quota check.
+  const inherited = desired.filter(fn => ownedByHandle.get(fn.handle)?.enabled);
+  for (const target of [PAYMENT_CUSTOMIZATION_TARGET, DELIVERY_CUSTOMIZATION_TARGET] as const) {
+    const before = inherited.filter(fn => ownedByHandle.get(fn.handle)?.target === target).length;
+    const after = inherited.filter(fn => fn.target === target).length;
+    if (after > before) await assertCustomizationCapacity(tx, orgId, target, after - before);
+  }
+
+  const ordered = [...inherited, ...desired.filter(fn => !ownedByHandle.get(fn.handle)?.enabled)];
   for (const fn of ordered) {
     const owned = ownedByHandle.get(fn.handle);
     if (owned) {
-      // An enabled module keeps its state across upgrades, including changes of target.
-      if (owned.enabled && fn.target === PAYMENT_CUSTOMIZATION_TARGET && owned.target !== fn.target) {
-        await assertPaymentCapacity(tx, orgId, 1);
-      }
       const [updated] = await tx
         .update(shopFunctions)
         .set({

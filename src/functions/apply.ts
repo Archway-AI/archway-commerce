@@ -14,6 +14,7 @@ import { customers, functionRuns, redactedEmails } from "../db/schema.ts";
 import type { FunctionDiscountClass, FunctionTarget } from "../db/schema.ts";
 import { gid } from "../format.ts";
 import { LOCAL_RATE_PREFIX } from "../fulfillment/local-delivery.ts";
+import { combinedDeliveryTitle, PROFILES_ZONE_ID, type DeliveryOption } from "../fulfillment/multi-profile.ts";
 import { logger } from "../ops/log.ts";
 import type { VerifiedCustomer } from "../pricing/load.ts";
 import type { PlanRow } from "../subscriptions/plans.ts";
@@ -31,12 +32,13 @@ import {
   validateCartValidationOutput,
   validateDeliveryCustomizationOutput,
   validateDeliveryDiscountOutput,
+  validateDeliveryOptionsTransformOutput,
   validateDiscountFunctionOutput,
   validatePaymentCustomizationOutput,
   validatePaymentMethodsTransformOutput,
 } from "./output.ts";
 import type { CartTransformOperation, CartValidationError, CustomizationOperation } from "./output.ts";
-import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "./targets.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "./targets.ts";
 
 export type { BuyerJourneyStep, CartTransformOperation, CartValidationError };
 
@@ -54,12 +56,14 @@ export type EnabledDiscountFunction = {
   configuration: unknown | null;
   cartTransform?: FunctionInputContext["cartTransform"];
   paymentCustomization?: FunctionInputContext["paymentCustomization"];
+  deliveryCustomization?: FunctionInputContext["deliveryCustomization"];
   validation?: FunctionInputContext["validation"];
 };
 
 export type PendingFunctionRun = {
   orgId: string;
   paymentCustomizationId?: string;
+  deliveryCustomizationId?: string;
   validationId?: string;
   functionId: string;
   target: string;
@@ -97,6 +101,8 @@ export type ApplyDiscountFunctionsParams = {
   /** The shop's IANA time zone (`shops.iana_timezone`); defaults to UTC. */
   shopTimeZone?: string | null;
   shopDomain?: string | null;
+  language?: string | null;
+  country?: string | null;
   /** Execution limits over the cart's own (tests only: a short timeout). */
   exec?: Partial<ExecutionLimits>;
 };
@@ -143,6 +149,7 @@ async function runFunction<T>(
     orgId: scope.orgId, functionId: fn.id, target: fn.target, errorCode: null, errorMessage: null, fuelUsed: 0n,
     fuelLimit: BigInt(limits.instructionLimit), memoryBytes: 0n, durationMs: 0, inputJson: null, outputJson: null, logs: "", cartId: scope.cartId,
     ...(fn.paymentCustomization ? { paymentCustomizationId: fn.paymentCustomization.id } : {}),
+    ...(fn.deliveryCustomization ? { deliveryCustomizationId: fn.deliveryCustomization.id } : {}),
     ...(fn.validation ? { validationId: fn.validation.id } : {}),
     ...fields,
   });
@@ -234,35 +241,72 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
   };
   const ship = pricing.engine.shipping;
   const address = cart.deliveryAddress ?? null;
-  const deliveryGroups: FunctionDeliveryGroup[] = ship.required ? [{
-    id: deliveryGroupGid(cart.token),
-    address: address && {
-      address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null, provinceCode: address.provinceCode ?? null,
-      countryCode: address.countryCode, zip: address.zip ?? null, company: address.company ?? null, phone: address.phone ?? null,
-      firstName: address.firstName ?? null, lastName: address.lastName ?? null,
-    },
-    options: ship.options.map((o) => ({
-      handle: o.id, title: o.title, costMinor: o.amountMinor,
-      methodType: o.kind === "pickup" ? "PICK_UP" : o.id.startsWith(LOCAL_RATE_PREFIX) ? "LOCAL" : "SHIPPING",
-    })),
-    selectedHandle: ship.selectedId,
+  const destination = address && {
+    address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null, provinceCode: address.provinceCode ?? null,
+    countryCode: address.countryCode, zip: address.zip ?? null, company: address.company ?? null, phone: address.phone ?? null,
+    firstName: address.firstName ?? null, lastName: address.lastName ?? null,
+  };
+  const asOption = (o: DeliveryOption): FunctionDeliveryGroup["options"][number] => ({
+    handle: o.id, title: o.title, costMinor: o.amountMinor,
+    methodType: o.id.startsWith(LOCAL_RATE_PREFIX) ? "LOCAL" : o.kind === "pickup" ? "PICK_UP" : "SHIPPING",
+  });
+  const flatGroups: FunctionDeliveryGroup[] = ship.required ? [{
+    id: deliveryGroupGid(cart.token), address: destination, options: ship.options.map(asOption), selectedHandle: ship.selectedId,
   }] : [];
+  // The engine charges split shipments as one combined rate. Registered apps address the
+  // actual per-profile handles. Legacy delivery discounts still name the combined rate.
+  const groupsForCheckout = (): FunctionDeliveryGroup[] => {
+    const shippable = lines.filter((line) => line.variant.requiresShipping);
+    if (!pricing.deliveryGroups) return flatGroups.map((group) => ({ ...group, cartLines: shippable }));
+    const byId = new Map(entries.map((entry, i) => [entry.line.id, lines[i]]));
+    const groups: FunctionDeliveryGroup[] = pricing.deliveryGroups.map((group) => ({
+      id: deliveryGroupGid(`${cart.token}-${group.key}`), address: destination,
+      cartLines: group.lineIds.flatMap((id) => byId.get(id) ?? []),
+      options: group.options.map(asOption), selectedHandle: ship.selectedId?.startsWith(`${PROFILES_ZONE_ID}:`) ? group.selectedId : null,
+    }));
+    // A pickup or local delivery can replace the whole shipped order.
+    const alternatives = ship.options.filter((option) => !option.id.startsWith(PROFILES_ZONE_ID + ":"));
+    if (alternatives.length) groups.push({
+      id: deliveryGroupGid(cart.token), address: destination, cartLines: shippable,
+      options: alternatives.map(asOption), selectedHandle: alternatives.find((o) => o.id === ship.selectedId)?.id ?? null,
+    });
+    return groups;
+  };
+  let checkoutGroups: FunctionDeliveryGroup[] | undefined;
   const context = (fn: EnabledDiscountFunction): FunctionInputContext => ({
     currency: cart.currency,
     presentmentCurrencyRate: params.presentmentCurrencyRate,
     subtotalMinor: pricing.subtotalMinor,
     lines,
-    deliveryGroups: ship.options.length || fn.target === VALIDATION_TARGET ? deliveryGroups : [],
+    deliveryGroups: fn.deliveryCustomization || fn.paymentCustomization || fn.validation
+      ? (checkoutGroups ??= groupsForCheckout()) : ship.options.length ? flatGroups : [],
     billingAddress: cart.billingAddress,
     attributes: cart.attributes,
     buyerIdentity,
     enteredDiscountCodes: pricing.discountCodes.flatMap((c) => (c.applicable ? [{ code: c.code, rejectable: true }] : [])),
     shopTimeZone: params.shopTimeZone || "UTC",
     cartTransform: fn.cartTransform,
+    deliveryCustomization: fn.deliveryCustomization,
     paymentCustomization: fn.paymentCustomization,
     validation: fn.validation,
     discount: { discountClasses: fn.discountClasses, configuration: fn.configuration },
     now: params.priceContext.now ?? new Date(),
+  });
+  // Delivery and validation functions see checkout contact details, which can differ
+  // from the verified customer's profile. The per-installation scope check runs next.
+  const checkoutContext = (fn: EnabledDiscountFunction, totalMinor = pricing.engine.totalMinor): FunctionInputContext => ({
+    ...context(fn),
+    language: params.language,
+    country: params.country,
+    cartMetafields: cart.cartMetafields,
+    buyerIdentity: {
+      ...buyerIdentity,
+      email: cart.buyerEmail ?? buyerIdentity.email,
+      phone: cart.buyerPhone ?? buyerIdentity.phone,
+    },
+    subtotalMinor: pricing.lineLevelSubtotalMinor,
+    totalMinor,
+    taxMinor: pricing.engine.tax.pending ? null : pricing.engine.taxMinor,
   });
   // Internal erasure markers are independent of the fields an app may receive in its guest input.
   const withBuyer = (runs: PendingFunctionRun[]) => {
@@ -272,7 +316,7 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
     }
     return runs;
   };
-  return { context, withBuyer };
+  return { context, checkoutContext, withBuyer };
 }
 
 /** Transforms run in activation order against the same pre-discount costs. Apply winners only after all apps have returned. */
@@ -304,24 +348,24 @@ export async function applyCartTransforms(
   return { operations: resolveCartTransforms(operations), runs: input.withBuyer(runs), blocked };
 }
 
-type Shipping = NonNullable<PriceContext["shipping"]>;
-
-/** The shop's shipping without the rates named in `hidden`. A function can only take rates away, never add or reprice one. */
-function withoutRates(shipping: Shipping, hidden: ReadonlySet<string>): Shipping {
-  return {
-    ...shipping,
-    ...(shipping.zones ? { zones: shipping.zones.map((z) => ({ ...z, rates: z.rates.filter((r) => !hidden.has(r.id)) })) } : {}),
-    ...(shipping.pickup ? { pickup: shipping.pickup.filter((r) => !hidden.has(r.id)) } : {}),
-  };
+/** The checkout always identifies the carrier even when a function supplies a new title. */
+function carrierTitle(title: string, carrier?: string): string {
+  const name = carrier?.trim();
+  if (!name) return title;
+  if ((title + " ").toLowerCase().startsWith(name.toLowerCase() + " ")) return name + title.slice(name.length);
+  return name + " " + title;
 }
 
-/** Renames and moves the priced delivery options, and drops any hidden one that is not the selected one. Never changes a price. */
+/** Presentation changes never change a selected handle or select a more expensive default. */
 function customizeOptions(pricing: CartPricing, ops: readonly CustomizationOperation[]): CartPricing {
   if (ops.length === 0) return pricing;
+  const customize = <T extends DeliveryOption>(options: readonly T[]) =>
+    applyCustomizations(options, ops, (o) => o.id, (o, title) => ({ ...o, title }));
   const ship = pricing.engine.shipping;
-  const kept = ops.filter((op) => !(op.kind === "hide" && op.ref === ship.selectedId));
-  const options = applyCustomizations(ship.options, kept, (o) => o.id, (o, title) => ({ ...o, title }));
-  return { ...pricing, engine: { ...pricing.engine, shipping: { ...ship, options } } };
+  const deliveryGroups = pricing.deliveryGroups?.map((g) => ({ ...g, options: customize(g.options) }));
+  const options = customize(deliveryGroups ? ship.options.map((o) =>
+    o.id.startsWith(PROFILES_ZONE_ID + ":") ? { ...o, title: combinedDeliveryTitle(deliveryGroups) } : o) : ship.options);
+  return { ...pricing, ...(deliveryGroups ? { deliveryGroups } : {}), engine: { ...pricing.engine, shipping: { ...ship, options } } };
 }
 
 /**
@@ -345,24 +389,46 @@ export async function applyDiscountFunctions(
   let priceContext: PriceContext = { ...params.priceContext, now };
   let input = cartInput(params, basePricing);
 
-  // 1. Delivery customizations see the shop's options. A hide takes the rate out before anything is priced, so the default option and
-  //    the totals are those of the options left; one that would leave no option at all is ignored, so a function cannot stop checkout.
+  // 1. All registrations see the same quote. Reprice once with the union of valid hides,
+  // before running any discount against shipping. Moves and names are presentation only.
   const deliveryOps: CustomizationOperation[] = [];
-  const customizations = pricingFunctions.filter((fn) => fn.target === DELIVERY_CUSTOMIZATION_TARGET);
+  const customizations = pricingFunctions.filter((fn) => fn.target === DELIVERY_CUSTOMIZATION_TARGET
+    || (fn.target === DELIVERY_OPTIONS_TRANSFORM_TARGET && fn.deliveryCustomization));
   if (customizations.length && basePricing.engine.shipping.options.length) {
-    for (const fn of customizations) {
-      const { run, result } = await runFunction(fn, input.context(fn), scope, validateDeliveryCustomizationOutput);
-      runs.push(run);
-      if (result) deliveryOps.push(...result);
+    const legacyOffered = new Set(basePricing.engine.shipping.options.map((o) => o.id));
+    let appOffered: Set<string> | undefined;
+    const legacyHides = new Set<string>();
+    const hidden = new Set(priceContext.hiddenDeliveryOptionIds);
+    const carriers = new Map<string, string>();
+    for (const zone of priceContext.shipping?.zones ?? []) {
+      for (const rate of zone.rates) if (rate.carrierName) carriers.set(rate.id, rate.carrierName);
     }
-    const offered = basePricing.engine.shipping.options.map((o) => o.id);
-    const hidden = new Set(deliveryOps.flatMap((op) => (op.kind === "hide" && offered.includes(op.ref) ? [op.ref] : [])));
-    if (hidden.size && priceContext.shipping && offered.some((id) => !hidden.has(id))) {
-      priceContext = { ...priceContext, shipping: withoutRates(priceContext.shipping, hidden) };
+    for (const fn of customizations) {
+      const current = fn.target === DELIVERY_OPTIONS_TRANSFORM_TARGET;
+      const ctx = current ? input.checkoutContext(fn) : input.context(fn);
+      const offered = current
+        ? (appOffered ??= new Set(ctx.deliveryGroups?.flatMap(group => group.options.map(o => o.handle))))
+        : legacyOffered;
+      const { run, result } = await runFunction(fn, ctx, scope, current
+        ? (out) => validateDeliveryOptionsTransformOutput(out, offered)
+        : validateDeliveryCustomizationOutput);
+      runs.push(run);
+      for (const op of result ?? []) {
+        if (!offered.has(op.ref)) continue;
+        if (op.kind === "hide") (current ? hidden : legacyHides).add(op.ref);
+        else if (current && op.kind === "rename") deliveryOps.push({ ...op, title: carrierTitle(op.title, carriers.get(op.ref)) });
+        else deliveryOps.push(op);
+      }
+    }
+    // Legacy merchant functions historically leave at least one method available.
+    // Their fail-open rule must never restore a rate hidden by an app.
+    if ([...legacyOffered].some(id => !legacyHides.has(id) && !hidden.has(id))) {
+      for (const id of legacyHides) hidden.add(id);
+    }
+    if (hidden.size) {
+      priceContext = { ...priceContext, hiddenDeliveryOptionIds: hidden };
       basePricing = priceCart(priceLines, discounts, cart.currency, priceContext);
       input = cartInput(params, basePricing);
-    } else if (hidden.size) {
-      for (let i = deliveryOps.length - 1; i >= 0; i--) if (deliveryOps[i].kind === "hide") deliveryOps.splice(i, 1);
     }
   }
 
@@ -460,8 +526,6 @@ export async function applyPaymentCustomizations(
 
 export type ApplyCartValidationsParams = Omit<ApplyPaymentCustomizationsParams, "methods" | "appMethods"> & {
   step: BuyerJourneyStep;
-  language?: string | null;
-  country?: string | null;
 };
 
 /** A successful run may reject the cart. A failed run only blocks when the registration opted in. */
@@ -477,22 +541,8 @@ export async function applyCartValidations(
   const errors: CartValidationError[] = [];
   const runs: PendingFunctionRun[] = [];
   for (const fn of validations) {
-    const ctx = input.context(fn);
-    const { run, result } = await runFunction(fn, {
-      ...ctx,
-      step,
-      language: params.language,
-      country: params.country,
-      cartMetafields: cart.cartMetafields,
-      buyerIdentity: {
-        ...ctx.buyerIdentity,
-        email: cart.buyerEmail ?? ctx.buyerIdentity.email,
-        phone: cart.buyerPhone ?? ctx.buyerIdentity.phone,
-      },
-      subtotalMinor: pricing.lineLevelSubtotalMinor,
-      totalMinor: params.checkoutTotalMinor ?? pricing.engine.totalMinor,
-      taxMinor: pricing.engine.tax.pending ? null : pricing.engine.taxMinor,
-    }, scope, validateCartValidationOutput);
+    const ctx = input.checkoutContext(fn, params.checkoutTotalMinor);
+    const { run, result } = await runFunction(fn, { ...ctx, step }, scope, validateCartValidationOutput);
     runs.push(run);
     if (result !== null) errors.push(...result);
     else if (fn.validation?.blockOnFailure) {
@@ -541,6 +591,7 @@ export async function recordFunctionRuns(
         orgId: run.orgId,
         functionId: run.functionId,
         paymentCustomizationId: run.paymentCustomizationId ?? null,
+        deliveryCustomizationId: run.deliveryCustomizationId ?? null,
         validationId: run.validationId ?? null,
         target: run.target,
         status: run.status,

@@ -36,7 +36,7 @@ import { quoteFingerprint, ownShippingCovers, checkoutQuoteInputs } from "./live
 import type { LiveQuote } from "./live-quote.ts";
 import { agentCheckouts, carts, checkouts, customerTokens, customers, inventoryLevels, inventoryReservations } from "../db/schema.ts";
 import type { AgentSource, Attribute, DeliveryAddress, DeliverySelection, OrderLineComponent, Shipment, ShippingOffer } from "../db/schema.ts";
-import { ONE_GROUP } from "../cart/delivery-groups.ts";
+import { ONE_GROUP, withShippingOption } from "../cart/delivery-groups.ts";
 import type { CartPricing } from "../cart/pricing.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
 import type { DiscountRow } from "../pricing/load.ts";
@@ -174,6 +174,8 @@ export type Created = {
   shipping: boolean;
   /** The rates offered, the selected one first. Empty when nothing ships. */
   offer: ShippingOffer | null;
+  /** Wallets can show the merchant's order while the payment offer keeps the charged option first. */
+  deliveryOptionOrder?: string[];
   /**
    * The payment methods as the shop's payment customization functions left them (hidden ones dropped, renamed, in their order), or
    * absent when the shop has none. Each provider's page offers its own methods in this order (src/checkout/payment-methods.ts).
@@ -583,7 +585,15 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   // renewal's order records its shop-currency amounts at the rate of its invoice's date (subscriptions/webhooks.ts renewalTerms).
   // The page's picks of a rate per shipment price this checkout; the cart keeps its own.
   const picks: DeliverySelection | null = opts.shipmentRates ? { ...cart.selectedDeliveryOptions, ...opts.shipmentRates } : cart.selectedDeliveryOptions;
-  const pricedCart = picks === cart.selectedDeliveryOptions ? cart : { ...cart, selectedDeliveryOptions: picks };
+  // The cart's newest live agent session (checkoutPolicy), unless the caller is that agent.
+  const agentRow = !opts.agentSource && policy.agent ? unpackRow(AGENT_FIELDS, policy.agent) : undefined;
+  const agentSource = opts.agentSource ?? agentRow?.protocol ?? null;
+  const agentProfileUrl = opts.agentProfileUrl ?? agentRow?.agentProfileUrl ?? null;
+  const chosenShippingId = opts.express?.rateId ?? (plans.size ? opts.subscriptionShippingRateId : null) ?? opts.selectedShippingOptionId ?? agentRow?.selectedShippingOptionId
+    ?? picks?.[ONE_GROUP] ?? null;
+  // Price the rate the buyer requested, including rate-specific discounts and gift card tender.
+  const selections = withShippingOption(picks, chosenShippingId);
+  const pricedCart = selections === cart.selectedDeliveryOptions ? cart : { ...cart, selectedDeliveryOptions: selections };
   const baseSnapshot = await transformSnapshot(tx, orgId, priceSnapshot(pricedCart, lines, byId, discounts, inputs, now, loaded));
   pendingRuns?.push(...baseSnapshot.transformRuns);
   if (baseSnapshot.transformBlocked) throw new CheckoutRefused("unavailable", "A cart transformation failed. Review your cart and try again.");
@@ -602,7 +612,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   const { entries } = baseSnapshot;
   let pricing = baseSnapshot.pricing;
   if (inputs.functions.length > 0) {
-    const appliedFunctions = await applySnapshotDiscountFunctions(orgId, baseSnapshot);
+    const appliedFunctions = await applySnapshotDiscountFunctions(orgId, baseSnapshot, opts.storefrontFree);
     pendingRuns?.push(...appliedFunctions.runs);
     pricing = appliedFunctions.pricing;
   }
@@ -619,7 +629,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   if (pricing.giftCardMinor > 0n && deferred) throw new CheckoutRefused("unavailable", "Gift cards cannot pay for a pre-order. Remove the gift card from your cart to continue.");
   // Every discount that took something off: a code or an automatic one. Only codes are counted against a usage limit.
   // Each one's stored row is the one read to price it (a function's discount has none), in the order of the shop's rows (org_id, id).
-  const applied = pricing.applications.filter((a) => a.applicable && a.id);
+  const applied = pricing.applications.filter((a) => a.applicable && a.id && (a.class !== "shipping" || a.shippingAmountMinor > 0n));
   const appliedIds = new Set(applied.map((a) => a.id!));
   const appliedRows = [...discountRows.values()].filter((r) => appliedIds.has(r.id)).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const rowById = new Map(appliedRows.map((r) => [r.id, r]));
@@ -679,12 +689,6 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     };
   });
 
-  // The cart's newest live agent session (checkoutPolicy), unless the caller is that agent.
-  const agentRow = !opts.agentSource && policy.agent ? unpackRow(AGENT_FIELDS, policy.agent) : undefined;
-  const agentSource = opts.agentSource ?? agentRow?.protocol ?? null;
-  const agentProfileUrl = opts.agentProfileUrl ?? agentRow?.agentProfileUrl ?? null;
-  const chosenShippingId = opts.express?.rateId ?? (plans.size ? opts.subscriptionShippingRateId : null) ?? opts.selectedShippingOptionId ?? agentRow?.selectedShippingOptionId
-    ?? picks?.[ONE_GROUP] ?? null;
 
   const ship = pricing.engine.shipping;
   const shipping = ship.required;
@@ -806,6 +810,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       captureMethod, ...landed, ...(tipping?.tippingEnabled && { tipping, tipMinor }), ...(policy.fraudRoute && { fraudProvider: policy.fraudRoute.provider }), kind: "created", taxRoute, orgId, cartId: cart.id, checkoutId, currency: cart.currency, buyerEmail: cart.buyerEmail,
       shippingPhone, formSettings: { emailMarketingLabel, emailMarketingPreselectCountries, fullNameRequirement, companyField, addressLine2Field },
       subtotalMinor: pricing.subtotalMinor, discountMinor: pricing.discountMinor, shippingMinor, totalMinor, discountCodes: codeRows.map((r) => r.code),
+      ...(opts.express && inputs.functions.some((fn) => fn.deliveryCustomization) && { deliveryOptionOrder: ship.options.map((o) => o.id) }),
       shipping, offer, shipTo, giftCards: inputs.giftCards, attributes: cart.attributes,
       ...(storeCreditCustomerId && storeCreditAvailableMinor > 0n ? { storeCreditCustomerId, storeCreditAvailableMinor, useStoreCredit } : {}),
       giftCardLinesMinor: sumMinor(entries.flatMap(({ line, variant }) => (variant.isGiftCard ? [pricing.lines.find((l) => l.id === line.id)!.totalMinor] : []))),
@@ -815,17 +820,12 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   }
   // Only the final route can tell an app which instruments and placements it can customize.
   // A preview uses the requested provider but does not persist the checkout or run logs.
-  // Express and agent checkouts may choose a different rate from the one saved on the cart.
-  const selectedId = offer?.options[0]?.id;
-  const checkoutPricing = selectedId && selectedId !== ship.selectedId
-    ? { ...pricing, engine: { ...pricing.engine, shipping: { ...ship, selectedId } } }
-    : pricing;
   async function validateCheckout(checkoutTotalMinor: bigint) {
     if (!inputs.functions.some(fn => fn.validation)) return;
     // Previews can be retried. Recheck the locked, repriced cart at the final handoff
     // before starting a payment, even when the buyer skipped the interactive flow.
     const { errors, runs } = await applyCartValidations({
-      ...functionInputs(orgId, baseSnapshot), pricing: checkoutPricing, checkoutTotalMinor,
+      ...functionInputs(orgId, baseSnapshot), pricing, checkoutTotalMinor,
       step: opts.storefrontFree?.step ?? (opts.preview ? "CHECKOUT_INTERACTION" : "CHECKOUT_COMPLETION"),
       language: opts.storefrontFree?.language, country: opts.storefrontFree?.country,
     });
@@ -836,7 +836,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!inputs.functions.length) return;
     const registered = inputs.functions.some(fn => fn.paymentCustomization);
     const customized = await applyPaymentCustomizations({
-      orgId, cart, entries, pricing: checkoutPricing, priceContext: baseSnapshot.priceContext, functions: inputs.functions, verifiedCustomer: inputs.verifiedCustomer,
+      orgId, cart, entries, pricing, priceContext: baseSnapshot.priceContext, functions: inputs.functions, verifiedCustomer: inputs.verifiedCustomer,
       presentmentCurrencyRate: inputs.presentment?.rateText ?? "1.0", shopTimeZone: inputs.shopTimeZone,
       checkoutTotalMinor: priced.totalMinor,
       appMethods: registered ? providerMethods(provider, priced.currency, priced.shopCountry, captureMethod, opts.paypalWallets, opts.express?.wallets) : undefined,

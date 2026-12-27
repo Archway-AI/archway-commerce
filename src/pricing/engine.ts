@@ -64,6 +64,8 @@ export type EngineDiscount = {
 
 export type EngineRate = {
   id: string;
+  /** Original carrier name retained for delivery option renames. */
+  carrierName?: string;
   name: string;
   kind: RateKind;
   amountMinor: bigint;
@@ -92,6 +94,9 @@ export type EngineRequest = {
   destination?: { country: string; region?: string | null } | null;
   shipping?: {
     zones?: EngineZone[]; pickup?: EngineRate[]; fallbackFlatMinor?: bigint;
+    /** Honor the buyer's choice only if it still qualifies after pricing. */
+    selectedId?: string;
+    hiddenIds?: readonly string[];
     /** db/0831: product id -> custom shipping profile id, for the cart's products in one; absent when none is. Read by src/fulfillment/multi-profile.ts, never sent to the engine. */
     productProfiles?: Record<string, string>;
   } | null;

@@ -29,6 +29,7 @@ test("each entry carries the level, moves_money and a params schema that is an o
     // Actions exposed through Admin GraphQL only.
     else if (name === "cm.cart_transform.create" || name === "cm.cart_transform.delete"
       || name.startsWith("cm.payment_customization.")
+      || name.startsWith("cm.delivery_customization.")
       || name.startsWith("cm.validation.")
       || name === "cm.return.remove" || name === "cm.return.process" || name === "cm.return.dispose" || name === "cm.return.delivery_create" || name === "cm.return.delivery_update"
       || name === "cm.subscription.billing_cycle_batch" || name === "cm.order.payment_terms" || name === "cm.web_pixel.configure" || name === "cm.app.webhook_subscribe" || name === "cm.app.webhook_unsubscribe" || name === "cm.app.webhook_update"

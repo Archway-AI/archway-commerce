@@ -147,6 +147,9 @@ async function cartFor(db: Db, orgId: string, body: Record<string, unknown>, cou
 
 function totals(checkout: Created) {
   const shippingOptions = checkout.offer?.options.map(({ id, title, amountMinor }) => ({ id, title, amountMinor })) ?? [];
+  const selectedShippingOptionId = shippingOptions[0]?.id ?? null;
+  const order = checkout.deliveryOptionOrder;
+  if (order) shippingOptions.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
   return {
     ...(checkout.tipping && { tipMinor: String(checkout.tipMinor ?? 0n) }),
     currency: checkout.currency, subtotalMinor: String(checkout.subtotalMinor), discountMinor: String(checkout.discountMinor),
@@ -154,7 +157,7 @@ function totals(checkout: Created) {
     dutyMinor: String(checkout.dutyMinor ?? 0n), importTaxMinor: String(checkout.importTaxMinor ?? 0n),
     customsFeeMinor: String(checkout.customsFeeMinor ?? 0n), giftCardMinor: String(checkout.giftCardMinor ?? 0n),
     totalMinor: String(subtractMinor(checkout.estimatedTotalMinor ?? checkout.totalMinor, checkout.giftCardMinor ?? 0n)), taxesIncluded: !!checkout.taxesIncluded,
-    shippingOptions, selectedShippingOptionId: shippingOptions[0]?.id ?? null,
+    shippingOptions, selectedShippingOptionId,
   };
 }
 

@@ -19,7 +19,7 @@ import type { CheckoutPaymentMethod } from "../checkout/payment-methods.ts";
 import type { MailingAddress } from "../orders/address.ts";
 import { inboundGid, fractionDigits } from "../format.ts";
 import { MAX_CONFIGURATION_BYTES, MAX_QUERY_BYTES, MAX_QUERY_COST } from "./limits.ts";
-import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "./targets.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "./targets.ts";
 
 export type { FunctionDiscountClass };
 
@@ -61,7 +61,7 @@ export type FunctionDeliveryOption = {
   methodType: "SHIPPING" | "PICK_UP" | "LOCAL";
 };
 
-/** The cart's one delivery group: every line that ships, to the cart's delivery address. */
+/** A shippable set of lines, their destination, and the rates available for that group. */
 export type FunctionDeliveryGroup = {
   id: string;
   address: {
@@ -69,6 +69,7 @@ export type FunctionDeliveryGroup = {
     countryCode: string | null; zip: string | null; company: string | null; phone: string | null;
     firstName?: string | null; lastName?: string | null;
   } | null;
+  cartLines?: FunctionInputLine[];
   options: FunctionDeliveryOption[];
   selectedHandle: string | null;
 };
@@ -115,6 +116,7 @@ export type FunctionInputContext = {
   /** The shop's IANA time zone, which decides the date a function sees in `shop.localTime`. */
   shopTimeZone: string;
   cartTransform?: FunctionRegistration & { blockOnFailure: boolean };
+  deliveryCustomization?: FunctionRegistration;
   paymentCustomization?: FunctionRegistration;
   validation?: FunctionRegistration & { blockOnFailure: boolean };
   step?: BuyerJourneyStep;
@@ -160,6 +162,11 @@ const QUERY_FIELDS: Record<FunctionTarget, string> = {
     shop: Shop!
     presentmentCurrencyRate: Decimal!
     enteredDiscountCodes: [EnteredDiscountCode!]!`,
+  [DELIVERY_OPTIONS_TRANSFORM_TARGET]: `cart: Cart!
+    deliveryCustomization: DeliveryCustomization!
+    localization: Localization
+    shop: Shop!
+    presentmentCurrencyRate: Decimal!`,
   [DELIVERY_CUSTOMIZATION_TARGET]: `cart: Cart!
     deliveryCustomization: DeliveryCustomization!
     shop: Shop!
@@ -177,6 +184,28 @@ const QUERY_FIELDS: Record<FunctionTarget, string> = {
 };
 
 const VALIDATION_TYPES_SDL = /* GraphQL */ `
+  type BuyerJourney {
+    step: BuyerJourneyStep
+  }
+  enum BuyerJourneyStep { ${BUYER_JOURNEY_STEPS.join(" ")} }
+  type Validation {
+    metafield(namespace: String, key: String!): Metafield
+  }
+`;
+
+const DELIVERY_TYPES_SDL = /* GraphQL */ `
+  extend type ProductVariant {
+    inAnyCollection(ids: [ID!]! = []): Boolean!
+    inCollections(ids: [ID!]! = []): [CollectionMembership!]!
+  }
+  enum CartDeliveryGroupType { ONE_TIME_PURCHASE SUBSCRIPTION }
+  extend type CartDeliveryGroup {
+    cartLines: [CartLine!]!
+    groupType: CartDeliveryGroupType!
+  }
+`;
+
+const CONTEXT_TYPES_SDL = /* GraphQL */ `
   scalar LanguageCode
   scalar CountryCode
   type Language { isoCode: LanguageCode! }
@@ -184,13 +213,6 @@ const VALIDATION_TYPES_SDL = /* GraphQL */ `
   type Localization {
     language: Language
     country: Country
-  }
-  type BuyerJourney {
-    step: BuyerJourneyStep
-  }
-  enum BuyerJourneyStep { ${BUYER_JOURNEY_STEPS.join(" ")} }
-  type Validation {
-    metafield(namespace: String, key: String!): Metafield
   }
   extend type Cart {
     metafield(namespace: String, key: String!): Metafield
@@ -542,6 +564,16 @@ function resolveMetafield(
 type InputProduct = FunctionInputLine["variant"]["product"];
 type InputCustomer = NonNullable<FunctionInputContext["buyerIdentity"]["customer"]>;
 
+// Each variant inherits the memberships of its product in the cart's catalog snapshot.
+type CollectionOwner = InputProduct | FunctionInputLine["variant"];
+const collectionIdsOf = (owner: CollectionOwner) => "product" in owner ? owner.product.collectionIds : owner.collectionIds;
+const collectionFields = {
+  inAnyCollection: (owner: CollectionOwner, args: { ids: string[] }) =>
+    args.ids.some((id) => matchesCollectionId(collectionIdsOf(owner), id)),
+  inCollections: (owner: CollectionOwner, args: { ids: string[] }) =>
+    args.ids.map((id) => ({ collectionId: inboundGid(id), isMember: matchesCollectionId(collectionIdsOf(owner), id) })),
+};
+
 const configurationMetafield = (
   owner: FunctionInputContext["discount"],
   args: { namespace?: string | null; key: string },
@@ -574,13 +606,16 @@ function registrationMetafield(
 function buildInputSchema(target: FunctionTarget): GraphQLSchema {
   const payment = target === PAYMENT_METHODS_TRANSFORM_TARGET;
   const validation = target === VALIDATION_TARGET;
-  const checkout = payment || validation;
-  const queryType = validation ? "Input" : "Query";
+  const delivery = target === DELIVERY_OPTIONS_TRANSFORM_TARGET;
+  const checkout = payment || validation || delivery;
+  const queryType = validation || delivery ? "Input" : "Query";
   const schema = buildSchema(`
     ${INPUT_TYPES_SDL}
     ${checkout || target === CART_TRANSFORM_TARGET ? TRANSFORM_TYPES_SDL : ""}
     ${checkout ? CHECKOUT_COST_SDL : ""}
     ${payment ? PAYMENT_TYPES_SDL : ""}
+    ${delivery ? DELIVERY_TYPES_SDL : ""}
+    ${validation || delivery ? CONTEXT_TYPES_SDL : ""}
     ${validation ? VALIDATION_TYPES_SDL : ""}
     schema { query: ${queryType} }
     type ${queryType} {
@@ -603,7 +638,7 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
       cart: (_src, _args, ctx) => ctx,
       cartTransform: (_src, _args, ctx) => ctx.cartTransform ?? {},
       discount: (_src, _args, ctx) => ctx.discount,
-      deliveryCustomization: (_src, _args, ctx) => ctx.discount,
+      deliveryCustomization: (_src, _args, ctx) => delivery ? ctx.deliveryCustomization ?? {} : ctx.discount,
       paymentCustomization: (_src, _args, ctx) => payment ? ctx.paymentCustomization ?? {} : ctx.discount,
       paymentMethods: (_src, _args, ctx) => ctx.paymentMethods ?? [],
       shop: (_src, _args, ctx) => ({ localTime: { date: localDate(ctx.now, ctx.shopTimeZone) } }),
@@ -615,6 +650,9 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
       deliveryGroups: (cart: FunctionInputContext) => (cart.deliveryGroups ?? []).map((group) => ({
         id: group.id,
         deliveryAddress: group.address,
+        cartLines: group.cartLines,
+        // These are the initial checkout shipments. Recurring subscription orders run separately.
+        groupType: "ONE_TIME_PURCHASE",
         deliveryOptions: group.options.map((o) => deliveryOption(o, cart.currency)),
         selectedDeliveryOption: (() => {
           const selected = group.options.find((o) => o.handle === group.selectedHandle);
@@ -640,10 +678,7 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
       attribute: (line: FunctionInputLine, args: { key: string }) => findAttribute(line.attributes, args.key),
     },
     Product: {
-      inAnyCollection: (product: InputProduct, args: { ids: string[] }) =>
-        args.ids.some((id) => matchesCollectionId(product.collectionIds, id)),
-      inCollections: (product: InputProduct, args: { ids: string[] }) =>
-        args.ids.map((id) => ({ collectionId: inboundGid(id), isMember: matchesCollectionId(product.collectionIds, id) })),
+      ...collectionFields,
       inCollection: (product: InputProduct, args: { id: string }) =>
         matchesCollectionId(product.collectionIds, args.id),
       hasAnyTag: (product: InputProduct, args: { tags: string[] }) => hasAnyTag(product.tags, args.tags),
@@ -658,9 +693,12 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
     PaymentCustomization: { metafield: configurationMetafield },
   };
 
-  if (validation) {
-    resolvers.Validation = { metafield: (_owner, args, ctx) => registrationMetafield(ctx.validation, args) };
-    resolvers.Cart.metafield = (_cart, args, ctx) => registrationMetafield(ctx.validation, args, ctx.cartMetafields ?? []);
+  if (delivery) resolvers.ProductVariant = collectionFields;
+  if (validation || delivery) {
+    const owner = (ctx: FunctionInputContext) => validation ? ctx.validation : ctx.deliveryCustomization;
+    const type = validation ? "Validation" : "DeliveryCustomization";
+    resolvers[type] = { metafield: (_owner, args, ctx) => registrationMetafield(owner(ctx), args) };
+    resolvers.Cart.metafield = (_cart, args, ctx) => registrationMetafield(owner(ctx), args, ctx.cartMetafields ?? []);
   }
   if (target === CART_TRANSFORM_TARGET) {
     resolvers.CartTransform = { metafield: (_owner, args, ctx) => registrationMetafield(ctx.cartTransform, args) };
@@ -837,6 +875,7 @@ export function buildFunctionInput(query: string, ctx: FunctionInputContext, tar
   // before resolving the query, including fields selected by alias or through a fragment.
   const redact = (target === CART_TRANSFORM_TARGET && ctx.cartTransform?.canReadCustomers !== true)
     || (target === PAYMENT_METHODS_TRANSFORM_TARGET && ctx.paymentCustomization?.canReadCustomers !== true)
+    || (target === DELIVERY_OPTIONS_TRANSFORM_TARGET && ctx.deliveryCustomization?.canReadCustomers !== true)
     || (target === VALIDATION_TARGET && ctx.validation?.canReadCustomers !== true);
   const view = redact
     ? {

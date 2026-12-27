@@ -18,6 +18,7 @@ import { COMPLIANCE_TOPICS } from "../events/shopify/topics.ts";
 import { setNoPersonalData } from "../events/webhooks.ts";
 import { inboundGid, gid } from "../format.ts";
 import { retireValidations } from "../functions/validations.ts";
+import { retireDeliveryCustomizations } from "../functions/delivery-customizations.ts";
 import { retirePaymentCustomizations } from "../functions/payment-customizations.ts";
 import { revokeCartTransform } from "../functions/cart-transforms.ts";
 import { personById } from "../governance/keys.ts";
@@ -357,6 +358,9 @@ export async function installApp(tx: Tx, orgId: string, ref: string, scopes: str
   if (have.grantedScopes.includes("write_validations") && !effective.has("write_validations")) {
     await retireValidations(tx, orgId, { appId: app.id, installationId: have.id }, false);
   }
+  if (have.grantedScopes.includes("write_delivery_customizations") && !effective.has("write_delivery_customizations")) {
+    await retireDeliveryCustomizations(tx, orgId, { appId: app.id, installationId: have.id }, false);
+  }
   if (have.grantedScopes.includes("write_payment_customizations") && !effective.has("write_payment_customizations")) {
     await retirePaymentCustomizations(tx, orgId, { appId: app.id, installationId: have.id }, false);
   }
@@ -397,14 +401,15 @@ export async function uninstallApp(tx: Tx, orgId: string, ref: string, shopPaylo
   for (const s of gone) await queue(tx, orgId, "webhook_subscriptions/delete", { id: gid("WebhookSubscription", s.legacyId), topic: s.topic, callbackUrl: s.callbackUrl });
   // Cascade-remove resources owned by this app (db/0900): Wasm functions, custom pixels, checkout blocks, and metafield definitions.
   // Merchant-owned resources (app_id IS NULL or checkout blocks without appId === app.id) are left untouched.
+  await retireDeliveryCustomizations(tx, orgId, { appId: app.id, installationId: installation.id }, true);
   await retirePaymentCustomizations(tx, orgId, { appId: app.id, installationId: installation.id }, true);
   await retireValidations(tx, orgId, { appId: app.id, installationId: installation.id }, true);
   const removedFunctions = await tx
     .delete(shopFunctions)
     .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, app.id)))
-    .returning({ id: shopFunctions.id, paymentInstallationId: shopFunctions.paymentInstallationId, validationInstallationId: shopFunctions.validationInstallationId, handle: shopFunctions.handle, title: shopFunctions.title, apiType: shopFunctions.apiType, apiVersion: shopFunctions.apiVersion, target: shopFunctions.target, wasmSha256: shopFunctions.wasmSha256, wasmSizeBytes: shopFunctions.wasmSizeBytes, discountClasses: shopFunctions.discountClasses, version: shopFunctions.version });
-  for (const { paymentInstallationId, validationInstallationId, ...fn } of removedFunctions) {
-    await queue(tx, orgId, "functions/update", { ...fn, enabled: false, startsAt: null, endsAt: null, updatedAt: now.toISOString() }, paymentInstallationId ?? validationInstallationId ?? undefined);
+    .returning({ id: shopFunctions.id, deliveryInstallationId: shopFunctions.deliveryInstallationId, paymentInstallationId: shopFunctions.paymentInstallationId, validationInstallationId: shopFunctions.validationInstallationId, handle: shopFunctions.handle, title: shopFunctions.title, apiType: shopFunctions.apiType, apiVersion: shopFunctions.apiVersion, target: shopFunctions.target, wasmSha256: shopFunctions.wasmSha256, wasmSizeBytes: shopFunctions.wasmSizeBytes, discountClasses: shopFunctions.discountClasses, version: shopFunctions.version });
+  for (const { deliveryInstallationId, paymentInstallationId, validationInstallationId, ...fn } of removedFunctions) {
+    await queue(tx, orgId, "functions/update", { ...fn, enabled: false, startsAt: null, endsAt: null, updatedAt: now.toISOString() }, deliveryInstallationId ?? paymentInstallationId ?? validationInstallationId ?? undefined);
   }
   const removedPixels = await tx
     .delete(customPixels)

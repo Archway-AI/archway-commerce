@@ -540,6 +540,11 @@ const coreCatalogue = {
       "cm.app.install", "cm.app.upgrade_source", "cm.app.uninstall"],
     obj({ id: str(), function_id: str(), enabled: bool(), version: int(), operation: str("create, update, activate or delete") },
       ["id", "function_id", "enabled", "version", "operation"])),
+  "delivery_customizations/update": e("Archway-specific (no Shopify topic): a delivery customization registration changed.",
+    ["cm.delivery_customization.create", "cm.delivery_customization.update", "cm.delivery_customization.delete", "cm.delivery_customization.activate",
+      "cm.app.install", "cm.app.upgrade_source", "cm.app.uninstall"],
+    obj({ id: str(), function_id: str(), enabled: bool(), version: int(), operation: str("create, update, activate or delete") },
+      ["id", "function_id", "enabled", "version", "operation"])),
   "functions/update": e("Archway-specific (no Shopify topic): a Wasm function module was installed, enabled or disabled; it is named by its UUID, not a discount id.", ["cm.function.install", "cm.function.enable", "cm.function.disable", "cm.cart_transform.create", "cm.cart_transform.delete", "cm.app.install", "cm.app.install_source", "cm.app.upgrade_source", "cm.app.uninstall"], shopFunction),
   // Notification templates.
   "notifications/update": e("A shop customized a notification template or changed its enabled state.", ["cm.notification.update"], obj({

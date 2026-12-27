@@ -4970,6 +4970,7 @@ export const contentPreviews = base.table("cm__content_previews", {
 
 export type FunctionApiType = "discounts" | "delivery_customization" | "payment_customization" | "cart_transform" | "validation";
 export type FunctionTarget =
+  | "cart.delivery-options.transform.run"
   | "cart.validations.generate.run"
   | "cart.payment-methods.transform.run"
   | "cart.transform.run"
@@ -5008,13 +5009,16 @@ export const shopFunctions = base.table(
     endsAt: ts("ends_at"),
     /** db/0900: the app that installed this Wasm function (null: merchant-owned). */
     appId: uuid("app_id"),
-    /** Only explicitly deployed payment modules require separate registrations. */
+    /** Explicit deployments use their own installation and activation records. */
+    deliveryInstallationId: uuid("delivery_installation_id"),
     paymentInstallationId: uuid("payment_installation_id"),
     validationInstallationId: uuid("validation_installation_id"),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
-    uniqueIndex("cm__functions_shop_handle_ux").on(t.orgId, t.handle).where(sql`target <> 'cart.transform.run' and payment_installation_id is null and validation_installation_id is null`),
+    uniqueIndex("cm__functions_shop_handle_ux").on(t.orgId, t.handle).where(sql`target <> 'cart.transform.run' and payment_installation_id is null and validation_installation_id is null and delivery_installation_id is null`),
+    uniqueIndex("cm__functions_delivery_owner_ux").on(t.orgId, t.appId, t.deliveryInstallationId, t.id),
+    foreignKey({ name: "cm__functions_delivery_installation_fk", columns: [t.orgId, t.appId, t.deliveryInstallationId], foreignColumns: [appInstallations.orgId, appInstallations.appId, appInstallations.id] }).onDelete("cascade"),
     uniqueIndex("cm__functions_payment_owner_ux").on(t.orgId, t.appId, t.paymentInstallationId, t.id),
     foreignKey({ name: "cm__functions_payment_installation_fk", columns: [t.orgId, t.appId, t.paymentInstallationId], foreignColumns: [appInstallations.orgId, appInstallations.appId, appInstallations.id] }).onDelete("cascade"),
     uniqueIndex("cm__functions_validation_owner_ux").on(t.orgId, t.appId, t.validationInstallationId, t.id),
@@ -5033,6 +5037,7 @@ export const functionRuns = base.table(
     orgId: uuid("org_id").notNull().references(() => orgs.id),
     id: uuid("id").notNull(),
     functionId: uuid("function_id").notNull(),
+    deliveryCustomizationId: uuid("delivery_customization_id"),
     paymentCustomizationId: uuid("payment_customization_id"),
     validationId: uuid("validation_id"),
     target: text("target").notNull(),
@@ -5051,6 +5056,9 @@ export const functionRuns = base.table(
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ name: "cm__function_runs_delivery_customization_fk", columns: [t.orgId, t.functionId, t.deliveryCustomizationId],
+      foreignColumns: [deliveryCustomizations.orgId, deliveryCustomizations.functionId, deliveryCustomizations.id] }).onDelete("cascade"),
+    index("cm__delivery_error_history_ix").on(t.orgId, t.deliveryCustomizationId, t.createdAt.desc(), t.id.desc()).where(sql`delivery_customization_id is not null and status = 'failure'`),
     foreignKey({ name: "cm__function_runs_payment_customization_fk", columns: [t.orgId, t.functionId, t.paymentCustomizationId],
       foreignColumns: [paymentCustomizations.orgId, paymentCustomizations.functionId, paymentCustomizations.id] }).onDelete("cascade"),
     index("cm__payment_error_history_ix").on(t.orgId, t.paymentCustomizationId, t.createdAt.desc(), t.id.desc()).where(sql`payment_customization_id is not null and status = 'failure'`),
@@ -5303,6 +5311,32 @@ export const cartTransforms = base.table(
     unique().on(t.orgId, t.functionId),
     foreignKey({ columns: [t.orgId, t.appId, t.installationId], foreignColumns: [appInstallations.orgId, appInstallations.appId, appInstallations.id] }).onDelete("cascade"),
     foreignKey({ columns: [t.orgId, t.appId, t.functionId], foreignColumns: [shopFunctions.orgId, shopFunctions.appId, shopFunctions.id] }).onDelete("cascade"),
+  ],
+);
+
+export const deliveryCustomizations = base.table(
+  "cm__delivery_customizations",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    appId: uuid("app_id").notNull(),
+    installationId: uuid("installation_id").notNull(),
+    functionId: uuid("function_id").notNull(),
+    title: text("title").notNull(),
+    enabled: boolean("enabled").notNull().default(false),
+    metafields: jsonb("metafields").$type<TransformMetafield[]>().notNull().default([]),
+    version: integer("version").notNull().default(1),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    deletedAt: ts("deleted_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.functionId, t.id),
+    index("cm__delivery_customizations_active_ix").on(t.orgId, t.createdAt, t.id).where(sql`enabled and deleted_at is null`),
+    index("cm__delivery_customizations_owner_ix").on(t.orgId, t.installationId, t.createdAt, t.id).where(sql`deleted_at is null`),
+    foreignKey({ columns: [t.orgId, t.appId, t.installationId, t.functionId],
+      foreignColumns: [shopFunctions.orgId, shopFunctions.appId, shopFunctions.deliveryInstallationId, shopFunctions.id] }).onDelete("cascade"),
   ],
 );
 

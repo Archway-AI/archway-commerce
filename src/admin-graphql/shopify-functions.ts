@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, or } from "drizzle-orm";
+import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { appInstallations, shopFunctions } from "../db/schema.ts";
 import { contractApp } from "./apps.ts";
@@ -10,6 +10,15 @@ import { paginate, type PageArgs } from "./paging.ts";
 function deployedFunctions(ctx: AdminGraphqlCtx) {
   const grant = ctx.credential.app;
   if (!grant) throw new GraphQLError("Function discovery requires an installed app.", { extensions: { code: "ACCESS_DENIED" } });
+  // Check the effective token ceiling and the installation's current grant. A concurrent
+  // scope downgrade must take effect even when the app credential was already resolved.
+  type Installation = typeof shopFunctions.paymentInstallationId | typeof shopFunctions.deliveryInstallationId | typeof shopFunctions.validationInstallationId;
+  const visible = (column: Installation, resource: string) => {
+    const read = "read_" + resource;
+    if (!grant.scopes.has(read)) return isNull(column);
+    return or(isNull(column), and(eq(column, grant.installationId),
+      sql`${appInstallations.grantedScopes} && array[${read}, ${"write_" + resource}]::text[]`));
+  };
   return once(ctx, "shopify-functions", async () => {
     const rows = await ctx.db.select({
       id: shopFunctions.id, title: shopFunctions.title, handle: shopFunctions.handle,
@@ -19,10 +28,9 @@ function deployedFunctions(ctx: AdminGraphqlCtx) {
       eq(appInstallations.id, grant.installationId), isNull(appInstallations.uninstalledAt),
     )).where(and(
       eq(shopFunctions.orgId, ctx.orgId), eq(shopFunctions.appId, grant.appId),
-      or(isNull(shopFunctions.paymentInstallationId), eq(shopFunctions.paymentInstallationId, grant.installationId)),
-      grant.scopes.has("read_validations")
-        ? or(isNull(shopFunctions.validationInstallationId), eq(shopFunctions.validationInstallationId, grant.installationId))
-        : isNull(shopFunctions.validationInstallationId),
+      visible(shopFunctions.paymentInstallationId, "payment_customizations"),
+      visible(shopFunctions.deliveryInstallationId, "delivery_customizations"),
+      visible(shopFunctions.validationInstallationId, "validations"),
     )).orderBy(asc(shopFunctions.createdAt), asc(shopFunctions.id));
     return rows.map(row => ({
       ...row, appKey: grant.clientId, description: null, useCreationUi: false,

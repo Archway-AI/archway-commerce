@@ -44,7 +44,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "customer_data_erasure", support: "recorded", note: "Customer data erasure requests." },
   { resource: "customer_merge", support: "recorded", note: "Customer merges." },
   { resource: "customers", support: "api", note: "Customers and their addresses." },
-  { resource: "delivery_customizations", support: "recorded", note: "Delivery customization functions." },
+  { resource: "delivery_customizations", support: "api", note: "Delivery customization functions." },
   { resource: "delivery_promises", support: "recorded", note: "Delivery promises." },
   { resource: "discounts", support: "api", note: "Basic automatic and code discounts, redeem codes and discount webhooks." },
   { resource: "draft_orders", support: "api", note: "Draft orders." },
@@ -207,7 +207,7 @@ const STAFF_WITHOUT = new Set([
   "write_discounts", "write_price_rules", "write_gift_cards", "write_gift_card_transactions", "write_shipping", "write_markets", "write_market_metafields",
   "write_themes", "write_legal_policies", "write_locales", "write_taxes", "write_privacy_settings", "write_script_tags", "write_pixels", "write_app_proxy",
   "write_checkout_settings", "write_checkout_branding_settings", "write_checkout_and_accounts_configurations", "write_payment_gateways",
-  "write_payment_sessions", "write_payment_customizations", "write_validations", "write_payment_terms", "write_payment_mandate", "write_locations",
+  "write_payment_sessions", "write_payment_customizations", "write_delivery_customizations", "write_validations", "write_payment_terms", "write_payment_mandate", "write_locations",
 ]);
 export function userCeiling(role: Role, granted: ReadonlySet<string>): Set<string> {
   if (role === "owner") return new Set(granted);
@@ -241,6 +241,7 @@ const TOPIC_NEEDS: Record<string, readonly string[] | null> = {
   bulk_operations: [],
   // Every registration change targets only its owning app installation.
   payment_customizations: ["read_payment_customizations"],
+  delivery_customizations: ["read_delivery_customizations"],
   validations: ["read_validations"],
 };
 /** Topics whose payload carries a customer's personal data (email, address, phone). Subscribing needs read_customers as well, since Archway does not strip fields per scope. */
@@ -338,6 +339,7 @@ const AREA_NEEDS: AreaNeeds = {
   function: null,
   cart_transform: ["write_cart_transforms"],
   payment_customization: ["write_payment_customizations"],
+  delivery_customization: ["write_delivery_customizations"],
   validation: ["write_validations"],
   // Loyalty points (LOOP2) have no Shopify scope. Follow-up: a Shopify-scope answer.
   loyalty: null,

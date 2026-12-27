@@ -6,13 +6,13 @@ import { and, asc, count, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { allocateLegacyIds, requireVersion } from "../admin/catalog.ts";
 import { userError, WriteError } from "../admin/input.ts";
 import type { Db, Queryable, Tx } from "../db/client.ts";
-import { appInstallations, type cartValidations, functionRuns, outbox, type paymentCustomizations, shopFunctions, type TransformMetafield } from "../db/schema.ts";
+import { appInstallations, type cartValidations, deliveryCustomizations, functionRuns, outbox, paymentCustomizations, shopFunctions, type TransformMetafield } from "../db/schema.ts";
 import type { InstallFunctionInput } from "./admin-input.ts";
 import { MAX_CONFIGURATION_BYTES, MAX_ENABLED_DISCOUNT_FUNCTIONS } from "./limits.ts";
-import { CART_TRANSFORM_TARGET, FUNCTION_TARGETS, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "./targets.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, FUNCTION_TARGETS, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "./targets.ts";
 
 type FunctionRow = typeof shopFunctions.$inferSelect;
-type FunctionPublicRow = Omit<FunctionRow, "wasmBytes" | "paymentInstallationId" | "validationInstallationId">;
+type FunctionPublicRow = Omit<FunctionRow, "wasmBytes" | "deliveryInstallationId" | "paymentInstallationId" | "validationInstallationId">;
 type FunctionRunRow = typeof functionRuns.$inferSelect;
 
 const FUNCTION_PUBLIC_COLUMNS = {
@@ -116,7 +116,7 @@ async function queueFunctionUpdate(tx: Tx, orgId: string, row: FunctionPublicRow
 
 // A registration-only write changes updated_at. Preserve the original fallback for older fields
 // before that happens, including bulk activation and scope changes.
-export function preserveFieldDates(table: typeof cartValidations | typeof paymentCustomizations) {
+export function preserveFieldDates(table: typeof cartValidations | typeof deliveryCustomizations | typeof paymentCustomizations) {
   return sql`case when jsonb_path_exists(${table.metafields}, '$[*] ? (!exists(@.createdAt) || !exists(@.updatedAt))')
     then (select jsonb_agg(jsonb_build_object('createdAt', ${table.createdAt}, 'updatedAt', ${table.updatedAt}) || field order by position)
       from jsonb_array_elements(${table.metafields}) with ordinality as fields(field, position))
@@ -124,7 +124,7 @@ export function preserveFieldDates(table: typeof cartValidations | typeof paymen
 }
 
 export async function assignRegistrationMetafields(
-  tx: Tx, orgId: string, kind: "validation" | "payment customization", input: TransformMetafield[],
+  tx: Tx, orgId: string, kind: "validation" | "payment customization" | "delivery customization", input: TransformMetafield[],
   writtenAt: Date, current?: { metafields: TransformMetafield[]; createdAt: Date; updatedAt: Date },
 ) {
   const invalid = () => userError(400, ["metafields"], `Invalid ${kind} metafields.`,
@@ -156,9 +156,13 @@ export async function assignRegistrationMetafields(
 // A held create pins the module version because it has no registration to pin yet.
 // Its approval must expire when this installation loses its write grant.
 export async function invalidateDeployments(
-  tx: Tx, orgId: string, appId: string, installationId: string, target: typeof PAYMENT_METHODS_TRANSFORM_TARGET | typeof VALIDATION_TARGET,
+  tx: Tx, orgId: string, appId: string, installationId: string, target: typeof DELIVERY_OPTIONS_TRANSFORM_TARGET | typeof PAYMENT_METHODS_TRANSFORM_TARGET | typeof VALIDATION_TARGET,
 ) {
-  const installation = target === VALIDATION_TARGET ? shopFunctions.validationInstallationId : shopFunctions.paymentInstallationId;
+  const installation = {
+    [DELIVERY_OPTIONS_TRANSFORM_TARGET]: shopFunctions.deliveryInstallationId,
+    [PAYMENT_METHODS_TRANSFORM_TARGET]: shopFunctions.paymentInstallationId,
+    [VALIDATION_TARGET]: shopFunctions.validationInstallationId,
+  }[target];
   const modules = await tx.update(shopFunctions)
     .set({ updatedAt: sql`now()`, version: sql`${shopFunctions.version} + 1` })
     .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId),
@@ -170,6 +174,7 @@ export async function invalidateDeployments(
 function deploymentScope(target: FunctionRow["target"]) {
   switch (target) {
     case CART_TRANSFORM_TARGET: return "write_cart_transforms";
+    case DELIVERY_OPTIONS_TRANSFORM_TARGET: return "write_delivery_customizations";
     case PAYMENT_METHODS_TRANSFORM_TARGET: return "write_payment_customizations";
     case VALIDATION_TARGET: return "write_validations";
   }
@@ -190,20 +195,23 @@ export async function deploymentInstallation(db: Queryable, orgId: string, appId
 
 // Merchant modules and manifest-managed source functions share the shop handle index.
 export function ordinaryFunction() {
-  return and(ne(shopFunctions.target, CART_TRANSFORM_TARGET), isNull(shopFunctions.paymentInstallationId), isNull(shopFunctions.validationInstallationId));
+  return and(ne(shopFunctions.target, CART_TRANSFORM_TARGET), isNull(shopFunctions.paymentInstallationId),
+    isNull(shopFunctions.validationInstallationId), isNull(shopFunctions.deliveryInstallationId));
 }
 
 export async function installFunction(tx: Tx, orgId: string, input: InstallFunctionInput, installationId?: string) {
+  let deliveryInstallationId: string | null = null;
   let paymentInstallationId: string | null = null;
   let validationInstallationId: string | null = null;
   if (deploymentScope(input.target)) {
     if (!input.appId) throw userError(400, ["appId"], "This function requires an app.", "INVALID");
     const live = await deploymentInstallation(tx, orgId, input.appId, input.target, true);
+    if (input.target === DELIVERY_OPTIONS_TRANSFORM_TARGET) deliveryInstallationId = live;
     if (input.target === PAYMENT_METHODS_TRANSFORM_TARGET) paymentInstallationId = live;
     if (input.target === VALIDATION_TARGET) validationInstallationId = live;
     if (installationId !== undefined && installationId !== live) throw userError(409, ["appId"], "The app installation changed.", "CONFLICT");
   } else if (input.appId !== undefined) {
-    throw userError(400, ["appId"], "Only cart transforms, validations and payment method transforms may specify an appId.", "INVALID");
+    throw userError(400, ["appId"], "Only cart transforms, validations, delivery option and payment method transforms may specify an appId.", "INVALID");
   }
   const [existing] = await tx
     .select({ id: shopFunctions.id })
@@ -222,6 +230,7 @@ export async function installFunction(tx: Tx, orgId: string, input: InstallFunct
       orgId,
       id: randomUUIDv7(),
       appId: input.appId ?? null,
+      deliveryInstallationId,
       paymentInstallationId,
       validationInstallationId,
       handle: input.handle,
@@ -246,7 +255,7 @@ export async function installFunction(tx: Tx, orgId: string, input: InstallFunct
     })
     .returning(FUNCTION_PUBLIC_COLUMNS);
 
-  await queueFunctionUpdate(tx, orgId, row, paymentInstallationId ?? validationInstallationId);
+  await queueFunctionUpdate(tx, orgId, row, deliveryInstallationId ?? paymentInstallationId ?? validationInstallationId);
   return functionView(row);
 }
 
@@ -254,17 +263,26 @@ export async function lockFunctionActivation(tx: Tx, orgId: string) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`function-enable:${orgId}`}, 0))`);
 }
 
-const MAX_ACTIVE_PAYMENTS = 25;
+const MAX_ACTIVE_CUSTOMIZATIONS = 25;
 
-// Count both kinds of payment execution under the same shop lock as ordinary /functions enable.
-export async function assertPaymentCapacity(tx: Tx, orgId: string, additional: number) {
+// Merchant/source modules and explicit registrations consume the same shop quota per API.
+type CustomizationTarget = typeof DELIVERY_CUSTOMIZATION_TARGET | typeof PAYMENT_CUSTOMIZATION_TARGET;
+
+async function activeCustomizations(tx: Tx, orgId: string, target: CustomizationTarget) {
+  const table = target === DELIVERY_CUSTOMIZATION_TARGET ? deliveryCustomizations : paymentCustomizations;
+  const { rows: [usage] } = await tx.execute<{ active: number }>(sql`
+    select ((select count(*) from base.cm__functions where org_id = ${orgId} and enabled and target = ${target})
+      + (select count(*) from ${table} where org_id = ${orgId} and enabled and deleted_at is null))::int as active`);
+  return usage.active;
+}
+
+export async function assertCustomizationCapacity(tx: Tx, orgId: string, target: CustomizationTarget, additional: number) {
   if (additional <= 0) return;
   await lockFunctionActivation(tx, orgId);
-  const { rows: [usage] } = await tx.execute<{ active: number }>(sql`
-    select ((select count(*) from base.cm__functions where org_id = ${orgId} and enabled and target = ${PAYMENT_CUSTOMIZATION_TARGET})
-      + (select count(*) from base.cm__payment_customizations where org_id = ${orgId} and enabled and deleted_at is null))::int as active`);
-  if (usage.active + additional > MAX_ACTIVE_PAYMENTS) {
-    throw userError(409, ["enabled"], `A shop may have at most ${MAX_ACTIVE_PAYMENTS} active payment customizations.`, "MAXIMUM_ACTIVE_PAYMENT_CUSTOMIZATIONS");
+  const active = await activeCustomizations(tx, orgId, target);
+  if (active + additional > MAX_ACTIVE_CUSTOMIZATIONS) {
+    const code = target === DELIVERY_CUSTOMIZATION_TARGET ? "MAXIMUM_ACTIVE_DELIVERY_CUSTOMIZATIONS" : "MAXIMUM_ACTIVE_PAYMENT_CUSTOMIZATIONS";
+    throw userError(409, ["enabled"], `A shop may have at most ${MAX_ACTIVE_CUSTOMIZATIONS} active ${FUNCTION_TARGETS[target].label}.`, code);
   }
 }
 
@@ -288,18 +306,26 @@ export async function setFunctionEnabled(
   if (current.target === VALIDATION_TARGET) {
     throw userError(409, ["id"], "Use validationCreate and validationUpdate to manage this validation function.", "INVALID");
   }
+  if (current.target === DELIVERY_OPTIONS_TRANSFORM_TARGET) {
+    throw userError(409, ["id"], "Use deliveryCustomizationCreate and deliveryCustomizationActivation to manage this delivery function.", "INVALID");
+  }
   if (current.target === PAYMENT_METHODS_TRANSFORM_TARGET) {
     throw userError(409, ["id"], "Use paymentCustomizationCreate and paymentCustomizationActivation to manage this payment function.", "INVALID");
   }
   requireVersion(expectedVersion, current.version);
   if (enabled && !current.enabled && current.target === PAYMENT_CUSTOMIZATION_TARGET) {
-    await assertPaymentCapacity(tx, orgId, 1);
+    await assertCustomizationCapacity(tx, orgId, current.target, 1);
   } else if (enabled && !current.enabled) {
-    const [{ n }] = await tx.select({ n: count() }).from(shopFunctions)
-      .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.enabled, true), eq(shopFunctions.target, current.target)));
-    if (n >= MAX_ENABLED_DISCOUNT_FUNCTIONS) {
+    // Keep the original /functions/enable error contract for standalone delivery modules.
+    const delivery = current.target === DELIVERY_CUSTOMIZATION_TARGET;
+    const limit = delivery ? MAX_ACTIVE_CUSTOMIZATIONS : MAX_ENABLED_DISCOUNT_FUNCTIONS;
+    const n = delivery
+      ? await activeCustomizations(tx, orgId, DELIVERY_CUSTOMIZATION_TARGET)
+      : (await tx.select({ n: count() }).from(shopFunctions)
+        .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.enabled, true), eq(shopFunctions.target, current.target))))[0].n;
+    if (n >= limit) {
       const label = FUNCTION_TARGETS[current.target].label;
-      throw userError(400, ["id"], `A shop can have at most ${MAX_ENABLED_DISCOUNT_FUNCTIONS} ${label} enabled. Disable one first.`, "MAXIMUM_EXCEEDED");
+      throw userError(400, ["id"], `A shop can have at most ${limit} ${label} enabled. Disable one first.`, "MAXIMUM_EXCEEDED");
     }
   }
 

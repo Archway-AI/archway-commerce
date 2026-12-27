@@ -42,15 +42,18 @@ function plain(shipping: Shipping, zones: EngineZone[] | undefined): Shipping {
   return { ...rest, ...(zones ? { zones: zones.map(({ profileId: _id, ...z }) => z) } : {}) };
 }
 
-/** The picks charged as one rate: named by the name they share, else by each name in turn; its id names the picked rates. */
+export function combinedDeliveryTitle(groups: readonly DeliveryGroup[]): string {
+  const titles = groups.map(g => g.options.find(o => o.id === g.selectedId)!.title.trim());
+  return titles.every(title => title.toLowerCase() === titles[0].toLowerCase()) ? titles[0] : titles.join(" + ");
+}
+
+/** The combined rate keeps its identity when a customization changes its display name. */
 function combined(country: string, region: string | null | undefined, groups: DeliveryGroup[], regional: boolean): EngineZone {
   const picks = groups.map((g) => g.options.find((o) => o.id === g.selectedId)!);
-  const titles = [...new Set(picks.map((o) => o.title.trim()))];
-  const shared = new Set(titles.map((t) => t.toLowerCase())).size === 1;
   return {
     id: PROFILES_ZONE_ID, name: "Shipping profiles", position: 0, countries: [country], regions: regional && region ? [regionKey(country, region)] : [],
     rates: [{
-      id: `${PROFILES_ZONE_ID}:${picks.map((o) => o.id).join("+")}`, name: shared ? titles[0] : picks.map((o) => o.title.trim()).join(" + "), kind: "flat", position: 0,
+      id: `${PROFILES_ZONE_ID}:${picks.map((o) => o.id).join("+")}`, name: combinedDeliveryTitle(groups), kind: "flat", position: 0,
       amountMinor: sumMinor(picks.map((o) => o.amountMinor)),
     }],
   };
