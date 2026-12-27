@@ -7099,13 +7099,31 @@ type MetaobjectField {
   value: String
 }
 
+type MetaobjectFieldCapabilityAdminFilterable {
+  eligible: Boolean!
+  enabled: Boolean!
+}
+
+input MetaobjectFieldCapabilityAdminFilterableInput {
+  enabled: Boolean!
+}
+
 type MetaobjectFieldDefinition {
+  capabilities: MetaobjectFieldDefinitionCapabilities!
   description: String
   key: String!
   name: String!
   required: Boolean!
   type: MetafieldDefinitionType!
   validations: [MetafieldDefinitionValidation!]!
+}
+
+type MetaobjectFieldDefinitionCapabilities {
+  adminFilterable: MetaobjectFieldCapabilityAdminFilterable!
+}
+
+input MetaobjectFieldDefinitionCapabilityCreateInput {
+  adminFilterable: MetaobjectFieldCapabilityAdminFilterableInput
 }
 
 input MetaobjectFieldDefinitionCreateInput {
@@ -7115,6 +7133,7 @@ input MetaobjectFieldDefinitionCreateInput {
   description: String
   required: Boolean = false
   validations: [MetafieldDefinitionValidationInput!]
+  capabilities: MetaobjectFieldDefinitionCapabilityCreateInput
 }
 
 input MetaobjectFieldDefinitionOperationInput {
@@ -7128,6 +7147,7 @@ input MetaobjectFieldDefinitionUpdateInput {
   description: String
   required: Boolean
   validations: [MetafieldDefinitionValidationInput!]
+  capabilities: MetaobjectFieldDefinitionCapabilityCreateInput
 }
 
 input MetaobjectFieldInput {

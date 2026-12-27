@@ -5,7 +5,7 @@ import { GraphQLError } from "graphql";
 import { jsonValue } from "../content/values.ts";
 import { definitionType, typedValidations } from "../content/validations.ts";
 import { UserError } from "../admin/input.ts";
-import { displayName, readMetaobjects } from "../content/data.ts";
+import { checkFieldFilter, displayName, metaobjectFilterKind, readMetaobjects } from "../content/data.ts";
 import type { MetaobjectDefinition, MetaobjectRow } from "../content/data.ts";
 import { readMetaobjectDefinitionViews } from "../content/definition-reads.ts";
 import { SECTION_DEFINITIONS } from "../content/sections/definitions.ts";
@@ -21,6 +21,7 @@ import { parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
 import { emptyConnection, paginate, paginateInSql } from "./paging.ts";
 import type { PageArgs, PageSort } from "./paging.ts";
+import type { CompareOp } from "./search.ts";
 import { anyTextMatches, dateMatches, idMatches, searchInSql, textMatches } from "./sql-search.ts";
 
 type Handle = { type: string; handle: string };
@@ -62,7 +63,12 @@ function definitionNode(ctx: AdminGraphqlCtx, def: MetaobjectDefinition, entries
 
 function fieldDefinition(field: FieldDefinition) {
   const type = definitionType(field.type);
-  return { ...field, type, required: field.required ?? false, validations: typedValidations(type, field.validations) };
+  const eligible = metaobjectFilterKind(field.type) !== null;
+  const enabled = eligible && !!field.capabilities?.adminFilterable?.enabled;
+  return {
+    ...field, type, required: field.required ?? false, validations: typedValidations(type, field.validations),
+    capabilities: { adminFilterable: { eligible, enabled } },
+  };
 }
 
 function entryNode(def: MetaobjectDefinition, row: MetaobjectRow) {
@@ -95,12 +101,58 @@ export async function resolveMetaobjectDefinitionNode(ctx: AdminGraphqlCtx, rawI
   return def ? definitionNode(ctx, def) : null;
 }
 
+// Search identifiers are folded to lowercase. Never guess between two keys differing only in case.
+function fieldMatches(def: MetaobjectDefinition, key: string, op: CompareOp, value: string, prefix: boolean) {
+  const matches = def.fieldDefinitions.filter((f) => f.key.toLowerCase() === key);
+  const field = matches[0];
+  if (matches.length !== 1 || !field?.capabilities?.adminFilterable?.enabled) return undefined;
+  const kind = metaobjectFilterKind(field.type);
+  if (!kind) return undefined;
+  const stored = sql`(${entries.fields} ->> ${field.key}::text)`;
+  const exists = op === "=" && !prefix && value === "*";
+
+  // Entries store list values as JSON strings. Cast inside CASE because PostgreSQL can
+  // evaluate a predicate before limiting rows to this definition and its field types.
+  if (kind === "list") {
+    if (op !== "=") return undefined;
+    const list = sql`case when ${stored} is json array and pg_input_is_valid(${stored}, 'jsonb') then ${stored}::jsonb end`;
+    const match = exists ? sql`true` : textMatches(sql`item.value`, value, prefix, true);
+    return sql`exists (select 1 from jsonb_array_elements_text(${list}) as item(value) where ${match})`;
+  }
+  if (exists) return sql`nullif(${stored}, '') is not null`;
+  switch (kind) {
+    case "text":
+      return op === "=" ? textMatches(stored, value, prefix, true) : undefined;
+    case "boolean":
+      return op === "=" && !prefix && /^(true|false)$/i.test(value) ? sql`${stored} = ${value.toLowerCase()}` : undefined;
+    case "number": {
+      if (prefix || !/^-?\d+(?:\.\d+)?$/.test(value)) return undefined;
+      // Comparing through JS Number would collapse distinct 18-digit integers.
+      const number = sql`case when pg_input_is_valid(${stored}, 'numeric') then ${stored}::numeric end`;
+      return sql`${number} ${sql.raw(op)} ${value}::numeric`;
+    }
+    case "date": case "date_time": {
+      if (prefix || !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(value)) return undefined;
+      const day = value.slice(0, 10);
+      const parsed = new Date(day);
+      if (!Number.isFinite(parsed.getTime()) || !parsed.toISOString().startsWith(day)) return undefined;
+      if (kind === "date") return value === day ? sql`${stored} ${sql.raw(op)} ${day}` : undefined;
+      const instant = sql`case when ${stored} ~ '(Z|[+-][0-9]{2}:[0-9]{2})$' then ${stored} else ${stored} || 'Z' end`;
+      const timestamp = sql`case when pg_input_is_valid(${instant}, 'timestamptz') then (${instant})::timestamptz end`;
+      const utc = value === day || /(Z|[+-]\d{2}:\d{2})$/.test(value) ? value : value + "Z";
+      return dateMatches(timestamp, op, utc);
+    }
+    default: return undefined;
+  }
+}
+
 async function listEntries(ctx: AdminGraphqlCtx, args: SearchPageArgs & { type: string }) {
   const def = await findDefinition(ctx, { type: args.type });
   if (!def) return emptyConnection();
   const name = def.displayNameKey ? sql`coalesce(${entries.fields} ->> ${def.displayNameKey}::text, ${entries.handle})` : entries.handle;
   const scope = and(eq(entries.orgId, ctx.orgId), eq(entries.definitionId, def.id))!;
   const filter = searchInSql(args.query, (field, op, value, prefix) => {
+    if (field.startsWith("fields.")) return fieldMatches(def, field.slice("fields.".length), op, value, prefix);
     switch (field) {
       case "id": return idMatches(entries.legacyId, entries.id, value, "Metaobject", op);
       case "created_at": return dateMatches(entries.createdAt, op, value);
@@ -178,10 +230,13 @@ function editFields(current: MetaobjectDefinition, changes: FieldChange[]) {
     const existing = fields.get(value.key);
     if (create) {
       if (existing) throw new UserError(400, "Field already exists", { field, code: "OBJECT_FIELD_TAKEN" });
+      if (create.capabilities?.adminFilterable?.enabled) checkFieldFilter(create.type, [...field, "create"]);
       fields.set(value.key, create);
     } else {
       if (!existing) throw new UserError(400, "Field does not exist", { field, code: "UNDEFINED_OBJECT_FIELD" });
-      fields.set(value.key, { ...existing, ...update });
+      if (update?.capabilities?.adminFilterable?.enabled) checkFieldFilter(existing.type, [...field, "update"]);
+      const capabilities = update?.capabilities?.adminFilterable ? update.capabilities : existing.capabilities;
+      fields.set(value.key, { ...existing, ...update, capabilities });
     }
   }
   return [...fields.values()];

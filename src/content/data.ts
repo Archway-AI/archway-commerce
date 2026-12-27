@@ -264,6 +264,23 @@ export function governedMetafieldInputs(orgId: string, body: Record<string, unkn
   });
 }
 
+// Definition eligibility and query predicates must agree, including for older stored definitions.
+export function metaobjectFilterKind(type: string) {
+  switch (type) {
+    case "single_line_text_field": case "multi_line_text_field": case "color": case "url": return "text";
+    case "list.single_line_text_field": return "list";
+    case "number_integer": case "number_decimal": return "number";
+    case "boolean": case "date": case "date_time": return type;
+    default: return null;
+  }
+}
+
+export function checkFieldFilter(type: string, path: (string | number)[]) {
+  if (!metaobjectFilterKind(type)) {
+    throw userError(400, [...path, "capabilities", "adminFilterable", "enabled"], `Filtering is unavailable for ${type}`, "FIELD_TYPE_INVALID");
+  }
+}
+
 export function fieldDefinitionsInput(value: unknown, at = "fieldDefinitions"): FieldDefinition[] | undefined {
   const list = array(value, at, 40);
   if (!list) return undefined;
@@ -276,8 +293,18 @@ export function fieldDefinitionsInput(value: unknown, at = "fieldDefinitions"): 
     seen.add(key);
     const type = checkType(f.type, `${at}[${i}].type`);
     const description = nullableStr(f.description, `${at}[${i}].description`, { max: 2000, empty: true });
+    const caps = f.capabilities == null ? {} : object(f.capabilities, `${at}[${i}].capabilities`);
+    let capabilities: FieldDefinition["capabilities"];
+    if (caps.adminFilterable != null) {
+      const field = `${at}[${i}].capabilities.adminFilterable`;
+      const enabled = bool(object(caps.adminFilterable, field).enabled, `${field}.enabled`);
+      if (enabled === undefined) throw userError(400, [...path, "capabilities", "adminFilterable", "enabled"], "Specify whether filtering is enabled", "BLANK");
+      if (enabled) checkFieldFilter(type, path);
+      capabilities = { adminFilterable: { enabled } };
+    }
     return {
       key, name: str(f.name ?? key, `${at}[${i}].name`, { max: MAX_NAME }), type, ...(description ? { description } : {}),
+      ...(capabilities && { capabilities }),
       required: bool(f.required, `${at}[${i}].required`) ?? false, validations: checkValidationInput(type, f.validations, [...path, "validations"]) ?? [],
     };
   });

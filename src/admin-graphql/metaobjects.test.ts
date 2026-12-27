@@ -103,6 +103,117 @@ describe("Admin GraphQL merchant metaobjects", () => {
     assert.deepEqual(deleted.result, { deletedId: id, userErrors: [] });
   });
 
+  test("field filters follow the definition across creation, edits, pagination and existing entries", async () => {
+    const type = "featured_author";
+    const enabled = { adminFilterable: { enabled: true } };
+    const flags = "capabilities { adminFilterable { eligible enabled } }";
+    const fields = "id fieldDefinitions { key " + flags + " }";
+    const make = `mutation ($input: MetaobjectDefinitionCreateInput!) {
+      metaobjectDefinitionCreate(definition:$input) { metaobjectDefinition { ${fields} } ${errorSelection} }
+    }`;
+    const edit = `mutation ($id:ID!, $input: MetaobjectDefinitionUpdateInput!) {
+      metaobjectDefinitionUpdate(id:$id,definition:$input) { metaobjectDefinition { ${fields} } ${errorSelection} }
+    }`;
+    const fieldDefinitions = [
+      { key: "full_name", type: "single_line_text_field", capabilities: enabled },
+      { key: "first_published", type: "number_integer", capabilities: enabled },
+      { key: "rating", type: "number_decimal", capabilities: enabled },
+      { key: "genres", type: "list.single_line_text_field", capabilities: enabled },
+      { key: "on_sale", type: "boolean" },
+      { key: "notes", type: "json" },
+    ];
+    const made = (await gql(make, { input: { type, fieldDefinitions } })).metaobjectDefinitionCreate;
+    assert.deepEqual(made.userErrors, []);
+    const { id, fieldDefinitions: definitions } = made.metaobjectDefinition;
+    const active = { eligible: true, enabled: true };
+    const off = { eligible: true, enabled: false };
+    assert.deepEqual(definitions.map((f: Json) => f.capabilities.adminFilterable),
+      [active, active, active, active, off, { eligible: false, enabled: false }]);
+
+    for (const [handle, values] of [
+      ["austen", { full_name: "Jane Austen", first_published: 1811, rating: 9.5, genres: ["Comedy", "Romance"], on_sale: false }],
+      ["doe", { full_name: "Jane Doe", first_published: 2020, rating: 10.2, genres: ["Mystery"], on_sale: true }],
+      ["anonymous", { full_name: "Anonymous" }],
+    ] as const) {
+      const result = (await gql(create, { input: { type, handle, values } })).result;
+      assert.deepEqual(result.userErrors, []);
+    }
+    const search = `query ($query:String!, $after:String, $first:Int!) {
+      metaobjects(type:"featured_author", first:$first, query:$query, after:$after) {
+        nodes { handle field(key:"on_sale") { definition { ${flags} } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`;
+    const page = async (query: string, first = 10, after?: string) => (await gql(search, { query, first, after })).metaobjects;
+    const handles = async (query: string) => (await page(query)).nodes.map((row: Json) => row.handle);
+    assert.deepEqual(await handles("fields.on_sale:true"), []);
+    assert.deepEqual(await handles("fields.unknown:*"), []);
+    assert.deepEqual(await handles("fields.first_published:<=1900"), ["austen"]);
+    assert.deepEqual(await handles("fields.first_published:>invalid"), []);
+    assert.deepEqual(await handles("fields.genres:romance AND fields.rating:<10"), ["austen"]);
+    assert.deepEqual(await handles("fields.rating:>=10"), ["doe"]);
+    assert.deepEqual(await handles('fields.full_name:"Jane Doe"'), ["doe"]);
+    const first = await page("fields.full_name:Jane*", 1);
+    assert.equal(first.nodes[0].handle, "austen");
+    assert.equal(first.pageInfo.hasNextPage, true);
+    const next = await page("fields.full_name:Jane*", 1, first.pageInfo.endCursor);
+    assert.equal(next.nodes[0].handle, "doe");
+    assert.equal(next.pageInfo.hasNextPage, false);
+
+    const change = async (...updates: Json[]) => (await gql(edit, {
+      id, input: { fieldDefinitions: updates.map((update) => ({ update })) },
+    })).metaobjectDefinitionUpdate;
+    const invalid = await change({ key: "on_sale", capabilities: enabled }, { key: "notes", capabilities: enabled });
+    assert.equal(invalid.userErrors[0].code, "FIELD_TYPE_INVALID");
+    assert.deepEqual(invalid.userErrors[0].field, ["definition", "fieldDefinitions", "1", "update", "capabilities", "adminFilterable", "enabled"]);
+    assert.deepEqual(await handles("fields.on_sale:true"), []);
+    const edited = await change({ key: "on_sale", capabilities: enabled }, { key: "full_name", description: "Pen name" });
+    assert.deepEqual(edited.userErrors, []);
+    assert.deepEqual(edited.metaobjectDefinition.fieldDefinitions[0].capabilities.adminFilterable, active);
+    assert.deepEqual(await handles("fields.on_sale:false"), ["austen"]);
+    assert.deepEqual(await handles("fields.on_sale:*"), ["austen", "doe"]);
+    const filtered = await page("fields.on_sale:true AND fields.full_name:Jane*");
+    assert.deepEqual(filtered.nodes, [{ handle: "doe", field: { definition: { capabilities: { adminFilterable: active } } } }]);
+    const disabled = await change({ key: "on_sale", capabilities: { adminFilterable: { enabled: false } } });
+    assert.deepEqual(disabled.userErrors, []);
+    assert.deepEqual(await handles("fields.on_sale:true"), []);
+    assert.deepEqual((await page("handle:doe")).nodes[0].field.definition.capabilities.adminFilterable, off);
+  });
+
+  test("typed filters preserve large integers, list membership and UTC dates", async () => {
+    const type = "book_launch";
+    const fieldDefinitions = Object.entries({
+      code: "number_integer", tags: "list.single_line_text_field", birthday: "date", starts: "date_time",
+      accent: "color", landing: "url", blurb: "multi_line_text_field",
+    }).map(([key, type]) => ({ key, type, capabilities: { adminFilterable: { enabled: true } } }));
+    assert.deepEqual((await gql(define, { input: { type, fieldDefinitions } })).result.userErrors, []);
+    const insert = async (handle: string, values: Record<string, string>) => {
+      const fields = Object.entries(values).map(([key, value]) => ({ key, value }));
+      const saved = (await gql(create, { input: { type, handle, fields } })).result;
+      assert.deepEqual(saved.userErrors, []);
+    };
+    await insert("east", {
+      code: "999999999999999998", tags: '["Spring","Adventure"]', birthday: "2024-02-29",
+      starts: "2026-10-01T01:30:00+02:00", accent: "#101ABC", landing: "https://example.org/books", blurb: "Hello\nSpring",
+    });
+    await insert("west", { code: "999999999999999999", tags: "[]", birthday: "2024-03-01", starts: "2026-10-01T00:00:00" });
+    const find = async (query: string) => {
+      const data = await gql(`query ($type:String!, $query:String!) {
+        metaobjects(first:10, type:$type, query:$query) { nodes { handle } }
+      }`, { type, query });
+      return data.metaobjects.nodes.map((m: Json) => m.handle);
+    };
+    assert.deepEqual(await find("fields.code:>999999999999999998"), ["west"]);
+    assert.deepEqual(await find("fields.tags:*"), ["east"]);
+    assert.deepEqual(await find("fields.tags:Adv*"), ["east"]);
+    assert.deepEqual(await find("fields.birthday:<2024-03-01"), ["east"]);
+    assert.deepEqual(await find("fields.birthday:<=2024-02-31"), []);
+    assert.deepEqual(await find("fields.starts:2026-09-30"), ["east"]);
+    assert.deepEqual(await find("fields.starts:>=2026-10-01T00:00:00Z"), ["west"]);
+    assert.deepEqual(await find('fields.accent:#101abc AND fields.landing:"https://example.org/books"'), ["east"]);
+    assert.deepEqual(await find("fields.blurb:Spr*"), ["east"]);
+  });
+
   test("draft visibility, field patches, full JSON replacement, SQL pages, upserts and deletion", async () => {
     const type = "portal_cards";
     const handle = { type, handle: "early" };
@@ -168,6 +279,12 @@ describe("Admin GraphQL merchant metaobjects", () => {
     const definitions = await install("Definitions", ["write_metaobject_definitions"]);
     assert.equal((await post(define, { input: inputFor(type) }, entries)).errors[0].extensions.code, "ACCESS_DENIED");
     assert.deepEqual((await gql(define, { input: inputFor(type) }, definitions)).result.userErrors, []);
+    const fieldAccess = `query($type:String!) { metaobjectDefinitionByType(type:$type) {
+      fieldDefinitions { capabilities { adminFilterable { enabled eligible } } }
+    } }`;
+    assert.equal((await post(fieldAccess, { type }, entries)).errors[0].extensions.code, "ACCESS_DENIED");
+    const read = (await gql(fieldAccess, { type }, definitions)).metaobjectDefinitionByType;
+    assert.deepEqual(read.fieldDefinitions[0].capabilities.adminFilterable, { eligible: true, enabled: false });
     const input = { type, handle: "name", values: { label: "My label" } };
     assert.equal((await post(create, { input }, definitions)).errors[0].extensions.code, "ACCESS_DENIED");
     const disabled = await gql(create, { input: { ...input, capabilities: { publishable: { status: "ACTIVE" } } } }, entries);
@@ -175,6 +292,10 @@ describe("Admin GraphQL merchant metaobjects", () => {
     const created = (await gql(create, { input }, entries)).result;
     assert.deepEqual(created.userErrors, []);
     const id = created.metaobject.id;
+    const nested = `query($id:ID!) { metaobject(id:$id) {
+      field(key:"label") { definition { capabilities { adminFilterable { enabled } } } }
+    } }`;
+    assert.equal((await post(nested, { id }, entries)).errors[0].extensions.code, "ACCESS_DENIED");
     const other = await seedShop(w.t.db);
     const outsider = (await createKey(w.t.db, { orgId: other.orgId, kind: "person", role: "owner", display: "Other shop" })).key;
     const query = `query ($id: ID!, $type: String!) {

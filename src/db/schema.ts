@@ -46,7 +46,10 @@ export type CollectionRuleSet = { appliedDisjunctively: boolean; rules: { column
 export type MetafieldOwnerType = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP" | "LOCATION" | "ORDER" | "CUSTOMER" | "MARKET";
 export type CartMetafield = { namespace: string; key: string; type: string; value: string };
 export type MenuItemType = "ARTICLE" | "BLOG" | "CATALOG" | "COLLECTION" | "COLLECTIONS" | "CUSTOMER_ACCOUNT_PAGE" | "FRONTPAGE" | "HTTP" | "METAOBJECT" | "PAGE" | "PRODUCT" | "SEARCH" | "SHOP_POLICY";
-export type FieldDefinition = { key: string; name: string; type: string; description?: string | null; required?: boolean; validations?: unknown[] };
+export type FieldDefinition = {
+  key: string; name: string; type: string; description?: string | null; required?: boolean; validations?: unknown[];
+  capabilities?: { adminFilterable: { enabled: boolean } };
+};
 
 /** A cart, checkout or order attribute: Shopify's custom key/value pair. Stored as a jsonb array. */
 export type Attribute = { key: string; value: string };
