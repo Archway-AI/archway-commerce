@@ -445,7 +445,7 @@ describe("the governance port: one contract, two deciders", () => {
       // CORESUB5 item 2: a subscription action only a person may ask for is refused for an agent key before anything is asked of the decider, at any
       // level and in either mode, as cm.order.clear_line_tax_review is; a billing attempt is never handed to Base for an agent. Skip is not one of them.
       test("person only: an agent key is refused each subscription action a person alone may ask for, at any level, and nothing is submitted", async () => {
-        const PERSON_ONLY_SUBSCRIPTION = ["cm.subscription.fail", "cm.subscription.billing_attempt_create", "cm.subscription.unskip", "cm.subscription.create", "cm.subscription.atomic_create",
+        const PERSON_ONLY_SUBSCRIPTION = ["cm.subscription.billing_cycle_batch", "cm.subscription.fail", "cm.subscription.billing_attempt_create", "cm.subscription.unskip", "cm.subscription.create", "cm.subscription.atomic_create",
           "cm.subscription.draft_open", "cm.subscription.draft_edit", "cm.subscription.draft_commit", "cm.subscription.set_next_billing_date"] as const;
         for (const level of [1, 2, 3] as const) {
           const o = await h.org();

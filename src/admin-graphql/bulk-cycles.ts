@@ -1,3 +1,4 @@
+import { setTimeout as wait } from "node:timers/promises";
 import { and, eq, gte, inArray, isNotNull, isNull, lte, ne, notExists, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { userError } from "../admin/input.ts";
@@ -9,6 +10,7 @@ import {
 import { paramsDigest } from "../governance/canonical.ts";
 import { validateIdempotencyKey } from "../governance/http.ts";
 import { refusesSubscriptionActor, SUBSCRIPTION_PERSON_ONLY_REASON } from "../governance/person-only.ts";
+import { cycleRequestKey } from "../subscriptions/billing-batch.ts";
 import { SKIP_RESUME_AFTER_MS } from "../subscriptions/contracts.ts";
 import { mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
@@ -16,10 +18,10 @@ import { adminGid } from "./gids.ts";
 
 type Batch = typeof batches.$inferSelect;
 const action = "cm.subscription.billing_attempt_create";
-const itemKey = (jobId: string, item: BulkCycleItem) => `bulk-cycle:${jobId}:${item.contractId}:${item.cycleIndex}`;
+const record = "cm.subscription.billing_cycle_batch";
 
 async function jobNode(ctx: AdminGraphqlCtx, batch: Batch, poll = false) {
-  const keys = batch.items.map(item => itemKey(batch.id, item));
+  const keys = batch.items.map(item => cycleRequestKey(batch.id, item));
   const requests = keys.length ? await ctx.db.select({ id: govRequests.id, key: govRequests.idempotencyKey, status: govRequests.status }).from(govRequests).where(and(
     eq(govRequests.orgId, ctx.orgId), eq(govRequests.requesterId, ctx.credential.actor.id), eq(govRequests.action, action),
     inArray(govRequests.idempotencyKey, keys),
@@ -132,7 +134,7 @@ async function selectItems(ctx: AdminGraphqlCtx, filters: BulkChargeArgs["filter
   }));
 }
 
-async function snapshot(ctx: AdminGraphqlCtx, args: BulkChargeArgs): Promise<Batch> {
+async function snapshot(ctx: AdminGraphqlCtx, args: BulkChargeArgs): Promise<Batch | GenericUserError[]> {
   const now = new Date();
   const { start, end } = validate(args, now);
   const { actor, app } = ctx.credential;
@@ -144,14 +146,27 @@ async function snapshot(ctx: AdminGraphqlCtx, args: BulkChargeArgs): Promise<Bat
   const key = ctx.hono.req.header("idempotency-key");
   // The reference client sends no header. Repeating its exact filters must not pick up a new cycle.
   const keyDigest = paramsDigest(key === undefined ? { intentDigest } : { key: validateIdempotencyKey(key) });
-  const identity = { orgId: ctx.orgId, requesterId: actor.id, keyDigest };
   const read = async () => (await ctx.db.select().from(batches).where(and(eq(batches.orgId, ctx.orgId),
     eq(batches.requesterId, actor.id), eq(batches.keyDigest, keyDigest))))[0];
   let batch = await read();
   if (!batch) {
     const items = await selectItems(ctx, args.filters, start, end, now);
-    const [created] = await ctx.db.insert(batches).values({ ...identity, intentDigest, items }).onConflictDoNothing().returning();
-    batch = created ?? await read();
+    const directiveKey = "batch:" + paramsDigest({ actor: actor.id, keyDigest });
+    const saved = await runGoverned({ ...ctx, directiveKey }, record, { keyDigest, intentDigest, items },
+      { field: [rangeField], allowedCodes: errorCodes });
+    batch = await read();
+    // Concurrent deliveries can observe the winning request just before its insertion commits.
+    if (!batch && !saved.ok && saved.userErrors.some(e => e.message.includes("already being run"))) {
+      for (const ms of [10, 30, 100]) {
+        await wait(ms);
+        batch = await read();
+        if (batch) break;
+      }
+    }
+    if (!batch) {
+      if (!saved.ok) return saved.userErrors;
+      throw userError(409, [], "The cycle selection could not be loaded.", "INVALID");
+    }
   }
   if (batch.intentDigest !== intentDigest) throw userError(409, [], "This idempotency key names a different batch.", "INVALID");
   return batch;
@@ -160,7 +175,9 @@ async function snapshot(ctx: AdminGraphqlCtx, args: BulkChargeArgs): Promise<Bat
 async function chargeBatch(ctx: AdminGraphqlCtx, args: BulkChargeArgs) {
   let batch: Batch;
   try {
-    batch = await snapshot(ctx, args);
+    const selection = await snapshot(ctx, args);
+    if (Array.isArray(selection)) return { job: null, userErrors: selection };
+    batch = selection;
   } catch (error) {
     const userErrors = mapWriteError(error, [rangeField], errorCodes);
     if (!userErrors) throw error;
@@ -168,7 +185,7 @@ async function chargeBatch(ctx: AdminGraphqlCtx, args: BulkChargeArgs) {
   }
   const userErrors: GenericUserError[] = [];
   for (const item of batch.items) {
-    const key = itemKey(batch.id, item);
+    const key = cycleRequestKey(batch.id, item);
     if (batch.refusedKeys.includes(key)) {
       userErrors.push({ code: "INVALID", message: "This cycle was refused before billing.", field: [rangeField] });
       continue;
@@ -177,18 +194,20 @@ async function chargeBatch(ctx: AdminGraphqlCtx, args: BulkChargeArgs) {
       ...item, idempotencyKey: key, originTime: null, cycleDate: null, actor: args.actor ?? null,
     }, { field: [rangeField], allowedCodes: errorCodes });
     if (!result.ok) {
-      // Record terminal preflight failures too. An app can lose a contract between selection
-      // and dispatch. An incomplete submission, by contrast, must remain resumable.
-      const [saved] = await ctx.db.update(batches).set({
-        refusedKeys: sql`array_append(${batches.refusedKeys}, ${key}::text)`,
-      }).where(and(eq(batches.orgId, ctx.orgId), eq(batches.id, batch.id), eq(batches.requesterId, batch.requesterId),
-        sql`not (${key} = any(${batches.refusedKeys}))`,
-        notExists(ctx.db.select({ id: govRequests.id }).from(govRequests).where(and(
+      // An app can lose a contract after selection. Only a failure without a governed charge
+      // needs a separate receipt, since the job reads every other outcome from governance.
+      if (!result.userErrors.some(e => e.code === "PENDING_APPROVAL")) {
+        const [request] = await ctx.db.select({ id: govRequests.id }).from(govRequests).where(and(
           eq(govRequests.orgId, ctx.orgId), eq(govRequests.requesterId, batch.requesterId),
           eq(govRequests.action, action), eq(govRequests.idempotencyKey, key),
-        ))),
-      )).returning({ refusedKeys: batches.refusedKeys });
-      if (saved) batch.refusedKeys = saved.refusedKeys;
+        ));
+        if (!request) {
+          const saved = await runGoverned({ ...ctx, directiveKey: "refused:" + paramsDigest({ key }) }, record,
+            { batchId: batch.id, refusedKey: key }, { field: [rangeField], allowedCodes: errorCodes });
+          if (saved.ok) batch.refusedKeys.push(key);
+          else userErrors.push(...saved.userErrors);
+        }
+      }
       // Single-attempt error paths name fields that do not exist on this mutation.
       userErrors.push(...result.userErrors.map(error => ({ ...error, field: [rangeField] })));
     }

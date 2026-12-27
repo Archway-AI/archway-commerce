@@ -108,6 +108,20 @@ describe("Admin GraphQL bulk cycle charge", () => {
     assert.deepEqual(await submitted(), []);
   });
 
+  test("a denied selection writes neither a batch nor any charge", async () => {
+    const orgId = w.shop.orgId;
+    await w.t.db.insert(govPolicy).values({ orgId, rules: { "cm.subscription.billing_cycle_batch": { level: 0 } } });
+    try {
+      const result = await submit({}, "blocked");
+      assert.equal(result.job, null);
+      assert.equal(result.userErrors[0].code, "GOVERNANCE_DENIED");
+      assert.deepEqual(await w.t.db.select().from(batches), []);
+      assert.deepEqual(await submitted(), []);
+    } finally {
+      await w.t.db.update(govPolicy).set({ rules: {} }).where(eq(govPolicy.orgId, orgId));
+    }
+  });
+
   test("one batch snapshots only matching contracts and polling is requester and tenant scoped", async () => {
     const second = await addContract(1);
     await addContract(2, { skippedDates: [due] });
@@ -219,7 +233,7 @@ describe("Admin GraphQL bulk cycle charge", () => {
     await addContract(7, { appId: reader.id });
     const before = (await submitted()).length;
     assert.equal((await call(charge, range, reader.token)).errors[0].extensions.code, "ACCESS_DENIED");
-    await w.t.db.insert(govPolicy).values({ orgId, rules: { "cm.subscription.billing_attempt_create": { level: 1, twoPeople: true } } });
+    await w.t.db.update(govPolicy).set({ rules: { "cm.subscription.billing_attempt_create": { level: 1, twoPeople: true } } }).where(eq(govPolicy.orgId, orgId));
     const first = await submit({}, undefined, writer.token);
     assert.equal(first.job.done, false);
     assert.equal(first.userErrors[0].code, "PENDING_APPROVAL");

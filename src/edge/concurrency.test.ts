@@ -146,6 +146,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.bulk_operation.cancel": "needs a submitted bulk operation; the REST cancel and its 409 on a second call are proven in bulk-operations/bulk-operations.test.ts",
   "cm.staged_upload.create": "its links need the deployment's signing secret; proven in bulk-operations/bulk-operations.test.ts",
   "cm.subscription.unskip": "Admin GraphQL only; needs a live Stripe subscription",
+  "cm.subscription.billing_cycle_batch": "Admin GraphQL only. Concurrent snapshot creation runs in admin-graphql/bulk-cycles.test.ts",
   "cm.subscription.billing_attempt_create": "Admin GraphQL only; needs a Stripe invoice; one pay call for two concurrent calls proven in admin-graphql/subscription-billing-attempt.test.ts",
   "cm.subscription.create": "Admin GraphQL only; needs a customer's saved card",
   "cm.subscription.atomic_create": "Admin GraphQL only; needs a customer's saved card",

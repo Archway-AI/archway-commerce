@@ -319,6 +319,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.subscription.draft_commit": { level: 2 },
   "cm.subscription.set_next_billing_date": { level: 2 },
   "cm.subscription.unskip": { level: 2 },
+  "cm.subscription.billing_cycle_batch": { level: 2 },
   "cm.subscription.billing_attempt_create": { level: 2 },
   "cm.subscription.create": { level: 2 },
   "cm.subscription.atomic_create": { level: 2 },

@@ -380,6 +380,7 @@ const coreActions = {
   // An unskip that died is run again by the same request once its claim is stale: it finds its marked skip by its request id (contracts.ts unskipContract).
   "cm.subscription.unskip": { movesMoney: false, resumable: true },
   // A billing attempt (CORE-SUB-2 item 4) pays a cycle's open Stripe invoice: it moves money, so Base runs it in base mode, as a refund.
+  "cm.subscription.billing_cycle_batch": { movesMoney: false },
   "cm.subscription.billing_attempt_create": { movesMoney: true },
   // A new contract charges nothing when it is made: its Stripe subscription is on trial until its next billing date.
   "cm.subscription.create": { movesMoney: false },

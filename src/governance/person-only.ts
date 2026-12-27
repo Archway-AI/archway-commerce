@@ -33,7 +33,7 @@ export const personOnly = (what: string, run: Executor): Executor => async (ctx,
  */
 export const SUBSCRIPTION_PERSON_ONLY: ReadonlySet<string> = new Set([
   "cm.subscription.draft_open", "cm.subscription.draft_edit", "cm.subscription.draft_commit", "cm.subscription.set_next_billing_date", "cm.subscription.unskip",
-  "cm.subscription.fail", "cm.subscription.create", "cm.subscription.atomic_create", "cm.subscription.billing_attempt_create",
+  "cm.subscription.fail", "cm.subscription.create", "cm.subscription.atomic_create", "cm.subscription.billing_cycle_batch", "cm.subscription.billing_attempt_create",
 ]);
 export const SUBSCRIPTION_PERSON_ONLY_REASON = "Only a person can run this subscription action";
 

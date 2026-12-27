@@ -1,6 +1,7 @@
 // What each subscription action does when governance lets it run (src/governance/executors.ts spreads this into buildExecutors).
 // Contract actions select the stored billing engine before requiring a provider client.
 import { installationGrant } from "../apps/installation-grant.ts";
+import { recordBillingBatch } from "./billing-batch.ts";
 import { selectDelivery } from "./customer-delivery.ts";
 import { object, WriteError } from "../admin/input.ts";
 import type { Write } from "../content/executors.ts";
@@ -104,6 +105,7 @@ export function subscriptionExecutors(write: Write, stripe: StripePort | undefin
     }) };
   };
   // Refused for an agent key, or an app that does not own the contract, before anything is claimed or asked of Stripe.
+  executors["cm.subscription.billing_cycle_batch"] = write(200, recordBillingBatch);
   executors["cm.subscription.billing_attempt_create"] = async ({ db, orgId, requester }, p) => {
     personOrApp(requester);
     if (requester.app) {
