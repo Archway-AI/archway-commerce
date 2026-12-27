@@ -417,6 +417,8 @@ export function actionNeedsAll(action: string, params: Record<string, unknown> =
 
 /** What an app needs to run `action` with `params`; `null` when an app may never run it, or (a mixed metafieldsSet batch) when one scope cannot say it: see actionNeedsAll. */
 export function actionNeeds(action: string, params: Record<string, unknown> = {}): readonly string[] | null {
+  // Shopify grants price list edits through products. Native market routes retain their market scope.
+  if ((action === "cm.market.set_prices" || action === "cm.market.remove_prices") && params.graphqlDigest) return ["write_products"];
   if (action === "cm.saved_search.manage") return savedSearchScopes((params.body as { resourceType?: unknown } | undefined)?.resourceType);
   if (action === "cm.order.cancel" && (params.body as { cancelSubscription?: unknown } | undefined)?.cancelSubscription === true) return null;
   if (action === "cm.metafield.set" || action === "cm.metafield.delete") {

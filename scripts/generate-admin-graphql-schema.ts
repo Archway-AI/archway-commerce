@@ -12,6 +12,8 @@ import { automaticFields, automaticInputs } from "./automatic-discounts-contract
 import { purchaseFields } from "./purchase-orders-contract.ts";
 import { publicationFields, publicationInputs } from "./publications-contract.ts";
 import { abandonedFields } from "./abandoned-checkouts-contract.ts";
+import { marketCatalogFields } from "./market-catalogs-contract.ts";
+import { fixedPriceFields } from "./fixed-prices-contract.ts";
 import { marketFields, marketInputs } from "./markets-contract.ts";
 import { offerFields, offerInputs } from "./offers-contract.ts";
 import { transferFields, transferInputs } from "./inventory-transfers-contract.ts";
@@ -39,6 +41,9 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ...purchaseFields,
   ...publicationFields,
   ...marketFields,
+  ...marketCatalogFields,
+  ...fixedPriceFields,
+  Market: [...marketFields.Market, ...marketCatalogFields.Market],
   ...offerFields,
   ...transferFields,
   ...orderEditFields,
@@ -59,6 +64,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     ...purchaseFields.QueryRoot,
     ...publicationFields.QueryRoot,
     ...marketFields.QueryRoot,
+    ...marketCatalogFields.QueryRoot,
     ...transferFields.QueryRoot,
     ...orderEditFields.QueryRoot, ...returnFields.QueryRoot, ...shipmentFields.QueryRoot,
     "inventoryProperties",
@@ -118,6 +124,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     ...automaticFields.Mutation,
     ...publicationFields.Mutation,
     ...marketFields.Mutation,
+    ...fixedPriceFields.Mutation,
     ...offerFields.Mutation,
     ...transferFields.Mutation,
     ...orderEditFields.Mutation, ...returnFields.Mutation, ...shipmentFields.Mutation,
@@ -196,7 +203,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ],
   ProductCompareAtPriceRange: ["minVariantCompareAtPrice", "maxVariantCompareAtPrice"],
   Product: [
-    "metafields", "combinedListingRole", "defaultCursor", "inCollection", "mediaCount", "compareAtPriceRange", "hasVariantsThatRequiresComponents", "productParents", "hasOutOfStockVariants", "translations",
+    "contextualPricing", "metafields", "combinedListingRole", "defaultCursor", "inCollection", "mediaCount", "compareAtPriceRange", "hasVariantsThatRequiresComponents", "productParents", "hasOutOfStockVariants", "translations",
     ...publicationFields.Publishable,
     "sellingPlanGroups", "sellingPlanGroupsCount",
     "id", "legacyResourceId", "handle", "title", "description", "descriptionHtml",
@@ -220,7 +227,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ProductOptionValue: ["id", "name", "hasVariants"],
   ProductVariantBarcode: ["value"],
   ProductVariant: [
-    "metafields", "defaultCursor", "translations", "sellableOnlineQuantity", "requiresComponents", "productParents",
+    "contextualPricing", "metafields", "defaultCursor", "translations", "sellableOnlineQuantity", "requiresComponents", "productParents",
     "barcodes", "sellingPlanGroups", "sellingPlanGroupsCount",
     "id", "legacyResourceId", "title", "displayName", "sku", "barcode", "price", "compareAtPrice",
     "position", "taxable", "inventoryPolicy", "inventoryQuantity", "availableForSale",
@@ -470,6 +477,7 @@ const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
   ...automaticInputs,
   ...publicationInputs,
   ...marketInputs,
+  ContextualPricingContext: ["country"],
   ...offerInputs,
   ...transferInputs,
   ...returnInputs,
@@ -566,7 +574,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   }
   const transferErrorCodes = transferFields.Mutation.map((name) => name[0].toUpperCase() + name.slice(1) + "UserErrorCode");
   for (const enumName of [
-    ...transferErrorCodes, "MarketUserErrorCode", "ChannelUpdateUserErrorCode", "PublicationUserErrorCode",
+    ...transferErrorCodes, "MarketUserErrorCode", "PriceListPriceUserErrorCode", "ChannelUpdateUserErrorCode", "PublicationUserErrorCode",
     "ArticleCreateUserErrorCode", "ArticleUpdateUserErrorCode", "ArticleDeleteUserErrorCode", "PageCreateUserErrorCode", "PageUpdateUserErrorCode", "PageDeleteUserErrorCode", "BlogCreateUserErrorCode", "BlogUpdateUserErrorCode", "BlogDeleteUserErrorCode",
     "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",
     "MetafieldDefinitionPinUserErrorCode", "MetafieldDefinitionUnpinUserErrorCode",

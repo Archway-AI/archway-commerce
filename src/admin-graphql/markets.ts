@@ -1,6 +1,7 @@
 import { and, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { UserError } from "../admin/input.ts";
+import { marketCatalogLinks } from "./market-catalogs.ts";
 import { marketCountries, markets } from "../db/schema.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { shownBody } from "../governance/run.ts";
@@ -45,6 +46,7 @@ function marketNode(ctx: AdminGraphqlCtx, market: View) {
   const regional = market.primary || market.regions.length > 0;
   return {
     __typename: "Market",
+    ...marketCatalogLinks(ctx, market.uuid),
     id: market.id, createdAt: market.createdAt, name: market.name, handle: market.handle, status: market.status,
     type: regional ? "REGION" : "NONE",
     conditions: {
@@ -71,7 +73,7 @@ function marketNode(ctx: AdminGraphqlCtx, market: View) {
   };
 }
 
-function readNode(ctx: AdminGraphqlCtx, row: typeof markets.$inferSelect, countries: string[]) {
+export function readMarketNode(ctx: AdminGraphqlCtx, row: typeof markets.$inferSelect, countries: string[]) {
   const market = presentMarket({ ...row, countries });
   return marketNode(ctx, { ...market, createdAt: row.createdAt.toISOString() });
 }
@@ -91,7 +93,7 @@ async function lookup(ctx: AdminGraphqlCtx, raw: string) {
 
 async function byId(ctx: AdminGraphqlCtx, raw: string) {
   const market = await lookup(ctx, raw);
-  return market && readNode(ctx, market, market.countries);
+  return market && readMarketNode(ctx, market, market.countries);
 }
 
 function countryRows(ctx: AdminGraphqlCtx) {
@@ -122,9 +124,8 @@ const sorts: Record<string, SQLWrapper> = {
   MARKET_CONDITION_TYPES: marketType, MARKET_TYPE: marketType,
 };
 
-async function marketPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { type?: string | null }) {
-  const scope = eq(markets.orgId, ctx.orgId);
-  const search = searchInSql(args.query, (field, op, value, prefix) => {
+export function marketSearch(query?: string | null) {
+  return searchInSql(query, (field, op, value, prefix) => {
     if (field === "id") return idMatches(markets.legacyId, markets.id, value, "Market", op);
     if (field === "created_at") return dateMatches(markets.createdAt, op, value === "now" ? new Date().toISOString() : value);
     if (op !== "=") throw new GraphQLError("Market comparisons require an ID or creation date.", { extensions: { code: "BAD_USER_INPUT" } });
@@ -138,7 +139,11 @@ async function marketPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { type?: 
       default: throw new GraphQLError(`Unsupported market filter: ${field}`, { extensions: { code: "BAD_USER_INPUT" } });
     }
   }, (value, prefix) => textMatches(markets.name, value, prefix));
-  const filter = and(scope, args.type ? eq(marketType, args.type) : undefined, search);
+}
+
+async function marketPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { type?: string | null }) {
+  const scope = eq(markets.orgId, ctx.orgId);
+  const filter = and(scope, args.type ? eq(marketType, args.type) : undefined, marketSearch(args.query));
   const columns: [SQLWrapper, ...SQLWrapper[]] = args.sortKey === "ID"
     ? [markets.legacyId] : [sorts[args.sortKey ?? "NAME"], markets.legacyId];
   const countries = await once(ctx, "market:groups", async () => {
@@ -151,7 +156,7 @@ async function marketPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { type?: 
     return groups;
   });
   return paginateInSql(ctx.db, markets, "Market", scope, filter, { columns }, args,
-    row => readNode(ctx, row, countries.get(row.id) ?? []));
+    row => readMarketNode(ctx, row, countries.get(row.id) ?? []));
 }
 
 export const marketQueryResolvers = {

@@ -17,10 +17,10 @@ import { sanitizeHtml } from "../admin/sanitize.ts";
 import { SITEMAP_PAGE_SIZE, createCatalogPort } from "./port.ts";
 import type { Article, Blog, CatalogPort, Collection, Media, Option, Page, Policy, Product, ProductFilter, ProductListQuery, ProductRef, ProductWindow, ProductWindowRequest, SitemapType, Variant } from "./port.ts";
 
-import { loadPresentment, ratedCurrencies, readFixedPrices, readMarkets, compareAtPrice, unitPrice } from "../markets/store.ts";
-import type { FixedPrice, Market, Presentment } from "../markets/store.ts";
+import { ratedCurrencies, readMarkets } from "../markets/store.ts";
+import type { Market } from "../markets/store.ts";
 import { countListReads, inLookupSlot } from "../http/query-budget.ts";
-import { tickBatch } from "./loaders.ts";
+import { catalogPricing, type CatalogPricing } from "./market-pricing.ts";
 import { applyRules, loadSearchRules } from "./search-merchandising.ts";
 import type { SearchRules } from "./search-merchandising.ts";
 import { externalVideoOf, featuredStill, playableSources, stillOf } from "./media-view.ts";
@@ -64,39 +64,22 @@ const seoOf = (ctx: Ctx, type: Translatable, r: { id: string; seoTitle: string |
 
 // ---- markets: what the shopper's country pays ------------------------------------------------------------
 
-type MarketView = { market: Market | null; presentment: Presentment | null; fixed: (variantId: string) => Promise<FixedPrice | undefined> };
-const marketViews = new WeakMap<Ctx, Promise<MarketView>>();
-/**
- * The market of `@inContext(country)`, read once per request. `presentment` is null when the country buys in the shop's own market (or its market
- * has no rate yet): prices then pass through untouched. Fixed prices are read in one batch per turn of the event loop, for the variants asked about.
- */
-function marketView(ctx: Ctx): Promise<MarketView> {
+const marketViews = new WeakMap<Ctx, Promise<CatalogPricing>>();
+
+function marketView(ctx: Ctx) {
   let view = marketViews.get(ctx);
   if (!view) {
     view = (async () => {
-      // No country in the request means the shop's own market: nothing to convert, and nothing to look up.
-      if (!ctx.country) return { market: null, presentment: null, fixed: async () => undefined };
-      const market = await catalog(ctx).market();
-      // The primary market (or none) sells at the shop's own prices: nothing to convert, so the shop is not read for it.
-      const presentment = market && !market.isPrimary ? await loadPresentment(ctx.db, ctx.orgId, market, (await catalog(ctx).shop()).currency) : null;
-      const batch = tickBatch<FixedPrice | null>(async (ids) => {
-        const found = presentment ? await readFixedPrices(ctx.db, ctx.orgId, presentment.marketId, ids) : new Map<string, FixedPrice>();
-        return new Map(ids.map((id) => [id, found.get(id) ?? null]));
-      });
-      return { market, presentment, fixed: async (id) => (presentment ? (await batch(id)) ?? undefined : undefined) };
+      const market = ctx.country ? await catalog(ctx).market() : null;
+      return catalogPricing(ctx.db, ctx.orgId, market, async () => (await catalog(ctx).shop()).currency);
     })();
     marketViews.set(ctx, view);
   }
   return view;
 }
 
-/** A variant's price and compare-at price as the shopper's market shows them, with the currency they are in. */
 async function shownPrices(ctx: Ctx, v: { id: string; priceMinor: string; compareAtMinor: string | null; currency: string }) {
-  const { presentment, fixed } = await marketView(ctx);
-  if (!presentment) return { presentment, currency: v.currency, price: BigInt(v.priceMinor), compareAt: v.compareAtMinor == null ? null : BigInt(v.compareAtMinor) };
-  const own = await fixed(v.id);
-  const p: Presentment = own ? { ...presentment, fixed: new Map([[v.id, own]]) } : presentment;
-  return { presentment, currency: presentment.currency, price: unitPrice(p, v.id, BigInt(v.priceMinor)), compareAt: compareAtPrice(p, v.id, v.compareAtMinor == null ? null : BigInt(v.compareAtMinor)) };
+  return (await marketView(ctx)).prices(v);
 }
 
 // ---- pagination -----------------------------------------------------------------------------

@@ -5,6 +5,8 @@ import { discountQueryResolvers } from "./discount-metafields.ts";
 import { resolveAutomaticNode, resolveDiscountNode } from "./automatic-discounts.ts";
 import { resolvePurchaseNode } from "./purchase-orders.ts";
 import { publishableFields, resolvePublicationNode } from "./publications.ts";
+import { resolveMarketCatalogNode } from "./market-catalogs.ts";
+import { productPricing, variantPricing } from "./contextual-pricing.ts";
 import { resolveMarketNode } from "./markets.ts";
 import { resolveTransferNode } from "./inventory-transfers.ts";
 import { resolveOrderEditNode } from "./order-edits.ts";
@@ -511,6 +513,7 @@ export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: Produc
   };
   return {
     __typename: "ProductVariant",
+    contextualPricing: variantPricing(ctx, product, v),
     ...planGroupFields(ctx, product.id, v.id),
     barcodes: (args: PageArgs) => paginate("ProductVariantBarcode", v.barcode ? [v.barcode] : [], () => String(v.legacyId), args, (value) => ({ value })),
     ...merchantMetafields(ctx, "PRODUCTVARIANT", v.id),
@@ -580,6 +583,7 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
 
   return {
     __typename: "Product",
+    contextualPricing: productPricing(ctx, p, loadVariants),
     ...publishableFields(ctx, "product", p.id),
     ...planGroupFields(ctx, p.id),
     ...merchantMetafields(ctx, "PRODUCT", p.id),
@@ -1566,6 +1570,7 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "DiscountAutomaticNode": return resolveAutomaticNode(ctx, rawId);
     case "InventoryPurchaseOrder": case "InventoryPurchaseOrderLineItem": return resolvePurchaseNode(ctx, rawId);
     case "Channel": case "Publication": return resolvePublicationNode(ctx, rawId);
+    case "MarketCatalog": case "PriceList": return resolveMarketCatalogNode(ctx, rawId);
     case "Market": case "MarketRegionCountry": return resolveMarketNode(ctx, rawId);
     case "InventoryTransfer": case "InventoryTransferLineItem":
     case "InventoryShipment": case "InventoryShipmentLineItem": return resolveTransferNode(ctx, rawId);

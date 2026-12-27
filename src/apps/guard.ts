@@ -106,6 +106,10 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   FulfillmentService: ["read_fulfillments"],
   AllDiscountItems: DISCOUNTS, DiscountCollections: DISCOUNTS, DiscountProducts: DISCOUNTS,
   Publication: PUBLICATIONS, Channel: PUBLICATIONS, Publishable: PRODUCTS,
+  Catalog: PRODUCTS, MarketCatalog: PRODUCTS, PriceList: PRODUCTS, PriceListAdjustment: PRODUCTS,
+  PriceListParent: PRODUCTS, PriceListAdjustmentSettings: PRODUCTS, PriceListPrice: PRODUCTS, PriceListPriceUserError: OPEN,
+  ProductContextualPricing: PRODUCTS, ProductVariantContextualPricing: PRODUCTS, QuantityRule: PRODUCTS,
+  QuantityPriceBreak: PRODUCTS, PricingAuditTrail: PRODUCTS, AuditTrailAdjustment: PRODUCTS,
   Market: MARKETS, MarketRegion: MARKETS, MarketRegionCountry: MARKETS, MarketConditions: MARKETS,
   RegionsCondition: MARKETS, MarketCurrencySettings: MARKETS, MarketPriceInclusions: MARKETS, CurrencySetting: MARKETS,
   MarketsResolvedValues: MARKETS, ResolvedPriceInclusivity: MARKETS, MarketUserError: OPEN,
@@ -229,6 +233,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   inventoryShipmentMarkInTransit: ["write_inventory_shipments"], inventoryShipmentReceive: ["write_inventory_shipments_received_items"],
   channelUpdate: ["write_channels"], publicationUpdate: ["write_publications"],
   publishablePublish: ["write_publications"], publishableUnpublish: ["write_publications"],
+  priceListFixedPricesAdd: ["write_products"], priceListFixedPricesDelete: ["write_products"], priceListFixedPricesUpdate: ["write_products"],
   marketCreate: ["write_markets"], marketUpdate: ["write_markets"], marketDelete: ["write_markets"],
   discountCodeFreeShippingCreate: ["write_discounts"], discountCodeFreeShippingUpdate: ["write_discounts"],
   discountAutomaticFreeShippingCreate: ["write_discounts"], discountAutomaticFreeShippingUpdate: ["write_discounts"],
@@ -346,6 +351,8 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
   if ((typeName === "MetafieldConnection" && field.name === "nodes") || (typeName === "MetafieldEdge" && field.name === "node")) return OPEN;
   if ((typeName === "Product" || typeName === "Collection" || typeName === "Publishable") &&
       ["publishedOnPublication", "availablePublicationsCount", "resourcePublicationsCount", "unpublishedPublications"].includes(field.name)) return PUBLICATIONS;
+  if (typeName === "Market" && field.name === "catalogsCount") return PRODUCTS;
+  if (typeName === "MarketCatalog" && field.name === "marketsCount") return MARKETS;
   if (typeName === "InventoryItem" && field.name === "unitCost") return INVENTORY;
   // A Count does not identify the underlying resource, so enforce its scope before counting.
   if (typeName === "QueryRoot") {
@@ -371,7 +378,7 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
       case "urlRedirectSavedSearches": return NAVIGATION;
       case "draftOrderSavedSearches":
       case "draftOrdersCount": return DRAFT_ORDERS;
-      case "productsCount": case "productVariantsCount": case "collectionsCount": return PRODUCTS;
+      case "catalogsCount": case "productsCount": case "productVariantsCount": case "collectionsCount": return PRODUCTS;
       case "pendingOrdersCount": case "abandonedCheckoutsCount": case "ordersCount": return ORDERS;
       case "locationsAvailableForDeliveryProfilesConnection": return ["read_locations", "read_shipping"];
       case "customersCount": return CUSTOMERS;

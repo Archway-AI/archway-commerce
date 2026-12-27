@@ -322,6 +322,19 @@ input AttributeInput {
   value: String!
 }
 
+type AuditTrailAdjustment {
+  label: String!
+  price: MoneyV2!
+  type: AuditTrailAdjustmentType!
+  value: Decimal!
+}
+
+enum AuditTrailAdjustmentType {
+  ADDITION
+  MULTIPLICATION
+  REPLACEMENT
+}
+
 input AuthorInput {
   name: String
 }
@@ -724,6 +737,37 @@ enum CalculatedShippingLineStagedStatus {
   NONE
   ADDED
   REMOVED
+}
+
+interface Catalog implements Node {
+  createdAt: DateTime!
+  id: ID!
+  priceList: PriceList
+  status: CatalogStatus!
+}
+
+type CatalogConnection {
+  edges: [CatalogEdge!]!
+  nodes: [Catalog!]!
+  pageInfo: PageInfo!
+}
+
+type CatalogEdge {
+  cursor: String!
+  node: Catalog!
+}
+
+enum CatalogSortKeys {
+  ID
+  RELEVANCE
+  TITLE
+  TYPE
+}
+
+enum CatalogStatus {
+  ACTIVE
+  ARCHIVED
+  DRAFT
 }
 
 enum CatalogType {
@@ -1558,6 +1602,10 @@ input CollectionUpdateSubCollectionsSourceInput {
 enum CombinedListingsRole {
   PARENT
   CHILD
+}
+
+input ContextualPricingContext {
+  country: CountryCode
 }
 
 type Count {
@@ -5788,6 +5836,8 @@ input MailingAddressInput {
 }
 
 type Market implements Node {
+  catalogs(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketCatalogConnection!
+  catalogsCount: Count
   conditions: MarketConditions
   createdAt: DateTime!
   currencySettings: MarketCurrencySettings
@@ -5797,6 +5847,26 @@ type Market implements Node {
   priceInclusions: MarketPriceInclusions
   status: MarketStatus!
   type: MarketType!
+}
+
+type MarketCatalog implements Catalog & Node {
+  createdAt: DateTime!
+  id: ID!
+  markets(type: MarketType = null, status: MarketStatus = null, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketConnection!
+  marketsCount(type: MarketType = null, status: MarketStatus = null, query: String, limit: Int): Count
+  priceList: PriceList
+  status: CatalogStatus!
+}
+
+type MarketCatalogConnection {
+  edges: [MarketCatalogEdge!]!
+  nodes: [MarketCatalog!]!
+  pageInfo: PageInfo!
+}
+
+type MarketCatalogEdge {
+  cursor: String!
+  node: MarketCatalog!
 }
 
 enum MarketConditionApplicationType {
@@ -7341,6 +7411,9 @@ type Mutation {
   pageCreate(page: PageCreateInput!): PageCreatePayload
   pageDelete(id: ID!): PageDeletePayload
   pageUpdate(id: ID!, page: PageUpdateInput!): PageUpdatePayload
+  priceListFixedPricesAdd(priceListId: ID!, prices: [PriceListPriceInput!]!): PriceListFixedPricesAddPayload
+  priceListFixedPricesDelete(priceListId: ID!, variantIds: [ID!]!): PriceListFixedPricesDeletePayload
+  priceListFixedPricesUpdate(priceListId: ID!, pricesToAdd: [PriceListPriceInput!]!, variantIdsToDelete: [ID!]!): PriceListFixedPricesUpdatePayload
   productCreate(product: ProductCreateInput, media: [CreateMediaInput!]): ProductCreatePayload
   productDelete(input: ProductDeleteInput!, synchronous: Boolean = true): ProductDeletePayload
   productDuplicate(productId: ID!, newTitle: String!, newStatus: ProductStatus, includeImages: Boolean = false, includeTranslations: Boolean = false, synchronous: Boolean = true): ProductDuplicatePayload
@@ -8041,11 +8114,134 @@ type PickupInStoreLocation {
   title: String!
 }
 
+type PriceList implements Node {
+  catalog: Catalog
+  createdAt: DateTime!
+  currency: CurrencyCode!
+  fixedPricesCount: Int!
+  id: ID!
+  name: String!
+  parent: PriceListParent
+  prices(originType: PriceListPriceOriginType, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): PriceListPriceConnection!
+  quantityRules(originType: QuantityRuleOriginType, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): QuantityRuleConnection!
+}
+
+type PriceListAdjustment {
+  type: PriceListAdjustmentType!
+  value: Float!
+}
+
+type PriceListAdjustmentSettings {
+  compareAtMode: PriceListCompareAtMode!
+}
+
+enum PriceListAdjustmentType {
+  PERCENTAGE_DECREASE
+  PERCENTAGE_INCREASE
+}
+
+enum PriceListCompareAtMode {
+  ADJUSTED
+  NULLIFY
+}
+
+type PriceListConnection {
+  edges: [PriceListEdge!]!
+  nodes: [PriceList!]!
+  pageInfo: PageInfo!
+}
+
+type PriceListEdge {
+  cursor: String!
+  node: PriceList!
+}
+
+type PriceListFixedPricesAddPayload {
+  prices: [PriceListPrice!]
+  userErrors: [PriceListPriceUserError!]!
+}
+
+type PriceListFixedPricesDeletePayload {
+  deletedFixedPriceVariantIds: [ID!]
+  userErrors: [PriceListPriceUserError!]!
+}
+
+type PriceListFixedPricesUpdatePayload {
+  deletedFixedPriceVariantIds: [ID!]
+  priceList: PriceList
+  pricesAdded: [PriceListPrice!]
+  userErrors: [PriceListPriceUserError!]!
+}
+
+type PriceListParent {
+  adjustment: PriceListAdjustment!
+  settings: PriceListAdjustmentSettings!
+}
+
+type PriceListPrice {
+  compareAtPrice: MoneyV2
+  originType: PriceListPriceOriginType!
+  price: MoneyV2!
+  quantityPriceBreaks(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: QuantityPriceBreakSortKeys = MINIMUM_QUANTITY): QuantityPriceBreakConnection!
+  variant: ProductVariant!
+}
+
+type PriceListPriceConnection {
+  edges: [PriceListPriceEdge!]!
+  nodes: [PriceListPrice!]!
+  pageInfo: PageInfo!
+}
+
+type PriceListPriceEdge {
+  cursor: String!
+  node: PriceListPrice!
+}
+
+input PriceListPriceInput {
+  variantId: ID!
+  price: MoneyInput!
+  compareAtPrice: MoneyInput
+}
+
+enum PriceListPriceOriginType {
+  FIXED
+  RELATIVE
+}
+
+type PriceListPriceUserError {
+  code: PriceListPriceUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PriceListPriceUserErrorCode {
+  BLANK
+  PRICE_LIST_NOT_FOUND
+  PRICE_LIST_CURRENCY_MISMATCH
+  LOCAL_CURRENCY_GIFT_CARD_ISSUANCE_CURRENCY_MISMATCH
+  LOCAL_CURRENCY_GIFT_CARD_LIMIT_EXCEEDED
+  VARIANT_NOT_FOUND
+  PRICE_NOT_FIXED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+enum PriceListSortKeys {
+  CREATED_AT
+  ID
+  NAME
+}
+
+type PricingAuditTrail {
+  priceAdjustments: [AuditTrailAdjustment!]!
+}
+
 type Product implements HasMetafields & Node & Publishable {
   availablePublicationsCount: Count
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String): CollectionConnection!
   combinedListingRole: CombinedListingsRole
   compareAtPriceRange: ProductCompareAtPriceRange
+  contextualPricing(context: ContextualPricingContext!): ProductContextualPricing!
   createdAt: DateTime!
   defaultCursor: String!
   description(truncateAt: Int): String!
@@ -8110,6 +8306,13 @@ type ProductConnection {
   edges: [ProductEdge!]!
   nodes: [Product!]!
   pageInfo: PageInfo!
+}
+
+type ProductContextualPricing {
+  fixedQuantityRulesCount: Int!
+  maxVariantPricing: ProductVariantContextualPricing
+  minVariantPricing: ProductVariantContextualPricing
+  priceRange: ProductPriceRangeV2!
 }
 
 input ProductCreateInput {
@@ -8446,6 +8649,7 @@ type ProductVariant implements HasMetafields & Node {
   barcode: String @deprecated
   barcodes(first: Int, after: String, last: Int, before: String): ProductVariantBarcodeConnection!
   compareAtPrice: Money
+  contextualPricing(context: ContextualPricingContext!): ProductVariantContextualPricing!
   createdAt: DateTime!
   defaultCursor: String!
   displayName: String!
@@ -8504,6 +8708,15 @@ type ProductVariantConnection {
   edges: [ProductVariantEdge!]!
   nodes: [ProductVariant!]!
   pageInfo: PageInfo!
+}
+
+type ProductVariantContextualPricing {
+  auditTrail: PricingAuditTrail!
+  compareAtPrice: MoneyV2
+  price: MoneyV2!
+  quantityPriceBreaks(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: QuantityPriceBreakSortKeys = MINIMUM_QUANTITY): QuantityPriceBreakConnection!
+  quantityRule: QuantityRule!
+  unitPrice: MoneyV2
 }
 
 input ProductVariantDetachMediaInput {
@@ -8835,6 +9048,57 @@ input PurchasingEntityInput {
   customerId: ID
 }
 
+type QuantityPriceBreak implements Node {
+  createdAt: DateTime!
+  id: ID!
+  minimumQuantity: Int!
+  price: MoneyV2!
+  priceList: PriceList!
+  variant: ProductVariant!
+}
+
+type QuantityPriceBreakConnection {
+  edges: [QuantityPriceBreakEdge!]!
+  nodes: [QuantityPriceBreak!]!
+  pageInfo: PageInfo!
+}
+
+type QuantityPriceBreakEdge {
+  cursor: String!
+  node: QuantityPriceBreak!
+}
+
+enum QuantityPriceBreakSortKeys {
+  CREATED_AT
+  ID
+  MINIMUM_QUANTITY
+}
+
+type QuantityRule {
+  increment: Int!
+  isDefault: Boolean!
+  maximum: Int
+  minimum: Int!
+  originType: QuantityRuleOriginType!
+  productVariant: ProductVariant!
+}
+
+type QuantityRuleConnection {
+  edges: [QuantityRuleEdge!]!
+  nodes: [QuantityRule!]!
+  pageInfo: PageInfo!
+}
+
+type QuantityRuleEdge {
+  cursor: String!
+  node: QuantityRule!
+}
+
+enum QuantityRuleOriginType {
+  FIXED
+  RELATIVE
+}
+
 type QueryRoot {
   abandonedCheckouts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: AbandonedCheckoutSortKeys = ID, query: String, savedSearchId: ID): AbandonedCheckoutConnection!
   abandonedCheckoutsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
@@ -8850,6 +9114,9 @@ type QueryRoot {
   blogsCount(query: String, limit: Int = 10000): Count
   bulkOperation(id: ID!): BulkOperation
   bulkOperations(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: BulkOperationsSortKeys = CREATED_AT, query: String): BulkOperationConnection!
+  catalog(id: ID!): Catalog
+  catalogs(type: CatalogType = null, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CatalogSortKeys = ID, query: String): CatalogConnection!
+  catalogsCount(type: CatalogType = null, query: String, limit: Int = 10000): Count
   channel(id: ID!): Channel
   channelByHandle(handle: String!): Channel
   channels(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ChannelConnection!
@@ -8936,6 +9203,8 @@ type QueryRoot {
   pages(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: PageSortKeys = ID, query: String, savedSearchId: ID): PageConnection!
   pagesCount(limit: Int = 10000): Count
   pendingOrdersCount: Count
+  priceList(id: ID!): PriceList
+  priceLists(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: PriceListSortKeys = ID): PriceListConnection!
   product(id: ID!): Product
   productByHandle(handle: String!): Product @deprecated
   productSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!

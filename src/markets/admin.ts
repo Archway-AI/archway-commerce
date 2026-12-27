@@ -351,25 +351,6 @@ export function parsePrices(value: unknown, currency: string, path = "prices"): 
   });
 }
 
-/** `currency` is the one the prices were written in when the request was made; it must still be the market's, checked under the market's row lock. */
-export async function setMarketPrices(tx: Tx, orgId: string, marketId: string, prices: PriceInput[], currency: string) {
-  const [market] = await tx.select().from(markets).where(and(eq(markets.orgId, orgId), eq(markets.id, marketId))).for("update");
-  if (!market) throw new UserError(404, "Market not found");
-  if (market.currency.trim() !== currency) throw new UserError(409, `The market now sells in ${market.currency.trim()}, not ${currency}; send the prices again`, { field: ["prices"], code: "CURRENCY_CHANGED" });
-  if (market.isPrimary) throw new UserError(400, "The primary market sells at the shop's prices; change the variants", { code: "INVALID" });
-  const found = await tx.select({ id: variants.id, legacyId: variants.legacyId }).from(variants)
-    .where(and(eq(variants.orgId, orgId), inArray(variants.legacyId, prices.map((p) => BigInt(p.variantLegacyId)))));
-  const byLegacy = new Map(found.map((v) => [String(v.legacyId), v.id]));
-  const missing = prices.findIndex((p) => !byLegacy.has(p.variantLegacyId));
-  if (missing >= 0) throw new UserError(404, "A variant was not found", { field: field(`prices[${missing}].variantId`), code: "VARIANT_NOT_FOUND" });
-  const now = new Date();
-  await tx.insert(marketPrices).values(prices.map((p) => ({ orgId, marketId, variantId: byLegacy.get(p.variantLegacyId)!, priceMinor: BigInt(p.priceMinor), compareAtMinor: p.compareAtMinor === null ? null : BigInt(p.compareAtMinor), updatedAt: now })))
-    .onConflictDoUpdate({ target: [marketPrices.orgId, marketPrices.marketId, marketPrices.variantId], set: { priceMinor: sql`excluded.price_minor`, compareAtMinor: sql`excluded.compare_at_minor`, updatedAt: now } });
-  await tx.update(markets).set({ updatedAt: now, version: sql`${markets.version} + 1` }).where(and(eq(markets.orgId, orgId), eq(markets.id, marketId)));
-  await queue(tx, orgId, "markets/update", marketPayload((await readMarket(tx, orgId, marketId))!));
-  return { prices: prices.map((p) => ({ variantId: gid("ProductVariant", p.variantLegacyId), price: { amount: decimal(p.priceMinor, market.currency.trim()), currencyCode: market.currency.trim() }, compareAtPrice: p.compareAtMinor === null ? null : { amount: decimal(p.compareAtMinor, market.currency.trim()), currencyCode: market.currency.trim() } })), userErrors: [] };
-}
-
 export function parseVariantIds(value: unknown, path = "variantIds"): string[] {
   if (!Array.isArray(value) || !value.length || value.length > 250) throw bad(path, `${path} must be a list of 1 to 250 ProductVariant ids`);
   return value.map((v, i) => {
@@ -379,16 +360,92 @@ export function parseVariantIds(value: unknown, path = "variantIds"): string[] {
   });
 }
 
-export async function removeMarketPrices(tx: Tx, orgId: string, marketId: string, variantLegacyIds: string[]) {
+/** One Shopify update can replace some prices and restore others to market pricing. */
+export function parsePriceUpdate(input: Input, currency: string) {
+  const prices = Array.isArray(input.pricesToAdd) && !input.pricesToAdd.length
+    ? [] : parsePrices(input.pricesToAdd, currency, "pricesToAdd");
+  const variantIds = Array.isArray(input.variantIdsToDelete) && !input.variantIdsToDelete.length
+    ? [] : parseVariantIds(input.variantIdsToDelete, "variantIdsToDelete");
+  if (!prices.length && !variantIds.length) throw bad("pricesToAdd", "Supply a price to add or a variant to remove.", "BLANK");
+  const targets = new Set(prices.map(p => p.variantLegacyId));
+  for (const [i, id] of variantIds.entries()) {
+    if (targets.has(id)) throw bad(`variantIdsToDelete[${i}]`, "A variant can appear only once in an update.");
+    targets.add(id);
+  }
+  return { prices, variantIds };
+}
+
+type PriceChange =
+  | { prices: PriceInput[]; currency: string; variantIds: string[] }
+  | { variantIds: string[]; requireFixed: boolean };
+
+async function changeMarketPrices(tx: Tx, orgId: string, marketId: string, change: PriceChange) {
   const [market] = await tx.select().from(markets).where(and(eq(markets.orgId, orgId), eq(markets.id, marketId))).for("update");
   if (!market) throw new UserError(404, "Market not found");
-  const found = await tx.select({ id: variants.id }).from(variants).where(and(eq(variants.orgId, orgId), inArray(variants.legacyId, variantLegacyIds.map(BigInt))));
-  const removed = found.length
-    ? await tx.delete(marketPrices).where(and(eq(marketPrices.orgId, orgId), eq(marketPrices.marketId, marketId), inArray(marketPrices.variantId, found.map((v) => v.id)))).returning({ id: marketPrices.variantId })
+  const currency = market.currency.trim();
+  const requireFixed = "prices" in change || change.requireFixed;
+  if ("prices" in change && currency !== change.currency) {
+    throw new UserError(409, `The market now sells in ${currency}, not ${change.currency}; send the prices again`, { field: ["prices"], code: "CURRENCY_CHANGED" });
+  }
+  if (market.isPrimary && requireFixed) throw new UserError(400, "The primary market sells at the shop's prices; change the variants", { code: "INVALID" });
+
+  const prices = "prices" in change ? change.prices : [];
+  const targets = [...prices.map(p => p.variantLegacyId), ...change.variantIds];
+  const found = await tx.select({ id: variants.id, legacyId: variants.legacyId }).from(variants)
+    .where(and(eq(variants.orgId, orgId), inArray(variants.legacyId, targets.map(BigInt))));
+  const byLegacy = new Map(found.map(v => [String(v.legacyId), v.id]));
+  const missing = prices.findIndex(p => !byLegacy.has(p.variantLegacyId));
+  if (missing >= 0) throw new UserError(404, "A variant was not found", { field: field(`prices[${missing}].variantId`), code: "VARIANT_NOT_FOUND" });
+
+  const ids = change.variantIds.flatMap(id => byLegacy.get(String(BigInt(id))) ?? []);
+  const removed = ids.length
+    ? await tx.delete(marketPrices).where(and(eq(marketPrices.orgId, orgId), eq(marketPrices.marketId, marketId), inArray(marketPrices.variantId, ids))).returning({ id: marketPrices.variantId })
     : [];
-  await tx.update(markets).set({ updatedAt: new Date(), version: sql`${markets.version} + 1` }).where(and(eq(markets.orgId, orgId), eq(markets.id, marketId)));
+  // The transaction rolls back the whole batch if a requested variant had no fixed price.
+  if (requireFixed && removed.length !== change.variantIds.length) {
+    const deleted = new Set(removed.map(row => row.id));
+    for (const [i, legacyId] of change.variantIds.entries()) {
+      const id = byLegacy.get(legacyId);
+      if (!id) throw bad(`variantIds[${i}]`, "A variant was not found", "VARIANT_NOT_FOUND");
+      if (!deleted.delete(id)) throw bad(`variantIds[${i}]`, "This variant has no fixed price.", "PRICE_NOT_FIXED");
+    }
+  }
+
+  const now = new Date();
+  if (prices.length) {
+    await tx.insert(marketPrices).values(prices.map(p => ({
+      orgId, marketId, variantId: byLegacy.get(p.variantLegacyId)!, priceMinor: BigInt(p.priceMinor),
+      compareAtMinor: p.compareAtMinor === null ? null : BigInt(p.compareAtMinor), updatedAt: now,
+    }))).onConflictDoUpdate({
+      target: [marketPrices.orgId, marketPrices.marketId, marketPrices.variantId],
+      set: { priceMinor: sql`excluded.price_minor`, compareAtMinor: sql`excluded.compare_at_minor`, updatedAt: now },
+    });
+  }
+  await tx.update(markets).set({ updatedAt: now, version: sql`${markets.version} + 1` }).where(and(eq(markets.orgId, orgId), eq(markets.id, marketId)));
   await queue(tx, orgId, "markets/update", marketPayload((await readMarket(tx, orgId, marketId))!));
-  return { removedCount: removed.length, userErrors: [] };
+  return removed.length;
+}
+
+export async function setMarketPrices(tx: Tx, orgId: string, marketId: string, prices: PriceInput[], currency: string, variantIds?: string[]) {
+  await changeMarketPrices(tx, orgId, marketId, { prices, currency, variantIds: variantIds ?? [] });
+  return {
+    prices: prices.map(p => ({
+      variantId: gid("ProductVariant", p.variantLegacyId),
+      price: { amount: decimal(p.priceMinor, currency), currencyCode: currency },
+      compareAtPrice: p.compareAtMinor === null ? null : { amount: decimal(p.compareAtMinor, currency), currencyCode: currency },
+    })),
+    ...(variantIds ? { deletedFixedPriceVariantIds: variantIds.map(id => gid("ProductVariant", id)) } : {}),
+    userErrors: [],
+  };
+}
+
+export async function removeMarketPrices(tx: Tx, orgId: string, marketId: string, variantIds: string[], requireFixed = false) {
+  const removedCount = await changeMarketPrices(tx, orgId, marketId, { variantIds, requireFixed });
+  return {
+    removedCount,
+    ...(requireFixed ? { deletedFixedPriceVariantIds: variantIds.map(id => gid("ProductVariant", id)) } : {}),
+    userErrors: [],
+  };
 }
 
 // ---- exchange rates ---------------------------------------------------------------------------------------------
