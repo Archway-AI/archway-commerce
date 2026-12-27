@@ -81,7 +81,7 @@ describe("SMS marketing consent", () => {
 
   test("a new phone and an explicit SMS consent in one request are both applied", async () => {
     const c = await d.customer({ phone: "+14155550211" });
-    await sms(c.id, { marketingState: "SUBSCRIBED" });
+    await sms(c.id, { marketingState: "SUBSCRIBED", consentUpdatedAt: "2025-12-01T00:00:00Z" });
     const v = (await d.api("GET", `/customers/${c.id}`)).body.version;
     const r = await d.api("PATCH", `/customers/${c.id}`, { phone: "+14155550212", expectedVersion: v, smsMarketingConsent: { marketingState: "SUBSCRIBED", consentUpdatedAt: "2026-01-01T00:00:00Z" } });
     assert.equal(r.status, 200, r.text);

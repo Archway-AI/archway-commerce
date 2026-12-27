@@ -159,6 +159,47 @@ describe("Customer consent through the 2026-10 Admin API", () => {
     assert.equal((await buyer.history()).length, 2);
   });
 
+  test("a stale opt-in cannot replace an opted-out phone, and a replacement starts without the old decision", async () => {
+    const original = "+14165550130";
+    const replacement = "+14165550131";
+    const buyer = await seed(609, original);
+    const client = await newClient(w.db, w.shop.orgId);
+    const { tokens } = await signIn(w.c, client, (await buyer.current()).email);
+    const accountPhone = async (phoneNumber: string, state: string) => {
+      const result = await accountQuery(w.c, tokens.access_token, "{ customer { phoneNumber { phoneNumber smsMarketingConsent { state } } } }");
+      assert.equal(result.json.errors, undefined);
+      assert.deepEqual(result.json.data.customer.phoneNumber, { phoneNumber, smsMarketingConsent: { state } });
+    };
+    await accountPhone(original, "NEVER_SUBSCRIBED");
+    const location = (await call("{ location { id } }", {})).data.location;
+    const decision = sms(buyer.id, "UNSUBSCRIBED", {
+      marketingOptInLevel: "SINGLE_OPT_IN", consentUpdatedAt: time, sourceLocationId: location.id,
+    });
+    const optedOut = await run(update("Sms"), decision);
+    assert.deepEqual(optedOut.userErrors, []);
+    await accountPhone(original, "UNSUBSCRIBED");
+    const person = await buyer.current();
+    const path = `/customers/${person.id}`;
+    const patch = { phone: replacement, source: "admin", expectedVersion: person.version };
+    const rejected = await w.admin("PATCH", path, {
+      ...patch, smsMarketingConsent: { marketingState: "SUBSCRIBED", consentUpdatedAt: "2025-01-01T00:00:00Z" },
+    });
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.json.userErrors[0].field.at(-1), "consentUpdatedAt");
+    assert.deepEqual(await run(read, { id: buyer.id }), optedOut.customer);
+    await w.ok("PATCH", path, patch);
+    await accountPhone(replacement, "NEVER_SUBSCRIBED");
+    const moved = await run(read, { id: buyer.id });
+    assert.deepEqual(moved.defaultPhoneNumber.smsMarketingConsent, {
+      state: "NEVER_SUBSCRIBED", optInLevel: null, sourceLocation: null, updatedAt: null, collectedFrom: null,
+    });
+    assert.equal((await buyer.history()).length, 1);
+    for (const state of ["PENDING", "SUBSCRIBED"]) {
+      assert.deepEqual((await run(update("Sms"), sms(buyer.id, state))).userErrors, []);
+      await accountPhone(replacement, state);
+    }
+  });
+
   test("SMS state, opt-in, source location and consent time round trip independently of email", async () => {
     const buyer = await seed(602);
     const location = (await call("{ location { id } }", {})).data.location;

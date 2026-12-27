@@ -27,7 +27,7 @@ import { emailHash } from "../customer/privacy.ts";
 import { recordConsentIn } from "../customer/consent.ts";
 import { customerPayload, queueCustomerEvent } from "../customer/events.ts";
 import { emailTaken, isEmailTaken } from "../customer/profile-input.ts";
-import { canImportSmsConsent, endSmsConsentForNewPhone, recordSmsConsentIn, smsConsentView } from "../customer/sms-consent.ts";
+import { canImportSmsConsent, checkSmsConsentTime, endSmsConsentForNewPhone, noSmsConsent, recordSmsConsentIn, smsConsentView } from "../customer/sms-consent.ts";
 import { mailingAddress } from "../orders/address.ts";
 import { rawDisplayCurrentTotal } from "../orders/edit.ts";
 import { CURRENT_TOTAL_DELTA, REFUND_EXCESS, SHIPPING_DISCOUNT, discountOffShipping, OWN_LINE_DISCOUNTS, RETAINED_RETURN_FEES, STATED_REFUNDS, STATED_SUBTOTAL, statedSubtotalOf, type StatedBeyondPaid } from "../orders/imported-refunds.ts";
@@ -146,12 +146,10 @@ export async function updateCustomer(live: Tx, orgId: string, id: string, expect
   const hasSmsDecision = smsConsent && (patch.source !== "import" || canImportSmsConsent(smsConsent, current.smsConsentAt));
   if ("phone" in set) {
     if (hasSmsDecision) {
+      checkSmsConsentTime(smsConsent.consentUpdatedAt ?? now, current.smsConsentAt);
       // A matching opt-in on a different phone is a new decision. Clear the
       // previous snapshot so deduplication cannot reuse its time or location.
-      set.smsMarketingState = "not_subscribed";
-      set.smsOptInLevel = null;
-      set.smsConsentAt = null;
-      set.smsConsentSource = null;
+      Object.assign(set, noSmsConsent);
     } else {
       await endSmsConsentForNewPhone(tx, orgId, id, now, patch.source ?? "admin");
     }

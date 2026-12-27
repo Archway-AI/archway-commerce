@@ -25,6 +25,14 @@ export function canImportSmsConsent(decision: SmsDecision, recordedAt: Date | nu
 const { oneOf, optional } = readers;
 const bad = (field: string, message: string) => new UserError(400, message, { field: ["input", "smsMarketingConsent", field], code: "INVALID" });
 
+export function checkSmsConsentTime(at: Date, recordedAt: Date | null) {
+  if (recordedAt && at < recordedAt) throw bad("consentUpdatedAt", "consentUpdatedAt is older than the SMS consent already on record");
+}
+
+export const noSmsConsent = {
+  smsMarketingState: "not_subscribed", smsOptInLevel: null, smsConsentSource: null, smsConsentAt: null,
+} as const;
+
 /** CustomerSmsMarketingConsentInput: marketingState (required), marketingOptInLevel, consentUpdatedAt (ISO 8601, not in the future). */
 export function smsConsentInput(value: unknown, now = new Date()): SmsDecision {
   return consentInput(value, "sms", now);
@@ -72,9 +80,9 @@ export async function recordSmsConsentIn(tx: Tx, orgId: string, customerId: stri
   const at = d.consentUpdatedAt ?? now;
   const next = d.state.toLowerCase() as "subscribed" | "unsubscribed" | "pending";
   if (customer.smsConsentAt) {
+    checkSmsConsentTime(at, customer.smsConsentAt);
     const same = customer.smsMarketingState === next && customer.smsOptInLevel === d.optInLevel;
     if (!target && same) return { customer, changed: false };
-    if (at < customer.smsConsentAt) throw bad("consentUpdatedAt", "consentUpdatedAt is older than the SMS consent already on record");
     if (same && (!d.consentUpdatedAt || at.getTime() === customer.smsConsentAt.getTime())) {
       if (!target?.sourceLocationId) return { customer, changed: false };
       const current = await consentAt(tx, orgId, customerId, "sms", customer.smsConsentAt);
@@ -105,6 +113,11 @@ export const smsConsentView = (c: typeof customers.$inferSelect) => ({
  */
 export async function endSmsConsentForNewPhone(tx: Tx, orgId: string, customerId: string, now: Date, source: ConsentSource = "admin") {
   const [c] = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, customerId))).for("update");
+  if (c?.smsMarketingState === "unsubscribed") {
+    // Leave the previous phone's opt-out in history. The new phone has no decision.
+    await tx.update(customers).set(noSmsConsent).where(and(eq(customers.orgId, orgId), eq(customers.id, customerId)));
+    return false;
+  }
   if (!c || (c.smsMarketingState !== "subscribed" && c.smsMarketingState !== "pending")) return false;
   await tx.insert(customerConsents).values({ orgId, id: randomUUIDv7(), customerId, channel: "sms", state: "unsubscribed", source, optInLevel: c.smsOptInLevel, consentedAt: now });
   const [row] = await tx.update(customers).set({ smsMarketingState: "unsubscribed", smsConsentSource: source, smsConsentAt: now, updatedAt: now, version: sql`${customers.version} + 1` })

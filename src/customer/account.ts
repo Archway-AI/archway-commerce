@@ -634,7 +634,10 @@ export function customerNode(ctx: AccountCtx, c: CustomerRow) {
     displayName: [c.firstName, c.lastName].filter(Boolean).join(" ") || c.email, imageUrl: AVATAR,
     createdAt: iso(c.createdAt), creationDate: iso(c.createdAt), tags: c.tags, marketCurrencyCode: () => shopCurrency(ctx),
     emailAddress: { emailAddress: c.email, marketingState: c.emailState.toUpperCase() },
-    phoneNumber: c.phone ? { phoneNumber: c.phone, marketingState: "NOT_SUBSCRIBED" } : null,
+    phoneNumber: c.phone && !c.redactedAt ? {
+      phoneNumber: c.phone, marketingState: c.smsMarketingState.toUpperCase(),
+      smsMarketingConsent: { state: c.smsMarketingState === "not_subscribed" ? "NEVER_SUBSCRIBED" : c.smsMarketingState.toUpperCase() },
+    } : null,
     defaultAddress: async () => (await addressNodes()).find((a) => a.row.isDefault)?.node ?? null,
     addresses: async (args: PageArgs & { skipDefault?: boolean | null }) => {
       // A saved address list reads the default first, then the oldest first, as Shopify's does.
