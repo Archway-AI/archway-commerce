@@ -617,7 +617,12 @@ before(async () => {
     if (fid) await tryCall("PATCH", `/fulfillments/${fid}`, { trackingNumber: "TRK-2", expectedVersion: part?.fulfillment?.version ?? part?.version ?? 1 });
     await tryCall("POST", `/orders/${o2.number}/fulfillments`, { lineItems: lines.map((l) => ({ lineItemId: l.id, quantity: l === first ? l.quantity - 1 : l.quantity })).filter((l) => l.quantity > 0) });
   }
-  { const rid = asked.return?.id ?? asked.id; for (const step of ["approve", "receive", "restock", "close"]) await tryCall("POST", `/returns/${rid}/${step}`, {}); }
+  {
+    const rid = asked.return?.id ?? asked.id;
+    for (const step of ["approve", "receive", "restock", "close"]) await tryCall("POST", `/returns/${rid}/${step}`, {});
+    await ok("reopen return", call(owner, "POST", `/returns/${rid}/reopen`, {}));
+    await ok("close reopened return", call(owner, "POST", `/returns/${rid}/close`, {}));
+  }
   // A charge started before the exchange fence can still finish. Seed that historical state without bypassing any write route.
   {
     const returnId = asked.return?.id ?? asked.id;

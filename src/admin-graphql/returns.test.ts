@@ -184,6 +184,26 @@ describe("Admin returns", () => {
     assert.deepEqual((await gql(read, { id })).return, first);
     const reclosed = await change(close, "close-again");
     assert.equal(reclosed.return.status, "CLOSED");
+    const replayNested = async () => {
+      const response = await change(`mutation($id: ID!) {
+        result: returnReopen(id: $id) {
+          userErrors { code }
+          return {
+            ${selection}
+            order {
+              returns(first: 5) { nodes { ${selection} } }
+              open: returns(first: 5, query: "status:open") { nodes { ${selection} } }
+              closed: returns(first: 5, query: "status:closed") { nodes { id } }
+            }
+          }
+        }
+      }`, "reopen-first");
+      assert.deepEqual(response.userErrors, []);
+      assert.deepEqual(response.return, {
+        ...first, order: { returns: { nodes: [first] }, open: { nodes: [first] }, closed: { nodes: [] } },
+      });
+    };
+    await replayNested();
     assert.deepEqual(await change(reopen, "reopen-first"), reopened);
     assert.equal(await approve(firstReopen), "failed");
     assert.deepEqual((await gql(read, { id })).return, reclosed.return);
@@ -198,6 +218,7 @@ describe("Admin returns", () => {
       expectedVersion: ret.version, returnLineItems: [{ returnLineItemId: first.returnLineItems.nodes[0].id.split("/").at(-1), quantity: 1 }],
     });
     assert.deepEqual(await change(reopen, "reopen-first"), reopened);
+    await replayNested();
     assert.equal((await gql(read, { id })).return.returnLineItems.nodes[0].processedQuantity, 1);
   });
 

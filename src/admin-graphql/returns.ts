@@ -88,7 +88,13 @@ function lineNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow, line: R
   };
 }
 
-function returnNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow, recorded?: ReturnType<typeof presentReturn>["returnLineItems"]) {
+// A transition receipt is local to its mutation result. Follow it through Order.returns
+// so the same ID has one status and one set of processed quantities at every depth.
+type ReturnContext = AdminGraphqlCtx & {
+  returnReceipt?: { row: ReturnRow; received: Map<string, number> };
+};
+
+function returnNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow) {
   const lines = () => once(ctx, `return-lines:${ret.id}`, () => ctx.db.select().from(returnLines)
     .where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id)));
   return {
@@ -107,7 +113,7 @@ function returnNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow, recor
     decline: ret.declineReason && { reason: ret.declineReason.toUpperCase(), note: ret.declineNote },
     totalQuantity: async () => (await lines()).reduce((sum, l) => sum + l.quantity, 0),
     returnLineItems: async (args: PageArgs & { processingStatus?: "PROCESSED" | "PROCESSABLE" | null }) => {
-      const received = recorded && new Map(recorded.map(line => [line.id, line.processedQuantity]));
+      const received = ctx.returnReceipt?.row.id === ret.id ? ctx.returnReceipt.received : undefined;
       const rows = (await lines()).map((line) => lineNode(ctx, order, ret, received
         ? { ...line, receivedQuantity: received.get(line.id) ?? line.receivedQuantity } : line))
         .filter((line) => !args.processingStatus || (args.processingStatus === "PROCESSED" ? line.processedQuantity : line.processableQuantity) > 0);
@@ -116,14 +122,18 @@ function returnNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow, recor
   };
 }
 
-export function returnOrderResolvers(ctx: AdminGraphqlCtx, order: OrderRow) {
+export function returnOrderResolvers(ctx: ReturnContext, order: OrderRow) {
   return {
     returns: async (args: SearchPage): Promise<Connection<unknown>> => {
       const since = ordersCutoff(ctx.credential);
       if (since && order.createdAt < since) return emptyConnection();
       const query = parseSearchQuery(args.query);
-      const rows = await once(ctx, `order-returns:${order.id}`, () => ctx.db.select().from(returns)
-        .where(and(eq(returns.orgId, ctx.orgId), eq(returns.orderId, order.id))).orderBy(asc(returns.createdAt), asc(returns.id)));
+      const rows = await once(ctx, `order-returns:${order.id}`, async () => {
+        const current = await ctx.db.select().from(returns)
+          .where(and(eq(returns.orgId, ctx.orgId), eq(returns.orderId, order.id))).orderBy(asc(returns.createdAt), asc(returns.id));
+        const saved = ctx.returnReceipt?.row;
+        return saved && saved.orderId === order.id ? current.map(row => row.id === saved.id ? saved : row) : current;
+      });
       const filtered = rows.filter((row) => evalSearch(query, row, (item, field, op, value, prefix) => {
         if (field === "id") return matchId(item.legacyId, item.id, value, "Return", op);
         if (field === "created_at") return matchDate(item.createdAt, op, value);
@@ -421,12 +431,15 @@ async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartIn
     ctx.memo.clear();
     const target = await visibleReturn(ctx, adminGid("Return", saved.id));
     if (!target) return { return: null, userErrors: [] };
-    const row: ReturnRow = transition ? {
+    if (!transition) return { return: returnNode(ctx, target.order, target.ret), userErrors: [] };
+    const row: ReturnRow = {
       ...target.ret,
       status: action === "cm.return.reopen" ? "open" : "closed",
       closedAt: saved.closedAt ? new Date(saved.closedAt) : null,
-    } : target.ret;
-    return { return: returnNode(ctx, target.order, row, transition ? saved.returnLineItems : undefined), userErrors: [] };
+    };
+    const received = new Map(saved.returnLineItems.map(line => [line.id, line.processedQuantity]));
+    const resultCtx = { ...ctx, memo: new Map(), returnReceipt: { row, received } };
+    return { return: returnNode(resultCtx, target.order, row), userErrors: [] };
   } catch (error) {
     const userErrors = mapWriteError(error, field, codes);
     if (!userErrors) throw error;
