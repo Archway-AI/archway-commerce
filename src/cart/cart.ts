@@ -2,6 +2,8 @@ import { createHash, randomBytes, randomUUIDv7 } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { isPhone } from "../checkout/consent.ts";
 import type { Ctx } from "../context.ts";
+import { mailingAddress } from "../orders/address.ts";
+import type { MailingAddress } from "../orders/address.ts";
 import { validateAddress } from "../customer/addresses.ts";
 import { verifiedCustomerSession } from "../customer/store.ts";
 import { type Tx, withTx } from "../db/client.ts";
@@ -25,6 +27,8 @@ import { lockFailure, lockHolders } from "../customer/holders.ts";
 import { applyPicks, cartDeliveryGroups } from "./delivery-groups.ts";
 import { loadCart, loadDiscounts, loadCartItems, loadNewCartItems, saveCart } from "./store.ts";
 import type { CartRow, Line, PricingVariant, Variant } from "./store.ts";
+
+type BillingInput = Partial<Omit<MailingAddress, "name" | "countryCode" | "provinceCode">>;
 
 type Buyer = {
   email?: string | null;
@@ -72,6 +76,7 @@ export type CartChange =
   | { kind: "discount"; discountCodes: string[] }
   | { kind: "editDiscount"; code: string; remove: boolean }
   | { kind: "buyer"; buyerIdentity: Buyer }
+  | { kind: "billing"; billingAddress?: BillingInput | null }
   | { kind: "removePersonalData" }
   | { kind: "note"; note: string }
   | { kind: "attributes"; attributes: Attribute[] }
@@ -176,6 +181,41 @@ function readAddress(input: unknown, field: string[]): DeliveryAddress | UserErr
     address1: text(raw.address1), address2: text(raw.address2), city: text(raw.city), zip: text(raw.zip),
     firstName: text(raw.firstName), lastName: text(raw.lastName), company: text(raw.company), phone: phone || null,
   };
+}
+
+function setBilling(cart: CartRow, input?: BillingInput | null): UserError | undefined {
+  if (input == null) {
+    cart.billingAddress = null;
+    return;
+  }
+  for (const [field, value] of Object.entries(input)) {
+    if (value && (!value.isWellFormed() || value.includes("\u0000"))) {
+      return userError(["billingAddress", field], "Invalid address text.", "ADDRESS_FIELD_DOES_NOT_MATCH_EXPECTED_PATTERN");
+    }
+  }
+  const country = input.country?.trim();
+  const countryCode = country ? toCountryCode(country) : null;
+  const path = ["billingAddress", "country"];
+  if (!country) return userError(path, "A billing country is required.", "ADDRESS_FIELD_IS_REQUIRED");
+  if (!countryCode) return userError(path, "Unknown billing country.", "ADDRESS_FIELD_DOES_NOT_MATCH_EXPECTED_PATTERN");
+  const region = input.province?.trim() || null;
+  const code = region && /^[a-z0-9]{1,3}$/i.test(region) ? region.toUpperCase() : null;
+  const [error] = validateAddress({
+    address1: input.address1 ?? null, address2: input.address2 ?? null, city: input.city ?? null,
+    company: input.company ?? null, countryCode, firstName: input.firstName ?? null,
+    lastName: input.lastName ?? null, phoneNumber: input.phone ?? null, zip: input.zip ?? null, zoneCode: code,
+  });
+  if (error) {
+    const key = error.field[1];
+    const name = key === "zoneCode" ? "province" : key === "countryCode" ? "country" : key === "phoneNumber" ? "phone" : key;
+    const reason = error.code.endsWith("_MISSING") ? "ADDRESS_FIELD_IS_REQUIRED"
+      : error.code === "TOO_LONG" ? "ADDRESS_FIELD_IS_TOO_LONG"
+      : error.code === "CONTAINS_HTML_TAGS" ? "ADDRESS_FIELD_CONTAINS_HTML_TAGS" : "ADDRESS_FIELD_DOES_NOT_MATCH_EXPECTED_PATTERN";
+    return userError(["billingAddress", name], error.message, reason);
+  }
+  if (region && region.length > 255) return userError(["billingAddress", "province"], "Province is too long.", "ADDRESS_FIELD_IS_TOO_LONG");
+  if (region && /<[^>]*>/.test(region)) return userError(["billingAddress", "province"], "Invalid province.", "ADDRESS_FIELD_CONTAINS_HTML_TAGS");
+  cart.billingAddress = mailingAddress({ ...input, country: null, countryCode, province: code ? null : region, provinceCode: code });
 }
 
 function setDestination(cart: CartRow, address: DeliveryAddress | null, update = false) {
@@ -325,6 +365,7 @@ function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[
       cart.note = null;
       cart.attributes = [];
       cart.cartMetafields = [];
+      cart.billingAddress = null;
       cart.discountCodes = [];
       cart.giftCardKeys = [];
       cart.useStoreCredit = false;
@@ -333,6 +374,8 @@ function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[
         if (line.attributes.length) lines.set(id, { ...line, attributes: [] });
       }
       break;
+    case "billing":
+      return setBilling(cart, change.billingAddress);
     case "buyer":
       return applyBuyer(cart, change.buyerIdentity, ["buyerIdentity"]);
     case "note":
@@ -710,7 +753,7 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
         orgId, id: randomUUIDv7(), token: credentials.token, keySha256: hash, currency: shopCurrency, marketId: null, version: 0,
         status: "open", createdAt: now, updatedAt: now, buyerEmail: null, buyerPhone: null, buyerCountry: ctx.country,
         verifiedCustomerId: null, verifiedSessionId: null, emailHolderId: null, emailWrittenAt: null,
-        note: null, attributes: [], cartMetafields: [], discountCodes: [], giftCardKeys: [], useStoreCredit: false, deliveryAddressId: null, deliveryAddress: null, selectedDeliveryOptions: null,
+        note: null, attributes: [], cartMetafields: [], discountCodes: [], giftCardKeys: [], useStoreCredit: false, billingAddress: null, deliveryAddressId: null, deliveryAddress: null, selectedDeliveryOptions: null,
         successUrl: null, cancelUrl: null, expiresAt: null,
       };
     } else {
@@ -749,6 +792,8 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     const requestedPlans = inputLines.flatMap(({ sellingPlanId }) => sellingPlanId == null ? [] : inboundGid(sellingPlanId));
     const plans = requestedPlans.length || before.some(line => line.sellingPlanId)
       ? await planContext(tx, orgId, planIdsOf(before), requestedPlans, variants.map(v => v.id)) : noPlans();
+    const previousEmail = cart.buyerEmail;
+    const previousCustomer = cart.verifiedCustomerId;
     const previousCodeCount = cart.discountCodes.length;
     const error = applyChange(cart, lines, variants, change, plans, shopCurrency);
     if (error) return fail(error);
@@ -765,6 +810,8 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
       cart.verifiedSessionId = principal.sessionId;
       cart.buyerEmail = principal.email;
     }
+    // An address entered by one buyer must not follow a cart into another account.
+    if (previousEmail !== cart.buyerEmail || previousCustomer !== cart.verifiedCustomerId) cart.billingAddress = null;
     // A buy link spends a use on redirect. Refuse an unsupported destination before the cart is saved.
     if (change.kind === "create" && change.forCheckout &&
         unmatchedCountry(markets, cart.deliveryAddress?.countryCode || cart.buyerCountry || shop.country)) {

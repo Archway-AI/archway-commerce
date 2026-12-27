@@ -426,6 +426,8 @@ export const cartResolvers = {
       mutate({ kind: "remove", lineIds: lineIds ?? [], viewKeys }, ctx, cartId),
     cartDiscountCodesUpdate: (_parent, { cartId, discountCodes }: Args<"discount">, ctx) =>
       mutate({ kind: "discount", discountCodes }, ctx, cartId),
+    cartBillingAddressUpdate: (_parent, { cartId, billingAddress }: Args<"billing">, ctx) =>
+      mutate({ kind: "billing", billingAddress }, ctx, cartId),
     cartBuyerIdentityUpdate: (_parent, { cartId, buyerIdentity }: Args<"buyer">, ctx) =>
       mutate({ kind: "buyer", buyerIdentity }, ctx, cartId),
     cartGiftCardCodesAdd: (_parent, { cartId, giftCardCodes }: { cartId: string; giftCardCodes: string[] }, ctx) =>

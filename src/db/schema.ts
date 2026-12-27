@@ -1321,6 +1321,7 @@ export const carts = base.table(
     /** Ordered gift card application keys. Migration 0627 preserves the original column name. */
     giftCardKeys: uuid("gift_card_ids").array().notNull().default(sql`'{}'`),
     useStoreCredit: boolean("use_store_credit").notNull().default(false),
+    billingAddress: jsonb("billing_address").$type<MailingAddress | null>(),
     deliveryAddressId: uuid("delivery_address_id"),
     deliveryAddress: jsonb("delivery_address").$type<DeliveryAddress | null>(),
     status: text("status").$type<"open" | "checking_out" | "completed">().notNull().default("open"),

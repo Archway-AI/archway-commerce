@@ -92,11 +92,11 @@ function paymentPage(token: string, checkout: Created, live: boolean, saved: typ
   };
   if (fastlane && !cards.required && !cards.blocked && client.methods.includes("card")) client.methods.push("fastlane");
   if (client.threeDSecure || client.methods?.includes("fastlane")) {
-    const address = checkout.deliveryAddress;
+    const address = cards.billingAddress ?? checkout.deliveryAddress;
     if (address) client.billingAddress = {
       cardholderName: [address.firstName, address.lastName].filter(Boolean).join(" "),
       streetAddress: address.address1 ?? "", extendedAddress: address.address2 ?? "", locality: address.city ?? "",
-      region: address.provinceCode ?? "", postalCode: address.zip ?? "", countryCodeAlpha2: address.countryCode,
+      region: address.provinceCode ?? cards.billingAddress?.province ?? "", postalCode: address.zip ?? "", countryCodeAlpha2: address.countryCode ?? "",
     };
   }
   return { kind: "payment" as const, client, checkout, sessionId: saved.providerSessionId!, clientSecret: "" };
@@ -139,7 +139,7 @@ export async function claimCheckoutRevision(db: Db, checkout: typeof checkouts.$
   const { orgId, cartId, id, providerSessionId } = checkout;
   if (!providerSessionId) return false;
   return withTx(db, async tx => {
-    const [cart] = await tx.select({ id: carts.id }).from(carts)
+    const [cart] = await tx.select({ id: carts.id, buyerEmail: carts.buyerEmail }).from(carts)
       .where(and(eq(carts.orgId, orgId), eq(carts.id, cartId), eq(carts.status, "checking_out"), eq(carts.version, checkout.cartVersion + 1))).for("update");
     if (!cart) return false;
     const [row] = await tx.update(checkouts).set({ version: sql`${checkouts.version} + 1` })
@@ -150,7 +150,8 @@ export async function claimCheckoutRevision(db: Db, checkout: typeof checkouts.$
       .returning({ id: checkouts.id });
     if (!row) return false;
     if (checkout.landedCostMode === "ddp") await verifyPrePaymentLandedCost(tx, orgId, id);
-    await tx.update(carts).set({ buyerEmail: email }).where(and(eq(carts.orgId, orgId), eq(carts.id, cartId)));
+    await tx.update(carts).set({ buyerEmail: email, ...(cart.buyerEmail !== email && { billingAddress: null }) })
+      .where(and(eq(carts.orgId, orgId), eq(carts.id, cartId)));
     return true;
   });
 }

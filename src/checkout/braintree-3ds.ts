@@ -55,18 +55,22 @@ export function isolatedOrigin(deps: Pick<CheckoutDeps, "challengeOrigin" | "che
 }
 
 export async function cardPolicy(db: Db, deps: CheckoutDeps, checkout: Checkout, gateway: CommerceBraintree, origin = deps.checkoutOrigin) {
-  const [market] = await db.select({ shopCountry: shops.country, buyerCountry: carts.buyerCountry })
+  const [market] = await db.select({ shopCountry: shops.country, buyerCountry: carts.buyerCountry,
+    billingAddress: carts.billingAddress, buyerEmail: carts.buyerEmail })
     .from(carts).innerJoin(shops, eq(shops.orgId, carts.orgId))
     .where(and(eq(carts.orgId, checkout.orgId), eq(carts.id, checkout.cartId),
       eq(carts.status, "checking_out"), eq(carts.version, checkout.cartVersion + 1)));
   if (!market) throw new Error("Inactive cart");
   const policy = deps.braintreeThreeDSecure ?? "off";
-  const geography = { ...market, shippingCountry: checkout.giftDeliveryAddress?.countryCode, currency: checkout.currency };
+  const { billingAddress, buyerEmail, ...countries } = market;
+  const geography = { ...countries, shippingCountry: checkout.giftDeliveryAddress?.countryCode, currency: checkout.currency,
+    ...(billingAddress && { billingCountry: billingAddress.countryCode }) };
   const required = requiresBraintreeThreeDSecure(policy, geography);
   const challengeOrigin = required && gateway.threeDSecureLinkageProven === true && gateway.verifyChallenge &&
     deps.threeDSecureSecret ? isolatedOrigin(deps, gateway.route.live, origin) : undefined;
   const blocked = required ? !challengeOrigin : policy === "off" && scaMarket(geography, false);
-  return { required, blocked, challengeOrigin, checkIssuer: policy === "sca_only" && !required };
+  return { required, blocked, challengeOrigin, checkIssuer: policy === "sca_only" && !required,
+    billingAddress: buyerEmail ? billingAddress : null };
 }
 
 export type CardPolicy = Awaited<ReturnType<typeof cardPolicy>>;

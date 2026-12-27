@@ -389,7 +389,7 @@ export async function requestData(tx: Tx, orgId: string, customerId: string, act
     })),
     eventsTruncated: heldEvents.length > EXPORT_EVENT_LIMIT,
     serverEventDeliveries: deliveries.map((d) => ({ eventId: d.eventId, provider: d.provider, status: d.status, attempts: d.attempts, lastError: d.lastError, updatedAt: iso(d.updatedAt) })),
-    carts: cartRows.map((k) => ({ createdAt: iso(k.createdAt), email: k.buyerEmail, phone: k.buyerPhone, deliveryAddress: k.deliveryAddress, note: k.note })),
+    carts: cartRows.map((k) => ({ createdAt: iso(k.createdAt), email: k.buyerEmail, phone: k.buyerPhone, deliveryAddress: k.deliveryAddress, billingAddress: k.billingAddress, note: k.note })),
     // What installed modules hold about this person, by module name.
     modules: held,
     // What an agent (UCP or ACP) gave for these carts: buyer name and phone, notes, and the buyer and addresses kept to settle a payment.
@@ -855,7 +855,7 @@ async function eraseCustomer(tx: Tx, orgId: string, customerId: string, actor: A
   const heldCarts = await cartsOf(tx, orgId, cartsTheirs, true);
   if (heldCarts.length) {
     await tx.update(carts).set({
-      buyerEmail: null, buyerPhone: null, deliveryAddress: null, note: null, attributes: [], cartMetafields: [],
+      buyerEmail: null, buyerPhone: null, deliveryAddress: null, billingAddress: null, note: null, attributes: [], cartMetafields: [],
       successUrl: null, cancelUrl: null,
       verifiedCustomerId: null, verifiedSessionId: null, useStoreCredit: false, updatedAt: now, version: sql`${carts.version} + 1`,
     }).where(and(eq(carts.orgId, orgId), anyOf(carts.id, heldCarts), cartsTheirs));

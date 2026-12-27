@@ -13,6 +13,7 @@ import { settingsFromEnv } from "../shop/settings.ts";
 import { assetUrl } from "./asset-names.ts";
 import { challengeDocument, isolatedOrigin, requiresBraintreeThreeDSecure } from "./braintree-3ds.ts";
 import { checkoutDepsFor, threeDSecureSecret, type CheckoutDeps } from "./config.ts";
+import { cartGid, writeCart } from "../cart/cart.ts";
 import { newCart, seedShop, testApp, testDatabase } from "./test-support.ts";
 
 const checkoutOrigin = "https://shop.example";
@@ -78,10 +79,14 @@ async function fixture(t: TestContext, country = "US") {
       fastlaneEnabled: fastlane, fastlaneDomains: ["shop.example"] } };
     return testApp(db, { ...checkoutDepsFor(env, configured, paymentsFromSettings(configured, env, [adapter])), paymentsShop: orgId });
   }
-  async function open(app = appFor(), prefix = "/checkouts/cn", requestOrigin = checkoutOrigin) {
+  async function open(app = appFor(), prefix = "/checkouts/cn", requestOrigin = checkoutOrigin, billingCountry?: string) {
     const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }], [], email,
       country === "DE" ? { country: "Germany", address1: "12 Linden", city: "Berlin", zip: "10115", lastName: "Buyer" } :
       { country: "United States", province: "Mississippi", address1: "12 Pine", city: "Jackson", zip: "39201", lastName: "Buyer" });
+    if (billingCountry) {
+      const result = await writeCart(shop.ctx, { kind: "billing", billingAddress: { address1: "7 Linden", country: billingCountry } }, cartGid(cart));
+      assert.deepEqual(result.userErrors, []);
+    }
     const path = `/checkouts/cn/${cart.token}`;
     const response = await app.request(`${requestOrigin}${prefix}/${cart.token}?key=${cart.key}`);
     assert.equal(response.status, 200);
@@ -345,6 +350,14 @@ test("V-W4-3DS3 missing provider linkage leaves only independently verified wall
   assert.equal((await confirm({ nonce, method: "paypal" })).status, 409);
   assert.equal((await confirm({ nonce: fake.nonce("paypal"), method: "paypal" })).status, 200);
   assert.equal(fake.sales.length, 1);
+});
+
+test("a separate billing country participates in the checkout's 3DS decision", async t => {
+  const { open, appFor } = await fixture(t);
+  const { config } = await open(appFor("sca_only"), undefined, undefined, "Germany");
+  assert.equal(config.threeDSecure?.required, true);
+  assert.equal(config.billingAddress.streetAddress, "7 Linden");
+  assert.equal(config.billingAddress.countryCodeAlpha2, "DE");
 });
 
 test("US sca_only checkout checks the issuer before selling a card", async t => {

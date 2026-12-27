@@ -280,7 +280,7 @@ export async function cancelCart(deps: CartDeps, args: Json) {
   const open = and(eq(carts.orgId, orgId), eq(carts.token, snap.credentials.token), eq(carts.keySha256, sha256(snap.credentials.key)), eq(carts.status, "open"));
   const neverCheckedOut = notExists(db.select({ id: checkouts.id }).from(checkouts).where(and(eq(checkouts.orgId, carts.orgId), eq(checkouts.cartId, carts.id))));
   const closed = (await db.delete(carts).where(and(open, neverCheckedOut)).returning({ id: carts.id })).length
-    || (await db.update(carts).set({ keySha256: sha256(randomBytes(32).toString("hex")), buyerEmail: null, verifiedCustomerId: null, verifiedSessionId: null }).where(open).returning({ id: carts.id })).length;
+    || (await db.update(carts).set({ keySha256: sha256(randomBytes(32).toString("hex")), buyerEmail: null, billingAddress: null, verifiedCustomerId: null, verifiedSessionId: null }).where(open).returning({ id: carts.id })).length;
   if (!closed) return errorResult(CAP.cart, [{ type: "error", code: "cart_not_cancellable", content: "The cart is already in checkout or paid.", severity: "unrecoverable" }]);
   return { ...present(deps, snap), messages: [{ type: "info", code: "cart_canceled", content: "Cart canceled" }] };
 }

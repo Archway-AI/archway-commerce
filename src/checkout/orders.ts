@@ -123,12 +123,14 @@ export const checkoutIdOf = (orgId: string, session: Pick<SessionLike, "client_r
 type CheckoutKey = [orgId: string, checkoutId: string];
 // Materialize the checkout PK lookup first so PG18 always drives cm__carts_pkey on (chk.org_id, chk.cart_id)
 // instead of mis-planning an O(N^2) Nested Loop or cm__carts_org_id_token_key scan when a new org has stale MCV stats.
-const lockCheckoutCart = prepared<CheckoutKey, { id: string }>("lock_checkout_cart", sql`
+const lockCheckoutCart = prepared<CheckoutKey, Pick<typeof carts.$inferSelect, "id" | "buyerEmail" | "billingAddress">>("lock_checkout_cart", sql`
   with chk as materialized (
-    select co.org_id, co.cart_id from base.cm__checkouts co
+    select co.org_id, co.cart_id, co.cart_version from base.cm__checkouts co
     where co.org_id = $1 and co.id = $2
   )
-  select c.id from chk
+  select c.id, c.buyer_email as "buyerEmail",
+    case when c.status = 'checking_out' and c.version = chk.cart_version + 1 then c.billing_address end as "billingAddress"
+  from chk
   join base.cm__carts c on c.org_id = chk.org_id and c.id = chk.cart_id
   for update of c`);
 
@@ -253,7 +255,8 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   const email = sessionBuyerEmail(session);
   await lockHolders(tx, orgId, { emails: [email] });
   // The session says it is ours, so a missing checkout is a fault to see, not an event to skip.
-  if (!(await lockCartOf(tx, orgId, checkoutId))) throw new Error(`Stripe session ${session.id} names checkout ${checkoutId}, which does not exist`);
+  const [lockedCart] = await lockCheckoutCart(tx, orgId, checkoutId);
+  if (!lockedCart) throw new Error(`Stripe session ${session.id} names checkout ${checkoutId}, which does not exist`);
   const checkout = unpackRow(checkoutFields, (await lockCheckout(tx, orgId, checkoutId))[0].fields);
   const adyen = ctx.route?.paymentProvider === "adyen";
   const stripe = !ctx.route || ctx.route.paymentProvider === "stripe";
@@ -485,7 +488,10 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   // The order's id is the last of its legacy ids: the one after the customer's, or the only one.
   const orderLegacyId = counters.legacyIds[legacyIds - 1];
 
-  const billing = session.customer_details?.address ? mailingAddressFromStripe({ name: session.customer_details.name, address: session.customer_details.address }) : null;
+  // A checkout reserves one revision. A newer cart or another payer must never supply this order's billing address.
+  const billing = session.customer_details?.address
+    ? mailingAddressFromStripe({ name: session.customer_details.name, address: session.customer_details.address })
+    : email && lockedCart.buyerEmail === email ? lockedCart.billingAddress : null;
   const orderId = randomUUIDv7();
   const payment = sessionSettlement(session);
   const invoiceId = paymentIntentOf(session.invoice) ?? null;
