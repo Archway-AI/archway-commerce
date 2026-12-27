@@ -1,4 +1,5 @@
 // The pure side of the product editor cards: which variant fields changed, how the metafield rows map to engine writes, and the labels for metafield types.
+import { isAppMetafield } from "../custom-data.ts";
 import type { MetafieldDefinition, MetafieldRow, ProductVariantView } from "./catalog.ts";
 
 export type VariantFlags = Pick<ProductVariantView, "barcode" | "inventoryTracked" | "inventoryPolicy" | "taxable" | "requiresShipping">;
@@ -46,6 +47,7 @@ export type MetafieldDraft = {
   name: string | null;
   /** Rows the merchant added on this screen can still change their namespace and key. */
   isNew: boolean;
+  appOwned?: boolean;
 };
 
 let counter = 0;
@@ -59,19 +61,44 @@ const same = (a: { namespace: string; key: string }, b: { namespace: string; key
 
 /** Show stored values first, then an empty row for each definition without a value. */
 export function metafieldDrafts(rows: readonly MetafieldRow[], definitions: readonly MetafieldDefinition[]): MetafieldDraft[] {
-  const out: MetafieldDraft[] = rows.map((r) => ({
-    id: nextId(),
-    namespace: r.namespace,
-    key: r.key,
-    type: r.type,
-    value: r.value,
-    name: definitions.find((d) => same(d, r))?.name ?? null,
-    isNew: false,
-  }));
+  const out: MetafieldDraft[] = rows.map((r) => {
+    const definition = definitions.find((d) => same(d, r));
+    return {
+      id: nextId(),
+      namespace: r.namespace,
+      key: r.key,
+      type: r.type,
+      value: r.value,
+      name: definition?.name ?? null,
+      appOwned: isAppMetafield(definition ?? r),
+      isNew: false,
+    };
+  });
   for (const d of definitions) {
-    if (!rows.some((r) => same(r, d))) out.push({ id: nextId(), namespace: d.namespace, key: d.key, type: d.type, value: "", name: d.name, isNew: false });
+    if (!rows.some((r) => same(r, d))) out.push({ id: nextId(), namespace: d.namespace, key: d.key, type: d.type, value: "", name: d.name, isNew: false, appOwned: isAppMetafield(d) });
   }
   return out;
+}
+
+/** Scope both sides of the diff. A saved row omitted from drafts alone would become a delete. */
+export function scopeProductMetafields(
+  definitions: readonly MetafieldDefinition[] | null,
+  categoryId: string | null | undefined,
+  saved: readonly MetafieldRow[],
+  drafts: readonly MetafieldDraft[],
+) {
+  if (!definitions) return { saved: [], visible: [], hidden: drafts, conflict: false };
+  const identity = (row: { namespace: string; key: string }) => `${row.namespace.trim()}.${row.key.trim()}`;
+  const excluded = new Set(definitions
+    .filter((d) => d.categoryIds?.length && (!categoryId || !d.categoryIds.includes(categoryId)))
+    .map(identity));
+  const visible = drafts.filter((d) => d.isNew || !excluded.has(identity(d)));
+  return {
+    saved: saved.filter((r) => !excluded.has(identity(r))),
+    visible,
+    hidden: drafts.filter((d) => !d.isNew && excluded.has(identity(d))),
+    conflict: visible.some((d) => d.isNew && d.value !== "" && excluded.has(identity(d))),
+  };
 }
 
 export type MetafieldChanges = {
@@ -84,6 +111,7 @@ export function metafieldChanges(saved: readonly MetafieldRow[], drafts: readonl
   const set: MetafieldChanges["set"] = [];
   const remove: MetafieldChanges["remove"] = [];
   for (const d of drafts) {
+    if (d.appOwned) continue;
     const before = saved.find((r) => same(r, d));
     const value = d.type === "multi_line_text_field" ? d.value : d.value.trim();
     if (value === "") {
@@ -103,6 +131,7 @@ export const hasMetafieldChanges = (c: MetafieldChanges) => c.set.length > 0 || 
 /** What is wrong with a new row's namespace and key (the engine wants 2 to 64 letters, digits, hyphens and underscores), or null. */
 export function metafieldNameProblem(d: Pick<MetafieldDraft, "namespace" | "key" | "value">): string | null {
   if (d.value.trim() === "" && d.key.trim() === "") return null;
+  if (isAppMetafield({ namespace: d.namespace.trim() })) return "This namespace is reserved for an app.";
   const ok = (s: string) => /^[A-Za-z0-9_-]{2,64}$/.test(s.trim());
   if (!ok(d.namespace)) return "Use 2 to 64 letters, numbers, hyphens or underscores for the namespace.";
   if (!ok(d.key)) return "Use 2 to 64 letters, numbers, hyphens or underscores for the key.";

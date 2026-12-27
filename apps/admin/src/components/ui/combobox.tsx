@@ -8,6 +8,15 @@ import { Popover, PopoverContent, PopoverTrigger } from "./popover.tsx";
 
 export type ComboboxOption = { value: string; label: string; hint?: string | undefined };
 
+function useComboboxSearch(onSearch?: (query: string) => void) {
+  const [query, setQuery] = useState("");
+  function search(next: string) {
+    setQuery(next);
+    onSearch?.(next);
+  }
+  return [query, search] as const;
+}
+
 /** Searchable shadcn Combobox with optional creatable free-text values (for Category, Vendor, Product type, Timezone). */
 export function Combobox({
   id,
@@ -17,6 +26,7 @@ export function Combobox({
   options,
   placeholder = "Select...",
   searchPlaceholder = "Search...",
+  onSearch,
   emptyText = "No matches",
   allowCustom = false,
   allowClear = false,
@@ -30,6 +40,7 @@ export function Combobox({
   options: readonly ComboboxOption[];
   placeholder?: string | undefined;
   searchPlaceholder?: string | undefined;
+  onSearch?: (query: string) => void;
   emptyText?: string | undefined;
   allowCustom?: boolean | undefined;
   allowClear?: boolean | undefined;
@@ -37,7 +48,7 @@ export function Combobox({
   className?: string | undefined;
 }) {
   const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useComboboxSearch(onSearch);
   const listId = useId();
 
   const filtered = useMemo(() => {
@@ -57,7 +68,7 @@ export function Combobox({
   }
 
   return (
-    <Popover open={open} onOpenChange={(next) => { setOpen(next); if (!next) setQuery(""); }}>
+    <Popover open={open && !disabled} onOpenChange={(next) => { setOpen(next); if (!next) setQuery(""); }}>
       <PopoverTrigger asChild>
         <button
           id={id}
@@ -147,7 +158,7 @@ export function Combobox({
   );
 }
 
-/** Multi-select shadcn Combobox with removable badge chips (for Product Collections). */
+/** Multi-select shadcn Combobox with removable badge chips. */
 export function MultiCombobox({
   id,
   ariaLabel,
@@ -155,18 +166,22 @@ export function MultiCombobox({
   onChange,
   options,
   placeholder = "Search collections",
+  emptyText = "No collections found",
+  onSearch,
   disabled = false,
 }: {
   id?: string | undefined;
   ariaLabel?: string | undefined;
   values: readonly string[];
+  emptyText?: string;
+  onSearch?: (query: string) => void;
   onChange: (next: string[]) => void;
   options: readonly ComboboxOption[];
   placeholder?: string | undefined;
   disabled?: boolean | undefined;
 }) {
   const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useComboboxSearch(onSearch);
   const multiListId = useId();
   const selectedSet = useMemo(() => new Set(values), [values]);
   const filtered = useMemo(() => {
@@ -182,7 +197,7 @@ export function MultiCombobox({
 
   return (
     <div className="space-y-2">
-      <Popover open={open} onOpenChange={(next) => { setOpen(next); if (!next) setQuery(""); }}>
+      <Popover open={open && !disabled} onOpenChange={(next) => { setOpen(next); if (!next) setQuery(""); }}>
         <PopoverTrigger asChild>
           <button
             id={id}
@@ -222,6 +237,7 @@ export function MultiCombobox({
                   type="button"
                   role="option"
                   aria-selected={active}
+                  disabled={disabled}
                   onClick={() => toggle(opt.value)}
                   className={cn(
                     "flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 min-h-8 py-1 text-left text-[13px] text-fg hover:bg-hover cursor-pointer",
@@ -233,7 +249,7 @@ export function MultiCombobox({
                 </button>
               );
             })}
-            {filtered.length === 0 && <p className="px-2 py-3 text-center text-xs text-muted">No collections found</p>}
+            {filtered.length === 0 && <p className="px-2 py-3 text-center text-xs text-muted">{emptyText}</p>}
           </div>
         </PopoverContent>
       </Popover>
@@ -248,6 +264,7 @@ export function MultiCombobox({
                   <button
                     type="button"
                     aria-label={`Remove ${label}`}
+                    disabled={disabled}
                     onClick={() => toggle(val)}
                     className="rounded-full p-0.5 hover:bg-hover cursor-pointer"
                   >

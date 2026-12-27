@@ -1,4 +1,5 @@
 import { getAllMetafieldDefinitions, getMetafields, getProduct, type ProductView } from "../../../../lib/inv/catalog.ts";
+import { canWrite } from "../../../../lib/staff-roles.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { invFetch } from "../../../../lib/inv/engine.ts";
 import type { DigitalAssetView } from "../../../../lib/digital-assets.ts";
@@ -11,6 +12,8 @@ import { InvCards } from "./inv-cards.tsx";
  */
 export async function ProductInvCards({ productId, initialProduct }: { productId: string; initialProduct?: ProductView | null }) {
   const session = await requireServerSession();
+  const { role, scopes } = session.principal;
+  const editable = canWrite(role, scopes, "write_settings");
   const product = initialProduct !== undefined ? initialProduct : await getProduct(session, productId);
   if (!product) return null;
   const [productMetafields, allDefs, variantMetafieldLists, digital] = await Promise.all([
@@ -23,12 +26,12 @@ export async function ProductInvCards({ productId, initialProduct }: { productId
       return [v.id, res.ok ? res.data.digitalAssets : []] as const;
     })),
   ]);
-  const productDefs = allDefs.filter((d) => d.ownerType === "PRODUCT");
-  const variantDefs = allDefs.filter((d) => d.ownerType === "PRODUCTVARIANT");
+  const productDefs = allDefs?.filter((d) => d.ownerType === "PRODUCT") ?? null;
+  const variantDefs = allDefs?.filter((d) => d.ownerType === "PRODUCTVARIANT") ?? [];
   const variantMetafields = Object.fromEntries(product.variants.map((v, i) => [v.id, variantMetafieldLists[i] ?? []]));
   return (
     <>
-      <InvCards product={product} productMetafields={productMetafields} productDefs={productDefs} variantMetafields={variantMetafields} variantDefs={variantDefs} />
+      <InvCards editableMetafields={editable} product={product} productMetafields={productMetafields} productDefs={productDefs} variantMetafields={variantMetafields} variantDefs={variantDefs} />
       <div className="mt-4">
         <DigitalAssetsCard variants={product.variants.map((v) => ({ id: v.id, title: v.title }))} assets={Object.fromEntries(digital)} />
       </div>

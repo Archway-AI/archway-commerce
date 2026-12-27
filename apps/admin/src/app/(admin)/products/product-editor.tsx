@@ -13,6 +13,7 @@ import { ProductStatusBadge } from "../../../components/badges.tsx";
 import { BUTTON_QUIET, Page } from "../../../components/page.tsx";
 import { Badge } from "../../../components/ui/badge.tsx";
 import { Button } from "../../../components/ui/button.tsx";
+import { TaxonomyPicker, type TaxonomyCategory } from "../../../components/taxonomy-picker.tsx";
 import { Combobox, MultiCombobox } from "../../../components/ui/combobox.tsx";
 import { ConfirmDialog } from "../../../components/ui/dialog.tsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu.tsx";
@@ -46,11 +47,7 @@ import {
 } from "../../../lib/variant-grid.ts";
 import { NativeSelect } from "../../../components/ui/native-select.tsx";
 
-export type TaxonomyCategory = {
-  id: string;
-  name: string;
-  parentId: string | null;
-};
+export type { TaxonomyCategory };
 
 export type LocationChoice = { id: string; name: string };
 
@@ -397,6 +394,7 @@ export function ProductEditor({
   mode,
   initial,
   categories,
+  categoryEditable = false,
   allCollections = [],
   vendorSuggestions = [],
   typeSuggestions = [],
@@ -412,6 +410,7 @@ export function ProductEditor({
   /** The shop's active locations (the Add product page stocks each). */
   locations?: LocationChoice[] | undefined;
   categories: TaxonomyCategory[];
+  categoryEditable?: boolean;
   allCollections?: CollectionChoice[] | undefined;
   vendorSuggestions?: readonly string[] | undefined;
   typeSuggestions?: readonly string[] | undefined;
@@ -1442,16 +1441,16 @@ export function ProductEditor({
               <div className="space-y-3">
                 <div>
                   <Label htmlFor="product-category" className="text-[13px]">Category</Label>
-                  <Combobox
+                  <TaxonomyPicker
                     id="product-category"
-                    ariaLabel="Category"
+                    disabled={!categoryEditable || busy !== null}
                     value={f.categoryId}
                     onChange={(v) => set("categoryId", v)}
-                    options={categories.map((cat) => ({ value: cat.id, label: cat.name }))}
-                    placeholder="Uncategorized"
-                    searchPlaceholder="Search categories..."
-                    allowClear
+                    categories={categories}
                   />
+                  {mode === "edit" && f.categoryId !== (initial?.categoryId ?? "") && (
+                    <p className="mt-1 text-xs text-muted">Save the product to update its category metafields. Saved values from other categories stay on this product.</p>
+                  )}
                 </div>
                 <div>
                   <Label htmlFor="product-type" className="text-[13px]">Type</Label>

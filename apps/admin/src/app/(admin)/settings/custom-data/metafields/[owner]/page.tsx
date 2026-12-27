@@ -5,6 +5,7 @@ import { LoadError, settingsSession } from "../../../../../../components/setting
 import { EmptyNote, SectionCard, SettingsFrame, primaryButton } from "../../../../../../components/settings-screen.tsx";
 import { DefinitionFilters, filterDefinitions, type DefinitionQuery } from "../../definition-filters.tsx";
 import { DefinitionRowActions } from "../../definition-actions.tsx";
+import { canWrite } from "../../../../../../lib/staff-roles.ts";
 import { ownerBySlug, typeLabel, usedIn, type MetafieldDefinitionView } from "../../../../../../lib/custom-data.ts";
 import { engineOrgFetch } from "../../../../../../lib/engine.ts";
 
@@ -17,6 +18,8 @@ export default async function MetafieldDefinitionsPage({ params, searchParams }:
   if (!owner) notFound();
   const gate = await settingsSession(`${owner.label} metafield definitions`);
   if (gate.denied) return gate.denied;
+  const { role, scopes } = gate.session.principal;
+  const editable = canWrite(role, scopes, "write_settings", true);
   const res = await engineOrgFetch<{ definitions: MetafieldDefinitionView[] }>(gate.session, `/metafield-definitions?ownerType=${owner.type}`);
 
   const query = await searchParams;
@@ -26,7 +29,7 @@ export default async function MetafieldDefinitionsPage({ params, searchParams }:
     <SettingsFrame
       title={`${owner.label} metafield definitions`}
       back={{ href: "/settings/custom-data", label: "Metafields and metaobjects" }}
-      actions={<Link href={`/settings/custom-data/metafields/${owner.slug}/new`} className={`inline-flex items-center justify-center ${primaryButton}`}>Add definition</Link>}
+      actions={editable && <Link href={`/settings/custom-data/metafields/${owner.slug}/new`} className={`inline-flex items-center justify-center ${primaryButton}`}>Add definition</Link>}
     >
       {!res.ok ? (
         <LoadError what="Definitions" />
@@ -51,12 +54,13 @@ export default async function MetafieldDefinitionsPage({ params, searchParams }:
                   <tr key={d.id}>
                     <td className="py-2.5 pr-3">
                       <Link href={`/settings/custom-data/metafields/${owner.slug}/${d.id}`} className="font-medium text-fg underline-offset-4 hover:underline">{d.name}</Link>
+                      {d.categoryIds?.length ? <span className="block text-xs text-muted">{d.categoryIds.length === 1 ? "1 category" : `${d.categoryIds.length} categories`}</span> : null}
                       {d.pinnedPosition !== null && <span className="sr-only"> Pinned</span>}
                       <span className="block text-xs text-muted sm:hidden">{typeLabel(d.type)}</span>
                     </td>
                     <td className="hidden py-2.5 pr-3 text-muted sm:table-cell">{typeLabel(d.type)}</td>
                     <td className="py-2.5 pr-3 text-muted">{usedIn(owner, d.metafieldsCount)}</td>
-                    <td className="py-2.5 text-right"><DefinitionRowActions id={d.id} version={d.version} name={d.name} pinned={d.pinnedPosition !== null} canPin={owner.type !== "SHOP"} /></td>
+                    <td className="py-2.5 text-right">{editable && <DefinitionRowActions id={d.id} version={d.version} name={d.name} pinned={d.pinnedPosition !== null} canPin={owner.type !== "SHOP"} />}</td>
                   </tr>
                 ))}
               </tbody>

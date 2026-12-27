@@ -13,6 +13,7 @@ import {
   metafieldChanges,
   metafieldDrafts,
   metafieldNameProblem,
+  scopeProductMetafields,
   variantDraft,
   variantPatch,
   type MetafieldDraft,
@@ -26,8 +27,9 @@ import { TaxShippingCard } from "./tax-shipping-card.tsx";
 
 type Props = {
   product: ProductView;
+  editableMetafields: boolean;
   productMetafields: MetafieldRow[];
-  productDefs: MetafieldDefinition[];
+  productDefs: MetafieldDefinition[] | null;
   variantMetafields: Record<string, MetafieldRow[]>;
   variantDefs: MetafieldDefinition[];
 };
@@ -45,7 +47,7 @@ function draftsFrom(p: Props): Drafts {
     giftCard: p.product.isGiftCard,
     taxCode: p.product.taxCode ?? "",
     variants: Object.fromEntries(p.product.variants.map((v) => [v.id, variantDraft(v)])),
-    product: metafieldDrafts(p.productMetafields, p.productDefs),
+    product: metafieldDrafts(p.productMetafields, p.productDefs ?? []),
     variantMf: Object.fromEntries(p.product.variants.map((v) => [v.id, metafieldDrafts(p.variantMetafields[v.id] ?? [], p.variantDefs)])),
   };
 }
@@ -66,8 +68,10 @@ export function InvCards(props: Props) {
     setDrafts((d) => ({ ...d, variants: { ...d.variants, [id]: { ...(d.variants[id] as VariantDraft), ...change } } }));
 
   const variantPatches = product.variants.map((v) => ({ v, patch: variantPatch(v, drafts.variants[v.id] ?? variantDraft(v)) }));
-  const productChanges = metafieldChanges(productMetafields, drafts.product);
-  const variantChanges = product.variants.map((v) => ({ v, changes: metafieldChanges(variantMetafields[v.id] ?? [], drafts.variantMf[v.id] ?? []) }));
+  const scoped = scopeProductMetafields(props.productDefs, props.product.categoryId, productMetafields, drafts.product);
+  const changes = props.editableMetafields ? metafieldChanges : () => ({ set: [], remove: [] });
+  const productChanges = changes(scoped.saved, scoped.visible);
+  const variantChanges = product.variants.map((v) => ({ v, changes: changes(variantMetafields[v.id] ?? [], drafts.variantMf[v.id] ?? []) }));
   const dirty =
     drafts.giftCard !== product.isGiftCard ||
     taxCodePayload(drafts.taxCode) !== product.taxCode ||
@@ -90,7 +94,11 @@ export function InvCards(props: Props) {
   }
 
   async function save() {
-    const named = [...drafts.product, ...Object.values(drafts.variantMf).flat()].find((d) => d.isNew && metafieldNameProblem(d));
+    if (scoped.conflict) {
+      setNotice({ kind: "error", message: "This metafield belongs to a different product category. Check its namespace and key." });
+      return;
+    }
+    const named = [...scoped.visible, ...Object.values(drafts.variantMf).flat()].find((d) => d.isNew && metafieldNameProblem(d));
     if (named) {
       setNotice({ kind: "error", message: metafieldNameProblem(named) ?? "Check the metafield names." });
       return;
@@ -177,10 +185,24 @@ export function InvCards(props: Props) {
       <NoticeBanner notice={notice} />
       <InventorySettingsCard variants={product.variants} drafts={drafts.variants} onChange={changeVariant} />
       <TaxShippingCard variants={product.variants} drafts={drafts.variants} isGiftCard={drafts.giftCard} onGiftCard={(on) => patch("giftCard", on)} taxCode={drafts.taxCode} onTaxCode={(v) => patch("taxCode", v)} onChange={changeVariant} />
-      <MetafieldsCard title="Product metafields" empty="This product has no metafields yet." drafts={drafts.product} onChange={(next) => patch("product", next)} />
+      {props.productDefs ? (
+        <MetafieldsCard
+          title="Product metafields"
+          readOnly={!props.editableMetafields}
+          empty="No metafields apply to this product yet."
+          drafts={scoped.visible}
+          onChange={(next) => patch("product", [...scoped.hidden, ...next])}
+          headerExtra={props.productDefs.some((d) => d.categoryIds?.length) && (
+            <span className="text-xs text-muted">
+              {props.product.categoryId ? "Showing fields for the saved category." : "Choose and save a category to see its fields."} Values in other categories are kept.
+            </span>
+          )}
+        />
+      ) : <p role="alert" className="text-sm text-danger">Could not load product metafield definitions. Reload to edit these fields.</p>}
       {product.variants.length > 0 && (
         <MetafieldsCard
           title="Variant metafields"
+          readOnly={!props.editableMetafields}
           empty="This variant has no metafields yet."
           drafts={drafts.variantMf[selected] ?? []}
           onChange={(next) => setDrafts((d) => ({ ...d, variantMf: { ...d.variantMf, [selected]: next } }))}

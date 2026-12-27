@@ -2,8 +2,32 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { fieldError, interpretResponse } from "../../src/lib/settings-write.ts";
-import { buildValidations, canBeList, splitType, typeLabel, validationFromText, validationToText, VALIDATION_FIELDS } from "../../src/lib/custom-data.ts";
+import { buildValidations, canBeList, categoryConstraints, splitType, typeLabel, validationFromText, validationToText, VALIDATION_FIELDS } from "../../src/lib/custom-data.ts";
 import { noticeFrom } from "../../src/components/use-settings-write.ts";
+
+describe("product category constraints", () => {
+  const a = "gid://shopify/TaxonomyCategory/aa-1";
+  const b = "gid://shopify/TaxonomyCategory/aa-2";
+
+  it("creates an unrestricted definition by default and sends unique category GIDs in selection order", () => {
+    expect(categoryConstraints([])).toEqual({});
+    expect(categoryConstraints(["aa-2", "aa-1", "aa-2"])).toEqual({ constraints: { key: "category", values: [b, a] } });
+  });
+
+  it("diffs existing categories, skips unchanged sets and explicitly clears the last restriction", () => {
+    expect(categoryConstraints(["aa-1"], [])).toEqual({ constraintsUpdates: { key: "category", values: [{ create: a }] } });
+    expect(categoryConstraints(["aa-2", "aa-3"], ["aa-3", "aa-1"])).toEqual({ constraintsUpdates: { key: "category", values: [{ delete: a }, { create: b }] } });
+    expect(categoryConstraints(["aa-2", "aa-1"], ["aa-1", "aa-2"])).toEqual({});
+    expect(categoryConstraints([], ["aa-2"])).toEqual({ constraintsUpdates: { key: null, values: null } });
+    expect(categoryConstraints([], [])).toEqual({});
+  });
+
+  it("keeps nested constraint errors off the definition key input", () => {
+    const errors = [{ code: "INVALID_CONSTRAINTS", field: ["definition", "constraints", "key"], message: "Invalid constraint" }];
+    expect(fieldError(errors, "constraints")).toBe("Invalid constraint");
+    expect(fieldError(errors, "key")).toBeNull();
+  });
+});
 
 describe("interpretResponse", () => {
   it("a 2xx is ok and keeps the body", () => {

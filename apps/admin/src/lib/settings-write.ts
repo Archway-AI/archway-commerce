@@ -76,7 +76,7 @@ export async function settingsWrite<T = Record<string, unknown>>(
 export function fieldError(errors: readonly UserError[], field: string): string | null {
   const hit = errors.find((e) => {
     const path = (e.field ?? []).map(String);
-    if (path.includes("validations") && field !== "validations") return false;
+    if (["validations", "constraints", "constraintsUpdates"].some((group) => path.includes(group) && field !== group)) return false;
     return path.includes(field);
   });
   return hit?.message ?? null;

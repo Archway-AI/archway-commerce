@@ -39,6 +39,7 @@ export type ProductVariantView = {
 };
 
 export type ProductView = {
+  categoryId?: string | null;
   id: string;
   title: string;
   handle: string;
@@ -53,7 +54,7 @@ export type ProductView = {
 };
 
 export type MetafieldRow = { id: string; ownerType: string; ownerId: string; namespace: string; key: string; type: string; value: string };
-export type MetafieldDefinition = { id: string; ownerType: string; namespace: string; key: string; name: string; type: string };
+export type MetafieldDefinition = { id: string; appId?: string | null; categoryIds?: string[]; ownerType: string; namespace: string; key: string; name: string; type: string };
 
 export async function getCollection(session: SessionData, id: string): Promise<CollectionView | null> {
   const res = await invFetch<CollectionView>(session, `/collections/${encodeURIComponent(id)}`);
@@ -70,11 +71,11 @@ export async function getMetafields(session: SessionData, ownerType: "PRODUCT" |
   return res.ok ? res.data.metafields : [];
 }
 
-export async function getAllMetafieldDefinitions(session: SessionData): Promise<MetafieldDefinition[]> {
+export async function getAllMetafieldDefinitions(session: SessionData): Promise<MetafieldDefinition[] | null> {
   const res = await invFetch<{ definitions: MetafieldDefinition[] }>(session, "/metafield-definitions");
-  return res.ok ? res.data.definitions : [];
+  return res.ok ? res.data.definitions : null;
 }
 
 export async function getMetafieldDefinitions(session: SessionData, ownerType: "PRODUCT" | "PRODUCTVARIANT"): Promise<MetafieldDefinition[]> {
-  return (await getAllMetafieldDefinitions(session)).filter((d) => d.ownerType === ownerType);
+  return (await getAllMetafieldDefinitions(session) ?? []).filter((d) => d.ownerType === ownerType);
 }

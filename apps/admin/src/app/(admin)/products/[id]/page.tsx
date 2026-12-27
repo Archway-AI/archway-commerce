@@ -4,6 +4,7 @@ import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { ProductDetail } from "../../../../lib/engine-types.ts";
 import type { ProductView } from "../../../../lib/inv/catalog.ts";
 import { neighbours } from "../../../../lib/format.ts";
+import { canWrite } from "../../../../lib/staff-roles.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { loadProducts } from "../../../../lib/reads.ts";
 import type { ProductChannelsResponse } from "../../../../lib/channels.ts";
@@ -81,6 +82,7 @@ export default async function EditProductPage({ params, searchParams }: { params
       <ProductEditor
         mode="edit"
         categories={categories}
+        categoryEditable={canWrite(session.principal.role, session.principal.scopes, "write_products")}
         allCollections={allCollections}
         vendorSuggestions={vendorSuggestions}
         typeSuggestions={typeSuggestions}

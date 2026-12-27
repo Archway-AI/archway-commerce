@@ -4,10 +4,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { Field, NoticeBanner, SectionCard, Toggle, inputClass, primaryButton, secondaryButton } from "../../../../components/settings-screen.tsx";
+import { TaxonomyPicker } from "../../../../components/taxonomy-picker.tsx";
 import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 import { fieldError } from "../../../../lib/settings-write.ts";
 import {
-  LIST_VALIDATION_FIELDS, TYPE_GROUPS, VALIDATION_FIELDS, buildValidations, canBeList, splitType, validationToText,
+  LIST_VALIDATION_FIELDS, TYPE_GROUPS, VALIDATION_FIELDS, buildValidations, canBeList, categoryConstraints, isAppMetafield, splitType, validationToText,
   type DefinitionOwner, type MetafieldDefinitionView,
 } from "../../../../lib/custom-data.ts";
 import { DeleteDefinition } from "./definition-actions.tsx";
@@ -15,10 +16,11 @@ import { NativeSelect } from "../../../../components/ui/native-select.tsx";
 
 const slugOf = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 
-export function MetafieldDefinitionForm({ owner, initial }: { owner: DefinitionOwner; initial?: MetafieldDefinitionView }) {
+export function MetafieldDefinitionForm({ owner, initial, editable }: { owner: DefinitionOwner; initial?: MetafieldDefinitionView; editable: boolean }) {
   const router = useRouter();
   const { run, busy, notice, errors } = useSettingsWrite();
   const editing = initial !== undefined;
+  const readOnly = !editable || (editing && (isAppMetafield(initial) || initial.access.admin !== "MERCHANT_READ_WRITE"));
   const start = splitType(initial?.type ?? "single_line_text_field");
 
   const [name, setName] = useState(initial?.name ?? "");
@@ -37,6 +39,7 @@ export function MetafieldDefinitionForm({ owner, initial }: { owner: DefinitionO
     }
     return out;
   });
+  const [categoryIds, setCategoryIds] = useState(() => [...new Set(initial?.categoryIds ?? [])]);
   const [storefront, setStorefront] = useState(initial ? initial.access.storefront === "PUBLIC_READ" : true);
   const [unique, setUnique] = useState(initial?.uniqueValues ?? false);
   const [pin, setPin] = useState(false);
@@ -55,7 +58,9 @@ export function MetafieldDefinitionForm({ owner, initial }: { owner: DefinitionO
 
   async function submit(e: FormEvent) {
     e.preventDefault();
+    if (readOnly || busy) return;
     const definition = {
+      ...(owner.type === "PRODUCT" ? categoryConstraints(categoryIds, initial ? initial.categoryIds ?? [] : undefined) : {}),
       name: name.trim(),
       description: description.trim() || null,
       validations: buildValidations(type, typed, initial?.validations ?? []),
@@ -69,7 +74,8 @@ export function MetafieldDefinitionForm({ owner, initial }: { owner: DefinitionO
   }
 
   return (
-    <form onSubmit={submit} className="space-y-4" noValidate>
+    <form onSubmit={submit} noValidate><fieldset disabled={readOnly} className="space-y-4">
+      {readOnly && <p className="text-sm text-muted">This definition is read-only.</p>}
       <NoticeBanner notice={notice} />
       <SectionCard title="Definition">
         <div className="space-y-4">
@@ -126,6 +132,14 @@ export function MetafieldDefinitionForm({ owner, initial }: { owner: DefinitionO
         </SectionCard>
       )}
 
+      {owner.type === "PRODUCT" && (
+        <SectionCard title="Product categories" description="Leave this empty for all products. Select each category and subcategory where this field should appear.">
+          <Field label="Applies to" htmlFor="md-categories" error={err("constraints") ?? err("constraintsUpdates")}>
+            <TaxonomyPicker id="md-categories" multiple values={categoryIds} onChange={setCategoryIds} disabled={busy || readOnly} />
+          </Field>
+        </SectionCard>
+      )}
+
       <SectionCard title="Access and options">
         <div className="space-y-3">
           <Toggle id="md-storefront" checked={storefront} onChange={setStorefront} label="Storefront access: the online store can read this field" />
@@ -153,6 +167,6 @@ export function MetafieldDefinitionForm({ owner, initial }: { owner: DefinitionO
           <button type="submit" disabled={busy} className={primaryButton}>{busy ? "Saving…" : editing ? "Save" : "Add definition"}</button>
         </div>
       </div>
-    </form>
+    </fieldset></form>
   );
 }

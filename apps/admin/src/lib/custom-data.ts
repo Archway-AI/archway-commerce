@@ -24,7 +24,27 @@ export function usedIn(owner: DefinitionOwner, count: number): string {
 export const ownerBySlug = (slug: string): DefinitionOwner | undefined => DEFINITION_OWNERS.find((o) => o.slug === slug);
 export const ownerByType = (type: string): DefinitionOwner | undefined => DEFINITION_OWNERS.find((o) => o.type === type);
 
+export function categoryConstraints(selected: readonly string[], original?: readonly string[]) {
+  const gid = (id: string) => `gid://shopify/TaxonomyCategory/${id}`;
+  const next = new Set(selected);
+  if (!original) return next.size ? { constraints: { key: "category", values: [...next].map(gid) } } : {};
+
+  const before = new Set(original);
+  if (before.size && !next.size) return { constraintsUpdates: { key: null, values: null } };
+  const values = [
+    ...[...before].filter((id) => !next.has(id)).map((id) => ({ delete: gid(id) })),
+    ...[...next].filter((id) => !before.has(id)).map((id) => ({ create: gid(id) })),
+  ];
+  return values.length ? { constraintsUpdates: { key: "category", values } } : {};
+}
+
+export function isAppMetafield(field: { namespace: string; appId?: string | null }) {
+  return Boolean(field.appId) || field.namespace.startsWith("app--") || field.namespace.startsWith("$app");
+}
+
 export type MetafieldDefinitionView = {
+  appId?: string | null;
+  categoryIds?: string[];
   id: string;
   gid: string;
   version: number;

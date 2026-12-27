@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Page } from "../../../../components/page.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
+import { canWrite } from "../../../../lib/staff-roles.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { loadProducts } from "../../../../lib/reads.ts";
 import { ProductEditor, type CollectionChoice, type LocationChoice, type TaxonomyCategory } from "../product-editor.tsx";
@@ -28,6 +29,7 @@ export default async function NewProductPage() {
       <ProductEditor
         mode="create"
         categories={categories}
+        categoryEditable={canWrite(session.principal.role, session.principal.scopes, "write_products")}
         allCollections={allCollections}
         vendorSuggestions={vendorSuggestions}
         typeSuggestions={typeSuggestions}
