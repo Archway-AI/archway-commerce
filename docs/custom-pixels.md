@@ -56,6 +56,20 @@ All five actions carry the `ownerOnly` flag (`src/governance/actions.ts`). An ow
 - **Base mode.** Base decides. Commerce asks Base to hold an agent's request for a person (`requireApproval`). If Base would let it run without one (its level for the action is 2 or 3), Commerce refuses the request with `approval_hold_unavailable` and stores nothing. An owner approves through this engine's `/approvals/:id/approve`, or in Base's own screen. Base must then name the approver by the owner's key id in Commerce.
 - **At every run, in both modes** (`requireOwnerApproval` in `src/governance/run.ts`), the request must come from an owner, or from an agent key with an approver whose key is an owner's of this shop now (not revoked or expired). Approval by policy, by a staff person, by an app, or by an approver that is not such a key fails the request with `owner_approval_required`. Nothing runs, and in base mode Base is told the request failed. The executor checks again that the requester is an owner or an agent key. A shop has at most 20 pixels. Each change is one version and one `shop/update` event that names the pixel and never holds its code.
 
+## App pixel settings
+
+Install a single custom pixel extension from the app source before calling `webPixelCreate`. The app supplies `webPixel.settings` as a JSON object or a JSON string encoding an object. Use at most 16 KiB and twelve levels. The extension reads the object as `settings` inside the checkout sandbox. Use public values only. Anyone loading the frame can read them.
+
+```js
+analytics.subscribe("checkout_completed", event => {
+  console.log(settings.accountID, event.name);
+});
+```
+
+The app needs `read_pixels` to query its binding, `write_pixels` to delete it and both `write_pixels` and `read_customer_events` to create or replace its settings. Creation leaves the connection decision with the merchant. Removing the customer event grant stops delivery for a configured extension. Deleting the binding disconnects the extension and retires the binding ID. If an upgrade adds another extension, the existing binding remains available. Creating a new binding with multiple candidate extensions fails.
+
+Archway validates the JSON object and its size. It does not interpret Shopify TOML settings definitions. The extension uses the checkout iframe and its existing privacy rules.
+
 ## Runbook
 
 - **Add a pixel.** As an owner, Settings > Customer events > Add custom pixel. Paste the code, list every domain it loads from or sends to, and choose the consent it needs. Save, then Connect.

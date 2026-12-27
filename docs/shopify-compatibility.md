@@ -28,6 +28,7 @@ For a product, variant, collection or order, read `metafield(namespace: "custom"
 ## Storefront and checkout
 
 - [Pickup locations](local-pickup.md) expose availability and pickup estimates for stores that opt in. Choosing a delivery option and reserving stock are separate steps.
+- `cartBillingAddressUpdate` requires the cart key. Pass an address with its country, or null to clear it. This leaves delivery and tax destinations unchanged. The provider’s address takes precedence on the order. Fallback requires the reserved cart revision and matching buyer emails. Changing the buyer clears the old billing address.
 - The four `cartDeliveryAddresses` mutations support one selected destination. Replacing it invalidates the previous address ID. Read the cart again after replacing a destination or changing fields that affect rates. Existing carts retain their previous address IDs until replacement.
 - `cartClone` creates new credentials and revalidates merchandise, quantities, selling plans and stock through cart creation. It leaves the source alone. Custom text, gift cards, discount codes, cart and line attributes, metafields, buyer details and delivery choices stay behind. A cart with a line-specific discount exclusion cannot be cloned.
 - `cartRemovePersonalData` clears those buyer details, codes and free-text fields, unlinks the verified session, deselects store credit and reprices an open cart. Checking-out carts and checkout sessions with redirects or expiration are ineligible. This action only changes the cart. It does not erase customer accounts or historical orders.
@@ -44,5 +45,7 @@ For a product, variant, collection or order, read `metafield(namespace: "custom"
 - For merchant workflows see the [merchant tracker](parity/merchant-gaps.md). For operating limits see [self-hosting](self-hosting.md) and the [payment adapter verification record](payments-release-runbook.md#adapter-verification-status). Shopify POS, its app marketplace, Liquid theme execution and Shopify-operated financial services are outside the headless engine.
 
 ## Upgrade notes
+
+Apply [0920](../db/0920_customer_consent_sources.sql), [0921](../db/0921_app_pixel_settings.sql) and [0922](../db/0922_cart_billing_address.sql) before enabling the consent, app pixel and cart billing changes. Existing carts start without a separate billing address. Existing pixel connections keep their status.
 
 Apply [migration 0906](../db/0906_return_fulfillment_lines.sql) before running the new return code. Earlier rows keep a null shipment reference. Apply [migration 0905](../db/0905_cart_delivery_address_identity.sql) before running the new cart code. Update existing inventory clients for the [required idempotency directive and explicit balance](admin-graphql.md#upgrading-inventory-clients). Keep the previous version of the service available until clients have migrated. For client contract checks against a disposable test database run `pnpm conformance:admin-graphql`. The [Storefront fixture inventory](../conformance/COVERAGE.md) explains what replay tests cover.
