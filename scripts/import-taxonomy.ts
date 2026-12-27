@@ -1,16 +1,38 @@
-// Imports Shopify's standard product taxonomy (github.com/Shopify/product-taxonomy, MIT) into cm__taxonomy_categories for one org.
-// Usage: DATABASE_URL=... node scripts/import-taxonomy.ts --org <uuid> [--file categories.en.txt[.gz]] [--dry-run]
+// Imports Shopify's standard product taxonomy (github.com/Shopify/product-taxonomy, MIT) for one org.
+// Usage: DATABASE_URL=... node scripts/import-taxonomy.ts --org <uuid> [--full] [--file <file>] [--archive-missing] [--dry-run]
 // Without --file it downloads the pinned release. --dry-run parses and checks the file and writes nothing (it needs no database).
-// Rerunning is safe: a row that already holds the same name and parent is not written. See docs/taxonomy.md.
+// Text imports keep existing attribute links. Only --archive-missing retires omitted categories. See docs/taxonomy.md.
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { gunzipSync } from "node:zlib";
 import pg from "pg";
 
-export const SOURCE_URL = "https://github.com/Shopify/product-taxonomy/releases/download/v2026-11/categories.en.txt.gz";
+const RELEASE = "https://github.com/Shopify/product-taxonomy/releases/download/v2026-11";
+export const SOURCE_URL = `${RELEASE}/categories.en.txt.gz`;
+export const FULL_SOURCE_URL = `${RELEASE}/taxonomy.en.json.gz`;
+const FULL_SHA256 = "8a06b15708f15808d92d42f5111fc8d45405b00bd0696460786ac51765503102";
 const BATCH = 5000;
 
 export type Category = { id: string; name: string; parentId: string | null };
+
+export type FullTaxonomy = {
+  categories: (Category & { attributes: { id: string; name: string; handle: string }[] })[];
+  attributes: { id: string; name: string; values: { id: string; name: string }[] }[];
+};
+
+/** Rust accepts up to 1 GiB of uncompressed JSON. The projected catalog returning to Node is limited to 128 MiB. */
+export function parseFullTaxonomy(bytes: Buffer): FullTaxonomy {
+  const result = spawnSync("cargo", ["run", "--quiet", "--locked", "--release"], {
+    cwd: join(import.meta.dirname, "../crates/taxonomy"),
+    input: bytes, maxBuffer: 128 * 1024 * 1024,
+  });
+  if (result.error) throw new Error(`Could not run the Rust taxonomy importer: ${result.error.message}`);
+  if (result.status !== 0) throw new Error(result.stderr.toString().trim() || `Taxonomy projection failed (${result.signal ?? result.status})`);
+  return JSON.parse(result.stdout.toString("utf8"));
+}
 
 // `gid://shopify/TaxonomyCategory/aa-2-1 : Apparel & Accessories > Clothing Accessories > Arm Warmers & Sleeves`
 const LINE = /^gid:\/\/shopify\/TaxonomyCategory\/([a-z0-9]+(?:-\d+)*)\s+:\s+(.+)$/;
@@ -39,25 +61,75 @@ export function parseCategories(text: string): Category[] {
   return [...byId.values()].sort((a, b) => depth(a.id) - depth(b.id));
 }
 
-/** Upserts `categories` (parents first) in one transaction, `batch` rows to a statement. A row that is already right is not written. */
-export async function importCategories(client: pg.PoolClient | pg.Client, orgId: string, categories: Category[], batch = BATCH) {
-  const counts = { added: 0, changed: 0, unchanged: 0 };
+type Client = pg.PoolClient | pg.Client;
+type Counts = { added: number; changed: number; unchanged: number };
+
+function countWrites(counts: Counts, length: number, written: { added: boolean }[]) {
+  const added = written.filter((r) => r.added).length;
+  counts.added += added;
+  counts.changed += written.length - added;
+  counts.unchanged += length - written.length;
+}
+
+async function importTaxonomy(client: Client, orgId: string, categories: Category[],
+  attributes: FullTaxonomy["attributes"] | undefined, batch: number, archiveMissing: boolean) {
+  if (!Number.isSafeInteger(batch) || batch < 1) throw new Error("Batch size must be positive");
+  if (archiveMissing && (!attributes || !categories.length)) throw new Error("Archiving requires a nonempty full taxonomy");
+  const counts = {
+    categories: { added: 0, changed: 0, unchanged: 0 },
+    attributes: { added: 0, changed: 0, unchanged: 0 },
+    archived: 0,
+  };
   await client.query("begin");
   try {
+    const bound = await client.query(
+      `select set_config('app.org_id', $1::uuid::text, true)
+       where coalesce(nullif(current_setting('app.org_id', true), '')::uuid, $1::uuid) = $1::uuid`,
+      [orgId],
+    );
+    if (!bound.rowCount) throw new Error("The connection is scoped to another org");
+    const { rowCount } = await client.query("select 1 from base.orgs where id = $1", [orgId]);
+    if (!rowCount) throw new Error(`Org ${orgId} does not exist in this database`);
+    // Serialize snapshots for this shop so an archive cannot race another import.
+    await client.query("select pg_advisory_xact_lock(hashtextextended('taxonomy:' || $1::uuid::text, 0))", [orgId]);
+    if (attributes) {
+      for (let i = 0; i < attributes.length; i += batch) {
+        const rows = attributes.slice(i, i + batch);
+        const { rows: written } = await client.query<{ added: boolean }>(
+          `insert into base.cm__taxonomy_attributes as t (org_id, id, name, "values")
+           select $1::uuid, x.id, x.name, x."values"
+           from json_to_recordset($2::json) as x(id text, name text, "values" jsonb)
+           on conflict (org_id, id) do update set name = excluded.name, "values" = excluded."values"
+             where (t.name, t."values") is distinct from (excluded.name, excluded."values")
+           returning (xmax = 0) as added`,
+          [orgId, JSON.stringify(rows)],
+        );
+        countWrites(counts.attributes, rows.length, written);
+      }
+    }
     for (let i = 0; i < categories.length; i += batch) {
       const rows = categories.slice(i, i + batch);
       const { rows: written } = await client.query<{ added: boolean }>(
-        `insert into base.cm__taxonomy_categories as t (org_id, id, name, parent_id)
-         select $1::uuid, x.id, x.name, x.parent_id from unnest($2::text[], $3::text[], $4::text[]) as x(id, name, parent_id)
-         on conflict (org_id, id) do update set name = excluded.name, parent_id = excluded.parent_id
-           where (t.name, t.parent_id) is distinct from (excluded.name, excluded.parent_id)
+        `insert into base.cm__taxonomy_categories as t (org_id, id, name, parent_id, attributes)
+         select $1::uuid, x.id, x.name, x."parentId", coalesce(x.attributes, '[]'::jsonb)
+         from json_to_recordset($2::json) as x(id text, name text, "parentId" text, attributes jsonb)
+         on conflict (org_id, id) do update set name = excluded.name, parent_id = excluded.parent_id,
+           attributes = case when $3 then excluded.attributes else t.attributes end, is_archived = false
+         where t.is_archived or (t.name, t.parent_id) is distinct from (excluded.name, excluded.parent_id)
+           or ($3 and t.attributes is distinct from excluded.attributes)
          returning (xmax = 0) as added`,
-        [orgId, rows.map((c) => c.id), rows.map((c) => c.name), rows.map((c) => c.parentId)],
+        [orgId, JSON.stringify(rows), attributes !== undefined],
       );
-      const added = written.filter((r) => r.added).length;
-      counts.added += added;
-      counts.changed += written.length - added;
-      counts.unchanged += rows.length - written.length;
+      countWrites(counts.categories, rows.length, written);
+    }
+    if (archiveMissing) {
+      const archived = await client.query(
+        `update base.cm__taxonomy_categories as t set is_archived = true
+         where t.org_id = $1 and not t.is_archived
+           and not exists (select from unnest($2::text[]) as present(id) where present.id = t.id)`,
+        [orgId, categories.map(c => c.id)],
+      );
+      counts.archived = archived.rowCount ?? 0;
     }
     await client.query("commit");
   } catch (error) {
@@ -67,25 +139,47 @@ export async function importCategories(client: pg.PoolClient | pg.Client, orgId:
   return counts;
 }
 
-async function readSource(file: string | undefined): Promise<string> {
-  if (file) {
-    const bytes = readFileSync(file);
-    return (file.endsWith(".gz") ? gunzipSync(bytes) : bytes).toString("utf8");
-  }
-  const res = await fetch(SOURCE_URL);
-  if (!res.ok) throw new Error(`Downloading ${SOURCE_URL} failed: HTTP ${res.status}`);
-  return gunzipSync(Buffer.from(await res.arrayBuffer())).toString("utf8");
+/** Upsert text categories without changing saved attribute links. */
+export async function importCategories(client: Client, orgId: string, categories: Category[], batch = BATCH) {
+  return (await importTaxonomy(client, orgId, categories, undefined, batch, false)).categories;
 }
 
+export async function importFullTaxonomy(client: Client, orgId: string, taxonomy: FullTaxonomy, batch = BATCH, archiveMissing = false) {
+  return importTaxonomy(client, orgId, taxonomy.categories, taxonomy.attributes, batch, archiveMissing);
+}
+
+async function readSource(file: string | undefined, url: string) {
+  if (file) return readFileSync(file);
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Downloading ${url} failed: HTTP ${res.status}`);
+  const bytes = Buffer.from(await res.arrayBuffer());
+  if (url === FULL_SOURCE_URL && createHash("sha256").update(bytes).digest("hex") !== FULL_SHA256) {
+    throw new Error("SHA-256 mismatch for the pinned Shopify taxonomy release");
+  }
+  return bytes;
+}
+
+const summary = (counts: Counts) => `${counts.added} added, ${counts.changed} changed, ${counts.unchanged} unchanged`;
+
 async function main() {
-  const { values } = parseArgs({ options: { org: { type: "string" }, file: { type: "string" }, "dry-run": { type: "boolean" } }, strict: true });
+  const { values } = parseArgs({ options: {
+    org: { type: "string" }, file: { type: "string" }, full: { type: "boolean" },
+    "archive-missing": { type: "boolean" }, "dry-run": { type: "boolean" },
+  }, strict: true });
   const orgId = values.org;
   if (!orgId || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(orgId)) throw new Error("--org <uuid> is required");
+  const full = values.full || /\.json(?:\.gz)?$/i.test(values.file ?? "");
+  if (values["archive-missing"] && !full) throw new Error("--archive-missing requires a full JSON import");
 
   const started = Date.now();
-  const categories = parseCategories(await readSource(values.file));
+  const bytes = await readSource(values.file, full ? FULL_SOURCE_URL : SOURCE_URL);
+  const taxonomy = full ? parseFullTaxonomy(bytes) : undefined;
+  const categories = taxonomy?.categories ?? parseCategories(
+    (values.file && !values.file.endsWith(".gz") ? bytes : gunzipSync(bytes)).toString("utf8"),
+  );
   const roots = categories.filter((c) => c.parentId === null).length;
   console.log(`${categories.length} categories (${roots} top level, ${depth(categories.at(-1)?.id ?? "x")} levels) read in ${Date.now() - started} ms`);
+  if (taxonomy) console.log(`${taxonomy.attributes.length} attributes, ${taxonomy.attributes.reduce((n, a) => n + a.values.length, 0)} values`);
   if (values["dry-run"]) return console.log("Dry run: nothing written.");
 
   const url = process.env.DATABASE_URL;
@@ -93,10 +187,9 @@ async function main() {
   const client = new pg.Client({ connectionString: url });
   await client.connect();
   try {
-    const { rowCount } = await client.query("select 1 from base.orgs where id = $1", [orgId]);
-    if (!rowCount) throw new Error(`Org ${orgId} does not exist in this database`);
-    const { added, changed, unchanged } = await importCategories(client, orgId, categories);
-    console.log(`Imported for org ${orgId}: ${added} added, ${changed} changed, ${unchanged} unchanged, ${Date.now() - started} ms in all.`);
+    const counts = await importTaxonomy(client, orgId, categories, taxonomy?.attributes, BATCH, !!values["archive-missing"]);
+    if (taxonomy) console.log(`Attributes: ${summary(counts.attributes)}. Categories archived: ${counts.archived}.`);
+    console.log(`Imported for org ${orgId}: ${summary(counts.categories)}, ${Date.now() - started} ms in all.`);
   } finally {
     await client.end();
   }

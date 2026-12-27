@@ -1,17 +1,95 @@
 // The taxonomy import: how a categories file is read, and a round trip into a real database (twice, then through the command line).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { seedShop, testDatabase } from "../src/checkout/test-support.ts";
+import { withOrg } from "../src/db/org-scope.ts";
+import { restrictedTestDatabase } from "../src/db/rls-test-support.ts";
 import { products } from "../src/db/schema.ts";
 import { eq } from "drizzle-orm";
-import { importCategories, parseCategories } from "./import-taxonomy.ts";
+import { importCategories, importFullTaxonomy, parseCategories, parseFullTaxonomy, type FullTaxonomy } from "./import-taxonomy.ts";
 
 const GID = "gid://shopify/TaxonomyCategory/";
+const projected: FullTaxonomy = {
+  categories: [
+    { id: "toy", name: "Toy", parentId: null, attributes: [] },
+    { id: "toy-2", name: "Car", parentId: "toy", attributes: [
+      { id: "101", name: "Body color", handle: "body-color" },
+      { id: "101", name: "Wheel color", handle: "wheel-color" },
+    ] },
+  ],
+  attributes: [{ id: "101", name: "Color", values: [{ id: "901", name: "Blue" }] }],
+};
+const fullFile = Buffer.from(JSON.stringify({
+  verticals: [{ categories: [
+    { id: GID + "toy-2", name: "Car", parent_id: GID + "toy", return_reasons: [{ id: "ignored" }],
+      attributes: projected.categories[1].attributes.map(a => ({ ...a, id: "gid://shopify/TaxonomyAttribute/101" })) },
+    { id: GID + "toy", name: "Toy", parent_id: null, attributes: [] },
+  ] }],
+  attributes: [{ id: "gid://shopify/TaxonomyAttribute/101", name: "Color", values: [
+    { id: "gid://shopify/TaxonomyValue/901", name: "Blue", handle: "color__blue" },
+  ] }],
+}));
+const rust = { skip: spawnSync("cargo", ["--version"]).status === 0 ? false : "Full JSON imports require Cargo" };
+
+test("full taxonomy preserves distinct labels for shared choices in plain JSON and gzip", rust, () => {
+  assert.deepEqual(parseFullTaxonomy(fullFile), projected);
+  assert.deepEqual(parseFullTaxonomy(gzipSync(fullFile)), projected);
+  assert.throws(() => parseFullTaxonomy(Buffer.from(fullFile.toString().replace("Attribute/101", "Attribute/102"))), /unknown attribute 102/);
+});
+
+test("full snapshots use the restricted role, preserve links on text edits and reconcile only the target org", async (t) => {
+  const { admin, app } = await restrictedTestDatabase(t, "taxfull");
+  const a = (await seedShop(admin.db)).orgId;
+  const b = (await seedShop(admin.db)).orgId;
+  const read = async (id: string) => (await admin.pool.query(
+    "select name, attributes, is_archived from base.cm__taxonomy_categories where org_id = $1 and id = 'toy-2'", [id],
+  )).rows[0];
+  const client = await app.pool.connect();
+  try {
+    const full = (org: string, input = projected, archiveMissing = false) => importFullTaxonomy(client, org, input, 1, archiveMissing);
+    await assert.rejects(withOrg(b, () => full(a)), /scoped to another org/);
+    assert.deepEqual(await full(a), {
+      categories: { added: 2, changed: 0, unchanged: 0 }, attributes: { added: 1, changed: 0, unchanged: 0 }, archived: 0,
+    });
+    assert.deepEqual(await full(a), {
+      categories: { added: 0, changed: 0, unchanged: 2 }, attributes: { added: 0, changed: 0, unchanged: 1 }, archived: 0,
+    });
+    await full(b);
+    const smaller = { categories: projected.categories.slice(0, 1), attributes: [] };
+    assert.equal((await full(a, smaller)).archived, 0);
+    assert.equal((await read(a)).is_archived, false);
+    assert.equal((await full(a, smaller, true)).archived, 1);
+    assert.equal((await full(a, smaller, true)).archived, 0);
+    assert.equal((await read(a)).is_archived, true);
+    assert.equal((await read(b)).is_archived, false);
+    await assert.rejects(full(b, { categories: [], attributes: [] }, true), /nonempty/);
+    await importCategories(client, a, [{ id: "toy-2", parentId: "toy", name: "Truck" }]);
+    assert.deepEqual(await read(a), { name: "Truck", attributes: projected.categories[1].attributes, is_archived: false });
+    const bad = structuredClone(projected);
+    bad.attributes[0].values[0].name = "Green";
+    bad.categories[1].parentId = "missing";
+    await assert.rejects(full(a, bad), /foreign key|violates/i);
+    const choices = async () => (await admin.pool.query(
+      'select "values" from base.cm__taxonomy_attributes where org_id=$1 and id=$2', [a, "101"],
+    )).rows[0].values;
+    assert.deepEqual(await choices(), projected.attributes[0].values, "category failure rolls back earlier value writes");
+    const updated = structuredClone(projected);
+    updated.attributes[0].values[0].name = "Red";
+    updated.categories[1].attributes = [];
+    assert.equal((await full(a, updated)).attributes.changed, 1);
+    assert.deepEqual(await choices(), updated.attributes[0].values);
+    assert.deepEqual((await read(a)).attributes, []);
+    assert.deepEqual((await read(b)).attributes, projected.categories[1].attributes);
+    const { rows } = await client.query("select nullif(current_setting('app.org_id', true), '') as org");
+    assert.equal(rows[0].org, null);
+  } finally { client.release(); }
+});
+
 // The order of a real file is by name, so a child can come before its parent.
 const SAMPLE = `# Shopify Product Taxonomy - Categories: sample
 # Format: {GID} : {Ancestor name} > ... > {Category name}
@@ -106,6 +184,7 @@ describe("importing into a database", () => {
 
   describe("the command", () => {
     const dir = mkdtempSync(join(tmpdir(), "taxonomy-test-"));
+    after(() => rmSync(dir, { recursive: true, force: true }));
     const plain = join(dir, "categories.en.txt");
     const zipped = join(dir, "categories.en.txt.gz");
     writeFileSync(plain, SAMPLE);
@@ -132,6 +211,34 @@ describe("importing into a database", () => {
       assert.ok(!res.stdout.includes(t.url) && !res.stderr.includes(t.url) && !res.stdout.includes("dev@"));
       const count = (await t.pool.query("select count(*)::int as n from base.cm__taxonomy_categories where org_id = $1", [other])).rows[0].n;
       assert.equal(count, 8);
+    });
+
+    test("--full rejects an unexpected download before parsing or connecting to the database", () => {
+      const stub = join(dir, "taxonomy-download.mjs");
+      writeFileSync(stub, `globalThis.fetch = async url => {
+        if (!url.endsWith("/v2026-11/taxonomy.en.json.gz")) throw new Error("Unexpected release");
+        return new Response(new Uint8Array([1,2,3]));
+      };`);
+      const res = spawnSync(process.execPath, [
+        "--import", stub, "scripts/import-taxonomy.ts", "--org", orgId, "--full", "--dry-run",
+      ], { encoding: "utf8" });
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, /SHA-256 mismatch/);
+    });
+
+    test("JSON accepts --full and auto-detects gzip, and archiving requires a full import", rust, async () => {
+      const other = (await seedShop(t.db)).orgId;
+      const file = join(dir, "taxonomy.en.json.gz");
+      writeFileSync(file, gzipSync(fullFile));
+      const dry = cli(["--org", other, "--file", file, "--full", "--dry-run"]);
+      assert.equal(dry.status, 0, dry.stderr);
+      assert.match(dry.stdout, /2 categories.*\n1 attributes, 1 values/);
+      const loaded = cli(["--org", other, "--file", file, "--archive-missing"], { DATABASE_URL: t.url });
+      assert.equal(loaded.status, 0, loaded.stderr);
+      assert.match(loaded.stdout, /2 added/);
+      const plainArchive = cli(["--org", other, "--file", plain, "--archive-missing"], { DATABASE_URL: t.url });
+      assert.notEqual(plainArchive.status, 0);
+      assert.match(plainArchive.stderr, /requires a full/);
     });
 
     test("--org is required and must be a uuid; an unknown org and an unknown flag are refused", () => {
