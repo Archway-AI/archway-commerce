@@ -214,7 +214,7 @@ export function expressCheckout(
         return error(c, 409, "WALLET_UNAVAILABLE", "Express checkout is unavailable.");
       const rateId = field(body.shippingRateId);
       const read = (tx: Tx) => cartFor(tx, orgId, body, config.countryCode);
-      const selection = { wallet: field(body.wallet), tip: body.tip, tipping: settings.checkout, provider, rateId, captureMethod: config.captureMethod };
+      const selection = { wallet: field(body.wallet), wallets: config.wallets, tip: body.tip, tipping: settings.checkout, provider, rateId, captureMethod: config.captureMethod };
       if (action === "quote") {
         const live = ratePortFromSettings(settings, deps.liveRates)
           ? await quoteSnapshotRates(db, orgId, settings, deps.liveRates, await previewCart(db, orgId, read)) : null;

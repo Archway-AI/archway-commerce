@@ -22,15 +22,19 @@ export const CHECKOUT_PAYMENT_METHODS: readonly CheckoutPaymentMethod[] = [
 ];
 
 // These are route capabilities. SDK eligibility and issuer checks can narrow them further.
-export function providerMethods(provider: PaymentProviderId, currency: string, country: string, capture: string, wallets?: readonly string[]) {
+export function providerMethods(provider: PaymentProviderId, currency: string, country: string, capture: string, wallets?: readonly string[], expressWallets?: readonly string[]) {
   const [card, paypal, venmo, apple, google] = CHECKOUT_PAYMENT_METHODS;
   const express = (method: CheckoutPaymentMethod): CheckoutPaymentMethod => ({ ...method, placements: ["ACCELERATED_CHECKOUT"] });
   switch (provider) {
     case "nmi":
     case "authorizenet":
       return [card];
-    case "braintree":
-      return currency === "USD" && country === "US" ? [card, express(paypal), express(venmo)] : [card, express(paypal)];
+    case "braintree": {
+      // A direct express request can carry native wallets that the embedded page cannot mount.
+      const direct = [apple, google].filter(wallet => expressWallets?.includes(wallet.key));
+      const embedded = currency === "USD" && country === "US" ? [card, express(paypal), express(venmo)] : [card, express(paypal)];
+      return [...embedded, ...direct];
+    }
     case "paypal":
       return (currency === "USD" ? [paypal, venmo] : [paypal])
         .filter(method => !wallets?.length || wallets.includes(method.key)).map(express);
@@ -40,7 +44,7 @@ export function providerMethods(provider: PaymentProviderId, currency: string, c
         ...wallet, placements: ["PAYMENT_METHOD", "ACCELERATED_CHECKOUT"],
       }))];
     case "stripe":
-      return [card, apple, google, method("link", "Link", "ACCELERATED_CHECKOUT")];
+      return capture === "automatic" ? [card, apple, google, method("link", "Link", "ACCELERATED_CHECKOUT")] : [card, apple, google];
   }
 }
 

@@ -743,7 +743,9 @@ describe("5. browser adapter, CSP, grant and the live endpoint", () => {
         assert.deepEqual(JSON.parse(String(request.body)), { h: handle, sessionId: "cs" });
         return Response.json({ provider: "adyen", sessionId: "cs", sessionData: "data", clientKey: "key", environment: "test", revision: "1" });
       };
-      const adapter = createAdapter({ ...options, root: { dataset: { ...root.dataset, expressWallets: "paypal,google_pay,apple_pay" } } });
+      const adapter = createAdapter({ ...options, root: { dataset: {
+        ...root.dataset, expressWallets: "paypal,google_pay,apple_pay", dropinMethods: "google_pay,paypal",
+      } } });
       const controls = await adapter.mount();
       assert.equal(adapter.handle, handle);
       assert.ok(dropin);
@@ -752,6 +754,7 @@ describe("5. browser adapter, CSP, grant and the live endpoint", () => {
       await nextTurn();
       assert.deepEqual(visible, [true]);
       assert.deepEqual([...mounted.keys()], ["paypal", "applepay"]);
+      assert.deepEqual(checkout.paymentMethodsResponse.paymentMethods.map(method => method.type), ["googlepay", "paypal"]);
       assert.equal(mounted.get("paypal")?.cspNonce, "nonce");
       assert.equal(slots.size, 2);
       const { onAuthorized } = mounted.get("applepay")!;

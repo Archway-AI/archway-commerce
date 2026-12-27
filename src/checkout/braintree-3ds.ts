@@ -151,6 +151,13 @@ export async function verifyInstrument(gateway: CommerceBraintree, row: Checkout
   const instrument = await gateway.findNonce(nonce);
   if (row.paymentMethods) {
     // A submitted wallet label is optional and untrusted. Bind the grant to the provider's nonce type.
+    const wallet = instrument?.type === "ApplePayCard" ? "apple_pay" :
+      instrument?.type === "AndroidPayCard" || instrument?.type === "GooglePayCard" ? "google_pay" : undefined;
+    if (wallet) {
+      if (unrestrictedCards && !body.method && row.paymentMethods.some(method =>
+        method.key === wallet && method.placements?.includes("ACCELERATED_CHECKOUT"))) return {};
+      return;
+    }
     const method = instrument?.type === "PayPalAccount" ? "paypal" : instrument?.type === "VenmoAccount" ? "venmo"
       : instrument?.type === "CreditCard" ? "card" : undefined;
     if (!method || !braintreeMethods(row.currency, policy.shopCountry, policy.blocked, row.paymentMethods).includes(method)) return;

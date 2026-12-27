@@ -121,17 +121,11 @@ test("invalid quote codes consume the five-minute discount budget shared with se
   await post("quote", item);
 });
 
-test("customized express checkout refuses a hidden wallet before reserving stock or contacting a provider", async context => {
-  context.after(shutdownFunctionHost);
-  const { shop, post, stripe, item } = await fixture();
-  const { orgId } = shop;
+async function customizeWallets(orgId: string, operations: object[]) {
   const scopes = ["write_payment_customizations"];
   await withTx(t.db, async tx => {
     const app = await createApp(tx, orgId, { kind: "custom", title: "Wallet settings", scopes }, "tester");
     const { installation } = await installApp(tx, orgId, app.id, scopes, { display: "tester", keyId: null }, { merge: false });
-    const operations = [{ paymentMethodHide: {
-      paymentMethodId: "gid://shopify/PaymentCustomizationPaymentMethod/apple_pay", placements: ["ACCELERATED_CHECKOUT"],
-    } }];
     const fn = await installFunction(tx, orgId, installFunctionInput({
       appId: app.id, handle: "wallet-config", title: "Wallet config", target: "cart.payment-methods.transform.run",
       inputQuery: "query { paymentMethods { id placements } }",
@@ -141,6 +135,15 @@ test("customized express checkout refuses a hidden wallet before reserving stock
       functionId: fn.id, functionHandle: fn.handle, functionVersion: fn.version, title: "Disable Apple Pay", enabled: true,
     });
   }, { orgId });
+}
+
+test("customized express checkout refuses a hidden wallet before reserving stock or contacting a provider", async context => {
+  context.after(shutdownFunctionHost);
+  const { shop, post, stripe, item } = await fixture();
+  const { orgId } = shop;
+  await customizeWallets(orgId, [{ paymentMethodHide: {
+    paymentMethodId: "gid://shopify/PaymentCustomizationPaymentMethod/apple_pay", placements: ["ACCELERATED_CHECKOUT"],
+  } }]);
   for (const path of ["quote", "session"]) {
     const refused = await post(path, { ...item, wallet: "apple_pay" }, 409);
     assert.equal(refused.error.code, "WALLET_UNAVAILABLE");
@@ -419,7 +422,8 @@ for (const operation of ["manual", "automatic", "void"] as const) test(`PayPal $
   assert.equal((await db.select().from(orders).where(eq(orders.id, placed.id)))[0].refundedMinor, 100n);
 });
 
-test("Braintree returns its client token and limits Venmo to US dollars", async () => {
+test("Braintree honors express wallet configuration with a no-op payment registration", async context => {
+  context.after(shutdownFunctionHost);
   const { db } = t;
   const shop = await seedShop(db);
   const { orgId } = shop;
@@ -428,7 +432,9 @@ test("Braintree returns its client token and limits Venmo to US dollars", async 
   const child = await withOrg(orgId, () => registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: credentials.merchantAccountId, currency: "CAD" }));
   await db.update(shops).set({ defaultPaymentProvider: "braintree", defaultPaymentAccountId: account.id }).where(eq(shops.orgId, orgId));
   const route = { paymentProvider: "braintree" as const, orgId, accountId: account.id, merchantAccountId: child.id, live: false };
-  const gateway = braintreeGateway(db, route, credentials, { gateway: new FakeBraintree(credentials.merchantAccountId, "CAD") });
+  await customizeWallets(orgId, []);
+  const fake = new FakeBraintree(credentials.merchantAccountId, "CAD");
+  const gateway = braintreeGateway(db, route, credentials, { gateway: fake });
   const app = testApp(db, fakeDeps(new FakeStripe(), { paymentsShop: orgId, braintreePrimary: true, braintreeLive: false,
     registry: id => paymentGatewayRegistry(id, [gateway]) }));
   const headers = { origin, "content-type": "application/json" };
@@ -444,6 +450,26 @@ test("Braintree returns its client token and limits Venmo to US dollars", async 
   assert.equal(session.provider, "braintree");
   assert.equal(session.revision, session.sessionId + ".1");
   assert.equal((await app.request(session.checkoutUrl)).status, 200);
+  for (const [wallet, type] of [["apple_pay", "ApplePayCard"], ["google_pay", "AndroidPayCard"]]) {
+    const body = { variantId: "12", quantity: 1, shippingAddress: { ...address, address1: "1 Main St" }, wallet, email: "buyer@example.com" };
+    for (const action of ["quote", "session"]) {
+      const response = await app.request("/checkout/express/" + action, { method: "POST", headers, body: JSON.stringify(body) });
+      const result = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(result));
+      if (action === "quote") continue;
+      const url = new URL(result.checkoutUrl);
+      const nonce = fake.nonce("card");
+      const lookup = fake.paymentMethodNonce.find.bind(fake.paymentMethodNonce);
+      fake.paymentMethodNonce.find = async value => ({ ...await lookup(value), type });
+      const confirmed = await app.request(url.pathname + "/confirm", { method: "POST",
+        headers: { origin: "http://localhost", "content-type": "application/json" },
+        body: JSON.stringify({ key: url.searchParams.get("key"), sessionId: result.sessionId, revision: result.revision, nonce, email: body.email }),
+      });
+      assert.equal(confirmed.status, 200, await confirmed.text());
+      fake.paymentMethodNonce.find = lookup;
+    }
+  }
+  assert.equal(fake.sales.length, 2);
 });
 
 test("tips are outside Stripe Tax on discounted express quotes and sessions", async () => {

@@ -396,6 +396,7 @@ export type ApplyPaymentCustomizationsParams = Omit<ApplyDiscountFunctionsParams
   pricing: CartPricing;
   methods?: readonly CheckoutPaymentMethod[];
   appMethods?: readonly CheckoutPaymentMethod[];
+  checkoutTotalMinor?: bigint;
 };
 
 /**
@@ -422,7 +423,7 @@ export async function applyPaymentCustomizations(
     const ctx: FunctionInputContext = {
       ...input.context(fn),
       subtotalMinor: current ? lineLevelSubtotalMinor : subtotalMinor,
-      totalMinor: engine.totalMinor,
+      totalMinor: current ? (params.checkoutTotalMinor ?? engine.totalMinor) : engine.totalMinor,
       taxMinor: engine.tax.pending ? null : engine.taxMinor,
       paymentMethods: current ? methods : legacy,
     };

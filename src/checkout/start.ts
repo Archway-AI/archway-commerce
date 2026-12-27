@@ -217,7 +217,7 @@ export type Created = {
 };
 export type PrepareOptions = {
   tip?: unknown;
-  express?: { wallet?: string; tip?: unknown; tipping?: TipSettings; cartVersion: number; provider: Route["paymentProvider"]; captureMethod: CaptureMethod; rateId?: string };
+  express?: { wallet?: string; wallets?: readonly string[]; tip?: unknown; tipping?: TipSettings; cartVersion: number; provider: Route["paymentProvider"]; captureMethod: CaptureMethod; rateId?: string };
   modes?: Partial<Record<Route["paymentProvider"], boolean>>;
   hostedCard?: { provider: "nmi" | "authorizenet"; live: boolean };
   braintreeLive?: boolean;
@@ -803,7 +803,8 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     const customized = await applyPaymentCustomizations({
       orgId, cart, entries, pricing, priceContext: baseSnapshot.priceContext, functions: inputs.functions, verifiedCustomer: inputs.verifiedCustomer,
       presentmentCurrencyRate: inputs.presentment?.rateText ?? "1.0", shopTimeZone: inputs.shopTimeZone,
-      appMethods: registered ? providerMethods(provider, priced.currency, priced.shopCountry, captureMethod, opts.paypalWallets) : undefined,
+      checkoutTotalMinor: priced.totalMinor,
+      appMethods: registered ? providerMethods(provider, priced.currency, priced.shopCountry, captureMethod, opts.paypalWallets, opts.express?.wallets) : undefined,
     });
     pendingRuns?.push(...customized.runs);
     if (!customized.methods) return;

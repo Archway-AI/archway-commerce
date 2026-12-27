@@ -59,7 +59,7 @@ test("app activation pins wallet placement through return, nonce verification an
     method: "POST", headers: { authorization: `Bearer ${owner}`, "content-type": "application/json" },
     body: JSON.stringify({
       appId: id, handle: "wallet-control", apiType: "payment_customization", target: "cart.payment-methods.transform.run", title: "Wallet control",
-      inputQuery: "query { paymentMethods { id name placements } }",
+      inputQuery: "query { paymentMethods { id name placements } cart { cost { totalAmount { amount } } } }",
       wasmBase64: Buffer.from(staticOutputWasm(JSON.stringify({ operations }))).toString("base64"),
     }),
   });
@@ -108,6 +108,7 @@ test("app activation pins wallet placement through return, nonce verification an
   assert.deepEqual(first.config.methodLabels, { card: "Pay by card" });
   const [run] = await db.select().from(functionRuns).where(eq(functionRuns.orgId, orgId));
   assert.equal(run.status, "success");
+  assert.equal((run.inputJson as Json).cart.cost.totalAmount.amount, "15.00");
   assert.deepEqual((run.inputJson as Json).paymentMethods.map((m: Json) => [m.name, m.placements]), [
     ["Credit card", ["PAYMENT_METHOD"]], ["PayPal", ["ACCELERATED_CHECKOUT"]],
   ]);

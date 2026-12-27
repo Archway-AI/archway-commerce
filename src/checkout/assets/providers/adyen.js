@@ -169,9 +169,8 @@ export function createAdapter({ root, loadError, hooks = {} }) {
     }
   }
 
-  async function mountExpress() {
+  async function mountExpress(methods) {
     const container = document.querySelector?.("#express-element");
-    const methods = checkout.paymentMethodsResponse?.paymentMethods ?? checkout.paymentMethods;
     const { cspNonce, expressWallets } = root.dataset;
     if (!cspNonce || !container || !Array.isArray(methods)) return on.expressAvailable(false);
     const available = new Set(methods.map(method => method?.type));
@@ -241,11 +240,26 @@ export function createAdapter({ root, loadError, hooks = {} }) {
       onError: () => paymentResult("retry"),
     });
     if (destroyed) throw new Error(loadError);
+    // Keep the complete session list for accelerated buttons. Drop-in consumes a separate
+    // placement, including saved instruments, and must not restore a payment-only hide.
+    const response = checkout.paymentMethodsResponse;
+    const expressMethods = response?.paymentMethods ?? checkout.paymentMethods;
+    if (root.dataset.dropinMethods !== undefined && response) {
+      const types = { card: "scheme", apple_pay: "applepay", google_pay: "googlepay", paypal: "paypal" };
+      const order = root.dataset.dropinMethods.split(",").map(key => types[key]).filter(Boolean);
+      const known = new Set(Object.values(types));
+      const rank = method => known.has(method.type) ? order.indexOf(method.type) : order.length;
+      for (const list of ["paymentMethods", "storedPaymentMethods"]) {
+        if (Array.isArray(response[list])) {
+          response[list] = response[list].filter(method => rank(method) >= 0).sort((a, b) => rank(a) - rank(b));
+        }
+      }
+    }
     dropin = new Dropin(checkout, {
       showPayButton: false,
       onReady: () => { mountedReady = true; on.paymentReady(); },
     }).mount("#payment-element");
-    void mountExpress();
+    void mountExpress(expressMethods);
   }
 
   function session() {
