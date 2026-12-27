@@ -120,9 +120,10 @@ fn half_up(numerator: i128, denominator: i128) -> i128 {
 }
 
 /// Membership stays fixed through discount selection, allocation and retries. Balances change.
-/// Repeated collection scopes can share one mapping from collection IDs to eligible lines.
+/// Repeated product and collection scopes can share a mapping from target IDs to eligible lines.
 struct DiscountPools<'a, Id> {
     cart_wide: OnceCell<EligibleLines>,
+    products: Option<HashMap<&'a Id, Vec<usize>>>,
     collections: CollectionIndex<'a, Id>,
 }
 
@@ -134,11 +135,37 @@ enum CollectionIndex<'a, Id> {
 }
 
 impl<'a, Id: Eq + Hash> DiscountPools<'a, Id> {
+    const MIN_LINES: usize = 16;
     const MIN_SCOPES: usize = 4;
     const MAX_TARGETS: usize = 250;
 
     fn new(lines: &[L<'a, Id>], cands: &[Cand<'a, Id>]) -> Self {
-        Self { cart_wide: OnceCell::new(), collections: Self::index_collections(lines, cands) }
+        Self {
+            cart_wide: OnceCell::new(),
+            products: Self::index_products(lines, cands),
+            collections: Self::index_collections(lines, cands),
+        }
+    }
+
+    fn index_products(lines: &[L<'a, Id>], cands: &[Cand<'a, Id>]) -> Option<HashMap<&'a Id, Vec<usize>>> {
+        // Index products in the cart once instead of searching each offer for every line.
+        let targeted = |scope, ids: &[Id]| scope == Scope::Products && (1..=Self::MAX_TARGETS).contains(&ids.len());
+        let scopes = cands.iter().filter_map(|c| c.def)
+            .filter(|d| d.active && d.kind != Kind::FreeShipping)
+            .filter(|d| {
+                targeted(d.applies_to, &d.product_ids)
+                    || (d.kind == Kind::BuyXGetY && targeted(d.get_applies_to, &d.get_product_ids))
+            });
+        if lines.len() < Self::MIN_LINES || scopes.take(Self::MIN_SCOPES).count() < Self::MIN_SCOPES {
+            return None;
+        }
+        let mut products = HashMap::<&Id, Vec<usize>>::with_capacity(lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            if !line.src.gift_card && line.src.discountable {
+                products.entry(&line.src.product_id).or_default().push(i);
+            }
+        }
+        Some(products)
     }
 
     fn index_collections(lines: &[L<'a, Id>], cands: &[Cand<'a, Id>]) -> CollectionIndex<'a, Id> {
@@ -152,7 +179,7 @@ impl<'a, Id: Eq + Hash> DiscountPools<'a, Id> {
             })
             .filter(|ids| !ids.is_empty() && ids.len() <= Self::MAX_TARGETS);
         // A few small scans cost less than building the reverse index.
-        if lines.len() < 16 || scopes.clone().take(Self::MIN_SCOPES).count() < Self::MIN_SCOPES {
+        if lines.len() < Self::MIN_LINES || scopes.clone().take(Self::MIN_SCOPES).count() < Self::MIN_SCOPES {
             return CollectionIndex::Scan;
         }
         // Test just one candidate. Once a line has an ID shared by every indexed
@@ -214,22 +241,27 @@ impl<'a, Id: Eq + Hash> DiscountPools<'a, Id> {
     }
 
     /// Overlapping targets and duplicate IDs must not duplicate allocations or change rounding order.
-    fn collection_lines(&self, ids: &[Id], line_count: usize) -> Option<Vec<usize>> {
-        let collections = match &self.collections {
-            CollectionIndex::ById(index) => index,
+    fn indexed_lines(&self, scope: Scope, ids: &[Id], line_count: usize) -> Option<Vec<usize>> {
+        let index = match (scope, &self.collections) {
+            (Scope::Products, _) => self.products.as_ref()?,
+            (Scope::Collections, CollectionIndex::ById(index)) => index,
             // A matching uniform scope has already taken the cart-wide path.
-            CollectionIndex::Uniform(_) => return Some(Vec::new()),
+            (Scope::Collections, CollectionIndex::Uniform(_)) => return Some(Vec::new()),
             _ => return None,
         };
         if ids.len() > Self::MAX_TARGETS {
             return None;
         }
-        if collections.is_empty() {
+        if index.is_empty() {
             return Some(Vec::new());
         }
         let mut matches = vec![false; line_count];
         for id in ids {
-            if let Some(indices) = collections.get(id) {
+            if let Some(indices) = index.get(id) {
+                // A line has only one product, so a marked first line means this entire product was seen.
+                if scope == Scope::Products && indices.first().is_some_and(|&i| matches[i]) {
+                    continue;
+                }
                 for &i in indices {
                     matches[i] = true;
                 }
@@ -243,14 +275,14 @@ fn matching_lines<Id: Eq + Hash>(
     scope: Scope, products: &[Id], collections: &[Id], lines: &[L<'_, Id>], pools: &DiscountPools<'_, Id>,
 ) -> Vec<usize> {
     let scope = if pools.covers_cart(scope, collections) { Scope::All } else { scope };
-    if scope == Scope::Collections && let Some(indices) = pools.collection_lines(collections, lines.len()) {
-        return indices;
-    }
     let targets = match scope {
         Scope::All => &[][..],
         Scope::Products => products,
         Scope::Collections => collections,
     };
+    if let Some(indices) = pools.indexed_lines(scope, targets, lines.len()) {
+        return indices;
+    }
     // Longer lists cost more to index when a small cart matches the first few IDs.
     let min_lines = if targets.len() >= 64 { 32 } else { 16 };
     let index = (lines.len() >= min_lines && targets.len() >= 16)
@@ -948,4 +980,50 @@ fn judge<'a, Id: Eq + Hash>(
         cand.matched_lines = Some(eligible);
     }
     Ok(State::Eligible { potential })
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_product_offers_preserve_cart_order_with_linear_id_work() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Default, Eq, serde::Deserialize)]
+    struct Product(u32);
+    impl PartialEq for Product {
+        fn eq(&self, other: &Self) -> bool {
+            LOOKUPS.fetch_add(1, Ordering::Relaxed);
+            self.0 == other.0
+        }
+    }
+    impl Hash for Product {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            LOOKUPS.fetch_add(1, Ordering::Relaxed);
+            self.0.hash(state);
+        }
+    }
+
+    for count in [64, 250] {
+        let lines: Vec<_> = (0..count).map(|i| json!({
+            "id": i.to_string(), "unit_minor": "100", "quantity": 1, "product_id": i % (count / 2),
+            "gift_card": i == 0, "discountable": i != 1
+        })).collect();
+        let offers: Vec<_> = (0..16).map(|i| json!({
+            "id": i.to_string(), "method": "automatic", "class": "product", "kind": "fixed_amount",
+            "amount_minor": "1", "combines_with": {"product": true}, "applies_to": "products",
+            "product_ids": [3, 0, 2, 1, 3, 0, 2, 1], "minimum_quantity": if i == 0 { 7 } else { 6 }
+        })).collect();
+        let req: Request<Product> = serde_json::from_value(json!({
+            "currency": "CAD", "now": 1, "lines": lines, "discounts": offers
+        })).unwrap();
+        LOOKUPS.store(0, Ordering::Relaxed);
+        let result = price_request(&req).unwrap();
+        assert_eq!(result.discounts[0].reason, Some(QUANTITY_NOT_IN_RANGE));
+        assert_eq!(result.discount_minor, Minor(15));
+        // Every penny of rounding remainder goes to the last eligible line in cart order.
+        assert_eq!(result.lines[count / 2 + 3].total_minor, Minor(85));
+        let work = LOOKUPS.load(Ordering::Relaxed);
+        assert!(work < 8 * (count + 16 * 8), "{work} ID comparisons and hashes for {count} lines");
+    }
 }
