@@ -18,6 +18,12 @@ test("platform deprecations and provider dependencies are distinct", () => {
   assert.equal(operationScope("storefront", "mutation.shopPayPaymentRequestSessionSubmit"), "provider");
   assert.equal(operationScope("customer", "mutation.applePaySessionCreate"), "provider");
   assert.equal(operationScope("admin", "mutation.subscriptionContractCreateCalculate"), "candidate");
+  for (const name of ["eventBridgeServerPixelUpdate", "pubSubServerPixelUpdate", "shippingLabelPurchase",
+    "customerPaymentMethodRemoteCreate", "customerPaymentMethodCreditCardUpdate"]) {
+    assert.equal(operationScope("admin", "mutation." + name), "provider");
+  }
+  assert.equal(operationScope("customer", "mutation.creditCardAdd"), "provider");
+  assert.equal(operationScope("admin", "mutation.serverPixelCreate"), "candidate");
   assert.equal(operationScope("admin", "query.tenderTransactions"), "candidate");
   assert.equal(operationScope("customer", "mutation.paymentInstrumentRemove"), "candidate");
 });
