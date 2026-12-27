@@ -182,28 +182,30 @@ test("cart items and checkout page/catalog reads cache generic plans without cat
   );
 
   await admin.pool.query(
-    `with cs as (select id, row_number() over () as rn from base.cm__carts where org_id = $1)
+    `with cs as (select id, status from base.cm__carts where org_id = $1)
      insert into base.cm__checkouts (org_id, id, cart_id, cart_version, status, currency, subtotal_minor, discount_minor, shipping_minor, tax_minor, total_minor, lines, expires_at)
      select $1, gen_random_uuid(), cs.id, 1,
-       case when cs.rn <= 20 then 'open' else 'completed' end,
+       case when cs.status = 'checking_out' then 'open' else 'completed' end,
        'USD', 5000, 0, 0, 0, 5000, '[]'::jsonb, now() + interval '30 minutes'
      from cs`,
     [orgId],
   );
 
+  // Give the held checkout only its explicit reservation below. Random background
+  // reservations can otherwise add a unit back to the unrelated stock assertion.
+  const heldCartId = coCarts[0];
   await admin.pool.query(
     `insert into base.cm__inventory_reservations (org_id, id, checkout_id, variant_id, location_id, quantity, status, expires_at)
      select $1, gen_random_uuid(), co.id, ($2::uuid[])[1 + ((row_number() over () + k) % 2000)], $3, 1,
        case when co.status = 'open' then 'active' else 'consumed' end,
        now() + interval '30 minutes'
      from base.cm__checkouts co cross join (values (0), (1), (2)) r(k)
-     where co.org_id = $1 on conflict do nothing`,
-    [orgId, varIds, locOnline1],
+     where co.org_id = $1 and co.cart_id <> $4 on conflict do nothing`,
+    [orgId, varIds, locOnline1, heldCartId],
   );
 
   // Set up deterministic carts: empty, checking_out with active reservation, and mixed bundle/video/null-media.
   const emptyCartId = openCarts[0];
-  const heldCartId = coCarts[0];
   const mixedCartId = openCarts[1];
   const regularIdx = 48; // product 100013 (regular image), g = 1 -> own image
   const nullMediaIdx = 54; // product 100014 (regular image), g = 3 -> media_id = null -> fallback to product image

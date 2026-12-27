@@ -97,7 +97,10 @@ export function resolveDeliveryGroups(
   }
   // The combined rate is priced for the destination's country, and its region when every picked rate's zone was a region's.
   const regional = pickedZones.every((z) => z?.regions?.length);
-  const rated = plain(shipping, [combined(country, request.destination?.region, groups, regional)]);
+  const zone = combined(country, request.destination?.region, groups, regional);
+  const rated = plain(shipping, [zone]);
+  // A profile pick means the buyer chose shipment over a cheaper local alternative.
+  if (!rated.selectedId && groups.some(g => selection?.[g.key] === g.selectedId)) rated.selectedId = zone.rates[0].id;
   // The order stores a single shipment per sellable line. If the same bundle
   // needs two profiles, charge both rates together as one shipping option.
   const ids = groups.flatMap(g => g.lineIds);

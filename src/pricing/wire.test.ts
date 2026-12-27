@@ -154,6 +154,26 @@ test("priceRequest gives the reference's answer: money as bigint, key for key", 
   }
 });
 
+test("a local delivery alongside pickup competes as a delivery when applying a shipping ceiling", () => {
+  const request: EngineRequest = {
+    currency: "USD", now: 10, lines: [{ id: "a", quantity: 1, unitMinor: 10000n, requiresShipping: true }],
+    destination: { country: "US" },
+    shipping: {
+      zones: [{ id: "us", countries: ["US"], rates: [{ id: "ground", name: "Ground", kind: "flat", amountMinor: 2000n }] }],
+      pickup: [
+        { id: "pickup", name: "Collect", kind: "pickup", amountMinor: 0n },
+        { id: "local:town", name: "Local", kind: "flat", amountMinor: 400n },
+      ],
+    },
+    discounts: [{ id: "free", method: "automatic", class: "shipping", kind: "free_shipping", maxShippingMinor: 1000n }],
+  };
+  const result = priceRequest(request);
+  assert.deepEqual(result, oldFromWire(answerFor(JSON.stringify(oldToWire(request)))));
+  assert.equal(result.shipping.selectedId, "local:town");
+  assert.equal(result.shippingDiscountMinor, 400n);
+  assert.equal(result.totalMinor, 10000n);
+});
+
 test("both Wasm entry points price the eligible selected rate after hides, caps and gift cards", () => {
   const rates = [
     { id: "ground", name: "Ground", kind: "flat" as const, amountMinor: 500n },

@@ -11,7 +11,7 @@ import { checkoutChargeOf as depositOf, presentTerms, termsOf } from "../subscri
 import { allocationNode } from "../subscriptions/storefront.ts";
 import { cartGid, cloneCart, deliveryAddressGid, lineGid, readCart, writeCart, writeCartMetafields } from "./cart.ts";
 import { completionAttempt, prepareCompletion, submitCompletion } from "./completion.ts";
-import { cartDeliveryGroups, pickedShippingMinor } from "./delivery-groups.ts";
+import { cartDeliveryGroups, ONE_GROUP, pickedShippingMinor } from "./delivery-groups.ts";
 import { cartMetafieldName, validateCartMetafields, type CartMetafieldInput } from "./metafields.ts";
 import type { CartChange, CartSnapshot, CreateInput } from "./cart.ts";
 import type { Attribute, DeliveryAddress } from "../db/schema.ts";
@@ -223,7 +223,11 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
   const groups = address && shippable.length ? cartDeliveryGroups(credentials.token, pricing, cart.selectedDeliveryOptions) : [];
   const freeShipping = applied.filter(a => a.shippingAmountMinor > 0n);
   // A free-shipping discount on a split cart is shared among its groups in proportion to the rate each was charged.
-  const weights = groups.length > 1 ? groups.map(g => g.options.find(o => o.id === g.chargedId)?.amountMinor ?? 0n) : [1n];
+  const weights = groups.length > 1 ? groups.map(g => {
+    // An alternative covering the whole order shows its discounted price. Allocate against the original rate.
+    const options = g.key === ONE_GROUP ? pricing.engine.shipping.options : g.options;
+    return options.find(o => o.id === g.chargedId)?.amountMinor ?? 0n;
+  }) : [1n];
   const deliveryGroups = groups.map((group, index) => {
     const options = group.options.map(option => ({
       __typename: "CartDeliveryOption",
@@ -239,7 +243,10 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
       deliveryOptions: options,
       selectedDeliveryOption: options.find(option => option.handle === group.selectedId) ?? null,
       cartLines: group.lineIds ? shippable.filter(node => group.lineIds!.includes(lineIdOf.get(node)!)) : shippable,
-      discountAllocations: freeShipping.map(a => allocate(a.key, money(allocateByWeight(a.shippingAmountMinor, weights)[index], currency))),
+      discountAllocations: freeShipping.flatMap(a => {
+        const amount = allocateByWeight(a.shippingAmountMinor, weights)[index];
+        return amount > 0n ? [allocate(a.key, money(amount, currency))] : [];
+      }),
     };
   });
   const deliveryAddresses = address ? [{

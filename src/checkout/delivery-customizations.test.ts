@@ -185,7 +185,8 @@ test("a split shipment reprices the affected group and carries rate titles into 
   const economy = await rate("Slow", 900n, 0, zone);
   const overnight = await rate("Overnight", 3000n, 1, zone);
   await deploy("fragile", [hide(economy), rename(overnight, "Padded")], true, economy);
-  const cart = await newCart(shop, [{ variant: shop.A, quantity: 1 }, { variant: { gid: "gid://shopify/ProductVariant/31" }, quantity: 1 }], [], "buyer@example.org", address);
+  const lines = [{ variant: shop.A, quantity: 1 }, { variant: { gid: "gid://shopify/ProductVariant/31" }, quantity: 1 }];
+  const cart = await newCart(shop, lines, [], "buyer@example.org", address);
   const id = cartGid(cart);
   const groups = (await read(id)).deliveryGroups.nodes;
   assert.equal(groups.length, 2);
@@ -202,7 +203,25 @@ test("a split shipment reprices the affected group and carries rate titles into 
   assert.equal(picked.cart.deliveryGroups.nodes[0].selectedDeliveryOption.handle, pickup);
   assert.equal(picked.cart.cost.totalAmount.amount, "35.0");
   await activate([rule], false);
-  assert.equal((await pick(id, groups[0].id, standard)).cart.cost.totalAmount.amount, "71.0");
+  const restored = await read(id);
+  assert.equal(restored.cost.totalAmount.amount, "35.0");
+  assert.deepEqual(restored.deliveryGroups.nodes.flatMap((g: Json) => g.selectedDeliveryOption?.handle ?? []), [pickup]);
+  const shipping = (await pick(id, groups[0].id, standard)).cart;
+  assert.equal(shipping.cost.totalAmount.amount, "71.0");
+  assert.deepEqual(shipping.deliveryGroups.nodes.flatMap((g: Json) => g.selectedDeliveryOption?.handle ?? []), [standard]);
+  // A free alternative still receives the whole delivery allocation on its original price.
+  const paidPickup = await rate("Remote pickup", 400n, 1, null);
+  await db.insert(discountCodes).values({ orgId: org, id: randomUUIDv7(), code: "PICKUP",
+    kind: "free_shipping", class: "shipping", maxShippingMinor: 400n });
+  const second = await newCart(shop, lines, ["PICKUP"], "buyer@example.org", address);
+  const secondId = cartGid(second);
+  const alternatives = (await read(secondId)).deliveryGroups.nodes;
+  const alternative = alternatives.find((g: Json) => g.deliveryOptions.some((o: Json) => o.handle === paidPickup));
+  const free = (await pick(secondId, alternative.id, paidPickup)).cart;
+  assert.equal(free.cost.totalAmount.amount, "35.0");
+  assert.deepEqual(free.deliveryGroups.nodes.flatMap((g: Json) =>
+    g.discountAllocations.map((a: Json) => [g.id, a.discountedAmount.amount])), [[alternative.id, "4.0"]]);
+
   const page = await withOrg(org, () => checkout.request(`/checkout/${cart.token}?key=${cart.key}`));
   assert.ok([200, 303].includes(page.status), await page.text());
   const [row] = await db.select().from(checkouts).where(eq(checkouts.orgId, org));

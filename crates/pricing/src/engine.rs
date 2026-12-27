@@ -458,10 +458,18 @@ struct QuotedRate<'a> {
     free: bool,
 }
 
+impl QuotedRate<'_> {
+    // Local delivery sits in the pickup list for zone lookup but competes as a delivery.
+    fn preference(&self, selected_id: Option<&str>, amount: i128) -> (bool, bool, i128, i64, &str) {
+        let id = self.rate.id.as_str();
+        (Some(id) != selected_id, self.rate.kind == RateKind::Pickup, amount, self.rate.position, id)
+    }
+}
+
 impl ShippingRates<'_> {
     fn preferred_amount(&self, basis: i128) -> Option<i128> {
         self.quotes(basis)
-            .min_by_key(|q| (Some(q.rate.id.as_str()) != self.selected_id, q.pickup, q.amount))
+            .min_by(|a, b| a.preference(self.selected_id, a.amount).cmp(&b.preference(self.selected_id, b.amount)))
             .map(|q| q.amount)
     }
 
@@ -743,8 +751,7 @@ pub(crate) fn price_request<Id: Eq + Hash>(req: &Request<Id>) -> R<Response> {
         let mut best: Option<(bool, bool, i128, i64, &str)> = None;
         for opt in &priced {
             let discounted = if highest_cap.is_some_and(|cap| opt.amount <= cap) { 0 } else { opt.amount };
-            let id = opt.rate.id.as_str();
-            let key = (Some(id) != selected_id, opt.rate.kind == RateKind::Pickup, discounted, opt.rate.position, id);
+            let key = opt.preference(selected_id, discounted);
             if best.as_ref().is_none_or(|b| key < *b) {
                 best = Some(key);
             }

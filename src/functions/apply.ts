@@ -2,15 +2,15 @@
 // delivery customizations (hide, rename, move delivery options), line and delivery discount functions (merged through Shopify's
 // combination rules) and, at checkout, payment customizations. Every run, failed or not, becomes a row of base.cm__function_runs.
 import { randomUUIDv7 } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { emailHash } from "../customer/privacy.ts";
 import { priceCart } from "../cart/pricing.ts";
 import type { CartPricing, PriceContext, PriceDiscount, PriceLine } from "../cart/pricing.ts";
 import type { CartRow, Line, PricingVariant } from "../cart/store.ts";
 import { CHECKOUT_PAYMENT_METHODS } from "../checkout/payment-methods.ts";
 import type { CheckoutPaymentMethod, PaymentPlacement } from "../checkout/payment-methods.ts";
-import type { Db } from "../db/client.ts";
-import { customers, functionRuns, redactedEmails } from "../db/schema.ts";
+import { withTx, type Db, type Queryable, type Tx } from "../db/client.ts";
+import { carts, customers, functionRuns, redactedEmails } from "../db/schema.ts";
 import type { FunctionDiscountClass, FunctionTarget } from "../db/schema.ts";
 import { gid } from "../format.ts";
 import { LOCAL_RATE_PREFIX } from "../fulfillment/local-delivery.ts";
@@ -81,10 +81,12 @@ export type PendingFunctionRun = {
   /** Who the run was for, so a payload written after their erasure is dropped. */
   buyerEmail?: string | null;
   buyerCustomerId?: string | null;
+  /** The checkout contact can differ from the verified profile. Never persist either marker. */
+  cartBuyer?: { email: string | null; phone: string | null; customerId: string | null };
 };
 
 type FunctionCart = Pick<CartRow, "id" | "token" | "currency" | "buyerEmail" | "attributes" | "discountCodes"> &
-  Partial<Pick<CartRow, "buyerPhone" | "deliveryAddress" | "billingAddress" | "cartMetafields">>;
+  Partial<Pick<CartRow, "buyerPhone" | "verifiedCustomerId" | "deliveryAddress" | "billingAddress" | "cartMetafields">>;
 type FunctionPlan = { plan: Pick<PlanRow, "legacyId" | "name" | "description" | "category"> };
 
 export type ApplyDiscountFunctionsParams = {
@@ -310,9 +312,11 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
   });
   // Internal erasure markers are independent of the fields an app may receive in its guest input.
   const withBuyer = (runs: PendingFunctionRun[]) => {
+    const cartBuyer = { email: cart.buyerEmail, phone: cart.buyerPhone ?? null, customerId: cart.verifiedCustomerId ?? verifiedCustomer?.id ?? null };
     for (const run of runs) {
       run.buyerEmail = buyerIdentity.email;
       run.buyerCustomerId = verifiedCustomer?.id ?? null;
+      run.cartBuyer = cartBuyer;
     }
     return runs;
   };
@@ -553,6 +557,32 @@ export async function applyCartValidations(
   return { errors, runs: input.withBuyer(runs) };
 }
 
+function hasBuyer(run: PendingFunctionRun) {
+  return Boolean(run.buyerEmail || run.buyerCustomerId || run.cartBuyer?.email || run.cartBuyer?.phone || run.cartBuyer?.customerId);
+}
+
+// An earlier cart read can finish after the cart changes hands. FOR SHARE
+// serializes the insert with the transfer scrub in 0938 and with erasure.
+async function canKeepDiagnostics(tx: Tx, run: PendingFunctionRun): Promise<boolean> {
+  if (!run.cartId) return false;
+  const [cart] = await tx.select({ email: carts.buyerEmail, phone: carts.buyerPhone, customerId: carts.verifiedCustomerId })
+    .from(carts).where(and(eq(carts.orgId, run.orgId), eq(carts.id, run.cartId))).for("share");
+  const expected = run.cartBuyer ?? { email: run.buyerEmail ?? null, phone: null, customerId: run.buyerCustomerId ?? null };
+  if (!cart || cart.email !== expected.email || cart.phone !== expected.phone || cart.customerId !== expected.customerId) return false;
+  if (run.buyerCustomerId) {
+    const [buyer] = await tx.select({ redactedAt: customers.redactedAt }).from(customers)
+      .where(and(eq(customers.orgId, run.orgId), eq(customers.id, run.buyerCustomerId)));
+    if (!buyer || buyer.redactedAt) return false;
+  }
+  const hashes = new Set<string>();
+  if (run.buyerEmail) hashes.add(emailHash(run.buyerEmail));
+  if (cart.email) hashes.add(emailHash(cart.email));
+  if (!hashes.size) return true;
+  const [erased] = await tx.select({ h: redactedEmails.emailSha256 }).from(redactedEmails)
+    .where(and(eq(redactedEmails.orgId, run.orgId), inArray(redactedEmails.emailSha256, [...hashes]))).limit(1);
+  return !erased;
+}
+
 /** Batch-inserts function run logs outside any read-only or rolled-back transaction. */
 export async function recordFunctionRuns(
   db: Db,
@@ -561,32 +591,10 @@ export async function recordFunctionRuns(
 ): Promise<void> {
   if (runs.length === 0) return;
   try {
-    // Input, output and logs can hold anything the query selected, so they are never kept for a buyer who has been erased.
-    const erased = new Map<string, boolean>();
-    const isErased = async (run: PendingFunctionRun) => {
-      const key = `${run.orgId}|${run.buyerCustomerId ?? ""}|${run.buyerEmail ?? ""}`;
-      const known = erased.get(key);
-      if (known !== undefined) return known;
-      let gone = false;
-      if (run.buyerCustomerId) {
-        const [c] = await db.select({ redactedAt: customers.redactedAt }).from(customers)
-          .where(and(eq(customers.orgId, run.orgId), eq(customers.id, run.buyerCustomerId)));
-        gone = Boolean(c?.redactedAt);
-      }
-      if (!gone && run.buyerEmail) {
-        const [r] = await db.select({ h: redactedEmails.emailSha256 }).from(redactedEmails)
-          .where(and(eq(redactedEmails.orgId, run.orgId), eq(redactedEmails.emailSha256, emailHash(run.buyerEmail))));
-        gone = Boolean(r);
-      }
-      erased.set(key, gone);
-      return gone;
-    };
-    const gone: boolean[] = [];
-    // A rejected proposal or rolled-back preview has no durable link to the proposed buyer.
-    // Retain execution metrics without payloads an eventual erasure could no longer locate.
-    for (const run of runs) gone.push(options.metadataOnly || await isErased(run));
-    await db.insert(functionRuns).values(
-      runs.map((run, i) => gone[i] ? { ...run, errorMessage: null, inputJson: null, outputJson: null, logs: "" } : run).map((run) => ({
+    const keepPayload = new Set<PendingFunctionRun>();
+    const insert = (writer: Queryable) => writer.insert(functionRuns).values(runs.map(run => {
+      const keep = !options.metadataOnly && (!hasBuyer(run) || keepPayload.has(run));
+      return {
         id: randomUUIDv7(),
         orgId: run.orgId,
         functionId: run.functionId,
@@ -596,17 +604,32 @@ export async function recordFunctionRuns(
         target: run.target,
         status: run.status,
         errorCode: run.errorCode,
-        errorMessage: run.errorMessage,
+        errorMessage: keep ? run.errorMessage : null,
         fuelUsed: run.fuelUsed,
         fuelLimit: run.fuelLimit,
         memoryBytes: run.memoryBytes,
         durationMs: run.durationMs,
-        inputJson: run.inputJson,
-        outputJson: run.outputJson,
-        logs: run.logs,
+        inputJson: keep ? run.inputJson : null,
+        outputJson: keep ? run.outputJson : null,
+        logs: keep ? run.logs : "",
         cartId: run.cartId,
-      })),
-    );
+      };
+    }));
+    // Rejected proposals are metrics-only. Anonymous reads need no extra transaction or cart lock.
+    if (options.metadataOnly || !runs.some(hasBuyer)) {
+      await insert(db);
+    } else {
+      await withTx(db, async tx => {
+        const decisions = new Map<string, boolean>();
+        for (const run of runs) {
+          if (!hasBuyer(run)) continue;
+          const key = JSON.stringify([run.orgId, run.cartId, run.cartBuyer, run.buyerCustomerId, run.buyerEmail]);
+          if (!decisions.has(key)) decisions.set(key, await canKeepDiagnostics(tx, run));
+          if (decisions.get(key)) keepPayload.add(run);
+        }
+        await insert(tx);
+      });
+    }
     // Shopify keeps runs for 30 days. Each write drops up to 500 expired runs of each function it wrote, along cm__function_runs_fn_ix.
     const cutoff = new Date(Date.now() - FUNCTION_RUN_RETENTION_MS);
     for (const key of new Set(runs.map((run) => `${run.orgId}|${run.functionId}`))) {

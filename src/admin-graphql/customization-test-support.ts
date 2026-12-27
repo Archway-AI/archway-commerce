@@ -22,7 +22,7 @@ export function testCustomization(kind: "delivery" | "payment") {
   const ownerType = apiType.toUpperCase();
   const readScope = "read_" + apiType + "s";
   const writeScope = "write_" + apiType + "s";
-  const updateTopic = apiType + "s/update";
+  const updateTopic = delivery ? "delivery_customizations/update" : "payment_customizations/update";
   const runKey = delivery ? "deliveryCustomizationId" : "paymentCustomizationId";
   const fields = `id title enabled createdAt functionId errorHistory { firstOccurredAt }
     shopifyFunction { id title handle app { id title installation { id } } }

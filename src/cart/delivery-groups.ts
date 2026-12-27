@@ -27,20 +27,29 @@ export type CartGroup = {
 };
 
 export function cartDeliveryGroups(token: string, pricing: CartPricing, selection: DeliverySelection | null): CartGroup[] {
-  if (pricing.deliveryGroups) {
-    return pricing.deliveryGroups.map((g) => ({
+  const ship = pricing.engine.shipping;
+  const split = pricing.deliveryGroups;
+  const combined = (id: string) => id.startsWith(`${PROFILES_ZONE_ID}:`);
+  const splitSelected = ship.selectedId != null && combined(ship.selectedId);
+  const groups: CartGroup[] = split
+    ? split.map((g) => ({
       id: deliveryGroupGid(`${token}-${g.key}`),
       key: g.key,
       lineIds: g.lineIds,
       options: g.options,
-      selectedId: g.options.find((o) => o.id === selection?.[g.key])?.id ?? null,
-      chargedId: g.selectedId,
-    }));
+      selectedId: splitSelected ? g.options.find((o) => o.id === selection?.[g.key])?.id ?? null : null,
+      chargedId: splitSelected ? g.selectedId : null,
+    }))
+    : [];
+  // Whole-order local delivery and pickup can replace all shipments together.
+  // The combined charge itself is represented by the split groups above.
+  const options = ship.options.filter(o => !split || !combined(o.id))
+    .map((o) => ({ id: o.id, title: o.title, kind: o.kind, amountMinor: o.discountedMinor }));
+  if (!split || options.length) {
+    const selectedId = options.find((o) => o.id === selection?.[ONE_GROUP])?.id ?? null;
+    groups.push({ id: deliveryGroupGid(token), key: ONE_GROUP, lineIds: null, options, selectedId, chargedId: split && splitSelected ? null : ship.selectedId });
   }
-  const ship = pricing.engine.shipping;
-  const options = ship.options.map((o) => ({ id: o.id, title: o.title, kind: o.kind, amountMinor: o.discountedMinor }));
-  const selectedId = options.find((o) => o.id === selection?.[ONE_GROUP])?.id ?? null;
-  return [{ id: deliveryGroupGid(token), key: ONE_GROUP, lineIds: null, options, selectedId, chargedId: selectedId ?? ship.selectedId }];
+  return groups;
 }
 
 type Pick = { deliveryGroupId: string; deliveryOptionHandle: string };
@@ -49,14 +58,18 @@ type PickError = { code: "INVALID_DELIVERY_GROUP" | "INVALID_DELIVERY_OPTION"; f
 /** The selection after `picks`, checked against the groups the cart has now; the first pick naming no group or no option of its group is refused. */
 export function applyPicks(groups: CartGroup[], current: DeliverySelection | null, picks: readonly Pick[]): { selection: DeliverySelection } | { error: PickError } {
   // A whole-order method and split shipment picks are mutually exclusive.
-  const next: DeliverySelection = { ...current };
-  if (picks.length && !groups.some(g => g.key === ONE_GROUP)) delete next[ONE_GROUP];
+  let next: DeliverySelection = { ...current };
+  let whole: boolean | undefined;
   for (const [i, pick] of picks.entries()) {
     const group = groups.find((g) => g.id === pick.deliveryGroupId);
     if (!group) return { error: { code: "INVALID_DELIVERY_GROUP", field: ["selectedDeliveryOptions", String(i), "deliveryGroupId"], message: "The delivery group does not exist." } };
-    if (!group.options.some((o) => o.id === pick.deliveryOptionHandle)) {
+    const isWhole = group.key === ONE_GROUP;
+    if ((whole !== undefined && whole !== isWhole) || !group.options.some((o) => o.id === pick.deliveryOptionHandle)) {
       return { error: { code: "INVALID_DELIVERY_OPTION", field: ["selectedDeliveryOptions", String(i), "deliveryOptionHandle"], message: "The delivery option is not offered for this delivery group." } };
     }
+    whole = isWhole;
+    if (isWhole) next = {};
+    else delete next[ONE_GROUP];
     next[group.key] = pick.deliveryOptionHandle;
   }
   return { selection: next };
@@ -67,12 +80,12 @@ export function pickedShippingMinor(pricing: CartPricing, selection: DeliverySel
   if (!selection || !Object.keys(selection).length) return null;
   const ship = pricing.engine.shipping;
   if (!ship.required || !ship.covered) return null;
-  if (pricing.deliveryGroups) {
-    if (!pricing.deliveryGroups.some((g) => g.options.some((o) => o.id === selection[g.key]))) return null;
-    const id = ship.options.find((o) => o.id.startsWith(`${PROFILES_ZONE_ID}:`))?.id;
-    return ship.options.find((o) => o.id === id)?.discountedMinor ?? null;
-  }
-  return ship.options.find((o) => o.id === selection[ONE_GROUP])?.discountedMinor ?? null;
+  const chosen = ship.options.find(o => o.id === ship.selectedId);
+  if (!chosen) return null;
+  if (chosen.id === selection[ONE_GROUP]) return chosen.discountedMinor;
+  const pickedProfile = chosen.id.startsWith(`${PROFILES_ZONE_ID}:`) &&
+    pricing.deliveryGroups?.some(g => g.selectedId === selection[g.key]);
+  return pickedProfile ? chosen.discountedMinor : null;
 }
 
 /**

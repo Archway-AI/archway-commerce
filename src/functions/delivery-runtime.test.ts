@@ -139,6 +139,16 @@ test("selecting whole-order pickup clears the selected split shipment handles pr
   ] } });
 });
 
+test("a profile pick overrides a lower local delivery rate before discount functions", async () => {
+  const fn = delivery("split", []);
+  const shipping = { ...split, pickup: [local, pickup] };
+  const initial = await applyDiscountFunctions(cart([fn], { shipping }));
+  assert.equal(initial.pricing.engine.shipping.selectedId, local.id);
+  const chosen = await applyDiscountFunctions(cart([fn], { shipping, deliverySelection: { alpha: "air" } }));
+  assert.equal(chosen.pricing.engine.shipping.selectedId, "profiles:air+road");
+  assert.equal(chosen.pricing.deliveryGroups?.[0].selectedId, "air");
+});
+
 test("a lost profile cannot restore hidden shipping or pickup choices after discount processing", async () => {
   const fn = delivery("split", [hide("road"), hide("express"), hide(local.id)]);
   const discount: EnabledDiscountFunction = {
