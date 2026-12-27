@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Combobox, MultiCombobox } from "./ui/combobox.tsx";
 
-export type TaxonomyCategory = { id: string; name: string; parentId: string | null };
+export type TaxonomyCategory = { id: string; name: string; fullName?: string | null; parentId: string | null };
 
 type Props = { id: string; disabled: boolean } & (
   | { multiple: true; values: string[]; onChange: (values: string[]) => void }
@@ -11,7 +11,7 @@ type Props = { id: string; disabled: boolean } & (
 );
 
 async function categoriesFor(params: Record<string, string>, signal: AbortSignal): Promise<TaxonomyCategory[]> {
-  const search = new URLSearchParams({ limit: "100", ...params });
+  const search = new URLSearchParams({ limit: "100", includePath: "true", ...params });
   const response = await fetch(`/api/admin/taxonomy/categories?${search}`, { signal, cache: "no-store" });
   if (!response.ok) throw new Error("Could not load categories.");
   return (await response.json()).categories;
@@ -21,7 +21,7 @@ export function TaxonomyPicker(props: Props) {
   const selected = props.multiple ? props.values : props.value ? [props.value] : [];
   const hasInitial = !props.multiple && props.categories.length > 0;
   const [query, setQuery] = useState("");
-  const [labels, setLabels] = useState(() => new Map(props.multiple ? [] : props.categories.map((c) => [c.id, c.name])));
+  const [labels, setLabels] = useState(() => new Map(props.multiple ? [] : props.categories.map((c) => [c.id, c.fullName ?? c.name])));
   const [failed, setFailed] = useState(false);
   const [missingLabels, setMissingLabels] = useState(false);
   const missing = selected.filter((id) => !labels.has(id)).join(",");
@@ -39,7 +39,7 @@ export function TaxonomyPicker(props: Props) {
       if (controller.signal.aborted) return;
       const rows = pages.flat();
       setMissingLabels(rows.length !== ids.length);
-      setLabels((prev) => new Map([...prev, ...rows.map((c) => [c.id, c.name] as const)]));
+      setLabels((prev) => new Map([...prev, ...rows.map((c) => [c.id, c.fullName ?? c.name] as const)]));
     }).catch(() => { if (!controller.signal.aborted) setMissingLabels(true); });
     return () => controller.abort();
   }, [missing]);
@@ -51,7 +51,7 @@ export function TaxonomyPicker(props: Props) {
       void categoriesFor(query ? { query } : {}, controller.signal).then((rows) => {
         if (controller.signal.aborted) return;
         setFailed(false);
-        setLabels((prev) => new Map([...prev, ...rows.map((c) => [c.id, c.name] as const)]));
+        setLabels((prev) => new Map([...prev, ...rows.map((c) => [c.id, c.fullName ?? c.name] as const)]));
       }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     }, query ? 200 : 0);
     return () => { clearTimeout(timer); controller.abort(); };

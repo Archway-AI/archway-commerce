@@ -187,7 +187,7 @@ export function MultiCombobox({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return options;
-    return options.filter((o) => o.label.toLowerCase().includes(q));
+    return options.filter((o) => o.label.toLowerCase().includes(q) || o.value.toLowerCase() === q);
   }, [options, query]);
 
   function toggle(val: string) {

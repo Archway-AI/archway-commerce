@@ -4,6 +4,7 @@
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { withTx, type Queryable, type Tx } from "../db/client.ts";
+import { categoryFullName } from "../catalog/taxonomy-path.ts";
 import { listAddresses } from "../customer/addresses.ts";
 import { collectionProducts, collections, customerAddresses, customerPaymentMethods, locations, media, productOptions, productOptionValues, products, taxonomyCategories, variantOptionValues, variants, inventoryLevels, customers, privacyRequests, shopPolicies } from "../db/schema.ts";
 import { POLICY_TYPES } from "../content/blog.ts";
@@ -203,19 +204,7 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
     const image = db.select({ url: sql<string | null>`${stillUrl(sql`${media}`)}`.as("url") }).from(media)
       .where(and(eq(media.orgId, products.orgId), eq(media.productId, products.id), hasStill(sql`${media}`)))
       .orderBy(sql`(${media.kind} = 'image') desc`, asc(media.position), asc(media.id)).limit(1).as("image");
-    const categoryFullNameExpr = sql<string | null>`case when ${products.categoryId} is null then null else (
-      with recursive path(id, name, parent_id, depth) as (
-        select tc.id, tc.name, tc.parent_id, 1
-        from ${taxonomyCategories} tc
-        where tc.org_id = ${products.orgId} and tc.id = ${products.categoryId}
-        union all
-        select parent.id, parent.name, parent.parent_id, path.depth + 1
-        from ${taxonomyCategories} parent
-        join path on parent.org_id = ${products.orgId} and parent.id = path.parent_id
-        where path.depth < 12
-      )
-      select string_agg(name, ' > ' order by depth desc) from path
-    ) end`;
+    const categoryFullNameExpr = categoryFullName(products.orgId, products.categoryId);
     const rows = await db.select({
       id: products.id, handle: products.handle, title: products.title, vendor: products.vendor, productType: products.productType,
       status: products.status, discountable: products.discountable, tags: products.tags, categoryId: products.categoryId,

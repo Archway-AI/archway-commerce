@@ -25,7 +25,7 @@ export default async function EditProductPage({ params, searchParams }: { params
   const { id } = await params;
   const sp = await searchParams;
   const [taxRes, detailRes, list, colRes, locRes, channelsRes] = await Promise.all([
-    engineOrgFetch<{ categories: TaxonomyCategory[] }>(session, "/taxonomy/categories?limit=50"),
+    engineOrgFetch<{ categories: TaxonomyCategory[] }>(session, "/taxonomy/categories?limit=50&includePath=true"),
     engineOrgFetch<ProductDetail>(session, `/products/${encodeURIComponent(id)}`),
     loadProducts(session, {}),
     engineOrgFetch<{ collections: CollectionChoice[] }>(session, "/collections?first=100"),

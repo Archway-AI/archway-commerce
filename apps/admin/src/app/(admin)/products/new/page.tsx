@@ -12,7 +12,7 @@ export const dynamic = "force-dynamic";
 export default async function NewProductPage() {
   const session = await requireServerSession();
   const [taxRes, list, colRes, locRes] = await Promise.all([
-    engineOrgFetch<{ categories: TaxonomyCategory[] }>(session, "/taxonomy/categories?limit=50"),
+    engineOrgFetch<{ categories: TaxonomyCategory[] }>(session, "/taxonomy/categories?limit=50&includePath=true"),
     loadProducts(session, {}),
     engineOrgFetch<{ collections: CollectionChoice[] }>(session, "/collections?first=100"),
     engineOrgFetch<{ locations: (LocationChoice & { active?: boolean; isDefault?: boolean })[] }>(session, "/locations"),

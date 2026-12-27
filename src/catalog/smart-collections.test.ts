@@ -413,6 +413,12 @@ describe("smart collections", () => {
   });
 
   describe("the taxonomy list", () => {
+    test("a category can be selected by ID with its full path", async () => {
+      const rows = (await ok("GET", "/taxonomy/categories?query=aa-2-1&includePath=true")).categories as Json[];
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].fullName, "Apparel & Accessories > Clothing Accessories > Arm Warmers & Sleeves");
+    });
+
     test("lists id, name and parent, filters by name or parent, and caps the page at 100", async () => {
       const all = (await ok("GET", "/taxonomy/categories")).categories as Json[];
       assert.deepEqual(all.map((c) => c.id), ["aa", "aa-2-1", "aa-2"], "ordered by name");
@@ -429,6 +435,12 @@ describe("smart collections", () => {
       }
       for (const limit of ["0", "101", "x"]) assert.equal((await call("GET", `/taxonomy/categories?limit=${limit}`)).status, 400, limit);
     });
+  });
+
+  test("exact names rank ahead of earlier substring matches before pagination", async () => {
+    await t.pool.query("insert into base.cm__taxonomy_categories (org_id,id,name) values ($1,'tea-1','Apple tea'), ($1,'tea-2','Tea')", [ORG]);
+    const result = await ok("GET", "/taxonomy/categories?query=TEA&limit=1");
+    assert.deepEqual(result.categories, [{ id: "tea-2", name: "Tea", parentId: null }]);
   });
 
   test("the governed actions it adds", () => {
