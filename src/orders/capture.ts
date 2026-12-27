@@ -104,7 +104,8 @@ async function partialCaptureRefusal(db: Queryable, o: OrderRow, edits: CaptureE
 
 // A single capture must cover the entire remaining order balance. The writer checks it
 // again with locked holds and the original gateway's negotiated capabilities.
-export async function readCaptureBalance(db: Queryable, o: OrderRow): Promise<bigint> {
+export async function readCaptureBalance(db: Queryable, o: OrderRow, now = new Date()): Promise<bigint> {
+  if (!await validCaptureQuote(db, o, now)) return 0n;
   const [edits, gift, credit] = await Promise.all([
     captureEdits(db, o),
     o.checkoutId ? readHeldTender(db, o.orgId, o.checkoutId) : 0n,

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { randomUUIDv7 } from "node:crypto";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import type { Db, Tx } from "../db/client.ts";
+import type { Db, Queryable, Tx } from "../db/client.ts";
 import { carts, checkouts, inventoryReservations, landedCostAccounts, landedCostOperations, landedCostQuotes, locations, variants } from "../db/schema.ts";
 import type { OrderRow } from "../checkout/orders.ts";
 import { CheckoutRefused } from "../checkout/refusal.ts";
@@ -194,7 +194,7 @@ export async function prepareLandedCost(tx: Tx, orgId: string, id: string, accou
   return { landedCostMode: "dap" as const, landedCostEstimateMinor: q ? landedMinor(q) : undefined };
 }
 
-async function sourceQuote(tx: Tx, c: Checkout) {
+async function sourceQuote(tx: Queryable, c: Checkout) {
   if (!c.landedCostQuoteId || !c.landedCostAccountId) throw unavailable();
   const [q] = await tx.select().from(landedCostQuotes).where(and(eq(landedCostQuotes.orgId, c.orgId), eq(landedCostQuotes.checkoutId, c.id),
     eq(landedCostQuotes.id, c.landedCostQuoteId), eq(landedCostQuotes.landedCostAccountId, c.landedCostAccountId), eq(landedCostQuotes.incoterm, "DDP")));
@@ -244,7 +244,7 @@ export async function prepareLandedCostCommit(tx: Tx, order: OrderRow) {
   });
 }
 
-export async function validCaptureQuote(tx: Tx, order: OrderRow, now: Date) {
+export async function validCaptureQuote(tx: Queryable, order: OrderRow, now: Date) {
   if (order.landedCostMode !== "ddp") return true;
   if (!order.checkoutId) return false;
   const [c] = await tx.select().from(checkouts).where(checkoutKey(order.orgId, order.checkoutId));

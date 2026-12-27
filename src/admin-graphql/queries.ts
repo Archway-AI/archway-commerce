@@ -966,7 +966,7 @@ export function authorizationView(ctx: AdminGraphqlCtx, o: OrderRow) {
       )).limit(1);
       eligible = !hold && (await fraudGate(ctx.db, o)).status !== "active";
     }
-    const capturableMinor = eligible ? await readCaptureBalance(ctx.db, o) : 0n;
+    const capturableMinor = eligible ? await readCaptureBalance(ctx.db, o, now) : 0n;
     return { id: parent.id, resolvable, capturable: capturableMinor > 0n, capturableMinor, unsettled: eligible || !!pending };
   });
 }
