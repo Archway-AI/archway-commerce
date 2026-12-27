@@ -310,8 +310,8 @@ jobs:
           done
           exit "$status"
 
-      - name: Verify committed engine.wasm matches crates/pricing
-        run: node --test src/pricing/engine.test.ts
+      - name: Verify committed engine.wasm and host.wasm against both crates
+        run: node --test --test-concurrency=2 src/pricing/engine.test.ts src/functions/host-wasm.test.ts
 
       # Cache versions include the path strings. Runner temp directories vary between jobs.
       - name: Prepare Rust archive directory
@@ -346,9 +346,6 @@ jobs:
             # The same advisories crates/deny.toml ignores, each with its reason there. Yanked crates only warn in cargo audit.
             cargo audit --file "$crate/Cargo.lock" --ignore RUSTSEC-2026-0649 --ignore RUSTSEC-2026-0650 --ignore RUSTSEC-2026-0659
           done
-
-      - name: Verify committed host.wasm matches crates/function-host
-        run: node --test src/functions/host-wasm.test.ts
 
       # Orders and a refund made through the real app with FakeStripe, exported read-only, reconciled by the crate's binary.
       - run: pnpm install --frozen-lockfile --filter @archway-ai/commerce

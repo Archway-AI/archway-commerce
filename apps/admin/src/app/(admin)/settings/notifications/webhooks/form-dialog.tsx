@@ -211,7 +211,7 @@ function EventCombobox({
           ) : (
             grouped.map((group) => (
               <div key={group.area} role="group" aria-label={group.label} className="py-1 first:pt-0">
-                <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted">{group.label}</div>
+                <div className="px-2 py-1 text-[11px] font-semibold text-muted">{group.label}</div>
                 {group.topics.map((entry) => {
                   const isSelected = entry.topic === value;
                   const isActive = activeOption?.topic === entry.topic;

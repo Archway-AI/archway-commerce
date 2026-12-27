@@ -1,5 +1,5 @@
 # Prebuilt GHCR Compose stack for Archway Commerce (see docs/self-hosting.md).
-# Set ARCHWAY_IMAGE_TAG in .env to pin a specific release tag (for example 0.1.0-beta.5) or digest.
+# Set ARCHWAY_IMAGE_TAG in .env to pin a specific release tag (for example 0.1.0-beta.6) or digest.
 services:
   db:
     image: postgres:18
@@ -17,7 +17,7 @@ services:
       - postgres-data:/var/lib/postgresql
 
   app:
-    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-0.1.0-beta.5}"
+    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-0.1.0-beta.6}"
     restart: unless-stopped
     depends_on:
       db:
@@ -47,7 +47,7 @@ services:
       - "127.0.0.1:${COMMERCE_PORT:-4318}:4318"
 
   admin:
-    image: "ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-0.1.0-beta.5}"
+    image: "ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-0.1.0-beta.6}"
     restart: unless-stopped
     depends_on:
       app:
@@ -65,7 +65,7 @@ services:
       - "127.0.0.1:${ADMIN_PORT:-3713}:3713"
 
   cron:
-    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-0.1.0-beta.5}"
+    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-0.1.0-beta.6}"
     command: ["node", "scripts/docker-cron.ts"]
     restart: unless-stopped
     depends_on:

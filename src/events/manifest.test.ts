@@ -122,6 +122,9 @@ const NON_ACTION_ADMIN_WRITES: ReadonlySet<string> = new Set([
   "POST /admin/v1/orgs/:_/redirects/preview",
   // Read-only archway.app.v1 GitHub/URL repository inspect & upgrade diff preview: POST keeps source URLs out of access logs.
   "POST /admin/v1/orgs/:_/apps/inspect-source",
+  // Read-only declarative config validation and diff planning: POST keeps configuration documents out of URLs and logs.
+  "POST /admin/v1/orgs/:_/config/validate",
+  "POST /admin/v1/orgs/:_/config/diff",
   // The Admin's sign-out of one of its own sessions (src/admin/admin-sessions.ts): it changes no shop data and needs no one's approval.
   "POST /admin/v1/orgs/:_/session/sign-out",
 ]);

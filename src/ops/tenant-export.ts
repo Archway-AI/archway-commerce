@@ -104,6 +104,8 @@ export const EXCLUDED_TABLES: Readonly<Record<string, ExclusionReason>> = {
   cm__provider_events: "provider_payload",
   cm__agent_idempotency: "transient_state",
   cm__subscription_cycle_batches: "transient_state",
+  // Declarative config apply idempotency receipts (db/0901): request fingerprints and replay snapshots for this deployment.
+  cm__config_apply_receipts: "transient_state",
   // Provider write coordination (db/0835, db/0836): an operation key, request digest, lease and fence per call to a payment or tax provider.
   cm__provider_operations: "transient_state",
   cm__tax_operations: "transient_state",

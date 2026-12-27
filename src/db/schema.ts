@@ -6554,3 +6554,25 @@ export const backupSchedules = base.table(
     updatedAt: ts("updated_at").notNull().defaultNow(),
   },
 );
+
+/** db/0901: durable idempotency receipts for transactional declarative shop config applies. */
+export const configApplyReceipts = base.table(
+  "cm__config_apply_receipts",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    idempotencyKeySha256: text("idempotency_key_sha256").notNull(),
+    requestFingerprintSha256: text("request_fingerprint_sha256").notNull(),
+    actorId: text("actor_id").notNull(),
+    actorKind: text("actor_kind").$type<"person" | "agent">().notNull(),
+    planHash: text("plan_hash").notNull(),
+    beforeRevision: text("before_revision").notNull(),
+    afterRevision: text("after_revision").notNull(),
+    afterContentSha256: text("after_content_sha256").notNull(),
+    destructiveCount: integer("destructive_count").notNull().default(0),
+    applied: boolean("applied").notNull(),
+    receiptJson: jsonb("receipt_json").$type<Record<string, unknown>>().notNull(),
+    effectiveConfig: jsonb("effective_config").$type<Record<string, unknown>>().notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.idempotencyKeySha256] })],
+);

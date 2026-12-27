@@ -221,6 +221,10 @@ const isReturnSettlement = (o: Record<string, unknown>) => "direction" in o && "
 const isFinanceFreshness = (o: Record<string, unknown>) => "configured" in o && "syncedAt" in o && "stale" in o;
 const isNotificationTemplate = (o: Record<string, unknown>) => "bodyEditable" in o || ("action" in o && "changedBy" in o && "subject" in o);
 const NOTIFICATION_PRIVATE = new Set(["subject", "body", "changedBy", "updatedBy"]);
+/** A declarative config export's notification entry (config/service.ts): hides the same shop mail copy fields as GET /notifications. */
+const isConfigNotificationCopy = (o: Record<string, unknown>) =>
+  "subject" in o && "heading" in o && "introText" in o && "ctaLabel" in o && "footerText" in o;
+const CONFIG_NOTIFICATION_PRIVATE = new Set(["subject", "heading", "introText", "ctaLabel", "footerText"]);
 /** Words the shop types into its customers' mail, hidden like a notification's subject and body: a notification's structured copy
  * (notifications/copy.ts), whose object keeps its keys with each value null, and the checkout theme's email notes (checkout/theme.ts). */
 const SHOP_MAIL_WORDS = new Set(["emailHeaderNote", "emailFooterNote", "emailMarketingLabel", "smsMarketingLabel"]);
@@ -245,6 +249,7 @@ export function redactPersonal(value: unknown, holder = ""): unknown {
       if (key === "errorMessage" && (isOpsNotice(o) || isReturnSettlement(o))) return [key, null];
       if (key === "lastError" && isFinanceFreshness(o)) return [key, null];
       if (NOTIFICATION_PRIVATE.has(key) && isNotificationTemplate(o)) return [key, null];
+      if (CONFIG_NOTIFICATION_PRIVATE.has(key) && isConfigNotificationCopy(o)) return [key, null];
       if (key === "copy" && isNotificationTemplate(o)) return [key, blankCopy(v)];
       if (SHOP_MAIL_WORDS.has(key)) return [key, null];
       if (o.type === "quote_card" && (key === "quote" || key === "attribution")) return [key, null];

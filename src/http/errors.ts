@@ -20,6 +20,7 @@ import { OrderQueryError } from "../orders/queries.ts";
 import { RefundError, refundErrorBody } from "../orders/refund.ts";
 import { PricingError } from "../pricing/engine.ts";
 import { TaxStatusError } from "../tax/status.ts";
+import { isConfigAdapterError } from "../config/config-adapter-kit.ts";
 
 export type ApiErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 422 | 429 | 502 | 503;
 
@@ -77,6 +78,26 @@ export const errorBody = (status: ApiErrorStatus, message: string): ApiErrorBody
 
 /** Maps any domain, governance, port, or database constraint error into one HTTP status + Shopify-style `{ error, userErrors }` body. */
 export function mapError(error: unknown): MappedError | undefined {
+  if (isConfigAdapterError(error)) {
+    const status = (
+      error.statusCode === 400 ||
+      error.statusCode === 401 ||
+      error.statusCode === 403 ||
+      error.statusCode === 404 ||
+      error.statusCode === 409 ||
+      error.statusCode === 413 ||
+      error.statusCode === 422 ||
+      error.statusCode === 429 ||
+      error.statusCode === 502 ||
+      error.statusCode === 503
+        ? error.statusCode
+        : 422
+    ) as ApiErrorStatus;
+    return fromEntries(status, error.message, [entry(error.message, error.code)], {
+      code: error.code,
+      ...(error.details ? { details: error.details } : {}),
+    });
+  }
   if (error instanceof WriteError) {
     return fromEntries(error.status, error.message, error.userErrors);
   }
