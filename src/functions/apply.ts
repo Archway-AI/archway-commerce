@@ -8,7 +8,7 @@ import { priceCart } from "../cart/pricing.ts";
 import type { CartPricing, PriceContext, PriceDiscount, PriceLine } from "../cart/pricing.ts";
 import type { CartRow, Line, PricingVariant } from "../cart/store.ts";
 import { CHECKOUT_PAYMENT_METHODS } from "../checkout/payment-methods.ts";
-import type { CheckoutPaymentMethod } from "../checkout/payment-methods.ts";
+import type { CheckoutPaymentMethod, PaymentPlacement } from "../checkout/payment-methods.ts";
 import type { Db } from "../db/client.ts";
 import { customers, functionRuns, redactedEmails } from "../db/schema.ts";
 import type { FunctionDiscountClass, FunctionTarget } from "../db/schema.ts";
@@ -32,9 +32,10 @@ import {
   validateDeliveryDiscountOutput,
   validateDiscountFunctionOutput,
   validatePaymentCustomizationOutput,
+  validatePaymentMethodsTransformOutput,
 } from "./output.ts";
 import type { CartTransformOperation, CustomizationOperation } from "./output.ts";
-import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET } from "./targets.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET } from "./targets.ts";
 
 export type { CartTransformOperation };
 
@@ -51,10 +52,12 @@ export type EnabledDiscountFunction = {
   combinesWith: { product: boolean; order: boolean; shipping: boolean };
   configuration: unknown | null;
   cartTransform?: FunctionInputContext["cartTransform"];
+  paymentCustomization?: FunctionInputContext["paymentCustomization"];
 };
 
 export type PendingFunctionRun = {
   orgId: string;
+  paymentCustomizationId?: string;
   functionId: string;
   target: string;
   status: "success" | "failure";
@@ -107,7 +110,12 @@ const stripNullBytes = (value: string) => value.replaceAll("\0", "");
 
 function safeParseJson(raw: string): unknown | null {
   try {
-    return JSON.parse(raw) as unknown;
+    // JSONB rejects NUL and unpaired surrogates. Do not let a malformed response sink the whole batch.
+    return JSON.parse(raw, (key, value: unknown) => {
+      if (key.includes("\0") || !key.isWellFormed()
+        || (typeof value === "string" && (value.includes("\0") || !value.isWellFormed()))) throw new Error("Invalid JSONB string");
+      return value;
+    }) as unknown;
   } catch {
     return null;
   }
@@ -131,6 +139,7 @@ async function runFunction<T>(
   const row = (fields: Partial<PendingFunctionRun> & Pick<PendingFunctionRun, "status">): PendingFunctionRun => ({
     orgId: scope.orgId, functionId: fn.id, target: fn.target, errorCode: null, errorMessage: null, fuelUsed: 0n,
     fuelLimit: BigInt(limits.instructionLimit), memoryBytes: 0n, durationMs: 0, inputJson: null, outputJson: null, logs: "", cartId: scope.cartId,
+    ...(fn.paymentCustomization ? { paymentCustomizationId: fn.paymentCustomization.id } : {}),
     ...fields,
   });
   const built = buildFunctionInput(fn.inputQuery, ctx, fn.target);
@@ -176,6 +185,7 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
       unitMinor: priced.unitMinor,
       compareAtMinor: priced.compareAtMinor,
       subtotalMinor: priced.subtotalMinor,
+      lineLevelTotalMinor: priced.lineLevelTotalMinor,
       currency: cart.currency,
       sellingPlanAllocation: plan ? {
         sellingPlan: {
@@ -244,6 +254,7 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
     enteredDiscountCodes: pricing.discountCodes.flatMap((c) => (c.applicable ? [{ code: c.code, rejectable: true }] : [])),
     shopTimeZone: params.shopTimeZone || "UTC",
     cartTransform: fn.cartTransform,
+    paymentCustomization: fn.paymentCustomization,
     discount: { discountClasses: fn.discountClasses, configuration: fn.configuration },
     now: params.priceContext.now ?? new Date(),
   });
@@ -316,7 +327,8 @@ export async function applyDiscountFunctions(
   params: ApplyDiscountFunctionsParams,
 ): Promise<ApplyDiscountFunctionsResult> {
   const { orgId, cart, entries, priceLines, discounts, functions } = params;
-  const pricingFunctions = functions.filter((fn) => fn.target !== PAYMENT_CUSTOMIZATION_TARGET && fn.target !== CART_TRANSFORM_TARGET);
+  const pricingFunctions = functions.filter((fn) => fn.target !== PAYMENT_CUSTOMIZATION_TARGET
+    && fn.target !== PAYMENT_METHODS_TRANSFORM_TARGET && fn.target !== CART_TRANSFORM_TARGET);
   if (pricingFunctions.length === 0) {
     return { pricing: params.basePricing, runs: [] };
   }
@@ -383,6 +395,7 @@ export type ApplyPaymentCustomizationsParams = Omit<ApplyDiscountFunctionsParams
   /** The checkout's pricing: `cart.cost.totalAmount` is its total. */
   pricing: CartPricing;
   methods?: readonly CheckoutPaymentMethod[];
+  appMethods?: readonly CheckoutPaymentMethod[];
 };
 
 /**
@@ -393,26 +406,48 @@ export type ApplyPaymentCustomizationsParams = Omit<ApplyDiscountFunctionsParams
 export async function applyPaymentCustomizations(
   params: ApplyPaymentCustomizationsParams,
 ): Promise<{ methods: CheckoutPaymentMethod[] | null; runs: PendingFunctionRun[] }> {
-  const customizations = params.functions.filter((fn) => fn.target === PAYMENT_CUSTOMIZATION_TARGET);
+  const customizations = params.functions.filter((fn) => fn.target === PAYMENT_CUSTOMIZATION_TARGET
+    || (fn.target === PAYMENT_METHODS_TRANSFORM_TARGET && fn.paymentCustomization));
   if (!customizations.length) return { methods: null, runs: [] };
-  const methods = params.methods ?? CHECKOUT_PAYMENT_METHODS;
+  const legacy = params.methods ?? CHECKOUT_PAYMENT_METHODS;
+  const methods = params.appMethods ?? legacy;
+  const offered = new Set(methods.map((m) => m.id));
   const input = cartInput(params, params.pricing);
   const scope: RunScope = { orgId: params.orgId, cartId: params.cart.id, lineCount: params.entries.length, exec: params.exec };
   const runs: PendingFunctionRun[] = [];
   const ops: CustomizationOperation[] = [];
   for (const fn of customizations) {
+    const current = fn.target === PAYMENT_METHODS_TRANSFORM_TARGET;
+    const { engine, lineLevelSubtotalMinor, subtotalMinor } = params.pricing;
     const ctx: FunctionInputContext = {
       ...input.context(fn),
-      totalMinor: params.pricing.engine.totalMinor,
-      paymentMethods: methods.map(({ id, name }) => ({ id, name })),
+      subtotalMinor: current ? lineLevelSubtotalMinor : subtotalMinor,
+      totalMinor: engine.totalMinor,
+      taxMinor: engine.tax.pending ? null : engine.taxMinor,
+      paymentMethods: current ? methods : legacy,
     };
-    const { run, result } = await runFunction(fn, ctx, scope, validatePaymentCustomizationOutput);
+    const { run, result } = await runFunction(fn, ctx, scope, current
+      ? (stdout) => validatePaymentMethodsTransformOutput(stdout, offered)
+      : validatePaymentCustomizationOutput);
     runs.push(run);
     if (result) ops.push(...result);
   }
-  const rename = (m: CheckoutPaymentMethod, name: string) => ({ ...m, name });
-  let customized = applyCustomizations(methods, ops, (m) => m.id, rename);
-  if (customized.length === 0) customized = applyCustomizations(methods, ops.filter((op) => op.kind !== "hide"), (m) => m.id, rename);
+  // A method survives until every placement it actually supports is hidden.
+  const visible = methods.flatMap((method): CheckoutPaymentMethod[] => {
+    let placements = method.placements;
+    for (const op of ops) {
+      if (op.kind !== "hide" || op.ref !== method.id) continue;
+      const hidden = op.placements;
+      if (!hidden) return [];
+      const supported: readonly PaymentPlacement[] = placements ?? ["PAYMENT_METHOD"];
+      const remaining = supported.filter((p) => !hidden.includes(p));
+      if (!remaining.length) return [];
+      if (remaining.length !== supported.length) placements = remaining;
+    }
+    return [placements === method.placements ? method : { ...method, placements }];
+  });
+  const customized = applyCustomizations(visible.length ? visible : methods, ops.filter((op) => op.kind !== "hide"),
+    (m) => m.id, (m, name) => ({ ...m, name }));
   return { methods: customized, runs: input.withBuyer(runs) };
 }
 
@@ -450,6 +485,7 @@ export async function recordFunctionRuns(
         id: randomUUIDv7(),
         orgId: run.orgId,
         functionId: run.functionId,
+        paymentCustomizationId: run.paymentCustomizationId ?? null,
         target: run.target,
         status: run.status,
         errorCode: run.errorCode,

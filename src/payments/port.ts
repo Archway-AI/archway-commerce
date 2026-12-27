@@ -48,6 +48,8 @@ export type Session = { id: string; clientRef: string; redirectUrl?: string };
 export type Purchase = Write & {
   checkoutId: string; amount: Amount; method: string; capture: "auto" | "manual";
   returnUrl: string; consentId?: string; snapshotId: string;
+  /** Provider method types excluded from this session at checkout. */
+  blockedPaymentMethods?: readonly string[];
 };
 export type Refund = { id: string; paymentId: string; amount: Amount; status: "pending" | "succeeded" | "failed" };
 

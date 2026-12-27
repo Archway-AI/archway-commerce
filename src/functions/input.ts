@@ -15,10 +15,11 @@ import {
 import type { DocumentNode, FragmentDefinitionNode, GraphQLFieldResolver, GraphQLNamedType, GraphQLSchema, SelectionSetNode } from "graphql";
 import type { FunctionDiscountClass, FunctionTarget, TransformMetafield } from "../db/schema.ts";
 import { selectedNamespace } from "../apps/metafield-namespace.ts";
+import type { CheckoutPaymentMethod } from "../checkout/payment-methods.ts";
 import type { MailingAddress } from "../orders/address.ts";
 import { inboundGid, fractionDigits } from "../format.ts";
 import { MAX_CONFIGURATION_BYTES, MAX_QUERY_BYTES, MAX_QUERY_COST } from "./limits.ts";
-import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET } from "./targets.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET } from "./targets.ts";
 
 export type { FunctionDiscountClass };
 
@@ -29,6 +30,7 @@ export type FunctionInputLine = {
   unitMinor: bigint;
   compareAtMinor: bigint | null;
   subtotalMinor: bigint;
+  lineLevelTotalMinor?: bigint;
   currency: string;
   sellingPlanAllocation?: { sellingPlan: { id: string; name: string; description: string | null; recurringDeliveries: boolean } } | null;
   variant: {
@@ -70,16 +72,25 @@ export type FunctionDeliveryGroup = {
   selectedHandle: string | null;
 };
 
+type FunctionRegistration = {
+  id: string;
+  appId: string;
+  appLegacyId: string;
+  installationId: string;
+  canReadCustomers: boolean;
+  metafields: readonly TransformMetafield[];
+};
+
 export type FunctionInputContext = {
   currency: string;
   presentmentCurrencyRate: string;
   subtotalMinor: bigint;
   /** `cart.cost.totalAmount`; the subtotal when absent (the lines target prices before discounts, shipping and tax). */
   totalMinor?: bigint;
+  taxMinor?: bigint | null;
   deliveryGroups?: FunctionDeliveryGroup[];
   billingAddress?: MailingAddress | null;
-  /** The checkout's payment methods (purchase.payment-customization.run only). */
-  paymentMethods?: { id: string; name: string }[];
+  paymentMethods?: readonly Pick<CheckoutPaymentMethod, "id" | "name" | "placements">[];
   lines: FunctionInputLine[];
   attributes: { key: string; value: string }[];
   buyerIdentity: {
@@ -99,15 +110,8 @@ export type FunctionInputContext = {
   enteredDiscountCodes: { code: string; rejectable: boolean }[];
   /** The shop's IANA time zone, which decides the date a function sees in `shop.localTime`. */
   shopTimeZone: string;
-  cartTransform?: {
-    id: string;
-    appId: string;
-    appLegacyId: string;
-    installationId: string;
-    canReadCustomers: boolean;
-    blockOnFailure: boolean;
-    metafields: readonly TransformMetafield[];
-  };
+  cartTransform?: FunctionRegistration & { blockOnFailure: boolean };
+  paymentCustomization?: FunctionRegistration;
   discount: {
     discountClasses: FunctionDiscountClass[];
     configuration: unknown | null;
@@ -145,12 +149,27 @@ const QUERY_FIELDS: Record<FunctionTarget, string> = {
     deliveryCustomization: DeliveryCustomization!
     shop: Shop!
     presentmentCurrencyRate: Decimal!`,
+  [PAYMENT_METHODS_TRANSFORM_TARGET]: `cart: Cart!
+    paymentCustomization: PaymentCustomization!
+    paymentMethods: [PaymentCustomizationPaymentMethod!]!
+    shop: Shop!
+    presentmentCurrencyRate: Decimal!`,
   [PAYMENT_CUSTOMIZATION_TARGET]: `cart: Cart!
     paymentCustomization: PaymentCustomization!
     paymentMethods: [PaymentCustomizationPaymentMethod!]!
     shop: Shop!
     presentmentCurrencyRate: Decimal!`,
 };
+
+const PAYMENT_TYPES_SDL = /* GraphQL */ `
+  enum PaymentCustomizationPaymentMethodPlacement { ACCELERATED_CHECKOUT PAYMENT_METHOD }
+  extend type PaymentCustomizationPaymentMethod {
+    placements: [PaymentCustomizationPaymentMethodPlacement!]!
+  }
+  extend type CartCost {
+    totalTaxAmount: MoneyV2
+  }
+`;
 
 const TRANSFORM_TYPES_SDL = /* GraphQL */ `
   extend type Cart {
@@ -493,9 +512,25 @@ const deliveryOption = (option: FunctionDeliveryOption, currency: string) => ({
   cost: moneyV2(option.costMinor, currency),
 });
 
+function registrationMetafield(
+  owner: FunctionRegistration | undefined,
+  args: { namespace?: string | null; key: string },
+): MetafieldValue | null {
+  if (!owner) return null;
+  const namespace = selectedNamespace(args.namespace, BigInt(owner.appLegacyId));
+  if (!namespace) return null;
+  const field = owner.metafields.find((m) => m.namespace === namespace && m.key === args.key);
+  if (!field || Buffer.byteLength(field.value) > MAX_CONFIGURATION_BYTES) return null;
+  const { value, type } = field;
+  const jsonValue = type === "json" || type === "boolean" || type.startsWith("list.") || type.startsWith("number_")
+    ? tryJsonParse(value) : value;
+  return { value, type, jsonValue };
+}
+
 function buildInputSchema(target: FunctionTarget): GraphQLSchema {
-  const transform = target === CART_TRANSFORM_TARGET ? TRANSFORM_TYPES_SDL : "";
-  const schema = buildSchema(`${INPUT_TYPES_SDL}\n${transform}\n  type Query {\n    ${QUERY_FIELDS[target]}\n  }\n`);
+  const payment = target === PAYMENT_METHODS_TRANSFORM_TARGET;
+  const transform = payment || target === CART_TRANSFORM_TARGET ? TRANSFORM_TYPES_SDL : "";
+  const schema = buildSchema(`${INPUT_TYPES_SDL}\n${transform}\n${payment ? PAYMENT_TYPES_SDL : ""}\n  type Query {\n    ${QUERY_FIELDS[target]}\n  }\n`);
 
   const resolvers: Record<string, Record<string, GraphQLFieldResolver<any, FunctionInputContext, any>>> = {
     Query: {
@@ -503,7 +538,7 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
       cartTransform: (_src, _args, ctx) => ctx.cartTransform ?? {},
       discount: (_src, _args, ctx) => ctx.discount,
       deliveryCustomization: (_src, _args, ctx) => ctx.discount,
-      paymentCustomization: (_src, _args, ctx) => ctx.discount,
+      paymentCustomization: (_src, _args, ctx) => payment ? ctx.paymentCustomization ?? {} : ctx.discount,
       paymentMethods: (_src, _args, ctx) => ctx.paymentMethods ?? [],
       shop: (_src, _args, ctx) => ({ localTime: { date: localDate(ctx.now, ctx.shopTimeZone) } }),
       presentmentCurrencyRate: (_src, _args, ctx) => ctx.presentmentCurrencyRate,
@@ -523,6 +558,7 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
       cost: (cart: FunctionInputContext) => ({
         subtotalAmount: moneyV2(cart.subtotalMinor, cart.currency),
         totalAmount: moneyV2(cart.totalMinor ?? cart.subtotalMinor, cart.currency),
+        totalTaxAmount: cart.taxMinor == null ? null : moneyV2(cart.taxMinor, cart.currency),
       }),
       buyerIdentity: (cart: FunctionInputContext) => cart.buyerIdentity,
       attribute: (cart: FunctionInputContext, args: { key: string }) => findAttribute(cart.attributes, args.key),
@@ -532,7 +568,7 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
         amountPerQuantity: moneyV2(line.unitMinor, line.currency),
         compareAtAmountPerQuantity: line.compareAtMinor === null ? null : moneyV2(line.compareAtMinor, line.currency),
         subtotalAmount: moneyV2(line.subtotalMinor, line.currency),
-        totalAmount: moneyV2(line.subtotalMinor, line.currency),
+        totalAmount: moneyV2(payment ? line.lineLevelTotalMinor ?? line.subtotalMinor : line.subtotalMinor, line.currency),
       }),
       merchandise: (line: FunctionInputLine) => line.variant,
       attribute: (line: FunctionInputLine, args: { key: string }) => findAttribute(line.attributes, args.key),
@@ -557,17 +593,12 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
   };
 
   if (target === CART_TRANSFORM_TARGET) {
-    resolvers.CartTransform = {
-      metafield: (_owner, args: { namespace?: string | null; key: string }, ctx) => {
-        if (!ctx.cartTransform) return null;
-        const namespace = selectedNamespace(args.namespace, BigInt(ctx.cartTransform.appLegacyId));
-        const field = ctx.cartTransform.metafields.find((m) => m.namespace === namespace && m.key === args.key);
-        if (!field || Buffer.byteLength(field.value) > MAX_CONFIGURATION_BYTES) return null;
-        const { value, type } = field;
-        const jsonValue = type === "json" || type === "boolean" || type.startsWith("list.") || type.startsWith("number_")
-          ? tryJsonParse(value) : value;
-        return { value, type, jsonValue };
-      },
+    resolvers.CartTransform = { metafield: (_owner, args, ctx) => registrationMetafield(ctx.cartTransform, args) };
+  }
+  if (payment) {
+    resolvers.PaymentCustomization = { metafield: (_owner, args, ctx) => registrationMetafield(ctx.paymentCustomization, args) };
+    resolvers.PaymentCustomizationPaymentMethod = {
+      placements: (method: CheckoutPaymentMethod) => method.placements ?? ["PAYMENT_METHOD"],
     };
   }
 
@@ -727,7 +758,9 @@ export function buildFunctionInput(query: string, ctx: FunctionInputContext, tar
 
   // One cart can have several apps with different live grants. Remove protected subtrees
   // before resolving the query, including fields selected by alias or through a fragment.
-  const view = target === CART_TRANSFORM_TARGET && ctx.cartTransform?.canReadCustomers !== true
+  const redact = (target === CART_TRANSFORM_TARGET && ctx.cartTransform?.canReadCustomers !== true)
+    || (target === PAYMENT_METHODS_TRANSFORM_TARGET && ctx.paymentCustomization?.canReadCustomers !== true);
+  const view = redact
     ? {
         ...ctx,
         buyerIdentity: null,

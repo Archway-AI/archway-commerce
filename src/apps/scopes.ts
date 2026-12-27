@@ -71,7 +71,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "order_edits", support: "api", note: "Edit sessions, calculated orders and governed commits." },
   { resource: "orders", support: "api", note: "Orders, their transactions, refunds and fulfillments, for the last 60 days; older orders also need read_all_orders." },
   { resource: "own_subscription_contracts", support: "api", note: "Subscription contracts: an app changes only the contracts and drafts it owns (app_id); reads are the shop's." },
-  { resource: "payment_customizations", support: "recorded", note: "Payment customization functions." },
+  { resource: "payment_customizations", support: "api", note: "Payment customization functions." },
   { resource: "payment_gateways", support: "recorded", note: "Payments app configuration." },
   { resource: "payment_mandate", support: "recorded", note: "Payment mandates." },
   { resource: "payment_sessions", support: "recorded", note: "Payments app sessions." },
@@ -239,6 +239,8 @@ const TOPIC_NEEDS: Record<string, readonly string[] | null> = {
   imports: ["read_products", "read_customers", "read_orders"],
   // An app hears only of its own bulk operations (the event's audience is its installation): no scope.
   bulk_operations: [],
+  // Every registration change targets only its owning app installation.
+  payment_customizations: ["read_payment_customizations"],
 };
 /** Topics whose payload carries a customer's personal data (email, address, phone). Subscribing needs read_customers as well, since Archway does not strip fields per scope. */
 const PERSONAL_DATA_TOPICS = new Set(["orders", "checkouts", "fulfillments", "fulfillment_orders", "draft_orders", "refunds", "returns", "reverse_deliveries"]);
@@ -334,6 +336,7 @@ const AREA_NEEDS: AreaNeeds = {
   // Installing or switching a Shopify Function (FNH2) is the merchant's. Follow-up: a Shopify-scope answer.
   function: null,
   cart_transform: ["write_cart_transforms"],
+  payment_customization: ["write_payment_customizations"],
   // Loyalty points (LOOP2) have no Shopify scope. Follow-up: a Shopify-scope answer.
   loyalty: null,
   fulfillment_service: ["write_fulfillments"],

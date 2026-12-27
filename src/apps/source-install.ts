@@ -18,8 +18,8 @@ import {
 } from "../db/schema.ts";
 import { createSubscription, deleteSubscription, type EventsConfig } from "../events/webhooks.ts";
 import { gid } from "../format.ts";
-import { functionEvent, setFunctionEnabled } from "../functions/store.ts";
-import { CART_TRANSFORM_TARGET } from "../functions/targets.ts";
+import { assertPaymentCapacity, functionEvent, lockFunctionActivation, setFunctionEnabled } from "../functions/store.ts";
+import { CART_TRANSFORM_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET } from "../functions/targets.ts";
 import { PIXEL_LIMIT } from "../pixels/custom.ts";
 import { readCheckoutBlocks, saveCheckoutBlocks } from "../shop/checkout-blocks.ts";
 import { cancelShopRedact, syncCompliance, type ComplianceUrls } from "./compliance.ts";
@@ -145,8 +145,15 @@ async function reconcileAppFunctions(
   if (desired.some(fn => fn.target === CART_TRANSFORM_TARGET)) {
     throw new UserError(422, "Cart transforms require a standalone deployment and cartTransformCreate.", { field: "functions", code: "INVALID" });
   }
+  if (desired.some(fn => fn.target === PAYMENT_METHODS_TRANSFORM_TARGET)) {
+    throw new UserError(422, "App payment customizations require an explicit deployment and paymentCustomizationCreate.", { field: "functions", code: "INVALID" });
+  }
   const desiredHandles = new Set(desired.map((f) => f.handle));
 
+  // Lock in the same order as /functions/enable when an upgrade can add active rules.
+  if (opts.enableFunctions || desired.some(fn => fn.target === PAYMENT_CUSTOMIZATION_TARGET)) {
+    await lockFunctionActivation(tx, orgId);
+  }
   const existingOwned = await tx
     .select({
       id: shopFunctions.id,
@@ -162,8 +169,9 @@ async function reconcileAppFunctions(
       discountClasses: shopFunctions.discountClasses,
     })
     .from(shopFunctions)
-    // Standalone cart transforms share the owner but are outside the source manifest.
-    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId), ne(shopFunctions.target, CART_TRANSFORM_TARGET)));
+    // Explicit deployments share the owner but are outside the source manifest.
+    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId), ne(shopFunctions.target, CART_TRANSFORM_TARGET), isNull(shopFunctions.paymentInstallationId)))
+    .for("no key update");
 
   const ownedByHandle = new Map(existingOwned.map((r) => [r.handle, r]));
   const now = new Date();
@@ -182,9 +190,20 @@ async function reconcileAppFunctions(
     }
   }
 
-  for (const fn of desired) {
+  // At the shop limit a swap must work in either manifest order. Release outgoing
+  // payment slots first, then check the incoming ones under the same shop lock.
+  const releasesSlot = (fn: typeof desired[number]) => {
+    const old = ownedByHandle.get(fn.handle);
+    return old?.enabled && old.target === PAYMENT_CUSTOMIZATION_TARGET && fn.target !== PAYMENT_CUSTOMIZATION_TARGET;
+  };
+  const ordered = [...desired.filter(releasesSlot), ...desired.filter(fn => !releasesSlot(fn))];
+  for (const fn of ordered) {
     const owned = ownedByHandle.get(fn.handle);
     if (owned) {
+      // An enabled module keeps its state across upgrades, including changes of target.
+      if (owned.enabled && fn.target === PAYMENT_CUSTOMIZATION_TARGET && owned.target !== fn.target) {
+        await assertPaymentCapacity(tx, orgId, 1);
+      }
       const [updated] = await tx
         .update(shopFunctions)
         .set({
@@ -243,7 +262,7 @@ async function reconcileAppFunctions(
       .select({ id: shopFunctions.id })
       .from(shopFunctions)
       .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.handle, fn.handle),
-        or(ne(shopFunctions.target, CART_TRANSFORM_TARGET), eq(shopFunctions.appId, appId))));
+        or(and(ne(shopFunctions.target, CART_TRANSFORM_TARGET), isNull(shopFunctions.paymentInstallationId)), eq(shopFunctions.appId, appId))));
     if (collision) {
       throw new WriteError(409, `Function handle "${fn.handle}" is already used by another function in this shop`, [
         { field: ["functions"], message: `Function handle "${fn.handle}" is already taken`, code: "TAKEN" },

@@ -43,7 +43,7 @@ import { shippingDestinations } from "./shipping-countries.ts";
 import { applyCartMarket, unmatchedCountry, packedMarkets, packedRates, rateMemo, unpackMarkets, type PackedMarkets, type PackedRates } from "../markets/store.ts";
 import type { Presentment } from "../markets/store.ts";
 import { applyPaymentCustomizations, recordFunctionRuns } from "../functions/apply.ts";
-import type { CheckoutPaymentMethod } from "./payment-methods.ts";
+import { providerMethods, type CheckoutPaymentMethod } from "./payment-methods.ts";
 import type { PendingFunctionRun } from "../functions/apply.ts";
 import { deferredBalance, lineChargedNow, presentTerms, scheduleKey, termsOf } from "../subscriptions/deferred.ts";
 import type { LineDeferredPlan } from "../subscriptions/deferred.ts";
@@ -217,11 +217,12 @@ export type Created = {
 };
 export type PrepareOptions = {
   tip?: unknown;
-  express?: { tip?: unknown; tipping?: TipSettings; cartVersion: number; provider: Route["paymentProvider"]; captureMethod: CaptureMethod; rateId?: string };
+  express?: { wallet?: string; tip?: unknown; tipping?: TipSettings; cartVersion: number; provider: Route["paymentProvider"]; captureMethod: CaptureMethod; rateId?: string };
   modes?: Partial<Record<Route["paymentProvider"], boolean>>;
   hostedCard?: { provider: "nmi" | "authorizenet"; live: boolean };
   braintreeLive?: boolean;
   paypalLive?: boolean;
+  paypalWallets?: CheckoutDeps["paypalWallets"];
   braintreeSCA?: boolean;
   /** Start on the shop's Adyen route in this mode (src/checkout/adyen.ts). Undefined: the Stripe checkout, exactly as before. */
   adyenLive?: boolean;
@@ -302,7 +303,7 @@ export async function previewCheckout(db: Db, deps: CheckoutDeps, orgId: string,
     const { credentials, cart } = await read(tx);
     const express = { ...selection, cartVersion: cart.version };
     const result = await prepare(tx, credentials.token, sha256(credentials.key), new Date(), orgId, deps.settlementCurrency,
-      { preview: true, express, liveQuote }, undefined, deps.shippingCountries, deps.tax).catch(mapRefusal);
+      { preview: true, express, liveQuote, paypalWallets: deps.paypalWallets }, undefined, deps.shippingCountries, deps.tax).catch(mapRefusal);
     if (result.kind !== "preview") throw new CheckoutRefused("unavailable", "Review the cart before paying.");
     return result;
   });
@@ -423,7 +424,7 @@ async function signedIn(tx: Tx, orgId: string, cart: { verifiedCustomerId: strin
 
 const checkoutInsert = insertShape(checkouts, [
   "captureMethod",
-  "paymentProvider", "providerAccountId", "merchantAccountId", "taxProvider", "taxAccountId", "giftDeliveryAddress", "checkoutHandle",
+  "paymentProvider", "providerAccountId", "merchantAccountId", "taxProvider", "taxAccountId", "giftDeliveryAddress", "checkoutHandle", "paymentMethods",
   "fraudProvider", "fraudAccountId",
   "orgId", "id", "cartId", "cartVersion", "status", "currency", "subtotalMinor", "discountMinor", "shippingMinor", "taxMinor", "totalMinor", "tipMinor",
   "discountCodes", "note", "attributes", "lines", "expiresAt", "shippingOptions", "taxExemptCustomerId", "taxMode", "mode",
@@ -531,7 +532,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   // The stored row of every discount the engine is given (the cart's codes and the shop's automatic ones), as read for pricing it.
   const discountRows = new Map<string, DiscountRow>();
   const discounts = await loadDiscounts(tx, orgId, cart.discountCodes, discountRows);
-  const inputs = await loadPricingInputs(tx, orgId, cart, now, variantRows.map((v) => v.id), now, { markets, rates, discountRows });
+  const inputs = await loadPricingInputs(tx, orgId, cart, now, variantRows.map((v) => v.id), now, { markets, rates, discountRows, paymentCustomizations: true });
   if (inputs.revokedGiftCardKeys.size) {
     await tx.update(carts).set({ giftCardKeys: cart.giftCardKeys.filter(key => !inputs.revokedGiftCardKeys.has(key)),
       version: cart.version + 1, updatedAt: now }).where(and(eq(carts.orgId, orgId), eq(carts.id, cart.id)));
@@ -582,18 +583,10 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   }
   const { entries } = baseSnapshot;
   let pricing = baseSnapshot.pricing;
-  let paymentMethods: CheckoutPaymentMethod[] | null = null;
   if (inputs.functions.length > 0) {
     const appliedFunctions = await applySnapshotDiscountFunctions(orgId, baseSnapshot);
     pendingRuns?.push(...appliedFunctions.runs);
     pricing = appliedFunctions.pricing;
-    // Payment customizations see the checkout as priced, and run before any payment method is chosen or shown.
-    const customized = await applyPaymentCustomizations({
-      orgId, cart, entries, pricing, priceContext: baseSnapshot.priceContext, functions: inputs.functions, verifiedCustomer: inputs.verifiedCustomer,
-      presentmentCurrencyRate: inputs.presentment?.rateText ?? "1.0", shopTimeZone: inputs.shopTimeZone,
-    });
-    pendingRuns?.push(...customized.runs);
-    paymentMethods = customized.methods;
   }
   // Re-check the locked checkout's own pricing inputs. A saved free method never authorizes
   // a charge, a future balance, a gift card, store credit, a shipment or a provider quote.
@@ -795,18 +788,38 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       captureMethod, ...landed, ...(tipping?.tippingEnabled && { tipping, tipMinor }), ...(policy.fraudRoute && { fraudProvider: policy.fraudRoute.provider }), kind: "created", taxRoute, orgId, cartId: cart.id, checkoutId, currency: cart.currency, buyerEmail: cart.buyerEmail,
       shippingPhone, formSettings: { emailMarketingLabel, emailMarketingPreselectCountries, fullNameRequirement, companyField, addressLine2Field },
       subtotalMinor: pricing.subtotalMinor, discountMinor: pricing.discountMinor, shippingMinor, totalMinor, discountCodes: codeRows.map((r) => r.code),
-      shipping, offer, shipTo, giftCards: inputs.giftCards, attributes: cart.attributes, ...(paymentMethods ? { paymentMethods } : {}),
+      shipping, offer, shipTo, giftCards: inputs.giftCards, attributes: cart.attributes,
       ...(storeCreditCustomerId && storeCreditAvailableMinor > 0n ? { storeCreditCustomerId, storeCreditAvailableMinor, useStoreCredit } : {}),
       giftCardLinesMinor: sumMinor(entries.flatMap(({ line, variant }) => (variant.isGiftCard ? [pricing.lines.find((l) => l.id === line.id)!.totalMinor] : []))),
       deliveryAddress: cart.deliveryAddress?.address1 && cart.deliveryAddress.city ? cart.deliveryAddress : null, taxMode, taxesIncluded: inputs.taxInclusive, mode: plans.size ? "subscription" : "payment", shopCountry: inputs.shopCountry, agentSource, agentProfileUrl, successUrl: cart.successUrl, cancelUrl: cart.cancelUrl, lines: landed.landedCostMode === "ddp" ? landed.lines : snapshot, expiresAt: sessionExpiresAt,
     };
     return { priced, taxProvider, taxMode, totalMinor, taxRoute, ddp };
   }
+  // Only the final route can tell an app which instruments and placements it can customize.
+  // A preview uses the requested provider but does not persist the checkout or run logs.
+  async function customizePayments(priced: Created, provider: Route["paymentProvider"]) {
+    if (!inputs.functions.length) return;
+    const registered = inputs.functions.some(fn => fn.paymentCustomization);
+    const customized = await applyPaymentCustomizations({
+      orgId, cart, entries, pricing, priceContext: baseSnapshot.priceContext, functions: inputs.functions, verifiedCustomer: inputs.verifiedCustomer,
+      presentmentCurrencyRate: inputs.presentment?.rateText ?? "1.0", shopTimeZone: inputs.shopTimeZone,
+      appMethods: registered ? providerMethods(provider, priced.currency, priced.shopCountry, captureMethod, opts.paypalWallets) : undefined,
+    });
+    pendingRuns?.push(...customized.runs);
+    if (!customized.methods) return;
+    const wallet = opts.express?.wallet;
+    if (wallet && registered && !customized.methods.some(method => wallet === "fastlane"
+      ? method.key === "card" : method.key === wallet && method.placements?.includes("ACCELERATED_CHECKOUT"))) {
+      throw new CheckoutRefused("wallet_unavailable", "This wallet is unavailable for this checkout.");
+    }
+    priced.paymentMethods = customized.methods;
+  }
   if (opts.preview) {
     const quote = candidate ? await previewLandedCost(tx, { ...initial, giftDeliveryAddress: cart.deliveryAddress, landedCostMode: null },
       candidate, inputs.shopCountry, await previewLocations(tx, orgId, stockDemand(snapshot, byId))) : null;
     return { kind: "preview", finish: async db => {
       const { priced } = await price(db, quote ? await quote(db) : { landedCostMode: null });
+      if (opts.express) await customizePayments(priced, opts.express.provider);
       return { ...priced, deliveryAddress: cart.deliveryAddress };
     } };
   }
@@ -901,7 +914,12 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!stripeRouteBindingValid(policy.routes, stripeRoute, opts.stripeAccount)) throw unavailable;
     route = { paymentProvider: "stripe", providerAccountId: stripeRoute.accountId, merchantAccountId: stripeRoute.merchantAccountId };
   }
-  const frozen = { tipMinor, totalMinor, ...route, ...taxRoute, taxMode, giftDeliveryAddress: (ddp || braintreeRoute || adyenRoute || paypalRoute || hostedCardRoute) && shipping ? cart.deliveryAddress : undefined };
+  if (!candidate) {
+    const selected = stripeRoute ?? braintreeRoute ?? adyenRoute ?? paypalRoute ?? hostedCardRoute;
+    if (captureMethod !== "automatic" && (!selected || !opts.canCapture?.(selected, cart.currency))) captureMethod = "automatic";
+  }
+  await customizePayments(priced, provider);
+  const frozen = { paymentMethods: priced.paymentMethods ?? null, tipMinor, totalMinor, ...route, ...taxRoute, taxMode, giftDeliveryAddress: (ddp || braintreeRoute || adyenRoute || paypalRoute || hostedCardRoute) && shipping ? cart.deliveryAddress : undefined };
   if (candidate) {
     await tx.update(checkouts).set(frozen).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId)));
     if (ddp && offer) offer.options = offer.options.slice(0, 1);
@@ -909,8 +927,6 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!country || !shipTo.includes(country)) throw new CheckoutRefused("unavailable", "Choose a delivery address in this checkout’s shipping zone.");
     shipTo = [country];
   } else {
-    const selected = stripeRoute ?? braintreeRoute ?? adyenRoute ?? paypalRoute ?? hostedCardRoute;
-    if (captureMethod !== "automatic" && (!selected || !opts.canCapture?.(selected, cart.currency))) captureMethod = "automatic";
     if (opts.storefrontFreeCurrency) {
       // ensureOrder runs in this transaction. Take its counter lock before reserve takes discount and inventory locks.
       await lockOrderNumberInTx(tx, orgId);

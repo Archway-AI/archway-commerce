@@ -285,7 +285,7 @@ function exchange({ challengeOrigin, challengeUrl, mode, channel, current, signa
 
 export function createAdapter({ root, hooks = {}, loadError, loader = loadScript, request = fetch }) {
   const config = JSON.parse(root.dataset.providerConfig);
-  const { methods, grantPath, handle } = config;
+  const { methods, methodLabels, grantPath, handle } = config;
   const { sessionId, revision, cspNonce, amount, currency } = root.dataset;
   const key = new URLSearchParams(location.search).get("key");
   const wallet = methods.some((m) => m === "paypal" || m === "venmo");
@@ -392,6 +392,7 @@ export function createAdapter({ root, hooks = {}, loadError, loader = loadScript
       } catch { current(epoch); }
     }
     if (!card && methods.includes("card")) {
+      if (methodLabels?.card) payment.append(methodLabels.card);
       const slots = {};
       for (const [name, label] of [["number", "Card number"], ["expirationDate", "Expiration date"], ["cvv", "Security code"]]) {
         const container = document.createElement("div");
@@ -414,6 +415,7 @@ export function createAdapter({ root, hooks = {}, loadError, loader = loadScript
       }));
       if (buttons.isEligible()) {
         hooks.expressAvailable?.(true);
+        if (methodLabels?.paypal) express.append(methodLabels.paypal);
         await buttons.render(express);
       }
     }
@@ -424,7 +426,7 @@ export function createAdapter({ root, hooks = {}, loadError, loader = loadScript
         const button = document.createElement("button");
         button.type = "button";
         button.className = "button";
-        button.textContent = "Pay with Venmo";
+        button.textContent = methodLabels?.venmo || "Pay with Venmo";
         const account = document.createElement("p");
         account.setAttribute("aria-live", "polite");
         const paid = (payload) => {
@@ -444,7 +446,8 @@ export function createAdapter({ root, hooks = {}, loadError, loader = loadScript
             button.disabled = false;
           }
         });
-        express.append(button, account);
+        if (methods.indexOf("venmo") < methods.indexOf("paypal")) express.prepend(button, account);
+        else express.append(button, account);
         hooks.expressAvailable?.(true);
         if (venmo.hasTokenizationResult()) {
           if (new URLSearchParams(location.search).get("wallet_return") !== handle) throw new Error(STALE);

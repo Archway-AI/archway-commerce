@@ -176,8 +176,10 @@ export function createAdapter({ root, loadError, hooks = {} }) {
     if (!cspNonce || !container || !Array.isArray(methods)) return on.expressAvailable(false);
     const available = new Set(methods.map(method => method?.type));
     const allowed = new Set(expressWallets?.split(","));
-    const checks = WALLETS.map(async ({ wallet, type, name }) => {
-      if (!allowed.has(wallet)) return;
+    const checks = [...allowed].map(async wallet => {
+      const entry = WALLETS.find(candidate => candidate.wallet === wallet);
+      if (!entry) return;
+      const { type, name } = entry;
       const Component = window.AdyenWeb[name];
       if (!available.has(type) || typeof Component !== "function") return;
       const component = new Component(checkout, {

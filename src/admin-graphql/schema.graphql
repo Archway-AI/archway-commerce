@@ -4368,6 +4368,13 @@ input FulfillmentTrackingInput {
   urls: [URL!]
 }
 
+type FunctionsErrorHistory {
+  errorsFirstOccurredAt: DateTime!
+  firstOccurredAt: DateTime!
+  hasBeenSharedSinceLastError: Boolean!
+  hasSharedRecentErrors: Boolean!
+}
+
 type GenericFile implements File & Node {
   alt: String
   createdAt: DateTime!
@@ -7699,6 +7706,10 @@ type Mutation {
   pageCreate(page: PageCreateInput!): PageCreatePayload
   pageDelete(id: ID!): PageDeletePayload
   pageUpdate(id: ID!, page: PageUpdateInput!): PageUpdatePayload
+  paymentCustomizationActivation(ids: [ID!]!, enabled: Boolean!): PaymentCustomizationActivationPayload
+  paymentCustomizationCreate(paymentCustomization: PaymentCustomizationInput!): PaymentCustomizationCreatePayload
+  paymentCustomizationDelete(id: ID!): PaymentCustomizationDeletePayload
+  paymentCustomizationUpdate(id: ID!, paymentCustomization: PaymentCustomizationInput!): PaymentCustomizationUpdatePayload
   paymentReminderSend(paymentScheduleId: ID!): PaymentReminderSendPayload
   paymentTermsCreate(referenceId: ID!, paymentTermsAttributes: PaymentTermsCreateInput!): PaymentTermsCreatePayload
   paymentTermsDelete(input: PaymentTermsDeleteInput!): PaymentTermsDeletePayload
@@ -8481,6 +8492,81 @@ enum PageUpdateUserErrorCode {
   INVALID_TYPE
   PENDING_APPROVAL
   GOVERNANCE_DENIED
+}
+
+type PaymentCustomization implements HasMetafields & Node {
+  createdAt: DateTime!
+  enabled: Boolean!
+  errorHistory: FunctionsErrorHistory
+  functionId: String!
+  id: ID!
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
+  shopifyFunction: ShopifyFunction!
+  title: String!
+}
+
+type PaymentCustomizationActivationPayload {
+  ids: [String!]
+  userErrors: [PaymentCustomizationError!]!
+}
+
+type PaymentCustomizationConnection {
+  edges: [PaymentCustomizationEdge!]!
+  nodes: [PaymentCustomization!]!
+  pageInfo: PageInfo!
+}
+
+type PaymentCustomizationCreatePayload {
+  paymentCustomization: PaymentCustomization
+  userErrors: [PaymentCustomizationError!]!
+}
+
+type PaymentCustomizationDeletePayload {
+  deletedId: ID
+  userErrors: [PaymentCustomizationError!]!
+}
+
+type PaymentCustomizationEdge {
+  cursor: String!
+  node: PaymentCustomization!
+}
+
+type PaymentCustomizationError {
+  code: PaymentCustomizationErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PaymentCustomizationErrorCode {
+  CUSTOM_APP_FUNCTION_NOT_ELIGIBLE
+  FUNCTION_DOES_NOT_IMPLEMENT
+  FUNCTION_NOT_FOUND
+  FUNCTION_PENDING_DELETION
+  INVALID
+  PAYMENT_CUSTOMIZATION_NOT_FOUND
+  PAYMENT_CUSTOMIZATION_FUNCTION_NOT_ELIGIBLE
+  MAXIMUM_ACTIVE_PAYMENT_CUSTOMIZATIONS
+  REQUIRED_INPUT_FIELD
+  INVALID_METAFIELDS
+  MAXIMUM_PAYMENT_CUSTOMIZATIONS
+  FUNCTION_ID_CANNOT_BE_CHANGED
+  MISSING_FUNCTION_IDENTIFIER
+  MULTIPLE_FUNCTION_IDENTIFIERS
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input PaymentCustomizationInput {
+  functionHandle: String
+  title: String
+  enabled: Boolean
+  metafields: [MetafieldInput!] = []
+}
+
+type PaymentCustomizationUpdatePayload {
+  paymentCustomization: PaymentCustomization
+  userErrors: [PaymentCustomizationError!]!
 }
 
 type PaymentMandateResource {
@@ -9780,6 +9866,8 @@ type QueryRoot {
   page(id: ID!): Page
   pages(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: PageSortKeys = ID, query: String, savedSearchId: ID): PageConnection!
   pagesCount(limit: Int = 10000): Count
+  paymentCustomization(id: ID!): PaymentCustomization
+  paymentCustomizations(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): PaymentCustomizationConnection!
   paymentTermsTemplates(paymentTermsType: PaymentTermsType): [PaymentTermsTemplate!]!
   pendingOrdersCount: Count
   priceList(id: ID!): PriceList
@@ -9821,6 +9909,8 @@ type QueryRoot {
   sellingPlanGroups(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SellingPlanGroupSortKeys = ID, query: String): SellingPlanGroupConnection!
   shop: Shop!
   shopLocales(published: Boolean = false): [ShopLocale!]!
+  shopifyFunction(id: String!): ShopifyFunction
+  shopifyFunctions(apiType: String, useCreationUi: Boolean, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ShopifyFunctionConnection!
   subscriptionBillingAttempt(id: ID!): SubscriptionBillingAttempt
   subscriptionBillingAttempts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SubscriptionBillingAttemptsSortKeys = CREATED_AT, query: String): SubscriptionBillingAttemptConnection!
   subscriptionBillingCycle(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycle
@@ -11318,6 +11408,30 @@ type ShopPolicyUserError {
   code: ShopPolicyErrorCode
   field: [String!]
   message: String!
+}
+
+type ShopifyFunction {
+  apiType: String!
+  apiVersion: String!
+  app: App!
+  appKey: String!
+  description: String
+  handle: String!
+  id: String!
+  inputQuery: String
+  title: String!
+  useCreationUi: Boolean!
+}
+
+type ShopifyFunctionConnection {
+  edges: [ShopifyFunctionEdge!]!
+  nodes: [ShopifyFunction!]!
+  pageInfo: PageInfo!
+}
+
+type ShopifyFunctionEdge {
+  cursor: String!
+  node: ShopifyFunction!
 }
 
 type StagedMediaUploadTarget {

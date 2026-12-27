@@ -343,6 +343,7 @@ export type CheckoutPageInput = {
 export type CheckoutClient = {
   threeDSecure?: { required: true; challengeOrigin: string; startPath: string };
   methods?: ("card" | "paypal" | "venmo" | "fastlane")[];
+  methodLabels?: Partial<Record<"card" | "paypal" | "venmo", string>>;
   billingAddress?: {
     cardholderName: string; streetAddress: string; extendedAddress: string; locality: string; region: string; postalCode: string; countryCodeAlpha2: string;
   };
@@ -365,6 +366,9 @@ export type CheckoutClient = {
 
 /** The JSON of data-provider-config: exactly these public fields, whatever else a caller's object carries. */
 export const providerConfig = (c: CheckoutClient) => ({ provider: c.provider, live: c.live, locale: c.locale, handle: c.handle, grantPath: c.grantPath, ...(c.methods && { methods: c.methods }),
+  ...(c.provider === "braintree" && c.methodLabels && { methodLabels: {
+    card: c.methodLabels.card, paypal: c.methodLabels.paypal, venmo: c.methodLabels.venmo,
+  } }),
   ...(c.provider === "braintree" && c.threeDSecure && { threeDSecure: c.threeDSecure }),
   ...(c.provider === "braintree" && (c.threeDSecure || c.methods?.includes("fastlane")) && c.billingAddress ? { billingAddress: c.billingAddress } : {}),
   ...(c.provider === "adyen" && c.clientKey ? { clientKey: c.clientKey, environment: c.live ? "live" : "test" } : {}) });

@@ -80,13 +80,14 @@ const subscriptionNode = (r: Row) => {
 };
 
 const ENUM_VALUES = new Set(SHOPIFY_ENUM.map(([value]) => value));
-/**
- * The subscriptions this caller may see: an app's own, or all of the shop's. Only topics the WebhookSubscriptionTopic enum has are listed: a subscription to
- * an Archway topic (made over the REST route) cannot be written in that enum, and the compliance webhooks are an app's configuration, not subscriptions.
- */
-async function visibleSubscriptions(ctx: AdminGraphqlCtx): Promise<Row[]> {
+// GraphQL can represent only its enum. REST also accepts app-owned Archway topics by name.
+function representable(row: Row, rest = false) {
+  return (rest && row.installationId !== null) || ENUM_VALUES.has(topicEnum(row.topic));
+}
+
+async function visibleSubscriptions(ctx: AdminGraphqlCtx, rest: boolean): Promise<Row[]> {
   const rows = await ctx.db.select().from(webhookSubscriptions).where(eq(webhookSubscriptions.orgId, ctx.orgId)).orderBy(asc(webhookSubscriptions.legacyId));
-  return rows.filter((r) => visibleTo(r, ctx.credential.app?.installationId) && ENUM_VALUES.has(topicEnum(r.topic)));
+  return rows.filter((r) => visibleTo(r, ctx.credential.app?.installationId) && representable(r, rest));
 }
 
 /** An app reads its own subscriptions whole (it made them, and each is visible only to it); a staff or agent key sees the address and filter only with the right to read personal data. */
@@ -94,10 +95,10 @@ export const mayReadDestination = (ctx: AdminGraphqlCtx): boolean => ctx.canRead
 
 type SubscriptionInputArgs = { uri?: string | null; format?: string | null; includeFields?: string[] | null; metafieldNamespaces?: string[] | null; metafields?: { namespace?: string | null; key: string }[] | null; filter?: string | null; name?: string | null };
 
-async function matchingSubscriptions(ctx: AdminGraphqlCtx, query?: string | null) {
+async function matchingSubscriptions(ctx: AdminGraphqlCtx, query?: string | null, rest = false) {
   const expression = parseSearchQuery(query);
   const canSeeAddress = mayReadDestination(ctx);
-  const rows = await visibleSubscriptions(ctx);
+  const rows = await visibleSubscriptions(ctx, rest);
   return rows.filter((row) => evalSearch(expression, row, (r, field, op, value, prefix) => {
     switch (field) {
       case "topic": return matchText(r.topic, value, prefix, true) || matchText(topicEnum(r.topic), value, prefix, true);
@@ -118,8 +119,8 @@ export const appQueryResolvers: Record<string, Resolver> = {
     return countResult(matches.length, args);
   },
 
-  webhookSubscriptions: async (_p, args: PageArgs & { query?: string | null; sortKey?: "CREATED_AT" | "ID" | null; topics?: string[] | null; uri?: string | null; format?: string | null }, ctx) => {
-    let rows = await matchingSubscriptions(ctx, args.query);
+  webhookSubscriptions: async (_p, args: PageArgs & { rest?: boolean; query?: string | null; sortKey?: "CREATED_AT" | "ID" | null; topics?: string[] | null; uri?: string | null; format?: string | null }, ctx) => {
+    let rows = await matchingSubscriptions(ctx, args.query, args.rest);
     if (args.format) rows = rows.filter(r => r.format === args.format);
     if (args.sortKey !== "ID") rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
     if (args.topics?.length) { const want = new Set<string | undefined>(args.topics.map((t) => resolveTopic(t))); rows = rows.filter((r) => want.has(r.topic)); }
@@ -128,9 +129,9 @@ export const appQueryResolvers: Record<string, Resolver> = {
     return paginate("WebhookSubscription", rows, (r) => String(r.legacyId), args, subscriptionNode);
   },
 
-  webhookSubscription: async (_p, { id }: { id: string }, ctx) => {
+  webhookSubscription: async (_p, { id, rest }: { id: string; rest?: boolean }, ctx) => {
     const row = await findVisibleSubscription(ctx.db, ctx.orgId, id, ctx.credential.app?.installationId);
-    return row && ENUM_VALUES.has(topicEnum(row.topic)) ? subscriptionNode(row) : null;
+    return row && representable(row, rest) ? subscriptionNode(row) : null;
   },
 };
 

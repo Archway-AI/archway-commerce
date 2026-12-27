@@ -529,6 +529,10 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.function.disable": E("Disable an installed Wasm function.", "POST", "/functions/{functionId}/disable", obj({ id: uuid, expectedVersion: version })),
   "cm.cart_transform.create": E("Activate a deployed cart transform for this app installation.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("functionHandle, blockOnFailure and metafields") })),
   "cm.cart_transform.delete": E("Deactivate a cart transform for this app installation.", "POST", "/admin/api/2026-10/graphql.json", obj({ id: uuid })),
+  "cm.payment_customization.create": E("Register an app payment customization.", "POST", "/admin/api/2026-10/graphql.json", create("PaymentCustomizationInput")),
+  "cm.payment_customization.update": E("Edit an app payment customization.", "POST", "/admin/api/2026-10/graphql.json", update("PaymentCustomizationInput")),
+  "cm.payment_customization.delete": E("Remove an app payment customization.", "POST", "/admin/api/2026-10/graphql.json", remove),
+  "cm.payment_customization.activate": E("Enable or disable payment customizations together.", "POST", "/admin/api/2026-10/graphql.json", obj({ ids: arr(uuid), enabled: bool(), versions: body("Current versions by ID") })),
   // Notification templates.
   "cm.notification.update": E("Update a notification template's Liquid subject, enabled state or structured copy (heading, introText, ctaLabel, footerText: plain text shown in place of the default wording; introText may name {{ name }}, {{ customer.first_name }} and {{ shop.name }}). Editing the email body is not available yet: a body is refused (CUSTOM_BODY_DISABLED) and the default body is sent.", "PATCH", "/notifications/{handle}", obj({ handle: str(), expectedVersion: version, body: body("{ subject?, enabled?, heading?, introText?, ctaLabel?, footerText?, expectedVersion? }") }, ["handle", "body"])),
   "cm.notification.revert": E("Revert a customized notification template back to its default Liquid template.", "POST", "/notifications/{handle}/revert", obj({ handle: str(), expectedVersion: version }, ["handle"])),

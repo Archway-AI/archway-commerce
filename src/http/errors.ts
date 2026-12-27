@@ -49,7 +49,7 @@ const CHECKOUT_STATUS: Record<RefusalReason, ApiErrorStatus> = {
   discount_unavailable: 409,
   in_progress: 409,
   payment_provider: 502,
-  payments_unavailable: 503,
+  payments_unavailable: 503, wallet_unavailable: 409,
   login_required: 403,
   invalid_tip: 400, shipping_option_changed: 409, landed_cost_unavailable: 409,
 };

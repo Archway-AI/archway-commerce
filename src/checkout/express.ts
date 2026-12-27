@@ -214,7 +214,7 @@ export function expressCheckout(
         return error(c, 409, "WALLET_UNAVAILABLE", "Express checkout is unavailable.");
       const rateId = field(body.shippingRateId);
       const read = (tx: Tx) => cartFor(tx, orgId, body, config.countryCode);
-      const selection = { tip: body.tip, tipping: settings.checkout, provider, rateId, captureMethod: config.captureMethod };
+      const selection = { wallet: field(body.wallet), tip: body.tip, tipping: settings.checkout, provider, rateId, captureMethod: config.captureMethod };
       if (action === "quote") {
         const live = ratePortFromSettings(settings, deps.liveRates)
           ? await quoteSnapshotRates(db, orgId, settings, deps.liveRates, await previewCart(db, orgId, read)) : null;
@@ -261,6 +261,7 @@ export function expressCheckout(
       });
     } catch (e) {
       if (e instanceof CheckoutRefused) {
+        if (e.reason === "wallet_unavailable") return error(c, 409, "WALLET_UNAVAILABLE", e.message);
         if (e.reason === "invalid_tip") return error(c, 400, "INVALID_TIP", e.message);
         if (e.reason === "out_of_stock") return error(c, 409, "OUT_OF_STOCK", "Insufficient inventory.");
         if (e.reason === "shipping_option_changed" || e.reason === "landed_cost_unavailable")

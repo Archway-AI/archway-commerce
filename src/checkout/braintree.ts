@@ -13,7 +13,7 @@ import { providerAdapterUrl } from "./asset-names.ts";
 import type { CheckoutClient } from "./checkout-page.ts";
 import { fastlaneDomainsFor, type CheckoutDeps } from "./config.ts";
 import { ensureOrder, settlePayment } from "./orders.ts";
-import { customizedMethods } from "./payment-methods.ts";
+import { braintreeMethods, CHECKOUT_PAYMENT_METHODS } from "./payment-methods.ts";
 import { releaseCheckout } from "./release.ts";
 import { CheckoutRefused, type Created } from "./start.ts";
 import type { CommerceBraintree } from "../payments/braintree-adapter.ts";
@@ -79,18 +79,23 @@ export async function startBraintree(db: Db, deps: CheckoutDeps, checkout: Creat
 }
 
 function paymentPage(token: string, checkout: Created, live: boolean, saved: typeof checkouts.$inferSelect, cards: CardPolicy, fastlane: boolean) {
+  const methods = braintreeMethods(checkout.currency, cards.shopCountry, cards.blocked, checkout.paymentMethods);
   const client: CheckoutClient = {
     provider: "braintree", live, locale: "en", handle: saved.checkoutHandle!,
     grantPath: `/checkouts/cn/${encodeURIComponent(token)}/grant`, adapterSrc: providerAdapterUrl("braintree")!,
-    methods: checkout.currency === "USD" && checkout.shopCountry === "US" ? ["card", "paypal", "venmo"] : ["card", "paypal"],
+    methods,
     cspNonce: randomBytes(24).toString("base64"), amount: fromMinor(checkout.totalMinor, checkout.currency), revision: revisionOf(saved),
   };
-  if (cards.blocked) client.methods = client.methods?.filter(method => method !== "card");
-  client.methods = customizedMethods(client.methods ?? [], checkout.paymentMethods);
-  if (cards.challengeOrigin) client.threeDSecure = {
+  for (const key of methods) {
+    const name = checkout.paymentMethods?.find(method => method.key === key)?.name;
+    if (name && name !== CHECKOUT_PAYMENT_METHODS.find(method => method.key === key)?.name) {
+      (client.methodLabels ??= {})[key] = name;
+    }
+  }
+  if (cards.challengeOrigin && methods.includes("card")) client.threeDSecure = {
     required: true, challengeOrigin: cards.challengeOrigin, startPath: `/checkouts/cn/${encodeURIComponent(token)}/3ds-start`,
   };
-  if (fastlane && !cards.required && !cards.blocked && client.methods.includes("card")) client.methods.push("fastlane");
+  if (fastlane && !cards.required && !cards.blocked && methods.includes("card")) client.methods!.push("fastlane");
   if (client.threeDSecure || client.methods?.includes("fastlane")) {
     const address = cards.billingAddress ?? checkout.deliveryAddress;
     if (address) client.billingAddress = {
@@ -125,7 +130,7 @@ export async function walletCheckout(db: Db, deps: CheckoutDeps, token: string, 
   if (!row?.providerSessionId || !row.totalMinor || row.mode !== "payment" || row.taxMode !== "none" || (row.captureMethod === "automatic" && row.giftCardMinor !== 0n)) throw unavailable();
   const checkout: Created = {
     landedCostMode: row.landedCostMode, landedCostMinor: landedMinor(row),
-    kind: "created", giftCardMinor: row.giftCardMinor, captureMethod: row.captureMethod, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
+    kind: "created", ...(row.paymentMethods && { paymentMethods: row.paymentMethods }), giftCardMinor: row.giftCardMinor, captureMethod: row.captureMethod, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
     tipMinor: row.tipMinor, subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
     discountCodes: row.discountCodes, shipping: Boolean(row.shippingOptions), offer: row.shippingOptions, shipTo: [],
     taxMode: row.taxMode, mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE",

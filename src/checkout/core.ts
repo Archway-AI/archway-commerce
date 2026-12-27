@@ -60,7 +60,7 @@ import type { Created, PrepareOptions, RefusalReason, SnapshotLine, StartResult 
 /** The HTTP status each refusal has on a web front end. Another front end may map the reasons its own way. */
 export const REFUSAL_STATUS: Record<RefusalReason, 400 | 403 | 404 | 409 | 502 | 503> = {
   not_found: 404, empty_cart: 400, cart_completed: 409, unavailable: 409, out_of_stock: 409,
-  discount_unavailable: 409, in_progress: 409, payment_provider: 502, payments_unavailable: 503, login_required: 403, invalid_tip: 400, shipping_option_changed: 409, landed_cost_unavailable: 409,
+  discount_unavailable: 409, in_progress: 409, payment_provider: 502, payments_unavailable: 503, wallet_unavailable: 409, login_required: 403, invalid_tip: 400, shipping_option_changed: 409, landed_cost_unavailable: 409,
 };
 
 export type SessionOutcome =
@@ -96,7 +96,7 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
     const prepared = await prepareCheckout(db, deps, input.token, input.key, {
       tip: input.tip, express: input.express, shipmentRates: parseShipmentRates(input.shippingRates), pickOnPage: deps.checkoutUi !== "hosted",
       braintreeSCA: (deps.braintreeThreeDSecure ?? "off") !== "off",
-      modes: checkoutProviderModes(deps, adyen),
+      modes: checkoutProviderModes(deps, adyen), paypalWallets: deps.paypalWallets,
       ...(deps.paypalPrimary ? { paypalLive: deps.paypal?.live } : deps.adyenPrimary ? { adyenLive: adyen?.live } : deps.hostedCardPrimary ? { hostedCard }
         : deps.braintreePrimary ? { braintreeLive: deps.braintreeLive } : { subscriptionShippingRateId: input.shippingRate || null }),
     });

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUIDv7 } from "node:crypto";
 import { after, before, test } from "node:test";
+import { createApp, installApp } from "../apps/store.ts";
+import { installFunctionInput } from "../functions/admin-input.ts";
+import { shutdownFunctionHost } from "../functions/host.ts";
+import { createPaymentCustomization } from "../functions/payment-customizations.ts";
+import { installFunction } from "../functions/store.ts";
+import { staticOutputWasm } from "../functions/test-support.ts";
 import { adminRoutes } from "../admin/routes.ts";
 import { createKey } from "../governance/keys.ts";
 import { runtimeFor } from "../governance/runtime.ts";
@@ -113,6 +119,38 @@ test("invalid quote codes consume the five-minute discount budget shared with se
   for (let i = 0; i < 30; i++) assert.equal((await send("quote", "INVALID" + i)).status, 409);
   for (const action of ["quote", "session"]) assertThrottled(await send(action, "FIVEOFF"), 300);
   await post("quote", item);
+});
+
+test("customized express checkout refuses a hidden wallet before reserving stock or contacting a provider", async context => {
+  context.after(shutdownFunctionHost);
+  const { shop, post, stripe, item } = await fixture();
+  const { orgId } = shop;
+  const scopes = ["write_payment_customizations"];
+  await withTx(t.db, async tx => {
+    const app = await createApp(tx, orgId, { kind: "custom", title: "Wallet settings", scopes }, "tester");
+    const { installation } = await installApp(tx, orgId, app.id, scopes, { display: "tester", keyId: null }, { merge: false });
+    const operations = [{ paymentMethodHide: {
+      paymentMethodId: "gid://shopify/PaymentCustomizationPaymentMethod/apple_pay", placements: ["ACCELERATED_CHECKOUT"],
+    } }];
+    const fn = await installFunction(tx, orgId, installFunctionInput({
+      appId: app.id, handle: "wallet-config", title: "Wallet config", target: "cart.payment-methods.transform.run",
+      inputQuery: "query { paymentMethods { id placements } }",
+      wasmBase64: Buffer.from(staticOutputWasm(JSON.stringify({ operations }))).toString("base64"),
+    }));
+    await createPaymentCustomization(tx, orgId, { appId: app.id, installationId: installation.id }, {
+      functionId: fn.id, functionHandle: fn.handle, functionVersion: fn.version, title: "Disable Apple Pay", enabled: true,
+    });
+  }, { orgId });
+  for (const path of ["quote", "session"]) {
+    const refused = await post(path, { ...item, wallet: "apple_pay" }, 409);
+    assert.equal(refused.error.code, "WALLET_UNAVAILABLE");
+    assert.equal((await levelOf(t.db, orgId, shop.A.id)).reserved, 0);
+    assert.equal((await t.db.select().from(checkouts).where(eq(checkouts.orgId, orgId))).length, 0);
+    assert.equal(stripe.sessions.size, 0);
+  }
+  const allowed = await post("session", { ...item, wallet: "google_pay" });
+  assert.equal(allowed.provider, "stripe");
+  assert.equal((await levelOf(t.db, orgId, shop.A.id)).reserved, 1);
 });
 
 test("PDP quote rolls back discounts, inventory and cart then session freezes the same price", async () => {

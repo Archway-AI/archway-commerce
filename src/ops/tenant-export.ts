@@ -54,7 +54,7 @@ export const EXPORT_TABLES = [
   "cm__notification_ops_notices", "cm__notification_template_versions", "cm__notification_templates", "cm__order_comments",
   "cm__order_discounts", "cm__order_edit_sessions", "cm__order_edit_tax_payments", "cm__order_edits", "cm__order_gift_cards",
   "cm__order_lines", "cm__order_money_entries", "cm__order_payment_schedules", "cm__order_risk_assessments", "cm__order_shipping_lines", "cm__orders", "cm__packages", "cm__packing_slip_templates",
-  "cm__pages", "cm__payment_accounts", "cm__payment_attempts", "cm__payment_consents", "cm__payment_merchant_accounts",
+  "cm__pages", "cm__payment_accounts", "cm__payment_attempts", "cm__payment_consents", "cm__payment_customizations", "cm__payment_merchant_accounts",
   "cm__payment_routing_fallbacks", "cm__payment_routing_rules",
   "cm__payment_snapshots", "cm__payment_transactions", "cm__payouts", "cm__post_purchase_offers", "cm__privacy_requests", "cm__privacy_settings", "cm__product_option_values",
   "cm__product_options", "cm__product_recommendations", "cm__products", "cm__provider_balance_transactions", "cm__provider_finance_state",

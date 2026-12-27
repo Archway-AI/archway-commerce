@@ -1,6 +1,7 @@
 // Strict validator for Shopify Discount Function outputs (`cart.lines.discounts.generate.run`,
 // `CartLinesDiscountsGenerateRunResult`) and exact BigInt decimal-to-minor-unit conversion.
 import { fractionDigits, inboundGid } from "../format.ts";
+import type { PaymentPlacement } from "../checkout/payment-methods.ts";
 import type { Attribute, FunctionDiscountClass } from "../db/schema.ts";
 import { SHOPIFY_IMAGE_ORIGIN } from "../catalog/shopify-images.ts";
 import { minorAsNumber, multiplyMinor, sumMinor } from "../money/money.ts";
@@ -568,15 +569,25 @@ export function validateDeliveryDiscountOutput(stdout: string): Validated<Valida
   });
 }
 
-// ---- purchase.delivery-customization.run and purchase.payment-customization.run ----
+// ---- Delivery and payment method customizations ----
 
 /** One customization operation on the item named by `ref` (a delivery option handle, or a payment method id). */
 export type CustomizationOperation =
-  | { kind: "hide"; ref: string }
+  | { kind: "hide"; ref: string; placements?: PaymentPlacement[] }
   | { kind: "rename"; ref: string; title: string }
   | { kind: "move"; ref: string; index: number };
 
-type CustomizationShape = { ref: string; title: string; placements?: true };
+type CustomizationShape = {
+  ref: string;
+  title: string;
+  placements?: true;
+  offeredPaymentIds?: ReadonlySet<string>;
+};
+
+const PAYMENT_OPERATIONS = new Map<string, CustomizationOperation["kind"]>([
+  ["paymentMethodHide", "hide"], ["paymentMethodRename", "rename"], ["paymentMethodMove", "move"],
+]);
+const CUSTOMIZATION_KEYS = new Set(["hide", "rename", "move"]);
 
 const MAX_TITLE_LENGTH = 255;
 
@@ -586,25 +597,46 @@ function parseCustomizationOutput(stdout: string, shape: CustomizationShape): Va
     root.operations.map((raw, i): CustomizationOperation => {
       const path = `output.operations[${i}]`;
       const obj = expectObject(raw, path);
-      assertAllowedKeys(obj, new Set(["hide", "rename", "move"]), path);
-      const keys = Object.keys(obj).filter((k) => obj[k] !== undefined && obj[k] !== null);
-      if (keys.length !== 1) fail(`${path} must specify exactly one of "hide", "rename" or "move"`);
-      const kind = keys[0] as CustomizationOperation["kind"];
-      const opPath = `${path}.${kind}`;
-      const op = expectObject(obj[kind], opPath);
+      let key: string;
+      let kind: CustomizationOperation["kind"];
+      if (shape.offeredPaymentIds) {
+        const keys = Object.keys(obj);
+        if (keys.length !== 1) fail(`${path} must specify exactly one payment operation`);
+        key = keys[0];
+        const paymentKind = PAYMENT_OPERATIONS.get(key);
+        if (!paymentKind) fail(`${path} contains unsupported payment operation "${key}"`);
+        kind = paymentKind;
+      } else {
+        assertAllowedKeys(obj, CUSTOMIZATION_KEYS, path);
+        const keys = Object.keys(obj).filter((k) => obj[k] != null);
+        if (keys.length !== 1) fail(`${path} must specify exactly one of "hide", "rename" or "move"`);
+        key = keys[0];
+        kind = key as CustomizationOperation["kind"];
+      }
+      const opPath = `${path}.${key}`;
+      const op = expectObject(obj[key], opPath);
       assertAllowedKeys(op, kind === "hide" ? hideKeys : new Set([shape.ref, kind === "rename" ? shape.title : "index"]), opPath);
       const ref = nonEmptyString(op[shape.ref], `${opPath}.${shape.ref}`);
+      if (shape.offeredPaymentIds && !shape.offeredPaymentIds.has(ref)) fail(`${opPath}.paymentMethodId is not offered`);
       if (kind === "hide") {
-        if (op.placements !== undefined && op.placements !== null) parseNonEmptyStringArray(op.placements, `${opPath}.placements`);
-        return { kind, ref };
+        if (op.placements == null) return { kind, ref };
+        const values = parseNonEmptyStringArray(op.placements, `${opPath}.placements`);
+        if (!shape.offeredPaymentIds) return { kind, ref };
+        const placements = values.map((value): PaymentPlacement => {
+          if (value !== "PAYMENT_METHOD" && value !== "ACCELERATED_CHECKOUT") fail(`${opPath}.placements contains an unknown placement`);
+          return value;
+        });
+        return { kind, ref, placements };
       }
       if (kind === "rename") {
         const title = nonEmptyString(op[shape.title], `${opPath}.${shape.title}`);
+        if (shape.ref === "paymentMethodId" && (!title.isWellFormed() || title.includes("\0"))) fail(`${opPath}.name contains invalid characters`);
         if (title.length > MAX_TITLE_LENGTH) fail(`${opPath}.${shape.title} exceeds maximum length of ${MAX_TITLE_LENGTH} characters`);
         return { kind, ref, title };
       }
       const index = op.index;
       if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) fail(`${opPath}.index must be a non-negative integer`);
+      if (shape.offeredPaymentIds && index > 2147483647) fail(`${opPath}.index exceeds GraphQL Int range`);
       return { kind, ref, index };
     }));
 }
@@ -612,6 +644,10 @@ function parseCustomizationOutput(stdout: string, shape: CustomizationShape): Va
 /** `{ operations: [{ hide: { deliveryOptionHandle } } | { rename: { deliveryOptionHandle, title } } | { move: { deliveryOptionHandle, index } }] }` */
 export const validateDeliveryCustomizationOutput = (stdout: string) =>
   parseCustomizationOutput(stdout, { ref: "deliveryOptionHandle", title: "title" });
+
+/** Only accept operations that the checkout can enforce. Terms and order review require distinct durable workflows. */
+export const validatePaymentMethodsTransformOutput = (stdout: string, offeredPaymentIds: ReadonlySet<string>) =>
+  parseCustomizationOutput(stdout, { ref: "paymentMethodId", title: "name", placements: true, offeredPaymentIds });
 
 /** `{ operations: [{ hide: { paymentMethodId, placements? } } | { rename: { paymentMethodId, name } } | { move: { paymentMethodId, index } }] }` */
 export const validatePaymentCustomizationOutput = (stdout: string) =>
