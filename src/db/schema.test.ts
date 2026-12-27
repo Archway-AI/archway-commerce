@@ -192,6 +192,11 @@ describe("Drizzle models match the migrated catalog", () => {
         await fresh.query("alter table base.cm__orders drop constraint cm_order_total_check");
       }
       await assert.doesNotReject(runMigrationFile(fresh, readFileSync(new URL(file, MIGRATIONS), "utf8")), file);
+      // 0609 reinstates the two-state email check and 0615 replaces the
+      // immutable columns. Restore both additions from 0920 after each replay.
+      if (file === "0609_sms_consent.sql" || file === "0615_consent_rehome.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0920_customer_consent_sources.sql", MIGRATIONS), "utf8"));
+      }
       if (file === "0854_landed_cost_constraints.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0866_checkout_tipping.sql", MIGRATIONS), "utf8"));
       }

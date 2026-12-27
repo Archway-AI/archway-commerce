@@ -603,7 +603,8 @@ before(async () => {
   await ok("free shipping discount", call(owner, "POST", "/discounts", { method: "automatic", title: "Free to CA", kind: "free_shipping", countries: ["CA"], maxShippingMinor: 2000 }));
   const codes = await ok("code discount", call(owner, "POST", "/discounts", { code: "AGENTS", kind: "percentage", percentOff: 5 }));
   await ok("bulk codes", call(owner, "POST", `/discounts/${codes.id}/redeem-codes`, { codes: ["AGENTS-ONE", "AGENTS-TWO"] }));
-  const grace = await ok("customer", call(owner, "POST", `/customers`, { firstName: "Grace", lastName: "Hopper", email: "grace@example.com", phone: "+15550002222", note: "prefers phone calls", tags: ["wholesale buyer"], addresses: [address] }));
+  const grace = await ok("customer", call(owner, "POST", `/customers`, { firstName: "Grace", lastName: "Hopper", email: "grace@example.com", phone: "+15550002222",
+    smsMarketingConsent: { marketingState: "SUBSCRIBED", marketingOptInLevel: "SINGLE_OPT_IN" }, note: "prefers phone calls", tags: ["wholesale buyer"], addresses: [address] }));
   const tryCall = (method: string, path: string, body: unknown) => call(owner, method, path, body).catch(() => undefined);
   // A fulfilment in two steps (partial, then the rest) and a return taken through approve, receive and close, so the topics they emit send the agent a body too.
   {
