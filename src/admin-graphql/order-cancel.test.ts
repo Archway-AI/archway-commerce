@@ -98,7 +98,7 @@ describe("Admin order cancellation", () => {
     assert.equal(w.stripe.refundCalls.length, 0);
   });
 
-  for (const scenario of ["callback first", "lost response", "lost response then confirmed"]) {
+  for (const scenario of ["callback first", "lost response", "lost response then confirmed", "callback during reconciliation"]) {
     test(`authorization settlement keeps the original cancellation after ${scenario}`, async t => {
       const { app, db, pool, shop, orgId, stripe, deps } = await setup(t);
       await seedKey(db, orgId, ADMIN_TOKEN);
@@ -144,7 +144,15 @@ describe("Admin order cancellation", () => {
         const conflict = await send(randomUUID(), true);
         assert.equal(conflict.job, null);
         assert.equal(conflict.orderCancelUserErrors.length, 1);
-        assert.equal((await deliver(app, orgId, event)).status, 200);
+        if (scenario === "callback during reconciliation") {
+          stripe.retrievePaymentIntent = async id => {
+            assert.equal(id, intent.id);
+            assert.equal((await deliver(app, orgId, event)).status, 200);
+            return intent;
+          };
+        } else {
+          assert.equal((await deliver(app, orgId, event)).status, 200);
+        }
         const replay = await send(key, false);
         assert.deepEqual(replay.orderCancelUserErrors, []);
         assert.equal(replay.job.done, true);

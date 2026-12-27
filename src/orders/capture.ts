@@ -27,6 +27,7 @@ export type CaptureDeps = {
 };
 type Request = CaptureDeps & { requestId: string; actor: string; amountMinor?: bigint; cancel?: CancelInput; approval?: CancelApproval };
 type Operation = typeof ops.$inferSelect;
+type Reservation = Operation | { reconcile: Operation } | { settled: OrderRow } | "invalid";
 const call = { retries: 0, timeoutMs: 10000 } as const;
 const keyOf = (o: OrderRow) => and(eq(orders.orgId, o.orgId), eq(orders.id, o.id));
 const conflict = (message: string): never => { throw new WriteError(409, message); };
@@ -272,14 +273,18 @@ async function perform(db: Db, orgId: string, ref: string, request: Request, ope
   const { providerPaymentId: paymentId, ...route } = identity(seen);
   const key = createHash("sha256").update([orgId, operation, operationKey, paymentId].join("/")).digest("hex");
   const expected = capture ? "paid" : "voided";
-  if (seen.financialStatus === expected) {
-    const [completed] = await db.select({ key: ops.operationKey }).from(ops).where(and(eq(ops.orgId, orgId),
+  const confirmed = async (source: Queryable, order: OrderRow) => {
+    if (order.financialStatus !== expected) return false;
+    const [completed] = await source.select({ key: ops.operationKey }).from(ops).where(and(eq(ops.orgId, orgId),
       eq(ops.operationKey, operationKey), eq(ops.requestDigest, key), eq(ops.state, "confirmed")));
-    if (completed) return seen;
-  }
+    return Boolean(completed);
+  };
+  if (await confirmed(db, seen)) return seen;
   const gateway = await gatewayFor(db, seen, request);
-  const reserve = (proof?: Operation) => withTx(db, async tx => {
+  const reserve = (proof?: Operation): Promise<Reservation> => withTx(db, async tx => {
     const order = await lockOrder(tx, orgId, seen.id);
+    // The matching webhook can settle while we wait for the order lock or for a provider read.
+    if (await confirmed(tx, order)) return { settled: order };
     if (request.cancel) await checkCancellation(tx, order, request.approval);
     const now = request.now ?? new Date();
     if (order.financialStatus !== "authorized" || order.status === "cancelled" || cancelReservation(order, now) ||
@@ -343,6 +348,7 @@ async function perform(db: Db, orgId: string, ref: string, request: Request, ope
     reservation = await reserve(reservation.reconcile);
   }
   if (reservation === "invalid") return conflict("DDP quote requires review");
+  if ("settled" in reservation) return reservation.settled;
   if ("reconcile" in reservation) return awaitingConfirmation();
   const dispatch = { key: reservation.requestDigest, paymentId };
   const options = { ...call, attemptFence: reservation.attemptFence };
