@@ -164,6 +164,11 @@ function matchesTender(row: RefundRow, tx: TransactionRow) {
   // Gift and store credits share the request ID with the first card leg. Only their own transaction identifies them.
   if (row.giftTransactionId !== null) return tx.id === row.giftTransactionId;
   if (tx.provider === "gift_card" || tx.provider === "store_credit") return false;
+  if (row.paymentProvider === "paypal" || row.paymentProvider === "braintree") {
+    return tx.provider === row.paymentProvider && row.providerRefundId !== null &&
+      tx.providerObjectId === row.providerRefundId && tx.providerPaymentId === row.providerPaymentId &&
+      tx.providerAccountId === row.providerAccountId && tx.merchantAccountId === row.merchantAccountId;
+  }
   return (row.stripeRefundId !== null && tx.stripeObjectId === row.stripeRefundId) || tx.providerEventId === row.id;
 }
 
@@ -191,7 +196,7 @@ export function refundHistoryAt(rows: RefundRow[], transactions: TransactionRow[
     if (leg) return [{ ...row, status: leg.status }];
     // A reservation without a booked transaction can disappear on immediate rejection.
     // Keep legacy credits with a provider reference but no transaction history.
-    if (!row.giftTransactionId && !row.stripeRefundId && !row.providerRefundId) return [];
+    if (row.writeSeq !== null || (!row.giftTransactionId && !row.stripeRefundId && !row.providerRefundId)) return [];
     return transactions.some(t => matchesTender(row, t)) ? [] : [row];
   });
   return { rows: historical, txRows };
