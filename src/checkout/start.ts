@@ -307,8 +307,8 @@ export async function previewCheckout(db: Db, deps: CheckoutDeps, orgId: string,
 }
 
 /** No gateway, carrier or supersession. The caller owns the transaction and has locked the buyer and cart. */
-export async function prepareStorefrontFree(tx: Tx, orgId: string, token: string, key: string, currency: string) {
-  const result = await prepare(tx, token, sha256(key), new Date(), orgId, undefined, { storefrontFreeCurrency: currency }).catch(mapRefusal);
+export async function prepareStorefrontFree(tx: Tx, orgId: string, token: string, key: string, currency: string, pendingRuns?: PendingFunctionRun[]) {
+  const result = await prepare(tx, token, sha256(key), new Date(), orgId, undefined, { storefrontFreeCurrency: currency }, pendingRuns).catch(mapRefusal);
   if (result.kind !== "created") throw new CheckoutRefused("in_progress", "Review the cart before submitting it again.");
   return result;
 }
@@ -810,8 +810,13 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   }
   const landed = candidate ? await prepareLandedCost(tx, orgId, checkoutId, candidate, inputs.shopCountry, cart.deliveryAddress) : { landedCostMode: null };
   const { priced, taxProvider, taxMode, totalMinor, taxRoute, ddp } = await price(tx, landed);
+  // Validate the final price before consulting any live gateway or merchant route.
+  const storefrontFree = opts.storefrontFreeCurrency !== undefined;
+  if (storefrontFree && (totalMinor !== 0n || shipping || taxMode !== "none")) {
+    throw new CheckoutRefused("payments_unavailable", "Continue in checkout.");
+  }
   const primary = opts.hostedCard?.provider ?? (opts.paypalLive !== undefined ? "paypal" : opts.braintreeLive !== undefined ? "braintree" : opts.adyenLive !== undefined ? "adyen" : "stripe");
-  const live = opts.hostedCard?.live ?? opts.paypalLive ?? opts.braintreeLive ?? opts.adyenLive ?? (policy.hasAccounts || plans.size || deferred ? opts.stripeLivemode ?? paymentsFor(orgId).livemode : false);
+  const live = storefrontFree ? false : opts.hostedCard?.live ?? opts.paypalLive ?? opts.braintreeLive ?? opts.adyenLive ?? (policy.hasAccounts || plans.size || deferred ? opts.stripeLivemode ?? paymentsFor(orgId).livemode : false);
   const fixedPrice = !plans.size && !deferred && !inputs.giftCards.length && !useStoreCredit && taxProvider === "none" && !opts.agentSource;
   const embeddedMarket = ["US", "CA"].includes(inputs.shopCountry) && ["US", "CA"].includes(inputs.destination.country);
   const hasAddress = !shipping || Boolean(cart.deliveryAddress?.address1 && cart.deliveryAddress.city && cart.deliveryAddress.countryCode);
@@ -883,7 +888,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!cart.buyerEmail) throw new CheckoutRefused("unavailable", "Add your email address to the cart before paying.");
     adyenRoute = paymentRoute(unavailable);
     route = { paymentProvider: "adyen", providerAccountId: adyenRoute.accountId, merchantAccountId: adyenRoute.merchantAccountId };
-  } else if (provider === "stripe" && (policy.hasAccounts || plans.size || deferred)) {
+  } else if (!storefrontFree && provider === "stripe" && (policy.hasAccounts || plans.size || deferred)) {
     const unavailable = new CheckoutRefused("payments_unavailable", "Payments are not available for this shop yet.");
     if (!smart && !isPrimaryProviderAllowed("stripe", policy.primaryProvider, false)) throw unavailable;
     stripeRoute = paymentRoute(unavailable);
@@ -901,7 +906,6 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     const selected = stripeRoute ?? braintreeRoute ?? adyenRoute ?? paypalRoute ?? hostedCardRoute;
     if (captureMethod !== "automatic" && (!selected || !opts.canCapture?.(selected, cart.currency))) captureMethod = "automatic";
     if (opts.storefrontFreeCurrency) {
-      if (totalMinor !== 0n || shipping || taxMode !== "none") throw new CheckoutRefused("payments_unavailable", "Continue in checkout.");
       // ensureOrder runs in this transaction. Take its counter lock before reserve takes discount and inventory locks.
       await lockOrderNumberInTx(tx, orgId);
     }

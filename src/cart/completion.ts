@@ -4,6 +4,7 @@ import { pgError } from "../checkout/db-errors.ts";
 import { freeSessionId, placeFreeOrderInTx } from "../checkout/free.ts";
 import { checkoutLink, thanksLink } from "../checkout/origin.ts";
 import { CheckoutRefused, prepareStorefrontFree, previewCart } from "../checkout/start.ts";
+import { recordFunctionRuns, type PendingFunctionRun } from "../functions/apply.ts";
 import type { Ctx } from "../context.ts";
 import { STATUS_LINK_TTL_MS } from "../customer/crypto.ts";
 import { lockFailure, lockHolders } from "../customer/holders.ts";
@@ -101,6 +102,7 @@ export async function submitCompletion(ctx: Ctx, cartId: string, attemptToken: s
   const failed = (error: Issue) => ({
     result: { __typename: "SubmitFailed", checkoutUrl: checkoutLink(base, token, key), errors: [error] }, userErrors: [],
   });
+  const pendingRuns: PendingFunctionRun[] = [];
   try {
     return await withTx(ctx.db, async tx => {
       const cart = await lockedCart(tx, ctx.orgId, credentials);
@@ -110,13 +112,15 @@ export async function submitCompletion(ctx: Ctx, cartId: string, attemptToken: s
       }
       const problem = issue(cart);
       if (problem) return failed(problem);
-      const checkout = await prepareStorefrontFree(tx, ctx.orgId, token, key, cart.currency);
+      const checkout = await prepareStorefrontFree(tx, ctx.orgId, token, key, cart.currency, pendingRuns);
       await placeFreeOrderInTx(tx, checkout);
       await tx.update(carts).set({ completionAttemptSha256: hash }).where(and(eq(carts.orgId, ctx.orgId), eq(carts.id, cart.id)));
       return { result: { __typename: "SubmitSuccess", attemptId, redirectUrl: thanksLink(base, freeSessionId(checkout.checkoutId)) }, userErrors: [] };
     }, { orgId: ctx.orgId });
   } catch (error) {
     return failed(refusal(error));
+  } finally {
+    await recordFunctionRuns(ctx.db, pendingRuns);
   }
 }
 

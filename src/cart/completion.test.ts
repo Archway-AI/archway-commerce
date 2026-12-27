@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { fakeDeps, FakeStripe, levelOf, newCart, seedShop, setTestOnHand, testDatabase, usedCount, type Shop } from "../checkout/test-support.ts";
@@ -219,7 +219,9 @@ describe("Storefront free checkout", () => {
     assert.equal(stripe.sessions.size, 0);
   });
 
-  test("a truly free product needs no discount code and an expired selection places no order", async () => {
+  test("a registered shop needs no gateway for a free product and an expired selection places no order", async () => {
+    await fixture.pool.query(`insert into base.cm__payment_accounts (org_id,payment_provider,id,merchant_ref,live)
+      values ($1,'stripe',$2,'acct_free_test',false)`, [shop.orgId, randomUUID()]);
     const { db } = fixture;
     const { orgId, A } = shop;
     await db.update(variants).set({ priceMinor: 0n, requiresShipping: false }).where(and(eq(variants.orgId, orgId), eq(variants.id, A.id)));
@@ -236,6 +238,8 @@ describe("Storefront free checkout", () => {
     const placed = (await submit(id)).result;
     assert.equal(placed.__typename, "SubmitSuccess");
     assert.equal((await lookup(placed.attemptId)).orderUrl, placed.redirectUrl);
+    const [free] = await checkoutRows(cart.id);
+    assert.deepEqual([free.paymentProvider, free.providerAccountId, free.merchantAccountId], [null, null, null]);
     assert.equal(stripe.sessions.size, 0);
   });
 
