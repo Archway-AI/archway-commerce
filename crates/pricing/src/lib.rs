@@ -16,15 +16,20 @@ mod refund;
 
 use model::{ErrorBody, Output, Request};
 
+// Product and collection IDs are read during pricing but never returned. Only escaped JSON needs a copy.
+#[derive(Default, serde::Deserialize, Hash, Eq, PartialEq)]
+#[serde(transparent)]
+struct TargetId<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
 /// JSON request in, JSON response out.
 pub fn run(input: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&price_output(input)).expect("a response is always serializable")
 }
 
 fn price_output(input: &[u8]) -> Output {
-    match serde_json::from_slice::<Request>(input) {
+    match serde_json::from_slice::<Request<TargetId>>(input) {
         Err(e) => Output::Err { error: ErrorBody { code: "INVALID_REQUEST", message: e.to_string() } },
-        Ok(request) => match engine::price(&request) {
+        Ok(request) => match engine::price_request(&request) {
             Ok(response) => Output::Ok(Box::new(response)),
             Err(f) => Output::Err { error: ErrorBody { code: f.code, message: f.message } },
         },
@@ -131,4 +136,22 @@ unsafe fn respond(ptr: *mut u8, len: usize, operation: fn(&[u8]) -> Vec<u8>) -> 
     framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
     framed.extend_from_slice(&body);
     Box::into_raw(framed.into_boxed_slice()) as *mut u8
+}
+
+#[test]
+fn borrowed_and_escaped_targets_match_owned_request() {
+    let input = r#"{"currency":"USD","now":1,"lines":[
+        {"id":"a","quantity":1,"unit_minor":"100","collection_ids":["plain","quo\u0074e"]}
+    ],"discounts":[
+        {"id":"d","method":"automatic","class":"product","kind":"percentage",
+         "basis_points":5000,"applies_to":"collections","collection_ids":["quote"]}
+    ]}"#;
+    let request: Request<TargetId<'_>> = serde_json::from_str(input).unwrap();
+    let ids = &request.lines[0].collection_ids;
+    assert!(matches!(&ids[0].0, std::borrow::Cow::Borrowed("plain")));
+    assert!(matches!(&ids[1].0, std::borrow::Cow::Owned(s) if s == "quote"));
+    let owned: Request = serde_json::from_value(serde_json::from_str(input).unwrap()).unwrap();
+    let result = engine::price(&owned).unwrap();
+    assert_eq!(result.total_minor, model::Minor(50));
+    assert_eq!(run(input.as_bytes()), serde_json::to_vec(&result).unwrap());
 }

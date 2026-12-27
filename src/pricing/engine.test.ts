@@ -195,3 +195,32 @@ test("collection offers share membership while buy/get units, rounding and exclu
     assert.ok(result.discounts[4].applicable);
   }
 });
+
+test("shared collection matches preserve separate buy and get scopes and later memberships", () => {
+  const common = 'shared"/🧢';
+  const lines = Array.from({ length: 20 }, (_, i) => ({
+    id: String(i), quantity: 2, unitMinor: 500n, giftCard: i === 0, discountable: i !== 1,
+    collectionIds: i % 2 ? [common] : [common, "last", "last"],
+  }));
+  const scope = {
+    method: "automatic", class: "product", appliesTo: "collections", combinesWith: { product: true },
+  } as const;
+  const price = (getIds: string[], padding: string[]) => priceRequest({
+    currency: "USD", now: 1, lines,
+    discounts: [
+      ...["one", "two", "three", "four"].map(id => ({
+        ...scope, id, kind: "percentage" as const, basisPoints: 100, collectionIds: [common, ...padding],
+      })),
+      { ...scope, id: "bundle", kind: "buy_x_get_y", basisPoints: 10000, buyQuantity: 2, getQuantity: 1,
+        collectionIds: [common, ...padding], getAppliesTo: "collections", getCollectionIds: [...getIds, ...padding] },
+    ],
+  });
+  for (const ids of [[common], ["last"], [...Array<string>(250).fill("unused"), "last"]]) {
+    const result = price(ids, []);
+    // Padding every scope beyond the index limit forces an independent scan.
+    assert.deepEqual(result, price(ids, Array<string>(250).fill("unused")));
+    assert.ok(result.discounts.at(-1)?.applicable);
+    assert.deepEqual(result.lines[0].allocations, []);
+    assert.deepEqual(result.lines[1].allocations, []);
+  }
+});

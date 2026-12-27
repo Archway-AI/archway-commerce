@@ -43,18 +43,19 @@ fn yes() -> bool {
 
 // ---- request ------------------------------------------------------------------------------------------------------
 
+/// Native callers own their IDs. The JSON entry points can borrow product and collection IDs until pricing finishes.
 #[derive(Clone, Debug, Deserialize)]
-pub struct Request {
+pub struct Request<Id = String> {
     pub currency: String,
     /// Unix seconds. Sale windows and discount windows are judged against it.
     pub now: i64,
-    pub lines: Vec<Line>,
+    pub lines: Vec<Line<Id>>,
     /// Discount codes the shopper entered, in order.
     #[serde(default)]
     pub codes: Vec<String>,
     /// Every discount that could apply: the codes' definitions and the automatic ones. Definitions of codes nobody entered are ignored.
     #[serde(default)]
-    pub discounts: Vec<Discount>,
+    pub discounts: Vec<Discount<Id>>,
     #[serde(default)]
     pub customer: Customer,
     #[serde(default)]
@@ -77,7 +78,7 @@ pub struct GiftCard {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct Line {
+pub struct Line<Id = String> {
     pub id: String,
     pub quantity: i64,
     /// The list price of one unit.
@@ -85,9 +86,9 @@ pub struct Line {
     #[serde(default)]
     pub compare_at_minor: Option<Minor>,
     #[serde(default)]
-    pub product_id: String,
+    pub product_id: Id,
     #[serde(default)]
-    pub collection_ids: Vec<String>,
+    pub collection_ids: Vec<Id>,
     #[serde(default = "yes")]
     pub requires_shipping: bool,
     #[serde(default)]
@@ -183,7 +184,7 @@ impl Combines {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct Discount {
+pub struct Discount<Id = String> {
     pub id: String,
     #[serde(default)]
     pub title: String,
@@ -204,9 +205,9 @@ pub struct Discount {
     #[serde(default)]
     pub applies_to: Scope,
     #[serde(default)]
-    pub product_ids: Vec<String>,
+    pub product_ids: Vec<Id>,
     #[serde(default)]
-    pub collection_ids: Vec<String>,
+    pub collection_ids: Vec<Id>,
     /// Empty: every customer.
     #[serde(default)]
     pub customer_ids: Vec<String>,
@@ -234,9 +235,9 @@ pub struct Discount {
     #[serde(default)]
     pub get_applies_to: Scope,
     #[serde(default)]
-    pub get_product_ids: Vec<String>,
+    pub get_product_ids: Vec<Id>,
     #[serde(default)]
-    pub get_collection_ids: Vec<String>,
+    pub get_collection_ids: Vec<Id>,
     /// Free shipping: only rates up to this amount are free. `None`: every rate.
     #[serde(default)]
     pub max_shipping_minor: Option<Minor>,

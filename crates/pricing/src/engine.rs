@@ -23,6 +23,7 @@
 use crate::model::*;
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::hash::Hash;
 use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -53,8 +54,8 @@ const CUSTOMER_MISSING: &str = "DISCOUNT_ELIGIBLE_CUSTOMER_MISSING";
 const CUSTOMER_NOT_ELIGIBLE: &str = "DISCOUNT_CUSTOMER_NOT_ELIGIBLE";
 const CUSTOMER_USAGE_LIMIT: &str = "DISCOUNT_CUSTOMER_USAGE_LIMIT_REACHED";
 
-struct L<'a> {
-    src: &'a Line,
+struct L<'a, Id> {
+    src: &'a Line<Id>,
     unit: i128,
     sale: bool,
     qty: i128,
@@ -73,8 +74,8 @@ enum State {
     Applied { amount: i128 },
 }
 
-struct Cand<'a> {
-    def: Option<&'a Discount>,
+struct Cand<'a, Id> {
+    def: Option<&'a Discount<Id>>,
     requested: Option<&'a str>,
     state: State,
     blocks_rival: bool,
@@ -82,8 +83,8 @@ struct Cand<'a> {
     matched_lines: Option<Cow<'a, [usize]>>,
 }
 
-impl<'a> Cand<'a> {
-    fn new(def: Option<&'a Discount>, requested: Option<&'a str>) -> Self {
+impl<'a, Id> Cand<'a, Id> {
+    fn new(def: Option<&'a Discount<Id>>, requested: Option<&'a str>) -> Self {
         Self {
             def, requested, state: State::Rejected(NOT_FOUND), blocks_rival: false,
             shipping_amount: 0, matched_lines: None,
@@ -91,7 +92,7 @@ impl<'a> Cand<'a> {
     }
 }
 
-fn discount_candidates(req: &Request) -> Vec<Cand<'_>> {
+fn discount_candidates<Id>(req: &Request<Id>) -> Vec<Cand<'_, Id>> {
     let mut cands = Vec::new();
     let mut pending = HashMap::new();
     for code in &req.codes {
@@ -120,18 +121,17 @@ fn half_up(numerator: i128, denominator: i128) -> i128 {
 
 /// Membership stays fixed through discount selection, allocation and retries. Balances change.
 /// Repeated collection scopes can share one mapping from collection IDs to eligible lines.
-#[derive(Default)]
-struct DiscountPools<'a> {
+struct DiscountPools<'a, Id> {
     cart_wide: OnceCell<EligibleLines>,
-    collections: Option<HashMap<&'a str, Vec<usize>>>,
+    collections: Option<HashMap<&'a Id, Vec<usize>>>,
 }
 
-impl<'a> DiscountPools<'a> {
+impl<'a, Id: Eq + Hash> DiscountPools<'a, Id> {
     const MIN_SCOPES: usize = 4;
     const MAX_TARGETS: usize = 250;
 
-    fn new(lines: &[L<'a>], cands: &[Cand<'a>]) -> Self {
-        let mut pools = Self::default();
+    fn new(lines: &[L<'a, Id>], cands: &[Cand<'a, Id>]) -> Self {
+        let mut pools = Self { cart_wide: OnceCell::new(), collections: None };
         let scopes = cands.iter().filter_map(|c| c.def)
             .filter(|d| d.active && d.kind != Kind::FreeShipping)
             .flat_map(|d| {
@@ -145,11 +145,15 @@ impl<'a> DiscountPools<'a> {
         if lines.len() < 16 || scopes.clone().take(Self::MIN_SCOPES).count() < Self::MIN_SCOPES {
             return pools;
         }
+        // Test just one candidate. Once a line has an ID shared by every indexed
+        // scope (including buy and get), its remaining IDs cannot add any matches.
+        let common = scopes.clone().next().and_then(|ids| ids.first())
+            .filter(|&id| scopes.clone().all(|ids| ids.contains(id)));
         // Size the lookup by the smaller input. Preselect offer IDs only when that
         // saves space over indexing every collection present in the cart.
         let targets: usize = scopes.clone().map(Vec::len).sum();
         let memberships: usize = lines.iter().map(|line| line.src.collection_ids.len()).sum();
-        let mut collections = HashMap::<&str, Vec<usize>>::with_capacity(targets.min(memberships));
+        let mut collections = HashMap::<&Id, Vec<usize>>::with_capacity(targets.min(memberships));
         if targets < memberships {
             for ids in scopes {
                 for id in ids {
@@ -163,12 +167,15 @@ impl<'a> DiscountPools<'a> {
             }
             for id in &line.src.collection_ids {
                 let indices = if targets < memberships {
-                    collections.get_mut(id.as_str())
+                    collections.get_mut(id)
                 } else {
                     Some(collections.entry(id).or_default())
                 };
                 if let Some(indices) = indices && indices.last() != Some(&i) {
                     indices.push(i);
+                }
+                if common == Some(id) {
+                    break;
                 }
             }
         }
@@ -177,7 +184,7 @@ impl<'a> DiscountPools<'a> {
     }
 
     /// Overlapping targets and duplicate IDs must not duplicate allocations or change rounding order.
-    fn collection_lines(&self, ids: &[String], line_count: usize) -> Option<Vec<usize>> {
+    fn collection_lines(&self, ids: &[Id], line_count: usize) -> Option<Vec<usize>> {
         let collections = self.collections.as_ref()?;
         if ids.len() > Self::MAX_TARGETS {
             return None;
@@ -187,7 +194,7 @@ impl<'a> DiscountPools<'a> {
         }
         let mut matches = vec![false; line_count];
         for id in ids {
-            if let Some(indices) = collections.get(id.as_str()) {
+            if let Some(indices) = collections.get(id) {
                 for &i in indices {
                     matches[i] = true;
                 }
@@ -197,7 +204,9 @@ impl<'a> DiscountPools<'a> {
     }
 }
 
-fn matching_lines(scope: Scope, products: &[String], collections: &[String], lines: &[L], pools: &DiscountPools) -> Vec<usize> {
+fn matching_lines<Id: Eq + Hash>(
+    scope: Scope, products: &[Id], collections: &[Id], lines: &[L<'_, Id>], pools: &DiscountPools<'_, Id>,
+) -> Vec<usize> {
     if scope == Scope::Collections && let Some(indices) = pools.collection_lines(collections, lines.len()) {
         return indices;
     }
@@ -210,11 +219,11 @@ fn matching_lines(scope: Scope, products: &[String], collections: &[String], lin
     let min_lines = if targets.len() >= 64 { 32 } else { 16 };
     let index = (lines.len() >= min_lines && targets.len() >= 16)
         .then(|| targets.iter().collect::<HashSet<_>>());
-    let includes = |id: &String| match &index {
+    let includes = |id: &Id| match &index {
         Some(ids) => ids.contains(id),
         None => targets.contains(id),
     };
-    let eligible = |line: &Line| {
+    let eligible = |line: &Line<Id>| {
         !line.gift_card && line.discountable && match scope {
             Scope::All => true,
             Scope::Products => includes(&line.product_id),
@@ -224,12 +233,12 @@ fn matching_lines(scope: Scope, products: &[String], collections: &[String], lin
     (0..lines.len()).filter(|&i| eligible(lines[i].src)).collect()
 }
 
-fn buy_set(def: &Discount, lines: &[L], pools: &DiscountPools) -> Vec<usize> {
+fn buy_set<Id: Eq + Hash>(def: &Discount<Id>, lines: &[L<'_, Id>], pools: &DiscountPools<'_, Id>) -> Vec<usize> {
     matching_lines(def.applies_to, &def.product_ids, &def.collection_ids, lines, pools)
 }
 
 /// Each non-BXGY stage uses its opening balances, even after an earlier offer allocates a share.
-fn stage_totals(lines: &[L], eligible: impl Iterator<Item = usize>, base: &[i128]) -> (i128, i128) {
+fn stage_totals<Id>(lines: &[L<'_, Id>], eligible: impl Iterator<Item = usize>, base: &[i128]) -> (i128, i128) {
     let (mut value, mut units) = (0, 0);
     for i in eligible {
         let line = &lines[i];
@@ -241,7 +250,7 @@ fn stage_totals(lines: &[L], eligible: impl Iterator<Item = usize>, base: &[i128
     (value, units)
 }
 
-fn minimum_failure(def: &Discount, value: i128, units: i128) -> Option<&'static str> {
+fn minimum_failure<Id>(def: &Discount<Id>, value: i128, units: i128) -> Option<&'static str> {
     if value < def.minimum_subtotal_minor.map_or(0, |m| m.0 as i128) {
         return Some(NOT_IN_RANGE);
     }
@@ -252,7 +261,9 @@ fn minimum_failure(def: &Discount, value: i128, units: i128) -> Option<&'static 
 }
 
 /// Buy X get Y: the free units come off the cheapest eligible "get" units first. Returns the amount taken off each line.
-fn buy_x_get_y(def: &Discount, lines: &[L], buy: &[usize], pools: &DiscountPools) -> Vec<(usize, i128, i128)> {
+fn buy_x_get_y<Id: Eq + Hash>(
+    def: &Discount<Id>, lines: &[L<'_, Id>], buy: &[usize], pools: &DiscountPools<'_, Id>,
+) -> Vec<(usize, i128, i128)> {
     let (x, y) = (def.buy_quantity as i128, def.get_quantity as i128);
     if x < 1 || y < 1 {
         return vec![];
@@ -284,7 +295,7 @@ fn buy_x_get_y(def: &Discount, lines: &[L], buy: &[usize], pools: &DiscountPools
 }
 
 /// Shares `amount` across `lines` in proportion to what each still costs. Cumulative rounding keeps the shares exact.
-fn allocate(lines: &mut [L], eligible: &[usize], amount: i128, whole: i128, cand: usize) {
+fn allocate<Id>(lines: &mut [L<'_, Id>], eligible: &[usize], amount: i128, whole: i128, cand: usize) {
     // amount and running are bounded by whole. When whole fits in 32 bits,
     // the product fits in 64 and Wasm can divide it in one instruction.
     let narrow = whole <= u32::MAX as i128;
@@ -403,7 +414,7 @@ fn in_window(now: i64, starts: Option<i64>, ends: Option<i64>) -> bool {
 
 /// A conflict needs just one earlier discount that refuses this class or belongs to a class
 /// the candidate refuses. While that discount stays, the rival cannot join even if others fail.
-fn select_discounts(cands: &mut [Cand], ranked: &[usize], chosen: &mut Vec<usize>) {
+fn select_discounts<Id>(cands: &mut [Cand<'_, Id>], ranked: &[usize], chosen: &mut Vec<usize>) {
     chosen.clear();
     const CLASSES: [Class; 3] = [Class::Product, Class::Order, Class::Shipping];
     let mut member_by_class = [None::<usize>; CLASSES.len()];
@@ -432,7 +443,9 @@ fn select_discounts(cands: &mut [Cand], ranked: &[usize], chosen: &mut Vec<usize
 }
 
 /// A failed minimum changes no balances. Only retry when removing the discount could admit a rival.
-fn try_apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize], pools: &DiscountPools) -> bool {
+fn try_apply_discounts<Id: Eq + Hash>(
+    lines: &mut [L<'_, Id>], cands: &mut [Cand<'_, Id>], chosen: &[usize], pools: &DiscountPools<'_, Id>,
+) -> bool {
     let mut stage = None;
     let mut base = Vec::new();
     let mut cart_totals = None;
@@ -522,6 +535,10 @@ fn try_apply_discounts(lines: &mut [L], cands: &mut [Cand], chosen: &[usize], po
 }
 
 pub fn price(req: &Request) -> R<Response> {
+    price_request(req)
+}
+
+pub(crate) fn price_request<Id: Eq + Hash>(req: &Request<Id>) -> R<Response> {
     if req.currency.len() != 3 || !req.currency.bytes().all(|b| b.is_ascii_uppercase()) {
         return fail("INVALID_REQUEST", "currency must be three uppercase letters");
     }
@@ -749,7 +766,7 @@ pub fn price(req: &Request) -> R<Response> {
     })
 }
 
-fn present(c: &Cand) -> DiscountResult {
+fn present<Id>(c: &Cand<'_, Id>) -> DiscountResult {
     let (applicable, reason, amount) = match c.state {
         State::Applied { amount } => (true, None, amount),
         State::Rejected(reason) | State::FailedMinimum(reason) => (false, Some(reason), 0),
@@ -790,7 +807,7 @@ fn present(c: &Cand) -> DiscountResult {
 }
 
 /// A discount that lists countries applies only to a destination among them, so never where the destination country is unknown.
-fn covers_destination(def: &Discount, destination: Option<&Destination>) -> bool {
+fn covers_destination<Id>(def: &Discount<Id>, destination: Option<&Destination>) -> bool {
     let Some(countries) = def.countries.as_ref().filter(|c| !c.is_empty()) else { return true };
     let country = destination.map(|d| d.country.to_uppercase()).unwrap_or_default();
     !country.is_empty() && countries.iter().any(|c| c.to_uppercase() == country)
@@ -803,7 +820,7 @@ struct EligibleLines {
 }
 
 impl EligibleLines {
-    fn new(def: &Discount, lines: &[L], pools: &DiscountPools) -> Self {
+    fn new<Id: Eq + Hash>(def: &Discount<Id>, lines: &[L<'_, Id>], pools: &DiscountPools<'_, Id>) -> Self {
         let indices = buy_set(def, lines, pools);
         let subtotal = indices.iter().map(|&i| lines[i].subtotal).sum();
         let quantity = indices.iter().map(|&i| lines[i].qty).sum();
@@ -812,9 +829,9 @@ impl EligibleLines {
 }
 
 /// Whether one discount could apply to these lines on its own, and what it would save.
-fn judge<'a>(
-    cand: &mut Cand<'a>, req: &Request, lines: &[L], subtotal: i128,
-    shipping_quantity: Option<i128>, cheapest_shipping: i128, pools: &'a DiscountPools,
+fn judge<'a, Id: Eq + Hash>(
+    cand: &mut Cand<'a, Id>, req: &Request<Id>, lines: &[L<'_, Id>], subtotal: i128,
+    shipping_quantity: Option<i128>, cheapest_shipping: i128, pools: &'a DiscountPools<'_, Id>,
 ) -> R<State> {
     let reject = |reason| Ok(State::Rejected(reason));
     let Some(def) = cand.def else { return reject(NOT_FOUND) };
