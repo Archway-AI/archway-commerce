@@ -8,6 +8,10 @@ import { Popover, PopoverContent, PopoverTrigger } from "./popover.tsx";
 
 export type ComboboxOption = { value: string; label: string; hint?: string | undefined };
 
+function optionLabel(wrap: boolean) {
+  return wrap ? "min-w-0 whitespace-normal wrap-anywhere" : "min-w-0 truncate";
+}
+
 function useComboboxSearch(onSearch?: (query: string) => void) {
   const [query, setQuery] = useState("");
   function search(next: string) {
@@ -27,6 +31,7 @@ export function Combobox({
   placeholder = "Select...",
   searchPlaceholder = "Search...",
   onSearch,
+  wrapLabels = false,
   emptyText = "No matches",
   allowCustom = false,
   allowClear = false,
@@ -41,6 +46,7 @@ export function Combobox({
   placeholder?: string | undefined;
   searchPlaceholder?: string | undefined;
   onSearch?: (query: string) => void;
+  wrapLabels?: boolean;
   emptyText?: string | undefined;
   allowCustom?: boolean | undefined;
   allowClear?: boolean | undefined;
@@ -80,10 +86,11 @@ export function Combobox({
           disabled={disabled}
           className={cn(
             "flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-left text-[13px] text-fg transition-colors outline-none focus-visible:border-fg focus-visible:ring-2 focus-visible:ring-focus/25 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
+            wrapLabels && "h-auto min-h-8",
             className,
           )}
         >
-          <span className={cn("min-w-0 truncate", !currentLabel && "text-dim")}>
+          <span className={cn(optionLabel(wrapLabels), !currentLabel && "text-dim")}>
             {currentLabel || placeholder}
           </span>
           <ChevronsUpDown className="size-3.5 shrink-0 text-muted" aria-hidden />
@@ -132,7 +139,7 @@ export function Combobox({
                   active && "bg-surface-strong font-medium",
                 )}
               >
-                <span className="min-w-0 truncate">
+                <span className={optionLabel(wrapLabels)}>
                   {opt.label}
                   {opt.hint && <span className="ml-1.5 text-xs text-muted">{opt.hint}</span>}
                 </span>
@@ -168,6 +175,7 @@ export function MultiCombobox({
   placeholder = "Search collections",
   emptyText = "No collections found",
   onSearch,
+  wrapLabels = false,
   disabled = false,
 }: {
   id?: string | undefined;
@@ -175,6 +183,7 @@ export function MultiCombobox({
   values: readonly string[];
   emptyText?: string;
   onSearch?: (query: string) => void;
+  wrapLabels?: boolean;
   onChange: (next: string[]) => void;
   options: readonly ComboboxOption[];
   placeholder?: string | undefined;
@@ -244,7 +253,7 @@ export function MultiCombobox({
                     active && "bg-surface-strong font-medium",
                   )}
                 >
-                  <span className="min-w-0 truncate">{opt.label}</span>
+                  <span className={optionLabel(wrapLabels)}>{opt.label}</span>
                   {active && <Check className="size-3.5 shrink-0 text-fg" aria-hidden />}
                 </button>
               );
@@ -258,9 +267,9 @@ export function MultiCombobox({
           {values.map((val) => {
             const label = options.find((o) => o.value === val)?.label ?? val;
             return (
-              <li key={val}>
-                <Badge variant="neutral" className="pr-1">
-                  <span>{label}</span>
+              <li key={val} className={wrapLabels ? "max-w-full" : undefined}>
+                <Badge variant="neutral" className={cn("pr-1", wrapLabels && "max-w-full whitespace-normal rounded-md")}>
+                  <span className={wrapLabels ? optionLabel(true) : undefined}>{label}</span>
                   <button
                     type="button"
                     aria-label={`Remove ${label}`}

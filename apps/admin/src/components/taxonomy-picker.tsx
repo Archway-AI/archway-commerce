@@ -60,6 +60,7 @@ export function TaxonomyPicker(props: Props) {
   const common = {
     id: props.id,
     disabled: props.disabled,
+    wrapLabels: true,
     onSearch: (value: string) => setQuery(value.trim()),
     options: Array.from(labels, ([value, label]) => ({ value, label })),
     emptyText: failed ? "Could not load categories. Try another search." : "No categories found",
