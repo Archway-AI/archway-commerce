@@ -45,6 +45,7 @@ export function isAppMetafield(field: { namespace: string; appId?: string | null
 export type MetafieldDefinitionView = {
   appId?: string | null;
   categoryIds?: string[];
+  standardTemplateId?: string | null;
   id: string;
   gid: string;
   version: number;
@@ -61,6 +62,12 @@ export type MetafieldDefinitionView = {
   metafieldsCount: number;
   access: { admin: string; storefront: string };
   capabilities: { uniqueValues: { enabled: boolean } };
+};
+
+export type StandardMetafieldTemplateView = Pick<MetafieldDefinitionView, "id" | "name" | "description" | "namespace" | "key" | "type" | "validations"> & {
+  ownerTypes: readonly string[];
+  activated: boolean;
+  existingDefinitionId: string | null;
 };
 
 export type FieldDefinitionView = { key: string; name: string; type: string; description?: string | null; required?: boolean; validations?: { name: string; value: string }[] };

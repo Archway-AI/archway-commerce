@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { LoadError, settingsSession } from "../../../../../../components/settings-gate.tsx";
-import { EmptyNote, SectionCard, SettingsFrame, primaryButton } from "../../../../../../components/settings-screen.tsx";
+import { EmptyNote, Pill, SectionCard, SettingsFrame, primaryButton } from "../../../../../../components/settings-screen.tsx";
 import { DefinitionFilters, filterDefinitions, type DefinitionQuery } from "../../definition-filters.tsx";
 import { DefinitionRowActions } from "../../definition-actions.tsx";
 import { canWrite } from "../../../../../../lib/staff-roles.ts";
@@ -54,13 +54,14 @@ export default async function MetafieldDefinitionsPage({ params, searchParams }:
                   <tr key={d.id}>
                     <td className="py-2.5 pr-3">
                       <Link href={`/settings/custom-data/metafields/${owner.slug}/${d.id}`} className="font-medium text-fg underline-offset-4 hover:underline">{d.name}</Link>
+                      {d.standardTemplateId && <span className="ml-2"><Pill>Standard</Pill></span>}
                       {d.categoryIds?.length ? <span className="block text-xs text-muted">{d.categoryIds.length === 1 ? "1 category" : `${d.categoryIds.length} categories`}</span> : null}
                       {d.pinnedPosition !== null && <span className="sr-only"> Pinned</span>}
                       <span className="block text-xs text-muted sm:hidden">{typeLabel(d.type)}</span>
                     </td>
                     <td className="hidden py-2.5 pr-3 text-muted sm:table-cell">{typeLabel(d.type)}</td>
                     <td className="py-2.5 pr-3 text-muted">{usedIn(owner, d.metafieldsCount)}</td>
-                    <td className="py-2.5 text-right">{editable && !isAppMetafield(d) && <DefinitionRowActions id={d.id} version={d.version} name={d.name} pinned={d.pinnedPosition !== null} canPin={owner.type !== "SHOP"} />}</td>
+                    <td className="py-2.5 text-right">{editable && !isAppMetafield(d) && d.access?.admin === "MERCHANT_READ_WRITE" && <DefinitionRowActions id={d.id} version={d.version} name={d.name} pinned={d.pinnedPosition !== null} canPin={owner.type !== "SHOP"} />}</td>
                   </tr>
                 ))}
               </tbody>

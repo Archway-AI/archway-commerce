@@ -23,7 +23,7 @@ export default async function MetafieldDefinitionPage({ params }: { params: Prom
   if (res.data.ownerType !== owner.type) notFound();
   const { role, scopes } = gate.session.principal;
   return (
-    <SettingsFrame title={res.data.name} subtitle={`${res.data.namespace}.${res.data.key}`} back={back}>
+    <SettingsFrame title={res.data.name} subtitle={res.data.standardTemplateId ? undefined : `${res.data.namespace}.${res.data.key}`} back={back}>
       <MetafieldDefinitionForm owner={owner} initial={res.data} editable={canWrite(role, scopes, "write_settings", true)} />
     </SettingsFrame>
   );
