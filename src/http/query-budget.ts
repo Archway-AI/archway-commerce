@@ -29,9 +29,10 @@ export const MAX_STOREFRONT_NODES = 2_000_000;
 /**
  * The most values the lists of one answer may hold, counted as the query runs (countListValues). The estimate sizes a connection by `first`, but a list
  * that is not one counts once however many objects it returns. Storefront keeps its runtime list limit at one million values even though the static
- * estimate allows more nodes. An Admin or Customer Account object costs more memory to build, and their cost caps are far smaller.
+ * estimate allows more nodes. Admin 2026-10 full schema introspection returns ~307k values while 300x-aliased introspection returns ~1.19M, so Admin
+ * allows 500k and Customer Account stays at 250k.
  */
-export const MAX_LIST_VALUES = { storefront: MAX_NODES, admin: 250_000, customer: 250_000 } as const;
+export const MAX_LIST_VALUES = { storefront: MAX_NODES, admin: 500_000, customer: 250_000 } as const;
 export const MAX_BODY_BYTES = 100_000;
 /**
  * Admin writes: 10 MiB, the largest request payload Shopify documents (`metafieldsSet`: "maximum total request payload size of 10MB",

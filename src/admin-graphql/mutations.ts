@@ -1049,8 +1049,8 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     try {
       if (!prior) {
         const asked = parseStoredRefundParams(params);
-        await checkRefund(ctx.db, ctx.orgId, asked);
         await refuseReplacementCard(ctx.db, ctx.orgId, asked, ctx.canReadPii, true);
+        await checkRefund(ctx.db, ctx.orgId, asked);
       }
     } catch (error) {
       if (error instanceof RefundError && error.userErrors?.length) {

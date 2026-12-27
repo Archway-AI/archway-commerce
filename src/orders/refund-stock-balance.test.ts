@@ -76,7 +76,7 @@ test('the return detail reflects a settled direct refund for the received item',
   const { return: received } = await world.ok('POST', `${path}/returns`, { returnLineItems: [{ lineItemId: id, quantity: 1 }] }, 201);
   await world.ok('POST', `/returns/${received.id}/approve`, {});
   await world.ok('POST', `/returns/${received.id}/receive`, { expectedVersion: 2, returnLineItems: [{ returnLineItemId: received.returnLineItems[0].id, quantity: 1 }] });
-  const refund = await world.ok('POST', `${path}/refunds`, { refundLineItems: [{ lineItemId: id, quantity: 1, restockType: 'RETURN' }] }, 201);
+  const refund = await world.ok('POST', `${path}/refunds`, { refundLineItems: [{ lineItemId: id, quantity: 1, restockType: 'NO_RESTOCK' }] }, 201);
   assert.equal(refund.refund.status, 'succeeded');
   assert.equal(refund.refund.amountMinor, 1000);
   const detail = await world.ok('GET', `/returns/${received.id}`, undefined);

@@ -96,18 +96,24 @@ describe("a shop that sells in one market", () => {
   });
   after(async () => { await w.done(); });
 
-  test("is offered every country of the zone, as before", async () => {
-    for (const country of [null, "US", "CA"]) {
+  test("offers only the active market's assigned country, and refuses an unassigned country at checkout", async () => {
+    for (const country of [null, "US"]) {
       const { session } = await startCheckout(w, await cart(w, country));
-      assert.deepEqual(session.params.shipping_address_collection?.allowed_countries, ["US", "CA"], `storefront ${country}`);
+      assert.deepEqual(session.params.shipping_address_collection?.allowed_countries, ["US"], `storefront ${country}`);
     }
+    const made = await cart(w, "CA");
+    const sessions = w.stripe.sessions.size;
+    const res = await w.app.request(`/checkout/${made.credentials.token}?key=${made.credentials.key}`);
+    assert.equal(res.status, 409);
+    assert.match(await res.text(), /Choose a country served by this shop/);
+    assert.equal(w.stripe.sessions.size, sessions);
   });
 });
 
 describe("a zone with no country in the checkout's market", () => {
   let w: MarketWorld;
   before(async () => {
-    // A shop based in Canada whose primary market is the United States: a cart with no country is priced in the United States and ships to Canada.
+    // A shop with a Canada-only shipping zone and a cart priced in the United States market.
     w = await marketWorld("zonemkt0");
     await w.db.update(shops).set({ country: "CA" }).where(eq(shops.orgId, w.shop.orgId));
     const zoneId = randomUUIDv7();
@@ -117,11 +123,11 @@ describe("a zone with no country in the checkout's market", () => {
   after(async () => { await w.done(); });
 
   test("refuses the checkout as a destination it does not ship to, offering Stripe nothing", async () => {
-    const made = await cart(w, null);
+    const made = await cart(w, "US");
     const sessions = w.stripe.sessions.size;
     const res = await w.app.request(`/checkout/${made.credentials.token}?key=${made.credentials.key}`);
     assert.equal(res.status, 409);
-    assert.match(await res.text(), /We do not ship to CA/);
+    assert.match(await res.text(), /We do not ship to US/);
     assert.equal(w.stripe.sessions.size, sessions);
   });
 });
@@ -202,10 +208,16 @@ describe("a one-market shop with a configured list and no zones", () => {
   });
   after(async () => { await w.done(); });
 
-  test("is offered the whole configured list, as before", async () => {
-    for (const country of [null, "US", "CA"]) {
+  test("offers only the active market's assigned country, and refuses an unassigned country at checkout", async () => {
+    for (const country of [null, "US"]) {
       const { session } = await startCheckout(w, await cart(w, country));
-      assert.deepEqual(session.params.shipping_address_collection?.allowed_countries, ["US", "CA"], `storefront ${country}`);
+      assert.deepEqual(session.params.shipping_address_collection?.allowed_countries, ["US"], `storefront ${country}`);
     }
+    const made = await cart(w, "CA");
+    const sessions = w.stripe.sessions.size;
+    const res = await w.app.request(`/checkout/${made.credentials.token}?key=${made.credentials.key}`);
+    assert.equal(res.status, 409);
+    assert.match(await res.text(), /Choose a country served by this shop/);
+    assert.equal(w.stripe.sessions.size, sessions);
   });
 });

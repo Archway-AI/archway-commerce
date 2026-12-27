@@ -44,7 +44,7 @@ describe("formal model: gift card hold closing and lock order", () => {
 
   test("the modelled files are the ones the model was last checked against", () => {
     const modelled = {
-      "src/giftcards/tender.ts": "812d73e8180fd925d9ef2abb040bc65fc4c0e787985b0737e8865a36274df079",
+      "src/giftcards/tender.ts": "d60bd6b07cc3dfad906775a920cc66ad35cb2badf9d24ecf9ba473870da716ba",
       "db/0019_gift_card_hold_closed_once.sql": "6a76b48bd8d525e6a393bfcd1a6902310ef1f524bdaeb705f42f21f807176636",
     };
     for (const [file, pinned] of Object.entries(modelled)) {

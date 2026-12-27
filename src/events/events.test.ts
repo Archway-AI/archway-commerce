@@ -8,7 +8,8 @@ import type { MockShop } from "../content/test-support.ts";
 import { createKey } from "../governance/keys.ts";
 import { shopDomainOf } from "../shop/domain.ts";
 import { EVENT_CATALOGUE, TOPICS, topicEnum, topicFrom } from "./catalogue.ts";
-import { PERSON_ONLY } from "./manifest.ts";
+import { isOperatorAction, PERSON_ONLY } from "./manifest.ts";
+import type { ActionName } from "../governance/actions.ts";
 import { moduleTopics } from "../modules/registry.ts";
 import { problems } from "./schema.ts";
 import { deliverWebhooks, fanOut, MAX_ATTEMPTS, pickFields, RETRY_DELAYS_MS, RETRY_WINDOW_MS, retryDelayMs, settleWebhookDeliveries, signingSecret } from "./webhooks.ts";
@@ -424,7 +425,7 @@ describe("the catalogue against the payloads real writes queue", () => {
     const restricted = [...PERSON_ONLY];
     const names: string[] = actions.json.actions.map((action: Json) => action.name);
     for (const name of restricted) assert.ok(names.includes(name), name);
-    assert.deepEqual(op.json.writes.map((write: Json) => write.action).sort(), names.filter((name) => !restricted.includes(name)).sort());
+    assert.deepEqual(op.json.writes.map((write: Json) => write.action).sort(), names.filter((name) => isOperatorAction(name as ActionName)).sort());
     assert.equal((await s.admin("GET", "/manifest/operator", undefined, null)).status, 401);
   });
 

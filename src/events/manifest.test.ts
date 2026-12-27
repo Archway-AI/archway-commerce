@@ -5,7 +5,7 @@ import { ACTIONS } from "../governance/actions.ts";
 import { DEFAULT_RULES } from "../governance/policy.ts";
 import { stubConnectors } from "../connectors/index.ts";
 import { createApp, createShopApp, opsDepsFromEnv } from "../server.ts";
-import { ACTION_ENTRIES, actionManifest, actionPath, operatorManifest, PERSON_ONLY } from "./manifest.ts";
+import { ACTION_ENTRIES, actionManifest, actionPath, isOperatorAction, operatorManifest, PERSON_ONLY } from "./manifest.ts";
 
 test("every governed action is in the manifest, and the manifest lists no other", () => {
   assert.deepEqual(Object.keys(ACTION_ENTRIES).sort(), Object.keys(ACTIONS).sort());
@@ -64,7 +64,8 @@ test("a price change and a scheduled price say what their size is measured in", 
 
 test("the operator manifest is the same actions as tools, with the outcome an agent gets", () => {
   const op = operatorManifest("/admin/v1/orgs/:orgId");
-  assert.equal(op.writes.length, Object.keys(ACTIONS).length - PERSON_ONLY.size, "every action is a tool except the ones only a person asks for");
+  const expected = (Object.keys(ACTIONS) as (keyof typeof ACTIONS)[]).filter(isOperatorAction).sort();
+  assert.deepEqual(op.writes.map((w) => w.action).sort(), expected, "every non-person-only REST org action is an operator tool");
   assert.ok(!op.writes.some((w) => PERSON_ONLY.has(w.action)));
   const tools = new Set(op.writes.map((w) => w.tool));
   assert.equal(tools.size, op.writes.length, "tool names are unique");

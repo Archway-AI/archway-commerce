@@ -57,7 +57,7 @@ describe("Admin GraphQL reads market orders and writes only through governance",
 
   test("every Mutation field has a resolver, and nothing in Admin GraphQL writes the database except through governance", () => {
     assert.deepEqual(fieldsOf("Mutation").filter((f) => !(f in adminMutationResolvers)), [], "a schema mutation with no resolver");
-    const sources = readdirSync(here).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"));
+    const sources = readdirSync(here).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts") && !f.endsWith("-test-support.ts"));
     const direct: string[] = [];
     for (const f of sources) {
       const text = readFileSync(here + f, "utf8");

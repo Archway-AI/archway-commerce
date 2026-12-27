@@ -96,7 +96,7 @@ describe("customer edge cases", () => {
     assert.equal(after.acceptsMarketing, false);
     const ledger = await t.db.select().from(customerConsents).where(eq(customerConsents.customerId, customer.id));
     assert.deepEqual(ledger.map((r) => r.state), ["subscribed"]);
-    assert.deepEqual(Object.keys(ledger[0]).sort(), ["channel", "consentedAt", "customerId", "id", "optInLevel", "orgId", "source", "state"], "the ledger row has no personal field");
+    assert.deepEqual(Object.keys(ledger[0]).sort(), ["channel", "consentedAt", "customerId", "id", "optInLevel", "orgId", "source", "sourceLocationId", "state"], "the ledger row has no personal field");
     const again = await signIn(c, client, "erase-consent@example.com");
     assert.equal((await query(c, again.tokens.access_token, ME)).json.data.customer.emailAddress.marketingState, "NOT_SUBSCRIBED");
   });

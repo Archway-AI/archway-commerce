@@ -74,16 +74,16 @@ function orderFilter(ctx: AdminGraphqlCtx, query?: string | null, customerId?: s
 
   const since = ordersCutoff(ctx.credential);
   const scope = and(eq(orders.orgId, ctx.orgId), since ? gte(orders.createdAt, since) : undefined) as SQL;
-  const filter = and(scope, customerId === undefined ? undefined : eq(orders.customerId, customerId), search);
-  return { scope, filter };
+  const predicate = and(customerId === undefined ? undefined : eq(orders.customerId, customerId), search);
+  return { scope, predicate, filter: and(scope, predicate) };
 }
 
 export async function orderPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (order: typeof orders.$inferSelect) => N, customerId?: string) {
-  const { scope, filter } = orderFilter(ctx, args.query, customerId);
+  const { scope, predicate } = orderFilter(ctx, args.query, customerId);
   // TOTAL_PRICE is the total each order shows (totalPriceSet): an imported order's holds the fees its returns kept. A shop with none keeps the stored total.
   const sort = args.sortKey === "TOTAL_PRICE" && await keptReturnFees(ctx.db, ctx.orgId) ? { columns: [shopifyTotalSql(orders), orders.number] } as PageSort
     : orderSort[args.sortKey ?? ""] ?? { columns: [atMillisecond(orders.createdAt), orders.number], descending: true };
-  return paginateInSql(ctx.db, orders, "Order", scope, filter, sort, args, map);
+  return paginateInSql(ctx.db, orders, "Order", scope, predicate, sort, args, map);
 }
 
 const inventoryTotal = sql`(
@@ -132,7 +132,7 @@ function productFilter(ctx: AdminGraphqlCtx, query?: string | null) {
     matchingVariant(variants.sku, value, prefix, false),
   ));
 
-  return and(eq(products.orgId, ctx.orgId), search);
+  return search;
 }
 
 export function productPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (product: typeof products.$inferSelect) => N, publication?: SQL) {
@@ -163,7 +163,7 @@ function customerFilter(ctx: AdminGraphqlCtx, query?: string | null) {
     pii(anyTextMatches([customers.email, customers.firstName, customers.lastName, customers.phone], value, prefix)),
   ));
 
-  return and(eq(customers.orgId, ctx.orgId), search);
+  return search;
 }
 
 export function customerPage<N>(ctx: AdminGraphqlCtx, args: SearchPageArgs, map: (customer: typeof customers.$inferSelect) => N) {
@@ -207,7 +207,7 @@ function variantFilter(ctx: AdminGraphqlCtx, query?: string | null) {
     anyTextMatches([variants.title, variants.sku, variants.barcode], value, prefix),
     parent(textMatches(products.title, value, prefix)),
   ));
-  return and(eq(variants.orgId, ctx.orgId), search);
+  return search;
 }
 
 const variantSort: Record<string, SQLWrapper> = {
@@ -225,8 +225,8 @@ function unsupported(message: string): never {
 }
 
 export function variantPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { parentQuery?: string }) {
-  const filter = args.parentQuery == null ? variantFilter(ctx, args.query) : and(eq(variants.orgId, ctx.orgId),
-    sql`exists (select 1 from ${products} where ${parentProduct} and ${productFilter(ctx, args.parentQuery)})`);
+  const filter = args.parentQuery == null ? variantFilter(ctx, args.query) :
+    sql`exists (select 1 from ${products} where ${parentProduct} and ${and(eq(products.orgId, ctx.orgId), productFilter(ctx, args.parentQuery))})`;
   const column = variantSort[args.sortKey ?? ""];
   if (args.sortKey && args.sortKey !== "ID" && !column) unsupported(`Unsupported variant sort key: ${args.sortKey}.`);
   const sort: PageSort = { columns: column ? [column, variants.legacyId] : [variants.legacyId] };
@@ -251,9 +251,9 @@ export function countResult(count: number, args: CountArgs) {
 export async function resourceCount(ctx: AdminGraphqlCtx, resource: "products" | "variants" | "customers" | "orders", args: CountArgs, publication?: SQL) {
   const table = { products, variants, customers, orders }[resource];
   const filter = resource === "orders" ? orderFilter(ctx, args.query).filter
-    : resource === "products" ? and(productFilter(ctx, args.query), publication)
-    : resource === "variants" ? variantFilter(ctx, args.query)
-    : customerFilter(ctx, args.query);
+    : resource === "products" ? and(eq(products.orgId, ctx.orgId), productFilter(ctx, args.query), publication)
+    : resource === "variants" ? and(eq(variants.orgId, ctx.orgId), variantFilter(ctx, args.query))
+    : and(eq(customers.orgId, ctx.orgId), customerFilter(ctx, args.query));
   const limit = countLimit(args);
   const rows = ctx.db.select({ id: table.id }).from(table).where(filter);
   if (limit != null) rows.limit(limit + 1);

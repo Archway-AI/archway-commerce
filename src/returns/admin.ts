@@ -179,8 +179,8 @@ export function registerReturnRoutes(app: Hono, kit: AdminKit): void {
       const reason = noteOf(body.reason, "reason") ?? `Exchange refund · Return ${returnName(d.order, d.ret)}`;
       const asked = { idOrNumber: d.order.id, amountMinor: Number(amount), reason, returnId: d.ret.id };
       try {
-        await checkRefund(db, orgId, asked);
         await refuseReplacementCard(db, orgId, asked, mayReadPersonalData(credentialOf(c)));
+        await checkRefund(db, orgId, asked);
       } catch (error) {
         if (error instanceof RefundError) throw new UserError(error.status === 502 ? 409 : error.status, error.message, error.status === 403 ? { code: "ACCESS_DENIED" } : {});
         throw error;
@@ -221,8 +221,8 @@ export function registerReturnRoutes(app: Hono, kit: AdminKit): void {
     if (reason.length > 500) throw new UserError(400, "reason may be at most 500 characters");
     const asked = { idOrNumber: d.order.id, amountMinor: Number(amount), reason, returnId: d.ret.id };
     try {
-      await checkRefund(db, orgId, asked);
       await refuseReplacementCard(db, orgId, asked, mayReadPersonalData(credentialOf(c)));
+      await checkRefund(db, orgId, asked);
     } catch (error) {
       if (error instanceof RefundError) throw new UserError(error.status === 502 ? 409 : error.status, error.message, error.status === 403 ? { code: "ACCESS_DENIED" } : {});
       throw error;

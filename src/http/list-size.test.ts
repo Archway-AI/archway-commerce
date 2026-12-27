@@ -14,7 +14,7 @@ import { API_VERSION } from "./api-version.ts";
 
 const TOKEN = "storefront-token-lists";
 const VARIANTS = 8;
-const TRANSACTIONS = 18;
+const TRANSACTIONS = 20;
 type Body = { data?: any; errors?: { message: string; extensions: Record<string, unknown> }[] };
 
 describe("objects returned by lists", () => {
@@ -74,12 +74,12 @@ describe("objects returned by lists", () => {
     assert.deepEqual(refusal(await storefront(adjacent(7))), [true, [["MAX_NODES_EXCEEDED", 1_000_000, false]]]);
   });
 
-  test("Admin refuses one past 250,000 values, and answers a shorter one", async () => {
+  test("Admin refuses one past 500,000 values, and answers a shorter one", async () => {
     const under = await admin(`{ order(id: "${orderGid}") { ${transactions(3)} } }`);
     assert.equal(under.errors, undefined);
-    assert.equal(under.data.order.transactions[17].order.transactions[17].order.transactions.length, TRANSACTIONS);
-    // 18 + 18^2 + 18^3 + 18^4 transactions of 3 values each.
-    assert.deepEqual(refusal(await admin(`{ order(id: "${orderGid}") { ${transactions(4)} } }`)), [true, [["MAX_NODES_EXCEEDED", 250_000, false]]]);
+    assert.equal(under.data.order.transactions[19].order.transactions[19].order.transactions.length, TRANSACTIONS);
+    // 20 + 20^2 + 20^3 + 20^4 transactions of 3 values each (505,260 > 500,000).
+    assert.deepEqual(refusal(await admin(`{ order(id: "${orderGid}") { ${transactions(4)} } }`)), [true, [["MAX_NODES_EXCEEDED", 500_000, false]]]);
   });
 
   test("Admin reads an order's transactions once, however often a query comes back to the order", async () => {
@@ -99,7 +99,7 @@ describe("objects returned by lists", () => {
 
   test("a mutation refused this way says it ran, and it did", async () => {
     const body = await admin(`mutation { orderUpdate(input: { id: "${orderGid}", note: "seen" }) { order { ${transactions(4)} } userErrors { message } } }`);
-    assert.deepEqual(refusal(body), [true, [["MAX_NODES_EXCEEDED", 250_000, true]]]);
+    assert.deepEqual(refusal(body), [true, [["MAX_NODES_EXCEEDED", 500_000, true]]]);
     assert.equal((await admin(`{ order(id: "${orderGid}") { note } }`)).data.order.note, "seen");
   });
 
@@ -112,7 +112,7 @@ describe("objects returned by lists", () => {
     }
     // Under the cost cap: one read, with each field of each type named 300 times.
     const names = Array.from({ length: 300 }, (_, i) => `a${i}: name`).join(" ");
-    assert.deepEqual(refusal(await admin(`{ __schema { types { fields { ${names} } } } }`)), [true, [["MAX_NODES_EXCEEDED", 250_000, false]]]);
+    assert.deepEqual(refusal(await admin(`{ __schema { types { fields { ${names} } } } }`)), [true, [["MAX_NODES_EXCEEDED", 500_000, false]]]);
   });
 
   test("the Admin API bills each read of its schema by what it returns, so aliased reads meet the cost cap", async () => {

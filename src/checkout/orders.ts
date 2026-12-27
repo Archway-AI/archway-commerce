@@ -57,7 +57,7 @@ import { assessOrder, lockChargeAssessment } from "../orders/risk.ts";
 import { cancelOrderFraudEvaluations, openOrderFraudEvaluation } from "../fraud/service.ts";
 import { bundleParts } from "../bundles/stock.ts";
 import { exponentsOf, parseRate, shopMoneyOf } from "../markets/convert.ts";
-import { countriesInMarket } from "../markets/store.ts";
+import { countriesInMarket, packedMarkets, unpackMarkets, type PackedMarkets } from "../markets/store.ts";
 import { subtractMinor, sumMinor } from "../money/money.ts";
 import { placeTaxIncluded } from "../money/tax-inclusive.ts";
 import { assertStripeRoute, routeColumns } from "../payments/events.ts";
@@ -174,7 +174,7 @@ const priorOrder = prepared<CheckoutKey, Packed>("order_for_checkout", sql`
 type Previous = { number: number; financialStatus: OrderRow["financialStatus"] };
 const priorPayment = prepared<[orgId: string, cartId: string, checkoutId: string, email: string | null,
     payment: string | null, account: string | null, merchant: string | null],
-  { priorCharge: string | null; previous: Previous | null; customerId: string | null }>("prior_cart_payment", sql`
+  { priorCharge: string | null; previous: Previous | null; customerId: string | null; markets: PackedMarkets }>("prior_cart_payment", sql`
     select (select json_build_object('number', o.number, 'financialStatus', o.financial_status)
       from base.cm__checkouts c
       cross join lateral (
@@ -190,7 +190,8 @@ const priorPayment = prepared<[orgId: string, cartId: string, checkoutId: string
        where org_id = $1 and provider = 'stripe' and type = 'charge.succeeded'
          and provider_payment_id = $5 and provider_account_id = $6 and merchant_account_id = $7
          and processed_at is not null and terminal_disposition is null and provider_charge_id is not null
-       order by received_at desc limit 1) as "priorCharge"`);
+       order by received_at desc limit 1) as "priorCharge",
+      ${packedMarkets} as markets`);
 
 // The order's buyer: made when the address has no customer yet, else (another writer made it first) found by the address.
 const insertOrderCustomer = prepared<[orgId: string, id: string, legacyId: string, email: string, firstName: string | null, lastName: string | null, phone: string | null, now: Date],
@@ -305,7 +306,7 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
 
   // Two sessions of one cart both paid (the second was started before this payment arrived): one of them has to be refunded.
   // A charge can arrive before completion. Read it after the assessment lock, on the checkout's own route.
-  const [{ previous: paidBefore, customerId, priorCharge }] = await priorPayment(tx, orgId, checkout.cartId, checkoutId, email,
+  const [{ previous: paidBefore, customerId, priorCharge, markets: shopMarkets }] = await priorPayment(tx, orgId, checkout.cartId, checkoutId, email,
     stripe ? paymentIntent ?? null : null, checkout.providerAccountId, checkout.merchantAccountId);
   if (paidBefore) {
     flag(paidBefore.financialStatus === "pending"
@@ -353,7 +354,7 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   }
 
   // The checkout priced in its market (currency and fixed prices); an address Stripe collected in a country another market serves was not priced for.
-  if (shippingDetails?.countryCode && !(await countriesInMarket(tx, orgId, checkout.marketId, [shippingDetails.countryCode])).length) {
+  if (shippingDetails?.countryCode && !(await countriesInMarket(tx, orgId, checkout.marketId, [shippingDetails.countryCode], unpackMarkets(shopMarkets))).length) {
     flag(`The shipping address is in ${shippingDetails.countryCode}, outside the market this checkout used: this checkout priced in its own market's currency and prices`, true);
   }
   // A local delivery order is paid for an address the zone must cover; the cart offered it for the postcode it priced, and Stripe collected the address again.

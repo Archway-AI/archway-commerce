@@ -161,8 +161,8 @@ export async function returnProcess(_: unknown, { input }: { input: ProcessInput
     const params = refund ? refundParams(order, plan, refund, input.notifyCustomer === true) : plan;
     if (refund && !prior) {
       const asked = parseStoredRefundParams(params);
-      await checkRefund(ctx.db, ctx.orgId, asked);
       await refuseReplacementCard(ctx.db, ctx.orgId, asked, ctx.canReadPii, true);
+      await checkRefund(ctx.db, ctx.orgId, asked);
     }
     const ran = await runGoverned(ctx, action, params, { field, allowedCodes: codes });
     if (!ran.ok) return { return: null, userErrors: ran.userErrors };

@@ -21,6 +21,7 @@ const idOf = (r: any) => String(r.customer?.id ?? r.id);
 /** Takes a migrated database back to the schema without db/0622 and db/0623 (every object they add, in every version of them). */
 const DOWNGRADE = `
   drop trigger if exists cm__customers_email_history on base.cm__customers;
+  drop trigger if exists cm__carts_scrub_buyer_runs on base.cm__carts;
   drop trigger if exists cm__carts_email_holder on base.cm__carts;
   drop trigger if exists cm__draft_orders_email_holder on base.cm__draft_orders;
   drop trigger if exists cm__outbox_subjects on base.cm__outbox;

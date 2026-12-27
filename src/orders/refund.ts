@@ -615,7 +615,7 @@ export async function suggestRefund(db: Queryable, orgId: string, ref: string, i
 }
 
 /** Validates the order, lines, restock caps, shipping, transactions, and refundable balance. Throws RefundError on refusal. */
-export async function checkRefund(db: Queryable, orgId: string, input: RefundRequestInput, lock = false, requestId?: string) {
+export async function checkRefund(db: Queryable, orgId: string, input: RefundRequestInput, lock = false, requestId?: string, opts?: { skipTenderCheck?: boolean }) {
   const { order, sales, math, shippingTaxMinor } = await evaluateRefund(db, orgId, input.idOrNumber, input, { lock, requireRefundable: true, requestId });
   // A refund by amount that names its shipping (Admin GraphQL refundCreate) or its lines: the shipping is checked on its own, against the shipping
   // other refund requests left (the request being run excluded, so a re-run does not refuse itself), and the lines against the rest of the amount,
@@ -667,7 +667,7 @@ export async function checkRefund(db: Queryable, orgId: string, input: RefundReq
   if (finalAmountBig > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw refundError(400, "refund amount exceeds the maximum supported value");
   }
-  if (input.transactions?.some((t) => t.gateway !== undefined || t.parentId !== undefined)) {
+  if (!opts?.skipTenderCheck && input.transactions?.some((t) => t.gateway !== undefined || t.parentId !== undefined)) {
     checkRequestedTenders(input.transactions, await tenderPlan(db, orgId, order, sales, finalAmountBig), order.currency);
   }
   return {
@@ -951,7 +951,7 @@ const replacementRefusal = (mayReadPersonalData: boolean, onGraphql: boolean, or
 /** The route's check, from a read of the order: refuses a requester who may not read personal data (or any requester on Admin GraphQL) when the refund would make a replacement card. Call after `checkRefund`. */
 export async function refuseReplacementCard(q: Queryable, orgId: string, input: RefundInput, mayReadPersonalData: boolean, onGraphql = false): Promise<void> {
   if (mayReadPersonalData && !onGraphql) return;
-  const { order, sales, amountMinorBig } = await checkRefund(q, orgId, input);
+  const { order, sales, amountMinorBig } = await checkRefund(q, orgId, input, false, undefined, { skipTenderCheck: true });
   const { unusable, remaining } = await splitGiftShare(q, order, amountMinorBig, sales, async (id) => {
     const [card] = await q.select().from(giftCards).where(and(eq(giftCards.orgId, orgId), eq(giftCards.id, id)));
     return card!;
@@ -982,6 +982,7 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
     }
     const stored = locked && await readPlan(tx, locked, requestId);
     if (stored) return { plan: stored, resumed: true, paypal };
+    if (!mayReadPersonalData || onGraphql) await refuseReplacementCard(tx, orgId, input, mayReadPersonalData, onGraphql);
     const { order, sales, math, amountMinor, amountMinorBig } = await checkRefund(tx, orgId, input, true, requestId);
     if (!input.returnId && !input.refundLineItems?.length) await flagRefundBeyondEdits(tx, order, amountMinorBig, `Refund ${requestId} by ${await requesterOf(tx, orgId, requestId)}`);
     let processedReturn;

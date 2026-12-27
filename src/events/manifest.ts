@@ -676,8 +676,12 @@ export const PERSON_ONLY: ReadonlySet<string> = new Set([
   ASSIGN_CONTRACT_APP,
 ]);
 
+/** Whether `name` is exposed as a REST write tool in the operator MCP manifest (not person-only and mounted under /admin/v1/orgs/{orgId}/). */
+export const isOperatorAction = (name: ActionName): boolean =>
+  !PERSON_ONLY.has(name) && actionPath(ACTION_ENTRIES[name].path).startsWith("/admin/v1/orgs/{orgId}/");
+
 export function operatorManifest(orgPath: string) {
-  const writes = actionManifest().actions.filter((a) => !PERSON_ONLY.has(a.name)).map((a) => ({
+  const writes = actionManifest().actions.filter((a) => isOperatorAction(a.name)).map((a) => ({
     tool: a.name.replaceAll(".", "_"), action: a.name, summary: a.summary, inputSchema: a.params, http: a.http,
     agent_outcome: a.level >= 2 ? "runs, and the person it acts for is told" : "is proposed: it waits for a person to approve it",
     moves_money: a.moves_money, ...(a.over ? { over: a.over } : {}),

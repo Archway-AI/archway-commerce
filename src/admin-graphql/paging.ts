@@ -138,7 +138,7 @@ export async function paginateInSql<T extends ConnectionTable, N>(
   const order = descending !== fromEnd ? desc : asc;
   const page = projection ? db.select({ ...getTableColumns(source), ...projection }).from(source) : db.select().from(source);
   // A search predicate can narrow the caller’s authorized rows, never replace that scope.
-  page.where(and(scope, filter, seek(after, descending), seek(before, !descending)));
+  page.where(and(and(scope, filter), seek(after, descending), seek(before, !descending)));
   page.orderBy(...sort.columns.map(order));
   page.limit(size + 1);
   let items = await page as T["$inferSelect"][];

@@ -7,7 +7,8 @@ import type { Hono } from "hono";
 import { seedShop, testDatabase } from "../checkout/test-support.ts";
 import type { Db } from "../db/client.ts";
 import { govRequests, markets, ucpPlatforms } from "../db/schema.ts";
-import { operatorManifest, PERSON_ONLY } from "../events/manifest.ts";
+import { isOperatorAction, operatorManifest } from "../events/manifest.ts";
+import type { ActionName } from "./actions.ts";
 import { createApp, opsDepsFromEnv } from "../server.ts";
 import { ACTIONS } from "./actions.ts";
 import { setLogSink } from "../ops/log.ts";
@@ -28,7 +29,7 @@ describe("operator MCP tools reach every governed action through governance", ()
 
   test("every governed action an agent may take is exactly one tool, and the tool states the action's policy level", () => {
     const tools = manifest.writes.map((w) => w.action).sort();
-    assert.deepEqual(tools, Object.keys(ACTIONS).filter((a) => !PERSON_ONLY.has(a)).sort());
+    assert.deepEqual(tools, (Object.keys(ACTIONS) as ActionName[]).filter(isOperatorAction).sort());
     for (const action of MQ6_AND_SMCP) {
       const tool = manifest.writes.find((w) => w.action === action);
       assert.ok(tool, `${action} has a tool`);
