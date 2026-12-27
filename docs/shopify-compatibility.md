@@ -17,6 +17,14 @@ node scripts/compare-shopify-operations.ts --admin admin.json --storefront store
 ```
 
 The report compares active queries and mutations against the handlers registered before the server adds permission and cost checks. A match requires the same return type, active arguments, argument types and defaults. `changed` lists signature differences. `missing` lists operations without a local handler. `outsideTarget` includes deprecated and local-only handlers.
+
+The `scope` lists explain what to build. The top-level counts keep the entire nondeprecated schema for version comparisons.
+
+- `deprecated` contains operations the supplied schema has retired. These are already excluded from active counts.
+- `legacy` identifies operations that remain in the schema after a product deprecation. Skip [legacy accounts](https://shopify.dev/changelog/posts/legacy-customer-accounts-are-deprecated) and [script tags](https://shopify.dev/changelog/posts/online-store-script-tags-deprecation) for new integrations. Use the Customer Account API for authenticated customer actions.
+- `provider` separates integrations such as Shopify Payments disputes, marketplace billing and named wallets. An adapter can support the local workflow. Verify it with the intended provider before claiming end-to-end support.
+- `candidate` is the remaining review queue. Confirm access, documentation and merchant need before implementing a field. Check each API version separately.
+
 Add `--nested` to check each matching operation through its reachable input and output types. The command follows object fields, arguments, input defaults, enum values and abstract types. `nested.gaps` gives one affected path per operation. A missing field can hide another gap farther down the same path, so repeat the comparison after fixing it.
 
 A clear result means the active fields were present in the schema. To check behavior, send the selection to the local endpoint, verify scopes, persist a change and read it back. Test payment and fulfillment integrations separately.

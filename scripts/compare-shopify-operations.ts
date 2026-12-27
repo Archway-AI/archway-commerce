@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { buildClientSchema, valueFromASTUntyped, type GraphQLField, type GraphQLSchema } from "graphql";
+import { operationScope, type Surface } from "./shopify-scope.ts";
 import { nestedGap } from "./shopify-nested.ts";
 import { adminMutationResolvers, adminQueryResolvers, loadAdminGraphqlSchema } from "../src/admin-graphql/schema.ts";
 import { customerAccountResolvers, loadCustomerAccountSchema } from "../src/customer/graphql.ts";
@@ -19,9 +20,12 @@ function signature(field: GraphQLField) {
 
 type Registry = Record<string, Record<string, unknown>>;
 
-function compare(path: string, schema: GraphQLSchema, resolvers: Registry) {
+function compare(api: Surface, path: string, schema: GraphQLSchema, resolvers: Registry) {
   const snapshot = JSON.parse(readFileSync(path, "utf8"));
   const upstream = buildClientSchema(snapshot.data ?? snapshot, { assumeValid: true });
+  const scope: Record<"deprecated" | ReturnType<typeof operationScope>, string[]> = {
+    deprecated: [], legacy: [], provider: [], candidate: [],
+  };
   const gaps: { operation: string; path: string; reason: string }[] = [];
   const matched: string[] = [], changed: string[] = [], missing: string[] = [], outsideTarget: string[] = [];
   for (const operation of ["query", "mutation"] as const) {
@@ -30,7 +34,13 @@ function compare(path: string, schema: GraphQLSchema, resolvers: Registry) {
     if (!reference || !local) throw new Error(`Expected a ${operation} root in both schemas`);
     const handlers = resolvers[local.name] ?? {};
     const fields = local.getFields();
-    const active = Object.values(reference.getFields()).filter((field) => field.deprecationReason == null);
+    const all = Object.values(reference.getFields());
+    const active = all.filter((field) => field.deprecationReason == null);
+    for (const field of all) {
+      const name = `${operation}.${field.name}`;
+      const group = field.deprecationReason == null ? operationScope(api, name) : "deprecated";
+      scope[group].push(name);
+    }
     const names = new Set(active.map((field) => field.name));
     for (const name of Object.keys(handlers)) {
       if (!fields[name]) throw new Error(`Missing schema field for ${local.name}.${name}`);
@@ -52,7 +62,7 @@ function compare(path: string, schema: GraphQLSchema, resolvers: Registry) {
   }
   return {
     counts: { active: matched.length + changed.length + missing.length, matched: matched.length, changed: changed.length, missing: missing.length },
-    matched, changed, missing, outsideTarget,
+    matched, changed, missing, outsideTarget, scope,
     nested: values.nested ? {
       staticOnly: true,
       counts: { checked: matched.length, clear: matched.length - gaps.length, affected: gaps.length },
@@ -68,8 +78,8 @@ if (!values.admin && !values.storefront && !values.customer) {
   throw new Error("Provide a Shopify introspection JSON file with --admin, --storefront or --customer.");
 }
 const results = {
-  admin: values.admin && compare(values.admin, loadAdminGraphqlSchema(), { QueryRoot: adminQueryResolvers, Mutation: adminMutationResolvers }),
-  storefront: values.storefront && compare(values.storefront, loadStorefrontSchema(), storefrontResolvers()),
-  customer: values.customer && compare(values.customer, loadCustomerAccountSchema(), customerAccountResolvers),
+  admin: values.admin && compare("admin", values.admin, loadAdminGraphqlSchema(), { QueryRoot: adminQueryResolvers, Mutation: adminMutationResolvers }),
+  storefront: values.storefront && compare("storefront", values.storefront, loadStorefrontSchema(), storefrontResolvers()),
+  customer: values.customer && compare("customer", values.customer, loadCustomerAccountSchema(), customerAccountResolvers),
 };
 console.log(JSON.stringify(results, null, 2));
