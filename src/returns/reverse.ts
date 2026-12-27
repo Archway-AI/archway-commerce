@@ -107,7 +107,7 @@ async function applyDispositions(
   const lines = await tx.select().from(returnLines)
     .where(and(eq(returnLines.orgId, orgId), eq(returnLines.returnId, id))).orderBy(asc(returnLines.id)).for("update");
   const byId = new Map(lines.map(line => [line.id, line]));
-  const { states: rows, packed, free, reserved } = await returnCapacity(tx, orgId, order.id);
+  const { states: rows, packed, free, reserved, nativeReserved } = await returnCapacity(tx, orgId, order.id);
   const states = new Map(rows.map(s => [s.line.id, s]));
   const previous = await dispositionsOf(tx, orgId, id);
   const packages = Map.groupBy(packed, item => item.returnLineItemId);
@@ -145,7 +145,9 @@ async function applyDispositions(
     // A direct refund can already have put some of this order line back on the shelf.
     // Apply the order cap to every outcome, including missing or discarded items.
     const parcels = packages.get(line.id) ?? [];
-    const own = reserved.get(line.id) ?? 0;
+    const pool = line.fulfillmentId ? reserved : nativeReserved;
+    const key = line.fulfillmentId ? line.id : line.orderLineId;
+    const own = pool.get(key) ?? 0;
     const available = free.get(line.orderLineId) ?? 0;
     const lineLeft = remaining.get(line.id)!;
     const left = Math.min(lineLeft, Math.max(0, available + own));
@@ -157,7 +159,7 @@ async function applyDispositions(
       throw new DispositionError(position, "quantity", `Quantity must be positive and cannot exceed the remaining quantity of ${left}.`);
     }
     remaining.set(line.id, lineLeft - quantity);
-    reserved.set(line.id, Math.max(0, own - quantity));
+    pool.set(key, Math.max(0, own - quantity));
     free.set(line.orderLineId, available - Math.max(0, quantity - own));
     if (locationId !== null && !active.has(locationId)) throw new DispositionError(position, "locationId", "Location not found.", "NOT_FOUND");
     if (dispositionType === "RESTOCKED") {

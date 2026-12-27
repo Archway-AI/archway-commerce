@@ -46,6 +46,7 @@ export async function returnCapacity(db: Queryable, orgId: string, orderId: stri
   const free = new Map(states.map(state => [state.line.id, state.returnable]));
   const unshipped = new Map(states.map(state => [state.line.id, state.remaining]));
   const reserved = new Map<string, number>();
+  const nativeReserved = new Map<string, number>();
   for (const line of disposed) {
     let pending = offsets.get(line.id)! - line.quantity;
     // A native return can be received before shipping. Charge those units
@@ -55,9 +56,20 @@ export async function returnCapacity(db: Queryable, orgId: string, orderId: stri
       const early = Math.min(remaining, pending);
       unshipped.set(line.orderLineId, remaining - early);
       pending -= early;
+      nativeReserved.set(line.orderLineId, (nativeReserved.get(line.orderLineId) ?? 0) + pending);
+      continue;
     }
     reserved.set(line.id, pending);
     free.set(line.orderLineId, (free.get(line.orderLineId) ?? 0) - pending);
   }
-  return { states, packed, offsets, free, reserved, unshipped };
+  // A native receipt can document an arrival already restocked by a direct
+  // refund. No shipment identifies which native receipt it was. Pool them
+  // after protecting shipment-specific reservations, independent of row order.
+  for (const [id, pending] of nativeReserved) {
+    const available = Math.max(0, free.get(id) ?? 0);
+    const held = Math.min(available, pending);
+    nativeReserved.set(id, held);
+    free.set(id, available - held);
+  }
+  return { states, packed, offsets, free, reserved, nativeReserved, unshipped };
 }

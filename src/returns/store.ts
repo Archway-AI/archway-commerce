@@ -1299,13 +1299,12 @@ export async function receiveReturn(tx: Tx, orgId: string, id: string, expected:
   for (const item of items) {
     const line = lines.get(item.returnLineItemId)!;
     if (line.receivedQuantity + item.quantity > line.quantity) throw new UserError(409, `only ${line.quantity - line.receivedQuantity} more of this line can be received (${line.quantity} asked, ${line.receivedQuantity} received)`);
-    const additional = Math.max(0, line.receivedQuantity + item.quantity - capacity.offsets.get(line.id)!);
-    const unshipped = capacity.unshipped.get(line.orderLineId) ?? 0;
-    const early = line.fulfillmentId ? 0 : Math.min(unshipped, additional);
-    const free = capacity.free.get(line.orderLineId) ?? 0;
-    if (additional - early > free) throw new UserError(409, "The order has insufficient unreserved units to receive these items.", { code: "INVALID_STATE" });
-    capacity.unshipped.set(line.orderLineId, unshipped - early);
-    capacity.free.set(line.orderLineId, free - (additional - early));
+    if (line.fulfillmentId) {
+      const additional = Math.max(0, line.receivedQuantity + item.quantity - capacity.offsets.get(line.id)!);
+      const free = capacity.free.get(line.orderLineId) ?? 0;
+      if (additional > free) throw new UserError(409, "The order has insufficient unreserved units to receive these items.", { code: "INVALID_STATE" });
+      capacity.free.set(line.orderLineId, free - additional);
+    }
     await tx.update(returnLines).set({ receivedQuantity: line.receivedQuantity + item.quantity }).where(and(eq(returnLines.orgId, orgId), eq(returnLines.id, line.id)));
   }
   return moved(tx, orgId, ret, "returns/receive", {}, notifyCustomer);

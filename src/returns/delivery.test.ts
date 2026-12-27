@@ -220,7 +220,14 @@ describe("reverse delivery packages", () => {
       const receive = () => withTx(w.db, tx => receiveReturn(tx, orgId, native.id, native.expectedVersion,
         [{ returnLineItemId: native.reverseFulfillmentOrderId, quantity: 1 }], false));
       if (fullyShipped) {
-        await assert.rejects(receive(), { code: "INVALID_STATE" });
+        // This unit already returned through the refund. The physical arrival
+        // is still recorded, but cannot take the other parcel's stock.
+        const arrived = await receive();
+        assert.equal(arrived.return.returnLineItems[0].processedQuantity, 1);
+        const duplicate = await w.admin("POST", `/returns/${native.id}/restock`, {
+          expectedVersion: arrived.return.version, returnLineItems: [{ returnLineItemId: native.reverseFulfillmentOrderId, quantity: 1 }],
+        });
+        assert.equal(duplicate.status, 409);
       } else {
         await receive();
         const blocked = await w.admin("POST", `/orders/${order.number}/refunds`, {
@@ -228,6 +235,37 @@ describe("reverse delivery packages", () => {
         });
         assert.equal(blocked.status, 409);
       }
+      const seen = await dispose(plan, { returnLineItemId: plan.reverseFulfillmentOrderId, quantity: 1 }, box.return.version);
+      assert.equal(seen.dispositions[0].deliveryLineId, box.delivery.lines[0].id);
+    });
+  }
+
+  for (const selected of [0, 1]) {
+    test(`either native receipt can take the one shipped restock slot, receipt ${selected + 1} first`, async () => {
+      const { orgId, A } = w.shop;
+      const order = await w.place([{ variant: A, quantity: 3 }]);
+      const [row] = (await w.t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [orgId, order.id])).rows;
+      await w.ok("POST", `/orders/${order.id}/fulfillments`, { lines: [{ orderLineId: row.id, quantity: 2 }] }, 201);
+      const [{ orderLineId, fulfillmentId }] = await shippedReturnLines(w.db, orgId, order.id);
+      const unit = { orderLineId, quantity: 1, reason: "unwanted" as const, customerNote: null };
+      const open = (shipment?: string) => withTx(w.db, tx => createOpenReturn(tx, orgId, {
+        orderId: order.id, requestedAt: null, note: null, lines: [{ ...unit, ...(shipment ? { fulfillmentId: shipment } : {}) }],
+      }, "Owner"));
+      const { return: linked } = await open(fulfillmentId);
+      const plan: DeliveryPlan = {
+        id: linked.id, expectedVersion: linked.version, reverseFulfillmentOrderId: linked.returnLineItems[0].id,
+        deliveryId: null, items: [], tracking: { number: "BOX", url: null }, labelUrl: null, notifyCustomer: false,
+      };
+      const box = await write(plan);
+      const receive = async () => {
+        const { return: native } = await open();
+        const returnLineItems = [{ returnLineItemId: native.returnLineItems[0].id, quantity: 1 }];
+        const { return: received } = await w.ok("POST", `/returns/${native.id}/receive`, { expectedVersion: native.version, returnLineItems });
+        return () => w.admin("POST", `/returns/${native.id}/restock`, { expectedVersion: received.version, returnLineItems });
+      };
+      const restock = [await receive(), await receive()];
+      assert.equal((await restock[selected]()).status, 200);
+      assert.equal((await restock[1 - selected]()).status, 409);
       const seen = await dispose(plan, { returnLineItemId: plan.reverseFulfillmentOrderId, quantity: 1 }, box.return.version);
       assert.equal(seen.dispositions[0].deliveryLineId, box.delivery.lines[0].id);
     });
