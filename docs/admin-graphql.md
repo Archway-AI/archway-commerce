@@ -168,7 +168,7 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 
 Use [Return.refunds and Return.transactions](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Return) to page through the refunds and tender transactions linked to one return. Follow [Refund.return](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Refund) in the other direction. An order refund issued independently has a null return. Apps need access to both returns and orders to traverse these links. For settlement, check the transaction status.
 
-Closing, reopening or canceling a return records its place in the order's payment history. A retry of that transition shows the tender statuses and amounts visible then, even if a later payment event has an earlier provider timestamp. A fresh query shows the current settlement. Older receipts without a recorded sequence use the original execution time as a fallback.
+Closing, reopening or canceling a return records its place in the order's payment history. A retry of that transition shows the tender statuses and amounts booked then, even if a later payment event has an earlier provider timestamp. A provider reservation with no booked transaction stays out of the receipt. A fresh query shows the current settlement. Older receipts without a recorded sequence use the original execution time as a fallback.
 
 ### Canceling an unprocessed return
 

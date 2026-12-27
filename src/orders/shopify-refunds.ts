@@ -160,11 +160,11 @@ export function marketRefundLedger(
 }
 
 function matchesTender(row: RefundRow, tx: TransactionRow) {
-  return tx.kind === "refund" && (
-    (row.giftTransactionId !== null && tx.id === row.giftTransactionId) ||
-    (row.stripeRefundId !== null && tx.provider !== "gift_card" && tx.provider !== "store_credit" && tx.stripeObjectId === row.stripeRefundId) ||
-    tx.providerEventId === row.id
-  );
+  if (tx.kind !== "refund") return false;
+  // Gift and store credits share the request ID with the first card leg. Only their own transaction identifies them.
+  if (row.giftTransactionId !== null) return tx.id === row.giftTransactionId;
+  if (tx.provider === "gift_card" || tx.provider === "store_credit") return false;
+  return (row.stripeRefundId !== null && tx.stripeObjectId === row.stripeRefundId) || tx.providerEventId === row.id;
 }
 
 export function refundTransactions(group: Pick<RefundGroup, "rows">, txs: TransactionRow[]) {
@@ -186,11 +186,13 @@ export function refundHistoryAt(rows: RefundRow[], transactions: TransactionRow[
   const visible = (row: RefundRow | TransactionRow) =>
     seq !== null && row.writeSeq !== null ? row.writeSeq < seq : row.createdAt <= time;
   const txRows = transactions.filter(visible);
-  const historical = rows.filter(visible).map(row => {
+  const historical = rows.filter(visible).flatMap(row => {
     const [leg] = refundTransactions({ rows: [row] }, txRows);
-    if (leg) return { ...row, status: leg.status };
-    // A provider may have taken the request before booking its first transaction.
-    return transactions.some(t => matchesTender(row, t)) ? { ...row, status: "pending" as const } : row;
+    if (leg) return [{ ...row, status: leg.status }];
+    // A reservation without a booked transaction can disappear on immediate rejection.
+    // Keep legacy credits with a provider reference but no transaction history.
+    if (!row.giftTransactionId && !row.stripeRefundId && !row.providerRefundId) return [];
+    return transactions.some(t => matchesTender(row, t)) ? [] : [row];
   });
   return { rows: historical, txRows };
 }

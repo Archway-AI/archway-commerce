@@ -152,11 +152,11 @@ describe("Admin returns", () => {
     assert.deepEqual(history.order.returns.nodes, [{ id }]);
   });
 
-  test("a closed return keeps the split credit on replay after a delayed card failure", async () => {
+  for (const timing of ["current", "backdated", "rejected"] as const) test(`a closed return keeps the split credit on replay (${timing})`, async () => {
     const { shop, app, stripe } = w;
-    const code = "RETURNREPLAY0001";
+    const code = { current: "RETURNREPLAY0001", backdated: "RETURNREPLAY0002", rejected: "RETURNREPLAY0003" }[timing];
     await w.db.transaction(tx => issueGiftCard(tx, shop.orgId, {
-      initialMinor: 300, currency: "CAD", codeSha256: codeHash(code), lastCharacters: "0001", expiresAt: null, note: null,
+      initialMinor: 300, currency: "CAD", codeSha256: codeHash(code), lastCharacters: code.slice(-4), expiresAt: null, note: null,
     }, "test", randomUUID()));
     const { cart } = await writeCart(shop.ctx, {
       kind: "create", input: { lines: [{ merchandiseId: shop.B.gid, quantity: 1 }], giftCardCodes: [code] },
@@ -165,7 +165,7 @@ describe("Admin returns", () => {
     const started = await app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
     assert.ok([200, 303].includes(started.status));
     const session = stripe.last();
-    const paymentIntent = "pi_return_replay";
+    const paymentIntent = `pi_return_replay_${timing}`;
     const event = stripeEvent("checkout.session.completed", sessionObject({
       checkoutId: session.key, orgId: shop.orgId, sessionId: session.id, amountTotal: 1200, paymentIntent,
     }));
@@ -181,6 +181,34 @@ describe("Admin returns", () => {
     await w.ok("POST", `/returns/${ret.id}/receive`, {
       expectedVersion: ret.version, returnLineItems: [{ returnLineItemId: ret.returnLineItems[0].id, quantity: 1 }],
     });
+    const money = `refunds(first: 5) { nodes { totalRefundedSet { shopMoney { amount } }
+      transactions(first: 5) { nodes { id status } } } } transactions(first: 5) { nodes { id status } }`;
+    const variables = { id: ret.admin_graphql_api_id };
+    const close = async () => (await gql(`mutation($id: ID!) {
+      returnClose(id: $id) { return { ${money} } }
+    }`, variables, ADMIN_TOKEN, `close-partial-failure-${timing}`)).returnClose.return;
+    if (timing === "rejected") {
+      // A local reservation is still provisional until the provider books a transaction.
+      const issue = stripe.createRefund;
+      let during: Json | undefined;
+      stripe.refundFault = "rejected";
+      stripe.createRefund = async (params, key) => {
+        during = await close();
+        return issue.call(stripe, params, key);
+      };
+      try {
+        const refused = await w.admin("POST", `/returns/${ret.id}/refund`, {});
+        assert.equal(refused.status, 409);
+      } finally {
+        stripe.createRefund = issue;
+        stripe.refundFault = null;
+      }
+      assert.ok(during);
+      assert.equal(during.refunds.nodes[0].totalRefundedSet.shopMoney.amount, "3.0");
+      assert.deepEqual(during.transactions.nodes.map((t: Json) => t.status), ["SUCCESS"]);
+      assert.deepEqual(await close(), during);
+      return;
+    }
     stripe.refundStatus = "pending";
     let cardId: string;
     try {
@@ -189,12 +217,6 @@ describe("Admin returns", () => {
     } finally {
       stripe.refundStatus = "succeeded";
     }
-    const money = `refunds(first: 5) { nodes { totalRefundedSet { shopMoney { amount } }
-      transactions(first: 5) { nodes { id status } } } } transactions(first: 5) { nodes { id status } }`;
-    const variables = { id: ret.admin_graphql_api_id };
-    const close = async () => (await gql(`mutation($id: ID!) {
-      returnClose(id: $id) { return { ${money} } }
-    }`, variables, ADMIN_TOKEN, "close-partial-failure")).returnClose.return;
     const initial = await close();
     assert.equal(initial.refunds.nodes[0].totalRefundedSet.shopMoney.amount, "10.0");
     assert.deepEqual(initial.transactions.nodes.map((t: Json) => t.status).sort(), ["PENDING", "SUCCESS"]);
@@ -202,11 +224,16 @@ describe("Admin returns", () => {
       id: cardId, payment_intent: paymentIntent, status: "failed", amount: 700, currency: "cad",
     });
     // A provider clock can predate the closure. The order's write sequence determines visibility.
-    failed.created = Math.floor(Date.now() / 1000) - 60;
+    if (timing === "backdated") failed.created = Math.floor(Date.now() / 1000) - 60;
     assert.equal((await deliver(app, shop.orgId, failed)).status, 200);
     const current = (await gql(`query($id: ID!) { return(id: $id) { ${money} } }`, variables)).return;
     assert.equal(current.refunds.nodes[0].totalRefundedSet.shopMoney.amount, "3.0");
     assert.deepEqual(current.transactions.nodes.map((t: Json) => t.status).sort(), ["FAILURE", "SUCCESS"]);
+    assert.deepEqual(await close(), initial);
+    const reopened = (await gql(`mutation($id: ID!) {
+      returnReopen(id: $id) { return { ${money} } }
+    }`, variables)).returnReopen.return;
+    assert.deepEqual(reopened, current);
     assert.deepEqual(await close(), initial);
   });
 
