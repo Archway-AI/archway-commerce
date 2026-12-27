@@ -361,10 +361,18 @@ describe("H5F: customer-only discounts require a verified signed-in customer ses
     assert.equal(bound.cart.cost.totalAmount.amount, "7.0");
     assert.equal((await startCheckoutForCart(shop.orgId, created.cart.id)).discountMinor, 300n);
 
+    const bill = await gql(`mutation($id: ID!) {
+      cartBillingAddressUpdate(cartId: $id, billingAddress: { country: "CA", address1: "12 Private St" }) {
+        userErrors { field message }
+      }
+    }`, { id: created.cart.id });
+    assert.deepEqual(bill.cartBillingAddressUpdate.userErrors, []);
+    assert.equal((await cartRowByGid(shop.orgId, created.cart.id)).row.billingAddress?.address1, "12 Private St");
     const logout = await app.request(`/authentication/${shopNumber(shop.orgId)}/logout?id_token_hint=${encodeURIComponent(session.id_token)}`);
     assert.equal(logout.status, 200);
 
     const row = (await cartRowByGid(shop.orgId, created.cart.id)).row;
+    assert.equal(row.billingAddress, null);
     assert.equal(row.verifiedCustomerId, null);
     assert.equal(row.verifiedSessionId, null);
 
