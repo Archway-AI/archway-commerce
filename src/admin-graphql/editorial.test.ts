@@ -3,8 +3,9 @@ import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { createApp, installApp } from "../apps/store.ts";
 import { seedShop } from "../checkout/test-support.ts";
+import { setMetafields } from "../content/data.ts";
 import { withTx } from "../db/client.ts";
-import { govRequests, pages } from "../db/schema.ts";
+import { govRequests, metafields, pages } from "../db/schema.ts";
 import { createKey } from "../governance/keys.ts";
 import { setLogSink } from "../ops/log.ts";
 import { ADMIN_TOKEN, world, type Json, type World } from "../subscriptions/test-support.ts";
@@ -163,9 +164,16 @@ describe("Admin editorial content", () => {
       assert.equal((await post(query, {}, products)).errors[0].extensions.code, "ACCESS_DENIED", query);
     }
     const [stored] = await w.t.db.select().from(pages).where(and(eq(pages.orgId, orgId), eq(pages.handle, handle)));
-    const meta = await w.admin("/metafields", { metafields: ["editorial", "app--456"].map((namespace) => ({
-      ownerType: "PAGE", ownerId: stored.id, namespace, key: "caption", type: "single_line_text_field", value: "Editor copy",
-    })) }, "PUT");
+    const caption = {
+      ownerType: "PAGE", ownerId: stored.id, namespace: "editorial", key: "caption", type: "single_line_text_field", value: "Editor copy",
+    } as const;
+    const privateCaption = { ...caption, namespace: "app--456", value: "App copy" };
+    const mixed = await w.admin("/metafields", { metafields: [caption, privateCaption] }, "PUT");
+    assert.equal(mixed.status, 403, await mixed.text());
+    const partial = await w.t.db.select().from(metafields).where(and(eq(metafields.orgId, orgId), eq(metafields.ownerId, stored.id)));
+    assert.deepEqual(partial, []);
+    await withTx(w.t.db, (tx) => setMetafields(tx, orgId, [privateCaption]));
+    const meta = await w.admin("/metafields", { metafields: [caption] }, "PUT");
     assert.equal(meta.status, 200, await meta.text());
     const read = await gql(`query($id: ID!) { page(id:$id) {
       title metafield(namespace:"editorial", key:"caption") { value ownerType }
