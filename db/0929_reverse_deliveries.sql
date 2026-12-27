@@ -43,6 +43,7 @@ BEGIN
     return_line_item_id uuid NOT NULL,
     position integer NOT NULL CHECK (position >= 0),
     quantity integer NOT NULL CHECK (quantity > 0),
+    unit_offset integer NOT NULL CHECK (unit_offset >= 0),
     created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
     PRIMARY KEY (org_id, id),
     UNIQUE (org_id, id, return_line_item_id),

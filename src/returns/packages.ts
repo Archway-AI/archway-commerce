@@ -6,7 +6,12 @@ import { orderLines, returnDispositions, returnLines, reverseDeliveries, reverse
 // only when the disposition explicitly identifies that delivery line.
 export async function outstandingPackages(db: Queryable, orgId: string, orderId: string, deliveryId?: string) {
   const pending = sql<number>`(${reverseDeliveryLines.quantity} - coalesce(sum(${returnDispositions.quantity}), 0))::int`;
+  const endOffset = sql<number>`(${reverseDeliveryLines.unitOffset} + ${reverseDeliveryLines.quantity})`;
+  // Processing a receipt stops shipping instructions before stock inspection.
+  // The units stay reserved until their disposition is known.
+  const shippable = sql<number>`greatest(0, least(${pending}, ${endOffset} - ${returnLines.receivedQuantity}))`;
   return db.select({
+    id: reverseDeliveryLines.id, unitOffset: reverseDeliveryLines.unitOffset, endOffset, shippable,
     title: orderLines.productTitle,
     orderLineId: returnLines.orderLineId, returnLineItemId: returnLines.id, quantity: pending,
   }).from(returnLines)
@@ -20,5 +25,5 @@ export async function outstandingPackages(db: Queryable, orgId: string, orderId:
       deliveryId ? eq(reverseDeliveryLines.deliveryId, deliveryId) : undefined))
     .groupBy(orderLines.productTitle, returnLines.orgId, returnLines.id, reverseDeliveryLines.orgId, reverseDeliveryLines.id)
     .having(sql`${pending} > 0`)
-    .orderBy(reverseDeliveryLines.position);
+    .orderBy(reverseDeliveryLines.unitOffset, reverseDeliveryLines.position);
 }

@@ -4113,6 +4113,7 @@ export const reverseDeliveryLines = base.table(
     id: uuid("id").notNull(),
     deliveryId: uuid("delivery_id").notNull(),
     returnLineItemId: uuid("return_line_item_id").notNull(),
+    unitOffset: integer("unit_offset").notNull(),
     position: integer("position").notNull(),
     quantity: integer("quantity").notNull(),
     createdAt: ts("created_at").notNull().default(sql`statement_timestamp()`),

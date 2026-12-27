@@ -457,6 +457,8 @@ async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartIn
       status: saved.status.toLowerCase() as ReturnRow["status"],
       approvedAt: saved.requestApprovedAt ? new Date(saved.requestApprovedAt) : null,
       declinedAt: saved.declinedAt ? new Date(saved.declinedAt) : null,
+      declineReason: saved.decline ? target.ret.declineReason : null,
+      declineNote: saved.decline?.note ?? null,
       closedAt: saved.closedAt ? new Date(saved.closedAt) : null,
     };
     const received = new Map(saved.returnLineItems.map(line => [line.id, line.processedQuantity]));

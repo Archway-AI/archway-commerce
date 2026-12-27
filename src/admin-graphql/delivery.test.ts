@@ -67,7 +67,7 @@ describe("Reverse delivery shipping with the Shopify Admin API client", () => {
     }`, { orderId });
     const [item] = returnableFulfillments.nodes[0].returnableFulfillmentLineItems.nodes;
     const start = async () => (await gql(`mutation($input:ReturnInput!) {
-      returnCreate(returnInput:$input) { return { id reverseFulfillmentOrders(first:1) { nodes {
+      returnCreate(returnInput:$input) { return { id returnLineItems(first:1) { nodes { id } } reverseFulfillmentOrders(first:1) { nodes {
         id status lineItems(first:1) { nodes { id } } reverseDeliveries(first:5) { nodes { id } }
       } } } userErrors { message } }
     }`, { input: { orderId, returnLineItems: [{ fulfillmentLineItemId: item.fulfillmentLineItem.id, quantity: item.quantity }] } }, "start-" + order.id)).returnCreate;
@@ -155,6 +155,30 @@ describe("Reverse delivery shipping with the Shopify Admin API client", () => {
     assert.equal(event.body.dispositions[0].reverse_delivery_line_item.admin_graphql_api_id, reverseDelivery.reverseDeliveryLineItems.nodes[0].id);
     await settleBackgroundEmails();
     const correction = await gql(update, { id: reverseDelivery.id, tracking }, "after-inspection");
+    assert.equal(correction.result.userErrors[0].code, "INVALID_STATE");
+    const retry = await w.t.pool.query(`update base.cm__outbox set delivered_at=null, attempts=0, next_attempt_at=now()
+      where org_id=$1 and topic=$2 and payload->>'order_id'=$3 returning id`, [w.shop.orgId, topic, order.id]);
+    assert.equal(retry.rowCount, 1);
+    assert.equal((await notices(order.email)).length, 1);
+    const [row] = (await w.t.pool.query("select delivered_at from base.cm__outbox where org_id=$1 and id=$2",
+      [w.shop.orgId, retry.rows[0].id])).rows;
+    assert.ok(row.delivered_at);
+    assert.deepEqual(await start(), returnCreate);
+  });
+
+  test("physical receipt before inspection stops delayed notices and further shipping", async () => {
+    const { id, order, line, start, returnCreate } = await available();
+    const { reverseDelivery } = (await gql(create, { id, items: [line], label }, "before-receipt")).result;
+    assert.equal((await notices(order.email)).length, 1);
+    const returnId = returnCreate.return.id;
+    const moved = (await gql(`mutation($input:ReturnProcessInput!) {
+      returnProcess(input:$input) { userErrors { code message } }
+    }`, { input: { returnId, returnLineItems: [{ id: returnCreate.return.returnLineItems.nodes[0].id, quantity: 3 }] } }, "received")).returnProcess;
+    assert.deepEqual(moved.userErrors, []);
+    const excess = (await gql(create, { id, items: [line], label }, "already-received")).result;
+    assert.equal(excess.reverseDelivery, null);
+    await settleBackgroundEmails();
+    const correction = await gql(update, { id: reverseDelivery.id, tracking }, "after-receipt");
     assert.equal(correction.result.userErrors[0].code, "INVALID_STATE");
     const retry = await w.t.pool.query(`update base.cm__outbox set delivered_at=null, attempts=0, next_attempt_at=now()
       where org_id=$1 and topic=$2 and payload->>'order_id'=$3 returning id`, [w.shop.orgId, topic, order.id]);

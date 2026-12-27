@@ -472,7 +472,7 @@ describe("Admin returns", () => {
   test("declining releases capacity, creation checks approval and preserves a decimal shipping fee", async () => {
     const { order, orderId, item } = await shipped(1, 1);
     const input = { orderId, returnLineItems: [item] };
-    const submitted = (await gql(request, { input })).returnRequest;
+    const submitted = (await gql(request, { input }, ADMIN_TOKEN, "before-decline")).returnRequest;
     const id = submitted.return.id;
     assert.deepEqual((await gql(available, { orderId })).returnableFulfillments.nodes, []);
     const decline = `mutation($input: ReturnDeclineRequestInput!) { returnDeclineRequest(input: $input) { ${payload} } }`;
@@ -484,6 +484,7 @@ describe("Admin returns", () => {
     assert.deepEqual(result.userErrors, []);
     assert.equal(result.return.status, "DECLINED");
     assert.deepEqual(result.return.decline, { reason: "OTHER", note: reject.declineNote });
+    assert.deepEqual((await gql(request, { input }, ADMIN_TOKEN, "before-decline")).returnRequest, submitted);
     assert.equal((await gql(read, { id }, reader)).return.decline.note, null);
     const args = { input: { ...input, returnShippingFee: { amount: { amount: "1.25", currencyCode: "CAD" } } } };
     const pending = (await gql(create, args, writer)).returnCreate;

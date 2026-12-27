@@ -296,8 +296,9 @@ async function composeMessages(db: Db, deps: EmailDeps, row: Claimed, now: Date)
           eq(reverseDeliveries.version, event.delivery_version), eq(returns.id, event.return_id), eq(returns.status, "open"),
           eq(orders.id, event.order_id)));
       if (!record?.order.email || record.order.cancelledAt) throw new Skip("delivery or recipient unavailable");
-      const lines = await outstandingPackages(db, orgId, record.order.id, event.delivery_id);
-      if (!lines.length) throw new Skip("shipment already inspected");
+      const contents = await outstandingPackages(db, orgId, record.order.id, event.delivery_id);
+      const lines = contents.filter(item => item.shippable > 0).map(item => ({ title: item.title, quantity: item.shippable }));
+      if (!lines.length) throw new Skip("shipment already received or inspected");
       const { label, tracking } = event.shipping_deliverable;
       return [finish(record.order.email, await renderReturnEventNotification(db, orgId, {
         handle: "return_label_created", number: record.order.number, displayName: record.order.displayName,

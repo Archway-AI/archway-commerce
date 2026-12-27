@@ -216,6 +216,10 @@ describe("Drizzle models match the migrated catalog", () => {
       if (file === "0867_outbox_email_claim_indexes_v2.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0892_back_in_stock_waitlist.sql", MIGRATIONS), "utf8"));
       }
+      // Each of these recreates the claim indexes using the set of topics at that release.
+      if (["0809_outbox_claim_indexes.sql", "0867_outbox_email_claim_indexes_v2.sql", "0892_back_in_stock_waitlist.sql"].includes(file)) {
+        await runMigrationFile(fresh, readFileSync(new URL("0930_reverse_delivery_email.sql", MIGRATIONS), "utf8"));
+      }
       if (file === "0876_scale_hot_path_indexes.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0881_checkouts_cart_org_index.sql", MIGRATIONS), "utf8"));
       }

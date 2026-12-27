@@ -4,12 +4,13 @@ import { UserError } from "../admin/input.ts";
 import { lockVariantUnderProduct, touchProduct } from "../admin/variants.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import {
-  inventoryAdjustments, inventoryLevels, locations, returnDispositions, returnLines, returns, reverseDeliveries, reverseDeliveryLines, variants,
+  inventoryAdjustments, inventoryLevels, locations, returnDispositions, returnLines, returns, variants,
   type ReturnDispositionType,
 } from "../db/schema.ts";
 import { queueReverseDisposition } from "../events/reverse-disposition.ts";
 import type { Actor } from "../governance/port.ts";
 import { notifyBackInStock } from "../inventory/waitlist-notify.ts";
+import { outstandingPackages } from "./packages.ts";
 import { lockOrder } from "../orders/common.ts";
 import { lineStates, type LineState } from "../orders/state.ts";
 import {
@@ -108,20 +109,15 @@ async function applyDispositions(
   const byId = new Map(lines.map(line => [line.id, line]));
   const states = new Map((await lineStates(tx, orgId, order.id)).map(s => [s.line.id, s]));
   const previous = await dispositionsOf(tx, orgId, id);
-  // The input names a reverse order line. Fill its oldest outstanding package
-  // first, splitting the disposition at package boundaries so each record has a
-  // single immutable quantity and id, including for subsequent node lookups.
-  const packed = await tx.select({ id: reverseDeliveryLines.id, line: reverseDeliveryLines.returnLineItemId, left: reverseDeliveryLines.quantity })
-    .from(reverseDeliveries)
-    .innerJoin(reverseDeliveryLines, and(eq(reverseDeliveryLines.orgId, reverseDeliveries.orgId), eq(reverseDeliveryLines.deliveryId, reverseDeliveries.id)))
-    .where(and(eq(reverseDeliveries.orgId, orgId), eq(reverseDeliveries.returnId, id)))
-    .orderBy(asc(reverseDeliveries.createdAt), asc(reverseDeliveries.id));
-  const byPackage = new Map(packed.map(p => [p.id, p]));
-  for (const d of previous) {
-    const item = d.deliveryLineId && byPackage.get(d.deliveryLineId);
-    if (item) item.left -= d.quantity;
+  // A packed unit on this line can be inspected here. Units on another
+  // return for the same order line are reserved for that return.
+  const packed = await outstandingPackages(tx, orgId, order.id);
+  const packages = Map.groupBy(packed, item => item.returnLineItemId);
+  const reserved = new Map<string, number>();
+  for (const item of packed) {
+    reserved.set(item.orderLineId, (reserved.get(item.orderLineId) ?? 0) + item.quantity);
   }
-  const packages = Map.groupBy(packed.filter(p => p.left > 0), p => p.line);
+  const orderLeft = new Map([...states].map(([key, state]) => [key, state.returnable]));
   // The counter includes earlier staff restocks for which no precise
   // disposition time or location was recorded. Count those units only once.
   const remaining = new Map(lines.map(line => [line.id, line.quantity - line.restockedQuantity]));
@@ -155,7 +151,11 @@ async function applyDispositions(
     }
     // A direct refund can already have put some of this order line back on the shelf.
     // Apply the order cap to every outcome, including missing or discarded items.
-    const left = Math.min(remaining.get(line.id)!, states.get(line.orderLineId)!.returnable);
+    const parcels = packages.get(line.id) ?? [];
+    const own = parcels.reduce((total, item) => total + item.quantity, 0);
+    const other = (reserved.get(line.orderLineId) ?? 0) - own;
+    const lineLeft = remaining.get(line.id)!;
+    const left = Math.min(lineLeft, Math.max(0, orderLeft.get(line.orderLineId)! - other));
     if (source === "staff" && line.restockedQuantity + quantity > line.receivedQuantity) {
       throw new UserError(409, `only ${Math.max(0, line.receivedQuantity - line.restockedQuantity)} more of this line can be restocked (${line.receivedQuantity} received, ${line.restockedQuantity} already restocked)`);
     }
@@ -163,7 +163,8 @@ async function applyDispositions(
       if (source === "staff") throw new UserError(409, `only ${left} more of this line can be restocked`);
       throw new DispositionError(position, "quantity", `Quantity must be positive and cannot exceed the remaining quantity of ${left}.`);
     }
-    remaining.set(line.id, left - quantity);
+    remaining.set(line.id, lineLeft - quantity);
+    orderLeft.set(line.orderLineId, orderLeft.get(line.orderLineId)! - quantity);
     if (locationId !== null && !active.has(locationId)) throw new DispositionError(position, "locationId", "Location not found.", "NOT_FOUND");
     if (dispositionType === "RESTOCKED") {
       if (!locationId) throw new DispositionError(position, "locationId", "A restock location is required.", "BLANK");
@@ -175,16 +176,24 @@ async function applyDispositions(
         orgId, id: randomUUIDv7(), requestId, position: records.length, returnLineItemId, deliveryLineId,
         quantity: units, dispositionType, locationId,
       });
-      let unassigned = quantity;
-      for (const item of packages.get(returnLineItemId) ?? []) {
-        if (!unassigned) break;
-        if (!item.left) continue;
-        const assigned = Math.min(item.left, unassigned);
+      // Inspections are FIFO within a return line. Units received before
+      // a package was created occupy the gaps between its numbered units.
+      let cursor = line.quantity - lineLeft;
+      const end = cursor + quantity;
+      for (const item of parcels) {
+        if (cursor >= end || item.unitOffset >= end) break;
+        if (item.endOffset <= cursor) continue;
+        if (cursor < item.unitOffset) {
+          append(null, item.unitOffset - cursor);
+          cursor = item.unitOffset;
+        }
+        const assigned = Math.min(end, item.endOffset) - cursor;
         append(item.id, assigned);
-        unassigned -= assigned;
-        item.left -= assigned;
+        item.quantity -= assigned;
+        reserved.set(line.orderLineId, reserved.get(line.orderLineId)! - assigned);
+        cursor += assigned;
       }
-      if (unassigned) append(null, unassigned);
+      if (cursor < end) append(null, end - cursor);
     }
   }
   if (restocks.size) await restock(tx, orgId, states, requestId, [...restocks.values()]);

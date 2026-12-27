@@ -10,7 +10,7 @@ import type { AppActor } from "../governance/port.ts";
 import { orderWorld, type OrderWorld } from "../orders/test-support.ts";
 import { deliveriesOf, writeDelivery, type DeliveryPlan } from "./delivery.ts";
 import { disposeReturn } from "./reverse.ts";
-import { createOpenReturn, loadReturn, shippedReturnLines } from "./store.ts";
+import { createOpenReturn, loadReturn, receiveReturn, shippedReturnLines } from "./store.ts";
 
 describe("reverse delivery packages", () => {
   let w: OrderWorld;
@@ -185,6 +185,8 @@ describe("reverse delivery packages", () => {
     const before = (await w.events(topic)).length;
     await write(first);
     await assert.rejects(write(second), { code: "INVALID", field: ["reverseDeliveryLineItems"] });
+    await assert.rejects(dispose(second, { returnLineItemId: second.reverseFulfillmentOrderId, quantity: 1 }, second.expectedVersion),
+      { code: "INVALID", field: ["dispositionInputs", "0", "quantity"] });
     assert.deepEqual(await deliveriesOf(w.db, orgId, second.id), []);
     const duplicate = await w.admin("POST", `/orders/${order.number}/refunds`, {
       refundLineItems: [{ lineItemId: orderLineId, quantity: 1, restockType: "RETURN" }],
@@ -192,6 +194,22 @@ describe("reverse delivery packages", () => {
     assert.equal(duplicate.status, 409);
     assert.match(JSON.stringify(duplicate.json), /only 0 fulfilled/);
     assert.equal((await w.events(topic)).length, before + 1);
+  });
+
+  test("receipts before a parcel stay unbound, later receipts stop labels without releasing the inspection reservation", async () => {
+    const { plan, first } = await opened(3, true);
+    const one = { ...first, quantity: 1 };
+    const receive = (version: number) => withTx(w.db, tx => receiveReturn(tx, w.shop.orgId, plan.id, version, [one], false));
+    const early = await receive(plan.expectedVersion);
+    const firstBox = await write({ ...plan, items: [one], expectedVersion: early.return.version });
+    const secondBox = await write({ ...plan, items: [one], expectedVersion: firstBox.return.version });
+    const received = await receive(secondBox.return.version);
+    const update = { ...plan, expectedVersion: received.return.version, labelUrl: "https://returns.example.test/changed" };
+    await assert.rejects(write({ ...update, deliveryId: firstBox.delivery.id }), { code: "INVALID_STATE" });
+    await assert.rejects(write({ ...update, items: [one] }), { code: "INVALID" });
+    const changed = await write({ ...update, deliveryId: secondBox.delivery.id });
+    const inspected = await dispose(plan, { ...first, quantity: 2 }, changed.return.version);
+    assert.deepEqual(inspected.dispositions.map(row => [row.deliveryLineId, row.quantity]), [[null, 1], [firstBox.delivery.lines[0].id, 1]]);
   });
 
   test("two competing parcels cannot reserve the same units", async () => {

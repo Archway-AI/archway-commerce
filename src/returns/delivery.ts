@@ -97,16 +97,17 @@ async function packageItems(
       left.set(d.returnLineItemId, left.get(d.returnLineItemId)! - d.quantity);
     }
   }
-  if (group.every(line => left.get(line.id)! <= 0)) {
+  const offsets = new Map(group.map(line => [line.id, Math.max(line.receivedQuantity, line.quantity - left.get(line.id)!)]));
+  if (group.every(line => offsets.get(line.id)! >= line.quantity)) {
     throw new UserError(409, "This reverse fulfillment order is complete.", { field: "reverseFulfillmentOrderId", code: "INVALID_STATE" });
   }
   // Returns for the same order line share the remaining physical stock.
   // A package on another return consumes that stock but does not use this return's units.
   for (const p of await outstandingPackages(tx, orgId, orderId)) {
     orderLeft.set(p.orderLineId, (orderLeft.get(p.orderLineId) ?? 0) - p.quantity);
-    if (left.has(p.returnLineItemId)) left.set(p.returnLineItemId, left.get(p.returnLineItemId)! - p.quantity);
+    if (offsets.has(p.returnLineItemId)) offsets.set(p.returnLineItemId, Math.max(offsets.get(p.returnLineItemId)!, p.endOffset));
   }
-  for (const line of group) left.set(line.id, Math.min(left.get(line.id)!, orderLeft.get(line.orderLineId) ?? 0));
+  for (const line of group) left.set(line.id, Math.min(line.quantity - offsets.get(line.id)!, orderLeft.get(line.orderLineId) ?? 0));
 
   // Shopify's empty list expands to each original quantity, never just the unallocated remainder.
   const items = requested.length ? requested : group.map(line => ({ returnLineItemId: line.id, quantity: line.quantity }));
@@ -124,7 +125,7 @@ async function packageItems(
       });
     }
   }
-  return items;
+  return items.map(item => ({ ...item, unitOffset: offsets.get(item.returnLineItemId)! }));
 }
 
 function shippingDetails(plan: DeliveryPlan, prior?: typeof reverseDeliveries.$inferSelect) {
@@ -165,8 +166,8 @@ export async function writeDelivery(tx: Tx, orgId: string, plan: DeliveryPlan, r
     await tx.insert(reverseDeliveries).values({
       orgId, id, returnId: ret.id, reverseFulfillmentOrderId: plan.reverseFulfillmentOrderId, requestId, ...shippingDetails(plan),
     });
-    await tx.insert(reverseDeliveryLines).values(items.map(({ returnLineItemId, quantity }, position) => ({
-      orgId, id: randomUUIDv7(), deliveryId: id, returnLineItemId, quantity, position,
+    await tx.insert(reverseDeliveryLines).values(items.map(({ returnLineItemId, quantity, unitOffset }, position) => ({
+      orgId, id: randomUUIDv7(), deliveryId: id, returnLineItemId, quantity, unitOffset, position,
     })));
   } else {
     const target = and(eq(reverseDeliveries.orgId, orgId), eq(reverseDeliveries.id, id), eq(reverseDeliveries.returnId, ret.id),
@@ -174,8 +175,8 @@ export async function writeDelivery(tx: Tx, orgId: string, plan: DeliveryPlan, r
     const [prior] = await tx.select().from(reverseDeliveries).where(target).for("update");
     if (!prior) throw new UserError(404, "Reverse delivery not found.", { field: "reverseDeliveryId", code: "NOT_FOUND" });
     if (plan.items.length) throw new UserError(422, "Delivery contents cannot be changed.", { field: "reverseDeliveryLineItems", code: "INVALID" });
-    if (!(await outstandingPackages(tx, orgId, order.id, id)).length) {
-      throw new UserError(409, "All items in this delivery have been disposed.", { field: "reverseDeliveryId", code: "INVALID_STATE" });
+    if (!(await outstandingPackages(tx, orgId, order.id, id)).some(item => item.shippable > 0)) {
+      throw new UserError(409, "All items in this delivery have been received or inspected.", { field: "reverseDeliveryId", code: "INVALID_STATE" });
     }
     await tx.update(reverseDeliveries).set({
       ...shippingDetails(plan, prior), version: prior.version + 1, updatedAt: sql`statement_timestamp()`,
