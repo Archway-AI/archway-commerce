@@ -46,7 +46,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   PaymentCustomization: ["id", "createdAt", "enabled", "errorHistory", "functionId", "metafield", "metafields", "shopifyFunction", "title"],
   DeliveryCustomization: ["id", "createdAt", "enabled", "errorHistory", "functionId", "metafield", "metafields", "shopifyFunction", "title"],
   Validation: ["id", "createdAt", "enabled", "blockOnFailure", "errorHistory", "metafield", "metafields", "shopifyFunction", "title"],
-  ShopifyFunction: ["id", "apiType", "apiVersion", "app", "appKey", "description", "handle", "inputQuery", "title", "useCreationUi"],
+  ShopifyFunction: ["id", "apiType", "apiVersion", "app", "appBridge", "appKey", "description", "handle", "inputQuery", "title", "useCreationUi"],
   ...marketFields,
   ...marketCatalogFields,
   ...fixedPriceFields,

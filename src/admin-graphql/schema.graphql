@@ -4444,6 +4444,11 @@ input FulfillmentTrackingInput {
   urls: [URL!]
 }
 
+type FunctionsAppBridge {
+  createPath: String!
+  detailsPath: String!
+}
+
 type FunctionsErrorHistory {
   errorsFirstOccurredAt: DateTime!
   firstOccurredAt: DateTime!
@@ -11501,6 +11506,7 @@ type ShopifyFunction {
   apiType: String!
   apiVersion: String!
   app: App!
+  appBridge: FunctionsAppBridge!
   appKey: String!
   description: String
   handle: String!

@@ -1,6 +1,7 @@
-import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { appInstallations, shopFunctions } from "../db/schema.ts";
+import { CART_TRANSFORM_TARGET } from "../functions/targets.ts";
 import { contractApp } from "./apps.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { paginate, type PageArgs } from "./paging.ts";
@@ -13,27 +14,32 @@ function deployedFunctions(ctx: AdminGraphqlCtx) {
   // Check the effective token ceiling and the installation's current grant. A concurrent
   // scope downgrade must take effect even when the app credential was already resolved.
   type Installation = typeof shopFunctions.paymentInstallationId | typeof shopFunctions.deliveryInstallationId | typeof shopFunctions.validationInstallationId;
-  const visible = (column: Installation, resource: string) => {
+  const canRead = (resource: string) => {
     const read = "read_" + resource;
-    if (!grant.scopes.has(read)) return isNull(column);
-    return or(isNull(column), and(eq(column, grant.installationId),
-      sql`${appInstallations.grantedScopes} && array[${read}, ${"write_" + resource}]::text[]`));
+    if (!grant.scopes.has(read)) return sql`false`;
+    return sql`${appInstallations.grantedScopes} && array[${read}, ${"write_" + resource}]::text[]`;
   };
+  const visible = (column: Installation, resource: string) =>
+    or(isNull(column), and(eq(column, grant.installationId), canRead(resource)));
   return once(ctx, "shopify-functions", async () => {
     const rows = await ctx.db.select({
       id: shopFunctions.id, title: shopFunctions.title, handle: shopFunctions.handle,
+      description: shopFunctions.description, ui: shopFunctions.ui,
       apiType: shopFunctions.apiType, apiVersion: shopFunctions.apiVersion, inputQuery: shopFunctions.inputQuery,
     }).from(shopFunctions).innerJoin(appInstallations, and(
       eq(appInstallations.orgId, shopFunctions.orgId), eq(appInstallations.appId, shopFunctions.appId),
       eq(appInstallations.id, grant.installationId), isNull(appInstallations.uninstalledAt),
     )).where(and(
       eq(shopFunctions.orgId, ctx.orgId), eq(shopFunctions.appId, grant.appId),
+      // Cart transforms belong to the app and have no installation column.
+      or(ne(shopFunctions.target, CART_TRANSFORM_TARGET), canRead("cart_transforms")),
       visible(shopFunctions.paymentInstallationId, "payment_customizations"),
       visible(shopFunctions.deliveryInstallationId, "delivery_customizations"),
       visible(shopFunctions.validationInstallationId, "validations"),
     )).orderBy(asc(shopFunctions.createdAt), asc(shopFunctions.id));
-    return rows.map(row => ({
-      ...row, appKey: grant.clientId, description: null, useCreationUi: false,
+    return rows.map(({ ui, ...row }) => ({
+      ...row, appKey: grant.clientId, useCreationUi: ui.enableCreate,
+      appBridge: { createPath: ui.paths.create, detailsPath: ui.paths.details },
       app: () => contractApp(ctx, grant.appId),
     }));
   });
