@@ -1,11 +1,13 @@
 // Subscription contracts and their billing attempts in the Admin GraphQL API (CORE-SUB-1). The contract's own fields come from the projection the
 // Customer Account API uses (src/subscriptions/customer-api.ts contractView), so both APIs show the same data; this file adds what only staff and
 // apps read: the customer, the origin order, the delivery method, the renewal orders and the billing attempts.
-import { and, asc, eq, gte, inArray, isNotNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
+import { contractApp } from "./apps.ts";
 import { ordersCutoff } from "../apps/guard.ts";
-import { customerPaymentMethods, customers, orders, products, sellingPlans, subscriptionBillingAttempts, subscriptionContracts, subscriptionCycleChargeAttempts, subscriptionCycleCharges, variants } from "../db/schema.ts";
+import { customerPaymentMethods, customers, media, orders, paymentConsents, products, sellingPlans, subscriptionBillingAttempts, subscriptionContracts, subscriptionCycleChargeAttempts, subscriptionCycleCharges, variants } from "../db/schema.ts";
 import { iso, money } from "../format.ts";
+import { shippingKindOf } from "../fulfillment/local-delivery.ts";
 import { attemptErrorCode } from "../subscriptions/billing-errors.ts";
 import { claimTakes, ownerIndex } from "../subscriptions/cycle-charges.ts";
 import { appliesToAll, contractDiscounts, discountValue } from "../subscriptions/discounts.ts";
@@ -18,7 +20,7 @@ import { once } from "./context.ts";
 import { adminGid, derivedLegacyId, parseTypedGid } from "./gids.ts";
 import { emptyConnection, paginate, paginateInSql } from "./paging.ts";
 import type { PageArgs, PageSort } from "./paging.ts";
-import { customerNode, mailingAddressNode, orderNode } from "./queries.ts";
+import { customerNode, mailingAddressNode, mediaNode, orderNode } from "./queries.ts";
 import { evalSearch, matchDate, matchId, matchText, parseSearchQuery, searchId } from "./search.ts";
 import type { SearchExpr } from "./search.ts";
 import { contractAttributes } from "../subscriptions/custom-attributes.ts";
@@ -197,6 +199,20 @@ const catalogLegacyId = (ctx: AdminGraphqlCtx, table: typeof variants | typeof p
     return new Map(rows.map((r) => [r.id, r.legacyId]));
   });
 
+/** The image is live catalog data. Only fetch it for selected lines and readers with product access. */
+async function variantImage(ctx: AdminGraphqlCtx, line: ContractRow["lines"][number]) {
+  if (ctx.credential.app && !ctx.credential.app.scopes.has("read_products")) return null;
+  const row = await batched(ctx, "subscription-variant-image", line.variantId, async (ids) => {
+    const rows = await ctx.db.select({ id: variants.id, productId: variants.productId, media, createdAt: products.createdAt })
+      .from(variants)
+      .innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId)))
+      .innerJoin(media, and(eq(media.orgId, variants.orgId), eq(media.productId, variants.productId), eq(media.id, variants.mediaId)))
+      .where(and(eq(variants.orgId, ctx.orgId), inArray(variants.id, ids)));
+    return new Map(rows.map((r) => [r.id, r]));
+  });
+  return row?.productId === line.productId ? mediaNode(row.media, row.createdAt).preview.image : null;
+}
+
 /** A contract's lines as SubscriptionLine nodes. */
 async function lineNodes(ctx: AdminGraphqlCtx, c: ContractRow) {
   const ids = await Promise.all(c.lines.map((l) => Promise.all([
@@ -208,6 +224,10 @@ async function lineNodes(ctx: AdminGraphqlCtx, c: ContractRow) {
     return {
       ...n, variantId: variant === undefined ? null : adminGid("ProductVariant", variant), productId: product === undefined ? null : adminGid("Product", product),
       sellingPlanId: plan === undefined ? null : adminGid("SellingPlan", plan),
+      variantImage: () => variantImage(ctx, c.lines[i]),
+      // The stored unit price already includes the plan adjustment. Native renewals repeat it
+      // every cycle. Contract discount codes are accounted for separately.
+      pricingPolicy: { basePrice: n.currentPrice, cycleDiscounts: [] },
     };
   });
 }
@@ -221,12 +241,25 @@ export const lineNode = async (ctx: AdminGraphqlCtx, c: ContractRow, id: string)
 /** Checkout contracts inherit the origin's shipping details until a draft overrides them. */
 async function deliveryMethod(ctx: AdminGraphqlCtx, c: ContractRow) {
   const origin = c.originOrderId ? await loadOrder(ctx, c.originOrderId) : null;
-  const { address, title } = contractShipping(c, origin);
+  const since = ordersCutoff(ctx.credential);
+  if (c.originOrderId && (!origin || origin.customerId !== c.customerId || (since && origin.createdAt < since))) return null;
+  const { address, title, originMethod } = contractShipping(c, origin);
+  // Use the same rate classification as the renewal destination check. Pickup can have
+  // no address, or a leftover checkout address that must never become a destination.
+  const kind = originMethod?.rateId ? shippingKindOf({ id: originMethod.rateId, kind: originMethod.kind ?? "flat" }) : originMethod?.kind;
+  const visibleTitle = ctx.canReadPii ? title : null;
+  const option = { title: visibleTitle, presentmentTitle: visibleTitle };
+  if (kind === "pickup") return { __typename: "SubscriptionDeliveryMethodPickup", pickupOption: option };
   if (!address) return null;
+  // Both address fields are required. Keep the opaque id but withhold the whole
+  // address (including country) and free-form delivery title without PII access.
+  const id = derivedLegacyId(`subscription-ship:${c.id}`);
+  const destination = ctx.canReadPii ? mailingAddressNode(address, id) : { id: adminGid("MailingAddress", id), coordinatesValidated: false };
+  if (kind === "local_delivery") return { __typename: "SubscriptionDeliveryMethodLocalDelivery", address: destination, localDeliveryOption: option };
   return {
     __typename: "SubscriptionDeliveryMethodShipping",
-    address: mailingAddressNode(address, derivedLegacyId(`subscription-ship:${c.id}`)),
-    shippingOption: { title, presentmentTitle: title, code: null, description: null },
+    address: destination,
+    shippingOption: { ...option, code: null, description: null },
   };
 }
 
@@ -256,6 +289,7 @@ export function contractNode(ctx: AdminGraphqlCtx, c: ContractRow) {
   const { lineNodes: _lines, ...view } = contractView(c);
   return {
     ...view,
+    app: () => contractApp(ctx, c.appId),
     // The Admin API counts a policy's interval with an Int where the Customer Account API uses a Count.
     billingPolicy: { interval: c.billingInterval, intervalCount: c.billingIntervalCount, minCycles: null, maxCycles: null, anchors: [] },
     deliveryPolicy: { interval: c.deliveryInterval, intervalCount: c.deliveryIntervalCount, anchors: [] },
@@ -481,7 +515,20 @@ export function paymentMethodNode(ctx: AdminGraphqlCtx, m: PaymentMethodRow) {
       const [row] = await ctx.db.select().from(customers).where(and(eq(customers.orgId, ctx.orgId), eq(customers.id, m.customerId)));
       return row ? customerNode(ctx, row) : null;
     },
-    // Match only this saved method for a merchant-billed contract.
+    mandates: async (args: PageArgs) => {
+      if (!m.consentId || !m.mitEligible || m.revokedAt) return emptyConnection();
+      const t = paymentConsents;
+      const rows = await ctx.db.select({ acceptedAt: t.acceptedAt }).from(t).where(and(
+        eq(t.orgId, ctx.orgId), eq(t.id, m.consentId), eq(t.customerId, m.customerId),
+        eq(t.scope, "mit"), isNull(t.revokedAt),
+      ));
+      // Archway's stored-card consent is general. It does not grant an order-specific mandate.
+      return paginate("PaymentMandateResource", rows, () => m.id, args, row => ({
+        id: adminGid("CustomerPaymentMethod", m.id), createdAt: iso(row.acceptedAt),
+        resourceType: "CREDENTIAL_ON_FILE", resourceId: null,
+      }));
+    },
+    // A customer may have several cards with the same provider.
     subscriptionContracts: async (args: PageArgs) => {
       const t = subscriptionContracts;
       const appId = readerAppId(ctx);
@@ -489,7 +536,8 @@ export function paymentMethodNode(ctx: AdminGraphqlCtx, m: PaymentMethodRow) {
         eq(t.orgId, ctx.orgId), eq(t.customerId, m.customerId), appId ? eq(t.appId, appId) : undefined,
         or(
           and(eq(t.billingEngine, "archway_mit"), eq(t.customerPaymentMethodId, m.id)),
-          m.stripeCustomerId ? and(eq(t.billingEngine, "stripe_billing"), eq(t.stripeCustomerId, m.stripeCustomerId)) : undefined,
+          m.stripeCustomerId && m.stripePaymentMethodId ? and(eq(t.billingEngine, "stripe_billing"),
+            eq(t.stripeCustomerId, m.stripeCustomerId), eq(t.stripePaymentMethodId, m.stripePaymentMethodId)) : undefined,
         ),
       ))
         .orderBy(asc(t.legacyId));

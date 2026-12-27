@@ -23,10 +23,19 @@ import { cartGid, lineGid } from "../cart/cart.ts";
 import { createKey, hashKey } from "../governance/keys.ts";
 import {
   canonicalJson, classificationOf, CREDENTIAL_LIKE, DESTINATION_JSON_KEYS, destinationOrigin, EXCLUDED_TABLES, EXPORT_FORMAT, EXPORT_TABLES, exportTenant,
-  manifestProblem, MODULE_EXPORT_TABLES, parseExact, priorExportFiles, publishExport, REDACTED_COLUMNS, REDACTED_JSON_KEYS, REDACTED_URL_PARTS, REVIEWED_COLUMNS, scrubString, scrubValue,
+  manifestProblem, MODULE_EXPORT_TABLES, parseExact, priorExportFiles, publishExport, REDACTED_COLUMNS, REDACTED_JSON_KEYS, REDACTED_URL_PARTS, REVIEWED_COLUMNS, sanitizeRow, scrubString, scrubValue,
   TenantExportError, unreviewedColumns, URL_POLICY, writeAll,
 } from "./tenant-export.ts";
 import type { Manifest, Writable } from "./tenant-export.ts";
+
+test("carrier links stay private in both delivery records and refund receipts", () => {
+  const url = "https://carrier.example/labels/private-path.pdf?parcel=17";
+  assert.deepEqual(sanitizeRow("cm__reverse_deliveries", { label_url: url, tracking_url: url }),
+    { label_url: "https://carrier.example/", tracking_url: "https://carrier.example/" });
+  const deliveries = [{ label: { fileUrl: url }, tracking: { url } }];
+  assert.deepEqual(sanitizeRow("cm__refund_plans", { result: { processedReturn: { id: "return", deliveries } } }),
+    { result: { processedReturn: { id: "return" } } });
+});
 
 test("credential drift guard flags new checkout and payment references", () => {
   for (const name of ["new_handle", "payment_method_id", "mandate_ref", "scheme_ref", "network_tx_id"]) {
@@ -601,6 +610,8 @@ describe("two-shop export against Postgres", () => {
     assert.deepEqual(manifest.redactedUrlParts, {
       "cm__apps.compliance_urls": ["userinfo", "path", "query", "fragment"],
       "cm__fulfillment_services.callback_url": ["userinfo", "path", "query", "fragment"],
+      "cm__reverse_deliveries.label_url": ["userinfo", "path", "query", "fragment"],
+      "cm__reverse_deliveries.tracking_url": ["userinfo", "path", "query", "fragment"],
       "cm__shipping_labels.label_url": ["userinfo", "path", "query", "fragment"],
       "cm__webhook_subscriptions.callback_url": ["userinfo", "path", "query", "fragment"],
     });

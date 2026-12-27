@@ -6,7 +6,7 @@ import type { Queryable } from "../db/client.ts";
 import { checkouts, orders, shippingRates, shippingZones } from "../db/schema.ts";
 import type { ShippingOffer } from "../db/schema.ts";
 import { shippingKindOf, zoneCoversAddress, zoneIdOfRate } from "../fulfillment/local-delivery.ts";
-import { marketOfCountry } from "../markets/store.ts";
+import { assignedMarket, readMarkets, unmatchedCountry } from "../markets/store.ts";
 import type { MailingAddress } from "../orders/address.ts";
 import type { ContractRow } from "./contracts.ts";
 
@@ -58,8 +58,11 @@ export async function destinationProblems(q: Queryable, orgId: string, c: Contra
 
   // The contract bills in the market its checkout priced in; an address another market serves is priced in that market's currency and prices.
   if (country) {
-    const market = await marketOfCountry(q, orgId, country);
-    if (checkout?.marketId ? market?.id !== checkout.marketId : market && market.currency.trim().toUpperCase() !== c.currency.trim().toUpperCase()) {
+    const markets = await readMarkets(q, orgId);
+    const market = assignedMarket(markets.filter(m => m.enabled), country);
+    if (!market && (checkout?.marketId || unmatchedCountry(markets, country))) {
+      problems.push(`No active market serves the shipping address in ${country}`);
+    } else if (checkout?.marketId ? market?.id !== checkout.marketId : market && market.currency.trim().toUpperCase() !== c.currency.trim().toUpperCase()) {
       problems.push(`The shipping address is in ${country}, which another market serves: this subscription bills in ${c.currency} at its own market's prices`);
     }
   }

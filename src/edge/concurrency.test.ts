@@ -39,6 +39,8 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.loyalty.reverse": "a refunded or cancelled order takes its points back once, in modules/loyalty-policy.test.ts",
   "cm.loyalty.redeem": "an approved redemption is replayed in modules/modules.test.ts",
   "cm.app.create": "replay proven in apps/apps.test.ts (a retried write with the same idempotency key)",
+  "cm.order.payment_terms": "requires a pending manual order. Same-key races run in admin-graphql/payment-terms.test.ts",
+  "cm.web_pixel.configure": "requires an installed app token and its source extension. Same-key races run in admin-graphql/web-pixels.test.ts",
   "cm.app.install_source": "resolves remote manifests outside the tx; same-key replay without re-exposing one-time secrets is proven in apps/source-apps.test.ts",
   "cm.app.upgrade_source": "resolves remote manifests outside the tx; same-key replay without re-exposing one-time secrets is proven in apps/source-apps.test.ts",
   "cm.app.update": "replay proven in apps/apps.test.ts",
@@ -76,6 +78,37 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.order_edit.add_custom_item": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.set_quantity": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.add_discount": "staged order edit; same ledger path, no replay case written",
+  "cm.product_media.reorder": "GraphQL replay in admin-graphql/product-media.test.ts",
+  "cm.variant.append_media": "GraphQL replay in admin-graphql/product-media.test.ts",
+  "cm.variant.detach_media": "GraphQL replay in admin-graphql/product-media.test.ts",
+  "cm.variant.bulk_create": "GraphQL replay in admin-graphql/variant-operations.test.ts",
+  "cm.variant.bulk_delete": "GraphQL replay in admin-graphql/variant-operations.test.ts",
+  "cm.variant.bulk_reorder": "GraphQL replay in admin-graphql/variant-operations.test.ts",
+  "cm.product_options.edit": "GraphQL replay in admin-graphql/product-options.test.ts",
+  "cm.draft_order.bulk": "Versioned tag and deletion replay in admin-graphql/draft-orders.test.ts",
+  "cm.file.batch": "Stale file versions and idempotent retry in admin-graphql/files.test.ts",
+  "cm.redirect.bulk_delete": "Stale redirect batch and retry isolation in admin-graphql/saved-searches.test.ts",
+  "cm.saved_search.manage": "Replay and stale search updates in admin-graphql/saved-searches.test.ts",
+  "cm.discount.bulk": "Replay and stale discount targets in admin-graphql/discount-lifecycle.test.ts",
+  "cm.selling_plan_group.set_membership": "Multi-group approval and replay in admin-graphql/selling-plan-groups.test.ts",
+  "cm.inventory.transfer_ready": "Competing reservations and GraphQL replay in admin-graphql/inventory-transfers.test.ts",
+  "cm.inventory.toggle_activation": "GraphQL replay in admin-graphql/inventory-activation.test.ts",
+  "cm.shipping_profile.configure": "GraphQL replay in admin-graphql/delivery-profiles.test.ts",
+  "cm.collection.duplicate": "GraphQL replay in admin-graphql/catalog-lifecycle.test.ts",
+  "cm.cart_transform.create": "App GraphQL replay after deletion in admin-graphql/cart-transforms.test.ts",
+  "cm.cart_transform.delete": "App GraphQL replay in admin-graphql/cart-transforms.test.ts",
+  "cm.payment_customization.create": "App GraphQL replay in admin-graphql/payment-customizations.test.ts",
+  "cm.payment_customization.update": "App GraphQL replay in admin-graphql/payment-customizations.test.ts",
+  "cm.payment_customization.delete": "App GraphQL replay in admin-graphql/payment-customizations.test.ts",
+  "cm.payment_customization.activate": "App GraphQL replay in admin-graphql/payment-customizations.test.ts",
+  "cm.delivery_customization.create": "App GraphQL replay in admin-graphql/delivery-customizations.test.ts",
+  "cm.delivery_customization.update": "App GraphQL replay in admin-graphql/delivery-customizations.test.ts",
+  "cm.delivery_customization.delete": "App GraphQL replay in admin-graphql/delivery-customizations.test.ts",
+  "cm.delivery_customization.activate": "App GraphQL replay in admin-graphql/delivery-customizations.test.ts",
+  "cm.validation.create": "App GraphQL replay in admin-graphql/validations.test.ts",
+  "cm.validation.update": "App GraphQL replay in admin-graphql/validations.test.ts",
+  "cm.validation.delete": "App GraphQL replay in admin-graphql/validations.test.ts",
+  "cm.order_edit.update_discount": "replay and concurrent removal covered in orders/edit-session.test.ts",
   "cm.order_edit.remove_discount": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.add_shipping_line": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.update_shipping_line": "staged order edit; same ledger path, no replay case written",
@@ -106,6 +139,8 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.draft_order.update": "same ledger path as draft_order.create",
   "cm.draft_order.delete": "same ledger path as draft_order.create",
   "cm.subscription.cancel": "needs a live Stripe subscription; replay proven in subscriptions/subscriptions.test.ts",
+  "cm.subscription.fail": "Admin GraphQL only, requires an eligible local subscription",
+  "cm.subscription.select_delivery": "Customer Account API only, requires a current delivery option for a signed-in buyer",
   "cm.subscription.pause": "needs a live Stripe subscription; replay proven in subscriptions/subscriptions.test.ts",
   "cm.subscription.resume": "needs a live Stripe subscription",
   "cm.subscription.skip": "needs a live Stripe subscription",
@@ -124,6 +159,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.bulk_operation.cancel": "needs a submitted bulk operation; the REST cancel and its 409 on a second call are proven in bulk-operations/bulk-operations.test.ts",
   "cm.staged_upload.create": "its links need the deployment's signing secret; proven in bulk-operations/bulk-operations.test.ts",
   "cm.subscription.unskip": "Admin GraphQL only; needs a live Stripe subscription",
+  "cm.subscription.billing_cycle_batch": "Admin GraphQL only. Concurrent snapshot creation runs in admin-graphql/bulk-cycles.test.ts",
   "cm.subscription.billing_attempt_create": "Admin GraphQL only; needs a Stripe invoice; one pay call for two concurrent calls proven in admin-graphql/subscription-billing-attempt.test.ts",
   "cm.subscription.create": "Admin GraphQL only; needs a customer's saved card",
   "cm.subscription.atomic_create": "Admin GraphQL only; needs a customer's saved card",
@@ -221,6 +257,11 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.local_delivery.zone_delete": "same ledger path as cm.shipping_zone.delete; proven in fulfillment/local-delivery.test.ts", "cm.order.update": "same ledger path as order.close",
   "cm.return.decline": "same ledger path as return.approve",
   "cm.return.create": "same ledger path as return.request + return.approve; proven in returns/exchanges.test.ts",
+  "cm.return.remove": "GraphQL-only removal and same-key retry in admin-graphql/remove.test.ts",
+  "cm.return.process": "GraphQL-only processing and same-key retry in admin-graphql/return-process.test.ts",
+  "cm.return.dispose": "GraphQL-only inventory dispositions and same-key retry in admin-graphql/return-process.test.ts",
+  "cm.return.delivery_create": "GraphQL-only shipment creation and same-key retry in admin-graphql/delivery.test.ts",
+  "cm.return.delivery_update": "GraphQL-only shipment metadata updates and same-key retry in admin-graphql/delivery.test.ts",
   "cm.return.settle_exchange": "money action needing a Stripe port (like cm.payment.refund); replay proven in returns/exchanges.test.ts",
   "cm.return_policy.set": "settings write; same ledger path as cm.brand.set",
   "cm.location.update": "same ledger path as location.create",
@@ -304,8 +345,6 @@ describe("concurrency, retries and bad requests", () => {
     s.collection = await ok("POST", "/collections", { title: "Idem collection", handle: "idem-collection" }, 201);
     s.customer = (await ok("POST", "/customers", { email: "idem@example.com", firstName: "Idem" }, 201));
     s.giftCard = (await ok("POST", "/gift-cards", { initialValue: "10" }, 201)).giftCard;
-    s.market = (await ok("POST", "/markets", { name: "Idem market", regions: [{ countryCode: "DE" }], currencySettings: { baseCurrency: "EUR" }, exchangeRate: { rate: "0.68" } }, 201)).market;
-    s.market2 = (await ok("POST", "/markets", { name: "Idem market two", regions: [{ countryCode: "IT" }], currencySettings: { baseCurrency: "EUR" } }, 201)).market;
     await ok("POST", "/inventory/adjustments", { reason: "other", name: "incoming", changes: [{ delta: 6, inventoryItemId: s.variant.id, locationId: s.annex }] });
     await ok("POST", "/metaobject-definitions", { type: "idem_obj", name: "Idem", displayNameKey: "name", fieldDefinitions: [{ key: "name", name: "Name", type: "single_line_text_field" }] }, 201);
     s.blog = await ok("POST", "/blogs", { title: "Idem blog", handle: "idem-blog" }, 201);
@@ -320,6 +359,9 @@ describe("concurrency, retries and bad requests", () => {
     const c = await w.buy([{ gid: s.variant.gid, quantity: 2 }]);
     await w.pay(c);
     s.orderC = await orderNumber();
+    // Place domestic orders before restricting the shop to the two foreign markets.
+    s.market = (await ok("POST", "/markets", { name: "Idem market", regions: [{ countryCode: "DE" }], currencySettings: { baseCurrency: "EUR" }, exchangeRate: { rate: "0.68" } }, 201)).market;
+    s.market2 = (await ok("POST", "/markets", { name: "Idem market two", regions: [{ countryCode: "IT" }], currencySettings: { baseCurrency: "EUR" } }, 201)).market;
     s.zone = await ok("POST", "/shipping/zones", { name: "Idem zone", countries: ["CA"] }, 201);
     const waitlisted = await w.product("Idem sold out", "idem-sold-out", { priceMinor: 1000, stock: 0 });
     s.waitlistId = crypto.randomUUID();
@@ -329,6 +371,8 @@ describe("concurrency, retries and bad requests", () => {
     await ok("POST", `/inventory/transfers/${s.transferB.id}/ship`, {});
     s.transferS = (await ok("POST", "/inventory/transfers", { originLocationId: w.shop.locationId, destinationLocationId: s.annex, lineItems: [{ inventoryItemId: s.variant.id, quantity: 10 }] }, 201)).inventoryTransfer;
     const shipmentOf = async (quantity: number) => (await ok("POST", `/inventory/transfers/${s.transferS.id}/shipments`, { lines: [{ inventoryItemId: s.variant.id, quantity }] }, 201)).inventoryShipment;
+    s.shipmentEdit = await shipmentOf(1);
+    s.shipmentDelete = await shipmentOf(1);
     s.shipmentShip = await shipmentOf(2);
     s.shipmentReceive = await shipmentOf(2);
     await ok("POST", `/inventory/shipments/${s.shipmentReceive.id}/ship`, {});
@@ -421,11 +465,25 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.tax.set_mode", family: "pricing", req: () => ({ method: "PUT", path: "/tax", body: { mode: "none" } }) },
     // inventory
     { action: "cm.inventory.set", family: "inventory", req: async () => ({ method: "PUT", path: `/variants/${s.variant.id}/stock`, body: { onHand: 30 + (++seq), reason: "received", expectedVersion: await version("cm__variants", s.variant.id) } }) },
+    { action: "cm.inventory.activate", family: "inventory", req: async () => {
+      const item = await w.product("Stock start", uniq("stock-start"), { priceMinor: 1000, stock: 0 });
+      return { method: "POST", path: "/inventory/activate", body: { inventoryItemId: item.variants[0].id, locationId: s.annex, quantity: 3 } };
+    } },
+    { action: "cm.inventory.item_update", family: "inventory", req: async () => {
+      const item = await w.product("Inventory SKU", uniq("stock-sku"), { priceMinor: 1000, stock: 0 });
+      return { method: "PATCH", path: `/inventory/items/${item.variants[0].id}`, body: { expectedVersion: 1, sku: "ABC" } };
+    } },
     { action: "cm.inventory.adjust", family: "inventory", req: () => ({ method: "POST", path: "/inventory/adjustments", body: { reason: "correction", name: "available", changes: [{ delta: -1, inventoryItemId: s.variant.id, locationId: w.shop.locationId }] } }) },
     { action: "cm.inventory.move", family: "inventory", req: () => ({ method: "POST", path: "/inventory/moves", body: { reason: "damaged", changes: [{ quantity: 1, from: { locationId: w.shop.locationId, inventoryItemId: s.variant.id, name: "available" }, to: { locationId: w.shop.locationId, inventoryItemId: s.variant.id, name: "damaged" } }] } }) },
     { action: "cm.inventory.receive_incoming", family: "inventory", req: () => ({ method: "POST", path: "/inventory/incoming/receive", body: { inventoryItemId: s.variant.id, locationId: s.annex, quantity: 2 } }) },
     { action: "cm.inventory.set_threshold", family: "inventory", req: () => ({ method: "PUT", path: `/variants/${s.variant.id}/low-stock-threshold`, body: { locationId: w.shop.locationId, lowStockThreshold: 3 + seq++ } }) },
     { action: "cm.inventory.transfer_create", family: "inventory", req: () => ({ method: "POST", path: "/inventory/transfers", body: { originLocationId: w.shop.locationId, destinationLocationId: s.annex, lineItems: [{ inventoryItemId: s.variant.id, quantity: 1 }] } }) },
+    { action: "cm.inventory_shipment.update", family: "inventory", req: () => ({ method: "PATCH", path: `/inventory/shipments/${s.shipmentEdit.id}`, body: { expectedVersion: 1, trackingNumber: uniq("TRK") } }) },
+    { action: "cm.inventory_shipment.delete", family: "inventory", req: () => ({ method: "DELETE", path: `/inventory/shipments/${s.shipmentDelete.id}`, body: { expectedVersion: 1 } }) },
+    { action: "cm.inventory_shipment.create_in_transit", family: "inventory", req: async () => {
+      const shipmentTransfer = await ok("POST", "/inventory/transfers", { originLocationId: w.shop.locationId, destinationLocationId: s.annex, lineItems: [{ inventoryItemId: s.variant.id, quantity: 1 }] }, 201);
+      return { method: "POST", path: `/inventory/transfers/${shipmentTransfer.inventoryTransfer.id}/shipments/in-transit`, body: { expectedVersion: 1, lines: [{ inventoryItemId: s.variant.id, quantity: 1 }] } };
+    } },
     { action: "cm.inventory_shipment.create", family: "inventory", req: () => ({ method: "POST", path: `/inventory/transfers/${s.transferS.id}/shipments`, body: { lines: [{ inventoryItemId: s.variant.id, quantity: 1 }], trackingNumber: uniq("TRK") } }) },
     { action: "cm.inventory_shipment.ship", family: "inventory", req: () => ({ method: "POST", path: `/inventory/shipments/${s.shipmentShip.id}/ship`, body: {} }) },
     { action: "cm.inventory_shipment.receive", family: "inventory", req: () => ({ method: "POST", path: `/inventory/shipments/${s.shipmentReceive.id}/receive`, body: { lines: [{ shipmentLineId: s.shipmentReceive.lines[0].id, accepted: 1, damaged: 1 }] } }) },
@@ -456,13 +514,21 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.config.apply", family: "admin", req: () => ({ method: "POST", path: "/config/apply", body: { config: { schema: "archway.commerce.config.v1", schema_version: "1", resources: { brand: { slogan: uniq("Slogan") } } } } }) },
     { action: "cm.key.mint", family: "admin", shownOnce: ["key"], req: () => ({ method: "POST", path: "/keys", body: { kind: "person", role: "staff", display: uniq("Idem key") } }) },
     // returns
+    { action: "cm.return.cancel", family: "returns", req: async () => {
+      const { return: opened } = await ok("POST", `/orders/${s.orderB}/returns/create`, {
+        returnLineItems: [{ lineItemId: s.orderLine, quantity: 1, returnReason: "UNWANTED" }],
+      }, 201);
+      return { method: "POST", path: `/returns/${opened.id}/cancel`, body: {} };
+    } },
     { action: "cm.return.request", family: "returns", req: () => ({ method: "POST", path: `/orders/${s.orderB}/returns`, body: { returnLineItems: [{ lineItemId: s.orderLine, quantity: 1, returnReason: "UNWANTED" }] } }), after: (r) => { s.ret = r.return; } },
     { action: "cm.return.approve", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/approve`, body: {} }), after: (r) => { s.ret = r.return; } },
     { action: "cm.return.receive", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/receive`, body: { expectedVersion: s.ret.version, returnLineItems: [{ returnLineItemId: s.ret.returnLineItems[0].id, quantity: 1 }] } }), after: (r) => { s.ret = r.return; } },
     { action: "cm.return.restock", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/restock`, body: { expectedVersion: s.ret.version, returnLineItems: [{ returnLineItemId: s.ret.returnLineItems[0].id, quantity: 1 }] } }), after: (r) => { s.ret = r.return; } },
     { action: "cm.return.close", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/close`, body: {} }) },
+    { action: "cm.return.reopen", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/reopen`, body: {} }) },
     // markets
     { action: "cm.market.create", family: "markets", req: () => ({ method: "POST", path: "/markets", body: { name: uniq("Market"), regions: [{ countryCode: "FR" }], currencySettings: { baseCurrency: "EUR" } } }) },
+    { action: "cm.market.backup_region_update", family: "markets", req: async () => ({ method: "PUT", path: "/backup-region", body: { countryCode: "IT", expectedVersion: (await ok("GET", "/backup-region")).version } }) },
     { action: "cm.market.update", family: "markets", req: async () => ({ method: "PATCH", path: `/markets/${s.market.uuid}`, body: { expectedVersion: (await ok("GET", `/markets/${s.market.uuid}`)).market.version, name: uniq("Renamed") } }) },
     { action: "cm.market.set_prices", family: "markets", req: () => ({ method: "PUT", path: `/markets/${s.market.uuid}/prices`, body: { prices: [{ variantId: s.variant.gid, price: { amount: "9.99", currencyCode: "EUR" } }] } }) },
     { action: "cm.market.remove_prices", family: "markets", req: () => ({ method: "POST", path: `/markets/${s.market.uuid}/prices/delete`, body: { variantIds: [s.variant.gid] } }) },

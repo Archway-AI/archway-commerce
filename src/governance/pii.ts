@@ -16,7 +16,7 @@ const PERSONAL = new Set([
   "email", "emailAddress", "customerName", "cardholderName", "displayName", "phone", "phoneNumber", "firstName", "lastName", "first_name", "last_name", "company",
   "address1", "address2", "city", "zip", "province", "provinceCode", "province_code",
   // A saved segment can contain a name or email search in a predicate value.
-  "queryAst",
+  "queryAst", "savedSearchText", "originalSource",
   "buyerEmail", "customerEmail", "contactEmail", "note", "customerNote", "declineNote", "holdReason", "hold_reason", "attentionReason", "attention_reason", "holdResolutionNote", "staffNote",
   "shippingAddress", "billingAddress", "deliveryAddress", "defaultAddress", "addresses",
   // Who did it, as the caller typed it: a staff member's name, or the customer's own on a privacy request (`by` of an action, a return's requestedBy, who placed or ended a hold).
@@ -108,7 +108,8 @@ const PERSONAL_UNDER: Readonly<Record<string, ReadonlySet<string>>> = {
   // A fulfilment service's callback URL can carry a token in its query (`?key=...`), as a webhook subscription's can: hidden on every REST read and write answer.
   fulfillmentServices: new Set(["callbackUrl"]), fulfillmentService: new Set(["callbackUrl"]),
   // A shipping label's file prints the customer's name and address; a provider's error can quote them; its service name is free text the caller gave.
-  labels: new Set(["labelUrl", "lastError", "serviceName"]), label: new Set(["labelUrl", "lastError", "serviceName"]),
+  labels: new Set(["labelUrl", "lastError", "serviceName"]), label: new Set(["labelUrl", "fileUrl", "public_file_url", "lastError", "serviceName"]),
+  tracking: new Set(["number", "url", "tracking_number", "tracking_url"]),
   // A balance's decline can quote the card holder, and its hosted payment link is the buyer's own page to pay on (db/0895).
   schedules: new Set(["lastError", "paymentUrl"]), schedule: new Set(["lastError", "paymentUrl"]),
 };
@@ -171,6 +172,7 @@ export function redactGovernedParams(action: string, params: unknown): unknown {
       return Object.fromEntries(Object.entries(value).map(([key, v]) => {
         // A personal field hides whatever it holds, a number or a list of numbers as much as a string: the name pass comes first.
         if (isPersonalParam(key)) return [key, null];
+        if ((action === "cm.return.delivery_create" || action === "cm.return.delivery_update") && (key === "tracking" || key === "labelUrl")) return [key, null];
         const sub = schema?.properties?.[key] ?? (typeof schema?.additionalProperties === "object" ? schema.additionalProperties : undefined);
         return [key, walk(v, sub, [...path, key])];
       }));
@@ -227,7 +229,7 @@ const CONFIG_NOTIFICATION_PRIVATE = new Set(["subject", "heading", "introText", 
  * (notifications/copy.ts), whose object keeps its keys with each value null, and the checkout theme's email notes (checkout/theme.ts). */
 const SHOP_MAIL_WORDS = new Set(["emailHeaderNote", "emailFooterNote", "emailMarketingLabel", "smsMarketingLabel"]);
 const blankCopy = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).map((k) => [k, null])) : null);
-const FUNCTION_PRIVATE = new Set(["title", "apiVersion", "exportName", "inputQuery", "configuration"]);
+const FUNCTION_PRIVATE = new Set(["title", "description", "ui", "apiVersion", "exportName", "inputQuery", "configuration"]);
 
 /** `value` with every personal field set to null, at any depth. */
 export function redactPersonal(value: unknown, holder = ""): unknown {

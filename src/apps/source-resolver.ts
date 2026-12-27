@@ -229,6 +229,8 @@ export async function resolveAppSource(sourceInput: string, opts: ResolveAppSour
         const validated = installFunctionInput({
           handle: fnSpec.handle,
           title: fnSpec.title,
+          description: fnSpec.description,
+          ui: fnSpec.ui,
           target: fnSpec.target,
           ...(fnSpec.exportName ? { exportName: fnSpec.exportName } : {}),
           ...(fnSpec.discountClasses ? { discountClasses: fnSpec.discountClasses } : {}),

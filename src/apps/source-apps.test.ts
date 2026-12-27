@@ -7,6 +7,14 @@ import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { ADMIN_TOKEN, mockShop } from "../content/test-support.ts";
 import type { MockShop } from "../content/test-support.ts";
+import { withTx } from "../db/client.ts";
+import { createCartTransform, getCartTransform } from "../functions/cart-transforms.ts";
+import { createDeliveryCustomization } from "../functions/delivery-customizations.ts";
+import { createPaymentCustomization, deletePaymentCustomization } from "../functions/payment-customizations.ts";
+import { createValidation, getValidation } from "../functions/validations.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
+import { staticOutputWasm } from "../functions/test-support.ts";
+import { loadPricingInputs } from "../pricing/load.ts";
 import { createKey } from "../governance/keys.ts";
 import { settleWebhookDeliveries } from "../events/webhooks.ts";
 import type { EventsConfig } from "../events/webhooks.ts";
@@ -67,6 +75,8 @@ function makeManifestV1() {
           {
             handle: "northwind-vip-discount",
             title: "Northwind VIP Discount",
+            description: "Save 10% on member orders.",
+            ui: { enableCreate: false, paths: { create: "/vip/new", details: "/vip/:id" } },
             target: "cart.lines.discounts.generate.run",
             discountClasses: ["PRODUCT", "ORDER"],
             wasm: "dist/vip.wasm",
@@ -105,6 +115,7 @@ function makeManifestV2() {
     extends: {
       commerce: {
         ...base.extends.commerce,
+        functions: base.extends.commerce.functions.map(fn => ({ ...fn, description: null, ui: { paths: { details: "/member/:id" } } })),
         oauth: {
           appUrl: "https://vip.northwind.example.com",
           redirectUrls: ["https://vip.northwind.example.com/auth/cb"],
@@ -197,6 +208,47 @@ function createFakeGithubFetch(): typeof fetch {
     "https://api.github.com/repos/northwind/console-bi/commits/HEAD": JSON.stringify({ sha: SHA_CONSOLE_ONLY }),
     [`https://raw.githubusercontent.com/northwind/console-bi/${SHA_CONSOLE_ONLY}/archway-app.json`]: manifestConsole,
   };
+
+  function addSource(slug: string, version: string, scopes: string[], ...rules: [string, string][]) {
+    const base = makeOAuthManifest();
+    const manifest = {
+      ...base, slug, version,
+      extends: { commerce: {
+        required: true, oauth: { ...base.extends.commerce.oauth, scopes },
+        functions: rules.map(([handle, target]) => ({
+          ...makeManifestV1().extends.commerce.functions[0], handle, target,
+          ...(target === DELIVERY_CUSTOMIZATION_TARGET ? { discountClasses: [], inputQuery: "functions/delivery.graphql" } : {}),
+          ...(target === PAYMENT_CUSTOMIZATION_TARGET ? { discountClasses: [], inputQuery: "functions/payment.graphql" } : {}),
+        })),
+      } },
+    };
+    const sha = createHash("sha256").update(JSON.stringify(manifest)).digest("hex").slice(0, 40);
+    routes[`https://api.github.com/repos/northwind/${slug}/commits/${version}`] = JSON.stringify({ sha });
+    const source = `https://raw.githubusercontent.com/northwind/${slug}/${sha}`;
+    routes[`${source}/archway-app.json`] = JSON.stringify(manifest);
+    routes[`${source}/dist/vip.wasm`] = SAMPLE_WASM;
+    routes[`${source}/functions/input.graphql`] = SAMPLE_QUERY;
+    routes[`${source}/functions/delivery.graphql`] = "query { cart { lines { id quantity } } }";
+    routes[`${source}/functions/payment.graphql`] = "query { paymentMethods { id name } }";
+  }
+  const both = ["write_payment_customizations", "write_delivery_customizations"];
+  addSource("checkout-options", "1.0.0", both, ["alpha", PAYMENT_CUSTOMIZATION_TARGET], ["beta", DELIVERY_CUSTOMIZATION_TARGET]);
+  addSource("checkout-options", "2.0.0", both, ["alpha", DELIVERY_CUSTOMIZATION_TARGET], ["beta", PAYMENT_CUSTOMIZATION_TARGET]);
+  addSource("checkout-options", "3.0.0", both, ["alpha", DELIVERY_CUSTOMIZATION_TARGET], ["beta", DELIVERY_CUSTOMIZATION_TARGET]);
+  addSource("checkout-options", "4.0.0", both, ["alpha", PAYMENT_CUSTOMIZATION_TARGET], ["beta", PAYMENT_CUSTOMIZATION_TARGET]);
+  addSource("checkout-options", "5.0.0", ["write_payment_customizations"], ["alpha", DELIVERY_CUSTOMIZATION_TARGET], ["beta", PAYMENT_CUSTOMIZATION_TARGET]);
+  const paymentGrant = ["write_payment_customizations", "write_discounts"];
+  addSource("payments-app", "1.0.0", paymentGrant, ["rule", LINES_DISCOUNT_TARGET], ["swap", LINES_DISCOUNT_TARGET]);
+  addSource("payments-app", "2.0.0", paymentGrant, ["rule", PAYMENT_CUSTOMIZATION_TARGET], ["swap", LINES_DISCOUNT_TARGET]);
+  addSource("payments-app", "3.0.0", paymentGrant, ["swap", PAYMENT_CUSTOMIZATION_TARGET], ["rule", LINES_DISCOUNT_TARGET]);
+  addSource("payments-app", "4.0.0", paymentGrant, ["swap", LINES_DISCOUNT_TARGET], ["rule", PAYMENT_CUSTOMIZATION_TARGET]);
+  const grant = ["write_cart_transforms", "write_validations"];
+  addSource("pack-app", "1.0.0", grant);
+  addSource("pack-app", "1.1.0", grant);
+  addSource("pack-app", "1.2.0", grant, ["pack", LINES_DISCOUNT_TARGET]);
+  addSource("pack-app", "1.3.0", []);
+  addSource("pack-app", "1.4.0", grant, ["pack", CART_TRANSFORM_TARGET]);
+  addSource("discount-app", "1.0.0", ["write_discounts"], ["pack", LINES_DISCOUNT_TARGET]);
 
   return (async (input: string | URL | Request) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -301,6 +353,8 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     assert.equal(fns.functions.length, 1);
     assert.equal(fns.functions[0].handle, "northwind-vip-discount");
     assert.equal(fns.functions[0].enabled, false);
+    assert.equal(fns.functions[0].description, "Save 10% on member orders.");
+    assert.deepEqual(fns.functions[0].ui, { enableCreate: false, paths: { create: "/vip/new", details: "/vip/:id" } });
 
     const blocks = await s.ok("GET", "/checkout-blocks");
     assert.equal(blocks.blocks.length, 2);
@@ -374,6 +428,12 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     assert.equal(upgradeReplay.app.id, upgraded.app.id);
     assert.equal(upgradeReplay.app.source.pinnedSha, SHA_V2);
     assert.equal(upgradeReplay.accessToken, undefined);
+
+    const updatedFunction = await s.ok("GET", `/functions/${fns.functions[0].id}`);
+    assert.equal(updatedFunction.version, 2);
+    assert.equal(updatedFunction.description, null);
+    assert.deepEqual(updatedFunction.ui, { enableCreate: true, paths: { create: "/", details: "/member/:id" } });
+    assert.deepEqual(updatedFunction.configuration, { percentOff: 10 });
 
     const blocksAfterUpgrade = await s.ok("GET", "/checkout-blocks");
     assert.equal(blocksAfterUpgrade.blocks.length, 2);
@@ -460,5 +520,159 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
       expectedSha: SHA_OAUTH,
     });
     assert.equal(dup.status, 409);
+  });
+
+  test("source upgrades preserve standalone transforms and validations and retire them on scope reduction", async () => {
+    const rejected = await s.admin("POST", "/apps/inspect-source", { source: "northwind/pack-app@1.4.0" });
+    assert.equal(rejected.status, 422);
+    assert.match(rejected.json.error, /standalone deployment.*cartTransformCreate/);
+    const install = async (source: string) => {
+      const info = await s.ok("POST", "/apps/inspect-source", { source });
+      return s.ok("POST", "/apps/install-source", { source, expectedSha: info.pinnedSha, expectedManifestSha256: info.manifestSha256 }, 201);
+    };
+    const installed = await install("northwind/pack-app@1.0.0");
+    const owner = { appId: installed.app.id, installationId: installed.app.installation.id };
+    const fn = await s.ok("POST", "/functions", {
+      appId: owner.appId, target: CART_TRANSFORM_TARGET, handle: "pack", title: "Standalone pack",
+      inputQuery: "query { cart { lines { id quantity } } }",
+      wasmBase64: Buffer.from(staticOutputWasm('{"operations":[]}')).toString("base64"),
+    }, 201);
+    const active = await withTx(s.db, tx => createCartTransform(tx, s.orgId, owner, {
+      functionId: fn.id, functionVersion: fn.version, functionHandle: fn.handle, blockOnFailure: false, metafields: [],
+    }));
+    const guard = await s.ok("POST", "/functions", {
+      appId: owner.appId, target: VALIDATION_TARGET, handle: "check-pack", title: "Validate pack",
+      inputQuery: "query { cart { lines { id quantity } } }",
+      wasmBase64: Buffer.from(staticOutputWasm('{"operations":[]}')).toString("base64"),
+    }, 201);
+    const validation = await withTx(s.db, tx => createValidation(tx, s.orgId, owner, {
+      functionHandle: guard.handle, functionId: guard.id, functionVersion: guard.version, enabled: true,
+    }));
+    const upgrade = async (version: string) => {
+      const source = "northwind/pack-app@" + version;
+      const info = await s.ok("POST", "/apps/inspect-source", { source, appId: owner.appId });
+      return s.admin("POST", `/apps/${owner.appId}/upgrade-source`, {
+        source, expectedSha: info.pinnedSha, expectedManifestSha256: info.manifestSha256, acknowledgeDiffHash: info.diffHash,
+      });
+    };
+    const registrations = async () => (await loadPricingInputs(s.db, s.orgId, {
+      buyerEmail: null, buyerCountry: null, deliveryAddress: null,
+    })).functions.filter(row => row.cartTransform).map(row => row.cartTransform!.id);
+    assert.equal((await upgrade("1.1.0")).status, 200);
+    assert.deepEqual(await getCartTransform(s.db, s.orgId, owner, active.id), active);
+    assert.deepEqual(await getValidation(s.db, s.orgId, owner, validation.id), validation);
+    const collision = await upgrade("1.2.0");
+    assert.equal(collision.status, 409);
+    assert.equal(collision.json.userErrors[0].code, "TAKEN");
+    const same = await s.ok("GET", `/functions/${fn.id}`);
+    assert.equal(same.target, CART_TRANSFORM_TARGET);
+    assert.equal(same.enabled, true);
+    assert.equal(same.wasmSha256, fn.wasmSha256);
+    const other = await install("northwind/discount-app@1.0.0");
+    assert.equal(other.app.ownedResources.functions, 1);
+    assert.deepEqual(await registrations(), [active.id]);
+    const reduced = await upgrade("1.3.0");
+    assert.equal(reduced.status, 200);
+    assert.deepEqual(reduced.json.app.installation.grantedScopes, []);
+    assert.equal((await s.ok("GET", `/functions/${fn.id}`)).enabled, false);
+    assert.deepEqual(await registrations(), []);
+    assert.equal((await upgrade("1.1.0")).status, 200);
+    assert.equal(await getCartTransform(s.db, s.orgId, owner, active.id), null);
+    const retired = await getValidation(s.db, s.orgId, owner, validation.id);
+    assert.equal(retired?.enabled, false);
+    assert.equal(retired?.version, validation.version + 1);
+    assert.deepEqual(await registrations(), []);
+  });
+
+  test("a source upgrade retains explicit app payment modules and cannot switch an enabled rule past the shop limit", async () => {
+    const source = "northwind/payments-app@1.0.0";
+    const info = await s.ok("POST", "/apps/inspect-source", { source });
+    const { app } = await s.ok("POST", "/apps/install-source", {
+      source, expectedSha: info.pinnedSha, expectedManifestSha256: info.manifestSha256, enableFunctions: true,
+    }, 201);
+    const owner = { appId: app.id, installationId: app.installation.id };
+    const fn = await s.ok("POST", "/functions", {
+      appId: app.id, target: PAYMENT_METHODS_TRANSFORM_TARGET, handle: "settings", title: "App payment settings",
+      inputQuery: "query { paymentMethods { id name } }",
+      wasmBase64: Buffer.from(staticOutputWasm('{"operations":[]}')).toString("base64"),
+    }, 201);
+    const active = await withTx(s.db, async tx => {
+      const rows = [];
+      for (let i = 0; i < 25; i++) {
+        rows.push(await createPaymentCustomization(tx, s.orgId, owner, {
+          title: `Payment ${i}`, enabled: true, functionId: fn.id, functionVersion: fn.version, functionHandle: fn.handle,
+        }));
+      }
+      return rows;
+    });
+    const change = async (version: string) => {
+      const source = "northwind/payments-app@" + version;
+      const upgrade = await s.ok("POST", "/apps/inspect-source", { source, appId: app.id });
+      return s.admin("POST", `/apps/${app.id}/upgrade-source`, {
+        source, expectedSha: upgrade.pinnedSha, expectedManifestSha256: upgrade.manifestSha256, acknowledgeDiffHash: upgrade.diffHash,
+      });
+    };
+    const refused = await change("2.0.0");
+    assert.equal(refused.status, 409);
+    assert.equal(refused.json.userErrors[0].code, "MAXIMUM_ACTIVE_PAYMENT_CUSTOMIZATIONS");
+    await withTx(s.db, tx => deletePaymentCustomization(tx, s.orgId, owner, active[0].id, active[0].version));
+    // Both orders of the two handles must be valid at the cap.
+    for (const [version, expected] of [["2.0.0", "rule"], ["3.0.0", "swap"], ["4.0.0", "rule"]]) {
+      assert.equal((await change(version)).status, 200, version);
+      const { functions } = await loadPricingInputs(s.db, s.orgId, {
+        buyerEmail: null, buyerCountry: null, deliveryAddress: null,
+      }, undefined, [], undefined, { paymentCustomizations: true });
+      assert.deepEqual(functions.filter(row => row.target === PAYMENT_CUSTOMIZATION_TARGET).map(row => row.handle), [expected]);
+      assert.deepEqual(functions.filter(row => row.id === fn.id).map(row => row.paymentCustomization?.id), active.slice(1).map(row => row.id));
+    }
+  });
+
+  test("a checkout app can swap payment and delivery slots at both limits without losing its standalone deployments", async t => {
+    const shop = await mockShop("source_delivery_upgrade", { events: config });
+    t.after(() => shop.dropAll());
+    const source = "northwind/checkout-options@1.0.0";
+    const info = await shop.ok("POST", "/apps/inspect-source", { source });
+    const { app } = await shop.ok("POST", "/apps/install-source", {
+      source, expectedSha: info.pinnedSha, expectedManifestSha256: info.manifestSha256, enableFunctions: true,
+    }, 201);
+    const owner = { appId: app.id, installationId: app.installation.id };
+    const deploy = (handle: string, target: string) => shop.ok("POST", "/functions", {
+      appId: app.id, handle, title: handle, target, inputQuery: "query { cart { lines { id } } }",
+      wasmBase64: Buffer.from(staticOutputWasm('{"operations":[]}')).toString("base64"),
+    }, 201);
+    const delivery = await deploy("delivery-options", DELIVERY_OPTIONS_TRANSFORM_TARGET);
+    const payment = await deploy("payment-options", PAYMENT_METHODS_TRANSFORM_TARGET);
+    await withTx(shop.db, async tx => {
+      for (let i = 0; i < 24; i++) {
+        const settings = { enabled: true, title: `Option ${i}` };
+        await createDeliveryCustomization(tx, shop.orgId, owner, { ...settings, functionHandle: delivery.handle, functionVersion: delivery.version, functionId: delivery.id });
+        await createPaymentCustomization(tx, shop.orgId, owner, { ...settings, functionHandle: payment.handle, functionVersion: payment.version, functionId: payment.id });
+      }
+    });
+    const change = async (version: string) => {
+      const source = "northwind/checkout-options@" + version;
+      const upgrade = await shop.ok("POST", "/apps/inspect-source", { source, appId: app.id });
+      return shop.admin("POST", `/apps/${app.id}/upgrade-source`, {
+        source, expectedSha: upgrade.pinnedSha, expectedManifestSha256: upgrade.manifestSha256, acknowledgeDiffHash: upgrade.diffHash,
+      });
+    };
+    const rules = async () => (await loadPricingInputs(shop.db, shop.orgId, {
+      buyerEmail: null, buyerCountry: null, deliveryAddress: null,
+    }, undefined, [], undefined, { paymentCustomizations: true })).functions;
+    const activated = await rules();
+    assert.equal(activated.length, 50);
+    assert.equal((await change("2.0.0")).status, 200);
+    const swapped = await rules();
+    assert.deepEqual(swapped.filter(f => f.target === DELIVERY_CUSTOMIZATION_TARGET).map(f => f.handle), ["alpha"]);
+    assert.deepEqual(swapped.filter(f => f.target === PAYMENT_CUSTOMIZATION_TARGET).map(f => f.handle), ["beta"]);
+    assert.deepEqual(swapped.filter(f => f.id === delivery.id), activated.filter(f => f.id === delivery.id));
+    assert.deepEqual(swapped.filter(f => f.id === payment.id), activated.filter(f => f.id === payment.id));
+    assert.equal((await change("3.0.0")).json.userErrors[0].code, "MAXIMUM_ACTIVE_DELIVERY_CUSTOMIZATIONS");
+    assert.equal((await change("4.0.0")).json.userErrors[0].code, "MAXIMUM_ACTIVE_PAYMENT_CUSTOMIZATIONS");
+    assert.deepEqual(await rules(), swapped);
+    assert.equal((await change("5.0.0")).status, 200);
+    const after = await rules();
+    assert.equal(after.filter(f => f.id === delivery.id).length, 0);
+    assert.equal(after.filter(f => f.id === payment.id).length, 24);
   });
 });

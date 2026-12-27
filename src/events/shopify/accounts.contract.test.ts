@@ -3,7 +3,12 @@
 // checks real values: the ids are the numbers the database holds, the names and addresses are the ones that were written.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { mockShop } from "../../content/test-support.ts";
+import { adminGid, derivedLegacyId } from "../../admin-graphql/gids.ts";
+import { actionNeeds, topicAlso, topicNeeds } from "../../apps/scopes.ts";
+import { redactWebhookPayload } from "../../governance/pii.ts";
+import { EVENT_CATALOGUE } from "../catalogue.ts";
+import { problems } from "../schema.ts";
+import { ADMIN_TOKEN, mockShop } from "../../content/test-support.ts";
 import type { MockShop } from "../../content/test-support.ts";
 import { FakeStripe } from "../../checkout/test-support.ts";
 import { customerApp, newClient, signIn } from "../../customer/test-support.ts";
@@ -13,16 +18,17 @@ import { deliver as deliverStripe } from "../../checkout/test-support.ts";
 import { sellingPlans } from "../../db/schema.ts";
 import { GROUP_BODY, planCart, startCheckout, subscriptionEvent, subscriptionSessionEvent, world } from "../../subscriptions/test-support.ts";
 import type { World } from "../../subscriptions/test-support.ts";
-import { renderPayload } from "./render.ts";
-import { settleWebhookDeliveries } from "../webhooks.ts";
+import { renderPayload, ResourceGone } from "./render.ts";
+import { ADMIN_TOKEN as ORDER_ADMIN_TOKEN, orderWorld, type OrderWorld } from "../../orders/test-support.ts";
+import { deliverWebhooks, retryDelayMs, settleWebhookDeliveries } from "../webhooks.ts";
 import type { EventsConfig } from "../webhooks.ts";
-import { assertMatchesSample, SAMPLES, webhookProbe } from "./contract-support.ts";
+import { assertMatchesSample, openReverseFulfillment, SAMPLES, webhookProbe } from "./contract-support.ts";
 import type { Delivered } from "./contract-support.ts";
 
 type Json = any;
 const config: EventsConfig = { key: "test-webhook-key-not-a-secret", allowInsecure: false, shopDomain: "mock.example", inline: false };
 
-const CUSTOMER_EXTRA = { extra: { tags: "Shopify's customer payload carries tags; the sample leaves it out", email_marketing_consent: "same: the email consent decision", sms_marketing_consent: "same: Archway has no SMS channel, so null" } };
+const CUSTOMER_EXTRA = { extra: { tags: "Shopify's customer payload carries tags; the sample leaves it out", email_marketing_consent: "same: the email consent decision", sms_marketing_consent: "same: the SMS consent decision" } };
 
 describe("accounts webhooks carry Shopify's REST resources", () => {
   let s: MockShop;
@@ -37,7 +43,7 @@ describe("accounts webhooks carry Shopify's REST resources", () => {
   before(async () => {
     s = await mockShop("acct", { events: config });
     probe = webhookProbe(s, config);
-    await probe.subscribe("customers/create", "customers/update", "customers/enable", "customers_email_marketing_consent/update", "shop/update", "customers/data_request", "customers/redact");
+    await probe.subscribe("customers/create", "customers/update", "customers/enable", "customers_email_marketing_consent/update", "customers_marketing_consent/update", "shop/update", "customers/data_request", "customers/redact");
   });
   after(async () => { await settleWebhookDeliveries(); await s.dropAll(); });
 
@@ -100,6 +106,44 @@ describe("accounts webhooks carry Shopify's REST resources", () => {
     assert.deepEqual([body.first_name, body.last_name, body.note, body.phone], ["Augusta", "King", null, null]);
     assert.equal(body.addresses.length, 2);
     assert.equal(body.default_address.address1, "1 Main St");
+  });
+
+  test("email and SMS marketing decisions reach separate Shopify subscribers", async () => {
+    const phone = "+16135550122";
+    const email = "consent@example.test";
+    await s.ok("POST", "/customers", { email, phone }, 201);
+    const row = await customerRow(email);
+    await probe.collect();
+    const response = await s.app.request("/admin/api/2026-10/graphql.json", {
+      method: "POST",
+      headers: { "x-shopify-access-token": ADMIN_TOKEN, "content-type": "application/json", "idempotency-key": "consent-hook" },
+      body: JSON.stringify({ query: `mutation {
+        customerEmailMarketingConsentUpdate(input: {
+          customerId:"gid://shopify/Customer/${row.legacy_id}",
+          emailMarketingConsent:{ marketingState:PENDING marketingOptInLevel:SINGLE_OPT_IN }
+        }) { userErrors { message } }
+      }` }),
+    });
+    const result = await response.json() as Json;
+    assert.equal(result.errors, undefined);
+    assert.deepEqual(result.data.customerEmailMarketingConsentUpdate.userErrors, []);
+    const emailOnly = await probe.collect();
+    const decision = byTopic(emailOnly, "customers_email_marketing_consent/update");
+    assert.equal(decision.email_marketing_consent.state, "pending");
+    assert.equal(decision.email_marketing_consent.opt_in_level, "single_opt_in");
+    assert.equal(emailOnly.some(d => d.topic === "customers_marketing_consent/update"), false);
+    await s.ok("PUT", `/customers/${row.id}/sms-marketing-consent`, {
+      smsMarketingConsent: { marketingState: "SUBSCRIBED", marketingOptInLevel: "CONFIRMED_OPT_IN", consentUpdatedAt: "2025-01-02T03:00:00Z" },
+    });
+    const smsOnly = await probe.collect();
+    const sms = byTopic(smsOnly, "customers_marketing_consent/update");
+    assertMatchesSample("customers_marketing_consent/update", sms);
+    assert.deepEqual(sms, {
+      id: Number(row.legacy_id), phone, sms_marketing_consent: {
+        state: "subscribed", opt_in_level: "confirmed_opt_in", consent_collected_from: "other", consent_updated_at: "2025-01-02T03:00:00.000Z",
+      },
+    });
+    assert.equal(smsOnly.some(d => d.topic === "customers_email_marketing_consent/update"), false);
   });
 
   test("customers/enable: a guest with an order signs in; the account is enabled and verified", async () => {
@@ -235,6 +279,222 @@ describe("shop/redact", () => {
   });
 });
 
+function returnDeliveries(w: OrderWorld, retryTopic: string) {
+  const sent: Delivered[] = [];
+  const collect = (now: Date, status: number) => deliverWebhooks(w.db, config, {
+    now,
+    fetch: async (url, init) => {
+      const headers = init!.headers as Record<string, string>;
+      const topic = headers["x-shopify-topic"];
+      const raw = String(init!.body);
+      sent.push({ topic, headers, body: JSON.parse(raw), raw, url: String(url) });
+      return new Response("", { status: topic === retryTopic ? status : 200 });
+    },
+  });
+  return { sent, collect };
+}
+
+test("removals preserve approval quantities, fee changes and the first webhook through a later edit and retry", async t => {
+  const w = await orderWorld("return-updates", { events: config });
+  t.after(() => w.done());
+  const topic = "returns/update";
+  assert.deepEqual(actionNeeds("cm.return.remove"), ["write_returns"]);
+  assert.deepEqual(topicNeeds(topic), ["read_returns"]);
+  assert.deepEqual(topicAlso(topic), []);
+  for (const name of [topic, "returns/request", "returns/approve", "returns/close"]) {
+    await w.ok("POST", "/webhooks", { topic: name, webhookSubscription: { callbackUrl: "https://probe.example.com/updates", format: "JSON" } }, 201);
+  }
+  const order = await w.place([{ variant: w.shop.A, quantity: 3 }]);
+  await w.ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+  const { returnId, returnLineId, restockingFeeId, shippingFeeId, remove } =
+    await openReverseFulfillment(w.app, ORDER_ADMIN_TOKEN, adminGid("Order", order.legacyId), 3, { restockingPercent: 10, shipping: "1.25" });
+  assert.ok(restockingFeeId && shippingFeeId);
+  const { sent, collect } = returnDeliveries(w, topic);
+  assert.equal(await remove(2), 1);
+  const start = Date.now() + 1000;
+  assert.equal((await collect(new Date(start), 503)).failed, 1);
+  for (const name of ["returns/request", "returns/approve"]) {
+    const { body } = sent.find(d => d.topic === name)!;
+    assert.equal(body.total_return_line_items, 3);
+    assert.equal(body.return_line_items[0].quantity, 3);
+    assert.equal(body.return_line_items[0].admin_graphql_api_id, returnLineId);
+    assert.equal(body.return_shipping_fees[0].admin_graphql_api_id, shippingFeeId);
+    assert.deepEqual(body.return_shipping_fees[0].price.shop_money, { amount: "1.25", currency_code: "CAD" });
+  }
+  const [first] = sent.filter(d => d.topic === topic);
+  assertMatchesSample(topic, first.body);
+  assert.deepEqual(first.body, {
+    admin_graphql_api_id: returnId,
+    return_line_items: { removals: [{ admin_graphql_api_id: returnLineId, delta: 2 }] },
+    restocking_fees: { updates: [{ admin_graphql_api_id: restockingFeeId }], removals: [] },
+    return_shipping_fees: { updates: [], removals: [] },
+  });
+  assert.equal(await remove(1), 0);
+  const snapshots = await w.events(topic);
+  assert.equal(snapshots.length, 2);
+  for (const row of snapshots) assert.deepEqual(problems(EVENT_CATALOGUE[topic].payload, row), []);
+  const changed = snapshots[0].restocking_fees.updates[0];
+  assert.ok(BigInt(changed.before_minor) > BigInt(changed.after_minor));
+  assert.equal(snapshots[1].restocking_fees.removals[0].before_minor, changed.after_minor);
+  assert.equal(snapshots[1].return_shipping_fees.removals[0].before_minor, "125");
+  await collect(new Date(start + retryDelayMs(1) + 5000), 200);
+  const updates = sent.filter(d => d.topic === topic);
+  assert.equal(updates.length, 3);
+  const repeated = updates.filter(d => d.headers["x-shopify-event-id"] === first.headers["x-shopify-event-id"]);
+  assert.equal(repeated.length, 2);
+  assert.equal(repeated[1].raw, first.raw);
+  assert.equal(repeated[1].headers["x-shopify-webhook-id"], first.headers["x-shopify-webhook-id"]);
+  const last = updates.find(d => d.headers["x-shopify-event-id"] !== first.headers["x-shopify-event-id"])!;
+  assert.deepEqual(last.body, {
+    admin_graphql_api_id: returnId,
+    return_line_items: { removals: [{ admin_graphql_api_id: returnLineId, delta: 1 }] },
+    restocking_fees: { updates: [], removals: [{ admin_graphql_api_id: restockingFeeId }] },
+    return_shipping_fees: { updates: [], removals: [{ admin_graphql_api_id: shippingFeeId }] },
+  });
+  assert.equal(sent.filter(d => d.topic === "returns/close").length, 1);
+});
+
+test("return shipment retries preserve the first label and tracking snapshot without exposing notification details", async t => {
+  const w = await orderWorld("return-shipping", { events: config });
+  t.after(() => w.done());
+  const topic = "reverse_deliveries/attach_deliverable";
+  assert.deepEqual(topicNeeds(topic), ["read_returns"]);
+  assert.deepEqual(topicAlso(topic), ["read_customers"]);
+  await w.ok("POST", "/webhooks", { topic, webhookSubscription: { callbackUrl: "https://probe.example.com/return-shipping", format: "JSON" } }, 201);
+  const order = await w.place([{ variant: w.shop.A, quantity: 1 }]);
+  await w.ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+  const { returnId, ship, graphql } = await openReverseFulfillment(w.app, ORDER_ADMIN_TOKEN, adminGid("Order", order.legacyId), 1);
+  const { sent, collect } = returnDeliveries(w, topic);
+  const tracking = { number: "1Z999AA10123456784", url: "https://returns.example.com/parcel/first" };
+  const delivery = await ship(tracking);
+  const start = Date.now() + 1000;
+  assert.equal((await collect(new Date(start), 503)).failed, 1);
+  assert.equal(sent.length, 1);
+  const [first] = sent;
+  assert.equal(first.topic, topic);
+  assertMatchesSample(topic, first.body);
+  const uuid = delivery.id.split("/").at(-1);
+  assert.deepEqual(first.body, {
+    id: Number(derivedLegacyId(uuid)), admin_graphql_api_id: delivery.id,
+    return: { id: Number(returnId.split("/").at(-1)), admin_graphql_api_id: returnId },
+    shipping_deliverable: {
+      tracking: { carrier_name: delivery.deliverable.tracking.carrierName, tracking_number: tracking.number, tracking_url: tracking.url },
+      label: { public_file_url: null, created_at: null },
+    },
+  });
+  const url = "https://returns.example.com/label.pdf";
+  const { reverseDeliveryShippingUpdate: updated } = await graphql(`mutation($id: ID!, $url: URL!) {
+    reverseDeliveryShippingUpdate(reverseDeliveryId: $id, labelInput: {fileUrl: $url}, notifyCustomer: false) {
+      reverseDelivery { deliverable { ... on ReverseDeliveryShippingDeliverable { label { createdAt } } } }
+      userErrors { message }
+    }
+  }`, { id: delivery.id, url });
+  assert.deepEqual(updated.userErrors, []);
+  const snapshots = await w.events(topic);
+  assert.equal(snapshots.length, 2);
+  for (const row of snapshots) {
+    assert.deepEqual(problems(EVENT_CATALOGUE[topic].payload, row), []);
+    assert.equal(row.order_id, order.id);
+    assert.equal(row.delivery_id, uuid);
+    assert.equal(row.notify_customer, false);
+  }
+  assert.equal(snapshots[1].delivery_version, snapshots[0].delivery_version + 1);
+  await collect(new Date(start + retryDelayMs(1) + 5000), 200);
+  assert.equal(sent.length, 3);
+  const same = sent.filter(d => d.headers["x-shopify-event-id"] === first.headers["x-shopify-event-id"]);
+  assert.equal(same.length, 2);
+  assert.equal(same[1].raw, first.raw);
+  const next = sent.find(d => d.headers["x-shopify-event-id"] !== first.headers["x-shopify-event-id"])!;
+  const created_at = updated.reverseDelivery.deliverable.label.createdAt;
+  assert.deepEqual(next.body, {
+    ...first.body,
+    shipping_deliverable: { tracking: first.body.shipping_deliverable.tracking, label: { public_file_url: url, created_at } },
+  });
+  await assert.rejects(renderPayload({
+    db: w.db, orgId: w.shop.orgId, topic, shopDomain: "mock.example", metafieldNamespaces: [], at: new Date(),
+  }, { id: first.body.id, redacted: true }), ResourceGone);
+  const masked = redactWebhookPayload(topic, next.body, true) as Json;
+  assert.deepEqual(masked.shipping_deliverable, {
+    tracking: { carrier_name: delivery.deliverable.tracking.carrierName, tracking_number: null, tracking_url: null },
+    label: { public_file_url: null, created_at },
+  });
+});
+
+test("a reverse fulfillment delivery retries the original disposition after a second partial write", async t => {
+  const w = await orderWorld("dispositions", { events: config });
+  t.after(() => w.done());
+  const topic = "reverse_fulfillment_orders/dispose";
+  await w.ok("POST", "/webhooks", { topic, webhookSubscription: { callbackUrl: "https://probe.example.com/warehouse", format: "JSON" } }, 201);
+  const order = await w.place([{ variant: w.shop.A, quantity: 3 }]);
+  await w.ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+  const { reverseId, lineId, dispose } = await openReverseFulfillment(w.app, ORDER_ADMIN_TOKEN, adminGid("Order", order.legacyId), 3);
+  const { sent, collect } = returnDeliveries(w, topic);
+  const locationId = adminGid("Location", w.shop.locationId);
+  await dispose({ dispositionType: "RESTOCKED", quantity: 2, locationId });
+  const start = Date.now() + 1000;
+  assert.equal((await collect(new Date(start), 503)).failed, 1);
+  const [first] = sent;
+  assert.equal(first.topic, topic);
+  assertMatchesSample(topic, first.body);
+  const ref = (gid: string) => ({ id: Number(derivedLegacyId(gid.split("/").at(-1)!)), admin_graphql_api_id: gid });
+  assert.deepEqual(first.body, {
+    ...ref(reverseId), total_dispositions: 1, dispositions: [{
+      reverse_fulfillment_order_line_item: ref(lineId), reverse_delivery_line_item: null,
+      type: "restocked", location: ref(locationId), quantity: 2,
+    }],
+  });
+  await dispose({ dispositionType: "MISSING", quantity: 1 });
+  const rows = await w.events(topic);
+  assert.equal(rows.length, 2);
+  for (const row of rows) assert.deepEqual(problems(EVENT_CATALOGUE[topic].payload, row), []);
+  await collect(new Date(start + retryDelayMs(1) + 5000), 200);
+  assert.equal(sent.length, 3);
+  const retries = sent.filter(d => d.headers["x-shopify-event-id"] === first.headers["x-shopify-event-id"]);
+  assert.equal(retries.length, 2);
+  assert.equal(retries[1].raw, first.raw);
+  const second = sent.find(d => d.headers["x-shopify-event-id"] !== first.headers["x-shopify-event-id"])!;
+  assert.deepEqual(second.body.dispositions, [{ ...first.body.dispositions[0], location: null, type: "missing", quantity: 1 }]);
+});
+
+test("a delayed cancellation and its retry preserve one return's original transitions", async t => {
+  const w = await orderWorld("return-events", { events: config });
+  t.after(() => w.done());
+  for (const topic of ["returns/request", "returns/approve", "returns/cancel"]) {
+    await w.ok("POST", "/webhooks", { topic, webhookSubscription: { callbackUrl: "https://probe.example.com/returns", format: "JSON" } }, 201);
+  }
+  const order = await w.place([{ variant: w.shop.A, quantity: 1 }]);
+  await w.ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+  const [line] = (await w.t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [w.shop.orgId, order.id])).rows;
+  const open = async () => (await w.ok("POST", `/orders/${order.number}/returns/create`, {
+    returnLineItems: [{ lineItemId: line.id, quantity: 1, customerNote: "changed my mind" }],
+  }, 201)).return;
+  const first = await open();
+  await w.ok("POST", `/returns/${first.id}/cancel`, {});
+
+  const { sent, collect } = returnDeliveries(w, "returns/cancel");
+  const start = Date.now() + 1000;
+  assert.equal((await collect(new Date(start), 503)).failed, 1);
+  assert.equal(sent.length, 3);
+  assert.equal(sent.find(d => d.topic === "returns/request")?.body.status, "requested");
+  assert.equal(sent.find(d => d.topic === "returns/approve")?.body.status, "open");
+  const canceled = sent.find(d => d.topic === "returns/cancel")!;
+  assertMatchesSample("returns/cancel", canceled.body);
+  assert.deepEqual(canceled.body, {
+    id: Number(first.legacyResourceId), admin_graphql_api_id: first.admin_graphql_api_id, order_id: Number(order.legacyId), status: "canceled",
+  });
+
+  const replacement = await open();
+  assert.notEqual(replacement.id, first.id);
+  await collect(new Date(start + retryDelayMs(1) + 5000), 200);
+  const attempts = sent.filter(d => d.topic === "returns/cancel");
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].raw, canceled.raw);
+  for (const name of ["x-shopify-webhook-id", "x-shopify-event-id", "x-shopify-triggered-at"]) {
+    assert.ok(canceled.headers[name]);
+    assert.equal(attempts[1].headers[name], canceled.headers[name]);
+  }
+});
+
 describe("discounts, returns and selling plan groups", () => {
   let s: MockShop;
   let probe: ReturnType<typeof webhookProbe>;
@@ -243,7 +503,7 @@ describe("discounts, returns and selling plan groups", () => {
     s = await mockShop("acctmisc", { events: config });
     probe = webhookProbe(s, config);
     currency = (await s.one<{ currency: string }>("select currency from base.cm__shops where org_id = $1", [s.orgId])).currency.trim();
-    await probe.subscribe("discounts/create", "discounts/update", "discounts/delete", "returns/request", "returns/approve", "returns/decline", "returns/close",
+    await probe.subscribe("discounts/create", "discounts/update", "discounts/delete", "returns/request", "returns/approve", "returns/decline", "returns/close", "returns/reopen",
       "selling_plan_groups/create", "selling_plan_groups/update", "selling_plan_groups/delete");
   });
   after(async () => { await settleWebhookDeliveries(); await s.dropAll(); });
@@ -287,7 +547,7 @@ describe("discounts, returns and selling plan groups", () => {
     assert.equal(body.title, "Free shipping over 50");
   });
 
-  test("returns/request, approve, close and decline: Shopify's return, with its lines", async () => {
+  test("returns/request, approve, close, reopen and decline: Shopify's return, with its lines", async () => {
     await s.ok("POST", "/orders/import", {
       sourceIdentifier: "acct-return-order", email: "ret@example.com", currency,
       // Recent: RET2's return policy refuses a return after its window (30 days by default).
@@ -318,8 +578,8 @@ describe("discounts, returns and selling plan groups", () => {
     await s.ok("POST", `/returns/${ret.id}/approve`, {});
     const approved = await one("returns/approve");
     assertMatchesSample("returns/approve", approved, { emptyOk: {
-      "return_shipping_fees[]": "Archway has no return shipping fees: a return is free for the customer, so the list is empty.",
-      "exchange_line_items[]": "Archway has no exchanges: a return is a return, so the list is empty.",
+      "return_shipping_fees[]": "This return was created without a return shipping fee.",
+      "exchange_line_items[]": "This return includes no exchange lines.",
     } });
     assert.equal(approved.status, "open");
     assert.deepEqual([approved.return_shipping_fees, approved.exchange_line_items, approved.total_exchange_line_items], [[], [], 0]);
@@ -328,6 +588,15 @@ describe("discounts, returns and selling plan groups", () => {
     const closed = await one("returns/close");
     assertMatchesSample("returns/close", closed);
     assert.deepEqual(closed, { id: Number(ret.legacy_id), admin_graphql_api_id: `gid://shopify/Return/${ret.legacy_id}`, order_id: Number(order.legacy_id), status: "closed" });
+
+    await s.ok("POST", `/returns/${ret.id}/reopen`, {});
+    await s.ok("POST", `/returns/${ret.id}/close`, {});
+    const transitions = (await probe.collect()).filter(d => d.topic === "returns/reopen" || d.topic === "returns/close");
+    assert.equal(transitions.length, 2);
+    const reopened = transitions.find(d => d.topic === "returns/reopen")!.body;
+    assertMatchesSample("returns/reopen", reopened);
+    assert.deepEqual(reopened, { ...closed, status: "open" });
+    assert.deepEqual(transitions.find(d => d.topic === "returns/close")!.body, closed);
 
     await s.ok("POST", `/orders/${order.number}/returns`, { returnLineItems: [{ lineItemId: mug.id, quantity: 1, returnReason: "unwanted" }] }, 201);
     await probe.collect();

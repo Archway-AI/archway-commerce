@@ -7,10 +7,10 @@ import { deliver, fakeDeps, FakeStripe, newCart, seedShop, sessionObject, stripe
 import { createSession } from "../../checkout/core.ts";
 import { withTx } from "../../db/client.ts";
 import { withOrg } from "../../db/org-scope.ts";
-import { orderLines, orders, refunds, shopSettingsRows } from "../../db/schema.ts";
+import { orderLines, orders, refunds, shopSettingsRows, variants } from "../../db/schema.ts";
 import { createFulfillment, createInput } from "../../fulfillment/service.ts";
 import { withLandedCostPort } from "../../landed-cost/provider.ts";
-import { paidDdp } from "../../landed-cost/test-support.ts";
+import { paidDdp, payDdpCart, zonosCart } from "../../landed-cost/test-support.ts";
 import { sweepLandedCost } from "../../landed-cost/worker.ts";
 import { sumMinor } from "../../money/money.ts";
 import { cancelInput, cancelOrderNow } from "../../orders/cancel.ts";
@@ -97,6 +97,19 @@ describe("Shopify order & refund webhook DDP duties and tip serialization", () =
     assert.equal(body.total_price, "30.00");
     assert.equal(body.current_total_price, "30.00");
     assert.deepEqual(body.line_items[0].duties, []);
+  });
+
+  test("duties retain the quoted destination code and origin through catalog changes", async () => {
+    const { db } = t;
+    const fixture = await zonosCart(db, 2);
+    const own = eq(variants.orgId, fixture.shop.orgId);
+    await db.update(variants).set({ countryHsCodes: { CA: "6109100010" } }).where(own);
+    const { order } = await payDdpCart(db, fixture);
+    await db.update(variants).set({ countryHsCodes: {}, hsCode: "620910", countryOfOrigin: "GB" }).where(own);
+    const body = await withOrg(order.orgId, () => renderOrder(db, order));
+    const [duty] = body.line_items[0].duties;
+    assert.equal(duty.harmonized_system_code, "6109100010");
+    assert.equal(duty.country_code_of_origin, "US");
   });
 
   test("DDP order serializes line duties, order duties, import tax, customs fee, and exact partial/full refund reductions", async () => {

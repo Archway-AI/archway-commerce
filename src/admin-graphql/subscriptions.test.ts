@@ -2,13 +2,14 @@
 // checkout and Stripe events (FakeStripe). Expected values are written out by hand from the setup: product B at 10.00 CAD, the weekly plan at 10
 // percent off (9.00), two of them, a shop that ships free, one paid renewal and one declined renewal.
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { createApp, installApp } from "../apps/store.ts";
 import { stripeEvent } from "../checkout/test-support.ts";
 import { query } from "../customer/test-support.ts";
 import { withTx } from "../db/client.ts";
-import { customers, orders, outbox, sellingPlans, subscriptionBillingAttempts, subscriptionContracts } from "../db/schema.ts";
+import { customers, media, orders, outbox, sellingPlans, subscriptionBillingAttempts, subscriptionContracts, variants } from "../db/schema.ts";
 import { settleBackgroundEmails } from "../email/deliver.ts";
 import { settleWebhookDeliveries } from "../events/webhooks.ts";
 import { setLogSink } from "../ops/log.ts";
@@ -58,6 +59,12 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
     assert.equal((await deliver(w.app, w.shop.orgId, failed)).status, 200);
     token = (await w.signIn("mia@example.com")).tokens.access_token;
     await settle();
+    const mediaId = randomUUID();
+    await w.t.db.insert(media).values({
+      orgId: w.shop.orgId, id: mediaId, legacyId: 501n, productId: w.product.id, kind: "image",
+      url: "https://cdn.example.test/large.jpg", alt: "Large tee",
+    });
+    await w.t.db.update(variants).set({ mediaId }).where(and(eq(variants.orgId, w.shop.orgId), eq(variants.id, w.shop.B.id)));
   });
   after(async () => {
     await settle();
@@ -69,7 +76,17 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
     id status currencyCode revisionId nextBillingDate note lastPaymentStatus lastBillingAttemptErrorType lineCount
     billingPolicy { interval intervalCount minCycles maxCycles } deliveryPolicy { interval intervalCount }
     deliveryPrice { amount currencyCode }
-    lines(first: 5) { nodes { title variantTitle sku quantity sellingPlanId sellingPlanName variantId productId currentPrice { amount currencyCode } lineDiscountedPrice { amount } customAttributes { key value } } }
+    lines(first: 5) { nodes {
+      title variantTitle sku quantity sellingPlanId sellingPlanName variantId productId currentPrice { amount currencyCode } lineDiscountedPrice { amount } customAttributes { key value }
+      variantImage { url altText }
+      pricingPolicy {
+        basePrice { amount currencyCode }
+        cycleDiscounts {
+          afterCycle adjustmentType computedPrice { currencyCode amount }
+          adjustmentValue { ... on MoneyV2 { currencyCode amount } ... on SellingPlanPricingPolicyPercentageValue { percentage } }
+        }
+      }
+    } }
     discounts(first: 5) { nodes { id } }
     customer { id email }
     originOrder { id }
@@ -97,6 +114,8 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
     assert.deepEqual(node.lines.nodes, [{
       title: "Tee", variantTitle: "Large", sku: null, quantity: 2, sellingPlanId: planGid, sellingPlanName: "Every week",
       variantId: w.shop.B.gid, productId: `gid://shopify/Product/${w.product.legacyId}`,
+      variantImage: { url: "https://cdn.example.test/large.jpg", altText: "Large tee" },
+      pricingPolicy: { basePrice: { amount: "9.0", currencyCode: "CAD" }, cycleDiscounts: [] },
       currentPrice: { amount: "9.0", currencyCode: "CAD" }, lineDiscountedPrice: { amount: "18.0" }, customAttributes: [],
     }]);
     assert.deepEqual(node.discounts.nodes, []);
@@ -154,19 +173,22 @@ describe("Admin GraphQL: subscription contracts and billing attempts", () => {
       const res = await w.app.request("/admin/api/2026-10/graphql.json", {
         method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": app.token },
         body: JSON.stringify({ query: `query($c: ID!, $o: ID!) { order(id: $o) { id } subscriptionContract(id: $c) {
+          deliveryMethod { __typename } lines(first: 1) { nodes { variantImage { url } pricingPolicy { basePrice { amount } } } }
           originOrder { id } orders(first: 5) { nodes { id } } billingAttempts(first: 5) { nodes { order { id } } } } }`,
         variables: { c: `gid://shopify/SubscriptionContract/${c.legacyId}`, o: `gid://shopify/Order/${origin.legacyId}` } }),
       });
       const body = (await res.json()) as { data: any; errors?: unknown };
       assert.equal(body.errors, undefined, JSON.stringify(body.errors));
       const s = body.data.subscriptionContract;
-      return { order: body.data.order, originOrder: s.originOrder, orders: s.orders.nodes.length, attemptOrders: s.billingAttempts.nodes.filter((n: any) => n.order).length };
+      assert.deepEqual(s.lines.nodes, [{ variantImage: null, pricingPolicy: { basePrice: { amount: "9.0" } } }]);
+      return { order: body.data.order, originOrder: s.originOrder, orders: s.orders.nodes.length, attemptOrders: s.billingAttempts.nodes.filter((n: any) => n.order).length, delivery: s.deliveryMethod };
     };
     await w.t.pool.query("update base.cm__orders set created_at = now() - interval '95 days' where org_id = $1", [w.shop.orgId]);
     const scopes = ["read_orders", "read_own_subscription_contracts"];
-    assert.deepEqual(await read(await appFor(scopes)), { order: null, originOrder: null, orders: 0, attemptOrders: 0 });
+    assert.deepEqual(await read(await appFor(scopes)), { order: null, originOrder: null, orders: 0, attemptOrders: 0, delivery: null });
     const all = await read(await appFor([...scopes, "read_all_orders"]));
     assert.ok(all.order && all.originOrder, "read_all_orders still sees them");
+    assert.deepEqual(all.delivery, { __typename: "SubscriptionDeliveryMethodShipping" });
     assert.equal(all.orders, 2);
     assert.equal(all.attemptOrders, 1);
   });

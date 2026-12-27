@@ -1,4 +1,4 @@
-// Purchase orders: an order to one supplier for one destination location. Shopify's Admin API has no public purchase order, so the statuses are Archway's:
+// Purchase orders: an order to one supplier for one destination location. Archway tracks receipts and closure separately from the Shopify DRAFT and ORDERED states:
 //   draft               nothing has moved; the order can be edited or deleted;
 //   order               each line's quantity becomes the destination's `incoming` (ledger reason movement_created);
 //   receive             accepted units go from incoming to on hand (reason received), rejected ones leave incoming and are written off (movement_received);

@@ -7,10 +7,11 @@ import { slugify } from "../content/common.ts";
 import { createRedirect } from "../content/redirects.ts";
 import type { Tx } from "../db/client.ts";
 import { allocateLegacyIdsInTx } from "../db/shop-counters.ts";
-import { collectionProducts, collections, pages, products } from "../db/schema.ts";
+import { channelPublications, collectionProducts, collections, metafields, pages, products, translations } from "../db/schema.ts";
 import { escapeHtml } from "../http/html.ts";
 import { htmlToText } from "../format.ts";
 import { syncProducts } from "../catalog/smart-collections.ts";
+import { assertVariantVersions, removeUnreferenced, variantMembers } from "./remove-unreferenced.ts";
 import { queueEvent, queueProduct } from "./events.ts";
 import type { Product } from "./events.ts";
 import { required, sanitizeRichText, UserError, WriteError } from "./input.ts";
@@ -97,11 +98,20 @@ export async function updateProduct(tx: Tx, orgId: string, id: string, expected:
   return summary(row);
 }
 
-/** Refused with 409 (by the database) while the product has variants or orders; archive it instead. */
-export async function deleteProduct(tx: Tx, orgId: string, id: string, expected: number) {
+/** Only a request approved for a specific variant snapshot can also remove its unreferenced variants. */
+export async function deleteProduct(tx: Tx, orgId: string, id: string, expected: number, variantVersions?: unknown) {
   const row = await lockProduct(tx, orgId, id);
   requireVersion(expected, row.version);
+  if (variantVersions !== undefined) {
+    const members = await variantMembers(tx, orgId, id).for("update");
+    assertVariantVersions(members, variantVersions);
+    await removeUnreferenced(tx, orgId, id, members.map(member => member.id));
+  }
   await tx.delete(products).where(and(eq(products.orgId, orgId), eq(products.id, id)));
+  // The owner of each of these rows is polymorphic. No foreign key cascades its deletion.
+  await tx.delete(channelPublications).where(and(eq(channelPublications.orgId, orgId), eq(channelPublications.resourceType, "product"), eq(channelPublications.resourceId, id)));
+  await tx.delete(translations).where(and(eq(translations.orgId, orgId), eq(translations.resourceType, "product"), eq(translations.resourceId, id)));
+  await tx.delete(metafields).where(and(eq(metafields.orgId, orgId), eq(metafields.ownerType, "PRODUCT"), eq(metafields.ownerId, id)));
   await queueProduct(tx, "products/delete", row);
   return summary({ ...row, version: row.version + 1 });
 }

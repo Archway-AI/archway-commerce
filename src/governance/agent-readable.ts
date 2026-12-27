@@ -22,6 +22,17 @@ export const AGENT_WEBHOOK_READABLE: Readonly<Record<string, Readonly<Record<str
   "fulfillment_orders/fulfillment_request_rejected": {
     "outbox.payload.reason": "Shopify's FulfillmentOrderRejectionReason, checked against its fixed list (services.ts REJECTION_REASONS)",
   },
+  "reverse_deliveries/attach_deliverable": {
+    "outbox.payload.return.admin_graphql_api_id": "the return's Shopify resource ID",
+    "outbox.payload.shipping_deliverable.tracking.carrier_name": "the carrier inferred from the parcel number",
+  },
+  "reverse_fulfillment_orders/dispose": {
+    "outbox.payload.dispositions[].type": "the fixed disposition enum from the warehouse receipt",
+  },
+  "returns/update": {
+    "outbox.payload.return_line_items.removals[].admin_graphql_api_id": "the return line ID only",
+    "outbox.payload.restocking_fees.updates[].admin_graphql_api_id": "the restocking fee ID only",
+  },
   "returns/process": {
     "outbox.payload.name": "the return number formatted from the order name and return sequence",
     "outbox.payload.order_admin_graphql_api_id": "the order's Shopify resource ID",
@@ -74,6 +85,8 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "packages.kind": "one of box, envelope or soft_package (the database's CHECK names them), not words a person typed",
   // A variant's customs facts (db/0831): the catalogue's Harmonized System code and country of manufacture, held to digits and two letters by CHECKs.
   "variants.hs_code": CATALOGUE,
+  "variants.country_hs_codes": CATALOGUE,
+  "variants.province_of_origin": CATALOGUE,
   "variants.country_of_origin": CATALOGUE,
   "fulfillment_services.handle": SHOP_CONFIG,
   "fulfillment_services.name": SHOP_CONFIG,
@@ -108,6 +121,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "domains.verification_token": "the value of a public DNS TXT record (`_archway-verify.<host>`) that an owner publishes to prove they control a hostname: random, shows nothing of any customer, and gives no access",
   "domains.host": "a hostname of the shop, bound to it by the platform credential (cm.shop.domain_set) and shown by Settings > Domains: an address of the shop, not of a customer",
   "discount_codes.title": CATALOGUE,
+  "discount_codes.tags": LABEL,
   // Digital downloads (db/0890): the merchant's own product file, named, typed and digested by the merchant's upload. The buyer's link and token are never in a read.
   "digital_assets.filename": SHOP_CONFIG,
   "digital_assets.content_type": SHOP_CONFIG,
@@ -277,10 +291,12 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "markets.name": SHOP_CONFIG,
   "menus.handle": SHOP_CONFIG,
   "menus.title": SHOP_CONFIG,
+  "metafield_definitions.category_ids": "validated taxonomy categories for a product definition",
   "metafield_definitions.description": SHOP_CONFIG,
   "metafield_definitions.key": SHOP_CONFIG,
   "metafield_definitions.name": SHOP_CONFIG,
   "metafield_definitions.namespace": SHOP_CONFIG,
+  "metafield_definitions.standard_template_id": "a public template ID from the fixed standard metafield registry",
   "metafield_definitions.type": SHOP_CONFIG,
   "metafields.key": SHOP_CONFIG,
   "metafields.value": "shop content only. Order metafields are excluded from listMetafields and hidden by the GraphQL personal-data guard without customer_pii (cart/metafields.test.ts)",
@@ -345,6 +361,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "fulfillments.tracking_number": "the carrier's tracking number (judgment call, see above)",
   "fulfillments.tracking_url": "the carrier's tracking link (judgment call, see above)",
   // A shipment of an inventory transfer (db/0896): the carrier's details for stock moving between the shop's own locations, about the stock and not about a person.
+  "inventory_shipments.barcode": "a stock transfer barcode identifying inventory in transit between shop locations",
   "inventory_shipments.tracking_number": "the carrier's tracking number for stock moving between the shop's own locations: about the stock, not a person",
   "inventory_shipments.tracking_company": "the carrier's name for stock moving between the shop's own locations: about the stock, not a person",
   "inventory_shipments.tracking_url": "the carrier's tracking link for stock moving between the shop's own locations: about the stock, not a person",
@@ -365,7 +382,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   // subscription_contracts.last_billing_error is hidden (pii.ts PERSONAL, lastBillingError): Stripe's words about this person's payment.
   // The outbox payload, by path: the object a webhook body is made from. Each path is one the crawl sees in a body sent to an agent without customer_pii. A body is also emptied by the event
   // catalogue's `x-personal` marks and, for an Archway topic, of any key the catalogue does not name (pii.ts redactWebhookPayload).
-  "outbox.payload.admin_graphql_api_id": "the gift card's Admin GraphQL id (a key)",
+  "outbox.payload.admin_graphql_api_id": "the resource’s Admin GraphQL ID",
   "outbox.payload.admin_graphql_api_order_id": "the order's Admin GraphQL id (a key)",
   "outbox.payload.currency": "the gift card's currency code",
   "outbox.payload.last_characters": "the last four characters of a gift card's code, as Shopify shows them",
@@ -448,5 +465,6 @@ export const CLASSIFIED_COLUMNS: Readonly<Record<string, string>> = {
   "variants.currency": CURRENCY,
   "market_countries.country": SHOP_COUNTRY,
   "shops.country": SHOP_COUNTRY,
+  "shops.backup_region": SHOP_COUNTRY,
   "products.search": "the full-text index of the product's catalogue text (generated; a tsvector is read only by the database's own search)",
 };

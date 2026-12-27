@@ -16,6 +16,7 @@
 // secret, derived from the server's ARCHWAY_WEBHOOK_KEY and the shop's id (`signingSecret`), the same for all of the shop's subscriptions; only an owner
 // may read it (GET /webhooks/signing-secret), and a subscribe answer does not carry it. Without the key no subscription can be made. An address must be https (http only when
 // ARCHWAY_WEBHOOKS_ALLOW_HTTP=1, for a local receiver) and may not name a private or loopback host; deliveries never follow a redirect, and each one resolves the name itself and connects only to a public address (src/events/egress.ts).
+import { selectedNamespace } from "../apps/metafield-namespace.ts";
 import { createHash, createHmac, randomUUIDv7 } from "node:crypto";
 import { isIP } from "node:net";
 import { and, eq, isNull, sql } from "drizzle-orm";
@@ -30,7 +31,7 @@ import { withTx } from "../db/client.ts";
 import { boundTo } from "../db/org-scope.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { dbNow } from "../db/clock.ts";
-import { orders, outbox, shops, webhookDeliveries, webhookSubscriptions } from "../db/schema.ts";
+import { orders, outbox, shops, webhookDeliveries, webhookSubscriptions, type WebhookMetafield } from "../db/schema.ts";
 import type { ResponseCategory } from "../db/schema.ts";
 import { shopDomainOf } from "../shop/domain.ts";
 import { appClientSecretOf } from "../apps/secrets.ts";
@@ -165,7 +166,7 @@ export function checkCallbackUrl(value: unknown, allowInsecure: boolean): { url:
   return { url: url.toString() };
 }
 
-export type SubscriptionInput = { topic: string; callbackUrl: string; includeFields: string[]; metafieldNamespaces: string[]; filter: string | null; name: string | null; preserveOnFailure?: boolean; payloadFormat?: WebhookPayloadFormat };
+export type SubscriptionInput = { topic: string; callbackUrl: string; includeFields: string[]; metafieldNamespaces: string[]; metafields?: WebhookMetafield[]; filter: string | null; name: string | null; preserveOnFailure?: boolean; payloadFormat?: WebhookPayloadFormat };
 
 const stringList = (value: unknown, field: string, errors: UserErrorEntry[]): string[] => {
   if (value === undefined || value === null) return [];
@@ -175,6 +176,33 @@ const stringList = (value: unknown, field: string, errors: UserErrorEntry[]): st
   }
   return [...new Set(value as string[])];
 };
+
+function selectedNamespaces(value: unknown, errors: UserErrorEntry[], appId?: bigint): string[] {
+  if (!Array.isArray(value)) return stringList(value, "metafieldNamespaces", errors);
+  return stringList(value.map(v => v == null ? undefined : selectedNamespace(v, appId)), "metafieldNamespaces", errors);
+}
+
+function selectedMetafields(value: unknown, errors: UserErrorEntry[], appId?: bigint): WebhookMetafield[] {
+  if (value == null) return [];
+  const field = ["webhookSubscription", "metafields"];
+  if (!Array.isArray(value) || value.length > 250) {
+    errors.push(userError(field, "Provide at most 250 metafield identifiers"));
+    return [];
+  }
+  const pairs = new Map<string, WebhookMetafield>();
+  for (const [index, item] of value.entries()) {
+    const path = [...field, String(index)];
+    const namespace = selectedNamespace(item?.namespace, appId);
+    if (!namespace) {
+      errors.push(userError([...path, "namespace"], "Provide a namespace accessible to this subscription"));
+    } else if (typeof item?.key !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(item.key)) {
+      errors.push(userError([...path, "key"], "Provide a valid metafield key"));
+    } else {
+      pairs.set(namespace + ":" + item.key, { namespace, key: item.key });
+    }
+  }
+  return [...pairs.values()];
+}
 
 /** The filter as stored, after the checks Shopify makes when a subscription is made or changed. */
 export function checkFilter(topic: string | undefined, filter: unknown, includeFields: string[], errors: UserErrorEntry[]): string | null {
@@ -201,7 +229,7 @@ const checkName = (value: unknown, errors: UserErrorEntry[]): string | null => {
 };
 
 /** Reads Shopify's webhookSubscriptionCreate arguments: `topic` and `webhookSubscription` (WebhookSubscriptionInput). */
-export function subscriptionInput(body: Record<string, unknown>, config: Pick<EventsConfig, "allowInsecure">): SubscriptionInput {
+export function subscriptionInput(body: Record<string, unknown>, config: Pick<EventsConfig, "allowInsecure">, appId?: bigint): SubscriptionInput {
   const errors: UserErrorEntry[] = [];
   const topic = resolveTopic(body.topic) ?? resolveArchwayV1Topic(body.topic);
   if (!topic) errors.push(userError(["topic"], "topic is not in the event catalogue (GET /events/catalogue lists the topics)"));
@@ -216,7 +244,8 @@ export function subscriptionInput(body: Record<string, unknown>, config: Pick<Ev
   if ("problem" in checked) errors.push(userError(["webhookSubscription", destinationField], checked.problem.replace("callbackUrl", destinationField)));
   if (input.format !== undefined && input.format !== "JSON") errors.push(userError(["webhookSubscription", "format"], "format must be JSON"));
   const includeFields = stringList(input.includeFields, "includeFields", errors);
-  const metafieldNamespaces = stringList(input.metafieldNamespaces, "metafieldNamespaces", errors);
+  const metafieldNamespaces = selectedNamespaces(input.metafieldNamespaces, errors, appId);
+  const metafields = selectedMetafields(input.metafields, errors, appId);
   const filter = checkFilter(topic, input.filter, includeFields, errors);
   const name = checkName(input.name, errors);
   let preserveOnFailure = false;
@@ -235,7 +264,7 @@ export function subscriptionInput(body: Record<string, unknown>, config: Pick<Ev
     }
   }
   if (errors.length) throw new SubscriptionInvalid(400, errors);
-  return { topic: topic!, callbackUrl: (checked as { url: string }).url, includeFields, metafieldNamespaces, filter, name, preserveOnFailure, payloadFormat };
+  return { topic: topic!, callbackUrl: (checked as { url: string }).url, includeFields, metafieldNamespaces, metafields, filter, name, preserveOnFailure, payloadFormat };
 }
 
 // ---- the subscription's shape and its writes ---------------------------------------------------
@@ -248,7 +277,7 @@ type Row = typeof webhookSubscriptions.$inferSelect;
  * `showFlag`: whether the reader may see `personalData`, which is the reader's right to read personal data and nothing more (a subscribe shows it to a key that holds the right).
  */
 export const subscriptionView = (r: Row, reveal: boolean, showFlag = reveal) => ({
-  id: gid("WebhookSubscription", r.legacyId), uuid: r.id, topic: topicEnum(r.topic), format: r.format, payloadFormat: r.payloadFormat, includeFields: r.includeFields, metafieldNamespaces: r.metafieldNamespaces,
+  id: gid("WebhookSubscription", r.legacyId), uuid: r.id, topic: topicEnum(r.topic), format: r.format, payloadFormat: r.payloadFormat, includeFields: r.includeFields, metafieldNamespaces: r.metafieldNamespaces, metafields: r.metafields,
   filter: reveal ? r.filter : null, name: r.name,
   preserveOnFailure: r.preserveOnFailure, disabledAt: r.disabledAt ? r.disabledAt.toISOString() : null,
   endpoint: { __typename: "WebhookHttpEndpoint", callbackUrl: reveal ? r.callbackUrl : null }, createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
@@ -278,7 +307,7 @@ export async function createSubscription(tx: Tx, orgId: string, config: EventsCo
   if (have.length >= MAX_SUBSCRIPTIONS) throw new SubscriptionInvalid(409, [userError([], `A shop or an app may have at most ${MAX_SUBSCRIPTIONS} webhook subscriptions`, "LIMIT")]);
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const [row] = await tx.insert(webhookSubscriptions).values({
-    orgId, id: randomUUIDv7(), legacyId, topic: input.topic, callbackUrl: input.callbackUrl, includeFields: input.includeFields, metafieldNamespaces: input.metafieldNamespaces,
+    orgId, id: randomUUIDv7(), legacyId, topic: input.topic, callbackUrl: input.callbackUrl, includeFields: input.includeFields, metafieldNamespaces: input.metafieldNamespaces, metafields: input.metafields,
     filter: input.filter, name: input.name, personalData, preserveOnFailure: input.preserveOnFailure ?? false, payloadFormat: input.payloadFormat ?? "shopify",
     ...(installationId ? { installationId } : {}),
   }).returning();
@@ -295,13 +324,13 @@ async function isPlatformInstallation(tx: Tx, orgId: string, installationId: str
 }
 
 /** Shopify's webhookSubscriptionUpdate: the address, `includeFields`, `metafieldNamespaces`, `filter`, `name`, `preserveOnFailure` and `payloadFormat` change; the topic does not. */
-export type SubscriptionPatch = Partial<Pick<SubscriptionInput, "callbackUrl" | "includeFields" | "metafieldNamespaces" | "filter" | "name" | "preserveOnFailure" | "payloadFormat">> & { personalData?: boolean };
+export type SubscriptionPatch = Partial<Pick<SubscriptionInput, "callbackUrl" | "includeFields" | "metafieldNamespaces" | "metafields" | "filter" | "name" | "preserveOnFailure" | "payloadFormat">> & { personalData?: boolean };
 
 /**
  * Reads the `webhookSubscription` of an update: only the fields present are changed. `personalData` is Archway's own field: `true` sends the subscription's events with customers' personal data
  * in, so only a person may set it (`mayTurnOnPersonalData`, which the caller works out from who asked); `false` only takes data away, so anyone who may update may set it.
  */
-export function subscriptionPatch(topic: string, input: Record<string, unknown>, config: Pick<EventsConfig, "allowInsecure">, current: Pick<Row, "includeFields" | "filter">, mayTurnOnPersonalData = false): SubscriptionPatch {
+export function subscriptionPatch(topic: string, input: Record<string, unknown>, config: Pick<EventsConfig, "allowInsecure">, current: Pick<Row, "includeFields" | "filter">, mayTurnOnPersonalData = false, appId?: bigint): SubscriptionPatch {
   const errors: UserErrorEntry[] = [];
   const patch: SubscriptionPatch = {};
   if (input.personalData !== undefined) {
@@ -315,7 +344,8 @@ export function subscriptionPatch(topic: string, input: Record<string, unknown>,
   }
   if (input.format !== undefined && input.format !== "JSON") errors.push(userError(["webhookSubscription", "format"], "format must be JSON"));
   if (input.includeFields !== undefined) patch.includeFields = stringList(input.includeFields, "includeFields", errors);
-  if (input.metafieldNamespaces !== undefined) patch.metafieldNamespaces = stringList(input.metafieldNamespaces, "metafieldNamespaces", errors);
+  if (input.metafieldNamespaces !== undefined) patch.metafieldNamespaces = selectedNamespaces(input.metafieldNamespaces, errors, appId);
+  if (input.metafields !== undefined) patch.metafields = selectedMetafields(input.metafields, errors, appId);
   // The filter is checked against the includeFields it will live with, whichever of the two the caller changed.
   if (input.filter !== undefined) patch.filter = checkFilter(topic, input.filter, patch.includeFields ?? current.includeFields, errors);
   else if (patch.includeFields && current.filter) checkFilter(topic, current.filter, patch.includeFields, errors);
@@ -526,7 +556,7 @@ export type DeliverResult = { fannedOut: number; claimed: number; delivered: num
 
 type Claimed = {
   due_at: Date; org_id: string; subscription_id: string; outbox_id: string; attempts: number; topic: string; payload: Record<string, unknown>; snapshot: Record<string, unknown> | null; created_at: Date; callback_url: string;
-  include_fields: string[]; metafield_namespaces: string[]; filter: string | null; name: string | null; body: string | null;
+  include_fields: string[]; metafield_namespaces: string[]; metafield_identifiers: WebhookMetafield[]; filter: string | null; name: string | null; body: string | null;
   installation_id: string | null; retire_after_delivery: boolean; app_id: string | null; secret_version: number | null; personal_data: boolean;
   preserve_on_failure: boolean; disabled_at: Date | null; payload_format: WebhookPayloadFormat;
   /** The platform app the subscribing app installs (GR-19): its one shared secret signs the delivery. */
@@ -569,7 +599,7 @@ async function bodyFor(db: Db, row: Claimed, shopDomain: string, editorial: Edit
       ...(scheduled ? { published_at: fields.publishedAt?.toISOString() } : {}),
     } : { id };
   }
-  const resource = await renderPayload({ db, orgId: row.org_id, topic: row.topic, shopDomain, metafieldNamespaces: row.metafield_namespaces, at: new Date(row.created_at), memo }, payload);
+  const resource = await renderPayload({ db, orgId: row.org_id, topic: row.topic, shopDomain, metafieldNamespaces: row.metafield_namespaces, metafields: row.metafield_identifiers, at: new Date(row.created_at), memo }, payload);
   // A subscription whose maker may not read customers' personal data is sent the body with those fields emptied. This comes before the filter, so a filter on an email cannot
   // tell such a subscriber which events carry it.
   const rendered = row.personal_data ? resource : redactWebhookPayload(row.topic, resource, hasRenderer(row.topic));
@@ -883,7 +913,7 @@ async function claimBatch(db: Db, config: EventsConfig, opts: DeliverOptions, no
       update base.cm__webhook_deliveries w set next_attempt_at = ${leaseUntil}
       from picked where w.org_id = picked.org_id and w.subscription_id = picked.subscription_id and w.outbox_id = picked.outbox_id
       returning w.org_id, w.subscription_id, w.outbox_id, w.attempts + 1 as attempts, w.body, picked.next_attempt_at as due_at)
-    select d.due_at, d.org_id, d.subscription_id, d.outbox_id, d.attempts, d.body, o.topic, o.payload, o.snapshot, o.created_at, s.callback_url, s.include_fields, s.metafield_namespaces, s.filter, s.name,
+    select d.due_at, d.org_id, d.subscription_id, d.outbox_id, d.attempts, d.body, o.topic, o.payload, o.snapshot, o.created_at, s.callback_url, s.include_fields, s.metafield_namespaces, s.metafield_identifiers, s.filter, s.name,
       s.installation_id, s.retire_after_delivery, s.personal_data, s.preserve_on_failure, s.disabled_at, s.payload_format, a.id as app_id, a.secret_version, p.id as platform_app_id, p.secret_version as platform_secret_version
     from due d join base.cm__outbox o on o.org_id = d.org_id and o.id = d.outbox_id join base.cm__webhook_subscriptions s on s.org_id = d.org_id and s.id = d.subscription_id
     left join base.cm__app_installations i on i.org_id = s.org_id and i.id = s.installation_id
@@ -1128,7 +1158,10 @@ function signableOnly(config: EventsConfig) {
     join base.cm__app_installations i on i.org_id = s.org_id and i.id = s.installation_id
     join base.cm__apps a on a.org_id = i.org_id and a.id = i.app_id
     where s.org_id = base.cm__webhook_deliveries.org_id and s.id = base.cm__webhook_deliveries.subscription_id and a.platform_app_id is not null)`;
-  return config.key ? sql` and not ${platform}` : sql` and ${platform}`;
+  // Guard with an uncorrelated InitPlan so Postgres does not pull the anti-join into a Hash Anti Join
+  // when cm__app_installations is empty (which drops index pathkeys and forces a scan + sort before LIMIT).
+  const hasPlatformApps = sql`exists (select 1 from base.cm__apps a where a.platform_app_id is not null)`;
+  return config.key ? sql` and (not ${hasPlatformApps} or not ${platform})` : sql` and (${hasPlatformApps} and ${platform})`;
 }
 
 const unsignedReason = (platform: boolean): string => platform

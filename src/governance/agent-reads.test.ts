@@ -17,6 +17,7 @@ import { FakeStripe, beginCheckout, deliver, fakeDeps, seedShop, sessionObject, 
 import { customers, orderLines, orders } from "../db/schema.ts";
 import { emailDepsFromEnv } from "../email/config.ts";
 import { TOPICS } from "../events/catalogue.ts";
+import { openReverseFulfillment } from "../events/shopify/contract-support.ts";
 import { shopifyTopicName } from "../events/shopify/topics.ts";
 import { deliverWebhooks } from "../events/webhooks.ts";
 import { FakeFinance } from "../finance/fake.ts";
@@ -228,6 +229,7 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "media.kind": FIXED_LIST,
   "menu_items.type": FIXED_LIST,
   "metafield_definitions.owner_type": FIXED_LIST,
+  "metafield_definitions.customer_account_access": FIXED_LIST,
   "metafields.owner_type": FIXED_LIST,
   "metaobjects.status": FIXED_LIST,
   "order_discounts.kind": FIXED_LIST,
@@ -295,6 +297,7 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "privacy_requests.kind": FIXED_LIST,
   "products.status": FIXED_LIST,
   "refunds.status": FIXED_LIST,
+  "return_dispositions.disposition_type": FIXED_LIST,
   "return_lines.reason": FIXED_LIST,
   "returns.decline_reason": FIXED_LIST,
   "returns.status": FIXED_LIST,
@@ -349,6 +352,7 @@ const TIED_PLANTS: Readonly<Record<string, (canary: string) => string>> = {
 };
 // Values for a table whose CHECKs tie columns to a format or to each other, so the plain seed row below is refused (the first value of a fixed list is taken without one).
 const SEED_VALUES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  subscription_cycle_batches: { items: "'[]'::jsonb" },
   agent_checkouts: { protocol: "'ucp'", key_sha256: "repeat('a', 64)" },
   agent_idempotency: { request_hash: "repeat('a', 64)" },
   balance_transactions: { stripe_balance_transaction_id: "'txn_seed'", currency: "'CAD'" },
@@ -388,6 +392,7 @@ const SEED_VALUES: Readonly<Record<string, Readonly<Record<string, string>>>> = 
   // A signed-out Admin session's id is 16 to 100 URL-safe characters (db/0760's CHECK).
   admin_session_revocations: { session_id: "'seed-session-id-0001'" },
   fraud_evaluations: { checkout_id: "gen_random_uuid()", hold_until_decision: "true" },
+  taxonomy_attributes: { values: "'[]'::jsonb" },
   // A subscription plan has its intervals (db/0895's CHECK; they are nullable for a pre-order's fixed terms).
   selling_plans: { billing_interval: "'MONTH'", billing_interval_count: "1", delivery_interval: "'MONTH'", delivery_interval_count: "1" },
 };
@@ -400,6 +405,10 @@ const EMPTY_TABLES: Readonly<Record<string, string>> = {
 // and on an entry whose table is now read.
 const NOT_ON_V1 = "measured: no admin v1 GET route or webhook body showed a canary from it. This crawl reads admin v1 only; whether Admin GraphQL, the Shopify REST routes or a buyer-facing route shows its rows is judged by their own tests (agent-read-leaks.test.ts, the schema guard), not here";
 const UNREAD_TABLES: Readonly<Record<string, string>> = {
+  reverse_deliveries: "Admin GraphQL reads the shipping metadata. Webhooks use their outbox snapshot, which this crawl checks separately.",
+  return_dispositions: "Only the checked disposition enum is text. Admin GraphQL reads the rows and the warehouse webhook reads a separate outbox snapshot.",
+  subscription_cycle_batches: "Only Admin GraphQL exposes a job id and completion state to its requester. Tested in admin-graphql/bulk-cycles.test.ts.",
+  saved_searches: "Admin GraphQL only. Resource-specific scope, shop isolation and protected order searches are tested in admin-graphql/saved-searches.test.ts.",
   // BULKCODE1: a discount's bulk creations are read through Admin GraphQL (discountRedeemCodeBulkCreation), whose scope guard needs read_discounts. Its codes are also listed by GET /discounts/:id/redeem-codes.
   discount_redeem_code_bulk_creations: NOT_ON_V1,
   back_in_stock_subscriptions: "a shopper's address is returned only by GET /inventory/waitlist?includeSubscribers=true, and only to a reader with customer_pii (src/inventory/waitlist.test.ts proves an agent without it gets counts alone); the plain demand summary holds counts",
@@ -436,6 +445,11 @@ const UNREAD_TABLES: Readonly<Record<string, string>> = {
   fulfillment_order_moves: NOT_ON_V1,
   auth_codes: NOT_ON_V1,
   cart_lines: NOT_ON_V1,
+  taxonomy_attributes: "The category picker reads names and IDs only. Choice lists are served by Admin GraphQL.",
+  delivery_customizations: "Private delivery settings belong to the installing app through Admin GraphQL.",
+  payment_customizations: "Private registration data is available only to the installing app through Admin GraphQL.",
+  cart_validations: "Private validation settings belong to the installing app through Admin GraphQL.",
+  cart_transforms: "Registration fields are scoped to the installing app in Admin GraphQL. The v1 functions endpoint returns module metadata only.",
   carts: NOT_ON_V1,
   checkouts: NOT_ON_V1,
   consent_records: "POST /api/consent only appends audit records. No admin read or webhook returns them.",
@@ -566,17 +580,17 @@ before(async () => {
   for (const topic of TOPICS.filter((x) => /^(?:orders|draft_orders|customers|refunds|fulfillments|fulfillment_orders|returns|reverse_|checkouts|disputes|order_transactions|gift_cards|carts)/.test(x) && !/^customers\/(?:data_request|redact)$/.test(x))) { await subscribe(agent, "https://agent-sink.example/hook", topic); agentTopics.push(topic); }
   await subscribe(agent, "https://failing-sink.example/hook", "orders/create");
 
-  // Four orders the way production makes them: a cart, a checkout, Stripe's completed event.
+  // Give the warehouse its own order so the open return cannot block the edit session on o2.
   const placed: Json[] = [];
-  for (let i = 1; i <= 4; i++) {
+  for (let i = 1; i <= 5; i++) {
     const email = `buyer${i}@example.com`;
     const co = await beginCheckout(app, shop, stripe, [{ variant: shop.A, quantity: 3 }, { variant: shop.B, quantity: 1 }], [], email);
     const event = stripeEvent("checkout.session.completed", sessionObject({ checkoutId: co.checkout.id, orgId, sessionId: co.sessionId, amountTotal: Number(co.checkout.totalMinor), email, paymentIntent: `pi_agentreads_${i}` }));
     assert.equal((await deliver(app, orgId, event)).status, 200);
     placed.push((await t.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.stripeCheckoutSessionId, co.sessionId))))[0]);
   }
-  const [o1, o2, o3, o4] = placed;
-  // A fifth order buys a gift card product, so order_gift_cards holds a row (the code the buyer is sent). A moves to a product of its own; B's is the gift card.
+  const [o1, o2, o3, o4, warehouse] = placed;
+  // Another order buys a gift card product, so order_gift_cards holds a row (the code the buyer is sent). A moves to a product of its own; B's is the gift card.
   const hat = randomUUID();
   await t.pool.query("insert into base.cm__products (org_id, id, legacy_id, handle, title) values ($1, $2, 101, 'hat', 'Hat')", [orgId, hat]);
   await t.pool.query("update base.cm__variants set product_id = $3 where org_id = $1 and id = $2", [orgId, shop.A.id, hat]);
@@ -603,7 +617,8 @@ before(async () => {
   await ok("free shipping discount", call(owner, "POST", "/discounts", { method: "automatic", title: "Free to CA", kind: "free_shipping", countries: ["CA"], maxShippingMinor: 2000 }));
   const codes = await ok("code discount", call(owner, "POST", "/discounts", { code: "AGENTS", kind: "percentage", percentOff: 5 }));
   await ok("bulk codes", call(owner, "POST", `/discounts/${codes.id}/redeem-codes`, { codes: ["AGENTS-ONE", "AGENTS-TWO"] }));
-  const grace = await ok("customer", call(owner, "POST", `/customers`, { firstName: "Grace", lastName: "Hopper", email: "grace@example.com", phone: "+15550002222", note: "prefers phone calls", tags: ["wholesale buyer"], addresses: [address] }));
+  const grace = await ok("customer", call(owner, "POST", `/customers`, { firstName: "Grace", lastName: "Hopper", email: "grace@example.com", phone: "+15550002222",
+    smsMarketingConsent: { marketingState: "SUBSCRIBED", marketingOptInLevel: "SINGLE_OPT_IN" }, note: "prefers phone calls", tags: ["wholesale buyer"], addresses: [address] }));
   const tryCall = (method: string, path: string, body: unknown) => call(owner, method, path, body).catch(() => undefined);
   // A fulfilment in two steps (partial, then the rest) and a return taken through approve, receive and close, so the topics they emit send the agent a body too.
   {
@@ -613,8 +628,24 @@ before(async () => {
     const fid = part?.fulfillment?.id ?? part?.id;
     if (fid) await tryCall("PATCH", `/fulfillments/${fid}`, { trackingNumber: "TRK-2", expectedVersion: part?.fulfillment?.version ?? part?.version ?? 1 });
     await tryCall("POST", `/orders/${o2.number}/fulfillments`, { lineItems: lines.map((l) => ({ lineItemId: l.id, quantity: l === first ? l.quantity - 1 : l.quantity })).filter((l) => l.quantity > 0) });
+    const opened = await ok("open return", call(owner, "POST", `/orders/${o2.number}/returns/create`, {
+      returnLineItems: [{ lineItemId: first.id, quantity: 1, returnReason: "OTHER", customerNote: "no longer needed" }],
+    }));
+    await ok("cancel return", call(owner, "POST", `/returns/${opened.return.id}/cancel`, {}));
   }
-  { const rid = asked.return?.id ?? asked.id; for (const step of ["approve", "receive", "restock", "close"]) await tryCall("POST", `/returns/${rid}/${step}`, {}); }
+  {
+    await ok("ship to buyer", call(owner, "POST", `/orders/${warehouse.number}/fulfillments`, {}));
+    const { dispose, ship, remove } = await openReverseFulfillment(app, owner, `gid://shopify/Order/${warehouse.legacyId}`, 2, { restockingPercent: 10, shipping: "1.25" });
+    assert.equal(await remove(1), 1);
+    await ship({ number: "1Z999AA10123456784", url: "https://returns.example.com/tracking/1Z999AA10123456784" }, "https://returns.example.com/label.pdf");
+    await dispose({ dispositionType: "MISSING", quantity: 1 });
+  }
+  {
+    const rid = asked.return?.id ?? asked.id;
+    for (const step of ["approve", "receive", "restock", "close"]) await tryCall("POST", `/returns/${rid}/${step}`, {});
+    await ok("reopen return", call(owner, "POST", `/returns/${rid}/reopen`, {}));
+    await ok("close reopened return", call(owner, "POST", `/returns/${rid}/close`, {}));
+  }
   // A charge started before the exchange fence can still finish. Seed that historical state without bypassing any write route.
   {
     const returnId = asked.return?.id ?? asked.id;

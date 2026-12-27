@@ -223,14 +223,18 @@ export async function mergeIn(tx: Tx, orgId: string, input: ReturnType<typeof me
   moved.comments = (await tx.update(customerComments).set({ customerId: keptId }).where(and(scope(customerComments), eq(customerComments.customerId, removedId))).returning({ id: customerComments.id })).length;
   moved.consents = (await tx.update(customerConsents).set({ customerId: keptId }).where(and(scope(customerConsents), eq(customerConsents.customerId, removedId))).returning({ id: customerConsents.id })).length;
   // The removed customer's sign-ins end with it, and a cart it had verified becomes a guest cart: nothing proves the kept customer made it.
-  await tx.update(carts).set({ verifiedCustomerId: null, verifiedSessionId: null, useStoreCredit: false }).where(and(scope(carts), eq(carts.verifiedCustomerId, removedId)));
+  await tx.update(carts).set({
+    verifiedCustomerId: null, verifiedSessionId: null, billingAddress: null, useStoreCredit: false,
+    updatedAt: now, version: sql`${carts.version} + 1`,
+  }).where(and(scope(carts), eq(carts.verifiedCustomerId, removedId)));
   await tx.delete(authCodes).where(and(scope(authCodes), eq(authCodes.customerId, removedId)));
   await tx.delete(customerTokens).where(and(scope(customerTokens), eq(customerTokens.customerId, removedId)));
   // An invitation email still waiting to go out for the removed customer is cancelled with them.
   await tx.update(outbox).set({ deliveredAt: now, lastError: "customer merged" })
     .where(and(eq(outbox.orgId, orgId), eq(outbox.topic, "customer_invites/create"), isNull(outbox.deliveredAt), sql`payload ->> 'customer_id' = ${removed.legacyId.toString()}`));
   await tx.delete(customerInvites).where(and(scope(customerInvites), eq(customerInvites.customerId, removedId)));
-  await tx.execute(sql`update base.cm__discount_codes set customer_ids = (select coalesce(array_agg(distinct x), '{}') from unnest(array_replace(customer_ids, ${removedId}::uuid, ${keptId}::uuid)) x)
+  await tx.execute(sql`update base.cm__discount_codes set version = version + 1,
+    customer_ids = (select coalesce(array_agg(distinct x), '{}') from unnest(array_replace(customer_ids, ${removedId}::uuid, ${keptId}::uuid)) x)
     where org_id = ${orgId} and ${removedId}::uuid = any(customer_ids)`);
   moved.storeCredit = await moveCreditIn(tx, orgId, removedId, keptId, now);
 
@@ -273,7 +277,7 @@ export async function mergeIn(tx: Tx, orgId: string, input: ReturnType<typeof me
   }).where(and(scope(customers), eq(customers.id, keptId))).returning();
   await queueCustomerEvent(tx, orgId, "customers/update", customerPayload(row));
   if (stopWins) {
-    await queueCustomerEvent(tx, orgId, "customers/marketing_consent_update", {
+    await queueCustomerEvent(tx, orgId, "customers/sms_marketing_consent_update", {
       ...customerPayload(row), marketing_consent: { channel: "sms", state: "unsubscribed", source: removed.smsConsentSource, consented_at: removed.smsConsentAt!.toISOString(), opt_in_level: removed.smsOptInLevel },
     });
   }

@@ -4,13 +4,16 @@
 // cm.app.uninstall for an app, cm.webhook.subscribe, cm.webhook.update and cm.webhook.unsubscribe for anyone else.
 import { and, asc, eq } from "drizzle-orm";
 import { GraphQLError } from "graphql";
-import { appGid, installationGid } from "../apps/store.ts";
+import { appGid, asPlatformApp, installationGid } from "../apps/store.ts";
 import { scopeDef } from "../apps/scopes.ts";
-import { appInstallations, apps, webhookSubscriptions } from "../db/schema.ts";
+import { appInstallations, apps, platformApps, webhookSubscriptions } from "../db/schema.ts";
 import { resolveTopic, SHOPIFY_ENUM } from "../events/shopify/topics.ts";
 import { topicEnum } from "../events/catalogue.ts";
-import { findSubscription, findVisibleSubscription, refuseDestinationChange, SubscriptionInvalid, subscriptionView, visibleTo } from "../events/webhooks.ts";
+import { WEBHOOK_API_VERSION, findSubscription, findVisibleSubscription, refuseDestinationChange, SubscriptionInvalid, subscriptionView, visibleTo } from "../events/webhooks.ts";
 import { personalFilter } from "../governance/pii.ts";
+import { countResult, type CountArgs } from "./connections.ts";
+import { evalSearch, matchDate, matchId, matchText, parseSearchQuery } from "./search.ts";
+import { once } from "./context.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { runGoverned } from "./mutations.ts";
 import { paginate } from "./paging.ts";
@@ -41,11 +44,34 @@ async function installationNode(ctx: AdminGraphqlCtx) {
   return installation;
 }
 
+/** The owning app is visible through the contract. Only an installation's own token
+ * can follow the installation link or see its grant. */
+export function contractApp(ctx: AdminGraphqlCtx, id: string | null) {
+  if (!id) return null;
+  return once(ctx, `contract-app:${id}`, async () => {
+    if (ctx.credential.app) {
+      if (ctx.credential.app.appId !== id) return null;
+      return (await installationNode(ctx))?.app ?? null;
+    }
+    const [row] = await ctx.db.select({ app: apps, platform: platformApps }).from(apps)
+      .leftJoin(platformApps, eq(platformApps.id, apps.platformAppId))
+      .where(and(eq(apps.orgId, ctx.orgId), eq(apps.id, id)));
+    if (!row || (row.app.platformAppId && !row.platform)) return null;
+    const app = row.platform ? asPlatformApp(row.app, row.platform) : row.app;
+    return {
+      id: appGid(app), apiKey: app.clientId, title: app.title, handle: app.handle,
+      developerName: app.developerName, embedded: false, requestedAccessScopes: scopeNodes(app.requestedScopes), installation: null,
+    };
+  });
+}
+
 type Row = typeof webhookSubscriptions.$inferSelect;
 /** The node as the resolvers build it, address and filter in. Who may see them is decided by the schema, by field (src/admin-graphql/schema.ts, WebhookSubscription.uri, .callbackUrl, .filter and WebhookHttpEndpoint.callbackUrl). */
 const subscriptionNode = (r: Row) => {
   const view = subscriptionView(r, true);
   return {
+    apiVersion: { handle: WEBHOOK_API_VERSION, displayName: WEBHOOK_API_VERSION, supported: true },
+    metafields: r.metafields,
     id: view.id, legacyResourceId: String(r.legacyId), topic: view.topic, format: view.format, includeFields: view.includeFields, metafieldNamespaces: view.metafieldNamespaces,
     endpoint: view.endpoint, callbackUrl: r.callbackUrl, uri: r.callbackUrl, filter: r.filter, name: r.name, createdAt: view.createdAt, updatedAt: view.updatedAt,
     // Not a field of Shopify's schema, so GraphQL never shows it; the REST routes (webhooks-rest.ts) read it from the node.
@@ -54,34 +80,58 @@ const subscriptionNode = (r: Row) => {
 };
 
 const ENUM_VALUES = new Set(SHOPIFY_ENUM.map(([value]) => value));
-/**
- * The subscriptions this caller may see: an app's own, or all of the shop's. Only topics the WebhookSubscriptionTopic enum has are listed: a subscription to
- * an Archway topic (made over the REST route) cannot be written in that enum, and the compliance webhooks are an app's configuration, not subscriptions.
- */
-async function visibleSubscriptions(ctx: AdminGraphqlCtx): Promise<Row[]> {
+// GraphQL can represent only its enum. REST also accepts app-owned Archway topics by name.
+function representable(row: Row, rest = false) {
+  return (rest && row.installationId !== null) || ENUM_VALUES.has(topicEnum(row.topic));
+}
+
+async function visibleSubscriptions(ctx: AdminGraphqlCtx, rest: boolean): Promise<Row[]> {
   const rows = await ctx.db.select().from(webhookSubscriptions).where(eq(webhookSubscriptions.orgId, ctx.orgId)).orderBy(asc(webhookSubscriptions.legacyId));
-  return rows.filter((r) => visibleTo(r, ctx.credential.app?.installationId) && ENUM_VALUES.has(topicEnum(r.topic)));
+  return rows.filter((r) => visibleTo(r, ctx.credential.app?.installationId) && representable(r, rest));
 }
 
 /** An app reads its own subscriptions whole (it made them, and each is visible only to it); a staff or agent key sees the address and filter only with the right to read personal data. */
 export const mayReadDestination = (ctx: AdminGraphqlCtx): boolean => ctx.canReadPii || ctx.credential.app !== undefined;
 
-type SubscriptionInputArgs = { uri?: string | null; format?: string | null; includeFields?: string[] | null; metafieldNamespaces?: string[] | null; filter?: string | null; name?: string | null };
+type SubscriptionInputArgs = { uri?: string | null; format?: string | null; includeFields?: string[] | null; metafieldNamespaces?: string[] | null; metafields?: { namespace?: string | null; key: string }[] | null; filter?: string | null; name?: string | null };
+
+async function matchingSubscriptions(ctx: AdminGraphqlCtx, query?: string | null, rest = false) {
+  const expression = parseSearchQuery(query);
+  const canSeeAddress = mayReadDestination(ctx);
+  const rows = await visibleSubscriptions(ctx, rest);
+  return rows.filter((row) => evalSearch(expression, row, (r, field, op, value, prefix) => {
+    switch (field) {
+      case "topic": return matchText(r.topic, value, prefix, true) || matchText(topicEnum(r.topic), value, prefix, true);
+      case "endpoint": return canSeeAddress && matchText(r.callbackUrl, value, prefix, true);
+      case "id": return matchId(r.legacyId, r.id, value, "WebhookSubscription", op);
+      case "created_at": return matchDate(r.createdAt, op, value);
+      case "updated_at": return matchDate(r.updatedAt, op, value);
+      default: return false;
+    }
+  }, (r, value, prefix) => matchText(r.topic, value, prefix) || (canSeeAddress && matchText(r.callbackUrl, value, prefix))));
+}
 
 export const appQueryResolvers: Record<string, Resolver> = {
   currentAppInstallation: (_p, _a, ctx) => installationNode(ctx),
 
-  webhookSubscriptions: async (_p, args: PageArgs & { topics?: string[] | null; uri?: string | null; format?: string | null }, ctx) => {
-    let rows = await visibleSubscriptions(ctx);
+  webhookSubscriptionsCount: async (_p, args: CountArgs, ctx) => {
+    const matches = await matchingSubscriptions(ctx, args.query);
+    return countResult(matches.length, args);
+  },
+
+  webhookSubscriptions: async (_p, args: PageArgs & { rest?: boolean; query?: string | null; sortKey?: "CREATED_AT" | "ID" | null; topics?: string[] | null; uri?: string | null; format?: string | null }, ctx) => {
+    let rows = await matchingSubscriptions(ctx, args.query, args.rest);
+    if (args.format) rows = rows.filter(r => r.format === args.format);
+    if (args.sortKey !== "ID") rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
     if (args.topics?.length) { const want = new Set<string | undefined>(args.topics.map((t) => resolveTopic(t))); rows = rows.filter((r) => want.has(r.topic)); }
     // A search by address is a read of the address: for a reader who may not see it, it matches nothing (the same rule as the email filters, personalFilter in governance/pii.ts).
     if (args.uri) { const uri = personalFilter(mayReadDestination(ctx), args.uri); rows = rows.filter((r) => uri !== undefined && r.callbackUrl === uri); }
     return paginate("WebhookSubscription", rows, (r) => String(r.legacyId), args, subscriptionNode);
   },
 
-  webhookSubscription: async (_p, { id }: { id: string }, ctx) => {
+  webhookSubscription: async (_p, { id, rest }: { id: string; rest?: boolean }, ctx) => {
     const row = await findVisibleSubscription(ctx.db, ctx.orgId, id, ctx.credential.app?.installationId);
-    return row && ENUM_VALUES.has(topicEnum(row.topic)) ? subscriptionNode(row) : null;
+    return row && representable(row, rest) ? subscriptionNode(row) : null;
   },
 };
 
@@ -92,7 +142,7 @@ export const appMutationResolvers: Record<string, Resolver> = {
       topic: args.topic,
       webhookSubscription: {
         callbackUrl: input.uri ?? undefined, format: input.format ?? undefined,
-        includeFields: input.includeFields ?? undefined, metafieldNamespaces: input.metafieldNamespaces ?? undefined,
+        includeFields: input.includeFields ?? undefined, metafieldNamespaces: input.metafieldNamespaces ?? undefined, metafields: input.metafields ?? undefined,
         filter: input.filter ?? undefined, name: input.name ?? undefined,
       },
     };
@@ -118,6 +168,7 @@ export const appMutationResolvers: Record<string, Resolver> = {
     if (input.uri !== undefined) sent.callbackUrl = input.uri;
     if (input.includeFields !== undefined) sent.includeFields = input.includeFields;
     if (input.metafieldNamespaces !== undefined) sent.metafieldNamespaces = input.metafieldNamespaces;
+    if (input.metafields !== undefined) sent.metafields = input.metafields;
     if (input.filter !== undefined) sent.filter = input.filter;
     if (input.name !== undefined) sent.name = input.name;
     if (input.format !== undefined && input.format !== null) sent.format = input.format;

@@ -219,7 +219,12 @@ export const SAMPLES: Record<string, unknown> = {
   "collections/delete": { id: ID, published_scope: "web", admin_graphql_api_id: gid("Collection") },
   "inventory_levels/update": { inventory_item_id: ID, location_id: ID, available: 10, updated_at: AT, admin_graphql_api_id: `${gid("InventoryLevel")}?inventory_item_id=${ID}` },
   "inventory_transfers/cancel": { id: gid("InventoryTransfer"), happened_at: AT, origin: { id: gid("Location") }, destination: { id: gid("Location", 1000000002) }, status: "CANCELED" },
-  "inventory_shipments/create": { id: gid("InventoryShipment"), happened_at: AT, transfer: { id: gid("InventoryTransfer") }, status: "DRAFT" },
+  "inventory_shipments/create": {
+    id: gid("InventoryShipment"), inventory_transfer_id: gid("InventoryTransfer"), status: "DRAFT", happened_at: AT,
+    tracking: { arrives_at: LATER, tracking_number: "12345", tracking_url: "https://carrier.example.com/12345", company: "Example" },
+    line_items: [{ id: gid("InventoryShipmentLineItem"), quantity: 2 }],
+  },
+  "inventory_shipments/delete": { id: gid("InventoryShipment"), inventory_transfer_id: gid("InventoryTransfer"), happened_at: AT },
   "locations/create": LOCATION,
   "locations/update": LOCATION,
   "locations/deactivate": { ...LOCATION, active: false },
@@ -278,6 +283,27 @@ export const SAMPLES: Record<string, unknown> = {
   "fulfillment_orders/cancellation_request_rejected": { fulfillment_order: fulfillmentOrder("open", { request_status: "cancellation_rejected" }), message: "Example message" },
   "fulfillment_orders/fulfillment_service_failed_to_complete": { fulfillment_order: fulfillmentOrder("incomplete", { request_status: "closed" }), message: "Example message" },
 
+  "reverse_deliveries/attach_deliverable": {
+    id: ID, admin_graphql_api_id: gid("ReverseDelivery"), return: RETURN,
+    shipping_deliverable: {
+      tracking: { carrier_name: "USPS", tracking_number: "9400111899220000000000", tracking_url: "https://example.com/tracking/return" },
+      label: { public_file_url: "https://example.com/labels/return.pdf", created_at: AT },
+    },
+  },
+  "reverse_fulfillment_orders/dispose": {
+    id: ID, admin_graphql_api_id: gid("ReverseFulfillmentOrder"),
+    dispositions: [{
+      reverse_fulfillment_order_line_item: { id: ID, admin_graphql_api_id: gid("ReverseFulfillmentOrderLineItem") },
+      reverse_delivery_line_item: null, type: "restocked", location: { id: ID, admin_graphql_api_id: gid("Location") }, quantity: 1,
+    }],
+    total_dispositions: 1,
+  },
+  "returns/update": {
+    admin_graphql_api_id: gid("Return"),
+    return_line_items: { removals: [{ admin_graphql_api_id: gid("ReturnLineItem"), delta: 2 }] },
+    restocking_fees: { updates: [], removals: [] },
+    return_shipping_fees: { updates: [], removals: [] },
+  },
   "returns/request": RETURN_REQUESTED,
   "returns/approve": {
     ...RETURN_REQUESTED, status: "open", return_shipping_fees: [{ id: ID, admin_graphql_api_id: gid("ReturnShippingFee"), price: money("5.00") }],
@@ -290,7 +316,9 @@ export const SAMPLES: Record<string, unknown> = {
     return_line_items: [{ id: "example-return-line", line_item_id: "example-order-line", quantity: 1, return_reason: "OTHER", customer_note: null, processed_quantity: 1, restocked_quantity: 0 }],
   },
   "returns/decline": { ...RETURN, status: "declined", order: ORDER_REF, decline: { reason: "other", note: "Example decline note" } },
+  "returns/cancel": { ...RETURN, order_id: ID, status: "canceled" },
   "returns/close": { ...RETURN, order_id: ID, status: "closed" },
+  "returns/reopen": { ...RETURN, order_id: ID, status: "open" },
 
   "customers/create": CUSTOMER,
   "customers/update": CUSTOMER,
@@ -302,6 +330,9 @@ export const SAMPLES: Record<string, unknown> = {
   },
   "customers_email_marketing_consent/update": {
     customer_id: ID, email_address: EMAIL, email_marketing_consent: { state: "subscribed", opt_in_level: null, consent_updated_at: null },
+  },
+  "customers_marketing_consent/update": {
+    id: ID, phone: PHONE, sms_marketing_consent: { state: "subscribed", opt_in_level: "single_opt_in", consent_updated_at: AT, consent_collected_from: "other" },
   },
   "customers/data_request": { shop_id: ID, shop_domain: SHOP_DOMAIN, customer: COMPLIANCE_CUSTOMER, orders_requested: [ID], data_request: { id: ID } },
   "customers/redact": { shop_id: ID, shop_domain: SHOP_DOMAIN, customer: COMPLIANCE_CUSTOMER, orders_to_redact: [ID] },
@@ -319,6 +350,7 @@ export const SAMPLES: Record<string, unknown> = {
   "markets/create": MARKET,
   "markets/update": MARKET,
   "markets/delete": { id: ID },
+  "markets_backup_region/update": { admin_graphql_api_id: gid("MarketRegion"), code: "US" },
   "discounts/create": DISCOUNT,
   "discounts/update": DISCOUNT,
   // Shopify 2026-10: one code per event.

@@ -224,6 +224,28 @@ describe("checkout.js", () => {
   const SLOW_MESSAGE = /payment form is taking too long to load/;
 
   describe("the express checkout row", () => {
+    test("applies the wallet order and hides disabled wallets in both Stripe elements", async () => {
+      for (const bundled of [false, true]) {
+        let express: any, payment: any;
+        await runScript({ bundled, stripeAtStart: true, root: { expressWallets: "link,google_pay" },
+          stripe: () => ({ initCheckoutElementsSdk: () => ({
+            ...checkoutStub(),
+            createExpressCheckoutElement(options: unknown) {
+              express = options;
+              return { mount() {}, on() {} };
+            },
+            createPaymentElement(options: unknown) {
+              payment = options;
+              return { mount() {}, on() {} };
+            },
+          }) }),
+        });
+        assert.deepEqual(express.paymentMethods, { applePay: "never" });
+        assert.deepEqual(express.paymentMethodOrder, ["link", "google_pay"]);
+        assert.deepEqual(payment.wallets, { applePay: "never", link: "never" });
+      }
+    });
+
     /** The page with a Stripe whose Express Checkout Element reports `event` as its available wallets. */
     async function expressPage(event: unknown) {
       let announce!: (event: unknown) => void;

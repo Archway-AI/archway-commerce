@@ -21,6 +21,10 @@ export const holdsScope = (held: readonly Scope[], need: Scope): boolean =>
 
 /** Shopify's write scopes (what an app needs) in the admin's resource vocabulary. */
 const FROM_APP_SCOPE: Readonly<Record<string, Scope>> = {
+  write_cart_transforms: "write_apps",
+  write_payment_customizations: "write_apps",
+  write_delivery_customizations: "write_apps",
+  write_validations: "write_apps",
   write_products: "write_products", write_purchase_options: "write_products", write_publications: "write_products",
   write_inventory: "write_inventory", write_inventory_transfers: "write_inventory",
   write_inventory_shipments: "write_inventory", write_inventory_shipments_received_items: "write_inventory",
@@ -47,7 +51,8 @@ const PERSON_ACTIONS: Readonly<Record<string, readonly Scope[]>> = {
   "cm.gift_card.import": ["write_discounts"],
 };
 const PERSON_AREAS: Readonly<Record<string, readonly Scope[]>> = {
-  app: ["write_apps"], platform_app: ["write_apps"], function: ["write_apps"], webhook: ["write_apps"],
+  saved_search: ["write_settings"],
+  app: ["write_apps"], platform_app: ["write_apps"], function: ["write_apps"], webhook: ["write_apps"], web_pixel: ["write_apps"],
   approval: ["write_settings"], brand: ["write_settings"], config: ["write_settings"], customer_account: ["write_settings"], email: ["write_settings"], media: ["write_settings"],
   import: ["write_settings"], key: ["write_settings"], local_delivery: ["write_settings"], metafield: ["write_settings"], metafield_definition: ["write_settings"],
   notification: ["write_settings"], packing_slip_template: ["write_settings"], payments: ["write_settings"], pixel: ["write_settings"], privacy: ["write_settings"],
@@ -118,12 +123,13 @@ export const READ_SCOPES: Readonly<Record<string, Scope | null>> = {
   finance: "finance", "payments-check": "finance",
   settings: "read_settings", "settings-pages": "read_settings", brand: "read_settings", config: "read_settings", "checkout-settings": "read_settings", "privacy-settings": "read_settings", "checkout-theme": "read_settings",
   "checkout-blocks": "read_settings", "custom-pixels": "read_settings", "customer-account": "read_settings", domains: "read_settings",
-  "local-delivery": "read_settings", markets: "read_settings", channels: "read_products", "exchange-rates": "read_settings", notifications: "read_settings", email: "read_settings",
+  "local-delivery": "read_settings", markets: "read_settings", "backup-region": "read_settings", channels: "read_products", "exchange-rates": "read_settings", notifications: "read_settings", email: "read_settings",
   policies: "read_settings", shipping: "read_settings", "shipping-profiles": "read_settings", packages: "read_settings", tax: "read_settings",
   // Owner-only reads (src/shop/billing-admin.ts, src/ops/backups-routes.ts): the scope is the floor, the handler's owner check is the rule.
   billing: "read_settings", backups: "read_settings",
   ucp: "read_settings", import: "read_settings", imports: "read_settings", "import-jobs": "read_settings", payments: "read_settings", "return-policy": "read_settings",
   "order-risk-settings": "read_settings", "packing-slip-template": "read_settings", metafields: "read_settings", "metafield-definitions": "read_settings",
+  "standard-metafield-definition-templates": "read_settings",
   apps: "read_apps", modules: "read_apps", functions: "read_apps", webhooks: "read_apps", events: "read_apps", manifest: "read_apps", scopes: "read_apps",
   shop: null, preferences: null, session: null, approvals: null, keys: null, tags: null, countries: null,
   "bulk-operations": "read_settings",

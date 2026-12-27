@@ -6,6 +6,8 @@ import {
   metafieldLabel,
   metafieldNameProblem,
   newMetafieldDraft,
+  restoreHiddenEdits,
+  scopeProductMetafields,
   variantDraft,
   variantPatch,
 } from "../../src/lib/inv/product-cards.ts";
@@ -13,6 +15,88 @@ import {
 const saved = { barcode: null, inventoryTracked: true, inventoryPolicy: "deny" as const, taxable: true, requiresShipping: true };
 const mf = (namespace: string, key: string, value: string, type = "single_line_text_field"): MetafieldRow => ({ id: `${namespace}.${key}`, ownerType: "PRODUCT", ownerId: "p", namespace, key, type, value });
 const def = (namespace: string, key: string, name: string, type = "single_line_text_field"): MetafieldDefinition => ({ id: name, ownerType: "PRODUCT", namespace, key, name, type });
+
+describe("conditional product metafields", () => {
+  const rows = [mf("spec", "size", "M"), mf("custom", "size", "classic"), mf("custom", "legacy", "untouched")];
+  const defs = [
+    { ...def("spec", "size", "Shirt size"), categoryIds: ["aa-1", "aa-2"] },
+    { ...def("spec", "sole", "Sole"), categoryIds: ["aa-3"] },
+    def("custom", "size", "Fit"),
+  ];
+
+  it("shows only exact category matches, alongside global and undefined fields", () => {
+    const drafts = metafieldDrafts(rows, defs);
+    for (const id of ["aa-1", "aa-2"]) {
+      expect(scopeProductMetafields(defs, id, rows, drafts).visible.map(metafieldLabel)).toEqual(["Shirt size", "Fit", "custom.legacy"]);
+    }
+    for (const id of ["aa-1-1", null]) {
+      expect(scopeProductMetafields(defs, id, rows, drafts).visible.map(metafieldLabel)).toEqual(["Fit", "custom.legacy"]);
+    }
+  });
+
+  it("edits and removes visible rows without overwriting or deleting saved values after a category change", () => {
+    const drafts = metafieldDrafts(rows, defs);
+    const moved = scopeProductMetafields(defs, "aa-3", rows, drafts);
+    expect(metafieldChanges(moved.saved, moved.visible)).toEqual({ set: [], remove: [] });
+    const edited = moved.visible.filter((d) => d.name !== "Fit").map((d) => d.name === "Sole" ? { ...d, value: "Rubber" } : d);
+    expect(metafieldChanges(moved.saved, edited)).toEqual({
+      set: [{ namespace: "spec", key: "sole", type: "single_line_text_field", value: "Rubber" }],
+      remove: [{ namespace: "custom", key: "size" }],
+    });
+    const restored = scopeProductMetafields(defs, "aa-1", rows, [...moved.hidden, ...edited]);
+    expect(restored.visible.find((d) => d.name === "Shirt size")?.value).toBe("M");
+  });
+
+  it("carries only edited hidden fields through a refresh after saving a different category", () => {
+    const oldDrafts = metafieldDrafts(rows, defs).map((d) => d.name === "Shirt size" ? { ...d, value: "XL" } : d);
+    const shoes = scopeProductMetafields(defs, "aa-3", rows, oldDrafts);
+    expect(metafieldChanges(shoes.saved, shoes.visible)).toEqual({ set: [], remove: [] });
+    const refreshed = [...rows, mf("spec", "sole", "Rubber")];
+    const restored = restoreHiddenEdits(metafieldDrafts(refreshed, defs), shoes.hiddenEdits);
+    const shirts = scopeProductMetafields(defs, "aa-1", refreshed, restored);
+    expect(shirts.hiddenEdits.size).toBe(0);
+    expect(metafieldChanges(shirts.saved, shirts.visible)).toEqual({
+      set: [{ namespace: "spec", key: "size", type: "single_line_text_field", value: "XL" }],
+      remove: [],
+    });
+    expect(restoreHiddenEdits(metafieldDrafts(refreshed, defs), shirts.hiddenEdits).find((d) => d.key === "sole")?.value).toBe("Rubber");
+  });
+
+  it("retains hidden additions, clears and removals without replacing untouched server values", () => {
+    const drafts = metafieldDrafts(rows, defs);
+    const changed = drafts.map((d) => d.name === "Sole" ? { ...d, value: "Foam" } : d);
+    const added = scopeProductMetafields(defs, null, rows, changed);
+    const latest = [mf("spec", "size", "L"), ...rows.slice(1)];
+    const restored = restoreHiddenEdits(metafieldDrafts(latest, defs), added.hiddenEdits);
+    expect(restored.find((d) => d.name === "Sole")?.value).toBe("Foam");
+    expect(restored.find((d) => d.name === "Shirt size")?.value).toBe("L");
+    for (const pending of [
+      drafts.map((d) => d.name === "Shirt size" ? { ...d, value: "" } : d),
+      drafts.filter((d) => d.name !== "Shirt size"),
+    ]) {
+      const moved = scopeProductMetafields(defs, "aa-3", rows, pending);
+      expect(metafieldChanges(moved.saved, moved.visible)).toEqual({ set: [], remove: [] });
+      const back = restoreHiddenEdits(metafieldDrafts(rows, defs), moved.hiddenEdits);
+      expect(metafieldChanges(rows, back).remove).toEqual([{ namespace: "spec", key: "size" }]);
+    }
+  });
+
+  it("does not submit even whitespace normalization for managed fields", () => {
+    const managed = [mf("app--314", "size", " S "), mf("spec", "colour", " red ")];
+    const drafts = metafieldDrafts(managed, [{ ...def("spec", "colour", "Colour"), appId: "app-1" }]);
+    expect(drafts.every((d) => d.appOwned)).toBe(true);
+    expect(metafieldChanges(managed, drafts)).toEqual({ set: [], remove: [] });
+    expect(metafieldNameProblem({ namespace: " app--314 ", key: "size", value: "XL" })).toMatch(/reserved/);
+  });
+
+  it("blocks a manual row targeting an excluded definition and fails closed if definitions are unavailable", () => {
+    const drafts = [...metafieldDrafts(rows, defs), newMetafieldDraft({ namespace: "spec", key: " size ", value: "L" })];
+    expect(scopeProductMetafields(defs, null, rows, drafts).conflict).toBe(true);
+    const failed = scopeProductMetafields(null, "aa-1", rows, drafts);
+    expect(failed.visible).toEqual([]);
+    expect(metafieldChanges(failed.saved, failed.visible)).toEqual({ set: [], remove: [] });
+  });
+});
 
 describe("variantPatch", () => {
   it("is empty when nothing changed", () => {

@@ -35,6 +35,7 @@ import type { OrderRow } from "./common.ts";
 import { applyMerchandiseCredits } from "./edit-tax-transfers.ts";
 import { hasManualDraftTax, quoteEditChanges, splitEditAdditions } from "./edit-tax-quote.ts";
 import type { EditTaxLine } from "./edit-tax-quote.ts";
+import { linePrice, pricesHoldTax } from "./imported-refunds.ts";
 import { currentTotal, lineNetAt, netOf } from "./edit.ts";
 import { absorbedByCuts } from "./paid-units-loader.ts";
 import { moveEditedStock } from "./edit-stock.ts";
@@ -42,7 +43,7 @@ import type { StockCut } from "./edit-stock.ts";
 import { requireStripeChargeCurrency } from "./payment-currency.ts";
 import { perVariant } from "./stock.ts";
 import { lineStates, refreshFulfillmentState } from "./state.ts";
-import { subtractMinor, sumMinor } from "../money/money.ts";
+import { minorAsNumber, negateMinor, subtractMinor, sumMinor } from "../money/money.ts";
 
 export type SessionRow = typeof orderEditSessions.$inferSelect;
 
@@ -91,17 +92,29 @@ export function setQuantityInput(raw: unknown): SetQuantityInput {
   const i = obj(raw, "body");
   return { quantity: int(i.quantity, "quantity", 0, 10_000), restock: i.restock !== false };
 }
-export type AddDiscountInput = { description: string; fixedValue?: unknown; basisPoints?: number };
+type DiscountValue = { fixedValue: unknown } | { basisPoints: number };
+export type AddDiscountInput = DiscountValue & { description: string };
+export type UpdateDiscountInput = DiscountValue & { description?: string };
+function discountValue(d: Record<string, unknown>): DiscountValue {
+  if ((d.fixedValue == null) === (d.percentValue == null)) throw refuse(400, ["discount"], "give exactly one of discount.fixedValue and discount.percentValue");
+  if (d.percentValue != null) {
+    if (typeof d.percentValue !== "number" || !(d.percentValue > 0) || d.percentValue > 100) throw refuse(400, ["discount", "percentValue"], "discount.percentValue must be more than 0 and at most 100");
+    const basisPoints = Math.round(d.percentValue * 100);
+    if (basisPoints === 0) throw refuse(400, ["discount", "percentValue"], "The discount must round to at least one basis point");
+    return { basisPoints };
+  }
+  return { fixedValue: d.fixedValue };
+}
 export function addDiscountInput(raw: unknown): AddDiscountInput {
   const i = obj(raw, "body");
   const d = obj(i.discount ?? i, "discount");
-  const description = str(d.description, "discount.description", 255);
-  if ((d.fixedValue === undefined) === (d.percentValue === undefined)) throw refuse(400, ["discount"], "give exactly one of discount.fixedValue and discount.percentValue");
-  if (d.percentValue !== undefined) {
-    if (typeof d.percentValue !== "number" || !(d.percentValue > 0) || d.percentValue > 100) throw refuse(400, ["discount", "percentValue"], "discount.percentValue must be more than 0 and at most 100");
-    return { description, basisPoints: Math.round(d.percentValue * 100) };
-  }
-  return { description, fixedValue: d.fixedValue };
+  return { description: str(d.description, "discount.description", 255), ...discountValue(d) };
+}
+export function updateDiscountInput(raw: unknown): UpdateDiscountInput {
+  const i = obj(raw, "body");
+  const d = obj(i.discount ?? i, "discount");
+  const description = optStr(d.description, "discount.description", 255);
+  return description == null ? discountValue(d) : { description, ...discountValue(d) };
 }
 export type AddShippingLineInput = { title: string; priceRaw: unknown };
 export function addShippingLineInput(raw: unknown): AddShippingLineInput {
@@ -140,6 +153,7 @@ export const beginInput = (raw: unknown): { by: string } => ({ by: str(obj(raw ?
 
 export type CalculatedLine = EditTaxLine & {
   id: string; orderLineId: string | null; kind: StagedLine["kind"]; variantId: string | null; title: string; variantTitle: string; sku: string | null;
+  listedUnitMinor?: bigint;
   unitPriceMinor: bigint; quantity: number; fromQuantity: number; requiresShipping: boolean; restock: boolean;
   /** Everything taken off the line: what it had when placed (for the quantity now staged) and what the staged discount takes. */
   discountMinor: bigint; editDiscountMinor: bigint; totalMinor: bigint; fromTotalMinor: bigint; discount: StagedDiscount | null;
@@ -244,6 +258,7 @@ export async function calculate(db: Queryable, order: OrderRow, session: Pick<Se
     after += total; before += fromTotal; subtotal += gross; discount += placedDiscount + editDiscount;
     return {
       id: l.id, orderLineId: l.orderLineId, kind: l.kind, variantId: l.variantId, productId: l.productId, title: l.title, variantTitle: l.variantTitle, sku: l.sku, unitPriceMinor: unit, quantity: l.quantity,
+      ...(state && pricesHoldTax(order) ? { listedUnitMinor: linePrice(order, state.line).unitMinor } : {}),
       fromQuantity: state?.ordered ?? 0, requiresShipping: l.requiresShipping, restock: l.restock, discountMinor: placedDiscount + editDiscount, editDiscountMinor: editDiscount, totalMinor: total,
       fromTotalMinor: fromTotal, fromTaxMinor: state?.line.editedTaxMinor ?? state?.line.taxMinor ?? 0n, taxReference: state?.line.taxReference ?? null, sourceEditId: state?.line.addedByEditId ?? null, taxRecoveryState: state?.line.taxRecoveryState, discount: session.discounts.find((d) => d.lineId === l.id) ?? null,
     };
@@ -345,13 +360,22 @@ export async function sessionView(db: Queryable, order: OrderRow, session: Sessi
     ...(calc ? {
       lines: calc.lines.map((l) => ({
         id: l.id, orderLineId: l.orderLineId, kind: l.kind, variantId: l.variantId, title: l.title, variantTitle: l.variantTitle, sku: l.sku, quantity: l.quantity, fromQuantity: l.fromQuantity,
+        ...(l.listedUnitMinor === undefined ? {} : { listedUnitMinor: m(l.listedUnitMinor) }),
         unitPriceMinor: m(l.unitPriceMinor), discountMinor: m(l.discountMinor), totalMinor: m(l.totalMinor), requiresShipping: l.requiresShipping, restock: l.restock,
-        discount: l.discount && { id: l.discount.id, description: l.discount.description, kind: l.discount.kind, ...(l.discount.kind === "percent" ? { percentValue: (l.discount.basisPoints ?? 0) / 100 } : { amountMinor: l.discount.amountMinor }) },
+        discount: l.discount && { ...(l.discount.carried ? { carried: true } : {}), id: l.discount.id, description: l.discount.description, kind: l.discount.kind, ...(l.discount.kind === "percent" ? { percentValue: (l.discount.basisPoints ?? 0) / 100 } : { amountMinor: l.discount.amountMinor }) },
       })),
       shippingLines: calc.shippingLines.map((s) => ({
         id: s.id, title: s.title, priceMinor: s.priceMinor, originalPriceMinor: s.originalPriceMinor, stagedStatus: s.stagedStatus,
       })),
       totals: {
+        // Existing rows store net merchandise. A newly staged item already includes its tax.
+        ...(pricesHoldTax(order) && calc.tax.status !== "pending" ? {
+          listedSubtotalMinor: m(sumMinor(calc.lines.map(line => {
+            if (!line.orderLineId) return line.totalMinor;
+            const tax = session.taxQuote?.forVersion === session.version ? session.taxQuote.lineTaxes?.[line.id] : undefined;
+            return sumMinor([line.totalMinor, BigInt(tax ?? line.fromTaxMinor)]);
+          }))),
+        } : {}),
         subtotalMinor: m(calc.subtotalMinor), discountMinor: m(calc.discountMinor), shippingMinor: m(calc.shippingMinor),
         previousShippingMinor: m(calc.previousShippingMinor), shippingDifferenceMinor: m(calc.shippingDifferenceMinor),
         taxMinor: m(calc.taxMinor), totalMinor: m(calc.totalMinor),
@@ -422,6 +446,17 @@ export function assertTaxCalculated(calc: Pick<Calculation, "tax">): void {
   if (calc.tax.status === "pending") throw refuse(409, null, `${calc.tax.error ?? PENDING_MESSAGE}: recalculate the tax for this edit, then commit it`, "TAX_RECALCULATION_REQUIRED");
 }
 
+/** Approval covers the signed balance including tax and the exact versions rechecked under the commit lock. */
+export async function editCommitTerms(db: Queryable, order: OrderRow, session: SessionRow) {
+  const calc = session.status === "open" ? await calculate(db, order, session, new Date()) : null;
+  if (calc) assertTaxCalculated(calc);
+  const balance = calc?.balanceMinor ?? 0n;
+  return {
+    balanceMinor: minorAsNumber(balance < 0n ? negateMinor(balance) : balance),
+    approved: { balanceMinor: balance.toString(), orderVersion: order.version, sessionVersion: session.version },
+  };
+}
+
 /** orderEditBegin. One open session per order. */
 export async function beginSession(tx: Tx, orgId: string, ref: string, by: string, now: Date) {
   const order = await lockOrder(tx, orgId, ref);
@@ -440,7 +475,7 @@ export async function beginSession(tx: Tx, orgId: string, ref: string, by: strin
   }));
   // A discount an earlier edit gave a line shows as a staged discount, so beginning an edit does not change the order's total.
   const discounts: StagedDiscount[] = states.filter((s) => s.ordered > 0 && s.line.editDiscountMinor > 0n)
-    .map((s) => ({ id: randomUUIDv7(), lineId: s.line.id, description: "Order edit discount", kind: "fixed", amountMinor: m(s.line.editDiscountMinor) }));
+    .map((s) => ({ id: randomUUIDv7(), lineId: s.line.id, description: "Order edit discount", carried: true, kind: "fixed", amountMinor: m(s.line.editDiscountMinor) }));
   const shippingLines = await currentShippingLines(tx, order);
   const [session] = await tx.insert(orderEditSessions).values({ orgId, id: randomUUIDv7(), orderId: order.id, actor: by, baseVersion: order.version, lines, discounts, shippingLines, createdAt: now, updatedAt: now }).returning();
   return { order, session };
@@ -495,17 +530,35 @@ export async function setQuantity(tx: Tx, orgId: string, id: string, lineId: str
   return save(tx, order, session, { lines, discounts }, now);
 }
 
-/** orderEditAddLineItemDiscount. One discount per line; replace it by removing it first. */
+function stagedDiscount(id: string, lineId: string, input: AddDiscountInput, currency: string): StagedDiscount {
+  if ("basisPoints" in input) {
+    return { id, lineId, description: input.description, kind: "percent", basisPoints: input.basisPoints };
+  }
+  const amount = moneyInput(input.fixedValue, "discount.fixedValue", currency);
+  if (amount <= 0n) throw refuse(400, ["discount", "fixedValue", "amount"], "The discount must be greater than zero");
+  return { id, lineId, description: input.description, kind: "fixed", amountMinor: m(amount) };
+}
+
+/** orderEditAddLineItemDiscount. One discount per line. */
 export async function addLineDiscount(tx: Tx, orgId: string, id: string, lineId: string, input: AddDiscountInput, now: Date) {
   const { order, session } = await lockOpenSession(tx, orgId, id);
   const line = session.lines.find((l) => l.id === lineId);
   if (!line || line.quantity === 0) throw refuse(404, ["lineItemId"], `line ${lineId} is not on this edit`);
-  if (session.discounts.some((d) => d.lineId === lineId)) throw refuse(409, ["lineItemId"], "the line already has a discount; remove it first");
-  const discount: StagedDiscount = input.basisPoints !== undefined
-    ? { id: randomUUIDv7(), lineId, description: input.description, kind: "percent", basisPoints: input.basisPoints }
-    : { id: randomUUIDv7(), lineId, description: input.description, kind: "fixed", amountMinor: m(moneyInput(input.fixedValue, "discount.fixedValue", order.currency)) };
+  if (session.discounts.some((d) => d.lineId === lineId)) throw refuse(409, ["lineItemId"], "the line already has a discount; update it or remove it first");
+  const discount = stagedDiscount(randomUUIDv7(), lineId, input, order.currency);
   const saved = await save(tx, order, session, { discounts: [...session.discounts, discount] }, now);
   return { ...saved, discountId: discount.id };
+}
+
+/** orderEditUpdateDiscount. Rebuild the value under the edit lock, keeping the application and its line. */
+export async function updateDiscount(tx: Tx, orgId: string, id: string, discountId: string, input: UpdateDiscountInput, now: Date) {
+  const { order, session } = await lockOpenSession(tx, orgId, id);
+  const current = session.discounts.find((d) => d.id === discountId);
+  if (!current) throw refuse(404, ["discountApplicationId"], `discount ${discountId} is not on this edit`);
+  const discount = stagedDiscount(current.id, current.lineId, { ...input, description: input.description ?? current.description }, order.currency);
+  const discounts = session.discounts.map((d) => d.id === discountId ? discount : d);
+  const saved = await save(tx, order, session, { discounts }, now);
+  return { ...saved, discountId };
 }
 
 /** orderEditRemoveDiscount. */
@@ -531,10 +584,13 @@ export async function addShippingLine(tx: Tx, orgId: string, id: string, input: 
 }
 
 /** orderEditUpdateShippingLine. Updates a staged shipping line's title and/or price. */
-export async function updateShippingLine(tx: Tx, orgId: string, id: string, shippingLineId: string, input: UpdateShippingLineInput, now: Date) {
+export async function updateShippingLine(tx: Tx, orgId: string, id: string, shippingLineId: string, input: UpdateShippingLineInput, now: Date, addedOnly = false) {
   const { order, session } = await lockOpenSession(tx, orgId, id);
   const current = (session.shippingLines ?? []).find((s) => s.id === shippingLineId && s.stagedStatus !== "removed");
   if (!current) throw refuse(404, ["shippingLineId"], `shipping line ${shippingLineId} is not on this edit`);
+  if (addedOnly && current.stagedStatus !== "added") {
+    throw refuse(400, ["shippingLineId"], "Only shipping lines added in this edit can be updated");
+  }
   const nextPrice = input.priceRaw !== undefined ? m(moneyInput(input.priceRaw, "price", order.currency)) : current.priceMinor;
   const nextTitle = input.title ?? current.title;
   const nextStatus = current.stagedStatus === "added" ? "added" as const : "updated" as const;

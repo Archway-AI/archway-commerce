@@ -270,6 +270,42 @@ describe("Admin GraphQL: subscription billing", () => {
     assert.equal((await w.admin(`/subscription-contracts/${none.id}/resume`, { by: "staff" })).status, 200);
   });
 
+  test("schedule edits skip and restore the selected cycle once, keeping the contract schedule anchored", async () => {
+    const edit = `mutation SubscriptionBillingCycleScheduleEdit($billingCycleInput:SubscriptionBillingCycleInput!, $input:SubscriptionBillingCycleScheduleEditInput!) {
+      subscriptionBillingCycleScheduleEdit(billingCycleInput:$billingCycleInput, input:$input) {
+        billingCycle { cycleIndex skipped } userErrors { field message code }
+      }
+    }`;
+    const call = async (input: Json, selector: Json, key: string) => (await gql(edit, {
+      billingCycleInput: { contractId: contractGid, selector }, input: { reason: "MERCHANT_INITIATED", ...input },
+    }, { "idempotency-key": key })).data.subscriptionBillingCycleScheduleEdit;
+    const before = await snapshot();
+    const start = (await contractRow()).nextBillingAt!.toISOString();
+    for (const [input, selector, code] of [
+      [{}, { index: 1 }, "EMPTY_BILLING_CYCLE_EDIT_SCHEDULE_INPUT"],
+      [{ skip: true, billingDate: start }, { index: 1 }, "BILLING_DATE_SET_ON_SKIPPED"],
+      [{ billingDate: start }, { index: 1 }, "INVALID"],
+      [{ skip: true }, { index: 2 }, "INVALID"],
+      [{ skip: true }, { date: start, index: 1 }, "INVALID"],
+    ] as const) {
+      const refused = await call(input, selector, crypto.randomUUID());
+      assert.equal(refused.billingCycle, null);
+      assert.equal(refused.userErrors[0].code, code);
+    }
+    assert.equal(await snapshot(), before);
+    const updates = rawUpdates.length;
+    for (const skip of [true, false]) {
+      const key = crypto.randomUUID();
+      const selector = skip ? { index: 1 } : { date: start };
+      const result = await call({ skip }, selector, key);
+      assert.deepEqual(result, { billingCycle: { cycleIndex: 1, skipped: skip }, userErrors: [] });
+      assert.deepEqual(await call({ skip }, selector, key), result);
+      assert.equal((await contractRow()).skippedDates.length, skip ? 1 : 0);
+      assert.equal(rawUpdates.length, updates + (skip ? 1 : 2));
+    }
+    assert.equal((await contractRow()).nextBillingAt!.toISOString(), start);
+  });
+
   test("an app with write_own_subscription_contracts is refused the billing mutations on a contract it does not own with INVALID, a code their error enum has", async () => {
     // Made with the store the /apps routes use (this test server has no webhook key, which those routes need).
     const scopes = ["read_own_subscription_contracts", "write_own_subscription_contracts"];

@@ -1,16 +1,19 @@
 // A code discount's codes in the Admin GraphQL API (db/0738): discountRedeemCodeBulkAdd, discountCodeRedeemCodeBulkDelete,
 // Query.discountRedeemCodeBulkCreation, and the discount's own `codes` connection, paged in SQL over its first code and its bulk-added ones.
 // The two mutations are governed actions (cm.discount.redeem_codes_add, cm.discount.redeem_codes_delete): one request, one transaction, per call.
-import { randomUUIDv7 } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { getDiscount } from "../admin/pricing.ts";
 import { getBulkCreation, MAX_BULK_CODES, NO_CODE_DISCOUNT } from "../admin/redeem-codes.ts";
 import type { BulkCreationRow } from "../admin/redeem-codes.ts";
-import { WriteError } from "../admin/input.ts";
+import { userError, WriteError } from "../admin/input.ts";
 import { discountCodes, discountRedeemCodes } from "../db/schema.ts";
 import type { BulkCodeResult } from "../db/schema.ts";
+import { selectionQuery } from "./bulk-selection.ts";
+import { catalogSnapshot, completedJob } from "./catalog-lifecycle.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
+import { countResult, type CountArgs } from "./connections.ts";
+import { idMatches, numberMatches, searchInSql, textMatches } from "./sql-search.ts";
 import { discountNodeOf } from "./discount-metafields.ts";
 import { adminGid, parseTypedGid } from "./gids.ts";
 import type { GenericUserError } from "./mutations.ts";
@@ -29,9 +32,9 @@ function codeQuery(query: string | null | undefined): string | null {
   const text = query?.trim();
   if (!text) return null;
   // A quoted term may hold spaces ("SUMMER 2026"); an unquoted one is a single word.
-  const term = /^(?:code:)?(?:"([^"]+)"|([^\s":]+))$/i.exec(text);
+  const term = /^(?:code:)?(?:"([^"]+)"|'([^']+)'|([^\s":]+))$/i.exec(text);
   if (!term) throw new GraphQLError("Unsupported query: search a discount's codes by a code or part of one (code:<text>).", { extensions: { code: "BAD_USER_INPUT" } });
-  return (term[1] ?? term[2]).toUpperCase();
+  return (term[1] ?? term[2] ?? term[3]).toUpperCase();
 }
 
 type CodesArgs = PageArgs & { query?: string | null; sortKey?: string | null; savedSearchId?: string | null };
@@ -169,24 +172,39 @@ export const redeemCodeMutationResolvers = {
 
   async discountCodeRedeemCodeBulkDelete(_parent: unknown, args: { discountId: string; ids?: string[] | null; search?: string | null; savedSearchId?: string | null }, ctx: AdminGraphqlCtx) {
     const refused = (field: string[], message: string, code: string) => ({ job: null, userErrors: [{ field, message, code }] });
-    if (args.search != null) return refused(["search"], "Deleting codes by a search is not supported; pass ids", "INVALID");
-    if (args.savedSearchId != null) return refused(["savedSearchId"], "Deleting codes by a saved search is not supported; pass ids", "INVALID");
-    if (!args.ids?.length) return refused(["ids"], "Provide the ids of the codes to delete", "MISSING_ARGUMENT");
+    const field = [args.savedSearchId != null ? "savedSearchId" : args.search != null ? "search" : "ids"];
+    if (field[0] === "ids" && !args.ids?.length) return refused(field, "Provide the ids of the codes to delete", "MISSING_ARGUMENT");
     try {
-      const id = await codeDiscountId(ctx, args.discountId);
-      if (!id) return { job: null, userErrors: [noDiscount(["discountId"])] };
-      const ids: string[] = [];
-      for (const gid of args.ids) {
-        const parsed = parseTypedGid(gid, REDEEM_CODE);
-        if (parsed?.kind !== "uuid") return refused(["ids"], "A code id is not a code of this discount", "INVALID");
-        ids.push(parsed.id);
-      }
-      const done = await runGoverned(ctx, "cm.discount.redeem_codes_delete", { id, ids }, { field: ["ids"], allowedCodes: DISCOUNT_CODES });
+      const action = "cm.discount.redeem_codes_delete";
+      const params = await catalogSnapshot(ctx, action, args, async () => {
+        const id = await codeDiscountId(ctx, args.discountId);
+        if (!id) throw userError(404, ["discountId"], NO_CODE_DISCOUNT, "INVALID");
+        const query = await selectionQuery(ctx, "DISCOUNT_REDEEM_CODE", args, ["code"]);
+        if (query == null) {
+          return { id, ids: args.ids!.map(gid => {
+            const parsed = parseTypedGid(gid, REDEEM_CODE);
+            if (parsed?.kind !== "uuid") throw userError(400, ["ids"], "A code id is not a code of this discount", "INVALID");
+            return parsed.id;
+          }) };
+        }
+        // A partial-code search must use the same match as the connection, including its protected first code.
+        const term = codeQuery(query);
+        if (!term) throw userError(400, field, "A code is required.", "INVALID");
+        const primary = await ctx.db.select({ id: discountCodes.id }).from(discountCodes).where(and(
+          eq(discountCodes.orgId, ctx.orgId), eq(discountCodes.id, id), sql`strpos(${discountCodes.code}, ${term}) > 0`));
+        if (primary.length) throw userError(400, field, "The selection includes the discount's first code.", "INVALID");
+        const c = discountRedeemCodes;
+        const rows = await ctx.db.select({ id: c.id }).from(c).where(and(eq(c.orgId, ctx.orgId), eq(c.discountId, id),
+          sql`strpos(${c.code}, ${term}) > 0`)).orderBy(c.id).limit(MAX_BULK_CODES + 1);
+        if (!rows.length || rows.length > MAX_BULK_CODES) throw userError(400, field, `Select 1 to ${MAX_BULK_CODES} additional codes.`, "INVALID");
+        return { id, ids: rows.map(row => row.id) };
+      });
+      const done = await runGoverned(ctx, action, params, { field, allowedCodes: DISCOUNT_CODES });
       if (!done.ok) return { job: null, userErrors: done.userErrors };
-      // The delete ran inside the call: the job is done when it is returned.
-      return { job: { id: adminGid("Job", randomUUIDv7()), done: true, query: {} }, userErrors: [] };
+      ctx.memo.clear();
+      return { job: completedJob(done.request.id), userErrors: [] };
     } catch (error) {
-      const errors = mapWriteError(error, ["ids"], DISCOUNT_CODES);
+      const errors = mapWriteError(error, field, DISCOUNT_CODES);
       if (!errors) throw error;
       return { job: null, userErrors: errors };
     }
@@ -194,6 +212,33 @@ export const redeemCodeMutationResolvers = {
 };
 
 export const redeemCodeQueryResolvers = {
+  discountCodesCount: async (_parent: unknown, args: CountArgs, ctx: AdminGraphqlCtx) => {
+    const { limit = 10_000 } = args;
+    if (limit != null && limit < 0) throw new GraphQLError("Count limit must be non-negative.", { extensions: { code: "BAD_USER_INPUT" } });
+    const code = sql`c.code`;
+    const filter = searchInSql(args.query, (field, op, value, prefix) => {
+      switch (field) {
+        case "id": return idMatches(sql`null::bigint`, sql`c.id`, value, REDEEM_CODE, op);
+        case "times_used": return numberMatches(sql`c.uses`, op, value);
+        case "code": return textMatches(code, value, prefix, true);
+        default: throw new GraphQLError("Unsupported discount code filter: " + field, { extensions: { code: "BAD_USER_INPUT" } });
+      }
+    }, (value, prefix) => textMatches(code, value, prefix));
+    // The first code belongs to the discount itself. Additional codes have independent counters.
+    const [row] = (await ctx.db.execute<{ total: number }>(sql`
+      select count(*)::int as total from (
+        select 1 from (
+          select d.id, d.code, d.used_count + coalesce((
+            select sum(s.used_count) from base.cm__discount_code_use_shards s
+            where s.org_id = d.org_id and s.discount_id = d.id
+          ), 0) as uses
+          from base.cm__discount_codes d where d.org_id = ${ctx.orgId} and d.code is not null
+          union all
+          select id, code, used_count from base.cm__discount_redeem_codes where org_id = ${ctx.orgId}
+        ) c where ${filter ?? sql`true`} limit ${limit == null ? null : limit + 1}
+      ) matches`)).rows;
+    return countResult(row.total, args);
+  },
   async discountRedeemCodeBulkCreation(_parent: unknown, { id }: { id: string }, ctx: AdminGraphqlCtx) {
     const parsed = parseTypedGid(id, "DiscountRedeemCodeBulkCreation");
     if (parsed?.kind !== "uuid") return null;

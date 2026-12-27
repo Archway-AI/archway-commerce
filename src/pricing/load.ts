@@ -1,11 +1,12 @@
 // What the engine needs that lives in the database: the shop's tax and shipping settings, its automatic discounts, and who the shopper is.
 // One place reads the tables; src/cart/pricing.ts and the checkout take the answer.
 import { localDeliveryRates } from "../fulfillment/local-delivery.ts";
+import { expand } from "../apps/scopes.ts";
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { prepared } from "../db/prepared.ts";
 import type { Queryable } from "../db/client.ts";
 import { allColumns, packRow, unpackRow } from "../db/packed-rows.ts";
-import { customerTokens, customers, discountCodes, orderDiscounts, orders, shippingRates, shippingZones, shopFunctions, shops, subscriptionContracts, subscriptionDiscounts } from "../db/schema.ts";
+import { appInstallations, apps, cartTransforms, cartValidations, customerTokens, customers, deliveryCustomizations, discountCodes, orderDiscounts, orders, paymentCustomizations, shippingRates, shippingZones, shopFunctions, shops, subscriptionContracts, subscriptionDiscounts } from "../db/schema.ts";
 import type { Unpacked } from "../db/packed-rows.ts";
 import type { EnabledDiscountFunction } from "../functions/apply.ts";
 import { cardsByApplicationKeys, spendable } from "../giftcards/store.ts";
@@ -61,6 +62,7 @@ export type VerifiedCustomer = {
   phone: string | null;
   acceptsMarketing: boolean;
   tags: string[];
+  numberOfOrders?: number;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -83,6 +85,7 @@ export type PricingInputs = {
   /** Prices already include tax: the market's tax_inclusive, or the shop's prices_include_tax when the cart has no market (db/0858). */
   taxInclusive: boolean;
   shopTimeZone: string;
+  shopDomain?: string | null;
   /** The gift cards on the cart that can pay now (switched on, not expired, with money, in the cart's currency), in the order entered. */
   giftCards: { id: string; applicationKey: string; legacyId: bigint; lastCharacters: string; balanceMinor: bigint }[];
   revokedGiftCardKeys: Set<string>;
@@ -103,8 +106,51 @@ const DISCOUNT_FUNCTION_FIELDS = {
   configuration: shopFunctions.configuration,
 };
 
-function toEnabledDiscountFunctions(rows: readonly Unpacked<typeof DISCOUNT_FUNCTION_FIELDS>[]): EnabledDiscountFunction[] {
-  return rows.map((row) => ({
+const CART_TRANSFORM_FIELDS = {
+  ...DISCOUNT_FUNCTION_FIELDS,
+  transformId: cartTransforms.id,
+  appId: cartTransforms.appId,
+  appLegacyId: apps.legacyId,
+  installationId: cartTransforms.installationId,
+  grantedScopes: appInstallations.grantedScopes,
+  blockOnFailure: cartTransforms.blockOnFailure,
+  metafields: cartTransforms.metafields,
+};
+
+function registrationFields(table: typeof deliveryCustomizations | typeof paymentCustomizations | typeof cartValidations) {
+  return {
+    functionId: table.functionId,
+    title: table.title,
+    id: table.id,
+    appId: table.appId,
+    appLegacyId: apps.legacyId,
+    installationId: table.installationId,
+    grantedScopes: appInstallations.grantedScopes,
+    metafields: table.metafields,
+  };
+}
+
+const registrations = {
+  delivery: {
+    table: deliveryCustomizations, fields: registrationFields(deliveryCustomizations),
+    installation: shopFunctions.deliveryInstallationId,
+    eligible: sql`cm__functions.target = 'cart.delivery-options.transform.run' and 'write_delivery_customizations' = any(cm__app_installations.granted_scopes)`,
+  },
+  payment: {
+    table: paymentCustomizations, fields: registrationFields(paymentCustomizations),
+    installation: shopFunctions.paymentInstallationId,
+    eligible: sql`cm__functions.target = 'cart.payment-methods.transform.run' and 'write_payment_customizations' = any(cm__app_installations.granted_scopes)`,
+  },
+  validation: {
+    table: cartValidations, fields: { ...registrationFields(cartValidations), blockOnFailure: cartValidations.blockOnFailure },
+    installation: shopFunctions.validationInstallationId,
+    eligible: sql`cm__functions.target = 'cart.validations.generate.run' and 'write_validations' = any(cm__app_installations.granted_scopes)`,
+  },
+};
+type RegistrationKind = keyof typeof registrations;
+
+function toEnabledFunction(row: Unpacked<typeof DISCOUNT_FUNCTION_FIELDS>): EnabledDiscountFunction {
+  return {
     id: row.id,
     handle: row.handle,
     title: row.title,
@@ -119,30 +165,117 @@ function toEnabledDiscountFunctions(rows: readonly Unpacked<typeof DISCOUNT_FUNC
       shipping: row.combinesWithShipping,
     },
     configuration: row.configuration ?? null,
-  }));
+  };
 }
 
-const SHOP_FIELDS = { country: shops.country, currency: shops.currency, flat: shops.flatShippingMinor, taxMode: shops.taxMode, pricesIncludeTax: shops.pricesIncludeTax, timeZone: shops.ianaTimezone };
+function toCartTransform(row: Unpacked<typeof CART_TRANSFORM_FIELDS>): EnabledDiscountFunction {
+  return {
+    ...toEnabledFunction(row),
+    cartTransform: {
+      id: row.transformId,
+      appId: row.appId,
+      appLegacyId: String(row.appLegacyId),
+      installationId: row.installationId,
+      canReadCustomers: expand(row.grantedScopes).has("read_customers"),
+      blockOnFailure: row.blockOnFailure,
+      metafields: row.metafields,
+    },
+  };
+}
+
+type RegistrationRows = { modules: (string | null)[][] | null; registrations: (string | null)[][] | null };
+
+// Read each deployed module once, even when 25 registrations point to it. Apply live
+// grants, time windows and owner checks within the same snapshot as the cart prices.
+function registrationQuery(kind: RegistrationKind) {
+  const { table, fields, installation, eligible } = registrations[kind];
+  return sql`(
+    with active_registrations as (
+      select cm__functions.id as function_id, ${table.id}, ${table.createdAt},
+        ${packRow(fields)} as registration
+      from ${table}
+      join base.cm__functions on cm__functions.org_id = ${table.orgId} and cm__functions.app_id = ${table.appId}
+        and cm__functions.id = ${table.functionId} and ${installation} = ${table.installationId}
+      join base.cm__app_installations on cm__app_installations.org_id = ${table.orgId}
+        and cm__app_installations.app_id = ${table.appId} and cm__app_installations.id = ${table.installationId}
+      join base.cm__apps on cm__apps.org_id = cm__app_installations.org_id and cm__apps.id = cm__app_installations.app_id
+      where ${table.orgId} = $1 and ${table.enabled} and ${table.deletedAt} is null
+        and cm__app_installations.uninstalled_at is null and ${eligible}
+        and (starts_at is null or starts_at <= $2) and (ends_at is null or ends_at > $2)
+    )
+    select json_build_object(
+      'modules', (select json_agg(${packRow(DISCOUNT_FUNCTION_FIELDS)}) from base.cm__functions
+        where org_id = $1 and id in (select function_id from active_registrations)),
+      'registrations', (select json_agg(registration order by created_at, id) from active_registrations)
+    )
+  )`;
+}
+
+function registeredFunctions(rows: RegistrationRows | null, kind: RegistrationKind): EnabledDiscountFunction[] {
+  if (!rows?.registrations) return [];
+  const modules = new Map((rows.modules ?? []).map(values => {
+    const fn = toEnabledFunction(unpackRow(DISCOUNT_FUNCTION_FIELDS, values));
+    return [fn.id, fn];
+  }));
+  return rows.registrations.map(values => {
+    const row = kind === "validation"
+      ? unpackRow(registrations.validation.fields, values)
+      : { ...unpackRow(registrations[kind].fields, values), blockOnFailure: undefined };
+    const fn = modules.get(row.functionId);
+    if (!fn) throw new Error(`Missing deployed ${kind} module in pricing snapshot`);
+    const settings = {
+      id: row.id,
+      appId: row.appId,
+      appLegacyId: String(row.appLegacyId),
+      installationId: row.installationId,
+      canReadCustomers: expand(row.grantedScopes).has("read_customers"),
+      metafields: row.metafields,
+    };
+    if (kind === "delivery") return { ...fn, title: row.title, deliveryCustomization: settings };
+    return row.blockOnFailure === undefined
+      ? { ...fn, title: row.title, paymentCustomization: settings }
+      : { ...fn, title: row.title, validation: { ...settings, blockOnFailure: row.blockOnFailure } };
+  });
+}
+
+const SHOP_FIELDS = { shopDomain: shops.myshopifyDomain, country: shops.country, currency: shops.currency, flat: shops.flatShippingMinor, taxMode: shops.taxMode, pricesIncludeTax: shops.pricesIncludeTax, timeZone: shops.ianaTimezone };
 const ZONE_FIELDS = allColumns(shippingZones);
 const RATE_FIELDS = allColumns(shippingRates);
 const DISCOUNT_FIELDS = allColumns(discountCodes);
 
 /**
  * The shop's own pricing settings in one statement, so one snapshot: its row, its active shipping zones and rates, its automatic discounts that have
- * not ended, and its enabled functions of every target that are inside their schedule window at `now` (in creation order). Each list keeps the rows and order its own select returned (packed-rows.ts).
+ * not ended, and its enabled functions (payment registrations only at checkout) that are inside their schedule window at `now` (in activation order for transforms, creation order for other targets). Each list keeps the rows and order its own select returned (packed-rows.ts).
  */
-type ShopPricing = Record<"shop" | "zones" | "rates" | "automatic" | "functions", (string | null)[][]> & { known: string | null; profiled: [productId: string, profileId: string][]; general: string | null };
+type ShopPricing = Record<"shop" | "zones" | "rates" | "automatic" | "functions" | "transforms", (string | null)[][]> & {
+  delivery_customizations: RegistrationRows;
+  payment_customizations: RegistrationRows | null;
+  validations: RegistrationRows;
+  known: string | null; profiled: [productId: string, profileId: string][]; general: string | null };
 // db/0831: `profiled` is the cart's products that are in a custom shipping profile, and `general` the row naming the general profile, if any. Both
 // ride in the same statement, so a shop with no profiles (or a cart in none) costs no statement more than before.
-const readPricing = prepared<[orgId: string, now: Date, email: string | null, variantIds: string[]], ShopPricing>(
-  "shop_pricing", sql`select
+const readPricing = prepared<[orgId: string, now: Date, email: string | null, variantIds: string[], paymentCustomizations: boolean], ShopPricing>(
+  "shop_pricing_with_deliveries", sql`select
     coalesce((select json_agg(${packRow(SHOP_FIELDS)}) from base.cm__shops where org_id = $1), '[]') as shop,
     coalesce((select json_agg(${packRow(ZONE_FIELDS)}) from base.cm__shipping_zones where org_id = $1 and active), '[]') as zones,
     coalesce((select json_agg(${packRow(RATE_FIELDS)}) from base.cm__shipping_rates where org_id = $1 and active), '[]') as rates,
     coalesce((select json_agg(${packRow(DISCOUNT_FIELDS)}) from base.cm__discount_codes
       where org_id = $1 and method = 'automatic' and active and (ends_at is null or ends_at > $2)), '[]') as automatic,
     coalesce((select json_agg(${packRow(DISCOUNT_FUNCTION_FIELDS)} order by created_at, id) from base.cm__functions
-      where org_id = $1 and enabled and (starts_at is null or starts_at <= $2) and (ends_at is null or ends_at > $2)), '[]') as functions,
+      where org_id = $1 and enabled and target <> 'cart.transform.run' and delivery_installation_id is null and payment_installation_id is null and validation_installation_id is null and (starts_at is null or starts_at <= $2) and (ends_at is null or ends_at > $2)), '[]') as functions,
+    coalesce((select json_agg(${packRow(CART_TRANSFORM_FIELDS)} order by cm__cart_transforms.created_at, cm__cart_transforms.id)
+      from base.cm__cart_transforms
+      join base.cm__functions on cm__functions.org_id = cm__cart_transforms.org_id
+        and cm__functions.app_id = cm__cart_transforms.app_id and cm__functions.id = cm__cart_transforms.function_id
+      join base.cm__app_installations on cm__app_installations.org_id = cm__cart_transforms.org_id
+        and cm__app_installations.app_id = cm__cart_transforms.app_id and cm__app_installations.id = cm__cart_transforms.installation_id
+      join base.cm__apps on cm__apps.org_id = cm__cart_transforms.org_id and cm__apps.id = cm__cart_transforms.app_id
+      where cm__cart_transforms.org_id = $1 and cm__functions.target = 'cart.transform.run' and cm__functions.enabled
+        and cm__app_installations.uninstalled_at is null and 'write_cart_transforms' = any(cm__app_installations.granted_scopes)
+        and (starts_at is null or starts_at <= $2) and (ends_at is null or ends_at > $2)), '[]') as transforms,
+    ${registrationQuery("delivery")} as delivery_customizations,
+    case when $5::boolean then ${registrationQuery("payment")} end as payment_customizations,
+    ${registrationQuery("validation")} as validations,
     (select id from base.cm__customers where org_id = $1 and email = $3 limit 1) as known,
     coalesce((select json_agg(json_build_array(spp.product_id, spp.profile_id) order by spp.product_id) from base.cm__shipping_profile_products spp
       join base.cm__shipping_profiles sp on sp.org_id = spp.org_id and sp.id = spp.profile_id and not sp.is_default
@@ -158,8 +291,8 @@ const usedDiscounts = prepared<[orgId: string, customerId: string], { id: string
     inner join ${subscriptionContracts} c on c.org_id = d.org_id and c.id = d.contract_id
     where d.org_id = $1 and c.customer_id = $2 and d.committed_at is not null`);
 
-async function loadShopPricing(db: Queryable, orgId: string, now: Date, email: string | null, variantIds: readonly string[]) {
-  const [row] = await readPricing(db, orgId, now, email || null, [...variantIds]);
+async function loadShopPricing(db: Queryable, orgId: string, now: Date, email: string | null, variantIds: readonly string[], includePayments: boolean) {
+  const [row] = await readPricing(db, orgId, now, email || null, [...variantIds], includePayments);
   return {
     known: row.known,
     profiled: row.profiled,
@@ -168,7 +301,13 @@ async function loadShopPricing(db: Queryable, orgId: string, now: Date, email: s
     zones: row.zones.map((r) => unpackRow(ZONE_FIELDS, r)),
     rates: row.rates.map((r) => unpackRow(RATE_FIELDS, r)),
     automatic: row.automatic.map((r) => unpackRow(DISCOUNT_FIELDS, r)),
-    functions: toEnabledDiscountFunctions(row.functions.map((r) => unpackRow(DISCOUNT_FUNCTION_FIELDS, r))),
+    functions: [
+      ...row.functions.map(r => toEnabledFunction(unpackRow(DISCOUNT_FUNCTION_FIELDS, r))),
+      ...row.transforms.map(r => toCartTransform(unpackRow(CART_TRANSFORM_FIELDS, r))),
+      ...registeredFunctions(row.delivery_customizations, "delivery"),
+      ...registeredFunctions(row.payment_customizations, "payment"),
+      ...registeredFunctions(row.validations, "validation"),
+    ],
   };
 }
 
@@ -176,11 +315,11 @@ async function loadShopPricing(db: Queryable, orgId: string, now: Date, email: s
  * What a caller already read in this transaction, so it is not read again: the shop's markets and the rates read so far (src/markets/store.ts).
  * `discountRows` is filled with the stored row of every automatic discount read here, by id, for a caller that records what it applied.
  */
-export type PricingReads = { markets?: Market[]; rates?: RateMemo; discountRows?: Map<string, DiscountRow> };
+export type PricingReads = { paymentCustomizations?: boolean; markets?: Market[]; rates?: RateMemo; discountRows?: Map<string, DiscountRow> };
 
 /** Loads the engine's inputs for a cart. Pass a transaction to read at the same snapshot as the cart. */
 export async function loadPricingInputs(db: Queryable, orgId: string, cart: { buyerEmail: string | null; verifiedCustomerId?: string | null; verifiedSessionId?: string | null; buyerCountry: string | null; deliveryAddress: { countryCode: string; provinceCode?: string | null; zip?: string | null } | null; currency?: string; giftCardKeys?: string[]; marketId?: string | null }, now = new Date(), variantIds: readonly string[] = [], sessionNow = now, reads: PricingReads = {}): Promise<PricingInputs> {
-  const { shop, zones, rates, automatic, functions, known, profiled, general } = await loadShopPricing(db, orgId, now, cart.buyerEmail, variantIds);
+  const { shop, zones, rates, automatic, functions, known, profiled, general } = await loadShopPricing(db, orgId, now, cart.buyerEmail, variantIds, reads.paymentCustomizations === true);
   if (!shop) throw new Error(`Shop ${orgId} does not exist`);
   for (const row of automatic) reads.discountRows?.set(row.id, row);
 
@@ -197,6 +336,7 @@ export async function loadPricingInputs(db: Queryable, orgId: string, cart: { bu
   let verifiedCustomer: VerifiedCustomer | null = null;
   let taxExemptCustomerId: string | null = null;
   if (cart.verifiedCustomerId) {
+    const needsOrderCount = functions.some(fn => (fn.cartTransform?.canReadCustomers || fn.paymentCustomization?.canReadCustomers || fn.deliveryCustomization?.canReadCustomers || fn.validation?.canReadCustomers) && fn.inputQuery.includes("numberOfOrders"));
     const [row] = await db.select({
       id: customers.id,
       legacyId: customers.legacyId,
@@ -206,6 +346,9 @@ export async function loadPricingInputs(db: Queryable, orgId: string, cart: { bu
       phone: customers.phone,
       acceptsMarketing: customers.acceptsMarketing,
       tags: customers.tags,
+      numberOfOrders: needsOrderCount
+        ? sql<number>`(select count(*)::int from ${orders} where ${orders.orgId} = ${orgId} and ${orders.customerId} = ${cart.verifiedCustomerId})`
+        : sql<null>`null`,
       taxExempt: customers.taxExempt,
       createdAt: customers.createdAt,
       updatedAt: customers.updatedAt,
@@ -234,6 +377,7 @@ export async function loadPricingInputs(db: Queryable, orgId: string, cart: { bu
           phone: row.phone,
           acceptsMarketing: row.acceptsMarketing,
           tags: row.tags,
+          ...(row.numberOfOrders == null ? {} : { numberOfOrders: row.numberOfOrders }),
           createdAt: row.createdAt,
           updatedAt: row.updatedAt,
         };
@@ -294,5 +438,6 @@ export async function loadPricingInputs(db: Queryable, orgId: string, cart: { bu
     presentment: await loadPresentment(db, orgId, market, shop.currency.trim(), variantIds, undefined, reads.rates),
     taxInclusive: market ? market.taxInclusive : shop.pricesIncludeTax,
     shopTimeZone: shop.timeZone ?? "UTC",
+    shopDomain: shop.shopDomain,
   };
 }

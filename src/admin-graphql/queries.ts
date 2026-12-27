@@ -1,40 +1,92 @@
 // Query resolvers and domain-to-Shopify node mappers for the Admin GraphQL API.
 // Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
+import { paymentGatewayNames } from "../orders/payment-details.ts";
+import { orderCancelResultNode } from "./order-cancel.ts";
+import { tenderNode } from "./tender.ts";
+import { orderPaymentTerms, paymentTermsNode } from "./payment-terms.ts";
+import { webPixelNode } from "./web-pixels.ts";
+import { savedMethodNode } from "./saved-methods.ts";
+import { customerConsentFields } from "./customer-consent.ts";
+import { discountQueryResolvers } from "./discount-metafields.ts";
+import { resolveAutomaticNode, resolveDiscountNode } from "./automatic-discounts.ts";
+import { resolvePurchaseNode } from "./purchase-orders.ts";
+import { publishableFields, resolvePublicationNode } from "./publications.ts";
+import { resolveCartTransformNode } from "./cart-transforms.ts";
+import { resolvePaymentCustomizationNode } from "./payment-customizations.ts";
+import { resolveDeliveryCustomizationNode } from "./delivery-customizations.ts";
+import { resolveValidationNode } from "./validations.ts";
+import { resolveMarketCatalogNode } from "./market-catalogs.ts";
+import { productPricing, variantPricing } from "./contextual-pricing.ts";
+import { resolveMarketRelationshipNode } from "./market-relationships.ts";
+import { resolveMarketNode } from "./markets.ts";
+import { domainPresence } from "./market-web-presences.ts";
+import { resolveTransferNode } from "./inventory-transfers.ts";
+import { resolveOrderEditNode } from "./order-edits.ts";
+import { linkedReturnNode, resolveReturnNode, returnOrderResolvers, type ReturnContext } from "./returns.ts";
+import { resolveReverseNode } from "./reverse.ts";
+import { resolveShipmentEvent, shipmentEvents } from "./shipments.ts";
+import { shipmentLocationScope } from "./shipment-scopes.ts";
+import { resolveDraftOrderNode } from "./draft-orders.ts";
+import { resolveEditorialNode } from "./editorial.ts";
+import { deactivationAlert } from "./inventory-activation.ts";
+import { resolveDeliveryNode } from "./delivery-profiles.ts";
+import { inventoryProperties, levelQuantity } from "./inventory-properties.ts";
+import { policiesForShop, resolveShopPolicyNode } from "./shop-policies.ts";
+import { locationDetails } from "./locations.ts";
+import { resolveNavigationNode } from "./navigation.ts";
+import { resolveTaxonomyNode, taxonomyCategoryById, taxonomyNode } from "./taxonomy.ts";
+import { resolveMetafieldDefinitionNode, resolveStandardTemplateNode } from "./metafield-definitions.ts";
+import { resolveGiftCardNode } from "./gift-cards.ts";
+import { resolveSavedSearchNode } from "./saved-searches.ts";
+import { resolveSegmentNode } from "./segments.ts";
+import { resolveMetaobjectNode, resolveMetaobjectDefinitionNode } from "./metaobjects.ts";
 import { resolveBulkOperationNode } from "./bulk-operations.ts";
+import { publicApiVersions } from "../http/api-version.ts";
 import { shopIdOf } from "../shop/domain.ts";
-import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, like, ne, sql } from "drizzle-orm";
+import { fileNode, sourceFilename } from "./file-nodes.ts";
+import { fileTypes } from "../content/file-batches.ts";
 import { ordersCutoff } from "../apps/guard.ts";
 import {
-  checkouts, collectionProducts, collections, customerAddresses, customers, fulfillmentHolds, fulfillmentLines, fulfillmentOrders, fulfillments,
-  inventoryLevels, locations, media, orderDiscounts, orderEdits, orderLines, orders, paymentTransactions,
+  files, govRequests, checkouts, collectionProducts, collections, customerAddresses, customers, fulfillmentHolds, fulfillmentLines, fulfillmentOrders, fulfillments,
+  inventoryLevels, locations, media, orderDiscounts, orderEdits, orderLines, orders, paymentAccounts, paymentTransactions, providerOperations,
   productOptions, productOptionValues, products, refundLines, refunds, shops, variantOptionValues, variants,
 } from "../db/schema.ts";
 import { foLineStates, readSnapshot } from "../fulfillment/orders.ts";
 import { findFulfillmentOrderNode } from "./fulfillment-services.ts";
-import { decimal, iso, money, truncate } from "../format.ts";
+import { decimal, inboundGid, iso, money, truncate } from "../format.ts";
 import { multiplyMinor, negateMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { placedLineNet, placedLineNetUnit, shopFulfillmentMoney, shopOrderLines, shopPaymentMoney } from "../money/shopify.ts";
-import type { ShopLineMoney, ShopRefundAllocation } from "../money/shopify.ts";
-import { currentOrderMoney, displayCurrentTotal, importedSubtotal, importedSubtotals, orderSubtotals } from "../orders/edit.ts";
+import type { ShopLineMoney } from "../money/shopify.ts";
+import { cancelReservation } from "../orders/common.ts";
+import { readCaptureBalance } from "../orders/capture.ts";
+import { fraudGate } from "../fraud/store.ts";
+import { manualPaymentRefusal } from "../orders/manual-payment.ts";
+import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotal, importedSubtotals, orderSubtotals } from "../orders/edit.ts";
 import { linePrice, ownLineDiscounts, pricesHoldTax, shopperPrices, shownTaxesIncluded, refundExcess, shopifyCharges, shopifyFulfillment, shopifyTotalMinor, shopifyTransactionAmount, spreadLineDiscount } from "../orders/imported-refunds.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
 import { displayOrderName } from "../orders/name.ts";
-import { marketRefundLedger, refundGroups, refundParts, refundPlansOf, refundTransactions, returnRefundsOf } from "../orders/shopify-refunds.ts";
+import { marketRefundLedger, refundGroups, refundHistoryAt, refundParts, refundPlansOf, refundRequestIds, refundTransactions, returnRefundsOf } from "../orders/shopify-refunds.ts";
 import type { RefundGroup } from "../orders/shopify-refunds.ts";
 import { defaultLocationId, lineStates, orderedQuantity } from "../orders/state.ts";
 import type { LineState } from "../orders/state.ts";
 import { shopSettings } from "../shop/settings.ts";
-import { catalogMetafield } from "./catalog-metafield-query.ts";
-import { customerPage, orderPage, productPage } from "./connections.ts";
-import type { SearchPageArgs } from "./connections.ts";
+import { resolveAbandonedCheckoutNode } from "./abandoned-checkouts.ts";
+import { resolveMetafieldNode } from "./metafield-references.ts";
+import { merchantMetafields } from "./merchant-metafields.ts";
+import { countResult, customerPage, orderPage, productPage, resourceCount, variantPage } from "./connections.ts";
+import { planGroupFields } from "./selling-plan-groups.ts";
+import type { CountArgs, SearchPageArgs } from "./connections.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { once } from "./context.ts";
 import { adminGid, derivedLegacyId, inventoryLevelGid, isMarketOrder, narrowDerivedId, moneyBag, orderMoney, parseAdminGid, parseInventoryLevelGid, parseTypedGid } from "./gids.ts";
 import { orderStatusLink } from "../customer/crypto.ts";
 import type { OrderMoney } from "./gids.ts";
-import type { MailingAddress } from "../orders/address.ts";
-import { emptyConnection, paginate, checkInputSize } from "./paging.ts";
+import { isEnumType, type GraphQLResolveInfo } from "graphql";
+import { countryName, type MailingAddress } from "../orders/address.ts";
+import { catalogMembership, catalogTranslations, combinedListingRole, listingVariants, onlineStock, parentProductScope } from "./catalog-details.ts";
+import { emptyConnection, encodeAdminCursor, paginate, checkInputSize } from "./paging.ts";
 import type { PageArgs } from "./paging.ts";
 import { externalVideoOf, playableSources, stillOf } from "../catalog/media-view.ts";
 import { evalSearch, matchBool, matchDate, matchId, matchTag, matchText, parseSearchQuery } from "./search.ts";
@@ -49,7 +101,6 @@ type OrderLineRow = typeof orderLines.$inferSelect;
 type TransactionRow = typeof paymentTransactions.$inferSelect;
 type FulfillmentRow = typeof fulfillments.$inferSelect;
 type FulfillmentOrderRow = typeof fulfillmentOrders.$inferSelect;
-type RefundRow = typeof refunds.$inferSelect;
 type CustomerRow = typeof customers.$inferSelect;
 type AddressRow = typeof customerAddresses.$inferSelect;
 type LocationRow = typeof locations.$inferSelect;
@@ -83,12 +134,12 @@ async function loadLocationMap(ctx: AdminGraphqlCtx): Promise<Map<string, Locati
 // ---- address formatting ---------------------------------------------------------------------
 
 function formatAddressLines(addr: {
-  firstName?: string | null; lastName?: string | null; company?: string | null;
+  name?: string | null; firstName?: string | null; lastName?: string | null; company?: string | null;
   address1?: string | null; address2?: string | null; city?: string | null;
   province?: string | null; provinceCode?: string | null; zip?: string | null; country?: string | null; countryCode?: string | null;
 }, opts?: { withName?: boolean | null; withCompany?: boolean | null }): string[] {
   const lines: string[] = [];
-  const name = [addr.firstName, addr.lastName].filter(Boolean).join(" ").trim();
+  const name = addr.name ?? [addr.firstName, addr.lastName].filter(Boolean).join(" ").trim();
   if (opts?.withName && name) lines.push(name);
   if (opts?.withCompany !== false && addr.company) lines.push(addr.company);
   if (addr.address1) lines.push(addr.address1);
@@ -100,12 +151,14 @@ function formatAddressLines(addr: {
   return lines;
 }
 
-/** An order's address as Admin GraphQL's MailingAddress. */
-export function mailingAddressNode(a: MailingAddress | null, idSuffix: string) {
-  if (!a) return null;
+function addressProjection(a: MailingAddress, id: string | bigint, createdAt: Date | null) {
+  const country = a.country ?? countryName(a.countryCode);
   return {
     __typename: "MailingAddress",
-    id: adminGid("MailingAddress", idSuffix),
+    id: adminGid("MailingAddress", id),
+    createdAt: createdAt ? iso(createdAt) : null,
+    // Neither a customer address nor a checkout snapshot stores validated coordinates.
+    coordinatesValidated: false,
     firstName: a.firstName,
     lastName: a.lastName,
     name: a.name,
@@ -115,38 +168,41 @@ export function mailingAddressNode(a: MailingAddress | null, idSuffix: string) {
     city: a.city,
     province: a.province,
     provinceCode: a.provinceCode,
-    country: a.country ?? a.countryCode,
-    countryCodeV2: a.countryCode,
+    country,
+    // db/0519 preserved imported codes like CAN. Only emit values the API enum accepts.
+    countryCodeV2: (_args: unknown, _ctx: AdminGraphqlCtx, info: GraphQLResolveInfo) =>
+      a.countryCode && isEnumType(info.returnType) && info.returnType.getValue(a.countryCode) ? a.countryCode : null,
     zip: a.zip,
     phone: a.phone,
+    formattedArea: [a.city, a.province ?? a.provinceCode, country].filter(Boolean).join(", ") || null,
     formatted: (args?: { withName?: boolean | null; withCompany?: boolean | null }) => formatAddressLines(a, args),
   };
 }
 
-function addressRowNode(a: AddressRow) {
-  const name = [a.firstName, a.lastName].filter(Boolean).join(" ") || null;
-  return {
-    __typename: "MailingAddress",
-    id: adminGid("MailingAddress", a.legacyId),
-    firstName: a.firstName,
-    lastName: a.lastName,
-    name,
-    company: a.company,
-    address1: a.address1,
-    address2: a.address2,
-    city: a.city,
-    province: a.zoneCode,
-    provinceCode: a.zoneCode,
-    country: a.countryCode.trim(),
-    countryCodeV2: a.countryCode.trim(),
-    zip: a.zip,
-    phone: a.phone,
-    formatted: (args?: { withName?: boolean | null; withCompany?: boolean | null }) =>
-      formatAddressLines({
-        firstName: a.firstName, lastName: a.lastName, company: a.company, address1: a.address1, address2: a.address2,
-        city: a.city, provinceCode: a.zoneCode, zip: a.zip, countryCode: a.countryCode.trim(),
-      }, args),
-  };
+/** Snapshot addresses have no independent creation time, even if copied from the customer's address book. */
+export function mailingAddressNode(a: MailingAddress | null, idSuffix: string) {
+  return a ? addressProjection(a, idSuffix, null) : null;
+}
+
+export function addressRowNode(a: AddressRow) {
+  const countryCode = a.countryCode.trim();
+  return addressProjection({
+    firstName: a.firstName, lastName: a.lastName, name: [a.firstName, a.lastName].filter(Boolean).join(" ") || null,
+    company: a.company, address1: a.address1, address2: a.address2, city: a.city, province: a.zoneCode, provinceCode: a.zoneCode,
+    country: countryName(countryCode), countryCode, zip: a.zip, phone: a.phone,
+  }, a.legacyId, a.createdAt);
+}
+
+async function savedAddressNode(ctx: AdminGraphqlCtx, rawId: string) {
+  if (!ctx.canReadPii || (ctx.credential.app && !ctx.credential.app.scopes.has("read_customers"))) return null;
+  const key = parseTypedGid(rawId, "MailingAddress");
+  if (!key) return null;
+  const a = customerAddresses;
+  const [row] = await ctx.db.select({ address: a }).from(a)
+    .innerJoin(customers, and(eq(customers.orgId, a.orgId), eq(customers.id, a.customerId)))
+    .where(and(eq(a.orgId, ctx.orgId), isNull(customers.redactedAt),
+      key.kind === "legacy" ? eq(a.legacyId, key.legacyId) : eq(a.id, key.id)));
+  return row ? addressRowNode(row.address) : null;
 }
 
 function isoCountryCode(raw: string | null | undefined, fallback = "US"): string {
@@ -172,6 +228,8 @@ export async function shopNode(ctx: AdminGraphqlCtx) {
 
   return {
     __typename: "Shop",
+    ...merchantMetafields(ctx, "SHOP", ctx.orgId),
+    shopPolicies: () => policiesForShop(ctx),
     // The shop's own stable id, the one its webhooks carry (shop/domain.ts shopIdOf).
     id: adminGid("Shop", shopIdOf(ctx.orgId)),
     name: shop?.name ?? "",
@@ -181,7 +239,8 @@ export async function shopNode(ctx: AdminGraphqlCtx) {
     url: storefrontUrl,
     primaryDomain: {
       __typename: "Domain",
-      id: adminGid("Domain", 1),
+      ...domainPresence(ctx),
+      id: adminGid("Domain", derivedLegacyId(`${ctx.orgId}:domain:${host}`)),
       host,
       url: storefrontUrl,
       sslEnabled: storefrontUrl.startsWith("https:"),
@@ -220,7 +279,7 @@ export async function shopNode(ctx: AdminGraphqlCtx) {
 
 // ---- Media ----------------------------------------------------------------------------------
 
-const MEDIA_TYPENAME = { image: "MediaImage", video: "Video", external_video: "ExternalVideo", model_3d: "Model3d" } as const;
+export const MEDIA_TYPENAME = { image: "MediaImage", video: "Video", external_video: "ExternalVideo", model_3d: "Model3d" } as const;
 const MEDIA_CONTENT_TYPE = { image: "IMAGE", video: "VIDEO", external_video: "EXTERNAL_VIDEO", model_3d: "MODEL_3D" } as const;
 
 function imageObject(m: { imageLegacyId?: bigint | null; legacyId?: bigint | null; url: string; alt: string | null; width: number | null; height: number | null }, createdAt?: Date) {
@@ -255,18 +314,27 @@ export function mediaNode(m: MediaRow, createdAt: Date) {
     preview: { image: img, status: "READY" },
     createdAt: iso(createdAt),
     updatedAt: iso(createdAt),
+    fileStatus: "READY", fileErrors: [],
     mediaErrors: [],
     mediaWarnings: [],
   };
   switch (m.kind) {
     case "image":
-      return { ...base, image: img, mimeType: m.mimeType ?? "image/jpeg" };
-    case "video":
-      return { ...base, sources: playableSources(m).map((s) => ({ ...s, width: s.width ?? 0, height: s.height ?? 0, fileSize: 0 })) };
+      return { ...base, image: img, mimeType: m.mimeType ?? "image/jpeg", originalSource: { url: m.url, fileSize: null } };
+    case "video": {
+      const [source] = playableSources({ ...m, sources: [] });
+      return {
+        ...base, filename: sourceFilename(m.url),
+        originalSource: { ...source, width: source.width ?? 0, height: source.height ?? 0, fileSize: null },
+        sources: playableSources(m).map((s) => ({ ...s, width: s.width ?? 0, height: s.height ?? 0, fileSize: null })),
+      };
+    }
     case "external_video":
       return { ...base, ...externalVideoOf(m.url) };
-    case "model_3d":
-      return { ...base, sources: playableSources(m).map(({ url, mimeType, format }) => ({ url, mimeType, format, filesize: 0 })) };
+    case "model_3d": {
+      const sources = playableSources(m).map(({ url, mimeType, format }) => ({ url, mimeType, format, filesize: 0 }));
+      return { ...base, filename: sourceFilename(m.url), sources, originalSource: sources.find((source) => source.url === m.url) ?? null };
+    }
   }
 }
 
@@ -277,6 +345,7 @@ export function locationNode(ctx: AdminGraphqlCtx, loc: LocationRow) {
   const countryCode = (addr.countryCode ?? addr.country ?? null)?.toUpperCase() ?? null;
   return {
     __typename: "Location",
+    ...locationDetails(ctx, loc),
     id: adminGid("Location", loc.id),
     legacyResourceId: derivedLegacyId(loc.id),
     name: loc.name,
@@ -299,47 +368,59 @@ export function locationNode(ctx: AdminGraphqlCtx, loc: LocationRow) {
       }),
     },
     inventoryLevels: async (args: PageArgs & { includeInactive?: boolean | null; query?: string | null }) => {
+      if (!loc.active && !args.includeInactive) return paginate("InventoryLevel", [], () => "", args);
       const rows = await ctx.db.select({ level: inventoryLevels, variant: variants })
         .from(inventoryLevels)
         .innerJoin(variants, and(eq(variants.orgId, inventoryLevels.orgId), eq(variants.id, inventoryLevels.variantId)))
         .where(and(eq(inventoryLevels.orgId, ctx.orgId), eq(inventoryLevels.locationId, loc.id)))
         .orderBy(asc(variants.legacyId));
-      return paginate("InventoryLevel", rows, (r) => `${r.level.locationId}:${r.variant.legacyId}`, args, (r) =>
+      const expr = parseSearchQuery(args.query);
+      const visible = rows.filter(({ level, variant }) => matchesLevel(expr, level, variant));
+      return paginate("InventoryLevel", visible, (r) => `${r.level.locationId}:${r.variant.legacyId}`, args, (r) =>
         inventoryLevelNode(ctx, r.level, r.variant, loc),
       );
     },
   };
 }
 
-const KNOWN_ZERO_STATES = new Set(["damaged", "quality_control", "safety_stock"]);
+function matchesLevel(expr: ReturnType<typeof parseSearchQuery>, level: InventoryLevelRow, variant: VariantRow) {
+  return evalSearch(expr, level, (row, field, op, value) => {
+    switch (field) {
+      case "id": {
+        if (!value.startsWith("gid://")) return matchId(derivedLegacyId(row.locationId), row.locationId, value, "InventoryLevel", op);
+        const key = parseInventoryLevelGid(value);
+        return op === "=" && key?.locationId === row.locationId && key.itemLegacyId === variant.legacyId;
+      }
+      case "inventory_item_id": return matchId(variant.legacyId, variant.id, value, "InventoryItem", op);
+      case "created_at": return matchDate(row.createdAt, op, value);
+      case "updated_at": return matchDate(row.updatedAt, op, value);
+      default: return false;
+    }
+  }, (_, value, prefix) => matchText(variant.sku, value, prefix));
+}
 
 export function inventoryLevelNode(ctx: AdminGraphqlCtx, level: InventoryLevelRow, variant: VariantRow, loc: LocationRow) {
-  const available = level.onHand - level.committed - level.reserved;
-  const nowIso = iso(new Date());
+  const alert = () => deactivationAlert(ctx, level);
   return {
     __typename: "InventoryLevel",
     id: inventoryLevelGid(level.locationId, variant.legacyId),
-    createdAt: nowIso,
-    updatedAt: nowIso,
-    canDeactivate: level.committed === 0 && level.reserved === 0,
+    createdAt: iso(level.createdAt),
+    updatedAt: iso(level.updatedAt),
+    isActive: loc.active,
+    canDeactivate: async () => (await alert()) === null,
+    deactivationAlert: alert,
     location: () => locationNode(ctx, loc),
     item: () => inventoryItemNode(ctx, variant),
     quantities: ({ names }: { names: string[] }) =>
       names.map((name) => {
         const k = name.toLowerCase();
-        const quantity = k === "available" ? available
-          : k === "on_hand" ? level.onHand
-          : k === "committed" ? level.committed
-          : k === "reserved" ? level.reserved
-          : k === "incoming" ? level.incoming
-          : KNOWN_ZERO_STATES.has(k) ? 0
-          : 0;
+        const quantity = levelQuantity(level, k);
         return {
           __typename: "InventoryQuantity",
           id: adminGid("InventoryQuantity", derivedLegacyId(`${level.locationId}:${variant.id}:${k}`)),
           name: k,
           quantity,
-          updatedAt: null,
+          updatedAt: iso(level.updatedAt),
         };
       }),
   };
@@ -366,20 +447,50 @@ export function inventoryItemNode(ctx: AdminGraphqlCtx, v: VariantRow) {
     sku: v.sku,
     tracked: v.inventoryTracked,
     requiresShipping: v.requiresShipping,
-    createdAt: async () => iso((await loadProduct())?.createdAt ?? new Date(0)),
-    updatedAt: async () => iso((await loadProduct())?.updatedAt ?? new Date(0)),
+    createdAt: iso(v.createdAt),
+    updatedAt: iso(v.updatedAt),
+    trackedEditable: { locked: false, reason: null },
+    inventoryHistoryUrl: () => {
+      const origin = process.env.ARCHWAY_ADMIN_ORIGIN;
+      const parsed = origin && URL.parse(origin);
+      return parsed && parsed.protocol === "https:" && parsed.origin === origin
+        ? new URL(`/inventory/items/${v.id}`, parsed).href : null;
+    },
+    duplicateSkuCount: async () => {
+      if (!v.sku) return 0;
+      const duplicates = await once(ctx, "duplicate-sku-counts", async () => {
+        const rows = await ctx.db.select({ sku: variants.sku, count: sql<number>`(count(*) - 1)::int` })
+          .from(variants).where(and(eq(variants.orgId, ctx.orgId), sql`${variants.sku} is not null`))
+          .groupBy(variants.sku).having(sql`count(*) > 1`);
+        return new Map(rows.map(row => [row.sku, row.count]));
+      });
+      return duplicates.get(v.sku) ?? 0;
+    },
     measurement: {
       __typename: "InventoryItemMeasurement",
       id: adminGid("InventoryItemMeasurement", v.legacyId),
       weight: v.weightGrams != null ? { value: v.weightGrams, unit: "GRAMS" } : null,
     },
-    variant: async () => {
+    countryCodeOfOrigin: v.countryOfOrigin?.trim() ?? null,
+    harmonizedSystemCode: v.hsCode,
+    provinceCodeOfOrigin: v.provinceOfOrigin,
+    countryHarmonizedSystemCodes: (args: PageArgs) => {
+      const rows = Object.keys(v.countryHsCodes).sort().map(countryCode => ({
+        countryCode, harmonizedSystemCode: v.countryHsCodes[countryCode],
+      }));
+      return paginate("CountryHarmonizedSystemCode", rows, row => row.countryCode, args);
+    },
+    unitCost: v.costMinor == null ? null : money(v.costMinor, v.currency.trim()),
+    locationsCount: async () => countResult((await loadLevels()).length, {}),
+    variants: async (args: PageArgs) => {
       const product = await loadProduct();
-      return product ? variantNode(ctx, v, product) : null;
+      return product ? paginate("ProductVariant", [v], row => String(row.legacyId), args, row => variantNode(ctx, row, product)) : null;
     },
     inventoryLevels: async (args: PageArgs & { includeInactive?: boolean | null; query?: string | null }) => {
       const rows = await loadLevels(args.includeInactive);
-      return paginate("InventoryLevel", rows, (r) => `${r.level.locationId}:${v.legacyId}`, args, (r) =>
+      const expr = parseSearchQuery(args.query);
+      const visible = rows.filter(({ level }) => matchesLevel(expr, level, v));
+      return paginate("InventoryLevel", visible, (r) => `${r.level.locationId}:${v.legacyId}`, args, (r) =>
         inventoryLevelNode(ctx, r.level, v, r.loc),
       );
     },
@@ -427,7 +538,15 @@ export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: Produc
   };
   return {
     __typename: "ProductVariant",
-    metafield: catalogMetafield("PRODUCTVARIANT", v.id),
+    contextualPricing: variantPricing(ctx, product, v),
+    ...planGroupFields(ctx, product.id, v.id),
+    barcodes: (args: PageArgs) => paginate("ProductVariantBarcode", v.barcode ? [v.barcode] : [], () => String(v.legacyId), args, (value) => ({ value })),
+    ...merchantMetafields(ctx, "PRODUCTVARIANT", v.id),
+    defaultCursor: encodeAdminCursor("ProductVariant", String(v.legacyId)),
+    translations: catalogTranslations(ctx, adminGid("ProductVariant", v.legacyId)),
+    sellableOnlineQuantity: async () => (await onlineStock(ctx, v.id))?.sellable ?? 0,
+    requiresComponents: async () => (await onlineStock(ctx, v.id))?.requiresComponents ?? false,
+    productParents: (args: SearchPageArgs) => productPage(ctx, args, (row) => productNode(ctx, row), parentProductScope(product.id, v.id)),
     id: adminGid("ProductVariant", v.legacyId),
     legacyResourceId: String(v.legacyId),
     title: v.title,
@@ -440,7 +559,7 @@ export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: Produc
     taxable: v.taxable,
     inventoryPolicy: v.inventoryPolicy.toUpperCase(),
     inventoryQuantity: getQty,
-    availableForSale: async () => v.inventoryPolicy === "continue" || !v.inventoryTracked || (await getQty()) > 0,
+    availableForSale: async () => v.inventoryPolicy === "continue" || !v.inventoryTracked || ((await onlineStock(ctx, v.id))?.sellable ?? 0) > 0,
     selectedOptions: async () => {
       const rows = await ctx.db.select({
         name: productOptions.name,
@@ -489,7 +608,36 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
 
   return {
     __typename: "Product",
-    metafield: catalogMetafield("PRODUCT", p.id),
+    category: () => p.categoryId ? taxonomyCategoryById(ctx, p.categoryId) : null,
+    contextualPricing: productPricing(ctx, p, () => listingVariants(ctx, p.id)),
+    ...publishableFields(ctx, "product", p.id),
+    ...planGroupFields(ctx, p.id),
+    ...merchantMetafields(ctx, "PRODUCT", p.id),
+    defaultCursor: encodeAdminCursor("Product", String(p.legacyId)),
+    translations: catalogTranslations(ctx, adminGid("Product", p.legacyId)),
+    productParents: (args: SearchPageArgs) => productPage(ctx, args, (row) => productNode(ctx, row), parentProductScope(p.id)),
+    hasVariantsThatRequiresComponents: async () => {
+      const stock = await Promise.all((await loadVariants()).map((v) => onlineStock(ctx, v.id)));
+      return stock.some((item) => item?.requiresComponents);
+    },
+    hasOutOfStockVariants: async () => {
+      const tracked = (await loadVariants()).filter((v) => v.inventoryTracked);
+      const stock = await Promise.all(tracked.map((v) => onlineStock(ctx, v.id)));
+      return stock.some((item) => item && item.sellable <= 0);
+    },
+    mediaCount: async () => ({ count: (await loadMedia()).length, precision: "EXACT" }),
+    inCollection: ({ id }: { id: string }) => catalogMembership(ctx, p.id, "Collection", id),
+    combinedListingRole: () => combinedListingRole(ctx, p),
+    compareAtPriceRange: async () => {
+      const priced = (await listingVariants(ctx, p.id)).filter((v) => v.compareAtMinor != null);
+      if (!priced.length) return null;
+      const currency = priced[0].currency.trim();
+      const values = priced.map((v) => v.compareAtMinor!);
+      return {
+        minVariantCompareAtPrice: money(values.reduce((a, b) => a < b ? a : b), currency),
+        maxVariantCompareAtPrice: money(values.reduce((a, b) => a > b ? a : b), currency),
+      };
+    },
     id: adminGid("Product", p.legacyId),
     legacyResourceId: String(p.legacyId),
     handle: p.handle,
@@ -511,22 +659,30 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
         .orderBy(asc(productOptions.position));
       const sliced = first != null ? opts.slice(0, Math.max(0, first)) : opts;
       if (!sliced.length) return [];
-      const vals = await ctx.db.select().from(productOptionValues)
+      const vals = await ctx.db.select({
+        id: productOptionValues.id, legacyId: productOptionValues.legacyId,
+        optionId: productOptionValues.optionId, name: productOptionValues.name,
+        hasVariants: sql<boolean>`exists (
+          select 1 from ${variantOptionValues}
+          where ${variantOptionValues.orgId} = ${ctx.orgId}
+            and ${variantOptionValues.optionValueId} = ${productOptionValues.id}
+        )`,
+      }).from(productOptionValues)
         .where(and(eq(productOptionValues.orgId, ctx.orgId), inArray(productOptionValues.optionId, sliced.map((o) => o.id))))
         .orderBy(asc(productOptionValues.position));
-      return sliced.map((o) => {
+      return sliced.map((o, index) => {
         const ovs = vals.filter((v) => v.optionId === o.id);
         return {
           __typename: "ProductOption",
           id: adminGid("ProductOption", o.legacyId),
           name: o.name,
-          position: o.position,
+          position: index + 1,
           values: ovs.map((v) => v.name),
           optionValues: ovs.map((v) => ({
             __typename: "ProductOptionValue",
             id: adminGid("ProductOptionValue", v.legacyId),
             name: v.name,
-            hasVariants: true,
+            hasVariants: v.hasVariants,
           })),
         };
       });
@@ -550,10 +706,10 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
         rows = rows.filter((m) => evalSearch(
           expr,
           m,
-          (item, field, _op, value, prefix) => {
+          (item, field, op, value, prefix) => {
             if (field === "media_type") return matchText(MEDIA_CONTENT_TYPE[item.kind], value, prefix, true);
             if (field === "status") return matchText("ready", value, prefix, true);
-            if (field === "id") return matchId(item.legacyId, item.id, value, MEDIA_TYPENAME[item.kind]);
+            if (field === "id") return matchId(item.legacyId, item.id, value, MEDIA_TYPENAME[item.kind], op);
             return false;
           },
           (item, value, prefix) => matchText(item.alt, value, prefix) || matchText(item.url, value, prefix),
@@ -588,7 +744,7 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
     },
     tracksInventory: async () => (await loadVariants()).some((v) => v.inventoryTracked),
     priceRangeV2: async () => {
-      const vs = await loadVariants();
+      const vs = await listingVariants(ctx, p.id);
       const currency = vs[0]?.currency.trim() ?? await shopCurrency(ctx);
       if (!vs.length) return { minVariantPrice: money(0n, currency), maxVariantPrice: money(0n, currency) };
       let min = vs[0].priceMinor;
@@ -622,7 +778,11 @@ export function collectionNode(ctx: AdminGraphqlCtx, c: CollectionRow) {
 
   return {
     __typename: "Collection",
-    metafield: catalogMetafield("COLLECTION", c.id),
+    ...publishableFields(ctx, "collection", c.id),
+    ...merchantMetafields(ctx, "COLLECTION", c.id),
+    translations: catalogTranslations(ctx, adminGid("Collection", c.legacyId)),
+    createdAt: iso(c.createdAt),
+    hasProduct: ({ id }: { id: string }) => catalogMembership(ctx, c.id, "Product", id),
     id: adminGid("Collection", c.legacyId),
     legacyResourceId: String(c.legacyId),
     handle: c.handle,
@@ -674,7 +834,7 @@ function filterAndSortCollections(rows: CollectionRow[], query?: string | null, 
       (item, field, op, value, prefix) => {
         if (field === "title") return matchText(item.title, value, prefix);
         if (field === "handle") return matchText(item.handle, value, prefix, true);
-        if (field === "id") return matchId(item.legacyId, item.id, value, "Collection");
+        if (field === "id") return matchId(item.legacyId, item.id, value, "Collection", op);
         if (field === "collection_type") return matchText(item.ruleSet ? "smart" : "custom", value, prefix, true);
         if (field === "updated_at") return matchDate(item.updatedAt, op, value);
         return false;
@@ -785,7 +945,47 @@ function lineItemNode(ctx: AdminGraphqlCtx, order: OrderRow, state: LineState, m
   };
 }
 
+export function matchesAuthorization(t: TransactionRow, o: OrderRow) {
+  return t.kind === "authorization" && t.status === "succeeded" && t.orderId === o.id &&
+    !!o.providerPaymentId && !!o.providerAccountId && !!o.merchantAccountId && o.captureMethod !== "automatic" &&
+    t.providerPaymentId === o.providerPaymentId && t.providerAccountId === o.providerAccountId &&
+    t.merchantAccountId === o.merchantAccountId && t.provider === o.paymentProvider &&
+    t.amountMinor === o.authorizedMinor && t.currency === o.currency;
+}
+
+// The order owns one authorization. A pending provider operation stops a second capture,
+// but the original amount remains unsettled until the gateway confirms the outcome.
+export function authorizationView(ctx: AdminGraphqlCtx, o: OrderRow) {
+  return once(ctx, `order-authorization:${o.id}`, async () => {
+    const now = new Date();
+    if (o.financialStatus !== "authorized" || o.status === "cancelled" || o.capturedMinor || o.refundedMinor ||
+        !o.providerAccountId || !o.merchantAccountId || !o.paymentProvider) return null;
+    const parent = (await loadOrderTransactions(ctx, o)).find(t => matchesAuthorization(t, o));
+    if (!parent) return null;
+    const op = providerOperations;
+    const [pending] = await ctx.db.select({ key: op.operationKey }).from(op).where(and(
+      eq(op.orgId, ctx.orgId), eq(op.paymentProvider, o.paymentProvider),
+      eq(op.providerAccountId, o.providerAccountId), eq(op.merchantAccountId, o.merchantAccountId),
+      like(op.operationKey, `order:${o.id}:%`), inArray(op.state, ["sent", "unknown"]),
+    )).limit(1);
+    const resolvable = !pending && !cancelReservation(o, now);
+    let eligible = resolvable && !!o.authorizationExpiresAt && o.authorizationExpiresAt > now && (!o.holdReason || !!o.holdResolution);
+    if (eligible) {
+      const [hold] = await ctx.db.select({ id: fulfillmentHolds.id }).from(fulfillmentHolds).where(and(
+        eq(fulfillmentHolds.orgId, ctx.orgId), eq(fulfillmentHolds.orderId, o.id), isNull(fulfillmentHolds.releasedAt),
+        o.landedCostMode === "ddp" ? ne(fulfillmentHolds.handle, "landed_cost:zonos") : undefined,
+      )).limit(1);
+      eligible = !hold && (await fraudGate(ctx.db, o)).status !== "active";
+    }
+    const capturableMinor = eligible ? await readCaptureBalance(ctx.db, o, now) : 0n;
+    return { id: parent.id, resolvable, capturable: capturableMinor > 0n, capturableMinor, unsettled: eligible || !!pending };
+  });
+}
+
 function transactionNode(ctx: AdminGraphqlCtx, t: TransactionRow, order: OrderRow, shopMinor?: bigint) {
+  const authorization = matchesAuthorization(t, order);
+  // A void releases the parent's authorization but moves no money. The ledger keeps the released amount.
+  const amountSet = t.kind === "void" ? orderMoney(order)(0n) : orderMoney(order)(shopifyTransactionAmount(order, t), shopMinor);
   return {
     __typename: "OrderTransaction",
     id: adminGid("OrderTransaction", t.id),
@@ -793,12 +993,35 @@ function transactionNode(ctx: AdminGraphqlCtx, t: TransactionRow, order: OrderRo
     status: TX_STATUS[t.status] ?? "SUCCESS",
     gateway: t.provider,
     formattedGateway: t.provider,
-    amountSet: orderMoney(order)(shopifyTransactionAmount(order, t), shopMinor),
+    amountSet,
     createdAt: iso(t.createdAt),
     processedAt: iso(t.createdAt),
     order: () => orderNode(ctx, order),
-    parentTransaction: null,
-    test: false,
+    parentTransaction: async (): Promise<unknown> => {
+      if (t.kind !== "capture" && t.kind !== "void" && t.kind !== "refund") return null;
+      const rows = await loadOrderTransactions(ctx, order);
+      const matches = rows.filter(p => p.status === "succeeded" && p.provider === t.provider &&
+        p.providerAccountId === t.providerAccountId && p.merchantAccountId === t.merchantAccountId &&
+        (t.kind === "refund" ? p.kind === "capture" || p.kind === "sale" || p.kind === "manual" : p.kind === "authorization") &&
+        (t.providerPaymentId ? p.providerPaymentId === t.providerPaymentId : t.giftCardId && p.giftCardId === t.giftCardId));
+      if (matches.length !== 1) return null;
+      return transactionNode(ctx, matches[0], order, shopPaymentMoney(order, rows).get(matches[0].id));
+    },
+    authorizationExpiresAt: authorization && order.authorizationExpiresAt ? iso(order.authorizationExpiresAt) : null,
+    manualPaymentGateway: t.kind === "manual" || t.provider === "manual",
+    manuallyCapturable: async () => authorization && !!(await authorizationView(ctx, order))?.capturable,
+    multiCapturable: false,
+    totalUnsettledSet: async () => authorization && (await authorizationView(ctx, order))?.unsettled ? amountSet : null,
+    paymentId: t.providerPaymentId,
+    test: () => {
+      const accountId = t.providerAccountId;
+      if (!accountId) return false;
+      return once(ctx, `payment-account-test:${accountId}`, async () => {
+        const [account] = await ctx.db.select({ live: paymentAccounts.live }).from(paymentAccounts)
+          .where(and(eq(paymentAccounts.orgId, ctx.orgId), eq(paymentAccounts.id, accountId)));
+        return account?.live === false;
+      });
+    },
   };
 }
 
@@ -819,9 +1042,26 @@ function fulfillmentNode(
   const tracking = f.trackingCompany || f.trackingNumber || f.trackingUrl
     ? [{ company: f.trackingCompany, number: f.trackingNumber, url: f.trackingUrl }]
     : [];
+  const projectLine = (l: (typeof fLines)[number]) => {
+    const entry = lineMap.get(l.orderLineId);
+    const unit = entry ? linePrice(order, entry.line).unitMinor : 0n;
+    const total = unit * BigInt(l.quantity);
+    const share = fulfillmentMoney.get(`${f.id}:${l.orderLineId}`);
+    const originalTotalSet = m(total, share?.total);
+    return {
+      __typename: "FulfillmentLineItem",
+      id: adminGid("FulfillmentLineItem", derivedLegacyId(`${f.id}:${l.orderLineId}`)),
+      quantity: l.quantity,
+      createdAt: iso(f.createdAt),
+      originalTotalSet,
+      discountedTotalSet: originalTotalSet,
+      lineItem: entry ? lineItemNode(ctx, order, entry, m, shopPrices.get(entry.line.id)) : null,
+    };
+  };
   const totalQuantity = fLines.reduce((sum, l) => sum + l.quantity, 0);
   return {
     __typename: "Fulfillment",
+    events: (args: PageArgs & { sortKey?: string | null }) => shipmentEvents(ctx, f.id, args),
     id: adminGid("Fulfillment", f.legacyId ?? f.id),
     legacyResourceId: f.legacyId != null ? String(f.legacyId) : derivedLegacyId(f.id),
     name: `${displayOrderName(order)}.${indexOnOrder + 1}`,
@@ -836,48 +1076,35 @@ function fulfillmentNode(
       const loc = (await loadLocationMap(ctx)).get(f.locationId);
       return loc ? locationNode(ctx, loc) : null;
     },
-    fulfillmentLineItems: (args: PageArgs) => paginate("FulfillmentLineItem", fLines, (l) => `${f.id}:${l.orderLineId}`, args, (l) => {
-      const entry = lineMap.get(l.orderLineId);
-      const unit = entry ? linePrice(order, entry.line).unitMinor : 0n;
-      const total = unit * BigInt(l.quantity);
-      const share = fulfillmentMoney.get(`${f.id}:${l.orderLineId}`);
-      const originalTotalSet = m(total, share?.total);
-      return {
-        __typename: "FulfillmentLineItem",
-        id: adminGid("FulfillmentLineItem", derivedLegacyId(`${f.id}:${l.orderLineId}`)),
-        quantity: l.quantity,
-        createdAt: iso(f.createdAt),
-        originalTotalSet,
-        discountedTotalSet: originalTotalSet,
-        lineItem: entry ? lineItemNode(ctx, order, entry, m, shopPrices.get(entry.line.id)) : null,
-      };
-    }),
+    fulfillmentLineByOrderLine: (id: string) => {
+      const line = fLines.find((line) => line.orderLineId === id);
+      return line ? projectLine(line) : null;
+    },
+    fulfillmentLineItems: (args: PageArgs) => paginate("FulfillmentLineItem", fLines, (l) => `${f.id}:${l.orderLineId}`, args, projectLine),
   };
 }
 
-export function refundNode(
+function refundNode(
   ctx: AdminGraphqlCtx,
-  r: RefundRow,
+  group: RefundGroup,
+  returnId: string | undefined,
   order: OrderRow,
-  rLines: (typeof refundLines.$inferSelect)[],
+  parts: ReturnType<typeof refundParts>,
   lineMap: Map<string, LineState>,
   txRows: TransactionRow[],
-  market?: {
-    group: RefundGroup; parts: ReturnType<typeof refundParts>; allocation: ShopRefundAllocation | undefined;
-    shopPrices: Map<string, ShopLineMoney>; transactions: ReadonlyMap<string, bigint>;
-  },
+  shopPrices: Map<string, ShopLineMoney>,
+  shop: NonNullable<ReturnType<typeof marketRefundLedger>>["shop"] | undefined,
 ) {
+  const r = group.anchor;
   const m = orderMoney(order);
-  const states = [...lineMap.values()];
-  const shopPrices = market?.shopPrices;
-  const parts = market?.parts ?? refundParts(order, { key: r.id, anchor: r, rows: [r] }, rLines, states, []);
-  const allocation = market?.allocation;
+  const allocation = shop?.refunds.get(group.key);
   const nodeLine = (orderLineId: string) => {
     const entry = lineMap.get(orderLineId);
     return entry ? lineItemNode(ctx, order, entry, m, shopPrices?.get(orderLineId)) : null;
   };
   return {
     __typename: "Refund",
+    return: () => returnId ? linkedReturnNode(ctx, order, returnId) : null,
     id: adminGid("Refund", r.id),
     legacyResourceId: derivedLegacyId(r.id),
     note: r.reason,
@@ -885,24 +1112,14 @@ export function refundNode(
     updatedAt: iso(r.createdAt),
     totalRefundedSet: m(parts.amount, allocation?.total),
     order: () => orderNode(ctx, order),
-    refundLineItems: (args: PageArgs) => market
-      ? paginate("RefundLineItem", parts.lines, (line) => line.key, args, (line) => {
-        const shop = allocation?.lines.get(line.key);
-        return {
-          __typename: "RefundLineItem", id: adminGid("RefundLineItem", derivedLegacyId(line.key)), quantity: line.quantity,
-          restockType: line.restockType.toUpperCase(), subtotalSet: m(line.subtotal, shop?.subtotal), totalTaxSet: m(line.tax, shop?.tax),
-          lineItem: nodeLine(line.orderLineId),
-        };
-      })
-      : paginate("RefundLineItem", rLines, (rl) => `${r.id}:${rl.orderLineId}`, args, (rl) => {
-        // A native refund's line shows the subtotal and tax it booked, as the refunds/create webhook does (refundParts).
-        const booked = order.source === null ? parts.lines.find((line) => line.key === `${rl.refundId}:${rl.orderLineId}`) : undefined;
-        return {
-          __typename: "RefundLineItem", id: adminGid("RefundLineItem", derivedLegacyId(`${r.id}:${rl.orderLineId}`)), quantity: rl.quantity,
-          restockType: rl.restock ? "RETURN" : "NO_RESTOCK", subtotalSet: m(booked?.subtotal ?? rl.amountMinor), totalTaxSet: m(booked?.tax ?? 0n),
-          lineItem: nodeLine(rl.orderLineId),
-        };
-      }),
+    refundLineItems: (args: PageArgs) => paginate("RefundLineItem", parts.lines, (line) => line.key, args, (line) => {
+      const money = allocation?.lines.get(line.key);
+      return {
+        __typename: "RefundLineItem", id: adminGid("RefundLineItem", derivedLegacyId(line.key)), quantity: line.quantity,
+        restockType: line.restockType.toUpperCase(), subtotalSet: m(line.subtotal, money?.subtotal), totalTaxSet: m(line.tax, money?.tax),
+        lineItem: nodeLine(line.orderLineId),
+      };
+    }),
     refundShippingLines: (args: PageArgs) => paginate("RefundShippingLine", parts.shipping.subtotal > 0n ? [parts.shipping] : [], () => r.id, args, (part) => ({
       __typename: "RefundShippingLine", id: adminGid("RefundShippingLine", r.id), createdAt: iso(r.createdAt),
       subtotalAmountSet: m(part.subtotal, allocation?.shipping.subtotal), taxAmountSet: m(part.tax, allocation?.shipping.tax),
@@ -915,43 +1132,121 @@ export function refundNode(
       taxAmountSet: m(negateMinor(part.tax), allocation ? negateMinor(allocation.adjustment.tax) : undefined),
     })),
     transactions: (args: PageArgs) => {
-      const matched = market ? refundTransactions(market.group, txRows) : txRows.filter((t) =>
-        t.kind === "refund" && (
-          (r.giftTransactionId && t.id === r.giftTransactionId)
-          || (r.stripeRefundId && t.stripeObjectId === r.stripeRefundId)
-          || t.providerEventId === r.id
-        ),
-      );
-      return paginate("OrderTransaction", matched, (t) => t.id, args, (t) => transactionNode(ctx, t, order, market?.transactions.get(t.id)));
+      const matched = refundTransactions(group, txRows);
+      return paginate("OrderTransaction", matched, (t) => t.id, args, (t) => transactionNode(ctx, t, order, shop?.transactions.get(t.id)));
     },
   };
 }
 
-async function loadMarketRefunds(ctx: AdminGraphqlCtx, order: OrderRow) {
-  return once(ctx, `market-refunds:${order.id}`, async () => {
-    const where = { org: eq(refunds.orgId, ctx.orgId), order: eq(refunds.orderId, order.id) };
-    const [rows, lines, txRows, states, plans] = await Promise.all([
-      ctx.db.select().from(refunds).where(and(where.org, where.order)).orderBy(asc(refunds.createdAt), asc(refunds.id)),
-      ctx.db.select().from(refundLines).where(and(eq(refundLines.orgId, ctx.orgId), eq(refundLines.orderId, order.id))).orderBy(asc(refundLines.orderLineId)),
-      ctx.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, order.id)))
-        .orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id)),
-      loadOrderStates(ctx, order),
-      refundPlansOf(ctx, order.id),
-    ]);
-    const groups = refundGroups(rows, lines, plans, txRows);
-    const returns = await returnRefundsOf(ctx, order.id, rows, plans);
-    const lineMap = new Map(states.map((s) => [s.line.id, s]));
-    const shopPrices = await loadShopLineMoney(ctx, order);
-    const ledger = marketRefundLedger(order, groups, lines, states, returns, txRows)!;
-    return { groups, shop: ledger.shop, node: (group: RefundGroup) => refundNode(ctx, group.anchor, order, [], lineMap, txRows, {
-      group, parts: ledger.parts.get(group.key)!, allocation: ledger.shop.refunds.get(group.key),
-      shopPrices, transactions: ledger.shop.transactions,
-    }) };
+export async function findOrderTransactionByGid(ctx: AdminGraphqlCtx, rawId: string) {
+  const id = parseTypedGid(rawId, "OrderTransaction");
+  if (id?.kind !== "uuid") return null;
+  const [row] = await ctx.db.select().from(paymentTransactions)
+    .where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.id, id.id)));
+  return row ?? null;
+}
+
+export async function loadSettlementTransaction(ctx: AdminGraphqlCtx, order: OrderRow, eventId: string) {
+  const rows = await loadOrderTransactions(ctx, order);
+  const found = rows.find(t => t.providerEventId === eventId && t.status === "succeeded");
+  return found && transactionNode(ctx, found, order, shopPaymentMoney(order, rows).get(found.id));
+}
+
+function orderReceipt(ctx: ReturnContext, order: OrderRow) {
+  return ctx.returnReceipt?.row.orderId === order.id ? ctx.returnReceipt : undefined;
+}
+
+function loadOrderTransactions(ctx: AdminGraphqlCtx, order: OrderRow) {
+  const receipt = orderReceipt(ctx, order);
+  return receipt ? loadMoneyHistory(ctx, order, receipt).then(history => history.txRows) : allOrderTransactions(ctx, order);
+}
+
+function allOrderTransactions(ctx: AdminGraphqlCtx, order: OrderRow) {
+  return once(ctx, `order-tx:${order.id}`, async () =>
+    ctx.db.select().from(paymentTransactions)
+      .where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, order.id)))
+      .orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id)),
+  );
+}
+
+function loadRefundRows(ctx: AdminGraphqlCtx, order: OrderRow) {
+  return once(ctx, `order-refunds:${order.id}`, async () => {
+    const rows = await ctx.db.select().from(refunds)
+      .where(and(eq(refunds.orgId, ctx.orgId), eq(refunds.orderId, order.id)))
+      .orderBy(asc(refunds.createdAt), asc(refunds.id));
+    const lines = rows.length
+      ? await ctx.db.select().from(refundLines)
+        .where(and(eq(refundLines.orgId, ctx.orgId), eq(refundLines.orderId, order.id), inArray(refundLines.refundId, rows.map((r) => r.id))))
+        .orderBy(asc(refundLines.orderLineId))
+      : [];
+    return { rows, lines };
   });
 }
 
-export async function marketRefundNode(ctx: AdminGraphqlCtx, order: OrderRow, id: string) {
-  const { groups, node } = await loadMarketRefunds(ctx, order);
+type ReturnMoneyReceipt = { requestId: string; asOf: Date };
+
+// A return replay can reach the same payments via Order, Refund and OrderTransaction.
+// Apply one cutoff to the transaction list, refund groups and current price calculations.
+function loadMoneyHistory(ctx: AdminGraphqlCtx, order: OrderRow, receipt?: ReturnMoneyReceipt) {
+  return once(ctx, `order-money:${order.id}:${receipt?.requestId ?? "current"}`, async () => {
+    const [refunds, transactions, [transition]] = await Promise.all([
+      loadRefundRows(ctx, order), allOrderTransactions(ctx, order),
+      receipt ? ctx.db.select({ seq: govRequests.writeSeq }).from(govRequests)
+        .where(and(eq(govRequests.orgId, ctx.orgId), eq(govRequests.id, receipt.requestId))) : [],
+    ]);
+    if (!receipt) return { ...refunds, txRows: transactions };
+    const history = refundHistoryAt(refunds.rows, transactions, transition?.seq ?? null, receipt.asOf);
+    const ids = new Set(history.rows.map(row => row.id));
+    return { ...history, lines: refunds.lines.filter(line => ids.has(line.refundId)) };
+  });
+}
+
+// One governed payment request can book several provider refunds and gift or store credits.
+// The mutation, the order and direct node reads must all project the same group.
+async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow, receipt: ReturnMoneyReceipt | undefined = orderReceipt(ctx, order)) {
+  return once(ctx, `refund-groups:${order.id}:${receipt?.requestId ?? "current"}`, async () => {
+    const [{ rows, lines, txRows }, states, plans] = await Promise.all([
+      loadMoneyHistory(ctx, order, receipt), loadOrderStates(ctx, order), refundPlansOf(ctx, order.id),
+    ]);
+    const groups = refundGroups(rows, lines, plans, txRows);
+    const { links, allocations: returns } = await returnRefundsOf(ctx, order.id, rows, plans);
+    const lineMap = new Map(states.map((s) => [s.line.id, s]));
+    const shopPrices = await loadShopLineMoney(ctx, order);
+    const ledger = marketRefundLedger(order, groups, lines, states, returns, txRows);
+    const byReturn = new Map<string, RefundGroup[]>();
+    const linked = new Map<string, string>();
+    for (const group of groups) {
+      const id = refundRequestIds(group).map(requestId => links.get(requestId)).find(Boolean);
+      if (!id) continue;
+      linked.set(group.key, id);
+      const refunds = byReturn.get(id) ?? [];
+      refunds.push(group);
+      byReturn.set(id, refunds);
+    }
+    return { groups, byReturn, txRows, shop: ledger?.shop, node: (group: RefundGroup) => {
+      const parts = ledger?.parts.get(group.key) ?? refundParts(order, group, lines, states, returns);
+      return refundNode(ctx, group, linked.get(group.key), order, parts, lineMap, txRows, shopPrices, ledger?.shop);
+    } };
+  });
+}
+
+export function returnRefundResolvers(ctx: AdminGraphqlCtx, order: OrderRow, returnId: string, receipt?: ReturnMoneyReceipt) {
+  return {
+    refunds: async (args: PageArgs) => {
+      const { byReturn, node } = await loadRefundGroups(ctx, order, receipt);
+      return paginate("Refund", byReturn.get(returnId) ?? [], group => group.anchor.id, args, node);
+    },
+    transactions: async (args: PageArgs) => {
+      const { byReturn, txRows, shop } = await loadRefundGroups(ctx, order, receipt);
+      const ids = new Set((byReturn.get(returnId) ?? []).flatMap(group => refundTransactions(group, txRows).map(t => t.id)));
+      return paginate("OrderTransaction", txRows.filter(t => ids.has(t.id)), t => t.id, args,
+        t => transactionNode(ctx, t, order, shop?.transactions.get(t.id)));
+    },
+  };
+}
+
+export async function findRefundNode(ctx: AdminGraphqlCtx, order: OrderRow, id: string) {
+  const { groups, node } = await loadRefundGroups(ctx, order);
   const group = groups.find((g) => g.key === id || g.rows.some((row) => row.id === id));
   return group ? node(group) : null;
 }
@@ -1025,7 +1320,12 @@ export async function loadFulfillmentNode(ctx: AdminGraphqlCtx, order: OrderRow,
   return index >= 0 ? node(rows[index], index) : null;
 }
 
-export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
+export function orderNode(ctx: ReturnContext, order: OrderRow) {
+  const receipt = orderReceipt(ctx, order);
+  const saved = receipt?.money;
+  const o = saved ? {
+    ...order, financialStatus: saved.financialStatus, refundedMinor: BigInt(saved.refundedMinor), updatedAt: new Date(saved.updatedAt),
+  } : order;
   const m = orderMoney(o);
   const charges = shopifyCharges(o);
   const status = ctx.orderStatus;
@@ -1038,23 +1338,7 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
     return checkout ? publicCartToken(ctx.orgId, checkout.cartId) : null;
   };
   const loadStates = () => loadOrderStates(ctx, o);
-  const loadLineMap = async () => new Map((await loadStates()).map((s) => [s.line.id, s]));
-  // `async`, so the memo holds the answer: a query builder kept as it is runs again every time it is awaited.
-  const loadTx = () => once(ctx, `order-tx:${o.id}`, async () =>
-    ctx.db.select().from(paymentTransactions)
-      .where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, o.id)))
-      .orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id)),
-  );
-  const loadRefunds = () => once(ctx, `order-refunds:${o.id}`, async () => {
-    const rows = await ctx.db.select().from(refunds)
-      .where(and(eq(refunds.orgId, ctx.orgId), eq(refunds.orderId, o.id)))
-      .orderBy(asc(refunds.createdAt), asc(refunds.id));
-    const lines = rows.length
-      ? await ctx.db.select().from(refundLines)
-        .where(and(eq(refundLines.orgId, ctx.orgId), eq(refundLines.orderId, o.id), inArray(refundLines.refundId, rows.map((r) => r.id))))
-      : [];
-    return { rows, lines };
-  });
+  const loadRefunds = () => receipt ? loadMoneyHistory(ctx, o, receipt) : loadRefundRows(ctx, o);
   const loadEdits = () => once(ctx, `order-edits:${o.id}`, async () =>
     ctx.db.select({ priceDifferenceMinor: orderEdits.priceDifferenceMinor, taxDifferenceMinor: orderEdits.taxDifferenceMinor }).from(orderEdits)
       .where(and(eq(orderEdits.orgId, ctx.orgId), eq(orderEdits.orderId, o.id))),
@@ -1075,12 +1359,13 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
 
   return {
     __typename: "Order",
+    ...returnOrderResolvers(ctx, o),
     id: adminGid("Order", o.legacyId),
     legacyResourceId: String(o.legacyId),
     name: displayOrderName(o),
     cartToken,
     checkoutToken: cartToken,
-    metafield: catalogMetafield("ORDER", o.id),
+    ...merchantMetafields(ctx, "ORDER", o.id),
     statusPageUrl: () => status?.secret ? orderStatusLink(status.publicUrl, status.secret, o, status.now()) : null,
     email: o.email,
     phone: o.phone,
@@ -1091,6 +1376,7 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
     presentmentCurrencyCode: o.currency.trim(),
     // db/0287: the latest risk assessment's level; Shopify answers LOW for an order with no assessment.
     riskLevel: o.riskLevel ?? "LOW",
+    canMarkAsPaid: async () => !manualPaymentRefusal(o) && currentTotal(o, await loadEdits()) > 0n,
     displayFinancialStatus: o.financialStatus.toUpperCase(),
     displayFulfillmentStatus: fulfillmentStatus,
     cancelledAt: o.cancelledAt ? iso(o.cancelledAt) : null,
@@ -1117,9 +1403,11 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
     totalPriceSet: m(shopifyTotalMinor(o), o.shopTotalMinor),
     totalRefundedSet: async () => {
       if (o.refundedMinor === 0n || !isMarketOrder(o)) return m(sumMinor([o.refundedMinor, refundExcess(o)]));
-      const shop = (await loadMarketRefunds(ctx, o)).shop;
-      return m(o.refundedMinor, shop.presentmentTotal === o.refundedMinor ? shop.total : undefined);
+      const shop = (await loadRefundGroups(ctx, o)).shop;
+      return m(o.refundedMinor, shop?.presentmentTotal === o.refundedMinor ? shop.total : undefined);
     },
+    paymentTerms: async () => (await orderPaymentTerms(ctx, o))?.terms ?? null,
+    paymentGatewayNames: async () => paymentGatewayNames(await loadOrderTransactions(ctx, o)),
     currentTotalPriceSet: async () => {
       const { rows, lines } = await loadRefunds();
       const current = displayCurrentTotal(o, await loadEdits(), rows, lines);
@@ -1134,7 +1422,10 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
         const { subtotal } = currentOrderMoney(o, edits, rows, lines, new Map(states.map((s) => [s.line.id, s.line.unitPriceMinor])));
         return m(subtotal.minor, subtotal.shopMinor);
       }
-      const [lines, [rows, refunded]] = await Promise.all([loadImportedLines(ctx, o), loadImportedRefunds(ctx, o)]);
+      const [lines, [rows, refunded]] = await Promise.all([
+        loadImportedLines(ctx, o),
+        receipt ? loadRefunds().then(({ rows, lines }) => [rows, lines] as const) : loadImportedRefunds(ctx, o),
+      ]);
       const shown = importedSubtotals(o, lines, rows, refunded);
       if (shown) return m(shown.current.minor, shown.current.shopMinor);
       return m(sumMinor(lines.map((l) => multiplyMinor(l.unitPriceMinor, BigInt(orderedQuantity(l))))));
@@ -1152,10 +1443,19 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
       const shopPrices = await loadShopLineMoney(ctx, o);
       return paginate("LineItem", states, (s) => s.line.id, args, (s) => lineItemNode(ctx, o, s, m, shopPrices.get(s.line.id)));
     },
-    transactions: async ({ first }: { first?: number | null }) => {
-      const rows = await loadTx();
-      const sliced = first != null ? rows.slice(0, Math.max(0, first)) : rows;
-      const shop = isMarketOrder(o) && sliced.some((t) => t.kind === "refund") ? (await loadMarketRefunds(ctx, o)).shop : null;
+    capturable: async () => !!(await authorizationView(ctx, o))?.capturable,
+    totalCapturableSet: async () => m((await authorizationView(ctx, o))?.capturableMinor ?? 0n),
+    transactions: async ({ first, capturable, manuallyResolvable }: {
+      first?: number | null; capturable?: boolean | null; manuallyResolvable?: boolean | null;
+    }) => {
+      const rows = await loadOrderTransactions(ctx, o);
+      const filtered = capturable != null || manuallyResolvable != null;
+      const active = filtered ? await authorizationView(ctx, o) : null;
+      const matches = !filtered ? rows : rows.filter(t =>
+        (capturable == null || (active?.id === t.id && active.capturable) === capturable) &&
+        (manuallyResolvable == null || (active?.id === t.id && active.resolvable) === manuallyResolvable));
+      const sliced = first != null ? matches.slice(0, Math.max(0, first)) : matches;
+      const shop = isMarketOrder(o) && sliced.some((t) => t.kind === "refund") ? (await loadRefundGroups(ctx, o)).shop : null;
       const payments = shopPaymentMoney(o, rows);
       return sliced.map((t) => transactionNode(ctx, t, o, shop?.transactions.get(t.id) ?? payments.get(t.id)));
     },
@@ -1165,13 +1465,14 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
       return sliced.map(node);
     },
     fulfillmentOrders: async (args: PageArgs) => {
+      const location = shipmentLocationScope(ctx, fulfillmentOrders.locationId);
       const fos = await ctx.db.select().from(fulfillmentOrders)
-        .where(and(eq(fulfillmentOrders.orgId, ctx.orgId), eq(fulfillmentOrders.orderId, o.id)))
+        .where(and(eq(fulfillmentOrders.orgId, ctx.orgId), eq(fulfillmentOrders.orderId, o.id), location))
         .orderBy(asc(fulfillmentOrders.createdAt), asc(fulfillmentOrders.id));
       const items: FulfillmentOrderProjection[] = fos.map((fo) => ({
         ...fo, storedId: fo.id, id: adminGid("FulfillmentOrder", fo.legacyId),
       }));
-      if (!items.length && o.status !== "cancelled") {
+      if (!items.length && !location && o.status !== "cancelled") {
         items.push({
           id: adminGid("FulfillmentOrder", o.legacyId), status: o.fulfillmentStatus === "fulfilled" ? "closed" : "open",
           locationId: await defaultLocationId(ctx.db, ctx.orgId).catch(() => null), createdAt: o.createdAt, updatedAt: o.updatedAt,
@@ -1180,18 +1481,14 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
       return paginate("FulfillmentOrder", items, (fo) => fo.id, args, (fo) => fulfillmentOrderNode(ctx, o, fo));
     },
     refunds: async ({ first }: { first?: number | null }) => {
-      if (isMarketOrder(o)) {
-        const { groups, node } = await loadMarketRefunds(ctx, o);
-        return (first == null ? groups : groups.slice(0, Math.max(0, first))).map(node);
-      }
-      const [{ rows, lines }, lineMap, txRows] = await Promise.all([loadRefunds(), loadLineMap(), loadTx()]);
-      const sliced = first != null ? rows.slice(0, Math.max(0, first)) : rows;
-      return sliced.map((r) => refundNode(ctx, r, o, lines.filter((l) => l.refundId === r.id), lineMap, txRows));
+      const { groups, node } = await loadRefundGroups(ctx, o);
+      return (first == null ? groups : groups.slice(0, Math.max(0, first))).map(node);
     },
   };
 }
 
 type FulfillmentOrderProjection = {
+  fulfillAt?: Date | null;
   id: string;
   storedId?: string;
   status: string;
@@ -1219,6 +1516,7 @@ export function fulfillmentOrderNode(ctx: AdminGraphqlCtx, order: OrderRow, fo: 
   return {
     __typename: "FulfillmentOrder",
     id: fo.id,
+    fulfillAt: fo.fulfillAt?.toISOString() ?? null,
     status: fo.status.toUpperCase(),
     requestStatus: (fo.requestStatus ?? "unsubmitted").toUpperCase(),
     createdAt: iso(fo.createdAt),
@@ -1302,6 +1600,7 @@ export function customerNode(ctx: AdminGraphqlCtx, c: CustomerRow) {
 
   return {
     __typename: "Customer",
+    ...merchantMetafields(ctx, "CUSTOMER", c.id),
     id: adminGid("Customer", c.legacyId),
     legacyResourceId: String(c.legacyId),
     firstName: hasPersonalData ? c.firstName : null,
@@ -1309,15 +1608,7 @@ export function customerNode(ctx: AdminGraphqlCtx, c: CustomerRow) {
     displayName: hasPersonalData ? ([c.firstName, c.lastName].filter(Boolean).join(" ") || c.email) : "",
     email: hasPersonalData ? c.email : null,
     phone: hasPersonalData ? c.phone : null,
-    defaultEmailAddress: hasPersonalData
-      ? {
-        emailAddress: c.email,
-        marketingState: c.acceptsMarketing ? "SUBSCRIBED" : "NOT_SUBSCRIBED",
-        marketingUpdatedAt: c.marketingConsentAt ? iso(c.marketingConsentAt) : null,
-        validFormat: true,
-      }
-      : null,
-    defaultPhoneNumber: hasPersonalData && c.phone ? { phoneNumber: c.phone } : null,
+    ...customerConsentFields(ctx, c),
     emailMarketingConsent: {
       marketingState,
       consentUpdatedAt: c.marketingConsentAt ? iso(c.marketingConsentAt) : null,
@@ -1325,6 +1616,7 @@ export function customerNode(ctx: AdminGraphqlCtx, c: CustomerRow) {
     note: c.note,
     tags: c.tags,
     taxExempt: c.taxExempt,
+    taxExemptions: ctx.canReadPii && hasPersonalData ? c.taxExemptions : [],
     verifiedEmail: c.emailVerifiedAt !== null,
     state: c.redactedAt ? "DISABLED" : "ENABLED",
     createdAt: iso(c.createdAt),
@@ -1423,32 +1715,96 @@ export async function findLocationByGid(ctx: AdminGraphqlCtx, rawId: string): Pr
 
 // ---- Node resolution ------------------------------------------------------------------------
 
-export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string): Promise<Json | null> {
+export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expectedType?: string): Promise<Json | null> {
+  if (!expectedType && inboundGid(rawId).startsWith("gid://shopify/Taxonomy")) return resolveTaxonomyNode(ctx, rawId);
   const parsed = parseAdminGid(rawId);
-  if (!parsed) return null;
+  if (!parsed || (expectedType && !parseTypedGid(rawId, expectedType))) return null;
   switch (parsed.type) {
+    case "StandardMetafieldDefinitionTemplate": return parsed.query.size ? null : resolveStandardTemplateNode(parsed.id);
     // Shop/1 was this node's id before it took the shop's own (shopIdOf); a client that kept it still reaches the shop its key belongs to.
     case "Shop": return parsed.id === String(shopIdOf(ctx.orgId)) || parsed.id === "1" ? await shopNode(ctx) : null;
-    case "Product": { const p = await findProductByGid(ctx, rawId); return p ? productNode(ctx, p) : null; }
-    case "ProductVariant": {
-      const v = await findVariantByGid(ctx, rawId);
-      if (!v) return null;
-      const p = await loadProductById(ctx, v.productId);
-      return p ? variantNode(ctx, v, p) : null;
+    case "Domain": {
+      const { primaryDomain } = await shopNode(ctx);
+      return parsed.id === "1" || primaryDomain.id === adminGid("Domain", parsed.id) ? primaryDomain : null;
     }
+    case "DeliveryProfile":
+    case "DeliveryProfileItem":
+    case "DeliveryZone":
+    case "DeliveryLocationGroup":
+    case "DeliveryRateDefinition":
+    case "DeliveryMethodDefinition": return resolveDeliveryNode(ctx, parsed.type, rawId);
+    case "Product": { const p = await findProductByGid(ctx, rawId); return p ? productNode(ctx, p) : null; }
+    case "DiscountCodeNode": return discountQueryResolvers.codeDiscountNode(null, { id: rawId }, ctx);
+    case "DiscountNode": return resolveDiscountNode(ctx, rawId);
+    case "DiscountAutomaticNode": return resolveAutomaticNode(ctx, rawId);
+    case "InventoryPurchaseOrder": case "InventoryPurchaseOrderLineItem": return resolvePurchaseNode(ctx, rawId);
+    case "Channel": case "Publication": return resolvePublicationNode(ctx, rawId);
+    case "CartTransform": return resolveCartTransformNode(ctx, rawId);
+    case "PaymentCustomization": return resolvePaymentCustomizationNode(ctx, rawId);
+    case "DeliveryCustomization": return resolveDeliveryCustomizationNode(ctx, rawId);
+    case "Validation": return resolveValidationNode(ctx, rawId);
+    case "MarketCatalog": case "PriceList": return resolveMarketCatalogNode(ctx, rawId);
+    case "MarketRelationship": return resolveMarketRelationshipNode(ctx, rawId);
+    case "Market": case "MarketRegionCountry": case "MarketWebPresence": return resolveMarketNode(ctx, rawId);
+    case "InventoryTransfer": case "InventoryTransferLineItem":
+    case "InventoryShipment": case "InventoryShipmentLineItem": return resolveTransferNode(ctx, rawId);
+    case "CalculatedOrder": case "OrderEditSession": return resolveOrderEditNode(ctx, rawId);
+    case "DraftOrderLineItem": case "DraftOrder": return resolveDraftOrderNode(ctx, rawId);
+    case "Blog": case "Page": case "Article": return resolveEditorialNode(ctx, rawId);
+    case "Menu": case "UrlRedirect": return resolveNavigationNode(ctx, rawId);
+    case "AbandonedCheckout": case "AbandonedCheckoutLineItem": return resolveAbandonedCheckoutNode(ctx, rawId);
+    case "Metafield": return resolveMetafieldNode(ctx, rawId);
+    case "MetafieldDefinition": return resolveMetafieldDefinitionNode(ctx, rawId);
+    case "GiftCard": return resolveGiftCardNode(ctx, rawId);
+    case "SavedSearch": return resolveSavedSearchNode(ctx, rawId);
+    case "Segment": return resolveSegmentNode(ctx, rawId);
+    case "ShopPolicy": return resolveShopPolicyNode(ctx, rawId);
+    case "Metaobject": return resolveMetaobjectNode(ctx, rawId);
+    case "MetaobjectDefinition": return resolveMetaobjectDefinitionNode(ctx, rawId);
+    case "ProductVariant": return variantById(ctx, rawId);
     case "Collection": { const c = await findCollectionByGid(ctx, rawId); return c ? collectionNode(ctx, c) : null; }
     case "Order": { const o = await findOrderByGid(ctx, rawId); return o ? orderNode(ctx, o) : null; }
+    case "OrderCancelJobResult": return orderCancelResultNode(ctx, rawId);
+    case "TenderTransaction": return tenderNode(ctx, rawId);
+    case "OrderTransaction": {
+      const t = await findOrderTransactionByGid(ctx, rawId);
+      if (!t) return null;
+      const order = await findOrderByGid(ctx, adminGid("Order", t.orderId));
+      if (!order) return null;
+      if (!isMarketOrder(order)) return transactionNode(ctx, t, order);
+      const amount = t.kind === "refund"
+        ? (await loadRefundGroups(ctx, order)).shop?.transactions.get(t.id)
+        : shopPaymentMoney(order, await loadOrderTransactions(ctx, order)).get(t.id);
+      return transactionNode(ctx, t, order, amount);
+    }
+    case "PaymentTerms":
+    case "PaymentTermsTemplate":
+    case "PaymentSchedule": return paymentTermsNode(ctx, parsed.type, rawId);
+    case "WebPixel": return webPixelNode(ctx, rawId);
+    case "CustomerPaymentMethod": return savedMethodNode(ctx, rawId);
+    case "MailingAddress": return savedAddressNode(ctx, rawId);
     case "Customer": { const c = await findCustomerByGid(ctx, rawId); return c ? customerNode(ctx, c) : null; }
     case "InventoryItem": { const v = await findInventoryItemByGid(ctx, rawId); return v ? inventoryItemNode(ctx, v) : null; }
     case "InventoryLevel": { return resolveInventoryLevelById(ctx, rawId); }
     case "Location": { const l = await findLocationByGid(ctx, rawId); return l ? locationNode(ctx, l) : null; }
     // Shopify's FulfillmentService is not a Node (read it with QueryRoot.fulfillmentService), so node(id) answers a fulfilment order only.
+    case "ReverseDelivery":
+    case "ReverseDeliveryLineItem":
+    case "ReverseFulfillmentOrder":
+    case "ReverseFulfillmentOrderLineItem":
+    case "ReverseFulfillmentOrderDisposition": return resolveReverseNode(ctx, parsed.type, parsed.id);
+    case "Return":
+    case "ReturnLineItem":
+    case "ReturnPolicyProfile":
+    case "ReturnableFulfillment": return resolveReturnNode(ctx, rawId);
+    case "FulfillmentEvent": return resolveShipmentEvent(ctx, rawId);
     case "FulfillmentOrder": return findFulfillmentOrderNode(ctx, rawId);
     case "Fulfillment": {
       const typed = parseTypedGid(rawId, "Fulfillment");
       if (!typed) return null;
       const cond = typed.kind === "legacy" ? eq(fulfillments.legacyId, typed.legacyId) : eq(fulfillments.id, typed.id);
-      const [f] = await ctx.db.select().from(fulfillments).where(and(eq(fulfillments.orgId, ctx.orgId), cond));
+      const location = ctx.credential.app?.scopes.has("read_orders") ? undefined : shipmentLocationScope(ctx, fulfillments.locationId);
+      const [f] = await ctx.db.select().from(fulfillments).where(and(eq(fulfillments.orgId, ctx.orgId), cond, location));
       if (!f) return null;
       const [o] = await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), eq(orders.id, f.orderId)));
       if (!o || (ordersCutoff(ctx.credential) && o.createdAt < ordersCutoff(ctx.credential)!)) return null;
@@ -1463,31 +1819,29 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string): Prom
       if (!r) return null;
       const [o] = await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), eq(orders.id, r.orderId)));
       if (!o || (ordersCutoff(ctx.credential) && o.createdAt < ordersCutoff(ctx.credential)!)) return null;
-      let refund;
-      if (isMarketOrder(o)) {
-        refund = await marketRefundNode(ctx, o, r.id);
-      } else {
-        const [rLines, states, txRows] = await Promise.all([
-          ctx.db.select().from(refundLines).where(and(eq(refundLines.orgId, ctx.orgId), eq(refundLines.refundId, r.id))),
-          loadOrderStates(ctx, o),
-          ctx.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, o.id))),
-        ]);
-        refund = refundNode(ctx, r, o, rLines, new Map(states.map((s) => [s.line.id, s])), txRows);
-      }
+      const refund = await findRefundNode(ctx, o, r.id);
       if (parsed.type === "Refund") return refund;
       if (!refund || refund.id !== adminGid("Refund", r.id)) return null;
       const connection = parsed.type === "RefundShippingLine" ? refund.refundShippingLines : refund.orderAdjustments;
       return connection({ first: 1 }).nodes[0] ?? null;
     }
+    case "GenericFile":
     case "MediaImage":
     case "Video":
     case "ExternalVideo":
     case "Model3d": {
       const typed = parseTypedGid(rawId, parsed.type);
       if (!typed) return null;
+      const scopes = ctx.credential.app?.scopes;
+      if ((!scopes || scopes.has("read_files")) && Object.values<string>(fileTypes).includes(parsed.type)) {
+        const fileId = typed.kind === "legacy" ? eq(files.legacyId, typed.legacyId) : eq(files.id, typed.id);
+        const [file] = await ctx.db.select().from(files).where(and(eq(files.orgId, ctx.orgId), fileId));
+        if (file && fileTypes[file.kind] === parsed.type) return fileNode(file);
+      }
+      if (parsed.type === "GenericFile" || (scopes && !scopes.has("read_products"))) return null;
       const cond = typed.kind === "legacy" ? eq(media.legacyId, typed.legacyId) : eq(media.id, typed.id);
       const [m] = await ctx.db.select().from(media).where(and(eq(media.orgId, ctx.orgId), cond));
-      if (!m) return null;
+      if (!m || MEDIA_TYPENAME[m.kind] !== parsed.type) return null;
       const p = m.productId ? await loadProductById(ctx, m.productId) : null;
       return mediaNode(m, p?.createdAt ?? new Date(0));
     }
@@ -1510,13 +1864,87 @@ async function resolveInventoryLevelById(ctx: AdminGraphqlCtx, rawId: string) {
 
 // ---- QueryRoot resolvers --------------------------------------------------------------------
 
+async function matchingLocations(ctx: AdminGraphqlCtx, args: { query?: string | null; includeInactive?: boolean | null; sortKey?: string | null }) {
+  const all = await loadAllLocations(ctx);
+  let rows = args.includeInactive ? [...all] : all.filter((l) => l.active);
+  const expr = parseSearchQuery(args.query);
+  if (expr) {
+    rows = rows.filter((l) => evalSearch(
+      expr,
+      l,
+      (item, field, op, value, prefix) => {
+        if (field === "name") return matchText(item.name, value, prefix);
+        if (field === "active") return matchBool(item.active, value);
+        if (field === "city") return matchText(item.address?.city ?? null, value, prefix);
+        if (field === "country") return matchText(item.address?.countryCode ?? item.address?.country ?? null, value, prefix, true);
+        if (field === "id") return matchId(derivedLegacyId(item.id), item.id, value, "Location", op);
+        return false;
+      },
+      (item, value, prefix) => matchText(item.name, value, prefix),
+    ));
+  }
+  if (args.sortKey === "NAME") rows.sort((a, b) => a.name.localeCompare(b.name));
+  return rows;
+}
+
+async function variantById(ctx: AdminGraphqlCtx, id: string) {
+  const v = await findVariantByGid(ctx, id);
+  if (!v) return null;
+  const product = await loadProductById(ctx, v.productId);
+  return product ? variantNode(ctx, v, product) : null;
+}
+
+async function matchingCollections(ctx: AdminGraphqlCtx, args: SearchPageArgs) {
+  const rows = await ctx.db.select().from(collections).where(eq(collections.orgId, ctx.orgId));
+  return filterAndSortCollections(rows, args.query, args.sortKey);
+}
+
+async function productValues(ctx: AdminGraphqlCtx, kind: "productTags" | "productTypes" | "productVendors", args: PageArgs) {
+  const value = kind === "productTags" ? sql<string>`unnest(${products.tags})`
+    : kind === "productTypes" ? sql<string>`${products.productType}` : sql<string>`${products.vendor}`;
+  const values = ctx.db.selectDistinct({ value: value.as("value") }).from(products).where(eq(products.orgId, ctx.orgId)).as("values");
+  const rows = await ctx.db.select().from(values).where(sql`${values.value} <> ''`).orderBy(values.value);
+  return paginate(kind, rows, (row) => row.value, args, (row) => row.value);
+}
+
 export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
+  taxonomy: (_p, _args, ctx) => taxonomyNode(ctx),
+  inventoryProperties: (_p, _args, ctx) => inventoryProperties(ctx),
+  productTags: (_p, args, ctx) => productValues(ctx, "productTags", args),
+  productTypes: (_p, args, ctx) => productValues(ctx, "productTypes", args),
+  productVendors: (_p, args, ctx) => productValues(ctx, "productVendors", args),
+  publicApiVersions,
   shop: (_p, _a, ctx) => shopNode(ctx),
+  domain: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id, "Domain"),
 
   product: async (_p, { id }: { id: string }, ctx) => {
     const p = await findProductByGid(ctx, id);
     return p ? productNode(ctx, p) : null;
   },
+
+  productVariant: (_p, { id }: { id: string }, ctx) => variantById(ctx, id),
+  productVariants: async (_p, args: SearchPageArgs, ctx) => {
+    const page = await variantPage(ctx, args);
+    if (!page.nodes.length) return page;
+    const ids = [...new Set(page.nodes.map((v) => v.productId))];
+    const [parents, totals] = await Promise.all([
+      ctx.db.select().from(products).where(and(eq(products.orgId, ctx.orgId), inArray(products.id, ids))),
+      loadVariantInventoryTotals(ctx, page.nodes.map((v) => v.id)),
+    ]);
+    const byId = new Map(parents.map((p) => [p.id, p]));
+    const edges = page.edges.map(({ cursor, node: v }) => ({
+      cursor, node: variantNode(ctx, v, byId.get(v.productId)!, totals.get(v.id) ?? 0),
+    }));
+    return { edges, nodes: edges.map((edge) => edge.node), pageInfo: page.pageInfo };
+  },
+
+  productsCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "products", args),
+  productVariantsCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "variants", args),
+  customersCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "customers", args),
+  ordersCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "orders", args),
+  pendingOrdersCount: (_p, _args, ctx) => resourceCount(ctx, "orders", { query: "financial_status:pending" }),
+  collectionsCount: async (_p, args: CountArgs, ctx) => countResult((await matchingCollections(ctx, args)).length, args),
+  locationsCount: async (_p, args: CountArgs, ctx) => countResult((await matchingLocations(ctx, { ...args, includeInactive: true })).length, args),
 
   productByHandle: async (_p, { handle }: { handle: string }, ctx) => {
     const [p] = await ctx.db.select().from(products)
@@ -1532,8 +1960,7 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
   },
 
   collections: async (_p, args: PageArgs & { query?: string | null; sortKey?: string | null }, ctx) => {
-    const rows = await ctx.db.select().from(collections).where(eq(collections.orgId, ctx.orgId)).orderBy(asc(collections.legacyId));
-    const filtered = filterAndSortCollections(rows, args.query, args.sortKey);
+    const filtered = await matchingCollections(ctx, args);
     return paginate("Collection", filtered, (c) => String(c.legacyId), args, (c) => collectionNode(ctx, c));
   },
 
@@ -1563,11 +1990,13 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
       ? rows.filter((v) => evalSearch(
         expr,
         v,
-        (item, field, _op, value, prefix) => {
+        (item, field, op, value, prefix) => {
           if (field === "sku") return matchText(item.sku, value, prefix, !prefix);
           if (field === "tracked") return matchBool(item.inventoryTracked, value);
           if (field === "requires_shipping") return matchBool(item.requiresShipping, value);
-          if (field === "id") return matchId(item.legacyId, item.id, value, "InventoryItem");
+          if (field === "created_at") return matchDate(item.createdAt, op, value);
+          if (field === "updated_at") return matchDate(item.updatedAt, op, value);
+          if (field === "id") return matchId(item.legacyId, item.id, value, "InventoryItem", op);
           return false;
         },
         (item, value, prefix) => matchText(item.sku, value, prefix) || matchText(item.title, value, prefix),
@@ -1588,29 +2017,19 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
     return l ? locationNode(ctx, l) : null;
   },
 
+  locationsAvailableForDeliveryProfilesConnection: async (_p, args: PageArgs, ctx) => {
+    const origins = (await loadAllLocations(ctx)).filter((row) => row.active && row.fulfillsOnlineOrders);
+    return paginate("Location", origins, (row) => row.id, args, (row) => locationNode(ctx, row));
+  },
+
   locations: async (_p, args: PageArgs & { includeInactive?: boolean | null; query?: string | null; sortKey?: string | null }, ctx) => {
-    const all = await loadAllLocations(ctx);
-    let rows = args.includeInactive ? [...all] : all.filter((l) => l.active);
-    const expr = parseSearchQuery(args.query);
-    if (expr) {
-      rows = rows.filter((l) => evalSearch(
-        expr,
-        l,
-        (item, field, _op, value, prefix) => {
-          if (field === "name") return matchText(item.name, value, prefix);
-          if (field === "active") return matchBool(item.active, value);
-          if (field === "city") return matchText(item.address?.city ?? null, value, prefix);
-          if (field === "country") return matchText(item.address?.countryCode ?? item.address?.country ?? null, value, prefix, true);
-          if (field === "id") return matchId(derivedLegacyId(item.id), item.id, value, "Location");
-          return false;
-        },
-        (item, value, prefix) => matchText(item.name, value, prefix),
-      ));
-    }
-    if (args.sortKey === "NAME") rows.sort((a, b) => a.name.localeCompare(b.name));
+    const rows = await matchingLocations(ctx, args);
     return paginate("Location", rows, (l) => l.id, args, (l) => locationNode(ctx, l));
   },
 
+  fulfillment: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id, "Fulfillment"),
+  fulfillmentOrder: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id, "FulfillmentOrder"),
+  refund: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id, "Refund"),
   node: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id),
   nodes: async (_p, { ids }: { ids: string[] }, ctx) => {
     checkInputSize("ids", ids.length);

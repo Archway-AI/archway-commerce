@@ -9,7 +9,7 @@ import { requireVersion, summary } from "../admin/catalog.ts";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { articleBlogJoin, publicArticle, publicBlog, publicPage } from "../catalog/editorial-query.ts";
 import { gid, parseGid } from "../format.ts";
-import { WriteError } from "../admin/input.ts";
+import { UserError, WriteError } from "../admin/input.ts";
 import { handle as readHandle, items as readItems, object, oneOf, optStr, str, array } from "./input.ts";
 import { queueContentEvent, storefrontOrigin } from "./common.ts";
 import { isLinkUrl } from "./values.ts";
@@ -38,12 +38,18 @@ function tree(rows: (typeof cm.menuItems.$inferSelect)[]): MenuItem[] {
 
 /** Menus (with their item trees) by handle or uuid; all of them with no filter. Two statements however many menus there are. */
 export async function readMenus(db: Queryable, orgId: string, by: { handle?: string; id?: string } = {}): Promise<Menu[]> {
-  const m = cm.menus, i = cm.menuItems;
+  const m = cm.menus;
   const menus = await db.select().from(m).where(and(eq(m.orgId, orgId), by.handle != null ? eq(m.handle, by.handle) : undefined, by.id != null ? eq(m.id, by.id) : undefined)).orderBy(asc(m.legacyId));
+  return menusWithItems(db, orgId, menus);
+}
+
+export async function menusWithItems(db: Queryable, orgId: string, menus: (typeof cm.menus.$inferSelect)[]): Promise<Menu[]> {
   if (!menus.length) return [];
+  const i = cm.menuItems;
   const rows = await db.select().from(i).where(and(eq(i.orgId, orgId), inArray(i.menuId, menus.map((x) => x.id)))).orderBy(asc(i.position), asc(i.legacyId));
+  const grouped = Map.groupBy(rows, (r) => r.menuId);
   return menus.map((menu) => {
-    const own = rows.filter((r) => r.menuId === menu.id);
+    const own = grouped.get(menu.id) ?? [];
     return { id: menu.id, legacyId: String(menu.legacyId), handle: menu.handle, title: menu.title, version: menu.version, updatedAt: menu.updatedAt, items: tree(own), itemCount: own.length };
   });
 }
@@ -125,7 +131,7 @@ export async function readAdminMenu(db: Queryable, orgId: string, id: string) {
 
 // ---- admin input ------------------------------------------------------------------------------------
 
-type ItemInput = { title: string; type: MenuItemType; resourceId?: string; url?: string; tags: string[]; items: ItemInput[] };
+type ItemInput = { itemGid?: string; title: string; type: MenuItemType; resourceId?: string; url?: string; tags: string[]; items: ItemInput[] };
 
 function itemInput(input: Record<string, unknown>, at: string, depth: number): ItemInput {
   if (depth > MAX_DEPTH) throw new WriteError(400, `${at}: menus nest at most ${MAX_DEPTH} levels`);
@@ -141,6 +147,7 @@ function itemInput(input: Record<string, unknown>, at: string, depth: number): I
   const tags = (array(input.tags, `${at}.tags`, 50) ?? []).map((t, i) => str(t, `${at}.tags[${i}]`, { max: 255 }));
   if (tags.length && type !== "COLLECTION") throw new WriteError(400, `${at}.tags apply to COLLECTION items only`);
   return {
+    itemGid: optStr(input.itemGid, `${at}.itemGid`),
     title: str(input.title, `${at}.title`, { max: 255 }), type, resourceId, url, tags,
     items: readItems(input.items, `${at}.items`, (i, p) => itemInput(i, p, depth + 1)) ?? [],
   };
@@ -160,8 +167,10 @@ export function menuInput(body: Record<string, unknown>) {
 
 /** A resource gid (or policy kind) to what the item stores: the resource's uuid as text, or the policy kind. Throws 400 when it does not exist. */
 async function resolveResource(tx: Tx, orgId: string, type: MenuItemType, resourceId: string, at: string): Promise<string> {
+  const g = parseGid(resourceId);
+  if (g && (g.id.length > 19 || BigInt(g.id) > 9223372036854775807n)) throw new WriteError(400, `${at} is out of range`);
   if (type === "SHOP_POLICY") {
-    const g = parseGid(resourceId);
+    if (g && g.type !== "ShopPolicy") throw new WriteError(400, `${at} must be a ShopPolicy gid`);
     const [row] = await tx.select({ kind: cm.shopPolicies.kind }).from(cm.shopPolicies)
       .where(and(eq(cm.shopPolicies.orgId, orgId), g ? sql`${cm.shopPolicies.legacyId} = ${g.id}` : eq(cm.shopPolicies.kind, resourceId as never)));
     if (!row) throw new WriteError(400, `${at}: no such shop policy`);
@@ -169,30 +178,33 @@ async function resolveResource(tx: Tx, orgId: string, type: MenuItemType, resour
   }
   const gidType = ({ PRODUCT: "Product", COLLECTION: "Collection", PAGE: "OnlineStorePage", BLOG: "Blog", ARTICLE: "Article", METAOBJECT: "Metaobject" } as Record<string, string>)[type];
   const table = ({ PRODUCT: cm.products, COLLECTION: cm.collections, PAGE: cm.pages, BLOG: cm.blogs, ARTICLE: cm.articles, METAOBJECT: cm.metaobjects } as unknown as Record<string, typeof cm.products>)[type];
-  const g = parseGid(resourceId);
   if (!g || (g.type !== gidType && !(type === "PAGE" && g.type === "Page"))) throw new WriteError(400, `${at} must be a ${gidType} gid`);
   const [row] = await tx.select({ id: table.id }).from(table).where(and(eq(table.orgId, orgId), sql`${table.legacyId} = ${g.id}`));
   if (!row) throw new WriteError(400, `${at}: no such ${gidType}`);
   return row.id;
 }
 
-async function writeItems(tx: Tx, orgId: string, menuId: string, items: ItemInput[], path: string) {
+async function writeItems(tx: Tx, orgId: string, menuId: string, items: ItemInput[], path: string, previous = new Map<string, string>()) {
   const flat: { id: string; parentId: string | null; position: number; item: ItemInput; at: string }[] = [];
   const walk = (list: ItemInput[], parentId: string | null, at: string) => list.forEach((item, position) => {
-    const id = randomUUIDv7();
     const here = `${at}[${position}]`;
+    const id = item.itemGid ? previous.get(item.itemGid) : randomUUIDv7();
+    if (!id) throw new WriteError(404, `${here}.id is repeated or does not belong to this menu`);
+    if (item.itemGid) previous.delete(item.itemGid);
     flat.push({ id, parentId, position, item, at: here });
     walk(item.items, id, `${here}.items`);
   });
   walk(items, null, path);
   if (!flat.length) return;
-  const legacy = await allocateLegacyIds(tx, orgId, flat.length);
+  const added = flat.filter((f) => !f.item.itemGid).length;
+  const legacy = added ? await allocateLegacyIds(tx, orgId, added) : [];
+  let next = 0;
   const resourceIds: (string | null)[] = [];
   for (const { item, at } of flat) {
     resourceIds.push(item.resourceId ? await resolveResource(tx, orgId, item.type, item.resourceId, `${at}.resourceId`) : null);
   }
   await tx.insert(cm.menuItems).values(flat.map((f, i) => ({
-    orgId, id: f.id, legacyId: legacy[i], menuId, parentId: f.parentId, position: f.position, title: f.item.title, type: f.item.type,
+    orgId, id: f.id, legacyId: f.item.itemGid ? BigInt(parseGid(f.item.itemGid)!.id) : legacy[next++], menuId, parentId: f.parentId, position: f.position, title: f.item.title, type: f.item.type,
     resourceId: resourceIds[i], url: f.item.url ?? null, tags: f.item.tags,
   })));
 }
@@ -200,25 +212,35 @@ async function writeItems(tx: Tx, orgId: string, menuId: string, items: ItemInpu
 const event = (topic: string, tx: Tx, orgId: string, menu: { legacyId: bigint; handle: string; title: string }) =>
   queueContentEvent(tx, orgId, topic, { id: Number(menu.legacyId), handle: menu.handle, title: menu.title, admin_graphql_api_id: gid("Menu", menu.legacyId) });
 
-export async function createMenu(tx: Tx, orgId: string, input: ReturnType<typeof menuInput>) {
+type MenuWrite = ReturnType<typeof menuInput> & { createdAt?: Date; isDefault?: boolean };
+
+export async function createMenu(tx: Tx, orgId: string, input: MenuWrite) {
   if (!input.handle) throw new WriteError(400, "handle is required");
   if (!input.title) throw new WriteError(400, "title is required");
   const [legacyId] = await allocateLegacyIds(tx, orgId);
-  const [row] = await tx.insert(cm.menus).values({ orgId, id: randomUUIDv7(), legacyId, handle: input.handle, title: input.title }).returning();
+  const [row] = await tx.insert(cm.menus).values({ orgId, id: randomUUIDv7(), legacyId, handle: input.handle, title: input.title, createdAt: input.createdAt, isDefault: input.isDefault }).returning();
   await writeItems(tx, orgId, row.id, input.items ?? [], "items");
   await event("menus/create", tx, orgId, row);
   return summary(row);
 }
 
-export async function updateMenu(tx: Tx, orgId: string, id: string, expected: number, input: ReturnType<typeof menuInput>) {
+export async function updateMenu(tx: Tx, orgId: string, id: string, expected: number, input: MenuWrite) {
   const [current] = await tx.select().from(cm.menus).where(and(eq(cm.menus.orgId, orgId), eq(cm.menus.id, id))).for("no key update");
   if (!current) throw new WriteError(404, "Menu not found");
   requireVersion(expected, current.version);
-  const [row] = await tx.update(cm.menus).set({ handle: input.handle, title: input.title, updatedAt: sql`now()`, version: current.version + 1 })
+  if (current.isDefault && input.handle !== undefined && current.handle !== input.handle) {
+    throw new UserError(400, "A default menu's handle cannot be changed", { field: "handle" });
+  }
+  const [row] = await tx.update(cm.menus).set({
+    handle: input.handle, title: input.title, updatedAt: sql`now()`, version: current.version + 1,
+    createdAt: input.createdAt ?? sql`coalesce(${cm.menus.createdAt}, ${cm.menus.updatedAt})`,
+    isDefault: current.isDefault || input.isDefault,
+  })
     .where(and(eq(cm.menus.orgId, orgId), eq(cm.menus.id, id))).returning();
   if (input.items) {
-    await tx.delete(cm.menuItems).where(and(eq(cm.menuItems.orgId, orgId), eq(cm.menuItems.menuId, id)));
-    await writeItems(tx, orgId, id, input.items, "items");
+    const previous = await tx.delete(cm.menuItems).where(and(eq(cm.menuItems.orgId, orgId), eq(cm.menuItems.menuId, id)))
+      .returning({ id: cm.menuItems.id, legacyId: cm.menuItems.legacyId });
+    await writeItems(tx, orgId, id, input.items, "items", new Map(previous.map((r) => [gid("MenuItem", r.legacyId), r.id])));
   }
   await event("menus/update", tx, orgId, row);
   return summary(row);
@@ -228,6 +250,7 @@ export async function deleteMenu(tx: Tx, orgId: string, id: string, expected: nu
   const [current] = await tx.select().from(cm.menus).where(and(eq(cm.menus.orgId, orgId), eq(cm.menus.id, id))).for("no key update");
   if (!current) throw new WriteError(404, "Menu not found");
   requireVersion(expected, current.version);
+  if (current.isDefault) throw new UserError(400, "A default menu cannot be deleted", { field: "id", code: "UNABLE_TO_DELETE_DEFAULT_MENU" });
   await tx.delete(cm.menus).where(and(eq(cm.menus.orgId, orgId), eq(cm.menus.id, id)));
   await event("menus/delete", tx, orgId, current);
   return summary(current);

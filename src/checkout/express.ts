@@ -137,6 +137,9 @@ async function cartFor(db: Db, orgId: string, body: Record<string, unknown>, cou
     if (!variantLegacyId(merchandiseId)) throw new InvalidCart();
     result = await writeCart(ctx, { kind: "create", input: { buyerIdentity, lines: [{ merchandiseId, quantity }], discountCodes: code ? [code] : [] } });
   }
+  if (result.validationErrors?.length) {
+    throw new CheckoutRefused("cart_validation_failed", result.validationErrors[0].message, result.validationErrors);
+  }
   if (result.warnings.some(w => w.code.startsWith("MERCHANDISE_"))) throw new CheckoutRefused("out_of_stock", "Unavailable");
   if (!result.cart || result.userErrors.length || result.warnings.length || !result.cart.entries.length) throw new InvalidCart();
   return result.cart;
@@ -144,6 +147,9 @@ async function cartFor(db: Db, orgId: string, body: Record<string, unknown>, cou
 
 function totals(checkout: Created) {
   const shippingOptions = checkout.offer?.options.map(({ id, title, amountMinor }) => ({ id, title, amountMinor })) ?? [];
+  const selectedShippingOptionId = shippingOptions[0]?.id ?? null;
+  const order = checkout.deliveryOptionOrder;
+  if (order) shippingOptions.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
   return {
     ...(checkout.tipping && { tipMinor: String(checkout.tipMinor ?? 0n) }),
     currency: checkout.currency, subtotalMinor: String(checkout.subtotalMinor), discountMinor: String(checkout.discountMinor),
@@ -151,7 +157,7 @@ function totals(checkout: Created) {
     dutyMinor: String(checkout.dutyMinor ?? 0n), importTaxMinor: String(checkout.importTaxMinor ?? 0n),
     customsFeeMinor: String(checkout.customsFeeMinor ?? 0n), giftCardMinor: String(checkout.giftCardMinor ?? 0n),
     totalMinor: String(subtractMinor(checkout.estimatedTotalMinor ?? checkout.totalMinor, checkout.giftCardMinor ?? 0n)), taxesIncluded: !!checkout.taxesIncluded,
-    shippingOptions, selectedShippingOptionId: shippingOptions[0]?.id ?? null,
+    shippingOptions, selectedShippingOptionId,
   };
 }
 
@@ -214,7 +220,7 @@ export function expressCheckout(
         return error(c, 409, "WALLET_UNAVAILABLE", "Express checkout is unavailable.");
       const rateId = field(body.shippingRateId);
       const read = (tx: Tx) => cartFor(tx, orgId, body, config.countryCode);
-      const selection = { tip: body.tip, tipping: settings.checkout, provider, rateId, captureMethod: config.captureMethod };
+      const selection = { wallet: field(body.wallet), wallets: config.wallets, tip: body.tip, tipping: settings.checkout, provider, rateId, captureMethod: config.captureMethod };
       if (action === "quote") {
         const live = ratePortFromSettings(settings, deps.liveRates)
           ? await quoteSnapshotRates(db, orgId, settings, deps.liveRates, await previewCart(db, orgId, read)) : null;
@@ -229,7 +235,7 @@ export function expressCheckout(
       const { token, key } = cart.credentials;
       const express = { ...selection, cartVersion: cart.cart.version };
       const outcome = await createSession(db, deps, { token, key, express, requestOrigin: requestPublicOrigin(c.req.raw) });
-      if (outcome.kind === "refused") throw new CheckoutRefused(outcome.reason === "invalid_link" ? "not_found" : outcome.reason, outcome.message);
+      if (outcome.kind === "refused") throw new CheckoutRefused(outcome.reason === "invalid_link" ? "not_found" : outcome.reason, outcome.message, outcome.validationErrors);
       if (outcome.kind === "not_configured") throw new CheckoutRefused("payments_unavailable", "Unavailable");
       const checkout = outcome.checkout;
       if (!checkout) throw new InvalidCart();
@@ -261,6 +267,10 @@ export function expressCheckout(
       });
     } catch (e) {
       if (e instanceof CheckoutRefused) {
+        if (e.reason === "cart_validation_failed") {
+          return c.json({ error: { code: "VALIDATION_CUSTOM", message: e.message, errors: e.validationErrors } }, 409);
+        }
+        if (e.reason === "wallet_unavailable") return error(c, 409, "WALLET_UNAVAILABLE", e.message);
         if (e.reason === "invalid_tip") return error(c, 400, "INVALID_TIP", e.message);
         if (e.reason === "out_of_stock") return error(c, 409, "OUT_OF_STOCK", "Insufficient inventory.");
         if (e.reason === "shipping_option_changed" || e.reason === "landed_cost_unavailable")

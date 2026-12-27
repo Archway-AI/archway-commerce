@@ -60,14 +60,14 @@ import type { Created, PrepareOptions, RefusalReason, SnapshotLine, StartResult 
 /** The HTTP status each refusal has on a web front end. Another front end may map the reasons its own way. */
 export const REFUSAL_STATUS: Record<RefusalReason, 400 | 403 | 404 | 409 | 502 | 503> = {
   not_found: 404, empty_cart: 400, cart_completed: 409, unavailable: 409, out_of_stock: 409,
-  discount_unavailable: 409, in_progress: 409, payment_provider: 502, payments_unavailable: 503, login_required: 403, invalid_tip: 400, shipping_option_changed: 409, landed_cost_unavailable: 409,
+  cart_validation_failed: 409, discount_unavailable: 409, in_progress: 409, payment_provider: 502, payments_unavailable: 503, wallet_unavailable: 409, login_required: 403, invalid_tip: 400, shipping_option_changed: 409, landed_cost_unavailable: 409,
 };
 
 export type SessionOutcome =
   /** Checkout is not configured on this server (no Stripe, or the page needs a publishable key it does not have). */
   | { kind: "not_configured" }
   /** `orgId`: the shop of the cart, when the link's secret key matched it; a page may name that shop. */
-  | { kind: "refused"; reason: RefusalReason | "invalid_link"; message: string; orgId?: string }
+  | { kind: "refused"; reason: RefusalReason | "invalid_link"; message: string; orgId?: string; validationErrors?: CheckoutRefused["validationErrors"] }
   /** CHECKOUT_UI=hosted: the shopper goes to Stripe's page. */
   | { kind: "redirect"; url: string; checkout?: Created }
   /** The payment form: `clientSecret` is for the form only (never a URL, never a log); `sessionId` lets the page confirm the order in place. */
@@ -96,7 +96,7 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
     const prepared = await prepareCheckout(db, deps, input.token, input.key, {
       tip: input.tip, express: input.express, shipmentRates: parseShipmentRates(input.shippingRates), pickOnPage: deps.checkoutUi !== "hosted",
       braintreeSCA: (deps.braintreeThreeDSecure ?? "off") !== "off",
-      modes: checkoutProviderModes(deps, adyen),
+      modes: checkoutProviderModes(deps, adyen), paypalWallets: deps.paypalWallets,
       ...(deps.paypalPrimary ? { paypalLive: deps.paypal?.live } : deps.adyenPrimary ? { adyenLive: adyen?.live } : deps.hostedCardPrimary ? { hostedCard }
         : deps.braintreePrimary ? { braintreeLive: deps.braintreeLive } : { subscriptionShippingRateId: input.shippingRate || null }),
     });
@@ -132,7 +132,7 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
     // Never `free`: the confirmation of a free order was sent when it was placed.
     const paid = error.reason === "cart_completed" && cart && input.browserCompleted?.(cart) ? await paidSessionOf(db, deps, cart) : null;
     if (paid) return { kind: "paid", sessionId: paid };
-    return { kind: "refused", reason: error.reason, message: error.message, ...(cart && { orgId: cart.orgId }) };
+    return { kind: "refused", reason: error.reason, message: error.message, ...(error.validationErrors && { validationErrors: error.validationErrors }), ...(cart && { orgId: cart.orgId }) };
   }
 }
 

@@ -14,7 +14,10 @@ const version = (p: Params) => expectedVersion({ expectedVersion: p.expectedVers
 
 export function functionExecutors(write: Write): Executors {
   return {
-    "cm.function.install": personOnly("install a function", write(201, (tx, org, p) => installFunction(tx, org, installFunctionInput(body(p))))),
+    "cm.function.install": personOnly("install a function", write(201, (tx, org, p) => {
+      const input = installFunctionInput(body(p));
+      return installFunction(tx, org, input, input.appId ? uuid(p.installationId, "installationId") : undefined);
+    })),
     "cm.function.enable": write(200, (tx, org, p) => setFunctionEnabled(tx, org, id(p), version(p), true)),
     "cm.function.disable": write(200, (tx, org, p) => setFunctionEnabled(tx, org, id(p), version(p), false)),
   };

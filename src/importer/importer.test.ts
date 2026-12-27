@@ -338,8 +338,7 @@ describe("the importer", () => {
     const field = { namespace: "reviews", key: "rating", type: "rating" };
     const value = '{"scale_min":"1.0","scale_max":"5.0","value":"4.67"}';
     await s.ok("POST", "/metafield-definitions", {
-      ...field, ownerType: "PRODUCT", name: "Rating", storefrontAccess: true,
-      validations: [{ name: "scale_min", value: "1" }, { name: "scale_max", value: "5" }],
+      ownerType: "PRODUCT", standardTemplateId: "6", access: { storefront: "PUBLIC_READ" },
     }, 201);
     const jsonl = [
       { id, handle, title: "Rated book", status: "ACTIVE" },

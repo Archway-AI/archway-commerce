@@ -343,6 +343,7 @@ export type CheckoutPageInput = {
 export type CheckoutClient = {
   threeDSecure?: { required: true; challengeOrigin: string; startPath: string };
   methods?: ("card" | "paypal" | "venmo" | "fastlane")[];
+  methodLabels?: Partial<Record<"card" | "paypal" | "venmo", string>>;
   billingAddress?: {
     cardholderName: string; streetAddress: string; extendedAddress: string; locality: string; region: string; postalCode: string; countryCodeAlpha2: string;
   };
@@ -365,6 +366,9 @@ export type CheckoutClient = {
 
 /** The JSON of data-provider-config: exactly these public fields, whatever else a caller's object carries. */
 export const providerConfig = (c: CheckoutClient) => ({ provider: c.provider, live: c.live, locale: c.locale, handle: c.handle, grantPath: c.grantPath, ...(c.methods && { methods: c.methods }),
+  ...(c.provider === "braintree" && c.methodLabels && { methodLabels: {
+    card: c.methodLabels.card, paypal: c.methodLabels.paypal, venmo: c.methodLabels.venmo,
+  } }),
   ...(c.provider === "braintree" && c.threeDSecure && { threeDSecure: c.threeDSecure }),
   ...(c.provider === "braintree" && (c.threeDSecure || c.methods?.includes("fastlane")) && c.billingAddress ? { billingAddress: c.billingAddress } : {}),
   ...(c.provider === "adyen" && c.clientKey ? { clientKey: c.clientKey, environment: c.live ? "live" : "test" } : {}) });
@@ -493,7 +497,13 @@ ${tipping.tippingPresets.map(bps => `<button class="button secondary" formnovali
 ${tipping.tippingCustomEnabled ? `<label class="field">Custom tip (${esc(c.currency)}, up to ${tipping.tippingMaxBps / 100}%)<input name="amount" inputmode="decimal" data-digits="${digits}" pattern="[0-9]+${digits ? `([.,][0-9]{1,${digits}})?` : ""}" maxlength="16" required><input type="hidden" name="minor"></label>
 <button class="button secondary" name="bps" value="custom">Apply tip</button>` : ""}</fieldset></form>` : "";
   const appearance = theme?.style ? ` data-stripe-appearance="${esc(JSON.stringify(theme.stripeAppearance))}"` : "";
-  const body = `<div class="layout${compact ? " compact" : ""}" id="checkout-root"${c.landedCostMode === "ddp" ? ` data-ddp="1"` : ""}${appearance}${marketing}${fakeStripe ? ` data-stripe-src="${ASSET_PATH}/fake-stripe.js"` : ""}${stripeAccount ? ` data-stripe-account="${esc(stripeAccount)}"` : ""} data-publishable-key="${esc(publishableKey)}" data-client-secret="${esc(clientSecret)}" data-session-id="${esc(sessionId)}"${c.successUrl ? ` data-success-url="${esc(c.successUrl)}"` : ""}${clientAttributes(client)}${fraudDevice ? ` data-fraud-session="${esc(fraudDevice.sessionId)}"` : ""} data-gift-card="${hasTender ? "1" : "0"}"${c.mode === "subscription" ? ` data-subscription="1"` : ""} data-shipping="${collectAddress ? "1" : "0"}" data-phone="${esc(c.shippingPhone)}" data-currency="${esc(c.currency)}" data-analytics="${esc(JSON.stringify(analytics))}"${assumeConsent ? ` data-assume-consent="1"` : ""}${consentMode === "opt_out" ? ` data-consent-mode="opt_out"` : ""}${addressElement ? ` data-address-autocomplete="1"` : ""}${withPixels ? ` data-pixels="${esc(JSON.stringify(withPixels))}"` : ""}>
+  const visible = (placement: "ACCELERATED_CHECKOUT" | "PAYMENT_METHOD") =>
+    c.paymentMethods?.filter(method => method.placements?.includes(placement)).map(method => method.key).join(",");
+  // Send only the method identifiers for this placement. Never expose run inputs or registration settings.
+  const methodOrder = c.paymentCatalog !== "provider" || !c.paymentMethods ? "" : client?.provider === "adyen"
+    ? ` data-dropin-methods="${esc(visible("PAYMENT_METHOD") ?? "")}"`
+    : !client || client.provider === "stripe" ? ` data-express-wallets="${esc(visible("ACCELERATED_CHECKOUT") ?? "")}"` : "";
+  const body = `<div class="layout${compact ? " compact" : ""}" id="checkout-root"${methodOrder}${c.landedCostMode === "ddp" ? ` data-ddp="1"` : ""}${appearance}${marketing}${fakeStripe ? ` data-stripe-src="${ASSET_PATH}/fake-stripe.js"` : ""}${stripeAccount ? ` data-stripe-account="${esc(stripeAccount)}"` : ""} data-publishable-key="${esc(publishableKey)}" data-client-secret="${esc(clientSecret)}" data-session-id="${esc(sessionId)}"${c.successUrl ? ` data-success-url="${esc(c.successUrl)}"` : ""}${clientAttributes(client)}${fraudDevice ? ` data-fraud-session="${esc(fraudDevice.sessionId)}"` : ""} data-gift-card="${hasTender ? "1" : "0"}"${c.mode === "subscription" ? ` data-subscription="1"` : ""} data-shipping="${collectAddress ? "1" : "0"}" data-phone="${esc(c.shippingPhone)}" data-currency="${esc(c.currency)}" data-analytics="${esc(JSON.stringify(analytics))}"${assumeConsent ? ` data-assume-consent="1"` : ""}${consentMode === "opt_out" ? ` data-consent-mode="opt_out"` : ""}${addressElement ? ` data-address-autocomplete="1"` : ""}${withPixels ? ` data-pixels="${esc(JSON.stringify(withPixels))}"` : ""}>
 ${header}<main id="main" class="form-col">
 ${tipForm}<form id="checkout-form" novalidate aria-label="Checkout">
 ${blocks?.html.before_express_checkout ?? ""}<section class="step" id="express" data-archway-slot="express-pay" aria-labelledby="express-h" hidden><h2 id="express-h"${compact ? "" : ` class="sr-only"`}>Express checkout</h2>${offer ? `<p class="renewal">${offer.terms}</p>` : ""}<div id="express-element" class="slot"></div><p class="or"><span>${compact ? "OR" : "or pay another way"}</span></p></section>

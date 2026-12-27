@@ -7,6 +7,7 @@
 // draft lines) sends derivedLegacyId, the number Admin GraphQL gives as its legacyResourceId; `admin_graphql_api_id` is the gid GraphQL gives the
 // same record. A derived id can pass 2^53, and a JSON number past it loses its last digits (Number() here, JSON.parse at the receiver).
 // Money is Shopify's REST decimal string with two places ("10.00").
+import type { LandedCostLineSnapshot } from "../../landed-cost/port.ts";
 import { shippingLinesOfOrder } from "../../orders/shipping-lines.ts";
 import { publicCartToken, shopperCheckoutId } from "../../cart/public-token.ts";
 import { and, asc, eq, inArray } from "drizzle-orm";
@@ -20,6 +21,7 @@ import type { OrderEditChange } from "../../db/schema.ts";
 import { fractionDigits, gid } from "../../format.ts";
 import { allocateByWeight } from "../../money/allocate.ts";
 import { negateMinor, positiveMinor, subtractMinor, sumMinor } from "../../money/money.ts";
+import { paymentGatewayNames, termsTemplates } from "../../orders/payment-details.ts";
 import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotals, orderSubtotals, refundedTax } from "../../orders/edit.ts";
 import { draftGrossAmounts } from "../../money/draft.ts";
 import { linePrice, listedWithTax, orderPrices, pricesHoldTax, shownTaxesIncluded, shopifyFulfillment, shopifyTotalMinor, shopifyTransactionAmount, statedBeyondPaid } from "../../orders/imported-refunds.ts";
@@ -47,8 +49,8 @@ type DisputeRow = typeof disputes.$inferSelect;
 type VariantInfo = { legacyId: bigint; weightGrams: number | null; taxable: boolean; inventoryTracked: boolean; hsCode: string | null; countryOfOrigin: string | null };
 type ProductInfo = { legacyId: bigint; vendor: string; isGiftCard: boolean };
 type Catalog = { variants: Map<string, VariantInfo>; products: Map<string, ProductInfo> };
-type LineDuty = { dutyMinor: bigint; importTaxMinor: bigint };
-type QuoteDutySnapshot = { lineDuties?: Record<string, { dutyMinor: string; importTaxMinor: string }> };
+type LineDuty = { dutyMinor: bigint; importTaxMinor: bigint; customs?: LandedCostLineSnapshot };
+type QuoteDutySnapshot = { lines?: LandedCostLineSnapshot[]; lineDuties?: Record<string, { dutyMinor: string; importTaxMinor: string }> };
 
 // ---- formats ----------------------------------------------------------------------------------
 
@@ -72,7 +74,7 @@ const restMoney = ({ amount, currencyCode }: { amount: string; currencyCode: str
 const restMoneySet = ({ shopMoney, presentmentMoney }: ReturnType<OrderMoney>): MoneySet =>
   ({ shop_money: restMoney(shopMoney), presentment_money: restMoney(presentmentMoney) });
 
-const orderMoneySet = (order: OrderRow): OrderMoneySet => {
+export const orderMoneySet = (order: OrderRow): OrderMoneySet => {
   const money = orderMoney(order);
   return (minor, shopMinor) => restMoneySet(money(minor, shopMinor));
 };
@@ -158,18 +160,20 @@ async function readOrderData(ctx: OrgReads, order: OrderRow) {
   const catalog = await catalogOf(ctx, states.map((s) => s.line.variantId), states.map((s) => s.line.productId));
   const currency = lower(order.currency);
   const groups = refundGroups(rRows, rLines, plans, txs);
-  const returns = await returnRefundsOf(ctx, order.id, rRows, plans);
+  const { allocations: returns } = await returnRefundsOf(ctx, order.id, rRows, plans);
   const lines = states.map((s) => s.line);
-  const snapshotDuties = (quoteRows[0]?.lineSnapshot as QuoteDutySnapshot | undefined)?.lineDuties ?? {};
+  const snapshot = quoteRows[0]?.lineSnapshot as QuoteDutySnapshot | undefined;
   const lineDuties = new Map<string, LineDuty>();
   if (order.landedCostMode === "ddp") {
+    const customs = new Map(snapshot?.lines?.map(line => [line.lineId, line]));
     for (const s of states) {
       const quoteLineId = s.line.requiresShipping ? s.line.taxReference ?? s.line.id : null;
-      const entry = quoteLineId ? snapshotDuties[quoteLineId] : undefined;
+      if (!quoteLineId) continue;
+      const entry = snapshot?.lineDuties?.[quoteLineId];
       if (!entry) continue;
       const dutyMinor = BigInt(entry.dutyMinor);
       const importTaxMinor = BigInt(entry.importTaxMinor);
-      if (dutyMinor > 0n || importTaxMinor > 0n) lineDuties.set(s.line.id, { dutyMinor, importTaxMinor });
+      if (dutyMinor > 0n || importTaxMinor > 0n) lineDuties.set(s.line.id, { dutyMinor, importTaxMinor, customs: customs.get(quoteLineId) });
     }
   }
   const shopLinePrices = shopOrderLines(order, lines);
@@ -265,8 +269,8 @@ function lineItem(d: OrderData, s: LineState, quantity: number, lineApplication:
   const dutySet = duty ? d.money(duty.dutyMinor) : null;
   const duties = duty && dutySet ? [{
     id: derivedId(`duty:${l.id}`),
-    harmonized_system_code: v?.hsCode ?? null,
-    country_code_of_origin: v?.countryOfOrigin ?? null,
+    harmonized_system_code: duty.customs ? duty.customs.hsCode : v?.hsCode ?? null,
+    country_code_of_origin: duty.customs ? duty.customs.countryOfOrigin : v?.countryOfOrigin ?? null,
     shop_money: dutySet.shop_money,
     presentment_money: dutySet.presentment_money,
     tax_lines: taxLines(duty.importTaxMinor, cur, d.money(duty.importTaxMinor), "Import tax"),
@@ -413,7 +417,9 @@ function orderResource(d: OrderData, cartToken: string | null) {
   const currentTax = now?.taxMinor ?? positiveMinor(subtractMinor(o.taxMinor, refundedTax(o, d.refunds, d.refundLines)));
   const applications = discountApplications(d);
   const lineApplication = applications.findIndex((a) => a.target_type === "line_item");
-  const gateways = [...new Set(d.transactions.filter((t) => t.kind !== "refund" && t.kind !== "void" && t.kind !== "dispute").map((t) => t.provider))];
+  const gateways = paymentGatewayNames(d.transactions);
+  const terms = o.manualPaymentTerms;
+  const template = terms && termsTemplates.find(t => t.id === terms.templateId);
   const method = o.shippingMethod as { title?: string } | null;
   const shown = orderPrices(o, d.states.map((s) => s.line));
   const shipping = money(shown.shippingMinor, shown.shippingMinor === o.shippingMinor ? o.shopShippingMinor : null);
@@ -492,7 +498,15 @@ function orderResource(d: OrderData, cartToken: string | null) {
     updated_at: iso(o.updatedAt), user_id: null, billing_address: restAddress(o.billingAddress), customer: customerResource(d.owner, cur),
     discount_applications: applications, fulfillments: d.fulfillments.map((f) => fulfillmentResource(d, f)),
     line_items: lineItems,
-    payment_terms: null, // Archway sells on no payment terms
+    payment_terms: terms && template ? {
+      id: derivedId(terms.id), payment_terms_name: template.name, payment_terms_type: template.type.toLowerCase(),
+      due_in_days: template.days, created_at: terms.createdAt, updated_at: terms.updatedAt, can_pay_early: true,
+      payment_schedules: [{
+        id: derivedId(terms.id), payment_terms_id: derivedId(terms.id), reference_id: Number(o.legacyId), reference_type: "Order",
+        issued_at: terms.issuedAt, due_at: terms.dueAt, completed_at: terms.completedAt, amount: price(current, o.currency),
+        currency: o.currency, created_at: terms.createdAt, updated_at: terms.updatedAt,
+      }],
+    } : null,
     refunds: d.refundGroups.filter((g) => g.rows.some((r) => r.status === "succeeded")).map((g) => refundResource(d, g)), shipping_address: restAddress(o.shippingAddress),
     shipping_lines: shippingLinesOf(d, shippingLine, shown.shippingMinor, charged),
     returns: [], // returns go out on their own topics

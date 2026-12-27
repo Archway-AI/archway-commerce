@@ -11,13 +11,16 @@ import type { MockShop } from "../content/test-support.ts";
 import { EVENT_CATALOGUE } from "../events/catalogue.ts";
 import { ACTIONS } from "../governance/actions.ts";
 import { buildExecutors } from "../governance/executors.ts";
-import { DEFAULT_RULES } from "../governance/policy.ts";
+import { DEFAULT_RULES, ruleFor } from "../governance/policy.ts";
 import { setLogSink } from "../ops/log.ts";
 import { settleWebhookDeliveries } from "../events/webhooks.ts";
 import { topicNeeds } from "../apps/scopes.ts";
 
 type Json = Record<string, any>;
-const ACTION_LEVELS = { "cm.inventory_shipment.create": 2, "cm.inventory_shipment.ship": 2, "cm.inventory_shipment.receive": 2 } as const;
+const ACTION_LEVELS = {
+  "cm.inventory_shipment.create_in_transit": 2, "cm.inventory_shipment.update": 2, "cm.inventory_shipment.delete": 1,
+  "cm.inventory_shipment.create": 2, "cm.inventory_shipment.ship": 2, "cm.inventory_shipment.receive": 2,
+} as const;
 
 describe("inventory shipments", () => {
   let w: World;
@@ -59,14 +62,22 @@ describe("inventory shipments", () => {
   });
   after(async () => { await w.t.drop(); restoreLog(); });
 
-  test("the shipment actions are registered at level 2, move no money, have executors, and their topics are in the catalogue", () => {
+  test("immediate dispatch requires both creation and shipping approvals", () => {
+    const rules = {
+      ...DEFAULT_RULES, "cm.inventory_shipment.create": { level: 1 as const },
+      "cm.inventory_shipment.ship": { level: 2 as const, twoPeople: true },
+    };
+    assert.deepEqual(ruleFor(rules, "cm.inventory_shipment.create_in_transit", {}), { level: 1, twoPeople: true });
+  });
+
+  test("the shipment actions have explicit policies, move no money, have executors, and their topics are in the catalogue", () => {
     const executors = buildExecutors({});
     for (const [name, level] of Object.entries(ACTION_LEVELS) as [keyof typeof ACTIONS, number][]) {
       assert.equal(ACTIONS[name].movesMoney, false, name);
       assert.equal(DEFAULT_RULES[name].level, level, name);
       assert.equal(typeof executors[name], "function", name);
     }
-    for (const topic of ["inventory_shipments/create", "inventory_shipments/update", "inventory_shipments/receive"]) assert.ok(topic in EVENT_CATALOGUE, topic);
+    for (const topic of ["inventory_shipments/create", "inventory_shipments/update", "inventory_shipments/receive", "inventory_shipments/delete"]) assert.ok(topic in EVENT_CATALOGUE, topic);
   });
 
   describe("a transfer carried by two shipments", () => {
@@ -253,7 +264,7 @@ describe("inventory shipment webhooks", () => {
   after(async () => { await settleWebhookDeliveries(); await s.dropAll(); });
 
   test("an app with read_inventory_shipments subscribes to inventory_shipments/create; one without it is refused", async () => {
-    for (const topic of ["inventory_shipments/create", "inventory_shipments/update", "inventory_shipments/receive"]) {
+    for (const topic of ["inventory_shipments/create", "inventory_shipments/update", "inventory_shipments/receive", "inventory_shipments/delete"]) {
       assert.deepEqual(topicNeeds(topic), ["read_inventory_shipments", "read_inventory_shipments_received_items"], topic);
     }
     const rest = async (token: string, topic: string) => {

@@ -21,6 +21,7 @@ type MissingOrdersAndFinance = CompleteAreas<Omit<AreaNeeds, "orders" | "finance
 
 /** MQ6's topics an app may subscribe to, and the scope that opens each. */
 const MQ6_APP_TOPICS: Record<string, string> = {
+  "markets_backup_region/update": "read_markets",
   "markets/create": "read_markets", "markets/update": "read_markets", "markets/delete": "read_markets", "exchange_rates/update": "read_markets",
   "imports/start": "read_products", "imports/progress": "read_products", "imports/complete": "read_orders", "imports/fail": "read_customers", "imports/queue": "read_products",
   "orders/risk_assessment_changed": "read_orders", "orders/edited": "read_orders",

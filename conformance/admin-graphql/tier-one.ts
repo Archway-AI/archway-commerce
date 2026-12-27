@@ -21,7 +21,7 @@ const operations = {
     }
   }`,
   metafieldsSet: `mutation($metafields: [MetafieldsSetInput!]!) {
-    metafieldsSet(metafields: $metafields) { metafields { id namespace key value } userErrors { field code message } }
+    metafieldsSet(metafields: $metafields) { metafields { id namespace key value compareDigest } userErrors { field code message } }
   }`,
   fulfillmentOrderHold: `mutation($id: ID!, $hold: FulfillmentOrderHoldInput!) {
     fulfillmentOrderHold(id: $id, fulfillmentHold: $hold) {
@@ -168,7 +168,7 @@ export async function tierOneChecks(check: Check, { owner, writer, reader, forei
 
   await check("mutation discountCodeBasicCreate", async () => {
     const basicCodeDiscount = {
-      title: "Tier One discount", code: "TIERONE", startsAt: "2026-01-01T00:00:00Z",
+      title: "Tier One discount", code: "TIERONE", tags: ["Launch"], startsAt: "2026-01-01T00:00:00Z",
       customerGets: { value: { percentage: 0.2 }, items: { all: true } },
     };
     const variables = { basicCodeDiscount };
@@ -178,7 +178,7 @@ export async function tierOneChecks(check: Check, { owner, writer, reader, forei
     assert.equal(pending.data.discountCodeBasicCreate.userErrors[0].code, "PENDING_APPROVAL");
     const payload = await run("discountCodeBasicCreate", {
       variables,
-      invalid: { variables: { basicCodeDiscount: { ...basicCodeDiscount, tags: ["unsupported"] } }, field: ["basicCodeDiscount", "tags"] },
+      invalid: { variables: { basicCodeDiscount: { ...basicCodeDiscount, tags: ["invalid,tag"] } }, field: ["basicCodeDiscount", "tags"] },
       foreign: {
         variables: { basicCodeDiscount: {
           ...basicCodeDiscount, customerGets: {
@@ -196,6 +196,7 @@ export async function tierOneChecks(check: Check, { owner, writer, reader, forei
         codeDiscount {
           ... on DiscountCodeBasic {
             title
+            tags
             codes(first: 1) { nodes { code } }
             customerGets { value { ... on DiscountPercentage { percentage } } }
           }
@@ -206,6 +207,7 @@ export async function tierOneChecks(check: Check, { owner, writer, reader, forei
       id,
       codeDiscount: {
         title: basicCodeDiscount.title,
+        tags: basicCodeDiscount.tags,
         codes: { nodes: [{ code: "TIERONE" }] },
         customerGets: { value: { percentage: 0.2 } },
       },
@@ -216,16 +218,32 @@ export async function tierOneChecks(check: Check, { owner, writer, reader, forei
   await check("mutation metafieldsSet", async () => {
     const field = { ownerId: ids.product, namespace: "custom", key: "material", type: "single_line_text_field", value: "linen" };
     const read = async (key: string) => (await query(`query($id: ID!, $key: String!) {
-      product(id: $id) { metafield(namespace: "custom", key: $key) { id namespace key value } }
+      product(id: $id) { metafield(namespace: "custom", key: $key) { id namespace key value compareDigest } }
     }`, { id: ids.product, key })).product.metafield;
     const payload = await run("metafieldsSet", {
-      variables: { metafields: [field] },
-      invalid: { variables: { metafields: [{ ...field, compareDigest: null }] }, field: ["metafields", "0", "compareDigest"] },
+      variables: { metafields: [{ ...field, compareDigest: null }] },
+      invalid: { variables: { metafields: [{ ...field, compareDigest: "invalid" }] }, field: ["metafields", "0", "compareDigest"] },
       foreign: { variables: { metafields: [{ ...field, ownerId: foreign.product }] }, field: ["metafields", "0", "ownerId"] },
       topic: "products/update",
     });
-    assert.deepEqual(await read(field.key), { id: payload.metafields[0].id, namespace: "custom", key: "material", value: "linen" });
+    const { id, compareDigest } = payload.metafields[0];
+    assert.match(compareDigest, /^[0-9a-f]{64}$/);
+    assert.deepEqual(await read(field.key), { id, namespace: "custom", key: "material", value: "linen", compareDigest });
+    const changed = await writer.request(operations.metafieldsSet, {
+      variables: { metafields: [{ ...field, value: "cotton", compareDigest }] },
+    });
+    assert.equal(changed.errors, undefined);
+    assert.deepEqual(changed.data.metafieldsSet.userErrors, []);
+    const updated = await read(field.key);
+    assert.equal(updated.id, id);
+    assert.equal(updated.value, "cotton");
+    assert.notEqual(updated.compareDigest, compareDigest);
+    assert.deepEqual(updated, changed.data.metafieldsSet.metafields[0]);
     const before = await countTopic("products/update");
+    for (const stale of [null, compareDigest]) {
+      await failed("metafieldsSet", { metafields: [{ ...field, compareDigest: stale }] }, ["metafields", "0", "compareDigest"]);
+    }
+    assert.deepEqual(await read(field.key), updated);
     const tentative = { ...field, key: "tentative" };
     await failed("metafieldsSet", { metafields: [tentative, tentative] }, ["metafields", "1"]);
     const invalidNumber = { ownerId: ids.product, namespace: "custom", key: "units", value: "ten" };

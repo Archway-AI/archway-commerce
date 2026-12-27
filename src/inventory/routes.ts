@@ -1,9 +1,11 @@
 // Admin routes for inventory operations, under /admin/v1/orgs/:orgId. Each write is one governed action (cm.inventory.*): the planner checks the
 // request and names the action, the executor in executors.ts runs it in one transaction. 4xx bodies carry Shopify's `userErrors` beside `error`.
+import { and, eq } from "drizzle-orm";
+import { inventoryShipments } from "../db/schema.ts";
 import type { Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
 import { uuid, WriteError } from "../admin/input.ts";
-import { adjustInput, moveInput, receiveIncomingInput, shipmentCreateInput, shipmentReceiveInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
+import { activationInput, inventoryItemInput, adjustInput, moveInput, receiveIncomingInput, shipmentCreateInput, shipmentReceiveInput, shipmentUpdateInput, thresholdInput, transferCreateInput, transferReceiveInput, transferUpdateInput } from "./input.ts";
 import { readItems } from "./items.ts";
 import { readAdjustments, readLevels } from "./ops.ts";
 import { readShipments } from "./shipments.ts";
@@ -38,6 +40,12 @@ export function registerInventoryRoutes(app: Hono, kit: AdminKit): void {
   app.delete(`${org}/inventory/waitlist/:id`, write("cm.waitlist.remove", async (_o, _body, c) => ({ id: id(c, "id") })));
 
   // inventoryAdjustQuantities
+  app.post(`${org}/inventory/activate`, write("cm.inventory.activate", async (_o, body) => ({ body: activationInput(body) })));
+  app.patch(`${org}/inventory/items/:inventoryItemId`, write("cm.inventory.item_update", async (_o, input, c) => {
+    const { expectedVersion, ...body } = input;
+    inventoryItemInput(body);
+    return { id: id(c, "inventoryItemId"), expectedVersion: version(c, input), body };
+  }));
   app.post(`${org}/inventory/adjustments`, write("cm.inventory.adjust", async (_o, body) => { adjustInput(body); return { body }; }));
   // inventoryMoveQuantities: stock moves between available and the unavailable states, or between two unavailable states.
   app.post(`${org}/inventory/moves`, write("cm.inventory.move", async (_o, body) => { moveInput(body); return { body }; }));
@@ -75,7 +83,32 @@ export function registerInventoryRoutes(app: Hono, kit: AdminKit): void {
     shipmentCreateInput(body);
     return { id: id(c, "transferId"), body };
   }));
-  app.post(`${org}/inventory/shipments/:shipmentId/ship`, write("cm.inventory_shipment.ship", async (_o, _body, c) => ({ id: id(c, "shipmentId") })));
+  app.post(`${org}/inventory/transfers/:transferId/shipments/in-transit`, write("cm.inventory_shipment.create_in_transit", async (_o, input, c) => {
+    const { expectedVersion, ...body } = input;
+    shipmentCreateInput(body);
+    return { id: id(c, "transferId"), expectedVersion: version(c, input), body };
+  }));
+  app.patch(`${org}/inventory/shipments/:shipmentId`, write("cm.inventory_shipment.update", async (_o, input, c) => {
+    const { expectedVersion, ...body } = input;
+    shipmentUpdateInput(body);
+    return { id: id(c, "shipmentId"), expectedVersion: version(c, input), body };
+  }));
+  app.delete(`${org}/inventory/shipments/:shipmentId`, write("cm.inventory_shipment.delete", async (_o, body, c) => ({
+    id: id(c, "shipmentId"), expectedVersion: version(c, body),
+  })));
+  app.post(`${org}/inventory/shipments/:shipmentId/ship`, write("cm.inventory_shipment.ship", async (orgId, body, c) => {
+    const shipmentId = id(c, "shipmentId");
+    const supplied = optionalVersion(body, c);
+    if (supplied.expectedVersion !== undefined) return { id: shipmentId, ...supplied };
+    const [row] = await kit.db.select({ version: inventoryShipments.version }).from(inventoryShipments)
+      .where(and(eq(inventoryShipments.orgId, orgId), eq(inventoryShipments.id, shipmentId)));
+    if (!row) throw new WriteError(404, "Shipment not found");
+    return { id: shipmentId, plannedVersion: row.version };
+  }, {
+    action: "cm.inventory_shipment.ship",
+    matches: (stored, body, c) => stored.id === id(c, "shipmentId") && !stored.graphqlDigest &&
+      stored.expectedVersion === optionalVersion(body, c).expectedVersion,
+  }));
   app.post(`${org}/inventory/shipments/:shipmentId/receive`, write("cm.inventory_shipment.receive", async (_o, body, c) => {
     shipmentReceiveInput(body);
     return { id: id(c, "shipmentId"), body };

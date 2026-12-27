@@ -1,4 +1,4 @@
-import { storefrontCountryCodes } from "../schema.ts";
+import { storefrontCountryCodes } from "../storefront-schema.ts";
 import { userError, WriteError } from "../admin/input.ts";
 import { metafieldInput } from "../content/data.ts";
 

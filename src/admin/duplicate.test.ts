@@ -2,16 +2,29 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
+import { sql } from "drizzle-orm";
 import { world } from "../bundles/test-support.ts";
 import type { World } from "../bundles/test-support.ts";
+import { collectionDuplicateInput, duplicateCollection } from "../catalog/collection-duplicate.ts";
 import { seedShop } from "../checkout/test-support.ts";
 import { checkInvariants, formatViolations } from "../checkout/invariants.ts";
+import { createMetafieldDefinition, metafieldDefinitionInput, setMetafields, updateMetafieldDefinition } from "../content/data.ts";
+import { withTx, type Tx } from "../db/client.ts";
 import { ACTIONS } from "../governance/actions.ts";
 import { buildExecutors } from "../governance/executors.ts";
 import { DEFAULT_RULES } from "../governance/policy.ts";
 import { setLogSink } from "../ops/log.ts";
 
 type Json = Record<string, any>;
+
+async function waitForCopy(tx: Tx) {
+  const deadline = Date.now() + 3000;
+  while (!(await tx.execute(sql`select 1 from pg_locks where not granted and locktype = 'advisory'
+    and pg_backend_pid() = any(pg_blocking_pids(pid))`)).rowCount) {
+    assert.ok(Date.now() < deadline, "the copy did not wait for the definition's value lock");
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
 
 describe("product duplicate", () => {
   let w: World;
@@ -103,6 +116,52 @@ describe("product duplicate", () => {
     assert.equal(original.length, 1);
     assert.notEqual(original[0].id, onProduct[0].id);
     assert.notEqual(original[0].legacyId, onProduct[0].legacyId);
+  });
+
+  for (const ownerType of ["PRODUCT", "PRODUCTVARIANT"] as const) {
+    test(`a copy waits for ${ownerType} standard activation and re-reads the remaining values`, async () => {
+      const product = await w.product("Race", "race-" + ownerType.toLowerCase(), { priceMinor: 100 });
+      const ownerId = ownerType === "PRODUCT" ? product.productId : product.variants[0].id;
+      const base = { ownerType, ownerId, type: "single_line_text_field" };
+      const subtitle = { ...base, namespace: "descriptors", key: "subtitle", value: "Limited edition" };
+      const colour = { ...base, namespace: "specs", key: "colour", value: "red" };
+      assert.equal((await w.api("PUT", "/metafields", { metafields: [colour, subtitle] })).status, 200);
+      let pending!: ReturnType<typeof duplicate>;
+      await withTx(w.t.db, async tx => {
+        await createMetafieldDefinition(tx, w.shop.orgId, { ownerType, standardTemplateId: "1", uniqueValues: true });
+        pending = duplicate(product.productId, { newTitle: "Copy" });
+        await waitForCopy(tx);
+        await setMetafields(tx, w.shop.orgId, [{ ...colour, value: "blue" }]);
+      });
+      const copy = await pending;
+      assert.equal(copy.status, 201, JSON.stringify(copy.body));
+      const id = copy.body.newProduct.id;
+      const copiedOwner = ownerType === "PRODUCT" ? id : (await variantsOf(id))[0].id;
+      assert.deepEqual(await one("select key,value from base.cm__metafields where org_id=$1 and owner_id=$2", [copiedOwner]),
+        [{ key: "colour", value: "blue" }]);
+    });
+  }
+
+  test("a collection copy waits for a merchant field to become unique and still copies ordinary fields", async () => {
+    const orgId = w.shop.orgId;
+    const source = await w.api("POST", "/collections", { title: "Winter", handle: "winter" });
+    assert.equal(source.status, 201);
+    const base = { ownerType: "COLLECTION", namespace: "specs", type: "single_line_text_field" };
+    const definition = await w.api("POST", "/metafield-definitions", { ...base, key: "serial" });
+    assert.equal(definition.status, 201);
+    const metafields = ["serial", "season"].map(key => ({ ...base, ownerId: source.body.id, key, value: "Winter" }));
+    assert.equal((await w.api("PUT", "/metafields", { metafields })).status, 200);
+    let pending!: ReturnType<typeof duplicateCollection>;
+    await withTx(w.t.db, async tx => {
+      await updateMetafieldDefinition(tx, orgId, definition.body.id, definition.body.version,
+        metafieldDefinitionInput({ capabilities: { uniqueValues: { enabled: true } } }));
+      pending = withTx(w.t.db, other => duplicateCollection(other, orgId, source.body.id, source.body.version,
+        collectionDuplicateInput({ newTitle: "Winter copy" })));
+      await waitForCopy(tx);
+    });
+    const copy = await pending;
+    assert.deepEqual(await one("select key,value from base.cm__metafields where org_id=$1 and owner_id=$2", [copy.id]),
+      [{ key: "season", value: "Winter" }]);
   });
 
   test("includeImages copies the media in order and points each variant at its own copy", async () => {

@@ -201,7 +201,12 @@ async function governedOnce(rt: GovRuntime, input: { action: ActionName; params:
   requireStaffScopes(input.actor, input.action, input.params);
   if (needsOwner(input.action, input.actor)) throw new GovernanceError(403, "owner_only", OWNER_ONCE_MESSAGE);
   if (!rt.executors[input.action]) throw new GovernanceError(503, "no_executor", `${input.action} cannot run on this server`);
-  return progress(rt, await rt.gov.submit(input), input.actor);
+  const request = await rt.gov.submit(input);
+  // A shop-wide key collision must never let an app run or replay a different caller's request.
+  if ((input.actor.app || request.requester.app) && request.requester.id !== input.actor.id) {
+    throw new GovernanceError(409, "idempotency_conflict", "that idempotency key was already used by another requester");
+  }
+  return progress(rt, request, input.actor);
 }
 
 /** governed, bound to the org it acts for (db/org-scope.ts). */

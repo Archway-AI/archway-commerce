@@ -37,10 +37,10 @@ export type ExclusionReason =
 /** Tenant tables of src/db/schema.ts that are exported. Each becomes `<name>.ndjson`. */
 export const EXPORT_TABLES = [
   "cm__abandoned_checkout_ops", "cm__agent_checkouts", "cm__agent_payment_attempts", "cm__app_installations", "cm__apps", "cm__articles", "cm__balance_transactions",
-  "cm__back_in_stock_subscriptions", "cm__blogs", "cm__bundle_components", "cm__cart_lines", "cm__carts", "cm__channel_publications", "cm__channels", "cm__checkout_blocks", "cm__checkout_links", "cm__checkout_settings",
+  "cm__back_in_stock_subscriptions", "cm__blogs", "cm__bundle_components", "cm__cart_lines", "cm__cart_transforms", "cm__cart_validations", "cm__carts", "cm__channel_publications", "cm__channels", "cm__checkout_blocks", "cm__checkout_links", "cm__checkout_settings",
   "cm__checkouts", "cm__collection_products", "cm__collections", "cm__consent_records", "cm__custom_pixels", "cm__custom_reports", "cm__customer_account_clients",
   "cm__customer_account_settings", "cm__customer_addresses", "cm__customer_comments", "cm__customer_consents", "cm__customer_emails",
-  "cm__customer_invites", "cm__customer_merges", "cm__customer_payment_methods", "cm__customer_segments", "cm__customers", "cm__digital_assets", "cm__digital_download_grants", "cm__discount_code_use_shards", "cm__discount_codes",
+  "cm__customer_invites", "cm__customer_merges", "cm__customer_payment_methods", "cm__customer_segments", "cm__customers", "cm__delivery_customizations", "cm__digital_assets", "cm__digital_download_grants", "cm__discount_code_use_shards", "cm__discount_codes",
   "cm__discount_redeem_code_bulk_creations", "cm__discount_redeem_codes", "cm__disputes", "cm__domains", "cm__draft_orders",
   "cm__edit_tax_transfers", "cm__email_suppressions", "cm__events", "cm__exchange_rates", "cm__files", "cm__filter_settings", "cm__finance_state", "cm__fraud_accounts", "cm__fraud_evaluations",
   "cm__fulfillment_events", "cm__fulfillment_holds", "cm__fulfillment_lines", "cm__fulfillment_order_lines", "cm__fulfillment_order_moves",
@@ -54,19 +54,20 @@ export const EXPORT_TABLES = [
   "cm__notification_ops_notices", "cm__notification_template_versions", "cm__notification_templates", "cm__order_comments",
   "cm__order_discounts", "cm__order_edit_sessions", "cm__order_edit_tax_payments", "cm__order_edits", "cm__order_gift_cards",
   "cm__order_lines", "cm__order_money_entries", "cm__order_payment_schedules", "cm__order_risk_assessments", "cm__order_shipping_lines", "cm__orders", "cm__packages", "cm__packing_slip_templates",
-  "cm__pages", "cm__payment_accounts", "cm__payment_attempts", "cm__payment_consents", "cm__payment_merchant_accounts",
+  "cm__pages", "cm__payment_accounts", "cm__payment_attempts", "cm__payment_consents", "cm__payment_customizations", "cm__payment_merchant_accounts",
   "cm__payment_routing_fallbacks", "cm__payment_routing_rules",
   "cm__payment_snapshots", "cm__payment_transactions", "cm__payouts", "cm__post_purchase_offers", "cm__privacy_requests", "cm__privacy_settings", "cm__product_option_values",
   "cm__product_options", "cm__product_recommendations", "cm__products", "cm__provider_balance_transactions", "cm__provider_finance_state",
   "cm__provider_payouts", "cm__publish_announcements", "cm__purchase_order_lines", "cm__purchase_orders", "cm__reconcile_findings",
-  "cm__reconcile_runs", "cm__redacted_emails", "cm__refund_lines", "cm__refund_plans", "cm__refunds", "cm__return_exchange_lines",
-  "cm__return_lines", "cm__return_policies", "cm__return_settlements", "cm__returns", "cm__scheduled_prices", "cm__search_boosts", "cm__search_synonyms",
+  "cm__reconcile_runs", "cm__redacted_emails", "cm__refund_lines", "cm__refund_plans", "cm__refunds", "cm__return_dispositions", "cm__return_exchange_lines",
+  "cm__return_lines", "cm__return_policies", "cm__return_settlements", "cm__returns", "cm__reverse_deliveries", "cm__reverse_delivery_lines", "cm__saved_searches",
+  "cm__scheduled_prices", "cm__search_boosts", "cm__search_synonyms",
   "cm__selling_plan_group_products", "cm__selling_plan_group_variants", "cm__selling_plan_groups", "cm__selling_plans",
   "cm__shipping_accounts", "cm__shipping_label_ledger", "cm__shipping_labels", "cm__shipping_profile_products", "cm__shipping_profiles", "cm__shipping_rates", "cm__shipping_zones",
   "cm__shop_counters", "cm__shop_policies", "cm__shop_settings", "cm__shopify_import_records", "cm__shops", "cm__staff_preferences",
   "cm__store_credit_entries", "cm__store_credit_holds", "cm__subscription_billing_attempts", "cm__subscription_contracts", "cm__subscription_cycle_charge_attempts",
   "cm__subscription_cycle_charges", "cm__subscription_discounts", "cm__subscription_drafts", "cm__subscription_skips", "cm__tax_accounts", "cm__tax_overrides",
-  "cm__taxonomy_categories", "cm__translations", "cm__ucp_cart_origins", "cm__ucp_platforms", "cm__url_redirects", "cm__variant_option_values", "cm__variants",
+  "cm__taxonomy_attributes", "cm__taxonomy_categories", "cm__translations", "cm__ucp_cart_origins", "cm__ucp_platforms", "cm__url_redirects", "cm__variant_option_values", "cm__variants",
   "cm__webhook_subscriptions",
 ] as const;
 
@@ -102,6 +103,7 @@ export const EXCLUDED_TABLES: Readonly<Record<string, ExclusionReason>> = {
   cm__gov_outcome_outbox: "delivery_queue",
   cm__provider_events: "provider_payload",
   cm__agent_idempotency: "transient_state",
+  cm__subscription_cycle_batches: "transient_state",
   // Declarative config apply idempotency receipts (db/0901): request fingerprints and replay snapshots for this deployment.
   cm__config_apply_receipts: "transient_state",
   // Provider write coordination (db/0835, db/0836): an operation key, request digest, lease and fence per call to a payment or tax provider.
@@ -129,7 +131,7 @@ export const EXCLUDED_TABLES: Readonly<Record<string, ExclusionReason>> = {
  */
 export const REDACTED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   cm__shops: ["private_storefront_token_sha256", "storefront_token_sha256"],
-  cm__carts: ["key_sha256", "token", "verified_session_id"],
+  cm__carts: ["completion_attempt_sha256", "key_sha256", "token", "verified_session_id"],
   cm__agent_checkouts: ["key_sha256"],
   cm__checkouts: ["checkout_handle", "provider_session_id", "stripe_session_id"],
   cm__customer_payment_methods: ["network_tx_id", "provider_mandate_ref", "provider_payment_method_id", "scheme_ref", "stripe_payment_method_id"],
@@ -155,6 +157,7 @@ export const REDACTED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
 
 /** JSON object columns whose credential keys are removed (flat `a.b` keys and nested paths). Secrets live in cm__shop_secrets; this is defence in depth. */
 export const REDACTED_JSON_KEYS: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
+  cm__refund_plans: { result: ["processedReturn.deliveries"] },
   cm__shop_settings: { settings: [...SECRET_FIELDS].sort() },
 };
 
@@ -168,6 +171,7 @@ export const REDACTED_URL_PARTS: Readonly<Record<string, readonly string[]>> = {
   cm__fulfillment_services: ["callback_url"],
   // A carrier label is fetched from the provider by URL, which can be signed: only its origin leaves.
   cm__shipping_labels: ["label_url"],
+  cm__reverse_deliveries: ["label_url", "tracking_url"],
   cm__webhook_subscriptions: ["callback_url"],
 };
 
@@ -193,6 +197,7 @@ export const CREDENTIAL_LIKE = /secret|token|passw|cipher|private|credential|non
 
 /** Credential-like column names on exported tables that hold no credential, each with what it is. */
 export const REVIEWED_COLUMNS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  cm__order_payment_schedules: { payment_session_expires_at: "expiry timestamp for the redacted payment session" },
   cm__subscription_contracts: { customer_payment_method_id: "Local UUID linking the contract to the exported card summary" },
   cm__fraud_evaluations: { idempotency_key: "Archway's own dedupe key (`post_auth:<order id>` / `pre_auth:<checkout id>`), not a credential" },
   cm__agent_payment_attempts: { provider_key: "the payment provider's name" },

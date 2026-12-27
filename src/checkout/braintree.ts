@@ -13,7 +13,7 @@ import { providerAdapterUrl } from "./asset-names.ts";
 import type { CheckoutClient } from "./checkout-page.ts";
 import { fastlaneDomainsFor, type CheckoutDeps } from "./config.ts";
 import { ensureOrder, settlePayment } from "./orders.ts";
-import { customizedMethods } from "./payment-methods.ts";
+import { braintreeMethods, CHECKOUT_PAYMENT_METHODS } from "./payment-methods.ts";
 import { releaseCheckout } from "./release.ts";
 import { CheckoutRefused, type Created } from "./start.ts";
 import type { CommerceBraintree } from "../payments/braintree-adapter.ts";
@@ -79,24 +79,29 @@ export async function startBraintree(db: Db, deps: CheckoutDeps, checkout: Creat
 }
 
 function paymentPage(token: string, checkout: Created, live: boolean, saved: typeof checkouts.$inferSelect, cards: CardPolicy, fastlane: boolean) {
+  const methods = braintreeMethods(checkout.currency, cards.shopCountry, cards.blocked, checkout.paymentMethods);
   const client: CheckoutClient = {
     provider: "braintree", live, locale: "en", handle: saved.checkoutHandle!,
     grantPath: `/checkouts/cn/${encodeURIComponent(token)}/grant`, adapterSrc: providerAdapterUrl("braintree")!,
-    methods: checkout.currency === "USD" && checkout.shopCountry === "US" ? ["card", "paypal", "venmo"] : ["card", "paypal"],
+    methods,
     cspNonce: randomBytes(24).toString("base64"), amount: fromMinor(checkout.totalMinor, checkout.currency), revision: revisionOf(saved),
   };
-  if (cards.blocked) client.methods = client.methods?.filter(method => method !== "card");
-  client.methods = customizedMethods(client.methods ?? [], checkout.paymentMethods);
-  if (cards.challengeOrigin) client.threeDSecure = {
+  for (const key of methods) {
+    const name = checkout.paymentMethods?.find(method => method.key === key)?.name;
+    if (name && name !== CHECKOUT_PAYMENT_METHODS.find(method => method.key === key)?.name) {
+      (client.methodLabels ??= {})[key] = name;
+    }
+  }
+  if (cards.challengeOrigin && methods.includes("card")) client.threeDSecure = {
     required: true, challengeOrigin: cards.challengeOrigin, startPath: `/checkouts/cn/${encodeURIComponent(token)}/3ds-start`,
   };
-  if (fastlane && !cards.required && !cards.blocked && client.methods.includes("card")) client.methods.push("fastlane");
+  if (fastlane && !cards.required && !cards.blocked && methods.includes("card")) client.methods!.push("fastlane");
   if (client.threeDSecure || client.methods?.includes("fastlane")) {
-    const address = checkout.deliveryAddress;
+    const address = cards.billingAddress ?? checkout.deliveryAddress;
     if (address) client.billingAddress = {
       cardholderName: [address.firstName, address.lastName].filter(Boolean).join(" "),
       streetAddress: address.address1 ?? "", extendedAddress: address.address2 ?? "", locality: address.city ?? "",
-      region: address.provinceCode ?? "", postalCode: address.zip ?? "", countryCodeAlpha2: address.countryCode,
+      region: address.provinceCode ?? cards.billingAddress?.province ?? "", postalCode: address.zip ?? "", countryCodeAlpha2: address.countryCode ?? "",
     };
   }
   return { kind: "payment" as const, client, checkout, sessionId: saved.providerSessionId!, clientSecret: "" };
@@ -125,7 +130,7 @@ export async function walletCheckout(db: Db, deps: CheckoutDeps, token: string, 
   if (!row?.providerSessionId || !row.totalMinor || row.mode !== "payment" || row.taxMode !== "none" || (row.captureMethod === "automatic" && row.giftCardMinor !== 0n)) throw unavailable();
   const checkout: Created = {
     landedCostMode: row.landedCostMode, landedCostMinor: landedMinor(row),
-    kind: "created", giftCardMinor: row.giftCardMinor, captureMethod: row.captureMethod, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
+    kind: "created", ...row.paymentSelection, giftCardMinor: row.giftCardMinor, captureMethod: row.captureMethod, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
     tipMinor: row.tipMinor, subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
     discountCodes: row.discountCodes, shipping: Boolean(row.shippingOptions), offer: row.shippingOptions, shipTo: [],
     taxMode: row.taxMode, mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE",
@@ -139,7 +144,7 @@ export async function claimCheckoutRevision(db: Db, checkout: typeof checkouts.$
   const { orgId, cartId, id, providerSessionId } = checkout;
   if (!providerSessionId) return false;
   return withTx(db, async tx => {
-    const [cart] = await tx.select({ id: carts.id }).from(carts)
+    const [cart] = await tx.select({ id: carts.id, buyerEmail: carts.buyerEmail }).from(carts)
       .where(and(eq(carts.orgId, orgId), eq(carts.id, cartId), eq(carts.status, "checking_out"), eq(carts.version, checkout.cartVersion + 1))).for("update");
     if (!cart) return false;
     const [row] = await tx.update(checkouts).set({ version: sql`${checkouts.version} + 1` })
@@ -150,7 +155,8 @@ export async function claimCheckoutRevision(db: Db, checkout: typeof checkouts.$
       .returning({ id: checkouts.id });
     if (!row) return false;
     if (checkout.landedCostMode === "ddp") await verifyPrePaymentLandedCost(tx, orgId, id);
-    await tx.update(carts).set({ buyerEmail: email }).where(and(eq(carts.orgId, orgId), eq(carts.id, cartId)));
+    await tx.update(carts).set({ buyerEmail: email, ...(cart.buyerEmail !== email && { billingAddress: null }) })
+      .where(and(eq(carts.orgId, orgId), eq(carts.id, cartId)));
     return true;
   });
 }

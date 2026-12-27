@@ -2,13 +2,13 @@
 // (cancel, pause, resume, skip: governed actions, run by the executors in executors.ts).
 //
 // The order of work for a change we make is Stripe first, then the database: the Stripe call is made outside any transaction (as everywhere in
-// Commerce, except that a pause, a resume or a new next billing date holds the contract's row across it) and carries the governance request id as its
+// Commerce, except that a pause, a resume, an Admin status update or a new next billing date holds the contract's row across it) and carries the governance request id as its
 // idempotency key, so a retry of the same request makes the same change once. The contract row then follows in one transaction with its outbox event. When Stripe's own
 // event arrives after that it finds the contract already in the state it reports, and changes nothing.
 import { createHash } from "node:crypto";
 import { and, desc, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type Stripe from "stripe";
-import { WriteError } from "../admin/input.ts";
+import { UserError, WriteError } from "../admin/input.ts";
 import { queueContentEvent } from "../content/common.ts";
 import { withTx } from "../db/client.ts";
 import type { Db, Queryable, Tx } from "../db/client.ts";
@@ -39,7 +39,7 @@ export function contractShipping(c: ContractRow, origin?: Pick<typeof cm.orders.
   };
 }
 
-export type ContractAction = "cancel" | "pause" | "resume" | "skip";
+export type ContractAction = "cancel" | "pause" | "resume" | "skip" | "fail";
 
 export function addInterval(from: Date, unit: IntervalUnit, count: number): Date {
   const d = new Date(from.getTime());
@@ -189,15 +189,24 @@ export async function syncContract(tx: Tx, orgId: string, contract: ContractRow,
 // ---- what a customer or staff does to a contract --------------------------------------------------
 
 /** A pause voids the invoices Stripe would make; a skip pauses until just after the next one, which is then voided (impliedPause). */
-const SKIP_RESUME_AFTER_MS = 12 * 3_600_000;
+export const SKIP_RESUME_AFTER_MS = 12 * 3_600_000;
 /** When Stripe's pause for a skip of `skippedAt` ends, to the second. Every version of skipContract has sent this, before db/0281 kept it in a row too. */
 const skipResumesAt = (skippedAt: Date) => new Date(Math.floor((skippedAt.getTime() + SKIP_RESUME_AFTER_MS) / 1000) * 1000);
 /** Stripe refuses a `resumes_at` that is not in its future. A derived one this close is over: the request reaches Stripe later, by Stripe's clock. */
 const RESUMES_AT_MARGIN_MS = 10_000;
 
 /** The contract as the action finds it, with the refusal a caller sees when the action does not apply. `done`: nothing to do (cancelling a cancelled contract). */
-function check(action: ContractAction, c: ContractRow | undefined, customerId: string | null): { done: boolean } {
+function check(action: ContractAction, c: ContractRow | undefined, customerId: string | null, statusUpdate = false): { done: boolean } {
   if (!c || (customerId && c.customerId !== customerId)) throw new WriteError(404, "Subscription contract not found");
+  // Admin GraphQL sets a status. Repeating the current live status is a no-op, but even a second cancel
+  // is refused once terminated. A retry with the original key replays the earlier governance result.
+  if (statusUpdate || action === "fail") {
+    if (c.status === "cancelled" || c.status === "expired") {
+      throw new UserError(409, "A terminated subscription contract cannot change status", { code: "CONTRACT_TERMINATED" });
+    }
+    if ((action === "pause" && c.status === "paused") || (action === "resume" && c.status === "active") ||
+      (action === "fail" && c.status === "failed")) return { done: true };
+  }
   if (action === "cancel") {
     if (c.status === "cancelled" || c.status === "expired") return { done: true };
     return { done: false };
@@ -210,7 +219,7 @@ function check(action: ContractAction, c: ContractRow | undefined, customerId: s
 }
 
 /** `app`: the requesting app, which must own the contract (ownership.ts); undefined for a person, an agent key or a customer. */
-export type ChangeInput = { contractId: string; customerId: string | null; by: string; requestId: string; expectedCycleAt?: string; app?: string; expectedVersion?: number; expectedBillingRevision?: number };
+export type ChangeInput = { contractId: string; customerId: string | null; by: string; requestId: string; statusUpdate?: boolean; expectedCycleAt?: string; app?: string; expectedVersion?: number; expectedBillingRevision?: number };
 type Skip = typeof cm.subscriptionSkips.$inferSelect;
 
 function queueCycleEvent(tx: Tx, c: ContractRow, at: Date, skipped: boolean) {
@@ -316,7 +325,7 @@ async function pauseOrResume(db: Db, stripe: StripePort, orgId: string, action: 
   return withTx(db, async (tx) => {
     const [locked] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, input.contractId))).for("update");
     requireOwner(input.app, locked);
-    check(action, locked, input.customerId);
+    if (check(action, locked, input.customerId, input.statusUpdate).done) return summarize(locked);
     const c = action === "pause" ? await settleStranded(tx, stripe, locked, now) : locked;
     const status = action === "pause" ? "paused" : "active";
     const pause = await pauseOf(tx, c, status, now);
@@ -466,9 +475,12 @@ async function changeMit(tx: Tx, c: ContractRow, action: ContractAction | "expir
   if (action === "expire") {
     if (c.status === "expired") return summarize(c);
     if (c.status === "cancelled") throw new WriteError(409, "This subscription is cancelled");
-  } else if (check(action, c, input.customerId).done) return summarize(c);
+  } else if (check(action, c, input.customerId, input.statusUpdate).done) return summarize(c);
   if ((input.expectedVersion !== undefined && c.version !== input.expectedVersion)
-    || (input.expectedBillingRevision !== undefined && c.billingRevision !== input.expectedBillingRevision)) throw busy();
+    || (input.expectedBillingRevision !== undefined && c.billingRevision !== input.expectedBillingRevision)) {
+    if (action === "fail") throw new WriteError(409, "The subscription has changed since it was selected for failure");
+    throw busy();
+  }
   if (action === "cancel") return summarize(await cancelContractRow(tx, c.orgId, c, now));
   await checkMitEdit(tx, c, action !== "skip");
   if (action === "skip") {
@@ -485,9 +497,10 @@ async function changeMit(tx: Tx, c: ContractRow, action: ContractAction | "expir
   }
   if (action === "resume") await requireMitMethod(tx, c.orgId, c, now);
   const t = cm.subscriptionContracts;
+  const status = { expire: "expired", fail: "failed", pause: "paused", resume: "active" } as const;
   const [row] = await tx.update(t).set({
-    status: action === "expire" ? "expired" : action === "pause" ? "paused" : "active",
-    nextBillingAt: action === "expire" ? null : c.nextBillingAt, pausedAt: action === "pause" ? now : null,
+    status: status[action],
+    nextBillingAt: action === "expire" || action === "fail" ? null : c.nextBillingAt, pausedAt: action === "pause" ? now : null,
     version: c.version + 1, updatedAt: now,
   }).where(and(eq(t.orgId, c.orgId), eq(t.id, c.id))).returning();
   await queueContractEvent(tx, c.orgId, "subscription_contracts/update", row);
@@ -508,28 +521,36 @@ export function changeContract(db: Db, stripe: StripePort | undefined, orgId: st
   return withOrg(orgId, () => changeContractOnce(db, stripe, orgId, action, input, now));
 }
 
-/** Runs one governed contract action. A skip and a cancel change Stripe first, outside a transaction; a pause and a resume hold the lock throughout. */
+/** Admin status updates hold the contract lock across Stripe so ownership cannot change between the check and the call. */
 async function changeContractOnce(db: Db, stripe: StripePort | undefined, orgId: string, action: ContractAction, input: ChangeInput, now = new Date()) {
   const local = await withTx(db, async (tx) => {
     const t = cm.subscriptionContracts;
-    const [c] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, input.contractId), eq(t.billingEngine, "archway_mit"))).for("update");
-    if (c) return changeMit(tx, c, action, input, now);
+    const [c] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, input.contractId),
+      action === "fail" ? undefined : eq(t.billingEngine, "archway_mit"))).for("update");
+    if (c?.billingEngine === "archway_mit") return changeMit(tx, c, action, input, now);
+    if (action === "fail" && c) {
+      requireOwner(input.app, c);
+      if (check(action, c, input.customerId).done) return summarize(c);
+    }
   }, { orgId });
   if (local) return local;
+  if (action === "fail") throw new WriteError(409, "Only merchant-billed subscriptions can be marked failed");
   requireStripeBilling(stripe);
   if (action === "skip") return skipContract(db, stripe, orgId, input, now);
   if (action !== "cancel") return pauseOrResume(db, stripe, orgId, action, input, now);
-  const [seen] = await readContracts(db, orgId, { id: input.contractId });
-  // Before Stripe is asked to cancel, and again under the lock.
-  requireOwner(input.app, seen);
-  if (check(action, seen, input.customerId).done) return summarize(seen);
-  await cancelStripeSubscription(stripe, seen, input.requestId);
+  if (!input.statusUpdate) {
+    const [seen] = await readContracts(db, orgId, { id: input.contractId });
+    requireOwner(input.app, seen);
+    if (check(action, seen, input.customerId).done) return summarize(seen);
+    await cancelStripeSubscription(stripe, seen, input.requestId);
+  }
 
   return withTx(db, async (tx) => {
     const t = cm.subscriptionContracts;
     const [c] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, input.contractId))).for("update");
     requireOwner(input.app, c);
-    if (check(action, c, input.customerId).done) return summarize(c);
+    if (check(action, c, input.customerId, input.statusUpdate).done) return summarize(c);
+    if (input.statusUpdate) await cancelStripeSubscription(stripe, c, input.requestId);
     return summarize(await cancelContractRow(tx, orgId, c, now));
   });
 }
@@ -674,8 +695,10 @@ async function settleDeadUnskip(tx: Tx, c: ContractRow, sub: SubscriptionLike): 
   }
 }
 
+type UnskipInput = { contractId: string; skippedAt: string; requestId: string; app?: string; customerId?: string };
+
 /** unskipContract, bound to the org it acts for (db/org-scope.ts). */
-export function unskipContract(db: Db, stripe: StripePort | undefined, orgId: string, input: { contractId: string; skippedAt: string; requestId: string; app?: string }, now = new Date()) {
+export function unskipContract(db: Db, stripe: StripePort | undefined, orgId: string, input: UnskipInput, now = new Date()) {
   return withOrg(orgId, () => unskipContractOnce(db, stripe, orgId, input, now));
 }
 
@@ -697,9 +720,13 @@ export function unskipContract(db: Db, stripe: StripePort | undefined, orgId: st
  * unskipped there. If the restore fails too, the outcome is unknown: the mark stays and the same request can be run again. The skip's own row stays
  * completed, so a late Stripe event that still shows its pause changes nothing (syncContract).
  */
-async function unskipContractOnce(db: Db, stripe: StripePort | undefined, orgId: string, input: { contractId: string; skippedAt: string; requestId: string; app?: string }, now = new Date()) {
+async function unskipContractOnce(db: Db, stripe: StripePort | undefined, orgId: string, input: UnskipInput, now = new Date()) {
   const skippedAt = new Date(input.skippedAt);
+  function checkCustomer(c: ContractRow | undefined) {
+    if (input.customerId !== undefined && c?.customerId !== input.customerId) throw new WriteError(404, "Subscription contract not found");
+  }
   function refuse(c: ContractRow | undefined): asserts c is ContractRow {
+    checkCustomer(c);
     const why = unskipRefusal(c, skippedAt, now);
     if (why) throw new WriteError(422, why, [{ field: ["billingCycleInput", "selector"], message: why, code: "INVALID" }]);
   }
@@ -712,6 +739,7 @@ async function unskipContractOnce(db: Db, stripe: StripePort | undefined, orgId:
 
   const started = await withTx(db, async (tx) => {
     const c = await lock(tx);
+    checkCustomer(c);
     if (!c) refuse(c);
     if (c.billingEngine === "archway_mit") {
       requireOwner(input.app, c);

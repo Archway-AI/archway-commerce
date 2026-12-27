@@ -34,7 +34,7 @@ cross join lateral (
   select coalesce(sum(rl.credit_tax_minor), 0) as credited
   from base.cm__return_lines rl
   join base.cm__returns r on r.org_id = rl.org_id and r.id = rl.return_id
-  where rl.org_id = ol.org_id and rl.order_line_id = ol.id and r.status <> 'declined'
+  where rl.org_id = ol.org_id and rl.order_line_id = ol.id and r.status not in ('declined', 'canceled')
 ) t
 where t.credited > greatest(ol.tax_minor, coalesce(ol.edited_tax_minor, 0))
 

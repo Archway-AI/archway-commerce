@@ -15,7 +15,7 @@ import { after, before, describe, test } from "node:test";
 import { and, count, eq } from "drizzle-orm";
 import { createApp as createShopApp, installApp } from "../apps/store.ts";
 import { withTx } from "../db/client.ts";
-import { govPolicy, govRequests, sellingPlanGroups, subscriptionContracts } from "../db/schema.ts";
+import { govPolicy, govRequests, outbox, products, sellingPlanGroupProducts, sellingPlanGroups, subscriptionContracts } from "../db/schema.ts";
 import { createKey } from "../governance/keys.ts";
 import { updateGroup } from "../subscriptions/plans.ts";
 import { setLogSink } from "../ops/log.ts";
@@ -32,6 +32,7 @@ describe("selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)", ()
   type App = { id: string; token: string };
   let appA: App;
   let appB: App;
+  let productsOnly: App;
   let reader: App;
   let noRead: App;
   let readOnly: App;
@@ -41,12 +42,12 @@ describe("selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)", ()
   let productGid: string;
 
   const ERRORS = "userErrors { field message code }";
-  const GROUP_FIELDS = `id appId name merchantCode options createdAt productsCount { count } productVariantsCount { count }
+  const GROUP_FIELDS = `id appId name summary merchantCode options createdAt productsCount { count } productVariantsCount { count }
     products(first: 5) { nodes { id } } productVariants(first: 5) { nodes { id } }
     sellingPlans(first: 5) { nodes { id name description options position category
       billingPolicy { ... on SellingPlanRecurringBillingPolicy { interval intervalCount } }
       deliveryPolicy { ... on SellingPlanRecurringDeliveryPolicy { interval intervalCount } }
-      pricingPolicies { ... on SellingPlanFixedPricingPolicy { adjustmentType adjustmentValue {
+      pricingPolicies { ... on SellingPlanRecurringPricingPolicy { afterCycle } ... on SellingPlanPricingPolicyBase { adjustmentType adjustmentValue {
         ... on SellingPlanPricingPolicyPercentageValue { percentage } ... on MoneyV2 { amount currencyCode } } } } } }`;
   const CREATE = `mutation($input: SellingPlanGroupInput!, $resources: SellingPlanGroupResourceInput) {
     sellingPlanGroupCreate(input: $input, resources: $resources) { sellingPlanGroup { ${GROUP_FIELDS} } ${ERRORS} } }`;
@@ -63,11 +64,11 @@ describe("selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)", ()
   const CONTRACT_UPDATE = `mutation($id: ID!) { subscriptionContractUpdate(contractId: $id) { draft { id } ${ERRORS} } }`;
   const DRAFT_UPDATE = `mutation($d: ID!) { subscriptionDraftUpdate(draftId: $d, input: { note: "x" }) { draft { id } ${ERRORS} } }`;
 
-  const post = (document: string, variables: Json, token: string) => w.app.request("/admin/api/2026-10/graphql.json", {
-    method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": token }, body: JSON.stringify({ query: document, variables }),
+  const post = (document: string, variables: Json, token: string, key?: string) => w.app.request("/admin/api/2026-10/graphql.json", {
+    method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": token, ...(key ? { "idempotency-key": key } : {}) }, body: JSON.stringify({ query: document, variables }),
   });
-  const gql = async (document: string, variables: Json, token = ADMIN_TOKEN) => {
-    const res = await post(document, variables, token);
+  const gql = async (document: string, variables: Json, token = ADMIN_TOKEN, key?: string) => {
+    const res = await post(document, variables, token, key);
     assert.equal(res.status, 200);
     const body = (await res.json()) as { data?: any; errors?: unknown[] };
     assert.equal(body.errors, undefined, JSON.stringify(body.errors));
@@ -99,7 +100,8 @@ describe("selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)", ()
     staffKey = (await createKey(w.t.db, { orgId: w.shop.orgId, kind: "person", role: "staff", display: "Sam Staff" })).key;
     agentKey = (await createKey(w.t.db, { orgId: w.shop.orgId, kind: "agent", display: "Ops agent", onBehalfOf: ownerKeyId })).key;
     const subscriptions = ["read_products", "write_purchase_options", "read_purchase_options", "read_own_subscription_contracts", "write_own_subscription_contracts"];
-    appA = await install("Subscriptions A", subscriptions, ownerKeyId);
+    appA = await install("Subscriptions A", [...subscriptions, "write_products"], ownerKeyId);
+    productsOnly = await install("Products only", ["write_products"], ownerKeyId);
     appB = await install("Subscriptions B", subscriptions, ownerKeyId);
     reader = await install("Purchase options reader", ["read_purchase_options"], ownerKeyId);
     noRead = await install("Orders only", ["read_orders"], ownerKeyId);
@@ -131,6 +133,7 @@ describe("selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)", ()
     assert.deepEqual([g.appId, g.name, g.merchantCode, g.options, g.productsCount.count, g.products.nodes.map((n: Json) => n.id)],
       ["my-sub-app", "A box", "A box", ["Delivery every"], 1, [productGid]]);
     const [p] = g.sellingPlans.nodes;
+    assert.equal(g.summary, p.name);
     assert.match(p.id, /^gid:\/\/shopify\/SellingPlan\/\d+$/);
     assert.deepEqual([p.name, p.options, p.category, p.billingPolicy, p.deliveryPolicy, p.pricingPolicies],
       ["A box weekly", ["1 week"], "SUBSCRIPTION", { interval: "WEEK", intervalCount: 1 }, { interval: "WEEK", intervalCount: 1 },
@@ -348,6 +351,75 @@ describe("selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)", ()
     // A null merchantCode or position says nothing and is accepted.
     const plain = (await gql(UPDATE, { id: own.id, input: { name: "A positioned too", merchantCode: null, sellingPlansToUpdate: [{ id: own.sellingPlans.nodes[0].id, position: null }] } }, appA.token)).sellingPlanGroupUpdate;
     assert.deepEqual([plain.userErrors, plain.sellingPlanGroup.merchantCode], [[], "A positioned too"]);
+  });
+
+  test("product and variant membership validates all groups, preserves versions on replay and checks both scopes", async () => {
+    const make = async (name: string) => (await create(appA.token, name, {})).sellingPlanGroupCreate.sellingPlanGroup.id;
+    const ids = [await make("Bundle one"), await make("Bundle two")];
+    const mutation = (name: string, key: string) => `mutation($id: ID!, $ids: [ID!]!) {
+      edit: ${name}(id:$id, sellingPlanGroupIds:$ids) { ${key} { id sellingPlanGroups(first: 50) { nodes { id } } } ${ERRORS} }
+    }`;
+    const join = mutation("productJoinSellingPlanGroups", "product");
+    const product = { id: productGid, ids };
+    const before = await govCount();
+    for (const token of [appB.token, productsOnly.token]) {
+      const denied = await (await post(join, product, token)).json() as Json;
+      assert.equal(denied.errors[0].extensions.code, "ACCESS_DENIED");
+    }
+    const denied = (await gql(join, { ...product, ids: [ids[0], shopGroup.gid] }, appA.token)).edit;
+    assert.equal(denied.userErrors[0].message, NOT_GROUP_OWNER);
+    const missing = (await gql(join, { ...product, ids: [ids[0], "gid://shopify/SellingPlanGroup/99999999"] })).edit;
+    assert.equal(missing.userErrors[0].code, "GROUP_DOES_NOT_EXIST");
+    assert.equal(await govCount(), before);
+    const events = async () => (await w.t.db.select({ n: count() }).from(outbox)
+      .where(and(eq(outbox.orgId, w.shop.orgId), eq(outbox.topic, "selling_plan_groups/update"))))[0].n;
+    const initial = await events();
+    const key = randomUUID();
+    const joined = (await gql(join, product, ADMIN_TOKEN, key)).edit;
+    assert.deepEqual(joined.userErrors, []);
+    const selected = (node: Json) => node.sellingPlanGroups.nodes.filter((g: Json) => ids.includes(g.id)).map((g: Json) => g.id);
+    assert.deepEqual(selected(joined.product), ids);
+    assert.deepEqual((await gql(join, product, ADMIN_TOKEN, key)).edit, joined);
+    assert.deepEqual((await gql(join, product)).edit, joined);
+    assert.equal(await events(), initial + 2);
+    assert.equal((await groupRow(ids[0])).version, 2);
+    const left = (await gql(mutation("productLeaveSellingPlanGroups", "product"), product)).edit;
+    assert.deepEqual(selected(left.product), []);
+    const variant = { id: w.shop.B.gid, ids };
+    const add = (await gql(mutation("productVariantJoinSellingPlanGroups", "productVariant"), variant)).edit;
+    assert.deepEqual(selected(add.productVariant), ids);
+    const remove = (await gql(mutation("productVariantLeaveSellingPlanGroups", "productVariant"), variant)).edit;
+    assert.deepEqual(selected(remove.productVariant), []);
+
+    const pending = (await gql(join, product, appA.token)).edit;
+    assert.equal(pending.userErrors[0].code, "PENDING_APPROVAL");
+    const requestId = /requestId: ([0-9a-f-]{36})/.exec(pending.userErrors[0].message)![1];
+    const old = await groupRow(ids[0]);
+    await gql(UPDATE, { id: ids[1], input: { name: "Changed since review" } });
+    assert.equal((await w.admin(`/approvals/${requestId}/approve`, { note: "ok" }, "POST")).status, 200);
+    const [ledger] = await w.t.db.select().from(govRequests).where(eq(govRequests.id, requestId));
+    assert.equal(ledger.status, "failed");
+    assert.equal((await groupRow(ids[0])).version, old.version);
+  });
+
+  test("product joins cannot make a group too large to edit and roll back other groups", async () => {
+    const make = async (name: string) => (await create(ADMIN_TOKEN, name, {})).sellingPlanGroupCreate.sellingPlanGroup.id;
+    const ids = [await make("Space"), await make("Full")];
+    const [empty, full] = await Promise.all(ids.map(groupRow));
+    const orgId = w.shop.orgId;
+    const fixtures = Array.from({ length: 250 }, (_, i) => ({
+      orgId, id: randomUUID(), legacyId: BigInt(90000 + i), handle: `member-${i}`, title: `Member ${i}`,
+    }));
+    await w.t.db.insert(products).values(fixtures);
+    await w.t.db.insert(sellingPlanGroupProducts).values(fixtures.map(p => ({ orgId, groupId: full.id, productId: p.id })));
+    const join = `mutation($id: ID!, $ids: [ID!]!) {
+      productJoinSellingPlanGroups(id:$id,sellingPlanGroupIds:$ids) { product { id } ${ERRORS} }
+    }`;
+    const result = (await gql(join, { id: productGid, ids })).productJoinSellingPlanGroups;
+    assert.equal(result.product, null);
+    assert.match(result.userErrors[0].message, /250/);
+    assert.equal(await w.t.db.$count(sellingPlanGroupProducts, eq(sellingPlanGroupProducts.groupId, empty.id)), 0);
+    assert.equal(await w.t.db.$count(sellingPlanGroupProducts, eq(sellingPlanGroupProducts.groupId, full.id)), 250);
   });
 
   test("L4: an app's update approved after its group became the shop's is refused by the action under the group's lock", async () => {

@@ -702,6 +702,32 @@ test("0869 isolates segments even before activation and on replay", async (t) =>
     (error: Error) => isPolicyViolation(error.cause));
 });
 
+test("0914 isolates saved searches even before activation and on replay", async (t) => {
+  const admin = await testDatabase("rls_saved_searches");
+  await runActivation(admin.url, "rollback_tenant_rls.sql");
+  const { role, roleDb } = await makeAppRole(t, admin);
+  await admin.pool.query(`grant usage on schema base to ${role}; grant update on base.cm__products to ${role}`);
+  const migration = readFileSync(new URL("../../db/0914_saved_searches.sql", import.meta.url), "utf8");
+  await admin.pool.query(migration);
+  const { orgId } = await seedShop(admin.db);
+  const { orgId: other } = await seedShop(admin.db);
+  const insert = sql`insert into base.cm__saved_searches (org_id, name, resource_type, query)
+    values (${orgId}, 'Winter', 'PRODUCT', 'tag:winter')`;
+  const read = sql`select org_id from base.cm__saved_searches`;
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(insert), { orgId: other }),
+    (error: Error) => isPolicyViolation(error.cause));
+  await withTx(roleDb.db, tx => tx.execute(insert), { orgId });
+  await admin.pool.query(migration);
+  assert.deepEqual((await roleDb.db.execute(read)).rows, []);
+  assert.deepEqual((await withTx(roleDb.db, tx => tx.execute(read), { orgId: other })).rows, []);
+  await withTx(roleDb.db, async tx => {
+    assert.equal((await tx.execute(sql`delete from base.cm__saved_searches`)).rowCount, 0);
+  }, { orgId: other });
+  assert.deepEqual((await withTx(roleDb.db, tx => tx.execute(read), { orgId })).rows, [{ org_id: orgId }]);
+  await assert.rejects(withTx(roleDb.db, tx => tx.execute(sql`update base.cm__saved_searches set org_id = ${other}`), { orgId }),
+    (error: Error) => isPolicyViolation(error.cause));
+});
+
 test("0870 forces managed shipping isolation before activation, preserves it on replay, and keeps the label ledger append-only", async (t) => {
   const admin = await testDatabase("rls_shipping");
   await runActivation(admin.url, "rollback_tenant_rls.sql");

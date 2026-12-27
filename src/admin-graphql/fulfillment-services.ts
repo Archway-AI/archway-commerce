@@ -5,6 +5,7 @@
 import { and, asc, eq, gte, inArray, notInArray } from "drizzle-orm";
 import { UserError } from "../admin/input.ts";
 import { ordersCutoff } from "../apps/guard.ts";
+import { shipmentLocationScope } from "./shipment-scopes.ts";
 import { fulfillmentOrders, fulfillmentServices, locations, orders } from "../db/schema.ts";
 import { shownBody } from "../governance/run.ts";
 import { NOT_SERVICE_APP, ownsRequestTarget } from "../fulfillment/services.ts";
@@ -48,14 +49,14 @@ export function fulfillmentServiceNode(ctx: AdminGraphqlCtx, s: ServiceRow) {
 }
 
 /** The fulfilment order a gid names, with its order, inside the caller's order window. */
-async function targetOrder(ctx: AdminGraphqlCtx, rawId: string) {
+export async function targetOrder(ctx: AdminGraphqlCtx, rawId: string, mode: "read" | "write" | "route" = "write") {
   const id = parseTypedGid(rawId, "FulfillmentOrder");
   if (!id) throw new UserError(400, "Expected a FulfillmentOrder ID", { field: "id" });
   const condition = id.kind === "uuid" ? eq(fulfillmentOrders.id, id.id) : eq(fulfillmentOrders.legacyId, id.legacyId);
   const since = ordersCutoff(ctx.credential);
   const [target] = await ctx.db.select({ order: orders, fulfillmentOrder: fulfillmentOrders }).from(fulfillmentOrders)
     .innerJoin(orders, and(eq(orders.orgId, fulfillmentOrders.orgId), eq(orders.id, fulfillmentOrders.orderId)))
-    .where(and(eq(fulfillmentOrders.orgId, ctx.orgId), condition, since ? gte(orders.createdAt, since) : undefined));
+    .where(and(eq(fulfillmentOrders.orgId, ctx.orgId), condition, shipmentLocationScope(ctx, fulfillmentOrders.locationId, mode), since ? gte(orders.createdAt, since) : undefined));
   if (!target) throw new UserError(404, "Fulfillment order not found", { field: "id", code: "FULFILLMENT_ORDER_NOT_FOUND" });
   return target;
 }
@@ -85,6 +86,9 @@ async function requestMutation(ctx: AdminGraphqlCtx, rawId: string, action: Requ
     ctx.memo.clear();
     return { ...shape(await foNode(ctx, order, fo.id)), userErrors: [] };
   } catch (error) {
+    if (error instanceof UserError && error.status === 404 && ctx.credential.app && !MERCHANT_ACTIONS.has(action)) {
+      return fail([{ field: ["id"], message: NOT_SERVICE_APP, code: "INVALID_FULFILLMENT_ORDER" }]);
+    }
     const errors = mapWriteError(error, ["id"], REQUEST_CODES);
     if (errors) return fail(errors);
     throw error;
@@ -103,7 +107,7 @@ export async function findServiceByGid(ctx: AdminGraphqlCtx, rawId: string): Pro
 /** The fulfilment order a gid names, as a node, inside the caller's order window; null when there is none. */
 export async function findFulfillmentOrderNode(ctx: AdminGraphqlCtx, rawId: string) {
   try {
-    const { order, fulfillmentOrder } = await targetOrder(ctx, rawId);
+    const { order, fulfillmentOrder } = await targetOrder(ctx, rawId, "read");
     return foNode(ctx, order, fulfillmentOrder.id);
   } catch (error) {
     if (error instanceof UserError && error.status === 404) return null;

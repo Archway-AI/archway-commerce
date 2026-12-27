@@ -121,6 +121,8 @@ export const p = alias(cm.products, "p");
 // A collection or page is shown from its publish time on (no time means now). `liveFrom` is that rule for any table with a `published_at` column.
 export const liveFrom = (publishedAt: AnyColumn) => sql`(${publishedAt} is null or ${publishedAt} <= now())`;
 
+const visibleCollection = sql`${liveFrom(cm.collections.publishedAt)} and not ${excludedFromChannel("online_store", cm.collections, false, "collection")}`;
+
 export const visible = (t: { status: AnyColumn; publishedAt: AnyColumn; orgId?: AnyColumn; id?: AnyColumn }, direct = false) =>
   sql`${direct ? sql`${t.status} in ('active', 'unlisted')` : sql`${t.status} = 'active'`} and (${t.publishedAt} is null or ${t.publishedAt} <= now())${
     t.orgId && t.id ? sql` and not ${excludedFromChannel("online_store", { orgId: t.orgId, id: t.id })}` : sql``}`;
@@ -434,7 +436,7 @@ export function filterGroups(orgId: string, filters: ProductFilter[] | null | un
 /** `ownReads` is told how many product lists are about to be read by a statement of their own, and may throw to refuse them. */
 export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: number) => void, country?: string | null) {
   let shopCache: Promise<Shop> | undefined;
-  // Only this request, and only when prices must be resolved for a country.
+  // The first product read includes markets for both explicit countries and backup pricing.
   let markets: Market[] | undefined;
   const market = () => marketOfCountry(db, orgId, country, markets);
 
@@ -509,13 +511,13 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     const wanted = by.handles ?? by.legacyIds ?? by.ids ?? [];
     if (!wanted.length) return [];
     const read = by.handles ? byHandles : by.legacyIds ? byLegacyIds : byIds;
-    const hydrated = hydrate((await read(db, orgId, wanted, !!country && !markets))[0]);
+    const hydrated = hydrate((await read(db, orgId, wanted, !markets))[0]);
     const byKey = new Map(hydrated.map((x) => [by.handles ? x.handle : by.legacyIds ? x.legacyId : x.id, x]));
     return wanted.map((w) => byKey.get(w) ?? null);
   }
 
   async function listingFamily(handle: string): Promise<Product[]> {
-    return hydrate((await byFamily(db, orgId, handle, !!country && !markets))[0]);
+    return hydrate((await byFamily(db, orgId, handle, !markets))[0]);
   }
 
   // Variant uuid -> the product that owns it (not a combined listing that merely shows it).
@@ -789,7 +791,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     const c = cm.collections, cp = cm.collectionProducts;
     const rows = await db.select(getTableColumns(c)).from(c)
       .innerJoin(cp, and(eq(cp.orgId, c.orgId), eq(cp.collectionId, c.id)))
-      .where(and(eq(c.orgId, orgId), eq(cp.productId, productId), liveFrom(c.publishedAt)))
+      .where(and(eq(c.orgId, orgId), eq(cp.productId, productId), visibleCollection))
       .orderBy(asc(c.legacyId));
     return rows.map(toCollection);
   }
@@ -803,7 +805,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
   async function collections(by: { handle?: string; legacyId?: string } = {}): Promise<Collection[]> {
     const c = cm.collections;
     const rows = await db.select().from(c)
-      .where(and(eq(c.orgId, orgId), liveFrom(c.publishedAt), by.handle != null ? eq(c.handle, by.handle) : undefined, by.legacyId != null ? legacyIs(c.legacyId, by.legacyId) : undefined))
+      .where(and(eq(c.orgId, orgId), visibleCollection, by.handle != null ? eq(c.handle, by.handle) : undefined, by.legacyId != null ? legacyIs(c.legacyId, by.legacyId) : undefined))
       .orderBy(asc(c.legacyId));
     return rows.map(toCollection);
   }
@@ -888,7 +890,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     const [row] = await db.select({
       origin: sql<unknown>`${shopSettingsRows.settings}->'urls.storefrontOrigin'`,
       PRODUCT: db.$count(products, and(eq(products.orgId, orgId), visible(products))),
-      COLLECTION: db.$count(collections, and(eq(collections.orgId, orgId), liveFrom(collections.publishedAt))),
+      COLLECTION: db.$count(collections, and(eq(collections.orgId, orgId), visibleCollection)),
       PAGE: db.$count(pages, and(eq(pages.orgId, orgId), publicPage)),
       BLOG: db.$count(blogs, and(eq(blogs.orgId, orgId), publicBlog)),
       ARTICLE: db.$count(sql`${articles} join ${blogs} on ${articleBlogJoin}`, and(eq(articles.orgId, orgId), publicArticle)),

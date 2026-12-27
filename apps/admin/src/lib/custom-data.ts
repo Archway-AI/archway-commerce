@@ -1,19 +1,29 @@
+import type { ResourceScope } from "../../../../src/governance/staff-roles.ts";
+import type { Role } from "./session.ts";
+import { canWrite } from "./staff-roles.ts";
+
 // The custom data screens share owner types, admin labels, URL slugs,
 // metafield type groups and definition shapes.
-export type DefinitionOwner = { type: string; slug: string; label: string; plural: string };
+export type DefinitionOwner = { type: string; slug: string; label: string; plural: string; writeScope: ResourceScope };
 
 /** Resource types that support metafield values, in display order. */
 export const DEFINITION_OWNERS: readonly DefinitionOwner[] = [
-  { type: "PRODUCT", slug: "products", label: "Product", plural: "Products" },
-  { type: "PRODUCTVARIANT", slug: "variants", label: "Variant", plural: "Variants" },
-  { type: "COLLECTION", slug: "collections", label: "Collection", plural: "Collections" },
-  { type: "CUSTOMER", slug: "customers", label: "Customer", plural: "Customers" },
-  { type: "LOCATION", slug: "locations", label: "Location", plural: "Locations" },
-  { type: "PAGE", slug: "pages", label: "Page", plural: "Pages" },
-  { type: "BLOG", slug: "blogs", label: "Blog", plural: "Blogs" },
-  { type: "ARTICLE", slug: "blog-posts", label: "Blog post", plural: "Blog posts" },
-  { type: "SHOP", slug: "shop", label: "Shop", plural: "Shop" },
+  { type: "PRODUCT", slug: "products", label: "Product", plural: "Products", writeScope: "write_products" },
+  { type: "PRODUCTVARIANT", slug: "variants", label: "Variant", plural: "Variants", writeScope: "write_products" },
+  { type: "COLLECTION", slug: "collections", label: "Collection", plural: "Collections", writeScope: "write_products" },
+  { type: "CUSTOMER", slug: "customers", label: "Customer", plural: "Customers", writeScope: "write_customers" },
+  { type: "LOCATION", slug: "locations", label: "Location", plural: "Locations", writeScope: "write_settings" },
+  { type: "PAGE", slug: "pages", label: "Page", plural: "Pages", writeScope: "write_content" },
+  { type: "BLOG", slug: "blogs", label: "Blog", plural: "Blogs", writeScope: "write_content" },
+  { type: "ARTICLE", slug: "blog-posts", label: "Blog post", plural: "Blog posts", writeScope: "write_content" },
+  { type: "SHOP", slug: "shop", label: "Shop", plural: "Shop", writeScope: "write_settings" },
 ];
+
+/** Creates and custom edits send ownerType. Access-only edits, deletes and pin actions use the settings grant. */
+export function canWriteOwnerDefinition(role: Role, scopes: readonly string[] | undefined, owner: DefinitionOwner): boolean {
+  const canReadSettings = scopes?.includes("read_settings") || canWrite(role, scopes, "write_settings", true);
+  return canReadSettings && canWrite(role, scopes, owner.writeScope, true);
+}
 
 /** Used in counts resources with a value for the definition. The shop has a single set of values. */
 export function usedIn(owner: DefinitionOwner, count: number): string {
@@ -24,7 +34,28 @@ export function usedIn(owner: DefinitionOwner, count: number): string {
 export const ownerBySlug = (slug: string): DefinitionOwner | undefined => DEFINITION_OWNERS.find((o) => o.slug === slug);
 export const ownerByType = (type: string): DefinitionOwner | undefined => DEFINITION_OWNERS.find((o) => o.type === type);
 
+export function categoryConstraints(selected: readonly string[], original?: readonly string[]) {
+  const gid = (id: string) => `gid://shopify/TaxonomyCategory/${id}`;
+  const next = new Set(selected);
+  if (!original) return next.size ? { constraints: { key: "category", values: [...next].map(gid) } } : {};
+
+  const before = new Set(original);
+  if (before.size && !next.size) return { constraintsUpdates: { key: null, values: null } };
+  const values = [
+    ...[...before].filter((id) => !next.has(id)).map((id) => ({ delete: gid(id) })),
+    ...[...next].filter((id) => !before.has(id)).map((id) => ({ create: gid(id) })),
+  ];
+  return values.length ? { constraintsUpdates: { key: "category", values } } : {};
+}
+
+export function isAppMetafield(field: { namespace: string; appId?: string | null }) {
+  return Boolean(field.appId) || field.namespace.startsWith("app--") || field.namespace.startsWith("$app");
+}
+
 export type MetafieldDefinitionView = {
+  appId?: string | null;
+  categoryIds?: string[];
+  standardTemplateId?: string | null;
   id: string;
   gid: string;
   version: number;
@@ -41,6 +72,12 @@ export type MetafieldDefinitionView = {
   metafieldsCount: number;
   access: { admin: string; storefront: string };
   capabilities: { uniqueValues: { enabled: boolean } };
+};
+
+export type StandardMetafieldTemplateView = Pick<MetafieldDefinitionView, "id" | "name" | "description" | "namespace" | "key" | "type" | "validations"> & {
+  ownerTypes: readonly string[];
+  activated: boolean;
+  existingDefinitionId: string | null;
 };
 
 export type FieldDefinitionView = { key: string; name: string; type: string; description?: string | null; required?: boolean; validations?: { name: string; value: string }[] };

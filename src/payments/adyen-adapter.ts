@@ -7,6 +7,7 @@
 // exists for the in-process fake and is refused for a live route. Logs carry a correlation ID, the operation, latency and an allowlisted code.
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
+import type { CheckoutPaymentSelection } from "../checkout/payment-methods.ts";
 import type { CallOptions } from "../checkout/stripe.ts";
 import type { Db } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
@@ -44,8 +45,16 @@ export class AdyenConfigError extends Error {}
  * grant send identical bytes under one Idempotency-Key, and Adyen answers each with the same session and session data.
  */
 export function adyenCheckoutPurchase(c: { id: string; version: number; currency: string; totalMinor: bigint; giftCardMinor: bigint;
-  taxQuoteSnapshotId: string | null; captureMethod?: string }, returnUrl: string): Purchase {
+  taxQuoteSnapshotId: string | null; captureMethod?: string; paymentSelection?: CheckoutPaymentSelection | null }, returnUrl: string): Purchase {
+  const types = { card: "scheme", apple_pay: "applepay", google_pay: "googlepay", paypal: "paypal" };
+  const methods = c.paymentSelection?.paymentCatalog === "provider" ? c.paymentSelection.paymentMethods : undefined;
+  const blockedPaymentMethods = methods ? Object.entries(types)
+    .filter(([key]) => !methods.some(method => method.key === key))
+    .map(([, type]) => type) : [];
   return { key: `adyen-session-${c.id}-${c.version}`, checkoutId: c.id, amount: { minor: subtractMinor(c.totalMinor, c.giftCardMinor), currency: c.currency },
+    // Manual capture already requires a card. Never send a block list together with that allow list.
+    ...(blockedPaymentMethods.length > 0 && blockedPaymentMethods.length < Object.keys(types).length &&
+      (!c.captureMethod || c.captureMethod === "automatic") && { blockedPaymentMethods }),
     method: "adyen", capture: c.captureMethod && c.captureMethod !== "automatic" ? "manual" : "auto", returnUrl, snapshotId: c.taxQuoteSnapshotId ?? c.id };
 }
 class InvalidAdyenResponse extends Error {}
@@ -412,6 +421,7 @@ export function adyenGateway(db: Db, route: Route, credentials: AdyenCredentials
       const body: Record<string, unknown> = {
         merchantAccount: credentials.merchantAccount, amount, reference, returnUrl: p.returnUrl,
         metadata: { checkoutId: p.checkoutId },
+        ...(p.capture === "auto" && p.blockedPaymentMethods?.length && { blockedPaymentMethods: p.blockedPaymentMethods }),
         ...(p.capture === "manual" ? { allowedPaymentMethods: ["scheme"], additionalData: { manualCapture: "true" } } : { captureDelayHours: 0 }),
         ...(shopperReference ? { storePaymentMethodMode: "enabled", shopperReference, recurringProcessingModel: "Subscription", shopperInteraction: "Ecommerce" } : {}),
       };

@@ -171,9 +171,9 @@ describe("operator MCP server", () => {
   });
 
   const refundNote = "Ada Lovelace asked for this refund by phone";
-  // A list shows at most 200 rows, and one planted request per action is more than that on this branch, so the planted rows are split over two
+  // A list shows at most 200 rows, and one planted request per action is more than that on this branch, so the planted rows are split over three
   // statuses and each status is listed on its own (the refund asked below is the one pending).
-  const PLANTED_STATUSES = ["executed", "rejected"] as const;
+  const PLANTED_STATUSES = ["executed", "rejected", "expired"] as const;
   const approvalsSeen = async () => (await Promise.all((["pending", ...PLANTED_STATUSES] as const).map(async (status) => {
     return JSON.stringify(result(await client.callTool({ name: "commerce_approvals_list", arguments: { status } })));
   }))).join("\n");
@@ -217,7 +217,7 @@ describe("operator MCP server", () => {
       const id = crypto.randomUUID();
       await w.t.db.insert(govRequests).values({
         orgId: w.shop.orgId, id, action, params, paramsSha256: id, movesMoney: false, level: 1, requester: { id: "k", kind: "agent", display: "Bot" }, requesterId: "k",
-        idempotencyKey: `mcp-canary-${id}`, status: PLANTED_STATUSES[i % 2], executor: "commerce", approval: "person", approverId: "p", decisionNote: "CANARY<note>", reason: "CANARY<reason>",
+        idempotencyKey: `mcp-canary-${id}`, status: PLANTED_STATUSES[i % PLANTED_STATUSES.length], executor: "commerce", approval: "person", approverId: "p", decisionNote: "CANARY<note>", reason: "CANARY<reason>",
         outcome: { ok: true }, expiresAt: new Date(Date.now() + 3_600_000),
       });
       if (action === "cm.shipping.managed_wallet_add") {

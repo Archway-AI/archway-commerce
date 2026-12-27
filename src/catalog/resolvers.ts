@@ -1,6 +1,10 @@
 // Catalog and content resolvers for the Storefront schema. Parents are the port's domain objects;
 // fields that are not listed here fall through to graphql's default resolver (property of the same name, else null).
 import { randomBytes } from "node:crypto";
+import { GraphQLError } from "graphql";
+import { publicApiVersions } from "../http/api-version.ts";
+import { locationGid, locationIdOf } from "../ucp/location.ts";
+import { availability, orderedStores, pickupById, type LocationArgs, type PickupStore } from "./locations.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
 import { decodeCursor, encodeCursor, gid, htmlToText, iso, money, parseGid, truncate } from "../format.ts";
 import { computeFilters, readFilterSettings } from "./facets.ts";
@@ -13,10 +17,10 @@ import { sanitizeHtml } from "../admin/sanitize.ts";
 import { SITEMAP_PAGE_SIZE, createCatalogPort } from "./port.ts";
 import type { Article, Blog, CatalogPort, Collection, Media, Option, Page, Policy, Product, ProductFilter, ProductListQuery, ProductRef, ProductWindow, ProductWindowRequest, SitemapType, Variant } from "./port.ts";
 
-import { loadPresentment, ratedCurrencies, readFixedPrices, readMarkets, compareAtPrice, unitPrice } from "../markets/store.ts";
-import type { FixedPrice, Market, Presentment } from "../markets/store.ts";
+import { ratedCurrencies, readMarkets } from "../markets/store.ts";
+import type { Market } from "../markets/store.ts";
 import { countListReads, inLookupSlot } from "../http/query-budget.ts";
-import { tickBatch } from "./loaders.ts";
+import { catalogPricing, type CatalogPricing } from "./market-pricing.ts";
 import { applyRules, loadSearchRules } from "./search-merchandising.ts";
 import type { SearchRules } from "./search-merchandising.ts";
 import { externalVideoOf, featuredStill, playableSources, stillOf } from "./media-view.ts";
@@ -60,39 +64,22 @@ const seoOf = (ctx: Ctx, type: Translatable, r: { id: string; seoTitle: string |
 
 // ---- markets: what the shopper's country pays ------------------------------------------------------------
 
-type MarketView = { market: Market | null; presentment: Presentment | null; fixed: (variantId: string) => Promise<FixedPrice | undefined> };
-const marketViews = new WeakMap<Ctx, Promise<MarketView>>();
-/**
- * The market of `@inContext(country)`, read once per request. `presentment` is null when the country buys in the shop's own market (or its market
- * has no rate yet): prices then pass through untouched. Fixed prices are read in one batch per turn of the event loop, for the variants asked about.
- */
-function marketView(ctx: Ctx): Promise<MarketView> {
+const marketViews = new WeakMap<Ctx, Promise<CatalogPricing>>();
+
+function marketView(ctx: Ctx) {
   let view = marketViews.get(ctx);
   if (!view) {
     view = (async () => {
-      // No country in the request means the shop's own market: nothing to convert, and nothing to look up.
-      if (!ctx.country) return { market: null, presentment: null, fixed: async () => undefined };
       const market = await catalog(ctx).market();
-      // The primary market (or none) sells at the shop's own prices: nothing to convert, so the shop is not read for it.
-      const presentment = market && !market.isPrimary ? await loadPresentment(ctx.db, ctx.orgId, market, (await catalog(ctx).shop()).currency) : null;
-      const batch = tickBatch<FixedPrice | null>(async (ids) => {
-        const found = presentment ? await readFixedPrices(ctx.db, ctx.orgId, presentment.marketId, ids) : new Map<string, FixedPrice>();
-        return new Map(ids.map((id) => [id, found.get(id) ?? null]));
-      });
-      return { market, presentment, fixed: async (id) => (presentment ? (await batch(id)) ?? undefined : undefined) };
+      return catalogPricing(ctx.db, ctx.orgId, market, async () => (await catalog(ctx).shop()).currency);
     })();
     marketViews.set(ctx, view);
   }
   return view;
 }
 
-/** A variant's price and compare-at price as the shopper's market shows them, with the currency they are in. */
 async function shownPrices(ctx: Ctx, v: { id: string; priceMinor: string; compareAtMinor: string | null; currency: string }) {
-  const { presentment, fixed } = await marketView(ctx);
-  if (!presentment) return { presentment, currency: v.currency, price: BigInt(v.priceMinor), compareAt: v.compareAtMinor == null ? null : BigInt(v.compareAtMinor) };
-  const own = await fixed(v.id);
-  const p: Presentment = own ? { ...presentment, fixed: new Map([[v.id, own]]) } : presentment;
-  return { presentment, currency: presentment.currency, price: unitPrice(p, v.id, BigInt(v.priceMinor)), compareAt: compareAtPrice(p, v.id, v.compareAtMinor == null ? null : BigInt(v.compareAtMinor)) };
+  return (await marketView(ctx)).prices(v);
 }
 
 // ---- pagination -----------------------------------------------------------------------------
@@ -145,6 +132,25 @@ export function toConnection<T>(nodes: T[], cursors: string[], pageInfo: object,
 export function listConnection<T extends { legacyId: string }, N = T>(kind: string, all: T[], args: PageArgs, map: (x: T) => N = (x) => x as unknown as N, extra: object = {}) {
   const s = slice(all.map((value) => ({ kind, legacyId: value.legacyId, value })), args);
   return toConnection(s.items.map((i) => map(i.value)), s.cursors, s.pageInfo, { totalCount: all.length, ...extra });
+}
+
+// Locations have UUIDs, so their cursors must survive a round trip without the legacy numeric ID conversion.
+async function locationConnection(ctx: Ctx, args: LocationArgs, variant?: Variant) {
+  if (variant && !variant.requiresShipping) return emptyConnection();
+  const stores = await orderedStores(ctx, variant ? { ...args, sortKey: args.near ? "DISTANCE" : "CITY" } : args);
+  const kind = variant ? `StoreAvailability/${variant.legacyId}` : "Location";
+  const cursor = (store: PickupStore) => Buffer.from(`${kind}/${store.id}`).toString("base64url");
+  function index(value?: string | null) {
+    if (value == null) return null;
+    const pos = stores.findIndex(store => cursor(store) === value);
+    if (pos < 0) throw new GraphQLError("Invalid pickup location cursor.", { extensions: { code: "BAD_REQUEST" } });
+    return pos;
+  }
+  const range = pageRange(stores.length, index(args.after), index(args.before), args);
+  const page = stores.slice(range.from, range.to);
+  const cursors = page.map(cursor);
+  const info = pageInfo(cursors, range);
+  return variant ? toConnection(await availability(ctx, variant, page), cursors, info) : toConnection(page, cursors, info);
 }
 
 // ---- value mappers --------------------------------------------------------------------------
@@ -371,7 +377,7 @@ const VariantResolvers = {
     return listConnection("ProductVariantComponent", items, a);
   },
   sellingPlanAllocations: async (v: VariantNode, a: PageArgs, ctx: Ctx) => variantSellingPlanAllocations(ctx, v, a, await shownPrices(ctx, v)),
-  storeAvailability: emptyList,
+  storeAvailability: (v: VariantNode, a: LocationArgs, ctx: Ctx) => locationConnection(ctx, a, v),
   quantityPriceBreaks: emptyList,
   quantityRule: () => ({ minimum: 1, maximum: null, increment: 1 }),
   // A weight that was set is in grams. One that was not is 0 in the shop's own unit (pounds in the US, kilograms elsewhere), as Shopify's default.
@@ -551,19 +557,21 @@ const ShopResolvers = {
   moneyFormat: async (_s: unknown, _a: unknown, ctx: Ctx) => (await catalog(ctx).shop()).moneyFormat,
   primaryDomain: (_s: unknown, _a: unknown, ctx: Ctx) => { const u = new URL(ORIGIN(ctx)); return { host: u.host, url: ORIGIN(ctx), sslEnabled: u.protocol === "https:" }; },
   paymentSettings: (_s: unknown, _a: unknown, ctx: Ctx) => paymentSettings(ctx),
-  shipsToCountries: async (_s: unknown, _a: unknown, ctx: Ctx) => [...new Set([(await catalog(ctx).shop()).country, ...(await readMarkets(ctx.db, ctx.orgId)).filter((m) => m.enabled).flatMap((m) => m.countries)])],
+  shipsToCountries: async (_s: unknown, _a: unknown, ctx: Ctx) => {
+    const countries = (await readMarkets(ctx.db, ctx.orgId)).filter(m => m.enabled).flatMap(m => m.countries);
+    return countries.length ? countries : [(await catalog(ctx).shop()).country];
+  },
   socialLoginProviders: () => [],
   ...Object.fromEntries(Object.keys(POLICY_FIELDS).map((f) => [f, policyField(f)])),
 };
 
 /**
  * Shopify's `localization`: the countries the shop sells to, each with the currency and languages of its market, and the shopper's own country.
- * A shop with no markets sells to its own country in its own currency. A country in no market is sold to as the primary market, so it is
- * available (and shown in the shop currency) only when the request names it.
+ * Unmatched visits see the backup country's prices and language. Only active assignments are checkout destinations.
  */
 async function localization(ctx: Ctx) {
   const shop = await catalog(ctx).shop();
-  const countryCode = (ctx.country ?? shop.country).toUpperCase();
+  const requested = ctx.country?.toUpperCase();
   const all = (await readMarkets(ctx.db, ctx.orgId)).filter((m) => m.enabled);
   const primary = all.find((m) => m.isPrimary) ?? null;
   const view = await marketView(ctx);
@@ -578,7 +586,9 @@ async function localization(ctx: Ctx) {
     availableLanguages: (market?.languages ?? ["EN"]).map(language), defaultLanguage: language(market?.defaultLanguage ?? "EN"),
     market: shopMarket(market, c),
   });
-  const chosen = view.market && (view.market.countries.includes(countryCode) || view.market.isPrimary) ? view.market : null;
+  const chosen = view.market;
+  const countryCode = requested && chosen?.countries.includes(requested) ? requested
+    : chosen?.backupCountry ?? chosen?.countries[0] ?? requested ?? shop.country;
   const chosenCurrency = view.presentment?.currency ?? shop.currency;
   const lang = (ctx.language ?? chosen?.defaultLanguage ?? "EN").toUpperCase();
   // A market sells in its own currency once a rate is stored for it; until then its shoppers are charged in the shop currency, and the list says so.
@@ -586,7 +596,7 @@ async function localization(ctx: Ctx) {
   const sells = (m: Market) => (m.isPrimary || m.currency === shop.currency || rated.has(m.currency) ? m.currency : shop.currency);
   const available = [
     ...all.flatMap((m) => m.countries.map((c) => country(c, m, sells(m)))),
-    ...(all.some((m) => m.countries.includes(shop.country)) ? [] : [country(shop.country, primary, shop.currency)]),
+    ...(all.some((m) => m.countries.length) ? [] : [country(shop.country, primary, shop.currency)]),
   ];
   const sorted = available.sort((a, b) => a.name.localeCompare(b.name));
   return {
@@ -724,6 +734,8 @@ const SitemapResolvers = {
 const firstOf = async <T>(list: Promise<T[]>) => (await list)[0] ?? null;
 
 async function lookupNode(ctx: Ctx, id: string): Promise<unknown> {
+  const locationId = locationIdOf(id);
+  if (locationId) return pickupById(ctx, locationId);
   const g = parseGid(id);
   if (!g) return null;
   const port = catalog(ctx);
@@ -745,7 +757,9 @@ async function lookupNode(ctx: Ctx, id: string): Promise<unknown> {
 const withType = (type: string, value: object | null) => (value ? { __typename: type, ...value } : null);
 
 const QueryRoot = {
+  publicApiVersions,
   shop: () => ({}),
+  locations: (_r: unknown, a: LocationArgs, ctx: Ctx) => locationConnection(ctx, a),
   paymentSettings: (_r: unknown, _a: unknown, ctx: Ctx) => paymentSettings(ctx),
   localization: (_r: unknown, _a: unknown, ctx: Ctx) => localization(ctx),
 
@@ -858,6 +872,7 @@ const QueryRoot = {
 export const catalogResolvers: ResolverMap = {
   QueryRoot,
   Shop: ShopResolvers,
+  Location: { id: (store: PickupStore) => locationGid(store.id) },
   Product: ProductResolvers,
   ProductVariant: VariantResolvers,
   ProductOption: OptionResolvers,

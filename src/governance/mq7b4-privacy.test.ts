@@ -92,7 +92,7 @@ describe("privacy", () => {
     const keptId = String(merged.resultingCustomerId ?? kept);
     assert.equal(keptId, kept);
     assert.equal(await smsState(kept), "UNSUBSCRIBED", "the later STOP from the removed customer is not lost");
-    const said = (await w.events("customers/marketing_consent_update")).at(-1)!;
+    const said = (await w.events("customers/sms_marketing_consent_update")).at(-1)!;
     assert.deepEqual([said.marketing_consent.channel, said.marketing_consent.state, said.marketing_consent.consented_at], ["sms", "unsubscribed", "2026-11-20T00:00:00.000Z"], "webhook subscribers hear of it");
 
     const kept2 = await customer({ email: "kept2@example.com", phone: "+14155550192" });

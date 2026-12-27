@@ -490,8 +490,13 @@ describe("3. ContAuth network-token MIT renewal through P2C", () => {
     assert.ok(mitOk.ok);
     assert.equal(w.fake.requests.at(-1)!.body!.returnUrl, "https://shop.example.test/checkout/adyen/return");
 
-    const session = await w.gateway.createSession(adyenCheckoutPurchase({ ...row, totalMinor: 10_000n }, "http://localhost/return"), CALL);
+    const session = await w.gateway.createSession(adyenCheckoutPurchase({
+      ...row, totalMinor: 10_000n, paymentSelection: { paymentCatalog: "provider",
+        paymentMethods: [{ key: "card", id: "card", name: "Card" }, { key: "paypal", id: "paypal", name: "PayPal" }],
+      },
+    }, "http://localhost/return"), CALL);
     assert.ok(session.ok);
+    assert.deepEqual(w.fake.requests.at(-1)!.body!.blockedPaymentMethods, ["applepay", "googlepay"]);
     await w.admin.db.update(cm.checkouts).set({ providerSessionId: session.value.id }).where(eq(cm.checkouts.id, row.id));
     const reqsBefore = w.fake.requests.length;
     assert.deepEqual(await w.gateway.retrieveSessionStatus(session.value.id, CALL), { ok: false, error: { kind: "provider", code: "invalid", unknown: false } });
@@ -740,7 +745,9 @@ describe("5. browser adapter, CSP, grant and the live endpoint", () => {
         assert.deepEqual(JSON.parse(String(request.body)), { h: handle, sessionId: "cs" });
         return Response.json({ provider: "adyen", sessionId: "cs", sessionData: "data", clientKey: "key", environment: "test", revision: "1" });
       };
-      const adapter = createAdapter(options);
+      const adapter = createAdapter({ ...options, root: { dataset: {
+        ...root.dataset, expressWallets: "paypal,google_pay,apple_pay", dropinMethods: "google_pay,paypal",
+      } } });
       const controls = await adapter.mount();
       assert.equal(adapter.handle, handle);
       assert.ok(dropin);
@@ -748,7 +755,8 @@ describe("5. browser adapter, CSP, grant and the live endpoint", () => {
       apple.resolve();
       await nextTurn();
       assert.deepEqual(visible, [true]);
-      assert.deepEqual([...mounted.keys()], ["applepay", "paypal"]);
+      assert.deepEqual([...mounted.keys()], ["paypal", "applepay"]);
+      assert.deepEqual(checkout.paymentMethodsResponse.paymentMethods.map(method => method.type), ["googlepay", "paypal"]);
       assert.equal(mounted.get("paypal")?.cspNonce, "nonce");
       assert.equal(slots.size, 2);
       const { onAuthorized } = mounted.get("applepay")!;

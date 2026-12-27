@@ -12,6 +12,7 @@ import { lockOrder } from "../orders/common.ts";
 import { allocateReturnRefund } from "../orders/return-refund-balance.ts";
 import { fenceRefusal } from "../orders/fence.ts";
 import { lockForBaseRefund } from "../orders/refund.ts";
+import { projectedReceipt, type ProcessPlan } from "../returns/process.ts";
 import { loadReturn, refundableOf, returnDetail, storeLegacyCredits } from "../returns/store.ts";
 import { logger } from "../ops/log.ts";
 import type { ActionName } from "./actions.ts";
@@ -136,10 +137,13 @@ const insertRequestIn = (db: Db, mode: Receipt["mode"], n: NewRequest): Promise<
       const detail = await returnDetail(tx, n.orgId, n.params.returnId, true);
       const replay = await findByKey(tx, n.orgId, n.idempotencyKey, n.action, n.paramsSha256);
       if (replay) return replay;
-      const { refundableMinor, remaining, fees } = await refundableOf(tx, n.orgId, detail);
+      const projected = n.params.processReturn
+        ? new Map(projectedReceipt(detail, n.params.processReturn as ProcessPlan).lines.map(line => [line.id, line.receivedQuantity]))
+        : undefined;
+      const { refundableMinor, remaining, fees } = await refundableOf(tx, n.orgId, detail, projected);
       const amount = BigInt(n.params.amountMinor as number);
       if (amount > refundableMinor) {
-        throw new UserError(409, "The requested amount exceeds the remaining refundable value of this return.", { field: "amountMinor" });
+        throw new UserError(409, "The requested amount exceeds the remaining refundable value of this return.", { field: projected ? "input.financialTransfer.issueRefund.orderTransactions" : "amountMinor" });
       }
       // Each line's fee comes off that line, the rest is shared in proportion: the same credits whatever order the lines come in.
       const credits = allocateReturnRefund(amount, [...remaining].map(([lineId, left]) => ({ lineId, left, fee: fees.get(lineId) ?? 0n })));

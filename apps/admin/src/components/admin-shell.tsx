@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type MouseEvent, type ReactNode } from "react";
 import { Search } from "lucide-react";
 import type { ConsoleFrameStore } from "@archwayai/console-kit/frame";
 import { AppFrame, type FrameIconName, type FrameNav, type FrameNavItem } from "@archwayai/ui/frame";
@@ -76,7 +76,7 @@ function FrameLink({ href, onClick, children, className, ...rest }: ComponentPro
       href={href}
       className={className}
       prefetch={false}
-      onClick={(event) => {
+      onClick={(event: MouseEvent<HTMLAnchorElement>) => {
         onClick?.(event);
         if (isWithin("/settings", href.split("?")[0]!)) markSettingsChoice(event.currentTarget);
       }}
@@ -246,7 +246,7 @@ function CommandSearchDialog({
                   <li key={entry.id} id={`cmd-search-opt-${entry.id}`} role="option" aria-selected={active}>
                     <Link
                       href={entry.href}
-                      ref={(el) => { resultRefs.current[index] = el; }}
+                      ref={(el: HTMLAnchorElement | null) => { resultRefs.current[index] = el; }}
                       prefetch={false}
                       onMouseEnter={() => setActiveIdx(index)}
                       onNavigate={() => { onOpenChange(false); setQuery(""); setActiveIdx(0); }}

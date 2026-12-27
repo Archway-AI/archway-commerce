@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Page } from "../../../../components/page.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
+import { canWrite } from "../../../../lib/staff-roles.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { loadProducts } from "../../../../lib/reads.ts";
 import { ProductEditor, type CollectionChoice, type LocationChoice, type TaxonomyCategory } from "../product-editor.tsx";
@@ -11,7 +12,7 @@ export const dynamic = "force-dynamic";
 export default async function NewProductPage() {
   const session = await requireServerSession();
   const [taxRes, list, colRes, locRes] = await Promise.all([
-    engineOrgFetch<{ categories: TaxonomyCategory[] }>(session, "/taxonomy/categories?limit=50"),
+    engineOrgFetch<{ categories: TaxonomyCategory[] }>(session, "/taxonomy/categories?limit=50&includePath=true"),
     loadProducts(session, {}),
     engineOrgFetch<{ collections: CollectionChoice[] }>(session, "/collections?first=100"),
     engineOrgFetch<{ locations: (LocationChoice & { active?: boolean; isDefault?: boolean })[] }>(session, "/locations"),
@@ -28,6 +29,7 @@ export default async function NewProductPage() {
       <ProductEditor
         mode="create"
         categories={categories}
+        categoryEditable={canWrite(session.principal.role, session.principal.scopes, "write_products")}
         allCollections={allCollections}
         vendorSuggestions={vendorSuggestions}
         typeSuggestions={typeSuggestions}

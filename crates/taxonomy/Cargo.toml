@@ -1,0 +1,13 @@
+[package]
+name = "taxonomy-project"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "Apache-2.0"
+description = "Project Shopify's product taxonomy release into the Archway Commerce import format."
+
+[dependencies]
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

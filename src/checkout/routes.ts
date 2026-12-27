@@ -1,5 +1,6 @@
 // Shopper-facing routes: the cart's checkout URL and the Stripe success page.
 import { buyerLinks } from "../digital/store.ts";
+import { braintreeMethods, customizedMethods } from "./payment-methods.ts";
 import { expressCheckout } from "./express.ts";
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { clientRetryAfter, throttled } from "../http/client-limit.ts";
@@ -217,10 +218,10 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         if (Object.keys(body).some(k => !["key", "sessionId", "revision"].includes(k))) return c.json({ error: "Invalid grant request" }, 400);
         const { clientId, live, merchantId } = deps.paypal;
         const wallets = deps.paypalWallets;
-        const funding = [
-          ...(!wallets?.length || wallets.includes("paypal") ? ["paypal", "paylater"] : []),
-          ...(checkout.currency === "USD" && (!wallets?.length || wallets.includes("venmo")) ? ["venmo"] : []),
-        ];
+        const offered = (["paypal", "venmo"] as const).filter(method =>
+          (method !== "venmo" || checkout.currency === "USD") && (!wallets?.length || wallets.includes(method)));
+        const funding = customizedMethods(offered, checkout.paymentSelection?.paymentMethods, true, "ACCELERATED_CHECKOUT")
+          .flatMap(method => method === "paypal" ? ["paypal", "paylater"] : ["venmo"]);
         return c.json({ provider: "paypal", revision, live, clientId, merchantId, currency: checkout.currency, funding,
           intent: checkout.captureMethod === "automatic" ? "capture" : "authorize" });
       }
@@ -269,11 +270,12 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       const origin = c.req.header("Origin")!;
       const cards = await cardPolicy(db, deps, checkout, gateway, origin).catch(() => undefined);
       if (!cards) return c.json({ error: "Inactive checkout" }, 409);
+      const methods = braintreeMethods(checkout.currency, cards.shopCountry, cards.blocked, checkout.paymentSelection?.paymentMethods);
       if ((start || cards.required) && origin !== deps.checkoutOrigin && hostOrgId !== checkout.orgId) return c.json({ error: "Forbidden" }, 403);
       if (start) {
         if (typeof body.nonce !== "string" || !body.nonce.trim() ||
             (body.mode !== undefined && body.mode !== "iframe" && body.mode !== "popup")) return c.json({ error: "Invalid challenge" }, 400);
-        if (!cards.challengeOrigin || !deps.threeDSecureSecret)
+        if (!methods.includes("card") || !cards.challengeOrigin || !deps.threeDSecureSecret)
           return c.json({ error: "Verification unavailable" }, 503);
         const grant = await startChallenge(gateway, checkout, owned.token, body.nonce, origin, cards.challengeOrigin,
           deps.threeDSecureSecret, body.mode === "popup" ? "popup" : "iframe").catch(() => undefined);
@@ -290,7 +292,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const state = await confirmBraintree(db, gateway, checkout, body.email.trim(), body.nonce, body.deviceData, instrument).catch(error => error?.reason === "landed_cost_unavailable" ? "refused" : "pending");
         return state === "pending" ? c.json({ state }) : c.json({ error: "Payment could not be confirmed" }, 409);
       }
-      const domains = cards.required || cards.blocked ? undefined : await fastlaneDomainsFor(db, checkout.orgId, deps);
+      const domains = cards.required || !methods.includes("card") ? undefined : await fastlaneDomainsFor(db, checkout.orgId, deps);
       const result = await gateway.clientToken({ sessionId, timeoutMs: GRANT_TIMEOUT_MS, retries: 0, domains });
       if (!result.ok) return c.json({ error: "The payment provider did not answer." }, 502);
       const current = await read();
@@ -298,7 +300,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
           current.checkout.expiresAt <= new Date() || revisionOf(current.checkout) !== revision) return c.json({ error: "Checkout no longer active" }, 409);
       return c.json({ provider: "braintree", clientToken: result.value.clientToken, merchantAccountId: gateway.merchantAccountId, revision,
         ...(domains || body.fastlane === true ? { fastlane: !!domains } : {}),
-        ...(checkout.currency === "USD" ? { venmo: venmoClientOptions(checkout, result.value.storeInVaultOnSuccess, gateway.venmoProfileId) } : {}) });
+        ...(methods.includes("venmo") ? { venmo: venmoClientOptions(checkout, result.value.storeInVaultOnSuccess, gateway.venmoProfileId) } : {}) });
     }
     if (confirm) return c.json({ error: "Not found" }, 404);
     if (owned.provider === "adyen") return adyenGrant(c, owned);

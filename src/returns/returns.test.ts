@@ -12,7 +12,7 @@ import { checkInvariants, formatViolations } from "../checkout/invariants.ts";
 import { FakeStripe, beginCheckout, chargeObject, deliver, fakeDeps, levelOf, seedShop, sessionObject, stripeEvent, testDatabase } from "../checkout/test-support.ts";
 import type { Shop } from "../checkout/test-support.ts";
 import { emailDepsFromEnv } from "../email/config.ts";
-import { inventoryAdjustments, orders } from "../db/schema.ts";
+import { fulfillments, inventoryAdjustments, orders, returnExchangeLines, variants } from "../db/schema.ts";
 import { ACTIONS } from "../governance/actions.ts";
 import type { ActionName } from "../governance/actions.ts";
 import { buildExecutors } from "../governance/executors.ts";
@@ -24,7 +24,7 @@ import { outboxDepsFromEnv } from "../webhooks/outbox.ts";
 import { insertRequest } from "../governance/ledger.ts";
 import { checkRefund } from "../orders/refund.ts";
 import { refundableOrderBalance } from "../orders/base-refund-reservation.ts";
-import { lineValue } from "./store.ts";
+import { lineValue, transitionReturn } from "./store.ts";
 import { seedKey, testKey } from "../governance/test-support.ts";
 
 const TOKEN = testKey("returns-admin-token-for-tests");
@@ -33,7 +33,7 @@ type Json = Record<string, any>;
 describe("return actions are governed", () => {
   test("registered, none moves money, the decisions need a person, an executor each", () => {
     const executors = buildExecutors({});
-    const expected = { "cm.return.request": 2, "cm.return.approve": 1, "cm.return.decline": 1, "cm.return.receive": 2, "cm.return.restock": 2, "cm.return.close": 2 } as const;
+    const expected = { "cm.return.request": 2, "cm.return.approve": 1, "cm.return.decline": 1, "cm.return.receive": 2, "cm.return.restock": 2, "cm.return.close": 2, "cm.return.reopen": 2, "cm.return.cancel": 2 } as const;
     for (const [name, level] of Object.entries(expected) as [ActionName, number][]) {
       assert.equal(ACTIONS[name].movesMoney, false, name);
       assert.equal(DEFAULT_RULES[name].level, level, name);
@@ -138,6 +138,10 @@ describe("returns through the real app", () => {
     const received = await ok("POST", `/returns/${ret.id}/receive`, { expectedVersion: 2, returnLineItems: [{ returnLineItemId: lineItemId, quantity: 1 }] });
     assert.deepEqual([received.return.returnLineItems[0].processedQuantity, received.return.returnLineItems[0].unprocessedQuantity], [1, 1]);
 
+    const partial = await call("POST", `/returns/${ret.id}/cancel`, {});
+    assert.equal(partial.status, 409);
+    assert.match(partial.json.error, /unprocessed/);
+
     const restocked = await ok("POST", `/returns/${ret.id}/restock`, { expectedVersion: 3, returnLineItems: [{ returnLineItemId: lineItemId, quantity: 1 }] });
     assert.equal(restocked.return.returnLineItems[0].restockedQuantity, 1);
     // Only the shipped unit goes back on hand.
@@ -169,7 +173,149 @@ describe("returns through the real app", () => {
     assert.deepEqual((await topics()).slice(-5), ["returns/request", "returns/approve", "returns/receive", "returns/restock", "returns/close"]);
     const payload = (await t.pool.query("select payload from base.cm__outbox where topic = 'returns/restock' order by created_at desc limit 1")).rows[0].payload;
     assert.deepEqual([payload.status, payload.name, payload.return_line_items[0].restocked_quantity, payload.order_name], ["OPEN", `#${order.number}-R1`, 1, `#${order.number}`]);
+
+    const reopened = await ok("POST", `/returns/${ret.id}/reopen`, {});
+    assert.deepEqual([reopened.return.status, reopened.return.closedAt, reopened.return.requestApprovedAt], ["OPEN", null, approved.return.requestApprovedAt]);
+    assert.deepEqual(reopened.return.returnLineItems, closed.return.returnLineItems);
+    assert.equal((await call("POST", `/returns/${ret.id}/cancel`, {})).status, 409, "reopening does not undo receipt, restock or refund");
+    assert.deepEqual(await levelOf(t.db, shop.orgId, shop.B.id), after);
+    assert.equal((await call("POST", `/returns/${ret.id}/refund`, {})).status, 409);
+    assert.equal(stripe.refundCalls.filter((c) => c.params.payment_intent === pi).length, 1);
     assert.equal(formatViolations(await checkInvariants(t.pool)), "", "the stock, money and return rules still hold");
+  });
+
+  test("cancel releases the return once without refunding, restocking or erasing its history", async () => {
+    const { order, lineB, pi } = await place({ b: 1, a: 0 });
+    await ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+    const items = [{ lineItemId: lineB, quantity: 1 }];
+    const { return: asked } = (await request(order, items)).json;
+    const path = `/returns/${asked.id}`;
+    assert.equal((await call("POST", `${path}/cancel`, {})).status, 409);
+    const { return: approved } = await ok("POST", `${path}/approve`, {});
+    assert.equal((await request(order, items)).status, 409);
+    const stock = await levelOf(t.db, shop.orgId, shop.B.id);
+    const before = (await topics()).length;
+    const key = { "idempotency-key": randomUUID() };
+    const result = await call("POST", `${path}/cancel`, {}, key);
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    const ret = result.json.return;
+    assert.deepEqual([ret.id, ret.status, ret.version, ret.requestApprovedAt, ret.closedAt], [asked.id, "CANCELED", approved.version + 1, approved.requestApprovedAt, null]);
+    assert.deepEqual(ret.returnLineItems, approved.returnLineItems);
+    assert.deepEqual(await call("POST", `${path}/cancel`, {}, key), result);
+    for (const action of ["cancel", "close", "reopen", "refund"]) assert.equal((await call("POST", `${path}/${action}`, {})).status, 409, action);
+    assert.deepEqual((await topics()).slice(before), ["returns/cancel"]);
+    assert.deepEqual(await levelOf(t.db, shop.orgId, shop.B.id), stock);
+    assert.equal(stripe.refundCalls.filter((c) => c.params.payment_intent === pi).length, 0);
+    assert.deepEqual((await ok("GET", "/returns?status=CANCELED")).returns.map((r: Json) => r.id), [asked.id]);
+    assert.equal((await request(order, items)).status, 201);
+    assert.equal(formatViolations(await checkInvariants(t.pool)), "");
+  });
+
+  async function shippedReturn() {
+    const { order, lineB } = await place({ b: 1, a: 0 });
+    const { fulfillment } = await ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+    const { return: asked } = await ok("POST", `/orders/${order.number}/returns`, { returnLineItems: [{ lineItemId: lineB, quantity: 1 }] }, 201);
+    const path = `/returns/${asked.id}`;
+    const { return: approved } = await ok("POST", `${path}/approve`, {});
+    return { path, fulfillment, approved, order };
+  }
+
+  test("a stale staff confirmation cannot cancel a return closed and reopened in another tab", async () => {
+    const { path, approved } = await shippedReturn();
+    const version = approved.version;
+    const closed = await ok("POST", `${path}/close`, { expectedVersion: version });
+    const reopened = await ok("POST", `${path}/reopen`, { expectedVersion: closed.return.version });
+    assert.equal((await call("POST", `${path}/cancel`, { expectedVersion: version })).status, 409);
+    assert.equal((await call("POST", `${path}/cancel?expectedVersion=${version}`, {})).status, 409);
+    assert.equal((await call("POST", `${path}/cancel`, { expectedVersion: "invalid" })).status, 400);
+    const key = { "idempotency-key": randomUUID() };
+    const body = { expectedVersion: reopened.return.version };
+    const result = await call("POST", `${path}/cancel`, body, key);
+    assert.equal(result.status, 200);
+    assert.deepEqual(await call("POST", `${path}/cancel`, body, key), result);
+    assert.equal((await call("POST", `${path}/cancel`, { expectedVersion: version }, key)).status, 409);
+  });
+
+  test("cancel requires the fulfillment to remain active and then releases it", async () => {
+    const { path, fulfillment, approved } = await shippedReturn();
+    const cancelShipment = `/fulfillments/${fulfillment.id}/cancel`;
+    assert.equal((await call("POST", cancelShipment, { expectedVersion: fulfillment.version })).status, 409);
+    // Simulate a historical shipment canceled outside the guarded admin route.
+    await assert.rejects(t.db.transaction(async (tx) => {
+      await tx.update(fulfillments).set({ status: "cancelled" }).where(and(eq(fulfillments.orgId, shop.orgId), eq(fulfillments.id, fulfillment.id)));
+      await transitionReturn(tx, shop.orgId, approved.id, "cm.return.cancel", approved.version);
+    }), /active fulfillment/);
+    await ok("POST", `${path}/cancel`, {});
+    await ok("POST", cancelShipment, { expectedVersion: fulfillment.version });
+    assert.equal(formatViolations(await checkInvariants(t.pool)), "");
+  });
+
+  test("cancel refuses a historical exchange, including an even swap", async () => {
+    const { approved, order } = await shippedReturn();
+    // New exchanges are disabled. An existing row still owns its exchange stock.
+    const [variant] = await t.db.select().from(variants).where(and(eq(variants.orgId, shop.orgId), eq(variants.id, shop.A.id)));
+    await assert.rejects(t.db.transaction(async (tx) => {
+      await tx.insert(returnExchangeLines).values({
+        orgId: shop.orgId, id: randomUUID(), orderId: order.id, returnId: approved.id,
+        variantId: variant.id, productId: variant.productId, productTitle: "Tee", variantTitle: variant.title,
+        quantity: 1, currency: order.currency, unitPriceMinor: variant.priceMinor, discountMinor: variant.priceMinor,
+      });
+      await transitionReturn(tx, shop.orgId, approved.id, "cm.return.cancel", approved.version);
+    }), /exchange items/);
+  });
+
+  test("cancel rejects a stale approval after close and reopen", async () => {
+    const { path, approved } = await shippedReturn();
+    await ok("POST", `${path}/close`, {});
+    await ok("POST", `${path}/reopen`, {});
+    await assert.rejects(t.db.transaction((tx) => transitionReturn(tx, shop.orgId, approved.id, "cm.return.cancel", approved.version)), /return changed/);
+    await ok("POST", `${path}/cancel`, {});
+  });
+
+  test("an unallocated full refund also prevents cancellation", async () => {
+    const { order, path } = await shippedReturn();
+    await ok("POST", `/orders/${order.number}/refunds`, { amountMinor: Number(order.capturedMinor), reason: "Full refund" }, 201);
+    assert.equal((await call("POST", `${path}/cancel`, {})).status, 409);
+  });
+
+  test("a direct refund prevents canceling the overlapping return only", async () => {
+    const { order, lineB } = await place({ b: 3, a: 0 });
+    await ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+    const openReturn = async () => {
+      const { return: asked } = (await request(order, [{ lineItemId: lineB, quantity: 1 }])).json;
+      await ok("POST", `/returns/${asked.id}/approve`, {});
+      return `/returns/${asked.id}/cancel`;
+    };
+    const first = await openReturn();
+    const second = await openReturn();
+    await ok("POST", `/orders/${order.number}/refunds`, { refundLineItems: [{ lineItemId: lineB, quantity: 1, restockType: "NO_RESTOCK" }] }, 201);
+    assert.equal((await call("POST", first, {})).status, 409);
+    await ok("POST", second, {});
+    assert.equal((await call("POST", first, {})).status, 409);
+    assert.equal(formatViolations(await checkInvariants(t.pool)), "");
+  });
+
+  test("competing cancellations record one version change and one event", async () => {
+    const { path, approved } = await shippedReturn();
+    const before = (await topics()).length;
+    const results = await Promise.all([1, 2].map(() => call("POST", `${path}/cancel`, {}, { "idempotency-key": randomUUID() })));
+    assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
+    const saved = results.find((r) => r.status === 200)!.json.return;
+    assert.deepEqual([saved.status, saved.version], ["CANCELED", approved.version + 1]);
+    assert.deepEqual((await topics()).slice(before), ["returns/cancel"]);
+  });
+
+  test("cancel and receipt serialize even when submitted together", async () => {
+    const { path, approved } = await shippedReturn();
+    const before = (await topics()).length;
+    const [cancel, receive] = await Promise.all([
+      call("POST", `${path}/cancel`, {}),
+      call("POST", `${path}/receive`, { expectedVersion: approved.version, returnLineItems: [{ returnLineItemId: approved.returnLineItems[0].id, quantity: 1 }] }),
+    ]);
+    assert.deepEqual([cancel.status, receive.status].sort(), [200, 409]);
+    assert.deepEqual((await topics()).slice(before), [cancel.status === 200 ? "returns/cancel" : "returns/receive"]);
+    assert.equal((await call("POST", `${path}/cancel`, {})).status, 409);
+    assert.equal(formatViolations(await checkInvariants(t.pool)), "");
   });
 
   async function baseRefundFixture() {

@@ -9,6 +9,9 @@ import type { Tx } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
 import { createCollection, createPage, deleteCollection, deleteProduct, setMembership, updateCollection, updatePage, updateProduct } from "../admin/catalog.ts";
 import { assertKnownKeys, WriteError, uuid, collectionInput, object, pageInput, productCreateInput, productInput, stockInput, variantInput } from "../admin/input.ts";
+import { editProductOptions } from "../admin/option-edits.ts";
+import { changeVariantMedia, reorderProductMedia } from "../admin/product-media.ts";
+import { bulkCreateVariants, bulkDeleteVariants, bulkReorderVariants } from "../admin/variant-batches.ts";
 import { createVariant, setStock, updateVariant } from "../admin/variants.ts";
 import { createProductWithVariants } from "../admin/product-create.ts";
 import type { StripePort } from "../checkout/stripe.ts";
@@ -47,6 +50,7 @@ import { searchMerchandisingExecutors } from "../catalog/search-merchandising.ts
 import { checkoutSessionExecutors } from "../checkout/admin-sessions.ts";
 import { checkoutThemeExecutors } from "../shop/checkout-theme.ts";
 import { customPixelExecutors } from "../pixels/store.ts";
+import { manageSavedSearch } from "../content/saved-searches.ts";
 import { segmentExecutors } from "../customer/segments-routes.ts";
 import { customReportExecutors } from "../reports/custom-routes.ts";
 import { customerExecutors } from "../customer/executors.ts";
@@ -60,6 +64,7 @@ import { ucpExecutors } from "../ucp/executors.ts";
 import { orderExecutors } from "../orders/executors.ts";
 import type { OrderExecutorDeps } from "../orders/executors.ts";
 import { giftCardExecutors } from "../giftcards/executors.ts";
+import type { ProcessPlan } from "../returns/process.ts";
 import { returnExecutors } from "../returns/executors.ts";
 import { recordReturnRefundSettlement } from "../returns/exchange.ts";
 import { actorReadsPersonalData } from "./actor-pii.ts";
@@ -72,6 +77,10 @@ import { productOptionsExecutors } from "../admin/options.ts";
 import { importerExecutors } from "../importer/executors.ts";
 import { bundleExecutors } from "../bundles/executors.ts";
 import { functionExecutors } from "../functions/executors.ts";
+import { cartTransformExecutors } from "./cart-transforms.ts";
+import { paymentCustomizationExecutors } from "./payment-customizations.ts";
+import { deliveryCustomizationExecutors } from "./delivery-customizations.ts";
+import { validationExecutors } from "./validations.ts";
 import { locationExecutors } from "../locations/executors.ts";
 import { collectionAdminExecutors } from "../catalog/collection-admin.ts";
 import { duplicateExecutors } from "../admin/duplicate-routes.ts";
@@ -160,7 +169,14 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     ...configExecutors(),
     "cm.product.create": write(201, (tx, org, p) => createProductWithVariants(tx, org, productCreateInput(body(p)))),
     "cm.product.update": write(200, (tx, org, p) => updateProduct(tx, org, text(p, "id"), version(p), productInput(body(p), versioned))),
-    "cm.product.delete": write(200, (tx, org, p) => deleteProduct(tx, org, text(p, "id"), version(p))),
+    "cm.product.delete": write(200, (tx, org, p) => deleteProduct(tx, org, text(p, "id"), version(p), p.variantVersions)),
+    "cm.product_options.edit": write(200, editProductOptions),
+    "cm.product_media.reorder": write(200, reorderProductMedia),
+    "cm.variant.append_media": write(200, changeVariantMedia(true)),
+    "cm.variant.detach_media": write(200, changeVariantMedia(false)),
+    "cm.variant.bulk_create": write(200, bulkCreateVariants),
+    "cm.variant.bulk_delete": write(200, bulkDeleteVariants),
+    "cm.variant.bulk_reorder": write(200, bulkReorderVariants),
     "cm.variant.create": write(201, (tx, org, p) => createVariant(tx, org, text(p, "productId"), variantInput(body(p)))),
     "cm.variant.update": updateVariantFrom,
     "cm.price.set": updateVariantFrom,
@@ -203,6 +219,7 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     // Settings > Customer events: custom pixels and the GTM pixel, owner-only.
     ...customPixelExecutors(write),
     ...segmentExecutors(write),
+    "cm.saved_search.manage": write(200, (tx, org, p) => manageSavedSearch(tx, org, p.body)),
     ...customReportExecutors(write),
     ...customerExecutors(write, deps.email),
     // Agent platforms: approving and revoking the apps that may sign UCP requests.
@@ -278,6 +295,10 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     ...eventExecutors(write, deps.events ?? eventsConfigFromEnv({})),
     // Functions: Wasm function install, enable, disable.
     ...functionExecutors(write),
+    ...cartTransformExecutors(write),
+    ...paymentCustomizationExecutors(write),
+    ...deliveryCustomizationExecutors(write),
+    ...validationExecutors(write),
     ...appExecutors(write, deps.events ?? eventsConfigFromEnv({})),
     ...platformAppExecutors(deps.events ?? eventsConfigFromEnv({})),
 
@@ -337,7 +358,9 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
       let result: Awaited<ReturnType<typeof refundOrder>>;
       try {
         requirePaymentsShop(deps.paymentsShop, orgId, () => new WriteError(409, paymentsShopMessage, [{ field: [], message: paymentsShopMessage, code: PAYMENTS_SHOP_CODE }]));
-        result = await refundOrder(db, stripe, orgId, requestId, parseStoredRefundParams(p), await actorReadsPersonalData(db, requester), p.surface === "graphql", settlementTax(stripe, deps.checkout?.tax), deps.checkout?.registry);
+        const input = parseStoredRefundParams(p);
+        if (p.processReturn) input.processing = { plan: p.processReturn as ProcessPlan, app: requester.app };
+        result = await refundOrder(db, stripe, orgId, requestId, input, await actorReadsPersonalData(db, requester), p.surface === "graphql", settlementTax(stripe, deps.checkout?.tax), deps.checkout?.registry);
       } catch (error) {
         throw await refundExecutionError(db, orgId, requestId, error);
       }

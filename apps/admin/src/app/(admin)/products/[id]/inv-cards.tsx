@@ -4,6 +4,7 @@ import { SimpleSelect } from "../../../../components/ui/select.tsx";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { useRecordVersion } from "../../../../components/record-version.tsx";
+import { btn } from "../../../../components/inv-ui/styles.ts";
 import { ContextualSaveBar } from "../../../../components/inv-ui/contextual-save-bar.tsx";
 import { NoticeBanner, noticeFrom, type Notice } from "../../../../components/inv-ui/notices.tsx";
 import { invWrite, type InvWriteResult } from "../../../../lib/inv/client.ts";
@@ -13,6 +14,8 @@ import {
   metafieldChanges,
   metafieldDrafts,
   metafieldNameProblem,
+  restoreHiddenEdits,
+  scopeProductMetafields,
   variantDraft,
   variantPatch,
   type MetafieldDraft,
@@ -26,8 +29,9 @@ import { TaxShippingCard } from "./tax-shipping-card.tsx";
 
 type Props = {
   product: ProductView;
+  editableMetafields: boolean;
   productMetafields: MetafieldRow[];
-  productDefs: MetafieldDefinition[];
+  productDefs: MetafieldDefinition[] | null;
   variantMetafields: Record<string, MetafieldRow[]>;
   variantDefs: MetafieldDefinition[];
 };
@@ -45,7 +49,7 @@ function draftsFrom(p: Props): Drafts {
     giftCard: p.product.isGiftCard,
     taxCode: p.product.taxCode ?? "",
     variants: Object.fromEntries(p.product.variants.map((v) => [v.id, variantDraft(v)])),
-    product: metafieldDrafts(p.productMetafields, p.productDefs),
+    product: metafieldDrafts(p.productMetafields, p.productDefs ?? []),
     variantMf: Object.fromEntries(p.product.variants.map((v) => [v.id, metafieldDrafts(p.variantMetafields[v.id] ?? [], p.variantDefs)])),
   };
 }
@@ -59,15 +63,18 @@ export function InvCards(props: Props) {
   const [variantId, setVariantId] = useState(product.variants[0]?.id ?? "");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
-  const [reloadAfter, setReloadAfter] = useState<ProductView | null>(null);
+  const [reloadAfter, setReloadAfter] = useState<{ product: ProductView; hiddenEdits: ReadonlyMap<string, string | null> } | null>(null);
 
   const patch = (key: keyof Drafts, value: Drafts[keyof Drafts]) => setDrafts((d) => ({ ...d, [key]: value }));
   const changeVariant = (id: string, change: Partial<VariantDraft>) =>
     setDrafts((d) => ({ ...d, variants: { ...d.variants, [id]: { ...(d.variants[id] as VariantDraft), ...change } } }));
 
   const variantPatches = product.variants.map((v) => ({ v, patch: variantPatch(v, drafts.variants[v.id] ?? variantDraft(v)) }));
-  const productChanges = metafieldChanges(productMetafields, drafts.product);
-  const variantChanges = product.variants.map((v) => ({ v, changes: metafieldChanges(variantMetafields[v.id] ?? [], drafts.variantMf[v.id] ?? []) }));
+  const scoped = scopeProductMetafields(props.productDefs, props.product.categoryId, productMetafields, drafts.product);
+  const pendingHidden = props.editableMetafields && scoped.hiddenEdits.size > 0;
+  const changes = props.editableMetafields ? metafieldChanges : () => ({ set: [], remove: [] });
+  const productChanges = changes(scoped.saved, scoped.visible);
+  const variantChanges = product.variants.map((v) => ({ v, changes: changes(variantMetafields[v.id] ?? [], drafts.variantMf[v.id] ?? []) }));
   const dirty =
     drafts.giftCard !== product.isGiftCard ||
     taxCodePayload(drafts.taxCode) !== product.taxCode ||
@@ -75,9 +82,14 @@ export function InvCards(props: Props) {
     hasMetafieldChanges(productChanges) ||
     variantChanges.some((x) => hasMetafieldChanges(x.changes));
 
-  if (product !== props.product && (product.id !== props.product.id || !dirty || (reloadAfter && reloadAfter !== props.product))) {
+  if (product !== props.product && (product.id !== props.product.id || !dirty || (reloadAfter && reloadAfter.product !== props.product))) {
+    const next = draftsFrom(props);
+    if (product.id === props.product.id && props.editableMetafields) {
+      // A category change can arrive before a save refresh. Keep the edits hidden at the time of the write.
+      next.product = restoreHiddenEdits(next.product, reloadAfter?.hiddenEdits ?? scoped.hiddenEdits);
+    }
     setBase(props);
-    setDrafts(draftsFrom(props));
+    setDrafts(next);
     setReloadAfter(null);
     if (notice?.kind === "conflict") setNotice(null);
   }
@@ -90,7 +102,11 @@ export function InvCards(props: Props) {
   }
 
   async function save() {
-    const named = [...drafts.product, ...Object.values(drafts.variantMf).flat()].find((d) => d.isNew && metafieldNameProblem(d));
+    if (scoped.conflict) {
+      setNotice({ kind: "error", message: "This metafield belongs to a different product category. Check its namespace and key." });
+      return;
+    }
+    const named = [...scoped.visible, ...Object.values(drafts.variantMf).flat()].find((d) => d.isNew && metafieldNameProblem(d));
     if (named) {
       setNotice({ kind: "error", message: metafieldNameProblem(named) ?? "Check the metafield names." });
       return;
@@ -158,8 +174,8 @@ export function InvCards(props: Props) {
     }
     const problem = failed ? noticeFrom(failed) : null;
     if (problem) setNotice(problem);
-    else setNotice({ kind: "ok", message: "Changes saved" });
-    if (!problem || problem.kind === "conflict") setReloadAfter(props.product);
+    else setNotice({ kind: "ok", message: pendingHidden ? "Visible changes saved" : "Changes saved" });
+    if (!problem || problem.kind === "conflict") setReloadAfter({ product: props.product, hiddenEdits: scoped.hiddenEdits });
     else if (wrote) setBase({ ...base, product: savedProduct });
     if (wrote) router.refresh();
   }
@@ -169,7 +185,21 @@ export function InvCards(props: Props) {
 
   return (
     <div className="mt-6 space-y-4" aria-label="More product settings">
-      {dirty && <ContextualSaveBar message="Unsaved changes" note="Applies to inventory settings, tax, shipping, gift card status and metafields." onDiscard={discard} onSave={() => void save()} busy={busy} />}
+      {dirty && (
+        <ContextualSaveBar
+          message="Unsaved changes"
+          note={pendingHidden ? "Save applies to visible changes. Discard also clears unsaved edits for other categories." : "Applies to inventory settings, tax, shipping, gift card status and metafields."}
+          onDiscard={discard}
+          onSave={() => void save()}
+          busy={busy}
+        />
+      )}
+      {!dirty && pendingHidden && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted">
+          <p role="status">You have unsaved metafields in another category. Switch back to edit or save them.</p>
+          <button type="button" className={btn.secondary} disabled={busy} onClick={discard}>Discard hidden edits</button>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-base font-semibold text-fg">Inventory, tax and shipping</h2>
         <DuplicateAction productId={product.id} title={product.title} />
@@ -177,10 +207,24 @@ export function InvCards(props: Props) {
       <NoticeBanner notice={notice} />
       <InventorySettingsCard variants={product.variants} drafts={drafts.variants} onChange={changeVariant} />
       <TaxShippingCard variants={product.variants} drafts={drafts.variants} isGiftCard={drafts.giftCard} onGiftCard={(on) => patch("giftCard", on)} taxCode={drafts.taxCode} onTaxCode={(v) => patch("taxCode", v)} onChange={changeVariant} />
-      <MetafieldsCard title="Product metafields" empty="This product has no metafields yet." drafts={drafts.product} onChange={(next) => patch("product", next)} />
+      {props.productDefs ? (
+        <MetafieldsCard
+          title="Product metafields"
+          readOnly={!props.editableMetafields}
+          empty="No metafields apply to this product yet."
+          drafts={scoped.visible}
+          onChange={(next) => patch("product", [...scoped.hidden, ...next])}
+          headerExtra={props.productDefs.some((d) => d.categoryIds?.length) && (
+            <span className="text-xs text-muted">
+              {props.product.categoryId ? "Showing fields for the saved category." : "Choose and save a category to see its fields."} Values in other categories are kept.
+            </span>
+          )}
+        />
+      ) : <p role="alert" className="text-sm text-danger">Could not load product metafield definitions. Reload to edit these fields.</p>}
       {product.variants.length > 0 && (
         <MetafieldsCard
           title="Variant metafields"
+          readOnly={!props.editableMetafields}
           empty="This variant has no metafields yet."
           drafts={drafts.variantMf[selected] ?? []}
           onChange={(next) => setDrafts((d) => ({ ...d, variantMf: { ...d.variantMf, [selected]: next } }))}

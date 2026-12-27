@@ -107,6 +107,8 @@ const moneySet = obj({ shop_money: obj({ amount: str(), currency_code: str() }),
 const returnLine = obj({
   id: str(), line_item_id: str(), quantity: int(), return_reason: str(), customer_note: personal(nullableStr()), processed_quantity: int(), restocked_quantity: int(),
 });
+const feeChange = obj({ admin_graphql_api_id: str(), before_minor: str(), after_minor: nullableStr() });
+const feeChanges = obj({ updates: arr(feeChange), removals: arr(feeChange) });
 const returnShape = obj({
   id: int(), admin_graphql_api_id: str(), name: str(), status: str(), order_id: int(), order_name: str(), order_admin_graphql_api_id: str(),
   requested_at: str(), approved_at: nullableStr(), closed_at: nullableStr(), updated_at: str(),
@@ -129,7 +131,7 @@ const shipmentLine = obj({
   id: str(), inventoryItemId: str(), quantity: int(), acceptedQuantity: int(), rejectedQuantity: int(), damagedQuantity: int(), qualityControlQuantity: int(),
 }, ["id", "inventoryItemId", "quantity"]);
 const shipment = obj({
-  id: str(), transferId: str(), status: str(), trackingNumber: nullableStr(), trackingCompany: nullableStr(), trackingUrl: nullableStr(), estimatedArrivalAt: nullableStr(),
+  id: str(), transferId: str(), version: int(), barcode: nullableStr(), status: str(), trackingNumber: nullableStr(), trackingCompany: nullableStr(), trackingUrl: nullableStr(), estimatedArrivalAt: nullableStr(),
   shippedAt: nullableStr(), receivedAt: nullableStr(), createdAt: str(), totalQuantity: int(), receivedQuantity: int(), lines: arr(shipmentLine),
 }, ["id", "transferId", "status", "lines"]);
 const purchaseOrder = obj({
@@ -173,9 +175,9 @@ const e = (description: string, emittedBy: string[], payload: Schema, status: To
 
 const coreCatalogue = {
   "products/create": e("A product was created, became active, or went on sale at its scheduled publish time.", ["cm.product.create", "cm.product.duplicate", "cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit"], resource("product")),
-  "products/update": e("A product, its variants, stock, metafields or collection membership changed.", ["cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit", "cm.tags.bulk_update", "cm.product_options.set", "cm.variant.create", "cm.variant.update", "cm.price.set", "cm.inventory.set", "cm.collection.update", "cm.metafield.set", "cm.metafield.delete"], resource("product")),
+  "products/update": e("A product, its variants, stock, metafields or collection membership changed.", ["cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit", "cm.tags.bulk_update", "cm.product_options.set", "cm.product_options.edit", "cm.variant.create", "cm.variant.update", "cm.product_media.reorder", "cm.variant.append_media", "cm.variant.detach_media", "cm.variant.bulk_create", "cm.variant.bulk_delete", "cm.variant.bulk_reorder", "cm.inventory.item_update", "cm.price.set", "cm.inventory.set", "cm.collection.update", "cm.metafield.set", "cm.metafield.delete"], resource("product")),
   "products/delete": e("A product was deleted, or left the active catalogue.", ["cm.product.delete", "cm.product.update", "cm.product.bulk_status", "cm.product.bulk_edit"], resource("product")),
-  "collections/create": e("A collection was created.", ["cm.collection.create"], resource("collection")),
+  "collections/create": e("A collection was created.", ["cm.collection.create", "cm.collection.duplicate"], resource("collection")),
   "collections/update": e("A collection, its rules or its membership changed, or it went live at its scheduled publish time.", ["cm.collection.update", "cm.collection.set_rules", "cm.collection.reorder_products", "cm.collection.resync", "cm.metafield.set", "cm.metafield.delete"], resource("collection")),
   "product_publications/update": e("A product was published or unpublished on a sales channel.", ["cm.channel.publish"], obj({ product_id: int(), admin_graphql_api_id: str("gid://shopify/Product/…"), channel: str("the channel's handle"), published: bool() }, ["product_id", "channel", "published"])),
   "collection_publications/update": e("A collection was published or unpublished on a sales channel.", ["cm.channel.publish"], obj({ collection_id: int(), admin_graphql_api_id: str("gid://shopify/Collection/…"), channel: str("the channel's handle"), published: bool() }, ["collection_id", "channel", "published"])),
@@ -203,7 +205,7 @@ const coreCatalogue = {
   "menus/delete": e("A navigation menu was deleted.", ["cm.menu.delete"], resource("menu")),
   "redirects/create": e("A URL redirect was created.", ["cm.redirect.create", "cm.page.update", "cm.content.publish", "cm.content.unpublish", "cm.page.delete", "cm.blog.update", "cm.blog.publish", "cm.blog.unpublish", "cm.blog.delete", "cm.article.update", "cm.article.publish", "cm.article.unpublish", "cm.article.delete"], redirect),
   "redirects/update": e("A URL redirect changed.", ["cm.redirect.update"], redirect),
-  "redirects/delete": e("A URL redirect was deleted.", ["cm.redirect.delete"], redirect),
+  "redirects/delete": e("A URL redirect was deleted.", ["cm.redirect.delete", "cm.redirect.bulk_delete"], redirect),
   "metafield_definitions/create": e("A metafield definition was created.", ["cm.metafield_definition.create"], metafieldDefinition),
   "metafield_definitions/update": e("A metafield definition changed.", ["cm.metafield_definition.update", "cm.metafield_definition.pin", "cm.metafield_definition.unpin"], metafieldDefinition),
   "metafield_definitions/delete": e("A metafield definition was deleted.", ["cm.metafield_definition.delete"], metafieldDefinition),
@@ -291,14 +293,14 @@ const coreCatalogue = {
     latitude: { type: ["number", "null"] }, longitude: { type: ["number", "null"] }, source: str("manual, or the carrier's key"), created_at: str(), updated_at: str(),
   }, ["id", "fulfillmentId", "order_id", "status", "happened_at"])),
   "discounts/create": e("A discount was created.", ["cm.discount.create"], discount),
-  "discounts/update": e("A discount changed.", ["cm.discount.update"], discount),
-  "discounts/delete": e("A discount was deleted.", ["cm.discount.delete"], discount),
+  "discounts/update": e("A discount changed.", ["cm.discount.update", "cm.discount.bulk"], discount),
+  "discounts/delete": e("A discount was deleted.", ["cm.discount.delete", "cm.discount.bulk"], discount),
   "discounts/redeemcode_added": e("A code was added to a code discount (Shopify's discountRedeemCodeBulkAdd): one event per stored code; a refused code has none.", ["cm.discount.redeem_codes_add"], redeemCode),
   "discounts/redeemcode_removed": e("A code was removed from a code discount: one event per deleted code.", ["cm.discount.redeem_codes_delete"], redeemCode),
-  "shipping_zones/create": e("A shipping zone was created.", ["cm.shipping_zone.create"], zone()),
+  "shipping_zones/create": e("A shipping zone was created.", ["cm.shipping_zone.create", "cm.shipping_profile.configure"], zone()),
   "shipping_zones/update": e("A shipping zone changed.", ["cm.shipping_zone.update"], zone({ active: bool() })),
   "shipping_zones/delete": e("A shipping zone was deleted.", ["cm.shipping_zone.delete"], obj({ id: str(), name: str() })),
-  "shipping_rates/create": e("A shipping rate was created.", ["cm.shipping_rate.create"], rate()),
+  "shipping_rates/create": e("A shipping rate was created.", ["cm.shipping_rate.create", "cm.shipping_profile.configure"], rate()),
   "shipping_rates/update": e("A shipping rate changed.", ["cm.shipping_rate.update"], rate({ active: bool() })),
   "shipping_rates/delete": e("A shipping rate was deleted.", ["cm.shipping_rate.delete"], obj({ id: str(), zoneId: str(), name: str() })),
   "scheduled_prices/create": e("A scheduled price was created.", ["cm.scheduled_price.create"], scheduled),
@@ -313,7 +315,7 @@ const coreCatalogue = {
   "shop/domain_set": e("The shop domain binding or verification changed.", ["cm.shop.domain_set", "cm.domain.add", "cm.domain.verify"], obj({ host: str(), verified: bool() })),
   "shop/disable": e("The shop was disabled.", ["cm.shop.disable"], obj({ orgId: str() })),
   "shop/secret_set": e("The named secret was set.", ["cm.shop.secret_set"], obj({ name: str(), set: bool() })),
-  "shop/update": e("A shop setting, store detail, tax registration or origin, policy, checkout or customer account setting, checkout theme or blocks, custom pixel, or risk-hold rule changed.", ["cm.shop.settings_update", "cm.shop.details_update", "cm.shop.update", "cm.checkout.settings_update", "cm.privacy.settings_update", "cm.customer_account.settings_update", "cm.checkout.theme_set", "cm.checkout.blocks_set", "cm.pixel.create", "cm.pixel.update", "cm.pixel.connect", "cm.pixel.disconnect", "cm.pixel.delete", "cm.app.install_source", "cm.app.upgrade_source", "cm.app.uninstall", "cm.tax.set_mode", "cm.tax.add_registration", "cm.tax.expire_registration", "cm.tax.set_origin", "cm.tax.create_override", "cm.tax.update_override", "cm.tax.delete_override", "cm.policy.set", "cm.shop.set_risk_policy"], obj({ name: str(), email: nullableStr(), contactEmail: nullableStr(), ianaTimezone: nullableStr(), address: { type: ["object", "null"] }, unitSystem: str(), weightUnit: str(), currencyFormats: { type: "object" }, orderNumberFormatPrefix: str(), orderNumberFormatSuffix: str(), checkout: { type: "object", description: "the checkout settings after a change to them" }, customerAccounts: { type: "object", description: "the customer account settings after a change to them" }, checkoutTheme: { type: "object", description: "the checkout theme after a change to it" }, customPixel: obj({ id: str(), name: str(), kind: str(), status: str() }), changed: arr(str()), updated: arr(str()), taxMode: str(), previousTaxMode: str(), policy: str(), title: str(), previousVersion: { type: ["integer", "null"] }, deleted: bool(), version: { type: ["integer", "null"] }, holdHighRiskOrders: bool(), previousHoldHighRiskOrders: bool() }, [])),
+  "shop/update": e("A shop setting, store detail, tax registration or origin, policy, checkout or customer account setting, checkout theme or blocks, custom pixel, or risk-hold rule changed.", ["cm.shop.settings_update", "cm.shop.details_update", "cm.shop.update", "cm.checkout.settings_update", "cm.privacy.settings_update", "cm.customer_account.settings_update", "cm.checkout.theme_set", "cm.checkout.blocks_set", "cm.web_pixel.configure", "cm.pixel.create", "cm.pixel.update", "cm.pixel.connect", "cm.pixel.disconnect", "cm.pixel.delete", "cm.app.install_source", "cm.app.upgrade_source", "cm.app.uninstall", "cm.tax.set_mode", "cm.tax.add_registration", "cm.tax.expire_registration", "cm.tax.set_origin", "cm.tax.create_override", "cm.tax.update_override", "cm.tax.delete_override", "cm.policy.set", "cm.shop.set_risk_policy"], obj({ name: str(), email: nullableStr(), contactEmail: nullableStr(), ianaTimezone: nullableStr(), address: { type: ["object", "null"] }, unitSystem: str(), weightUnit: str(), currencyFormats: { type: "object" }, orderNumberFormatPrefix: str(), orderNumberFormatSuffix: str(), checkout: { type: "object", description: "the checkout settings after a change to them" }, customerAccounts: { type: "object", description: "the customer account settings after a change to them" }, checkoutTheme: { type: "object", description: "the checkout theme after a change to it" }, customPixel: obj({ id: str(), name: str(), kind: str(), status: str() }), changed: arr(str()), updated: arr(str()), taxMode: str(), previousTaxMode: str(), policy: str(), title: str(), previousVersion: { type: ["integer", "null"] }, deleted: bool(), version: { type: ["integer", "null"] }, holdHighRiskOrders: bool(), previousHoldHighRiskOrders: bool() }, [])),
   "marketing/sms_opt_in": e("A shopper opted in to the selected SMS list after payment.", [], obj({ customer_id: personal(str()), list_key: str(), consented_at: str() })),
   "customer_segments/create": e("A customer segment was created.", ["cm.customer_segment.create"], obj({ id: str(), version: int() })),
   "customer_segments/update": e("A customer segment was updated.", ["cm.customer_segment.update"], obj({ id: str(), version: int() })),
@@ -326,9 +328,10 @@ const coreCatalogue = {
   "customers/marketing_confirmed": e("A customer opted in to email marketing; they are sent the customer_marketing_confirmation notification.", ["cm.customers.record_marketing_consent"], obj({ id: str() }, ["id"])),
   "customer_payment_methods/update_requested": e("Staff asked a customer to update a saved payment method (the customer_payment_method_update_request notification).", ["cm.customer.request_payment_method_update"], obj({ id: str(), payment_method_id: str() }, ["id"])),
   "orders/link_sent": e("Staff sent the buyer their order status link (the order_link notification).", ["cm.order.send_status_link"], obj({ id: str(), order_id: str() }, ["id"])),
-  "orders/payment_reminder": e("Staff sent the buyer a payment reminder (the payment_reminder notification).", ["cm.order.send_payment_reminder"], obj({ id: str(), order_id: str() }, ["id"])),
+  "orders/payment_reminder": e("Staff sent the buyer a payment reminder (the payment_reminder notification).", ["cm.order.send_payment_reminder"], obj({ id: str(), order_id: str(), payment_schedule_id: str() }, ["id"])),
   "gift_cards/receipt": e("A gift card's buyer is sent a receipt naming the recipient (the gift_card_receipt notification).", ["cm.gift_card.issue"], obj({ id: str(), buyer_id: str(), recipient_id: str() }, ["id"])),
-  "customers/marketing_consent_update": e("A customer's email or SMS marketing consent changed (marketing_consent.channel says which).", ["cm.customers.record_marketing_consent", "cm.customer.sms_consent_update", "cm.customer.create", "cm.customer.update"], customer({ marketing_consent: obj({ channel: str(), state: str(), source: str(), consented_at: str(), opt_in_level: nullableStr() }) })),
+  "customers/marketing_consent_update": e("A customer's email marketing consent changed.", ["cm.customers.record_marketing_consent", "cm.customer.create", "cm.customer.update"], customer({ marketing_consent: obj({ channel: str(), state: str(), source: str(), consented_at: str(), opt_in_level: nullableStr() }) })),
+  "customers/sms_marketing_consent_update": e("A customer's SMS marketing consent changed.", ["cm.customer.sms_consent_update", "cm.customer.create", "cm.customer.update", "cm.customer.merge"], customer({ marketing_consent: obj({ channel: str(), state: str(), source: str(), consented_at: str(), opt_in_level: nullableStr() }) })),
   "customers/data_request": e("A customer's data was requested (GDPR).", ["cm.customers.data_request"], obj({ customer: customerRef, orders_requested: arr(int()), data_request: obj({ id: str() }) })),
   "customers/merge": e("Two customers were merged. The payload has the ids of the kept and the deleted customer and of the merge job, the status (completed) and an empty errors list, as in Shopify's customers/merge webhook.", ["cm.customer.merge"], obj({ admin_graphql_api_customer_kept_id: str(), admin_graphql_api_customer_deleted_id: str(), admin_graphql_api_job_id: nullableStr(), status: str("completed or failed"), errors: arr(obj({ customer_ids: arr(int()), field: str(), message: str() }, ["field", "message"])) })),
   "store_credit/credit": e("Store credit was added to a customer. Shopify has no webhook for this; the name is Archway's.", ["cm.customer.store_credit_credit"], obj({ customer_id: int(), admin_graphql_api_id: str(), entry_id: str(), currency: str(), amount: str(), balance: str(), expires_at: nullableStr() })),
@@ -366,7 +369,8 @@ const coreCatalogue = {
   "webhook_subscriptions/delete": e("An app's subscription was removed.", ["cm.webhook.unsubscribe", "cm.app.upgrade_source", "cm.app.uninstall"], subscription),
   // Orders and fulfilment (lane O).
   "orders/status_links_revoked": e("Every order-status link already sent for an order was ended.", ["cm.order.revoke_status_links"], obj({ id: int(), number: int() })),
-  "orders/updated": e("An order's tags or note changed, it was closed (closed_at set) or reopened (closed_at null), it was cancelled (sent beside orders/cancelled, as Shopify sends it), an edit changed what it costs, a payment for that edit was collected, or its review flag changed.", ["cm.order.update", "cm.order.close", "cm.order.open", "cm.order.cancel", "cm.orders.void", "cm.order.bulk_status", "cm.tags.bulk_update", "cm.order_edit.commit", "cm.order_edit.mark_paid"], order({
+  "orders/updated": e("An order's payment terms, tags or note changed, it was closed (closed_at set) or reopened (closed_at null), it was cancelled (sent beside orders/cancelled, as Shopify sends it), an edit changed what it costs, a payment for that edit was collected, or its review flag changed.", ["cm.order.payment_terms", "cm.order.update", "cm.order.close", "cm.order.open", "cm.order.cancel", "cm.orders.void", "cm.order.bulk_status", "cm.tags.bulk_update", "cm.order_edit.commit", "cm.order_edit.mark_paid"], order({
+    payment_terms_id: nullableStr("sent when manual terms change, null when removed"),
     closed_at: nullableStr("sent when the order was closed or reopened"),
     current_total_price_minor: str("sent by an edit's commit: the order's total after it, in minor units"),
     current_total_shipping_minor: str("sent by an edit's commit: the order's shipping total after it, in minor units"),
@@ -396,14 +400,14 @@ const coreCatalogue = {
   }, ["admin_graphql_api_order_id", "risk_level", "facts"])),
   "orders/cancelled": e("An order was cancelled. An imported one (imported: true) carries only its id and number.", ["cm.order.cancel", "cm.orders.void", "cm.order.import"], {
     ...order({ restock: bool(), cancelled_by: str() }),
-    properties: { ...order().properties, id: { type: ["integer", "string"] }, number: int(), restock: bool(), cancelled_by: str(), async_payment_failed: bool("An asynchronous checkout payment failed"), imported },
+    properties: { ...order().properties, id: { type: ["integer", "string"] }, number: int(), restock: bool(), cancelled_by: str(), notify_customer: bool(), async_payment_failed: bool("An asynchronous checkout payment failed"), imported },
     required: ["id"],
   }),
   "orders/fulfilled": e("Every line of an order is fulfilled.", ["cm.fulfillment.create", "cm.fulfillment.cancel"], order()),
   "orders/partially_fulfilled": e("Some of an order's lines are fulfilled.", ["cm.fulfillment.create", "cm.fulfillment.cancel"], order()),
   "draft_orders/create": e("A draft order was created.", ["cm.draft_order.create"], draftOrder),
-  "draft_orders/update": e("A draft order changed or was completed.", ["cm.draft_order.update", "cm.draft_order.complete", "cm.tags.bulk_update"], draftOrder),
-  "draft_orders/delete": e("A draft order was deleted.", ["cm.draft_order.delete"], draftOrder),
+  "draft_orders/update": e("A draft order changed or was completed.", ["cm.draft_order.update", "cm.draft_order.bulk", "cm.draft_order.complete", "cm.tags.bulk_update"], draftOrder),
+  "draft_orders/delete": e("A draft order was deleted.", ["cm.draft_order.delete", "cm.draft_order.bulk"], draftOrder),
   // Gift cards, returns and abandoned checkouts (lane R).
   "gift_cards/create": e("A gift card was issued or imported.", ["cm.gift_card.issue", "cm.gift_card.import"], giftCard),
   // A late high-risk Stripe charge that holds a paid order disables the cards it issued (gift_cards/disable): a webhook, so no governed action
@@ -419,13 +423,34 @@ const coreCatalogue = {
     billing_mode: str("byok, merchant_wallet or platform_consolidated"), provider_reference: nullableStr("the carrier's id for the adjustment"),
     reason: personal(nullableStr("the carrier's or the person's words for the adjustment")), declared_weight_grams: { type: ["integer", "null"] }, actual_weight_grams: { type: ["integer", "null"] },
   }, ["id", "label_id", "order_id", "currency", "carrier_cost", "platform_fee", "billed", "billing_mode"])),
+  "reverse_deliveries/attach_deliverable": e("Shipping information was attached to a reverse delivery.", ["cm.return.delivery_create", "cm.return.delivery_update"], obj({
+    id: int(), admin_graphql_api_id: str(), return: obj({ id: int(), admin_graphql_api_id: str() }),
+    order_id: str(), return_id: str(), delivery_id: str(), delivery_version: int(), notify_customer: bool(),
+    shipping_deliverable: obj({
+      tracking: { ...obj({ carrier_name: nullableStr(), tracking_number: personal(nullableStr()), tracking_url: personal(nullableStr()) }), type: ["object", "null"] },
+      label: { ...obj({ public_file_url: personal(str()), created_at: str() }), type: ["object", "null"] },
+    }),
+  })),
+  "reverse_fulfillment_orders/dispose": e("Returned goods received a disposition at the warehouse.", ["cm.return.dispose", "cm.return.process", "cm.return.restock", "cm.payment.refund"], obj({
+    id: int(), admin_graphql_api_id: str(), dispositions: arr(obj({
+      reverse_fulfillment_order_line_item_id: str(), reverse_delivery_line_item_id: nullableStr(), location_id: nullableStr(), quantity: { type: "integer", minimum: 1 },
+      type: { type: "string", enum: ["restocked", "not_restocked", "missing", "processing_required"] },
+    }, ["reverse_fulfillment_order_line_item_id", "location_id", "quantity", "type"])),
+  })),
   "returns/request": e("A return was requested.", ["cm.return.request", "cm.return.create"], returnShape),
   "returns/approve": e("A return was approved.", ["cm.return.approve", "cm.return.create"], returnShape),
   "returns/decline": e("A return was declined.", ["cm.return.decline"], returnShape),
-  "returns/receive": e("Returned goods arrived.", ["cm.return.receive"], returnShape),
-  "returns/restock": e("Returned goods were put back on hand.", ["cm.return.restock"], returnShape),
-  "returns/close": e("A return was closed.", ["cm.return.close"], returnShape),
-  "returns/process": e("An exchange balance was paid through Stripe: the return is processed (Shopify's topic for a processed return).", ["cm.return.settle_exchange"], returnShape),
+  "returns/receive": e("Returned goods arrived.", ["cm.return.receive", "cm.return.process", "cm.payment.refund"], returnShape),
+  "returns/restock": e("Returned goods were put back on hand.", ["cm.return.restock", "cm.return.dispose", "cm.return.process", "cm.payment.refund"], returnShape),
+  "returns/cancel": e("An unprocessed return was canceled.", ["cm.return.cancel"], returnShape),
+  "returns/update": e("Unprocessed units were removed from a return.", ["cm.return.remove"], obj({
+    id: int(), admin_graphql_api_id: str(), order_id: int(),
+    return_line_items: obj({ removals: arr(obj({ admin_graphql_api_id: str(), delta: { type: "integer", minimum: 1 } })) }),
+    restocking_fees: feeChanges, return_shipping_fees: feeChanges,
+  })),
+  "returns/close": e("A return was closed.", ["cm.return.close", "cm.return.remove"], returnShape),
+  "returns/reopen": e("A closed return was reopened.", ["cm.return.reopen"], returnShape),
+  "returns/process": e("Return lines were processed or an exchange balance was settled.", ["cm.return.process", "cm.return.settle_exchange", "cm.payment.refund"], returnShape),
   "checkouts/payment_failed": e("A payment attempt on a checkout failed (a declined card, a failed bank debit). The checkout stays open and held unless `terminal`: Stripe cancelled the payment intent, and the checkout was released (`released`). Queued once per Stripe event.", [], obj({
     checkoutId: str(), orderId: nullableStr("the order the checkout already made, when it has one"), orderNumber: { type: ["integer", "null"] }, paymentIntent: str(), attempt: int("how many failed attempts the checkout has, this one included"),
     errorCode: nullableStr(), declineCode: nullableStr(), message: personal(nullableStr()), amountMinor: str("minor units, as a string"), currency: str(), terminal: bool(), released: bool(), occurredAt: str(),
@@ -435,6 +460,9 @@ const coreCatalogue = {
   "markets/create": e("A market was created.", ["cm.market.create"], market),
   "markets/update": e("A market, its countries, catalog or fixed prices changed.", ["cm.market.update", "cm.market.set_prices", "cm.market.remove_prices", "cm.market.set_catalog"], market),
   "markets/delete": e("A market was deleted.", ["cm.market.delete"], market),
+  "markets_backup_region/update": e("The shop's backup region changed.", ["cm.market.backup_region_update", "cm.market.create", "cm.market.update", "cm.market.delete"], obj({
+    admin_graphql_api_id: str("gid://shopify/MarketRegion/…"), code: str("Two-letter country code"),
+  })),
   "exchange_rates/update": e("An exchange rate was stored, by hand or by the refresh.", ["cm.exchange_rate.set", "cm.exchange_rate.refresh", "cm.market.create", "cm.market.update"], exchangeRate),
   // Shopify importer (lane I).
   "imports/create": e("An import run was recorded.", ["cm.import.record_run"], obj({
@@ -449,10 +477,10 @@ const coreCatalogue = {
   "bundles/create": e("A fixed bundle was created.", ["cm.bundle.create"], bundle),
   "bundles/update": e("A bundle's components or price changed.", ["cm.bundle.update"], bundle),
   "bundles/delete": e("A bundle was deleted.", ["cm.bundle.delete"], bundle),
-  "inventory_levels/update": e("Stock at a location changed (one row per level, its final state).", ["cm.inventory.adjust", "cm.inventory.move", "cm.location.deactivate", "cm.inventory.receive_incoming", "cm.inventory.transfer_ship", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.ship", "cm.inventory_shipment.receive", "cm.purchase_order.order", "cm.purchase_order.receive", "cm.purchase_order.close"], inventoryLevel),
+  "inventory_levels/update": e("Stock at a location changed (one row per level, its final state).", ["cm.inventory.activate", "cm.inventory.transfer_ready", "cm.inventory.toggle_activation", "cm.inventory.adjust", "cm.inventory.move", "cm.location.deactivate", "cm.inventory.receive_incoming", "cm.inventory.transfer_ship", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit", "cm.inventory_shipment.receive", "cm.purchase_order.order", "cm.purchase_order.receive", "cm.purchase_order.close"], inventoryLevel),
   "variants/in_stock": e(
     "A product variant came back into stock (online sellable inventory crossed from zero or below to above zero).",
-    ["cm.inventory.adjust", "cm.inventory.move", "cm.inventory.receive_incoming", "cm.inventory.set", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.receive", "cm.purchase_order.receive", "cm.location.deactivate", "cm.order.cancel", "cm.orders.void", "cm.order.edit", "cm.order_edit.commit", "cm.return.restock"],
+    ["cm.inventory.activate", "cm.inventory.adjust", "cm.inventory.move", "cm.inventory.receive_incoming", "cm.inventory.set", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.receive", "cm.purchase_order.receive", "cm.location.deactivate", "cm.order.cancel", "cm.orders.void", "cm.order.edit", "cm.order_edit.commit", "cm.return.restock", "cm.return.dispose", "cm.return.process", "cm.payment.refund"],
     obj({
       id: int("the variant's numeric id"),
       product_id: int("the parent product's numeric id"),
@@ -467,12 +495,13 @@ const coreCatalogue = {
   "inventory_levels/low_stock": e("Available stock fell to or under the level's low-stock threshold. A database trigger queues it, so every path that moves stock is covered.", [], obj({
     admin_graphql_api_id: str(), inventory_item_id: str(), variant_id: int(), location_id: str(), sku: nullableStr(), available: int(), threshold: int(),
   })),
-  "inventory_shipments/create": e("A shipment of part of a transfer was created.", ["cm.inventory_shipment.create"], shipment),
-  "inventory_shipments/update": e("A shipment shipped.", ["cm.inventory_shipment.ship"], shipment),
+  "inventory_shipments/create": e("A shipment of part of a transfer was created.", ["cm.inventory_shipment.create", "cm.inventory_shipment.create_in_transit"], shipment),
+  "inventory_shipments/delete": e("A draft shipment was deleted.", ["cm.inventory_shipment.delete"], shipment),
+  "inventory_shipments/update": e("A shipment changed or shipped.", ["cm.inventory_shipment.update", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit"], shipment),
   "inventory_shipments/receive": e("A shipment's lines were received.", ["cm.inventory_shipment.receive"], shipment),
-  "inventory_transfers/create": e("A stock transfer was created.", ["cm.inventory.transfer_create"], transfer),
-  "inventory_transfers/update": e("A draft transfer changed.", ["cm.inventory.transfer_update"], transfer),
-  "inventory_transfers/ship": e("A transfer shipped.", ["cm.inventory.transfer_ship", "cm.inventory_shipment.ship"], transfer),
+  "inventory_transfers/create": e("A stock transfer was created.", ["cm.inventory.transfer_create", "cm.inventory.transfer_ready"], transfer),
+  "inventory_transfers/update": e("A draft transfer changed.", ["cm.inventory.transfer_update", "cm.inventory.transfer_ready"], transfer),
+  "inventory_transfers/ship": e("A transfer shipped.", ["cm.inventory.transfer_ship", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit"], transfer),
   "inventory_transfers/receive": e("A transfer's lines were received.", ["cm.inventory.transfer_receive", "cm.inventory_shipment.receive"], transfer),
   "inventory_transfers/cancel": e("A transfer was cancelled.", ["cm.inventory.transfer_cancel"], transfer),
   "inventory_transfers/delete": e("A draft transfer was deleted.", ["cm.inventory.transfer_delete"], transfer),
@@ -484,7 +513,7 @@ const coreCatalogue = {
   "purchase_orders/delete": e("A draft purchase order was deleted.", ["cm.purchase_order.delete"], purchaseOrder),
   // Subscriptions (lane S).
   "selling_plan_groups/create": e("A selling plan group was created.", ["cm.selling_plan_group.create"], sellingPlanGroup),
-  "selling_plan_groups/update": e("A selling plan group changed.", ["cm.selling_plan_group.update"], sellingPlanGroup),
+  "selling_plan_groups/update": e("A selling plan group changed.", ["cm.selling_plan_group.update", "cm.selling_plan_group.set_membership"], sellingPlanGroup),
   "selling_plan_groups/delete": e("A selling plan group was deleted.", ["cm.selling_plan_group.delete"], sellingPlanGroup),
   "subscription_contracts/create": e("A subscription contract started (from a paid subscription checkout, or made through the Admin API on a customer's saved card).", ["cm.subscription.draft_commit", "cm.subscription.atomic_create"], contract),
   "subscription_contracts/cancel": e("A subscription contract was cancelled (by staff, by the customer, with its order, or at Stripe). `subscription_contracts/update` is queued too.", ["cm.subscription.cancel", "cm.order.cancel"], contract),
@@ -493,8 +522,8 @@ const coreCatalogue = {
   "subscription_contracts/expire": e("A subscription contract expired.", [], contract),
   "subscription_billing_cycles/skip": e("A billing cycle was skipped.", ["cm.subscription.skip"], billingCycle),
   "subscription_billing_cycles/unskip": e("A skipped billing cycle was restored.", ["cm.subscription.unskip"], billingCycle),
-  "subscription_contracts/fail": e("A subscription contract failed because its payment could not be collected (Shopify's SUBSCRIPTION_CONTRACTS_FAIL). `subscription_contracts/update` is queued too.", [], contract),
-  "subscription_contracts/update": e("A subscription contract was cancelled, paused, resumed or skipped, a draft of it was committed, its next billing date was set, a skipped cycle was given back, or its billing state changed.", ["cm.subscription.cancel", "cm.subscription.pause", "cm.subscription.resume", "cm.subscription.skip", "cm.subscription.draft_commit", "cm.subscription.set_next_billing_date", "cm.subscription.unskip"], contract),
+  "subscription_contracts/fail": e("A subscription contract was marked failed or its payment could not be collected (Shopify's SUBSCRIPTION_CONTRACTS_FAIL). `subscription_contracts/update` is queued too.", ["cm.subscription.fail"], contract),
+  "subscription_contracts/update": e("A subscription contract was cancelled, paused, resumed or skipped, a draft of it was committed, its next billing date was set, a skipped cycle was given back, or its billing state or delivery method changed.", ["cm.subscription.fail", "cm.subscription.select_delivery", "cm.subscription.cancel", "cm.subscription.pause", "cm.subscription.resume", "cm.subscription.skip", "cm.subscription.draft_commit", "cm.subscription.set_next_billing_date", "cm.subscription.unskip"], contract),
   "subscription_billing_attempts/success": e("A renewal was paid and its order made.", [], billingAttempt),
   "subscription_billing_attempts/failure": e("A renewal's payment failed.", [], billingAttempt),
   "subscription_billing_attempts/challenged": e("A renewal's payment needs the customer to authenticate it (3-D Secure).", [], billingAttempt),
@@ -502,7 +531,21 @@ const coreCatalogue = {
   "customer_payment_methods/update": e("A saved card was updated.", [], paymentMethod),
   "customer_payment_methods/revoke": e("A saved card was revoked.", [], paymentMethod),
   // Functions.
-  "functions/update": e("Archway-specific (no Shopify topic): a Wasm function module was installed, enabled or disabled; it is named by its UUID, not a discount id.", ["cm.function.install", "cm.function.enable", "cm.function.disable", "cm.app.install_source", "cm.app.upgrade_source", "cm.app.uninstall"], shopFunction),
+  "validations/update": e("Archway-specific (no Shopify topic): this installation's cart and checkout validation changed.",
+    ["cm.validation.create", "cm.validation.update", "cm.validation.delete", "cm.app.install", "cm.app.upgrade_source", "cm.app.uninstall"],
+    obj({ id: str(), function_id: str(), enabled: bool(), block_on_failure: bool(), version: int(), operation: str("create, update or delete") },
+      ["id", "function_id", "enabled", "block_on_failure", "version", "operation"])),
+  "payment_customizations/update": e("Archway-specific (no Shopify topic): a payment customization registration changed.",
+    ["cm.payment_customization.create", "cm.payment_customization.update", "cm.payment_customization.delete", "cm.payment_customization.activate",
+      "cm.app.install", "cm.app.upgrade_source", "cm.app.uninstall"],
+    obj({ id: str(), function_id: str(), enabled: bool(), version: int(), operation: str("create, update, activate or delete") },
+      ["id", "function_id", "enabled", "version", "operation"])),
+  "delivery_customizations/update": e("Archway-specific (no Shopify topic): a delivery customization registration changed.",
+    ["cm.delivery_customization.create", "cm.delivery_customization.update", "cm.delivery_customization.delete", "cm.delivery_customization.activate",
+      "cm.app.install", "cm.app.upgrade_source", "cm.app.uninstall"],
+    obj({ id: str(), function_id: str(), enabled: bool(), version: int(), operation: str("create, update, activate or delete") },
+      ["id", "function_id", "enabled", "version", "operation"])),
+  "functions/update": e("Archway-specific (no Shopify topic): a Wasm function module was installed, enabled or disabled; it is named by its UUID, not a discount id.", ["cm.function.install", "cm.function.enable", "cm.function.disable", "cm.cart_transform.create", "cm.cart_transform.delete", "cm.app.install", "cm.app.install_source", "cm.app.upgrade_source", "cm.app.uninstall"], shopFunction),
   // Notification templates.
   "notifications/update": e("A shop customized a notification template or changed its enabled state.", ["cm.notification.update"], obj({
     handle: str(), version: int(), enabled: bool(), customized: bool(), updated_at: str(),
@@ -515,8 +558,14 @@ const coreCatalogue = {
 for (const topic of Object.keys(moduleTopics)) {
   if (Object.hasOwn(coreCatalogue, topic)) throw new Error(`Module topic already registered: ${topic}`);
 }
-/** Shopify's GraphQL enum for a topic: `products/create` is `PRODUCTS_CREATE`. */
-export const topicEnum = (topic: string) => topic.toUpperCase().replace("/", "_");
+// Shopify reserves CUSTOMERS_MARKETING_CONSENT_UPDATE for SMS. Use the same
+// mapping for subscription input, GraphQL output and delivery headers.
+export const CARRIED_BY: Readonly<Record<string, Topic>> = {
+  CUSTOMERS_EMAIL_MARKETING_CONSENT_UPDATE: "customers/marketing_consent_update",
+  CUSTOMERS_MARKETING_CONSENT_UPDATE: "customers/sms_marketing_consent_update",
+};
+const enumByTopic = new Map<string, string>(Object.entries(CARRIED_BY).map(([name, topic]) => [topic, name]));
+export const topicEnum = (topic: string) => enumByTopic.get(topic) ?? topic.toUpperCase().replace("/", "_");
 /** Two topics with one enum spelling would shadow each other in `topicFrom`: a module's `inventory/levels_update` against Shopify's `inventory_levels/update`. */
 export function assertDistinctEnums(topics: string[]) {
   const seen = new Map<string, string>();

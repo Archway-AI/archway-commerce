@@ -19,8 +19,10 @@ export function MetafieldsCard({
   onChange,
   empty,
   headerExtra,
+  readOnly,
 }: {
   title: string;
+  readOnly: boolean;
   drafts: MetafieldDraft[];
   onChange: (next: MetafieldDraft[]) => void;
   empty: string;
@@ -31,20 +33,26 @@ export function MetafieldsCard({
     <section className={`${card} divide-y divide-line`} aria-label={title}>
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
         <h3 className="text-sm font-semibold text-fg">{title}</h3>
+        {readOnly && <span className="text-xs text-muted">Read only</span>}
         {headerExtra}
       </div>
       {drafts.length === 0 ? <p className="px-4 py-4 text-sm text-muted">{empty}</p> : null}
       <ul>
         {drafts.map((d) => (
-          <MetafieldRow key={d.id} draft={d} onChange={(patch) => update(d.id, patch)} onRemove={() => onChange(drafts.filter((x) => x.id !== d.id))} />
+          readOnly || d.appOwned ? (
+            <li key={d.id} className="space-y-1 px-4 py-3 text-sm">
+              <p className="font-medium text-fg">{metafieldLabel(d)}{d.appOwned && <span className="ml-2 text-xs text-muted">Managed by an app</span>}</p>
+              <p className="break-all text-muted">{d.value || "No value"}</p>
+            </li>
+          ) : <MetafieldRow key={d.id} draft={d} onChange={(patch) => update(d.id, patch)} onRemove={() => onChange(drafts.filter((x) => x.id !== d.id))} />
         ))}
       </ul>
-      <div className="px-4 py-3">
+      {!readOnly && <div className="px-4 py-3">
         <button type="button" onClick={() => onChange([...drafts, newMetafieldDraft()])} className={btn.secondary}>
           <Plus className="size-3.5" aria-hidden />
           Add metafield
         </button>
-      </div>
+      </div>}
     </section>
   );
 }

@@ -5,7 +5,7 @@ import { ACTIONS } from "../governance/actions.ts";
 import { DEFAULT_RULES } from "../governance/policy.ts";
 import { stubConnectors } from "../connectors/index.ts";
 import { createApp, createShopApp, opsDepsFromEnv } from "../server.ts";
-import { ACTION_ENTRIES, actionManifest, actionPath, operatorManifest, PERSON_ONLY } from "./manifest.ts";
+import { ACTION_ENTRIES, actionManifest, actionPath, isOperatorAction, operatorManifest, PERSON_ONLY } from "./manifest.ts";
 
 test("every governed action is in the manifest, and the manifest lists no other", () => {
   assert.deepEqual(Object.keys(ACTION_ENTRIES).sort(), Object.keys(ACTIONS).sort());
@@ -25,8 +25,19 @@ test("each entry carries the level, moves_money and a params schema that is an o
     else if (name === "cm.session.console_exchange") assert.equal(a.http.path, "/admin/v1/session/console-exchange");
     // Platform apps (GR-19) are the platform credential's, under /admin/v1/platform/.
     else if (name.startsWith("cm.platform_app.")) assert.match(a.http.path, /^\/admin\/v1\/platform\/(?:apps|shops\/\{orgId\}\/apps)(?:\/|$)/, a.name);
-    // An app's own webhook subscriptions and a subscription contract's draft (CORE-SUB-1) are asked for through the Admin GraphQL API only.
-    else if (name === "cm.app.webhook_subscribe" || name === "cm.app.webhook_unsubscribe" || name === "cm.app.webhook_update"
+    else if (name === "cm.subscription.select_delivery") assert.equal(a.http.path, "/{shopId}/account/customer/api/2026-10/graphql");
+    // Actions exposed through Admin GraphQL only.
+    else if (name === "cm.cart_transform.create" || name === "cm.cart_transform.delete"
+      || name.startsWith("cm.payment_customization.")
+      || name.startsWith("cm.delivery_customization.")
+      || name.startsWith("cm.validation.")
+      || name === "cm.return.remove" || name === "cm.return.process" || name === "cm.return.dispose" || name === "cm.return.delivery_create" || name === "cm.return.delivery_update"
+      || name === "cm.subscription.billing_cycle_batch" || name === "cm.order.payment_terms" || name === "cm.web_pixel.configure" || name === "cm.app.webhook_subscribe" || name === "cm.app.webhook_unsubscribe" || name === "cm.app.webhook_update"
+      || name === "cm.draft_order.bulk" || name === "cm.discount.bulk" || name === "cm.file.batch" || name === "cm.redirect.bulk_delete" || name === "cm.saved_search.manage" || name === "cm.selling_plan_group.set_membership"
+      || name === "cm.product_options.edit" || name === "cm.inventory.transfer_ready" || name === "cm.inventory.toggle_activation" || name === "cm.shipping_profile.configure"
+      || name === "cm.product_media.reorder" || name === "cm.variant.append_media" || name === "cm.variant.detach_media"
+      || name === "cm.variant.bulk_create" || name === "cm.variant.bulk_delete" || name === "cm.variant.bulk_reorder" || name === "cm.collection.duplicate"
+      || name === "cm.order_edit.update_discount" || name === "cm.subscription.fail"
       || name === "cm.subscription.draft_open" || name === "cm.subscription.draft_edit" || name === "cm.subscription.draft_commit"
       || name === "cm.subscription.set_next_billing_date" || name === "cm.subscription.unskip"
       || name === "cm.subscription.create" || name === "cm.subscription.atomic_create"
@@ -53,7 +64,8 @@ test("a price change and a scheduled price say what their size is measured in", 
 
 test("the operator manifest is the same actions as tools, with the outcome an agent gets", () => {
   const op = operatorManifest("/admin/v1/orgs/:orgId");
-  assert.equal(op.writes.length, Object.keys(ACTIONS).length - PERSON_ONLY.size, "every action is a tool except the ones only a person asks for");
+  const expected = (Object.keys(ACTIONS) as (keyof typeof ACTIONS)[]).filter(isOperatorAction).sort();
+  assert.deepEqual(op.writes.map((w) => w.action).sort(), expected, "every non-person-only REST org action is an operator tool");
   assert.ok(!op.writes.some((w) => PERSON_ONLY.has(w.action)));
   const tools = new Set(op.writes.map((w) => w.tool));
   assert.equal(tools.size, op.writes.length, "tool names are unique");
@@ -78,8 +90,10 @@ test("the stub connector set has every port", () => {
   assert.equal(c.analytics.length, 4);
 });
 
-// The app API's entries name the version they were written for (2026-10); the server routes /admin/api/:version.
-const normRoute = (path: string) => path.replace(/\{[^}]+\}/g, ":_").replace(/:[A-Za-z0-9_]+(\{[^}]*\})?/g, ":_").replace(/^\/admin\/api\/[^/]+\//, "/admin/api/:_/");
+// Match named placeholders and Hono parameters, including the shop ID's numeric constraint.
+const normRoute = (path: string) => path
+  .replace(/:\w+(?:\{(?:[^{}]|\{[^{}]*\})*\})?|\{\w+\}/g, ":_")
+  .replace(/^\/(admin|:_\/account\/customer)\/api\/[^/]+\//, "/$1/api/:_/");
 
 /** Mutating routes under /admin/v1/orgs/:orgId that are not governed actions, each with the reason. */
 const NON_ACTION_ADMIN_WRITES: ReadonlySet<string> = new Set([

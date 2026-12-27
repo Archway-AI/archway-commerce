@@ -83,6 +83,23 @@ describe("Admin GraphQL: bulk discount codes", () => {
     const out = data.discountRedeemCodeBulkAdd;
     assert.deepEqual(out.userErrors, []);
     assert.match(out.bulkCreation.id, /^gid:\/\/shopify\/DiscountRedeemCodeBulkCreation\/[0-9a-f-]{36}$/);
+    const matches = await gql(`{
+      byCode: discountNodesCount(query: "code:spring-001") { count }
+      byText: discountNodes(first: 5,query: "spring-002") { nodes { id } }
+    }`);
+    assert.equal(matches.byCode.count, 1);
+    assert.deepEqual(matches.byText.nodes, [{ id: discountGid }]);
+    const byCode = await gql(`{
+      first: codeDiscountNodeByCode(code: "spring") { id }
+      additional: codeDiscountNodeByCode(code: "Spring-001") { id }
+      absent: codeDiscountNodeByCode(code: "NotIssued") { id }
+    }`);
+    const counted = await gql(`{
+      allSpring: discountCodesCount(query: "spring") { count precision }
+      capped: discountCodesCount(query: "spring-00 AND times_used:0", limit: 1) { count precision }
+    }`);
+    assert.deepEqual(counted, { allSpring: { count: 3, precision: "EXACT" }, capped: { count: 1, precision: "AT_LEAST" } });
+    assert.deepEqual(byCode, { first: { id: discountGid }, additional: { id: discountGid }, absent: null });
     assert.deepEqual({ ...out.bulkCreation, id: undefined }, {
       id: undefined, done: true, codesCount: 7, importedCount: 2, failedCount: 5,
       codes: { nodes: [
@@ -218,7 +235,7 @@ describe("Admin GraphQL: bulk discount codes", () => {
     assert.equal(await requestsOf(w.shop.orgId, "cm.discount.redeem_codes_delete"), 1);
     const first = (await gql(DELETE, { id: discountGid, ids: [`gid://shopify/DiscountRedeemCode/${discountId}`] })).discountCodeRedeemCodeBulkDelete;
     assert.deepEqual(first.userErrors.map((e: { field: string[]; code: string }) => [e.field, e.code]), [[["ids"], "INVALID"]]);
-    const search = (await gql(DELETE, { id: discountGid, search: "code:BATCH" })).discountCodeRedeemCodeBulkDelete;
+    const search = (await gql(DELETE, { id: discountGid, search: "code:BATCH OR code:SPRING" })).discountCodeRedeemCodeBulkDelete;
     assert.deepEqual(search.userErrors.map((e: { field: string[]; code: string }) => [e.field, e.code]), [[["search"], "INVALID"]]);
     assert.equal((await codeRows(w.shop.orgId)).filter((r) => r.code.startsWith("BATCH-")).length, 98);
     // A code of another discount is not this discount's to delete: refused, and nothing is deleted.
@@ -308,6 +325,28 @@ describe("Admin GraphQL: bulk discount codes", () => {
     assert.equal(lowered.status, 409, await lowered.text());
     const kept = await w.admin(`/discounts/${trio.id}`, { usageLimit: 2, expectedVersion: 1 }, "PATCH");
     assert.equal(kept.status, 200, await kept.text());
+  });
+
+  test("search and saved-search selection share the code connection and protect primary codes", async () => {
+    const id = await createDiscount("AUGUST");
+    await gql(ADD, { id, codes: codesOf("AUGUST-KEEP", "FALL-1", "FALL-2", "AUTUMN-KEEP") });
+    const query = `mutation { savedSearchCreate(input:{name:"Fall",query:"code:'fall'",resourceType:DISCOUNT_REDEEM_CODE}){savedSearch{id} userErrors{message}} }`;
+    const saved = (await gql(query)).savedSearchCreate.savedSearch.id;
+    const read = `query($id:ID!,$saved:ID!) { codeDiscountNode(id:$id) { codeDiscount { ... on DiscountCodeBasic {
+      codes(first:10, savedSearchId:$saved, sortKey:CODE) { nodes { code } }
+    } } } }`;
+    const codes = async () => (await gql(read, { id, saved })).codeDiscountNode.codeDiscount.codes.nodes;
+    assert.deepEqual(await codes(), [{ code: "FALL-1" }, { code: "FALL-2" }]);
+    const del = `mutation($id:ID!,$saved:ID,$search:String) {
+      result:discountCodeRedeemCodeBulkDelete(discountId:$id,savedSearchId:$saved,search:$search){job{done} ${ERRORS}}
+    }`;
+    assert.equal((await gql(del, { id, search: "code:AUGUST" })).result.job, null);
+    assert.equal((await gql(del, { id, saved, search: "code:FALL" })).result.job, null);
+    assert.deepEqual((await gql(del, { id, saved })).result, { job: { done: true }, userErrors: [] });
+    assert.deepEqual(await codes(), []);
+    assert.equal((await gql(del, { id, search: "code:AUTUMN-KEEP" })).result.job.done, true);
+    const remaining = (await codeRows(w.shop.orgId)).filter(row => row.discountId === id.split("/").at(-1));
+    assert.deepEqual(remaining.map(row => row.code), ["AUGUST-KEEP"]);
   });
 });
 

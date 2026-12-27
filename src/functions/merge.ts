@@ -774,13 +774,6 @@ export function priceCartWithFunctions(
     giftCards: context.giftCards,
   });
 
-  const cheapestBefore = baseline.shipping.required && baseline.shipping.options.length > 0
-    ? baseline.shipping.options.reduce(
-        (min, opt) => (opt.amountMinor < min ? opt.amountMinor : min),
-        baseline.shipping.options[0].amountMinor,
-      )
-    : 0n;
-
   // Build built-in discount list (deduped codes in entry order, then automatic) and judge each standalone.
   const codeDefinitions = discounts.flatMap((d) => definitionOf(d, currency) ?? []);
   const allBuiltinDefs: EngineDiscount[] = [...codeDefinitions, ...(context.automatic ?? [])];
@@ -811,9 +804,7 @@ export function priceCartWithFunctions(
     const potential = !eligible || !def
       ? 0n
       : def.kind === "free_shipping"
-        ? (def.maxShippingMinor != null && def.maxShippingMinor < cheapestBefore
-            ? def.maxShippingMinor
-            : cheapestBefore)
+        ? standalone.shippingAmountMinor
         : standalone.amountMinor;
     builtinEntries.push({
       slot: "code",
@@ -846,9 +837,7 @@ export function priceCartWithFunctions(
     const potential = !eligible
       ? 0n
       : def.kind === "free_shipping"
-        ? (def.maxShippingMinor != null && def.maxShippingMinor < cheapestBefore
-            ? def.maxShippingMinor
-            : cheapestBefore)
+        ? standalone.shippingAmountMinor
         : standalone.amountMinor;
     builtinEntries.push({
       slot: "automatic",
@@ -895,7 +884,11 @@ export function priceCartWithFunctions(
   // Mutual combination selection (best potential first, tie-break codes, automatic, functions).
   const pool: PoolCandidate[] = [];
   for (const entry of builtinEntries) {
-    if (entry.eligible) {
+    // A product or order function may change the applicable rate or a free-over
+    // threshold. Let Rust recheck shipping on the new subtotal with zero initial savings.
+    const recheckShipping = baseline.shipping.required && entry.def?.kind === "free_shipping"
+      && entry.standalone.reason === "DISCOUNT_NO_ENTITLED_SHIPPING_LINES";
+    if (entry.eligible || recheckShipping) {
       pool.push({
         kind: "builtin",
         orderIndex: entry.orderIndex,

@@ -10,7 +10,7 @@ import type { AdminGraphqlCtx } from "./context.ts";
 import { adminGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
 import type { GenericUserError } from "./mutations.ts";
-import { collectionNode, customerNode, findCollectionByGid, findCustomerByGid } from "./queries.ts";
+import { collectionNode, customerNode, findCollectionByGid, findCustomerByGid, shopNode } from "./queries.ts";
 
 const CUSTOMER_FIELDS = ["email", "firstName", "lastName", "locale", "note", "phone", "tags", "taxExempt", "taxExemptions"];
 const COLLECTION_FIELDS = ["descriptionHtml", "handle", "image", "seo", "sortOrder", "title"];
@@ -33,7 +33,7 @@ function inputPaths(argument: string, errors: GenericUserError[]): GenericUserEr
 async function writeCustomer(ctx: AdminGraphqlCtx, input: Record<string, unknown>, update: boolean) {
   const fail = (errors: GenericUserError[]) => ({ customer: null, userErrors: inputPaths("input", errors) });
   try {
-    if (!update || input.email !== undefined) requirePersonalDataCredential(ctx.credential);
+    if (!update || input.email !== undefined || input.taxExemptions !== undefined) requirePersonalDataCredential(ctx.credential);
     assertKnownKeys(input, update ? [...CUSTOMER_FIELDS, "id"] : CUSTOMER_FIELDS);
     const { id, ...profile } = input;
     const body = customerInput(profile);
@@ -101,6 +101,30 @@ async function writeCollection(ctx: AdminGraphqlCtx, input: Record<string, unkno
 }
 
 export const customerCollectionMutationResolvers = {
+  async collectionDelete(_parent: unknown, { input }: { input: { id: string } }, ctx: AdminGraphqlCtx) {
+    const action = "cm.collection.delete";
+    const field = ["input", "id"];
+    const shop = () => shopNode(ctx);
+    try {
+      const prior = await findPriorGovRequest(ctx, action);
+      let params: Params;
+      if (prior?.collectionId === input.id) {
+        params = prior;
+      } else {
+        const row = await findCollectionByGid(ctx, input.id);
+        if (!row) throw new UserError(404, "Collection not found", { field });
+        params = { collectionId: input.id, id: row.id, expectedVersion: row.version };
+      }
+      const ran = await runGoverned(ctx, action, params, { field });
+      if (!ran.ok) return { shop, deletedCollectionId: null, userErrors: ran.userErrors };
+      const saved = shownBody(ran.result) as { legacyId: number };
+      return { shop, deletedCollectionId: adminGid("Collection", saved.legacyId), userErrors: [] };
+    } catch (error) {
+      const userErrors = mapWriteError(error, field);
+      if (!userErrors) throw error;
+      return { shop, deletedCollectionId: null, userErrors };
+    }
+  },
   customerCreate: (_parent: unknown, { input }: { input: Record<string, unknown> }, ctx: AdminGraphqlCtx) =>
     writeCustomer(ctx, input, false),
   customerUpdate: (_parent: unknown, { input }: { input: Record<string, unknown> }, ctx: AdminGraphqlCtx) =>

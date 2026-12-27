@@ -2,17 +2,17 @@
 // Every mutation delegates to an EXISTING governed action (no second write path).
 // Pending approvals return Shopify-shaped userErrors with code PENDING_APPROVAL plus extensions.governance and x-governance-request.
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
-import { WriteError } from "../admin/input.ts";
+import { and, eq, inArray } from "drizzle-orm";
+import { userError, WriteError } from "../admin/input.ts";
 import { ordersCutoff } from "../apps/guard.ts";
 import { actionNeedsAll, satisfies } from "../apps/scopes.ts";
 import { NOT_CONTRACT_OWNER, NOT_GROUP_OWNER, ownsSellingPlanGroup, ownsSubscriptionTarget } from "../subscriptions/ownership.ts";
 import { categoryIdOf } from "../catalog/taxonomy.ts";
 import { pgError } from "../checkout/db-errors.ts";
-import { canonicalJson } from "../governance/canonical.ts";
+import { canonicalJson, paramsDigest } from "../governance/canonical.ts";
 import {
   collections, customers, fulfillmentOrders, govRequests,
-  locations, orders, paymentTransactions, products, refundLines, refunds, variants,
+  locations, orders, products, variants,
 } from "../db/schema.ts";
 import { iso } from "../format.ts";
 import type { ActionName } from "../governance/actions.ts";
@@ -22,16 +22,18 @@ import { GovernanceError } from "../governance/port.ts";
 import type { Params } from "../governance/port.ts";
 import { governed, shownBody } from "../governance/run.ts";
 import type { ExecResult, Governed } from "../governance/run.ts";
-import { ADJUST_REASONS, QUANTITY_NAMES } from "../inventory/input.ts";
-import { RefundError, checkRefund, parseRefundBody, refuseReplacementCard, suggestRefund, unrefundedShipping } from "../orders/refund.ts";
+import { customsCodes } from "./inventory-properties.ts";
+import { activationInput, inventoryItemInput, ADJUST_REASONS, QUANTITY_NAMES } from "../inventory/input.ts";
+import { manualAmount } from "../orders/manual-payment.ts";
+import { RefundError, checkRefund, parseStoredRefundParams, refuseReplacementCard, suggestRefund, unrefundedShipping } from "../orders/refund.ts";
 import type { RefundLineItemInput } from "../orders/refund.ts";
 import { lineStates } from "../orders/state.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { adminGid, isMarketOrder, parseAdminGid, parseMoneyToMinor, parseTypedGid, slugifyHandle, weightToGrams } from "./gids.ts";
+import { adminGid, parseAdminGid, parseMoneyToMinor, parseTypedGid, slugifyHandle, weightToGrams } from "./gids.ts";
 import {
   customerNode, findCollectionByGid, findCustomerByGid, findInventoryItemByGid, findLocationByGid,
-  findOrderByGid, findProductByGid, inventoryItemNode, loadFulfillmentNode, loadShopRow, locationNode,
-  marketRefundNode, orderNode, productNode, refundNode, shopNode, variantNode,
+  findOrderByGid, findProductByGid, inventoryItemNode, inventoryLevelNode, loadFulfillmentNode, loadShopRow, locationNode,
+  findRefundNode, orderNode, productNode, shopNode, variantNode,
 } from "./queries.ts";
 import { minorAsNumber, sumMinor } from "../money/money.ts";
 
@@ -47,7 +49,7 @@ const INVENTORY_SET_CODES = new Set([
   "INVALID_INVENTORY_ITEM", "INVALID_LOCATION", "INVALID_QUANTITY_NEGATIVE", "INVALID_REASON",
   "INVALID_REFERENCE_DOCUMENT", "INVALID_QUANTITY_TOO_HIGH", "INVALID_QUANTITY_TOO_LOW",
   "CHANGE_FROM_QUANTITY_STALE", "INVALID_NAME", "NO_DUPLICATE_INVENTORY_ITEM_ID_GROUP_ID_PAIR",
-  "NON_MUTABLE_INVENTORY_ITEM", "PENDING_APPROVAL", "GOVERNANCE_DENIED",
+  "NON_MUTABLE_INVENTORY_ITEM", "PENDING_APPROVAL", "GOVERNANCE_DENIED", "IDEMPOTENCY_KEY_PARAMETER_MISMATCH",
 ]);
 
 function clampCode(code: string, allowed: ReadonlySet<string>, fallback: string): string {
@@ -56,6 +58,9 @@ function clampCode(code: string, allowed: ReadonlySet<string>, fallback: string)
 
 export function mapWriteError(error: unknown, defaultField: string[] | null, allowed?: ReadonlySet<string>, fallback = "INVALID"): GenericUserError[] | null {
   if (error instanceof GovernanceError) {
+    if (error.code === "idempotency_conflict" && allowed?.has("IDEMPOTENCY_KEY_PARAMETER_MISMATCH")) {
+      return [{ field: defaultField, message: error.message, code: "IDEMPOTENCY_KEY_PARAMETER_MISMATCH" }];
+    }
     const code = error.code === "bad_approval_header" || error.code === "bad_idempotency_key"
       ? (allowed ? clampCode("INVALID_INPUT", allowed, fallback) : "INVALID")
       : (allowed ? clampCode("GOVERNANCE_DENIED", allowed, fallback) : "GOVERNANCE_DENIED");
@@ -92,13 +97,19 @@ export function mapWriteError(error: unknown, defaultField: string[] | null, all
   return null;
 }
 
+function requestKey(ctx: AdminGraphqlCtx, suffix?: string): string | undefined {
+  if (ctx.directiveKey !== undefined) return ctx.directiveKey;
+  if (ctx.hono.req.header("idempotency-key") === undefined) return undefined;
+  const key = idempotencyKeyOf(ctx.hono);
+  return suffix ? `${key}:${suffix}` : key;
+}
+
 /** Looks up a prior governed request for this caller and Idempotency-Key so retries do not drift on mutable version/handle/delta snapshots. */
 export async function findPriorGovRequest(ctx: AdminGraphqlCtx, action: ActionName, keySuffix?: string): Promise<Params | null> {
-  const headerKey = ctx.hono.req.header("idempotency-key");
-  if (headerKey === undefined) return null;
-  let key: string;
+  let key: string | undefined;
   try {
-    key = keySuffix ? `${idempotencyKeyOf(ctx.hono)}:${keySuffix}` : idempotencyKeyOf(ctx.hono);
+    key = requestKey(ctx, keySuffix);
+    if (key === undefined) return null;
   } catch {
     return null;
   }
@@ -141,10 +152,7 @@ export async function runGoverned(
   }
   try {
     const actor = { ...actorFor(ctx.runtime, ctx.hono), orgId: ctx.orgId };
-    const headerKey = ctx.hono.req.header("idempotency-key");
-    const idempotencyKey = headerKey !== undefined
-      ? (opts.keySuffix ? `${idempotencyKeyOf(ctx.hono)}:${opts.keySuffix}` : idempotencyKeyOf(ctx.hono))
-      : randomUUIDv7();
+    const idempotencyKey = requestKey(ctx, opts.keySuffix) ?? randomUUIDv7();
     const out = await governed(ctx.runtime, { action, params, actor, idempotencyKey });
     ctx.hono.header("x-governance-request", out.request.id);
 
@@ -250,6 +258,214 @@ function mergeTags(current: readonly string[], incoming: readonly string[], mode
 }
 
 // ---- Mutation resolvers ---------------------------------------------------------------------
+
+type StockLocation = { locationId: string; ledgerDocumentUri?: string | null; changeFromQuantity?: number | null };
+type InventoryDeltaInput = {
+  name: string; reason: string; referenceDocumentUri?: string | null;
+  changes: (StockLocation & { inventoryItemId: string; delta: number })[];
+};
+type InventoryMoveInput = {
+  reason: string; referenceDocumentUri: string;
+  changes: { inventoryItemId: string; quantity: number; from: StockLocation & { name: string }; to: StockLocation & { name: string } }[];
+};
+
+async function changeStock(ctx: AdminGraphqlCtx, input: InventoryDeltaInput | InventoryMoveInput) {
+  const moving = !("name" in input);
+  const fallbackCode = moving ? "MOVE_QUANTITIES_FAILED" : "ADJUST_QUANTITIES_FAILED";
+  const fail = (path: string[], code: string, message: string) => ({
+    inventoryAdjustmentGroup: null, userErrors: [{ field: ["input", ...path], code, message }],
+  });
+  const { changes, reason, referenceDocumentUri } = input;
+  if (!changes.length || changes.length > 250) return fail(["changes"], fallbackCode, "Supply between 1 and 250 changes.");
+  if (!(ADJUST_REASONS as readonly string[]).includes(reason)) return fail(["reason"], "INVALID_REASON", "Invalid inventory reason.");
+  if ("name" in input && !(QUANTITY_NAMES as readonly string[]).includes(input.name)) {
+    return fail(["name"], "INVALID_QUANTITY_NAME", "Invalid inventory quantity name.");
+  }
+
+  const variantsById = new Map<string, typeof variants.$inferSelect>();
+  const locsById = new Map<string, typeof locations.$inferSelect>();
+  const entries = [];
+  for (const [i, change] of changes.entries()) {
+    const path = ["changes", String(i)];
+    const missingBalance = (...side: string[]) =>
+      fail([...path, ...side, "changeFromQuantity"], fallbackCode, "Supply the current quantity or explicit null.");
+    if ("from" in change) {
+      if (change.from.changeFromQuantity === undefined) return missingBalance("from");
+      if (change.to.changeFromQuantity === undefined) return missingBalance("to");
+    } else if (change.changeFromQuantity === undefined) {
+      return missingBalance();
+    }
+    const item = await findInventoryItemByGid(ctx, change.inventoryItemId);
+    if (!item) return fail([...path, "inventoryItemId"], "INVALID_INVENTORY_ITEM", "Inventory item not found.");
+    variantsById.set(item.id, item);
+    const source = "from" in change ? change.from : change;
+    const loc = await findLocationByGid(ctx, source.locationId);
+    if (!loc?.active) {
+      if ("from" in change) path.push("from");
+      return fail([...path, "locationId"], "INVALID_LOCATION", "Location not found or inactive.");
+    }
+    locsById.set(loc.id, loc);
+    const position = (end: StockLocation) => ({
+      locationId: loc.id, inventoryItemId: item.id, changeFromQuantity: end.changeFromQuantity ?? null,
+      ...(end.ledgerDocumentUri != null ? { ledgerDocumentUri: end.ledgerDocumentUri } : {}),
+    });
+    if ("delta" in change) {
+      entries.push({ ...position(change), delta: change.delta });
+      continue;
+    }
+    const destination = await findLocationByGid(ctx, change.to.locationId);
+    if (!destination?.active) return fail([...path, "to", "locationId"], "INVALID_LOCATION", "Destination location not found or inactive.");
+    if (destination.id !== loc.id) return fail([...path, "to", "locationId"], "DIFFERENT_LOCATIONS", "Use a transfer to move stock between locations.");
+    if (change.quantity <= 0) return fail([...path, "quantity"], "INVALID_QUANTITY_NEGATIVE", "Move a positive quantity.");
+    entries.push({
+      quantity: change.quantity,
+      from: { ...position(change.from), name: change.from.name },
+      to: { ...position(change.to), name: change.to.name },
+    });
+  }
+
+  const body = { reason, ...(referenceDocumentUri != null ? { referenceDocumentUri } : {}), changes: entries };
+  const allowedCodes = new Set([
+    "INVALID_REASON", "INVALID_LOCATION", "INVALID_INVENTORY_ITEM", "INVALID_QUANTITY_NAME", "INVALID_QUANTITY_TOO_HIGH",
+    "INVALID_REFERENCE_DOCUMENT", "CHANGE_FROM_QUANTITY_STALE", "NON_MUTABLE_INVENTORY_ITEM",
+    "PENDING_APPROVAL", "GOVERNANCE_DENIED", "IDEMPOTENCY_KEY_PARAMETER_MISMATCH",
+    ...(moving ? ["DIFFERENT_LOCATIONS", "SAME_QUANTITY_NAME", "INVALID_QUANTITY_NEGATIVE"] : ["INVALID_QUANTITY_TOO_LOW"]),
+  ]);
+  const ran = await runGoverned(ctx, moving ? "cm.inventory.move" : "cm.inventory.adjust",
+    "name" in input ? { inventoryDelta: true, body: { ...body, name: input.name } } : { body },
+    { field: ["input", "changes"], allowedCodes, fallbackCode });
+  return inventoryResult(ctx, ran, variantsById, locsById);
+}
+
+function inventoryResult(
+  ctx: AdminGraphqlCtx, ran: Awaited<ReturnType<typeof runGoverned>>,
+  variantsById: Map<string, typeof variants.$inferSelect>, locsById: Map<string, typeof locations.$inferSelect>,
+) {
+  if (!ran.ok) return { inventoryAdjustmentGroup: null, userErrors: ran.userErrors };
+
+  const resultBody = shownBody(ran.result) as {
+    inventoryAdjustmentGroup: {
+      reason: string;
+      referenceDocumentUri: string | null;
+      changes: { name: string; delta: number; inventoryItemId: string; locationId: string; quantityAfterChange: number; ledgerDocumentUri: string | null }[];
+    } | null;
+  };
+  const group = resultBody.inventoryAdjustmentGroup;
+  if (!group) return { inventoryAdjustmentGroup: null, userErrors: [] };
+  ctx.memo.clear();
+
+  return {
+    inventoryAdjustmentGroup: {
+      __typename: "InventoryAdjustmentGroup",
+      id: adminGid("InventoryAdjustmentGroup", ran.request.id),
+      createdAt: iso(ran.request.createdAt),
+      reason: group.reason,
+      referenceDocumentUri: group.referenceDocumentUri,
+      changes: (filter?: { inventoryItemIds?: string[] | null; locationIds?: string[] | null; quantityNames?: string[] | null }) =>
+        group.changes
+          .filter((ch) => {
+            if (filter?.quantityNames?.length && !filter.quantityNames.includes(ch.name)) return false;
+            const v = variantsById.get(ch.inventoryItemId);
+            if (filter?.inventoryItemIds?.length && (!v || !filter.inventoryItemIds.includes(adminGid("InventoryItem", v.legacyId)))) return false;
+            const l = locsById.get(ch.locationId);
+            if (filter?.locationIds?.length && (!l || !filter.locationIds.includes(adminGid("Location", l.id)))) return false;
+            return true;
+          })
+          .map((ch) => ({
+            delta: ch.delta,
+            name: ch.name,
+            quantityAfterChange: ch.quantityAfterChange,
+            ledgerDocumentUri: ch.ledgerDocumentUri,
+            item: variantsById.get(ch.inventoryItemId) ? inventoryItemNode(ctx, variantsById.get(ch.inventoryItemId)!) : null,
+            location: locsById.get(ch.locationId) ? locationNode(ctx, locsById.get(ch.locationId)!) : null,
+          })),
+    },
+    userErrors: [],
+  };
+}
+
+type ManualPayment = {
+  id: string;
+  amount?: { amount: string; currencyCode: string } | null;
+  processedAt?: string | null;
+  paymentMethodName?: string | null;
+};
+
+const manualPaymentCodes = new Set(["INVALID", "GOVERNANCE_DENIED", "PENDING_APPROVAL"]);
+
+// Both operations settle the same pending balance. No card is charged or captured by this action.
+async function recordManualPayment(ctx: AdminGraphqlCtx, input: ManualPayment, markPaid: boolean) {
+  const field = markPaid ? ["input", "id"] : ["id"];
+  const invalid = (name: string, code: string, message: string) => ({ order: null, userErrors: [{ field: [name], code, message }] });
+  const order = await findOrderByGid(ctx, input.id);
+  if (!order) return { order: null, userErrors: [{ field, code: "ORDER_NOT_FOUND", message: "Order not found" }] };
+  if (input.processedAt != null) return invalid("processedAt", "PROCESSED_AT_INVALID", "Manual payments are recorded at settlement time");
+  if (input.paymentMethodName != null && input.paymentMethodName !== "manual") {
+    return invalid("paymentMethodName", "GATEWAY_NOT_FOUND", "Only the manual payment method is available");
+  }
+  try {
+    const prior = await findPriorGovRequest(ctx, "cm.order.mark_as_paid");
+    const amount = prior?.id === order.id && typeof prior.amountMinor === "string"
+      ? BigInt(prior.amountMinor) : await manualAmount(ctx.db, order);
+    if (input.amount) {
+      if (input.amount.currencyCode !== order.currency) return invalid("amount", "CURRENCY_MISMATCH", "Use the order currency");
+      const asked = parseMoneyToMinor(input.amount.amount, order.currency);
+      if (asked === null || asked <= 0n) return invalid("amount", "AMOUNT_NOT_POSITIVE", "Use a positive amount in the order currency");
+      if (asked > amount) return invalid("amount", "AMOUNT_EXCEEDS_BALANCE", "Amount exceeds the unpaid balance");
+      if (asked < amount) return invalid("amount", "INVALID", "Partial manual payments are unavailable");
+    }
+    const ran = await runGoverned(ctx, "cm.order.mark_as_paid", { id: order.id, amountMinor: amount.toString() }, {
+      field, allowedCodes: manualPaymentCodes,
+    });
+    if (!ran.ok) return { order: null, userErrors: ran.userErrors.map(e => e.field?.[0] === "id" ? { ...e, field } : e) };
+    ctx.memo.clear();
+    const fresh = await findOrderByGid(ctx, input.id);
+    return { order: fresh && orderNode(ctx, fresh), userErrors: [] };
+  } catch (error) {
+    const errors = mapWriteError(error, field, manualPaymentCodes);
+    if (!errors) throw error;
+    return { order: null, userErrors: errors.map(e => ({ ...e, field })) };
+  }
+}
+
+async function changeOrderStatus(ctx: AdminGraphqlCtx, id: string, action: "cm.order.close" | "cm.order.open") {
+  const order = await findOrderByGid(ctx, id);
+  if (!order) return { order: null, userErrors: [{ field: ["input", "id"], message: "Order not found", code: "NOT_FOUND" }] };
+  const ran = await runGoverned(ctx, action, { idOrNumber: order.id }, { field: ["input"] });
+  if (!ran.ok) return { order: null, userErrors: ran.userErrors };
+  ctx.memo.clear();
+  const fresh = await findOrderByGid(ctx, id);
+  return { order: fresh ? orderNode(ctx, fresh) : null, userErrors: [] };
+}
+
+function inventoryPatch(input: Record<string, unknown>, currency: string): Params {
+  const patch: Params = customsCodes(input, ["input"]);
+  for (const [key, value] of Object.entries(input)) {
+    switch (key) {
+      case "tracked": patch.inventoryTracked = value; break;
+      case "sku": case "requiresShipping": patch[key] = value; break;
+      case "countryCodeOfOrigin": patch.countryOfOrigin = value; break;
+      case "provinceCodeOfOrigin": patch.provinceOfOrigin = value; break;
+      case "harmonizedSystemCode": case "countryHarmonizedSystemCodes": break;
+      case "measurement": {
+        const weight = (value as { weight?: { value: number; unit: string } | null } | null)?.weight;
+        if (weight === undefined) throw userError(400, ["input", key], "Specify a weight or clear it with weight: null", "INVALID");
+        patch.weightGrams = weight === null ? null : weightToGrams(weight.value, weight.unit);
+        break;
+      }
+      case "cost": {
+        const cost = parseMoneyToMinor(value, currency);
+        if (value !== null && (cost === null || cost < 0n || cost > BigInt(Number.MAX_SAFE_INTEGER))) {
+          throw userError(400, ["input", key], "Cost must be a nonnegative amount in the shop currency", "INVALID");
+        }
+        patch.costMinor = cost === null ? null : minorAsNumber(cost);
+        break;
+      }
+      default: throw userError(400, ["input", key], "This inventory property is unsupported", "INVALID");
+    }
+  }
+  return patch;
+}
 
 export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
   productCreate: async (_p, args: { product?: Record<string, unknown> | null; media?: { originalSource: string; alt?: string | null; mediaContentType: string }[] | null }, ctx) => {
@@ -506,6 +722,49 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     };
   },
 
+  inventoryActivate: async (_p, args: { inventoryItemId: string; locationId: string; available?: number | null; onHand?: number | null }, ctx) => {
+    try {
+      if (args.available != null && args.onHand != null && args.available !== args.onHand) {
+        throw userError(400, ["available"], "Available and on hand must agree at a new location", "INVALID");
+      }
+      const item = await findInventoryItemByGid(ctx, args.inventoryItemId);
+      if (!item) throw userError(404, ["inventoryItemId"], "Inventory item not found", "NOT_FOUND");
+      const location = await findLocationByGid(ctx, args.locationId);
+      if (!location) throw userError(404, ["locationId"], "Location not found", "NOT_FOUND");
+      const body = activationInput({ inventoryItemId: item.id, locationId: location.id, quantity: args.onHand ?? args.available ?? 0 });
+      const ran = await runGoverned(ctx, "cm.inventory.activate", { body, graphqlDigest: paramsDigest(args) }, { field: ["locationId"] });
+      if (!ran.ok) return { userErrors: ran.userErrors };
+      ctx.memo.clear();
+      const { inventoryLevel } = shownBody(ran.result) as { inventoryLevel: Parameters<typeof inventoryLevelNode>[1] };
+      return { inventoryLevel: inventoryLevelNode(ctx, inventoryLevel, item, location), userErrors: [] };
+    } catch (error) {
+      const userErrors = mapWriteError(error, ["locationId"]);
+      if (!userErrors) throw error;
+      return { userErrors };
+    }
+  },
+  inventoryItemUpdate: async (_p, { id, input }: { id: string; input: Record<string, unknown> }, ctx) => {
+    try {
+      const item = await findInventoryItemByGid(ctx, id);
+      if (!item) throw userError(404, ["id"], "Inventory item not found", "NOT_FOUND");
+      const body = inventoryPatch(input, item.currency.trim());
+      inventoryItemInput(body);
+      const graphqlDigest = paramsDigest({ id, input });
+      const prior = await findPriorGovRequest(ctx, "cm.inventory.item_update");
+      const params = prior?.graphqlDigest === graphqlDigest ? prior : { id: item.id, expectedVersion: item.version, body, graphqlDigest };
+      const ran = await runGoverned(ctx, "cm.inventory.item_update", params, { field: ["input"] });
+      if (!ran.ok) return { userErrors: ran.userErrors };
+      ctx.memo.clear();
+      const updated = await findInventoryItemByGid(ctx, id);
+      return { inventoryItem: updated ? inventoryItemNode(ctx, updated) : null, userErrors: [] };
+    } catch (error) {
+      const userErrors = mapWriteError(error, ["input"]);
+      if (!userErrors) throw error;
+      return { userErrors };
+    }
+  },
+  inventoryAdjustQuantities: (_p, { input }: { input: InventoryDeltaInput }, ctx) => changeStock(ctx, input),
+  inventoryMoveQuantities: (_p, { input }: { input: InventoryMoveInput }, ctx) => changeStock(ctx, input),
   inventorySetQuantities: async (
     _p,
     { input }: {
@@ -528,8 +787,8 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     if (!(ADJUST_REASONS as readonly string[]).includes(reason)) {
       errors.push({ field: ["input", "reason"], message: `reason must be one of ${ADJUST_REASONS.join(", ")}`, code: "INVALID_REASON" });
     }
-    if (!input.quantities.length) {
-      errors.push({ field: ["input", "quantities"], message: "quantities must not be empty", code: "INVALID_INVENTORY_ITEM" });
+    if (!input.quantities.length || input.quantities.length > 250) {
+      errors.push({ field: ["input", "quantities"], message: "Supply between 1 and 250 quantities.", code: "INVALID_INVENTORY_ITEM" });
     }
     if (errors.length) return { inventoryAdjustmentGroup: null, userErrors: errors };
 
@@ -544,6 +803,10 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
 
     for (const [i, q] of input.quantities.entries()) {
       const base = ["input", "quantities", String(i)];
+      if (q.changeFromQuantity === undefined) {
+        errors.push({ field: [...base, "changeFromQuantity"], message: "Supply the current quantity or explicit null.", code: "COMPARE_QUANTITY_REQUIRED" });
+        continue;
+      }
       if (q.quantity < 0) {
         errors.push({ field: [...base, "quantity"], message: "Quantity cannot be negative", code: "INVALID_QUANTITY_NEGATIVE" });
         continue;
@@ -571,7 +834,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     if (errors.length) return { inventoryAdjustmentGroup: null, userErrors: errors };
 
     const priorMatches = Boolean(
-      priorInvBody
+      priorInvBody && !priorInv?.inventoryDelta
       && priorInvBody.reason === reason
       && priorInvBody.name === name
       && Array.isArray(priorInvBody.changes)
@@ -587,56 +850,27 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       allowedCodes: INVENTORY_SET_CODES,
       fallbackCode: "INVALID_INVENTORY_ITEM",
     });
-    if (!ran.ok) return { inventoryAdjustmentGroup: null, userErrors: ran.userErrors };
-
-    const resultBody = shownBody(ran.result) as {
-      inventoryAdjustmentGroup: {
-        reason: string;
-        referenceDocumentUri: string | null;
-        changes: { name: string; delta: number; inventoryItemId: string; locationId: string; quantityAfterChange: number; ledgerDocumentUri: string | null }[];
-      } | null;
-    };
-    const group = resultBody.inventoryAdjustmentGroup;
-    if (!group) return { inventoryAdjustmentGroup: null, userErrors: [] };
-    ctx.memo.clear();
-
-    return {
-      inventoryAdjustmentGroup: {
-        __typename: "InventoryAdjustmentGroup",
-        id: adminGid("InventoryAdjustmentGroup", ran.request.id),
-        createdAt: iso(new Date()),
-        reason: group.reason,
-        referenceDocumentUri: group.referenceDocumentUri,
-        changes: (filter?: { inventoryItemIds?: string[] | null; locationIds?: string[] | null; quantityNames?: string[] | null }) =>
-          group.changes
-            .filter((ch) => {
-              if (filter?.quantityNames?.length && !filter.quantityNames.includes(ch.name)) return false;
-              const v = variantsById.get(ch.inventoryItemId);
-              if (filter?.inventoryItemIds?.length && (!v || !filter.inventoryItemIds.includes(adminGid("InventoryItem", v.legacyId)))) return false;
-              const l = locsById.get(ch.locationId);
-              if (filter?.locationIds?.length && (!l || !filter.locationIds.includes(adminGid("Location", l.id)))) return false;
-              return true;
-            })
-            .map((ch) => ({
-              delta: ch.delta,
-              name: ch.name,
-              quantityAfterChange: ch.quantityAfterChange,
-              ledgerDocumentUri: ch.ledgerDocumentUri,
-              item: variantsById.get(ch.inventoryItemId) ? inventoryItemNode(ctx, variantsById.get(ch.inventoryItemId)!) : null,
-              location: locsById.get(ch.locationId) ? locationNode(ctx, locsById.get(ch.locationId)!) : null,
-            })),
-      },
-      userErrors: [],
-    };
+    return inventoryResult(ctx, ran, variantsById, locsById);
   },
 
   tagsAdd: (_p, args: { id: string; tags: string[] }, ctx) => mutateTags(ctx, args.id, args.tags, "add"),
   tagsRemove: (_p, args: { id: string; tags: string[] }, ctx) => mutateTags(ctx, args.id, args.tags, "remove"),
 
+  orderMarkAsPaid: (_p, { input }: { input: { id: string } }, ctx) => recordManualPayment(ctx, input, true),
+  orderCreateManualPayment: (_p, args: ManualPayment, ctx) => recordManualPayment(ctx, args, false),
+  orderClose: (_p, { input }: { input: { id: string } }, ctx) => changeOrderStatus(ctx, input.id, "cm.order.close"),
+  orderOpen: (_p, { input }: { input: { id: string } }, ctx) => changeOrderStatus(ctx, input.id, "cm.order.open"),
+
   orderUpdate: async (_p, { input }: { input: { id: string; note?: string | null; tags?: string[] | null; shippingAddress?: Record<string, unknown> | null } & Record<string, unknown> }, ctx) => {
     const order = await findOrderByGid(ctx, input.id);
     if (!order) {
       return { order: null, userErrors: [{ field: ["input", "id"], message: "Order not found", code: "NOT_FOUND" }] };
+    }
+    const unsupported = Object.keys(input).filter((key) => !["id", "note", "tags", "shippingAddress"].includes(key));
+    if (unsupported.length) {
+      return { order: null, userErrors: unsupported.map((key) => ({
+        field: ["input", key], message: `orderUpdate does not support ${key}.`, code: "INVALID",
+      })) };
     }
     const body: Record<string, unknown> = {};
     if (input.note !== undefined) body.note = input.note;
@@ -665,6 +899,12 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
         orderId: string;
         note?: string | null;
         currency?: string | null;
+        notify?: boolean | null;
+        processedAt?: string | null;
+        discrepancyReason?: string | null;
+        refundMethods?: unknown[] | null;
+        refundDuties?: unknown[] | null;
+        allowOverRefunding?: boolean | null;
         shipping?: { amount?: unknown; fullRefund?: boolean | null } | null;
         refundLineItems?: { lineItemId: string; quantity: number; restockType?: string | null; locationId?: string | null }[] | null;
         transactions?: { amount: unknown; gateway: string; kind: string; orderId: string; parentId?: string | null }[] | null;
@@ -677,7 +917,16 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       return { order: null, refund: null, userErrors: [{ field: ["input", "orderId"], message: "Order not found", code: "NOT_FOUND" }] };
     }
     const currency = order.currency.trim();
-    const lineItems: { lineItemId: string; quantity: number }[] = [];
+    if (input.currency != null && input.currency !== currency) {
+      return { order: null, refund: null, userErrors: [{ field: ["input", "currency"], message: "Refund currency must match the order", code: "INVALID" }] };
+    }
+    const unsupported = (["processedAt", "discrepancyReason", "refundMethods", "refundDuties", "allowOverRefunding"] as const)
+      .find((key) => Array.isArray(input[key]) ? input[key].length > 0 : input[key] != null && input[key] !== false);
+    if (unsupported) {
+      return { order: null, refund: null, userErrors: [{ field: ["input", unsupported], message: "Unsupported refund option", code: "INVALID" }] };
+    }
+    const transactions = [];
+    const lineItems: RefundLineItemInput[] = [];
     let amountMinor = 0n;
 
     const statesById = input.refundLineItems?.length
@@ -694,7 +943,15 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
         if (!Number.isSafeInteger(rl.quantity) || rl.quantity < 1 || rl.quantity > state.ordered) {
           return { order: null, refund: null, userErrors: [{ field: ["input", "refundLineItems", String(i), "quantity"], message: `Quantity must be between 1 and ${state.ordered}`, code: "INVALID" }] };
         }
-        lineItems.push({ lineItemId: state.line.id, quantity: rl.quantity });
+        const restockType = rl.restockType ?? "NO_RESTOCK";
+        if (restockType !== "CANCEL" && restockType !== "RETURN" && restockType !== "NO_RESTOCK") {
+          return { order: null, refund: null, userErrors: [{ field: ["input", "refundLineItems", String(i), "restockType"], message: "Unsupported restock type", code: "INVALID" }] };
+        }
+        const location = rl.locationId == null ? null : await findLocationByGid(ctx, rl.locationId);
+        if (rl.locationId != null && !location) {
+          return { order: null, refund: null, userErrors: [{ field: ["input", "refundLineItems", String(i), "locationId"], message: "Location not found", code: "NOT_FOUND" }] };
+        }
+        lineItems.push({ lineItemId: state.line.id, quantity: rl.quantity, restockType, locationId: location?.id ?? null });
       }
     }
 
@@ -731,12 +988,21 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
 
     if (input.transactions?.length) {
       for (const [i, tx] of input.transactions.entries()) {
-        if (tx.kind !== "REFUND") continue;
+        if (tx.kind !== "REFUND") {
+          return { order: null, refund: null, userErrors: [{ field: ["input", "transactions", String(i), "kind"], message: "Only REFUND transactions are allowed", code: "INVALID" }] };
+        }
         const minor = parseMoneyToMinor(tx.amount, currency);
         if (minor === null || minor <= 0n) {
           return { order: null, refund: null, userErrors: [{ field: ["input", "transactions", String(i), "amount"], message: "Refund transaction amount must be positive", code: "INVALID" }] };
         }
-        amountMinor += minor;
+        if (minor > BigInt(Number.MAX_SAFE_INTEGER)) {
+          return { order: null, refund: null, userErrors: [{ field: ["input", "transactions", String(i), "amount"], message: "Refund transaction amount is too large", code: "INVALID" }] };
+        }
+        transactions.push({
+          orderId: tx.orderId, gateway: tx.gateway, kind: tx.kind, amountMinor: minorAsNumber(minor),
+          ...(tx.parentId == null ? {} : { parentId: tx.parentId }),
+        });
+        amountMinor = sumMinor([amountMinor, minor]);
       }
     } else if (typeof prior?.params.amountMinor === "number") {
       // A replay asks for the first call's amount: the planner reads a state the first call changed.
@@ -748,7 +1014,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       if (shippingMinor !== null && shippingMinor > await unrefundedShipping(ctx.db, order)) amountMinor = shippingMinor;
       else try {
         const { suggestedRefund } = await suggestRefund(ctx.db, ctx.orgId, order.id, {
-          refundLineItems: lineItems.map((l) => ({ ...l, restockType: "NO_RESTOCK" as const, locationId: null })),
+          refundLineItems: lineItems,
           ...(shippingMinor !== null ? { shipping: { amountMinor: minorAsNumber(shippingMinor) } } : {}),
         });
         amountMinor = BigInt(suggestedRefund.amountMinor);
@@ -769,9 +1035,11 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     const reason = input.note?.trim() || "Refund via Admin GraphQL";
     const params: Params = {
       idOrNumber: order.id,
-      amountMinor: Number(amountMinor),
+      amountMinor: minorAsNumber(amountMinor),
       reason,
       ...(lineItems.length ? { lineItems } : {}),
+      ...(transactions.length ? { transactions } : {}),
+      ...(input.notify == null ? {} : { notify: input.notify }),
       ...(shippingMinor !== null ? { shippingMinor: minorAsNumber(shippingMinor) } : {}),
       // Where the request came by: the executor refuses a refund that would make a replacement gift card here, because this answer has no place for its code (refuseReplacementCard).
       surface: "graphql",
@@ -780,12 +1048,14 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     // Match src/orders/api.ts: validate refundable balance before creating a governance request (except on idempotency replay).
     try {
       if (!prior) {
-        const asked = { idOrNumber: order.id, ...parseRefundBody({ amountMinor: Number(amountMinor), reason, ...(lineItems.length ? { refundLineItems: lineItems } : {}) }),
-          ...(shippingMinor !== null ? { shippingMinor: minorAsNumber(shippingMinor) } : {}) };
-        await checkRefund(ctx.db, ctx.orgId, asked);
+        const asked = parseStoredRefundParams(params);
         await refuseReplacementCard(ctx.db, ctx.orgId, asked, ctx.canReadPii, true);
+        await checkRefund(ctx.db, ctx.orgId, asked);
       }
     } catch (error) {
+      if (error instanceof RefundError && error.userErrors?.length) {
+        return { order: null, refund: null, userErrors: error.userErrors.map((e) => ({ ...e, field: ["input", ...(e.field ?? [])] })) };
+      }
       const mapped = mapWriteError(error, ["input"]);
       if (mapped) return { order: null, refund: null, userErrors: mapped };
       throw error;
@@ -796,24 +1066,11 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
 
     ctx.memo.clear();
     const [freshOrder] = await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), eq(orders.id, order.id)));
-    if (freshOrder && isMarketOrder(freshOrder)) {
-      return { order: orderNode(ctx, freshOrder), refund: await marketRefundNode(ctx, freshOrder, ran.request.id), userErrors: [] };
-    }
-    const [byReq] = await ctx.db.select().from(refunds).where(and(eq(refunds.orgId, ctx.orgId), eq(refunds.id, ran.request.id)));
-    const refundRow = byReq ?? (await ctx.db.select().from(refunds)
-      .where(and(eq(refunds.orgId, ctx.orgId), eq(refunds.orderId, order.id)))
-      .orderBy(desc(refunds.createdAt), desc(refunds.id)).limit(1))[0];
-
-    let refundGraphNode = null;
-    if (freshOrder && refundRow) {
-      const [rLines, states, txRows] = await Promise.all([
-        ctx.db.select().from(refundLines).where(and(eq(refundLines.orgId, ctx.orgId), eq(refundLines.refundId, refundRow.id))),
-        lineStates(ctx.db, ctx.orgId, freshOrder.id),
-        ctx.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, freshOrder.id))),
-      ]);
-      refundGraphNode = refundNode(ctx, refundRow, freshOrder, rLines, new Map(states.map((s) => [s.line.id, s])), txRows);
-    }
-    return { order: freshOrder ? orderNode(ctx, freshOrder) : null, refund: refundGraphNode, userErrors: [] };
+    return {
+      order: freshOrder ? orderNode(ctx, freshOrder) : null,
+      refund: freshOrder ? await findRefundNode(ctx, freshOrder, ran.request.id) : null,
+      userErrors: [],
+    };
   },
 
   fulfillmentCreate: async (

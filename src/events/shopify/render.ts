@@ -3,9 +3,9 @@
 // and writes it in Shopify's shape; a topic without one (Archway's own topics) is sent as the outbox payload.
 //
 // A renderer reads the resource at delivery time. Deliveries keep the rendered body for retry.
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 import type { Db } from "../../db/client.ts";
-import { metafields } from "../../db/schema.ts";
+import { metafields, type WebhookMetafield } from "../../db/schema.ts";
 import { gid } from "../../format.ts";
 import type { Topic } from "../catalogue.ts";
 
@@ -18,6 +18,7 @@ export type RenderContext = {
   shopDomain: string;
   /** The subscription's `metafieldNamespaces`: the namespaces whose metafields go in a `metafields` array on the payload. */
   metafieldNamespaces: string[];
+  metafields?: WebhookMetafield[];
   /** When the event was queued. */
   at: Date;
   /** What renderers read in one delivery run (deliverWebhooks), by org and resource: see `once`. None: every render reads afresh. */
@@ -72,15 +73,20 @@ export type MetafieldPayload = {
 };
 
 /**
- * Adds `metafields` (those of the subscription's namespaces) to a rendered resource. `ownerType` is the name the table stores, `ownerResource`
- * Shopify's (`product`), `ownerUuid` the row's id and `ownerLegacyId` its numeric id. Nothing is added when the subscription asked for no namespace.
+ * Adds `metafields` (the subscription's namespaces and exact keys) to a rendered resource. `ownerType` is the name the table stores, `ownerResource`
+ * Shopify's (`product`), `ownerUuid` the row's id and `ownerLegacyId` its numeric id. Omit the array if no selector was supplied.
  */
 export async function withMetafields<T extends object>(
   ctx: RenderContext, rendered: T, owner: { type: string; resource: string; uuid: string; legacyId: number },
 ): Promise<T | (T & { metafields: MetafieldPayload[] })> {
-  if (!ctx.metafieldNamespaces.length) return rendered;
+  const selected = ctx.metafields ?? [];
+  if (!ctx.metafieldNamespaces.length && !selected.length) return rendered;
+  const matches = or(
+    ctx.metafieldNamespaces.length ? inArray(metafields.namespace, ctx.metafieldNamespaces) : undefined,
+    ...selected.map(({ namespace, key }) => and(eq(metafields.namespace, namespace), eq(metafields.key, key))),
+  );
   const rows = await ctx.db.select().from(metafields).where(and(
-    eq(metafields.orgId, ctx.orgId), eq(metafields.ownerType, owner.type as never), eq(metafields.ownerId, owner.uuid), inArray(metafields.namespace, ctx.metafieldNamespaces),
+    eq(metafields.orgId, ctx.orgId), eq(metafields.ownerType, owner.type as never), eq(metafields.ownerId, owner.uuid), matches,
   )).orderBy(metafields.namespace, metafields.key);
   return {
     ...rendered,

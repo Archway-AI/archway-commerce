@@ -10,7 +10,7 @@ import { queueEvent } from "../orders/common.ts";
 import { locationMetafields, parseDeactivate, parseLocation } from "./input.ts";
 import { activateLocation, deactivateLocation, lockLocation, requireOtherOnlineLocation, setDefaultLocation } from "./manage.ts";
 
-async function saveLocation(tx: Tx, orgId: string, id: string | null, raw: unknown) {
+async function saveLocation(tx: Tx, orgId: string, id: string | null, raw: unknown, merchantOnly: boolean) {
   const { metafields, ...fields } = parseLocation(raw, !id);
   let location: typeof locations.$inferSelect;
   if (id) {
@@ -23,7 +23,7 @@ async function saveLocation(tx: Tx, orgId: string, id: string | null, raw: unkno
   }
   if (metafields?.length) {
     try {
-      await setMetafields(tx, orgId, locationMetafields(metafields, location.id));
+      await setMetafields(tx, orgId, locationMetafields(metafields, location.id), merchantOnly);
     } catch (err) {
       if (err instanceof WriteError && !err.userErrors) throw userError(err.status, ["metafields"], err.message, "INVALID");
       throw err;
@@ -35,8 +35,8 @@ async function saveLocation(tx: Tx, orgId: string, id: string | null, raw: unkno
 
 export function locationExecutors(write: Write): Executors {
   return {
-    "cm.location.create": write(201, (tx, orgId, p) => saveLocation(tx, orgId, null, p.body)),
-    "cm.location.update": write(200, (tx, orgId, p) => saveLocation(tx, orgId, String(p.id), p.body)),
+    "cm.location.create": write(201, (tx, orgId, p) => saveLocation(tx, orgId, null, p.body, p.merchantOnly === true)),
+    "cm.location.update": write(200, (tx, orgId, p) => saveLocation(tx, orgId, String(p.id), p.body, p.merchantOnly === true)),
     "cm.location.activate": write(200, (tx, orgId, p) => activateLocation(tx, orgId, String(p.id))),
     "cm.location.set_default": write(200, (tx, orgId, p) => setDefaultLocation(tx, orgId, String(p.id))),
     "cm.location.deactivate": (ctx, params) => write(200, (tx, orgId, p) =>

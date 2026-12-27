@@ -9,6 +9,7 @@ import type { Params } from "../governance/port.ts";
 import type { Write } from "../content/executors.ts";
 import { checkedPlan, createClient, parseRedirectUris, updateClientRedirects } from "./clients.ts";
 import { recordConsentIn } from "./consent.ts";
+import { consentInput } from "./sms-consent.ts";
 import type { ConsentSource, ConsentState } from "./consent.ts";
 import { redactCustomer, requestData } from "./privacy.ts";
 import { WriteError } from "../admin/input.ts";
@@ -28,7 +29,13 @@ export function customerExecutors(write: Write, email?: EmailDeps): Executors {
     "cm.customers.redact": write(200, (tx, org, p) => redactCustomer(tx, org, text(p, "customerId"), actorOf(p), p.force === true, new Date())),
 
     "cm.customers.record_marketing_consent": write(200, async (tx, org, p) => {
-      const updated = await recordConsentIn(tx, org, text(p, "customerId"), p.state as ConsentState, p.source as ConsentSource, new Date());
+      const now = new Date();
+      const details = p.graphqlDigest ? {
+        decision: consentInput((p.body as Params).emailMarketingConsent, "email", now),
+        expectedVersion: p.expectedVersion as number, sourceLocationId: p.sourceLocationId as string | null,
+      } : undefined;
+      const state = (details?.decision.state.toLowerCase() ?? p.state) as ConsentState | "pending";
+      const updated = await recordConsentIn(tx, org, text(p, "customerId"), state, p.source as ConsentSource, now, details);
       if (!updated) throw new WriteError(404, "customer not found");
       return { acceptsMarketing: updated.acceptsMarketing, source: updated.marketingConsentSource, at: updated.marketingConsentAt?.toISOString() ?? null };
     }),

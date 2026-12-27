@@ -31,8 +31,16 @@ import { requireOwner } from "./ownership.ts";
 export type CycleChargeRow = typeof cm.subscriptionCycleCharges.$inferSelect;
 type AttemptRow = typeof cm.subscriptionBillingAttempts.$inferSelect;
 export type CycleSelector = { index?: number | null; date?: string | null };
-/** `app`: the requesting app, which must own the contract (ownership.ts); undefined for a person. */
-export type BillCycleInput = { contractId: string; idempotencyKey: string; originTime: string | null; selector: CycleSelector | null; app?: string };
+export type BillCycleInput = {
+  contractId: string;
+  idempotencyKey: string;
+  originTime: string | null;
+  selector: CycleSelector | null;
+  /** The requesting app must own the contract. Undefined for a person. */
+  app?: string;
+  /** Bind a bulk action to the selected version, date and invoice even if it runs after approval. */
+  bulkTarget?: cm.BulkCycleTarget;
+};
 
 /** How far ahead a cycle may be named: the cycles the Admin API lists (subscription-billing.ts). */
 const CYCLE_HORIZON = 100;
@@ -227,16 +235,25 @@ async function markSent(q: Queryable, orgId: string, row: Send["row"], now: Date
   await q.update(t).set({ paySentAt: now, payUnansweredAt: null }).where(and(eq(t.orgId, orgId), eq(t.id, row.id)));
 }
 
+function changedBulkCycle(c: ContractRow, input: BillCycleInput, now: Date) {
+  const target = input.bulkTarget;
+  return target && (target.engine !== c.billingEngine || target.version !== c.version || target.expectedAt !== c.nextBillingAt?.toISOString()
+    || input.selector?.index !== c.cyclesBilled || skipHeld(c, now) || (input.app !== undefined && input.app !== c.appId));
+}
+
 /**
  * The pay call, after the transaction that claimed the cycle (or made the retry) committed: under the contract's lock again, so a cancel or pause
  * committed in between is seen and one that comes later waits for the pay. A contract no longer active is refused; a claim or retry this call made
  * is released (its pay was never sent), so nothing shows an attempt that was not made.
  */
-async function payUnderLock(db: Db, stripe: StripePort, orgId: string, contractId: string, send: Send, now: Date): Promise<void> {
+async function payUnderLock(db: Db, stripe: StripePort, orgId: string, input: BillCycleInput, send: Send, now: Date): Promise<void> {
+  const { contractId } = input;
   const t = cm.subscriptionContracts;
   const refused = await withTx(db, async (tx) => {
     const [c] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, contractId))).for("update");
-    const why = c ? statusRefusal(c) : refuse(["subscriptionContractId"], "Subscription contract does not exist", "CONTRACT_NOT_FOUND");
+    const why = !c ? refuse(["subscriptionContractId"], "Subscription contract does not exist", "CONTRACT_NOT_FOUND")
+      : changedBulkCycle(c, input, now) ? refuse(["billingAttemptExpectedDateRange"], "The selected billing cycle changed", "INVALID")
+      : statusRefusal(c);
     if (why) {
       if (send.made) {
         const r = send.row.table === "claim" ? cm.subscriptionCycleCharges : cm.subscriptionCycleChargeAttempts;
@@ -297,15 +314,22 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
   gateway?: PaymentGatewayPort | ((orgId: string) => ReadonlyMap<string, PaymentGatewayPort>), tax?: TaxProviderPort): Promise<{ claimId: string } | { attemptId: string }> {
   const t = cm.subscriptionContracts;
   const originTime = input.originTime === null ? null : new Date(input.originTime);
+  const target = input.bulkTarget;
+  const changed = () => new WriteError(409, "The selected billing cycle changed");
   const decide = async (q: Queryable, c: ContractRow | undefined) => {
     if (!c) return { plan: refuse(["subscriptionContractId"], "Subscription contract does not exist", "CONTRACT_NOT_FOUND"), attempts: [] };
     // Before Stripe is read, and again under the lock.
     requireOwner(input.app, c);
+    if (changedBulkCycle(c, input, now)) throw changed();
     if (originTime && originTime < c.createdAt) {
       return { plan: refuse(["subscriptionBillingAttemptInput", "originTime"], "Origin time is before the contract was created", "ORIGIN_TIME_BEFORE_CONTRACT_CREATION"), attempts: [] };
     }
     const { attempts, claims } = await contractRows(q, orgId, c.id);
-    return { plan: planCycle(c, attempts, claims, input.selector, now), attempts };
+    const plan = planCycle(c, attempts, claims, input.selector, now);
+    // Never turn a second bulk submission into a retry of an unanswered payment or a newly outstanding invoice.
+    if (target && plan.kind !== "refuse" && (plan.kind === "claimed" || plan.kind === "paid"
+      || target.invoiceId !== (plan.kind === "pay" ? plan.invoiceId : null))) throw changed();
+    return { plan, attempts };
   };
 
   // Stripe is read before the lock for a new claim; the plan is decided again under the lock, and only the invoice read here is paid. Every
@@ -314,6 +338,7 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
     const [row] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, input.contractId)));
     if (row?.billingEngine === "archway_mit") {
       requireOwner(input.app, row);
+      if (changedBulkCycle(row, input, now)) throw changed();
       if (originTime && originTime < row.createdAt) throw new WriteError(422, "Origin time is before the contract was created");
       return { seen: row, plan: null };
     }
@@ -328,7 +353,7 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
         throw new WriteError(409, "The billing cycle date changed");
       }
     }
-    return billMitCycle(db, orgId, seen.id, selected, now, input.app, input.selector?.index ?? seen.cyclesBilled, tax);
+    return billMitCycle(db, orgId, seen.id, selected, now, input.app, input.selector?.index ?? seen.cyclesBilled, tax, target);
   }
   requireStripeBilling(stripe);
   if (first.kind === "refuse") thrown(first);
@@ -351,7 +376,7 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
     return { shownId: claim.id, send: plan.kind === "pay" ? { invoiceId: plan.invoiceId, stripeKey: stripeKeyOf(claim, asAttempt(claim)), row: { table: "claim", id: claim.id }, made: true } : null };
   }, { orgId });
   if ("attemptId" in made) return made;
-  if (made.send) await payUnderLock(db, stripe, orgId, input.contractId, made.send, now);
+  if (made.send) await payUnderLock(db, stripe, orgId, input, made.send, now);
   return { claimId: made.shownId };
 }
 

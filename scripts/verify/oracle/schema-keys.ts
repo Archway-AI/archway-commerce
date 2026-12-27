@@ -6,7 +6,7 @@ export const SCHEMA_KEYS: readonly string[] = [
   // GraphQL, as read by the importer and the oracle, or present in the synthetic export
   // Read by src/importer/bulk.ts (round 4: importer-reader.test.ts asserts every field the reader reads is here)
   "lastOrder", "adjustmentType", "adjustmentValue", "afterCycle", "allocationMethod", "altText", "appliesOnEachItem", "collections", "effect", "fullName",
-  "greaterThanOrEqualToQuantity", "greaterThanOrEqualToSubtotal", "height", "interval", "intervalCount", "isActive", "isOneTimePurchase", "location",
+  "greaterThanOrEqualToQuantity", "greaterThanOrEqualToSubtotal", "height", "interval", "intervalCount", "isActive", "isDefault", "isOneTimePurchase", "location",
   "measurement", "minimumRequirement", "merchantCode", "options", "orderDiscounts", "parentTransaction", "path", "pricingPolicies", "productDiscounts",
   "productVariants", "publishable", "quantities", "required", "resourceId", "sellingPlans", "shippingDiscounts", "storefront", "target", "targetSelection",
   "targetType", "unit", "url", "usageLimit", "usesPerOrderLimit", "value", "variant", "weight", "width", "inventoryLevels", "media", "originalSource",

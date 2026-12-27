@@ -21,3 +21,45 @@ test("an install stores a configuration of up to 10,000 bytes and refuses a larg
     return true;
   });
 });
+
+test("Function UI settings normalize partial paths without changing execution configuration", () => {
+  const defaults = install(null);
+  assert.equal(defaults.description, null);
+  assert.deepEqual(defaults.ui, { enableCreate: true, paths: { create: "/", details: "/" } });
+  const custom = installFunctionInput({
+    handle: "fn", title: "Fn", inputQuery: "query { cart { lines { id } } }", wasmBase64,
+    description: "Member pricing",
+    configuration: { percentOff: 10 },
+    ui: { enableCreate: false, paths: { details: "/vip%20pricing/:id?tab=edit" } },
+  });
+  assert.equal(custom.description, "Member pricing");
+  assert.deepEqual(custom.ui, { enableCreate: false, paths: { create: "/", details: "/vip%20pricing/:id?tab=edit" } });
+  assert.deepEqual(custom.configuration, { percentOff: 10 });
+});
+
+test("Function UI errors identify invalid metadata, unsupported options, and unsafe nested paths", () => {
+  const reject = (metadata: Record<string, unknown>, path: string) => {
+    assert.throws(() => installFunctionInput({
+      handle: "fn", title: "Fn", inputQuery: "query { cart { lines { id } } }", wasmBase64, ...metadata,
+    }), (error: unknown) => {
+      assert.ok(error instanceof WriteError);
+      assert.equal(error.status, 400);
+      assert.deepEqual(error.userErrors?.map(e => [e.field, e.code]), [[path.split("."), "INVALID"]]);
+      return true;
+    }, JSON.stringify(metadata));
+  };
+  reject({ description: "bad\0description" }, "description");
+  reject({ ui: null }, "ui");
+  reject({ ui: { handle: "unsupported" } }, "ui.handle");
+  reject({ ui: { enableCreate: "false" } }, "ui.enableCreate");
+  reject({ ui: { paths: [] } }, "ui.paths");
+  reject({ ui: { paths: { createPath: "/create" } } }, "ui.paths.createPath");
+  reject({ ui: { paths: { create: "/create/:id" } } }, "ui.paths.create");
+  for (const details of [
+    null, 2, "", "relative", "https://app.example", "//app.example", "/\\app.example",
+    "/foo/..", "/./a", "/a/.%2e?b", "/a/%2Fetc", "/%5Cevil", "/%252f", "/%00",
+    "/%0d%0a", "/line\nbreak", "/stray%", "/#anchor", "/%3Aid",
+  ]) {
+    reject({ ui: { paths: { details } } }, "ui.paths.details");
+  }
+});

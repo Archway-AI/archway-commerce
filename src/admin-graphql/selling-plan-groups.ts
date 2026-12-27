@@ -10,13 +10,13 @@
 // one recurring interval, or (a PRE_ORDER or TRY_BEFORE_YOU_BUY plan, db/0895) has fixed billing and delivery policies: a checkout charge, when the
 // remaining balance is charged and when the line is fulfilled. A plan has at most one fixed pricing policy. Inputs Archway cannot store are refused
 // with INVALID, never dropped.
-import { and, eq, inArray } from "drizzle-orm";
-import { products, variants } from "../db/schema.ts";
+import { and, eq, inArray, or } from "drizzle-orm";
+import { products, sellingPlanGroups, variants } from "../db/schema.ts";
 import { canonicalJson } from "../governance/canonical.ts";
 import type { Params } from "../governance/port.ts";
 import { iso, money } from "../format.ts";
 import { minorAsNumber } from "../money/money.ts";
-import { WriteError } from "../admin/input.ts";
+import { userError, WriteError } from "../admin/input.ts";
 import { MAX_PERCENT_BP, percentOf, termsOf, termsView } from "../subscriptions/deferred.ts";
 import type { DeferredTerms } from "../subscriptions/deferred.ts";
 import { groupInput, readGroups } from "../subscriptions/plans.ts";
@@ -24,7 +24,8 @@ import type { Group, PlanRow } from "../subscriptions/plans.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { once } from "./context.ts";
 import { adminGid, parseMoneyToMinor, parseTypedGid } from "./gids.ts";
-import { findPriorGovRequest, runGoverned } from "./mutations.ts";
+import { catalogSnapshot } from "./catalog-lifecycle.ts";
+import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
 import type { GenericUserError } from "./mutations.ts";
 import { checkInputSize, paginate } from "./paging.ts";
 import type { PageArgs } from "./paging.ts";
@@ -141,6 +142,16 @@ async function productIdOf(ctx: AdminGraphqlCtx, raw: string | null | undefined)
   return (await findProductByGid(ctx, raw))?.id ?? "00000000-0000-0000-0000-000000000000";
 }
 
+export function planGroupFields(ctx: AdminGraphqlCtx, productId: string, variantId?: string) {
+  const matching = async () => (await loadGroups(ctx)).filter((g) =>
+    g.productIds.includes(productId) || (variantId !== undefined && g.variantIds.includes(variantId)));
+  return {
+    sellingPlanGroups: async (args: PageArgs) =>
+      paginate("SellingPlanGroup", await matching(), (g) => String(g.group.legacyId), args, (g) => groupNode(ctx, g)),
+    sellingPlanGroupsCount: async () => ({ count: (await matching()).length, precision: "EXACT" }),
+  };
+}
+
 export function groupNode(ctx: AdminGraphqlCtx, g: Group) {
   const variantNodes = async (list: VariantRow[]) => {
     const owners = new Map((await loadProducts(ctx, [...new Set(list.map((v) => v.productId))])).map((p) => [p.id, p]));
@@ -152,6 +163,7 @@ export function groupNode(ctx: AdminGraphqlCtx, g: Group) {
     appId: g.group.appName,
     name: g.group.name,
     merchantCode: g.group.name,
+    summary: g.plans.map((plan) => plan.name).join(", ") || null,
     options: g.group.optionNames,
     createdAt: iso(g.group.createdAt),
     sellingPlans: (args: PageArgs) => paginate("SellingPlan", g.plans, (p) => String(p.legacyId), args, (p) => planNode(ctx, g, p)),
@@ -480,6 +492,49 @@ async function changeResources(ctx: AdminGraphqlCtx, args: { id: string; ids: st
   return { [removedKey]: rows.map((r) => adminGid(kind === "product" ? "Product" : "ProductVariant", r.legacyId)), userErrors: [] };
 }
 
+type ResourceMembership = { id: string; sellingPlanGroupIds: string[] };
+
+function membership(kind: "product" | "variant", operation: "join" | "leave") {
+  return async (_parent: unknown, args: ResourceMembership, ctx: AdminGraphqlCtx) => {
+    const action = "cm.selling_plan_group.set_membership";
+    const field = ["sellingPlanGroupIds"];
+    const resultKey = kind === "product" ? "product" : "productVariant";
+    const fail = (errors: GenericUserError[]) => ({ [resultKey]: null, userErrors: clamp(errors) });
+    checkInputSize(field[0], args.sellingPlanGroupIds.length);
+    if (!args.sellingPlanGroupIds.length) return fail([error(field, "Give at least one group", "RESOURCE_LIST_IS_EMPTY")]);
+    const variant = kind === "variant" ? await findVariantByGid(ctx, args.id) : null;
+    if (kind === "variant" && !variant) return fail([error(["id"], "Variant not found", "PRODUCT_VARIANT_DOES_NOT_EXIST")]);
+    const product = variant ? (await loadProducts(ctx, [variant.productId]))[0] : await findProductByGid(ctx, args.id);
+    if (!product) return fail([error(["id"], "Product not found", "PRODUCT_DOES_NOT_EXIST")]);
+    try {
+      const params = await catalogSnapshot(ctx, action, { kind, operation, ...args }, async () => {
+        const keys = args.sellingPlanGroupIds.map(id => parseTypedGid(id, "SellingPlanGroup"));
+        const g = sellingPlanGroups;
+        const rows = await ctx.db.select({ id: g.id, legacyId: g.legacyId, expectedVersion: g.version }).from(g).where(and(
+          eq(g.orgId, ctx.orgId), or(inArray(g.id, keys.flatMap(k => k?.kind === "uuid" ? [k.id] : [])),
+            inArray(g.legacyId, keys.flatMap(k => k?.kind === "legacy" ? [k.legacyId] : []))),
+        )).orderBy(g.id);
+        const found = new Set(rows.flatMap(r => [r.id, String(r.legacyId)]));
+        keys.forEach((key, index) => {
+          if (!key || !found.has(key.kind === "uuid" ? key.id : String(key.legacyId))) {
+            throw userError(404, [...field, index], "Selling plan group not found", "GROUP_DOES_NOT_EXIST");
+          }
+        });
+        const targets = rows.map(({ id, expectedVersion }) => ({ id, expectedVersion }));
+        return { body: { kind, operation, resourceId: variant?.id ?? product.id, targets } };
+      });
+      const ran = await runGoverned(ctx, action, params, { field, allowedCodes: GROUP_CODES, fallbackCode: "INVALID" });
+      if (!ran.ok) return fail(ran.userErrors);
+      ctx.memo.clear();
+      return { [resultKey]: variant ? variantNode(ctx, variant, product) : productNode(ctx, product), userErrors: [] };
+    } catch (e) {
+      const errors = mapWriteError(e, field);
+      if (!errors) throw e;
+      return fail(errors);
+    }
+  };
+}
+
 export const sellingPlanGroupMutationResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
   sellingPlanGroupCreate: async (_p, { input, resources }: { input: Raw; resources?: Raw | null }, ctx) => {
     const errors: GenericUserError[] = [];
@@ -562,6 +617,10 @@ export const sellingPlanGroupMutationResolvers: Record<string, (parent: unknown,
     return { deletedSellingPlanGroupId: adminGid("SellingPlanGroup", g.group.legacyId), userErrors: [] };
   },
 
+  productJoinSellingPlanGroups: membership("product", "join"),
+  productLeaveSellingPlanGroups: membership("product", "leave"),
+  productVariantJoinSellingPlanGroups: membership("variant", "join"),
+  productVariantLeaveSellingPlanGroups: membership("variant", "leave"),
   sellingPlanGroupAddProducts: (_p, { id, productIds }: { id: string; productIds: string[] }, ctx) => changeResources(ctx, { id, ids: productIds }, "product", true),
   sellingPlanGroupRemoveProducts: (_p, { id, productIds }: { id: string; productIds: string[] }, ctx) => changeResources(ctx, { id, ids: productIds }, "product", false),
   sellingPlanGroupAddProductVariants: (_p, { id, productVariantIds }: { id: string; productVariantIds: string[] }, ctx) =>

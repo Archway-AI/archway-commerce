@@ -5,6 +5,7 @@
 //   2. otherwise price the cart, snapshot it into cm__checkouts, count the discount uses, hold the stock;
 //   3. create the Stripe Checkout Session (idempotency key = checkout id) and store its id.
 // A Stripe failure releases everything step 2 took.
+import type { Ctx } from "../context.ts";
 import { CheckoutRefused } from "./refusal.ts";
 import { prepareLandedCost, previewLandedCost } from "../landed-cost/service.ts";
 import { checkoutStockLocks } from "./stock-lock.ts";
@@ -17,7 +18,10 @@ import type Stripe from "stripe";
 import { giftCardRemovedMessage } from "../giftcards/cart.ts";
 import { GiftCardCodeChanged, holdTender } from "../giftcards/tender.ts";
 import { availableStoreCreditMinor, holdStoreCreditTender } from "../customer/store-credit-tender.ts";
-import { applySnapshotDiscountFunctions, priceSnapshot, shopTaxMode } from "../cart/cart.ts";
+import { priceCart } from "../cart/pricing.ts";
+import { functionInputs, transformSnapshot } from "../cart/transforms.ts";
+import { presentInputs } from "../markets/apply.ts";
+import { acceptsFreePayment, applySnapshotDiscountFunctions, priceSnapshot, shopTaxMode } from "../cart/cart.ts";
 import { countCodeUse, discountUseShard, loadCart, loadCheckoutItems, loadDiscounts } from "../cart/store.ts";
 import { insertShape, prepared } from "../db/prepared.ts";
 import { packRow, unpackRow } from "../db/packed-rows.ts";
@@ -28,18 +32,19 @@ import { bundleParts } from "../bundles/stock.ts";
 import { planReservation, rankLocations } from "../fulfillment/allocation.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
 import { calculateTip, type TipSettings } from "./tip.ts";
-import { cartFingerprint, ownShippingCovers, checkoutQuoteInputs } from "./live-quote.ts";
+import { quoteFingerprint, ownShippingCovers, checkoutQuoteInputs } from "./live-quote.ts";
 import type { LiveQuote } from "./live-quote.ts";
 import { agentCheckouts, carts, checkouts, customerTokens, customers, inventoryLevels, inventoryReservations } from "../db/schema.ts";
 import type { AgentSource, Attribute, DeliveryAddress, DeliverySelection, OrderLineComponent, Shipment, ShippingOffer } from "../db/schema.ts";
-import { ONE_GROUP } from "../cart/delivery-groups.ts";
+import { ONE_GROUP, withShippingOption } from "../cart/delivery-groups.ts";
 import type { CartPricing } from "../cart/pricing.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
 import type { DiscountRow } from "../pricing/load.ts";
-import { applyCartMarket, countriesInMarket, countriesOfMarket, packedMarkets, packedRates, rateMemo, unpackMarkets, type PackedMarkets, type PackedRates } from "../markets/store.ts";
+import { shippingDestinations } from "./shipping-countries.ts";
+import { applyCartMarket, unmatchedCountry, packedMarkets, packedRates, rateMemo, unpackMarkets, type PackedMarkets, type PackedRates } from "../markets/store.ts";
 import type { Presentment } from "../markets/store.ts";
-import { applyPaymentCustomizations, recordFunctionRuns } from "../functions/apply.ts";
-import type { CheckoutPaymentMethod } from "./payment-methods.ts";
+import { applyCartValidations, applyPaymentCustomizations, recordFunctionRuns } from "../functions/apply.ts";
+import { providerMethods, type CheckoutPaymentMethod, type CheckoutPaymentSelection } from "./payment-methods.ts";
 import type { PendingFunctionRun } from "../functions/apply.ts";
 import { deferredBalance, lineChargedNow, presentTerms, scheduleKey, termsOf } from "../subscriptions/deferred.ts";
 import type { LineDeferredPlan } from "../subscriptions/deferred.ts";
@@ -70,6 +75,7 @@ import { decimal } from "../format.ts";
 import { supportsCheckoutCurrency } from "../money/currencies.ts";
 import { minorAsNumber, multiplyMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { netOfQuotedTax } from "../money/tax-inclusive.ts";
+import { lockOrderNumberInTx } from "../db/shop-counters.ts";
 import { placeFreeOrder, requireFreeOrderDetails } from "./free.ts";
 
 /** Stripe allows a session to last 30 minutes to 24 hours; the extra minute covers the request's own latency. */
@@ -168,11 +174,14 @@ export type Created = {
   shipping: boolean;
   /** The rates offered, the selected one first. Empty when nothing ships. */
   offer: ShippingOffer | null;
+  /** Wallets can show the merchant's order while the payment offer keeps the charged option first. */
+  deliveryOptionOrder?: string[];
   /**
    * The payment methods as the shop's payment customization functions left them (hidden ones dropped, renamed, in their order), or
    * absent when the shop has none. Each provider's page offers its own methods in this order (src/checkout/payment-methods.ts).
    */
   paymentMethods?: CheckoutPaymentMethod[];
+  paymentCatalog?: CheckoutPaymentSelection["paymentCatalog"];
   /** The countries Stripe's address form allows (prepare). Empty when nothing ships. */
   shipTo: string[];
   taxMode: "none" | "stripe_tax";
@@ -212,11 +221,12 @@ export type Created = {
 };
 export type PrepareOptions = {
   tip?: unknown;
-  express?: { tip?: unknown; tipping?: TipSettings; cartVersion: number; provider: Route["paymentProvider"]; captureMethod: CaptureMethod; rateId?: string };
+  express?: { wallet?: string; wallets?: readonly string[]; tip?: unknown; tipping?: TipSettings; cartVersion: number; provider: Route["paymentProvider"]; captureMethod: CaptureMethod; rateId?: string };
   modes?: Partial<Record<Route["paymentProvider"], boolean>>;
   hostedCard?: { provider: "nmi" | "authorizenet"; live: boolean };
   braintreeLive?: boolean;
   paypalLive?: boolean;
+  paypalWallets?: CheckoutDeps["paypalWallets"];
   braintreeSCA?: boolean;
   /** Start on the shop's Adyen route in this mode (src/checkout/adyen.ts). Undefined: the Stripe checkout, exactly as before. */
   adyenLive?: boolean;
@@ -241,7 +251,14 @@ export type PrepareOptions = {
   agentProfileUrl?: string | null;
 };
 /** What prepare is given beside the caller's options: live rates quoted before its transaction opened, if any (src/checkout/live-quote.ts). */
-type PrepareInputs = PrepareOptions & Pick<CheckoutDeps, "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode"> & { tipping?: TipSettings; preview?: boolean; liveQuote?: LiveQuote | null; canCapture?: (route: Route, currency: string) => boolean };
+type StorefrontStep = "CHECKOUT_INTERACTION" | "CHECKOUT_COMPLETION";
+type PrepareInputs = PrepareOptions & Pick<CheckoutDeps, "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode"> & {
+  tipping?: TipSettings;
+  preview?: boolean;
+  storefrontFree?: Pick<Ctx, "language" | "country"> & { currency: string; step: StorefrontStep };
+  liveQuote?: LiveQuote | null;
+  canCapture?: (route: Route, currency: string) => boolean;
+};
 export type Superseded = { route: CheckoutRoute; kind: "superseded"; orgId: string; checkoutId: string; stripeSessionId: string | null; createdAt: Date };
 
 /** What a checkout keeps of its market: enough to make the order's shop-currency amounts, whatever the rate does afterwards. */
@@ -293,15 +310,31 @@ type Preview = { kind: "preview"; finish: (db: Db) => Promise<Created> };
 export async function previewCheckout(db: Db, deps: CheckoutDeps, orgId: string,
   read: (tx: Tx) => Promise<{ credentials: { token: string; key: string }; cart: { version: number } }>,
   selection: Omit<NonNullable<PrepareOptions["express"]>, "cartVersion">, liveQuote: LiveQuote | null) {
-  const preview = await previewCart(db, orgId, async tx => {
-    const { credentials, cart } = await read(tx);
-    const express = { ...selection, cartVersion: cart.version };
-    const result = await prepare(tx, credentials.token, sha256(credentials.key), new Date(), orgId, deps.settlementCurrency,
-      { preview: true, express, liveQuote }, undefined, deps.shippingCountries, deps.tax).catch(mapRefusal);
-    if (result.kind !== "preview") throw new CheckoutRefused("unavailable", "Review the cart before paying.");
-    return result;
-  });
-  return withOrg(orgId, () => preview.finish(db));
+  const pendingRuns: PendingFunctionRun[] = [];
+  try {
+    const preview = await previewCart(db, orgId, async tx => {
+      const { credentials, cart } = await read(tx);
+      const express = { ...selection, cartVersion: cart.version };
+      const result = await prepare(tx, credentials.token, sha256(credentials.key), new Date(), orgId, deps.settlementCurrency,
+        { preview: true, express, liveQuote, paypalWallets: deps.paypalWallets }, pendingRuns, deps.shippingCountries, deps.tax).catch(mapRefusal);
+      if (result.kind !== "preview") throw new CheckoutRefused("unavailable", "Review the cart before paying.");
+      return result;
+    });
+    return await withOrg(orgId, () => preview.finish(db));
+  } finally {
+    await recordFunctionRuns(db, pendingRuns, { metadataOnly: true });
+  }
+}
+
+/** No gateway, carrier or supersession. The caller owns the transaction and has locked the buyer and cart. */
+export async function prepareStorefrontFree(
+  tx: Tx, ctx: Pick<Ctx, "orgId" | "language" | "country">, token: string, key: string, currency: string,
+  pendingRuns: PendingFunctionRun[], step: StorefrontStep,
+) {
+  const storefrontFree = { currency, step, language: ctx.language, country: ctx.country };
+  const result = await prepare(tx, token, sha256(key), new Date(), ctx.orgId, undefined, { storefrontFree }, pendingRuns).catch(mapRefusal);
+  if (result.kind !== "created") throw new CheckoutRefused("in_progress", "Review the cart before submitting it again.");
+  return result;
 }
 
 export async function prepareCheckout(
@@ -321,6 +354,7 @@ export async function prepareCheckout(
   const inputs: PrepareInputs = { ...opts, liveQuote, tipping, canCapture: (route, currency) => canCapturePayment(db, deps, route, currency), stripeAccount: deps.stripeAccount, stripeLiveAllowed: deps.stripeLiveAllowed, stripeLivemode: deps.stripeLivemode };
   try {
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const runStart = pendingRuns.length;
       const step = await withTx(db, (tx) => prepare(tx, token, keyHash, now(), deps.paymentsShop, deps.settlementCurrency, inputs, pendingRuns, deps.shippingCountries, deps.tax)).catch(mapRefusal);
       if (step.kind === "preview") throw new Error("Unexpected checkout preview");
       if (step.kind === "gift_card_removed") throw new CheckoutRefused("unavailable", giftCardRemovedMessage);
@@ -338,6 +372,13 @@ export async function prepareCheckout(
         const paid = await endOpenCheckout(db, { stripe: deps.stripe }, step, now());
         if (paid) return { kind: "paid", orgId: step.orgId, sessionId: paid };
         continue;
+      }
+      // Reserving the cart advanced its revision once. Only runs from this
+      // committed attempt may follow that change. A subsequent clear still wins.
+      for (const run of pendingRuns.slice(runStart)) {
+        if (run.cartBuyer?.version !== undefined) {
+          run.cartBuyer = { ...run.cartBuyer, version: run.cartBuyer.version + 1 };
+        }
       }
       return { kind: "created", checkout: step };
     }
@@ -411,7 +452,7 @@ async function signedIn(tx: Tx, orgId: string, cart: { verifiedCustomerId: strin
 
 const checkoutInsert = insertShape(checkouts, [
   "captureMethod",
-  "paymentProvider", "providerAccountId", "merchantAccountId", "taxProvider", "taxAccountId", "giftDeliveryAddress", "checkoutHandle",
+  "paymentProvider", "providerAccountId", "merchantAccountId", "taxProvider", "taxAccountId", "giftDeliveryAddress", "checkoutHandle", "paymentSelection",
   "fraudProvider", "fraudAccountId",
   "orgId", "id", "cartId", "cartVersion", "status", "currency", "subtotalMinor", "discountMinor", "shippingMinor", "taxMinor", "totalMinor", "tipMinor",
   "discountCodes", "note", "attributes", "lines", "expiresAt", "shippingOptions", "taxExemptCustomerId", "taxMode", "mode",
@@ -494,6 +535,11 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   // The shop's markets and each rate, read once for this checkout: the cart's market, its prices and Stripe's countries all come from them.
   const markets = unpackMarkets(policy.markets);
   const rates = rateMemo(policy.currency, policy.rates);
+  // Buy links and reorders have no country hint. Resolve their checkout locally without persisting a buyer choice.
+  if (!cart.deliveryAddress?.countryCode && !cart.buyerCountry) cart.buyerCountry = policy.country;
+  if (unmatchedCountry(markets, cart.deliveryAddress?.countryCode || cart.buyerCountry)) {
+    throw new CheckoutRefused("unavailable", "Choose a country served by this shop to check out.");
+  }
   if (await applyCartMarket(tx, orgId, cart, policy.currency, markets, rates)) await tx.update(carts).set({ currency: cart.currency, marketId: cart.marketId, updatedAt: now }).where(and(eq(carts.orgId, orgId), eq(carts.id, cart.id)));
   // Settings > Customer accounts, "required": only a signed-in customer checks out. The cart says so (verifiedCustomerId) once the customer's access token was given.
   if ((policy.accounts ?? accountDefaults.customerAccounts) === "REQUIRED" && !(await signedIn(tx, orgId, cart, now))) {
@@ -514,7 +560,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   // The stored row of every discount the engine is given (the cart's codes and the shop's automatic ones), as read for pricing it.
   const discountRows = new Map<string, DiscountRow>();
   const discounts = await loadDiscounts(tx, orgId, cart.discountCodes, discountRows);
-  const inputs = await loadPricingInputs(tx, orgId, cart, now, variantRows.map((v) => v.id), now, { markets, rates, discountRows });
+  const inputs = await loadPricingInputs(tx, orgId, cart, now, variantRows.map((v) => v.id), now, { markets, rates, discountRows, paymentCustomizations: true });
   if (inputs.revokedGiftCardKeys.size) {
     await tx.update(carts).set({ giftCardKeys: cart.giftCardKeys.filter(key => !inputs.revokedGiftCardKeys.has(key)),
       version: cart.version + 1, updatedAt: now }).where(and(eq(carts.orgId, orgId), eq(carts.id, cart.id)));
@@ -547,33 +593,42 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   // renewal's order records its shop-currency amounts at the rate of its invoice's date (subscriptions/webhooks.ts renewalTerms).
   // The page's picks of a rate per shipment price this checkout; the cart keeps its own.
   const picks: DeliverySelection | null = opts.shipmentRates ? { ...cart.selectedDeliveryOptions, ...opts.shipmentRates } : cart.selectedDeliveryOptions;
-  const pricedCart = picks === cart.selectedDeliveryOptions ? cart : { ...cart, selectedDeliveryOptions: picks };
-  let baseSnapshot = priceSnapshot(pricedCart, lines, byId, discounts, inputs, now, loaded);
+  // The cart's newest live agent session (checkoutPolicy), unless the caller is that agent.
+  const agentRow = !opts.agentSource && policy.agent ? unpackRow(AGENT_FIELDS, policy.agent) : undefined;
+  const agentSource = opts.agentSource ?? agentRow?.protocol ?? null;
+  const agentProfileUrl = opts.agentProfileUrl ?? agentRow?.agentProfileUrl ?? null;
+  const chosenShippingId = opts.express?.rateId ?? (plans.size ? opts.subscriptionShippingRateId : null) ?? opts.selectedShippingOptionId ?? agentRow?.selectedShippingOptionId
+    ?? picks?.[ONE_GROUP] ?? null;
+  // Price the rate the buyer requested, including rate-specific discounts and gift card tender.
+  const selections = withShippingOption(picks, chosenShippingId);
+  const pricedCart = selections === cart.selectedDeliveryOptions ? cart : { ...cart, selectedDeliveryOptions: selections };
+  const baseSnapshot = await transformSnapshot(tx, orgId, priceSnapshot(pricedCart, lines, byId, discounts, inputs, now, loaded));
+  pendingRuns?.push(...baseSnapshot.transformRuns);
+  if (baseSnapshot.transformBlocked) throw new CheckoutRefused("unavailable", "A cart transformation failed. Review your cart and try again.");
   // Live carrier rates (shipping.rateProvider), quoted before this transaction (src/checkout/live-quote.ts): they replace the shop's zones only for
   // the cart they were quoted for, and only where the shop's own shipping (every profile in the cart) ships it. A cart changed since, or one its
   // profiles do not ship to the address, keeps the shop's own rates; pickup and local delivery stay offered beside the carrier's.
   if (opts.liveQuote) {
-    const reason = opts.liveQuote.fingerprint !== cartFingerprint(cart, lines) ? "cart_changed" : !ownShippingCovers(baseSnapshot.pricing.engine.shipping) ? "not_covered" : null;
+    const reason = opts.liveQuote.fingerprint !== quoteFingerprint(baseSnapshot) ? "cart_changed" : !ownShippingCovers(baseSnapshot.pricing.engine.shipping) ? "not_covered" : null;
     if (reason) logger.info("shipping.live_rates_unused", { orgId, reason });
     else {
       inputs.shipping = { zones: [opts.liveQuote.zone], pickup: inputs.shipping.pickup, fallbackFlatMinor: inputs.shipping.fallbackFlatMinor };
-      baseSnapshot = priceSnapshot(pricedCart, lines, byId, discounts, inputs, now, loaded);
+      baseSnapshot.priceContext.shipping = presentInputs(inputs, inputs.presentment).shipping;
+      baseSnapshot.pricing = priceCart(baseSnapshot.priceLines, baseSnapshot.discounts, cart.currency, baseSnapshot.priceContext);
     }
   }
   const { entries } = baseSnapshot;
   let pricing = baseSnapshot.pricing;
-  let paymentMethods: CheckoutPaymentMethod[] | null = null;
   if (inputs.functions.length > 0) {
-    const appliedFunctions = await applySnapshotDiscountFunctions(orgId, baseSnapshot);
+    const appliedFunctions = await applySnapshotDiscountFunctions(orgId, baseSnapshot, opts.storefrontFree);
     pendingRuns?.push(...appliedFunctions.runs);
     pricing = appliedFunctions.pricing;
-    // Payment customizations see the checkout as priced, and run before any payment method is chosen or shown.
-    const customized = await applyPaymentCustomizations({
-      orgId, cart, entries, pricing, priceContext: baseSnapshot.priceContext, functions: inputs.functions, verifiedCustomer: inputs.verifiedCustomer,
-      presentmentCurrencyRate: inputs.presentment?.rateText ?? "1.0", shopTimeZone: inputs.shopTimeZone,
-    });
-    pendingRuns?.push(...customized.runs);
-    paymentMethods = customized.methods;
+  }
+  // Re-check the locked checkout's own pricing inputs. A saved free method never authorizes
+  // a charge, a future balance, a gift card, store credit, a shipment or a provider quote.
+  if (opts.storefrontFree && (cart.currency !== opts.storefrontFree.currency || policy.agent ||
+      cart.freePaymentVersion !== cart.version || !acceptsFreePayment(baseSnapshot, pricing.totalMinor))) {
+    throw new CheckoutRefused("payments_unavailable", "Review the total and continue in checkout.");
   }
   // A subscription is paid by its invoices, and a gift card pays one payment: the two do not mix (Shopify refuses gift cards for subscriptions too).
   // Refuse before anything is held, counted or sent to Stripe.
@@ -582,7 +637,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   if (pricing.giftCardMinor > 0n && deferred) throw new CheckoutRefused("unavailable", "Gift cards cannot pay for a pre-order. Remove the gift card from your cart to continue.");
   // Every discount that took something off: a code or an automatic one. Only codes are counted against a usage limit.
   // Each one's stored row is the one read to price it (a function's discount has none), in the order of the shop's rows (org_id, id).
-  const applied = pricing.applications.filter((a) => a.applicable && a.id);
+  const applied = pricing.applications.filter((a) => a.applicable && a.id && (a.class !== "shipping" || a.shippingAmountMinor > 0n));
   const appliedIds = new Set(applied.map((a) => a.id!));
   const appliedRows = [...discountRows.values()].filter((r) => appliedIds.has(r.id)).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const rowById = new Map(appliedRows.map((r) => [r.id, r]));
@@ -618,7 +673,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       attributes: line.attributes,
       ...(variant.discountable && (line.discountable ?? true) ? {} : { discountable: false }),
       ...taxCodeOf(variant.taxCode),
-      ...(bundled.has(variant.id) ? { components: bundled.get(variant.id) } : {}),
+      ...(line.transform?.components ? { components: line.transform.components } : bundled.has(variant.id) ? { components: bundled.get(variant.id) } : {}),
       ...(plan ? deferredPlanOf(plan, inputs.presentment) ?? { sellingPlan: subscriptionPlanOf(plan) } : {}),
       discountsApplying: (variant.isGiftCard || !variant.discountable || !(line.discountable ?? true)) ? []
         : appliedRows.filter((r) => r.kind !== "buy_x_get_y" && (r.appliesTo === "all" || (r.appliesTo === "products" && r.productIds.includes(variant.productId))
@@ -642,12 +697,6 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     };
   });
 
-  // The cart's newest live agent session (checkoutPolicy), unless the caller is that agent.
-  const agentRow = !opts.agentSource && policy.agent ? unpackRow(AGENT_FIELDS, policy.agent) : undefined;
-  const agentSource = opts.agentSource ?? agentRow?.protocol ?? null;
-  const agentProfileUrl = opts.agentProfileUrl ?? agentRow?.agentProfileUrl ?? null;
-  const chosenShippingId = opts.express?.rateId ?? (plans.size ? opts.subscriptionShippingRateId : null) ?? opts.selectedShippingOptionId ?? agentRow?.selectedShippingOptionId
-    ?? picks?.[ONE_GROUP] ?? null;
 
   const ship = pricing.engine.shipping;
   const shipping = ship.required;
@@ -673,20 +722,14 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     const sorted = [...ship.options].sort((a, b) => Number(b.id === preferredId) - Number(a.id === preferredId));
     const options = sorted.slice(0, shipments && !pricing.deliveryGroups ? 1 : STRIPE_SHIPPING_OPTIONS);
     const zone = (pricing.resolvedShipping ?? inputs.shipping)?.zones?.find((z) => z.rates.some((r) => options.some((o) => o.id === r.id)));
-    // Stripe's form offers only countries that buy in the market this checkout priced in: an address in another market's country was not priced
-    // for, and the order would be held (orders.ts). The list is the zone's countries; for the rest of the world and a shop with no zones, the
-    // configured list, else the shop's own country. A shop's country in another market gives way to the checkout's market's own countries, so the
-    // sale still goes through and ships where its market is. Nothing left: refused here, before any payment.
-    const zoneCountries = zone && !zone.countries.includes("*") ? zone.countries : null;
-    const listed = zoneCountries ?? (shippingCountries?.length ? shippingCountries : null);
     const marketId = frozenTerms(cart.marketId, inputs.presentment, inputs.taxInclusive).marketId;
-    shipTo = await countriesInMarket(tx, orgId, marketId, listed ?? [inputs.shopCountry], markets);
-    if (!listed && !shipTo.length && marketId) shipTo = await countriesOfMarket(tx, orgId, marketId, markets);
+    const destinations = await shippingDestinations(tx, orgId, { zone, shippingCountries, shopCountry: inputs.shopCountry, marketId }, markets);
+    shipTo = destinations.shipTo;
     if (opts.express && !shipTo.includes(inputs.destination.country)) throw new CheckoutRefused("shipping_option_changed", "Shipping is unavailable.");
     if (!shipTo.length) throw new CheckoutRefused("unavailable", `We do not ship to ${inputs.destination.country}.`);
     offer = {
       destination: { country: inputs.destination.country, region: inputs.destination.region ?? null },
-      countries: zoneCountries ? shipTo : [],
+      countries: destinations.zoneCountries,
       regions: zone?.regions ?? [],
       options: options.map((o) => ({ id: o.id, title: o.title, kind: o.kind, amountMinor: o.discountedMinor.toString(), listMinor: o.amountMinor.toString() })),
       ...(shipments ? { shipments, selectedShipmentRates: Object.fromEntries(shipments.map((m) => [m.groupKey, m.selectedRateId])) } : {}),
@@ -775,18 +818,54 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       captureMethod, ...landed, ...(tipping?.tippingEnabled && { tipping, tipMinor }), ...(policy.fraudRoute && { fraudProvider: policy.fraudRoute.provider }), kind: "created", taxRoute, orgId, cartId: cart.id, checkoutId, currency: cart.currency, buyerEmail: cart.buyerEmail,
       shippingPhone, formSettings: { emailMarketingLabel, emailMarketingPreselectCountries, fullNameRequirement, companyField, addressLine2Field },
       subtotalMinor: pricing.subtotalMinor, discountMinor: pricing.discountMinor, shippingMinor, totalMinor, discountCodes: codeRows.map((r) => r.code),
-      shipping, offer, shipTo, giftCards: inputs.giftCards, attributes: cart.attributes, ...(paymentMethods ? { paymentMethods } : {}),
+      ...(opts.express && inputs.functions.some((fn) => fn.deliveryCustomization) && { deliveryOptionOrder: ship.options.map((o) => o.id) }),
+      shipping, offer, shipTo, giftCards: inputs.giftCards, attributes: cart.attributes,
       ...(storeCreditCustomerId && storeCreditAvailableMinor > 0n ? { storeCreditCustomerId, storeCreditAvailableMinor, useStoreCredit } : {}),
       giftCardLinesMinor: sumMinor(entries.flatMap(({ line, variant }) => (variant.isGiftCard ? [pricing.lines.find((l) => l.id === line.id)!.totalMinor] : []))),
       deliveryAddress: cart.deliveryAddress?.address1 && cart.deliveryAddress.city ? cart.deliveryAddress : null, taxMode, taxesIncluded: inputs.taxInclusive, mode: plans.size ? "subscription" : "payment", shopCountry: inputs.shopCountry, agentSource, agentProfileUrl, successUrl: cart.successUrl, cancelUrl: cart.cancelUrl, lines: landed.landedCostMode === "ddp" ? landed.lines : snapshot, expiresAt: sessionExpiresAt,
     };
     return { priced, taxProvider, taxMode, totalMinor, taxRoute, ddp };
   }
+  // Only the final route can tell an app which instruments and placements it can customize.
+  // A preview uses the requested provider but does not persist the checkout or run logs.
+  async function validateCheckout(checkoutTotalMinor: bigint) {
+    if (!inputs.functions.some(fn => fn.validation)) return;
+    // Previews can be retried. Recheck the locked, repriced cart at the final handoff
+    // before starting a payment, even when the buyer skipped the interactive flow.
+    const { errors, runs } = await applyCartValidations({
+      ...functionInputs(orgId, baseSnapshot), pricing, checkoutTotalMinor,
+      step: opts.storefrontFree?.step ?? (opts.preview ? "CHECKOUT_INTERACTION" : "CHECKOUT_COMPLETION"),
+      language: opts.storefrontFree?.language, country: opts.storefrontFree?.country,
+    });
+    pendingRuns?.push(...runs);
+    if (errors.length) throw new CheckoutRefused("cart_validation_failed", errors[0].message, errors);
+  }
+  async function customizePayments(priced: Created, provider: Route["paymentProvider"]) {
+    if (!inputs.functions.length) return;
+    const registered = inputs.functions.some(fn => fn.paymentCustomization);
+    const customized = await applyPaymentCustomizations({
+      orgId, cart, entries, pricing, priceContext: baseSnapshot.priceContext, functions: inputs.functions, verifiedCustomer: inputs.verifiedCustomer,
+      presentmentCurrencyRate: inputs.presentment?.rateText ?? "1.0", shopTimeZone: inputs.shopTimeZone,
+      checkoutTotalMinor: priced.totalMinor,
+      appMethods: registered ? providerMethods(provider, priced.currency, priced.shopCountry, captureMethod, opts.paypalWallets, opts.express?.wallets) : undefined,
+    });
+    pendingRuns?.push(...customized.runs);
+    if (!customized.methods) return;
+    const wallet = opts.express?.wallet;
+    if (wallet && registered && !customized.methods.some(method => wallet === "fastlane"
+      ? method.key === "card" : method.key === wallet && method.placements?.includes("ACCELERATED_CHECKOUT"))) {
+      throw new CheckoutRefused("wallet_unavailable", "This wallet is unavailable for this checkout.");
+    }
+    priced.paymentCatalog = registered ? "provider" : "merchant";
+    priced.paymentMethods = customized.methods;
+  }
   if (opts.preview) {
     const quote = candidate ? await previewLandedCost(tx, { ...initial, giftDeliveryAddress: cart.deliveryAddress, landedCostMode: null },
       candidate, inputs.shopCountry, await previewLocations(tx, orgId, stockDemand(snapshot, byId))) : null;
     return { kind: "preview", finish: async db => {
       const { priced } = await price(db, quote ? await quote(db) : { landedCostMode: null });
+      await validateCheckout(priced.totalMinor);
+      if (opts.express) await customizePayments(priced, opts.express.provider);
       return { ...priced, deliveryAddress: cart.deliveryAddress };
     } };
   }
@@ -796,8 +875,14 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   }
   const landed = candidate ? await prepareLandedCost(tx, orgId, checkoutId, candidate, inputs.shopCountry, cart.deliveryAddress) : { landedCostMode: null };
   const { priced, taxProvider, taxMode, totalMinor, taxRoute, ddp } = await price(tx, landed);
+  await validateCheckout(totalMinor);
+  // Validate the final price before consulting any live gateway or merchant route.
+  const storefrontFree = opts.storefrontFree !== undefined;
+  if (storefrontFree && (totalMinor !== 0n || shipping || taxMode !== "none")) {
+    throw new CheckoutRefused("payments_unavailable", "Continue in checkout.");
+  }
   const primary = opts.hostedCard?.provider ?? (opts.paypalLive !== undefined ? "paypal" : opts.braintreeLive !== undefined ? "braintree" : opts.adyenLive !== undefined ? "adyen" : "stripe");
-  const live = opts.hostedCard?.live ?? opts.paypalLive ?? opts.braintreeLive ?? opts.adyenLive ?? (policy.hasAccounts || plans.size || deferred ? opts.stripeLivemode ?? paymentsFor(orgId).livemode : false);
+  const live = storefrontFree ? false : opts.hostedCard?.live ?? opts.paypalLive ?? opts.braintreeLive ?? opts.adyenLive ?? (policy.hasAccounts || plans.size || deferred ? opts.stripeLivemode ?? paymentsFor(orgId).livemode : false);
   const fixedPrice = !plans.size && !deferred && !inputs.giftCards.length && !useStoreCredit && taxProvider === "none" && !opts.agentSource;
   const embeddedMarket = ["US", "CA"].includes(inputs.shopCountry) && ["US", "CA"].includes(inputs.destination.country);
   const hasAddress = !shipping || Boolean(cart.deliveryAddress?.address1 && cart.deliveryAddress.city && cart.deliveryAddress.countryCode);
@@ -869,14 +954,21 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!cart.buyerEmail) throw new CheckoutRefused("unavailable", "Add your email address to the cart before paying.");
     adyenRoute = paymentRoute(unavailable);
     route = { paymentProvider: "adyen", providerAccountId: adyenRoute.accountId, merchantAccountId: adyenRoute.merchantAccountId };
-  } else if (provider === "stripe" && (policy.hasAccounts || plans.size || deferred)) {
+  } else if (!storefrontFree && provider === "stripe" && (policy.hasAccounts || plans.size || deferred)) {
     const unavailable = new CheckoutRefused("payments_unavailable", "Payments are not available for this shop yet.");
     if (!smart && !isPrimaryProviderAllowed("stripe", policy.primaryProvider, false)) throw unavailable;
     stripeRoute = paymentRoute(unavailable);
     if (!stripeRouteBindingValid(policy.routes, stripeRoute, opts.stripeAccount)) throw unavailable;
     route = { paymentProvider: "stripe", providerAccountId: stripeRoute.accountId, merchantAccountId: stripeRoute.merchantAccountId };
   }
-  const frozen = { tipMinor, totalMinor, ...route, ...taxRoute, taxMode, giftDeliveryAddress: (ddp || braintreeRoute || adyenRoute || paypalRoute || hostedCardRoute) && shipping ? cart.deliveryAddress : undefined };
+  if (!candidate) {
+    const selected = stripeRoute ?? braintreeRoute ?? adyenRoute ?? paypalRoute ?? hostedCardRoute;
+    if (captureMethod !== "automatic" && (!selected || !opts.canCapture?.(selected, cart.currency))) captureMethod = "automatic";
+  }
+  await customizePayments(priced, provider);
+  const paymentSelection = priced.paymentMethods && priced.paymentCatalog
+    ? { paymentMethods: priced.paymentMethods, paymentCatalog: priced.paymentCatalog } : null;
+  const frozen = { paymentSelection, tipMinor, totalMinor, ...route, ...taxRoute, taxMode, giftDeliveryAddress: (ddp || braintreeRoute || adyenRoute || paypalRoute || hostedCardRoute) && shipping ? cart.deliveryAddress : undefined };
   if (candidate) {
     await tx.update(checkouts).set(frozen).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId)));
     if (ddp && offer) offer.options = offer.options.slice(0, 1);
@@ -884,8 +976,10 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!country || !shipTo.includes(country)) throw new CheckoutRefused("unavailable", "Choose a delivery address in this checkout’s shipping zone.");
     shipTo = [country];
   } else {
-    const selected = stripeRoute ?? braintreeRoute ?? adyenRoute ?? paypalRoute ?? hostedCardRoute;
-    if (captureMethod !== "automatic" && (!selected || !opts.canCapture?.(selected, cart.currency))) captureMethod = "automatic";
+    if (opts.storefrontFree) {
+      // ensureOrder runs in this transaction. Take its counter lock before reserve takes discount and inventory locks.
+      await lockOrderNumberInTx(tx, orgId);
+    }
     await insertCheckout(tx, ...checkoutInsert.bind({ ...initial, ...frozen, captureMethod }));
     await reserve();
   }

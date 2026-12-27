@@ -34,6 +34,33 @@ test("money crosses as bigint, and a request the engine refuses is a PricingErro
   assert.throws(() => priceRequest({ currency: "USD", now: 0, lines: [{ id: "a", quantity: 2_147_483_647, unitMinor: 9_000_000_000_000_000_000n }] }), (e: unknown) => e instanceof PricingError && e.code === "OVERFLOW");
 });
 
+test("complete cart lines and named lines agree across sales, offer eligibility and shipping", () => {
+  const line = {
+    id: "a", quantity: 2, unitMinor: 1499n, compareAtMinor: 1799n, productId: "shirt",
+    collectionIds: ["summer"], requiresShipping: true, weightGrams: 300, giftCard: false,
+    discountable: true, scheduled: [{ priceMinor: 999n, startsAt: 10, endsAt: null }],
+  };
+  const request: EngineRequest = {
+    currency: "USD", now: 11, lines: [line, { ...line, id: "b", discountable: false }],
+    discounts: [{
+      id: "sale", method: "automatic", kind: "percentage", class: "product",
+      basisPoints: 1000, appliesTo: "collections", collectionIds: ["summer"],
+    }],
+    destination: { country: "US" },
+    shipping: { zones: [{ id: "us", countries: ["US"], rates: [
+      { id: "heavy", name: "Heavy", kind: "weight", minWeightGrams: 1200, amountMinor: 550n },
+    ] }] },
+  };
+  const result = priceRequest(request);
+  const named = request.lines.map(({ giftCard, ...rest }) => rest);
+  assert.deepEqual(result, priceRequest({ ...request, lines: named }));
+  const { discountable, ...own } = line;
+  const inherited = Object.assign(Object.create({ discountable: false }), own);
+  assert.deepEqual(priceRequest({ ...request, lines: [inherited] }), priceRequest({ ...request, lines: [own] }));
+  assert.deepEqual(result.lines.map(l => l.totalMinor), [1798n, 1998n]);
+  assert.equal(result.shippingMinor, 550n);
+});
+
 test("many calls in a row leave the module healthy", () => {
   for (let i = 0; i < 3000; i++) {
     const out = priceRequest({ currency: "USD", now: 1_700_000_000, lines: [{ id: "a", quantity: 1 + (i % 5), unitMinor: 199n }], shipping: { fallbackFlatMinor: 500n } });
@@ -71,4 +98,160 @@ test("a tax-inclusive market charges the gross, reports the tax inside it with t
   assert.equal(inclusive.subtotalNetMinor! - inclusive.discountMinor + inclusive.shippingNetMinor! + inclusive.taxMinor, inclusive.totalMinor);
   assert.throws(() => priceRequest({ ...request, tax: { mode: "stripe", inclusive: true, stripe: { amountMinor: 700n, shippingAmountMinor: 600n } } }),
     (e: unknown) => e instanceof PricingError && e.code === "TAX_EXCEEDS_GROSS");
+});
+
+test("large entitlement lists preserve cart order, exclusions, and one allocation per eligible line", () => {
+  const lines = Array.from({ length: 100 }, (_, i) => ({
+    id: String(i), quantity: 1, unitMinor: BigInt(101 + i % 5),
+    productId: i % 2 ? "a" : "b", collectionIds: i % 2 ? ["c", "d", "c"] : ["d"],
+    giftCard: i === 9, discountable: i !== 11,
+  }));
+  const padding = Array.from({ length: 250 }, (_, i) => "unused-" + i);
+  for (const kind of ["percentage", "buy_x_get_y"] as const) {
+    const price = (extra: string[]) => priceRequest({
+      currency: "USD", now: 1, lines,
+      discounts: [{
+        id: "offer", method: "automatic", class: "product", kind, basisPoints: 3333,
+        appliesTo: "collections", collectionIds: [...extra, "d", "c", "d"],
+        buyQuantity: 3, getQuantity: 1, getAppliesTo: "products", getProductIds: [...extra, "a", "a"],
+      }],
+    });
+    const result = price(padding);
+    assert.deepEqual(result, price([]));
+    assert.ok(result.discountMinor > 0n);
+    assert.deepEqual(result.lines[9].allocations, []);
+    assert.deepEqual(result.lines[11].allocations, []);
+    assert.ok(result.lines.every((line) => line.allocations.length <= 1));
+  }
+});
+
+test("overlapping buy/get offers recheck minimums after free units leave the qualifying pool", () => {
+  for (const count of [4, 20, 100]) {
+    const lines = Array.from({ length: count }, (_, i) => ({
+      id: String(i), quantity: 1, unitMinor: 100n, collectionIds: ["other", "sale", "sale"],
+    }));
+    const price = (collectionIds: string[]) => {
+      const scope = {
+        method: "automatic", appliesTo: "collections", collectionIds, combinesWith: { product: true, order: true },
+      } as const;
+      const offer = {
+        ...scope, kind: "buy_x_get_y", class: "product", buyQuantity: 3, getQuantity: 1, minimumQuantity: count,
+      } as const;
+      return priceRequest({
+        currency: "USD", now: 1, lines,
+        discounts: [
+          { ...offer, id: "a", basisPoints: 10000 },
+          { ...offer, id: "b", basisPoints: 5000 },
+          { ...offer, id: "c", basisPoints: 2500 },
+          { ...scope, id: "d", kind: "percentage", class: "order", basisPoints: 1000, minimumQuantity: count * 3 / 4 },
+        ],
+      });
+    };
+    const result = price([...Array.from({ length: count - 1 }, (_, i) => "unused-" + i), "sale"]);
+    assert.deepEqual(result, price(["sale"]));
+    assert.deepEqual(result.discounts.map((d) => [d.id, d.reason, d.amountMinor]), [
+      ["a", null, BigInt(count / 4) * 100n],
+      ["b", "DISCOUNT_QUANTITY_NOT_IN_RANGE", 0n],
+      ["c", "DISCOUNT_QUANTITY_NOT_IN_RANGE", 0n],
+      ["d", null, BigInt(count * 3 / 4) * 10n],
+    ]);
+    assert.deepEqual(result.lines.map((line) => line.totalMinor), lines.map((_, i) => i < count / 4 ? 0n : 90n));
+  }
+});
+
+test("collection offers share membership while buy/get units, rounding and exclusions stay per offer", () => {
+  for (const count of [15, 16, 100]) {
+    const lines = Array.from({ length: count }, (_, i) => ({
+      id: String(i), quantity: 2, unitMinor: BigInt(101 + i),
+      collectionIds: i % 2 ? ["buy", "both", "buy"] : ["both", "get", "get"],
+      giftCard: i === 0, discountable: i !== 1,
+    }));
+    const scope = {
+      method: "automatic", class: "product", appliesTo: "collections",
+      combinesWith: { product: true, order: true },
+    } as const;
+    const price = (padding: string[]) => priceRequest({
+      currency: "USD", now: 1, lines,
+      discounts: [
+        { ...scope, id: "a", kind: "buy_x_get_y", basisPoints: 10000, collectionIds: [...padding, "buy", "buy"],
+          buyQuantity: 2, getQuantity: 1, getAppliesTo: "collections", getCollectionIds: [...padding, "get", "get"] },
+        { ...scope, id: "b", kind: "percentage", basisPoints: 3333, collectionIds: [...padding, "buy", "both", "get"] },
+        { ...scope, id: "c", kind: "percentage", basisPoints: 1250, collectionIds: [...padding, "get"] },
+        { ...scope, id: "d", kind: "percentage", basisPoints: 2500, collectionIds: ["missing"] },
+        { ...scope, id: "e", kind: "percentage", basisPoints: 100, collectionIds: [...Array<string>(20).fill("unused"), "buy"] },
+      ],
+    });
+    const result = price([]);
+    // The same cart can have fewer or more memberships than offer targets.
+    // With 248 extra IDs the buy and get lists have 250 targets and offer b has 251.
+    for (const size of [15, 20, 247, 248, 250]) {
+      const padding = Array.from({ length: size }, (_, i) => "unused-" + i);
+      assert.deepEqual(price(padding), result);
+    }
+    assert.deepEqual(result.lines[0].allocations, []);
+    assert.deepEqual(result.lines[1].allocations, []);
+    assert.equal(result.lines[2].totalMinor, 0n);
+    assert.equal(result.discounts[3].reason, "DISCOUNT_NO_ENTITLED_LINE_ITEMS");
+    assert.ok(result.discounts[4].applicable);
+  }
+});
+
+test("shared collection matches preserve separate buy and get scopes and later memberships", () => {
+  const common = 'shared"/🧢';
+  const lines = Array.from({ length: 20 }, (_, i) => ({
+    id: String(i), quantity: 2, unitMinor: 500n, giftCard: i === 0, discountable: i !== 1,
+    collectionIds: i % 2 ? [common] : [common, "last", "last"],
+  }));
+  const scope = {
+    method: "automatic", class: "product", appliesTo: "collections", combinesWith: { product: true },
+  } as const;
+  const price = (getIds: string[], padding: string[]) => priceRequest({
+    currency: "USD", now: 1, lines,
+    discounts: [
+      ...["one", "two", "three", "four"].map(id => ({
+        ...scope, id, kind: "percentage" as const, basisPoints: 100, collectionIds: [common, ...padding],
+      })),
+      { ...scope, id: "bundle", kind: "buy_x_get_y", basisPoints: 10000, buyQuantity: 2, getQuantity: 1,
+        collectionIds: [common, ...padding], getAppliesTo: "collections", getCollectionIds: [...getIds, ...padding] },
+    ],
+  });
+  for (const ids of [[common], ["last"], [...Array<string>(250).fill("unused"), "last"]]) {
+    const result = price(ids, []);
+    // Padding every scope beyond the index limit forces an independent scan.
+    assert.deepEqual(result, price(ids, Array<string>(250).fill("unused")));
+    assert.ok(result.discounts.at(-1)?.applicable);
+    assert.deepEqual(result.lines[0].allocations, []);
+    assert.deepEqual(result.lines[1].allocations, []);
+  }
+});
+
+test("personalized lines share collection eligibility without sharing balances or losing rejection reasons", () => {
+  const scope = {
+    method: "automatic", class: "product", kind: "percentage", basisPoints: 375,
+    appliesTo: "collections", combinesWith: { product: true },
+  } as const;
+  for (const split of [false, true]) {
+    const lines = Array.from({ length: 24 }, (_, i) => ({
+      id: String(i), quantity: 2, unitMinor: BigInt(101 + i), giftCard: i === 0, discountable: i !== 1,
+      collectionIds: i < 2 ? ["excluded"] : split && i === 23 ? ["other"] : ["new", "sale", "new"],
+    }));
+    const price = (padding: string[]) => priceRequest({
+      currency: "USD", now: 1, lines,
+      discounts: [
+        { ...scope, id: "a", collectionIds: ["sale", ...padding] },
+        { ...scope, id: "b", collectionIds: ["new", ...padding] },
+        { ...scope, id: "c", collectionIds: ["excluded", ...padding], minimumQuantity: 1 },
+        { ...scope, id: "d", collectionIds: ["other", ...padding] },
+        { ...scope, id: "bundle", kind: "buy_x_get_y", basisPoints: 10000, buyQuantity: 2, getQuantity: 1,
+          collectionIds: ["new", ...padding], getAppliesTo: "collections", getCollectionIds: ["sale", ...padding] },
+      ],
+    });
+    const result = price([]);
+    assert.deepEqual(result, price(Array<string>(250).fill("unused")));
+    assert.equal(result.discounts[2].reason, "DISCOUNT_QUANTITY_NOT_IN_RANGE");
+    assert.equal(result.discounts[3].applicable, split);
+    assert.equal(result.discounts[4].applicable, true);
+    assert.deepEqual(result.lines[0].allocations, []);
+    assert.deepEqual(result.lines[1].allocations, []);
+  }
 });

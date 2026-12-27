@@ -1,16 +1,16 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
-import { callAdminApi } from "../../../../components/governed-notice.tsx";
+import { callAdminApi, GovernedFeedback } from "../../../../components/governed-notice.tsx";
+import { useGovernedAction } from "../../../../components/use-governed-action.ts";
 import { ReplacementCardDialog } from "../../../../components/replacement-card-dialog.tsx";
 import { Button } from "../../../../components/ui/button.tsx";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../../../../components/ui/dialog.tsx";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../../../components/ui/dialog.tsx";
 import { Input } from "../../../../components/ui/input.tsx";
 import { SimpleSelect } from "../../../../components/ui/select.tsx";
 import type { ReturnView } from "../../../../lib/engine-types.ts";
 import { formatMoney } from "../../../../lib/format.ts";
 import { extractReplacementGiftCard, type OnceValue } from "../../../../lib/shown-once.ts";
-import { Result, useAction } from "../../orders/[id]/order-panels.tsx";
 
 const DECLINE_REASONS = [
   { value: "FINAL_SALE", label: "Final sale item" },
@@ -24,17 +24,31 @@ const SETTLE_MODES = [
   { value: "payment_link", label: "Payment link" },
 ] as const;
 
-/** The return's header actions: approve, decline, receive, restock, collect the exchange balance, refund and close. */
 export function ReturnActions({
   returnData,
+  canCancel,
   balanceDueMinor,
   refundableMinor,
 }: {
   returnData: ReturnView;
+  canCancel: boolean;
   balanceDueMinor: string;
   refundableMinor: string;
 }) {
-  const { feedback, busy, run } = useAction();
+  const id = returnData.id;
+  const actions = {
+    approve: { keyPrefix: `ui-return-approve-${id}`, subject: "the approval" },
+    decline: { keyPrefix: `ui-return-decline-${id}`, subject: "the decline" },
+    receive: { keyPrefix: `ui-return-receive-${id}`, subject: "the receipt" },
+    restock: { keyPrefix: `ui-return-restock-${id}`, subject: "the restock" },
+    settle: { keyPrefix: `ui-return-settle-${id}`, subject: "the payment" },
+    refund: { keyPrefix: `ui-return-refund-${id}`, subject: "the refund" },
+    close: { keyPrefix: `ui-return-close-${id}`, subject: "closing the return", outcomeShown: () => returnData.status !== "OPEN" },
+    reopen: { keyPrefix: `ui-return-reopen-${id}`, subject: "reopening the return", outcomeShown: () => returnData.status !== "CLOSED" },
+    cancel: { keyPrefix: `ui-return-cancel-${id}`, subject: "the cancellation", outcomeShown: () => returnData.status === "CANCELED" },
+  };
+  const { feedback, busy, run, startOver } = useGovernedAction(Object.values(actions));
+  const [showCancel, setShowCancel] = useState(false);
   const [showDecline, setShowDecline] = useState(false);
   const [declineReason, setDeclineReason] = useState<string>("OTHER");
   const [declineNote, setDeclineNote] = useState("");
@@ -51,23 +65,26 @@ export function ReturnActions({
   const balanceDue = BigInt(balanceDueMinor);
   const refundable = BigInt(refundableMinor);
   const cur = returnData.financialSummary.currency;
-  const id = returnData.id;
 
-  const post = (path: string, body: Record<string, unknown>, ok: string) => void run(() => callAdminApi(`/returns/${id}/${path}`, { method: "POST", body }), { ok });
-  // A refund that funded a replacement gift card answers with its code once (201, or 409 when another leg failed).
-  const refund = (ok: string) => void run(async () => {
-    const res = await callAdminApi(`/returns/${id}/refund`, { method: "POST", body: {} });
-    setCode(extractReplacementGiftCard(res.data));
-    return res;
-  }, { ok });
+  function post(path: keyof typeof actions, body: Record<string, unknown>, ok: string) {
+    return run({
+      ...actions[path],
+      fingerprint: JSON.stringify(body),
+      noun: "return",
+      ok,
+      call: async (key) => {
+        const res = await callAdminApi(`/returns/${id}/${path}`, { method: "POST", body, idempotencyKey: key });
+        // A gift card code is returned once, including on a 409 when another refund leg failed.
+        if (path === "refund") setCode(extractReplacementGiftCard(res.data));
+        return res;
+      },
+    });
+  }
 
   async function decline(e: FormEvent) {
     e.preventDefault();
-    const done = await run(
-      () => callAdminApi(`/returns/${id}/decline`, { method: "POST", body: { declineReason, ...(declineNote.trim() ? { declineNote: declineNote.trim() } : {}) } }),
-      { ok: "Return request declined." },
-    );
-    if (done) setShowDecline(false);
+    setShowDecline(false);
+    await post("decline", { declineReason, ...(declineNote.trim() ? { declineNote: declineNote.trim() } : {}) }, "Return request declined.");
   }
 
   return (
@@ -88,6 +105,11 @@ export function ReturnActions({
 
       {returnData.status === "OPEN" && (
         <>
+          {canCancel && (
+            <Button type="button" variant="destructive-outline" disabled={busy} data-archway-action="cm.return.cancel" onClick={() => setShowCancel(true)}>
+              Cancel return
+            </Button>
+          )}
           {unreceived.length > 0 && (
             <Button type="button" variant="secondary" disabled={busy} data-archway-action="cm.return.receive" onClick={() => post("receive", { expectedVersion: returnData.version, returnLineItems: unreceived }, "Returned items marked as received.")}>
               Mark received
@@ -98,7 +120,7 @@ export function ReturnActions({
               Restock items
             </Button>
           )}
-          <Button type="button" variant="secondary" disabled={busy} data-archway-action="cm.return.close" onClick={() => post("close", {}, "Return closed.")}>
+          <Button type="button" variant="secondary" disabled={busy} data-archway-action="cm.return.close" onClick={() => post("close", { expectedVersion: returnData.version }, "Return closed.")}>
             Close return
           </Button>
           {balanceDue > 0n && (
@@ -112,15 +134,37 @@ export function ReturnActions({
             </span>
           )}
           {refundable > 0n && (
-            <Button type="button" disabled={busy} data-archway-action="cm.return.refund" onClick={() => refund(`Refund of ${formatMoney(refundable, cur)} submitted.`)}>
+            <Button type="button" disabled={busy} data-archway-action="cm.return.refund" onClick={() => post("refund", {}, `Refund of ${formatMoney(refundable, cur)} submitted.`)}>
               Refund {formatMoney(refundable, cur)}
             </Button>
           )}
         </>
       )}
 
-      {feedback && <div className="basis-full text-left"><Result feedback={feedback} /></div>}
+      {returnData.status === "CLOSED" && (
+        <Button type="button" disabled={busy} data-archway-action="cm.return.reopen" onClick={() => post("reopen", { expectedVersion: returnData.version }, "Return reopened.")}>
+          Reopen return
+        </Button>
+      )}
+
+      {feedback && <div className="basis-full text-left"><GovernedFeedback feedback={feedback} onStartOver={startOver} /></div>}
       {code && <ReplacementCardDialog card={{ code }} onDone={() => setCode(null)} />}
+
+      <Dialog open={showCancel && canCancel} onOpenChange={setShowCancel}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Cancel return {returnData.name}?</DialogTitle>
+            <DialogDescription>The items will stay fulfilled. You can start another return later, but you can’t reopen this one.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" variant="secondary" onClick={() => setShowCancel(false)}>Keep return open</Button>
+            <Button type="button" variant="destructive" disabled={busy} onClick={() => {
+              setShowCancel(false);
+              void post("cancel", { expectedVersion: returnData.version }, "Return canceled.");
+            }}>Cancel return</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={showDecline} onOpenChange={setShowDecline}>
         <DialogContent className="max-w-md p-0">

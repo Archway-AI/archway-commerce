@@ -7,7 +7,7 @@ import { shopServerTimingEnabled } from "../ops/server-timing.ts";
 import { recordOrderCommit } from "./order-timing.ts";
 import { withTx } from "../db/client.ts";
 import { lockFailure, lockHolders } from "../customer/holders.ts";
-import type { Db } from "../db/client.ts";
+import type { Db, Tx } from "../db/client.ts";
 import { checkouts } from "../db/schema.ts";
 import { ensureOrder } from "./orders.ts";
 import type { SessionLike } from "./orders.ts";
@@ -29,7 +29,8 @@ export function requireFreeOrderDetails(c: { buyerEmail: string | null; shipping
   }
 }
 
-export async function placeFreeOrder(db: Db, c: Created): Promise<{ kind: "paid"; sessionId: string; free: true; orgId: string; successUrl?: string | null; commitMs?: number }> {
+/** Storefront completion reserves stock and records the attempt in this same transaction. */
+export async function placeFreeOrderInTx(tx: Tx, c: Created) {
   const sessionId = freeSessionId(c.checkoutId);
   const address = c.shipping ? c.deliveryAddress ?? null : null;
   const name = address ? [address.firstName, address.lastName].filter(Boolean).join(" ") || null : null;
@@ -43,20 +44,23 @@ export async function placeFreeOrder(db: Db, c: Created): Promise<{ kind: "paid"
     } : {}),
     metadata: { org_id: c.orgId, checkout_id: c.checkoutId },
   };
+  // The buyer's row before the checkout's (the lock order, src/customer/holders.ts): an erasure of the buyer holds it and then updates the checkouts of their carts.
+  await lockHolders(tx, c.orgId, { emails: [c.buyerEmail] });
+  // The address goes where a paid session's would: ensureOrder reads a checkout's own delivery address when it priced shipping.
+  await tx.update(checkouts).set({ stripeSessionId: sessionId, giftDeliveryAddress: address }).where(and(eq(checkouts.orgId, c.orgId), eq(checkouts.id, c.checkoutId), eq(checkouts.status, "open")));
+  const made = await ensureOrder(tx, { orgId: c.orgId, eventId: sessionId, now: new Date() }, session, { livemode: false });
+  if (!made) throw new Error("the free checkout did not make an order");
+  return made;
+}
+
+export async function placeFreeOrder(db: Db, c: Created): Promise<{ kind: "paid"; sessionId: string; free: true; orgId: string; successUrl?: string | null; commitMs?: number }> {
+  const sessionId = freeSessionId(c.checkoutId);
   const txStart = shopServerTimingEnabled(c.orgId) ? performance.now() : undefined;
   let made;
   try {
     // Its numbers before the transaction opens (src/db/shop-counters.ts): the order's transaction then holds no counter lock.
     const counters = await preallocateCheckoutOrderCounters(db, c.orgId, c.checkoutId);
-    made = await withPreallocatedOrder(counters, () => withTx(db, async (tx) => {
-      // The buyer's row before the checkout's (the lock order, src/customer/holders.ts): an erasure of the buyer holds it and then updates the checkouts of their carts.
-      await lockHolders(tx, c.orgId, { emails: [c.buyerEmail] });
-      // The address goes where a paid session's would: ensureOrder reads a checkout's own delivery address when it priced shipping.
-      await tx.update(checkouts).set({ stripeSessionId: sessionId, giftDeliveryAddress: address }).where(and(eq(checkouts.orgId, c.orgId), eq(checkouts.id, c.checkoutId), eq(checkouts.status, "open")));
-      const made = await ensureOrder(tx, { orgId: c.orgId, eventId: sessionId, now: new Date() }, session, { livemode: false });
-      if (!made) throw new Error("the free checkout did not make an order");
-      return made;
-    }));
+    made = await withPreallocatedOrder(counters, () => withTx(db, tx => placeFreeOrderInTx(tx, c)));
   } catch (error) {
     await withTx(db, (tx) => releaseCheckout(tx, c.orgId, c.checkoutId)).catch((e) => logger.error("checkout.free_release_failed", e, { checkoutId: c.checkoutId }));
     // A row this order needs is held by another request (an erasure of the buyer) and the wait ran out, or the two deadlocked: nothing was written. The shopper tries again (as start.ts's mapRefusal does).

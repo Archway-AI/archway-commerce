@@ -586,7 +586,7 @@ export type ReturnView = {
   id: string;
   legacyResourceId: string;
   name: string;
-  status: "REQUESTED" | "OPEN" | "DECLINED" | "CLOSED";
+  status: "REQUESTED" | "OPEN" | "DECLINED" | "CLOSED" | "CANCELED";
   source: "admin" | "customer_portal";
   order: { id: string; legacyResourceId: string; name: string; number: number; email?: string; currency?: string };
   returnLineItems: ReturnLineItemView[];
@@ -1605,6 +1605,14 @@ export type AppView = {
   developerName: string | null;
   source?: AppSourceView | null;
   ownedResources?: AppOwnedResourcesView;
+  functionSettings?: {
+    id: string;
+    title: string;
+    apiType: string;
+    description: string | null;
+    createUrl: string | null;
+    owners: { id: string; title: string; detailsUrl: string }[];
+  }[];
   redirectUrls: string[];
   requestedScopes: string[];
   version: number;

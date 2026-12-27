@@ -8,7 +8,7 @@ import { credentialOf } from "../governance/auth.ts";
 import { requirePerson } from "../governance/person-only.ts";
 import { mayReadPersonalData } from "../governance/pii.ts";
 import { installFunctionInput } from "./admin-input.ts";
-import { getFunction, listFunctionRuns, listFunctions } from "./store.ts";
+import { getFunction, listFunctionRuns, listFunctions, deploymentInstallation } from "./store.ts";
 
 function parseRunsLimit(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
@@ -31,10 +31,10 @@ export function registerFunctionRoutes(app: Hono, kit: AdminKit): void {
     listFunctionRuns(db, orgId, id(c, "functionId"), parseRunsLimit(c.req.query("limit")), mayReadPersonalData(credentialOf(c))),
   ));
 
-  app.post(`${org}/functions`, write("cm.function.install", async (_o, body, c) => {
+  app.post(`${org}/functions`, write("cm.function.install", async (orgId, body, c) => {
     requirePerson(credentialOf(c).actor, "install a function");
-    installFunctionInput(body);
-    return { body };
+    const input = installFunctionInput(body);
+    return input.appId ? { body, installationId: await deploymentInstallation(kit.db, orgId, input.appId, input.target) } : { body };
   }));
   app.post(`${org}/functions/:functionId/enable`, write("cm.function.enable", async (_o, body, c) => ({
     id: id(c, "functionId"), expectedVersion: version(c, body),

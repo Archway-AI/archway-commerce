@@ -334,6 +334,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
     const ctx: Ctx = {
       orgId, db, clientIp, relayIp: relayed ? connectedIp : undefined,
       ...(customerNow ? { customerNow } : {}),
+      completion: { checkoutOrigin: checkout.checkoutOrigin, paymentsShop: checkout.paymentsShop },
       ...inContext(document, operationName, variables),
     };
     // Every hit reauthenticates and pays the same variable, argument and query budget checks.

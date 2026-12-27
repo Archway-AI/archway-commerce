@@ -14,7 +14,7 @@ import type { ActionName } from "./actions.ts";
 import type { Actor, Decision, Level, Params } from "./port.ts";
 import { moduleActions } from "../modules/registry.ts";
 import { isOwnerPerson } from "./port.ts";
-import { EVIDENCE_ACTION, isAuthorizationWrite, isRoutingWrite, ASSIGN_CONTRACT_APP_REASON, refusesContractAppAssigner, refusesSubscriptionActor, SUBSCRIPTION_PERSON_ONLY_REASON } from "./person-only.ts";
+import { EVIDENCE_ACTION, isAuthorizationWrite, isRoutingWrite, ASSIGN_CONTRACT_APP_REASON, refusesContractAppAssigner, refusesSubscriptionActor, subscriptionRefusalReason } from "./person-only.ts";
 
 export type OverRule = { above: number; level: Level } | { atOrAboveMajor: number; level: Level };
 export type Rule = { level: Level; over?: OverRule; twoPeople?: boolean };
@@ -46,20 +46,40 @@ export const DEFAULT_RULES: Rules = {
   "cm.product.update": { level: 2 },
   "cm.product.delete": { level: 1 },
   "cm.product.duplicate": { level: 2 },
+  "cm.product_media.reorder": { level: 2 },
+  "cm.variant.append_media": { level: 2 },
+  "cm.variant.detach_media": { level: 2 },
+  "cm.variant.bulk_create": { level: 2 },
+  "cm.variant.bulk_delete": { level: 1 },
+  "cm.variant.bulk_reorder": { level: 2 },
+  "cm.collection.duplicate": { level: 2 },
   "cm.variant.create": { level: 2 },
   "cm.variant.update": { level: 2 },
   "cm.price.set": { level: 2, over: { above: 10, level: 1 } },
   "cm.inventory.set": { level: 2 },
+  "cm.product_options.edit": { level: 2 },
+  "cm.inventory.toggle_activation": { level: 1 },
+  "cm.shipping_profile.configure": { level: 1 },
+  "cm.inventory.activate": { level: 2 },
+  "cm.inventory.item_update": { level: 2 },
   "cm.inventory.adjust": { level: 2 },
   "cm.inventory.move": { level: 2 },
   "cm.inventory.receive_incoming": { level: 2 },
   "cm.inventory.set_threshold": { level: 2 },
   "cm.inventory.transfer_create": { level: 2 },
   "cm.inventory.transfer_update": { level: 2 },
+  "cm.draft_order.bulk": { level: 1 },
+  "cm.saved_search.manage": { level: 2 },
+  "cm.discount.bulk": { level: 1 },
+  "cm.selling_plan_group.set_membership": { level: 1 },
+  "cm.inventory.transfer_ready": { level: 2 },
   "cm.inventory.transfer_ship": { level: 2 },
   "cm.inventory.transfer_receive": { level: 2 },
   "cm.inventory.transfer_cancel": { level: 2 },
   "cm.inventory.transfer_delete": { level: 1 },
+  "cm.inventory_shipment.update": { level: 2 },
+  "cm.inventory_shipment.delete": { level: 1 },
+  "cm.inventory_shipment.create_in_transit": { level: 2 },
   "cm.inventory_shipment.create": { level: 2 },
   "cm.inventory_shipment.ship": { level: 2 },
   "cm.inventory_shipment.receive": { level: 2 },
@@ -82,6 +102,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.menu.update": { level: 2 },
   "cm.redirect.create": { level: 2 },
   "cm.redirect.update": { level: 2 },
+  "cm.redirect.bulk_delete": { level: 1 },
   "cm.redirect.delete": { level: 2 },
   "cm.metafield_definition.create": { level: 2 },
   "cm.metafield_definition.update": { level: 2 },
@@ -94,6 +115,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.metaobject.create": { level: 2 },
   "cm.metaobject.update": { level: 2 },
   "cm.metaobject.upsert": { level: 2 },
+  "cm.file.batch": { level: 2 },
   "cm.file.create": { level: 2 },
   "cm.brand.set": { level: 2 },
   "cm.collection.set_rules": { level: 2 },
@@ -123,6 +145,7 @@ export const DEFAULT_RULES: Rules = {
   // A market, its prices and its rate decide what shoppers in a country pay: a person approves each change. The refresh only stores what the rates source says.
   "cm.market.create": { level: 1 },
   "cm.market.update": { level: 1 },
+  "cm.market.backup_region_update": { level: 1 },
   "cm.market.delete": { level: 1 },
   "cm.market.set_prices": { level: 1 },
   "cm.market.remove_prices": { level: 1 },
@@ -200,6 +223,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.fulfillment_order.accept_cancellation_request": { level: 2 },
   "cm.fulfillment_order.reject_cancellation_request": { level: 2 },
   "cm.fulfillment_order.close": { level: 2 },
+  "cm.order.payment_terms": { level: 1 },
   "cm.order.update": { level: 2 },
   "cm.order.edit": { level: 1 },
   "cm.orders.capture": { level: 1 },
@@ -210,6 +234,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.order_edit.add_custom_item": { level: 2 },
   "cm.order_edit.set_quantity": { level: 2 },
   "cm.order_edit.add_discount": { level: 2 },
+  "cm.order_edit.update_discount": { level: 2 },
   "cm.order_edit.remove_discount": { level: 2 },
   "cm.order_edit.add_shipping_line": { level: 2 },
   "cm.order_edit.update_shipping_line": { level: 2 },
@@ -244,7 +269,14 @@ export const DEFAULT_RULES: Rules = {
   "cm.return.decline": { level: 1 },
   "cm.return.receive": { level: 2 },
   "cm.return.restock": { level: 2 },
+  "cm.return.process": { level: 2 },
+  "cm.return.dispose": { level: 2 },
+  "cm.return.remove": { level: 2 },
+  "cm.return.delivery_create": { level: 2 },
+  "cm.return.delivery_update": { level: 2 },
+  "cm.return.cancel": { level: 2 },
   "cm.return.close": { level: 2 },
+  "cm.return.reopen": { level: 2 },
   "cm.return.settle_exchange": { level: 2, over: { above: 4999, level: 1 } },
   "cm.return_policy.set": { level: 1 },
   "cm.order.release_hold": { level: 1 },
@@ -284,6 +316,8 @@ export const DEFAULT_RULES: Rules = {
   "cm.selling_plan_group.update": { level: 1 },
   "cm.selling_plan_group.delete": { level: 1 },
   "cm.subscription.cancel": { level: 2 },
+  "cm.subscription.fail": { level: 2 },
+  "cm.subscription.select_delivery": { level: 2 },
   "cm.subscription.pause": { level: 2 },
   "cm.subscription.resume": { level: 2 },
   "cm.subscription.skip": { level: 2 },
@@ -292,6 +326,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.subscription.draft_commit": { level: 2 },
   "cm.subscription.set_next_billing_date": { level: 2 },
   "cm.subscription.unskip": { level: 2 },
+  "cm.subscription.billing_cycle_batch": { level: 2 },
   "cm.subscription.billing_attempt_create": { level: 2 },
   "cm.subscription.create": { level: 2 },
   "cm.subscription.atomic_create": { level: 2 },
@@ -378,6 +413,7 @@ export const DEFAULT_RULES: Rules = {
   // Server-to-server checkout sessions create a live-priced cart (no custom discount override) and hosted checkout URL.
   "cm.checkout.create_session": { level: 2 },
   "cm.checkout.theme_set": { level: 1 },
+  "cm.web_pixel.configure": { level: 2 },
   "cm.pixel.create": { level: 1 },
   "cm.pixel.update": { level: 1 },
   "cm.pixel.connect": { level: 1 },
@@ -406,6 +442,19 @@ export const DEFAULT_RULES: Rules = {
   "cm.function.install": { level: 1 },
   "cm.function.enable": { level: 2 },
   "cm.function.disable": { level: 2 },
+  "cm.cart_transform.create": { level: 2 },
+  "cm.cart_transform.delete": { level: 2 },
+  "cm.payment_customization.create": { level: 2 },
+  "cm.payment_customization.update": { level: 2 },
+  "cm.payment_customization.delete": { level: 2 },
+  "cm.payment_customization.activate": { level: 2 },
+  "cm.delivery_customization.create": { level: 2 },
+  "cm.delivery_customization.update": { level: 2 },
+  "cm.delivery_customization.delete": { level: 2 },
+  "cm.delivery_customization.activate": { level: 2 },
+  "cm.validation.create": { level: 2 },
+  "cm.validation.update": { level: 2 },
+  "cm.validation.delete": { level: 2 },
   // Notification templates. A template renders a customer's email, name, address and status link into their mail, so it is a read surface
   // (lesson 20): changing or reverting one is a person's (person-only: agent keys are refused, staff ask an owner).
   "cm.notification.update": { level: 1 },
@@ -512,6 +561,50 @@ export const delegatorMayApprove = (rule: Rule): boolean => !rule.twoPeople;
  * parameters say is what runs (subscriptions/drafts.ts sameCommit).
  */
 export function affectedActions(action: string, params: Params): ActionName[] {
+  if (action === "cm.inventory_shipment.create_in_transit") return ["cm.inventory_shipment.create", "cm.inventory_shipment.ship"];
+  if (action === "cm.selling_plan_group.set_membership") return ["cm.selling_plan_group.update", (params.body as { kind?: unknown })?.kind === "variant" ? "cm.variant.update" : "cm.product.update"];
+  if (action === "cm.draft_order.bulk") {
+    return (params.body as { operation?: unknown })?.operation === "delete" ? ["cm.draft_order.delete"] : ["cm.tags.bulk_update", "cm.draft_order.update"];
+  }
+  if (action === "cm.file.batch") return [(params.body as { operation?: unknown })?.operation === "delete" ? "cm.file.delete" : "cm.file.create"];
+  if (action === "cm.discount.bulk") return [(params.body as { operation?: unknown })?.operation === "delete" ? "cm.discount.delete" : "cm.discount.update"];
+  if (action === "cm.inventory.item_update") return ["cm.variant.update"];
+  if (action === "cm.collection.duplicate") {
+    const copy = (params.body as { copyPublications?: unknown } | undefined)?.copyPublications;
+    return copy === false ? ["cm.collection.create"] : ["cm.collection.create", "cm.channel.publish"];
+  }
+  if (action === "cm.product.duplicate") {
+    const effects: ActionName[] = ["cm.product.create", "cm.variant.create"];
+    if ((params.body as { includeTranslations?: unknown } | undefined)?.includeTranslations === true) effects.push("cm.translation.upsert");
+    return effects;
+  }
+  if (action === "cm.product_media.reorder") return ["cm.product_media.set"];
+  if (action === "cm.variant.append_media" || action === "cm.variant.detach_media") return ["cm.product_media.set", "cm.variant.update"];
+  if (action === "cm.variant.bulk_create") {
+    const replace = (params.body as { replaceId?: unknown } | undefined)?.replaceId;
+    return replace == null ? ["cm.variant.create"] : ["cm.variant.create", "cm.product.delete"];
+  }
+  if (action === "cm.variant.bulk_delete") return ["cm.variant.update", "cm.product.delete"];
+  if (action === "cm.variant.bulk_reorder") return ["cm.variant.update"];
+  if (action === "cm.product_options.edit") {
+    const operation = (params.body as { operation?: unknown } | undefined)?.operation;
+    const effects: ActionName[] = ["cm.product_options.set", "cm.variant.update"];
+    if (operation === "create") effects.push("cm.variant.create");
+    if (operation === "delete") effects.push("cm.product.delete");
+    return effects;
+  }
+  if (action === "cm.shipping_profile.configure") {
+    const effects: ActionName[] = [params.id ? "cm.shipping_profile.update" : "cm.shipping_profile.create"];
+    const body = params.body as { associate?: unknown[]; dissociate?: unknown[]; zones?: unknown[] } | undefined;
+    if (body?.associate?.length || body?.dissociate?.length) effects.push("cm.shipping_profile.set_products");
+    if (body?.zones?.length) effects.push("cm.shipping_zone.create", "cm.shipping_rate.create");
+    return effects;
+  }
+  if (action === "cm.inventory.transfer_ready") {
+    return [params.id ? "cm.inventory.transfer_update" : "cm.inventory.transfer_create", "cm.inventory.transfer_ship"];
+  }
+  if (action === "cm.inventory.toggle_activation") return ["cm.inventory.activate", "cm.inventory.adjust"];
+  if (action === "cm.inventory.activate") return ["cm.inventory.adjust"];
   if (action === "cm.product.bulk_edit" && measureOf(action, params) !== null) return ["cm.price.set"];
   if (action === "cm.shop.secret_set") return params.destinationSettings === undefined ? [] : ["cm.shop.settings_update"];
   if (action !== "cm.subscription.draft_commit") return [];
@@ -566,7 +659,7 @@ export function evaluate(rules: Rules, action: string, params: Params, actor: Ac
   if (action === "cm.order.clear_line_tax_review" && (actor.kind !== "person" || actor.app)) {
     return { decision: "deny", reason: "Only a person can clear a line's tax review", level: 1, movesMoney, code: "person_only" };
   }
-  if (refusesSubscriptionActor(action, actor)) return { decision: "deny", reason: SUBSCRIPTION_PERSON_ONLY_REASON, level: 1, movesMoney, code: "person_only" };
+  if (refusesSubscriptionActor(action, actor)) return { decision: "deny", reason: subscriptionRefusalReason(action), level: 1, movesMoney, code: "person_only" };
   if (refusesContractAppAssigner(action, actor)) return { decision: "deny", reason: ASSIGN_CONTRACT_APP_REASON, level: 2, movesMoney, code: "owner_only" };
   // The run reads Stripe, which is rate-limited, and the row it leaves says an owner started it: only an owner starts one (the daily cron is not an actor).
   if (action === "cm.reconcile.run" && !isOwnerPerson(actor)) {

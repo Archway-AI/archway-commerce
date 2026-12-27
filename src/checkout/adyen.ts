@@ -62,7 +62,7 @@ export function adyenClient(token: string, route: Route, handle: string | null, 
   const allowed = settings.expressWallets;
   // The wallets the shop allows, as its payment customization functions left them (hidden ones dropped, in their order). The card form stays whatever they hide.
   const expressWallets = adyenExpressEnabled(captureMethod) && settings.expressButtonsEnabled !== false
-    ? customizedMethods(adyenWallets.filter(wallet => !allowed?.length || allowed.includes(wallet)), paymentMethods, false) : [];
+    ? customizedMethods(adyenWallets.filter(wallet => !allowed?.length || allowed.includes(wallet)), paymentMethods, false, "ACCELERATED_CHECKOUT") : [];
   return {
     provider: "adyen", live: route.live, locale: "en", handle, clientKey: config.clientKey,
     ...(expressWallets.length > 0 && { expressWallets, cspNonce: randomBytes(24).toString("base64") }),
@@ -130,14 +130,14 @@ export async function resumeAdyen(db: Db, deps: Pick<CheckoutDeps, "paymentsShop
   if (!route || !row.totalMinor || row.mode !== "payment") throw gone();
   const checkout: Created = {
     landedCostMode: row.landedCostMode, landedCostMinor: landedMinor(row),
-    kind: "created", adyenRoute: route, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
+    kind: "created", ...row.paymentSelection, adyenRoute: route, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
     tipMinor: row.tipMinor, subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
     discountCodes: row.discountCodes, shipping: Boolean(row.shippingOptions), offer: row.shippingOptions, shipTo: [], taxMode: row.taxMode,
     mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE", giftCardMinor: row.giftCardMinor,
     deliveryAddress: row.giftDeliveryAddress, attributes: row.attributes, lines: row.lines as Created["lines"], expiresAt: row.expiresAt,
   };
   const settings = await currentShopSettings(db, row.orgId);
-  return { kind: "payment" as const, client: adyenClient(token, route, row.checkoutHandle, config, row.captureMethod, settings.checkout), clientSecret: "", sessionId: row.providerSessionId!, checkout };
+  return { kind: "payment" as const, client: adyenClient(token, route, row.checkoutHandle, config, row.captureMethod, settings.checkout, row.paymentSelection?.paymentMethods), clientSecret: "", sessionId: row.providerSessionId!, checkout };
 }
 
 export type AdyenReturn = { redirectResult: string } | { sessionResult: string };

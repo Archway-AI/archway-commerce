@@ -1,10 +1,12 @@
 // The catalog family's webhook bodies against the synthetic sample payloads (samples.ts): a real write through the admin API of a mock shop
 // queues an outbox row, a delivery run renders it (src/events/shopify/catalog.ts) and the body must have the sample's shape and the shop's real values.
 import assert from "node:assert/strict";
+import { randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { mockShop } from "../../content/test-support.ts";
 import type { MockShop } from "../../content/test-support.ts";
 import { derivedLegacyId, inventoryLevelGid } from "../../admin-graphql/gids.ts";
+import { outbox } from "../../db/schema.ts";
 import { decimal, gid } from "../../format.ts";
 import { settleWebhookDeliveries } from "../webhooks.ts";
 import type { EventsConfig } from "../webhooks.ts";
@@ -305,11 +307,25 @@ describe("catalog webhook payloads are Shopify's REST resources", () => {
     const updated = only((await probe.collect()).filter((d) => d.topic === "metafield_definitions/update"), "metafield_definitions/update");
     assertMatchesSample("metafield_definitions/update", updated);
     assert.equal(updated.name, "Fabric content");
+    assert.equal(updated.standard_template_id, null);
 
     await s.ok("DELETE", `/metafield-definitions/${made.id}`, { expectedVersion: made.version + 1 });
     const deleted = only((await probe.collect()).filter((d) => d.topic === "metafield_definitions/delete"), "metafield_definitions/delete");
     assertMatchesSample("metafield_definitions/delete", deleted);
     assert.deepEqual(deleted, { id: gid("MetafieldDefinition", made.legacyId), type: "ShopifyMetafields::Types::SingleLineTextFieldType", created_by_app_id: null });
+
+    const standard = await s.ok("POST", "/metafield-definitions", {
+      ownerType: "PRODUCT", standardTemplateId: "1", pin: true, capabilities: { uniqueValues: { enabled: true } },
+    }, 201);
+    const activation = only((await probe.collect()).filter(d => d.topic === "metafield_definitions/create"), "metafield_definitions/create");
+    assert.equal(activation.standard_template_id, 1);
+    assert.equal(activation.pinned_position, 1);
+    assert.equal(activation.unique_values, true);
+    assert.equal(activation.storefront_readable, false);
+    await s.ok("PATCH", "/metafield-definitions/" + standard.id, { expectedVersion: standard.version, access: { storefront: "PUBLIC_READ" } });
+    const access = only((await probe.collect()).filter(d => d.topic === "metafield_definitions/update"), "metafield_definitions/update");
+    assert.equal(access.standard_template_id, 1);
+    assert.equal(access.storefront_readable, true);
   });
 
   test("metaobjects/create, update and delete carry Shopify's metaobject", async () => {
@@ -338,6 +354,21 @@ describe("catalog webhook payloads are Shopify's REST resources", () => {
     const deleted = only((await probe.collect()).filter((d) => d.topic === "metaobjects/delete"), "metaobjects/delete");
     assertMatchesSample("metaobjects/delete", deleted);
     assert.deepEqual(deleted, { id: gid("Metaobject", made.legacyId), type: "contract-swatch", handle: "forest", created_by_app_id: null });
+  });
+
+  test("each backup region delivery retains the country that was selected when it was queued", async () => {
+    const topic = "markets_backup_region/update";
+    await probe.subscribe(topic);
+    const changes = [
+      { admin_graphql_api_id: "gid://shopify/MarketRegion/238945671234567891", code: "CA" },
+      { admin_graphql_api_id: "gid://shopify/MarketRegion/238945671234567892", code: "GB" },
+    ];
+    await s.db.insert(outbox).values(changes.map(region => ({
+      orgId: s.orgId, id: randomUUIDv7(), topic, payload: { ...region, internal: "not on the wire" },
+    })));
+    const delivered = (await probe.collect()).filter(d => d.topic === topic).map(d => d.body);
+    for (const body of delivered) assertMatchesSample(topic, body);
+    assert.deepEqual(delivered.sort((a, b) => a.code.localeCompare(b.code)), changes);
   });
 
   test("variants/in_stock carries Shopify's ProductVariant resource when stock crosses from zero to positive", async () => {

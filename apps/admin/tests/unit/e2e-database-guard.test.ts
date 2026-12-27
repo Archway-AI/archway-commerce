@@ -121,6 +121,8 @@ describe("scripts/db-reset.sh agrees with the guard on the database it drops", (
         writeFileSync(join(dir, tool), `#!/bin/sh\nprintf '%s\\n' "${tool} $*" >> "${log}"\n`);
         chmodSync(join(dir, tool), 0o755);
       }
+      // Exercise both database connections with one migration instead of launching a mock psql for every file.
+      writeFileSync(join(dir, "node"), '#!/bin/sh\n[ "$1" = scripts/lib/commerce-migrations.ts ] || exit 1\necho db/0001_core.sql\n', { mode: 0o755 });
       const result = spawnSync(shell, ["scripts/db-reset.sh", ...args], { cwd: REPO, encoding: "utf8", env: { NODE_ENV: "test", PATH: `${dir}:${dirname(process.execPath)}:/usr/bin:/bin`, DATABASE_URL: url, ...env } });
       let calls = "";
       try { calls = readFileSync(log, "utf8"); } catch { /* nothing was called */ }

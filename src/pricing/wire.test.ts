@@ -154,6 +154,80 @@ test("priceRequest gives the reference's answer: money as bigint, key for key", 
   }
 });
 
+test("a local delivery alongside pickup competes as a delivery when applying a shipping ceiling", () => {
+  const request: EngineRequest = {
+    currency: "USD", now: 10, lines: [{ id: "a", quantity: 1, unitMinor: 10000n, requiresShipping: true }],
+    destination: { country: "US" },
+    shipping: {
+      zones: [{ id: "us", countries: ["US"], rates: [{ id: "ground", name: "Ground", kind: "flat", amountMinor: 2000n }] }],
+      pickup: [
+        { id: "pickup", name: "Collect", kind: "pickup", amountMinor: 0n },
+        { id: "local:town", name: "Local", kind: "flat", amountMinor: 400n },
+      ],
+    },
+    discounts: [{ id: "free", method: "automatic", class: "shipping", kind: "free_shipping", maxShippingMinor: 1000n }],
+  };
+  const result = priceRequest(request);
+  assert.deepEqual(result, oldFromWire(answerFor(JSON.stringify(oldToWire(request)))));
+  assert.equal(result.shipping.selectedId, "local:town");
+  assert.equal(result.shippingDiscountMinor, 400n);
+  assert.equal(result.totalMinor, 10000n);
+});
+
+test("both Wasm entry points price the eligible selected rate after hides, caps and gift cards", () => {
+  const rates = [
+    { id: "ground", name: "Ground", kind: "flat" as const, amountMinor: 500n },
+    { id: "rush", name: "Rush", kind: "flat" as const, amountMinor: 1500n },
+  ];
+  for (const [id, hiddenIds, selected, payable] of [
+    ["rush", [], "rush", 2200n],
+    ["rush", ["rush"], "ground", 700n],
+    ["ground", ["ground"], "rush", 2200n],
+    ["stale", [], "ground", 700n],
+    ["rush", ["rush", "ground"], null, 700n],
+  ] as const) {
+    const request: EngineRequest = {
+      currency: "USD", now: 10, lines: [{ id: "a", quantity: 1, unitMinor: 1000n, requiresShipping: true }],
+      shipping: { selectedId: id, hiddenIds, zones: [{ id: "us", countries: ["US"], rates }] },
+      destination: { country: "US" }, giftCards: [{ id: "gc", balanceMinor: 300n }],
+      discounts: [{ id: "free", method: "automatic", class: "shipping", kind: "free_shipping", maxShippingMinor: 700n }],
+    };
+    const result = priceRequest(request);
+    assert.deepEqual(result, oldFromWire(answerFor(JSON.stringify(oldToWire(request)))));
+    assert.equal(result.shipping.selectedId, selected);
+    assert.equal(result.shipping.covered, selected !== null);
+    assert.equal(result.shipping.options.length, rates.length - hiddenIds.length);
+    assert.equal(result.payableMinor, payable);
+  }
+});
+
+test("stored discounts agree with named Rust inputs on eligibility, allocations and malformed fields", () => {
+  const offer: Required<EngineDiscount> = {
+    id: "sale", title: "Été", method: "code", code: "SUMMER", kind: "fixed_amount", class: "product",
+    combinesWith: { product: false, order: true, shipping: true }, basisPoints: 0, amountMinor: 259n, currency: "USD",
+    appliesTo: "collections", productIds: [], collectionIds: ["summer"], customerIds: ["buyer"],
+    minimumSubtotalMinor: 2100n, minimumQuantity: 2, oncePerCustomer: true, usageLimit: 10, usedCount: 9,
+    active: true, startsAt: 5, endsAt: 15, buyQuantity: 0, getQuantity: 0, getAppliesTo: "all",
+    getProductIds: [], getCollectionIds: [], maxShippingMinor: null, countries: [],
+  };
+  const request = (discount: EngineDiscount): EngineRequest => ({
+    currency: "USD", now: 10, lines: [{ id: "a", quantity: 2, unitMinor: 1250n, collectionIds: ["summer"] }],
+    codes: ["summer"], customer: { id: "buyer" },
+    discounts: [discount, { id: "auto", method: "automatic", class: "order", kind: "percentage", basisPoints: 500, combinesWith: { product: true } }],
+  });
+  const reversed = Object.fromEntries(Object.entries(offer).reverse()) as EngineDiscount;
+  const hidden = Object.defineProperty({ ...offer, extraField: true }, "active", { value: false, enumerable: false });
+  for (const row of [offer, reversed, hidden, { ...offer, usedCount: 10 }, { ...offer, active: undefined }, { ...offer, extraField: true }]) {
+    const result = priceRequest(request(row));
+    assert.equal(text(result), text(oldFromWire(answerFor(JSON.stringify(oldToWire(request(row)))))));
+    assert.equal(result.discounts.find(d => d.id === "sale")?.applicable, row.usedCount !== 10);
+  }
+  const malformed = request({ ...offer, usageLimit: 1.25 });
+  const named = answerFor(JSON.stringify(oldToWire(malformed))) as { error: { code: string; message: string } };
+  assert.equal(named.error.code, "INVALID_REQUEST");
+  assert.throws(() => priceRequest(malformed), { name: "PricingError", ...named.error });
+});
+
 test("values the request types do not name encode as before: undefined dropped, null kept, unknown keys renamed, holes and odd values", () => {
   const sparse = [1n, , 3n]; // eslint-disable-line no-sparse-arrays
   const cases: unknown[] = [

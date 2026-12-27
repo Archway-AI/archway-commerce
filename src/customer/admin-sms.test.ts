@@ -30,7 +30,7 @@ describe("SMS marketing consent", () => {
     assert.deepEqual([got.smsMarketingConsent.marketingState, got.smsMarketingConsent.marketingOptInLevel, got.smsMarketingConsent.source, got.smsMarketingConsent.consentUpdatedAt], ["SUBSCRIBED", "SINGLE_OPT_IN", "admin", "2026-12-01T10:00:00.000Z"]);
     assert.equal(got.emailMarketingConsent.marketingState, "NOT_SUBSCRIBED", "email consent is a separate decision");
     assert.deepEqual(await d.rows("select channel, state, source, opt_in_level from base.cm__customer_consents where customer_id = $1", [c.id]), [{ channel: "sms", state: "subscribed", source: "admin", opt_in_level: "SINGLE_OPT_IN" }]);
-    const events = (await d.outboxTopics(d.orgA, "customers/marketing_consent_update")).filter((e) => e.payload.marketing_consent?.channel === "sms");
+    const events = (await d.outboxTopics(d.orgA, "customers/sms_marketing_consent_update")).filter((e) => e.payload.marketing_consent?.channel === "sms");
     assert.equal(events.length, 1);
     assert.equal(events[0].payload.sms_marketing_consent.state, "SUBSCRIBED");
   });
@@ -81,7 +81,7 @@ describe("SMS marketing consent", () => {
 
   test("a new phone and an explicit SMS consent in one request are both applied", async () => {
     const c = await d.customer({ phone: "+14155550211" });
-    await sms(c.id, { marketingState: "SUBSCRIBED" });
+    await sms(c.id, { marketingState: "SUBSCRIBED", consentUpdatedAt: "2025-12-01T00:00:00Z" });
     const v = (await d.api("GET", `/customers/${c.id}`)).body.version;
     const r = await d.api("PATCH", `/customers/${c.id}`, { phone: "+14155550212", expectedVersion: v, smsMarketingConsent: { marketingState: "SUBSCRIBED", consentUpdatedAt: "2026-01-01T00:00:00Z" } });
     assert.equal(r.status, 200, r.text);

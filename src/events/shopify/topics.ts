@@ -4,7 +4,7 @@
 // generated from this table (node scripts/shopify-webhooks/generate-docs.ts).
 // Each pair below is the enum value and the topic name the delivery carries in X-Shopify-Topic.
 // The two are not always the enum lower-cased (`CUSTOMER_TAGS_ADDED` is `customer.tags_added`), so the pairs are written out.
-import { EVENT_CATALOGUE, topicFrom } from "../catalogue.ts";
+import { CARRIED_BY, EVENT_CATALOGUE, topicFrom } from "../catalogue.ts";
 import type { Topic } from "../catalogue.ts";
 
 export const SHOPIFY_ENUM: ReadonlyArray<readonly [string, string]> = [
@@ -252,12 +252,6 @@ export const isComplianceTopic = (topic: string): topic is ComplianceTopic => (C
 /** Shopify's name for a topic (the X-Shopify-Topic value) from the GraphQL enum value. */
 export const topicOfEnum = new Map(SHOPIFY_ENUM.map(([value, topic]) => [value, topic]));
 
-/**
- * Catalogue topics that carry a Shopify topic under another name. The catalogue's key is what the outbox rows hold and what the rest of the code
- * reads; the delivery's X-Shopify-Topic and the GraphQL enum use Shopify's name.
- */
-const CARRIED_BY: Readonly<Record<string, Topic>> = { CUSTOMERS_EMAIL_MARKETING_CONSENT_UPDATE: "customers/marketing_consent_update" };
-
 /** The catalogue topic that carries a Shopify topic, from either its enum value or its name (`products/update`, `customer.tags_added`). */
 export function catalogueTopicOfShopify(value: string): Topic | undefined {
   const byName = SHOPIFY_ENUM.find(([enumValue, topic]) => topic === value || enumValue === value);
@@ -281,19 +275,18 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^LOCATIONS_(ACTIVATE|DELETE)$/, "Archway locations are deactivated, never deleted; a location coming back is `locations/update`."],
   [/^DOMAINS_/, "The shop's domains are managed by the platform (`cm.shop.domain_set`), not by the shop's own admin API."],
   [/^CARTS_/, "Not emitted yet: carts live in the Storefront API and change on every shopper click; no event is queued for them."],
-  [/^CUSTOMERS_MARKETING_CONSENT_UPDATE$/, "Shopify sends this for SMS marketing consent. Archway records email consent only (`customers_email_marketing_consent/update`) and has no SMS channel."],
   [/^(COMPANIES|COMPANY)_/, NO_FEATURE("B2B companies, company locations or contacts")],
   [/^(THEMES|LOCALES|MACHINE_TRANSLATION)_/, "Archway's storefront is headless: there are no themes, no online store locales and no machine translation."],
   [/^(PRODUCT_LISTINGS|SCHEDULED_PRODUCT_LISTINGS|COLLECTION_LISTINGS|PRODUCT_PUBLICATIONS_(CREATE|DELETE)|COLLECTION_PUBLICATIONS_(CREATE|DELETE)|PUBLICATIONS|CHANNELS)_/, "Archway stores a publication state per channel (`product_publications/update`, `collection_publications/update`), not Shopify's listing, publication-created/deleted or channel objects."],
-  [/^(MARKETS|DELIVERY_PROMISE_SETTINGS|CHECKOUT_AND_ACCOUNTS_CONFIGURATIONS)_/, NO_FEATURE("Shopify Markets, delivery promises or checkout and accounts configuration object to report changes of")],
+  [/^(DELIVERY_PROMISE_SETTINGS|CHECKOUT_AND_ACCOUNTS_CONFIGURATIONS)_/, NO_FEATURE("delivery promises or checkout and accounts configuration object to report changes of")],
   [/^(APP_PURCHASES_ONE_TIME|APP_SUBSCRIPTIONS)_/, NO_FEATURE("app billing (app charges and app subscriptions)")],
   [/^(FINANCE_|AUDIT_EVENTS_|ROLLOUTS_|PRODUCT_FEEDS_|TAX_)/, NO_FEATURE("Shopify Finance, audit events, rollouts, product feeds or tax services; the audit log has its own API")],
   [/^(CUSTOMER_GROUPS|SEGMENTS|CUSTOMER_JOINED_SEGMENT|CUSTOMER_LEFT_SEGMENT)_?/, NO_FEATURE("customer segments or groups that report membership changes")],
   [/^(SHIPPING_ADDRESSES|CUSTOMERS_WHATS_APP|CUSTOMER_ACCOUNT_SETTINGS|CUSTOMERS_PURCHASING_SUMMARY|CUSTOMERS_MERGE)/, NO_FEATURE("WhatsApp consent, a purchasing-summary feed, customer merge or account-settings object")],
   [/^FULFILLMENT_(ORDERS|HOLDS|EVENTS)_/, NO_FEATURE("fulfillment-service request flow (requests, holds, moves, merges, splits, delivery events); Archway fulfils through `fulfillments/*`")],
-  [/^(REVERSE_|PAYMENT_TERMS|PAYMENT_SCHEDULES|TENDER_TRANSACTIONS|ORDERS_RISK_ASSESSMENT|ORDERS_SHOPIFY_PROTECT|ORDERS_LINK_REQUESTED|ORDERS_DELETE|REQUESTED_ORDER_EDIT|PROFILES_)/, NO_FEATURE("reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles")],
+  [/^(PAYMENT_TERMS|PAYMENT_SCHEDULES|TENDER_TRANSACTIONS|ORDERS_RISK_ASSESSMENT|ORDERS_SHOPIFY_PROTECT|ORDERS_LINK_REQUESTED|ORDERS_DELETE|REQUESTED_ORDER_EDIT|PROFILES_)/, NO_FEATURE("payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles")],
   [/^(SUBSCRIPTION_BILLING_CYCLE_EDITS|SUBSCRIPTION_CONTRACT_CALCULATIONS)/, NO_FEATURE("billing-cycle edits or contract calculations")],
-  [/^(INVENTORY_SHIPMENTS_)/, "Archway's transfer shipments report their own states (`inventory_shipments/create`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`)."],
+  [/^(INVENTORY_SHIPMENTS_)/, "Archway's transfer shipments report their own states (`inventory_shipments/create`, `delete`, `update` when one ships, `receive`) and not Shopify's line-item level topics (`mark_in_transit`, `update_tracking`, `add_items`, `receive_items`)."],
   [/^(INVENTORY_TRANSFERS_)/, "Archway's stock transfers report their own states (`inventory_transfers/create`, `ship`, `receive`, `cancel`) and not Shopify's line-item level topics."],
 ];
 const FALLBACK = "Not emitted yet: Archway has the feature but nothing queues this event.";

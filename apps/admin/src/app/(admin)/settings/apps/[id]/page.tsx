@@ -17,6 +17,7 @@ import type { AppView, ScopeView } from "../../../../../lib/engine-types.ts";
 import { requireServerSession } from "../../../../../lib/principal.ts";
 import { ClientSecretControls, InstallControls, UninstallButton, UpdateAccessButton } from "../app-actions.tsx";
 import { AppForm } from "../app-form.tsx";
+import { AppFunctionSettings } from "../app-function-settings.tsx";
 import { AppSourcePanel } from "../app-source-panel.tsx";
 import { CopyButton } from "../apps-ui.tsx";
 import { SettingsFrame } from "../../../../../components/settings-screen.tsx";
@@ -112,6 +113,7 @@ function Overview({ app, scopes, owner }: { app: AppView; scopes: ScopeView[]; o
         </div>
       </Card>
 
+      <AppFunctionSettings app={app} owner={owner} />
       <AppSourcePanel app={app} owner={owner} />
 
       <Card title="Access granted" description={installation ? "What the app may do in this store today." : "What the app will be granted when it is installed."}>

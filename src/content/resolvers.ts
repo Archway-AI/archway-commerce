@@ -10,6 +10,7 @@ import { gid, iso, parseGid } from "../format.ts";
 import { tickBatch } from "../catalog/loaders.ts";
 import { catalog, listConnection, loadVariantNodes, policyNode } from "../catalog/resolvers.ts";
 import * as tr from "../translations/storefront.ts";
+import { translatableMetafieldType } from "../translations/store.ts";
 import type { PageArgs } from "../catalog/resolvers.ts";
 import { definitionKey, displayName, readFiles, readMetafieldDefinitions, readMetafieldRows, readMetaobjects } from "./data.ts";
 import type { FileRow, MetafieldDefinition, MetaobjectDefinition, MetaobjectRow } from "./data.ts";
@@ -18,7 +19,7 @@ import type { MenuItem } from "./menus.ts";
 import { readRedirects } from "./redirects.ts";
 import { parseType, referencedGids } from "./values.ts";
 
-type Owner = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP";
+type Owner = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP" | "LOCATION";
 
 // ---- per-request state -------------------------------------------------------------------------
 
@@ -140,8 +141,11 @@ async function metafieldOf(ctx: Ctx, owner: Owner, ownerId: string, parent: obje
   if (!def?.storefrontAccess) return null;
   const row = (await state(ctx).rows(`${owner}|${ownerId}`))?.find((r) => r.namespace === namespace && r.key === key);
   if (!row) return null;
+  const value = ctx.language && translatableMetafieldType(row.type) && def.appId === null && def.type === row.type
+    ? await tr.text(ctx, "metafield", row.id, "value", row.value)
+    : row.value;
   return {
-    __typename: "Metafield", id: gid("Metafield", row.legacyId), namespace: row.namespace, key: row.key, type: row.type, value: row.value, description: def.description,
+    __typename: "Metafield", id: gid("Metafield", row.legacyId), namespace: row.namespace, key: row.key, type: row.type, value, description: def.description,
     list: row.type.startsWith("list."), createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt), parentResource: parent,
   };
 }
@@ -168,7 +172,7 @@ async function menuNode(ctx: Ctx, menu: Awaited<ReturnType<typeof readMenus>>[nu
       items: item.items.map(build), _resource: () => menuResource(ctx, item, resourceGid),
     };
   };
-  return { id: gid("Menu", menu.legacyId), handle: menu.handle, title: menu.title, items: menu.items.map(build), itemsCount: menu.items.length };
+  return { id: gid("Menu", menu.legacyId), handle: menu.handle, title: tr.text(ctx, "menu", menu.id, "title", menu.title), items: menu.items.map(build), itemsCount: menu.items.length };
 }
 
 async function menuResource(ctx: Ctx, item: MenuItem, resourceGid: string | null) {
@@ -227,6 +231,7 @@ const QueryRoot = {
 export const contentResolvers: ResolverMap = {
   QueryRoot,
   Shop: { ...metafieldResolvers("SHOP", (_p, ctx) => ctx.orgId, () => ({ __typename: "Shop" })), brand: (_s, _a, ctx) => brand(ctx) },
+  Location: metafieldResolvers("LOCATION", (store) => store.id, same),
   Product: metafieldResolvers("PRODUCT", (p) => p.id, typed("Product")),
   ProductVariant: metafieldResolvers("PRODUCTVARIANT", (v) => v.id, same),
   Collection: metafieldResolvers("COLLECTION", (c) => c.id, typed("Collection")),

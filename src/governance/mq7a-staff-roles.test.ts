@@ -16,7 +16,7 @@ const STAFF_ACTIONS: ActionName[] = [
   // Imports (IMP)
   "cm.import.start", "cm.import.upsert_record", "cm.import.record_run",
   // Order edits and risk (ORD)
-  "cm.order.edit", "cm.order_edit.begin", "cm.order_edit.add_variant", "cm.order_edit.set_quantity", "cm.order_edit.add_discount", "cm.order_edit.commit",
+  "cm.order.edit", "cm.order_edit.begin", "cm.order_edit.add_variant", "cm.order_edit.set_quantity", "cm.order_edit.add_discount", "cm.order_edit.update_discount", "cm.order_edit.commit",
   "cm.order_edit.discard", "cm.order.assess_risk", "cm.order.release_hold", "cm.shop.set_risk_policy",
   // Content (CMS)
   "cm.article.update", "cm.article.delete", "cm.blog.update", "cm.blog.delete", "cm.page.delete", "cm.content.preview", "cm.content.publish",

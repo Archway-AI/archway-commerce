@@ -57,7 +57,7 @@ import { assessOrder, lockChargeAssessment } from "../orders/risk.ts";
 import { cancelOrderFraudEvaluations, openOrderFraudEvaluation } from "../fraud/service.ts";
 import { bundleParts } from "../bundles/stock.ts";
 import { exponentsOf, parseRate, shopMoneyOf } from "../markets/convert.ts";
-import { marketOfCountry } from "../markets/store.ts";
+import { countriesInMarket, packedMarkets, unpackMarkets, type PackedMarkets } from "../markets/store.ts";
 import { subtractMinor, sumMinor } from "../money/money.ts";
 import { placeTaxIncluded } from "../money/tax-inclusive.ts";
 import { assertStripeRoute, routeColumns } from "../payments/events.ts";
@@ -123,12 +123,14 @@ export const checkoutIdOf = (orgId: string, session: Pick<SessionLike, "client_r
 type CheckoutKey = [orgId: string, checkoutId: string];
 // Materialize the checkout PK lookup first so PG18 always drives cm__carts_pkey on (chk.org_id, chk.cart_id)
 // instead of mis-planning an O(N^2) Nested Loop or cm__carts_org_id_token_key scan when a new org has stale MCV stats.
-const lockCheckoutCart = prepared<CheckoutKey, { id: string }>("lock_checkout_cart", sql`
+const lockCheckoutCart = prepared<CheckoutKey, Pick<typeof carts.$inferSelect, "id" | "buyerEmail" | "billingAddress">>("lock_checkout_cart", sql`
   with chk as materialized (
-    select co.org_id, co.cart_id from base.cm__checkouts co
+    select co.org_id, co.cart_id, co.cart_version from base.cm__checkouts co
     where co.org_id = $1 and co.id = $2
   )
-  select c.id from chk
+  select c.id, c.buyer_email as "buyerEmail",
+    case when c.status = 'checking_out' and c.version = chk.cart_version + 1 then c.billing_address end as "billingAddress"
+  from chk
   join base.cm__carts c on c.org_id = chk.org_id and c.id = chk.cart_id
   for update of c`);
 
@@ -172,7 +174,7 @@ const priorOrder = prepared<CheckoutKey, Packed>("order_for_checkout", sql`
 type Previous = { number: number; financialStatus: OrderRow["financialStatus"] };
 const priorPayment = prepared<[orgId: string, cartId: string, checkoutId: string, email: string | null,
     payment: string | null, account: string | null, merchant: string | null],
-  { priorCharge: string | null; previous: Previous | null; customerId: string | null }>("prior_cart_payment", sql`
+  { priorCharge: string | null; previous: Previous | null; customerId: string | null; markets: PackedMarkets }>("prior_cart_payment", sql`
     select (select json_build_object('number', o.number, 'financialStatus', o.financial_status)
       from base.cm__checkouts c
       cross join lateral (
@@ -188,7 +190,8 @@ const priorPayment = prepared<[orgId: string, cartId: string, checkoutId: string
        where org_id = $1 and provider = 'stripe' and type = 'charge.succeeded'
          and provider_payment_id = $5 and provider_account_id = $6 and merchant_account_id = $7
          and processed_at is not null and terminal_disposition is null and provider_charge_id is not null
-       order by received_at desc limit 1) as "priorCharge"`);
+       order by received_at desc limit 1) as "priorCharge",
+      ${packedMarkets} as markets`);
 
 // The order's buyer: made when the address has no customer yet, else (another writer made it first) found by the address.
 const insertOrderCustomer = prepared<[orgId: string, id: string, legacyId: string, email: string, firstName: string | null, lastName: string | null, phone: string | null, now: Date],
@@ -253,7 +256,8 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   const email = sessionBuyerEmail(session);
   await lockHolders(tx, orgId, { emails: [email] });
   // The session says it is ours, so a missing checkout is a fault to see, not an event to skip.
-  if (!(await lockCartOf(tx, orgId, checkoutId))) throw new Error(`Stripe session ${session.id} names checkout ${checkoutId}, which does not exist`);
+  const [lockedCart] = await lockCheckoutCart(tx, orgId, checkoutId);
+  if (!lockedCart) throw new Error(`Stripe session ${session.id} names checkout ${checkoutId}, which does not exist`);
   const checkout = unpackRow(checkoutFields, (await lockCheckout(tx, orgId, checkoutId))[0].fields);
   const adyen = ctx.route?.paymentProvider === "adyen";
   const stripe = !ctx.route || ctx.route.paymentProvider === "stripe";
@@ -302,7 +306,7 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
 
   // Two sessions of one cart both paid (the second was started before this payment arrived): one of them has to be refunded.
   // A charge can arrive before completion. Read it after the assessment lock, on the checkout's own route.
-  const [{ previous: paidBefore, customerId, priorCharge }] = await priorPayment(tx, orgId, checkout.cartId, checkoutId, email,
+  const [{ previous: paidBefore, customerId, priorCharge, markets: shopMarkets }] = await priorPayment(tx, orgId, checkout.cartId, checkoutId, email,
     stripe ? paymentIntent ?? null : null, checkout.providerAccountId, checkout.merchantAccountId);
   if (paidBefore) {
     flag(paidBefore.financialStatus === "pending"
@@ -350,8 +354,8 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   }
 
   // The checkout priced in its market (currency and fixed prices); an address Stripe collected in a country another market serves was not priced for.
-  if (checkout.marketId && shippingDetails?.countryCode && (await marketOfCountry(tx, orgId, shippingDetails.countryCode))?.id !== checkout.marketId) {
-    flag(`The shipping address is in ${shippingDetails.countryCode}, which another market serves: this checkout priced in its own market's currency and prices`, true);
+  if (shippingDetails?.countryCode && !(await countriesInMarket(tx, orgId, checkout.marketId, [shippingDetails.countryCode], unpackMarkets(shopMarkets))).length) {
+    flag(`The shipping address is in ${shippingDetails.countryCode}, outside the market this checkout used: this checkout priced in its own market's currency and prices`, true);
   }
   // A local delivery order is paid for an address the zone must cover; the cart offered it for the postcode it priced, and Stripe collected the address again.
   const localZoneId = shippingOption && shippingKindOf(shippingOption) === "local_delivery" ? zoneIdOfRate(shippingOption.id) : null;
@@ -485,7 +489,10 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   // The order's id is the last of its legacy ids: the one after the customer's, or the only one.
   const orderLegacyId = counters.legacyIds[legacyIds - 1];
 
-  const billing = session.customer_details?.address ? mailingAddressFromStripe({ name: session.customer_details.name, address: session.customer_details.address }) : null;
+  // A checkout reserves one revision. A newer cart or another payer must never supply this order's billing address.
+  const billing = session.customer_details?.address
+    ? mailingAddressFromStripe({ name: session.customer_details.name, address: session.customer_details.address })
+    : email && lockedCart.buyerEmail === email ? lockedCart.billingAddress : null;
   const orderId = randomUUIDv7();
   const payment = sessionSettlement(session);
   const invoiceId = paymentIntentOf(session.invoice) ?? null;

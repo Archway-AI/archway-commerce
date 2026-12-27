@@ -351,10 +351,10 @@ describe("oss hygiene guard: synthetic self-tests", () => {
 
   test("rejects Shopify CDN URLs everywhere except the files that guard against them", () => {
     const text = 'const image = "https://cdn.shopify.com/s/files/1/demo.jpg";\n';
-    const rejected = ["src/new.ts", "apps/admin/new.tsx", "docs/new.md", "conformance/fixtures/cdn.json"];
+    const rejected = ["src/new.ts", "src/importer/shopify-profile.ts", "src/functions/output.ts", "apps/admin/new.tsx", "docs/new.md", "conformance/fixtures/cdn.json"];
     const guards = [
       "src/admin/sanitize-page.test.ts",
-      "src/importer/shopify-profile.ts",
+      "src/catalog/shopify-images.ts",
       "src/importer/shopify-profile.test.ts",
       "scripts/lib/images.test.ts",
     ];
@@ -369,7 +369,7 @@ describe("oss hygiene guard: synthetic self-tests", () => {
     const blockedTokenHashes = new Set([hashIdentifierToken("synthetic-private-cloud")]);
     for (const file of [
       { ...marker, text: `${marker.text} cdn.shopify.com` },
-      { path: "src/importer/shopify-profile.ts", text: "cdn.shopify.com synthetic-private-cloud" },
+      { path: "src/catalog/shopify-images.ts", text: "cdn.shopify.com synthetic-private-cloud" },
     ]) {
       const violations = checkOssHygiene([file], emptyAllowLists(), { blockedTokenHashes });
       assert.deepEqual(violations.map((v) => v.rule), ["oracle-leak"], file.path);
@@ -460,6 +460,27 @@ describe("oss hygiene guard: repository state", () => {
     if (deprecatedField) Object.assign(deprecatedField, { deprecationReason: "Custom upstream deprecation text." });
     const sdl = introspectionToZeroProseSdl(seeded);
     assert.deepEqual(findSdlProse(sdl), []);
+  });
+
+  test("Admin schema generation ignores deprecated arguments and input fields before following their types", () => {
+    const snapshot = introspectionFromSchema(loadAdminGraphqlSchema());
+    const original = introspectionToSdl(pruneIntrospection(snapshot).data);
+    const mutation = snapshot.__schema.types.find((type) => type.name === "Mutation");
+    const product = snapshot.__schema.types.find((type) => type.name === "ProductCreateInput");
+    assert.ok(mutation?.kind === "OBJECT" && product?.kind === "INPUT_OBJECT");
+    const create = mutation.fields.find((field) => field.name === "productCreate")!;
+    const legacy = { ...product, name: "LegacyProductInput" };
+    Object.assign(snapshot.__schema, { types: [...snapshot.__schema.types, legacy] });
+    const oldInput = {
+      name: "input",
+      type: { kind: "INPUT_OBJECT", name: legacy.name },
+      defaultValue: null,
+      isDeprecated: true,
+      deprecationReason: "Use product",
+    };
+    Object.assign(create, { args: [...create.args, oldInput] });
+    Object.assign(product, { inputFields: [...product.inputFields, { ...oldInput, name: "legacy" }] });
+    assert.equal(introspectionToSdl(pruneIntrospection(snapshot).data), original);
   });
 
   test("generate-admin-graphql-schema strips all descriptions and deprecation reasons from upstream and governance extensions", () => {

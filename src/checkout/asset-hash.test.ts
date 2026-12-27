@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { ASSETS, assetUrl, hashedName, PROVIDER_ADAPTERS, providerAdapterUrl } from "./asset-names.ts";
+import { CHECKOUT_PAYMENT_METHODS, providerMethods } from "./payment-methods.ts";
 import { checkoutPage } from "./checkout-page.ts";
 import { fixture, render } from "./checkout-page-test-support.ts";
 import { checkoutRoutes } from "./routes.ts";
@@ -32,6 +33,23 @@ describe("content-hashed checkout assets", () => {
     assert.ok(html.includes(`<script type="module" src="${assetUrl("checkout.js")}"></script>`));
     assert.ok(html.includes(`<link rel="stylesheet" href="${assetUrl("checkout.css")}">`));
     assert.ok(!html.includes('"/checkout-assets/checkout.js"') && !html.includes('"/checkout-assets/checkout.css"'));
+  });
+
+  test("only routed catalogs can restrict Stripe Link and Adyen Drop-in", () => {
+    for (const provider of ["stripe", "adyen"] as const) {
+      const page = (paymentCatalog: "merchant" | "provider") => checkoutPage({
+        checkout: {
+          ...fixture("payment"), paymentCatalog,
+          paymentMethods: paymentCatalog === "merchant" ? [...CHECKOUT_PAYMENT_METHODS] : providerMethods(provider, "CAD", "CA", "automatic"),
+        },
+        clientSecret: "cs_test", sessionId: "cs", publishableKey: "pk_test", storefrontUrl: "https://shop.example",
+        context: { shopName: "Test shop", policies: [], images: new Map(), legacy: new Map() }, countries: ["CA"],
+        client: { provider, live: false, locale: "en", handle: null, grantPath: "/checkouts/cn/test/grant", adapterSrc: providerAdapterUrl(provider)! },
+      });
+      assert.doesNotMatch(page("merchant"), /data-dropin-methods=|data-express-wallets=/);
+      assert.match(page("provider"), provider === "stripe" ? /data-express-wallets="apple_pay,google_pay,link"/
+        : /data-dropin-methods="card,apple_pay,google_pay,paypal"/);
+    }
   });
 
   test("other providers still preload their own hashed adapter and use the generic module", () => {

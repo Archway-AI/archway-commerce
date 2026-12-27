@@ -1352,7 +1352,7 @@ ${ITEMS_TABLE("Delivered items")}
   return_label_created: {
     handle: "return_label_created",
     title: "Return label",
-    description: "Sent to the customer with the shipping label for an approved return.",
+    description: "Sent with shipping instructions, tracking or a label for an approved return.",
     category: "customer",
     group: "Returns",
     canDisable: true,
@@ -1366,14 +1366,18 @@ ${ITEMS_TABLE("Delivered items")}
       { name: "return_label.url", description: "Link to print the return label" },
       { name: "return_label.tracking_company", description: "Carrier for the return" },
       { name: "return_label.tracking_number", description: "Tracking number of the return" },
+      { name: "return_label.tracking_url", description: "Link to track the return" },
     ],
-    defaultSubject: "Return label for order {{ name }}",
+    defaultSubject: "{% if return_label.url != blank %}Return label{% else %}Return instructions{% endif %} for order {{ name }}",
     defaultBody: emailShell(
-      "Return label for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your return label is ready</h1>
+      "Return instructions for order {{ name }}",
+      `{% if return_label.url != blank %}<h1 style="font-size:24px;margin:0 0 8px;">Your return label is ready</h1>
 <p style="margin:0 0 16px;">Print the label for return <strong>{{ return.name }}</strong>, attach it to your parcel and drop it off with the carrier.</p>
+{% else %}<h1 style="font-size:24px;margin:0 0 8px;">Your return shipment</h1>
+<p style="margin:0 0 16px;">Pack the items below together for return <strong>{{ return.name }}</strong>.</p>{% endif %}
 <ul>{% for item in return.return_line_items %}<li>{{ item.title }} (Quantity: {{ item.quantity }})</li>{% endfor %}</ul>
 {% if return_label.tracking_number != blank %}<p style="margin:0 0 16px;">{% if return_label.tracking_company != blank %}{{ return_label.tracking_company }} &middot; {% endif %}Tracking: <strong>{{ return_label.tracking_number }}</strong></p>{% endif %}
+{% if return_label.tracking_url != blank %}<p><a href="{{ return_label.tracking_url }}" style="${LINK}">Track your return</a></p>{% endif %}
 {% if return_label.url != blank %}<p style="margin:24px 0 0;"><a href="{{ return_label.url }}" style="${LINK}">Print your return label</a></p>{% endif %}`,
     ),
   },

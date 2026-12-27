@@ -111,6 +111,45 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     }
   });
 
+  test("a canceled return releases the item on the signed buyer status page", async () => {
+    const { order, lineB } = await placeOrder("canceled-return@example.com", { b: 1 });
+    assert.equal((await adminCall("POST", `/orders/${order.number}/fulfillments`, { notifyCustomer: false })).status, 201);
+    const created = await adminCall("POST", `/orders/${order.number}/returns/create`, {
+      returnLineItems: [{ lineItemId: lineB, quantity: 1 }],
+    });
+    assert.equal(created.status, 201);
+    const link = new URL(orderStatusLink(cApp.deps.publicUrl, SECRET, order, cApp.deps.now()));
+    const formPath = `${link.pathname}/return${link.search}`;
+    const before = await (await cApp.app.request(formPath)).text();
+    assert.doesNotMatch(before, /name="select_0"/);
+    const canceled = await adminCall("POST", `/returns/${created.json.return.id}/cancel`, {});
+    assert.equal(canceled.status, 200, JSON.stringify(canceled.json));
+    const status = await (await cApp.app.request(link.pathname + link.search)).text();
+    assert.match(status, /Return canceled/);
+    const history = async (email: string) => {
+      const { tokens } = await signIn(cApp, client, email);
+      const result = await query(cApp, tokens.access_token,
+        "query($id: ID!) { return(id: $id) { status timelineEvents { title happenedAt } } }",
+        { id: created.json.return.admin_graphql_api_id });
+      assert.equal(result.json.errors, undefined);
+      return result.json.data.return;
+    };
+    const record = await history("canceled-return@example.com");
+    assert.equal(record.status, "CANCELED");
+    assert.deepEqual(record.timelineEvents.at(-1), {
+      title: `Return ${created.json.return.name} canceled`, happenedAt: canceled.json.return.updatedAt,
+    });
+    assert.equal(await history("unrelated@example.com"), null);
+    const after = await (await cApp.app.request(formPath)).text();
+    assert.match(after, /name="select_0"/);
+    const submitted = await cApp.app.request(formPath, {
+      method: "POST", headers: FORM_HEADERS,
+      body: form({ lineCount: "1", select_0: "1", lineItemId_0: lineB!, quantity_0: "1", reason_0: "UNWANTED", resolution_0: "refund" }),
+    });
+    assert.equal(submitted.status, 201);
+    assert.match(await submitted.text(), new RegExp(`#${order.number}-R2`));
+  });
+
   test("guest portal, plain return (order number + email): HTML lookup, policy display, submit return request, admin approve & decline, status page visibility", async () => {
     // Configure shop return policy so shopper sees custom window and shipping fee.
     const pol = await adminCall("PUT", "/return-policy", { returnWindowDays: 21, restockingFeePercent: 5, freeReturnShipping: false, returnShippingFeeMinor: 400, allowExchanges: true });
@@ -335,8 +374,110 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     assert.equal(formatViolations(await checkInvariants(dbCtx.pool)), "");
   });
 
+  test("returnCalculate uses fulfilled units and signed amounts, without creating a return", async () => {
+    const { order, lineA, lineB } = await placeOrder("estimate@example.com", { a: 2, b: 1 });
+    const { tokens } = await signIn(cApp, client, "estimate@example.com");
+    const orderId = `gid://shopify/Order/${order.legacyId}`;
+    const item = { lineItemId: `gid://shopify/LineItem/${lineA}`, quantity: 1 };
+    const preview = `query($input: CalculateReturnInput!, $after: String) {
+      returnCalculate(input: $input) {
+        financialSummary {
+          returnSubtotalSet { shopMoney { amount } } returnShippingFeeSubtotalSet { shopMoney { amount } }
+          restockingFeeSubtotalSet { shopMoney { amount } } returnTotalTaxSet { shopMoney { amount } }
+          returnTotalSet { presentmentMoney { amount currencyCode } }
+        }
+        returnLineItems(first: 1, after: $after) {
+          nodes { quantity lineItem { id } subtotalSet { shopMoney { amount } } totalTaxSet { shopMoney { amount } } }
+          pageInfo { endCursor hasNextPage }
+        }
+      }
+    }`;
+    const quote = async (items = [item], token = tokens.access_token, after?: string) =>
+      (await query(cApp, token, preview, { input: { orderId, returnLineItems: items }, after })).json;
+    const submit = async (quantity: number) => (await query(cApp, tokens.access_token, `
+      mutation($id: ID!, $items: [RequestedLineItemInput!]!) {
+        orderRequestReturn(orderId: $id, requestedLineItems: $items) { return { id } userErrors { code field message } }
+      }`, { id: orderId, items: [{ ...item, quantity }] })).json.data.orderRequestReturn;
+    assert.equal((await quote()).errors?.[0].extensions.code, "BAD_REQUEST");
+    assert.equal((await submit(1)).return, null);
+    const shipment = await adminCall("POST", `/orders/${order.number}/fulfillments`, {
+      provider: "manual", lines: [{ orderLineId: lineA, quantity: 1 }, { orderLineId: lineB, quantity: 1 }],
+    });
+    assert.equal(shipment.status, 201, JSON.stringify(shipment.json));
+    assert.equal((await quote([{ ...item, quantity: 2 }])).errors?.[0].extensions.code, "BAD_REQUEST");
+    const refused = await submit(2);
+    assert.equal(refused.return, null);
+    assert.deepEqual(refused.userErrors[0].field, ["requestedLineItems", "0", "quantity"]);
+    const info = await query(cApp, tokens.access_token, `query($id: ID!) { order(id: $id) { returnInformation {
+      nonReturnableLineItems(first: 2) { nodes { quantity quantityDetails { quantity reasonCode } } }
+    } } }`, { id: orderId });
+    assert.deepEqual(info.json.data.order.returnInformation.nonReturnableLineItems.nodes,
+      [{ quantity: 1, quantityDetails: [{ quantity: 1, reasonCode: "UNFULFILLED" }] }]);
+    const other = await signIn(cApp, client, "other-buyer@example.com");
+    assert.equal((await quote([item], other.tokens.access_token)).data.returnCalculate, null);
+    const items = [item, { lineItemId: `gid://shopify/LineItem/${lineB}`, quantity: 1 }];
+    const policy = await adminCall("PUT", "/return-policy", {
+      returnWindowDays: 30, restockingFeePercent: 10, freeReturnShipping: false, returnShippingFeeMinor: 125,
+    });
+    assert.equal(policy.status, 200);
+    try {
+      const result = await quote(items);
+      assert.equal(result.errors, undefined, JSON.stringify(result.errors));
+      const { financialSummary: summary, returnLineItems: page } = result.data.returnCalculate;
+      assert.equal(summary.returnSubtotalSet.shopMoney.amount, "-30.0");
+      assert.equal(summary.restockingFeeSubtotalSet.shopMoney.amount, "3.0");
+      assert.equal(summary.returnShippingFeeSubtotalSet.shopMoney.amount, "1.25");
+      assert.equal(summary.returnTotalTaxSet.shopMoney.amount, "0.0");
+      assert.deepEqual(summary.returnTotalSet.presentmentMoney, { amount: "-25.75", currencyCode: "CAD" });
+      assert.equal(page.nodes[0].lineItem.id, item.lineItemId);
+      assert.equal(page.nodes[0].subtotalSet.shopMoney.amount, "-20.0");
+      assert.equal(page.pageInfo.hasNextPage, true);
+      const next = (await quote(items, tokens.access_token, page.pageInfo.endCursor)).data.returnCalculate.returnLineItems;
+      assert.equal(next.nodes[0].lineItem.id, items[1].lineItemId);
+      assert.equal(next.pageInfo.hasNextPage, false);
+      assert.equal((await dbCtx.pool.query("select 1 from base.cm__returns where order_id=$1", [order.id])).rowCount, 0);
+      await adminCall("PUT", "/return-policy", { returnShippingFeeMinor: 3000 });
+      assert.equal((await quote()).data.returnCalculate.financialSummary.returnTotalSet.presentmentMoney.amount, "0.0");
+      assert.deepEqual((await submit(1)).userErrors, []);
+      assert.equal((await quote()).errors?.[0].extensions.code, "BAD_REQUEST");
+    } finally {
+      await adminCall("PUT", "/return-policy", { returnWindowDays: 30, restockingFeePercent: 0, freeReturnShipping: true, returnShippingFeeMinor: 0 });
+    }
+  });
+
+  test("a return spanning two shipments leaves the final fulfilled unit available", async () => {
+    const { order, lineA } = await placeOrder("split@example.com", { a: 4 });
+    const { tokens } = await signIn(cApp, client, "split@example.com");
+    const shipments = [];
+    for (let i = 0; i < 2; i++) {
+      const result = await adminCall("POST", `/orders/${order.number}/fulfillments`, {
+        provider: "manual", lines: [{ orderLineId: lineA, quantity: 2 }],
+      });
+      assert.equal(result.status, 201);
+      shipments.push(result.json.fulfillment);
+    }
+    const id = `gid://shopify/Order/${order.legacyId}`;
+    const request = async (quantity: number) => (await query(cApp, tokens.access_token, `
+      mutation($id: ID!, $items: [RequestedLineItemInput!]!) {
+        orderRequestReturn(orderId: $id, requestedLineItems: $items) { return { id } userErrors { code } }
+      }`, { id, items: [{ lineItemId: `gid://shopify/LineItem/${lineA}`, quantity }] })).json.data.orderRequestReturn;
+    assert.deepEqual((await request(3)).userErrors, []);
+    const cancel = await adminCall("POST", `/fulfillments/${shipments[0].id}/cancel`, { expectedVersion: shipments[0].version });
+    assert.equal(cancel.status, 409);
+    const info = await query(cApp, tokens.access_token, `query($id: ID!) { order(id: $id) { returnInformation {
+      returnableLineItems(first: 1) { nodes { quantity } }
+      nonReturnableLineItems(first: 1) { nodes { quantityDetails { quantity reasonCode } } }
+    } } }`, { id });
+    const view = info.json.data.order.returnInformation;
+    assert.deepEqual(view.returnableLineItems.nodes, [{ quantity: 1 }]);
+    assert.deepEqual(view.nonReturnableLineItems.nodes[0].quantityDetails, [{ quantity: 3, reasonCode: "RETURNED" }]);
+    assert.deepEqual((await request(1)).userErrors, []);
+    assert.equal((await request(1)).return, null);
+  });
+
   test("signed-in Customer Account REST + GraphQL API, plain returns: returnInformation, orderRequestReturn, and Order.returns", async () => {
     const { order, lineA } = await placeOrder("member@example.com", { a: 2 });
+    assert.equal((await adminCall("POST", `/orders/${order.number}/fulfillments`, {})).status, 201);
     const other = await placeOrder("other@example.com", { b: 1 });
     const { tokens } = await signIn(cApp, client, "member@example.com");
 
@@ -393,6 +534,33 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     assert.equal(gqlOrder.returnInformation.hasReturnPromise, true);
     assert.equal(gqlOrder.returnInformation.returnableLineItems.nodes[0].quantity, 1, "1 of 2 remaining");
     assert.equal(gqlOrder.returns.nodes[0].name, `#${order.number}-R1`);
+
+    const anotherOrder = await placeOrder("member@example.com", { b: 1 });
+    const returnId = createdJson.return.admin_graphql_api_id;
+    const lookup = async (token: string, id: string) => {
+      const result = await query(cApp, token, `query ($id: ID!, $own: ID!, $other: ID!) {
+        return(id: $id) { id status returnLineItemsCount { count } }
+        customer { return(id: $id) { id } }
+        order(id: $own) { return(id: $id) { id } }
+        other: order(id: $other) { return(id: $id) { id } }
+      }`, { id, own: `gid://shopify/Order/${order.legacyId}`, other: `gid://shopify/Order/${anotherOrder.order.legacyId}` });
+      assert.deepEqual(result.json.errors, undefined);
+      return result.json.data;
+    };
+    const found = await lookup(tokens.access_token, encodeURIComponent(returnId));
+    assert.deepEqual(found.return, { id: returnId, status: "REQUESTED", returnLineItemsCount: { count: 1 } });
+    assert.equal(found.customer.return.id, returnId);
+    assert.equal(found.order.return.id, returnId);
+    assert.equal(found.other.return, null);
+    for (const id of ["gid://shopify/Return/9999999999999999999", `gid://shopify/Order/${order.legacyId}`]) {
+      assert.equal((await lookup(tokens.access_token, id)).return, null);
+    }
+    const otherShop = await seedShop(dbCtx.db);
+    for (const viewer of [await signIn(cApp, client, "other@example.com"), await signIn(cApp, await newClient(dbCtx.db, otherShop.orgId), "member@example.com")]) {
+      const denied = await lookup(viewer.tokens.access_token, returnId);
+      assert.equal(denied.return, null);
+      assert.equal(denied.customer.return, null);
+    }
 
     // Customer Account GraphQL: Mutation.orderRequestReturn for the second unit
     const gqlMut = await query(cApp, tokens.access_token, `
@@ -550,6 +718,7 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     const { order, lineA: a, lineB: b } = await placeOrder("reasons@example.com", { a: 1, b: 2 });
     const [lineA, lineB] = [a!, b!];
     const { tokens } = await signIn(cApp, client, "reasons@example.com");
+    assert.equal((await adminCall("POST", `/orders/${order.number}/fulfillments`, {})).status, 201);
     const mutation = `
       mutation ($orderId: ID!, $items: [RequestedLineItemInput!]!) {
         orderRequestReturn(orderId: $orderId, requestedLineItems: $items) {

@@ -100,7 +100,7 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
     const grant = new URLSearchParams({ sig, exp });
     const returnPortalHref = `/orders/status/${orgId}/${order.legacyId}/return?${grant}`;
     const receiptHref = `/orders/status/${orgId}/${order.legacyId}/receipt?${grant}`;
-    const RETURN_STATUS_LABEL: Record<string, string> = { REQUESTED: "Return requested", OPEN: "Return approved", DECLINED: "Return declined", CLOSED: "Return closed" };
+    const RETURN_STATUS_LABEL: Record<string, string> = { REQUESTED: "Return requested", OPEN: "Return approved", DECLINED: "Return declined", CLOSED: "Return closed", CANCELED: "Return canceled" };
     const box = (id: string, heading: string, inner: string, cls = "box") => `<section class="${cls}" aria-labelledby="${id}"><h2 id="${id}">${heading}</h2>${inner}</section>`;
     const returnsHtml = returnRows.length
       ? box("returns-h", "Returns &amp; Exchanges", `<ul class="plain-list" data-testid="returns">${returnRows.map((r) => {

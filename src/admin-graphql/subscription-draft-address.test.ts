@@ -211,6 +211,15 @@ test("a Stripe Tax checkout accepts an address change only when Stripe will tax 
 });
 
 const toronto = { ...address, address1: "2 King St W", city: "Toronto", provinceCode: "ON", zip: "M5V 2B2" };
+const deliverySelection = `deliveryMethod {
+  __typename
+  ... on SubscriptionDeliveryMethodLocalDelivery {
+    address { address1 city country countryCodeV2 zip formatted formattedArea createdAt coordinatesValidated }
+    localDeliveryOption { title presentmentTitle }
+  }
+  ... on SubscriptionDeliveryMethodPickup { pickupOption { title presentmentTitle } }
+  ... on SubscriptionDeliveryMethodShipping { shippingOption { title } }
+}`;
 
 test("a local delivery contract moves within its zone and keeps local delivery; a move outside it is refused, and a renewal after the zone shrank is held", async (t) => {
   const s = await subscribe(t);
@@ -234,6 +243,23 @@ test("a local delivery contract moves within its zone and keeps local delivery; 
 
   assert.deepEqual((await move(s, toronto)).userErrors, []);
   assert.equal((await row()).deliveryMethod?.address.zip, toronto.zip);
+  const document = `query($id: ID!) { subscriptionContract(id: $id) { ${deliverySelection} } }`;
+  const { deliveryMethod: local } = (await s.gql(document, { id: s.id })).subscriptionContract;
+  assert.equal(local.__typename, "SubscriptionDeliveryMethodLocalDelivery");
+  assert.deepEqual(local.localDeliveryOption, { title: "Downtown", presentmentTitle: "Downtown" });
+  assert.deepEqual([local.address.address1, local.address.zip], [toronto.address1, toronto.zip]);
+  assert.deepEqual([local.address.formattedArea, local.address.createdAt, local.address.coordinatesValidated], ["Toronto, ON, Canada", null, false]);
+  const owner = await createKey(db, { orgId, kind: "person", role: "owner", display: "Owner" });
+  const agent = await createKey(db, { orgId, kind: "agent", display: "Limited", onBehalfOf: owner.id });
+  const restricted = await s.gql(document, { id: s.id }, { "x-shopify-access-token": agent.key });
+  assert.deepEqual(restricted.subscriptionContract.deliveryMethod, {
+    __typename: "SubscriptionDeliveryMethodLocalDelivery",
+    localDeliveryOption: { title: null, presentmentTitle: null },
+    address: {
+      address1: null, city: null, country: null, countryCodeV2: null, zip: null, formatted: [],
+      formattedArea: null, createdAt: null, coordinatesValidated: false,
+    },
+  });
   const inZone = await s.renew();
   assert.deepEqual([inZone.holdReason, inZone.shippingAddress?.zip, inZone.shippingMethod], [null, toronto.zip, { ...method, amountMinor: "500" }]);
 
@@ -247,9 +273,26 @@ test("a pickup contract has no shipping address for a draft to move", async (t) 
   const s = await subscribe(t);
   t.after(() => s.w.t.drop());
   await s.db.update(orders).set({ shippingMethod: { title: "Pickup", amountMinor: "0", kind: "pickup", rateId: "pickup_main" } }).where(eq(orders.id, s.original.originOrderId!));
+  const expected = { __typename: "SubscriptionDeliveryMethodPickup", pickupOption: { title: "Pickup", presentmentTitle: "Pickup" } };
+  const document = `query($id: ID!) { subscriptionContract(id: $id) { ${deliverySelection} } }`;
+  assert.deepEqual((await s.gql(document, { id: s.id })).subscriptionContract.deliveryMethod, expected);
+  await s.db.update(orders).set({ shippingAddress: null }).where(eq(orders.id, s.original.originOrderId!));
+  const draft = await s.gql(`query($id: ID!) { subscriptionDraft(id: $id) {
+    ${deliverySelection} lines(first: 1) { nodes { pricingPolicy { basePrice { amount } cycleDiscounts { afterCycle } } } }
+  } }`, { id: await s.open() });
+  assert.deepEqual(draft.subscriptionDraft.deliveryMethod, expected);
+  assert.deepEqual(draft.subscriptionDraft.lines.nodes, [{ pricingPolicy: { basePrice: { amount: "9.0" }, cycleDiscounts: [] } }]);
   const result = await move(s, toronto);
   assert.deepEqual(result.userErrors, [{ field: ["draftId"], code: "INVALID", message: "This subscription is picked up in store: it has no shipping address to change" }]);
   assert.deepEqual(await s.row(), s.original);
+});
+
+test("a contract cannot inherit a destination from an order no longer belonging to its customer", async (t) => {
+  const s = await subscribe(t);
+  t.after(() => s.w.t.drop());
+  await s.db.update(orders).set({ customerId: null }).where(eq(orders.id, s.original.originOrderId!));
+  const result = await s.gql(`query($id: ID!) { subscriptionContract(id: $id) { ${deliverySelection} } }`, { id: s.id });
+  assert.equal(result.subscriptionContract.deliveryMethod, null);
 });
 
 test("a move stays inside the priced shipping zone and the contract's market; a renewal after the shop's zones or markets change is held", async (t) => {
@@ -364,7 +407,7 @@ test("a CAD checkout in the Canadian market moves from ON to BC but cannot move 
   // Checkout restricts its offer to CA. Removing CA from the market isolates the market check from that offer.
   await s.db.delete(marketCountries).where(eq(marketCountries.marketId, ca.marketId));
   const removed = await move(s, toronto);
-  assert.match(removed.userErrors[0].message, /which another market serves/);
+  assert.match(removed.userErrors[0].message, /No active market serves the shipping address in CA/);
 });
 
 test("an active zone without active rates cannot cover a draft address", async (t) => {

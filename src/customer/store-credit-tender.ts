@@ -221,17 +221,24 @@ export async function finishStoreCreditTender(
   return hold.amountMinor;
 }
 
-/** Pending store credit hold amount for an open checkout. */
-export async function heldStoreCreditTender(tx: Tx, orgId: string, checkoutId: string): Promise<bigint> {
-  const [hold] = await tx
+function pendingCheckoutCredit(db: Queryable, orgId: string, checkoutId: string) {
+  return db
     .select({ amountMinor: storeCreditHolds.amountMinor })
     .from(storeCreditHolds)
     .where(and(
       eq(storeCreditHolds.orgId, orgId),
       eq(storeCreditHolds.checkoutId, checkoutId),
       eq(storeCreditHolds.status, "pending"),
-    ))
-    .for("update");
+    ));
+}
+
+export async function heldStoreCreditTender(tx: Tx, orgId: string, checkoutId: string): Promise<bigint> {
+  const [hold] = await pendingCheckoutCredit(tx, orgId, checkoutId).for("update");
+  return hold?.amountMinor ?? 0n;
+}
+
+export async function readHeldStoreCreditTender(db: Queryable, orgId: string, checkoutId: string): Promise<bigint> {
+  const [hold] = await pendingCheckoutCredit(db, orgId, checkoutId);
   return hold?.amountMinor ?? 0n;
 }
 

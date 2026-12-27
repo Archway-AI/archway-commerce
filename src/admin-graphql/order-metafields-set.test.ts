@@ -37,7 +37,8 @@ describe("metafieldsSet on an order", () => {
 
   const gql = async (token: string, query: string, variables: Json = {}, headers: Record<string, string> = {}) => {
     const res = await w.app.request("/admin/api/2026-10/graphql.json", { method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": token, ...headers }, body: JSON.stringify({ query, variables }) });
-    return { status: res.status, json: (await res.json()) as Json };
+    const text = await res.text();
+    return { status: res.status, json: JSON.parse(text) as Json, text };
   };
   const rest = async (orgId: string, key: string, method: string, path: string, body?: unknown) => {
     const res = await w.app.request(`/admin/v1/orgs/${orgId}${path}`, { method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -132,7 +133,7 @@ describe("metafieldsSet on an order", () => {
     assert.deepEqual(await errors([{ ownerId: orderGid, key: "answer", type: "single_line_text_field", value: "x" }]),
       [{ field: ["metafields", "0", "namespace"], message: "An explicit namespace is required", code: "BLANK" }]);
     assert.deepEqual(await errors([{ ...entry(orderGid, "x"), compareDigest: "abc" }]),
-      [{ field: ["metafields", "0", "compareDigest"], message: "compareDigest is unsupported", code: "INVALID_COMPARE_DIGEST" }]);
+      [{ field: ["metafields", "0", "compareDigest"], message: "Invalid compare digest", code: "INVALID_COMPARE_DIGEST" }]);
     assert.equal((await errors([]))[0].message, "Provide 1 to 25 metafields");
     assert.equal((await errors(Array.from({ length: 26 }, (_, i) => entry(orderGid, "x", "many", `k${i}`))))[0].message, "Provide 1 to 25 metafields");
     assert.deepEqual(await errors([entry("gid://shopify/Order/987654321", "x")]), [{ field: ["metafields", "0", "ownerId"], message: "Metafield owner not found", code: "INVALID" }]);
@@ -146,6 +147,70 @@ describe("metafieldsSet on an order", () => {
     assert.deepEqual(tooLong[0].field, ["metafields", "0", "value"]);
     assert.deepEqual(await errors([entry(orderGid, "fine", "survey", "short")]), []);
     assert.deepEqual(await rows("many"), []);
+  });
+
+  test("conditional writes race once, replay the receipt and roll back an entire stale batch", async () => {
+    const token = await tokenFor(["write_orders", "read_orders", "read_customers", "write_products"]);
+    const fields = "value jsonValue sizeInBytes compareDigest createdAt updatedAt";
+    const write = async (items: Json[], key: string) => {
+      const out = await gql(token, SET.replace("key namespace value type ownerType", fields), { metafields: items }, { "idempotency-key": key });
+      assert.equal(out.json.errors, undefined, JSON.stringify(out.json));
+      return out.json.data.metafieldsSet;
+    };
+    const read = async () => {
+      const out = await gql(token, READ.replace("value type", fields).replace("survey", "concurrent"), { id: orderGid });
+      assert.equal(out.json.errors, undefined, JSON.stringify(out.json));
+      return out.json.data.order.metafield;
+    };
+    const item = (value: string, compareDigest: string | null) => ({ ...entry(orderGid, value, "concurrent"), compareDigest });
+    const creates = await Promise.all(["café", "🌲"].map((v, i) => write([item(v, null)], "conditional-create-" + i)));
+    const initial = await read();
+    assert.equal(creates.filter(r => r.metafields).length, 1);
+    assert.equal(creates.find(r => !r.metafields).userErrors[0].code, "STALE_OBJECT");
+    assert.deepEqual(creates.find(r => r.metafields).metafields[0], initial);
+    assert.equal(initial.sizeInBytes, Buffer.byteLength(initial.value));
+    assert.equal(initial.jsonValue, initial.value);
+    assert.match(initial.compareDigest, /^[0-9a-f]{64}$/);
+    const changes = ["left", "right"].map(v => [item(v, initial.compareDigest)]);
+    const writes = await Promise.all(changes.map((items, i) => write(items, "conditional-edit-" + i)));
+    const winner = writes.findIndex(r => r.metafields);
+    assert.ok(winner >= 0);
+    assert.equal(writes[1 - winner].userErrors[0].code, "STALE_OBJECT");
+    const current = await read();
+    assert.deepEqual(current, writes[winner].metafields[0]);
+    assert.notEqual(current.compareDigest, initial.compareDigest);
+    assert.equal(current.createdAt, initial.createdAt);
+    assert.ok(Date.parse(current.updatedAt) >= Date.parse(initial.updatedAt));
+    const stale = await write([entry(PRODUCT, "discard", "conditional"), ...changes[winner]], "conditional-stale");
+    assert.equal(stale.metafields, null);
+    assert.deepEqual(stale.userErrors[0].field, ["metafields", "1", "compareDigest"]);
+    assert.equal(stale.userErrors[0].code, "STALE_OBJECT");
+    assert.deepEqual(await rows("conditional"), []);
+    assert.deepEqual(await read(), current);
+    const json = await write([{ ...entry(PRODUCT, '{"count":2}', "conditional"), type: "json", compareDigest: null }], "conditional-json");
+    assert.deepEqual(json.metafields[0].jsonValue, { count: 2 });
+    const replaced = await write([item("final", current.compareDigest)], "conditional-final");
+    assert.deepEqual(await write(changes[winner], "conditional-edit-" + winner), writes[winner]);
+    assert.deepEqual(await read(), replaced.metafields[0]);
+    const list = [{ ...entry(orderGid, '[ "a", "b" ]', "nested"), type: "list.single_line_text_field", compareDigest: null }];
+    const saved = await write(list, "conditional-list");
+    assert.deepEqual(saved.metafields[0].jsonValue, ["a", "b"]);
+    assert.deepEqual(await write(list, "conditional-list"), saved);
+  });
+
+  test("the JSON scalar keeps literal null and precise numbers in the HTTP response", async () => {
+    const token = await tokenFor(["write_products"]);
+    const input = (key: string, type: string, value: string) => ({ ...entry(PRODUCT, value, "precise", key), type });
+    const out = await gql(token, SET.replace("key namespace value type ownerType", "key jsonValue"), {
+      metafields: [input("empty", "json", "null"), input("decimal", "number_decimal", "009007199254740993.25"),
+        input("integer", "number_integer", "9007199254740995"), input("object", "json", '{"count":9007199254740993}')],
+    });
+    assert.equal(out.json.errors, undefined, out.text);
+    assert.deepEqual(out.json.data.metafieldsSet.userErrors, []);
+    assert.equal(out.json.data.metafieldsSet.metafields[0].jsonValue, null);
+    assert.match(out.text, /"jsonValue":9007199254740993\.25/);
+    assert.match(out.text, /"jsonValue":9007199254740995\b/);
+    assert.match(out.text, /"count":9007199254740993\b/);
   });
 
   test("the generic admin route still refuses an order's metafield", async () => {
@@ -209,10 +274,13 @@ describe("metafieldsSet on an order", () => {
   test("erasing the customer erases the order metafields an app wrote", async () => {
     const token = await tokenFor(["write_orders", "read_customers"]);
     await set(token, [entry(orderGid, "words to forget"), entry(orderGid, "more words", "other", "thing")]);
+    await set(token, [{ ...entry(orderGid, '["forget"]', "nested"), type: "list.single_line_text_field" }]);
     await erase(w, customerId);
     const left = (await w.t.pool.query("select value from base.cm__metafields where org_id = $1 and owner_type = 'ORDER' and owner_id = $2", [w.shop.orgId, orderId])).rows.map((r) => r.value);
     assert.ok(left.length >= 2);
     assert.deepEqual([...new Set(left)], ["[redacted]"]);
     assert.equal((await gql(token, READ, { id: orderGid })).json.data.order.metafield.value, "[redacted]");
+    const erased = await gql(token, READ.replace("survey", "nested").replace("value type", "jsonValue"), { id: orderGid });
+    assert.equal(erased.json.data.order.metafield.jsonValue, "[redacted]");
   });
 });

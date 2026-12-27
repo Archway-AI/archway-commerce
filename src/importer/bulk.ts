@@ -483,7 +483,9 @@ function readExtra(node: J, kids: Kids, currency: string, into: Drafts): boolean
     }
     // https://shopify.dev/docs/api/admin-graphql/latest/objects/Menu
     case "Menu":
-      into.extra.push({ kind: "menu", ref, sourceId, data: { handle, title, items: menuItems(node.items) } });
+      into.extra.push({ kind: "menu", ref, sourceId, data: { handle, title, items: menuItems(node.items),
+        ...(node.isDefault != null && { isDefault: node.isDefault }), ...(node.createdAt != null && { createdAt: node.createdAt }),
+      } });
       return true;
     // https://shopify.dev/docs/api/admin-graphql/latest/objects/UrlRedirect
     case "UrlRedirect":

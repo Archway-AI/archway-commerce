@@ -18,7 +18,7 @@ import { settleEditTaxQuietly } from "./edit-tax.ts";
 import type { EditPayment } from "./edit-balance.ts";
 import {
   addCustomInput, addCustomItem, addShippingLine, addShippingLineInput, approvedTerms, addDiscountInput, addLineDiscount, addVariant, addVariantInput, balanceOf, beginInput, beginSession, commitInput, commitSession, discardSession, getSession, removeDiscount, removeShippingLine,
-  quoteSession, sessionView, setQuantity, setQuantityInput, updateShippingLine, updateShippingLineInput,
+  quoteSession, sessionView, setQuantity, setQuantityInput, updateDiscount, updateDiscountInput, updateShippingLine, updateShippingLineInput,
 } from "./edit-session.ts";
 import { refundLegs, totalRoom } from "./payment-intents.ts";
 import { returnRefundClaims } from "./return-refund-balance.ts";
@@ -112,6 +112,10 @@ export function editExecutors(deps: { stripe?: StripePort; pay: EditPayment; pay
       const done = await withTx(db, (tx) => addLineDiscount(tx, orgId, text(p, "id"), text(p, "lineId"), addDiscountInput(p.body), new Date()));
       return ok(201, { ...(await requoted(db, orgId, done.session.id)), addedDiscountId: done.discountId });
     },
+    "cm.order_edit.update_discount": async ({ db, orgId }, p) => {
+      const done = await withTx(db, (tx) => updateDiscount(tx, orgId, text(p, "id"), text(p, "discountId"), updateDiscountInput(p.body), new Date()));
+      return ok(200, { ...(await requoted(db, orgId, done.session.id)), updatedDiscountId: done.discountId });
+    },
     "cm.order_edit.remove_discount": async ({ db, orgId }, p) => {
       const done = await withTx(db, (tx) => removeDiscount(tx, orgId, text(p, "id"), text(p, "discountId"), new Date()));
       return ok(200, await requoted(db, orgId, done.session.id));
@@ -121,7 +125,7 @@ export function editExecutors(deps: { stripe?: StripePort; pay: EditPayment; pay
       return ok(201, { ...(await requoted(db, orgId, done.session.id)), addedShippingLineId: done.shippingLineId });
     },
     "cm.order_edit.update_shipping_line": async ({ db, orgId }, p) => {
-      const done = await withTx(db, (tx) => updateShippingLine(tx, orgId, text(p, "id"), text(p, "shippingLineId"), updateShippingLineInput(p.body), new Date()));
+      const done = await withTx(db, (tx) => updateShippingLine(tx, orgId, text(p, "id"), text(p, "shippingLineId"), updateShippingLineInput(p.body), new Date(), p.addedOnly === true));
       return ok(200, await requoted(db, orgId, done.session.id));
     },
     "cm.order_edit.remove_shipping_line": async ({ db, orgId }, p) => {

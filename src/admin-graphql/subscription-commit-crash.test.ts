@@ -7,6 +7,9 @@ import { after, before, describe, test } from "node:test";
 import { asc, eq, sql } from "drizzle-orm";
 import { stripeEvent } from "../checkout/test-support.ts";
 import { orders, sellingPlans, subscriptionContracts } from "../db/schema.ts";
+import { settleBackgroundEmails } from "../email/deliver.ts";
+import { settleWebhookDeliveries } from "../events/webhooks.ts";
+import { settleBackgroundDeliveries } from "../webhooks/outbox.ts";
 import { setLogSink } from "../ops/log.ts";
 import { ADMIN_TOKEN, GROUP_BODY, NEXT_PERIOD_END, deliver, invoiceObject, planCart, startCheckout, subscriptionEvent, subscriptionSessionEvent, world } from "../subscriptions/test-support.ts";
 import type { Json, World } from "../subscriptions/test-support.ts";
@@ -65,6 +68,7 @@ describe("Admin GraphQL: a code commit that dies after Stripe took the coupon", 
   after(async () => {
     releaseDead?.();
     restoreLog();
+    await Promise.all([settleBackgroundEmails(), settleBackgroundDeliveries(), settleWebhookDeliveries()]);
     await w.t.drop();
   });
 

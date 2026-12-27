@@ -19,6 +19,8 @@
 // Re-running a request whose plan exists skips step 1 and returns the stored answer once step 3 is done.
 import { createHash, randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { returnCapacity } from "../returns/packages.ts";
+import { claimsReturnedUnits } from "../returns/claims.ts";
 import { withTx } from "../db/client.ts";
 import type { Db, Tx, Queryable } from "../db/client.ts";
 import type { CheckoutDeps } from "../checkout/config.ts";
@@ -47,6 +49,9 @@ import type { ExecResult } from "../governance/run.ts";
 import { logger } from "../ops/log.ts";
 import { baseRefundHeldMinor, refundRequestsOn } from "./base-refund-reservation.ts";
 import { baseRefundSpend, directRefundRoom } from "./edit-balance.ts";
+import type { Actor } from "../governance/port.ts";
+import { lockOrder } from "./common.ts";
+import { moneySnapshot, processReturn, stampReturnReceipt, type ProcessPlan, type ProcessReceipt } from "../returns/process.ts";
 import { lineValue } from "../returns/store.ts";
 import { creditsForReturn, takeReturnCredits } from "./return-refund-credit.ts";
 import { fenceRefusal } from "./fence.ts";
@@ -137,7 +142,7 @@ export function buildRefundParams(
  * A refund's input with #39's `shippingMinor`: the part of `amountMinor` that returns shipping (Admin GraphQL refundCreate stores it beside
  * `amountMinor` and `lineItems`), checked against the shipping left, and the lines against the rest of the amount.
  */
-export type RefundRequestInput = RefundInput & { shippingMinor?: number };
+export type RefundRequestInput = RefundInput & { shippingMinor?: number; processing?: { plan: ProcessPlan; app?: Actor["app"] } };
 
 export function parseStoredRefundParams(p: Record<string, unknown>): RefundRequestInput {
   const idOrNumber = typeof p.idOrNumber === "string" ? p.idOrNumber : "";
@@ -205,7 +210,9 @@ async function evaluateRefund(
     eq(paymentTransactions.provider, "store_credit"), eq(paymentTransactions.kind, "sale"),
     eq(paymentTransactions.status, "succeeded"),
   )).orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id));
-  const states = await lineStates(db, orgId, order.id);
+  const capacity = spec.refundLineItems?.some(item => item.restockType === "RETURN" || item.restockType === "CANCEL")
+    ? await returnCapacity(db, orgId, order.id) : null;
+  const states = capacity?.states ?? await lineStates(db, orgId, order.id);
   const paid = await paidUnits(db, order);
   const [refundAgg] = await db.select({
     pendingAmount: sql<string>`coalesce(sum(${refunds.amountMinor}) filter (where ${refunds.status} = 'pending'), 0)`,
@@ -348,8 +355,9 @@ async function evaluateRefund(
       if (order.status === "cancelled") {
         throw refundError(409, `order #${order.number} is cancelled: cannot CANCEL-restock`, `${prefix}.restockType`);
       }
-      if (item.quantity > state.remaining) {
-        throw refundError(409, `only ${state.remaining} unfulfilled unit(s) of "${state.line.productTitle}" can be CANCEL-restocked, not ${item.quantity}`, `${prefix}.quantity`);
+      const unshipped = capacity?.unshipped.get(item.lineItemId) ?? 0;
+      if (item.quantity > unshipped) {
+        throw refundError(409, `only ${unshipped} unfulfilled unit(s) of "${state.line.productTitle}" can be CANCEL-restocked, not ${item.quantity}`, `${prefix}.quantity`);
       }
       let firstCommittedLoc: string | null = null;
       for (const vid of stockVariants) {
@@ -363,7 +371,7 @@ async function evaluateRefund(
       }
       resolvedLocationId = item.locationId ?? firstCommittedLoc;
     } else if (item.restockType === "RETURN") {
-      const returnableQty = state.returnable;
+      const returnableQty = Math.max(0, capacity?.free.get(item.lineItemId) ?? 0);
       if (item.quantity > returnableQty) {
         throw refundError(409, `only ${returnableQty} fulfilled unit(s) of "${state.line.productTitle}" can be RETURN-restocked, not ${item.quantity}`, `${prefix}.quantity`);
       }
@@ -513,13 +521,6 @@ async function tenderPlan(db: Queryable, orgId: string, order: OrderRow, sales: 
     ? await db.select({ giftCardId: paymentTransactions.giftCardId, amountMinor: paymentTransactions.amountMinor }).from(paymentTransactions)
       .where(and(eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id), eq(paymentTransactions.provider, "gift_card"), eq(paymentTransactions.kind, "refund")))
     : [];
-  const [stripeSale] = await db.select({ id: paymentTransactions.id }).from(paymentTransactions)
-    .where(and(
-      eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id),
-      eq(paymentTransactions.provider, order.paymentProvider ?? "stripe"), inArray(paymentTransactions.kind, ["sale", "capture"]),
-      eq(paymentTransactions.status, "succeeded"),
-    )).orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id)).limit(1);
-
   const now = new Date();
   const cardById = new Map(cardRows.map((c) => [c.id, c]));
   const tenderGiftSales: TenderGiftSale[] = [];
@@ -532,13 +533,25 @@ async function tenderPlan(db: Queryable, orgId: string, order: OrderRow, sales: 
     const usable = Boolean(card && card.status === "active" && (!card.expiresAt || card.expiresAt > now));
     tenderGiftSales.push({ transactionId: sale.id, giftCardId: sale.giftCardId, availableMinor: available, usable });
   }
-  const stripeAvailable = totalRoom(await refundLegs(db, order));
   const storeCredit = await storeCreditRefundable(db, orgId, order);
-  return computeSuggestedTransactions(
-    amount, tenderGiftSales,
-    (order.providerPaymentId ?? order.stripePaymentIntentId) ? { transactionId: stripeSale?.id ?? null, availableMinor: stripeAvailable } : null,
-    storeCredit,
-  );
+  return computeSuggestedTransactions(amount, tenderGiftSales, async (remaining) => {
+    const { legs } = await allocateOrderRefund(db, order, remaining);
+    if (!legs.length) return [];
+    const gateway = order.paymentProvider === "paypal" ? "paypal" : "stripe";
+    const payments = await db.select({
+      id: paymentTransactions.id, intent: paymentTransactions.providerPaymentId,
+    }).from(paymentTransactions).where(and(
+      eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id),
+      eq(paymentTransactions.provider, gateway), inArray(paymentTransactions.kind, ["sale", "capture"]),
+      eq(paymentTransactions.status, "succeeded"),
+      inArray(paymentTransactions.providerPaymentId, legs.map((leg) => leg.paymentIntent)),
+    ));
+    const parents = new Map(payments.map((payment) => [payment.intent, payment.id]));
+    return legs.map((leg) => ({
+      gateway, transactionId: parents.get(leg.paymentIntent) ?? null,
+      amountMinor: leg.amountMinor, roomMinor: leg.roomMinor,
+    }));
+  }, storeCredit);
 }
 
 /**
@@ -602,7 +615,7 @@ export async function suggestRefund(db: Queryable, orgId: string, ref: string, i
 }
 
 /** Validates the order, lines, restock caps, shipping, transactions, and refundable balance. Throws RefundError on refusal. */
-export async function checkRefund(db: Queryable, orgId: string, input: RefundRequestInput, lock = false, requestId?: string) {
+export async function checkRefund(db: Queryable, orgId: string, input: RefundRequestInput, lock = false, requestId?: string, opts?: { skipTenderCheck?: boolean }) {
   const { order, sales, math, shippingTaxMinor } = await evaluateRefund(db, orgId, input.idOrNumber, input, { lock, requireRefundable: true, requestId });
   // A refund by amount that names its shipping (Admin GraphQL refundCreate) or its lines: the shipping is checked on its own, against the shipping
   // other refund requests left (the request being run excluded, so a re-run does not refuse itself), and the lines against the rest of the amount,
@@ -654,7 +667,7 @@ export async function checkRefund(db: Queryable, orgId: string, input: RefundReq
   if (finalAmountBig > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw refundError(400, "refund amount exceeds the maximum supported value");
   }
-  if (input.transactions?.some((t) => t.gateway !== undefined || t.parentId !== undefined)) {
+  if (!opts?.skipTenderCheck && input.transactions?.some((t) => t.gateway !== undefined || t.parentId !== undefined)) {
     checkRequestedTenders(input.transactions, await tenderPlan(db, orgId, order, sales, finalAmountBig), order.currency);
   }
   return {
@@ -750,7 +763,7 @@ export async function refundLinesProblem(db: Queryable, order: OrderRow, items: 
   const lines = ids.length ? await db.select().from(orderLines).where(and(eq(orderLines.orgId, order.orgId), eq(orderLines.orderId, order.id), inArray(orderLines.id, ids))) : [];
   const returned = await db.select({ lineId: returnLines.orderLineId, units: sql<number>`sum(${returnLines.quantity})::int` }).from(returnLines)
     .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
-    .where(and(eq(returnLines.orgId, order.orgId), eq(returnLines.orderId, order.id), ne(returns.status, "declined"))).groupBy(returnLines.orderLineId);
+    .where(and(eq(returnLines.orgId, order.orgId), eq(returnLines.orderId, order.id), claimsReturnedUnits)).groupBy(returnLines.orderLineId);
   const storedLines = sql`coalesce(${govRequests.params} -> 'refundLineItems', ${govRequests.params} -> 'lineItems')`;
   const earlier = await db.select({ id: govRequests.id, items: sql<unknown>`${storedLines}` }).from(govRequests)
     .where(and(refundRequestsOn(order), requestId ? ne(govRequests.id, requestId) : undefined, sql`jsonb_typeof(${storedLines}) = 'array'`));
@@ -935,10 +948,10 @@ const replacementRefusal = (mayReadPersonalData: boolean, onGraphql: boolean, or
   return mayReadPersonalData ? refundError(409, message, null, "CONFLICT") : refundError(403, message, null, "ACCESS_DENIED");
 };
 
-/** The route's check, from a read of the order: refuses a requester who may not read personal data (or any requester on Admin GraphQL) when the refund would make a replacement card. Call after `checkRefund`. */
-export async function refuseReplacementCard(q: Queryable, orgId: string, input: RefundInput, mayReadPersonalData: boolean, onGraphql = false): Promise<void> {
+/** The route's check, from a read of the order: refuses a requester who may not read personal data (or any requester on Admin GraphQL) when the refund would make a replacement card. Call before `checkRefund` so replacement-card refusals precede tender mismatches. */
+export async function refuseReplacementCard(q: Queryable, orgId: string, input: RefundInput, mayReadPersonalData: boolean, onGraphql = false, requestId?: string): Promise<void> {
   if (mayReadPersonalData && !onGraphql) return;
-  const { order, sales, amountMinorBig } = await checkRefund(q, orgId, input);
+  const { order, sales, amountMinorBig } = await checkRefund(q, orgId, input, false, requestId, { skipTenderCheck: true });
   const { unusable, remaining } = await splitGiftShare(q, order, amountMinorBig, sales, async (id) => {
     const [card] = await q.select().from(giftCards).where(and(eq(giftCards.orgId, orgId), eq(giftCards.id, id)));
     return card!;
@@ -969,8 +982,16 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
     }
     const stored = locked && await readPlan(tx, locked, requestId);
     if (stored) return { plan: stored, resumed: true, paypal };
+    if ((!mayReadPersonalData || onGraphql) && input.transactions?.some((t) => t.gateway !== undefined || t.parentId !== undefined)) {
+      await refuseReplacementCard(tx, orgId, input, mayReadPersonalData, onGraphql, requestId);
+    }
     const { order, sales, math, amountMinor, amountMinorBig } = await checkRefund(tx, orgId, input, true, requestId);
     if (!input.returnId && !input.refundLineItems?.length) await flagRefundBeyondEdits(tx, order, amountMinorBig, `Refund ${requestId} by ${await requesterOf(tx, orgId, requestId)}`);
+    let processedReturn;
+    if (input.processing) {
+      if (input.returnId !== input.processing.plan.id) throw new RefundError(409, "Return does not match this refund.");
+      processedReturn = await processReturn(tx, orgId, input.processing.plan, requestId, input.processing.app, true);
+    }
     const returned = input.returnId ? await creditsForReturn(tx, orgId, order.id, input.returnId, requestId, amountMinorBig) : undefined;
     const sourceFor = (amount: bigint, matches: (c: ReturnTaxCredit) => boolean) => returned
       ? { returnId: input.returnId, returnTaxCredits: takeReturnCredits(returned, amount, matches) } : {};
@@ -1160,6 +1181,7 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
 
     const hasShipping = input.shipping !== undefined || effectiveShippingMinor > 0n;
     const result: Record<string, unknown> = {
+      ...(processedReturn ? { processedReturn } : {}),
       refund: {
         id: requestId,
         status: remaining > 0n ? "pending" : "succeeded",
@@ -1320,6 +1342,14 @@ async function settleLeg(db: Db, stripe: StripePort, order: OrderRow, leg: Strip
 /** Step 4. Stores the answer, and gives a replacement gift card this request made its code, the first time a run gets here. */
 async function finishPlan(db: Db, orgId: string, requestId: string, answer: Record<string, unknown>): Promise<{ body: Record<string, unknown>; once?: Record<string, unknown> }> {
   return withTx(db, async (tx) => {
+    // The payment has been booked. Capture the order under the same lock as the
+    // history cutoff so a resumed transfer cannot pick up a later refund.
+    const processed = answer.processedReturn as ProcessReceipt | undefined;
+    if (processed && !processed.money) {
+      const order = await lockOrder(tx, orgId, (answer.order as { id: string }).id);
+      await stampReturnReceipt(tx, orgId, requestId);
+      answer = { ...answer, processedReturn: { ...processed, money: moneySnapshot(order) } };
+    }
     const [row] = await tx.select({ cardId: refundPlans.replacementGiftCardId, shown: refundPlans.codeShown }).from(refundPlans)
       .where(and(eq(refundPlans.orgId, orgId), eq(refundPlans.requestId, requestId))).for("update");
     if (!row?.cardId || row.shown) {
@@ -1368,6 +1398,9 @@ export async function refundOrder(db: Db, stripe: StripePort | undefined, orgId:
         // What was paid back before the refusal (a gift card part, an earlier leg) is a refund made without error.
         if (!paypal) await queueCreated(db, order, requestId, input);
         const { once } = await finishPlan(db, orgId, requestId, plan.result);
+        if (input.processing) {
+          throw new RefundError(409, "The goods were already processed. The payment provider declined a refund. Check the return balance and refund only the unpaid amount without processing the items again.");
+        }
         if (once) error.once = once;
       }
       throw error;

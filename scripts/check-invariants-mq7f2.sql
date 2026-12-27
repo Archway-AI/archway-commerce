@@ -154,7 +154,7 @@ join base.cm__orders o on o.org_id = ol.org_id and o.id = ol.order_id
 cross join lateral (
   select coalesce(sum(rl.received_quantity), 0) as units from base.cm__return_lines rl
   join base.cm__returns r on r.org_id = rl.org_id and r.id = rl.return_id
-  where rl.org_id = ol.org_id and rl.order_line_id = ol.id and r.status <> 'declined'
+  where rl.org_id = ol.org_id and rl.order_line_id = ol.id and r.status not in ('declined', 'canceled')
     and exists (select 1 from base.cm__return_exchange_lines x where x.org_id = r.org_id and x.return_id = r.id)
 ) ret
 cross join lateral (

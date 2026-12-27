@@ -107,6 +107,14 @@ describe("buildCheckoutParcels", () => {
     assert.deepEqual(packed.parcels, [{ weightGrams: 400 }]);
     assert.equal(buildCheckoutParcels([line({ requiresShipping: false })], box, "CAD"), null);
   });
+  test("the destination selects the customs code for outbound and return parcels", () => {
+    const items = [line({ hsCode: "610910", countryHsCodes: { US: "6109100010" } })];
+    const outbound = buildCheckoutParcels(items, box, "CAD", { origin: RATE_ORIGIN, destination: RATE_DESTINATION });
+    const inbound = buildCheckoutParcels(items, box, "CAD", { origin: RATE_DESTINATION, destination: RATE_ORIGIN });
+    assert.equal(outbound?.customs?.[0].hsCode, "6109100010");
+    assert.equal(inbound?.customs?.[0].hsCode, "610910");
+  });
+
   test("crossing a border adds customs from the variants' HS code and country of origin and the unit price; a domestic route has none", () => {
     const lines = [line({ quantity: 3, hsCode: "6109.10", countryOfOrigin: "PT" }), line({ title: "  ", weightGrams: 0, unitMinor: 900 })];
     const packed = buildCheckoutParcels(lines, box, "CAD", { origin: RATE_ORIGIN, destination: RATE_DESTINATION })!;

@@ -1,6 +1,7 @@
 // Rules that turn a new store's products, payments and signed-in access into the Home setup guide.
 // Kept free of React so other surfaces can share the same checklist rules later.
-import { isResourceScope, isScope, type ResourceScope } from "../../../../src/governance/staff-roles.ts";
+import type { ResourceScope } from "../../../../src/governance/staff-roles.ts";
+import { canWrite } from "./staff-roles.ts";
 import type { Role } from "./session.ts";
 import type { PaymentsView } from "./settings-types.ts";
 
@@ -54,16 +55,6 @@ export type SetupGuideModel = {
 const LIVE_OFF_TEXT = "Live payments are turned off where this store is hosted, so the live key is not used yet.";
 const TEST_MODE_TEXT = "Test mode takes no real money.";
 const ENGINE_LIVE_OFF_PROBLEM = "Live payments are off for this deployment.";
-
-function isScopedStaff(role: Role, scopes?: readonly string[]): boolean {
-  return role === "staff" && (scopes ?? []).some((scope) => isScope(scope) && isResourceScope(scope));
-}
-
-function canWrite(role: Role, scopes: readonly string[] | undefined, needed: ResourceScope, settingsPage: boolean): boolean {
-  if (role === "owner") return true;
-  if (role === "agent") return !settingsPage;
-  return !isScopedStaff(role, scopes) || (scopes ?? []).includes(needed);
-}
 
 /** Which of the two live setup reads Home needs for this principal. */
 export function setupGuideReads(role: Role, scopes?: readonly string[]): { products: boolean; payments: boolean } {

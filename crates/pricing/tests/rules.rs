@@ -17,6 +17,47 @@ fn totals_reconcile_to_exact_minor_units_with_rounded_allocations() {
 }
 
 #[test]
+fn cumulative_shares_are_exact_at_the_allocation_width_boundary() {
+    for whole in [i64::from(u32::MAX), 1 << 32, (1 << 32) + 1, i64::MAX] {
+        let first = whole / 2;
+        let lines = vec![line("a", 1, first), line("b", 1, whole - first)];
+        let out = ok(&request(lines, &["SAVE"], vec![fixed("SAVE", whole - 1, "USD")]));
+        // The first cumulative share rounds down, leaving the last cent on the first line.
+        assert_eq!(minor(&out["lines"][0]["total_minor"]), 1);
+        assert_eq!(minor(&out["lines"][1]["total_minor"]), 0);
+        assert_eq!(minor(&out["discount_minor"]), whole - 1);
+    }
+}
+
+#[test]
+fn cart_wide_offers_share_only_discountable_lines_and_recheck_their_stage_minimums() {
+    let mut product = percent("PRODUCT", 2500);
+    product["class"] = json!("product");
+    let mut order = fixed("ORDER", 150, "USD");
+    order["minimum_subtotal_minor"] = json!("800");
+    let lines = vec![gift_card_line("card", 1, 1000), non_discountable_line("other", 1, 2000), line("tee", 1, 1000)];
+    let out = ok(&request(lines, &["PRODUCT", "ORDER", "SAVE"], vec![product, order, percent("SAVE", 1000)]));
+    assert_eq!(out["discounts"][1]["reason"], "DISCOUNT_PURCHASE_NOT_IN_RANGE");
+    assert_eq!(minor(&out["discounts"][2]["amount_minor"]), 75);
+    assert_eq!(minor(&out["lines"][2]["total_minor"]), 675);
+    assert_eq!(minor(&out["total_minor"]), 3675);
+}
+
+#[test]
+fn a_scoped_offer_spends_the_cart_balance_but_does_not_lower_same_stage_minimums() {
+    let mut scoped = fixed("B", 300, "USD");
+    scoped["applies_to"] = json!("products");
+    scoped["product_ids"] = json!(["p-a"]);
+    let mut last = percent("C", 9000);
+    last["minimum_subtotal_minor"] = json!("1000");
+    last["minimum_quantity"] = json!(2);
+    let lines = vec![line("a", 1, 400), line("b", 1, 600), gift_card_line("gift", 1, 500)];
+    let out = ok(&request(lines, &["A", "B", "C"], vec![percent("A", 1000), scoped, last]));
+    assert_eq!(minor(&out["discounts"][2]["amount_minor"]), 600);
+    assert_eq!(minor(&out["total_minor"]), 500);
+}
+
+#[test]
 fn stacked_discounts_never_pass_the_subtotal() {
     let out = ok(&request(legacy_lines(), &["SAVE10", "BIG"], vec![percent("SAVE10", 1000), fixed("BIG", 10_000, "USD")]));
     assert_eq!(minor(&out["total_minor"]), 0);
@@ -53,6 +94,28 @@ fn codes_repeat_in_any_case_once_and_unknown_codes_are_reported() {
     assert_eq!(d[0]["reason"], "DISCOUNT_NOT_FOUND");
     assert_eq!(d[1]["applicable"], true);
     assert_eq!(d[1]["code"], "save10");
+}
+
+#[test]
+fn code_order_and_first_definition_survive_interleaved_automatic_offers() {
+    let mut automatic = fixed("WINTER", 5, "USD");
+    automatic["method"] = json!("automatic");
+    automatic["id"] = json!("auto");
+    let mut duplicate = fixed("WINTER", 999, "USD");
+    duplicate["id"] = json!("duplicate");
+    duplicate["code"] = json!("wINter");
+    let offers = vec![automatic, fixed("WINTER", 12, "USD"), duplicate, fixed("ÉTÉ", 23, "USD")];
+    let out = ok(&request(legacy_lines(), &["été", "missing", "Winter", "ÉTÉ", "WINTER"], offers));
+    let results = out["discounts"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0]["code"], "été");
+    assert_eq!(minor(&results[0]["amount_minor"]), 23);
+    assert_eq!(results[1]["reason"], "DISCOUNT_NOT_FOUND");
+    assert_eq!(results[2]["code"], "Winter");
+    assert_eq!(results[2]["id"], "d-WINTER");
+    assert_eq!(minor(&results[2]["amount_minor"]), 12);
+    assert_eq!(results[3]["id"], "auto");
+    assert_eq!(minor(&out["discount_minor"]), 40);
 }
 
 #[test]
@@ -160,6 +223,46 @@ fn both_sides_must_allow_the_combination() {
 }
 
 #[test]
+fn adding_a_discount_does_not_erase_an_earlier_class_conflict() {
+    let mut first = fixed("FIRST", 300, "USD");
+    first["class"] = json!("product");
+    let mut second = fixed("SECOND", 200, "USD");
+    let mut last = fixed("LAST", 100, "USD");
+    for first_refuses in [true, false] {
+        first["combines_with"]["order"] = json!(!first_refuses);
+        second["class"] = if first_refuses { json!("product") } else { json!("order") };
+        last["combines_with"]["product"] = json!(first_refuses);
+        let out = ok(&request(vec![line("a", 1, 1000)], &["FIRST", "SECOND", "LAST"],
+            vec![first.clone(), second.clone(), last.clone()]));
+        assert_eq!(out["discounts"][2]["reason"], "DISCOUNT_CODE_NOT_HONOURED");
+        assert_eq!(minor(&out["discount_minor"]), 500);
+    }
+}
+
+#[test]
+fn failed_order_minimums_keep_earlier_discounts_and_reopen_blocked_codes() {
+    let mut product = percent("PRODUCT", 2000);
+    product["class"] = json!("product");
+    let mut a = fixed("A", 150, "USD");
+    let mut b = fixed("B", 125, "USD");
+    a["minimum_subtotal_minor"] = json!("900");
+    b["minimum_subtotal_minor"] = json!("850");
+    let mut fallback = fixed("FALLBACK", 100, "USD");
+    for combines in [true, false] {
+        // When FALLBACK cannot stack with orders it only becomes available once both A and B fail.
+        fallback["combines_with"]["order"] = json!(combines);
+        let out = ok(&request(vec![line("a", 1, 1000)], &["A", "B", "PRODUCT", "FALLBACK"],
+            vec![a.clone(), b.clone(), product.clone(), fallback.clone()]));
+        let discounts = &out["discounts"];
+        assert_eq!(discounts[0]["reason"], "DISCOUNT_PURCHASE_NOT_IN_RANGE");
+        assert_eq!(discounts[1]["reason"], "DISCOUNT_PURCHASE_NOT_IN_RANGE");
+        assert_eq!(minor(&discounts[2]["amount_minor"]), 200);
+        assert_eq!(minor(&discounts[3]["amount_minor"]), 100);
+        assert_eq!(minor(&out["total_minor"]), 700);
+    }
+}
+
+#[test]
 fn usage_limits_windows_and_customers() {
     let mut d = percent("LIM", 1000);
     d["usage_limit"] = json!(5);
@@ -196,6 +299,22 @@ fn shipped(lines: Vec<serde_json::Value>, config: serde_json::Value, country: &s
 }
 
 #[test]
+fn hidden_rates_cannot_reappear_as_fallback_pickup_or_a_less_specific_zone() {
+    let price = |cfg| shipped(vec![line("a", 1, 1000)], cfg, "CA", None);
+    let all = price(json!({ "fallback_flat_minor": "500", "pickup": [rate("store", "pickup", 0)],
+        "hidden_ids": ["standard", "store"], "selected_id": "store" }));
+    assert_eq!(all["shipping"]["covered"], false);
+    assert_eq!(all["shipping"]["options"], json!([]));
+    let zones = json!([
+        zone("domestic", &["CA"], &[], vec![rate("local", "flat", 500)]),
+        zone("world", &["*"], &[], vec![rate("other", "flat", 950)])
+    ]);
+    let out = price(json!({ "zones": zones, "selected_id": "local", "hidden_ids": ["local"] }));
+    assert_eq!(out["shipping"]["covered"], false);
+    assert_eq!(out["shipping"]["selected_id"], json!(null));
+}
+
+#[test]
 fn without_zones_one_flat_rate_covers_every_destination() {
     let out = shipped(vec![line("a", 1, 1000)], json!({ "fallback_flat_minor": "500" }), "FR", None);
     assert_eq!(minor(&out["shipping_minor"]), 500);
@@ -219,11 +338,58 @@ fn the_most_specific_zone_wins_and_regions_are_matched() {
 }
 
 #[test]
+fn the_same_regional_zone_prices_rival_offers_and_the_discounted_cart() {
+    let ship = json!({ "id": "ship", "method": "code", "code": "SHIP", "kind": "free_shipping", "class": "shipping" });
+    let mut r = request(vec![line("a", 1, 1100)], &["SAVE", "SHIP"], vec![fixed("SAVE", 200, "USD"), ship]);
+    let mut small = rate("small", "price", 700);
+    small["max_subtotal_minor"] = json!("999");
+    let mut large = rate("large", "price", 100);
+    large["min_subtotal_minor"] = json!("1000");
+    r["destination"] = json!({ "country": "us", "region": "US-ca" });
+    r["shipping"] = json!({ "zones": [
+        zone("country", &["US"], &[], vec![rate("default", "flat", 950)]),
+        zone("west", &["US"], &["or", "ca"], vec![small, large]),
+    ]});
+
+    let out = ok(&r);
+    assert_eq!(minor(&out["discount_minor"]), 200, "the order discount beats waiving a 100 rate");
+    assert_eq!(out["shipping"]["selected_id"], "small");
+    assert_eq!(minor(&out["shipping_minor"]), 700, "the discounted subtotal is 900");
+
+    r["shipping"]["zones"][1]["rates"][1]["amount_minor"] = json!("300");
+    let out = ok(&r);
+    assert_eq!(minor(&out["discount_minor"]), 0, "waiving a 300 rate beats the order discount");
+    assert_eq!(out["shipping"]["selected_id"], "large");
+    assert_eq!(minor(&out["shipping_discount_minor"]), 300);
+}
+
+#[test]
 fn a_destination_no_zone_covers_has_no_rates() {
     let cfg = json!({ "zones": [zone("us", &["US"], &[], vec![rate("n", "flat", 900)])] });
     let out = shipped(vec![line("a", 1, 1000)], cfg, "DE", None);
     assert_eq!(out["shipping"]["covered"], false);
     assert_eq!(minor(&out["shipping_minor"]), 0);
+}
+
+#[test]
+fn shipping_counts_gift_cards_and_excluded_lines_and_credits_the_first_covering_offer() {
+    let ship = |id: &str, quantity: i64, cap: i64| json!({
+        "id": id, "class": "shipping", "kind": "free_shipping", "method": "automatic",
+        "minimum_subtotal_minor": "700", "minimum_quantity": quantity, "max_shipping_minor": cap.to_string(),
+        "combines_with": { "order": true, "shipping": true }
+    });
+    let lines = vec![line("a", 1, 1000), gift_card_line("gift", 1, 300), non_discountable_line("other", 1, 400)];
+    let offers = vec![percent("FREE", 10000), ship("a", 3, 900), ship("b", 2, 500), ship("c", 2, 700)];
+    let mut r = request(lines, &["FREE"], offers);
+    r["destination"] = json!({ "country": "US" });
+    let rates = vec![rate("a", "flat", 500), rate("b", "flat", 700), rate("c", "flat", 800)];
+    r["shipping"] = json!({ "zones": [zone("us", &["US"], &[], rates)] });
+    let out = ok(&r);
+    let rates = out["shipping"]["options"].as_array().unwrap();
+    assert_eq!(rates.iter().map(|q| minor(&q["discounted_minor"])).collect::<Vec<_>>(), [0, 0, 800]);
+    assert_eq!(out["discounts"][1]["reason"], "DISCOUNT_QUANTITY_NOT_IN_RANGE");
+    assert_eq!(minor(&out["discounts"][2]["shipping_amount_minor"]), 500);
+    assert_eq!(minor(&out["discounts"][3]["shipping_amount_minor"]), 0);
 }
 
 #[test]
@@ -282,6 +448,74 @@ fn local_pickup_is_offered_without_a_zone_and_nothing_ships_when_nothing_needs_i
     let out = shipped(vec![digital], cfg, "US", None);
     assert_eq!(out["shipping"]["required"], false);
     assert_eq!(minor(&out["shipping_minor"]), 0);
+}
+
+#[test]
+fn an_explicit_rate_controls_shipping_discounts_and_gift_card_tender_only_while_offered() {
+    let d = json!({ "id": "fs", "method": "code", "code": "FREE", "kind": "free_shipping", "class": "shipping",
+        "max_shipping_minor": "500", "combines_with": { "product": true, "order": true } });
+    let mut r = request(vec![line("a", 1, 3000)], &["FREE"], vec![d]);
+    r["destination"] = json!({ "country": "CA" });
+    r["shipping"] = json!({
+        "selected_id": "overnight",
+        "zones": [zone("z", &["CA"], &[], vec![rate("ground", "flat", 500), rate("overnight", "flat", 1500)])],
+        "pickup": [rate("store", "pickup", 0)]
+    });
+    r["gift_cards"] = json!([{ "id": "gift", "balance_minor": "4000" }]);
+    let chosen = ok(&r);
+    assert_eq!(chosen["shipping"]["selected_id"], "overnight");
+    assert_eq!(minor(&chosen["shipping_minor"]), 1500);
+    assert_eq!(minor(&chosen["shipping_discount_minor"]), 0);
+    assert_eq!(minor(&chosen["payable_minor"]), 500);
+    r["shipping"]["selected_id"] = json!("store");
+    assert_eq!(ok(&r)["shipping"]["selected_id"], "store");
+    r["shipping"]["selected_id"] = json!("overnight");
+    r["shipping"]["zones"][0]["rates"][1]["min_subtotal_minor"] = json!("4000");
+    let changed = ok(&r);
+    assert_eq!(changed["shipping"]["selected_id"], "ground");
+    assert_eq!(minor(&changed["shipping_discount_minor"]), 500);
+    assert_eq!(minor(&changed["payable_minor"]), 0);
+    r["destination"] = json!(null);
+    assert_eq!(ok(&r)["shipping"]["selected_id"], "store");
+    r["shipping"]["pickup"] = json!([]);
+    assert_eq!(ok(&r)["shipping"]["covered"], false);
+}
+
+#[test]
+fn capped_shipping_must_not_displace_a_coupon_when_the_selected_rate_is_too_expensive() {
+    let ship = json!({ "id": "fs", "method": "code", "code": "SHIP", "kind": "free_shipping",
+        "class": "shipping", "max_shipping_minor": "1000", "combines_with": {} });
+    let mut r = request(vec![line("a", 1, 10000)], &["SHIP", "SAVE"], vec![ship, fixed("SAVE", 700, "USD")]);
+    r["destination"] = json!({ "country": "US" });
+    r["shipping"] = json!({ "selected_id": "rush",
+        "zones": [zone("us", &["US"], &[], vec![rate("ground", "flat", 400), rate("rush", "flat", 2000)])] });
+    let out = ok(&r);
+    assert_eq!(minor(&out["discount_minor"]), 700);
+    assert_eq!(out["discounts"][0]["applicable"], false);
+    assert_eq!(minor(&out["total_minor"]), 11300);
+    r["discounts"][0]["max_shipping_minor"] = json!("2000");
+    let covered = ok(&r);
+    assert_eq!(minor(&covered["discount_minor"]), 0);
+    assert_eq!(minor(&covered["shipping_discount_minor"]), 2000);
+    assert_eq!(minor(&covered["total_minor"]), 10000);
+}
+
+#[test]
+fn shipping_eligibility_is_checked_after_the_order_discount_changes_the_rate() {
+    let ship = json!({ "id": "fs", "method": "automatic", "kind": "free_shipping",
+        "class": "shipping", "max_shipping_minor": "500", "combines_with": { "order": true } });
+    let mut r = request(vec![line("a", 1, 10000)], &["SAVE"], vec![ship, fixed("SAVE", 700, "USD")]);
+    r["destination"] = json!({ "country": "US" });
+    let mut ground = rate("ground", "flat", 400);
+    ground["free_over_minor"] = json!("9500");
+    r["shipping"] = json!({ "selected_id": "ground", "zones": [zone("us", &["US"], &[], vec![ground])] });
+    let out = ok(&r);
+    assert_eq!(minor(&out["shipping_discount_minor"]), 400);
+    assert_eq!(minor(&out["total_minor"]), 9300);
+    r["shipping"]["zones"][0]["rates"][0]["amount_minor"] = json!("600");
+    let expensive = ok(&r);
+    assert_eq!(expensive["discounts"][1]["applicable"], false);
+    assert_eq!(minor(&expensive["total_minor"]), 9900);
 }
 
 #[test]
@@ -561,4 +795,30 @@ fn non_discountable_lines_are_excluded_from_all_built_in_discounts() {
     assert_eq!(out["discounts"][1]["applicable"], false);
     assert_eq!(out["discounts"][1]["reason"], "DISCOUNT_PURCHASE_NOT_IN_RANGE");
     assert_eq!(minor(&out["shipping_discount_minor"]), 0);
+}
+
+#[test]
+fn compact_cart_frames_errors_and_responses_larger_or_smaller_than_the_request() {
+    let mut req = request(vec![line("a", 1, 500)], &[], vec![]);
+    let small = serde_json::to_vec(&req).unwrap();
+    req["extra"] = json!("x".repeat(4096));
+    let large = serde_json::to_vec(&req).unwrap();
+    let call = |input: &[u8]| {
+        // Supply exactly the allocation the ABI takes ownership of, then free only the response.
+        let ptr = pricing::alloc(input.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(input.as_ptr(), ptr, input.len());
+            let response = pricing::price_cart(ptr, input.len());
+            let size = response.cast::<u32>().read_unaligned().to_le() as usize;
+            let body = std::slice::from_raw_parts(response.add(4), size).to_vec();
+            pricing::dealloc(response, 4 + size);
+            body
+        }
+    };
+    let body = call(&small);
+    assert!(body.len() > small.len() && body.len() < large.len());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()[1], "USD");
+    let error: serde_json::Value = serde_json::from_slice(&call(&[])).unwrap();
+    assert_eq!(error["error"]["code"], "INVALID_REQUEST");
+    assert_eq!(call(&large), body);
 }

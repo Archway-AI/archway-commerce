@@ -137,10 +137,11 @@ describe("cart delivery groups and shopper picks", () => {
     assert.equal(singleStale[0].chargedId, "r-std");
     assert.equal(pickedShippingMinor(single, { [ONE_GROUP]: "r-gone" }), null);
 
-    const singlePicked = cartDeliveryGroups("tok-1", single, { [ONE_GROUP]: "r-exp" });
+    const singleWithPick = priceCart([tee], [], "USD", context({ deliverySelection: { [ONE_GROUP]: "r-exp" } }));
+    const singlePicked = cartDeliveryGroups("tok-1", singleWithPick, { [ONE_GROUP]: "r-exp" });
     assert.equal(singlePicked[0].selectedId, "r-exp");
     assert.equal(singlePicked[0].chargedId, "r-exp");
-    assert.equal(pickedShippingMinor(single, { [ONE_GROUP]: "r-exp" }), 2500n);
+    assert.equal(pickedShippingMinor(singleWithPick, { [ONE_GROUP]: "r-exp" }), 2500n);
 
     const multi = priceCart([tee, mug], [], "USD", context());
     const multiDefault = cartDeliveryGroups("tok-2", multi, null);

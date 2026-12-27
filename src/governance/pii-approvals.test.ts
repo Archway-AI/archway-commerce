@@ -37,8 +37,8 @@ describe("approvals echo only what an agent may read", () => {
     const text = await res.text();
     return { status: res.status, text, json: (() => { try { return JSON.parse(text); } catch { return undefined; } })() as Json };
   };
-  // One planted request per action is more than a list's 200 rows, so they are split over two statuses and each status is listed on its own.
-  const PLANTED_STATUSES = ["executed", "rejected"] as const;
+  // One planted request per action is more than a list's 200 rows, so they are split across statuses and each status is listed on its own.
+  const PLANTED_STATUSES = ["executed", "rejected", "failed", "expired"] as const;
   const listed = async (key: string) => {
     const pages = await Promise.all(PLANTED_STATUSES.map((status) => as(key, "GET", `/approvals?status=${status}`)));
     for (const page of pages) { assert.equal(page.status, 200); assert.ok(page.json.approvals.length < 200, "a list holds every planted row of its status"); }
@@ -73,7 +73,7 @@ describe("approvals echo only what an agent may read", () => {
       const id = crypto.randomUUID();
       await w.db.insert(govRequests).values({
         orgId: w.shop.orgId, id, action, params, paramsSha256: id, movesMoney: false, level: 1, requester: { id: "k", kind: "agent", display: "Bot" }, requesterId: "k",
-        idempotencyKey: `canary-${id}`, status: PLANTED_STATUSES[i % 2], executor: "commerce", approval: "person", approverId: "p", decisionNote: NOTE, reason: REASON,
+        idempotencyKey: `canary-${id}`, status: PLANTED_STATUSES[i % PLANTED_STATUSES.length], executor: "commerce", approval: "person", approverId: "p", decisionNote: NOTE, reason: REASON,
         outcome: { ok: true }, expiresAt: new Date(Date.now() + 3_600_000),
       });
       planted.push({ id, action, canaries, params });

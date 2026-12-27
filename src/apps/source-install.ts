@@ -1,7 +1,7 @@
 // Transactional inspect, SHA-pinned install, and capability-diff upgrade for `archway.app.v1`
 // GitHub-repo & HTTPS source apps in Archway Commerce.
 import { randomUUIDv7 } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { UserError, WriteError } from "../admin/input.ts";
 import type { CheckoutBlock } from "../checkout/blocks.ts";
@@ -18,7 +18,8 @@ import {
 } from "../db/schema.ts";
 import { createSubscription, deleteSubscription, type EventsConfig } from "../events/webhooks.ts";
 import { gid } from "../format.ts";
-import { functionEvent, setFunctionEnabled } from "../functions/store.ts";
+import { assertCustomizationCapacity, FUNCTION_PUBLIC_COLUMNS, functionEvent, lockFunctionActivation, ordinaryFunction, setFunctionEnabled } from "../functions/store.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
 import { PIXEL_LIMIT } from "../pixels/custom.ts";
 import { readCheckoutBlocks, saveCheckoutBlocks } from "../shop/checkout-blocks.ts";
 import { cancelShopRedact, syncCompliance, type ComplianceUrls } from "./compliance.ts";
@@ -141,8 +142,24 @@ async function reconcileAppFunctions(
   opts: { enableFunctions?: boolean },
 ): Promise<void> {
   const desired = resolved.artifacts.functions;
+  if (desired.some(fn => fn.target === CART_TRANSFORM_TARGET)) {
+    throw new UserError(422, "Cart transforms require a standalone deployment and cartTransformCreate.", { field: "functions", code: "INVALID" });
+  }
+  if (desired.some(fn => fn.target === VALIDATION_TARGET)) {
+    throw new UserError(422, "Cart validations require an explicit deployment and validationCreate.", { field: "functions", code: "INVALID" });
+  }
+  if (desired.some(fn => fn.target === DELIVERY_OPTIONS_TRANSFORM_TARGET)) {
+    throw new UserError(422, "App delivery customizations require an explicit deployment and deliveryCustomizationCreate.", { field: "functions", code: "INVALID" });
+  }
+  if (desired.some(fn => fn.target === PAYMENT_METHODS_TRANSFORM_TARGET)) {
+    throw new UserError(422, "App payment customizations require an explicit deployment and paymentCustomizationCreate.", { field: "functions", code: "INVALID" });
+  }
   const desiredHandles = new Set(desired.map((f) => f.handle));
 
+  // Lock in the same order as /functions/enable when an upgrade can add active rules.
+  if (opts.enableFunctions || desired.some(fn => fn.target === PAYMENT_CUSTOMIZATION_TARGET || fn.target === DELIVERY_CUSTOMIZATION_TARGET)) {
+    await lockFunctionActivation(tx, orgId);
+  }
   const existingOwned = await tx
     .select({
       id: shopFunctions.id,
@@ -158,7 +175,9 @@ async function reconcileAppFunctions(
       discountClasses: shopFunctions.discountClasses,
     })
     .from(shopFunctions)
-    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId)));
+    // Explicit deployments share the owner but are outside the source manifest.
+    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId), ordinaryFunction()))
+    .for("no key update");
 
   const ownedByHandle = new Map(existingOwned.map((r) => [r.handle, r]));
   const now = new Date();
@@ -177,13 +196,26 @@ async function reconcileAppFunctions(
     }
   }
 
-  for (const fn of desired) {
+  // A pair of enabled handles can trade payment and delivery slots at both limits.
+  // Check the net change per target under the shop lock, then apply every inherited
+  // activation before any optional enable that does its own quota check.
+  const inherited = desired.filter(fn => ownedByHandle.get(fn.handle)?.enabled);
+  for (const target of [PAYMENT_CUSTOMIZATION_TARGET, DELIVERY_CUSTOMIZATION_TARGET] as const) {
+    const before = inherited.filter(fn => ownedByHandle.get(fn.handle)?.target === target).length;
+    const after = inherited.filter(fn => fn.target === target).length;
+    if (after > before) await assertCustomizationCapacity(tx, orgId, target, after - before);
+  }
+
+  const ordered = [...inherited, ...desired.filter(fn => !ownedByHandle.get(fn.handle)?.enabled)];
+  for (const fn of ordered) {
     const owned = ownedByHandle.get(fn.handle);
     if (owned) {
       const [updated] = await tx
         .update(shopFunctions)
         .set({
           title: fn.title,
+          description: fn.description ?? null,
+          ui: fn.ui,
           apiType: fn.apiType,
           apiVersion: fn.apiVersion,
           target: fn.target,
@@ -201,31 +233,7 @@ async function reconcileAppFunctions(
           version: owned.version + 1,
         })
         .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.id, owned.id)))
-        .returning({
-          orgId: shopFunctions.orgId,
-          id: shopFunctions.id,
-          handle: shopFunctions.handle,
-          title: shopFunctions.title,
-          apiType: shopFunctions.apiType,
-          apiVersion: shopFunctions.apiVersion,
-          target: shopFunctions.target,
-          exportName: shopFunctions.exportName,
-          inputQuery: shopFunctions.inputQuery,
-          wasmSha256: shopFunctions.wasmSha256,
-          wasmSizeBytes: shopFunctions.wasmSizeBytes,
-          discountClasses: shopFunctions.discountClasses,
-          combinesWithProduct: shopFunctions.combinesWithProduct,
-          combinesWithOrder: shopFunctions.combinesWithOrder,
-          combinesWithShipping: shopFunctions.combinesWithShipping,
-          configuration: shopFunctions.configuration,
-          enabled: shopFunctions.enabled,
-          startsAt: shopFunctions.startsAt,
-          endsAt: shopFunctions.endsAt,
-          createdAt: shopFunctions.createdAt,
-          updatedAt: shopFunctions.updatedAt,
-          version: shopFunctions.version,
-          appId: shopFunctions.appId,
-        });
+        .returning(FUNCTION_PUBLIC_COLUMNS);
       await queue(tx, orgId, "functions/update", functionEvent(updated));
       if (opts.enableFunctions && !updated.enabled) {
         await setFunctionEnabled(tx, orgId, updated.id, updated.version, true);
@@ -233,11 +241,12 @@ async function reconcileAppFunctions(
       continue;
     }
 
-    // Refuse colliding with another app's or merchant's function handle.
+    // An ordinary handle is shop-wide. A transform reserves its handle only for the deploying app.
     const [collision] = await tx
       .select({ id: shopFunctions.id })
       .from(shopFunctions)
-      .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.handle, fn.handle)));
+      .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.handle, fn.handle),
+        or(ordinaryFunction(), eq(shopFunctions.appId, appId))));
     if (collision) {
       throw new WriteError(409, `Function handle "${fn.handle}" is already used by another function in this shop`, [
         { field: ["functions"], message: `Function handle "${fn.handle}" is already taken`, code: "TAKEN" },
@@ -252,6 +261,8 @@ async function reconcileAppFunctions(
         appId,
         handle: fn.handle,
         title: fn.title,
+        description: fn.description ?? null,
+        ui: fn.ui,
         apiType: fn.apiType,
         apiVersion: fn.apiVersion,
         target: fn.target,
@@ -270,31 +281,7 @@ async function reconcileAppFunctions(
         enabled: false,
         version: 1,
       })
-      .returning({
-        orgId: shopFunctions.orgId,
-        id: shopFunctions.id,
-        handle: shopFunctions.handle,
-        title: shopFunctions.title,
-        apiType: shopFunctions.apiType,
-        apiVersion: shopFunctions.apiVersion,
-        target: shopFunctions.target,
-        exportName: shopFunctions.exportName,
-        inputQuery: shopFunctions.inputQuery,
-        wasmSha256: shopFunctions.wasmSha256,
-        wasmSizeBytes: shopFunctions.wasmSizeBytes,
-        discountClasses: shopFunctions.discountClasses,
-        combinesWithProduct: shopFunctions.combinesWithProduct,
-        combinesWithOrder: shopFunctions.combinesWithOrder,
-        combinesWithShipping: shopFunctions.combinesWithShipping,
-        configuration: shopFunctions.configuration,
-        enabled: shopFunctions.enabled,
-        startsAt: shopFunctions.startsAt,
-        endsAt: shopFunctions.endsAt,
-        createdAt: shopFunctions.createdAt,
-        updatedAt: shopFunctions.updatedAt,
-        version: shopFunctions.version,
-        appId: shopFunctions.appId,
-      });
+      .returning(FUNCTION_PUBLIC_COLUMNS);
     await queue(tx, orgId, "functions/update", functionEvent(inserted));
     if (opts.enableFunctions) {
       await setFunctionEnabled(tx, orgId, inserted.id, inserted.version, true);

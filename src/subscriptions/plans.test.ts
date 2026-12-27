@@ -17,6 +17,7 @@ import type { Json, World } from "./test-support.ts";
 const ACTION_NAMES = [
   "cm.selling_plan_group.create", "cm.selling_plan_group.update", "cm.selling_plan_group.delete",
   "cm.subscription.cancel", "cm.subscription.pause", "cm.subscription.resume", "cm.subscription.skip",
+  "cm.subscription.fail", "cm.subscription.select_delivery",
 ] as const;
 
 test("every subscription action is registered, moves no money, has a rule, and an executor with or without Stripe", () => {

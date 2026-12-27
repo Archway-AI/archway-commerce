@@ -33,7 +33,7 @@ export const translationExecutors = (write: Write): Executors => ({
   }),
   "cm.translation.delete": write(200, (tx, orgId, p) => {
     const t = targetOf(p);
-    return removeTranslations(tx, orgId, t.resourceType, t.resourceId, removeInput(object(p.body ?? {}, "body")));
+    return removeTranslations(tx, orgId, t.resourceType, t.resourceId, removeInput(object(p.body ?? {}, "body")), p.includeRemoved === true);
   }),
 });
 

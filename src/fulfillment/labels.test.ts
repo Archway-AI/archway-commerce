@@ -2,6 +2,7 @@
 // (src/fulfillment/label-test-support.ts): quotes, purchases in each format, the fulfilment's tracking, voids, retries under the same reference, a
 // provider that took the money and did not say so, unreadable and unsafe answers, return labels, the API key's absence everywhere, and RLS.
 import assert from "node:assert/strict";
+import { returnClient } from "../admin-graphql/return-test-support.ts";
 import { randomUUID, randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { sql } from "drizzle-orm";
@@ -299,6 +300,8 @@ describe("shipping labels through the admin API", () => {
         const bought = await w.ok("POST", `/returns/${ret.id}/shipping-label`, body, 201);
         assert.equal(bought.label.direction, "return");
         assert.equal(bought.label.returnId, ret.id);
+        await refused("POST", `/returns/${ret.id}/cancel`, {}, 409, "INVALID_STATE");
+        assert.equal((await row(bought.label.id)).status, "purchased");
         assert.equal(bought.label.reference, `ret:${ret.id}:1`);
         await w.ok("POST", `/returns/${ret.id}/shipping-label`, body, 201);
         const events = await w.events("shipping_labels/return_purchased");
@@ -391,6 +394,36 @@ describe("shipping labels through the admin API", () => {
     assert.equal((await w.t.pool.query("select count(*)::int as n from base.cm__shipping_labels where order_id = any($1)", [[order.id, shipped.id, returned.id]])).rows[0].n, 0);
   });
 
+  test("a requested return can send a prepaid label, and removal stops a late retry", async () => {
+    use("easypost");
+    const { order } = await fulfilled();
+    const [line] = (await w.t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [w.shop.orgId, order.id])).rows;
+    const { return: ret } = await w.ok("POST", `/orders/${order.number}/returns`, {
+      returnLineItems: [{ lineItemId: line.id, quantity: 1, returnReason: "OTHER" }],
+    }, 201);
+    assert.equal(ret.status, "REQUESTED");
+    const { label } = await w.ok("POST", `/returns/${ret.id}/shipping-label`, { carrierCode: "usps", serviceCode: "Priority" }, 201);
+    const notices = () => w.mailbox.sent.filter(m => m.to === order.email && /Return label/.test(m.subject));
+    await settleBackgroundEmails();
+    await deliverEmails(w.db, w.email);
+    assert.equal(notices().length, 1);
+    assert.ok(notices()[0].text.includes(label.labelUrl));
+    await w.ok("POST", `/returns/${ret.id}/approve`, {});
+    const result = await returnClient(() => w)(`mutation($id:ID!, $line:ID!) {
+      removeFromReturn(returnId:$id,returnLineItems:[{returnLineItemId:$line,quantity:1}]) {
+        return { status } userErrors { message }
+      }
+    }`, { id: ret.admin_graphql_api_id, line: "gid://shopify/ReturnLineItem/" + ret.returnLineItems[0].id }, "remove-after-label");
+    assert.deepEqual(result.removeFromReturn.userErrors, []);
+    assert.equal(result.removeFromReturn.return.status, "CLOSED");
+    const late = await w.t.pool.query(`insert into base.cm__outbox (org_id,id,topic,payload)
+      select org_id,gen_random_uuid(),topic,payload from base.cm__outbox
+      where org_id=$1 and topic='shipping_labels/return_purchased' and payload->>'id'=$2`, [w.shop.orgId, label.id]);
+    assert.equal(late.rowCount, 1);
+    await deliverEmails(w.db, w.email);
+    assert.equal(notices().length, 1);
+  });
+
   test("a declined return gets no prepaid label (409 RETURN_NOT_OPEN), from a rate or a carrier service, and the provider is never asked to buy", async () => {
     const account = use("shipengine");
     const { order } = await fulfilled();
@@ -439,6 +472,7 @@ describe("shipping labels through the admin API", () => {
     const returnBody = { rateId: returnRate.rateId, shipmentId: returnRate.shipmentId };
     account.state.nextPurchase = "down";
     await refused("POST", `/returns/${ret.id}/shipping-label`, returnBody, 502, "LABEL_PROVIDER_ERROR");
+    await refused("POST", `/returns/${ret.id}/cancel`, {}, 409, "INVALID_STATE");
     await w.ok("POST", `/returns/${ret.id}/close`, {});
     const [owed] = (await w.t.pool.query("select * from base.cm__shipping_labels where return_id = $1", [ret.id])).rows;
     assert.equal(owed.status, "pending");

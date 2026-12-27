@@ -8,6 +8,7 @@ import type { CommerceBraintree } from "../payments/braintree-adapter.ts";
 import { acceptedThreeDSecure, authenticationId, issuerCountry, scaCountries } from "../payments/braintree-sdk.ts";
 import { fastlaneRoot } from "../shop/fastlane-domains.ts";
 import { assetUrl } from "./asset-names.ts";
+import { braintreeMethods } from "./payment-methods.ts";
 import type { CheckoutDeps } from "./config.ts";
 
 type Checkout = typeof checkouts.$inferSelect;
@@ -55,18 +56,22 @@ export function isolatedOrigin(deps: Pick<CheckoutDeps, "challengeOrigin" | "che
 }
 
 export async function cardPolicy(db: Db, deps: CheckoutDeps, checkout: Checkout, gateway: CommerceBraintree, origin = deps.checkoutOrigin) {
-  const [market] = await db.select({ shopCountry: shops.country, buyerCountry: carts.buyerCountry })
+  const [market] = await db.select({ shopCountry: shops.country, buyerCountry: carts.buyerCountry,
+    billingAddress: carts.billingAddress, buyerEmail: carts.buyerEmail })
     .from(carts).innerJoin(shops, eq(shops.orgId, carts.orgId))
     .where(and(eq(carts.orgId, checkout.orgId), eq(carts.id, checkout.cartId),
       eq(carts.status, "checking_out"), eq(carts.version, checkout.cartVersion + 1)));
   if (!market) throw new Error("Inactive cart");
   const policy = deps.braintreeThreeDSecure ?? "off";
-  const geography = { ...market, shippingCountry: checkout.giftDeliveryAddress?.countryCode, currency: checkout.currency };
+  const { billingAddress, buyerEmail, ...countries } = market;
+  const geography = { ...countries, shippingCountry: checkout.giftDeliveryAddress?.countryCode, currency: checkout.currency,
+    ...(billingAddress && { billingCountry: billingAddress.countryCode }) };
   const required = requiresBraintreeThreeDSecure(policy, geography);
   const challengeOrigin = required && gateway.threeDSecureLinkageProven === true && gateway.verifyChallenge &&
     deps.threeDSecureSecret ? isolatedOrigin(deps, gateway.route.live, origin) : undefined;
   const blocked = required ? !challengeOrigin : policy === "off" && scaMarket(geography, false);
-  return { required, blocked, challengeOrigin, checkIssuer: policy === "sca_only" && !required };
+  return { required, blocked, challengeOrigin, shopCountry: market.shopCountry, checkIssuer: policy === "sca_only" && !required,
+    billingAddress: buyerEmail ? billingAddress : null };
 }
 
 export type CardPolicy = Awaited<ReturnType<typeof cardPolicy>>;
@@ -141,8 +146,24 @@ export function challengeDocument(origin: string, token: string, secret: string)
 
 export async function verifyInstrument(gateway: CommerceBraintree, row: Checkout, policy: CardPolicy, origin: string,
   secret: string | undefined, nonce: string, body: Record<string, unknown>) {
-  if (!policy.required && !policy.blocked && !policy.checkIssuer) return { method: body.method === "venmo" ? "venmo" as const : undefined };
+  const unrestrictedCards = !policy.required && !policy.blocked && !policy.checkIssuer;
+  const methods = row.paymentSelection?.paymentMethods;
+  if (unrestrictedCards && !methods) return { method: body.method === "venmo" ? "venmo" as const : undefined };
   const instrument = await gateway.findNonce(nonce);
+  if (methods) {
+    // A submitted wallet label is optional and untrusted. Bind the grant to the provider's nonce type.
+    const wallet = instrument?.type === "ApplePayCard" ? "apple_pay" :
+      instrument?.type === "AndroidPayCard" || instrument?.type === "GooglePayCard" ? "google_pay" : undefined;
+    if (wallet) {
+      if (unrestrictedCards && !body.method && methods.some(method =>
+        method.key === wallet && method.placements?.includes("ACCELERATED_CHECKOUT"))) return {};
+      return;
+    }
+    const method = instrument?.type === "PayPalAccount" ? "paypal" : instrument?.type === "VenmoAccount" ? "venmo"
+      : instrument?.type === "CreditCard" ? "card" : undefined;
+    if (!method || !braintreeMethods(row.currency, policy.shopCountry, policy.blocked, methods).includes(method)) return;
+    if (unrestrictedCards && method === "card" && !body.method) return {};
+  }
   if (instrument?.type === "VenmoAccount" && (!body.method || body.method === "venmo")) return { method: "venmo" as const };
   if (instrument?.type === "PayPalAccount" && (!body.method || body.method === "paypal")) return {};
   if (policy.checkIssuer && instrument?.type === "CreditCard" && !body.method && !scaCountries.has(issuerCountry(instrument) ?? "")) return {};

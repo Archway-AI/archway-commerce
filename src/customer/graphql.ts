@@ -16,11 +16,13 @@ import type { Db } from "../db/client.ts";
 import { parseGid } from "../format.ts";
 import { clientQueryError, safeGraphqlResult } from "../ops/http.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
-import { addressRowNode, customerNode, loadCustomer, loadOrder, orderDiscountsForAccount, orderLinesForAccount, orderNode, returnNode, shopCurrency, once } from "./account.ts";
+import { calculateAccountReturn, addressRowNode, customerNode, loadCustomer, loadOrder, orderDiscountsForAccount, orderLinesForAccount, orderNode, plainId, returnForAccount, returnNode, shopCurrency, once } from "./account.ts";
 import { UserError } from "../admin/input.ts";
 import { withTx } from "../db/client.ts";
+import { draftOrderForAccount } from "./draft-orders.ts";
 import { reasonOfDefinitionId } from "../returns/reasons.ts";
 import { parseRequestBody, requestReturn } from "../returns/store.ts";
+import { changeAccountMetafields } from "./account-metafields.ts";
 import type { AccountCtx } from "./account.ts";
 import { createAddress, deleteAddress, updateAddress } from "./addresses.ts";
 import type { AddressInput } from "./addresses.ts";
@@ -66,12 +68,6 @@ export const fieldResolver = (source: any, args: any, ctx: AccountCtx, info: any
 
 const userErrors = (errors: { code: string; field: string[]; message: string }[]) => errors.map((e) => ({ code: e.code, field: e.field, message: e.message }));
 
-/** An id as a storefront may hand it back: Next.js route parameters keep their percent-encoding, so `gid%3A%2F%2F...` is read as `gid://...`. */
-const plainId = (id: string): string => {
-  if (id.startsWith("gid://")) return id;
-  try { return decodeURIComponent(id); } catch { return id; }
-};
-
 const addressIdOf = (id: string): bigint | null => {
   const parsed = parseGid(plainId(id));
   return parsed?.type === "CustomerAddress" ? BigInt(parsed.id) : null;
@@ -93,7 +89,7 @@ async function setConsent(ctx: AccountCtx, state: "subscribed" | "unsubscribed")
   return { emailAddress: await emailAddress(ctx), userErrors: [] };
 }
 
-const resolvers: Record<string, Record<string, (parent: unknown, args: any, ctx: AccountCtx) => unknown>> = {
+export const customerAccountResolvers: Record<string, Record<string, (parent: unknown, args: any, ctx: AccountCtx) => unknown>> = {
   QueryRoot: {
     customer: async (_p, _a, ctx) => {
       const customer = await loadCustomer(ctx);
@@ -105,12 +101,17 @@ const resolvers: Record<string, Record<string, (parent: unknown, args: any, ctx:
       const row = await loadOrder(ctx, BigInt(parsed.id));
       return row ? orderNode(ctx, row) : null;
     },
+    draftOrder: (_p, { id }: { id: string }, ctx) => draftOrderForAccount(ctx, id),
+    return: (_p, { id }: { id: string }, ctx) => returnForAccount(ctx, id),
+    returnCalculate: (_p, { input }, ctx) => calculateAccountReturn(ctx, input),
     shop: async (_p, _a, ctx) => {
       const [shop] = await once(ctx, "shop-row", () => ctx.db.select().from(shops).where(eq(shops.orgId, ctx.principal.orgId)));
       return { __typename: "Shop", id: gid("Shop", 1), name: shop?.name ?? "", url: ctx.deps.storefrontUrl, myshopifyDomain: shop?.myshopifyDomain ?? new URL(ctx.deps.publicUrl).host, email: shop?.contactEmail ?? "", currency: await shopCurrency(ctx) };
     },
   },
   Mutation: {
+    metafieldsSet: (_p, { metafields }, ctx) => changeAccountMetafields(ctx, "set", metafields),
+    metafieldsDelete: (_p, { metafields }, ctx) => changeAccountMetafields(ctx, "delete", metafields),
     customerAddressCreate: async (_p, { address, defaultAddress }: { address: AddressInput; defaultAddress?: boolean | null }, ctx) => {
       const result = await createAddress(ctx.db, ctx.principal.orgId, ctx.principal.customerId, address ?? {}, defaultAddress === true, now(ctx), { requireZone: true });
       ctx.memo.delete("addresses");
@@ -174,18 +175,20 @@ const resolvers: Record<string, Record<string, (parent: unknown, args: any, ctx:
           },
           { allowIgnorePolicy: false, source: "customer_portal" },
         );
+        plan.accountCustomerId = ctx.principal.customerId;
         const created = await withTx(ctx.db, (tx) => requestReturn(tx, ctx.principal.orgId, plan, "customer", now(ctx)), { orgId: ctx.principal.orgId });
         const [entries, discounts] = await Promise.all([orderLinesForAccount(ctx, row), orderDiscountsForAccount(ctx, row)]);
         return { return: returnNode(row, created.return, entries, discounts), userErrors: [] };
       } catch (err) {
         if (err instanceof UserError) {
           const code = err.code === "NOT_FOUND" ? "NOT_FOUND" : "INVALID";
-          return { return: null, userErrors: [{ code, field: err.field ?? [], message: err.message }] };
+          const field = err.field?.map((key) => key === "returnLineItems" ? "requestedLineItems" : key) ?? [];
+          return { return: null, userErrors: [{ code, field, message: err.message }] };
         }
         throw err;
       }
     },
-    // Subscriptions: a customer cancels, pauses, resumes or skips their own (each one a governed action).
+    // Subscriptions: a customer cancels, pauses, resumes, skips or restores a cycle on their own subscription (each one a governed action).
     ...subscriptionMutations,
   },
   // Image.url(transform:) and transformedSrc(...) through the shop's image transform, as in the Storefront API.
@@ -207,7 +210,7 @@ export function customerAccountSchema(): Promise<GraphQLSchema> {
     const schema = extendSchema(loadCustomerAccountSchema(), parse(`
       extend enum UserErrorsCustomerAddressUserErrorsCode { ZONE_CODE_NOT_VALID }
     `));
-    for (const [typeName, fields] of Object.entries(resolvers)) {
+    for (const [typeName, fields] of Object.entries(customerAccountResolvers)) {
       const type = schema.getType(typeName);
       if (!isObjectType(type)) throw new Error(`Resolver map names ${typeName}, which is not an object type in the Customer Account schema`);
       for (const [fieldName, resolve] of Object.entries(fields)) {

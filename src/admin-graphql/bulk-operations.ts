@@ -1,20 +1,23 @@
 // Shopify 2026-10 bulk operations over Admin GraphQL: stagedUploadsCreate, bulkOperationRunQuery, bulkOperationRunMutation, bulkOperationCancel,
-// currentBulkOperation, bulkOperation and node(id). Each write is governed (cm.bulk_operation.*, cm.staged_upload.create). An app sees and cancels only
+// bulkOperations, currentBulkOperation, bulkOperation and node(id). Each write is governed (cm.bulk_operation.*, cm.staged_upload.create). An app sees and cancels only
 // its own operations; a staff or agent key, the shop's (those no app ran). The inner query or mutation is checked before anything is stored
 // (src/bulk-operations/inner.ts), and the worker runs it later as its creator (src/bulk-operations/worker.ts).
-import type { GraphQLResolveInfo } from "graphql";
-import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
-import { stagedUploads } from "../db/schema.ts";
+import { GraphQLError, type GraphQLResolveInfo } from "graphql";
+import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { bulkOperations, stagedUploads } from "../db/schema.ts";
 import type { Actor } from "../governance/port.ts";
 import { shownBody } from "../governance/run.ts";
 import { iso } from "../format.ts";
 import { checkBulkMutation, planBulkQuery } from "../bulk-operations/inner.ts";
 import {
-  bulkResultUrl, currentOperation, findOperation, isActive, operationGid, shownStatus, stagedUploadIdOf, stagedUploadPath, stagedUploadUrl,
+  bulkResultUrl, currentOperation, findOperation, isActive, operationGid, operationScope, shownStatus, stagedUploadIdOf, stagedUploadPath, stagedUploadUrl,
 } from "../bulk-operations/store.ts";
 import type { BulkOperationRow, BulkSigning, Reader } from "../bulk-operations/store.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { parseTypedGid } from "./gids.ts";
+import { legacyIdFromString, parseTypedGid } from "./gids.ts";
+import { paginateInSql, type PageArgs } from "./paging.ts";
+import { searchId } from "./search.ts";
+import { dateMatches, searchInSql } from "./sql-search.ts";
 import { runGoverned } from "./mutations.ts";
 import type { GenericUserError } from "./mutations.ts";
 
@@ -64,8 +67,50 @@ async function created(ctx: AdminGraphqlCtx, result: Parameters<typeof shownBody
   return row ? bulkOperationNode(ctx, row) : null;
 }
 
+type ListArgs = PageArgs & { query?: string | null; sortKey?: "CREATED_AT" | "COMPLETED_AT" | null };
+
+function invalidFilter(message: string): never {
+  throw new GraphQLError(message, { extensions: { code: "BAD_USER_INPUT" } });
+}
+
+function operationPage(ctx: AdminGraphqlCtx, args: ListArgs) {
+  const now = new Date();
+  const op = bulkOperations;
+  const scope = operationScope(ctx.orgId, readerOf(ctx));
+  const search = searchInSql(args.query, (field, operator, value, prefix) => {
+    if (prefix || !value) return invalidFilter("Bulk operation filters require a complete value.");
+    if (field === "created_at") {
+      return dateMatches(op.createdAt, operator, value) ?? invalidFilter("Invalid bulk operation creation date.");
+    }
+    if (field === "id") {
+      const id = legacyIdFromString(searchId(value, "BulkOperation"));
+      if (id == null) return invalidFilter("Expected a numeric bulk operation ID.");
+      return sql`${op.legacyId} ${sql.raw(operator)} ${id.toString()}::bigint`;
+    }
+    if (operator !== "=") return invalidFilter("Only created_at and id support comparisons.");
+    const normalized = value.toLowerCase();
+    if (field === "operation_type" && (normalized === "query" || normalized === "mutation")) return eq(op.type, normalized);
+    if (field === "status" && ["created", "running", "canceling", "canceled", "completed", "expired", "failed"].includes(normalized)) {
+      // Filter on the same status as the node, including the instant at which a result expires.
+      return sql`case when ${op.status} = 'completed' and ${op.urlExpiresAt} <= ${now.toISOString()}::timestamptz
+        then 'expired' else ${op.status} end = ${normalized}`;
+    }
+    return invalidFilter("Unsupported bulk operation filter or value. Use id, created_at, status or operation_type.");
+  }, () => invalidFilter("Use a named bulk operation filter."));
+  // Incomplete operations follow finished ones by default. A non-null key keeps a cursor
+  // on either side of that boundary usable in both directions.
+  const sort = args.sortKey === "COMPLETED_AT" ? sql`coalesce(${op.completedAt}, '-infinity'::timestamptz)` : op.createdAt;
+  return paginateInSql(ctx.db, op, "BulkOperation", scope, and(scope, search),
+    { columns: [sort, op.legacyId], descending: true }, args, row => bulkOperationNode(ctx, row, now), {
+      // bulkResultUrl needs presence only. The JSONL itself can be several MB per row.
+      resultFallback: sql<string | null>`case when ${op.resultFallback} is not null then '' end`,
+      partialFallback: sql<string | null>`case when ${op.partialFallback} is not null then '' end`,
+    });
+}
+
 export const bulkOperationQueryResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
   bulkOperation: (_p, { id }: { id: string }, ctx) => resolveBulkOperationNode(ctx, id),
+  bulkOperations: (_p, args: ListArgs, ctx) => operationPage(ctx, args),
   currentBulkOperation: async (_p, { type }: { type?: "QUERY" | "MUTATION" | null }, ctx) => {
     const row = await currentOperation(ctx.db, ctx.orgId, readerOf(ctx), type === "MUTATION" ? "mutation" : "query");
     return row ? bulkOperationNode(ctx, row) : null;

@@ -14,6 +14,7 @@ import { orderPayload, queueEvent } from "./common.ts";
 import { buildOrderSnapshot } from "../events/archway-v1.ts";
 import { computePaidSnapshotEligibility } from "./fulfillment-eligibility.ts";
 import { applyEditPayment, editPaymentAllocation, paymentShares } from "./edit-balance.ts";
+import { changePaymentTerms } from "./payment-terms.ts";
 import { manualAmount } from "./manual-payment.ts";
 import { orderBrief } from "./views.ts";
 import { mergeByReference, storedLineNetMinor } from "../money/tax-inclusive.ts";
@@ -92,6 +93,7 @@ export function manualPaymentExecutors(write: Write, deps: PaymentPort): Executo
       .where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
     const [paid] = await tx.update(orders).set({
       financialStatus: "paid", capturedMinor: amount, manualPaidEditMinor: editBalance,
+      ...(order.manualPaymentTerms && { manualPaymentTerms: { ...order.manualPaymentTerms, completedAt: now.toISOString(), updatedAt: now.toISOString() } }),
       ...(quote ? { taxCalculationId: quote.calculationId, manualTaxSaleMinor: amount } : {}),
       updatedAt: now, version: sql`${orders.version} + 1`,
     }).where(where).returning();
@@ -101,6 +103,7 @@ export function manualPaymentExecutors(write: Write, deps: PaymentPort): Executo
     return paymentReceipt(paid, { id, amountMinor: amount });
   });
   return {
+    "cm.order.payment_terms": write(200, changePaymentTerms),
     "cm.order.mark_as_paid": async (ctx, params) => {
       const [order] = await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), eq(orders.id, String(params.id))));
       const quote = order ? await reducedDraftTax(ctx.db, deps, order) : null;

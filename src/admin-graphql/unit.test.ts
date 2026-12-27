@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { parse, validateSchema } from "graphql";
-import { loadAdminGraphqlSchema } from "./schema.ts";
+import { adminMutationResolvers, adminQueryResolvers, loadAdminGraphqlSchema } from "./schema.ts";
 import { actualCostOf, CostThrottle, requestedCostOf } from "./cost.ts";
 import { adminGid, derivedLegacyId, inventoryLevelGid, parseAdminGid, parseInventoryLevelGid, parseMoneyToMinor, parseTypedGid, slugifyHandle, weightToGrams } from "./gids.ts";
 import { paginate } from "./paging.ts";
@@ -20,9 +20,12 @@ describe("generated Admin GraphQL schema", () => {
     for (const required of ["shop", "products", "product", "collections", "orders", "order", "customers", "customer", "inventoryItems", "locations", "node"]) {
       assert.ok(q.includes(required), `missing query ${required}`);
     }
-    assert.equal(q.includes("draftOrders"), false, "unsupported root query must be pruned");
+    assert.ok(q.includes("draftOrders"), "draft orders are available to authorized callers");
+    assert.equal(q.includes("themes"), false, "unsupported root query must be pruned");
 
     const m = Object.keys(schema.getMutationType()!.getFields());
+    assert.deepEqual(Object.keys(adminQueryResolvers).sort(), [...q].sort());
+    assert.deepEqual(Object.keys(adminMutationResolvers).sort(), [...m].sort());
     for (const required of [
       "productCreate", "productUpdate", "productVariantsBulkUpdate", "inventorySetQuantities",
       "tagsAdd", "tagsRemove", "orderUpdate", "refundCreate", "fulfillmentCreate",

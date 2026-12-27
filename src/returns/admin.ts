@@ -20,9 +20,9 @@ import { outstandingExchangeChargeMinor, waitingExchangeChargeMinor, parseSettle
 import { loadReturnPolicy, parseReturnPolicyInput, presentReturnPolicy, serializePolicyPatch } from "./policy.ts";
 import { buyInput } from "../fulfillment/labels.ts";
 import { listReturns, loadReturn, noteOf, parseDeclineBody, parseItems, parseRequestBody, presentReturn, refundableOf, returnDetail, returnName } from "./store.ts";
-import type { ReturnDetail } from "./store.ts";
+import type { ReturnDetail, ReturnTransition } from "./store.ts";
 
-const STATUSES: readonly ReturnStatus[] = ["requested", "open", "declined", "closed"];
+const STATUSES: readonly ReturnStatus[] = ["requested", "open", "declined", "closed", "canceled"];
 
 export function registerReturnRoutes(app: Hono, kit: AdminKit): void {
   const { db, org, write, writeFor, read, id, version } = kit;
@@ -86,11 +86,22 @@ export function registerReturnRoutes(app: Hono, kit: AdminKit): void {
     const locationId = body.locationId === undefined || body.locationId === null ? null : uuid(body.locationId, "locationId");
     return { id: returnId, expectedVersion: version(c, body), returnLineItems: parseItems(body.returnLineItems), locationId };
   }));
-  app.post(`${org}/returns/:returnId/close`, write("cm.return.close", async (orgId, _body, c) => {
+  // Older staff integrations omit the version. New confirmations bind to the version the operator saw.
+  const transition = (action: ReturnTransition, from: ReturnStatus, verb: string) => write(action, async (orgId, body, c) => {
     const returnId = id(c, "returnId");
-    await returnIn(orgId, returnId, ["open"], "closed");
-    return { id: returnId };
-  }, { action: "cm.return.close", matches: (stored, _body, c) => stored.id === c.req.param("returnId") }));
+    const ret = await returnIn(orgId, returnId, [from], verb);
+    const supplied = body.expectedVersion !== undefined || c.req.query("expectedVersion") !== undefined;
+    const expectedVersion = supplied ? version(c, body) : ret.version;
+    if (expectedVersion !== ret.version) throw new UserError(409, "Version conflict. This return changed. Read it again.", { field: "expectedVersion" });
+    return { id: returnId, expectedVersion };
+  }, {
+    action,
+    matches: (stored, body, c) => stored.id === c.req.param("returnId") &&
+      ((body.expectedVersion === undefined && c.req.query("expectedVersion") === undefined) || stored.expectedVersion === version(c, body)),
+  });
+  app.post(`${org}/returns/:returnId/close`, transition("cm.return.close", "open", "closed"));
+  app.post(`${org}/returns/:returnId/cancel`, transition("cm.return.cancel", "open", "canceled"));
+  app.post(`${org}/returns/:returnId/reopen`, transition("cm.return.reopen", "closed", "reopened"));
   app.post(`${org}/returns/:returnId/shipping-label`, write("cm.shipping_label.buy", async (orgId, body, c) => {
     const returnId = id(c, "returnId");
     // The return's status is checked by the purchase (src/fulfillment/labels.ts): a requested or open return gets new postage (else 409
@@ -168,8 +179,8 @@ export function registerReturnRoutes(app: Hono, kit: AdminKit): void {
       const reason = noteOf(body.reason, "reason") ?? `Exchange refund · Return ${returnName(d.order, d.ret)}`;
       const asked = { idOrNumber: d.order.id, amountMinor: Number(amount), reason, returnId: d.ret.id };
       try {
-        await checkRefund(db, orgId, asked);
         await refuseReplacementCard(db, orgId, asked, mayReadPersonalData(credentialOf(c)));
+        await checkRefund(db, orgId, asked);
       } catch (error) {
         if (error instanceof RefundError) throw new UserError(error.status === 502 ? 409 : error.status, error.message, error.status === 403 ? { code: "ACCESS_DENIED" } : {});
         throw error;
@@ -210,8 +221,8 @@ export function registerReturnRoutes(app: Hono, kit: AdminKit): void {
     if (reason.length > 500) throw new UserError(400, "reason may be at most 500 characters");
     const asked = { idOrNumber: d.order.id, amountMinor: Number(amount), reason, returnId: d.ret.id };
     try {
-      await checkRefund(db, orgId, asked);
       await refuseReplacementCard(db, orgId, asked, mayReadPersonalData(credentialOf(c)));
+      await checkRefund(db, orgId, asked);
     } catch (error) {
       if (error instanceof RefundError) throw new UserError(error.status === 502 ? 409 : error.status, error.message, error.status === 403 ? { code: "ACCESS_DENIED" } : {});
       throw error;

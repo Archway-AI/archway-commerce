@@ -240,7 +240,7 @@ function mapDetail(r: RawRow, allowPii: boolean, classification: Classification)
  * are all completed with no close request, no abandoned outbox event, no recovery governance request, and no stripe
  * recovery provider event can never receive a non-null `recovery_status` in `classified`.
  */
-function listedCte(orgId: string, checkoutId?: string) {
+export function abandonedCheckoutCte(orgId: string, checkoutId?: string) {
   const candidates = checkoutId
     ? sql`
       select c.cart_id
@@ -420,7 +420,7 @@ function listedCte(orgId: string, checkoutId?: string) {
 }
 
 /** What `q` matches: ids and the checkout number, the recovered order's number, line titles and SKUs, and (for a personal-data reader, on a customer who is not erased) the buyer's email and name. */
-function searchSql(q: string, allowPii: boolean) {
+export function abandonedCheckoutSearch(q: string, allowPii: boolean) {
   const needle = q.toLowerCase();
   const orderNeedle = needle.replace(/^#/, "");
   const has = (text: SQL) => sql`position(${needle} in lower(${text})) > 0`;
@@ -484,7 +484,7 @@ export async function listAbandonedCheckouts(db: Queryable, orgId: string, c: Co
   const isBlockedExpr = sql`(l.email_status = 'failed' or nullif(btrim(coalesce(l.ops_blocked_reason, '')), '') is not null)`;
 
   const { rows } = await db.execute<ListRow>(sql`
-    ${listedCte(orgId)},
+    ${abandonedCheckoutCte(orgId)},
     page as (
       select * from listed l
       where true
@@ -493,7 +493,7 @@ export async function listAbandonedCheckouts(db: Queryable, orgId: string, c: Co
         ${recoveryFilter ? sql`and l.recovery_status = ${recoveryFilter}` : sql``}
         ${emailFilter ? sql`and l.email_status = ${emailFilter}` : sql``}
         ${checkoutFilter ? sql`and l.checkout_status = ${checkoutFilter}` : sql``}
-        ${q ? sql`and ${searchSql(q, allowPii)}` : sql``}
+        ${q ? sql`and ${abandonedCheckoutSearch(q, allowPii)}` : sql``}
         ${after ? sql`and (l.activity_us, l.checkout_id) < (${after.activityUs}::bigint, ${after.checkoutId}::uuid)` : sql``}
       order by l.activity_us desc, l.checkout_id desc
       limit ${limit + 1}
@@ -532,7 +532,7 @@ export async function listAbandonedCheckouts(db: Queryable, orgId: string, c: Co
 
 export async function readAbandonedCheckout(db: Queryable, orgId: string, checkoutId: string, c: Context) {
   const allowPii = mayReadPersonalData(credentialOf(c));
-  const { rows } = await db.execute<RawRow>(sql`${listedCte(orgId, checkoutId)} select * from listed`);
+  const { rows } = await db.execute<RawRow>(sql`${abandonedCheckoutCte(orgId, checkoutId)} select * from listed`);
   const row = rows[0];
   if (!row) throw new WriteError(404, "Abandoned checkout not found");
   return { abandonedCheckout: mapDetail(row, allowPii, classificationOf(row)) };

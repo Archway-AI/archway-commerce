@@ -5,12 +5,13 @@ import { createCatalogPort } from "../catalog/port.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
 import { gid, iso, money as formatMoney } from "../format.ts";
 import { allocateByWeight } from "../money/allocate.ts";
-import { sumMinor } from "../money/money.ts";
+import { multiplyMinor, sumMinor } from "../money/money.ts";
 import { checkoutChargeOf } from "../subscriptions/checkout.ts";
 import { checkoutChargeOf as depositOf, presentTerms, termsOf } from "../subscriptions/deferred.ts";
 import { allocationNode } from "../subscriptions/storefront.ts";
-import { cartGid, lineGid, readCart, writeCart, writeCartMetafields } from "./cart.ts";
-import { cartDeliveryGroups, pickedShippingMinor } from "./delivery-groups.ts";
+import { cartGid, cloneCart, deliveryAddressGid, lineGid, readCart, writeCart, writeCartMetafields } from "./cart.ts";
+import { completionAttempt, prepareCompletion, submitCompletion } from "./completion.ts";
+import { cartDeliveryGroups, ONE_GROUP, pickedShippingMinor } from "./delivery-groups.ts";
 import { cartMetafieldName, validateCartMetafields, type CartMetafieldInput } from "./metafields.ts";
 import type { CartChange, CartSnapshot, CreateInput } from "./cart.ts";
 import type { Attribute, DeliveryAddress } from "../db/schema.ts";
@@ -138,14 +139,23 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
       estimatedCost: { ...cost, amount: amountPerQuantity, compareAtAmount: compareAtAmountPerQuantity },
       discountAllocations,
       // A cart in checkout is still editable (writeCart allows it); only a paid cart is not, and that one is not served at all.
-      instructions: { canRemove: cart.status !== "completed", canUpdateQuantity: cart.status !== "completed" },
+      instructions: { canRemove: cart.status !== "completed", canUpdateQuantity: cart.status !== "completed" && !line.transform?.mergedFrom },
       merchandise,
       requiresShipping: variant.requiresShipping,
       async catalogMerchandise() {
         const products = await loadCatalogProducts();
         const product = products.find(product => product?.id === variant.productId);
         const liveVariant = product?.variants.find(item => item.id === variant.id);
-        if (liveVariant && product) return { ...liveVariant, __typename: "ProductVariant", product };
+        if (liveVariant && product) {
+          const title = line.transform?.title;
+          const image = line.transform?.imageUrl && variant.image;
+          return { ...liveVariant, __typename: "ProductVariant",
+            ...(title ? { title } : {}),
+            ...(image ? { mediaId: null } : {}),
+            ...(line.transform?.components ? { available } : {}),
+            product: { ...product, ...(title ? { title } : {}), ...(image ? { media: [{ ...image, alt: image.altText, kind: "image" }] } : {}) },
+          };
+        }
 
         // Unpublished products can still have saved cart lines that the buyer needs to see and remove.
         const image = variant.image && { ...variant.image, alt: variant.image.altText, kind: "image" };
@@ -178,20 +188,21 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
     };
     // A bundle line is the parent; its components are CartLines that point back at it, with the parent's price shared out among them by list price.
     // They are read-only: they have no id the cart accepts, so only the parent can be changed or removed.
-    const subtotals = shares(priced.subtotalMinor, variant.components.map((c) => BigInt(c.variant.priceMinor) * BigInt(c.quantity)));
-    const totals = shares(priced.lineLevelTotalMinor, variant.components.map((c) => BigInt(c.variant.priceMinor) * BigInt(c.quantity)));
+    const weights = variant.components.map(c => multiplyMinor(c.weightMinor ?? BigInt(c.variant.priceMinor), BigInt(c.quantity)));
+    const subtotals = shares(priced.subtotalMinor, weights);
+    const totals = shares(priced.lineLevelTotalMinor, weights);
     node.lineComponents = variant.components.map((component, k) => {
       const quantity = component.quantity * line.quantity;
       const perUnit = money(subtotals[k] / BigInt(quantity), currency);
       const componentCost = { amountPerQuantity: perUnit, compareAtAmountPerQuantity: null, subtotalAmount: money(subtotals[k], currency), totalAmount: money(totals[k], currency) };
       const componentMerchandise = {
         __typename: "ProductVariant", id: gid("ProductVariant", component.variant.legacyId), title: component.variant.title, sku: component.variant.sku, image: null,
-        product: component.variant.product, selectedOptions: [], price: money(market ? amountIn(market, BigInt(component.variant.priceMinor)) : BigInt(component.variant.priceMinor), currency), compareAtPrice: null, availableForSale: available,
+        product: component.variant.product, selectedOptions: [], price: money(market ? amountIn(market, BigInt(component.variant.priceMinor)) : BigInt(component.variant.priceMinor), currency), compareAtPrice: null, availableForSale: component.availableForSale ?? available,
       };
       return {
-        __typename: "CartLine", id: lineGid(cart.token, `${line.id}-component-${k}`), quantity, attributes: [] as Attribute[], cost: componentCost,
+        __typename: "CartLine", id: lineGid(cart.token, `${line.id}-component-${k}`), quantity, attributes: component.attributes ?? [] as Attribute[], cost: componentCost,
         estimatedCost: { ...componentCost, amount: perUnit, compareAtAmount: null }, discountAllocations: [],
-        instructions: { canRemove: false, canUpdateQuantity: false }, merchandise: componentMerchandise, requiresShipping: variant.requiresShipping,
+        instructions: { canRemove: false, canUpdateQuantity: false }, merchandise: componentMerchandise, requiresShipping: component.requiresShipping ?? variant.requiresShipping,
         async catalogMerchandise() {
           const products = await loadCatalogProducts();
           const product = products.find((p) => p?.id === component.variant.productId);
@@ -212,7 +223,11 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
   const groups = address && shippable.length ? cartDeliveryGroups(credentials.token, pricing, cart.selectedDeliveryOptions) : [];
   const freeShipping = applied.filter(a => a.shippingAmountMinor > 0n);
   // A free-shipping discount on a split cart is shared among its groups in proportion to the rate each was charged.
-  const weights = groups.length > 1 ? groups.map(g => g.options.find(o => o.id === g.chargedId)?.amountMinor ?? 0n) : [1n];
+  const weights = groups.length > 1 ? groups.map(g => {
+    // An alternative covering the whole order shows its discounted price. Allocate against the original rate.
+    const options = g.key === ONE_GROUP ? pricing.engine.shipping.options : g.options;
+    return options.find(o => o.id === g.chargedId)?.amountMinor ?? 0n;
+  }) : [1n];
   const deliveryGroups = groups.map((group, index) => {
     const options = group.options.map(option => ({
       __typename: "CartDeliveryOption",
@@ -228,11 +243,14 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
       deliveryOptions: options,
       selectedDeliveryOption: options.find(option => option.handle === group.selectedId) ?? null,
       cartLines: group.lineIds ? shippable.filter(node => group.lineIds!.includes(lineIdOf.get(node)!)) : shippable,
-      discountAllocations: freeShipping.map(a => allocate(a.key, money(allocateByWeight(a.shippingAmountMinor, weights)[index], currency))),
+      discountAllocations: freeShipping.flatMap(a => {
+        const amount = allocateByWeight(a.shippingAmountMinor, weights)[index];
+        return amount > 0n ? [allocate(a.key, money(amount, currency))] : [];
+      }),
     };
   });
   const deliveryAddresses = address ? [{
-    __typename: "CartSelectableAddress", id: `gid://shopify/CartSelectableAddress/${credentials.token}`, selected: true, oneTimeUse: false,
+    __typename: "CartSelectableAddress", id: deliveryAddressGid(cart), selected: true, oneTimeUse: false,
     address: { __typename: "CartDeliveryAddress", ...cartDeliveryAddress(address) },
   }] : [];
 
@@ -299,20 +317,21 @@ type PageArgs = { first?: number | null; last?: number | null; after?: string | 
 const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
 const countryName = (code: string) => { try { return regionNames.of(code) ?? code; } catch { return code; } };
 
-/** A stored delivery address as Shopify's MailingAddress. Only fields the buyer gave are filled; the rest are null. */
-const mailingAddress = (address: DeliveryAddress) => ({
-  address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null, company: address.company ?? null,
-  firstName: address.firstName ?? null, lastName: address.lastName ?? null, phone: address.phone ?? null, zip: address.zip ?? null,
-  country: countryName(address.countryCode), countryCode: address.countryCode, countryCodeV2: address.countryCode,
-  province: address.provinceCode ?? null, provinceCode: address.provinceCode ?? null,
-  name: [address.firstName, address.lastName].filter(Boolean).join(" ") || null, formatted: [], formattedArea: null, latitude: null, longitude: null,
-});
+function cartDeliveryAddress(address: DeliveryAddress) {
+  const name = [address.firstName, address.lastName].filter(Boolean).join(" ") || null;
+  const country = countryName(address.countryCode);
+  const locality = [address.city, [address.provinceCode, address.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+  return {
+    ...address, name, latitude: null, longitude: null,
+    formattedArea: [address.city, address.provinceCode, country].filter(Boolean).join(", "),
+    formatted: (args: { withCompany?: boolean | null; withName?: boolean | null }) => [
+      args.withName ? name : null, args.withCompany === false ? null : address.company, address.address1, address.address2, locality, country,
+    ].filter(Boolean),
+  };
+}
 
-const cartDeliveryAddress = (address: DeliveryAddress) => ({
-  address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null, company: address.company ?? null,
-  countryCode: address.countryCode, firstName: address.firstName ?? null, lastName: address.lastName ?? null, phone: address.phone ?? null,
-  provinceCode: address.provinceCode ?? null, zip: address.zip ?? null,
-  name: [address.firstName, address.lastName].filter(Boolean).join(" ") || null, formatted: [], formattedArea: null, latitude: null, longitude: null,
+const mailingAddress = (address: DeliveryAddress) => ({
+  ...cartDeliveryAddress(address), country: countryName(address.countryCode), countryCodeV2: address.countryCode, province: address.provinceCode ?? null,
 });
 
 function connection<T extends { id: string }>(items: T[], args: PageArgs, what: string) {
@@ -401,16 +420,30 @@ type Args<K extends CartChange["kind"]> = Omit<Extract<CartChange, { kind: K }>,
 
 export const cartResolvers = {
   QueryRoot: {
+    cartCompletionAttempt: (_parent, { attemptId }: { attemptId: string }, ctx) => completionAttempt(ctx, attemptId),
     async cart(_parent, { id }: { id: string }, ctx) {
       const cart = await readCart(ctx, id);
       return cart && presentCart(cart, ctx);
     },
   },
   Mutation: {
+    cartPaymentUpdate: (_parent, { cartId, payment }: Args<"payment">, ctx) => mutate({ kind: "payment", payment }, ctx, cartId),
+    async cartPrepareForCompletion(_parent, { cartId }: { cartId: string }, ctx) {
+      const { result, userErrors } = await prepareCompletion(ctx, cartId);
+      return { result: result && { ...result, cart: presentCart(result.cart, ctx) }, userErrors };
+    },
+    cartSubmitForCompletion: (_parent, { cartId, attemptToken }: { cartId: string; attemptToken: string }, ctx) =>
+      submitCompletion(ctx, cartId, attemptToken),
     cartMetafieldsSet: (_parent, { metafields }: { metafields: SetInput[] }, ctx) => setCartMetafields(ctx, metafields),
     cartMetafieldDelete: (_parent, { input }: { input: { ownerId: string; key: string } }, ctx) => deleteCartMetafield(ctx, input),
     cartCreate: (_parent, { input }: { input?: CreateInput | null }, ctx) =>
       mutate({ kind: "create", input: input ?? {} }, ctx),
+    async cartClone(_parent, { cartId }: { cartId: string }, ctx) {
+      const payload = await cloneCart(ctx, cartId);
+      return { ...payload, cart: payload.cart && presentCart(payload.cart, ctx) };
+    },
+    cartRemovePersonalData: (_parent, { cartId }: { cartId: string }, ctx) =>
+      mutate({ kind: "removePersonalData" }, ctx, cartId),
     cartLinesAdd: (_parent, { cartId, lines }: Args<"add">, ctx) =>
       mutate({ kind: "add", lines }, ctx, cartId),
     cartLinesUpdate: (_parent, { cartId, lines }: Args<"update">, ctx) =>
@@ -419,6 +452,8 @@ export const cartResolvers = {
       mutate({ kind: "remove", lineIds: lineIds ?? [], viewKeys }, ctx, cartId),
     cartDiscountCodesUpdate: (_parent, { cartId, discountCodes }: Args<"discount">, ctx) =>
       mutate({ kind: "discount", discountCodes }, ctx, cartId),
+    cartBillingAddressUpdate: (_parent, { cartId, billingAddress }: Args<"billing">, ctx) =>
+      mutate({ kind: "billing", billingAddress }, ctx, cartId),
     cartBuyerIdentityUpdate: (_parent, { cartId, buyerIdentity }: Args<"buyer">, ctx) =>
       mutate({ kind: "buyer", buyerIdentity }, ctx, cartId),
     cartGiftCardCodesAdd: (_parent, { cartId, giftCardCodes }: { cartId: string; giftCardCodes: string[] }, ctx) =>
@@ -431,6 +466,14 @@ export const cartResolvers = {
       mutate({ kind: "note", note }, ctx, cartId),
     cartAttributesUpdate: (_parent, { cartId, attributes }: Args<"attributes">, ctx) =>
       mutate({ kind: "attributes", attributes }, ctx, cartId),
+    cartDeliveryAddressesAdd: (_parent, { cartId, addresses }: Args<"addressesAdd">, ctx) =>
+      mutate({ kind: "addressesAdd", addresses }, ctx, cartId),
+    cartDeliveryAddressesReplace: (_parent, { cartId, addresses }: Args<"addressesReplace">, ctx) =>
+      mutate({ kind: "addressesReplace", addresses }, ctx, cartId),
+    cartDeliveryAddressesUpdate: (_parent, { cartId, addresses }: Args<"addressesUpdate">, ctx) =>
+      mutate({ kind: "addressesUpdate", addresses }, ctx, cartId),
+    cartDeliveryAddressesRemove: (_parent, { cartId, addressIds }: Args<"addressesRemove">, ctx) =>
+      mutate({ kind: "addressesRemove", addressIds }, ctx, cartId),
     cartSelectedDeliveryOptionsUpdate: (_parent, { cartId, selectedDeliveryOptions }: Args<"deliveryOptions">, ctx) =>
       mutate({ kind: "deliveryOptions", selectedDeliveryOptions }, ctx, cartId),
   },

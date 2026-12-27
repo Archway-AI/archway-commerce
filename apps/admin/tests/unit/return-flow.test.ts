@@ -36,7 +36,7 @@ describe("the order's Return flow", () => {
 
 describe("a return's header actions", () => {
   const base = { id: "r1", status: "REQUESTED", isExchange: false, version: 1, returnLineItems: [], financialSummary: { currency: "USD" } } as unknown as ReturnView;
-  const html = (r: ReturnView) => renderToStaticMarkup(createElement(ReturnActions, { returnData: r, balanceDueMinor: "0", refundableMinor: "0" }));
+  const html = (r: ReturnView, canCancel = false) => renderToStaticMarkup(createElement(ReturnActions, { returnData: r, canCancel, balanceDueMinor: "0", refundableMinor: "0" }));
 
   it("offers approve and decline on a requested return", () => {
     const out = html(base);
@@ -50,11 +50,24 @@ describe("a return's header actions", () => {
       status: "OPEN",
       returnLineItems: [{ id: "i1", unprocessedQuantity: 1, processedQuantity: 0, restockedQuantity: 0 }],
     } as unknown as ReturnView;
-    const out = renderToStaticMarkup(createElement(ReturnActions, { returnData: open, balanceDueMinor: "0", refundableMinor: "1000" }));
+    const out = renderToStaticMarkup(createElement(ReturnActions, { returnData: open, canCancel: false, balanceDueMinor: "0", refundableMinor: "1000" }));
     expect(out).toContain("Mark received");
     expect(out).toContain("Close return");
     expect(out).toContain("Refund $10.00");
     expect(out).not.toContain("Approve return");
+    expect(out).not.toContain("Cancel return");
+  });
+
+  it("offers cancellation on eligible open returns and reopening on closed returns only", () => {
+    const open = html({ ...base, status: "OPEN" }, true);
+    expect(open).toContain('data-archway-action="cm.return.cancel"');
+    expect(open).not.toContain("Reopen return");
+    const closed = html({ ...base, status: "CLOSED" });
+    expect(closed).toContain('data-archway-action="cm.return.reopen"');
+    expect(closed).not.toContain("Cancel return");
+    for (const status of ["DECLINED", "CANCELED"] as const) {
+      expect(html({ ...base, status })).not.toContain("data-archway-action");
+    }
   });
 });
 

@@ -76,7 +76,7 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
   const listed = async (ctx: AdminGraphqlCtx, c: Context): Promise<Json[]> => {
     const topic = c.req.query("topic");
     const address = c.req.query("address");
-    const page = await call(appQueryResolvers.webhookSubscriptions, { first: 250, topics: topic ? [topic] : undefined, uri: address }, ctx);
+    const page = await call(appQueryResolvers.webhookSubscriptions, { rest: true, first: 250, topics: topic ? [topic] : undefined, uri: address }, ctx);
     return (page.edges as { node: Json }[]).map((e) => e.node);
   };
 
@@ -102,7 +102,7 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
   }));
 
   app.get("/admin/api/:version/webhooks/:id", handle(async (ctx, c) => {
-    const node = await call(appQueryResolvers.webhookSubscription, { id: one(c) }, ctx);
+    const node = await call(appQueryResolvers.webhookSubscription, { rest: true, id: one(c) }, ctx);
     return node ? c.json({ webhook: restWebhook(node, mayReadDestination(ctx), ctx.canReadPii) }) : notFound(c);
   }));
 
@@ -115,7 +115,7 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
     if ("fields" in input) sent.includeFields = input.fields;
     if ("metafield_namespaces" in input) sent.metafieldNamespaces = input.metafield_namespaces;
     if (typeof input.format === "string") sent.format = input.format.toUpperCase();
-    const current = await call(appQueryResolvers.webhookSubscription, { id: one(c) }, ctx);
+    const current = await call(appQueryResolvers.webhookSubscription, { rest: true, id: one(c) }, ctx);
     if (!current) return notFound(c);
     const out = await call(appMutationResolvers.webhookSubscriptionUpdate, { id: one(c), webhookSubscription: sent }, ctx);
     if (out.userErrors.length || !out.webhookSubscription) return c.json(unprocessable(out.userErrors), 422);
@@ -123,7 +123,7 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
   }));
 
   app.delete("/admin/api/:version/webhooks/:id", handle(async (ctx, c) => {
-    const current = await call(appQueryResolvers.webhookSubscription, { id: one(c) }, ctx);
+    const current = await call(appQueryResolvers.webhookSubscription, { rest: true, id: one(c) }, ctx);
     if (!current) return notFound(c);
     const out = await call(appMutationResolvers.webhookSubscriptionDelete, { id: one(c) }, ctx);
     if (out.userErrors.length) return c.json(unprocessable(out.userErrors), 422);

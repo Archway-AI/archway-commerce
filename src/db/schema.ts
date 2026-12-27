@@ -1,3 +1,5 @@
+import type { CheckoutPaymentSelection } from "../checkout/payment-methods.ts";
+import type { FunctionUi } from "../functions/ui.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
 // Drizzle models for the Archway Commerce tables in db/0001_core.sql (module `cm`, schema `base`).
 // The SQL migrations are authoritative; these models mirror them for typed queries, the way base-layer's
@@ -43,10 +45,13 @@ export const base = pgSchema("base");
 
 /** A smart collection's rules, as stored (src/catalog/smart-collections.ts validates and compiles them). */
 export type CollectionRuleSet = { appliedDisjunctively: boolean; rules: { column: string; relation: string; condition: string }[] };
-export type MetafieldOwnerType = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP" | "LOCATION" | "ORDER" | "CUSTOMER";
+export type MetafieldOwnerType = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP" | "LOCATION" | "ORDER" | "CUSTOMER" | "MARKET";
 export type CartMetafield = { namespace: string; key: string; type: string; value: string };
 export type MenuItemType = "ARTICLE" | "BLOG" | "CATALOG" | "COLLECTION" | "COLLECTIONS" | "CUSTOMER_ACCOUNT_PAGE" | "FRONTPAGE" | "HTTP" | "METAOBJECT" | "PAGE" | "PRODUCT" | "SEARCH" | "SHOP_POLICY";
-export type FieldDefinition = { key: string; name: string; type: string; description?: string | null; required?: boolean; validations?: unknown[] };
+export type FieldDefinition = {
+  key: string; name: string; type: string; description?: string | null; required?: boolean; validations?: unknown[];
+  capabilities?: { adminFilterable: { enabled: boolean } };
+};
 
 /** A cart, checkout or order attribute: Shopify's custom key/value pair. Stored as a jsonb array. */
 export type Attribute = { key: string; value: string };
@@ -128,6 +133,8 @@ export const shops = base.table(
     name: text("name").notNull(),
     currency: char("currency", { length: 3 }).notNull(),
     country: char("country", { length: 2 }).notNull().default("US"),
+    backupRegion: char("backup_region", { length: 2 }),
+    backupRegionVersion: integer("backup_region_version").notNull().default(1),
     storefrontTokenSha256: text("storefront_token_sha256").notNull(),
     stripeAccountId: text("stripe_account_id"),
     disabledAt: ts("disabled_at"),
@@ -211,6 +218,8 @@ export const shopPolicies = base.table(
     title: text("title").notNull(),
     handle: text("handle").notNull(),
     bodyHtml: text("body_html").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
     version: integer("version").notNull().default(1),
   },
   (t) => [
@@ -252,6 +261,17 @@ export const catalogVersionShards = base.table(
   (t) => [primaryKey({ columns: [t.orgId, t.shard] })],
 );
 
+export const taxonomyAttributes = base.table(
+  "cm__taxonomy_attributes",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: text("id").notNull(),
+    name: text("name").notNull(),
+    values: jsonb("values").$type<{ id: string; name: string }[]>().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.id] })],
+);
+
 export const taxonomyCategories = base.table(
   "cm__taxonomy_categories",
   {
@@ -259,6 +279,8 @@ export const taxonomyCategories = base.table(
     id: text("id").notNull(),
     name: text("name").notNull(),
     parentId: text("parent_id"),
+    isArchived: boolean("is_archived").notNull().default(false),
+    attributes: jsonb("attributes").$type<{ id: string; name: string; handle: string }[]>().notNull().default([]),
   },
   (t) => [
     foreignKey({ columns: [t.orgId, t.parentId], foreignColumns: [t.orgId, t.id] }),
@@ -400,6 +422,10 @@ export const variants = base.table(
     heightMm: integer("height_mm"),
     /** db/0831: the Harmonized System code for a customs declaration (4 to 12 digits, dotted groups allowed), or null. */
     hsCode: text("hs_code"),
+    countryHsCodes: jsonb("country_hs_codes").$type<Record<string, string>>().notNull().default(sql`'{}'::jsonb`),
+    provinceOfOrigin: text("province_of_origin"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
     /** db/0831: the ISO 3166 alpha-2 country the variant was made in, upper case, or null. */
     countryOfOrigin: text("country_of_origin"),
     /** db/0284: cost per item in minor units (Shopify InventoryItem.unitCost); null when not entered. */
@@ -604,6 +630,8 @@ export const locations = base.table(
 export const inventoryLevels = base.table(
   "cm__inventory_levels",
   {
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
     orgId: uuid("org_id").notNull(),
     variantId: uuid("variant_id").notNull(),
     locationId: uuid("location_id").notNull(),
@@ -687,6 +715,7 @@ export const inventoryTransfers = base.table(
     id: uuid("id").notNull(),
     number: integer("number").notNull(),
     status: text("status").$type<TransferStatus>().notNull().default("draft"),
+    readyAt: ts("ready_at"),
     originLocationId: uuid("origin_location_id").notNull(),
     destinationLocationId: uuid("destination_location_id").notNull(),
     referenceName: text("reference_name"),
@@ -733,6 +762,8 @@ export const inventoryShipments = base.table(
     orgId: uuid("org_id").notNull().references(() => orgs.id),
     id: uuid("id").notNull(),
     transferId: uuid("transfer_id").notNull(),
+    version: integer("version").notNull().default(1),
+    barcode: text("barcode"),
     status: text("status").$type<InventoryShipmentStatus>().notNull().default("DRAFT"),
     trackingNumber: text("tracking_number"),
     trackingCompany: text("tracking_company"),
@@ -746,6 +777,7 @@ export const inventoryShipments = base.table(
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
     foreignKey({ columns: [t.orgId, t.transferId], foreignColumns: [inventoryTransfers.orgId, inventoryTransfers.id] }).onDelete("cascade"),
+    uniqueIndex("cm__inventory_shipments_barcode_ux").on(t.orgId, t.barcode).where(sql`${t.barcode} is not null`),
     index("cm__inventory_shipments_transfer_ix").on(t.orgId, t.transferId, t.createdAt),
   ],
 );
@@ -868,6 +900,25 @@ export const customers = base.table(
   ],
 );
 
+export const savedSearches = base.table(
+  "cm__saved_searches",
+  {
+    id: uuid("id").primaryKey().default(sql`uuidv7()`),
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    legacyId: bigint("legacy_id", { mode: "bigint" }).generatedByDefaultAsIdentity(),
+    name: text("name").notNull(),
+    resourceType: text("resource_type").notNull(),
+    query: text("query").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    version: integer("version").notNull().default(1),
+  },
+  (t) => [
+    unique().on(t.orgId, t.legacyId),
+    index("cm__saved_searches_resource").on(t.orgId, t.resourceType, t.legacyId),
+  ],
+);
+
 export const customerSegments = base.table(
   "cm__customer_segments",
   {
@@ -898,6 +949,9 @@ export const discountCodes = base.table(
     id: uuid("id").notNull(),
     code: text("code"),
     title: text("title"),
+    tags: text("tags").array().notNull().default(sql`'{}'`),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
     method: text("method").$type<"code" | "automatic">().notNull().default("code"),
     kind: text("kind").$type<DiscountKind>().notNull(),
     class: text("class").$type<"product" | "order" | "shipping">().notNull().default("order"),
@@ -1212,6 +1266,7 @@ export const marketCountries = base.table(
     orgId: uuid("org_id").notNull().references(() => orgs.id),
     country: char("country", { length: 2 }).notNull(),
     marketId: uuid("market_id").notNull(),
+    createdAt: ts("created_at").defaultNow(),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.country] }),
@@ -1259,6 +1314,8 @@ export const exchangeRates = base.table(
 export const carts = base.table(
   "cm__carts",
   {
+    completionAttemptSha256: text("completion_attempt_sha256"),
+    freePaymentVersion: integer("free_payment_version"),
     orgId: uuid("org_id").notNull().references(() => orgs.id),
     id: uuid("id").notNull(),
     token: text("token").notNull(),
@@ -1281,6 +1338,8 @@ export const carts = base.table(
     /** Ordered gift card application keys. Migration 0627 preserves the original column name. */
     giftCardKeys: uuid("gift_card_ids").array().notNull().default(sql`'{}'`),
     useStoreCredit: boolean("use_store_credit").notNull().default(false),
+    billingAddress: jsonb("billing_address").$type<MailingAddress | null>(),
+    deliveryAddressId: uuid("delivery_address_id"),
     deliveryAddress: jsonb("delivery_address").$type<DeliveryAddress | null>(),
     status: text("status").$type<"open" | "checking_out" | "completed">().notNull().default("open"),
     createdAt: ts("created_at").notNull().defaultNow(),
@@ -1299,6 +1358,7 @@ export const carts = base.table(
     foreignKey({ columns: [t.orgId, t.marketId], foreignColumns: [markets.orgId, markets.id] }),
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.token),
+    uniqueIndex("cm__carts_completion_attempt").on(t.orgId, t.completionAttemptSha256).where(sql`(completion_attempt_sha256 IS NOT NULL)`),
   ],
 );
 
@@ -1333,6 +1393,7 @@ export const checkouts = base.table(
     providerAccountId: uuid("provider_account_id"),
     merchantAccountId: uuid("merchant_account_id"),
     checkoutHandle: text("checkout_handle"),
+    paymentSelection: jsonb("payment_methods").$type<CheckoutPaymentSelection>(),
     providerSessionId: text("provider_session_id"),
     providerPaymentId: text("provider_payment_id"),
     taxProvider: text("tax_provider").$type<"none" | "stripe_tax" | "avalara" | "taxjar" | "anrok" | "built_in_rates">(),
@@ -1449,6 +1510,16 @@ export const inventoryReservations = base.table(
   ],
 );
 
+export type ManualPaymentTerms = {
+  id: string;
+  templateId: number;
+  createdAt: string;
+  updatedAt: string;
+  issuedAt: string | null;
+  dueAt: string | null;
+  completedAt: string | null;
+};
+
 export const orders = base.table(
   "cm__orders",
   {
@@ -1494,6 +1565,7 @@ export const orders = base.table(
     shippingTaxMinor: bigint("shipping_tax_minor", { mode: "bigint" }),
     taxMinor: bigint("tax_minor", { mode: "bigint" }).notNull().default(0n),
     totalMinor: bigint("total_minor", { mode: "bigint" }).notNull(),
+    manualPaymentTerms: jsonb("manual_payment_terms").$type<ManualPaymentTerms>(),
     manualPayment: boolean("manual_payment").notNull().default(false),
     manualTaxSaleMinor: bigint("manual_tax_sale_minor", { mode: "bigint" }),
     manualPaidEditMinor: bigint("manual_paid_edit_minor", { mode: "bigint" }).notNull().default(0n),
@@ -1579,6 +1651,7 @@ export const orders = base.table(
     foreignKey({ columns: [t.orgId, t.marketId], foreignColumns: [markets.orgId, markets.id] }),
     foreignKey({ columns: [t.orgId, t.customerId], foreignColumns: [customers.orgId, customers.id] }),
     foreignKey({ columns: [t.orgId, t.subscriptionContractId], foreignColumns: [subscriptionContracts.orgId, subscriptionContracts.id] }),
+    uniqueIndex("cm__orders_manual_terms_ix").on(t.orgId, sql`(manual_payment_terms->>'id')`).where(sql`(manual_payment_terms IS NOT NULL)`),
     uniqueIndex("cm__orders_invoice_ux").on(t.orgId, t.stripeInvoiceId).where(sql`(stripe_invoice_id IS NOT NULL)`),
     uniqueIndex("cm__orders_source_ux").on(t.orgId, t.source, t.sourceId).where(sql`(source_id IS NOT NULL)`),
     index("cm__orders_org_email_placed_ix").on(t.orgId, t.email, t.placedAt.desc()).where(sql`(email IS NOT NULL)`),
@@ -1607,6 +1680,8 @@ export const orders = base.table(
 
 /** One part of a bundle line, as it was when the order was placed (db/0023_order_line_components.sql). `quantity` is per unit of the bundle. */
 export type OrderLineComponent = {
+  attributes?: Attribute[];
+  requiresShipping?: boolean;
   variantId: string; productId: string | null; productTitle: string; variantTitle: string; sku: string | null; quantity: number; tracked: boolean;
 };
 
@@ -2340,7 +2415,7 @@ export type StagedLine = {
   title: string; variantTitle: string; sku: string | null; unitPriceMinor: string; quantity: number; requiresShipping: boolean; restock: boolean;
 };
 /** A discount staged on one line (orderEditAddLineItemDiscount): a percentage in basis points, or a fixed amount for the whole line. */
-export type StagedDiscount = { id: string; lineId: string; description: string; kind: "percent" | "fixed"; basisPoints?: number; amountMinor?: string };
+export type StagedDiscount = { id: string; carried?: boolean; lineId: string; description: string; kind: "percent" | "fixed"; basisPoints?: number; amountMinor?: string };
 
 export type StagedShippingLine = {
   id: string;
@@ -2570,7 +2645,7 @@ export const govRequests = base.table(
     /** db/0623: the one customer the request is about by its own references (else null). */
     subjectOwnerId: uuid("subject_owner_id"),
     baseRequestId: text("base_request_id"),
-    /** db/0731: a Base refund request's place among the order's refunds and edits, from their sequence (cm__refunds.write_seq), taken under the order's lock. Null on every other request. */
+    /** db/0731: a Base refund request or return receipt's place among the order's refunds and edits, from their sequence (cm__refunds.write_seq), taken under the order's lock. Null on every other request. */
     writeSeq: bigint("write_seq", { mode: "bigint" }),
     /** db/0732: where Base was asked for a refund among the order's money writes: a number from the same sequence, taken under the order's lock before Base is called. */
     askedSeq: bigint("asked_seq", { mode: "bigint" }),
@@ -2668,6 +2743,8 @@ export const menus = base.table(
     legacyId: bigint("legacy_id", { mode: "bigint" }).notNull(),
     handle: text("handle").notNull(),
     title: text("title").notNull(),
+    createdAt: ts("created_at").defaultNow(),
+    isDefault: boolean("is_default").notNull().default(false),
     updatedAt: ts("updated_at").notNull().defaultNow(),
     version: integer("version").notNull().default(1),
   },
@@ -2735,6 +2812,9 @@ export const files = base.table(
     width: integer("width"),
     height: integer("height"),
     sizeBytes: bigint("size_bytes", { mode: "bigint" }),
+    filename: text("filename"),
+    version: integer("version").notNull().default(1),
+    updatedAt: ts("updated_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [
@@ -2750,6 +2830,7 @@ export const metafieldDefinitions = base.table(
     orgId: uuid("org_id").notNull().references(() => orgs.id),
     id: uuid("id").notNull(),
     legacyId: bigint("legacy_id", { mode: "bigint" }).notNull(),
+    standardTemplateId: text("standard_template_id"),
     ownerType: text("owner_type").$type<MetafieldOwnerType>().notNull(),
     namespace: text("namespace").notNull(),
     key: text("key").notNull(),
@@ -2757,7 +2838,10 @@ export const metafieldDefinitions = base.table(
     description: text("description"),
     type: text("type").notNull(),
     validations: jsonb("validations").$type<unknown[]>().notNull().default(sql`'[]'`),
+    /** Product taxonomy category IDs in display order. Empty means unconstrained. */
+    categoryIds: text("category_ids").array().notNull().default(sql`'{}'::text[]`),
     storefrontAccess: boolean("storefront_access").notNull().default(true),
+    customerAccountAccess: text("customer_account_access").$type<"NONE" | "READ" | "READ_WRITE">().notNull().default("NONE"),
     /** Shopify's pinnedPosition: 1 is the first pinned definition of the owner type, null is unpinned (db/0500). */
     pinnedPosition: integer("pinned_position"),
     /** Shopify's capabilities.uniqueValues (db/0500). */
@@ -2913,6 +2997,7 @@ export const customerConsents = base.table(
     consentedAt: ts("consented_at").notNull().defaultNow(),
     // db/0609_sms_consent.sql
     optInLevel: text("opt_in_level"),
+    sourceLocationId: uuid("source_location_id"),
   },
   (t) => [primaryKey({ columns: [t.orgId, t.id] }), customerFk(t)],
 );
@@ -3521,6 +3606,24 @@ export const subscriptionSkips = base.table(
   ],
 );
 
+/** db/0924. A job pins its selection before the first separately governed attempt. */
+export type BulkCycleTarget = { engine: string; version: number; expectedAt: string; invoiceId: string | null };
+export type BulkCycleItem = { contractId: string; cycleIndex: number; bulkTarget: BulkCycleTarget };
+export const subscriptionCycleBatches = base.table(
+  "cm__subscription_cycle_batches",
+  {
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    id: uuid("id").primaryKey().default(sql`uuidv7()`),
+    requesterId: text("requester_id").notNull(),
+    keyDigest: text("key_digest").notNull(),
+    intentDigest: text("intent_digest").notNull(),
+    items: jsonb("items").$type<BulkCycleItem[]>().notNull(),
+    refusedKeys: text("refused_keys").array().notNull().default(sql`'{}'`),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [unique().on(t.orgId, t.requesterId, t.keyDigest)],
+);
+
 /** db/0743_subscription_cycle_charges.sql: a billing cycle claimed by subscriptionBillingAttemptCreate, one per (contract, cycle index) and per invoice. */
 export const subscriptionCycleCharges = base.table(
   "cm__subscription_cycle_charges",
@@ -3873,7 +3976,7 @@ export const ucpCartOrigins = base.table(
 
 // ---- Returns, gift cards (db/0011_returns_giftcards.sql) -------------------------------------------
 
-export type ReturnStatus = "requested" | "open" | "declined" | "closed";
+export type ReturnStatus = "requested" | "open" | "declined" | "closed" | "canceled";
 export type ReturnReason = "color" | "defective" | "not_as_described" | "other" | "size_too_large" | "size_too_small" | "style" | "unknown" | "unwanted" | "wrong_item";
 export type DeclineReason = "final_sale" | "return_period_ended" | "other";
 export type ReturnSource = "admin" | "customer_portal";
@@ -3944,9 +4047,13 @@ export const returnLines = base.table(
     returnId: uuid("return_id").notNull(),
     orderId: uuid("order_id").notNull(),
     orderLineId: uuid("order_line_id").notNull(),
+    fulfillmentId: uuid("fulfillment_id"),
     quantity: integer("quantity").notNull(),
     creditMinor: bigint("credit_minor", { mode: "bigint" }),
     creditTaxMinor: bigint("credit_tax_minor", { mode: "bigint" }),
+    originalQuantity: integer("original_quantity"),
+    originalCreditMinor: bigint("original_credit_minor", { mode: "bigint" }),
+    originalCreditTaxMinor: bigint("original_credit_tax_minor", { mode: "bigint" }),
     reason: text("reason").$type<ReturnReason>().notNull(),
     customerNote: text("customer_note"),
     restockingFeePercent: numeric("restocking_fee_percent", { precision: 5, scale: 2 }).notNull().default("0"),
@@ -3957,8 +4064,93 @@ export const returnLines = base.table(
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.returnId, t.orderLineId),
+    foreignKey({
+      name: "cm__return_lines_shipment_fk",
+      columns: [t.orgId, t.fulfillmentId, t.orderLineId],
+      foreignColumns: [fulfillmentLines.orgId, fulfillmentLines.fulfillmentId, fulfillmentLines.orderLineId],
+    }),
     foreignKey({ columns: [t.orgId, t.orderId, t.returnId], foreignColumns: [returns.orgId, returns.orderId, returns.id] }),
     foreignKey({ columns: [t.orgId, t.orderId, t.orderLineId], foreignColumns: [orderLines.orgId, orderLines.orderId, orderLines.id] }),
+  ],
+);
+
+export type ReturnDispositionType = "RESTOCKED" | "NOT_RESTOCKED" | "MISSING" | "PROCESSING_REQUIRED";
+
+export const returnDispositions = base.table(
+  "cm__return_dispositions",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    returnLineItemId: uuid("return_line_item_id").notNull(),
+    deliveryLineId: uuid("delivery_line_id"),
+    resolvesDispositionId: uuid("resolves_disposition_id"),
+    requestId: uuid("request_id").notNull(),
+    position: integer("position").notNull(),
+    quantity: integer("quantity").notNull(),
+    dispositionType: text("disposition_type").$type<ReturnDispositionType>().notNull(),
+    locationId: uuid("location_id"),
+    createdAt: ts("created_at").notNull().default(sql`statement_timestamp()`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.requestId, t.position),
+    index("cm__return_dispositions_line_ix").on(t.orgId, t.returnLineItemId),
+    foreignKey({ name: "cm__return_dispositions_resolves_fk", columns: [t.orgId, t.resolvesDispositionId], foreignColumns: [t.orgId, t.id] }),
+    foreignKey({ name: "cm__return_dispositions_delivery_line_fk", columns: [t.orgId, t.deliveryLineId, t.returnLineItemId],
+      foreignColumns: [reverseDeliveryLines.orgId, reverseDeliveryLines.id, reverseDeliveryLines.returnLineItemId] }),
+    foreignKey({ columns: [t.orgId, t.returnLineItemId], foreignColumns: [returnLines.orgId, returnLines.id] }),
+    foreignKey({ columns: [t.orgId, t.requestId], foreignColumns: [govRequests.orgId, govRequests.id] }),
+    foreignKey({ columns: [t.orgId, t.locationId], foreignColumns: [locations.orgId, locations.id] }),
+  ],
+);
+
+export const reverseDeliveries = base.table(
+  "cm__reverse_deliveries",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    returnId: uuid("return_id").notNull(),
+    reverseFulfillmentOrderId: uuid("reverse_fulfillment_order_id").notNull(),
+    requestId: uuid("request_id").notNull(),
+    trackingNumber: text("tracking_number"),
+    trackingUrl: text("tracking_url"),
+    trackingCompany: text("tracking_company"),
+    labelUrl: text("label_url"),
+    labelCreatedAt: ts("label_created_at"),
+    labelUpdatedAt: ts("label_updated_at"),
+    createdAt: ts("created_at").notNull().default(sql`statement_timestamp()`),
+    updatedAt: ts("updated_at").notNull().default(sql`statement_timestamp()`),
+    version: integer("version").notNull().default(1),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.requestId),
+    index("cm__reverse_deliveries_return_ix").on(t.orgId, t.returnId, t.createdAt, t.id),
+    foreignKey({ columns: [t.orgId, t.returnId], foreignColumns: [returns.orgId, returns.id] }),
+    foreignKey({ columns: [t.orgId, t.reverseFulfillmentOrderId], foreignColumns: [returnLines.orgId, returnLines.id] }),
+    foreignKey({ columns: [t.orgId, t.requestId], foreignColumns: [govRequests.orgId, govRequests.id] }),
+  ],
+);
+
+export const reverseDeliveryLines = base.table(
+  "cm__reverse_delivery_lines",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    deliveryId: uuid("delivery_id").notNull(),
+    returnLineItemId: uuid("return_line_item_id").notNull(),
+    unitOffset: integer("unit_offset").notNull(),
+    position: integer("position").notNull(),
+    quantity: integer("quantity").notNull(),
+    createdAt: ts("created_at").notNull().default(sql`statement_timestamp()`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.id, t.returnLineItemId),
+    unique().on(t.orgId, t.deliveryId, t.position),
+    unique().on(t.orgId, t.deliveryId, t.returnLineItemId),
+    foreignKey({ columns: [t.orgId, t.deliveryId], foreignColumns: [reverseDeliveries.orgId, reverseDeliveries.id] }),
+    foreignKey({ columns: [t.orgId, t.returnLineItemId], foreignColumns: [returnLines.orgId, returnLines.id] }),
   ],
 );
 
@@ -4199,6 +4391,7 @@ export const emailSuppressions = base.table(
 // ---- Doors for apps and agents (db/0017_doors.sql) ----------------------------------------------
 
 /** An app's subscription to one outbox topic. The signing secret is derived from a server key and the row's id, so none is stored. */
+export type WebhookMetafield = { namespace: string; key: string };
 export const webhookSubscriptions = base.table(
   "cm__webhook_subscriptions",
   {
@@ -4210,6 +4403,7 @@ export const webhookSubscriptions = base.table(
     format: text("format").$type<"JSON">().notNull().default("JSON"),
     includeFields: text("include_fields").array().notNull().default(sql`'{}'`),
     metafieldNamespaces: text("metafield_namespaces").array().notNull().default(sql`'{}'`),
+    metafields: jsonb("metafield_identifiers").$type<WebhookMetafield[]>().notNull().default(sql`'[]'::jsonb`),
     createdAt: ts("created_at").notNull().defaultNow(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
     /** db/0025: since when every delivery has failed; null while the last one succeeded. */
@@ -4557,6 +4751,8 @@ export const customPixels = base.table(
     version: integer("version").notNull().default(1),
     createdAt: ts("created_at").notNull().defaultNow(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
+    webPixelId: uuid("web_pixel_id"),
+    webPixelSettings: jsonb("web_pixel_settings"),
     /** db/0900: the app that installed this custom pixel (null: merchant-owned). */
     appId: uuid("app_id"),
   },
@@ -4789,8 +4985,12 @@ export const contentPreviews = base.table("cm__content_previews", {
 ]);
 // ---- Shopify-compatible Wasm functions and run logs (db/0706_functions.sql, db/0886_functions_expanded_targets.sql) ----------
 
-export type FunctionApiType = "discounts" | "delivery_customization" | "payment_customization";
+export type FunctionApiType = "discounts" | "delivery_customization" | "payment_customization" | "cart_transform" | "validation";
 export type FunctionTarget =
+  | "cart.delivery-options.transform.run"
+  | "cart.validations.generate.run"
+  | "cart.payment-methods.transform.run"
+  | "cart.transform.run"
   | "cart.lines.discounts.generate.run"
   | "cart.delivery-options.discounts.generate.run"
   | "purchase.delivery-customization.run"
@@ -4804,6 +5004,8 @@ export const shopFunctions = base.table(
     id: uuid("id").notNull(),
     handle: text("handle").notNull(),
     title: text("title").notNull(),
+    description: text("description"),
+    ui: jsonb("ui").$type<FunctionUi>().notNull().default({ enableCreate: true, paths: { create: "/", details: "/" } }),
     apiType: text("api_type").$type<FunctionApiType>().notNull(),
     apiVersion: text("api_version").notNull(),
     target: text("target").$type<FunctionTarget>().notNull(),
@@ -4826,10 +5028,22 @@ export const shopFunctions = base.table(
     endsAt: ts("ends_at"),
     /** db/0900: the app that installed this Wasm function (null: merchant-owned). */
     appId: uuid("app_id"),
+    /** Explicit deployments use their own installation and activation records. */
+    deliveryInstallationId: uuid("delivery_installation_id"),
+    paymentInstallationId: uuid("payment_installation_id"),
+    validationInstallationId: uuid("validation_installation_id"),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
-    unique().on(t.orgId, t.handle),
+    uniqueIndex("cm__functions_shop_handle_ux").on(t.orgId, t.handle).where(sql`target <> 'cart.transform.run' and payment_installation_id is null and validation_installation_id is null and delivery_installation_id is null`),
+    uniqueIndex("cm__functions_delivery_owner_ux").on(t.orgId, t.appId, t.deliveryInstallationId, t.id),
+    foreignKey({ name: "cm__functions_delivery_installation_fk", columns: [t.orgId, t.appId, t.deliveryInstallationId], foreignColumns: [appInstallations.orgId, appInstallations.appId, appInstallations.id] }).onDelete("cascade"),
+    uniqueIndex("cm__functions_payment_owner_ux").on(t.orgId, t.appId, t.paymentInstallationId, t.id),
+    foreignKey({ name: "cm__functions_payment_installation_fk", columns: [t.orgId, t.appId, t.paymentInstallationId], foreignColumns: [appInstallations.orgId, appInstallations.appId, appInstallations.id] }).onDelete("cascade"),
+    uniqueIndex("cm__functions_validation_owner_ux").on(t.orgId, t.appId, t.validationInstallationId, t.id),
+    foreignKey({ name: "cm__functions_validation_installation_fk", columns: [t.orgId, t.appId, t.validationInstallationId], foreignColumns: [appInstallations.orgId, appInstallations.appId, appInstallations.id] }).onDelete("cascade"),
+    uniqueIndex("cm__functions_app_handle_ux").on(t.orgId, t.appId, t.handle).where(sql`app_id is not null`),
+    uniqueIndex("cm__functions_owner_ux").on(t.orgId, t.appId, t.id),
     foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
     foreignKey({ name: "cm__functions_app_fk", columns: [t.orgId, t.appId], foreignColumns: [apps.orgId, apps.id] }).onDelete("set null"),
     index("cm__functions_org_app_idx").on(t.orgId, t.appId).where(sql`app_id is not null`),
@@ -4842,6 +5056,9 @@ export const functionRuns = base.table(
     orgId: uuid("org_id").notNull().references(() => orgs.id),
     id: uuid("id").notNull(),
     functionId: uuid("function_id").notNull(),
+    deliveryCustomizationId: uuid("delivery_customization_id"),
+    paymentCustomizationId: uuid("payment_customization_id"),
+    validationId: uuid("validation_id"),
     target: text("target").notNull(),
     status: text("status").$type<"success" | "failure">().notNull(),
     errorCode: text("error_code"),
@@ -4858,6 +5075,15 @@ export const functionRuns = base.table(
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
+    foreignKey({ name: "cm__function_runs_delivery_customization_fk", columns: [t.orgId, t.functionId, t.deliveryCustomizationId],
+      foreignColumns: [deliveryCustomizations.orgId, deliveryCustomizations.functionId, deliveryCustomizations.id] }).onDelete("cascade"),
+    index("cm__delivery_error_history_ix").on(t.orgId, t.deliveryCustomizationId, t.createdAt.desc(), t.id.desc()).where(sql`delivery_customization_id is not null and status = 'failure'`),
+    foreignKey({ name: "cm__function_runs_payment_customization_fk", columns: [t.orgId, t.functionId, t.paymentCustomizationId],
+      foreignColumns: [paymentCustomizations.orgId, paymentCustomizations.functionId, paymentCustomizations.id] }).onDelete("cascade"),
+    index("cm__payment_error_history_ix").on(t.orgId, t.paymentCustomizationId, t.createdAt.desc(), t.id.desc()).where(sql`payment_customization_id is not null and status = 'failure'`),
+    foreignKey({ name: "cm__function_runs_validation_fk", columns: [t.orgId, t.functionId, t.validationId],
+      foreignColumns: [cartValidations.orgId, cartValidations.functionId, cartValidations.id] }).onDelete("cascade"),
+    index("cm__validation_error_history_ix").on(t.orgId, t.validationId, t.createdAt.desc(), t.id.desc()).where(sql`validation_id is not null and status = 'failure'`),
     foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
     foreignKey({ columns: [t.orgId, t.functionId], foreignColumns: [shopFunctions.orgId, shopFunctions.id] }).onDelete("cascade"),
   ],
@@ -5074,8 +5300,113 @@ export const appInstallations = base.table(
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.legacyId),
+    uniqueIndex("cm__app_installations_owner_ux").on(t.orgId, t.appId, t.id),
     uniqueIndex("cm__app_installations_live_ux").on(t.orgId, t.appId).where(sql`uninstalled_at IS NULL`),
     foreignKey({ columns: [t.orgId, t.appId], foreignColumns: [apps.orgId, apps.id] }),
+  ],
+);
+
+export type TransformMetafield = {
+  legacyId?: string; namespace: string; key: string; type: string; value: string;
+  /** ISO timestamps on mutable registrations, absent on older records and immutable cart transforms. */
+  createdAt?: string; updatedAt?: string;
+};
+
+export const cartTransforms = base.table(
+  "cm__cart_transforms",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    appId: uuid("app_id").notNull(),
+    installationId: uuid("installation_id").notNull(),
+    functionId: uuid("function_id").notNull(),
+    blockOnFailure: boolean("block_on_failure").notNull().default(false),
+    metafields: jsonb("metafields").$type<TransformMetafield[]>().notNull().default([]),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.installationId),
+    unique().on(t.orgId, t.functionId),
+    foreignKey({ columns: [t.orgId, t.appId, t.installationId], foreignColumns: [appInstallations.orgId, appInstallations.appId, appInstallations.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.appId, t.functionId], foreignColumns: [shopFunctions.orgId, shopFunctions.appId, shopFunctions.id] }).onDelete("cascade"),
+  ],
+);
+
+export const deliveryCustomizations = base.table(
+  "cm__delivery_customizations",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    appId: uuid("app_id").notNull(),
+    installationId: uuid("installation_id").notNull(),
+    functionId: uuid("function_id").notNull(),
+    title: text("title").notNull(),
+    enabled: boolean("enabled").notNull().default(false),
+    metafields: jsonb("metafields").$type<TransformMetafield[]>().notNull().default([]),
+    version: integer("version").notNull().default(1),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    deletedAt: ts("deleted_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.functionId, t.id),
+    index("cm__delivery_customizations_active_ix").on(t.orgId, t.createdAt, t.id).where(sql`enabled and deleted_at is null`),
+    index("cm__delivery_customizations_owner_ix").on(t.orgId, t.installationId, t.createdAt, t.id).where(sql`deleted_at is null`),
+    foreignKey({ columns: [t.orgId, t.appId, t.installationId, t.functionId],
+      foreignColumns: [shopFunctions.orgId, shopFunctions.appId, shopFunctions.deliveryInstallationId, shopFunctions.id] }).onDelete("cascade"),
+  ],
+);
+
+export const paymentCustomizations = base.table(
+  "cm__payment_customizations",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    appId: uuid("app_id").notNull(),
+    installationId: uuid("installation_id").notNull(),
+    functionId: uuid("function_id").notNull(),
+    title: text("title").notNull(),
+    enabled: boolean("enabled").notNull().default(false),
+    metafields: jsonb("metafields").$type<TransformMetafield[]>().notNull().default([]),
+    version: integer("version").notNull().default(1),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    deletedAt: ts("deleted_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.functionId, t.id),
+    foreignKey({ columns: [t.orgId, t.appId, t.installationId, t.functionId],
+      foreignColumns: [shopFunctions.orgId, shopFunctions.appId, shopFunctions.paymentInstallationId, shopFunctions.id] }).onDelete("cascade"),
+  ],
+);
+
+export const cartValidations = base.table(
+  "cm__cart_validations",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    appId: uuid("app_id").notNull(),
+    installationId: uuid("installation_id").notNull(),
+    functionId: uuid("function_id").notNull(),
+    title: text("title").notNull(),
+    enabled: boolean("enabled").notNull().default(false),
+    blockOnFailure: boolean("block_on_failure").notNull().default(false),
+    metafields: jsonb("metafields").$type<TransformMetafield[]>().notNull().default([]),
+    version: integer("version").notNull().default(1),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    deletedAt: ts("deleted_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    index("cm__cart_validations_active_ix").on(t.orgId, t.createdAt, t.id).where(sql`enabled and deleted_at is null`),
+    index("cm__cart_validations_owner_ix").on(t.orgId, t.installationId, t.createdAt, t.id).where(sql`deleted_at is null`),
+    unique().on(t.orgId, t.functionId, t.id),
+    foreignKey({ columns: [t.orgId, t.appId, t.installationId, t.functionId],
+      foreignColumns: [shopFunctions.orgId, shopFunctions.appId, shopFunctions.validationInstallationId, shopFunctions.id] }).onDelete("cascade"),
   ],
 );
 
@@ -6004,7 +6335,7 @@ export const postPurchaseOffers = base.table(
   ],
 );
 
-export const TRANSLATABLE_RESOURCE_TYPES = ["product", "product_variant", "collection", "page", "article", "shop_policy", "metaobject", "menu_item"] as const;
+export const TRANSLATABLE_RESOURCE_TYPES = ["product", "product_variant", "collection", "page", "article", "shop_policy", "metaobject", "menu", "menu_item", "metafield"] as const;
 export type TranslatableResourceType = (typeof TRANSLATABLE_RESOURCE_TYPES)[number];
 
 export const translations = base.table(
@@ -6167,6 +6498,7 @@ export const orderPaymentSchedules = base.table(
     nextAttemptAt: ts("next_attempt_at"),
     lastError: text("last_error"),
     paymentSessionId: text("payment_session_id"),
+    paymentSessionExpiresAt: ts("payment_session_expires_at"),
     paymentUrl: text("payment_url"),
     paymentIntentId: text("payment_intent_id"),
     paidAt: ts("paid_at"),

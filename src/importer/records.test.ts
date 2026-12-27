@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ADMIN_TOKEN, mockShop } from "../content/test-support.ts";
+import { digestOf } from "../translations/store.ts";
 import { appApi } from "./api.ts";
 import { readBulkJsonl } from "./bulk.ts";
 import { emptyDrafts, type ExtraDraft } from "./model.ts";
@@ -77,6 +78,35 @@ test("Shopify selling plan percentages import whole values and refuse fractions 
   }
 });
 
+test("a menu metadata backfill preserves nested item IDs and translations", async () => {
+  const shop = await mockShop("import_menu_metadata");
+  try {
+    const input = { kind: "menu", ref: "migration-menu", sourceId: "gid://shopify/Menu/1899", data: {
+      handle: "migration-menu", title: "Migration Menu",
+      items: [{ type: "HTTP", title: "Home", url: "https://example.com/",
+        items: [{ type: "HTTP", title: "About", url: "https://example.com/about" }] }],
+    } };
+    const path = "/imports/records";
+    assert.equal((await shop.ok("POST", path, input)).action, "create");
+    const item = await shop.one(`select i.id, i.legacy_id
+      from base.cm__menu_items i join base.cm__menus m on (m.org_id,m.id)=(i.org_id,i.menu_id)
+      where m.org_id=$1 and m.handle='migration-menu' and i.parent_id is not null`, [shop.orgId]);
+    await shop.t_pool_rows(`insert into base.cm__markets (org_id,id,legacy_id,handle,name,currency,is_primary,languages)
+      values ($1,gen_random_uuid(),1910,'ca','Canada','CAD',true,'{EN,FR}')`, [shop.orgId]);
+    await shop.ok("PUT", `/translations/menu_item/${item.id}`, {
+      locale: "fr", translations: [{ key: "title", value: "À propos", translatableContentDigest: digestOf("About") }],
+    });
+    const updated = { ...input, data: { ...input.data, isDefault: true, createdAt: "2024-02-29T12:30:00Z" } };
+    assert.equal((await shop.ok("POST", path, updated)).action, "update");
+    const result = await shop.gql('query @inContext(language: FR) { menu(handle: "migration-menu") { items { items { id title } } } }');
+    assert.equal(result.errors, undefined);
+    assert.deepEqual(result.data.menu.items[0].items, [{ id: `gid://shopify/MenuItem/${item.legacy_id}`, title: "À propos" }]);
+    assert.equal((await shop.ok("POST", path, updated)).action, "unchanged");
+  } finally {
+    await shop.dropAll();
+  }
+});
+
 test("Shopify record imports preview, update by source ID and converge without another event", async () => {
   const shop = await mockShop("import_records");
   try {
@@ -117,7 +147,7 @@ test("Shopify record imports preview, update by source ID and converge without a
       { kind: "blog", ref: "migration-blog", sourceId: "gid://shopify/Blog/1899", data: { handle: "migration-blog", title: "Migration Blog" } },
       { kind: "article", ref: "migration-article", sourceId: "1899", data: { blogRef: "gid://shopify/Blog/1899", handle: "migration-article",
         title: "Migration Article", body: "<p>Content</p>", summary: "Summary", isPublished: true, publishedAt: "2025-01-01T00:00:00Z", tags: ["news"], author: "Author", image: null } },
-      { kind: "menu", ref: "migration-menu", sourceId: "gid://shopify/Menu/1899", data: { handle: "migration-menu", title: "Migration Menu",
+      { kind: "menu", ref: "migration-menu", sourceId: "gid://shopify/Menu/1899", data: { handle: "migration-menu", title: "Migration Menu", isDefault: true, createdAt: "2024-02-29T12:30:00Z",
         items: [{ type: "ARTICLE", title: "Article", resourceId: "gid://shopify/Article/1899", url: null, tags: [], items: [] }] } },
       { kind: "inventory", ref: "migration-stock", sourceId: null, data: { productHandle: "migration-tee", variantRef: "gid://shopify/ProductVariant/1899",
         sku: "MIGRATION-TEE", options: [], location: "Imported Warehouse", locationId: "gid://shopify/Location/1899", onHand: 7 } },
@@ -151,6 +181,9 @@ test("Shopify record imports preview, update by source ID and converge without a
     const imported = await runImport(drafts, { ...options, dryRun: false });
     assert.deepEqual(imported.errors, []);
     assert.ok(imported.items.every(({ action, kind }) => action === (kind === "productMetafield" ? "update" : "create")), JSON.stringify(imported.items));
+    const importedMenu = await shop.one<{ is_default: boolean; created_at: Date }>("select is_default, created_at from base.cm__menus where org_id=$1 and handle='migration-menu'", [shop.orgId]);
+    assert.equal(importedMenu.is_default, true);
+    assert.equal(importedMenu.created_at.toISOString(), "2024-02-29T12:30:00.000Z");
     assert.equal((await shop.one("select published from base.cm__pages where org_id=$1 and handle='migration-page'", [shop.orgId])).published, false);
     assert.equal((await shop.one("select balance_minor from base.cm__gift_cards where org_id=$1 and last_characters='P1L0'", [shop.orgId])).balance_minor, "400");
     assert.equal((await shop.one("select on_hand from base.cm__inventory_levels l join base.cm__locations p on (p.org_id,p.id)=(l.org_id,l.location_id) where l.org_id=$1 and p.name='Imported Warehouse'", [shop.orgId])).on_hand, 7);

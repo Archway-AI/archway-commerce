@@ -75,7 +75,7 @@ with tender as (
 ), paid_line_returned as (
   select t.org_id, t.order_line_id as line_id, sum(t.quantity) as units
   from base.cm__return_lines t join base.cm__returns r on r.org_id = t.org_id and r.id = t.return_id
-  where r.status <> 'declined' group by t.org_id, t.order_line_id
+  where r.status not in ('declined', 'canceled') group by t.org_id, t.order_line_id
 ), paid_line_cut as (
   select e.org_id, (c ->> 'lineId')::uuid as line_id, sum(greatest((c ->> 'fromQuantity')::int - (c ->> 'toQuantity')::int, 0)) as units
   from base.cm__order_edits e cross join lateral jsonb_array_elements(e.changes) c group by e.org_id, (c ->> 'lineId')::uuid
@@ -473,8 +473,16 @@ union all
 select 'reserved_equals_active_reservations', 'variant ' || l.variant_id || ' @ ' || l.location_id, format('reserved %s but active reservations sum to %s', l.reserved, r.held)
 from base.cm__inventory_levels l
 cross join lateral (
-  select coalesce(sum(x.quantity), 0) as held from base.cm__inventory_reservations x
-  where x.org_id = l.org_id and x.variant_id = l.variant_id and x.location_id = l.location_id and x.status = 'active'
+  select coalesce(sum(holds.quantity), 0) as held from (
+    select x.quantity from base.cm__inventory_reservations x
+    where x.org_id = l.org_id and x.variant_id = l.variant_id and x.location_id = l.location_id and x.status = 'active'
+    union all
+    select line.quantity - line.shipped_quantity
+    from base.cm__inventory_transfers t
+    join base.cm__inventory_transfer_lines line on (line.org_id, line.transfer_id) = (t.org_id, t.id)
+    where t.org_id = l.org_id and t.origin_location_id = l.location_id and line.variant_id = l.variant_id
+      and t.ready_at is not null and t.status in ('draft', 'in_transit', 'in_progress')
+  ) holds
 ) r
 where l.reserved <> r.held
 
@@ -586,14 +594,14 @@ cross join lateral (select coalesce(sum(x.amount_minor), 0) as total from base.c
 where g.balance_minor <> l.total
 
 union all
--- Across the returns of an order that were not declined, no line is returned more than it was bought: at the quantity order edits left it
+-- Across the returns of an order that still claim units, no line is returned more than it was bought: at the quantity order edits left it
 -- (a return takes shipped units, and an edit cannot cut below what shipped).
 select 'return_quantity_within_bought', 'order line ' || ol.id, format('bought %s, in returns %s', coalesce(ol.edited_quantity, ol.quantity), t.n)
 from base.cm__order_lines ol
 cross join lateral (
   select coalesce(sum(rl.quantity), 0) as n from base.cm__return_lines rl
   join base.cm__returns r on r.org_id = rl.org_id and r.id = rl.return_id
-  where rl.org_id = ol.org_id and rl.order_line_id = ol.id and r.status <> 'declined'
+  where rl.org_id = ol.org_id and rl.order_line_id = ol.id and r.status not in ('declined', 'canceled')
 ) t
 where t.n > coalesce(ol.edited_quantity, ol.quantity)
 
@@ -714,7 +722,7 @@ cross join lateral (
   select coalesce(sum(rl.received_quantity), 0) as units from base.cm__return_lines rl
   join base.cm__returns r on r.org_id = rl.org_id and r.id = rl.return_id
   join return_paid p on p.org_id = r.org_id and p.return_id = r.id::text
-  where rl.org_id = ol.org_id and rl.order_line_id = ol.id and r.status <> 'declined'
+  where rl.org_id = ol.org_id and rl.order_line_id = ol.id and r.status not in ('declined', 'canceled')
     and p.paid >= (
       select coalesce(sum(case when l2.quantity > 0 then (greatest(l2.unit_price_minor * l2.quantity - l2.discount_minor + l2.tax_minor, 0) * least(l2.quantity, rl2.received_quantity) * 2 + l2.quantity) / (2 * l2.quantity) else 0 end), 0)
       from base.cm__return_lines rl2 join base.cm__order_lines l2 on l2.org_id = rl2.org_id and l2.id = rl2.order_line_id
@@ -809,7 +817,7 @@ cross join lateral (
     select ol.quantity, greatest(ol.unit_price_minor * ol.quantity - ol.discount_minor + ol.tax_minor, 0) as total,
       coalesce((select sum(rl.received_quantity) from base.cm__return_lines rl
         join base.cm__returns r on r.org_id = rl.org_id and r.id = rl.return_id
-        where rl.org_id = ol.org_id and rl.order_line_id = ol.id and r.status <> 'declined'), 0) as received
+        where rl.org_id = ol.org_id and rl.order_line_id = ol.id and r.status not in ('declined', 'canceled')), 0) as received
     from base.cm__order_lines ol
     where ol.org_id = o.org_id and ol.order_id = o.id and ol.added_by_edit_id is null and ol.added_by_return_id is null and ol.quantity > 0
   ) l

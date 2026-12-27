@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ReturnView } from "../../src/lib/engine-types.ts";
-import { estimateReturn, exchangeSummary, formatNetBalance, humanReason, percentOfMinor, returnStatusMeta, returnStatusWord, returnTimelineEvents } from "../../src/lib/returns.ts";
+import { canCancelReturn, estimateReturn, exchangeSummary, formatNetBalance, humanReason, percentOfMinor, returnStatusMeta, returnStatusWord, returnTimelineEvents } from "../../src/lib/returns.ts";
+import type { LabelView } from "../../src/lib/shipping-labels.ts";
 
 const policy = { restockingFeePercent: 10, freeReturnShipping: false, effectiveReturnShippingFeeMinor: "500" };
 
@@ -76,11 +77,33 @@ describe("estimateReturn", () => {
 });
 
 describe("formatNetBalance", () => {
-  const summary = (net: string) => ({ financialSummary: { netDifferenceMinor: net, currency: "USD" } }) as Pick<ReturnView, "financialSummary">;
+  const summary = (net: string) => ({ status: "OPEN", financialSummary: { netDifferenceMinor: net, currency: "USD" } }) as Pick<ReturnView, "financialSummary" | "status">;
   it("says Collect, Refund or Even", () => {
     expect(formatNetBalance(summary("1250"))).toBe("Collect $12.50");
     expect(formatNetBalance(summary("-1250"))).toBe("Refund $12.50");
     expect(formatNetBalance(summary("0"))).toBe("Even");
+    expect(formatNetBalance({ ...summary("-1250"), status: "CANCELED" })).toBe("No balance");
+  });
+});
+
+describe("canceling a return", () => {
+  const item = { processedQuantity: 0, restockedQuantity: 0 } as ReturnView["returnLineItems"][number];
+  const open = ret({ status: "OPEN", returnLineItems: [item] });
+
+  it("checks all items, exchanges, settlements and refund claims", () => {
+    expect(canCancelReturn(open, [])).toBe(true);
+    expect(canCancelReturn({ ...open, status: "CLOSED" }, [])).toBe(false);
+    expect(canCancelReturn({ ...open, isExchange: true }, [])).toBe(false);
+    expect(canCancelReturn({ ...open, returnLineItems: [item, { ...item, processedQuantity: 1 }] }, [])).toBe(false);
+    expect(canCancelReturn({ ...open, returnLineItems: [{ ...item, restockedQuantity: 1 }] }, [])).toBe(false);
+    expect(canCancelReturn({ ...open, refund: { requestedMinor: "10" } as NonNullable<ReturnView["refund"]> }, [])).toBe(false);
+    expect(canCancelReturn({ ...open, settlements: [{ status: "pending" }] as ReturnView["settlements"] }, [])).toBe(false);
+  });
+
+  it("blocks pending and purchased labels while allowing failed and voided ones", () => {
+    for (const status of ["pending", "purchased", "purchased_unreadable", "failed", "voided"]) {
+      expect(canCancelReturn(open, [{ status } as LabelView])).toBe(status === "failed" || status === "voided");
+    }
   });
 });
 
@@ -88,6 +111,8 @@ describe("labels", () => {
   it("names return statuses and reasons in plain words", () => {
     expect(returnStatusMeta("OPEN")).toEqual({ label: "Return in progress", tone: "info" });
     expect(returnStatusMeta("DECLINED").tone).toBe("critical");
+    expect(returnStatusMeta("CANCELED")).toEqual({ label: "Return canceled", tone: "neutral" });
+    expect(returnStatusWord("CANCELED")).toBe("Canceled");
     expect(returnStatusWord("REQUESTED")).toBe("Requested");
     expect(humanReason("DEFECTIVE")).toBe("Damaged or defective");
     expect(humanReason("FINAL_SALE")).toBe("Final sale item");
@@ -96,6 +121,13 @@ describe("labels", () => {
 });
 
 describe("returnTimelineEvents", () => {
+  it("preserves the approval and timestamps cancellation from the terminal update", () => {
+    const canceled = ret({ status: "CANCELED", requestApprovedAt: "2026-12-02T10:00:00Z", updatedAt: "2026-12-03T10:00:00Z" });
+    const events = returnTimelineEvents([canceled]);
+    expect(events.map((event) => event.label)).toEqual(["Return R1001 requested", "Return R1001 approved", "Return R1001 canceled"]);
+    expect(events.at(-1)?.at).toBe(canceled.updatedAt);
+  });
+
   it("lists a requested return once", () => {
     const events = returnTimelineEvents([ret()]);
     expect(events).toEqual([{ at: "2026-12-01T10:00:00Z", label: "Return R1001 requested", detail: "2 items" }]);

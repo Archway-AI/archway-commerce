@@ -1,11 +1,12 @@
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { claimedReturnLine } from "../returns/claims.ts";
 import type { Queryable } from "../db/client.ts";
 import { sumMinor } from "../money/paid-units.ts";
 import { govRequests, refundLines, refundPlans, refunds, returnExchangeLines, returnLines, returns } from "../db/schema.ts";
 
 export async function liveDirectRefundLines(db: Queryable, orgId: string, orderId: string) {
   return db.select({
-    refundId: refundLines.refundId, lineId: refundLines.orderLineId, quantity: refundLines.quantity, createdAt: refunds.createdAt,
+    refundId: refundLines.refundId, lineId: refundLines.orderLineId, restockType: refundLines.restockType, quantity: refundLines.quantity, createdAt: refunds.createdAt,
     amount: refundLines.amountMinor, subtotal: refundLines.subtotalMinor, tax: refundLines.taxMinor,
   }).from(refundLines).innerJoin(refunds, and(eq(refunds.orgId, refundLines.orgId), eq(refunds.id, refundLines.refundId)))
     .where(and(eq(refundLines.orgId, orgId), eq(refundLines.orderId, orderId), inArray(refunds.status, ["succeeded", "pending"])))
@@ -17,7 +18,7 @@ export async function activeReturnLines(db: Queryable, orgId: string, orderId: s
     and ${returnExchangeLines.returnId} = ${returnLines.returnId})`;
   return db.select({ line: returnLines, createdAt: returns.createdAt, exchange }).from(returnLines)
     .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
-    .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId), ne(returns.status, "declined"), exchangesOnly ? exchange : undefined))
+    .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId), claimedReturnLine, exchangesOnly ? exchange : undefined))
     .orderBy(asc(returns.createdAt), asc(returnLines.id));
 }
 
@@ -120,10 +121,10 @@ export async function failedSplitRefundLines(db: Queryable, orgId: string, order
       .map((a) => (a.tender === "stripe" && a.refundId ? liveAmount.get(a.refundId) ?? 0n : 0n));
     const paid = sumMinor(p.gift, ...laterLegs);
     if (paid <= 0n) return [];
-    const lines = p.result.refundLineItems as { lineItemId: string; quantity: number; subtotalMinor: string; amountMinor?: string; taxMinor: string }[];
+    const lines = p.result.refundLineItems as { lineItemId: string; restockType?: string; quantity: number; subtotalMinor: string; amountMinor?: string; taxMinor: string }[];
     const amounts = Object.fromEntries(lines.map((l) => [l.lineItemId, String(BigInt(l.amountMinor ?? l.subtotalMinor) + BigInt(l.taxMinor))]));
     const shares = shareCredit(amounts, paid, p.gift + p.stripe);
-    return lines.map((l) => ({ lineId: l.lineItemId, quantity: l.quantity, createdAt: p.createdAt, amount: shares.get(l.lineItemId) ?? 0n }));
+    return lines.map((l) => ({ lineId: l.lineItemId, restockType: l.restockType, quantity: l.quantity, createdAt: p.createdAt, amount: shares.get(l.lineItemId) ?? 0n }));
   });
 }
 
@@ -131,7 +132,7 @@ export async function directRefundsForReturn(db: Queryable, orgId: string, order
   const live = await liveDirectRefundLines(db, orgId, orderId);
   const failed = await failedSplitRefundLines(db, orgId, orderId);
   return [
-    ...live.map((r) => ({ lineId: r.lineId, quantity: r.quantity, createdAt: r.createdAt, amount: r.amount + r.tax })),
+    ...live.map((r) => ({ lineId: r.lineId, restockType: r.restockType, quantity: r.quantity, createdAt: r.createdAt, amount: r.amount + r.tax })),
     ...failed.filter((r) => r.amount > 0n),
   ].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 }

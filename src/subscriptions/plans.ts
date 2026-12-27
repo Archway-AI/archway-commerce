@@ -2,6 +2,7 @@
 // the cart and checkout share. Every write queues its outbox event in the caller's transaction (selling_plan_groups/create|update|delete).
 import { randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { versionedTargets } from "../admin/versioned-targets.ts";
 import { allocateLegacyIds, requireVersion, summary } from "../admin/catalog.ts";
 import { assertKnownKeys, object, uuid, WriteError } from "../admin/input.ts";
 import { array, int, nullableStr, oneOf, str } from "../content/input.ts";
@@ -50,7 +51,8 @@ export type GroupInput = {
   name?: string; appName?: string | null; appId?: string | null; options?: string[]; plans?: PlanInput[]; productIds?: string[]; variantIds?: string[];
 };
 
-const uuidList = (value: unknown, field: string) => array(value, field, 250)?.map((v, i) => uuid(v, `${field}[${i}]`));
+const MAX_GROUP_RESOURCES = 250;
+const uuidList = (value: unknown, field: string) => array(value, field, MAX_GROUP_RESOURCES)?.map((v, i) => uuid(v, `${field}[${i}]`));
 
 const PLAN_KEYS = ["id", "name", "category", "description", "options", "billing", "delivery", "adjustment", "trialDays"] as const;
 const GROUP_KEYS = ["name", "appName", "appId", "options", "plans", "productIds", "variantIds"] as const;
@@ -122,10 +124,11 @@ export function groupInput(body: Record<string, unknown>, create = false): Group
 
 // ---- reads --------------------------------------------------------------------------------------
 
-export async function readGroups(db: Queryable, orgId: string, only?: { groupId?: string; productIds?: string[]; variantIds?: string[] }): Promise<Group[]> {
+export async function readGroups(db: Queryable, orgId: string, only?: { groupId?: string; groupIds?: string[]; productIds?: string[]; variantIds?: string[] }): Promise<Group[]> {
   const g = cm.sellingPlanGroups;
   let ids: string[] | undefined;
   if (only?.groupId) ids = [only.groupId];
+  else if (only?.groupIds) ids = only.groupIds;
   else if (only?.productIds || only?.variantIds) {
     const byProduct = only.productIds?.length ? await db.select({ id: cm.sellingPlanGroupProducts.groupId }).from(cm.sellingPlanGroupProducts)
       .where(and(eq(cm.sellingPlanGroupProducts.orgId, orgId), inArray(cm.sellingPlanGroupProducts.productId, only.productIds))) : [];
@@ -234,6 +237,51 @@ export async function createGroup(tx: Tx, orgId: string, input: GroupInput, by: 
 
 /** An app changes only its own groups: never the shop's (app_id null, a person's) or another app's. */
 const requireGroupWriter = (app: string | undefined, group: GroupRow) => requireOwner(app, group, NOT_GROUP_OWNER);
+
+// A product-side edit is one approval, including all the groups that will be changed.
+export async function changeMembership(tx: Tx, orgId: string, body: Record<string, unknown>, app: string | undefined) {
+  assertKnownKeys(body, ["targets", "kind", "operation", "resourceId"]);
+  const kind = oneOf(body.kind, "kind", ["product", "variant"]);
+  const join = oneOf(body.operation, "operation", ["join", "leave"]) === "join";
+  const resourceId = uuid(body.resourceId, "resourceId");
+  const versions = versionedTargets(body.targets);
+  const ids = [...versions.keys()];
+  const g = cm.sellingPlanGroups;
+  const groups = await tx.select().from(g).where(and(eq(g.orgId, orgId), inArray(g.id, ids))).orderBy(g.id).for("no key update");
+  if (groups.length !== ids.length) throw new WriteError(404, "Selling plan group not found");
+  for (const group of groups) {
+    requireGroupWriter(app, group);
+    requireVersion(versions.get(group.id)!, group.version);
+  }
+  await checkOffered(tx, orgId, kind === "product" ? [resourceId] : undefined, kind === "variant" ? [resourceId] : undefined);
+  let changed: { groupId: string }[];
+  if (kind === "product") {
+    const p = cm.sellingPlanGroupProducts;
+    changed = join
+      ? await tx.insert(p).values(ids.map(groupId => ({ orgId, groupId, productId: resourceId }))).onConflictDoNothing().returning({ groupId: p.groupId })
+      : await tx.delete(p).where(and(eq(p.orgId, orgId), inArray(p.groupId, ids), eq(p.productId, resourceId))).returning({ groupId: p.groupId });
+  } else {
+    const v = cm.sellingPlanGroupVariants;
+    changed = join
+      ? await tx.insert(v).values(ids.map(groupId => ({ orgId, groupId, variantId: resourceId }))).onConflictDoNothing().returning({ groupId: v.groupId })
+      : await tx.delete(v).where(and(eq(v.orgId, orgId), inArray(v.groupId, ids), eq(v.variantId, resourceId))).returning({ groupId: v.groupId });
+  }
+  if (changed.length) {
+    const groupIds = changed.map(row => row.groupId);
+    if (join) {
+      const links = kind === "product" ? cm.sellingPlanGroupProducts : cm.sellingPlanGroupVariants;
+      const [over] = await tx.select({ id: links.groupId }).from(links)
+        .where(and(eq(links.orgId, orgId), inArray(links.groupId, groupIds)))
+        .groupBy(links.groupId).having(sql`count(*) > ${MAX_GROUP_RESOURCES}`).limit(1);
+      if (over) throw new WriteError(400, `A group can include at most ${MAX_GROUP_RESOURCES} ${kind}s`);
+    }
+    await tx.update(g).set({ version: sql`${g.version} + 1`, updatedAt: new Date() }).where(and(eq(g.orgId, orgId), inArray(g.id, groupIds)));
+    for (const group of await readGroups(tx, orgId, { groupIds })) {
+      await queueContentEvent(tx, orgId, "selling_plan_groups/update", groupPayload(group));
+    }
+  }
+  return { resourceId, changed: changed.length };
+}
 
 export async function updateGroup(tx: Tx, orgId: string, id: string, expected: number, input: GroupInput, by: GroupWriter) {
   const g = cm.sellingPlanGroups;

@@ -1,10 +1,10 @@
 // Shopify-style cursor connections for the Admin GraphQL API (first/after/last/before/reverse).
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, sql } from "drizzle-orm";
 import type { SQL, SQLWrapper } from "drizzle-orm";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 import { GraphQLError } from "graphql";
 import type { Db } from "../db/client.ts";
-import { legacyIdFromString } from "./gids.ts";
+import { isUuid, legacyIdFromString } from "./gids.ts";
 
 export type PageArgs = {
   first?: number | null;
@@ -94,16 +94,20 @@ export function connection<T, N>(kind: string, items: readonly T[], keyOf: (item
   };
 }
 
-type ConnectionTable = PgTable & { legacyId: PgColumn };
+type ConnectionTable = PgTable & ({ legacyId: PgColumn } | { id: PgColumn });
 
 export type PageSort = {
   // End the tuple with a shop-unique column to give rows with the same sort value a stable order.
   columns: [SQLWrapper, ...SQLWrapper[]];
   descending?: boolean;
+  /** For connections with a text primary key instead of a UUID or numeric legacy ID. */
+  textIdPattern?: RegExp;
 };
 
 export async function paginateInSql<T extends ConnectionTable, N>(
   db: Db, table: T, kind: string, scope: SQL, filter: SQL | undefined, sort: PageSort, args: PageArgs, map: (row: T["$inferSelect"]) => N,
+  // A list can replace large or private values with lighter expressions of the same type.
+  projection?: { [K in keyof T["$inferSelect"]]?: SQL<T["$inferSelect"][K]> },
 ): Promise<Connection<N>> {
   checkBound("first", args.first);
   checkBound("last", args.last);
@@ -112,12 +116,14 @@ export async function paginateInSql<T extends ConnectionTable, N>(
   const sortValues = sort.columns.map((column) => sql`(${column})::text`);
   const anchor = async (raw: string | null | undefined) => {
     if (!raw) return undefined;
-    const id = legacyIdFromString(cursorKey(kind, raw));
+    const key = cursorKey(kind, raw);
+    const id = "legacyId" in table ? legacyIdFromString(key)
+      : (sort.textIdPattern?.test(key) ?? isUuid(key)) ? key : null;
     if (id === null) return undefined;
     const [row] = await db.select({ key: sql<string[]>`array[${sql.join(sortValues, sql`, `)}]` }).from(source)
       // By the caller's scope (the shop, and for an app token the window it may read), not by the query's filter: a row that has left the query since the page was
       // served still marks the place, and a row the caller may never read marks none (a cursor is unsigned, so it can name any row).
-      .where(and(scope, eq(table.legacyId, id)));
+      .where(and(scope, eq("legacyId" in table ? table.legacyId : table.id, id)));
     return row?.key;
   };
   const [after, before] = await Promise.all([anchor(args.after), anchor(args.before)]);
@@ -130,8 +136,9 @@ export async function paginateInSql<T extends ConnectionTable, N>(
   const fromEnd = args.first == null && args.last != null;
   const size = args.first ?? args.last ?? ADMIN_DEFAULT_PAGE_SIZE;
   const order = descending !== fromEnd ? desc : asc;
-  const page = db.select().from(source);
-  page.where(and(filter, seek(after, descending), seek(before, !descending)));
+  const page = projection ? db.select({ ...getTableColumns(source), ...projection }).from(source) : db.select().from(source);
+  // A search predicate can narrow the caller’s authorized rows, never replace that scope.
+  page.where(and(and(scope, filter), seek(after, descending), seek(before, !descending)));
   page.orderBy(...sort.columns.map(order));
   page.limit(size + 1);
   let items = await page as T["$inferSelect"][];
@@ -146,7 +153,7 @@ export async function paginateInSql<T extends ConnectionTable, N>(
     hasPreviousPage = true;
   }
 
-  return connection(kind, items, (row) => String(row.legacyId), map, hasNextPage, hasPreviousPage);
+  return connection(kind, items, (row) => String("legacyId" in table ? row.legacyId : row.id), map, hasNextPage, hasPreviousPage);
 }
 
 /** Slices an already-ordered list with Relay/Shopify cursor pagination. Validates first/last bounds. */

@@ -79,6 +79,12 @@ describe("scopes against fields", () => {
 
   // The expectations are written out here on purpose: they are not read from the guard's own table.
   const READS: { name: string; query: string; field: string; anyOf: string[] }[] = [
+    { name: "productsCount", query: "{ productsCount { count } }", field: "productsCount", anyOf: ["read_products"] },
+    { name: "productVariantsCount", query: "{ productVariantsCount { count } }", field: "productVariantsCount", anyOf: ["read_products"] },
+    { name: "ordersCount", query: "{ ordersCount { count } }", field: "ordersCount", anyOf: ["read_orders"] },
+    { name: "customersCount", query: "{ customersCount { count } }", field: "customersCount", anyOf: ["read_customers"] },
+    { name: "collectionsCount", query: "{ collectionsCount { count } }", field: "collectionsCount", anyOf: ["read_products"] },
+    { name: "locationsCount", query: "{ locationsCount { count } }", field: "locationsCount", anyOf: ["read_locations", "read_inventory"] },
     { name: "products", query: "{ products(first: 1) { nodes { id title } } }", field: "products", anyOf: ["read_products"] },
     { name: "product by node", query: "{ products(first: 1) { nodes { id } } }", field: "products", anyOf: ["read_products"] },
     { name: "customers", query: "{ customers(first: 1) { nodes { id } } }", field: "customers", anyOf: ["read_customers"] },

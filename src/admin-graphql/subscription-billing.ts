@@ -7,13 +7,15 @@
 // Not here: a cycle's edited contract and its own attempts, and cycles already billed (a cycle is listed from the next billing date on).
 import { and, eq } from "drizzle-orm";
 import { subscriptionContracts } from "../db/schema.ts";
+import { paramsDigest } from "../governance/canonical.ts";
+import type { Params } from "../governance/port.ts";
 import { shownBody } from "../governance/run.ts";
 import { addInterval } from "../subscriptions/contracts.ts";
 import type { ContractRow } from "../subscriptions/contracts.ts";
-import { cycleNode, cyclesOf, selectNextCycle } from "../subscriptions/customer-api.ts";
+import { cycleNode, cyclesOf, selectNextCycle, selectSkippedCycle } from "../subscriptions/customer-api.ts";
 import type { Cycle } from "../subscriptions/customer-api.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { runGoverned } from "./mutations.ts";
+import { findPriorGovRequest, runGoverned } from "./mutations.ts";
 import type { GenericUserError } from "./mutations.ts";
 import { emptyConnection, paginate } from "./paging.ts";
 import type { PageArgs } from "./paging.ts";
@@ -77,7 +79,53 @@ export const subscriptionBillingQueryResolvers: Record<string, (parent: unknown,
   },
 };
 
+type ScheduleEdit = {
+  billingCycleInput: { contractId: string; selector: Selector };
+  input: { reason: string; skip?: boolean | null; billingDate?: string | null };
+};
+
+// Only a single upcoming skip or restoration is representable. Moving the contract's
+// next charge would also move later cycles, so it cannot implement a per-cycle date edit.
+async function scheduleEdit(_parent: unknown, args: ScheduleEdit, ctx: AdminGraphqlCtx) {
+  const { billingCycleInput, input } = args;
+  const { contractId, selector } = billingCycleInput;
+  const refused = (field: string[], message: string, code = "INVALID") =>
+    ({ billingCycle: null, userErrors: [error(field, message, code)] });
+  const field = ["billingCycleInput", "selector"];
+  if ((selector.date == null) === (selector.index == null)) return refused(field, "Choose a billing cycle by index or date");
+  if (input.billingDate != null) {
+    return input.skip ? refused(["input", "billingDate"], "A skipped cycle cannot have a billing date", "BILLING_DATE_SET_ON_SKIPPED")
+      : refused(["input", "billingDate"], "Editing one cycle's billing date is unsupported");
+  }
+  if (input.skip == null) return refused(["input"], "Give a schedule change", "EMPTY_BILLING_CYCLE_EDIT_SCHEDULE_INPUT");
+  const c = await findReadableContract(ctx, contractId);
+  if (!c) return refused(["billingCycleInput", "contractId"], "Subscription contract does not exist");
+  const action = input.skip ? "cm.subscription.skip" : "cm.subscription.unskip";
+  const digest = paramsDigest(args);
+  const prior = await findPriorGovRequest(ctx, action);
+  let target: Cycle;
+  let params: Params;
+  if (prior?.scheduleDigest === digest && prior.contractId === c.id) {
+    params = prior;
+    target = { index: Number(prior.cycleIndex), at: new Date(String(prior.expectedCycleAt ?? prior.skippedAt)), skipped: input.skip };
+  } else {
+    const chosen = input.skip ? selectNextCycle(c, selector) : selectSkippedCycle(c, selector);
+    if ("error" in chosen) return refused(field, chosen.error);
+    target = { ...chosen.next, skipped: input.skip };
+    const at = target.at.toISOString();
+    params = {
+      contractId: c.id, cycleIndex: target.index, reason: input.reason, scheduleDigest: digest,
+      ...(input.skip ? { customerId: null, by: "staff", expectedCycleAt: at } : { skippedAt: at }),
+    };
+  }
+  const ran = await runGoverned(ctx, action, params, { field, allowedCodes: INVALID_ONLY });
+  if (!ran.ok) return { billingCycle: null, userErrors: ran.userErrors };
+  ctx.memo.clear();
+  return { billingCycle: billingCycleNode(ctx, await freshContract(ctx, c.id), target), userErrors: [] };
+}
+
 export const subscriptionBillingMutationResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
+  subscriptionBillingCycleScheduleEdit: scheduleEdit,
   subscriptionContractSetNextBillingDate: async (_p, { contractId, date }: { contractId: string; date: string }, ctx) => {
     const c = await findContract(ctx, contractId);
     if (!c) return { contract: null, userErrors: [error(["contractId"], "Subscription contract does not exist")] };

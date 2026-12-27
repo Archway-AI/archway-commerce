@@ -1,13 +1,17 @@
 import { createHash, randomBytes, randomUUIDv7 } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
+import { servesShop } from "../ops/payments-shop.ts";
 import { isPhone } from "../checkout/consent.ts";
 import type { Ctx } from "../context.ts";
+import { mailingAddress } from "../orders/address.ts";
+import type { MailingAddress } from "../orders/address.ts";
+import { validateAddress } from "../customer/addresses.ts";
 import { verifiedCustomerSession } from "../customer/store.ts";
 import { type Tx, withTx } from "../db/client.ts";
 import { carts, checkouts } from "../db/schema.ts";
 import type { Attribute, CartMetafield, DeliveryAddress } from "../db/schema.ts";
-import { applyDiscountFunctions, recordFunctionRuns } from "../functions/apply.ts";
-import { inboundGid } from "../format.ts";
+import { applyCartValidations, applyDiscountFunctions, type CartValidationError, recordFunctionRuns } from "../functions/apply.ts";
+import { gid, inboundGid } from "../format.ts";
 import { applyGiftCards, giftCardRemovedMessage } from "../giftcards/cart.ts";
 import type { GiftCardChange } from "../giftcards/cart.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
@@ -15,15 +19,27 @@ import type { PricingInputs } from "../pricing/load.ts";
 import { adjustedUnit, loadPlans, noPlans, planContext, planIdsOf } from "../subscriptions/plans.ts";
 import type { PlanContext, PlanInfo } from "../subscriptions/plans.ts";
 import { presentDiscount, presentInputs, presentLine, presentPlan } from "../markets/apply.ts";
-import { applyCartMarket, rateMemo, shopMarkets, unpackMarkets } from "../markets/store.ts";
+import { applyCartMarket, rateMemo, shopMarkets, unmatchedCountry, unpackMarkets } from "../markets/store.ts";
 import type { RateMemo } from "../markets/store.ts";
 import { mergeCartMetafields, parseCartMetafields, type CartMetafieldInput } from "./metafields.ts";
+import { functionInputs, transformSnapshot } from "./transforms.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
 import { priceCart } from "./pricing.ts";
 import type { DiscountRejectionReason, PriceContext, PriceLine } from "./pricing.ts";
 import { lockFailure, lockHolders } from "../customer/holders.ts";
-import { applyPicks, cartDeliveryGroups } from "./delivery-groups.ts";
+import { applyPicks, cartDeliveryGroups, withShippingOption } from "./delivery-groups.ts";
 import { loadCart, loadDiscounts, loadCartItems, loadNewCartItems, saveCart } from "./store.ts";
 import type { CartRow, Line, PricingVariant, Variant } from "./store.ts";
+
+type BillingInput = Partial<Omit<MailingAddress, "name" | "countryCode" | "provinceCode">>;
+
+type CartPayment = {
+  amount: { amount: string | number; currencyCode: string };
+  freePaymentMethod?: { billingAddress: BillingInput } | null;
+  directPaymentMethod?: object | null;
+  walletPaymentMethod?: object | null;
+  sourceIdentifier?: string | null;
+};
 
 type Buyer = {
   email?: string | null;
@@ -44,6 +60,13 @@ type LineInput = {
 type AddLine = LineInput & { merchandiseId: string; parent?: object | null };
 type UpdateLine = LineInput & { id?: string | null; viewKey?: string | null };
 
+type SelectableAddress = {
+  address?: { deliveryAddress?: Partial<DeliveryAddress> | null; copyFromCustomerAddressId?: string | null } | null;
+  selected?: boolean | null;
+  oneTimeUse?: boolean | null;
+  validationStrategy?: "COUNTRY_CODE_ONLY" | "STRICT" | null;
+};
+
 export type CreateInput = {
   lines?: AddLine[] | null;
   buyerIdentity?: Buyer | null;
@@ -51,22 +74,29 @@ export type CreateInput = {
   attributes?: Attribute[] | null;
   discountCodes?: string[] | null;
   giftCardCodes?: string[] | null;
-  delivery?: object | null;
+  delivery?: { addresses?: SelectableAddress[] | null } | null;
   metafields?: CartMetafieldInput[] | null;
   sourceName?: string | null;
 };
 
 export type CartChange =
-  | { kind: "create"; input: CreateInput }
+  | { kind: "create"; input: CreateInput; forCheckout?: boolean }
   | { kind: "add"; lines: AddLine[] }
   | { kind: "update"; lines: UpdateLine[] }
   | { kind: "remove"; lineIds: string[]; viewKeys?: string[] | null }
   | { kind: "discount"; discountCodes: string[] }
   | { kind: "editDiscount"; code: string; remove: boolean }
   | { kind: "buyer"; buyerIdentity: Buyer }
+  | { kind: "payment"; payment: CartPayment }
+  | { kind: "billing"; billingAddress?: BillingInput | null }
+  | { kind: "removePersonalData" }
   | { kind: "note"; note: string }
   | { kind: "attributes"; attributes: Attribute[] }
   | { kind: "giftCards"; change: GiftCardChange }
+  | { kind: "addressesAdd"; addresses: SelectableAddress[] }
+  | { kind: "addressesReplace"; addresses: SelectableAddress[] }
+  | { kind: "addressesUpdate"; addresses: (SelectableAddress & { id: string })[] }
+  | { kind: "addressesRemove"; addressIds: string[] }
   | { kind: "deliveryOptions"; selectedDeliveryOptions: { deliveryGroupId: string; deliveryOptionHandle: string }[] };
 
 type CartCredentials = { token: string; key: string };
@@ -89,6 +119,7 @@ export const parseCartId = (gid: string): CartCredentials | null => {
 };
 const hashKey = (key: string) => createHash("sha256").update(key).digest("hex");
 export const cartGid = ({ token, key }: CartCredentials) => `gid://shopify/Cart/${token}?key=${key}`;
+export const deliveryAddressGid = (cart: CartRow) => `gid://shopify/CartSelectableAddress/${cart.deliveryAddressId ?? cart.token}`;
 export const lineGid = (token: string, id: string) => `gid://shopify/CartLine/${id}?cart=${token}`;
 
 export function lineUuid(gid: string | null | undefined, token: string) {
@@ -144,13 +175,14 @@ function toCountryCode(value: string): string | null {
   return countryCodes.get(trimmed.toLowerCase()) ?? null;
 }
 
-/** A delivery address from either place the Storefront API takes one: buyerIdentity.deliveryAddressPreferences or cart.delivery.addresses (both MailingAddressInput). */
+/** Normalize country names and region codes for both cart address input forms. */
 function readAddress(input: unknown, field: string[]): DeliveryAddress | UserError {
   const raw = (input ?? {}) as Record<string, unknown>;
-  const countryCode = typeof raw.country === "string" ? toCountryCode(raw.country) : null;
+  const country = raw.countryCode ?? raw.country;
+  const countryCode = typeof country === "string" ? toCountryCode(country) : null;
   if (!countryCode) return userError(field, "The delivery address needs a country.", "ADDRESS_FIELD_IS_REQUIRED");
   const text = (value: unknown) => (typeof value === "string" && value ? value.slice(0, 255) : null);
-  const province = text(raw.province);
+  const province = text(raw.provinceCode ?? raw.province);
   // The checkout page's phone rule (consent.ts isPhone), as at every other door.
   const phone = typeof raw.phone === "string" ? raw.phone.trim() : "";
   if (phone && !isPhone(phone)) return userError([...field, "phone"], "The phone number is not a phone number (at least 7 digits).");
@@ -163,15 +195,93 @@ function readAddress(input: unknown, field: string[]): DeliveryAddress | UserErr
   };
 }
 
-function setAddresses(cart: CartRow, entries: unknown[], pick: (entry: unknown) => unknown, field: string[]): UserError | undefined {
-  if (entries.length > 1) return userError(field, "Only one delivery address is supported.", "TOO_MANY_DELIVERY_ADDRESSES");
-  if (!entries.length) {
-    cart.deliveryAddress = null;
+function setBilling(cart: CartRow, input?: BillingInput | null): UserError | undefined {
+  if (input == null) {
+    cart.billingAddress = null;
     return;
   }
-  const address = readAddress(pick(entries[0]), [...field, "0"]);
-  if ("message" in address) return address;
+  for (const [field, value] of Object.entries(input)) {
+    if (value && (!value.isWellFormed() || value.includes("\u0000"))) {
+      return userError(["billingAddress", field], "Invalid address text.", "ADDRESS_FIELD_DOES_NOT_MATCH_EXPECTED_PATTERN");
+    }
+  }
+  const country = input.country?.trim();
+  const countryCode = country ? toCountryCode(country) : null;
+  const path = ["billingAddress", "country"];
+  if (!country) return userError(path, "A billing country is required.", "ADDRESS_FIELD_IS_REQUIRED");
+  if (!countryCode) return userError(path, "Unknown billing country.", "ADDRESS_FIELD_DOES_NOT_MATCH_EXPECTED_PATTERN");
+  const region = input.province?.trim() || null;
+  const code = region && /^[a-z0-9]{1,3}$/i.test(region) ? region.toUpperCase() : null;
+  const [error] = validateAddress({
+    address1: input.address1 ?? null, address2: input.address2 ?? null, city: input.city ?? null,
+    company: input.company ?? null, countryCode, firstName: input.firstName ?? null,
+    lastName: input.lastName ?? null, phoneNumber: input.phone ?? null, zip: input.zip ?? null, zoneCode: code,
+  });
+  if (error) {
+    const key = error.field[1];
+    const name = key === "zoneCode" ? "province" : key === "countryCode" ? "country" : key === "phoneNumber" ? "phone" : key;
+    const reason = error.code.endsWith("_MISSING") ? "ADDRESS_FIELD_IS_REQUIRED"
+      : error.code === "TOO_LONG" ? "ADDRESS_FIELD_IS_TOO_LONG"
+      : error.code === "CONTAINS_HTML_TAGS" ? "ADDRESS_FIELD_CONTAINS_HTML_TAGS" : "ADDRESS_FIELD_DOES_NOT_MATCH_EXPECTED_PATTERN";
+    return userError(["billingAddress", name], error.message, reason);
+  }
+  if (region && region.length > 255) return userError(["billingAddress", "province"], "Province is too long.", "ADDRESS_FIELD_IS_TOO_LONG");
+  if (region && /<[^>]*>/.test(region)) return userError(["billingAddress", "province"], "Invalid province.", "ADDRESS_FIELD_CONTAINS_HTML_TAGS");
+  cart.billingAddress = mailingAddress({ ...input, country: null, countryCode, province: code ? null : region, provinceCode: code });
+}
+
+function setDestination(cart: CartRow, address: DeliveryAddress | null, update = false) {
+  const previous = cart.deliveryAddress;
+  if (!address || !previous || address.countryCode !== previous.countryCode || address.provinceCode !== previous.provinceCode ||
+      address.zip !== previous.zip || address.city !== previous.city || address.address1 !== previous.address1 || address.address2 !== previous.address2) {
+    cart.selectedDeliveryOptions = null;
+  }
+  if (!update) cart.deliveryAddressId = address ? randomUUIDv7() : null;
   cart.deliveryAddress = address;
+}
+
+const tooManyAddresses = (field: string[]) => userError(field, "Only one delivery address is supported.", "TOO_MANY_DELIVERY_ADDRESSES");
+const invalidAddressId = (field: string[]) => userError(field, "Invalid delivery address ID.", "INVALID_DELIVERY_ADDRESS_ID");
+
+function setSelectableAddress(cart: CartRow, entries: SelectableAddress[], field: string[], update = false): UserError | undefined {
+  if (entries.length > 1) return tooManyAddresses(field);
+  if (!entries.length) {
+    if (update) return userError(field, "Give a delivery address to update.", "MINIMUM_NOT_MET");
+    setDestination(cart, null);
+    return;
+  }
+  const entry = entries[0];
+  const at = [...field, "0"];
+  // The cart persists one selected destination. Never silently turn a saved, unselected
+  // or one-time address into a normal checkout destination.
+  if (entry.selected === false) return userError([...at, "selected"], "This cart requires the delivery address to be selected.");
+  if (entry.oneTimeUse) return userError([...at, "oneTimeUse"], "One-time delivery addresses are unavailable.");
+  if (entry.address?.copyFromCustomerAddressId != null) {
+    return userError([...at, "address", "copyFromCustomerAddressId"], "Enter the delivery address directly.", "INVALID_DELIVERY_ADDRESS_ID");
+  }
+  const path = [...at, "address", "deliveryAddress"];
+  const merged = { ...(update ? cart.deliveryAddress : null), ...entry.address?.deliveryAddress };
+  for (const [key, value] of Object.entries(merged)) {
+    if (value && value.length > 255) return userError([...path, key], "Address fields cannot exceed 255 characters.", "ADDRESS_FIELD_IS_TOO_LONG");
+  }
+  if (!merged.countryCode) return userError([...path, "countryCode"], "The delivery address needs a country.", "ADDRESS_FIELD_IS_REQUIRED");
+  const address = readAddress(merged, path);
+  if ("message" in address) return address;
+  if (entry.validationStrategy === "STRICT") {
+    const [error] = validateAddress({
+      address1: address.address1 ?? null, address2: address.address2 ?? null, city: address.city ?? null,
+      company: address.company ?? null, countryCode: address.countryCode, firstName: address.firstName ?? null,
+      lastName: address.lastName ?? null, phoneNumber: address.phone ?? null, zip: address.zip ?? null, zoneCode: address.provinceCode ?? null,
+    }, { requireZone: true });
+    if (error) {
+      const name = error.field[1];
+      const key = name === "zoneCode" ? "provinceCode" : name === "phoneNumber" ? "phone" : name;
+      const code = error.code.endsWith("_MISSING") ? "ADDRESS_FIELD_IS_REQUIRED"
+        : error.code === "CONTAINS_HTML_TAGS" ? "ADDRESS_FIELD_CONTAINS_HTML_TAGS" : "ADDRESS_FIELD_DOES_NOT_MATCH_EXPECTED_PATTERN";
+      return userError([...path, key], error.message, code);
+    }
+  }
+  setDestination(cart, address, update);
 }
 
 function applyBuyer(cart: CartRow, input: Buyer, field: string[]): UserError | undefined {
@@ -183,8 +293,11 @@ function applyBuyer(cart: CartRow, input: Buyer, field: string[]): UserError | u
   }
   if (input.deliveryAddressPreferences != null) {
     if (!Array.isArray(input.deliveryAddressPreferences)) return userError([...field, "deliveryAddressPreferences"], "Invalid delivery address preferences.");
-    const error = setAddresses(cart, input.deliveryAddressPreferences, (entry) => (entry as { deliveryAddress?: unknown }).deliveryAddress, [...field, "deliveryAddressPreferences"]);
-    if (error) return error;
+    if (input.deliveryAddressPreferences.length > 1) return tooManyAddresses([...field, "deliveryAddressPreferences"]);
+    const entry = input.deliveryAddressPreferences[0] as { deliveryAddress?: unknown } | undefined;
+    const address = entry ? readAddress(entry.deliveryAddress, [...field, "deliveryAddressPreferences", "0"]) : null;
+    if (address && "message" in address) return address;
+    setDestination(cart, address);
   }
   // Emails are stored lowercase: the table refuses anything else.
   if (input.email !== undefined) {
@@ -218,9 +331,9 @@ function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[
       }
       const buyerError = input.buyerIdentity && applyBuyer(cart, input.buyerIdentity, ["input", "buyerIdentity"]);
       if (buyerError) return buyerError;
-      const addresses = (input.delivery as { addresses?: unknown[] } | null | undefined)?.addresses;
+      const addresses = input.delivery?.addresses;
       if (addresses) {
-        const error = setAddresses(cart, addresses, (entry) => ((entry as { address?: { deliveryAddress?: unknown } }).address ?? {}).deliveryAddress, ["input", "delivery", "addresses"]);
+        const error = setSelectableAddress(cart, addresses, ["input", "delivery", "addresses"]);
         if (error) return error;
       }
       cart.note = input.note ?? null;
@@ -250,6 +363,50 @@ function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[
       cart.discountCodes = change.kind === "discount" ? normalizeDiscounts(codes) : codes;
       break;
     }
+    case "removePersonalData":
+      if (cart.status !== "open" || cart.successUrl || cart.cancelUrl || cart.expiresAt) {
+        return userError(["cartId"], "Personal data can only be removed from an open Storefront cart.");
+      }
+      cart.buyerEmail = null;
+      cart.buyerPhone = null;
+      cart.buyerCountry = null;
+      cart.verifiedCustomerId = null;
+      cart.verifiedSessionId = null;
+      cart.emailHolderId = null;
+      cart.emailWrittenAt = null;
+      cart.note = null;
+      cart.attributes = [];
+      cart.cartMetafields = [];
+      cart.billingAddress = null;
+      cart.discountCodes = [];
+      cart.giftCardKeys = [];
+      cart.useStoreCredit = false;
+      setDestination(cart, null);
+      for (const [id, line] of lines) {
+        if (line.attributes.length) lines.set(id, { ...line, attributes: [] });
+      }
+      break;
+    case "payment": {
+      const payment = change.payment;
+      if (!payment.freePaymentMethod || payment.directPaymentMethod || payment.walletPaymentMethod || payment.sourceIdentifier != null) {
+        return userError(["payment"], "Use checkout for this payment method.", "PAYMENT_METHOD_NOT_SUPPORTED");
+      }
+      const amount = payment.amount.amount;
+      if (amount !== 0 && (typeof amount !== "string" || !/^0+(?:\.0+)?$/.test(amount))) {
+        return userError(["payment", "amount", "amount"], "A free payment must have a zero amount.", "INVALID_PAYMENT");
+      }
+      const { billingAddress } = payment.freePaymentMethod;
+      for (const field of ["address1", "city"] as const) {
+        if (!billingAddress[field]?.trim()) {
+          return userError(["payment", "freePaymentMethod", "billingAddress", field], "Enter your billing address.", "ADDRESS_FIELD_IS_REQUIRED");
+        }
+      }
+      const error = setBilling(cart, billingAddress);
+      if (error) return { ...error, field: ["payment", "freePaymentMethod", ...error.field] };
+      break;
+    }
+    case "billing":
+      return setBilling(cart, change.billingAddress);
     case "buyer":
       return applyBuyer(cart, change.buyerIdentity, ["buyerIdentity"]);
     case "note":
@@ -257,6 +414,23 @@ function applyChange(cart: CartRow, lines: Map<string, Line>, variants: Variant[
       break;
     case "giftCards":
       // Decided in writeCart, which can read the cards.
+      break;
+    case "addressesAdd":
+      if (!change.addresses.length) return userError(["addresses"], "Give a delivery address to add.", "MINIMUM_NOT_MET");
+      if (cart.deliveryAddress) return tooManyAddresses(["addresses"]);
+      return setSelectableAddress(cart, change.addresses, ["addresses"]);
+    case "addressesReplace":
+      return setSelectableAddress(cart, change.addresses, ["addresses"]);
+    case "addressesUpdate":
+      if (change.addresses.length && (!cart.deliveryAddress || inboundGid(change.addresses[0].id) !== deliveryAddressGid(cart))) {
+        return invalidAddressId(["addresses", "0", "id"]);
+      }
+      return setSelectableAddress(cart, change.addresses, ["addresses"], true);
+    case "addressesRemove":
+      if (!change.addressIds.length) return userError(["addressIds"], "Give a delivery address to remove.", "MINIMUM_NOT_MET");
+      if (change.addressIds.length > 1) return tooManyAddresses(["addressIds"]);
+      if (!cart.deliveryAddress || inboundGid(change.addressIds[0]) !== deliveryAddressGid(cart)) return invalidAddressId(["addressIds", "0"]);
+      setDestination(cart, null);
       break;
     case "deliveryOptions":
       // Decided in writeCart, against the groups the cart is priced into.
@@ -355,14 +529,14 @@ function changeLines(
  * Holds each tracked, deny-when-sold-out line to the stock. Shopify keeps a line the shop cannot sell at quantity 0 in the answer to the
  * change that added it, so those lines are returned in `soldOut` (the table of lines holds only quantities above 0, so they are not saved).
  */
-function enforceStock(token: string, lines: Map<string, Line>, variants: ReadonlyMap<string, Variant>) {
+function enforceStock(token: string, lines: Map<string, Line>, variants: ReadonlyMap<string, Variant>, expanded: ReadonlySet<string> | null) {
   const remaining = new Map<string, number>();
   const warnings: Warning[] = [];
   const soldOut: Line[] = [];
 
   for (const [id, line] of lines) {
     const variant = variants.get(line.variantId);
-    if (!variant || !variant.inventoryTracked || variant.inventoryPolicy !== "deny") continue;
+    if (!variant || expanded?.has(id) || !variant.inventoryTracked || variant.inventoryPolicy !== "deny") continue;
 
     const available = Number(variant.available);
     const allowed = remaining.get(variant.id) ?? available;
@@ -427,6 +601,13 @@ export function priceSnapshot<V extends PricingVariant>(
   return { cart, entries, pricing, inputs, priceLines, priceContext, discounts: presentedDiscounts };
 }
 
+/** The storefront may complete a one-time, digital, zero-total purchase without a payment provider. */
+export function acceptsFreePayment({ cart, entries, inputs }: ReturnType<typeof priceSnapshot>, totalMinor: bigint) {
+  return cart.status === "open" && totalMinor === 0n && inputs.taxMode === "none" &&
+    !cart.useStoreCredit && !cart.giftCardKeys.length && !inputs.giftCards.length &&
+    entries.length > 0 && entries.every(({ line, variant }) => !line.sellingPlanId && !variant.isGiftCard && !variant.requiresShipping);
+}
+
 export type CartSnapshot = ReturnType<typeof priceSnapshot<Variant>> & { credentials: CartCredentials };
 
 /**
@@ -436,23 +617,11 @@ export type CartSnapshot = ReturnType<typeof priceSnapshot<Variant>> & { credent
 export const shopTaxMode = (inputs: Pick<PricingInputs, "taxMode" | "taxExemptCustomerId">): "none" | "stripe_tax" =>
   inputs.taxExemptCustomerId ? "stripe_tax" : inputs.taxMode;
 
-export function applySnapshotDiscountFunctions(orgId: string, snapshot: ReturnType<typeof priceSnapshot>) {
-  return applyDiscountFunctions({
-    orgId,
-    cart: snapshot.cart,
-    entries: snapshot.entries,
-    priceLines: snapshot.priceLines,
-    basePricing: snapshot.pricing,
-    discounts: snapshot.discounts,
-    priceContext: snapshot.priceContext,
-    presentmentCurrencyRate: snapshot.inputs.presentment?.rateText ?? "1.0",
-    verifiedCustomer: snapshot.inputs.verifiedCustomer,
-    functions: snapshot.inputs.functions,
-    shopTimeZone: snapshot.inputs.shopTimeZone,
-  });
+export function applySnapshotDiscountFunctions(orgId: string, snapshot: ReturnType<typeof priceSnapshot>, locale?: Pick<Ctx, "language" | "country">) {
+  return applyDiscountFunctions({ ...functionInputs(orgId, snapshot), language: locale?.language, country: locale?.country });
 }
 
-async function cartSnapshot(tx: Tx, ctx: Ctx, cart: CartRow, credentials: CartCredentials, now: Date, sessionNow: Date): Promise<CartSnapshot> {
+async function cartSnapshot(tx: Tx, ctx: Ctx, cart: CartRow, credentials: CartCredentials, now: Date, sessionNow: Date, selectedShippingOptionId?: string | null): Promise<CartSnapshot> {
   // Priced in the market that serves the country now, not the one the cart was made in (it may have been disabled since). Saved by the next write.
   // The shop's markets and rates are read once: the market is chosen on them and the same ones price the cart.
   const [shop] = await shopMarkets(tx, ctx.orgId);
@@ -463,7 +632,11 @@ async function cartSnapshot(tx: Tx, ctx: Ctx, cart: CartRow, credentials: CartCr
   const discounts = await loadDiscounts(tx, ctx.orgId, cart.discountCodes);
   const inputs = await loadPricingInputs(tx, ctx.orgId, cart, now, variants.map(v => v.id), sessionNow, { markets, rates });
   const plans = await loadPlans(tx, ctx.orgId, planIdsOf(lines));
-  return { credentials, ...priceSnapshot(cart, lines, new Map(variants.map(v => [v.id, v])), discounts, inputs, now, plans) };
+  // Checkout selections affect the price and Function inputs, while the cart retains its own saved picks.
+  const selection = withShippingOption(cart.selectedDeliveryOptions, selectedShippingOptionId);
+  const pricedCart = selection === cart.selectedDeliveryOptions ? cart : { ...cart, selectedDeliveryOptions: selection };
+  const snapshot = priceSnapshot(pricedCart, lines, new Map(variants.map(v => [v.id, v])), discounts, inputs, now, plans);
+  return { ...snapshot, cart, credentials };
 }
 
 type SetFields = { kind: "set"; fields: CartMetafield[] };
@@ -503,7 +676,7 @@ export async function writeCartMetafields(ctx: Ctx, gid: string, change: SetFiel
   });
 }
 
-export async function readCart(ctx: Ctx, gid: string): Promise<CartSnapshot | null> {
+export async function readCart(ctx: Ctx, gid: string, selectedShippingOptionId?: string | null): Promise<CartSnapshot | null> {
   const credentials = parseCartId(gid);
   if (!credentials) return null;
   const now = new Date();
@@ -512,12 +685,39 @@ export async function readCart(ctx: Ctx, gid: string): Promise<CartSnapshot | nu
     const cart = await loadCart(tx, ctx.orgId, credentials.token, hashKey(credentials.key), false);
     // A paid or expired cart is gone as far as the storefront is concerned, as with Shopify: its cookie then points at nothing and a new cart starts.
     if (!cart || cart.status === "completed" || (cart.expiresAt && cart.expiresAt <= now)) return null;
-    return cartSnapshot(tx, ctx, cart, credentials, now, sessionNow);
+    return cartSnapshot(tx, ctx, cart, credentials, now, sessionNow, selectedShippingOptionId);
   }, { isolationLevel: "repeatable read", accessMode: "read only", orgId: ctx.orgId });
   if (!snapshot || snapshot.inputs.functions.length === 0) return snapshot;
-  const { pricing, runs } = await applySnapshotDiscountFunctions(ctx.orgId, snapshot);
-  await recordFunctionRuns(ctx.db, runs);
-  return { ...snapshot, pricing };
+  const transformed = await transformSnapshot(ctx.db, ctx.orgId, snapshot);
+  const { pricing, runs } = await applySnapshotDiscountFunctions(ctx.orgId, transformed, ctx);
+  await recordFunctionRuns(ctx.db, [...transformed.transformRuns, ...runs]);
+  return { ...transformed, credentials, pricing };
+}
+
+/** Copy only catalog references and quantities. Free text, codes and buyer credentials never cross carts. */
+export async function cloneCart(ctx: Ctx, source: string): Promise<CartWritten> {
+  const key = parseCartId(source);
+  const input = key && await withTx(ctx.db, async tx => {
+    const cart = await loadCart(tx, ctx.orgId, key.token, hashKey(key.key), false);
+    if (!cart || cart.status === "completed" || (cart.expiresAt && cart.expiresAt <= new Date())) return null;
+    const { lines, variants } = await loadCartItems(tx, ctx.orgId, cart.id, []);
+    const merchandise = new Map(variants.map(v => [v.id, gid("ProductVariant", v.legacyId)]));
+    const plans = await loadPlans(tx, ctx.orgId, planIdsOf(lines));
+    const items: AddLine[] = [];
+    for (const line of lines) {
+      const merchandiseId = merchandise.get(line.variantId);
+      const plan = line.sellingPlanId && plans.get(line.sellingPlanId)?.plan;
+      if (!merchandiseId || (line.sellingPlanId && !plan) || line.discountable === false) {
+        return userError(["cartId"], "The cart contains an item that cannot be cloned.");
+      }
+      items.push({ merchandiseId, quantity: line.quantity, sellingPlanId: plan ? gid("SellingPlan", plan.legacyId) : null });
+    }
+    return { lines: items };
+  }, { isolationLevel: "repeatable read", accessMode: "read only", orgId: ctx.orgId });
+  if (!input || "message" in input) {
+    return { cart: null, warnings: [], userErrors: [input ?? userError(["cartId"], "The specified cart does not exist.")] };
+  }
+  return writeCart(ctx, { kind: "create", input });
 }
 
 const discountWarningMessages: Record<DiscountRejectionReason, string> = {
@@ -534,13 +734,48 @@ const discountWarningMessages: Record<DiscountRejectionReason, string> = {
   DISCOUNT_CUSTOMER_USAGE_LIMIT_REACHED: "This customer has already used this discount code.",
 };
 
-export type CartWritten = { cart: CartSnapshot | null; userErrors: UserError[]; warnings: Warning[]; discountRejection?: DiscountRejectionReason };
+export type CartWritten = { cart: CartSnapshot | null; userErrors: UserError[]; warnings: Warning[]; validationErrors?: CartValidationError[]; discountRejection?: DiscountRejectionReason };
 
 type OfferGuard = { checkoutId: string; cartVersion: number; unitMinor: string; currency: string };
+
+// Translate edits of projected lines back to saved quantities. A merge consumes
+// only the quantities named by the guest. Never persist its parent as merchandise.
+function sourceChange(cart: CartRow, change: Extract<CartChange, { kind: "update" | "remove" }>, entries: { line: Line }[]): CartChange | UserError {
+  const parents = new Map(entries.filter(e => e.line.transform?.mergedFrom).map(e => [e.line.id, e.line.transform!.mergedFrom!]));
+  if (!parents.size) return change;
+  const consumed = new Map([...parents.values()].flat().map(p => [p.lineId, p.quantity]));
+  const visible = new Map(entries.map(({ line }) => [line.id, line.quantity]));
+  const edits: UpdateLine[] = [];
+  const inputs: UpdateLine[] = change.kind === "remove" ? change.lineIds.map(id => ({ id, quantity: 0 })) : change.lines;
+  const field = change.kind === "remove" ? "lineIds" : "lines";
+  if (change.kind === "remove" && change.viewKeys?.length) return userError(["viewKeys"], "Cart line view keys are unavailable.");
+  if (inputs.length > MAX_INPUT) return userError([field], "Too many cart lines.", "MAXIMUM_EXCEEDED");
+  const seen = new Set<string>();
+  for (const [index, input] of inputs.entries()) {
+    const id = lineUuid(input.id, cart.token);
+    const path = [field, String(index)];
+    if (!id || !visible.has(id) || seen.has(id)) return userError(path, "Invalid cart line ID.", "INVALID_MERCHANDISE_LINE");
+    seen.add(id);
+    const parts = parents.get(id);
+    if (parts) {
+      if (input.quantity !== 0 || input.viewKey != null) return userError(path, "Remove this bundle to change its components.", "INVALID_MERCHANDISE_LINE");
+      for (const part of parts) consumed.set(part.lineId, 0);
+    } else if (consumed.has(id)) {
+      if (input.quantity == null || input.quantity < 0 || input.merchandiseId != null || input.attributes != null ||
+          input.sellingPlanId !== undefined || input.viewKey != null) return userError(path, "Only the remaining quantity can be changed.", "INVALID_MERCHANDISE_LINE");
+      visible.set(id, input.quantity);
+    } else edits.push(input);
+  }
+  for (const [id, quantity] of consumed) {
+    if (quantity === 0 || seen.has(id)) edits.push({ id: lineGid(cart.token, id), quantity: quantity + (visible.get(id) ?? 0) });
+  }
+  return { kind: "update", lines: edits };
+}
 
 export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offer?: OfferGuard): Promise<CartWritten> {
   const fail = (error: UserError) => ({ cart: null, userErrors: [error], warnings: [] });
   const missingCart = () => fail(userError(["cartId"], "The specified cart does not exist."));
+  if (change.kind === "payment" && (!ctx.completion || !servesShop(ctx.completion.paymentsShop, ctx.orgId))) return missingCart();
   // Shopify: adding to a cart that does not exist makes a new cart with the lines, and says so in userErrors. A storefront holding a stale
   // cart id then switches to the cart in the answer.
   const replaceMissing = async (): Promise<CartWritten> => {
@@ -584,8 +819,8 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
         orgId, id: randomUUIDv7(), token: credentials.token, keySha256: hash, currency: shopCurrency, marketId: null, version: 0,
         status: "open", createdAt: now, updatedAt: now, buyerEmail: null, buyerPhone: null, buyerCountry: ctx.country,
         verifiedCustomerId: null, verifiedSessionId: null, emailHolderId: null, emailWrittenAt: null,
-        note: null, attributes: [], cartMetafields: [], discountCodes: [], giftCardKeys: [], useStoreCredit: false, deliveryAddress: null, selectedDeliveryOptions: null,
-        successUrl: null, cancelUrl: null, expiresAt: null,
+        note: null, attributes: [], cartMetafields: [], discountCodes: [], giftCardKeys: [], useStoreCredit: false, billingAddress: null, deliveryAddressId: null, deliveryAddress: null, selectedDeliveryOptions: null,
+        successUrl: null, cancelUrl: null, expiresAt: null, freePaymentVersion: null, completionAttemptSha256: null,
       };
     } else {
       if (!cart) return "missing" as const;
@@ -623,8 +858,25 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     const requestedPlans = inputLines.flatMap(({ sellingPlanId }) => sellingPlanId == null ? [] : inboundGid(sellingPlanId));
     const plans = requestedPlans.length || before.some(line => line.sellingPlanId)
       ? await planContext(tx, orgId, planIdsOf(before), requestedPlans, variants.map(v => v.id)) : noPlans();
+    const previousEmail = cart.buyerEmail;
+    const previousCustomer = cart.verifiedCustomerId;
     const previousCodeCount = cart.discountCodes.length;
-    const error = applyChange(cart, lines, variants, change, plans, shopCurrency);
+    let editInputs: PricingInputs | undefined;
+    let edit: CartChange = change;
+    if (change.kind === "update" || change.kind === "remove") {
+      const byId = new Map(variants.map(v => [v.id, v]));
+      // Editing lines cannot move the buyer, but the merchant may have changed the market.
+      await applyCartMarket(tx, orgId, cart, shopCurrency, markets, rates);
+      editInputs = await loadPricingInputs(tx, orgId, cart, now, [...byId.keys()], sessionNow, { markets, rates });
+      if (editInputs.functions.some(f => f.target === CART_TRANSFORM_TARGET)) {
+        const previous = priceSnapshot(cart, before, byId, await loadDiscounts(tx, orgId, cart.discountCodes), editInputs, now, plans.byId);
+        const projection = await transformSnapshot(tx, orgId, previous);
+        const translated = sourceChange(cart, change, projection.entries);
+        if ("message" in translated) return fail(translated);
+        edit = translated;
+      }
+    }
+    const error = applyChange(cart, lines, variants, edit, plans, shopCurrency);
     if (error) return fail(error);
     if (tokenChange?.intent.kind === "clear") {
       cart.verifiedCustomerId = null;
@@ -639,8 +891,15 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
       cart.verifiedSessionId = principal.sessionId;
       cart.buyerEmail = principal.email;
     }
+    // An address entered by one buyer must not follow a cart into another account.
+    if (previousEmail !== cart.buyerEmail || previousCustomer !== cart.verifiedCustomerId) cart.billingAddress = null;
+    // A buy link spends a use on redirect. Refuse an unsupported destination before the cart is saved.
+    if (change.kind === "create" && change.forCheckout &&
+        unmatchedCountry(markets, cart.deliveryAddress?.countryCode || cart.buyerCountry || shop.country)) {
+      return fail(userError(["input", "buyerIdentity", "countryCode"], "Choose a country served by this shop to check out."));
+    }
     // Every write puts the cart in the market that serves its country now: a new cart, a changed country, or a market that was disabled since.
-    await applyCartMarket(tx, orgId, cart, shopCurrency, markets, rates);
+    if (!editInputs) await applyCartMarket(tx, orgId, cart, shopCurrency, markets, rates);
     const giftChange: { change: GiftCardChange; field: string[] } | undefined = change.kind === "giftCards" ? { change: change.change, field: ["giftCardCodes"] }
       : change.kind === "create" && change.input.giftCardCodes?.length ? { change: { kind: "set", codes: change.input.giftCardCodes }, field: ["input", "giftCardCodes"] } : undefined;
     if (giftChange) {
@@ -650,29 +909,52 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     }
 
     const variantsById = new Map(variants.map(v => [v.id, v]));
-    const { warnings, soldOut } = enforceStock(cart.token, lines, variantsById);
-    const after = [...lines.values()];
-    if (after.reduce((sum, line) => sum + line.quantity, 0) > MAX_QUANTITY) {
-      return fail(userError(["lines"], "The cart quantity is too large.", "CART_TOO_LARGE"));
-    }
-
     const discounts = await loadDiscounts(tx, orgId, cart.discountCodes);
-    const inputs = await loadPricingInputs(tx, orgId, cart, now, [...variantsById.keys()], sessionNow, { markets, rates });
+    const inputs = editInputs ?? await loadPricingInputs(tx, orgId, cart, now, [...variantsById.keys()], sessionNow, { markets, rates });
     if (inputs.revokedGiftCardKeys.size) {
       cart.giftCardKeys = cart.giftCardKeys.filter(key => !inputs.revokedGiftCardKeys.has(key));
+    }
+
+    const proposed = [...lines.values()];
+    const shownPlans = planIdsOf(proposed);
+    const shownPlanInfo = shownPlans.every(id => plans.byId.has(id)) ? plans.byId : await loadPlans(tx, orgId, shownPlans);
+    const project = (items: Line[]) => transformSnapshot(tx, orgId, priceSnapshot(cart, items, variantsById, discounts, inputs, now, shownPlanInfo));
+    // An expanded parent sells its components. The parent's own stock can be zero.
+    // Evaluate the guest before clamping stock, then reprice only if quantities changed.
+    const transforms = inputs.functions.some(f => f.target === CART_TRANSFORM_TARGET);
+    const tooLarge = () => fail(userError(["lines"], "The cart quantity is too large.", "CART_TOO_LARGE"));
+    if (transforms && proposed.reduce((sum, l) => sum + l.quantity, 0) > MAX_QUANTITY) return tooLarge();
+    const projected = transforms ? await project(proposed) : null;
+    const expanded = projected && new Set(projected.entries.flatMap(({ line }) =>
+      line.transform?.components && !line.transform.mergedFrom ? [line.id] : []));
+    const { warnings, soldOut } = enforceStock(cart.token, lines, variantsById, expanded);
+    const after = [...lines.values()];
+    if (after.reduce((sum, line) => sum + line.quantity, 0) > MAX_QUANTITY) return tooLarge();
+    // A sold-out line appears at zero in this response only.
+    const shown = [...after, ...soldOut];
+    const snapshot = projected && !warnings.length ? projected : await project(shown);
+    if (projected && snapshot !== projected) snapshot.transformRuns.unshift(...projected.transformRuns);
+    if (inputs.revokedGiftCardKeys.size) {
       warnings.push({ code: "PAYMENTS_GIFT_CARDS_UNAVAILABLE", message: giftCardRemovedMessage, target: cartGid(credentials) });
     }
-    // The answer shows the sold-out lines at quantity 0; what is saved and priced for the next read does not hold them.
-    const shown = [...after, ...soldOut];
-    // Every plan the lines carry now was read for this change (planContext: the lines' own and the ones it names); one it did not read is read here.
-    const shownPlans = planIdsOf(shown);
-    const shownPlanInfo = shownPlans.every(id => plans.byId.has(id)) ? new Map(shownPlans.map(id => [id, plans.byId.get(id)!])) : await loadPlans(tx, orgId, shownPlans);
-    let snapshot = priceSnapshot(cart, shown, variantsById, discounts, inputs, now, shownPlanInfo);
+    const checkRate = change.kind === "deliveryOptions" && inputs.functions.some(fn =>
+      fn.target === DELIVERY_OPTIONS_TRANSFORM_TARGET || fn.target === DELIVERY_CUSTOMIZATION_TARGET);
     if (change.kind === "deliveryOptions") {
-      const picked = applyPicks(cartDeliveryGroups(cart.token, snapshot.pricing, cart.selectedDeliveryOptions), cart.selectedDeliveryOptions, change.selectedDeliveryOptions);
+      const pick = (pricing: typeof snapshot.pricing) => applyPicks(
+        cartDeliveryGroups(cart.token, pricing, cart.selectedDeliveryOptions), cart.selectedDeliveryOptions, change.selectedDeliveryOptions);
+      let picked = pick(snapshot.pricing);
+      if ("error" in picked && checkRate) {
+        // Hiding a shipment can replace split profiles with one whole-order pickup group.
+        // Retry against the buyer's view before validating the proposed cart below.
+        const shown = await applySnapshotDiscountFunctions(orgId, snapshot, ctx);
+        snapshot.transformRuns.push(...shown.runs);
+        picked = pick(shown.pricing);
+        if ("error" in picked) return { kind: "invalidRate" as const, error: picked.error, runs: snapshot.transformRuns };
+      }
       if ("error" in picked) return fail(picked.error);
       cart.selectedDeliveryOptions = picked.selection;
-      snapshot = priceSnapshot(cart, shown, variantsById, discounts, inputs, now, shownPlanInfo);
+      snapshot.priceContext.deliverySelection = picked.selection;
+      snapshot.pricing = priceCart(snapshot.priceLines, snapshot.discounts, cart.currency, snapshot.priceContext);
     }
 
     if (offer) {
@@ -686,19 +968,61 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     }
     const unchanged = change.kind === "editDiscount" && cart.discountCodes.length === previousCodeCount;
     const addedCode = change.kind === "editDiscount" && !change.remove && !unchanged ? change.code : null;
-    const priced = addedCode ? await applySnapshotDiscountFunctions(orgId, snapshot) : null;
+    // A guest may refuse a proposed cart, but can never prevent the buyer from clearing personal data.
+    const validate = change.kind !== "removePersonalData" && inputs.functions.some(fn => fn.target === VALIDATION_TARGET);
+    const priced = validate || checkRate || addedCode || change.kind === "payment"
+      ? await applySnapshotDiscountFunctions(orgId, snapshot, ctx) : null;
+    // A syntactically valid rate can be hidden by a merchant rule on the proposed cart.
+    // Check the final, transformed options before persisting any part of this selection.
+    if (checkRate && priced) {
+      const groups = cartDeliveryGroups(cart.token, priced.pricing, cart.selectedDeliveryOptions);
+      const picked = applyPicks(groups, cart.selectedDeliveryOptions, change.selectedDeliveryOptions);
+      if ("error" in picked) {
+        return { kind: "invalidRate" as const, error: picked.error, runs: [...snapshot.transformRuns, ...priced.runs] };
+      }
+    }
+    if (change.kind === "payment") {
+      if (!shown.length) return fail(userError(["payment"], "Your cart is empty.", "INVALID_PAYMENT_EMPTY_CART"));
+      if (change.payment.amount.currencyCode !== cart.currency) {
+        return fail(userError(["payment", "amount", "currencyCode"], "Use the cart currency.", "INVALID_PAYMENT"));
+      }
+      if (warnings.length || snapshot.transformBlocked || !priced || !acceptsFreePayment(snapshot, priced.pricing.totalMinor)) {
+        return fail(userError(["payment"], "Review the cart and continue in checkout.", "PAYMENT_METHOD_NOT_APPLICABLE"));
+      }
+    }
     if (priced && addedCode) {
       const applied = priced.pricing.discountCodes.find(d => d.code.toLowerCase() === addedCode.toLowerCase());
       if (!applied?.applicable) {
         const reason: DiscountRejectionReason = applied?.reason ?? "DISCOUNT_NOT_FOUND";
-        return { kind: "refused" as const, reason, runs: priced.runs };
+        return { kind: "refused" as const, reason, runs: [...snapshot.transformRuns, ...priced.runs] };
       }
     }
 
+    if (validate && priced) {
+      const { errors, runs } = await applyCartValidations({
+        ...functionInputs(orgId, snapshot), pricing: priced.pricing, step: "CART_INTERACTION",
+        language: ctx.language, country: ctx.country,
+      });
+      priced.runs.push(...runs);
+      if (errors.length) {
+        return {
+          kind: "invalid" as const,
+          validationErrors: errors,
+          runs: [...snapshot.transformRuns, ...priced.runs],
+        };
+      }
+    }
     if (change.kind === "create") {
       await tx.insert(carts).values({ orgId, id: cart.id, token: cart.token, keySha256: hash, currency: cart.currency, marketId: cart.marketId, cartMetafields: cart.cartMetafields, version: 0 });
     }
-    const saved = unchanged ? cart : await saveCart(tx, orgId, cart, before, lines, tokenChange?.intent.kind === "bind");
+    const mode = change.kind === "removePersonalData" ? "clear" : change.kind === "payment" ? "payment"
+      : tokenChange?.intent.kind === "bind" ? "bind" : "normal";
+    const saved = unchanged ? cart : await saveCart(tx, orgId, cart, before, lines, mode);
+    // These runs observed the proposed cart under this write's lock. Bind their
+    // guest diagnostics to the revision just saved so a later clear wins.
+    for (const run of [...snapshot.transformRuns, ...(priced?.runs ?? [])]) {
+      if (run.cartBuyer?.version !== undefined) run.cartBuyer.version = saved.version;
+    }
     return { kind: "saved" as const, cart: { ...snapshot, cart: saved, credentials }, warnings, priced };
   }, { orgId: ctx.orgId }).catch((error: unknown) => {
     // A row this write needs is held by another request (an erasure of the buyer, say) and the wait ran out, or the two deadlocked, or the address changed hands while the write took its rows: nothing was
@@ -709,15 +1033,22 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
   if (written === "paid") return writeCart(ctx, { kind: "create", input: { lines: change.kind === "add" ? change.lines : [] } });
   if (written === "missing") return change.kind === "add" ? replaceMissing() : missingCart();
   if (!("kind" in written)) return written;
-  if (written.kind === "refused") {
-    await recordFunctionRuns(ctx.db, written.runs);
+  if (written.kind === "refused" || written.kind === "invalid" || written.kind === "invalidRate") {
+    await recordFunctionRuns(ctx.db, written.runs, { metadataOnly: true });
+    if (written.kind === "invalidRate") return fail(written.error);
+    if (written.kind === "invalid") {
+      const { validationErrors } = written;
+      // The Storefront API uses path segments, while checkout extensions use the original JSON path.
+      const userErrors = validationErrors.map(({ message, target }) => userError(target.match(/[\w-]+/g) ?? ["cart"], message, "VALIDATION_CUSTOM"));
+      return { cart: null, userErrors, warnings: [], validationErrors };
+    }
     return { cart: null, discountRejection: written.reason, userErrors: [], warnings: [] };
   }
 
   let snapshot = written.cart;
   if (written.priced || snapshot.inputs.functions.length > 0) {
-    const { pricing, runs } = written.priced ?? await applySnapshotDiscountFunctions(ctx.orgId, snapshot);
-    await recordFunctionRuns(ctx.db, runs);
+    const { pricing, runs } = written.priced ?? await applySnapshotDiscountFunctions(ctx.orgId, snapshot, ctx);
+    await recordFunctionRuns(ctx.db, [...snapshot.transformRuns, ...runs]);
     snapshot = { ...snapshot, pricing };
   }
 

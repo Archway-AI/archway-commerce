@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { eq } from "drizzle-orm";
-import { orders, paymentTransactions, shops, shopDomains } from "../db/schema.ts";
+import { createApp as registerApp, installApp } from "../apps/store.ts";
+import { type Db, withTx } from "../db/client.ts";
+import { shutdownFunctionHost } from "../functions/host.ts";
+import { staticOutputWasm } from "../functions/test-support.ts";
+import { seedKey, testKey } from "../governance/test-support.ts";
+import type { Json } from "../orders/test-support.ts";
+import { createApp } from "../server.ts";
+import { functionRuns, orders, paymentTransactions, shops, shopDomains } from "../db/schema.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
 import { braintreeGateway } from "../payments/braintree-adapter.ts";
 import { FakeBraintree } from "../payments/fake-braintree.ts";
@@ -15,12 +22,7 @@ import { assetUrl } from "./asset-names.ts";
 import { checkoutDepsFor } from "./config.ts";
 import { newCart, seedShop, testApp, testDatabase } from "./test-support.ts";
 
-test("Braintree checkout grants, wallet CSP, sale and lost-response recovery through the poller", async t => {
-  const { db, drop } = await testDatabase("btcheckout");
-  t.after(drop);
-  const shop = await seedShop(db), other = await seedShop(db);
-  const { orgId } = shop;
-  await db.insert(shopDomains).values({ orgId: other.orgId, host: "another.example", verified: true });
+async function braintreeFixture(db: Db, orgId: string) {
   const credentials = { merchantId: "fake_merchant", merchantAccountId: "fake_cad", privateKey: "fake_private", publicKey: "fake_public", environment: "sandbox" as const };
   const account = await registerPaymentAccount(db, orgId, { paymentProvider: "braintree", merchantRef: credentials.merchantId, live: false, accepting: true });
   const child = await registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: credentials.merchantAccountId, currency: "CAD" });
@@ -29,10 +31,117 @@ test("Braintree checkout grants, wallet CSP, sale and lost-response recovery thr
   const fake = new FakeBraintree(credentials.merchantAccountId, "CAD");
   const gateway = braintreeGateway(db, route, credentials, { gateway: fake });
   const settings = { ...settingsFromEnv({ PAYMENTS_PRIMARY_PROVIDER: "braintree" }), braintree: credentials };
+  const deps = { ...checkoutDepsFor({}, settings, paymentsFromSettings(settings, {}, [gateway])), paymentsShop: orgId };
+  return { credentials, route, child, fake, gateway, settings, deps };
+}
+
+test("app activation pins wallet placement through return, nonce verification and deactivation", async t => {
+  const { db, drop } = await testDatabase("payment_activation");
+  t.after(drop);
+  t.after(shutdownFunctionHost);
+  const shop = await seedShop(db);
+  const { orgId } = shop;
+  const { deps, fake } = await braintreeFixture(db, orgId);
+  const app = await createApp(db, deps);
+  const owner = testKey("payment-app-deployer");
+  await seedKey(db, orgId, owner);
+  const { id, token } = await withTx(db, async tx => {
+    const scopes = ["write_payment_customizations"];
+    const installed = await registerApp(tx, orgId, { title: "Wallet control", kind: "custom", scopes }, "owner");
+    const grant = await installApp(tx, orgId, installed.id, scopes, { display: "owner", keyId: null }, { merge: false });
+    return { id: installed.id, token: grant.token!.token };
+  });
+  const operations = [
+    { paymentMethodHide: { paymentMethodId: "gid://shopify/PaymentCustomizationPaymentMethod/paypal", placements: ["ACCELERATED_CHECKOUT"] } },
+    { paymentMethodRename: { paymentMethodId: "gid://shopify/PaymentCustomizationPaymentMethod/card", name: "Pay by card" } },
+  ];
+  const deployed = await app.request(`/admin/v1/orgs/${orgId}/functions`, {
+    method: "POST", headers: { authorization: `Bearer ${owner}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      appId: id, handle: "wallet-control", apiType: "payment_customization", target: "cart.payment-methods.transform.run", title: "Wallet control",
+      inputQuery: "query { paymentMethods { id name placements } cart { cost { totalAmount { amount } } } }",
+      wasmBase64: Buffer.from(staticOutputWasm(JSON.stringify({ operations }))).toString("base64"),
+    }),
+  });
+  assert.equal(deployed.status, 201, await deployed.text());
+
+  async function mutate(query: string, variables = {}) {
+    const res = await app.request("/admin/api/2026-10/graphql.json", {
+      method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": token },
+      body: JSON.stringify({ query, variables }),
+    });
+    const body = await res.json() as Json;
+    assert.equal(body.errors, undefined, JSON.stringify(body));
+    assert.deepEqual(body.data.result.userErrors, []);
+    return body.data.result;
+  }
+  const { paymentCustomization } = await mutate(`mutation {
+    result:paymentCustomizationCreate(paymentCustomization:{title:"Hide express PayPal",functionHandle:"wallet-control",enabled:true}) {
+      paymentCustomization { id enabled shopifyFunction { id handle } } userErrors { code message }
+    }
+  }`);
+  assert.equal(paymentCustomization.enabled, true);
+  assert.equal(paymentCustomization.shopifyFunction.handle, "wallet-control");
+
+  const email = "buyer@example.org";
+  async function open() {
+    const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }], [], email,
+      { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", lastName: "Buyer" });
+    const path = `/checkouts/cn/${cart.token}`;
+    const page = async (handle?: string) => {
+      const response = await app.request(`${path}?key=${cart.key}${handle ? "&wallet_return=" + handle : ""}`);
+      const html = await response.text();
+      assert.equal(response.status, 200, html.slice(0, 200));
+      const attr = (name: string) => new RegExp(`data-${name}="([^"]+)"`).exec(html)![1];
+      const config = JSON.parse(attr("provider-config").replaceAll("&quot;", '"'));
+      return { config, sessionId: attr("session-id"), revision: attr("revision") };
+    };
+    const { config, sessionId, revision } = await page();
+    const confirm = (nonce: string) => app.request(path + "/confirm", {
+      method: "POST", headers: { "content-type": "application/json", origin: "http://localhost" },
+      body: JSON.stringify({ key: cart.key, sessionId, revision, email, nonce }),
+    });
+    return { config, confirm, resume: () => page(config.handle) };
+  }
+  const first = await open();
+  assert.deepEqual(first.config.methods, ["card"]);
+  assert.deepEqual(first.config.methodLabels, { card: "Pay by card" });
+  const [run] = await db.select().from(functionRuns).where(eq(functionRuns.orgId, orgId));
+  assert.equal(run.status, "success");
+  assert.equal((run.inputJson as Json).cart.cost.totalAmount.amount, "15.00");
+  assert.deepEqual((run.inputJson as Json).paymentMethods.map((m: Json) => [m.name, m.placements]), [
+    ["Credit card", ["PAYMENT_METHOD"]], ["PayPal", ["ACCELERATED_CHECKOUT"]],
+  ]);
+  assert.equal(run.functionId, paymentCustomization.shopifyFunction.id);
+  assert.equal(run.paymentCustomizationId, paymentCustomization.id.split("/").at(-1));
+  const toggle = `mutation($id:ID!,$enabled:Boolean!) {
+    result:paymentCustomizationActivation(ids:[$id],enabled:$enabled) { ids userErrors { code message } }
+  }`;
+  await mutate(toggle, { id: paymentCustomization.id, enabled: false });
+  assert.deepEqual((await first.resume()).config.methods, ["card"]);
+  assert.equal((await first.confirm(fake.nonce("paypal"))).status, 409);
+  assert.equal(fake.sales.length, 0);
+  assert.equal((await first.confirm(fake.nonce("card"))).status, 200);
+  assert.equal(fake.sales.length, 1);
+  const second = await open();
+  assert.deepEqual(second.config.methods, ["card", "paypal"]);
+  assert.equal(second.config.methodLabels, undefined);
+  assert.equal((await second.confirm(fake.nonce("paypal"))).status, 200);
+  await mutate(toggle, { id: paymentCustomization.id, enabled: true });
+  assert.deepEqual((await open()).config.methods, ["card"]);
+});
+
+test("Braintree checkout grants, wallet CSP, sale and lost-response recovery through the poller", async t => {
+  const { db, drop } = await testDatabase("btcheckout");
+  t.after(drop);
+  const shop = await seedShop(db), other = await seedShop(db);
+  const { orgId } = shop;
+  await db.insert(shopDomains).values({ orgId: other.orgId, host: "another.example", verified: true });
+  const { credentials, route, child, fake, gateway, settings, deps } = await braintreeFixture(db, orgId);
   assert.deepEqual(paymentsFromSettings(settings, {}).registry(orgId, { db, route }).get(child.id)?.route, route);
   const scheduled = await paymentsFromSettings(settings, {}).scheduledRegistry!(db,orgId);
   assert.deepEqual(scheduled.get(child.id)?.route,route);
-  const app = testApp(db, { ...checkoutDepsFor({}, settings, paymentsFromSettings(settings, {}, [gateway])), paymentsShop: orgId });
+  const app = testApp(db, deps);
   const asset = await app.request(assetUrl("providers/braintree.js"));
   assert.equal(asset.status, 200);
   assert.match(asset.headers.get("cache-control")!, /immutable/);
@@ -120,15 +229,23 @@ test("Hosted Fields, PayPal and Venmo return tokenize through the SDK, with stal
   const cspNonce = "base64-test-nonce";
   const requests: string[] = [];
   let submitted = 0, tornDown = 0;
+  const labels: string[] = [];
+  const walletOrder: string[] = [];
   const elements = {
     "#pay": { disabled: false }, "#checkout-form": { requestSubmit() { submitted++; } },
-    "#payment-element": { replaceChildren() {}, append() {} }, "#express-element": { replaceChildren() {}, append() {} },
+    "#payment-element": {
+      replaceChildren() {}, append(label: string) { labels.push(label); },
+    },
+    "#express-element": {
+      replaceChildren() { walletOrder.length = 0; },
+      prepend(button: { textContent: string }) { walletOrder.unshift(button.textContent); },
+    },
   };
   const root = {
     querySelector: (s: keyof typeof elements) => elements[s],
     dataset: {
       amount: "12.34", currency: "USD", revision: "r1", cspNonce, sessionId: "bt_sess_demo",
-      providerConfig: JSON.stringify({ provider: "braintree", methods: ["card", "paypal", "venmo"], handle: "abc", grantPath: "/checkouts/cn/cart/grant" }),
+      providerConfig: JSON.stringify({ provider: "braintree", methods: ["card", "venmo", "paypal"], methodLabels: { card: "Card <safe>", venmo: "App wallet" }, handle: "abc", grantPath: "/checkouts/cn/cart/grant" }),
     },
   };
   const client = { teardown() { tornDown++; } };
@@ -155,7 +272,7 @@ test("Hosted Fields, PayPal and Venmo return tokenize through the SDK, with stal
     Buttons(args: { onApprove: typeof approve; createOrder: typeof createOrder }) {
       approve = args.onApprove;
       createOrder = args.createOrder;
-      return { isEligible: () => true, render() {} };
+      return { isEligible: () => true, render() { walletOrder.push("PayPal"); } };
     },
   };
   Object.assign(globalThis, { location: { search: "?key=cartKey&wallet_return=abc" }, window: { braintree: sdk, paypal },
@@ -174,8 +291,10 @@ test("Hosted Fields, PayPal and Venmo return tokenize through the SDK, with stal
   const loader = async (name: string, nonce: string) => { assert.equal(nonce, cspNonce); modules.push(name); };
   const adapter = createAdapter({ root, request, loader, loadError: "unavailable" });
   await adapter.ready();
-  assert.deepEqual(modules, ["client", "card", "paypal", "venmo", "dataCollector"]);
+  assert.deepEqual(modules, ["client", "card", "venmo", "paypal", "dataCollector"]);
   await adapter.mount();
+  assert.equal(labels[0], "Card <safe>");
+  assert.deepEqual(walletOrder, ["App wallet", "PayPal"]);
   await adapter.update("r1");
   await adapter.updateEmail("buyer@example.org");
   await adapter.confirm();
@@ -203,15 +322,9 @@ test("TAX-02 a shop whose prices include tax charges the gross it shows through 
   t.after(drop);
   const shop = await seedShop(db);
   const { orgId } = shop;
-  const credentials = { merchantId: "fake_merchant", merchantAccountId: "fake_cad", privateKey: "fake_private", publicKey: "fake_public", environment: "sandbox" as const };
-  const account = await registerPaymentAccount(db, orgId, { paymentProvider: "braintree", merchantRef: credentials.merchantId, live: false, accepting: true });
-  const child = await registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: credentials.merchantAccountId, currency: "CAD" });
-  await db.update(shops).set({ defaultPaymentProvider: "braintree", defaultPaymentAccountId: account.id, pricesIncludeTax: true }).where(eq(shops.orgId, orgId));
-  const route = { paymentProvider: "braintree" as const, orgId, accountId: account.id, merchantAccountId: child.id, live: false };
-  const fake = new FakeBraintree(credentials.merchantAccountId, "CAD");
-  const gateway = braintreeGateway(db, route, credentials, { gateway: fake });
-  const settings = { ...settingsFromEnv({ PAYMENTS_PRIMARY_PROVIDER: "braintree" }), braintree: credentials };
-  const app = testApp(db, { ...checkoutDepsFor({}, settings, paymentsFromSettings(settings, {}, [gateway])), paymentsShop: orgId });
+  const { fake, gateway, deps } = await braintreeFixture(db, orgId);
+  await db.update(shops).set({ pricesIncludeTax: true }).where(eq(shops.orgId, orgId));
+  const app = testApp(db, deps);
   const cart = await newCart(shop, [{ variant: shop.A, quantity: 1 }, { variant: shop.B, quantity: 2 }], [], "buyer@example.org",
     { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", lastName: "Buyer" });
   const path = `/checkouts/cn/${cart.token}`;

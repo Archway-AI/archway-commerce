@@ -151,7 +151,17 @@ export function createAdapter({ root, publishableKey, clientSecret, loadError, a
       elementsOptions: { appearance: root.dataset.stripeAppearance ? JSON.parse(root.dataset.stripeAppearance) : DEFAULT_APPEARANCE },
     });
 
-    const express = checkout.createExpressCheckoutElement({ buttonHeight: 48, layout: { maxColumns: 2, overflow: "auto" } });
+    const order = root.dataset.expressWallets?.split(",").filter(key => ["apple_pay", "google_pay", "link"].includes(key));
+    const hidden = {};
+    if (order) {
+      if (!order.includes("apple_pay")) hidden.applePay = "never";
+      if (!order.includes("google_pay")) hidden.googlePay = "never";
+      if (!order.includes("link")) hidden.link = "never";
+    }
+    const express = checkout.createExpressCheckoutElement({
+      buttonHeight: 48, layout: { maxColumns: 2, overflow: "auto" },
+      ...(order && { paymentMethods: hidden }), ...(order?.length && { paymentMethodOrder: order }),
+    });
     express.mount("#express-element");
     mounted.push(express);
     // Stripe has named this event's payload both ways; either one that is there decides whether the express row shows.
@@ -161,7 +171,7 @@ export function createAdapter({ root, publishableKey, clientSecret, loadError, a
 
     // Contact is this page's own email field, so the payment form does not ask for the email again (Link's "Save my information" box, which also
     // wants a mobile number before it lets the payment through). Link stays available as a button in the express row.
-    const payment = checkout.createPaymentElement({ wallets: { link: "never" } });
+    const payment = checkout.createPaymentElement({ wallets: { ...hidden, link: "never" } });
     payment.mount("#payment-element");
     mounted.push(payment);
     payment.on?.("ready", () => on.paymentReady());

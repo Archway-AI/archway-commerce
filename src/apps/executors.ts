@@ -3,7 +3,7 @@
 import { and, eq } from "drizzle-orm";
 import { object, UserError, uuid, WriteError } from "../admin/input.ts";
 import type { Write } from "../content/executors.ts";
-import { appInstallations, platformApps, shops } from "../db/schema.ts";
+import { appInstallations, apps, platformApps, shops } from "../db/schema.ts";
 import type { Tx } from "../db/client.ts";
 import { subscriptionInput, subscriptionPatch, createSubscription, deleteSubscription, findVisibleSubscription, SubscriptionInvalid, updateSubscription } from "../events/webhooks.ts";
 import type { EventsConfig } from "../events/webhooks.ts";
@@ -164,12 +164,14 @@ export function appExecutors(write: Write, config: EventsConfig): Executors {
     "cm.app.rotate_secret": rotate,
     "cm.app.webhook_subscribe": write(201, async (tx, org, p) => {
       const installationId = uuid(p.installationId, "installationId");
-      const [first] = await tx.select().from(appInstallations).where(and(eq(appInstallations.orgId, org), eq(appInstallations.id, installationId)));
+      const [first] = await tx.select({ appId: apps.id, legacyId: apps.legacyId }).from(appInstallations)
+        .innerJoin(apps, and(eq(apps.orgId, appInstallations.orgId), eq(apps.id, appInstallations.appId)))
+        .where(and(eq(appInstallations.orgId, org), eq(appInstallations.id, installationId)));
       // The app row lock is the one install, uninstall and scope changes take, so a subscription cannot slip in behind an uninstall.
       if (first) await lockApp(tx, org, first.appId);
       const [installation] = await tx.select().from(appInstallations).where(and(eq(appInstallations.orgId, org), eq(appInstallations.id, installationId)));
       if (!installation || installation.uninstalledAt) throw new SubscriptionInvalid(404, [{ field: null, message: "The app is not installed", code: "NOT_INSTALLED" }]);
-      const input = subscriptionInput(body(p), config);
+      const input = subscriptionInput(body(p), config, first?.legacyId);
       const need = topicNeeds(input.topic);
       const effective = expand(installation.grantedScopes);
       const also = topicAlso(input.topic).filter((h) => !effective.has(h));
@@ -191,8 +193,10 @@ export function appExecutors(write: Write, config: EventsConfig): Executors {
       if (!row) throw new UserError(404, "Webhook subscription does not exist", { field: "id", code: "NOT_FOUND" });
       const input = object(body(p).webhookSubscription ?? {}, "webhookSubscription");
       // An app changes its own subscription: it may read what that subscription is sent exactly when it holds read_customers (its flag was set from that scope).
-      const [installation] = await tx.select({ granted: appInstallations.grantedScopes }).from(appInstallations).where(and(eq(appInstallations.orgId, org), eq(appInstallations.id, installationId)));
-      return updateSubscription(tx, org, row.id, subscriptionPatch(row.topic, input, config, row), installation ? expand(installation.granted).has("read_customers") : false);
+      const [installation] = await tx.select({ granted: appInstallations.grantedScopes, legacyId: apps.legacyId }).from(appInstallations)
+        .innerJoin(apps, and(eq(apps.orgId, appInstallations.orgId), eq(apps.id, appInstallations.appId)))
+        .where(and(eq(appInstallations.orgId, org), eq(appInstallations.id, installationId)));
+      return updateSubscription(tx, org, row.id, subscriptionPatch(row.topic, input, config, row, false, installation?.legacyId), installation ? expand(installation.granted).has("read_customers") : false);
     }),
     "cm.app.webhook_unsubscribe": write(200, async (tx, org, p) => {
       const installationId = uuid(p.installationId, "installationId");

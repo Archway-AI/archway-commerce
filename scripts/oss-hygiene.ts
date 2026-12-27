@@ -83,7 +83,7 @@ const ORACLE_IDENTIFIER_EXCEPTIONS: ReadonlyMap<string, (typeof PUBLIC_ORACLE_MA
   ["scripts/lib/images.test.ts", "cdn.shopify.com"],
   ["src/admin/sanitize-page.test.ts", "cdn.shopify.com"],
   ["src/importer/shopify-profile.test.ts", "cdn.shopify.com"],
-  ["src/importer/shopify-profile.ts", "cdn.shopify.com"],
+  ["src/catalog/shopify-images.ts", "cdn.shopify.com"],
 ]);
 const RECORDED_RESPONSE_MARKER = '"requestedQueryCost"';
 const COUPLING_STRINGS = ["@archway-ai/shell", "BASE_API_URL"] as const;

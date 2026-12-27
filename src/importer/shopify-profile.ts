@@ -1,4 +1,5 @@
 // This is a read-only translation. Only store-profile/v1 fields go into the file. Review material stays beside it.
+import { SHOPIFY_IMAGE_ORIGIN } from "../catalog/shopify-images.ts";
 import { sanitizeRichText, WriteError } from "../admin/input.ts";
 import { contrast, DEFAULT_THEME, hexColor, inkOn, parseLogoUrl, type Hex } from "../checkout/theme.ts";
 import { policyInput } from "../content/blog.ts";
@@ -131,7 +132,7 @@ function mapBrand(profile: StoreProfile, brand: Brand, skipped: Set<string>) {
   for (const [key, asset] of [["logoUrl", brand.logo], ["squareLogoUrl", brand.squareLogo], ["coverUrl", brand.coverImage]] as const) {
     if (!asset?.image?.url) continue;
     const url = validated(skipped, "Brand image", () => parseLogoUrl(asset.image!.url));
-    if (!url || new URL(url).origin !== "https://cdn.shopify.com") {
+    if (!url || new URL(url).origin !== SHOPIFY_IMAGE_ORIGIN) {
       skipped.add("Unknown brand image host needs review");
       continue;
     }

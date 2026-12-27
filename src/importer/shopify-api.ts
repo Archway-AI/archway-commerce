@@ -265,7 +265,7 @@ const bulkReads = [
   { kind: "pages", fields: "id handle title body isPublished" },
   { kind: "blogs", fields: "id handle title" },
   { kind: "articles", fields: `id handle title blog { id handle } author { name } body summary isPublished publishedAt tags image { ${image} }` },
-  { kind: "menus", fields: `id handle title items { ${menuItem} items { ${menuItem} items { ${menuItem} } } }` },
+  { kind: "menus", fields: `id handle title isDefault createdAt items { ${menuItem} items { ${menuItem} items { ${menuItem} } } }` },
   { kind: "urlRedirects", fields: "id path target" },
   { kind: "inventoryItems", fields: `id sku variants ${edges("id sku selectedOptions { name value } product { handle }")}
     inventoryLevels(includeInactive: true) ${edges('id location { id name isActive } quantities(names: ["on_hand"]) { name quantity }')}` },

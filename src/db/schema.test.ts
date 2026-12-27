@@ -192,6 +192,11 @@ describe("Drizzle models match the migrated catalog", () => {
         await fresh.query("alter table base.cm__orders drop constraint cm_order_total_check");
       }
       await assert.doesNotReject(runMigrationFile(fresh, readFileSync(new URL(file, MIGRATIONS), "utf8")), file);
+      // 0609 reinstates the two-state email check and 0615 replaces the
+      // immutable columns. Restore both additions from 0920 after each replay.
+      if (file === "0609_sms_consent.sql" || file === "0615_consent_rehome.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0920_customer_consent_sources.sql", MIGRATIONS), "utf8"));
+      }
       if (file === "0854_landed_cost_constraints.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0866_checkout_tipping.sql", MIGRATIONS), "utf8"));
       }
@@ -210,6 +215,10 @@ describe("Drizzle models match the migrated catalog", () => {
       // 0892 rebuilt the email claim indexes that 0867 (replayed on its own here) builds with one topic fewer.
       if (file === "0867_outbox_email_claim_indexes_v2.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0892_back_in_stock_waitlist.sql", MIGRATIONS), "utf8"));
+      }
+      // Each of these recreates the claim indexes using the set of topics at that release.
+      if (["0809_outbox_claim_indexes.sql", "0867_outbox_email_claim_indexes_v2.sql", "0892_back_in_stock_waitlist.sql"].includes(file)) {
+        await runMigrationFile(fresh, readFileSync(new URL("0930_reverse_delivery_email.sql", MIGRATIONS), "utf8"));
       }
       if (file === "0876_scale_hot_path_indexes.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0881_checkouts_cart_org_index.sql", MIGRATIONS), "utf8"));

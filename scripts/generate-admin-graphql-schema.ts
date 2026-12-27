@@ -1,12 +1,32 @@
 // Generates src/admin-graphql/schema.graphql (or an introspection JSON when --output ends with .json) from Shopify's published 2026-10 Admin GraphQL introspection JSON.
 // Prunes QueryRoot, Mutation and domain object types to the subset Archway implements, keeping every field's exact
-// Shopify arguments, types, nullability, input objects and enums. Also applies the documented Archway governance
+// active Shopify arguments, types, nullability, input objects and enums. Also applies the documented Archway governance
 // extensions (UserError.code and PENDING_APPROVAL / GOVERNANCE_DENIED enum codes).
 //
 // Usage:
 //   node scripts/generate-admin-graphql-schema.ts --input /tmp/shopify-admin-2026-10-full.json
 //   node scripts/generate-admin-graphql-schema.ts                 # fetches shopify.dev proxy live
 //   node scripts/generate-admin-graphql-schema.ts --input ... --check
+import { metafieldDefinitionFields, metafieldDefinitionInputs } from "./metafield-definitions-contract.ts";
+import { automaticFields, automaticInputs } from "./automatic-discounts-contract.ts";
+import { purchaseFields } from "./purchase-orders-contract.ts";
+import { publicationFields, publicationInputs } from "./publications-contract.ts";
+import { customerConsentFields } from "./customer-consent-contract.ts";
+import { abandonedFields } from "./abandoned-checkouts-contract.ts";
+import { marketCatalogFields } from "./market-catalogs-contract.ts";
+import { fixedPriceFields } from "./fixed-prices-contract.ts";
+import { marketFields, marketInputs } from "./markets-contract.ts";
+import { offerFields, offerInputs } from "./offers-contract.ts";
+import { transferFields, transferInputs } from "./inventory-transfers-contract.ts";
+import { orderEditFields } from "./order-edits-contract.ts";
+import { returnFields, returnInputs } from "./returns-contract.ts";
+import { shipmentFields, shipmentInputs } from "./shipments-contract.ts";
+import { locationFields, locationInputs } from "./locations-contract.ts";
+import { giftCardFields, giftCardInputs } from "./gift-cards-contract.ts";
+import { editorialFields, editorialInputs } from "./editorial-contract.ts";
+import { segmentMemberFields, segmentMemberInputs } from "./segment-members-contract.ts";
+import { bulkCycleFields, bulkCycleInputs } from "./bulk-cycles-contract.ts";
+import { draftOrderFields, draftOrderInputs } from "./draft-orders-contract.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { buildClientSchema, DEFAULT_DEPRECATION_REASON, getIntrospectionQuery, printSchema, validateSchema } from "graphql";
@@ -18,12 +38,69 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 
 /** Explicit field allowlists for root and domain types. Connection, Edge, Input, Enum, Scalar and small value types keep their fields. */
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
+  ...automaticFields,
+  ...abandonedFields,
+  ...purchaseFields,
+  ...publicationFields,
+  CartTransform: ["id", "createdAt", "functionId", "blockOnFailure", "metafield", "metafields"],
+  PaymentCustomization: ["id", "createdAt", "enabled", "errorHistory", "functionId", "metafield", "metafields", "shopifyFunction", "title"],
+  DeliveryCustomization: ["id", "createdAt", "enabled", "errorHistory", "functionId", "metafield", "metafields", "shopifyFunction", "title"],
+  Validation: ["id", "createdAt", "enabled", "blockOnFailure", "errorHistory", "metafield", "metafields", "shopifyFunction", "title"],
+  ShopifyFunction: ["id", "apiType", "apiVersion", "app", "appBridge", "appKey", "description", "handle", "inputQuery", "title", "useCreationUi"],
+  ...marketFields,
+  ...marketCatalogFields,
+  ...fixedPriceFields,
+  Market: [...marketFields.Market, ...marketCatalogFields.Market],
+  ...offerFields,
+  ...transferFields,
+  ...orderEditFields,
+  ...returnFields,
+  ...metafieldDefinitionFields,
+  ...giftCardFields,
+  ...editorialFields,
+  ...segmentMemberFields,
+  ...bulkCycleFields,
+  ...draftOrderFields,
+  Menu: ["createdAt", "handle", "id", "isDefault", "items", "title", "translations"],
+  ShopPolicy: ["id", "body", "createdAt", "title", "translations", "updatedAt", "url", "type"],
   QueryRoot: [
-    "shop", "products", "product", "productByHandle", "collections", "collection",
-    "orders", "order", "customers", "customer",
+    ...abandonedFields.QueryRoot,
+    "taxonomy",
+    "customerPaymentMethod", "webPixel", "paymentTermsTemplates", "tenderTransactions",
+    "files",
+    "automaticDiscountSavedSearches", "codeDiscountSavedSearches", "collectionSavedSearches", "discountRedeemCodeSavedSearches",
+    "draftOrderSavedSearches", "fileSavedSearches", "orderSavedSearches", "productSavedSearches", "urlRedirectSavedSearches",
+    ...automaticFields.QueryRoot,
+    ...purchaseFields.QueryRoot,
+    ...publicationFields.QueryRoot,
+    "cartTransforms",
+    "paymentCustomization", "paymentCustomizations", "shopifyFunction", "shopifyFunctions",
+    "deliveryCustomization", "deliveryCustomizations",
+    "validation", "validations",
+    ...marketFields.QueryRoot,
+    ...marketCatalogFields.QueryRoot,
+    ...transferFields.QueryRoot,
+    ...orderEditFields.QueryRoot, ...returnFields.QueryRoot, ...shipmentFields.QueryRoot,
+    "inventoryProperties",
+    "webhookSubscriptionsCount", "discountCodesCount", "translatableResources", "availableLocales",
+    ...segmentMemberFields.QueryRoot,
+    "segment", "segments", "segmentsCount",
+    "giftCard", "giftCards", "giftCardsCount",
+    "locationByIdentifier", "collectionByIdentifier", "orderByIdentifier", "customerByIdentifier", "productVariantByIdentifier",
+    "metafieldDefinition", "metafieldDefinitions", "metafieldDefinitionTypes", "standardMetafieldDefinitionTemplates",
+    "article", "articleAuthors", "articleTags", "articles", "blog", "blogs", "blogsCount", "page", "pages", "pagesCount",
+    "draftOrderAvailableDeliveryOptions", "draftOrder", "draftOrders", "draftOrdersCount", "menu", "menus", "urlRedirect", "urlRedirects", "urlRedirectsCount",
+    "productTags", "productTypes", "productVendors",
+    "publicApiVersions", "shop", "products", "product", "productByHandle", "collections", "collection",
+    "deliveryProfile", "deliveryProfiles", "locationsAvailableForDeliveryProfilesConnection",
+    "job", "productVariant", "productVariants", "productVariantsCount", "productsCount", "collectionsCount",
+    "domain", "manualHoldsFulfillmentOrders", "pendingOrdersCount",
+    "orders", "order", "ordersCount", "customers", "customer", "customersCount", "locationsCount",
+    "metaobject", "metaobjectByHandle", "metaobjects", "metaobjectDefinition", "metaobjectDefinitionByType", "metaobjectDefinitions",
+    "shopLocales", "translatableResourcesByIds", "translatableResource",
     "inventoryItems", "inventoryItem", "inventoryLevel",
     "locations", "location", "node", "nodes",
-    "codeDiscountNode",
+    "codeDiscountNode", "codeDiscountNodeByCode", "fulfillment", "fulfillmentOrder", "refund",
     "currentAppInstallation", "webhookSubscriptions", "webhookSubscription",
     // CORE-SUB-1: subscription contracts and their billing attempts.
     "subscriptionContracts", "subscriptionContract", "subscriptionBillingAttempts", "subscriptionBillingAttempt",
@@ -36,28 +113,87 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     // SUB-APP-OWNERSHIP2: selling plan groups, which a subscription app makes and owns (db/0807 app_id).
     "sellingPlanGroup", "sellingPlanGroups",
     // T2 bulk operations (db/0894): an operation by id, and the caller's newest of a type.
-    "bulkOperation", "currentBulkOperation",
+    "bulkOperation", "bulkOperations", "currentBulkOperation",
     // T2 fulfillment: a 3PL reads its own service and the fulfillment orders assigned to it.
     "fulfillmentService", "assignedFulfillmentOrders",
   ],
+  Metaobject: ["id", "type", "handle", "createdAt", "updatedAt", "displayName", "field", "fields", "values", "capabilities"],
+  MetaobjectField: ["thumbnail", "definition", "reference", "references", "key", "type", "value", "jsonValue"],
+  MetaobjectCapabilityData: ["publishable"],
+  MetaobjectDefinition: [
+    "id", "name", "type", "description", "displayNameKey", "createdAt", "updatedAt", "fieldDefinitions", "capabilities", "access", "metaobjectsCount",
+  ],
+  MetaobjectFieldDefinition: ["key", "name", "description", "required", "type", "validations", "capabilities"],
+  MetafieldDefinitionType: ["category", "name", "supportedValidations", "supportsDefinitionMigrations"],
+  MetafieldDefinitionValidation: ["name", "type", "value"],
+  MetaobjectAccess: ["storefront"],
+  MetaobjectCapabilities: ["publishable"],
+  ShopLocale: ["locale", "name", "primary", "published", "marketWebPresences"],
+  TranslatableResource: ["resourceId", "translatableContent", "translations"],
+  Translation: ["key", "locale", "market", "outdated", "updatedAt", "value"],
   Mutation: [
-    "productCreate", "productUpdate", "productVariantsBulkUpdate",
-    "inventorySetQuantities", "tagsAdd", "tagsRemove",
-    "orderUpdate", "refundCreate", "fulfillmentCreate",
+    "orderCapture", "transactionVoid",
+    "paymentTermsCreate", "paymentTermsUpdate", "paymentTermsDelete", "paymentReminderSend",
+    "webPixelCreate", "webPixelUpdate", "webPixelDelete",
+    "customerEmailMarketingConsentUpdate", "customerSmsMarketingConsentUpdate", "customerPaymentMethodSendUpdateEmail",
+    "fileCreate", "fileUpdate", "fileDelete",
+    "urlRedirectBulkDeleteAll", "urlRedirectBulkDeleteByIds", "urlRedirectBulkDeleteBySavedSearch", "urlRedirectBulkDeleteBySearch",
+    "savedSearchCreate", "savedSearchUpdate", "savedSearchDelete",
+    ...automaticFields.Mutation,
+    ...publicationFields.Mutation,
+    "cartTransformCreate", "cartTransformDelete",
+    "paymentCustomizationCreate", "paymentCustomizationUpdate", "paymentCustomizationDelete", "paymentCustomizationActivation",
+    "deliveryCustomizationCreate", "deliveryCustomizationUpdate", "deliveryCustomizationDelete", "deliveryCustomizationActivation",
+    "validationCreate", "validationUpdate", "validationDelete",
+    ...marketFields.Mutation,
+    ...fixedPriceFields.Mutation,
+    ...offerFields.Mutation,
+    ...transferFields.Mutation,
+    ...orderEditFields.Mutation, ...returnFields.Mutation, ...shipmentFields.Mutation,
+    "shopPolicyUpdate",
+    "segmentCreate", "segmentDelete", "segmentUpdate",
+    "giftCardUpdate", "giftCardDeactivate", "collectionDelete",
+    "locationAdd", "locationEdit", "locationActivate", "locationDeactivate",
+    "customerAddressCreate", "customerAddressUpdate", "customerAddressDelete", "customerUpdateDefaultAddress",
+    "customerAddTaxExemptions", "customerRemoveTaxExemptions", "customerReplaceTaxExemptions", "metafieldDefinitionCreate",
+    "standardMetafieldDefinitionEnable", "metafieldDefinitionUpdate", "metafieldDefinitionDelete", "metafieldDefinitionPin", "metafieldDefinitionUnpin",
+    "metafieldsDelete",
+    "articleCreate", "articleUpdate", "articleDelete", "pageCreate", "pageUpdate", "pageDelete", "blogCreate", "blogUpdate", "blogDelete",
+    "draftOrderBulkAddTags", "draftOrderBulkRemoveTags", "draftOrderBulkDelete",
+    "draftOrderCalculate", "draftOrderCreateFromOrder", "draftOrderDuplicate", "draftOrderInvoicePreview",
+    "draftOrderCreate", "draftOrderUpdate", "draftOrderDelete",
+    "menuCreate", "menuUpdate", "menuDelete", "urlRedirectCreate", "urlRedirectUpdate", "urlRedirectDelete",
+    "metaobjectCreate", "metaobjectUpdate", "metaobjectUpsert", "metaobjectDelete",
+    "metaobjectDefinitionCreate", "metaobjectDefinitionUpdate", "metaobjectDefinitionDelete",
+    "translationsRegister", "translationsRemove",
+    "deliveryProfileCreate", "deliveryProfileUpdate", "deliveryProfileRemove",
+    "productOptionsCreate", "productOptionUpdate", "productOptionsDelete", "productOptionsReorder",
+    "inventoryBulkToggleActivation", "inventoryDeactivate",
+    "shippingPackageDelete", "shippingPackageMakeDefault", "shippingPackageUpdate",
+    "productCreate", "productUpdate", "productDelete", "productDuplicate", "collectionDuplicate", "collectionReorderProducts",
+    "productReorderMedia", "productVariantAppendMedia", "productVariantDetachMedia",
+    "productVariantsBulkCreate", "productVariantsBulkDelete", "productVariantsBulkReorder", "productVariantsBulkUpdate",
+    "inventoryItemUpdate", "inventoryActivate",
+    "inventorySetQuantities", "inventoryAdjustQuantities", "inventoryMoveQuantities", "tagsAdd", "tagsRemove",
+    "orderOpen", "orderClose", "orderCancel", "orderUpdate", "orderMarkAsPaid", "orderCreateManualPayment", "refundCreate", "fulfillmentCreate",
     "customerCreate", "customerUpdate", "collectionCreate", "collectionUpdate",
-    "discountCodeBasicCreate", "metafieldsSet", "fulfillmentOrderHold", "fulfillmentOrderReleaseHold",
+    "discountCodeBasicCreate", "discountCodeBasicUpdate", "discountCodeActivate", "discountCodeDeactivate", "discountCodeDelete",
+    "metafieldsSet", "fulfillmentOrderHold", "fulfillmentOrderReleaseHold",
     "webhookSubscriptionCreate", "webhookSubscriptionUpdate", "webhookSubscriptionDelete", "appUninstall",
     // CORE-SUB-1 phase 2: a contract is changed through a draft, which changes nothing until it is committed.
     "subscriptionContractUpdate", "subscriptionDraftUpdate", "subscriptionDraftLineAdd", "subscriptionDraftLineUpdate", "subscriptionDraftLineRemove",
     "subscriptionDraftDiscountCodeApply", "subscriptionDraftDiscountRemove", "subscriptionDraftCommit",
     // CORE-SUB-1 phase 3: billing. CORE-SUB-2: unskip.
-    "subscriptionContractSetNextBillingDate", "subscriptionBillingCycleSkip", "subscriptionBillingCycleUnskip", "subscriptionBillingAttemptCreate",
+    ...bulkCycleFields.Mutation,
+    "subscriptionContractSetNextBillingDate", "subscriptionBillingCycleScheduleEdit", "subscriptionBillingCycleSkip", "subscriptionBillingCycleUnskip", "subscriptionBillingAttemptCreate",
     // CORE-SUB-2: a new contract, through a draft or in one call.
+    "subscriptionContractFail", "subscriptionContractPause", "subscriptionContractActivate", "subscriptionContractCancel",
     "subscriptionContractCreate", "subscriptionContractAtomicCreate",
     // BULKCODE1: a code discount's extra codes, added and deleted in bulk.
     "discountRedeemCodeBulkAdd", "discountCodeRedeemCodeBulkDelete",
     // SUB-APP-OWNERSHIP2: an app's selling plan groups and the products and variants they are offered on.
     "sellingPlanGroupCreate", "sellingPlanGroupUpdate", "sellingPlanGroupDelete",
+    "productJoinSellingPlanGroups", "productLeaveSellingPlanGroups", "productVariantJoinSellingPlanGroups", "productVariantLeaveSellingPlanGroups",
     "sellingPlanGroupAddProducts", "sellingPlanGroupRemoveProducts", "sellingPlanGroupAddProductVariants", "sellingPlanGroupRemoveProductVariants",
     // SHIPPING-S2B (db/0830): a 3PL registers a fulfillment service; a merchant submits a fulfillment order to it, which accepts or rejects it.
     "fulfillmentServiceCreate", "fulfillmentOrderSubmitFulfillmentRequest", "fulfillmentOrderAcceptFulfillmentRequest", "fulfillmentOrderRejectFulfillmentRequest",
@@ -72,47 +208,74 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   App: ["id", "apiKey", "title", "handle", "developerName", "embedded", "requestedAccessScopes", "installation"],
   AccessScope: ["handle", "description"],
   WebhookSubscription: [
-    "id", "legacyResourceId", "topic", "format", "includeFields", "metafieldNamespaces", "endpoint", "callbackUrl", "uri", "filter", "name", "createdAt", "updatedAt",
+    "id", "legacyResourceId", "apiVersion", "topic", "format", "includeFields", "metafieldNamespaces", "metafields", "endpoint", "callbackUrl", "uri", "filter", "name", "createdAt", "updatedAt",
   ],
   WebhookEventBridgeEndpoint: ["arn"],
   WebhookPubSubEndpoint: ["pubSubProject", "pubSubTopic"],
   Shop: [
+    "metafield", "metafields",
+    "shopPolicies",
     "id", "name", "email", "contactEmail", "myshopifyDomain", "primaryDomain", "url",
     "currencyCode", "currencyFormats", "ianaTimezone", "billingAddress", "description",
     "createdAt", "updatedAt",
   ],
-  Domain: ["id", "host", "url", "sslEnabled", "createdAt"],
+  Domain: ["id", "host", "url", "sslEnabled", "createdAt", "localization", "marketWebPresence"],
   ShopAddress: [
     "address1", "address2", "city", "company", "country", "countryCodeV2",
     "formatted", "phone", "province", "provinceCode", "zip",
   ],
+  ProductCompareAtPriceRange: ["minVariantCompareAtPrice", "maxVariantCompareAtPrice"],
   Product: [
+    "category", "contextualPricing", "metafields", "combinedListingRole", "defaultCursor", "inCollection", "mediaCount", "compareAtPriceRange", "hasVariantsThatRequiresComponents", "productParents", "hasOutOfStockVariants", "translations",
+    ...publicationFields.Publishable,
+    "sellingPlanGroups", "sellingPlanGroupsCount",
     "id", "legacyResourceId", "handle", "title", "description", "descriptionHtml",
     "vendor", "productType", "tags", "status", "isGiftCard", "createdAt", "updatedAt", "publishedAt",
     "seo", "options", "variants", "variantsCount", "media", "featuredMedia", "collections",
     "totalInventory", "hasOnlyDefaultVariant", "tracksInventory", "priceRangeV2", "metafield",
   ],
+  DeliveryProfile: [
+    "id", "name", "default", "createdAt", "version", "productVariantsCount", "profileItems",
+    "profileLocationGroups", "zoneCountryCount", "activeMethodDefinitionsCount",
+  ],
+  DeliveryProfileLocationGroup: ["locationGroup", "locationGroupZones"],
+  DeliveryLocationGroup: ["id"],
+  DeliveryZone: ["id", "name", "countries"],
+  DeliveryCountry: ["code", "provinces"],
+  DeliveryProvince: ["code"],
+  DeliveryMethodDefinition: ["id", "name", "active", "rateProvider", "methodConditions"],
+  DeliveryRateDefinition: ["id", "price"],
+  DeliveryCondition: ["field", "operator", "conditionCriteria"],
   ProductOption: ["id", "name", "position", "values", "optionValues"],
   ProductOptionValue: ["id", "name", "hasVariants"],
+  ProductVariantBarcode: ["value"],
   ProductVariant: [
+    "contextualPricing", "metafields", "defaultCursor", "translations", "sellableOnlineQuantity", "requiresComponents", "productParents",
+    "barcodes", "sellingPlanGroups", "sellingPlanGroupsCount",
     "id", "legacyResourceId", "title", "displayName", "sku", "barcode", "price", "compareAtPrice",
     "position", "taxable", "inventoryPolicy", "inventoryQuantity", "availableForSale",
     "selectedOptions", "inventoryItem", "image", "media", "product", "createdAt", "updatedAt", "metafield",
   ],
   Media: ["id", "alt", "mediaContentType", "status", "preview", "createdAt", "mediaErrors", "mediaWarnings"],
-  MediaImage: ["id", "alt", "mediaContentType", "status", "image", "preview", "mimeType", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
-  Video: ["id", "alt", "mediaContentType", "status", "preview", "sources", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
-  ExternalVideo: ["id", "alt", "mediaContentType", "status", "preview", "embedUrl", "originUrl", "host", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
-  Model3d: ["id", "alt", "mediaContentType", "status", "preview", "sources", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
+  MediaImage: ["originalSource", "fileErrors", "fileStatus", "id", "alt", "mediaContentType", "status", "image", "preview", "mimeType", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
+  Video: ["filename", "originalSource", "fileErrors", "fileStatus", "id", "alt", "mediaContentType", "status", "preview", "sources", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
+  ExternalVideo: ["fileErrors", "fileStatus", "id", "alt", "mediaContentType", "status", "preview", "embedUrl", "originUrl", "host", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
+  Model3d: ["fileErrors", "fileStatus", "filename", "originalSource", "id", "alt", "mediaContentType", "status", "preview", "sources", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
   Image: ["id", "url", "originalSrc", "src", "altText", "width", "height", "createdAt"],
   MediaPreviewImage: ["image", "status"],
   Collection: [
+    "translations", "createdAt", "hasProduct",
+    "metafields",
+    ...publicationFields.Publishable,
     "id", "legacyResourceId", "handle", "title", "description", "descriptionHtml",
     "sortOrder", "updatedAt", "image", "seo", "ruleSet", "products", "productsCount", "metafield",
   ],
   CollectionRuleSet: ["appliedDisjunctively", "rules"],
   CollectionRule: ["column", "relation", "condition"],
   Order: [
+    "metafields",
+    "paymentTerms", "paymentGatewayNames",
+    ...returnFields.Order, "canMarkAsPaid", "capturable", "totalCapturableSet",
     "id", "legacyResourceId", "name", "email", "phone", "note", "tags", "currencyCode", "cartToken", "checkoutToken", "metafield",
     // Include order amounts in both the market and shop currencies, plus order risk.
     "presentmentCurrencyCode", "riskLevel",
@@ -132,16 +295,19 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "totalDiscountSet", "customAttributes", "lineItemGroup",
   ],
   LineItemGroup: ["id", "title", "quantity", "productId", "variantId", "variantSku", "customAttributes"],
+  TenderTransaction: ["amount", "createdAt", "id", "order", "paymentMethod", "processedAt", "remoteReference", "test"],
   OrderTransaction: [
+    "authorizationExpiresAt", "manualPaymentGateway", "manuallyCapturable", "multiCapturable", "totalUnsettledSet", "paymentId",
     "id", "kind", "status", "gateway", "formattedGateway", "amountSet",
     "createdAt", "processedAt", "order", "parentTransaction", "test",
   ],
   Fulfillment: [
+    ...shipmentFields.Fulfillment,
     "id", "legacyResourceId", "name", "status", "displayStatus", "createdAt", "updatedAt",
     "trackingInfo", "fulfillmentLineItems", "location", "order", "totalQuantity",
   ],
   FulfillmentLineItem: ["id", "lineItem", "quantity", "createdAt", "originalTotalSet", "discountedTotalSet"],
-  FulfillmentOrder: ["id", "status", "requestStatus", "assignedLocation", "lineItems", "order", "createdAt", "updatedAt", "fulfillmentHolds"],
+  FulfillmentOrder: [...shipmentFields.FulfillmentOrder, "id", "status", "requestStatus", "assignedLocation", "lineItems", "order", "createdAt", "updatedAt", "fulfillmentHolds"],
   // SHIPPING-S2B: a third-party fulfillment service and its own location. No permitsSkuSharing or inventory callbacks.
   FulfillmentService: ["id", "serviceName", "handle", "callbackUrl", "trackingSupport", "inventoryManagement", "fulfillmentOrdersOptIn", "requiresShippingMethod", "type", "location", "createdAt"],
   FulfillmentHold: ["id", "handle", "reason", "reasonNotes", "displayReason"],
@@ -149,54 +315,74 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   FulfillmentOrderLineItem: ["id", "totalQuantity", "remainingQuantity", "lineItem", "variant", "sku", "productTitle", "variantTitle"],
   Refund: [
     "id", "legacyResourceId", "note", "createdAt", "updatedAt", "totalRefundedSet", "refundLineItems",
-    "refundShippingLines", "orderAdjustments", "transactions", "order",
+    "refundShippingLines", "orderAdjustments", "transactions", "order", "return",
   ],
   RefundLineItem: ["id", "lineItem", "quantity", "restockType", "subtotalSet", "totalTaxSet"],
   RefundShippingLine: ["id", "createdAt", "shippingLine", "subtotalAmountSet", "taxAmountSet"],
   ShippingLine: ["id", "title"],
   OrderAdjustment: ["id", "createdAt", "amountSet", "taxAmountSet", "reason"],
   Customer: [
+    "metafield", "metafields",
     "id", "legacyResourceId", "firstName", "lastName", "displayName",
     "defaultEmailAddress", "defaultPhoneNumber", "email", "phone", "note", "tags",
-    "taxExempt", "verifiedEmail", "state", "createdAt", "updatedAt",
+    "taxExempt", "taxExemptions", "verifiedEmail", "state", "createdAt", "updatedAt",
     "defaultAddress", "addresses", "addressesV2", "orders", "numberOfOrders", "amountSpent",
     "emailMarketingConsent",
     // CORE-SUB-1: the customer's saved cards and subscription contracts.
     "paymentMethods", "subscriptionContracts",
   ],
-  CustomerEmailAddress: ["emailAddress", "marketingState", "marketingUpdatedAt", "validFormat"],
-  CustomerPhoneNumber: ["phoneNumber"],
+  ...customerConsentFields,
   CustomerEmailMarketingConsentState: ["marketingState", "consentUpdatedAt"],
+  PaymentTermsTemplate: ["id", "name", "translatedName", "description", "paymentTermsType", "dueInDays"],
+  PaymentTerms: ["id", "paymentTermsName", "translatedName", "paymentTermsType", "dueInDays", "due", "overdue", "order", "draftOrder", "paymentSchedules"],
+  PaymentSchedule: ["id", "paymentTerms", "createdAt", "issuedAt", "dueAt", "completedAt", "due", "balanceDue", "totalBalance"],
+  PaymentReminderSendPayload: ["success", "userErrors"],
+  PaymentReminderSendUserError: ["code", "field", "message"],
+  PaymentTermsCreatePayload: ["paymentTerms", "userErrors"],
+  PaymentTermsUpdatePayload: ["paymentTerms", "userErrors"],
+  PaymentTermsDeletePayload: ["deletedId", "userErrors"],
+  PaymentTermsCreateUserError: ["code", "field", "message"],
+  PaymentTermsUpdateUserError: ["code", "field", "message"],
+  PaymentTermsDeleteUserError: ["code", "field", "message"],
+  WebPixel: ["id", "settings"],
+  WebPixelInput: ["settings"],
+  WebPixelCreatePayload: ["webPixel", "userErrors"],
+  WebPixelUpdatePayload: ["webPixel", "userErrors"],
+  WebPixelDeletePayload: ["deletedWebPixelId", "userErrors"],
+  ErrorsWebPixelUserError: ["code", "field", "message"],
   MailingAddress: [
+    "formattedArea", "createdAt", "coordinatesValidated",
     "id", "firstName", "lastName", "name", "company", "address1", "address2",
     "city", "province", "provinceCode", "country", "countryCodeV2", "zip", "phone", "formatted",
   ],
   InventoryItem: [
     "id", "legacyResourceId", "sku", "tracked", "requiresShipping", "createdAt", "updatedAt",
-    "variant", "inventoryLevels", "inventoryLevel", "measurement",
+    "variants", "inventoryLevels", "inventoryLevel", "measurement", "unitCost", "countryCodeOfOrigin", "harmonizedSystemCode", "locationsCount",
+    "countryHarmonizedSystemCodes", "provinceCodeOfOrigin", "duplicateSkuCount", "trackedEditable", "inventoryHistoryUrl",
   ],
-  InventoryLevel: ["id", "createdAt", "updatedAt", "location", "item", "quantities", "canDeactivate"],
+  InventoryLevel: ["id", "isActive", "createdAt", "updatedAt", "location", "item", "quantities", "canDeactivate", "deactivationAlert"],
   InventoryAdjustmentGroup: ["id", "createdAt", "reason", "referenceDocumentUri", "changes"],
   InventoryChange: ["delta", "item", "ledgerDocumentUri", "location", "name", "quantityAfterChange"],
-  Location: ["id", "legacyResourceId", "name", "isActive", "fulfillsOnlineOrders", "address", "inventoryLevels"],
+  ...locationFields,
   LocationAddress: ["address1", "address2", "city", "country", "countryCode", "phone", "province", "provinceCode", "zip", "formatted"],
-  DiscountCodeNode: ["id", "codeDiscount"],
+  DiscountCodeNode: ["id", "codeDiscount", "createdAt"],
   DiscountCodeBasic: [
-    "title", "startsAt", "endsAt", "status", "usageLimit", "appliesOncePerCustomer", "asyncUsageCount",
-    "codes", "codesCount", "combinesWith", "customerGets",
+    "createdAt", "updatedAt", "tags", "title", "startsAt", "endsAt", "status", "usageLimit", "appliesOncePerCustomer", "asyncUsageCount",
+    "codes", "codesCount", "combinesWith", "customerGets", "discountClasses", "minimumRequirement",
     // CORE-SUB-2 item 3: the cycles a code discounts on a subscription contract.
     "recurringCycleLimit",
   ],
-  DiscountCustomerGets: ["value"],
+  DiscountCustomerGets: ["value", "items", "appliesOnOneTimePurchase", "appliesOnSubscription"],
   DiscountPercentage: ["percentage"],
   DiscountAmount: ["amount", "appliesOnEachItem"],
   DiscountRedeemCode: ["id", "code", "asyncUsageCount"],
   DiscountRedeemCodeBulkCreation: ["id", "createdAt", "done", "codesCount", "importedCount", "failedCount", "codes", "discountCode"],
   DiscountRedeemCodeBulkCreationCode: ["code", "discountRedeemCode", "errors"],
   DiscountCombinesWith: ["orderDiscounts", "productDiscounts", "shippingDiscounts"],
-  Metafield: ["id", "namespace", "key", "type", "value", "ownerType", "legacyResourceId"],
-  // CORE-SUB-1: what Archway's contracts hold. No app, calculations, grouped lines or per-line pricing policies.
+  Metafield: ["id", "definition", "owner", "reference", "references", "translatable", "translations", "namespace", "key", "type", "value", "ownerType", "legacyResourceId", "compareDigest", "createdAt", "updatedAt", "sizeInBytes", "jsonValue"],
+  // Contracts retain the agreed unit price. There are no scheduled price changes on native lines.
   SubscriptionContract: [
+    "app",
     "id", "status", "nextBillingDate", "currencyCode", "createdAt", "updatedAt", "note", "customAttributes", "revisionId",
     "billingPolicy", "deliveryPolicy", "deliveryPrice", "deliveryMethod", "lastPaymentStatus", "lastBillingAttemptErrorType",
     "lineCount", "linesCount", "lines", "discounts", "customer", "originOrder", "orders", "billingAttempts",
@@ -204,12 +390,18 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ],
   SubscriptionLine: [
     "id", "title", "variantTitle", "sku", "quantity", "requiresShipping", "taxable", "currentPrice", "lineDiscountedPrice",
-    "customAttributes", "discountAllocations", "productId", "variantId", "sellingPlanId", "sellingPlanName", "variantImage",
+    "customAttributes", "discountAllocations", "productId", "variantId", "sellingPlanId", "sellingPlanName", "variantImage", "pricingPolicy",
   ],
+  SubscriptionPricingPolicy: ["basePrice", "cycleDiscounts"],
+  SubscriptionCyclePriceAdjustment: ["adjustmentType", "adjustmentValue", "afterCycle", "computedPrice"],
   SubscriptionBillingPolicy: ["interval", "intervalCount", "minCycles", "maxCycles", "anchors"],
   SubscriptionDeliveryPolicy: ["interval", "intervalCount", "anchors"],
   SubscriptionDeliveryMethodShipping: ["address", "shippingOption"],
   SubscriptionDeliveryMethodShippingOption: ["code", "description", "presentmentTitle", "title"],
+  SubscriptionDeliveryMethodPickup: ["pickupOption"],
+  SubscriptionDeliveryMethodPickupOption: ["title", "presentmentTitle"],
+  SubscriptionDeliveryMethodLocalDelivery: ["address", "localDeliveryOption"],
+  SubscriptionDeliveryMethodLocalDeliveryOption: ["title", "presentmentTitle"],
   // CORE-SUB-1 phase 2: a draft shows what the contract shows, plus the lines it adds and removes. No billing cycles and no delivery options.
   SubscriptionDraft: [
     "id", "status", "currencyCode", "note", "customAttributes", "nextBillingDate", "billingPolicy", "deliveryPolicy", "deliveryPrice", "deliveryMethod",
@@ -222,15 +414,20 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "nextActionUrl", "respectInventoryPolicy", "subscriptionContract", "paymentGroupId", "paymentSessionId",
   ],
   // CORE-SUB-1: a customer's saved card, from Stripe's payment method events. No mandates; no billing address.
-  CustomerPaymentMethod: ["id", "createdAt", "customer", "instrument", "revokedAt", "revokedReason", "subscriptionContracts"],
+  CustomerPaymentMethod: ["id", "createdAt", "customer", "instrument", "revokedAt", "revokedReason", "subscriptionContracts", "mandates"],
+  PaymentMandateResource: ["id", "createdAt", "resourceId", "resourceType"],
   CustomerCreditCard: [
     "brand", "expiresSoon", "expiryMonth", "expiryYear", "firstDigits", "isRevocable", "lastDigits", "maskedNumber", "name", "source", "virtualLastDigits",
   ],
-  Job: ["id", "done"],
+  OrderCancelPayload: ["job", "jobResult", "orderCancelUserErrors"],
+  OrderCancelJobResult: ["id", "done", "status", "errors", "order"],
+  OrderCancelUserError: ["field", "message", "code"],
+  Job: ["id", "done", "query"],
   BulkOperation: ["id", "status", "errorCode", "type", "query", "objectCount", "rootObjectCount", "fileSize", "url", "partialDataUrl", "createdAt", "completedAt"],
   // SUB-APP-OWNERSHIP2: what Archway's groups hold. No group description, position, summary or translations; a plan has one fixed pricing policy and
   // recurring billing and delivery that are the same; no metafields, inventory policy or translations.
   SellingPlanGroup: [
+    "summary",
     "id", "appId", "name", "merchantCode", "options", "createdAt", "sellingPlans",
     "products", "productsCount", "productVariants", "productVariantsCount", "appliesToProduct", "appliesToProductVariant", "appliesToProductVariants",
   ],
@@ -238,17 +435,38 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
 };
 
 const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
-  DiscountCode: ["DiscountCodeBasic"],
-  DiscountCustomerGetsValue: ["DiscountPercentage", "DiscountAmount"],
-  SubscriptionDeliveryMethod: ["SubscriptionDeliveryMethodShipping"],
+  TaxonomyCategoryAttribute: ["TaxonomyChoiceListAttribute"],
+  MetafieldReference: ["Product", "ProductVariant", "Collection", "Article", "Page", "MediaImage", "Video", "GenericFile", "Metaobject"],
+  DeliveryRateProvider: ["DeliveryRateDefinition"],
+  DiscountItems: ["AllDiscountItems", "DiscountCollections", "DiscountProducts"],
+  Discount: [
+    "DiscountCodeBasic", "DiscountAutomaticBasic", "DiscountCodeFreeShipping", "DiscountAutomaticFreeShipping",
+    "DiscountCodeBxgy", "DiscountAutomaticBxgy",
+  ],
+  DiscountShippingDestinationSelection: ["DiscountCountryAll", "DiscountCountries"],
+  DiscountCustomerBuysValue: ["DiscountQuantity"],
+  DiscountEffect: ["DiscountPercentage"],
+  DiscountAutomatic: ["DiscountAutomaticBasic", "DiscountAutomaticFreeShipping", "DiscountAutomaticBxgy"],
+  DiscountMinimumRequirement: ["DiscountMinimumQuantity", "DiscountMinimumSubtotal"],
+  DiscountCode: ["DiscountCodeBasic", "DiscountCodeFreeShipping", "DiscountCodeBxgy"],
+  DiscountCustomerGetsValue: ["DiscountPercentage", "DiscountAmount", "DiscountOnQuantity"],
+  SubscriptionDeliveryMethod: ["SubscriptionDeliveryMethodShipping", "SubscriptionDeliveryMethodPickup", "SubscriptionDeliveryMethodLocalDelivery"],
   CustomerPaymentInstrument: ["CustomerCreditCard"],
   SellingPlanBillingPolicy: ["SellingPlanFixedBillingPolicy", "SellingPlanRecurringBillingPolicy"],
   SellingPlanDeliveryPolicy: ["SellingPlanFixedDeliveryPolicy", "SellingPlanRecurringDeliveryPolicy"],
-  SellingPlanPricingPolicy: ["SellingPlanFixedPricingPolicy"],
+  // Clients commonly select the base interface and both concrete fragments in one document.
+  // Stored plans currently emit fixed adjustments only. Recurring adjustments still fail on input.
+  SellingPlanPricingPolicy: ["SellingPlanFixedPricingPolicy", "SellingPlanRecurringPricingPolicy"],
 };
 
 /** Concrete types that must be kept whenever their interface (Media) is reachable. */
 const EXTRA_INTERFACE_IMPLEMENTORS: Record<string, readonly string[]> = {
+  File: ["MediaImage", "Video", "GenericFile", "ExternalVideo", "Model3d"],
+  Publishable: ["Product", "Collection"],
+  SegmentFilter: ["SegmentAssociationFilter", "SegmentEnumFilter", "SegmentFloatFilter", "SegmentIntegerFilter", "SegmentBooleanFilter", "SegmentDateFilter", "SegmentEventFilter", "SegmentStringFilter"],
+  MarketRegion: ["MarketRegionCountry"],
+  CalculatedDiscountApplication: ["CalculatedManualDiscountApplication"],
+  ReturnLineItemType: ["ReturnLineItem"],
   Media: ["MediaImage", "Video", "ExternalVideo", "Model3d"],
 };
 
@@ -265,6 +483,15 @@ function namedOf(ref: IntrospectionTypeRef): string {
 }
 
 function allowedFields(type: IntrospectionObjectType | IntrospectionInterfaceType): readonly IntrospectionField[] {
+  // An offline snapshot can include deprecated inputs that regular introspection omits.
+  // Filter before walking references so their legacy input types stay unreachable.
+  return selectedFields(type).map((field) => ({
+    ...field,
+    args: field.args.filter((arg) => !arg.isDeprecated),
+  }));
+}
+
+function selectedFields(type: IntrospectionObjectType | IntrospectionInterfaceType): readonly IntrospectionField[] {
   const allow = FIELD_ALLOWLIST[type.name];
   if (allow) {
     const allowed = new Set(allow);
@@ -282,6 +509,61 @@ function allowedFields(type: IntrospectionObjectType | IntrospectionInterfaceTyp
     return type.fields.filter((f) => f.name === "cursor" || f.name === "node");
   }
   return type.fields;
+}
+
+// Exclude unsupported writes before following input references, so validation rejects
+// a mixed request as a whole instead of applying just the fields we understand.
+const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
+  ...metafieldDefinitionInputs,
+  DeliveryProfileInput: ["name", "variantsToAssociate", "variantsToDissociate", "locationGroupsToCreate", "locationGroupsToUpdate"],
+  DeliveryProfileLocationGroupInput: ["id", "zonesToCreate"],
+  DeliveryLocationGroupZoneInput: ["name", "countries", "methodDefinitionsToCreate"],
+  DeliveryMethodDefinitionInput: ["name", "active", "rateDefinition", "weightConditionsToCreate", "priceConditionsToCreate"],
+  DeliveryRateDefinitionInput: ["price"],
+  OrderIdentifierInput: ["id"],
+  ...locationInputs,
+  ...automaticInputs,
+  ...publicationInputs,
+  PaymentCustomizationInput: ["functionHandle", "title", "enabled", "metafields"],
+  DeliveryCustomizationInput: ["functionHandle", "title", "enabled", "metafields"],
+  ValidationCreateInput: ["functionHandle", "title", "enable", "blockOnFailure", "metafields"],
+  ValidationUpdateInput: ["title", "enable", "blockOnFailure", "metafields"],
+  ...marketInputs,
+  ContextualPricingContext: ["country"],
+  ...offerInputs,
+  ...transferInputs,
+  ...returnInputs,
+  ...shipmentInputs,
+  ...giftCardInputs,
+  ...editorialInputs,
+  ...segmentMemberInputs,
+  PaymentTermsCreateInput: ["paymentTermsTemplateId", "paymentSchedules"],
+  PaymentTermsUpdateInput: ["paymentTermsId", "paymentTermsAttributes"],
+  PaymentTermsInput: ["paymentTermsTemplateId", "paymentSchedules"],
+  PaymentTermsDeleteInput: ["paymentTermsId"],
+  PaymentScheduleInput: ["issuedAt", "dueAt"],
+  OrderCancelRefundMethodInput: ["originalPaymentMethodsRefund", "storeCreditRefund"],
+  OrderCancelStoreCreditRefundInput: ["expiresAt"],
+  ...bulkCycleInputs,
+  ...draftOrderInputs,
+  MetaobjectAccessInput: ["storefront"],
+  MetaobjectCapabilityCreateInput: ["publishable"],
+  MetaobjectCapabilityUpdateInput: ["publishable"],
+  MetaobjectCapabilityDataInput: ["publishable"],
+  MetaobjectFieldDefinitionCreateInput: ["key", "type", "name", "description", "required", "validations", "capabilities"],
+  MetaobjectFieldDefinitionUpdateInput: ["key", "name", "description", "required", "validations", "capabilities"],
+  MetaobjectFieldDefinitionOperationInput: ["create", "update"],
+  MetaobjectDefinitionUpdateInput: ["name", "description", "fieldDefinitions", "access", "displayNameKey", "capabilities"],
+  MetaobjectUpdateInput: ["handle", "fields", "capabilities", "values"],
+};
+
+function supportedInputs(type: Extract<IntrospectionType, { kind: "INPUT_OBJECT" }>) {
+  const fields = INPUT_ALLOWLIST[type.name];
+  const active = type.inputFields.filter((field) => !field.isDeprecated);
+  if (!fields) return active;
+  const inputs = active.filter((field) => fields.includes(field.name));
+  if (inputs.length !== fields.length) throw new Error(`Missing supported inputs on ${type.name}`);
+  return inputs;
 }
 
 export function pruneIntrospection(full: IntrospectionQuery): { data: IntrospectionQuery } {
@@ -308,9 +590,10 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
         enqueue(namedOf(f.type));
         for (const a of f.args) enqueue(namedOf(a.type));
       }
+      if (name === "SellingPlanFixedPricingPolicy") enqueue("SellingPlanPricingPolicyBase");
       for (const impl of EXTRA_INTERFACE_IMPLEMENTORS[name] ?? []) enqueue(impl);
     } else if (t.kind === "INPUT_OBJECT") {
-      for (const f of t.inputFields) enqueue(namedOf(f.type));
+      for (const f of supportedInputs(t)) enqueue(namedOf(f.type));
     } else if (t.kind === "UNION") {
       for (const p of t.possibleTypes) {
         if (UNION_ALLOWLIST[name]?.includes(p.name) ?? true) enqueue(p.name);
@@ -330,6 +613,10 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
     if ((t.kind === "OBJECT" || t.kind === "INTERFACE") && (copy.kind === "OBJECT" || copy.kind === "INTERFACE")) {
       Object.assign(copy, { fields: structuredClone(allowedFields(t) as IntrospectionField[]) });
     }
+    if (copy.kind === "INPUT_OBJECT") Object.assign(copy, { inputFields: supportedInputs(copy) });
+    if (copy.kind === "ENUM" && copy.name === "TranslatableResourceType") {
+      Object.assign(copy, { enumValues: copy.enumValues.filter((v) => !v.isDeprecated) });
+    }
     kept.set(copy.name, copy);
   }
 
@@ -345,9 +632,33 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
       deprecationReason: null,
     });
   }
+  const transferErrorCodes = transferFields.Mutation.map((name) => name[0].toUpperCase() + name.slice(1) + "UserErrorCode");
   for (const enumName of [
-    "ProductVariantsBulkUpdateUserErrorCode", "InventorySetQuantitiesUserErrorCode",
+    "CartTransformCreateUserErrorCode", "CartTransformDeleteUserErrorCode",
+    "PaymentCustomizationErrorCode",
+    "DeliveryCustomizationErrorCode",
+    "ValidationUserErrorCode",
+    "PaymentTermsCreateUserErrorCode", "PaymentTermsUpdateUserErrorCode", "PaymentTermsDeleteUserErrorCode", "PaymentReminderSendUserErrorCode",
+    "SubscriptionBillingCycleBulkUserErrorCode",
+    "ErrorsWebPixelUserErrorCode", "CustomerEmailMarketingConsentUpdateUserErrorCode", "CustomerSmsMarketingConsentErrorCode",
+    ...transferErrorCodes, "MarketUserErrorCode", "PriceListPriceUserErrorCode", "PriceListFixedPricesByProductBulkUpdateUserErrorCode", "ChannelUpdateUserErrorCode", "PublicationUserErrorCode",
+    "ArticleCreateUserErrorCode", "ArticleUpdateUserErrorCode", "ArticleDeleteUserErrorCode", "PageCreateUserErrorCode", "PageUpdateUserErrorCode", "PageDeleteUserErrorCode", "BlogCreateUserErrorCode", "BlogUpdateUserErrorCode", "BlogDeleteUserErrorCode",
+    "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",
+    "MetafieldDefinitionPinUserErrorCode", "MetafieldDefinitionUnpinUserErrorCode", "StandardMetafieldDefinitionEnableUserErrorCode",
+    "LocationAddUserErrorCode", "LocationEditUserErrorCode", "LocationActivateUserErrorCode", "LocationDeactivateUserErrorCode",
+    "OrderCancelUserErrorCode", "OrderCreateManualPaymentOrderCreateManualPaymentErrorCode",
+    "OrderEditAddShippingLineUserErrorCode", "OrderEditRemoveShippingLineUserErrorCode", "OrderEditUpdateShippingLineUserErrorCode",
+    "OrderEditRemoveDiscountUserErrorCode", "OrderEditUpdateDiscountUserErrorCode",
+    "ReturnErrorCode", "FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode", "FulfillmentOrderRescheduleUserErrorCode",
+    "ShopPolicyErrorCode", "GiftCardDeactivateUserErrorCode",
+    "MenuCreateUserErrorCode", "MenuUpdateUserErrorCode", "MenuDeleteUserErrorCode", "UrlRedirectErrorCode",
+    "InventoryAdjustQuantitiesUserErrorCode", "InventoryMoveQuantitiesUserErrorCode",
+    "InventoryBulkToggleActivationUserErrorCode", "ProductOptionUpdateUserErrorCode", "ProductOptionsCreateUserErrorCode",
+    "ProductOptionsDeleteUserErrorCode", "ProductOptionsReorderUserErrorCode",
+    "MediaUserErrorCode", "ProductVariantsBulkCreateUserErrorCode", "ProductVariantsBulkDeleteUserErrorCode", "ProductVariantsBulkReorderUserErrorCode",
+    "CollectionDuplicateUserErrorCode", "CollectionReorderProductsUserErrorCode", "ProductVariantsBulkUpdateUserErrorCode", "InventorySetQuantitiesUserErrorCode",
     "DiscountErrorCode", "MetafieldsSetUserErrorCode", "FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode",
+    "MetaobjectUserErrorCode", "TranslationErrorCode", "SubscriptionContractStatusUpdateErrorCode",
     "SubscriptionDraftErrorCode", "SellingPlanGroupUserErrorCode", "BulkOperationUserErrorCode", "BulkMutationErrorCode",
   ]) {
     const e = kept.get(enumName) as IntrospectionEnumType | undefined;
@@ -358,7 +669,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
       }
     }
   }
-  for (const enumName of ["FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode"]) {
+  for (const enumName of [...transferErrorCodes, "OrderCreateManualPaymentOrderCreateManualPaymentErrorCode", "FulfillmentOrderHoldUserErrorCode", "FulfillmentOrderReleaseHoldUserErrorCode", "FulfillmentOrderMoveFulfillmentOrderMoveUserErrorCode", "FulfillmentOrderRescheduleUserErrorCode"]) {
     const e = kept.get(enumName) as IntrospectionEnumType;
     (e.enumValues as IntrospectionEnumType["enumValues"][number][]).push({
       name: "INVALID", description: "Archway refused an invalid or unsupported input.", isDeprecated: false, deprecationReason: null,
@@ -405,9 +716,9 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
     }
   }
 
-  // Keep only standard GraphQL directives whose arg types are present in the pruned schema.
+  // Keep standard directives and the inventory request key directive.
   const directives = full.__schema.directives.filter((d) =>
-    ["include", "skip", "deprecated", "specifiedBy", "oneOf"].includes(d.name)
+    ["include", "skip", "deprecated", "specifiedBy", "oneOf", "idempotent"].includes(d.name)
     && d.args.every((a) => kept.has(namedOf(a.type))),
   );
 
@@ -451,7 +762,7 @@ export function introspectionToSdl(query: IntrospectionQuery): string {
 }
 
 async function fetchFullIntrospection(): Promise<IntrospectionQuery> {
-  const query = getIntrospectionQuery({ inputValueDeprecation: false, specifiedByUrl: false, schemaDescription: false });
+  const query = getIntrospectionQuery({ inputValueDeprecation: true, specifiedByUrl: false, schemaDescription: false });
   const res = await fetch(PROXY_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },

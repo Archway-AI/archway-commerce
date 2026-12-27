@@ -13,12 +13,13 @@ import type { Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
 import { setOrderOpen } from "../orders/archive.ts";
 import { addTags as addTagsAfter, orderPayload, queueEvent as queueOrderEvent, refuseImported, tagList } from "../orders/common.ts";
-import { draftPayload } from "../orders/drafts.ts";
+import { deleteDrafts, draftPayload } from "../orders/drafts.ts";
 import { syncProducts } from "../catalog/smart-collections.ts";
 import { planBulkEdit, runBulkEdit } from "./bulk-edit.ts";
-import { productSearch } from "./catalog.ts";
+import { versionedTargets } from "./versioned-targets.ts";
+import { productSearch, requireVersion } from "./catalog.ts";
 import { queueProduct } from "./events.ts";
-import { object, readers, userError, uuid } from "./input.ts";
+import { assertKnownKeys, object, readers, userError, uuid } from "./input.ts";
 import type { AdminKit } from "./kit.ts";
 
 const MAX_BULK_IDS = 100;
@@ -73,6 +74,54 @@ function mergeTags(existing: string[], addTags: string[], removeTags: string[]):
   return addTagsAfter(kept, addTags, "tags");
 }
 
+async function tagDrafts(
+  tx: Tx, orgId: string, input: Pick<ReturnType<typeof bulkTagsInput>, "ids" | "addTags" | "removeTags">, now: Date,
+  versions?: Map<string, number>,
+) {
+  const updatedIds: string[] = [];
+  const rows = await tx.select().from(draftOrders).where(and(eq(draftOrders.orgId, orgId), inArray(draftOrders.id, input.ids)))
+    .orderBy(draftOrders.id).for("update");
+  if (versions && rows.length !== versions.size) throw userError(404, ["ids"], "Draft order not found", "INVALID");
+  for (const row of rows) {
+    if (versions) requireVersion(versions.get(row.id)!, row.version);
+    if (row.status === "completed") {
+      throw userError(409, ["ids"], `Draft #D${row.number} is completed and cannot be updated`, "INVALID");
+    }
+  }
+  for (const row of rows) {
+    const next = mergeTags(row.tags, input.addTags, input.removeTags);
+    if (next.join("\0") === row.tags.join("\0")) continue;
+    const [after] = await tx.update(draftOrders).set({ tags: next, updatedAt: now, version: sql`${draftOrders.version} + 1` })
+      .where(and(eq(draftOrders.orgId, orgId), eq(draftOrders.id, row.id))).returning();
+    await queueOrderEvent(tx, orgId, "draft_orders/update", draftPayload(after));
+    updatedIds.push(after.id);
+  }
+  return updatedIds;
+}
+
+export function draftBatchInput(raw: unknown) {
+  const body = object(raw, "body");
+  assertKnownKeys(body, ["operation", "targets", "tags"]);
+  const operation = readers.oneOf("addTags", "removeTags", "delete")(body.operation, "operation");
+  const versions = versionedTargets(body.targets);
+  if (operation === "delete") {
+    if (body.tags !== undefined) throw userError(400, ["tags"], "Delete takes no tags", "INVALID");
+    return { operation, versions, tags: [] };
+  }
+  const tags = tagList(body.tags, "tags", { control: operation === "addTags" });
+  if (!tags.length) throw userError(400, ["tags"], "Provide at least one tag", "INVALID");
+  return { operation, versions, tags };
+}
+
+async function runDraftBatch(tx: Tx, orgId: string, params: Params) {
+  const { operation, versions, tags } = draftBatchInput(params.body);
+  if (operation === "delete") return deleteDrafts(tx, orgId, versions);
+  const ids = await tagDrafts(tx, orgId, {
+    ids: [...versions.keys()], addTags: operation === "addTags" ? tags : [], removeTags: operation === "removeTags" ? tags : [],
+  }, new Date(), versions);
+  return { updated: ids.length };
+}
+
 export async function runBulkTags(
   tx: Tx,
   orgId: string,
@@ -109,20 +158,7 @@ export async function runBulkTags(
     }
     if (updatedIds.length > 0) await syncProducts(tx, orgId, updatedIds);
   } else if (input.resource === "draft_order") {
-    const rows = await tx.select().from(draftOrders).where(and(eq(draftOrders.orgId, orgId), inArray(draftOrders.id, input.ids))).for("update");
-    for (const row of rows) {
-      if (row.status === "completed") {
-        throw userError(409, ["ids"], `Draft #D${row.number} is completed and cannot be updated`, "INVALID");
-      }
-    }
-    for (const row of rows) {
-      const next = mergeTags(row.tags, input.addTags, input.removeTags);
-      if (next.join("\0") === row.tags.join("\0")) continue;
-      const [after] = await tx.update(draftOrders).set({ tags: next, updatedAt: now, version: sql`${draftOrders.version} + 1` })
-        .where(and(eq(draftOrders.orgId, orgId), eq(draftOrders.id, row.id))).returning();
-      await queueOrderEvent(tx, orgId, "draft_orders/update", draftPayload(after));
-      updatedIds.push(after.id);
-    }
+    updatedIds.push(...await tagDrafts(tx, orgId, input, now));
   } else {
     const rows = await tx.select().from(customers).where(and(eq(customers.orgId, orgId), inArray(customers.id, input.ids))).for("update");
     for (const row of rows) {
@@ -187,6 +223,7 @@ export async function runBulkOrderStatus(
 
 export function bulkExecutors(write: Write): Executors {
   return {
+    "cm.draft_order.bulk": write(200, runDraftBatch),
     "cm.tags.bulk_update": write(200, (tx, orgId, p: Params) => runBulkTags(tx, orgId, bulkTagsInput(p.body))),
     "cm.product.bulk_edit": write(200, runBulkEdit),
     "cm.product.bulk_status": write(200, (tx, orgId, p: Params) => runBulkProductStatus(tx, orgId, bulkProductStatusInput(p.body))),

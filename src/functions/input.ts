@@ -13,10 +13,13 @@ import {
   validate,
 } from "graphql";
 import type { DocumentNode, FragmentDefinitionNode, GraphQLFieldResolver, GraphQLNamedType, GraphQLSchema, SelectionSetNode } from "graphql";
-import type { FunctionDiscountClass, FunctionTarget } from "../db/schema.ts";
+import type { FunctionDiscountClass, FunctionTarget, TransformMetafield } from "../db/schema.ts";
+import { selectedNamespace } from "../apps/metafield-namespace.ts";
+import type { CheckoutPaymentMethod } from "../checkout/payment-methods.ts";
+import type { MailingAddress } from "../orders/address.ts";
 import { inboundGid, fractionDigits } from "../format.ts";
-import { MAX_QUERY_BYTES, MAX_QUERY_COST } from "./limits.ts";
-import { DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET } from "./targets.ts";
+import { MAX_CONFIGURATION_BYTES, MAX_QUERY_BYTES, MAX_QUERY_COST } from "./limits.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "./targets.ts";
 
 export type { FunctionDiscountClass };
 
@@ -27,17 +30,23 @@ export type FunctionInputLine = {
   unitMinor: bigint;
   compareAtMinor: bigint | null;
   subtotalMinor: bigint;
+  lineLevelTotalMinor?: bigint;
   currency: string;
+  sellingPlanAllocation?: { sellingPlan: { id: string; name: string; description: string | null; recurringDeliveries: boolean } } | null;
   variant: {
     id: string;
     title: string;
     sku: string | null;
+    requiresShipping?: boolean;
+    weight?: number;
+    weightUnit?: "GRAMS";
     product: {
       id: string;
       title: string;
       handle: string;
       vendor: string;
       productType: string;
+      isGiftCard?: boolean;
       collectionIds: string[];
       tags?: string[];
     };
@@ -52,15 +61,29 @@ export type FunctionDeliveryOption = {
   methodType: "SHIPPING" | "PICK_UP" | "LOCAL";
 };
 
-/** The cart's one delivery group: every line that ships, to the cart's delivery address. */
+/** A shippable set of lines, their destination, and the rates available for that group. */
 export type FunctionDeliveryGroup = {
   id: string;
   address: {
     address1: string | null; address2: string | null; city: string | null; provinceCode: string | null;
     countryCode: string | null; zip: string | null; company: string | null; phone: string | null;
+    firstName?: string | null; lastName?: string | null;
   } | null;
+  cartLines?: FunctionInputLine[];
   options: FunctionDeliveryOption[];
   selectedHandle: string | null;
+};
+
+const BUYER_JOURNEY_STEPS = ["CART_INTERACTION", "CHECKOUT_INTERACTION", "CHECKOUT_COMPLETION"] as const;
+export type BuyerJourneyStep = typeof BUYER_JOURNEY_STEPS[number];
+
+type FunctionRegistration = {
+  id: string;
+  appId: string;
+  appLegacyId: string;
+  installationId: string;
+  canReadCustomers: boolean;
+  metafields: readonly TransformMetafield[];
 };
 
 export type FunctionInputContext = {
@@ -69,13 +92,15 @@ export type FunctionInputContext = {
   subtotalMinor: bigint;
   /** `cart.cost.totalAmount`; the subtotal when absent (the lines target prices before discounts, shipping and tax). */
   totalMinor?: bigint;
+  taxMinor?: bigint | null;
   deliveryGroups?: FunctionDeliveryGroup[];
-  /** The checkout's payment methods (purchase.payment-customization.run only). */
-  paymentMethods?: { id: string; name: string }[];
+  billingAddress?: MailingAddress | null;
+  paymentMethods?: readonly Pick<CheckoutPaymentMethod, "id" | "name" | "placements">[];
   lines: FunctionInputLine[];
   attributes: { key: string; value: string }[];
   buyerIdentity: {
     email: string | null;
+    phone?: string | null;
     isAuthenticated: boolean;
     customer: {
       id: string;
@@ -83,12 +108,21 @@ export type FunctionInputContext = {
       firstName: string | null;
       lastName: string | null;
       tags?: string[];
+      numberOfOrders?: number;
     } | null;
   };
   /** Codes the buyer entered that apply to this cart, in Shopify's EnteredDiscountCode shape. */
   enteredDiscountCodes: { code: string; rejectable: boolean }[];
   /** The shop's IANA time zone, which decides the date a function sees in `shop.localTime`. */
   shopTimeZone: string;
+  cartTransform?: FunctionRegistration & { blockOnFailure: boolean };
+  deliveryCustomization?: FunctionRegistration;
+  paymentCustomization?: FunctionRegistration;
+  validation?: FunctionRegistration & { blockOnFailure: boolean };
+  step?: BuyerJourneyStep;
+  language?: string | null;
+  country?: string | null;
+  cartMetafields?: readonly TransformMetafield[];
   discount: {
     discountClasses: FunctionDiscountClass[];
     configuration: unknown | null;
@@ -108,6 +142,16 @@ const MAX_QUERY_TOKENS = 1_000;
 
 /** Each target's root fields, as its Shopify input schema has them; every target shares the types below. */
 const QUERY_FIELDS: Record<FunctionTarget, string> = {
+  [VALIDATION_TARGET]: `cart: Cart!
+    buyerJourney: BuyerJourney!
+    localization: Localization
+    validation: Validation!
+    shop: Shop!
+    presentmentCurrencyRate: Decimal!`,
+  [CART_TRANSFORM_TARGET]: `cart: Cart!
+    cartTransform: CartTransform!
+    shop: Shop!
+    presentmentCurrencyRate: Decimal!`,
   [LINES_DISCOUNT_TARGET]: `cart: Cart!
     discount: Discount!
     shop: Shop!
@@ -118,8 +162,18 @@ const QUERY_FIELDS: Record<FunctionTarget, string> = {
     shop: Shop!
     presentmentCurrencyRate: Decimal!
     enteredDiscountCodes: [EnteredDiscountCode!]!`,
+  [DELIVERY_OPTIONS_TRANSFORM_TARGET]: `cart: Cart!
+    deliveryCustomization: DeliveryCustomization!
+    localization: Localization
+    shop: Shop!
+    presentmentCurrencyRate: Decimal!`,
   [DELIVERY_CUSTOMIZATION_TARGET]: `cart: Cart!
     deliveryCustomization: DeliveryCustomization!
+    shop: Shop!
+    presentmentCurrencyRate: Decimal!`,
+  [PAYMENT_METHODS_TRANSFORM_TARGET]: `cart: Cart!
+    paymentCustomization: PaymentCustomization!
+    paymentMethods: [PaymentCustomizationPaymentMethod!]!
     shop: Shop!
     presentmentCurrencyRate: Decimal!`,
   [PAYMENT_CUSTOMIZATION_TARGET]: `cart: Cart!
@@ -128,6 +182,95 @@ const QUERY_FIELDS: Record<FunctionTarget, string> = {
     shop: Shop!
     presentmentCurrencyRate: Decimal!`,
 };
+
+const VALIDATION_TYPES_SDL = /* GraphQL */ `
+  type BuyerJourney {
+    step: BuyerJourneyStep
+  }
+  enum BuyerJourneyStep { ${BUYER_JOURNEY_STEPS.join(" ")} }
+  type Validation {
+    metafield(namespace: String, key: String!): Metafield
+  }
+`;
+
+const DELIVERY_TYPES_SDL = /* GraphQL */ `
+  extend type ProductVariant {
+    inAnyCollection(ids: [ID!]! = []): Boolean!
+    inCollections(ids: [ID!]! = []): [CollectionMembership!]!
+  }
+  enum CartDeliveryGroupType { ONE_TIME_PURCHASE SUBSCRIPTION }
+  extend type CartDeliveryGroup {
+    cartLines: [CartLine!]!
+    groupType: CartDeliveryGroupType!
+  }
+`;
+
+const CONTEXT_TYPES_SDL = /* GraphQL */ `
+  scalar LanguageCode
+  scalar CountryCode
+  type Language { isoCode: LanguageCode! }
+  type Country { isoCode: CountryCode! }
+  type Localization {
+    language: Language
+    country: Country
+  }
+  extend type Cart {
+    metafield(namespace: String, key: String!): Metafield
+  }
+  extend type MailingAddress {
+    firstName: String
+    lastName: String
+  }
+`;
+
+const PAYMENT_TYPES_SDL = /* GraphQL */ `
+  enum PaymentCustomizationPaymentMethodPlacement { ACCELERATED_CHECKOUT PAYMENT_METHOD }
+  extend type PaymentCustomizationPaymentMethod {
+    placements: [PaymentCustomizationPaymentMethodPlacement!]!
+  }
+`;
+
+const CHECKOUT_COST_SDL = /* GraphQL */ `
+  extend type CartCost {
+    totalTaxAmount: MoneyV2
+  }
+`;
+
+const TRANSFORM_TYPES_SDL = /* GraphQL */ `
+  extend type Cart {
+    billingAddress: MailingAddress
+  }
+  extend type BuyerIdentity {
+    phone: String
+  }
+  extend type Customer {
+    numberOfOrders: Int!
+  }
+  type CartTransform {
+    metafield(namespace: String, key: String!): Metafield
+  }
+  extend type CartLine {
+    sellingPlanAllocation: SellingPlanAllocation
+  }
+  type SellingPlanAllocation {
+    sellingPlan: SellingPlan!
+  }
+  type SellingPlan {
+    id: ID!
+    name: String!
+    description: String
+    recurringDeliveries: Boolean!
+  }
+  extend type Product {
+    isGiftCard: Boolean!
+  }
+  enum WeightUnit { GRAMS KILOGRAMS OUNCES POUNDS }
+  extend type ProductVariant {
+    requiresShipping: Boolean!
+    weight: Float
+    weightUnit: WeightUnit!
+  }
+`;
 
 const INPUT_TYPES_SDL = /* GraphQL */ `
   scalar Decimal
@@ -421,6 +564,16 @@ function resolveMetafield(
 type InputProduct = FunctionInputLine["variant"]["product"];
 type InputCustomer = NonNullable<FunctionInputContext["buyerIdentity"]["customer"]>;
 
+// Each variant inherits the memberships of its product in the cart's catalog snapshot.
+type CollectionOwner = InputProduct | FunctionInputLine["variant"];
+const collectionIdsOf = (owner: CollectionOwner) => "product" in owner ? owner.product.collectionIds : owner.collectionIds;
+const collectionFields = {
+  inAnyCollection: (owner: CollectionOwner, args: { ids: string[] }) =>
+    args.ids.some((id) => matchesCollectionId(collectionIdsOf(owner), id)),
+  inCollections: (owner: CollectionOwner, args: { ids: string[] }) =>
+    args.ids.map((id) => ({ collectionId: inboundGid(id), isMember: matchesCollectionId(collectionIdsOf(owner), id) })),
+};
+
 const configurationMetafield = (
   owner: FunctionInputContext["discount"],
   args: { namespace?: string | null; key: string },
@@ -434,15 +587,59 @@ const deliveryOption = (option: FunctionDeliveryOption, currency: string) => ({
   cost: moneyV2(option.costMinor, currency),
 });
 
+function registrationMetafield(
+  owner: FunctionRegistration | undefined,
+  args: { namespace?: string | null; key: string },
+  fields = owner?.metafields,
+): MetafieldValue | null {
+  if (!owner || !fields) return null;
+  const namespace = selectedNamespace(args.namespace, BigInt(owner.appLegacyId));
+  if (!namespace) return null;
+  const field = fields.find((m) => m.namespace === namespace && m.key === args.key);
+  if (!field || Buffer.byteLength(field.value) > MAX_CONFIGURATION_BYTES) return null;
+  const { value, type } = field;
+  const jsonValue = type === "json" || type === "boolean" || type.startsWith("list.") || type.startsWith("number_")
+    ? tryJsonParse(value) : value;
+  return { value, type, jsonValue };
+}
+
 function buildInputSchema(target: FunctionTarget): GraphQLSchema {
-  const schema = buildSchema(`${INPUT_TYPES_SDL}\n  type Query {\n    ${QUERY_FIELDS[target]}\n  }\n`);
+  const payment = target === PAYMENT_METHODS_TRANSFORM_TARGET;
+  const validation = target === VALIDATION_TARGET;
+  const delivery = target === DELIVERY_OPTIONS_TRANSFORM_TARGET;
+  const checkout = payment || validation || delivery;
+  const queryType = validation || delivery ? "Input" : "Query";
+  const schema = buildSchema(`
+    ${INPUT_TYPES_SDL}
+    ${checkout || target === CART_TRANSFORM_TARGET ? TRANSFORM_TYPES_SDL : ""}
+    ${checkout ? CHECKOUT_COST_SDL : ""}
+    ${payment ? PAYMENT_TYPES_SDL : ""}
+    ${delivery ? DELIVERY_TYPES_SDL : ""}
+    ${validation || delivery ? CONTEXT_TYPES_SDL : ""}
+    ${validation ? VALIDATION_TYPES_SDL : ""}
+    schema { query: ${queryType} }
+    type ${queryType} {
+      ${QUERY_FIELDS[target]}
+    }
+  `);
 
   const resolvers: Record<string, Record<string, GraphQLFieldResolver<any, FunctionInputContext, any>>> = {
-    Query: {
+    [queryType]: {
+      buyerJourney: (_src, _args, ctx) => ({ step: ctx.step ?? null }),
+      localization: (_src, _args, ctx) => {
+        // The storefront supplies @inContext values. Never infer them from protected address fields.
+        if (!ctx.language && !ctx.country) return null;
+        return {
+          language: ctx.language ? { isoCode: ctx.language.toUpperCase().replace("-", "_") } : null,
+          country: ctx.country ? { isoCode: ctx.country.toUpperCase() } : null,
+        };
+      },
+      validation: (_src, _args, ctx) => ctx.validation ?? {},
       cart: (_src, _args, ctx) => ctx,
+      cartTransform: (_src, _args, ctx) => ctx.cartTransform ?? {},
       discount: (_src, _args, ctx) => ctx.discount,
-      deliveryCustomization: (_src, _args, ctx) => ctx.discount,
-      paymentCustomization: (_src, _args, ctx) => ctx.discount,
+      deliveryCustomization: (_src, _args, ctx) => delivery ? ctx.deliveryCustomization ?? {} : ctx.discount,
+      paymentCustomization: (_src, _args, ctx) => payment ? ctx.paymentCustomization ?? {} : ctx.discount,
       paymentMethods: (_src, _args, ctx) => ctx.paymentMethods ?? [],
       shop: (_src, _args, ctx) => ({ localTime: { date: localDate(ctx.now, ctx.shopTimeZone) } }),
       presentmentCurrencyRate: (_src, _args, ctx) => ctx.presentmentCurrencyRate,
@@ -453,6 +650,9 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
       deliveryGroups: (cart: FunctionInputContext) => (cart.deliveryGroups ?? []).map((group) => ({
         id: group.id,
         deliveryAddress: group.address,
+        cartLines: group.cartLines,
+        // These are the initial checkout shipments. Recurring subscription orders run separately.
+        groupType: "ONE_TIME_PURCHASE",
         deliveryOptions: group.options.map((o) => deliveryOption(o, cart.currency)),
         selectedDeliveryOption: (() => {
           const selected = group.options.find((o) => o.handle === group.selectedHandle);
@@ -462,6 +662,7 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
       cost: (cart: FunctionInputContext) => ({
         subtotalAmount: moneyV2(cart.subtotalMinor, cart.currency),
         totalAmount: moneyV2(cart.totalMinor ?? cart.subtotalMinor, cart.currency),
+        totalTaxAmount: cart.taxMinor == null ? null : moneyV2(cart.taxMinor, cart.currency),
       }),
       buyerIdentity: (cart: FunctionInputContext) => cart.buyerIdentity,
       attribute: (cart: FunctionInputContext, args: { key: string }) => findAttribute(cart.attributes, args.key),
@@ -471,16 +672,13 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
         amountPerQuantity: moneyV2(line.unitMinor, line.currency),
         compareAtAmountPerQuantity: line.compareAtMinor === null ? null : moneyV2(line.compareAtMinor, line.currency),
         subtotalAmount: moneyV2(line.subtotalMinor, line.currency),
-        totalAmount: moneyV2(line.subtotalMinor, line.currency),
+        totalAmount: moneyV2(checkout ? line.lineLevelTotalMinor ?? line.subtotalMinor : line.subtotalMinor, line.currency),
       }),
       merchandise: (line: FunctionInputLine) => line.variant,
       attribute: (line: FunctionInputLine, args: { key: string }) => findAttribute(line.attributes, args.key),
     },
     Product: {
-      inAnyCollection: (product: InputProduct, args: { ids: string[] }) =>
-        args.ids.some((id) => matchesCollectionId(product.collectionIds, id)),
-      inCollections: (product: InputProduct, args: { ids: string[] }) =>
-        args.ids.map((id) => ({ collectionId: inboundGid(id), isMember: matchesCollectionId(product.collectionIds, id) })),
+      ...collectionFields,
       inCollection: (product: InputProduct, args: { id: string }) =>
         matchesCollectionId(product.collectionIds, args.id),
       hasAnyTag: (product: InputProduct, args: { tags: string[] }) => hasAnyTag(product.tags, args.tags),
@@ -495,6 +693,23 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
     PaymentCustomization: { metafield: configurationMetafield },
   };
 
+  if (delivery) resolvers.ProductVariant = collectionFields;
+  if (validation || delivery) {
+    const owner = (ctx: FunctionInputContext) => validation ? ctx.validation : ctx.deliveryCustomization;
+    const type = validation ? "Validation" : "DeliveryCustomization";
+    resolvers[type] = { metafield: (_owner, args, ctx) => registrationMetafield(owner(ctx), args) };
+    resolvers.Cart.metafield = (_cart, args, ctx) => registrationMetafield(owner(ctx), args, ctx.cartMetafields ?? []);
+  }
+  if (target === CART_TRANSFORM_TARGET) {
+    resolvers.CartTransform = { metafield: (_owner, args, ctx) => registrationMetafield(ctx.cartTransform, args) };
+  }
+  if (payment) {
+    resolvers.PaymentCustomization = { metafield: (_owner, args, ctx) => registrationMetafield(ctx.paymentCustomization, args) };
+    resolvers.PaymentCustomizationPaymentMethod = {
+      placements: (method: CheckoutPaymentMethod) => method.placements ?? ["PAYMENT_METHOD"],
+    };
+  }
+
   for (const [typeName, fields] of Object.entries(resolvers)) {
     const type = schema.getType(typeName);
     if (!isObjectType(type)) {
@@ -504,7 +719,7 @@ function buildInputSchema(target: FunctionTarget): GraphQLSchema {
     for (const [fieldName, resolve] of Object.entries(fields)) {
       const field = schemaFields[fieldName];
       // Each target's Query has only its own root fields.
-      if (!field && typeName === "Query") continue;
+      if (!field && typeName === queryType) continue;
       if (!field) {
         throw new Error(`Unknown field ${typeName}.${fieldName} in ${target} input schema`);
       }
@@ -642,17 +857,38 @@ export function validateInputQuery(query: string, target: FunctionTarget = LINES
   return { valid: true };
 }
 
+// Registrations of one deployment often run back to back. Keep one validated AST per
+// target schema. Execution, grants and the buyer's data always come from this invocation.
+const lastDocument = new WeakMap<GraphQLSchema, { query: string; document: DocumentNode }>();
+
 export function buildFunctionInput(query: string, ctx: FunctionInputContext, target: FunctionTarget = LINES_DISCOUNT_TARGET): BuildInputResult {
   const schema = inputSchema(target);
-  const parsed = parseAndValidateQuery(query, schema);
-  if (!parsed.valid) {
-    return { ok: false, message: parsed.errors.join("; ") };
+  let parsed = lastDocument.get(schema);
+  if (!parsed || parsed.query !== query) {
+    const result = parseAndValidateQuery(query, schema);
+    if (!result.valid) return { ok: false, message: result.errors.join("; ") };
+    parsed = { query, document: result.document };
+    lastDocument.set(schema, parsed);
   }
 
+  // One cart can have several apps with different live grants. Remove protected subtrees
+  // before resolving the query, including fields selected by alias or through a fragment.
+  const redact = (target === CART_TRANSFORM_TARGET && ctx.cartTransform?.canReadCustomers !== true)
+    || (target === PAYMENT_METHODS_TRANSFORM_TARGET && ctx.paymentCustomization?.canReadCustomers !== true)
+    || (target === DELIVERY_OPTIONS_TRANSFORM_TARGET && ctx.deliveryCustomization?.canReadCustomers !== true)
+    || (target === VALIDATION_TARGET && ctx.validation?.canReadCustomers !== true);
+  const view = redact
+    ? {
+        ...ctx,
+        buyerIdentity: null,
+        billingAddress: null,
+        deliveryGroups: ctx.deliveryGroups?.map(group => ({ ...group, address: null })),
+      }
+    : ctx;
   const result = executeSync({
     schema,
     document: parsed.document,
-    contextValue: ctx,
+    contextValue: view,
   });
 
   if (result.errors && result.errors.length > 0) {

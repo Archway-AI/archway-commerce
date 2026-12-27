@@ -9,7 +9,10 @@ import type { Db, Tx } from "../db/client.ts";
 import { collections, customers, discountCodes, discountCodeUseShards, outbox, products, scheduledPrices, shippingRates, shippingZones, shops, shopSettingsRows, variants } from "../db/schema.ts";
 import { requireProfile } from "../fulfillment/profiles.ts";
 import { requireVersion } from "./catalog.ts";
-import { required, WriteError } from "./input.ts";
+import { oneOf } from "../content/input.ts";
+import { addTags, tagList } from "../orders/common.ts";
+import { versionedTargets } from "./versioned-targets.ts";
+import { assertKnownKeys, required, WriteError } from "./input.ts";
 import type { DiscountPatch, RatePatch, ScheduledPricePatch, ZonePatch } from "./pricing-input.ts";
 
 
@@ -28,7 +31,8 @@ async function queue(tx: Tx, orgId: string, topic: string, payload: Record<strin
 // ---- discounts ----------------------------------------------------------------------------------
 
 export const discountView = (d: DiscountRow) => ({
-  id: d.id, version: d.version, method: d.method, code: d.code, title: d.title, kind: d.kind, class: d.class,
+  id: d.id, version: d.version, method: d.method, code: d.code, title: d.title, tags: d.tags, kind: d.kind, class: d.class,
+  createdAt: d.createdAt.toISOString(), updatedAt: d.updatedAt.toISOString(),
   combinesWith: { product: d.combinesWithProduct, order: d.combinesWithOrder, shipping: d.combinesWithShipping },
   percentOff: d.percentOff, amountOffMinor: str(d.amountOffMinor), currency: d.currency,
   minSubtotalMinor: d.minSubtotalMinor.toString(), minQuantity: d.minQuantity,
@@ -58,7 +62,8 @@ async function withCurrency<T extends { minSubtotalMinor: bigint; currency: stri
 }
 
 /** Checks a whole discount, as it will be stored. The database's CHECKs say the same; this says it in words. */
-async function validateDiscount(tx: Tx, orgId: string, d: Omit<DiscountRow, "orgId" | "id" | "version" | "usedCount">) {
+type DiscountValues = Omit<DiscountRow, "orgId" | "id" | "version" | "usedCount" | "createdAt" | "updatedAt">;
+function validateValues(d: DiscountValues) {
   if (d.method === "code") {
     if (!d.code) throw new WriteError(400, "code is required for a discount code");
   } else {
@@ -89,9 +94,13 @@ async function validateDiscount(tx: Tx, orgId: string, d: Omit<DiscountRow, "org
   if (d.getAppliesTo === "collections" && !d.getCollectionIds.length) throw new WriteError(400, "getAppliesTo collections needs getCollectionIds");
   if (d.countries.length && d.kind !== "free_shipping") throw new WriteError(400, "countries applies to free shipping only");
   if (d.endsAt && d.endsAt <= d.startsAt) throw new WriteError(400, "endsAt must be after startsAt");
-  await checkExist(tx, orgId, "productIds", [...d.productIds, ...d.getProductIds], "products");
-  await checkExist(tx, orgId, "collectionIds", [...d.collectionIds, ...d.getCollectionIds], "collections");
-  await checkExist(tx, orgId, "customerIds", d.customerIds, "customers");
+}
+
+async function validateDiscounts(tx: Tx, orgId: string, rows: DiscountValues[]) {
+  for (const row of rows) validateValues(row);
+  await checkExist(tx, orgId, "productIds", rows.flatMap(d => [...d.productIds, ...d.getProductIds]), "products");
+  await checkExist(tx, orgId, "collectionIds", rows.flatMap(d => [...d.collectionIds, ...d.getCollectionIds]), "collections");
+  await checkExist(tx, orgId, "customerIds", rows.flatMap(d => d.customerIds), "customers");
 }
 
 export async function createDiscount(tx: Tx, orgId: string, patch: DiscountPatch) {
@@ -99,7 +108,7 @@ export async function createDiscount(tx: Tx, orgId: string, patch: DiscountPatch
   const method = patch.method ?? "code";
   const { combinesWith, ...rest } = patch;
   const row = {
-    method, kind, class: patch.class ?? defaultClass(kind),
+    tags: patch.tags ?? [], method, kind, class: patch.class ?? defaultClass(kind),
     code: patch.code ?? null,
     title: patch.title ?? (method === "code" ? (patch.code ?? null) : null),
     // Shopify: a new discount combines with nothing; each class is opted into. (The column default stays true, which is how rows made before this behaved.)
@@ -115,18 +124,23 @@ export async function createDiscount(tx: Tx, orgId: string, patch: DiscountPatch
     usageLimit: rest.usageLimit ?? null, active: rest.active ?? true, recurringCycleLimit: rest.recurringCycleLimit ?? null,
   };
   const stored = await withCurrency(tx, orgId, row);
-  await validateDiscount(tx, orgId, stored);
+  await validateDiscounts(tx, orgId, [stored]);
   const [created] = await tx.insert(discountCodes).values({ ...stored, orgId, id: randomUUIDv7() }).returning();
   await queue(tx, orgId, "discounts/create", eventOf(created));
   return discountView(created);
 }
 
-async function lockDiscountForLifecycle(tx: Tx, orgId: string, id: string) {
+async function lockDiscountShards(tx: Tx, orgId: string, ids: string[]) {
   // Take all 64 shard exclusive advisory locks in deterministic shard order (0..63) to linearize
   // against concurrent uncapped sharded checkouts (db/0878) before locking cm__discount_codes.
   await tx.execute(sql`
-    select pg_advisory_xact_lock(hashtextextended('cm__discount_use:' || ${orgId}::text || ':' || ${id}::text || ':' || s::text, 0))
-      from generate_series(0, 63) as s`);
+    select pg_advisory_xact_lock(hashtextextended('cm__discount_use:' || ${orgId}::text || ':' || discount_id::text || ':' || s::text, 0))
+      from unnest(${sql.param(ids)}::uuid[]) as discount_id cross join generate_series(0, 63) as s
+      order by discount_id, s`);
+}
+
+async function lockDiscountForLifecycle(tx: Tx, orgId: string, id: string) {
+  await lockDiscountShards(tx, orgId, [id]);
   const [row] = await tx.select().from(discountCodes).where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.id, id))).for("no key update");
   if (!row) throw new WriteError(404, "Discount not found");
   return row;
@@ -178,8 +192,8 @@ export async function updateDiscount(tx: Tx, orgId: string, id: string, expected
     combinesWithShipping: combinesWith?.shipping ?? current.combinesWithShipping,
   } as DiscountRow;
   const stored = await withCurrency(tx, orgId, next);
-  await validateDiscount(tx, orgId, stored);
-  const { orgId: _o, id: _i, version: _v, usedCount: _u, ...values } = stored;
+  await validateDiscounts(tx, orgId, [stored]);
+  const { orgId: _o, id: _i, version: _v, usedCount: _u, createdAt: _created, updatedAt: _updated, ...values } = stored;
   const [row] = await tx.update(discountCodes).set({
     ...values,
     ...(settingCap && shardExtra > 0 ? { usedCount: firstUsed } : {}),
@@ -187,6 +201,70 @@ export async function updateDiscount(tx: Tx, orgId: string, id: string, expected
   }).where(and(eq(discountCodes.orgId, orgId), eq(discountCodes.id, id))).returning();
   await queue(tx, orgId, "discounts/update", eventOf(row));
   return discountView(settingCap ? row : { ...row, usedCount: row.usedCount + shardExtra });
+}
+
+export const DISCOUNT_BULK_OPERATIONS = ["activate", "deactivate", "delete", "addTags", "removeTags"] as const;
+export type DiscountBulkOperation = typeof DISCOUNT_BULK_OPERATIONS[number];
+
+// Each lifecycle edit needs 64 checkout shard locks per discount. Keep the lock footprint bounded.
+// Tag-only edits leave redemption state untouched and need just the row locks.
+export const discountBatchLimit = (operation: DiscountBulkOperation) => operation === "addTags" || operation === "removeTags" ? 250 : 64;
+
+export function discountBatchInput(body: Record<string, unknown>) {
+  assertKnownKeys(body, ["operation", "method", "targets", "tags"]);
+  const operation = oneOf(body.operation, "operation", DISCOUNT_BULK_OPERATIONS);
+  const method = oneOf(body.method, "method", ["automatic", "code", "any"]);
+  const versions = versionedTargets(body.targets);
+  if (versions.size > discountBatchLimit(operation)) throw new WriteError(400, "Too many discounts in one operation");
+  const tagging = operation === "addTags" || operation === "removeTags";
+  if (tagging ? method !== "any" : method === "any" || (operation !== "delete" && method !== "code")) {
+    throw new WriteError(400, "Invalid discount method for this operation");
+  }
+  const tags = tagging ? tagList(body.tags, "tags") : [];
+  if (tagging ? !tags.length : body.tags !== undefined) throw new WriteError(400, "Invalid discount tags");
+  return { method, operation, versions, tags };
+}
+
+export async function bulkDiscounts(tx: Tx, orgId: string, body: Record<string, unknown>) {
+  const { method, operation, versions, tags } = discountBatchInput(body);
+  const ids = [...versions.keys()].sort();
+  const d = discountCodes;
+  if (method !== "any") await lockDiscountShards(tx, orgId, ids);
+  const scope = and(eq(d.orgId, orgId), inArray(d.id, ids));
+  const rows = await tx.select().from(d).where(scope).orderBy(d.id).for("no key update");
+  if (rows.length !== ids.length) throw new WriteError(404, "Discount not found");
+  const now = new Date();
+  for (const row of rows) {
+    if (method !== "any" && row.method !== method) throw new WriteError(400, "Wrong discount method");
+    requireVersion(versions.get(row.id)!, row.version);
+    if (operation === "activate" && (row.startsAt > now || (row.endsAt && row.endsAt <= now))) {
+      throw new WriteError(400, "Update the scheduled dates before activating this discount");
+    }
+  }
+  if (operation === "delete") {
+    await tx.delete(discountCodeUseShards).where(and(eq(discountCodeUseShards.orgId, orgId), inArray(discountCodeUseShards.discountId, ids)));
+    await tx.delete(d).where(scope);
+    for (const row of rows) await queue(tx, orgId, "discounts/delete", eventOf(row));
+    return { changed: rows.length };
+  }
+  if (operation === "activate") await validateDiscounts(tx, orgId, rows);
+  const remove = new Set(tags.map(tag => tag.toLowerCase()));
+  const changes = [];
+  for (const row of rows) {
+    const active = method === "any" ? row.active : operation === "activate";
+    const next = operation === "addTags" ? addTags(row.tags, tags, "tags")
+      : operation === "removeTags" ? row.tags.filter(tag => !remove.has(tag.toLowerCase())) : row.tags;
+    if (active !== row.active || next.length !== row.tags.length) changes.push({ ...row, active, tags: next });
+  }
+  if (changes.length) {
+    const edits = changes.map(({ id, active, tags }) => ({ id, active, tags }));
+    await tx.execute(sql`
+      update base.cm__discount_codes as d set tags = edits.tags, active = edits.active, version = d.version + 1
+      from jsonb_to_recordset(${JSON.stringify(edits)}::jsonb) as edits(id uuid, active boolean, tags text[])
+      where d.org_id = ${orgId} and d.id = edits.id`);
+    for (const row of changes) await queue(tx, orgId, "discounts/update", eventOf(row));
+  }
+  return { changed: changes.length };
 }
 
 export async function deleteDiscount(tx: Tx, orgId: string, id: string, expected: number) {

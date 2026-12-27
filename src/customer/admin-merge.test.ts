@@ -26,6 +26,44 @@ describe("customer merge", () => {
   const merge = (one: string, two: string, overrideFields?: unknown, key?: string) =>
     d.api("POST", "/customers/merge", { customerOneId: one, customerTwoId: two, ...(overrideFields ? { overrideFields } : {}) }, key ? { "idempotency-key": key } : undefined);
 
+  test("merge clears billing when a verified cart becomes a guest cart and keeps the survivor's own billing", async () => {
+    const removed = await d.customer(), kept = await d.customer();
+    const cart = async (customerId: string) => {
+      const [row] = await d.rows(`insert into base.cm__carts
+        (org_id, id, token, key_sha256, currency, verified_customer_id, verified_session_id, billing_address)
+        values ($1, gen_random_uuid(), 'tok-' || gen_random_uuid()::text, 'k', 'CAD', $2, gen_random_uuid(), '{"address1":"12 Private St"}')
+        returning id, version`, [d.orgA, customerId]);
+      return row;
+    };
+    const unbound = await cart(removed.id), untouched = await cart(kept.id);
+    const read = async (id: string) => (await d.rows(
+      "select verified_customer_id, verified_session_id, billing_address, version from base.cm__carts where org_id = $1 and id = $2", [d.orgA, id],
+    ))[0];
+    const before = await read(untouched.id);
+    const result = await merge(removed.id, kept.id, { customerIdOfEmailToKeep: kept.id });
+    assert.equal(result.status, 200, result.text);
+    const after = await read(unbound.id);
+    assert.equal(after.verified_customer_id, null);
+    assert.equal(after.verified_session_id, null);
+    assert.equal(after.billing_address, null);
+    assert.equal(after.version, unbound.version + 1);
+    assert.deepEqual(await read(untouched.id), before);
+  });
+
+  test("merging an eligible customer updates discount eligibility and advances its edit date", async () => {
+    const a = await d.customer(), b = await d.customer();
+    const made = await d.api("POST", "/discounts", { code: "MERGE10", kind: "percentage", percentOff: 10, customerIds: [a.id] });
+    assert.equal(made.status, 201, made.text);
+    const result = await merge(a.id, b.id);
+    assert.equal(result.status, 200, result.text);
+    const current = await d.api("GET", `/discounts/${made.body.id}`);
+    assert.equal(current.status, 200, current.text);
+    assert.deepEqual(current.body.customerIds, [b.id]);
+    assert.equal(current.body.createdAt, made.body.createdAt);
+    assert.equal(current.body.version, made.body.version + 1);
+    assert.ok(current.body.updatedAt > made.body.updatedAt);
+  });
+
   test("orders, addresses, consent history and tags move to the kept customer; the other is deleted and the events are queued", async () => {
     const a = await d.customer({ firstName: "Ada", tags: ["vip"] });
     const b = await d.customer({ lastName: "Lovelace", tags: ["wholesale"], phone: "+14155550140" });

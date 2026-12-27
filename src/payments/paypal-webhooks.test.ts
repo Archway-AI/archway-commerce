@@ -4,13 +4,14 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
+import { refundGroups, refundHistoryAt, refundTransactions } from "../orders/shopify-refunds.ts";
 import { captureAuthorizedOrder } from "../orders/capture.ts";
 import { paypalProviderFactory } from "./gateway-wire.ts";
 import { PayPalClient } from "./paypal-client.ts";
 import { createPayPalGateway } from "./paypal-adapter.ts";
 import { fakeDeps, FakeStripe, testApp, seedShop } from "../checkout/test-support.ts";
 import { restrictedTestDatabase } from "../db/rls-test-support.ts";
-import { disputes, orders, shops, paymentAccounts, shopSecrets, shopSettingsRows } from "../db/schema.ts";
+import { disputes, orders, shops, paymentTransactions, refunds, paymentAccounts, shopSecrets, shopSettingsRows } from "../db/schema.ts";
 import { sealSecret } from "../shop/secrets.ts";
 import { loadShopSettings, paypalBindings } from "../shop/settings.ts";
 import { paymentGatewayRegistry, paymentsFromSettings } from "../shop/payments.ts";
@@ -115,6 +116,22 @@ test("PayPal verifies and deduplicates partner capture, refund and dispute event
       assert.equal((await post(path, { id: randomUUID(), event_type: "PAYMENT.CAPTURE.REFUNDED",
         resource: { ...refund, payee: { merchant_id: "OTHER" } } })).status, 401);
       await deliver("PAYMENT.CAPTURE.REFUNDED", refund);
+      const [credit] = await db.select().from(refunds).where(eq(refunds.orderId, placed.id));
+      const ledger = await db.select().from(paymentTransactions).where(eq(paymentTransactions.orderId, placed.id));
+      assert.ok(credit.writeSeq);
+      const [group] = refundGroups([credit], [], [], ledger);
+      const [settled] = refundTransactions(group, ledger);
+      assert.equal(settled?.providerObjectId, refunded.value.id);
+      assert.equal(settled.status, "succeeded");
+      assert.ok(settled.writeSeq && settled.writeSeq > credit.writeSeq);
+      // Binding a PayPal ID can precede the webhook. An unbooked leg cannot change a prior receipt.
+      const pending = { ...credit, status: "pending" as const };
+      assert.deepEqual(refundHistoryAt([pending], [], settled.writeSeq, new Date()).rows, []);
+      assert.deepEqual(refundHistoryAt([credit], ledger, settled.writeSeq, new Date()).rows, []);
+      assert.deepEqual(refundHistoryAt([credit], ledger, settled.writeSeq + 1n, new Date()).rows, [credit]);
+      for (const other of [{ merchantAccountId: randomUUID() }, { providerAccountId: randomUUID() }, { providerPaymentId: "other" }]) {
+        assert.deepEqual(refundTransactions(group, [{ ...settled, ...other }]), []);
+      }
       assert.equal((await db.select().from(orders).where(eq(orders.id, placed.id)))[0].refundedMinor, 100n);
       await deliver("CUSTOMER.DISPUTE.CREATED", { dispute_id: "D-1", dispute_amount: capture.amount,
         disputed_transactions: [{ seller_transaction_id: paymentId, seller }] });

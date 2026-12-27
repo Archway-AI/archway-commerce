@@ -1,7 +1,10 @@
 // Strict validator for Shopify Discount Function outputs (`cart.lines.discounts.generate.run`,
 // `CartLinesDiscountsGenerateRunResult`) and exact BigInt decimal-to-minor-unit conversion.
-import { fractionDigits } from "../format.ts";
-import type { FunctionDiscountClass } from "../db/schema.ts";
+import { fractionDigits, inboundGid } from "../format.ts";
+import type { PaymentPlacement } from "../checkout/payment-methods.ts";
+import type { Attribute, FunctionDiscountClass } from "../db/schema.ts";
+import { SHOPIFY_IMAGE_ORIGIN } from "../catalog/shopify-images.ts";
+import { minorAsNumber, multiplyMinor, sumMinor } from "../money/money.ts";
 
 export type ProductDiscountSelectionStrategy = "FIRST" | "MAXIMUM" | "ALL";
 export type OrderDiscountSelectionStrategy = "FIRST" | "MAXIMUM";
@@ -82,7 +85,10 @@ export function decimalToMinor(amount: string, currency: string): bigint {
   if (typeof currency !== "string" || !/^[A-Za-z]{3}$/.test(currency)) {
     throw new RangeError(`Invalid currency code: ${String(currency)}`);
   }
-  const digits = fractionDigits(currency);
+  return decimalToUnits(amount, fractionDigits(currency));
+}
+
+function decimalToUnits(amount: string, digits: number): bigint {
   const dot = amount.indexOf(".");
   const rawWhole = dot === -1 ? amount : amount.slice(0, dot);
   const rawFrac = dot === -1 ? "" : amount.slice(dot + 1);
@@ -485,6 +491,62 @@ function validateOutput<T>(stdout: string, parse: (root: { operations: unknown[]
   }
 }
 
+// ---- cart.validations.generate.run (CartValidationsGenerateRunResult) ----
+
+export type CartValidationError = { message: string; target: string };
+
+const VALIDATION_OP_KEYS = new Set(["validationAdd"]);
+const VALIDATION_ADD_KEYS = new Set(["errors"]);
+const VALIDATION_ERROR_KEYS = new Set(["message", "target"]);
+
+// Shopify 2026-10 accepts checkout field targets, not arbitrary JSONPath expressions.
+const VALIDATION_ADDRESS_FIELDS = [
+  "address1", "address2", "city", "company", "countryCode", "firstName", "lastName", "phone", "provinceCode", "zip",
+];
+const LOCALIZED_FIELD_KEYS = [
+  "SHIPPING_CREDENTIAL_BR", "SHIPPING_CREDENTIAL_CL", "SHIPPING_CREDENTIAL_CN", "SHIPPING_CREDENTIAL_CO",
+  "SHIPPING_CREDENTIAL_CR", "SHIPPING_CREDENTIAL_EC", "SHIPPING_CREDENTIAL_ES", "SHIPPING_CREDENTIAL_GT",
+  "SHIPPING_CREDENTIAL_ID", "SHIPPING_CREDENTIAL_KR", "SHIPPING_CREDENTIAL_MX", "SHIPPING_CREDENTIAL_MY",
+  "SHIPPING_CREDENTIAL_PE", "SHIPPING_CREDENTIAL_PT", "SHIPPING_CREDENTIAL_PY", "SHIPPING_CREDENTIAL_TR",
+  "SHIPPING_CREDENTIAL_TW", "SHIPPING_CREDENTIAL_TYPE_CO", "TAX_CREDENTIAL_BR", "TAX_CREDENTIAL_CL",
+  "TAX_CREDENTIAL_CO", "TAX_CREDENTIAL_CR", "TAX_CREDENTIAL_EC", "TAX_CREDENTIAL_ES", "TAX_CREDENTIAL_GT",
+  "TAX_CREDENTIAL_ID", "TAX_CREDENTIAL_IT", "TAX_CREDENTIAL_MX", "TAX_CREDENTIAL_MY", "TAX_CREDENTIAL_PE",
+  "TAX_CREDENTIAL_PT", "TAX_CREDENTIAL_PY", "TAX_CREDENTIAL_TR", "TAX_CREDENTIAL_TYPE_CO",
+  "TAX_CREDENTIAL_TYPE_MX", "TAX_CREDENTIAL_USE_MX", "TAX_EMAIL_IT",
+];
+const VALIDATION_TARGETS = new Set([
+  "$.cart", "$.cart.buyerIdentity.email", "$.cart.buyerIdentity.phone", "$.cart.poNumber",
+  ...VALIDATION_ADDRESS_FIELDS.map((key) => `$.cart.billingAddress.${key}`),
+  ...VALIDATION_ADDRESS_FIELDS.map((key) => `$.cart.deliveryGroups[0].deliveryAddress.${key}`),
+  ...LOCALIZED_FIELD_KEYS.map((key) => `$.cart.localizedField.${key}`),
+]);
+
+export function validateCartValidationOutput(stdout: string): Validated<CartValidationError[]> {
+  return validateOutput(stdout, (root) => {
+    const errors: CartValidationError[] = [];
+    for (const [index, raw] of root.operations.entries()) {
+      const path = `output.operations[${index}]`;
+      const operation = expectObject(raw, path);
+      assertAllowedKeys(operation, VALIDATION_OP_KEYS, path);
+      const add = expectObject(operation.validationAdd, `${path}.validationAdd`);
+      assertAllowedKeys(add, VALIDATION_ADD_KEYS, `${path}.validationAdd`);
+      const list = add.errors;
+      if (!Array.isArray(list)) fail(`${path}.validationAdd.errors must be an array`);
+      for (const [i, entry] of list.entries()) {
+        const field = `${path}.validationAdd.errors[${i}]`;
+        const error = expectObject(entry, field);
+        assertAllowedKeys(error, VALIDATION_ERROR_KEYS, field);
+        const message = nonEmptyString(error.message, `${field}.message`);
+        if (!message.isWellFormed() || message.includes("\0")) fail(`${field}.message contains invalid characters`);
+        const target = nonEmptyString(error.target, `${field}.target`);
+        if (!VALIDATION_TARGETS.has(target)) fail(`${field}.target is not a supported checkout field`);
+        errors.push({ message, target });
+      }
+    }
+    return errors;
+  });
+}
+
 // ---- cart.delivery-options.discounts.generate.run (CartDeliveryOptionsDiscountsGenerateRunResult) ----
 
 export type DeliveryDiscountTarget = { deliveryOption: { handle: string } } | { deliveryGroup: { id: string } };
@@ -563,15 +625,28 @@ export function validateDeliveryDiscountOutput(stdout: string): Validated<Valida
   });
 }
 
-// ---- purchase.delivery-customization.run and purchase.payment-customization.run ----
+// ---- Delivery and payment method customizations ----
 
 /** One customization operation on the item named by `ref` (a delivery option handle, or a payment method id). */
 export type CustomizationOperation =
-  | { kind: "hide"; ref: string }
+  | { kind: "hide"; ref: string; placements?: PaymentPlacement[] }
   | { kind: "rename"; ref: string; title: string }
   | { kind: "move"; ref: string; index: number };
 
-type CustomizationShape = { ref: string; title: string; placements?: true };
+type CustomizationShape = {
+  ref: string;
+  title: string;
+  placements?: true;
+  offered?: ReadonlySet<string>;
+};
+
+const PAYMENT_OPERATIONS = new Map<string, CustomizationOperation["kind"]>([
+  ["paymentMethodHide", "hide"], ["paymentMethodRename", "rename"], ["paymentMethodMove", "move"],
+]);
+const DELIVERY_OPERATIONS = new Map<string, CustomizationOperation["kind"]>([
+  ["deliveryOptionHide", "hide"], ["deliveryOptionRename", "rename"], ["deliveryOptionMove", "move"],
+]);
+const CUSTOMIZATION_KEYS = new Set(["hide", "rename", "move"]);
 
 const MAX_TITLE_LENGTH = 255;
 
@@ -581,25 +656,48 @@ function parseCustomizationOutput(stdout: string, shape: CustomizationShape): Va
     root.operations.map((raw, i): CustomizationOperation => {
       const path = `output.operations[${i}]`;
       const obj = expectObject(raw, path);
-      assertAllowedKeys(obj, new Set(["hide", "rename", "move"]), path);
-      const keys = Object.keys(obj).filter((k) => obj[k] !== undefined && obj[k] !== null);
-      if (keys.length !== 1) fail(`${path} must specify exactly one of "hide", "rename" or "move"`);
-      const kind = keys[0] as CustomizationOperation["kind"];
-      const opPath = `${path}.${kind}`;
-      const op = expectObject(obj[kind], opPath);
+      let key: string;
+      let kind: CustomizationOperation["kind"];
+      if (shape.offered) {
+        const keys = Object.keys(obj);
+        const payment = shape.ref === "paymentMethodId";
+        const api = payment ? "payment" : "delivery";
+        if (keys.length !== 1) fail(`${path} must specify exactly one ${api} operation`);
+        key = keys[0];
+        const operation = (payment ? PAYMENT_OPERATIONS : DELIVERY_OPERATIONS).get(key);
+        if (!operation) fail(`${path} contains unsupported ${api} operation "${key}"`);
+        kind = operation;
+      } else {
+        assertAllowedKeys(obj, CUSTOMIZATION_KEYS, path);
+        const keys = Object.keys(obj).filter((k) => obj[k] != null);
+        if (keys.length !== 1) fail(`${path} must specify exactly one of "hide", "rename" or "move"`);
+        key = keys[0];
+        kind = key as CustomizationOperation["kind"];
+      }
+      const opPath = `${path}.${key}`;
+      const op = expectObject(obj[key], opPath);
       assertAllowedKeys(op, kind === "hide" ? hideKeys : new Set([shape.ref, kind === "rename" ? shape.title : "index"]), opPath);
       const ref = nonEmptyString(op[shape.ref], `${opPath}.${shape.ref}`);
+      if (shape.offered && !shape.offered.has(ref)) fail(`${opPath}.${shape.ref} is not offered`);
       if (kind === "hide") {
-        if (op.placements !== undefined && op.placements !== null) parseNonEmptyStringArray(op.placements, `${opPath}.placements`);
-        return { kind, ref };
+        if (op.placements == null) return { kind, ref };
+        const values = parseNonEmptyStringArray(op.placements, `${opPath}.placements`);
+        if (!shape.offered) return { kind, ref };
+        const placements = values.map((value): PaymentPlacement => {
+          if (value !== "PAYMENT_METHOD" && value !== "ACCELERATED_CHECKOUT") fail(`${opPath}.placements contains an unknown placement`);
+          return value;
+        });
+        return { kind, ref, placements };
       }
       if (kind === "rename") {
         const title = nonEmptyString(op[shape.title], `${opPath}.${shape.title}`);
+        if (!title.isWellFormed() || title.includes("\0")) fail(`${opPath}.${shape.title} contains invalid characters`);
         if (title.length > MAX_TITLE_LENGTH) fail(`${opPath}.${shape.title} exceeds maximum length of ${MAX_TITLE_LENGTH} characters`);
         return { kind, ref, title };
       }
       const index = op.index;
       if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) fail(`${opPath}.index must be a non-negative integer`);
+      if (shape.offered && index > 2147483647) fail(`${opPath}.index exceeds GraphQL Int range`);
       return { kind, ref, index };
     }));
 }
@@ -607,6 +705,13 @@ function parseCustomizationOutput(stdout: string, shape: CustomizationShape): Va
 /** `{ operations: [{ hide: { deliveryOptionHandle } } | { rename: { deliveryOptionHandle, title } } | { move: { deliveryOptionHandle, index } }] }` */
 export const validateDeliveryCustomizationOutput = (stdout: string) =>
   parseCustomizationOutput(stdout, { ref: "deliveryOptionHandle", title: "title" });
+
+export const validateDeliveryOptionsTransformOutput = (stdout: string, offered: ReadonlySet<string>) =>
+  parseCustomizationOutput(stdout, { ref: "deliveryOptionHandle", title: "title", offered });
+
+/** Only accept operations that the checkout can enforce. Terms and order review require distinct durable workflows. */
+export const validatePaymentMethodsTransformOutput = (stdout: string, offeredPaymentIds: ReadonlySet<string>) =>
+  parseCustomizationOutput(stdout, { ref: "paymentMethodId", title: "name", placements: true, offered: offeredPaymentIds });
 
 /** `{ operations: [{ hide: { paymentMethodId, placements? } } | { rename: { paymentMethodId, name } } | { move: { paymentMethodId, index } }] }` */
 export const validatePaymentCustomizationOutput = (stdout: string) =>
@@ -635,4 +740,189 @@ export function applyCustomizations<T>(
     out.splice(Math.min(op.index, out.length), 0, item);
   }
   return out;
+}
+
+// ---- cart.transform.run (CartTransformRunResult) ----
+
+type TransformLine = { id: string; quantity: number; sellingPlanId: string | null };
+type TransformScope = {
+  functionId: string;
+  blockOnFailure: boolean;
+  currency: string;
+  shopDomain?: string | null;
+  lines: ReadonlyMap<string, TransformLine>;
+};
+
+export type CartTransformOperation = Pick<TransformScope, "functionId" | "blockOnFailure"> & {
+  title?: string;
+  imageUrl?: string;
+} & (
+  | { kind: "lineUpdate"; lineId: string; unitMinor?: bigint }
+  | {
+      kind: "linesMerge";
+      parentVariantId: string;
+      lines: { lineId: string; quantity: number }[];
+      attributes: Attribute[];
+      percentageDecreaseBps?: number;
+    }
+  | {
+      kind: "lineExpand";
+      lineId: string;
+      items: { variantId: string; quantity: number; attributes: Attribute[]; unitMinor?: bigint }[];
+      percentageDecreaseBps?: number;
+    }
+);
+
+const MAX_MINOR = 9_223_372_036_854_775_807n;
+
+function fields(raw: unknown, path: string, ...keys: string[]) {
+  const value = expectObject(raw, path);
+  assertAllowedKeys(value, new Set(keys), path);
+  return value;
+}
+
+function transformAttributes(raw: unknown): Attribute[] {
+  if (raw == null) return [];
+  if (!Array.isArray(raw) || raw.length > 250) fail("Invalid cart line attributes");
+  return raw.map((item) => {
+    const { key, value } = fields(item, "attribute", "key", "value");
+    if (typeof key !== "string" || !key.trim() || key.includes("\0") || typeof value !== "string" || value.includes("\0")) fail("Invalid cart line attribute");
+    return { key, value };
+  });
+}
+
+function variantId(raw: unknown): string {
+  const id = typeof raw === "string" && /^gid:\/\/shopify\/ProductVariant\/([1-9]\d{0,18})$/.exec(inboundGid(raw))?.[1];
+  if (!id || BigInt(id) > 9_223_372_036_854_775_807n) fail("Invalid ProductVariant ID");
+  return id;
+}
+
+function componentQuantity(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > 2000) fail("Invalid component quantity");
+  return raw;
+}
+
+function transformPrice(raw: unknown, currency: string): { unitMinor?: bigint } {
+  if (raw == null) return {};
+  const { adjustment } = fields(raw, "price", "adjustment");
+  const { fixedPricePerUnit } = fields(adjustment, "price.adjustment", "fixedPricePerUnit");
+  const { amount } = fields(fixedPricePerUnit, "fixedPricePerUnit", "amount");
+  return { unitMinor: decimalToMinor(parseNonNegativeDecimal(amount, "fixedPricePerUnit.amount"), currency) };
+}
+
+function transformDecrease(raw: unknown): { percentageDecreaseBps?: number } {
+  if (raw == null) return {};
+  const { percentageDecrease } = fields(raw, "price", "percentageDecrease");
+  const { value } = fields(percentageDecrease, "percentageDecrease", "value");
+  const amount = parseNonNegativeDecimal(value, "percentageDecrease.value");
+  const [whole, fraction] = amount.split(".");
+  if (Number(whole) > 100 || (Number(whole) === 100 && /[1-9]/.test(fraction ?? ""))) {
+    fail("Percentage decrease cannot exceed 100");
+  }
+  return { percentageDecreaseBps: minorAsNumber(decimalToUnits(amount, 2)) };
+}
+
+function presentation(op: Record<string, unknown>, shopDomain?: string | null): { title?: string; imageUrl?: string } {
+  const result: { title?: string; imageUrl?: string } = {};
+  if (op.title != null) {
+    if (typeof op.title !== "string" || !op.title.trim() || op.title.includes("\0")) fail("Invalid title");
+    result.title = op.title;
+  }
+  if (op.image != null) {
+    const { url } = fields(op.image, "image", "url");
+    const image = typeof url === "string" ? URL.parse(url) : null;
+    if (!image || image.protocol !== "https:" || image.username || image.password || image.port) fail("Invalid image URL");
+    const hosted = image.origin === SHOPIFY_IMAGE_ORIGIN || image.hostname === "cdn.shopifycdn.net";
+    const shop = image.hostname === shopDomain?.toLowerCase() && image.pathname.startsWith("/cdn/");
+    if (!hosted && !shop) fail("Invalid image URL");
+    result.imageUrl = image.href;
+  }
+  return result;
+}
+
+/** Validate a single app's whole output before admitting any operation. Selling plans exclude the targeted operation only. */
+export function validateCartTransformOutput(stdout: string, scope: TransformScope): Validated<CartTransformOperation[]> {
+  const lineFor = (id: unknown) => {
+    const line = typeof id === "string" && scope.lines.get(inboundGid(id));
+    if (!line) fail("Invalid cart line ID");
+    return line;
+  };
+  const source = { functionId: scope.functionId, blockOnFailure: scope.blockOnFailure };
+  return validateOutput(stdout, ({ operations }) => {
+    const valid: CartTransformOperation[] = [];
+    for (const raw of operations) {
+      const operation = fields(raw, "operation", "lineUpdate", "linesMerge", "lineExpand");
+      if (Object.keys(operation).length !== 1) fail("Expected exactly one cart transform operation");
+      const common = ["image", "title", "price"];
+      if ("lineUpdate" in operation) {
+        const op = fields(operation.lineUpdate, "lineUpdate", ...common, "cartLineId");
+        const line = lineFor(op.cartLineId);
+        if (line.sellingPlanId) continue;
+        const price = transformPrice(op.price, scope.currency);
+        if (price.unitMinor !== undefined && multiplyMinor(price.unitMinor, BigInt(line.quantity)) > MAX_MINOR) fail("Line price overflows");
+        if (op.title == null && op.image == null && op.price == null) fail("Empty line update");
+        valid.push({ ...source, kind: "lineUpdate", lineId: line.id, ...price, ...presentation(op, scope.shopDomain) });
+      } else if ("linesMerge" in operation) {
+        const op = fields(operation.linesMerge, "linesMerge", ...common, "cartLines", "parentVariantId", "attributes");
+        if (!Array.isArray(op.cartLines) || !op.cartLines.length || op.cartLines.length > 150) fail("Invalid number of merged items");
+        const seen = new Set<string>();
+        const lines = op.cartLines.map((rawLine) => {
+          const item = fields(rawLine, "cartLines", "cartLineId", "quantity");
+          const line = lineFor(item.cartLineId);
+          const quantity = componentQuantity(item.quantity);
+          if (seen.has(line.id) || quantity > line.quantity) fail("Duplicate line or insufficient quantity to merge");
+          seen.add(line.id);
+          return { line, quantity };
+        });
+        if (lines.some(({ line }) => line.sellingPlanId)) continue;
+        valid.push({
+          ...source, kind: "linesMerge", parentVariantId: variantId(op.parentVariantId),
+          lines: lines.map(({ line, quantity }) => ({ lineId: line.id, quantity })),
+          attributes: transformAttributes(op.attributes), ...transformDecrease(op.price), ...presentation(op, scope.shopDomain),
+        });
+      } else {
+        const op = fields(operation.lineExpand, "lineExpand", ...common, "cartLineId", "expandedCartItems");
+        const line = lineFor(op.cartLineId);
+        if (line.sellingPlanId) continue;
+        if (!Array.isArray(op.expandedCartItems) || !op.expandedCartItems.length || op.expandedCartItems.length > 150) {
+          fail("Expected 1 to 150 expanded items");
+        }
+        let units = 0;
+        const items = op.expandedCartItems.map((rawItem) => {
+          const item = fields(rawItem, "expandedCartItems", "merchandiseId", "quantity", "attributes", "price");
+          const quantity = componentQuantity(item.quantity);
+          const price = transformPrice(item.price, scope.currency);
+          units += quantity;
+          return { variantId: variantId(item.merchandiseId), quantity, attributes: transformAttributes(item.attributes), ...price };
+        });
+        const total = sumMinor(items.map((item) => multiplyMinor(item.unitMinor ?? 0n, BigInt(item.quantity))));
+        if (units * line.quantity > 2_147_483_647 || multiplyMinor(total, BigInt(line.quantity)) > MAX_MINOR) fail("Expanded cart line overflows");
+        if (items.some((item) => item.unitMinor !== undefined)) {
+          if (items.some((item) => item.unitMinor === undefined)) fail("All expanded items must have prices or none can");
+          if (op.price != null) fail("Cannot combine component pricing and a bundle price adjustment");
+        }
+        valid.push({
+          ...source, kind: "lineExpand", lineId: line.id, items,
+          ...transformDecrease(op.price), ...presentation(op, scope.shopDomain),
+        });
+      }
+    }
+    return valid;
+  });
+}
+
+/** Every app sees the same cart. Expansion wins over merge and both win over updates. Ties follow activation and output order. */
+export function resolveCartTransforms(operations: readonly CartTransformOperation[]): CartTransformOperation[] {
+  const taken = new Set<string>();
+  const accepted = new Set<CartTransformOperation>();
+  for (const kind of ["lineExpand", "linesMerge", "lineUpdate"]) {
+    for (const op of operations) {
+      if (op.kind !== kind) continue;
+      const ids = op.kind === "linesMerge" ? op.lines.map((line) => line.lineId) : [op.lineId];
+      if (ids.some((id) => taken.has(id))) continue;
+      accepted.add(op);
+      for (const id of ids) taken.add(id);
+    }
+  }
+  return operations.filter((op) => accepted.has(op));
 }

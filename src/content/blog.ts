@@ -1,4 +1,4 @@
-import { and, asc, eq, gt } from "drizzle-orm";
+import { and, asc, eq, gt, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import type { AdminKit } from "../admin/kit.ts";
@@ -65,7 +65,7 @@ export async function setPolicy(tx: Tx, orgId: string, input: ReturnType<typeof 
   let row = current;
   if (current) {
     version = current.version + 1;
-    [row] = await tx.update(t).set({ bodyHtml, version }).where(and(eq(t.orgId, orgId), eq(t.kind, def.kind))).returning();
+    [row] = await tx.update(t).set({ bodyHtml, version, updatedAt: sql`now()` }).where(and(eq(t.orgId, orgId), eq(t.kind, def.kind))).returning();
   } else {
     const [legacyId] = await allocateLegacyIds(tx, orgId);
     [row] = await tx.insert(t).values({ orgId, kind: def.kind, legacyId, title: def.title, handle: def.handle, bodyHtml }).returning();

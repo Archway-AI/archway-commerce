@@ -4,6 +4,7 @@
 // at every level, numeric ids as numbers, timestamps as ISO strings. A key Archway has no data for is null, [] or the neutral default, with the reason.
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { derivedLegacyId, parseAdminGid } from "../../admin-graphql/gids.ts";
+import { consentAt } from "../../customer/consent.ts";
 import type { Db } from "../../db/client.ts";
 import {
   customerAddresses, customers, discountCodes, giftCards, locations, orders, products, returnLines, returns, sellingPlanGroupProducts, sellingPlanGroups, sellingPlanGroupVariants,
@@ -15,6 +16,10 @@ import { decimal, gid } from "../../format.ts";
 import { returnName } from "../../returns/store.ts";
 import { loadShopSettings } from "../../shop/settings.ts";
 import { shopIdOf } from "../../shop/domain.ts";
+import type { ReverseDeliveryPayload } from "../reverse-delivery.ts";
+import type { ReverseDispositionPayload } from "../reverse-disposition.ts";
+import type { ReturnUpdatePayload } from "../return-update.ts";
+import { orderMoneySet } from "./orders.ts";
 import { ResourceGone, registerRenderers } from "./render.ts";
 import type { RenderContext, Renderer } from "./render.ts";
 
@@ -70,8 +75,23 @@ async function readCustomer(db: Db, orgId: string, legacyId: bigint): Promise<Cu
   return customer;
 }
 
-/** Shopify's email consent states. Archway has a decision with its time, or none yet. */
-const consentState = (c: Customer) => c.redactedAt ? "redacted" : c.marketingConsentAt === null ? "not_subscribed" : c.acceptsMarketing ? "subscribed" : "unsubscribed";
+async function emailDecision(ctx: RenderContext, c: Customer) {
+  if (c.redactedAt || !c.marketingConsentAt) {
+    return { state: c.redactedAt ? "redacted" : "not_subscribed", opt_in_level: null, consent_updated_at: null };
+  }
+  const current = await consentAt(ctx.db, ctx.orgId, c.id, "email", c.marketingConsentAt);
+  const state = c.acceptsMarketing ? "subscribed" : current?.state === "pending" ? "pending" : "unsubscribed";
+  return { state, opt_in_level: current?.optInLevel?.toLowerCase() ?? null, consent_updated_at: c.marketingConsentAt.toISOString() };
+}
+
+function smsDecision(c: Customer) {
+  return {
+    state: c.redactedAt ? "redacted" : c.smsMarketingState,
+    opt_in_level: c.redactedAt ? null : c.smsOptInLevel?.toLowerCase() ?? null,
+    consent_updated_at: c.redactedAt ? null : c.smsConsentAt?.toISOString() ?? null,
+    consent_collected_from: "other",
+  };
+}
 
 /** The customer in the shape of Shopify's `customers/*` REST payload. */
 async function customerResource(ctx: RenderContext, payload: Payload) {
@@ -86,7 +106,7 @@ async function customerResource(ctx: RenderContext, payload: Payload) {
     note: c.note, verified_email: c.emailVerifiedAt !== null,
     // Archway has no multipass sign-in.
     multipass_identifier: null,
-    tax_exempt: c.taxExempt, email: c.redactedAt ? null : c.email, phone: c.phone, currency: await shopCurrency(ctx.db, ctx.orgId),
+    tax_exempt: c.taxExempt, email: c.redactedAt ? null : c.email, phone: c.redactedAt ? null : c.phone, currency: await shopCurrency(ctx.db, ctx.orgId),
     addresses: rendered,
     // Archway records a tax-exempt flag, not Shopify's per-region exemption codes.
     tax_exemptions: [],
@@ -94,24 +114,26 @@ async function customerResource(ctx: RenderContext, payload: Payload) {
     default_address: rendered.find((a) => a.default) ?? null,
     // Not in the sample, but Shopify's customer payloads carry them and handlers read them.
     tags: c.tags.join(", "),
-    email_marketing_consent: { state: consentState(c), opt_in_level: null, consent_updated_at: c.marketingConsentAt?.toISOString() ?? null },
-    // Archway has no SMS channel.
-    sms_marketing_consent: null,
+    email_marketing_consent: await emailDecision(ctx, c),
+    sms_marketing_consent: c.smsConsentAt ? smsDecision(c) : null,
   };
 }
 
-/**
- * customers_email_marketing_consent/update (the catalogue's customers/marketing_consent_update): the customer's email consent as it stands now.
- * Shopify's states are not_subscribed, subscribed, unsubscribed and redacted; Archway has a decision with its time or none yet.
- */
 async function emailConsent(ctx: RenderContext, payload: Payload) {
+  // Before the topics split, queued SMS events also used this key.
+  if ((payload.marketing_consent as Payload | undefined)?.channel === "sms") {
+    throw new ResourceGone("An SMS change cannot be delivered to an email consent subscription.");
+  }
   const c = await readCustomer(ctx.db, ctx.orgId, numericId(payload.id, "customer"));
-  const state = consentState(c);
   return {
     customer_id: Number(c.legacyId), email_address: c.redactedAt ? null : c.email,
-    // Archway records one kind of opt-in and does not name its level.
-    email_marketing_consent: { state, opt_in_level: null, consent_updated_at: c.marketingConsentAt?.toISOString() ?? null },
+    email_marketing_consent: await emailDecision(ctx, c),
   };
+}
+
+async function smsConsent(ctx: RenderContext, payload: Payload) {
+  const c = await readCustomer(ctx.db, ctx.orgId, numericId(payload.id, "customer"));
+  return { id: Number(c.legacyId), phone: c.redactedAt ? null : c.phone, sms_marketing_consent: smsDecision(c) };
 }
 
 // ---- the shop -------------------------------------------------------------------------------------
@@ -260,38 +282,90 @@ const readReturn = async (ctx: RenderContext, payload: Payload) => {
   return { ret, order };
 };
 
-const returnHead = (ret: typeof returns.$inferSelect, order: typeof orders.$inferSelect) => ({
-  id: Number(ret.legacyId), admin_graphql_api_id: gid("Return", ret.legacyId), status: ret.status,
+// A later transition can commit before delivery. The topic fixes the status at the time of the event.
+const returnHead = (ret: typeof returns.$inferSelect, order: typeof orders.$inferSelect, status: "requested" | "open" | "declined") => ({
+  id: Number(ret.legacyId), admin_graphql_api_id: gid("Return", ret.legacyId), status,
   order: { id: Number(order.legacyId), admin_graphql_api_id: gid("Order", order.legacyId) },
 });
 
 /** returns/request and returns/approve: the return with its lines, in Shopify's REST shape. */
-const returnWhole: Renderer = async (ctx, payload) => {
+const returnWhole = (status: "requested" | "open"): Renderer => async (ctx, payload) => {
   const { ret, order } = await readReturn(ctx, payload);
-  const lines = await ctx.db.select().from(returnLines).where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id));
+  // Notes come from the live rows so erasure still takes effect. Quantities and fees are fixed at the event.
+  const rows = await ctx.db.select().from(returnLines).where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id));
+  const snapshot = payload.return_line_items as { id: string; quantity: number }[] | undefined;
+  const quantities = new Map(snapshot?.map(line => [line.id, line.quantity]));
+  const lines = rows.map(line => ({ ...line, quantity: snapshot ? quantities.get(line.id) ?? 0 : line.quantity })).filter(line => line.quantity > 0);
+  const fee = typeof payload.return_shipping_fee_minor === "string" ? BigInt(payload.return_shipping_fee_minor) : ret.returnShippingFeeMinor;
   return {
-    ...returnHead(ret, order),
+    ...returnHead(ret, order, status),
     total_return_line_items: lines.reduce((sum, l) => sum + l.quantity, 0),
     name: returnName(order, ret),
     return_line_items: lines.map((l) => ({
-      id: exactDerivedId(l.id), admin_graphql_api_id: gid("ReturnLineItem", exactDerivedId(l.id)), quantity: l.quantity, return_reason: l.reason, customer_note: l.customerNote,
+      id: exactDerivedId(l.id), admin_graphql_api_id: gid("ReturnLineItem", l.id), quantity: l.quantity, return_reason: l.reason, customer_note: l.customerNote,
       line_item: { id: exactDerivedId(l.orderLineId), admin_graphql_api_id: gid("LineItem", exactDerivedId(l.orderLineId)) },
     })),
-    // Archway has no return shipping fees and no exchanges.
-    return_shipping_fees: [], exchange_line_items: [], total_exchange_line_items: 0,
+    return_shipping_fees: fee > 0n ? [{
+      id: exactDerivedId(ret.id), admin_graphql_api_id: gid("ReturnShippingFee", ret.id), price: orderMoneySet(order)(fee),
+    }] : [],
+    exchange_line_items: [], total_exchange_line_items: 0,
     requested_at: ret.requestedAt.toISOString(),
+  };
+};
+
+const returnUpdated: Renderer = async (_ctx, payload) => {
+  const change = payload as ReturnUpdatePayload;
+  const reference = (item: { admin_graphql_api_id: string }) => ({ admin_graphql_api_id: item.admin_graphql_api_id });
+  const fees = (items: ReturnUpdatePayload["restocking_fees"]) => ({
+    updates: items.updates.map(reference), removals: items.removals.map(reference),
+  });
+  return {
+    admin_graphql_api_id: change.admin_graphql_api_id,
+    return_line_items: { removals: change.return_line_items.removals.map(item => ({ ...reference(item), delta: item.delta })) },
+    restocking_fees: fees(change.restocking_fees),
+    return_shipping_fees: fees(change.return_shipping_fees),
   };
 };
 
 const returnDeclined: Renderer = async (ctx, payload) => {
   const { ret, order } = await readReturn(ctx, payload);
-  return { ...returnHead(ret, order), decline: { reason: ret.declineReason, note: ret.declineNote } };
+  return { ...returnHead(ret, order, "declined"), decline: { reason: ret.declineReason, note: ret.declineNote } };
 };
 
-const returnClosed: Renderer = async (ctx, payload) => {
-  const { ret, order } = await readReturn(ctx, payload);
-  return { id: Number(ret.legacyId), admin_graphql_api_id: gid("Return", ret.legacyId), order_id: Number(order.legacyId), status: ret.status };
+const reverseDelivery: Renderer = async (_ctx, payload) => {
+  if (payload.redacted || !payload.shipping_deliverable) throw new ResourceGone("Return shipment details were removed.");
+  const { id, admin_graphql_api_id, return: ret, shipping_deliverable } = payload as ReverseDeliveryPayload;
+  return {
+    id, admin_graphql_api_id, return: ret,
+    shipping_deliverable: {
+      tracking: shipping_deliverable.tracking ?? { carrier_name: null, tracking_number: null, tracking_url: null },
+      label: shipping_deliverable.label ?? { public_file_url: null, created_at: null },
+    },
+  };
 };
+
+const reverseDisposition: Renderer = async (_ctx, payload) => {
+  const { id, admin_graphql_api_id, dispositions } = payload as ReverseDispositionPayload;
+  const ref = (type: string, uuid: string) => ({ id: exactDerivedId(uuid), admin_graphql_api_id: gid(type, uuid) });
+  return {
+    id, admin_graphql_api_id,
+    dispositions: dispositions.map(d => ({
+      reverse_fulfillment_order_line_item: ref("ReverseFulfillmentOrderLineItem", d.reverse_fulfillment_order_line_item_id),
+      reverse_delivery_line_item: d.reverse_delivery_line_item_id ? ref("ReverseDeliveryLineItem", d.reverse_delivery_line_item_id) : null,
+      type: d.type,
+      location: d.location_id ? ref("Location", d.location_id) : null,
+      quantity: d.quantity,
+    })),
+    total_dispositions: dispositions.length,
+  };
+};
+
+const returnTransition = (status: "canceled" | "closed" | "open"): Renderer => async (_ctx, payload) => ({
+  id: payload.id,
+  admin_graphql_api_id: payload.admin_graphql_api_id,
+  order_id: payload.order_id,
+  status,
+});
 
 // ---- selling plan groups --------------------------------------------------------------------------
 
@@ -418,6 +492,7 @@ registerRenderers({
   "customers/update": customerResource,
   "customers/enable": customerResource,
   "customers/marketing_consent_update": emailConsent,
+  "customers/sms_marketing_consent_update": smsConsent,
   "customers/data_request": dataRequest,
   "customers/redact": redact,
   "shop/update": (ctx) => shopResource(ctx),
@@ -429,10 +504,15 @@ registerRenderers({
   "discounts/delete": discountDeleted,
   "discounts/redeemcode_added": redeemCodeChanged,
   "discounts/redeemcode_removed": redeemCodeChanged,
-  "returns/request": returnWhole,
-  "returns/approve": returnWhole,
+  "reverse_deliveries/attach_deliverable": reverseDelivery,
+  "reverse_fulfillment_orders/dispose": reverseDisposition,
+  "returns/request": returnWhole("requested"),
+  "returns/update": returnUpdated,
+  "returns/approve": returnWhole("open"),
   "returns/decline": returnDeclined,
-  "returns/close": returnClosed,
+  "returns/cancel": returnTransition("canceled"),
+  "returns/close": returnTransition("closed"),
+  "returns/reopen": returnTransition("open"),
   "selling_plan_groups/create": sellingPlanGroup,
   "selling_plan_groups/update": sellingPlanGroup,
   "selling_plan_groups/delete": sellingPlanGroupDeleted,

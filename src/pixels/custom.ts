@@ -237,13 +237,17 @@ const sha256 = (text: string) => `'sha256-${createHash("sha256").update(text, "u
 /** The pixel's code wrapped so it runs with Shopify's custom pixel globals once the page has sent `init` (assets/pixel-runtime.js). */
 export const wrappedCode = (code: string) => `self.__archwayPixel(function (analytics, browser, init, customerPrivacy) {\n${code}\n});`;
 
-export type FramePixel = Pick<PixelSpec, "kind" | "code" | "gtm" | "allowedDomains">;
+export type FramePixel = Pick<PixelSpec, "kind" | "code" | "gtm" | "allowedDomains"> & { settings?: Record<string, unknown> };
 
 /** The sandbox page of one pixel and the policy it is served with. `runtime` is assets/pixel-runtime.js. */
 export function pixelFrame(pixel: FramePixel, runtime: string): { html: string; csp: string } {
   const code = lineEnds(pixel.kind === "gtm" && pixel.gtm ? gtmCode(pixel.gtm) : pixel.code ?? "");
   // Checked again here: a stored value is not trusted to have passed parseCode (a row written by hand, an older rule).
-  const script = /<\/script|<!--/i.test(code) ? "" : wrappedCode(code);
+  // Bind settings outside the callback so the pixel's directives and local names are unchanged.
+  const wrapped = wrappedCode(code);
+  const config = pixel.settings && JSON.stringify(JSON.stringify(pixel.settings)).replaceAll("<", "\\u003c");
+  const script = /<\/script|<!--/i.test(code) ? "" : config
+    ? `(function (settings) {\n${wrapped}\n})(JSON.parse(${config}));` : wrapped;
   const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>pixel</title></head><body><script>${runtime}</script>${script ? `<script>${script}</script>` : ""}</body></html>`;
   return { html, csp: frameCsp(effectiveHosts(pixel), [runtime, ...(script ? [script] : [])]) };
 }

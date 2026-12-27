@@ -246,6 +246,9 @@ describe("Admin GraphQL and webhooks: a customer's saved card from Stripe's paym
     assert.equal((await deliver(w.app, w.shop.orgId, at(stripeEvent("payment_method.attached", newer, "evt_pm_newer"), ATTACHED_AT + 320))).status, 200);
     const newerRow = (await methodRows()).find((m) => m.stripePaymentMethodId === "pm_card_newer")!;
     assert.equal(newerRow.revokedAt, null, "the newer card is live");
+    const reverse = await admin(`query($id: ID!) { customerPaymentMethod(id: $id) { subscriptionContracts(first: 5) { nodes { id } } } }`,
+      { id: `gid://shopify/CustomerPaymentMethod/${newerRow.id}` });
+    assert.deepEqual(reverse.customerPaymentMethod.subscriptionContracts.nodes, []);
     // The contract is still billed to the 4242, now revoked: none by default, the 4242 with showRevoked, never the newer card.
     assert.equal((await admin(CONTRACT_CARD, { id: contractGid })).subscriptionContract.customerPaymentMethod, null);
     assert.equal((await admin(CONTRACT_CARD, { id: contractGid, revoked: true })).subscriptionContract.customerPaymentMethod.instrument.lastDigits, "4242");

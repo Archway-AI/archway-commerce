@@ -1,6 +1,7 @@
 // Parsers for the pricing admin writes: discounts, shipping zones and rates, scheduled prices, the tax mode. They turn a JSON body into
 // typed patches and say what is wrong in a 400; the rules about combinations of fields (a percentage discount has a percentage and no
 // amount) are checked here as well, so the database's CHECKs stay a second line, not the first.
+import { tagList } from "../orders/common.ts";
 import type { Fields, FieldsOptions, Reader } from "./input.ts";
 import { object, readers, UserError, uuid, WriteError } from "./input.ts";
 
@@ -55,6 +56,7 @@ export function discountInput(input: Fields, opts?: FieldsOptions) {
       return result;
     })),
     title: optional(nullable(nonempty)),
+    tags: optional((value, field) => tagList(value, field)),
     kind: optional(oneOf(...DISCOUNT_KINDS)),
     class: optional(oneOf("product", "order", "shipping")),
     percentOff: optional(nullable(percent)),

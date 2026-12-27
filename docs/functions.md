@@ -137,7 +137,7 @@ Migration `db/0706_functions.sql` adds `base.cm__functions` and `base.cm__functi
 | `POST /functions/:functionId/enable` | `cm.function.enable` | L2 | Requires `expectedVersion`. Sets `enabled = true` and increments version |
 | `POST /functions/:functionId/disable` | `cm.function.disable` | L2 | Requires `expectedVersion`. Sets `enabled = false` and increments version |
 
-All three write actions are level 2 (act and notify, no direct money movement), so an agent key can execute them immediately while governance records the request and notifies operators. Validation errors return HTTP 400 and duplicate handles or stale versions return HTTP 409, both with Shopify-shaped `userErrors` (`{ field, message, code }`).
+The install route requires a person. Governance records each write and its requester. Validation errors return HTTP 400 and duplicate handles or stale versions return HTTP 409, both with Shopify-shaped `userErrors` (`{ field, message, code }`).
 
 Every install, enable, and disable queues an outbox row under topic `functions/update` inside the write transaction. Its payload schema is registered in `EVENT_CATALOGUE` (`src/events/catalogue.ts`) and never contains raw Wasm bytes.
 
@@ -150,6 +150,26 @@ Every install, enable, and disable queues an outbox row under topic `functions/u
 - `inputQuery` is validated against the target's schema.
 
 `metafields` is a Shopify field Archway does not implement: pass `configuration` instead. Sending it returns 400 with a `userErrors` entry `{ field: ["metafields"], code: "NOT_SUPPORTED" }`. A fixture in `src/functions/functions.test.ts` ("install input contract") pins this.
+
+### Merchant settings for an installed app
+
+Use `description` and `ui` on a Function deployment or in a source app's `extends.commerce.functions` entry. Each deployment describes its own settings. These fields stay separate from the Wasm input and the per-registration metafields.
+
+```json
+{
+  "description": "Offer local delivery on weekdays.",
+  "ui": {
+    "enableCreate": false,
+    "paths": { "create": "/rules/new", "details": "/rules/:id" }
+  }
+}
+```
+
+The [Shopify Function configuration](https://shopify.dev/docs/apps/build/functions/input-queries/metafields-for-input-queries) calls the flag `ui.enable_create`. Archway's JSON uses `enableCreate`. It defaults to true and both paths default to `/`. Use paths inside the app. An absolute URL, traversal or a create path containing `:id` fails validation. An upgrade that omits these fields restores the defaults and clears the description. Read the resulting values with `shopifyFunction` or filter `shopifyFunctions` by `useCreationUi`. The `appBridge` object returns the path templates.
+
+An owner can open **Settings → Apps → the installed app → Function settings** for a directly deployed delivery customization, payment customization, validation or cart transform. The app must have the corresponding write scope and an HTTPS app URL. Loopback development URLs can use HTTP. Archway resolves each route beneath the app URL's path, discards its query string and substitutes the registration UUID for `:id`. For example, an app at `https://example.com/console` receives `/console/rules/<registration UUID>`. Links open in a new tab. The app provides its own authentication and editor.
+
+Setting `enableCreate` to false hides the creation link. The app can still create registrations through GraphQL and the merchant can open existing registrations. The single cart transform slot also suppresses creation while occupied. Removing the registration, revoking the write scope or uninstalling the app removes the corresponding links. Manifest-managed Functions retain their metadata across reads and follow the source app upgrade flow. Archway does not host Shopify Admin UI extensions.
 
 ### The `functions/update` event is Archway-specific
 

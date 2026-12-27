@@ -294,7 +294,7 @@ const collectionDelete: Renderer = async (_ctx, payload) => ({
 // ---- metafield definitions and metaobjects ----------------------------------------------------------
 
 /** Shopify's name for the owner of a metafield definition (the REST payload spells it as the resource's class). */
-const OWNER_TYPE = { PRODUCT: "Product", PRODUCTVARIANT: "ProductVariant", COLLECTION: "Collection", PAGE: "Page", ARTICLE: "Article", BLOG: "Blog", SHOP: "Shop", LOCATION: "Location", ORDER: "Order", CUSTOMER: "Customer" } as const;
+const OWNER_TYPE = { PRODUCT: "Product", PRODUCTVARIANT: "ProductVariant", COLLECTION: "Collection", PAGE: "Page", ARTICLE: "Article", BLOG: "Blog", SHOP: "Shop", LOCATION: "Location", ORDER: "Order", CUSTOMER: "Customer", MARKET: "Market" } as const;
 
 /** The class Shopify names a metafield type by in a delete payload: `single_line_text_field` is `ShopifyMetafields::Types::SingleLineTextFieldType` (the sample's one case; the other types, `list.*` among them, follow the same pattern as a guess). */
 const typeClass = (type: string) => `ShopifyMetafields::Types::${type.split(/[._]/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join("")}Type`;
@@ -315,18 +315,18 @@ const metafieldDefinitionResource: Renderer = async (ctx, payload) => {
     type_name: d.type,
     // Shopify's `options` has no element in the sample; Archway's validations are not sent in a shape Shopify documents.
     options: [] as unknown[],
-    // No app owns an Archway definition, and it has no standard template, per-app write flag or customer-account access setting.
+    // These merchant definitions have no owning app.
     api_client_id: null,
     created_at: iso(d.createdAt),
     updated_at: iso(d.updatedAt),
     validation_status: "all_valid",
-    pinned_position: 0,
-    standard_template_id: null,
+    pinned_position: d.pinnedPosition ?? 0,
+    standard_template_id: d.standardTemplateId === null ? null : Number(d.standardTemplateId),
     merchant_writeable: null,
     storefront_readable: d.storefrontAccess,
     customer_access: null,
     namespace_owner_api_client_id: null,
-    unique_values: false,
+    unique_values: d.uniqueValues,
     smart_collection_condition: false,
     option_linkable: false,
     admin_filterable: false,
@@ -374,6 +374,10 @@ registerRenderers({
   "collections/update": collectionResource,
   "collections/delete": collectionDelete,
   "inventory_levels/update": inventoryLevelUpdate,
+  "markets_backup_region/update": async (_ctx, payload) => ({
+    admin_graphql_api_id: payload.admin_graphql_api_id,
+    code: payload.code,
+  }),
   "locations/create": locationResource,
   "locations/update": locationResource,
   "locations/deactivate": locationResource,

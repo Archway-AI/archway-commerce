@@ -13,7 +13,7 @@
 // (src/orders/draft-payment.ts). A draft whose total is zero needs no payment: its order is `paid` at once. The link lives for 24 hours, which
 // is the longest Stripe allows.
 import { randomUUIDv7 } from "node:crypto";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type Stripe from "stripe";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { assertKnownKeys, userError, WriteError } from "../admin/input.ts";
@@ -45,7 +45,7 @@ import { assessOrder } from "./risk.ts";
 import { syncFulfillmentOrders } from "../fulfillment/orders.ts";
 import { requireStripeChargeCurrency } from "./payment-currency.ts";
 import { move, perVariant, stockLocation } from "./stock.ts";
-import { marketOfCountry } from "../markets/store.ts";
+import { assignedMarket, readMarkets } from "../markets/store.ts";
 import { draftGrossAmounts } from "../money/draft.ts";
 import { placeTaxIncluded } from "../money/tax-inclusive.ts";
 import { minorAsNumber, multiplyMinor, shareMinor, subtractMinor, sumMinor } from "../money/money.ts";
@@ -263,14 +263,17 @@ export async function resolveDraftReferences(db: Db, orgId: string, body: Record
 // ---- totals and snapshots ----------------------------------------------------------------------
 
 async function snapshot(tx: Queryable, orgId: string, currency: string, lines: LineInput[]): Promise<DraftLine[]> {
+  const ids = [...new Set(lines.flatMap(line => line.kind === "variant" ? [line.variantId] : []))];
+  const rows = !ids.length ? [] : await tx.select({ id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, priceMinor: variants.priceMinor, currency: variants.currency, requiresShipping: variants.requiresShipping, productTitle: products.title })
+    .from(variants).innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId))).where(and(eq(variants.orgId, orgId), inArray(variants.id, ids)));
+  const byId = new Map(rows.map(row => [row.id, row]));
   const out: DraftLine[] = [];
   for (const l of lines) {
     if (l.kind === "custom") {
       out.push({ variantId: null, productId: null, title: l.title, variantTitle: "", sku: l.sku, quantity: l.quantity, unitPriceMinor: l.priceMinor.toString(), discountMinor: "0", requiresShipping: l.requiresShipping, attributes: l.attributes ?? [] });
       continue;
     }
-    const [v] = await tx.select({ id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, priceMinor: variants.priceMinor, currency: variants.currency, requiresShipping: variants.requiresShipping, productTitle: products.title })
-      .from(variants).innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId))).where(and(eq(variants.orgId, orgId), eq(variants.id, l.variantId)));
+    const v = byId.get(l.variantId);
     if (!v) throw new WriteError(404, `variant ${l.variantId} not found`);
     if (v.currency !== currency) throw new WriteError(409, `"${v.productTitle}" is priced in ${v.currency}, the draft is in ${currency}`);
     out.push({ variantId: v.id, productId: v.productId, title: v.productTitle, variantTitle: v.title, sku: v.sku, quantity: l.quantity, unitPriceMinor: (l.priceMinor ?? v.priceMinor).toString(), discountMinor: "0", requiresShipping: v.requiresShipping, attributes: l.attributes ?? [] });
@@ -303,11 +306,25 @@ function draftPlacement(d: { lines: DraftLine[]; currency: string; discountMinor
 
 function totalsOf(basis: DraftBasis, taxMinor: bigint, quote?: DraftTaxQuote | null) {
   const { discountMinor, taxesIncluded } = basis;
-  const lines = basis.lines.map((line, i) => ({ ...line, taxMinor: quote?.lineTaxes?.[`line-${i}`] }));
+  const lines: DraftLine[] = basis.lines.map((line, i) => ({ ...line, taxMinor: quote?.lineTaxes?.[`line-${i}`] }));
   const subtotal = sumMinor(lines.map(l => multiplyMinor(BigInt(l.unitPriceMinor), BigInt(l.quantity))));
   if (discountMinor > subtotal) throw new WriteError(400, "discountMinor is more than the lines cost");
   const { subtotalMinor, shippingMinor } = taxesIncluded ? draftPlacement({ ...basis, lines, taxMinor }) : { subtotalMinor: subtotal, shippingMinor: basis.shippingMinor };
   return { lines, taxesIncluded, subtotalMinor, discountMinor, shippingMinor, taxMinor, totalMinor: subtractMinor(sumMinor([subtotalMinor, shippingMinor, taxMinor]), discountMinor) };
+}
+
+/** Quote against the same snapshot and totals used by createDraft, without reserving stock or asking a provider. */
+export async function calculateDraft(db: Db, orgId: string, input: DraftInput) {
+  const basis = await basisOf(db, orgId, null, input);
+  const mode = await shopTaxMode(db, orgId);
+  const tax = draftTax(mode, basis, null, input, null);
+  return {
+    ...totalsOf(basis, tax.taxMinor),
+    currency: basis.currency, customerId: basis.customerId,
+    shippingAddress: basis.shippingAddress, billingAddress: basis.billingAddress,
+    shippingTitle: input.shipping?.title ?? null,
+    taxPending: taxStatusOf(mode, { taxMinor: tax.taxMinor, taxCalculationId: tax.calculationId }, basis.exempt) === "pending",
+  };
 }
 
 /**
@@ -349,13 +366,17 @@ async function basisOf(q: Tx | Db, orgId: string, d: DraftRow | null, input: Dra
   const currency = d?.currency ?? shop.currency;
   const lines = input.lines ? await snapshot(q, orgId, currency, input.lines) : d?.lines ?? [];
   const taxExempt = input.taxExempt ?? d?.taxExempt ?? false;
-  const market = d ? null : await marketOfCountry(q, orgId, input.shippingAddress?.countryCode ?? input.billingAddress?.countryCode);
+  const retainAddress = d && d.customerId === customerId;
+  // Draft prices use the destination or the primary market, independent of the storefront browsing region.
+  const active = d ? [] : (await readMarkets(q, orgId)).filter(m => m.enabled);
+  const market = assignedMarket(active, input.shippingAddress?.countryCode ?? input.billingAddress?.countryCode)
+    ?? active.find(m => m.isPrimary);
   return {
     taxesIncluded: d?.taxesIncluded ?? market?.taxInclusive ?? shop.pricesIncludeTax,
     currency, customer, customerId, mail, lines, discountMinor: input.discountMinor ?? d?.discountMinor ?? 0n,
     shippingMinor: input.shipping === undefined ? (d ? draftGrossAmounts(d).shippingMinor : 0n) : input.shipping?.priceMinor ?? 0n,
-    shippingAddress: input.shippingAddress === undefined ? d?.shippingAddress ?? null : input.shippingAddress,
-    billingAddress: input.billingAddress === undefined ? d?.billingAddress ?? null : input.billingAddress,
+    shippingAddress: input.shippingAddress === undefined && retainAddress ? d.shippingAddress : input.shippingAddress ?? null,
+    billingAddress: input.billingAddress === undefined && retainAddress ? d.billingAddress : input.billingAddress ?? null,
     taxExempt, exempt: taxExempt || customer?.taxExempt === true,
     taxCodes: await productTaxCodes(q, orgId, lines.map((l) => l.productId)),
   };
@@ -495,19 +516,30 @@ export async function updateDraft(tx: Tx, orgId: string, id: string, expectedVer
     email: basis.mail, customerId: basis.customerId, ...totals, ...assigned, taxExempt: basis.taxExempt, taxCalculationId: tax.calculationId,
     shippingTitle: input.shipping === undefined ? d.shippingTitle : input.shipping?.title ?? null,
     shippingAddress: basis.shippingAddress, billingAddress: basis.billingAddress,
-    note: input.note === undefined ? d.note : input.note, tags: input.tags ?? d.tags, updatedAt: now, version: sql`${draftOrders.version} + 1`,
+    note: input.note === undefined && d.customerId === basis.customerId ? d.note : input.note ?? null, tags: input.tags ?? d.tags, updatedAt: now, version: sql`${draftOrders.version} + 1`,
   }).where(and(eq(draftOrders.orgId, orgId), eq(draftOrders.id, id))).returning();
   await queueEvent(tx, orgId, "draft_orders/update", draftPayload(row));
   return row;
 }
 
 export async function deleteDraft(tx: Tx, orgId: string, id: string, expectedVersion: number): Promise<{ id: string; deleted: true }> {
-  const d = await lockDraft(tx, orgId, id);
-  if (d.version !== expectedVersion) throw new WriteError(409, `Version conflict. The current version is ${d.version}`);
-  if (d.status === "completed") throw new WriteError(409, `draft #D${d.number} is completed; it is the record of order ${d.completedOrderId}`);
-  await tx.delete(draftOrders).where(and(eq(draftOrders.orgId, orgId), eq(draftOrders.id, id)));
-  await queueEvent(tx, orgId, "draft_orders/delete", { id: Number(d.legacyId), admin_graphql_api_id: gid("DraftOrder", d.legacyId), name: `#D${d.number}` });
+  await deleteDrafts(tx, orgId, new Map([[id, expectedVersion]]));
   return { id, deleted: true };
+}
+
+export async function deleteDrafts(tx: Tx, orgId: string, versions: Map<string, number>) {
+  const scope = and(eq(draftOrders.orgId, orgId), inArray(draftOrders.id, [...versions.keys()]));
+  const rows = await tx.select().from(draftOrders).where(scope).orderBy(draftOrders.id).for("update");
+  if (rows.length !== versions.size) throw new WriteError(404, "draft order not found");
+  for (const d of rows) {
+    if (d.version !== versions.get(d.id)) throw new WriteError(409, `Version conflict. The current version is ${d.version}`);
+    if (d.status === "completed") throw new WriteError(409, `draft #D${d.number} is completed; it is the record of order ${d.completedOrderId}`);
+  }
+  await tx.delete(draftOrders).where(scope);
+  for (const d of rows) {
+    await queueEvent(tx, orgId, "draft_orders/delete", { id: Number(d.legacyId), admin_graphql_api_id: gid("DraftOrder", d.legacyId), name: `#D${d.number}` });
+  }
+  return { deleted: rows.length };
 }
 
 // ---- completion --------------------------------------------------------------------------------

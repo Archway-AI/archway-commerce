@@ -25,20 +25,23 @@
 // plus a crash between the send and the one UPDATE that records it.
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { waitUntil } from "@vercel/functions";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { Hono } from "hono";
 import { withReadOnlyOrgTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { boundTo, orgInScope } from "../db/org-scope.ts";
 import { dbNow } from "../db/clock.ts";
-import { backInStockSubscriptions, customerPaymentMethods, orderEdits, products, variants, returns, shippingLabels, carts, checkouts, redactedEmails, customerInvites, customers, draftOrders, fulfillmentLines, fulfillments, giftCards, locations, orderDiscounts, orderGiftCards, orderLines, orders, outbox, shops } from "../db/schema.ts";
+import { backInStockSubscriptions, customerPaymentMethods, orderEdits, products, variants, returns, reverseDeliveries, shippingLabels, carts, checkouts, redactedEmails, customerInvites, customers, draftOrders, fulfillmentLines, fulfillments, giftCards, locations, orderDiscounts, orderGiftCards, orderLines, orders, outbox, shops } from "../db/schema.ts";
 import { hasBearer } from "../http/bearer.ts";
 import { logger } from "../ops/log.ts";
 import { isUuid } from "../admin-graphql/gids.ts";
+import type { ReverseDeliveryPayload } from "../events/reverse-delivery.ts";
 import { emailHash } from "../customer/privacy.ts";
 import { currentTotal } from "../orders/edit.ts";
 import { balanceAtTotal } from "../orders/edit-balance.ts";
 import { toMinor } from "../money/money.ts";
+import { lineInspections } from "../orders/state.ts";
+import { outstandingPackages } from "../returns/packages.ts";
 import { returnName, type returnPayload } from "../returns/store.ts";
 import { orderStatusLink, sha256 } from "../customer/crypto.ts";
 import { composeAbandoned } from "../abandoned/compose.ts";
@@ -76,9 +79,10 @@ import {
 import { customerVars, httpLink, orderCustomer, renderTriggeredNotification } from "../notifications/deliver-hook.ts";
 import { displayOrderName } from "../orders/name.ts";
 import { minorAsNumber } from "../money/money.ts";
-import { outstandingOf, paymentLinkOf } from "./notice-queue.ts";
+import { paymentLinkOf, reminderBalance } from "./notice-queue.ts";
 import type { DeliveredRender, Delivery, LocalFulfillmentHandle } from "../notifications/deliver-hook.ts";
 import { deliveryMethodOf } from "../fulfillment/orders.ts";
+import { RETURN_LABEL_STATUSES } from "../fulfillment/labels.ts";
 import { deliveryInstructions } from "../fulfillment/local-delivery.ts";
 
 import { DISPATCHED_TOPICS, EMAIL_TOPICS, TRIGGERED_TOPICS } from "./topics.ts";
@@ -93,7 +97,7 @@ export const MAX_ATTEMPTS = 12;
 /** Most rows one claim takes. */
 const BATCH = 25;
 /**
- * What makes a row claimable at all, as literal SQL: the predicate of db/0867's cm__outbox_email_claim_ix and cm__outbox_email_org_claim_ix.
+ * What makes a row claimable at all, as literal SQL: the predicate of db/0930's cm__outbox_email_claim_ix and cm__outbox_email_org_claim_ix.
  * A bound parameter here (attempts < $1) would keep a generic plan from proving it, and the claim would fall back to scanning every pending row.
  */
 export const CLAIM_PREDICATE = sql.raw(`delivered_at is null and attempts < ${MAX_ATTEMPTS} and topic in (${EMAIL_TOPICS.map((t) => `'${t}'`).join(", ")})`
@@ -103,7 +107,7 @@ export const CLAIM_PREDICATE = sql.raw(`delivered_at is null and attempts < ${MA
  * Older rows are not sent: a first deploy must not mail a backlog of old orders, nor a month-old confirmation arrive after an
  * outage. A confirmation that waited for payment counts from the order's last update (the moment it was paid), not from creation.
  */
-const MAX_AGE_MS = 7 * 24 * 3_600_000;
+export const MAX_AGE_MS = 7 * 24 * 3_600_000;
 
 export type EmailDeliverOptions = { now?: Date; limit?: number; inline?: boolean };
 export type EmailDeliverResult = { claimed: number; sent: number; skipped: number; failed: number };
@@ -242,19 +246,41 @@ async function composeStaff(db: Db, orgId: string, rendered: DeliveredRender): P
   return [...addresses].map(to => ({ ...finish(to, rendered), staff: true }));
 }
 
+// Approval and label events are immutable. A delayed notice can only ask the
+// customer to send goods the shop is still expecting.
+async function expectedItems(db: Db, orgId: string, orderId: string, returnId: string) {
+  const lines = await lineInspections(db, orgId, orderId);
+  const expected = new Map<string, number>();
+  for (const line of lines) {
+    if (line.returnId !== returnId) continue;
+    const quantity = line.expected - Math.max(line.received, line.quantity);
+    if (quantity > 0) expected.set(line.id, quantity);
+  }
+  if (!expected.size) throw new Skip("No outstanding return items");
+  return expected;
+}
+
 async function composeReturn(db: Db, row: Claimed, at: Delivery): Promise<Message[]> {
   const orgId = row.org_id;
   const event = row.payload as ReturnType<typeof returnPayload>;
   const { order, shopName } = await loadOrder(db, orgId, big(event.order_id));
+  const [current] = await db.select({ id: returns.id, status: returns.status }).from(returns).where(and(
+    eq(returns.orgId, orgId), eq(returns.orderId, order.id), eq(returns.legacyId, big(event.id)),
+  ));
+  if (!current || current.status === "canceled") throw new Skip("Return unavailable");
+  const shipping = row.topic === "returns/approve" && !event.exchange_line_items?.length;
+  if (shipping && current.status !== "open") throw new Skip("Return no longer open");
+  const expected = shipping ? await expectedItems(db, orgId, order.id, current.id) : null;
   const titles = await db.select({ id: orderLines.id, title: orderLines.productTitle }).from(orderLines)
     .where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
   const byId = new Map(titles.map(item => [item.id, item.title]));
   const addItems = event.exchange_line_items ?? [];
   const facts = {
     shopName, number: order.number, displayName: order.displayName, returnName: event.name,
-    lines: (event.return_line_items ?? []).map(item => ({
-      title: byId.get(item.line_item_id) ?? "", quantity: item.quantity, reason: item.return_reason,
-    })),
+    lines: (event.return_line_items ?? []).flatMap(item => {
+      const quantity = expected ? Math.min(item.quantity, expected.get(item.id) ?? 0) : item.quantity;
+      return quantity ? [{ title: byId.get(item.line_item_id) ?? "", quantity, reason: item.return_reason }] : [];
+    }),
     addItems, declineReason: event.decline?.reason, declineNote: event.decline?.note,
   };
   const context = { ...at, customer: await orderCustomer(db, orgId, order) };
@@ -270,7 +296,8 @@ async function composeReturn(db: Db, row: Claimed, at: Delivery): Promise<Messag
   return messages;
 }
 
-async function composeMessages(db: Db, deps: EmailDeps, row: Claimed): Promise<Message[]> {
+async function composeMessages(db: Db, deps: EmailDeps, row: Claimed, now: Date): Promise<Message[]> {
+  if ((TRIGGERED_TOPICS as readonly string[]).includes(row.topic)) return [await composeTriggered(db, deps, row, now)];
   const { org_id: orgId, payload } = row;
   const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
   switch (row.topic) {
@@ -278,13 +305,35 @@ async function composeMessages(db: Db, deps: EmailDeps, row: Claimed): Promise<M
     case "returns/approve":
     case "returns/decline":
       return composeReturn(db, row, at);
+    case "reverse_deliveries/attach_deliverable": {
+      const event = payload as ReverseDeliveryPayload;
+      if (!event.notify_customer) throw new Skip("delivery instructions disabled");
+      // Don't send a superseded label after a later correction, even on retry.
+      const [record] = await db.select({ order: orders, number: returns.number }).from(reverseDeliveries)
+        .innerJoin(returns, and(eq(returns.orgId, reverseDeliveries.orgId), eq(returns.id, reverseDeliveries.returnId)))
+        .innerJoin(orders, and(eq(orders.orgId, returns.orgId), eq(orders.id, returns.orderId)))
+        .where(and(eq(reverseDeliveries.orgId, orgId), eq(reverseDeliveries.id, event.delivery_id),
+          eq(reverseDeliveries.version, event.delivery_version), eq(returns.id, event.return_id), eq(returns.status, "open"),
+          eq(orders.id, event.order_id)));
+      if (!record?.order.email || record.order.cancelledAt) throw new Skip("delivery or recipient unavailable");
+      const contents = await outstandingPackages(db, orgId, record.order.id, event.delivery_id);
+      const lines = contents.filter(item => item.shippable > 0).map(item => ({ title: item.title, quantity: item.shippable }));
+      if (!lines.length) throw new Skip("shipment already received or inspected");
+      const { label, tracking } = event.shipping_deliverable;
+      return [finish(record.order.email, await renderReturnEventNotification(db, orgId, {
+        handle: "return_label_created", number: record.order.number, displayName: record.order.displayName,
+        returnName: returnName(record.order, record), lines, labelUrl: label?.public_file_url,
+        trackingNumber: tracking?.tracking_number, trackingCompany: tracking?.carrier_name, trackingUrl: tracking?.tracking_url,
+      }, { ...at, customer: await orderCustomer(db, orgId, record.order) }))];
+    }
     case "shipping_labels/return_purchased": {
       const [record] = await db.select({ label: shippingLabels, order: orders, number: returns.number }).from(shippingLabels)
         .innerJoin(orders, and(eq(orders.orgId, shippingLabels.orgId), eq(orders.id, shippingLabels.orderId)))
         .innerJoin(returns, and(eq(returns.orgId, shippingLabels.orgId), eq(returns.id, shippingLabels.returnId), eq(returns.orderId, orders.id)))
         .where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.id, text(payload.id)),
-          eq(shippingLabels.direction, "return"), eq(shippingLabels.status, "purchased")));
-      if (!record?.order.email || !record.label.labelUrl) throw new Skip("return label or recipient unavailable");
+          eq(shippingLabels.direction, "return"), eq(shippingLabels.status, "purchased"), inArray(returns.status, RETURN_LABEL_STATUSES)));
+      if (!record?.order.email || !record.label.labelUrl || !record.label.returnId || record.order.cancelledAt) throw new Skip("return label or recipient unavailable");
+      await expectedItems(db, orgId, record.order.id, record.label.returnId);
       const { label, order } = record;
       return [finish(record.order.email, await renderReturnEventNotification(db, orgId, {
         handle: "return_label_created", number: order.number, displayName: order.displayName,
@@ -346,7 +395,7 @@ async function composeMessages(db: Db, deps: EmailDeps, row: Claimed): Promise<M
  * The seven notifications a person or a customer action asked for (src/email/triggers.ts). Each reads the order, customer or gift card as it is stored
  * now, so a row that waited shows current facts, and skips what is no longer true (a paid order's reminder, an erased customer, a withdrawn opt-in).
  */
-async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: string } & Rendered> {
+async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed, now: Date): Promise<{ to: string } & Rendered> {
   const { org_id: orgId, payload } = row;
   const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
   const accountUrl = deps.storefrontUrl ? `${deps.storefrontUrl}/account` : "";
@@ -369,12 +418,15 @@ async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed): Promise<
         if (!statusUrl) throw new Skip("no status link is available (the customer secret is unset)");
         return finish(order.email, await renderTriggeredNotification(db, orgId, "order_link", { name, order_status_url: statusUrl }, { ...at, customer }, { ...opts, currency: order.currency }));
       }
-      const outstanding = outstandingOf(order);
-      if (outstanding <= 0n) throw new Skip("the order has no payment outstanding");
-      const url = httpLink(await paymentLinkOf(db, orgId, order.id)) || statusUrl || "";
+      const scheduleId = payload.payment_schedule_id === undefined ? undefined : text(payload.payment_schedule_id);
+      const balance = await reminderBalance(db, order, scheduleId, now);
+      if (!balance) throw new Skip("the order has no payment outstanding");
+      const link = scheduleId && !order.manualPaymentTerms ? balance.paymentUrl : await paymentLinkOf(db, orgId, order.id);
+      const url = httpLink(link) || statusUrl || "";
       return finish(order.email, await renderTriggeredNotification(db, orgId, "payment_reminder", {
         name, order: { name, order_number: order.number, currency: order.currency },
-        outstanding_amount: minorAsNumber(outstanding), invoice: { url, due_date: "", overdue: false },
+        outstanding_amount: minorAsNumber(balance.amount),
+        invoice: { url, due_date: balance.dueAt?.slice(0, 10) ?? "", overdue: !!balance.dueAt && Date.parse(balance.dueAt) < now.getTime() },
       }, { ...at, customer }, { ...opts, currency: order.currency }));
     }
     case "gift_cards/receipt": {
@@ -424,7 +476,6 @@ async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed): Promise<
 /** The message for one claimed row, from the order as it is stored. */
 async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: string } & Rendered> {
   if (row.topic === "fulfillments/create" || row.topic === "fulfillments/update") return composeShipping(db, deps, row);
-  if ((TRIGGERED_TOPICS as readonly string[]).includes(row.topic)) return composeTriggered(db, deps, row);
   const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
   if (row.topic === "checkouts/payment_failed") {
     const checkoutId = text(row.payload.checkoutId).toLowerCase();
@@ -556,10 +607,12 @@ async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: str
       : { ...facts, handle: "order_payment_receipt", amountMinor: big(row.payload.payment_minor ?? row.payload.totalMinor),
           gateway: Array.isArray(gateways) ? text(gateways[0]) : order.paymentProvider ?? "", createdAt: text(row.payload.paid_at) || text(row.payload.updated_at) }, forOrder));
   }
+  if (row.topic === "orders/cancelled" && row.payload.notify_customer === false) throw new Skip("the customer was not to be told");
   if (row.topic === "orders/cancelled")
     return finish(order.email, await renderOrderCancelledNotification(db, row.org_id, {
       shopName, number: order.number, displayName: order.displayName, totalMinor: order.totalMinor, currency: order.currency, cancelReason: order.cancelReason,
     }, forOrder));
+  if (row.topic === "returns/receive" && row.payload.notify_customer === false) throw new Skip("return notification disabled");
   if (row.topic === "returns/receive")
     return finish(order.email, await renderReturnReceivedNotification(db, row.org_id, {
       shopName, number: order.number, displayName: order.displayName, returnName: text(row.payload.name) || null,
@@ -611,7 +664,7 @@ async function sendRow(db: Db, deps: ReturnType<typeof requireReady>, row: Claim
     return "skipped: payment link expired";
   let messages: Message[];
   try {
-    messages = await inRowReadScope(db, row.org_id, () => composeMessages(db, deps, row));
+    messages = await inRowReadScope(db, row.org_id, () => composeMessages(db, deps, row, now));
   } catch (error) {
     if (error instanceof Skip) return `skipped: ${error.message}`;
     throw error;
@@ -672,13 +725,15 @@ export function deliverEmails(db: Db, rawDeps: EmailDeps, opts: EmailDeliverOpti
 async function deliverEmailsOnce(db: Db, rawDeps: EmailDeps, opts: EmailDeliverOptions): Promise<EmailDeliverResult> {
   const deps = requireReady(rawDeps);
   const now = opts.now ?? new Date();
-  const cutoff = new Date(now.getTime() - MAX_AGE_MS);
+  // The age limit and retry deadline must use the same instant, including when
+  // a worker's clock is behind the database and the last retry falls on the cutoff.
+  const dueAt = opts.now ? dbNow(opts.now) : sql`statement_timestamp()`;
+  const cutoff = sql`${dueAt} - ${MAX_AGE_MS} * interval '1 millisecond'`;
 
   // The payload's id as a number, or null when it is not one: a single malformed row must not make Postgres refuse the whole claim.
   // Project the parsed id as a scalar. Under forced RLS, comparing orders.legacy_id directly
   // with the JSON expression can scan every order instead of using the (org_id, legacy_id) key.
   const orderId = sql`(select case when ${outbox}.payload ->> 'id' ~ '^[0-9]{1,18}$' then (${outbox}.payload ->> 'id')::bigint end)`;
-  const dueAt = dbNow(opts.now);
   // CLAIM_PREDICATE is spelled as the partial indexes of db/0867 spell theirs, with literals, so the planner proves it under any plan.
   const eligible = sql`${CLAIM_PREDICATE} and next_attempt_at <= ${dueAt}
     and (topic <> 'gift_cards/create' or email_envelope is not null)
@@ -711,7 +766,7 @@ async function deliverEmailsOnce(db: Db, rawDeps: EmailDeps, opts: EmailDeliverO
         order by created_at limit ${limit} for update skip locked
       ) f
     ), batch as (select org_id, id from picked union all select org_id, id from notices union all select org_id, id from triggered limit ${limit})
-    update ${outbox} o set attempts = o.attempts + 1, next_attempt_at = ${new Date(now.getTime() + LEASE_MS)}
+    update ${outbox} o set attempts = o.attempts + 1, next_attempt_at = ${dbNow(opts.now)} + ${LEASE_MS} * interval '1 millisecond'
     from batch where o.org_id = batch.org_id and o.id = batch.id
     returning o.org_id, o.id, o.topic, o.payload, o.attempts, o.email_recipient, o.email_envelope`);
 
@@ -725,8 +780,16 @@ async function deliverEmailsOnce(db: Db, rawDeps: EmailDeps, opts: EmailDeliverO
       if (sent) result.sent++; else result.skipped++;
     } catch (error) {
       const reason = row.topic === "gift_cards/create" ? "Gift card email delivery failed" : `${(error as Error).name}: ${(error as Error).message}`.slice(0, 500);
-      const retry = row.topic === "checkouts/payment_failed" ? {} : { nextAttemptAt: new Date(now.getTime() + backoffMs(row.attempts)) };
-      await db.update(outbox).set({ ...retry, lastError: reason }).where(key);
+      const next = new Date(now.getTime() + backoffMs(row.attempts));
+      // A reminder's retry timestamp also protects a live delivery. After a failure,
+      // release it as soon as the reminder runs out of attempts or ages out.
+      let nextAttemptAt: Date | SQL | undefined = next;
+      if (row.topic === "checkouts/payment_failed") nextAttemptAt = undefined;
+      if (row.topic === "orders/payment_reminder") {
+        nextAttemptAt = row.attempts >= MAX_ATTEMPTS ? now
+          : sql`least(${next}::timestamptz, ${outbox.createdAt} + ${MAX_AGE_MS} * interval '1 millisecond')`;
+      }
+      await db.update(outbox).set({ nextAttemptAt, lastError: reason }).where(key);
       result.failed++;
     }
   }));

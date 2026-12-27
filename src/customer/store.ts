@@ -188,8 +188,10 @@ export async function refreshTokens(db: Db, refreshToken: string, clientId: stri
 export async function revokeSession(db: Queryable, orgId: string, sessionId: string, now: Date) {
   await db.update(customerTokens).set({ revokedAt: now })
     .where(and(eq(customerTokens.orgId, orgId), eq(customerTokens.sessionId, sessionId), isNull(customerTokens.revokedAt)));
-  await db.update(carts).set({ verifiedCustomerId: null, verifiedSessionId: null, useStoreCredit: false, updatedAt: now, version: sql`${carts.version} + 1` })
-    .where(and(eq(carts.orgId, orgId), eq(carts.verifiedSessionId, sessionId), ne(carts.status, "completed")));
+  await db.update(carts).set({
+    verifiedCustomerId: null, verifiedSessionId: null, billingAddress: null, useStoreCredit: false,
+    updatedAt: now, version: sql`${carts.version} + 1`,
+  }).where(and(eq(carts.orgId, orgId), eq(carts.verifiedSessionId, sessionId), ne(carts.status, "completed")));
 }
 
 /** The session a client's access or refresh token belongs to, or null when the token is unknown or was issued to another client or shop. */

@@ -9,10 +9,18 @@ import { optionalPageArgs, pageArgs, pageOf } from "../admin/paging.ts";
 import { exchangeRates, marketPrices, shops } from "../db/schema.ts";
 import { currencyOf, parseExchangeRate, parseMarketInput, parsePrices, parseVariantIds, presentMarket } from "./admin.ts";
 import { parseMarketCatalogInput, readMarketCatalog, readMarketFixedPrices } from "./catalog.ts";
+import { effectiveBackup, planBackupRegion } from "./backup.ts";
 import { currentRate, readMarket, readMarkets } from "./store.ts";
 
 export function registerMarketRoutes(app: Hono, kit: AdminKit): void {
   const { db, org, write, read, id, version } = kit;
+
+  app.get(`${org}/backup-region`, read(async (db, orgId) => {
+    const [shop] = await db.select({ country: shops.country, version: shops.backupRegionVersion }).from(shops).where(eq(shops.orgId, orgId));
+    return { countryCode: effectiveBackup(await readMarkets(db, orgId), shop.country.trim()), version: shop.version };
+  }));
+  app.put(`${org}/backup-region`, write("cm.market.backup_region_update", (orgId, body, c) =>
+    planBackupRegion(db, orgId, body.countryCode, version(c, body))));
 
   app.post(`${org}/markets`, write("cm.market.create", async (_orgId, body) => {
     parseMarketInput(body, true);

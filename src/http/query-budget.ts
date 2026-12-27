@@ -5,7 +5,7 @@
 // After the resolvers run, both endpoints also refuse an answer whose JSON is over MAX_RESPONSE_BYTES, before the body is built.
 import { readBoundedText } from "./body.ts";
 import { GraphQLError, GraphQLIncludeDirective, GraphQLSkipDirective, Kind, defaultFieldResolver, getArgumentValues, getDirectiveValues, getNamedType, getNullableType, getOperationAST, getVariableValues, isAbstractType, isCompositeType, isInputObjectType, isListType, isObjectType, parse } from "graphql";
-import type { ArgumentNode, DocumentNode, FieldNode, FragmentDefinitionNode, FragmentSpreadNode, InlineFragmentNode, OperationDefinitionNode, ValueNode, GraphQLCompositeType, GraphQLField, GraphQLFieldResolver, GraphQLInputType, GraphQLResolveInfo, GraphQLSchema, SelectionSetNode, getArgumentValues as argumentValues } from "graphql";
+import type { ArgumentNode, DocumentNode, FieldNode, FragmentDefinitionNode, FragmentSpreadNode, InlineFragmentNode, OperationDefinitionNode, ValueNode, GraphQLCompositeType, GraphQLField, GraphQLFieldResolver, GraphQLInputType, GraphQLObjectType, GraphQLResolveInfo, GraphQLSchema, SelectionSetNode, getArgumentValues as argumentValues } from "graphql";
 import { checkBound, checkInputSize } from "../admin-graphql/paging.ts";
 import { derived } from "./derived.ts";
 
@@ -29,9 +29,10 @@ export const MAX_STOREFRONT_NODES = 2_000_000;
 /**
  * The most values the lists of one answer may hold, counted as the query runs (countListValues). The estimate sizes a connection by `first`, but a list
  * that is not one counts once however many objects it returns. Storefront keeps its runtime list limit at one million values even though the static
- * estimate allows more nodes. An Admin or Customer Account object costs more memory to build, and their cost caps are far smaller.
+ * estimate allows more nodes. Admin 2026-10 full schema introspection returns ~307k values while 300x-aliased introspection returns ~1.19M, so Admin
+ * allows 500k and Customer Account stays at 250k.
  */
-export const MAX_LIST_VALUES = { storefront: MAX_NODES, admin: 250_000, customer: 250_000 } as const;
+export const MAX_LIST_VALUES = { storefront: MAX_NODES, admin: 500_000, customer: 250_000 } as const;
 export const MAX_BODY_BYTES = 100_000;
 /**
  * Admin writes: 10 MiB, the largest request payload Shopify documents (`metafieldsSet`: "maximum total request payload size of 10MB",
@@ -380,34 +381,63 @@ function checkArguments(schema: GraphQLSchema, site: Pick<ArgumentSite, "parent"
  */
 function checkNodeIds(schema: GraphQLSchema, operation: NonNullable<ReturnType<typeof getOperationAST>>, values: VariableValues, fragments: Map<string, FragmentDefinitionNode>) {
   const query = schema.getQueryType();
-  if (!query || operation.operation !== "query") return;
+  const mutation = schema.getMutationType();
+  const job = schema.getType("Job");
+  const root = operation.operation === "query" ? query : job && operation.operation === "mutation" ? mutation : null;
+  if (!query || !root) return;
   const nodes = query.getFields().nodes, node = query.getFields().node;
   const runs = (sel: FieldNode | InlineFragmentNode | FragmentSpreadNode) =>
     getDirectiveValues(GraphQLSkipDirective, sel, values)?.if !== true && getDirectiveValues(GraphQLIncludeDirective, sel, values)?.if !== false;
-  const keys = new Set<string>();
-  const spread = new Set<string>();
-  let total = 0;
-  const collect = (set: SelectionSetNode) => {
-    for (const sel of set.selections) {
-      if (!runs(sel)) continue;
-      if (sel.kind === Kind.INLINE_FRAGMENT) collect(sel.selectionSet);
-      else if (sel.kind === Kind.FRAGMENT_SPREAD) {
-        const def = fragments.get(sel.name.value);
-        if (def && !spread.has(sel.name.value)) { spread.add(sel.name.value); collect(def.selectionSet); }
-      } else {
-        const key = sel.alias?.value ?? sel.name.value;
-        if (keys.has(key)) continue;
-        keys.add(key);
-        if (node && sel.name.value === "node") total += 1;
-        else if (nodes && sel.name.value === "nodes") {
-          const ids = tryArgumentValues(nodes, sel, values)?.ids;
-          total += Array.isArray(ids) ? ids.length : 0;
+
+  // Job.query can return to the root repeatedly. Count a merged selection once and reuse its total across aliases of the same fragments.
+  const ids = new Map<SelectionSetNode, number>();
+  const totals = new Map<string, number>();
+  function count(parent: GraphQLObjectType, sets: SelectionSetNode[]): number {
+    const key = sets.map(set => {
+      if (!ids.has(set)) ids.set(set, ids.size);
+      return ids.get(set);
+    }).join(",");
+    const prior = totals.get(key);
+    if (prior !== undefined) return prior;
+    const spread = new Set<string>();
+    const keys = new Set<string>();
+    const nested = new Map<string, { type: GraphQLObjectType; sets: SelectionSetNode[] }>();
+    let total = 0;
+    function collect(set: SelectionSetNode) {
+      for (const sel of set.selections) {
+        if (!runs(sel)) continue;
+        if (sel.kind === Kind.INLINE_FRAGMENT) collect(sel.selectionSet);
+        else if (sel.kind === Kind.FRAGMENT_SPREAD) {
+          const def = fragments.get(sel.name.value);
+          if (def && !spread.has(sel.name.value)) { spread.add(sel.name.value); collect(def.selectionSet); }
+        } else {
+          const name = sel.name.value;
+          const responseKey = sel.alias?.value ?? name;
+          if (parent === query && (name === "node" || name === "nodes")) {
+            if (keys.has(responseKey)) continue;
+            keys.add(responseKey);
+            if (node && name === "node") total++;
+            else if (nodes && name === "nodes") {
+              const valuesOfIds = tryArgumentValues(nodes, sel, values)?.ids;
+              if (Array.isArray(valuesOfIds)) total += valuesOfIds.length;
+            }
+          } else if (job && sel.selectionSet) {
+            const field = parent.getFields()[name];
+            const type = field && getNamedType(field.type);
+            if (!isObjectType(type) || (parent !== mutation && type !== job && type !== query)) continue;
+            const child = nested.get(responseKey);
+            if (child) child.sets.push(sel.selectionSet);
+            else nested.set(responseKey, { type, sets: [sel.selectionSet] });
+          }
         }
       }
     }
-  };
-  collect(operation.selectionSet);
-  checkInputSize("ids", total);
+    for (const set of sets) collect(set);
+    for (const child of nested.values()) total += count(child.type, child.sets);
+    totals.set(key, total);
+    return total;
+  }
+  checkInputSize("ids", count(root, [operation.selectionSet]));
 }
 
 /** The same limit for the Admin API, which has no other argument walk: the error to send, or null. */

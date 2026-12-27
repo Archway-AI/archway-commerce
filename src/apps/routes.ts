@@ -13,15 +13,20 @@ import { object, UserError } from "../admin/input.ts";
 import type { AdminKit } from "../admin/kit.ts";
 import { credentialOf } from "../governance/auth.ts";
 import type { EventsConfig } from "../events/webhooks.ts";
+import { functionSettings } from "./function-settings.ts";
 import { SCOPES } from "./scopes.ts";
 import { clientSecretOf } from "./secrets.ts";
 import { parseAppSource, withAppSourceRef } from "./manifest.ts";
 import { inspectAppSource, sourceFetchErrorToUserError } from "./source-install.ts";
 import { appInput, appView, findApp, listApps, platformManaged, scopesInput } from "./store.ts";
 
-const owner = (c: Context) => {
+const isOwner = (c: Context) => {
   const { actor } = credentialOf(c);
-  if (actor.kind !== "person" || actor.role !== "owner" || actor.id === "admin-token") throw new UserError(403, "Only an owner can make or change an app", { code: "ACCESS_DENIED" });
+  return actor.kind === "person" && actor.role === "owner" && actor.id !== "admin-token";
+};
+
+const owner = (c: Context) => {
+  if (!isOwner(c)) throw new UserError(403, "Only an owner can make or change an app", { code: "ACCESS_DENIED" });
 };
 
 const optStr = (value: unknown, field: string, max = 512): string | undefined => {
@@ -45,7 +50,13 @@ export function registerAppRoutes(app: import("hono").Hono, kit: AdminKit, confi
   };
 
   app.get(`${org}/apps`, read(async (_db, orgId) => ({ apps: await listApps(db, orgId) })));
-  app.get(`${org}/apps/:appId`, read(async (_db, orgId, c) => ({ app: await appView(db, await one(orgId, c)) })));
+  app.get(`${org}/apps/:appId`, read(async (_db, orgId, c) => {
+    const row = await one(orgId, c);
+    const view = await appView(db, row);
+    if (!isOwner(c) || !view.installation || !row.appUrl) return { app: view };
+    const settings = await functionSettings(db, row, view.installation.id);
+    return { app: { ...view, functionSettings: settings } };
+  }));
   app.get(`${org}/apps/:appId/secret`, read(async (_db, orgId, c) => {
     owner(c);
     const row = await one(orgId, c);

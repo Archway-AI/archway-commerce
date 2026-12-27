@@ -104,11 +104,15 @@ export function checkUploadLink(secret: string, row: Pick<StagedUploadRow, "orgI
 /** Who reads an operation through Admin GraphQL: an app sees its own; a staff or agent key sees the shop's (no app). */
 export type Reader = { appId: string | null };
 
+export function operationScope(orgId: string, reader: Reader) {
+  return and(eq(bulkOperations.orgId, orgId),
+    reader.appId ? eq(bulkOperations.appId, reader.appId) : isNull(bulkOperations.appId))!;
+}
+
 export async function findOperation(db: Queryable, orgId: string, reader: Reader, ref: { legacyId: bigint } | { id: string }): Promise<BulkOperationRow | null> {
   const [row] = await db.select().from(bulkOperations).where(and(
-    eq(bulkOperations.orgId, orgId),
+    operationScope(orgId, reader),
     "legacyId" in ref ? eq(bulkOperations.legacyId, ref.legacyId) : eq(bulkOperations.id, ref.id),
-    reader.appId ? eq(bulkOperations.appId, reader.appId) : isNull(bulkOperations.appId),
   ));
   return row ?? null;
 }
@@ -116,8 +120,7 @@ export async function findOperation(db: Queryable, orgId: string, reader: Reader
 /** The reader's newest operation of `type` (Shopify's currentBulkOperation). */
 export async function currentOperation(db: Queryable, orgId: string, reader: Reader, type: BulkType): Promise<BulkOperationRow | null> {
   const [row] = await db.select().from(bulkOperations).where(and(
-    eq(bulkOperations.orgId, orgId), eq(bulkOperations.type, type),
-    reader.appId ? eq(bulkOperations.appId, reader.appId) : isNull(bulkOperations.appId),
+    operationScope(orgId, reader), eq(bulkOperations.type, type),
   )).orderBy(desc(bulkOperations.createdAt), desc(bulkOperations.legacyId)).limit(1);
   return row ?? null;
 }

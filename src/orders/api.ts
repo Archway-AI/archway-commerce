@@ -156,8 +156,8 @@ export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
       const prior = c.req.header("idempotency-key") ? await priorByKey(db, orgId, idempotencyKey) : undefined;
       let params: Record<string, unknown>;
       if (!prior) {
-        const checked = await checkRefund(db, orgId, { idOrNumber, ...parsed });
         await refuseReplacementCard(db, orgId, { idOrNumber, ...parsed }, mayReadPersonalData(credentialOf(c)));
+        const checked = await checkRefund(db, orgId, { idOrNumber, ...parsed });
         params = buildRefundParams(checked.order.id, parsed, checked.amountMinor, checked.order.currency);
       } else {
         const old = prior.params as Record<string, unknown>;

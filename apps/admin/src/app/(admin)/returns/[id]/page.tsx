@@ -10,7 +10,8 @@ import type { ReturnView } from "../../../../lib/engine-types.ts";
 import { formatMoney } from "../../../../lib/format.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { longDateTime } from "../../../../lib/relative.ts";
-import { humanReason, returnStatusMeta } from "../../../../lib/returns.ts";
+import { canCancelReturn, humanReason, returnStatusMeta } from "../../../../lib/returns.ts";
+import { canWrite } from "../../../../lib/staff-roles.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
 import { loadShippingLabels } from "../../../../lib/shipping-labels-data.ts";
 import { returnLabels } from "../../../../lib/shipping-labels.ts";
@@ -45,6 +46,9 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
   // The prepaid label is read from the order's labels: this return's, direction return.
   const labelsRead = await loadShippingLabels(session, ret.order.id);
   const prepaid = labelsRead.ok ? returnLabels(labelsRead.data.labels, ret.id, ret.status) : null;
+  const mayWrite = canWrite(session.principal.role, session.principal.scopes, "write_orders");
+  const mayBuyLabel = canWrite(session.principal.role, session.principal.scopes, "write_fulfillments");
+  const canceled = ret.status === "CANCELED";
   const status = returnStatusMeta(ret.status);
   const cur = ret.financialSummary.currency;
   const net = BigInt(ret.financialSummary.netDifferenceMinor);
@@ -84,6 +88,7 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
     });
   }
   if (ret.closedAt) timeline.push({ at: ret.closedAt, title: "Return closed", detail: "Marked as complete" });
+  if (canceled) timeline.push({ at: ret.updatedAt, title: "Return canceled", detail: "Items remain fulfilled" });
   timeline.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 
   return (
@@ -97,7 +102,9 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
         </span>
       }
       subtitle={`Requested ${longDateTime(ret.requestedAt, timeZone)} from ${ret.source === "customer_portal" ? "the customer portal" : "admin"} for order ${ret.order.name}`}
-      primary={<ReturnActions returnData={ret} balanceDueMinor={collectable.toString()} refundableMinor={refundable.toString()} />}
+      primary={mayWrite && (
+        <ReturnActions returnData={ret} canCancel={canCancelReturn(ret, prepaid?.labels ?? [])} balanceDueMinor={collectable.toString()} refundableMinor={refundable.toString()} />
+      )}
     >
       <DetailLayout
         main={
@@ -124,7 +131,7 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
                         Reason: <span className="text-fg">{humanReason(item.returnReason)}</span>
                         {item.customerNote ? ` · “${item.customerNote}”` : ""}
                       </p>
-                      {item.restockingFee && Number(item.restockingFee.amountMinor) > 0 && (
+                      {!canceled && item.restockingFee && Number(item.restockingFee.amountMinor) > 0 && (
                         <p className="mt-0.5 text-xs text-muted">Restocking fee ({item.restockingFee.percentage}%): {money(item.restockingFee.amountMinor)}</p>
                       )}
                     </div>
@@ -178,7 +185,7 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
             )}
 
             {labelsRead.ok && prepaid ? (
-              <ReturnLabelCard orderId={ret.order.id} returnId={ret.id} labels={prepaid.labels} data={{ providerConfigured: labelsRead.data.providerConfigured, packages: labelsRead.data.packages }} currency={cur} timeZone={timeZone} canBuy={prepaid.canBuy} />
+              <ReturnLabelCard orderId={ret.order.id} returnId={ret.id} labels={prepaid.labels} data={{ providerConfigured: labelsRead.data.providerConfigured, packages: labelsRead.data.packages }} currency={cur} timeZone={timeZone} canBuy={mayBuyLabel && prepaid.canBuy} />
             ) : (
               <section className={card} aria-label="Return shipping label">
                 <h2 className={cardTitle}>Return shipping label</h2>
@@ -188,16 +195,20 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
 
             <section className={card} aria-label="Summary">
               <h2 className={`${cardTitle} mb-2`}>Summary</h2>
-              <dl className="space-y-1.5 text-[13px]">
-                <div className={row}><dt className="text-muted">Return items value</dt><dd>{money(ret.financialSummary.returnValueMinor)}</dd></div>
-                {BigInt(ret.financialSummary.restockingFeeMinor) > 0n && <div className={row}><dt className="text-muted">Restocking fee</dt><dd>-{money(ret.financialSummary.restockingFeeMinor)}</dd></div>}
-                {BigInt(ret.financialSummary.returnShippingFeeMinor) > 0n && <div className={row}><dt className="text-muted">Return shipping fee</dt><dd>-{money(ret.financialSummary.returnShippingFeeMinor)}</dd></div>}
-                {ret.isExchange && <div className={row}><dt className="text-muted">Exchange items subtotal</dt><dd>{money(ret.financialSummary.exchangeTotalMinor)}</dd></div>}
-                <div className={`${row} border-t border-line pt-2 font-semibold`}>
-                  <dt>{net > 0n ? "Balance to collect" : net < 0n ? "Estimated refund" : "Net difference"}</dt>
-                  <dd>{net === 0n ? "Even exchange" : money(net > 0n ? net : -net)}</dd>
-                </div>
-              </dl>
+              {canceled ? (
+                <p className="text-[13px]">No refund or payment is due for this canceled return.</p>
+              ) : (
+                <dl className="space-y-1.5 text-[13px]">
+                  <div className={row}><dt className="text-muted">Return items value</dt><dd>{money(ret.financialSummary.returnValueMinor)}</dd></div>
+                  {BigInt(ret.financialSummary.restockingFeeMinor) > 0n && <div className={row}><dt className="text-muted">Restocking fee</dt><dd>-{money(ret.financialSummary.restockingFeeMinor)}</dd></div>}
+                  {BigInt(ret.financialSummary.returnShippingFeeMinor) > 0n && <div className={row}><dt className="text-muted">Return shipping fee</dt><dd>-{money(ret.financialSummary.returnShippingFeeMinor)}</dd></div>}
+                  {ret.isExchange && <div className={row}><dt className="text-muted">Exchange items subtotal</dt><dd>{money(ret.financialSummary.exchangeTotalMinor)}</dd></div>}
+                  <div className={`${row} border-t border-line pt-2 font-semibold`}>
+                    <dt>{net > 0n ? "Balance to collect" : net < 0n ? "Estimated refund" : "Net difference"}</dt>
+                    <dd>{net === 0n ? "Even exchange" : money(net > 0n ? net : -net)}</dd>
+                  </div>
+                </dl>
+              )}
 
               {ret.settlements.length > 0 && (
                 <div className="mt-3 border-t border-line pt-3">

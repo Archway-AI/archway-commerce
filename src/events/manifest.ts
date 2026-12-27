@@ -11,7 +11,7 @@ import { DEFAULT_RULES } from "../governance/policy.ts";
 import type { Rule } from "../governance/policy.ts";
 import { moduleActions, moduleReads } from "../modules/registry.ts";
 import type { Schema } from "./schema.ts";
-import { arr, bool, int, obj, str } from "./schema.ts";
+import { arr, bool, int, nullableStr, obj, str } from "./schema.ts";
 import { GRANTABLE_SCOPES, PERMISSION_MODES, SCOPES } from "../governance/keys.ts";
 import { ASSIGN_CONTRACT_APP, SUBSCRIPTION_PERSON_ONLY } from "../governance/person-only.ts";
 
@@ -21,7 +21,24 @@ const version: Schema = { type: "integer", minimum: 0, description: "The version
 
 const create = (what: string) => obj({ body: body(what) });
 const update = (what: string) => obj({ id: uuid, expectedVersion: version, body: body(what) });
+const variantBatch = (what: string) => obj({ productId: uuid, expectedVersion: version, variantVersions: arr(obj({ id: uuid, version })), body: body(what) });
 const remove = obj({ id: uuid, expectedVersion: version });
+const returnDispositions = arr(obj({
+  returnLineItemId: uuid, quantity: { type: "integer", minimum: 1 }, locationId: { type: ["string", "null"], format: "uuid" },
+  dispositionType: { type: "string", enum: ["RESTOCKED", "NOT_RESTOCKED", "MISSING", "PROCESSING_REQUIRED"] },
+}));
+
+const processReturn = obj({
+  id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: { type: "integer", minimum: 1 } })),
+  dispositions: returnDispositions, note: { type: ["string", "null"] }, notifyCustomer: { type: "boolean" },
+});
+
+const deliveryParams = {
+  id: uuid, expectedVersion: version, reverseFulfillmentOrderId: uuid,
+  items: arr(obj({ returnLineItemId: uuid, quantity: { type: "integer", minimum: 1 } })),
+  tracking: { ...obj({ number: nullableStr(), url: nullableStr() }), type: ["object", "null"] },
+  labelUrl: nullableStr(), notifyCustomer: bool(),
+} satisfies Record<string, Schema>;
 
 type RouteRef = { method: "POST" | "PUT" | "PATCH" | "DELETE"; path: string };
 type Entry = { summary: string; method: RouteRef["method"]; path: string; also?: readonly RouteRef[]; params: Schema };
@@ -46,6 +63,21 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.product.update": E("Update a product. `publishDate` reschedules it; null puts it on sale now.", "PATCH", "/products/{productId}", update("ProductInput fields to change")),
   "cm.product.duplicate": E("Duplicate a product under a new title (productDuplicate): options, variants without stock, metafields, images when includeImages. The copy is a draft unless newStatus says otherwise.", "POST", "/products/{productId}/duplicate", obj({ id: uuid, body: body("{ newTitle, includeImages?, newStatus?: ACTIVE | ARCHIVED | DRAFT }") }, ["id", "body"])),
   "cm.product.delete": E("Delete a product.", "DELETE", "/products/{productId}", remove),
+  "cm.product_media.reorder": E("Reorder existing media on one product.", "POST", "/admin/api/2026-10/graphql.json", obj({ id: uuid, expectedVersion: version, media: arr(obj({ id: uuid, kind: str() })), body: body("media moves with zero-based positions") })),
+  "cm.variant.append_media": E("Attach one existing product media item to each selected variant.", "POST", "/admin/api/2026-10/graphql.json", variantBatch("pairs of variantId and mediaId")),
+  "cm.variant.detach_media": E("Remove media links from variants without deleting the files.", "POST", "/admin/api/2026-10/graphql.json", variantBatch("pairs of variantId and mediaId")),
+  "cm.variant.bulk_create": E("Create product variants in one transaction.", "POST", "/admin/api/2026-10/graphql.json", variantBatch("variants and an optional standalone variant to replace")),
+  "cm.variant.bulk_delete": E("Remove variants from one product.", "POST", "/admin/api/2026-10/graphql.json", variantBatch("variant ids")),
+  "cm.variant.bulk_reorder": E("Reorder the variants of one product.", "POST", "/admin/api/2026-10/graphql.json", variantBatch("variant ids and one-based positions")),
+  "cm.product_options.edit": E("Edit product options while retaining variant identities.", "POST", "/admin/api/2026-10/graphql.json", obj({ productId: uuid, expectedVersion: version, snapshot: str(), body: body("create, update, delete or reorder options") })),
+  "cm.draft_order.bulk": E("Tag or delete selected draft orders.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("operation, draft targets with versions, optional tags"), inputDigest: str() })),
+  "cm.saved_search.manage": E("Save, edit or remove a search.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("operation, resource type, values or versioned target"), inputDigest: str() })),
+  "cm.discount.bulk": E("Apply one lifecycle or tag change to selected discounts.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("operation, discount targets with versions, optional tags"), inputDigest: str() })),
+  "cm.selling_plan_group.set_membership": E("Join or leave selling plan groups for a product or variant.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("resourceId, kind, operation and group targets with versions"), inputDigest: str() })),
+  "cm.inventory.transfer_ready": E("Reserve origin stock on a new or draft transfer.", "POST", "/admin/api/2026-10/graphql.json", obj({ id: uuid, expectedVersion: version, body: body("origin, destination and transfer lines on create"), graphqlDigest: str() })),
+  "cm.inventory.toggle_activation": E("Stock or unstock an inventory item at selected locations atomically.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("inventoryItemId, updates and expectedState"), graphqlDigest: str() })),
+  "cm.shipping_profile.configure": E("Create or edit a delivery profile with product assignments, zones and rates.", "POST", "/admin/api/2026-10/graphql.json", obj({ id: uuid, snapshot: str(), body: body("profile name, associate, dissociate and zones") }, ["snapshot", "body"])),
+  "cm.collection.duplicate": E("Copy a collection, optionally with its publications.", "POST", "/admin/api/2026-10/graphql.json", obj({ collectionId: str(), id: uuid, expectedVersion: version, body: body("newTitle and copyPublications") })),
   "cm.variant.create": E("Add a variant to a product (ProductVariantsBulkInput).", "POST", "/products/{productId}/variants", obj({ productId: uuid, body: body("ProductVariantsBulkInput") })),
   "cm.variant.update": E("Update a variant other than its price.", "PATCH", "/variants/{variantId}", update("variant fields to change")),
   "cm.price.set": E("Change a variant's price. Level depends on the size of the change.", "PATCH", "/variants/{variantId}", obj({ id: uuid, expectedVersion: version, body: body("variant fields, priceMinor among them"), fromMinor: int("the old price in minor units"), toMinor: int("the new price in minor units") })),
@@ -63,6 +95,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.menu.delete": E("Delete a navigation menu.", "DELETE", "/menus/{menuId}", remove),
   "cm.redirect.create": E("Create a URL redirect.", "POST", "/redirects", create("{ path, target }")),
   "cm.redirect.update": E("Update a URL redirect.", "PATCH", "/redirects/{redirectId}", update("{ path, target }")),
+  "cm.redirect.bulk_delete": E("Remove the selected URL redirects.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("redirect IDs and expected versions"), inputDigest: str() })),
   "cm.redirect.delete": E("Delete a URL redirect.", "DELETE", "/redirects/{redirectId}", remove),
   "cm.metafield_definition.create": E("Create a metafield definition.", "POST", "/metafield-definitions", create("MetafieldDefinitionInput")),
   "cm.metafield_definition.update": E("Update a metafield definition.", "PATCH", "/metafield-definitions/{definitionId}", update("MetafieldDefinitionInput")),
@@ -102,7 +135,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.order.send_status_link": E("Email the buyer their signed order status link (the order_link notification). The order needs an email address.", "POST", "/orders/{id}/send-status-link", obj({ id: uuid })),
   "cm.order.send_payment_reminder": E("Email the buyer a payment reminder (the payment_reminder notification) for an order still waiting for payment. Refused with 409 when nothing is outstanding.", "POST", "/orders/{id}/send-payment-reminder", obj({ id: uuid })),
   "cm.customer.contact": E("Email a customer a message from staff (the contact_customer notification): { subject, message } as plain text.", "POST", "/customers/{customerId}/contact", obj({ customerId: uuid, body: body("{ subject, message }") }, ["customerId", "body"])),
-  "cm.customer.request_payment_method_update": E("Ask a customer to update their saved payment method (the customer_payment_method_update_request notification). Refused with 409 when they have none.", "POST", "/customers/{customerId}/payment-methods/request-update", obj({ customerId: uuid })),
+  "cm.customer.request_payment_method_update": E("Ask a customer to update their saved payment method (the customer_payment_method_update_request notification). Refused with 409 when they have none.", "POST", "/customers/{customerId}/payment-methods/request-update", obj({ customerId: uuid, paymentMethodId: uuid }, ["customerId"])),
   "cm.email.suppression_remove": E("Clear an address from the shop's email suppression list (a false-positive bounce or complaint) by its hash from GET /email/suppressions.", "DELETE", "/email/suppressions/{emailHash}", obj({ emailHash: str() })),
   "cm.customer_account.settings_update": E("Change the customer account setting (Settings > Customer accounts): customerAccounts is DISABLED (no new sign-in), OPTIONAL (guest checkout allowed) or REQUIRED (checkout needs a signed-in customer), as Shopify's Shop.customerAccounts.", "PATCH", "/customer-account/settings", create("{ customerAccounts, expectedVersion? }")),
   "cm.checkout.blocks_set": E("Replace the shop's checkout blocks, including offers, thank-you SMS or support and installed app providers. Supply up to ten placements and the version from GET /checkout-blocks. A stale version returns 409.", "PUT", "/checkout-blocks", create("{ blocks, expectedVersion }")),
@@ -116,11 +149,16 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.search.boost_delete": E("Delete a search boost rule: the query's results are no longer pinned.", "DELETE", "/search/boosts/{id}", obj({ id: uuid })),
   "cm.checkout.create_session": E("Create a server-to-server checkout session from catalog lines (by variantId or unique sku), verifying optional expectedUnitPriceMinor (409 PRICE_MISMATCH on drift), persisting line and session attributes and monotonic line discountability, and returning a hosted checkoutUrl. Supports Idempotency-Key replay.", "POST", "/checkout-sessions", create("{ currency?, lines: [{ sku?, variantId?, quantity, expectedUnitPriceMinor?, attributes?: [{ key, value }], discountable? }], attributes?: [{ key, value }], customerEmail?, successUrl?, cancelUrl? }")),
   "cm.checkout.theme_set": E("Set the checkout theme for hosted checkout, thank-you, order status and customer emails. PUT replaces the theme. Omitted fields use the light or dark defaults, so {} resets it. Colours are #RRGGBB. A logo must use https on a shop host, 40..300 px wide if given, 20..80 px high. Radius is 0..16 px. Fonts are system, inter, plus-jakarta, serif or mono. Email notes are plain text up to 280 characters.", "PUT", "/checkout-theme", create("{ colorScheme?, accentColor?, accentHoverColor?, backgroundColor?, summaryPanelColor?, textColor?, mutedTextColor?, errorColor?, inputTransparent?, inputBackgroundColor?, inputBorderColor?, secondaryButtonColor?, secondaryButtonBorderColor?, linkColor?, headerLayout?, headerBackgroundColor?, headerTextColor?, logoAlignment?, logoUrl?, logoMaxHeightPx?, logoWidthPx?, cartLinkStyle?, compactPolicyLinks?, borderRadiusPx?, fontFamily?, emailHeaderNote?, emailFooterNote?, expectedVersion? }")),
+  "cm.web_pixel.configure": E("Configure the public settings of an installed app pixel. Only the merchant can connect its sandbox.", "POST", "/admin/api/2026-10/graphql.json", obj({
+    id: uuid, appId: uuid, expectedVersion: version, operation: str("create, update or delete"),
+    webPixelId: { ...uuid, type: ["string", "null"] }, settings: { type: ["object", "null"] }, graphqlDigest: str("Request digest"),
+  })),
   "cm.pixel.create": E("Add a custom pixel (Settings > Customer events), disconnected: code that runs on the checkout and thank-you pages in a sandbox with no access to the page, which receives the shop's standard checkout events once the shopper's consent allows them. Only an owner; an agent's request waits for an owner to approve it. kind custom has code (at most 100,000 characters, no </script or <!--); kind gtm has gtm { containerId GTM-..., serverUrl?, emitGa4Events? } and no code, one a shop. privacy { permission required|not_required, analytics, marketing, preferences, saleOfData }; allowedDomains: at most 25 hosts the sandbox may reach; cookieNames: at most 25 more cookies its browser.cookie may use. At most 20 pixels a shop.", "POST", "/custom-pixels", create("{ name, kind?, code?, gtm?, privacy?, allowedDomains?, cookieNames? }")),
   "cm.pixel.update": E("Change a custom pixel; the fields left out keep their values (PATCH), or apply a whole configuration (PUT /custom-pixels: the document GET returns, each pixel matched by id or name and added or changed; a pixel left out is kept). Only an owner; an agent's request waits for an owner to approve it.", "PATCH", "/custom-pixels/{id}", update("{ name?, code?, gtm?, privacy?, allowedDomains?, cookieNames?, status? }"), [{ method: "PUT", path: "/custom-pixels" }]),
   "cm.pixel.connect": E("Connect a custom pixel: it starts on the checkout and thank-you pages. Its stored values are checked again first. Only an owner; an agent's request waits for an owner to approve it.", "POST", "/custom-pixels/{id}/connect", obj({ id: uuid, expectedVersion: version })),
   "cm.pixel.disconnect": E("Disconnect a custom pixel: it stops on the checkout and thank-you pages and is kept. Only an owner; an agent's request waits for an owner to approve it.", "POST", "/custom-pixels/{id}/disconnect", obj({ id: uuid, expectedVersion: version })),
   "cm.pixel.delete": E("Delete a custom pixel. Only an owner; an agent's request waits for an owner to approve it.", "DELETE", "/custom-pixels/{id}", remove),
+  "cm.file.batch": E("Register, update or remove shop files.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("file operation, inputs and expected versions"), inputDigest: str() })),
   "cm.file.create": E("Register a file.", "POST", "/files", create("file fields"), [
     { method: "POST", path: "/media/upload" },
   ]),
@@ -160,7 +198,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.landing_page.set_sections": E("Set a landing page's ordered sections.", "PUT", "/landing-pages/{pageId}/sections", update("{ sections: [...] }")),
   "cm.customers.data_request": E("Record a customer's data request and return what is held (shown once).", "POST", "/customers/{customerId}/privacy/data-request", obj({ customerId: uuid, by: str(), reason: { type: ["string", "null"] } }, ["customerId", "by"])),
   "cm.customers.redact": E("Erase a customer's personal data.", "POST", "/customers/{customerId}/privacy/redact", obj({ customerId: uuid, by: str(), reason: { type: ["string", "null"] }, force: bool() }, ["customerId", "by"])),
-  "cm.customers.record_marketing_consent": E("Record a customer's email marketing consent.", "POST", "/customers/{customerId}/marketing-consent", obj({ customerId: uuid, state: { type: "string", enum: ["subscribed", "unsubscribed"] }, source: str() })),
+  "cm.customers.record_marketing_consent": E("Record a customer's email marketing consent.", "POST", "/customers/{customerId}/marketing-consent", obj({ customerId: uuid, state: { type: "string", enum: ["subscribed", "unsubscribed", "pending"] }, source: str() })),
   "cm.customer_account.register_client": E("Register a storefront's OAuth client (the secret is shown once).", "POST", "/customer-account/clients", obj({ body: body("{ redirectUris, clientId?, public?, clientSecret? }") })),
   "cm.customer_account.update_client": E("Change a storefront OAuth client's redirect addresses.", "PATCH", "/customer-account/clients/{clientId}", obj({ clientId: str(), redirectUris: arr(str()) })),
   "cm.ucp_platform.register": E("Approve an agent platform to sign UCP requests: its profile address and public keys (no private key is accepted).", "POST", "/ucp/platforms", obj({ body: body("{ name, profileUrl, keys: [{ kid, kty, crv, x, y? }] }") })),
@@ -222,6 +260,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
     obj({
       idOrNumber: str(),
       amountMinor: int("refund total in minor units"),
+      returnId: uuid, processReturn,
       reason: str("why the money goes back (required for amount-only refunds)"),
       note: { type: ["string", "null"], description: "optional staff note on the refund" },
       notify: bool("whether to notify the customer"),
@@ -235,7 +274,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
       shipping: obj({ fullRefund: bool(), amount: str("decimal amount in order currency"), amountMinor: int("minor units") }, []),
       transactions: arr(obj({ amount: str("decimal amount in order currency"), amountMinor: int("minor units"), kind: { type: "string", enum: ["REFUND"] }, gateway: str(), parentId: str() }, [])),
     }, ["idOrNumber"]),
-    [{ method: "POST", path: "/returns/{returnId}/refund" }],
+    [{ method: "POST", path: "/returns/{returnId}/refund" }, { method: "POST", path: "/admin/api/2026-10/graphql.json" }],
   ),
   "cm.webhook.subscribe": E("Subscribe an address to an event topic (webhookSubscriptionCreate). Supports payloadFormat 'shopify' (default) or 'archway_v1'. The signing secret is shown once.", "POST", "/webhooks", create("{ topic, webhookSubscription: { callbackUrl, format, payloadFormat, includeFields, metafieldNamespaces, preserveOnFailure } }")),
   "cm.key.scope_grant": E("Grant a key a scope: customer_pii lets an agent key read customers' personal data; finance lets an agent key or a staff person's key read the Finance pages. Only an owner may ask.", "POST", "/keys/{keyId}/scopes", obj({ keyId: uuid, scope: { type: "string", enum: [...GRANTABLE_SCOPES] } })),
@@ -293,6 +332,11 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.selling_plan_group.update": E("Update a selling plan group.", "PATCH", "/selling-plan-groups/{groupId}", update("SellingPlanGroupInput fields to change")),
   "cm.selling_plan_group.delete": E("Delete a selling plan group.", "DELETE", "/selling-plan-groups/{groupId}", remove),
   "cm.subscription.cancel": E("Cancel a subscription contract; no later renewal is charged.", "POST", "/subscription-contracts/{contractId}/cancel", obj({ contractId: uuid, by: str() })),
+  "cm.subscription.fail": E("Mark a local subscription contract as failed (subscriptionContractFail).", "POST", "/admin/api/2026-10/graphql.json", obj({ contractId: uuid, by: str() })),
+  "cm.subscription.select_delivery": E("Select a quoted delivery option for the signed-in customer's subscription.", "POST", "/{shopId}/account/customer/api/2026-10/graphql", obj({
+    contractId: uuid, customerId: uuid, by: str(), quoteDigest: str(), expiresAt: int(),
+    address: { type: ["object", "null"], description: "New address, or null to keep the subscription address", "x-personal": true },
+  })),
   "cm.subscription.pause": E("Pause a subscription contract.", "POST", "/subscription-contracts/{contractId}/pause", obj({ contractId: uuid, by: str() })),
   "cm.subscription.resume": E("Resume a paused subscription contract.", "POST", "/subscription-contracts/{contractId}/resume", obj({ contractId: uuid, by: str() })),
   "cm.subscription.skip": E("Skip a subscription contract's next renewal.", "POST", "/subscription-contracts/{contractId}/skip", obj({ contractId: uuid, by: str() })),
@@ -300,6 +344,10 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.subscription.draft_edit": E("Change a subscription draft: its note, delivery price, shipping address and option title, status (ACTIVE, PAUSED or CANCELLED) or next billing date, add, change or remove a line, or apply or remove a discount code (subscriptionDraftUpdate, subscriptionDraftLineAdd, subscriptionDraftLineUpdate, subscriptionDraftLineRemove, subscriptionDraftDiscountCodeApply, subscriptionDraftDiscountRemove).", "POST", "/admin/api/2026-10/graphql.json",
     obj({ draftId: uuid, op: { type: "string", enum: ["update", "line_add", "line_update", "line_remove", "discount_apply", "discount_remove"] }, body: body("{ note, deliveryPriceMinor, deliveryMethod, customAttributes, contractStatus, nextBillingAt } | { line } | { lineId, line } | { lineId } | { code } | { discountId }") })),
   "cm.subscription.set_next_billing_date": E("Move a subscription contract's next charge to a date (subscriptionContractSetNextBillingDate): the Stripe subscription is on trial until then.", "POST", "/admin/api/2026-10/graphql.json", obj({ contractId: uuid, date: str() })),
+  "cm.subscription.billing_cycle_batch": E("Record the cycles selected for billing or a refusal before dispatch. Each charge still requires its own decision.", "POST", "/admin/api/2026-10/graphql.json", obj({
+    keyDigest: str("Idempotency digest"), intentDigest: str("Selection digest"), items: arr({ type: "object" }),
+    batchId: uuid, refusedKey: str("Refused cycle key"),
+  }, [])),
   "cm.subscription.billing_attempt_create": E("Bill a subscription contract's billing cycle (subscriptionBillingAttemptCreate), at most once per cycle: pay the open Stripe invoice of a failed renewal once, or wait for Stripe to charge the cycle on its date. The order follows the invoice's events.", "POST", "/admin/api/2026-10/graphql.json",
     obj({ contractId: uuid, idempotencyKey: str(), originTime: { type: ["string", "null"] }, cycleIndex: { type: ["integer", "null"] }, cycleDate: { type: ["string", "null"] } })),
   "cm.subscription.unskip": E("Give a skipped billing cycle of a subscription contract back (subscriptionBillingCycleUnskip): Stripe charges it on its date again.", "POST", "/admin/api/2026-10/graphql.json", obj({ contractId: uuid, skippedAt: str() })),
@@ -315,6 +363,11 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.fulfillment.update": E("Change a fulfilment's tracking or status.", "PATCH", "/fulfillments/{fulfillmentId}", update("tracking and status fields")),
   "cm.fulfillment.cancel": E("Cancel a fulfilment; its lines are unfulfilled again.", "POST", "/fulfillments/{fulfillmentId}/cancel", obj({ id: uuid, expectedVersion: version })),
   "cm.order.comment_add": E("Add a staff comment to the order timeline.", "POST", "/orders/{idOrNumber}/comments", obj({ idOrNumber: uuid, message: str() })),
+  "cm.order.payment_terms": E("Set, change or remove the payment terms on an unpaid manual order.", "POST", "/admin/api/2026-10/graphql.json", obj({
+    id: uuid, expectedVersion: version, operation: str("create, update or delete"), graphqlDigest: str("Request digest"),
+    termsId: { ...uuid, type: ["string", "null"] }, templateId: { type: ["integer", "null"] },
+    issuedAt: { type: ["string", "null"] }, dueAt: { type: ["string", "null"] },
+  })),
   "cm.order.mark_as_paid": E("Record receipt of a manual payment.", "POST", "/orders/{idOrNumber}/mark-as-paid", obj({ id: uuid, amountMinor: str("outstanding amount in minor units") })),
   "cm.order.collect_balance": E("Collect a pre-order's remaining balance: charge the card the checkout saved, or leave a payment link when it needs the buyer or is declined.", "POST", "/orders/{idOrNumber}/collect-balance", obj({ idOrNumber: uuid, scheduleId: uuid }, ["idOrNumber"])),
   "cm.fulfillment_event.create": E("Record shipment events for a fulfilment (Shopify fulfillmentEventCreate): a status, a time and a place. A carrier's events carry its own ids and are recorded once.", "POST", "/fulfillments/{fulfillmentId}/events", obj({ id: uuid, source: str(), events: arr(body("FulfillmentEventInput: status, message, happenedAt, estimatedDeliveryAt, address1, city, province, country, zip, latitude, longitude; externalId for a carrier's")) }, ["id", "events"]), [
@@ -357,6 +410,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.order_edit.add_custom_item": E("Stage a custom item on the edit (orderEditAddCustomItem).", "POST", "/edit-sessions/{sessionId}/custom-items", obj({ id: uuid, body: body("{ title, price: MoneyInput, quantity, requiresShipping? }") })),
   "cm.order_edit.set_quantity": E("Change a staged line's quantity; 0 removes it (orderEditSetQuantity).", "PUT", "/edit-sessions/{sessionId}/line-items/{lineId}/quantity", obj({ id: uuid, lineId: uuid, body: body("{ quantity, restock? }") })),
   "cm.order_edit.add_discount": E("Give a staged line a discount (orderEditAddLineItemDiscount).", "POST", "/edit-sessions/{sessionId}/line-items/{lineId}/discounts", obj({ id: uuid, lineId: uuid, body: body("{ discount: { description, fixedValue | percentValue } }") })),
+  "cm.order_edit.update_discount": E("Update a staged line discount (orderEditUpdateDiscount).", "POST", "/admin/api/2026-10/graphql.json", obj({ id: uuid, discountId: uuid, body: body("{ discount: { description?, fixedValue | percentValue } }") })),
   "cm.order_edit.remove_discount": E("Remove a staged discount (orderEditRemoveDiscount).", "DELETE", "/edit-sessions/{sessionId}/discounts/{discountId}", obj({ id: uuid, discountId: uuid })),
   "cm.order_edit.add_shipping_line": E("Stage a new shipping fee line on the edit (orderEditAddShippingLine).", "POST", "/edit-sessions/{sessionId}/shipping-lines", obj({ id: uuid, body: body("{ title, price: MoneyInput }") })),
   "cm.order_edit.update_shipping_line": E("Update a staged shipping line's title or price (orderEditUpdateShippingLine).", "PATCH", "/edit-sessions/{sessionId}/shipping-lines/{shippingLineId}", obj({ id: uuid, shippingLineId: uuid, body: body("{ title?, price?: MoneyInput }") })),
@@ -373,7 +427,8 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.order.cancel": E("Cancel an order, restocking or writing off its stock. With cancelSubscription it also ends the subscription contract the order created or renewed (and the Stripe subscription). Refunds nothing.", "POST", "/orders/{idOrNumber}/cancel", obj({
     idOrNumber: uuid,
     body: obj({
-      reason: { type: "string", enum: ["customer", "inventory", "fraud", "declined", "other"] }, restock: bool("true puts the stock back on sale, false writes it off"), by: str("optional display note; the actor comes from the key's identity"),
+      reason: { type: "string", enum: ["customer", "inventory", "fraud", "declined", "staff", "other"] }, restock: bool("true puts the stock back on sale, false writes it off"), by: str("optional display note; the actor comes from the key's identity"),
+      notifyCustomer: bool("Send a cancellation email. Defaults to true through REST."), staffNote: str("Private cancellation comment, up to 255 characters"),
       note: str("added to the order's note"), cancelSubscription: bool("default false. true also cancels the order's subscription contract, once, in the same action"),
     }, ["reason", "restock"]),
   }, ["idOrNumber", "body"])),
@@ -383,13 +438,14 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.draft_order.complete": E("Complete a draft order: make its order and its payment link. Level depends on the draft's total.", "POST", "/draft-orders/{draftId}/complete", obj({ id: uuid, expectedVersion: version, totalMinor: int("the draft's total in minor units") })),
   // Gift cards and returns (lane R).
   "cm.market.create": E("Create a market: countries that share a currency, languages and a price rule (MarketCreateInput).", "POST", "/markets", create("{ name, handle?, enabled?, primary?, regions: [{ countryCode }], currencySettings: { baseCurrency }, webPresence?, priceInclusions?, priceAdjustment?, rounding?, exchangeRate? }")),
+  "cm.market.backup_region_update": E("Choose the shop's fallback country for browsing.", "PUT", "/backup-region", obj({ id: { ...uuid, type: ["string", "null"] }, expectedVersion: version, regionVersion: version, countryCode: str("Country in an active market") })),
   "cm.market.update": E("Change a market (MarketUpdateInput).", "PATCH", "/markets/{marketId}", update("the fields of MarketCreateInput to change")),
   "cm.market.delete": E("Delete a market that has no orders, checkouts or carts.", "DELETE", "/markets/{marketId}", remove),
   "cm.market.set_prices": E("Set fixed prices of variants in a market (PriceListPriceInput[]).", "PUT", "/markets/{marketId}/prices", obj({ id: uuid, currency: str("the market's currency"), body: body("{ prices: [{ variantId, price: { amount, currencyCode }, compareAtPrice? }] }") })),
   "cm.market.remove_prices": E("Remove fixed prices: the variants go back to the converted price.", "POST", "/markets/{marketId}/prices/delete", obj({ id: uuid, body: body("{ variantIds: ProductVariant ids }") })),
   "cm.channel.create": E("Add a sales channel: a built-in one by handle, or a custom headless channel.", "POST", "/channels", create("{ name?, handle?, kind?: headless | custom, autoPublish?, enabled? }")),
-  "cm.channel.update": E("Rename a channel, enable or disable it, or turn auto-publish on or off. A built-in channel is stored on first change; its id is its handle until then.", "PATCH", "/channels/{channelId}", obj({ id: str("the channel's handle or id"), body: body("{ name?, enabled?, autoPublish? }") })),
-  "cm.channel.publish": E("Publish or unpublish products or collections on a channel, or set one product's channels at once. An item with no publication row is published everywhere.", "PUT", "/channels/{channelId}/publications", obj({ id: str("the channel's handle or id (a channel batch)"), productId: uuid, body: body("{ resourceType: product | collection, publish?: ids[], unpublish?: ids[] } or, with productId, { channels: [{ channel, published }] }") }), [{ method: "PUT", path: "/products/{productId}/channels" }]),
+  "cm.channel.update": E("Rename a channel, enable or disable it, or turn auto-publish on or off. A built-in channel is stored on first change; its id is its handle until then.", "PATCH", "/channels/{channelId}", obj({ id: str("the channel's handle or id"), body: body("{ name?, enabled?, autoPublish?, accountName?, accountId? }") })),
+  "cm.channel.publish": E("Publish or unpublish products or collections on a channel, or set the channels of a single product or collection. An item with no publication row is published everywhere.", "PUT", "/channels/{channelId}/publications", obj({ id: str("the channel's handle or id (a channel batch)"), productId: uuid, collectionId: uuid, body: body("{ resourceType: product | collection, publish?: ids[], unpublish?: ids[] } or, with productId or collectionId, { channels: [{ channel, published }] }") }), [{ method: "PUT", path: "/products/{productId}/channels" }]),
   "cm.market.set_catalog": E("Include or exclude products from a market's catalog.", "PUT", "/markets/{marketId}/catalog", obj({ id: uuid, body: body("{ includeProductIds?, excludeProductIds? }") })),
   "cm.exchange_rate.set": E("Store an exchange rate from the shop currency to a market currency, with its source.", "PUT", "/exchange-rates", create("{ quoteCurrency, rate, source? }")),
   "cm.exchange_rate.refresh": E("Fetch and store the rates the shop's markets need from the rates source.", "POST", "/exchange-rates/refresh", obj({})),
@@ -403,7 +459,22 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.return.decline": E("Decline a requested return.", "POST", "/returns/{returnId}/decline", obj({ id: uuid, declineReason: { type: "string", enum: ["final_sale", "return_period_ended", "other"] }, declineNote: { type: ["string", "null"] } }, ["id", "declineReason"])),
   "cm.return.receive": E("Record the returned goods that arrived.", "POST", "/returns/{returnId}/receive", obj({ id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: int() })) })),
   "cm.return.restock": E("Put received goods back on hand at a location.", "POST", "/returns/{returnId}/restock", obj({ id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: int() })), locationId: uuid }, ["id", "expectedVersion", "returnLineItems"])),
-  "cm.return.close": E("Close a return.", "POST", "/returns/{returnId}/close", obj({ id: uuid })),
+  "cm.return.remove": E("Remove unprocessed units from an open return.", "POST", "/admin/api/2026-10/graphql.json", obj({
+    id: uuid, expectedVersion: version,
+    returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: { type: "integer", minimum: 1 } })),
+    exchangeLineItems: arr(obj({ exchangeLineItemId: uuid, quantity: { type: "integer", minimum: 1 } })),
+  })),
+  "cm.return.process": E("Process returned quantities with optional inventory dispositions.", "POST", "/admin/api/2026-10/graphql.json", processReturn),
+  "cm.return.dispose": E("Record dispositions against reverse fulfillment lines.", "POST", "/admin/api/2026-10/graphql.json", obj({
+    id: uuid, expectedVersion: version, dispositions: returnDispositions,
+  })),
+  "cm.return.delivery_create": E("Create a reverse delivery for the selected returns or all lines on a reverse fulfillment order.", "POST", "/admin/api/2026-10/graphql.json",
+    obj({ ...deliveryParams, deliveryId: { type: "null" } })),
+  "cm.return.delivery_update": E("Update a return shipment’s tracking information or shipping label.", "POST", "/admin/api/2026-10/graphql.json",
+    obj({ ...deliveryParams, deliveryId: uuid })),
+  "cm.return.cancel": E("Cancel an open return before processing.", "POST", "/returns/{returnId}/cancel", obj({ id: uuid, expectedVersion: version })),
+  "cm.return.close": E("Close a return.", "POST", "/returns/{returnId}/close", obj({ id: uuid, expectedVersion: version })),
+  "cm.return.reopen": E("Reopen a closed return.", "POST", "/returns/{returnId}/reopen", obj({ id: uuid, expectedVersion: version })),
   "cm.return.settle_exchange": E("Charge a positive exchange balance through Stripe (saved payment method or payment link).", "POST", "/returns/{returnId}/settle", obj({ returnId: uuid, amountMinor: int("amount owed in minor units"), mode: { type: "string", enum: ["auto", "saved_payment_method", "payment_link"] } }, ["returnId", "amountMinor"])),
   "cm.return_policy.set": E("Update the shop's return policy (window days, final-sale tags, restocking fee, return shipping, exchanges).", "PUT", "/return-policy", obj({ patch: body("returnWindowDays?, finalSaleTags?, restockingFeePercent?, freeReturnShipping?, returnShippingFeeMinor?, allowExchanges?"), expectedVersion: version }, ["patch"])),
   // Shopify importer (lane I).
@@ -440,6 +511,8 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.bundle.create": E("Create a fixed bundle product from component variants.", "POST", "/bundles", create("the bundle product and its components")),
   "cm.bundle.update": E("Change a bundle's components or price.", "PATCH", "/bundles/{productId}", update("components and price")),
   "cm.bundle.delete": E("Delete a bundle product.", "DELETE", "/bundles/{productId}", remove),
+  "cm.inventory.activate": E("Stock a tracked item at a new location.", "POST", "/inventory/activate", create("{ inventoryItemId, locationId, quantity }")),
+  "cm.inventory.item_update": E("Update inventory properties of a variant.", "PATCH", "/inventory/items/{inventoryItemId}", update("sku, inventoryTracked, requiresShipping, weightGrams, costMinor, countryOfOrigin or hsCode")),
   "cm.inventory.adjust": E("Adjust stock by a delta with a reason (inventoryAdjustQuantities).", "POST", "/inventory/adjustments", create("{ reason, changes: [{ variantId, locationId, delta }] }")),
   "cm.inventory.move": E("Move stock between available and the unavailable states (inventoryMoveQuantities).", "POST", "/inventory/moves", create("{ reason, changes: [{ quantity, from: { locationId, inventoryItemId, name }, to: { locationId, inventoryItemId, name } }] }")),
   "cm.inventory.receive_incoming": E("Receive stock that was on its way.", "POST", "/inventory/incoming/receive", create("{ changes: [{ variantId, locationId, quantity }] }")),
@@ -455,10 +528,26 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.function.install": E("Install a Shopify-compatible Wasm function (starts disabled).", "POST", "/functions", create("{ handle, title, apiType?, apiVersion?, target?, exportName?, inputQuery, wasmBase64, wasmSha256?, discountClasses?, combinesWith?, configuration? }")),
   "cm.function.enable": E("Enable an installed Wasm function.", "POST", "/functions/{functionId}/enable", obj({ id: uuid, expectedVersion: version })),
   "cm.function.disable": E("Disable an installed Wasm function.", "POST", "/functions/{functionId}/disable", obj({ id: uuid, expectedVersion: version })),
+  "cm.cart_transform.create": E("Activate a deployed cart transform for this app installation.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("functionHandle, blockOnFailure and metafields") })),
+  "cm.cart_transform.delete": E("Deactivate a cart transform for this app installation.", "POST", "/admin/api/2026-10/graphql.json", obj({ id: uuid })),
+  "cm.payment_customization.create": E("Register an app payment customization.", "POST", "/admin/api/2026-10/graphql.json", create("PaymentCustomizationInput")),
+  "cm.payment_customization.update": E("Edit an app payment customization.", "POST", "/admin/api/2026-10/graphql.json", update("PaymentCustomizationInput")),
+  "cm.payment_customization.delete": E("Remove an app payment customization.", "POST", "/admin/api/2026-10/graphql.json", remove),
+  "cm.payment_customization.activate": E("Enable or disable payment customizations together.", "POST", "/admin/api/2026-10/graphql.json", obj({ ids: arr(uuid), enabled: bool(), versions: body("Current versions by ID") })),
+  "cm.delivery_customization.create": E("Register an app delivery customization.", "POST", "/admin/api/2026-10/graphql.json", create("DeliveryCustomizationInput")),
+  "cm.delivery_customization.update": E("Edit an app delivery customization.", "POST", "/admin/api/2026-10/graphql.json", update("DeliveryCustomizationInput")),
+  "cm.delivery_customization.delete": E("Remove an app delivery customization.", "POST", "/admin/api/2026-10/graphql.json", remove),
+  "cm.delivery_customization.activate": E("Enable or disable delivery customizations together.", "POST", "/admin/api/2026-10/graphql.json", obj({ ids: arr(uuid), enabled: bool(), versions: body("Current versions by ID") })),
+  "cm.validation.create": E("Register a cart and checkout validation.", "POST", "/admin/api/2026-10/graphql.json", create("ValidationCreateInput")),
+  "cm.validation.update": E("Edit a cart and checkout validation.", "POST", "/admin/api/2026-10/graphql.json", update("ValidationUpdateInput")),
+  "cm.validation.delete": E("Remove a cart and checkout validation.", "POST", "/admin/api/2026-10/graphql.json", remove),
   // Notification templates.
   "cm.notification.update": E("Update a notification template's Liquid subject, enabled state or structured copy (heading, introText, ctaLabel, footerText: plain text shown in place of the default wording; introText may name {{ name }}, {{ customer.first_name }} and {{ shop.name }}). Editing the email body is not available yet: a body is refused (CUSTOM_BODY_DISABLED) and the default body is sent.", "PATCH", "/notifications/{handle}", obj({ handle: str(), expectedVersion: version, body: body("{ subject?, enabled?, heading?, introText?, ctaLabel?, footerText?, expectedVersion? }") }, ["handle", "body"])),
   "cm.notification.revert": E("Revert a customized notification template back to its default Liquid template.", "POST", "/notifications/{handle}/revert", obj({ handle: str(), expectedVersion: version }, ["handle"])),
   "cm.notification.test_send": E("Mail a sample of a notification template to the signed-in person's own address. A draft body is refused while editing the email body is not available.", "POST", "/notifications/{handle}/test-email", obj({ handle: str(), to: str(), draft: body("{ subject?, copy?: { heading?, introText?, ctaLabel?, footerText? } }") }, ["handle", "to"])),
+  "cm.inventory_shipment.update": E("Replace a draft's lines or edit tracking or barcode.", "PATCH", "/inventory/shipments/{shipmentId}", update("lines: [{ inventoryItemId, quantity }], barcode, or tracking fields")),
+  "cm.inventory_shipment.delete": E("Delete a draft shipment.", "DELETE", "/inventory/shipments/{shipmentId}", remove),
+  "cm.inventory_shipment.create_in_transit": E("Create and ship a transfer shipment atomically.", "POST", "/inventory/transfers/{transferId}/shipments/in-transit", update("lines: [{ inventoryItemId, quantity }], barcode?, trackingNumber?, trackingCompany?, trackingUrl?, estimatedArrivalAt?")),
   "cm.inventory_shipment.create": E("Create a draft shipment of part of a transfer, with its own tracking; its lines may not exceed what the transfer's other shipments leave.", "POST", "/inventory/transfers/{transferId}/shipments", obj({ id: uuid, body: body("{ lines: [{ inventoryItemId, quantity }], trackingNumber?, trackingCompany?, trackingUrl?, estimatedArrivalAt? }") }, ["id", "body"])),
   "cm.inventory_shipment.ship": E("Ship a draft shipment: its stock leaves the origin and is incoming at the destination.", "POST", "/inventory/shipments/{shipmentId}/ship", obj({ id: uuid }, ["id"])),
   "cm.inventory_shipment.receive": E("Receive a shipment's lines at the destination as accepted, rejected, damaged or quality control units.", "POST", "/inventory/shipments/{shipmentId}/receive", obj({ id: uuid, body: body("{ lines?: [{ shipmentLineId, accepted?, rejected?, damaged?, qualityControl? }] }; omitted accepts everything that is left") }, ["id"])),
@@ -470,8 +559,9 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.purchase_order.delete": E("Delete a draft purchase order.", "DELETE", "/purchase-orders/{purchaseOrderId}", remove),
 };
 
-/** An entry's full HTTP path: platform and app API routes as written, every other route under its shop. */
-export const actionPath = (path: string) => (path.startsWith("/admin/") ? path : `/admin/v1/orgs/{orgId}${path}`);
+/** Admin and Customer Account endpoints already include their full paths. */
+export const actionPath = (path: string) => path.startsWith("/admin/") || path.startsWith("/{shopId}/account/")
+  ? path : `/admin/v1/orgs/{orgId}${path}`;
 
 const ruleOf = (name: ActionName): Rule => DEFAULT_RULES[name];
 
@@ -581,12 +671,17 @@ export const PERSON_ONLY: ReadonlySet<string> = new Set([
   "cm.email.send_test", "cm.media.test_connection", "cm.payments.test_connection",
   // A subscription contract's draft, a new contract, next billing date, unskip and a billing attempt: a person's, refused for an agent before submit.
   ...SUBSCRIPTION_PERSON_ONLY,
+  "cm.subscription.select_delivery",
   // Which app owns a subscription contract: an owner's choice.
   ASSIGN_CONTRACT_APP,
 ]);
 
+/** Whether `name` is exposed as a REST write tool in the operator MCP manifest (not person-only and mounted under /admin/v1/orgs/{orgId}/). */
+export const isOperatorAction = (name: ActionName): boolean =>
+  !PERSON_ONLY.has(name) && actionPath(ACTION_ENTRIES[name].path).startsWith("/admin/v1/orgs/{orgId}/");
+
 export function operatorManifest(orgPath: string) {
-  const writes = actionManifest().actions.filter((a) => !PERSON_ONLY.has(a.name)).map((a) => ({
+  const writes = actionManifest().actions.filter((a) => isOperatorAction(a.name)).map((a) => ({
     tool: a.name.replaceAll(".", "_"), action: a.name, summary: a.summary, inputSchema: a.params, http: a.http,
     agent_outcome: a.level >= 2 ? "runs, and the person it acts for is told" : "is proposed: it waits for a person to approve it",
     moves_money: a.moves_money, ...(a.over ? { over: a.over } : {}),

@@ -3,7 +3,7 @@
 import { negateMinor, sumMinor } from "../money/money.ts";
 import { randomUUIDv7 } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import type { Tx } from "../db/client.ts";
+import type { Queryable, Tx } from "../db/client.ts";
 import { giftCardLedger, giftCards, paymentTransactions } from "../db/schema.ts";
 import { lockCard, queueGiftCardEvent, spendable } from "./store.ts";
 import type { GiftCard } from "./store.ts";
@@ -64,9 +64,21 @@ export async function finishTender(tx: Tx, orgId: string, checkoutId: string, or
   return captured;
 }
 
+function checkoutEntries(db: Queryable, orgId: string, checkoutId: string) {
+  return db.select({ kind: giftCardLedger.kind, giftCardId: giftCardLedger.giftCardId, amountMinor: giftCardLedger.amountMinor })
+    .from(giftCardLedger).where(and(eq(giftCardLedger.orgId, orgId),
+      eq(giftCardLedger.refType, "checkout"), eq(giftCardLedger.refId, checkoutId)));
+}
+
 export async function heldTender(tx: Tx, orgId: string, checkoutId: string): Promise<bigint> {
-  const entries = await tx.select().from(giftCardLedger).where(and(eq(giftCardLedger.orgId, orgId),
-    eq(giftCardLedger.refType, "checkout"), eq(giftCardLedger.refId, checkoutId))).for("update");
+  return heldAmount(await checkoutEntries(tx, orgId, checkoutId).for("update"));
+}
+
+export async function readHeldTender(db: Queryable, orgId: string, checkoutId: string): Promise<bigint> {
+  return heldAmount(await checkoutEntries(db, orgId, checkoutId));
+}
+
+function heldAmount(entries: Pick<typeof giftCardLedger.$inferSelect, "kind" | "giftCardId" | "amountMinor">[]) {
   const closed = new Set(entries.filter(e => e.kind === "release" || e.kind === "commit").map(e => e.giftCardId));
   return negateMinor(sumMinor(entries.filter(e => e.kind === "pending" && !closed.has(e.giftCardId)).map(e => e.amountMinor)));
 }

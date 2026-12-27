@@ -5,7 +5,7 @@
 // an action is governance's (src/governance/person-only.ts). Every check is made twice: by the Admin GraphQL API before the request is submitted
 // (src/admin-graphql/mutations.ts runGoverned), so an app that does not own the row stores nothing and hands nothing to Base; and by the action under the
 // row's lock, so an approved request replayed later, or one whose contract a person reassigned meanwhile, does not run (lesson 19).
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { WriteError } from "../admin/input.ts";
 import type { Queryable } from "../db/client.ts";
 import * as cm from "../db/schema.ts";
@@ -57,6 +57,15 @@ export async function ownsSubscriptionTarget(q: Queryable, orgId: string, app: s
 export async function ownsSellingPlanGroup(q: Queryable, orgId: string, app: string, params: Record<string, unknown>): Promise<boolean> {
   const asked = (params.body as { appId?: unknown } | undefined)?.appId;
   if (asked !== undefined && asked !== app) return false;
+  const targets = (params.body as { targets?: unknown } | undefined)?.targets;
+  if (targets !== undefined) {
+    if (!Array.isArray(targets) || !targets.length || targets.length > 250 || params.id !== undefined) return false;
+    const ids = targets.map(target => idParam(target?.id)).filter((id): id is string => !!id);
+    if (ids.length !== targets.length) return false;
+    const g = cm.sellingPlanGroups;
+    const owned = await q.select({ id: g.id }).from(g).where(and(eq(g.orgId, orgId), eq(g.appId, app), inArray(g.id, ids)));
+    return owned.length === ids.length;
+  }
   if (params.id === undefined) return true;
   const id = idParam(params.id);
   if (!id) return false;

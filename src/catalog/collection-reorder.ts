@@ -11,7 +11,7 @@ const MAX_MOVES = 250;
 
 export type Move = { id: string; newPosition: number };
 
-export function reorderInput(body: Record<string, unknown>): Move[] {
+export function reorderInput(body: Record<string, unknown>, kind: "product" | "media" = "product"): Move[] {
   const { moves } = body;
   if (!Array.isArray(moves) || !moves.length || moves.length > MAX_MOVES) throw userError(400, ["moves"], `Give 1 to ${MAX_MOVES} moves.`, "INVALID_MOVE");
   return moves.map((raw, i) => {
@@ -21,10 +21,19 @@ export function reorderInput(body: Record<string, unknown>): Move[] {
     try {
       return { id: uuid(move.id, "id"), newPosition };
     } catch (error) {
-      if (error instanceof WriteError) throw userError(400, ["moves", i, "id"], "Give the id of a product.", "INVALID_MOVE");
+      if (error instanceof WriteError) throw userError(400, ["moves", i, "id"], kind === "product" ? "Give the id of a product." : "Give the id of a media item.", "INVALID_MOVE");
       throw error;
     }
   });
+}
+
+export function applyMoves(list: string[], moves: Move[], missing: string) {
+  for (const [i, m] of moves.entries()) {
+    const at = list.indexOf(m.id);
+    if (at < 0) throw userError(400, ["moves", i, "id"], missing, "INVALID_MOVE");
+    list.splice(at, 1);
+    list.splice(Math.min(m.newPosition, list.length), 0, m.id);
+  }
 }
 
 export async function reorderProducts(tx: Tx, orgId: string, id: string, expected: number, moves: Move[]) {
@@ -42,12 +51,7 @@ export async function reorderProducts(tx: Tx, orgId: string, id: string, expecte
     .where(and(eq(collectionProducts.orgId, orgId), eq(collectionProducts.collectionId, id))).orderBy(collectionProducts.position, collectionProducts.productId);
   const list = members.map((m) => m.productId);
   const before = list.join();
-  for (const [i, m] of moves.entries()) {
-    const at = list.indexOf(m.id);
-    if (at < 0) throw userError(400, ["moves", i, "id"], "That product is not in this collection.", "INVALID_MOVE");
-    list.splice(at, 1);
-    list.splice(Math.min(m.newPosition, list.length), 0, m.id);
-  }
+  applyMoves(list, moves, "That product is not in this collection.");
   if (list.join() === before) return { ...summary(collection), userErrors: [] };
 
   await tx.execute(sql`
