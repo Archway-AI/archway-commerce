@@ -22,6 +22,8 @@ import { presentDiscount, presentInputs, presentLine, presentPlan } from "../mar
 import { applyCartMarket, rateMemo, shopMarkets, unmatchedCountry, unpackMarkets } from "../markets/store.ts";
 import type { RateMemo } from "../markets/store.ts";
 import { mergeCartMetafields, parseCartMetafields, type CartMetafieldInput } from "./metafields.ts";
+import { functionInputs, transformSnapshot } from "./transforms.ts";
+import { CART_TRANSFORM_TARGET } from "../functions/targets.ts";
 import { priceCart } from "./pricing.ts";
 import type { DiscountRejectionReason, PriceContext, PriceLine } from "./pricing.ts";
 import { lockFailure, lockHolders } from "../customer/holders.ts";
@@ -527,14 +529,14 @@ function changeLines(
  * Holds each tracked, deny-when-sold-out line to the stock. Shopify keeps a line the shop cannot sell at quantity 0 in the answer to the
  * change that added it, so those lines are returned in `soldOut` (the table of lines holds only quantities above 0, so they are not saved).
  */
-function enforceStock(token: string, lines: Map<string, Line>, variants: ReadonlyMap<string, Variant>) {
+function enforceStock(token: string, lines: Map<string, Line>, variants: ReadonlyMap<string, Variant>, expanded: ReadonlySet<string> | null) {
   const remaining = new Map<string, number>();
   const warnings: Warning[] = [];
   const soldOut: Line[] = [];
 
   for (const [id, line] of lines) {
     const variant = variants.get(line.variantId);
-    if (!variant || !variant.inventoryTracked || variant.inventoryPolicy !== "deny") continue;
+    if (!variant || expanded?.has(id) || !variant.inventoryTracked || variant.inventoryPolicy !== "deny") continue;
 
     const available = Number(variant.available);
     const allowed = remaining.get(variant.id) ?? available;
@@ -616,19 +618,7 @@ export const shopTaxMode = (inputs: Pick<PricingInputs, "taxMode" | "taxExemptCu
   inputs.taxExemptCustomerId ? "stripe_tax" : inputs.taxMode;
 
 export function applySnapshotDiscountFunctions(orgId: string, snapshot: ReturnType<typeof priceSnapshot>) {
-  return applyDiscountFunctions({
-    orgId,
-    cart: snapshot.cart,
-    entries: snapshot.entries,
-    priceLines: snapshot.priceLines,
-    basePricing: snapshot.pricing,
-    discounts: snapshot.discounts,
-    priceContext: snapshot.priceContext,
-    presentmentCurrencyRate: snapshot.inputs.presentment?.rateText ?? "1.0",
-    verifiedCustomer: snapshot.inputs.verifiedCustomer,
-    functions: snapshot.inputs.functions,
-    shopTimeZone: snapshot.inputs.shopTimeZone,
-  });
+  return applyDiscountFunctions(functionInputs(orgId, snapshot));
 }
 
 async function cartSnapshot(tx: Tx, ctx: Ctx, cart: CartRow, credentials: CartCredentials, now: Date, sessionNow: Date): Promise<CartSnapshot> {
@@ -694,9 +684,10 @@ export async function readCart(ctx: Ctx, gid: string): Promise<CartSnapshot | nu
     return cartSnapshot(tx, ctx, cart, credentials, now, sessionNow);
   }, { isolationLevel: "repeatable read", accessMode: "read only", orgId: ctx.orgId });
   if (!snapshot || snapshot.inputs.functions.length === 0) return snapshot;
-  const { pricing, runs } = await applySnapshotDiscountFunctions(ctx.orgId, snapshot);
-  await recordFunctionRuns(ctx.db, runs);
-  return { ...snapshot, pricing };
+  const transformed = await transformSnapshot(ctx.db, ctx.orgId, snapshot);
+  const { pricing, runs } = await applySnapshotDiscountFunctions(ctx.orgId, transformed);
+  await recordFunctionRuns(ctx.db, [...transformed.transformRuns, ...runs]);
+  return { ...transformed, credentials, pricing };
 }
 
 /** Copy only catalog references and quantities. Free text, codes and buyer credentials never cross carts. */
@@ -742,6 +733,40 @@ const discountWarningMessages: Record<DiscountRejectionReason, string> = {
 export type CartWritten = { cart: CartSnapshot | null; userErrors: UserError[]; warnings: Warning[]; discountRejection?: DiscountRejectionReason };
 
 type OfferGuard = { checkoutId: string; cartVersion: number; unitMinor: string; currency: string };
+
+// Translate edits of projected lines back to saved quantities. A merge consumes
+// only the quantities named by the guest. Never persist its parent as merchandise.
+function sourceChange(cart: CartRow, change: Extract<CartChange, { kind: "update" | "remove" }>, entries: { line: Line }[]): CartChange | UserError {
+  const parents = new Map(entries.filter(e => e.line.transform?.mergedFrom).map(e => [e.line.id, e.line.transform!.mergedFrom!]));
+  if (!parents.size) return change;
+  const consumed = new Map([...parents.values()].flat().map(p => [p.lineId, p.quantity]));
+  const visible = new Map(entries.map(({ line }) => [line.id, line.quantity]));
+  const edits: UpdateLine[] = [];
+  const inputs: UpdateLine[] = change.kind === "remove" ? change.lineIds.map(id => ({ id, quantity: 0 })) : change.lines;
+  const field = change.kind === "remove" ? "lineIds" : "lines";
+  if (change.kind === "remove" && change.viewKeys?.length) return userError(["viewKeys"], "Cart line view keys are unavailable.");
+  if (inputs.length > MAX_INPUT) return userError([field], "Too many cart lines.", "MAXIMUM_EXCEEDED");
+  const seen = new Set<string>();
+  for (const [index, input] of inputs.entries()) {
+    const id = lineUuid(input.id, cart.token);
+    const path = [field, String(index)];
+    if (!id || !visible.has(id) || seen.has(id)) return userError(path, "Invalid cart line ID.", "INVALID_MERCHANDISE_LINE");
+    seen.add(id);
+    const parts = parents.get(id);
+    if (parts) {
+      if (input.quantity !== 0 || input.viewKey != null) return userError(path, "Remove this bundle to change its components.", "INVALID_MERCHANDISE_LINE");
+      for (const part of parts) consumed.set(part.lineId, 0);
+    } else if (consumed.has(id)) {
+      if (input.quantity == null || input.quantity < 0 || input.merchandiseId != null || input.attributes != null ||
+          input.sellingPlanId !== undefined || input.viewKey != null) return userError(path, "Only the remaining quantity can be changed.", "INVALID_MERCHANDISE_LINE");
+      visible.set(id, input.quantity);
+    } else edits.push(input);
+  }
+  for (const [id, quantity] of consumed) {
+    if (quantity === 0 || seen.has(id)) edits.push({ id: lineGid(cart.token, id), quantity: quantity + (visible.get(id) ?? 0) });
+  }
+  return { kind: "update", lines: edits };
+}
 
 export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offer?: OfferGuard): Promise<CartWritten> {
   const fail = (error: UserError) => ({ cart: null, userErrors: [error], warnings: [] });
@@ -832,7 +857,20 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     const previousEmail = cart.buyerEmail;
     const previousCustomer = cart.verifiedCustomerId;
     const previousCodeCount = cart.discountCodes.length;
-    const error = applyChange(cart, lines, variants, change, plans, shopCurrency);
+    let editInputs: PricingInputs | undefined;
+    let edit: CartChange = change;
+    if (change.kind === "update" || change.kind === "remove") {
+      const byId = new Map(variants.map(v => [v.id, v]));
+      editInputs = await loadPricingInputs(tx, orgId, cart, now, [...byId.keys()], sessionNow, { markets, rates });
+      if (editInputs.functions.some(f => f.target === CART_TRANSFORM_TARGET)) {
+        const previous = priceSnapshot(cart, before, byId, await loadDiscounts(tx, orgId, cart.discountCodes), editInputs, now, plans.byId);
+        const projection = await transformSnapshot(tx, orgId, previous);
+        const translated = sourceChange(cart, change, projection.entries);
+        if ("message" in translated) return fail(translated);
+        edit = translated;
+      }
+    }
+    const error = applyChange(cart, lines, variants, edit, plans, shopCurrency);
     if (error) return fail(error);
     if (tokenChange?.intent.kind === "clear") {
       cart.verifiedCustomerId = null;
@@ -865,29 +903,40 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     }
 
     const variantsById = new Map(variants.map(v => [v.id, v]));
-    const { warnings, soldOut } = enforceStock(cart.token, lines, variantsById);
-    const after = [...lines.values()];
-    if (after.reduce((sum, line) => sum + line.quantity, 0) > MAX_QUANTITY) {
-      return fail(userError(["lines"], "The cart quantity is too large.", "CART_TOO_LARGE"));
-    }
-
     const discounts = await loadDiscounts(tx, orgId, cart.discountCodes);
-    const inputs = await loadPricingInputs(tx, orgId, cart, now, [...variantsById.keys()], sessionNow, { markets, rates });
+    const inputs = editInputs ?? await loadPricingInputs(tx, orgId, cart, now, [...variantsById.keys()], sessionNow, { markets, rates });
     if (inputs.revokedGiftCardKeys.size) {
       cart.giftCardKeys = cart.giftCardKeys.filter(key => !inputs.revokedGiftCardKeys.has(key));
+    }
+
+    const proposed = [...lines.values()];
+    const shownPlans = planIdsOf(proposed);
+    const shownPlanInfo = shownPlans.every(id => plans.byId.has(id)) ? plans.byId : await loadPlans(tx, orgId, shownPlans);
+    const project = (items: Line[]) => transformSnapshot(tx, orgId, priceSnapshot(cart, items, variantsById, discounts, inputs, now, shownPlanInfo));
+    // An expanded parent sells its components. The parent's own stock can be zero.
+    // Evaluate the guest before clamping stock, then reprice only if quantities changed.
+    const transforms = inputs.functions.some(f => f.target === CART_TRANSFORM_TARGET);
+    const tooLarge = () => fail(userError(["lines"], "The cart quantity is too large.", "CART_TOO_LARGE"));
+    if (transforms && proposed.reduce((sum, l) => sum + l.quantity, 0) > MAX_QUANTITY) return tooLarge();
+    const projected = transforms ? await project(proposed) : null;
+    const expanded = projected && new Set(projected.entries.flatMap(({ line }) =>
+      line.transform?.components && !line.transform.mergedFrom ? [line.id] : []));
+    const { warnings, soldOut } = enforceStock(cart.token, lines, variantsById, expanded);
+    const after = [...lines.values()];
+    if (after.reduce((sum, line) => sum + line.quantity, 0) > MAX_QUANTITY) return tooLarge();
+    // A sold-out line appears at zero in this response only.
+    const shown = [...after, ...soldOut];
+    const snapshot = projected && !warnings.length ? projected : await project(shown);
+    if (projected && snapshot !== projected) snapshot.transformRuns.unshift(...projected.transformRuns);
+    if (inputs.revokedGiftCardKeys.size) {
       warnings.push({ code: "PAYMENTS_GIFT_CARDS_UNAVAILABLE", message: giftCardRemovedMessage, target: cartGid(credentials) });
     }
-    // The answer shows the sold-out lines at quantity 0; what is saved and priced for the next read does not hold them.
-    const shown = [...after, ...soldOut];
-    // Every plan the lines carry now was read for this change (planContext: the lines' own and the ones it names); one it did not read is read here.
-    const shownPlans = planIdsOf(shown);
-    const shownPlanInfo = shownPlans.every(id => plans.byId.has(id)) ? new Map(shownPlans.map(id => [id, plans.byId.get(id)!])) : await loadPlans(tx, orgId, shownPlans);
-    let snapshot = priceSnapshot(cart, shown, variantsById, discounts, inputs, now, shownPlanInfo);
     if (change.kind === "deliveryOptions") {
       const picked = applyPicks(cartDeliveryGroups(cart.token, snapshot.pricing, cart.selectedDeliveryOptions), cart.selectedDeliveryOptions, change.selectedDeliveryOptions);
       if ("error" in picked) return fail(picked.error);
       cart.selectedDeliveryOptions = picked.selection;
-      snapshot = priceSnapshot(cart, shown, variantsById, discounts, inputs, now, shownPlanInfo);
+      snapshot.priceContext.deliverySelection = picked.selection;
+      snapshot.pricing = priceCart(snapshot.priceLines, snapshot.discounts, cart.currency, snapshot.priceContext);
     }
 
     if (offer) {
@@ -907,7 +956,7 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
       if (change.payment.amount.currencyCode !== cart.currency) {
         return fail(userError(["payment", "amount", "currencyCode"], "Use the cart currency.", "INVALID_PAYMENT"));
       }
-      if (warnings.length || !priced || !acceptsFreePayment(snapshot, priced.pricing.totalMinor)) {
+      if (warnings.length || snapshot.transformBlocked || !priced || !acceptsFreePayment(snapshot, priced.pricing.totalMinor)) {
         return fail(userError(["payment"], "Review the cart and continue in checkout.", "PAYMENT_METHOD_NOT_APPLICABLE"));
       }
     }
@@ -915,7 +964,7 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
       const applied = priced.pricing.discountCodes.find(d => d.code.toLowerCase() === addedCode.toLowerCase());
       if (!applied?.applicable) {
         const reason: DiscountRejectionReason = applied?.reason ?? "DISCOUNT_NOT_FOUND";
-        return { kind: "refused" as const, reason, runs: priced.runs };
+        return { kind: "refused" as const, reason, runs: [...snapshot.transformRuns, ...priced.runs] };
       }
     }
 
@@ -943,7 +992,7 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
   let snapshot = written.cart;
   if (written.priced || snapshot.inputs.functions.length > 0) {
     const { pricing, runs } = written.priced ?? await applySnapshotDiscountFunctions(ctx.orgId, snapshot);
-    await recordFunctionRuns(ctx.db, runs);
+    await recordFunctionRuns(ctx.db, [...snapshot.transformRuns, ...runs]);
     snapshot = { ...snapshot, pricing };
   }
 

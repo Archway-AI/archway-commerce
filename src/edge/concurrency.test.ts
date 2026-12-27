@@ -95,6 +95,8 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.inventory.toggle_activation": "GraphQL replay in admin-graphql/inventory-activation.test.ts",
   "cm.shipping_profile.configure": "GraphQL replay in admin-graphql/delivery-profiles.test.ts",
   "cm.collection.duplicate": "GraphQL replay in admin-graphql/catalog-lifecycle.test.ts",
+  "cm.cart_transform.create": "App GraphQL replay after deletion in admin-graphql/cart-transforms.test.ts",
+  "cm.cart_transform.delete": "App GraphQL replay in admin-graphql/cart-transforms.test.ts",
   "cm.order_edit.update_discount": "replay and concurrent removal covered in orders/edit-session.test.ts",
   "cm.order_edit.remove_discount": "staged order edit; same ledger path, no replay case written",
   "cm.order_edit.add_shipping_line": "staged order edit; same ledger path, no replay case written",

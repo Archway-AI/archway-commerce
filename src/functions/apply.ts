@@ -16,6 +16,7 @@ import { gid } from "../format.ts";
 import { LOCAL_RATE_PREFIX } from "../fulfillment/local-delivery.ts";
 import { logger } from "../ops/log.ts";
 import type { VerifiedCustomer } from "../pricing/load.ts";
+import type { PlanRow } from "../subscriptions/plans.ts";
 import { executeFunction } from "./host.ts";
 import { buildFunctionInput } from "./input.ts";
 import type { FunctionDeliveryGroup, FunctionInputContext, FunctionInputLine } from "./input.ts";
@@ -25,13 +26,17 @@ import { priceCartWithFunctions } from "./merge.ts";
 import type { ExecutedFunctionOutput, MergeLine } from "./merge.ts";
 import {
   applyCustomizations,
+  resolveCartTransforms,
+  validateCartTransformOutput,
   validateDeliveryCustomizationOutput,
   validateDeliveryDiscountOutput,
   validateDiscountFunctionOutput,
   validatePaymentCustomizationOutput,
 } from "./output.ts";
-import type { CustomizationOperation } from "./output.ts";
-import { DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET } from "./targets.ts";
+import type { CartTransformOperation, CustomizationOperation } from "./output.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET } from "./targets.ts";
+
+export type { CartTransformOperation };
 
 /** An enabled function inside its schedule window, as src/pricing/load.ts reads it. Any target. */
 export type EnabledDiscountFunction = {
@@ -45,6 +50,7 @@ export type EnabledDiscountFunction = {
   discountClasses: FunctionDiscountClass[];
   combinesWith: { product: boolean; order: boolean; shipping: boolean };
   configuration: unknown | null;
+  cartTransform?: FunctionInputContext["cartTransform"];
 };
 
 export type PendingFunctionRun = {
@@ -67,12 +73,14 @@ export type PendingFunctionRun = {
   buyerCustomerId?: string | null;
 };
 
-type FunctionCart = Pick<CartRow, "id" | "token" | "currency" | "buyerEmail" | "attributes" | "discountCodes"> & Partial<Pick<CartRow, "deliveryAddress">>;
+type FunctionCart = Pick<CartRow, "id" | "token" | "currency" | "buyerEmail" | "attributes" | "discountCodes"> &
+  Partial<Pick<CartRow, "buyerPhone" | "deliveryAddress" | "billingAddress">>;
+type FunctionPlan = { plan: Pick<PlanRow, "legacyId" | "name" | "description" | "category"> };
 
 export type ApplyDiscountFunctionsParams = {
   orgId: string;
   cart: FunctionCart;
-  entries: readonly { line: Line; variant: PricingVariant }[];
+  entries: readonly { line: Line; variant: PricingVariant; plan?: FunctionPlan | null }[];
   priceLines: readonly PriceLine[];
   basePricing: CartPricing;
   discounts: readonly PriceDiscount[];
@@ -82,6 +90,7 @@ export type ApplyDiscountFunctionsParams = {
   functions: readonly EnabledDiscountFunction[];
   /** The shop's IANA time zone (`shops.iana_timezone`); defaults to UTC. */
   shopTimeZone?: string | null;
+  shopDomain?: string | null;
   /** Execution limits over the cart's own (tests only: a short timeout). */
   exec?: Partial<ExecutionLimits>;
 };
@@ -159,6 +168,7 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
   const { cart, entries, verifiedCustomer } = params;
   const lines: FunctionInputLine[] = entries.map((entry, i) => {
     const priced = pricing.lines[i];
+    const plan = entry.plan?.plan;
     return {
       id: cartLineGid(cart.token, entry.line.id),
       quantity: entry.line.quantity,
@@ -167,16 +177,26 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
       compareAtMinor: priced.compareAtMinor,
       subtotalMinor: priced.subtotalMinor,
       currency: cart.currency,
+      sellingPlanAllocation: plan ? {
+        sellingPlan: {
+          id: gid("SellingPlan", plan.legacyId), name: plan.name, description: plan.description,
+          recurringDeliveries: plan.category === "SUBSCRIPTION",
+        },
+      } : null,
       variant: {
         id: gid("ProductVariant", entry.variant.legacyId),
         title: entry.variant.title,
         sku: entry.variant.sku,
+        requiresShipping: entry.variant.requiresShipping,
+        weight: entry.variant.weightGrams,
+        weightUnit: "GRAMS",
         product: {
           id: entry.variant.product.id,
           title: entry.variant.product.title,
           handle: entry.variant.product.handle,
           vendor: entry.variant.product.vendor,
           productType: entry.variant.product.productType,
+          isGiftCard: entry.variant.isGiftCard,
           collectionIds: [...entry.variant.collectionIds, ...(entry.variant.collectionGids ?? [])],
           tags: entry.variant.product.tags ?? [],
         },
@@ -185,6 +205,7 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
   });
   const buyerIdentity: FunctionInputContext["buyerIdentity"] = {
     email: verifiedCustomer?.email ?? cart.buyerEmail ?? null,
+    phone: verifiedCustomer?.phone ?? cart.buyerPhone ?? null,
     isAuthenticated: Boolean(verifiedCustomer),
     customer: verifiedCustomer
       ? {
@@ -193,6 +214,7 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
           firstName: verifiedCustomer.firstName,
           lastName: verifiedCustomer.lastName,
           tags: verifiedCustomer.tags,
+          numberOfOrders: verifiedCustomer.numberOfOrders,
         }
       : null,
   };
@@ -216,13 +238,16 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
     subtotalMinor: pricing.subtotalMinor,
     lines,
     deliveryGroups,
+    billingAddress: cart.billingAddress,
     attributes: cart.attributes,
     buyerIdentity,
     enteredDiscountCodes: pricing.discountCodes.flatMap((c) => (c.applicable ? [{ code: c.code, rejectable: true }] : [])),
     shopTimeZone: params.shopTimeZone || "UTC",
+    cartTransform: fn.cartTransform,
     discount: { discountClasses: fn.discountClasses, configuration: fn.configuration },
     now: params.priceContext.now ?? new Date(),
   });
+  // Internal erasure markers are independent of the fields an app may receive in its guest input.
   const withBuyer = (runs: PendingFunctionRun[]) => {
     for (const run of runs) {
       run.buyerEmail = buyerIdentity.email;
@@ -231,6 +256,35 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
     return runs;
   };
   return { context, withBuyer };
+}
+
+/** Transforms run in activation order against the same pre-discount costs. Apply winners only after all apps have returned. */
+export async function applyCartTransforms(
+  params: ApplyDiscountFunctionsParams,
+): Promise<{ operations: CartTransformOperation[]; runs: PendingFunctionRun[]; blocked: boolean }> {
+  const transforms = params.functions.filter((fn) => fn.target === CART_TRANSFORM_TARGET && fn.cartTransform);
+  if (!transforms.length) return { operations: [], runs: [], blocked: false };
+  const { orgId, cart, entries } = params;
+  const scope: RunScope = { orgId, cartId: cart.id, lineCount: entries.length, exec: params.exec };
+  const input = cartInput(params, params.basePricing);
+  const lines = new Map<string, Line>();
+  for (const { line } of entries) {
+    lines.set(cartLineGid(cart.token, line.id), line);
+    lines.set(gid("CartLine", line.id), line);
+  }
+  const operations: CartTransformOperation[] = [];
+  const runs: PendingFunctionRun[] = [];
+  let blocked = false;
+  for (const fn of transforms) {
+    const { blockOnFailure } = fn.cartTransform!;
+    const { run, result } = await runFunction(fn, input.context(fn), scope, (out) => validateCartTransformOutput(out, {
+      functionId: fn.id, blockOnFailure, lines, currency: cart.currency, shopDomain: params.shopDomain,
+    }));
+    runs.push(run);
+    if (result) operations.push(...result);
+    else if (blockOnFailure) blocked = true;
+  }
+  return { operations: resolveCartTransforms(operations), runs: input.withBuyer(runs), blocked };
 }
 
 type Shipping = NonNullable<PriceContext["shipping"]>;
@@ -262,7 +316,7 @@ export async function applyDiscountFunctions(
   params: ApplyDiscountFunctionsParams,
 ): Promise<ApplyDiscountFunctionsResult> {
   const { orgId, cart, entries, priceLines, discounts, functions } = params;
-  const pricingFunctions = functions.filter((fn) => fn.target !== PAYMENT_CUSTOMIZATION_TARGET);
+  const pricingFunctions = functions.filter((fn) => fn.target !== PAYMENT_CUSTOMIZATION_TARGET && fn.target !== CART_TRANSFORM_TARGET);
   if (pricingFunctions.length === 0) {
     return { pricing: params.basePricing, runs: [] };
   }

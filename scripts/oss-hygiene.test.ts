@@ -351,10 +351,10 @@ describe("oss hygiene guard: synthetic self-tests", () => {
 
   test("rejects Shopify CDN URLs everywhere except the files that guard against them", () => {
     const text = 'const image = "https://cdn.shopify.com/s/files/1/demo.jpg";\n';
-    const rejected = ["src/new.ts", "apps/admin/new.tsx", "docs/new.md", "conformance/fixtures/cdn.json"];
+    const rejected = ["src/new.ts", "src/importer/shopify-profile.ts", "src/functions/output.ts", "apps/admin/new.tsx", "docs/new.md", "conformance/fixtures/cdn.json"];
     const guards = [
       "src/admin/sanitize-page.test.ts",
-      "src/importer/shopify-profile.ts",
+      "src/catalog/shopify-images.ts",
       "src/importer/shopify-profile.test.ts",
       "scripts/lib/images.test.ts",
     ];
@@ -369,7 +369,7 @@ describe("oss hygiene guard: synthetic self-tests", () => {
     const blockedTokenHashes = new Set([hashIdentifierToken("synthetic-private-cloud")]);
     for (const file of [
       { ...marker, text: `${marker.text} cdn.shopify.com` },
-      { path: "src/importer/shopify-profile.ts", text: "cdn.shopify.com synthetic-private-cloud" },
+      { path: "src/catalog/shopify-images.ts", text: "cdn.shopify.com synthetic-private-cloud" },
     ]) {
       const violations = checkOssHygiene([file], emptyAllowLists(), { blockedTokenHashes });
       assert.deepEqual(violations.map((v) => v.rule), ["oracle-leak"], file.path);

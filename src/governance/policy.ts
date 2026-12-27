@@ -442,6 +442,8 @@ export const DEFAULT_RULES: Rules = {
   "cm.function.install": { level: 1 },
   "cm.function.enable": { level: 2 },
   "cm.function.disable": { level: 2 },
+  "cm.cart_transform.create": { level: 2 },
+  "cm.cart_transform.delete": { level: 2 },
   // Notification templates. A template renders a customer's email, name, address and status link into their mail, so it is a read surface
   // (lesson 20): changing or reverting one is a person's (person-only: agent keys are refused, staff ask an owner).
   "cm.notification.update": { level: 1 },

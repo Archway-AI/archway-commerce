@@ -28,6 +28,7 @@ import { shippingPackageMutationResolvers } from "./shipping-packages.ts";
 import { productMediaMutationResolvers } from "./product-media.ts";
 import { variantMutationResolvers } from "./variant-operations.ts";
 import { publicationQueryResolvers, publicationMutationResolvers } from "./publications.ts";
+import { cartTransformQueryResolvers, cartTransformMutationResolvers } from "./cart-transforms.ts";
 import { marketCatalogQueryResolvers } from "./market-catalogs.ts";
 import { fixedPriceMutationResolvers } from "./fixed-prices.ts";
 import { marketRelationshipQueryResolvers } from "./market-relationships.ts";
@@ -182,6 +183,7 @@ export const adminQueryResolvers = {
   ...purchaseQueryResolvers,
   ...deliveryProfileQueryResolvers,
   ...publicationQueryResolvers,
+  ...cartTransformQueryResolvers,
   ...catalogLifecycleQueryResolvers,
   ...marketQueryResolvers,
   ...marketRelationshipQueryResolvers,
@@ -213,6 +215,7 @@ export const adminMutationResolvers = {
   ...discountBulkMutationResolvers,
   ...offerMutationResolvers,
   ...publicationMutationResolvers,
+  ...cartTransformMutationResolvers,
   ...catalogLifecycleMutationResolvers,
   ...variantMutationResolvers,
   ...productMediaMutationResolvers,

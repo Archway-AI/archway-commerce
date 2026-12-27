@@ -77,6 +77,7 @@ import { productOptionsExecutors } from "../admin/options.ts";
 import { importerExecutors } from "../importer/executors.ts";
 import { bundleExecutors } from "../bundles/executors.ts";
 import { functionExecutors } from "../functions/executors.ts";
+import { cartTransformExecutors } from "./cart-transforms.ts";
 import { locationExecutors } from "../locations/executors.ts";
 import { collectionAdminExecutors } from "../catalog/collection-admin.ts";
 import { duplicateExecutors } from "../admin/duplicate-routes.ts";
@@ -289,6 +290,7 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     ...eventExecutors(write, deps.events ?? eventsConfigFromEnv({})),
     // Functions: Wasm function install, enable, disable.
     ...functionExecutors(write),
+    ...cartTransformExecutors(write),
     ...appExecutors(write, deps.events ?? eventsConfigFromEnv({})),
     ...platformAppExecutors(deps.events ?? eventsConfigFromEnv({})),
 

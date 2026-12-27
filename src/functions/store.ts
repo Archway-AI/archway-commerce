@@ -2,14 +2,14 @@
 // Each write runs inside the caller's transaction, enforces org scoping and optimistic versioning,
 // and queues an outbox event under topic "functions/update".
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, count, desc, eq, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { requireVersion } from "../admin/catalog.ts";
 import { userError, WriteError } from "../admin/input.ts";
-import type { Db, Tx } from "../db/client.ts";
-import { functionRuns, outbox, shopFunctions } from "../db/schema.ts";
+import type { Db, Queryable, Tx } from "../db/client.ts";
+import { appInstallations, functionRuns, outbox, shopFunctions } from "../db/schema.ts";
 import type { InstallFunctionInput } from "./admin-input.ts";
 import { MAX_ENABLED_DISCOUNT_FUNCTIONS } from "./limits.ts";
-import { FUNCTION_TARGETS } from "./targets.ts";
+import { CART_TRANSFORM_TARGET, FUNCTION_TARGETS } from "./targets.ts";
 
 type FunctionRow = typeof shopFunctions.$inferSelect;
 type FunctionPublicRow = Omit<FunctionRow, "wasmBytes">;
@@ -42,6 +42,7 @@ const FUNCTION_PUBLIC_COLUMNS = {
 } as const;
 
 export const functionView = (row: FunctionPublicRow) => ({
+  ...(row.appId ? { appId: row.appId } : {}),
   id: row.id,
   handle: row.handle,
   title: row.title,
@@ -112,11 +113,30 @@ async function queueFunctionUpdate(tx: Tx, orgId: string, row: FunctionPublicRow
   });
 }
 
-export async function installFunction(tx: Tx, orgId: string, input: InstallFunctionInput) {
+export async function transformInstallation(db: Queryable, orgId: string, appId: string, lock = false) {
+  const query = db.select({ id: appInstallations.id, scopes: appInstallations.grantedScopes }).from(appInstallations).where(and(
+    eq(appInstallations.orgId, orgId), eq(appInstallations.appId, appId), isNull(appInstallations.uninstalledAt),
+  ));
+  const [installation] = await (lock ? query.for("update") : query);
+  if (!installation || !installation.scopes.includes("write_cart_transforms")) {
+    throw userError(403, ["appId"], "Install the app with write_cart_transforms before deploying a cart transform.", "ACCESS_DENIED");
+  }
+  return installation.id;
+}
+
+export async function installFunction(tx: Tx, orgId: string, input: InstallFunctionInput, installationId?: string) {
+  if (input.target === CART_TRANSFORM_TARGET) {
+    if (!input.appId) throw userError(400, ["appId"], "Cart transforms require an app.", "INVALID");
+    const live = await transformInstallation(tx, orgId, input.appId, true);
+    if (installationId !== undefined && installationId !== live) throw userError(409, ["appId"], "The app installation changed.", "CONFLICT");
+  } else if (input.appId !== undefined) {
+    throw userError(400, ["appId"], "Only a cart transform may specify an appId.", "INVALID");
+  }
   const [existing] = await tx
     .select({ id: shopFunctions.id })
     .from(shopFunctions)
-    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.handle, input.handle)));
+    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.handle, input.handle),
+      input.appId ? eq(shopFunctions.appId, input.appId) : ne(shopFunctions.target, CART_TRANSFORM_TARGET)));
   if (existing) {
     throw new WriteError(409, "A function with that handle already exists", [
       { field: ["handle"], message: "A function with that handle already exists", code: "TAKEN" },
@@ -128,6 +148,7 @@ export async function installFunction(tx: Tx, orgId: string, input: InstallFunct
     .values({
       orgId,
       id: randomUUIDv7(),
+      appId: input.appId ?? null,
       handle: input.handle,
       title: input.title,
       apiType: input.apiType,
@@ -168,6 +189,9 @@ export async function setFunctionEnabled(
   if (!current) {
     throw userError(404, ["id"], "Function not found", "NOT_FOUND");
   }
+  if (current.target === CART_TRANSFORM_TARGET) {
+    throw userError(409, ["id"], "Use cartTransformCreate or cartTransformDelete to manage a cart transform.", "INVALID");
+  }
   requireVersion(expectedVersion, current.version);
   if (enabled && !current.enabled) {
     const [{ n }] = await tx.select({ n: count() }).from(shopFunctions)
@@ -178,15 +202,26 @@ export async function setFunctionEnabled(
     }
   }
 
+  return changeEnabled(tx, orgId, id, enabled);
+}
+
+export async function setTransformEnabled(tx: Tx, orgId: string, appId: string, id: string, enabled: boolean) {
+  return changeEnabled(tx, orgId, id, enabled, appId);
+}
+
+async function changeEnabled(tx: Tx, orgId: string, id: string, enabled: boolean, appId?: string) {
+  const key = and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.id, id),
+    appId ? and(eq(shopFunctions.appId, appId), eq(shopFunctions.target, CART_TRANSFORM_TARGET)) : ne(shopFunctions.target, CART_TRANSFORM_TARGET));
   const [row] = await tx
     .update(shopFunctions)
     .set({
       enabled,
       updatedAt: new Date(),
-      version: current.version + 1,
+      version: sql`${shopFunctions.version} + 1`,
     })
     .where(key)
     .returning(FUNCTION_PUBLIC_COLUMNS);
+  if (!row) throw userError(404, ["functionHandle"], "Function not found.", "FUNCTION_NOT_FOUND");
 
   await queueFunctionUpdate(tx, orgId, row);
   return functionView(row);

@@ -17,6 +17,7 @@ import { appAuthCodes, appInstallations, appTokens, apps, customPixels, metafiel
 import { COMPLIANCE_TOPICS } from "../events/shopify/topics.ts";
 import { setNoPersonalData } from "../events/webhooks.ts";
 import { inboundGid, gid } from "../format.ts";
+import { revokeCartTransform } from "../functions/cart-transforms.ts";
 import { personById } from "../governance/keys.ts";
 import { readCheckoutBlocks, saveCheckoutBlocks } from "../shop/checkout-blocks.ts";
 import { complianceInput } from "./compliance.ts";
@@ -351,6 +352,9 @@ export async function installApp(tx: Tx, orgId: string, ref: string, scopes: str
   await queue(tx, orgId, "app/scopes_update", { id: installationGid(installation), previous: have.grantedScopes, current: next, updated_at: new Date().toISOString() }, installation.id);
   // Narrowing the grant ends the subscriptions the app may no longer hold.
   const effective = expand(next);
+  if (have.grantedScopes.includes("write_cart_transforms") && !effective.has("write_cart_transforms")) {
+    await revokeCartTransform(tx, orgId, { appId: app.id, installationId: have.id });
+  }
   const mine = await tx.select({ id: webhookSubscriptions.id, legacyId: webhookSubscriptions.legacyId, topic: webhookSubscriptions.topic, callbackUrl: webhookSubscriptions.callbackUrl }).from(webhookSubscriptions)
     .where(and(eq(webhookSubscriptions.orgId, orgId), eq(webhookSubscriptions.installationId, installation.id)));
   for (const s of mine) {

@@ -34,6 +34,7 @@ describe("loadPricingInputs: one statement, the same answer", () => {
     orgId = w.shop.orgId;
     emptyOrgId = (await seedShop(w.db)).orgId;
     const q = (text: string, values: unknown[] = []) => w.t.pool.query(text, values);
+    await q("update base.cm__shops set myshopify_domain = 'pricingload.myshopify.com' where org_id = $1", [orgId]);
     const zone = randomUUIDv7();
     const idle = randomUUIDv7();
     await q(`insert into base.cm__shipping_zones (org_id, id, name, position, countries, regions, active) values
@@ -111,8 +112,10 @@ describe("loadPricingInputs: one statement, the same answer", () => {
         const variantIds = [w.shop.A.id, w.shop.B.id];
         // Bare statements bind the org in scope, as a request's do (a restricted login sees nothing otherwise).
         const old = await withOrg(org, () => legacyLoadPricingInputs(w.db, org, cart, at, variantIds));
-        assert.deepStrictEqual(await withOrg(org, () => loadPricingInputs(w.db, org, cart, at, variantIds)), old, name);
-        assert.deepStrictEqual(await withTx(w.db, (tx) => loadPricingInputs(tx, org, cart, at, variantIds), { orgId: org }), old, `${name}, in a transaction`);
+        // The domain used to validate transformed images is additional to the reference loader.
+        const expected = { ...old, shopDomain: org === orgId ? "pricingload.myshopify.com" : null };
+        assert.deepStrictEqual(await withOrg(org, () => loadPricingInputs(w.db, org, cart, at, variantIds)), expected, name);
+        assert.deepStrictEqual(await withTx(w.db, (tx) => loadPricingInputs(tx, org, cart, at, variantIds), { orgId: org }), expected, `${name}, in a transaction`);
       }
     });
   }

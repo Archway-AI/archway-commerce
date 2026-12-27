@@ -42,6 +42,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ...abandonedFields,
   ...purchaseFields,
   ...publicationFields,
+  CartTransform: ["id", "createdAt", "functionId", "blockOnFailure", "metafield", "metafields"],
   ...marketFields,
   ...marketCatalogFields,
   ...fixedPriceFields,
@@ -67,6 +68,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     ...automaticFields.QueryRoot,
     ...purchaseFields.QueryRoot,
     ...publicationFields.QueryRoot,
+    "cartTransforms",
     ...marketFields.QueryRoot,
     ...marketCatalogFields.QueryRoot,
     ...transferFields.QueryRoot,
@@ -131,6 +133,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "savedSearchCreate", "savedSearchUpdate", "savedSearchDelete",
     ...automaticFields.Mutation,
     ...publicationFields.Mutation,
+    "cartTransformCreate", "cartTransformDelete",
     ...marketFields.Mutation,
     ...fixedPriceFields.Mutation,
     ...offerFields.Mutation,
@@ -615,6 +618,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   }
   const transferErrorCodes = transferFields.Mutation.map((name) => name[0].toUpperCase() + name.slice(1) + "UserErrorCode");
   for (const enumName of [
+    "CartTransformCreateUserErrorCode", "CartTransformDeleteUserErrorCode",
     "PaymentTermsCreateUserErrorCode", "PaymentTermsUpdateUserErrorCode", "PaymentTermsDeleteUserErrorCode", "PaymentReminderSendUserErrorCode",
     "SubscriptionBillingCycleBulkUserErrorCode",
     "ErrorsWebPixelUserErrorCode", "CustomerEmailMarketingConsentUpdateUserErrorCode", "CustomerSmsMarketingConsentErrorCode",

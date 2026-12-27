@@ -502,6 +502,8 @@ const coreActions = {
   "cm.function.install": { movesMoney: false, resumable: true },
   "cm.function.enable": { movesMoney: false, resumable: true },
   "cm.function.disable": { movesMoney: false, resumable: true },
+  "cm.cart_transform.create": { movesMoney: false, resumable: true },
+  "cm.cart_transform.delete": { movesMoney: false, resumable: true },
   // Notification templates: merchant overrides and revert to defaults. No money moves.
   "cm.notification.update": { movesMoney: false },
   "cm.notification.revert": { movesMoney: false },

@@ -5,6 +5,7 @@ import { satisfies } from "../apps/scopes.ts";
 import { readFiles } from "../content/data.ts";
 import { parseReferenceGid, parseType, referencedGids, REFERENCE_TARGETS } from "../content/values.ts";
 import { articles, collections, metafields, pages, products, variants, type MetafieldOwnerType } from "../db/schema.ts";
+import { transformMetafieldById, transformMetafieldOwner } from "./cart-transforms.ts";
 import { merchantMetafieldScope, metafieldNode } from "./catalog-metafield-query.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { articleNode, pageNode } from "./editorial.ts";
@@ -25,6 +26,7 @@ function requireReader(ctx: AdminGraphqlCtx, field: string, type: string) {
 
 export async function metafieldOwner(parent: unknown, _args: unknown, ctx: AdminGraphqlCtx) {
   const row = parent as ReturnType<typeof metafieldNode>;
+  if (row.ownerType === "CARTTRANSFORM") return transformMetafieldOwner(ctx, parent);
   if (row.orgId !== ctx.orgId || !Object.hasOwn(ownerNames, row.ownerType)) return null;
   const type = ownerNames[row.ownerType as MetafieldOwnerType];
   if (type === "Market" && ctx.credential.app && !satisfies(ctx.credential.app.scopes, ["read_markets"])) {
@@ -48,7 +50,7 @@ export async function resolveMetafieldNode(ctx: AdminGraphqlCtx, rawId: string) 
   if (!id) return null;
   const [row] = await ctx.db.select().from(metafields).where(and(merchantMetafieldScope(ctx),
     id.kind === "uuid" ? eq(metafields.id, id.id) : eq(metafields.legacyId, id.legacyId)));
-  if (!row) return null;
+  if (!row) return id.kind === "legacy" ? transformMetafieldById(ctx, id.legacyId) : null;
   const node = metafieldNode(row);
   if (row.ownerType === "MARKET") {
     // Access to the value alone does not grant the nested Market.

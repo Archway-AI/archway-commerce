@@ -442,6 +442,7 @@ const UNREAD_TABLES: Readonly<Record<string, string>> = {
   fulfillment_order_moves: NOT_ON_V1,
   auth_codes: NOT_ON_V1,
   cart_lines: NOT_ON_V1,
+  cart_transforms: "Registration fields are scoped to the installing app in Admin GraphQL. The v1 functions endpoint returns module metadata only.",
   carts: NOT_ON_V1,
   checkouts: NOT_ON_V1,
   consent_records: "POST /api/consent only appends audit records. No admin read or webhook returns them.",

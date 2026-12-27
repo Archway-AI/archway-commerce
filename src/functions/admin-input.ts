@@ -2,13 +2,13 @@
 // and validates Wasm module bytes, SHA-256 digest, GraphQL input query, discount classes, and
 // DiscountCombinesWithInput before a function is stored.
 import { createHash } from "node:crypto";
-import { WriteError } from "../admin/input.ts";
+import { uuid, WriteError } from "../admin/input.ts";
 import type { UserErrorEntry } from "../admin/input.ts";
 import type { FunctionApiType, FunctionDiscountClass, FunctionTarget } from "../db/schema.ts";
 import { validateFunctionModule } from "./host.ts";
 import { validateInputQuery } from "./input.ts";
 import { MAX_CONFIGURATION_BYTES, MAX_MODULE_BYTES } from "./limits.ts";
-import { FUNCTION_TARGETS, LINES_DISCOUNT_TARGET, isFunctionTarget } from "./targets.ts";
+import { CART_TRANSFORM_TARGET, FUNCTION_TARGETS, LINES_DISCOUNT_TARGET, isFunctionTarget } from "./targets.ts";
 
 export type FunctionCombinesWith = {
   productDiscounts: boolean;
@@ -17,6 +17,7 @@ export type FunctionCombinesWith = {
 };
 
 export type InstallFunctionInput = {
+  appId?: string;
   handle: string;
   title: string;
   apiType: FunctionApiType;
@@ -47,6 +48,7 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set([
+  "appId",
   "handle",
   "title",
   "apiType",
@@ -140,6 +142,14 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
     } else {
       apiVersion = raw.apiVersion;
     }
+  }
+
+  let appId: string | undefined;
+  if (target === CART_TRANSFORM_TARGET) {
+    appId = uuid(raw.appId, "appId");
+    if (apiVersion !== DEFAULT_API_VERSION) errors.push(err(["apiVersion"], "Cart transforms require API version 2026-10"));
+  } else if (raw.appId !== undefined) {
+    errors.push(err(["appId"], "Only a cart transform may specify an appId"));
   }
 
   let exportName = DEFAULT_EXPORT_NAME;
@@ -299,6 +309,7 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
   }
 
   return {
+    ...(appId ? { appId } : {}),
     handle,
     title,
     apiType,

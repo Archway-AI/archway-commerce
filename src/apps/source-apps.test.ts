@@ -7,6 +7,11 @@ import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { ADMIN_TOKEN, mockShop } from "../content/test-support.ts";
 import type { MockShop } from "../content/test-support.ts";
+import { withTx } from "../db/client.ts";
+import { createCartTransform, getCartTransform } from "../functions/cart-transforms.ts";
+import { CART_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET } from "../functions/targets.ts";
+import { staticOutputWasm } from "../functions/test-support.ts";
+import { loadPricingInputs } from "../pricing/load.ts";
 import { createKey } from "../governance/keys.ts";
 import { settleWebhookDeliveries } from "../events/webhooks.ts";
 import type { EventsConfig } from "../events/webhooks.ts";
@@ -197,6 +202,30 @@ function createFakeGithubFetch(): typeof fetch {
     "https://api.github.com/repos/northwind/console-bi/commits/HEAD": JSON.stringify({ sha: SHA_CONSOLE_ONLY }),
     [`https://raw.githubusercontent.com/northwind/console-bi/${SHA_CONSOLE_ONLY}/archway-app.json`]: manifestConsole,
   };
+
+  function addSource(slug: string, version: string, scopes: string[], target?: string) {
+    const base = makeOAuthManifest();
+    const manifest = {
+      ...base, slug, version,
+      extends: { commerce: {
+        required: true, oauth: { ...base.extends.commerce.oauth, scopes },
+        functions: target ? [{ ...makeManifestV1().extends.commerce.functions[0], handle: "pack", target }] : [],
+      } },
+    };
+    const sha = createHash("sha256").update(JSON.stringify(manifest)).digest("hex").slice(0, 40);
+    routes[`https://api.github.com/repos/northwind/${slug}/commits/${version}`] = JSON.stringify({ sha });
+    const source = `https://raw.githubusercontent.com/northwind/${slug}/${sha}`;
+    routes[`${source}/archway-app.json`] = JSON.stringify(manifest);
+    routes[`${source}/dist/vip.wasm`] = SAMPLE_WASM;
+    routes[`${source}/functions/input.graphql`] = SAMPLE_QUERY;
+  }
+  const grant = ["write_cart_transforms"];
+  addSource("pack-app", "1.0.0", grant);
+  addSource("pack-app", "1.1.0", grant);
+  addSource("pack-app", "1.2.0", grant, LINES_DISCOUNT_TARGET);
+  addSource("pack-app", "1.3.0", []);
+  addSource("pack-app", "1.4.0", grant, CART_TRANSFORM_TARGET);
+  addSource("discount-app", "1.0.0", ["write_discounts"], LINES_DISCOUNT_TARGET);
 
   return (async (input: string | URL | Request) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -460,5 +489,55 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
       expectedSha: SHA_OAUTH,
     });
     assert.equal(dup.status, 409);
+  });
+
+  test("source upgrades preserve standalone transforms and release registrations on scope reduction", async () => {
+    const rejected = await s.admin("POST", "/apps/inspect-source", { source: "northwind/pack-app@1.4.0" });
+    assert.equal(rejected.status, 422);
+    assert.match(rejected.json.error, /standalone deployment.*cartTransformCreate/);
+    const install = async (source: string) => {
+      const info = await s.ok("POST", "/apps/inspect-source", { source });
+      return s.ok("POST", "/apps/install-source", { source, expectedSha: info.pinnedSha, expectedManifestSha256: info.manifestSha256 }, 201);
+    };
+    const installed = await install("northwind/pack-app@1.0.0");
+    const owner = { appId: installed.app.id, installationId: installed.app.installation.id };
+    const fn = await s.ok("POST", "/functions", {
+      appId: owner.appId, target: CART_TRANSFORM_TARGET, handle: "pack", title: "Standalone pack",
+      inputQuery: "query { cart { lines { id quantity } } }",
+      wasmBase64: Buffer.from(staticOutputWasm('{"operations":[]}')).toString("base64"),
+    }, 201);
+    const active = await withTx(s.db, tx => createCartTransform(tx, s.orgId, owner, {
+      functionId: fn.id, functionVersion: fn.version, functionHandle: fn.handle, blockOnFailure: false, metafields: [],
+    }));
+    const upgrade = async (version: string) => {
+      const source = "northwind/pack-app@" + version;
+      const info = await s.ok("POST", "/apps/inspect-source", { source, appId: owner.appId });
+      return s.admin("POST", `/apps/${owner.appId}/upgrade-source`, {
+        source, expectedSha: info.pinnedSha, expectedManifestSha256: info.manifestSha256, acknowledgeDiffHash: info.diffHash,
+      });
+    };
+    const registrations = async () => (await loadPricingInputs(s.db, s.orgId, {
+      buyerEmail: null, buyerCountry: null, deliveryAddress: null,
+    })).functions.filter(row => row.cartTransform).map(row => row.cartTransform!.id);
+    assert.equal((await upgrade("1.1.0")).status, 200);
+    assert.deepEqual(await getCartTransform(s.db, s.orgId, owner, active.id), active);
+    const collision = await upgrade("1.2.0");
+    assert.equal(collision.status, 409);
+    assert.equal(collision.json.userErrors[0].code, "TAKEN");
+    const same = await s.ok("GET", `/functions/${fn.id}`);
+    assert.equal(same.target, CART_TRANSFORM_TARGET);
+    assert.equal(same.enabled, true);
+    assert.equal(same.wasmSha256, fn.wasmSha256);
+    const other = await install("northwind/discount-app@1.0.0");
+    assert.equal(other.app.ownedResources.functions, 1);
+    assert.deepEqual(await registrations(), [active.id]);
+    const reduced = await upgrade("1.3.0");
+    assert.equal(reduced.status, 200);
+    assert.deepEqual(reduced.json.app.installation.grantedScopes, []);
+    assert.equal((await s.ok("GET", `/functions/${fn.id}`)).enabled, false);
+    assert.deepEqual(await registrations(), []);
+    assert.equal((await upgrade("1.1.0")).status, 200);
+    assert.equal(await getCartTransform(s.db, s.orgId, owner, active.id), null);
+    assert.deepEqual(await registrations(), []);
   });
 });

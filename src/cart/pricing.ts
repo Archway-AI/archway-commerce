@@ -48,6 +48,8 @@ export type PriceContext = Pick<EngineRequest, "customer" | "destination" | "shi
   giftCards?: EngineRequest["giftCards"];
   /** The rate picked per delivery group (src/fulfillment/multi-profile.ts); a group with none takes its cheapest. */
   deliverySelection?: DeliverySelection | null;
+  /** The merchandise to rate for each transformed bundle, grouped independently of discount targets. */
+  shippingParts?: ReadonlyMap<string, PriceLine[]>;
   now?: Date;
 };
 
@@ -116,7 +118,9 @@ export function priceCart(lines: readonly PriceLine[], discounts: readonly Price
   const engineLines = lines.map((line) => ({ ...line }));
   // Shipping profiles (db/0831): the zones each profile in the cart is priced by, as one set the engine reads, and the cart's delivery groups
   // when it ships in two or more (db/0893). Untouched for a shop with none.
-  const { shipping, groups } = resolveDeliveryGroups({ lines: engineLines, destination: context.destination, currency, now }, context.shipping, context.deliverySelection);
+  const parts = context.shippingParts;
+  const shippingLines = parts?.size ? engineLines.flatMap(line => parts.get(line.id) ?? [line]) : engineLines;
+  const { shipping, groups } = resolveDeliveryGroups({ lines: shippingLines, destination: context.destination, currency, now }, context.shipping, context.deliverySelection);
   const response = priceRequest({
     currency,
     now,

@@ -106,7 +106,6 @@
    "bigint: total * w": 1,
    "bigint: given += part": 1,
    "bigint: afterDiscounts - giftCardPays": 1,
-   "bigint: BigInt(c.variant.priceMinor) * BigInt(c.quantity)": 2,
    "bigint: subtotals[k] / BigInt(quantity)": 1,
    "bigint: remainingForCards -= amount": 1,
    "bigint: balanceAfterMinor + appliedMinor - amount": 1,

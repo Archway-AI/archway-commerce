@@ -1,7 +1,8 @@
 // The Shopify Function targets the host runs, each with its API and the discount classes it may produce.
-// db/0886_functions_expanded_targets.sql enforces the same pairing in cm__functions_target_ck.
+// db/0933_cart_transforms.sql enforces the same pairing in cm__functions_target_ck.
 import type { FunctionApiType, FunctionDiscountClass, FunctionTarget } from "../db/schema.ts";
 
+export const CART_TRANSFORM_TARGET = "cart.transform.run";
 export const LINES_DISCOUNT_TARGET = "cart.lines.discounts.generate.run";
 export const DELIVERY_DISCOUNT_TARGET = "cart.delivery-options.discounts.generate.run";
 export const DELIVERY_CUSTOMIZATION_TARGET = "purchase.delivery-customization.run";
@@ -18,6 +19,7 @@ export type TargetSpec = {
 };
 
 export const FUNCTION_TARGETS: Record<FunctionTarget, TargetSpec> = {
+  [CART_TRANSFORM_TARGET]: { apiType: "cart_transform", classes: [], defaultClasses: [], label: "cart transforms" },
   [LINES_DISCOUNT_TARGET]: { apiType: "discounts", classes: ["PRODUCT", "ORDER"], defaultClasses: ["PRODUCT"], label: "discount functions" },
   [DELIVERY_DISCOUNT_TARGET]: { apiType: "discounts", classes: ["SHIPPING"], defaultClasses: ["SHIPPING"], label: "discount functions" },
   [DELIVERY_CUSTOMIZATION_TARGET]: { apiType: "delivery_customization", classes: [], defaultClasses: [], label: "delivery customizations" },

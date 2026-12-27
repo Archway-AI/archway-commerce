@@ -531,7 +531,7 @@ const coreCatalogue = {
   "customer_payment_methods/update": e("A saved card was updated.", [], paymentMethod),
   "customer_payment_methods/revoke": e("A saved card was revoked.", [], paymentMethod),
   // Functions.
-  "functions/update": e("Archway-specific (no Shopify topic): a Wasm function module was installed, enabled or disabled; it is named by its UUID, not a discount id.", ["cm.function.install", "cm.function.enable", "cm.function.disable", "cm.app.install_source", "cm.app.upgrade_source", "cm.app.uninstall"], shopFunction),
+  "functions/update": e("Archway-specific (no Shopify topic): a Wasm function module was installed, enabled or disabled; it is named by its UUID, not a discount id.", ["cm.function.install", "cm.function.enable", "cm.function.disable", "cm.cart_transform.create", "cm.cart_transform.delete", "cm.app.install", "cm.app.install_source", "cm.app.upgrade_source", "cm.app.uninstall"], shopFunction),
   // Notification templates.
   "notifications/update": e("A shop customized a notification template or changed its enabled state.", ["cm.notification.update"], obj({
     handle: str(), version: int(), enabled: bool(), customized: bool(), updated_at: str(),

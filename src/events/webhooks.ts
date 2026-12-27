@@ -16,6 +16,7 @@
 // secret, derived from the server's ARCHWAY_WEBHOOK_KEY and the shop's id (`signingSecret`), the same for all of the shop's subscriptions; only an owner
 // may read it (GET /webhooks/signing-secret), and a subscribe answer does not carry it. Without the key no subscription can be made. An address must be https (http only when
 // ARCHWAY_WEBHOOKS_ALLOW_HTTP=1, for a local receiver) and may not name a private or loopback host; deliveries never follow a redirect, and each one resolves the name itself and connects only to a public address (src/events/egress.ts).
+import { selectedNamespace } from "../apps/metafield-namespace.ts";
 import { createHash, createHmac, randomUUIDv7 } from "node:crypto";
 import { isIP } from "node:net";
 import { and, eq, isNull, sql } from "drizzle-orm";
@@ -175,20 +176,6 @@ const stringList = (value: unknown, field: string, errors: UserErrorEntry[]): st
   }
   return [...new Set(value as string[])];
 };
-
-function selectedNamespace(value: unknown, appId?: bigint): string | undefined {
-  const root = appId === undefined ? undefined : "app--" + appId;
-  if (value == null || value === "$app") return root;
-  if (typeof value !== "string") return undefined;
-  if (value.startsWith("$app:")) {
-    const suffix = value.slice(5);
-    if (!root || !/^[A-Za-z0-9_-]+$/.test(suffix)) return undefined;
-    value = root + "--" + suffix;
-  }
-  if (typeof value !== "string" || !/^[A-Za-z0-9_.-]{1,100}$/.test(value)) return undefined;
-  if (value.startsWith("app--") && (!root || (value !== root && !value.startsWith(root + "--")))) return undefined;
-  return value;
-}
 
 function selectedNamespaces(value: unknown, errors: UserErrorEntry[], appId?: bigint): string[] {
   if (!Array.isArray(value)) return stringList(value, "metafieldNamespaces", errors);

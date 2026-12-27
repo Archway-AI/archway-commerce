@@ -1664,6 +1664,8 @@ export const orders = base.table(
 
 /** One part of a bundle line, as it was when the order was placed (db/0023_order_line_components.sql). `quantity` is per unit of the bundle. */
 export type OrderLineComponent = {
+  attributes?: Attribute[];
+  requiresShipping?: boolean;
   variantId: string; productId: string | null; productTitle: string; variantTitle: string; sku: string | null; quantity: number; tracked: boolean;
 };
 
@@ -4964,8 +4966,9 @@ export const contentPreviews = base.table("cm__content_previews", {
 ]);
 // ---- Shopify-compatible Wasm functions and run logs (db/0706_functions.sql, db/0886_functions_expanded_targets.sql) ----------
 
-export type FunctionApiType = "discounts" | "delivery_customization" | "payment_customization";
+export type FunctionApiType = "discounts" | "delivery_customization" | "payment_customization" | "cart_transform";
 export type FunctionTarget =
+  | "cart.transform.run"
   | "cart.lines.discounts.generate.run"
   | "cart.delivery-options.discounts.generate.run"
   | "purchase.delivery-customization.run"
@@ -5004,7 +5007,9 @@ export const shopFunctions = base.table(
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
-    unique().on(t.orgId, t.handle),
+    uniqueIndex("cm__functions_shop_handle_ux").on(t.orgId, t.handle).where(sql`target <> 'cart.transform.run'`),
+    uniqueIndex("cm__functions_app_handle_ux").on(t.orgId, t.appId, t.handle).where(sql`app_id is not null`),
+    uniqueIndex("cm__functions_owner_ux").on(t.orgId, t.appId, t.id),
     foreignKey({ columns: [t.orgId], foreignColumns: [shops.orgId] }),
     foreignKey({ name: "cm__functions_app_fk", columns: [t.orgId, t.appId], foreignColumns: [apps.orgId, apps.id] }).onDelete("set null"),
     index("cm__functions_org_app_idx").on(t.orgId, t.appId).where(sql`app_id is not null`),
@@ -5249,8 +5254,32 @@ export const appInstallations = base.table(
   (t) => [
     primaryKey({ columns: [t.orgId, t.id] }),
     unique().on(t.orgId, t.legacyId),
+    uniqueIndex("cm__app_installations_owner_ux").on(t.orgId, t.appId, t.id),
     uniqueIndex("cm__app_installations_live_ux").on(t.orgId, t.appId).where(sql`uninstalled_at IS NULL`),
     foreignKey({ columns: [t.orgId, t.appId], foreignColumns: [apps.orgId, apps.id] }),
+  ],
+);
+
+export type TransformMetafield = { legacyId?: string; namespace: string; key: string; type: string; value: string };
+
+export const cartTransforms = base.table(
+  "cm__cart_transforms",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    appId: uuid("app_id").notNull(),
+    installationId: uuid("installation_id").notNull(),
+    functionId: uuid("function_id").notNull(),
+    blockOnFailure: boolean("block_on_failure").notNull().default(false),
+    metafields: jsonb("metafields").$type<TransformMetafield[]>().notNull().default([]),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.installationId),
+    unique().on(t.orgId, t.functionId),
+    foreignKey({ columns: [t.orgId, t.appId, t.installationId], foreignColumns: [appInstallations.orgId, appInstallations.appId, appInstallations.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.appId, t.functionId], foreignColumns: [shopFunctions.orgId, shopFunctions.appId, shopFunctions.id] }).onDelete("cascade"),
   ],
 );
 

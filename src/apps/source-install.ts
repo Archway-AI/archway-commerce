@@ -1,7 +1,7 @@
 // Transactional inspect, SHA-pinned install, and capability-diff upgrade for `archway.app.v1`
 // GitHub-repo & HTTPS source apps in Archway Commerce.
 import { randomUUIDv7 } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { UserError, WriteError } from "../admin/input.ts";
 import type { CheckoutBlock } from "../checkout/blocks.ts";
@@ -19,6 +19,7 @@ import {
 import { createSubscription, deleteSubscription, type EventsConfig } from "../events/webhooks.ts";
 import { gid } from "../format.ts";
 import { functionEvent, setFunctionEnabled } from "../functions/store.ts";
+import { CART_TRANSFORM_TARGET } from "../functions/targets.ts";
 import { PIXEL_LIMIT } from "../pixels/custom.ts";
 import { readCheckoutBlocks, saveCheckoutBlocks } from "../shop/checkout-blocks.ts";
 import { cancelShopRedact, syncCompliance, type ComplianceUrls } from "./compliance.ts";
@@ -141,6 +142,9 @@ async function reconcileAppFunctions(
   opts: { enableFunctions?: boolean },
 ): Promise<void> {
   const desired = resolved.artifacts.functions;
+  if (desired.some(fn => fn.target === CART_TRANSFORM_TARGET)) {
+    throw new UserError(422, "Cart transforms require a standalone deployment and cartTransformCreate.", { field: "functions", code: "INVALID" });
+  }
   const desiredHandles = new Set(desired.map((f) => f.handle));
 
   const existingOwned = await tx
@@ -158,7 +162,8 @@ async function reconcileAppFunctions(
       discountClasses: shopFunctions.discountClasses,
     })
     .from(shopFunctions)
-    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId)));
+    // Standalone cart transforms share the owner but are outside the source manifest.
+    .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.appId, appId), ne(shopFunctions.target, CART_TRANSFORM_TARGET)));
 
   const ownedByHandle = new Map(existingOwned.map((r) => [r.handle, r]));
   const now = new Date();
@@ -180,6 +185,9 @@ async function reconcileAppFunctions(
   for (const fn of desired) {
     const owned = ownedByHandle.get(fn.handle);
     if (owned) {
+      if (owned.target !== fn.target) {
+        throw new UserError(409, `Function handle "${fn.handle}" is already assigned to ${owned.target}.`, { field: "functions", code: "TAKEN" });
+      }
       const [updated] = await tx
         .update(shopFunctions)
         .set({
@@ -233,11 +241,12 @@ async function reconcileAppFunctions(
       continue;
     }
 
-    // Refuse colliding with another app's or merchant's function handle.
+    // An ordinary handle is shop-wide. A transform reserves its handle only for the deploying app.
     const [collision] = await tx
       .select({ id: shopFunctions.id })
       .from(shopFunctions)
-      .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.handle, fn.handle)));
+      .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.handle, fn.handle),
+        or(ne(shopFunctions.target, CART_TRANSFORM_TARGET), eq(shopFunctions.appId, appId))));
     if (collision) {
       throw new WriteError(409, `Function handle "${fn.handle}" is already used by another function in this shop`, [
         { field: ["functions"], message: `Function handle "${fn.handle}" is already taken`, code: "TAKEN" },

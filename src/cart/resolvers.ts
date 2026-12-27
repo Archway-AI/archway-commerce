@@ -5,7 +5,7 @@ import { createCatalogPort } from "../catalog/port.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
 import { gid, iso, money as formatMoney } from "../format.ts";
 import { allocateByWeight } from "../money/allocate.ts";
-import { sumMinor } from "../money/money.ts";
+import { multiplyMinor, sumMinor } from "../money/money.ts";
 import { checkoutChargeOf } from "../subscriptions/checkout.ts";
 import { checkoutChargeOf as depositOf, presentTerms, termsOf } from "../subscriptions/deferred.ts";
 import { allocationNode } from "../subscriptions/storefront.ts";
@@ -139,14 +139,23 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
       estimatedCost: { ...cost, amount: amountPerQuantity, compareAtAmount: compareAtAmountPerQuantity },
       discountAllocations,
       // A cart in checkout is still editable (writeCart allows it); only a paid cart is not, and that one is not served at all.
-      instructions: { canRemove: cart.status !== "completed", canUpdateQuantity: cart.status !== "completed" },
+      instructions: { canRemove: cart.status !== "completed", canUpdateQuantity: cart.status !== "completed" && !line.transform?.mergedFrom },
       merchandise,
       requiresShipping: variant.requiresShipping,
       async catalogMerchandise() {
         const products = await loadCatalogProducts();
         const product = products.find(product => product?.id === variant.productId);
         const liveVariant = product?.variants.find(item => item.id === variant.id);
-        if (liveVariant && product) return { ...liveVariant, __typename: "ProductVariant", product };
+        if (liveVariant && product) {
+          const title = line.transform?.title;
+          const image = line.transform?.imageUrl && variant.image;
+          return { ...liveVariant, __typename: "ProductVariant",
+            ...(title ? { title } : {}),
+            ...(image ? { mediaId: null } : {}),
+            ...(line.transform?.components ? { available } : {}),
+            product: { ...product, ...(title ? { title } : {}), ...(image ? { media: [{ ...image, alt: image.altText, kind: "image" }] } : {}) },
+          };
+        }
 
         // Unpublished products can still have saved cart lines that the buyer needs to see and remove.
         const image = variant.image && { ...variant.image, alt: variant.image.altText, kind: "image" };
@@ -179,20 +188,21 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
     };
     // A bundle line is the parent; its components are CartLines that point back at it, with the parent's price shared out among them by list price.
     // They are read-only: they have no id the cart accepts, so only the parent can be changed or removed.
-    const subtotals = shares(priced.subtotalMinor, variant.components.map((c) => BigInt(c.variant.priceMinor) * BigInt(c.quantity)));
-    const totals = shares(priced.lineLevelTotalMinor, variant.components.map((c) => BigInt(c.variant.priceMinor) * BigInt(c.quantity)));
+    const weights = variant.components.map(c => multiplyMinor(c.weightMinor ?? BigInt(c.variant.priceMinor), BigInt(c.quantity)));
+    const subtotals = shares(priced.subtotalMinor, weights);
+    const totals = shares(priced.lineLevelTotalMinor, weights);
     node.lineComponents = variant.components.map((component, k) => {
       const quantity = component.quantity * line.quantity;
       const perUnit = money(subtotals[k] / BigInt(quantity), currency);
       const componentCost = { amountPerQuantity: perUnit, compareAtAmountPerQuantity: null, subtotalAmount: money(subtotals[k], currency), totalAmount: money(totals[k], currency) };
       const componentMerchandise = {
         __typename: "ProductVariant", id: gid("ProductVariant", component.variant.legacyId), title: component.variant.title, sku: component.variant.sku, image: null,
-        product: component.variant.product, selectedOptions: [], price: money(market ? amountIn(market, BigInt(component.variant.priceMinor)) : BigInt(component.variant.priceMinor), currency), compareAtPrice: null, availableForSale: available,
+        product: component.variant.product, selectedOptions: [], price: money(market ? amountIn(market, BigInt(component.variant.priceMinor)) : BigInt(component.variant.priceMinor), currency), compareAtPrice: null, availableForSale: component.availableForSale ?? available,
       };
       return {
-        __typename: "CartLine", id: lineGid(cart.token, `${line.id}-component-${k}`), quantity, attributes: [] as Attribute[], cost: componentCost,
+        __typename: "CartLine", id: lineGid(cart.token, `${line.id}-component-${k}`), quantity, attributes: component.attributes ?? [] as Attribute[], cost: componentCost,
         estimatedCost: { ...componentCost, amount: perUnit, compareAtAmount: null }, discountAllocations: [],
-        instructions: { canRemove: false, canUpdateQuantity: false }, merchandise: componentMerchandise, requiresShipping: variant.requiresShipping,
+        instructions: { canRemove: false, canUpdateQuantity: false }, merchandise: componentMerchandise, requiresShipping: component.requiresShipping ?? variant.requiresShipping,
         async catalogMerchandise() {
           const products = await loadCatalogProducts();
           const product = products.find((p) => p?.id === component.variant.productId);

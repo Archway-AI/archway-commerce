@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import { allColumns, packRow, unpackRow } from "../db/packed-rows.ts";
 import { prepared, projection } from "../db/prepared.ts";
+import type { Attribute, OrderLineComponent } from "../db/schema.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import { cartLines, carts, discountCodes } from "../db/schema.ts";
 import { discountToEngine } from "../pricing/load.ts";
@@ -10,7 +11,15 @@ import type { PriceDiscount } from "./pricing.ts";
 
 export type CartRow = typeof carts.$inferSelect;
 
-export type Line = Pick<typeof cartLines.$inferSelect, "id" | "variantId" | "quantity" | "attributes" | "position" | "sellingPlanId" | "discountable">;
+export type Line = Pick<typeof cartLines.$inferSelect, "id" | "variantId" | "quantity" | "attributes" | "position" | "sellingPlanId" | "discountable"> & {
+  /** Present only on the in-memory projection, never written to cm__cart_lines. */
+  transform?: {
+    title?: string;
+    imageUrl?: string;
+    components?: OrderLineComponent[];
+    mergedFrom?: { lineId: string; quantity: number }[];
+  };
+};
 
 // A cart line's variant with the product, image, options and stock the cart needs. Joined in one query, so it
 // is a read model, not a table row. The ids and money are strings, as pg returns bigint and as the SQL casts them.
@@ -51,6 +60,10 @@ export type PricingVariant = Omit<Variant, "available" | "components" | "image" 
 type CheckoutVariant = PricingVariant & { hasComponents: boolean; taxCode: string | null };
 
 export type BundleComponent = {
+  attributes?: Attribute[];
+  weightMinor?: bigint;
+  requiresShipping?: boolean;
+  availableForSale?: boolean;
   quantity: number;
   variant: {
     id: string; legacyId: string; title: string; sku: string | null; priceMinor: string; currency: string; productId: string;
@@ -72,7 +85,7 @@ export async function loadCart(tx: Queryable, orgId: string, token: string, hash
 
 const hasComponents = sql`exists (select 1 from base.cm__bundle_components bc where bc.org_id = v.org_id and bc.bundle_variant_id = v.id)`;
 
-type ItemView = "checkout" | "saved" | "one" | "many" | "createOne";
+type ItemView = "checkout" | "saved" | "one" | "many" | "createOne" | "transform";
 
 // The caller takes any required cart lock first. The lines and their variants share a snapshot.
 // Both callers price the saved lines with the same variant data. Only the storefront needs
@@ -83,7 +96,7 @@ type ItemView = "checkout" | "saved" | "one" | "many" | "createOne";
 const itemQuery = (view: ItemView) => {
   const isCheckout = view === "checkout";
   const isCreate = view === "createOne";
-  const variantFilter = isCreate
+  const variantFilter = view === "transform" ? sql`v.legacy_id = any($3::bigint[])` : isCreate
     ? sql`v.legacy_id = $2::bigint`
     : view === "one"
       ? sql`v.id in (
@@ -99,7 +112,7 @@ const itemQuery = (view: ItemView) => {
     )`
         : sql`v.id in (select "variantId" from lines)`;
   return sql`
-  with ${isCreate ? sql`` : sql`lines as (
+  with ${isCreate || view === "transform" ? sql`` : sql`lines as (
     select id, variant_id as "variantId", quantity, attributes, position, selling_plan_id as "sellingPlanId", discountable
     from base.cm__cart_lines where org_id = $1 and cart_id = $2
   ), `}variants as (
@@ -107,6 +120,11 @@ const itemQuery = (view: ItemView) => {
       v.price_minor::text as "priceMinor", v.compare_at_minor::text as "compareAtMinor",
       v.currency, v.inventory_tracked as "inventoryTracked", v.inventory_policy as "inventoryPolicy",
       case when p.published_at > now() then 'draft' when p.status = 'unlisted' then 'active' else p.status end as status,
+      ${view === "transform" ? sql`
+      ${hasComponents} as "hasComponents", p.tax_code as "taxCode",
+      (select spp.profile_id from base.cm__shipping_profile_products spp
+        join base.cm__shipping_profiles sp on sp.org_id = spp.org_id and sp.id = spp.profile_id and not sp.is_default
+        where spp.org_id = v.org_id and spp.product_id = v.product_id) as "shippingProfileId",` : sql``}
       ${isCheckout ? sql`${hasComponents} as "hasComponents", p.tax_code as "taxCode",` : sql`
       -- A bundle is sold from its components: the whole bundles they can make, with this cart's own held stock added back.
       case when bundles.components is not null
@@ -179,9 +197,13 @@ const itemQuery = (view: ItemView) => {
     -- them made the planner scan every variant of the shop (load/README.md, "Fixes").
     where v.org_id = $1 and ${variantFilter}
   )
-  select ${isCreate ? sql`'[]'::json` : sql`coalesce((select json_agg(l order by position, id) from lines l), '[]')`} as lines,
+  select ${isCreate || view === "transform" ? sql`'[]'::json` : sql`coalesce((select json_agg(l order by position, id) from lines l), '[]')`} as lines,
     coalesce((select json_agg(v) from variants v), '[]') as variants`;
 };
+
+export type TransformVariant = Variant & CheckoutVariant & { shippingProfileId: string | null };
+export const readTransformItems = prepared<[orgId: string, cartId: string, requested: string[]], { variants: TransformVariant[] }>(
+  "cart_transform_items", itemQuery("transform"));
 
 const readItems = prepared<[orgId: string, cartId: string, requested: string[]], { lines: Line[]; variants: Variant[] }>(
   "cart_items", itemQuery("many"));

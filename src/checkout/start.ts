@@ -17,6 +17,9 @@ import type Stripe from "stripe";
 import { giftCardRemovedMessage } from "../giftcards/cart.ts";
 import { GiftCardCodeChanged, holdTender } from "../giftcards/tender.ts";
 import { availableStoreCreditMinor, holdStoreCreditTender } from "../customer/store-credit-tender.ts";
+import { priceCart } from "../cart/pricing.ts";
+import { transformSnapshot } from "../cart/transforms.ts";
+import { presentInputs } from "../markets/apply.ts";
 import { acceptsFreePayment, applySnapshotDiscountFunctions, priceSnapshot, shopTaxMode } from "../cart/cart.ts";
 import { countCodeUse, discountUseShard, loadCart, loadCheckoutItems, loadDiscounts } from "../cart/store.ts";
 import { insertShape, prepared } from "../db/prepared.ts";
@@ -28,7 +31,7 @@ import { bundleParts } from "../bundles/stock.ts";
 import { planReservation, rankLocations } from "../fulfillment/allocation.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
 import { calculateTip, type TipSettings } from "./tip.ts";
-import { cartFingerprint, ownShippingCovers, checkoutQuoteInputs } from "./live-quote.ts";
+import { quoteFingerprint, ownShippingCovers, checkoutQuoteInputs } from "./live-quote.ts";
 import type { LiveQuote } from "./live-quote.ts";
 import { agentCheckouts, carts, checkouts, customerTokens, customers, inventoryLevels, inventoryReservations } from "../db/schema.ts";
 import type { AgentSource, Attribute, DeliveryAddress, DeliverySelection, OrderLineComponent, Shipment, ShippingOffer } from "../db/schema.ts";
@@ -562,16 +565,19 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   // The page's picks of a rate per shipment price this checkout; the cart keeps its own.
   const picks: DeliverySelection | null = opts.shipmentRates ? { ...cart.selectedDeliveryOptions, ...opts.shipmentRates } : cart.selectedDeliveryOptions;
   const pricedCart = picks === cart.selectedDeliveryOptions ? cart : { ...cart, selectedDeliveryOptions: picks };
-  let baseSnapshot = priceSnapshot(pricedCart, lines, byId, discounts, inputs, now, loaded);
+  const baseSnapshot = await transformSnapshot(tx, orgId, priceSnapshot(pricedCart, lines, byId, discounts, inputs, now, loaded));
+  pendingRuns?.push(...baseSnapshot.transformRuns);
+  if (baseSnapshot.transformBlocked) throw new CheckoutRefused("unavailable", "A cart transformation failed. Review your cart and try again.");
   // Live carrier rates (shipping.rateProvider), quoted before this transaction (src/checkout/live-quote.ts): they replace the shop's zones only for
   // the cart they were quoted for, and only where the shop's own shipping (every profile in the cart) ships it. A cart changed since, or one its
   // profiles do not ship to the address, keeps the shop's own rates; pickup and local delivery stay offered beside the carrier's.
   if (opts.liveQuote) {
-    const reason = opts.liveQuote.fingerprint !== cartFingerprint(cart, lines) ? "cart_changed" : !ownShippingCovers(baseSnapshot.pricing.engine.shipping) ? "not_covered" : null;
+    const reason = opts.liveQuote.fingerprint !== quoteFingerprint(baseSnapshot) ? "cart_changed" : !ownShippingCovers(baseSnapshot.pricing.engine.shipping) ? "not_covered" : null;
     if (reason) logger.info("shipping.live_rates_unused", { orgId, reason });
     else {
       inputs.shipping = { zones: [opts.liveQuote.zone], pickup: inputs.shipping.pickup, fallbackFlatMinor: inputs.shipping.fallbackFlatMinor };
-      baseSnapshot = priceSnapshot(pricedCart, lines, byId, discounts, inputs, now, loaded);
+      baseSnapshot.priceContext.shipping = presentInputs(inputs, inputs.presentment).shipping;
+      baseSnapshot.pricing = priceCart(baseSnapshot.priceLines, baseSnapshot.discounts, cart.currency, baseSnapshot.priceContext);
     }
   }
   const { entries } = baseSnapshot;
@@ -638,7 +644,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       attributes: line.attributes,
       ...(variant.discountable && (line.discountable ?? true) ? {} : { discountable: false }),
       ...taxCodeOf(variant.taxCode),
-      ...(bundled.has(variant.id) ? { components: bundled.get(variant.id) } : {}),
+      ...(line.transform?.components ? { components: line.transform.components } : bundled.has(variant.id) ? { components: bundled.get(variant.id) } : {}),
       ...(plan ? deferredPlanOf(plan, inputs.presentment) ?? { sellingPlan: subscriptionPlanOf(plan) } : {}),
       discountsApplying: (variant.isGiftCard || !variant.discountable || !(line.discountable ?? true)) ? []
         : appliedRows.filter((r) => r.kind !== "buy_x_get_y" && (r.appliesTo === "all" || (r.appliesTo === "products" && r.productIds.includes(variant.productId))

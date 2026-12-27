@@ -34,7 +34,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "assigned_fulfillment_orders", support: "api", note: "Fulfillment orders assigned to the app; Archway has one kind of fulfillment order, so it behaves as the merchant managed scope does." },
   { resource: "merchant_managed_fulfillment_orders", support: "api", note: "Fulfillment orders at the shop's own locations; creating a fulfillment needs one of the write scopes of the three fulfillment order families." },
   { resource: "third_party_fulfillment_orders", support: "api", note: "Fulfillment orders at third party locations; Archway has none, so it behaves as the merchant managed scope does." },
-  { resource: "cart_transforms", support: "recorded", note: "Cart transform functions." },
+  { resource: "cart_transforms", support: "api", note: "Cart transform functions." },
   { resource: "cash_tracking", support: "recorded", note: "Point of sale cash drawers." },
   { resource: "checkout_and_accounts_configurations", support: "recorded", note: "Checkout and customer account settings." },
   { resource: "checkout_branding_settings", support: "recorded", note: "Checkout branding." },
@@ -333,6 +333,7 @@ const AREA_NEEDS: AreaNeeds = {
   notification: null,
   // Installing or switching a Shopify Function (FNH2) is the merchant's. Follow-up: a Shopify-scope answer.
   function: null,
+  cart_transform: ["write_cart_transforms"],
   // Loyalty points (LOOP2) have no Shopify scope. Follow-up: a Shopify-scope answer.
   loyalty: null,
   fulfillment_service: ["write_fulfillments"],
