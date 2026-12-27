@@ -119,18 +119,18 @@ fn half_up(numerator: i128, denominator: i128) -> i128 {
 }
 
 /// Membership stays fixed through discount selection, allocation and retries. Balances change.
-/// Keep short collection scopes together. Long scopes already build a lookup per offer.
+/// Repeated collection scopes can share one mapping from collection IDs to eligible lines.
 #[derive(Default)]
 struct DiscountPools<'a> {
     cart_wide: OnceCell<EligibleLines>,
-    collections: HashMap<&'a str, Vec<usize>>,
+    collections: Option<HashMap<&'a str, Vec<usize>>>,
 }
 
 impl<'a> DiscountPools<'a> {
     const MIN_SCOPES: usize = 4;
-    const MAX_TARGETS: usize = 16;
+    const MAX_TARGETS: usize = 250;
 
-    fn new(lines: &[L], cands: &[Cand<'a>]) -> Self {
+    fn new(lines: &[L<'a>], cands: &[Cand<'a>]) -> Self {
         let mut pools = Self::default();
         let scopes = cands.iter().filter_map(|c| c.def)
             .filter(|d| d.active && d.kind != Kind::FreeShipping)
@@ -145,9 +145,16 @@ impl<'a> DiscountPools<'a> {
         if lines.len() < 16 || scopes.clone().take(Self::MIN_SCOPES).count() < Self::MIN_SCOPES {
             return pools;
         }
-        for ids in scopes {
-            for id in ids {
-                pools.collections.entry(id).or_default();
+        // Size the lookup by the smaller input. Preselect offer IDs only when that
+        // saves space over indexing every collection present in the cart.
+        let targets: usize = scopes.clone().map(Vec::len).sum();
+        let memberships: usize = lines.iter().map(|line| line.src.collection_ids.len()).sum();
+        let mut collections = HashMap::<&str, Vec<usize>>::with_capacity(targets.min(memberships));
+        if targets < memberships {
+            for ids in scopes {
+                for id in ids {
+                    collections.entry(id).or_default();
+                }
             }
         }
         for (i, line) in lines.iter().enumerate() {
@@ -155,22 +162,32 @@ impl<'a> DiscountPools<'a> {
                 continue;
             }
             for id in &line.src.collection_ids {
-                if let Some(indices) = pools.collections.get_mut(id.as_str()) {
+                let indices = if targets < memberships {
+                    collections.get_mut(id.as_str())
+                } else {
+                    Some(collections.entry(id).or_default())
+                };
+                if let Some(indices) = indices && indices.last() != Some(&i) {
                     indices.push(i);
                 }
             }
         }
+        pools.collections = Some(collections);
         pools
     }
 
     /// Overlapping targets and duplicate IDs must not duplicate allocations or change rounding order.
     fn collection_lines(&self, ids: &[String], line_count: usize) -> Option<Vec<usize>> {
-        if self.collections.is_empty() || ids.len() > Self::MAX_TARGETS {
+        let collections = self.collections.as_ref()?;
+        if ids.len() > Self::MAX_TARGETS {
             return None;
+        }
+        if collections.is_empty() {
+            return Some(Vec::new());
         }
         let mut matches = vec![false; line_count];
         for id in ids {
-            if let Some(indices) = self.collections.get(id.as_str()) {
+            if let Some(indices) = collections.get(id.as_str()) {
                 for &i in indices {
                     matches[i] = true;
                 }

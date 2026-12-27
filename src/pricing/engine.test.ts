@@ -182,7 +182,12 @@ test("collection offers share membership while buy/get units, rounding and exclu
       ],
     });
     const result = price([]);
-    assert.deepEqual(result, price(Array<string>(20).fill("unused")));
+    // The same cart can have fewer or more memberships than offer targets.
+    // With 248 extra IDs the buy and get lists have 250 targets and offer b has 251.
+    for (const size of [15, 20, 247, 248, 250]) {
+      const padding = Array.from({ length: size }, (_, i) => "unused-" + i);
+      assert.deepEqual(price(padding), result);
+    }
     assert.deepEqual(result.lines[0].allocations, []);
     assert.deepEqual(result.lines[1].allocations, []);
     assert.equal(result.lines[2].totalMinor, 0n);
