@@ -4,7 +4,8 @@
 import { createHash, randomUUIDv7 } from "node:crypto";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
-import { UserError, object, sanitizeRichText } from "../admin/input.ts";
+import { normalizeValue } from "../content/values.ts";
+import { UserError, WriteError, object, sanitizeRichText } from "../admin/input.ts";
 import type { RichTextProfile } from "../admin/sanitize.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import { TRANSLATABLE_RESOURCE_TYPES, translations } from "../db/schema.ts";
@@ -16,7 +17,46 @@ export { TRANSLATABLE_RESOURCE_TYPES };
 export type { TranslatableResourceType };
 
 /** Shopify's LocalizableContentType, for the fields Archway translates. */
-type ContentType = "SINGLE_LINE_TEXT_FIELD" | "MULTI_LINE_TEXT_FIELD" | "HTML" | "URI";
+const metafieldTypes = {
+  single_line_text_field: "SINGLE_LINE_TEXT_FIELD",
+  multi_line_text_field: "MULTI_LINE_TEXT_FIELD",
+  "list.single_line_text_field": "LIST_SINGLE_LINE_TEXT_FIELD",
+  rich_text_field: "RICH_TEXT_FIELD",
+  json: "JSON",
+  link: "LINK",
+  "list.link": "LIST_LINK",
+  url: "URL",
+  "list.url": "LIST_URL",
+} as const;
+
+type TranslatableMetafieldType = keyof typeof metafieldTypes;
+type ContentType = typeof metafieldTypes[TranslatableMetafieldType] | "HTML" | "URI";
+
+export function translatableMetafieldType(type: string): type is TranslatableMetafieldType {
+  return Object.hasOwn(metafieldTypes, type);
+}
+
+// A translation grant cannot reveal owner-private values. Require an extant public definition
+// owned by the merchant and a matching owner in this shop, even for a direct resource ID.
+const publicMetafield = sql`
+  r.type = any(${sql.param(Object.keys(metafieldTypes))}::text[])
+  and r.namespace not like 'app--%' and r.namespace not like '$app%'
+  and exists (select 1 from base.cm__metafield_definitions d where d.org_id = r.org_id
+    and d.owner_type = r.owner_type and d.namespace = r.namespace and d.key = r.key
+    and d.type = r.type and d.app_id is null and d.storefront_access)
+  and case r.owner_type
+    when 'PRODUCT' then exists (select 1 from base.cm__products o where o.org_id = r.org_id and o.id = r.owner_id)
+    when 'PRODUCTVARIANT' then exists (select 1 from base.cm__variants o where o.org_id = r.org_id and o.id = r.owner_id)
+    when 'COLLECTION' then exists (select 1 from base.cm__collections o where o.org_id = r.org_id and o.id = r.owner_id)
+    when 'PAGE' then exists (select 1 from base.cm__pages o where o.org_id = r.org_id and o.id = r.owner_id)
+    when 'BLOG' then exists (select 1 from base.cm__blogs o where o.org_id = r.org_id and o.id = r.owner_id)
+    when 'ARTICLE' then exists (select 1 from base.cm__articles o where o.org_id = r.org_id and o.id = r.owner_id)
+    when 'SHOP' then r.org_id = r.owner_id
+    else false
+  end`;
+
+const publicMetafieldType = sql<TranslatableMetafieldType | null>`(select r.type from base.cm__metafields r
+  where r.org_id = ${translations.orgId} and r.id = ${translations.resourceId} and ${publicMetafield})`;
 
 type Field = { key: string; column: string; type: ContentType; profile?: RichTextProfile };
 type Resource = {
@@ -51,7 +91,9 @@ const RESOURCES: Readonly<Record<TranslatableResourceType, Resource>> = {
     fields: [line("title", "title"), html("body_html", "content_html", "page"), html("summary_html", "excerpt", "page"), uri("handle", "handle"), ...seoFields] },
   shop_policy: { table: "cm__shop_policies", id: "md5('shop_policy:' || r.kind)::uuid", label: "r.title",
     fields: [line("title", "title"), html("body", "body_html", "page")] },
-  // Only text fields: a reference or a structured value is never translated.
+  // File references require independent target authorization and are excluded.
+  metafield: { table: "cm__metafields", id: "r.id", label: "r.namespace || '.' || r.key", fields: [line("value", "value")] },
+  // Only text fields of metaobjects are translatable.
   metaobject: { table: "cm__metaobjects", id: "r.id", label: "r.handle", fields: [],
     dynamic: `(select jsonb_object_agg(fd ->> 'key', r.fields -> (fd ->> 'key')) from base.cm__metaobject_definitions d
       cross join jsonb_array_elements(d.field_definitions) fd
@@ -86,15 +128,15 @@ export const isResourceType = (value: unknown): value is TranslatableResourceTyp
   typeof value === "string" && (TRANSLATABLE_RESOURCE_TYPES as readonly string[]).includes(value);
 
 export type ContentField = { key: string; value: string; digest: string; type: ContentType };
-type SourceResource = { legacyId?: string; resourceType: TranslatableResourceType; resourceId: string; label: string; content: ContentField[] };
+type SourceResource = { metafieldType?: TranslatableMetafieldType; legacyId?: string; resourceType: TranslatableResourceType; resourceId: string; label: string; content: ContentField[] };
 
-type SourceRow = { legacyId?: string; id: string; label: string | null; fields?: Record<string, unknown> | null } & Record<string, unknown>;
+type SourceRow = { metafieldType?: TranslatableMetafieldType; legacyId?: string; id: string; label: string | null; fields?: Record<string, unknown> | null } & Record<string, unknown>;
 
 function contentOf(spec: Resource, row: SourceRow): ContentField[] {
   const out: ContentField[] = [];
   for (const f of spec.fields) {
     const value = row[`f_${f.key}`];
-    if (typeof value === "string" && value !== "") out.push({ key: f.key, value, digest: digestOf(value), type: f.type });
+    if (typeof value === "string" && value !== "") out.push({ key: f.key, value, digest: digestOf(value), type: row.metafieldType ? metafieldTypes[row.metafieldType] : f.type });
   }
   if (spec.dynamic) {
     for (const [key, value] of Object.entries(row.fields ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
@@ -108,6 +150,7 @@ function contentOf(spec: Resource, row: SourceRow): ContentField[] {
 export async function readSources(db: Queryable, orgId: string, type: TranslatableResourceType, by: { ids: string[] } | { legacyIds: string[] } | { after: string | null; limit: number }): Promise<SourceResource[]> {
   const spec = RESOURCES[type];
   const cols = spec.fields.map((f) => `r.${f.column} as "f_${f.key}"`).concat(spec.dynamic ? [`${spec.dynamic} as fields`] : []);
+  if (type === "metafield") cols.push('r.type as "metafieldType"');
   if ("legacyIds" in by) cols.push('r.legacy_id::text as "legacyId"');
   const select = sql.raw(`select ${spec.id} as id, ${spec.label} as label${cols.length ? ", " + cols.join(", ") : ""} from base.${spec.table} r`);
   const id = sql.raw(spec.id);
@@ -120,8 +163,13 @@ export async function readSources(db: Queryable, orgId: string, type: Translatab
   } else {
     where = sql`r.org_id = ${orgId} ${by.after ? sql`and ${id} > ${by.after}::uuid` : sql``} order by 1 limit ${by.limit}`;
   }
+  if (type === "metafield") where = sql`${publicMetafield} and ${where}`;
   const result = await db.execute<SourceRow>(sql`${select} where ${where}`);
-  return result.rows.map((row) => ({ ...(row.legacyId ? { legacyId: row.legacyId } : {}), resourceType: type, resourceId: row.id, label: row.label ?? "", content: contentOf(spec, row) }));
+  return result.rows.map((row) => ({
+    ...(row.metafieldType ? { metafieldType: row.metafieldType } : {}),
+    ...(row.legacyId ? { legacyId: row.legacyId } : {}),
+    resourceType: type, resourceId: row.id, label: row.label ?? "", content: contentOf(spec, row),
+  }));
 }
 
 /** Shopify's translatableResource(resourceId).translatableContent: every translatable field with its source text and digest. Null when there is no such resource. */
@@ -139,12 +187,33 @@ const view = (row: Row, current: ReadonlyMap<string, string>): TranslationView =
   updatedAt: row.updatedAt.toISOString(),
 });
 
+// Recreating a definition can adopt an existing source without changing its digest.
+// A saved translation still has to satisfy the new type before it can be returned.
+function validMetafieldTranslation(type: TranslatableMetafieldType | null, value: string): boolean {
+  if (!type) return false;
+  try {
+    normalizeValue(type, value);
+    return true;
+  } catch (cause) {
+    if (cause instanceof WriteError) return false;
+    throw cause;
+  }
+}
+
+function translationViews(source: SourceResource, rows: Row[]): TranslationView[] {
+  const current = new Map(source.content.map((c) => [c.key, c.digest]));
+  const type = source.metafieldType;
+  const visible = type ? rows.filter((row) => validMetafieldTranslation(type, row.value)) : rows;
+  return visible.map((row) => view(row, current));
+}
+
 const sameMarket = (marketId: string | null) => (marketId ? eq(translations.marketId, marketId) : isNull(translations.marketId));
 
 /** The translations of resources in one locale, or in every locale (null): both the locale-wide rows and every market's. */
 async function readTranslations(db: Queryable, orgId: string, type: TranslatableResourceType, ids: string[], locale: string | null): Promise<Row[]> {
   if (!ids.length) return [];
   return db.select().from(translations).where(and(
+    type === "metafield" ? sql`${publicMetafieldType} is not null` : undefined,
     eq(translations.orgId, orgId), locale ? eq(translations.locale, locale) : undefined, eq(translations.resourceType, type), inArray(translations.resourceId, ids),
   )).orderBy(translations.resourceId, translations.locale, translations.key, translations.marketId);
 }
@@ -153,10 +222,9 @@ async function readTranslations(db: Queryable, orgId: string, type: Translatable
 export async function translationsByResource(db: Queryable, orgId: string, type: TranslatableResourceType, sources: SourceResource[], locale: string | null) {
   const rows = await readTranslations(db, orgId, type, sources.map((s) => s.resourceId), locale);
   const byId = Map.groupBy(rows, (r) => r.resourceId);
-  return new Map(sources.map((source) => {
-    const current = new Map(source.content.map((c) => [c.key, c.digest]));
-    return [source.resourceId, (byId.get(source.resourceId) ?? []).map((r) => view(r, current))] as const;
-  }));
+  return new Map(sources.map((source) => [
+    source.resourceId, translationViews(source, byId.get(source.resourceId) ?? []),
+  ] as const));
 }
 
 /** The resources of one type with their source fields and their translations in `locale` (every locale when null), in id order, `limit` at a time. */
@@ -260,12 +328,11 @@ async function requireResource(db: Queryable, orgId: string, type: TranslatableR
 }
 
 async function translationsOf(db: Queryable, orgId: string, source: SourceResource, locale: string, marketId: string | null): Promise<TranslationView[]> {
-  const current = new Map(source.content.map((c) => [c.key, c.digest]));
   const rows = await db.select().from(translations).where(and(
     eq(translations.orgId, orgId), eq(translations.resourceType, source.resourceType), eq(translations.resourceId, source.resourceId),
     eq(translations.locale, locale), sameMarket(marketId),
   )).orderBy(translations.key);
-  return rows.map((r) => view(r, current));
+  return translationViews(source, rows);
 }
 
 /**
@@ -285,7 +352,14 @@ export async function registerTranslations(tx: Tx, orgId: string, resourceType: 
       throw new UserError(409, `The source text of ${t.key} changed since it was read: read it again and translate the current text`, { field: `translations[${i}].translatableContentDigest`, code: "INVALID_TRANSLATABLE_CONTENT" });
     }
     const profile = profiles.get(t.key);
-    const value = profile ? sanitizeRichText(t.value, profile, `translations[${i}].value`) : t.value.trim();
+    let value = profile ? sanitizeRichText(t.value, profile, `translations[${i}].value`) : t.value.trim();
+    if (source.metafieldType) {
+      try { value = normalizeValue(source.metafieldType, value); }
+      catch (cause) {
+        if (!(cause instanceof WriteError)) throw cause;
+        throw new UserError(400, cause.message, { field: `translations[${i}].value`, code: "INVALID" });
+      }
+    }
     if (value === "") throw new UserError(400, `translations[${i}].value must not be blank: remove the translation instead`, { field: `translations[${i}].value`, code: "BLANK" });
     if (value.length > 524_288) throw new UserError(400, `translations[${i}].value is too long`, { field: `translations[${i}].value`, code: "TOO_LONG" });
     return sql`(${orgId}::uuid, ${randomUUIDv7()}::uuid, ${resourceType}, ${source.resourceId}::uuid, ${input.locale}, ${input.marketId}::uuid, ${t.key}, ${value}, ${field.digest}, false, now())`;
@@ -302,19 +376,18 @@ export async function registerTranslations(tx: Tx, orgId: string, resourceType: 
 /** translationsRemove for one resource, locale and market (cm.translation.delete). Keys with no translation are skipped. */
 export async function removeTranslations(tx: Tx, orgId: string, resourceType: TranslatableResourceType, resourceId: string, input: RemoveInput, includeRemoved = false) {
   if (!UUID.test(resourceId)) throw new UserError(404, "Resource not found", { field: "resourceId", code: "RESOURCE_NOT_FOUND" });
-  const source = includeRemoved ? await requireResource(tx, orgId, resourceType, resourceId) : null;
+  const source = includeRemoved || resourceType === "metafield" ? await requireResource(tx, orgId, resourceType, resourceId) : null;
   const removal = tx.delete(translations).where(and(
     eq(translations.orgId, orgId), eq(translations.resourceType, resourceType), eq(translations.resourceId, resourceId.toLowerCase()),
     eq(translations.locale, input.locale), sameMarket(input.marketId), inArray(translations.key, input.keys),
   ));
   const target = { resourceType, resourceId: resourceId.toLowerCase(), locale: input.locale, marketId: input.marketId };
-  if (!source) {
+  if (!source || !includeRemoved) {
     const removed = await removal.returning({ key: translations.key });
     return { ...target, removedKeys: removed.map((r) => r.key).sort() };
   }
-  const current = new Map(source.content.map((c) => [c.key, c.digest]));
   const removed = (await removal.returning()).sort((a, b) => a.key.localeCompare(b.key));
-  return { ...target, removedKeys: removed.map((r) => r.key), translations: removed.map((r) => view(r, current)) };
+  return { ...target, removedKeys: removed.map((r) => r.key), translations: translationViews(source, removed) };
 }
 
 // ---- reads for the Storefront API ----------------------------------------------------------------
@@ -328,13 +401,17 @@ export async function readOverlay(db: Queryable, orgId: string, locale: string, 
   if (!keys.length) return out;
   const types = [...new Set(keys.map((k) => k.slice(0, k.indexOf(":"))))].filter(isResourceType);
   const ids = [...new Set(keys.map((k) => k.slice(k.indexOf(":") + 1)))];
-  const rows = await db.select({ type: translations.resourceType, id: translations.resourceId, key: translations.key, value: translations.value, marketId: translations.marketId })
+  const rows = await db.select({
+    type: translations.resourceType, id: translations.resourceId, key: translations.key, value: translations.value, marketId: translations.marketId,
+    metafieldType: types.includes("metafield") ? publicMetafieldType : sql<null>`null`,
+  })
     .from(translations)
     .where(and(
       eq(translations.orgId, orgId), eq(translations.locale, locale), inArray(translations.resourceType, types), inArray(translations.resourceId, ids),
       marketId ? or(isNull(translations.marketId), eq(translations.marketId, marketId)) : isNull(translations.marketId),
     ));
   for (const r of rows) {
+    if (r.type === "metafield" && !validMetafieldTranslation(r.metafieldType, r.value)) continue;
     const k = `${r.type}:${r.id}`;
     let fields = out.get(k);
     if (!fields) out.set(k, (fields = new Map()));

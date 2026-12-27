@@ -1,7 +1,8 @@
 import { and, eq, gte, inArray, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import { UserError } from "../admin/input.ts";
 import { ordersCutoff } from "../apps/guard.ts";
-import { fulfillmentEvents, fulfillmentOrders, fulfillments, locations, orders } from "../db/schema.ts";
+import { GATE_HOLDER } from "../fulfillment/gate-holds.ts";
+import { fulfillmentHolds, fulfillmentEvents, fulfillmentOrders, fulfillments, locations, orders } from "../db/schema.ts";
 import { eventInput, type EventRow } from "../fulfillment/events.ts";
 import { rescheduleInput } from "../fulfillment/holds.ts";
 import { moveInput } from "../fulfillment/move.ts";
@@ -31,32 +32,40 @@ function foNode(ctx: AdminGraphqlCtx, order: Order, fo: Fo) {
   return fulfillmentOrderNode(ctx, order, { ...fo, id: adminGid("FulfillmentOrder", fo.legacyId), storedId: fo.id });
 }
 
+async function fulfillmentPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { includeClosed?: boolean | null }, manualOnly = false) {
+  const fo = fulfillmentOrders;
+  const scope = and(eq(fo.orgId, ctx.orgId), orderScope(ctx, fo.orderId), shipmentLocationScope(ctx, fo.locationId))!;
+  // Locations expose a derived numeric legacy ID alongside the UUID used by the foreign key.
+  const locationIds = /assigned_location_id/i.test(args.query ?? "")
+    ? await ctx.db.select({ id: locations.id }).from(locations)
+      .where(and(eq(locations.orgId, ctx.orgId), shipmentLocationScope(ctx, locations.id))) : [];
+  const search = searchInSql(args.query, (field, op, value, prefix) => {
+    switch (field) {
+      case "id": return idMatches(fo.legacyId, fo.id, value, "FulfillmentOrder", op);
+      case "assigned_location_id": return inArray(fo.locationId, locationIds
+        .filter(({ id }) => matchId(derivedLegacyId(id), id, value, "Location", op)).map(row => row.id));
+      case "status": return textMatches(fo.status, value, prefix, true);
+      case "updated_at": return dateMatches(fo.updatedAt, op, value);
+    }
+  }, (value, prefix) => or(textMatches(fo.status, value, prefix), textMatches(fo.requestStatus, value, prefix), idMatches(fo.legacyId, fo.id, value, "FulfillmentOrder")));
+  const manual = manualOnly ? sql`exists (select 1 from ${fulfillmentHolds} where ${fulfillmentHolds.orgId} = ${fo.orgId}
+    and ${fulfillmentHolds.fulfillmentOrderId} = ${fo.id} and ${fulfillmentHolds.releasedAt} is null
+    and ${fulfillmentHolds.heldBy} <> ${GATE_HOLDER})` : undefined;
+  const filter = and(manual, args.includeClosed ? undefined : notInArray(fo.status, ["closed", "cancelled"]), search);
+  const sort: PageSort = { columns: args.sortKey === "UPDATED_AT" ? [fo.updatedAt, fo.legacyId] : [fo.legacyId] };
+  const page = await paginateInSql(ctx.db, fo, "FulfillmentOrder", scope, filter, sort, args, row => row);
+  const ids = [...new Set(page.nodes.map(row => row.orderId))];
+  const parents = ids.length ? await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), inArray(orders.id, ids))) : [];
+  const byId = new Map(parents.map(order => [order.id, order]));
+  const edges = page.edges.map(({ cursor, node }) => ({ cursor, node: foNode(ctx, byId.get(node.orderId)!, node) }));
+  return { edges, nodes: edges.map(edge => edge.node), pageInfo: page.pageInfo };
+}
+
 export const shipmentQueryResolvers = {
-  fulfillmentOrders: async (_parent: unknown, args: SearchPageArgs & { includeClosed?: boolean | null }, ctx: AdminGraphqlCtx) => {
-    const fo = fulfillmentOrders;
-    const scope = and(eq(fo.orgId, ctx.orgId), orderScope(ctx, fo.orderId), shipmentLocationScope(ctx, fo.locationId))!;
-    // Locations expose a derived numeric legacy ID alongside the UUID used by the foreign key.
-    const locationIds = /assigned_location_id/i.test(args.query ?? "")
-      ? await ctx.db.select({ id: locations.id }).from(locations)
-        .where(and(eq(locations.orgId, ctx.orgId), shipmentLocationScope(ctx, locations.id))) : [];
-    const search = searchInSql(args.query, (field, op, value, prefix) => {
-      switch (field) {
-        case "id": return idMatches(fo.legacyId, fo.id, value, "FulfillmentOrder", op);
-        case "assigned_location_id": return inArray(fo.locationId, locationIds
-          .filter(({ id }) => matchId(derivedLegacyId(id), id, value, "Location", op)).map(row => row.id));
-        case "status": return textMatches(fo.status, value, prefix, true);
-        case "updated_at": return dateMatches(fo.updatedAt, op, value);
-      }
-    }, (value, prefix) => or(textMatches(fo.status, value, prefix), textMatches(fo.requestStatus, value, prefix), idMatches(fo.legacyId, fo.id, value, "FulfillmentOrder")));
-    const filter = and(scope, args.includeClosed ? undefined : notInArray(fo.status, ["closed", "cancelled"]), search);
-    const sort: PageSort = { columns: args.sortKey === "UPDATED_AT" ? [fo.updatedAt, fo.legacyId] : [fo.legacyId] };
-    const page = await paginateInSql(ctx.db, fo, "FulfillmentOrder", scope, filter, sort, args, row => row);
-    const ids = [...new Set(page.nodes.map(row => row.orderId))];
-    const parents = ids.length ? await ctx.db.select().from(orders).where(and(eq(orders.orgId, ctx.orgId), inArray(orders.id, ids))) : [];
-    const byId = new Map(parents.map(order => [order.id, order]));
-    const edges = page.edges.map(({ cursor, node }) => ({ cursor, node: foNode(ctx, byId.get(node.orderId)!, node) }));
-    return { edges, nodes: edges.map(edge => edge.node), pageInfo: page.pageInfo };
-  },
+  fulfillmentOrders: (_parent: unknown, args: SearchPageArgs & { includeClosed?: boolean | null }, ctx: AdminGraphqlCtx) =>
+    fulfillmentPage(ctx, args),
+  manualHoldsFulfillmentOrders: (_parent: unknown, args: SearchPageArgs, ctx: AdminGraphqlCtx) =>
+    fulfillmentPage(ctx, args, true),
 };
 
 function eventNode(event: EventRow) {

@@ -48,7 +48,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "delivery_promises", support: "recorded", note: "Delivery promises." },
   { resource: "discounts", support: "api", note: "Basic automatic and code discounts, redeem codes and discount webhooks." },
   { resource: "draft_orders", support: "api", note: "Draft orders." },
-  { resource: "files", support: "recorded", note: "Files." },
+  { resource: "files", support: "api", note: "Files." },
   { resource: "fulfillment_constraint_rules", support: "recorded", note: "Fulfillment constraint rules." },
   { resource: "fulfillments", support: "api", note: "Fulfillment services: an app registers, changes and removes a fulfillment service and its location (fulfillmentServiceCreate)." },
   { resource: "gift_card_transactions", support: "recorded", note: "Gift card credits and debits." },

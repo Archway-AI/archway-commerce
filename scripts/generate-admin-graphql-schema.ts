@@ -11,6 +11,7 @@ import { metafieldDefinitionFields, metafieldDefinitionInputs } from "./metafiel
 import { automaticFields, automaticInputs } from "./automatic-discounts-contract.ts";
 import { purchaseFields } from "./purchase-orders-contract.ts";
 import { publicationFields, publicationInputs } from "./publications-contract.ts";
+import { abandonedFields } from "./abandoned-checkouts-contract.ts";
 import { marketFields, marketInputs } from "./markets-contract.ts";
 import { offerFields, offerInputs } from "./offers-contract.ts";
 import { transferFields, transferInputs } from "./inventory-transfers-contract.ts";
@@ -34,6 +35,7 @@ const DEFAULT_OUTPUT = new URL("../src/admin-graphql/schema.graphql", import.met
 /** Explicit field allowlists for root and domain types. Connection, Edge, Input, Enum, Scalar and small value types keep their fields. */
 export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ...automaticFields,
+  ...abandonedFields,
   ...purchaseFields,
   ...publicationFields,
   ...marketFields,
@@ -49,6 +51,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Menu: ["createdAt", "handle", "id", "isDefault", "items", "title", "translations"],
   ShopPolicy: ["id", "body", "createdAt", "title", "translations", "updatedAt", "url", "type"],
   QueryRoot: [
+    ...abandonedFields.QueryRoot,
+    "files",
     "automaticDiscountSavedSearches", "codeDiscountSavedSearches", "collectionSavedSearches", "discountRedeemCodeSavedSearches",
     "draftOrderSavedSearches", "fileSavedSearches", "orderSavedSearches", "productSavedSearches", "urlRedirectSavedSearches",
     ...automaticFields.QueryRoot,
@@ -68,8 +72,9 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "draftOrderAvailableDeliveryOptions", "draftOrder", "draftOrders", "draftOrdersCount", "menu", "menus", "urlRedirect", "urlRedirects", "urlRedirectsCount",
     "productTags", "productTypes", "productVendors",
     "publicApiVersions", "shop", "products", "product", "productByHandle", "collections", "collection",
-    "deliveryProfile", "deliveryProfiles",
+    "deliveryProfile", "deliveryProfiles", "locationsAvailableForDeliveryProfilesConnection",
     "job", "productVariant", "productVariants", "productVariantsCount", "productsCount", "collectionsCount",
+    "domain", "manualHoldsFulfillmentOrders", "pendingOrdersCount",
     "orders", "order", "ordersCount", "customers", "customer", "customersCount", "locationsCount",
     "metaobject", "metaobjectByHandle", "metaobjects", "metaobjectDefinition", "metaobjectDefinitionByType", "metaobjectDefinitions",
     "shopLocales", "translatableResourcesByIds", "translatableResource",
@@ -93,7 +98,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "fulfillmentService", "assignedFulfillmentOrders",
   ],
   Metaobject: ["id", "type", "handle", "createdAt", "updatedAt", "displayName", "field", "fields", "values", "capabilities"],
-  MetaobjectField: ["key", "type", "value", "jsonValue"],
+  MetaobjectField: ["thumbnail", "definition", "reference", "references", "key", "type", "value", "jsonValue"],
   MetaobjectCapabilityData: ["publishable"],
   MetaobjectDefinition: [
     "id", "name", "type", "description", "displayNameKey", "createdAt", "updatedAt", "fieldDefinitions", "capabilities", "access", "metaobjectsCount",
@@ -107,6 +112,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   TranslatableResource: ["resourceId", "translatableContent", "translations"],
   Translation: ["key", "locale", "market", "outdated", "updatedAt", "value"],
   Mutation: [
+    "fileCreate", "fileUpdate", "fileDelete",
     "urlRedirectBulkDeleteAll", "urlRedirectBulkDeleteByIds", "urlRedirectBulkDeleteBySavedSearch", "urlRedirectBulkDeleteBySearch",
     "savedSearchCreate", "savedSearchUpdate", "savedSearchDelete",
     ...automaticFields.Mutation,
@@ -177,6 +183,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   WebhookEventBridgeEndpoint: ["arn"],
   WebhookPubSubEndpoint: ["pubSubProject", "pubSubTopic"],
   Shop: [
+    "metafield", "metafields",
     "shopPolicies",
     "id", "name", "email", "contactEmail", "myshopifyDomain", "primaryDomain", "url",
     "currencyCode", "currencyFormats", "ianaTimezone", "billingAddress", "description",
@@ -187,7 +194,9 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "address1", "address2", "city", "company", "country", "countryCodeV2",
     "formatted", "phone", "province", "provinceCode", "zip",
   ],
+  ProductCompareAtPriceRange: ["minVariantCompareAtPrice", "maxVariantCompareAtPrice"],
   Product: [
+    "metafields", "combinedListingRole", "defaultCursor", "inCollection", "mediaCount", "compareAtPriceRange", "hasVariantsThatRequiresComponents", "productParents", "hasOutOfStockVariants", "translations",
     ...publicationFields.Publishable,
     "sellingPlanGroups", "sellingPlanGroupsCount",
     "id", "legacyResourceId", "handle", "title", "description", "descriptionHtml",
@@ -211,19 +220,22 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ProductOptionValue: ["id", "name", "hasVariants"],
   ProductVariantBarcode: ["value"],
   ProductVariant: [
+    "metafields", "defaultCursor", "translations", "sellableOnlineQuantity", "requiresComponents", "productParents",
     "barcodes", "sellingPlanGroups", "sellingPlanGroupsCount",
     "id", "legacyResourceId", "title", "displayName", "sku", "barcode", "price", "compareAtPrice",
     "position", "taxable", "inventoryPolicy", "inventoryQuantity", "availableForSale",
     "selectedOptions", "inventoryItem", "image", "media", "product", "createdAt", "updatedAt", "metafield",
   ],
   Media: ["id", "alt", "mediaContentType", "status", "preview", "createdAt", "mediaErrors", "mediaWarnings"],
-  MediaImage: ["id", "alt", "mediaContentType", "status", "image", "preview", "mimeType", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
-  Video: ["id", "alt", "mediaContentType", "status", "preview", "sources", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
-  ExternalVideo: ["id", "alt", "mediaContentType", "status", "preview", "embedUrl", "originUrl", "host", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
-  Model3d: ["id", "alt", "mediaContentType", "status", "preview", "sources", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
+  MediaImage: ["originalSource", "fileErrors", "fileStatus", "id", "alt", "mediaContentType", "status", "image", "preview", "mimeType", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
+  Video: ["filename", "originalSource", "fileErrors", "fileStatus", "id", "alt", "mediaContentType", "status", "preview", "sources", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
+  ExternalVideo: ["fileErrors", "fileStatus", "id", "alt", "mediaContentType", "status", "preview", "embedUrl", "originUrl", "host", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
+  Model3d: ["fileErrors", "fileStatus", "filename", "originalSource", "id", "alt", "mediaContentType", "status", "preview", "sources", "createdAt", "updatedAt", "mediaErrors", "mediaWarnings"],
   Image: ["id", "url", "originalSrc", "src", "altText", "width", "height", "createdAt"],
   MediaPreviewImage: ["image", "status"],
   Collection: [
+    "translations", "createdAt", "hasProduct",
+    "metafields",
     ...publicationFields.Publishable,
     "id", "legacyResourceId", "handle", "title", "description", "descriptionHtml",
     "sortOrder", "updatedAt", "image", "seo", "ruleSet", "products", "productsCount", "metafield",
@@ -231,6 +243,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   CollectionRuleSet: ["appliedDisjunctively", "rules"],
   CollectionRule: ["column", "relation", "condition"],
   Order: [
+    "metafields",
     ...returnFields.Order, "canMarkAsPaid",
     "id", "legacyResourceId", "name", "email", "phone", "note", "tags", "currencyCode", "cartToken", "checkoutToken", "metafield",
     // Include order amounts in both the market and shop currencies, plus order risk.
@@ -276,6 +289,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ShippingLine: ["id", "title"],
   OrderAdjustment: ["id", "createdAt", "amountSet", "taxAmountSet", "reason"],
   Customer: [
+    "metafield", "metafields",
     "id", "legacyResourceId", "firstName", "lastName", "displayName",
     "defaultEmailAddress", "defaultPhoneNumber", "email", "phone", "note", "tags",
     "taxExempt", "taxExemptions", "verifiedEmail", "state", "createdAt", "updatedAt",
@@ -315,7 +329,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   DiscountRedeemCodeBulkCreation: ["id", "createdAt", "done", "codesCount", "importedCount", "failedCount", "codes", "discountCode"],
   DiscountRedeemCodeBulkCreationCode: ["code", "discountRedeemCode", "errors"],
   DiscountCombinesWith: ["orderDiscounts", "productDiscounts", "shippingDiscounts"],
-  Metafield: ["id", "definition", "namespace", "key", "type", "value", "ownerType", "legacyResourceId", "compareDigest", "createdAt", "updatedAt", "sizeInBytes", "jsonValue"],
+  Metafield: ["id", "definition", "owner", "reference", "references", "translatable", "translations", "namespace", "key", "type", "value", "ownerType", "legacyResourceId", "compareDigest", "createdAt", "updatedAt", "sizeInBytes", "jsonValue"],
   // Contracts retain the agreed unit price. There are no scheduled price changes on native lines.
   SubscriptionContract: [
     "app",
@@ -367,6 +381,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
 };
 
 const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
+  MetafieldReference: ["Product", "ProductVariant", "Collection", "Article", "Page", "MediaImage", "Video", "GenericFile", "Metaobject"],
   DeliveryRateProvider: ["DeliveryRateDefinition"],
   DiscountItems: ["AllDiscountItems", "DiscountCollections", "DiscountProducts"],
   Discount: [
@@ -391,6 +406,7 @@ const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
 
 /** Concrete types that must be kept whenever their interface (Media) is reachable. */
 const EXTRA_INTERFACE_IMPLEMENTORS: Record<string, readonly string[]> = {
+  File: ["MediaImage", "Video", "GenericFile", "ExternalVideo", "Model3d"],
   Publishable: ["Product", "Collection"],
   SegmentFilter: ["SegmentAssociationFilter", "SegmentEnumFilter", "SegmentFloatFilter", "SegmentIntegerFilter", "SegmentBooleanFilter", "SegmentDateFilter", "SegmentEventFilter", "SegmentStringFilter"],
   MarketRegion: ["MarketRegionCountry"],

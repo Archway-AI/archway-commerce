@@ -10,6 +10,7 @@ import { gid, iso, parseGid } from "../format.ts";
 import { tickBatch } from "../catalog/loaders.ts";
 import { catalog, listConnection, loadVariantNodes, policyNode } from "../catalog/resolvers.ts";
 import * as tr from "../translations/storefront.ts";
+import { translatableMetafieldType } from "../translations/store.ts";
 import type { PageArgs } from "../catalog/resolvers.ts";
 import { definitionKey, displayName, readFiles, readMetafieldDefinitions, readMetafieldRows, readMetaobjects } from "./data.ts";
 import type { FileRow, MetafieldDefinition, MetaobjectDefinition, MetaobjectRow } from "./data.ts";
@@ -140,8 +141,11 @@ async function metafieldOf(ctx: Ctx, owner: Owner, ownerId: string, parent: obje
   if (!def?.storefrontAccess) return null;
   const row = (await state(ctx).rows(`${owner}|${ownerId}`))?.find((r) => r.namespace === namespace && r.key === key);
   if (!row) return null;
+  const value = ctx.language && translatableMetafieldType(row.type) && def.appId === null && def.type === row.type
+    ? await tr.text(ctx, "metafield", row.id, "value", row.value)
+    : row.value;
   return {
-    __typename: "Metafield", id: gid("Metafield", row.legacyId), namespace: row.namespace, key: row.key, type: row.type, value: row.value, description: def.description,
+    __typename: "Metafield", id: gid("Metafield", row.legacyId), namespace: row.namespace, key: row.key, type: row.type, value, description: def.description,
     list: row.type.startsWith("list."), createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt), parentResource: parent,
   };
 }

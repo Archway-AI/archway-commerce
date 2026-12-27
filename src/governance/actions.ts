@@ -147,6 +147,7 @@ const coreActions = {
   "cm.metaobject.create": { movesMoney: false },
   "cm.metaobject.update": { movesMoney: false },
   "cm.metaobject.upsert": { movesMoney: false },
+  "cm.file.batch": { movesMoney: false },
   "cm.file.create": { movesMoney: false },
   "cm.brand.set": { movesMoney: false },
   "cm.collection.set_rules": { movesMoney: false },

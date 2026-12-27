@@ -13,7 +13,7 @@ const fields = `id createdAt name handle status type
   conditions { conditionTypes regionsCondition { applicationLevel regions(first: 50) {
     nodes { id name ... on MarketRegionCountry { code } } pageInfo { hasNextPage }
   } } }
-  currencySettings { baseCurrency { currencyCode manualRate rateUpdatedAt } localCurrencies roundingEnabled }
+  currencySettings { baseCurrency { createdAt enabled currencyCode manualRate rateUpdatedAt } localCurrencies roundingEnabled }
   priceInclusions { inclusiveTaxPricingStrategy }`;
 const errors = "userErrors { field code message }";
 const create = `mutation($input:MarketCreateInput!) { result:marketCreate(input:$input) { market { ${fields} } ${errors} } }`;
@@ -91,12 +91,15 @@ describe("Admin regional markets", () => {
     } });
     const { id, status, currencySettings } = draft.market;
     assert.equal(status, "DRAFT");
+    assert.equal(currencySettings.baseCurrency.createdAt, draft.market.createdAt);
+    assert.equal(currencySettings.baseCurrency.enabled, false);
     assert.equal(currencySettings.baseCurrency.manualRate, "0.85");
     assert.ok(currencySettings.baseCurrency.rateUpdatedAt);
     assert.equal((await ok(resolved, { code: "FR" })).currencyCode, "USD");
     const active = await ok(update, { id, input: {
       status: "ACTIVE", conditions: { conditionsToAdd: countries("DE"), conditionsToDelete: countries("IT") },
     } });
+    assert.equal(active.market.currencySettings.baseCurrency.enabled, true);
     assert.deepEqual(active.market.conditions.regionsCondition.regions.nodes.map((r: Json) => r.code), ["DE", "FR"]);
     assert.deepEqual(await ok(resolved, { code: "DE" }), { currencyCode: "EUR", priceInclusivity: { taxesIncluded: true } });
     assert.equal((await ok(resolved, { code: "IT" })).currencyCode, "USD");

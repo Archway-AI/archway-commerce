@@ -77,14 +77,15 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   DeliveryCountry: SHIPPING, DeliveryCountryCodeOrRestOfWorld: SHIPPING, DeliveryProvince: SHIPPING,
   DeliveryMethodDefinition: SHIPPING, DeliveryMethodDefinitionCounts: SHIPPING, DeliveryCondition: SHIPPING, DeliveryRateDefinition: SHIPPING,
   ProductDeleteOperation: PRODUCTS, ProductDuplicateOperation: PRODUCTS,
-  Product: PRODUCTS, ProductVariant: PRODUCTS, ProductOption: PRODUCTS, ProductOptionValue: PRODUCTS, ProductPriceRangeV2: PRODUCTS,
+  Product: PRODUCTS, ProductVariant: PRODUCTS, ProductOption: PRODUCTS, ProductOptionValue: PRODUCTS, ProductPriceRangeV2: PRODUCTS, ProductCompareAtPriceRange: PRODUCTS,
   Collection: PRODUCTS, CollectionRuleSet: PRODUCTS, CollectionRule: PRODUCTS,
-  Metafield: PRODUCTS,
-  MediaImage: PRODUCTS, Video: PRODUCTS, ExternalVideo: PRODUCTS, Model3d: PRODUCTS, Model3dSource: PRODUCTS, VideoSource: PRODUCTS,
+  Metafield: OPEN, GenericFile: ["read_files"], FileError: OPEN, FilesUserError: OPEN,
+  MediaImageOriginalSource: OPEN, MetaobjectThumbnail: OPEN, MediaImage: PRODUCTS, Video: PRODUCTS, ExternalVideo: PRODUCTS, Model3d: PRODUCTS, Model3dSource: PRODUCTS, VideoSource: PRODUCTS,
   MediaPreviewImage: PRODUCTS, MediaError: PRODUCTS, MediaWarning: PRODUCTS,
   // customers
   Customer: CUSTOMERS, CustomerEmailAddress: CUSTOMERS, CustomerPhoneNumber: CUSTOMERS, CustomerEmailMarketingConsentState: CUSTOMERS,
   // orders
+  AbandonedCheckout: ORDERS, AbandonedCheckoutLineItem: ORDERS, AbandonedCheckoutLineItemComponent: ORDERS,
   Order: ORDERS, LineItem: ORDERS, LineItemGroup: ORDERS, OrderTransaction: ORDERS, Refund: ORDERS, RefundLineItem: ORDERS, RefundShippingLine: ORDERS, ShippingLine: ORDERS, OrderAdjustment: ORDERS,
   ReturnPolicyProfile: ["read_legal_policies"], ReturnPoliciesReturnRules: ["read_legal_policies"],
   CalculatedOrder: ORDER_EDITS, CalculatedLineItem: ORDER_EDITS, CalculatedShippingLine: ORDER_EDITS,
@@ -182,6 +183,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   metafieldDefinitionPin: OPEN, metafieldDefinitionUnpin: OPEN, metafieldsDelete: OPEN,
   locationAdd: ["write_locations"], locationEdit: ["write_locations"], locationActivate: ["write_locations"], locationDeactivate: ["write_locations"],
   shopPolicyUpdate: ["write_legal_policies"],
+  fileCreate: ["write_files"], fileDelete: ["write_files"], fileUpdate: ["write_files"],
   savedSearchCreate: OPEN, savedSearchUpdate: OPEN, savedSearchDelete: OPEN,
   segmentCreate: ["write_customers"], segmentDelete: ["write_customers"], segmentUpdate: ["write_customers"],
   collectionDelete: ["write_products"], giftCardUpdate: ["write_gift_cards"], giftCardDeactivate: ["write_gift_cards"],
@@ -310,10 +312,14 @@ function missingMetafieldScope(scopes: ReadonlySet<string>, inputs: unknown): re
   return undefined;
 }
 
+/** Location inventory access alone does not grant access to location metafields. */
+export const metafieldReadScopes = (owner: string) => owner === "Location" ? ["read_locations"] : TYPE_NEEDS[owner];
+
 /** The scopes a node(id) read needs, by the type of the id. */
 const needOfGid = (id: unknown): readonly string[] => {
   const parsed = typeof id === "string" ? parseAdminGid(id) : null;
   if (!parsed) return OPEN;
+  if (["MediaImage", "Video"].includes(parsed.type)) return ["read_files", "read_products"];
   return parsed.type in TYPE_NEEDS ? TYPE_NEEDS[parsed.type] : OPEN;
 };
 
@@ -334,7 +340,9 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
   if (typeName === "Mutation") return MUTATION_NEEDS[field.name] ?? ["__unlisted_mutation__"];
   // A location snapshot belongs to the purchasing document. Its nested location has its own grants.
   if (typeName === "InventoryPurchaseOrder" && field.name === "destination") return ["read_inventory_purchase_orders"];
-  // The owner field already checked access to this connection. Rechecking its wrappers would require product access on content.
+  // Both the file library and the product catalog can return media. The parent checked the corresponding grant.
+  if ((typeName === "MediaImage" || typeName === "Video") && ["sources", "originalSource", "preview", "mediaErrors", "mediaWarnings"].includes(field.name)) return OPEN;
+  // The owner field already checked access to this connection.
   if ((typeName === "MetafieldConnection" && field.name === "nodes") || (typeName === "MetafieldEdge" && field.name === "node")) return OPEN;
   if ((typeName === "Product" || typeName === "Collection" || typeName === "Publishable") &&
       ["publishedOnPublication", "availablePublicationsCount", "resourcePublicationsCount", "unpublishedPublications"].includes(field.name)) return PUBLICATIONS;
@@ -357,13 +365,15 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
       case "urlRedirectsCount": return NAVIGATION;
       case "productSavedSearches": case "collectionSavedSearches": return PRODUCTS;
       case "orderSavedSearches": return ORDERS;
+      case "files":
       case "fileSavedSearches": return ["read_files"];
       case "automaticDiscountSavedSearches": case "codeDiscountSavedSearches": case "discountRedeemCodeSavedSearches": return DISCOUNTS;
       case "urlRedirectSavedSearches": return NAVIGATION;
       case "draftOrderSavedSearches":
       case "draftOrdersCount": return DRAFT_ORDERS;
       case "productsCount": case "productVariantsCount": case "collectionsCount": return PRODUCTS;
-      case "ordersCount": return ORDERS;
+      case "pendingOrdersCount": case "abandonedCheckoutsCount": case "ordersCount": return ORDERS;
+      case "locationsAvailableForDeliveryProfilesConnection": return ["read_locations", "read_shipping"];
       case "customersCount": return CUSTOMERS;
       case "locationsCount": return LOCATIONS;
     }
@@ -374,9 +384,10 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
   if (isObjectType(returned) && /Connection$/.test(returned.name)) returned = getNamedType(returned.getFields().nodes?.type ?? returned);
   // An order's metafield follows order access. The personal-data guard also requires customer access.
   // metafieldsSet's payload holds only what the caller just wrote, each owner of which METAFIELD_WRITERS already checked.
-  const need = typeName === "Order" && field.name === "metafield" ? ORDERS
+  const need = (field.name === "metafield" || field.name === "metafields") && ["Product", "ProductVariant", "Collection"].includes(typeName) ? PRODUCTS
+    : typeName === "Order" && (field.name === "metafield" || field.name === "metafields") ? ORDERS
     : typeName === "MetafieldDefinition" && field.name === "metafields" ? OPEN
-    : typeName === "Location" && (field.name === "metafield" || field.name === "metafields") ? ["read_locations"]
+    : typeName === "Location" && (field.name === "metafield" || field.name === "metafields") ? metafieldReadScopes(typeName)
     : TYPE_NEEDS[typeName] === CONTENT && (field.name === "metafield" || field.name === "metafields") ? CONTENT
     : typeName === "MetafieldsSetPayload" && field.name === "metafields" ? OPEN
     : TYPE_NEEDS[returned.name] ?? OPEN;
@@ -399,6 +410,9 @@ export function installScopeGuard(schema: GraphQLSchema, defaultResolver: Resolv
         const scopes = ctx?.credential?.app?.scopes;
         if (!scopes) return inner(source, args, ctx, info);
         if (need.length && !satisfies(scopes, need)) throw accessDenied(field.name, need);
+        if (type.name === "QueryRoot" && field.name === "manualHoldsFulfillmentOrders" && !satisfies(scopes, ORDERS)) {
+          throw accessDenied(field.name, ORDERS);
+        }
         if (type.name === "Mutation" && field.name === "draftOrderCreateFromOrder" && !satisfies(scopes, ["write_orders"])) {
           throw accessDenied(field.name, ["write_orders"]);
         }

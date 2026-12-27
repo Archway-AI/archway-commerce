@@ -5,7 +5,7 @@ export const marketFields = {
   MarketConditions: ["conditionTypes", "regionsCondition"],
   MarketRegion: ["id", "name"],
   MarketRegionCountry: ["id", "name", "code"],
-  CurrencySetting: ["currencyCode", "currencyName", "manualRate", "rateUpdatedAt"],
+  CurrencySetting: ["createdAt", "enabled", "currencyCode", "currencyName", "manualRate", "rateUpdatedAt"],
   MarketPriceInclusions: ["inclusiveTaxPricingStrategy"],
   MarketsResolvedValues: ["currencyCode", "priceInclusivity"],
   ResolvedPriceInclusivity: ["taxesIncluded"],

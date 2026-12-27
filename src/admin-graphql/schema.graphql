@@ -7,6 +7,86 @@ directive @idempotent(key: String!) on FIELD
 
 scalar ARN
 
+type AbandonedCheckout implements Node {
+  completedAt: DateTime
+  createdAt: DateTime!
+  customAttributes: [Attribute!]!
+  customer: Customer
+  defaultCursor: String!
+  discountCodes: [String!]!
+  id: ID!
+  lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): AbandonedCheckoutLineItemConnection!
+  name: String!
+  note: String!
+  shippingAddress: MailingAddress
+  subtotalPriceSet: MoneyBag!
+  taxesIncluded: Boolean!
+  totalDiscountSet: MoneyBag!
+  totalDutiesSet: MoneyBag
+  totalLineItemsPriceSet: MoneyBag!
+  totalPriceSet: MoneyBag!
+  totalTaxSet: MoneyBag
+  updatedAt: DateTime!
+}
+
+type AbandonedCheckoutConnection {
+  edges: [AbandonedCheckoutEdge!]!
+  nodes: [AbandonedCheckout!]!
+  pageInfo: PageInfo!
+}
+
+type AbandonedCheckoutEdge {
+  cursor: String!
+  node: AbandonedCheckout!
+}
+
+type AbandonedCheckoutLineItem implements Node {
+  components: [AbandonedCheckoutLineItemComponent!]
+  customAttributes: [Attribute!]!
+  discountedTotalPriceSet: MoneyBag!
+  discountedTotalPriceWithCodeDiscount: MoneyBag!
+  discountedUnitPriceSet: MoneyBag!
+  discountedUnitPriceWithCodeDiscount: MoneyBag!
+  id: ID!
+  image: Image
+  originalTotalPriceSet: MoneyBag!
+  originalUnitPriceSet: MoneyBag!
+  product: Product
+  quantity: Int!
+  sku: String
+  title: String
+  variant: ProductVariant
+  variantTitle: String
+}
+
+type AbandonedCheckoutLineItemComponent {
+  id: ID!
+  image: Image
+  quantity: Int!
+  title: String!
+  variantTitle: String
+}
+
+type AbandonedCheckoutLineItemConnection {
+  edges: [AbandonedCheckoutLineItemEdge!]!
+  nodes: [AbandonedCheckoutLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type AbandonedCheckoutLineItemEdge {
+  cursor: String!
+  node: AbandonedCheckoutLineItem!
+}
+
+enum AbandonedCheckoutSortKeys {
+  CHECKOUT_ID
+  CREATED_AT
+  CUSTOMER_NAME
+  ID
+  RELEVANCE
+  TOTAL_PRICE
+}
+
 type AccessScope {
   description: String!
   handle: String!
@@ -60,7 +140,7 @@ type AppUninstallPayload {
   userErrors: [AppUninstallAppUninstallError!]!
 }
 
-type Article implements Node {
+type Article implements HasMetafields & Node {
   author: ArticleAuthor
   blog: Blog!
   body: HTML!
@@ -284,7 +364,7 @@ enum BillingAttemptUserErrorCode {
   PROCESSING_FAILED
 }
 
-type Blog implements Node {
+type Blog implements HasMetafields & Node {
   articles(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ArticleConnection!
   articlesCount(limit: Int = 10000): Count
   createdAt: DateTime!
@@ -700,15 +780,18 @@ enum ChannelUpdateUserErrorCode {
   GOVERNANCE_DENIED
 }
 
-type Collection implements Node & Publishable {
+type Collection implements HasMetafields & Node & Publishable {
   availablePublicationsCount: Count
+  createdAt: DateTime!
   description(truncateAt: Int): String!
   descriptionHtml: HTML!
   handle: String!
+  hasProduct(id: ID!): Boolean!
   id: ID!
   image: Image
   legacyResourceId: UnsignedInt64!
   metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
   products(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductCollectionSortKeys = COLLECTION_DEFAULT): ProductConnection!
   productsCount: Count
   publishedOnPublication(publicationId: ID!): Boolean!
@@ -717,6 +800,7 @@ type Collection implements Node & Publishable {
   seo: SEO!
   sortOrder: CollectionSortOrder!
   title: String!
+  translations(locale: String!, marketId: ID): [Translation!]!
   unpublishedPublications(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): PublicationConnection!
   updatedAt: DateTime!
 }
@@ -1943,8 +2027,10 @@ type CurrencyFormats {
 }
 
 type CurrencySetting {
+  createdAt: DateTime!
   currencyCode: CurrencyCode!
   currencyName: String!
+  enabled: Boolean!
   manualRate: Decimal
   rateUpdatedAt: DateTime
 }
@@ -1957,7 +2043,7 @@ input CustomShippingPackageInput {
   type: ShippingPackageType
 }
 
-type Customer implements Node {
+type Customer implements HasMetafields & Node {
   addresses(first: Int): [MailingAddress!]! @deprecated
   addressesV2(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MailingAddressConnection!
   amountSpent: MoneyV2!
@@ -1972,6 +2058,8 @@ type Customer implements Node {
   id: ID!
   lastName: String
   legacyResourceId: UnsignedInt64!
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
   note: String
   numberOfOrders: UnsignedInt64!
   orders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: OrderSortKeys = ID, query: String): OrderConnection!
@@ -3381,10 +3469,12 @@ input EmailInput {
   customMessage: String
 }
 
-type ExternalVideo implements Media & Node {
+type ExternalVideo implements File & Media & Node {
   alt: String
   createdAt: DateTime!
   embedUrl: URL!
+  fileErrors: [FileError!]!
+  fileStatus: FileStatus!
   host: MediaHost!
   id: ID!
   mediaContentType: MediaContentType!
@@ -3394,6 +3484,170 @@ type ExternalVideo implements Media & Node {
   preview: MediaPreviewImage
   status: MediaStatus!
   updatedAt: DateTime!
+}
+
+interface File {
+  alt: String
+  createdAt: DateTime!
+  fileErrors: [FileError!]!
+  fileStatus: FileStatus!
+  id: ID!
+  preview: MediaPreviewImage
+  updatedAt: DateTime!
+}
+
+type FileConnection {
+  edges: [FileEdge!]!
+  nodes: [File!]!
+  pageInfo: PageInfo!
+}
+
+enum FileContentType {
+  IMAGE
+  FILE
+  VIDEO
+  EXTERNAL_VIDEO
+  MODEL_3D
+}
+
+input FileCreateInput {
+  filename: String
+  contentType: FileContentType
+  alt: String
+  duplicateResolutionMode: FileCreateInputDuplicateResolutionMode = APPEND_UUID
+  originalSource: String!
+}
+
+enum FileCreateInputDuplicateResolutionMode {
+  APPEND_UUID
+  RAISE_ERROR
+  REPLACE
+}
+
+type FileCreatePayload {
+  files: [File!]
+  userErrors: [FilesUserError!]!
+}
+
+type FileDeletePayload {
+  deletedFileIds: [ID!]
+  userErrors: [FilesUserError!]!
+}
+
+type FileEdge {
+  cursor: String!
+  node: File!
+}
+
+type FileError {
+  code: FileErrorCode!
+  details: String
+  message: String!
+}
+
+enum FileErrorCode {
+  UNKNOWN
+  INVALID_SIGNED_URL
+  IMAGE_DOWNLOAD_FAILURE
+  IMAGE_PROCESSING_FAILURE
+  MEDIA_TIMEOUT_ERROR
+  EXTERNAL_VIDEO_NOT_FOUND
+  EXTERNAL_VIDEO_UNLISTED
+  EXTERNAL_VIDEO_INVALID_ASPECT_RATIO
+  EXTERNAL_VIDEO_EMBED_DISABLED
+  EXTERNAL_VIDEO_EMBED_NOT_FOUND_OR_TRANSCODING
+  GENERIC_FILE_DOWNLOAD_FAILURE
+  GENERIC_FILE_INVALID_SIZE
+  VIDEO_METADATA_READ_ERROR
+  VIDEO_INVALID_FILETYPE_ERROR
+  VIDEO_MIN_WIDTH_ERROR
+  VIDEO_MAX_WIDTH_ERROR
+  VIDEO_MIN_HEIGHT_ERROR
+  VIDEO_MAX_HEIGHT_ERROR
+  VIDEO_MIN_DURATION_ERROR
+  VIDEO_MAX_DURATION_ERROR
+  VIDEO_VALIDATION_ERROR
+  MODEL3D_VALIDATION_ERROR
+  MODEL3D_THUMBNAIL_GENERATION_ERROR
+  MODEL3D_THUMBNAIL_REGENERATION_ERROR
+  MODEL3D_GLB_TO_USDZ_CONVERSION_ERROR
+  MODEL3D_GLB_OUTPUT_CREATION_ERROR
+  MODEL3D_PROCESSING_FAILURE
+  UNSUPPORTED_IMAGE_FILE_TYPE
+  INVALID_IMAGE_FILE_SIZE
+  INVALID_IMAGE_ASPECT_RATIO
+  INVALID_IMAGE_RESOLUTION
+  FILE_STORAGE_LIMIT_EXCEEDED
+  DUPLICATE_FILENAME_ERROR
+}
+
+enum FileSortKeys {
+  CREATED_AT
+  FILENAME
+  ID
+  ORIGINAL_UPLOAD_SIZE
+  RELEVANCE
+  UPDATED_AT
+}
+
+enum FileStatus {
+  UPLOADED
+  PROCESSING
+  READY
+  FAILED
+}
+
+input FileUpdateInput {
+  id: ID!
+  alt: String
+  originalSource: String
+  previewImageSource: String
+  filename: String
+  referencesToAdd: [ID!]
+  referencesToRemove: [ID!]
+}
+
+type FileUpdatePayload {
+  files: [File!]
+  userErrors: [FilesUserError!]!
+}
+
+enum FilesErrorCode {
+  INVALID
+  FILE_DOES_NOT_EXIST
+  FILE_LOCKED
+  UNSUPPORTED_MEDIA_TYPE_FOR_FILENAME_UPDATE
+  TOO_MANY_ARGUMENTS
+  BLANK_SEARCH
+  MISSING_ARGUMENTS
+  INVALID_QUERY
+  PRODUCT_SUSPENDED
+  INVALID_FILENAME_EXTENSION
+  INVALID_FILENAME
+  FILENAME_ALREADY_EXISTS
+  UNACCEPTABLE_UNVERIFIED_TRIAL_ASSET
+  UNACCEPTABLE_ASSET
+  UNACCEPTABLE_TRIAL_ASSET
+  ALT_VALUE_LIMIT_EXCEEDED
+  NON_READY_STATE
+  INVALID_FAILED_MEDIA_STATE
+  NON_IMAGE_MEDIA_PER_SHOP_LIMIT_EXCEEDED
+  MISMATCHED_FILENAME_AND_ORIGINAL_SOURCE
+  INVALID_DUPLICATE_MODE_FOR_TYPE
+  INVALID_IMAGE_SOURCE_URL
+  MISSING_FILENAME_FOR_DUPLICATE_MODE_REPLACE
+  PRODUCT_MEDIA_LIMIT_EXCEEDED
+  UNSUPPORTED_FILE_REFERENCE
+  REFERENCE_TARGET_DOES_NOT_EXIST
+  TOO_MANY_FILE_REFERENCE
+  INVALID_DUPLICATE_RESOLUTION_MODE
+  MEDIA_CANNOT_BE_MODIFIED
+}
+
+type FilesUserError {
+  code: FilesErrorCode
+  field: [String!]
+  message: String!
 }
 
 scalar FormattedString
@@ -3884,6 +4138,19 @@ input FulfillmentTrackingInput {
   urls: [URL!]
 }
 
+type GenericFile implements File & Node {
+  alt: String
+  createdAt: DateTime!
+  fileErrors: [FileError!]!
+  fileStatus: FileStatus!
+  id: ID!
+  mimeType: String
+  originalFileSize: Int
+  preview: MediaPreviewImage
+  updatedAt: DateTime!
+  url: URL
+}
+
 type GiftCard implements Node {
   balance: MoneyV2!
   createdAt: DateTime!
@@ -3959,6 +4226,11 @@ type GiftCardUpdatePayload {
 }
 
 scalar HTML
+
+interface HasMetafields {
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
+}
 
 input HasMetafieldsMetafieldIdentifierInput {
   namespace: String
@@ -5254,10 +5526,16 @@ enum LocalizedFieldKey {
   SHIPPING_CREDENTIAL_TR
 }
 
-type Location implements Node {
+type Location implements HasMetafields & Node {
+  activatable: Boolean!
   address: LocationAddress!
+  deactivatable: Boolean!
+  fulfillmentService: FulfillmentService
   fulfillsOnlineOrders: Boolean!
+  hasActiveInventory: Boolean!
+  hasUnfulfilledOrders: Boolean!
   id: ID!
+  inventoryLevel(inventoryItemId: ID!, includeInactive: Boolean = false): InventoryLevel
   inventoryLevels(includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): InventoryLevelConnection!
   isActive: Boolean!
   isFulfillmentService: Boolean!
@@ -5868,18 +6146,26 @@ enum MediaHost {
   VIMEO
 }
 
-type MediaImage implements Media & Node {
+type MediaImage implements File & Media & Node {
   alt: String
   createdAt: DateTime!
+  fileErrors: [FileError!]!
+  fileStatus: FileStatus!
   id: ID!
   image: Image
   mediaContentType: MediaContentType!
   mediaErrors: [MediaError!]!
   mediaWarnings: [MediaWarning!]!
   mimeType: String
+  originalSource: MediaImageOriginalSource
   preview: MediaPreviewImage
   status: MediaStatus!
   updatedAt: DateTime!
+}
+
+type MediaImageOriginalSource {
+  fileSize: Int
+  url: URL
 }
 
 type MediaPreviewImage {
@@ -6081,8 +6367,13 @@ type Metafield implements Node {
   key: String!
   legacyResourceId: UnsignedInt64!
   namespace: String!
+  owner: HasMetafields!
   ownerType: MetafieldOwnerType!
+  reference: MetafieldReference
+  references(first: Int, after: String, last: Int, before: String): MetafieldReferenceConnection
   sizeInBytes: Int!
+  translatable: Boolean!
+  translations(locale: String!, marketId: ID): [Translation!]!
   type: String!
   updatedAt: DateTime!
   value: String!
@@ -6090,15 +6381,18 @@ type Metafield implements Node {
 
 type MetafieldAccess {
   admin: MetafieldAdminAccess
+  customerAccount: MetafieldCustomerAccountAccess!
   storefront: MetafieldStorefrontAccess
 }
 
 input MetafieldAccessInput {
   storefront: MetafieldStorefrontAccessInput
+  customerAccount: MetafieldCustomerAccountAccessInput
 }
 
 input MetafieldAccessUpdateInput {
   storefront: MetafieldStorefrontAccessInput
+  customerAccount: MetafieldCustomerAccountAccessInput
 }
 
 enum MetafieldAdminAccess {
@@ -6146,6 +6440,18 @@ type MetafieldConnection {
   edges: [MetafieldEdge!]!
   nodes: [Metafield!]!
   pageInfo: PageInfo!
+}
+
+enum MetafieldCustomerAccountAccess {
+  READ_WRITE
+  READ
+  NONE
+}
+
+enum MetafieldCustomerAccountAccessInput {
+  READ_WRITE
+  READ
+  NONE
 }
 
 type MetafieldDefinition implements Node {
@@ -6469,6 +6775,19 @@ enum MetafieldOwnerType {
   SHOP
 }
 
+union MetafieldReference = Article | Collection | GenericFile | MediaImage | Metaobject | Page | Product | ProductVariant | Video
+
+type MetafieldReferenceConnection {
+  edges: [MetafieldReferenceEdge!]!
+  nodes: [MetafieldReference]!
+  pageInfo: PageInfo!
+}
+
+type MetafieldReferenceEdge {
+  cursor: String!
+  node: MetafieldReference
+}
+
 enum MetafieldStorefrontAccess {
   PUBLIC_READ
   NONE
@@ -6677,8 +6996,12 @@ type MetaobjectEdge {
 }
 
 type MetaobjectField {
+  definition: MetaobjectFieldDefinition!
   jsonValue: JSON
   key: String!
+  reference: MetafieldReference
+  references(first: Int, after: String, last: Int, before: String): MetafieldReferenceConnection
+  thumbnail: MetaobjectThumbnail
   type: String!
   value: String
 }
@@ -6732,6 +7055,11 @@ enum MetaobjectStatus {
 enum MetaobjectStorefrontAccess {
   NONE
   PUBLIC_READ
+}
+
+type MetaobjectThumbnail {
+  file: File
+  hex: String
 }
 
 input MetaobjectUpdateInput {
@@ -6810,13 +7138,17 @@ enum MethodDefinitionSortKeys {
   RATE_PROVIDER_TYPE
 }
 
-type Model3d implements Media & Node {
+type Model3d implements File & Media & Node {
   alt: String
   createdAt: DateTime!
+  fileErrors: [FileError!]!
+  fileStatus: FileStatus!
+  filename: String!
   id: ID!
   mediaContentType: MediaContentType!
   mediaErrors: [MediaError!]!
   mediaWarnings: [MediaWarning!]!
+  originalSource: Model3dSource
   preview: MediaPreviewImage
   sources: [Model3dSource!]!
   status: MediaStatus!
@@ -6917,6 +7249,9 @@ type Mutation {
   draftOrderDuplicate(id: ID): DraftOrderDuplicatePayload
   draftOrderInvoicePreview(id: ID!, email: EmailInput): DraftOrderInvoicePreviewPayload
   draftOrderUpdate(id: ID!, input: DraftOrderInput!): DraftOrderUpdatePayload
+  fileCreate(files: [FileCreateInput!]!): FileCreatePayload
+  fileDelete(fileIds: [ID!]!): FileDeletePayload
+  fileUpdate(files: [FileUpdateInput!]!): FileUpdatePayload
   fulfillmentCancel(id: ID!): FulfillmentCancelPayload
   fulfillmentCreate(fulfillment: FulfillmentInput!, message: String): FulfillmentCreatePayload
   fulfillmentEventCreate(fulfillmentEvent: FulfillmentEventInput!): FulfillmentEventCreatePayload
@@ -7134,7 +7469,7 @@ input OptionValueUpdateInput {
   linkedMetafieldValue: String
 }
 
-type Order implements Node {
+type Order implements HasMetafields & Node {
   billingAddress: MailingAddress
   canMarkAsPaid: Boolean!
   cancelReason: OrderCancelReason
@@ -7160,6 +7495,7 @@ type Order implements Node {
   legacyResourceId: UnsignedInt64!
   lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): LineItemConnection!
   metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
   name: String!
   note: String
   phone: String
@@ -7569,7 +7905,7 @@ type OrderUpdatePayload {
   userErrors: [UserError!]!
 }
 
-type Page implements Node {
+type Page implements HasMetafields & Node {
   body: HTML!
   bodySummary: String!
   createdAt: DateTime!
@@ -7705,22 +8041,31 @@ type PickupInStoreLocation {
   title: String!
 }
 
-type Product implements Node & Publishable {
+type Product implements HasMetafields & Node & Publishable {
   availablePublicationsCount: Count
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String): CollectionConnection!
+  combinedListingRole: CombinedListingsRole
+  compareAtPriceRange: ProductCompareAtPriceRange
   createdAt: DateTime!
+  defaultCursor: String!
   description(truncateAt: Int): String!
   descriptionHtml: HTML!
   featuredMedia: Media
   handle: String!
   hasOnlyDefaultVariant: Boolean!
+  hasOutOfStockVariants: Boolean!
+  hasVariantsThatRequiresComponents: Boolean!
   id: ID!
+  inCollection(id: ID!): Boolean!
   isGiftCard: Boolean!
   legacyResourceId: UnsignedInt64!
   media(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductMediaSortKeys = POSITION, query: String): MediaConnection!
+  mediaCount: Count
   metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
   options(first: Int): [ProductOption!]!
   priceRangeV2: ProductPriceRangeV2!
+  productParents(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): ProductConnection!
   productType: String!
   publishedAt: DateTime
   publishedOnPublication(publicationId: ID!): Boolean!
@@ -7733,6 +8078,7 @@ type Product implements Node & Publishable {
   title: String!
   totalInventory: Int!
   tracksInventory: Boolean!
+  translations(locale: String!, marketId: ID): [Translation!]!
   unpublishedPublications(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): PublicationConnection!
   updatedAt: DateTime!
   variants(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ProductVariantSortKeys = POSITION): ProductVariantConnection!
@@ -7753,6 +8099,11 @@ enum ProductCollectionSortKeys {
   PRICE
   RELEVANCE
   TITLE
+}
+
+type ProductCompareAtPriceRange {
+  maxVariantCompareAtPrice: MoneyV2!
+  minVariantCompareAtPrice: MoneyV2!
 }
 
 type ProductConnection {
@@ -8090,12 +8441,13 @@ type ProductUpdatePayload {
   userErrors: [UserError!]!
 }
 
-type ProductVariant implements Node {
+type ProductVariant implements HasMetafields & Node {
   availableForSale: Boolean!
   barcode: String @deprecated
   barcodes(first: Int, after: String, last: Int, before: String): ProductVariantBarcodeConnection!
   compareAtPrice: Money
   createdAt: DateTime!
+  defaultCursor: String!
   displayName: String!
   id: ID!
   image: Image @deprecated
@@ -8105,15 +8457,20 @@ type ProductVariant implements Node {
   legacyResourceId: UnsignedInt64!
   media(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MediaConnection!
   metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
   position: Int!
   price: Money!
   product: Product!
+  productParents(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): ProductConnection!
+  requiresComponents: Boolean!
   selectedOptions: [SelectedOption!]!
+  sellableOnlineQuantity: Int!
   sellingPlanGroups(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SellingPlanGroupConnection!
   sellingPlanGroupsCount: Count
   sku: String
   taxable: Boolean!
   title: String!
+  translations(locale: String!, marketId: ID): [Translation!]!
   updatedAt: DateTime!
 }
 
@@ -8479,6 +8836,8 @@ input PurchasingEntityInput {
 }
 
 type QueryRoot {
+  abandonedCheckouts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: AbandonedCheckoutSortKeys = ID, query: String, savedSearchId: ID): AbandonedCheckoutConnection!
+  abandonedCheckoutsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   article(id: ID!): Article
   articleAuthors(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ArticleAuthorConnection!
   articleTags(sort: ArticleTagSort = ALPHABETICAL, limit: Int!): [String!]!
@@ -8519,12 +8878,14 @@ type QueryRoot {
   discountRedeemCodeBulkCreation(id: ID!): DiscountRedeemCodeBulkCreation
   discountRedeemCodeSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountCodeSortKeys = ID, query: String): SavedSearchConnection!
   discountTags(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountTagSortKeys = ID, query: String): StringConnection!
+  domain(id: ID!): Domain
   draftOrder(id: ID!): DraftOrder
   draftOrderAvailableDeliveryOptions(input: DraftOrderAvailableDeliveryOptionsInput!, search: String, localPickupFrom: Int, localPickupCount: Int, sessionToken: String): DraftOrderAvailableDeliveryOptions!
   draftOrderSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   draftOrders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DraftOrderSortKeys = ID, query: String, savedSearchId: ID): DraftOrderConnection!
   draftOrdersCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   fileSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
+  files(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FileSortKeys = ID, query: String, savedSearchId: ID): FileConnection!
   fulfillment(id: ID!): Fulfillment
   fulfillmentOrder(id: ID!): FulfillmentOrder
   fulfillmentOrders(includeClosed: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FulfillmentOrderSortKeys = ID, query: String): FulfillmentOrderConnection!
@@ -8546,7 +8907,9 @@ type QueryRoot {
   location(id: ID): Location
   locationByIdentifier(identifier: LocationIdentifierInput!): Location
   locations(includeLegacy: Boolean = false, includeInactive: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: LocationSortKeys = NAME, query: String): LocationConnection!
+  locationsAvailableForDeliveryProfilesConnection(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): LocationConnection!
   locationsCount(query: String, limit: Int = 10000): Count
+  manualHoldsFulfillmentOrders(query: String, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): FulfillmentOrderConnection!
   market(id: ID!): Market
   markets(type: MarketType = null, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: MarketsSortKeys = NAME, query: String): MarketConnection!
   marketsResolvedValues(buyerSignal: BuyerSignalInput!): MarketsResolvedValues!
@@ -8572,6 +8935,7 @@ type QueryRoot {
   page(id: ID!): Page
   pages(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: PageSortKeys = ID, query: String, savedSearchId: ID): PageConnection!
   pagesCount(limit: Int = 10000): Count
+  pendingOrdersCount: Count
   product(id: ID!): Product
   productByHandle(handle: String!): Product @deprecated
   productSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
@@ -9766,7 +10130,7 @@ input ShippingRefundInput {
   fullRefund: Boolean
 }
 
-type Shop implements Node {
+type Shop implements HasMetafields & Node {
   billingAddress: ShopAddress! @deprecated
   contactEmail: String!
   createdAt: DateTime!
@@ -9776,6 +10140,8 @@ type Shop implements Node {
   email: String!
   ianaTimezone: String!
   id: ID!
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
   myshopifyDomain: String!
   name: String!
   primaryDomain: Domain!
@@ -11088,13 +11454,17 @@ input VariantOptionValueInput {
   optionName: String
 }
 
-type Video implements Media & Node {
+type Video implements File & Media & Node {
   alt: String
   createdAt: DateTime!
+  fileErrors: [FileError!]!
+  fileStatus: FileStatus!
+  filename: String!
   id: ID!
   mediaContentType: MediaContentType!
   mediaErrors: [MediaError!]!
   mediaWarnings: [MediaWarning!]!
+  originalSource: VideoSource
   preview: MediaPreviewImage
   sources: [VideoSource!]!
   status: MediaStatus!

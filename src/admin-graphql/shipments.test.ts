@@ -183,6 +183,40 @@ describe("Admin shipment lifecycle", () => {
     assert.deepEqual(await w.violations(), []);
   });
 
+  test("a manual hold enters the scoped connection once and leaves after release", async () => {
+    const { id } = await place();
+    const both = await install("Hold manager", ["read_orders", "read_merchant_managed_fulfillment_orders"]);
+    const held = `query($query:String){ manualHoldsFulfillmentOrders(first:5, query:$query) { nodes { id status } } }`;
+    const lookup = { query: `id:'${id}'` };
+    assert.deepEqual((await gql(held, lookup, both)).manualHoldsFulfillmentOrders.nodes, []);
+    const hold = `mutation($id:ID!){ fulfillmentOrderHold(id:$id, fulfillmentHold:{reason:OTHER,handle:"verification"}) {
+      fulfillmentHold { id } userErrors { message }
+    } }`;
+    const result = (await gql(hold, { id })).fulfillmentOrderHold;
+    assert.deepEqual(result.userErrors, []);
+    assert.deepEqual((await gql(held, lookup, both)).manualHoldsFulfillmentOrders.nodes, [{ id, status: "ON_HOLD" }]);
+    assert.equal((await post(held, lookup, router)).errors[0].extensions.code, "ACCESS_DENIED");
+    assert.deepEqual((await gql(held, lookup, other)).manualHoldsFulfillmentOrders.nodes, []);
+    const release = `mutation($id:ID!, $holds:[ID!]){ fulfillmentOrderReleaseHold(id:$id, holdIds:$holds) { userErrors { message } } }`;
+    assert.deepEqual((await gql(release, { id, holds: [result.fulfillmentHold.id] })).fulfillmentOrderReleaseHold.userErrors, []);
+    assert.deepEqual((await gql(held, lookup, both)).manualHoldsFulfillmentOrders.nodes, []);
+  });
+
+  test("pending order counts share the order filter, shop scope and app date window", async () => {
+    const reader = await install("Payments count", ["read_orders"]);
+    const query = `{ pendingOrdersCount { count precision } ordersCount(query:"financial_status:pending") { count precision } }`;
+    const before = (await gql(query, {}, reader)).pendingOrdersCount.count;
+    const { order } = await place();
+    await w.t.pool.query("update base.cm__orders set financial_status='pending' where org_id=$1 and id=$2", [w.shop.orgId, order.id]);
+    const data = await gql(query, {}, reader);
+    assert.deepEqual(data.pendingOrdersCount, { count: before + 1, precision: "EXACT" });
+    assert.deepEqual(data.pendingOrdersCount, data.ordersCount);
+    assert.equal((await gql(query, {}, other)).pendingOrdersCount.count, 0);
+    assert.equal((await post(query, {}, router)).errors[0].extensions.code, "ACCESS_DENIED");
+    await w.t.pool.query("update base.cm__orders set created_at=now()-interval '61 days' where org_id=$1 and id=$2", [w.shop.orgId, order.id]);
+    assert.equal((await gql(query, {}, reader)).pendingOrdersCount.count, before);
+  });
+
   test("a schedule waiting for review leaves the fulfillment order open", async () => {
     const { id } = await place();
     await w.t.pool.query("update base.cm__gov_policy set rules = $2 where org_id = $1",

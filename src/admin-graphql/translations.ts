@@ -1,11 +1,12 @@
 import { eq } from "drizzle-orm";
 import { GraphQLError, isEnumType } from "graphql";
 import { articles, collections, menus, pages, products, shopPolicies } from "../db/schema.ts";
+import { tickBatch } from "../catalog/loaders.ts";
 import { readMarkets } from "../markets/store.ts";
 import { loadStorefrontSchema } from "../schema.ts";
 import { canonicalLocale, primaryLocale, readSources, translationsByResource, type TranslatableResourceType } from "../translations/store.ts";
 import { adminGid, legacyIdFromString, parseAdminGid } from "./gids.ts";
-import { checkInputSize, connection, paginate, paginateInSql, type PageArgs } from "./paging.ts";
+import { ADMIN_MAX_PAGE_SIZE, checkInputSize, connection, paginate, paginateInSql, type PageArgs } from "./paging.ts";
 import { runGoverned } from "./mutations.ts";
 import { resolveMarketNode } from "./markets.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
@@ -46,7 +47,7 @@ async function shopLocales(ctx: AdminGraphqlCtx, published?: boolean | null) {
 
 // Only public resource types with stable numeric GIDs. Metaobjects can be private to a different app.
 const resourceTypes = new Map<string, TranslatableResourceType>([
-  ["Product", "product"], ["ProductVariant", "product_variant"], ["Collection", "collection"], ["Page", "page"],
+  ["Metafield", "metafield"], ["Product", "product"], ["ProductVariant", "product_variant"], ["Collection", "collection"], ["Page", "page"],
   ["Article", "article"], ["ShopPolicy", "shop_policy"], ["Menu", "menu"], ["MenuItem", "menu_item"],
 ]);
 
@@ -105,9 +106,32 @@ async function resourceNodes(ctx: AdminGraphqlCtx, ids: string[]) {
   return [...keys.keys()].flatMap((id) => found.get(id) ?? []);
 }
 
+type TranslationResourceNode = Awaited<ReturnType<typeof resourceNodes>>[number];
+
+// Batch by actual GID so mixed owner pages and repeated locale aliases share one scoped source read.
+function metafieldResource(parent: unknown, ctx: AdminGraphqlCtx) {
+  const { id } = parent as { id: string };
+  return once(ctx, "translation-source:" + id, async () => {
+    const batch = await once(ctx, "translation-metafields", async () =>
+      tickBatch<TranslationResourceNode>(async (ids) => {
+        const nodes = new Map<string, TranslationResourceNode>();
+        for (let i = 0; i < ids.length; i += ADMIN_MAX_PAGE_SIZE) {
+          for (const node of await resourceNodes(ctx, ids.slice(i, i + ADMIN_MAX_PAGE_SIZE))) nodes.set(node.resourceId, node);
+        }
+        return nodes;
+      }));
+    return batch(id);
+  });
+}
+
+export const metafieldTranslationResolvers: Resolvers = {
+  translatable: async (parent, _args, ctx) => Boolean(await metafieldResource(parent, ctx)),
+  translations: async (parent, args, ctx) => (await metafieldResource(parent, ctx))?.translations(args) ?? [],
+};
+
 export function contentTranslations(ctx: AdminGraphqlCtx) {
   const ids: string[] = [];
-  let resources: Promise<Map<string, Awaited<ReturnType<typeof resourceNodes>>[number]>> | undefined;
+  let resources: Promise<Map<string, TranslationResourceNode>> | undefined;
   return (id: string) => {
     ids.push(id);
     return async (args: { locale: string; marketId?: string }) => {

@@ -1,7 +1,8 @@
 export const locationFields: Record<string, readonly string[]> = {
   Location: [
     "id", "legacyResourceId", "name", "isActive", "isFulfillmentService", "fulfillsOnlineOrders",
-    "address", "inventoryLevels", "metafield", "metafields",
+    "address", "inventoryLevel", "inventoryLevels", "metafield", "metafields",
+    "activatable", "deactivatable", "hasActiveInventory", "hasUnfulfilledOrders", "fulfillmentService",
   ],
 };
 

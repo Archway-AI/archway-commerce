@@ -28,9 +28,11 @@ import { resolveBulkOperationNode } from "./bulk-operations.ts";
 import { publicApiVersions } from "../http/api-version.ts";
 import { shopIdOf } from "../shop/domain.ts";
 import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { fileNode, sourceFilename } from "./file-nodes.ts";
+import { fileTypes } from "../content/file-batches.ts";
 import { ordersCutoff } from "../apps/guard.ts";
 import {
-  checkouts, collectionProducts, collections, customerAddresses, customers, fulfillmentHolds, fulfillmentLines, fulfillmentOrders, fulfillments,
+  files, checkouts, collectionProducts, collections, customerAddresses, customers, fulfillmentHolds, fulfillmentLines, fulfillmentOrders, fulfillments,
   inventoryLevels, locations, media, orderDiscounts, orderEdits, orderLines, orders, paymentTransactions,
   productOptions, productOptionValues, products, refundLines, refunds, shops, variantOptionValues, variants,
 } from "../db/schema.ts";
@@ -50,7 +52,9 @@ import type { RefundGroup } from "../orders/shopify-refunds.ts";
 import { defaultLocationId, lineStates, orderedQuantity } from "../orders/state.ts";
 import type { LineState } from "../orders/state.ts";
 import { shopSettings } from "../shop/settings.ts";
-import { catalogMetafield } from "./catalog-metafield-query.ts";
+import { resolveAbandonedCheckoutNode } from "./abandoned-checkouts.ts";
+import { resolveMetafieldNode } from "./metafield-references.ts";
+import { merchantMetafields } from "./merchant-metafields.ts";
 import { countResult, customerPage, orderPage, productPage, resourceCount, variantPage } from "./connections.ts";
 import { planGroupFields } from "./selling-plan-groups.ts";
 import type { CountArgs, SearchPageArgs } from "./connections.ts";
@@ -60,7 +64,8 @@ import { adminGid, derivedLegacyId, inventoryLevelGid, isMarketOrder, narrowDeri
 import { orderStatusLink } from "../customer/crypto.ts";
 import type { OrderMoney } from "./gids.ts";
 import type { MailingAddress } from "../orders/address.ts";
-import { emptyConnection, paginate, checkInputSize } from "./paging.ts";
+import { catalogMembership, catalogTranslations, combinedListingRole, onlineStock, parentProductScope } from "./catalog-details.ts";
+import { emptyConnection, encodeAdminCursor, paginate, checkInputSize } from "./paging.ts";
 import type { PageArgs } from "./paging.ts";
 import { externalVideoOf, playableSources, stillOf } from "../catalog/media-view.ts";
 import { evalSearch, matchBool, matchDate, matchId, matchTag, matchText, parseSearchQuery } from "./search.ts";
@@ -197,6 +202,7 @@ export async function shopNode(ctx: AdminGraphqlCtx) {
 
   return {
     __typename: "Shop",
+    ...merchantMetafields(ctx, "SHOP", ctx.orgId),
     shopPolicies: () => policiesForShop(ctx),
     // The shop's own stable id, the one its webhooks carry (shop/domain.ts shopIdOf).
     id: adminGid("Shop", shopIdOf(ctx.orgId)),
@@ -207,7 +213,7 @@ export async function shopNode(ctx: AdminGraphqlCtx) {
     url: storefrontUrl,
     primaryDomain: {
       __typename: "Domain",
-      id: adminGid("Domain", 1),
+      id: adminGid("Domain", derivedLegacyId(`${ctx.orgId}:domain:${host}`)),
       host,
       url: storefrontUrl,
       sslEnabled: storefrontUrl.startsWith("https:"),
@@ -281,18 +287,27 @@ export function mediaNode(m: MediaRow, createdAt: Date) {
     preview: { image: img, status: "READY" },
     createdAt: iso(createdAt),
     updatedAt: iso(createdAt),
+    fileStatus: "READY", fileErrors: [],
     mediaErrors: [],
     mediaWarnings: [],
   };
   switch (m.kind) {
     case "image":
-      return { ...base, image: img, mimeType: m.mimeType ?? "image/jpeg" };
-    case "video":
-      return { ...base, sources: playableSources(m).map((s) => ({ ...s, width: s.width ?? 0, height: s.height ?? 0, fileSize: 0 })) };
+      return { ...base, image: img, mimeType: m.mimeType ?? "image/jpeg", originalSource: { url: m.url, fileSize: null } };
+    case "video": {
+      const [source] = playableSources({ ...m, sources: [] });
+      return {
+        ...base, filename: sourceFilename(m.url),
+        originalSource: { ...source, width: source.width ?? 0, height: source.height ?? 0, fileSize: null },
+        sources: playableSources(m).map((s) => ({ ...s, width: s.width ?? 0, height: s.height ?? 0, fileSize: null })),
+      };
+    }
     case "external_video":
       return { ...base, ...externalVideoOf(m.url) };
-    case "model_3d":
-      return { ...base, sources: playableSources(m).map(({ url, mimeType, format }) => ({ url, mimeType, format, filesize: 0 })) };
+    case "model_3d": {
+      const sources = playableSources(m).map(({ url, mimeType, format }) => ({ url, mimeType, format, filesize: 0 }));
+      return { ...base, filename: sourceFilename(m.url), sources, originalSource: sources.find((source) => source.url === m.url) ?? null };
+    }
   }
 }
 
@@ -326,6 +341,7 @@ export function locationNode(ctx: AdminGraphqlCtx, loc: LocationRow) {
       }),
     },
     inventoryLevels: async (args: PageArgs & { includeInactive?: boolean | null; query?: string | null }) => {
+      if (!loc.active && !args.includeInactive) return paginate("InventoryLevel", [], () => "", args);
       const rows = await ctx.db.select({ level: inventoryLevels, variant: variants })
         .from(inventoryLevels)
         .innerJoin(variants, and(eq(variants.orgId, inventoryLevels.orgId), eq(variants.id, inventoryLevels.variantId)))
@@ -497,7 +513,12 @@ export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: Produc
     __typename: "ProductVariant",
     ...planGroupFields(ctx, product.id, v.id),
     barcodes: (args: PageArgs) => paginate("ProductVariantBarcode", v.barcode ? [v.barcode] : [], () => String(v.legacyId), args, (value) => ({ value })),
-    metafield: catalogMetafield("PRODUCTVARIANT", v.id),
+    ...merchantMetafields(ctx, "PRODUCTVARIANT", v.id),
+    defaultCursor: encodeAdminCursor("ProductVariant", String(v.legacyId)),
+    translations: catalogTranslations(ctx, adminGid("ProductVariant", v.legacyId)),
+    sellableOnlineQuantity: async () => (await onlineStock(ctx, v.id))?.sellable ?? 0,
+    requiresComponents: async () => (await onlineStock(ctx, v.id))?.requiresComponents ?? false,
+    productParents: (args: SearchPageArgs) => productPage(ctx, args, (row) => productNode(ctx, row), parentProductScope(product.id, v.id)),
     id: adminGid("ProductVariant", v.legacyId),
     legacyResourceId: String(v.legacyId),
     title: v.title,
@@ -510,7 +531,7 @@ export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: Produc
     taxable: v.taxable,
     inventoryPolicy: v.inventoryPolicy.toUpperCase(),
     inventoryQuantity: getQty,
-    availableForSale: async () => v.inventoryPolicy === "continue" || !v.inventoryTracked || (await getQty()) > 0,
+    availableForSale: async () => v.inventoryPolicy === "continue" || !v.inventoryTracked || ((await onlineStock(ctx, v.id))?.sellable ?? 0) > 0,
     selectedOptions: async () => {
       const rows = await ctx.db.select({
         name: productOptions.name,
@@ -561,7 +582,32 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
     __typename: "Product",
     ...publishableFields(ctx, "product", p.id),
     ...planGroupFields(ctx, p.id),
-    metafield: catalogMetafield("PRODUCT", p.id),
+    ...merchantMetafields(ctx, "PRODUCT", p.id),
+    defaultCursor: encodeAdminCursor("Product", String(p.legacyId)),
+    translations: catalogTranslations(ctx, adminGid("Product", p.legacyId)),
+    productParents: (args: SearchPageArgs) => productPage(ctx, args, (row) => productNode(ctx, row), parentProductScope(p.id)),
+    hasVariantsThatRequiresComponents: async () => {
+      const stock = await Promise.all((await loadVariants()).map((v) => onlineStock(ctx, v.id)));
+      return stock.some((item) => item?.requiresComponents);
+    },
+    hasOutOfStockVariants: async () => {
+      const tracked = (await loadVariants()).filter((v) => v.inventoryTracked);
+      const stock = await Promise.all(tracked.map((v) => onlineStock(ctx, v.id)));
+      return stock.some((item) => item && item.sellable <= 0);
+    },
+    mediaCount: async () => ({ count: (await loadMedia()).length, precision: "EXACT" }),
+    inCollection: ({ id }: { id: string }) => catalogMembership(ctx, p.id, "Collection", id),
+    combinedListingRole: () => combinedListingRole(ctx, p),
+    compareAtPriceRange: async () => {
+      const priced = (await loadVariants()).filter((v) => v.compareAtMinor != null);
+      if (!priced.length) return null;
+      const currency = priced[0].currency.trim();
+      const values = priced.map((v) => v.compareAtMinor!);
+      return {
+        minVariantCompareAtPrice: money(values.reduce((a, b) => a < b ? a : b), currency),
+        maxVariantCompareAtPrice: money(values.reduce((a, b) => a > b ? a : b), currency),
+      };
+    },
     id: adminGid("Product", p.legacyId),
     legacyResourceId: String(p.legacyId),
     handle: p.handle,
@@ -703,7 +749,10 @@ export function collectionNode(ctx: AdminGraphqlCtx, c: CollectionRow) {
   return {
     __typename: "Collection",
     ...publishableFields(ctx, "collection", c.id),
-    metafield: catalogMetafield("COLLECTION", c.id),
+    ...merchantMetafields(ctx, "COLLECTION", c.id),
+    translations: catalogTranslations(ctx, adminGid("Collection", c.legacyId)),
+    createdAt: iso(c.createdAt),
+    hasProduct: ({ id }: { id: string }) => catalogMembership(ctx, c.id, "Product", id),
     id: adminGid("Collection", c.legacyId),
     legacyResourceId: String(c.legacyId),
     handle: c.handle,
@@ -1151,7 +1200,7 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
     name: displayOrderName(o),
     cartToken,
     checkoutToken: cartToken,
-    metafield: catalogMetafield("ORDER", o.id),
+    ...merchantMetafields(ctx, "ORDER", o.id),
     statusPageUrl: () => status?.secret ? orderStatusLink(status.publicUrl, status.secret, o, status.now()) : null,
     email: o.email,
     phone: o.phone,
@@ -1372,6 +1421,7 @@ export function customerNode(ctx: AdminGraphqlCtx, c: CustomerRow) {
 
   return {
     __typename: "Customer",
+    ...merchantMetafields(ctx, "CUSTOMER", c.id),
     id: adminGid("Customer", c.legacyId),
     legacyResourceId: String(c.legacyId),
     firstName: hasPersonalData ? c.firstName : null,
@@ -1500,6 +1550,10 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
   switch (parsed.type) {
     // Shop/1 was this node's id before it took the shop's own (shopIdOf); a client that kept it still reaches the shop its key belongs to.
     case "Shop": return parsed.id === String(shopIdOf(ctx.orgId)) || parsed.id === "1" ? await shopNode(ctx) : null;
+    case "Domain": {
+      const { primaryDomain } = await shopNode(ctx);
+      return parsed.id === "1" || primaryDomain.id === adminGid("Domain", parsed.id) ? primaryDomain : null;
+    }
     case "DeliveryProfile":
     case "DeliveryProfileItem":
     case "DeliveryZone":
@@ -1519,6 +1573,8 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "DraftOrderLineItem": case "DraftOrder": return resolveDraftOrderNode(ctx, rawId);
     case "Blog": case "Page": case "Article": return resolveEditorialNode(ctx, rawId);
     case "Menu": case "UrlRedirect": return resolveNavigationNode(ctx, rawId);
+    case "AbandonedCheckout": case "AbandonedCheckoutLineItem": return resolveAbandonedCheckoutNode(ctx, rawId);
+    case "Metafield": return resolveMetafieldNode(ctx, rawId);
     case "MetafieldDefinition": return resolveMetafieldDefinitionNode(ctx, rawId);
     case "GiftCard": return resolveGiftCardNode(ctx, rawId);
     case "SavedSearch": return resolveSavedSearchNode(ctx, rawId);
@@ -1566,15 +1622,23 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
       const connection = parsed.type === "RefundShippingLine" ? refund.refundShippingLines : refund.orderAdjustments;
       return connection({ first: 1 }).nodes[0] ?? null;
     }
+    case "GenericFile":
     case "MediaImage":
     case "Video":
     case "ExternalVideo":
     case "Model3d": {
       const typed = parseTypedGid(rawId, parsed.type);
       if (!typed) return null;
+      const scopes = ctx.credential.app?.scopes;
+      if ((!scopes || scopes.has("read_files")) && Object.values<string>(fileTypes).includes(parsed.type)) {
+        const fileId = typed.kind === "legacy" ? eq(files.legacyId, typed.legacyId) : eq(files.id, typed.id);
+        const [file] = await ctx.db.select().from(files).where(and(eq(files.orgId, ctx.orgId), fileId));
+        if (file && fileTypes[file.kind] === parsed.type) return fileNode(file);
+      }
+      if (parsed.type === "GenericFile" || (scopes && !scopes.has("read_products"))) return null;
       const cond = typed.kind === "legacy" ? eq(media.legacyId, typed.legacyId) : eq(media.id, typed.id);
       const [m] = await ctx.db.select().from(media).where(and(eq(media.orgId, ctx.orgId), cond));
-      if (!m) return null;
+      if (!m || MEDIA_TYPENAME[m.kind] !== parsed.type) return null;
       const p = m.productId ? await loadProductById(ctx, m.productId) : null;
       return mediaNode(m, p?.createdAt ?? new Date(0));
     }
@@ -1647,6 +1711,7 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
   productVendors: (_p, args, ctx) => productValues(ctx, "productVendors", args),
   publicApiVersions,
   shop: (_p, _a, ctx) => shopNode(ctx),
+  domain: (_p, { id }: { id: string }, ctx) => resolveNodeById(ctx, id, "Domain"),
 
   product: async (_p, { id }: { id: string }, ctx) => {
     const p = await findProductByGid(ctx, id);
@@ -1673,6 +1738,7 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
   productVariantsCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "variants", args),
   customersCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "customers", args),
   ordersCount: (_p, args: CountArgs, ctx) => resourceCount(ctx, "orders", args),
+  pendingOrdersCount: (_p, _args, ctx) => resourceCount(ctx, "orders", { query: "financial_status:pending" }),
   collectionsCount: async (_p, args: CountArgs, ctx) => countResult((await matchingCollections(ctx, args)).length, args),
   locationsCount: async (_p, args: CountArgs, ctx) => countResult((await matchingLocations(ctx, { ...args, includeInactive: true })).length, args),
 
@@ -1745,6 +1811,11 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
     }
     const l = await findLocationByGid(ctx, id);
     return l ? locationNode(ctx, l) : null;
+  },
+
+  locationsAvailableForDeliveryProfilesConnection: async (_p, args: PageArgs, ctx) => {
+    const origins = (await loadAllLocations(ctx)).filter((row) => row.active && row.fulfillsOnlineOrders);
+    return paginate("Location", origins, (row) => row.id, args, (row) => locationNode(ctx, row));
   },
 
   locations: async (_p, args: PageArgs & { includeInactive?: boolean | null; query?: string | null; sortKey?: string | null }, ctx) => {

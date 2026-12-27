@@ -115,6 +115,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.metaobject.create": { level: 2 },
   "cm.metaobject.update": { level: 2 },
   "cm.metaobject.upsert": { level: 2 },
+  "cm.file.batch": { level: 2 },
   "cm.file.create": { level: 2 },
   "cm.brand.set": { level: 2 },
   "cm.collection.set_rules": { level: 2 },
@@ -540,6 +541,7 @@ export function affectedActions(action: string, params: Params): ActionName[] {
   if (action === "cm.draft_order.bulk") {
     return (params.body as { operation?: unknown })?.operation === "delete" ? ["cm.draft_order.delete"] : ["cm.tags.bulk_update", "cm.draft_order.update"];
   }
+  if (action === "cm.file.batch") return [(params.body as { operation?: unknown })?.operation === "delete" ? "cm.file.delete" : "cm.file.create"];
   if (action === "cm.discount.bulk") return [(params.body as { operation?: unknown })?.operation === "delete" ? "cm.discount.delete" : "cm.discount.update"];
   if (action === "cm.inventory.item_update") return ["cm.variant.update"];
   if (action === "cm.collection.duplicate") {

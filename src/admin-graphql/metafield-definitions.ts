@@ -4,7 +4,7 @@ import { GraphQLError, isEnumType, type GraphQLResolveInfo } from "graphql";
 import { UserError } from "../admin/input.ts";
 import { accessDenied, ordersCutoff, TYPE_NEEDS } from "../apps/guard.ts";
 import { actionNeeds, satisfies } from "../apps/scopes.ts";
-import { metafieldDefinitionInput, metafieldValueBatches, normalizedDefinitionValue, OWNER_TYPES, restDeleteMetafieldInputs } from "../content/data.ts";
+import { metafieldDefinitionInput, metafieldValueBatches, normalizedDefinitionValue, OWNER_TABLES, OWNER_TYPES, restDeleteMetafieldInputs } from "../content/data.ts";
 import { definitionType, regexBudget, typedValidations } from "../content/validations.ts";
 import { isReferenceType, METAFIELD_TYPES } from "../content/values.ts";
 import { articles, blogs, customers, metafieldDefinitions as definitions, metafields, orders, pages } from "../db/schema.ts";
@@ -32,7 +32,7 @@ type DefinitionArgs = SearchPageArgs & Partial<Identifier> & {
 type ValueArgs = PageArgs & { validationStatus?: string };
 type Resolver = (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown;
 
-const ownerNames: Record<MetafieldOwnerType, string> = {
+export const ownerNames: Record<MetafieldOwnerType, string> = {
   ARTICLE: "Article", BLOG: "Blog", PAGE: "Page", PRODUCT: "Product", PRODUCTVARIANT: "ProductVariant",
   COLLECTION: "Collection", CUSTOMER: "Customer", ORDER: "Order", LOCATION: "Location", SHOP: "Shop",
 };
@@ -90,12 +90,13 @@ function requirePrivateAccess(ctx: AdminGraphqlCtx, owner: MetafieldOwnerType) {
 function valueScope(ctx: AdminGraphqlCtx, definition: Definition) {
   requirePrivateAccess(ctx, definition.ownerType);
   const since = ordersCutoff(ctx.credential);
-  const visibleOrder = and(eq(orders.orgId, ctx.orgId), eq(orders.id, metafields.ownerId), since ? gte(orders.createdAt, since) : undefined);
+  const owner = definition.ownerType === "SHOP" ? null : OWNER_TABLES[definition.ownerType];
+  const visible = owner && and(eq(owner.orgId, ctx.orgId), eq(owner.id, metafields.ownerId),
+    owner === orders && since ? gte(orders.createdAt, since) : undefined,
+    owner === customers ? isNull(customers.redactedAt) : undefined);
   return and(eq(metafields.orgId, ctx.orgId), eq(metafields.ownerType, definition.ownerType),
     eq(metafields.namespace, definition.namespace), eq(metafields.key, definition.key),
-    definition.ownerType === "ORDER" ? sql`exists (select 1 from ${orders} where ${visibleOrder})` : undefined,
-    definition.ownerType === "CUSTOMER" ? sql`exists (select 1 from ${customers} where ${customers.orgId} = ${ctx.orgId}
-      and ${customers.id} = ${metafields.ownerId} and ${customers.redactedAt} is null)` : undefined)!;
+    owner ? sql`exists (select 1 from ${owner} where ${visible})` : eq(metafields.ownerId, ctx.orgId))!;
 }
 
 const readBudget = (ctx: AdminGraphqlCtx) => once(ctx, "metafield-validation-budget", async () => regexBudget());
@@ -124,7 +125,7 @@ function definitionNode(ctx: AdminGraphqlCtx, row: Definition) {
     __typename: "MetafieldDefinition", id: gid("MetafieldDefinition", row.legacyId),
     ownerType: row.ownerType, namespace: row.namespace, key: row.key, type,
     name: row.name, description: row.description, pinnedPosition: row.pinnedPosition, validations: typedValidations(type, row.validations),
-    access: { admin: "MERCHANT_READ_WRITE", storefront: row.storefrontAccess ? "PUBLIC_READ" : "NONE" },
+    access: { admin: "MERCHANT_READ_WRITE", customerAccount: row.customerAccountAccess, storefront: row.storefrontAccess ? "PUBLIC_READ" : "NONE" },
     capabilities: {
       uniqueValues: { enabled: row.uniqueValues, eligible: row.ownerType !== "ORDER" },
       cartToOrderCopyable: { enabled: row.cartToOrderCopyable, eligible: row.ownerType === "ORDER" && !isReferenceType(row.type) },
@@ -264,6 +265,8 @@ function definitionWrite(operation: Operation) {
       const params = prior?.graphqlDigest === digest ? prior : { graphqlDigest: digest, ...await plan(ctx, operation, args, name) };
       const body = params.body as Identifier;
       authorizeWrite(ctx, body.ownerType, name, params.deleteValues === true);
+      const accountAccess = (args.definition?.access as Params | null)?.customerAccount;
+      if (accountAccess === "READ" || accountAccess === "READ_WRITE") requirePrivateAccess(ctx, body.ownerType);
       const ran = await runGoverned(ctx, action, params, { field, allowedCodes, fallbackCode });
       if (!ran.ok) return { [result]: null, userErrors: ran.userErrors };
       const saved = shownBody(ran.result) as { id: string; legacyId: number };

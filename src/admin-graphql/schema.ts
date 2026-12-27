@@ -41,6 +41,8 @@ import { locationMutationResolvers } from "./locations.ts";
 import { navigationMutationResolvers, navigationQueryResolvers } from "./navigation.ts";
 import { resolveMetafieldDefinition, metafieldDefinitionMutationResolvers, metafieldDefinitionQueryResolvers } from "./metafield-definitions.ts";
 import { giftCardMutationResolvers, giftCardQueryResolvers } from "./gift-cards.ts";
+import { abandonedQueryResolvers } from "./abandoned-checkouts.ts";
+import { fileMutationResolvers, fileQueryResolvers } from "./files.ts";
 import { expandSavedQuery, savedSearchMutationResolvers, savedSearchQueryResolvers } from "./saved-searches.ts";
 import { segmentMutationResolvers, segmentQueryResolvers } from "./segments.ts";
 import { appMutationResolvers, appQueryResolvers } from "./apps.ts";
@@ -60,7 +62,8 @@ import { subscriptionBillingMutationResolvers, subscriptionBillingQueryResolvers
 import { subscriptionDraftMutationResolvers, subscriptionDraftQueryResolvers } from "./subscription-drafts.ts";
 import { subscriptionLifecycleMutationResolvers } from "./subscription-lifecycle.ts";
 import { customerSubscriptionResolvers, subscriptionQueryResolvers } from "./subscriptions.ts";
-import { translationMutationResolvers, translationQueryResolvers } from "./translations.ts";
+import { metafieldOwner, metaobjectThumbnail, referenceResolvers } from "./metafield-references.ts";
+import { metafieldTranslationResolvers, translationMutationResolvers, translationQueryResolvers } from "./translations.ts";
 import { imageUrlResolvers, shopImageTransform } from "../storage/image-resolvers.ts";
 
 /** Default field resolver supporting function-valued fields (lazy async loaders on domain nodes). */
@@ -72,8 +75,8 @@ export const adminFieldResolver = (source: any, args: any, ctx: AdminGraphqlCtx,
 
 const personalProjections: Readonly<Record<string, readonly string[]>> = {
   DraftOrder: ["email", "customer", "note2", "shippingAddress", "billingAddress"],
-  Order: ["statusPageUrl", "metafield"],
-  Customer: ["displayName", "defaultEmailAddress", "defaultPhoneNumber", "addressesV2"],
+  Order: ["statusPageUrl", "metafield", "metafields"],
+  Customer: ["metafield", "metafields", "displayName", "defaultEmailAddress", "defaultPhoneNumber", "addressesV2"],
   MailingAddress: ["formatted", "name"],
   // The name on a saved card is the cardholder's.
   CustomerCreditCard: ["name"],
@@ -95,7 +98,7 @@ const OWN_TO_APP: ReadonlySet<string> = new Set(["WebhookSubscription", "Webhook
 function redactedValue(type: GraphQLOutputType): unknown {
   if (!isNonNullType(type)) return null;
   if (isListType(type.ofType)) return [];
-  if (isObjectType(type.ofType)) return type.ofType.name === "MailingAddressConnection" ? emptyConnection() : {};
+  if (isObjectType(type.ofType)) return ["MailingAddressConnection", "MetafieldConnection"].includes(type.ofType.name) ? emptyConnection() : {};
   // A required scalar that is text in all but name (Shopify's URL) is empty text; any other required scalar has no empty value.
   return type.ofType === GraphQLString || (isScalarType(type.ofType) && type.ofType.name === "URL") ? "" : null;
 }
@@ -152,6 +155,8 @@ let schemaPromise: Promise<GraphQLSchema> | undefined;
 export const adminQueryResolvers = {
   ...queryResolvers,
   ...savedSearchQueryResolvers,
+  ...fileQueryResolvers,
+  ...abandonedQueryResolvers,
   ...segmentQueryResolvers,
   ...giftCardQueryResolvers,
   ...identifierQueryResolvers,
@@ -209,6 +214,7 @@ export const adminMutationResolvers = {
   ...metafieldDefinitionMutationResolvers,
   ...giftCardMutationResolvers,
   ...savedSearchMutationResolvers,
+  ...fileMutationResolvers,
   ...segmentMutationResolvers,
   ...mutationResolvers,
   ...appMutationResolvers,
@@ -252,7 +258,8 @@ export function adminGraphqlSchema(): Promise<GraphQLSchema> {
     // Image.url(transform:) through the shop's image transform, as in the Storefront API. Admin's Image has no transformedSrc.
     const { url, src, originalSrc } = imageUrlResolvers<AdminGraphqlCtx>((ctx) => shopImageTransform(ctx.db, ctx.orgId));
     attach("Image", { url, src, originalSrc });
-    attach("Metafield", { definition: resolveMetafieldDefinition });
+    attach("Metafield", { owner: metafieldOwner, definition: resolveMetafieldDefinition, ...referenceResolvers, ...metafieldTranslationResolvers });
+    attach("MetaobjectField", { ...referenceResolvers, thumbnail: metaobjectThumbnail });
     // Expand saved selectors on both root and nested reads, inside the normal access guards.
     // Mutation target selection takes a versioned snapshot separately before execution.
     for (const type of Object.values(schema.getTypeMap())) {

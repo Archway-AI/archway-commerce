@@ -16,7 +16,7 @@ const PERSONAL = new Set([
   "email", "emailAddress", "customerName", "cardholderName", "displayName", "phone", "phoneNumber", "firstName", "lastName", "first_name", "last_name", "company",
   "address1", "address2", "city", "zip", "province", "provinceCode", "province_code",
   // A saved segment can contain a name or email search in a predicate value.
-  "queryAst", "savedSearchText",
+  "queryAst", "savedSearchText", "originalSource",
   "buyerEmail", "customerEmail", "contactEmail", "note", "customerNote", "declineNote", "holdReason", "hold_reason", "attentionReason", "attention_reason", "holdResolutionNote", "staffNote",
   "shippingAddress", "billingAddress", "deliveryAddress", "defaultAddress", "addresses",
   // Who did it, as the caller typed it: a staff member's name, or the customer's own on a privacy request (`by` of an action, a return's requestedBy, who placed or ended a hold).

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { createApp, installApp } from "../apps/store.ts";
-import { seedShop } from "../checkout/test-support.ts";
+import { beginCheckout, deliver, seedShop, sessionObject, stripeEvent } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { gid } from "../format.ts";
 import { createKey } from "../governance/keys.ts";
@@ -171,9 +171,33 @@ describe("Admin merchant locations", () => {
     const to = await create("Receiving");
     const origin = parseAdminGid(id)!.id;
     const destination = parseAdminGid(to)!.id;
+    const details = `query($id: ID!, $item: ID!) { location(id: $id) {
+      activatable deactivatable hasActiveInventory hasUnfulfilledOrders
+      inventoryLevel(inventoryItemId:$item) { id isActive quantities(names:["available"]) { quantity } }
+      inventoryLevels(first:1) { nodes { id } }
+      retained:inventoryLevel(inventoryItemId:$item,includeInactive:true) { id isActive }
+      all:inventoryLevels(first:1,includeInactive:true) { nodes { id isActive } }
+    } }`;
+    const item = gid("InventoryItem", 12);
+    const lookup = async (location = id) => (await gql(details, { id: location, item }, ADMIN_TOKEN)).location;
+    const empty = await lookup();
+    assert.equal(empty.activatable, false);
+    assert.equal(empty.deactivatable, true);
+    assert.equal(empty.hasActiveInventory, false);
+    assert.equal(empty.hasUnfulfilledOrders, false);
+    assert.equal(empty.inventoryLevel, null);
+    assert.equal((await lookup(gid("Location", w.shop.locationId))).deactivatable, false);
     const received = await w.admin("/inventory/adjustments", { reason: "received", name: "on_hand",
       changes: [{ locationId: origin, inventoryItemId: w.shop.B.id, delta: 7 }] });
     assert.equal(received.status, 200, await received.text());
+    const stocked = await lookup();
+    assert.equal(stocked.deactivatable, false);
+    assert.equal(stocked.hasActiveInventory, true);
+    assert.deepEqual(stocked.inventoryLevel.quantities, [{ quantity: 7 }]);
+    assert.equal(stocked.inventoryLevel.id, stocked.inventoryLevels.nodes[0].id);
+    assert.equal((await gql(details, { id, item: w.shop.B.gid }, ADMIN_TOKEN)).location.inventoryLevel, null);
+    assert.equal((await gql(details, { id, item }, outsider)).location, null);
+    assert.equal((await post(details, { id, item }, reader)).errors[0].extensions.code, "ACCESS_DENIED");
     const failed = async (source: string, dest?: string) => {
       const response = (await gql(deactivate, { id: source, to: dest, key: randomUUID() }, ADMIN_TOKEN)).locationDeactivate;
       assert.equal(response.location, null);
@@ -197,11 +221,57 @@ describe("Admin merchant locations", () => {
       where org_id = $1 and variant_id = $2 and reason = 'movement_updated' order by on_hand_delta`, [w.shop.orgId, w.shop.B.id]);
     assert.deepEqual(moved.rows, [{ location_id: origin, on_hand_delta: -7 }, { location_id: destination, on_hand_delta: 7 }]);
     assert.equal((await gql(read, { identifier: { id } })).locationByIdentifier.isActive, false);
+    const inactive = await lookup();
+    assert.equal(inactive.activatable, true);
+    assert.equal(inactive.deactivatable, false);
+    assert.equal(inactive.hasActiveInventory, false);
+    assert.equal(inactive.inventoryLevel, null);
+    assert.deepEqual(inactive.inventoryLevels.nodes, []);
+    assert.deepEqual(inactive.retained, { id: stocked.inventoryLevel.id, isActive: false });
+    assert.deepEqual(inactive.all.nodes, [inactive.retained]);
+    assert.deepEqual((await lookup(to)).inventoryLevel.quantities, [{ quantity: 7 }]);
     const missing = await post("mutation($id: ID!) { locationActivate(locationId: $id) { location { id } } }", { id }, writer);
     assert.equal(missing.errors[0].extensions.code, "BAD_USER_INPUT");
     assert.deepEqual((await gql(activate, { id, key: randomUUID() })).locationActivate,
       { location: { id, isActive: true }, locationActivateUserErrors: [] });
     assert.equal((await gql(read, { identifier: { id } })).locationByIdentifier.isActive, true);
+  });
+
+  test("an open transfer blocks deactivation at both ends even when no inventory is present", async () => {
+    const origin = await create("Transfer origin");
+    const destination = await create("Transfer destination");
+    const details = `query($from:ID!, $to:ID!) {
+      origin:location(id:$from) { deactivatable hasActiveInventory }
+      destination:location(id:$to) { deactivatable hasActiveInventory }
+    }`;
+    const lookup = () => gql(details, { from: origin, to: destination }, reader);
+    const free = { deactivatable: true, hasActiveInventory: false };
+    assert.deepEqual(await lookup(), { origin: free, destination: free });
+    const draft = await w.admin("/inventory/transfers", {
+      originLocationId: parseAdminGid(origin)!.id, destinationLocationId: parseAdminGid(destination)!.id,
+      lineItems: [{ inventoryItemId: w.shop.A.id, quantity: 1 }],
+    });
+    assert.equal(draft.status, 201, await draft.text());
+    const busy = { deactivatable: false, hasActiveInventory: false };
+    assert.deepEqual(await lookup(), { origin: busy, destination: busy });
+  });
+
+  test("checkout creates outstanding work only for the assigned location", async () => {
+    const id = gid("Location", w.shop.locationId);
+    const other = await create("Unused");
+    const query = `query($id:ID!,$other:ID!) {
+      warehouse:location(id:$id){hasUnfulfilledOrders}
+      unused:location(id:$other){hasUnfulfilledOrders}
+    }`;
+    assert.equal((await gql(query, { id, other }, reader)).warehouse.hasUnfulfilledOrders, false);
+    const { checkout, sessionId } = await beginCheckout(w.app, w.shop, w.stripe, [{ variant: w.shop.B, quantity: 1 }]);
+    const event = stripeEvent("checkout.session.completed", sessionObject({
+      checkoutId: checkout.id, orgId: w.shop.orgId, sessionId, amountTotal: Number(checkout.totalMinor),
+    }));
+    assert.equal((await deliver(w.app, w.shop.orgId, event)).status, 200);
+    assert.deepEqual(await gql(query, { id, other }, reader), {
+      warehouse: { hasUnfulfilledOrders: true }, unused: { hasUnfulfilledOrders: false },
+    });
   });
 
   test("fulfillment-service locations cannot be changed through merchant actions or receive relocated stock", async () => {
@@ -211,6 +281,14 @@ describe("Admin merchant locations", () => {
     assert.deepEqual(service.userErrors, []);
     const { id, isFulfillmentService } = service.fulfillmentService.location;
     assert.equal(isFulfillmentService, true);
+    const serviceQuery = `query($id:ID!) {
+      location(id:$id){ activatable deactivatable fulfillmentService { serviceName location { id } } }
+    }`;
+    assert.deepEqual((await gql(serviceQuery, { id }, ADMIN_TOKEN)).location, {
+      activatable: false, deactivatable: false, fulfillmentService: { serviceName: "Managed service", location: { id } },
+    });
+    assert.equal((await post(serviceQuery, { id }, reader)).errors[0].extensions.code, "ACCESS_DENIED");
+    assert.equal((await gql(serviceQuery, { id: gid("Location", w.shop.locationId) }, ADMIN_TOKEN)).location.fulfillmentService, null);
     const refused = (await gql(edit, { id, input: { fulfillsOnlineOrders: false } })).locationEdit;
     assert.equal(refused.userErrors[0].code, "CANNOT_MODIFY_ONLINE_ORDER_FULFILLMENT_FOR_FS_LOCATION");
     const close = (await gql(deactivate, { id, key: randomUUID() })).locationDeactivate;
@@ -218,5 +296,23 @@ describe("Admin merchant locations", () => {
     const into = (await gql(deactivate, { id: await create("Merchant"), to: id, key: randomUUID() })).locationDeactivate;
     assert.equal(into.locationDeactivateUserErrors[0].code, "DESTINATION_LOCATION_NOT_SHOPIFY_MANAGED");
     assert.equal((await gql(read, { identifier: { id } })).locationByIdentifier.isActive, true);
+  });
+
+  test("delivery origins omit offline locations and primary domains resolve only in their shop", async () => {
+    const id = await create("Only in store");
+    const update = await gql(edit, { id, input: { fulfillsOnlineOrders: false } });
+    assert.deepEqual(update.locationEdit.userErrors, []);
+    const query = `{ locationsAvailableForDeliveryProfilesConnection(first:100) {
+      nodes { id isActive fulfillsOnlineOrders }
+    } shop { primaryDomain { id host createdAt sslEnabled url } } }`;
+    const { locationsAvailableForDeliveryProfilesConnection, shop } = await gql(query, {}, reader);
+    const nodes = locationsAvailableForDeliveryProfilesConnection.nodes;
+    assert.ok(nodes.length > 0);
+    assert.ok(nodes.every((row: Json) => row.isActive && row.fulfillsOnlineOrders && row.id !== id));
+    const readDomain = `query($id:ID!) { domain(id:$id){ id host createdAt sslEnabled url } node(id:$id){ id } }`;
+    const target = { id: shop.primaryDomain.id };
+    assert.deepEqual(await gql(readDomain, target, reader), { domain: shop.primaryDomain, node: target });
+    assert.deepEqual(await gql(readDomain, target, outsider), { domain: null, node: null });
+    assert.equal((await gql(readDomain, { id }, reader)).domain, null);
   });
 });

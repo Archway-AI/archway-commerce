@@ -79,7 +79,7 @@ export async function savedQuery(ctx: AdminGraphqlCtx, id: string, resource: str
 const resources: Record<string, string> = {
   products: "PRODUCT", productVariants: "PRODUCT", productsCount: "PRODUCT", includedProducts: "PRODUCT", includedProductsCount: "PRODUCT",
   collections: "COLLECTION", collectionsCount: "COLLECTION", discountNodes: "PRICE_RULE", discountNodesCount: "PRICE_RULE",
-  codes: "DISCOUNT_REDEEM_CODE", draftOrders: "DRAFT_ORDER", draftOrdersCount: "DRAFT_ORDER", inventoryTransfers: "INVENTORY_TRANSFER",
+  files: "FILE", codes: "DISCOUNT_REDEEM_CODE", draftOrders: "DRAFT_ORDER", draftOrdersCount: "DRAFT_ORDER", inventoryTransfers: "INVENTORY_TRANSFER",
   orders: "ORDER", ordersCount: "ORDER", pages: "PAGE", urlRedirects: "URL_REDIRECT", urlRedirectsCount: "URL_REDIRECT",
 };
 

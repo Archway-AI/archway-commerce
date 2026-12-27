@@ -227,6 +227,7 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "media.kind": FIXED_LIST,
   "menu_items.type": FIXED_LIST,
   "metafield_definitions.owner_type": FIXED_LIST,
+  "metafield_definitions.customer_account_access": FIXED_LIST,
   "metafields.owner_type": FIXED_LIST,
   "metaobjects.status": FIXED_LIST,
   "order_discounts.kind": FIXED_LIST,

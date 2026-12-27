@@ -59,6 +59,8 @@ function marketNode(ctx: AdminGraphqlCtx, market: View) {
       localCurrencies: false,
       roundingEnabled: market.currencySettings.roundingEnabled,
       baseCurrency: {
+        createdAt: market.createdAt,
+        enabled: market.status === "ACTIVE",
         currencyCode: currency,
         currencyName: () => currencyNames.of(currency),
         manualRate: async () => (await rate())?.manualRate ?? null,

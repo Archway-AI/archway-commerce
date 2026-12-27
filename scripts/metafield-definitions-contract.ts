@@ -3,7 +3,7 @@ export const metafieldDefinitionFields: Record<string, readonly string[]> = {
     "id", "name", "description", "namespace", "key", "ownerType", "pinnedPosition", "access",
     "type", "validations", "capabilities", "metafieldsCount", "metafields",
   ],
-  MetafieldAccess: ["admin", "storefront"],
+  MetafieldAccess: ["admin", "customerAccount", "storefront"],
   MetafieldCapabilities: ["uniqueValues", "cartToOrderCopyable"],
   MetafieldDefinitionUpdatePayload: ["updatedDefinition", "userErrors"],
 };
@@ -11,8 +11,8 @@ export const metafieldDefinitionFields: Record<string, readonly string[]> = {
 export const metafieldDefinitionInputs: Record<string, readonly string[]> = {
   MetafieldDefinitionInput: ["namespace", "key", "name", "description", "ownerType", "type", "validations", "pin", "access", "capabilities"],
   MetafieldDefinitionUpdateInput: ["namespace", "key", "name", "description", "ownerType", "validations", "pin", "access", "capabilities"],
-  MetafieldAccessInput: ["storefront"],
-  MetafieldAccessUpdateInput: ["storefront"],
+  MetafieldAccessInput: ["customerAccount", "storefront"],
+  MetafieldAccessUpdateInput: ["customerAccount", "storefront"],
   MetafieldCapabilityCreateInput: ["uniqueValues", "cartToOrderCopyable"],
   MetafieldCapabilityUpdateInput: ["uniqueValues", "cartToOrderCopyable"],
 };

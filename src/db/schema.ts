@@ -2772,6 +2772,9 @@ export const files = base.table(
     width: integer("width"),
     height: integer("height"),
     sizeBytes: bigint("size_bytes", { mode: "bigint" }),
+    filename: text("filename"),
+    version: integer("version").notNull().default(1),
+    updatedAt: ts("updated_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [
@@ -2795,6 +2798,7 @@ export const metafieldDefinitions = base.table(
     type: text("type").notNull(),
     validations: jsonb("validations").$type<unknown[]>().notNull().default(sql`'[]'`),
     storefrontAccess: boolean("storefront_access").notNull().default(true),
+    customerAccountAccess: text("customer_account_access").$type<"NONE" | "READ" | "READ_WRITE">().notNull().default("NONE"),
     /** Shopify's pinnedPosition: 1 is the first pinned definition of the owner type, null is unpinned (db/0500). */
     pinnedPosition: integer("pinned_position"),
     /** Shopify's capabilities.uniqueValues (db/0500). */
@@ -6049,7 +6053,7 @@ export const postPurchaseOffers = base.table(
   ],
 );
 
-export const TRANSLATABLE_RESOURCE_TYPES = ["product", "product_variant", "collection", "page", "article", "shop_policy", "metaobject", "menu", "menu_item"] as const;
+export const TRANSLATABLE_RESOURCE_TYPES = ["product", "product_variant", "collection", "page", "article", "shop_policy", "metaobject", "menu", "menu_item", "metafield"] as const;
 export type TranslatableResourceType = (typeof TRANSLATABLE_RESOURCE_TYPES)[number];
 
 export const translations = base.table(

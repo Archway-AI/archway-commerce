@@ -50,7 +50,7 @@ function fields(ctx: AdminGraphqlCtx, kind: Kind, row: Row) {
   };
 }
 
-function pageNode(ctx: AdminGraphqlCtx, row: typeof pages.$inferSelect) {
+export function pageNode(ctx: AdminGraphqlCtx, row: typeof pages.$inferSelect) {
   return {
     ...fields(ctx, "Page", row), body: row.bodyHtml, bodySummary: row.bodySummary, templateSuffix: row.templateSuffix,
     isPublished: row.published && (!row.publishedAt || row.publishedAt <= new Date()),
@@ -68,7 +68,7 @@ function blogNode(ctx: AdminGraphqlCtx, row: typeof blogs.$inferSelect) {
   };
 }
 
-function articleNode(ctx: AdminGraphqlCtx, row: typeof articles.$inferSelect) {
+export function articleNode(ctx: AdminGraphqlCtx, row: typeof articles.$inferSelect) {
   return {
     ...fields(ctx, "Article", row), body: row.contentHtml, summary: row.excerpt, tags: row.tags,
     author: row.authorName ? { name: row.authorName } : null,

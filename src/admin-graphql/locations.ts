@@ -1,13 +1,14 @@
-import { and, eq, isNotNull, or } from "drizzle-orm";
+import { and, eq, isNotNull, or, sql } from "drizzle-orm";
 import { userError } from "../admin/input.ts";
-import { fulfillmentServices, locations, metafieldDefinitions as definitions, metafields } from "../db/schema.ts";
+import { fulfillmentServices, inventoryLevels, locations, metafieldDefinitions as definitions, metafields } from "../db/schema.ts";
 import { shownBody } from "../governance/run.ts";
 import { parseLocation } from "../locations/input.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
+import { fulfillmentServiceNode } from "./fulfillment-services.ts";
 import { parseTypedGid } from "./gids.ts";
 import { merchantMetafields } from "./merchant-metafields.ts";
 import { mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
-import { findLocationByGid, locationNode } from "./queries.ts";
+import { findInventoryItemByGid, findLocationByGid, inventoryLevelNode, locationNode } from "./queries.ts";
 
 type Location = typeof locations.$inferSelect;
 type Field = { id?: string | null; namespace?: string | null; key?: string | null; type?: string | null; value?: string | null };
@@ -17,16 +18,63 @@ type Action = "cm.location.create" | "cm.location.update" | "cm.location.activat
 
 // A deactivated fulfillment service still owns its location. Its lifecycle is managed by the service actions.
 function serviceLocations(ctx: AdminGraphqlCtx) {
-  return once(ctx, "location:serviceIds", async () => {
-    const rows = await ctx.db.select({ id: fulfillmentServices.locationId }).from(fulfillmentServices)
-      .where(eq(fulfillmentServices.orgId, ctx.orgId));
-    return new Set(rows.map((r) => r.id));
+  return once(ctx, "location:services", async () => {
+    const rows = await ctx.db.select().from(fulfillmentServices).where(eq(fulfillmentServices.orgId, ctx.orgId));
+    return new Map(rows.map((r) => [r.locationId, r]));
+  });
+}
+
+// Read the blockers for deactivation without a relocation destination. The write rechecks them under lock.
+function locationActivity(ctx: AdminGraphqlCtx) {
+  return once(ctx, "location:activity", async () => {
+    const { orgId } = ctx;
+    const { rows } = await ctx.db.execute<{ id: string; stock: boolean; work: boolean; incoming: boolean; transfer: boolean; online: number }>(sql`
+      select l.id, count(*) filter (where l.active and l.fulfills_online_orders) over ()::int as online,
+        exists (select 1 from base.cm__inventory_levels where org_id = ${orgId} and location_id = l.id
+          and (on_hand <> 0 or committed <> 0 or reserved <> 0 or damaged <> 0 or quality_control <> 0 or safety_stock <> 0 or other_unavailable <> 0)) as stock,
+        (exists (select 1 from base.cm__fulfillment_orders where org_id = ${orgId} and location_id = l.id
+          and status in ('open', 'in_progress', 'on_hold', 'scheduled', 'incomplete'))
+          or exists (select 1 from base.cm__fulfillments where org_id = ${orgId} and location_id = l.id and status in ('pending','open'))) as work,
+        (exists (select 1 from base.cm__inventory_levels where org_id = ${orgId} and location_id = l.id and incoming <> 0)
+          or exists (select 1 from base.cm__purchase_orders where org_id = ${orgId} and destination_location_id = l.id
+            and status in ('ordered','partially_received'))) as incoming,
+        exists (select 1 from base.cm__inventory_transfers where org_id = ${orgId} and status in ('draft','in_transit','in_progress')
+          and l.id in (origin_location_id, destination_location_id)) as transfer
+      from base.cm__locations l where l.org_id = ${orgId}`);
+    return new Map(rows.map((row) => [row.id, row]));
   });
 }
 
 export function locationDetails(ctx: AdminGraphqlCtx, loc: Location) {
+  const activity = async () => (await locationActivity(ctx)).get(loc.id);
+  const managed = async () => (await serviceLocations(ctx)).has(loc.id);
   return {
-    isFulfillmentService: async () => (await serviceLocations(ctx)).has(loc.id),
+    isFulfillmentService: managed,
+    fulfillmentService: async () => {
+      const service = (await serviceLocations(ctx)).get(loc.id);
+      return service ? fulfillmentServiceNode(ctx, service) : null;
+    },
+    activatable: async () => !loc.active && !await managed(),
+    deactivatable: async () => {
+      if (!loc.active || loc.isDefault || await managed()) return false;
+      const row = await activity();
+      return !!row && (!loc.fulfillsOnlineOrders || row.online > 1)
+        && !row.stock && !row.work && !row.incoming && !row.transfer;
+    },
+    hasActiveInventory: async () => loc.active && !!(await activity())?.stock,
+    hasUnfulfilledOrders: async () => !!(await activity())?.work,
+    inventoryLevel: async ({ inventoryItemId, includeInactive }: { inventoryItemId: string; includeInactive?: boolean | null }) => {
+      if (!loc.active && !includeInactive) return null;
+      const result = await once(ctx, `location:levels:${inventoryItemId}`, async () => {
+        const item = await findInventoryItemByGid(ctx, inventoryItemId);
+        if (!item) return null;
+        const levels = await ctx.db.select().from(inventoryLevels)
+          .where(and(eq(inventoryLevels.orgId, ctx.orgId), eq(inventoryLevels.variantId, item.id)));
+        return { item, byLocation: new Map(levels.map((level) => [level.locationId, level])) };
+      });
+      const level = result?.byLocation.get(loc.id);
+      return result && level ? inventoryLevelNode(ctx, level, result.item, loc) : null;
+    },
     ...merchantMetafields(ctx, "LOCATION", loc.id),
   };
 }

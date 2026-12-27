@@ -24,6 +24,7 @@ import type { Principal } from "./store.ts";
 import type { MailingAddress } from "../orders/address.ts";
 import { listAddresses } from "./addresses.ts";
 import type { AddressRow } from "./addresses.ts";
+import { customerMetafieldFields } from "./account-metafields.ts";
 import { customerSubscriptionFields } from "../subscriptions/customer-api.ts";
 import { effectiveReturnShippingFeeMinor, evaluateOrderReturnEligibility, loadReturnPolicy } from "../returns/policy.ts";
 import { allReasonDefinitions, reasonDefinitionOf } from "../returns/reasons.ts";
@@ -642,6 +643,7 @@ export function customerNode(ctx: AccountCtx, c: CustomerRow) {
     draftOrders: (args: PageArgs & { sortKey?: string | null; query?: string | null }) => draftOrdersForAccount(ctx, args),
     orders: (args: PageArgs & { sortKey?: string | null; query?: string | null }) => orderConnection(ctx, args),
     return: ({ id }: { id: string }) => returnForAccount(ctx, id),
+    ...customerMetafieldFields(ctx),
     // Subscription contracts (src/subscriptions): the customer's own, as Shopify's Customer fields.
     ...customerSubscriptionFields(ctx),
   };

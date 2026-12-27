@@ -36,9 +36,11 @@ export type FileRow = typeof cm.files.$inferSelect;
 
 export const definitionKey = (ownerType: string, namespace: string, key: string) => `${ownerType}:${namespace}.${key}`;
 
-/** Every metafield definition of the shop, by owner type, namespace and key. One statement per request. */
-export async function readMetafieldDefinitions(db: Queryable, orgId: string): Promise<Map<string, MetafieldDefinition>> {
-  const rows = await db.select().from(cm.metafieldDefinitions).where(eq(cm.metafieldDefinitions.orgId, orgId));
+/** One statement for the requested definition keys. Omit keys for shop-wide reads. */
+export async function readMetafieldDefinitions(db: Queryable, orgId: string, keys?: Pick<MetafieldRow, "ownerType" | "namespace" | "key">[]): Promise<Map<string, MetafieldDefinition>> {
+  const d = cm.metafieldDefinitions;
+  const selected = keys?.map((k) => and(eq(d.ownerType, k.ownerType), eq(d.namespace, k.namespace), eq(d.key, k.key)));
+  const rows = await db.select().from(d).where(and(eq(d.orgId, orgId), selected ? or(...selected) ?? sql`false` : undefined));
   return new Map(rows.map((r) => [definitionKey(r.ownerType, r.namespace, r.key), r]));
 }
 
@@ -100,7 +102,7 @@ function storefrontAccessInput(body: Record<string, unknown>, at: string[]): boo
   const access = object(body.access, "access");
   for (const key of Object.keys(access)) {
     if (key === "admin") throw userError(400, [...at, "access", "admin"], "Admin access is set by the app that owns a definition, not for a merchant's own", "ADMIN_ACCESS_INPUT_NOT_ALLOWED");
-    if (key !== "storefront") throw userError(400, [...at, "access", key], `access.${key} is not supported`, "INVALID_INPUT_COMBINATION");
+    if (key !== "storefront" && key !== "customerAccount") throw userError(400, [...at, "access", key], `access.${key} is not supported`, "INVALID_INPUT_COMBINATION");
   }
   if (access.storefront === undefined) return legacy;
   const level = oneOf(access.storefront, "access.storefront", ["NONE", "PUBLIC_READ"] as const);
@@ -125,7 +127,16 @@ function definitionCapabilities(body: Record<string, unknown>, at: string[]) {
   return { uniqueValues, cartToOrderCopyable: direct ?? enabled };
 }
 
-function checkCopyCapability(owner: MetafieldOwnerType, type: string, input: Partial<ReturnType<typeof metafieldDefinitionInput>>) {
+function customerAccountAccessInput(body: Record<string, unknown>) {
+  const access = body.access === undefined ? undefined : object(body.access, "access");
+  return access?.customerAccount == null ? undefined : oneOf(access.customerAccount, "access.customerAccount", ["NONE", "READ", "READ_WRITE"]);
+}
+
+function checkDefinitionCapabilities(owner: MetafieldOwnerType, type: string, input: Partial<ReturnType<typeof metafieldDefinitionInput>>) {
+  if (input.customerAccountAccess && input.customerAccountAccess !== "NONE"
+    && (owner !== "CUSTOMER" || !parseType(type) || isReferenceType(type) || input.namespace?.startsWith("app--") || input.namespace?.startsWith("$app"))) {
+    throw userError(400, ["definition", "access", "customerAccount"], "Account access requires a merchant customer field without references.", "INVALID_INPUT_COMBINATION");
+  }
   if (owner === "ORDER" || owner === "CUSTOMER") {
     if (input.storefrontAccess) {
       throw userError(
@@ -156,6 +167,7 @@ export function metafieldDefinitionInput(body: Record<string, unknown>) {
     /** Checked against the type where the definition is written, because an update does not name the type. */
     validations: body.validations as unknown,
     storefrontAccess: storefrontAccessInput(body, at),
+    customerAccountAccess: customerAccountAccessInput(body),
     ...definitionCapabilities(body, at),
     pin: bool(body.pin, "pin"),
   };
@@ -192,6 +204,19 @@ function precondition(m: Record<string, unknown>, index: number) {
   }
   return { compareDigest: digest };
 }
+
+export function accountMetafieldInput(ownerId: string, raw: Record<string, unknown>, i: number): MetafieldSetInput & { ownerType: "CUSTOMER" } {
+  const at = ["metafields", i];
+  if (raw.type != null && (typeof raw.type !== "string" || !parseType(raw.type))) {
+    throw userError(400, [...at, "type"], "Unsupported metafield type.", "INVALID_TYPE");
+  }
+  return {
+    ownerType: "CUSTOMER", ownerId, type: raw.type ?? undefined, value: raw.value,
+    key: keyPart(raw.key, "key", [...at, "key"]), namespace: keyPart(raw.namespace, "namespace", [...at, "namespace"]),
+    ...precondition(raw, i),
+  };
+}
+
 export type MetafieldDeleteInput = Omit<MetafieldInput, "ownerType" | "value" | "type"> & { ownerType: MetafieldInput["ownerType"] | "CUSTOMER" };
 /** The `metafields` array of a set or delete request (at most 25 identifiers). */
 export const metafieldInputs = (body: Record<string, unknown>) => (array(body.metafields, "metafields", 25) ?? []).map((m, i) => metafieldInput(m, `metafields[${i}]`));
@@ -329,7 +354,7 @@ export function fileInput(body: Record<string, unknown>) {
 
 // ---- references and owners --------------------------------------------------------------------------
 
-const OWNER_TABLES = {
+export const OWNER_TABLES = {
   PRODUCT: cm.products, PRODUCTVARIANT: cm.variants, COLLECTION: cm.collections, PAGE: cm.pages, ARTICLE: cm.articles, BLOG: cm.blogs, LOCATION: cm.locations, ORDER: cm.orders, CUSTOMER: cm.customers,
 } as const;
 
@@ -531,7 +556,7 @@ export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Pa
   if (!input.namespace) throw userError(400, [...at, "namespace"], "namespace is required", "BLANK");
   if (!input.key) throw userError(400, [...at, "key"], "key is required", "BLANK");
   if (!input.type) throw userError(400, [...at, "type"], "type is required", "BLANK");
-  checkCopyCapability(input.ownerType, input.type, input);
+  checkDefinitionCapabilities(input.ownerType, input.type, input);
   await lockPinOrder(tx, orgId, input.ownerType); // the same order as every other change: pin order first, then value keys
   const t = cm.metafieldDefinitions;
   const [taken] = await tx.select({ id: t.id }).from(t).where(and(eq(t.orgId, orgId), eq(t.ownerType, input.ownerType), eq(t.namespace, input.namespace), eq(t.key, input.key)));
@@ -542,6 +567,7 @@ export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Pa
   const [row] = await tx.insert(t).values({
     orgId, id: randomUUIDv7(), legacyId, ownerType: input.ownerType, namespace: input.namespace, key: input.key, name: input.name ?? input.key, description: input.description ?? null,
     type: input.type, validations, storefrontAccess: input.storefrontAccess ?? (input.ownerType !== "ORDER" && input.ownerType !== "CUSTOMER"), uniqueValues: input.uniqueValues ?? false,
+    customerAccountAccess: input.customerAccountAccess ?? "NONE",
     cartToOrderCopyable: input.cartToOrderCopyable ?? false,
   }).returning();
   await adoptMetafields(tx, row);
@@ -561,13 +587,17 @@ export async function updateMetafieldDefinition(tx: Tx, orgId: string, id: strin
   if (!same(input.ownerType, current.ownerType) || !same(input.namespace, current.namespace) || !same(input.key, current.key) || !same(input.type, current.type)) {
     throw userError(400, ["definition"], "ownerType, namespace, key and type cannot change", "INVALID_INPUT_COMBINATION");
   }
-  checkCopyCapability(current.ownerType, current.type, input);
+  checkDefinitionCapabilities(current.ownerType, current.type, { ...input, namespace: current.namespace });
+  if (current.appId && input.customerAccountAccess && input.customerAccountAccess !== "NONE") {
+    throw userError(400, ["definition", "access", "customerAccount"], "Account access requires a merchant-owned field.", "INVALID_INPUT_COMBINATION");
+  }
   const validations = checkValidationInput(current.type, input.validations);
   const enablingUnique = input.uniqueValues && !current.uniqueValues;
-  if (validations !== undefined || enablingUnique) await lockValueKey(tx, orgId, current.ownerType, current.namespace, current.key);
+  if (validations !== undefined || enablingUnique || input.customerAccountAccess !== undefined) await lockValueKey(tx, orgId, current.ownerType, current.namespace, current.key);
   if (enablingUnique) await assertValuesDistinct(tx, orgId, current);
   const [row] = await tx.update(t).set({
     name: input.name, description: input.description, validations, storefrontAccess: input.storefrontAccess, uniqueValues: input.uniqueValues,
+    customerAccountAccess: input.customerAccountAccess,
     cartToOrderCopyable: input.cartToOrderCopyable, updatedAt: sql`now()`, version: current.version + 1,
   }).where(and(eq(t.orgId, orgId), eq(t.id, id))).returning();
   if (input.pin === true && current.pinnedPosition === null) await pinDefinition(tx, orgId, row);
@@ -593,9 +623,9 @@ export async function deleteMetafieldDefinition(tx: Tx, orgId: string, id: strin
   const t = cm.metafieldDefinitions;
   const current = await lockDefinition(tx, orgId, id, expectedOwner);
   requireVersion(expected, current.version);
+  // Removing the definition also removes permission to change any retained customer values.
+  if (deleteValues || current.customerAccountAccess !== "NONE") await lockValueKey(tx, orgId, current.ownerType, current.namespace, current.key);
   if (deleteValues) {
-    // A write of one of these values holds this lock, so it cannot land after the delete.
-    await lockValueKey(tx, orgId, current.ownerType, current.namespace, current.key);
     await tx.delete(cm.metafields).where(and(eq(cm.metafields.orgId, orgId), eq(cm.metafields.ownerType, current.ownerType), eq(cm.metafields.namespace, current.namespace), eq(cm.metafields.key, current.key)));
     if (current.ownerType === "PRODUCT" || current.ownerType === "PRODUCTVARIANT") {
       const prefix = current.ownerType === "PRODUCT" ? "metafield" : "variant_metafield";
@@ -624,6 +654,19 @@ function requireMerchantField(namespace: string, definition?: MetafieldDefinitio
   }
 }
 
+type MetafieldWriter = boolean | { customerId: string };
+
+function authorizeValue(writer: MetafieldWriter, field: MetafieldDeleteInput | MetafieldSetInput, def: MetafieldDefinition | undefined, index: number) {
+  if (typeof writer === "object" && (
+    field.ownerType !== "CUSTOMER" || field.ownerId !== writer.customerId ||
+    def?.customerAccountAccess !== "READ_WRITE" || def.appId || !parseType(def.type) ||
+    isReferenceType(def.type) || !canVerifyValidations(def.type, def.validations)
+  )) {
+    throw userError(403, ["metafields", index], "The customer cannot change this metafield.", "APP_NOT_AUTHORIZED");
+  }
+  if (writer) requireMerchantField(field.namespace, def);
+}
+
 async function lockMetafieldKeys(tx: Tx, orgId: string, inputs: Pick<MetafieldSetInput, "ownerType" | "namespace" | "key">[]) {
   // Lock every key written, in a fixed order, before the definitions are read: a change to a key's unique-values setting then sees these values or waits for them.
   const keys = [...new Set(inputs.map((i) => `${i.ownerType}\u0000${i.namespace}\u0000${i.key}`))].sort();
@@ -634,11 +677,11 @@ async function lockMetafieldKeys(tx: Tx, orgId: string, inputs: Pick<MetafieldSe
  * Sets many metafields (Shopify's metafieldsSet). A definition fixes the type and its validations apply, an order's as any other owner's; without one the call names the type.
  * Returns what was written. An order's value sends no webhook: orders/updated carries the order, not its metafields, and the value is the buyer's words.
  */
-export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetInput[], merchantOnly = false) {
+export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetInput[], writer: MetafieldWriter = false) {
   if (!inputs.length) throw new WriteError(400, "metafields must not be empty");
   if (inputs.length > 25) throw new WriteError(400, "At most 25 metafields per call");
   await lockMetafieldKeys(tx, orgId, inputs);
-  const defs = await readMetafieldDefinitions(tx, orgId);
+  const defs = await readMetafieldDefinitions(tx, orgId, inputs);
   const budget = regexBudget(); // one time limit for every pattern match of the call
   const seen = new Set<string>();
   const written: { id: string; legacyId: number; ownerType: string; ownerId: string; namespace: string; key: string; type: string; value: string; version: number; createdAt: string; updatedAt: string }[] = [];
@@ -651,7 +694,10 @@ export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetI
     if (seen.has(dedupe)) throw new WriteError(400, `${at}: the same metafield appears twice`);
     seen.add(dedupe);
     const def = defs.get(definitionKey(input.ownerType, input.namespace, input.key));
-    if (merchantOnly) requireMerchantField(input.namespace, def);
+    authorizeValue(writer, input, def, i);
+    if (typeof writer === "object" && input.type && input.type !== def?.type) {
+      throw userError(400, ["metafields", i, "type"], "The type does not match the definition.", "INVALID_TYPE");
+    }
     const type = def?.type ?? input.type;
     if (!type) throw new WriteError(400, `${at}.type is required when no definition exists for ${input.namespace}.${input.key}`);
     if (def && input.type && input.type !== def.type) throw new WriteError(400, `${at}.type must be ${def.type} (the definition's type)`);
@@ -695,15 +741,15 @@ export async function setMetafields(tx: Tx, orgId: string, inputs: MetafieldSetI
   return { metafields: written };
 }
 
-export async function deleteMetafields(tx: Tx, orgId: string, inputs: MetafieldDeleteInput[], merchantOnly = false) {
+export async function deleteMetafields(tx: Tx, orgId: string, inputs: MetafieldDeleteInput[], writer: MetafieldWriter = false) {
   if (!inputs.length) throw new WriteError(400, "metafields must not be empty");
   if (inputs.length > 25) throw new WriteError(400, "At most 25 metafields per call");
-  if (merchantOnly) {
+  if (writer) {
     // Approval can outlive a definition. Bind the check and deletion to the same keys as a concurrent definition change.
     await lockMetafieldKeys(tx, orgId, inputs);
-    const defs = await readMetafieldDefinitions(tx, orgId);
-    for (const input of inputs) {
-      requireMerchantField(input.namespace, defs.get(definitionKey(input.ownerType, input.namespace, input.key)));
+    const defs = await readMetafieldDefinitions(tx, orgId, inputs);
+    for (const [i, input] of inputs.entries()) {
+      authorizeValue(writer, input, defs.get(definitionKey(input.ownerType, input.namespace, input.key)), i);
     }
   }
   const t = cm.metafields;
@@ -929,9 +975,19 @@ export async function upsertMetaobject(tx: Tx, orgId: string, input: ReturnType<
 
 // ---- admin writes: files -------------------------------------------------------------------------------------
 
+export async function insertFiles(tx: Tx, orgId: string, inputs: (ReturnType<typeof fileInput> & { filename?: string })[]) {
+  const ids = await allocateLegacyIds(tx, orgId, inputs.length);
+  const values = inputs.map((input, index) => ({
+    orgId, id: randomUUIDv7(), legacyId: ids[index], ...input,
+    sizeBytes: input.sizeBytes == null ? null : BigInt(input.sizeBytes),
+  }));
+  const rows = await tx.insert(cm.files).values(values).returning();
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return values.map(({ id }) => byId.get(id)!);
+}
+
 export async function createFile(tx: Tx, orgId: string, input: ReturnType<typeof fileInput>) {
-  const [legacyId] = await allocateLegacyIds(tx, orgId);
-  const [row] = await tx.insert(cm.files).values({ orgId, id: randomUUIDv7(), legacyId, ...input, sizeBytes: input.sizeBytes == null ? null : BigInt(input.sizeBytes) }).returning();
+  const [row] = await insertFiles(tx, orgId, [input]);
   return { id: row.id, legacyId: Number(row.legacyId), gid: gid(row.kind === "image" ? "MediaImage" : row.kind === "video" ? "Video" : "GenericFile", row.legacyId) };
 }
 

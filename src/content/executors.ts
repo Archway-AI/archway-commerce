@@ -13,6 +13,7 @@ import {
   deleteMetaobjectDefinition, fileInput, governedMetafieldInputs, setDefinitionPinned, metafieldDefinitionInput, metaobjectDefinitionInput, metaobjectInput, restDeleteMetafieldInputs, setBrand, setMetafields, updateMetafieldDefinition,
   updateMetaobject, updateMetaobjectDefinition, upsertMetaobject,
 } from "./data.ts";
+import { manageFiles } from "./file-batches.ts";
 import { sectionExecutors } from "./sections/executors.ts";
 import { articleInput, blogInput, createArticle, createBlog, deleteArticle, deleteBlog, deletePage, deleteTarget, updateArticle, updateBlog } from "./editorial.ts";
 import { policyInput, setPolicy } from "./blog.ts";
@@ -102,6 +103,7 @@ export function contentExecutors(write: Write): Executors {
     "cm.metaobject.upsert": write(200, (tx, org, p) => upsertMetaobject(tx, org, metaobjectInput(body(p)))),
     "cm.metaobject.delete": write(200, (tx, org, p) => deleteMetaobject(tx, org, text(p, "id"), version(p))),
 
+    "cm.file.batch": write(200, (tx, org, p) => manageFiles(tx, org, body(p))),
     "cm.file.create": write(201, (tx, org, p) => createFile(tx, org, fileInput(body(p)))),
     "cm.file.delete": write(200, (tx, org, p) => deleteFile(tx, org, text(p, "id"))),
     "cm.brand.set": write(200, (tx, org, p) => setBrand(tx, org, brandInput(body(p)))),

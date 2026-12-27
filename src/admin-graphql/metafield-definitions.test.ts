@@ -319,6 +319,12 @@ describe("Admin merchant metafield definitions and deletion", () => {
     const target = { ownerId: `gid://shopify/Order/${order.legacyId}`, namespace: identifier.namespace, key: identifier.key };
     assert.deepEqual((await gql(set, { items: [{ ...target, value: "Survey" }] })).result.userErrors, []);
     assert.equal((await post(values, { identifier }, limited.token)).errors[0].extensions.code, "ACCESS_DENIED");
+    const masked = await gql(`query($id:ID!) { order(id:$id) {
+      id metafield(namespace:"survey",key:"answer"){value}
+      metafields(first:1){ nodes{key} edges{cursor} pageInfo{hasNextPage hasPreviousPage} }
+    } }`, { id: target.ownerId }, limited.token);
+    assert.deepEqual(masked.order, { id: target.ownerId, metafield: null,
+      metafields: { nodes: [], edges: [], pageInfo: { hasNextPage: false, hasPreviousPage: false } } });
     assert.equal((await gql(values, { identifier }, reader.token)).result.metafieldsCount, 1);
     const filtered = `query($identifier:MetafieldDefinitionIdentifierInput!){
       result:metafieldDefinition(identifier:$identifier) {

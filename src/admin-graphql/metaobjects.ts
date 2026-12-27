@@ -52,10 +52,7 @@ function definitionNode(ctx: AdminGraphqlCtx, def: MetaobjectDefinition, entries
     createdAt: iso(def.createdAt), updatedAt: iso(def.updatedAt),
     access: { storefront: def.storefrontAccess ? "PUBLIC_READ" : "NONE" },
     capabilities: { publishable: { enabled: def.publishable } },
-    fieldDefinitions: def.fieldDefinitions.map((field) => {
-      const type = definitionType(field.type);
-      return { ...field, type, required: field.required ?? false, validations: typedValidations(type, field.validations) };
-    }),
+    fieldDefinitions: def.fieldDefinitions.map(fieldDefinition),
     metaobjectsCount: entriesCount ?? (async () => {
       const [row] = await ctx.db.select({ n: count() }).from(entries).where(and(eq(entries.orgId, ctx.orgId), eq(entries.definitionId, def.id)));
       return row.n;
@@ -63,10 +60,16 @@ function definitionNode(ctx: AdminGraphqlCtx, def: MetaobjectDefinition, entries
   };
 }
 
+function fieldDefinition(field: FieldDefinition) {
+  const type = definitionType(field.type);
+  return { ...field, type, required: field.required ?? false, validations: typedValidations(type, field.validations) };
+}
+
 function entryNode(def: MetaobjectDefinition, row: MetaobjectRow) {
-  const fields = def.fieldDefinitions.map(({ key, type }) => {
+  const fields = def.fieldDefinitions.map(field => {
+    const { key, type } = field;
     const value = Object.hasOwn(row.fields, key) ? row.fields[key] : null;
-    return { key, type, value, jsonValue: () => jsonValue(type, value) };
+    return { key, type, value, definition: () => fieldDefinition(field), jsonValue: () => jsonValue(type, value) };
   });
   return {
     __typename: "Metaobject", id: gid("Metaobject", row.legacyId), type: def.type, handle: row.handle,
@@ -75,6 +78,11 @@ function entryNode(def: MetaobjectDefinition, row: MetaobjectRow) {
     fields, field: ({ key }: { key: string }) => fields.find((field) => field.key === key) ?? null,
     values: () => Object.fromEntries(fields.filter((field) => field.value !== null).map((field) => [field.key, field.jsonValue()])),
   };
+}
+
+export async function referencedMetaobjects(ctx: AdminGraphqlCtx, legacyIds: string[]) {
+  const rows = await readMetaobjects(ctx.db, ctx.orgId, { legacyIds, all: true });
+  return rows.filter(({ definition }) => visible(definition.type)).map(({ definition, row }) => entryNode(definition, row));
 }
 
 export async function resolveMetaobjectNode(ctx: AdminGraphqlCtx, rawId: string) {

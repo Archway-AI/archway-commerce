@@ -137,6 +137,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.pixel.connect": E("Connect a custom pixel: it starts on the checkout and thank-you pages. Its stored values are checked again first. Only an owner; an agent's request waits for an owner to approve it.", "POST", "/custom-pixels/{id}/connect", obj({ id: uuid, expectedVersion: version })),
   "cm.pixel.disconnect": E("Disconnect a custom pixel: it stops on the checkout and thank-you pages and is kept. Only an owner; an agent's request waits for an owner to approve it.", "POST", "/custom-pixels/{id}/disconnect", obj({ id: uuid, expectedVersion: version })),
   "cm.pixel.delete": E("Delete a custom pixel. Only an owner; an agent's request waits for an owner to approve it.", "DELETE", "/custom-pixels/{id}", remove),
+  "cm.file.batch": E("Register, update or remove shop files.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("file operation, inputs and expected versions"), inputDigest: str() })),
   "cm.file.create": E("Register a file.", "POST", "/files", create("file fields"), [
     { method: "POST", path: "/media/upload" },
   ]),

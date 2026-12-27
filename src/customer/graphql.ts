@@ -22,6 +22,7 @@ import { withTx } from "../db/client.ts";
 import { draftOrderForAccount } from "./draft-orders.ts";
 import { reasonOfDefinitionId } from "../returns/reasons.ts";
 import { parseRequestBody, requestReturn } from "../returns/store.ts";
+import { changeAccountMetafields } from "./account-metafields.ts";
 import type { AccountCtx } from "./account.ts";
 import { createAddress, deleteAddress, updateAddress } from "./addresses.ts";
 import type { AddressInput } from "./addresses.ts";
@@ -109,6 +110,8 @@ export const customerAccountResolvers: Record<string, Record<string, (parent: un
     },
   },
   Mutation: {
+    metafieldsSet: (_p, { metafields }, ctx) => changeAccountMetafields(ctx, "set", metafields),
+    metafieldsDelete: (_p, { metafields }, ctx) => changeAccountMetafields(ctx, "delete", metafields),
     customerAddressCreate: async (_p, { address, defaultAddress }: { address: AddressInput; defaultAddress?: boolean | null }, ctx) => {
       const result = await createAddress(ctx.db, ctx.principal.orgId, ctx.principal.customerId, address ?? {}, defaultAddress === true, now(ctx), { requireZone: true });
       ctx.memo.delete("addresses");
