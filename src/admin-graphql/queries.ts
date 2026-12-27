@@ -1169,12 +1169,15 @@ function loadRefundRows(ctx: AdminGraphqlCtx, order: OrderRow) {
 
 // One governed payment request can book several provider refunds and gift or store credits.
 // The mutation, the order and direct node reads must all project the same group.
-async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow) {
-  return once(ctx, `refund-groups:${order.id}`, async () => {
-    const [{ rows, lines }, txRows, states, plans] = await Promise.all([
+async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow, asOf?: Date) {
+  return once(ctx, `refund-groups:${order.id}:${asOf?.getTime() ?? "current"}`, async () => {
+    const [{ rows: allRows, lines }, transactions, states, plans] = await Promise.all([
       loadRefundRows(ctx, order), loadOrderTransactions(ctx, order),
       loadOrderStates(ctx, order), refundPlansOf(ctx, order.id),
     ]);
+    // Keep later refunds and tender legs out of the receipt without hiding them on a live order read.
+    const rows = asOf ? allRows.filter(row => row.createdAt <= asOf) : allRows;
+    const txRows = asOf ? transactions.filter(row => row.createdAt <= asOf) : transactions;
     const groups = refundGroups(rows, lines, plans, txRows);
     const { links, allocations: returns } = await returnRefundsOf(ctx, order.id, rows, plans);
     const lineMap = new Map(states.map((s) => [s.line.id, s]));
@@ -1197,14 +1200,14 @@ async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow) {
   });
 }
 
-export function returnRefundResolvers(ctx: AdminGraphqlCtx, order: OrderRow, returnId: string) {
+export function returnRefundResolvers(ctx: AdminGraphqlCtx, order: OrderRow, returnId: string, asOf?: Date) {
   return {
     refunds: async (args: PageArgs) => {
-      const { byReturn, node } = await loadRefundGroups(ctx, order);
+      const { byReturn, node } = await loadRefundGroups(ctx, order, asOf);
       return paginate("Refund", byReturn.get(returnId) ?? [], group => group.anchor.id, args, node);
     },
     transactions: async (args: PageArgs) => {
-      const { byReturn, txRows, shop } = await loadRefundGroups(ctx, order);
+      const { byReturn, txRows, shop } = await loadRefundGroups(ctx, order, asOf);
       const ids = new Set((byReturn.get(returnId) ?? []).flatMap(group => refundTransactions(group, txRows).map(t => t.id)));
       return paginate("OrderTransaction", txRows.filter(t => ids.has(t.id)), t => t.id, args,
         t => transactionNode(ctx, t, order, shop?.transactions.get(t.id)));

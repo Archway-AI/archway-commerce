@@ -120,7 +120,7 @@ export function ReturnActions({
               Restock items
             </Button>
           )}
-          <Button type="button" variant="secondary" disabled={busy} data-archway-action="cm.return.close" onClick={() => post("close", {}, "Return closed.")}>
+          <Button type="button" variant="secondary" disabled={busy} data-archway-action="cm.return.close" onClick={() => post("close", { expectedVersion: returnData.version }, "Return closed.")}>
             Close return
           </Button>
           {balanceDue > 0n && (
@@ -142,7 +142,7 @@ export function ReturnActions({
       )}
 
       {returnData.status === "CLOSED" && (
-        <Button type="button" disabled={busy} data-archway-action="cm.return.reopen" onClick={() => post("reopen", {}, "Return reopened.")}>
+        <Button type="button" disabled={busy} data-archway-action="cm.return.reopen" onClick={() => post("reopen", { expectedVersion: returnData.version }, "Return reopened.")}>
           Reopen return
         </Button>
       )}
@@ -160,7 +160,7 @@ export function ReturnActions({
             <Button type="button" variant="secondary" onClick={() => setShowCancel(false)}>Keep return open</Button>
             <Button type="button" variant="destructive" disabled={busy} onClick={() => {
               setShowCancel(false);
-              void post("cancel", {}, "Return canceled.");
+              void post("cancel", { expectedVersion: returnData.version }, "Return canceled.");
             }}>Cancel return</Button>
           </DialogFooter>
         </DialogContent>

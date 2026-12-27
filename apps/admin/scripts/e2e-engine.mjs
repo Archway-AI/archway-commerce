@@ -18,6 +18,7 @@ import {
 } from "../../../src/checkout/test-support.ts";
 import { seedSections } from "../../../src/content/sections/seed.ts";
 import { createDb, withTx } from "../../../src/db/client.ts";
+import { registerBillingRoute } from "../../../src/subscriptions/test-support.ts";
 import { FakeFinance } from "../../../src/finance/fake.ts";
 import * as cm from "../../../src/db/schema.ts";
 import { emailDepsFromEnv } from "../../../src/email/config.ts";
@@ -186,6 +187,7 @@ const contractId = randomUUIDv7();
 await db.insert(cm.subscriptionContracts).values({
   orgId: shop.orgId,
   id: contractId,
+  ...await registerBillingRoute(db, shop.orgId),
   legacyId: 5001n,
   customerId: subOrder.customerId,
   status: "active",

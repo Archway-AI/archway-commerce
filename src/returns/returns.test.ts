@@ -220,6 +220,22 @@ describe("returns through the real app", () => {
     return { path, fulfillment, approved, order };
   }
 
+  test("a stale staff confirmation cannot cancel a return closed and reopened in another tab", async () => {
+    const { path, approved } = await shippedReturn();
+    const version = approved.version;
+    const closed = await ok("POST", `${path}/close`, { expectedVersion: version });
+    const reopened = await ok("POST", `${path}/reopen`, { expectedVersion: closed.return.version });
+    assert.equal((await call("POST", `${path}/cancel`, { expectedVersion: version })).status, 409);
+    assert.equal((await call("POST", `${path}/cancel?expectedVersion=${version}`, {})).status, 409);
+    assert.equal((await call("POST", `${path}/cancel`, { expectedVersion: "invalid" })).status, 400);
+    const key = { "idempotency-key": randomUUID() };
+    const body = { expectedVersion: reopened.return.version };
+    const result = await call("POST", `${path}/cancel`, body, key);
+    assert.equal(result.status, 200);
+    assert.deepEqual(await call("POST", `${path}/cancel`, body, key), result);
+    assert.equal((await call("POST", `${path}/cancel`, { expectedVersion: version }, key)).status, 409);
+  });
+
   test("cancel requires the fulfillment to remain active and then releases it", async () => {
     const { path, fulfillment, approved } = await shippedReturn();
     const cancelShipment = `/fulfillments/${fulfillment.id}/cancel`;

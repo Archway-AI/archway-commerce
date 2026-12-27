@@ -91,7 +91,7 @@ function lineNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow, line: R
 // A transition receipt is local to its mutation result. Follow it through Order.returns
 // so the same ID has one status and one set of processed quantities at every depth.
 type ReturnContext = AdminGraphqlCtx & {
-  returnReceipt?: { row: ReturnRow; received: Map<string, number> };
+  returnReceipt?: { row: ReturnRow; received: Map<string, number>; asOf: Date };
 };
 
 function returnNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow) {
@@ -99,7 +99,7 @@ function returnNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow) {
     .where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id)));
   return {
     __typename: "Return",
-    ...returnRefundResolvers(ctx, order, ret.id),
+    ...returnRefundResolvers(ctx, order, ret.id, ctx.returnReceipt?.row.id === ret.id ? ctx.returnReceipt.asOf : undefined),
     id: adminGid("Return", ret.legacyId),
     name: returnName(order, ret),
     order: () => orderNode(ctx, order),
@@ -450,7 +450,9 @@ async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartIn
       closedAt: saved.closedAt ? new Date(saved.closedAt) : null,
     };
     const received = new Map(saved.returnLineItems.map(line => [line.id, line.processedQuantity]));
-    const resultCtx = { ...ctx, memo: new Map(), returnReceipt: { row, received } };
+    // Replays use the original execution time, including when approval came after the request.
+    const asOf = ran.request.firstRunAt ?? new Date(saved.updatedAt);
+    const resultCtx = { ...ctx, memo: new Map(), returnReceipt: { row, received, asOf } };
     return { return: returnNode(resultCtx, target.order, row), userErrors: [] };
   } catch (error) {
     const userErrors = mapWriteError(error, field, codes);

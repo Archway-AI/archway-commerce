@@ -226,6 +226,16 @@ test.describe("ADMINPARITY3 item 24: Returns", () => {
     await dialog.getByRole("button", { name: "Keep return open" }).click();
     await expect(cancel).toBeFocused();
     await cancel.click();
+    // Another operator closes and reopens the return while this confirmation is on screen.
+    const path = `/returns/${new URL(page.url()).pathname.split("/").pop()}`;
+    for (const action of ["close", "reopen"]) {
+      const result = await engine(request, fx.keys.owner, fx.orgId, "post", `${path}/${action}`, {});
+      expect(result.status).toBe(200);
+    }
+    await dialog.getByRole("button", { name: "Cancel return" }).click();
+    await expect(page.getByText("This return changed since you opened it.")).toBeVisible();
+    await page.reload();
+    await cancel.click();
     await dialog.getByRole("button", { name: "Cancel return" }).click();
     const timeline = page.getByRole("region", { name: "Timeline" });
     await expect(timeline).toContainText("Return canceled");

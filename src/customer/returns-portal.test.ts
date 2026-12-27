@@ -126,6 +126,20 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     assert.equal(canceled.status, 200, JSON.stringify(canceled.json));
     const status = await (await cApp.app.request(link.pathname + link.search)).text();
     assert.match(status, /Return canceled/);
+    const history = async (email: string) => {
+      const { tokens } = await signIn(cApp, client, email);
+      const result = await query(cApp, tokens.access_token,
+        "query($id: ID!) { return(id: $id) { status timelineEvents { title happenedAt } } }",
+        { id: created.json.return.admin_graphql_api_id });
+      assert.equal(result.json.errors, undefined);
+      return result.json.data.return;
+    };
+    const record = await history("canceled-return@example.com");
+    assert.equal(record.status, "CANCELED");
+    assert.deepEqual(record.timelineEvents.at(-1), {
+      title: `Return ${created.json.return.name} canceled`, happenedAt: canceled.json.return.updatedAt,
+    });
+    assert.equal(await history("unrelated@example.com"), null);
     const after = await (await cApp.app.request(formPath)).text();
     assert.match(after, /name="select_0"/);
     const submitted = await cApp.app.request(formPath, {

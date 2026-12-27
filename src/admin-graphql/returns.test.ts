@@ -160,8 +160,16 @@ describe("Admin returns", () => {
       expectedVersion: row.version, returnLineItems: [{ returnLineItemId: first.returnLineItems.nodes[0].id.split("/").at(-1), quantity: 1 }],
     });
     await w.ok("POST", `/returns/${row.id}/refund`, { amountMinor: 300 }, 201);
+    const money = "refunds(first: 5) { nodes { id transactions(first: 5) { nodes { id } } } } transactions(first: 5) { nodes { id } }";
+    const replay = async () => (await gql(`mutation($id: ID!) {
+      returnClose(id: $id) { return { ${money} order { returns(first: 5) { nodes { id ${money} } } } } }
+    }`, { id: first.id }, ADMIN_TOKEN, "close-after-partial-credit")).returnClose.return;
+    const receipt = await replay();
+    assert.equal(receipt.refunds.nodes.length, 1);
+    await gql("mutation($id: ID!) { returnReopen(id: $id) { return { id } } }", { id: first.id });
     await w.ok("POST", `/orders/${order.number}/refunds`, { amountMinor: 100, reason: "Courtesy" }, 201);
     await w.ok("POST", `/returns/${row.id}/refund`, { amountMinor: 200 }, 201);
+    assert.deepEqual(await replay(), receipt);
 
     const fields = `id totalRefundedSet { shopMoney { amount } } return { id }
       transactions(first: 5) { nodes { id kind status } }`;

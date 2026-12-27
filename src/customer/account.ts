@@ -564,6 +564,9 @@ export function returnNode(
   if (r.declinedAt) {
     events.push({ __typename: "TimelineEvent", id: `${r.id}:declined`, happenedAt: r.declinedAt, title: `Return ${r.name} declined`, subtitle: r.decline?.reason ?? null, message: r.decline?.note ?? null });
   }
+  if (r.status === "CANCELED") {
+    events.push({ __typename: "TimelineEvent", id: `${r.id}:canceled`, happenedAt: r.updatedAt, title: `Return ${r.name} canceled`, subtitle: null, message: null });
+  }
   if (r.closedAt) {
     events.push({ __typename: "TimelineEvent", id: `${r.id}:closed`, happenedAt: r.closedAt, title: `Return ${r.name} closed`, subtitle: null, message: null });
   }
