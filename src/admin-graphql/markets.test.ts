@@ -271,4 +271,54 @@ describe("Admin regional markets", () => {
     assert.equal(gb.conditions.regionsCondition.regions.nodes[0].code, "GB");
     assert.equal((await w.events("markets/update")).length, before);
   });
+
+  test("market metafields enforce ownership, compare digests and separate market read and write grants", async () => {
+    const { market } = await ok(create, { input: { name: "Atlantic", conditions: countries("IS") } });
+    const key = { ownerId: market.id, namespace: "custom", key: "pickup_note" };
+    const input = { ...key, type: "single_line_text_field", value: "At the dock" };
+    const define = `mutation { result: metafieldDefinitionCreate(definition:{
+      ownerType: MARKET name:"Pickup note" namespace:"custom" key:"pickup_note" type:"single_line_text_field"
+    }) { createdDefinition { id ownerType } ${errors} } }`;
+    const set = `mutation($items:[MetafieldsSetInput!]!) { result: metafieldsSet(metafields:$items) {
+      metafields { id ownerType compareDigest value } ${errors}
+    } }`;
+    const erase = `mutation($items:[MetafieldIdentifierInput!]!) { result: metafieldsDelete(metafields:$items) {
+      deletedMetafields { ownerId key } userErrors { field message }
+    } }`;
+    const reader = await tokenWith("write_market_metafields");
+    for (const [query, variables] of [[define, {}], [set, { items: [input] }], [erase, { items: [key] }]] as const) {
+      const blocked = await call(query, variables, reader);
+      assert.equal(blocked.errors?.[0]?.extensions.code, "ACCESS_DENIED", JSON.stringify(blocked));
+      assert.equal(blocked.request, null);
+    }
+    const def = (await ok(define, {})).createdDefinition;
+    assert.equal(def.ownerType, "MARKET");
+    const [field] = (await ok(set, { items: [{ ...input, compareDigest: null }] })).metafields;
+    assert.equal(field.ownerType, "MARKET");
+    const byId = `query($id:ID!) { result:node(id:$id) { ... on Metafield { value definition { id } } } }`;
+    const direct = await call(byId, { id: field.id }, reader);
+    assert.equal(direct.errors, undefined);
+    assert.deepEqual(direct.result, { value: input.value, definition: { id: def.id } });
+    const owner = await call(`query($id:ID!) { result:node(id:$id) { ... on Metafield { owner { ... on Market { name } } } } }`, { id: field.id }, reader);
+    assert.equal(owner.errors?.[0]?.extensions.code, "ACCESS_DENIED");
+    const stale = await call(set, { items: [{ ...input, value: "Changed", compareDigest: null }] });
+    assert.ok(stale.result.userErrors.length);
+    const nested = await ok(`query($id:ID!) { result:market(id:$id) {
+      metafield(namespace:"custom",key:"pickup_note") { value owner { ... on Market { id } } }
+      metafields(first:1,keys:["custom.pickup_note"]) { nodes { id compareDigest } }
+    } }`, { id: market.id });
+    assert.deepEqual(nested.metafield, { value: input.value, owner: { id: market.id } });
+    assert.deepEqual(nested.metafields.nodes, [{ id: field.id, compareDigest: field.compareDigest }]);
+    await ok(set, { items: [{ ...input, compareDigest: field.compareDigest, value: "Pier 2" }] });
+    const removed = await ok(erase, { items: [key] });
+    assert.deepEqual(removed.deletedMetafields, [{ ownerId: market.id, key: key.key }]);
+    assert.equal(await ok(byId, { id: field.id }), null);
+
+    const [second] = (await ok(set, { items: [input] })).metafields;
+    await ok(remove, { id: market.id });
+    assert.equal(await ok(byId, { id: second.id }), null);
+    const rows = await w.db.execute(sql`select count(*)::int as count from base.cm__metafields
+      where org_id = ${w.shop.orgId} and owner_type = 'MARKET' and key = ${key.key}`);
+    assert.equal(rows.rows[0].count, 0);
+  });
 });

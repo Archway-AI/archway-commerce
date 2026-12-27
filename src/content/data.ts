@@ -22,7 +22,7 @@ import { carriedOrderValue, orderValueStub } from "./order-metafield-values.ts";
 // Order values are not written through the generic admin routes: their params, buyer's text included, would be stored in governance history.
 // Checkout writes them, and so does Admin GraphQL metafieldsSet, whose request keeps only a stub of each value (governedMetafieldInputs, order-metafield-values.ts).
 // Customer metafields use the same stubbed transport on both Admin REST and GraphQL so customer values never enter governance history.
-const WRITABLE_OWNERS = ["PRODUCT", "PRODUCTVARIANT", "COLLECTION", "PAGE", "ARTICLE", "BLOG", "SHOP", "LOCATION"] as const;
+const WRITABLE_OWNERS = ["PRODUCT", "PRODUCTVARIANT", "COLLECTION", "PAGE", "ARTICLE", "BLOG", "SHOP", "LOCATION", "MARKET"] as const;
 const REST_SENSITIVE_OWNERS = [...WRITABLE_OWNERS, "CUSTOMER"] as const;
 export const PRIVATE_METAFIELD_OWNERS = ["ORDER", "CUSTOMER"] as const;
 export const OWNER_TYPES = [...WRITABLE_OWNERS, "ORDER", "CUSTOMER"] as const;
@@ -355,7 +355,7 @@ export function fileInput(body: Record<string, unknown>) {
 // ---- references and owners --------------------------------------------------------------------------
 
 export const OWNER_TABLES = {
-  PRODUCT: cm.products, PRODUCTVARIANT: cm.variants, COLLECTION: cm.collections, PAGE: cm.pages, ARTICLE: cm.articles, BLOG: cm.blogs, LOCATION: cm.locations, ORDER: cm.orders, CUSTOMER: cm.customers,
+  PRODUCT: cm.products, PRODUCTVARIANT: cm.variants, COLLECTION: cm.collections, PAGE: cm.pages, ARTICLE: cm.articles, BLOG: cm.blogs, LOCATION: cm.locations, MARKET: cm.markets, ORDER: cm.orders, CUSTOMER: cm.customers,
 } as const;
 
 /** A metafield's owner must exist in this shop; the shop's own owner id is the org id. Returns the owning product id when the owner is a product or variant (its page must be refreshed). */
@@ -371,7 +371,9 @@ async function checkOwner(tx: Tx, orgId: string, ownerType: MetafieldSetInput["o
     if (!v) throw new WriteError(400, `${at}: no such variant`);
     return v.productId;
   }
-  const [row] = await tx.select({ id: t.id }).from(t as typeof cm.products).where(and(eq(t.orgId, orgId), eq(t.id, ownerId)));
+  const lookup = tx.select({ id: t.id }).from(t as typeof cm.products).where(and(eq(t.orgId, orgId), eq(t.id, ownerId)));
+  // A market deletion must see any fields being attached before it removes the owner.
+  const [row] = await (ownerType === "MARKET" ? lookup.for("key share") : lookup);
   if (!row) throw new WriteError(400, `${at}: no such ${ownerType.toLowerCase()}`);
   return ownerType === "PRODUCT" ? ownerId : null;
 }

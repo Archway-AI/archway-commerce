@@ -2,18 +2,17 @@ import { eq } from "drizzle-orm";
 import { GraphQLError, isEnumType } from "graphql";
 import { articles, collections, menus, pages, products, shopPolicies } from "../db/schema.ts";
 import { tickBatch } from "../catalog/loaders.ts";
-import { readMarkets } from "../markets/store.ts";
 import { loadStorefrontSchema } from "../schema.ts";
 import { canonicalLocale, primaryLocale, readSources, translationsByResource, type TranslatableResourceType } from "../translations/store.ts";
 import { adminGid, legacyIdFromString, parseAdminGid } from "./gids.ts";
 import { ADMIN_MAX_PAGE_SIZE, checkInputSize, connection, paginate, paginateInSql, type PageArgs } from "./paging.ts";
 import { runGoverned } from "./mutations.ts";
-import { resolveMarketNode } from "./markets.ts";
+import { shopLocales } from "./market-web-presences.ts";
+import { marketRows, resolveMarketNode } from "./markets.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 
 type Resolvers = Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown>;
 
-const marketsOf = (ctx: AdminGraphqlCtx) => once(ctx, "translation-markets", () => readMarkets(ctx.db, ctx.orgId));
 const languageNames = new Intl.DisplayNames(["en"], { type: "language" });
 let available: { isoCode: string; name: string }[] | undefined;
 
@@ -28,21 +27,6 @@ function availableLocales() {
     return [{ isoCode, name: languageNames.of(isoCode) ?? isoCode }];
   });
   return available;
-}
-
-async function shopLocales(ctx: AdminGraphqlCtx, published?: boolean | null) {
-  const markets = await marketsOf(ctx);
-  const primary = primaryLocale(markets);
-  const locales = new Map([[primary, true]]);
-  for (const market of markets) {
-    for (const language of market.languages) {
-      const locale = canonicalLocale(language);
-      if (locale) locales.set(locale, market.enabled || !!locales.get(locale));
-    }
-  }
-  return [...locales].sort(([a], [b]) => a.localeCompare(b)).filter(([, live]) => !published || live).map(([locale, live]) => ({
-    locale, name: languageNames.of(locale) ?? locale, primary: locale === primary, published: live,
-  }));
 }
 
 // Only public resource types with stable numeric GIDs. Metaobjects can be private to a different app.
@@ -62,7 +46,7 @@ async function marketOf(ctx: AdminGraphqlCtx, id?: string | null) {
   if (id == null) return null;
   const parsed = parseAdminGid(id);
   if (parsed?.type !== "Market" || parsed.query.size) return undefined;
-  return (await marketsOf(ctx)).find((m) => String(m.legacyId) === parsed.id)?.id;
+  return (await marketRows(ctx)).find((m) => String(m.legacyId) === parsed.id)?.id;
 }
 
 function translationNode(ctx: AdminGraphqlCtx, row: { marketId: string | null }) {
@@ -83,7 +67,7 @@ async function resourceNodes(ctx: AdminGraphqlCtx, ids: string[]) {
         resourceId,
         translatableContent: async ({ marketId }: { marketId?: string }) => {
           if (await marketOf(ctx, marketId) === undefined) return [];
-          const locale = primaryLocale(await marketsOf(ctx));
+          const locale = primaryLocale(await marketRows(ctx));
           return source.content.map((field) => ({ ...field, locale }));
         },
         translations: async ({ locale, marketId, outdated }: { locale: string; marketId?: string; outdated?: boolean }) => {

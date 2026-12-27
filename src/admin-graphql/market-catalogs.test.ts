@@ -84,6 +84,10 @@ describe("Admin market catalogs and price lists", () => {
       }
       catalogsCount(query:$query) { count precision }
     }`;
+    for (const query of ["status:>ACTIVE", "title:<Canada"]) {
+      const invalid = await call(doc, { query, first: 1 });
+      assert.equal(invalid.errors?.[0]?.extensions.code, "BAD_USER_INPUT");
+    }
     const query = "status:active United";
     const first = await read(doc, { query, first: 1 });
     assert.deepEqual(first.catalogsCount, { count: 2, precision: "EXACT" });

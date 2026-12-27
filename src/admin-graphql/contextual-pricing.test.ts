@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { fakeDeps, FakeStripe } from "../checkout/test-support.ts";
-import { markets, shops } from "../db/schema.ts";
+import { markets, products, shops } from "../db/schema.ts";
 import { marketWorld } from "../markets/test-support.ts";
 import { ADMIN_TOKEN, type Json } from "../orders/test-support.ts";
 import { createApp } from "../server.ts";
@@ -64,6 +64,21 @@ test("country pricing follows the shopper's active market for fixed prices, conv
   }
   assert.equal(ca.minVariantPricing.auditTrail.priceAdjustments.at(-1).type, "REPLACEMENT");
   assert.equal(ca.maxVariantPricing.auditTrail.priceAdjustments.at(-1).value, "-0.21");
+
+  // A combined listing can own no variants. Its extrema still belong to their actual products.
+  const parentId = randomUUID();
+  await w.db.insert(products).values({ orgId, id: parentId, legacyId: 101n, title: "Collection tee", handle: "all-tees" });
+  await w.db.update(products).set({ combinedListingParentId: parentId }).where(and(eq(products.orgId, orgId), eq(products.legacyId, 100n)));
+  const combined = (await call(`{ product(id:"gid://shopify/Product/101") {
+    priceRangeV2 { minVariantPrice { amount currencyCode } }
+    contextualPricing(context:{country:CA}) {
+      ${range} minVariantPricing { quantityRule { productVariant { id product { id } } } }
+    }
+  } }`)).product;
+  const listing = (await call(storefrontQuery.replace('"tee"', '"all-tees"'), true)).product;
+  assert.deepEqual(combined.contextualPricing.priceRange, listing.priceRange);
+  assert.deepEqual(combined.contextualPricing.minVariantPricing.quantityRule.productVariant, { id: B.gid, product: { id: "gid://shopify/Product/100" } });
+  assert.deepEqual(combined.priceRangeV2.minVariantPrice, home.priceRange.minVariantPrice);
 
   const canada = and(eq(markets.orgId, orgId), eq(markets.id, w.ca.uuid));
   await w.db.update(markets).set({ priceAdjustmentBp: -6000 }).where(canada);

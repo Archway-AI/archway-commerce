@@ -114,7 +114,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   MetafieldDefinitionValidation: ["name", "type", "value"],
   MetaobjectAccess: ["storefront"],
   MetaobjectCapabilities: ["publishable"],
-  ShopLocale: ["locale", "name", "primary", "published"],
+  ShopLocale: ["locale", "name", "primary", "published", "marketWebPresences"],
   TranslatableResource: ["resourceId", "translatableContent", "translations"],
   Translation: ["key", "locale", "market", "outdated", "updatedAt", "value"],
   Mutation: [
@@ -574,7 +574,7 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   }
   const transferErrorCodes = transferFields.Mutation.map((name) => name[0].toUpperCase() + name.slice(1) + "UserErrorCode");
   for (const enumName of [
-    ...transferErrorCodes, "MarketUserErrorCode", "PriceListPriceUserErrorCode", "ChannelUpdateUserErrorCode", "PublicationUserErrorCode",
+    ...transferErrorCodes, "MarketUserErrorCode", "PriceListPriceUserErrorCode", "PriceListFixedPricesByProductBulkUpdateUserErrorCode", "ChannelUpdateUserErrorCode", "PublicationUserErrorCode",
     "ArticleCreateUserErrorCode", "ArticleUpdateUserErrorCode", "ArticleDeleteUserErrorCode", "PageCreateUserErrorCode", "PageUpdateUserErrorCode", "PageDeleteUserErrorCode", "BlogCreateUserErrorCode", "BlogUpdateUserErrorCode", "BlogDeleteUserErrorCode",
     "MetafieldDefinitionCreateUserErrorCode", "MetafieldDefinitionUpdateUserErrorCode", "MetafieldDefinitionDeleteUserErrorCode",
     "MetafieldDefinitionPinUserErrorCode", "MetafieldDefinitionUnpinUserErrorCode",

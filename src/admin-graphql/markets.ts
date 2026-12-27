@@ -1,7 +1,6 @@
 import { and, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { UserError } from "../admin/input.ts";
-import { marketCatalogLinks } from "./market-catalogs.ts";
 import { marketCountries, markets } from "../db/schema.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { shownBody } from "../governance/run.ts";
@@ -10,6 +9,9 @@ import { currentRate, loadPresentment, marketOfCountry, readMarkets, type Market
 import type { SearchPageArgs } from "./connections.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { adminGid, derivedLegacyId, parseTypedGid } from "./gids.ts";
+import { marketCatalogLinks } from "./market-catalogs.ts";
+import { resolveWebPresence, webPresences } from "./market-web-presences.ts";
+import { merchantMetafields } from "./merchant-metafields.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
 import { paginate, paginateInSql, type PageArgs } from "./paging.ts";
 import { loadShopRow } from "./queries.ts";
@@ -22,9 +24,9 @@ type View = ReturnType<typeof presentMarket> & {
 const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
 const currencyNames = new Intl.DisplayNames(["en"], { type: "currency" });
 
-function regionNode(ctx: AdminGraphqlCtx, code: string) {
+function regionNode(ctx: AdminGraphqlCtx, code: string, currency: ReturnType<typeof baseCurrency>) {
   const id = adminGid("MarketRegionCountry", derivedLegacyId(`${ctx.orgId}:${code}`));
-  return { __typename: "MarketRegionCountry", id, code, name: regionNames.of(code) };
+  return { __typename: "MarketRegionCountry", id, code, name: regionNames.of(code), currency };
 }
 
 async function shop(ctx: AdminGraphqlCtx) {
@@ -40,13 +42,27 @@ function exchangeRate(ctx: AdminGraphqlCtx, currency: string) {
   });
 }
 
-function marketNode(ctx: AdminGraphqlCtx, market: View) {
+function baseCurrency(ctx: AdminGraphqlCtx, market: View) {
   const currency = market.currencySettings.baseCurrency;
   const rate = () => market.rate === undefined ? exchangeRate(ctx, currency) : market.rate;
+  return {
+    createdAt: market.createdAt,
+    enabled: market.status === "ACTIVE",
+    currencyCode: currency,
+    currencyName: () => currencyNames.of(currency),
+    manualRate: async () => (await rate())?.manualRate ?? null,
+    rateUpdatedAt: async () => (await rate())?.rateUpdatedAt ?? null,
+  };
+}
+
+function marketNode(ctx: AdminGraphqlCtx, market: View) {
+  const currency = baseCurrency(ctx, market);
   const regional = market.primary || market.regions.length > 0;
   return {
     __typename: "Market",
     ...marketCatalogLinks(ctx, market.uuid),
+    webPresences: (args: PageArgs) => webPresences(ctx, args, market.uuid),
+    ...merchantMetafields(ctx, "MARKET", market.uuid),
     id: market.id, createdAt: market.createdAt, name: market.name, handle: market.handle, status: market.status,
     type: regional ? "REGION" : "NONE",
     conditions: {
@@ -54,20 +70,13 @@ function marketNode(ctx: AdminGraphqlCtx, market: View) {
       regionsCondition: regional ? {
         applicationLevel: market.primary ? "ALL" : "SPECIFIED",
         regions: (args: PageArgs) => paginate(`MarketRegion:${market.uuid}`, market.regions,
-          r => r.countryCode, args, r => regionNode(ctx, r.countryCode)),
+          r => r.countryCode, args, r => regionNode(ctx, r.countryCode, currency)),
       } : null,
     },
     currencySettings: {
       localCurrencies: false,
       roundingEnabled: market.currencySettings.roundingEnabled,
-      baseCurrency: {
-        createdAt: market.createdAt,
-        enabled: market.status === "ACTIVE",
-        currencyCode: currency,
-        currencyName: () => currencyNames.of(currency),
-        manualRate: async () => (await rate())?.manualRate ?? null,
-        rateUpdatedAt: async () => (await rate())?.rateUpdatedAt ?? null,
-      },
+      baseCurrency: currency,
     },
     priceInclusions: { inclusiveTaxPricingStrategy: market.priceInclusions.taxPricingStrategy },
   };
@@ -78,16 +87,26 @@ export function readMarketNode(ctx: AdminGraphqlCtx, row: typeof markets.$inferS
   return marketNode(ctx, { ...market, createdAt: row.createdAt.toISOString() });
 }
 
+const marketWithCountries = {
+  row: markets,
+  countries: sql<string[]>`array(select trim(${marketCountries.country}) from ${marketCountries}
+    where ${marketCountries.orgId} = ${markets.orgId} and ${marketCountries.marketId} = ${markets.id}
+    order by ${marketCountries.country})`,
+};
+
+export function marketRows(ctx: AdminGraphqlCtx) {
+  return once(ctx, "market:rows", async () => {
+    const rows = await ctx.db.select(marketWithCountries).from(markets).where(eq(markets.orgId, ctx.orgId));
+    return rows.map(({ row, countries }) => ({ ...row, countries }))
+      .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  });
+}
+
 async function lookup(ctx: AdminGraphqlCtx, raw: string) {
   const gid = parseTypedGid(raw, "Market");
   if (!gid) return null;
   const target = gid.kind === "uuid" ? eq(markets.id, gid.id) : eq(markets.legacyId, gid.legacyId);
-  const [result] = await ctx.db.select({
-    row: markets,
-    countries: sql<string[]>`array(select trim(${marketCountries.country}) from ${marketCountries}
-      where ${marketCountries.orgId} = ${markets.orgId} and ${marketCountries.marketId} = ${markets.id}
-      order by ${marketCountries.country})`,
-  }).from(markets).where(and(eq(markets.orgId, ctx.orgId), target));
+  const [result] = await ctx.db.select(marketWithCountries).from(markets).where(and(eq(markets.orgId, ctx.orgId), target));
   return result ? { ...result.row, countries: result.countries } : null;
 }
 
@@ -102,14 +121,20 @@ function countryRows(ctx: AdminGraphqlCtx) {
 }
 
 export async function resolveMarketNode(ctx: AdminGraphqlCtx, raw: string) {
+  const presence = parseTypedGid(raw, "MarketWebPresence");
+  if (presence) return resolveWebPresence(ctx, presence);
   const region = parseTypedGid(raw, "MarketRegionCountry");
   if (region?.kind !== "legacy") return byId(ctx, raw);
   const regions = await once(ctx, "market:regions", async () => {
-    const rows = await countryRows(ctx);
-    return new Map(rows.map(row => {
-      const node = regionNode(ctx, row.country.trim());
-      return [node.id, node];
-    }));
+    const result = new Map<string, ReturnType<typeof regionNode>>();
+    for (const row of await marketRows(ctx)) {
+      const currency = baseCurrency(ctx, { ...presentMarket(row), createdAt: row.createdAt.toISOString() });
+      for (const code of row.countries) {
+        const node = regionNode(ctx, code, currency);
+        result.set(node.id, node);
+      }
+    }
+    return result;
   });
   return regions.get(adminGid("MarketRegionCountry", region.legacyId)) ?? null;
 }
@@ -160,6 +185,7 @@ async function marketPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { type?: 
 }
 
 export const marketQueryResolvers = {
+  webPresences: (_: unknown, args: PageArgs, ctx: AdminGraphqlCtx) => webPresences(ctx, args),
   market: (_: unknown, { id }: { id: string }, ctx: AdminGraphqlCtx) => byId(ctx, id),
   markets: (_: unknown, args: Parameters<typeof marketPage>[1], ctx: AdminGraphqlCtx) => marketPage(ctx, args),
   marketsResolvedValues: async (_: unknown, { buyerSignal }: { buyerSignal: { countryCode: string } }, ctx: AdminGraphqlCtx) => {

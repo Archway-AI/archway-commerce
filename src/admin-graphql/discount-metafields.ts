@@ -12,6 +12,7 @@ import { withOrderMetafieldValues } from "../content/order-metafield-values.ts";
 import type { setMetafields } from "../content/data.ts";
 import { money } from "../format.ts";
 import { paramsDigest } from "../governance/canonical.ts";
+import { simpleMetafieldOwner } from "./metafield-definitions.ts";
 import { metafieldNode } from "./catalog-metafield-query.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { adminGid, parseAdminGid, parseMoneyToMinor, parseTypedGid } from "./gids.ts";
@@ -430,6 +431,7 @@ const metafieldOwners = {
   ProductVariant: ["PRODUCTVARIANT", findVariantByGid],
   Collection: ["COLLECTION", findCollectionByGid],
   Order: ["ORDER", findOrderByGid],
+  Market: ["MARKET", (ctx: AdminGraphqlCtx, id: string) => simpleMetafieldOwner(ctx, "Market", id)],
 } as const;
 
 async function metafieldBody(ctx: AdminGraphqlCtx, inputs: MetafieldInput[]) {
@@ -442,7 +444,7 @@ async function metafieldBody(ctx: AdminGraphqlCtx, inputs: MetafieldInput[]) {
     }
     const owner = parseAdminGid(input.ownerId);
     const entry = owner && Object.hasOwn(metafieldOwners, owner.type) ? metafieldOwners[owner.type as keyof typeof metafieldOwners] : null;
-    if (!entry) throw new UserError(400, "Expected a Product, ProductVariant, Collection, or Order ID", { field: [...path, "ownerId"] });
+    if (!entry) throw new UserError(400, "Expected a Product, ProductVariant, Collection, Market, or Order ID", { field: [...path, "ownerId"] });
     const [ownerType, lookup] = entry;
     const row = await lookup(ctx, input.ownerId);
     if (!row) throw new UserError(404, "Metafield owner not found", { field: [...path, "ownerId"] });

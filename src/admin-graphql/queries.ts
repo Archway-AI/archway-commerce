@@ -66,7 +66,7 @@ import { adminGid, derivedLegacyId, inventoryLevelGid, isMarketOrder, narrowDeri
 import { orderStatusLink } from "../customer/crypto.ts";
 import type { OrderMoney } from "./gids.ts";
 import type { MailingAddress } from "../orders/address.ts";
-import { catalogMembership, catalogTranslations, combinedListingRole, onlineStock, parentProductScope } from "./catalog-details.ts";
+import { catalogMembership, catalogTranslations, combinedListingRole, listingVariants, onlineStock, parentProductScope } from "./catalog-details.ts";
 import { emptyConnection, encodeAdminCursor, paginate, checkInputSize } from "./paging.ts";
 import type { PageArgs } from "./paging.ts";
 import { externalVideoOf, playableSources, stillOf } from "../catalog/media-view.ts";
@@ -583,7 +583,7 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
 
   return {
     __typename: "Product",
-    contextualPricing: productPricing(ctx, p, loadVariants),
+    contextualPricing: productPricing(ctx, p, () => listingVariants(ctx, p.id)),
     ...publishableFields(ctx, "product", p.id),
     ...planGroupFields(ctx, p.id),
     ...merchantMetafields(ctx, "PRODUCT", p.id),
@@ -603,7 +603,7 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
     inCollection: ({ id }: { id: string }) => catalogMembership(ctx, p.id, "Collection", id),
     combinedListingRole: () => combinedListingRole(ctx, p),
     compareAtPriceRange: async () => {
-      const priced = (await loadVariants()).filter((v) => v.compareAtMinor != null);
+      const priced = (await listingVariants(ctx, p.id)).filter((v) => v.compareAtMinor != null);
       if (!priced.length) return null;
       const currency = priced[0].currency.trim();
       const values = priced.map((v) => v.compareAtMinor!);
@@ -718,7 +718,7 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
     },
     tracksInventory: async () => (await loadVariants()).some((v) => v.inventoryTracked),
     priceRangeV2: async () => {
-      const vs = await loadVariants();
+      const vs = await listingVariants(ctx, p.id);
       const currency = vs[0]?.currency.trim() ?? await shopCurrency(ctx);
       if (!vs.length) return { minVariantPrice: money(0n, currency), maxVariantPrice: money(0n, currency) };
       let min = vs[0].priceMinor;
@@ -1571,7 +1571,7 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "InventoryPurchaseOrder": case "InventoryPurchaseOrderLineItem": return resolvePurchaseNode(ctx, rawId);
     case "Channel": case "Publication": return resolvePublicationNode(ctx, rawId);
     case "MarketCatalog": case "PriceList": return resolveMarketCatalogNode(ctx, rawId);
-    case "Market": case "MarketRegionCountry": return resolveMarketNode(ctx, rawId);
+    case "Market": case "MarketRegionCountry": case "MarketWebPresence": return resolveMarketNode(ctx, rawId);
     case "InventoryTransfer": case "InventoryTransferLineItem":
     case "InventoryShipment": case "InventoryShipmentLineItem": return resolveTransferNode(ctx, rawId);
     case "CalculatedOrder": case "OrderEditSession": return resolveOrderEditNode(ctx, rawId);

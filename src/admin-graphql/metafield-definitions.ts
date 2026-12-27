@@ -2,12 +2,12 @@
 import { and, count, eq, gte, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { GraphQLError, isEnumType, type GraphQLResolveInfo } from "graphql";
 import { UserError } from "../admin/input.ts";
-import { accessDenied, ordersCutoff, TYPE_NEEDS } from "../apps/guard.ts";
+import { accessDenied, metafieldReadScopes, ordersCutoff } from "../apps/guard.ts";
 import { actionNeeds, satisfies } from "../apps/scopes.ts";
 import { metafieldDefinitionInput, metafieldValueBatches, normalizedDefinitionValue, OWNER_TABLES, OWNER_TYPES, restDeleteMetafieldInputs } from "../content/data.ts";
 import { definitionType, regexBudget, typedValidations } from "../content/validations.ts";
 import { isReferenceType, METAFIELD_TYPES } from "../content/values.ts";
-import { articles, blogs, customers, metafieldDefinitions as definitions, metafields, orders, pages } from "../db/schema.ts";
+import { articles, blogs, customers, markets, metafieldDefinitions as definitions, metafields, orders, pages } from "../db/schema.ts";
 import type { MetafieldOwnerType } from "../db/schema.ts";
 import { gid } from "../format.ts";
 import { paramsDigest } from "../governance/canonical.ts";
@@ -34,7 +34,7 @@ type Resolver = (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown;
 
 export const ownerNames: Record<MetafieldOwnerType, string> = {
   ARTICLE: "Article", BLOG: "Blog", PAGE: "Page", PRODUCT: "Product", PRODUCTVARIANT: "ProductVariant",
-  COLLECTION: "Collection", CUSTOMER: "Customer", ORDER: "Order", LOCATION: "Location", SHOP: "Shop",
+  COLLECTION: "Collection", CUSTOMER: "Customer", ORDER: "Order", LOCATION: "Location", SHOP: "Shop", MARKET: "Market",
 };
 
 function invalid(message: string): never {
@@ -48,7 +48,7 @@ function requireOwner(ctx: AdminGraphqlCtx, owner: MetafieldOwnerType, field: st
   }
   const app = ctx.credential.app;
   if (!app) return;
-  const need = write ? actionNeeds("cm.metafield_definition.update", { body: { ownerType: owner } }) : TYPE_NEEDS[ownerNames[owner]];
+  const need = write ? actionNeeds("cm.metafield_definition.update", { body: { ownerType: owner } }) : metafieldReadScopes(ownerNames[owner]);
   if (!need?.length || owner === "SHOP" || owner === "LOCATION") {
     throw new GraphQLError(`App access to ${owner} metafield definitions is unavailable.`, { extensions: { code: "ACCESS_DENIED" } });
   }
@@ -285,10 +285,10 @@ function definitionWrite(operation: Operation) {
 
 type ValueIdentifier = { ownerId: string; namespace: string; key: string };
 
-async function editorialOwner(ctx: AdminGraphqlCtx, kind: "Page" | "Blog" | "Article", id: string) {
+export async function simpleMetafieldOwner(ctx: AdminGraphqlCtx, kind: "Page" | "Blog" | "Article" | "Market", id: string) {
   const key = parseTypedGid(id, kind);
   if (!key) return null;
-  const table = { Page: pages, Blog: blogs, Article: articles }[kind];
+  const table = { Page: pages, Blog: blogs, Article: articles, Market: markets }[kind];
   const [row] = await ctx.db.select({ id: table.id }).from(table).where(and(eq(table.orgId, ctx.orgId),
     key.kind === "uuid" ? eq(table.id, key.id) : eq(table.legacyId, key.legacyId)));
   return row;
@@ -296,7 +296,7 @@ async function editorialOwner(ctx: AdminGraphqlCtx, kind: "Page" | "Blog" | "Art
 
 async function ownerId(ctx: AdminGraphqlCtx, kind: string, id: string) {
   switch (kind) {
-    case "Page": case "Article": case "Blog": return (await editorialOwner(ctx, kind, id))?.id;
+    case "Page": case "Article": case "Blog": case "Market": return (await simpleMetafieldOwner(ctx, kind, id))?.id;
     case "Product": return (await findProductByGid(ctx, id))?.id;
     case "ProductVariant": return (await findVariantByGid(ctx, id))?.id;
     case "Collection": return (await findCollectionByGid(ctx, id))?.id;

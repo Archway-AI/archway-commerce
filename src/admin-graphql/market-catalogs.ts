@@ -27,6 +27,7 @@ function invalid(message: string): never {
 
 function catalogFilter({ type, query }: CatalogFilter) {
   const search = searchInSql(query, (field, op, value, prefix) => {
+    if (op !== "=" && field !== "id" && field !== "market_id") return invalid("Catalog comparisons require an ID.");
     switch (field) {
       case "id": return idMatches(markets.legacyId, markets.id, value, "MarketCatalog", op);
       case "market_id": return idMatches(markets.legacyId, markets.id, value, "Market", op);

@@ -6,7 +6,7 @@ import { marketOfCountry, readMarkets } from "../markets/store.ts";
 import { subtractMinor } from "../money/money.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { paginate, type PageArgs } from "./paging.ts";
-import { loadShopRow, variantNode } from "./queries.ts";
+import { loadProductById, loadShopRow, variantNode } from "./queries.ts";
 
 type Product = typeof products.$inferSelect;
 type Variant = typeof variants.$inferSelect;
@@ -68,7 +68,10 @@ function projection(ctx: AdminGraphqlCtx, product: Product, v: Variant, shown: S
     unitPrice: null,
     auditTrail: () => ({ priceAdjustments: adjustments(v, shown) }),
     quantityPriceBreaks,
-    quantityRule: () => quantityRule(() => variantNode(ctx, v, product)),
+    quantityRule: () => quantityRule(async () => {
+      const owner = product.id === v.productId ? product : await loadProductById(ctx, v.productId);
+      return owner && variantNode(ctx, v, owner);
+    }),
   };
 }
 

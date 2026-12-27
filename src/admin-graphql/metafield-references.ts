@@ -10,7 +10,7 @@ import { once, type AdminGraphqlCtx } from "./context.ts";
 import { articleNode, pageNode } from "./editorial.ts";
 import { fileNode } from "./file-nodes.ts";
 import { adminGid, legacyIdFromString, parseTypedGid } from "./gids.ts";
-import { ownerNames } from "./metafield-definitions.ts";
+import { ownerNames, simpleMetafieldOwner } from "./metafield-definitions.ts";
 import { referencedMetaobjects } from "./metaobjects.ts";
 import { paginate, type PageArgs } from "./paging.ts";
 import { collectionNode, customerNode, findCustomerByGid, productNode, resolveNodeById, shopNode, variantNode } from "./queries.ts";
@@ -27,6 +27,9 @@ export async function metafieldOwner(parent: unknown, _args: unknown, ctx: Admin
   const row = parent as ReturnType<typeof metafieldNode>;
   if (row.orgId !== ctx.orgId || !Object.hasOwn(ownerNames, row.ownerType)) return null;
   const type = ownerNames[row.ownerType as MetafieldOwnerType];
+  if (type === "Market" && ctx.credential.app && !satisfies(ctx.credential.app.scopes, ["read_markets"])) {
+    throw accessDenied("owner", ["read_markets"]);
+  }
   requireReader(ctx, "owner", type);
   if (type === "Shop") return row.ownerId === ctx.orgId ? shopNode(ctx) : null;
   if (["Customer", "Order"].includes(type) && !ctx.canReadPii) {
@@ -47,6 +50,11 @@ export async function resolveMetafieldNode(ctx: AdminGraphqlCtx, rawId: string) 
     id.kind === "uuid" ? eq(metafields.id, id.id) : eq(metafields.legacyId, id.legacyId)));
   if (!row) return null;
   const node = metafieldNode(row);
+  if (row.ownerType === "MARKET") {
+    // Access to the value alone does not grant the nested Market.
+    requireReader(ctx, "node", "Market");
+    return await simpleMetafieldOwner(ctx, "Market", adminGid("Market", row.ownerId)) ? node : null;
+  }
   return await metafieldOwner(node, {}, ctx) ? node : null;
 }
 

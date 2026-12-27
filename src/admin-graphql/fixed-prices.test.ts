@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { and, eq, sql } from "drizzle-orm";
+import { govRequests, products, variants } from "../db/schema.ts";
 import { createApp, installApp } from "../apps/store.ts";
 import { seedShop } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
@@ -20,6 +22,12 @@ const update = `mutation ($id:ID!, $prices:[PriceListPriceInput!]!, $ids:[ID!]!)
   result:priceListFixedPricesUpdate(priceListId:$id, pricesToAdd:$prices, variantIdsToDelete:$ids) {
     priceList { id fixedPricesCount prices(first:10, originType:FIXED) { nodes { ${fields} } } }
     pricesAdded { ${fields} } deletedFixedPriceVariantIds ${errors}
+  }
+}`;
+const byProduct = `mutation ($id:ID!, $prices:[PriceListProductPriceInput!], $ids:[ID!]) {
+  result:priceListFixedPricesByProductUpdate(priceListId:$id, pricesToAdd:$prices, pricesToDeleteByProductIds:$ids) {
+    priceList { id fixedPricesCount prices(first:2, originType:FIXED) { nodes { ${fields} } } }
+    pricesToAddProducts { id title } pricesToDeleteProducts { id title } ${errors}
   }
 }`;
 const money = (amount: string, currencyCode = "CAD") => ({ amount, currencyCode });
@@ -142,11 +150,12 @@ describe("Admin fixed prices", () => {
     assert.equal((await result(remove, { id, ids })).userErrors[0].code, "VARIANT_NOT_FOUND");
   });
 
+  const tokenWith = (scope: string) => withTx(w.db, async tx => {
+    const app = await createApp(tx, w.shop.orgId, { title: `Prices ${scope}`, kind: "custom", scopes: [scope] }, "test");
+    return (await installApp(tx, w.shop.orgId, app.id, [scope], { display: "test", keyId: null }, { merge: false })).token!.token;
+  });
+
   test("product writers can request changes and replay after approval while readers are denied", async () => {
-    const tokenWith = (scope: string) => withTx(w.db, async tx => {
-      const app = await createApp(tx, w.shop.orgId, { title: `Prices ${scope}`, kind: "custom", scopes: [scope] }, "test");
-      return (await installApp(tx, w.shop.orgId, app.id, [scope], { display: "test", keyId: null }, { merge: false })).token!.token;
-    });
     const id = list(w.gb);
     const variantId = w.shop.B.gid;
     const input = { id, prices: [{ variantId, price: money("7.75", "GBP") }] };
@@ -166,5 +175,112 @@ describe("Admin fixed prices", () => {
       await ok(op, args, key, writer);
       assert.equal(await subtotal("GB", w.shop.B), after);
     }
+  });
+
+  test("a pending deletion cannot erase a merchant's later replacement price", async () => {
+    const writer = await tokenWith("write_products");
+    const id = list(w.ca);
+    const variantId = w.shop.B.gid;
+    assert.equal(await subtotal("CA", w.shop.B), 1500n);
+    const pending = await call(remove, { id, ids: [variantId] }, undefined, writer);
+    assert.equal(pending.data.result.userErrors[0].code, "PENDING_APPROVAL");
+    await ok(add, { id, prices: [{ variantId, price: money("21") }] });
+    const before = (await w.events("markets/update")).length;
+    await w.ok("POST", `/approvals/${pending.request}/approve`, {});
+    const [request] = await w.db.select().from(govRequests).where(eq(govRequests.id, pending.request));
+    assert.equal(request.status, "failed");
+    assert.equal(await subtotal("CA", w.shop.B), 2100n);
+    assert.equal((await w.events("markets/update")).length, before);
+  });
+
+  async function teeId(orgId: string) {
+    const [tee] = await w.db.select({ id: products.id }).from(products).where(and(eq(products.orgId, orgId), eq(products.legacyId, 100n)));
+    return tee.id;
+  }
+
+  const productId = "gid://shopify/Product/100";
+  const productPrice = { productId, price: money("7.25", "GBP"), compareAtPrice: money("9.5", "GBP") };
+
+  test("product changes price every variant and can restore a mixed set of fixed and relative prices", async () => {
+    const id = list(w.gb);
+    const before = (await w.events("markets/update")).length;
+    const args = { id, prices: [productPrice] };
+    const key = crypto.randomUUID();
+    const saved = await ok(byProduct, args, key);
+    assert.deepEqual(saved.pricesToAddProducts, [{ id: productId, title: "Tee" }]);
+    assert.deepEqual(saved.pricesToDeleteProducts, []);
+    assert.equal(saved.priceList.fixedPricesCount, 2);
+    assert.deepEqual(saved.priceList.prices.nodes.map((node: Json) => node.variant.id), [w.shop.A.gid, w.shop.B.gid]);
+    assert.deepEqual(saved.priceList.prices.nodes[0].compareAtPrice, productPrice.compareAtPrice);
+    assert.equal(await subtotal("GB", w.shop.A), 725n);
+    assert.equal(await subtotal("GB", w.shop.B), 725n);
+    assert.deepEqual(await ok(byProduct, args, key), saved);
+    assert.equal((await w.events("markets/update")).length, before + 1);
+    await ok(remove, { id, ids: [w.shop.A.gid] });
+    const restored = await ok(byProduct, { id, ids: [`gid://archway/Product/${await teeId(w.shop.orgId)}`] });
+    assert.deepEqual(restored.pricesToDeleteProducts, saved.pricesToAddProducts);
+    assert.equal(restored.priceList.fixedPricesCount, 0);
+    assert.equal(await subtotal("GB", w.shop.A), 1600n);
+    assert.equal(await subtotal("GB", w.shop.B), 800n);
+  });
+
+  test("product errors never apply part of a batch, including aliases and foreign UUIDs", async () => {
+    const id = list(w.gb);
+    const other = await seedShop(w.db);
+    const before = (await w.events("markets/update")).length;
+    for (const [input, code] of [
+      [{ id }, "NO_UPDATE_OPERATIONS_SPECIFIED"],
+      [{ id: list(w.us), prices: [productPrice] }, "PRICE_LIST_DOES_NOT_EXIST"],
+      [{ id, prices: [{ ...productPrice, price: money("12") }] }, "PRICES_TO_ADD_CURRENCY_MISMATCH"],
+      [{ id, prices: [productPrice, productPrice] }, "DUPLICATE_ID_IN_INPUT"],
+      [{ id, prices: [productPrice], ids: [`gid://archway/Product/${await teeId(w.shop.orgId)}`] }, "ID_MUST_BE_MUTUALLY_EXCLUSIVE"],
+      [{ id, prices: [productPrice], ids: [`gid://shopify/Product/${await teeId(other.orgId)}`] }, "PRODUCT_DOES_NOT_EXIST"],
+    ] as const) {
+      const failure = await result(byProduct, input);
+      assert.equal(failure.userErrors[0].code, code);
+      assert.equal(failure.priceList, null);
+    }
+    assert.equal((await w.events("markets/update")).length, before);
+    assert.equal(await subtotal("GB", w.shop.B), 800n);
+  });
+
+  test("approval refuses to apply product prices to a changed set of variants", async () => {
+    const id = list(w.gb);
+    const writer = await tokenWith("write_products");
+    const target = crypto.randomUUID();
+    await w.db.insert(products).values({ orgId: w.shop.orgId, id: target, legacyId: 400n, handle: "new-item", title: "New item" });
+    const prices = [productPrice, { ...productPrice, productId: "gid://shopify/Product/400" }];
+    const pending = await call(byProduct, { id, prices }, undefined, writer);
+    assert.equal(pending.data.result.userErrors[0].code, "PENDING_APPROVAL");
+    const before = (await w.events("markets/update")).length;
+    await w.db.insert(variants).values({
+      orgId: w.shop.orgId, id: crypto.randomUUID(), productId: target, title: "Medium",
+      legacyId: 13n, position: 13, currency: "USD", priceMinor: 1500n,
+    });
+    await w.ok("POST", `/approvals/${pending.request}/approve`, {});
+    const [request] = await w.db.select().from(govRequests).where(eq(govRequests.id, pending.request));
+    assert.equal(request.status, "failed");
+    assert.equal((await w.events("markets/update")).length, before);
+    assert.equal(await subtotal("GB", w.shop.A), 1600n);
+  });
+
+  test("the 10,000 price limit counts expanded variants and mixed changes commit together", async () => {
+    const id = list(w.gb);
+    const { orgId } = w.shop;
+    const large = crypto.randomUUID();
+    await w.db.insert(products).values({ orgId, id: large, legacyId: 500n, handle: "huge", title: "Huge" });
+    await w.db.execute(sql`insert into ${variants} (org_id,id,product_id,legacy_id,title,position,currency,price_minor)
+      select ${orgId}, gen_random_uuid(), ${large}, n, 'Item ' || n, n, 'USD', 1200
+      from generate_series(1000,10999) n`);
+    const largePrice = { ...productPrice, productId: "gid://shopify/Product/500" };
+    const current = await ok(byProduct, { id, prices: [largePrice] });
+    assert.equal(current.priceList.fixedPricesCount, 10000);
+    const rejected = await result(byProduct, { id, prices: [largePrice, productPrice] });
+    assert.equal(rejected.userErrors[0].code, "PRICE_LIMIT_EXCEEDED");
+    assert.equal(await subtotal("GB", w.shop.A), 1600n);
+    const mixed = await ok(byProduct, { id, prices: [productPrice], ids: [largePrice.productId] });
+    assert.equal(mixed.pricesToDeleteProducts[0].id, largePrice.productId);
+    assert.deepEqual(mixed.pricesToAddProducts, [{ id: productId, title: "Tee" }]);
+    assert.equal(mixed.priceList.fixedPricesCount, 2);
   });
 });

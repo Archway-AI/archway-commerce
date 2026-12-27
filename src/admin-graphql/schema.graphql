@@ -5835,7 +5835,7 @@ input MailingAddressInput {
   zip: String
 }
 
-type Market implements Node {
+type Market implements HasMetafields & Node {
   catalogs(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketCatalogConnection!
   catalogsCount: Count
   conditions: MarketConditions
@@ -5843,10 +5843,13 @@ type Market implements Node {
   currencySettings: MarketCurrencySettings
   handle: String!
   id: ID!
+  metafield(namespace: String, key: String!): Metafield
+  metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
   name: String!
   priceInclusions: MarketPriceInclusions
   status: MarketStatus!
   type: MarketType!
+  webPresences(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketWebPresenceConnection!
 }
 
 type MarketCatalog implements Catalog & Node {
@@ -5968,6 +5971,7 @@ type MarketRegionConnection {
 
 type MarketRegionCountry implements MarketRegion & Node {
   code: CountryCode!
+  currency: CurrencySetting!
   id: ID!
   name: String!
 }
@@ -6123,6 +6127,25 @@ enum MarketUserErrorCode {
   GLOBAL_E_PRICING_STRATEGY_NOT_PERMITTED
   PENDING_APPROVAL
   GOVERNANCE_DENIED
+}
+
+type MarketWebPresence implements Node {
+  alternateLocales: [ShopLocale!]!
+  createdAt: DateTime!
+  defaultLocale: ShopLocale!
+  id: ID!
+  markets(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketConnection
+}
+
+type MarketWebPresenceConnection {
+  edges: [MarketWebPresenceEdge!]!
+  nodes: [MarketWebPresence!]!
+  pageInfo: PageInfo!
+}
+
+type MarketWebPresenceEdge {
+  cursor: String!
+  node: MarketWebPresence!
 }
 
 type MarketsResolvedValues {
@@ -7412,6 +7435,7 @@ type Mutation {
   pageDelete(id: ID!): PageDeletePayload
   pageUpdate(id: ID!, page: PageUpdateInput!): PageUpdatePayload
   priceListFixedPricesAdd(priceListId: ID!, prices: [PriceListPriceInput!]!): PriceListFixedPricesAddPayload
+  priceListFixedPricesByProductUpdate(pricesToAdd: [PriceListProductPriceInput!], pricesToDeleteByProductIds: [ID!], priceListId: ID!): PriceListFixedPricesByProductUpdatePayload
   priceListFixedPricesDelete(priceListId: ID!, variantIds: [ID!]!): PriceListFixedPricesDeletePayload
   priceListFixedPricesUpdate(priceListId: ID!, pricesToAdd: [PriceListPriceInput!]!, variantIdsToDelete: [ID!]!): PriceListFixedPricesUpdatePayload
   productCreate(product: ProductCreateInput, media: [CreateMediaInput!]): ProductCreatePayload
@@ -8161,6 +8185,33 @@ type PriceListFixedPricesAddPayload {
   userErrors: [PriceListPriceUserError!]!
 }
 
+type PriceListFixedPricesByProductBulkUpdateUserError {
+  code: PriceListFixedPricesByProductBulkUpdateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PriceListFixedPricesByProductBulkUpdateUserErrorCode {
+  NO_UPDATE_OPERATIONS_SPECIFIED
+  PRICES_TO_ADD_CURRENCY_MISMATCH
+  PRICE_LIST_DOES_NOT_EXIST
+  DUPLICATE_ID_IN_INPUT
+  ID_MUST_BE_MUTUALLY_EXCLUSIVE
+  PRODUCT_DOES_NOT_EXIST
+  PRICE_LIMIT_EXCEEDED
+  LOCAL_CURRENCY_GIFT_CARD_ISSUANCE_CURRENCY_MISMATCH
+  LOCAL_CURRENCY_GIFT_CARD_LIMIT_EXCEEDED
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type PriceListFixedPricesByProductUpdatePayload {
+  priceList: PriceList
+  pricesToAddProducts: [Product!]
+  pricesToDeleteProducts: [Product!]
+  userErrors: [PriceListFixedPricesByProductBulkUpdateUserError!]!
+}
+
 type PriceListFixedPricesDeletePayload {
   deletedFixedPriceVariantIds: [ID!]
   userErrors: [PriceListPriceUserError!]!
@@ -8224,6 +8275,12 @@ enum PriceListPriceUserErrorCode {
   PRICE_NOT_FIXED
   PENDING_APPROVAL
   GOVERNANCE_DENIED
+}
+
+input PriceListProductPriceInput {
+  productId: ID!
+  price: MoneyInput!
+  compareAtPrice: MoneyInput
 }
 
 enum PriceListSortKeys {
@@ -9254,6 +9311,7 @@ type QueryRoot {
   urlRedirectSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   urlRedirects(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: UrlRedirectSortKeys = ID, query: String, savedSearchId: ID): UrlRedirectConnection!
   urlRedirectsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
+  webPresences(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketWebPresenceConnection
   webhookSubscription(id: ID!): WebhookSubscription
   webhookSubscriptions(uri: String, format: WebhookSubscriptionFormat, topics: [WebhookSubscriptionTopic!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: WebhookSubscriptionSortKeys = CREATED_AT, query: String): WebhookSubscriptionConnection!
   webhookSubscriptionsCount(query: String, limit: Int = 10000): Count
@@ -10435,6 +10493,7 @@ type ShopAddress {
 
 type ShopLocale {
   locale: String!
+  marketWebPresences: [MarketWebPresence!]!
   name: String!
   primary: Boolean!
   published: Boolean!

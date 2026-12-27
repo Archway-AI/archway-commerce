@@ -64,7 +64,6 @@ const FAMILIES: readonly Family[] = [
   { resource: "marketplace_orders", support: "recorded", note: "Orders attributed to a marketplace app." },
   { resource: "marketplace_returns", support: "recorded", note: "Returns attributed to a marketplace app." },
   { resource: "markets", support: "api", note: "Manage regional markets and read resolved settings. Includes markets/* and exchange_rates/update webhooks." },
-  { resource: "market_metafields", support: "recorded", note: "Market metafields." },
   { resource: "metaobject_definitions", support: "api", note: "Metaobject definitions." },
   { resource: "metaobjects", support: "api", note: "Metaobjects." },
   { resource: "mobile_platform_applications", support: "recorded", note: "Mobile platform applications." },
@@ -102,6 +101,8 @@ const SINGLES: readonly { handle: string; support: Support; implies?: readonly s
   { handle: "read_all_orders", support: "api", note: "Extends read_orders and write_orders to orders older than 60 days. It grants nothing on its own." },
   { handle: "write_app_proxy", support: "recorded", note: "App proxy configuration." },
   { handle: "read_apps", support: "recorded", note: "The app that holds a fulfillment hold." },
+  { handle: "read_market_metafields", support: "api", note: "Read merchant market metafields and definitions." },
+  { handle: "write_market_metafields", support: "recorded", implies: ["read_market_metafields"], note: "App-owned market namespaces. Merchant-owned writes require write_markets." },
   { handle: "read_marketplace_fulfillment_orders", support: "recorded", note: "Fulfillment orders of a marketplace." },
   { handle: "read_customer_payment_methods", support: "recorded", note: "Customer payment methods." },
   { handle: "read_financial_kyc_information", support: "recorded", note: "Financial KYC information." },
@@ -374,7 +375,7 @@ const ACTION_NEEDS_EXCEPT: Readonly<Record<string, readonly string[] | null>> = 
 const TAGS_NEEDS: Readonly<Record<string, readonly string[]>> = { product: ["write_products"], order: ["write_orders"], customer: ["write_customers"] };
 /** The scope an app needs to set a metafield, by its owner's type (Admin GraphQL's METAFIELD_WRITERS in guard.ts, by GraphQL type). Other owners are a person's. */
 const METAFIELD_OWNER_NEEDS: Readonly<Record<string, readonly string[]>> = {
-  PRODUCT: PRODUCTS, PRODUCTVARIANT: PRODUCTS, COLLECTION: PRODUCTS, ORDER: ["write_orders"], CUSTOMER: ["write_customers"],
+  PRODUCT: PRODUCTS, PRODUCTVARIANT: PRODUCTS, COLLECTION: PRODUCTS, MARKET: ["write_markets"], ORDER: ["write_orders"], CUSTOMER: ["write_customers"],
 };
 
 const CONTENT_OWNERS: ReadonlySet<string> = new Set(["PAGE", "BLOG", "ARTICLE"]);

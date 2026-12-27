@@ -9,9 +9,10 @@
 import { randomUUIDv7 } from "node:crypto";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
-import { UserError, WriteError, object } from "../admin/input.ts";
-import type { Tx } from "../db/client.ts";
-import { carts, checkouts, exchangeRates, marketCountries, marketPrices, markets, orders, outbox, shops, variants } from "../db/schema.ts";
+import { UserError, WriteError, object, uuid } from "../admin/input.ts";
+import type { Queryable, Tx } from "../db/client.ts";
+import { paramsDigest } from "../governance/canonical.ts";
+import { carts, checkouts, exchangeRates, marketCountries, marketPrices, markets, metafields, orders, outbox, products, shops, variants } from "../db/schema.ts";
 import { CHECKOUT_CURRENCIES } from "../money/currencies.ts";
 import { decimal, fractionDigits, gid, parseGid } from "../format.ts";
 import { ROUNDINGS, formatRate, parseRate } from "./convert.ts";
@@ -311,6 +312,7 @@ export async function deleteMarket(tx: Tx, orgId: string, id: string, expectedVe
   const used = async (table: typeof orders | typeof carts | typeof checkouts) => (await tx.select({ n: sql<number>`count(*)::int` }).from(table).where(and(eq(table.orgId, orgId), eq(table.marketId, id))))[0].n > 0;
   if ((await used(orders)) || (await used(checkouts)) || (await used(carts))) throw new UserError(409, "Orders, checkouts or carts were made in this market; disable it instead", { code: "INVALID" });
   const market = (await readMarket(tx, orgId, id))!;
+  await tx.delete(metafields).where(and(eq(metafields.orgId, orgId), eq(metafields.ownerType, "MARKET"), eq(metafields.ownerId, id)));
   await tx.delete(markets).where(and(eq(markets.orgId, orgId), eq(markets.id, id)));
   await queue(tx, orgId, "markets/delete", marketPayload(market));
   return { deletedId: gid("Market", row.legacyId), userErrors: [] };
@@ -377,13 +379,22 @@ export function parsePriceUpdate(input: Input, currency: string) {
 
 type PriceChange =
   | { prices: PriceInput[]; currency: string; variantIds: string[] }
-  | { variantIds: string[]; requireFixed: boolean };
+  | { variantIds: string[] };
+type PriceVersion = { expectedVersion: number };
 
-async function changeMarketPrices(tx: Tx, orgId: string, marketId: string, change: PriceChange) {
+async function lockPriceMarket(tx: Tx, orgId: string, marketId: string, version?: PriceVersion) {
   const [market] = await tx.select().from(markets).where(and(eq(markets.orgId, orgId), eq(markets.id, marketId))).for("update");
   if (!market) throw new UserError(404, "Market not found");
+  if (version && market.version !== version.expectedVersion) {
+    throw new UserError(409, "The price list changed. Request this update again.", { field: "priceListId" });
+  }
+  return market;
+}
+
+async function changeMarketPrices(tx: Tx, orgId: string, marketId: string, change: PriceChange, version?: PriceVersion) {
+  const market = await lockPriceMarket(tx, orgId, marketId, version);
   const currency = market.currency.trim();
-  const requireFixed = "prices" in change || change.requireFixed;
+  const requireFixed = "prices" in change || !!version;
   if ("prices" in change && currency !== change.currency) {
     throw new UserError(409, `The market now sells in ${currency}, not ${change.currency}; send the prices again`, { field: ["prices"], code: "CURRENCY_CHANGED" });
   }
@@ -421,13 +432,18 @@ async function changeMarketPrices(tx: Tx, orgId: string, marketId: string, chang
       set: { priceMinor: sql`excluded.price_minor`, compareAtMinor: sql`excluded.compare_at_minor`, updatedAt: now },
     });
   }
-  await tx.update(markets).set({ updatedAt: now, version: sql`${markets.version} + 1` }).where(and(eq(markets.orgId, orgId), eq(markets.id, marketId)));
-  await queue(tx, orgId, "markets/update", marketPayload((await readMarket(tx, orgId, marketId))!));
+  await pricesChanged(tx, orgId, marketId, now);
   return removed.length;
 }
 
-export async function setMarketPrices(tx: Tx, orgId: string, marketId: string, prices: PriceInput[], currency: string, variantIds?: string[]) {
-  await changeMarketPrices(tx, orgId, marketId, { prices, currency, variantIds: variantIds ?? [] });
+async function pricesChanged(tx: Tx, orgId: string, marketId: string, now: Date) {
+  await tx.update(markets).set({ updatedAt: now, version: sql`${markets.version} + 1` }).where(and(eq(markets.orgId, orgId), eq(markets.id, marketId)));
+  await queue(tx, orgId, "markets/update", marketPayload((await readMarket(tx, orgId, marketId))!));
+}
+
+export async function setMarketPrices(tx: Tx, orgId: string, marketId: string, prices: PriceInput[], currency: string, options?: PriceVersion & { variantIds?: string[] }) {
+  const variantIds = options?.variantIds;
+  await changeMarketPrices(tx, orgId, marketId, { prices, currency, variantIds: variantIds ?? [] }, options);
   return {
     prices: prices.map(p => ({
       variantId: gid("ProductVariant", p.variantLegacyId),
@@ -439,13 +455,83 @@ export async function setMarketPrices(tx: Tx, orgId: string, marketId: string, p
   };
 }
 
-export async function removeMarketPrices(tx: Tx, orgId: string, marketId: string, variantIds: string[], requireFixed = false) {
-  const removedCount = await changeMarketPrices(tx, orgId, marketId, { variantIds, requireFixed });
+export async function removeMarketPrices(tx: Tx, orgId: string, marketId: string, variantIds: string[], version?: PriceVersion) {
+  const removedCount = await changeMarketPrices(tx, orgId, marketId, { variantIds }, version);
   return {
     removedCount,
-    ...(requireFixed ? { deletedFixedPriceVariantIds: variantIds.map(id => gid("ProductVariant", id)) } : {}),
+    ...(version ? { deletedFixedPriceVariantIds: variantIds.map(id => gid("ProductVariant", id)) } : {}),
     userErrors: [],
   };
+}
+
+export async function planProductPrices(db: Queryable, orgId: string, body: Input, currency: string, lock = false) {
+  const { pricesToAdd, pricesToDeleteByProductIds } = body;
+  if (!Array.isArray(pricesToAdd) || pricesToAdd.length > 250) throw bad("pricesToAdd", "Supply at most 250 products.");
+  if (!Array.isArray(pricesToDeleteByProductIds) || pricesToDeleteByProductIds.length > 250) throw bad("pricesToDeleteByProductIds", "Supply at most 250 products.");
+  if (!pricesToAdd.length && !pricesToDeleteByProductIds.length) {
+    throw bad("pricesToAdd", "Specify a product to price or remove.", "NO_UPDATE_OPERATIONS_SPECIFIED");
+  }
+  const add = pricesToAdd.map((entry, i) => {
+    const path = `pricesToAdd[${i}]`;
+    const price = object(entry, path);
+    return {
+      id: uuid(price.productId, `${path}.productId`),
+      price: amountMinor(price.price, currency, `${path}.price`),
+      compare: price.compareAtPrice == null ? null : amountMinor(price.compareAtPrice, currency, `${path}.compareAtPrice`),
+    };
+  });
+  const remove = pricesToDeleteByProductIds.map((id, i) => uuid(id, `pricesToDeleteByProductIds[${i}]`));
+  const ids = add.map(row => row.id).concat(remove);
+  const seen = new Set<string>();
+  for (const [i, id] of ids.entries()) {
+    if (seen.has(id)) {
+      const path = i < add.length ? `pricesToAdd[${i}].productId` : `pricesToDeleteByProductIds[${i - add.length}]`;
+      if (i >= add.length && add.some(row => row.id === id)) throw bad(path, "Cannot add and remove the same product.", "ID_MUST_BE_MUTUALLY_EXCLUSIVE");
+      throw bad(path, "Supply each product only once.", "DUPLICATE_ID_IN_INPUT");
+    }
+    seen.add(id);
+  }
+
+  // The product lock excludes new variants through their foreign key. Lock existing variants
+  // in ID order before checking that approval still covers the exact same set.
+  if (lock) {
+    const rows = await db.select({ id: products.id }).from(products)
+      .where(and(eq(products.orgId, orgId), inArray(products.id, ids))).orderBy(products.id).for("update");
+    if (rows.length !== ids.length) throw bad("priceListId", "A product no longer exists.", "PRODUCT_DOES_NOT_EXIST");
+  }
+  const query = db.select({ id: variants.id, productId: variants.productId }).from(variants)
+    .where(and(eq(variants.orgId, orgId), inArray(variants.productId, ids))).orderBy(variants.id);
+  const members = await (lock ? query.for("no key update") : query);
+  const priced = new Set(add.map(row => row.id));
+  const count = members.reduce((n, row) => n + Number(priced.has(row.productId)), 0);
+  if (count > 10_000) throw bad("pricesToAdd", "At most 10,000 variant prices can be added.", "PRICE_LIMIT_EXCEEDED");
+  return { add, remove, variantDigest: paramsDigest({ members }) };
+}
+
+export async function setProductPrices(tx: Tx, orgId: string, marketId: string, body: Input, currency: string, expectedVersion: number, variantDigest: string) {
+  const market = await lockPriceMarket(tx, orgId, marketId, { expectedVersion });
+  if (market.isPrimary) throw bad("priceListId", "Price list not found.", "PRICE_LIST_DOES_NOT_EXIST");
+  if (market.currency.trim() !== currency) throw bad("pricesToAdd", "The price list currency changed.", "PRICES_TO_ADD_CURRENCY_MISMATCH");
+  const change = await planProductPrices(tx, orgId, body, currency, true);
+  if (variantDigest !== change.variantDigest) throw new UserError(409, "Product variants changed. Request this update again.");
+  if (change.remove.length) {
+    const targets = tx.select({ id: variants.id }).from(variants)
+      .where(and(eq(variants.orgId, orgId), inArray(variants.productId, change.remove)));
+    await tx.delete(marketPrices).where(and(eq(marketPrices.orgId, orgId), eq(marketPrices.marketId, marketId), inArray(marketPrices.variantId, targets)));
+  }
+  const now = new Date();
+  if (change.add.length) {
+    await tx.execute(sql`
+      insert into ${marketPrices} (org_id, market_id, variant_id, price_minor, compare_at_minor, updated_at)
+      select v.org_id, ${marketId}, v.id, p.price, p.compare, ${now.toISOString()}
+      from ${variants} v
+      join jsonb_to_recordset(${JSON.stringify(change.add)}::jsonb) as p(id uuid, price bigint, compare bigint) on p.id = v.product_id
+      where v.org_id = ${orgId}
+      on conflict (org_id, market_id, variant_id) do update
+      set price_minor = excluded.price_minor, compare_at_minor = excluded.compare_at_minor, updated_at = excluded.updated_at`);
+  }
+  await pricesChanged(tx, orgId, marketId, now);
+  return { added: change.add.map(row => row.id), removed: change.remove, userErrors: [] };
 }
 
 // ---- exchange rates ---------------------------------------------------------------------------------------------

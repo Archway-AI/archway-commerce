@@ -43,7 +43,7 @@ export const base = pgSchema("base");
 
 /** A smart collection's rules, as stored (src/catalog/smart-collections.ts validates and compiles them). */
 export type CollectionRuleSet = { appliedDisjunctively: boolean; rules: { column: string; relation: string; condition: string }[] };
-export type MetafieldOwnerType = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP" | "LOCATION" | "ORDER" | "CUSTOMER";
+export type MetafieldOwnerType = "PRODUCT" | "PRODUCTVARIANT" | "COLLECTION" | "PAGE" | "ARTICLE" | "BLOG" | "SHOP" | "LOCATION" | "ORDER" | "CUSTOMER" | "MARKET";
 export type CartMetafield = { namespace: string; key: string; type: string; value: string };
 export type MenuItemType = "ARTICLE" | "BLOG" | "CATALOG" | "COLLECTION" | "COLLECTIONS" | "CUSTOMER_ACCOUNT_PAGE" | "FRONTPAGE" | "HTTP" | "METAOBJECT" | "PAGE" | "PRODUCT" | "SEARCH" | "SHOP_POLICY";
 export type FieldDefinition = { key: string; name: string; type: string; description?: string | null; required?: boolean; validations?: unknown[] };

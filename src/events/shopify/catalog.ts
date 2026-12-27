@@ -294,7 +294,7 @@ const collectionDelete: Renderer = async (_ctx, payload) => ({
 // ---- metafield definitions and metaobjects ----------------------------------------------------------
 
 /** Shopify's name for the owner of a metafield definition (the REST payload spells it as the resource's class). */
-const OWNER_TYPE = { PRODUCT: "Product", PRODUCTVARIANT: "ProductVariant", COLLECTION: "Collection", PAGE: "Page", ARTICLE: "Article", BLOG: "Blog", SHOP: "Shop", LOCATION: "Location", ORDER: "Order", CUSTOMER: "Customer" } as const;
+const OWNER_TYPE = { PRODUCT: "Product", PRODUCTVARIANT: "ProductVariant", COLLECTION: "Collection", PAGE: "Page", ARTICLE: "Article", BLOG: "Blog", SHOP: "Shop", LOCATION: "Location", ORDER: "Order", CUSTOMER: "Customer", MARKET: "Market" } as const;
 
 /** The class Shopify names a metafield type by in a delete payload: `single_line_text_field` is `ShopifyMetafields::Types::SingleLineTextFieldType` (the sample's one case; the other types, `list.*` among them, follow the same pattern as a guess). */
 const typeClass = (type: string) => `ShopifyMetafields::Types::${type.split(/[._]/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join("")}Type`;

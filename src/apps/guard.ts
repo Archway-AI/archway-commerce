@@ -107,10 +107,10 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   AllDiscountItems: DISCOUNTS, DiscountCollections: DISCOUNTS, DiscountProducts: DISCOUNTS,
   Publication: PUBLICATIONS, Channel: PUBLICATIONS, Publishable: PRODUCTS,
   Catalog: PRODUCTS, MarketCatalog: PRODUCTS, PriceList: PRODUCTS, PriceListAdjustment: PRODUCTS,
-  PriceListParent: PRODUCTS, PriceListAdjustmentSettings: PRODUCTS, PriceListPrice: PRODUCTS, PriceListPriceUserError: OPEN,
+  PriceListParent: PRODUCTS, PriceListAdjustmentSettings: PRODUCTS, PriceListPrice: PRODUCTS, PriceListPriceUserError: OPEN, PriceListFixedPricesByProductBulkUpdateUserError: OPEN,
   ProductContextualPricing: PRODUCTS, ProductVariantContextualPricing: PRODUCTS, QuantityRule: PRODUCTS,
   QuantityPriceBreak: PRODUCTS, PricingAuditTrail: PRODUCTS, AuditTrailAdjustment: PRODUCTS,
-  Market: MARKETS, MarketRegion: MARKETS, MarketRegionCountry: MARKETS, MarketConditions: MARKETS,
+  MarketWebPresence: MARKETS, Market: MARKETS, MarketRegion: MARKETS, MarketRegionCountry: MARKETS, MarketConditions: MARKETS,
   RegionsCondition: MARKETS, MarketCurrencySettings: MARKETS, MarketPriceInclusions: MARKETS, CurrencySetting: MARKETS,
   MarketsResolvedValues: MARKETS, ResolvedPriceInclusivity: MARKETS, MarketUserError: OPEN,
   DiscountCodeFreeShipping: DISCOUNTS, DiscountAutomaticFreeShipping: DISCOUNTS,
@@ -233,6 +233,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   inventoryShipmentMarkInTransit: ["write_inventory_shipments"], inventoryShipmentReceive: ["write_inventory_shipments_received_items"],
   channelUpdate: ["write_channels"], publicationUpdate: ["write_publications"],
   publishablePublish: ["write_publications"], publishableUnpublish: ["write_publications"],
+  priceListFixedPricesByProductUpdate: ["write_products"],
   priceListFixedPricesAdd: ["write_products"], priceListFixedPricesDelete: ["write_products"], priceListFixedPricesUpdate: ["write_products"],
   marketCreate: ["write_markets"], marketUpdate: ["write_markets"], marketDelete: ["write_markets"],
   discountCodeFreeShippingCreate: ["write_discounts"], discountCodeFreeShippingUpdate: ["write_discounts"],
@@ -300,7 +301,7 @@ export const TAGGABLE: Readonly<Record<string, readonly string[]>> = {
 
 /** The scopes metafieldsSet needs for each owner type it writes (Shopify's per-resource rule). Every type in a batch must be met. */
 export const METAFIELD_WRITERS: Readonly<Record<string, readonly string[]>> = {
-  Product: ["write_products"], ProductVariant: ["write_products"], Collection: ["write_products"], Order: ["write_orders"],
+  Market: ["write_markets"], Product: ["write_products"], ProductVariant: ["write_products"], Collection: ["write_products"], Order: ["write_orders"],
 };
 
 /**
@@ -318,7 +319,11 @@ function missingMetafieldScope(scopes: ReadonlySet<string>, inputs: unknown): re
 }
 
 /** Location inventory access alone does not grant access to location metafields. */
-export const metafieldReadScopes = (owner: string) => owner === "Location" ? ["read_locations"] : TYPE_NEEDS[owner];
+export function metafieldReadScopes(owner: string) {
+  if (owner === "Location") return ["read_locations"];
+  if (owner === "Market") return ["read_markets", "read_market_metafields"];
+  return TYPE_NEEDS[owner];
+}
 
 /** The scopes a node(id) read needs, by the type of the id. */
 const needOfGid = (id: unknown): readonly string[] => {
@@ -394,7 +399,7 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
   const need = (field.name === "metafield" || field.name === "metafields") && ["Product", "ProductVariant", "Collection"].includes(typeName) ? PRODUCTS
     : typeName === "Order" && (field.name === "metafield" || field.name === "metafields") ? ORDERS
     : typeName === "MetafieldDefinition" && field.name === "metafields" ? OPEN
-    : typeName === "Location" && (field.name === "metafield" || field.name === "metafields") ? metafieldReadScopes(typeName)
+    : (typeName === "Location" || typeName === "Market") && (field.name === "metafield" || field.name === "metafields") ? metafieldReadScopes(typeName)
     : TYPE_NEEDS[typeName] === CONTENT && (field.name === "metafield" || field.name === "metafields") ? CONTENT
     : typeName === "MetafieldsSetPayload" && field.name === "metafields" ? OPEN
     : TYPE_NEEDS[returned.name] ?? OPEN;

@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { variantSellable } from "../catalog/batch.ts";
 import { tickBatch } from "../catalog/loaders.ts";
@@ -54,6 +54,27 @@ export function catalogTranslations(ctx: AdminGraphqlCtx, gid: string) {
     const read = await batch(gid);
     return read ? read(args) : [];
   };
+}
+
+// Storefront orders each listing by variant position, owning product and variant ID.
+// Keep the actual owner on each row even when a parent and its child share a page.
+export function listingVariants(ctx: AdminGraphqlCtx, productId: string) {
+  type Variant = typeof variants.$inferSelect;
+  return once(ctx, "listing-prices:" + productId, async () => {
+    const batch = await once(ctx, "listing-prices", async () => tickBatch<Variant[]>(async (ids) => {
+      const groups = new Map(ids.map(id => [id, [] as Variant[]]));
+      const rows = await ctx.db.select({ variant: variants, parent: products.combinedListingParentId })
+        .from(products).innerJoin(variants, and(eq(variants.orgId, products.orgId), eq(variants.productId, products.id)))
+        .where(and(eq(products.orgId, ctx.orgId), or(inArray(products.id, ids), inArray(products.combinedListingParentId, ids))))
+        .orderBy(asc(variants.position), asc(products.legacyId), asc(variants.legacyId));
+      for (const { variant, parent } of rows) {
+        groups.get(variant.productId)?.push(variant);
+        if (parent) groups.get(parent)?.push(variant);
+      }
+      return groups;
+    }));
+    return await batch(productId) ?? [];
+  });
 }
 
 export async function combinedListingRole(ctx: AdminGraphqlCtx, product: typeof products.$inferSelect) {
