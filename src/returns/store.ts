@@ -2,6 +2,7 @@
 // States follow Shopify's Return (REQUESTED, OPEN, DECLINED, CLOSED):
 //
 //   requested --approve--> open --close--> closed          requested --decline--> declined
+//                          open <--reopen-- closed
 //
 // An open return takes goods in (`receive`) and puts them back on the shelf (`restock`).
 // When a return includes exchangeLineItems, approving reserves (commits) the exchange variant's stock, creates the exchange order line(s)
@@ -19,6 +20,10 @@ import { createHash, randomUUIDv7 } from "node:crypto";
 import { and, asc, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { UserError } from "../admin/input.ts";
+import { ordersCutoff } from "../apps/guard.ts";
+import { installationGrant } from "../apps/installation-grant.ts";
+import { expand, satisfies } from "../apps/scopes.ts";
+import type { Actor } from "../governance/port.ts";
 import { lockVariantUnderProduct, touchProduct } from "../admin/variants.ts";
 import { bundleParts } from "../bundles/stock.ts";
 import type { Queryable, Tx } from "../db/client.ts";
@@ -64,7 +69,7 @@ function lineTaxAt(line: Parameters<typeof lineValue>[0], k: number): bigint {
 }
 
 export const RETURN_TOPICS = [
-  "returns/request", "returns/approve", "returns/decline", "returns/receive", "returns/restock", "returns/close", "returns/process",
+  "returns/request", "returns/approve", "returns/decline", "returns/receive", "returns/restock", "returns/close", "returns/reopen", "returns/process",
 ] as const;
 export type ReturnTopic = (typeof RETURN_TOPICS)[number];
 
@@ -1180,10 +1185,31 @@ export async function declineReturn(tx: Tx, orgId: string, id: string, decline: 
   return moved(tx, orgId, ret, "returns/decline", { status: "declined", declineReason: decline.reason, declineNote: decline.note, declinedAt: new Date() });
 }
 
-export async function closeReturn(tx: Tx, orgId: string, id: string) {
+type Transition = "cm.return.close" | "cm.return.reopen";
+
+export function checkReturnTransition(ret: ReturnRow, action: Transition) {
+  if (action === "cm.return.close") need(ret, "open", "closed");
+  else if (ret.status !== "closed") throw new UserError(409, "Only a closed return can be reopened.", { field: "id", code: "INVALID_STATE" });
+}
+
+export async function transitionReturn(tx: Tx, orgId: string, id: string, action: Transition, expectedVersion: number, app?: Actor["app"]) {
   const ret = await loadReturn(tx, orgId, id, true);
-  need(ret, "open", "closed");
-  return moved(tx, orgId, ret, "returns/close", { status: "closed", closedAt: new Date() });
+  checkReturnTransition(ret, action);
+  sameVersion(ret, expectedVersion);
+  if (app) {
+    const grant = await installationGrant(tx, orgId, app.appId, true);
+    if (!grant || grant.id !== app.installationId) throw new UserError(403, "The requesting app is no longer installed.");
+    const scopes = expand(grant.scopes);
+    if (!satisfies(scopes, ["write_returns"])) throw new UserError(403, "The app no longer has return write access.");
+    const cutoff = ordersCutoff({ app: { scopes } });
+    if (cutoff) {
+      const [order] = await tx.select({ createdAt: orders.createdAt }).from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, ret.orderId)));
+      if (!order || order.createdAt < cutoff) throw new UserError(403, "The order is outside the app's access window.");
+    }
+  }
+  return action === "cm.return.close"
+    ? moved(tx, orgId, ret, "returns/close", { status: "closed", closedAt: new Date() })
+    : moved(tx, orgId, ret, "returns/reopen", { status: "open", closedAt: null });
 }
 
 async function lockedLines(tx: Tx, orgId: string, ret: ReturnRow, items: ItemQuantity[]) {

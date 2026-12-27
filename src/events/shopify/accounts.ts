@@ -306,10 +306,12 @@ const returnDeclined: Renderer = async (ctx, payload) => {
   return { ...returnHead(ret, order), decline: { reason: ret.declineReason, note: ret.declineNote } };
 };
 
-const returnClosed: Renderer = async (ctx, payload) => {
-  const { ret, order } = await readReturn(ctx, payload);
-  return { id: Number(ret.legacyId), admin_graphql_api_id: gid("Return", ret.legacyId), order_id: Number(order.legacyId), status: ret.status };
-};
+const returnTransition: Renderer = async (ctx, payload) => ({
+  id: payload.id,
+  admin_graphql_api_id: payload.admin_graphql_api_id,
+  order_id: payload.order_id,
+  status: ctx.topic === "returns/reopen" ? "open" : "closed",
+});
 
 // ---- selling plan groups --------------------------------------------------------------------------
 
@@ -451,7 +453,8 @@ registerRenderers({
   "returns/request": returnWhole,
   "returns/approve": returnWhole,
   "returns/decline": returnDeclined,
-  "returns/close": returnClosed,
+  "returns/close": returnTransition,
+  "returns/reopen": returnTransition,
   "selling_plan_groups/create": sellingPlanGroup,
   "selling_plan_groups/update": sellingPlanGroup,
   "selling_plan_groups/delete": sellingPlanGroupDeleted,

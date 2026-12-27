@@ -46,12 +46,13 @@ describe("Admin returns", () => {
   });
   after(async () => { await w.done(); });
 
-  function client(accessToken: string, key?: string) {
+  function client(accessToken: string, key?: string, approval = false) {
     return createAdminApiClient({
       storeDomain: "archway-test.myshopify.com", accessToken, apiVersion: "2026-10",
       customFetchApi: async (url, init) => {
         const headers = new Headers(init?.headers);
         if (key) headers.set("idempotency-key", key);
+        if (approval) headers.set("x-archway-approval", "required");
         return w.app.request(new URL(url.toString()).pathname, { ...init, headers });
       },
     });
@@ -144,6 +145,85 @@ describe("Admin returns", () => {
     assert.ok(closed.return.closedAt);
     const history = await gql(`query($orderId: ID!) { order(id: $orderId) { returns(first: 3, query: "status:closed") { nodes { id } } } }`, { orderId });
     assert.deepEqual(history.order.returns.nodes, [{ id }]);
+  });
+
+  test("reopening a closed return preserves its approval and isolates reversals, retries and stale decisions", async () => {
+    const { orderId, item } = await shipped(1, 1);
+    const { id } = (await gql(create, { input: { orderId, returnLineItems: [item] } })).returnCreate.return;
+    const close = `mutation($id: ID!) { result: returnClose(id: $id) { ${payload} } }`;
+    const reopen = `mutation($id: ID!) { result: returnReopen(id: $id) {
+      return { ${selection} order { id } } userErrors { code field message }
+    } }`;
+    const change = async (query: string, key: string, token = ADMIN_TOKEN) => (await gql(query, { id }, token, key)).result;
+    const pending = async (query: string, key: string) => {
+      const requested = await client(writer, key, true).request<Json>(query, { variables: { id } });
+      assert.equal(requested.errors, undefined);
+      assert.equal(requested.data!.result.userErrors[0].code, "PENDING_APPROVAL");
+      const [row] = (await w.t.pool.query("select id from base.cm__gov_requests where org_id=$1 and idempotency_key=$2", [w.shop.orgId, key])).rows;
+      return row.id;
+    };
+    const approve = async (requestId: string) => (await w.admin("POST", `/approvals/${requestId}/approve`, {})).json.approval.status;
+    const first = (await gql(read, { id })).return;
+    const invalid = await change(reopen, "reopen-already-open");
+    assert.equal(invalid.return, null);
+    assert.equal(invalid.userErrors[0].code, "INVALID_STATE");
+    assert.deepEqual(invalid.userErrors[0].field, ["id"]);
+    const firstClose = await pending(close, "pending-close");
+    const closed = await change(close, "close-first");
+    assert.equal(closed.return.status, "CLOSED");
+    assert.ok(closed.return.closedAt);
+    assert.ok((await client(reader).request(reopen, { variables: { id } })).errors);
+    assert.deepEqual(await change(reopen, "foreign-reopen", outsider), {
+      return: null, userErrors: [{ field: ["id"], code: "NOT_FOUND", message: "Return not found." }],
+    });
+    const firstReopen = await pending(reopen, "pending-reopen");
+    const reopened = await change(reopen, "reopen-first");
+    assert.deepEqual(reopened, { return: { ...first, order: { id: orderId } }, userErrors: [] });
+    assert.deepEqual(await change(close, "close-first"), closed);
+    assert.equal(await approve(firstClose), "failed");
+    assert.deepEqual((await gql(read, { id })).return, first);
+    const reclosed = await change(close, "close-again");
+    assert.equal(reclosed.return.status, "CLOSED");
+    assert.deepEqual(await change(reopen, "reopen-first"), reopened);
+    assert.equal(await approve(firstReopen), "failed");
+    assert.deepEqual((await gql(read, { id })).return, reclosed.return);
+    const events = await w.t.pool.query(`select topic from base.cm__outbox where org_id=$1
+      and payload->>'admin_graphql_api_id'=$2 and topic in ('returns/close', 'returns/reopen') order by created_at, id`, [w.shop.orgId, id]);
+    assert.deepEqual(events.rows.map(row => row.topic), ["returns/close", "returns/reopen", "returns/close"]);
+    assert.equal(await approve(await pending(reopen, "approve-reopen")), "executed");
+    assert.deepEqual((await gql(read, { id })).return, first);
+
+    const [ret] = (await w.t.pool.query("select id, version from base.cm__returns where org_id=$1 and legacy_id=$2", [w.shop.orgId, id.split("/").at(-1)])).rows;
+    await w.ok("POST", `/returns/${ret.id}/receive`, {
+      expectedVersion: ret.version, returnLineItems: [{ returnLineItemId: first.returnLineItems.nodes[0].id.split("/").at(-1), quantity: 1 }],
+    });
+    assert.deepEqual(await change(reopen, "reopen-first"), reopened);
+    assert.equal((await gql(read, { id })).return.returnLineItems.nodes[0].processedQuantity, 1);
+  });
+
+  test("a pending reopen cannot outlive an app's write grant", async () => {
+    const { orgId } = w.shop;
+    const { orderId, item } = await shipped(1, 1);
+    const { id } = (await gql(create, { input: { orderId, returnLineItems: [item] } })).returnCreate.return;
+    const close = `mutation($id: ID!) { returnClose(id: $id) { ${payload} } }`;
+    const closed = (await gql(close, { id })).returnClose.return;
+    const owner = await createKey(w.db, { orgId, kind: "person", role: "owner", display: "Installer" });
+    const { appId, token } = await withTx(w.db, async tx => {
+      const app = await createApp(tx, orgId, { title: "Temporary returns", kind: "custom", scopes: ["write_returns"] }, "test");
+      const grant = await installApp(tx, orgId, app.id, ["write_returns"], { display: "Owner", keyId: owner.id }, { merge: false });
+      return { appId: app.id, token: grant.token!.token };
+    });
+    const key = "reopen-expiring-grant";
+    const result = await client(token, key, true).request<Json>(`mutation($id: ID!) {
+      returnReopen(id: $id) { return { status } userErrors { code } }
+    }`, { variables: { id } });
+    assert.equal(result.errors, undefined);
+    assert.equal(result.data!.returnReopen.userErrors[0].code, "PENDING_APPROVAL");
+    const [request] = (await w.t.pool.query("select id from base.cm__gov_requests where org_id=$1 and idempotency_key=$2", [orgId, key])).rows;
+    await w.t.pool.query("update base.cm__app_installations set granted_scopes=array['read_returns'] where org_id=$1 and app_id=$2", [orgId, appId]);
+    const decision = await w.admin("POST", `/approvals/${request.id}/approve`, {});
+    assert.equal(decision.json.approval.status, "failed");
+    assert.deepEqual((await gql(read, { id })).return, closed);
   });
 
   test("declining releases capacity, creation checks approval and preserves a decimal shipping fee", async () => {

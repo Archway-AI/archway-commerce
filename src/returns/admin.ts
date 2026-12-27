@@ -88,9 +88,14 @@ export function registerReturnRoutes(app: Hono, kit: AdminKit): void {
   }));
   app.post(`${org}/returns/:returnId/close`, write("cm.return.close", async (orgId, _body, c) => {
     const returnId = id(c, "returnId");
-    await returnIn(orgId, returnId, ["open"], "closed");
-    return { id: returnId };
+    const ret = await returnIn(orgId, returnId, ["open"], "closed");
+    return { id: returnId, expectedVersion: ret.version };
   }, { action: "cm.return.close", matches: (stored, _body, c) => stored.id === c.req.param("returnId") }));
+  app.post(`${org}/returns/:returnId/reopen`, write("cm.return.reopen", async (orgId, _body, c) => {
+    const returnId = id(c, "returnId");
+    const ret = await returnIn(orgId, returnId, ["closed"], "reopened");
+    return { id: returnId, expectedVersion: ret.version };
+  }, { action: "cm.return.reopen", matches: (stored, _body, c) => stored.id === c.req.param("returnId") }));
   app.post(`${org}/returns/:returnId/shipping-label`, write("cm.shipping_label.buy", async (orgId, body, c) => {
     const returnId = id(c, "returnId");
     // The return's status is checked by the purchase (src/fulfillment/labels.ts): a requested or open return gets new postage (else 409

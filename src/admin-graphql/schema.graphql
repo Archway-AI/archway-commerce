@@ -7664,6 +7664,7 @@ type Mutation {
   returnClose(id: ID!): ReturnClosePayload
   returnCreate(returnInput: ReturnInput!): ReturnCreatePayload
   returnDeclineRequest(input: ReturnDeclineRequestInput!): ReturnDeclineRequestPayload
+  returnReopen(id: ID!): ReturnReopenPayload
   returnRequest(input: ReturnRequestInput!): ReturnRequestPayload
   savedSearchCreate(input: SavedSearchCreateInput!): SavedSearchCreatePayload
   savedSearchDelete(input: SavedSearchDeleteInput!): SavedSearchDeletePayload
@@ -10089,6 +10090,11 @@ enum ReturnReasonDefinitionSortKeys {
   HANDLE
   ID
   NAME
+}
+
+type ReturnReopenPayload {
+  return: Return
+  userErrors: [ReturnUserError!]!
 }
 
 input ReturnRequestInput {

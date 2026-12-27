@@ -12,7 +12,7 @@ import { orderLineColumns } from "../orders/state.ts";
 import { evaluateOrderReturnEligibility, loadReturnPolicy, returnWindowStatus } from "../returns/policy.ts";
 import { allReasonDefinitions, reasonDefinitionOf, reasonOfDefinitionId } from "../returns/reasons.ts";
 import {
-  calculateReturn, checkedRequestPlan, parseRequestBody, shipmentStock, returnClaims, returnName, shippedReturnLines,
+  calculateReturn, checkedRequestPlan, checkReturnTransition, parseRequestBody, type presentReturn, shipmentStock, returnClaims, returnName, shippedReturnLines,
   type OrderRow, type ReturnLineRow, type ReturnRow,
 } from "../returns/store.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
@@ -88,7 +88,7 @@ function lineNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow, line: R
   };
 }
 
-function returnNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow) {
+function returnNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow, recorded?: ReturnType<typeof presentReturn>["returnLineItems"]) {
   const lines = () => once(ctx, `return-lines:${ret.id}`, () => ctx.db.select().from(returnLines)
     .where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id)));
   return {
@@ -107,7 +107,9 @@ function returnNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow) {
     decline: ret.declineReason && { reason: ret.declineReason.toUpperCase(), note: ret.declineNote },
     totalQuantity: async () => (await lines()).reduce((sum, l) => sum + l.quantity, 0),
     returnLineItems: async (args: PageArgs & { processingStatus?: "PROCESSED" | "PROCESSABLE" | null }) => {
-      const rows = (await lines()).map((line) => lineNode(ctx, order, ret, line))
+      const received = recorded && new Map(recorded.map(line => [line.id, line.processedQuantity]));
+      const rows = (await lines()).map((line) => lineNode(ctx, order, ret, received
+        ? { ...line, receivedQuantity: received.get(line.id) ?? line.receivedQuantity } : line))
         .filter((line) => !args.processingStatus || (args.processingStatus === "PROCESSED" ? line.processedQuantity : line.processableQuantity) > 0);
       return paginate("ReturnLineItem", rows, (line) => line.id, args);
     },
@@ -376,14 +378,15 @@ async function returnPlan(ctx: AdminGraphqlCtx, action: Action | null, input: St
 }
 
 const codes = new Set(["INVALID", "NOT_FOUND", "INVALID_STATE", "PENDING_APPROVAL", "GOVERNANCE_DENIED"]);
-type Action = "cm.return.request" | "cm.return.create" | "cm.return.approve" | "cm.return.decline" | "cm.return.close";
+type Action = "cm.return.request" | "cm.return.create" | "cm.return.approve" | "cm.return.decline" | "cm.return.close" | "cm.return.reopen";
 
 async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartInput | DecisionInput) {
-  const field = [action === "cm.return.close" ? "id" : action === "cm.return.create" ? "returnInput" : "input"];
+  const transition = action === "cm.return.close" || action === "cm.return.reopen";
+  const field = [transition ? "id" : action === "cm.return.create" ? "returnInput" : "input"];
   const refused = (errors: GenericUserError[]) => ({
     return: null,
     userErrors: errors.map((error) => {
-      if (!error.field || error.field[0] === field[0] || action === "cm.return.close") return error;
+      if (!error.field || error.field[0] === field[0] || transition) return error;
       const path = error.field.map((part) => {
         if (part === "lineItemId") return "fulfillmentLineItemId";
         if (part === "customerNote" && action === "cm.return.create") return "returnReasonNote";
@@ -399,17 +402,31 @@ async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartIn
     } else {
       if (input.notifyCustomer) throw new UserError(400, "Customer notification is unavailable", { field: "notifyCustomer" });
       const target = await visibleReturn(ctx, input.id);
-      if (!target) throw new UserError(404, "Return not found", { field: "id", code: "NOT_FOUND" });
-      params = action === "cm.return.decline"
-        ? { id: target.ret.id, declineReason: input.declineReason?.toLowerCase(), declineNote: input.declineNote ?? null }
-        : { id: target.ret.id };
+      if (!target) throw new UserError(404, "Return not found.", { field: "id", code: "NOT_FOUND" });
+      const { ret } = target;
+      if (transition) {
+        const prior = await findPriorGovRequest(ctx, action);
+        if (prior && prior.id !== ret.id) throw new UserError(409, "This key identifies another return.", { field: "id" });
+        if (!prior) checkReturnTransition(ret, action);
+        params = prior ?? { id: ret.id, expectedVersion: ret.version };
+      } else {
+        params = action === "cm.return.decline"
+          ? { id: ret.id, declineReason: input.declineReason?.toLowerCase(), declineNote: input.declineNote ?? null }
+          : { id: ret.id };
+      }
     }
     const ran = await runGoverned(ctx, action, params, { field, allowedCodes: codes });
     if (!ran.ok) return refused(ran.userErrors);
-    const saved = shownBody(ran.result) as { return: { id: string } };
+    const saved = (shownBody(ran.result) as { return: ReturnType<typeof presentReturn> }).return;
     ctx.memo.clear();
-    const target = await visibleReturn(ctx, adminGid("Return", saved.return.id));
-    return { return: target && returnNode(ctx, target.order, target.ret), userErrors: [] };
+    const target = await visibleReturn(ctx, adminGid("Return", saved.id));
+    if (!target) return { return: null, userErrors: [] };
+    const row: ReturnRow = transition ? {
+      ...target.ret,
+      status: action === "cm.return.reopen" ? "open" : "closed",
+      closedAt: saved.closedAt ? new Date(saved.closedAt) : null,
+    } : target.ret;
+    return { return: returnNode(ctx, target.order, row, transition ? saved.returnLineItems : undefined), userErrors: [] };
   } catch (error) {
     const userErrors = mapWriteError(error, field, codes);
     if (!userErrors) throw error;
@@ -423,4 +440,5 @@ export const returnMutationResolvers = {
   returnApproveRequest: (_: unknown, args: { input: DecisionInput }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.approve", args.input),
   returnDeclineRequest: (_: unknown, args: { input: DecisionInput }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.decline", args.input),
   returnClose: (_: unknown, args: { id: string }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.close", args),
+  returnReopen: (_: unknown, args: { id: string }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.reopen", args),
 };

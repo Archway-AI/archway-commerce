@@ -147,7 +147,7 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | Order edit staging | `cm.order_edit.begin` and staged line, discount and shipping actions | 2 | No |
 | `orderEditCommit` | `cm.order_edit.commit` | 1 | Yes |
 | `orderMarkAsPaid`, `orderCreateManualPayment` | `cm.order.mark_as_paid` | 1 | Yes |
-| `returnRequest`, `returnClose` | `cm.return.request`, `cm.return.close` | 2 | No |
+| `returnRequest`, `returnClose`, `returnReopen` | `cm.return.request`, `cm.return.close`, `cm.return.reopen` | 2 | No |
 | `returnCreate`, `returnApproveRequest`, `returnDeclineRequest` | `cm.return.create`, `cm.return.approve`, `cm.return.decline` | 1 | No |
 | `fulfillmentOrderMove`, `fulfillmentOrderReschedule` | `cm.fulfillment_order.move`, `cm.fulfillment_order.reschedule` | 2 | No |
 | `fulfillmentTrackingInfoUpdate`, `fulfillmentCancel`, `fulfillmentEventCreate` | `cm.fulfillment.update`, `cm.fulfillment.cancel`, `cm.fulfillment_event.create` | 2 | No |
@@ -163,6 +163,12 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | `metafieldsSet` | `cm.metafield.set` | 2 | No |
 | `fulfillmentOrderHold` | `cm.fulfillment_order.hold` | 2 | No |
 | `fulfillmentOrderReleaseHold` | `cm.fulfillment_order.release_hold` | 2 | No |
+
+### Reopening a return
+
+Use [returnReopen](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/returnReopen) with the closed return's ID. Apps need `write_returns`. Marketplace grants remain unsupported. Reopening clears `closedAt` and keeps the original approval, receipts, restocks and refunds. It emits `returns/reopen` once.
+
+Use a new idempotency key for each close or reopen. A retry shows the original status, closure time and processed quantities even after another transition. An approval fails if the return has changed or the requesting app lost access. Pending close requests made before version tracking require resubmission.
 
 ### Previewing order edits
 

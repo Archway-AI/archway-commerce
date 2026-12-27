@@ -15,8 +15,8 @@ import type { CompletePayment } from "../orders/drafts.ts";
 import { parseSettleMode, settleExchangeCharge } from "./exchange.ts";
 import { parseReturnPolicyInput, saveReturnPolicy } from "./policy.ts";
 import {
-  approveReturn, checkedRequestPlan, closeReturn, createOpenReturn, declineReturn,
-  parseDeclineBody, parseItems, receiveReturn, requestReturn, restockReturn,
+  approveReturn, checkedRequestPlan, createOpenReturn, declineReturn,
+  parseDeclineBody, parseItems, receiveReturn, requestReturn, restockReturn, transitionReturn,
 } from "./store.ts";
 
 const text = (p: Params, name: string) => p[name] as string;
@@ -36,6 +36,9 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
   const asRequester = (status: 200 | 201, run: (tx: Tx, orgId: string, p: Params, requestId: string, by: string) => Promise<unknown>): Executor =>
     (ctx, p) => write(status, (tx, orgId, params, requestId) => run(tx, orgId, params, requestId, ctx.requester.display))(ctx, p);
 
+  const transition = (action: "cm.return.close" | "cm.return.reopen"): Executor => (ctx, p) =>
+    write(200, (tx, org) => transitionReturn(tx, org, text(p, "id"), action, version(p), ctx.requester.app))(ctx, p);
+
   const executors: Executors = {
     "cm.return.request": asRequester(201, (tx, org, p, _requestId, by) => requestReturn(tx, org, checkedRequestPlan(p.plan), by)),
     "cm.return.create": asRequester(201, (tx, org, p, _requestId, by) => createOpenReturn(tx, org, checkedRequestPlan(p.plan), by)),
@@ -47,7 +50,8 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
       return result;
     },
     "cm.return.restock": write(200, (tx, org, p, requestId) => restockReturn(tx, org, text(p, "id"), version(p), parseItems(p.returnLineItems), (p.locationId ?? null) as string | null, requestId)),
-    "cm.return.close": write(200, (tx, org, p) => closeReturn(tx, org, text(p, "id"))),
+    "cm.return.close": transition("cm.return.close"),
+    "cm.return.reopen": transition("cm.return.reopen"),
     "cm.return_policy.set": write(200, (tx, org, p) => saveReturnPolicy(tx, org, parseReturnPolicyInput(p.patch), p.expectedVersion === undefined ? undefined : version(p))),
   };
 

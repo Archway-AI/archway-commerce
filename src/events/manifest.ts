@@ -441,7 +441,8 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.return.decline": E("Decline a requested return.", "POST", "/returns/{returnId}/decline", obj({ id: uuid, declineReason: { type: "string", enum: ["final_sale", "return_period_ended", "other"] }, declineNote: { type: ["string", "null"] } }, ["id", "declineReason"])),
   "cm.return.receive": E("Record the returned goods that arrived.", "POST", "/returns/{returnId}/receive", obj({ id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: int() })) })),
   "cm.return.restock": E("Put received goods back on hand at a location.", "POST", "/returns/{returnId}/restock", obj({ id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: int() })), locationId: uuid }, ["id", "expectedVersion", "returnLineItems"])),
-  "cm.return.close": E("Close a return.", "POST", "/returns/{returnId}/close", obj({ id: uuid })),
+  "cm.return.close": E("Close a return.", "POST", "/returns/{returnId}/close", obj({ id: uuid, expectedVersion: version })),
+  "cm.return.reopen": E("Reopen a closed return.", "POST", "/returns/{returnId}/reopen", obj({ id: uuid, expectedVersion: version })),
   "cm.return.settle_exchange": E("Charge a positive exchange balance through Stripe (saved payment method or payment link).", "POST", "/returns/{returnId}/settle", obj({ returnId: uuid, amountMinor: int("amount owed in minor units"), mode: { type: "string", enum: ["auto", "saved_payment_method", "payment_link"] } }, ["returnId", "amountMinor"])),
   "cm.return_policy.set": E("Update the shop's return policy (window days, final-sale tags, restocking fee, return shipping, exchanges).", "PUT", "/return-policy", obj({ patch: body("returnWindowDays?, finalSaleTags?, restockingFeePercent?, freeReturnShipping?, returnShippingFeeMinor?, allowExchanges?"), expectedVersion: version }, ["patch"])),
   // Shopify importer (lane I).

@@ -33,7 +33,7 @@ type Json = Record<string, any>;
 describe("return actions are governed", () => {
   test("registered, none moves money, the decisions need a person, an executor each", () => {
     const executors = buildExecutors({});
-    const expected = { "cm.return.request": 2, "cm.return.approve": 1, "cm.return.decline": 1, "cm.return.receive": 2, "cm.return.restock": 2, "cm.return.close": 2 } as const;
+    const expected = { "cm.return.request": 2, "cm.return.approve": 1, "cm.return.decline": 1, "cm.return.receive": 2, "cm.return.restock": 2, "cm.return.close": 2, "cm.return.reopen": 2 } as const;
     for (const [name, level] of Object.entries(expected) as [ActionName, number][]) {
       assert.equal(ACTIONS[name].movesMoney, false, name);
       assert.equal(DEFAULT_RULES[name].level, level, name);
@@ -169,6 +169,13 @@ describe("returns through the real app", () => {
     assert.deepEqual((await topics()).slice(-5), ["returns/request", "returns/approve", "returns/receive", "returns/restock", "returns/close"]);
     const payload = (await t.pool.query("select payload from base.cm__outbox where topic = 'returns/restock' order by created_at desc limit 1")).rows[0].payload;
     assert.deepEqual([payload.status, payload.name, payload.return_line_items[0].restocked_quantity, payload.order_name], ["OPEN", `#${order.number}-R1`, 1, `#${order.number}`]);
+
+    const reopened = await ok("POST", `/returns/${ret.id}/reopen`, {});
+    assert.deepEqual([reopened.return.status, reopened.return.closedAt, reopened.return.requestApprovedAt], ["OPEN", null, approved.return.requestApprovedAt]);
+    assert.deepEqual(reopened.return.returnLineItems, closed.return.returnLineItems);
+    assert.deepEqual(await levelOf(t.db, shop.orgId, shop.B.id), after);
+    assert.equal((await call("POST", `/returns/${ret.id}/refund`, {})).status, 409);
+    assert.equal(stripe.refundCalls.filter((c) => c.params.payment_intent === pi).length, 1);
     assert.equal(formatViolations(await checkInvariants(t.pool)), "", "the stock, money and return rules still hold");
   });
 

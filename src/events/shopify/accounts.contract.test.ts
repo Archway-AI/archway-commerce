@@ -281,7 +281,7 @@ describe("discounts, returns and selling plan groups", () => {
     s = await mockShop("acctmisc", { events: config });
     probe = webhookProbe(s, config);
     currency = (await s.one<{ currency: string }>("select currency from base.cm__shops where org_id = $1", [s.orgId])).currency.trim();
-    await probe.subscribe("discounts/create", "discounts/update", "discounts/delete", "returns/request", "returns/approve", "returns/decline", "returns/close",
+    await probe.subscribe("discounts/create", "discounts/update", "discounts/delete", "returns/request", "returns/approve", "returns/decline", "returns/close", "returns/reopen",
       "selling_plan_groups/create", "selling_plan_groups/update", "selling_plan_groups/delete");
   });
   after(async () => { await settleWebhookDeliveries(); await s.dropAll(); });
@@ -325,7 +325,7 @@ describe("discounts, returns and selling plan groups", () => {
     assert.equal(body.title, "Free shipping over 50");
   });
 
-  test("returns/request, approve, close and decline: Shopify's return, with its lines", async () => {
+  test("returns/request, approve, close, reopen and decline: Shopify's return, with its lines", async () => {
     await s.ok("POST", "/orders/import", {
       sourceIdentifier: "acct-return-order", email: "ret@example.com", currency,
       // Recent: RET2's return policy refuses a return after its window (30 days by default).
@@ -366,6 +366,15 @@ describe("discounts, returns and selling plan groups", () => {
     const closed = await one("returns/close");
     assertMatchesSample("returns/close", closed);
     assert.deepEqual(closed, { id: Number(ret.legacy_id), admin_graphql_api_id: `gid://shopify/Return/${ret.legacy_id}`, order_id: Number(order.legacy_id), status: "closed" });
+
+    await s.ok("POST", `/returns/${ret.id}/reopen`, {});
+    await s.ok("POST", `/returns/${ret.id}/close`, {});
+    const transitions = (await probe.collect()).filter(d => d.topic === "returns/reopen" || d.topic === "returns/close");
+    assert.equal(transitions.length, 2);
+    const reopened = transitions.find(d => d.topic === "returns/reopen")!.body;
+    assertMatchesSample("returns/reopen", reopened);
+    assert.deepEqual(reopened, { ...closed, status: "open" });
+    assert.deepEqual(transitions.find(d => d.topic === "returns/close")!.body, closed);
 
     await s.ok("POST", `/orders/${order.number}/returns`, { returnLineItems: [{ lineItemId: mug.id, quantity: 1, returnReason: "unwanted" }] }, 201);
     await probe.collect();

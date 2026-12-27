@@ -500,6 +500,7 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.return.receive", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/receive`, body: { expectedVersion: s.ret.version, returnLineItems: [{ returnLineItemId: s.ret.returnLineItems[0].id, quantity: 1 }] } }), after: (r) => { s.ret = r.return; } },
     { action: "cm.return.restock", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/restock`, body: { expectedVersion: s.ret.version, returnLineItems: [{ returnLineItemId: s.ret.returnLineItems[0].id, quantity: 1 }] } }), after: (r) => { s.ret = r.return; } },
     { action: "cm.return.close", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/close`, body: {} }) },
+    { action: "cm.return.reopen", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/reopen`, body: {} }) },
     // markets
     { action: "cm.market.create", family: "markets", req: () => ({ method: "POST", path: "/markets", body: { name: uniq("Market"), regions: [{ countryCode: "FR" }], currencySettings: { baseCurrency: "EUR" } } }) },
     { action: "cm.market.backup_region_update", family: "markets", req: async () => ({ method: "PUT", path: "/backup-region", body: { countryCode: "IT", expectedVersion: (await ok("GET", "/backup-region")).version } }) },

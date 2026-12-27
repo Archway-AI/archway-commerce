@@ -296,6 +296,7 @@ export const SAMPLES: Record<string, unknown> = {
   },
   "returns/decline": { ...RETURN, status: "declined", order: ORDER_REF, decline: { reason: "other", note: "Example decline note" } },
   "returns/close": { ...RETURN, order_id: ID, status: "closed" },
+  "returns/reopen": { ...RETURN, order_id: ID, status: "open" },
 
   "customers/create": CUSTOMER,
   "customers/update": CUSTOMER,
