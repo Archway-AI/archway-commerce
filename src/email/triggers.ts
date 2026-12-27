@@ -89,8 +89,8 @@ export const emailTriggerExecutors = (write: Write, email?: EmailDeps): Executor
         sql`${outbox.payload}->>'order_id' = ${String(order.legacyId)}`,
         sql`${outbox.createdAt} > statement_timestamp() - ${MAX_AGE_MS} * interval '1 millisecond' - interval '24 hours'`,
         sql`((${outbox.deliveredAt} is null
-          and (${outbox.attempts} < ${MAX_ATTEMPTS} or ${outbox.nextAttemptAt} > statement_timestamp())
-          and ${outbox.createdAt} > statement_timestamp() - ${MAX_AGE_MS} * interval '1 millisecond')
+          and ((${outbox.attempts} < ${MAX_ATTEMPTS} and ${outbox.createdAt} > statement_timestamp() - ${MAX_AGE_MS} * interval '1 millisecond')
+            or (${outbox.attempts} > 0 and ${outbox.nextAttemptAt} > statement_timestamp())))
           or (${outbox.lastError} is null and ${outbox.deliveredAt} > statement_timestamp() - interval '24 hours'))`,
       )).limit(1);
       if (recent) throw new UserError(409, "Only one payment reminder per order is allowed in 24 hours.");

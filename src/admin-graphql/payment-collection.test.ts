@@ -125,6 +125,9 @@ describe("Admin payment reminders", () => {
       where org_id=$1 and topic=$2 and payload->>'payment_schedule_id'=$3`;
     assert.equal((await w.t.pool.query(update, [...args, "1 minute"])).rowCount, 1);
     assert.equal((await call(remind, scheduleId)).userErrors[0].code, failure);
+    await w.t.pool.query(`update base.cm__outbox set created_at=now()-interval '7 days 10 seconds', next_attempt_at=now()+interval '40 seconds'
+      where org_id=$1 and topic=$2 and payload->>'payment_schedule_id'=$3`, args.slice(0, 3));
+    assert.equal((await call(remind, scheduleId)).userErrors[0].code, failure);
     await w.t.pool.query(update, [...args, "-1 minute"]);
     assert.deepEqual(await call(remind, scheduleId), success);
   });
