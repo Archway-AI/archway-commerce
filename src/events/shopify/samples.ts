@@ -283,6 +283,14 @@ export const SAMPLES: Record<string, unknown> = {
   "fulfillment_orders/cancellation_request_rejected": { fulfillment_order: fulfillmentOrder("open", { request_status: "cancellation_rejected" }), message: "Example message" },
   "fulfillment_orders/fulfillment_service_failed_to_complete": { fulfillment_order: fulfillmentOrder("incomplete", { request_status: "closed" }), message: "Example message" },
 
+  "reverse_fulfillment_orders/dispose": {
+    id: ID, admin_graphql_api_id: gid("ReverseFulfillmentOrder"),
+    dispositions: [{
+      reverse_fulfillment_order_line_item: { id: ID, admin_graphql_api_id: gid("ReverseFulfillmentOrderLineItem") },
+      reverse_delivery_line_item: null, type: "restocked", location: { id: ID, admin_graphql_api_id: gid("Location") }, quantity: 1,
+    }],
+    total_dispositions: 1,
+  },
   "returns/request": RETURN_REQUESTED,
   "returns/approve": {
     ...RETURN_REQUESTED, status: "open", return_shipping_fees: [{ id: ID, admin_graphql_api_id: gid("ReturnShippingFee"), price: money("5.00") }],

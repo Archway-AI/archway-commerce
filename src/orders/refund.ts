@@ -48,6 +48,9 @@ import type { ExecResult } from "../governance/run.ts";
 import { logger } from "../ops/log.ts";
 import { baseRefundHeldMinor, refundRequestsOn } from "./base-refund-reservation.ts";
 import { baseRefundSpend, directRefundRoom } from "./edit-balance.ts";
+import type { Actor } from "../governance/port.ts";
+import { lockOrder } from "./common.ts";
+import { moneySnapshot, processReturn, stampReturnReceipt, type ProcessPlan, type ProcessReceipt } from "../returns/process.ts";
 import { lineValue } from "../returns/store.ts";
 import { creditsForReturn, takeReturnCredits } from "./return-refund-credit.ts";
 import { fenceRefusal } from "./fence.ts";
@@ -138,7 +141,7 @@ export function buildRefundParams(
  * A refund's input with #39's `shippingMinor`: the part of `amountMinor` that returns shipping (Admin GraphQL refundCreate stores it beside
  * `amountMinor` and `lineItems`), checked against the shipping left, and the lines against the rest of the amount.
  */
-export type RefundRequestInput = RefundInput & { shippingMinor?: number };
+export type RefundRequestInput = RefundInput & { shippingMinor?: number; processing?: { plan: ProcessPlan; app?: Actor["app"] } };
 
 export function parseStoredRefundParams(p: Record<string, unknown>): RefundRequestInput {
   const idOrNumber = typeof p.idOrNumber === "string" ? p.idOrNumber : "";
@@ -977,6 +980,11 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
     if (stored) return { plan: stored, resumed: true, paypal };
     const { order, sales, math, amountMinor, amountMinorBig } = await checkRefund(tx, orgId, input, true, requestId);
     if (!input.returnId && !input.refundLineItems?.length) await flagRefundBeyondEdits(tx, order, amountMinorBig, `Refund ${requestId} by ${await requesterOf(tx, orgId, requestId)}`);
+    let processedReturn;
+    if (input.processing) {
+      if (input.returnId !== input.processing.plan.id) throw new RefundError(409, "Return does not match this refund.");
+      processedReturn = await processReturn(tx, orgId, input.processing.plan, requestId, input.processing.app, true);
+    }
     const returned = input.returnId ? await creditsForReturn(tx, orgId, order.id, input.returnId, requestId, amountMinorBig) : undefined;
     const sourceFor = (amount: bigint, matches: (c: ReturnTaxCredit) => boolean) => returned
       ? { returnId: input.returnId, returnTaxCredits: takeReturnCredits(returned, amount, matches) } : {};
@@ -1166,6 +1174,7 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
 
     const hasShipping = input.shipping !== undefined || effectiveShippingMinor > 0n;
     const result: Record<string, unknown> = {
+      ...(processedReturn ? { processedReturn } : {}),
       refund: {
         id: requestId,
         status: remaining > 0n ? "pending" : "succeeded",
@@ -1326,6 +1335,14 @@ async function settleLeg(db: Db, stripe: StripePort, order: OrderRow, leg: Strip
 /** Step 4. Stores the answer, and gives a replacement gift card this request made its code, the first time a run gets here. */
 async function finishPlan(db: Db, orgId: string, requestId: string, answer: Record<string, unknown>): Promise<{ body: Record<string, unknown>; once?: Record<string, unknown> }> {
   return withTx(db, async (tx) => {
+    // The payment has been booked. Capture the order under the same lock as the
+    // history cutoff so a resumed transfer cannot pick up a later refund.
+    const processed = answer.processedReturn as ProcessReceipt | undefined;
+    if (processed && !processed.money) {
+      const order = await lockOrder(tx, orgId, (answer.order as { id: string }).id);
+      await stampReturnReceipt(tx, orgId, requestId);
+      answer = { ...answer, processedReturn: { ...processed, money: moneySnapshot(order) } };
+    }
     const [row] = await tx.select({ cardId: refundPlans.replacementGiftCardId, shown: refundPlans.codeShown }).from(refundPlans)
       .where(and(eq(refundPlans.orgId, orgId), eq(refundPlans.requestId, requestId))).for("update");
     if (!row?.cardId || row.shown) {
@@ -1374,6 +1391,9 @@ export async function refundOrder(db: Db, stripe: StripePort | undefined, orgId:
         // What was paid back before the refusal (a gift card part, an earlier leg) is a refund made without error.
         if (!paypal) await queueCreated(db, order, requestId, input);
         const { once } = await finishPlan(db, orgId, requestId, plan.result);
+        if (input.processing) {
+          throw new RefundError(409, "The goods were already processed. The payment provider declined a refund. Check the return balance and refund only the unpaid amount without processing the items again.");
+        }
         if (once) error.once = once;
       }
       throw error;

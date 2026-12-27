@@ -16,6 +16,7 @@ import { decimal, gid } from "../../format.ts";
 import { returnName } from "../../returns/store.ts";
 import { loadShopSettings } from "../../shop/settings.ts";
 import { shopIdOf } from "../../shop/domain.ts";
+import type { ReverseDispositionPayload } from "../reverse-disposition.ts";
 import { ResourceGone, registerRenderers } from "./render.ts";
 import type { RenderContext, Renderer } from "./render.ts";
 
@@ -307,6 +308,22 @@ const returnDeclined: Renderer = async (ctx, payload) => {
   return { ...returnHead(ret, order, "declined"), decline: { reason: ret.declineReason, note: ret.declineNote } };
 };
 
+const reverseDisposition: Renderer = async (_ctx, payload) => {
+  const { id, admin_graphql_api_id, dispositions } = payload as ReverseDispositionPayload;
+  const ref = (type: string, uuid: string) => ({ id: exactDerivedId(uuid), admin_graphql_api_id: gid(type, uuid) });
+  return {
+    id, admin_graphql_api_id,
+    dispositions: dispositions.map(d => ({
+      reverse_fulfillment_order_line_item: ref("ReverseFulfillmentOrderLineItem", d.reverse_fulfillment_order_line_item_id),
+      reverse_delivery_line_item: null,
+      type: d.type,
+      location: d.location_id ? ref("Location", d.location_id) : null,
+      quantity: d.quantity,
+    })),
+    total_dispositions: dispositions.length,
+  };
+};
+
 const returnTransition = (status: "canceled" | "closed" | "open"): Renderer => async (_ctx, payload) => ({
   id: payload.id,
   admin_graphql_api_id: payload.admin_graphql_api_id,
@@ -451,6 +468,7 @@ registerRenderers({
   "discounts/delete": discountDeleted,
   "discounts/redeemcode_added": redeemCodeChanged,
   "discounts/redeemcode_removed": redeemCodeChanged,
+  "reverse_fulfillment_orders/dispose": reverseDisposition,
   "returns/request": returnWhole("requested"),
   "returns/approve": returnWhole("open"),
   "returns/decline": returnDeclined,

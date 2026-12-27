@@ -23,6 +23,15 @@ const create = (what: string) => obj({ body: body(what) });
 const update = (what: string) => obj({ id: uuid, expectedVersion: version, body: body(what) });
 const variantBatch = (what: string) => obj({ productId: uuid, expectedVersion: version, variantVersions: arr(obj({ id: uuid, version })), body: body(what) });
 const remove = obj({ id: uuid, expectedVersion: version });
+const returnDispositions = arr(obj({
+  returnLineItemId: uuid, quantity: { type: "integer", minimum: 1 }, locationId: { type: ["string", "null"], format: "uuid" },
+  dispositionType: { type: "string", enum: ["RESTOCKED", "NOT_RESTOCKED", "MISSING", "PROCESSING_REQUIRED"] },
+}));
+
+const processReturn = obj({
+  id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: { type: "integer", minimum: 1 } })),
+  dispositions: returnDispositions, note: { type: ["string", "null"] }, notifyCustomer: { type: "boolean" },
+});
 
 type RouteRef = { method: "POST" | "PUT" | "PATCH" | "DELETE"; path: string };
 type Entry = { summary: string; method: RouteRef["method"]; path: string; also?: readonly RouteRef[]; params: Schema };
@@ -243,6 +252,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
     obj({
       idOrNumber: str(),
       amountMinor: int("refund total in minor units"),
+      returnId: uuid, processReturn,
       reason: str("why the money goes back (required for amount-only refunds)"),
       note: { type: ["string", "null"], description: "optional staff note on the refund" },
       notify: bool("whether to notify the customer"),
@@ -256,7 +266,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
       shipping: obj({ fullRefund: bool(), amount: str("decimal amount in order currency"), amountMinor: int("minor units") }, []),
       transactions: arr(obj({ amount: str("decimal amount in order currency"), amountMinor: int("minor units"), kind: { type: "string", enum: ["REFUND"] }, gateway: str(), parentId: str() }, [])),
     }, ["idOrNumber"]),
-    [{ method: "POST", path: "/returns/{returnId}/refund" }],
+    [{ method: "POST", path: "/returns/{returnId}/refund" }, { method: "POST", path: "/admin/api/2026-10/graphql.json" }],
   ),
   "cm.webhook.subscribe": E("Subscribe an address to an event topic (webhookSubscriptionCreate). Supports payloadFormat 'shopify' (default) or 'archway_v1'. The signing secret is shown once.", "POST", "/webhooks", create("{ topic, webhookSubscription: { callbackUrl, format, payloadFormat, includeFields, metafieldNamespaces, preserveOnFailure } }")),
   "cm.key.scope_grant": E("Grant a key a scope: customer_pii lets an agent key read customers' personal data; finance lets an agent key or a staff person's key read the Finance pages. Only an owner may ask.", "POST", "/keys/{keyId}/scopes", obj({ keyId: uuid, scope: { type: "string", enum: [...GRANTABLE_SCOPES] } })),
@@ -441,6 +451,10 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.return.decline": E("Decline a requested return.", "POST", "/returns/{returnId}/decline", obj({ id: uuid, declineReason: { type: "string", enum: ["final_sale", "return_period_ended", "other"] }, declineNote: { type: ["string", "null"] } }, ["id", "declineReason"])),
   "cm.return.receive": E("Record the returned goods that arrived.", "POST", "/returns/{returnId}/receive", obj({ id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: int() })) })),
   "cm.return.restock": E("Put received goods back on hand at a location.", "POST", "/returns/{returnId}/restock", obj({ id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: int() })), locationId: uuid }, ["id", "expectedVersion", "returnLineItems"])),
+  "cm.return.process": E("Process returned quantities with optional inventory dispositions.", "POST", "/admin/api/2026-10/graphql.json", processReturn),
+  "cm.return.dispose": E("Record dispositions against reverse fulfillment lines.", "POST", "/admin/api/2026-10/graphql.json", obj({
+    id: uuid, expectedVersion: version, dispositions: returnDispositions,
+  })),
   "cm.return.cancel": E("Cancel an open return before processing.", "POST", "/returns/{returnId}/cancel", obj({ id: uuid, expectedVersion: version })),
   "cm.return.close": E("Close a return.", "POST", "/returns/{returnId}/close", obj({ id: uuid, expectedVersion: version })),
   "cm.return.reopen": E("Reopen a closed return.", "POST", "/returns/{returnId}/reopen", obj({ id: uuid, expectedVersion: version })),

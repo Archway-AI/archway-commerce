@@ -421,15 +421,21 @@ const coreCatalogue = {
     billing_mode: str("byok, merchant_wallet or platform_consolidated"), provider_reference: nullableStr("the carrier's id for the adjustment"),
     reason: personal(nullableStr("the carrier's or the person's words for the adjustment")), declared_weight_grams: { type: ["integer", "null"] }, actual_weight_grams: { type: ["integer", "null"] },
   }, ["id", "label_id", "order_id", "currency", "carrier_cost", "platform_fee", "billed", "billing_mode"])),
+  "reverse_fulfillment_orders/dispose": e("Returned goods received a disposition at the warehouse.", ["cm.return.dispose", "cm.return.process", "cm.return.restock", "cm.payment.refund"], obj({
+    id: int(), admin_graphql_api_id: str(), dispositions: arr(obj({
+      reverse_fulfillment_order_line_item_id: str(), location_id: nullableStr(), quantity: { type: "integer", minimum: 1 },
+      type: { type: "string", enum: ["restocked", "not_restocked", "missing", "processing_required"] },
+    })),
+  })),
   "returns/request": e("A return was requested.", ["cm.return.request", "cm.return.create"], returnShape),
   "returns/approve": e("A return was approved.", ["cm.return.approve", "cm.return.create"], returnShape),
   "returns/decline": e("A return was declined.", ["cm.return.decline"], returnShape),
-  "returns/receive": e("Returned goods arrived.", ["cm.return.receive"], returnShape),
-  "returns/restock": e("Returned goods were put back on hand.", ["cm.return.restock"], returnShape),
+  "returns/receive": e("Returned goods arrived.", ["cm.return.receive", "cm.return.process", "cm.payment.refund"], returnShape),
+  "returns/restock": e("Returned goods were put back on hand.", ["cm.return.restock", "cm.return.dispose", "cm.return.process", "cm.payment.refund"], returnShape),
   "returns/cancel": e("An unprocessed return was canceled.", ["cm.return.cancel"], returnShape),
   "returns/close": e("A return was closed.", ["cm.return.close"], returnShape),
   "returns/reopen": e("A closed return was reopened.", ["cm.return.reopen"], returnShape),
-  "returns/process": e("An exchange balance was paid through Stripe: the return is processed (Shopify's topic for a processed return).", ["cm.return.settle_exchange"], returnShape),
+  "returns/process": e("Return lines were processed or an exchange balance was settled.", ["cm.return.process", "cm.return.settle_exchange", "cm.payment.refund"], returnShape),
   "checkouts/payment_failed": e("A payment attempt on a checkout failed (a declined card, a failed bank debit). The checkout stays open and held unless `terminal`: Stripe cancelled the payment intent, and the checkout was released (`released`). Queued once per Stripe event.", [], obj({
     checkoutId: str(), orderId: nullableStr("the order the checkout already made, when it has one"), orderNumber: { type: ["integer", "null"] }, paymentIntent: str(), attempt: int("how many failed attempts the checkout has, this one included"),
     errorCode: nullableStr(), declineCode: nullableStr(), message: personal(nullableStr()), amountMinor: str("minor units, as a string"), currency: str(), terminal: bool(), released: bool(), occurredAt: str(),
@@ -459,7 +465,7 @@ const coreCatalogue = {
   "inventory_levels/update": e("Stock at a location changed (one row per level, its final state).", ["cm.inventory.activate", "cm.inventory.transfer_ready", "cm.inventory.toggle_activation", "cm.inventory.adjust", "cm.inventory.move", "cm.location.deactivate", "cm.inventory.receive_incoming", "cm.inventory.transfer_ship", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.ship", "cm.inventory_shipment.create_in_transit", "cm.inventory_shipment.receive", "cm.purchase_order.order", "cm.purchase_order.receive", "cm.purchase_order.close"], inventoryLevel),
   "variants/in_stock": e(
     "A product variant came back into stock (online sellable inventory crossed from zero or below to above zero).",
-    ["cm.inventory.activate", "cm.inventory.adjust", "cm.inventory.move", "cm.inventory.receive_incoming", "cm.inventory.set", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.receive", "cm.purchase_order.receive", "cm.location.deactivate", "cm.order.cancel", "cm.orders.void", "cm.order.edit", "cm.order_edit.commit", "cm.return.restock"],
+    ["cm.inventory.activate", "cm.inventory.adjust", "cm.inventory.move", "cm.inventory.receive_incoming", "cm.inventory.set", "cm.inventory.transfer_receive", "cm.inventory.transfer_cancel", "cm.inventory_shipment.receive", "cm.purchase_order.receive", "cm.location.deactivate", "cm.order.cancel", "cm.orders.void", "cm.order.edit", "cm.order_edit.commit", "cm.return.restock", "cm.return.dispose", "cm.return.process", "cm.payment.refund"],
     obj({
       id: int("the variant's numeric id"),
       product_id: int("the parent product's numeric id"),

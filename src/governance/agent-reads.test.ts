@@ -17,6 +17,7 @@ import { FakeStripe, beginCheckout, deliver, fakeDeps, seedShop, sessionObject, 
 import { customers, orderLines, orders } from "../db/schema.ts";
 import { emailDepsFromEnv } from "../email/config.ts";
 import { TOPICS } from "../events/catalogue.ts";
+import { openReverseFulfillment } from "../events/shopify/contract-support.ts";
 import { shopifyTopicName } from "../events/shopify/topics.ts";
 import { deliverWebhooks } from "../events/webhooks.ts";
 import { FakeFinance } from "../finance/fake.ts";
@@ -295,6 +296,7 @@ const CHECK_PINNED: Readonly<Record<string, string>> = {
   "privacy_requests.kind": FIXED_LIST,
   "products.status": FIXED_LIST,
   "refunds.status": FIXED_LIST,
+  "return_dispositions.disposition_type": FIXED_LIST,
   "return_lines.reason": FIXED_LIST,
   "returns.decline_reason": FIXED_LIST,
   "returns.status": FIXED_LIST,
@@ -401,6 +403,7 @@ const EMPTY_TABLES: Readonly<Record<string, string>> = {
 // and on an entry whose table is now read.
 const NOT_ON_V1 = "measured: no admin v1 GET route or webhook body showed a canary from it. This crawl reads admin v1 only; whether Admin GraphQL, the Shopify REST routes or a buyer-facing route shows its rows is judged by their own tests (agent-read-leaks.test.ts, the schema guard), not here";
 const UNREAD_TABLES: Readonly<Record<string, string>> = {
+  return_dispositions: "Only the checked disposition enum is text. Admin GraphQL reads the rows and the warehouse webhook reads a separate outbox snapshot.",
   subscription_cycle_batches: "Only Admin GraphQL exposes a job id and completion state to its requester. Tested in admin-graphql/bulk-cycles.test.ts.",
   saved_searches: "Admin GraphQL only. Resource-specific scope, shop isolation and protected order searches are tested in admin-graphql/saved-searches.test.ts.",
   // BULKCODE1: a discount's bulk creations are read through Admin GraphQL (discountRedeemCodeBulkCreation), whose scope guard needs read_discounts. Its codes are also listed by GET /discounts/:id/redeem-codes.
@@ -568,17 +571,17 @@ before(async () => {
   for (const topic of TOPICS.filter((x) => /^(?:orders|draft_orders|customers|refunds|fulfillments|fulfillment_orders|returns|reverse_|checkouts|disputes|order_transactions|gift_cards|carts)/.test(x) && !/^customers\/(?:data_request|redact)$/.test(x))) { await subscribe(agent, "https://agent-sink.example/hook", topic); agentTopics.push(topic); }
   await subscribe(agent, "https://failing-sink.example/hook", "orders/create");
 
-  // Four orders the way production makes them: a cart, a checkout, Stripe's completed event.
+  // Give the warehouse its own order so the open return cannot block the edit session on o2.
   const placed: Json[] = [];
-  for (let i = 1; i <= 4; i++) {
+  for (let i = 1; i <= 5; i++) {
     const email = `buyer${i}@example.com`;
     const co = await beginCheckout(app, shop, stripe, [{ variant: shop.A, quantity: 3 }, { variant: shop.B, quantity: 1 }], [], email);
     const event = stripeEvent("checkout.session.completed", sessionObject({ checkoutId: co.checkout.id, orgId, sessionId: co.sessionId, amountTotal: Number(co.checkout.totalMinor), email, paymentIntent: `pi_agentreads_${i}` }));
     assert.equal((await deliver(app, orgId, event)).status, 200);
     placed.push((await t.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.stripeCheckoutSessionId, co.sessionId))))[0]);
   }
-  const [o1, o2, o3, o4] = placed;
-  // A fifth order buys a gift card product, so order_gift_cards holds a row (the code the buyer is sent). A moves to a product of its own; B's is the gift card.
+  const [o1, o2, o3, o4, warehouse] = placed;
+  // Another order buys a gift card product, so order_gift_cards holds a row (the code the buyer is sent). A moves to a product of its own; B's is the gift card.
   const hat = randomUUID();
   await t.pool.query("insert into base.cm__products (org_id, id, legacy_id, handle, title) values ($1, $2, 101, 'hat', 'Hat')", [orgId, hat]);
   await t.pool.query("update base.cm__variants set product_id = $3 where org_id = $1 and id = $2", [orgId, shop.A.id, hat]);
@@ -620,6 +623,11 @@ before(async () => {
       returnLineItems: [{ lineItemId: first.id, quantity: 1, returnReason: "OTHER", customerNote: "no longer needed" }],
     }));
     await ok("cancel return", call(owner, "POST", `/returns/${opened.return.id}/cancel`, {}));
+  }
+  {
+    await ok("ship to buyer", call(owner, "POST", `/orders/${warehouse.number}/fulfillments`, {}));
+    const { dispose } = await openReverseFulfillment(app, owner, `gid://shopify/Order/${warehouse.legacyId}`, 1);
+    await dispose({ dispositionType: "MISSING", quantity: 1 });
   }
   {
     const rid = asked.return?.id ?? asked.id;

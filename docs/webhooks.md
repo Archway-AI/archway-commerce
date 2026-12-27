@@ -4,7 +4,7 @@
 
 A Shopify app's webhook handler works unchanged against Archway: the same headers, the same signature, the same JSON resource, the same topic names. This page says what is the same, what differs, and which of Shopify's topics Archway sends.
 
-Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 96 of them (70 with Shopify's REST resource as the body); the other 138 are listed below with the reason each is not sent.
+Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 97 of them (71 with Shopify's REST resource as the body); the other 137 are listed below with the reason each is not sent.
 
 ## Subscribing
 
@@ -108,6 +108,12 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 12. **Ids that Archway derives (refunds, fulfillments, locations, inventory quantities) are 53 bits wide** so they are exact as JSON numbers, and a webhook and the GraphQL API agree. This changed from 63 bits in 0470 (the new id is the low 53 bits of the old one). A location id an app stored earlier still resolves; the ids of refunds, fulfillments and the others changed, and an id stored earlier for them no longer resolves.
 13. **The Shop id in webhooks** is derived (`shopIdOf`), and the GraphQL `Shop` node answers the same id. `Shop/1`, the node's earlier id, still resolves to the key's shop.
 
+## Returns
+
+Each `reverse_fulfillment_orders/dispose` delivery covers one reverse fulfillment order and only the dispositions recorded in that operation. Its numeric IDs are derived from the UUIDs used in GraphQL. Use `admin_graphql_api_id` to query the order or its line items. `reverse_delivery_line_item` is null because these dispositions are recorded against the fulfillment order.
+
+The `returns/process` body uses Archway’s return record. It includes processed and restocked quantities for each return line.
+
 ## The 234 topics
 
 `Payload` is `Shopify` when the body is Shopify's REST resource (checked against the synthetic samples in `src/events/shopify/samples.ts` by the contract tests in `src/events/shopify/*.contract.test.ts`), and `Archway` when it is Archway's own event payload.
@@ -161,13 +167,13 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 | `ORDER_TRANSACTIONS_CREATE` | `order_transactions/create` | no | | Not emitted yet: Archway has the feature but nothing queues this event. |
 | `ORDERS_CANCELLED` | `orders/cancelled` | yes | Shopify | same name |
 | `ORDERS_CREATE` | `orders/create` | yes | Shopify | same name |
-| `ORDERS_DELETE` | `orders/delete` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `ORDERS_DELETE` | `orders/delete` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
 | `ORDERS_EDITED` | `orders/edited` | yes | Shopify | same name |
 | `ORDERS_FULFILLED` | `orders/fulfilled` | yes | Shopify | same name |
 | `ORDERS_PAID` | `orders/paid` | yes | Shopify | same name |
 | `ORDERS_PARTIALLY_FULFILLED` | `orders/partially_fulfilled` | yes | Shopify | same name |
 | `ORDERS_UPDATED` | `orders/updated` | yes | Shopify | same name |
-| `ORDERS_LINK_REQUESTED` | `orders/link_requested` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `ORDERS_LINK_REQUESTED` | `orders/link_requested` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
 | `FULFILLMENT_ORDERS_MOVED` | `fulfillment_orders/moved` | yes | Archway | same name |
 | `FULFILLMENT_ORDERS_HOLD_RELEASED` | `fulfillment_orders/hold_released` | yes | Archway | same name |
 | `FULFILLMENT_ORDERS_SCHEDULED_FULFILLMENT_ORDER_READY` | `fulfillment_orders/scheduled_fulfillment_order_ready` | no | | Archway has no fulfillment-service request flow (requests, holds, moves, merges, splits, delivery events); Archway fulfils through `fulfillments/*`. |
@@ -227,7 +233,7 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 | `LOCATIONS_CREATE` | `locations/create` | yes | Shopify | same name |
 | `LOCATIONS_UPDATE` | `locations/update` | yes | Shopify | same name |
 | `LOCATIONS_DELETE` | `locations/delete` | no | | Archway locations are deactivated, never deleted; a location coming back is `locations/update`. |
-| `TENDER_TRANSACTIONS_CREATE` | `tender_transactions/create` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `TENDER_TRANSACTIONS_CREATE` | `tender_transactions/create` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
 | `APP_PURCHASES_ONE_TIME_UPDATE` | `app_purchases_one_time/update` | no | | Archway has no app billing (app charges and app subscriptions). |
 | `APP_SUBSCRIPTIONS_APPROACHING_CAPPED_AMOUNT` | `app_subscriptions/approaching_capped_amount` | no | | Archway has no app billing (app charges and app subscriptions). |
 | `APP_SUBSCRIPTIONS_UPDATE` | `app_subscriptions/update` | no | | Archway has no app billing (app charges and app subscriptions). |
@@ -243,9 +249,9 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 | `SUBSCRIPTION_BILLING_CYCLE_EDITS_CREATE` | `subscription_billing_cycle_edits/create` | no | | Archway has no billing-cycle edits or contract calculations. |
 | `SUBSCRIPTION_BILLING_CYCLE_EDITS_UPDATE` | `subscription_billing_cycle_edits/update` | no | | Archway has no billing-cycle edits or contract calculations. |
 | `SUBSCRIPTION_BILLING_CYCLE_EDITS_DELETE` | `subscription_billing_cycle_edits/delete` | no | | Archway has no billing-cycle edits or contract calculations. |
-| `PROFILES_CREATE` | `profiles/create` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
-| `PROFILES_UPDATE` | `profiles/update` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
-| `PROFILES_DELETE` | `profiles/delete` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `PROFILES_CREATE` | `profiles/create` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `PROFILES_UPDATE` | `profiles/update` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `PROFILES_DELETE` | `profiles/delete` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
 | `SUBSCRIPTION_BILLING_ATTEMPTS_SUCCESS` | `subscription_billing_attempts/success` | yes | Shopify | same name |
 | `SUBSCRIPTION_BILLING_ATTEMPTS_FAILURE` | `subscription_billing_attempts/failure` | yes | Shopify | same name |
 | `SUBSCRIPTION_BILLING_ATTEMPTS_CHALLENGED` | `subscription_billing_attempts/challenged` | yes | Shopify | same name |
@@ -257,12 +263,12 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 | `RETURNS_UPDATE` | `returns/update` | no | | Not emitted yet: Archway has the feature but nothing queues this event. |
 | `RETURNS_PROCESS` | `returns/process` | yes | Archway | same name |
 | `RETURNS_DECLINE` | `returns/decline` | yes | Shopify | same name |
-| `REVERSE_DELIVERIES_ATTACH_DELIVERABLE` | `reverse_deliveries/attach_deliverable` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
-| `REVERSE_FULFILLMENT_ORDERS_DISPOSE` | `reverse_fulfillment_orders/dispose` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
-| `PAYMENT_TERMS_CREATE` | `payment_terms/create` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
-| `PAYMENT_TERMS_DELETE` | `payment_terms/delete` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
-| `PAYMENT_TERMS_UPDATE` | `payment_terms/update` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
-| `PAYMENT_SCHEDULES_DUE` | `payment_schedules/due` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `REVERSE_DELIVERIES_ATTACH_DELIVERABLE` | `reverse_deliveries/attach_deliverable` | no | | Archway has no reverse delivery tracking and labels. |
+| `REVERSE_FULFILLMENT_ORDERS_DISPOSE` | `reverse_fulfillment_orders/dispose` | yes | Shopify | same name |
+| `PAYMENT_TERMS_CREATE` | `payment_terms/create` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `PAYMENT_TERMS_DELETE` | `payment_terms/delete` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `PAYMENT_TERMS_UPDATE` | `payment_terms/update` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `PAYMENT_SCHEDULES_DUE` | `payment_schedules/due` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
 | `SELLING_PLAN_GROUPS_CREATE` | `selling_plan_groups/create` | yes | Shopify | same name |
 | `SELLING_PLAN_GROUPS_UPDATE` | `selling_plan_groups/update` | yes | Shopify | same name |
 | `SELLING_PLAN_GROUPS_DELETE` | `selling_plan_groups/delete` | yes | Shopify | same name |
@@ -276,7 +282,7 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 | `MARKETS_UPDATE` | `markets/update` | yes | Archway | same name |
 | `MARKETS_DELETE` | `markets/delete` | yes | Archway | same name |
 | `ORDERS_RISK_ASSESSMENT_CHANGED` | `orders/risk_assessment_changed` | yes | Archway | same name |
-| `ORDERS_SHOPIFY_PROTECT_ELIGIBILITY_CHANGED` | `orders/shopify_protect_eligibility_changed` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `ORDERS_SHOPIFY_PROTECT_ELIGIBILITY_CHANGED` | `orders/shopify_protect_eligibility_changed` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
 | `FINANCE_KYC_INFORMATION_UPDATE` | `finance_kyc_information/update` | no | | Archway has no Shopify Finance, audit events, rollouts, product feeds or tax services; the audit log has its own API. |
 | `FULFILLMENT_ORDERS_RESCHEDULED` | `fulfillment_orders/rescheduled` | yes | Archway | same name |
 | `PUBLICATIONS_DELETE` | `publications/delete` | no | | Archway stores a publication state per channel (`product_publications/update`, `collection_publications/update`), not Shopify's listing, publication-created/deleted or channel objects. |
@@ -345,6 +351,6 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 | `DELIVERY_PROMISE_SETTINGS_UPDATE` | `delivery_promise_settings/update` | no | | Archway has no delivery promises or checkout and accounts configuration object to report changes of. |
 | `MARKETS_BACKUP_REGION_UPDATE` | `markets_backup_region/update` | yes | Shopify | same name |
 | `CHECKOUT_AND_ACCOUNTS_CONFIGURATIONS_UPDATE` | `checkout_and_accounts_configurations/update` | no | | Archway has no delivery promises or checkout and accounts configuration object to report changes of. |
-| `REQUESTED_ORDER_EDIT_CREATED` | `requested_order_edit/created` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
-| `REQUESTED_ORDER_EDIT_RESOLVED` | `requested_order_edit/resolved` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
-| `REQUESTED_ORDER_EDIT_DECLINED` | `requested_order_edit/declined` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `REQUESTED_ORDER_EDIT_CREATED` | `requested_order_edit/created` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `REQUESTED_ORDER_EDIT_RESOLVED` | `requested_order_edit/resolved` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
+| `REQUESTED_ORDER_EDIT_DECLINED` | `requested_order_edit/declined` | no | | Archway has no payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |

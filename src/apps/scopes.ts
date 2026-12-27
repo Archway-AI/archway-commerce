@@ -227,7 +227,7 @@ const TOPIC_NEEDS: Record<string, readonly string[] | null> = {
   fulfillment_orders: ["read_assigned_fulfillment_orders", "read_merchant_managed_fulfillment_orders", "read_third_party_fulfillment_orders"],
   orders: ["read_orders"], refunds: ["read_orders"], fulfillments: ["read_orders", "read_assigned_fulfillment_orders", "read_merchant_managed_fulfillment_orders", "read_third_party_fulfillment_orders"],
   checkouts: ["read_orders"],
-  draft_orders: ["read_draft_orders"], gift_cards: ["read_gift_cards"], returns: ["read_returns"], discounts: ["read_discounts"],
+  draft_orders: ["read_draft_orders"], gift_cards: ["read_gift_cards"], returns: ["read_returns"], reverse_fulfillment_orders: ["read_returns"], discounts: ["read_discounts"],
   customer_segments: ["read_customers"], marketing: ["read_customers"], customers: ["read_customers"], customer_addresses: ["read_customers"],
   inventory_levels: ["read_inventory"], inventory_transfers: ["read_inventory_transfers"],
   inventory_shipments: ["read_inventory_shipments", "read_inventory_shipments_received_items"],
@@ -395,6 +395,7 @@ export const PLAN_MEMBERSHIP_SCOPES = ["write_purchase_options", "write_own_subs
  * A metafieldsSet batch needs the scope of every kind of owner it writes: an order's and a product's together need write_orders and write_products.
  */
 export function actionNeedsAll(action: string, params: Record<string, unknown> = {}): readonly (readonly string[])[] | null {
+  if (action === "cm.payment.refund" && params.processReturn) return [["write_returns"], ["write_orders"]];
   if (action === "cm.order.payment_terms") return [["write_payment_terms"], ["read_orders"]];
   if (action === "cm.web_pixel.configure" && params.operation !== "delete") return [["write_pixels"], ["read_customer_events"]];
   if (action === "cm.metafield.set" || action === "cm.metafield.delete") {

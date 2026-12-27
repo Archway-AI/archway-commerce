@@ -568,6 +568,7 @@ async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: str
     return finish(order.email, await renderOrderCancelledNotification(db, row.org_id, {
       shopName, number: order.number, displayName: order.displayName, totalMinor: order.totalMinor, currency: order.currency, cancelReason: order.cancelReason,
     }, forOrder));
+  if (row.topic === "returns/receive" && row.payload.notify_customer === false) throw new Skip("return notification disabled");
   if (row.topic === "returns/receive")
     return finish(order.email, await renderReturnReceivedNotification(db, row.org_id, {
       shopName, number: order.number, displayName: order.displayName, returnName: text(row.payload.name) || null,

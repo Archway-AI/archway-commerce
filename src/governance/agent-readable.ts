@@ -22,6 +22,9 @@ export const AGENT_WEBHOOK_READABLE: Readonly<Record<string, Readonly<Record<str
   "fulfillment_orders/fulfillment_request_rejected": {
     "outbox.payload.reason": "Shopify's FulfillmentOrderRejectionReason, checked against its fixed list (services.ts REJECTION_REASONS)",
   },
+  "reverse_fulfillment_orders/dispose": {
+    "outbox.payload.dispositions[].type": "the fixed disposition enum from the warehouse receipt",
+  },
   "returns/process": {
     "outbox.payload.name": "the return number formatted from the order name and return sequence",
     "outbox.payload.order_admin_graphql_api_id": "the order's Shopify resource ID",
@@ -369,7 +372,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   // subscription_contracts.last_billing_error is hidden (pii.ts PERSONAL, lastBillingError): Stripe's words about this person's payment.
   // The outbox payload, by path: the object a webhook body is made from. Each path is one the crawl sees in a body sent to an agent without customer_pii. A body is also emptied by the event
   // catalogue's `x-personal` marks and, for an Archway topic, of any key the catalogue does not name (pii.ts redactWebhookPayload).
-  "outbox.payload.admin_graphql_api_id": "the gift card's Admin GraphQL id (a key)",
+  "outbox.payload.admin_graphql_api_id": "the resource’s Admin GraphQL ID",
   "outbox.payload.admin_graphql_api_order_id": "the order's Admin GraphQL id (a key)",
   "outbox.payload.currency": "the gift card's currency code",
   "outbox.payload.last_characters": "the last four characters of a gift card's code, as Shopify shows them",

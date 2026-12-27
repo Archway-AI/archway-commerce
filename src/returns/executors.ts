@@ -2,8 +2,9 @@
 // Each executor validates its stored plain-JSON parameters with the same parsers the planners in admin.ts used.
 // Return actions do not move money, except exchange settlement (`cm.return.settle_exchange`), which runs only when Stripe is configured and enforces the payments-shop guard.
 // A refund is its own request, `cm.payment.refund`, which names the return in its parameters.
-import { and, eq, sql } from "drizzle-orm";
-import { govRequests } from "../db/schema.ts";
+import { lockOrder } from "../orders/common.ts";
+import { moneySnapshot, processReturn, stampReturnReceipt, type ProcessPlan } from "./process.ts";
+import { disposeReturn, dispositionsOf, restockReturn, type DispositionInput } from "./reverse.ts";
 import { WriteError } from "../admin/input.ts";
 import type { StripePort } from "../checkout/stripe.ts";
 import type { EmailDeps } from "../email/config.ts";
@@ -18,7 +19,7 @@ import { parseSettleMode, settleExchangeCharge } from "./exchange.ts";
 import { parseReturnPolicyInput, saveReturnPolicy } from "./policy.ts";
 import {
   approveReturn, checkedRequestPlan, createOpenReturn, declineReturn,
-  parseDeclineBody, parseItems, receiveReturn, requestReturn, restockReturn, transitionReturn, type ReturnTransition,
+  parseDeclineBody, parseItems, receiveReturn, requestReturn, transitionReturn, type ReturnTransition,
 } from "./store.ts";
 
 const text = (p: Params, name: string) => p[name] as string;
@@ -41,10 +42,8 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
   const transition = (action: ReturnTransition): Executor => (ctx, p) =>
     write(200, async (tx, org, _params, requestId) => {
       const result = await transitionReturn(tx, org, text(p, "id"), action, version(p), ctx.requester.app);
-      // Record the receipt's place while the order lock still excludes refund and payment writes.
-      await tx.update(govRequests).set({ writeSeq: sql`nextval('base.cm__money_write_seq')` })
-        .where(and(eq(govRequests.orgId, org), eq(govRequests.id, requestId), eq(govRequests.action, action)));
-      return result;
+      await stampReturnReceipt(tx, org, requestId);
+      return { ...result, money: moneySnapshot(await lockOrder(tx, org, result.return.order.id)), dispositions: await dispositionsOf(tx, org, result.return.id) };
     })(ctx, p);
 
   const executors: Executors = {
@@ -58,6 +57,11 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
       return result;
     },
     "cm.return.restock": write(200, (tx, org, p, requestId) => restockReturn(tx, org, text(p, "id"), version(p), parseItems(p.returnLineItems), (p.locationId ?? null) as string | null, requestId)),
+    "cm.return.dispose": (ctx, p) => write(200, (tx, org, _params, requestId) =>
+      disposeReturn(tx, org, text(p, "id"), version(p), p.dispositions as DispositionInput[], requestId, ctx.requester.app))(ctx, p),
+    "cm.return.process": (ctx, p) => write(200, async (tx, org, _params, requestId) => ({
+      processedReturn: await processReturn(tx, org, p as ProcessPlan, requestId, ctx.requester.app),
+    }))(ctx, p),
     "cm.return.close": transition("cm.return.close"),
     "cm.return.cancel": transition("cm.return.cancel"),
     "cm.return.reopen": transition("cm.return.reopen"),

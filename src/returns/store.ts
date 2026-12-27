@@ -17,7 +17,7 @@
 // A return line reserves its credit when it is asked for (creditMinor, creditTaxMinor): an order edit may not take those units or that money off
 // the line while the return stands (protectReturnCredits).
 import { displayOrderName } from "../orders/name.ts";
-import { createHash, randomUUIDv7 } from "node:crypto";
+import { randomUUIDv7 } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { UserError } from "../admin/input.ts";
@@ -25,12 +25,10 @@ import { ordersCutoff } from "../apps/guard.ts";
 import { installationGrant } from "../apps/installation-grant.ts";
 import { expand, satisfies } from "../apps/scopes.ts";
 import type { Actor } from "../governance/port.ts";
-import { lockVariantUnderProduct, touchProduct } from "../admin/variants.ts";
 import { bundleParts } from "../bundles/stock.ts";
 import type { Queryable, Tx } from "../db/client.ts";
-import { notifyBackInStock } from "../inventory/waitlist-notify.ts";
 import {
-  fulfillmentLines, fulfillmentOrders, fulfillments, govRequests, inventoryAdjustments, inventoryLevels, locations,
+  fulfillmentLines, fulfillmentOrders, fulfillments, govRequests, returnDispositions,
   orderLines, orders, outbox, products, refunds, returnExchangeLines, returnLines, returnSettlements, returns, shippingLabels, variants,
 } from "../db/schema.ts";
 import type { DeclineReason, ReturnReason, ReturnSource, ReturnStatus } from "../db/schema.ts";
@@ -695,8 +693,9 @@ export const returnPayload = (d: ReturnDetail) => ({
   updated_at: d.ret.updatedAt.toISOString(),
 });
 
-export async function queueReturnEvent(tx: Tx, orgId: string, topic: ReturnTopic, d: ReturnDetail) {
-  await tx.insert(outbox).values({ orgId, id: randomUUIDv7(), topic, payload: returnPayload(d) });
+export async function queueReturnEvent(tx: Tx, orgId: string, topic: ReturnTopic, d: ReturnDetail, notifyCustomer = true) {
+  const payload = returnPayload(d);
+  await tx.insert(outbox).values({ orgId, id: randomUUIDv7(), topic, payload: notifyCustomer ? payload : { ...payload, notify_customer: false } });
 }
 
 // ---- writes -------------------------------------------------------------------------------------------------------
@@ -1059,17 +1058,17 @@ export async function requestReturn(tx: Tx, orgId: string, plan: RequestPlan, by
 
 const stamp = { updatedAt: sql`now()`, version: sql`${returns.version} + 1` };
 
-async function moved(tx: Tx, orgId: string, ret: ReturnRow, topic: ReturnTopic, set: Partial<typeof returns.$inferInsert>) {
+async function moved(tx: Tx, orgId: string, ret: ReturnRow, topic: ReturnTopic, set: Partial<typeof returns.$inferInsert>, notifyCustomer = true) {
   const [saved] = await tx.update(returns).set({ ...set, ...stamp }).where(and(eq(returns.orgId, orgId), eq(returns.id, ret.id))).returning();
   const d = await detail(tx, orgId, saved);
-  await queueReturnEvent(tx, orgId, topic, d);
+  await queueReturnEvent(tx, orgId, topic, d, notifyCustomer);
   return { return: presentReturn(d) };
 }
 
 const need = (ret: ReturnRow, status: ReturnStatus, verb: string) => {
   if (ret.status !== status) throw new UserError(409, `this return is ${ret.status}; only a ${status} return can be ${verb}`);
 };
-const sameVersion = (ret: ReturnRow, expected: number) => {
+export const sameVersion = (ret: ReturnRow, expected: number) => {
   if (ret.version !== expected) throw new UserError(409, `This return changed (it is at version ${ret.version}, you sent ${expected}). Read it again.`);
 };
 
@@ -1212,6 +1211,9 @@ async function checkCancelable(tx: Tx, order: OrderRow, ret: ReturnRow) {
   if (!lines.length || lines.some(({ line }) => line.receivedQuantity || line.restockedQuantity)) {
     refuse("Only an unprocessed return can be canceled.");
   }
+  const [disposition] = await tx.select({ id: returnDispositions.id }).from(returnDispositions)
+    .where(and(eq(returnDispositions.orgId, orgId), inArray(returnDispositions.returnLineItemId, lines.map(({ line }) => line.id)))).limit(1);
+  if (disposition) refuse("A return with disposed items cannot be canceled.");
   if (ret.exchangeTotalMinor || lines.some(({ exchange }) => exchange)) refuse("A return with exchange items cannot be canceled.");
 
   // Direct line refunds apply to pre-existing ordinary returns, oldest first.
@@ -1246,20 +1248,24 @@ async function checkCancelable(tx: Tx, order: OrderRow, ret: ReturnRow) {
   if (needed.size) refuse("The returned items must still have an active fulfillment.");
 }
 
+export async function checkReturnAccess(tx: Tx, orgId: string, order: OrderRow, app?: Actor["app"], requireOrders = false) {
+  if (!app) return;
+  const grant = await installationGrant(tx, orgId, app.appId, true);
+  if (!grant || grant.id !== app.installationId) throw new UserError(403, "The requesting app is no longer installed.");
+  const scopes = expand(grant.scopes);
+  if (!satisfies(scopes, ["write_returns"])) throw new UserError(403, "The app no longer has return write access.");
+  if (requireOrders && !satisfies(scopes, ["write_orders"])) throw new UserError(403, "The app no longer has order write access.");
+  const cutoff = ordersCutoff({ app: { scopes } });
+  if (cutoff && order.createdAt < cutoff) throw new UserError(403, "The order is outside the app's access window.");
+}
+
 export async function transitionReturn(tx: Tx, orgId: string, id: string, action: ReturnTransition, expectedVersion: number, app?: Actor["app"]) {
   const peek = await loadReturn(tx, orgId, id);
   const lockedOrder = await lockOrder(tx, orgId, peek.orderId);
   const ret = await loadReturn(tx, orgId, id, true);
   checkReturnTransition(ret, action);
   sameVersion(ret, expectedVersion);
-  if (app) {
-    const grant = await installationGrant(tx, orgId, app.appId, true);
-    if (!grant || grant.id !== app.installationId) throw new UserError(403, "The requesting app is no longer installed.");
-    const scopes = expand(grant.scopes);
-    if (!satisfies(scopes, ["write_returns"])) throw new UserError(403, "The app no longer has return write access.");
-    const cutoff = ordersCutoff({ app: { scopes } });
-    if (cutoff && lockedOrder.createdAt < cutoff) throw new UserError(403, "The order is outside the app's access window.");
-  }
+  await checkReturnAccess(tx, orgId, lockedOrder, app);
   if (action === "cm.return.cancel") {
     await checkCancelable(tx, lockedOrder, ret);
     return moved(tx, orgId, ret, "returns/cancel", { status: "canceled", closedAt: null });
@@ -1278,7 +1284,7 @@ async function lockedLines(tx: Tx, orgId: string, ret: ReturnRow, items: ItemQua
 }
 
 /** Goods arrived. Each line takes at most what was asked to come back, less what already arrived. */
-export async function receiveReturn(tx: Tx, orgId: string, id: string, expected: number, items: ItemQuantity[]) {
+export async function receiveReturn(tx: Tx, orgId: string, id: string, expected: number, items: ItemQuantity[], notifyCustomer = true) {
   const ret = await loadReturn(tx, orgId, id, true);
   sameVersion(ret, expected);
   need(ret, "open", "received");
@@ -1288,79 +1294,7 @@ export async function receiveReturn(tx: Tx, orgId: string, id: string, expected:
     if (line.receivedQuantity + item.quantity > line.quantity) throw new UserError(409, `only ${line.quantity - line.receivedQuantity} more of this line can be received (${line.quantity} asked, ${line.receivedQuantity} received)`);
     await tx.update(returnLines).set({ receivedQuantity: line.receivedQuantity + item.quantity }).where(and(eq(returnLines.orgId, orgId), eq(returnLines.id, line.id)));
   }
-  return moved(tx, orgId, ret, "returns/receive", {});
-}
-
-/** A uuid made from a governance request and a return line: one stock movement per request and line, so a replay adds nothing. */
-const movementId = (requestId: string, lineId: string): string => {
-  const hex = createHash("sha256").update(`restock:${requestId}:${lineId}`).digest("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-};
-
-/**
- * Puts received goods back on the shelf. A line restocks at most what arrived, less what is already back. Stock moves in the same transaction, with a
- * `restock` entry in the ledger that adds the units to what is on hand. The sale's commitment (`committed`) is left alone: a cancellation releases
- * it (cancelOrder) and so will fulfilment, and a second release here would count those units twice. A variant that does not track stock moves
- * nothing but is counted.
- * Locks follow setStock: the product, the variant, then the level.
- */
-export async function restockReturn(tx: Tx, orgId: string, id: string, expected: number, items: ItemQuantity[], locationId: string | null, requestId: string) {
-  const peek = await loadReturn(tx, orgId, id);
-  await lockOrder(tx, orgId, peek.orderId);
-  const ret = await loadReturn(tx, orgId, id, true);
-  sameVersion(ret, expected);
-  need(ret, "open", "restocked");
-  const lines = await lockedLines(tx, orgId, ret, items);
-  const states = await lineStates(tx, orgId, ret.orderId);
-  const stateByLine = new Map(states.map((s) => [s.line.id, s]));
-
-  const work = items.map((item) => {
-    const line = lines.get(item.returnLineItemId)!;
-    if (line.restockedQuantity + item.quantity > line.receivedQuantity) throw new UserError(409, `only ${line.receivedQuantity - line.restockedQuantity} more of this line can be restocked (${line.receivedQuantity} received, ${line.restockedQuantity} already restocked)`);
-    const { line: orderLine, returnable } = stateByLine.get(line.orderLineId)!;
-    if (item.quantity > returnable) {
-      throw new UserError(409, `only ${returnable} more fulfilled unit(s) of "${orderLine.productTitle}" can be restocked`);
-    }
-    // A bundle goes back as its parts, as they were when it was sold (db/0023); the bundle itself holds no stock.
-    const parts = orderLine.components.length
-      ? orderLine.components.map((c) => ({ variantId: c.variantId, units: item.quantity * c.quantity }))
-      : orderLine.variantId ? [{ variantId: orderLine.variantId, units: item.quantity }] : null;
-    if (!parts) throw new UserError(409, `"${orderLine.productTitle}" no longer has a variant to restock`);
-    return { line, item, parts };
-  });
-  // One movement per variant and line, locked in variant order whatever the request's order.
-  const moves = work.flatMap(({ line, parts }) => parts.map((p) => ({ line, ...p }))).sort((a, b) => a.variantId.localeCompare(b.variantId) || a.line.id.localeCompare(b.line.id));
-
-  const [place] = await tx.select({ id: locations.id }).from(locations)
-    .where(and(eq(locations.orgId, orgId), eq(locations.active, true), locationId ? eq(locations.id, locationId) : undefined))
-    .orderBy(sql`${locations.isDefault} desc`, locations.id).limit(1);
-
-  const touched = new Set<string>();
-  const restocked: { variantId: string; locationId: string; delta: number }[] = [];
-  for (const { line, variantId, units } of moves) {
-    const variant = await lockVariantUnderProduct(tx, orgId, variantId);
-    if (variant.inventoryTracked) {
-      if (!place) throw new UserError(locationId ? 404 : 409, locationId ? "Location not found" : "The shop has no active location");
-      const spot = { orgId, variantId, locationId: place.id };
-      await tx.insert(inventoryLevels).values({ ...spot, allowOversell: variant.inventoryPolicy === "continue" }).onConflictDoNothing();
-      await tx.select().from(inventoryLevels)
-        .where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, variantId), eq(inventoryLevels.locationId, place.id))).for("no key update");
-      await tx.insert(inventoryAdjustments).values({
-        ...spot, id: randomUUIDv7(), reason: "restock", refType: "return_line", refId: movementId(requestId, line.id), onHandDelta: units,
-      });
-      await tx.update(inventoryLevels).set({ onHand: sql`${inventoryLevels.onHand} + ${units}`, version: sql`${inventoryLevels.version} + 1` })
-        .where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, variantId), eq(inventoryLevels.locationId, place.id)));
-      await tx.update(variants).set({ version: variant.version + 1 }).where(and(eq(variants.orgId, orgId), eq(variants.id, variantId)));
-      touched.add(variant.productId);
-      restocked.push({ variantId, locationId: place.id, delta: units });
-    }
-  }
-  await notifyBackInStock(tx, orgId, restocked);
-  for (const { line, item } of work) {
-    await tx.update(returnLines).set({ restockedQuantity: line.restockedQuantity + item.quantity }).where(and(eq(returnLines.orgId, orgId), eq(returnLines.id, line.id)));
-  }
-  for (const productId of [...touched].sort()) await touchProduct(tx, orgId, productId);
-  return moved(tx, orgId, ret, "returns/restock", {});
+  return moved(tx, orgId, ret, "returns/receive", {}, notifyCustomer);
 }
 
 // ---- refund -------------------------------------------------------------------------------------------------------
@@ -1405,7 +1339,7 @@ export async function refundRequestsOf(db: Queryable, orgId: string, returnId: s
  * RET2's: the value of the units that arrived, less restocking fees, the return shipping fee, the exchange items and the refunds already asked for it;
  * REF2's: each received line's unpaid value after earlier claims (`remaining`, which splits a request across lines), and the order's refundable balance.
  */
-export async function refundableOf(db: Queryable, orgId: string, d: ReturnDetail) {
+export async function refundableOf(db: Queryable, orgId: string, d: ReturnDetail, projected?: ReadonlyMap<string, number>) {
   // Every line the return covers, received or not: its credit is valued only once its tax is known (reservedCredits).
   for (const line of d.lines) requireLineTax(d.orderLines.get(line.orderLineId)!);
   const claims = await returnRefundClaims(db, orgId, d.order.id);
@@ -1452,7 +1386,8 @@ export async function refundableOf(db: Queryable, orgId: string, d: ReturnDetail
     // own value. A line an edit added stays out, as in a direct refund (orders/refund.ts).
     // What the units received on this return line are worth: their share of what the return reserved (returnLineCredit, as the refund's execution
     // takes it), not the units' positions in the order they arrived.
-    const value = line.addedByEditId ? 0n : returnLineCredit(l).gross;
+    const units = l.returnId === d.ret.id ? projected?.get(l.id) : undefined;
+    const value = line.addedByEditId ? 0n : returnLineCredit(l, units).gross;
     const attributed = claims.reduce((sum, r) => sum + (r.returnId === l.returnId ? r.lines.get(line.id) ?? 0n : 0n), 0n);
     const available = value > attributed ? value - attributed : 0n;
     let unpaid = available;

@@ -59,7 +59,7 @@ export const EXPORT_TABLES = [
   "cm__payment_snapshots", "cm__payment_transactions", "cm__payouts", "cm__post_purchase_offers", "cm__privacy_requests", "cm__privacy_settings", "cm__product_option_values",
   "cm__product_options", "cm__product_recommendations", "cm__products", "cm__provider_balance_transactions", "cm__provider_finance_state",
   "cm__provider_payouts", "cm__publish_announcements", "cm__purchase_order_lines", "cm__purchase_orders", "cm__reconcile_findings",
-  "cm__reconcile_runs", "cm__redacted_emails", "cm__refund_lines", "cm__refund_plans", "cm__refunds", "cm__return_exchange_lines",
+  "cm__reconcile_runs", "cm__redacted_emails", "cm__refund_lines", "cm__refund_plans", "cm__refunds", "cm__return_dispositions", "cm__return_exchange_lines",
   "cm__return_lines", "cm__return_policies", "cm__return_settlements", "cm__returns", "cm__scheduled_prices", "cm__search_boosts", "cm__search_synonyms",
   "cm__selling_plan_group_products", "cm__selling_plan_group_variants", "cm__selling_plan_groups", "cm__selling_plans",
   "cm__shipping_accounts", "cm__shipping_label_ledger", "cm__shipping_labels", "cm__shipping_profile_products", "cm__shipping_profiles", "cm__shipping_rates", "cm__shipping_zones",

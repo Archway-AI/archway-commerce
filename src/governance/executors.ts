@@ -64,6 +64,7 @@ import { ucpExecutors } from "../ucp/executors.ts";
 import { orderExecutors } from "../orders/executors.ts";
 import type { OrderExecutorDeps } from "../orders/executors.ts";
 import { giftCardExecutors } from "../giftcards/executors.ts";
+import type { ProcessPlan } from "../returns/process.ts";
 import { returnExecutors } from "../returns/executors.ts";
 import { recordReturnRefundSettlement } from "../returns/exchange.ts";
 import { actorReadsPersonalData } from "./actor-pii.ts";
@@ -347,7 +348,9 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
       let result: Awaited<ReturnType<typeof refundOrder>>;
       try {
         requirePaymentsShop(deps.paymentsShop, orgId, () => new WriteError(409, paymentsShopMessage, [{ field: [], message: paymentsShopMessage, code: PAYMENTS_SHOP_CODE }]));
-        result = await refundOrder(db, stripe, orgId, requestId, parseStoredRefundParams(p), await actorReadsPersonalData(db, requester), p.surface === "graphql", settlementTax(stripe, deps.checkout?.tax), deps.checkout?.registry);
+        const input = parseStoredRefundParams(p);
+        if (p.processReturn) input.processing = { plan: p.processReturn as ProcessPlan, app: requester.app };
+        result = await refundOrder(db, stripe, orgId, requestId, input, await actorReadsPersonalData(db, requester), p.surface === "graphql", settlementTax(stripe, deps.checkout?.tax), deps.checkout?.registry);
       } catch (error) {
         throw await refundExecutionError(db, orgId, requestId, error);
       }

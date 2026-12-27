@@ -4,7 +4,7 @@ import { randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import type { Queryable, Tx } from "../db/client.ts";
-import { checkouts, fulfillmentLines, fulfillmentOrders, fulfillments, locations, orderEdits, orderLines, orders as orders_, refundLines, refundPlans, refunds, returnLines } from "../db/schema.ts";
+import { checkouts, fulfillmentLines, fulfillmentOrders, fulfillments, locations, orderEdits, orderLines, orders as orders_, refundLines, refundPlans, refunds, returnDispositions, returnLines } from "../db/schema.ts";
 import { syncFulfillmentOrders } from "../fulfillment/orders.ts";
 import { archiveWhenDone } from "./archive.ts";
 import { AUTO_FULFIL, autoFulfilPrefix, editFlag, withSegment } from "./attention.ts";
@@ -80,11 +80,20 @@ export async function lineStates(db: Queryable, orgId: string, orderId: string):
       inArray(refundLines.restockType, ["CANCEL", "RETURN", "NO_RESTOCK"]),
       sql`(${refunds.status} <> 'failed' or (${refundLines.restockType} <> 'NO_RESTOCK' and ${applied}))`))
     .groupBy(refundLines.orderLineId);
-  const received = await db.select({ orderLineId: returnLines.orderLineId, restocked: sql<number>`sum(${returnLines.restockedQuantity})::int` })
-    .from(returnLines).where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId))).groupBy(returnLines.orderLineId);
+  // A direct refund must not return missing or discarded goods to inventory. Count
+  // staff restocks (including legacy ones) once, even on a split disposition.
+  const disposed = await db.select({
+    orderLineId: returnLines.orderLineId,
+    quantity: sql<number>`(${returnLines.restockedQuantity} + coalesce(sum(${returnDispositions.quantity}), 0))::int`,
+  }).from(returnLines).leftJoin(returnDispositions, and(
+    eq(returnDispositions.orgId, returnLines.orgId), eq(returnDispositions.returnLineItemId, returnLines.id),
+    sql`${returnDispositions.dispositionType} <> 'RESTOCKED'`,
+  )).where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId)))
+    .groupBy(returnLines.orgId, returnLines.id);
   const byLine = new Map(done.map((d) => [d.orderLineId, d.quantity]));
   const claimsByLine = new Map(claims.map((c) => [c.orderLineId, c]));
-  const receivedByLine = new Map(received.map((c) => [c.orderLineId, c.restocked]));
+  const disposedByLine = new Map<string, number>();
+  for (const row of disposed) disposedByLine.set(row.orderLineId, (disposedByLine.get(row.orderLineId) ?? 0) + row.quantity);
   return lines.map((line) => {
     const ordered = orderedQuantity(line);
     const fulfilled = byLine.get(line.id) ?? 0;
@@ -95,7 +104,7 @@ export async function lineStates(db: Queryable, orgId: string, orderId: string):
     const noRestockRefunded = claim?.noRestock ?? 0;
     const refunded = claim?.refunded ?? 0;
     const currentQuantity = Math.max(0, ordered - refunded);
-    const returnable = Math.max(0, fulfilled - returnedByRefund - (receivedByLine.get(line.id) ?? 0));
+    const returnable = Math.max(0, fulfilled - returnedByRefund - (disposedByLine.get(line.id) ?? 0));
     const remaining = Math.max(0, ordered - fulfilled - cancelledByRefund);
     const nonFulfillableQuantity = Math.min(Math.max(0, ordered - fulfilled), cancelledByRefund);
     const refundableQuantity = Math.max(0, ordered - refunded);

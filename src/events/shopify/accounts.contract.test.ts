@@ -3,6 +3,9 @@
 // checks real values: the ids are the numbers the database holds, the names and addresses are the ones that were written.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { adminGid, derivedLegacyId } from "../../admin-graphql/gids.ts";
+import { EVENT_CATALOGUE } from "../catalogue.ts";
+import { problems } from "../schema.ts";
 import { ADMIN_TOKEN, mockShop } from "../../content/test-support.ts";
 import type { MockShop } from "../../content/test-support.ts";
 import { FakeStripe } from "../../checkout/test-support.ts";
@@ -14,10 +17,10 @@ import { sellingPlans } from "../../db/schema.ts";
 import { GROUP_BODY, planCart, startCheckout, subscriptionEvent, subscriptionSessionEvent, world } from "../../subscriptions/test-support.ts";
 import type { World } from "../../subscriptions/test-support.ts";
 import { renderPayload } from "./render.ts";
-import { orderWorld } from "../../orders/test-support.ts";
+import { ADMIN_TOKEN as ORDER_ADMIN_TOKEN, orderWorld, type OrderWorld } from "../../orders/test-support.ts";
 import { deliverWebhooks, retryDelayMs, settleWebhookDeliveries } from "../webhooks.ts";
 import type { EventsConfig } from "../webhooks.ts";
-import { assertMatchesSample, SAMPLES, webhookProbe } from "./contract-support.ts";
+import { assertMatchesSample, openReverseFulfillment, SAMPLES, webhookProbe } from "./contract-support.ts";
 import type { Delivered } from "./contract-support.ts";
 
 type Json = any;
@@ -274,6 +277,57 @@ describe("shop/redact", () => {
   });
 });
 
+function returnDeliveries(w: OrderWorld, retryTopic: string) {
+  const sent: Delivered[] = [];
+  const collect = (now: Date, status: number) => deliverWebhooks(w.db, config, {
+    now,
+    fetch: async (url, init) => {
+      const headers = init!.headers as Record<string, string>;
+      const topic = headers["x-shopify-topic"];
+      const raw = String(init!.body);
+      sent.push({ topic, headers, body: JSON.parse(raw), raw, url: String(url) });
+      return new Response("", { status: topic === retryTopic ? status : 200 });
+    },
+  });
+  return { sent, collect };
+}
+
+test("a reverse fulfillment delivery retries the original disposition after a second partial write", async t => {
+  const w = await orderWorld("dispositions", { events: config });
+  t.after(() => w.done());
+  const topic = "reverse_fulfillment_orders/dispose";
+  await w.ok("POST", "/webhooks", { topic, webhookSubscription: { callbackUrl: "https://probe.example.com/warehouse", format: "JSON" } }, 201);
+  const order = await w.place([{ variant: w.shop.A, quantity: 3 }]);
+  await w.ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+  const { reverseId, lineId, dispose } = await openReverseFulfillment(w.app, ORDER_ADMIN_TOKEN, adminGid("Order", order.legacyId), 3);
+  const { sent, collect } = returnDeliveries(w, topic);
+  const locationId = adminGid("Location", w.shop.locationId);
+  await dispose({ dispositionType: "RESTOCKED", quantity: 2, locationId });
+  const start = Date.now() + 1000;
+  assert.equal((await collect(new Date(start), 503)).failed, 1);
+  const [first] = sent;
+  assert.equal(first.topic, topic);
+  assertMatchesSample(topic, first.body);
+  const ref = (gid: string) => ({ id: Number(derivedLegacyId(gid.split("/").at(-1)!)), admin_graphql_api_id: gid });
+  assert.deepEqual(first.body, {
+    ...ref(reverseId), total_dispositions: 1, dispositions: [{
+      reverse_fulfillment_order_line_item: ref(lineId), reverse_delivery_line_item: null,
+      type: "restocked", location: ref(locationId), quantity: 2,
+    }],
+  });
+  await dispose({ dispositionType: "MISSING", quantity: 1 });
+  const rows = await w.events(topic);
+  assert.equal(rows.length, 2);
+  for (const row of rows) assert.deepEqual(problems(EVENT_CATALOGUE[topic].payload, row), []);
+  await collect(new Date(start + retryDelayMs(1) + 5000), 200);
+  assert.equal(sent.length, 3);
+  const retries = sent.filter(d => d.headers["x-shopify-event-id"] === first.headers["x-shopify-event-id"]);
+  assert.equal(retries.length, 2);
+  assert.equal(retries[1].raw, first.raw);
+  const second = sent.find(d => d.headers["x-shopify-event-id"] !== first.headers["x-shopify-event-id"])!;
+  assert.deepEqual(second.body.dispositions, [{ ...first.body.dispositions[0], location: null, type: "missing", quantity: 1 }]);
+});
+
 test("a delayed cancellation and its retry preserve one return's original transitions", async t => {
   const w = await orderWorld("return-events", { events: config });
   t.after(() => w.done());
@@ -289,17 +343,7 @@ test("a delayed cancellation and its retry preserve one return's original transi
   const first = await open();
   await w.ok("POST", `/returns/${first.id}/cancel`, {});
 
-  const sent: Delivered[] = [];
-  const collect = (now: Date, cancelStatus: number) => deliverWebhooks(w.db, config, {
-    now,
-    fetch: async (url, init) => {
-      const headers = init!.headers as Record<string, string>;
-      const topic = headers["x-shopify-topic"];
-      const raw = String(init!.body);
-      sent.push({ topic, headers, body: JSON.parse(raw), raw, url: String(url) });
-      return new Response("", { status: topic === "returns/cancel" ? cancelStatus : 200 });
-    },
-  });
+  const { sent, collect } = returnDeliveries(w, "returns/cancel");
   const start = Date.now() + 1000;
   assert.equal((await collect(new Date(start), 503)).failed, 1);
   assert.equal(sent.length, 3);

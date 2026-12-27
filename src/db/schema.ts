@@ -4050,6 +4050,31 @@ export const returnLines = base.table(
   ],
 );
 
+export type ReturnDispositionType = "RESTOCKED" | "NOT_RESTOCKED" | "MISSING" | "PROCESSING_REQUIRED";
+
+export const returnDispositions = base.table(
+  "cm__return_dispositions",
+  {
+    orgId: uuid("org_id").notNull(),
+    id: uuid("id").notNull(),
+    returnLineItemId: uuid("return_line_item_id").notNull(),
+    requestId: uuid("request_id").notNull(),
+    position: integer("position").notNull(),
+    quantity: integer("quantity").notNull(),
+    dispositionType: text("disposition_type").$type<ReturnDispositionType>().notNull(),
+    locationId: uuid("location_id"),
+    createdAt: ts("created_at").notNull().default(sql`statement_timestamp()`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.id] }),
+    unique().on(t.orgId, t.requestId, t.position),
+    index("cm__return_dispositions_line_ix").on(t.orgId, t.returnLineItemId),
+    foreignKey({ columns: [t.orgId, t.returnLineItemId], foreignColumns: [returnLines.orgId, returnLines.id] }),
+    foreignKey({ columns: [t.orgId, t.requestId], foreignColumns: [govRequests.orgId, govRequests.id] }),
+    foreignKey({ columns: [t.orgId, t.locationId], foreignColumns: [locations.orgId, locations.id] }),
+  ],
+);
+
 export const returnExchangeLines = base.table(
   "cm__return_exchange_lines",
   {

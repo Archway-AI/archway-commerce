@@ -147,6 +147,8 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | Order edit staging | `cm.order_edit.begin` and staged line, discount and shipping actions | 2 | No |
 | `orderEditCommit` | `cm.order_edit.commit` | 1 | Yes |
 | `orderMarkAsPaid`, `orderCreateManualPayment` | `cm.order.mark_as_paid` | 1 | Yes |
+| `returnProcess` without refund, `reverseFulfillmentOrderDispose` | `cm.return.process`, `cm.return.dispose` | 2 | No |
+| `returnProcess` with an original-payment refund | `cm.payment.refund` | Refund policy | Yes |
 | `returnRequest`, `returnCancel`, `returnClose`, `returnReopen` | `cm.return.request`, `cm.return.cancel`, `cm.return.close`, `cm.return.reopen` | 2 | No |
 | `returnCreate`, `returnApproveRequest`, `returnDeclineRequest` | `cm.return.create`, `cm.return.approve`, `cm.return.decline` | 1 | No |
 | `fulfillmentOrderMove`, `fulfillmentOrderReschedule` | `cm.fulfillment_order.move`, `cm.fulfillment_order.reschedule` | 2 | No |
@@ -163,6 +165,16 @@ Every mutation delegates to an existing governed action in `src/governance/actio
 | `metafieldsSet` | `cm.metafield.set` | 2 | No |
 | `fulfillmentOrderHold` | `cm.fulfillment_order.hold` | 2 | No |
 | `fulfillmentOrderReleaseHold` | `cm.fulfillment_order.release_hold` | 2 | No |
+
+### Receiving returned items and recording their disposition
+
+Read [Return.reverseFulfillmentOrders](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/ReverseFulfillmentOrder) on an approved return or look up a reverse order by ID. Commerce groups return lines by shipment. It can only identify a group when the original shipment is known. Apps need `read_returns`. Reading an order, its fulfillment lines or the restocking location also requires the corresponding grants.
+
+Use [returnProcess](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/returnProcess) with the return ID and the quantities received for each return line. To put items back into inventory in the same operation, include the matching reverse line ID, quantity, `RESTOCKED` and an active location. A warehouse can also use [reverseFulfillmentOrderDispose](https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/reverseFulfillmentOrderDispose) separately. A disposition alone leaves processed quantities unchanged. Supply a new `Idempotency-Key` header for each batch and reuse it on retry. Both writes require `write_returns`. Commerce rejects a disposition spanning multiple returns. A fully disposed shipment displays as closed. This status rule awaits verification against a live store.
+
+Standalone governance can issue an original-payment refund in `financialTransfer.issueRefund.orderTransactions`. Each entry needs the original payment transaction ID and amount in the order currency. Apps also need `write_orders`. Approval reserves credit. Only execution commits the receipt, stock movements, events and refund plan, then submits the payment. Retry an uncertain provider result with the original key. A declined payment can leave goods already received. Set `notifyCustomer` to request one receipt email or, for a refund, one refund email. The default is silent.
+
+Exchange processing, duty and shipping credits, tips, over-refunding, alternative refund methods and composite refunds through Base are unavailable. Reverse delivery tracking and third-party confirmations remain open. A direct refund can consume the available stock without identifying the shipment. Its reverse order can therefore remain open.
 
 ### Following a return's refunds
 

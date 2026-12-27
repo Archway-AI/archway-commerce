@@ -5,6 +5,7 @@
 // sample leaves null can be anything on our side; a field of ours that is null is accepted wherever the sample has a value (the shop has no data for it).
 // An array is compared through its first element. A difference we keep on purpose is listed in `allow` with the reason; nothing else passes.
 import assert from "node:assert/strict";
+import type { OrderWorld } from "../../orders/test-support.ts";
 import type { MockShop } from "../../content/test-support.ts";
 import { deliverWebhooks } from "../webhooks.ts";
 import type { EventsConfig } from "../webhooks.ts";
@@ -94,4 +95,34 @@ export function shapeDifferences(topic: string, body: Json, allow: Allow = {}, s
 export function assertMatchesSample(topic: string, body: Json, allow: Allow = {}): void {
   const diffs = shapeDifferences(topic, body, allow);
   assert.deepEqual(diffs, [], `${topic} differs from the sample payload:\n${diffs.join("\n")}`);
+}
+
+/** Open a real return against the first available shipment so the privacy and delivery tests use the same warehouse flow. */
+export async function openReverseFulfillment(app: OrderWorld["app"], token: string, orderId: string, quantity: number) {
+  const graphql = async (query: string, variables: Record<string, unknown>) => {
+    const result = await app.request("/admin/api/2026-10/graphql.json", {
+      method: "POST", headers: { "x-shopify-access-token": token, "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+      body: JSON.stringify({ query, variables }),
+    });
+    const body = await result.json() as Record<string, any>;
+    assert.equal(body.errors, undefined, JSON.stringify(body.errors));
+    return body.data;
+  };
+  const available = await graphql(`query($id: ID!) {
+    returnableFulfillments(orderId: $id, first: 1) { nodes { returnableFulfillmentLineItems(first: 1) { nodes { fulfillmentLineItem { id } } } } }
+  }`, { id: orderId });
+  const fulfillmentLineItemId = available.returnableFulfillments.nodes[0].returnableFulfillmentLineItems.nodes[0].fulfillmentLineItem.id;
+  const { returnCreate } = await graphql(`mutation($input: ReturnInput!) {
+    returnCreate(returnInput: $input) { return { reverseFulfillmentOrders(first: 1) { nodes { id lineItems(first: 1) { nodes { id } } } } } userErrors { message } }
+  }`, { input: { orderId, returnLineItems: [{ fulfillmentLineItemId, quantity, returnReasonNote: "Keep this note private" }] } });
+  assert.deepEqual(returnCreate.userErrors, []);
+  const [reverse] = returnCreate.return.reverseFulfillmentOrders.nodes;
+  const lineId = reverse.lineItems.nodes[0].id;
+  const dispose = async (input: { dispositionType: string; quantity: number; locationId?: string }) => {
+    const { reverseFulfillmentOrderDispose } = await graphql(`mutation($inputs: [ReverseFulfillmentOrderDisposeInput!]!) {
+      reverseFulfillmentOrderDispose(dispositionInputs: $inputs) { userErrors { message } }
+    }`, { inputs: [{ reverseFulfillmentOrderLineItemId: lineId, ...input }] });
+    assert.deepEqual(reverseFulfillmentOrderDispose.userErrors, []);
+  };
+  return { reverseId: reverse.id as string, lineId: lineId as string, dispose };
 }

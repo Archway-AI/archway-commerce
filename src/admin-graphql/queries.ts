@@ -19,7 +19,8 @@ import { resolveMarketNode } from "./markets.ts";
 import { domainPresence } from "./market-web-presences.ts";
 import { resolveTransferNode } from "./inventory-transfers.ts";
 import { resolveOrderEditNode } from "./order-edits.ts";
-import { linkedReturnNode, resolveReturnNode, returnOrderResolvers } from "./returns.ts";
+import { linkedReturnNode, resolveReturnNode, returnOrderResolvers, type ReturnContext } from "./returns.ts";
+import { resolveReverseNode } from "./reverse.ts";
 import { resolveShipmentEvent, shipmentEvents } from "./shipments.ts";
 import { shipmentLocationScope } from "./shipment-scopes.ts";
 import { resolveDraftOrderNode } from "./draft-orders.ts";
@@ -1145,7 +1146,16 @@ export async function loadSettlementTransaction(ctx: AdminGraphqlCtx, order: Ord
   return found && transactionNode(ctx, found, order, shopPaymentMoney(order, rows).get(found.id));
 }
 
+function orderReceipt(ctx: ReturnContext, order: OrderRow) {
+  return ctx.returnReceipt?.row.orderId === order.id ? ctx.returnReceipt : undefined;
+}
+
 function loadOrderTransactions(ctx: AdminGraphqlCtx, order: OrderRow) {
+  const receipt = orderReceipt(ctx, order);
+  return receipt ? loadMoneyHistory(ctx, order, receipt).then(history => history.txRows) : allOrderTransactions(ctx, order);
+}
+
+function allOrderTransactions(ctx: AdminGraphqlCtx, order: OrderRow) {
   return once(ctx, `order-tx:${order.id}`, async () =>
     ctx.db.select().from(paymentTransactions)
       .where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, order.id)))
@@ -1169,19 +1179,29 @@ function loadRefundRows(ctx: AdminGraphqlCtx, order: OrderRow) {
 
 type ReturnMoneyReceipt = { requestId: string; asOf: Date };
 
-// One governed payment request can book several provider refunds and gift or store credits.
-// The mutation, the order and direct node reads must all project the same group.
-async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow, receipt?: ReturnMoneyReceipt) {
-  return once(ctx, `refund-groups:${order.id}:${receipt?.requestId ?? "current"}`, async () => {
-    const [{ rows: allRows, lines }, transactions, states, plans, [transition]] = await Promise.all([
-      loadRefundRows(ctx, order), loadOrderTransactions(ctx, order),
-      loadOrderStates(ctx, order), refundPlansOf(ctx, order.id),
+// A return replay can reach the same payments via Order, Refund and OrderTransaction.
+// Apply one cutoff to the transaction list, refund groups and current price calculations.
+function loadMoneyHistory(ctx: AdminGraphqlCtx, order: OrderRow, receipt?: ReturnMoneyReceipt) {
+  return once(ctx, `order-money:${order.id}:${receipt?.requestId ?? "current"}`, async () => {
+    const [refunds, transactions, [transition]] = await Promise.all([
+      loadRefundRows(ctx, order), allOrderTransactions(ctx, order),
       receipt ? ctx.db.select({ seq: govRequests.writeSeq }).from(govRequests)
         .where(and(eq(govRequests.orgId, ctx.orgId), eq(govRequests.id, receipt.requestId))) : [],
     ]);
-    const { rows, txRows } = receipt
-      ? refundHistoryAt(allRows, transactions, transition?.seq ?? null, receipt.asOf)
-      : { rows: allRows, txRows: transactions };
+    if (!receipt) return { ...refunds, txRows: transactions };
+    const history = refundHistoryAt(refunds.rows, transactions, transition?.seq ?? null, receipt.asOf);
+    const ids = new Set(history.rows.map(row => row.id));
+    return { ...history, lines: refunds.lines.filter(line => ids.has(line.refundId)) };
+  });
+}
+
+// One governed payment request can book several provider refunds and gift or store credits.
+// The mutation, the order and direct node reads must all project the same group.
+async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow, receipt: ReturnMoneyReceipt | undefined = orderReceipt(ctx, order)) {
+  return once(ctx, `refund-groups:${order.id}:${receipt?.requestId ?? "current"}`, async () => {
+    const [{ rows, lines, txRows }, states, plans] = await Promise.all([
+      loadMoneyHistory(ctx, order, receipt), loadOrderStates(ctx, order), refundPlansOf(ctx, order.id),
+    ]);
     const groups = refundGroups(rows, lines, plans, txRows);
     const { links, allocations: returns } = await returnRefundsOf(ctx, order.id, rows, plans);
     const lineMap = new Map(states.map((s) => [s.line.id, s]));
@@ -1294,7 +1314,12 @@ export async function loadFulfillmentNode(ctx: AdminGraphqlCtx, order: OrderRow,
   return index >= 0 ? node(rows[index], index) : null;
 }
 
-export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
+export function orderNode(ctx: ReturnContext, order: OrderRow) {
+  const receipt = orderReceipt(ctx, order);
+  const saved = receipt?.money;
+  const o = saved ? {
+    ...order, financialStatus: saved.financialStatus, refundedMinor: BigInt(saved.refundedMinor), updatedAt: new Date(saved.updatedAt),
+  } : order;
   const m = orderMoney(o);
   const charges = shopifyCharges(o);
   const status = ctx.orderStatus;
@@ -1307,7 +1332,7 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
     return checkout ? publicCartToken(ctx.orgId, checkout.cartId) : null;
   };
   const loadStates = () => loadOrderStates(ctx, o);
-  const loadRefunds = () => loadRefundRows(ctx, o);
+  const loadRefunds = () => receipt ? loadMoneyHistory(ctx, o, receipt) : loadRefundRows(ctx, o);
   const loadEdits = () => once(ctx, `order-edits:${o.id}`, async () =>
     ctx.db.select({ priceDifferenceMinor: orderEdits.priceDifferenceMinor, taxDifferenceMinor: orderEdits.taxDifferenceMinor }).from(orderEdits)
       .where(and(eq(orderEdits.orgId, ctx.orgId), eq(orderEdits.orderId, o.id))),
@@ -1391,7 +1416,10 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
         const { subtotal } = currentOrderMoney(o, edits, rows, lines, new Map(states.map((s) => [s.line.id, s.line.unitPriceMinor])));
         return m(subtotal.minor, subtotal.shopMinor);
       }
-      const [lines, [rows, refunded]] = await Promise.all([loadImportedLines(ctx, o), loadImportedRefunds(ctx, o)]);
+      const [lines, [rows, refunded]] = await Promise.all([
+        loadImportedLines(ctx, o),
+        receipt ? loadRefunds().then(({ rows, lines }) => [rows, lines] as const) : loadImportedRefunds(ctx, o),
+      ]);
       const shown = importedSubtotals(o, lines, rows, refunded);
       if (shown) return m(shown.current.minor, shown.current.shopMinor);
       return m(sumMinor(lines.map((l) => multiplyMinor(l.unitPriceMinor, BigInt(orderedQuantity(l))))));
@@ -1748,6 +1776,9 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "InventoryLevel": { return resolveInventoryLevelById(ctx, rawId); }
     case "Location": { const l = await findLocationByGid(ctx, rawId); return l ? locationNode(ctx, l) : null; }
     // Shopify's FulfillmentService is not a Node (read it with QueryRoot.fulfillmentService), so node(id) answers a fulfilment order only.
+    case "ReverseFulfillmentOrder":
+    case "ReverseFulfillmentOrderLineItem":
+    case "ReverseFulfillmentOrderDisposition": return resolveReverseNode(ctx, parsed.type, parsed.id);
     case "Return":
     case "ReturnLineItem":
     case "ReturnPolicyProfile":

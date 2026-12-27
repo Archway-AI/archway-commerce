@@ -21,6 +21,10 @@ import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError 
 import { emptyConnection, paginate, type Connection, type PageArgs } from "./paging.ts";
 import { findOrderByGid, loadFulfillmentNode, orderNode, returnRefundResolvers } from "./queries.ts";
 import { evalSearch, matchDate, matchId, matchText, parseSearchQuery } from "./search.ts";
+import { returnProcess, reverseFulfillmentOrderDispose } from "./return-process.ts";
+import type { MoneySnapshot } from "../returns/process.ts";
+import type { Disposition } from "../returns/reverse.ts";
+import { reverseOrders, reverseFulfillmentOrder, returnLinesOf } from "./reverse.ts";
 import { shipmentLocationScope } from "./shipment-scopes.ts";
 
 type SearchPage = PageArgs & { query?: string | null };
@@ -40,7 +44,7 @@ function reasonDefinitions(args: ReasonArgs) {
   return paginate("ReturnReasonDefinition", rows, (r) => r.id, args);
 }
 
-async function visibleReturn(ctx: AdminGraphqlCtx, gid: string) {
+export async function visibleReturn(ctx: AdminGraphqlCtx, gid: string) {
   const id = parseTypedGid(gid, "Return");
   if (!id) return null;
   const since = ordersCutoff(ctx.credential);
@@ -51,7 +55,7 @@ async function visibleReturn(ctx: AdminGraphqlCtx, gid: string) {
   return row ?? null;
 }
 
-function visibleShipmentIds(ctx: AdminGraphqlCtx, order: OrderRow) {
+export function visibleShipmentIds(ctx: AdminGraphqlCtx, order: OrderRow) {
   const location = ctx.credential.app?.scopes.has("read_orders") ? undefined : shipmentLocationScope(ctx, fulfillments.locationId);
   if (!location) return null;
   return once(ctx, `visible-return-shipments:${order.id}`, async () => {
@@ -90,15 +94,15 @@ function lineNode(ctx: AdminGraphqlCtx, order: OrderRow, ret: ReturnRow, line: R
 
 // A transition receipt is local to its mutation result. Follow it through Order.returns
 // so the same ID has one status and one set of processed quantities at every depth.
-type ReturnContext = AdminGraphqlCtx & {
-  returnReceipt?: { row: ReturnRow; received: Map<string, number>; requestId: string; asOf: Date };
+export type ReturnContext = AdminGraphqlCtx & {
+  returnReceipt?: { row: ReturnRow; money?: MoneySnapshot; received: Map<string, number>; restocked: Map<string, number>; dispositions?: readonly Disposition[]; requestId: string; asOf: Date };
 };
 
-function returnNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow) {
-  const lines = () => once(ctx, `return-lines:${ret.id}`, () => ctx.db.select().from(returnLines)
-    .where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id)));
+export function returnNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow) {
+  const lines = () => returnLinesOf(ctx, ret.id);
   return {
     __typename: "Return",
+    reverseFulfillmentOrders: reverseOrders(ctx, order, ret),
     ...returnRefundResolvers(ctx, order, ret.id, ctx.returnReceipt?.row.id === ret.id ? ctx.returnReceipt : undefined),
     id: adminGid("Return", ret.legacyId),
     name: returnName(order, ret),
@@ -286,6 +290,7 @@ async function previewReturn(ctx: AdminGraphqlCtx, input: StartInput) {
 }
 
 export const returnQueryResolvers = {
+  reverseFulfillmentOrder,
   returnCalculate: (_: unknown, args: { input: StartInput }, ctx: AdminGraphqlCtx) => previewReturn(ctx, args.input),
   returnPolicyProfile: async (_: unknown, args: { id: string }, ctx: AdminGraphqlCtx) => {
     const profile = await defaultProfile(ctx);
@@ -439,7 +444,7 @@ async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartIn
     }
     const ran = await runGoverned(ctx, action, params, { field, allowedCodes: codes });
     if (!ran.ok) return refused(ran.userErrors);
-    const saved = (shownBody(ran.result) as { return: ReturnType<typeof presentReturn> }).return;
+    const { return: saved, dispositions, money } = shownBody(ran.result) as { return: ReturnType<typeof presentReturn>; dispositions?: Disposition[]; money?: MoneySnapshot };
     ctx.memo.clear();
     const target = await visibleReturn(ctx, adminGid("Return", saved.id));
     if (!target) return { return: null, userErrors: [] };
@@ -452,7 +457,8 @@ async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartIn
     const received = new Map(saved.returnLineItems.map(line => [line.id, line.processedQuantity]));
     // Pre-sequence receipts can only use the original execution time.
     const asOf = ran.request.firstRunAt ?? new Date(saved.updatedAt);
-    const resultCtx = { ...ctx, memo: new Map(), returnReceipt: { row, received, requestId: ran.request.id, asOf } };
+    const restocked = new Map(saved.returnLineItems.map(line => [line.id, line.restockedQuantity]));
+    const resultCtx = { ...ctx, memo: new Map(), returnReceipt: { row, money, received, restocked, dispositions, requestId: ran.request.id, asOf } };
     return { return: returnNode(resultCtx, target.order, row), userErrors: [] };
   } catch (error) {
     const userErrors = mapWriteError(error, field, codes);
@@ -462,6 +468,7 @@ async function changeReturn(ctx: AdminGraphqlCtx, action: Action, input: StartIn
 }
 
 export const returnMutationResolvers = {
+  returnProcess, reverseFulfillmentOrderDispose,
   returnRequest: (_: unknown, args: { input: StartInput }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.request", args.input),
   returnCreate: (_: unknown, args: { returnInput: StartInput }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.create", args.returnInput),
   returnApproveRequest: (_: unknown, args: { input: DecisionInput }, ctx: AdminGraphqlCtx) => changeReturn(ctx, "cm.return.approve", args.input),

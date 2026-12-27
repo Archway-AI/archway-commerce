@@ -7665,8 +7665,10 @@ type Mutation {
   returnClose(id: ID!): ReturnClosePayload
   returnCreate(returnInput: ReturnInput!): ReturnCreatePayload
   returnDeclineRequest(input: ReturnDeclineRequestInput!): ReturnDeclineRequestPayload
+  returnProcess(input: ReturnProcessInput!): ReturnProcessPayload
   returnReopen(id: ID!): ReturnReopenPayload
   returnRequest(input: ReturnRequestInput!): ReturnRequestPayload
+  reverseFulfillmentOrderDispose(dispositionInputs: [ReverseFulfillmentOrderDisposeInput!]!): ReverseFulfillmentOrderDisposePayload
   savedSearchCreate(input: SavedSearchCreateInput!): SavedSearchCreatePayload
   savedSearchDelete(input: SavedSearchDeleteInput!): SavedSearchDeletePayload
   savedSearchUpdate(input: SavedSearchUpdateInput!): SavedSearchUpdatePayload
@@ -9733,6 +9735,7 @@ type QueryRoot {
   returnReasonDefinitions(ids: [ID!], handles: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ReturnReasonDefinitionSortKeys = ID, query: String): ReturnReasonDefinitionConnection!
   returnableFulfillment(id: ID!): ReturnableFulfillment
   returnableFulfillments(orderId: ID!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnableFulfillmentConnection!
+  reverseFulfillmentOrder(id: ID!): ReverseFulfillmentOrder
   segment(id: ID!): Segment
   segmentFilterSuggestions(search: String!, first: Int!, after: String): SegmentFilterConnection!
   segmentFilters(first: Int, after: String, last: Int, before: String): SegmentFilterConnection!
@@ -9860,6 +9863,11 @@ input RefundMethodInput {
   storeCreditRefund: StoreCreditRefundInput
 }
 
+input RefundShippingInput {
+  shippingRefundAmount: MoneyInput
+  fullRefund: Boolean = false
+}
+
 type RefundShippingLine implements Node {
   createdAt: DateTime!
   id: ID!
@@ -9910,6 +9918,7 @@ type Return implements Node {
   requestApprovedAt: DateTime
   returnLineItems(processingStatus: ReturnProcessingStatusFilterInput, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReturnLineItemTypeConnection!
   returnShippingFees: [ReturnShippingFee!]!
+  reverseFulfillmentOrders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReverseFulfillmentOrderConnection!
   status: ReturnStatus!
   totalQuantity: Int!
   transactions(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): OrderTransactionConnection!
@@ -10083,6 +10092,44 @@ type ReturnPolicyProfileEdge {
   node: ReturnPolicyProfile!
 }
 
+input ReturnProcessExchangeLineItemInput {
+  id: ID!
+  quantity: Int!
+}
+
+input ReturnProcessFinancialTransferInput {
+  issueRefund: ReturnProcessRefundInput
+}
+
+input ReturnProcessInput {
+  returnId: ID!
+  returnLineItems: [ReturnProcessReturnLineItemInput!] = []
+  exchangeLineItems: [ReturnProcessExchangeLineItemInput!] = []
+  refundDuties: [RefundDutyInput!] = []
+  refundShipping: RefundShippingInput
+  tipLineId: ID
+  note: String
+  notifyCustomer: Boolean = false
+  financialTransfer: ReturnProcessFinancialTransferInput
+}
+
+type ReturnProcessPayload {
+  return: Return
+  userErrors: [ReturnUserError!]!
+}
+
+input ReturnProcessRefundInput {
+  allowOverRefunding: Boolean = false
+  orderTransactions: [ReturnRefundOrderTransactionInput!]!
+  refundMethods: [RefundMethodInput!] = []
+}
+
+input ReturnProcessReturnLineItemInput {
+  id: ID!
+  quantity: Int!
+  dispositions: [ReverseFulfillmentOrderDisposeInput!]
+}
+
 enum ReturnProcessingStatusFilterInput {
   PROCESSED
   PROCESSABLE
@@ -10110,6 +10157,11 @@ enum ReturnReasonDefinitionSortKeys {
   HANDLE
   ID
   NAME
+}
+
+input ReturnRefundOrderTransactionInput {
+  transactionAmount: MoneyInput!
+  parentId: ID!
 }
 
 type ReturnReopenPayload {
@@ -10191,6 +10243,91 @@ type ReturnableFulfillmentLineItemConnection {
 type ReturnableFulfillmentLineItemEdge {
   cursor: String!
   node: ReturnableFulfillmentLineItem!
+}
+
+type ReverseFulfillmentOrder implements Node {
+  createdAt: DateTime!
+  id: ID!
+  lineItems(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ReverseFulfillmentOrderLineItemConnection!
+  order: Order
+  status: ReverseFulfillmentOrderStatus!
+  thirdPartyConfirmation: ReverseFulfillmentOrderThirdPartyConfirmation
+}
+
+type ReverseFulfillmentOrderConnection {
+  edges: [ReverseFulfillmentOrderEdge!]!
+  nodes: [ReverseFulfillmentOrder!]!
+  pageInfo: PageInfo!
+}
+
+input ReverseFulfillmentOrderDisposeInput {
+  reverseFulfillmentOrderLineItemId: ID!
+  quantity: Int!
+  locationId: ID
+  dispositionType: ReverseFulfillmentOrderDispositionType!
+}
+
+type ReverseFulfillmentOrderDisposePayload {
+  reverseFulfillmentOrderLineItems: [ReverseFulfillmentOrderLineItem!]
+  userErrors: [ReturnUserError!]!
+}
+
+type ReverseFulfillmentOrderDisposition implements Node {
+  createdAt: DateTime!
+  id: ID!
+  location: Location
+  quantity: Int!
+  type: ReverseFulfillmentOrderDispositionType!
+}
+
+enum ReverseFulfillmentOrderDispositionType {
+  RESTOCKED
+  PROCESSING_REQUIRED
+  NOT_RESTOCKED
+  MISSING
+}
+
+type ReverseFulfillmentOrderEdge {
+  cursor: String!
+  node: ReverseFulfillmentOrder!
+}
+
+type ReverseFulfillmentOrderLineItem implements Node {
+  createdAt: DateTime!
+  dispositions: [ReverseFulfillmentOrderDisposition!]!
+  fulfillmentLineItem: FulfillmentLineItem
+  id: ID!
+  totalQuantity: Int!
+}
+
+type ReverseFulfillmentOrderLineItemConnection {
+  edges: [ReverseFulfillmentOrderLineItemEdge!]!
+  nodes: [ReverseFulfillmentOrderLineItem!]!
+  pageInfo: PageInfo!
+}
+
+type ReverseFulfillmentOrderLineItemEdge {
+  cursor: String!
+  node: ReverseFulfillmentOrderLineItem!
+}
+
+enum ReverseFulfillmentOrderStatus {
+  CANCELED
+  CLOSED
+  OPEN
+}
+
+type ReverseFulfillmentOrderThirdPartyConfirmation {
+  status: ReverseFulfillmentOrderThirdPartyConfirmationStatus!
+}
+
+enum ReverseFulfillmentOrderThirdPartyConfirmationStatus {
+  ACCEPTED
+  CANCEL_ACCEPTED
+  CANCEL_REJECTED
+  PENDING_ACCEPTANCE
+  PENDING_CANCELATION
+  REJECTED
 }
 
 type SEO {
