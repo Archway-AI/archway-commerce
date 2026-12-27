@@ -48,6 +48,7 @@ const OPEN: readonly string[] = [];
 
 /** The scopes an object type needs, or [] for a type any token may read. Every object type of the schema is listed (guard.test.ts checks). */
 export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
+  MetafieldDefinitionConstraints: OPEN, MetafieldDefinitionConstraintValue: OPEN,
   MetafieldDefinition: OPEN, MetafieldIdentifier: OPEN, MetafieldDefinitionIdentifier: OPEN, MetafieldAccess: OPEN,
   MetafieldCapabilities: OPEN, MetafieldCapabilityCartToOrderCopyable: OPEN, MetafieldCapabilityUniqueValues: OPEN,
   MetafieldDefinitionCreateUserError: OPEN, MetafieldDefinitionDeleteUserError: OPEN, MetafieldDefinitionPinUserError: OPEN,
@@ -77,6 +78,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   DeliveryCountry: SHIPPING, DeliveryCountryCodeOrRestOfWorld: SHIPPING, DeliveryProvince: SHIPPING,
   DeliveryMethodDefinition: SHIPPING, DeliveryMethodDefinitionCounts: SHIPPING, DeliveryCondition: SHIPPING, DeliveryRateDefinition: SHIPPING,
   ProductDeleteOperation: PRODUCTS, ProductDuplicateOperation: PRODUCTS,
+  Taxonomy: OPEN, TaxonomyCategory: OPEN, TaxonomyChoiceListAttribute: OPEN, TaxonomyValue: OPEN,
   Product: PRODUCTS, ProductVariant: PRODUCTS, ProductOption: PRODUCTS, ProductOptionValue: PRODUCTS, ProductPriceRangeV2: PRODUCTS, ProductCompareAtPriceRange: PRODUCTS,
   Collection: PRODUCTS, CollectionRuleSet: PRODUCTS, CollectionRule: PRODUCTS,
   Metafield: OPEN, GenericFile: ["read_files"], FileError: OPEN, FilesUserError: OPEN,

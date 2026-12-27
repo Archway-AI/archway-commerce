@@ -126,6 +126,8 @@ function installPersonalDataGuard(schema: GraphQLSchema): void {
   for (const type of Object.values(schema.getTypeMap())) {
     if (!isObjectType(type) || type.name.startsWith("__") || SHOP_OWN_TYPES.has(type.name)) continue;
     for (const field of Object.values(type.getFields())) {
+      // These fields contain the imported category path and its public list of product choices.
+      if (type.name === "TaxonomyCategory" && (field.name === "fullName" || field.name === "attributes")) continue;
       if (!shouldRedactField(field.name) && !personalProjections[type.name]?.includes(field.name)) continue;
       const resolve = field.resolve ?? adminFieldResolver;
       const redacted = redactedValue(field.type);

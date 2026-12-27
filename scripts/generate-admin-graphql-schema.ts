@@ -65,6 +65,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ShopPolicy: ["id", "body", "createdAt", "title", "translations", "updatedAt", "url", "type"],
   QueryRoot: [
     ...abandonedFields.QueryRoot,
+    "taxonomy",
     "customerPaymentMethod", "webPixel", "paymentTermsTemplates", "tenderTransactions",
     "files",
     "automaticDiscountSavedSearches", "codeDiscountSavedSearches", "collectionSavedSearches", "discountRedeemCodeSavedSearches",
@@ -225,7 +226,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ],
   ProductCompareAtPriceRange: ["minVariantCompareAtPrice", "maxVariantCompareAtPrice"],
   Product: [
-    "contextualPricing", "metafields", "combinedListingRole", "defaultCursor", "inCollection", "mediaCount", "compareAtPriceRange", "hasVariantsThatRequiresComponents", "productParents", "hasOutOfStockVariants", "translations",
+    "category", "contextualPricing", "metafields", "combinedListingRole", "defaultCursor", "inCollection", "mediaCount", "compareAtPriceRange", "hasVariantsThatRequiresComponents", "productParents", "hasOutOfStockVariants", "translations",
     ...publicationFields.Publishable,
     "sellingPlanGroups", "sellingPlanGroupsCount",
     "id", "legacyResourceId", "handle", "title", "description", "descriptionHtml",
@@ -434,6 +435,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
 };
 
 const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
+  TaxonomyCategoryAttribute: ["TaxonomyChoiceListAttribute"],
   MetafieldReference: ["Product", "ProductVariant", "Collection", "Article", "Page", "MediaImage", "Video", "GenericFile", "Metaobject"],
   DeliveryRateProvider: ["DeliveryRateDefinition"],
   DiscountItems: ["AllDiscountItems", "DiscountCollections", "DiscountProducts"],

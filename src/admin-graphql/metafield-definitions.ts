@@ -1,10 +1,11 @@
 // A definition's owner determines access, including when it is reached by a node ID.
-import { and, count, eq, gte, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, count, eq, gte, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { GraphQLError, isEnumType, type GraphQLResolveInfo } from "graphql";
 import { UserError } from "../admin/input.ts";
 import { accessDenied, metafieldReadScopes, ordersCutoff } from "../apps/guard.ts";
 import { actionNeeds, satisfies } from "../apps/scopes.ts";
 import { metafieldDefinitionInput, metafieldValueBatches, normalizedDefinitionValue, OWNER_TABLES, OWNER_TYPES, restDeleteMetafieldInputs } from "../content/data.ts";
+import { constraintCategoryId } from "../content/definition-constraints.ts";
 import { definitionType, regexBudget, typedValidations } from "../content/validations.ts";
 import { isReferenceType, METAFIELD_TYPES } from "../content/values.ts";
 import { articles, blogs, customers, markets, metafieldDefinitions as definitions, metafields, orders, pages } from "../db/schema.ts";
@@ -19,7 +20,7 @@ import type { SearchPageArgs } from "./connections.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
-import { paginateInSql, type PageArgs, type PageSort } from "./paging.ts";
+import { checkInputSize, paginate, paginateInSql, type PageArgs, type PageSort } from "./paging.ts";
 import { findCollectionByGid, findCustomerByGid, findLocationByGid, findProductByGid, findVariantByGid } from "./queries.ts";
 import { anyTextMatches, dateMatches, idMatches, searchInSql, textMatches } from "./sql-search.ts";
 
@@ -27,7 +28,10 @@ type Definition = typeof definitions.$inferSelect;
 type Identifier = { ownerType: MetafieldOwnerType; namespace?: string | null; key: string };
 type Selector = { id?: string | null; identifier?: Identifier | null };
 type DefinitionArgs = SearchPageArgs & Partial<Identifier> & {
-  ownerType: MetafieldOwnerType; pinnedStatus?: string; constraintStatus?: string; constraintSubtype?: unknown;
+  ownerType: MetafieldOwnerType;
+  pinnedStatus?: string;
+  constraintStatus?: "CONSTRAINED_AND_UNCONSTRAINED" | "CONSTRAINED_ONLY" | "UNCONSTRAINED_ONLY" | null;
+  constraintSubtype?: { key: string; value: string } | null;
 };
 type ValueArgs = PageArgs & { validationStatus?: string };
 type Resolver = (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown;
@@ -125,6 +129,11 @@ function definitionNode(ctx: AdminGraphqlCtx, row: Definition) {
     __typename: "MetafieldDefinition", id: gid("MetafieldDefinition", row.legacyId),
     ownerType: row.ownerType, namespace: row.namespace, key: row.key, type,
     name: row.name, description: row.description, pinnedPosition: row.pinnedPosition, validations: typedValidations(type, row.validations),
+    constraints: {
+      key: row.categoryIds.length ? "category" : null,
+      values: (args: PageArgs) => paginate(`MetafieldDefinitionConstraintValue:${row.id}`, row.categoryIds,
+        id => id, args, id => ({ value: gid("TaxonomyCategory", id) })),
+    },
     access: { admin: "MERCHANT_READ_WRITE", customerAccount: row.customerAccountAccess, storefront: row.storefrontAccess ? "PUBLIC_READ" : "NONE" },
     capabilities: {
       uniqueValues: { enabled: row.uniqueValues, eligible: row.ownerType !== "ORDER" },
@@ -163,10 +172,25 @@ export async function resolveMetafieldDefinitionNode(ctx: AdminGraphqlCtx, id: s
   return row ? definitionNode(ctx, row) : null;
 }
 
+function constraintFilter({ ownerType, constraintStatus, constraintSubtype }: DefinitionArgs) {
+  const categories = definitions.categoryIds;
+  const unconstrained = sql`cardinality(${categories}) = 0`;
+  let match: SQL | undefined;
+  if (constraintSubtype) {
+    if (ownerType !== "PRODUCT" || constraintSubtype.key !== "category") invalid("Only product category constraints are supported.");
+    const id = constraintCategoryId(constraintSubtype.value);
+    if (!id) invalid("Give a TaxonomyCategory ID for constraintSubtype.value.");
+    match = sql`${id} = any(${categories})`;
+  }
+  if (constraintStatus === "UNCONSTRAINED_ONLY") return unconstrained;
+  if (constraintStatus === "CONSTRAINED_ONLY") return match ?? sql`cardinality(${categories}) > 0`;
+  // A definition without constraints applies to every category.
+  return match && or(unconstrained, match);
+}
+
 function list(ctx: AdminGraphqlCtx, args: DefinitionArgs) {
   const d = definitions;
   requireOwner(ctx, args.ownerType, "metafieldDefinitions");
-  if (args.constraintSubtype != null || args.constraintStatus === "CONSTRAINED_ONLY") invalid("Metafield definition constraints are unavailable.");
   const base = scope(ctx, args.ownerType);
   const search = searchInSql(args.query, (field, op, value, prefix) => {
     switch (field) {
@@ -178,7 +202,7 @@ function list(ctx: AdminGraphqlCtx, args: DefinitionArgs) {
       case "type": return textMatches(d.type, value, prefix, true);
     }
   }, (value, prefix) => anyTextMatches([d.name, d.description, d.namespace, d.key], value, prefix));
-  const filter = and(base, search, args.key == null ? undefined : eq(d.key, args.key),
+  const filter = and(base, search, constraintFilter(args), args.key == null ? undefined : eq(d.key, args.key),
     args.namespace == null ? undefined : eq(d.namespace, args.namespace),
     args.pinnedStatus === "PINNED" ? isNotNull(d.pinnedPosition) : args.pinnedStatus === "UNPINNED" ? isNull(d.pinnedPosition) : undefined);
   const sort: PageSort = { columns: [d.legacyId] };
@@ -213,7 +237,17 @@ const payloadFields = {
   create: "createdDefinition", update: "updatedDefinition", pin: "pinnedDefinition", unpin: "unpinnedDefinition", delete: "deletedDefinition",
 } as const;
 type Operation = keyof typeof payloadFields;
-type WriteArgs = Selector & { definition?: Identifier & Params; definitionId?: string | null; deleteAllAssociatedMetafields?: boolean };
+type WriteArgs = Selector & {
+  definition?: Identifier & Params & {
+    constraints?: { key: string; values: string[] } | null;
+    constraintsUpdates?: {
+      key?: string | null;
+      values?: { create?: string | null; delete?: string | null }[] | null;
+    } | null;
+  };
+  definitionId?: string | null;
+  deleteAllAssociatedMetafields?: boolean;
+};
 
 function authorizeWrite(ctx: AdminGraphqlCtx, ownerType: MetafieldOwnerType, name: string, deletingValues: boolean) {
   requireOwner(ctx, ownerType, name, true);
@@ -229,6 +263,8 @@ async function plan(ctx: AdminGraphqlCtx, operation: Operation, args: WriteArgs,
     if (!merchant(input.namespace)) {
       throw new UserError(400, "Give an explicit merchant namespace", { field: "definition.namespace", code: "RESERVED_NAMESPACE_KEY" });
     }
+    const values = input.constraints?.values ?? input.constraintsUpdates?.values;
+    if (values) checkInputSize("values", values.length);
     metafieldDefinitionInput(input);
   }
   if (operation === "create") {

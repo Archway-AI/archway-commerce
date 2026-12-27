@@ -100,6 +100,8 @@ export type PageSort = {
   // End the tuple with a shop-unique column to give rows with the same sort value a stable order.
   columns: [SQLWrapper, ...SQLWrapper[]];
   descending?: boolean;
+  /** For connections with a text primary key instead of a UUID or numeric legacy ID. */
+  textIdPattern?: RegExp;
 };
 
 export async function paginateInSql<T extends ConnectionTable, N>(
@@ -115,7 +117,8 @@ export async function paginateInSql<T extends ConnectionTable, N>(
   const anchor = async (raw: string | null | undefined) => {
     if (!raw) return undefined;
     const key = cursorKey(kind, raw);
-    const id = "legacyId" in table ? legacyIdFromString(key) : isUuid(key) ? key : null;
+    const id = "legacyId" in table ? legacyIdFromString(key)
+      : (sort.textIdPattern?.test(key) ?? isUuid(key)) ? key : null;
     if (id === null) return undefined;
     const [row] = await db.select({ key: sql<string[]>`array[${sql.join(sortValues, sql`, `)}]` }).from(source)
       // By the caller's scope (the shop, and for an app token the window it may read), not by the query's filter: a row that has left the query since the page was

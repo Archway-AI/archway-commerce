@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { createApp, installApp } from "../apps/store.ts";
 import { seedShop } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
-import { filterSettings, metafieldDefinitions, orders } from "../db/schema.ts";
+import { filterSettings, metafieldDefinitions, orders, taxonomyCategories } from "../db/schema.ts";
 import { createKey } from "../governance/keys.ts";
 import { orderWorld, type OrderWorld } from "../orders/test-support.ts";
 
@@ -63,6 +63,137 @@ describe("Admin merchant metafield definitions and deletion", () => {
     assert.equal(body.errors, undefined, JSON.stringify(body.errors));
     return body.data;
   }
+
+  test("a product definition returns ordered categories, keeps saved values on edits and replays without a second write", async () => {
+    const editor = await install("Category editor", ["write_products"]);
+    const identifier = { ownerType: "PRODUCT", namespace: "sizing", key: "width" };
+    const category = (id: string) => "gid://shopify/TaxonomyCategory/" + id;
+    await w.db.insert(taxonomyCategories).values(["shoes", "boots", "sneakers"].map(id => ({ orgId: w.shop.orgId, id, name: id })));
+    const fields = "id constraints {key values(first:3){ nodes {value} }}";
+    const add = create.replace(definition, fields);
+    const change = edit.replace(definition, fields);
+    const input = { ...identifier, name: "Width", type: "number_integer", constraints: {
+      key: "category", values: [category("shoes"), "gid://archway/TaxonomyCategory/boots"],
+    } };
+    const made = (await gql(add, { input }, editor.token, "footwear-width")).result;
+    assert.deepEqual(made.userErrors, []);
+    const { id } = made.createdDefinition;
+    const expected = (...ids: string[]) => ({ id, constraints: {
+      key: ids.length ? "category" : null, values: { nodes: ids.map(value => ({ value: category(value) })) },
+    } });
+    assert.deepEqual(made.createdDefinition, expected("shoes", "boots"));
+    assert.deepEqual((await gql(add, { input }, editor.token, "footwear-width")).result, made);
+    const page = `query($id:ID!,$after:String,$before:String) {
+      node(id:$id) { ... on MetafieldDefinition { constraints {
+        values(first:1,after:$after){ edges{cursor node{value}} pageInfo{endCursor hasNextPage hasPreviousPage} }
+        back:values(last:1,before:$before){ nodes{value} }
+        reverse:values(first:1,reverse:true){ nodes{value} }
+      }}}
+    }`;
+    const first = (await gql(page, { id }, editor.token)).node.constraints;
+    assert.equal(first.values.pageInfo.hasNextPage, true);
+    assert.deepEqual(first.values.edges, [{ cursor: first.values.pageInfo.endCursor, node: { value: category("shoes") } }]);
+    assert.deepEqual(first.reverse.nodes, [{ value: category("boots") }]);
+    const second = (await gql(page, { id, after: first.values.pageInfo.endCursor }, editor.token)).node.constraints.values;
+    assert.equal(second.pageInfo.hasPreviousPage, true);
+    assert.equal(second.pageInfo.hasNextPage, false);
+    assert.equal(second.edges[0].node.value, category("boots"));
+    const back = (await gql(page, { id, before: second.pageInfo.endCursor }, editor.token)).node.constraints.back;
+    assert.deepEqual(back.nodes, [{ value: category("shoes") }]);
+    const other = (await gql(add, { input: { ...input, key: "length" } }, editor.token)).result.createdDefinition;
+    const wrongCursor = await post(page, { id: other.id, after: first.values.pageInfo.endCursor }, editor.token);
+    assert.equal(wrongCursor.errors[0].extensions.code, "BAD_USER_INPUT");
+    const target = { ownerId: "gid://shopify/Product/100", namespace: identifier.namespace, key: identifier.key, value: "42" };
+    assert.deepEqual((await gql(set, { items: [target] }, editor.token)).result.userErrors, []);
+    const patch = { ...identifier, constraintsUpdates: { values: [{ delete: category("shoes") }, { create: category("sneakers") }] } };
+    const changed = (await gql(change, { input: patch }, editor.token, "width-adjust")).result;
+    assert.deepEqual(changed, { updatedDefinition: expected("boots", "sneakers"), userErrors: [] });
+    assert.deepEqual((await gql(change, { input: patch }, editor.token, "width-adjust")).result, changed);
+    const clear = { ...identifier, constraintsUpdates: { key: null, values: null } };
+    const conflict = (await gql(change, { input: clear }, editor.token, "width-adjust")).result;
+    assert.equal(conflict.updatedDefinition, null);
+    assert.equal(conflict.userErrors[0].code, "GOVERNANCE_DENIED");
+    const [stored] = await w.db.select({ version: metafieldDefinitions.version }).from(metafieldDefinitions).where(and(
+      eq(metafieldDefinitions.orgId, w.shop.orgId), eq(metafieldDefinitions.namespace, identifier.namespace), eq(metafieldDefinitions.key, identifier.key)));
+    assert.equal(stored.version, 2);
+    const cleared = (await gql(change, { input: clear }, editor.token)).result;
+    assert.deepEqual(cleared, { updatedDefinition: expected(), userErrors: [] });
+    const read = await gql(values.replace("nodes { value }", "nodes { value definition { " + fields + " } }"), { identifier }, editor.token);
+    assert.deepEqual(read.result.metafields.nodes, [{ value: "42", definition: expected() }]);
+  });
+
+  test("subtype and status select exact categories and global definitions before paging or reversing", async () => {
+    const { token } = await install("Category reader", ["read_products"]);
+    const orgId = w.shop.orgId;
+    const parent = "gid://shopify/TaxonomyCategory/outer";
+    const child = "gid://shopify/TaxonomyCategory/outer-1";
+    await w.db.insert(taxonomyCategories).values([{ orgId, id: "outer", name: "Outerwear" }, { orgId, id: "outer-1", parentId: "outer", name: "Coats" }]);
+    for (const [key, category] of [["buckle", parent], ["height", null], ["lining", child]] as const) {
+      const input = { key, name: key, namespace: "clothing", ownerType: "PRODUCT", type: "single_line_text_field",
+        constraints: category ? { key: "category", values: [category] } : null };
+      assert.deepEqual((await gql(create, { input })).result.userErrors, []);
+    }
+    const list = `query($status:MetafieldDefinitionConstraintStatus,$subtype:MetafieldDefinitionConstraintSubtypeIdentifier,
+      $first:Int=10,$after:String,$reverse:Boolean=false){
+      result:metafieldDefinitions(ownerType:PRODUCT,namespace:"clothing",first:$first,after:$after,reverse:$reverse,
+        constraintStatus:$status,constraintSubtype:$subtype) {
+        nodes {key} pageInfo {hasNextPage endCursor}
+      }
+    }`;
+    const subtype = { key: "category", value: child };
+    const names = async (vars: Json, key = token) => (await gql(list, vars, key)).result.nodes.map((d: Json) => d.key);
+    assert.deepEqual(await names({}), ["buckle", "height", "lining"]);
+    assert.deepEqual(await names({ status: "CONSTRAINED_ONLY", reverse: true }), ["lining", "buckle"]);
+    assert.deepEqual(await names({ subtype, status: "UNCONSTRAINED_ONLY" }), ["height"]);
+    assert.deepEqual(await names({ subtype, status: "CONSTRAINED_ONLY" }), ["lining"]);
+    assert.deepEqual(await names({ subtype, status: "CONSTRAINED_AND_UNCONSTRAINED" }), ["height", "lining"]);
+    const first = (await gql(list, { subtype, first: 1 }, token)).result;
+    assert.deepEqual(first.nodes, [{ key: "height" }]);
+    assert.equal(first.pageInfo.hasNextPage, true);
+    assert.deepEqual(await names({ subtype, first: 1, after: first.pageInfo.endCursor }), ["lining"]);
+    for (const bad of [{ key: "color", value: child }, { key: "category", value: "gid://shopify/Product/10" }]) {
+      assert.equal((await post(list, { subtype: bad }, token)).errors[0].extensions.code, "BAD_USER_INPUT");
+    }
+    const other = await seedShop(w.db);
+    const otherKey = (await createKey(w.db, { orgId: other.orgId, kind: "person", role: "owner", display: "Other shop" })).key;
+    assert.deepEqual(await names({ subtype }, otherKey), []);
+    const outside = await install("Content editor", ["write_content"]);
+    assert.equal((await post(list, { subtype }, outside.token)).errors[0].extensions.code, "ACCESS_DENIED");
+    const input = { ownerType: "PRODUCT", namespace: "clothing", key: "lining", constraintsUpdates: { key: null } };
+    assert.equal((await post(edit, { input }, token)).errors[0].extensions.code, "ACCESS_DENIED");
+    assert.deepEqual(await names({ subtype, status: "CONSTRAINED_ONLY" }), ["lining"]);
+  });
+
+  test("invalid categories have indexed errors and a mixed invalid change leaves the definition intact", async () => {
+    const orgId = w.shop.orgId;
+    const identifier = { ownerType: "PRODUCT", namespace: "materials", key: "finish" };
+    const category = "gid://shopify/TaxonomyCategory/paint";
+    const missing = "gid://shopify/TaxonomyCategory/unknown";
+    await w.db.insert(taxonomyCategories).values({ orgId, id: "paint", name: "Paint" });
+    const input = { ...identifier, type: "single_line_text_field", name: "Finish", constraints: { key: "category", values: [category] } };
+    const invalid = async (op: string, data: Json, field: string[]) => {
+      const result = (await gql(op, { input: data })).result;
+      assert.equal(result[op === create ? "createdDefinition" : "updatedDefinition"], null);
+      assert.equal(result.userErrors[0].code, "INVALID_CONSTRAINTS");
+      assert.deepEqual(result.userErrors[0].field, ["definition", ...field]);
+    };
+    await invalid(create, { ...input, ownerType: "COLLECTION" }, ["constraints", "key"]);
+    await invalid(create, { ...input, constraints: { key: "category", values: [missing] } }, ["constraints", "values", "0"]);
+    await invalid(create, { ...input, constraints: { key: "category", values: [category, category] } }, ["constraints", "values", "1"]);
+    const tooMany = { ...input, constraints: { key: "category", values: Array(251).fill(category) } };
+    assert.equal((await post(create, { input: tooMany })).errors[0].extensions.code, "MAX_INPUT_SIZE_EXCEEDED");
+    assert.deepEqual((await gql(create, { input })).result.userErrors, []);
+    const tooManyChanges = { ...identifier, constraintsUpdates: { values: Array(251).fill({ delete: category }) } };
+    assert.equal((await post(edit, { input: tooManyChanges })).errors[0].extensions.code, "MAX_INPUT_SIZE_EXCEEDED");
+    const badChange = { ...identifier, name: "Wrong", constraintsUpdates: { values: [{ delete: category }, { create: missing }] } };
+    await invalid(edit, badChange, ["constraintsUpdates", "values", "1", "create"]);
+    const query = `query($identifier:MetafieldDefinitionIdentifierInput!) {
+      metafieldDefinition(identifier:$identifier) {name constraints { key values(first:2){nodes{value}} }}
+    }`;
+    assert.deepEqual((await gql(query, { identifier })).metafieldDefinition, {
+      name: input.name, constraints: { key: "category", values: { nodes: [{ value: category }] } },
+    });
+  });
 
   test("type discovery describes value and list validations in Shopify's wire types", async () => {
     const { metafieldDefinitionTypes } = await gql(`{

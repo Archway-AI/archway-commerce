@@ -6875,6 +6875,7 @@ enum MetafieldCustomerAccountAccessInput {
 type MetafieldDefinition implements Node {
   access: MetafieldAccess!
   capabilities: MetafieldCapabilities!
+  constraints: MetafieldDefinitionConstraints
   description: String
   id: ID!
   key: String!
@@ -6903,6 +6904,41 @@ enum MetafieldDefinitionConstraintStatus {
 input MetafieldDefinitionConstraintSubtypeIdentifier {
   key: String!
   value: String!
+}
+
+type MetafieldDefinitionConstraintValue {
+  value: String!
+}
+
+type MetafieldDefinitionConstraintValueConnection {
+  edges: [MetafieldDefinitionConstraintValueEdge!]!
+  nodes: [MetafieldDefinitionConstraintValue!]!
+  pageInfo: PageInfo!
+}
+
+type MetafieldDefinitionConstraintValueEdge {
+  cursor: String!
+  node: MetafieldDefinitionConstraintValue!
+}
+
+input MetafieldDefinitionConstraintValueUpdateInput {
+  create: String
+  delete: String
+}
+
+type MetafieldDefinitionConstraints {
+  key: String
+  values(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldDefinitionConstraintValueConnection!
+}
+
+input MetafieldDefinitionConstraintsInput {
+  key: String!
+  values: [String!]!
+}
+
+input MetafieldDefinitionConstraintsUpdatesInput {
+  key: String
+  values: [MetafieldDefinitionConstraintValueUpdateInput!]
 }
 
 type MetafieldDefinitionCreatePayload {
@@ -7002,6 +7038,7 @@ input MetafieldDefinitionInput {
   validations: [MetafieldDefinitionValidationInput!]
   pin: Boolean = false
   access: MetafieldAccessInput
+  constraints: MetafieldDefinitionConstraintsInput
   capabilities: MetafieldCapabilityCreateInput
 }
 
@@ -7083,6 +7120,7 @@ input MetafieldDefinitionUpdateInput {
   validations: [MetafieldDefinitionValidationInput!]
   pin: Boolean
   access: MetafieldAccessUpdateInput
+  constraintsUpdates: MetafieldDefinitionConstraintsUpdatesInput
   capabilities: MetafieldCapabilityUpdateInput
 }
 
@@ -8984,6 +9022,7 @@ type PricingAuditTrail {
 
 type Product implements HasMetafields & Node & Publishable {
   availablePublicationsCount: Count
+  category: TaxonomyCategory
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String): CollectionConnection!
   combinedListingRole: CombinedListingsRole
   compareAtPriceRange: ProductCompareAtPriceRange
@@ -10008,6 +10047,7 @@ type QueryRoot {
   subscriptionContract(id: ID!): SubscriptionContract
   subscriptionContracts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SubscriptionContractsSortKeys = CREATED_AT, query: String): SubscriptionContractConnection!
   subscriptionDraft(id: ID!): SubscriptionDraft @deprecated
+  taxonomy: Taxonomy
   tenderTransactions(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, query: String): TenderTransactionConnection!
   translatableResource(resourceId: ID!): TranslatableResource
   translatableResources(resourceType: TranslatableResourceType!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): TranslatableResourceConnection!
@@ -12505,6 +12545,70 @@ enum TaxExemption {
   US_WI_RESELLER_EXEMPTION
   US_WY_RESELLER_EXEMPTION
   US_DC_RESELLER_EXEMPTION
+}
+
+type Taxonomy {
+  categories(search: String, childrenOf: ID, siblingsOf: ID, descendantsOf: ID, first: Int, after: String, last: Int, before: String): TaxonomyCategoryConnection!
+}
+
+type TaxonomyCategory implements Node {
+  ancestorIds: [ID!]!
+  attributes(first: Int, after: String, last: Int, before: String): TaxonomyCategoryAttributeConnection!
+  childrenIds: [ID!]!
+  fullName: String!
+  id: ID!
+  isArchived: Boolean!
+  isLeaf: Boolean!
+  isRoot: Boolean!
+  level: Int!
+  name: String!
+  parentId: ID
+}
+
+union TaxonomyCategoryAttribute = TaxonomyChoiceListAttribute
+
+type TaxonomyCategoryAttributeConnection {
+  edges: [TaxonomyCategoryAttributeEdge!]!
+  nodes: [TaxonomyCategoryAttribute!]!
+  pageInfo: PageInfo!
+}
+
+type TaxonomyCategoryAttributeEdge {
+  cursor: String!
+  node: TaxonomyCategoryAttribute!
+}
+
+type TaxonomyCategoryConnection {
+  edges: [TaxonomyCategoryEdge!]!
+  nodes: [TaxonomyCategory!]!
+  pageInfo: PageInfo!
+}
+
+type TaxonomyCategoryEdge {
+  cursor: String!
+  node: TaxonomyCategory!
+}
+
+type TaxonomyChoiceListAttribute implements Node {
+  id: ID!
+  name: String!
+  values(first: Int, after: String, last: Int, before: String): TaxonomyValueConnection!
+}
+
+type TaxonomyValue implements Node {
+  id: ID!
+  name: String!
+}
+
+type TaxonomyValueConnection {
+  edges: [TaxonomyValueEdge!]!
+  nodes: [TaxonomyValue!]!
+  pageInfo: PageInfo!
+}
+
+type TaxonomyValueEdge {
+  cursor: String!
+  node: TaxonomyValue!
 }
 
 type TenderTransaction implements Node {

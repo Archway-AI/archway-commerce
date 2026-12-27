@@ -35,6 +35,7 @@ import { inventoryProperties, levelQuantity } from "./inventory-properties.ts";
 import { policiesForShop, resolveShopPolicyNode } from "./shop-policies.ts";
 import { locationDetails } from "./locations.ts";
 import { resolveNavigationNode } from "./navigation.ts";
+import { resolveTaxonomyNode, taxonomyCategoryById, taxonomyNode } from "./taxonomy.ts";
 import { resolveMetafieldDefinitionNode } from "./metafield-definitions.ts";
 import { resolveGiftCardNode } from "./gift-cards.ts";
 import { resolveSavedSearchNode } from "./saved-searches.ts";
@@ -54,7 +55,7 @@ import {
 } from "../db/schema.ts";
 import { foLineStates, readSnapshot } from "../fulfillment/orders.ts";
 import { findFulfillmentOrderNode } from "./fulfillment-services.ts";
-import { decimal, iso, money, truncate } from "../format.ts";
+import { decimal, inboundGid, iso, money, truncate } from "../format.ts";
 import { multiplyMinor, negateMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { placedLineNet, placedLineNetUnit, shopFulfillmentMoney, shopOrderLines, shopPaymentMoney } from "../money/shopify.ts";
 import type { ShopLineMoney } from "../money/shopify.ts";
@@ -607,6 +608,7 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
 
   return {
     __typename: "Product",
+    category: () => p.categoryId ? taxonomyCategoryById(ctx, p.categoryId) : null,
     contextualPricing: productPricing(ctx, p, () => listingVariants(ctx, p.id)),
     ...publishableFields(ctx, "product", p.id),
     ...planGroupFields(ctx, p.id),
@@ -1714,6 +1716,7 @@ export async function findLocationByGid(ctx: AdminGraphqlCtx, rawId: string): Pr
 // ---- Node resolution ------------------------------------------------------------------------
 
 export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expectedType?: string): Promise<Json | null> {
+  if (!expectedType && inboundGid(rawId).startsWith("gid://shopify/Taxonomy")) return resolveTaxonomyNode(ctx, rawId);
   const parsed = parseAdminGid(rawId);
   if (!parsed || (expectedType && !parseTypedGid(rawId, expectedType))) return null;
   switch (parsed.type) {
@@ -1904,6 +1907,7 @@ async function productValues(ctx: AdminGraphqlCtx, kind: "productTags" | "produc
 }
 
 export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown> = {
+  taxonomy: (_p, _args, ctx) => taxonomyNode(ctx),
   inventoryProperties: (_p, _args, ctx) => inventoryProperties(ctx),
   productTags: (_p, args, ctx) => productValues(ctx, "productTags", args),
   productTypes: (_p, args, ctx) => productValues(ctx, "productTypes", args),
