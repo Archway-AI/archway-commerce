@@ -145,6 +145,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   InventoryAdjustmentGroup: INVENTORY, InventoryChange: INVENTORY,
   Location: LOCATIONS, LocationAddress: LOCATIONS,
   // subscription contracts (CORE-SUB-1)
+  SubscriptionBillingCycleBulkUserError: OPEN,
   SubscriptionContractStatusUpdateUserError: OPEN,
   SubscriptionContract: SUBSCRIPTIONS, SubscriptionLine: SUBSCRIPTIONS, SubscriptionBillingAttempt: SUBSCRIPTIONS, SubscriptionDraft: SUBSCRIPTIONS, SubscriptionBillingCycle: SUBSCRIPTIONS,
   SubscriptionBillingPolicy: SUBSCRIPTIONS, SubscriptionDeliveryPolicy: SUBSCRIPTIONS, SellingPlanAnchor: SUBSCRIPTIONS,
@@ -162,6 +163,8 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   SellingPlanCheckoutChargePercentageValue: PURCHASE_OPTIONS,
   SellingPlanGroupUserError: OPEN,
   // customer payment methods (CORE-SUB-1)
+  PaymentTerms: ["read_payment_terms"], PaymentSchedule: ["read_payment_terms"], PaymentTermsTemplate: OPEN,
+  PaymentTermsCreateUserError: OPEN, PaymentTermsUpdateUserError: OPEN, PaymentTermsDeleteUserError: OPEN,
   WebPixel: ["read_pixels"], ErrorsWebPixelUserError: OPEN,
   CustomerPaymentMethod: PAYMENT_METHODS, CustomerCreditCard: PAYMENT_METHODS, PaymentMandateResource: PAYMENT_METHODS,
   // anything a token may read
@@ -244,6 +247,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   publishablePublish: ["write_publications"], publishableUnpublish: ["write_publications"],
   priceListFixedPricesByProductUpdate: ["write_products"],
   priceListFixedPricesAdd: ["write_products"], priceListFixedPricesDelete: ["write_products"], priceListFixedPricesUpdate: ["write_products"],
+  paymentTermsCreate: ["write_payment_terms"], paymentTermsUpdate: ["write_payment_terms"], paymentTermsDelete: ["write_payment_terms"],
   webPixelCreate: ["write_pixels"], webPixelUpdate: ["write_pixels"], webPixelDelete: ["write_pixels"],
   backupRegionUpdate: ["write_markets"],
   marketCreate: ["write_markets"], marketUpdate: ["write_markets"], marketDelete: ["write_markets"],
@@ -289,6 +293,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   // Billing (CORE-SUB-1 phase 3).
   subscriptionContractSetNextBillingDate: ["write_own_subscription_contracts"], subscriptionBillingCycleSkip: ["write_own_subscription_contracts"],
   subscriptionBillingCycleScheduleEdit: ["write_own_subscription_contracts"],
+  subscriptionBillingCycleBulkCharge: ["write_own_subscription_contracts"],
   subscriptionBillingCycleUnskip: ["write_own_subscription_contracts"], subscriptionBillingAttemptCreate: ["write_own_subscription_contracts"],
   subscriptionContractFail: ["write_own_subscription_contracts"],
   subscriptionContractPause: ["write_own_subscription_contracts"], subscriptionContractActivate: ["write_own_subscription_contracts"],

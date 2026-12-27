@@ -1,4 +1,5 @@
 import { and, eq, inArray, or } from "drizzle-orm";
+import { bulkCycleJob } from "./bulk-cycles.ts";
 import { duplicateInput } from "../admin/duplicate.ts";
 import { userError } from "../admin/input.ts";
 import { memberVersions, variantMembers } from "../admin/remove-unreferenced.ts";
@@ -86,7 +87,7 @@ export const catalogLifecycleQueryResolvers = {
       eq(govRequests.orgId, ctx.orgId), eq(govRequests.id, key.id), eq(govRequests.requesterId, ctx.credential.actor.id),
       eq(govRequests.status, "executed"),
     ));
-    if (!row) return null;
+    if (!row) return bulkCycleJob(ctx, key.id);
     const scope = jobScopes.get(row.action);
     if (!scope || (ctx.credential.app && !satisfies(ctx.credential.app.scopes, [scope]))) return null;
     return completedJob(row.id);

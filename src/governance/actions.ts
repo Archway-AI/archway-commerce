@@ -270,6 +270,7 @@ const coreActions = {
   "cm.fulfillment_order.accept_cancellation_request": { movesMoney: false },
   "cm.fulfillment_order.reject_cancellation_request": { movesMoney: false },
   "cm.fulfillment_order.close": { movesMoney: false },
+  "cm.order.payment_terms": { movesMoney: false },
   "cm.order.update": { movesMoney: false },
   "cm.order.edit": { movesMoney: false },
   "cm.orders.capture": { movesMoney: true, resumable: true },

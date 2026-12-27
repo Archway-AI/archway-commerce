@@ -189,7 +189,7 @@ export async function syncContract(tx: Tx, orgId: string, contract: ContractRow,
 // ---- what a customer or staff does to a contract --------------------------------------------------
 
 /** A pause voids the invoices Stripe would make; a skip pauses until just after the next one, which is then voided (impliedPause). */
-const SKIP_RESUME_AFTER_MS = 12 * 3_600_000;
+export const SKIP_RESUME_AFTER_MS = 12 * 3_600_000;
 /** When Stripe's pause for a skip of `skippedAt` ends, to the second. Every version of skipContract has sent this, before db/0281 kept it in a row too. */
 const skipResumesAt = (skippedAt: Date) => new Date(Math.floor((skippedAt.getTime() + SKIP_RESUME_AFTER_MS) / 1000) * 1000);
 /** Stripe refuses a `resumes_at` that is not in its future. A derived one this close is over: the request reaches Stripe later, by Stripe's clock. */

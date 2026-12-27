@@ -349,6 +349,7 @@ const TIED_PLANTS: Readonly<Record<string, (canary: string) => string>> = {
 };
 // Values for a table whose CHECKs tie columns to a format or to each other, so the plain seed row below is refused (the first value of a fixed list is taken without one).
 const SEED_VALUES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  subscription_cycle_batches: { items: "'[]'::jsonb" },
   agent_checkouts: { protocol: "'ucp'", key_sha256: "repeat('a', 64)" },
   agent_idempotency: { request_hash: "repeat('a', 64)" },
   balance_transactions: { stripe_balance_transaction_id: "'txn_seed'", currency: "'CAD'" },
@@ -400,6 +401,7 @@ const EMPTY_TABLES: Readonly<Record<string, string>> = {
 // and on an entry whose table is now read.
 const NOT_ON_V1 = "measured: no admin v1 GET route or webhook body showed a canary from it. This crawl reads admin v1 only; whether Admin GraphQL, the Shopify REST routes or a buyer-facing route shows its rows is judged by their own tests (agent-read-leaks.test.ts, the schema guard), not here";
 const UNREAD_TABLES: Readonly<Record<string, string>> = {
+  subscription_cycle_batches: "Only Admin GraphQL exposes a job id and completion state to its requester. Tested in admin-graphql/bulk-cycles.test.ts.",
   saved_searches: "Admin GraphQL only. Resource-specific scope, shop isolation and protected order searches are tested in admin-graphql/saved-searches.test.ts.",
   // BULKCODE1: a discount's bulk creations are read through Admin GraphQL (discountRedeemCodeBulkCreation), whose scope guard needs read_discounts. Its codes are also listed by GET /discounts/:id/redeem-codes.
   discount_redeem_code_bulk_creations: NOT_ON_V1,

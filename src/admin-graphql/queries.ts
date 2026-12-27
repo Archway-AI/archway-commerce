@@ -1,6 +1,7 @@
 // Query resolvers and domain-to-Shopify node mappers for the Admin GraphQL API.
 // Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
+import { orderPaymentTerms, paymentTermsNode } from "./payment-terms.ts";
 import { webPixelNode } from "./web-pixels.ts";
 import { savedMethodNode } from "./saved-methods.ts";
 import { customerConsentFields } from "./customer-consent.ts";
@@ -1337,6 +1338,8 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
       const shop = (await loadRefundGroups(ctx, o)).shop;
       return m(o.refundedMinor, shop?.presentmentTotal === o.refundedMinor ? shop.total : undefined);
     },
+    paymentTerms: async () => (await orderPaymentTerms(ctx, o))?.terms ?? null,
+    paymentGatewayNames: async () => [...new Set((await loadOrderTransactions(ctx, o)).map(t => t.provider))],
     currentTotalPriceSet: async () => {
       const { rows, lines } = await loadRefunds();
       const current = displayCurrentTotal(o, await loadEdits(), rows, lines);
@@ -1695,6 +1698,9 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
         : shopPaymentMoney(order, await loadOrderTransactions(ctx, order)).get(t.id);
       return transactionNode(ctx, t, order, amount);
     }
+    case "PaymentTerms":
+    case "PaymentTermsTemplate":
+    case "PaymentSchedule": return paymentTermsNode(ctx, parsed.type, rawId);
     case "WebPixel": return webPixelNode(ctx, rawId);
     case "CustomerPaymentMethod": return savedMethodNode(ctx, rawId);
     case "MailingAddress": return savedAddressNode(ctx, rawId);

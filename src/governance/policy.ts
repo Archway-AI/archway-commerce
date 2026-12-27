@@ -223,6 +223,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.fulfillment_order.accept_cancellation_request": { level: 2 },
   "cm.fulfillment_order.reject_cancellation_request": { level: 2 },
   "cm.fulfillment_order.close": { level: 2 },
+  "cm.order.payment_terms": { level: 1 },
   "cm.order.update": { level: 2 },
   "cm.order.edit": { level: 1 },
   "cm.orders.capture": { level: 1 },

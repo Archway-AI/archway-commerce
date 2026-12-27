@@ -27,7 +27,7 @@ test("each entry carries the level, moves_money and a params schema that is an o
     else if (name.startsWith("cm.platform_app.")) assert.match(a.http.path, /^\/admin\/v1\/platform\/(?:apps|shops\/\{orgId\}\/apps)(?:\/|$)/, a.name);
     else if (name === "cm.subscription.select_delivery") assert.equal(a.http.path, "/{shopId}/account/customer/api/2026-10/graphql");
     // Actions exposed through Admin GraphQL only.
-    else if (name === "cm.web_pixel.configure" || name === "cm.app.webhook_subscribe" || name === "cm.app.webhook_unsubscribe" || name === "cm.app.webhook_update"
+    else if (name === "cm.order.payment_terms" || name === "cm.web_pixel.configure" || name === "cm.app.webhook_subscribe" || name === "cm.app.webhook_unsubscribe" || name === "cm.app.webhook_update"
       || name === "cm.draft_order.bulk" || name === "cm.discount.bulk" || name === "cm.file.batch" || name === "cm.redirect.bulk_delete" || name === "cm.saved_search.manage" || name === "cm.selling_plan_group.set_membership"
       || name === "cm.product_options.edit" || name === "cm.inventory.transfer_ready" || name === "cm.inventory.toggle_activation" || name === "cm.shipping_profile.configure"
       || name === "cm.product_media.reorder" || name === "cm.variant.append_media" || name === "cm.variant.detach_media"

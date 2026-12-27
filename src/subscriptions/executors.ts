@@ -14,6 +14,7 @@ import { subscriptionCustomerId } from "../governance/person-only.ts";
 import { isOwnerPerson } from "../governance/port.ts";
 import { assignContractApp, changeContract, setNextBillingDate, unskipContract } from "./contracts.ts";
 import { billCycle } from "./cycle-charges.ts";
+import type { BulkCycleTarget } from "../db/schema.ts";
 import type { ContractAction } from "./contracts.ts";
 import { abandonSubscription, commitDraft, createContract, editDraft, openDraft, openNewDraft } from "./drafts.ts";
 import type { MadeSubscription } from "./drafts.ts";
@@ -111,6 +112,7 @@ export function subscriptionExecutors(write: Write, stripe: StripePort | undefin
       status: 200,
       body: await billCycle(db, stripe, orgId, {
         contractId: text(p, "contractId"), idempotencyKey: text(p, "idempotencyKey"), originTime: nullable<string>(p.originTime, "string"),
+        bulkTarget: p.bulkTarget as BulkCycleTarget | undefined,
         selector: index === null && date === null ? null : { index, date }, app: appOf(requester),
       }, new Date(), checkout?.registry, checkout?.tax),
     };

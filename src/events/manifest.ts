@@ -341,6 +341,11 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.fulfillment.update": E("Change a fulfilment's tracking or status.", "PATCH", "/fulfillments/{fulfillmentId}", update("tracking and status fields")),
   "cm.fulfillment.cancel": E("Cancel a fulfilment; its lines are unfulfilled again.", "POST", "/fulfillments/{fulfillmentId}/cancel", obj({ id: uuid, expectedVersion: version })),
   "cm.order.comment_add": E("Add a staff comment to the order timeline.", "POST", "/orders/{idOrNumber}/comments", obj({ idOrNumber: uuid, message: str() })),
+  "cm.order.payment_terms": E("Set, change or remove the payment terms on an unpaid manual order.", "POST", "/admin/api/2026-10/graphql.json", obj({
+    id: uuid, expectedVersion: version, operation: str("create, update or delete"), graphqlDigest: str("Request digest"),
+    termsId: { ...uuid, type: ["string", "null"] }, templateId: { type: ["integer", "null"] },
+    issuedAt: { type: ["string", "null"] }, dueAt: { type: ["string", "null"] },
+  })),
   "cm.order.mark_as_paid": E("Record receipt of a manual payment.", "POST", "/orders/{idOrNumber}/mark-as-paid", obj({ id: uuid, amountMinor: str("outstanding amount in minor units") })),
   "cm.order.collect_balance": E("Collect a pre-order's remaining balance: charge the card the checkout saved, or leave a payment link when it needs the buyer or is declined.", "POST", "/orders/{idOrNumber}/collect-balance", obj({ idOrNumber: uuid, scheduleId: uuid }, ["idOrNumber"])),
   "cm.fulfillment_event.create": E("Record shipment events for a fulfilment (Shopify fulfillmentEventCreate): a status, a time and a place. A carrier's events carry its own ids and are recorded once.", "POST", "/fulfillments/{fulfillmentId}/events", obj({ id: uuid, source: str(), events: arr(body("FulfillmentEventInput: status, message, happenedAt, estimatedDeliveryAt, address1, city, province, country, zip, latitude, longitude; externalId for a carrier's")) }, ["id", "events"]), [

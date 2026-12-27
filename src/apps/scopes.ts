@@ -75,7 +75,7 @@ const FAMILIES: readonly Family[] = [
   { resource: "payment_gateways", support: "recorded", note: "Payments app configuration." },
   { resource: "payment_mandate", support: "recorded", note: "Payment mandates." },
   { resource: "payment_sessions", support: "recorded", note: "Payments app sessions." },
-  { resource: "payment_terms", support: "recorded", note: "Payment terms." },
+  { resource: "payment_terms", support: "api", note: "Read payment terms and maintain them on manual orders." },
   { resource: "pixels", support: "api", note: "Settings of this app’s installed web pixel." },
   { resource: "price_rules", support: "recorded", note: "Price rules." },
   { resource: "privacy_settings", support: "recorded", note: "Privacy settings and the cookie banner." },
@@ -349,6 +349,7 @@ const ACTION_NEEDS_EXCEPT: Readonly<Record<string, readonly string[] | null>> = 
   "cm.checkout.blocks_set": null,
   "cm.checkout.theme_set": null,
   // A person says what tax a line's original sale holds (TAXCALC5): no app may.
+  "cm.order.payment_terms": ["write_payment_terms"],
   "cm.order.clear_line_tax_review": null,
   "cm.customers.redact": ["write_customer_data_erasure"], "cm.customers.data_request": null,
   "cm.inventory.transfer_ready": ["write_inventory_transfers"],
@@ -394,6 +395,7 @@ export const PLAN_MEMBERSHIP_SCOPES = ["write_purchase_options", "write_own_subs
  * A metafieldsSet batch needs the scope of every kind of owner it writes: an order's and a product's together need write_orders and write_products.
  */
 export function actionNeedsAll(action: string, params: Record<string, unknown> = {}): readonly (readonly string[])[] | null {
+  if (action === "cm.order.payment_terms") return [["write_payment_terms"], ["read_orders"]];
   if (action === "cm.web_pixel.configure" && params.operation !== "delete") return [["write_pixels"], ["read_customer_events"]];
   if (action === "cm.metafield.set" || action === "cm.metafield.delete") {
     const inputs = (params.body as { metafields?: unknown } | undefined)?.metafields;

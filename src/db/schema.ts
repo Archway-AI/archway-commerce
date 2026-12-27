@@ -1494,6 +1494,15 @@ export const inventoryReservations = base.table(
   ],
 );
 
+export type ManualPaymentTerms = {
+  id: string;
+  templateId: number;
+  createdAt: string;
+  issuedAt: string | null;
+  dueAt: string | null;
+  completedAt: string | null;
+};
+
 export const orders = base.table(
   "cm__orders",
   {
@@ -1539,6 +1548,7 @@ export const orders = base.table(
     shippingTaxMinor: bigint("shipping_tax_minor", { mode: "bigint" }),
     taxMinor: bigint("tax_minor", { mode: "bigint" }).notNull().default(0n),
     totalMinor: bigint("total_minor", { mode: "bigint" }).notNull(),
+    manualPaymentTerms: jsonb("manual_payment_terms").$type<ManualPaymentTerms>(),
     manualPayment: boolean("manual_payment").notNull().default(false),
     manualTaxSaleMinor: bigint("manual_tax_sale_minor", { mode: "bigint" }),
     manualPaidEditMinor: bigint("manual_paid_edit_minor", { mode: "bigint" }).notNull().default(0n),
@@ -1624,6 +1634,7 @@ export const orders = base.table(
     foreignKey({ columns: [t.orgId, t.marketId], foreignColumns: [markets.orgId, markets.id] }),
     foreignKey({ columns: [t.orgId, t.customerId], foreignColumns: [customers.orgId, customers.id] }),
     foreignKey({ columns: [t.orgId, t.subscriptionContractId], foreignColumns: [subscriptionContracts.orgId, subscriptionContracts.id] }),
+    uniqueIndex("cm__orders_manual_terms_ix").on(t.orgId, sql`(manual_payment_terms->>'id')`).where(sql`(manual_payment_terms IS NOT NULL)`),
     uniqueIndex("cm__orders_invoice_ux").on(t.orgId, t.stripeInvoiceId).where(sql`(stripe_invoice_id IS NOT NULL)`),
     uniqueIndex("cm__orders_source_ux").on(t.orgId, t.source, t.sourceId).where(sql`(source_id IS NOT NULL)`),
     index("cm__orders_org_email_placed_ix").on(t.orgId, t.email, t.placedAt.desc()).where(sql`(email IS NOT NULL)`),
@@ -3571,6 +3582,23 @@ export const subscriptionSkips = base.table(
     uniqueIndex("cm__subscription_skips_pending_ux").on(t.orgId, t.contractId).where(sql`${t.completedAt} is null`),
     index("cm__subscription_skips_resume_ix").on(t.orgId, t.contractId, t.resumesAt),
   ],
+);
+
+/** db/0924. A job pins its selection before the first separately governed attempt. */
+export type BulkCycleTarget = { engine: string; version: number; expectedAt: string; invoiceId: string | null };
+export type BulkCycleItem = { contractId: string; cycleIndex: number; bulkTarget: BulkCycleTarget };
+export const subscriptionCycleBatches = base.table(
+  "cm__subscription_cycle_batches",
+  {
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    id: uuid("id").primaryKey().default(sql`uuidv7()`),
+    requesterId: text("requester_id").notNull(),
+    keyDigest: text("key_digest").notNull(),
+    intentDigest: text("intent_digest").notNull(),
+    items: jsonb("items").$type<BulkCycleItem[]>().notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [unique().on(t.orgId, t.requesterId, t.keyDigest)],
 );
 
 /** db/0743_subscription_cycle_charges.sql: a billing cycle claimed by subscriptionBillingAttemptCreate, one per (contract, cycle index) and per invoice. */

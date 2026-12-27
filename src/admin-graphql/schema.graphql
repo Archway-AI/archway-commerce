@@ -7628,6 +7628,9 @@ type Mutation {
   pageCreate(page: PageCreateInput!): PageCreatePayload
   pageDelete(id: ID!): PageDeletePayload
   pageUpdate(id: ID!, page: PageUpdateInput!): PageUpdatePayload
+  paymentTermsCreate(referenceId: ID!, paymentTermsAttributes: PaymentTermsCreateInput!): PaymentTermsCreatePayload
+  paymentTermsDelete(input: PaymentTermsDeleteInput!): PaymentTermsDeletePayload
+  paymentTermsUpdate(input: PaymentTermsUpdateInput!): PaymentTermsUpdatePayload
   priceListFixedPricesAdd(priceListId: ID!, prices: [PriceListPriceInput!]!): PriceListFixedPricesAddPayload
   priceListFixedPricesByProductUpdate(pricesToAdd: [PriceListProductPriceInput!], pricesToDeleteByProductIds: [ID!], priceListId: ID!): PriceListFixedPricesByProductUpdatePayload
   priceListFixedPricesDelete(priceListId: ID!, variantIds: [ID!]!): PriceListFixedPricesDeletePayload
@@ -7679,6 +7682,7 @@ type Mutation {
   shopPolicyUpdate(shopPolicy: ShopPolicyInput!): ShopPolicyUpdatePayload
   stagedUploadsCreate(input: [StagedUploadInput!]!): StagedUploadsCreatePayload
   subscriptionBillingAttemptCreate(subscriptionContractId: ID!, subscriptionBillingAttemptInput: SubscriptionBillingAttemptInput!): SubscriptionBillingAttemptCreatePayload
+  subscriptionBillingCycleBulkCharge(billingAttemptExpectedDateRange: SubscriptionBillingCyclesDateRangeSelector!, filters: SubscriptionBillingCycleBulkFilters, actor: SubscriptionActor, inventoryPolicy: SubscriptionBillingAttemptInventoryPolicy = PRODUCT_VARIANT_INVENTORY_POLICY, paymentProcessingPolicy: SubscriptionBillingAttemptPaymentProcessingPolicy = FAIL_UNLESS_VALID_PAYMENT_METHOD): SubscriptionBillingCycleBulkChargePayload
   subscriptionBillingCycleScheduleEdit(billingCycleInput: SubscriptionBillingCycleInput!, input: SubscriptionBillingCycleScheduleEditInput!): SubscriptionBillingCycleScheduleEditPayload
   subscriptionBillingCycleSkip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleSkipPayload
   subscriptionBillingCycleUnskip(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycleUnskipPayload
@@ -7794,6 +7798,8 @@ type Order implements HasMetafields & Node {
   metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
   name: String!
   note: String
+  paymentGatewayNames: [String!]!
+  paymentTerms: PaymentTerms
   phone: String
   presentmentCurrencyCode: CurrencyCode!
   processedAt: DateTime!
@@ -8366,6 +8372,134 @@ type PaymentMandateResourceConnection {
 type PaymentMandateResourceEdge {
   cursor: String!
   node: PaymentMandateResource!
+}
+
+type PaymentSchedule implements Node {
+  balanceDue: MoneyV2!
+  completedAt: DateTime
+  createdAt: DateTime!
+  due: Boolean!
+  dueAt: DateTime
+  id: ID!
+  issuedAt: DateTime
+  paymentTerms: PaymentTerms!
+  totalBalance: MoneyV2!
+}
+
+type PaymentScheduleConnection {
+  edges: [PaymentScheduleEdge!]!
+  nodes: [PaymentSchedule!]!
+  pageInfo: PageInfo!
+}
+
+type PaymentScheduleEdge {
+  cursor: String!
+  node: PaymentSchedule!
+}
+
+input PaymentScheduleInput {
+  issuedAt: DateTime
+  dueAt: DateTime
+}
+
+type PaymentTerms implements Node {
+  draftOrder: DraftOrder
+  due: Boolean!
+  dueInDays: Int
+  id: ID!
+  order: Order
+  overdue: Boolean!
+  paymentSchedules(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): PaymentScheduleConnection!
+  paymentTermsName: String!
+  paymentTermsType: PaymentTermsType!
+  translatedName: String!
+}
+
+input PaymentTermsCreateInput {
+  paymentTermsTemplateId: ID!
+  paymentSchedules: [PaymentScheduleInput!]
+}
+
+type PaymentTermsCreatePayload {
+  paymentTerms: PaymentTerms
+  userErrors: [PaymentTermsCreateUserError!]!
+}
+
+type PaymentTermsCreateUserError {
+  code: PaymentTermsCreateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PaymentTermsCreateUserErrorCode {
+  PAYMENT_TERMS_CREATION_UNSUCCESSFUL
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input PaymentTermsDeleteInput {
+  paymentTermsId: ID!
+}
+
+type PaymentTermsDeletePayload {
+  deletedId: ID
+  userErrors: [PaymentTermsDeleteUserError!]!
+}
+
+type PaymentTermsDeleteUserError {
+  code: PaymentTermsDeleteUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PaymentTermsDeleteUserErrorCode {
+  PAYMENT_TERMS_DELETE_UNSUCCESSFUL
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+input PaymentTermsInput {
+  paymentTermsTemplateId: ID
+  paymentSchedules: [PaymentScheduleInput!]
+}
+
+type PaymentTermsTemplate implements Node {
+  description: String!
+  dueInDays: Int
+  id: ID!
+  name: String!
+  paymentTermsType: PaymentTermsType!
+  translatedName: String!
+}
+
+enum PaymentTermsType {
+  RECEIPT
+  NET
+  FIXED
+  FULFILLMENT
+  UNKNOWN
+}
+
+input PaymentTermsUpdateInput {
+  paymentTermsId: ID!
+  paymentTermsAttributes: PaymentTermsInput!
+}
+
+type PaymentTermsUpdatePayload {
+  paymentTerms: PaymentTerms
+  userErrors: [PaymentTermsUpdateUserError!]!
+}
+
+type PaymentTermsUpdateUserError {
+  code: PaymentTermsUpdateUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum PaymentTermsUpdateUserErrorCode {
+  PAYMENT_TERMS_UPDATE_UNSUCCESSFUL
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type PickupInStoreLocation {
@@ -9501,6 +9635,7 @@ type QueryRoot {
   page(id: ID!): Page
   pages(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: PageSortKeys = ID, query: String, savedSearchId: ID): PageConnection!
   pagesCount(limit: Int = 10000): Count
+  paymentTermsTemplates(paymentTermsType: PaymentTermsType): [PaymentTermsTemplate!]!
   pendingOrdersCount: Count
   priceList(id: ID!): PriceList
   priceLists(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: PriceListSortKeys = ID): PriceListConnection!
@@ -11000,9 +11135,42 @@ type SubscriptionBillingCycle {
   status: SubscriptionBillingCycleBillingCycleStatus!
 }
 
+enum SubscriptionBillingCycleBillingAttemptStatus {
+  HAS_ATTEMPT
+  NO_ATTEMPT
+  ANY
+}
+
 enum SubscriptionBillingCycleBillingCycleStatus {
   BILLED
   UNBILLED
+}
+
+type SubscriptionBillingCycleBulkChargePayload {
+  job: Job
+  userErrors: [SubscriptionBillingCycleBulkUserError!]!
+}
+
+input SubscriptionBillingCycleBulkFilters {
+  billingCycleStatus: [SubscriptionBillingCycleBillingCycleStatus!]
+  contractStatus: [SubscriptionContractSubscriptionStatus!]
+  billingAttemptStatus: SubscriptionBillingCycleBillingAttemptStatus = ANY
+}
+
+type SubscriptionBillingCycleBulkUserError {
+  code: SubscriptionBillingCycleBulkUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum SubscriptionBillingCycleBulkUserErrorCode {
+  INVALID
+  BLANK
+  END_DATE_IN_THE_FUTURE
+  INVALID_DATE_RANGE
+  START_DATE_BEFORE_END_DATE
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 type SubscriptionBillingCycleConnection {

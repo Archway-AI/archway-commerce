@@ -6,7 +6,7 @@ import { lockHolders } from "../customer/holders.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import {
-  subscriptionContracts as contracts, subscriptionCycleCharges as claims, subscriptionCycleChargeAttempts as retries,
+  type BulkCycleTarget, subscriptionContracts as contracts, subscriptionCycleCharges as claims, subscriptionCycleChargeAttempts as retries,
   subscriptionBillingAttempts as attempts, paymentAccounts, paymentSnapshots, orders, outbox, providerOperations,
 } from "../db/schema.ts";
 import { routeColumns } from "../payments/events.ts";
@@ -73,7 +73,7 @@ type Candidate = { id: string; customerId: string; revision: number; index: numb
 const elapsed = (deadline?: number) => deadline !== undefined && Date.now() >= deadline;
 
 async function claimCandidate(db: Db, orgId: string, row: Candidate, now: Date, tax: TaxProviderPort | undefined,
-  options: { scheduled: true; deadline?: number } | { scheduled: false; app?: string; cycleIndex?: number }) {
+  options: { scheduled: true; deadline?: number } | { scheduled: false; app?: string; cycleIndex?: number; bulkTarget?: BulkCycleTarget }) {
   const { id, customerId, revision, index } = row;
   const deadline = options.scheduled ? options.deadline : undefined;
   const where = and(contractWhere(orgId, id), eq(contracts.customerId, customerId));
@@ -100,7 +100,13 @@ async function claimCandidate(db: Db, orgId: string, row: Candidate, now: Date, 
     if (!c || elapsed(deadline)) return null;
     if (!options.scheduled) {
       requireOwner(options.app, c);
-      const { cycleIndex } = options;
+      const { cycleIndex, bulkTarget } = options;
+      if (bulkTarget) {
+        if (bulkTarget.version !== c.version || bulkTarget.expectedAt !== c.nextBillingAt?.toISOString() || cycleIndex !== c.cyclesBilled) throw invalid();
+        const [current] = await tx.select({ id: claims.id }).from(claims).where(and(eq(claims.orgId, orgId),
+          eq(claims.contractId, id), eq(claims.cycleIndex, c.cyclesBilled)));
+        if (current) throw invalid();
+      }
       if (cycleIndex !== undefined && cycleIndex !== c.cyclesBilled) {
         const [prior] = await tx.select().from(claims).where(and(eq(claims.orgId, orgId), eq(claims.contractId, id),
           eq(claims.cycleIndex, cycleIndex), eq(claims.billingEngine, engine), eq(claims.claimState, "paid")));
@@ -111,10 +117,10 @@ async function claimCandidate(db: Db, orgId: string, row: Candidate, now: Date, 
   });
 }
 
-export function claimMitCycle(db: Db, orgId: string, contractId: string, now: Date, tax?: TaxProviderPort, app?: string, cycleIndex?: number) {
+export function claimMitCycle(db: Db, orgId: string, contractId: string, now: Date, tax?: TaxProviderPort, app?: string, cycleIndex?: number, bulkTarget?: BulkCycleTarget) {
   return withOrg(orgId, async () => {
     const [row] = await db.select(candidate).from(contracts).where(contractWhere(orgId, contractId));
-    return row ? claimCandidate(db, orgId, row, now, tax, { scheduled: false, app, cycleIndex }) : null;
+    return row ? claimCandidate(db, orgId, row, now, tax, { scheduled: false, app, cycleIndex, bulkTarget }) : null;
   });
 }
 
@@ -366,9 +372,14 @@ const CHARGE_TIMEOUT_MS = 30_000;
 // nextAttemptAt is durable. Eviction or a worker change only resets the next delay for this attempt.
 const unsentDelayMinutes = new Map<string, 15 | 30>();
 
-export async function dispatchMitClaim(db: Db, gateway: PaymentGatewayPort, orgId: string, claimId: string, now: Date, tax?: TaxProviderPort, deadline?: number) {
+export async function dispatchMitClaim(db: Db, gateway: PaymentGatewayPort, orgId: string, claimId: string, now: Date, tax?: TaxProviderPort,
+  deadline?: number, bulk?: { app?: string; version: number }) {
   const send = await locked(db, orgId, claimId, now, async l => {
     if (deadline !== undefined && deadline - Date.now() < CHARGE_TIMEOUT_MS) return null;
+    if (bulk) {
+      requireOwner(bulk.app, l.c);
+      if (bulk.version !== l.c.version) throw invalid();
+    }
     return acquire(l, gateway, tax);
   });
   if (!send) return null;
@@ -486,9 +497,9 @@ export function reconcileUnknownMitClaim(db: Db, gateway: PaymentGatewayPort, or
 }
 
 export async function billMitCycle(db: Db, orgId: string, contractId: string, gateway: PaymentGatewayPort, now: Date,
-  app?: string, cycleIndex?: number, tax?: TaxProviderPort) {
-  const claim = await claimMitCycle(db, orgId, contractId, now, tax, app, cycleIndex);
+  app?: string, cycleIndex?: number, tax?: TaxProviderPort, bulkTarget?: BulkCycleTarget) {
+  const claim = await claimMitCycle(db, orgId, contractId, now, tax, app, cycleIndex, bulkTarget);
   if (!claim) throw invalid();
-  await dispatchMitClaim(db, gateway, orgId, claim.id, now, tax);
+  await dispatchMitClaim(db, gateway, orgId, claim.id, now, tax, undefined, bulkTarget && { app, version: bulkTarget.version });
   return { claimId: claim.id };
 }

@@ -367,7 +367,7 @@ const coreCatalogue = {
   "webhook_subscriptions/delete": e("An app's subscription was removed.", ["cm.webhook.unsubscribe", "cm.app.upgrade_source", "cm.app.uninstall"], subscription),
   // Orders and fulfilment (lane O).
   "orders/status_links_revoked": e("Every order-status link already sent for an order was ended.", ["cm.order.revoke_status_links"], obj({ id: int(), number: int() })),
-  "orders/updated": e("An order's tags or note changed, it was closed (closed_at set) or reopened (closed_at null), it was cancelled (sent beside orders/cancelled, as Shopify sends it), an edit changed what it costs, a payment for that edit was collected, or its review flag changed.", ["cm.order.update", "cm.order.close", "cm.order.open", "cm.order.cancel", "cm.orders.void", "cm.order.bulk_status", "cm.tags.bulk_update", "cm.order_edit.commit", "cm.order_edit.mark_paid"], order({
+  "orders/updated": e("An order's payment terms, tags or note changed, it was closed (closed_at set) or reopened (closed_at null), it was cancelled (sent beside orders/cancelled, as Shopify sends it), an edit changed what it costs, a payment for that edit was collected, or its review flag changed.", ["cm.order.payment_terms", "cm.order.update", "cm.order.close", "cm.order.open", "cm.order.cancel", "cm.orders.void", "cm.order.bulk_status", "cm.tags.bulk_update", "cm.order_edit.commit", "cm.order_edit.mark_paid"], order({
     closed_at: nullableStr("sent when the order was closed or reopened"),
     current_total_price_minor: str("sent by an edit's commit: the order's total after it, in minor units"),
     current_total_shipping_minor: str("sent by an edit's commit: the order's shipping total after it, in minor units"),

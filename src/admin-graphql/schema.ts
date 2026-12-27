@@ -50,6 +50,8 @@ import { expandSavedQuery, savedSearchMutationResolvers, savedSearchQueryResolve
 import { segmentMutationResolvers, segmentQueryResolvers } from "./segments.ts";
 import { appMutationResolvers, appQueryResolvers } from "./apps.ts";
 import { bulkOperationMutationResolvers, bulkOperationQueryResolvers } from "./bulk-operations.ts";
+import { bulkCycleMutationResolvers } from "./bulk-cycles.ts";
+import { paymentTermsMutationResolvers, paymentTermsQueryResolvers } from "./payment-terms.ts";
 import { webPixelMutationResolvers, webPixelQueryResolvers } from "./web-pixels.ts";
 import { savedMethodMutationResolvers, savedMethodQueryResolvers } from "./saved-methods.ts";
 import { orderPaymentMutationResolvers } from "./order-payments.ts";
@@ -188,6 +190,7 @@ export const adminQueryResolvers = {
   ...fulfillmentServiceQueryResolvers,
   ...discountQueryResolvers,
   ...subscriptionQueryResolvers,
+  ...paymentTermsQueryResolvers,
   ...webPixelQueryResolvers,
   ...savedMethodQueryResolvers,
   ...subscriptionDraftQueryResolvers,
@@ -219,6 +222,8 @@ export const adminMutationResolvers = {
   ...shipmentMutationResolvers,
   ...draftOrderMutationResolvers,
   ...orderPaymentMutationResolvers,
+  ...bulkCycleMutationResolvers,
+  ...paymentTermsMutationResolvers,
   ...webPixelMutationResolvers,
   ...savedMethodMutationResolvers,
   ...customerConsentMutationResolvers,

@@ -25,6 +25,7 @@ import { locationFields, locationInputs } from "./locations-contract.ts";
 import { giftCardFields, giftCardInputs } from "./gift-cards-contract.ts";
 import { editorialFields, editorialInputs } from "./editorial-contract.ts";
 import { segmentMemberFields, segmentMemberInputs } from "./segment-members-contract.ts";
+import { bulkCycleFields, bulkCycleInputs } from "./bulk-cycles-contract.ts";
 import { draftOrderFields, draftOrderInputs } from "./draft-orders-contract.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -53,12 +54,13 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ...giftCardFields,
   ...editorialFields,
   ...segmentMemberFields,
+  ...bulkCycleFields,
   ...draftOrderFields,
   Menu: ["createdAt", "handle", "id", "isDefault", "items", "title", "translations"],
   ShopPolicy: ["id", "body", "createdAt", "title", "translations", "updatedAt", "url", "type"],
   QueryRoot: [
     ...abandonedFields.QueryRoot,
-    "customerPaymentMethod", "webPixel",
+    "customerPaymentMethod", "webPixel", "paymentTermsTemplates",
     "files",
     "automaticDiscountSavedSearches", "codeDiscountSavedSearches", "collectionSavedSearches", "discountRedeemCodeSavedSearches",
     "draftOrderSavedSearches", "fileSavedSearches", "orderSavedSearches", "productSavedSearches", "urlRedirectSavedSearches",
@@ -121,6 +123,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Translation: ["key", "locale", "market", "outdated", "updatedAt", "value"],
   Mutation: [
     "orderCapture", "transactionVoid",
+    "paymentTermsCreate", "paymentTermsUpdate", "paymentTermsDelete",
     "webPixelCreate", "webPixelUpdate", "webPixelDelete",
     "customerEmailMarketingConsentUpdate", "customerSmsMarketingConsentUpdate", "customerPaymentMethodSendUpdateEmail",
     "fileCreate", "fileUpdate", "fileDelete",
@@ -167,6 +170,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "subscriptionContractUpdate", "subscriptionDraftUpdate", "subscriptionDraftLineAdd", "subscriptionDraftLineUpdate", "subscriptionDraftLineRemove",
     "subscriptionDraftDiscountCodeApply", "subscriptionDraftDiscountRemove", "subscriptionDraftCommit",
     // CORE-SUB-1 phase 3: billing. CORE-SUB-2: unskip.
+    ...bulkCycleFields.Mutation,
     "subscriptionContractSetNextBillingDate", "subscriptionBillingCycleScheduleEdit", "subscriptionBillingCycleSkip", "subscriptionBillingCycleUnskip", "subscriptionBillingAttemptCreate",
     // CORE-SUB-2: a new contract, through a draft or in one call.
     "subscriptionContractFail", "subscriptionContractPause", "subscriptionContractActivate", "subscriptionContractCancel",
@@ -256,6 +260,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   CollectionRule: ["column", "relation", "condition"],
   Order: [
     "metafields",
+    "paymentTerms", "paymentGatewayNames",
     ...returnFields.Order, "canMarkAsPaid", "capturable", "totalCapturableSet",
     "id", "legacyResourceId", "name", "email", "phone", "note", "tags", "currencyCode", "cartToken", "checkoutToken", "metafield",
     // Include order amounts in both the market and shop currencies, plus order risk.
@@ -313,6 +318,15 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   ],
   ...customerConsentFields,
   CustomerEmailMarketingConsentState: ["marketingState", "consentUpdatedAt"],
+  PaymentTermsTemplate: ["id", "name", "translatedName", "description", "paymentTermsType", "dueInDays"],
+  PaymentTerms: ["id", "paymentTermsName", "translatedName", "paymentTermsType", "dueInDays", "due", "overdue", "order", "draftOrder", "paymentSchedules"],
+  PaymentSchedule: ["id", "paymentTerms", "createdAt", "issuedAt", "dueAt", "completedAt", "due", "balanceDue", "totalBalance"],
+  PaymentTermsCreatePayload: ["paymentTerms", "userErrors"],
+  PaymentTermsUpdatePayload: ["paymentTerms", "userErrors"],
+  PaymentTermsDeletePayload: ["deletedId", "userErrors"],
+  PaymentTermsCreateUserError: ["code", "field", "message"],
+  PaymentTermsUpdateUserError: ["code", "field", "message"],
+  PaymentTermsDeleteUserError: ["code", "field", "message"],
   WebPixel: ["id", "settings"],
   WebPixelInput: ["settings"],
   WebPixelCreatePayload: ["webPixel", "userErrors"],
@@ -498,6 +512,12 @@ const INPUT_ALLOWLIST: Record<string, readonly string[]> = {
   ...giftCardInputs,
   ...editorialInputs,
   ...segmentMemberInputs,
+  PaymentTermsCreateInput: ["paymentTermsTemplateId", "paymentSchedules"],
+  PaymentTermsUpdateInput: ["paymentTermsId", "paymentTermsAttributes"],
+  PaymentTermsInput: ["paymentTermsTemplateId", "paymentSchedules"],
+  PaymentTermsDeleteInput: ["paymentTermsId"],
+  PaymentScheduleInput: ["issuedAt", "dueAt"],
+  ...bulkCycleInputs,
   ...draftOrderInputs,
   MetaobjectAccessInput: ["storefront"],
   MetaobjectCapabilityCreateInput: ["publishable"],
@@ -587,6 +607,8 @@ export function pruneIntrospection(full: IntrospectionQuery): { data: Introspect
   }
   const transferErrorCodes = transferFields.Mutation.map((name) => name[0].toUpperCase() + name.slice(1) + "UserErrorCode");
   for (const enumName of [
+    "PaymentTermsCreateUserErrorCode", "PaymentTermsUpdateUserErrorCode", "PaymentTermsDeleteUserErrorCode",
+    "SubscriptionBillingCycleBulkUserErrorCode",
     "ErrorsWebPixelUserErrorCode", "CustomerEmailMarketingConsentUpdateUserErrorCode", "CustomerSmsMarketingConsentErrorCode",
     ...transferErrorCodes, "MarketUserErrorCode", "PriceListPriceUserErrorCode", "PriceListFixedPricesByProductBulkUpdateUserErrorCode", "ChannelUpdateUserErrorCode", "PublicationUserErrorCode",
     "ArticleCreateUserErrorCode", "ArticleUpdateUserErrorCode", "ArticleDeleteUserErrorCode", "PageCreateUserErrorCode", "PageUpdateUserErrorCode", "PageDeleteUserErrorCode", "BlogCreateUserErrorCode", "BlogUpdateUserErrorCode", "BlogDeleteUserErrorCode",
