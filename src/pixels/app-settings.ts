@@ -1,7 +1,7 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { UserError } from "../admin/input.ts";
 import type { Queryable } from "../db/client.ts";
-import { customPixels } from "../db/schema.ts";
+import { appInstallations, customPixels } from "../db/schema.ts";
 
 export type PixelSettings = Record<string, unknown>;
 
@@ -38,7 +38,18 @@ export async function installedPixel(db: Queryable, orgId: string, appId: string
   const t = customPixels;
   const statement = db.select({
     id: t.id, version: t.version, webPixelId: t.webPixelId, settings: t.webPixelSettings,
-  }).from(t).where(and(eq(t.orgId, orgId), eq(t.appId, appId), eq(t.kind, "custom"))).limit(2);
+  }).from(t).where(and(eq(t.orgId, orgId), eq(t.appId, appId), eq(t.kind, "custom")))
+    .orderBy(sql`${t.webPixelId} is not null desc`, t.id).limit(2);
   const rows = await (lock ? statement.for("update") : statement);
-  return rows.length === 1 ? rows[0] : null;
+  // An upgrade may add another source extension. Keep the original binding reachable
+  // while refusing to choose between two unconfigured extensions.
+  return rows.length === 1 || (rows[0]?.webPixelId && !rows[1]?.webPixelId) ? rows[0] : null;
+}
+
+export async function pixelGrant(db: Queryable, orgId: string, appId: string, lock = false) {
+  const t = appInstallations;
+  const query = db.select({ id: t.id, scopes: t.grantedScopes }).from(t)
+    .where(and(eq(t.orgId, orgId), eq(t.appId, appId), isNull(t.uninstalledAt)));
+  const [grant] = await (lock ? query.for("share") : query);
+  return grant;
 }

@@ -11,7 +11,8 @@
 // Every write is owner-only (actions.ts `ownerOnly`): an owner, or an agent key whose request an owner approves. A PUT never deletes a pixel that it
 // leaves out (as the store profile, src/store-profile): delete is its own action. Each change is one version of the pixel and one `shop/update` event,
 // which names the pixel and never carries its code. Every value is parsed again when a held request runs, and again where a sandbox page is built.
-import { installedPixel, pixelSettings, type PixelSettings } from "./app-settings.ts";
+import { actionNeedsAll, expand, satisfies } from "../apps/scopes.ts";
+import { installedPixel, pixelGrant, pixelSettings, type PixelSettings } from "./app-settings.ts";
 import { randomUUID, randomUUIDv7 } from "node:crypto";
 import vm from "node:vm";
 import { and, asc, eq, sql } from "drizzle-orm";
@@ -79,6 +80,8 @@ export async function servablePixel(db: Queryable, orgId: string, id: string): P
   const pixel = viewOf(row);
   if (!passesToday(pixel)) return null;
   if (!row.appId || !row.webPixelId || row.kind !== "custom") return pixel;
+  const grant = await pixelGrant(db, orgId, row.appId);
+  if (!grant || !expand(grant.scopes).has("read_customer_events")) return null;
   try {
     return { ...pixel, settings: pixelSettings(row.webPixelSettings) };
   } catch {
@@ -277,6 +280,11 @@ export const customPixelExecutors = (write: Write): Executors => {
       const operation = p.operation;
       if (operation !== "create" && operation !== "update" && operation !== "delete") throw new UserError(400, "Invalid pixel action.");
       await lockShop(tx, orgId);
+      const grant = await pixelGrant(tx, orgId, appId, true);
+      const needs = actionNeedsAll("cm.web_pixel.configure", p);
+      if (!grant || grant.id !== requester.app?.installationId || !needs?.every(group => satisfies(expand(grant.scopes), group))) {
+        throw new UserError(403, "The app's current grant does not allow this change.");
+      }
       const current = await installedPixel(tx, orgId, appId, true);
       if (!current || current.id !== p.id || current.version !== p.expectedVersion ||
           current.webPixelId !== p.webPixelId || (operation === "create") !== (current.webPixelId === null)) {
