@@ -6,6 +6,7 @@ import { withTx } from "../db/client.ts";
 import { marketPrices, markets } from "../db/schema.ts";
 import { seedKey, testKey } from "../governance/test-support.ts";
 import { cartIn, marketWorld, type MarketWorld } from "../markets/test-support.ts";
+import { readFixedPrices } from "../markets/store.ts";
 import { ADMIN_TOKEN, type Json } from "../orders/test-support.ts";
 
 describe("Admin market catalogs and price lists", () => {
@@ -74,6 +75,14 @@ describe("Admin market catalogs and price lists", () => {
     const key = testKey("catalog-elsewhere");
     await seedKey(w.db, other.orgId, key);
     assert.deepEqual(await read(query, args, key), { nodes: [null, null], catalog: null, priceList: null, wrong: null });
+  });
+
+  test("a price lookup spanning more than 65,535 IDs uses one bounded parameter list", async () => {
+    const ids = Array.from({ length: 66_000 }, (_, n) => "00000000-0000-4000-8000-" + String(n).padStart(12, "0"));
+    ids.push(w.shop.B.id);
+    const fixed = await readFixedPrices(w.db, w.shop.orgId, w.ca.uuid, ids);
+    assert.equal(fixed.size, 1);
+    assert.equal(fixed.get(w.shop.B.id)?.priceMinor, 1500n);
   });
 
   test("uses filtered forward and backward cursors and the same predicate for counts", async () => {

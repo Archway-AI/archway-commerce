@@ -502,6 +502,11 @@ export async function planProductPrices(db: Queryable, orgId: string, body: Inpu
   const query = db.select({ id: variants.id, productId: variants.productId }).from(variants)
     .where(and(eq(variants.orgId, orgId), inArray(variants.productId, ids))).orderBy(variants.id);
   const members = await (lock ? query.for("no key update") : query);
+  // A combined listing may only display other products' variants. An edit to
+  // its own prices must neither cascade into child products nor claim a write.
+  const owners = new Set(members.map(row => row.productId));
+  const empty = add.findIndex(row => !owners.has(row.id));
+  if (empty >= 0) throw bad(`pricesToAdd[${empty}].productId`, "Specify a product with its own variants.");
   const priced = new Set(add.map(row => row.id));
   const count = members.reduce((n, row) => n + Number(priced.has(row.productId)), 0);
   if (count > 10_000) throw bad("pricesToAdd", "At most 10,000 variant prices can be added.", "PRICE_LIMIT_EXCEEDED");

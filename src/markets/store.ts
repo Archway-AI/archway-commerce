@@ -1,7 +1,7 @@
 // Reading markets: which market a country is in, what rate a pair has, and what a market charges for a variant.
 // `Presentment` is the one object the cart, the checkout and the Storefront API take their prices from: the shop's own prices go in,
 // the market's prices come out. A shop with no market, or a shopper in the primary market, has no `Presentment` (null) and nothing changes.
-import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { allColumns, packRow, unpackRow } from "../db/packed-rows.ts";
 import { prepared } from "../db/prepared.ts";
@@ -181,7 +181,7 @@ export async function ratedCurrencies(q: Queryable, orgId: string, shopCurrency:
 export async function readFixedPrices(q: Queryable, orgId: string, marketId: string, variantIds: readonly string[]): Promise<Map<string, FixedPrice>> {
   if (!variantIds.length) return new Map();
   const rows = await q.select().from(marketPrices)
-    .where(and(eq(marketPrices.orgId, orgId), eq(marketPrices.marketId, marketId), inArray(marketPrices.variantId, [...variantIds])));
+    .where(and(eq(marketPrices.orgId, orgId), eq(marketPrices.marketId, marketId), sql`${marketPrices.variantId} = any(${sql.param(variantIds)}::uuid[])`));
   return new Map(rows.map((r) => [r.variantId, { priceMinor: r.priceMinor, compareAtMinor: r.compareAtMinor }]));
 }
 

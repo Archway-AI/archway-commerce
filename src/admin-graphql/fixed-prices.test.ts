@@ -250,6 +250,17 @@ describe("Admin fixed prices", () => {
     const target = crypto.randomUUID();
     await w.db.insert(products).values({ orgId: w.shop.orgId, id: target, legacyId: 400n, handle: "new-item", title: "New item" });
     const prices = [productPrice, { ...productPrice, productId: "gid://shopify/Product/400" }];
+    const events = (await w.events("markets/update")).length;
+    const empty = await result(byProduct, { id, prices });
+    assert.deepEqual(empty.userErrors[0]?.field, ["pricesToAdd", "1", "productId"]);
+    assert.equal(empty.priceList, null);
+    assert.equal((await w.events("markets/update")).length, events);
+    assert.equal(await subtotal("GB", w.shop.A), 1600n);
+
+    await w.db.insert(variants).values({
+      orgId: w.shop.orgId, id: crypto.randomUUID(), productId: target, title: "Small",
+      legacyId: 14n, position: 1, currency: "USD", priceMinor: 1400n,
+    });
     const pending = await call(byProduct, { id, prices }, undefined, writer);
     assert.equal(pending.data.result.userErrors[0].code, "PENDING_APPROVAL");
     const before = (await w.events("markets/update")).length;
