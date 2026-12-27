@@ -116,6 +116,7 @@ describe("shipment events", () => {
     const sent = w.mailbox.sent.slice(before) as any[];
     assert.deepEqual(sent.map((m) => m.subject), [`Order #${order.number} is out for delivery`, `Order #${order.number} has been delivered`]);
     const quiet = await shipped("1Z999AA10123456788", false);
+    await mails();
     await w.ok("POST", `/fulfillments/${quiet.fulfillment.id}/events`, { status: "delivered" }, 201);
     const after = w.mailbox.sent.length;
     await mails();
