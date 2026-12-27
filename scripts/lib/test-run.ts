@@ -171,72 +171,21 @@ export function timingWeights(paths: string[], reports: Record<string, unknown>[
 // Each CI shard runs eight files at once in heaviest-first (LPT) order.
 const CI_SLOTS = 8;
 
-function slotFinishes(group: WeightedFile[]): number[] {
-  const finishes = Array<number>(CI_SLOTS).fill(0);
-  for (const next of group.toSorted(compareHeaviestFirst)) {
-    const slot = finishes.indexOf(Math.min(...finishes));
-    finishes[slot] += next.weight;
-  }
-  return finishes;
-}
-
-// Compare the latest finish first. On a tie, improving the next slot can
-// free space for a later move without delaying the last finish across the two shards.
-function earlier(next: number[], previous: number[]): boolean {
-  const after = next.toSorted((a, b) => b - a);
-  const before = previous.toSorted((a, b) => b - a);
-  const first = after.findIndex((time, i) => time !== before[i]);
-  return first >= 0 && after[first] < before[first];
-}
-
-function rebalance(groups: WeightedFile[][], files: readonly WeightedFile[]) {
-  const finishes = groups.map(slotFinishes);
-  const ordered = files.toSorted(compareHeaviestFirst);
-  // Revisit placements made before smaller files filled remaining slots.
-  // Bound planning time even if tiny improvements remain.
-  for (let pass = 0; pass < 8; pass++) {
-    let moved = false;
-    for (const file of ordered) {
-      const from = groups.findIndex(group => group.includes(file));
-      if (groups[from].length === 1) continue;
-      const remaining = groups[from].toSpliced(groups[from].indexOf(file), 1);
-      const left = slotFinishes(remaining);
-      if (!earlier(left, finishes[from])) continue;
-      for (const [to, group] of groups.entries()) {
-        if (to === from) continue;
-        const right = slotFinishes([...group, file]);
-        if (!earlier([...left, ...right], [...finishes[from], ...finishes[to]])) continue;
-        groups[from] = remaining;
-        group.push(file);
-        finishes[from] = left;
-        finishes[to] = right;
-        moved = true;
-        break;
-      }
-    }
-    if (!moved) break;
-  }
-}
-
 export function planShards(files: readonly WeightedFile[], total: number): string[][] {
-  const groups = Array.from({ length: Math.min(total, files.length) }, (): WeightedFile[] => []);
+  const groups = Array.from({ length: Math.min(total, files.length) }, (): string[] => []);
   const loads = groups.map(() => 0);
-  const waveSize = total * CI_SLOTS;
-  const multiWave = files.length > waveSize;
-  for (const [index, file] of files.toSorted(compareHeaviestFirst).entries()) {
-    // Spread the heaviest wave by average load as well as finish time.
-    // Later files can fill idle slots without extending the longest run.
-    const costs = multiWave ? groups.map((group, i) => {
-      const finish = Math.max(...slotFinishes([...group, file]));
-      return index < waveSize ? finish + loads[i] / CI_SLOTS : finish;
-    }) : loads;
-    const lightest = costs.reduce((best, cost, i) =>
-      cost < costs[best] || (cost === costs[best] && loads[i] < loads[best]) ? i : best, 0);
-    groups[lightest].push(file);
-    loads[lightest] += file.weight;
+  const slots = groups.map(() => Array<number>(CI_SLOTS).fill(0));
+
+  for (const file of files.toSorted(compareHeaviestFirst)) {
+    const ready = slots.map(times => Math.min(...times));
+    const shard = ready.reduce((best, time, i) =>
+      time < ready[best] || (time === ready[best] && loads[i] < loads[best]) ? i : best, 0);
+    const worker = slots[shard].indexOf(ready[shard]);
+    slots[shard][worker] += file.weight;
+    loads[shard] += file.weight;
+    groups[shard].push(file.path);
   }
-  if (groups.length > 1 && multiWave) rebalance(groups, files);
-  return groups.map(group => orderByWeight(group));
+  return groups;
 }
 
 export function shardFiles(files: readonly WeightedFile[], { index, total }: Shard): string[] {
