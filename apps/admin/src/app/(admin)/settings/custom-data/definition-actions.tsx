@@ -7,9 +7,8 @@ import { NoticeBanner, dangerButton, secondaryButton } from "../../../../compone
 import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 
 /** The pin in the last column of the list: filled when the definition is pinned, and a click pins or unpins it. */
-export function DefinitionRowActions({ id, version, name, pinned, canPin }: { id: string; version: number; name: string; pinned: boolean; canPin: boolean }) {
+export function DefinitionRowActions({ id, version, name, pinned }: { id: string; version: number; name: string; pinned: boolean }) {
   const { run, busy, notice } = useSettingsWrite();
-  if (!canPin) return null; // the shop has no resource page to pin to
   const label = `${pinned ? "Unpin" : "Pin"} ${name}`;
   return (
     <div className="flex flex-col items-end gap-1">
@@ -17,7 +16,7 @@ export function DefinitionRowActions({ id, version, name, pinned, canPin }: { id
         type="button"
         disabled={busy}
         aria-label={label}
-        title={pinned ? "Pinned: shown first. Click to unpin." : "Pin to show this field first"}
+        title={pinned ? "Unpin this field" : "Add this field to the end of the pinned list"}
         onClick={() => run(`/metafield-definitions/${id}/${pinned ? "unpin" : "pin"}`, { body: { expectedVersion: version } })}
         className="inline-flex size-8 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-50"
       >

@@ -17,8 +17,8 @@ import { NativeSelect } from "../../../../components/ui/native-select.tsx";
 
 const slugOf = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 
-export function MetafieldDefinitionForm({ owner, initial, editable, templates = [] }: {
-  owner: DefinitionOwner; initial?: MetafieldDefinitionView; editable: boolean; templates?: StandardMetafieldTemplateView[];
+export function MetafieldDefinitionForm({ owner, initial, editable, canDelete = false, templates = [] }: {
+  owner: DefinitionOwner; initial?: MetafieldDefinitionView; editable: boolean; canDelete?: boolean; templates?: StandardMetafieldTemplateView[];
 }) {
   const router = useRouter();
   const retry = useRef<SettingsRetry["current"]>(null);
@@ -26,7 +26,8 @@ export function MetafieldDefinitionForm({ owner, initial, editable, templates = 
   const { run, busy, notice, setNotice } = write;
   const errors = notice?.kind === "error" ? write.errors : [];
   const editing = initial !== undefined;
-  const readOnly = !editable || (editing && (isAppMetafield(initial) || initial.access.admin !== "MERCHANT_READ_WRITE"));
+  const locked = editing && (isAppMetafield(initial) || initial.access.admin !== "MERCHANT_READ_WRITE");
+  const readOnly = !editable || locked;
   const start = splitType(initial?.type ?? "single_line_text_field");
   const [templateId, setTemplateId] = useState("");
   const template = !editing ? templates.find(t => t.id === templateId) : undefined;
@@ -49,7 +50,7 @@ export function MetafieldDefinitionForm({ owner, initial, editable, templates = 
     return out;
   });
   const [categoryIds, setCategoryIds] = useState(() => [...new Set(initial?.categoryIds ?? [])]);
-  const [storefront, setStorefront] = useState(initial ? initial.access.storefront === "PUBLIC_READ" : true);
+  const [storefront, setStorefront] = useState(initial ? initial.access.storefront === "PUBLIC_READ" : owner.type !== "CUSTOMER");
   const [unique, setUnique] = useState(initial?.uniqueValues ?? false);
   const [pin, setPin] = useState(false);
   const reserved = !editing && !template && templates.find(t => t.namespace === namespace.trim() && t.key === key.trim());
@@ -107,8 +108,9 @@ export function MetafieldDefinitionForm({ owner, initial, editable, templates = 
   }
 
   const custom = (
-    <form onSubmit={submit} noValidate><fieldset disabled={readOnly} className="space-y-4">
-      {readOnly && <p className="text-sm text-muted">This definition is read-only.</p>}
+    <form onSubmit={submit} noValidate className="space-y-4">
+      <fieldset disabled={readOnly} className="space-y-4">
+      {readOnly && <p className="text-sm text-muted">You cannot edit these fields.</p>}
       <NoticeBanner notice={notice} />
       <SectionCard title="Definition">
         <div className="space-y-4">
@@ -175,17 +177,18 @@ export function MetafieldDefinitionForm({ owner, initial, editable, templates = 
 
       <SectionCard title="Access and options">
         <div className="space-y-3">
-          <Toggle id="md-storefront" checked={storefront} onChange={setStorefront} label="Storefront access: the online store can read this field" />
+          {owner.type !== "CUSTOMER" && <Toggle id="md-storefront" checked={storefront} onChange={setStorefront} label="Storefront access: the online store can read this field" />}
           {!list && <Toggle id="md-unique" checked={unique} onChange={setUnique} label="Unique values: no two items can hold the same value" />}
           {err("capabilities") && <p role="alert" className="text-xs text-danger">{err("capabilities")}</p>}
-          {!editing && owner.type !== "SHOP" && <Toggle id="md-pin" checked={pin} onChange={setPin} label={`Pin: show this field first on the ${owner.label.toLowerCase()} page`} />}
+          {!editing && owner.type !== "SHOP" && <Toggle id="md-pin" checked={pin} onChange={setPin} label="Add this field to the end of the pinned list" />}
           {err("pin") && <p role="alert" className="text-xs text-danger">{err("pin")}</p>}
         </div>
       </SectionCard>
+      </fieldset>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          {editing && (
+          {editing && canDelete && !locked && (
             <DeleteDefinition
               path={`/metafield-definitions/${initial.id}`}
               version={initial.version}
@@ -197,10 +200,10 @@ export function MetafieldDefinitionForm({ owner, initial, editable, templates = 
         </div>
         <div className="flex gap-2">
           <Link href={listPath} className={secondaryButton}>Cancel</Link>
-          <button type="submit" disabled={busy || Boolean(reserved)} className={primaryButton}>{busy ? "Saving…" : editing ? "Save" : "Add definition"}</button>
+          <button type="submit" disabled={readOnly || busy || Boolean(reserved)} className={primaryButton}>{busy ? "Saving…" : editing ? "Save" : "Add definition"}</button>
         </div>
       </div>
-    </fieldset></form>
+    </form>
   );
   return <>{picker}{custom}</>;
 }

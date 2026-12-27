@@ -72,7 +72,7 @@ export function StandardDefinition({ definition, owner, readOnly, write }: {
           {privateOnly ? <p className="text-sm text-muted">Customer metafields are private on the storefront.</p> : (
             <Toggle id="md-storefront" checked={storefront} onChange={setStorefront} disabled={disabled} label="Allow the online store to read this field" />
           )}
-          {activating && <Toggle id="md-pin" checked={pin} onChange={setPin} disabled={disabled} label={`Pin this field to the top of the ${owner.label.toLowerCase()} page`} />}
+          {activating && <Toggle id="md-pin" checked={pin} onChange={setPin} disabled={disabled} label="Add this field to the end of the pinned list" />}
         </SectionCard>
       )}
       <div className="flex flex-wrap items-center justify-between gap-3">

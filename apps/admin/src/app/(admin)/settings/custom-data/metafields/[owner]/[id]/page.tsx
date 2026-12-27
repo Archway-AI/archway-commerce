@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import { LoadError, settingsSession } from "../../../../../../../components/settings-gate.tsx";
 import { SettingsFrame } from "../../../../../../../components/settings-screen.tsx";
 import { canWrite } from "../../../../../../../lib/staff-roles.ts";
-import { ownerBySlug, type MetafieldDefinitionView } from "../../../../../../../lib/custom-data.ts";
+import { canWriteOwnerDefinition, ownerBySlug, type MetafieldDefinitionView } from "../../../../../../../lib/custom-data.ts";
 import { engineOrgFetch } from "../../../../../../../lib/engine.ts";
 import { MetafieldDefinitionForm } from "../../../metafield-definition-form.tsx";
 
@@ -22,9 +22,11 @@ export default async function MetafieldDefinitionPage({ params }: { params: Prom
   if (!res.ok) return <SettingsFrame title="Metafield definition" back={back}><LoadError what="The definition" /></SettingsFrame>;
   if (res.data.ownerType !== owner.type) notFound();
   const { role, scopes } = gate.session.principal;
+  const manageSettings = canWrite(role, scopes, "write_settings", true);
+  const editable = res.data.standardTemplateId ? manageSettings : canWriteOwnerDefinition(role, scopes, owner);
   return (
     <SettingsFrame title={res.data.name} subtitle={res.data.standardTemplateId ? undefined : `${res.data.namespace}.${res.data.key}`} back={back}>
-      <MetafieldDefinitionForm owner={owner} initial={res.data} editable={canWrite(role, scopes, "write_settings", true)} />
+      <MetafieldDefinitionForm owner={owner} initial={res.data} editable={editable} canDelete={manageSettings} />
     </SettingsFrame>
   );
 }

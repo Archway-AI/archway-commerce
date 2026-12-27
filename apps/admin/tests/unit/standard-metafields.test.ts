@@ -53,12 +53,53 @@ it("keeps custom creation available when no templates apply or the catalog canno
   expect(unavailable).toContain("Add definition");
 });
 
-it.each(["agent", "staff"])("does not load the picker for %s without settings write access", async role => {
+it.each(["agent", "staff"])("does not load the picker for %s without customer write access", async role => {
   session.mockResolvedValue({ principal: { role, scopes: ["read_settings"] } });
   const out = await add("customers");
   expect(out).toContain('role="alert"');
   expect(out).not.toContain("Custom definition");
   expect(read).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["products", "write_products"], ["variants", "write_products"], ["collections", "write_products"],
+  ["customers", "write_customers"], ["pages", "write_content"], ["blogs", "write_content"],
+  ["blog-posts", "write_content"], ["locations", "write_settings"], ["shop", "write_settings"],
+])("checks settings read and the owner grant on the %s list and add page", async (owner, required) => {
+  read.mockResolvedValue({ ok: true, data: { definitions: [], templates: [] } });
+  const allowed = required === "write_settings" ? ["write_settings"] : ["read_settings", required];
+  const rejected = required === "write_settings" ? ["read_settings"] : ["write_settings"];
+  for (const scopes of [allowed, rejected]) {
+    session.mockResolvedValue({ principal: { role: "staff", scopes } });
+    const list = html(await DefinitionsPage({ params: Promise.resolve({ owner }), searchParams: Promise.resolve({}) }));
+    expect(list.includes("Add definition")).toBe(scopes === allowed);
+    expect((await add(owner)).includes("Add definition")).toBe(scopes === allowed);
+  }
+});
+
+it("refuses direct links without settings read and preserves legacy staff access", async () => {
+  session.mockResolvedValueOnce({ principal: { role: "staff", scopes: ["write_products"] } });
+  expect(await add("products")).toContain('role="alert"');
+  expect(read).not.toHaveBeenCalled();
+  session.mockResolvedValueOnce({ principal: { role: "staff", scopes: [] } });
+  read.mockResolvedValueOnce({ ok: true, data: { templates: [subtitle] } });
+  expect(await add("products")).toContain("Product subtitle");
+});
+
+it("separates custom edits from deletion and standalone pinning", async () => {
+  const custom = { ...definition, standardTemplateId: null, namespace: "custom" };
+  read.mockResolvedValue({ ok: true, data: { ...custom, definitions: [custom] } });
+  session.mockResolvedValue({ principal: { role: "staff", scopes: ["read_settings", "write_products"] } });
+  const list = html(await DefinitionsPage({ params: Promise.resolve({ owner: "products" }), searchParams: Promise.resolve({}) }));
+  expect(list).toContain("Add definition");
+  expect(list).not.toContain("Pin Product subtitle");
+  const editable = await details();
+  expect(editable).not.toContain("Delete definition");
+  expect(editable).not.toContain("You cannot edit these fields.");
+  session.mockResolvedValue({ principal: { role: "staff", scopes: ["write_settings"] } });
+  const manageable = await details();
+  expect(manageable).toContain("Delete definition");
+  expect(manageable).toContain("You cannot edit these fields.");
 });
 
 it("labels linked rows and keeps their identity and validation fixed for authorized staff", async () => {
