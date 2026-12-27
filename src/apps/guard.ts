@@ -272,7 +272,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   orderEditAddShippingLine: ["write_order_edits"], orderEditUpdateShippingLine: ["write_order_edits"], orderEditRemoveShippingLine: ["write_order_edits"],
   returnRequest: ["write_returns"], returnCreate: ["write_returns"], returnCancel: ["write_returns"], returnClose: ["write_returns"], returnReopen: ["write_returns"],
   returnApproveRequest: ["write_returns"], returnDeclineRequest: ["write_returns"],
-  returnProcess: ["write_returns"], reverseFulfillmentOrderDispose: ["write_returns"],
+  removeFromReturn: ["write_returns"], returnProcess: ["write_returns"], reverseFulfillmentOrderDispose: ["write_returns"],
   reverseDeliveryCreateWithShipping: ["write_returns"], reverseDeliveryShippingUpdate: ["write_returns"],
   fulfillmentOrderMove: MERCHANT_ROUTING_SCOPES, fulfillmentOrderReschedule: MERCHANT_ROUTING_SCOPES,
   fulfillmentCancel: FULFILLMENT_ORDER_WRITE_SCOPES, fulfillmentTrackingInfoUpdate: FULFILLMENT_ORDER_WRITE_SCOPES,

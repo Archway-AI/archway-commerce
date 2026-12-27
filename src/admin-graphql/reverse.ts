@@ -3,7 +3,8 @@ import { ordersCutoff } from "../apps/guard.ts";
 import { orders, returnDispositions, returnLines, returns, reverseDeliveries, reverseDeliveryLines } from "../db/schema.ts";
 import { iso } from "../format.ts";
 import { deliveriesOf, type Delivery } from "../returns/delivery.ts";
-import { dispositionsOf, type Disposition } from "../returns/reverse.ts";
+import { computeRestockingFee } from "../returns/policy.ts";
+import { dispositionComplete, dispositionsOf, type Disposition } from "../returns/reverse.ts";
 import type { OrderRow, ReturnLineRow, ReturnRow } from "../returns/store.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { adminGid, isUuid } from "./gids.ts";
@@ -11,9 +12,29 @@ import { paginate, type PageArgs } from "./paging.ts";
 import { findLocationByGid, loadFulfillmentNode, locationNode, orderNode, resolveNodeById } from "./queries.ts";
 import { visibleShipmentIds, type ReturnContext } from "./returns.ts";
 
-export function returnLinesOf(ctx: AdminGraphqlCtx, returnId: string) {
-  return once(ctx, `return-lines:${returnId}`, () => ctx.db.select().from(returnLines)
-    .where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, returnId))).orderBy(asc(returnLines.id)));
+export function returnLinesOf(ctx: ReturnContext, returnId: string) {
+  return once(ctx, `return-lines:${returnId}`, async () => {
+    const lines = await ctx.db.select().from(returnLines)
+      .where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, returnId))).orderBy(asc(returnLines.id));
+    const receipt = ctx.returnReceipt;
+    const snapshot = receipt?.row.id === returnId ? receipt : receipt?.related?.find(item => item.id === returnId);
+    if (!snapshot) return lines;
+    const saved = new Map(snapshot.lines.map(item => [item.id, item]));
+    return lines.map(line => {
+      const item = saved.get(line.id);
+      if (!item) return { ...line, quantity: 0 };
+      // Processing receipts from before edits kept the received counts only.
+      const fee = item.restockingFee;
+      const restockingFeeMinor = fee !== undefined ? BigInt(fee?.amountMinor ?? 0)
+        : line.originalCreditMinor === null ? line.restockingFeeMinor
+        : computeRestockingFee(line.originalCreditMinor, Number(line.restockingFeePercent));
+      return {
+        ...line, quantity: item.quantity ?? line.originalQuantity ?? line.quantity,
+        receivedQuantity: item.processedQuantity, restockedQuantity: item.restockedQuantity,
+        restockingFeeMinor, restockingFeePercent: fee ? String(fee.percentage) : line.restockingFeePercent,
+      };
+    });
+  });
 }
 
 function historyOf(ctx: AdminGraphqlCtx, returnId: string) {
@@ -30,7 +51,6 @@ function shipmentLines(ctx: ReturnContext, ret: ReturnRow) {
     return {
       lines, byId: new Map(lines.map(line => [line.id, line])),
       byLine: Map.groupBy(history, d => d.returnLineItemId), byPackageLine: Map.groupBy(history, d => d.deliveryLineId),
-      restocked: receipt?.restocked,
     };
   });
 }
@@ -38,9 +58,19 @@ function shipmentLines(ctx: ReturnContext, ret: ReturnRow) {
 function returnDeliveries(ctx: ReturnContext, ret: ReturnRow) {
   return once(ctx, `reverse-deliveries:${ret.id}`, async () => {
     // Receipts predating the delivery table cannot contain a shipment.
-    const rows = ctx.returnReceipt?.row.id === ret.id
+    const deliveries = ctx.returnReceipt?.row.id === ret.id
       ? ctx.returnReceipt.deliveries ?? []
       : await deliveriesOf(ctx.db, ctx.orgId, ret.id);
+    // A removal trims the tail of the return line. Intersect each package with
+    // the quantity at the receipt, preserving the original packing record.
+    const expected = new Map((await returnLinesOf(ctx, ret.id)).map(line => [line.id, line.quantity]));
+    const rows = deliveries.flatMap(delivery => {
+      const lines = delivery.lines.flatMap(item => {
+        const remaining = (expected.get(item.returnLineItemId) ?? 0) - (item.unitOffset ?? 0);
+        return remaining > 0 ? [{ ...item, quantity: Math.min(item.quantity, remaining) }] : [];
+      });
+      return lines.length ? [{ ...delivery, lines }] : [];
+    });
     return {
       byOrder: Map.groupBy(rows, row => row.reverseFulfillmentOrderId),
       byId: new Map(rows.map(row => [row.id, row])),
@@ -84,25 +114,23 @@ function lineNode(ctx: AdminGraphqlCtx, order: OrderRow, createdAt: string, line
 async function groupShipments(ctx: ReturnContext, order: OrderRow, ret: ReturnRow) {
   if (!ret.approvedAt) return [];
   const createdAt = iso(ret.approvedAt);
-  const { lines, byLine, restocked } = await shipmentLines(ctx, ret);
-  const complete = (line: ReturnLineRow) => {
-    // The counter includes stock returned before disposition history was recorded.
-    const stocked = restocked?.get(line.id) ?? line.restockedQuantity;
-    const other = (byLine.get(line.id) ?? []).reduce((n, d) => n + (d.dispositionType === "RESTOCKED" ? 0 : d.quantity), 0);
-    return stocked + other >= line.quantity;
-  };
-  return Array.from(Map.groupBy(lines, line => line.fulfillmentId).values(), group => ({
+  const { lines, byLine } = await shipmentLines(ctx, ret);
+  const complete = (line: ReturnLineRow) => dispositionComplete(line, byLine.get(line.id) ?? []);
+  // Keep the original group key even when its first item is removed.
+  const shipments = Array.from(Map.groupBy(lines, line => line.fulfillmentId).values(), group =>
+    ({ id: group[0].id, active: group.filter(line => line.quantity > 0) }));
+  return shipments.filter(group => group.active.length).map(({ id, active }) => ({
     __typename: "ReverseFulfillmentOrder",
-    id: adminGid("ReverseFulfillmentOrder", group[0].id),
+    id: adminGid("ReverseFulfillmentOrder", id),
     createdAt,
     order: () => orderNode(ctx, order),
-    status: ret.status === "canceled" ? "CANCELED" : ret.status === "closed" || group.every(complete) ? "CLOSED" : "OPEN",
+    status: ret.status === "canceled" ? "CANCELED" : ret.status === "closed" || active.every(complete) ? "CLOSED" : "OPEN",
     thirdPartyConfirmation: null,
     reverseDeliveries: async (args: PageArgs) => {
-      const deliveries = (await returnDeliveries(ctx, ret)).byOrder.get(group[0].id) ?? [];
-      return paginate("ReverseDelivery", deliveries, row => row.id, args, row => reverseDeliveryNode(ctx, order, ret, row));
+      const deliveries = (await returnDeliveries(ctx, ret)).byOrder.get(id) ?? [];
+      return paginate("ReverseDelivery", deliveries, row => row.id, args, row => deliveryNode(ctx, order, ret, row));
     },
-    lineItems: (args: PageArgs) => paginate("ReverseFulfillmentOrderLineItem", group, line => line.id, args,
+    lineItems: (args: PageArgs) => paginate("ReverseFulfillmentOrderLineItem", active, line => line.id, args,
       line => lineNode(ctx, order, createdAt, line, byLine.get(line.id) ?? [])),
   }));
 }
@@ -155,7 +183,12 @@ function deliveryLineNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow, i
   };
 }
 
-export function reverseDeliveryNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow, delivery: Delivery) {
+export async function reverseDeliveryNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow, id: string) {
+  const delivery = (await returnDeliveries(ctx, ret)).byId.get(id);
+  return delivery ? deliveryNode(ctx, order, ret, delivery) : null;
+}
+
+function deliveryNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow, delivery: Delivery) {
   const { label, tracking } = delivery;
   return {
     __typename: "ReverseDelivery",
@@ -203,10 +236,7 @@ export async function resolveReverseNode(ctx: AdminGraphqlCtx, type: ReverseType
     .innerJoin(orders, and(eq(orders.orgId, returns.orgId), eq(orders.id, returns.orderId)))
     .where(and(eq(returnLines.orgId, ctx.orgId), target, isNotNull(returnLines.fulfillmentId), since ? gte(orders.createdAt, since) : undefined));
   if (!row?.ret.approvedAt) return null;
-  if (type === "ReverseDelivery") {
-    const delivery = (await returnDeliveries(ctx, row.ret)).byId.get(id);
-    return delivery ? reverseDeliveryNode(ctx, row.order, row.ret, delivery) : null;
-  }
+  if (type === "ReverseDelivery") return reverseDeliveryNode(ctx, row.order, row.ret, id);
   if (type === "ReverseDeliveryLineItem") {
     const item = (await returnDeliveries(ctx, row.ret)).byLine.get(id);
     return item ? deliveryLineNode(ctx, row.order, row.ret, item) : null;
@@ -217,6 +247,7 @@ export async function resolveReverseNode(ctx: AdminGraphqlCtx, type: ReverseType
   }
   const history = await historyOf(ctx, row.ret.id);
   if (type === "ReverseFulfillmentOrderLineItem") {
+    if (!row.line.quantity) return null;
     return lineNode(ctx, row.order, iso(row.ret.approvedAt), row.line, history.filter(d => d.returnLineItemId === id));
   }
   const disposition = history.find(d => d.id === id);

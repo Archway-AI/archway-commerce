@@ -38,10 +38,19 @@ describe("merchant notifications", () => {
     const { rows: [line] } = await w.t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [w.shop.orgId, returned.id]);
     const ret = (await w.ok("POST", `/orders/${returned.number}/returns`, {returnLineItems: [{lineItemId: line.id, quantity: 1, returnReason: "OTHER"}]}, 201)).return;
     await w.ok("POST", `/returns/${ret.id}/approve`, {});
+    await flush();
+    assert.equal(messages(returned.email, /Return approved/).length, 1);
     await w.ok("POST", `/returns/${ret.id}/receive`, { expectedVersion: 2, returnLineItems: [{returnLineItemId: ret.returnLineItems[0].id, quantity: 1}] });
     await flush();
     assert.equal(messages(returned.email, /Return approved/).length, 1);
     assert.equal(messages(returned.email, /Return received/).length, 1);
+    // An approval retried after the goods arrived must not ask for them again.
+    const late = await w.t.pool.query(`insert into base.cm__outbox (org_id, id, topic, payload)
+      select org_id, gen_random_uuid(), topic, payload from base.cm__outbox
+      where org_id=$1 and topic='returns/approve' and payload->>'order_id'=$2`, [w.shop.orgId, String(returned.legacyId)]);
+    assert.equal(late.rowCount, 1);
+    await flush();
+    assert.equal(messages(returned.email, /Return approved/).length, 1);
   });
 
   test("the customer receives the draft payment link once and the pickup notice on transition", async () => {

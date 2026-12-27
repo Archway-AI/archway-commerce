@@ -5,8 +5,9 @@ import { govRequests } from "../db/schema.ts";
 import type { Actor } from "../governance/port.ts";
 import { lockOrder } from "../orders/common.ts";
 import { fenceRefusal } from "../orders/fence.ts";
+import { relatedReturns } from "./history.ts";
 import { deliveriesOf } from "./delivery.ts";
-import { disposeReturn, dispositionsOf, DispositionError, type DispositionInput } from "./reverse.ts";
+import { closeIfFullyProcessed, disposeReceivedItems, dispositionsOf, DispositionError, type DispositionInput } from "./reverse.ts";
 import {
   checkReturnAccess, loadReturn, parseItems, queueReturnEvent, receiveReturn, returnDetail,
   type ItemQuantity, type ReturnDetail, type OrderRow,
@@ -63,7 +64,7 @@ export async function processReturn(tx: Tx, orgId: string, plan: ProcessPlan, re
   let receipt;
   if (plan.dispositions.length) {
     try {
-      receipt = await disposeReturn(tx, orgId, plan.id, received.return.version, plan.dispositions, requestId);
+      receipt = await disposeReceivedItems(tx, orgId, plan.id, received.return.version, plan.dispositions, requestId);
     } catch (error) {
       if (!(error instanceof DispositionError)) throw error;
       const id = plan.dispositions[error.index].returnLineItemId;
@@ -73,14 +74,22 @@ export async function processReturn(tx: Tx, orgId: string, plan: ProcessPlan, re
       throw new UserError(error.status, error.message, { field: path, code: error.code });
     }
   }
-  await queueReturnEvent(tx, orgId, "returns/process", await returnDetail(tx, orgId, plan.id));
+  const dispositions = receipt?.dispositions ?? await dispositionsOf(tx, orgId, plan.id);
+  const processed = await returnDetail(tx, orgId, plan.id);
+  const complete = await closeIfFullyProcessed(tx, orgId, processed, dispositions);
+  await queueReturnEvent(tx, orgId, "returns/process", processed);
+  if (complete) await queueReturnEvent(tx, orgId, "returns/close", processed, false);
   if (!refund) await stampReturnReceipt(tx, orgId, requestId);
   const saved = receipt?.return ?? received.return;
   return {
-    id: saved.id, updatedAt: saved.updatedAt, money: refund ? undefined : moneySnapshot(order),
-    returnLineItems: saved.returnLineItems.map(({ id, processedQuantity, restockedQuantity }) => ({ id, processedQuantity, restockedQuantity })),
+    id: saved.id, updatedAt: saved.updatedAt, closedAt: processed.ret.closedAt?.toISOString() ?? null,
+    money: refund ? undefined : moneySnapshot(order),
+    returnShippingFeeMinor: saved.fees.returnShippingFeeMinor,
+    returnLineItems: saved.returnLineItems.map(({ id, quantity, processedQuantity, restockedQuantity, restockingFee }) =>
+      ({ id, quantity, processedQuantity, restockedQuantity, restockingFee })),
+    related: await relatedReturns(tx, orgId, order.id, plan.id),
     deliveries: await deliveriesOf(tx, orgId, plan.id),
-    dispositions: receipt?.dispositions ?? await dispositionsOf(tx, orgId, plan.id),
+    dispositions,
   };
 }
 

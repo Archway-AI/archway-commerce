@@ -210,7 +210,7 @@ type Shipment = { origin: MailingAddress; destination: MailingAddress; parcel: P
 async function shipmentOf(db: Queryable, orgId: string, order: typeof orders.$inferSelect, target: QuoteInput): Promise<Shipment> {
   const lines = target.returnId
     ? sql`select ol.product_title, ol.variant_title, rl.quantity, ol.unit_price_minor, ol.requires_shipping, ol.variant_id from base.cm__return_lines rl
-        join base.cm__order_lines ol on ol.org_id = rl.org_id and ol.id = rl.order_line_id where rl.org_id = ${orgId} and rl.return_id = ${target.returnId}`
+        join base.cm__order_lines ol on ol.org_id = rl.org_id and ol.id = rl.order_line_id where rl.org_id = ${orgId} and rl.return_id = ${target.returnId} and rl.quantity > 0`
     : target.fulfillmentId
       ? sql`select ol.product_title, ol.variant_title, fl.quantity, ol.unit_price_minor, ol.requires_shipping, ol.variant_id from base.cm__fulfillment_lines fl
           join base.cm__order_lines ol on ol.org_id = fl.org_id and ol.id = fl.order_line_id where fl.org_id = ${orgId} and fl.fulfillment_id = ${target.fulfillmentId}`

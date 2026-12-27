@@ -62,6 +62,22 @@ export async function lineStates(db: Queryable, orgId: string, orderId: string):
   return (await lineStatesWithReturns(db, orgId, orderId)).states;
 }
 
+// A pending inspection occupies its unit immediately. A final decision replaces
+// that pending quantity, including when warehouse staff add it to stock. The
+// stock counter includes all restocks, even ones predating the disposition log.
+export async function lineInspections(db: Queryable, orgId: string, orderId: string) {
+  const nonRestocked = sql`sum(${returnDispositions.quantity}) filter (where ${returnDispositions.dispositionType} <> 'RESTOCKED')`;
+  const resolved = sql`sum(${returnDispositions.quantity}) filter (where ${returnDispositions.resolvesDispositionId} is not null)`;
+  return db.select({
+    id: returnLines.id, returnId: returnLines.returnId, orderLineId: returnLines.orderLineId,
+    fulfillmentId: returnLines.fulfillmentId, received: returnLines.receivedQuantity, expected: returnLines.quantity,
+    quantity: sql<number>`(${returnLines.restockedQuantity} + coalesce(${nonRestocked}, 0) - coalesce(${resolved}, 0))::int`,
+  }).from(returnLines).leftJoin(returnDispositions, and(
+    eq(returnDispositions.orgId, returnLines.orgId), eq(returnDispositions.returnLineItemId, returnLines.id),
+  )).where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId)))
+    .groupBy(returnLines.orgId, returnLines.id);
+}
+
 export async function lineStatesWithReturns(db: Queryable, orgId: string, orderId: string) {
   const lines = await db.select(orderLineColumns).from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, orderId))).orderBy(asc(orderLines.shopifyLinePosition), asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id));
   const done = await db.select({ orderLineId: fulfillmentLines.orderLineId, quantity: sql<number>`sum(${fulfillmentLines.quantity})::int` }).from(fulfillmentLines)
@@ -84,16 +100,7 @@ export async function lineStatesWithReturns(db: Queryable, orgId: string, orderI
       inArray(refundLines.restockType, ["CANCEL", "RETURN", "NO_RESTOCK"]),
       sql`(${refunds.status} <> 'failed' or (${refundLines.restockType} <> 'NO_RESTOCK' and ${applied}))`))
     .groupBy(refundLines.orderLineId);
-  // A direct refund must not return missing or discarded goods to inventory. Count
-  // staff restocks (including legacy ones) once, even on a split disposition.
-  const disposed = await db.select({
-    id: returnLines.id, fulfillmentId: returnLines.fulfillmentId, received: returnLines.receivedQuantity, orderLineId: returnLines.orderLineId,
-    quantity: sql<number>`(${returnLines.restockedQuantity} + coalesce(sum(${returnDispositions.quantity}), 0))::int`,
-  }).from(returnLines).leftJoin(returnDispositions, and(
-    eq(returnDispositions.orgId, returnLines.orgId), eq(returnDispositions.returnLineItemId, returnLines.id),
-    sql`${returnDispositions.dispositionType} <> 'RESTOCKED'`,
-  )).where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId)))
-    .groupBy(returnLines.orgId, returnLines.id);
+  const disposed = await lineInspections(db, orgId, orderId);
   const byLine = new Map(done.map((d) => [d.orderLineId, d.quantity]));
   const claimsByLine = new Map(claims.map((c) => [c.orderLineId, c]));
   const disposedByLine = new Map<string, number>();

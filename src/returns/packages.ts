@@ -1,13 +1,15 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { lineStatesWithReturns } from "../orders/state.ts";
 import type { Queryable } from "../db/client.ts";
 import { orderLines, returnDispositions, returnLines, reverseDeliveries, reverseDeliveryLines } from "../db/schema.ts";
 
-// Every inspection consumes a return unit. It also releases a packed unit
-// only when the disposition explicitly identifies that delivery line.
+// An inspection releases a packed unit when it identifies that delivery line.
+// A later decision about the same unit cannot release another package slot.
 export async function outstandingPackages(db: Queryable, orgId: string, orderId: string, deliveryId?: string) {
-  const pending = sql<number>`(${reverseDeliveryLines.quantity} - coalesce(sum(${returnDispositions.quantity}), 0))::int`;
-  const endOffset = sql<number>`(${reverseDeliveryLines.unitOffset} + ${reverseDeliveryLines.quantity})`;
+  // A missing unit can be removed after packing. Keep the shipment record,
+  // but reserve only its intersection with the remaining return units.
+  const endOffset = sql<number>`least(${returnLines.quantity}, ${reverseDeliveryLines.unitOffset} + ${reverseDeliveryLines.quantity})`;
+  const pending = sql<number>`(${endOffset} - ${reverseDeliveryLines.unitOffset} - coalesce(sum(${returnDispositions.quantity}), 0))::int`;
   // Processing a receipt stops shipping instructions before stock inspection.
   // The units stay reserved until their disposition is known.
   const shippable = sql<number>`greatest(0, least(${pending}, ${endOffset} - ${returnLines.receivedQuantity}))`;
@@ -21,7 +23,8 @@ export async function outstandingPackages(db: Queryable, orgId: string, orderId:
     .innerJoin(reverseDeliveryLines, and(eq(reverseDeliveryLines.orgId, reverseDeliveries.orgId),
       eq(reverseDeliveryLines.deliveryId, reverseDeliveries.id), eq(reverseDeliveryLines.returnLineItemId, returnLines.id)))
     .leftJoin(returnDispositions, and(eq(returnDispositions.orgId, returnLines.orgId),
-      eq(returnDispositions.returnLineItemId, returnLines.id), eq(returnDispositions.deliveryLineId, reverseDeliveryLines.id)))
+      eq(returnDispositions.returnLineItemId, returnLines.id), eq(returnDispositions.deliveryLineId, reverseDeliveryLines.id),
+      isNull(returnDispositions.resolvesDispositionId)))
     .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId),
       deliveryId ? eq(reverseDeliveryLines.deliveryId, deliveryId) : undefined))
     .groupBy(orderLines.productTitle, returnLines.orgId, returnLines.id, reverseDeliveryLines.orgId, reverseDeliveryLines.id)

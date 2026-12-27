@@ -8,9 +8,9 @@
 // Callers hold the order lock and ask `fenceRefusal` with the order they locked, at request time and again at execution. A caller throws its own
 // error type with the message it gets back: the rule and the words live here only.
 import { and, eq, sql } from "drizzle-orm";
-import { claimsReturnedUnits } from "../returns/claims.ts";
+import { claimedReturnLine, claimsReturnedUnits } from "../returns/claims.ts";
 import type { Queryable } from "../db/client.ts";
-import { providerOperations, orderEdits, returnExchangeLines, returns } from "../db/schema.ts";
+import { providerOperations, orderEdits, returnExchangeLines, returnLines, returns } from "../db/schema.ts";
 import { editPayments } from "./payment-intents.ts";
 import type { OrderRow } from "./common.ts";
 import { failedSplitRefundLines, liveDirectRefundLines } from "./return-refund-balance.ts";
@@ -47,13 +47,15 @@ export async function fenceFacts(q: Queryable, order: Pick<OrderRow, "orgId" | "
   const [exchange] = await q.select({ one: sql<number>`1` }).from(returnExchangeLines)
     .innerJoin(returns, and(eq(returns.orgId, returnExchangeLines.orgId), eq(returns.id, returnExchangeLines.returnId)))
     .where(and(eq(returnExchangeLines.orgId, order.orgId), eq(returnExchangeLines.orderId, order.id), claimsReturnedUnits)).limit(1);
-  const [live] = await q.select({ one: sql<number>`1` }).from(returns).where(and(eq(returns.orgId, order.orgId), eq(returns.orderId, order.id), claimsReturnedUnits)).limit(1);
+  const [live] = await q.select({ one: sql<number>`1` }).from(returnLines)
+    .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
+    .where(and(eq(returnLines.orgId, order.orgId), eq(returnLines.orderId, order.id), claimedReturnLine)).limit(1);
   const payments = await editPayments(q, order);
   const itemRefunds = (await liveDirectRefundLines(q, order.orgId, order.id)).length + (await failedSplitRefundLines(q, order.orgId, order.id)).length;
   return {
     ...(order.landedCostMode === "ddp" ? { ddp: true } : {}),
     edited: Boolean(edit), exchanged: Boolean(exchange), stripeSales: payments.length + (order.stripePaymentIntentId ? 1 : 0),
-    liveItemRefund: itemRefunds > 0, liveReturn: Boolean(live),
+    liveItemRefund: itemRefunds > 0, liveReturn: Boolean(live || exchange),
   };
 }
 

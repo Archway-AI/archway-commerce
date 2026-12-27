@@ -29,6 +29,10 @@ export const AGENT_WEBHOOK_READABLE: Readonly<Record<string, Readonly<Record<str
   "reverse_fulfillment_orders/dispose": {
     "outbox.payload.dispositions[].type": "the fixed disposition enum from the warehouse receipt",
   },
+  "returns/update": {
+    "outbox.payload.return_line_items.removals[].admin_graphql_api_id": "the return line ID only",
+    "outbox.payload.restocking_fees.updates[].admin_graphql_api_id": "the restocking fee ID only",
+  },
   "returns/process": {
     "outbox.payload.name": "the return number formatted from the order name and return sequence",
     "outbox.payload.order_admin_graphql_api_id": "the order's Shopify resource ID",

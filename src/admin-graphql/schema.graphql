@@ -3631,6 +3631,11 @@ enum ErrorsWebPixelUserErrorCode {
   GOVERNANCE_DENIED
 }
 
+input ExchangeLineItemRemoveFromReturnInput {
+  exchangeLineItemId: ID!
+  quantity: Int!
+}
+
 type ExternalVideo implements File & Media & Node {
   alt: String
   createdAt: DateTime!
@@ -7660,6 +7665,7 @@ type Mutation {
   publishablePublish(id: ID!, input: [PublicationInput!]!): PublishablePublishPayload
   publishableUnpublish(id: ID!, input: [PublicationInput!]!): PublishableUnpublishPayload
   refundCreate(input: RefundInput!): RefundCreatePayload
+  removeFromReturn(returnId: ID!, returnLineItems: [ReturnLineItemRemoveFromReturnInput!], exchangeLineItems: [ExchangeLineItemRemoveFromReturnInput!]): RemoveFromReturnPayload
   returnApproveRequest(input: ReturnApproveRequestInput!): ReturnApproveRequestPayload
   returnCancel(id: ID!): ReturnCancelPayload
   returnClose(id: ID!): ReturnClosePayload
@@ -9895,6 +9901,11 @@ type RegionsCondition {
   regions(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketRegionConnection!
 }
 
+type RemoveFromReturnPayload {
+  return: Return
+  userErrors: [ReturnUserError!]!
+}
+
 type ResolvedPriceInclusivity {
   dutiesIncluded: Boolean!
   taxesIncluded: Boolean!
@@ -10044,6 +10055,11 @@ input ReturnLineItemInput {
   returnReasonNote: String = ""
   fulfillmentLineItemId: ID!
   restockingFee: RestockingFeeInput
+}
+
+input ReturnLineItemRemoveFromReturnInput {
+  returnLineItemId: ID!
+  quantity: Int!
 }
 
 interface ReturnLineItemType implements Node {

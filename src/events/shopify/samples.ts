@@ -298,6 +298,12 @@ export const SAMPLES: Record<string, unknown> = {
     }],
     total_dispositions: 1,
   },
+  "returns/update": {
+    admin_graphql_api_id: gid("Return"),
+    return_line_items: { removals: [{ admin_graphql_api_id: gid("ReturnLineItem"), delta: 2 }] },
+    restocking_fees: { updates: [], removals: [] },
+    return_shipping_fees: { updates: [], removals: [] },
+  },
   "returns/request": RETURN_REQUESTED,
   "returns/approve": {
     ...RETURN_REQUESTED, status: "open", return_shipping_fees: [{ id: ID, admin_graphql_api_id: gid("ReturnShippingFee"), price: money("5.00") }],

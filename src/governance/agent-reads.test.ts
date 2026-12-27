@@ -627,7 +627,8 @@ before(async () => {
   }
   {
     await ok("ship to buyer", call(owner, "POST", `/orders/${warehouse.number}/fulfillments`, {}));
-    const { dispose, ship } = await openReverseFulfillment(app, owner, `gid://shopify/Order/${warehouse.legacyId}`, 1);
+    const { dispose, ship, remove } = await openReverseFulfillment(app, owner, `gid://shopify/Order/${warehouse.legacyId}`, 2, { restockingPercent: 10, shipping: "1.25" });
+    assert.equal(await remove(1), 1);
     await ship({ number: "1Z999AA10123456784", url: "https://returns.example.com/tracking/1Z999AA10123456784" }, "https://returns.example.com/label.pdf");
     await dispose({ dispositionType: "MISSING", quantity: 1 });
   }

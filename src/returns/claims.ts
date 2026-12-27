@@ -1,6 +1,6 @@
-import { notInArray } from "drizzle-orm";
-import { returns } from "../db/schema.ts";
+import { and, gt, notInArray } from "drizzle-orm";
+import { returnLines, returns } from "../db/schema.ts";
 
-// A closed return still owns its units. Only declining or canceling releases them
-// for a replacement return, an order edit, or a refund against the original sale.
+// Closing preserves the claim on retained units. A fully removed line is history.
 export const claimsReturnedUnits = notInArray(returns.status, ["declined", "canceled"]);
+export const claimedReturnLine = and(claimsReturnedUnits, gt(returnLines.quantity, 0));

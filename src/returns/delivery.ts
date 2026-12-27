@@ -36,7 +36,7 @@ export type Delivery = {
   version: number;
   tracking: (Tracking & { carrierName: string | null }) | null;
   label: { fileUrl: string; createdAt: string; updatedAt: string } | null;
-  lines: (ItemQuantity & { id: string; createdAt: string })[];
+  lines: (ItemQuantity & { id: string; createdAt: string; unitOffset?: number })[];
 };
 
 export async function deliveriesOf(db: Queryable, orgId: string, returnId: string): Promise<Delivery[]> {
@@ -60,7 +60,7 @@ export async function deliveriesOf(db: Queryable, orgId: string, returnId: strin
         fileUrl: header.labelUrl, createdAt: header.labelCreatedAt!.toISOString(), updatedAt: header.labelUpdatedAt!.toISOString(),
       } : null,
       lines: group.map(({ line }) => ({
-        id: line.id, createdAt: line.createdAt.toISOString(), returnLineItemId: line.returnLineItemId, quantity: line.quantity,
+        id: line.id, createdAt: line.createdAt.toISOString(), returnLineItemId: line.returnLineItemId, unitOffset: line.unitOffset, quantity: line.quantity,
       })),
     };
   });
@@ -70,8 +70,10 @@ async function shipmentGroup(tx: Tx, orgId: string, plan: DeliveryPlan, orderId:
   const lines = await tx.select().from(returnLines)
     .where(and(eq(returnLines.orgId, orgId), eq(returnLines.returnId, plan.id))).orderBy(asc(returnLines.id)).for("update");
   const fulfillmentId = lines.find(line => line.id === plan.reverseFulfillmentOrderId)?.fulfillmentId;
-  const group = lines.filter(line => line.fulfillmentId === fulfillmentId);
-  if (!fulfillmentId || group[0]?.id !== plan.reverseFulfillmentOrderId) {
+  // The first historical line anchors the ID even if it is no longer expected.
+  const shipment = lines.filter(line => line.fulfillmentId === fulfillmentId);
+  const group = shipment.filter(line => line.quantity > 0);
+  if (!fulfillmentId || !group.length || shipment[0]?.id !== plan.reverseFulfillmentOrderId) {
     throw new UserError(404, "Reverse fulfillment order not found.", { field: "reverseFulfillmentOrderId", code: "NOT_FOUND" });
   }
   const shipped = (await shippedReturnLines(tx, orgId, orderId)).filter(row => row.fulfillmentId === fulfillmentId);

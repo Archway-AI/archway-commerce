@@ -4,7 +4,7 @@
 
 A Shopify app's webhook handler works unchanged against Archway: the same headers, the same signature, the same JSON resource, the same topic names. This page says what is the same, what differs, and which of Shopify's topics Archway sends.
 
-Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 98 of them (72 with Shopify's REST resource as the body); the other 136 are listed below with the reason each is not sent.
+Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 99 of them (73 with Shopify's REST resource as the body); the other 135 are listed below with the reason each is not sent.
 
 ## Subscribing
 
@@ -113,6 +113,8 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 Each `reverse_fulfillment_orders/dispose` delivery covers one reverse fulfillment order and only the dispositions recorded in that operation. Its numeric IDs are derived from the UUIDs used in GraphQL. Use `admin_graphql_api_id` to query the order or its line items. `reverse_delivery_line_item` identifies the package line or is null for an unpackaged unit. Archway allocates inspected units to the oldest outstanding packages first and splits dispositions across package boundaries.
 
 The `reverse_deliveries/attach_deliverable` webhook contains the label and tracking information at the time of each write. A retry keeps those values even after a later update. App subscriptions require `read_returns` and `read_customers` because the links may identify the customer. Subscriptions that exclude personal data receive nulls for the tracking number, tracking URL and label URL.
+
+The `returns/update` webhook lists the units removed in a single operation. Each `delta` is positive. Archway identifies changed or removed fees by `admin_graphql_api_id`. Shopify’s published sample leaves both fee lists empty, so the shape of a nonempty fee entry remains unverified. An app can subscribe with `read_returns` alone.
 
 The `returns/process` body uses Archway’s return record. It includes processed and restocked quantities for each return line.
 
@@ -262,7 +264,7 @@ The `returns/process` body uses Archway’s return record. It includes processed
 | `RETURNS_REOPEN` | `returns/reopen` | yes | Shopify | same name |
 | `RETURNS_REQUEST` | `returns/request` | yes | Shopify | same name |
 | `RETURNS_APPROVE` | `returns/approve` | yes | Shopify | same name |
-| `RETURNS_UPDATE` | `returns/update` | no | | Not emitted yet: Archway has the feature but nothing queues this event. |
+| `RETURNS_UPDATE` | `returns/update` | yes | Shopify | same name |
 | `RETURNS_PROCESS` | `returns/process` | yes | Archway | same name |
 | `RETURNS_DECLINE` | `returns/decline` | yes | Shopify | same name |
 | `REVERSE_DELIVERIES_ATTACH_DELIVERABLE` | `reverse_deliveries/attach_deliverable` | yes | Shopify | same name |

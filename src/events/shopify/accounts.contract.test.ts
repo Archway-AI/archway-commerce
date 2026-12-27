@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { adminGid, derivedLegacyId } from "../../admin-graphql/gids.ts";
-import { topicAlso, topicNeeds } from "../../apps/scopes.ts";
+import { actionNeeds, topicAlso, topicNeeds } from "../../apps/scopes.ts";
 import { redactWebhookPayload } from "../../governance/pii.ts";
 import { EVENT_CATALOGUE } from "../catalogue.ts";
 import { problems } from "../schema.ts";
@@ -294,6 +294,66 @@ function returnDeliveries(w: OrderWorld, retryTopic: string) {
   return { sent, collect };
 }
 
+test("removals preserve approval quantities, fee changes and the first webhook through a later edit and retry", async t => {
+  const w = await orderWorld("return-updates", { events: config });
+  t.after(() => w.done());
+  const topic = "returns/update";
+  assert.deepEqual(actionNeeds("cm.return.remove"), ["write_returns"]);
+  assert.deepEqual(topicNeeds(topic), ["read_returns"]);
+  assert.deepEqual(topicAlso(topic), []);
+  for (const name of [topic, "returns/request", "returns/approve", "returns/close"]) {
+    await w.ok("POST", "/webhooks", { topic: name, webhookSubscription: { callbackUrl: "https://probe.example.com/updates", format: "JSON" } }, 201);
+  }
+  const order = await w.place([{ variant: w.shop.A, quantity: 3 }]);
+  await w.ok("POST", `/orders/${order.number}/fulfillments`, {}, 201);
+  const { returnId, returnLineId, restockingFeeId, shippingFeeId, remove } =
+    await openReverseFulfillment(w.app, ORDER_ADMIN_TOKEN, adminGid("Order", order.legacyId), 3, { restockingPercent: 10, shipping: "1.25" });
+  assert.ok(restockingFeeId && shippingFeeId);
+  const { sent, collect } = returnDeliveries(w, topic);
+  assert.equal(await remove(2), 1);
+  const start = Date.now() + 1000;
+  assert.equal((await collect(new Date(start), 503)).failed, 1);
+  for (const name of ["returns/request", "returns/approve"]) {
+    const { body } = sent.find(d => d.topic === name)!;
+    assert.equal(body.total_return_line_items, 3);
+    assert.equal(body.return_line_items[0].quantity, 3);
+    assert.equal(body.return_line_items[0].admin_graphql_api_id, returnLineId);
+    assert.equal(body.return_shipping_fees[0].admin_graphql_api_id, shippingFeeId);
+    assert.deepEqual(body.return_shipping_fees[0].price.shop_money, { amount: "1.25", currency_code: "CAD" });
+  }
+  const [first] = sent.filter(d => d.topic === topic);
+  assertMatchesSample(topic, first.body);
+  assert.deepEqual(first.body, {
+    admin_graphql_api_id: returnId,
+    return_line_items: { removals: [{ admin_graphql_api_id: returnLineId, delta: 2 }] },
+    restocking_fees: { updates: [{ admin_graphql_api_id: restockingFeeId }], removals: [] },
+    return_shipping_fees: { updates: [], removals: [] },
+  });
+  assert.equal(await remove(1), 0);
+  const snapshots = await w.events(topic);
+  assert.equal(snapshots.length, 2);
+  for (const row of snapshots) assert.deepEqual(problems(EVENT_CATALOGUE[topic].payload, row), []);
+  const changed = snapshots[0].restocking_fees.updates[0];
+  assert.ok(BigInt(changed.before_minor) > BigInt(changed.after_minor));
+  assert.equal(snapshots[1].restocking_fees.removals[0].before_minor, changed.after_minor);
+  assert.equal(snapshots[1].return_shipping_fees.removals[0].before_minor, "125");
+  await collect(new Date(start + retryDelayMs(1) + 5000), 200);
+  const updates = sent.filter(d => d.topic === topic);
+  assert.equal(updates.length, 3);
+  const repeated = updates.filter(d => d.headers["x-shopify-event-id"] === first.headers["x-shopify-event-id"]);
+  assert.equal(repeated.length, 2);
+  assert.equal(repeated[1].raw, first.raw);
+  assert.equal(repeated[1].headers["x-shopify-webhook-id"], first.headers["x-shopify-webhook-id"]);
+  const last = updates.find(d => d.headers["x-shopify-event-id"] !== first.headers["x-shopify-event-id"])!;
+  assert.deepEqual(last.body, {
+    admin_graphql_api_id: returnId,
+    return_line_items: { removals: [{ admin_graphql_api_id: returnLineId, delta: 1 }] },
+    restocking_fees: { updates: [], removals: [{ admin_graphql_api_id: restockingFeeId }] },
+    return_shipping_fees: { updates: [], removals: [{ admin_graphql_api_id: shippingFeeId }] },
+  });
+  assert.equal(sent.filter(d => d.topic === "returns/close").length, 1);
+});
+
 test("return shipment retries preserve the first label and tracking snapshot without exposing notification details", async t => {
   const w = await orderWorld("return-shipping", { events: config });
   t.after(() => w.done());
@@ -518,8 +578,8 @@ describe("discounts, returns and selling plan groups", () => {
     await s.ok("POST", `/returns/${ret.id}/approve`, {});
     const approved = await one("returns/approve");
     assertMatchesSample("returns/approve", approved, { emptyOk: {
-      "return_shipping_fees[]": "Archway has no return shipping fees: a return is free for the customer, so the list is empty.",
-      "exchange_line_items[]": "Archway has no exchanges: a return is a return, so the list is empty.",
+      "return_shipping_fees[]": "This return was created without a return shipping fee.",
+      "exchange_line_items[]": "This return includes no exchange lines.",
     } });
     assert.equal(approved.status, "open");
     assert.deepEqual([approved.return_shipping_fees, approved.exchange_line_items, approved.total_exchange_line_items], [[], [], 0]);

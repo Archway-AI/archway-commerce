@@ -244,6 +244,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.local_delivery.zone_delete": "same ledger path as cm.shipping_zone.delete; proven in fulfillment/local-delivery.test.ts", "cm.order.update": "same ledger path as order.close",
   "cm.return.decline": "same ledger path as return.approve",
   "cm.return.create": "same ledger path as return.request + return.approve; proven in returns/exchanges.test.ts",
+  "cm.return.remove": "GraphQL-only removal and same-key retry in admin-graphql/remove.test.ts",
   "cm.return.process": "GraphQL-only processing and same-key retry in admin-graphql/return-process.test.ts",
   "cm.return.dispose": "GraphQL-only inventory dispositions and same-key retry in admin-graphql/return-process.test.ts",
   "cm.return.delivery_create": "GraphQL-only shipment creation and same-key retry in admin-graphql/delivery.test.ts",

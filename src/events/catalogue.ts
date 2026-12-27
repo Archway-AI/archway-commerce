@@ -107,6 +107,8 @@ const moneySet = obj({ shop_money: obj({ amount: str(), currency_code: str() }),
 const returnLine = obj({
   id: str(), line_item_id: str(), quantity: int(), return_reason: str(), customer_note: personal(nullableStr()), processed_quantity: int(), restocked_quantity: int(),
 });
+const feeChange = obj({ admin_graphql_api_id: str(), before_minor: str(), after_minor: nullableStr() });
+const feeChanges = obj({ updates: arr(feeChange), removals: arr(feeChange) });
 const returnShape = obj({
   id: int(), admin_graphql_api_id: str(), name: str(), status: str(), order_id: int(), order_name: str(), order_admin_graphql_api_id: str(),
   requested_at: str(), approved_at: nullableStr(), closed_at: nullableStr(), updated_at: str(),
@@ -441,7 +443,12 @@ const coreCatalogue = {
   "returns/receive": e("Returned goods arrived.", ["cm.return.receive", "cm.return.process", "cm.payment.refund"], returnShape),
   "returns/restock": e("Returned goods were put back on hand.", ["cm.return.restock", "cm.return.dispose", "cm.return.process", "cm.payment.refund"], returnShape),
   "returns/cancel": e("An unprocessed return was canceled.", ["cm.return.cancel"], returnShape),
-  "returns/close": e("A return was closed.", ["cm.return.close"], returnShape),
+  "returns/update": e("Unprocessed units were removed from a return.", ["cm.return.remove"], obj({
+    id: int(), admin_graphql_api_id: str(), order_id: int(),
+    return_line_items: obj({ removals: arr(obj({ admin_graphql_api_id: str(), delta: { type: "integer", minimum: 1 } })) }),
+    restocking_fees: feeChanges, return_shipping_fees: feeChanges,
+  })),
+  "returns/close": e("A return was closed.", ["cm.return.close", "cm.return.remove"], returnShape),
   "returns/reopen": e("A closed return was reopened.", ["cm.return.reopen"], returnShape),
   "returns/process": e("Return lines were processed or an exchange balance was settled.", ["cm.return.process", "cm.return.settle_exchange", "cm.payment.refund"], returnShape),
   "checkouts/payment_failed": e("A payment attempt on a checkout failed (a declined card, a failed bank debit). The checkout stays open and held unless `terminal`: Stripe cancelled the payment intent, and the checkout was released (`released`). Queued once per Stripe event.", [], obj({

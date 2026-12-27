@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { createAdminApiClient } from "@shopify/admin-api-client";
+import { returnClient } from "./return-test-support.ts";
 import { createApp, installApp } from "../apps/store.ts";
 import { redactCustomer } from "../customer/privacy.ts";
 import { withTx } from "../db/client.ts";
 import { settleBackgroundEmails, deliverEmails } from "../email/deliver.ts";
 import { gid } from "../format.ts";
 import { createKey } from "../governance/keys.ts";
-import { ADMIN_TOKEN, orderWorld, type Json, type OrderWorld } from "../orders/test-support.ts";
+import { orderWorld, type Json, type OrderWorld } from "../orders/test-support.ts";
 
 const shipping = `deliverable { ... on ReverseDeliveryShippingDeliverable {
   label { createdAt updatedAt publicFileUrl } tracking { number url carrierName }
@@ -41,20 +41,7 @@ describe("Reverse delivery shipping with the Shopify Admin API client", () => {
   });
   after(async () => { await settleBackgroundEmails(); await w.done(); });
 
-  async function gql(query: string, variables: Json, key?: string, token = ADMIN_TOKEN, hold = false) {
-    const client = createAdminApiClient({
-      storeDomain: "archway-test.myshopify.com", accessToken: token, apiVersion: "2026-10",
-      customFetchApi: async (url, init) => {
-        const headers = new Headers(init?.headers);
-        if (key) headers.set("idempotency-key", key);
-        if (hold) headers.set("x-archway-approval", "required");
-        return w.app.request(new URL(url.toString()).pathname, { ...init, headers });
-      },
-    });
-    const response = await client.request<Json>(query, { variables });
-    assert.equal(response.errors, undefined, JSON.stringify(response.errors));
-    return response.data!;
-  }
+  const gql = returnClient(() => w);
 
   async function available() {
     const order = await w.place([{ variant: w.shop.A, quantity: 3 }]);

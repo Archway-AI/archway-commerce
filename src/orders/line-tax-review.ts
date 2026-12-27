@@ -1,5 +1,5 @@
 import { and, eq, ne, sql } from "drizzle-orm";
-import { claimsReturnedUnits } from "../returns/claims.ts";
+import { claimedReturnLine } from "../returns/claims.ts";
 import type { Hono } from "hono";
 import { UserError, uuid } from "../admin/input.ts";
 import type { AdminKit } from "../admin/kit.ts";
@@ -57,7 +57,7 @@ async function clearReview(tx: Tx, orgId: string, orderRef: string, lineId: stri
     if (line.taxRecoveryState !== "known" || line.editedTaxMinor === null || !earlier.length) throw new UserError(409, `The tax on "${line.productTitle}" is not under review`);
     if (earlier.length > 1) throw new UserError(409, `The tax on "${line.productTitle}" was set by hand and corrected once already`);
     const [returned] = await tx.select({ id: returnLines.id }).from(returnLines).innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
-      .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderLineId, line.id), claimsReturnedUnits)).limit(1);
+      .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderLineId, line.id), claimedReturnLine)).limit(1);
     if (returned) throw new UserError(409, `"${line.productTitle}" has a return: the tax set by hand can no longer be corrected`);
   }
   // The figures typed by hand that later return credits take back: together, the lines hold no more tax than the order's items were charged. The

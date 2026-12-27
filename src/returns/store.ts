@@ -18,7 +18,7 @@
 // the line while the return stands (protectReturnCredits).
 import { displayOrderName } from "../orders/name.ts";
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { UserError } from "../admin/input.ts";
 import { ordersCutoff } from "../apps/guard.ts";
@@ -40,9 +40,9 @@ import { returnCapacity } from "./packages.ts";
 import { move, perVariant, stockLocation } from "../orders/stock.ts";
 import { refundedOnLine, settleFirst } from "../orders/paid-units.ts";
 import { paidLineOf, paidUnits } from "../orders/paid-units-loader.ts";
-import { defaultLocationId, ensureFulfillmentOrder, lineStates, orderLineColumns, refreshFulfillmentState } from "../orders/state.ts";
+import { defaultLocationId, ensureFulfillmentOrder, lineStatesWithReturns, orderLineColumns, refreshFulfillmentState } from "../orders/state.ts";
 import { fenceRefusal } from "../orders/fence.ts";
-import { claimsReturnedUnits } from "./claims.ts";
+import { claimedReturnLine } from "./claims.ts";
 import { exchangeBudgets, lineValue as placedTaxLineValue } from "./exchange-budget.ts";
 import { computeRestockingFee, effectiveReturnShippingFeeMinor, isProductFinalSale, loadReturnPolicy, returnWindowStatus } from "./policy.ts";
 import { lineNetAt } from "../orders/edit.ts";
@@ -70,7 +70,7 @@ function lineTaxAt(line: Parameters<typeof lineValue>[0], k: number): bigint {
 }
 
 export const RETURN_TOPICS = [
-  "returns/request", "returns/approve", "returns/decline", "returns/receive", "returns/restock", "returns/close", "returns/reopen", "returns/cancel", "returns/process",
+  "returns/request", "returns/approve", "returns/decline", "returns/receive", "returns/restock", "returns/close", "returns/reopen", "returns/cancel", "returns/process", "returns/update",
 ] as const;
 export type ReturnTopic = (typeof RETURN_TOPICS)[number];
 
@@ -401,7 +401,7 @@ async function reservedCredits(db: Queryable, orgId: string, orderId: string, li
   const legacy = new Map<string, { gross: bigint; tax: bigint }>();
   const reservations = await db.select({ line: returnLines }).from(returnLines)
     .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
-    .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId), inArray(returnLines.orderLineId, [...available.keys()]), claimsReturnedUnits))
+    .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId), inArray(returnLines.orderLineId, [...available.keys()]), claimedReturnLine))
     .orderBy(returns.createdAt, returns.id);
   for (const { line } of reservations) {
     const left = available.get(line.orderLineId)!;
@@ -461,7 +461,7 @@ export async function storeLegacyCredits(tx: Tx, orgId: string, orderId: string)
 
 async function detail(db: Queryable, orgId: string, ret: ReturnRow) {
   const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, ret.orderId)));
-  const lines = await db.select().from(returnLines).where(and(eq(returnLines.orgId, orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id));
+  const lines = await db.select().from(returnLines).where(and(eq(returnLines.orgId, orgId), eq(returnLines.returnId, ret.id), gt(returnLines.quantity, 0))).orderBy(asc(returnLines.id));
   const exchangeLines = await db.select().from(returnExchangeLines).where(and(eq(returnExchangeLines.orgId, orgId), eq(returnExchangeLines.returnId, ret.id))).orderBy(asc(returnExchangeLines.id));
   const settlements = await db.select().from(returnSettlements).where(and(eq(returnSettlements.orgId, orgId), eq(returnSettlements.returnId, ret.id))).orderBy(asc(returnSettlements.createdAt), asc(returnSettlements.id));
   const items = lines.length
@@ -603,7 +603,7 @@ export async function listReturns(db: Queryable, orgId: string, opts: { orderId?
   const returnIds = rows.map((r) => r.id);
   const orderIds = [...new Set(rows.map((r) => r.orderId))];
   const orderRows = await db.select().from(orders).where(and(eq(orders.orgId, orgId), inArray(orders.id, orderIds)));
-  const allLines = await db.select().from(returnLines).where(and(eq(returnLines.orgId, orgId), inArray(returnLines.returnId, returnIds))).orderBy(asc(returnLines.id));
+  const allLines = await db.select().from(returnLines).where(and(eq(returnLines.orgId, orgId), inArray(returnLines.returnId, returnIds), gt(returnLines.quantity, 0))).orderBy(asc(returnLines.id));
   const allExchangeLines = await db.select().from(returnExchangeLines).where(and(eq(returnExchangeLines.orgId, orgId), inArray(returnExchangeLines.returnId, returnIds))).orderBy(asc(returnExchangeLines.id));
   const allSettlements = await db.select().from(returnSettlements).where(and(eq(returnSettlements.orgId, orgId), inArray(returnSettlements.returnId, returnIds))).orderBy(asc(returnSettlements.createdAt), asc(returnSettlements.id));
   const orderLineIds = [...new Set(allLines.map((l) => l.orderLineId))];
@@ -791,14 +791,35 @@ export function shipmentStock(
 export async function returnClaims(db: Queryable, orgId: string, orderId: string) {
   const priorReturns = await activeReturnLines(db, orgId, orderId);
   const priorRefunds = await directRefundsForReturn(db, orgId, orderId);
+  const { states, disposed } = await lineStatesWithReturns(db, orgId, orderId);
+  const inspected = new Map(disposed.map(line => [line.id, Math.max(line.received, line.quantity)]));
+  const physical = new Map(states.map(state => [state.line.id, state.returnedByRefund]));
+  const unreceived = new Map<string, number>();
+  for (const line of disposed) {
+    // Native receipts may document an arrival already restocked by direct
+    // refund. Shipment receipts, like inspections, occupy separate stock.
+    const units = line.fulfillmentId ? inspected.get(line.id)! : line.quantity;
+    physical.set(line.orderLineId, (physical.get(line.orderLineId) ?? 0) + units);
+    unreceived.set(line.id, line.expected - units);
+  }
   const claims = [
-    ...priorReturns.map(({ line, createdAt, exchange }) => ({ lineId: line.orderLineId, quantity: line.quantity, createdAt, type: exchange ? "exchange" : "return" })),
-    ...priorRefunds.map((row) => ({ ...row, type: row.restockType === "CANCEL" ? "cancel" : "refund" })),
+    ...priorReturns.map(({ line, createdAt, exchange }) => ({
+      lineId: line.orderLineId, quantity: line.quantity, createdAt, type: exchange ? "exchange" : "return",
+      pending: unreceived.get(line.id) ?? line.quantity,
+    })),
+    ...priorRefunds.map(row => ({
+      lineId: row.lineId, quantity: row.quantity, createdAt: row.createdAt, type: row.restockType === "CANCEL" ? "cancel" : "refund",
+      pending: row.restockType === "RETURN" ? -row.quantity : 0,
+    })),
   ].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+  const pendingByLine = new Map<string, number>();
   const refundedUnitsByLine = new Map<string, number>();
   const claimed = new Map<string, { used: number; ordinaryReturns: number; cancelled: number }>();
   // A direct refund can pay out an ordinary return that was already requested.
-  for (const { lineId, quantity, type } of claims) {
+  for (const { lineId, quantity, type, pending } of claims) {
+    // A direct RETURN can satisfy an earlier unreceived claim. Never use a
+    // future return to account for a unit already put back on the shelf.
+    pendingByLine.set(lineId, Math.max(0, (pendingByLine.get(lineId) ?? 0) + pending));
     const usage = claimed.get(lineId) ?? { used: 0, ordinaryReturns: 0, cancelled: 0 };
     if (type === "cancel") usage.cancelled += quantity;
     const overlap = type === "refund" ? Math.min(usage.ordinaryReturns, quantity) : 0;
@@ -807,7 +828,28 @@ export async function returnClaims(db: Queryable, orgId: string, orderId: string
     usage.ordinaryReturns += type === "return" ? quantity : -overlap;
     claimed.set(lineId, usage);
   }
-  return { priorReturns, claimed, refundedUnitsByLine };
+  // Removing, declining or canceling a different return must never free a
+  // unit that already came back separately from the financial refund.
+  for (const [lineId, consumed] of physical) {
+    if (!consumed) continue;
+    const usage = claimed.get(lineId) ?? { used: 0, ordinaryReturns: 0, cancelled: 0 };
+    usage.used = Math.max(usage.used, usage.cancelled + consumed + (pendingByLine.get(lineId) ?? 0));
+    claimed.set(lineId, usage);
+  }
+  return { priorReturns, claimed, refundedUnitsByLine, states, inspected, physical };
+}
+
+/** Direct item refunds apply to pre-existing ordinary returns, oldest first. */
+export function directRefundedUnits({ priorReturns, refundedUnitsByLine }: Awaited<ReturnType<typeof returnClaims>>) {
+  const left = new Map(refundedUnitsByLine);
+  const byReturnLine = new Map<string, number>();
+  for (const { line, exchange } of priorReturns) {
+    const units = Math.min(line.quantity, left.get(line.orderLineId) ?? 0);
+    if (exchange || !units) continue;
+    byReturnLine.set(line.id, units);
+    left.set(line.orderLineId, left.get(line.orderLineId)! - units);
+  }
+  return byReturnLine;
 }
 
 /** Shared calculation for a read-only preview and the locked request. Never reserve credit or repair legacy rows here. */
@@ -856,7 +898,7 @@ export async function calculateReturn(tx: Queryable, order: OrderRow, plan: Requ
 
   // Exchange items must have shipped. Native order-line requests can otherwise precede
   // shipment. Admin GraphQL additionally checks the specific fulfillment under this lock.
-  const shipped = new Map((await lineStates(tx, orgId, order.id)).map((s) => [s.line.id, s.fulfilled]));
+  const shipped = new Map(claims.states.map(s => [s.line.id, s.fulfilled]));
   const returnedBefore = new Map<string, number>();
   for (const { line } of priorReturns) returnedBefore.set(line.orderLineId, (returnedBefore.get(line.orderLineId) ?? 0) + line.quantity);
 
@@ -1207,8 +1249,8 @@ async function checkCancelable(tx: Tx, order: OrderRow, ret: ReturnRow) {
   const { orgId } = order;
   const refuse = (message: string): never => { throw new UserError(409, message, { field: "id", code: "INVALID_STATE" }); };
   if (order.status === "cancelled" || order.cancelledAt) refuse("The order has been canceled.");
-  const { priorReturns, refundedUnitsByLine } = await returnClaims(tx, orgId, order.id);
-  const lines = priorReturns.filter(({ line }) => line.returnId === ret.id);
+  const history = await returnClaims(tx, orgId, order.id);
+  const lines = history.priorReturns.filter(({ line }) => line.returnId === ret.id);
   if (!lines.length || lines.some(({ line }) => line.receivedQuantity || line.restockedQuantity)) {
     refuse("Only an unprocessed return can be canceled.");
   }
@@ -1220,14 +1262,8 @@ async function checkCancelable(tx: Tx, order: OrderRow, ret: ReturnRow) {
   if (delivery) refuse("A return with a reverse delivery cannot be canceled.");
   if (ret.exchangeTotalMinor || lines.some(({ exchange }) => exchange)) refuse("A return with exchange items cannot be canceled.");
 
-  // Direct line refunds apply to pre-existing ordinary returns, oldest first.
-  // An earlier refund of a different unit does not block this return.
-  for (const { line, exchange } of priorReturns) {
-    const refunded = refundedUnitsByLine.get(line.orderLineId) ?? 0;
-    if (exchange || !refunded) continue;
-    if (line.returnId === ret.id) refuse("This return has already been refunded.");
-    refundedUnitsByLine.set(line.orderLineId, Math.max(0, refunded - line.quantity));
-  }
+  const refunded = directRefundedUnits(history);
+  if (lines.some(({ line }) => refunded.has(line.id))) refuse("This return has already been refunded.");
   const claims = await returnRefundClaims(tx, orgId, order.id);
   if (claims.some((claim) => claim.returnId === ret.id)) refuse("This return already has a refund request.");
   if (order.financialStatus === "refunded" || (order.capturedMinor > 0n && await refundableOrderBalance(tx, order) <= 0n)) {
@@ -1274,6 +1310,11 @@ export async function transitionReturn(tx: Tx, orgId: string, id: string, action
     await checkCancelable(tx, lockedOrder, ret);
     return moved(tx, orgId, ret, "returns/cancel", { status: "canceled", closedAt: null });
   }
+  if (action === "cm.return.reopen") {
+    const [item] = await tx.select({ id: returnLines.id }).from(returnLines)
+      .where(and(eq(returnLines.orgId, orgId), eq(returnLines.returnId, ret.id), gt(returnLines.quantity, 0))).limit(1);
+    if (!item) throw new UserError(409, "All items have been removed from this return.", { field: "id", code: "INVALID_STATE" });
+  }
   return action === "cm.return.close"
     ? moved(tx, orgId, ret, "returns/close", { status: "closed", closedAt: new Date() })
     : moved(tx, orgId, ret, "returns/reopen", { status: "open", closedAt: null });
@@ -1281,7 +1322,7 @@ export async function transitionReturn(tx: Tx, orgId: string, id: string, action
 
 async function lockedLines(tx: Tx, orgId: string, ret: ReturnRow, items: ItemQuantity[]) {
   const rows = await tx.select().from(returnLines)
-    .where(and(eq(returnLines.orgId, orgId), eq(returnLines.returnId, ret.id), inArray(returnLines.id, items.map((i) => i.returnLineItemId)))).orderBy(asc(returnLines.id)).for("update");
+    .where(and(eq(returnLines.orgId, orgId), eq(returnLines.returnId, ret.id), gt(returnLines.quantity, 0), inArray(returnLines.id, items.map((i) => i.returnLineItemId)))).orderBy(asc(returnLines.id)).for("update");
   const byId = new Map(rows.map((r) => [r.id, r]));
   for (const item of items) if (!byId.has(item.returnLineItemId)) throw new UserError(404, `return line item ${item.returnLineItemId} is not on this return`);
   return byId;
@@ -1336,7 +1377,11 @@ function reserveLineCredit(left: { units: number; net: bigint; tax: bigint }, un
 
 /** The credit of a return line's received units: their share of what it reserved (valued, fillLegacyCredits, if written before credits were kept). */
 export function returnLineCredit(line: ReturnLineRow, units = line.receivedQuantity) {
-  return reserveLineCredit({ units: line.quantity, net: subtractMinor(line.creditMinor!, line.creditTaxMinor!), tax: line.creditTaxMinor! }, units);
+  // Reprice the retained prefix directly from the first reservation. Rounding
+  // the last partial credit again would change an already received unit's value.
+  const gross = line.originalCreditMinor ?? line.creditMinor!;
+  const tax = line.originalCreditTaxMinor ?? line.creditTaxMinor!;
+  return reserveLineCredit({ units: line.originalQuantity ?? line.quantity, net: subtractMinor(gross, tax), tax }, units);
 }
 
 /** The refund requests (governed `cm.payment.refund`) that reserve value on this return. A local close cannot establish whether Base returned the money. */

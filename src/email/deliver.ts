@@ -40,6 +40,7 @@ import { emailHash } from "../customer/privacy.ts";
 import { currentTotal } from "../orders/edit.ts";
 import { balanceAtTotal } from "../orders/edit-balance.ts";
 import { toMinor } from "../money/money.ts";
+import { lineInspections } from "../orders/state.ts";
 import { outstandingPackages } from "../returns/packages.ts";
 import { returnName, type returnPayload } from "../returns/store.ts";
 import { orderStatusLink, sha256 } from "../customer/crypto.ts";
@@ -244,23 +245,41 @@ async function composeStaff(db: Db, orgId: string, rendered: DeliveredRender): P
   return [...addresses].map(to => ({ ...finish(to, rendered), staff: true }));
 }
 
+// Approval and label events are immutable. A delayed notice can only ask the
+// customer to send goods the shop is still expecting.
+async function expectedItems(db: Db, orgId: string, orderId: string, returnId: string) {
+  const lines = await lineInspections(db, orgId, orderId);
+  const expected = new Map<string, number>();
+  for (const line of lines) {
+    if (line.returnId !== returnId) continue;
+    const quantity = line.expected - Math.max(line.received, line.quantity);
+    if (quantity > 0) expected.set(line.id, quantity);
+  }
+  if (!expected.size) throw new Skip("No outstanding return items");
+  return expected;
+}
+
 async function composeReturn(db: Db, row: Claimed, at: Delivery): Promise<Message[]> {
   const orgId = row.org_id;
   const event = row.payload as ReturnType<typeof returnPayload>;
   const { order, shopName } = await loadOrder(db, orgId, big(event.order_id));
-  const [canceled] = await db.select({ id: returns.id }).from(returns).where(and(
-    eq(returns.orgId, orgId), eq(returns.orderId, order.id), eq(returns.legacyId, big(event.id)), eq(returns.status, "canceled"),
+  const [current] = await db.select({ id: returns.id, status: returns.status }).from(returns).where(and(
+    eq(returns.orgId, orgId), eq(returns.orderId, order.id), eq(returns.legacyId, big(event.id)),
   ));
-  if (canceled) throw new Skip("Return was canceled");
+  if (!current || current.status === "canceled") throw new Skip("Return unavailable");
+  const shipping = row.topic === "returns/approve" && !event.exchange_line_items?.length;
+  if (shipping && current.status !== "open") throw new Skip("Return no longer open");
+  const expected = shipping ? await expectedItems(db, orgId, order.id, current.id) : null;
   const titles = await db.select({ id: orderLines.id, title: orderLines.productTitle }).from(orderLines)
     .where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
   const byId = new Map(titles.map(item => [item.id, item.title]));
   const addItems = event.exchange_line_items ?? [];
   const facts = {
     shopName, number: order.number, displayName: order.displayName, returnName: event.name,
-    lines: (event.return_line_items ?? []).map(item => ({
-      title: byId.get(item.line_item_id) ?? "", quantity: item.quantity, reason: item.return_reason,
-    })),
+    lines: (event.return_line_items ?? []).flatMap(item => {
+      const quantity = expected ? Math.min(item.quantity, expected.get(item.id) ?? 0) : item.quantity;
+      return quantity ? [{ title: byId.get(item.line_item_id) ?? "", quantity, reason: item.return_reason }] : [];
+    }),
     addItems, declineReason: event.decline?.reason, declineNote: event.decline?.note,
   };
   const context = { ...at, customer: await orderCustomer(db, orgId, order) };
@@ -311,8 +330,9 @@ async function composeMessages(db: Db, deps: EmailDeps, row: Claimed, now: Date)
         .innerJoin(orders, and(eq(orders.orgId, shippingLabels.orgId), eq(orders.id, shippingLabels.orderId)))
         .innerJoin(returns, and(eq(returns.orgId, shippingLabels.orgId), eq(returns.id, shippingLabels.returnId), eq(returns.orderId, orders.id)))
         .where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.id, text(payload.id)),
-          eq(shippingLabels.direction, "return"), eq(shippingLabels.status, "purchased")));
-      if (!record?.order.email || !record.label.labelUrl) throw new Skip("return label or recipient unavailable");
+          eq(shippingLabels.direction, "return"), eq(shippingLabels.status, "purchased"), eq(returns.status, "open")));
+      if (!record?.order.email || !record.label.labelUrl || !record.label.returnId || record.order.cancelledAt) throw new Skip("return label or recipient unavailable");
+      await expectedItems(db, orgId, record.order.id, record.label.returnId);
       const { label, order } = record;
       return [finish(record.order.email, await renderReturnEventNotification(db, orgId, {
         handle: "return_label_created", number: order.number, displayName: order.displayName,

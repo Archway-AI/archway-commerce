@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { claimsReturnedUnits } from "../returns/claims.ts";
+import { claimedReturnLine } from "../returns/claims.ts";
 import type { Queryable } from "../db/client.ts";
 import { sumMinor } from "../money/paid-units.ts";
 import { govRequests, refundLines, refundPlans, refunds, returnExchangeLines, returnLines, returns } from "../db/schema.ts";
@@ -18,7 +18,7 @@ export async function activeReturnLines(db: Queryable, orgId: string, orderId: s
     and ${returnExchangeLines.returnId} = ${returnLines.returnId})`;
   return db.select({ line: returnLines, createdAt: returns.createdAt, exchange }).from(returnLines)
     .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
-    .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId), claimsReturnedUnits, exchangesOnly ? exchange : undefined))
+    .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId), claimedReturnLine, exchangesOnly ? exchange : undefined))
     .orderBy(asc(returns.createdAt), asc(returnLines.id));
 }
 

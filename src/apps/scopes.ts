@@ -242,7 +242,10 @@ const TOPIC_NEEDS: Record<string, readonly string[] | null> = {
 };
 /** Topics whose payload carries a customer's personal data (email, address, phone). Subscribing needs read_customers as well, since Archway does not strip fields per scope. */
 const PERSONAL_DATA_TOPICS = new Set(["orders", "checkouts", "fulfillments", "fulfillment_orders", "draft_orders", "refunds", "returns", "reverse_deliveries"]);
-export const topicAlso = (topic: string): readonly string[] => (PERSONAL_DATA_TOPICS.has(topic.split("/")[0]) ? ["read_customers"] : []);
+export function topicAlso(topic: string): readonly string[] {
+  if (topic === "returns/update") return []; // Only resource IDs and quantity deltas are delivered.
+  return PERSONAL_DATA_TOPICS.has(topic.split("/")[0]) ? ["read_customers"] : [];
+}
 export function topicNeeds(topic: string): readonly string[] | null {
   // The compliance webhooks are an app's configuration (apps.compliance_urls), not subscriptions it makes.
   if (topic === "customers/data_request" || topic === "customers/redact" || topic === "shop/redact") return null;

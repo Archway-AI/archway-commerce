@@ -98,7 +98,10 @@ export function assertMatchesSample(topic: string, body: Json, allow: Allow = {}
 }
 
 /** Open a real return against the first available shipment so the privacy and delivery tests use the same warehouse flow. */
-export async function openReverseFulfillment(app: OrderWorld["app"], token: string, orderId: string, quantity: number) {
+export async function openReverseFulfillment(
+  app: OrderWorld["app"], token: string, orderId: string, quantity: number,
+  fees?: { restockingPercent: number; shipping: string },
+) {
   const graphql = async (query: string, variables: Record<string, unknown>) => {
     const result = await app.request("/admin/api/2026-10/graphql.json", {
       method: "POST", headers: { "x-shopify-access-token": token, "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
@@ -109,12 +112,24 @@ export async function openReverseFulfillment(app: OrderWorld["app"], token: stri
     return body.data;
   };
   const available = await graphql(`query($id: ID!) {
-    returnableFulfillments(orderId: $id, first: 1) { nodes { returnableFulfillmentLineItems(first: 1) { nodes { fulfillmentLineItem { id } } } } }
+    returnableFulfillments(orderId: $id, first: 1) { nodes { returnableFulfillmentLineItems(first: 5) { nodes { quantity fulfillmentLineItem { id } } } } }
   }`, { id: orderId });
-  const fulfillmentLineItemId = available.returnableFulfillments.nodes[0].returnableFulfillmentLineItems.nodes[0].fulfillmentLineItem.id;
+  const source = available.returnableFulfillments.nodes[0].returnableFulfillmentLineItems.nodes.find((line: { quantity: number }) => line.quantity >= quantity);
+  assert.ok(source, "a shipment line must cover the requested quantity");
   const { returnCreate } = await graphql(`mutation($input: ReturnInput!) {
-    returnCreate(returnInput: $input) { return { id reverseFulfillmentOrders(first: 1) { nodes { id lineItems(first: 1) { nodes { id } } } } } userErrors { message } }
-  }`, { input: { orderId, returnLineItems: [{ fulfillmentLineItemId, quantity, returnReasonNote: "Keep this note private" }] } });
+    returnCreate(returnInput: $input) {
+      return {
+        id returnShippingFees { id } returnLineItems(first: 1) { nodes { id ... on ReturnLineItem { restockingFee { id } } } }
+        reverseFulfillmentOrders(first: 1) { nodes { id lineItems(first: 1) { nodes { id } } } }
+      }
+      userErrors { message }
+    }
+  }`, { input: {
+    orderId,
+    returnLineItems: [{ fulfillmentLineItemId: source.fulfillmentLineItem.id, quantity, returnReasonNote: "Keep this note private",
+      restockingFee: fees ? { percentage: fees.restockingPercent } : undefined }],
+    returnShippingFee: fees ? { amount: { amount: fees.shipping, currencyCode: "CAD" } } : undefined,
+  } });
   assert.deepEqual(returnCreate.userErrors, []);
   const [reverse] = returnCreate.return.reverseFulfillmentOrders.nodes;
   const lineId = reverse.lineItems.nodes[0].id;
@@ -134,5 +149,17 @@ export async function openReverseFulfillment(app: OrderWorld["app"], token: stri
     assert.deepEqual(reverseDeliveryCreateWithShipping.userErrors, []);
     return reverseDeliveryCreateWithShipping.reverseDelivery;
   };
-  return { returnId: returnCreate.return.id as string, reverseId: reverse.id as string, lineId: lineId as string, dispose, ship, graphql };
+  const [first] = returnCreate.return.returnLineItems.nodes;
+  const remove = async (units: number) => {
+    const { removeFromReturn } = await graphql(`mutation($id: ID!, $items: [ReturnLineItemRemoveFromReturnInput!]!) {
+      removeFromReturn(returnId: $id, returnLineItems: $items) { return { totalQuantity } userErrors { message } }
+    }`, { id: returnCreate.return.id, items: [{ returnLineItemId: first.id, quantity: units }] });
+    assert.deepEqual(removeFromReturn.userErrors, []);
+    return removeFromReturn.return.totalQuantity;
+  };
+  return {
+    returnId: returnCreate.return.id as string, returnLineId: first.id as string,
+    restockingFeeId: first.restockingFee?.id, shippingFeeId: returnCreate.return.returnShippingFees[0]?.id,
+    reverseId: reverse.id as string, lineId: lineId as string, dispose, ship, remove, graphql,
+  };
 }

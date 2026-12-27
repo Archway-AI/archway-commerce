@@ -8,7 +8,7 @@ import type { MoneySnapshot } from "../returns/process.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { adminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
-import { visibleReturn } from "./returns.ts";
+import { visibleReturn, withReturnReceipt } from "./returns.ts";
 import { reverseDeliveryNode } from "./reverse.ts";
 
 type Shipping = {
@@ -90,14 +90,9 @@ async function changeDelivery(ctx: AdminGraphqlCtx, args: Create | Update) {
     const ran = await runGoverned(ctx, action, plan, { field, allowedCodes: codes });
     if (!ran.ok) return { reverseDelivery: null, userErrors: ran.userErrors };
     ctx.memo.clear();
-    const { delivery, deliveries, money, dispositions, return: saved } = shownBody(ran.result) as Receipt;
-    const row = { ...ret, status: "open" as const, closedAt: null };
-    const returnReceipt = {
-      row, deliveries, money, dispositions, requestId: ran.request.id, asOf: ran.request.firstRunAt ?? new Date(saved.updatedAt),
-      received: new Map(saved.returnLineItems.map(line => [line.id, line.processedQuantity])),
-      restocked: new Map(saved.returnLineItems.map(line => [line.id, line.restockedQuantity])),
-    };
-    return { reverseDelivery: reverseDeliveryNode({ ...ctx, memo: new Map(), returnReceipt }, order, row, delivery), userErrors: [] };
+    const saved = shownBody(ran.result) as Receipt;
+    const resultCtx = withReturnReceipt(ctx, ret, ran.request, saved);
+    return { reverseDelivery: await reverseDeliveryNode(resultCtx, order, resultCtx.returnReceipt.row, saved.delivery.id), userErrors: [] };
   } catch (error) {
     const userErrors = mapWriteError(error, field, codes);
     if (!userErrors) throw error;

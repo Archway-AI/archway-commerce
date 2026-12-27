@@ -458,6 +458,11 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.return.decline": E("Decline a requested return.", "POST", "/returns/{returnId}/decline", obj({ id: uuid, declineReason: { type: "string", enum: ["final_sale", "return_period_ended", "other"] }, declineNote: { type: ["string", "null"] } }, ["id", "declineReason"])),
   "cm.return.receive": E("Record the returned goods that arrived.", "POST", "/returns/{returnId}/receive", obj({ id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: int() })) })),
   "cm.return.restock": E("Put received goods back on hand at a location.", "POST", "/returns/{returnId}/restock", obj({ id: uuid, expectedVersion: version, returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: int() })), locationId: uuid }, ["id", "expectedVersion", "returnLineItems"])),
+  "cm.return.remove": E("Remove unprocessed units from an open return.", "POST", "/admin/api/2026-10/graphql.json", obj({
+    id: uuid, expectedVersion: version,
+    returnLineItems: arr(obj({ returnLineItemId: uuid, quantity: { type: "integer", minimum: 1 } })),
+    exchangeLineItems: arr(obj({ exchangeLineItemId: uuid, quantity: { type: "integer", minimum: 1 } })),
+  })),
   "cm.return.process": E("Process returned quantities with optional inventory dispositions.", "POST", "/admin/api/2026-10/graphql.json", processReturn),
   "cm.return.dispose": E("Record dispositions against reverse fulfillment lines.", "POST", "/admin/api/2026-10/graphql.json", obj({
     id: uuid, expectedVersion: version, dispositions: returnDispositions,

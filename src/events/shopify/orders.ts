@@ -74,7 +74,7 @@ const restMoney = ({ amount, currencyCode }: { amount: string; currencyCode: str
 const restMoneySet = ({ shopMoney, presentmentMoney }: ReturnType<OrderMoney>): MoneySet =>
   ({ shop_money: restMoney(shopMoney), presentment_money: restMoney(presentmentMoney) });
 
-const orderMoneySet = (order: OrderRow): OrderMoneySet => {
+export const orderMoneySet = (order: OrderRow): OrderMoneySet => {
   const money = orderMoney(order);
   return (minor, shopMinor) => restMoneySet(money(minor, shopMinor));
 };

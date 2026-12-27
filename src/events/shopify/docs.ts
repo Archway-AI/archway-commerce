@@ -132,6 +132,8 @@ export function renderWebhookDoc(): string {
     "",
     "The `reverse_deliveries/attach_deliverable` webhook contains the label and tracking information at the time of each write. A retry keeps those values even after a later update. App subscriptions require `read_returns` and `read_customers` because the links may identify the customer. Subscriptions that exclude personal data receive nulls for the tracking number, tracking URL and label URL.",
     "",
+    "The `returns/update` webhook lists the units removed in a single operation. Each `delta` is positive. Archway identifies changed or removed fees by `admin_graphql_api_id`. Shopify’s published sample leaves both fee lists empty, so the shape of a nonempty fee entry remains unverified. An app can subscribe with `read_returns` alone.",
+    "",
     "The `returns/process` body uses Archway’s return record. It includes processed and restocked quantities for each return line.",
     "",
     "## The 234 topics",

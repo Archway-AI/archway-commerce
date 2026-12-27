@@ -10,7 +10,7 @@ export const returnFields = {
   ],
   Mutation: [
     "returnRequest", "returnCreate", "returnApproveRequest", "returnDeclineRequest", "returnCancel", "returnClose", "returnReopen",
-    "returnProcess", "reverseFulfillmentOrderDispose", "reverseDeliveryCreateWithShipping", "reverseDeliveryShippingUpdate",
+    "removeFromReturn", "returnProcess", "reverseFulfillmentOrderDispose", "reverseDeliveryCreateWithShipping", "reverseDeliveryShippingUpdate",
   ],
   Order: ["returns"],
   ReturnPolicyProfile: ["id", "name", "default", "createdAt", "updatedAt", "returnRules"],
@@ -42,6 +42,8 @@ export const returnFields = {
 } as const;
 
 export const returnInputs: Record<string, readonly string[]> = {
+  ReturnLineItemRemoveFromReturnInput: ["returnLineItemId", "quantity"],
+  ExchangeLineItemRemoveFromReturnInput: ["exchangeLineItemId", "quantity"],
   ReturnProcessInput: [
     "returnId", "returnLineItems", "exchangeLineItems", "refundDuties", "refundShipping",
     "tipLineId", "note", "notifyCustomer", "financialTransfer",

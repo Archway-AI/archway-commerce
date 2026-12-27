@@ -4,6 +4,8 @@
 // A refund is its own request, `cm.payment.refund`, which names the return in its parameters.
 import { lockOrder } from "../orders/common.ts";
 import { moneySnapshot, processReturn, stampReturnReceipt, type ProcessPlan } from "./process.ts";
+import { relatedReturns } from "./history.ts";
+import { removeFromReturn, type RemovePlan } from "./remove.ts";
 import { deliveriesOf, writeDelivery, type DeliveryPlan } from "./delivery.ts";
 import { disposeReturn, dispositionsOf, restockReturn, type DispositionInput } from "./reverse.ts";
 import { WriteError } from "../admin/input.ts";
@@ -35,6 +37,11 @@ export type ReturnExecutorDeps = {
 
 const defaultPay: CompletePayment = { publicUrl: "http://127.0.0.1:4318", storefrontUrl: "http://127.0.0.1:3000", tag: { env: "local", host: "127.0.0.1:4318" } };
 
+async function orderSnapshot(tx: Tx, orgId: string, saved: { id: string; order: { id: string } }) {
+  const order = await lockOrder(tx, orgId, saved.order.id);
+  return { money: moneySnapshot(order), related: await relatedReturns(tx, orgId, order.id, saved.id) };
+}
+
 export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, email?: EmailDeps): Executors {
   // Snapshot the order when the return starts or is decided, before later
   // inspections and refunds can change a replay's nested order history.
@@ -43,7 +50,7 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
       if (status === 200) await lockOrder(tx, org, (await loadReturn(tx, org, text(p, "id"))).orderId);
       const result = await run(tx, org, p, requester.display);
       await stampReturnReceipt(tx, org, requestId);
-      return { ...result, money: moneySnapshot(await lockOrder(tx, org, result.return.order.id)) };
+      return { ...result, ...await orderSnapshot(tx, org, result.return) };
     });
 
   const transition = (action: ReturnTransition): Executor => (ctx, p) =>
@@ -51,7 +58,7 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
       const result = await transitionReturn(tx, org, text(p, "id"), action, version(p), ctx.requester.app);
       await stampReturnReceipt(tx, org, requestId);
       return {
-        ...result, money: moneySnapshot(await lockOrder(tx, org, result.return.order.id)),
+        ...result, ...await orderSnapshot(tx, org, result.return),
         dispositions: await dispositionsOf(tx, org, result.return.id),
         deliveries: await deliveriesOf(tx, org, result.return.id),
       };
@@ -63,13 +70,17 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
       if ((operation === "create") !== (plan.deliveryId === null)) throw new WriteError(400, "Invalid reverse delivery operation.");
       const saved = await writeDelivery(tx, org, plan, requestId, ctx.requester.app);
       await stampReturnReceipt(tx, org, requestId);
-      return { ...saved, money: moneySnapshot(await lockOrder(tx, org, saved.return.order.id)) };
+      return { ...saved, ...await orderSnapshot(tx, org, saved.return) };
     })(ctx, p);
     if (email && p.notifyCustomer === true) void deliverEmailsInBackground(ctx.db, email);
     return result;
   };
 
   const executors: Executors = {
+    "cm.return.remove": (ctx, p) => write(200, async (tx, org, params, requestId) => {
+      const saved = await removeFromReturn(tx, org, params as RemovePlan, requestId, ctx.requester.app);
+      return { ...saved, ...await orderSnapshot(tx, org, saved.return) };
+    })(ctx, p),
     "cm.return.delivery_create": delivery("create"),
     "cm.return.delivery_update": delivery("update"),
     "cm.return.request": initial(201, (tx, org, p, by) => requestReturn(tx, org, checkedRequestPlan(p.plan), by)),
@@ -82,8 +93,10 @@ export function returnExecutors(write: Write, deps: ReturnExecutorDeps = {}, ema
       return result;
     },
     "cm.return.restock": write(200, (tx, org, p, requestId) => restockReturn(tx, org, text(p, "id"), version(p), parseItems(p.returnLineItems), (p.locationId ?? null) as string | null, requestId)),
-    "cm.return.dispose": (ctx, p) => write(200, (tx, org, _params, requestId) =>
-      disposeReturn(tx, org, text(p, "id"), version(p), p.dispositions as DispositionInput[], requestId, ctx.requester.app))(ctx, p),
+    "cm.return.dispose": (ctx, p) => write(200, async (tx, org, _params, requestId) => {
+      const saved = await disposeReturn(tx, org, text(p, "id"), version(p), p.dispositions as DispositionInput[], requestId, ctx.requester.app);
+      return { ...saved, ...await orderSnapshot(tx, org, saved.return) };
+    })(ctx, p),
     "cm.return.process": (ctx, p) => write(200, async (tx, org, _params, requestId) => ({
       processedReturn: await processReturn(tx, org, p as ProcessPlan, requestId, ctx.requester.app),
     }))(ctx, p),

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { createAdminApiClient } from "@shopify/admin-api-client";
+import { returnClient } from "./return-test-support.ts";
 import { createApp, installApp } from "../apps/store.ts";
 import { withTx } from "../db/client.ts";
 import { gid } from "../format.ts";
@@ -9,7 +9,7 @@ import { createKey } from "../governance/keys.ts";
 import { ADMIN_TOKEN, orderWorld, type Json, type OrderWorld } from "../orders/test-support.ts";
 
 const reverse = `id totalQuantity dispositions { id type quantity location { id } }`;
-const selection = `id status returnLineItems(first:5) { nodes { id processedQuantity processableQuantity unprocessedQuantity } }
+const selection = `id status closedAt returnLineItems(first:5) { nodes { id processedQuantity processableQuantity unprocessedQuantity } }
   reverseFulfillmentOrders(first:5) { nodes { id status lineItems(first:5) { nodes { ${reverse} } } } }
   order { updatedAt displayFinancialStatus currentTotalPriceSet { shopMoney { amount } } totalRefundedSet { shopMoney { amount } } refunds(first:5) { id } transactions(first:5) { id } }
   refunds(first:5) { nodes { id totalRefundedSet { shopMoney { amount currencyCode } } } }
@@ -40,21 +40,7 @@ describe("Admin return processing", () => {
   });
   after(async () => { await w.done(); });
 
-  async function gql(query: string, variables: Json, key?: string, token = ADMIN_TOKEN, hold = false) {
-    const client = createAdminApiClient({
-      storeDomain: "archway-test.myshopify.com", accessToken: token, apiVersion: "2026-10",
-      customFetchApi: async (url, init) => {
-        const headers = new Headers(init?.headers);
-        if (key) headers.set("idempotency-key", key);
-        if (hold) headers.set("x-archway-approval", "required");
-        return w.app.request(new URL(url.toString()).pathname, { ...init, headers });
-      },
-    });
-    const result = await client.request<Json>(query, { variables });
-    assert.equal(result.errors, undefined, JSON.stringify(result.errors));
-    return result.data!;
-  }
-
+  const gql = returnClient(() => w);
   const read = async (id: string) => (await gql(`query($id:ID!) { return(id:$id) { ${selection} } }`, { id })).return;
   async function open(quantity = 2) {
     const order = await w.place([{ variant: w.shop.A, quantity }]);
@@ -95,6 +81,9 @@ describe("Admin return processing", () => {
     const saved = await first();
     assert.deepEqual(saved.userErrors, []);
     assert.equal(saved.return.returnLineItems.nodes[0].processableQuantity, 2);
+    const over = (await gql(dispose, { items: [{ ...restock, quantity: 3 }] }, "warehouse-extra")).reverseFulfillmentOrderDispose;
+    assert.deepEqual(over.userErrors[0].field, ["dispositionInputs", "0", "quantity"]);
+    assert.equal(over.userErrors[0].code, "INVALID");
     const batch = { ...input, returnLineItems: [{ id, quantity: 2, dispositions: [
       restock, { ...restock, locationId: null, dispositionType: "NOT_RESTOCKED" },
     ] }] };
@@ -102,16 +91,40 @@ describe("Admin return processing", () => {
     assert.deepEqual(last.userErrors, []);
     assert.equal(last.return.returnLineItems.nodes[0].processedQuantity, 3);
     assert.equal(last.return.reverseFulfillmentOrders.nodes[0].status, "CLOSED");
+    assert.equal(last.return.status, "CLOSED");
+    assert.ok(last.return.closedAt);
+    assert.deepEqual((await gql(process, { input: batch }, "process-last")).returnProcess, last);
+    assert.equal((await w.events("returns/close")).filter(e => e.admin_graphql_api_id === current.id).length, 1);
     assert.deepEqual(await disposed(), receipt);
     assert.deepEqual(await first(), saved);
     assert.ok((await gql(process, { input: batch }, "process-first")).returnProcess.userErrors.length);
-    const over = (await gql(dispose, { items: [restock] }, "warehouse-extra")).reverseFulfillmentOrderDispose;
-    assert.deepEqual(over.userErrors[0].field, ["dispositionInputs", "0", "quantity"]);
-    assert.equal(over.userErrors[0].code, "INVALID");
+    const closed = (await gql(dispose, { items: [restock] }, "warehouse-closed")).reverseFulfillmentOrderDispose;
+    assert.equal(closed.userErrors[0].code, "INVALID_STATE");
     assert.deepEqual(await read(current.id), last.return);
     assert.equal((await w.level(w.shop.A.id)).on_hand, before.on_hand + 2);
     assert.equal((await w.events("reverse_fulfillment_orders/dispose")).length, events + 2);
     assert.equal((await w.events("returns/process")).filter(e => e.admin_graphql_api_id === current.id).length, 2);
+  });
+
+  test("a receipt without a final stock decision stays open", async () => {
+    for (const pending of [false, true]) {
+      const { current, id, input, restock } = await open(1);
+      const dispositions = pending ? [{ ...restock, dispositionType: "PROCESSING_REQUIRED", locationId: null }] : [];
+      const result = (await gql(process, { input: { ...input, returnLineItems: [{ id, quantity: 1, dispositions }] } },
+        "await-inspection-" + current.id)).returnProcess;
+      assert.deepEqual(result.userErrors, []);
+      assert.equal(result.return.status, "OPEN");
+      assert.equal(result.return.closedAt, null);
+      assert.equal(result.return.reverseFulfillmentOrders.nodes[0].status, "OPEN");
+      assert.equal((await w.events("returns/close")).some(e => e.admin_graphql_api_id === current.id), false);
+      const before = await w.level(w.shop.A.id);
+      const inspect = async () => (await gql(dispose, { items: [restock] }, "final-" + current.id)).reverseFulfillmentOrderDispose;
+      const resolved = await inspect();
+      assert.deepEqual(resolved.userErrors, []);
+      assert.deepEqual(await inspect(), resolved);
+      assert.equal((await w.level(w.shop.A.id)).on_hand, before.on_hand + 1);
+      assert.equal((await read(current.id)).reverseFulfillmentOrders.nodes[0].status, "CLOSED");
+    }
   });
 
   test("an original-payment refund commits receipt, inventory and the linked financial result once", async () => {
@@ -133,6 +146,8 @@ describe("Admin return processing", () => {
     const next = (await gql(process, { input: request }, "process-second")).returnProcess;
     assert.deepEqual(next.userErrors, []);
     assert.equal(next.return.refunds.nodes.length, 2);
+    assert.equal(next.return.status, "CLOSED");
+    assert.ok(next.return.closedAt);
     assert.deepEqual(await settle(), first);
     assert.equal((await w.level(w.shop.A.id)).on_hand, before.on_hand + 2);
     assert.deepEqual(await read(current.id), next.return);

@@ -12,7 +12,7 @@ import type { AdminGraphqlCtx } from "./context.ts";
 import { adminGid, parseMoneyToMinor, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
 import { findLocationByGid } from "./queries.ts";
-import { returnNode, visibleReturn } from "./returns.ts";
+import { returnNode, visibleReturn, withReturnReceipt } from "./returns.ts";
 import { reverseLinesForReceipt } from "./reverse.ts";
 
 type Disposition = {
@@ -84,7 +84,8 @@ export async function reverseFulfillmentOrderDispose(_: unknown, args: { disposi
     ctx.memo.clear();
     const saved = shownBody(ran.result) as Awaited<ReturnType<typeof disposeReturn>>;
     const ids = [...new Set(dispositions.map(item => item.returnLineItemId))];
-    const nodes = await reverseLinesForReceipt(ctx, order, ret, ids, saved.dispositions);
+    const resultCtx = withReturnReceipt(ctx, ret, ran.request, saved);
+    const nodes = await reverseLinesForReceipt(resultCtx, order, resultCtx.returnReceipt.row, ids, saved.dispositions);
     return { reverseFulfillmentOrderLineItems: nodes, userErrors: [] };
   } catch (error) {
     const userErrors = mapWriteError(error, field, codes);
@@ -167,14 +168,8 @@ export async function returnProcess(_: unknown, { input }: { input: ProcessInput
     if (!ran.ok) return { return: null, userErrors: ran.userErrors };
     ctx.memo.clear();
     const { processedReturn: saved } = shownBody(ran.result) as { processedReturn: ProcessReceipt };
-    const row = { ...ret, status: "open" as const, closedAt: null };
-    const received = new Map(saved.returnLineItems.map(line => [line.id, line.processedQuantity]));
-    const restocked = new Map(saved.returnLineItems.map(line => [line.id, line.restockedQuantity]));
-    const returnReceipt = {
-      row, money: saved.money, received, restocked, deliveries: saved.deliveries, dispositions: saved.dispositions, requestId: ran.request.id,
-      asOf: ran.request.firstRunAt ?? new Date(saved.updatedAt),
-    };
-    return { return: returnNode({ ...ctx, memo: new Map(), returnReceipt }, order, row), userErrors: [] };
+    const resultCtx = withReturnReceipt(ctx, ret, ran.request, saved);
+    return { return: returnNode(resultCtx, order, resultCtx.returnReceipt.row), userErrors: [] };
   } catch (error) {
     if (error instanceof RefundError && error.userErrors?.length) {
       const userErrors = error.userErrors.map(issue => {

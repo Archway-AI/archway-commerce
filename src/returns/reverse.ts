@@ -15,11 +15,34 @@ import { lockOrder } from "../orders/common.ts";
 import type { LineState } from "../orders/state.ts";
 import {
   checkReturnAccess, loadReturn, presentReturn, queueReturnEvent, returnDetail, sameVersion, shippedReturnLines,
-  type ItemQuantity, type ReturnLineRow,
+  type ItemQuantity, type ReturnDetail, type ReturnLineRow,
 } from "./store.ts";
 
 export type DispositionInput = ItemQuantity & { dispositionType: ReturnDispositionType; locationId: string | null };
 export type Disposition = DispositionInput & { id: string; createdAt: string; deliveryLineId: string | null };
+
+// The stock counter also includes items restocked before disposition history
+// was recorded. Pending inspections have no final stock decision yet.
+export function dispositionComplete(line: ReturnLineRow, history: readonly Disposition[]) {
+  const other = history.reduce((n, item) =>
+    item.dispositionType === "NOT_RESTOCKED" || item.dispositionType === "MISSING" ? n + item.quantity : n, 0);
+  return line.restockedQuantity + other >= line.quantity;
+}
+
+// The receipt or final inspection has already advanced the version under
+// the return lock. Closing in that transaction is part of the same change.
+export async function closeIfFullyProcessed(tx: Tx, orgId: string, detail: ReturnDetail, dispositions: Disposition[]) {
+  if (detail.ret.status !== "open" || detail.exchangeLines.length || !detail.lines.length) return false;
+  const byLine = Map.groupBy(dispositions, item => item.returnLineItemId);
+  if (!detail.lines.every(line => line.receivedQuantity === line.quantity && dispositionComplete(line, byLine.get(line.id) ?? []))) {
+    return false;
+  }
+  const [closed] = await tx.update(returns).set({ status: "closed", closedAt: sql`now()` })
+    .where(and(eq(returns.orgId, orgId), eq(returns.id, detail.ret.id), eq(returns.status, "open"))).returning();
+  if (!closed) return false;
+  detail.ret = closed;
+  return true;
+}
 
 export class DispositionError extends UserError {
   readonly index: number;
@@ -43,7 +66,16 @@ export async function dispositionsOf(db: Queryable, orgId: string, returnId: str
     .innerJoin(returnLines, and(eq(returnLines.orgId, returnDispositions.orgId), eq(returnLines.id, returnDispositions.returnLineItemId)))
     .where(and(eq(returnDispositions.orgId, orgId), eq(returnLines.returnId, returnId)))
     .orderBy(asc(returnDispositions.createdAt), asc(returnDispositions.requestId), asc(returnDispositions.position));
-  return rows.map(({ disposition }) => presentDisposition(disposition));
+  // The log is append-only. Show only the still-undecided part of each
+  // inspection, preserving its ID and the earlier receipt's original counts.
+  const resolved = new Map<string, number>();
+  for (const { disposition: { resolvesDispositionId, quantity } } of rows) {
+    if (resolvesDispositionId) resolved.set(resolvesDispositionId, (resolved.get(resolvesDispositionId) ?? 0) + quantity);
+  }
+  return rows.flatMap(({ disposition }) => {
+    const quantity = disposition.quantity - (resolved.get(disposition.id) ?? 0);
+    return quantity > 0 ? [presentDisposition({ ...disposition, quantity })] : [];
+  });
 }
 
 // The ledger key also includes the variant and location. Preserve references used by earlier staff restocks.
@@ -95,7 +127,7 @@ async function restock(tx: Tx, orgId: string, states: Map<string, LineState>, re
 
 async function applyDispositions(
   tx: Tx, orgId: string, id: string, expected: number, inputs: DispositionInput[], requestId: string,
-  source: "staff" | "reverse", app?: Actor["app"],
+  source: "staff" | "reverse" | "process", app?: Actor["app"],
 ) {
   const peek = await loadReturn(tx, orgId, id);
   const order = await lockOrder(tx, orgId, peek.orderId);
@@ -114,8 +146,17 @@ async function applyDispositions(
   // The counter includes earlier staff restocks for which no precise
   // disposition time or location was recorded. Count those units only once.
   const remaining = new Map(lines.map(line => [line.id, line.quantity - line.restockedQuantity]));
+  // A fresh receipt has its own units. Only a separate warehouse or reverse
+  // disposition can finish earlier inspections, oldest first.
+  const pending = new Map<string, { rows: Disposition[]; index: number; quantity: number }>();
   for (const row of previous) {
     if (row.dispositionType !== "RESTOCKED") remaining.set(row.returnLineItemId, remaining.get(row.returnLineItemId)! - row.quantity);
+    if (row.dispositionType === "PROCESSING_REQUIRED" && source !== "process") {
+      const queue = pending.get(row.returnLineItemId) ?? { rows: [], index: 0, quantity: 0 };
+      queue.rows.push(row);
+      queue.quantity += row.quantity;
+      pending.set(row.returnLineItemId, queue);
+    }
   }
   const groups = new Map<string, string>();
   for (const line of lines) {
@@ -133,7 +174,7 @@ async function applyDispositions(
   for (const [position, row] of inputs.entries()) {
     const { returnLineItemId, dispositionType, quantity, locationId } = row;
     const line = byId.get(returnLineItemId);
-    if (!line || (!line.fulfillmentId && source === "reverse")) {
+    if (!line?.quantity || (!line.fulfillmentId && source !== "staff")) {
       throw new DispositionError(position, "returnLineItemId", "Reverse fulfillment order line item not found.", "NOT_FOUND");
     }
     if (line.fulfillmentId && (shipped.get(`${line.fulfillmentId}:${line.orderLineId}`) ?? 0) < line.quantity) {
@@ -150,7 +191,10 @@ async function applyDispositions(
     const own = pool.get(key) ?? 0;
     const available = free.get(line.orderLineId) ?? 0;
     const lineLeft = remaining.get(line.id)!;
-    const left = Math.min(lineLeft, Math.max(0, available + own));
+    const queue = dispositionType === "PROCESSING_REQUIRED" ? undefined : pending.get(line.id);
+    const resolving = Math.min(quantity, queue?.quantity ?? 0);
+    const fresh = quantity - resolving;
+    const left = (queue?.quantity ?? 0) + Math.min(lineLeft, Math.max(0, available + own));
     if (source === "staff" && line.restockedQuantity + quantity > line.receivedQuantity) {
       throw new UserError(409, `only ${Math.max(0, line.receivedQuantity - line.restockedQuantity)} more of this line can be restocked (${line.receivedQuantity} received, ${line.restockedQuantity} already restocked)`);
     }
@@ -158,9 +202,9 @@ async function applyDispositions(
       if (source === "staff") throw new UserError(409, `only ${left} more of this line can be restocked`);
       throw new DispositionError(position, "quantity", `Quantity must be positive and cannot exceed the remaining quantity of ${left}.`);
     }
-    remaining.set(line.id, lineLeft - quantity);
-    pool.set(key, Math.max(0, own - quantity));
-    free.set(line.orderLineId, available - Math.max(0, quantity - own));
+    remaining.set(line.id, lineLeft - fresh);
+    pool.set(key, Math.max(0, own - fresh));
+    free.set(line.orderLineId, available - Math.max(0, fresh - own));
     if (locationId !== null && !active.has(locationId)) throw new DispositionError(position, "locationId", "Location not found.", "NOT_FOUND");
     if (dispositionType === "RESTOCKED") {
       if (!locationId) throw new DispositionError(position, "locationId", "A restock location is required.", "BLANK");
@@ -168,14 +212,26 @@ async function applyDispositions(
       restocks.set(key, { line, locationId, quantity: (restocks.get(key)?.quantity ?? 0) + quantity });
     }
     if (line.fulfillmentId) {
-      const append = (deliveryLineId: string | null, units: number) => records.push({
-        orgId, id: randomUUIDv7(), requestId, position: records.length, returnLineItemId, deliveryLineId,
+      const append = (deliveryLineId: string | null, units: number, resolvesDispositionId: string | null = null) => records.push({
+        orgId, id: randomUUIDv7(), requestId, position: records.length, returnLineItemId, deliveryLineId, resolvesDispositionId,
         quantity: units, dispositionType, locationId,
       });
+      if (queue) {
+        queue.quantity -= resolving;
+        let needed = resolving;
+        while (needed > 0) {
+          const inspection = queue.rows[queue.index];
+          const units = Math.min(needed, inspection.quantity);
+          append(inspection.deliveryLineId, units, inspection.id);
+          inspection.quantity -= units;
+          needed -= units;
+          if (!inspection.quantity) queue.index++;
+        }
+      }
       // Inspections are FIFO within a return line. Units received before
       // a package was created occupy the gaps between its numbered units.
       let cursor = line.quantity - lineLeft;
-      const end = cursor + quantity;
+      const end = cursor + fresh;
       for (const item of parcels) {
         if (cursor >= end || item.unitOffset >= end) break;
         if (item.endOffset <= cursor) continue;
@@ -199,7 +255,15 @@ async function applyDispositions(
     .where(and(eq(returns.orgId, orgId), eq(returns.id, ret.id)));
   const detail = await returnDetail(tx, orgId, id);
   if (restocks.size) await queueReturnEvent(tx, orgId, "returns/restock", detail);
-  return { return: presentReturn(detail), dispositions: [...previous, ...current] };
+  const dispositions = previous.filter(row => row.quantity > 0).concat(current);
+  if (added.some(row => row.resolvesDispositionId) && await closeIfFullyProcessed(tx, orgId, detail, dispositions)) {
+    await queueReturnEvent(tx, orgId, "returns/close", detail, false);
+  }
+  return { return: presentReturn(detail), dispositions };
+}
+
+export function disposeReceivedItems(tx: Tx, orgId: string, id: string, expected: number, inputs: DispositionInput[], requestId: string) {
+  return applyDispositions(tx, orgId, id, expected, inputs, requestId, "process");
 }
 
 export function disposeReturn(

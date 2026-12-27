@@ -18,6 +18,8 @@ import { loadShopSettings } from "../../shop/settings.ts";
 import { shopIdOf } from "../../shop/domain.ts";
 import type { ReverseDeliveryPayload } from "../reverse-delivery.ts";
 import type { ReverseDispositionPayload } from "../reverse-disposition.ts";
+import type { ReturnUpdatePayload } from "../return-update.ts";
+import { orderMoneySet } from "./orders.ts";
 import { ResourceGone, registerRenderers } from "./render.ts";
 import type { RenderContext, Renderer } from "./render.ts";
 
@@ -289,18 +291,39 @@ const returnHead = (ret: typeof returns.$inferSelect, order: typeof orders.$infe
 /** returns/request and returns/approve: the return with its lines, in Shopify's REST shape. */
 const returnWhole = (status: "requested" | "open"): Renderer => async (ctx, payload) => {
   const { ret, order } = await readReturn(ctx, payload);
-  const lines = await ctx.db.select().from(returnLines).where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id));
+  // Notes come from the live rows so erasure still takes effect. Quantities and fees are fixed at the event.
+  const rows = await ctx.db.select().from(returnLines).where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.returnId, ret.id))).orderBy(asc(returnLines.id));
+  const snapshot = payload.return_line_items as { id: string; quantity: number }[] | undefined;
+  const quantities = new Map(snapshot?.map(line => [line.id, line.quantity]));
+  const lines = rows.map(line => ({ ...line, quantity: snapshot ? quantities.get(line.id) ?? 0 : line.quantity })).filter(line => line.quantity > 0);
+  const fee = typeof payload.return_shipping_fee_minor === "string" ? BigInt(payload.return_shipping_fee_minor) : ret.returnShippingFeeMinor;
   return {
     ...returnHead(ret, order, status),
     total_return_line_items: lines.reduce((sum, l) => sum + l.quantity, 0),
     name: returnName(order, ret),
     return_line_items: lines.map((l) => ({
-      id: exactDerivedId(l.id), admin_graphql_api_id: gid("ReturnLineItem", exactDerivedId(l.id)), quantity: l.quantity, return_reason: l.reason, customer_note: l.customerNote,
+      id: exactDerivedId(l.id), admin_graphql_api_id: gid("ReturnLineItem", l.id), quantity: l.quantity, return_reason: l.reason, customer_note: l.customerNote,
       line_item: { id: exactDerivedId(l.orderLineId), admin_graphql_api_id: gid("LineItem", exactDerivedId(l.orderLineId)) },
     })),
-    // Archway has no return shipping fees and no exchanges.
-    return_shipping_fees: [], exchange_line_items: [], total_exchange_line_items: 0,
+    return_shipping_fees: fee > 0n ? [{
+      id: exactDerivedId(ret.id), admin_graphql_api_id: gid("ReturnShippingFee", ret.id), price: orderMoneySet(order)(fee),
+    }] : [],
+    exchange_line_items: [], total_exchange_line_items: 0,
     requested_at: ret.requestedAt.toISOString(),
+  };
+};
+
+const returnUpdated: Renderer = async (_ctx, payload) => {
+  const change = payload as ReturnUpdatePayload;
+  const reference = (item: { admin_graphql_api_id: string }) => ({ admin_graphql_api_id: item.admin_graphql_api_id });
+  const fees = (items: ReturnUpdatePayload["restocking_fees"]) => ({
+    updates: items.updates.map(reference), removals: items.removals.map(reference),
+  });
+  return {
+    admin_graphql_api_id: change.admin_graphql_api_id,
+    return_line_items: { removals: change.return_line_items.removals.map(item => ({ ...reference(item), delta: item.delta })) },
+    restocking_fees: fees(change.restocking_fees),
+    return_shipping_fees: fees(change.return_shipping_fees),
   };
 };
 
@@ -484,6 +507,7 @@ registerRenderers({
   "reverse_deliveries/attach_deliverable": reverseDelivery,
   "reverse_fulfillment_orders/dispose": reverseDisposition,
   "returns/request": returnWhole("requested"),
+  "returns/update": returnUpdated,
   "returns/approve": returnWhole("open"),
   "returns/decline": returnDeclined,
   "returns/cancel": returnTransition("canceled"),
