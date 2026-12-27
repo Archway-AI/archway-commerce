@@ -1018,6 +1018,11 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     const mode = change.kind === "removePersonalData" ? "clear" : change.kind === "payment" ? "payment"
       : tokenChange?.intent.kind === "bind" ? "bind" : "normal";
     const saved = unchanged ? cart : await saveCart(tx, orgId, cart, before, lines, mode);
+    // These runs observed the proposed cart under this write's lock. Bind their
+    // guest diagnostics to the revision just saved so a later clear wins.
+    for (const run of [...snapshot.transformRuns, ...(priced?.runs ?? [])]) {
+      if (run.cartBuyer?.version !== undefined) run.cartBuyer.version = saved.version;
+    }
     return { kind: "saved" as const, cart: { ...snapshot, cart: saved, credentials }, warnings, priced };
   }, { orgId: ctx.orgId }).catch((error: unknown) => {
     // A row this write needs is held by another request (an erasure of the buyer, say) and the wait ran out, or the two deadlocked, or the address changed hands while the write took its rows: nothing was

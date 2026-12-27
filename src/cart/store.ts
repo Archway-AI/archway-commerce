@@ -354,5 +354,13 @@ export async function saveCart(tx: Tx, orgId: string, cart: CartRow, before: rea
     cart.verifiedCustomerId, cart.verifiedSessionId, cart.note, JSON.stringify(cart.attributes), cart.discountCodes, cart.giftCardKeys,
     cart.deliveryAddress === null ? null : JSON.stringify(cart.deliveryAddress), cart.selectedDeliveryOptions ? JSON.stringify(cart.selectedDeliveryOptions) : null, cart.deliveryAddressId,
     cart.billingAddress ? JSON.stringify(cart.billingAddress) : null, mode === "payment");
+  if (mode === "clear") {
+    // A guest can have an address or a gift message without an email, phone or
+    // customer ID. The buyer transfer trigger alone cannot detect that clear.
+    await tx.execute(sql`update base.cm__function_runs
+      set input_json = null, output_json = null, logs = '', error_message = null
+      where org_id = ${orgId} and cart_id = ${cart.id}
+        and (input_json is not null or output_json is not null or logs <> '' or error_message is not null)`);
+  }
   return saved;
 }

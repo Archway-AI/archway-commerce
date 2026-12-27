@@ -82,11 +82,11 @@ export type PendingFunctionRun = {
   buyerEmail?: string | null;
   buyerCustomerId?: string | null;
   /** The checkout contact can differ from the verified profile. Never persist either marker. */
-  cartBuyer?: { email: string | null; phone: string | null; customerId: string | null };
+  cartBuyer?: { email: string | null; phone: string | null; customerId: string | null; version?: number };
 };
 
 type FunctionCart = Pick<CartRow, "id" | "token" | "currency" | "buyerEmail" | "attributes" | "discountCodes"> &
-  Partial<Pick<CartRow, "buyerPhone" | "verifiedCustomerId" | "deliveryAddress" | "billingAddress" | "cartMetafields">>;
+  Partial<Pick<CartRow, "version" | "buyerPhone" | "verifiedCustomerId" | "deliveryAddress" | "billingAddress" | "cartMetafields">>;
 type FunctionPlan = { plan: Pick<PlanRow, "legacyId" | "name" | "description" | "category"> };
 
 export type ApplyDiscountFunctionsParams = {
@@ -312,7 +312,15 @@ function cartInput(params: Omit<ApplyDiscountFunctionsParams, "functions" | "dis
   });
   // Internal erasure markers are independent of the fields an app may receive in its guest input.
   const withBuyer = (runs: PendingFunctionRun[]) => {
-    const cartBuyer = { email: cart.buyerEmail, phone: cart.buyerPhone ?? null, customerId: cart.verifiedCustomerId ?? verifiedCustomer?.id ?? null };
+    // With no contact identifiers, a guest can clear an address, line message
+    // or cart attribute without changing any of the buyer fields.
+    const guestData = !cart.buyerEmail && !cart.buyerPhone && !cart.verifiedCustomerId && !verifiedCustomer &&
+      (cart.deliveryAddress || cart.billingAddress || cart.cartMetafields?.length || cart.attributes.length ||
+       cart.discountCodes.length || entries.some(e => e.line.attributes.length));
+    const cartBuyer = {
+      email: cart.buyerEmail, phone: cart.buyerPhone ?? null, customerId: cart.verifiedCustomerId ?? verifiedCustomer?.id ?? null,
+      ...(guestData && { version: cart.version }),
+    };
     for (const run of runs) {
       run.buyerEmail = buyerIdentity.email;
       run.buyerCustomerId = verifiedCustomer?.id ?? null;
@@ -557,18 +565,19 @@ export async function applyCartValidations(
   return { errors, runs: input.withBuyer(runs) };
 }
 
-function hasBuyer(run: PendingFunctionRun) {
-  return Boolean(run.buyerEmail || run.buyerCustomerId || run.cartBuyer?.email || run.cartBuyer?.phone || run.cartBuyer?.customerId);
+function needsCartCheck(run: PendingFunctionRun) {
+  return run.cartBuyer?.version !== undefined || Boolean(run.buyerEmail || run.buyerCustomerId || run.cartBuyer?.email || run.cartBuyer?.phone || run.cartBuyer?.customerId);
 }
 
 // An earlier cart read can finish after the cart changes hands. FOR SHARE
 // serializes the insert with the transfer scrub in 0938 and with erasure.
 async function canKeepDiagnostics(tx: Tx, run: PendingFunctionRun): Promise<boolean> {
   if (!run.cartId) return false;
-  const [cart] = await tx.select({ email: carts.buyerEmail, phone: carts.buyerPhone, customerId: carts.verifiedCustomerId })
+  const [cart] = await tx.select({ email: carts.buyerEmail, phone: carts.buyerPhone, customerId: carts.verifiedCustomerId, version: carts.version })
     .from(carts).where(and(eq(carts.orgId, run.orgId), eq(carts.id, run.cartId))).for("share");
   const expected = run.cartBuyer ?? { email: run.buyerEmail ?? null, phone: null, customerId: run.buyerCustomerId ?? null };
-  if (!cart || cart.email !== expected.email || cart.phone !== expected.phone || cart.customerId !== expected.customerId) return false;
+  if (!cart || (expected.version !== undefined && cart.version !== expected.version)) return false;
+  if (cart.email !== expected.email || cart.phone !== expected.phone || cart.customerId !== expected.customerId) return false;
   if (run.buyerCustomerId) {
     const [buyer] = await tx.select({ redactedAt: customers.redactedAt }).from(customers)
       .where(and(eq(customers.orgId, run.orgId), eq(customers.id, run.buyerCustomerId)));
@@ -593,7 +602,7 @@ export async function recordFunctionRuns(
   try {
     const keepPayload = new Set<PendingFunctionRun>();
     const insert = (writer: Queryable) => writer.insert(functionRuns).values(runs.map(run => {
-      const keep = !options.metadataOnly && (!hasBuyer(run) || keepPayload.has(run));
+      const keep = !options.metadataOnly && (!needsCartCheck(run) || keepPayload.has(run));
       return {
         id: randomUUIDv7(),
         orgId: run.orgId,
@@ -615,14 +624,14 @@ export async function recordFunctionRuns(
         cartId: run.cartId,
       };
     }));
-    // Rejected proposals are metrics-only. Anonymous reads need no extra transaction or cart lock.
-    if (options.metadataOnly || !runs.some(hasBuyer)) {
+    // Rejected proposals are metrics-only. Guest reads without private inputs need no extra cart lock.
+    if (options.metadataOnly || !runs.some(needsCartCheck)) {
       await insert(db);
     } else {
       await withTx(db, async tx => {
         const decisions = new Map<string, boolean>();
         for (const run of runs) {
-          if (!hasBuyer(run)) continue;
+          if (!needsCartCheck(run)) continue;
           const key = JSON.stringify([run.orgId, run.cartId, run.cartBuyer, run.buyerCustomerId, run.buyerEmail]);
           if (!decisions.has(key)) decisions.set(key, await canKeepDiagnostics(tx, run));
           if (decisions.get(key)) keepPayload.add(run);
