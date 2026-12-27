@@ -2,7 +2,7 @@ import { and, asc, count, eq, gt, gte, ilike, inArray, isNotNull, isNull, lt, lt
 import { WriteError } from "../admin/input.ts";
 import { hasTag } from "../admin/list-filters.ts";
 import type { Queryable } from "../db/client.ts";
-import { customerAddresses, customers, orders, shops } from "../db/schema.ts";
+import { customerAddresses, customers, metafieldDefinitions, metafields, orders, shops } from "../db/schema.ts";
 import { numberAsMinor } from "../money/money.ts";
 import { isCountryCode } from "./zones.ts";
 
@@ -11,10 +11,23 @@ const numericComparisons = { eq, ne, gt, gte, lt, lte };
 type Comparison = keyof typeof numericComparisons;
 const comparison = (op: unknown): op is Comparison => typeof op === "string" && Object.hasOwn(numericComparisons, op);
 
+type OrderParameter =
+  | { field: "count"; op: Comparison; value: number }
+  | { field: "amount"; op: Comparison; value: string }
+  | { field: "sum_amount"; op: Comparison; value: string }
+  | { field: "date"; op: Comparison; value: string }
+  | { field: "date"; op: "between"; value: [string, string] };
+type OrderEvent = { field: "orders_placed"; op: "matches" | "not_matches"; value: OrderParameter[] };
+
 type Predicate =
-  | { field: "email_marketing_state" | "sms_marketing_state"; op: "eq"; value: State }
+  | OrderEvent
+  | { field: "customer_email_domain" | "customer_language"; op: "eq" | "ne"; value: string | null }
+  | { field: "customer_added_date" | "first_order_date" | "last_order_date"; op: Comparison; value: string | null }
+  | { field: "customer_metafield"; op: "eq" | "ne"; value: { namespace: string; key: string; boolean: boolean | null } }
+  | { field: "email_marketing_state" | "sms_marketing_state"; op: "eq" | "ne"; value: State }
   | { field: "email_marketing_state"; op: "in"; value: State[] }
   | { field: "tag"; op: "has" | "not_has"; value: string }
+  | { field: "tag"; op: "eq" | "ne"; value: null }
   | { field: "tax_exempt"; op: "eq"; value: boolean }
   | { field: "orders_count"; op: Comparison; value: number }
   | { field: "amount_spent_minor"; op: Comparison; value: string | number }
@@ -36,20 +49,69 @@ function timestamp(v: unknown): v is string {
   return Number.isFinite(Date.parse(v)) && new Date(v.slice(0, 10)).toISOString().startsWith(v.slice(0, 10));
 }
 
+const minorAmount = (v: unknown): v is string => typeof v === "string" && /^(0|[1-9]\d{0,18})$/.test(v) && BigInt(v) <= 9223372036854775807n;
+const dateValue = (v: unknown): v is string => typeof v === "string" && (
+  /^(today|yesterday|-\d{1,6}d|-\d{1,5}w|-\d{1,4}m|-\d{1,3}y)$/.test(v) || (v.length === 10 && timestamp(v + "T00:00Z"))
+);
+
+export function booleanMetafieldName(namespace: string, key: string) {
+  if (!/^[a-zA-Z0-9_-]{1,255}$/.test(namespace) || /^app--/i.test(namespace) || !/^[a-zA-Z0-9_-]{1,64}$/.test(key)) return null;
+  return `metafields.${namespace}.${key}`;
+}
+
+function orderParameter(raw: unknown): OrderParameter {
+  if (!record(raw) || Object.keys(raw).length !== 3) throw invalid("invalid order parameter");
+  const { field, op, value } = raw;
+  if (field === "date" && op === "between" && Array.isArray(value) && value.length === 2 && dateValue(value[0]) && dateValue(value[1])) {
+    return { field, op, value: [value[0], value[1]] };
+  }
+  if (comparison(op)) {
+    if (field === "date" && dateValue(value)) return { field, op, value };
+    if (field === "count" && integer(value)) return { field, op, value };
+    if ((field === "amount" || field === "sum_amount") && minorAmount(value)) return { field, op, value };
+  }
+  throw invalid("invalid order parameter");
+}
+
 function predicate(node: Record<string, unknown>): Predicate {
   const { field, op, value } = node;
   if (Object.keys(node).length !== 3 || !Object.hasOwn(node, "field") || !Object.hasOwn(node, "op") || !Object.hasOwn(node, "value")) {
     throw invalid("expected exactly field, op and value");
   }
   switch (field) {
+    case "orders_placed":
+      if ((op === "matches" || op === "not_matches") && Array.isArray(value) && value.length <= 4) {
+        const params = Array.from(value, orderParameter);
+        if (new Set(params.map(p => p.field)).size === params.length) return { field, op, value: params };
+      }
+      break;
+    case "customer_metafield":
+      if ((op === "eq" || op === "ne") && record(value) && Object.keys(value).length === 3) {
+        const { namespace, key, boolean } = value;
+        if (typeof namespace === "string" && typeof key === "string" && booleanMetafieldName(namespace, key)
+          && (boolean === null || (op === "eq" && typeof boolean === "boolean"))) return { field, op, value: { namespace, key, boolean } };
+      }
+      break;
+    case "customer_email_domain":
+    case "customer_language": {
+      const pattern = field === "customer_language" ? /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i : /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+      if ((op === "eq" || op === "ne") && (value === null || (text(value) && pattern.test(value)))) return { field, op, value };
+      break;
+    }
+    case "customer_added_date":
+    case "first_order_date":
+    case "last_order_date":
+      if (comparison(op) && (dateValue(value) || (field !== "customer_added_date" && value === null && (op === "eq" || op === "ne")))) return { field, op, value };
+      break;
     case "email_marketing_state":
       if (op === "in" && Array.isArray(value) && value.length >= 1 && value.length <= 4 && value.every(state)) return { field, op, value };
-      if (op === "eq" && state(value)) return { field, op, value };
+      if ((op === "eq" || op === "ne") && state(value)) return { field, op, value };
       break;
     case "sms_marketing_state":
-      if (op === "eq" && state(value)) return { field, op, value };
+      if ((op === "eq" || op === "ne") && state(value)) return { field, op, value };
       break;
     case "tag":
+      if ((op === "eq" || op === "ne") && value === null) return { field, op, value };
       if ((op === "has" || op === "not_has") && text(value)) return { field, op, value: value.trim() };
       break;
     case "tax_exempt":
@@ -59,7 +121,7 @@ function predicate(node: Record<string, unknown>): Predicate {
       if (comparison(op) && integer(value)) return { field, op, value };
       break;
     case "amount_spent_minor":
-      if (comparison(op) && (integer(value) || (typeof value === "string" && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n))) return { field, op, value };
+      if (comparison(op) && (integer(value) || minorAmount(value))) return { field, op, value };
       break;
     case "last_order_days_ago":
       if ((op === "gte" || op === "lte") && integer(value)) return { field, op, value };
@@ -104,13 +166,56 @@ export function parseQueryAst(input: unknown): QueryAst {
 const emailState = sql<State>`case when ${customers.acceptsMarketing} then 'subscribed'
   when ${customers.marketingConsentAt} is not null then 'unsubscribed' else 'not_subscribed' end`;
 
-function orderStats(db: Queryable, orgId: string, customerIds?: readonly string[], since?: Date | null) {
+function calendarDate(value: string, zone: SQL): SQL {
+  const today = sql`(now() at time zone ${zone})::date`;
+  if (value === "today") return today;
+  if (value === "yesterday") return sql`(${today} - 1)`;
+  if (!value.startsWith("-")) return sql`${value}::date`;
+  const unit = { d: "days", w: "weeks", m: "months", y: "years" }[value.slice(-1)];
+  return sql`(${today} + ${value.slice(0, -1) + " " + unit}::interval)::date`;
+}
+
+function orderEventMatch(event: OrderEvent, amount: SQL, zone: SQL) {
+  const day = sql`(${orders.placedAt} at time zone ${zone})::date`;
+  const date = event.value.find(p => p.field === "date");
+  const window = !date ? sql`true` : date.op === "between"
+    ? sql`${day} between ${calendarDate(date.value[0], zone)} and ${calendarDate(date.value[1], zone)}`
+    : numericComparisons[date.op](day, calendarDate(date.value, zone));
+  const perOrder = event.value.find(p => p.field === "amount");
+  const total = event.value.find(p => p.field === "sum_amount");
+  const frequency = event.value.find(p => p.field === "count");
+  const eligible = perOrder ? and(window, numericComparisons[perOrder.op](amount, BigInt(perOrder.value)))! : window;
+  const n = sql`count(*) filter (where ${eligible})`;
+  const matches = and(gt(n, 0),
+    frequency && numericComparisons[frequency.op](n, frequency.value),
+    total && numericComparisons[total.op](sql`sum(${amount}) filter (where ${eligible})`, BigInt(total.value)));
+  // Missing FX in the relevant window makes both MATCHES and NOT MATCHES indeterminate.
+  return perOrder || total
+    ? sql`case when count(*) filter (where ${window} and ${amount} is null) = 0 then ${matches} end`
+    : matches!;
+}
+
+function segmentExpressions(db: Queryable, orgId: string, queries: QueryAst[], redacted: boolean,
+  customerIds?: readonly string[], since?: Date | null, timezone?: string) {
+  const zone = timezone ? sql`${timezone}::text`
+    : sql`coalesce((select ${shops.ianaTimezone} from ${shops} where ${shops.orgId} = ${orgId}), 'UTC')`;
+  // A membership batch can reuse an event window across multiple saved segments, including NOT MATCHES.
+  const events: OrderEvent[] = [];
+  const positions = new Map<string, number>();
+  function collect(node: QueryAst | Predicate) {
+    if ("combinator" in node) return node.predicates.forEach(collect);
+    if (node.field !== "orders_placed") return;
+    const key = JSON.stringify(node.value);
+    if (!positions.has(key)) positions.set(key, events.push(node));
+  }
+  queries.forEach(collect);
   // Non-cancelled order totals in the shop currency. If any conversion is
   // unavailable, spend is unknown, so neither threshold may match.
   const amount = sql`case when ${orders.currency} = ${shops.currency} then ${orders.totalMinor}
     when ${orders.shopCurrency} = ${shops.currency} then ${orders.shopTotalMinor} end`;
-  return db.select({
+  const stats = db.select({
     customerId: orders.customerId,
+    events: sql`array[${sql.join(events.map(event => orderEventMatch(event, amount, zone)), sql`, `)}]::boolean[]`.as("order_events"),
     n: count().as("order_count"),
     spent: sql`case when count(${amount}) = count(*) then sum(${amount}) end`.as("order_spend"),
     firstOrder: sql`min(${orders.placedAt})`.as("first_order"),
@@ -125,19 +230,7 @@ function orderStats(db: Queryable, orgId: string, customerIds?: readonly string[
       isNull(orders.cancelledAt),
     ))
     .groupBy(orders.customerId).as("stats");
-}
 
-function astUsesField(node: QueryAst | Predicate, fields: ReadonlySet<string>): boolean {
-  if ("combinator" in node) return node.predicates.some((child) => astUsesField(child, fields));
-  return fields.has(node.field);
-}
-
-const ORDER_FIELDS: ReadonlySet<string> = new Set(["orders_count", "amount_spent_minor", "last_order_days_ago"]);
-const ADDRESS_FIELDS: ReadonlySet<string> = new Set(["country_code"]);
-
-type Page = { first: number; offset: number; redacted: boolean };
-
-function segmentExpressions(stats: ReturnType<typeof orderStats>, redacted: boolean) {
   const n = sql`coalesce(${stats.n}, 0)`;
   const spent = sql`case when ${stats.customerId} is null then 0 else ${stats.spent} end`;
 
@@ -148,11 +241,42 @@ function segmentExpressions(stats: ReturnType<typeof orderStats>, redacted: bool
     }
     const { field, op, value } = node;
     switch (field) {
-      case "email_marketing_state": return op === "in" ? inArray(emailState, value) : eq(emailState, value);
-      case "sms_marketing_state": return eq(customers.smsMarketingState, value);
+      case "email_marketing_state": return op === "in" ? inArray(emailState, value) : numericComparisons[op](emailState, value);
+      case "sms_marketing_state": return numericComparisons[op](customers.smsMarketingState, value);
       case "tag": {
+        if (value === null) return numericComparisons[op](sql`cardinality(${customers.tags})`, 0);
         const tag = hasTag(value, customers.tags)!;
         return op === "has" ? tag : not(tag);
+      }
+      case "customer_email_domain":
+      case "customer_language": {
+        if (redacted) return sql`false`;
+        const column = field === "customer_email_domain" ? sql`nullif(split_part(lower(${customers.email}), '@', 2), '')`
+          : value?.includes("-") ? sql`lower(${customers.locale})` : sql`nullif(split_part(lower(${customers.locale}), '-', 1), '')`;
+        return value === null ? (op === "eq" ? isNull(column) : isNotNull(column)) : numericComparisons[op](column, value.toLowerCase());
+      }
+      case "customer_metafield": {
+        if (redacted) return sql`false`;
+        const d = metafieldDefinitions;
+        const m = metafields;
+        const test = value.boolean === null ? (op === "eq" ? isNull(m.value) : isNotNull(m.value)) : eq(m.value, String(value.boolean));
+        // Recheck ownership at evaluation, including when testing for an absent value.
+        return sql`exists (select 1 from ${d} left join ${m}
+          on ${m.orgId} = ${d.orgId} and ${m.ownerType} = ${d.ownerType} and ${m.ownerId} = ${customers.id}
+          and ${m.namespace} = ${d.namespace} and ${m.key} = ${d.key} and ${m.type} = ${d.type}
+          where ${d.orgId} = ${customers.orgId} and ${d.appId} is null and ${d.ownerType} = 'CUSTOMER'
+          and ${d.type} = 'boolean' and ${d.namespace} = ${value.namespace} and ${d.key} = ${value.key} and ${test})`;
+      }
+      case "orders_placed": {
+        const matches = sql`case when ${stats.customerId} is null then false else (${stats.events})[${positions.get(JSON.stringify(node.value))}::int] end`;
+        return op === "matches" ? matches : not(matches);
+      }
+      case "customer_added_date":
+      case "first_order_date":
+      case "last_order_date": {
+        const column = field === "customer_added_date" ? customers.createdAt : field === "first_order_date" ? stats.firstOrder : stats.lastOrder;
+        if (value === null) return op === "eq" ? isNull(column) : isNotNull(column);
+        return numericComparisons[op](sql`(${column} at time zone ${zone})::date`, calendarDate(value, zone));
       }
       case "tax_exempt": return eq(customers.taxExempt, value);
       case "orders_count": return numericComparisons[op](n, value);
@@ -172,15 +296,24 @@ function segmentExpressions(stats: ReturnType<typeof orderStats>, redacted: bool
     }
   }
 
-  return { compile, n, spent };
+  return { compile, n, spent, stats };
 }
+
+function astUsesField(node: QueryAst | Predicate, fields: ReadonlySet<string>): boolean {
+  if ("combinator" in node) return node.predicates.some((child) => astUsesField(child, fields));
+  return fields.has(node.field);
+}
+
+const ORDER_FIELDS: ReadonlySet<string> = new Set(["orders_count", "amount_spent_minor", "last_order_days_ago", "orders_placed", "first_order_date", "last_order_date"]);
+const ADDRESS_FIELDS: ReadonlySet<string> = new Set(["country_code"]);
+
+type Page = { first: number; offset: number; redacted: boolean };
 
 const defaultAddress = and(eq(customerAddresses.orgId, customers.orgId), eq(customerAddresses.customerId, customers.id), eq(customerAddresses.isDefault, true));
 
 /** One evaluation of the customer's order history and default address for the entire batch. */
 export async function segmentMemberships(db: Queryable, orgId: string, customerId: string, queries: QueryAst[], since: Date | null) {
-  const stats = orderStats(db, orgId, [customerId], since);
-  const { compile } = segmentExpressions(stats, false);
+  const { stats, compile } = segmentExpressions(db, orgId, queries, false, [customerId], since);
   const tests = queries.map(query => sql`coalesce(${compile(query)}, false)`);
   const base = db.select({ flags: sql<boolean[]>`array[${sql.join(tests, sql`, `)}]::boolean[]` }).from(customers);
   if (queries.some(query => astUsesField(query, ORDER_FIELDS))) base.leftJoin(stats, eq(stats.customerId, customers.id));
@@ -190,9 +323,8 @@ export async function segmentMemberships(db: Queryable, orgId: string, customerI
 }
 
 /** Only identifiers and numeric projections cross the audience boundary. Fetch personal data for the page alone. */
-export function segmentAudience(db: Queryable, orgId: string, queries: QueryAst[], since: Date | null) {
-  const stats = orderStats(db, orgId, undefined, since);
-  const { compile, n, spent } = segmentExpressions(stats, false);
+export function segmentAudience(db: Queryable, orgId: string, queries: QueryAst[], since: Date | null, timezone?: string) {
+  const { stats, compile, n, spent } = segmentExpressions(db, orgId, queries, false, undefined, since, timezone);
   const rows = db.select({
     id: customers.id, legacyId: customers.legacyId, createdAt: customers.createdAt,
     ordersCount: sql<string>`${n}::text`.as("orders_count"),
@@ -207,8 +339,7 @@ export async function evaluateSegment(db: Queryable, orgId: string, ast: unknown
   const query = parseQueryAst(ast);
   const needsOrders = astUsesField(query, ORDER_FIELDS);
   const needsAddress = astUsesField(query, ADDRESS_FIELDS);
-  const stats = orderStats(db, orgId);
-  const { compile, n, spent } = segmentExpressions(stats, redacted);
+  const { stats, compile, n, spent } = segmentExpressions(db, orgId, [query], redacted);
 
   // Fast path: when no predicate references order metrics, skip aggregating the entire cm__orders table
   // and compute ordersCount / totalSpentMinor only for the returned page's customer IDs.

@@ -57,6 +57,8 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   InventoryProperties: INVENTORY, InventoryQuantityName: INVENTORY,
   CustomerSegmentMember: CUSTOMERS, CustomerSegmentMemberConnection: CUSTOMERS, SegmentMembershipResponse: CUSTOMERS,
   SegmentMembership: CUSTOMERS, SegmentStatistics: CUSTOMERS, SegmentAttributeStatistics: CUSTOMERS, SegmentValue: CUSTOMERS,
+  SegmentBooleanFilter: CUSTOMERS, SegmentDateFilter: CUSTOMERS, SegmentStringFilter: CUSTOMERS,
+  SegmentEventFilter: CUSTOMERS, SegmentEventFilterParameter: CUSTOMERS,
   SegmentFilter: CUSTOMERS, SegmentAssociationFilter: CUSTOMERS, SegmentEnumFilter: CUSTOMERS,
   SegmentFloatFilter: CUSTOMERS, SegmentIntegerFilter: CUSTOMERS, Segment: CUSTOMERS, Locale: ["read_locales"],
   GiftCard: ["read_gift_cards"], GiftCardDeactivateUserError: OPEN,
@@ -161,7 +163,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   // caller's scopes when it is submitted (src/bulk-operations/inner.ts), and the worker runs it with no more than those scopes.
   Metaobject: METAOBJECTS, MetaobjectField: METAOBJECTS, MetaobjectCapabilityData: METAOBJECTS, MetaobjectCapabilityDataPublishable: METAOBJECTS,
   MetaobjectDefinition: DEFINITIONS, MetaobjectFieldDefinition: DEFINITIONS, MetaobjectAccess: DEFINITIONS, MetaobjectCapabilities: DEFINITIONS,
-  MetaobjectCapabilitiesPublishable: DEFINITIONS, MetafieldDefinitionType: OPEN, MetafieldDefinitionValidation: OPEN,
+  MetaobjectCapabilitiesPublishable: DEFINITIONS, MetafieldDefinitionType: OPEN, MetafieldDefinitionValidation: OPEN, MetafieldDefinitionSupportedValidation: OPEN,
   ShopLocale: ["read_locales"],
   Translation: ["read_translations"], TranslatableContent: ["read_translations"], TranslatableResource: ["read_translations"],
   TranslationUserError: OPEN,

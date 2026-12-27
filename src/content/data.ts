@@ -2,7 +2,7 @@
 // Reads serve the Storefront API; writes serve the admin API and run in the caller's transaction.
 import { randomUUIDv7 } from "node:crypto";
 import { keyedDigest } from "../shop/secrets.ts";
-import { and, asc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Queryable, Tx } from "../db/client.ts";
 import * as cm from "../db/schema.ts";
@@ -16,7 +16,7 @@ import { validateSectionFields } from "./sections/validation.ts";
 import { fileKindOf } from "../storage/port.ts";
 import { queueContentEvent, slugify } from "./common.ts";
 import { isReferenceType, normalizeValue, parseReferenceGid, parseType, referencedGids, REFERENCE_TARGETS } from "./values.ts";
-import { checkValidationInput, regexBudget, validationProblem } from "./validations.ts";
+import { canVerifyValidations, checkValidationInput, regexBudget, validationProblem, type RegexBudget } from "./validations.ts";
 import { carriedOrderValue, orderValueStub } from "./order-metafield-values.ts";
 
 // Order values are not written through the generic admin routes: their params, buyer's text included, would be stored in governance history.
@@ -459,12 +459,70 @@ async function unpinDefinition(tx: Tx, orgId: string, current: MetafieldDefiniti
   await compactPins(tx, orgId, current.ownerType);
 }
 
-/** A unique-values capability needs the values already stored to be distinct. */
+/** Check the stored values under the caller's value-key lock, after any migration has normalized them. */
 async function assertValuesDistinct(tx: Tx, orgId: string, d: Pick<MetafieldDefinition, "ownerType" | "namespace" | "key">) {
-  await lockValueKey(tx, orgId, d.ownerType, d.namespace, d.key);
   const m = cm.metafields;
   const [dup] = await tx.select({ value: m.value }).from(m).where(and(eq(m.orgId, orgId), eq(m.ownerType, d.ownerType), eq(m.namespace, d.namespace), eq(m.key, d.key))).groupBy(m.value).having(sql`count(*) > 1`).limit(1);
   if (dup) throw userError(400, ["definition", "capabilities", "uniqueValues"], "Two resources already hold the same value, so values cannot be required to be unique", "INVALID_CAPABILITY");
+}
+
+/** Legacy values can predate type checks. Use the same normalization and rules as metafieldsSet. */
+export function normalizedDefinitionValue(def: Pick<MetafieldDefinition, "type" | "validations">, raw: string, budget: RegexBudget) {
+  if (!canVerifyValidations(def.type, def.validations)) return null;
+  let value: string;
+  try { value = normalizeValue(def.type, raw); }
+  catch (error) {
+    if (error instanceof WriteError && error.status === 400) return null;
+    throw error;
+  }
+  const problem = validationProblem(def.type, def.validations, value, budget);
+  if (problem && budget.left <= 0) throw new WriteError(400, "The definition's pattern could not be checked in time");
+  return problem === null ? value : null;
+}
+
+/** Bound the amount of value text in memory even for definitions covering a large catalog. */
+export async function* metafieldValueBatches(db: Queryable, scope: SQL) {
+  const m = cm.metafields;
+  const size = 32;
+  let after: bigint | undefined;
+  for (;;) {
+    const batch = await db.select({ legacyId: m.legacyId, type: m.type, value: m.value }).from(m)
+      .where(and(scope, after === undefined ? undefined : gt(m.legacyId, after))).orderBy(m.legacyId).limit(size);
+    if (batch.length) yield batch;
+    if (batch.length < size) return;
+    after = batch.at(-1)!.legacyId;
+  }
+}
+
+async function adoptMetafields(tx: Tx, def: MetafieldDefinition) {
+  // Definition grants alone confer neither personal data access nor access to historical orders.
+  if (def.ownerType === "ORDER" || def.ownerType === "CUSTOMER" || def.namespace.startsWith("$app") || def.namespace.startsWith("app--")) return;
+  const m = cm.metafields;
+  const canonicalize = isReferenceType(def.type) || parseType(def.type)?.list;
+  const scope = and(eq(m.orgId, def.orgId), eq(m.ownerType, def.ownerType), eq(m.namespace, def.namespace),
+    eq(m.key, def.key), canonicalize ? undefined : ne(m.type, def.type))!;
+  const budget = regexBudget();
+  for await (const batch of metafieldValueBatches(tx, scope)) {
+    const migrations: { id: string; value: string }[] = [];
+    for (const field of batch) {
+      const value = normalizedDefinitionValue(def, field.value, budget);
+      if (value === null || (field.type === def.type && value === field.value)) continue;
+      if (isReferenceType(def.type)) {
+        try { await assertReferencesExist(tx, def.orgId, referencedGids(def.type, value), "definition"); }
+        catch (error) {
+          if (error instanceof WriteError && error.status === 400) continue;
+          throw error;
+        }
+      }
+      migrations.push({ id: String(field.legacyId), value });
+    }
+    if (!migrations.length) continue;
+    const ids = migrations.map((row) => row.id);
+    const values = migrations.map((row) => row.value);
+    await tx.update(m).set({ type: def.type, value: sql`adopted.canonical`, updatedAt: sql`clock_timestamp()`, version: sql`${m.version} + 1` })
+      .from(sql`unnest(${sql.param(ids)}::bigint[], ${sql.param(values)}::text[]) as adopted(field_id, canonical)`)
+      .where(and(scope, eq(m.legacyId, sql`adopted.field_id`)));
+  }
 }
 
 export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Partial<ReturnType<typeof metafieldDefinitionInput>>) {
@@ -479,13 +537,15 @@ export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Pa
   const [taken] = await tx.select({ id: t.id }).from(t).where(and(eq(t.orgId, orgId), eq(t.ownerType, input.ownerType), eq(t.namespace, input.namespace), eq(t.key, input.key)));
   if (taken) throw userError(409, [...at, "key"], `A ${input.ownerType.toLowerCase()} definition for ${input.namespace}.${input.key} already exists`, "TAKEN");
   const validations = checkValidationInput(input.type, input.validations) ?? [];
-  if (input.uniqueValues) await assertValuesDistinct(tx, orgId, { ownerType: input.ownerType, namespace: input.namespace, key: input.key });
+  await lockValueKey(tx, orgId, input.ownerType, input.namespace, input.key);
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const [row] = await tx.insert(t).values({
     orgId, id: randomUUIDv7(), legacyId, ownerType: input.ownerType, namespace: input.namespace, key: input.key, name: input.name ?? input.key, description: input.description ?? null,
     type: input.type, validations, storefrontAccess: input.storefrontAccess ?? (input.ownerType !== "ORDER" && input.ownerType !== "CUSTOMER"), uniqueValues: input.uniqueValues ?? false,
     cartToOrderCopyable: input.cartToOrderCopyable ?? false,
   }).returning();
+  await adoptMetafields(tx, row);
+  if (row.uniqueValues) await assertValuesDistinct(tx, orgId, row);
   if (input.pin) await pinDefinition(tx, orgId, row);
   const [made] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, row.id)));
   await definitionEvent("metafield_definitions/create", tx, orgId, made);
@@ -503,7 +563,9 @@ export async function updateMetafieldDefinition(tx: Tx, orgId: string, id: strin
   }
   checkCopyCapability(current.ownerType, current.type, input);
   const validations = checkValidationInput(current.type, input.validations);
-  if (input.uniqueValues && !current.uniqueValues) await assertValuesDistinct(tx, orgId, current);
+  const enablingUnique = input.uniqueValues && !current.uniqueValues;
+  if (validations !== undefined || enablingUnique) await lockValueKey(tx, orgId, current.ownerType, current.namespace, current.key);
+  if (enablingUnique) await assertValuesDistinct(tx, orgId, current);
   const [row] = await tx.update(t).set({
     name: input.name, description: input.description, validations, storefrontAccess: input.storefrontAccess, uniqueValues: input.uniqueValues,
     cartToOrderCopyable: input.cartToOrderCopyable, updatedAt: sql`now()`, version: current.version + 1,

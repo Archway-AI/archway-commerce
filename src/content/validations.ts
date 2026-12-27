@@ -2,13 +2,13 @@
 // (MetafieldDefinitionValidationInput). One registry says which names a type takes and what each value must look like. It is used where a
 // definition is written (the names and values are checked) and where a value is written (the value is checked against them).
 //
-// Enforced when a value is written: min, max, regex, choices (text), allowed_domains (url), min, max, max_precision (numbers), min, max (date, date_time, money),
-// scale_min and scale_max (rating), list.min and list.max. Accepted and stored but not enforced: file_type_options, the metaobject_definition_* names, schema,
-// and min and max of weight, volume and dimension (they compare across units). docs/custom-data-settings.md lists the same.
+// Enforced when a value is written: min, max, regex, choices (text), allowed_domains (url, link), min, max, max_precision (numbers), min, max (date, date_time, money),
+// scale_min and scale_max (rating), file_type_options, list.min and list.max. Accepted and stored but not enforced: the metaobject_definition_* names, schema,
+// and min and max of weight, volume and dimension (they compare across units).
 import vm from "node:vm";
 import { userError } from "../admin/input.ts";
 import { inboundGid } from "../format.ts";
-import { parseRating, parseType } from "./values.ts";
+import { isReferenceType, parseRating, parseReferenceGid, parseType } from "./values.ts";
 
 export type Validation = { name: string; value: string };
 type Kind = "int" | "signedInt" | "decimal" | "date" | "dateTime" | "regex" | "stringArray" | "fileTypes" | "gid" | "text" | "json" | "unitValue";
@@ -19,6 +19,7 @@ const REGISTRY: Record<string, Record<string, Kind>> = {
   multi_line_text_field: { ...MINMAX("int"), regex: "regex" },
   id: { ...MINMAX("int"), regex: "regex" },
   url: { allowed_domains: "stringArray" },
+  link: { allowed_domains: "stringArray" },
   file_reference: { file_type_options: "fileTypes" },
   number_integer: MINMAX("signedInt"),
   number_decimal: { ...MINMAX("decimal"), max_precision: "int" },
@@ -41,6 +42,36 @@ export function validationNames(type: string): Record<string, Kind> {
   const parsed = parseType(type);
   if (!parsed) return {};
   return { ...(REGISTRY[parsed.base] ?? {}), ...(parsed.list ? LIST_NAMES : {}) };
+}
+
+const CATEGORIES: Record<string, string> = {
+  single_line_text_field: "TEXT", multi_line_text_field: "TEXT", rich_text_field: "TEXT",
+  number_integer: "NUMBER", number_decimal: "NUMBER", date: "DATE_TIME", date_time: "DATE_TIME",
+  dimension: "MEASUREMENT", weight: "MEASUREMENT", volume: "MEASUREMENT", boolean: "TRUE_FALSE",
+};
+const RULE_TYPES: Record<Exclude<Kind, "unitValue">, string> = {
+  int: "number_integer", signedInt: "number_integer", decimal: "number_decimal", date: "date", dateTime: "date_time",
+  regex: "single_line_text_field", text: "single_line_text_field", gid: "single_line_text_field", json: "json",
+  stringArray: "list.single_line_text_field", fileTypes: "list.single_line_text_field",
+};
+
+/** Both discovery and stored validations describe the same input types accepted by checkValidationInput. */
+export function definitionType(name: string) {
+  const parsed = parseType(name);
+  const base = parsed?.base ?? name;
+  const supportedValidations = Object.entries(validationNames(name)).map(([name, kind]) => ({
+    name, type: kind === "unitValue" ? base : RULE_TYPES[kind],
+  }));
+  return {
+    name, category: isReferenceType(name) ? "REFERENCE" : CATEGORIES[base] ?? base.toUpperCase(),
+    supportsDefinitionMigrations: parsed !== null, supportedValidations,
+  };
+}
+
+export function typedValidations(type: ReturnType<typeof definitionType>, validations: unknown[] = []) {
+  return stored(validations).map(({ name, value }) => ({
+    name, value, type: type.supportedValidations.find((rule) => rule.name === name)?.type ?? "single_line_text_field",
+  }));
 }
 
 const MAX_PATTERN = 200;
@@ -216,7 +247,7 @@ export function checkValidationInput(type: string, raw: unknown, at: (string | n
     }
     const { name, value: rawValue } = entry as Validation;
     const kind = names[name];
-    if (!kind) throw userError(400, [...here, "name"], `${type} takes no validation named ${name}`, "INVALID_OPTION");
+    if (!Object.hasOwn(names, name)) throw userError(400, [...here, "name"], `${type} takes no validation named ${name}`, "INVALID_OPTION");
     if (seen.has(name)) throw userError(400, [...here, "name"], `${name} is given twice`, "DUPLICATE_OPTION");
     seen.add(name);
     const value = kind === "gid" ? inboundGid(rawValue) : rawValue;
@@ -231,6 +262,18 @@ const stored = (validations: unknown[]): Validation[] =>
 const NUMERIC_RULES = new Set(["min", "max", "max_precision", "scale_min", "scale_max", "list.min", "list.max"]);
 const CHECKED_KINDS = new Set<Kind>(["int", "signedInt", "decimal", "date", "dateTime"]);
 const TEXT_BASES = new Set(["single_line_text_field", "multi_line_text_field", "id"]);
+
+/** Some rules can be stored before Commerce can evaluate them. A definition link requires proof for every rule. */
+export function canVerifyValidations(type: string, validations: unknown[]): boolean {
+  if (!validations.length) return true;
+  const kinds = validationNames(type);
+  const rules = stored(validations);
+  return rules.length === validations.length && rules.every(({ name }) => {
+    if (!Object.hasOwn(kinds, name)) return false;
+    if (NUMERIC_RULES.has(name)) return CHECKED_KINDS.has(kinds[name]);
+    return name === "regex" || name === "choices" || name === "allowed_domains" || name === "file_type_options";
+  });
+}
 
 /**
  * The reason `value` (as stored, so a list is JSON text) breaks a definition's validations, or null. A rule that is stored but cannot be read (a definition
@@ -284,6 +327,19 @@ function parseList(raw: string): string[] | null {
   } catch { return null; }
 }
 
+/** The wire format allows 18-digit integers and arbitrary decimal fractions. Compare digits without rounding to doubles. */
+function compareDecimals(a: string, b: string) {
+  const [left, lf = ""] = a.replace(/^-?0*/, "").split(".");
+  const [right, rf = ""] = b.replace(/^-?0*/, "").split(".");
+  const negative = a.startsWith("-") && (left.length > 0 || /[1-9]/.test(lf));
+  const otherNegative = b.startsWith("-") && (right.length > 0 || /[1-9]/.test(rf));
+  if (negative !== otherNegative) return negative ? -1 : 1;
+  const fractionLength = Math.max(lf.length, rf.length);
+  const compare = (x: string, y: string) => x === y ? 0 : x < y ? -1 : 1;
+  const magnitude = left.length - right.length || compare(left, right) || compare(lf.padEnd(fractionLength, "0"), rf.padEnd(fractionLength, "0"));
+  return negative ? -magnitude : magnitude;
+}
+
 function itemProblem(base: string, rules: Map<string, string>, item: unknown): string | null {
   const text = typeof item === "string" ? item : "";
   switch (base) {
@@ -301,22 +357,40 @@ function itemProblem(base: string, rules: Map<string, string>, item: unknown): s
       }
       return null;
     }
+    case "link":
     case "url": {
       const domains = rules.get("allowed_domains");
       if (domains === undefined) return null;
       let host = "";
-      try { host = new URL(text).hostname.toLowerCase(); } catch { /* the type check already refused it */ }
+      try {
+        const link = typeof item === "string" && base === "link" ? JSON.parse(item) : item;
+        host = new URL(base === "link" ? link.url : text).hostname.toLowerCase();
+      } catch { return "must include a valid domain"; }
       const list = parseList(domains);
       if (!list) return "cannot be checked: the allowed domains on this field are not valid, edit the definition";
       const allowed = list.map((d) => d.toLowerCase());
       return allowed.some((d) => host === d || host.endsWith(`.${d}`)) ? null : `the domain must be one of ${allowed.join(", ")}`;
     }
+    case "file_reference": {
+      const options = rules.get("file_type_options");
+      if (options === undefined) return null;
+      const allowed = parseList(options);
+      if (!allowed || allowed.some((kind) => !FILE_TYPES.has(kind))) return "cannot be checked: the file types on this field are not valid, edit the definition";
+      const kind = parseReferenceGid(text)?.type;
+      return kind && allowed.includes(kind === "MediaImage" ? "Image" : kind) ? null : `the file must be one of ${allowed.join(", ")}`;
+    }
     case "number_integer":
-    case "number_decimal": {
-      const n = Number(text), min = rules.get("min"), max = rules.get("max"), precision = rules.get("max_precision");
-      if (min !== undefined && n < Number(min)) return `must be at least ${min}`;
-      if (max !== undefined && n > Number(max)) return `must be at most ${max}`;
-      if (precision !== undefined && (text.split(".")[1]?.length ?? 0) > Number(precision)) return `can have at most ${precision} decimal places`;
+    case "number_decimal":
+    case "money": {
+      const min = rules.get("min"), max = rules.get("max"), precision = rules.get("max_precision");
+      let amount = text;
+      if (base === "money") {
+        try { amount = JSON.parse(text)?.amount; } catch { return "is not a valid amount"; }
+      }
+      if (typeof amount !== "string" || !/^-?\d+(?:\.\d+)?$/.test(amount)) return "is not a valid amount";
+      if (min !== undefined && compareDecimals(amount, min) < 0) return `must be at least ${min}`;
+      if (max !== undefined && compareDecimals(amount, max) > 0) return `must be at most ${max}`;
+      if (precision !== undefined && (amount.split(".")[1]?.length ?? 0) > Number(precision)) return `can have at most ${precision} decimal places`;
       return null;
     }
     case "date": {
@@ -339,13 +413,6 @@ function itemProblem(base: string, rules: Map<string, string>, item: unknown): s
       if (max !== undefined && rating.max !== Number(max)) return `scale_max must be ${max}`;
       if (min !== undefined && rating.value < rating.min) return `must be at least ${min}`;
       if (max !== undefined && rating.value > rating.max) return `must be at most ${max}`;
-      return null;
-    }
-    case "money": {
-      const amount = Number((item as { amount?: unknown } | null)?.amount ?? (() => { try { return (JSON.parse(text) as { amount?: unknown }).amount; } catch { return NaN; } })());
-      const min = rules.get("min"), max = rules.get("max");
-      if (min !== undefined && amount < Number(min)) return `must be at least ${min}`;
-      if (max !== undefined && amount > Number(max)) return `must be at most ${max}`;
       return null;
     }
     default: return null;

@@ -64,6 +64,146 @@ describe("Admin merchant metafield definitions and deletion", () => {
     return body.data;
   }
 
+  test("type discovery describes value and list validations in Shopify's wire types", async () => {
+    const { metafieldDefinitionTypes } = await gql(`{
+      metafieldDefinitionTypes { name category supportsDefinitionMigrations supportedValidations { name type } }
+    }`, {});
+    const types = new Map<string, Json>(metafieldDefinitionTypes.map((t: Json) => [t.name, t]));
+    assert.equal(types.size, metafieldDefinitionTypes.length);
+    assert.deepEqual(types.get("boolean"), {
+      name: "boolean", category: "TRUE_FALSE", supportsDefinitionMigrations: true, supportedValidations: [],
+    });
+    assert.deepEqual(types.get("list.number_decimal"), {
+      name: "list.number_decimal", category: "NUMBER", supportsDefinitionMigrations: true, supportedValidations: [
+        { name: "min", type: "number_decimal" }, { name: "max", type: "number_decimal" },
+        { name: "max_precision", type: "number_integer" }, { name: "list.min", type: "number_integer" }, { name: "list.max", type: "number_integer" },
+      ],
+    });
+    assert.equal(types.get("list.weight")?.supportedValidations[0].type, "weight");
+    assert.equal(types.get("list.metaobject_reference")?.category, "REFERENCE");
+    assert.equal(types.get("date")?.category, "DATE_TIME");
+    assert.equal(types.get("link")?.supportedValidations[0].type, "list.single_line_text_field");
+    for (const type of types.values()) {
+      for (const rule of type.supportedValidations) assert.ok(types.has(rule.type), `${type.name}.${rule.name}`);
+    }
+  });
+
+  test("a definition adopts only valid values and exposes invalid ones separately within one shop and owner type", async () => {
+    const app = await install("Definition editor", ["write_products"]);
+    const other = await seedShop(w.db);
+    const otherKey = (await createKey(w.db, { orgId: other.orgId, kind: "person", role: "owner", display: "Other shop" })).key;
+    const selector = { namespace: "parts", key: "length" };
+    const identifier = { ...selector, ownerType: "PRODUCTVARIANT" };
+    const item = (ownerId: string, value: string) => ({ ownerId, ...selector, value, type: "single_line_text_field" });
+    const items = [item(w.shop.A.gid, "11"), item(w.shop.B.gid, "30"), item("gid://shopify/Product/100", "19")];
+    for (const token of [app.token, otherKey]) assert.deepEqual((await gql(set, { items }, token)).result.userErrors, []);
+    const fields = 'type value definition { id type { name category } validations { name value type } }';
+    const read = `query($identifier:MetafieldDefinitionIdentifierInput!){
+      result:metafieldDefinition(identifier:$identifier) {
+        all:metafieldsCount valid:metafieldsCount(validationStatus:VALID) invalid:metafieldsCount(validationStatus:INVALID)
+        good:metafields(first:2,validationStatus:VALID) { nodes { ${fields} } }
+        bad:metafields(first:2,validationStatus:INVALID) { nodes { ${fields} } }
+      }
+      product(id:"gid://shopify/Product/100"){metafield(namespace:"parts",key:"length"){ ${fields} }}
+      productVariant(id:"gid://shopify/ProductVariant/11"){metafield(namespace:"parts",key:"length"){ ${fields} }}
+    }`;
+    const query = (token = app.token) => gql(read, { identifier }, token);
+    const original = { type: "single_line_text_field", value: "11", definition: null };
+    assert.deepEqual((await query()).productVariant.metafield, original);
+    const input = { ...identifier, name: "Length", type: "number_integer", validations: [{ name: "max", value: "20" }] };
+    const made = (await gql(create, { input }, app.token, "adopt-values")).result;
+    assert.deepEqual(made.userErrors, []);
+    assert.deepEqual((await gql(create, { input }, app.token, "adopt-values")).result, made);
+    const expected = {
+      type: "number_integer", value: "11", definition: { id: made.createdDefinition.id,
+        type: { name: "number_integer", category: "NUMBER" }, validations: [{ name: "max", type: "number_integer", value: "20" }] },
+    };
+    const migrated = await query();
+    assert.deepEqual(migrated.productVariant.metafield, expected);
+    assert.deepEqual(migrated.product.metafield, { ...original, value: "19" });
+    assert.deepEqual(migrated.result, { all: 2, valid: 1, invalid: 1, good: { nodes: [expected] }, bad: { nodes: [{ ...original, value: "30" }] } });
+    assert.deepEqual((await query(otherKey)).productVariant.metafield, original);
+    assert.deepEqual((await gql(edit, { input: { ...identifier, validations: [{ name: "max", value: "9" }] } }, app.token)).result.userErrors, []);
+    const tightened = await query();
+    assert.equal(tightened.productVariant.metafield.definition, null);
+    assert.equal(tightened.result.invalid, 2);
+    assert.equal(tightened.result.good.nodes.length, 0);
+    const page = async (after?: string) => (await gql(`query($identifier:MetafieldDefinitionIdentifierInput!,$after:String) {
+      result:metafieldDefinition(identifier:$identifier){
+        page:metafields(first:1,after:$after,validationStatus:INVALID) { nodes { value definition { id } } pageInfo { endCursor hasNextPage } }
+      }
+    }`, { identifier, after }, app.token)).result.page;
+    const first = await page();
+    assert.equal(first.pageInfo.hasNextPage, true);
+    const last = await page(first.pageInfo.endCursor);
+    assert.equal(last.pageInfo.hasNextPage, false);
+    assert.deepEqual([...first.nodes, ...last.nodes], [{ value: "11", definition: null }, { value: "30", definition: null }]);
+    const fix = set.replace("metafields { key }", "metafields { definition { id } }");
+    const fixed = await gql(fix, { items: [{ ownerId: w.shop.A.gid, ...selector, value: "8" }] }, app.token);
+    assert.deepEqual(fixed.result.metafields, [{ definition: { id: made.createdDefinition.id } }]);
+    assert.equal((await query()).result.valid, 1);
+    await w.db.update(metafieldDefinitions).set({ appId: app.id }).where(and(eq(metafieldDefinitions.orgId, w.shop.orgId),
+      eq(metafieldDefinitions.namespace, selector.namespace), eq(metafieldDefinitions.key, selector.key)));
+    const privateField = await query();
+    assert.equal(privateField.result, null);
+    assert.equal(privateField.productVariant.metafield, null);
+  });
+
+  test("migration stores canonical reference lists and rolls back if normalization makes two values identical", async () => {
+    const selector = { namespace: "repair", key: "replacement" };
+    const item = (ownerId: string, value: string) => ({ ...selector, ownerId, type: "single_line_text_field", value });
+    const raw = '[ "gid://archway/Product/100" ]';
+    const canonical = '["gid://shopify/Product/100"]';
+    const items = [item(w.shop.A.gid, raw), item(w.shop.B.gid, canonical)];
+    assert.deepEqual((await gql(set, { items })).result.userErrors, []);
+    const input = { ...selector, ownerType: "PRODUCTVARIANT", type: "list.product_reference", name: "Replacement",
+      capabilities: { uniqueValues: { enabled: true } } };
+    const read = async () => (await gql(`{
+      productVariant(id:"gid://shopify/ProductVariant/11"){
+        metafield(namespace:"repair",key:"replacement"){ type value compareDigest definition { id } }
+      }
+    }`, {})).productVariant.metafield;
+    const before = await read();
+    assert.equal(before.value, raw);
+    const conflict = (await gql(create, { input })).result;
+    assert.equal(conflict.userErrors[0]?.code, "INVALID_CAPABILITY");
+    assert.equal(conflict.createdDefinition, null);
+    assert.deepEqual(await read(), before);
+    assert.deepEqual((await gql(set, { items: [item(w.shop.B.gid, "[]")] })).result.userErrors, []);
+    const made = (await gql(create, { input }, owner.key, "canonical-adoption")).result;
+    assert.deepEqual(made.userErrors, []);
+    const migrated = await read();
+    assert.equal(migrated.type, input.type);
+    assert.equal(migrated.value, canonical);
+    assert.equal(migrated.definition.id, made.createdDefinition.id);
+    assert.notEqual(migrated.compareDigest, before.compareDigest);
+    assert.deepEqual((await gql(create, { input }, owner.key, "canonical-adoption")).result, made);
+    assert.deepEqual(await read(), migrated);
+    const duplicate = await gql(set, { items: [{ ownerId: w.shop.B.gid, ...selector, value: raw }] });
+    assert.equal(duplicate.result.metafields, null);
+  });
+
+  test("stored schema rules without an evaluator cannot adopt or certify a value", async () => {
+    const selector = { namespace: "parts", key: "schema_check" };
+    const identifier = { ...selector, ownerType: "PRODUCTVARIANT" };
+    const items = [
+      { ownerId: w.shop.A.gid, ...selector, type: "json", value: '{"width":8}' },
+      { ownerId: w.shop.B.gid, ...selector, type: "single_line_text_field", value: '{"width":9}' },
+    ];
+    assert.deepEqual((await gql(set, { items })).result.userErrors, []);
+    const input = { ...identifier, name: "Spec", type: "json", validations: [{ name: "schema", value: '{"type":"string"}' }] };
+    assert.deepEqual((await gql(create, { input })).result.userErrors, []);
+    const { result } = await gql(`query($identifier:MetafieldDefinitionIdentifierInput!){
+      result:metafieldDefinition(identifier:$identifier) {
+        valid:metafieldsCount(validationStatus:VALID) invalid:metafieldsCount(validationStatus:INVALID)
+        metafields(first:2,validationStatus:INVALID){ nodes { type value definition { id } } }
+      }
+    }`, { identifier });
+    assert.deepEqual(result, {
+      valid: 0, invalid: 2, metafields: { nodes: items.map(({ type, value }) => ({ type, value, definition: null })) },
+    });
+  });
+
   test("an app with product access can manage merchant definitions and delete only the requested values", async () => {
     const { token } = await install("Product writer", ["write_products"]);
     const identifier = { ownerType: "PRODUCT", namespace: "warehouse", key: "aisle" };
@@ -180,7 +320,18 @@ describe("Admin merchant metafield definitions and deletion", () => {
     assert.deepEqual((await gql(set, { items: [{ ...target, value: "Survey" }] })).result.userErrors, []);
     assert.equal((await post(values, { identifier }, limited.token)).errors[0].extensions.code, "ACCESS_DENIED");
     assert.equal((await gql(values, { identifier }, reader.token)).result.metafieldsCount, 1);
+    const filtered = `query($identifier:MetafieldDefinitionIdentifierInput!){
+      result:metafieldDefinition(identifier:$identifier) {
+        valid:metafieldsCount(validationStatus:VALID) invalid:metafieldsCount(validationStatus:INVALID)
+        metafields(first:5,validationStatus:VALID) { nodes { definition { id } } }
+      }
+    }`;
+    assert.equal((await post(filtered, { identifier }, limited.token)).errors[0].extensions.code, "ACCESS_DENIED");
+    assert.deepEqual((await gql(filtered, { identifier }, reader.token)).result, {
+      valid: 1, invalid: 0, metafields: { nodes: [{ definition: { id: made.result.createdDefinition.id } }] },
+    });
     await w.db.update(orders).set({ createdAt: new Date("2019-01-01") }).where(and(eq(orders.orgId, w.shop.orgId), eq(orders.id, order.id)));
+    assert.deepEqual((await gql(filtered, { identifier }, reader.token)).result, { valid: 0, invalid: 0, metafields: { nodes: [] } });
     assert.deepEqual((await gql(values, { identifier }, reader.token)).result, { metafieldsCount: 0, metafields: { nodes: [] } });
     assert.equal((await gql(values, { identifier })).result.metafieldsCount, 1);
   });

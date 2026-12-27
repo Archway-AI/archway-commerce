@@ -97,8 +97,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "id", "name", "type", "description", "displayNameKey", "createdAt", "updatedAt", "fieldDefinitions", "capabilities", "access", "metaobjectsCount",
   ],
   MetaobjectFieldDefinition: ["key", "name", "description", "required", "type", "validations"],
-  MetafieldDefinitionType: ["name"],
-  MetafieldDefinitionValidation: ["name", "value"],
+  MetafieldDefinitionType: ["category", "name", "supportedValidations", "supportsDefinitionMigrations"],
+  MetafieldDefinitionValidation: ["name", "type", "value"],
   MetaobjectAccess: ["storefront"],
   MetaobjectCapabilities: ["publishable"],
   ShopLocale: ["locale", "name", "primary", "published"],
@@ -311,7 +311,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   DiscountRedeemCodeBulkCreation: ["id", "createdAt", "done", "codesCount", "importedCount", "failedCount", "codes", "discountCode"],
   DiscountRedeemCodeBulkCreationCode: ["code", "discountRedeemCode", "errors"],
   DiscountCombinesWith: ["orderDiscounts", "productDiscounts", "shippingDiscounts"],
-  Metafield: ["id", "namespace", "key", "type", "value", "ownerType", "legacyResourceId", "compareDigest", "createdAt", "updatedAt", "sizeInBytes", "jsonValue"],
+  Metafield: ["id", "definition", "namespace", "key", "type", "value", "ownerType", "legacyResourceId", "compareDigest", "createdAt", "updatedAt", "sizeInBytes", "jsonValue"],
   // Contracts retain the agreed unit price. There are no scheduled price changes on native lines.
   SubscriptionContract: [
     "app",
@@ -388,7 +388,7 @@ const UNION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
 /** Concrete types that must be kept whenever their interface (Media) is reachable. */
 const EXTRA_INTERFACE_IMPLEMENTORS: Record<string, readonly string[]> = {
   Publishable: ["Product", "Collection"],
-  SegmentFilter: ["SegmentAssociationFilter", "SegmentEnumFilter", "SegmentFloatFilter", "SegmentIntegerFilter"],
+  SegmentFilter: ["SegmentAssociationFilter", "SegmentEnumFilter", "SegmentFloatFilter", "SegmentIntegerFilter", "SegmentBooleanFilter", "SegmentDateFilter", "SegmentEventFilter", "SegmentStringFilter"],
   MarketRegion: ["MarketRegionCountry"],
   CalculatedDiscountApplication: ["CalculatedManualDiscountApplication"],
   ReturnLineItemType: ["ReturnLineItem"],

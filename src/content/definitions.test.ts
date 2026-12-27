@@ -2,12 +2,22 @@
 // the validations a value is held to, and metaobject definitions with access, capabilities and field descriptions.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { checkValidationInput, regexBudget, unsafeRegex, validationProblem } from "./validations.ts";
+import { canVerifyValidations, checkValidationInput, regexBudget, unsafeRegex, validationProblem } from "./validations.ts";
 import { normalizeValue, parseType } from "./values.ts";
 import { mockShop } from "./test-support.ts";
 import type { MockShop } from "./test-support.ts";
 
 describe("validations registry", () => {
+  test("a stored rule with no value evaluator cannot certify a definition match", () => {
+    for (const [type, name] of [
+      ["json", "schema"], ["list.mixed_reference", "metaobject_definition_ids"], ["metaobject_reference", "metaobject_definition_type"],
+      ["dimension", "max"], ["list.weight", "min"], ["volume", "max"], ["single_line_text_field", "unrecognized"],
+    ]) assert.equal(canVerifyValidations(type, [{ name, value: "1" }]), false, `${type}.${name}`);
+    assert.equal(canVerifyValidations("list.weight", [{ name: "list.min", value: "1" }]), true);
+    assert.equal(canVerifyValidations("number_integer", [{ name: "min", value: "0" }]), true);
+    assert.equal(canVerifyValidations("number_integer", [null]), false);
+  });
+
   test("definition and field references are stored as Shopify GIDs", () => {
     const name = "metaobject_definition_id";
     const check = (value: string) => checkValidationInput("metaobject_reference", [{ name, value }]);
@@ -23,6 +33,7 @@ describe("validations registry", () => {
     assert.equal(code("single_line_text_field", [{ name: "min", value: "1" }, { name: "min", value: "2" }])?.code, "DUPLICATE_OPTION");
     assert.equal(code("single_line_text_field", [{ name: "min", value: "many" }])?.code, "INVALID");
     assert.equal(code("single_line_text_field", [{ name: "choices", value: "not json" }])?.code, "INVALID");
+    assert.equal(code("single_line_text_field", [{ name: "constructor", value: "1" }])?.code, "INVALID_OPTION");
     assert.equal(code("list.single_line_text_field", [{ name: "list.max", value: "3" }, { name: "max", value: "9" }]), null);
     assert.equal(code("single_line_text_field", [{ name: "list.max", value: "3" }])?.code, "INVALID_OPTION", "list.max is for list types only");
     assert.equal(code("boolean", [{ name: "min", value: "1" }])?.code, "INVALID_OPTION");
@@ -56,9 +67,18 @@ describe("validations registry", () => {
     assert.match(validationProblem("single_line_text_field", rules(["choices", '["S","M"]']), "L") ?? "", /must be one of S, M/);
     assert.match(validationProblem("number_decimal", rules(["max_precision", "2"]), "1.234") ?? "", /at most 2 decimal/);
     assert.match(validationProblem("number_integer", rules(["max", "5"]), "6") ?? "", /at most 5/);
+    assert.match(validationProblem("number_integer", rules(["max", "9007199254740992"]), "9007199254740993") ?? "", /at most/);
+    assert.match(validationProblem("number_decimal", rules(["min", "-1.00000000000000001"]), "-1.00000000000000002") ?? "", /at least/);
+    assert.equal(validationProblem("number_decimal", rules(["max", "-000.00"]), "000.000"), null);
+    assert.equal(validationProblem("number_decimal", rules(["min", "1.200"]), "0001.2"), null);
+    assert.equal(validationProblem("file_reference", rules(["file_type_options", '["Image"]']), "gid://shopify/MediaImage/12"), null);
+    assert.match(validationProblem("list.file_reference", rules(["file_type_options", '["Image"]']), '["gid://shopify/MediaImage/12","gid://shopify/Video/13"]') ?? "", /must be one of Image/);
     assert.match(validationProblem("date", rules(["min", "2026-01-01"]), "2025-12-31") ?? "", /on or after/);
     assert.match(validationProblem("url", rules(["allowed_domains", '["example.com"]']), "https://evil.test/x") ?? "", /domain must be/);
     assert.equal(validationProblem("url", rules(["allowed_domains", '["example.com"]']), "https://shop.example.com/x"), null);
+    assert.equal(validationProblem("link", rules(["allowed_domains", '["example.com"]']), '{"text":"Here","url":"https://shop.example.com/x"}'), null);
+    assert.match(validationProblem("list.link", rules(["allowed_domains", '["example.com"]']),
+      '[{"text":"Here","url":"https://shop.example.com/x"},{"text":"There","url":"https://example.com.evil.test"}]') ?? "", /domain must be/);
     assert.match(validationProblem("list.number_integer", rules(["list.max", "2"]), '["1","2","3"]') ?? "", /at most 2 items/);
     assert.match(validationProblem("list.number_integer", rules(["max", "5"]), '["1","9"]') ?? "", /at most 5/);
     assert.match(validationProblem("money", rules(["max", "10"]), '{"amount":"12.00","currency_code":"USD"}') ?? "", /at most 10/);

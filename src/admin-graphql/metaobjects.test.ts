@@ -13,7 +13,8 @@ import type { Json, World } from "../subscriptions/test-support.ts";
 const errorSelection = "userErrors { field code message }";
 const entry = "id type handle displayName values capabilities { publishable { status } } fields { key type value jsonValue }";
 const definition = `id name type metaobjectsCount access { storefront } capabilities { publishable { enabled } }
-  fieldDefinitions { key name type { name } description required validations { name value } }`;
+  fieldDefinitions { key name type { name category supportsDefinitionMigrations supportedValidations { name type } }
+    description required validations { name type value } }`;
 const define = `mutation ($input: MetaobjectDefinitionCreateInput!) {
   result: metaobjectDefinitionCreate(definition: $input) { metaobjectDefinition { ${definition} } ${errorSelection} }
 }`;
@@ -68,8 +69,13 @@ describe("Admin GraphQL merchant metaobjects", () => {
     const def = made.metaobjectDefinition;
     assert.equal(def.access.storefront, "NONE");
     assert.equal(def.capabilities.publishable.enabled, false);
-    assert.deepEqual(def.fieldDefinitions[0], { key: "label", name: "label", type: { name: "single_line_text_field" }, required: true,
-      description: null, validations: [{ name: "min", value: "2" }] });
+    assert.deepEqual(def.fieldDefinitions[0], {
+      key: "label", name: "label", required: true, description: null, validations: [{ name: "min", type: "number_integer", value: "2" }],
+      type: { name: "single_line_text_field", category: "TEXT", supportsDefinitionMigrations: true, supportedValidations: [
+        { name: "min", type: "number_integer" }, { name: "max", type: "number_integer" },
+        { name: "regex", type: "single_line_text_field" }, { name: "choices", type: "list.single_line_text_field" },
+      ] },
+    });
     const id = def.id;
     const read = await gql(`query ($type: String!, $id: ID!) {
       byType: metaobjectDefinitionByType(type: $type) { ${definition} }

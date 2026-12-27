@@ -5,7 +5,7 @@ import { and, eq } from "drizzle-orm";
 import { createApp, installApp } from "../apps/store.ts";
 import { seedShop } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
-import { customers, customerSegments, govRequests } from "../db/schema.ts";
+import { customers, customerSegments, govRequests, metafieldDefinitions, metafields } from "../db/schema.ts";
 import { createKey } from "../governance/keys.ts";
 import { setLogSink } from "../ops/log.ts";
 import { ADMIN_TOKEN, world, type Json, type World } from "../subscriptions/test-support.ts";
@@ -94,6 +94,10 @@ describe("Admin saved customer segments", () => {
     const requests = () => w.t.db.select({ id: govRequests.id }).from(govRequests).where(eq(govRequests.orgId, w.shop.orgId));
     const before = await requests();
     for (const query of ["", "number_of_orders = 0 trailing", "number_of_orders <= 1.1", "number_of_orders < 9007199254740993", "amount_spent >= 1.234",
+      "customer_added_date = 2026-02-29", "last_order_date > -999999w", "first_order_date > -3x", "customer_email_domain = 'x@example.com'",
+      "customer_language = 'English'", "metafields.custom.missing IS TRUE", "orders_placed MATCHES (count = 1, count = 2)",
+      "orders_placed MATCHES (date BETWEEN -2m AND -10x)", "orders_placed MATCHES (amount >= 4.561)",
+      "orders_placed MATCHES (count = 1.2)", "orders_placed MATCHES (date >= -3m,)", "orders_placed MATCHES (unknown = 2)",
       "email_subscription_status = 'UNKNOWN'", "customer_tags CONTAINS 'open", "unknown = 1",
       "customer_tags CONTAINS 'ok' OR (number_of_orders > 1", "number_of_orders = 0 OR true",
       Array(21).fill("number_of_orders = 0").join(" OR ")]) {
@@ -177,12 +181,22 @@ describe("Admin saved customer segments", () => {
       tags: i === 0 ? ["Counter Gold", "Counter Platinum"] : ["Counter Hidden"],
     })));
     const discovery = await gql(`{
-      segmentFilters(first:10){nodes{queryName}}
+      segmentFilters(first:20){nodes{__typename queryName ... on SegmentEventFilter{
+        returnValueType parameters{queryName localizedName localizedDescription parameterType acceptsMultipleValues maxRange minRange optional}
+      }}}
       segmentFilterSuggestions(search:"Customer tags", first:1){nodes{__typename queryName multiValue localizedName}}
       segmentValueSuggestions(filterQueryName:"customer_tags", search:"counter",first:1){nodes{queryName localizedValue} pageInfo{endCursor hasNextPage}}
     }`, {});
     assert.deepEqual(discovery.segmentFilters.nodes.map((f: Json) => f.queryName).sort(),
-      ["amount_spent", "customer_tags", "email_subscription_status", "number_of_orders", "sms_subscription_status"]);
+      ["amount_spent", "customer_added_date", "customer_email_domain", "customer_language", "customer_tags", "email_subscription_status",
+        "first_order_date", "last_order_date", "number_of_orders", "orders_placed", "sms_subscription_status"]);
+    const event = discovery.segmentFilters.nodes.find((f: Json) => f.queryName === "orders_placed");
+    assert.equal(event.__typename, "SegmentEventFilter");
+    assert.equal(event.returnValueType, "Boolean");
+    assert.deepEqual(event.parameters.map((p: Json) => [p.queryName, p.parameterType, p.minRange, p.maxRange, p.optional, p.acceptsMultipleValues]), [
+      ["count", "Integer", 0, null, true, false], ["amount", "Float", 0, null, true, false], ["sum_amount", "Float", 0, null, true, false],
+      ["date", "Date", null, null, true, false],
+    ]);
     assert.deepEqual(discovery.segmentFilterSuggestions.nodes, [{
       __typename: "SegmentAssociationFilter", queryName: "customer_tags", multiValue: true, localizedName: "Customer tags",
     }]);
@@ -193,6 +207,89 @@ describe("Admin saved customer segments", () => {
       { after: values.pageInfo.endCursor });
     assert.deepEqual(next.segmentValueSuggestions.nodes, [{ queryName: "Counter Platinum" }]);
     assert.equal((await post('{segmentFilterSuggestions(search:" ",first:1){nodes{queryName}}}', {})).errors[0].extensions.code, "BAD_REQUEST");
+  });
+
+  test("calendar days and order events use the selected timezone, typed parameters and a shared history", async () => {
+    const orgId = w.shop.orgId;
+    const [buyer] = await w.t.db.insert(customers).values([0, 1].map(i => ({
+      orgId, id: randomUUID(), legacyId: BigInt(2570 + i), email: `timed-${i}@clock.test`, locale: i ? "fr" : "en-CA",
+      createdAt: new Date("2024-03-01T02:30:00Z"),
+    }))).returning();
+    await w.t.pool.query(`insert into base.cm__orders (org_id, id, legacy_id, number, customer_id, currency, subtotal_minor, total_minor,
+      stripe_amount_total_minor, financial_status, stripe_checkout_session_id, placed_at) values
+      ($1, gen_random_uuid(), 3581, 3581, $2, 'CAD', 2035, 2035, 2035, 'paid', 'test_clock_order1', '2024-03-01T02:30Z'),
+      ($1, gen_random_uuid(), 3582, 3582, $2, 'CAD', 1020, 1020, 1020, 'paid', 'test_clock_order2', '2024-03-01T03:30Z'),
+      ($1, gen_random_uuid(), 3583, 3583, $2, 'CAD', 1510, 1510, 1510, 'paid', 'test_clock_order3', '2024-03-02T18:30Z')`,
+      [orgId, buyer.id]);
+    const count = async (q: string, tz = "UTC") => (await gql(`query($q:String!, $tz:String!){
+      customerSegmentMembers(first:10, query:$q, timezone:$tz){totalCount}
+    }`, { q: `customer_email_domain = 'CLOCK.test' AND (${q})`, tz })).customerSegmentMembers.totalCount;
+    const calendar = "customer_added_date = 2024-02-29 AND first_order_date = 2024-02-29 AND last_order_date = 2024-03-02";
+    assert.equal(await count(calendar, "America/Toronto"), 1);
+    assert.equal(await count(calendar), 0);
+    assert.equal(await count("last_order_date IS NULL AND first_order_date IS NULL"), 1);
+    assert.equal(await count("customer_tags IS NULL AND email_subscription_status != 'SUBSCRIBED' AND sms_subscription_status != 'PENDING'"), 2);
+    assert.equal(await count("customer_tags IS NOT NULL OR customer_language IS NULL"), 0);
+    assert.equal(await count("customer_added_date BETWEEN 2024-03-01 AND today AND customer_language = 'en'"), 1);
+    assert.equal(await count("customer_language != 'en-CA' AND orders_placed NOT MATCHES ()"), 1);
+    assert.equal(await count("orders_placed MATCHES (amount >= 15.00, count = 2, sum_amount = 35.45)"), 1);
+    const event = "orders_placed MATCHES (count = 2, sum_amount = 30.55, date BETWEEN 2024-02-28 AND 2024-03-01)";
+    assert.equal(await count(event), 1);
+    assert.equal(await count(event.replace("30.55", "30.56")), 0);
+    assert.equal(await count("orders_placed MATCHES (date >= -1m)"), 0);
+    const query = `customer_email_domain = 'clock.test' AND customer_language = 'en-CA' AND ${event} AND orders_placed NOT MATCHES (amount >= 50.00)`;
+    const result = (await gql(create, { name: "Timed purchases", query })).result;
+    assert.deepEqual(result.userErrors, []);
+    assert.equal(result.segment.query, query);
+    const check = await gql(`query($id:ID!){customerSegmentMembership(customerId:"gid://shopify/Customer/2570",segmentIds:[$id]){memberships{isMember}}}`, { id: result.segment.id });
+    assert.deepEqual(check.customerSegmentMembership.memberships, [{ isMember: true }]);
+    await w.t.pool.query("update base.cm__shops set iana_timezone='America/Toronto' where org_id=$1", [orgId]);
+    const defaultZone = await gql(`query($q:String!){customerSegmentMembers(first:5,query:$q){totalCount}}`, { q: calendar });
+    assert.equal(defaultZone.customerSegmentMembers.totalCount, 1);
+    assert.equal((await post('{customerSegmentMembers(first:1,timezone:"Unknown/City",query:"customer_added_date = today"){totalCount}}', {})).errors[0].extensions.code, "BAD_USER_INPUT");
+    const suggestions = await gql(`{
+      dates:segmentValueSuggestions(filterQueryName:"orders_placed",functionParameterQueryName:"date",search:"yes"){nodes{queryName}}
+      domains:segmentValueSuggestions(filterQueryName:"customer_email_domain",search:"yahoo"){nodes{queryName}}
+      language:segmentValueSuggestions(filterQueryName:"customer_language",search:"en"){nodes{queryName}}
+    }`, {});
+    assert.deepEqual(suggestions.dates.nodes, [{ queryName: "yesterday" }]);
+    assert.deepEqual(suggestions.domains.nodes, [{ queryName: "yahoo.com" }, { queryName: "yahoo.ca" }]);
+    assert.deepEqual(suggestions.language.nodes, [{ queryName: "en-ca" }]);
+  });
+
+  test("Boolean customer metafields distinguish false, absent and inaccessible definitions", async () => {
+    const orgId = w.shop.orgId;
+    const foreign = await seedShop(w.t.db);
+    const base = { orgId, namespace: "custom", ownerType: "CUSTOMER" as const, type: "boolean", name: "Rewards", key: "rewards" };
+    await w.t.db.insert(metafieldDefinitions).values([base, { ...base, orgId: foreign.orgId, key: "other" },
+      { ...base, namespace: "app--123" }, { ...base, key: "text", type: "single_line_text_field" }]
+      .map((def, i) => ({ ...def, id: randomUUID(), legacyId: BigInt(880 + i) })));
+    const users = await w.t.db.insert(customers).values([0, 1, 2].map(i => ({
+      orgId, id: randomUUID(), legacyId: BigInt(2580 + i), email: `rewards-${i}@rewards.test`,
+    }))).returning();
+    await w.t.db.insert(metafields).values(["true", "false"].map((value, i) => ({
+      orgId, ownerId: users[i].id, ownerType: base.ownerType, namespace: base.namespace, key: base.key, type: base.type,
+      value, id: randomUUID(), legacyId: BigInt(890 + i),
+    })));
+    const name = "metafields.custom.rewards";
+    const suggestions = await gql(`{
+      segmentFilterSuggestions(search:"Rewards", first:5){nodes{__typename queryName localizedName multiValue}}
+      segmentValueSuggestions(filterQueryName:"metafields.custom.rewards",search:"tr"){nodes{queryName}}
+    }`, {});
+    assert.deepEqual(suggestions.segmentFilterSuggestions.nodes, [{ __typename: "SegmentBooleanFilter", queryName: name, localizedName: "Rewards", multiValue: false }]);
+    assert.deepEqual(suggestions.segmentValueSuggestions.nodes, [{ queryName: "TRUE" }]);
+    for (const [op, ids] of [["TRUE", [2580]], ["FALSE", [2581]], ["NULL", [2582]], ["NOT NULL", [2580, 2581]]] as const) {
+      const query = `customer_email_domain = 'rewards.test' AND ${name} IS ${op}`;
+      const result = (await gql(create, { name: `Rewards ${op}`, query })).result;
+      assert.deepEqual(result.userErrors, []);
+      assert.equal(result.segment.query, query);
+      const page = await gql(`query($id:ID!){customerSegmentMembers(segmentId:$id, first:5){edges{node{id}}}}`, { id: result.segment.id });
+      assert.deepEqual(page.customerSegmentMembers.edges.map((e: Json) => e.node.id).sort(), ids.map(id => `gid://shopify/CustomerSegmentMember/${id}`));
+    }
+    for (const key of ["custom.other", "custom.text", "app--123.rewards"]) {
+      const result = (await gql(create, { name: "Denied definition", query: `metafields.${key} IS NULL` })).result;
+      assert.deepEqual(result.userErrors[0].field, ["query"]);
+    }
   });
 
   test("both customer permissions and personal access are required across nodes, lists, counts and writes", async () => {
@@ -227,6 +324,9 @@ describe("Admin saved customer segments", () => {
     assert.deepEqual((await gql(limited, {}, reader)).customerSegmentMembers.edges[0].node,
       { lastOrderId: null, numberOfOrders: "0", amountSpent: { amount: "0.0" } });
     assert.equal((await gql(limited, {})).customerSegmentMembers.edges[0].node.lastOrderId, "gid://shopify/Order/5518");
+    const events = `{customerSegmentMembers(query:"customer_tags CONTAINS 'Old buyer' AND orders_placed MATCHES (count >= 1) AND first_order_date IS NOT NULL", first:1){totalCount}}`;
+    assert.equal((await gql(events, {}, reader)).customerSegmentMembers.totalCount, 0);
+    assert.equal((await gql(events, {})).customerSegmentMembers.totalCount, 1);
     for (const token of [agent, products]) {
       for (const query of [audience, "{segmentFilters(first:1){nodes{queryName}}}",
         '{segmentFilterSuggestions(first:1,search:"email"){nodes{queryName}}}',

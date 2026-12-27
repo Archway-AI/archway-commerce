@@ -17,7 +17,7 @@ import { legacyIdFromString, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
 import { ADMIN_DEFAULT_PAGE_SIZE, checkBound, checkInputSize, connection, cursorKey, paginateInSql, type PageArgs, type PageSort } from "./paging.ts";
 import { customerNode, findCustomerByGid, loadShopRow } from "./queries.ts";
-import { availableFilters, valueSuggestions, type SuggestionArgs } from "./segments-discovery.ts";
+import { availableFilters, booleanFilters, valueSuggestions, type SuggestionArgs } from "./segments-discovery.ts";
 import { dateMatches, idMatches, searchInSql, textMatches } from "./sql-search.ts";
 
 function invalid(message: string): never {
@@ -29,16 +29,17 @@ const comparisons = new Map(Object.entries(operators).map(([op, token]) => [toke
 
 // Limit the grammar to predicates with an exact native representation. The native parser
 // checks the final tree, including its subscription states, integer ranges and group sizes.
-function parseQuery(source: string, currency: string): QueryAst {
+async function parseQuery(ctx: AdminGraphqlCtx, source: string, currency: string): Promise<QueryAst> {
   if (source.length > 8192) invalid("The segment query is too long.");
   const tokens: string[] = [];
   const input = source.trim();
-  const token = /\s*([a-z_][a-z_0-9]*|\d+(?:\.\d+)?\b|'[^'\\\x00-\x1f]*'|>=|<=|!=|[()=<>])/iy;
+  const token = /\s*(metafields\.[a-z0-9_-]+\.[a-z0-9_-]+|[a-z_][a-z_0-9]*|\d{4}-\d\d-\d\d\b|-\d+[dwmy]\b|\d+(?:\.\d+)?\b|'[^'\\\x00-\x1f]*'|>=|<=|!=|[(),=<>])/iy;
   while (token.lastIndex < input.length) {
     const match = token.exec(input);
     if (!match) invalid("Unsupported segment syntax.");
     tokens.push(match[1]);
   }
+  const booleans = tokens.some(t => t.startsWith("metafields.")) ? await booleanFilters(ctx) : [];
   let at = 0;
   const take = (word: string) => {
     if (tokens[at]?.toUpperCase() !== word) return false;
@@ -53,6 +54,35 @@ function parseQuery(source: string, currency: string): QueryAst {
     return inner;
   };
 
+  const comparison = () => comparisons.get(tokens[at++]) ?? invalid("Unsupported segment operator.");
+  const amount = (value: string) => {
+    if (!/^\d{1,19}(\.\d{1,3})?$/.test(value)) invalid("Expected a decimal amount.");
+    return String(toMinor(value, currency));
+  };
+  const nullOperator = () => {
+    const op = take("NOT") ? "ne" : "eq";
+    if (!take("NULL")) invalid("Expected NULL or NOT NULL.");
+    return op;
+  };
+  function dateCondition(field: string) {
+    if (!take("BETWEEN")) return { field, op: comparison(), value: tokens[at++]?.toLowerCase() };
+    const from = tokens[at++]?.toLowerCase();
+    if (!take("AND")) invalid("Expected AND between dates.");
+    const to = tokens[at++]?.toLowerCase();
+    if (field === "date") return { field, op: "between", value: [from, to] };
+    return { combinator: "all", predicates: [{ field, op: "gte", value: from }, { field, op: "lte", value: to }] };
+  }
+
+  function orderParameter() {
+    const field = tokens[at++]?.toLowerCase();
+    if (field === "date") return dateCondition(field);
+    const op = comparison();
+    const token = tokens[at++];
+    if (field === "count" && /^\d{1,16}$/.test(token)) return { field, op, value: Number(token) };
+    if (field === "amount" || field === "sum_amount") return { field, op, value: amount(token) };
+    invalid("Invalid orders_placed parameter.");
+  }
+
   function atom(depth: number): object {
     if (take("(")) {
       if (depth >= 4) invalid("Segment groups are nested too deeply.");
@@ -60,16 +90,42 @@ function parseQuery(source: string, currency: string): QueryAst {
       if (!take(")")) invalid("Expected a closing parenthesis.");
       return expression;
     }
-    const field = tokens[at++]?.toLowerCase();
+    const name = tokens[at++];
+    const field = name?.toLowerCase();
+    if (field === "customer_email_domain" || field === "customer_language") {
+      if (take("IS")) return { field, op: nullOperator(), value: null };
+      return { field, op: comparison(), value: literal() };
+    }
+    if (field === "customer_added_date" || field === "first_order_date" || field === "last_order_date") {
+      if (take("IS")) return { field, op: nullOperator(), value: null };
+      return dateCondition(field);
+    }
+    if (booleans.some(f => f.queryName === name)) {
+      if (!take("IS")) invalid("Boolean metafields require IS.");
+      const [, namespace, key] = name.split(".");
+      const boolean = take("TRUE") ? true : take("FALSE") ? false : null;
+      return { field: "customer_metafield", op: boolean === null ? nullOperator() : "eq", value: { namespace, key, boolean } };
+    }
+    if (field === "orders_placed") {
+      if (take("IS")) return { field, op: nullOperator() === "eq" ? "not_matches" : "matches", value: [] };
+      const op = take("NOT") ? "not_matches" : "matches";
+      if (!take("MATCHES") || !take("(")) invalid("Expected MATCHES followed by a parameter list.");
+      const value = [];
+      if (!take(")")) {
+        do { value.push(orderParameter()); } while (take(","));
+        if (!take(")")) invalid("Expected a closing parenthesis after order parameters.");
+      }
+      return { field, op, value };
+    }
     if (field === "customer_tags") {
+      if (take("IS")) return { field: "tag", op: nullOperator(), value: null };
       const inverse = take("NOT");
       if (!take("CONTAINS")) invalid("Tags require CONTAINS or NOT CONTAINS.");
       return { field: "tag", op: inverse ? "not_has" : "has", value: literal() };
     }
     if (field === "email_subscription_status" || field === "sms_subscription_status") {
-      if (!take("=")) invalid("Subscription status requires equality.");
       return { field: field === "email_subscription_status" ? "email_marketing_state" : "sms_marketing_state",
-        op: "eq", value: literal().toLowerCase() };
+        op: comparison(), value: literal().toLowerCase() };
     }
     if (field !== "number_of_orders" && field !== "amount_spent") invalid("Unsupported segment filter.");
     const numeric = (op: string) => {
@@ -82,15 +138,14 @@ function parseQuery(source: string, currency: string): QueryAst {
         if (op === "lt" && n > 0) return { field: "orders_count", op: "lte", value: n - 1 };
         return { field: "orders_count", op, value: n };
       }
-      if (!/^\d{1,19}(\.\d{1,3})?$/.test(value)) invalid("Expected a decimal amount.");
-      return { field: "amount_spent_minor", op, value: String(toMinor(value, currency)) };
+      return { field: "amount_spent_minor", op, value: amount(value) };
     };
     if (take("BETWEEN")) {
       const lower = numeric("gte");
       if (!take("AND")) invalid("Expected AND between numeric bounds.");
       return { combinator: "all", predicates: [lower, numeric("lte")] };
     }
-    return numeric(comparisons.get(tokens[at++]) ?? invalid("Unsupported segment operator."));
+    return numeric(comparison());
   }
 
   function conjunction(depth: number): object {
@@ -123,13 +178,36 @@ function queryText(raw: unknown, currency: string) {
         .join(node.combinator === "all" ? " AND " : " OR ");
     }
     switch (node.field) {
+      case "customer_language":
+      case "customer_email_domain":
+      case "customer_added_date":
+      case "first_order_date":
+      case "last_order_date": {
+        if (node.value === null) return `${node.field} IS ${node.op === "ne" ? "NOT " : ""}NULL`;
+        const literal = node.field === "customer_language" || node.field === "customer_email_domain";
+        return `${node.field} ${operators[node.op]} ${literal ? `'${node.value}'` : node.value}`;
+      }
+      case "customer_metafield": {
+        const { namespace, key, boolean } = node.value;
+        const value = boolean === null ? (node.op === "ne" ? "NOT NULL" : "NULL") : String(boolean).toUpperCase();
+        return `metafields.${namespace}.${key} IS ${value}`;
+      }
+      case "orders_placed": {
+        const parameters = node.value.map(p => {
+          if (p.op === "between") return `date BETWEEN ${p.value[0]} AND ${p.value[1]}`;
+          const value = p.field === "amount" || p.field === "sum_amount" ? fromMinor(BigInt(p.value), currency) : p.value;
+          return `${p.field} ${operators[p.op]} ${value}`;
+        });
+        return `orders_placed ${node.op === "matches" ? "" : "NOT "}MATCHES (${parameters.join(", ")})`;
+      }
       case "tag":
+        if (node.value === null) return `customer_tags IS ${node.op === "ne" ? "NOT " : ""}NULL`;
         if (/['\\\x00-\x1f]/.test(node.value)) break;
         return `customer_tags ${node.op === "has" ? "CONTAINS" : "NOT CONTAINS"} '${node.value}'`;
       case "email_marketing_state":
         if (node.op === "in") break;
-        return `email_subscription_status = '${node.value.toUpperCase()}'`;
-      case "sms_marketing_state": return `sms_subscription_status = '${node.value.toUpperCase()}'`;
+        return `email_subscription_status ${operators[node.op]} '${node.value.toUpperCase()}'`;
+      case "sms_marketing_state": return `sms_subscription_status ${operators[node.op]} '${node.value.toUpperCase()}'`;
       case "orders_count": return `number_of_orders ${operators[node.op]} ${node.value}`;
       case "amount_spent_minor": return `amount_spent ${operators[node.op]} ${fromMinor(BigInt(node.value), currency)}`;
     }
@@ -208,8 +286,10 @@ async function members(ctx: AdminGraphqlCtx, args: MembersArgs) {
   checkBound("first", args.first);
   checkBound("last", args.last);
   if (args.queryId != null) badInput("Asynchronous segment queries aren't supported.");
+  let timezone: string | undefined;
   if (args.timezone != null) {
-    try { new Intl.DateTimeFormat("en", { timeZone: args.timezone }); }
+    if (/^[+-]/.test(args.timezone)) badInput("Invalid segment timezone.");
+    try { timezone = new Intl.DateTimeFormat("en", { timeZone: args.timezone }).resolvedOptions().timeZone; }
     catch { badInput("Invalid segment timezone."); }
   }
   const currency = await currencyOf(ctx);
@@ -220,14 +300,14 @@ async function members(ctx: AdminGraphqlCtx, args: MembersArgs) {
     queries.push(parseQueryAst(segment.queryAst));
   }
   if (args.query != null) {
-    try { queries.push(parseQuery(args.query, currency)); }
+    try { queries.push(await parseQuery(ctx, args.query, currency)); }
     catch (error) {
       if (error instanceof UserError) badInput(error.message);
       throw error;
     }
   }
   const since = ordersCutoff(ctx.credential);
-  const audience = ctx.db.$with("audience").as(segmentAudience(ctx.db, ctx.orgId, queries, since));
+  const audience = ctx.db.$with("audience").as(segmentAudience(ctx.db, ctx.orgId, queries, since, timezone));
   const sort = () => {
     switch (args.sortKey ?? "created_at") {
       case "created_at": return sql`${audience.createdAt}`;
@@ -322,11 +402,11 @@ export const segmentQueryResolvers = {
   customerSegmentMembership: (_p: unknown, args: MembershipArgs, ctx: AdminGraphqlCtx) => membership(ctx, args),
   segmentFilters: (_p: unknown, args: PageArgs, ctx: AdminGraphqlCtx) => {
     requirePersonalAccess(ctx);
-    return availableFilters(args);
+    return availableFilters(ctx, args);
   },
   segmentFilterSuggestions: (_p: unknown, args: PageArgs & { search: string }, ctx: AdminGraphqlCtx) => {
     requirePersonalAccess(ctx);
-    return availableFilters(args);
+    return availableFilters(ctx, args);
   },
   segmentValueSuggestions: (_p: unknown, args: SuggestionArgs, ctx: AdminGraphqlCtx) => {
     requirePersonalAccess(ctx);
@@ -360,7 +440,7 @@ async function plan(ctx: AdminGraphqlCtx, args: Args, deleting: boolean) {
   if (current && args.query == null) queryText(current.queryAst, currency);
   return { ...target, body: {
     ...(args.name == null ? {} : { name: args.name.trim() }),
-    ...(args.query == null ? {} : { queryAst: parseQuery(args.query, currency) }),
+    ...(args.query == null ? {} : { queryAst: await parseQuery(ctx, args.query, currency) }),
   } };
 }
 

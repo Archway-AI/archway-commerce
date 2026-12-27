@@ -18,6 +18,12 @@ test("only bounded groups with known fields, exact operators and typed values ar
     all({ ...vip, extra: 1 }), all(ten, ten, vip), all(any(all(any(all(vip))))),
     all(rule("unknown", "eq", 1)), all(rule("tag", "like", "vip")), all(rule("search", "contains", " ")),
     all(rule("email_marketing_state", "in", ["unknown"])), all(rule("sms_marketing_state", "in", ["pending"])),
+    all(rule("orders_placed", "matches", [rule("count", "eq", -1)])),
+    all(rule("orders_placed", "matches", [rule("date", "between", ["today", "2026-02-29"])])),
+    all(rule("orders_placed", "matches", [rule("amount", "eq", "9223372036854775808")])),
+    all(rule("customer_metafield", "eq", { namespace: "app--123", key: "private", boolean: true })),
+    all(rule("customer_metafield", "ne", { namespace: "custom", key: "flag", boolean: true })),
+    all(rule("first_order_date", "eq", "-10000y")), all(rule("last_order_date", "gte", null)),
     all(rule("orders_count", "gte", -1)), all(rule("orders_count", "eq", 0.5)), all(rule("tax_exempt", "eq", "false")),
     all(rule("amount_spent_minor", "gte", "1.99")), all(rule("amount_spent_minor", "lte", Number.MAX_SAFE_INTEGER + 1)),
     all(rule("country_code", "eq", "ZZ")), all(rule("created_before", "eq", "2026-02-30T00:00:00Z")),
@@ -71,6 +77,16 @@ describe("org-wide customer segments", () => {
     assert.equal((await d.api("POST", path + "/preview", { queryAst: all(rule("tag", "raw", "true")) })).status, 400);
   });
 
+  test("native order events share the cancellation policy, calendar days and converted totals", async () => {
+    const event = rule("orders_placed", "matches", [
+      rule("count", "eq", 2), rule("sum_amount", "eq", "2000"), rule("amount", "eq", "1000"), rule("date", "between", ["-1w", "today"]),
+    ]);
+    const result = await preview(all(vip, event, rule("last_order_date", "gte", "yesterday"), rule("first_order_date", "lte", "today")));
+    assert.deepEqual(result.customers.map((c: { id: string }) => c.id), [ada]);
+    assert.equal((await preview(all(vip, rule("orders_placed", "not_matches", [])))).total, 1);
+    assert.equal((await preview(all(vip, rule("last_order_date", "eq", null)))).total, 1);
+  });
+
   test("an unknown currency conversion is distinct from zero spend", async () => {
     const customer = await d.customer({ tags: ["international"] });
     const order = await d.order(customer.id);
@@ -78,8 +94,13 @@ describe("org-wide customer segments", () => {
     const tag = rule("tag", "has", "international");
     assert.equal((await preview(all(tag))).customers[0].totalSpentMinor, null);
     assert.equal((await preview(all(tag, rule("amount_spent_minor", "lte", 0)))).total, 0);
+    const spend = [rule("sum_amount", "gte", "750")];
+    for (const op of ["matches", "not_matches"]) {
+      assert.equal((await preview(all(tag, rule("orders_placed", op, spend)))).total, 0);
+    }
     await d.rows("update base.cm__orders set shop_currency='USD', shop_subtotal_minor=750, shop_discount_minor=0, shop_shipping_minor=0, shop_tax_minor=0, shop_total_minor=750 where id=$1", [order]);
     assert.equal((await preview(all(tag))).customers[0].totalSpentMinor, "750");
+    assert.equal((await preview(all(tag, rule("orders_placed", "matches", spend)))).total, 1);
   });
 
   test("governed CRUD is tenant scoped, checks versions and emits once per successful change", async () => {
@@ -144,6 +165,8 @@ describe("org-wide customer segments", () => {
         for (const key of ["email", "firstName", "lastName", "note"]) assert.equal(c[key], null);
       }
     }
-    assert.equal((await d.call(d.orgA, agent.key, "POST", path + "/preview", { queryAst: all(search) })).body.total, 0);
+    for (const condition of [search, rule("customer_email_domain", "ne", null), rule("customer_language", "eq", null)]) {
+      assert.equal((await d.call(d.orgA, agent.key, "POST", path + "/preview", { queryAst: all(condition) })).body.total, 0);
+    }
   });
 });

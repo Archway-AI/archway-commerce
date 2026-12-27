@@ -39,7 +39,7 @@ import { identifierQueryResolvers } from "./identifiers.ts";
 import { shopPolicyMutationResolvers } from "./shop-policies.ts";
 import { locationMutationResolvers } from "./locations.ts";
 import { navigationMutationResolvers, navigationQueryResolvers } from "./navigation.ts";
-import { metafieldDefinitionMutationResolvers, metafieldDefinitionQueryResolvers } from "./metafield-definitions.ts";
+import { resolveMetafieldDefinition, metafieldDefinitionMutationResolvers, metafieldDefinitionQueryResolvers } from "./metafield-definitions.ts";
 import { giftCardMutationResolvers, giftCardQueryResolvers } from "./gift-cards.ts";
 import { segmentMutationResolvers, segmentQueryResolvers } from "./segments.ts";
 import { appMutationResolvers, appQueryResolvers } from "./apps.ts";
@@ -249,6 +249,7 @@ export function adminGraphqlSchema(): Promise<GraphQLSchema> {
     // Image.url(transform:) through the shop's image transform, as in the Storefront API. Admin's Image has no transformedSrc.
     const { url, src, originalSrc } = imageUrlResolvers<AdminGraphqlCtx>((ctx) => shopImageTransform(ctx.db, ctx.orgId));
     attach("Image", { url, src, originalSrc });
+    attach("Metafield", { definition: resolveMetafieldDefinition });
     installPersonalDataGuard(schema);
     // Last, so it wraps every resolver: an app's token is checked against the scopes it was granted (src/apps/guard.ts).
     installScopeGuard(schema, adminFieldResolver);

@@ -4,7 +4,8 @@ import { GraphQLError, isEnumType, type GraphQLResolveInfo } from "graphql";
 import { UserError } from "../admin/input.ts";
 import { accessDenied, ordersCutoff, TYPE_NEEDS } from "../apps/guard.ts";
 import { actionNeeds, satisfies } from "../apps/scopes.ts";
-import { metafieldDefinitionInput, OWNER_TYPES, restDeleteMetafieldInputs } from "../content/data.ts";
+import { metafieldDefinitionInput, metafieldValueBatches, normalizedDefinitionValue, OWNER_TYPES, restDeleteMetafieldInputs } from "../content/data.ts";
+import { definitionType, regexBudget, typedValidations } from "../content/validations.ts";
 import { isReferenceType, METAFIELD_TYPES } from "../content/values.ts";
 import { articles, blogs, customers, metafieldDefinitions as definitions, metafields, orders, pages } from "../db/schema.ts";
 import type { MetafieldOwnerType } from "../db/schema.ts";
@@ -15,7 +16,7 @@ import { shownBody } from "../governance/run.ts";
 import { shopIdOf } from "../shop/domain.ts";
 import { metafieldNode } from "./catalog-metafield-query.ts";
 import type { SearchPageArgs } from "./connections.ts";
-import type { AdminGraphqlCtx } from "./context.ts";
+import { once, type AdminGraphqlCtx } from "./context.ts";
 import { parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
 import { paginateInSql, type PageArgs, type PageSort } from "./paging.ts";
@@ -86,9 +87,8 @@ function requirePrivateAccess(ctx: AdminGraphqlCtx, owner: MetafieldOwnerType) {
   }
 }
 
-function valueScope(ctx: AdminGraphqlCtx, definition: Definition, args: ValueArgs) {
+function valueScope(ctx: AdminGraphqlCtx, definition: Definition) {
   requirePrivateAccess(ctx, definition.ownerType);
-  if (args.validationStatus && args.validationStatus !== "ANY") invalid("Validation status filtering is unavailable.");
   const since = ordersCutoff(ctx.credential);
   const visibleOrder = and(eq(orders.orgId, ctx.orgId), eq(orders.id, metafields.ownerId), since ? gte(orders.createdAt, since) : undefined);
   return and(eq(metafields.orgId, ctx.orgId), eq(metafields.ownerType, definition.ownerType),
@@ -98,26 +98,63 @@ function valueScope(ctx: AdminGraphqlCtx, definition: Definition, args: ValueArg
       and ${customers.id} = ${metafields.ownerId} and ${customers.redactedAt} is null)` : undefined)!;
 }
 
+const readBudget = (ctx: AdminGraphqlCtx) => once(ctx, "metafield-validation-budget", async () => regexBudget());
+
+async function validationFilter(ctx: AdminGraphqlCtx, row: Definition, scope: SQL, args: ValueArgs) {
+  if (!args.validationStatus || args.validationStatus === "ANY") return scope;
+  // Reuse the same classification across counts and pages. Never keep the actual value text in the memo.
+  const ids = await once(ctx, `invalid-metafields:${row.id}`, async () => {
+    const invalid: string[] = [];
+    const budget = await readBudget(ctx);
+    for await (const batch of metafieldValueBatches(ctx.db, scope)) {
+      for (const field of batch) {
+        if (field.type !== row.type || normalizedDefinitionValue(row, field.value, budget) === null) invalid.push(String(field.legacyId));
+      }
+    }
+    return invalid;
+  });
+  const match = sql`${metafields.legacyId} = any(${sql.param(ids)}::bigint[])`;
+  return and(scope, args.validationStatus === "INVALID" ? match : sql`not (${match})`)!;
+}
+
 function definitionNode(ctx: AdminGraphqlCtx, row: Definition) {
   requireOwner(ctx, row.ownerType, "metafieldDefinition");
+  const type = definitionType(row.type);
   return {
     __typename: "MetafieldDefinition", id: gid("MetafieldDefinition", row.legacyId),
-    ownerType: row.ownerType, namespace: row.namespace, key: row.key, type: { name: row.type },
-    name: row.name, description: row.description, pinnedPosition: row.pinnedPosition, validations: row.validations,
+    ownerType: row.ownerType, namespace: row.namespace, key: row.key, type,
+    name: row.name, description: row.description, pinnedPosition: row.pinnedPosition, validations: typedValidations(type, row.validations),
     access: { admin: "MERCHANT_READ_WRITE", storefront: row.storefrontAccess ? "PUBLIC_READ" : "NONE" },
     capabilities: {
       uniqueValues: { enabled: row.uniqueValues, eligible: row.ownerType !== "ORDER" },
       cartToOrderCopyable: { enabled: row.cartToOrderCopyable, eligible: row.ownerType === "ORDER" && !isReferenceType(row.type) },
     },
-    metafields: (args: ValueArgs) => {
-      const filter = valueScope(ctx, row, args);
-      return paginateInSql(ctx.db, metafields, "Metafield", filter, filter, { columns: [metafields.legacyId] }, args, metafieldNode);
+    metafields: async (args: ValueArgs) => {
+      const base = valueScope(ctx, row);
+      const filter = await validationFilter(ctx, row, base, args);
+      return paginateInSql(ctx.db, metafields, "Metafield", base, filter, { columns: [metafields.legacyId] }, args, metafieldNode);
     },
     metafieldsCount: async (args: ValueArgs) => {
-      const [result] = await ctx.db.select({ n: count() }).from(metafields).where(valueScope(ctx, row, args));
+      const filter = await validationFilter(ctx, row, valueScope(ctx, row), args);
+      const [result] = await ctx.db.select({ n: count() }).from(metafields).where(filter);
       return result.n;
     },
   };
+}
+
+export async function resolveMetafieldDefinition(parent: unknown, _args: unknown, ctx: AdminGraphqlCtx) {
+  const field = parent as ReturnType<typeof metafieldNode>;
+  if (field.orgId !== ctx.orgId || !merchant(field.namespace)) return null;
+  const owner = OWNER_TYPES.find((owner) => owner === field.ownerType);
+  if (!owner) return null;
+  requireOwner(ctx, owner, "definition");
+  const rows = await once(ctx, `merchant-definitions:${owner}`, async () => {
+    const definitionsForOwner = await ctx.db.select().from(definitions).where(scope(ctx, owner));
+    return new Map(definitionsForOwner.map((row) => [JSON.stringify([row.namespace, row.key]), row]));
+  });
+  const row = rows.get(JSON.stringify([field.namespace, field.key]));
+  if (!row || row.type !== field.type || normalizedDefinitionValue(row, field.value, await readBudget(ctx)) === null) return null;
+  return definitionNode(ctx, row);
 }
 
 export async function resolveMetafieldDefinitionNode(ctx: AdminGraphqlCtx, id: string) {
@@ -168,7 +205,7 @@ export const metafieldDefinitionQueryResolvers: Record<string, Resolver> = {
     return row ? definitionNode(ctx, row) : null;
   },
   metafieldDefinitions: (_parent, args, ctx) => list(ctx, args),
-  metafieldDefinitionTypes: () => METAFIELD_TYPES.map((name) => ({ name })),
+  metafieldDefinitionTypes: () => METAFIELD_TYPES.map(definitionType),
 };
 
 const payloadFields = {

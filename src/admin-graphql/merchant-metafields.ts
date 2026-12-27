@@ -1,17 +1,12 @@
 import { and, eq, or, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
-import { metafieldDefinitions as definitions, metafields } from "../db/schema.ts";
-import { metafieldNode } from "./catalog-metafield-query.ts";
+import { metafields } from "../db/schema.ts";
+import { merchantMetafieldScope, metafieldNode } from "./catalog-metafield-query.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { checkInputSize, paginateInSql, type PageArgs } from "./paging.ts";
 
 export function merchantMetafields(ctx: AdminGraphqlCtx, ownerType: "ARTICLE" | "BLOG" | "PAGE" | "LOCATION", ownerId: string) {
-  // Only merchant fields are visible here, including when an app uses a non-reserved namespace.
-  const scope = and(eq(metafields.orgId, ctx.orgId), eq(metafields.ownerType, ownerType), eq(metafields.ownerId, ownerId),
-    sql`${metafields.namespace} not like 'app--%' and ${metafields.namespace} not like '$app%'`,
-    sql`not exists (select 1 from ${definitions} where ${definitions.orgId} = ${metafields.orgId}
-      and ${definitions.ownerType} = ${metafields.ownerType} and ${definitions.namespace} = ${metafields.namespace}
-      and ${definitions.key} = ${metafields.key} and ${definitions.appId} is not null)`)!;
+  const scope = merchantMetafieldScope(ctx, ownerType, ownerId);
   return {
     metafield: async ({ namespace, key }: { namespace?: string | null; key: string }) => {
       if (!namespace) return null;

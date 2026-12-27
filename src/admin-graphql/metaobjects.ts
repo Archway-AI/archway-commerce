@@ -3,6 +3,7 @@
 import { and, count, eq, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { jsonValue } from "../content/values.ts";
+import { definitionType, typedValidations } from "../content/validations.ts";
 import { UserError } from "../admin/input.ts";
 import { displayName, readMetaobjects } from "../content/data.ts";
 import type { MetaobjectDefinition, MetaobjectRow } from "../content/data.ts";
@@ -51,9 +52,10 @@ function definitionNode(ctx: AdminGraphqlCtx, def: MetaobjectDefinition, entries
     createdAt: iso(def.createdAt), updatedAt: iso(def.updatedAt),
     access: { storefront: def.storefrontAccess ? "PUBLIC_READ" : "NONE" },
     capabilities: { publishable: { enabled: def.publishable } },
-    fieldDefinitions: def.fieldDefinitions.map((field) => ({
-      ...field, type: { name: field.type }, required: field.required ?? false, validations: field.validations ?? [],
-    })),
+    fieldDefinitions: def.fieldDefinitions.map((field) => {
+      const type = definitionType(field.type);
+      return { ...field, type, required: field.required ?? false, validations: typedValidations(type, field.validations) };
+    }),
     metaobjectsCount: entriesCount ?? (async () => {
       const [row] = await ctx.db.select({ n: count() }).from(entries).where(and(eq(entries.orgId, ctx.orgId), eq(entries.definitionId, def.id)));
       return row.n;

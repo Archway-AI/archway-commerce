@@ -6075,6 +6075,7 @@ enum MenuUpdateUserErrorCode {
 type Metafield implements Node {
   compareDigest: String!
   createdAt: DateTime!
+  definition: MetafieldDefinition
   id: ID!
   jsonValue: JSON!
   key: String!
@@ -6316,8 +6317,16 @@ enum MetafieldDefinitionSortKeys {
   RELEVANCE
 }
 
-type MetafieldDefinitionType {
+type MetafieldDefinitionSupportedValidation {
   name: String!
+  type: String!
+}
+
+type MetafieldDefinitionType {
+  category: String!
+  name: String!
+  supportedValidations: [MetafieldDefinitionSupportedValidation!]!
+  supportsDefinitionMigrations: Boolean!
 }
 
 type MetafieldDefinitionUnpinPayload {
@@ -6397,6 +6406,7 @@ enum MetafieldDefinitionUpdateUserErrorCode {
 
 type MetafieldDefinitionValidation {
   name: String!
+  type: String!
   value: String
 }
 
@@ -9033,6 +9043,12 @@ type SegmentAttributeStatistics {
   sum: Float!
 }
 
+type SegmentBooleanFilter implements SegmentFilter {
+  localizedName: String!
+  multiValue: Boolean!
+  queryName: String!
+}
+
 type SegmentConnection {
   edges: [SegmentEdge!]!
   nodes: [Segment!]!
@@ -9042,6 +9058,12 @@ type SegmentConnection {
 type SegmentCreatePayload {
   segment: Segment
   userErrors: [UserError!]!
+}
+
+type SegmentDateFilter implements SegmentFilter {
+  localizedName: String!
+  multiValue: Boolean!
+  queryName: String!
 }
 
 type SegmentDeletePayload {
@@ -9057,6 +9079,25 @@ type SegmentEdge {
 type SegmentEnumFilter implements SegmentFilter {
   localizedName: String!
   multiValue: Boolean!
+  queryName: String!
+}
+
+type SegmentEventFilter implements SegmentFilter {
+  localizedName: String!
+  multiValue: Boolean!
+  parameters: [SegmentEventFilterParameter!]!
+  queryName: String!
+  returnValueType: String!
+}
+
+type SegmentEventFilterParameter {
+  acceptsMultipleValues: Boolean!
+  localizedDescription: String!
+  localizedName: String!
+  maxRange: Float
+  minRange: Float
+  optional: Boolean!
+  parameterType: String!
   queryName: String!
 }
 
@@ -9111,6 +9152,12 @@ enum SegmentSortKeys {
 
 type SegmentStatistics {
   attributeStatistics(attributeName: String!): SegmentAttributeStatistics!
+}
+
+type SegmentStringFilter implements SegmentFilter {
+  localizedName: String!
+  multiValue: Boolean!
+  queryName: String!
 }
 
 type SegmentUpdatePayload {
