@@ -1,13 +1,14 @@
 import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import { ordersCutoff } from "../apps/guard.ts";
 import { satisfies } from "../apps/scopes.ts";
-import { fulfillments, orderEdits, orderPaymentSchedules, orders, type ManualPaymentTerms } from "../db/schema.ts";
+import { orderEdits, orderPaymentSchedules, orders, type ManualPaymentTerms } from "../db/schema.ts";
 import { money } from "../format.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { shownBody } from "../governance/run.ts";
 import type { OrderRow } from "../orders/common.ts";
 import { manualAmount } from "../orders/manual-payment.ts";
-import { manualSchedule, termsTemplates } from "../orders/payment-terms.ts";
+import { termsTemplates } from "../orders/payment-details.ts";
+import { manualSchedule } from "../orders/payment-terms.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { adminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
@@ -35,23 +36,14 @@ export const paymentTermsQueryResolvers = {
     termsTemplates.filter(t => !paymentTermsType || t.type === paymentTermsType).map(templateNode),
 };
 
-async function manualDueAt(ctx: AdminGraphqlCtx, order: OrderRow, terms: ManualPaymentTerms, template: Template) {
-  if (template.type !== "FULFILLMENT" || order.fulfillmentStatus !== "fulfilled") return terms.dueAt;
-  const [last] = await ctx.db.select({ createdAt: fulfillments.createdAt }).from(fulfillments)
-    .where(and(eq(fulfillments.orgId, ctx.orgId), eq(fulfillments.orderId, order.id), eq(fulfillments.status, "success")))
-    .orderBy(desc(fulfillments.createdAt)).limit(1);
-  return last?.createdAt.toISOString() ?? null;
-}
-
 async function scheduleFor(ctx: AdminGraphqlCtx, order: OrderRow) {
   const terms = order.manualPaymentTerms;
   if (terms) {
     const template = termsTemplates.find(t => t.id === terms.templateId)!;
-    const dueAt = await manualDueAt(ctx, order, terms, template);
     const closed = !!terms.completedAt || order.status === "cancelled";
     const amount = closed ? 0n : currentTotal(order, await once(ctx, `order-edits:${order.id}`, () =>
       ctx.db.select({ priceDifferenceMinor: orderEdits.priceDifferenceMinor, taxDifferenceMinor: orderEdits.taxDifferenceMinor }).from(orderEdits).where(and(eq(orderEdits.orgId, ctx.orgId), eq(orderEdits.orderId, order.id)))));
-    return { ...terms, template, dueAt, amount, currency: order.currency };
+    return { ...terms, template, amount, currency: order.currency };
   }
 
   // Deferred pre-orders have one collection for the remaining balance. Do

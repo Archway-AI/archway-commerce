@@ -21,6 +21,7 @@ import type { OrderEditChange } from "../../db/schema.ts";
 import { fractionDigits, gid } from "../../format.ts";
 import { allocateByWeight } from "../../money/allocate.ts";
 import { negateMinor, positiveMinor, subtractMinor, sumMinor } from "../../money/money.ts";
+import { paymentGatewayNames, termsTemplates } from "../../orders/payment-details.ts";
 import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotals, orderSubtotals, refundedTax } from "../../orders/edit.ts";
 import { draftGrossAmounts } from "../../money/draft.ts";
 import { linePrice, listedWithTax, orderPrices, pricesHoldTax, shownTaxesIncluded, shopifyFulfillment, shopifyTotalMinor, shopifyTransactionAmount, statedBeyondPaid } from "../../orders/imported-refunds.ts";
@@ -416,7 +417,9 @@ function orderResource(d: OrderData, cartToken: string | null) {
   const currentTax = now?.taxMinor ?? positiveMinor(subtractMinor(o.taxMinor, refundedTax(o, d.refunds, d.refundLines)));
   const applications = discountApplications(d);
   const lineApplication = applications.findIndex((a) => a.target_type === "line_item");
-  const gateways = [...new Set(d.transactions.filter((t) => t.kind !== "refund" && t.kind !== "void" && t.kind !== "dispute").map((t) => t.provider))];
+  const gateways = paymentGatewayNames(d.transactions);
+  const terms = o.manualPaymentTerms;
+  const template = terms && termsTemplates.find(t => t.id === terms.templateId);
   const method = o.shippingMethod as { title?: string } | null;
   const shown = orderPrices(o, d.states.map((s) => s.line));
   const shipping = money(shown.shippingMinor, shown.shippingMinor === o.shippingMinor ? o.shopShippingMinor : null);
@@ -495,7 +498,15 @@ function orderResource(d: OrderData, cartToken: string | null) {
     updated_at: iso(o.updatedAt), user_id: null, billing_address: restAddress(o.billingAddress), customer: customerResource(d.owner, cur),
     discount_applications: applications, fulfillments: d.fulfillments.map((f) => fulfillmentResource(d, f)),
     line_items: lineItems,
-    payment_terms: null, // Archway sells on no payment terms
+    payment_terms: terms && template ? {
+      id: derivedId(terms.id), payment_terms_name: template.name, payment_terms_type: template.type.toLowerCase(),
+      due_in_days: template.days, created_at: terms.createdAt, updated_at: terms.updatedAt, can_pay_early: true,
+      payment_schedules: [{
+        id: derivedId(terms.id), payment_terms_id: derivedId(terms.id), reference_id: Number(o.legacyId), reference_type: "Order",
+        issued_at: terms.issuedAt, due_at: terms.dueAt, completed_at: terms.completedAt, amount: price(current, o.currency),
+        currency: o.currency, created_at: terms.createdAt, updated_at: terms.updatedAt,
+      }],
+    } : null,
     refunds: d.refundGroups.filter((g) => g.rows.some((r) => r.status === "succeeded")).map((g) => refundResource(d, g)), shipping_address: restAddress(o.shippingAddress),
     shipping_lines: shippingLinesOf(d, shippingLine, shown.shippingMinor, charged),
     returns: [], // returns go out on their own topics

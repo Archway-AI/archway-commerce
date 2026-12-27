@@ -93,7 +93,7 @@ export function manualPaymentExecutors(write: Write, deps: PaymentPort): Executo
       .where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
     const [paid] = await tx.update(orders).set({
       financialStatus: "paid", capturedMinor: amount, manualPaidEditMinor: editBalance,
-      ...(order.manualPaymentTerms && { manualPaymentTerms: { ...order.manualPaymentTerms, completedAt: now.toISOString() } }),
+      ...(order.manualPaymentTerms && { manualPaymentTerms: { ...order.manualPaymentTerms, completedAt: now.toISOString(), updatedAt: now.toISOString() } }),
       ...(quote ? { taxCalculationId: quote.calculationId, manualTaxSaleMinor: amount } : {}),
       updatedAt: now, version: sql`${orders.version} + 1`,
     }).where(where).returning();

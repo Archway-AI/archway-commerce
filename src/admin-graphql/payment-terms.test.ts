@@ -3,6 +3,9 @@ import { randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { createApp, installApp } from "../apps/store.ts";
 import { withTx } from "../db/client.ts";
+import { renderPayload } from "../events/shopify/render.ts";
+import "../events/shopify/orders.ts";
+import { paymentGatewayNames } from "../orders/payment-details.ts";
 import { createKey } from "../governance/keys.ts";
 import { ADMIN_TOKEN, orderWorld, type Json, type OrderWorld } from "../orders/test-support.ts";
 
@@ -73,6 +76,11 @@ describe("Admin payment terms", () => {
     const terms = result.paymentTerms;
     assert.equal(terms.paymentTermsName, "Net 30");
     assert.equal(terms.overdue, true);
+    const { orgId } = w.shop;
+    const order = (await w.t.pool.query("select legacy_id from base.cm__orders where org_id=$1 and id=$2", [orgId, raw])).rows[0];
+    const webhook = await renderPayload({ db: w.db, orgId, topic: "orders/updated", shopDomain: "test.example", metafieldNamespaces: [], at: new Date() }, { id: Number(order.legacy_id) }) as Json;
+    assert.equal(webhook.payment_terms.payment_terms_name, "Net 30");
+    assert.equal(webhook.payment_terms.payment_schedules[0].amount, "19.50");
     const schedule = terms.paymentSchedules.nodes[0];
     assert.equal(schedule.dueAt, "2024-02-29T01:00:00.000Z");
     assert.equal(schedule.paymentTerms.id, terms.id);
@@ -97,6 +105,13 @@ describe("Admin payment terms", () => {
     assert.equal(count.rows[0].count, "0");
   });
 
+  test("gateway names exclude refund-only providers, disputes and voids", () => {
+    assert.deepEqual(paymentGatewayNames([
+      { kind: "sale", provider: "stripe" }, { kind: "refund", provider: "store_credit" },
+      { kind: "void", provider: "braintree" }, { kind: "dispute", provider: "adyen" },
+    ]), ["stripe"]);
+  });
+
   test("schedule changes preserve identity and deletion retires both node IDs", async () => {
     const { id } = await draft();
     const key = randomUUID();
@@ -111,14 +126,33 @@ describe("Admin payment terms", () => {
     assert.equal(changed.paymentTerms.due, false);
     assert.equal(changed.paymentTerms.paymentSchedules.nodes[0].dueAt, "2099-04-02T05:00:00.000Z");
     const onDelivery = await call(update, { id: termsId, attrs: { paymentTermsTemplateId: "gid://shopify/PaymentTermsTemplate/9" } });
-    assert.equal(onDelivery.paymentTerms.due, false);
-    assert.equal(onDelivery.paymentTerms.paymentSchedules.nodes[0].dueAt, null);
+    assert.equal(onDelivery.userErrors[0].code, "PAYMENT_TERMS_UPDATE_UNSUCCESSFUL");
+    assert.deepEqual(await call(node, { id: termsId }), changed.paymentTerms);
     const deleteKey = randomUUID();
     for (let i = 0; i < 2; i++) {
       assert.deepEqual(await call(remove, { id: termsId }, deleteKey), { deletedId: termsId, userErrors: [] });
     }
     assert.equal(await call(node, { id: termsId }), null);
     assert.equal(await call(node, { id: changed.paymentTerms.paymentSchedules.nodes[0].id }), null);
+    assert.equal((await call(read, { id })).paymentTerms, null);
+  });
+
+  test("narrowing a grant before approval prevents the pending invoice change", async () => {
+    const { id } = await draft();
+    const orgId = w.shop.orgId;
+    const owner = await createKey(w.db, { orgId, kind: "person", role: "owner", display: "Installer" });
+    const { appId, token } = await withTx(w.db, async tx => {
+      const scopes = ["write_payment_terms", "read_orders"];
+      const app = await createApp(tx, orgId, { title: "Invoices", kind: "custom", scopes }, "test");
+      const grant = await installApp(tx, orgId, app.id, scopes, { display: "Owner", keyId: owner.id }, { merge: false });
+      return { appId: app.id, token: grant.token!.token };
+    });
+    const response = await call(create, { id, attrs: receipt }, undefined, token);
+    assert.equal(response.userErrors[0].code, "PENDING_APPROVAL");
+    const [pending] = (await w.t.pool.query("select id from base.cm__gov_requests where org_id=$1 and action='cm.order.payment_terms' and status='pending'", [orgId])).rows;
+    await w.t.pool.query("update base.cm__app_installations set granted_scopes=array['read_orders'] where org_id=$1 and app_id=$2", [orgId, appId]);
+    const approval = await w.admin("POST", `/approvals/${pending.id}/approve`, {});
+    assert.equal(approval.json.approval.status, "failed");
     assert.equal((await call(read, { id })).paymentTerms, null);
   });
 

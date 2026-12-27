@@ -1,6 +1,7 @@
 // Query resolvers and domain-to-Shopify node mappers for the Admin GraphQL API.
 // Every query scopes strictly by ctx.orgId and respects ctx.canReadPii (agent keys without customer_pii).
 import { publicCartToken, shopperCheckoutId } from "../cart/public-token.ts";
+import { paymentGatewayNames } from "../orders/payment-details.ts";
 import { orderPaymentTerms, paymentTermsNode } from "./payment-terms.ts";
 import { webPixelNode } from "./web-pixels.ts";
 import { savedMethodNode } from "./saved-methods.ts";
@@ -1339,7 +1340,7 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
       return m(o.refundedMinor, shop?.presentmentTotal === o.refundedMinor ? shop.total : undefined);
     },
     paymentTerms: async () => (await orderPaymentTerms(ctx, o))?.terms ?? null,
-    paymentGatewayNames: async () => [...new Set((await loadOrderTransactions(ctx, o)).map(t => t.provider))],
+    paymentGatewayNames: async () => paymentGatewayNames(await loadOrderTransactions(ctx, o)),
     currentTotalPriceSet: async () => {
       const { rows, lines } = await loadRefunds();
       const current = displayCurrentTotal(o, await loadEdits(), rows, lines);

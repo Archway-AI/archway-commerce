@@ -18,15 +18,32 @@ type Batch = typeof batches.$inferSelect;
 const action = "cm.subscription.billing_attempt_create";
 const itemKey = (jobId: string, item: BulkCycleItem) => `bulk-cycle:${jobId}:${item.contractId}:${item.cycleIndex}`;
 
-async function jobNode(ctx: AdminGraphqlCtx, batch: Batch) {
+async function jobNode(ctx: AdminGraphqlCtx, batch: Batch, poll = false) {
   const keys = batch.items.map(item => itemKey(batch.id, item));
-  const requests = keys.length ? await ctx.db.select({ status: govRequests.status }).from(govRequests).where(and(
+  const requests = keys.length ? await ctx.db.select({ id: govRequests.id, key: govRequests.idempotencyKey, status: govRequests.status }).from(govRequests).where(and(
     eq(govRequests.orgId, ctx.orgId), eq(govRequests.requesterId, ctx.credential.actor.id), eq(govRequests.action, action),
     inArray(govRequests.idempotencyKey, keys),
   )) : [];
   // An observe-only policy can refuse all items before any request exists.
   if (keys.length && !requests.length) return null;
-  const done = requests.length === keys.length && requests.every(row => ["executed", "failed", "rejected", "closed", "expired"].includes(row.status));
+  const statuses = new Map(requests.map(row => [row.key, row]));
+  let done = true;
+  for (const key of keys) {
+    const request = statuses.get(key);
+    if (!request) {
+      if (batch.refusedKeys.includes(key)) continue;
+      done = false;
+      break;
+    }
+    // The port observes approval expiry and decisions made in Base. A poll never submits billing work.
+    const status = poll && request.status === "pending"
+      ? (await ctx.runtime.gov.get(ctx.orgId, request.id)).status
+      : request.status;
+    if (!["executed", "failed", "rejected", "closed", "expired"].includes(status)) {
+      done = false;
+      break;
+    }
+  }
   return { id: adminGid("Job", batch.id), done };
 }
 
@@ -34,7 +51,7 @@ export async function bulkCycleJob(ctx: AdminGraphqlCtx, id: string) {
   if (ctx.credential.app && !satisfies(ctx.credential.app.scopes, ["read_own_subscription_contracts"])) return null;
   const [batch] = await ctx.db.select().from(batches).where(and(eq(batches.orgId, ctx.orgId),
     eq(batches.requesterId, ctx.credential.actor.id), eq(batches.id, id)));
-  return batch ? jobNode(ctx, batch) : null;
+  return batch ? jobNode(ctx, batch, true) : null;
 }
 
 export const bulkCycleMutationResolvers = {
@@ -152,10 +169,26 @@ async function chargeBatch(ctx: AdminGraphqlCtx, args: BulkChargeArgs) {
   const userErrors: GenericUserError[] = [];
   for (const item of batch.items) {
     const key = itemKey(batch.id, item);
+    if (batch.refusedKeys.includes(key)) {
+      userErrors.push({ code: "INVALID", message: "This cycle was refused before billing.", field: [rangeField] });
+      continue;
+    }
     const result = await runGoverned({ ...ctx, directiveKey: key }, action, {
       ...item, idempotencyKey: key, originTime: null, cycleDate: null, actor: args.actor ?? null,
     }, { field: [rangeField], allowedCodes: errorCodes });
     if (!result.ok) {
+      // Record terminal preflight failures too. An app can lose a contract between selection
+      // and dispatch. An incomplete submission, by contrast, must remain resumable.
+      const [saved] = await ctx.db.update(batches).set({
+        refusedKeys: sql`array_append(${batches.refusedKeys}, ${key}::text)`,
+      }).where(and(eq(batches.orgId, ctx.orgId), eq(batches.id, batch.id), eq(batches.requesterId, batch.requesterId),
+        sql`not (${key} = any(${batches.refusedKeys}))`,
+        notExists(ctx.db.select({ id: govRequests.id }).from(govRequests).where(and(
+          eq(govRequests.orgId, ctx.orgId), eq(govRequests.requesterId, batch.requesterId),
+          eq(govRequests.action, action), eq(govRequests.idempotencyKey, key),
+        ))),
+      )).returning({ refusedKeys: batches.refusedKeys });
+      if (saved) batch.refusedKeys = saved.refusedKeys;
       // Single-attempt error paths name fields that do not exist on this mutation.
       userErrors.push(...result.userErrors.map(error => ({ ...error, field: [rangeField] })));
     }

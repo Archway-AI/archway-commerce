@@ -1498,6 +1498,7 @@ export type ManualPaymentTerms = {
   id: string;
   templateId: number;
   createdAt: string;
+  updatedAt: string;
   issuedAt: string | null;
   dueAt: string | null;
   completedAt: string | null;
@@ -3596,6 +3597,7 @@ export const subscriptionCycleBatches = base.table(
     keyDigest: text("key_digest").notNull(),
     intentDigest: text("intent_digest").notNull(),
     items: jsonb("items").$type<BulkCycleItem[]>().notNull(),
+    refusedKeys: text("refused_keys").array().notNull().default(sql`'{}'`),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [unique().on(t.orgId, t.requesterId, t.keyDigest)],

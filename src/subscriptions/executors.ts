@@ -1,5 +1,6 @@
 // What each subscription action does when governance lets it run (src/governance/executors.ts spreads this into buildExecutors).
 // Contract actions select the stored billing engine before requiring a provider client.
+import { installationGrant } from "../apps/installation-grant.ts";
 import { selectDelivery } from "./customer-delivery.ts";
 import { object, WriteError } from "../admin/input.ts";
 import type { Write } from "../content/executors.ts";
@@ -105,6 +106,12 @@ export function subscriptionExecutors(write: Write, stripe: StripePort | undefin
   // Refused for an agent key, or an app that does not own the contract, before anything is claimed or asked of Stripe.
   executors["cm.subscription.billing_attempt_create"] = async ({ db, orgId, requester }, p) => {
     personOrApp(requester);
+    if (requester.app) {
+      const grant = await installationGrant(db, orgId, requester.app.appId);
+      if (!grant || grant.id !== requester.app.installationId || !grant.scopes.includes("write_own_subscription_contracts")) {
+        throw new WriteError(403, "The app no longer has permission to bill this contract.");
+      }
+    }
     const nullable = <T>(v: unknown, type: string) => (typeof v === type ? v as T : null);
     const index = nullable<number>(p.cycleIndex, "number");
     const date = nullable<string>(p.cycleDate, "string");

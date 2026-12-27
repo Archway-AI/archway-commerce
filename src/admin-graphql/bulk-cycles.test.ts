@@ -231,6 +231,38 @@ describe("Admin GraphQL bulk cycle charge", () => {
     assert.deepEqual((await call(poll, { id: first.job.id }, writer.token)).data.job, first.job);
     assert.equal((await call(poll, { id: first.job.id }, reader.token)).data.job, null);
     assert.deepEqual(await w.t.db.select().from(claims).where(eq(claims.contractId, mine.id)), []);
+    await w.t.db.update(govRequests).set({ expiresAt: new Date(now - 1000) }).where(eq(govRequests.id, pending.id));
+    assert.equal((await call(poll, { id: first.job.id }, writer.token)).data.job.done, true);
+
+    // Transfer a second contract after selection, while the first request is being saved.
+    const moved = await addContract(10, { appId: writer.id, nextBillingAt: new Date(due.getTime() + 1000) });
+    await w.t.pool.query(`
+      create function transfer_second() returns trigger language plpgsql as $$
+      begin
+        if new.params->>'contractId' = '${mine.id}' then
+          update base.cm__subscription_contracts set app_id='${reader.id}' where id='${moved.id}' and org_id='${orgId}';
+        end if;
+        return new;
+      end $$;
+      create trigger transfer_contract after insert on base.cm__gov_requests for each row execute function transfer_second();
+    `);
+    const mixed = await submit({}, "mixed-app", writer.token);
+    assert.equal(mixed.job.done, false);
+    assert.deepEqual(mixed.userErrors.map((e: Json) => e.code), ["PENDING_APPROVAL", "INVALID"]);
+    const second = (await submitted()).find(r => r.status === "pending")!;
+    await w.t.db.update(contracts).set({ appId: writer.id }).where(eq(contracts.id, moved.id));
+    await w.t.db.update(govRequests).set({ expiresAt: new Date(now - 1000) }).where(eq(govRequests.id, second.id));
+    assert.equal((await call(poll, { id: mixed.job.id }, writer.token)).data.job.done, true);
+    assert.equal((await submit({}, "mixed-app", writer.token)).job.done, true);
+    assert.equal((await submitted()).length, before + 2);
+    assert.deepEqual(await w.t.db.select().from(claims).where(eq(claims.contractId, moved.id)), []);
+
+    await submit({}, "before-scope-change", writer.token);
+    const queued = (await submitted()).find(r => r.status === "pending")!;
+    await w.t.pool.query("update base.cm__app_installations set granted_scopes=array['read_own_subscription_contracts'] where org_id=$1 and app_id=$2", [orgId, writer.id]);
+    const decision = await (await w.admin(`/approvals/${queued.id}/approve`)).json() as Json;
+    assert.equal(decision.approval?.status, "failed", JSON.stringify(decision));
+    assert.deepEqual(await w.t.db.select().from(claims).where(eq(claims.contractId, mine.id)), []);
   });
 
   test("an oversized selection fails as a whole before creating any requests", async () => {
