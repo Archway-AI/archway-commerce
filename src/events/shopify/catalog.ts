@@ -374,6 +374,10 @@ registerRenderers({
   "collections/update": collectionResource,
   "collections/delete": collectionDelete,
   "inventory_levels/update": inventoryLevelUpdate,
+  "markets_backup_region/update": async (_ctx, payload) => ({
+    admin_graphql_api_id: payload.admin_graphql_api_id,
+    code: payload.code,
+  }),
   "locations/create": locationResource,
   "locations/update": locationResource,
   "locations/deactivate": locationResource,

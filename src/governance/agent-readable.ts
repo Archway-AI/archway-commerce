@@ -452,5 +452,6 @@ export const CLASSIFIED_COLUMNS: Readonly<Record<string, string>> = {
   "variants.currency": CURRENCY,
   "market_countries.country": SHOP_COUNTRY,
   "shops.country": SHOP_COUNTRY,
+  "shops.backup_region": SHOP_COUNTRY,
   "products.search": "the full-text index of the product's catalogue text (generated; a tsvector is read only by the database's own search)",
 };

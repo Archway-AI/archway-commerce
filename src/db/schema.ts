@@ -131,6 +131,8 @@ export const shops = base.table(
     name: text("name").notNull(),
     currency: char("currency", { length: 3 }).notNull(),
     country: char("country", { length: 2 }).notNull().default("US"),
+    backupRegion: char("backup_region", { length: 2 }),
+    backupRegionVersion: integer("backup_region_version").notNull().default(1),
     storefrontTokenSha256: text("storefront_token_sha256").notNull(),
     stripeAccountId: text("stripe_account_id"),
     disabledAt: ts("disabled_at"),
@@ -1249,6 +1251,7 @@ export const marketCountries = base.table(
     orgId: uuid("org_id").notNull().references(() => orgs.id),
     country: char("country", { length: 2 }).notNull(),
     marketId: uuid("market_id").notNull(),
+    createdAt: ts("created_at").defaultNow(),
   },
   (t) => [
     primaryKey({ columns: [t.orgId, t.country] }),

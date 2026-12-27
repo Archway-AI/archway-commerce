@@ -339,6 +339,15 @@ input AuthorInput {
   name: String
 }
 
+input BackupRegionUpdateInput {
+  countryCode: CountryCode!
+}
+
+type BackupRegionUpdatePayload {
+  backupRegion: MarketRegion
+  userErrors: [MarketUserError!]!
+}
+
 input BarcodeInput {
   value: String!
   type: BarcodeType
@@ -3285,8 +3294,16 @@ type Domain implements Node {
   createdAt: DateTime!
   host: String!
   id: ID!
+  localization: DomainLocalization
+  marketWebPresence: MarketWebPresence
   sslEnabled: Boolean!
   url: URL!
+}
+
+type DomainLocalization {
+  alternateLocales: [String!]!
+  country: String
+  defaultLocale: String!
 }
 
 type DraftOrder implements Node {
@@ -4314,6 +4331,11 @@ input ImageTransformInput {
   maxHeight: Int
   scale: Int = 1
   preferredContentType: ImageContentType
+}
+
+enum InclusiveDutiesPricingStrategy {
+  ADD_DUTIES_AT_CHECKOUT
+  INCLUDE_DUTIES_IN_PRICE
 }
 
 enum InclusiveTaxPricingStrategy {
@@ -5838,6 +5860,8 @@ input MailingAddressInput {
 type Market implements HasMetafields & Node {
   catalogs(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketCatalogConnection!
   catalogsCount: Count
+  childMarkets(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketConnection!
+  childMarketsCount: Count
   conditions: MarketConditions
   createdAt: DateTime!
   currencySettings: MarketCurrencySettings
@@ -5846,6 +5870,8 @@ type Market implements HasMetafields & Node {
   metafield(namespace: String, key: String!): Metafield
   metafields(namespace: String, keys: [String!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MetafieldConnection!
   name: String!
+  parentMarkets(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketConnection!
+  parentMarketsCount: Count
   priceInclusions: MarketPriceInclusions
   status: MarketStatus!
   type: MarketType!
@@ -5951,6 +5977,8 @@ type MarketEdge {
 }
 
 type MarketPriceInclusions {
+  adaptivePricingEnabled: Boolean!
+  inclusiveDutiesPricingStrategy: InclusiveDutiesPricingStrategy!
   inclusiveTaxPricingStrategy: InclusiveTaxPricingStrategy!
 }
 
@@ -5959,6 +5987,7 @@ input MarketPriceInclusionsInput {
 }
 
 interface MarketRegion {
+  createdAt: DateTime!
   id: ID!
   name: String!
 }
@@ -5971,6 +6000,7 @@ type MarketRegionConnection {
 
 type MarketRegionCountry implements MarketRegion & Node {
   code: CountryCode!
+  createdAt: DateTime!
   currency: CurrencySetting!
   id: ID!
   name: String!
@@ -5979,6 +6009,27 @@ type MarketRegionCountry implements MarketRegion & Node {
 type MarketRegionEdge {
   cursor: String!
   node: MarketRegion!
+}
+
+type MarketRelationship implements Node {
+  childMarket: Market!
+  id: ID!
+  parentMarket: Market
+}
+
+type MarketRelationshipConnection {
+  edges: [MarketRelationshipEdge!]!
+  nodes: [MarketRelationship!]!
+  pageInfo: PageInfo!
+}
+
+type MarketRelationshipEdge {
+  cursor: String!
+  node: MarketRelationship!
+}
+
+type MarketRelationshipsStatus {
+  version: String!
 }
 
 enum MarketStatus {
@@ -6133,8 +6184,11 @@ type MarketWebPresence implements Node {
   alternateLocales: [ShopLocale!]!
   createdAt: DateTime!
   defaultLocale: ShopLocale!
+  domain: Domain
   id: ID!
   markets(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketConnection
+  rootUrls: [MarketWebPresenceRootUrl!]!
+  subfolderSuffix: String
 }
 
 type MarketWebPresenceConnection {
@@ -6148,9 +6202,16 @@ type MarketWebPresenceEdge {
   node: MarketWebPresence!
 }
 
+type MarketWebPresenceRootUrl {
+  locale: String!
+  url: URL!
+}
+
 type MarketsResolvedValues {
+  catalogs(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketCatalogConnection!
   currencyCode: CurrencyCode!
   priceInclusivity: ResolvedPriceInclusivity!
+  webPresences(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketWebPresenceConnection!
 }
 
 enum MarketsSortKeys {
@@ -7302,6 +7363,7 @@ type Mutation {
   articleCreate(article: ArticleCreateInput!, blog: ArticleBlogInput): ArticleCreatePayload
   articleDelete(id: ID!): ArticleDeletePayload
   articleUpdate(id: ID!, article: ArticleUpdateInput!, blog: ArticleBlogInput): ArticleUpdatePayload
+  backupRegionUpdate(region: BackupRegionUpdateInput): BackupRegionUpdatePayload
   blogCreate(blog: BlogCreateInput!): BlogCreatePayload
   blogDelete(id: ID!): BlogDeletePayload
   blogUpdate(id: ID!, blog: BlogUpdateInput!): BlogUpdatePayload
@@ -9185,7 +9247,9 @@ type QueryRoot {
   articles(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ArticleSortKeys = ID, query: String): ArticleConnection!
   assignedFulfillmentOrders(assignmentStatus: FulfillmentOrderAssignmentStatus, locationIds: [ID!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FulfillmentOrderSortKeys = ID): FulfillmentOrderConnection!
   automaticDiscountSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
+  availableBackupRegions: [MarketRegion!]!
   availableLocales: [Locale!]!
+  backupRegion: MarketRegion!
   blog(id: ID!): Blog
   blogs(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: BlogSortKeys = ID, query: String): BlogConnection!
   blogsCount(query: String, limit: Int = 10000): Count
@@ -9255,6 +9319,8 @@ type QueryRoot {
   locationsCount(query: String, limit: Int = 10000): Count
   manualHoldsFulfillmentOrders(query: String, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): FulfillmentOrderConnection!
   market(id: ID!): Market
+  marketRelationships(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): MarketRelationshipConnection!
+  marketRelationshipsStatus: MarketRelationshipsStatus!
   markets(type: MarketType = null, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: MarketsSortKeys = NAME, query: String): MarketConnection!
   marketsResolvedValues(buyerSignal: BuyerSignalInput!): MarketsResolvedValues!
   menu(id: ID!): Menu
@@ -9445,6 +9511,7 @@ type RegionsCondition {
 }
 
 type ResolvedPriceInclusivity {
+  dutiesIncluded: Boolean!
   taxesIncluded: Boolean!
 }
 

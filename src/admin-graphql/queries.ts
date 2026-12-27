@@ -7,7 +7,9 @@ import { resolvePurchaseNode } from "./purchase-orders.ts";
 import { publishableFields, resolvePublicationNode } from "./publications.ts";
 import { resolveMarketCatalogNode } from "./market-catalogs.ts";
 import { productPricing, variantPricing } from "./contextual-pricing.ts";
+import { resolveMarketRelationshipNode } from "./market-relationships.ts";
 import { resolveMarketNode } from "./markets.ts";
+import { domainPresence } from "./market-web-presences.ts";
 import { resolveTransferNode } from "./inventory-transfers.ts";
 import { resolveOrderEditNode } from "./order-edits.ts";
 import { resolveReturnNode, returnOrderResolvers } from "./returns.ts";
@@ -215,6 +217,7 @@ export async function shopNode(ctx: AdminGraphqlCtx) {
     url: storefrontUrl,
     primaryDomain: {
       __typename: "Domain",
+      ...domainPresence(ctx),
       id: adminGid("Domain", derivedLegacyId(`${ctx.orgId}:domain:${host}`)),
       host,
       url: storefrontUrl,
@@ -1571,6 +1574,7 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "InventoryPurchaseOrder": case "InventoryPurchaseOrderLineItem": return resolvePurchaseNode(ctx, rawId);
     case "Channel": case "Publication": return resolvePublicationNode(ctx, rawId);
     case "MarketCatalog": case "PriceList": return resolveMarketCatalogNode(ctx, rawId);
+    case "MarketRelationship": return resolveMarketRelationshipNode(ctx, rawId);
     case "Market": case "MarketRegionCountry": case "MarketWebPresence": return resolveMarketNode(ctx, rawId);
     case "InventoryTransfer": case "InventoryTransferLineItem":
     case "InventoryShipment": case "InventoryShipmentLineItem": return resolveTransferNode(ctx, rawId);

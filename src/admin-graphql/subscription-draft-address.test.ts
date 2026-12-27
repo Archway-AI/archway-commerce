@@ -403,7 +403,7 @@ test("a CAD checkout in the Canadian market moves from ON to BC but cannot move 
   // Checkout restricts its offer to CA. Removing CA from the market isolates the market check from that offer.
   await s.db.delete(marketCountries).where(eq(marketCountries.marketId, ca.marketId));
   const removed = await move(s, toronto);
-  assert.match(removed.userErrors[0].message, /which another market serves/);
+  assert.match(removed.userErrors[0].message, /No active market serves the shipping address in CA/);
 });
 
 test("an active zone without active rates cannot cover a draft address", async (t) => {

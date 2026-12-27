@@ -24,6 +24,7 @@ export type Market = {
   rounding: Rounding;
   taxInclusive: boolean;
   countries: string[];
+  backupCountry?: string;
   version: number;
 };
 
@@ -49,10 +50,11 @@ export type Presentment = Readonly<{
 }>;
 
 type MarketRow = typeof markets.$inferSelect;
-const toMarket = (row: MarketRow, countries: string[]): Market => ({
+export const toMarket = (row: MarketRow, countries: string[], backup?: string): Market => ({
   id: row.id, legacyId: row.legacyId, handle: row.handle, name: row.name, isPrimary: row.isPrimary, enabled: row.enabled, currency: row.currency.trim(),
   languages: row.languages, defaultLanguage: row.defaultLanguage, priceAdjustmentBp: row.priceAdjustmentBp, rounding: row.rounding, taxInclusive: row.taxInclusive,
   countries, version: row.version,
+  ...(backup && row.enabled && countries.includes(backup) && { backupCountry: backup }),
 });
 
 const sortMarkets = (list: Market[]) =>
@@ -63,12 +65,13 @@ const marketCountriesSql = sql`coalesce((select array_agg(trim(c.country) order 
   from base.cm__market_countries c where c.org_id = ${markets.orgId} and c.market_id = ${markets.id}), '{}'::text[])`;
 
 /** Full market list for a prepared read whose first parameter is the shop. */
-export type PackedMarkets = { fields: (string | null)[]; countries: string[] }[];
+const backupCountry = (org: SQL) => sql<string>`(select trim(coalesce(backup_region, country)) from base.cm__shops where org_id = ${org})`;
+export type PackedMarkets = { fields: (string | null)[]; countries: string[]; backup: string }[];
 export const packedMarkets = sql`(select coalesce(json_agg(json_build_object(
-  'fields', ${packRow(marketFields)}, 'countries', ${marketCountriesSql})), '[]')
+  'fields', ${packRow(marketFields)}, 'countries', ${marketCountriesSql}, 'backup', ${backupCountry(sql`$1`)})), '[]')
   from ${markets} where ${markets.orgId} = $1)`;
 export function unpackMarkets(list: PackedMarkets) {
-  return sortMarkets(list.map(({ fields, countries }) => toMarket(unpackRow(marketFields, fields), countries)));
+  return sortMarkets(list.map(({ fields, countries, backup }) => toMarket(unpackRow(marketFields, fields), countries, backup)));
 }
 
 const RATE_FIELDS = { rate: exchangeRates.rate, source: exchangeRates.source, fetchedAt: exchangeRates.fetchedAt };
@@ -97,9 +100,10 @@ export async function readMarkets(q: Queryable, orgId: string, page?: { limit: n
   const query = q.select({
     row: markets,
     countries: sql<string[]>`${marketCountriesSql}`,
+    backup: backupCountry(sql`${orgId}`),
   }).from(markets).where(and(eq(markets.orgId, orgId), page?.after ? gt(markets.id, page.after) : undefined));
   const rows = page ? await query.orderBy(asc(markets.id)).limit(page.limit + 1) : await query;
-  const result = rows.map((r) => toMarket(r.row, r.countries));
+  const result = rows.map((r) => toMarket(r.row, r.countries, r.backup));
   return page ? result : sortMarkets(result);
 }
 
@@ -109,35 +113,46 @@ export async function readMarket(q: Queryable, orgId: string, id: string, loaded
 }
 
 /**
- * The market a shopper in `country` buys in: the enabled market that lists the country, else the enabled primary market, else none.
+ * The shopper's browsing market. The backup can supply prices without making a country eligible for checkout.
  * Null means the shop's own prices and currency.
  */
 export async function marketOfCountry(q: Queryable, orgId: string, country: string | null | undefined, loaded?: Market[]): Promise<Market | null> {
-  return pickMarket((loaded ?? await readMarkets(q, orgId)).filter((m) => m.enabled), country);
+  const enabled = (loaded ?? await readMarkets(q, orgId)).filter(m => m.enabled);
+  return assignedMarket(enabled, country) ?? fallbackMarket(enabled);
 }
 
-const pickMarket = (enabled: Market[], country: string | null | undefined): Market | null => {
+export function fallbackMarket(enabled: Market[]) {
+  return enabled.find(m => m.backupCountry) ?? enabled.find(m => m.isPrimary && m.countries.length) ?? enabled.find(m => m.countries.length) ?? enabled.find(m => m.isPrimary) ?? null;
+}
+
+export function assignedMarket(enabled: Market[], country: string | null | undefined) {
   const code = country?.trim().toUpperCase();
-  return (code ? enabled.find((m) => m.countries.includes(code)) : undefined) ?? enabled.find((m) => m.isPrimary) ?? null;
-};
+  return code ? enabled.find(m => m.countries.includes(code)) : undefined;
+}
+
+export function unmatchedCountry(list: Market[], country: string | null | undefined) {
+  const enabled = list.filter(m => m.enabled);
+  return list.some(m => m.countries.length) && !assignedMarket(enabled, country);
+}
 
 /** The countries market `marketId` lists. */
 export async function countriesOfMarket(q: Queryable, orgId: string, marketId: string, loaded?: Market[]): Promise<string[]> {
   return (loaded ?? await readMarkets(q, orgId)).find((m) => m.id === marketId)?.countries ?? [];
 }
 
-/** The countries, of those given, whose shoppers buy in market `marketId` by marketOfCountry's rule. With no market, all of them. */
+/** A backup country changes browsing prices only. Stores without assignments keep their shipping configuration. */
 export async function countriesInMarket(q: Queryable, orgId: string, marketId: string | null, countries: string[], loaded?: Market[]): Promise<string[]> {
-  if (!marketId) return countries;
-  const enabled = (loaded ?? await readMarkets(q, orgId)).filter((m) => m.enabled);
-  return countries.filter((country) => pickMarket(enabled, country)?.id === marketId);
+  const list = loaded ?? await readMarkets(q, orgId);
+  if (!marketId && !list.some(m => m.countries.length)) return countries;
+  const enabled = list.filter(m => m.enabled);
+  return countries.filter(country => assignedMarket(enabled, country)?.id === marketId);
 }
 
 /**
  * Puts a cart in the market that serves its country now: its currency becomes the market's, and it keeps the market's id. The country is the one the
  * order ships to when the cart has a delivery address, else the buyer's: prices, currency and
  * the shipping zone then all come from one country. A country in no
- * market buys in the primary market, which sells in the shop's currency. A market whose rate has not been stored yet cannot price, so the cart
+ * market sees the backup market's prices. A market whose rate has not been stored yet cannot price, so the cart
  * then stays in the shop's currency instead of showing amounts it cannot back. A market that has been disabled serves no one, so a cart made
  * in it moves to the market that serves the country now. Changes the object it is given; returns whether the cart moved.
  */

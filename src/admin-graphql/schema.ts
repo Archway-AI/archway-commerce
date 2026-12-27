@@ -30,6 +30,7 @@ import { variantMutationResolvers } from "./variant-operations.ts";
 import { publicationQueryResolvers, publicationMutationResolvers } from "./publications.ts";
 import { marketCatalogQueryResolvers } from "./market-catalogs.ts";
 import { fixedPriceMutationResolvers } from "./fixed-prices.ts";
+import { marketRelationshipQueryResolvers } from "./market-relationships.ts";
 import { marketMutationResolvers, marketQueryResolvers } from "./markets.ts";
 import { transferMutationResolvers, transferQueryResolvers } from "./inventory-transfers.ts";
 import { orderEditMutationResolvers, orderEditQueryResolvers } from "./order-edits.ts";
@@ -172,6 +173,7 @@ export const adminQueryResolvers = {
   ...publicationQueryResolvers,
   ...catalogLifecycleQueryResolvers,
   ...marketQueryResolvers,
+  ...marketRelationshipQueryResolvers,
   ...marketCatalogQueryResolvers,
   ...transferQueryResolvers,
   ...orderEditQueryResolvers,

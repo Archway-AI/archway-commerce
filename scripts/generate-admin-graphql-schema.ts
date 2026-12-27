@@ -196,7 +196,7 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
     "currencyCode", "currencyFormats", "ianaTimezone", "billingAddress", "description",
     "createdAt", "updatedAt",
   ],
-  Domain: ["id", "host", "url", "sslEnabled", "createdAt"],
+  Domain: ["id", "host", "url", "sslEnabled", "createdAt", "localization", "marketWebPresence"],
   ShopAddress: [
     "address1", "address2", "city", "company", "country", "countryCodeV2",
     "formatted", "phone", "province", "provinceCode", "zip",

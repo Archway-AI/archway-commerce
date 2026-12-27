@@ -17,7 +17,8 @@ import { CHECKOUT_CURRENCIES } from "../money/currencies.ts";
 import { decimal, fractionDigits, gid, parseGid } from "../format.ts";
 import { ROUNDINGS, formatRate, parseRate } from "./convert.ts";
 import type { Rounding } from "./convert.ts";
-import { currentRate, readMarket } from "./store.ts";
+import { countriesOfMarket, currentRate, readMarket } from "./store.ts";
+import { restoreBackupRegion } from "./backup.ts";
 import type { Market, Rate } from "./store.ts";
 
 type Input = Record<string, unknown>;
@@ -198,14 +199,16 @@ export async function storeRate(tx: Tx, orgId: string, base: string, quote: stri
   return row ?? null;
 }
 
-async function claimCountries(tx: Tx, orgId: string, marketId: string, countries: string[], path = "regions") {
+async function claimCountries(tx: Tx, orgId: string, marketId: string, input: string[], retained: string[] = []) {
+  const countries = input.filter(country => !retained.includes(country));
   if (!countries.length) return;
   const claimed = await tx.insert(marketCountries).values(countries.map(country => ({ orgId, country, marketId })))
     .onConflictDoNothing().returning({ country: marketCountries.country });
   if (claimed.length !== countries.length) {
     const saved = new Set(claimed.map(row => row.country.trim()));
-    const index = countries.findIndex(country => !saved.has(country));
-    throw new UserError(409, `${countries[index]} is already in another market`, { field: field(`${path}[${index}].countryCode`), code: "TAKEN" });
+    const conflict = countries.find(country => !saved.has(country))!;
+    const index = input.indexOf(conflict);
+    throw new UserError(409, `${conflict} is already in another market`, { field: field(`regions[${index}].countryCode`), code: "TAKEN" });
   }
 }
 
@@ -295,9 +298,16 @@ export async function updateMarket(tx: Tx, orgId: string, id: string, expectedVe
     priceAdjustmentBp: input.priceAdjustmentBp ?? row.priceAdjustmentBp, rounding: input.rounding ?? row.rounding, taxInclusive: input.taxInclusive ?? row.taxInclusive,
     updatedAt: new Date(), version: sql`${markets.version} + 1`,
   }).where(and(eq(markets.orgId, orgId), eq(markets.id, id)));
-  if (input.countries) {
-    await tx.delete(marketCountries).where(and(eq(marketCountries.orgId, orgId), eq(marketCountries.marketId, id)));
-    await claimCountries(tx, orgId, id, input.countries);
+  if (input.countries || input.enabled === false) {
+    const current = await countriesOfMarket(tx, orgId, id);
+    const removed = current.filter(country => !input.countries?.includes(country));
+    if (input.countries) {
+      if (removed.length) await tx.delete(marketCountries).where(and(
+        eq(marketCountries.orgId, orgId), eq(marketCountries.marketId, id), inArray(marketCountries.country, removed),
+      ));
+      await claimCountries(tx, orgId, id, input.countries, current);
+    }
+    if (row.enabled) await restoreBackupRegion(tx, orgId, input.enabled === false ? current : removed);
   }
   const market = (await readMarket(tx, orgId, id))!;
   await queue(tx, orgId, "markets/update", marketPayload(market));
@@ -314,6 +324,7 @@ export async function deleteMarket(tx: Tx, orgId: string, id: string, expectedVe
   const market = (await readMarket(tx, orgId, id))!;
   await tx.delete(metafields).where(and(eq(metafields.orgId, orgId), eq(metafields.ownerType, "MARKET"), eq(metafields.ownerId, id)));
   await tx.delete(markets).where(and(eq(markets.orgId, orgId), eq(markets.id, id)));
+  if (row.enabled) await restoreBackupRegion(tx, orgId, market.countries);
   await queue(tx, orgId, "markets/delete", marketPayload(market));
   return { deletedId: gid("Market", row.legacyId), userErrors: [] };
 }

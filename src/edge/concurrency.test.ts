@@ -324,8 +324,6 @@ describe("concurrency, retries and bad requests", () => {
     s.collection = await ok("POST", "/collections", { title: "Idem collection", handle: "idem-collection" }, 201);
     s.customer = (await ok("POST", "/customers", { email: "idem@example.com", firstName: "Idem" }, 201));
     s.giftCard = (await ok("POST", "/gift-cards", { initialValue: "10" }, 201)).giftCard;
-    s.market = (await ok("POST", "/markets", { name: "Idem market", regions: [{ countryCode: "DE" }], currencySettings: { baseCurrency: "EUR" }, exchangeRate: { rate: "0.68" } }, 201)).market;
-    s.market2 = (await ok("POST", "/markets", { name: "Idem market two", regions: [{ countryCode: "IT" }], currencySettings: { baseCurrency: "EUR" } }, 201)).market;
     await ok("POST", "/inventory/adjustments", { reason: "other", name: "incoming", changes: [{ delta: 6, inventoryItemId: s.variant.id, locationId: s.annex }] });
     await ok("POST", "/metaobject-definitions", { type: "idem_obj", name: "Idem", displayNameKey: "name", fieldDefinitions: [{ key: "name", name: "Name", type: "single_line_text_field" }] }, 201);
     s.blog = await ok("POST", "/blogs", { title: "Idem blog", handle: "idem-blog" }, 201);
@@ -340,6 +338,9 @@ describe("concurrency, retries and bad requests", () => {
     const c = await w.buy([{ gid: s.variant.gid, quantity: 2 }]);
     await w.pay(c);
     s.orderC = await orderNumber();
+    // Place domestic orders before restricting the shop to the two foreign markets.
+    s.market = (await ok("POST", "/markets", { name: "Idem market", regions: [{ countryCode: "DE" }], currencySettings: { baseCurrency: "EUR" }, exchangeRate: { rate: "0.68" } }, 201)).market;
+    s.market2 = (await ok("POST", "/markets", { name: "Idem market two", regions: [{ countryCode: "IT" }], currencySettings: { baseCurrency: "EUR" } }, 201)).market;
     s.zone = await ok("POST", "/shipping/zones", { name: "Idem zone", countries: ["CA"] }, 201);
     const waitlisted = await w.product("Idem sold out", "idem-sold-out", { priceMinor: 1000, stock: 0 });
     s.waitlistId = crypto.randomUUID();
@@ -498,6 +499,7 @@ describe("concurrency, retries and bad requests", () => {
     { action: "cm.return.close", family: "returns", req: () => ({ method: "POST", path: `/returns/${s.ret.id}/close`, body: {} }) },
     // markets
     { action: "cm.market.create", family: "markets", req: () => ({ method: "POST", path: "/markets", body: { name: uniq("Market"), regions: [{ countryCode: "FR" }], currencySettings: { baseCurrency: "EUR" } } }) },
+    { action: "cm.market.backup_region_update", family: "markets", req: async () => ({ method: "PUT", path: "/backup-region", body: { countryCode: "IT", expectedVersion: (await ok("GET", "/backup-region")).version } }) },
     { action: "cm.market.update", family: "markets", req: async () => ({ method: "PATCH", path: `/markets/${s.market.uuid}`, body: { expectedVersion: (await ok("GET", `/markets/${s.market.uuid}`)).market.version, name: uniq("Renamed") } }) },
     { action: "cm.market.set_prices", family: "markets", req: () => ({ method: "PUT", path: `/markets/${s.market.uuid}/prices`, body: { prices: [{ variantId: s.variant.gid, price: { amount: "9.99", currencyCode: "EUR" } }] } }) },
     { action: "cm.market.remove_prices", family: "markets", req: () => ({ method: "POST", path: `/markets/${s.market.uuid}/prices/delete`, body: { variantIds: [s.variant.gid] } }) },

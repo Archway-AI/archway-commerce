@@ -37,7 +37,7 @@ import type { CartPricing } from "../cart/pricing.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
 import type { DiscountRow } from "../pricing/load.ts";
 import { shippingDestinations } from "./shipping-countries.ts";
-import { applyCartMarket, packedMarkets, packedRates, rateMemo, unpackMarkets, type PackedMarkets, type PackedRates } from "../markets/store.ts";
+import { applyCartMarket, unmatchedCountry, packedMarkets, packedRates, rateMemo, unpackMarkets, type PackedMarkets, type PackedRates } from "../markets/store.ts";
 import type { Presentment } from "../markets/store.ts";
 import { applyPaymentCustomizations, recordFunctionRuns } from "../functions/apply.ts";
 import type { CheckoutPaymentMethod } from "./payment-methods.ts";
@@ -495,6 +495,9 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   // The shop's markets and each rate, read once for this checkout: the cart's market, its prices and Stripe's countries all come from them.
   const markets = unpackMarkets(policy.markets);
   const rates = rateMemo(policy.currency, policy.rates);
+  if (unmatchedCountry(markets, cart.deliveryAddress?.countryCode || cart.buyerCountry)) {
+    throw new CheckoutRefused("unavailable", "Choose a country served by this shop to check out.");
+  }
   if (await applyCartMarket(tx, orgId, cart, policy.currency, markets, rates)) await tx.update(carts).set({ currency: cart.currency, marketId: cart.marketId, updatedAt: now }).where(and(eq(carts.orgId, orgId), eq(carts.id, cart.id)));
   // Settings > Customer accounts, "required": only a signed-in customer checks out. The cart says so (verifiedCustomerId) once the customer's access token was given.
   if ((policy.accounts ?? accountDefaults.customerAccounts) === "REQUIRED" && !(await signedIn(tx, orgId, cart, now))) {

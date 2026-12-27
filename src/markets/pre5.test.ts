@@ -209,7 +209,7 @@ describe("an existing cart does not keep a market that has been disabled", () =>
     await c.ok("PATCH", `/markets/${c.ca.uuid}`, { expectedVersion: version, enabled });
   };
 
-  test("reading the cart, changing it and starting its checkout all price it in the market that now serves the country", async () => {
+  test("a disabled market falls back for browsing and requires a served destination at checkout", async () => {
     const { cartIn, startCheckout } = await import("./test-support.ts");
     const { readCart, writeCart } = await import("../cart/cart.ts");
     const { carts } = await import("../db/schema.ts");
@@ -231,6 +231,10 @@ describe("an existing cart does not keep a market that has been disabled", () =>
       assert.equal(saved.currency, "USD");
       assert.equal(saved.marketId, c.us.uuid);
 
+      const denied = await c.app.request(`/checkout/${forCheckout.credentials.token}?key=${forCheckout.credentials.key}`);
+      assert.match(await denied.text(), /Choose a country served by this shop/);
+      assert.equal(c.stripe.sessions.size, 0);
+      await writeCart(ctx, { kind: "buyer", buyerIdentity: { countryCode: "US" } }, gidOf(forCheckout));
       const started = await startCheckout(c, forCheckout);
       assert.equal(started.checkout.currency, "USD");
       assert.equal(started.checkout.marketId, c.us.uuid);

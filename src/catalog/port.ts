@@ -436,7 +436,7 @@ export function filterGroups(orgId: string, filters: ProductFilter[] | null | un
 /** `ownReads` is told how many product lists are about to be read by a statement of their own, and may throw to refuse them. */
 export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: number) => void, country?: string | null) {
   let shopCache: Promise<Shop> | undefined;
-  // Only this request, and only when prices must be resolved for a country.
+  // The first product read includes markets for both explicit countries and backup pricing.
   let markets: Market[] | undefined;
   const market = () => marketOfCountry(db, orgId, country, markets);
 
@@ -511,13 +511,13 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     const wanted = by.handles ?? by.legacyIds ?? by.ids ?? [];
     if (!wanted.length) return [];
     const read = by.handles ? byHandles : by.legacyIds ? byLegacyIds : byIds;
-    const hydrated = hydrate((await read(db, orgId, wanted, !!country && !markets))[0]);
+    const hydrated = hydrate((await read(db, orgId, wanted, !markets))[0]);
     const byKey = new Map(hydrated.map((x) => [by.handles ? x.handle : by.legacyIds ? x.legacyId : x.id, x]));
     return wanted.map((w) => byKey.get(w) ?? null);
   }
 
   async function listingFamily(handle: string): Promise<Product[]> {
-    return hydrate((await byFamily(db, orgId, handle, !!country && !markets))[0]);
+    return hydrate((await byFamily(db, orgId, handle, !markets))[0]);
   }
 
   // Variant uuid -> the product that owns it (not a combined listing that merely shows it).

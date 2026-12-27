@@ -4,7 +4,7 @@
 
 A Shopify app's webhook handler works unchanged against Archway: the same headers, the same signature, the same JSON resource, the same topic names. This page says what is the same, what differs, and which of Shopify's topics Archway sends.
 
-Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 92 of them (66 with Shopify's REST resource as the body); the other 142 are listed below with the reason each is not sent.
+Shopify's `WebhookSubscriptionTopic` enum (2026-10) has 234 values. Archway sends 93 of them (67 with Shopify's REST resource as the body); the other 141 are listed below with the reason each is not sent.
 
 ## Subscribing
 
@@ -342,9 +342,9 @@ Shopify sends `customers/redact` up to 5 days after the request, to leave room f
 | `METAFIELD_DEFINITIONS_CREATE` | `metafield_definitions/create` | yes | Shopify | same name |
 | `METAFIELD_DEFINITIONS_UPDATE` | `metafield_definitions/update` | yes | Shopify | same name |
 | `METAFIELD_DEFINITIONS_DELETE` | `metafield_definitions/delete` | yes | Shopify | same name |
-| `DELIVERY_PROMISE_SETTINGS_UPDATE` | `delivery_promise_settings/update` | no | | Archway has no Shopify Markets, delivery promises or checkout and accounts configuration object to report changes of. |
-| `MARKETS_BACKUP_REGION_UPDATE` | `markets_backup_region/update` | no | | Archway has no Shopify Markets, delivery promises or checkout and accounts configuration object to report changes of. |
-| `CHECKOUT_AND_ACCOUNTS_CONFIGURATIONS_UPDATE` | `checkout_and_accounts_configurations/update` | no | | Archway has no Shopify Markets, delivery promises or checkout and accounts configuration object to report changes of. |
+| `DELIVERY_PROMISE_SETTINGS_UPDATE` | `delivery_promise_settings/update` | no | | Archway has no delivery promises or checkout and accounts configuration object to report changes of. |
+| `MARKETS_BACKUP_REGION_UPDATE` | `markets_backup_region/update` | yes | Shopify | same name |
+| `CHECKOUT_AND_ACCOUNTS_CONFIGURATIONS_UPDATE` | `checkout_and_accounts_configurations/update` | no | | Archway has no delivery promises or checkout and accounts configuration object to report changes of. |
 | `REQUESTED_ORDER_EDIT_CREATED` | `requested_order_edit/created` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
 | `REQUESTED_ORDER_EDIT_RESOLVED` | `requested_order_edit/resolved` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |
 | `REQUESTED_ORDER_EDIT_DECLINED` | `requested_order_edit/declined` | no | | Archway has no reverse logistics, payment terms, tender transactions, risk assessment, order deletion, order-edit requests or delivery profiles. |

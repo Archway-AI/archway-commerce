@@ -435,6 +435,9 @@ const coreCatalogue = {
   "markets/create": e("A market was created.", ["cm.market.create"], market),
   "markets/update": e("A market, its countries, catalog or fixed prices changed.", ["cm.market.update", "cm.market.set_prices", "cm.market.remove_prices", "cm.market.set_catalog"], market),
   "markets/delete": e("A market was deleted.", ["cm.market.delete"], market),
+  "markets_backup_region/update": e("The shop's backup region changed.", ["cm.market.backup_region_update", "cm.market.update", "cm.market.delete"], obj({
+    admin_graphql_api_id: str("gid://shopify/MarketRegion/…"), code: str("Two-letter country code"),
+  })),
   "exchange_rates/update": e("An exchange rate was stored, by hand or by the refresh.", ["cm.exchange_rate.set", "cm.exchange_rate.refresh", "cm.market.create", "cm.market.update"], exchangeRate),
   // Shopify importer (lane I).
   "imports/create": e("An import run was recorded.", ["cm.import.record_run"], obj({

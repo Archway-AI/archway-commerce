@@ -285,7 +285,7 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^(COMPANIES|COMPANY)_/, NO_FEATURE("B2B companies, company locations or contacts")],
   [/^(THEMES|LOCALES|MACHINE_TRANSLATION)_/, "Archway's storefront is headless: there are no themes, no online store locales and no machine translation."],
   [/^(PRODUCT_LISTINGS|SCHEDULED_PRODUCT_LISTINGS|COLLECTION_LISTINGS|PRODUCT_PUBLICATIONS_(CREATE|DELETE)|COLLECTION_PUBLICATIONS_(CREATE|DELETE)|PUBLICATIONS|CHANNELS)_/, "Archway stores a publication state per channel (`product_publications/update`, `collection_publications/update`), not Shopify's listing, publication-created/deleted or channel objects."],
-  [/^(MARKETS|DELIVERY_PROMISE_SETTINGS|CHECKOUT_AND_ACCOUNTS_CONFIGURATIONS)_/, NO_FEATURE("Shopify Markets, delivery promises or checkout and accounts configuration object to report changes of")],
+  [/^(DELIVERY_PROMISE_SETTINGS|CHECKOUT_AND_ACCOUNTS_CONFIGURATIONS)_/, NO_FEATURE("delivery promises or checkout and accounts configuration object to report changes of")],
   [/^(APP_PURCHASES_ONE_TIME|APP_SUBSCRIPTIONS)_/, NO_FEATURE("app billing (app charges and app subscriptions)")],
   [/^(FINANCE_|AUDIT_EVENTS_|ROLLOUTS_|PRODUCT_FEEDS_|TAX_)/, NO_FEATURE("Shopify Finance, audit events, rollouts, product feeds or tax services; the audit log has its own API")],
   [/^(CUSTOMER_GROUPS|SEGMENTS|CUSTOMER_JOINED_SEGMENT|CUSTOMER_LEFT_SEGMENT)_?/, NO_FEATURE("customer segments or groups that report membership changes")],

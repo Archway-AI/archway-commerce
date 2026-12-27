@@ -234,7 +234,7 @@ const TOPIC_NEEDS: Record<string, readonly string[] | null> = {
   shipping_zones: ["read_shipping"], shipping_rates: ["read_shipping"],
   // MQ6's topics (lanes MKT, IMP, CMS, ORD). An exchange rate belongs to the markets that use it; an import's progress is open to an app that may read
   // what it imports. Keys, saved views and content previews (a preview token's document) are a person's and stay closed.
-  markets: ["read_markets"], exchange_rates: ["read_markets"], taxonomy_categories: ["read_products"],
+  markets: ["read_markets"], markets_backup_region: ["read_markets"], exchange_rates: ["read_markets"], taxonomy_categories: ["read_products"],
   imports: ["read_products", "read_customers", "read_orders"],
   // An app hears only of its own bulk operations (the event's audience is its installation): no scope.
   bulk_operations: [],

@@ -70,7 +70,7 @@ function marketView(ctx: Ctx) {
   let view = marketViews.get(ctx);
   if (!view) {
     view = (async () => {
-      const market = ctx.country ? await catalog(ctx).market() : null;
+      const market = await catalog(ctx).market();
       return catalogPricing(ctx.db, ctx.orgId, market, async () => (await catalog(ctx).shop()).currency);
     })();
     marketViews.set(ctx, view);
@@ -564,12 +564,11 @@ const ShopResolvers = {
 
 /**
  * Shopify's `localization`: the countries the shop sells to, each with the currency and languages of its market, and the shopper's own country.
- * A shop with no markets sells to its own country in its own currency. A country in no market is sold to as the primary market, so it is
- * available (and shown in the shop currency) only when the request names it.
+ * Unmatched visits see the backup country's prices and language. Only active assignments are checkout destinations.
  */
 async function localization(ctx: Ctx) {
   const shop = await catalog(ctx).shop();
-  const countryCode = (ctx.country ?? shop.country).toUpperCase();
+  const requested = ctx.country?.toUpperCase();
   const all = (await readMarkets(ctx.db, ctx.orgId)).filter((m) => m.enabled);
   const primary = all.find((m) => m.isPrimary) ?? null;
   const view = await marketView(ctx);
@@ -584,7 +583,9 @@ async function localization(ctx: Ctx) {
     availableLanguages: (market?.languages ?? ["EN"]).map(language), defaultLanguage: language(market?.defaultLanguage ?? "EN"),
     market: shopMarket(market, c),
   });
-  const chosen = view.market && (view.market.countries.includes(countryCode) || view.market.isPrimary) ? view.market : null;
+  const chosen = view.market;
+  const countryCode = requested && chosen?.countries.includes(requested) ? requested
+    : chosen?.backupCountry ?? chosen?.countries[0] ?? requested ?? shop.country;
   const chosenCurrency = view.presentment?.currency ?? shop.currency;
   const lang = (ctx.language ?? chosen?.defaultLanguage ?? "EN").toUpperCase();
   // A market sells in its own currency once a rate is stored for it; until then its shoppers are charged in the shop currency, and the list says so.
@@ -592,7 +593,7 @@ async function localization(ctx: Ctx) {
   const sells = (m: Market) => (m.isPrimary || m.currency === shop.currency || rated.has(m.currency) ? m.currency : shop.currency);
   const available = [
     ...all.flatMap((m) => m.countries.map((c) => country(c, m, sells(m)))),
-    ...(all.some((m) => m.countries.includes(shop.country)) ? [] : [country(shop.country, primary, shop.currency)]),
+    ...(all.some((m) => m.countries.length) ? [] : [country(shop.country, primary, shop.currency)]),
   ];
   const sorted = available.sort((a, b) => a.name.localeCompare(b.name));
   return {

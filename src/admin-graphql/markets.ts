@@ -5,15 +5,17 @@ import { marketCountries, markets } from "../db/schema.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { shownBody } from "../governance/run.ts";
 import { parseMarketInput, parseRegions, presentMarket, presentMarketRate } from "../markets/admin.ts";
-import { currentRate, loadPresentment, marketOfCountry, readMarkets, type Market } from "../markets/store.ts";
+import { effectiveBackup, planBackupRegion } from "../markets/backup.ts";
+import { currentRate, loadPresentment, marketOfCountry, readMarkets, toMarket, type Market } from "../markets/store.ts";
 import type { SearchPageArgs } from "./connections.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { adminGid, derivedLegacyId, parseTypedGid } from "./gids.ts";
+import { marketRelationshipLinks } from "./market-relationships.ts";
 import { marketCatalogLinks } from "./market-catalogs.ts";
 import { resolveWebPresence, webPresences } from "./market-web-presences.ts";
 import { merchantMetafields } from "./merchant-metafields.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
-import { paginate, paginateInSql, type PageArgs } from "./paging.ts";
+import { emptyConnection, paginate, paginateInSql, type PageArgs } from "./paging.ts";
 import { loadShopRow } from "./queries.ts";
 import { dateMatches, idMatches, searchInSql, textMatches } from "./sql-search.ts";
 
@@ -26,7 +28,12 @@ const currencyNames = new Intl.DisplayNames(["en"], { type: "currency" });
 
 function regionNode(ctx: AdminGraphqlCtx, code: string, currency: ReturnType<typeof baseCurrency>) {
   const id = adminGid("MarketRegionCountry", derivedLegacyId(`${ctx.orgId}:${code}`));
-  return { __typename: "MarketRegionCountry", id, code, name: regionNames.of(code), currency };
+  const createdAt = async () => {
+    const dates = await once(ctx, "market:country-dates", async () =>
+      new Map((await countryRows(ctx)).map(row => [row.country.trim(), row.createdAt?.toISOString()])));
+    return dates.get(code) ?? currency.createdAt;
+  };
+  return { __typename: "MarketRegionCountry", id, code, name: regionNames.of(code), currency, createdAt };
 }
 
 async function shop(ctx: AdminGraphqlCtx) {
@@ -61,6 +68,7 @@ function marketNode(ctx: AdminGraphqlCtx, market: View) {
   return {
     __typename: "Market",
     ...marketCatalogLinks(ctx, market.uuid),
+    ...marketRelationshipLinks(ctx, market.uuid),
     webPresences: (args: PageArgs) => webPresences(ctx, args, market.uuid),
     ...merchantMetafields(ctx, "MARKET", market.uuid),
     id: market.id, createdAt: market.createdAt, name: market.name, handle: market.handle, status: market.status,
@@ -78,7 +86,10 @@ function marketNode(ctx: AdminGraphqlCtx, market: View) {
       roundingEnabled: market.currencySettings.roundingEnabled,
       baseCurrency: currency,
     },
-    priceInclusions: { inclusiveTaxPricingStrategy: market.priceInclusions.taxPricingStrategy },
+    priceInclusions: {
+      inclusiveTaxPricingStrategy: market.priceInclusions.taxPricingStrategy,
+      inclusiveDutiesPricingStrategy: "ADD_DUTIES_AT_CHECKOUT", adaptivePricingEnabled: false,
+    },
   };
 }
 
@@ -125,18 +136,59 @@ export async function resolveMarketNode(ctx: AdminGraphqlCtx, raw: string) {
   if (presence) return resolveWebPresence(ctx, presence);
   const region = parseTypedGid(raw, "MarketRegionCountry");
   if (region?.kind !== "legacy") return byId(ctx, raw);
-  const regions = await once(ctx, "market:regions", async () => {
-    const result = new Map<string, ReturnType<typeof regionNode>>();
-    for (const row of await marketRows(ctx)) {
+  const { nodes } = await regionIndex(ctx);
+  return nodes.get(adminGid("MarketRegionCountry", region.legacyId)) ?? null;
+}
+
+async function regionIndex(ctx: AdminGraphqlCtx) {
+  return once(ctx, "market:regions", async () => {
+    const nodes = new Map<string, ReturnType<typeof regionNode>>();
+    const available = new Map<string, ReturnType<typeof regionNode>>();
+    const rows = await marketRows(ctx);
+    for (const row of rows) {
       const currency = baseCurrency(ctx, { ...presentMarket(row), createdAt: row.createdAt.toISOString() });
       for (const code of row.countries) {
         const node = regionNode(ctx, code, currency);
-        result.set(node.id, node);
+        nodes.set(node.id, node);
+        if (row.enabled) available.set(code, node);
       }
     }
-    return result;
+    const store = await shop(ctx);
+    const home = store.country.trim();
+    const selected = store.backupRegion?.trim() ?? home;
+    const fallback = effectiveBackup(rows.map(row => toMarket(row, row.countries, selected)), home);
+    if (!available.has(fallback)) {
+      const node = regionNode(ctx, home, {
+        createdAt: store.createdAt.toISOString(), enabled: true, currencyCode: store.currency.trim(),
+        currencyName: () => currencyNames.of(store.currency.trim()), manualRate: async () => null, rateUpdatedAt: async () => null,
+      });
+      nodes.set(node.id, node);
+      available.set(home, node);
+    }
+    return { nodes, available, backup: available.get(fallback)! };
   });
-  return regions.get(adminGid("MarketRegionCountry", region.legacyId)) ?? null;
+}
+
+async function updateBackupRegion(_parent: unknown, args: { region?: { countryCode: string } | null }, ctx: AdminGraphqlCtx) {
+  const action = "cm.market.backup_region_update";
+  const field = ["region", "countryCode"];
+  const allowedCodes = new Set(["INVALID", "REGION_NOT_FOUND", "MARKET_UPDATE_CONCURRENT_MODIFICATION", "PENDING_APPROVAL", "GOVERNANCE_DENIED"]);
+  try {
+    const graphqlDigest = paramsDigest({ action, args });
+    const prior = await findPriorGovRequest(ctx, action);
+    if (prior && prior.graphqlDigest !== graphqlDigest) throw new UserError(409, "The idempotency key was used with different parameters.", { field });
+    if (!args.region) return { backupRegion: (await regionIndex(ctx)).backup, userErrors: [] };
+    const params = prior ?? { graphqlDigest, ...await planBackupRegion(ctx.db, ctx.orgId, args.region.countryCode) };
+    const result = await runGoverned(ctx, action, params, { field, allowedCodes });
+    if (!result.ok) return { backupRegion: null, userErrors: result.userErrors };
+    ctx.memo.clear();
+    const receipt = shownBody(result.result) as { countryCode: string };
+    return { backupRegion: (await regionIndex(ctx)).available.get(receipt.countryCode) ?? null, userErrors: [] };
+  } catch (error) {
+    const userErrors = mapWriteError(error, field, allowedCodes);
+    if (!userErrors) throw error;
+    return { backupRegion: null, userErrors };
+  }
 }
 
 const marketType = sql`case when ${markets.isPrimary} or exists (
@@ -185,6 +237,8 @@ async function marketPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { type?: 
 }
 
 export const marketQueryResolvers = {
+  availableBackupRegions: async (_: unknown, _args: unknown, ctx: AdminGraphqlCtx) => [...(await regionIndex(ctx)).available.values()],
+  backupRegion: async (_: unknown, _args: unknown, ctx: AdminGraphqlCtx) => (await regionIndex(ctx)).backup,
   webPresences: (_: unknown, args: PageArgs, ctx: AdminGraphqlCtx) => webPresences(ctx, args),
   market: (_: unknown, { id }: { id: string }, ctx: AdminGraphqlCtx) => byId(ctx, id),
   markets: (_: unknown, args: Parameters<typeof marketPage>[1], ctx: AdminGraphqlCtx) => marketPage(ctx, args),
@@ -196,7 +250,9 @@ export const marketQueryResolvers = {
     const pricing = market && await once(ctx, `market:pricing:${market.id}`, () => loadPresentment(ctx.db, ctx.orgId, market, currency));
     return {
       currencyCode: pricing?.currency ?? currency,
-      priceInclusivity: { taxesIncluded: market?.isPrimary ? market.taxInclusive : pricing?.taxInclusive ?? store.pricesIncludeTax },
+      catalogs: market ? marketCatalogLinks(ctx, market.id).catalogs : emptyConnection,
+      webPresences: market ? (args: PageArgs) => webPresences(ctx, args, market.id) : emptyConnection,
+      priceInclusivity: { dutiesIncluded: false, taxesIncluded: market?.isPrimary ? market.taxInclusive : pricing?.taxInclusive ?? store.pricesIncludeTax },
     };
   },
 };
@@ -329,6 +385,7 @@ function mutation(action: Action) {
 }
 
 export const marketMutationResolvers = {
+  backupRegionUpdate: updateBackupRegion,
   marketCreate: mutation("cm.market.create"),
   marketUpdate: mutation("cm.market.update"),
   marketDelete: mutation("cm.market.delete"),

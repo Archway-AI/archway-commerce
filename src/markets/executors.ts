@@ -9,6 +9,7 @@ import { createMarket, deleteMarket, parseExchangeRate, parseMarketInput, parseP
 import { parseMarketCatalogInput, setMarketCatalog } from "./catalog.ts";
 import { refreshRates } from "./rates.ts";
 import type { RatesPort } from "./rates.ts";
+import { setBackupRegion } from "./backup.ts";
 import { currencyOf } from "./admin.ts";
 
 const body = (p: Params) => object(p.body ?? {}, "body");
@@ -19,6 +20,9 @@ const priceVersion = (p: Params) => p.graphqlDigest ? { expectedVersion: version
 export function marketExecutors(write: Write, rates?: RatesPort): Executors {
   const executors: Executors = {
     "cm.market.create": write(201, (tx, org, p) => createMarket(tx, org, parseMarketInput(body(p), true), !!p.graphqlDigest)),
+    "cm.market.backup_region_update": write(200, (tx, org, p) => setBackupRegion(tx, org, {
+      id: p.id === null ? null : text(p, "id"), expectedVersion: version(p), countryCode: text(p, "countryCode"), regionVersion: p.regionVersion as number,
+    })),
     "cm.market.update": write(200, (tx, org, p) => updateMarket(tx, org, text(p, "id"), version(p), parseMarketInput(body(p), false), !!p.graphqlDigest)),
     "cm.market.delete": write(200, (tx, org, p) => deleteMarket(tx, org, text(p, "id"), version(p))),
     "cm.market.set_prices": write(200, async (tx, org, p) => {

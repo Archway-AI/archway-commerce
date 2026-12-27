@@ -119,7 +119,7 @@ export const READ_SCOPES: Readonly<Record<string, Scope | null>> = {
   finance: "finance", "payments-check": "finance",
   settings: "read_settings", "settings-pages": "read_settings", brand: "read_settings", "checkout-settings": "read_settings", "privacy-settings": "read_settings", "checkout-theme": "read_settings",
   "checkout-blocks": "read_settings", "custom-pixels": "read_settings", "customer-account": "read_settings", domains: "read_settings",
-  "local-delivery": "read_settings", markets: "read_settings", channels: "read_products", "exchange-rates": "read_settings", notifications: "read_settings", email: "read_settings",
+  "local-delivery": "read_settings", markets: "read_settings", "backup-region": "read_settings", channels: "read_products", "exchange-rates": "read_settings", notifications: "read_settings", email: "read_settings",
   policies: "read_settings", shipping: "read_settings", "shipping-profiles": "read_settings", packages: "read_settings", tax: "read_settings",
   // Owner-only reads (src/shop/billing-admin.ts, src/ops/backups-routes.ts): the scope is the floor, the handler's owner check is the rule.
   billing: "read_settings", backups: "read_settings",

@@ -57,7 +57,7 @@ import { assessOrder, lockChargeAssessment } from "../orders/risk.ts";
 import { cancelOrderFraudEvaluations, openOrderFraudEvaluation } from "../fraud/service.ts";
 import { bundleParts } from "../bundles/stock.ts";
 import { exponentsOf, parseRate, shopMoneyOf } from "../markets/convert.ts";
-import { marketOfCountry } from "../markets/store.ts";
+import { countriesInMarket } from "../markets/store.ts";
 import { subtractMinor, sumMinor } from "../money/money.ts";
 import { placeTaxIncluded } from "../money/tax-inclusive.ts";
 import { assertStripeRoute, routeColumns } from "../payments/events.ts";
@@ -350,8 +350,8 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   }
 
   // The checkout priced in its market (currency and fixed prices); an address Stripe collected in a country another market serves was not priced for.
-  if (checkout.marketId && shippingDetails?.countryCode && (await marketOfCountry(tx, orgId, shippingDetails.countryCode))?.id !== checkout.marketId) {
-    flag(`The shipping address is in ${shippingDetails.countryCode}, which another market serves: this checkout priced in its own market's currency and prices`, true);
+  if (shippingDetails?.countryCode && !(await countriesInMarket(tx, orgId, checkout.marketId, [shippingDetails.countryCode])).length) {
+    flag(`The shipping address is in ${shippingDetails.countryCode}, outside the market this checkout used: this checkout priced in its own market's currency and prices`, true);
   }
   // A local delivery order is paid for an address the zone must cover; the cart offered it for the postcode it priced, and Stripe collected the address again.
   const localZoneId = shippingOption && shippingKindOf(shippingOption) === "local_delivery" ? zoneIdOfRate(shippingOption.id) : null;

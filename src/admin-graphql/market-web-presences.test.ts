@@ -5,6 +5,7 @@ import { seedShop } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { seedKey, testKey } from "../governance/test-support.ts";
 import { marketWorld, type MarketWorld } from "../markets/test-support.ts";
+import { expandSettings, withShopSettings } from "../shop/settings.ts";
 import { ADMIN_TOKEN, type Json } from "../orders/test-support.ts";
 
 describe("Market web presences and country settings", () => {
@@ -63,6 +64,56 @@ describe("Market web presences and country settings", () => {
     assert.deepEqual((await read(page, {}, key)).webPresences.nodes, []);
   });
 
+  test("a configured storefront exposes its primary presence and the same domain through every market", async () => {
+    const root = "https://retail.example.org/shop";
+    const scoped = <T>(fn: () => T) => withShopSettings(w.shop.orgId, expandSettings({
+      "urls.storefrontOrigin": root, "urls.publicUrl": "https://api.example.org",
+    }), fn);
+    const query = `{
+      shop { primaryDomain { id host url localization { country defaultLocale alternateLocales }
+        marketWebPresence { id domain { id } markets(first:1) { nodes { id } } }
+      } }
+      webPresences(first:3) { nodes { id subfolderSuffix rootUrls { locale url }
+        domain { id marketWebPresence { id } }
+      } }
+    }`;
+    const { shop, webPresences } = await scoped(() => read(query));
+    const { id, marketWebPresence } = shop.primaryDomain;
+    assert.equal(shop.primaryDomain.host, "retail.example.org");
+    assert.equal(shop.primaryDomain.url, root);
+    assert.deepEqual(shop.primaryDomain.localization, { country: "US", defaultLocale: "en", alternateLocales: [] });
+    assert.deepEqual(marketWebPresence.markets.nodes, [{ id: w.us.id }]);
+    assert.equal(marketWebPresence.domain.id, id);
+    assert.equal(webPresences.nodes.length, 3);
+    for (const presence of webPresences.nodes) {
+      assert.equal(presence.subfolderSuffix, null);
+      assert.deepEqual(presence.rootUrls, [{ locale: "en", url: root }]);
+      assert.deepEqual(presence.domain, { id, marketWebPresence: { id: marketWebPresence.id } });
+    }
+    const lookup = `query($id:ID!) {
+      domain(id:$id) { marketWebPresence { id } }
+      node(id:$id) { ... on Domain { localization { country } } }
+    }`;
+    assert.deepEqual(await scoped(() => read(lookup, { id })), {
+      domain: { marketWebPresence: { id: marketWebPresence.id } }, node: { localization: { country: "US" } },
+    });
+    const other = await seedShop(w.db);
+    const token = testKey("web-presence-domain-elsewhere");
+    await seedKey(w.db, other.orgId, token);
+    const otherRead = await withShopSettings(other.orgId, expandSettings({ "urls.storefrontOrigin": root }),
+      () => read(lookup, { id }, token));
+    assert.deepEqual(otherRead, { domain: null, node: null });
+  });
+
+  test("an API URL alone does not supply a storefront homepage or a domain assignment", async () => {
+    const data = await withShopSettings(w.shop.orgId, expandSettings({ "urls.publicUrl": "https://api.example.org" }),
+      () => read(`{ shop { primaryDomain { localization { country } marketWebPresence { id } } }
+        webPresences(first:1) { nodes { domain { id } rootUrls { url } } }
+      }`));
+    assert.deepEqual(data.shop.primaryDomain, { localization: null, marketWebPresence: null });
+    assert.deepEqual(data.webPresences.nodes, [{ domain: null, rootUrls: [] }]);
+  });
+
   test("country currency follows the assigned market even if the merchant chooses another country's currency", async () => {
     const doc = `query($id:ID!) {
       market(id:$id) {
@@ -99,6 +150,11 @@ describe("Market web presences and country settings", () => {
       market(id:$id) { webPresences(first:1) { nodes { id defaultLocale { locale primary published } alternateLocales { locale } } } }
       shopLocales(published:true) { locale marketWebPresences { id } }
     }`;
+    const readHome = () => withShopSettings(w.shop.orgId, expandSettings({ "urls.storefrontUrl": "https://bookshop.example.org" }),
+      () => read(`query($id:ID!) { market(id:$id) { webPresences(first:1) { nodes { domain { host } rootUrls { url } } } } }`,
+        { id: market.id }));
+    const expected = [{ domain: { host: "bookshop.example.org" }, rootUrls: [] }];
+    assert.deepEqual((await readHome()).market.webPresences.nodes, expected);
     const before = await read(doc, { id: market.id });
     const draft = before.market.webPresences.nodes[0];
     assert.deepEqual(draft.defaultLocale, { locale: "es", published: false, primary: false });
@@ -110,6 +166,8 @@ describe("Market web presences and country settings", () => {
     const live = after.market.webPresences.nodes[0];
     assert.equal(live.id, draft.id);
     assert.equal(live.defaultLocale.published, true);
+    // Publishing Spanish does not mount a new route on the shared English storefront.
+    assert.deepEqual((await readHome()).market.webPresences.nodes, expected);
     assert.deepEqual(live.alternateLocales, [{ locale: "en" }]);
     const assigned = after.shopLocales.filter((l: Json) => l.marketWebPresences.some((p: Json) => p.id === draft.id));
     assert.deepEqual(assigned.map((l: Json) => l.locale), ["en", "es"]);
@@ -123,6 +181,11 @@ describe("Market web presences and country settings", () => {
     const local = await token(["read_locales"]);
     const regional = await token(["read_markets"]);
     const both = await token(["read_markets", "read_locales"]);
+    for (const query of ["{ shop { primaryDomain { marketWebPresence { id } } } }",
+      "{ shop { primaryDomain { localization { country } } } }", "{ webPresences(first:1) { nodes { rootUrls { url } } } }"]) {
+      assert.equal((await call(query, {}, local)).errors[0].extensions.code, "ACCESS_DENIED");
+      await read(query, {}, regional);
+    }
     const byLocale = "{ shopLocales { marketWebPresences { id } } }";
     const byMarket = "{ webPresences(first:1) { nodes { defaultLocale { locale } } } }";
     assert.equal((await call(byLocale, {}, local)).errors[0].extensions.code, "ACCESS_DENIED");

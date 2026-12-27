@@ -145,6 +145,7 @@ export const DEFAULT_RULES: Rules = {
   // A market, its prices and its rate decide what shoppers in a country pay: a person approves each change. The refresh only stores what the rates source says.
   "cm.market.create": { level: 1 },
   "cm.market.update": { level: 1 },
+  "cm.market.backup_region_update": { level: 1 },
   "cm.market.delete": { level: 1 },
   "cm.market.set_prices": { level: 1 },
   "cm.market.remove_prices": { level: 1 },

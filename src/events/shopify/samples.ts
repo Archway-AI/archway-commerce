@@ -324,6 +324,7 @@ export const SAMPLES: Record<string, unknown> = {
   "markets/create": MARKET,
   "markets/update": MARKET,
   "markets/delete": { id: ID },
+  "markets_backup_region/update": { admin_graphql_api_id: gid("MarketRegion"), code: "US" },
   "discounts/create": DISCOUNT,
   "discounts/update": DISCOUNT,
   // Shopify 2026-10: one code per event.

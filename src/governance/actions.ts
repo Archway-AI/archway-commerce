@@ -181,6 +181,7 @@ const coreActions = {
   // Markets: where the shop sells and in what currency. None moves money itself: they decide what a later checkout charges.
   "cm.market.create": { movesMoney: false },
   "cm.market.update": { movesMoney: false },
+  "cm.market.backup_region_update": { movesMoney: false },
   "cm.market.delete": { movesMoney: false },
   "cm.market.set_prices": { movesMoney: false },
   "cm.market.remove_prices": { movesMoney: false },

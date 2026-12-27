@@ -406,6 +406,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.draft_order.complete": E("Complete a draft order: make its order and its payment link. Level depends on the draft's total.", "POST", "/draft-orders/{draftId}/complete", obj({ id: uuid, expectedVersion: version, totalMinor: int("the draft's total in minor units") })),
   // Gift cards and returns (lane R).
   "cm.market.create": E("Create a market: countries that share a currency, languages and a price rule (MarketCreateInput).", "POST", "/markets", create("{ name, handle?, enabled?, primary?, regions: [{ countryCode }], currencySettings: { baseCurrency }, webPresence?, priceInclusions?, priceAdjustment?, rounding?, exchangeRate? }")),
+  "cm.market.backup_region_update": E("Choose the shop's fallback country for browsing.", "PUT", "/backup-region", obj({ id: uuid, expectedVersion: version, regionVersion: version, countryCode: str("Country in an active market") })),
   "cm.market.update": E("Change a market (MarketUpdateInput).", "PATCH", "/markets/{marketId}", update("the fields of MarketCreateInput to change")),
   "cm.market.delete": E("Delete a market that has no orders, checkouts or carts.", "DELETE", "/markets/{marketId}", remove),
   "cm.market.set_prices": E("Set fixed prices of variants in a market (PriceListPriceInput[]).", "PUT", "/markets/{marketId}/prices", obj({ id: uuid, currency: str("the market's currency"), body: body("{ prices: [{ variantId, price: { amount, currencyCode }, compareAtPrice? }] }") })),
