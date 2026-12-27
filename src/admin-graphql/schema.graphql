@@ -6804,11 +6804,13 @@ type MetafieldAccess {
 }
 
 input MetafieldAccessInput {
+  admin: MetafieldAdminAccessInput
   storefront: MetafieldStorefrontAccessInput
   customerAccount: MetafieldCustomerAccountAccessInput
 }
 
 input MetafieldAccessUpdateInput {
+  admin: MetafieldAdminAccessInput
   storefront: MetafieldStorefrontAccessInput
   customerAccount: MetafieldCustomerAccountAccessInput
 }
@@ -6817,6 +6819,11 @@ enum MetafieldAdminAccess {
   PRIVATE
   PUBLIC_READ
   PUBLIC_READ_WRITE
+  MERCHANT_READ
+  MERCHANT_READ_WRITE
+}
+
+enum MetafieldAdminAccessInput {
   MERCHANT_READ
   MERCHANT_READ_WRITE
 }
@@ -6885,6 +6892,7 @@ type MetafieldDefinition implements Node {
   namespace: String!
   ownerType: MetafieldOwnerType!
   pinnedPosition: Int
+  standardTemplate: StandardMetafieldDefinitionTemplate
   type: MetafieldDefinitionType!
   validations: [MetafieldDefinitionValidation!]!
 }
@@ -7894,6 +7902,7 @@ type Mutation {
   shippingPackageUpdate(id: ID!, shippingPackage: CustomShippingPackageInput!): ShippingPackageUpdatePayload
   shopPolicyUpdate(shopPolicy: ShopPolicyInput!): ShopPolicyUpdatePayload
   stagedUploadsCreate(input: [StagedUploadInput!]!): StagedUploadsCreatePayload
+  standardMetafieldDefinitionEnable(ownerType: MetafieldOwnerType!, id: ID, namespace: String, key: String, pin: Boolean = null, capabilities: MetafieldCapabilityCreateInput, access: StandardMetafieldDefinitionAccessInput): StandardMetafieldDefinitionEnablePayload
   subscriptionBillingAttemptCreate(subscriptionContractId: ID!, subscriptionBillingAttemptInput: SubscriptionBillingAttemptInput!): SubscriptionBillingAttemptCreatePayload
   subscriptionBillingCycleBulkCharge(billingAttemptExpectedDateRange: SubscriptionBillingCyclesDateRangeSelector!, filters: SubscriptionBillingCycleBulkFilters, actor: SubscriptionActor, inventoryPolicy: SubscriptionBillingAttemptInventoryPolicy = PRODUCT_VARIANT_INVENTORY_POLICY, paymentProcessingPolicy: SubscriptionBillingAttemptPaymentProcessingPolicy = FAIL_UNLESS_VALID_PAYMENT_METHOD): SubscriptionBillingCycleBulkChargePayload
   subscriptionBillingCycleScheduleEdit(billingCycleInput: SubscriptionBillingCycleInput!, input: SubscriptionBillingCycleScheduleEditInput!): SubscriptionBillingCycleScheduleEditPayload
@@ -10040,6 +10049,7 @@ type QueryRoot {
   shopLocales(published: Boolean = false): [ShopLocale!]!
   shopifyFunction(id: String!): ShopifyFunction
   shopifyFunctions(apiType: String, useCreationUi: Boolean, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ShopifyFunctionConnection!
+  standardMetafieldDefinitionTemplates(constraintSubtype: MetafieldDefinitionConstraintSubtypeIdentifier, constraintStatus: MetafieldDefinitionConstraintStatus, excludeActivated: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): StandardMetafieldDefinitionTemplateConnection!
   subscriptionBillingAttempt(id: ID!): SubscriptionBillingAttempt
   subscriptionBillingAttempts(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: SubscriptionBillingAttemptsSortKeys = CREATED_AT, query: String): SubscriptionBillingAttemptConnection!
   subscriptionBillingCycle(billingCycleInput: SubscriptionBillingCycleInput!): SubscriptionBillingCycle
@@ -11608,6 +11618,64 @@ enum StagedUploadTargetGenerateUploadResource {
 type StagedUploadsCreatePayload {
   stagedTargets: [StagedMediaUploadTarget!]
   userErrors: [UserError!]!
+}
+
+input StandardMetafieldDefinitionAccessInput {
+  admin: MetafieldAdminAccessInput
+  storefront: MetafieldStorefrontAccessInput
+  customerAccount: MetafieldCustomerAccountAccessInput
+}
+
+type StandardMetafieldDefinitionEnablePayload {
+  createdDefinition: MetafieldDefinition
+  userErrors: [StandardMetafieldDefinitionEnableUserError!]!
+}
+
+type StandardMetafieldDefinitionEnableUserError {
+  code: StandardMetafieldDefinitionEnableUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum StandardMetafieldDefinitionEnableUserErrorCode {
+  INVALID
+  TAKEN
+  TEMPLATE_NOT_FOUND
+  LIMIT_EXCEEDED
+  UNSTRUCTURED_ALREADY_EXISTS
+  TYPE_NOT_ALLOWED_FOR_CONDITIONS
+  INVALID_CAPABILITY
+  CAPABILITY_CANNOT_BE_DISABLED
+  OWNER_TYPE_LIMIT_EXCEEDED_FOR_USE_AS_ADMIN_FILTERS
+  INVALID_STANDARD_METAOBJECT
+  UNSUPPORTED_PINNING
+  ADMIN_ACCESS_INPUT_NOT_ALLOWED
+  INVALID_INPUT_COMBINATION
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
+}
+
+type StandardMetafieldDefinitionTemplate implements Node {
+  description: String
+  id: ID!
+  key: String!
+  name: String!
+  namespace: String!
+  ownerTypes: [MetafieldOwnerType!]!
+  type: MetafieldDefinitionType!
+  validations: [MetafieldDefinitionValidation!]!
+  visibleToStorefrontApi: Boolean!
+}
+
+type StandardMetafieldDefinitionTemplateConnection {
+  edges: [StandardMetafieldDefinitionTemplateEdge!]!
+  nodes: [StandardMetafieldDefinitionTemplate!]!
+  pageInfo: PageInfo!
+}
+
+type StandardMetafieldDefinitionTemplateEdge {
+  cursor: String!
+  node: StandardMetafieldDefinitionTemplate!
 }
 
 input StoreCreditRefundInput {

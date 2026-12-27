@@ -1,11 +1,12 @@
 // A definition's owner determines access, including when it is reached by a node ID.
-import { and, count, eq, gte, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, count, eq, gte, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { GraphQLError, isEnumType, type GraphQLResolveInfo } from "graphql";
 import { UserError } from "../admin/input.ts";
 import { accessDenied, metafieldReadScopes, ordersCutoff } from "../apps/guard.ts";
 import { actionNeeds, satisfies } from "../apps/scopes.ts";
 import { metafieldDefinitionInput, metafieldValueBatches, normalizedDefinitionValue, OWNER_TABLES, OWNER_TYPES, restDeleteMetafieldInputs } from "../content/data.ts";
 import { constraintCategoryId } from "../content/definition-constraints.ts";
+import { STANDARD_METAFIELD_TEMPLATES, standardTemplate, standardTemplateByKey, type StandardMetafieldTemplate } from "../content/standard-metafields.ts";
 import { definitionType, regexBudget, typedValidations } from "../content/validations.ts";
 import { isReferenceType, METAFIELD_TYPES } from "../content/values.ts";
 import { articles, blogs, customers, markets, metafieldDefinitions as definitions, metafields, orders, pages } from "../db/schema.ts";
@@ -19,8 +20,8 @@ import { metafieldNode } from "./catalog-metafield-query.ts";
 import type { SearchPageArgs } from "./connections.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
 import { parseAdminGid, parseTypedGid } from "./gids.ts";
-import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
-import { checkInputSize, paginate, paginateInSql, type PageArgs, type PageSort } from "./paging.ts";
+import { findPriorGovRequest, mapWriteError, runGoverned, type GenericUserError } from "./mutations.ts";
+import { checkInputSize, cursorKey, paginate, paginateInSql, type PageArgs, type PageSort } from "./paging.ts";
 import { findCollectionByGid, findCustomerByGid, findLocationByGid, findProductByGid, findVariantByGid } from "./queries.ts";
 import { anyTextMatches, dateMatches, idMatches, searchInSql, textMatches } from "./sql-search.ts";
 
@@ -33,6 +34,7 @@ type DefinitionArgs = SearchPageArgs & Partial<Identifier> & {
   constraintStatus?: "CONSTRAINED_AND_UNCONSTRAINED" | "CONSTRAINED_ONLY" | "UNCONSTRAINED_ONLY" | null;
   constraintSubtype?: { key: string; value: string } | null;
 };
+type TemplateArgs = PageArgs & Pick<DefinitionArgs, "constraintStatus" | "constraintSubtype"> & { excludeActivated?: boolean | null };
 type ValueArgs = PageArgs & { validationStatus?: string };
 type Resolver = (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown;
 
@@ -45,6 +47,11 @@ function invalid(message: string): never {
   throw new GraphQLError(message, { extensions: { code: "BAD_USER_INPUT" } });
 }
 
+function definitionScopes(owner: MetafieldOwnerType, write = false) {
+  if (owner === "SHOP" || owner === "LOCATION") return null;
+  return write ? actionNeeds("cm.metafield_definition.update", { body: { ownerType: owner } }) : metafieldReadScopes(ownerNames[owner]);
+}
+
 function requireOwner(ctx: AdminGraphqlCtx, owner: MetafieldOwnerType, field: string, write = false) {
   if (!OWNER_TYPES.includes(owner)) {
     if (!write) invalid("Unsupported metafield owner type.");
@@ -52,8 +59,8 @@ function requireOwner(ctx: AdminGraphqlCtx, owner: MetafieldOwnerType, field: st
   }
   const app = ctx.credential.app;
   if (!app) return;
-  const need = write ? actionNeeds("cm.metafield_definition.update", { body: { ownerType: owner } }) : metafieldReadScopes(ownerNames[owner]);
-  if (!need?.length || owner === "SHOP" || owner === "LOCATION") {
+  const need = definitionScopes(owner, write);
+  if (!need?.length) {
     throw new GraphQLError(`App access to ${owner} metafield definitions is unavailable.`, { extensions: { code: "ACCESS_DENIED" } });
   }
   if (!satisfies(app.scopes, need)) throw accessDenied(field, need);
@@ -122,12 +129,28 @@ async function validationFilter(ctx: AdminGraphqlCtx, row: Definition, scope: SQ
   return and(scope, args.validationStatus === "INVALID" ? match : sql`not (${match})`)!;
 }
 
+const templateType = "StandardMetafieldDefinitionTemplate";
+
+function templateNode(template: StandardMetafieldTemplate) {
+  const type = definitionType(template.type);
+  return {
+    ...template, __typename: templateType, id: gid(templateType, template.id),
+    type, validations: typedValidations(type, template.validations),
+  };
+}
+
+export function resolveStandardTemplateNode(rawId: string) {
+  const template = standardTemplate(rawId);
+  return template ? templateNode(template) : null;
+}
+
 function definitionNode(ctx: AdminGraphqlCtx, row: Definition) {
   requireOwner(ctx, row.ownerType, "metafieldDefinition");
   const type = definitionType(row.type);
   return {
     __typename: "MetafieldDefinition", id: gid("MetafieldDefinition", row.legacyId),
     ownerType: row.ownerType, namespace: row.namespace, key: row.key, type,
+    standardTemplate: () => row.standardTemplateId ? resolveStandardTemplateNode(row.standardTemplateId) : null,
     name: row.name, description: row.description, pinnedPosition: row.pinnedPosition, validations: typedValidations(type, row.validations),
     constraints: {
       key: row.categoryIds.length ? "category" : null,
@@ -172,20 +195,50 @@ export async function resolveMetafieldDefinitionNode(ctx: AdminGraphqlCtx, id: s
   return row ? definitionNode(ctx, row) : null;
 }
 
+function filterCategory(subtype: DefinitionArgs["constraintSubtype"], ownerType?: MetafieldOwnerType) {
+  if (!subtype) return;
+  if ((ownerType && ownerType !== "PRODUCT") || subtype.key !== "category") invalid("Only product category constraints are supported.");
+  const id = constraintCategoryId(subtype.value);
+  if (!id) invalid("Give a TaxonomyCategory ID for constraintSubtype.value.");
+  return id;
+}
+
 function constraintFilter({ ownerType, constraintStatus, constraintSubtype }: DefinitionArgs) {
   const categories = definitions.categoryIds;
   const unconstrained = sql`cardinality(${categories}) = 0`;
-  let match: SQL | undefined;
-  if (constraintSubtype) {
-    if (ownerType !== "PRODUCT" || constraintSubtype.key !== "category") invalid("Only product category constraints are supported.");
-    const id = constraintCategoryId(constraintSubtype.value);
-    if (!id) invalid("Give a TaxonomyCategory ID for constraintSubtype.value.");
-    match = sql`${id} = any(${categories})`;
-  }
+  const id = filterCategory(constraintSubtype, ownerType);
+  const match = id ? sql`${id} = any(${categories})` : undefined;
   if (constraintStatus === "UNCONSTRAINED_ONLY") return unconstrained;
   if (constraintStatus === "CONSTRAINED_ONLY") return match ?? sql`cardinality(${categories}) > 0`;
   // A definition without constraints applies to every category.
   return match && or(unconstrained, match);
+}
+
+async function listTemplates(ctx: AdminGraphqlCtx, args: TemplateArgs) {
+  const category = filterCategory(args.constraintSubtype);
+  const app = ctx.credential.app;
+  const owners = OWNER_TYPES.filter(owner => {
+    if (!app) return true;
+    const need = definitionScopes(owner);
+    return need?.length && satisfies(app.scopes, need);
+  });
+  const filter = paramsDigest({
+    orgId: ctx.orgId, category, status: args.constraintStatus ?? "CONSTRAINED_AND_UNCONSTRAINED",
+    owners: args.excludeActivated ? owners : undefined, reverse: !!args.reverse,
+  });
+  const kind = `${templateType}:${filter}`;
+  // Every general-purpose template applies without a category constraint.
+  let templates = args.constraintStatus === "CONSTRAINED_ONLY" ? [] : STANDARD_METAFIELD_TEMPLATES;
+  if (args.excludeActivated && templates.length && owners.length) {
+    const rows = await ctx.db.selectDistinct({ id: definitions.standardTemplateId }).from(definitions)
+      .where(and(scope(ctx), inArray(definitions.ownerType, owners), isNotNull(definitions.standardTemplateId)));
+    const active = new Set(rows.map(row => row.id));
+    // Keep the exclusive page boundaries even when a merchant activated them since the last page.
+    if (args.after) active.delete(cursorKey(kind, args.after));
+    if (args.before) active.delete(cursorKey(kind, args.before));
+    templates = templates.filter(template => !active.has(template.id));
+  }
+  return paginate(kind, templates, template => template.id, args, templateNode);
 }
 
 function list(ctx: AdminGraphqlCtx, args: DefinitionArgs) {
@@ -230,6 +283,7 @@ export const metafieldDefinitionQueryResolvers: Record<string, Resolver> = {
     return row ? definitionNode(ctx, row) : null;
   },
   metafieldDefinitions: (_parent, args, ctx) => list(ctx, args),
+  standardMetafieldDefinitionTemplates: (_parent, args, ctx) => listTemplates(ctx, args),
   metafieldDefinitionTypes: () => METAFIELD_TYPES.map(definitionType),
 };
 
@@ -237,6 +291,15 @@ const payloadFields = {
   create: "createdDefinition", update: "updatedDefinition", pin: "pinnedDefinition", unpin: "unpinnedDefinition", delete: "deletedDefinition",
 } as const;
 type Operation = keyof typeof payloadFields;
+type EnableArgs = {
+  ownerType: MetafieldOwnerType;
+  id?: string | null;
+  namespace?: string | null;
+  key?: string | null;
+  pin?: boolean | null;
+  access?: Params | null;
+  capabilities?: Params | null;
+};
 type WriteArgs = Selector & {
   definition?: Identifier & Params & {
     constraints?: { key: string; values: string[] } | null;
@@ -256,7 +319,35 @@ function authorizeWrite(ctx: AdminGraphqlCtx, ownerType: MetafieldOwnerType, nam
   if (ownerType === "ORDER" && ordersCutoff(ctx.credential)) throw accessDenied(name, ["read_all_orders"]);
 }
 
-async function plan(ctx: AdminGraphqlCtx, operation: Operation, args: WriteArgs, name: string): Promise<Params> {
+function activationBody({ ownerType, id, namespace, key, pin, access, capabilities }: EnableArgs) {
+  let template: StandardMetafieldTemplate | undefined;
+  if (id != null) {
+    if (namespace != null || key != null) {
+      throw new UserError(400, "Give either a template ID or a namespace and key", { field: "id", code: "INVALID_INPUT_COMBINATION" });
+    }
+    const parsed = parseAdminGid(id);
+    if (parsed?.type === templateType && !parsed.query.size) template = standardTemplate(parsed.id);
+  } else {
+    if (namespace == null || key == null) {
+      const field = namespace != null ? "key" : key != null ? "namespace" : "id";
+      throw new UserError(400, "Give a template ID or both namespace and key", { field, code: "INVALID_INPUT_COMBINATION" });
+    }
+    template = standardTemplateByKey(namespace, key);
+  }
+  if (!template) throw new UserError(404, "Standard template not found", { field: id != null ? "id" : "key", code: "TEMPLATE_NOT_FOUND" });
+  const body: Params = { ownerType, standardTemplateId: template.id };
+  if (pin != null) body.pin = pin;
+  if (access != null) body.access = access;
+  if (capabilities != null) body.capabilities = capabilities;
+  metafieldDefinitionInput(body);
+  return body;
+}
+
+async function plan(ctx: AdminGraphqlCtx, operation: Operation, args: WriteArgs | EnableArgs, name: string): Promise<Params> {
+  if ("ownerType" in args) {
+    requireOwner(ctx, args.ownerType, name, true);
+    return { body: activationBody(args) };
+  }
   const input = args.definition;
   if (input) {
     requireOwner(ctx, input.ownerType, name, true);
@@ -288,23 +379,34 @@ async function plan(ctx: AdminGraphqlCtx, operation: Operation, args: WriteArgs,
 function definitionWrite(operation: Operation) {
   const action = `cm.metafield_definition.${operation}` as const;
   const result = payloadFields[operation];
-  return async (_parent: unknown, args: WriteArgs, ctx: AdminGraphqlCtx, info: GraphQLResolveInfo) => {
+  return async (_parent: unknown, args: WriteArgs | EnableArgs, ctx: AdminGraphqlCtx, info: GraphQLResolveInfo) => {
     const name = info.fieldName;
     const errors = info.schema.getType(`${name[0].toUpperCase()}${name.slice(1)}UserErrorCode`);
     if (!isEnumType(errors)) throw new Error(`Missing user error enum for ${name}`);
     const allowedCodes = new Set(errors.getValues().map((v) => v.name));
     const fallbackCode = allowedCodes.has("INVALID") ? "INVALID" : "INTERNAL_ERROR";
-    const field = [args.definition ? "definition" : args.identifier ? "identifier" : operation === "delete" ? "id" : "definitionId"];
+    const activating = "ownerType" in args;
+    const field = activating ? [args.id != null ? "id" : "key"]
+      : [args.definition ? "definition" : args.identifier ? "identifier" : operation === "delete" ? "id" : "definitionId"];
+    function failure(userErrors: GenericUserError[]) {
+      if (!activating) return { [result]: null, userErrors };
+      // Activation has top-level arguments. Shared creation errors refer to definition.* and the resolved key.
+      return { createdDefinition: null, userErrors: userErrors.map(error => {
+        const path = error.field?.[0] === "definition" ? error.field.slice(1) : error.field;
+        const selector = !path?.length || path[0] === "standardTemplateId" || (path[0] === "key" && args.id != null);
+        return { ...error, field: selector ? field : path };
+      }) };
+    }
     try {
       const digest = paramsDigest(args);
       const prior = await findPriorGovRequest(ctx, action);
       const params = prior?.graphqlDigest === digest ? prior : { graphqlDigest: digest, ...await plan(ctx, operation, args, name) };
-      const body = params.body as Identifier;
+      const body = params.body as { ownerType: MetafieldOwnerType; access?: Params | null };
       authorizeWrite(ctx, body.ownerType, name, params.deleteValues === true);
-      const accountAccess = (args.definition?.access as Params | null)?.customerAccount;
+      const accountAccess = body.access?.customerAccount;
       if (accountAccess === "READ" || accountAccess === "READ_WRITE") requirePrivateAccess(ctx, body.ownerType);
       const ran = await runGoverned(ctx, action, params, { field, allowedCodes, fallbackCode });
-      if (!ran.ok) return { [result]: null, userErrors: ran.userErrors };
+      if (!ran.ok) return failure(ran.userErrors);
       const saved = shownBody(ran.result) as { id: string; legacyId: number };
       if (operation === "delete") {
         return { deletedDefinition: body, deletedDefinitionId: gid("MetafieldDefinition", saved.legacyId), userErrors: [] };
@@ -314,7 +416,7 @@ function definitionWrite(operation: Operation) {
     } catch (error) {
       const userErrors = mapWriteError(error, field, allowedCodes, fallbackCode);
       if (!userErrors) throw error;
-      return { [result]: null, userErrors };
+      return failure(userErrors);
     }
   };
 }
@@ -391,6 +493,7 @@ async function deleteValues(_parent: unknown, args: { metafields: ValueIdentifie
 
 export const metafieldDefinitionMutationResolvers = {
   metafieldDefinitionCreate: definitionWrite("create"),
+  standardMetafieldDefinitionEnable: definitionWrite("create"),
   metafieldDefinitionUpdate: definitionWrite("update"),
   metafieldDefinitionPin: definitionWrite("pin"),
   metafieldDefinitionUnpin: definitionWrite("unpin"),

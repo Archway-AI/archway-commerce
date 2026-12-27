@@ -36,7 +36,7 @@ import { policiesForShop, resolveShopPolicyNode } from "./shop-policies.ts";
 import { locationDetails } from "./locations.ts";
 import { resolveNavigationNode } from "./navigation.ts";
 import { resolveTaxonomyNode, taxonomyCategoryById, taxonomyNode } from "./taxonomy.ts";
-import { resolveMetafieldDefinitionNode } from "./metafield-definitions.ts";
+import { resolveMetafieldDefinitionNode, resolveStandardTemplateNode } from "./metafield-definitions.ts";
 import { resolveGiftCardNode } from "./gift-cards.ts";
 import { resolveSavedSearchNode } from "./saved-searches.ts";
 import { resolveSegmentNode } from "./segments.ts";
@@ -1720,6 +1720,7 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
   const parsed = parseAdminGid(rawId);
   if (!parsed || (expectedType && !parseTypedGid(rawId, expectedType))) return null;
   switch (parsed.type) {
+    case "StandardMetafieldDefinitionTemplate": return parsed.query.size ? null : resolveStandardTemplateNode(parsed.id);
     // Shop/1 was this node's id before it took the shop's own (shopIdOf); a client that kept it still reaches the shop its key belongs to.
     case "Shop": return parsed.id === String(shopIdOf(ctx.orgId)) || parsed.id === "1" ? await shopNode(ctx) : null;
     case "Domain": {

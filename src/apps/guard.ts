@@ -48,6 +48,7 @@ const OPEN: readonly string[] = [];
 
 /** The scopes an object type needs, or [] for a type any token may read. Every object type of the schema is listed (guard.test.ts checks). */
 export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
+  StandardMetafieldDefinitionTemplate: OPEN, StandardMetafieldDefinitionEnableUserError: OPEN,
   MetafieldDefinitionConstraints: OPEN, MetafieldDefinitionConstraintValue: OPEN,
   MetafieldDefinition: OPEN, MetafieldIdentifier: OPEN, MetafieldDefinitionIdentifier: OPEN, MetafieldAccess: OPEN,
   MetafieldCapabilities: OPEN, MetafieldCapabilityCartToOrderCopyable: OPEN, MetafieldCapabilityUniqueValues: OPEN,
@@ -205,7 +206,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   customerUpdateDefaultAddress: ["write_customers"], customerAddTaxExemptions: ["write_customers"], customerRemoveTaxExemptions: ["write_customers"],
   customerReplaceTaxExemptions: ["write_customers"],
   // Definitions and value deletes authorize each owner in the resolver.
-  metafieldDefinitionCreate: OPEN, metafieldDefinitionUpdate: OPEN, metafieldDefinitionDelete: OPEN,
+  standardMetafieldDefinitionEnable: OPEN, metafieldDefinitionCreate: OPEN, metafieldDefinitionUpdate: OPEN, metafieldDefinitionDelete: OPEN,
   metafieldDefinitionPin: OPEN, metafieldDefinitionUnpin: OPEN, metafieldsDelete: OPEN,
   locationAdd: ["write_locations"], locationEdit: ["write_locations"], locationActivate: ["write_locations"], locationDeactivate: ["write_locations"],
   shopPolicyUpdate: ["write_legal_policies"],
