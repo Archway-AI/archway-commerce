@@ -18,6 +18,13 @@ export function governedRouteActions(handler: Handler): readonly ActionName[] | 
   return routeActions.get(handler);
 }
 
+/** Propagates a governed route's declared actions onto a thin wrapper that delegates live writes to `target`. */
+export function delegateGovernedRoute(handler: Handler, target: Handler): Handler {
+  const actions = routeActions.get(target);
+  if (actions) routeActions.set(handler, actions);
+  return handler;
+}
+
 export function governedRoute(rt: GovRuntime, actions: readonly ActionName[], handle: (c: Context, run: (input: GovernedInput) => Promise<Governed>) => Promise<Response>) {
   const handler = (c: Context) => handle(c, (input) => {
     if (!actions.includes(input.action)) throw new Error(`Route planner returned an undeclared action: ${input.action}`);

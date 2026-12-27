@@ -1,8 +1,8 @@
 name: Preview health poll
 
+# Scheduled runs are disabled on the public repository (no deployment URL variables configured).
+# Invoke manually via workflow_dispatch when targeting a configured deployment.
 on:
-  schedule:
-    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 permissions:

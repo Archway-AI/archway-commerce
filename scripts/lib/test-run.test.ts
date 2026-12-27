@@ -128,6 +128,13 @@ test("measured weights guide assignment but only discovered files determine memb
   assert.ok(testWeight("new", 16_384, measured) > testWeight("new", 1024, measured));
 });
 
+test("a long-running file does not pull all later short files onto its shard", () => {
+  const files = [{ path: "long", weight: 100 }, ...Array.from({ length: 150 }, (_, i) => ({ path: String(i), weight: 1 }))];
+  const shards = ["1/2", "2/2"].map(parseShard);
+  assert.deepEqual(checkShards(files, shards), [71, 80]);
+  assert.deepEqual(shardFiles(files, shards[0]), shardFiles(files.toReversed(), shards[0]));
+});
+
 test("an alphabetically late slow file starts in the first wave of its shard under LPT ordering", () => {
   const files = [
     { path: "a", weight: 29 },

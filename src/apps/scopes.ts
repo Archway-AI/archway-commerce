@@ -294,7 +294,7 @@ const AREA_NEEDS: AreaNeeds = {
   // A person's: the shop's settings and money setup, keys, imports, storefront and agent registrations, saved views, the shop's own webhooks,
   // and ending a governance hold on a request (an owner's recovery, cm.approval.close).
   // reconcile: the Payments check run, an owner's button.
-  fraud: null, landed_cost: null, approval: null, reconcile: null, shop: null, brand: null, filter: null, key: null, import: null, customer_account: null, privacy: null, abandoned_checkout: null, ucp_platform: null, staff_preference: null, webhook: null,
+  fraud: null, landed_cost: null, approval: null, reconcile: null, shop: null, brand: null, config: null, filter: null, key: null, import: null, customer_account: null, privacy: null, abandoned_checkout: null, ucp_platform: null, staff_preference: null, webhook: null,
   // Platform apps are registered and installed by the deployment operator with the platform credential, never by an app.
   platform_app: null,
   // A Console token exchange (cm.session.console_exchange) signs a person in to Admin: never an app's.

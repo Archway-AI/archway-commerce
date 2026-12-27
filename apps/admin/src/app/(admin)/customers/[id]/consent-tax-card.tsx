@@ -157,7 +157,7 @@ export function ConsentTaxCard({
         )}
 
         <section aria-labelledby={`${listId}-email`} className="space-y-2">
-          <h3 id={`${listId}-email`} className="text-xs font-semibold uppercase tracking-wide text-muted">
+          <h3 id={`${listId}-email`} className="text-xs font-semibold text-muted">
             Email marketing
           </h3>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -181,7 +181,7 @@ export function ConsentTaxCard({
         </section>
 
         <section aria-labelledby={`${listId}-sms`} className="space-y-2 border-t border-line pt-5">
-          <h3 id={`${listId}-sms`} className="text-xs font-semibold uppercase tracking-wide text-muted">
+          <h3 id={`${listId}-sms`} className="text-xs font-semibold text-muted">
             SMS marketing
           </h3>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -203,7 +203,7 @@ export function ConsentTaxCard({
         </section>
 
         <section aria-labelledby={`${listId}-tax`} className="space-y-3 border-t border-line pt-5">
-          <h3 id={`${listId}-tax`} className="text-xs font-semibold uppercase tracking-wide text-muted">
+          <h3 id={`${listId}-tax`} className="text-xs font-semibold text-muted">
             Tax settings
           </h3>
           <SwitchField

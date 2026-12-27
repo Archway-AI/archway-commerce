@@ -1,8 +1,8 @@
 name: Production health poll
 
+# Scheduled runs are disabled on the public repository (no production URL variables configured).
+# Invoke manually via workflow_dispatch when targeting a configured deployment.
 on:
-  schedule:
-    - cron: "*/15 * * * *"
   workflow_dispatch:
 
 permissions:

@@ -430,6 +430,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.platform_app.disable": { level: 1 },
   "cm.platform_app.install": { level: 1 },
   "cm.platform_app.uninstall": { level: 1 },
+  "cm.config.apply": { level: 1 },
 };
 
 export class PolicyError extends Error {}
