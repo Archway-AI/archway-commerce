@@ -315,18 +315,18 @@ const metafieldDefinitionResource: Renderer = async (ctx, payload) => {
     type_name: d.type,
     // Shopify's `options` has no element in the sample; Archway's validations are not sent in a shape Shopify documents.
     options: [] as unknown[],
-    // No app owns an Archway definition, and it has no standard template, per-app write flag or customer-account access setting.
+    // These merchant definitions have no owning app.
     api_client_id: null,
     created_at: iso(d.createdAt),
     updated_at: iso(d.updatedAt),
     validation_status: "all_valid",
-    pinned_position: 0,
-    standard_template_id: null,
+    pinned_position: d.pinnedPosition ?? 0,
+    standard_template_id: d.standardTemplateId === null ? null : Number(d.standardTemplateId),
     merchant_writeable: null,
     storefront_readable: d.storefrontAccess,
     customer_access: null,
     namespace_owner_api_client_id: null,
-    unique_values: false,
+    unique_values: d.uniqueValues,
     smart_collection_condition: false,
     option_linkable: false,
     admin_filterable: false,

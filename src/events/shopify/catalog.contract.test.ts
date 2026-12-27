@@ -307,11 +307,25 @@ describe("catalog webhook payloads are Shopify's REST resources", () => {
     const updated = only((await probe.collect()).filter((d) => d.topic === "metafield_definitions/update"), "metafield_definitions/update");
     assertMatchesSample("metafield_definitions/update", updated);
     assert.equal(updated.name, "Fabric content");
+    assert.equal(updated.standard_template_id, null);
 
     await s.ok("DELETE", `/metafield-definitions/${made.id}`, { expectedVersion: made.version + 1 });
     const deleted = only((await probe.collect()).filter((d) => d.topic === "metafield_definitions/delete"), "metafield_definitions/delete");
     assertMatchesSample("metafield_definitions/delete", deleted);
     assert.deepEqual(deleted, { id: gid("MetafieldDefinition", made.legacyId), type: "ShopifyMetafields::Types::SingleLineTextFieldType", created_by_app_id: null });
+
+    const standard = await s.ok("POST", "/metafield-definitions", {
+      ownerType: "PRODUCT", standardTemplateId: "1", pin: true, capabilities: { uniqueValues: { enabled: true } },
+    }, 201);
+    const activation = only((await probe.collect()).filter(d => d.topic === "metafield_definitions/create"), "metafield_definitions/create");
+    assert.equal(activation.standard_template_id, 1);
+    assert.equal(activation.pinned_position, 1);
+    assert.equal(activation.unique_values, true);
+    assert.equal(activation.storefront_readable, false);
+    await s.ok("PATCH", "/metafield-definitions/" + standard.id, { expectedVersion: standard.version, access: { storefront: "PUBLIC_READ" } });
+    const access = only((await probe.collect()).filter(d => d.topic === "metafield_definitions/update"), "metafield_definitions/update");
+    assert.equal(access.standard_template_id, 1);
+    assert.equal(access.storefront_readable, true);
   });
 
   test("metaobjects/create, update and delete carry Shopify's metaobject", async () => {

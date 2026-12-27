@@ -5,7 +5,7 @@ import { seedShop } from "../checkout/test-support.ts";
 import { metafieldDefinitions } from "../db/schema.ts";
 import { createKey } from "../governance/keys.ts";
 import { standardTemplate, STANDARD_METAFIELD_TEMPLATES } from "./standard-metafields.ts";
-import { mockShop } from "./test-support.ts";
+import { ADMIN_TOKEN, mockShop } from "./test-support.ts";
 import { checkValidationInput, validationProblem } from "./validations.ts";
 
 test("the definition editor discovers only matching templates and activation state for its shop and owner", async t => {
@@ -43,6 +43,34 @@ test("the definition editor discovers only matching templates and activation sta
   const list = (await s.ok("GET", variants)).templates;
   assert.equal(list.length, 11);
   assert.deepEqual(list[0], { ...before[0], activated: false, existingDefinitionId: customId });
+});
+
+test("staff can activate only for owners they manage and retries keep the original deletion choice", async t => {
+  const s = await mockShop("std-retry");
+  t.after(() => s.dropAll());
+  const path = "/metafield-definitions";
+  const body = { ownerType: "PRODUCT", standardTemplateId: "1" };
+  const staff = async (scope: "write_products" | "write_customers" | "write_settings") => (await createKey(s.db, {
+    kind: "person", orgId: s.orgId, role: "staff", display: scope, access: { permissionMode: "scoped", scopes: ["read_settings", scope] },
+  })).key;
+  const settings = await staff("write_settings");
+  const products = await staff("write_products");
+  assert.equal((await s.admin("POST", path, body, settings)).status, 403);
+  const result = await s.admin("POST", path, body, products);
+  assert.equal(result.status, 201);
+  const customer = { ownerType: "CUSTOMER", standardTemplateId: "19" };
+  assert.equal((await s.admin("POST", path, customer, products)).status, 403);
+  assert.equal((await s.admin("POST", path, customer, await staff("write_customers"))).status, 201);
+  const url = "/admin/v1/orgs/" + s.orgId + path + "/" + result.json.id + "?expectedVersion=" + result.json.version;
+  const remove = (suffix = "") => s.app.request(url + suffix, {
+    method: "DELETE", headers: { authorization: "Bearer " + ADMIN_TOKEN, "idempotency-key": "delete-subtitle" },
+  });
+  const first = await remove();
+  assert.equal(first.status, 200);
+  const repeat = await remove();
+  assert.equal(repeat.status, 200);
+  assert.equal(repeat.headers.get("x-governance-request"), first.headers.get("x-governance-request"));
+  assert.equal((await remove("&deleteValues=true")).status, 409);
 });
 
 test("published template constraints run in the same validator used for merchant writes", () => {

@@ -123,6 +123,9 @@ export function registerContentRoutes(app: Hono, kit: AdminKit): void {
   }));
   app.post(`${org}/metafield-definitions/:definitionId/pin`, write("cm.metafield_definition.pin", async (_o, body, c) => ({ id: id(c, "definitionId"), expectedVersion: version(c, body) })));
   app.post(`${org}/metafield-definitions/:definitionId/unpin`, write("cm.metafield_definition.unpin", async (_o, body, c) => ({ id: id(c, "definitionId"), expectedVersion: version(c, body) })));
+  // Rebuild these parameters on retries so access grants and deleteValues in the query are
+  // checked again. Governance replays identical parameters and rejects changed ones.
+  const recheck = (action: ActionName) => ({ action, matches: () => false });
   function checkDefinitionWrite(c: Context, body: Record<string, unknown>) {
     const { customerAccountAccess } = metafieldDefinitionInput(body);
     if (customerAccountAccess && customerAccountAccess !== "NONE" && !mayReadPersonalData(credentialOf(c))) {
@@ -132,12 +135,12 @@ export function registerContentRoutes(app: Hono, kit: AdminKit): void {
   app.post(`${org}/metafield-definitions`, write("cm.metafield_definition.create", async (_o, body, c) => {
     checkDefinitionWrite(c, body);
     return { body };
-  }));
+  }, recheck("cm.metafield_definition.create")));
   app.patch(`${org}/metafield-definitions/:definitionId`, write("cm.metafield_definition.update", async (_o, body, c) => {
     const params = { id: id(c, "definitionId"), expectedVersion: version(c, body), body };
     checkDefinitionWrite(c, body);
     return params;
-  }));
+  }, recheck("cm.metafield_definition.update")));
   app.delete(`${org}/metafield-definitions/:definitionId`, write("cm.metafield_definition.delete", async (orgId, body, c) => {
     const definitionId = id(c, "definitionId");
     const deleteValues = body.deleteValues === true || c.req.query("deleteValues") === "true";
@@ -149,7 +152,7 @@ export function registerContentRoutes(app: Hono, kit: AdminKit): void {
       }
     }
     return { id: definitionId, expectedVersion: version(c, body), deleteValues };
-  }));
+  }, recheck("cm.metafield_definition.delete")));
 
   // Metafield values (CUSTOMER values are stubbed in governance history and require personal data permission)
   app.get(`${org}/metafields`, read(async (db, orgId, c) => plain({ metafields: await listMetafields(db, orgId, mayReadPersonalData(credentialOf(c)), { ownerType: c.req.query("ownerType"), ownerId: c.req.query("ownerId"), namespace: c.req.query("namespace") }) })));
