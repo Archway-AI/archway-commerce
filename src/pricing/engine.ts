@@ -208,19 +208,27 @@ function put(target: Record<string, unknown>, key: string, value: unknown) {
   else target[key] = value;
 }
 
-// Serde accepts Line fields in declaration order (crates/pricing/src/model.rs).
-// Leave partial or extended lines named to preserve defaults and unknown fields.
+// Serde reads complete lines and stored discounts in declaration order (crates/pricing/src/model.rs).
+// Keep partial and extended rows named so Rust applies defaults and sees every field.
 const lineFields = [
   "id", "quantity", "unitMinor", "compareAtMinor", "productId", "collectionIds", "requiresShipping",
   "weightGrams", "scheduled", "giftCard", "discountable",
-];
+] satisfies (keyof EngineLine)[];
+const discountFields = [
+  "id", "title", "method", "code", "kind", "class", "combinesWith", "basisPoints", "amountMinor", "currency",
+  "appliesTo", "productIds", "collectionIds", "customerIds", "minimumSubtotalMinor", "minimumQuantity", "oncePerCustomer",
+  "usageLimit", "usedCount", "active", "startsAt", "endsAt", "buyQuantity", "getQuantity", "getAppliesTo",
+  "getProductIds", "getCollectionIds", "maxShippingMinor", "countries",
+] satisfies (keyof EngineDiscount)[];
 
-function cartLineWire(line: unknown) {
-  if (!line || Object.getPrototypeOf(line) !== Object.prototype || !exactly(line, lineFields)) return toWire(line);
-  return lineFields.map(key => toWire(line[key]));
+function cartRowWire(row: unknown, fields: readonly string[]) {
+  if (!row || Object.getPrototypeOf(row) !== Object.prototype || !exactly(row, fields)) return toWire(row);
+  // A hidden discount field and an extra key can pass the key count while changing eligibility.
+  if (fields === discountFields && fields.some(key => !Object.prototype.propertyIsEnumerable.call(row, key))) return toWire(row);
+  return fields.map(key => toWire(row[key]));
 }
 
-function toWire(value: unknown, compactLines = false): unknown {
+function toWire(value: unknown, compactCart = false): unknown {
   if (typeof value === "bigint") return value.toString();
   if (Array.isArray(value)) {
     const out = new Array(value.length);
@@ -232,8 +240,12 @@ function toWire(value: unknown, compactLines = false): unknown {
     for (const key of Object.keys(value)) {
       const v = (value as Record<string, unknown>)[key];
       if (v === undefined) continue;
-      const cartLines = compactLines && key === "lines" && Array.isArray(v);
-      put(out, snakeOf(key), cartLines ? v.map(cartLineWire) : toWire(v));
+      if (compactCart && (key === "lines" || key === "discounts") && Array.isArray(v)) {
+        const fields = key === "lines" ? lineFields : discountFields;
+        out[key] = v.map(row => cartRowWire(row, fields));
+      } else {
+        put(out, snakeOf(key), toWire(v));
+      }
     }
     return out;
   }

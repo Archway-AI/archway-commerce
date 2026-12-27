@@ -154,6 +154,33 @@ test("priceRequest gives the reference's answer: money as bigint, key for key", 
   }
 });
 
+test("stored discounts agree with named Rust inputs on eligibility, allocations and malformed fields", () => {
+  const offer: Required<EngineDiscount> = {
+    id: "sale", title: "Été", method: "code", code: "SUMMER", kind: "fixed_amount", class: "product",
+    combinesWith: { product: false, order: true, shipping: true }, basisPoints: 0, amountMinor: 259n, currency: "USD",
+    appliesTo: "collections", productIds: [], collectionIds: ["summer"], customerIds: ["buyer"],
+    minimumSubtotalMinor: 2100n, minimumQuantity: 2, oncePerCustomer: true, usageLimit: 10, usedCount: 9,
+    active: true, startsAt: 5, endsAt: 15, buyQuantity: 0, getQuantity: 0, getAppliesTo: "all",
+    getProductIds: [], getCollectionIds: [], maxShippingMinor: null, countries: [],
+  };
+  const request = (discount: EngineDiscount): EngineRequest => ({
+    currency: "USD", now: 10, lines: [{ id: "a", quantity: 2, unitMinor: 1250n, collectionIds: ["summer"] }],
+    codes: ["summer"], customer: { id: "buyer" },
+    discounts: [discount, { id: "auto", method: "automatic", class: "order", kind: "percentage", basisPoints: 500, combinesWith: { product: true } }],
+  });
+  const reversed = Object.fromEntries(Object.entries(offer).reverse()) as EngineDiscount;
+  const hidden = Object.defineProperty({ ...offer, extraField: true }, "active", { value: false, enumerable: false });
+  for (const row of [offer, reversed, hidden, { ...offer, usedCount: 10 }, { ...offer, active: undefined }, { ...offer, extraField: true }]) {
+    const result = priceRequest(request(row));
+    assert.equal(text(result), text(oldFromWire(answerFor(JSON.stringify(oldToWire(request(row)))))));
+    assert.equal(result.discounts.find(d => d.id === "sale")?.applicable, row.usedCount !== 10);
+  }
+  const malformed = request({ ...offer, usageLimit: 1.25 });
+  const named = answerFor(JSON.stringify(oldToWire(malformed))) as { error: { code: string; message: string } };
+  assert.equal(named.error.code, "INVALID_REQUEST");
+  assert.throws(() => priceRequest(malformed), { name: "PricingError", ...named.error });
+});
+
 test("values the request types do not name encode as before: undefined dropped, null kept, unknown keys renamed, holes and odd values", () => {
   const sparse = [1n, , 3n]; // eslint-disable-line no-sparse-arrays
   const cases: unknown[] = [
