@@ -521,13 +521,13 @@ async function compactPins(tx: Tx, orgId: string, ownerType: MetafieldOwnerType)
     where d.org_id = ${orgId} and d.id = r.id and d.pinned_position is distinct from r.n`);
 }
 
-async function pinDefinition(tx: Tx, orgId: string, current: MetafieldDefinition): Promise<void> {
-  const at = ["definition"];
+async function pinDefinition(tx: Tx, orgId: string, current: MetafieldDefinition, activating = false): Promise<void> {
+  const at = activating ? ["pin"] : ["definition"];
   if (!PINNABLE.has(current.ownerType)) throw userError(400, at, `Definitions of ${current.ownerType} cannot be pinned`, "UNSUPPORTED_PINNING");
   const rows = await lockOwnerDefinitions(tx, orgId, current.ownerType);
   const pinned = rows.filter((r) => r.pinnedPosition !== null);
   if (pinned.some((r) => r.id === current.id)) throw userError(409, at, "This definition is already pinned", "ALREADY_PINNED");
-  if (pinned.length >= PINNED_LIMIT) throw userError(409, at, `At most ${PINNED_LIMIT} definitions of one resource can be pinned`, "PINNED_LIMIT_REACHED");
+  if (pinned.length >= PINNED_LIMIT) throw userError(409, at, `At most ${PINNED_LIMIT} definitions of one resource can be pinned`, activating ? "LIMIT_EXCEEDED" : "PINNED_LIMIT_REACHED");
   await tx.update(cm.metafieldDefinitions).set({ pinnedPosition: pinned.length + 1 }).where(and(eq(cm.metafieldDefinitions.orgId, orgId), eq(cm.metafieldDefinitions.id, current.id)));
 }
 
@@ -667,7 +667,7 @@ export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Pa
   }).returning();
   if (!template) await adoptMetafields(tx, row);
   if (row.uniqueValues) await assertValuesDistinct(tx, orgId, row);
-  if (input.pin) await pinDefinition(tx, orgId, row);
+  if (input.pin) await pinDefinition(tx, orgId, row, !!template);
   const [made] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, row.id)));
   await definitionEvent("metafield_definitions/create", tx, orgId, made);
   return summary(made);

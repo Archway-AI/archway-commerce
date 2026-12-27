@@ -58,6 +58,25 @@ describe("Admin standard metafield definitions", () => {
     return body.data.result;
   }
 
+  test("pin capacity identifies the pin argument, rolls back activation and permits an unpinned retry", async () => {
+    const { orgId } = await seedShop(w.db);
+    const key = (await createKey(w.db, { orgId, kind: "person", role: "owner", display: "Pin limit" })).key;
+    for (let i = 0; i < 20; i++) {
+      const res = await w.app.request("/admin/v1/orgs/" + orgId + "/metafield-definitions", {
+        method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+        body: JSON.stringify({ ownerType: "PRODUCT", namespace: "custom", key: "pin_" + i, type: "single_line_text_field", pin: true }),
+      });
+      assert.equal(res.status, 201);
+    }
+    const id = templateId(1);
+    const failed = await gql(enable, { id, pin: true }, key);
+    assert.equal(failed.createdDefinition, null);
+    assert.deepEqual(failed.userErrors.map(({ field, code }: Json) => ({ field, code })), [{ field: ["pin"], code: "LIMIT_EXCEEDED" }]);
+    const retried = await gql(enable, { id, pin: false }, key);
+    assert.deepEqual(retried.userErrors, []);
+    assert.equal(retried.createdDefinition.pinnedPosition, null);
+  });
+
   test("the template connection and node return typed validations and stable template IDs", async () => {
     const page = await gql(`{ result:standardMetafieldDefinitionTemplates(first:1) { nodes { ${metadata} } } }`, {});
     const [first] = page.nodes;
