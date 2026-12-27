@@ -261,6 +261,17 @@ export const catalogVersionShards = base.table(
   (t) => [primaryKey({ columns: [t.orgId, t.shard] })],
 );
 
+export const taxonomyAttributes = base.table(
+  "cm__taxonomy_attributes",
+  {
+    orgId: uuid("org_id").notNull().references(() => orgs.id),
+    id: text("id").notNull(),
+    name: text("name").notNull(),
+    values: jsonb("values").$type<{ id: string; name: string }[]>().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.id] })],
+);
+
 export const taxonomyCategories = base.table(
   "cm__taxonomy_categories",
   {
@@ -268,6 +279,8 @@ export const taxonomyCategories = base.table(
     id: text("id").notNull(),
     name: text("name").notNull(),
     parentId: text("parent_id"),
+    isArchived: boolean("is_archived").notNull().default(false),
+    attributes: jsonb("attributes").$type<{ id: string; name: string; handle: string }[]>().notNull().default([]),
   },
   (t) => [
     foreignKey({ columns: [t.orgId, t.parentId], foreignColumns: [t.orgId, t.id] }),
@@ -2824,6 +2837,8 @@ export const metafieldDefinitions = base.table(
     description: text("description"),
     type: text("type").notNull(),
     validations: jsonb("validations").$type<unknown[]>().notNull().default(sql`'[]'`),
+    /** Product taxonomy category IDs in display order. Empty means unconstrained. */
+    categoryIds: text("category_ids").array().notNull().default(sql`'{}'::text[]`),
     storefrontAccess: boolean("storefront_access").notNull().default(true),
     customerAccountAccess: text("customer_account_access").$type<"NONE" | "READ" | "READ_WRITE">().notNull().default("NONE"),
     /** Shopify's pinnedPosition: 1 is the first pinned definition of the owner type, null is unpinned (db/0500). */

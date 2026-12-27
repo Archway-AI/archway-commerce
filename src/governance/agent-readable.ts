@@ -291,6 +291,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "markets.name": SHOP_CONFIG,
   "menus.handle": SHOP_CONFIG,
   "menus.title": SHOP_CONFIG,
+  "metafield_definitions.category_ids": "validated taxonomy categories for a product definition",
   "metafield_definitions.description": SHOP_CONFIG,
   "metafield_definitions.key": SHOP_CONFIG,
   "metafield_definitions.name": SHOP_CONFIG,

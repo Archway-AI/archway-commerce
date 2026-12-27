@@ -391,6 +391,7 @@ const SEED_VALUES: Readonly<Record<string, Readonly<Record<string, string>>>> = 
   // A signed-out Admin session's id is 16 to 100 URL-safe characters (db/0760's CHECK).
   admin_session_revocations: { session_id: "'seed-session-id-0001'" },
   fraud_evaluations: { checkout_id: "gen_random_uuid()", hold_until_decision: "true" },
+  taxonomy_attributes: { values: "'[]'::jsonb" },
   // A subscription plan has its intervals (db/0895's CHECK; they are nullable for a pre-order's fixed terms).
   selling_plans: { billing_interval: "'MONTH'", billing_interval_count: "1", delivery_interval: "'MONTH'", delivery_interval_count: "1" },
 };
@@ -442,6 +443,7 @@ const UNREAD_TABLES: Readonly<Record<string, string>> = {
   fulfillment_order_moves: NOT_ON_V1,
   auth_codes: NOT_ON_V1,
   cart_lines: NOT_ON_V1,
+  taxonomy_attributes: "The category picker reads names and IDs only. Choice lists are served by Admin GraphQL.",
   delivery_customizations: "Private delivery settings belong to the installing app through Admin GraphQL.",
   payment_customizations: "Private registration data is available only to the installing app through Admin GraphQL.",
   cart_validations: "Private validation settings belong to the installing app through Admin GraphQL.",

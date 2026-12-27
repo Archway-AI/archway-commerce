@@ -423,6 +423,10 @@ describe("smart collections", () => {
       assert.equal(((await ok("GET", "/taxonomy/categories?parentId=null")).categories as Json[]).length, 3);
       assert.equal(((await ok("GET", "/taxonomy/categories?limit=1")).categories as Json[]).length, 1);
       assert.equal(((await ok("GET", "/taxonomy/categories?query=%25")).categories as Json[]).length, 0, "% is a plain character");
+      assert.deepEqual((await ok("GET", "/taxonomy/categories?ids=aa-2,aa,unknown&query=clothing")).categories, [all[2]]);
+      for (const ids of ["", "aa,,aa-2", "gid:aa", Array(101).fill("aa").join(",")]) {
+        assert.equal((await call("GET", `/taxonomy/categories?ids=${ids}`)).status, 400);
+      }
       for (const limit of ["0", "101", "x"]) assert.equal((await call("GET", `/taxonomy/categories?limit=${limit}`)).status, 400, limit);
     });
   });

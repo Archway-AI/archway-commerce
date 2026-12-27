@@ -18,6 +18,7 @@ import { queueContentEvent, slugify } from "./common.ts";
 import { isReferenceType, normalizeValue, parseReferenceGid, parseType, referencedGids, REFERENCE_TARGETS } from "./values.ts";
 import { canVerifyValidations, checkValidationInput, regexBudget, validationProblem, type RegexBudget } from "./validations.ts";
 import { carriedOrderValue, orderValueStub } from "./order-metafield-values.ts";
+import { definitionCategoryIds, definitionConstraints } from "./definition-constraints.ts";
 
 // Order values are not written through the generic admin routes: their params, buyer's text included, would be stored in governance history.
 // Checkout writes them, and so does Admin GraphQL metafieldsSet, whose request keeps only a stub of each value (governedMetafieldInputs, order-metafield-values.ts).
@@ -166,6 +167,7 @@ export function metafieldDefinitionInput(body: Record<string, unknown>) {
     type: body.type === undefined ? undefined : checkType(body.type),
     /** Checked against the type where the definition is written, because an update does not name the type. */
     validations: body.validations as unknown,
+    constraints: definitionConstraints(body),
     storefrontAccess: storefrontAccessInput(body, at),
     customerAccountAccess: customerAccountAccessInput(body),
     ...definitionCapabilities(body, at),
@@ -585,18 +587,20 @@ export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Pa
   if (!input.namespace) throw userError(400, [...at, "namespace"], "namespace is required", "BLANK");
   if (!input.key) throw userError(400, [...at, "key"], "key is required", "BLANK");
   if (!input.type) throw userError(400, [...at, "type"], "type is required", "BLANK");
+  if (input.constraints) requireMerchantField(input.namespace);
   checkDefinitionCapabilities(input.ownerType, input.type, input);
   await lockPinOrder(tx, orgId, input.ownerType); // the same order as every other change: pin order first, then value keys
   const t = cm.metafieldDefinitions;
   const [taken] = await tx.select({ id: t.id }).from(t).where(and(eq(t.orgId, orgId), eq(t.ownerType, input.ownerType), eq(t.namespace, input.namespace), eq(t.key, input.key)));
   if (taken) throw userError(409, [...at, "key"], `A ${input.ownerType.toLowerCase()} definition for ${input.namespace}.${input.key} already exists`, "TAKEN");
   const validations = checkValidationInput(input.type, input.validations) ?? [];
+  const categoryIds = await definitionCategoryIds(tx, orgId, input.ownerType, input.constraints);
   await lockValueKey(tx, orgId, input.ownerType, input.namespace, input.key);
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const [row] = await tx.insert(t).values({
     orgId, id: randomUUIDv7(), legacyId, ownerType: input.ownerType, namespace: input.namespace, key: input.key, name: input.name ?? input.key, description: input.description ?? null,
     type: input.type, validations, storefrontAccess: input.storefrontAccess ?? (input.ownerType !== "ORDER" && input.ownerType !== "CUSTOMER"), uniqueValues: input.uniqueValues ?? false,
-    customerAccountAccess: input.customerAccountAccess ?? "NONE",
+    customerAccountAccess: input.customerAccountAccess ?? "NONE", categoryIds,
     cartToOrderCopyable: input.cartToOrderCopyable ?? false,
   }).returning();
   await adoptMetafields(tx, row);
@@ -610,6 +614,7 @@ export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Pa
 export async function updateMetafieldDefinition(tx: Tx, orgId: string, id: string, expected: number, input: ReturnType<typeof metafieldDefinitionInput>, expectedOwner?: string) {
   const t = cm.metafieldDefinitions;
   const current = await lockDefinition(tx, orgId, id, expectedOwner);
+  if (input.constraints) requireMerchantField(current.namespace, current);
   requireVersion(expected, current.version);
   // Shopify's update input names the definition by owner type, namespace and key, and its type never changes: repeating them is fine, changing them is not.
   const same = (a: string | undefined, b: string) => a === undefined || a === b;
@@ -621,12 +626,13 @@ export async function updateMetafieldDefinition(tx: Tx, orgId: string, id: strin
     throw userError(400, ["definition", "access", "customerAccount"], "Account access requires a merchant-owned field.", "INVALID_INPUT_COMBINATION");
   }
   const validations = checkValidationInput(current.type, input.validations);
+  const categoryIds = await definitionCategoryIds(tx, orgId, current.ownerType, input.constraints, current.categoryIds);
   const enablingUnique = input.uniqueValues && !current.uniqueValues;
   if (validations !== undefined || enablingUnique || input.customerAccountAccess !== undefined) await lockValueKey(tx, orgId, current.ownerType, current.namespace, current.key);
   if (enablingUnique) await assertValuesDistinct(tx, orgId, current);
   const [row] = await tx.update(t).set({
     name: input.name, description: input.description, validations, storefrontAccess: input.storefrontAccess, uniqueValues: input.uniqueValues,
-    customerAccountAccess: input.customerAccountAccess,
+    customerAccountAccess: input.customerAccountAccess, categoryIds,
     cartToOrderCopyable: input.cartToOrderCopyable, updatedAt: sql`now()`, version: current.version + 1,
   }).where(and(eq(t.orgId, orgId), eq(t.id, id))).returning();
   if (input.pin === true && current.pinnedPosition === null) await pinDefinition(tx, orgId, row);

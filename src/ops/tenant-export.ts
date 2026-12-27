@@ -67,7 +67,7 @@ export const EXPORT_TABLES = [
   "cm__shop_counters", "cm__shop_policies", "cm__shop_settings", "cm__shopify_import_records", "cm__shops", "cm__staff_preferences",
   "cm__store_credit_entries", "cm__store_credit_holds", "cm__subscription_billing_attempts", "cm__subscription_contracts", "cm__subscription_cycle_charge_attempts",
   "cm__subscription_cycle_charges", "cm__subscription_discounts", "cm__subscription_drafts", "cm__subscription_skips", "cm__tax_accounts", "cm__tax_overrides",
-  "cm__taxonomy_categories", "cm__translations", "cm__ucp_cart_origins", "cm__ucp_platforms", "cm__url_redirects", "cm__variant_option_values", "cm__variants",
+  "cm__taxonomy_attributes", "cm__taxonomy_categories", "cm__translations", "cm__ucp_cart_origins", "cm__ucp_platforms", "cm__url_redirects", "cm__variant_option_values", "cm__variants",
   "cm__webhook_subscriptions",
 ] as const;
 
