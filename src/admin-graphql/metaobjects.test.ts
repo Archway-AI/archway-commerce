@@ -174,6 +174,15 @@ describe("Admin GraphQL merchant metaobjects", () => {
     assert.deepEqual(await handles("fields.on_sale:*"), ["austen", "doe"]);
     const filtered = await page("fields.on_sale:true AND fields.full_name:Jane*");
     assert.deepEqual(filtered.nodes, [{ handle: "doe", field: { definition: { capabilities: { adminFilterable: active } } } }]);
+    // The settings form submits all fields on a rename but omits filter configuration.
+    const list = await w.admin("/metaobject-definitions", {}, "GET");
+    const saved = (await list.json() as Json).definitions.find((d: Json) => d.gid === id);
+    const rename = await w.admin(`/metaobject-definitions/${saved.id}`, {
+      expectedVersion: saved.version, name: "Authors",
+      fieldDefinitions: saved.fieldDefinitions.map(({ key, type, name }: Json) => ({ key, type, name })),
+    }, "PATCH");
+    assert.equal(rename.status, 200, await rename.text());
+    assert.deepEqual(await handles("fields.on_sale:true AND fields.full_name:Jane*"), ["doe"]);
     const disabled = await change({ key: "on_sale", capabilities: { adminFilterable: { enabled: false } } });
     assert.deepEqual(disabled.userErrors, []);
     assert.deepEqual(await handles("fields.on_sale:true"), []);
@@ -208,6 +217,8 @@ describe("Admin GraphQL merchant metaobjects", () => {
     assert.deepEqual(await find("fields.tags:Adv*"), ["east"]);
     assert.deepEqual(await find("fields.birthday:<2024-03-01"), ["east"]);
     assert.deepEqual(await find("fields.birthday:<=2024-02-31"), []);
+    assert.deepEqual(await find("fields.starts:0000-01-01"), []);
+    assert.deepEqual(await find("fields.starts:0001-01-01T00:00:01+03:00"), []);
     assert.deepEqual(await find("fields.starts:2026-09-30"), ["east"]);
     assert.deepEqual(await find("fields.starts:>=2026-10-01T00:00:00Z"), ["west"]);
     assert.deepEqual(await find('fields.accent:#101abc AND fields.landing:"https://example.org/books"'), ["east"]);

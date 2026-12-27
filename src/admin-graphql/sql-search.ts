@@ -67,7 +67,8 @@ export function numberMatches(column: SQLWrapper, op: CompareOp, raw: string): S
 export function dateMatches(column: SQLWrapper, op: CompareOp, raw: string): SQL | undefined {
   const bareDay = /^\d{4}-\d{2}-\d{2}$/.test(raw);
   const date = new Date(bareDay ? `${raw}T00:00:00.000Z` : raw);
-  if (!Number.isFinite(date.getTime())) return undefined;
+  // UTC conversion can move even a year-one input into year zero, which PostgreSQL rejects.
+  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() < 1 || date.getUTCFullYear() > 9999) return undefined;
   const start = sql`${date.toISOString()}::timestamptz`;
   const end = sql`${start} + ${bareDay ? sql`interval '24 hours'` : sql`interval '1 millisecond'`}`;
   switch (op) {

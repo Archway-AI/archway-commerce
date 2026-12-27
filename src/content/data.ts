@@ -853,14 +853,14 @@ export async function updateMetaobjectDefinition(tx: Tx, orgId: string, id: stri
   if (!current) throw new WriteError(404, "Metaobject definition not found");
   requireVersion(expected, current.version);
   if (input.type && input.type !== current.type) throw userError(400, ["definition", "type"], "type cannot change", "INVALID");
-  const fieldDefinitions = input.fieldDefinitions ?? current.fieldDefinitions;
-  // A field whose type changes or that is removed would leave stored values of the wrong shape, so existing entries are checked against the new fields.
-  if (input.fieldDefinitions) {
-    for (const f of current.fieldDefinitions) {
-      const next = fieldDefinitions.find((x) => x.key === f.key);
-      if (next && next.type !== f.type) throw new WriteError(400, `The type of field ${f.key} cannot change`);
-    }
-  }
+  const fieldDefinitions = input.fieldDefinitions?.map((field) => {
+    const previous = current.fieldDefinitions.find((f) => f.key === field.key);
+    if (!previous) return field;
+    if (previous.type !== field.type) throw new WriteError(400, `The type of field ${field.key} cannot change`);
+    // Settings clients can resubmit the field list without exposing capability controls.
+    if (previous.capabilities && !field.capabilities) return { ...field, capabilities: previous.capabilities };
+    return field;
+  }) ?? current.fieldDefinitions;
   const displayNameKey = input.displayNameKey === undefined ? current.displayNameKey : input.displayNameKey;
   if (displayNameKey && !fieldDefinitions.some((f) => f.key === displayNameKey)) throw new WriteError(400, "displayNameKey must name a field");
   const [row] = await tx.update(t).set({

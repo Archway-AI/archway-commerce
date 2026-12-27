@@ -135,7 +135,7 @@ function fieldMatches(def: MetaobjectDefinition, key: string, op: CompareOp, val
       if (prefix || !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(value)) return undefined;
       const day = value.slice(0, 10);
       const parsed = new Date(day);
-      if (!Number.isFinite(parsed.getTime()) || !parsed.toISOString().startsWith(day)) return undefined;
+      if (!Number.isFinite(parsed.getTime()) || parsed.getUTCFullYear() < 1 || !parsed.toISOString().startsWith(day)) return undefined;
       if (kind === "date") return value === day ? sql`${stored} ${sql.raw(op)} ${day}` : undefined;
       const instant = sql`case when ${stored} ~ '(Z|[+-][0-9]{2}:[0-9]{2})$' then ${stored} else ${stored} || 'Z' end`;
       const timestamp = sql`case when pg_input_is_valid(${instant}, 'timestamptz') then (${instant})::timestamptz end`;
@@ -235,8 +235,7 @@ function editFields(current: MetaobjectDefinition, changes: FieldChange[]) {
     } else {
       if (!existing) throw new UserError(400, "Field does not exist", { field, code: "UNDEFINED_OBJECT_FIELD" });
       if (update?.capabilities?.adminFilterable?.enabled) checkFieldFilter(existing.type, [...field, "update"]);
-      const capabilities = update?.capabilities?.adminFilterable ? update.capabilities : existing.capabilities;
-      fields.set(value.key, { ...existing, ...update, capabilities });
+      fields.set(value.key, { ...existing, ...update });
     }
   }
   return [...fields.values()];
