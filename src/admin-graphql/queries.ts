@@ -50,6 +50,7 @@ import { multiplyMinor, negateMinor, positiveMinor, subtractMinor, sumMinor } fr
 import { placedLineNet, placedLineNetUnit, shopFulfillmentMoney, shopOrderLines, shopPaymentMoney } from "../money/shopify.ts";
 import type { ShopLineMoney } from "../money/shopify.ts";
 import { cancelReservation } from "../orders/common.ts";
+import { readCaptureBalance } from "../orders/capture.ts";
 import { fraudGate } from "../fraud/store.ts";
 import { manualPaymentRefusal } from "../orders/manual-payment.ts";
 import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotal, importedSubtotals, orderSubtotals } from "../orders/edit.ts";
@@ -957,15 +958,16 @@ export function authorizationView(ctx: AdminGraphqlCtx, o: OrderRow) {
       like(op.operationKey, `order:${o.id}:%`), inArray(op.state, ["sent", "unknown"]),
     )).limit(1);
     const resolvable = !pending && !cancelReservation(o, now);
-    let capturable = resolvable && !!o.authorizationExpiresAt && o.authorizationExpiresAt > now && (!o.holdReason || !!o.holdResolution);
-    if (capturable) {
+    let eligible = resolvable && !!o.authorizationExpiresAt && o.authorizationExpiresAt > now && (!o.holdReason || !!o.holdResolution);
+    if (eligible) {
       const [hold] = await ctx.db.select({ id: fulfillmentHolds.id }).from(fulfillmentHolds).where(and(
         eq(fulfillmentHolds.orgId, ctx.orgId), eq(fulfillmentHolds.orderId, o.id), isNull(fulfillmentHolds.releasedAt),
         o.landedCostMode === "ddp" ? ne(fulfillmentHolds.handle, "landed_cost:zonos") : undefined,
       )).limit(1);
-      capturable = !hold && (await fraudGate(ctx.db, o)).status !== "active";
+      eligible = !hold && (await fraudGate(ctx.db, o)).status !== "active";
     }
-    return { id: parent.id, resolvable, capturable, unsettled: capturable || !!pending };
+    const capturableMinor = eligible ? await readCaptureBalance(ctx.db, o) : 0n;
+    return { id: parent.id, resolvable, capturable: capturableMinor > 0n, capturableMinor, unsettled: eligible || !!pending };
   });
 }
 
@@ -1368,7 +1370,7 @@ export function orderNode(ctx: AdminGraphqlCtx, o: OrderRow) {
       return paginate("LineItem", states, (s) => s.line.id, args, (s) => lineItemNode(ctx, o, s, m, shopPrices.get(s.line.id)));
     },
     capturable: async () => !!(await authorizationView(ctx, o))?.capturable,
-    totalCapturableSet: async () => m((await authorizationView(ctx, o))?.capturable ? o.authorizedMinor : 0n),
+    totalCapturableSet: async () => m((await authorizationView(ctx, o))?.capturableMinor ?? 0n),
     transactions: async ({ first, capturable, manuallyResolvable }: {
       first?: number | null; capturable?: boolean | null; manuallyResolvable?: boolean | null;
     }) => {

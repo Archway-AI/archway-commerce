@@ -4,10 +4,16 @@ import { test, type TestContext } from "node:test";
 import { eq } from "drizzle-orm";
 import { setup } from "../checkout/manual-capture-test-support.ts";
 import { beginCheckout, deliver, seedShop, sessionObject, stripeEvent } from "../checkout/test-support.ts";
-import { govRequests, orderLines, orders, outbox, paymentTransactions } from "../db/schema.ts";
+import { postEntryIn } from "../customer/store-credit.ts";
+import { holdStoreCreditTender } from "../customer/store-credit-tender.ts";
+import { withTx } from "../db/client.ts";
+import { checkouts, customers, govRequests, orderLines, orders, outbox, paymentTransactions } from "../db/schema.ts";
+import { issueGiftCard } from "../giftcards/store.ts";
+import { holdTender } from "../giftcards/tender.ts";
 import { createKey } from "../governance/keys.ts";
 import { runtimeFor } from "../governance/runtime.ts";
 import { standaloneGovernance } from "../governance/standalone.ts";
+import { readCaptureBalance } from "../orders/capture.ts";
 import { editOrder } from "../orders/edit.ts";
 import type { Json } from "../orders/test-support.ts";
 import { adminGid } from "./gids.ts";
@@ -26,10 +32,24 @@ const show = `query($id:ID!) { order(id:$id) { id capturable totalCapturableSet 
   open:transactions(manuallyResolvable:true) { id } closed:transactions(manuallyResolvable:false) { id } } }`;
 const node = `query($id:ID!) { node(id:$id) { ... on OrderTransaction { ${fields} order { id } parentTransaction { id } } } }`;
 
-async function authorized(t: TestContext) {
+async function authorized(t: TestContext, mixed = false) {
   const { app, db, deps, orgId, shop, stripe } = await setup(t);
   const { checkout, sessionId } = await beginCheckout(app, shop, stripe, [{ variant: shop.B, quantity: 2 }]);
-  const session = sessionObject({ checkoutId: checkout.id, orgId, sessionId, amountTotal: 2500, paymentStatus: "unpaid" });
+  if (mixed) {
+    // Reserve both tenders in their real ledgers before the fake gateway authorizes its share.
+    await withTx(db, async tx => {
+      const { card } = await issueGiftCard(tx, orgId, {
+        initialMinor: 300, currency: "CAD", codeSha256: null, lastCharacters: null, expiresAt: null, note: null,
+      }, "test", randomUUID());
+      assert.ok(await holdTender(tx, orgId, checkout.id, [{ ...card, amount: 300n }]));
+      const customerId = randomUUID();
+      await tx.insert(customers).values({ orgId, id: customerId, legacyId: 789n, email: "credit@example.invalid" });
+      await postEntryIn(tx, orgId, customerId, "credit", { creditAmount: { amount: "2.00", currencyCode: "CAD" } }, randomUUID(), "CAD");
+      assert.ok(await holdStoreCreditTender(tx, orgId, checkout.id, customerId, "CAD", 200n));
+      await tx.update(checkouts).set({ giftCardMinor: 300n, storeCreditMinor: 200n }).where(eq(checkouts.id, checkout.id));
+    }, { orgId });
+  }
+  const session = sessionObject({ checkoutId: checkout.id, orgId, sessionId, amountTotal: mixed ? 2000 : 2500, paymentStatus: "unpaid" });
   stripe.authorize(session);
   assert.equal((await deliver(app, orgId, stripeEvent("checkout.session.completed", session))).status, 200);
   const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
@@ -182,6 +202,7 @@ test("Admin 2026-10 an expired authorization cannot be captured", async t => {
   const read = (await gql(show, { id: input.id })).data.order;
   assert.equal(read.capturable, false);
   assert.deepEqual(read.transactions, []);
+  assert.equal(Number(read.totalCapturableSet.presentmentMoney.amount), 0);
   assert.equal((await gql(capture, { input })).data.result.userErrors[0].code, "INVALID");
   assert.deepEqual(stripe.captured, []);
 });
@@ -200,6 +221,32 @@ test("Admin 2026-10 a named staff capture waits for approval and reuses the pend
   assert.deepEqual(stripe.captured, []);
 });
 
+test("Admin 2026-10 only the edited balance after gift and store credit holds is capturable", async t => {
+  const { db, orgId, order, stripe, gql, input } = await authorized(t, true);
+  const read = async () => (await gql(show, { id: input.id })).data.order;
+  assert.equal(Number((await read()).totalCapturableSet.presentmentMoney.amount), 20);
+  const [line] = await db.select().from(orderLines).where(eq(orderLines.orderId, order.id));
+  await editOrder(db, stripe, orgId, order.id, { by: "staff", note: "Remove one unit",
+    ops: [{ op: "set_quantity", lineId: line.id, quantity: 1 }] }, new Date());
+  await withTx(db, async tx => {
+    assert.equal(await readCaptureBalance(tx, order), 1000n);
+    assert.equal(await readCaptureBalance(tx, { ...order, paymentProvider: "nmi" }), 0n);
+    assert.equal(await readCaptureBalance(tx, { ...order, taxProvider: "stripe_tax" }), 0n);
+    // The reduction and holds exhaust, exceed, or leave more than the authorization covers.
+    for (const totalMinor of [1500n, 1400n, 3600n]) {
+      assert.equal(await readCaptureBalance(tx, { ...order, totalMinor }), 0n);
+    }
+  }, { orgId, accessMode: "read only" });
+  const edited = await read();
+  assert.equal(Number(edited.totalCapturableSet.presentmentMoney.amount), 10);
+  assert.equal(Number(edited.transactions[0].totalUnsettledSet.presentmentMoney.amount), 20);
+  const { result } = (await gql(capture, { input: { ...input, amount: "10.00", finalCapture: true } })).data;
+  assert.deepEqual(result.userErrors, []);
+  assert.deepEqual(stripe.captured, [1000]);
+  const [paid] = await db.select().from(orders).where(eq(orders.id, order.id));
+  assert.equal(paid.capturedMinor, 1500n);
+});
+
 test("Admin 2026-10 permits a final partial capture only after a documented reduction", async t => {
   const { db, orgId, order, stripe, gql, input } = await authorized(t);
   const partial = () => gql(capture, { input: { ...input, amount: "15", finalCapture: true } });
@@ -208,6 +255,12 @@ test("Admin 2026-10 permits a final partial capture only after a documented redu
   const [line] = await db.select().from(orderLines).where(eq(orderLines.orderId, order.id));
   await editOrder(db, stripe, orgId, order.id, { by: "staff", note: "Remove one unit",
     ops: [{ op: "set_quantity", lineId: line.id, quantity: 1 }] }, new Date());
+  const read = (await gql(show, { id: input.id })).data.order;
+  assert.equal(read.capturable, true);
+  assert.equal(Number(read.totalCapturableSet.presentmentMoney.amount), 15);
+  assert.equal(Number(read.transactions[0].totalUnsettledSet.presentmentMoney.amount), 25);
+  assert.deepEqual((await gql(capture, { input })).data.result.userErrors[0].field, ["input", "amount"]);
+  assert.deepEqual(stripe.captured, []);
   const { result } = (await partial()).data;
   assert.deepEqual(result.userErrors, []);
   assert.equal(Number(result.transaction.amountSet.presentmentMoney.amount), 15);

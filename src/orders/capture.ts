@@ -4,13 +4,13 @@ import { WriteError } from "../admin/input.ts";
 import type { CheckoutDeps } from "../checkout/config.ts";
 import { recordSaleTax } from "../checkout/tax-sale.ts";
 import type { StripePort } from "../checkout/stripe.ts";
-import { withTx, type Db, type Tx } from "../db/client.ts";
+import { withTx, type Db, type Queryable, type Tx } from "../db/client.ts";
 import { fulfillmentHolds, landedCostQuotes, orderEdits, orderLines, orders, paymentAccounts, paymentTransactions, providerOperations as ops } from "../db/schema.ts";
 import { fraudGate } from "../fraud/store.ts";
-import { finishTender, heldTender } from "../giftcards/tender.ts";
-import { finishStoreCreditTender, heldStoreCreditTender } from "../customer/store-credit-tender.ts";
+import { finishTender, heldTender, readHeldTender } from "../giftcards/tender.ts";
+import { finishStoreCreditTender, heldStoreCreditTender, readHeldStoreCreditTender } from "../customer/store-credit-tender.ts";
 import { prepareLandedCostCommit, validCaptureQuote } from "../landed-cost/service.ts";
-import { sumMinor } from "../money/money.ts";
+import { subtractMinor, sumMinor } from "../money/money.ts";
 import { logger } from "../ops/log.ts";
 import type { Amount, Payment, PaymentGatewayPort } from "../payments/port.ts";
 import { StripeGatewayAdapter } from "../payments/stripe-adapter.ts";
@@ -79,6 +79,47 @@ async function mark(tx: Tx, op: Operation, state: "unknown" | "confirmed" | "ref
     eq(ops.operationKey, op.operationKey), eq(ops.merchantAccountId, op.merchantAccountId), inArray(ops.state, ["sent", "unknown"])));
 }
 
+type CaptureEdit = Pick<typeof orderEdits.$inferSelect, "priceDifferenceMinor" | "changes">;
+
+function captureEdits(db: Queryable, o: OrderRow) {
+  return db.select({ priceDifferenceMinor: orderEdits.priceDifferenceMinor, changes: orderEdits.changes })
+    .from(orderEdits).where(and(eq(orderEdits.orgId, o.orgId), eq(orderEdits.orderId, o.id)));
+}
+
+function captureBalance(o: OrderRow, edits: CaptureEdit[], gift: bigint, credit: bigint) {
+  return subtractMinor(currentTotal(o, edits), gift, credit);
+}
+
+async function partialCaptureRefusal(db: Queryable, o: OrderRow, edits: CaptureEdit[], supported: boolean) {
+  if (o.taxProvider === "stripe_tax") return "Stripe Tax requires full capture";
+  if (!supported || o.landedCostMode === "ddp" || o.taxMinor || (o.taxProvider && o.taxProvider !== "none"))
+    return "Cannot release the remainder with this route or tax allocation";
+  const lines = await db.select({ id: orderLines.id, editedQuantity: orderLines.editedQuantity })
+    .from(orderLines).where(and(eq(orderLines.orgId, o.orgId), eq(orderLines.orderId, o.id)));
+  const changes = edits.flatMap(e => e.changes);
+  if (!changes.length || changes.some(c => c.toQuantity >= c.fromQuantity || !lines.some(l => l.id === c.lineId && l.editedQuantity === c.toQuantity)))
+    return "Partial capture requires a documented order reduction";
+  return null;
+}
+
+// A single capture must cover the entire remaining order balance. The writer checks it
+// again with locked holds and the original gateway's negotiated capabilities.
+export async function readCaptureBalance(db: Queryable, o: OrderRow): Promise<bigint> {
+  const [edits, gift, credit] = await Promise.all([
+    captureEdits(db, o),
+    o.checkoutId ? readHeldTender(db, o.orgId, o.checkoutId) : 0n,
+    o.checkoutId ? readHeldStoreCreditTender(db, o.orgId, o.checkoutId) : 0n,
+  ]);
+  const balance = captureBalance(o, edits, gift, credit);
+  if (balance <= 0n || balance > o.authorizedMinor) return 0n;
+  if (balance < o.authorizedMinor) {
+    // Only these routes support a final partial without a separate gateway opt-in.
+    const supported = o.paymentProvider === "stripe" || o.paymentProvider === "braintree" || o.paymentProvider === "paypal";
+    if (await partialCaptureRefusal(db, o, edits, supported)) return 0n;
+  }
+  return balance;
+}
+
 async function validateCapture(tx: Tx, o: OrderRow, minor: bigint, gateway: PaymentGatewayPort, now: Date) {
   if (!o.authorizationExpiresAt || o.authorizationExpiresAt <= now) conflict("Authorization expired");
   if ((o.holdReason && !o.holdResolution) || (await fraudGate(tx, o)).status === "active") conflict("Order is on hold");
@@ -86,18 +127,14 @@ async function validateCapture(tx: Tx, o: OrderRow, minor: bigint, gateway: Paym
     eq(fulfillmentHolds.orderId, o.id), isNull(fulfillmentHolds.releasedAt), o.landedCostMode === "ddp" ? ne(fulfillmentHolds.handle, "landed_cost:zonos") : undefined));
   if (hold) conflict("Fulfillment is on hold");
   if (minor <= 0n || minor > o.authorizedMinor) conflict("Invalid capture amount");
-  const edits = await tx.select().from(orderEdits).where(and(eq(orderEdits.orgId, o.orgId), eq(orderEdits.orderId, o.id)));
+  const edits = await captureEdits(tx, o);
   if (minor < o.authorizedMinor) {
-    if (o.taxProvider === "stripe_tax") conflict("Stripe Tax requires full capture");
-    if (!gateway.capabilities.supportsFinalPartialCapture || o.landedCostMode === "ddp" || o.taxMinor ||
-      (o.taxProvider && o.taxProvider !== "none")) conflict("Cannot release the remainder with this route or tax allocation");
-    const lines = await tx.select().from(orderLines).where(and(eq(orderLines.orgId, o.orgId), eq(orderLines.orderId, o.id)));
-    const changes = edits.flatMap(e => e.changes);
-    if (!changes.length || changes.some(c => c.toQuantity >= c.fromQuantity || !lines.some(l => l.id === c.lineId && l.editedQuantity === c.toQuantity)))
-      conflict("Partial capture requires a documented order reduction");
+    const refusal = await partialCaptureRefusal(tx, o, edits, !!gateway.capabilities.supportsFinalPartialCapture);
+    if (refusal) conflict(refusal);
   }
-  const gift = o.checkoutId ? sumMinor([await heldTender(tx, o.orgId, o.checkoutId), await heldStoreCreditTender(tx, o.orgId, o.checkoutId)]) : 0n;
-  if (sumMinor([minor, gift]) !== currentTotal(o, edits)) conflict("Capture and held gift tender must cover the payable balance");
+  const gift = o.checkoutId ? await heldTender(tx, o.orgId, o.checkoutId) : 0n;
+  const credit = o.checkoutId ? await heldStoreCreditTender(tx, o.orgId, o.checkoutId) : 0n;
+  if (minor !== captureBalance(o, edits, gift, credit)) conflict("Capture and held gift tender must cover the payable balance");
   return validCaptureQuote(tx, o, now);
 }
 

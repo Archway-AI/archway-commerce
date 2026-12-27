@@ -64,6 +64,9 @@ async function settle(ctx: AdminGraphqlCtx, args: CaptureInput | { parentTransac
     if (!open?.resolvable || open.id !== parent.id || (capture && !open.capturable)) {
       return invalid("This authorization is unavailable for settlement.", capture ? "INVALID" : "AUTH_NOT_VOIDABLE");
     }
+    if (capture && amount !== open.capturableMinor) {
+      return invalid("Capture the remaining order balance after held tenders.", "INVALID", ["input", "amount"]);
+    }
   }
   const params = prior ?? { orderId: order.id, graphqlDigest, ...(capture && { amountMinor: minorAsNumber(amount) }) };
   const result = await runGoverned(ctx, action, params, capture ? { field } : { field, allowedCodes: voidErrors, fallbackCode: "GENERIC_ERROR" });

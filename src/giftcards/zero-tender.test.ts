@@ -77,7 +77,7 @@ describe("tax mode none: applied cards that can pay nothing", () => {
       assert.equal(checkout.totalMinor, 10000n);
       const { order, cards } = await pay(w, checkout, { country: "US", state: "NY", postalCode: "10001" });
       assert.equal(order.shippingAddress?.countryCode, "US", "the address Stripe collected");
-      assert.match(order.holdReason ?? "", /another market/);
+      assert.match(order.holdReason ?? "", /shipping address is in US, outside the market/);
       assert.deepEqual(cards, []);
     } finally { await w.done(); }
   });
